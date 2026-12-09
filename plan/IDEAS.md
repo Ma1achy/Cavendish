@@ -72,7 +72,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 ## From the owner's brainstorm (22 Nov 2026), not yet in a slice
 - **What is underground**: tunnels, caves, sewers, water mains with flow, tube trains; and the inverse problem, finding a void from the array. After S3 (voxel bodies) and S11 (baselines).
 - **A building that lives**: lifts, tanks filling, air handling, occupancy by hour, a car park, a crowd leaving a stadium. S6 and S12.
-- **Wind on things**: trees and buildings swaying, turbines, a thunderstorm. After S7's modal structure and S14's weather.
+- **Wind on things**: researched on 8 Dec 2026 in `docs/research/sway.md` and split into TASK-S6-30 to -36, S7-16 to -23, S14-14, S21-17, S25-65. Not taken now, kept here: turbines (a rotor is a spinning rig; blade-passing in the read), a thunderstorm (gusts as an S14 field; fronts), buildings swaying by S28's modal read (the tower-block case reads to ~50 m), a lawn or meadow as a density field with a correlated lean (matters only near the tower), snow load and ice on branches (mass that changes the frequency), leaf fall and fruit (mass leaving a piece), a tree breaking (S30), knots and self-contact for ropes, a voxel-FE tree (S28) as the dearer alternative to R2, GPU ABA for thousands of trees, Cosserat rods with twist in 3D beyond the planar test, a second-moment ledger for every merge, wire-rope data (effective modulus, minimum breaking load) as a table, a plucked string feeding the audio work, sails and kites (cloth with lift), a symplectic variational step for all joints.
 - **The slow Earth**: seasons, sea level, a landslide, magma under a volcano. After S14.
 - **Live feeds**: open flight, ship, train-timetable and road-traffic data driving the scene around a site. After S6 and S14's replay.
 - **A simulated year** as the long test set for Gradar and the cadence studies. S11 and S14.
@@ -709,6 +709,7 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - **Block solver for tall stacks** (TASK-S7-01): one Gauss–Seidel sweep with warm start needed relax sweeps to convergence and still rocks a 20-box stack with 4 cm offsets; a 2×2 block solve of a face's points would damp the corner rocking.
 - **Hair rule for sub-pixel line features** (from `docs/research/lod-transitions.md` §11.3): a wire, rail or pole thinner than a pixel is drawn at a minimum width of 1 px so it does not shimmer or vanish; connected line-like components flagged at build.
 
+- Bloom and post effects, not taken now (8 Dec 2026, `docs/research/bloom-and-post.md`): **an energy-conserving highlight-only bloom** `out = L - E + P * E` with `E = max(L - T, 0)` (4 to 5 % halo flicker for a 1 px emitter) for an artist's "only highlights glow" look; **FFT convolution bloom** for arbitrary kernels (streaks, an aperture star; about 20 ms and 260 MiB at 1080p, a reference tier only; needs Spencer et al.'s measured constants, which were not read); **jitter accumulation** for stills (N frames at a fixed Halton sequence, no history, deterministic) instead of TAA; **depth of field** for screenshots; **vignette** as a beauty-look field, default 0; **a Spencer-style measured PSF** as the default once the FFT tier exists; **a binomial prefilter as the default** if the standard tier's 5.6 % swim is seen; **bloom on a lamp just off screen** (a guard band of the HDR target a few per cent wider than the pane) if zero-outside looks wrong; **rg11b10ufloat for the bloom chain only** (the chain is 5 MiB at 1080p, not worth it); **a coloured sun by time of day through the same final pass**.
 - Emissive light (6 Dec 2026, `docs/research/emissive-light.md` §9): incandescence from the S13 temperature field; bloom with an HDR target; volumetric glow around lamps (a froxel volume); emissive transparent materials; a coloured sun by time of day sharing the glow units; the irradiance field as a data colour map.
 - Profiler (S25-37): a Windows `GetProcessTimes`/`GetSystemTimes` reader for CPU time and load in the unsafe-allowed crate of S25-39 (today `typeperf` and `/proc` only); `cav profile flame` and `compare` (S25-40).
 - **Coarse matter, TASK-S25-56 follow-ups.** (a) Share one `CoarseCache` between levels and with streaming's level-0 chunks, so a level-k brick costs its own 8 children and not the chunks again (exact bricks cost 40–250 ms against 0.1–1 ms for any-cover on a 40 m world, debug build). (b) A halo of one cell from the neighbouring bricks for the normals and quadrics on a brick's faces (one-sided there, up to 61° off at 0.2 m cells). (c) Quantise the stored fraction to a byte and the mass to a shared density per cell to cut the 12 bytes a cell. (d) Give the stored normal to the shader for the `Fraction` first picture (needs a buffer; no GPU here). (e) A thickness measure that is exact for even thicknesses (ball centred between two voxels).
@@ -735,12 +736,57 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Speed bounds for a body moving `In` another frame (the frame's speed plus the body's), so `In` motions need no refusal.
 - A rule that re-arms could watch its own `after` delay for a leave and re-enter, instead of re-arming from the action instant.
 
+## From TASK-S25-63 (the cut drawn)
+- The coarse builds run on the engine thread (at least one a step): move them to the background threads of `Streaming::set_background`, or measure and keep.
+- A cheap proxy for `E` (from the parent's error and the child's size) so the cut can refine without building every node it visits.
+- Build nearest first: the provisional leaves are built in the cut's order, not by their distance to the eye.
+- `CoarseMode::Fraction` for the drawn bricks (`LT-10`): the cut's `E` is the fraction field's while the renderer still draws any-cover.
+- The seams' dither on the cut path (`-59` retires the band).
+
+## From TASK-S21-11 (shadows on the GPU)
+- An empty-brick skip in the shadow march (a coarse bit a brick of 8³ blocks, the fine DDA fast-forwarded across empty ones by integer division of the crossing fractions): the march visits every block of its path, at most 190; unmeasured, no card here.
+- Upload a window by slabs (the entering z-planes) instead of whole (2 MiB a move); the world is already asked only for the entering blocks.
+- Rays past the 63-block range continue in the next coarser level's window instead of ending clear (the lamp 40 m away behind a wall at the receiver's far side is not shadowed today).
+- The cap's estimate per region of the box (the cost of a cell varies with where the lamps are), instead of the largest of the last four frames' means.
+- Wire the volume into the application (S21-14): the world's occupancy as the `VoxelSource`, `LightVolume::notes()` as the badges, a `LookSpec` field for the cap; a `cav render` line for the pictures.
 ## From TASK-S6-28 (the vehicle-effects ledger)
 - E1 holds the held rows only. The oscillation rows (roll at 1.2 Hz, bounce at 1.2 Hz; note §5 rows 6 and 7) need a moving source and wait for S29's live motion: then a `Cloud` whose points move by the sprung parts' attitude through the flight.
 - The fuel (33 kg moved 5 cm), tanker (10.65 t moved 10 cm) and trunk-lean rows could be E1 rows too, from the loading model's own fuel box and payload (S6-27), once the note's probe is re-run on the Rust layouts.
 - The path rows (row 9: lane position, along-road position, a pass at 13 m/s, braking) are a point mass in the note; with S6-25's `Drive` they could be read for a laid-out vehicle moving along its lane.
 - Re-run `engine_sizes.py` on the Rust layouts (export them from `classes::spec` as the Python classes) and replace the note's table by one made on the layouts the engine now carries; E1 would then hold the engine to itself to 1e-3, not to the note's 10 %. The hatchback, saloon and electric hatchback shape rows read 5 % below the note's, probably the sill knob.
 - E1 on the part library's layouts (`library::draw`) once its cars carry the published inertia (S6-23 left them 6 to 25 % light).
+- The paper's cost table (TASK-S5-29) is a model, because the profiler's `read.*` spans time the world's walk and a body in a scene does not go through it. A span around `TreeBody`'s read (at least 5 us a call) with a `count!` of leaves visited would let the table be measured; it would need `COUNTER_RULES` and `docs/profile/spans.md` entries and the `prof_tests` scanned-counter count.
+- Record which of `piece_solids`' refusals (the 4,000,000-triangle cap or a non-closed piece) stops the bunny, dragon, Armadillo and Buddha from 32 across (accepted to 16) and the CAD part at 128 (the paper's sweep says "not run"; the test does not say which). The (e) question of the first sweep is answered: (e) with every cell exact is at rounding, the engine's 3-cell `Pieces` falls at order ~4.8 (S5.md §7.23).
+- Raise `Faceted::new`'s 500,000-triangle limit (or add a bounded-memory path) so the full dragon and Buddha scans can be read for the decimation table.
+- A leading read in Cavendish would put the dotted curves back in the sweep figure.
 - The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
 - F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
 - The look (TASK-S21-06): a "shape" layer of mild ambient occlusion that stays in the data look as an opt-in (voxel-lighting §8; the owner's call, default none); a legend for the world's own materials so the badge counts them (with S21-05's voxel colour); `lighting` in the layout files so a layout names its look; a look per detail tier (preview, standard, reference) once S21-02 has fog and a tone curve.
+
+- **A per-cell ray budget in the light volume's shader (S21-11).** A cell's rays are walked one after another by one
+  thread, so a cell in a dense emitter field (2 000 lamps: 2 million march steps, 18 000 rays) takes seconds and a
+  driver loses the device, whatever the plan does with the sum over cells (`MAX_SUBMISSION_WORK`). A budget of rays
+  a cell (say 2 000), after which the rest of the cut is taken at node level unshadowed, bounds the longest thread;
+  it changes a cell's value in dense fields (twin and shader alike) so it wants the owner's say. The cut could also
+  be spread over several threads of a workgroup (one node's lobes a thread) with the same values.
+
+## From the sound research (docs/research/audio.md, 8 Dec 2026)
+- Fill the reverb probe field on the GPU with integer atomics (exact, order-free) once the CPU cost is measured in S31-06.
+- Adaptive rectangular decomposition (ARD) for the low-frequency wave rung, 10 to 100 times cheaper than FDTD in the literature.
+- Crosstalk cancellation for loudspeakers and VBAP for 5.1 (only headphones and stereo panning are planned).
+- Humidity as a field in the air solver, for absorption that follows the weather.
+- Steam Audio built natively as a comparison oracle (never shipped).
+- An in-scene microphone or pressure sensor object that records what a point hears or feels.
+- Time-aligned HRIR interpolation measured against dense datasets (the sample-wise blend loses 3 to 9 dB at 4 kHz beyond 30 degrees).
+- A Biot-Tolstoy-Medwin check of the 3 dB gap between Maekawa and the Fresnel knife edge.
+- The `web-audio-api` crate as an alternative to a hand-written worklet host.
+- Outdoor ambient beds (birds, distant traffic) from CC0 recordings, placed by biome.
+
+## From the sky and atmosphere research (docs/research/atmosphere.md, 9 Dec 2026)
+- City skyglow from the emitter tree's total flux, so Oxford's night is not a dark-country night.
+- Polarisation of the blue sky as an optical-filter look; refraction flattening the setting sun; Moon libration; lunar eclipse; planets and bright comets as emitters; aurora.
+- Light shafts by marching the occupancy volume (S21-03) once the LUT atmosphere is in.
+- Prague 2021 (Wilkie et al.) tables as an offline reference sky; Haber 2005 or Elek 2010 as twilight comparisons.
+- HDR display output (a wider tone range would change the exposure design).
+- A 3D weather volume for local showers; lightning as an emitter in S21-08's tree.
+- Exposure (S21-27): a camera-style `ExposureSpec` (aperture, shutter, ISO) as an alternative authoring of the final EV; the pre-exposure's illuminance law replaced by the atmosphere LUT's own (S21-28, -31) and the Moon's by ROLO; a scotopic weighting that uses the rod response (Kirk and O'Brien 2011) in place of the fixed tint; hysteresis-free automatic pre-exposure from the sky state for the web build.

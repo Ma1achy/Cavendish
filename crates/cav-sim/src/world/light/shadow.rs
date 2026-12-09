@@ -1,0 +1,227 @@
+//! The shadow rays of the light volume's compute pass, and their CPU twin (TASK-S21-11).
+//!
+//! **What a ray asks.** From a volume cell's centre to the **air cell in front of an emitting face**
+//! (the cell itself for a `Volume` cell): is the way between them clear of matter? The reference
+//! asks it of the world's occupancy ([`cav_core::voxel::ray::Occupancy::cast`]); the shader cannot
+//! walk that structure, so it asks it of a [`BlockGrid`]: a window of occupancy bits the host
+//! keeps beside the clipmap level.
+//!
+//! **The grid.** A level's blocks are `2^level` voxels a side (1, 2, 4: half the level's cell, so
+//! that a cell is 2 blocks a side), a bit each, set where *any* voxel of the block is solid (a
+//! conservative mark: a block never lets light through that a voxel in it stops). The window is
+//! [`WINDOW`] blocks a side, **toroidal** (block `b` at bit `b mod WINDOW` on each axis, so that a
+//! block's bit is where it is whatever the camera did), and it holds the level's clipmap box (128
+//! blocks) with [`RANGE`] + 1 blocks to spare each side, which is as far as a ray may go.
+//!
+//! **The march is integer.** Every cell centre, every face's front cell and every block plane is a
+//! whole number of **half-voxels** from the grid's origin, so the traverse is Amanatides and Woo's
+//! with the crossing *times* kept as fractions `n / d` of integers: `t_a = n_a / |d_a|`, `n_a` the
+//! distance along axis `a` to its next plane and `d` the ray's vector. Two times compare by
+//! cross-multiplying. There is no rounding, so a tie (a ray through an edge or a corner of the
+//! lattice, which the symmetrical scenes of the tests make on purpose) is *decided*, the same on
+//! every target, and the rule is the reference's: **a block is met when the ray is inside it for a
+//! positive length**; axes that tie step together; a ray that only grazes an edge meets nothing.
+//! The shader is this function transliterated; `i32` arithmetic wraps never (products stay below
+//! `2^31`: the vector is held under `2^20` half-voxels an axis, or the ray is clipped).
+//!
+//! **What ends a ray.**
+//! - the target (`t = 1`): clear. The block the target is in is *not* tested: at a level of
+//!   blocks wider than a voxel it holds the lamp itself.
+//! - a set block before it: blocked.
+//! - the **range**: a crossing more than [`RANGE`] blocks (`RANGE · B` half-voxels) from the start
+//!   along some axis would enter a block the window need not hold. The ray ends there, **clear**
+//!   (the part beyond is not asked), and says it was clipped, for the badge: this keeps a cell's
+//!   value a function of the world and the cell alone (the window's extent is the camera's, a
+//!   rule that depended on it would not be).
+//!
+//! The coarser levels' blocks are any-cover marks, so a thin wall is thicker there and a cell's
+//! light at levels 1 and 2 is the reference's from a world with its voxels grown to blocks:
+//! the shadows err on the dark side, never the lit.
+//!
+//! Frames and units: half-voxels from the grid's origin (x east, y north, z up) for points;
+//! blocks (integer indices of the level) for cells; the level's block is `2^level` voxels.
+
+/// Blocks a side of a level's toroidal window (a power of two: the address is a mask).
+pub const WINDOW: i32 = 256;
+
+/// The most blocks a ray may travel from its start along any axis.
+pub const RANGE: i32 = 63;
+
+/// Words in a window's bits: `WINDOW³ / 32`.
+pub const WINDOW_WORDS: usize = (WINDOW as usize).pow(3) / 32;
+
+/// The longest ray vector, half-voxels along an axis, the integer march accepts (2²⁰: 262 km of
+/// 0.25 m voxels). A longer one is clipped: the products of the march stay under `2^31`.
+pub const LONGEST: i32 = 1 << 20;
+
+/// What a ray found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ray {
+    /// A set block lay between the start and the target.
+    pub blocked: bool,
+    /// The ray ended at the range (or was too long), not at the target or a block.
+    pub clipped: bool,
+    /// Blocks it visited.
+    pub steps: u32,
+}
+
+/// A level's window of occupancy bits: see the [module documentation](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockGrid {
+    level: u32,
+    words: Vec<u32>,
+    /// The planted fault of the controls: 0 none; 1 a march that steps one axis of a tie at a
+    /// time (and so meets the block that only touches the ray at an edge).
+    fault: u32,
+}
+
+impl BlockGrid {
+    /// An empty window for blocks of `2^level` voxels.
+    #[must_use]
+    pub fn new(level: u32) -> Self {
+        Self { level, words: vec![0; WINDOW_WORDS], fault: 0 }
+    }
+
+    /// Plants the fault of a control arm (see the field's documentation).
+    pub fn set_fault(&mut self, fault: u32) {
+        self.fault = fault;
+    }
+
+    /// The level: the block is `2^level` voxels.
+    #[must_use]
+    pub fn level(&self) -> u32 {
+        self.level
+    }
+
+    /// The block's side in half-voxels: `2^(level + 1)`.
+    #[must_use]
+    pub fn block_half(&self) -> i32 {
+        2 << self.level
+    }
+
+    /// The window's words as the shader reads them: bit `x + 256 (y + 256 z)` of block
+    /// `(x, y, z)` mod 256.
+    #[must_use]
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    /// The bit's position of a block (indices of any sign, taken modulo the window).
+    #[must_use]
+    pub fn bit_of(block: [i32; 3]) -> usize {
+        let m = WINDOW - 1;
+        ((block[0] & m) + WINDOW * ((block[1] & m) + WINDOW * (block[2] & m))) as usize
+    }
+
+    /// Sets or clears a block.
+    pub fn set(&mut self, block: [i64; 3], solid: bool) {
+        let bit = Self::bit_of(block.map(|b| (b & i64::from(WINDOW - 1)) as i32));
+        if solid {
+            self.words[bit / 32] |= 1 << (bit % 32);
+        } else {
+            self.words[bit / 32] &= !(1 << (bit % 32));
+        }
+    }
+
+    /// Whether a block is set.
+    #[must_use]
+    pub fn get(&self, block: [i32; 3]) -> bool {
+        let bit = Self::bit_of(block);
+        (self.words[bit / 32] >> (bit % 32)) & 1 == 1
+    }
+
+    /// Clears the blocks of `lo..hi` (indices, `hi` exclusive).
+    pub fn clear_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    self.set([x, y, z], false);
+                }
+            }
+        }
+    }
+
+    /// Marks the block of a solid voxel `v` (a voxel index from the grid's origin).
+    pub fn mark_voxel(&mut self, v: [i64; 3]) {
+        self.set(v.map(|c| c >> self.level), true);
+    }
+
+    /// The ray from `o` to `target`, both in half-voxels from the grid's origin; `skip_target`
+    /// leaves the target's own block untested (always true in the shader: see the module
+    /// documentation).
+    #[must_use]
+    pub fn cast(&self, o: [i32; 3], target: [i32; 3]) -> Ray {
+        let s = self.level + 1;
+        let b = 1i32 << s;
+        let range = RANGE * b;
+        let d = [0, 1, 2].map(|a| target[a] - o[a]);
+        if d.iter().any(|v| v.abs() > LONGEST) {
+            return Ray { blocked: false, clipped: true, steps: 0 };
+        }
+        let tb = target.map(|v| v >> s);
+        // The block the ray is in just after its start, the distance to its next plane on each
+        // axis, and the speed along it (`den`); a standing axis never crosses.
+        let mut idx = [0i32; 3];
+        let mut n = [0i32; 3];
+        let mut den = [0i32; 3];
+        let mut dir = [0i32; 3];
+        for a in 0..3 {
+            if d[a] > 0 {
+                idx[a] = o[a] >> s;
+                n[a] = (idx[a] + 1) * b - o[a];
+                den[a] = d[a];
+                dir[a] = 1;
+            } else if d[a] < 0 {
+                idx[a] = (o[a] - 1) >> s;
+                n[a] = o[a] - idx[a] * b;
+                den[a] = -d[a];
+                dir[a] = -1;
+            } else {
+                idx[a] = o[a] >> s;
+            }
+        }
+        let mut steps = 0u32;
+        loop {
+            steps += 1;
+            if idx != tb && self.get(idx) {
+                return Ray { blocked: true, clipped: false, steps };
+            }
+            // The next crossing: the least n/den of the moving axes.
+            let mut first: Option<usize> = None;
+            for a in 0..3 {
+                if dir[a] != 0 && first.is_none_or(|f| n[a] * den[f] < n[f] * den[a]) {
+                    first = Some(a);
+                }
+            }
+            let Some(f) = first else {
+                return Ray { blocked: false, clipped: false, steps };
+            };
+            // t >= 1: the target is reached before another block is met.
+            if n[f] >= den[f] {
+                return Ray { blocked: false, clipped: false, steps };
+            }
+            if n[f] > range {
+                return Ray { blocked: false, clipped: true, steps };
+            }
+            if self.fault == 1 {
+                // The planted fault: only the first axis of a tie steps, then the next loop
+                // steps the others: the block between them (an edge's touch) is visited.
+                idx[f] += dir[f];
+                n[f] += b;
+                continue;
+            }
+            // Every axis that crosses at this time steps (decided before any is moved).
+            let tied: [bool; 3] = [0, 1, 2].map(|a| dir[a] != 0 && n[a] * den[f] == n[f] * den[a]);
+            for a in 0..3 {
+                if tied[a] {
+                    idx[a] += dir[a];
+                    n[a] += b;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "shadow_tests.rs"]
+mod tests;

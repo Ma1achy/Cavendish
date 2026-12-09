@@ -1,0 +1,24 @@
+unit white: 3.183e+04 cd/m2 at E_sun=1e+05 lux
+sun solid angle  A (Hillaire diameters) 6.645e-05..7.106e-05 sr ; B (IAU radius / orbit) 6.573e-05..7.027e-05 sr
+  A mean: uniform-disc radiance = pi/omega = 4.569e+04 unit-whites; 1.454e+09 cd/m2
+  B mean: uniform-disc radiance = pi/omega = 4.620e+04 unit-whites; 1.471e+09 cd/m2
+  routes agree within 1.11 %
+  limb-darkening law as printed: centre / disc-mean = 1.252, edge / mean = 0.000
+  centre radiance = 5.719e+04 unit-whites (the number a pixel at the disc centre must hold)
+  control: a 10 % larger diameter moves pi/omega by -14.5 %
+
+moon: E/omega = 3657 cd/m2 (quoted 3658); disc = 0.1149 unit-whites; moonlit white = 2.60e-06 unit-whites = -18.6 EV
+  route B (geometric albedo 0.12, extra-terrestrial 1361 W/m2 at 93.7 lm/W, Lambert): 0.1530 -> differs 33 %  [albedo and opposition surge dominate]
+
+night, moonless: ~1e-3 lux total [recalled from photometry texts, not opened]: 1.0e-08 unit-whites = -26.6 EV
+  Hillaire 2016 section 4.3 prints E_stars = 3e-2 W/m2; Jensen 2001 (his source) prints 3e-8 W/m2 for integrated starlight: a six-order disagreement, Jensen's number used
+
+rgba16float: max 65504.0 smallest normal 6.103515625e-05 smallest subnormal 5.960464477539063e-08
+  sun disc centre        5.400e+04 -> 5.402e+04  relative error   0.03 %
+  sun disc x 2 (EV +1)   1.080e+05 -> inf  relative error    inf %
+  full-moon disc         1.149e-01 -> 1.149e-01  relative error   0.01 %
+  moonlit white          2.600e-06 -> 2.623e-06  relative error   0.87 %
+  moonless sky           1.000e-08 -> 0 (underflow)
+  EV span, sun disc centre to moonless sky: 42.3 stops; rgba16float normal range spans 30.0 stops
+  moonlit white: subnormal spacing 5.96e-08 is 2.3 % of the value (5.4 bits); after +18.6 EV of gain the steps are 2.3 % apart
+  moonless sky 1e-8 is below the smallest subnormal 6e-8: the whole night sky is 0 in rgba16float unless light is pre-exposed

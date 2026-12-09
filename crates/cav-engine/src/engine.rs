@@ -370,6 +370,9 @@ impl Engine {
                 // Natively the world's chunks are made off the frame (TASK-S25-10).
                 let mut world = crate::world::Streaming::default();
                 world.set_background(true);
+                // The cut (TASK-S25-63) is opt-in until the owner's PC has run the gpu tier on it
+                // (the review of PR 419): `CAV_CUT=1`, or `set_cut`. The default is the clipmap.
+                world.use_cut = std::env::var_os("CAV_CUT").is_some_and(|v| v != "0");
                 world
             },
             dropped: Vec::new(),
@@ -1878,6 +1881,11 @@ impl Engine {
         if streamed {
             self.generation += 1;
         }
+        // A cut that learnt a node's error wants other chunks and bricks (and draws other nodes).
+        if self.world.take_cut_dirty() {
+            self.refresh_lods();
+            self.generation += 1;
+        }
         let arrived = self.forward.poll();
         let compared = self.compare.as_mut().is_some_and(|(_, forward)| forward.poll().0);
         if compared {
@@ -1941,11 +1949,25 @@ impl Engine {
             if self.world.step(crate::world::MAX_BUILDS_PER_POLL, f64::INFINITY) {
                 self.generation += 1;
             }
+            // The cut was completed by the step: the cameras want what it draws.
+            if self.world.take_cut_dirty() {
+                self.refresh_lods();
+                self.generation += 1;
+            }
         }
         for note in self.world.take_notes() {
             self.log.push(Level::Warn, Subsystem::Render, note);
         }
         self.world.pending() == 0
+    }
+
+    /// Whether the cameras want and draw the cut (`TASK-S25-63`) with `true`, or the clipmap, as
+    /// before the cut, with `false` (the default, unless `CAV_CUT=1` is set when the engine is
+    /// made). Not part of the scene and not journalled.
+    pub fn set_cut(&mut self, on: bool) {
+        self.world.use_cut = on;
+        self.refresh_lods();
+        self.generation += 1;
     }
 
     /// The world's streaming: what is resident and queued, its cache and its picture's bands.
@@ -2026,6 +2048,9 @@ impl Engine {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
         self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
+        // The cut each camera draws, for the renderer (the streaming wants the same nodes).
+        let world = &self.world;
+        self.lods.set_cuts(|pane| world.cut_list(pane).map(<[_]>::to_vec));
     }
 
     fn took(&mut self, (signal, reading): (bool, bool)) -> bool {
@@ -2436,6 +2461,69 @@ mod tests {
     use super::*;
     use crate::log::LogFilter;
     use cav_sim::dev;
+
+    /// An engine showing the cut test's world (no towers), the cut as `on` says.
+    fn cut_engine(on: bool) -> Engine {
+        let mut engine = Engine::new();
+        engine.apply(Command::load(crate::world::tests::cut_spec())).unwrap();
+        engine.set_cut(on);
+        engine
+    }
+
+    /// The camera pane's cut as the renderer is handed it, and as the streaming holds it.
+    fn cuts_of(engine: &Engine) -> (Option<Vec<crate::world::Entry>>, Option<Vec<crate::world::Entry>>) {
+        let drawn = engine.frame(0).unwrap().lod.and_then(|l| l.cut.clone());
+        (drawn, engine.streaming().cut_list(0).map(<[_]>::to_vec))
+    }
+
+    #[test]
+    fn the_cameras_draw_the_clipmap_unless_the_cut_is_asked_for() {
+        // Pass criterion (the review of PR 419): a new engine wants and draws the clipmap (no cut
+        // in the renderer's frame, none in the streaming) unless `CAV_CUT` is set; `set_cut(true)`
+        // gives both a cut; `set_cut(false)` takes both away again. Control: the two disagree
+        // the moment the cut is on.
+        let mut engine = Engine::new();
+        engine.apply(Command::load(crate::world::tests::cut_spec())).unwrap();
+        if std::env::var_os("CAV_CUT").is_none() {
+            assert!(!engine.streaming().use_cut, "the cut is on by default");
+            assert_eq!(cuts_of(&engine), (None, None));
+        }
+        engine.set_cut(true);
+        let (drawn, held) = cuts_of(&engine);
+        assert!(drawn.is_some() && drawn == held, "the renderer's frame does not hold the streaming's cut");
+        engine.set_cut(false);
+        assert_eq!(cuts_of(&engine), (None, None), "the clipmap is not back");
+    }
+
+    #[test]
+    fn the_renderer_is_handed_the_cut_the_streaming_wants_and_it_follows_the_camera() {
+        // Pass criterion, written first: with the cut on and the world settled (`settle_world`
+        // returns true: it can only once every provisional leaf is built, so the engine asked
+        // again after a step), the frame's cut is the streaming's, no node of it is provisional,
+        // and it differs from the first, provisional one. After a camera command (a climb to
+        // 3 km) and a settle the frame's cut is again the streaming's and has changed.
+        // Controls: an engine with the cut off holds none; the frame's cut differing from the
+        // first one shows the settle did something; the climb changing it shows it follows.
+        let mut engine = cut_engine(true);
+        let (first, _) = cuts_of(&engine);
+        let first = first.expect("a cut at once");
+        assert!(engine.settle_world(std::time::Duration::from_secs(300)), "the world did not settle");
+        assert_eq!(engine.streaming().pending(), 0);
+        let (drawn, held) = cuts_of(&engine);
+        let settled = drawn.expect("a settled cut");
+        assert_eq!(Some(&settled), held.as_ref(), "the renderer's cut is not the streaming's");
+        assert_ne!(settled, first, "the settle changed nothing: the provisional cut was final");
+        engine.run_line("camera 0 0 0 -60 25 3000").unwrap();
+        assert!(
+            engine.settle_world(std::time::Duration::from_secs(300)),
+            "the world did not settle after the move"
+        );
+        let (drawn, held) = cuts_of(&engine);
+        let climbed = drawn.expect("a cut after the move");
+        assert_eq!(Some(&climbed), held.as_ref(), "the renderer's cut is not the streaming's after the move");
+        assert_ne!(climbed, settled, "the camera moved 3 km and the cut did not");
+        assert_eq!(cuts_of(&cut_engine(false)), (None, None), "the control holds a cut");
+    }
 
     #[test]
     fn home_is_the_one_camera_move_that_undo_takes_back() {

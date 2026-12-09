@@ -612,7 +612,9 @@ impl Renderer {
             check_sizes(&things, gpu.device.limits().max_buffer_size)?;
             let draw = match frame.world {
                 Some(w) => {
-                    let list = frame.lod.and_then(|l| l.list.as_deref());
+                    // A tower's LOD view names its list; else the camera's cut (`TASK-S25-63`), when the
+                    // streaming made one; else the camera's clipmap (the control).
+                    let list = frame.lod.and_then(|l| l.list.as_deref().or(l.cut.as_deref()));
                     gpu.checked(|| {
                         world.prepare_list(
                             gpu,
@@ -646,8 +648,9 @@ impl Renderer {
         }
     }
 
-    /// The bricks' boxes the last frame marched, in pixels over the pane's (at most
-    /// [`crate::world::MAX_BRICK_OVERDRAW`]).
+    /// Legacy ray-marched brick overdraw metric (`0.0` since `TASK-S25-48` unified all world LOD
+    /// levels onto greedy-meshed `QuadArena` quads), kept so `cav bench flythrough` CSV columns
+    /// remain unchanged.
     #[must_use]
     pub fn world_marched(&self) -> f64 {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).marched

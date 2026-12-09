@@ -214,27 +214,34 @@ def fig_convergence(conv: dict) -> None:
 
 # ------------------------------------------------------------------ the shapes sweep
 
+# What Cavendish read for the shapes (scripts/shapes_tables.py from data/cavendish/): the sweep, the
+# cost model, the crossover distances and Table 7's last column come from here, not from the research.
+CAVT = DATA / "cavendish" / "tables-sweep.md"
+CAV_SRC = "data/cavendish/tables-sweep.md (scripts/shapes_tables.py, oracle/tests/shapes.rs)"
+
+
 def table_sweep() -> dict[str, object]:
-    secs = md_sections(RR / "tables-sweep.md")
+    secs = md_sections(CAVT)
     body = section(secs, "1.5 m")
-    cols = ["(a)", "(b)", "(c)", "(d)", "(e)", "(c★)", "(d★)"]
+    cols = ["(a)", "(b)", "(c)", "(d)", "(e)", "(c★)", "(d★)", "(e′)"]
     rows = [r"\begin{tabular}{lr" + "r" * len(cols) + "}", r"\toprule",
-            r"shape & signal & (a) & (b) & (c) & (d) & (e) & (c$^\star$) & (d$^\star$) \\", r"\midrule"]
+            r"shape & signal & (a) & (b) & (c) & (d) & (e) & (c$^\star$) & (d$^\star$) & (e$'$) \\", r"\midrule"]
     d_vals, c_vals, b_vals, b_orders, d_orders = [], [], [], [], []
     for r in body[1:]:
         if r[1] != "real":
             continue
         shape = r[0]
         cells = [f"{num(r[2]):+.1f}"]
-        for k, cell in enumerate(r[3:10]):
+        for k, cell in enumerate(r[3:11]):
             if not cell:
                 cells.append("")
                 continue
             v, o, _ = rms_order(cell)
-            if cols[k] == "(e)":
-                cells.append(f"$\\leq${sci(v, 0)}")
-            else:
-                cells.append(f"{sci(v)} ({o:.1f})")
+            if v != v:  # the engine refused the pieces (not run)
+                cells.append("---")
+                continue
+            # No order where the error is at the closed form's floor (fewer than three values above 1e-13).
+            cells.append(f"{sci(v)} ({o:.1f})" if o == o else sci(v))
             if shape not in ("sphere", "torus"):
                 if cols[k] == "(d)":
                     d_vals.append(v)
@@ -248,21 +255,21 @@ def table_sweep() -> dict[str, object]:
         if shape == "torus":
             rows.append(r"\midrule")
     rows += [r"\bottomrule", r"\end{tabular}"]
-    write("rr-sweep.tex", rows, "docs/research/paper-real-read/tables-sweep.md (analyse_real.py sweep)")
+    write("rr-sweep.tex", rows, CAV_SRC)
     return {"d": (min(d_vals), max(d_vals)), "c": (min(c_vals), max(c_vals)),
             "b": (min(b_vals), max(b_vals)), "b_order": (min(b_orders), max(b_orders)),
             "d_order": (min(d_orders), max(d_orders))}
 
 
 def table_cost() -> None:
-    secs = md_sections(RR / "tables-sweep.md")
-    t = section(secs, "Table 5 with the real read")
+    secs = md_sections(CAVT)
+    t = section(secs, "Table 5 by Cavendish")
     shapes = t[0][1:]
     by = {r[0]: r[1:] for r in t[1:]}
 
     def fmt(s: str) -> str:
         s = s.strip()
-        if s in ("—", "n/a", ""):
+        if s in ("—", "n/a", "n", ""):
             return "---"
         x = float(s)
         if x >= 100:
@@ -282,20 +289,21 @@ def table_cost() -> None:
         if s == "torus":
             rows.append(r"\midrule")
     rows += [r"\bottomrule", r"\end{tabular}"]
-    write("rr-cost.tex", rows, "docs/research/paper-real-read/tables-sweep.md (analyse_real.py sweep)")
+    write("rr-cost.tex", rows, CAV_SRC)
 
 
 def copy_figures() -> None:
     """The research notes' figures, in the paper's style already (Okabe-Ito, the rc above)."""
-    for src, dst in ((RR / "fig-sweep.pdf", "sweep.pdf"), (RR / "fig-bias.pdf", "bias.pdf"),
-                     (FP / "flight-phase.pdf", "flight-phase.pdf")):
+    # figures/flight-phase.pdf is drawn by scripts/flightphase.py (`make.py flight`) from Cavendish's runs;
+    # figures/sweep.pdf by scripts/shapes_tables.py.
+    for src, dst in ((RR / "fig-bias.pdf", "bias.pdf"),):
         shutil.copyfile(src, FIG / dst)
 
 
 # ------------------------------------------------------------------ distance, walking past, decimation
 
 def table_regimes() -> None:
-    secs = md_sections(RR / "tables-regimes.md")
+    secs = md_sections(CAVT)
     t = section(secs, "Table 6")
     shapes = t[0][1:]
     rows = [r"\begin{tabular}{l" + "r" * len(shapes) + "}", r"\toprule",
@@ -317,13 +325,13 @@ def table_regimes() -> None:
             cells.append(f"{a.replace('—', '---')} / {b.replace('—', '---')}")
         rows.append(f"{label} & " + " & ".join(cells) + r" \\")
     rows += [r"\bottomrule", r"\end{tabular}"]
-    write("rr-regimes.tex", rows, "docs/research/paper-real-read/tables-regimes.md (analyse_real.py regimes)")
+    write("rr-regimes.tex", rows, CAV_SRC)
 
 
 def table_walk() -> None:
     secs = md_sections(RR / "tables-regimes.md")
-    walk = section(secs, "Table 7: walking past")
-    dep = {r[0]: r[1] for r in section(secs, "Table 7's last column")[1:]}
+    walk = section(secs, "Table 7: walking past")  # the research's: the walk needs the moving-body passes (provisional)
+    dep = {r[0]: r[1] for r in section(md_sections(CAVT), "Table 7's last column")[1:]}
     mass = json.loads((RR / "data" / "walkpast.json").read_text(encoding="utf-8"))
     rows = [r"\begin{tabular}{lrrrrrrr}", r"\toprule",
             r"mesh & mass & \multicolumn{4}{c}{peak phase walking past (rad)} & poses differ & point mass off \\",

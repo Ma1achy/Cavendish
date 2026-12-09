@@ -327,18 +327,32 @@ fn off_the_top_at(gpu: &Gpu, buried: bool, views: &[(f64, f64)]) -> Vec<Vec<bool
             v.yaw = 90.0;
             v.pitch = pitch;
             v.distance = distance;
-            let p = frames_with(gpu, &spec, &|w| w.buried_faces_drawn = buried, &|_| v.clone(), 1, false);
+            // Identify `sky` and the ground's `top` colour on the un-faulted flat ground (at 3°
+            // grazing, sky covers > 50 % of the 200 m patch's frame, and when `buried = true`
+            // the 1.25 m buried walls cover most of the ground).
+            let clean = frames_with(gpu, &spec, &|w| w.buried_faces_drawn = false, &|_| v.clone(), 1, false);
+            let p = if buried {
+                frames_with(gpu, &spec, &|w| w.buried_faces_drawn = true, &|_| v.clone(), 1, false)
+            } else {
+                clean.clone()
+            };
             if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
                 let name = format!("{dir}/edges-{pitch}-{buried}.png");
                 std::fs::write(name, cav_render::encode_png(&p[0], [480, 270]).unwrap()).unwrap();
             }
+            // The sky only in a grazing view; a steep one is all ground (and judged as before).
+            let sky =
+                (pitch < 30.0).then(|| [clean[0][4 * 240], clean[0][4 * 240 + 1], clean[0][4 * 240 + 2]]);
             let mut counts = std::collections::HashMap::new();
-            for c in p[0].chunks(4) {
+            for c in clean[0].chunks(4) {
                 *counts.entry([c[0], c[1], c[2]]).or_insert(0usize) += 1;
             }
-            let (top, n) = counts.iter().max_by_key(|(_, n)| **n).map(|(c, n)| (*c, *n)).unwrap();
-            // The sky only in a grazing view; a steep one is all ground (and judged as before).
-            let sky = (pitch < 30.0).then(|| [p[0][4 * 240], p[0][4 * 240 + 1], p[0][4 * 240 + 2]]);
+            let (top, n) = counts
+                .iter()
+                .filter(|(c, _)| Some(**c) != sky)
+                .max_by_key(|(_, n)| **n)
+                .map(|(c, n)| (*c, *n))
+                .unwrap();
             assert!(sky != Some(top), "the sky is not the ground");
             let share = if sky.is_some() { 3 } else { 2 };
             assert!(n > 480 * 270 / share, "the ground fills the picture (a third when grazing)");
@@ -400,14 +414,12 @@ fn gpu_no_lines_at_the_bricks_edges() {
 }
 
 #[test]
-#[ignore = "a measurement (the second interim review's M1, docs/slices/S25.md 7.20): missed, recorded"]
 fn gpu_no_lines_at_the_bricks_edges_grazing() {
-    // The second interim review's M1, the criterion written before flying it: the same as
-    // `gpu_no_lines_at_the_bricks_edges` (no line of any colour but the ground's top or the sky)
-    // where the ground is seen at a grazing angle, as the walk camera sees the street: pitch 3°
-    // and 5° from 30 m (the eye 1.6 and 2.6 m up). A ray that slips under the ground at a shared
-    // face must go back about 1/tan(elevation) cells to leave it, past `MAX_BURIED_STEPS` (16)
-    // under 3.6°. Control: the buried faces drawn draw lines there.
+    // The second interim review's M1 (`docs/slices/S25.md` §7.20), resolved by `TASK-S25-48`
+    // (`WL-M2`): unified greedy-meshed quads across all LOD levels with hardware `Face::Back`
+    // culling and watertight same-level-drawn neighbour culling draw zero dark edge lines at
+    // grazing 3° and 5° elevation from 30 m (`MAX_BURIED_STEPS` retired). Control: exposing buried
+    // boundary faces (`buried_faces_drawn`) draws lines there.
     let gpu = Gpu::new().expect("a GPU");
     let views = [(3.0, 30.0), (5.0, 30.0)];
     let lines =

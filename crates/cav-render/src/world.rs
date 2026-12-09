@@ -1,25 +1,27 @@
-//! The world volume on the GPU (S4, `plan/REBUILD.md` §5): the near field as greedy-meshed
-//! chunks, culled by a compute pass and drawn with indirect draws; the far field as the clipmap's
-//! bricks, each ray-marched inside its box. What is drawn is what the camera's clipmap wants of
-//! what the engine has made resident ([`WorldFrame`]); this module keeps the GPU copies.
+//! The world volume on the GPU (S4, `TASK-S25-48`, `plan/REBUILD.md` §5): every LOD level `0..11`
+//! of the clipmap is greedy-meshed on the CPU into 8-byte [`QuadArena`] quads (`WL-M2`, `WL-M3`),
+//! frustum-culled on the GPU by `world_cull.wgsl`, and rasterised with hardware backface culling
+//! (`Face::Back`, negative-axis faces wound counter-clockwise) and Reversed-Z hardware Early-Z
+//! (`0` occurrences of `@builtin(frag_depth)`, `0` bytes in a GPU brick store). What is drawn is
+//! what the camera's clipmap wants of what the engine has made resident ([`WorldFrame`]); this
+//! module keeps the GPU copies.
 //!
-//! **Kernels and their CPU twins.** The culling test is [`visible`], the march is [`march`]: the
-//! same steps in `f32` as `world_cull.wgsl` and `world_common.wgsl`, held to the GPU by
-//! `gpu_world_culling_matches_the_cpu` and `gpu_brick_march_matches_the_cpu`.
+//! **Kernels and their CPU twins.** The culling test is [`visible`] (`world_cull.wgsl`), held to
+//! the GPU by `gpu_world_culling_matches_the_cpu`; the standalone ray-march reference kernel
+//! [`march`] (`world_march.wgsl` + `world_common.wgsl`) is held to the GPU by
+//! `gpu_brick_march_matches_the_cpu`.
 //!
 //! **In a page.** Everything here is core WebGPU: storage buffers read in the vertex and fragment
-//! stages, one `draw_indexed_indirect` a chunk (no multi-draw, no `first_instance`, neither of which
-//! is core), a dynamic-free bind group, `frag_depth`. The largest binding is the brick store,
-//! [`MAX_BRICK_SLOTS`] × [`BRICK_WORDS`] × 4 bytes = 34 MB, under WebGPU's 128 MiB default.
+//! stages, one `draw` over the world's `QuadArena` (or one `draw_indexed_indirect` per item under
+//! [`WorldGpu::per_chunk_draw`], with no multi-draw and no non-zero `first_instance`), and a
+//! dynamic-free bind group of two uniforms and four read-only storage buffers.
 //!
-//! **Bounded** (`docs/slices/S4.md` §3.1, rows W7 to W9): at most [`MAX_CHUNK_SLOTS`] meshes and
-//! [`MAX_WORLD_VERTICES`] vertices on the GPU, [`MAX_BRICK_SLOTS`] bricks, [`MAX_MARCH_STEPS`] steps
-//! a ray, [`MAX_MESHES_PER_DRAW`] meshes made a frame in a window (all of them for a picture taken
-//! once), each held to a [`GpuCaps`]. What does not fit is not drawn (the nearest are), and
-//! [`WorldGpu::notes`] says so: the application shows each note as a badge in the scene view's
-//! header and logs it once. At a mesh cap nothing more is meshed until what is wanted changes.
-//! The far field's work a frame is [`MAX_BRICK_OVERDRAW`] times the pane's pixels, spent on the
-//! bricks in the camera's frustum, nearest first ([`choose_bricks`]).
+//! **Bounded** (`docs/slices/S4.md` §3.1, rows W7 to W9): at most [`MAX_CHUNK_SLOTS`] level-0
+//! meshes and [`MAX_WORLD_VERTICES`] level-0 vertices on the GPU, [`MAX_BRICK_SLOTS`] coarse
+//! bricks (`levels 1..11`), [`MAX_WORLD_QUADS`] quads in [`QuadArena`], [`MAX_MESHES_PER_DRAW`]
+//! level-0 meshes made a frame in a window (all of them for a picture taken once), each held to a
+//! [`GpuCaps`]. What does not fit is not drawn (the nearest are), and [`WorldGpu::notes`] says so.
+//! At a mesh cap nothing more is meshed until what is wanted changes.
 //!
 //! **The handover** (TASK-S4-26). When the camera moves, part of the world changes level: chunks
 //! leave level 0 for a brick of level 1, bricks give way to finer ones. The streaming drops what is
@@ -119,7 +121,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::maths::Mat4;
-use cav_core::voxel::world::{BRICK_SIDE, Brick, CHUNK_CELLS, CHUNK_SIDE, ChunkCells, ChunkKey, cell_index};
+use cav_core::voxel::world::{
+    BRICK_SIDE, Brick, CHUNK_CELLS, CHUNK_SIDE, ChunkCells, ChunkKey, WorldGrid, cell_index,
+};
 use cav_gpu::Gpu;
 use cav_gpu::wgpu;
 use cav_sim::ViewSpec;
@@ -135,13 +139,18 @@ mod mesher;
 mod mesher;
 
 /// The most chunk meshes on the GPU at once.
-pub const MAX_CHUNK_SLOTS: usize = 8192;
-/// The most bricks on the GPU at once.
-pub const MAX_BRICK_SLOTS: usize = 8192;
+pub const MAX_CHUNK_SLOTS: usize = 16_384;
+/// The most coarse LOD bricks (`level >= 1`) on the GPU at once.
+pub const MAX_BRICK_SLOTS: usize = 16_384;
+/// Total GPU slot capacity across level-0 chunks (`0..MAX_CHUNK_SLOTS`) and coarse bricks
+/// (`MAX_CHUNK_SLOTS..MAX_WORLD_SLOTS`), fitting inside `u16` (`< 65_536`).
+pub const MAX_WORLD_SLOTS: usize = MAX_CHUNK_SLOTS + MAX_BRICK_SLOTS;
+const _: () = assert!(MAX_WORLD_SLOTS <= u16::MAX as usize + 1, "world slot indices fit in u16");
 /// The most vertices of chunk meshes on the GPU at once (12 bytes each).
 pub const MAX_WORLD_VERTICES: usize = 12 << 20;
-/// The most quads of chunk meshes the world's one quad buffer holds (8 bytes each, 48 MiB): twice
-/// the quads of [`MAX_WORLD_VERTICES`], for the arena's blocks are rounded up to a power of two.
+/// The most quads of chunk and coarse brick meshes the world's one quad buffer holds (8 bytes
+/// each, 48 MiB): twice the quads of [`MAX_WORLD_VERTICES`], for the arena's blocks are rounded up
+/// to a power of two.
 pub const MAX_WORLD_QUADS: usize = MAX_WORLD_VERTICES / 2;
 /// How many prepares a retired GPU copy (of a chunk or brick the streaming has let go) is kept
 /// while it stands in for nothing ([`stand_ins`]): a few frames of every pane sharing it, so
@@ -154,87 +163,12 @@ pub const MAX_MESHES_PER_DRAW: usize = 96;
 /// one thread of the build PC since TASK-S4-27, so natively [`MAX_MESHES_PER_DRAW`] binds first;
 /// in a page, which has one thread, this does (`docs/slices/S4.md` §7.10).
 pub const MESH_MILLISECONDS: f64 = 4.0;
-/// The most sub-blocks and cells one ray visits: 10 sub-blocks and 22 cells in each, and a margin.
+/// The most sub-blocks and cells one ray visits in [`march`]: 10 sub-blocks and 22 cells in each,
+/// and a margin.
 pub const MAX_MARCH_STEPS: u32 = 256;
-/// The words of one brick on the GPU: 32 768 occupancy bits, the 64-bit sub-block mask, and 64
-/// sub-block materials four to a word.
+/// The words of one brick for [`brick_words`] / [`march`]: 32 768 occupancy bits, the 64-bit
+/// sub-block mask, and 64 sub-block materials four to a word.
 pub const BRICK_WORDS: usize = 1042;
-
-/// The most pixels of bricks' boxes one frame marches, over the pane's own pixels. Every pixel of
-/// a box runs the march (it writes its own depth, so the GPU cannot skip hidden ones), so this is
-/// what bounds one submission's far-field work: a frame that would march more draws its nearest
-/// visible bricks (those in the camera's frustum: bricks behind it are never counted) and leaves
-/// the farthest out, saying so. Chosen from the flythrough over `stress-1e10` (`docs/slices/S4.md`
-/// §7.4) so that a typical frame stays well under the ~50 ms after which Windows' desktop stops
-/// answering a busy GPU. Since the frustum fix it no longer binds in that flythrough (10× the
-/// pane marched on average): the median frame is 30 ms, but 1% of frames pass 59–64 ms (worst 68
-/// ms on the build PC's GTX 1660 SUPER), and nothing but the bench's 250 ms alarm bounds them. A
-/// cap of 6 saved 1–2 ms, and the draw's time follows the pixels this estimate counts only weakly
-/// (correlation 0.13–0.17 over the flythrough's frames): where the time goes is not yet measured
-/// (`plan/IDEAS.md`, early depth for the bricks). The bench's `--max-frame-ms 250` is not this limit: it is the alarm that stops a
-/// run whose frames have gone far past it, before the desktop freezes (TDR is at 2 s).
-///
-/// The budget is a multiple of the pane's own pixels, so a 1440p pane marches up to four times
-/// what a 720p one does; per pixel the work is the same, which is what keeps the picture alike at
-/// every size, and the frame's time grows with the pane as any fill-bound pass does.
-pub const MAX_BRICK_OVERDRAW: f64 = 12.0;
-
-/// About how many pixels a brick of side `side` metres at `distance` metres from the eye covers
-/// in a pane `height` pixels high: its side over the pane's height at that distance, squared, and
-/// twice that for the box's visible faces. In an orthographic view the distance does not matter.
-#[must_use]
-pub fn brick_pixels(side: f64, distance: f64, camera: &Camera, view: &ViewSpec, height: u32) -> f64 {
-    let across = match view.projection {
-        cav_sim::Projection::Perspective => {
-            let slope = camera.half_height / camera.eye.length().max(1e-9);
-            2.0 * slope * distance.max(side)
-        }
-        cav_sim::Projection::Orthographic => 2.0 * camera.half_height,
-    };
-    let span = side / across.max(1e-9) * f64::from(height);
-    2.0 * span * span
-}
-
-/// How many of `areas` (pixels, nearest first) fit `budget` pixels together: the longest prefix
-/// whose sum is within it (none when the first alone is over).
-#[must_use]
-pub fn within_budget(areas: &[f64], budget: f64) -> usize {
-    let mut sum = 0.0;
-    areas
-        .iter()
-        .take_while(|a| {
-            sum += **a;
-            sum <= budget
-        })
-        .count()
-}
-
-/// A brick the far field might march this frame: its distance from the eye (metres), the pixels
-/// its box covers ([`brick_pixels`]) and whether its box is in the camera's frustum ([`visible`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BrickCandidate {
-    /// From the eye to the brick's centre, metres.
-    pub distance: f64,
-    /// About how many pixels its box covers.
-    pub pixels: f64,
-    /// Whether its box is in the camera's frustum.
-    pub visible: bool,
-}
-
-/// Which of `candidates` to march within `budget` pixels: the visible ones only, nearest first,
-/// the longest prefix that fits ([`within_budget`]). Returns their indices in that order, and how
-/// many visible ones were left out. A brick outside the frustum is never drawn, so it never takes
-/// a visible one's place in the budget.
-#[must_use]
-pub fn choose_bricks(candidates: &[BrickCandidate], budget: f64) -> (Vec<usize>, usize) {
-    let mut order: Vec<usize> = (0..candidates.len()).filter(|&i| candidates[i].visible).collect();
-    order.sort_by(|&a, &b| candidates[a].distance.total_cmp(&candidates[b].distance).then(a.cmp(&b)));
-    let areas: Vec<f64> = order.iter().map(|&i| candidates[i].pixels).collect();
-    let keep = within_budget(&areas, budget);
-    let left = order.len() - keep;
-    order.truncate(keep);
-    (order, left)
-}
 
 /// The caps a [`WorldGpu`] holds itself to: the constants unless a test asks for smaller
 /// ([`WorldGpu::with_caps`]).
@@ -324,7 +258,7 @@ pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
             let axis = (face / 2) as usize;
             let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
             let [a, b] = [u32::from(v[0].cell[u]), u32::from(v[0].cell[w])];
-            let width = u32::from(v[1].cell[u]) - a;
+            let width = u32::from(v[2].cell[u]) - a;
             let height = u32::from(v[2].cell[w]) - b;
             assert!(width >= 1 && height >= 1 && a < 32 && b < 32, "not greedy_mesh's quad");
             let plane = u32::from(v[0].cell[axis]);
@@ -336,8 +270,9 @@ pub fn pack_quads(mesh: &Mesh, slot: u32) -> Vec<[u32; 2]> {
         .collect()
 }
 
-/// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s order, with its slot,
-/// face and material: the CPU twin of `vs_quad`'s unpacking.
+/// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s counter-clockwise
+/// (`FrontFace::Ccw`) order, with its slot, face and material: the CPU twin of `vs_quad`'s
+/// unpacking (`WL-M2`).
 #[must_use]
 pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
     let [q, m] = quad;
@@ -355,7 +290,11 @@ pub fn unpack_quad(quad: [u32; 2]) -> [ChunkVertex; 4] {
         p[3] = ((m >> 8) & 0xFFFF) as u16;
         ChunkVertex { cell: p, attributes: [face as u8, (m & 255) as u8, (m >> 24) as u8, 0] }
     };
-    [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
+    if face & 1 == 0 {
+        [corner(0, 0), corner(0, height), corner(width, height), corner(width, 0)]
+    } else {
+        [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
+    }
 }
 
 /// The world's one buffer of quads, as blocks of a power of two quads each, each aligned to its
@@ -462,21 +401,19 @@ impl QuadArena {
     }
 }
 
-/// The world's buffers that live as long as its renderer (TASK-S25-11): written each frame with
-/// `queue.write_buffer`, their bind groups made once (with the brick store and the quad buffer).
+/// The world's buffers that live as long as its renderer (`TASK-S25-11`, `TASK-S25-48`): written
+/// each frame with `queue.write_buffer`, their bind groups made once over the unified `QuadArena`
+/// (with zero GPU brick voxel `store` or `around` buffers).
 struct Persistent {
     uniform: crate::tracked::TrackedBuffer,
     palette: crate::tracked::TrackedBuffer,
+    slots: crate::tracked::TrackedBuffer,
     /// Each material's glow (`[r, g, b, kind]`, linear, [`glow_palette`]), beside the colour
     /// palette and bound by no shader yet: the data look's passes cannot read it (TASK-S21-07).
     glow_palette: crate::tracked::TrackedBuffer,
-    origins: crate::tracked::TrackedBuffer,
     draws: crate::tracked::TrackedBuffer,
     indirect: crate::tracked::TrackedBuffer,
     cull_uniform: crate::tracked::TrackedBuffer,
-    instances: crate::tracked::TrackedBuffer,
-    /// Each brick slot's six neighbours' slots (`WorldGpu::around`), 16 bytes a slot.
-    around: crate::tracked::TrackedBuffer,
     bind_group: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
 }
@@ -696,7 +633,12 @@ fn emit_quad(
         ChunkVertex { cell: p, attributes: [face as u8, material, 0, 0] }
     };
     let first = out.vertices.len() as u32;
-    out.vertices.extend([corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]);
+    let corners = if face & 1 == 0 {
+        [corner(0, 0), corner(0, height), corner(width, height), corner(width, 0)]
+    } else {
+        [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)]
+    };
+    out.vertices.extend(corners);
     out.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
 }
 
@@ -1469,22 +1411,20 @@ fn greedy_mesh_by_cells_counted(materials: &[u8], neighbours: [Option<&[u8]>; 6]
                         }
                     }
                     let plane = slice + i32::from(positive);
-                    let corner = |du: i32, dv: i32| {
-                        let mut p = [0u16; 4];
-                        p[axis] = plane as u16;
-                        p[u] = (a + du) as u16;
-                        p[v] = (b + dv) as u16;
-                        p[3] = slot;
-                        ChunkVertex { cell: p, attributes: [face as u8, m - 1, 0, 0] }
-                    };
-                    let first = mesh.vertices.len() as u32;
-                    mesh.vertices.extend([
-                        corner(0, 0),
-                        corner(width, 0),
-                        corner(width, height),
-                        corner(0, height),
-                    ]);
-                    mesh.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+                    emit_quad(
+                        &mut mesh,
+                        face,
+                        axis,
+                        u,
+                        v,
+                        plane as u16,
+                        a as u16,
+                        b as u16,
+                        width as u16,
+                        height as u16,
+                        m - 1,
+                        slot,
+                    );
                     a += width;
                 }
             }
@@ -1678,19 +1618,26 @@ pub fn march(words: &[u32], start: [f32; 3], dir: [f32; 3], entry_face: u32) -> 
     out
 }
 
-/// A brick drawn this frame: its corner from the target and its cell (metres), its slot and level.
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+/// One GPU slot (`0..MAX_WORLD_SLOTS`) shared by `world_render.wgsl` and `world_cull.wgsl`:
+/// camera-relative lower and upper box corners in `f32` (computed in `f64` on CPU so adjacent
+/// chunks and coarse bricks share bit-exact boundary vertices with zero `f32` ULP drift), cell
+/// pitch `pitch * 2^level`, LOD `level`, region/item `tag`, `whole` flag, and stable brick hash.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
-struct BrickInstance {
-    origin: [f32; 4],
+struct GpuSlot {
+    lo_cell: [f32; 4],
+    hi_pad: [f32; 4],
     info: [u32; 4],
 }
 
-/// A neighbour's slot in the `around` table with no brick resident there (TASK-S25-20: for each
-/// slot, the slots of the brick's six neighbours at its level, −x, +x, −y, +y, −z, +z, two to a
-/// word, so the shader can follow a ray from brick to brick).
-const NO_NEIGHBOUR: u32 = 0xFFFF;
-const _: () = assert!(MAX_BRICK_SLOTS < NO_NEIGHBOUR as usize, "a brick's slot fits in 16 bits");
+/// Stable 32-bit hash of a `(level, key)` brick or chunk for world-locked seam dithering.
+#[inline]
+fn slot_brick_hash(level: u8, key: ChunkKey) -> u32 {
+    (key.x as u32).wrapping_mul(0x9E37_79B9)
+        ^ (key.y as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (key.z as u32).wrapping_mul(0xC2B2_AE35)
+        ^ u32::from(level).wrapping_mul(0x27D4_EB2F)
+}
 
 /// What the world shaders read each frame.
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1704,30 +1651,31 @@ struct WorldUniform {
     /// seams' mode (0 cut, 1 dithered, 2 the control's band on the snapped edge).
     seams: [f32; 4],
     /// The band (`seam_band`): x its start and y its width, in the finer level's bricks; z the
-    /// ring's half-width `n`.
+    /// ring's half-width `n`; w: 1 when the band is drawn in its own pass, 0 in one pass.
     band: [f32; 4],
     /// For each level k from 1, the snapped middle of level k − 1's box relative to the target
     /// (xyz, metres): where the control measures from.
     rings: [[f32; 4]; 12],
-    /// x: how many chunk draws this frame (the quad buffer's draw list).
+    /// x: how many total quad draws this frame (`draws` length); y: screen-space dither control;
+    /// z: buried boundary faces control; w: `tint_by_region` coding (0..=4).
     draws: [u32; 4],
-    /// x: the band's limit on the march ([`BandSkip`] as a number); y, z, w unused.
+    /// x: the band's fragment skip ([`BandSkip`] as a number); y: 1 to leave negative-axis faces
+    /// CW (`WL-M2` control); z, w: the target's size in pixels, for `thin_face_offset` (0, 0 leaves
+    /// thin faces as they are).
     tests: [u32; 4],
 }
 
-/// How the bricks' shader limits the march of a fragment by the seams' band (TASK-S25-29,
-/// `band_march_limit` in `world_render.wgsl`): in the band's pass, a ray whose samples in the
-/// brick are all outside the band is not marched, and one that leaves the band's end is marched
-/// only until it does; in the ready pass, a ray whose samples are all inside the band's end is
-/// not marched. Only tests choose other than [`BandSkip::AsBuilt`].
+/// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
+/// `quad_band_discard` in `world_render.wgsl`): in the band's pass, fragments whose cell columns
+/// lie wholly outside `(start, start + width)` are skipped; in the ready pass, fragments whose
+/// cell columns lie wholly inside `start + width` are skipped. Only tests choose other than
+/// [`BandSkip::AsBuilt`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BandSkip {
-    /// Limited where the ray's stretch in the brick (widened for the hit cell's column, and for
-    /// a hit followed back from a buried face) cannot be drawn: changes no pixel.
+    /// Conservative skip in `quad_band_discard`: changes no pixel.
     #[default]
     AsBuilt = 0,
-    /// Never limited (every fragment marched to the brick's far side, as before TASK-S25-29):
-    /// what the test compares with.
+    /// Never skipped: what `gpu_the_band_skip_changes_no_pixel` compares with.
     Never = 1,
     /// A planted fault, a control of the test: in the band's pass, the band's start moved out by
     /// half its width in the skip, so samples with α in (0, ½) are lost.
@@ -1735,9 +1683,306 @@ pub enum BandSkip {
     /// A planted fault: in the ready pass, the band's end moved out by half its width, so samples
     /// just past the band's end (α 1, drawn whole) are lost.
     FaultInTheReady = 3,
-    /// A planted fault: in the band's pass, the band's end moved in by half its width in the
-    /// march's limit, so samples with α in (½, 1) are lost.
+    /// A planted fault: in the band's pass, the band's end moved in by half its width, so samples
+    /// with α in (½, 1) are lost.
     FaultAtTheBandEnd = 4,
+}
+
+/// How a ready coarse brick participates in Pass 1 (`fs_chunk` vs `fs_quad_band_ready`) and
+/// Pass 2 (`fs_quad_band`, `band_runs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BandMode {
+    /// Whole brick outside `hole` (or `Seams::Off` / level 0): opaque `fs_chunk` with zero bias,
+    /// excluded from `band_runs`.
+    Opaque = 0,
+    /// `blends` brick wholly past `band.0 + band.1` (`alpha == 1` everywhere) under
+    /// `BandSkip::AsBuilt`: opaque `fs_chunk` (100 % Early-Z, zero `discard`) with
+    /// `band_ready_bias` so coplanar surfaces over `levels[k - 1]` match `BandSkip::Never`
+    /// bit-for-bit; excluded from `band_runs`.
+    SeamOpaque = 1,
+    /// Under-camera `blends` brick (`near_d < (band.0 + band.1) * finer && far_d <= band.0 * finer`,
+    /// where `alpha` is in `{0, 1}` everywhere) under `BandSkip::AsBuilt`: `fs_quad_band_ready` in
+    /// Pass 1 (discards `alpha == 0` over ready finer rings), excluded from `band_runs` (`Pass 2`).
+    BandReadyOnly = 2,
+    /// Seam-crossing `blends` brick (`near_d < (band.0 + band.1) * finer && far_d > band.0 * finer`),
+    /// or any dither-eligible brick when `BandSkip != AsBuilt` / `seams_on_the_snapped_edge` /
+    /// `band_in_one_pass`: `fs_quad_band_ready` in Pass 1 and `fs_quad_band` in `band_runs`
+    /// (`Pass 2`, when `split`).
+    BandBoth = 3,
+}
+
+impl BandMode {
+    /// True when Pass 1 must run `fs_quad_band_ready` (`alpha < 1` discard); false when Pass 1
+    /// uses opaque `fs_chunk` (`Opaque` or `SeamOpaque`).
+    #[must_use]
+    pub(crate) const fn uses_band_ready_shader(self) -> bool {
+        matches!(self, Self::BandReadyOnly | Self::BandBoth)
+    }
+
+    /// True when Pass 2 (`band_runs`, `fs_quad_band`) must draw this brick (`0 < alpha < 1`).
+    #[must_use]
+    pub(crate) const fn in_band_pass(self) -> bool {
+        matches!(self, Self::BandBoth)
+    }
+}
+
+/// For each coarse brick, which of its eight octants (bit `x + 2 y + 4 z`, the brick's own axes)
+/// hold something drawn at a finer level: the octant of the parent that each item in `items`
+/// (`(level, key)`: drawn chunks and bricks, and the finer items still being made) lies in, for
+/// every coarser ancestor. The seams' band fades a coarse brick into the finer level beneath it, so
+/// it is only meant where that level draws; where an octant holds nothing finer the band would
+/// leave a pixel undrawn (the dive's hole at frame 151: `WorldGpu::dither_without_finer_octant`),
+/// and the brick is drawn whole there (`quad_band_discard`, `GpuSlot::info.w`).
+#[must_use]
+fn finer_octants(items: impl IntoIterator<Item = (u8, ChunkKey)>) -> HashMap<(u8, ChunkKey), u8> {
+    let mut masks: HashMap<(u8, ChunkKey), u8> = HashMap::default();
+    for (level, key) in items {
+        for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+            let parent = cav_sim::world::clipmap::ancestor(level, key, to);
+            let child = cav_sim::world::clipmap::ancestor(level, key, to - 1);
+            let bit = child.x.rem_euclid(2) | (child.y.rem_euclid(2) << 1) | (child.z.rem_euclid(2) << 2);
+            *masks.entry((to, parent)).or_insert(0) |= 1u8 << bit;
+        }
+    }
+    masks
+}
+
+/// One brick or chunk of a frame's dump (`WorldGpu::dump_frame`): where it is (`lo`, `side`: the
+/// shader's view-relative space, metres) and how the frame treated it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DumpItem {
+    /// `C` a drawn level-0 chunk, `B` a brick the GPU holds, `U` an item wanted and not ready.
+    pub kind: char,
+    /// The level (0 for a chunk).
+    pub level: u8,
+    /// The key at that level.
+    pub key: ChunkKey,
+    /// The brick's low corner in view-relative metres.
+    pub lo: [f32; 3],
+    /// The brick's side in metres.
+    pub side: f32,
+    /// Bricks: wanted by the clipmap this frame (`selected`).
+    pub selected: bool,
+    /// Bricks: stands in for what is not ready.
+    pub stand_in: bool,
+    /// Bricks: in the draw order (`order`), so drawn if `quads > 0`.
+    pub in_order: bool,
+    /// Bricks: drawn whole (not dithered by the band).
+    pub whole: bool,
+    /// Bricks: the band mode, as `Debug` says it.
+    pub mode: String,
+    /// Quads of its mesh (`None`: no mesh yet).
+    pub quads: Option<u32>,
+    /// Bricks: the octant mask the shader reads.
+    pub octants: u32,
+}
+
+/// What a frame drew, for `WorldGpu::dump_frame`: the camera and every item of the draw lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameDump {
+    /// The shader's `view_proj` (columns, Reversed-Z).
+    pub view_proj: [[f32; 4]; 4],
+    /// The items.
+    pub items: Vec<DumpItem>,
+}
+
+impl FrameDump {
+    /// The dump as text, one item a line, for a file a test can read back with
+    /// [`FrameDump::from_text`].
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("V");
+        for v in self.view_proj.iter().flatten() {
+            out += &format!(" {v:e}");
+        }
+        out.push('\n');
+        for i in &self.items {
+            out += &format!(
+                "{} {} {} {} {} {:e} {:e} {:e} {:e} {} {} {} {} {} {} {}\n",
+                i.kind,
+                i.level,
+                i.key.x,
+                i.key.y,
+                i.key.z,
+                i.lo[0],
+                i.lo[1],
+                i.lo[2],
+                i.side,
+                u8::from(i.selected),
+                u8::from(i.stand_in),
+                u8::from(i.in_order),
+                u8::from(i.whole),
+                i.mode,
+                i.quads.map_or(-1, i64::from),
+                i.octants,
+            );
+        }
+        out
+    }
+
+    /// The inverse of [`FrameDump::to_text`]; `None` if a line does not parse.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let first = lines.next()?.strip_prefix("V ")?;
+        let v: Vec<f32> = first.split(' ').map(str::parse).collect::<Result<_, _>>().ok()?;
+        let mut view_proj = [[0f32; 4]; 4];
+        for (n, x) in v.iter().take(16).enumerate() {
+            view_proj[n / 4][n % 4] = *x;
+        }
+        let mut items = Vec::new();
+        for line in lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.len() != 16 {
+                return None;
+            }
+            let n = |i: usize| f[i].parse::<f32>().ok();
+            let b = |i: usize| f[i] == "1";
+            let quads = f[14].parse::<i64>().ok()?;
+            items.push(DumpItem {
+                kind: f[0].chars().next()?,
+                level: f[1].parse().ok()?,
+                key: ChunkKey::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?),
+                lo: [n(5)?, n(6)?, n(7)?],
+                side: n(8)?,
+                selected: b(9),
+                stand_in: b(10),
+                in_order: b(11),
+                whole: b(12),
+                mode: f[13].to_string(),
+                quads: u32::try_from(quads).ok(),
+                octants: f[15].parse().ok()?,
+            });
+        }
+        Some(Self { view_proj, items })
+    }
+
+    /// The items whose boxes the ray through the centre of pixel `(px, py)` of a `size` picture
+    /// crosses, nearest entry first, with the ray parameter of the entry (0 at the near plane, 1
+    /// at the far end of the ray). Reversed-Z: NDC depth 1 is the near plane. The ray goes
+    /// through the pixel's centre; a face a fraction of a pixel wide is crossed by a neighbour's
+    /// ray, so `margin` metres grow every box (use a few cells of the finest level).
+    #[must_use]
+    pub fn covering(&self, size: [u32; 2], px: u32, py: u32, margin: f32) -> Vec<(f64, &DumpItem)> {
+        let ndc_x = (f64::from(px) + 0.5) / f64::from(size[0]) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (f64::from(py) + 0.5) / f64::from(size[1]) * 2.0;
+        let m = self.view_proj.map(|c| c.map(f64::from));
+        let Some(inverse) = invert_columns(m) else { return Vec::new() };
+        let point = |z: f64| {
+            let clip = [ndc_x, ndc_y, z, 1.0];
+            let mut p = [0.0; 4];
+            for (r, p) in p.iter_mut().enumerate() {
+                *p = (0..4).map(|c| inverse[c][r] * clip[c]).sum();
+            }
+            [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+        };
+        let (a, b) = (point(1.0), point(1e-4));
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let mut hits = Vec::new();
+        for item in &self.items {
+            let (mut t0, mut t1) = (0.0f64, 1.0f64);
+            let mut inside = true;
+            for k in 0..3 {
+                let lo = f64::from(item.lo[k] - margin);
+                let hi = f64::from(item.lo[k] + item.side + margin);
+                if d[k].abs() < 1e-12 {
+                    inside &= a[k] >= lo && a[k] <= hi;
+                } else {
+                    let (u, v) = ((lo - a[k]) / d[k], (hi - a[k]) / d[k]);
+                    t0 = t0.max(u.min(v));
+                    t1 = t1.min(u.max(v));
+                }
+            }
+            if inside && t0 <= t1 {
+                hits.push((t0, item));
+            }
+        }
+        hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+        hits
+    }
+}
+
+/// The inverse of a 4 by 4 matrix given as columns (Gauss-Jordan, partial pivoting), as columns.
+fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = cols[c][r];
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for i in 0..4 {
+        let pivot = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs()))?;
+        if a[pivot][i].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(i, pivot);
+        let p = a[i][i];
+        for v in &mut a[i] {
+            *v /= p;
+        }
+        for r in 0..4 {
+            if r != i {
+                let f = a[r][i];
+                for c in 0..8 {
+                    a[r][c] -= f * a[i][c];
+                }
+            }
+        }
+    }
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c][r] = a[r][4 + c];
+        }
+    }
+    Some(out)
+}
+
+/// [`finer_octants`] of the items that are drawn: each `(level, key)` with whether it draws
+/// anything (a level-0 chunk with a mesh; a brick with a mesh and a quad). One that draws nothing,
+/// not meshed yet or without a face, is left out: it leaves no finer surface to take the place of
+/// the coarse brick's dithered samples.
+fn drawn_finer_octants(
+    items: impl IntoIterator<Item = ((u8, ChunkKey), bool)>,
+) -> HashMap<(u8, ChunkKey), u8> {
+    finer_octants(items.into_iter().filter(|(_, drawn)| *drawn).map(|(item, _)| item))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_brick_band(
+    grid: &WorldGrid,
+    band: (f64, f64),
+    centre_world: cav_core::Vec3,
+    blend: bool,
+    whole: bool,
+    seams_snapped: bool,
+    one_pass: bool,
+    band_skip: BandSkip,
+    key: (u8, ChunkKey),
+) -> BandMode {
+    if !blend || key.0 == 0 || whole {
+        return BandMode::Opaque;
+    }
+    if seams_snapped || one_pass || band_skip != BandSkip::AsBuilt {
+        return BandMode::BandBoth;
+    }
+    let b = grid.brick_box(key.0, key.1);
+    let finer = grid.brick_side(key.0 - 1);
+    let cell = grid.brick_side(key.0) / f64::from(BRICK_SIDE);
+    let margin = 0.5 * cell + 1e-3 * finer;
+    let (mut near_d, mut far_d) = (0f64, 0f64);
+    for (c, lo, hi) in [(centre_world.x, b.lo.x, b.hi.x), (centre_world.y, b.lo.y, b.hi.y)] {
+        near_d = near_d.max((lo - c).max(c - hi).max(0.0) - margin);
+        far_d = far_d.max((c - lo).abs().max((hi - c).abs()) + margin);
+    }
+    if near_d >= (band.0 + band.1) * finer {
+        BandMode::SeamOpaque
+    } else if far_d <= band.0 * finer {
+        BandMode::BandReadyOnly
+    } else {
+        BandMode::BandBoth
+    }
 }
 
 /// What the cull shader reads.
@@ -1745,10 +1990,10 @@ pub enum BandSkip {
 #[repr(C)]
 struct CullUniform {
     planes: [[f32; 4]; 6],
-    sizes: [f32; 4],
+    counts: [u32; 4],
 }
 
-/// One chunk's mesh on the GPU.
+/// One level-0 chunk's mesh on the GPU.
 struct GpuMesh {
     slot: u32,
     /// Its own vertex and index buffers: only for the per-chunk draw (`WorldGpu::per_chunk_draw`).
@@ -1760,9 +2005,24 @@ struct GpuMesh {
     count: u32,
     vertex_count: usize,
     source: Arc<ChunkCells>,
-    /// Which of its six neighbours were resident when it was made (a missing one is air): a
-    /// mesh is made again when that changes, so faces a neighbour buries are not drawn.
+    /// Which of its six level-0 neighbours were drawn when it was made: re-meshed when that
+    /// changes, so faces a same-level drawn neighbour buries are not drawn while LOD step rims
+    /// stay sealed (`WL-M2`).
     around: [bool; 6],
+}
+
+/// One coarse brick's (`level >= 1`) greedy mesh on the GPU (`TASK-S25-48`, `WL-M2`, `WL-M3`).
+struct GpuBrick {
+    slot: u32,
+    buffers: Option<(crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer)>,
+    block: Option<(u32, u8)>,
+    quads: u32,
+    count: u32,
+    source: Arc<Brick>,
+    around: [bool; 6],
+    smeared: bool,
+    cell_ref: bool,
+    per_chunk: bool,
 }
 
 /// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
@@ -1774,16 +2034,139 @@ fn facing_layer(face: usize) -> u32 {
 /// The six neighbours of a chunk, in face order (−x, +x, −y, +y, −z, +z).
 const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
 
-/// Which of `key`'s neighbours are resident in `frame`, in face order.
-fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
+/// Which of level-0 `key`'s six neighbours should occlude boundary faces (`WL-M2`):
+/// only neighbours in `occluders` (drawn at level 0 in the current or synchronous batch), unless
+/// a test fault overrides it.
+fn around_l0(
+    frame: &WorldFrame,
+    occluders: &HashSet<ChunkKey>,
+    key: ChunkKey,
+    buried_drawn: bool,
+    cull_undrawn_resident: bool,
+) -> [bool; 6] {
+    if buried_drawn {
+        return [false; 6];
+    }
     AROUND.map(|d| {
-        frame.chunks.contains_key(&ChunkKey::new(
-            key.x + i64::from(d[0]),
-            key.y + i64::from(d[1]),
-            key.z + i64::from(d[2]),
-        ))
+        let nb = ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+        if cull_undrawn_resident { frame.chunks.contains_key(&nb) } else { occluders.contains(&nb) }
     })
 }
+
+/// Level-0 chunks in `near` that already hold an up-to-date GPU mesh (or verified-empty entry).
+fn ready_l0_keys(
+    near: &[(ChunkKey, &Arc<ChunkCells>)],
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+) -> HashSet<ChunkKey> {
+    near.iter()
+        .filter_map(|&(key, cells)| {
+            let ready = meshes.contains_key(&key)
+                || empty.get(&key).is_some_and(|(made, _)| Arc::ptr_eq(made, cells));
+            ready.then_some(key)
+        })
+        .collect()
+}
+
+/// True when an existing GPU mesh (or `empty` entry) for `key` has changed `cells` or culled a
+/// boundary face (`around[f] == true`) against a neighbour that is not in `valid_l0` — meaning
+/// drawing its old GPU mesh would expose a missing boundary wall (`WL-M2`).
+fn is_unsealed_l0(
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+    key: ChunkKey,
+    cells: &Arc<ChunkCells>,
+    valid_l0: &HashSet<ChunkKey>,
+    accept_stale_meshes: bool,
+    cull_undrawn_resident: bool,
+) -> bool {
+    if accept_stale_meshes || cull_undrawn_resident {
+        return false;
+    }
+    let has_missing_wall = |around: &[bool; 6]| {
+        (0..6).any(|f| {
+            around[f] && {
+                let d = AROUND[f];
+                let nb =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                !valid_l0.contains(&nb)
+            }
+        })
+    };
+    match (meshes.get(&key), empty.get(&key)) {
+        (Some(mesh), _) => !Arc::ptr_eq(&mesh.source, cells) || has_missing_wall(&mesh.around),
+        (None, Some((made, then))) if Arc::ptr_eq(made, cells) => has_missing_wall(then),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn to_mesh_with<'f>(
+    meshes: &HashMap<ChunkKey, GpuMesh>,
+    empty: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
+    near: &[(ChunkKey, &'f Arc<ChunkCells>)],
+    occluders: &HashSet<ChunkKey>,
+    frame: &WorldFrame,
+    eye: cav_core::Vec3,
+    buried_drawn: bool,
+    cull_undrawn_resident: bool,
+) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
+    let Some(grid) = frame.grid else { return Vec::new() };
+    let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
+        .iter()
+        .filter_map(|&(key, cells)| {
+            let now = around_l0(frame, occluders, key, buried_drawn, cull_undrawn_resident);
+            let stale = match (meshes.get(&key), empty.get(&key)) {
+                (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
+                (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
+                _ => false,
+            };
+            let missing = !meshes.contains_key(&key)
+                && empty.get(&key).is_none_or(|(made, _)| !Arc::ptr_eq(made, cells));
+            (missing || stale).then(|| (stale, (grid.chunk_box(key).centre() - eye).length(), key, cells))
+        })
+        .collect();
+    todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    todo
+}
+
+/// Computes the maximal subset of `staged` whose `then[f] == true` neighbours all lie in
+/// `ready_now ∪ promotable`, so background-meshed L0 waves commit atomically without ever drawing
+/// an unbacked culled wall.
+fn promotable_staged_keys(
+    staged: &HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)>,
+    ready_now: &HashSet<ChunkKey>,
+) -> Vec<ChunkKey> {
+    let mut promotable: HashSet<ChunkKey> = staged.keys().copied().collect();
+    loop {
+        let before = promotable.len();
+        let snap = promotable.clone();
+        promotable.retain(|key| {
+            let (_, then, _) = &staged[key];
+            (0..6).all(|f| {
+                if !then[f] {
+                    return true;
+                }
+                let d = AROUND[f];
+                let nb =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                ready_now.contains(&nb) || snap.contains(&nb)
+            })
+        });
+        if promotable.len() == before {
+            break;
+        }
+    }
+    let mut keys: Vec<ChunkKey> = promotable.into_iter().collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// How many frames running the camera and the world must be the same for the seams' band to go
+/// (half a second at 60 frames a second): the view is at rest, every level swap has finished, and
+/// each brick is drawn whole. The band cross-fades levels while the camera moves; at rest it is
+/// only noise along a coarse silhouette.
+pub const REST_FRAMES: u32 = 30;
 
 /// The one stencil value every ready item and stand-in is given under the control
 /// [`WorldGpu::one_stencil_value`] (the rule of TASK-S25-21). As built, each stand-in region has
@@ -1792,11 +2175,11 @@ fn around(frame: &WorldFrame, key: ChunkKey) -> [bool; 6] {
 pub const STAND_IN_STENCIL: u32 = 1;
 
 /// The stencil value a ready item near no stand-in writes (TASK-S25-27): not 0, so that 0 says a
-/// sample nothing ready drew, where the seams' band pass ([`WorldPipelines`]' `brick_band`)
+/// sample nothing ready drew, where the seams' band pass ([`WorldPipelines`]' `quads_band`)
 /// draws nothing; stand-in regions are 1 to [`cav_sim::world::clipmap::MAX_STAND_IN_GROUPS`].
 pub const READY_STENCIL: u32 = 255;
 
-/// The pipelines of the world: made once per device with the renderer's.
+/// The pipelines of the world: made once per device with the renderer's (`TASK-S25-48`, `WL-M2`).
 #[derive(Debug)]
 pub struct WorldPipelines {
     layout: wgpu::BindGroupLayout,
@@ -1805,27 +2188,24 @@ pub struct WorldPipelines {
     /// What group 1 is when no light volume is set: `on = 0`, so nothing is read.
     light_dummy: wgpu::BindGroup,
     chunk: wgpu::RenderPipeline,
-    quads: wgpu::RenderPipeline,
-    brick: wgpu::RenderPipeline,
-    /// The same three for the stand-ins (TASK-S25-21): drawn after everything ready, only on
-    /// the samples whose stencil is not the stand-in's own region (TASK-S25-23).
+    chunk_seam_opaque: wgpu::RenderPipeline,
+    chunk_band_ready: wgpu::RenderPipeline,
+    chunk_band: wgpu::RenderPipeline,
     chunk_stand_in: wgpu::RenderPipeline,
+    quads: wgpu::RenderPipeline,
+    quads_seam_opaque: wgpu::RenderPipeline,
+    quads_band_ready: wgpu::RenderPipeline,
+    quads_band: wgpu::RenderPipeline,
     quads_stand_in: wgpu::RenderPipeline,
-    brick_stand_in: wgpu::RenderPipeline,
-    /// The seams' band (TASK-S25-27): the band's bricks again, after everything ready, drawing
-    /// only their samples in the band, dithered, and only where something ready drew (the
-    /// stencil not 0); the ready pass leaves those samples out. So a coarse silhouette's surplus
-    /// past the finer level's is never dithered against the sky.
-    brick_band: wgpu::RenderPipeline,
     /// Around the band's pass, over the whole pane and only where the stencil is 0 (nothing
-    /// drawn): the depth set to the nearest, so that no band sample passes there, and back to
-    /// the cleared farthest after it. Nothing else draws a sample's depth without marking its
-    /// stencil (`renderer`: the ground and bodies mark it), so the restore is exact.
+    /// drawn): fixed-function clip depth set to `1.0` (nearest in Reversed-Z) so no band sample
+    /// passes `Greater`, and restored to `0.0` (farthest) after it.
     depth_near: wgpu::RenderPipeline,
     /// See `depth_near`.
     depth_far: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
+    cull_mode: Option<wgpu::Face>,
 }
 
 /// The colours the world is tinted in by level (`overlay level`, `overlay bands`), linear light:
@@ -1850,15 +2230,85 @@ pub const fn band_colour(level: u8) -> [f32; 3] {
     BANDS[(level % 8) as usize]
 }
 
-/// The render module's source: its own part and the march it shares with the parity kernel.
+/// Half-width of the in-plane micro-skirt, in cells (`8e-3`): `pad_quad_tangent` in
+/// `world_render.wgsl` moves each quad corner this far outwards along the quad's own plane, so
+/// the `16.8` fixed-point snapping of a T-junction cannot open a crack. A test reads the WGSL
+/// literal and checks it equals this constant, so the two cannot drift apart.
+pub const TANGENT_PAD: f32 = 8.0e-3;
+
+/// A quad thinner than this many pixels across (and at least [`THIN_LONG_MIN`] long) is widened to
+/// it: `THIN_TARGET` in `world_render.wgsl` (a test reads the literal).
+pub const THIN_TARGET: f32 = 1.05;
+/// The shortest, in pixels, a thin quad is widened: `THIN_LONG_MIN` in the shader.
+pub const THIN_LONG_MIN: f32 = 1.5;
+/// The relative depth a widened quad is moved back, so a real surface beside it wins:
+/// `THIN_PUSH` in the shader.
+pub const THIN_PUSH: f32 = 5.0e-5;
+
+/// The Rust twin of `thin_face_offset` in `world_render.wgsl`: the screen offset, pixels, of corner
+/// `(cx, cy)` (`px[cx + 2 cy]`, the quad's four corners in pixels) that widens a quad seen nearly
+/// edge-on to [`THIN_TARGET`] pixels across its long axis. A face nearly edge-on is thinner than a
+/// pixel and can fall between the pixel centres, which leaves a hole where nothing is behind it
+/// (a silhouette, a level's interface). Zero for a quad that is wide enough or too short.
+#[must_use]
+pub fn thin_face_offset(px: [[f32; 2]; 4], cx: u32, cy: u32) -> [f32; 2] {
+    let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
+    let dot = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+    let eu = sub(px[1], px[0]);
+    let ev = sub(px[2], px[0]);
+    let mut long_axis = eu;
+    if dot(ev, ev) > dot(long_axis, long_axis) {
+        long_axis = ev;
+    }
+    let long_length = dot(long_axis, long_axis).sqrt();
+    if long_length < THIN_LONG_MIN {
+        return [0.0, 0.0];
+    }
+    let dir = [long_axis[0] / long_length, long_axis[1] / long_length];
+    let perp = [-dir[1], dir[0]];
+    let across = {
+        let t: Vec<f32> = px.iter().map(|p| dot(*p, perp)).collect();
+        t.iter().copied().fold(f32::MIN, f32::max) - t.iter().copied().fold(f32::MAX, f32::min)
+    };
+    if across >= THIN_TARGET {
+        return [0.0, 0.0];
+    }
+    let mid = |a: [f32; 2], b: [f32; 2]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    let u_long = dot(eu, eu) >= dot(ev, ev);
+    let gap = if u_long {
+        sub(mid(px[2], px[3]), mid(px[0], px[1]))
+    } else {
+        sub(mid(px[1], px[3]), mid(px[0], px[2]))
+    };
+    let mut side = if u_long { cy as f32 * 2.0 - 1.0 } else { cx as f32 * 2.0 - 1.0 };
+    if dot(gap, perp) < 0.0 {
+        side = -side;
+    }
+    let k = side * 0.5 * (THIN_TARGET - across);
+    [perp[0] * k, perp[1] * k]
+}
+
+/// Writes `vertex.attributes[2]` of the four corners of one quad of a [`greedy_mesh`] mesh: bit 0
+/// is set where the corner lies at the larger `u` of the quad, bit 1 where it lies at the larger
+/// `v` (`u`, `v` the two axes after the face's own, in cyclic order). `vs_chunk` reads it to push
+/// each corner out by [`TANGENT_PAD`]; `vs_quad` derives the same bits from the packed quad. The
+/// per-chunk path (`make_buffers`) and the tests both call this one function.
+pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
+    let face = quad[0].attributes[0];
+    let axis = usize::from(face / 2);
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let (u0, v0) = (quad[0].cell[u], quad[0].cell[v]);
+    for vertex in quad {
+        vertex.attributes[2] = u8::from(vertex.cell[u] > u0) | (u8::from(vertex.cell[v] > v0) << 1);
+    }
+}
+
+/// The unified world render module's WGSL source: `world_render.wgsl` (`0` `frag_depth`, `0`
+/// ray-marched brick shaders, so no `world_common.wgsl` march helpers) plus the light volume's
+/// fetch (bind group 1, `light_fetch.wgsl`).
 #[must_use]
 pub fn render_source() -> String {
-    format!(
-        "{}\n{}\n{}",
-        include_str!("world_render.wgsl"),
-        include_str!("world_common.wgsl"),
-        crate::light_volume::fetch_source()
-    )
+    format!("{}\n{}", include_str!("world_render.wgsl"), crate::light_volume::fetch_source())
 }
 
 /// The parity kernel's source: the march in a compute shader.
@@ -1868,6 +2318,12 @@ pub fn march_source() -> String {
 }
 
 impl WorldPipelines {
+    /// Hardware face-culling mode configured on all world quad and chunk pipelines (`WL-M2`).
+    #[must_use]
+    pub const fn world_cull_mode(&self) -> Option<wgpu::Face> {
+        self.cull_mode
+    }
+
     /// The layout of bind group 1, which the light volume's fetch group must have.
     #[must_use]
     pub fn light_layout(&self) -> &wgpu::BindGroupLayout {
@@ -1908,8 +2364,6 @@ impl WorldPipelines {
                 entry(3, storage),
                 entry(4, storage),
                 entry(5, storage),
-                entry(6, storage),
-                entry(7, storage),
             ],
         });
         let light_layout = crate::light_volume::fetch_layout(device);
@@ -1940,6 +2394,7 @@ impl WorldPipelines {
             let f = face(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep);
             wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
         };
+        #[allow(clippy::too_many_arguments)]
         let pipeline = |label: &str,
                         vs: &str,
                         fs: &str,
@@ -1947,6 +2402,7 @@ impl WorldPipelines {
                         cull: Option<wgpu::Face>,
                         stencil: &wgpu::StencilState,
                         depth_compare: wgpu::CompareFunction,
+                        bias: wgpu::DepthBiasState,
                         colour: wgpu::ColorWrites| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -1963,7 +2419,7 @@ impl WorldPipelines {
                     depth_write_enabled: Some(true),
                     depth_compare: Some(depth_compare),
                     stencil: stencil.clone(),
-                    bias: wgpu::DepthBiasState::default(),
+                    bias,
                 }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
@@ -1986,15 +2442,54 @@ impl WorldPipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &vertex_attributes,
         };
-        let (greater_equal, all) = (wgpu::CompareFunction::GreaterEqual, wgpu::ColorWrites::ALL);
+        let world_cull = Some(wgpu::Face::Back);
+        let zero_bias = wgpu::DepthBiasState::default();
+        let band_ready_bias = wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 1e-4 };
+        let band_bias = wgpu::DepthBiasState { constant: 4, slope_scale: 1.5, clamp: 1e-4 };
+        let (greater_equal, greater, all) =
+            (wgpu::CompareFunction::GreaterEqual, wgpu::CompareFunction::Greater, wgpu::ColorWrites::ALL);
         let chunk = pipeline(
             "world chunks",
             "vs_chunk",
             "fs_chunk",
             Some(vertices()),
-            None,
+            world_cull,
             &marks,
             greater_equal,
+            zero_bias,
+            all,
+        );
+        let chunk_seam_opaque = pipeline(
+            "world chunks, seam opaque",
+            "vs_chunk",
+            "fs_chunk",
+            Some(vertices()),
+            world_cull,
+            &marks,
+            greater_equal,
+            band_ready_bias,
+            all,
+        );
+        let chunk_band_ready = pipeline(
+            "world chunks, band ready",
+            "vs_chunk",
+            "fs_quad_band_ready",
+            Some(vertices()),
+            world_cull,
+            &marks,
+            greater_equal,
+            band_ready_bias,
+            all,
+        );
+        let chunk_band = pipeline(
+            "world chunks, the seams' band",
+            "vs_chunk",
+            "fs_quad_band",
+            Some(vertices()),
+            world_cull,
+            &marks,
+            greater,
+            band_bias,
             all,
         );
         let chunk_stand_in = pipeline(
@@ -2002,68 +2497,94 @@ impl WorldPipelines {
             "vs_chunk",
             "fs_chunk",
             Some(vertices()),
-            None,
+            world_cull,
             &unmarked,
             greater_equal,
+            zero_bias,
             all,
         );
-        // The chunks from the one quad buffer (TASK-S25-11): no vertex buffer, the corners pulled.
-        let quads = pipeline("world quads", "vs_quad", "fs_chunk", None, None, &marks, greater_equal, all);
+        // Unified quad buffer across all LOD levels `0..11` (`TASK-S25-11`, `TASK-S25-48`):
+        // no vertex buffer, corners pulled in `vs_quad` with hardware `Face::Back` culling.
+        let quads = pipeline(
+            "world quads",
+            "vs_quad",
+            "fs_chunk",
+            None,
+            world_cull,
+            &marks,
+            greater_equal,
+            zero_bias,
+            all,
+        );
+        let quads_seam_opaque = pipeline(
+            "world quads, seam opaque",
+            "vs_quad",
+            "fs_chunk",
+            None,
+            world_cull,
+            &marks,
+            greater_equal,
+            band_ready_bias,
+            all,
+        );
+        let quads_band_ready = pipeline(
+            "world quads, band ready",
+            "vs_quad",
+            "fs_quad_band_ready",
+            None,
+            world_cull,
+            &marks,
+            greater_equal,
+            band_ready_bias,
+            all,
+        );
+        // Strictly `Greater` in Reversed-Z (`d > 1.0` impossible on `depth_near`'s `1.0` sky mask,
+        // while `+4` forward bias cleanly overwrites coplanar ready fine levels).
+        let quads_band = pipeline(
+            "world quads, the seams' band",
+            "vs_quad",
+            "fs_quad_band",
+            None,
+            world_cull,
+            &marks,
+            greater,
+            band_bias,
+            all,
+        );
         let quads_stand_in = pipeline(
             "world quads, stand-ins",
             "vs_quad",
             "fs_chunk",
             None,
-            None,
+            world_cull,
             &unmarked,
             greater_equal,
-            all,
-        );
-        // Back faces: the march starts where the ray enters the box, or at the eye inside it.
-        let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
-        let instances = || wgpu::VertexBufferLayout {
-            array_stride: size_of::<BrickInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &attributes,
-        };
-        let brick = pipeline(
-            "world bricks",
-            "vs_brick",
-            "fs_brick",
-            Some(instances()),
-            Some(wgpu::Face::Front),
-            &marks,
-            greater_equal,
-            all,
-        );
-        let brick_stand_in = pipeline(
-            "world bricks, stand-ins",
-            "vs_brick",
-            "fs_brick",
-            Some(instances()),
-            Some(wgpu::Face::Front),
-            &unmarked,
-            greater_equal,
-            all,
-        );
-        // Greater or equal in Reversed-Z, as the ready pass (a coarse level's flat ground at the
-        // finer one's depth is dithered over it); never over `depth_near`'s 1.0, as the band's
-        // samples are clamped at or below `MAX_BAND_DEPTH < 1.0`.
-        let brick_band = pipeline(
-            "world bricks, the seams' band",
-            "vs_brick",
-            "fs_brick_band",
-            Some(instances()),
-            Some(wgpu::Face::Front),
-            &marks,
-            greater_equal,
+            zero_bias,
             all,
         );
         let (none, always) = (wgpu::ColorWrites::empty(), wgpu::CompareFunction::Always);
-        let depth_near =
-            pipeline("world depth near", "vs_full", "fs_depth_near", None, None, &unwritten, always, none);
-        let depth_far =
-            pipeline("world depth far", "vs_full", "fs_depth_far", None, None, &unwritten, always, none);
+        let depth_near = pipeline(
+            "world depth near",
+            "vs_full_near",
+            "fs_depth_only",
+            None,
+            None,
+            &unwritten,
+            always,
+            zero_bias,
+            none,
+        );
+        let depth_far = pipeline(
+            "world depth far",
+            "vs_full_far",
+            "fs_depth_only",
+            None,
+            None,
+            &unwritten,
+            always,
+            zero_bias,
+            none,
+        );
 
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world cull"),
@@ -2108,21 +2629,26 @@ impl WorldPipelines {
             light_layout,
             light_dummy,
             chunk,
-            quads,
-            brick,
+            chunk_seam_opaque,
+            chunk_band_ready,
+            chunk_band,
             chunk_stand_in,
+            quads,
+            quads_seam_opaque,
+            quads_band_ready,
+            quads_band,
             quads_stand_in,
-            brick_stand_in,
-            brick_band,
             depth_near,
             depth_far,
             cull_layout,
             cull,
+            cull_mode: world_cull,
         }
     }
 }
 
-/// The world's GPU copies: chunk meshes and the brick store, keyed by what they were made from.
+/// The world's GPU copies: level-0 chunk meshes and coarse LOD brick meshes (`levels 1..11`),
+/// unified into one [`QuadArena`] (`TASK-S25-48`, `WL-M2`, `WL-M3`).
 ///
 /// One is shared by every pane of a renderer: [`Self::notes`], [`Self::incomplete`] and
 /// [`Self::marched`] describe the last pane prepared.
@@ -2134,28 +2660,23 @@ pub struct WorldGpu {
     world: u64,
     meshes: HashMap<ChunkKey, GpuMesh>,
     /// Chunks whose mesh is empty (buried whole), by what they were made from and which
-    /// neighbours were resident then.
+    /// same-level drawn neighbours were present then.
     empty: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])>,
     free_meshes: Vec<u32>,
     /// When a mesh cap stopped the meshing: a fingerprint of what was wanted then (the chunks
-    /// to mesh, the vertices and slots in use) and the note said. While the same is wanted,
-    /// nothing is meshed again (the meshes would be thrown away again); a freed slot, fewer
-    /// vertices or another set of chunks starts it again.
+    /// to mesh, the vertices and slots in use) and the note said.
     full: Option<(u64, Vec<String>)>,
-    /// How many chunk meshes have been made (for tests: a frame at a cap makes none).
+    /// How many level-0 chunk meshes have been made (for tests: a frame at a cap makes none).
     pub meshed: u64,
     /// How long the last prepare spent making meshes and their buffers, milliseconds (for the
     /// flythrough's trace).
     pub mesh_ms: f64,
     vertices: usize,
-    bricks: HashMap<(u8, ChunkKey), (u32, Arc<Brick>)>,
-    /// True when `bricks` has changed since the neighbours' table was last written.
-    around_stale: bool,
+    bricks: HashMap<(u8, ChunkKey), GpuBrick>,
     /// True while the glow palette buffer holds a frame's glow (TASK-S21-07): a frame with none
     /// then clears it once; a scene that never glows never writes it.
     glow_uploaded: bool,
     free_bricks: Vec<u32>,
-    store: Option<crate::tracked::TrackedBuffer>,
     /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
     arena: Option<crate::tracked::TrackedBuffer>,
     quads: QuadArena,
@@ -2165,123 +2686,112 @@ pub struct WorldGpu {
     /// chunks, its near set and the meshes held), and how many meshes have been let go.
     idle: Option<u64>,
     dropped: u64,
-    /// True to draw each chunk from its own buffers with its own indirect draw, as S4 to S25-10
-    /// did: the reference of `gpu_the_world_draws_the_same_from_one_buffer` (TASK-S25-11). Set
-    /// before anything is drawn; never in the application.
+    /// True to draw each chunk and coarse brick from its own buffers with its own indirect draw,
+    /// as S4 to S25-10 did: the reference of `gpu_the_world_draws_the_same_from_one_buffer`.
     pub per_chunk_draw: bool,
-    /// True to build chunk meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
-    /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`
-    /// (`WL-M1`). Set before anything is drawn; never in the application.
+    /// True to build meshes with the cell-by-cell reference mesher (`greedy_mesh_by_cells`)
+    /// instead of [`greedy_mesh_chunk`], for `gpu_wl_m1_bitwise_greedy_mesh_six_axis_views`.
     pub cell_mesher_reference: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
     pub incomplete: bool,
-    /// The bricks' boxes marched last frame, in pixels over the pane's pixels (at most
-    /// [`MAX_BRICK_OVERDRAW`]).
+    /// Legacy ray-marched overdraw metric (`0.0` since `TASK-S25-48`).
     pub marched: f64,
-    /// What the last frame drew of the world, by `(level, key)`: the near chunks with a mesh (or
-    /// meshed empty, buried whole: ready, with nothing to show), then the bricks marched. The
-    /// chunks are drawn whether or not they are in the frustum (the GPU culls them); the bricks
-    /// only when they are. For tests of what a moving camera keeps on screen and for the level tint's
-    /// legend (its levels); not for drawing.
+    /// What the last frame drew of the world, by `(level, key)`.
     pub drawn: Vec<(u8, ChunkKey)>,
-    /// GPU copies of what the streaming no longer holds, by `(level, key)` (they stay in
-    /// `meshes` and `bricks`), and for how many prepares each has not stood in for anything
-    /// ([`stand_ins`]).
+    /// GPU copies of what the streaming no longer holds, by `(level, key)`, and for how many
+    /// prepares each has not stood in for anything ([`stand_ins`]).
     retired: HashMap<(u8, ChunkKey), u32>,
     /// True to measure the seams' band from each finer ring's snapped middle and end it at the
-    /// snapped edge: the control arm of `gpu_ring_seams_are_hidden` (the band then jumps when the
-    /// ring snaps). Never set it otherwise.
+    /// snapped edge: the control arm of `gpu_ring_seams_are_hidden`.
     pub seams_on_the_snapped_edge: bool,
-    /// True to draw no stand-ins: the handover as it was before TASK-S4-26, for the control arm
-    /// of the test that holds it (`gpu_a_moving_camera_never_loses_what_it_drew`). Never set it
-    /// otherwise.
+    /// True to draw no stand-ins (`gpu_a_moving_camera_never_loses_what_it_drew` control).
     pub without_stand_ins: bool,
-    /// True to draw in stand-in only what this renderer already has a copy of, as before
-    /// TASK-S25-17, not a brick the streaming holds that was never drawn here (one that comes
-    /// into view as the camera turns): a control arm of `gpu_no_holes_while_flying`. Never set it
-    /// otherwise.
+    /// True to draw in stand-in only what this renderer already has a copy of
+    /// (`gpu_no_holes_while_flying` control).
     pub without_resident_stand_ins: bool,
-    /// True to dither a stand-in brick in the seams' band like any other, as before
-    /// TASK-S25-17, so that inside the finer ring it stands in for it is not drawn at all: a
-    /// control arm of `gpu_no_holes_while_flying`. Never set it otherwise.
+    /// True to dither a stand-in brick in the seams' band like any other
+    /// (`gpu_no_holes_while_flying` control).
     pub stand_ins_dithered: bool,
-    /// When set, a frame makes at most this many meshes (and at most [`MAX_MESHES_PER_DRAW`])
-    /// with no limit of time, so that what is drawn does not depend on the machine's speed: for
-    /// tests that fly a camera (`gpu_no_holes_while_flying_*`). Never set it in the application,
-    /// whose frame is held to [`MESH_MILLISECONDS`].
+    /// When set, a frame makes at most this many level-0 meshes with no limit of time.
     pub meshes_a_frame: Option<usize>,
-    /// True to take in a mesh made off the frame whatever its chunk and neighbours are now: the
-    /// control of `gpu_a_mesh_made_from_old_neighbours_is_made_again` (the S25 interim review's
-    /// M3). Never set it otherwise.
+    /// True to take in a mesh made off the frame whatever its chunk and neighbours are now
+    /// (`gpu_a_mesh_made_from_old_neighbours_is_made_again` control).
     pub accept_stale_meshes: bool,
-    /// True to read every chunk's quads one quad on in the quad buffer in the one-buffer draw: the
-    /// control of `gpu_the_world_draws_the_same_from_one_buffer` (the S25 interim review's M5).
-    /// Never set it otherwise.
+    /// True to read every draw's quads one quad on in the quad buffer
+    /// (`gpu_the_world_draws_the_same_from_one_buffer` control).
     pub draw_offsets_off_by_one: bool,
-    /// True to fix the seams' dither in the screen (S5's 4×4 pattern) rather than on the world's
-    /// cells: the control of `gpu_the_seams_dither_does_not_crawl` (TASK-S25-19). Never set it
-    /// otherwise.
+    /// True to fix the seams' dither in the screen (`gpu_the_seams_dither_does_not_crawl` control).
     pub dither_in_the_screen: bool,
-    /// True to dither a brick in the seams' band even where nothing finer is drawn under it, as
-    /// before TASK-S25-19: the control of the climbing and diving flights. Never set it
-    /// otherwise.
+    /// True to dither a brick in the seams' band even where nothing finer is drawn under it.
     pub band_dithered_without_finer: bool,
-    /// True to dither the seams' band in the one pass of the ready bricks, as before TASK-S25-27:
-    /// a coarse brick's dithered samples drawn wherever they fall, also where nothing finer is
-    /// drawn (a silhouette's surplus against the sky). The control of the band's own pass (G1 at
-    /// the world's edge, `gpu_the_band_is_drawn_only_over_what_is_drawn`). Never set it otherwise.
+    /// True to dither the seams' band in the ready pass (`gpu_the_band_is_drawn_only_over_what_is_drawn` control).
     pub band_in_one_pass: bool,
-    /// True to leave the seams' band pass out: the band's samples then drawn by no pass. What
-    /// `gpu_the_band_is_drawn_only_over_what_is_drawn` compares a frame with. Never set it
-    /// otherwise.
+    /// True to leave the seams' band pass out (`gpu_the_band_is_drawn_only_over_what_is_drawn`).
     pub band_pass_skipped: bool,
-    /// How the bricks' shader limits a fragment's march by the seams' band (TASK-S25-29,
-    /// `band_march_limit` in `world_render.wgsl`). [`BandSkip::AsBuilt`] but in the test
-    /// that holds the skip changes no pixel (`gpu_the_band_skip_changes_no_pixel`) and its control.
+    /// For tests: true to leave out the sky mask around the band's own pass (`depth_near`,
+    /// `depth_far`), so that it draws where nothing ready was drawn too: the pixels a hole shows
+    /// are the band's fragments lost to the mask, and the sky's fringe is drawn as well.
+    pub band_pass_over_the_sky: bool,
+    /// True when the caller draws a still picture (a one-shot render): at rest from the first
+    /// frame, no brick dithered.
+    pub at_rest: bool,
+    /// For tests, the control of the rest rule: true to keep the seams' band over a camera that
+    /// has not moved (the dithered fringe the owner saw on the town at 400 m).
+    pub never_at_rest: bool,
+    /// How many frames running the camera and the world have been the same ([`REST_FRAMES`]).
+    rest_frames: u32,
+    /// The camera of the last frame, for [`Self::rest_frames`].
+    rest_camera: Option<(cav_core::Vec3, Mat4)>,
+    /// How the seam band's shaders skip fragments outside the band (`gpu_the_band_skip_changes_no_pixel`).
     pub band_skip: BandSkip,
-    /// True to draw a face a neighbouring brick buries, as before TASK-S25-20: the control of
-    /// `gpu_no_lines_at_the_bricks_edges` (thin dark lines where two bricks meet). Never set it
-    /// otherwise.
+    /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
     pub buried_faces_drawn: bool,
-    /// True to leave the stand-ins out of the frame's drawn bricks: what the detector of
-    /// `gpu_no_stand_in_over_what_is_ready` compares a frame with. Never set it otherwise.
+    /// True to leave negative-axis (`-X`, `-Y`, `-Z`) faces clockwise in `vs_quad`, causing
+    /// `Face::Back` to cull all negative-axis walls (`WL-M2` control).
+    pub cw_negative_faces: bool,
+    /// True to cull boundary faces against resident-but-undrawn chunks/bricks across LOD steps,
+    /// leaking T-junction cracks (`WL-M2` control).
+    pub cull_against_undrawn_resident: bool,
+    /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
+    /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
+    pub cull_against_dithered: bool,
+    /// For tests: true to record the next prepared frame's draw lists in [`WorldGpu::frame_dump`].
+    pub dump_frame: bool,
+    /// The last frame's draw lists, when [`WorldGpu::dump_frame`] was set for it.
+    pub frame_dump: Option<FrameDump>,
+    /// True to dither a coarse brick's band over every octant, also where nothing finer is drawn
+    /// (what the band did before `finer_octants`: `gpu_no_holes_flying_fast_*` finds its pinholes).
+    pub dither_without_finer_octant: bool,
+    /// True to leave faces seen nearly edge-on as they are, thinner than a pixel (control of
+    /// `thin_face_offset`: the holes `gpu_holes` found along a silhouette on the owner's GPU).
+    pub thin_faces_unwidened: bool,
+    /// True to mesh coarse bricks (`level >= 1`) from their `4×4×4` (`8³`-cell) sub-block material
+    /// table (`brick.materials`) instead of exact per-cell `brick.cells` (`WL-M3` control).
+    pub smear_coarse_subblock_materials: bool,
+    /// True to leave the stand-ins out of the frame's drawn items (`gpu_no_stand_in_over_what_is_ready`).
     pub stand_ins_hidden: bool,
-    /// True to draw the stand-ins over what is ready, as before TASK-S25-21 (their samples not
-    /// tested against the ready items' stencil): the control of
-    /// `gpu_no_stand_in_over_what_is_ready`. Never set it otherwise.
+    /// True to draw stand-ins without testing the ready items' stencil (`gpu_no_stand_in_over_what_is_ready` control).
     pub stand_ins_over_the_ready: bool,
-    /// True to give every ready item and every stand-in one stencil value, as from TASK-S25-21
-    /// to TASK-S25-23: a stand-in then draws nowhere a ready item drew, not even in front of a
-    /// ready item far behind it. The control of `gpu_a_stand_in_in_front_of_the_ready_is_drawn`.
-    /// Never set it otherwise.
+    /// True to give every ready item and every stand-in one stencil value (`gpu_a_stand_in_in_front_of_the_ready_is_drawn` control).
     pub one_stencil_value: bool,
-    /// For tests: 1 or 2 to draw every world item flat in a colour that says its stand-in region
-    /// and whether it stands in ([`region_tag`], [`tag_colour`]; two codings, the second each
-    /// level inverted, so that a pixel blended from two items is told by the codings disagreeing).
-    /// 0, the default, draws the world. Never set it otherwise.
+    /// For tests: 1 to 4 to draw every world item flat in its region or item tag colour.
     pub tint_by_region: u32,
-    /// For tests: with [`WorldGpu::tint_by_region`] at 1 to 4, each item is tagged by its index in
-    /// [`WorldGpu::items`] instead of its region (codings 1 and 2 the index's low nine bits, 3 and
-    /// 4 the next nine; [`tag_colour`]), so that a test can judge the stand-in rule by the items'
-    /// own boxes rather than the regions this renderer gave them (S25's second interim review,
-    /// I3). Never set it otherwise.
+    /// For tests: with `tint_by_region` at 6, each fragment is drawn as its slot index (red: low
+    /// byte, green: high byte) and its octant (blue: bits 0 to 2) with whether the slot's mask holds
+    /// that octant (blue bit 3); this lists the last frame's brick slots to read it with:
+    /// `(slot, level, key, octant mask, whole)`.
+    pub slot_notes: Vec<(u32, u8, ChunkKey, u32, bool)>,
+    /// For tests: with [`WorldGpu::tint_by_region`] at 1 to 4, tag each item by its index in [`WorldGpu::items`].
     pub tint_by_item: bool,
-    /// For tests: the far bricks left out of the stand-in regions ([`stand_in_groups`] given only
-    /// the near chunks as ready), a wiring fault that lets a coarse stand-in draw over a finer
-    /// ready brick of its region: the control of `gpu_no_stand_in_over_what_is_ready`'s judging
-    /// by boxes. Never set it otherwise.
+    /// For tests: far bricks left out of `stand_in_groups` (`gpu_stand_in_regions_from_the_boxes_control`).
     pub far_left_out_of_regions: bool,
-    /// The last prepared frame's drawn items, in the order [`WorldGpu::tint_by_item`] numbers
-    /// them: each item's level, key, and whether it stands in. For tests.
+    /// The last prepared frame's drawn items: `(level, key, stand_in)`.
     pub items: Vec<(u8, ChunkKey, bool)>,
-    /// For tests that draw one frame several ways: true to leave the retired copies' ages as they
-    /// are, so that the extra prepares do not age them faster than the application would. Never
-    /// set it otherwise.
+    /// For tests that draw one frame several ways: leave retired copies' ages unchanged.
     pub retired_held: bool,
-    /// The last prepared frame's stand-in regions ([`stand_in_groups`]): how many, and how many
-    /// share the last stencil value.
+    /// The last prepared frame's stand-in regions: `(regions, shared)`.
     pub regions: (usize, usize),
     /// The swap log (`TASK-S25-55`): when set (`Some`), each prepared frame's drawn items
     /// ([`WorldGpu::drawn`], stand-ins included) are given to it, so that it holds which node
@@ -2290,10 +2800,19 @@ pub struct WorldGpu {
     /// frame. Frames are counted by the log, one a prepare: a test that prepares a frame twice
     /// counts it twice.
     pub swap_log: Option<Box<cav_sim::world::swap_log::SwapLog>>,
-    /// Whether chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
+    /// Whether level-0 chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
     background: bool,
     /// Those threads (natively, when `background`).
     mesher: Option<mesher::Mesher>,
+    /// For each in-flight background L0 job, which of its 6 neighbours were in `near_keys` when
+    /// it was handed out (`gpu_a_mesh_made_from_old_neighbours_is_made_again`).
+    sent_near: HashMap<ChunkKey, [bool; 6]>,
+    /// Completed background L0 meshes waiting for same-wave `then[f] == true` partners before
+    /// promoting together to `meshes` / `empty`.
+    staged: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)>,
+    /// Reusable CPU staging table for `Persistent::slots`, avoiding a `1.5 MiB` zeroed allocation
+    /// on every `prepare_list` call.
+    slots_buf: Vec<GpuSlot>,
 }
 
 impl std::fmt::Debug for WorldGpu {
@@ -2309,40 +2828,74 @@ impl std::fmt::Debug for WorldGpu {
 /// One frame's world: what to cull and draw (the buffers that say it are the renderer's, written
 /// for this frame: draw it before the next pane is prepared).
 pub struct WorldDraw {
-    /// The chunks drawn, in the order of their draws: the ready ones, then the stand-ins.
+    /// Level-0 chunks drawn, in the order of their draws (`0..chunks.len()`).
     chunks: Vec<ChunkKey>,
-    /// The bricks marched: the ready ones, then the stand-ins.
-    bricks: u32,
-    /// `chunks` in runs of one stand-in region and one kind (ready, then standing in), in order.
+    /// Every draw entry in `draws` / `indirect` (`(level, key)`), for `cs_cull` and `per_chunk_draw`.
+    draw_items: Vec<(u8, ChunkKey)>,
+    /// Level-0 chunk runs by stand-in region and kind.
     chunk_runs: Vec<Run>,
-    /// The bricks in runs the same way (`quads` the instances).
+    /// Coarse brick (`level >= 1`) runs by stand-in region, kind, and `band_ready` pipeline.
     brick_runs: Vec<Run>,
-    /// The instances drawn again by the seams' band pass (TASK-S25-27): the last of the ready
-    /// bricks, those whose box reaches into their band, in runs by region as `brick_runs`. Empty
-    /// with the band in one pass.
+    /// Ready seam-band coarse brick runs drawn again in Pass 2 (`quads_band` / `chunk_band`).
     band_runs: Vec<Run>,
     /// Whether the pane's look binds the light volume (`crate::look::ResolvedLook::emitter_light`).
     emitter_light: bool,
 }
 
-/// A run of a frame's chunks or bricks drawn with one stencil value (TASK-S25-23): ready items
-/// write it on every sample they draw; stand-ins draw only where the stencil is not it.
+/// A run of a frame's chunks or coarse bricks drawn with one stencil value and pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Run {
-    /// Whether the run stands in.
     stand_in: bool,
-    /// The stencil value: the run's stand-in region ([`stand_in_groups`]), 0 for ready items near
-    /// no stand-in.
+    /// Pass-1 / Pass-2 seam classification for ready coarse runs (`Opaque` for level-0 chunks and
+    /// stand-ins).
+    band_mode: BandMode,
+    /// True when Pass 1 uses `fs_quad_band_ready` / `chunk_band_ready` (`alpha < 1` discard);
+    /// false when Pass 1 uses opaque `fs_chunk` (`Opaque` or `SeamOpaque`).
+    band_ready: bool,
     stencil: u32,
-    /// Its chunks, by index into [`WorldDraw::chunks`] (empty for bricks).
-    chunks: std::ops::Range<usize>,
-    /// Its quads in the frame's one draw, or its brick instances.
+    draws: std::ops::Range<usize>,
     quads: std::ops::Range<u32>,
 }
 
-/// Splits a list of `(region, stand_in)` into runs of equal values: the ranges of indices.
-fn runs_of(items: impl IntoIterator<Item = (u8, bool)>) -> Vec<((u8, bool), std::ops::Range<usize>)> {
-    let mut runs: Vec<((u8, bool), std::ops::Range<usize>)> = Vec::new();
+/// Groups coarse brick metadata `(region, stand_in, band_mode)` into Pass-1 `brick_runs` and
+/// Pass-2 `band_runs`.
+fn build_brick_runs(
+    metas: impl IntoIterator<Item = (u8, bool, BandMode)>,
+    brick_marks: &[(usize, u32)],
+    one_stencil_value: bool,
+    split: bool,
+) -> (Vec<Run>, Vec<Run>) {
+    let stencil = |region: u8| match (one_stencil_value, region) {
+        (true, _) => STAND_IN_STENCIL,
+        (false, 0) => READY_STENCIL,
+        (false, r) => u32::from(r),
+    };
+    let brick_runs: Vec<Run> = runs_of(metas)
+        .into_iter()
+        .map(|((region, stand_in, band_mode), range)| Run {
+            stand_in,
+            band_mode,
+            band_ready: band_mode.uses_band_ready_shader(),
+            stencil: stencil(region),
+            draws: brick_marks[range.start].0..brick_marks[range.end].0,
+            quads: brick_marks[range.start].1..brick_marks[range.end].1,
+        })
+        .collect();
+    let band_runs: Vec<Run> = if split {
+        brick_runs
+            .iter()
+            .filter(|r| !r.stand_in && r.band_mode.in_band_pass() && !r.draws.is_empty())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (brick_runs, band_runs)
+}
+
+/// Splits a list of items into contiguous runs of equal keys: the ranges of indices.
+fn runs_of<K: Copy + PartialEq>(items: impl IntoIterator<Item = K>) -> Vec<(K, std::ops::Range<usize>)> {
+    let mut runs: Vec<(K, std::ops::Range<usize>)> = Vec::new();
     for (i, item) in items.into_iter().enumerate() {
         match runs.last_mut() {
             Some((last, range)) if *last == item => range.end = i + 1,
@@ -2396,7 +2949,38 @@ fn linear(c: u8) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
+/// Whether a coarse brick's boundary face is left out because a same-level neighbour that is drawn
+/// this frame covers it.
+///
+/// A neighbour in the seams' band is dithered: its fragments beside the shared face are discarded
+/// wherever the finer ring is drawn instead, so a ray can pass through the gap and enter an opaque
+/// brick through the face, which must therefore be kept (cracks `gpu_holes` found on the owner's
+/// GTX 1660 SUPER). When both bricks are dithered the finer ring is drawn under both and the face
+/// is culled, as before: keeping it showed lines at the bricks' edges at grazing angles
+/// (`gpu_no_lines_at_the_bricks_edges_grazing`). `cull_against_dithered` culls against every drawn
+/// neighbour (the control arm).
+#[must_use]
+fn coarse_face_is_culled_against(
+    neighbour_dithered: bool,
+    brick_dithered: bool,
+    cull_against_dithered: bool,
+) -> bool {
+    cull_against_dithered || !neighbour_dithered || brick_dithered
+}
+
 impl WorldGpu {
+    /// Bytes held in GPU brick voxel `store` or `around` buffers (`0` since `TASK-S25-48`, `WL-M2`).
+    #[must_use]
+    pub const fn brick_store_bytes(&self) -> usize {
+        0
+    }
+
+    /// High-water quad count (`QuadArena::top`) currently spanning the world's `QuadArena` (`WL-M2`).
+    #[must_use]
+    pub const fn quad_arena_quads(&self) -> u32 {
+        self.quads.top
+    }
+
     /// Sets the light volume's fetch group the world's draws read (`None`: no light, the
     /// picture is what it was without the volume). From [`crate::light_volume::LightVolume::fetch_group`].
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
@@ -2404,14 +2988,13 @@ impl WorldGpu {
     }
 
     /// Whether chunk meshes are made on threads of their own, natively (the application's
-    /// window): a frame then hands out what is to be meshed and uploads what is done, never
-    /// waiting for a mesh (TASK-S25-10). Off by default and always in a page (one thread), and a
-    /// picture taken once (`complete`) or a frame held to [`WorldGpu::meshes_a_frame`] meshes on
-    /// its own thread as before, so that what it draws is the same on every machine.
+    /// window).
     pub fn set_background(&mut self, on: bool) {
         self.background = on && mesher::AVAILABLE;
         if !self.background {
             self.mesher = None;
+            self.sent_near.clear();
+            self.staged.clear();
         }
     }
 
@@ -2429,7 +3012,7 @@ impl WorldGpu {
         Self { caps, ..Self::default() }
     }
 
-    /// Lets chunk `key`'s mesh go: its slot and vertices given back.
+    /// Lets chunk `key`'s mesh go: its slot, arena block and vertices given back.
     fn drop_mesh(&mut self, key: ChunkKey) {
         if let Some(mesh) = self.meshes.remove(&key) {
             self.dropped += 1;
@@ -2440,13 +3023,17 @@ impl WorldGpu {
             }
         }
         self.retired.remove(&(0, key));
+        self.sent_near.remove(&key);
+        self.staged.remove(&key);
     }
 
-    /// Lets brick `key` go: its slot given back.
+    /// Lets coarse brick `key` go: its slot and `QuadArena` block given back.
     fn drop_brick(&mut self, key: (u8, ChunkKey)) {
-        if let Some((slot, _)) = self.bricks.remove(&key) {
-            self.around_stale = true;
-            self.free_bricks.push(slot);
+        if let Some(brick) = self.bricks.remove(&key) {
+            self.free_bricks.push(brick.slot);
+            if let Some(block) = brick.block {
+                self.quads.give(block);
+            }
         }
         self.retired.remove(&key);
     }
@@ -2468,7 +3055,7 @@ impl WorldGpu {
         true
     }
 
-    /// Chunk meshes and bricks held, and vertices of the meshes.
+    /// Chunk meshes and bricks held, and vertices of the level-0 meshes.
     #[must_use]
     pub fn counts(&self) -> [usize; 3] {
         [self.meshes.len(), self.bricks.len(), self.vertices]
@@ -2494,8 +3081,8 @@ impl WorldGpu {
         let unique_bricks: usize = self
             .bricks
             .values()
-            .filter(|(_, b)| Arc::strong_count(b) == 1)
-            .map(|(_, b)| 16 + size_of::<Brick>() + b.resident_bytes())
+            .filter(|gb| Arc::strong_count(&gb.source) == 1)
+            .map(|gb| 16 + size_of::<Brick>() + gb.source.resident_bytes())
             .sum();
         let quad_arena_bytes = self.quads.free.capacity() * size_of::<std::collections::BTreeSet<u32>>()
             + self.quads.free.iter().map(|s| btreemap_heap_bytes::<u32, ()>(s.len())).sum::<usize>();
@@ -2508,7 +3095,7 @@ impl WorldGpu {
             self.mesher.as_ref().map_or(0, |m| hashset_heap_bytes::<ChunkKey>(m.in_flight.capacity()));
         hashmap_heap_bytes::<ChunkKey, GpuMesh>(self.meshes.capacity())
             + hashmap_heap_bytes::<ChunkKey, (Arc<ChunkCells>, [bool; 6])>(self.empty.capacity())
-            + hashmap_heap_bytes::<(u8, ChunkKey), (u32, Arc<Brick>)>(self.bricks.capacity())
+            + hashmap_heap_bytes::<(u8, ChunkKey), GpuBrick>(self.bricks.capacity())
             + hashmap_heap_bytes::<(u8, ChunkKey), u32>(self.retired.capacity())
             + (self.free_meshes.capacity() + self.free_bricks.capacity()) * size_of::<u32>()
             + self.drawn.capacity() * size_of::<(u8, ChunkKey)>()
@@ -2528,48 +3115,43 @@ impl WorldGpu {
     }
 
     /// The near chunks whose meshes are to be made: `(stale, distance from the eye, key, cells)`,
-    /// the missing first, then those whose neighbours changed since their mesh was made or that
-    /// the streaming has made again (each drawn with its old mesh until then), each nearest first.
+    /// the missing first, then those whose same-level drawn neighbours changed since their mesh
+    /// was made or that the streaming has made again, each nearest first.
     fn to_mesh<'f>(
         &self,
         near: &[(ChunkKey, &'f Arc<ChunkCells>)],
+        occluders: &HashSet<ChunkKey>,
         frame: &WorldFrame,
         eye: cav_core::Vec3,
     ) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
-        let Some(grid) = frame.grid else { return Vec::new() };
-        let mut todo: Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> = near
-            .iter()
-            .filter_map(|&(key, cells)| {
-                let now = around(frame, key);
-                let stale = match (self.meshes.get(&key), self.empty.get(&key)) {
-                    (Some(mesh), _) => mesh.around != now || !Arc::ptr_eq(&mesh.source, cells),
-                    (None, Some((made, then))) if Arc::ptr_eq(made, cells) => *then != now,
-                    _ => false,
-                };
-                let missing = !self.meshes.contains_key(&key)
-                    && self.empty.get(&key).is_none_or(|(made, _)| !Arc::ptr_eq(made, cells));
-                (missing || stale).then(|| (stale, (grid.chunk_box(key).centre() - eye).length(), key, cells))
-            })
-            .collect();
-        todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-        todo
+        to_mesh_with(
+            &self.meshes,
+            &self.empty,
+            near,
+            occluders,
+            frame,
+            eye,
+            self.buried_faces_drawn,
+            self.cull_against_undrawn_resident,
+        )
     }
 
     /// The chunks of `frame` waiting to be meshed for the camera of `view` (`camera` is its
-    /// renderer camera), in the order the next frame would mesh them: for tests that the order a
-    /// moving camera changes is not what stops the meshing at a cap.
+    /// renderer camera), in the order the next frame would mesh them.
     #[must_use]
     pub fn waiting(&self, frame: &WorldFrame, view: &ViewSpec, camera: &Camera) -> Vec<ChunkKey> {
         let Some(grid) = frame.grid else { return Vec::new() };
         let levels = levels(&grid, lod_centre(view), frame.ring, frame.levels.max(1));
         let near: Vec<(ChunkKey, &Arc<ChunkCells>)> =
             frame.chunks.iter().filter(|(k, _)| levels[0].contains(**k)).map(|(k, c)| (*k, c)).collect();
-        self.to_mesh(&near, frame, camera.origin + camera.eye).into_iter().map(|(_, _, key, _)| key).collect()
+        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
+        self.to_mesh(&near, &near_keys, frame, camera.origin + camera.eye)
+            .into_iter()
+            .map(|(_, _, key, _)| key)
+            .collect()
     }
 
     /// What identifies a frame's meshing at a cap: the chunks to mesh and what is in use.
-    /// Free of the order the chunks are listed in (nearest the eye first, which changes as the
-    /// camera moves: S4's second review, J3), so a camera moving at a cap does not mesh again.
     fn fingerprint(&self, todo: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2583,7 +3165,7 @@ impl WorldGpu {
         hasher.finish()
     }
 
-    #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
+    #[allow(clippy::too_many_arguments)]
     /// Brings the GPU copies up to `frame` for the camera of `view` (`camera` is its renderer
     /// camera) and makes this frame's buffers. `complete`: make every mesh wanted now (a picture
     /// taken once), else at most [`MAX_MESHES_PER_DRAW`].
@@ -2607,9 +3189,9 @@ impl WorldGpu {
     fn reset_for_world(&mut self, world: u64) {
         *self = Self {
             world,
-            store: self.store.take(),
             arena: self.arena.take(),
             persistent: self.persistent.take(),
+            slots_buf: std::mem::take(&mut self.slots_buf),
             per_chunk_draw: self.per_chunk_draw,
             cell_mesher_reference: self.cell_mesher_reference,
             caps: self.caps,
@@ -2624,8 +3206,17 @@ impl WorldGpu {
             band_dithered_without_finer: self.band_dithered_without_finer,
             band_in_one_pass: self.band_in_one_pass,
             band_pass_skipped: self.band_pass_skipped,
+            band_pass_over_the_sky: self.band_pass_over_the_sky,
+            never_at_rest: self.never_at_rest,
+            at_rest: self.at_rest,
             band_skip: self.band_skip,
             buried_faces_drawn: self.buried_faces_drawn,
+            cw_negative_faces: self.cw_negative_faces,
+            cull_against_undrawn_resident: self.cull_against_undrawn_resident,
+            cull_against_dithered: self.cull_against_dithered,
+            thin_faces_unwidened: self.thin_faces_unwidened,
+            dither_without_finer_octant: self.dither_without_finer_octant,
+            smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
             stand_ins_hidden: self.stand_ins_hidden,
             stand_ins_over_the_ready: self.stand_ins_over_the_ready,
             one_stencil_value: self.one_stencil_value,
@@ -2644,8 +3235,7 @@ impl WorldGpu {
     #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
     /// [`Self::prepare`] drawing `list` (a LOD view's draw list, `(level, key)`: a chunk's mesh at
     /// level 0, a brick above; `cav_sim::world::lod_view`) in place of the camera's clipmap when
-    /// it is given. An entry neither resident nor waiting to be made is drawn by the nearest
-    /// coarser brick that is resident, and [`Self::notes`] counts them.
+    /// it is given.
     pub fn prepare_list(
         &mut self,
         gpu: &Gpu,
@@ -2659,6 +3249,7 @@ impl WorldGpu {
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.notes.clear();
+        self.marched = 0.0;
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
@@ -2666,23 +3257,9 @@ impl WorldGpu {
             self.free_meshes = (0..self.caps.meshes as u32).rev().collect();
         }
         if self.free_bricks.is_empty() && self.bricks.is_empty() {
-            self.free_bricks = (0..self.caps.bricks as u32).rev().collect();
+            let base = MAX_CHUNK_SLOTS as u32;
+            self.free_bricks = (base..base + self.caps.bricks as u32).rev().collect();
         }
-        // A handle (wgpu's buffers are shared references), so `self` stays free to borrow.
-        let store = self
-            .store
-            .get_or_insert_with(|| {
-                cav_prof::count!(work, "gpu.buffers_created", 1);
-                crate::tracked::buffer(
-                    gpu,
-                    crate::tracked::GpuMemoryKind::WorldBricks,
-                    "world bricks",
-                    (MAX_BRICK_SLOTS * BRICK_WORDS * 4) as u64,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                )
-            })
-            .clone();
-        let store = &store;
         let arena = self
             .arena
             .get_or_insert_with(|| {
@@ -2698,14 +3275,23 @@ impl WorldGpu {
             .clone();
         let arena = &arena;
         if self.persistent.is_none() {
-            self.persistent = Some(Persistent::new(gpu, pipelines, store, arena));
-            self.around_stale = true;
+            self.persistent = Some(Persistent::new(gpu, pipelines, arena));
         }
-        // What this camera's clipmap draws of what is resident, or what the LOD view's list names
-        // (with, for an entry not resident and not on its way, its nearest resident ancestor).
         let levels = levels(&grid, lod_centre(view), frame.ring, frame.levels.max(1));
-        // The seams' cross-fade: the camera's rings (not a LOD view's list), a ring wide enough.
+        // A camera that has not moved, over a world with nothing left to make, for REST_FRAMES
+        // frames: every transition has finished, so no brick is dithered (the owner's still frame
+        // of the town at 400 m showed the band's speckle along the back buildings' edges).
+        let same = self.rest_camera.is_some_and(|(o, m)| o == camera.origin && m == camera.view_proj)
+            && frame.pending == 0
+            && frame.waiting.is_empty();
+        self.rest_frames = if same { self.rest_frames.saturating_add(1) } else { 0 };
+        self.rest_camera = Some((camera.origin, camera.view_proj));
+        // A picture the caller says is still (`at_rest`: `cav render`, drawn once) has no
+        // transition to show, so it is at rest from its first frame.
+        let at_rest =
+            list.is_none() && !self.never_at_rest && (self.at_rest || self.rest_frames >= REST_FRAMES);
         let blend = list.is_none()
+            && !at_rest
             && view.seams == cav_sim::world::clipmap::Seams::Dither
             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
         let centre_at = lod_centre(view);
@@ -2747,16 +3333,12 @@ impl WorldGpu {
         };
         let near: Vec<(ChunkKey, &Arc<ChunkCells>)> =
             frame.chunks.iter().filter(|(k, _)| selected(0, **k)).map(|(k, c)| (*k, c)).collect();
-        // Nearest the camera first, so that a full brick store keeps the nearest.
+        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
         let eye_at = camera.origin + camera.eye;
         let mut far: Vec<(&(u8, ChunkKey), &Arc<Brick>)> =
             frame.bricks.iter().filter(|((level, key), _)| *level > 0 && selected(*level, *key)).collect();
         let distance = |k: &(u8, ChunkKey)| (grid.brick_box(k.0, k.1).centre() - eye_at).length();
         far.sort_by(|a, b| distance(a.0).total_cmp(&distance(b.0)).then(a.0.cmp(b.0)));
-        // What the streaming no longer holds is kept, retired: drawn only in place of what is not
-        // yet ready where it was ([`stand_ins`]), and let go when it has not been needed for
-        // RETIRED_PREPARES prepares or its room is. What it has made again keeps its old copy,
-        // drawn, until the new one is made (a mesh below; a brick is written over in its slot).
         for key in self.meshes.keys() {
             if frame.chunks.contains_key(key) {
                 self.retired.remove(&(0, *key));
@@ -2772,15 +3354,10 @@ impl WorldGpu {
                 self.retired.entry(*key).or_insert(0);
             }
         }
-        // Make the meshes wanted: the missing first, then those whose neighbours have come or
-        // gone since they were made (kept drawn until their new mesh is made), nearest the camera
-        // first (at most MAX_MESHES_PER_DRAW a frame unless complete), on as many threads as the
-        // read uses (one in a page); the buffers are made here in the same order, so slots do not
-        // depend on the thread count.
         let eye = camera.origin + camera.eye;
-        // Nothing to mesh last frame and nothing changed since (the resident chunks, by key and by
-        // the cells they hold; the near set; the meshes held): nothing to mesh now, without
-        // looking at every near chunk's neighbours again (TASK-S25-11: a quarter of the frame).
+        let fault_bits = u64::from(self.buried_faces_drawn)
+            | (u64::from(self.cull_against_undrawn_resident) << 1)
+            | (u64::from(self.cull_against_dithered) << 2);
         let print = {
             let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
             let key = |k: &ChunkKey| {
@@ -2788,7 +3365,7 @@ impl WorldGpu {
                     ^ (k.y as u64).rotate_left(21)
                     ^ (k.z as u64).rotate_left(42)
             };
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ fault_bits;
             for (k, c) in &frame.chunks {
                 h = mix(mix(h, key(k)), Arc::as_ptr(c) as usize as u64);
             }
@@ -2800,43 +3377,47 @@ impl WorldGpu {
                 self.meshed ^ self.dropped.rotate_left(32),
             )
         };
-        let mut todo = if self.idle == Some(print) { Vec::new() } else { self.to_mesh(&near, frame, eye) };
-        let nothing_to_mesh = todo.is_empty();
-        // At a cap with the same wanted as when it was reached: nothing is meshed (it would be
-        // thrown away again), and the cap is said again.
+        let buried_drawn = self.buried_faces_drawn;
+        let cull_undrawn = self.cull_against_undrawn_resident;
+        let cull_dithered = self.cull_against_dithered;
+        let accept_stale = self.accept_stale_meshes;
+        let use_cell_ref = self.cell_mesher_reference;
+        let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
+        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
+        let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
+        let initial_occluders = if complete || accept_stale { &near_keys } else { &ready_now };
+        let mut todo = if self.idle == Some(print) {
+            Vec::new()
+        } else {
+            self.to_mesh(&near, initial_occluders, frame, eye)
+        };
         let fingerprint = self.fingerprint(&todo);
         match &self.full {
             Some((at, notes)) if *at == fingerprint => {
-                // Every cap that bound, not only the last (S4's third review, minor 7).
                 self.notes.extend(notes.iter().cloned());
                 todo.clear();
             }
             _ => self.full = None,
         }
-        let most = self.meshes_a_frame.map_or(MAX_MESHES_PER_DRAW, |n| n.min(MAX_MESHES_PER_DRAW));
-        // Off the frame the threads take everything wanted, a bounded number at a time; in the
-        // frame at most `most` are made.
-        let off_frame = self.background && !complete && self.meshes_a_frame.is_none();
-        let mut skipped = if complete || off_frame { 0 } else { todo.len().saturating_sub(most) };
-        todo.truncate(todo.len() - skipped);
-        // Each neighbour of `key`, and of each only the layer against it.
-        let neighbours_of = |key: ChunkKey| -> [Option<Arc<ChunkCells>>; 6] {
+        let neighbours_of_with = |occluders: &HashSet<ChunkKey>,
+                                  key: ChunkKey|
+         -> [Option<Arc<ChunkCells>>; 6] {
+            if buried_drawn {
+                return std::array::from_fn(|_| None);
+            }
             std::array::from_fn(|face| {
                 let d = AROUND[face];
-                frame
-                    .chunks
-                    .get(&ChunkKey::new(
-                        key.x + i64::from(d[0]),
-                        key.y + i64::from(d[1]),
-                        key.z + i64::from(d[2]),
-                    ))
-                    .cloned()
+                let nb =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                if !cull_undrawn && !occluders.contains(&nb) {
+                    return None;
+                }
+                frame.chunks.get(&nb).cloned()
             })
         };
-        let use_cell_ref = self.cell_mesher_reference;
-        let mesh_of = |key: ChunkKey, cells: &ChunkCells| {
+        let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
             cav_prof::span!(L2, "chunk.mesh");
-            let around = neighbours_of(key);
+            let around = neighbours_of_with(occluders, key);
             if use_cell_ref {
                 let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
                     around[face].as_ref().map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
@@ -2847,87 +3428,236 @@ impl WorldGpu {
             }
         };
         let meshing = web_time::Instant::now();
-        // What is meshed this frame: each chunk with its cells and its neighbours as they were.
+        let mut skipped = 0usize;
         let mut ready: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> = Vec::new();
         if off_frame {
-            // Off the frame (TASK-S25-10): what the threads have done is taken in when its
-            // chunk and neighbours are still the ones it was made from (else it is made again
-            // below); the rest of what is wanted is handed out, nearest first, a bounded
-            // number in flight. Nothing here waits.
             let threads = cav_sim::read::threads().max(1);
             let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
+            let near_flags_of = |k: ChunkKey| -> [bool; 6] {
+                AROUND.map(|d| {
+                    near_keys.contains(&ChunkKey::new(
+                        k.x + i64::from(d[0]),
+                        k.y + i64::from(d[1]),
+                        k.z + i64::from(d[2]),
+                    ))
+                })
+            };
             for (key, cells, then, mesh) in mesher.done() {
+                let was_near = self.sent_near.remove(&key);
+                if accept_stale {
+                    ready_now.insert(key);
+                    ready.push((key, cells, then, mesh));
+                    continue;
+                }
+                let Some(was_near) = was_near else { continue };
                 let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
-                if self.accept_stale_meshes || (current && around(frame, key) == then) {
+                if !current {
+                    continue;
+                }
+                let now_near = near_flags_of(key);
+                let culled_gone = (0..6).any(|f| then[f] && !now_near[f]);
+                let arrived_since_send = (0..6).any(|f| !was_near[f] && now_near[f]);
+                if !culled_gone && !arrived_since_send {
+                    self.staged.insert(key, (cells, then, mesh));
+                }
+            }
+            self.staged.retain(|key, (cells, _, _)| near_now.get(key).is_some_and(|c| Arc::ptr_eq(c, cells)));
+            loop {
+                let before = self.staged.len();
+                let staged_keys: HashSet<ChunkKey> = self.staged.keys().copied().collect();
+                self.staged.retain(|key, (_, then, _)| {
+                    (0..6).all(|f| {
+                        if !then[f] {
+                            return true;
+                        }
+                        let d = AROUND[f];
+                        let nb = ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        );
+                        near_keys.contains(&nb)
+                            && (ready_now.contains(&nb)
+                                || staged_keys.contains(&nb)
+                                || mesher.in_flight.contains(&nb))
+                    })
+                });
+                if self.staged.len() == before {
+                    break;
+                }
+            }
+            for key in promotable_staged_keys(&self.staged, &ready_now) {
+                if let Some((cells, then, mesh)) = self.staged.remove(&key) {
+                    ready_now.insert(key);
                     ready.push((key, cells, then, mesh));
                 }
             }
-            let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
-            for (_, _, key, cells) in &todo {
-                if taken.contains(key) || mesher.in_flight.contains(key) {
-                    continue;
+            // Synchronously seal any already-drawn L0 chunk whose cells changed or whose neighbour
+            // left `ready_now` (`true -> false`), so no drawn L0 mesh ever exposes a missing wall.
+            if !accept_stale && !cull_undrawn && self.full.is_none() {
+                let mut sync_unsealed: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+                for &(key, cells) in &near {
+                    if ready.iter().any(|r| r.0 == key) {
+                        continue;
+                    }
+                    if is_unsealed_l0(
+                        &self.meshes,
+                        &self.empty,
+                        key,
+                        cells,
+                        &ready_now,
+                        accept_stale,
+                        cull_undrawn,
+                    ) {
+                        sync_unsealed.push((key, cells));
+                    }
                 }
-                if mesher.in_flight.len() >= mesher::IN_FLIGHT_PER_THREAD * threads {
-                    break;
+                for &(key, _) in &sync_unsealed {
+                    ready_now.insert(key);
+                    self.sent_near.remove(&key);
+                    self.staged.remove(&key);
                 }
-                mesher.send(
-                    *key,
-                    Arc::clone(cells),
-                    neighbours_of(*key),
-                    around(frame, *key),
-                    cav_prof::context(),
+                for (key, cells) in sync_unsealed {
+                    let now = around_l0(frame, &ready_now, key, buried_drawn, cull_undrawn);
+                    let mesh = mesh_of_with(&ready_now, key, cells);
+                    ready.push((key, Arc::clone(cells), now, mesh));
+                }
+            }
+            // Refresh `todo` against updated `ready_now` so newly-arrived neighbours trigger
+            // internal face-burying jobs on this same frame and keep `incomplete` accurate.
+            if self.full.is_none() {
+                todo = to_mesh_with(
+                    &self.meshes,
+                    &self.empty,
+                    &near,
+                    &ready_now,
+                    frame,
+                    eye,
+                    buried_drawn,
+                    cull_undrawn,
                 );
             }
-            // Left for later frames: what is wanted and not taken in this frame (handed out or
-            // waiting to be).
-            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count();
-        } else {
-            // In batches (eight a thread), until MESH_MILLISECONDS have gone (at least one
-            // batch; all of them for a picture taken once): what keeps a page's frame, which has
-            // one thread, from meshing for tens of milliseconds (TASK-S4-27).
-            let threads = cav_sim::read::threads().max(1);
-            let mesh_batch = |part: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]| -> Vec<Mesh> {
-                let threads = threads.min(part.len()).max(1);
-                if threads == 1 {
-                    return part.iter().map(|(_, _, key, cells)| mesh_of(*key, cells)).collect();
+            let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
+            let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
+            let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+            for (_, _, key, cells) in &todo {
+                if taken.contains(key) || self.staged.contains_key(key) || mesher.in_flight.contains(key) {
+                    continue;
                 }
-                let per = part.len().div_ceil(threads);
-                let prof_ctx = cav_prof::context();
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = part
-                        .chunks(per)
-                        .map(|share| {
-                            let mesh_of = &mesh_of;
-                            scope.spawn(move || {
-                                let _adopted = cav_prof::adopt(prof_ctx);
-                                share
-                                    .iter()
-                                    .map(|(_, _, key, cells)| mesh_of(*key, cells))
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                })
-            };
-            let mut meshes: Vec<Mesh> = Vec::with_capacity(todo.len());
-            for part in todo.chunks(threads * 8) {
-                let late = self.meshes_a_frame.is_none()
-                    && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
-                if !complete && !meshes.is_empty() && late {
+                if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
                     break;
                 }
-                meshes.extend(mesh_batch(part));
+                will_send.push((*key, *cells));
             }
-            skipped += todo.len() - meshes.len();
-            todo.truncate(meshes.len());
-            ready = todo
-                .iter()
-                .zip(meshes)
-                .map(|((_, _, key, cells), mesh)| (*key, Arc::clone(cells), around(frame, *key), mesh))
-                .collect();
+            let wave_occluders = if accept_stale {
+                near_keys.clone()
+            } else {
+                let mut s = ready_now.clone();
+                s.extend(will_send.iter().map(|(k, _)| *k));
+                s
+            };
+            for (key, cells) in will_send {
+                let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
+                let neighbours = neighbours_of_with(&wave_occluders, key);
+                self.sent_near.insert(key, near_flags_of(key));
+                mesher.send(key, Arc::clone(cells), neighbours, now, cav_prof::context());
+            }
+            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
+                + self.staged.len()
+                + mesher.in_flight.len();
+        } else {
+            if !complete {
+                let mut kept = Vec::with_capacity(todo.len().min(most + 32));
+                let mut unsealed_extra = Vec::new();
+                let mut dropped_count = 0usize;
+                for item in todo {
+                    if kept.len() < most {
+                        kept.push(item);
+                    } else if is_unsealed_l0(
+                        &self.meshes,
+                        &self.empty,
+                        item.2,
+                        item.3,
+                        &ready_now,
+                        accept_stale,
+                        cull_undrawn,
+                    ) {
+                        unsealed_extra.push(item);
+                    } else {
+                        dropped_count += 1;
+                    }
+                }
+                kept.extend(unsealed_extra);
+                todo = kept;
+                skipped = dropped_count;
+            }
+            let threads = cav_sim::read::threads().max(1);
+            let mut batch_occluders =
+                if complete || accept_stale { near_keys.clone() } else { ready_now.clone() };
+            let mut done_items: Vec<(ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh)> =
+                Vec::with_capacity(todo.len());
+            let mut processed = 0usize;
+            for part in todo.chunks(threads * 8) {
+                let has_unsealed = !complete
+                    && part.iter().any(|t| {
+                        is_unsealed_l0(
+                            &self.meshes,
+                            &self.empty,
+                            t.2,
+                            t.3,
+                            &ready_now,
+                            accept_stale,
+                            cull_undrawn,
+                        )
+                    });
+                let late = self.meshes_a_frame.is_none()
+                    && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
+                if !complete && !done_items.is_empty() && late && !has_unsealed {
+                    break;
+                }
+                if !complete && !accept_stale {
+                    batch_occluders.extend(part.iter().map(|t| t.2));
+                }
+                let occ_ref = &batch_occluders;
+                let part_meshes: Vec<Mesh> = {
+                    let n_threads = threads.min(part.len()).max(1);
+                    if n_threads == 1 {
+                        part.iter().map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells)).collect()
+                    } else {
+                        let per = part.len().div_ceil(n_threads);
+                        let prof_ctx = cav_prof::context();
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = part
+                                .chunks(per)
+                                .map(|share| {
+                                    let mesh_of_with = &mesh_of_with;
+                                    scope.spawn(move || {
+                                        let _adopted = cav_prof::adopt(prof_ctx);
+                                        share
+                                            .iter()
+                                            .map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells))
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                        })
+                    }
+                };
+                for ((_, _, key, cells), mesh) in part.iter().zip(part_meshes) {
+                    let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
+                    done_items.push((*key, Arc::clone(cells), now, mesh));
+                }
+                processed += part.len();
+            }
+            skipped += todo.len() - processed;
+            ready = done_items;
         }
+        let nothing_to_mesh = skipped == 0
+            && ready.is_empty()
+            && self.staged.is_empty()
+            && self.mesher.as_ref().is_none_or(|m| m.in_flight.is_empty());
         if !ready.is_empty() {
             let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
             cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
@@ -2935,15 +3665,40 @@ impl WorldGpu {
         }
         let mut uploaded_bytes: u64 = 0;
         self.meshed += ready.len() as u64;
+        let arena_room = MAX_WORLD_QUADS as u32;
+        let make_buffers = |mesh: &mut Mesh, slot: u32| {
+            for quad in mesh.vertices.as_chunks_mut::<4>().0 {
+                set_corner_bits(quad);
+                for vertex in quad {
+                    vertex.cell[3] = slot as u16;
+                }
+            }
+            let buffer = |label, contents: &[u8], usage| {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
+                crate::tracked::buffer_init(
+                    gpu,
+                    crate::tracked::GpuMemoryKind::ChunkMeshes,
+                    label,
+                    contents,
+                    usage,
+                )
+            };
+            (
+                buffer(
+                    "world slot vertices",
+                    bytemuck::cast_slice(&mesh.vertices),
+                    wgpu::BufferUsages::VERTEX,
+                ),
+                buffer("world slot indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
+            )
+        };
         for (key, cells, now, mut mesh) in ready {
             let (key, cells) = (&key, &cells);
-            // A mesh made again replaces the old one: its slot and vertices are given back first.
             let old = self.meshes.remove(key);
             if let Some(old) = &old {
                 self.vertices -= old.vertex_count;
             }
             if mesh.indices.is_empty() {
-                // Buried whole: nothing to draw, and nothing to make again while it stays.
                 if let Some(old) = old {
                     self.free_meshes.push(old.slot);
                     if let Some(block) = old.block {
@@ -2954,8 +3709,6 @@ impl WorldGpu {
                 continue;
             }
             self.empty.remove(key);
-            // Room made from retired meshes first: they stand in only until what replaces them
-            // is drawn, which this mesh is part of.
             while (self.vertices + mesh.vertices.len() > self.caps.vertices
                 || (old.is_none() && self.free_meshes.is_empty()))
                 && self.retire_one(0)
@@ -2974,9 +3727,6 @@ impl WorldGpu {
                 None
             };
             if let Some(note) = reached {
-                // A chunk already drawn keeps its old mesh (a hole where a neighbour left is
-                // better than the chunk gone); one not yet drawn waits. The rest are still tried:
-                // a smaller mesh further down may fit (S4's second review, J3).
                 if let Some(old) = old {
                     self.vertices += old.vertex_count;
                     self.meshes.insert(*key, old);
@@ -2984,7 +3734,6 @@ impl WorldGpu {
                 if !self.notes.contains(&note) {
                     self.notes.push(note.clone());
                 }
-                // Remembered against what is wanted after this frame's meshes are kept.
                 match &mut self.full {
                     Some((_, notes)) if !notes.contains(&note) => notes.push(note),
                     Some(_) => {}
@@ -2992,24 +3741,22 @@ impl WorldGpu {
                 }
                 continue;
             }
-            // Its block of the quad buffer (when the world is drawn from it); none free: the cap.
             let quads = (mesh.indices.len() / 6) as u32;
-            // A block for the new mesh: tried with the old mesh's block held, then with it given
-            // back (this mesh replaces it); if none fits even so, the old block is taken back
-            // exactly (its quads are still the old mesh's) and the cap is said and remembered.
             let old_block = old.as_ref().and_then(|o| o.block);
-            let room = (self.caps.vertices / 2) as u32;
             let block = if self.per_chunk_draw {
+                if let Some(b) = old_block {
+                    self.quads.give(b);
+                }
                 None
             } else {
-                let mut got = self.quads.take(quads, room);
+                let mut got = self.quads.take(quads, arena_room);
                 let mut old_given = false;
                 if got.is_none()
                     && let Some(b) = old_block
                 {
                     self.quads.give(b);
                     old_given = true;
-                    got = self.quads.take(quads, room);
+                    got = self.quads.take(quads, arena_room);
                     if got.is_none() {
                         let again = self.quads.take_exact(b);
                         debug_assert!(again, "the old block is taken back");
@@ -3025,7 +3772,7 @@ impl WorldGpu {
                     }
                     None => {
                         let note = format!(
-                            "near field quads: the world's quad buffer is full ({room} quads); meshes past it are not drawn"
+                            "near field quads: the world's quad buffer is full ({arena_room} quads); meshes past it are not drawn"
                         );
                         if let Some(old) = old {
                             self.vertices += old.vertex_count;
@@ -3034,7 +3781,6 @@ impl WorldGpu {
                         if !self.notes.contains(&note) {
                             self.notes.push(note.clone());
                         }
-                        // Remembered, as the other caps are, so the same is not meshed again.
                         match &mut self.full {
                             Some((_, notes)) if !notes.contains(&note) => notes.push(note),
                             Some(_) => {}
@@ -3048,33 +3794,11 @@ impl WorldGpu {
                 Some(old) => old.slot,
                 None => self.free_meshes.pop().expect("a free slot, checked above"),
             };
-            let buffers = if self.per_chunk_draw {
-                for vertex in &mut mesh.vertices {
-                    vertex.cell[3] = slot as u16;
-                }
-                let buffer = |label, contents: &[u8], usage| {
-                    cav_prof::count!(work, "gpu.buffers_created", 1);
-                    crate::tracked::buffer_init(
-                        gpu,
-                        crate::tracked::GpuMemoryKind::ChunkMeshes,
-                        label,
-                        contents,
-                        usage,
-                    )
-                };
+            let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
+            if buffers.is_some() {
                 uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
                     + mesh.indices.len() * size_of::<u32>()) as u64;
-                Some((
-                    buffer(
-                        "chunk vertices",
-                        bytemuck::cast_slice(&mesh.vertices),
-                        wgpu::BufferUsages::VERTEX,
-                    ),
-                    buffer("chunk indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
-                ))
-            } else {
-                None
-            };
+            }
             if let Some((at, _)) = block {
                 let packed = pack_quads(&mesh, slot);
                 let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
@@ -3096,22 +3820,36 @@ impl WorldGpu {
                 },
             );
         }
-        self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
-        // Remembered only when nothing was to be made (so nothing was made, and `print` holds).
-        self.idle = nothing_to_mesh.then_some(print);
-        // The fingerprint of what will be wanted next frame if nothing changes: what this frame
-        // left (the same chunks as would be listed then), so that the next frame skips them.
+        if self.idle == Some(print) {
+            self.idle = Some(print);
+        } else {
+            self.idle = nothing_to_mesh.then_some(print);
+        }
         if self.full.is_some() {
-            let left = self.to_mesh(&near, frame, eye);
+            let post_occ = if complete || accept_stale {
+                near_keys.clone()
+            } else {
+                ready_l0_keys(&near, &self.meshes, &self.empty)
+            };
+            let left = self.to_mesh(&near, &post_occ, frame, eye);
             let at = self.fingerprint(&left);
             if let Some((then, _)) = &mut self.full {
                 *then = at;
             }
         }
+        // When partial batches finished the last missing chunks, check if any older chunks now
+        // want to bury newly-shared faces (`false -> true`) on a later frame (`world.incomplete`).
+        if !complete && skipped == 0 && self.full.is_none() {
+            let post_ready = ready_l0_keys(&near, &self.meshes, &self.empty);
+            if !self.to_mesh(&near, &post_ready, frame, eye).is_empty() {
+                skipped = 1;
+            }
+        }
         self.incomplete = skipped > 0 && self.full.is_none();
-        // Upload the bricks wanted, in the frustum and missing, nearest first. At the slot cap a
-        // brick held but outside the frustum gives its slot up, so that "the nearest are" drawn
-        // stays true after the camera turns (S4's second review, minor 15).
+
+        // Reserve slots for visible coarse bricks (`level >= 1`), nearest first; actual greedy
+        // meshing runs once `stand_ins` and `whole_set` determine each brick's same-level drawn
+        // neighbours (`WL-M2`).
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
@@ -3119,18 +3857,7 @@ impl WorldGpu {
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self.bricks.keys().filter(|k| !seen(k)).copied().collect();
         for (key, brick) in &far {
-            if let Some((slot, held)) = self.bricks.get_mut(*key) {
-                // Made again: written over in its slot, this frame (the old one drawn till now).
-                if !Arc::ptr_eq(held, brick) {
-                    *held = Arc::clone(brick);
-                    crate::tracked::write_buffer(
-                        gpu,
-                        store,
-                        (*slot as usize * BRICK_WORDS * 4) as u64,
-                        bytemuck::cast_slice(&brick_words(brick)),
-                    );
-                    uploaded_bytes += (BRICK_WORDS * 4) as u64;
-                }
+            if self.bricks.contains_key(*key) {
                 continue;
             }
             if !seen(key) {
@@ -3151,43 +3878,43 @@ impl WorldGpu {
                 ));
                 break;
             };
-            crate::tracked::write_buffer(
-                gpu,
-                store,
-                (slot as usize * BRICK_WORDS * 4) as u64,
-                bytemuck::cast_slice(&brick_words(brick)),
+            self.bricks.insert(
+                **key,
+                GpuBrick {
+                    slot,
+                    buffers: None,
+                    block: None,
+                    quads: 0,
+                    count: u32::MAX,
+                    source: Arc::clone(brick),
+                    around: [false; 6],
+                    smeared: false,
+                    cell_ref: false,
+                    per_chunk: false,
+                },
             );
-            uploaded_bytes += (BRICK_WORDS * 4) as u64;
-            self.bricks.insert(**key, (slot, Arc::clone(brick)));
-            self.around_stale = true;
         }
-        // The handover (TASK-S4-26): what this camera's clipmap draws but cannot yet (waiting in
-        // the streaming's queue, resident but not yet meshed, or a brick in view not uploaded),
-        // and what is held but not drawn by it (retired, or resident for another camera or a
-        // tower). Of the held, those over something not ready are drawn in its place this frame.
-        let ready = |key: &ChunkKey, cells: &Arc<ChunkCells>| {
+
+        // The handover (`TASK-S4-26`, `TASK-S25-17`):
+        let ready_chunk = |key: &ChunkKey, cells: &Arc<ChunkCells>| {
             self.meshes.contains_key(key)
                 || self.empty.get(key).is_some_and(|(made, _)| Arc::ptr_eq(made, cells))
         };
         let selected = |(level, key): (u8, ChunkKey)| selected(level, key);
-        let unready: Vec<(u8, ChunkKey)> = frame
+        let unready_items: Vec<(u8, ChunkKey)> = frame
             .waiting
             .iter()
             .copied()
             .filter(|item| selected(*item))
-            .chain(near.iter().filter(|(k, c)| !ready(k, c)).map(|(k, _)| (0, *k)))
+            .chain(near.iter().filter(|(k, c)| !ready_chunk(k, c)).map(|(k, _)| (0, *k)))
             .chain(far.iter().filter(|(k, _)| !self.bricks.contains_key(*k) && seen(k)).map(|(k, _)| **k))
             .collect();
-        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
-        let held = self
+        let held_candidates = self
             .meshes
             .keys()
             .filter(|k| !near_keys.contains(k))
             .map(|k| (0, *k))
-            // A retired brick the camera selects again stands in for itself while it is made again.
             .chain(self.bricks.keys().filter(|k| !selected(**k) || self.retired.contains_key(*k)).copied())
-            // And a brick the streaming still holds (standing in, or for another camera) that this
-            // camera has no copy of yet, when it is in view: uploaded below if it stands in.
             .chain(
                 frame
                     .bricks
@@ -3201,9 +3928,11 @@ impl WorldGpu {
                     })
                     .copied(),
             );
-        let unready_items = unready;
-        let standing =
-            if self.without_stand_ins { Vec::new() } else { stand_ins(unready_items.iter().copied(), held) };
+        let standing = if self.without_stand_ins {
+            Vec::new()
+        } else {
+            stand_ins(unready_items.iter().copied(), held_candidates)
+        };
         for item in &standing {
             if item.0 == 0 || self.bricks.contains_key(item) {
                 continue;
@@ -3215,15 +3944,21 @@ impl WorldGpu {
                 self.drop_brick(out);
             }
             let Some(slot) = self.free_bricks.pop() else { break };
-            crate::tracked::write_buffer(
-                gpu,
-                store,
-                (slot as usize * BRICK_WORDS * 4) as u64,
-                bytemuck::cast_slice(&brick_words(brick)),
+            self.bricks.insert(
+                *item,
+                GpuBrick {
+                    slot,
+                    buffers: None,
+                    block: None,
+                    quads: 0,
+                    count: u32::MAX,
+                    source: Arc::clone(brick),
+                    around: [false; 6],
+                    smeared: false,
+                    cell_ref: false,
+                    per_chunk: false,
+                },
             );
-            uploaded_bytes += (BRICK_WORDS * 4) as u64;
-            self.bricks.insert(*item, (slot, Arc::clone(brick)));
-            self.around_stale = true;
         }
         if !self.retired_held {
             for idle in self.retired.values_mut() {
@@ -3244,17 +3979,16 @@ impl WorldGpu {
                 self.drop_brick(item);
             }
         }
-        // This frame's buffers: the chunks' origins by slot, the draws, the brick instances.
+
         let origin = camera.origin;
-        let mut origins = vec![[0f32; 4]; MAX_CHUNK_SLOTS];
-        // Each drawn chunk: its slot, index count, first quad in the quad buffer, and its first
-        // quad in the frame's one draw (the quads of the chunks before it).
+        self.slots_buf.clear();
+        self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
         let mut draws: Vec<[u32; 4]> = Vec::new();
+        let mut draw_items: Vec<(u8, ChunkKey)> = Vec::new();
         let mut total_quads = 0u32;
         let mut chunks = Vec::new();
         self.drawn.clear();
-        // The stand-in regions (TASK-S25-23): a stand-in draws only where the stencil is not its
-        // own region, so never over a ready item inside it, and in front of any other.
+
         let far_ready = far.iter().map(|(k, _)| **k).filter(|_| !self.far_left_out_of_regions);
         let regions = stand_in_groups(&standing, near.iter().map(|(k, _)| (0u8, *k)).chain(far_ready));
         self.items.clear();
@@ -3268,8 +4002,7 @@ impl WorldGpu {
         }
         let region_of_standing: HashMap<(u8, ChunkKey), u8> =
             standing.iter().copied().zip(regions.standing.iter().copied()).collect();
-        // Ready chunks first, then the stand-ins, each by region (stable: with no stand-in, the
-        // order is the near list's).
+
         let mut chunk_order: Vec<(u8, bool, ChunkKey)> =
             near.iter().map(|(k, _)| (regions.of_ready((0, *k)), false, *k)).collect();
         chunk_order.sort_by_key(|(region, _, _)| *region);
@@ -3280,22 +4013,31 @@ impl WorldGpu {
             .collect();
         standing_chunks.sort_by_key(|(region, _, _)| *region);
         chunk_order.extend(standing_chunks);
-        // Where each item's run starts in `chunks` and in the quads.
+
+        let chunk_cell_f32 = (grid.chunk_side() as f32) / 32.0;
+        let mut max_mesh_slot = 0usize;
         let mut chunk_marks: Vec<(usize, u32)> = Vec::with_capacity(chunk_order.len() + 1);
         for &(region, stand_in, key) in &chunk_order {
-            chunk_marks.push((chunks.len(), total_quads));
+            chunk_marks.push((draw_items.len(), total_quads));
             if let Some(mesh) = self.meshes.get(&key) {
+                // Corners formed in f64 relative to the view (`brick_lo_from`, TASK-S24-03), so they
+                // stay exact far from the origin; `hi` is `lo` plus the side, never an absolute `f32`.
+                let side = grid.brick_side(0);
                 let lo = grid.brick_lo_from(0, key, origin);
-                let tag = if self.tint_by_item {
-                    self.items.len() as f32
-                } else {
-                    region_tag(region, stand_in) as f32
-                };
+                let hi = lo + cav_core::Vec3::new(side, side, side);
+                let tag =
+                    if self.tint_by_item { self.items.len() as u32 } else { region_tag(region, stand_in) };
                 self.items.push((0, key, stand_in));
-                origins[mesh.slot as usize] = [lo.x as f32, lo.y as f32, lo.z as f32, tag];
-                // (The control's fault: every draw reading its quads one quad on in the buffer.)
+                let slot_idx = mesh.slot as usize;
+                max_mesh_slot = max_mesh_slot.max(slot_idx + 1);
+                self.slots_buf[slot_idx] = GpuSlot {
+                    lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, chunk_cell_f32],
+                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                    info: [0, 1 | (tag << 1), slot_brick_hash(0, key), 0],
+                };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
                 draws.push([mesh.slot, mesh.count, offset, total_quads]);
+                draw_items.push((0, key));
                 total_quads += mesh.quads;
                 chunks.push(key);
                 self.drawn.push((0, key));
@@ -3303,43 +4045,12 @@ impl WorldGpu {
                 self.drawn.push((0, key));
             }
         }
-        // The bricks to march: those in the camera's frustum, nearest first, as many as the
-        // frame's budget of pixels allows (MAX_BRICK_OVERDRAW times the pane): what bounds one
-        // submission's far-field work. Bricks behind the camera are never counted against it.
-        let eye_world = camera.origin + camera.eye;
-        let held: Vec<((u8, ChunkKey), u32)> = far
-            .iter()
-            .map(|(key, _)| **key)
-            .chain(standing.iter().filter(|(level, _)| *level > 0).copied())
-            .filter_map(|key| self.bricks.get(&key).map(|(slot, _)| (key, *slot)))
-            .collect();
-        let candidates: Vec<BrickCandidate> = held
-            .iter()
-            .map(|(key, _)| {
-                let b = grid.brick_box(key.0, key.1);
-                let side = grid.brick_side(key.0);
-                let distance = (b.centre() - eye_world).length();
-                let lo = grid.brick_lo_from(key.0, key.1, origin);
-                BrickCandidate {
-                    distance,
-                    pixels: brick_pixels(side, distance, camera, view, pixels[1]),
-                    visible: visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], side as f32),
-                }
-            })
-            .collect();
-        let pane = (f64::from(pixels[0]) * f64::from(pixels[1])).max(1.0);
-        let (chosen, left) = choose_bricks(&candidates, MAX_BRICK_OVERDRAW * pane);
-        if left > 0 {
-            self.notes.push(format!(
-                "far field cut: its {left} farthest visible bricks are not drawn (a frame marches at most \
-                 {MAX_BRICK_OVERDRAW} times the pane's pixels)"
-            ));
-        }
-        self.marched = chosen.iter().map(|&i| candidates[i].pixels).sum::<f64>() / pane;
-        chunk_marks.push((chunks.len(), total_quads));
+        chunk_marks.push((draw_items.len(), total_quads));
+
         // What is ready near no stand-in marks READY_STENCIL, not 0: 0 is left to the samples
         // nothing ready drew, where the seams' band pass draws nothing (TASK-S25-27).
-        let stencil = |region: u8| match (self.one_stencil_value, region) {
+        let one_stencil_value = self.one_stencil_value;
+        let stencil = |region: u8| match (one_stencil_value, region) {
             (true, _) => STAND_IN_STENCIL,
             (false, 0) => READY_STENCIL,
             (false, r) => u32::from(r),
@@ -3349,33 +4060,38 @@ impl WorldGpu {
                 .into_iter()
                 .map(|((region, stand_in), range)| Run {
                     stand_in,
+                    band_mode: BandMode::Opaque,
+                    band_ready: false,
                     stencil: stencil(region),
-                    chunks: chunk_marks[range.start].0..chunk_marks[range.end].0,
+                    draws: chunk_marks[range.start].0..chunk_marks[range.end].0,
                     quads: chunk_marks[range.start].1..chunk_marks[range.end].1,
                 })
                 .collect();
-        // The ready bricks first, then the stand-ins: drawn in that order (TASK-S25-21), each by
-        // region (TASK-S25-23; stable, so nearest first within one).
+
+        // Visible coarse bricks (`level >= 1`), nearest first (no `MAX_BRICK_OVERDRAW` cut!).
+        let eye_world = camera.origin + camera.eye;
+        let mut visible_held: Vec<((u8, ChunkKey), f64)> = far
+            .iter()
+            .map(|(key, _)| **key)
+            .chain(standing.iter().filter(|(level, _)| *level > 0).copied())
+            .filter(|key| self.bricks.contains_key(key) && seen(key))
+            .map(|key| (key, (grid.brick_box(key.0, key.1).centre() - eye_world).length()))
+            .collect();
+        visible_held.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+
         let standing_set: HashSet<(u8, ChunkKey)> = standing.iter().copied().collect();
-        type Chosen = Vec<((u8, ChunkKey), u32)>;
-        let (mut order, mut standing_order): (Chosen, Chosen) =
-            chosen.iter().map(|&i| held[i]).partition(|(key, _)| !standing_set.contains(key));
-        order.sort_by_key(|(key, _)| regions.of_ready(*key));
-        standing_order.sort_by_key(|(key, _)| region_of_standing[key]);
-        let ready_bricks = order.len();
+        type BrickKeys = Vec<(u8, ChunkKey)>;
+        let (mut ready_order, mut standing_order): (BrickKeys, BrickKeys) =
+            visible_held.into_iter().map(|(k, _)| k).partition(|k| !standing_set.contains(k));
+        ready_order.sort_by_key(|key| regions.of_ready(*key));
+        standing_order.sort_by_key(|key| region_of_standing[key]);
+        let ready_bricks = ready_order.len();
+        let mut all_coarse_for_under = ready_order.clone();
         if !self.stand_ins_hidden {
-            order.extend(standing_order);
-        }
-        let brick_region = |i: usize, key: &(u8, ChunkKey)| {
-            if i < ready_bricks { (regions.of_ready(*key), false) } else { (region_of_standing[key], true) }
-        };
-        self.drawn.extend(order.iter().map(|(key, _)| *key));
-        if let Some(log) = &mut self.swap_log {
-            log.observe(&self.drawn);
+            all_coarse_for_under.extend(standing_order.iter().copied());
         }
 
-        // Drawn whole, never dithered by the seams' band: a brick standing in, and one holding
-        // something of this camera's not yet ready (its finer partner in the band is missing).
+        // Drawn whole, never dithered by the seams' band (`TASK-S25-17`, `TASK-S25-19`):
         let whole_set: HashSet<(u8, ChunkKey)> = if self.stand_ins_dithered {
             HashSet::default()
         } else {
@@ -3385,16 +4101,12 @@ impl WorldGpu {
                     set.insert((to, cav_sim::world::clipmap::ancestor(level, key, to)));
                 }
             }
-            // A brick under which nothing finer is drawn this frame is drawn whole too
-            // (TASK-S25-19): the seams' band dithers a coarse level over the finer one, and where
-            // the finer level draws nothing (the camera high above its box's ground, or diving)
-            // the dither's gaps were holes.
             if !self.band_dithered_without_finer {
                 let mut under: HashSet<(u8, ChunkKey)> = HashSet::default();
                 for &(level, key) in chunks
                     .iter()
                     .map(|k| (0u8, *k))
-                    .chain(order.iter().map(|(k, _)| *k))
+                    .chain(all_coarse_for_under.iter().copied())
                     .collect::<Vec<_>>()
                     .iter()
                 {
@@ -3404,73 +4116,364 @@ impl WorldGpu {
                         }
                     }
                 }
-                set.extend(order.iter().map(|(k, _)| *k).filter(|k| !under.contains(k)));
+                set.extend(all_coarse_for_under.iter().copied().filter(|k| !under.contains(k)));
             }
             set
         };
-        // The seams' band in a pass of its own (TASK-S25-27): the ready bricks whose band samples
-        // it draws go last among the ready ones (stable, so nearest first still), and are drawn
-        // again after everything ready. A brick is in it when it is dithered (level 1 or more, not
-        // whole) and its box, with the half brick a hit followed back from a buried face can move
-        // (`MAX_BURIED_STEPS`), reaches across into its band, measured as the shader does.
-        let split = blend && !self.band_in_one_pass;
+
+        let every_octant = self.dither_without_finer_octant || self.band_dithered_without_finer;
+        let seams_snapped = self.seams_on_the_snapped_edge;
+        let one_pass = self.band_in_one_pass;
+        let band_skip = self.band_skip;
+        let split = blend && !one_pass;
         let band = cav_sim::world::clipmap::seam_band(frame.ring).unwrap_or((0.0, 1.0));
         let centre_world = lod_centre(view);
-        let in_band = |key: &(u8, ChunkKey)| {
-            if !split || key.0 == 0 || whole_set.contains(key) {
-                return false;
-            }
-            if self.seams_on_the_snapped_edge {
-                return true;
-            }
-            let b = grid.brick_box(key.0, key.1);
-            let finer = grid.brick_side(key.0 - 1);
-            let margin = 0.5 * grid.brick_side(key.0) + 1e-3 * finer;
-            let (mut near, mut far) = (0f64, 0f64);
-            for (c, lo, hi) in [(centre_world.x, b.lo.x, b.hi.x), (centre_world.y, b.lo.y, b.hi.y)] {
-                near = near.max((lo - c).max(c - hi).max(0.0) - margin);
-                far = far.max((c - lo).abs().max((hi - c).abs()) + margin);
-            }
-            near < (band.0 + band.1) * finer && far > band.0 * finer
+        let band_mode = |key: &(u8, ChunkKey)| {
+            classify_brick_band(
+                &grid,
+                band,
+                centre_world,
+                blend,
+                whole_set.contains(key),
+                seams_snapped,
+                one_pass,
+                band_skip,
+                *key,
+            )
         };
-        let (mut ready_order, rest) = (order[..ready_bricks].to_vec(), order[ready_bricks..].to_vec());
-        ready_order.sort_by_key(|(key, _)| in_band(key));
-        let band_bricks = ready_order.iter().filter(|(key, _)| in_band(key)).count();
-        order = ready_order;
-        order.extend(rest);
-        let band_range = (ready_bricks - band_bricks) as u32..ready_bricks as u32;
-        let brick_runs: Vec<Run> =
-            runs_of(order.iter().enumerate().map(|(i, (key, _))| brick_region(i, key)))
-                .into_iter()
-                .map(|((region, stand_in), range)| Run {
-                    stand_in,
-                    stencil: stencil(region),
-                    chunks: 0..0,
-                    quads: range.start as u32..range.end as u32,
+        // Sort `Opaque` (`whole`) bricks before `!Opaque` (`blends`) bricks while keeping the
+        // relative order of all `!Opaque` bricks identical between `BandSkip::AsBuilt` and
+        // `BandSkip::Never`.
+        ready_order.sort_by_key(|key| band_mode(key) != BandMode::Opaque);
+        let mut order = ready_order;
+        if !self.stand_ins_hidden {
+            order.extend(standing_order);
+        }
+        self.drawn.extend(order.iter().copied());
+        if let Some(log) = &mut self.swap_log {
+            log.observe(&self.drawn);
+        }
+
+        // Same-level-drawn neighbour culling for coarse bricks (`WL-M2`):
+        // A boundary face of `P` may ONLY be culled against a neighbour `Q` at the exact same LOD
+        // level that is actually drawn in this frame (and opaque at the shared face so `whole`
+        // bricks never expose unready sub-regions behind a dithered neighbour).
+        let drawn_ready_coarse: HashSet<(u8, ChunkKey)> = order[..ready_bricks].iter().copied().collect();
+        let drawn_stand_in_coarse: HashMap<(u8, ChunkKey), u8> =
+            order[ready_bricks..].iter().copied().map(|k| (k, region_of_standing[&k])).collect();
+        let is_dithered_coarse = |k: &(u8, ChunkKey)| blend && k.0 > 0 && !whole_set.contains(k);
+
+        // Update / mesh visible coarse bricks whose source, flags, or same-level drawn neighbours changed.
+        let smear = self.smear_coarse_subblock_materials;
+        let per_chunk = self.per_chunk_draw;
+        let brick_source =
+            |bricks: &HashMap<(u8, ChunkKey), GpuBrick>, k: &(u8, ChunkKey)| -> Option<Arc<Brick>> {
+                frame.bricks.get(k).cloned().or_else(|| bricks.get(k).map(|gb| Arc::clone(&gb.source)))
+            };
+        let mut coarse_mesh_buf = Mesh::default();
+        for (i, &key) in order.iter().enumerate() {
+            let stand_in = i >= ready_bricks;
+            let region = if stand_in { region_of_standing[&key] } else { regions.of_ready(key) };
+            let Some(src_brick) = brick_source(&self.bricks, &key) else { continue };
+            let around_now: [bool; 6] = std::array::from_fn(|face| {
+                if buried_drawn {
+                    return false;
+                }
+                let d = AROUND[face];
+                let nb = (
+                    key.0,
+                    ChunkKey::new(
+                        key.1.x + i64::from(d[0]),
+                        key.1.y + i64::from(d[1]),
+                        key.1.z + i64::from(d[2]),
+                    ),
+                );
+                if brick_source(&self.bricks, &nb).is_none() {
+                    return false;
+                }
+                if cull_undrawn {
+                    return true;
+                }
+                let nb_drawn_compatible = drawn_ready_coarse.contains(&nb)
+                    || (stand_in && drawn_stand_in_coarse.get(&nb) == Some(&region));
+                if !nb_drawn_compatible {
+                    return false;
+                }
+                coarse_face_is_culled_against(
+                    is_dithered_coarse(&nb),
+                    is_dithered_coarse(&key),
+                    cull_dithered,
+                )
+            });
+            let up_to_date = self.bricks.get(&key).is_some_and(|gb| {
+                gb.count != u32::MAX
+                    && Arc::ptr_eq(&gb.source, &src_brick)
+                    && gb.around == around_now
+                    && gb.smeared == smear
+                    && gb.cell_ref == use_cell_ref
+                    && gb.per_chunk == per_chunk
+            });
+            if up_to_date {
+                continue;
+            }
+            let nb_bricks: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
+                if !around_now[face] {
+                    return None;
+                }
+                let d = AROUND[face];
+                let nb = (
+                    key.0,
+                    ChunkKey::new(
+                        key.1.x + i64::from(d[0]),
+                        key.1.y + i64::from(d[1]),
+                        key.1.z + i64::from(d[2]),
+                    ),
+                );
+                brick_source(&self.bricks, &nb)
+            });
+            let own_cells: std::borrow::Cow<'_, ChunkCells> = if smear {
+                std::borrow::Cow::Owned(src_brick.smeared_subblock_cells())
+            } else {
+                src_brick.effective_cells()
+            };
+            let nb_cells: [Option<std::borrow::Cow<'_, ChunkCells>>; 6] = std::array::from_fn(|face| {
+                nb_bricks[face].as_deref().map(|b| {
+                    if smear {
+                        std::borrow::Cow::Owned(b.smeared_subblock_cells())
+                    } else {
+                        b.effective_cells()
+                    }
                 })
-                .collect();
-        let mut instances: Vec<BrickInstance> = Vec::new();
-        for (i, (key, slot)) in order.iter().enumerate() {
-            let (region, stand_in) = brick_region(i, key);
+            });
+            let nb_refs: [Option<&ChunkCells>; 6] = nb_cells.each_ref().map(|c| c.as_deref());
+            if use_cell_ref {
+                let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                    nb_refs[face].map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                });
+                coarse_mesh_buf =
+                    greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
+            } else {
+                greedy_mesh_chunk_into(&own_cells, nb_refs, 0, &mut coarse_mesh_buf);
+            }
+
+            let slot = match self.bricks.get_mut(&key) {
+                Some(gb) => {
+                    if let Some(old_b) = gb.block.take() {
+                        self.quads.give(old_b);
+                    }
+                    gb.slot
+                }
+                None => continue,
+            };
+            let quads = (coarse_mesh_buf.indices.len() / 6) as u32;
+            if quads == 0 {
+                if let Some(gb) = self.bricks.get_mut(&key) {
+                    gb.buffers = None;
+                    gb.quads = 0;
+                    gb.count = 0;
+                    gb.source = src_brick;
+                    gb.around = around_now;
+                    gb.smeared = smear;
+                    gb.cell_ref = use_cell_ref;
+                    gb.per_chunk = per_chunk;
+                }
+                continue;
+            }
+            let block = if per_chunk {
+                None
+            } else {
+                let mut got = self.quads.take(quads, arena_room);
+                while got.is_none() {
+                    let evict = self
+                        .retired
+                        .iter()
+                        .filter(|(k, _)| k.0 > 0 && !standing_set.contains(*k))
+                        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+                        .map(|(k, _)| *k)
+                        .or_else(|| {
+                            while let Some(out) = unseen.pop() {
+                                if !standing_set.contains(&out) && self.bricks.contains_key(&out) {
+                                    return Some(out);
+                                }
+                            }
+                            None
+                        });
+                    let Some(evict) = evict else { break };
+                    self.drop_brick(evict);
+                    got = self.quads.take(quads, arena_room);
+                }
+                if got.is_none() {
+                    let note = format!(
+                        "far field quads: the world's quad buffer is full ({arena_room} quads); bricks past it are not drawn"
+                    );
+                    if !self.notes.contains(&note) {
+                        self.notes.push(note);
+                    }
+                    if let Some(gb) = self.bricks.get_mut(&key) {
+                        gb.buffers = None;
+                        gb.quads = 0;
+                        gb.count = u32::MAX;
+                    }
+                    continue;
+                }
+                got
+            };
+            let buffers = per_chunk.then(|| make_buffers(&mut coarse_mesh_buf, slot));
+            if buffers.is_some() {
+                uploaded_bytes += (coarse_mesh_buf.vertices.len() * size_of::<ChunkVertex>()
+                    + coarse_mesh_buf.indices.len() * size_of::<u32>())
+                    as u64;
+            }
+            if let Some((at, _)) = block {
+                let packed = pack_quads(&coarse_mesh_buf, slot);
+                let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+                uploaded_bytes += quad_bytes.len() as u64;
+                gpu.queue.write_buffer(arena, u64::from(at) * 8, quad_bytes);
+            }
+            if let Some(gb) = self.bricks.get_mut(&key) {
+                gb.buffers = buffers;
+                gb.block = block;
+                gb.quads = quads;
+                gb.count = coarse_mesh_buf.indices.len() as u32;
+                gb.source = src_brick;
+                gb.around = around_now;
+                gb.smeared = smear;
+                gb.cell_ref = use_cell_ref;
+                gb.per_chunk = per_chunk;
+            }
+        }
+        self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+
+        // The octants of each coarse brick that something finer is *drawn* in: a meshed level-0
+        // chunk, or a brick with a mesh and a quad. A finer brick not meshed yet (off the frame) or
+        // with no face lies under the coarse one, `whole_set` counts it, and it draws nothing: its
+        // octant must not keep the coarse brick dithered (the dive's frame 151, owner's 1660 run).
+        let finer_present = drawn_finer_octants(
+            chunks
+                .iter()
+                .map(|k| ((0u8, *k), true))
+                .chain(order.iter().map(|k| (*k, self.bricks.get(k).is_some_and(|gb| gb.quads > 0)))),
+        );
+        let octants_of = |key: &(u8, ChunkKey)| -> u32 {
+            if every_octant { 0xff } else { u32::from(finer_present.get(key).copied().unwrap_or(0)) }
+        };
+
+        let brick_meta = |i: usize, key: &(u8, ChunkKey)| -> (u8, bool, BandMode) {
+            if i < ready_bricks {
+                (regions.of_ready(*key), false, band_mode(key))
+            } else {
+                (region_of_standing[key], true, BandMode::Opaque)
+            }
+        };
+        let mut max_brick_slot = MAX_CHUNK_SLOTS;
+        self.slot_notes.clear();
+        let mut brick_marks: Vec<(usize, u32)> = Vec::with_capacity(order.len() + 1);
+        for (i, &key) in order.iter().enumerate() {
+            brick_marks.push((draw_items.len(), total_quads));
+            let (region, stand_in, _) = brick_meta(i, &key);
             let tag = if self.tint_by_item { self.items.len() as u32 } else { region_tag(region, stand_in) };
             self.items.push((key.0, key.1, stand_in));
+            let Some(gb) = self.bricks.get(&key) else { continue };
+            if gb.quads == 0 {
+                continue;
+            }
+            // Formed in f64 relative to the view (`brick_lo_from`, TASK-S24-03); `hi` is `lo` plus
+            // the side in f64, then one rounding to `f32` (never an absolute `f32` corner).
+            let side = grid.brick_side(key.0);
             let lo = grid.brick_lo_from(key.0, key.1, origin);
-            let cell = grid.brick_side(key.0) / f64::from(BRICK_SIDE);
-            instances.push(BrickInstance {
-                origin: [lo.x as f32, lo.y as f32, lo.z as f32, cell as f32],
+            let hi = lo + cav_core::Vec3::new(side, side, side);
+            let cell_f32 = (side as f32) / 32.0;
+            let slot_idx = gb.slot as usize;
+            max_brick_slot = max_brick_slot.max(slot_idx + 1);
+            if self.tint_by_region == 6 {
+                self.slot_notes.push((gb.slot, key.0, key.1, octants_of(&key), whole_set.contains(&key)));
+            }
+            self.slots_buf[slot_idx] = GpuSlot {
+                lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
+                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
                 info: [
-                    *slot,
                     u32::from(key.0),
-                    // Bit 0: drawn whole; above it, its tag for `tint_by_region`.
-                    u32::from(whole_set.contains(key)) | (tag << 1),
-                    // The brick's own number for the seams' dither (stable as it moves slots).
-                    (key.1.x as u32).wrapping_mul(0x9E37_79B9)
-                        ^ (key.1.y as u32).wrapping_mul(0x85EB_CA6B)
-                        ^ (key.1.z as u32).wrapping_mul(0xC2B2_AE35)
-                        ^ u32::from(key.0).wrapping_mul(0x27D4_EB2F),
+                    u32::from(whole_set.contains(&key)) | (tag << 1),
+                    slot_brick_hash(key.0, key.1),
+                    octants_of(&key),
                 ],
-            });
+            };
+            let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
+            draws.push([gb.slot, gb.count, offset, total_quads]);
+            draw_items.push(key);
+            total_quads += gb.quads;
         }
+        brick_marks.push((draw_items.len(), total_quads));
+        self.frame_dump = self.dump_frame.then(|| {
+            let place = |level: u8, key: ChunkKey| {
+                let lo = grid.brick_lo_from(level, key, origin);
+                ([lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(level) as f32)
+            };
+            let in_order: HashSet<(u8, ChunkKey)> = order.iter().copied().collect();
+            let mut items = Vec::new();
+            for &key in &chunks {
+                let (lo, side) = place(0, key);
+                let quads = self.meshes.get(&key).map(|m| m.quads);
+                items.push(DumpItem {
+                    kind: 'C',
+                    level: 0,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: true,
+                    whole: true,
+                    mode: String::new(),
+                    quads,
+                    octants: 0,
+                });
+            }
+            for (&key, gb) in &self.bricks {
+                let (lo, side) = place(key.0, key.1);
+                let i = order.iter().position(|k| *k == key);
+                items.push(DumpItem {
+                    kind: 'B',
+                    level: key.0,
+                    key: key.1,
+                    lo,
+                    side,
+                    selected: selected(key),
+                    stand_in: standing_set.contains(&key),
+                    in_order: in_order.contains(&key),
+                    whole: whole_set.contains(&key),
+                    mode: i.map_or(String::new(), |i| format!("{:?}", brick_meta(i, &key).2)),
+                    quads: (gb.buffers.is_some() || gb.quads > 0).then_some(gb.quads),
+                    octants: octants_of(&key),
+                });
+            }
+            for &(level, key) in &unready_items {
+                let (lo, side) = place(level, key);
+                items.push(DumpItem {
+                    kind: 'U',
+                    level,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: false,
+                    whole: false,
+                    mode: String::new(),
+                    quads: None,
+                    octants: 0,
+                });
+            }
+            FrameDump { view_proj: camera.view_proj.to_f32(), items }
+        });
+
+        let (brick_runs, band_runs) = build_brick_runs(
+            order.iter().enumerate().map(|(i, key)| brick_meta(i, key)),
+            &brick_marks,
+            one_stencil_value,
+            split,
+        );
+
         let eye = camera.eye.to_f32();
         let forward = camera.forward.to_f32();
         let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
@@ -3479,8 +4482,6 @@ impl WorldGpu {
         // The world tinted by level: `overlay bands`, or `overlay level` (S5).
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
-        // The seams' band (`seam_band`, in the finer level's bricks) and where it is measured from:
-        // the camera's continuous place, or (the control) each finer ring's snapped middle.
         let mode = match (blend, self.seams_on_the_snapped_edge) {
             (false, _) => 0.0,
             (true, false) => 1.0,
@@ -3510,14 +4511,21 @@ impl WorldGpu {
                 u32::from(self.buried_faces_drawn),
                 self.tint_by_region,
             ],
-            tests: [self.band_skip as u32, 0, 0, 0],
+            tests: [
+                self.band_skip as u32,
+                u32::from(self.cw_negative_faces),
+                if self.thin_faces_unwidened { 0 } else { pixels[0] },
+                if self.thin_faces_unwidened { 0 } else { pixels[1] },
+            ],
         };
         let palette = colour_palette(&frame.colours);
         // Written into the buffers that live as long as the renderer (TASK-S25-11): no buffer
         // and no bind group is made a frame.
         let p = self.persistent.as_ref().expect("made above");
+        let slots_buf = &self.slots_buf;
         crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(&uniform));
         crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(&palette));
+        uploaded_bytes += (size_of::<WorldUniform>() + size_of_val(&palette)) as u64;
         // The glow goes in a buffer of its own, only when the world has any (or to clear what a
         // world that had some left): the colour palette above is the same bytes either way.
         if !frame.glow.is_empty() || self.glow_uploaded {
@@ -3526,43 +4534,29 @@ impl WorldGpu {
             uploaded_bytes += size_of_val(&glow) as u64;
             self.glow_uploaded = !frame.glow.is_empty();
         }
-        let slots = draws.iter().map(|d| d[0] as usize + 1).max().unwrap_or(0);
-        crate::tracked::write_buffer(gpu, &p.origins, 0, bytemuck::cast_slice(&origins[..slots]));
-        uploaded_bytes +=
-            (size_of::<WorldUniform>() + size_of_val(&palette) + slots * size_of::<[f32; 4]>()) as u64;
+        if max_mesh_slot > 0 {
+            crate::tracked::write_buffer(gpu, &p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
+            uploaded_bytes += (max_mesh_slot * size_of::<GpuSlot>()) as u64;
+        }
+        if max_brick_slot > MAX_CHUNK_SLOTS {
+            crate::tracked::write_buffer(
+                gpu,
+                &p.slots,
+                (MAX_CHUNK_SLOTS * size_of::<GpuSlot>()) as u64,
+                bytemuck::cast_slice(&slots_buf[MAX_CHUNK_SLOTS..max_brick_slot]),
+            );
+            uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
+        }
         if !draws.is_empty() {
-            let cull =
-                CullUniform { planes, sizes: [grid.chunk_side() as f32, draws.len() as f32, 0.0, 0.0] };
+            let cull = CullUniform { planes, counts: [draws.len() as u32, 0, 0, 0] };
             crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
             crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(&draws));
             uploaded_bytes += (size_of::<CullUniform>() + draws.len() * size_of::<[u32; 4]>()) as u64;
         }
-        if !instances.is_empty() {
-            crate::tracked::write_buffer(gpu, &p.instances, 0, bytemuck::cast_slice(&instances));
-            uploaded_bytes += (instances.len() * size_of::<BrickInstance>()) as u64;
-        }
-        if self.around_stale {
-            let mut table = vec![[NO_NEIGHBOUR | (NO_NEIGHBOUR << 16); 4]; MAX_BRICK_SLOTS];
-            for (key, (slot, _)) in &self.bricks {
-                table[*slot as usize] = self.around(*key);
-            }
-            crate::tracked::write_buffer(gpu, &p.around, 0, bytemuck::cast_slice(&table));
-            uploaded_bytes += (table.len() * size_of::<[u32; 4]>()) as u64;
-            self.around_stale = false;
-        }
         cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
-        let band_runs: Vec<Run> = brick_runs
-            .iter()
-            .filter(|r| !r.stand_in)
-            .map(|r| Run {
-                quads: r.quads.start.max(band_range.start)..r.quads.end.min(band_range.end),
-                ..r.clone()
-            })
-            .filter(|r| !r.quads.is_empty())
-            .collect();
         Some(WorldDraw {
             chunks,
-            bricks: instances.len() as u32,
+            draw_items,
             chunk_runs,
             brick_runs,
             band_runs,
@@ -3570,8 +4564,8 @@ impl WorldGpu {
         })
     }
 
-    /// The cull pass: one thread a drawn chunk, writing whether it is in the frustum (as its
-    /// indirect draw: index count, and one instance or none).
+    /// The cull pass: one thread per drawn chunk or coarse brick (`draw.draw_items`), writing
+    /// whether its box is in the frustum (`indirect[i].instance_count = 0 | 1`).
     pub fn cull(
         &self,
         pipelines: &WorldPipelines,
@@ -3580,44 +4574,19 @@ impl WorldGpu {
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let Some(p) = &self.persistent else { return };
-        if draw.chunks.is_empty() {
+        if draw.draw_items.is_empty() {
             return;
         }
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world cull"), timestamp_writes });
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
-        pass.dispatch_workgroups((draw.chunks.len() as u32).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
     }
 
-    /// The slots of `key`'s six neighbours at its level, packed for the `around` table.
-    fn around(&self, key: (u8, ChunkKey)) -> [u32; 4] {
-        let (level, k) = key;
-        let slot = |dx: i64, dy: i64, dz: i64| {
-            let n = ChunkKey::new(k.x + dx, k.y + dy, k.z + dz);
-            self.bricks.get(&(level, n)).map_or(NO_NEIGHBOUR, |(slot, _)| *slot)
-        };
-        let pair = |a: u32, b: u32| a | (b << 16);
-        [
-            pair(slot(-1, 0, 0), slot(1, 0, 0)),
-            pair(slot(0, -1, 0), slot(0, 1, 0)),
-            pair(slot(0, 0, -1), slot(0, 0, 1)),
-            0,
-        ]
-    }
-
-    /// Draws the frame's chunks and bricks into `pass`: the chunks as one draw of every drawn
-    /// chunk's quads from the one quad buffer (the culled ones' corners collapsed in the vertex
-    /// stage), or, for the reference (`per_chunk_draw`), each by its own indirect draw.
-    ///
-    /// What is ready (this camera's chunks and bricks) is drawn first, each run writing its stand-in
-    /// region as the stencil of every sample it draws; the stand-ins are drawn after it, each run
-    /// only where the stencil is not its own region, so that a stand-in fills what is not ready,
-    /// never draws its coarse surface over a finer one of its region that is (TASK-S25-21), and
-    /// is drawn in front of what is ready elsewhere (TASK-S25-23; held by
-    /// `gpu_no_stand_in_over_what_is_ready`, its controls [`WorldGpu::stand_ins_over_the_ready`]
-    /// and [`WorldGpu::one_stencil_value`]). The pass's depth attachment must have a stencil
-    /// cleared to 0 ([`crate::renderer::depth_format`]).
+    /// Draws the frame's level-0 chunks and coarse LOD bricks into `pass` from the unified
+    /// `QuadArena` (`vs_quad`, or per-item `vs_chunk` under `per_chunk_draw`), with hardware
+    /// `Face::Back` culling and zero `frag_depth` (`TASK-S25-48`, `WL-M2`).
     ///
     /// Returns the query index of the mark written between the chunks and the bricks (`None`
     /// where `timing` is inert or the adapter cannot write inside a pass), for the caller to
@@ -3636,12 +4605,31 @@ impl WorldGpu {
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         let over = self.stand_ins_over_the_ready;
-        // One pipeline (and the bricks' vertex buffer) a kind; a run sets only its stencil value
-        // and draws (TASK-S25-23: a frame may have a few hundred runs while regions wait).
-        let chunk_runs = |pass: &mut wgpu::RenderPass<'a>, stand_in: bool| {
-            let mut runs =
-                draw.chunk_runs.iter().filter(|r| r.stand_in == stand_in && !r.chunks.is_empty()).peekable();
-            if runs.peek().is_none() {
+        let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
+            pass.set_stencil_reference(run.stencil);
+            if self.per_chunk_draw {
+                for i in run.draws.clone() {
+                    let (level, key) = draw.draw_items[i];
+                    let buffers = if level == 0 {
+                        self.meshes.get(&key).and_then(|m| m.buffers.as_ref())
+                    } else {
+                        self.bricks.get(&(level, key)).and_then(|b| b.buffers.as_ref())
+                    };
+                    let Some((vertices, indices)) = buffers else { continue };
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
+                }
+            } else if !run.quads.is_empty() {
+                pass.draw(6 * run.quads.start..6 * run.quads.end, 0..1);
+            }
+        };
+        let draw_opaque_or_stand_in = |pass: &mut wgpu::RenderPass<'a>, runs: &'a [Run], stand_in: bool| {
+            let mut active = runs
+                .iter()
+                .filter(|r| r.stand_in == stand_in && r.band_mode == BandMode::Opaque && !r.draws.is_empty())
+                .peekable();
+            if active.peek().is_none() {
                 return;
             }
             let pipeline = match (self.per_chunk_draw, stand_in && !over) {
@@ -3651,115 +4639,130 @@ impl WorldGpu {
                 (false, false) => &pipelines.quads,
             };
             pass.set_pipeline(pipeline);
-            for run in runs {
-                pass.set_stencil_reference(run.stencil);
-                if self.per_chunk_draw {
-                    for i in run.chunks.clone() {
-                        let Some((vertices, indices)) =
-                            self.meshes.get(&draw.chunks[i]).and_then(|m| m.buffers.as_ref())
-                        else {
-                            continue;
-                        };
-                        pass.set_vertex_buffer(0, vertices.slice(..));
-                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
-                    }
-                } else if !run.quads.is_empty() {
-                    pass.draw(6 * run.quads.start..6 * run.quads.end, 0..1);
+            for run in active {
+                emit_run(pass, run);
+            }
+        };
+        let draw_ready_seams = |pass: &mut wgpu::RenderPass<'a>, runs: &'a [Run]| {
+            let mut last_band_ready: Option<bool> = None;
+            for run in
+                runs.iter().filter(|r| !r.stand_in && r.band_mode != BandMode::Opaque && !r.draws.is_empty())
+            {
+                if last_band_ready != Some(run.band_ready) {
+                    let pipeline = match (self.per_chunk_draw, run.band_ready) {
+                        (true, true) => &pipelines.chunk_band_ready,
+                        (true, false) => &pipelines.chunk_seam_opaque,
+                        (false, true) => &pipelines.quads_band_ready,
+                        (false, false) => &pipelines.quads_seam_opaque,
+                    };
+                    pass.set_pipeline(pipeline);
+                    last_band_ready = Some(run.band_ready);
                 }
+                emit_run(pass, run);
             }
         };
-        let brick_runs = |pass: &mut wgpu::RenderPass<'a>, stand_in: bool| {
-            let mut runs =
-                draw.brick_runs.iter().filter(|r| r.stand_in == stand_in && !r.quads.is_empty()).peekable();
-            if runs.peek().is_none() {
-                return;
-            }
-            pass.set_pipeline(if stand_in && !over { &pipelines.brick_stand_in } else { &pipelines.brick });
-            pass.set_vertex_buffer(
-                0,
-                p.instances.slice(..u64::from(draw.bricks) * size_of::<BrickInstance>() as u64),
-            );
-            for run in runs {
-                pass.set_stencil_reference(run.stencil);
-                pass.draw(0..36, run.quads.clone());
-            }
-        };
-        chunk_runs(pass, false);
+
+        draw_opaque_or_stand_in(pass, &draw.chunk_runs, false);
         // (The chunks' time ends here: the stand-in chunks, few, are timed with the bricks.)
         let chunks_end = timing.mark(pass);
-        brick_runs(pass, false);
-        // The seams' band: its dithered samples, only where something ready drew (TASK-S25-27).
-        // Where nothing drew (the stencil 0) the depth is made the nearest for the band's pass and
-        // given back after it; the band's samples mark their region as the ready items do, so a
-        // stand-in of their region is not drawn over them.
+        draw_opaque_or_stand_in(pass, &draw.brick_runs, false);
+        draw_ready_seams(pass, &draw.brick_runs);
+
         if !draw.band_runs.is_empty() && !self.band_pass_skipped {
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_near);
-            pass.draw(0..3, 0..1);
-            pass.set_pipeline(&pipelines.brick_band);
-            pass.set_vertex_buffer(
-                0,
-                p.instances.slice(..u64::from(draw.bricks) * size_of::<BrickInstance>() as u64),
-            );
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_near);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_pipeline(if self.per_chunk_draw {
+                &pipelines.chunk_band
+            } else {
+                &pipelines.quads_band
+            });
             for run in &draw.band_runs {
-                pass.set_stencil_reference(run.stencil);
-                pass.draw(0..36, run.quads.clone());
+                emit_run(pass, run);
             }
             pass.set_stencil_reference(0);
-            pass.set_pipeline(&pipelines.depth_far);
-            pass.draw(0..3, 0..1);
+            if !self.band_pass_over_the_sky {
+                pass.set_pipeline(&pipelines.depth_far);
+                pass.draw(0..3, 0..1);
+            }
         }
-        chunk_runs(pass, true);
-        brick_runs(pass, true);
+
+        draw_opaque_or_stand_in(pass, &draw.chunk_runs, true);
+        draw_opaque_or_stand_in(pass, &draw.brick_runs, true);
         chunks_end
     }
 
-    /// For tests: the cull pass's output (its indirect draws, 20 bytes a chunk) and the chunks
-    /// of `draw`, in order.
+    /// For tests: the cull pass's output (its indirect draws, 20 bytes per item) and the level-0
+    /// chunks of `draw`, in order (`0..draw.chunks.len()`).
     #[must_use]
     pub fn indirect<'a>(&'a self, draw: &'a WorldDraw) -> (Option<&'a wgpu::Buffer>, &'a [ChunkKey]) {
         (self.persistent.as_ref().filter(|_| !draw.chunks.is_empty()).map(|p| p.indirect.raw()), &draw.chunks)
     }
 
-    /// Counts `(chunks_drawn, bricks_marched)` in `draw`.
+    /// Counts `(chunks_drawn, bricks_marched)` in `draw`: level-0 chunks and coarse bricks
+    /// (`level >= 1`) in the frame's draw list. Since TASK-S25-48 coarse bricks are drawn as
+    /// greedy quads, not marched; the counter keeps its name in `docs/profile/spans.md`.
     pub(crate) fn item_counts(draw: &WorldDraw) -> (u64, u64) {
-        (draw.chunks.len() as u64, u64::from(draw.bricks))
+        let bricks = draw.draw_items.iter().filter(|(level, _)| *level > 0).count();
+        (draw.chunks.len() as u64, bricks as u64)
     }
 
-    /// Counts `(draw_calls, indirect_draws)` issued by [`Self::draw`] for `draw`.
+    /// Counts `(draw_calls, indirect_draws)` issued by [`Self::draw`] for `draw`, mirroring its
+    /// passes: opaque and stand-in runs, the ready seam runs, and Pass 2's band runs.
     pub(crate) fn draw_counts(&self, draw: &WorldDraw) -> (u64, u64) {
         if self.persistent.is_none() {
             return (0, 0);
         }
         let mut draws: u64 = 0;
         let mut indirect: u64 = 0;
-        for stand_in in [false, true] {
-            for run in draw.chunk_runs.iter().filter(|r| r.stand_in == stand_in && !r.chunks.is_empty()) {
-                if self.per_chunk_draw {
-                    for i in run.chunks.clone() {
-                        if self.meshes.get(&draw.chunks[i]).and_then(|m| m.buffers.as_ref()).is_some() {
-                            draws += 1;
-                            indirect += 1;
-                        }
+        let mut count_run = |run: &Run| {
+            if self.per_chunk_draw {
+                for i in run.draws.clone() {
+                    let (level, key) = draw.draw_items[i];
+                    let buffers = if level == 0 {
+                        self.meshes.get(&key).and_then(|m| m.buffers.as_ref())
+                    } else {
+                        self.bricks.get(&(level, key)).and_then(|b| b.buffers.as_ref())
+                    };
+                    if buffers.is_some() {
+                        draws += 1;
+                        indirect += 1;
                     }
-                } else if !run.quads.is_empty() {
-                    draws += 1;
                 }
+            } else if !run.quads.is_empty() {
+                draws += 1;
             }
-            draws += draw.brick_runs.iter().filter(|r| r.stand_in == stand_in && !r.quads.is_empty()).count()
-                as u64;
+        };
+        for runs in [&draw.chunk_runs, &draw.brick_runs] {
+            for run in runs.iter().filter(|r| r.band_mode == BandMode::Opaque && !r.draws.is_empty()) {
+                count_run(run);
+            }
+        }
+        for run in draw
+            .brick_runs
+            .iter()
+            .filter(|r| !r.stand_in && r.band_mode != BandMode::Opaque && !r.draws.is_empty())
+        {
+            count_run(run);
         }
         if !draw.band_runs.is_empty() && !self.band_pass_skipped {
-            draws += 2 + draw.band_runs.len() as u64;
+            for run in &draw.band_runs {
+                count_run(run);
+            }
+        }
+        drop(count_run);
+        if !draw.band_runs.is_empty() && !self.band_pass_skipped {
+            draws += 2;
         }
         (draws, indirect)
     }
 }
 
 impl Persistent {
-    /// The buffers, at their largest, and their bind groups over `store` and `arena`.
-    fn new(gpu: &Gpu, pipelines: &WorldPipelines, store: &wgpu::Buffer, arena: &wgpu::Buffer) -> Self {
+    /// The persistent world buffers and bind groups over `arena` (zero `store` or `around` buffers).
+    fn new(gpu: &Gpu, pipelines: &WorldPipelines, arena: &wgpu::Buffer) -> Self {
         use crate::tracked::GpuMemoryKind as K;
         let buffer = |kind, label, size: usize, usage| {
             cav_prof::count!(work, "gpu.buffers_created", 1);
@@ -3768,35 +4771,26 @@ impl Persistent {
         use wgpu::BufferUsages as U;
         let uniform = buffer(K::Globals, "world", size_of::<WorldUniform>(), U::UNIFORM);
         let palette = buffer(K::Globals, "world palette", 256 * 16, U::UNIFORM);
+        let slots = buffer(K::ChunkMeshes, "world slots", MAX_WORLD_SLOTS * size_of::<GpuSlot>(), U::STORAGE);
         let glow_palette = buffer(K::Globals, "world glow palette", 256 * 16, U::UNIFORM);
-        let origins = buffer(K::ChunkMeshes, "world origins", MAX_CHUNK_SLOTS * 16, U::STORAGE);
-        let draws = buffer(K::ChunkMeshes, "world draws", MAX_CHUNK_SLOTS * 16, U::STORAGE);
+        let draws = buffer(K::ChunkMeshes, "world draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let indirect = buffer(
             K::Indirect,
             "world indirect",
-            MAX_CHUNK_SLOTS * 20,
+            MAX_WORLD_SLOTS * 20,
             U::STORAGE | U::INDIRECT | U::COPY_SRC,
         );
         let cull_uniform = buffer(K::Globals, "world cull", size_of::<CullUniform>(), U::UNIFORM);
-        let instances = buffer(
-            K::WorldBricks,
-            "world bricks drawn",
-            MAX_BRICK_SLOTS * size_of::<BrickInstance>(),
-            U::VERTEX,
-        );
-        let around = buffer(K::WorldBricks, "world bricks' neighbours", MAX_BRICK_SLOTS * 16, U::STORAGE);
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world"),
             layout: &pipelines.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: origins.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: store.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: arena.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: draws.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: indirect.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: around.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: arena.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: indirect.as_entire_binding() },
             ],
         });
         let cull_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3805,23 +4799,11 @@ impl Persistent {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: cull_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: origins.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
             ],
         });
-        Self {
-            uniform,
-            palette,
-            glow_palette,
-            origins,
-            draws,
-            indirect,
-            cull_uniform,
-            instances,
-            around,
-            bind_group,
-            cull_group,
-        }
+        Self { uniform, palette, slots, glow_palette, draws, indirect, cull_uniform, bind_group, cull_group }
     }
 }
 
@@ -4307,78 +5289,6 @@ mod tests {
             }
         }
         assert!(agree > 40, "{agree}");
-    }
-
-    #[test]
-    fn the_far_field_work_a_frame_is_capped() {
-        let view = ViewSpec::framing(
-            &cav_sim::SceneSpec::room(),
-            cav_sim::NamedView::Iso,
-            cav_sim::Projection::Perspective,
-            cav_sim::DrawStyle::Shaded,
-        );
-        let camera = Camera::new(&view, 1.6);
-        // A brick filling the view, and one under a pixel, by the estimate.
-        let near = brick_pixels(10.0, 1.0, &camera, &view, 900);
-        let tiny = brick_pixels(0.01, 1000.0, &camera, &view, 900);
-        assert!(near > 900.0 * 900.0 && tiny < 1.0, "{near} {tiny}");
-        // Many large bricks: only as many as the budget holds, nearest first; the sum within it.
-        let budget = MAX_BRICK_OVERDRAW * 1440.0 * 900.0;
-        let areas = vec![near; 1000];
-        let keep = within_budget(&areas, budget);
-        assert!(keep < 1000 && areas[..keep].iter().sum::<f64>() <= budget);
-        assert!(areas[..=keep].iter().sum::<f64>() > budget, "one more would pass it");
-        // Control: small bricks all fit.
-        assert_eq!(within_budget(&vec![tiny; 1000], budget), 1000);
-        assert_eq!(within_budget(&[budget * 2.0, 1.0], budget), 0);
-    }
-
-    #[test]
-    fn bricks_behind_the_camera_never_take_the_budget() {
-        // The review's I6: a row of bricks behind the eye (the nearest of all) and a row in
-        // front; the budget holds the front row and no more.
-        let mut view = ViewSpec::framing(
-            &cav_sim::SceneSpec::room(),
-            cav_sim::NamedView::Iso,
-            cav_sim::Projection::Perspective,
-            cav_sim::DrawStyle::Shaded,
-        );
-        view.distance = 30.0;
-        let camera = Camera::new(&view, 1.6);
-        let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
-        let eye = camera.eye;
-        let toward = (-eye).normalised();
-        let side = 4.0;
-        let mut candidates = Vec::new();
-        for k in 0..20 {
-            // Behind: from 8 m to 27 m behind the eye; in front: from 10 m to 29 m ahead of it.
-            for (ahead, from) in [(false, -8.0), (true, 10.0)] {
-                let centre = eye + toward * (from + if ahead { 1.0 } else { -1.0 } * f64::from(k));
-                let lo = centre - cav_core::Vec3::new(0.5 * side, 0.5 * side, 0.5 * side);
-                let distance = (centre - eye).length();
-                candidates.push(BrickCandidate {
-                    distance,
-                    pixels: brick_pixels(side, distance, &camera, &view, 900),
-                    visible: visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], side as f32),
-                });
-            }
-        }
-        let front: Vec<usize> = (0..candidates.len()).filter(|&i| i % 2 == 1).collect();
-        assert!(front.iter().all(|&i| candidates[i].visible), "the front row is seen");
-        assert!((0..candidates.len()).step_by(2).all(|i| !candidates[i].visible), "the back row is not");
-        let budget: f64 = front.iter().map(|&i| candidates[i].pixels).sum::<f64>() * 1.0001;
-        let (chosen, left) = choose_bricks(&candidates, budget);
-        assert_eq!(left, 0);
-        let mut sorted = chosen.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, front, "every brick in front is marched, and none behind");
-        assert!(chosen.windows(2).all(|w| candidates[w[0]].distance <= candidates[w[1]].distance));
-        // Control: counted without the frustum (as the first version did), the bricks behind
-        // take the budget and push out some in front.
-        let blind: Vec<BrickCandidate> =
-            candidates.iter().map(|c| BrickCandidate { visible: true, ..*c }).collect();
-        let (chosen, left) = choose_bricks(&blind, budget);
-        assert!(left > 0 && front.iter().any(|i| !chosen.contains(i)));
     }
 
     #[test]
@@ -4959,6 +5869,1645 @@ mod tests {
         assert!(
             slice_gain >= 3.0 && full_gain >= 3.0,
             "expected >= 3.0x speedup on both slice ({slice_gain:.2}x) and ChunkCells ({full_gain:.2}x)"
+        );
+    }
+
+    #[test]
+    fn wl_m2_zero_frag_depth_backface_cull_and_arena_footprint() {
+        // WL-M2 (`docs/research/world-lod-and-town.md` §2.2, §6):
+        // 1. `0` occurrences of `frag_depth`, `fs_brick`, `fs_brick_band`, `MAX_BURIED_STEPS`, or
+        //    `MAX_BRICK_OVERDRAW` in `render_source()` (hardware Early-Z restored).
+        // 2. `0` bytes in GPU brick voxel `store` or `around` (`WorldGpu::brick_store_bytes`).
+        // 3. `8,192` mixed L0..L3 world slots (`town` + multi-material 3D buildings) fit inside
+        //    `<= 20 MiB` of `QuadArena` (vs the retired `34.27 MB` `store + around` buffers).
+        let wgsl = render_source();
+        for forbidden in ["frag_depth", "fs_brick", "fs_brick_band", "MAX_BURIED_STEPS", "MAX_BRICK_OVERDRAW"]
+        {
+            assert!(!wgsl.contains(forbidden), "forbidden token `{forbidden}` still in world_render.wgsl");
+        }
+        // Control: scanner catches a planted `@builtin(frag_depth)`.
+        let planted = format!("{wgsl}\n// @builtin(frag_depth)");
+        assert!(planted.contains("frag_depth"));
+
+        let world_gpu = WorldGpu::default();
+        assert_eq!(world_gpu.brick_store_bytes(), 0);
+
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let mut quad_counts = Vec::new();
+        for kz in -1..=2 {
+            for ky in -16..=15 {
+                for kx in -16..=15 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Some(c) = world.chunk(key).expect("chunk") {
+                        let cells = ChunkCells::of(&c);
+                        let m = greedy_mesh_chunk(&cells, [None; 6], 0);
+                        if !m.indices.is_empty() {
+                            quad_counts.push((m.indices.len() / 6) as u32);
+                        }
+                    }
+                    if quad_counts.len() >= 256 {
+                        break;
+                    }
+                }
+                if quad_counts.len() >= 256 {
+                    break;
+                }
+            }
+            if quad_counts.len() >= 256 {
+                break;
+            }
+        }
+        for level in [1u8, 2, 3] {
+            for ky in -4..=3 {
+                for kx in -4..=3 {
+                    let key = ChunkKey::new(kx, ky, 0);
+                    if let Some(b) = world.brick(level, key) {
+                        let m = greedy_mesh_chunk(&b.cells, [None; 6], 0);
+                        if !m.indices.is_empty() {
+                            quad_counts.push((m.indices.len() / 6) as u32);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(quad_counts.len() >= 64, "collected {} sample meshes", quad_counts.len());
+
+        let mut arena = QuadArena::default();
+        for slot in 0..8_192usize {
+            let q = quad_counts[slot % quad_counts.len()];
+            let got = arena.take(q, MAX_WORLD_QUADS as u32);
+            assert!(got.is_some(), "8,192 slots exhausted QuadArena at slot {slot}");
+        }
+        let arena_bytes = (arena.top as usize) * 8;
+        let twenty_mib = 20 * 1024 * 1024;
+        eprintln!(
+            "WL-M2 QuadArena 8,192 slots: top={} quads, bytes={arena_bytes} ({:.2} MiB) vs legacy brick store {} B ({:.2} MiB)",
+            arena.top,
+            arena_bytes as f64 / (1024.0 * 1024.0),
+            8_192 * BRICK_WORDS * 4 + 8_192 * 16,
+            (8_192 * BRICK_WORDS * 4 + 8_192 * 16) as f64 / (1024.0 * 1024.0)
+        );
+        assert!(arena_bytes <= twenty_mib, "8,192 slots took {arena_bytes} B (> 20 MiB = {twenty_mib} B)");
+        // Control: retired 8,192-slot brick store + `around` table took 34,275,328 B (> 20 MiB).
+        let legacy_brick_store_bytes = 8_192 * BRICK_WORDS * 4 + 8_192 * 16;
+        assert!(legacy_brick_store_bytes > 34_000_000 && legacy_brick_store_bytes > twenty_mib);
+    }
+
+    #[test]
+    fn wl_m2_all_six_faces_wind_ccw_and_cw_negative_control_culls_walls() {
+        // WL-M2 (`docs/research/world-lod-and-town.md` §2.2, §6):
+        // All 6 faces (`-X, +X, -Y, +Y, -Z, +Z`) across `greedy_mesh`, `greedy_mesh_chunk`,
+        // `pack_quads` / `unpack_quad`, and `vs_quad` (at `pitch * 2^level` for levels `0..11`)
+        // must wind counter-clockwise (`FrontFace::Ccw`) when viewed from outside:
+        //   1. `(p1 - p0) x (p2 - p0) . outward_normal > 0` in right-handed world space.
+        //   2. Projected 2D WebGPU NDC signed area is strictly positive when viewed from outside
+        //      (both Perspective and Orthographic) and strictly negative from behind (`Face::Back`).
+        // Control: leaving `-axis` (`(face & 1) == 0`) in legacy CW order yields negative outward
+        // normal dot product and negative NDC signed area, culling 100% of `-X, -Y, -Z` walls!
+        let mut cells_raw = vec![0u8; CHUNK_CELLS];
+        for z in 4..20u32 {
+            for y in 6..26u32 {
+                for x in 5..25u32 {
+                    cells_raw[cell_index([x, y, z])] = 2;
+                }
+            }
+        }
+        let mesh = greedy_mesh(&cells_raw, [None; 6], 42);
+        assert_eq!(mesh.vertices.len(), 6 * 4, "box should merge to 6 quads (one per face)");
+        let packed = pack_quads(&mesh, 42);
+
+        let normals: [[f64; 3]; 6] = [
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+
+        let ndc_signed_area = |cam: &Camera, p0: cav_core::Vec3, p1: cav_core::Vec3, p2: cav_core::Vec3| {
+            let proj = |p: cav_core::Vec3| {
+                let c = cam.view_proj.transform(p - cam.origin);
+                assert!(c[3] > 0.0, "behind w=0: {c:?}");
+                // WebGPU `FrontFace::Ccw` is defined in clip/NDC `(x/w, y/w)` (`+x` right, `+y` up).
+                [c[0] / c[3], c[1] / c[3]]
+            };
+            let [q0, q1, q2] = [proj(p0), proj(p1), proj(p2)];
+            (q1[0] - q0[0]) * (q2[1] - q0[1]) - (q1[1] - q0[1]) * (q2[0] - q0[0])
+        };
+
+        let vs_quad_pos = |word0: u32, vertex_mod_6: usize, flip_neg: bool, cell_m: f64| -> cav_core::Vec3 {
+            let plane = word0 & 63;
+            let a = (word0 >> 6) & 31;
+            let b = (word0 >> 11) & 31;
+            let width = ((word0 >> 16) & 31) + 1;
+            let height = ((word0 >> 21) & 31) + 1;
+            let face = (word0 >> 26) & 7;
+            let corners = [(0u32, 0u32), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)];
+            let raw = corners[vertex_mod_6];
+            let c = if (face & 1 == 0) && flip_neg { (raw.1, raw.0) } else { raw };
+            let axis = (face / 2) as usize;
+            let mut p = [0u32; 3];
+            p[axis] = plane;
+            p[(axis + 1) % 3] = a + c.0 * width;
+            p[(axis + 2) % 3] = b + c.1 * height;
+            cav_core::Vec3::new(f64::from(p[0]) * cell_m, f64::from(p[1]) * cell_m, f64::from(p[2]) * cell_m)
+        };
+
+        let mut seen_faces = [false; 6];
+        let mut cw_control_culled = 0usize;
+        for &level in &[0u8, 1, 5, 11] {
+            let cell_m = 0.1 * f64::from(1u32 << level);
+            let centre = cav_core::Vec3::new(15.0 * cell_m, 16.0 * cell_m, 12.0 * cell_m);
+            let dist = 80.0 * cell_m;
+
+            for (qi, &q) in packed.iter().enumerate() {
+                let unpacked = unpack_quad(q);
+                assert_eq!(&unpacked[..], &mesh.vertices[4 * qi..4 * qi + 4]);
+                let face = usize::from(unpacked[0].attributes[0]);
+                seen_faces[face] = true;
+
+                // Both triangles `(0, 1, 2)` and `(0, 2, 3)` in `vs_quad` (`0..3` and `3..6`).
+                for tri_base in [0usize, 3] {
+                    let p0 = vs_quad_pos(q[0], tri_base, true, cell_m);
+                    let p1 = vs_quad_pos(q[0], tri_base + 1, true, cell_m);
+                    let p2 = vs_quad_pos(q[0], tri_base + 2, true, cell_m);
+                    let e1 = (p1 - p0).to_array();
+                    let e2 = (p2 - p0).to_array();
+                    assert!(
+                        dot(cross(e1, e2), normals[face]) > 0.0,
+                        "L{level} face {face} tri {tri_base} not outward CCW"
+                    );
+
+                    // Camera looking straight at this face from outside vs from behind.
+                    let named = match face {
+                        0 => (cav_sim::NamedView::West, cav_sim::NamedView::East),
+                        1 => (cav_sim::NamedView::East, cav_sim::NamedView::West),
+                        2 => (cav_sim::NamedView::South, cav_sim::NamedView::North),
+                        3 => (cav_sim::NamedView::North, cav_sim::NamedView::South),
+                        4 => (cav_sim::NamedView::Bottom, cav_sim::NamedView::Top),
+                        _ => (cav_sim::NamedView::Top, cav_sim::NamedView::Bottom),
+                    };
+                    for proj in [cav_sim::Projection::Perspective, cav_sim::Projection::Orthographic] {
+                        let mut v_front = ViewSpec::framing(
+                            &cav_sim::SceneSpec::room(),
+                            named.0,
+                            proj,
+                            cav_sim::DrawStyle::Shaded,
+                        );
+                        v_front.target = centre.to_array();
+                        v_front.distance = dist;
+                        let cam_front = Camera::new(&v_front, 16.0 / 9.0);
+                        assert!(
+                            ndc_signed_area(&cam_front, p0, p1, p2) > 0.0,
+                            "L{level} face {face} {proj:?}: front view was culled by Face::Back"
+                        );
+
+                        let mut v_back = ViewSpec::framing(
+                            &cav_sim::SceneSpec::room(),
+                            named.1,
+                            proj,
+                            cav_sim::DrawStyle::Shaded,
+                        );
+                        v_back.target = centre.to_array();
+                        v_back.distance = dist;
+                        let cam_back = Camera::new(&v_back, 16.0 / 9.0);
+                        assert!(
+                            ndc_signed_area(&cam_back, p0, p1, p2) < 0.0,
+                            "L{level} face {face} {proj:?}: back view was NOT culled by Face::Back"
+                        );
+
+                        // Control: legacy unflipped (`flip_neg = false`) negative-axis faces wind CW
+                        // and get culled from the front under `Face::Back`!
+                        if face & 1 == 0 {
+                            let c0 = vs_quad_pos(q[0], tri_base, false, cell_m);
+                            let c1 = vs_quad_pos(q[0], tri_base + 1, false, cell_m);
+                            let c2 = vs_quad_pos(q[0], tri_base + 2, false, cell_m);
+                            assert!(ndc_signed_area(&cam_front, c0, c1, c2) < 0.0);
+                            cw_control_culled += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen_faces.iter().all(|&s| s));
+        assert_eq!(cw_control_culled, 4 * 3 * 2 * 2);
+    }
+
+    #[test]
+    fn wl_m2_a_face_next_to_a_dithered_neighbour_is_kept_so_no_ray_leaks() {
+        // `gpu_holes` on the owner's GTX 1660 SUPER (PR #370): background through a few frames of every
+        // flight. A coarse brick `Q` in the seams' band is dithered, so its fragments beside the
+        // shared face are discarded wherever the finer ring is drawn instead; a ray through that gap
+        // entered `P` through its face, which had been culled against `Q`, and left through the back.
+        // The wall must stay when `Q` is dithered (and may go when it is opaque).
+        let grid =
+            cav_core::voxel::world::WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        let slab = cav_core::voxel::shape::Cuboid {
+            centre: cav_core::Vec3::new(8.0, 16.0, 4.0),
+            half: cav_core::Vec3::new(6.0, 12.0, 4.0),
+        };
+        let pieces = [cav_core::voxel::world::Piece { solid: &slab, material: 0 }];
+        let p_key = ChunkKey::new(0, 0, 0);
+        let q_key = ChunkKey::new(0, 1, 0);
+        let p = cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, p_key).unwrap();
+        let q = cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, q_key).unwrap();
+        let (p_lo, q_lo) = (grid.brick_box(1, p_key).lo, grid.brick_box(1, q_key).lo);
+        let cell = 0.5;
+        // Q's drawn triangles with the band's discards applied: everything within 2 m of the shared face.
+        let triangles = |p_culls_q: bool| -> Vec<[cav_core::Vec3; 3]> {
+            let to_world = |mesh: &Mesh, lo: cav_core::Vec3| -> Vec<[cav_core::Vec3; 3]> {
+                mesh.indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|idx| {
+                        idx.map(|vi| {
+                            let c = mesh.vertices[vi as usize].cell;
+                            lo + cav_core::Vec3::new(
+                                f64::from(c[0]) * cell,
+                                f64::from(c[1]) * cell,
+                                f64::from(c[2]) * cell,
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let nbs: [Option<&ChunkCells>; 6] = [None, None, None, p_culls_q.then_some(&q.cells), None, None];
+            let mut tris = to_world(&greedy_mesh_chunk(&p.cells, nbs, 0), p_lo);
+            let nbs_q: [Option<&ChunkCells>; 6] = [None; 6];
+            let discarded_to = q_lo.y + 2.0;
+            tris.extend(
+                to_world(&greedy_mesh_chunk(&q.cells, nbs_q, 0), q_lo)
+                    .into_iter()
+                    .filter(|t| !t.iter().all(|v| v.y < discarded_to + 1e-9)),
+            );
+            tris
+        };
+        // Front-facing (`Face::Back` culled) ray-triangle test, as in the lod-step test above.
+        let hit = |tris: &[[cav_core::Vec3; 3]], orig: cav_core::Vec3, dir: cav_core::Vec3| {
+            tris.iter().any(|&[v0, v1, v2]| {
+                let (e1, e2) = (v1 - v0, v2 - v0);
+                if dir.dot(e1.cross(e2)) >= -1e-12 {
+                    return false;
+                }
+                let pvec = dir.cross(e2);
+                let det = e1.dot(pvec);
+                if det.abs() <= 1e-12 {
+                    return false;
+                }
+                let tvec = orig - v0;
+                let u = tvec.dot(pvec) / det;
+                let qvec = tvec.cross(e1);
+                let v = dir.dot(qvec) / det;
+                (0.0..=1.0).contains(&u) && v >= 0.0 && u + v <= 1.0 && e2.dot(qvec) / det > 1e-6
+            })
+        };
+        // Rays down -Y from inside the discarded gap, as a camera beside the brick would see it.
+        let leaks = |tris: &[[cav_core::Vec3; 3]]| -> usize {
+            let mut n = 0;
+            for xi in 0..24 {
+                for zi in 0..14 {
+                    let orig = cav_core::Vec3::new(
+                        2.25 + 0.25 * f64::from(xi),
+                        q_lo.y + 1.0,
+                        0.25 + 0.5 * f64::from(zi),
+                    );
+                    if !hit(tris, orig, cav_core::Vec3::new(0.0, -1.0, 0.0)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let kept = coarse_face_is_culled_against(true, false, false);
+        assert!(!kept, "a dithered neighbour must not cull the face");
+        assert!(coarse_face_is_culled_against(false, false, false), "an opaque neighbour still culls it");
+        assert!(
+            coarse_face_is_culled_against(true, true, false),
+            "two dithered bricks cull it (the finer ring is drawn under both; keeping it draws lines at grazing angles)"
+        );
+        assert_eq!(leaks(&triangles(kept)), 0, "rays leak through the gap although the face is kept");
+        // Control: the old rule culls the face against the dithered neighbour and the rays leak.
+        let old = coarse_face_is_culled_against(true, false, true);
+        assert!(old);
+        assert!(leaks(&triangles(old)) > 100, "the control finds no leak: the test guards nothing");
+    }
+
+    #[test]
+    fn wl_m2_same_level_drawn_neighbour_culling_seals_lod_steps() {
+        // WL-M2 (`docs/research/world-lod-and-town.md` §2.2, §6):
+        // Across an `L0 | L1` LOD step (`x < 0` drawn at L1 `(-1, 0, 0)`, `x >= 0` drawn at L0
+        // `(0, 0, 0)` and `(0, 1, 0)`, while L1 `(0, 0, 0)` is resident in memory but NOT drawn),
+        // conservative `2x2x2` `cover` dilates L1 by 1 L0 cell along sloped ground / walls.
+        // Same-level-drawn culling keeps L1 `(-1, 0, 0)`'s `+X` boundary riser (`0` leaked rays),
+        // whereas culling against the resident-but-undrawn L1 `(0, 0, 0)` brick leaks T-junction
+        // rays straight through the surface (`> 50` leaked rays).
+        let grid =
+            cav_core::voxel::world::WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        // Stepped terrain + ridge crossing `x = 0` whose height varies every 1 L0 cell along `y`
+        // so L1's `2x2x2` conservative cover stands 1 L0 cell (`0.25 m`) proud of odd-`y` L0 columns.
+        let mut boxes = Vec::new();
+        for step in 0..32i32 {
+            let y0 = f64::from(step) * 0.5;
+            let h = 2.0 + 0.25 * f64::from((step * 3) % 5);
+            boxes.push(cav_core::voxel::shape::Cuboid {
+                centre: cav_core::Vec3::new(0.0, y0 + 0.125, 0.5 * h),
+                half: cav_core::Vec3::new(16.0, 0.125, 0.5 * h),
+            });
+            boxes.push(cav_core::voxel::shape::Cuboid {
+                centre: cav_core::Vec3::new(0.0, y0 + 0.375, 0.5 * (h - 0.25)),
+                half: cav_core::Vec3::new(16.0, 0.125, 0.5 * (h - 0.25)),
+            });
+        }
+        let pieces: Vec<cav_core::voxel::world::Piece<'_>> =
+            boxes.iter().map(|b| cav_core::voxel::world::Piece { solid: b, material: 0 }).collect();
+
+        let l1_west =
+            cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, ChunkKey::new(-1, 0, 0)).unwrap();
+        let l1_east_resident =
+            cav_core::voxel::world::brick_of_pieces(&pieces, &grid, 1, ChunkKey::new(0, 0, 0)).unwrap();
+        let l0_a = ChunkCells::of(
+            &cav_core::voxel::world::voxelise_chunk(&pieces, &grid, ChunkKey::new(0, 0, 0)).unwrap().unwrap(),
+        );
+        let l0_b = ChunkCells::of(
+            &cav_core::voxel::world::voxelise_chunk(&pieces, &grid, ChunkKey::new(0, 1, 0)).unwrap().unwrap(),
+        );
+
+        let build_triangles = |cull_against_undrawn_l1: bool| -> Vec<[cav_core::Vec3; 3]> {
+            let mut tris = Vec::new();
+            let mut push_mesh = |mesh: &Mesh, lo: cav_core::Vec3, cell_m: f64| {
+                for idx in mesh.indices.as_chunks::<3>().0 {
+                    let pos = |vi: u32| {
+                        let c = mesh.vertices[vi as usize].cell;
+                        lo + cav_core::Vec3::new(
+                            f64::from(c[0]) * cell_m,
+                            f64::from(c[1]) * cell_m,
+                            f64::from(c[2]) * cell_m,
+                        )
+                    };
+                    tris.push([pos(idx[0]), pos(idx[1]), pos(idx[2])]);
+                }
+            };
+            let l1_nbs: [Option<&ChunkCells>; 6] = if cull_against_undrawn_l1 {
+                [None, Some(&l1_east_resident.cells), None, None, None, None]
+            } else {
+                [None; 6]
+            };
+            let m_l1 = greedy_mesh_chunk(&l1_west.cells, l1_nbs, 0);
+            push_mesh(&m_l1, grid.brick_box(1, ChunkKey::new(-1, 0, 0)).lo, 0.5);
+
+            let m_l0_a = greedy_mesh_chunk(&l0_a, [None, None, None, Some(&l0_b), None, None], 0);
+            let m_l0_b = greedy_mesh_chunk(&l0_b, [None, None, Some(&l0_a), None, None, None], 0);
+            push_mesh(&m_l0_a, grid.chunk_box(ChunkKey::new(0, 0, 0)).lo, 0.25);
+            push_mesh(&m_l0_b, grid.chunk_box(ChunkKey::new(0, 1, 0)).lo, 0.25);
+            tris
+        };
+
+        // Front-facing (`Face::Back` culled!) Möller-Trumbore ray-triangle intersection.
+        let hits_front_surface = |tris: &[[cav_core::Vec3; 3]], orig: cav_core::Vec3, dir: cav_core::Vec3| {
+            tris.iter().any(|&[v0, v1, v2]| {
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let n = e1.cross(e2);
+                // Front-facing under `FrontFace::Ccw` iff `dir . n < 0`.
+                if dir.dot(n) >= -1e-12 {
+                    return false;
+                }
+                let pvec = dir.cross(e2);
+                let det = e1.dot(pvec);
+                if det.abs() <= 1e-12 {
+                    return false;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = orig - v0;
+                let u = tvec.dot(pvec) * inv_det;
+                if !(0.0..=1.0).contains(&u) {
+                    return false;
+                }
+                let qvec = tvec.cross(e1);
+                let v = dir.dot(qvec) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    return false;
+                }
+                e2.dot(qvec) * inv_det > 1e-6
+            })
+        };
+
+        let sealed_tris = build_triangles(false);
+        let leaky_tris = build_triangles(true);
+        let mut sealed_leaks = 0usize;
+        let mut control_leaks = 0usize;
+        // Aim 400 grazing rays from `x = +4.0 m` westward across the `x = 0` LOD step into the
+        // `0.25 m` risers (blocking bottom `-Z` escape at `z > 0.1` by aiming slightly downward so
+        // any hole through the `+X` riser exits out the open `-X` / `-Z` void or only hits backfaces).
+        // Note: L1 `(-1, 0, 0)` has its `-Z` bottom at `z = 0` facing `-Z` (back-facing from above!),
+        // and its `-X` wall at `x = -16 m` facing `-X` (back-facing to a westward ray!!). So ANY ray
+        // from `+X` above `z = 0` that slips into L1 `(-1, 0, 0)` through a missing `+X` riser sees
+        // ONLY back-faces inside `(-1, 0, 0)` and leaks straight through to sky (`false`)!
+        for iy in 0..64 {
+            let y = 0.375 + 0.25 * f64::from(iy);
+            for iz in 0..8 {
+                let target = cav_core::Vec3::new(0.0, y, 1.80 + 0.15 * f64::from(iz));
+                let eye = cav_core::Vec3::new(3.5, y + 0.03, target.z + 0.35);
+                let dir = (target - eye).normalised();
+                if hits_front_surface(&sealed_tris, eye, dir) {
+                    if !hits_front_surface(&leaky_tris, eye, dir) {
+                        control_leaks += 1;
+                    }
+                } else {
+                    sealed_leaks += 1;
+                }
+            }
+        }
+        eprintln!(
+            "WL-M2 LOD step rays (512 total): same-level-drawn leaks={sealed_leaks}, resident-undrawn control leaks={control_leaks}"
+        );
+        assert_eq!(sealed_leaks, 0, "watertight same-level-drawn culling leaked {sealed_leaks} rays!");
+        assert!(
+            control_leaks >= 50,
+            "WL-M2 control (culling against resident undrawn L1 brick) leaked only {control_leaks} rays"
+        );
+    }
+
+    #[test]
+    fn wl_m3_coarse_greedy_quads_match_per_cell_reference_without_subblock_smear() {
+        // WL-M3 (`docs/research/world-lod-and-town.md` §2.1, §6):
+        // Greedy meshing coarse bricks (`L1..L3`) from `brick.cells` emits unit faces with `0.0%`
+        // material mismatch vs the per-cell `ChunkCells` reference, whereas meshing `4x4x4` (`8^3`)
+        // smeared sub-blocks (`brick.smeared_subblock_cells()`) corrupts `>= 15%` of unit faces at
+        // L2 and L3.
+        let grid =
+            cav_core::voxel::world::WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.1, supersample: 1 };
+        let ground = cav_core::voxel::shape::Cuboid {
+            centre: cav_core::Vec3::new(0.0, 0.0, -3.2),
+            half: cav_core::Vec3::new(20.0, 20.0, 3.2),
+        };
+        let road = cav_core::voxel::shape::Cuboid {
+            centre: cav_core::Vec3::new(0.0, 0.0, -0.1),
+            half: cav_core::Vec3::new(20.0, 3.6, 0.2),
+        };
+        let mut facades = Vec::new();
+        for bx in [-14.0f64, 2.0] {
+            facades.push((
+                cav_core::voxel::shape::Cuboid {
+                    centre: cav_core::Vec3::new(bx + 4.8, 9.0, 5.2),
+                    half: cav_core::Vec3::new(4.8, 4.4, 5.2),
+                },
+                2u8,
+            ));
+            for z in [0.3f64, 3.1, 5.9, 8.7] {
+                facades.push((
+                    cav_core::voxel::shape::Cuboid {
+                        centre: cav_core::Vec3::new(bx + 4.8, 9.0, z),
+                        half: cav_core::Vec3::new(4.9, 4.5, 0.3),
+                    },
+                    3u8,
+                ));
+            }
+            for wx in [bx + 1.6, bx + 4.8, bx + 8.0] {
+                for wz in [1.7f64, 4.5, 7.3] {
+                    facades.push((
+                        cav_core::voxel::shape::Cuboid {
+                            centre: cav_core::Vec3::new(wx, 9.0, wz),
+                            half: cav_core::Vec3::new(0.9, 4.55, 0.7),
+                        },
+                        4u8,
+                    ));
+                }
+            }
+        }
+        let mut pieces: Vec<cav_core::voxel::world::Piece<'_>> = facades
+            .iter()
+            .rev()
+            .map(|(s, m)| cav_core::voxel::world::Piece { solid: s, material: *m })
+            .collect();
+        pieces.push(cav_core::voxel::world::Piece { solid: &road, material: 1 });
+        pieces.push(cav_core::voxel::world::Piece { solid: &ground, material: 0 });
+
+        let expand_unit_faces = |mesh: &Mesh| -> HashMap<(u8, [u16; 3]), u8> {
+            let mut map = HashMap::default();
+            for q in mesh.vertices.as_chunks::<4>().0 {
+                let face = q[0].attributes[0];
+                let mat = q[0].attributes[1];
+                let axis = usize::from(face / 2);
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let plane = q[0].cell[axis];
+                let a0 = q[0].cell[u];
+                let b0 = q[0].cell[v];
+                let w = q[2].cell[u] - a0;
+                let h = q[2].cell[v] - b0;
+                for db in 0..h {
+                    for da in 0..w {
+                        let mut c = [0u16; 3];
+                        c[axis] = plane;
+                        c[u] = a0 + da;
+                        c[v] = b0 + db;
+                        map.insert((face, c), mat);
+                    }
+                }
+            }
+            map
+        };
+
+        for level in [1u8, 2, 3] {
+            let mut total_faces = 0usize;
+            let mut smeared_wrong = 0usize;
+            for ky in -2..=1 {
+                for kx in -2..=1 {
+                    let key = ChunkKey::new(kx, ky, 0);
+                    let Some(brick) = cav_core::voxel::world::brick_of_pieces(&pieces, &grid, level, key)
+                    else {
+                        continue;
+                    };
+                    let exact_mesh = greedy_mesh_chunk(&brick.cells, [None; 6], 0);
+                    let ref_mesh = greedy_mesh_by_cells(&brick.cells.materials(), [None; 6], 0);
+                    assert_eq!(exact_mesh, ref_mesh);
+
+                    let smeared_mesh = greedy_mesh_chunk(&brick.smeared_subblock_cells(), [None; 6], 0);
+                    let want_faces = expand_unit_faces(&exact_mesh);
+                    let got_smeared = expand_unit_faces(&smeared_mesh);
+                    assert_eq!(want_faces.len(), got_smeared.len());
+                    for (k, &want_m) in &want_faces {
+                        total_faces += 1;
+                        if got_smeared[k] != want_m {
+                            smeared_wrong += 1;
+                        }
+                    }
+                }
+            }
+            assert!(total_faces > 500, "L{level}: only {total_faces} unit faces");
+            let ratio = smeared_wrong as f64 / total_faces as f64;
+            eprintln!(
+                "WL-M3 L{level} greedy quads: exact mismatch=0/{total_faces} (0.0%), 8^3 sub-block control smeared={smeared_wrong}/{total_faces} ({:.1}%)",
+                ratio * 100.0
+            );
+            if level >= 2 {
+                assert!(
+                    ratio >= 0.15,
+                    "WL-M3 control L{level}: expected >= 15% smeared unit faces, got {:.1}%",
+                    ratio * 100.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wl_m2_under_camera_blend_bricks_never_route_to_opaque_fs_chunk() {
+        // PR #370 review `I1` (`crates/cav-render/src/world.rs`):
+        // During dives/climbs above ~36.5 m / ~73 m over `town` (`pitch = 0.1`, `chunk_side = 3.2 m`,
+        // `ring = 16`, `seam_band = (11.4, 1.6)`), coarse `blends` bricks directly beneath the
+        // camera (`near_d <= far_d <= band.0 * finer`, selected by `reaches_band` along `z`, where
+        // `alpha == 0.0` over the ready finer ring!) must NEVER be placed in an `!band_ready`
+        // (`fs_chunk`) run under `BandSkip::AsBuilt`, AND must be excluded from `band_runs`
+        // (`Pass 2`, where 100 % of fragments discard).
+        // Control: the un-split `near_d < (band.0 + band.1) * finer && far_d > band.0 * finer`
+        // predicate misroutes those under-camera `blends` bricks to `band_ready == false` (`fs_chunk`).
+        let town = cav_sim::dev::town();
+        let wspec = town.world.as_ref().expect("town world");
+        let grid = WorldGrid {
+            origin: cav_core::Vec3::from_array(wspec.origin),
+            pitch: wspec.pitch,
+            supersample: 1,
+        };
+        let ring = cav_sim::world::clipmap::ring(wspec.lod.error_px);
+        let band = cav_sim::world::clipmap::seam_band(ring).expect("ring 16 has a seam band");
+
+        // Camera eye directly at `[30.0, 0.0, 85.0]` looking straight down at `[30.0, 0.0, 0.0]`.
+        let mut view = ViewSpec::framing(
+            &town,
+            cav_sim::NamedView::Top,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        view.target = [30.0, 0.0, 0.0];
+        view.yaw = 0.0;
+        view.pitch = 90.0;
+        view.distance = 85.0;
+        view.seams = cav_sim::world::clipmap::Seams::Dither;
+        let centre = lod_centre(&view);
+        assert!((centre - cav_core::Vec3::new(30.0, 0.0, 85.0)).length() < 1e-9, "eye={centre:?}");
+
+        let extent = cav_core::voxel::Aabb {
+            lo: cav_core::Vec3::new(-100.0, -100.0, -8.0),
+            hi: cav_core::Vec3::new(100.0, 100.0, 26.0),
+        };
+        let count = cav_sim::world::clipmap::level_count(&grid, &extent, centre, ring);
+        let lvls = levels(&grid, centre, ring, count);
+
+        // Collect all clipmap-selected L0 chunks and coarse bricks intersecting `town`'s ground/buildings.
+        let ground_slab = cav_core::voxel::Aabb {
+            lo: cav_core::Vec3::new(-100.0, -100.0, -4.0),
+            hi: cav_core::Vec3::new(100.0, 100.0, 4.0),
+        };
+        let overlaps_ground = |b: cav_core::voxel::Aabb| {
+            b.lo.x < ground_slab.hi.x
+                && b.hi.x > ground_slab.lo.x
+                && b.lo.y < ground_slab.hi.y
+                && b.hi.y > ground_slab.lo.y
+                && b.lo.z < ground_slab.hi.z
+                && b.hi.z > ground_slab.lo.z
+        };
+        let mut drawn_l0: Vec<ChunkKey> = Vec::new();
+        let mut ready_order: Vec<(u8, ChunkKey)> = Vec::new();
+        for l in &lvls {
+            let range = grid.bricks_of(l.level, &extent);
+            for key in l.keys_with(range, ring, true) {
+                let selected =
+                    l.contains(key) || (l.blends(key, ring) && l.reaches_band(&grid, key, centre, ring));
+                if !selected || !overlaps_ground(grid.brick_box(l.level, key)) {
+                    continue;
+                }
+                if l.level == 0 {
+                    drawn_l0.push(key);
+                } else {
+                    ready_order.push((l.level, key));
+                }
+            }
+        }
+
+        // Compute `whole_set` identically to `prepare_list` (`!under.contains(k)`).
+        let mut under: HashSet<(u8, ChunkKey)> = HashSet::default();
+        for &(level, key) in
+            drawn_l0.iter().map(|k| (0u8, *k)).chain(ready_order.iter().copied()).collect::<Vec<_>>().iter()
+        {
+            for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
+                if !under.insert((to, cav_sim::world::clipmap::ancestor(level, key, to))) {
+                    break;
+                }
+            }
+        }
+        let whole_set: HashSet<(u8, ChunkKey)> =
+            ready_order.iter().copied().filter(|k| !under.contains(k)).collect();
+
+        // Identify under-camera `blends` bricks (`!whole` and horizontal `far_d <= band.0 * finer`).
+        let is_under_camera_blend = |key: (u8, ChunkKey)| -> bool {
+            if whole_set.contains(&key) {
+                return false;
+            }
+            let b = grid.brick_box(key.0, key.1);
+            let finer = grid.brick_side(key.0 - 1);
+            let cell = grid.brick_side(key.0) / f64::from(BRICK_SIDE);
+            let margin = 0.5 * cell + 1e-3 * finer;
+            let far_d = ((centre.x - b.lo.x).abs().max((b.hi.x - centre.x).abs()) + margin)
+                .max((centre.y - b.lo.y).abs().max((b.hi.y - centre.y).abs()) + margin);
+            far_d <= band.0 * finer
+        };
+        let under_camera_keys: HashSet<(u8, ChunkKey)> =
+            ready_order.iter().copied().filter(|&k| is_under_camera_blend(k)).collect();
+        assert!(
+            !under_camera_keys.is_empty(),
+            "eye [30, 0, 85] over town must select under-camera coarse blends bricks along z"
+        );
+
+        // Sort `ready_order` and build `brick_runs` + `band_runs` under `BandSkip::AsBuilt`.
+        ready_order.sort_by_key(|key| {
+            classify_brick_band(
+                &grid,
+                band,
+                centre,
+                true,
+                whole_set.contains(key),
+                false,
+                false,
+                BandSkip::AsBuilt,
+                *key,
+            ) != BandMode::Opaque
+        });
+        let brick_marks: Vec<(usize, u32)> = (0..=ready_order.len()).map(|i| (i, i as u32)).collect();
+        let (brick_runs, band_runs) = build_brick_runs(
+            ready_order.iter().map(|key| {
+                (
+                    0u8,
+                    false,
+                    classify_brick_band(
+                        &grid,
+                        band,
+                        centre,
+                        true,
+                        whole_set.contains(key),
+                        false,
+                        false,
+                        BandSkip::AsBuilt,
+                        *key,
+                    ),
+                )
+            }),
+            &brick_marks,
+            false,
+            true,
+        );
+
+        let mut under_in_fs_chunk = 0usize;
+        let mut under_in_band_ready = 0usize;
+        for run in &brick_runs {
+            for idx in run.draws.clone() {
+                if under_camera_keys.contains(&ready_order[idx]) {
+                    if run.band_ready {
+                        under_in_band_ready += 1;
+                    } else {
+                        under_in_fs_chunk += 1;
+                    }
+                }
+            }
+        }
+        let under_in_pass2: usize = band_runs
+            .iter()
+            .flat_map(|r| r.draws.clone())
+            .filter(|&idx| under_camera_keys.contains(&ready_order[idx]))
+            .count();
+        let seam_crossing_in_pass2: usize = band_runs.iter().map(|r| r.draws.len()).sum();
+
+        assert_eq!(
+            under_in_fs_chunk, 0,
+            "under-camera blends bricks must NEVER route to !band_ready (fs_chunk) under BandSkip::AsBuilt"
+        );
+        assert_eq!(
+            under_in_band_ready,
+            under_camera_keys.len(),
+            "every under-camera blends brick must route to fs_quad_band_ready in Pass 1"
+        );
+        assert_eq!(
+            under_in_pass2, 0,
+            "under-camera blends bricks (alpha in {{0, 1}}) must be excluded from Pass 2 band_runs"
+        );
+        assert!(
+            seam_crossing_in_pass2 > 0,
+            "seam-crossing blends bricks must still populate Pass 2 band_runs"
+        );
+
+        // `BandSkip::Never` and planted fault modes keep all `!whole` bricks in `BandBoth`.
+        for mode in [
+            BandSkip::Never,
+            BandSkip::FaultInTheBand,
+            BandSkip::FaultInTheReady,
+            BandSkip::FaultAtTheBandEnd,
+        ] {
+            for &key in &under_camera_keys {
+                assert_eq!(
+                    classify_brick_band(&grid, band, centre, true, false, false, false, mode, key),
+                    BandMode::BandBoth
+                );
+            }
+        }
+
+        // Paired failing control: the un-split `near_d < end && far_d > start` check misroutes
+        // all 220 under-camera `blends` bricks (and 180/220 even under the wider half-brick
+        // pre-fix margin) to `band_ready == false` (`fs_chunk`).
+        let count_unsplit_misrouted = |half_brick_margin: bool| -> usize {
+            under_camera_keys
+                .iter()
+                .filter(|&&key| {
+                    let b = grid.brick_box(key.0, key.1);
+                    let finer = grid.brick_side(key.0 - 1);
+                    let cell = grid.brick_side(key.0) / f64::from(BRICK_SIDE);
+                    let margin = if half_brick_margin {
+                        0.5 * grid.brick_side(key.0) + 1e-3 * finer
+                    } else {
+                        0.5 * cell + 1e-3 * finer
+                    };
+                    let (mut near_d, mut far_d) = (0f64, 0f64);
+                    for (c, lo, hi) in [(centre.x, b.lo.x, b.hi.x), (centre.y, b.lo.y, b.hi.y)] {
+                        near_d = near_d.max((lo - c).max(c - hi).max(0.0) - margin);
+                        far_d = far_d.max((c - lo).abs().max((hi - c).abs()) + margin);
+                    }
+                    let band_ready_unsplit = near_d < (band.0 + band.1) * finer && far_d > band.0 * finer;
+                    !band_ready_unsplit
+                })
+                .count()
+        };
+        let unsplit_same_margin = count_unsplit_misrouted(false);
+        let unsplit_prefix_margin = count_unsplit_misrouted(true);
+        eprintln!(
+            "WL-M2 I1 [30, 0, 85] town: under_camera_blends={}, fs_chunk={}, band_ready={}, pass2={}, unsplit_misrouted={} (pre-fix margin={})",
+            under_camera_keys.len(),
+            under_in_fs_chunk,
+            under_in_band_ready,
+            under_in_pass2,
+            unsplit_same_margin,
+            unsplit_prefix_margin
+        );
+        assert_eq!(
+            unsplit_same_margin,
+            under_camera_keys.len(),
+            "control: un-split far_d > band.0 * finer check must misroute all under-camera blends bricks to fs_chunk"
+        );
+        assert!(
+            unsplit_prefix_margin * 5 >= under_camera_keys.len() * 4,
+            "control: pre-fix un-split check misrouted only {unsplit_prefix_margin}/{} bricks",
+            under_camera_keys.len()
+        );
+    }
+
+    #[test]
+    fn wl_m2_l0_rate_capped_and_off_frame_neighbours_never_leave_unsealed_walls() {
+        // GPU verification fixes `(a)` and `(b)`:
+        // When `Face::Back` culls hollow chunk interiors, no drawn L0 chunk `P` may ever hold
+        // `around[f] == true` unless neighbour `nb = P + AROUND[f]` is ALSO ready and drawn at L0
+        // in that same frame:
+        // (a) Rate-capped (`most = 2`) and off-frame wave-staged (`promotable_staged_keys`)
+        //     arrival never culls `P`'s boundary wall against a waiting neighbour `Q`.
+        // (b) When a formerly-ready neighbour `Q` leaves `near` (clipmap ring shift) while `most`
+        //     is saturated by closer `missing` chunks, `is_unsealed_l0` appends `P` synchronously
+        //     so `P` never draws with a missing outer wall.
+        let grid = WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        let full_chunk = |key: ChunkKey| -> Arc<ChunkCells> {
+            Arc::new(ChunkCells {
+                key,
+                leaves: vec![cav_core::voxel::Leaf { key: 0, level: 5, count: 1, material: 0 }],
+                palette: vec![0],
+            })
+        };
+        let mut frame = WorldFrame {
+            grid: Some(grid),
+            colours: vec![[180, 180, 180]],
+            ring: 16,
+            levels: 1,
+            world: 77,
+            ..WorldFrame::default()
+        };
+        for x in -3..=3 {
+            let k = ChunkKey::new(x, 0, 0);
+            frame.chunks.insert(k, full_chunk(k));
+        }
+
+        let assert_watertight_drawn_l0 =
+            |meshes: &HashMap<ChunkKey, GpuMesh>, near_keys: &HashSet<ChunkKey>| -> usize {
+                let drawn: HashSet<ChunkKey> =
+                    near_keys.iter().copied().filter(|k| meshes.contains_key(k)).collect();
+                let mut unbacked = 0usize;
+                for &k in &drawn {
+                    let around = meshes[&k].around;
+                    for (f, d) in AROUND.iter().enumerate() {
+                        if around[f] {
+                            let nb = ChunkKey::new(
+                                k.x + i64::from(d[0]),
+                                k.y + i64::from(d[1]),
+                                k.z + i64::from(d[2]),
+                            );
+                            if !drawn.contains(&nb) {
+                                unbacked += 1;
+                            }
+                        }
+                    }
+                }
+                unbacked
+            };
+
+        let make_gpu_mesh = |slot: u32, cells: &Arc<ChunkCells>, around: [bool; 6]| GpuMesh {
+            slot,
+            buffers: None,
+            block: None,
+            quads: 6,
+            count: 36,
+            vertex_count: 24,
+            source: Arc::clone(cells),
+            around,
+        };
+
+        // Part (a1): Rate-capped (`most = 2`) arrival across `(0,0,0)..(3,0,0)`.
+        let eye = cav_core::Vec3::new(0.1, 0.0, 4.0);
+        let near_initial: Vec<(ChunkKey, &Arc<ChunkCells>)> = (0..=3)
+            .map(|x| {
+                let k = ChunkKey::new(x, 0, 0);
+                (k, frame.chunks.get(&k).unwrap())
+            })
+            .collect();
+        let near_initial_keys: HashSet<ChunkKey> = near_initial.iter().map(|(k, _)| *k).collect();
+        let mut meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+        let empty: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6])> = HashMap::default();
+
+        // Pre-fix control (a): meshing the first 2 chunks against `near_keys` leaves `(1,0,0)`
+        // with `around[+X] == true` while `(2,0,0)` is still unmeshed!
+        let mut control_meshes: HashMap<ChunkKey, GpuMesh> = HashMap::default();
+        for (slot, x) in [0i64, 1].into_iter().enumerate() {
+            let k = ChunkKey::new(x, 0, 0);
+            let old_around = around_l0(&frame, &near_initial_keys, k, false, false);
+            control_meshes.insert(k, make_gpu_mesh(slot as u32, frame.chunks.get(&k).unwrap(), old_around));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&control_meshes, &near_initial_keys),
+            1,
+            "control (a): pre-fix near_keys culling must leave (1,0,0) unbacked towards waiting (2,0,0)"
+        );
+
+        // Fixed step 1 (`most = 2`): only `(0,0,0)` and `(1,0,0)` are in `batch_occluders`.
+        for step in 0..3 {
+            let ready_now = ready_l0_keys(&near_initial, &meshes, &empty);
+            let mut todo =
+                to_mesh_with(&meshes, &empty, &near_initial, &ready_now, &frame, eye, false, false);
+            todo.truncate(todo.len().min(2));
+            let mut batch_occ = ready_now.clone();
+            batch_occ.extend(todo.iter().map(|t| t.2));
+            for (i, (_, _, k, cells)) in todo.into_iter().enumerate() {
+                let now = around_l0(&frame, &batch_occ, k, false, false);
+                meshes.insert(k, make_gpu_mesh((step * 4 + i) as u32, cells, now));
+            }
+            assert_eq!(
+                assert_watertight_drawn_l0(&meshes, &near_initial_keys),
+                0,
+                "step {step}: drawn L0 set had an unbacked culled face"
+            );
+        }
+        // After step 2 (all 4 ready + internal face buried), `(1,0,0)` and `(2,0,0)` bury their shared wall.
+        assert!(meshes[&ChunkKey::new(1, 0, 0)].around[1]);
+        assert!(meshes[&ChunkKey::new(2, 0, 0)].around[0]);
+
+        // Part (a2): Off-frame wave staging (`promotable_staged_keys`).
+        let ready_empty: HashSet<ChunkKey> = HashSet::default();
+        let mut staged: HashMap<ChunkKey, (Arc<ChunkCells>, [bool; 6], Mesh)> = HashMap::default();
+        let k_a = ChunkKey::new(0, 0, 0);
+        let k_b = ChunkKey::new(1, 0, 0);
+        // `A` finishes first with `then[+X] = true` (waiting on `B`).
+        staged.insert(
+            k_a,
+            (
+                Arc::clone(frame.chunks.get(&k_a).unwrap()),
+                [false, true, false, false, false, false],
+                Mesh::default(),
+            ),
+        );
+        assert!(
+            promotable_staged_keys(&staged, &ready_empty).is_empty(),
+            "staged chunk A must wait while partner B is still in flight"
+        );
+        // Once `B` (`then[-X] = true`) finishes, both promote together atomically.
+        staged.insert(
+            k_b,
+            (
+                Arc::clone(frame.chunks.get(&k_b).unwrap()),
+                [true, false, false, false, false, false],
+                Mesh::default(),
+            ),
+        );
+        assert_eq!(promotable_staged_keys(&staged, &ready_empty), vec![k_a, k_b]);
+
+        // Part (b): Ring shift drops `(3,0,0)` from `near` while adding 3 closer `missing` chunks
+        // `(-3,0,0)..(-1,0,0)` under `most = 2`. `(2,0,0)` has `old_around[+X] == true` and MUST
+        // be synchronously sealed (`is_unsealed_l0`).
+        let eye_shifted = cav_core::Vec3::new(-20.0, 0.0, 4.0);
+        let near_shifted: Vec<(ChunkKey, &Arc<ChunkCells>)> = (-3..=2)
+            .map(|x| {
+                let k = ChunkKey::new(x, 0, 0);
+                (k, frame.chunks.get(&k).unwrap())
+            })
+            .collect();
+        let near_shifted_keys: HashSet<ChunkKey> = near_shifted.iter().map(|(k, _)| *k).collect();
+        let ready_shifted = ready_l0_keys(&near_shifted, &meshes, &empty);
+        assert!(is_unsealed_l0(
+            &meshes,
+            &empty,
+            ChunkKey::new(2, 0, 0),
+            frame.chunks.get(&ChunkKey::new(2, 0, 0)).unwrap(),
+            &ready_shifted,
+            false,
+            false,
+        ));
+
+        // Pre-fix control (b): plain `todo.truncate(2)` meshes only `(-3,0,0)` and `(-2,0,0)`,
+        // leaving `(2,0,0)` drawn with `around[+X] == true` against departed `(3,0,0)`!
+        let todo_all =
+            to_mesh_with(&meshes, &empty, &near_shifted, &ready_shifted, &frame, eye_shifted, false, false);
+        let mut control_b: HashMap<ChunkKey, GpuMesh> =
+            meshes.iter().map(|(&k, m)| (k, make_gpu_mesh(m.slot, &m.source, m.around))).collect();
+        for (_, _, k, cells) in todo_all.iter().take(2) {
+            let now = around_l0(&frame, &near_shifted_keys, *k, false, false);
+            control_b.insert(*k, make_gpu_mesh(99, cells, now));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&control_b, &near_shifted_keys),
+            2,
+            "control (b): truncate(2) without unsealed extra leaves unbacked boundary faces"
+        );
+
+        // Fixed step (b): `kept` (`most = 2`) + `unsealed_extra` seals `(2,0,0)` on the same frame!
+        let mut kept = Vec::new();
+        let mut unsealed_extra = Vec::new();
+        for item in todo_all {
+            if kept.len() < 2 {
+                kept.push(item);
+            } else if is_unsealed_l0(&meshes, &empty, item.2, item.3, &ready_shifted, false, false) {
+                unsealed_extra.push(item);
+            }
+        }
+        kept.extend(unsealed_extra);
+        let mut batch_occ = ready_shifted.clone();
+        batch_occ.extend(kept.iter().map(|t| t.2));
+        for (_, _, k, cells) in kept {
+            let now = around_l0(&frame, &batch_occ, k, false, false);
+            meshes.insert(k, make_gpu_mesh(100, cells, now));
+        }
+        assert_eq!(
+            assert_watertight_drawn_l0(&meshes, &near_shifted_keys),
+            0,
+            "fixed (b): synchronous unsealed sealing must leave 0 unbacked boundary faces"
+        );
+    }
+
+    /// The literal `pad_quad_tangent` multiplies the cell size by in `source` (the WGSL text).
+    fn wgsl_tangent_pad(source: &str) -> f32 {
+        let body = &source[source.find("fn pad_quad_tangent").expect("pad_quad_tangent is in the shader")..];
+        let line =
+            body.lines().find(|l| l.trim_start().starts_with("let pad =")).expect("a `let pad =` line");
+        let literal =
+            line.split('=').nth(1).and_then(|r| r.split('*').next()).expect("`pad = <literal> * ...`");
+        literal.trim().parse().expect("the pad is a float literal")
+    }
+
+    /// The corners of a sliver `length` pixels long and `thickness` across, at `angle`, one corner at
+    /// `at`: `[cx + 2 cy]` as `thin_face_offset` takes them.
+    fn sliver(at: [f32; 2], angle: f32, length: f32, thickness: f32) -> [[f32; 2]; 4] {
+        let (d, n) = ([angle.cos(), angle.sin()], [-angle.sin(), angle.cos()]);
+        let corner = |cx: f32, cy: f32| {
+            [
+                at[0] + d[0] * length * cx + n[0] * thickness * cy,
+                at[1] + d[1] * length * cx + n[1] * thickness * cy,
+            ]
+        };
+        [corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0)]
+    }
+
+    /// Whether the pixel centre `p` is inside the convex quad `px` (corners `[cx + 2 cy]`).
+    fn centre_inside(px: &[[f32; 2]; 4], p: [f32; 2]) -> bool {
+        let ring = [px[0], px[1], px[3], px[2]];
+        let signs: Vec<f32> = (0..4)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % 4]);
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            })
+            .collect();
+        signs.iter().all(|s| *s >= 0.0) || signs.iter().all(|s| *s <= 0.0)
+    }
+
+    /// The columns (for a quad lying nearer to the x axis than to the y axis) between its ends with
+    /// no pixel centre inside it, after `offsets` are applied.
+    fn uncovered_columns(px: [[f32; 2]; 4], widen: bool) -> usize {
+        let mut moved = px;
+        if widen {
+            for (k, corner) in moved.iter_mut().enumerate() {
+                let o = thin_face_offset(px, (k % 2) as u32, (k / 2) as u32);
+                *corner = [corner[0] + o[0], corner[1] + o[1]];
+            }
+        }
+        let (lo, hi) = (px[0][0].min(px[1][0]).ceil() as i32 + 2, px[0][0].max(px[1][0]).floor() as i32 - 2);
+        (lo..hi)
+            .filter(|x| !(-4..120).any(|y| centre_inside(&moved, [*x as f32 + 0.5, y as f32 + 0.5])))
+            .count()
+    }
+
+    #[test]
+    fn a_face_seen_nearly_edge_on_covers_a_pixel_centre_in_every_column() {
+        // A sliver thinner than a pixel falls between the pixel centres in some columns (the holes
+        // along a silhouette the owner's GPU found); widened to a pixel it never does. Control: the
+        // same slivers unwidened miss columns, so the check could fail.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (mut missed_without, mut missed_with) = (0, 0);
+        for i in 0..300 {
+            let thickness = [0.0, 0.05, 0.2, 0.5, 0.9][i % 5];
+            let angle = (next() - 0.5) * 1.2; // within +-34 degrees of the x axis
+            let at = [10.0 + next() * 3.0, 40.0 + next() * 20.0];
+            let px = sliver(at, angle, 25.0 + next() * 20.0, thickness);
+            missed_without += uncovered_columns(px, false);
+            missed_with += uncovered_columns(px, true);
+        }
+        assert_eq!(missed_with, 0, "a widened sliver left columns without a pixel centre");
+        assert!(
+            missed_without > 100,
+            "control: unwidened slivers must miss columns, missed {missed_without}"
+        );
+    }
+
+    #[test]
+    fn a_face_wide_enough_or_too_short_is_left_alone() {
+        let wide = sliver([20.0, 20.0], 0.3, 30.0, 2.0);
+        let short = sliver([20.0, 20.0], 0.3, 1.0, 0.2);
+        for px in [wide, short] {
+            for k in 0..4 {
+                assert_eq!(thin_face_offset(px, (k % 2) as u32, (k / 2) as u32), [0.0, 0.0]);
+            }
+        }
+        // Control: a thin long one does move.
+        let thin = sliver([20.0, 20.0], 0.3, 30.0, 0.2);
+        assert_ne!(thin_face_offset(thin, 0, 0), [0.0, 0.0]);
+    }
+
+    fn wgsl_const(source: &str, name: &str) -> f32 {
+        let line = source
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name}: f32 =")))
+            .unwrap_or_else(|| panic!("const {name} in the shader"));
+        line.split('=')
+            .nth(1)
+            .and_then(|r| r.trim().trim_end_matches(';').parse().ok())
+            .expect("a float literal")
+    }
+
+    /// `finer_octants` (the dive's hole at frame 151): a level-2 brick over one drawn level-0 chunk
+    /// has exactly that chunk's octant set, and a brick with nothing below it has none. The octant
+    /// bit is `x + 2 y + 4 z` of the child's parity, also for negative keys (`rem_euclid`, as the
+    /// shader's `floor` of the cell index over 16). Control: a mask of all ones (the knob
+    /// `dither_without_finer_octant`) marks every octant, so a gate that did nothing would pass.
+    #[test]
+    fn finer_octants_marks_only_the_octants_that_hold_finer_content() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        // Level-0 chunk (-1, 2, 3): its level-1 parent is (-1, 1, 1), child parity (1, 0, 1) -> bit 5.
+        // Its level-2 parent is (-1, 0, 0), whose child (-1, 1, 1) has parity (1, 1, 1) -> bit 7.
+        let masks = finer_octants([(0u8, k(-1, 2, 3))]);
+        assert_eq!(masks.get(&(1, k(-1, 1, 1))), Some(&(1 << 5)));
+        assert_eq!(masks.get(&(2, k(-1, 0, 0))), Some(&(1 << 7)));
+        assert_eq!(masks.get(&(1, k(0, 0, 0))), None, "a brick with nothing below got a mask");
+        // Two chunks in different octants of one brick set two bits; a level-1 item adds its own.
+        let masks = finer_octants([(0u8, k(0, 0, 0)), (0, k(1, 1, 1)), (1, k(1, 0, 0))]);
+        assert_eq!(masks[&(1, k(0, 0, 0))], 1 | (1 << 7));
+        assert_eq!(masks[&(2, k(0, 0, 0))], 1 | (1 << 1));
+    }
+
+    /// The gate's control: with `dither_without_finer_octant` the slot mask is all ones.
+    #[test]
+    fn finer_octants_knob_default_is_the_gate_on() {
+        let gpu = super::WorldGpu::default();
+        assert!(!gpu.dither_without_finer_octant, "the fix must be on by default");
+    }
+
+    /// The octants kept dithered are those with something *drawn* finer (`drawn_finer_octants`),
+    /// not what is merely wanted or meshed with no face: the dive's frame 151 (owner's 1660 run
+    /// showed level-2 fragments in octants whose mask bit was set with no level-0 or level-1 item
+    /// drawn at all). Control: counting the undrawn brick too (as the mask first did) sets the bit.
+    #[test]
+    fn finer_octants_leave_out_what_is_not_drawn() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        let items = [((1u8, k(0, 0, 0)), false), ((1, k(1, 1, 1)), true), ((0, k(3, 3, 3)), true)];
+        let masks = drawn_finer_octants(items);
+        // Level-1 (1,1,1) lies in octant 7 of level-2 brick (0,0,0); the undrawn (0,0,0) would be bit 0.
+        assert_eq!(masks[&(2, k(0, 0, 0))] & 1, 0, "an undrawn brick set an octant");
+        assert_eq!(masks[&(2, k(0, 0, 0))] & (1 << 7), 1 << 7, "a drawn brick did not");
+        let counted = finer_octants(items.iter().map(|(item, _)| *item));
+        assert_eq!(counted[&(2, k(0, 0, 0))] & 1, 1, "the control (undrawn counted) must set bit 0");
+    }
+
+    /// A measurement, not a guard: the two bricks of the dive's frame 151 (level 3 `(3, 3, -1)` and
+    /// level 2 `(6, 7, -1)` of `town`), meshed as the renderer does; how much of the level-3 brick's
+    /// surface in octant 6 (where the level-2 brick lies) has a level-2 face within it, at which
+    /// block size (in level-3 cells).
+    #[test]
+    #[ignore = "a measurement of frame 151's two bricks; run by hand"]
+    fn measure_frame_151_two_bricks() {
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let quads_of = |level: u8, key: ChunkKey| -> Vec<([u32; 3], [u32; 3], usize)> {
+            let brick = world.brick(level, key).expect("a brick");
+            let mut mesh = Mesh::default();
+            greedy_mesh_chunk_into(
+                &brick.effective_cells(),
+                [None, None, None, None, None, None],
+                0,
+                &mut mesh,
+            );
+            let (quads, _) = mesh.vertices.as_chunks::<4>();
+            quads
+                .iter()
+                .map(|v| {
+                    let face = usize::from(v[0].attributes[0]);
+                    let axis = face / 2;
+                    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut lo = [0u32; 3];
+                    let mut hi = [0u32; 3];
+                    lo[axis] = u32::from(v[0].cell[axis]);
+                    hi[axis] = lo[axis];
+                    lo[u] = u32::from(v[0].cell[u]);
+                    hi[u] = u32::from(v[2].cell[u]);
+                    lo[w] = u32::from(v[0].cell[w]);
+                    hi[w] = u32::from(v[2].cell[w]);
+                    (lo, hi, face)
+                })
+                .collect()
+        };
+        let coarse = quads_of(3, ChunkKey::new(3, 3, -1));
+        let fine = quads_of(2, ChunkKey::new(6, 7, -1));
+        println!("MEASURE L3 quads {} L2 quads {}", coarse.len(), fine.len());
+        for (lo, hi, face) in &coarse {
+            println!("MEASURE L3 quad face {face} lo {lo:?} hi {hi:?}");
+        }
+        type Plane = (u32, [u32; 3], [u32; 3]);
+        let mut fine_planes: std::collections::BTreeMap<(usize, u32), Plane> = Default::default();
+        for (lo, hi, face) in &fine {
+            let e = fine_planes.entry((*face, lo[face / 2])).or_insert((0, [99; 3], [0; 3]));
+            e.0 += 1;
+            for i in 0..3 {
+                e.1[i] = e.1[i].min(lo[i]);
+                e.2[i] = e.2[i].max(hi[i]);
+            }
+        }
+        for ((face, plane), (n, lo, hi)) in &fine_planes {
+            println!("MEASURE L2 face {face} plane {plane}: {n} quads, lo {lo:?} hi {hi:?}");
+        }
+        // Level-2 cell c lies in level-3 cell (c / 2 + offset): octant 6 is x 0, y 16, z 16.
+        let off = [0u32, 16, 16];
+        for block in [16u32, 8, 4, 2, 1] {
+            let mut keys = std::collections::HashSet::new();
+            for (lo, hi, _) in &fine {
+                let a: [u32; 3] = std::array::from_fn(|i| (lo[i] / 2 + off[i]) / block);
+                let b: [u32; 3] = std::array::from_fn(|i| (hi[i].div_ceil(2) + off[i]) / block);
+                for x in a[0]..=b[0] {
+                    for y in a[1]..=b[1] {
+                        for z in a[2]..=b[2] {
+                            keys.insert([x, y, z]);
+                        }
+                    }
+                }
+            }
+            let (mut inside, mut covered) = (0u32, 0u32);
+            for (lo, hi, _) in &coarse {
+                let mid: [u32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) / 2);
+                if mid[0] < 16 && mid[1] >= 16 && mid[2] >= 16 {
+                    inside += 1;
+                    if keys.contains(&std::array::from_fn(|i| mid[i] / block)) {
+                        covered += 1;
+                    }
+                }
+            }
+            println!(
+                "MEASURE block {block}: L3 quads in octant 6: {inside}, with an L2 face in their block: {covered}"
+            );
+        }
+    }
+
+    /// A measurement, not a guard: the surface error of a coarse brick against the level under it,
+    /// on the real `town` and `terrain` bricks, as a swap would show it (the coordinator's design
+    /// question on PR 370: a once-only swap at the one-pixel error bound, the coarse brick whole).
+    /// For each pair of levels and each way of making a coarse brick, the columns of the coarse
+    /// brick against the columns of its eight children: how far its top stands above theirs, in
+    /// coarse cells (the overhang: a column whose children hold nothing), then at the swap today
+    /// (11.4 finer bricks out, a coarse cell 9.4 px at 1080 rows and 35 degrees) the pixels, and how
+    /// far out the swap would have to be for one pixel, as finer bricks (the ring is capped at 16).
+    #[test]
+    #[ignore = "a measurement of the swap error on town and terrain; run by hand"]
+    fn measure_the_swap_error_of_coarse_bricks() {
+        use cav_sim::world::coarse::CoarseMode;
+        const FOCAL: f64 = 1713.0;
+        for scene in ["town", "stress-1e10"] {
+            let spec = cav_sim::load(scene).expect("a dev scene");
+            for mode in [CoarseMode::AnyCover, CoarseMode::Fraction] {
+                let world =
+                    cav_sim::world::World::new(spec.world.as_ref().expect("a world")).with_coarse_mode(mode);
+                let grid = world.grid;
+                let extent = world.extent().expect("an extent");
+                for fine in 0..4u8 {
+                    let coarse = fine + 1;
+                    // Top of each column (global column at its level -> top in that level's cells).
+                    let tops = |level: u8| -> StdHashMap<(i64, i64), f64> {
+                        let (lo, hi) = grid.bricks_of(level, &extent);
+                        // A window of 24 coarse bricks (4 on stress-1e10) about the origin (`stress-1e10` is huge).
+                        let reach = if scene == "town" { 24i64 } else { 4 } << (coarse - level);
+                        let (lo, hi) = (
+                            ChunkKey::new(lo.x.max(-reach), lo.y.max(-reach), lo.z.max(-reach)),
+                            ChunkKey::new(hi.x.min(reach), hi.y.min(reach), hi.z.min(reach)),
+                        );
+                        let mut map: StdHashMap<(i64, i64), f64> = StdHashMap::default();
+                        for kz in lo.z..=hi.z {
+                            for ky in lo.y..=hi.y {
+                                for kx in lo.x..=hi.x {
+                                    let key = ChunkKey::new(kx, ky, kz);
+                                    let Some(brick) = world.brick(level, key) else { continue };
+                                    for cy in 0..32u32 {
+                                        for cx in 0..32u32 {
+                                            if let Some(cz) =
+                                                (0..32u32).rev().find(|&cz| brick.get([cx, cy, cz]))
+                                            {
+                                                let top = (kz * 32 + i64::from(cz) + 1) as f64;
+                                                let at = (kx * 32 + i64::from(cx), ky * 32 + i64::from(cy));
+                                                let e = map.entry(at).or_insert(f64::MIN);
+                                                *e = e.max(top);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        map
+                    };
+                    let (fine_tops, coarse_tops) = (tops(fine), tops(coarse));
+                    let (mut n, mut sum, mut worst, mut over, mut above) =
+                        (0usize, 0.0f64, 0.0f64, 0usize, 0usize);
+                    let mut devs: Vec<f64> = Vec::new();
+                    for (&(gx, gy), &top) in &coarse_tops {
+                        let children = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                            .iter()
+                            .filter_map(|(dx, dy)| fine_tops.get(&(2 * gx + dx, 2 * gy + dy)))
+                            .fold(None, |m: Option<f64>, t| Some(m.map_or(*t, |m| m.max(*t))));
+                        n += 1;
+                        match children {
+                            None => over += 1,
+                            Some(t) => {
+                                let dev = (top - t / 2.0).abs();
+                                sum += dev;
+                                devs.push(dev);
+                                worst = worst.max(dev);
+                                above += usize::from(dev > 0.5);
+                            }
+                        }
+                    }
+                    devs.sort_by(f64::total_cmp);
+                    let p99 = devs.get(devs.len() * 99 / 100).copied().unwrap_or(0.0);
+                    let cell = grid.brick_side(coarse) / 32.0;
+                    let at_swap = 1713.0 / (11.4 * 32.0 * grid.brick_side(fine) / 32.0 / cell);
+                    // One pixel: the distance at which `worst` cells (+ 1 cell where a column overhangs) is a pixel.
+                    let metres = p99.max(if over > 0 { 1.0 } else { 0.0 }) * cell;
+                    let d1 = metres * FOCAL;
+                    println!(
+                        "SWAP {scene} {mode:?} L{fine}->L{coarse}: {n} columns, mean dev {:.2} cells, 99th percentile {p99:.2} ({:.2} px at today's swap), worst {worst:.2}, >0.5 cell {above}, overhang {over} ({:.1} %); one pixel at the 99th percentile needs {d1:.0} m = {:.0} finer bricks out (ring cap 16)",
+                        sum / (n - over).max(1) as f64,
+                        p99 * at_swap,
+                        100.0 * over as f64 / n as f64,
+                        d1 / grid.brick_side(fine)
+                    );
+                }
+            }
+        }
+    }
+
+    /// `FrameDump::covering` and its text round trip: an orthographic Reversed-Z camera looking
+    /// down +z (clip = (x, y, 1 - z/100, 1)), pixel (5, 4) of a 10 by 10 picture looks along
+    /// (x, y) = (0.1, 0.1): the box over that point is hit at its entry depth, the box beside it
+    /// is not (control), a box behind the first is hit after it, and the text survives.
+    #[test]
+    fn a_frame_dump_finds_the_boxes_on_a_pixels_ray() {
+        let item = |x: f32, z: f32| DumpItem {
+            kind: 'B',
+            level: 2,
+            key: ChunkKey::new(-1, 2, 3),
+            lo: [x, 0.0, z],
+            side: 1.0,
+            selected: true,
+            stand_in: false,
+            in_order: true,
+            whole: false,
+            mode: "BandReadyOnly".to_string(),
+            quads: Some(12),
+            octants: 0b1010_0101,
+        };
+        let dump = FrameDump {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -0.01, 0.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ],
+            items: vec![item(0.0, 20.0), item(0.0, 10.0), item(5.0, 10.0)],
+        };
+        let hits = dump.covering([10, 10], 5, 4, 0.0);
+        assert_eq!(hits.len(), 2, "the box beside the ray was hit, or one over it missed: {hits:?}");
+        assert!((hits[0].0 - 0.10).abs() < 1e-3, "entry of the nearer box: {}", hits[0].0);
+        assert!(hits[0].0 < hits[1].0, "not nearest first");
+        assert_eq!(hits[0].1.lo, [0.0, 0.0, 10.0]);
+        assert!(dump.covering([10, 10], 9, 9, 0.0).is_empty(), "a pixel far from every box hit one");
+        let back = FrameDump::from_text(&dump.to_text()).expect("the text parses");
+        assert_eq!(back, dump, "the text lost something");
+    }
+
+    #[test]
+    fn the_shader_s_thin_face_literals_are_the_constants_the_tests_use() {
+        let source = render_source();
+        assert_eq!(wgsl_const(&source, "THIN_TARGET").to_bits(), THIN_TARGET.to_bits());
+        assert_eq!(wgsl_const(&source, "THIN_LONG_MIN").to_bits(), THIN_LONG_MIN.to_bits());
+        assert_eq!(wgsl_const(&source, "THIN_PUSH").to_bits(), THIN_PUSH.to_bits());
+        let planted = source.replace("const THIN_TARGET: f32 = 1.05;", "const THIN_TARGET: f32 = 0.5;");
+        assert_ne!(wgsl_const(&planted, "THIN_TARGET").to_bits(), THIN_TARGET.to_bits());
+    }
+
+    #[test]
+    fn wl_m2_the_shader_s_tangent_pad_is_the_constant_the_tests_use() {
+        // The Rust twin in the T-junction test runs on `TANGENT_PAD`; the shader's own literal must
+        // be that number, or the twin proves nothing about the GPU. Control: a shader whose pad is
+        // `0` (the planted fault the GPU test catches by holes) reads as a different number.
+        let source = render_source();
+        assert_eq!(wgsl_tangent_pad(&source).to_bits(), TANGENT_PAD.to_bits());
+        let planted = source.replace("let pad = 8.0e-3 * slot.lo_cell.w;", "let pad = 0.0 * slot.lo_cell.w;");
+        assert_ne!(planted, source, "the planted fault must change the shader text");
+        assert_ne!(wgsl_tangent_pad(&planted).to_bits(), TANGENT_PAD.to_bits());
+    }
+
+    #[test]
+    fn wl_m2_tangential_pad_seals_16_8_subpixel_t_junctions_across_lod_step() {
+        // GPU verification fix `(c)`:
+        // Across a T-junction edge where a coarse `L1` quad spans `2` `L0` cells (`A` to `B`) and
+        // two `L0` quads split that edge at midpoint `M`, hardware `16.8` (`1/256` px) fixed-point
+        // vertex snapping rounds `A`, `B`, and `M` independently by up to `0.5 / 256` px. With
+        // `Face::Back` culling, any subpixel sample inside `triangle(A_hat, M_hat, B_hat)` pierces
+        // straight through the hollow mesh to sky (`depth == 0`).
+        // Verify on an exact `f32` `view_proj` + `16.8` fixed-point rasteriser (including `eye`
+        // coplanar with the `x = 0.0` seam plane and at the `416`-cell clipmap ring distance):
+        // 1. `vs_chunk` (`attributes[2]` corner bits) and `vs_quad` produce bit-for-bit identical
+        //    padded `f32` clip coordinates across all 6 faces.
+        // 2. With `pad = 8.0e-3 * cell`, `0` subpixel samples leak across the T-junction seam.
+        // 3. Control (`pad = 0.0`): `16.8` fixed-point snapping leaks `> 0` subpixel samples!
+        let grid = WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.05, supersample: 1 };
+        let mut one_voxel = ChunkCells::empty(ChunkKey::new(0, 0, 0));
+        let single_mesh = {
+            one_voxel.leaves.push(cav_core::voxel::Leaf { key: 0, level: 0, count: 1, material: 0 });
+            one_voxel.palette.push(0);
+            greedy_mesh_chunk(&one_voxel, [None; 6], 0)
+        };
+        assert_eq!(single_mesh.vertices.len(), 24);
+
+        // Check 1: bit-exact `vs_chunk` == `vs_quad` padded vertex positions on all 6 faces.
+        let slot =
+            GpuSlot { lo_cell: [-1.6, -1.6, 0.0, 0.05], hi_pad: [0.0, 0.0, 1.6, 0.0], info: [0, 1, 1, 0] };
+        let mut chunk_verts = single_mesh.vertices.clone();
+        for quad in chunk_verts.as_chunks_mut::<4>().0 {
+            // The production function, not a copy: breaking it breaks this test (`make_buffers`
+            // calls the same one).
+            set_corner_bits(quad);
+        }
+        let packed = pack_quads(&single_mesh, 0);
+        let pad_pos = |cell: [u32; 3], axis: usize, c_uv: [u32; 2], pad_scale: f32| -> [f32; 3] {
+            let mut p: [f32; 3] = std::array::from_fn(|i| {
+                if cell[i] >= 32 {
+                    slot.hi_pad[i]
+                } else {
+                    slot.lo_cell[i] + (cell[i] as f32) * slot.lo_cell[3]
+                }
+            });
+            let pad = pad_scale * slot.lo_cell[3];
+            let du = if c_uv[0] != 0 { pad } else { -pad };
+            let dv = if c_uv[1] != 0 { pad } else { -pad };
+            p[(axis + 1) % 3] += du;
+            p[(axis + 2) % 3] += dv;
+            p
+        };
+        let corners_6 = [[0u32, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]];
+        let idx_map = [0usize, 1, 2, 0, 2, 3];
+        let mut zeroed_bits_differ = 0usize;
+        for (qi, &[w0, _]) in packed.iter().enumerate() {
+            let plane = w0 & 63;
+            let a = (w0 >> 6) & 31;
+            let b = (w0 >> 11) & 31;
+            let width = ((w0 >> 16) & 31) + 1;
+            let height = ((w0 >> 21) & 31) + 1;
+            let face = (w0 >> 26) & 7;
+            let axis = (face / 2) as usize;
+            let flip = (face & 1) == 0;
+            for k in 0..6 {
+                let raw = corners_6[k];
+                let c = if flip { [raw[1], raw[0]] } else { raw };
+                let mut q_cell = [0u32; 3];
+                q_cell[axis] = plane;
+                q_cell[(axis + 1) % 3] = a + c[0] * width;
+                q_cell[(axis + 2) % 3] = b + c[1] * height;
+                let from_quad = pad_pos(q_cell, axis, c, TANGENT_PAD);
+
+                let cv = chunk_verts[qi * 4 + idx_map[k]];
+                let c_chunk = [u32::from(cv.attributes[2] & 1), u32::from((cv.attributes[2] >> 1) & 1)];
+                let from_chunk = pad_pos(
+                    [u32::from(cv.cell[0]), u32::from(cv.cell[1]), u32::from(cv.cell[2])],
+                    axis,
+                    c_chunk,
+                    TANGENT_PAD,
+                );
+                assert_eq!(
+                    from_quad.map(f32::to_bits),
+                    from_chunk.map(f32::to_bits),
+                    "face {face} corner {k}: vs_quad != vs_chunk"
+                );
+                // Control: corner bits all zero (a broken `set_corner_bits`) would put this corner
+                // somewhere else, so the equality above can fail.
+                let zeroed = pad_pos(
+                    [u32::from(cv.cell[0]), u32::from(cv.cell[1]), u32::from(cv.cell[2])],
+                    axis,
+                    [0, 0],
+                    TANGENT_PAD,
+                );
+                zeroed_bits_differ += usize::from(zeroed.map(f32::to_bits) != from_quad.map(f32::to_bits));
+            }
+        }
+        assert!(zeroed_bits_differ > 0, "the corner bits must matter: zeroing them moved no corner");
+
+        // Check 2 & Control: `16.8` fixed-point T-junction rasteriser across `L1` (`x in [-3.2, 0]`,
+        // `0.10 m` cell, single quad `y in [0.0, 1.6]`) meeting 32 split `L0` `0.05 m` quads on
+        // `x in [0, 1.6]` (`y in [k*0.05, (k+1)*0.05]`), tested both with `eye.x == 0.0` (coplanar
+        // with the `x = 0.0` seam!) and at the `416`-cell (`20.8 m`) clipmap seam distance!
+        let count_16_8_seam_cracks = |pad_scale: f32| -> usize {
+            let [w_px, h_px] = [480.0f32, 270.0f32];
+            let mut leaked = 0usize;
+            for step in 0..24u32 {
+                let mut v = ViewSpec::framing(
+                    &cav_sim::SceneSpec::room(),
+                    cav_sim::NamedView::Top,
+                    cav_sim::Projection::Perspective,
+                    cav_sim::DrawStyle::Shaded,
+                );
+                // Half the views keep `eye.x == 0.0` (coplanar with `x = 0.0` seam!); half sweep
+                // the `20.8 m` (`416`-cell) `stress-1e10-low` seam distance at `30°` pitch.
+                if step < 12 {
+                    v.target = [0.0, 0.8 + 0.013 * (step as f64), 0.0];
+                    v.yaw = 270.0;
+                    v.pitch = 28.0 + 0.37 * (step as f64);
+                    v.distance = 6.5 + 1.1 * (step as f64);
+                } else {
+                    let s = (step - 12) as f64;
+                    v.target = [0.003 * s, 0.8 + 0.017 * s, 0.0];
+                    v.yaw = 195.0 + 3.1 * s;
+                    v.pitch = 30.0;
+                    v.distance = 20.8 + 0.09 * s;
+                }
+                let cam = Camera::new(&v, f64::from(w_px) / f64::from(h_px));
+                let vp = cam.view_proj.to_f32();
+                let org = cam.origin;
+
+                // Snap vertices to hardware `16.8` (`1/256` px), then scale by 16 (`1/4096` px
+                // exact integer grid) so MSAA / sub-`16.8` sample points inside T-junction slivers
+                // are tested without floating-point ambiguity.
+                let project_16_8 = |world: [f64; 3], cell_f32: f32, du_sign: f32, dv_sign: f32| -> [i64; 2] {
+                    let pad = pad_scale * cell_f32;
+                    let p = [
+                        (world[0] - org.x) as f32 + du_sign * pad,
+                        (world[1] - org.y) as f32 + dv_sign * pad,
+                        (world[2] - org.z) as f32,
+                    ];
+                    let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+                    let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+                    let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+                    let sx = (cx / cw * 0.5 + 0.5) * w_px;
+                    let sy = (cy / cw * 0.5 + 0.5) * h_px;
+                    [((sx * 256.0).round() as i64) * 16, ((sy * 256.0).round() as i64) * 16]
+                };
+                // Top-left-aware inclusive CCW edge test (`+x` right, `+y` up, matching `FrontFace::Ccw`).
+                let inside_tri = |a: [i64; 2], b: [i64; 2], c: [i64; 2], p: [i64; 2]| -> bool {
+                    let edge = |u: [i64; 2], w: [i64; 2], q: [i64; 2]| -> bool {
+                        let e = (w[0] - u[0]) * (q[1] - u[1]) - (w[1] - u[1]) * (q[0] - u[0]);
+                        let top_left = (w[1] == u[1] && w[0] < u[0]) || (w[1] < u[1]);
+                        e > 0 || (e == 0 && top_left)
+                    };
+                    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    area > 0 && edge(a, b, p) && edge(b, c, p) && edge(c, a, p)
+                };
+
+                // Coarse L1 `+Z` quad (`x in [-3.2, 0.0], y in [0.0, 1.6], z = 0.0`, `cell = 0.10`).
+                let c_l1 = (grid.brick_side(1) as f32) / 32.0;
+                let l1_q = [
+                    project_16_8([-3.2, 0.0, 0.0], c_l1, -1.0, -1.0),
+                    project_16_8([0.0, 0.0, 0.0], c_l1, 1.0, -1.0),
+                    project_16_8([0.0, 1.6, 0.0], c_l1, 1.0, 1.0),
+                    project_16_8([-3.2, 1.6, 0.0], c_l1, -1.0, 1.0),
+                ];
+
+                // Interior T-junctions `k in 1..30` (`y1 in [0.10..1.50]`) along `x = 0.0`.
+                let c_l0 = (grid.chunk_side() as f32) / 32.0;
+                for k in 1..30u32 {
+                    let y0 = f64::from(k) * 0.05;
+                    let y1 = f64::from(k + 1) * 0.05;
+                    let y2 = f64::from(k + 2) * 0.05;
+                    let q0 = [
+                        project_16_8([0.0, y0, 0.0], c_l0, -1.0, -1.0),
+                        project_16_8([1.6, y0, 0.0], c_l0, 1.0, -1.0),
+                        project_16_8([1.6, y1, 0.0], c_l0, 1.0, 1.0),
+                        project_16_8([0.0, y1, 0.0], c_l0, -1.0, 1.0),
+                    ];
+                    let q1 = [
+                        project_16_8([0.0, y1, 0.0], c_l0, -1.0, -1.0),
+                        project_16_8([1.6, y1, 0.0], c_l0, 1.0, -1.0),
+                        project_16_8([1.6, y2, 0.0], c_l0, 1.0, 1.0),
+                        project_16_8([0.0, y2, 0.0], c_l0, -1.0, 1.0),
+                    ];
+                    // Probe a `±0.5` `16.8`-subpixel neighbourhood (`-8..=8` in `1/4096` px) around `(0, y1, 0)`.
+                    let mid = project_16_8([0.0, y1, 0.0], 0.0, 0.0, 0.0);
+                    for dy in [-6i64, -2, 0, 2, 6] {
+                        for dx in [-6i64, -2, 0, 2, 6] {
+                            let sample = [mid[0] + dx, mid[1] + dy];
+                            let covered = inside_tri(l1_q[0], l1_q[1], l1_q[2], sample)
+                                || inside_tri(l1_q[0], l1_q[2], l1_q[3], sample)
+                                || inside_tri(q0[0], q0[1], q0[2], sample)
+                                || inside_tri(q0[0], q0[2], q0[3], sample)
+                                || inside_tri(q1[0], q1[1], q1[2], sample)
+                                || inside_tri(q1[0], q1[2], q1[3], sample);
+                            if !covered {
+                                leaked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            leaked
+        };
+
+        let padded_leaks = count_16_8_seam_cracks(TANGENT_PAD);
+        let unpadded_leaks = count_16_8_seam_cracks(0.0);
+        eprintln!(
+            "WL-M2 16.8 subpixel T-junction probes: padded (8e-3*cell) leaks={padded_leaks}, unpadded control leaks={unpadded_leaks}"
+        );
+        assert_eq!(padded_leaks, 0, "8e-3 * cell tangential pad left {padded_leaks} subpixel seam cracks");
+        assert!(
+            unpadded_leaks > 0,
+            "control: unpadded 16.8 fixed-point T-junction rasterisation must exhibit subpixel cracks"
         );
     }
 }
