@@ -287,8 +287,8 @@
 # TASK-S7-01 (the soft step on the analytic colliders): 14 new quick tests (cav-sim tests/rigid_dynamics.rs: 8 first, 6 from the review;
 # the pile's frame-to-frame gate is ignored as a known miss) on main's 1549: quick 1563.
 # TASK-S25-48 thin-face widening: 3 new quick tests (cav-render: world::tests); main's quick 1852 + 3 = 1855.
-# TASK-S25-48 octant gate: 2 more quick tests (finer_octants); 1855 + 2 = 1857.
-quick 1857
+# TASK-S25-48 octant gate: 3 more quick tests (finer_octants); 1855 + 3 = 1858.
+quick 1858
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

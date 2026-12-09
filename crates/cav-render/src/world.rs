@@ -1747,6 +1747,16 @@ fn finer_octants(items: impl IntoIterator<Item = (u8, ChunkKey)>) -> HashMap<(u8
     masks
 }
 
+/// [`finer_octants`] of the items that are drawn: each `(level, key)` with whether it draws
+/// anything (a level-0 chunk with a mesh; a brick with a mesh and a quad). One that draws nothing,
+/// not meshed yet or without a face, is left out: it leaves no finer surface to take the place of
+/// the coarse brick's dithered samples.
+fn drawn_finer_octants(
+    items: impl IntoIterator<Item = ((u8, ChunkKey), bool)>,
+) -> HashMap<(u8, ChunkKey), u8> {
+    finer_octants(items.into_iter().filter(|(_, drawn)| *drawn).map(|(item, _)| item))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_brick_band(
     grid: &WorldGrid,
@@ -3877,17 +3887,7 @@ impl WorldGpu {
             set
         };
 
-        let finer_present = finer_octants(
-            chunks
-                .iter()
-                .map(|k| (0u8, *k))
-                .chain(all_coarse_for_under.iter().copied())
-                .chain(unready_items.iter().copied()),
-        );
         let every_octant = self.dither_without_finer_octant || self.band_dithered_without_finer;
-        let octants_of = |key: &(u8, ChunkKey)| -> u32 {
-            if every_octant { 0xff } else { u32::from(finer_present.get(key).copied().unwrap_or(0)) }
-        };
         let seams_snapped = self.seams_on_the_snapped_edge;
         let one_pass = self.band_in_one_pass;
         let band_skip = self.band_skip;
@@ -4109,6 +4109,20 @@ impl WorldGpu {
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+
+        // The octants of each coarse brick that something finer is *drawn* in: a meshed level-0
+        // chunk, or a brick with a mesh and a quad. A finer brick not meshed yet (off the frame) or
+        // with no face lies under the coarse one, `whole_set` counts it, and it draws nothing: its
+        // octant must not keep the coarse brick dithered (the dive's frame 151, owner's 1660 run).
+        let finer_present = drawn_finer_octants(
+            chunks
+                .iter()
+                .map(|k| ((0u8, *k), true))
+                .chain(order.iter().map(|k| (*k, self.bricks.get(k).is_some_and(|gb| gb.quads > 0)))),
+        );
+        let octants_of = |key: &(u8, ChunkKey)| -> u32 {
+            if every_octant { 0xff } else { u32::from(finer_present.get(key).copied().unwrap_or(0)) }
+        };
 
         let brick_meta = |i: usize, key: &(u8, ChunkKey)| -> (u8, bool, BandMode) {
             if i < ready_bricks {
@@ -6710,6 +6724,22 @@ mod tests {
     fn finer_octants_knob_default_is_the_gate_on() {
         let gpu = super::WorldGpu::default();
         assert!(!gpu.dither_without_finer_octant, "the fix must be on by default");
+    }
+
+    /// The octants kept dithered are those with something *drawn* finer (`drawn_finer_octants`),
+    /// not what is merely wanted or meshed with no face: the dive's frame 151 (owner's 1660 run
+    /// showed level-2 fragments in octants whose mask bit was set with no level-0 or level-1 item
+    /// drawn at all). Control: counting the undrawn brick too (as the mask first did) sets the bit.
+    #[test]
+    fn finer_octants_leave_out_what_is_not_drawn() {
+        let k = |x, y, z| ChunkKey::new(x, y, z);
+        let items = [((1u8, k(0, 0, 0)), false), ((1, k(1, 1, 1)), true), ((0, k(3, 3, 3)), true)];
+        let masks = drawn_finer_octants(items);
+        // Level-1 (1,1,1) lies in octant 7 of level-2 brick (0,0,0); the undrawn (0,0,0) would be bit 0.
+        assert_eq!(masks[&(2, k(0, 0, 0))] & 1, 0, "an undrawn brick set an octant");
+        assert_eq!(masks[&(2, k(0, 0, 0))] & (1 << 7), 1 << 7, "a drawn brick did not");
+        let counted = finer_octants(items.iter().map(|(item, _)| *item));
+        assert_eq!(counted[&(2, k(0, 0, 0))] & 1, 1, "the control (undrawn counted) must set bit 0");
     }
 
     #[test]
