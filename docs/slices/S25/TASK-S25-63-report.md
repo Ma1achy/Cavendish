@@ -107,3 +107,6 @@ tests about 19 s + 3 x 9 s, about 45 s. Each flight prints its phases (`G1 phase
 
 ## Frame-130 pixel (round 4)
 CPU: the cut at frames 125–135 over the 50 m town is a partition (0 holes, 0 overlaps). The pixel is judged to be the cut-down world's far edge in view at HIGH; cut flights now count only background enclosed by world (`closed_holes`). The `G1 hole:` print remains for confirmation on the PC.
+
+## Hole rule (round 5)
+Round 4's enclosure rule hid the control's holes. Now a pixel is a hole only if all four corner rays meet the lowest ground plane inside the terrain rectangle (`tests/common`). CPU twin at frames 125–135: 0 uncovered ground pixels with the cut, tens of thousands without its finest nodes; 13 662 pixels past the edge at frame 130.

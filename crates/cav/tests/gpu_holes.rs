@@ -9,6 +9,8 @@
 //! world's silhouette). Holes on the silhouette's own edge, open to the sky, are not counted: the
 //! detector's stated blind spot (§6).
 
+mod common;
+
 use cav_engine::world::Streaming;
 use cav_gpu::Gpu;
 use cav_memtest::{Counting, peak_during};
@@ -99,60 +101,41 @@ fn depth_holes(depth: &[f32], size: [u32; 2]) -> Vec<bool> {
     depth_holes_where(depth, size, |d| d > 0.0)
 }
 
-/// The holes of `mask` that are closed: background pixels with no path of background pixels to the
-/// picture's border (four-connected). A cut-down world ends at its square's edge, so a notch in
-/// that silhouette can have world on all four sides along its row and column yet be open sky; a
-/// real hole in the drawn world is enclosed.
-fn closed_holes(mask: &[bool], rgba: &[u8], size: [u32; 2], sky: [u8; 3]) -> Vec<bool> {
-    let [w, h] = size.map(|v| v as usize);
-    let background = |i: usize| rgba[i * 4..i * 4 + 3] == sky;
-    let mut open = vec![false; w * h];
-    let mut stack: Vec<usize> = (0..w * h)
-        .filter(|i| (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1) && background(*i))
-        .collect();
-    for &i in &stack {
-        open[i] = true;
-    }
-    while let Some(i) = stack.pop() {
-        let (x, y) = (i % w, i / w);
-        let near = [
-            (x > 0).then(|| i - 1),
-            (x + 1 < w).then(|| i + 1),
-            (y > 0).then(|| i - w),
-            (y + 1 < h).then(|| i + w),
-        ];
-        for j in near.into_iter().flatten() {
-            if background(j) && !open[j] {
-                open[j] = true;
-                stack.push(j);
-            }
-        }
-    }
-    mask.iter().zip(&open).map(|(m, o)| *m && !*o).collect()
-}
-
 #[test]
-fn only_closed_holes_count_in_a_cut_down_world() {
-    // A 9×7 picture of world with a sky pixel inside it that a one-pixel channel (up, then out to
-    // the left edge) joins to the open sky, and another with no channel (closed).
-    let sky = [10, 20, 30];
-    let size = [9u32, 7];
-    let mut rgba = vec![0u8; 9 * 7 * 4];
-    for y in 0..7usize {
-        for x in 0..9usize {
-            let inside = (2..7).contains(&x) && (1..6).contains(&y);
-            let open_pixel = [(3, 3), (3, 2), (3, 1), (2, 1)].contains(&(x, y));
-            let closed_pixel = (x, y) == (5, 4);
-            let hit = (inside && !open_pixel && !closed_pixel) || (x, y) == (3, 0);
-            let c = if hit { [200, 100, 50] } else { sky };
-            rgba[(y * 9 + x) * 4..(y * 9 + x) * 4 + 3].copy_from_slice(&c);
-        }
-    }
-    let mask = holes(&rgba, size, sky);
-    assert!(mask[3 * 9 + 3] && mask[4 * 9 + 5], "both are enclosed along their rows and columns");
-    let closed = closed_holes(&mask, &rgba, size, sky);
-    assert!(closed[4 * 9 + 5], "the sealed pixel is a hole");
-    assert!(!closed[3 * 9 + 3], "control: the pixel joined to the open sky is not");
+fn only_holes_over_the_world_count_in_a_cut_down_world() {
+    // The cut-down town's ground: a 100 m square, its lowest surface at -0.55 m. A camera 56 m out
+    // at 45 degrees looks down on it; one pixel low in the picture sees the ground near the target
+    // (over the world); with the target at the edge the far half sees past it.
+    let spec = cut_scene("town");
+    let ground = common::Ground::of(&spec).expect("a terrain");
+    let size = [480u32, 270];
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let mut view = template;
+    view.pitch = 45.0;
+    view.distance = 56.0;
+    view.yaw = 90.0;
+    view.target = [0.0, 0.0, 0.0];
+    let over = common::over_the_world(&view, size, &ground);
+    let at = |x: usize, y: usize| over[y * 480 + x];
+    assert!(at(240, 200), "low in the picture the ground is under the camera's gaze, inside the square");
+    // Move the target to the edge: the far half of the picture looks past it.
+    let forward = cav_render::Camera::new(&view, 16.0 / 9.0).forward;
+    let flat = (forward.x.hypot(forward.y)).max(1e-9);
+    view.target = [50.0 * forward.x / flat, 50.0 * forward.y / flat, 0.0];
+    let over = common::over_the_world(&view, size, &ground);
+    let outside = over.iter().filter(|o| !**o).count();
+    assert!(outside > over.len() / 4, "the world's far edge is in view: {outside} pixels past it");
+    assert!(over.iter().any(|o| *o), "the near ground is still over the world");
+    // A mask with one hole on the near ground and one past the edge keeps the first only; control:
+    // the unfiltered mask has both.
+    let near = over.iter().position(|o| *o).unwrap();
+    let far = over.iter().position(|o| !*o).unwrap();
+    let mut mask = vec![false; over.len()];
+    mask[near] = true;
+    mask[far] = true;
+    let kept = common::holes_over_the_world(&mask, &view, size, &ground);
+    assert!(kept[near] && !kept[far]);
+    assert_eq!(mask.iter().filter(|h| **h).count(), 2, "control: both are in the mask");
 }
 
 #[test]
@@ -461,6 +444,7 @@ fn fly_unbounded(
     // Where the frames' time goes, every 30 frames: the streaming (refresh, step) against the draw
     // and its read-back and hole count.
     let (mut stream_s, mut draw_s) = (0.0f64, 0.0f64);
+    let ground = if fixes.cut() { common::Ground::of(spec) } else { None };
     let mut flight = Flight::default();
     let mut previous = first.clone();
     let mut worst_rgba = Vec::new();
@@ -486,9 +470,10 @@ fn fly_unbounded(
         let rgba = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         draw_s += drawn.elapsed().as_secs_f64();
         let mut mask = holes(&rgba, size, sky);
-        if fixes.cut() {
-            // The cut-down world ends at its edge: only enclosed background is a hole.
-            mask = closed_holes(&mask, &rgba, size, sky);
+        if let Some(ground) = ground {
+            // A cut-down world ends at its edge: only background whose ray meets the ground inside
+            // it is a hole (`common`).
+            mask = common::holes_over_the_world(&mask, &view, size, &ground);
         }
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();

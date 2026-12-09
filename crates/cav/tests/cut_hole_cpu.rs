@@ -3,6 +3,8 @@
 //! matter (no gap that no node draws, no overlap)? No GPU. Slow in the dev profile (about 30 s), so
 //! ignored: `cargo test -p cav --test cut_hole_cpu -- --ignored --nocapture`.
 
+mod common;
+
 use std::sync::Arc;
 
 use cav_engine::world::Streaming;
@@ -59,7 +61,66 @@ fn the_cut_at_frame_130_is_a_partition() {
                 let (holes, overlaps) = partition_defects(&source, list);
                 println!("{name}: frame {f}: {} nodes, {holes} holes, {overlaps} overlaps", list.len());
                 assert_eq!((holes, overlaps), (0, 0), "{name}: the cut at frame {f} is not a partition");
+                if let Some(ground) = common::Ground::of(&spec) {
+                    let (past, bare_over, bare_without) = twin(&world, &view, &ground, list);
+                    println!(
+                        "{name}: frame {f}: {past} pixels look past the world's edge; pixels over the world \
+                         with no node under them: {bare_over} with the cut, {bare_without} without its finest nodes"
+                    );
+                    assert_eq!(bare_over, 0, "{name}: the cut leaves ground uncovered at frame {f}");
+                    assert!(
+                        bare_without > 0,
+                        "control: without the finest nodes the rule finds uncovered ground"
+                    );
+                    if f == 130 {
+                        assert!(past > 0, "{name}: frame 130 shows the world's edge");
+                    }
+                }
             }
         }
     }
+}
+
+/// The CPU twin of the flight's hole count for the picture of `view`: `(pixels looking past the
+/// world's edge, pixels over the world with no node of `list` under their ground point, the same
+/// with the finest level's nodes taken out of `list`)`. A pixel's ground point is where its
+/// centre's ray meets the ground plane; a node is under it when its box holds that point.
+fn twin(
+    world: &World,
+    view: &ViewSpec,
+    ground: &common::Ground,
+    list: &[cav_sim::world::cut::NodeKey],
+) -> (usize, usize, usize) {
+    let size = [480u32, 270];
+    let over = common::over_the_world(view, size, ground);
+    let finest = list.iter().map(|n| n.0).min().unwrap_or(0);
+    let grid = world.grid();
+    /// A node's level, xy corners and z range.
+    type Footprint = (u8, [f64; 2], [f64; 2], [f64; 2]);
+    let boxes: Vec<Footprint> = list
+        .iter()
+        .map(|&(l, k)| {
+            let b = grid.brick_box(l, k);
+            (l, [b.lo.x, b.lo.y], [b.hi.x, b.hi.y], [b.lo.z, b.hi.z])
+        })
+        .collect();
+    let covered = |at: [f64; 2], skip_finest: bool| {
+        boxes.iter().any(|(l, lo, hi, z)| {
+            !(skip_finest && *l == finest)
+                && (0..2).all(|k| (lo[k]..=hi[k]).contains(&at[k]))
+                && (z[0]..=z[1]).contains(&ground.z)
+        })
+    };
+    let (mut past, mut bare, mut bare_without) = (0, 0, 0);
+    for (i, over) in over.iter().enumerate() {
+        if !over {
+            past += 1;
+            continue;
+        }
+        let (x, y) = ((i % 480) as f64 + 0.5, (i / 480) as f64 + 0.5);
+        let at = common::ground_hit(view, size, ground, x, y).expect("over the world");
+        bare += usize::from(!covered(at, false));
+        bare_without += usize::from(!covered(at, true));
+    }
+    (past, bare, bare_without)
 }
