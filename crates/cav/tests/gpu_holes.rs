@@ -308,6 +308,7 @@ fn fly_unbounded(
     fixes: Fixes,
     png: Option<&str>,
 ) -> Flight {
+    let began = std::time::Instant::now();
     let gpu = Gpu::new().expect("a GPU");
     let gpu = &gpu;
     let renderer = Renderer::new(gpu);
@@ -367,6 +368,8 @@ fn fly_unbounded(
     let empty = draw(&first, None, None, true);
     let sky = [empty[0], empty[1], empty[2]];
     assert!(empty.chunks(4).all(|p| p[..3] == sky), "the bare scene is the background alone");
+    let setup = began.elapsed().as_secs_f64();
+    let settle_began = std::time::Instant::now();
     // The first view made whole and drawn whole, as a load does.
     streaming.refresh(&bare, std::slice::from_ref(&first), &contents);
     // The first view's settle is the same every time a world is flown from it (a node's `E` is of its
@@ -391,12 +394,23 @@ fn fly_unbounded(
     {
         settled_memories().lock().unwrap().insert(settled, memory);
     }
+    let settle = settle_began.elapsed().as_secs_f64();
+    let draw_began = std::time::Instant::now();
     draw(&first, streaming.frame(), streaming.cut_list(0), true);
+    println!(
+        "G1 phase: device and empty draw {setup:.1} s; settle {settle:.1} s ({} memory); first draw {:.1} s",
+        if kept.is_some() { "adopted" } else { "made" },
+        draw_began.elapsed().as_secs_f64()
+    );
+    // Where the frames' time goes, every 30 frames: the streaming (refresh, step) against the draw
+    // and its read-back and hole count.
+    let (mut stream_s, mut draw_s) = (0.0f64, 0.0f64);
     let mut flight = Flight::default();
     let mut previous = first.clone();
     let mut worst_rgba = Vec::new();
     for f in 1..=240 {
         let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
+        let frame_began = std::time::Instant::now();
         // As the engine does: a refresh a view command, so a pan then an orbit.
         let mut panned = previous.clone();
         panned.target = view.target;
@@ -411,7 +425,10 @@ fn fly_unbounded(
         if streaming.take_cut_dirty() {
             streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
         }
+        stream_s += frame_began.elapsed().as_secs_f64();
+        let drawn = std::time::Instant::now();
         let rgba = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+        draw_s += drawn.elapsed().as_secs_f64();
         let mask = holes(&rgba, size, sky);
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
@@ -433,6 +450,12 @@ fn fly_unbounded(
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
         }
         flight.frames += 1;
+        if f % 30 == 0 {
+            println!(
+                "G1 phase: frame {f}: streaming {stream_s:.1} s, draw and read-back {draw_s:.1} s so far; since start {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
+        }
         if renderer.world_counts().1.iter().any(|n| n.starts_with("far field cut")) {
             flight.cut_holes += n;
         }
