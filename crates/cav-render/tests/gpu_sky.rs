@@ -419,7 +419,7 @@ fn gpu_sky3_opaque_foreground_and_msaa_silhouettes_preserve_geometry_and_zero_sk
     let mut view_with_sky =
         ViewSpec::framing(&SceneSpec::room(), NamedView::East, Projection::Perspective, DrawStyle::Shaded);
     view_with_sky.target = [4.0, 4.0, 4.0];
-    view_with_sky.distance = 14.0;
+    view_with_sky.distance = 22.0;
     view_with_sky.look = Some(LookSpec::beauty());
 
     let view_no_sky =

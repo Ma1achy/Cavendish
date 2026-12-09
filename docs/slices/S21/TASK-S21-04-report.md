@@ -45,22 +45,13 @@ weakened after measurement.
 - **Quick tier delta:** **`+4`** new CPU unit tests (`1` in `cav_render::look::tests`, `3` in `cav_render::sky::tests`).
 - **GPU tier delta:** **`+3`** new GPU tests in `crates/cav-render/tests/gpu_sky.rs`.
 
-## 5. GPU verification commands for the coordinator (GTX 1660 SUPER)
+## 5. GPU verification on the GTX 1660 SUPER (9 Dec 2026)
 
-Not executed here (GPU execution is reserved for the coordinator):
+Executed on `NVIDIA GeForce GTX 1660 SUPER · Vulkan · DiscreteGpu · driver NVIDIA 581.29` (`cargo test -p cav-render --test gpu_sky --test gpu_daylight --test gpu_look --test gpu_ao --test gpu_voxel_colour --test gpu_memory_ledger --test gpu_render --test gpu_world`):
 
-```powershell
-cargo test -p cav-render --test gpu_sky -- --nocapture
-cargo test -p cav-render --test gpu_daylight -- --nocapture
-cargo test -p cav-render --test gpu_look -- --nocapture
-```
-
-Optional beauty-look comparison renders on the PC:
-
-```powershell
-cav render town-colour --out s21-04-town-data.png --size 1280x720 --exec "style shaded; lighting data; camera -34 40 8 215 12 90"
-cav render town-colour --out s21-04-town-beauty-sky.png --size 1280x720 --exec "style shaded; lighting beauty; camera -34 40 8 215 12 90"
-```
+- **`SKY-1` (`gpu_sky1_data_look_and_non_shaded_styles_are_byte_for_byte_invariant`):** passed (`0` `AtmosphereGpu` LUTs allocated in data look and non-shaded styles; byte-identical PNG output before and after a shaded sky draw).
+- **`SKY-3` (`gpu_sky3_atmosphere_and_analytic_sky_match_cpu_f32_twin_within_two_srgb_codes` and `gpu_sky3_opaque_foreground_and_msaa_silhouettes_preserve_geometry_and_zero_sky_depth`):** passed across all configurations (`1x` and `4x` MSAA, `SkyMode::Atmosphere` and `SkyMode::Analytic`, `Perspective` and `Orthographic`, `Bottom` zenith pole) with **worst sRGB diff = `1 / 255`** (`<= 2 / 255`); opaque foreground pixels byte-identical, uncovered sky `resolved_depth == 0.0`, and 4x-MSAA silhouettes free of clear-colour halos (`Renderer::render_rgba` / `render_depth` also updated to match `self.samples`).
+- **Sibling GPU suites:** `gpu_ao` (2/2), `gpu_daylight` (5/5), `gpu_look` (1/1), `gpu_voxel_colour` (3/3), `gpu_memory_ledger` (2/2), `gpu_render` (16/16), and `gpu_world` (14/14) all passed.
 
 ## 6. Calls worth a second look
 

@@ -1027,7 +1027,7 @@ impl Renderer {
     /// # Errors
     /// When the read-back fails.
     pub fn render_rgba(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<u8>, String> {
-        let target = PaneTarget::new(gpu, size);
+        let target = PaneTarget::with_samples(gpu, size, self.samples);
         self.draw_complete(gpu, &target, frame)?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_rgba8(target.texture())
@@ -1040,7 +1040,7 @@ impl Renderer {
     /// # Errors
     /// When drawing or the GPU read-back fails.
     pub fn render_depth(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<f32>, String> {
-        let target = PaneTarget::new(gpu, size);
+        let target = PaneTarget::with_samples(gpu, size, self.samples);
         self.draw_complete(gpu, &target, frame)?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_r32float(target.resolved_depth())
