@@ -503,3 +503,18 @@ pub fn night_tone(option: NightTone, rgb: [f32; 3], scene_cd_m2: f32) -> [f32; 3
     let y = luminance(rgb);
     std::array::from_fn(|i| rgb[i] + w * (y * NIGHT_TINT[i] - rgb[i]))
 }
+
+/// The final pass's colour step before the curve, the twin of the WGSL `expo_final`: the stored
+/// (pre-exposed) linear colour times `ev_scale` (`2^EV`), then the night tone with the scene
+/// luminance read through the pre-exposure.
+#[must_use]
+pub fn exposed(
+    stored: [f32; 3],
+    ev_scale: f32,
+    pre: PreExposure,
+    photometry: Photometry,
+    option: NightTone,
+) -> [f32; 3] {
+    let scene = scene_luminance_cd_m2(stored, pre, photometry);
+    night_tone(option, stored.map(|v| v * ev_scale), scene)
+}
