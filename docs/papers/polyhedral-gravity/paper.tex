@@ -28,6 +28,7 @@
 \newcommand{\tagMo}{\textsf{\small[modelled]}}
 \newcommand{\tagD}{\textsf{\small[derived]}}
 \input{generated/numbers.tex}
+\input{generated/sweep-numbers.tex}
 % The technique's name, in one place (the owner may choose another).
 \newcommand{\cutcell}{cut-cell moments}
 \newcommand{\Cutcell}{Cut-cell moments}
@@ -297,7 +298,12 @@ pass; look at how much larger the flight read's errors are --- the leading read 
 mirror plane. (d) The torus's lines from world-fixed voxels: flight against leading, with
 $\operatorname{sinc}^2(\pi fT)$; above $1/T$ the instrument reads them at $\lesssim0.05$ of their
 instantaneous size (sinc$^2$'s first sidelobe), and at $\lesssim10^{-2}$ only above about 4~Hz; near
-the torus the response departs from sinc$^2$ by factors of 0.3--3. \tagM, \texttt{paper-flight-phase/fig\_paper.py}. \provisional}
+the torus the response departs from sinc$^2$ by factors of 0.3--3. \tagM, Cavendish
+(\texttt{cav run}; \texttt{scripts/flight\_run.py}) for (a), (b), (c) and the solid curves: the
+flight read is a moving source, the frozen read a static one at the $\pi$ pulse's position, and the
+bodies are read exactly. The dotted leading read of (b) and (c), and the whole of (d), are the
+research scripts' (\texttt{paper-flight-phase/}): Cavendish has no leading read, and its voxels move
+with the body, so it cannot hold a lattice fixed in the world while the body passes through it.}
 \label{fig:flight}
 \end{figure}
 
@@ -807,38 +813,47 @@ Rendered by the study's \texttt{figures.py}.}
 \end{figure}
 
 \paragraph{Voxel error against pitch.} Figure~\ref{fig:sweep} and Table~\ref{tab:sweep} take each
-shape from 4 to 128 cells across. The clipped pieces (e) are at rounding at every pitch on every
-shape ($\le3.5\times10^{-11}$~rad, the Armadillo at 128 across on one placement;
-$\le2.2\times10^{-12}$ elsewhere). \Cutcell{} (d) fall at order 3.6--3.9 on nine shapes and 4.5 on the CAD part, and reach
-\SweepD~rad at 128 cells across on the eight meshes; there fill + centroid (c) is near order 3, at
-\SweepC~rad; the sampled fill (b) has orders 1--2 and is at \SweepB~rad. The ranking
-(d)~$<$~(c)~$<$~(b)~$<$~(a) holds on every placement of the nine shapes other than the sphere, and the
-ratio (c)/(d) on them is 14--4040 at every pitch and 95--4040 at 128 across (RMS over placements;
-38--2510 in the leading read) \tagM. The orders of (c) and (d) differ from the leading read's by at
-most 0.43; their spread over placements, the error bar of an order, is $\pm0.1$--$0.3$ for (d) and
-about $\pm0.3$ for (c), except the Buddha's (d), 2.2--3.9 by placement, one placement having a dip at
-16 across. Thin features change smoothness: a fold a cell or two across flips in or out of (a) and
-(b) as the lattice moves, so they vary 10--100 times between placements, while (c) and (d) carry the
-piece's mass and do not. The CAD part is the case \S\S\ref{sec:orders}--\ref{sec:moments} predict to be worst for
-sampling and best for moments: its large flat faces lie at fixed heights in the lattice, the sampled
-fill's bias does not average out (order 1.0, still $2.8\times10^{-3}$~rad at 128 across), and (d) is
-the best of all ten shapes, $1.7\times10^{-11}$~rad at order 4.5.
+shape from 4 to 128 cells across. Where the engine accepts the clipped pieces (the sphere, torus, teapot,
+Suzanne and Spot to 128 across, the CAD part to 64, the bunny, dragon, Armadillo and Buddha to 16) with
+every cut cell as its exact piece (e), they are at rounding at every pitch ($\le\SweepEMax$~rad over every
+pitch, tower and placement). \Cutcell{} (d) fall at order \SweepDOrderLo--\SweepDOrderHi{} on nine shapes and
+\SweepDOrderCad{} on the CAD part, and reach \SweepD~rad at 128 cells across on the eight meshes; there
+fill + centroid (c) is at order \SweepCOrder{} (the meshes), at \SweepC~rad; the sampled fill (b) has orders
+\SweepBOrder{} and is at \SweepB~rad. The ranking (d)~$<$~(c)~$<$~(b)~$<$~(a) holds on the RMS at every pitch
+from 8 across on the nine shapes other than the sphere, and on every placement but \SweepRankBad{} of
+\SweepRankCases{} (the torus at 128 across, the bunny and Spot at 8); the ratio (c)/(d) on them is
+\SweepRatioLo--\SweepRatioHi{} at every pitch from 8 across and \SweepRatioLoAt128--\SweepRatioHi{} at 128
+across (RMS over placements; 38--2510 in the research's leading read) \tagM. The orders of (c) and (d)
+differ from the research's leading read's by at most \SweepLeadGap; their spread over placements, the
+error bar of an order, is $\pm\SweepDSpread$ for (d) (the Buddha's, 3.1--3.8 by placement, is the widest)
+and up to $\pm\SweepCSpreadMax$ for (c) (the bunny 2.0--3.0, the CAD part 2.9--4.0). Thin features
+change smoothness: a fold a cell or two across flips in or out of (a) and (b) as the lattice moves, so
+they vary \SweepPlacementLo--\SweepPlacementHi{} times between placements at 128 across, while (c) and (d)
+carry the piece's mass and do not. The CAD part is the case \S\S\ref{sec:orders}--\ref{sec:moments} predict
+to be worst for sampling and best for moments: its large flat faces lie at fixed heights in the lattice,
+the sampled fill's bias does not average out (order \SweepBracketB, still $\SweepBracketBErr$~rad at 128
+across), and (d) is the best of all ten shapes, $1.7\times10^{-11}$~rad at order \SweepDOrderCad.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/sweep.pdf}
 \caption{Phase error 1.5~m from the surface against cells across the body, RMS over four lattice
 placements, for every technique and shape; solid the flight-integral read, dotted the leading read
 of the same evaluation. Look at (d) falling fastest on every panel; on the sphere it meets (c) at 128
-across. \tagM, \texttt{paper-real-read/analyse\_real.py sweep}. \provisional}
+across. \tagM, Cavendish (\texttt{oracle/tests/shapes.rs}, \texttt{scripts/shapes\_tables.py}); the dotted
+leading read is the research note's (\texttt{paper-real-read}), which Cavendish does not have.}
 \label{fig:sweep}
 \end{figure}
 
 \begin{table}[tbp]\centering\scriptsize
 \caption{Phase error (rad) at 1.5~m from the surface with 128 cells across, RMS over four lattice
-placements, and in brackets the order of the RMS in the pitch over 8 to 128 across; (e) is the largest
-over all pitches and placements. Static flight-integral read; the signal is the body's own phase.
+placements, and in brackets the order of the RMS in the pitch over 8 to 128 across (none where the
+error is at the closed form's floor). (e) has every cut cell as its exact clipped piece; (e$'$) is the
+engine's \texttt{Pieces}, exact only within three cells of an arm and \texttt{Second} plus the piece's
+octupole beyond (its order-5 fall is that far read). Static flight-integral read; the signal is the body's own phase.
 Upper block: the analytic shapes (their meshes 5120 and 4096 triangles); lower: the meshes (dragon,
-Armadillo, Buddha decimated). \tagM, \texttt{paper-real-read/tables-sweep.md}. \provisional}
+Armadillo, Buddha decimated). (e) and (e$'$) are not run (---) where the engine refuses the pieces
+(the cap on their triangles, or a piece that is not a closed solid). \tagM, Cavendish
+(\texttt{oracle/tests/shapes.rs}, \texttt{data/cavendish/tables-sweep.md}).}
 \label{tab:sweep}
 \setlength{\tabcolsep}{3pt}
 \resizebox{\linewidth}{!}{\input{generated/rr-sweep.tex}}
@@ -877,9 +892,11 @@ move by at most two grid steps (a factor 2.4) from the leading read's, mostly ne
 \begin{table}[tbp]\centering\scriptsize
 \caption{Distance from the surface (m) beyond which each technique's phase error stays below
 $10^{-6}$ / $10^{-10}$~rad (--- never, within 1000 body sizes): grid points of an 18-point log grid
-from 0.5~m (ratio 1.56), so ``0.5'' means at the nearest point run. (e) is below both everywhere;
+from 0.5~m (ratio 1.56), so ``0.5'' means at the nearest point run. (e) is not run in this read;
 (a) never reaches $10^{-10}$~rad. Bodies 1~m across except the sphere (2~m) and torus (2.8~m). Static
-flight-integral read. \tagM, \texttt{paper-real-read/tables-regimes.md}. \provisional}
+flight-integral read, one lattice. Beyond about 100~m the closed form's own rounding, 4--10$\times10^{-12}$~rad,
+is the floor of (c), (d), (f) and (g) alike, so the $10^{-10}$ distances are limited by it. \tagM, Cavendish
+(\texttt{oracle/tests/shapes.rs}).
 \label{tab:regimes}
 \setlength{\tabcolsep}{3pt}
 \resizebox{\linewidth}{!}{\input{generated/rr-regimes.tex}}
@@ -935,8 +952,10 @@ level with the body, is near its zero and very sensitive to pose.)
 phase walking past at 1.4~m\,s$^{-1}$, centre of mass 2~m from the axis and level with the lower
 launch, flight read integrated over each shot, in three poses and as a point mass; the largest
 difference between poses at any one time; and the point mass's relative departure from the mesh's
-static field with the centre of mass 1.5, 5 and 20~m from the axis. \tagM,
-\texttt{paper-real-read/tables-regimes.md}, \texttt{data/walkpast.json}. \provisional}
+static field with the centre of mass 1.5, 5 and 20~m from the axis. The last column is Cavendish's
+(\texttt{oracle/tests/shapes.rs}, \tagM); the walking-past columns are still the research note's
+(\texttt{paper-real-read/tables-regimes.md}, \texttt{data/walkpast.json}) and need the moving-body
+passes of TASK-S5-29's flight figure run on the six meshes. \provisional}
 \label{tab:walk}
 \setlength{\tabcolsep}{4pt}
 \input{generated/rr-walk.tex}
@@ -960,7 +979,8 @@ body must be meshed to the accuracy wanted before its voxels can deliver it. The
 distances). Pass: every original vertex within 1/256~m. The signal change is the decimated mesh's
 static phase against the full scan's, both summed whole, centre of mass 1.5~m from the axis, flight
 read. \tagM, \texttt{shapes/mesh-check.json}, \texttt{paper-real-read/data/exact-distance.json}.
-\provisional}
+Cavendish reads the Armadillo (3.3$\times10^{-3}$~rad); its \texttt{Faceted} takes at most 500\,000
+triangles, so the full dragon and Buddha are not read by it. \provisional}
 \label{tab:decimation}
 \input{generated/rr-decimation.tex}
 \end{table}
@@ -1181,10 +1201,14 @@ box carries a series as good as the cube's (\S\ref{sec:cheaper}).
 
 \begin{table}[tbp]\centering\scriptsize
 \caption{Cheapest modelled cost per evaluation point ($\mu$s) to bring the 1.5~m error (RMS over
-placements) below $10^{-4}$ / $10^{-6}$ / $10^{-8}$~rad within 128 cells across (--- not reached);
-(e) at 4 across, the coarsest, which already meets all three. The model sums every interior cell as a
-cube series (8.5~ns), with no octree merging; merging lowers the voxel columns by 1.0--3.2 times
-\citep{paperboxes}. \tagMo, \texttt{paper-real-read/tables-sweep.md}. \provisional}
+placements) below $10^{-4}$ / $10^{-6}$ / $10^{-8}$~rad within 128 cells across (--- not reached); (e)
+the first value only (---: not run, see Table~\ref{tab:sweep}). The model is a direct sum over the
+leaves of Cavendish's trees at each pitch (mean over four placements): every leaf of (a), (b), (c) a
+cube series (8.5~ns), (d) a point with its quadrupole (17~ns) in each cut cell, (e) a polyhedron face
+(55~ns) for every triangle of every piece, an upper bound on the pieces' cost (the clipped faces are
+not merged). The profiler cannot time a body's read, so nothing here is a timing. The per-kernel
+costs are the research note's. \tagMo, Cavendish's trees (\texttt{oracle/tests/shapes.rs},
+\texttt{scripts/shapes\_tables.py}).}
 \label{tab:cost}
 \input{generated/rr-cost.tex}
 \end{table}

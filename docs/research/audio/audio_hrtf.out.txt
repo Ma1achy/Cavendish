@@ -1,0 +1,25 @@
+loaded 710 directions (after mirroring), HRIR length 128, fs 44100
+sign check at az 90: ILD(4 kHz) +9.9 dB (right louder > 0), ITD +703 us (left later > 0)
+E1  Woodworth fit: a = 10.24 cm, max ITD data 703 us at az 90, RMS residual 27.5 us (criterion 40 us, a in 8-10 cm)
+    az  ITD data  model   |   0:    0   30:  293   60:  611   90:  703  120:  602  150:  259  180:    0
+E2  ILD (dB, near-ear louder) at elevation 0:
+      500 Hz: 0: +0.0 30: +3.7 60: +5.2 90: +5.4 120: +5.8
+     1000 Hz: 0: +0.0 30: +6.6 60: +7.7 90: +5.9 120: +9.6
+     2000 Hz: 0: +0.0 30: +7.2 60:+13.8 90: +7.8 120:+13.2
+     4000 Hz: 0: +0.0 30: +9.8 60:+12.6 90: +9.9 120: +9.4
+     8000 Hz: 0: +0.0 30:+13.0 60:+21.8 90:+19.4 120:+18.3
+    4 kHz monotone growth to 90: False (allowing 0.5 dB ripple)
+E3  az 30: ITD data  293.4 us, from output  292.0 us (diff -1.4); ILD(4k) data +9.77 dB, output +9.78 dB; control swapped ears ITD -292 us; control pan law: ITD +0 us (error -293 us)
+E3  az 60: ITD data  610.8 us, from output  610.8 us (diff +0.0); ILD(4k) data +12.60 dB, output +12.70 dB; control swapped ears ITD -611 us; control pan law: ITD +0 us (error -611 us)
+E3  az 90: ITD data  702.9 us, from output  702.9 us (diff +0.0); ILD(4k) data +9.86 dB, output +9.94 dB; control swapped ears ITD -703 us; control pan law: ITD +0 us (error -703 us)
+E4  ITD error of a sample-wise blend of the HRIRs at +-Delta/2 around az 60 (true = measured at 60):
+    directions  55 and  65 (Delta  10 deg): blend ITD  609.4 us, measured at 60  610.8 us, error   -1.4 us; mean of the two ITDs  605.9; 4 kHz level of the blend minus the measured one -0.37 dB
+    directions  45 and  75 (Delta  30 deg): blend ITD  605.2 us, measured at 60  610.8 us, error   -5.7 us; mean of the two ITDs  573.3; 4 kHz level of the blend minus the measured one -3.02 dB
+    directions  30 and  90 (Delta  60 deg): blend ITD  588.2 us, measured at 60  610.8 us, error  -22.7 us; mean of the two ITDs  498.2; 4 kHz level of the blend minus the measured one -6.49 dB
+    directions   0 and 120 (Delta 120 deg): blend ITD  147.4 us, measured at 60  610.8 us, error -463.4 us; mean of the two ITDs  301.2; 4 kHz level of the blend minus the measured one -9.41 dB
+E5  spherical-harmonic (ambisonic) HRIR reconstruction at held-out azimuths (el 0, 10-degree multiples), ridge 1e-3:
+    order 1:   4 channels  ITD error RMS   170.9 us  max   294.8  ILD(4k) error RMS  3.95 dB  relative HRIR error 0.953
+    order 2:   9 channels  ITD error RMS    47.0 us  max    79.4  ILD(4k) error RMS  3.63 dB  relative HRIR error 0.908
+    order 3:  16 channels  ITD error RMS     9.2 us  max    24.1  ILD(4k) error RMS  4.44 dB  relative HRIR error 0.860
+    order 5:  36 channels  ITD error RMS    13.3 us  max    26.9  ILD(4k) error RMS  2.85 dB  relative HRIR error 0.754
+    order 7:  64 channels  ITD error RMS     7.8 us  max    18.4  ILD(4k) error RMS  2.06 dB  relative HRIR error 0.683
