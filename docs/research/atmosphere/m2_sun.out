@@ -1,0 +1,4 @@
+USNO approximate solar coordinates max|dalt|=0.0098 deg  rms=0.0042  max|daz*cos(alt)|=0.0087 deg
+Jensen 2001 appendix               max|dalt|=0.0135 deg  rms=0.0052  max|daz*cos(alt)|=0.0134 deg
+control: USNO without 1.915 sin g  max|dalt|=1.6729 deg  rms=0.7410  max|daz*cos(alt)|=1.9092 deg
+criterion M2 (both within 0.05 deg): True | control exceeds 0.5 deg: True

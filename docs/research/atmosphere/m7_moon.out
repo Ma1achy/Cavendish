@@ -1,0 +1,4 @@
+topocentric (Moon above -2 deg, 4399 hours): max|dalt| = 0.097 deg, rms 0.023; max|daz cos alt| = 0.095 deg
+control, parallax left out: max|dalt| = 1.110 deg (> 0.5 expected)
+illuminated fraction: max |series - astropy| = 0.0037  (full moon k=1, new k=0)
+criterion M7 met: True
