@@ -80,11 +80,12 @@ fn view(named: NamedView, look: Option<LookSpec>) -> ViewSpec {
     let mut v = ViewSpec::framing(&SceneSpec::room(), named, Projection::Orthographic, DrawStyle::Flat);
     let corner = [8.0 * KEY[0] as f64, 8.0 * KEY[1] as f64, 8.0 * KEY[2] as f64];
     v.target = [corner[0] + 4.0, corner[1] + 4.0, TARGET_Z];
-    // An orthographic picture's scale follows the distance: set it so that the chunk (8 m, and
-    // its diagonal 11.4 m) fills the picture with a margin of a few cells, its cells ~ 18 pixels.
+    // An orthographic picture's scale follows the distance: set it so that the chunk (0..8 m in z,
+    // with `TARGET_Z = 5.0` offset by 1 m above the chunk's middle, so `[-0.5, 10.5]` m vertically)
+    // fills the picture with a margin of two cells, its cells ~ 14.5 pixels.
     v.distance = 14.0;
     let camera = Camera::new(&v, 1.0);
-    v.distance *= 4.4 / camera.half_height;
+    v.distance *= 5.5 / camera.half_height;
     v.look = look;
     v
 }
@@ -174,19 +175,33 @@ fn gpu_the_shader_is_the_twin_cell_by_cell() {
     let image = picture(&list, 1, &v, &gpu, &renderer);
     let (mut wrong, mut other_brick_wrong) = (0, 0);
     let mut seen = std::collections::BTreeSet::new();
+    let mut twin_seen = std::collections::BTreeSet::new();
     for y in 0..32 {
         for x in 0..32 {
             let cell = [x, y, 31];
             let at = camera.pixel(face_point(NamedView::Top, cell), SIZE).unwrap();
             let got = pixel(&image, at);
+            let want = expected(&list, 5, cell, brick());
             seen.insert(got);
-            wrong += usize::from(!close(got, expected(&list, 5, cell, brick())));
+            twin_seen.insert(want.map(srgb8));
+            wrong += usize::from(!close(got, want));
             other_brick_wrong += usize::from(!close(got, expected(&list, 5, cell, brick() ^ 0x5555_aaaa)));
         }
     }
-    eprintln!("{wrong} of 1024 cells off the twin; {} distinct colours", seen.len());
+    eprintln!(
+        "{wrong} of 1024 cells off the twin; {} distinct colours (twin: {})",
+        seen.len(),
+        twin_seen.len()
+    );
     assert_eq!(wrong, 0, "every cell must be the twin's colour");
-    assert!(seen.len() >= 100, "jitter 0.4 must give many colours, not {}", seen.len());
+    // Along a 1D lightness ray `colour * [0.8, 1.2]` of `#4a7a3a` ([74, 122, 58]), 8-bit sRGB
+    // spans (ΔR, ΔG, ΔB) ≈ (14, 22, 11), visiting at most ΔR + ΔG + ΔB + 1 ≈ 48 lattice points.
+    assert!(
+        seen.len() >= 32 && seen.len() + 4 >= twin_seen.len(),
+        "jitter 0.4 must visit the twin's sRGB lattice points: got {}, twin {}",
+        seen.len(),
+        twin_seen.len()
+    );
     // Controls: a world with no rule is one colour in every cell, and the twin with another
     // brick's hash is not this picture.
     let plain = picture(&materials(None), 1, &v, &gpu, &renderer);

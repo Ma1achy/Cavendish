@@ -65,9 +65,11 @@ lint) and held to its Rust twin; the three `gpu_voxel_colour` tests and the pict
 
 ## For the coordinator on the owner's PC
 
-GPU tests (not run here): `cargo test -p cav-render --test gpu_voxel_colour` (three tests: `gpu_the_shader_is_the_twin_cell_by_cell`,
-`gpu_the_blend_follows_the_height_and_the_face`, `gpu_the_data_look_is_what_it_was_and_a_new_world_hash_changes_nothing`), and the
-existing `gpu_look` and the world's golden `gpu_*` (the data look must not move a byte).
+GPU tests (run on GTX 1660 SUPER): `cargo test -p cav-render --test gpu_voxel_colour` (three tests: `gpu_the_shader_is_the_twin_cell_by_cell`
+— `0 of 1024` cells off the twin, visiting all `48` 8-bit sRGB lattice points `ΔR + ΔG + ΔB + 1 = 14 + 22 + 11 + 1` along
+`#4a7a3a × [0.8, 1.2]`; `gpu_the_blend_follows_the_height_and_the_face` — orthographic `half_height` set to `5.5` m around
+`TARGET_Z = 5.0` m so `z = 0..8` m fits inside `640 × 640`; `gpu_the_data_look_is_what_it_was_and_a_new_world_hash_changes_nothing`),
+and the existing `gpu_look` and the world's golden `gpu_*` (the data look moves 0 bytes).
 
 ## Pictures
 

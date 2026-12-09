@@ -2359,14 +2359,12 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-    format!(
         "{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("daylight.wgsl"),
         crate::light_volume::fetch_source(),
         include_str!("voxel_colour.wgsl")
-    )
     )
 }
 
