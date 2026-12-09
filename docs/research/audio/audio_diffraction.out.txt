@@ -1,0 +1,54 @@
+D1  F(0) = (0.5+0j) (expect 0.5+0j); A(0) = 6.021 dB
+    v = -1.0: contour 1.1090761+0.1708173j  direct 1.1090768+0.1708166j  |diff| 9.3e-07
+    v = +0.5: contour 0.2214618-0.2138059j  direct 0.2214622-0.2138064j  |diff| 7.1e-07
+    v = +2.0: contour 0.0841657-0.0724186j  direct 0.0841660-0.0724194j  |diff| 8.2e-07
+D3  Maekawa 10 lg(3 + 20 N) against the exact knife edge A(v), v = sqrt(2 N) (shadow side, v > 0):
+    N    0.01: exact   7.25 dB  Maekawa   5.05 dB  diff -2.19
+    N    0.10: exact   9.81 dB  Maekawa   6.99 dB  diff -2.82
+    N    0.30: exact  12.32 dB  Maekawa   9.54 dB  diff -2.77
+    N    1.00: exact  16.32 dB  Maekawa  13.62 dB  diff -2.71
+    N    3.00: exact  20.79 dB  Maekawa  17.99 dB  diff -2.80
+    N   10.00: exact  25.97 dB  Maekawa  23.07 dB  diff -2.89
+    N   30.00: exact  30.74 dB  Maekawa  27.80 dB  diff -2.93
+    N  100.00: exact  35.96 dB  Maekawa  33.02 dB  diff -2.95
+D3 max |Maekawa - exact| = 2.95 dB over this range
+D2  open-screen normalisation (slot 400 m wide): -0.01 dB re free field (expect ~0: the calibration)
+D2 criterion (written first): Kirchhoff = knife edge within 0.2 dB.  The knife-edge function is paraxial, so it is tested twice: at the 3 m / 4 m geometry (wide angles) and at 30 m / 40 m (paraxial).
+D2  half-plane (open for y > 0), receiver at y_r (negative y_r = in the geometric shadow), 500 Hz:
+    y_r  +3.0: Kirchhoff   +0.61 dB   knife edge (v -1.50)   +0.68 dB   diff -0.06
+    y_r  +1.0: Kirchhoff   -1.49 dB   knife edge (v -0.55)   -1.48 dB   diff -0.01
+    y_r  +0.0: Kirchhoff   -6.03 dB   knife edge (v -0.00)   -6.02 dB   diff -0.01
+    y_r  -0.5: Kirchhoff   -8.48 dB   knife edge (v +0.28)   -8.41 dB   diff -0.07
+    y_r  -1.0: Kirchhoff  -10.80 dB   knife edge (v +0.55)  -10.63 dB   diff -0.17
+    y_r  -2.0: Kirchhoff  -14.71 dB   knife edge (v +1.06)  -14.24 dB   diff -0.48
+    y_r  -3.0: Kirchhoff  -17.62 dB   knife edge (v +1.50)  -16.76 dB   diff -0.87
+D2p half-plane at d1 = 30 m, d2 = 40 m (paraxial), 500 Hz:
+    y_r   +6.0: Kirchhoff   +1.15 dB   knife edge (v -1.05)   +1.16 dB   diff -0.01
+    y_r   +2.0: Kirchhoff   -3.01 dB   knife edge (v -0.35)   -3.01 dB   diff +0.00
+    y_r   +0.0: Kirchhoff   -6.02 dB   knife edge (v -0.00)   -6.02 dB   diff -0.00
+    y_r   -2.0: Kirchhoff   -9.05 dB   knife edge (v +0.35)   -9.04 dB   diff -0.01
+    y_r   -6.0: Kirchhoff  -14.26 dB   knife edge (v +1.05)  -14.22 dB   diff -0.05
+    y_r  -12.0: Kirchhoff  -19.58 dB   knife edge (v +2.08)  -19.40 dB   diff -0.17
+D4  slot of width w centred at y = 0, receivers behind the wall at y_r (500 Hz, lambda = 0.69 m, source on the axis):
+    w = 0.5 m (0.7 lambda)
+      y_r  0.0: ref   -6.76 dB   lit     nearest-edge model   +0.00 dB (N  0.05)  diff  +6.76
+      y_r  1.0: ref   -7.46 dB   shadow  nearest-edge model   -8.00 dB (N  0.03)  diff  -0.54
+      y_r  2.0: ref   -9.22 dB   shadow  nearest-edge model  -12.13 dB (N  0.28)  diff  -2.92
+      y_r  4.0: ref  -13.49 dB   shadow  nearest-edge model  -17.21 dB (N  1.26)  diff  -3.72
+      y_r  6.0: ref  -16.80 dB   shadow  nearest-edge model  -19.70 dB (N  2.32)  diff  -2.91
+      y_r  9.0: ref  -19.73 dB   shadow  nearest-edge model  -21.55 dB (N  3.58)  diff  -1.82
+    w = 2.0 m (2.9 lambda)
+      y_r  0.0: ref   +2.31 dB   lit     nearest-edge model   +0.00 dB (N  0.83)  diff  -2.31
+      y_r  1.0: ref   -1.30 dB   lit     nearest-edge model   +0.00 dB (N  0.27)  diff  +1.30
+      y_r  2.0: ref   -3.51 dB   lit     nearest-edge model   +0.00 dB (N  0.02)  diff  +3.51
+      y_r  4.0: ref  -14.28 dB   shadow  nearest-edge model  -12.24 dB (N  0.29)  diff  +2.05
+      y_r  6.0: ref  -14.78 dB   shadow  nearest-edge model  -16.35 dB (N  1.01)  diff  -1.57
+      y_r  9.0: ref  -18.50 dB   shadow  nearest-edge model  -19.20 dB (N  2.05)  diff  -0.70
+    w = 5.0 m (7.3 lambda)
+      y_r  0.0: ref   +0.82 dB   lit     nearest-edge model   +0.00 dB (N  4.73)  diff  -0.82
+      y_r  1.0: ref   +0.08 dB   lit     nearest-edge model   +0.00 dB (N  3.22)  diff  -0.08
+      y_r  2.0: ref   -1.12 dB   lit     nearest-edge model   +0.00 dB (N  1.91)  diff  +1.12
+      y_r  4.0: ref   +0.15 dB   lit     nearest-edge model   +0.00 dB (N  0.33)  diff  -0.15
+      y_r  6.0: ref   -6.94 dB   shadow  nearest-edge model   -6.56 dB (N  0.00)  diff  +0.38
+      y_r  9.0: ref  -12.90 dB   shadow  nearest-edge model  -13.12 dB (N  0.39)  diff  -0.22
+D5 cost: the nearest-edge model needs the shortest path round the slot's edge: one extra path query per source-listener pair per edge visited.

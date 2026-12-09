@@ -1,0 +1,21 @@
+# Verdicts against criteria.md (written by analyse_elements.py)
+
+- **R1** (axis rod, 76 points): worst error / allowed: U 0.25, g 0.28, T 0.40 → **PASS**
+- **R2** (generic rod, 78 points): worst error / allowed: U 0.21, g 0.29, T 0.44 → **PASS**
+- **R3** (control, textbook ln): at d = 1e-8 L broadside 2.8e-03 (need ≥ 1e-4), at 1e6 L 3.8e-11 (need ≥ 1e-10) → **FAIL**
+- **R4** axis on_rod_centre: reference inf, engine 4.872321846511514e+19
+- **R4** axis on_rod_quarter: reference inf, engine 4.872321846511514e+19
+- **R4** axis at_end: reference inf, engine nan
+- **R4** generic on_rod_centre: reference 73.68409357311484, engine 73.68409357311484
+- **R4** generic on_rod_quarter: reference 75.3423216497184, engine 75.3423216497184
+- **R4** generic at_end: reference inf, engine nan
+- **S1** (within one diameter, and on the sheet; U and g within 200 ε = 2.2e-14): FAIL 4
+  - miss: pentagon above_edge d=1e-05 g_err 5.75e-14
+  - miss: pentagon in_plane_outside_edge d=1e-05 g_err 1.03e-13
+  - miss: pentagon on_near_edge_1e-9 d=0 g_err 7.67e-10
+  - miss: pentagon on_edge_midpoint d=0 g_err 1.01e+00
+  - g within 1e-5 diameters of an edge or corner (excluded above; g is logarithmic there): worst 1.1e-07 (pentagon in_plane_outside_edge d=1e-12)
+- **S2** (square, generic direction): bound 100 ε (R/s)² holds at all R/s ≥ 1; fitted slope 1e2…1e5: U 1.27, g 1.02, control U 2.05; error at 1e6: U 6.9e-11, g 3.1e-10, control 7.8e-06
+  - **S3** control (square): at 1e3 control/engine = 494.6 (need ≥ 10), control at 1e5 = 3.0e-08 (need > 1e-6)
+- **S2** (pentagon, generic direction): bound 100 ε (R/s)² holds at all R/s ≥ 1; fitted slope 1e2…1e5: U 0.76, g 1.01, control U 1.65; error at 1e6: U 8.9e-11, g 2.7e-10, control 2.5e-05
+  - **S3** control (pentagon): at 1e3 control/engine = 105.0 (need ≥ 10), control at 1e5 = 2.5e-08 (need > 1e-6)

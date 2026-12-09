@@ -1,0 +1,24 @@
+B1  room (10.0, 8.0, 6.0) m, pitch 0.25 m, N = 20000, diffuse walls (s = 1)
+    alpha     V m3    S m2   T60 traced(i)  receiver(ii)   Sabine   Eyring   (i)/Eyring  (i)/Sabine
+     0.05    480.0   376.0        4.049         4.059     4.111    4.007      1.011      0.985
+     0.10    480.0   376.0        1.993         1.992     2.055    1.951      1.022      0.970
+     0.20    480.0   376.0        0.962         0.961     1.028    0.921      1.044      0.936
+     0.30    480.0   376.0        0.615         0.611     0.685    0.576      1.068      0.898
+     0.50    480.0   376.0        0.332         0.332     0.411    0.297      1.119      0.807
+B1b chord sample: 300000 chords, mean 5.115 m (4V/S = 5.106 m), std/mean 0.593
+    alpha 0.05: renewal-equation T60 4.050  traced(i) 4.049  ratio 1.000
+    alpha 0.10: renewal-equation T60 1.990  traced(i) 1.993  ratio 1.002
+    alpha 0.20: renewal-equation T60 0.958  traced(i) 0.962  ratio 1.004
+    alpha 0.30: renewal-equation T60 0.612  traced(i) 0.615  ratio 1.006
+    alpha 0.50: renewal-equation T60 0.330  traced(i) 0.332  ratio 1.006
+B1 control 1b: at alpha 0.7 Sabine 0.294 vs traced 0.202: +45.0%; Eyring 0.171: -15.7%
+B1 control 1: at alpha 0.5 Sabine is +23.9% from the traced value (must exceed 25 %)
+B1 control 2: amplitude-style loss at alpha 0.2 gives T60 0.499 against Eyring 0.921: -45.9% (must exceed 25 % in magnitude)
+B2  m = 0.00532 1/m (energy) at 4 kHz: traced T60 1.578; Eyring with 4mV 1.551; without 1.951; ratio traced/with 1.017
+B3  specular-only (s = 0), alpha 0.2: T60 1.020 vs Eyring 0.921: +10.7%; receiver 1.038
+B3b s = 0.1, alpha 0.2: T60 0.969 vs Eyring 0.921: +5.2%
+B4  pitch 0.500: V 480.0 S 376.0 T60 0.961 Eyring 0.921 ratio 1.044
+B4  pitch 0.250: V 480.0 S 376.0 T60 0.961 Eyring 0.921 ratio 1.044
+B4  pitch 0.125: V 480.0 S 376.0 T60 0.961 Eyring 0.921 ratio 1.044
+B4  with a 2 x 2 x 2 m block: V 472.0 S 392.0 T60 0.911 Eyring 0.869 ratio 1.048
+elapsed 108 s
