@@ -52,10 +52,20 @@ fn flight(spec: &cav_sim::SceneSpec, speed: f64, frames: usize) {
     let first = cam(&template, 30.0, 30.0, 24.0, 0.0);
     let t = Instant::now();
     s.refresh(&bare, std::slice::from_ref(&first), &contents);
+    let mut steps = 0usize;
     while s.pending() > 0 {
         s.step(usize::MAX, f64::INFINITY);
         if s.take_cut_dirty() {
             s.refresh(&bare, std::slice::from_ref(&first), &contents);
+        }
+        steps += 1;
+        if steps % 5 == 0 {
+            println!(
+                "settling: {steps} steps, {} pending, {:.0} s, {}",
+                s.pending(),
+                t.elapsed().as_secs_f64(),
+                rss()
+            );
         }
     }
     println!("load {:.2}s, cut {} nodes", t.elapsed().as_secs_f64(), s.cut_list(0).map_or(0, <[_]>::len));
