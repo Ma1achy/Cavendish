@@ -149,6 +149,7 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
             break;
         }
     }
+    volume.set_fetch(&gpu, &volume.fetch_for([0.0; 3]));
     gpu.wait_idle().unwrap();
 
     // 1. The data look ignores the emitters.
