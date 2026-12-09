@@ -263,3 +263,15 @@ volume at the lamp's level, 8 pixels a cell, gamma 2.2, scaled to the slab's bri
 `walls_level0_shadowed.png`, `walls_level0_unshadowed.png`, `walls_level2_shadowed.png`,
 `walls_level2_unshadowed.png` (near, level 0, and far, level 2, of the 60-lamp room world). The pictures to look at: a
 pillar's wedge of shadow, the wall's dark half-space, the rooms lit and unlit.
+
+16. **Ninth GPU run (`757b99be`): the repeats equal the first, so the 12.8 ms is the work, and it is a fixed cost.** Time
+    hardly followed cells (47 cells 5.6 ms, 92 cells 7.2 ms, 689 cells 4.0 ms). The cause: a frame was up to 64 small boxes
+    (`Clipmap::plan` splits a layer into rows or runs), each its own dispatch of 4x4x4 groups. One thread walks a cell's
+    rays in a dependent chain (the 0.78 ms floor), and dispatches that write the same storage texture and the same
+    atomics wait for one another, so a frame cost about its number of dispatches times that latency, not its cells.
+    The fix: `LightVolume::fill` packs every box of a level into one uniform (a slot a level, 2 304 bytes: head, scene,
+    roots, 64 boxes of 32 bytes) and records **one dispatch a level, three at most**; the shader finds a workgroup's box
+    by a bounded scan, workgroups are 64 cells in a line, and a cell is decoded from its index in the box. Planning, the
+    cell values, the dither frame counter and the counters are as before. The 8 ms cap, the repeat-plus-tail assertion and
+    every other assertion are unchanged. Not yet run on a GPU: it needs `a frame over half the cap:`, the `level k:` lines
+    and `the fill pass alone:` from the build PC.

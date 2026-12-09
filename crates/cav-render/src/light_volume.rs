@@ -50,10 +50,10 @@ pub const LEVELS: usize = 3;
 pub const SIDE: i64 = 64;
 /// Faces stacked in a level's texture.
 pub const FACES: u32 = 6;
-/// Fills one frame's compute pass may carry (one 256-byte uniform slot each).
+/// Boxes of one level a frame's fill may carry (all of a level's go in one dispatch and one uniform slot).
 pub const FILL_SLOTS: usize = 64;
-/// Bytes of one fill's uniform slot (the least alignment of a dynamic uniform offset).
-const SLOT: u64 = 256;
+/// Bytes of one level's fill uniform slot (a multiple of the 256-byte alignment of a dynamic uniform offset).
+const SLOT: u64 = 2304;
 
 /// The most cells of a frame without shadows (no rays: a cell is a walk of the emitter tree, bounded
 /// by the nodes a point's cut may use).
@@ -469,18 +469,35 @@ impl From<&Fetch> for FetchUniform {
     }
 }
 
-/// One fill's uniform (`light_volume.wgsl`'s `Fill`, 128 bytes), one to a [`SLOT`].
+/// One box of a level's fill (`light_volume.wgsl`'s `FillBox`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FillBoxUniform {
+    lo: [i32; 4],
+    /// The box's size in cells; the fourth is the first workgroup of the dispatch that is in it.
+    size: [u32; 4],
+}
+
+/// One level's fill (`light_volume.wgsl`'s `Fill`): every box of that level in a frame, filled
+/// by one dispatch. One to a [`SLOT`], the slot of the level.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FillUniform {
-    lo: [i32; 4],
-    size: [u32; 4],
+    /// The level, how many boxes, how many workgroups in all.
+    head: [u32; 4],
     scene: [f32; 4],
     shift: [f32; 4],
     caps: [u32; 4],
     roots: [[u32; 4]; 3],
     shadow: [u32; 4],
+    boxes: [FillBoxUniform; FILL_SLOTS],
 }
+
+/// Workgroups in a row of a fill's dispatch (`WG_ROW` in the shader).
+const WG_ROW: u32 = 4096;
+
+/// Cells a workgroup of the fill shader fills.
+const WG_CELLS: u64 = 64;
 
 // ---- the GPU's side ----------------------------------------------------------------------------
 
@@ -677,13 +694,8 @@ impl LightVolume {
         let views =
             std::array::from_fn(|k| textures[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
         use wgpu::BufferUsages as U;
-        let uniforms = tracked::buffer(
-            gpu,
-            K::Globals,
-            "light fills",
-            SLOT * FILL_SLOTS as u64,
-            U::UNIFORM | U::COPY_DST,
-        );
+        let uniforms =
+            tracked::buffer(gpu, K::Globals, "light fills", SLOT * LEVELS as u64, U::UNIFORM | U::COPY_DST);
         let fetch_uniform = tracked::buffer(
             gpu,
             K::Globals,
@@ -1118,23 +1130,36 @@ impl LightVolume {
             }
             cav_prof::count!(work, "light.shadow_blocks", self.windows.take_asked());
         }
-        for (slot, fill) in fills.iter().enumerate() {
-            let size: [u32; 3] = std::array::from_fn(|a| (fill.cells.hi[a] - fill.cells.lo[a]) as u32);
-            let u = FillUniform {
-                lo: [
-                    fill.cells.lo[0] as i32,
-                    fill.cells.lo[1] as i32,
-                    fill.cells.lo[2] as i32,
-                    i32::from(fill.level),
-                ],
-                size: [size[0], size[1], size[2], 0],
+        // One dispatch a level, of every box of that level in the frame: a dispatch costs its
+        // latency (the longest cell's, a dependent chain) however few cells it holds, and the
+        // dispatches of a pass wait for one another, so a frame of many small boxes cost many.
+        let mut dispatches: [Option<u32>; LEVELS] = [None; LEVELS];
+        for (level, dispatch) in dispatches.iter_mut().enumerate() {
+            let mut u = FillUniform {
+                head: [level as u32, 0, 0, 0],
                 scene: [scene.pitch, scene.epsilon, 0.0, 0.0],
                 shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
                 caps: [scene.max_nodes, self.fault, self.frame, 0],
                 roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
                 shadow: [u32::from(shadows), self.strata, 0, 0],
+                boxes: [FillBoxUniform::zeroed(); FILL_SLOTS],
             };
-            tracked::write_buffer(gpu, &self.uniforms, slot as u64 * SLOT, bytemuck::bytes_of(&u));
+            let mut workgroups = 0u32;
+            for fill in fills.iter().filter(|f| usize::from(f.level) == level) {
+                let size: [u32; 3] = std::array::from_fn(|a| (fill.cells.hi[a] - fill.cells.lo[a]) as u32);
+                let n = u.head[1] as usize;
+                u.boxes[n] = FillBoxUniform {
+                    lo: [fill.cells.lo[0] as i32, fill.cells.lo[1] as i32, fill.cells.lo[2] as i32, 0],
+                    size: [size[0], size[1], size[2], workgroups],
+                };
+                u.head[1] += 1;
+                workgroups += fill.cells.cells().div_ceil(WG_CELLS) as u32;
+            }
+            if u.head[1] > 0 {
+                u.head[2] = workgroups;
+                *dispatch = Some(workgroups);
+                tracked::write_buffer(gpu, &self.uniforms, level as u64 * SLOT, bytemuck::bytes_of(&u));
+            }
         }
         self.frame = self.frame.wrapping_add(1);
         cav_prof::count!(work, "light.volume_fills", fills.len() as u64);
@@ -1148,10 +1173,10 @@ impl LightVolume {
                 timestamp_writes: if shadows { self.stats.pass_writes() } else { None },
             });
             pass.set_pipeline(&self.pipeline);
-            for (slot, fill) in fills.iter().enumerate() {
-                pass.set_bind_group(0, &self.groups[usize::from(fill.level)], &[(slot as u64 * SLOT) as u32]);
-                let n = |a: usize| ((fill.cells.hi[a] - fill.cells.lo[a]) as u32).div_ceil(4);
-                pass.dispatch_workgroups(n(0), n(1), n(2));
+            for level in (0..LEVELS).rev() {
+                let Some(workgroups) = dispatches[level] else { continue };
+                pass.set_bind_group(0, &self.groups[level], &[(level as u64 * SLOT) as u32]);
+                pass.dispatch_workgroups(workgroups.min(WG_ROW), workgroups.div_ceil(WG_ROW), 1);
             }
         }
         if shadows {

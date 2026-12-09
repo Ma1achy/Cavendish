@@ -14,11 +14,18 @@
 // (`FlatLight::cut`, the twin). A cell's value stays a function of the world and the cell alone.
 
 // One fill: a box of cells of one level.
-struct Fill {
-    // xyz: the box's first cell (absolute index at the level); w: the level, 0 to 2.
+// One box of cells of the level.
+struct FillBox {
+    // xyz: the box's first cell (absolute index at the level).
     lo: vec4<i32>,
-    // xyz: its size in cells.
+    // xyz: its size in cells; w: the first workgroup of the dispatch that is in it (a box has
+    // ceil(cells / 64) of them, in order).
     size: vec4<u32>,
+};
+
+struct Fill {
+    // x: the level, 0 to 2; y: how many boxes; z: the workgroups of the dispatch in all.
+    head: vec4<u32>,
     // x: the finest cell's side, metres; y: the gate's epsilon.
     scene: vec4<f32>,
     // xyz: metres added to every cell's point (for the control of a volume not snapped to the world).
@@ -31,6 +38,9 @@ struct Fill {
     roots: array<vec4<u32>, 3>,
     // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control).
     shadow: vec4<u32>,
+    // The boxes of one level to fill, all in one dispatch (a dispatch of a box each costs a
+    // dispatch's latency each, however few its cells).
+    boxes: array<FillBox, 64>,
 };
 
 @group(0) @binding(0) var<uniform> fill: Fill;
@@ -610,13 +620,31 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if any(gid >= fill.size.xyz) {
+// Workgroups in a row of the dispatch (it is a grid of rows of this many).
+const WG_ROW: u32 = 4096u;
+const MAX_BOXES: u32 = 64u;
+
+@compute @workgroup_size(64)
+fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let wg = wid.x + wid.y * WG_ROW;
+    if wg >= fill.head.z {
         return;
     }
-    let level = u32(fill.lo.w);
-    let cell = fill.lo.xyz + vec3<i32>(gid);
+    // The box this workgroup is in: the last whose first workgroup is at most this one.
+    var b = 0u;
+    for (var i = 1u; i < MAX_BOXES && i < fill.head.y; i++) {
+        if fill.boxes[i].size.w <= wg {
+            b = i;
+        }
+    }
+    let bx = fill.boxes[b];
+    let local = (wg - bx.size.w) * 64u + lid;
+    if local >= bx.size.x * bx.size.y * bx.size.z {
+        return;
+    }
+    let gid = vec3<u32>(local % bx.size.x, (local / bx.size.x) % bx.size.y, local / (bx.size.x * bx.size.y));
+    let level = fill.head.x;
+    let cell = bx.lo.xyz + vec3<i32>(gid);
     // The cell's side in voxels, and its centre in half-voxels: (2 i + 1) · side.
     let side = i32(2u << level);
     let ph = (cell * 2 + vec3<i32>(1)) * side;
