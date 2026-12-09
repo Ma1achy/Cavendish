@@ -140,15 +140,18 @@ fn gpu_the_look_decides_whether_the_emitters_light_the_world() {
     let mut volume = LightVolume::new(&gpu, PITCH);
     volume.set_scene(&gpu, &light.flatten()).unwrap();
     let eye = eye_of(&view(DrawStyle::Shaded, None));
-    for _ in 0..8 {
+    let mut settled = false;
+    for _ in 0..64 {
         let mut encoder =
             gpu.device.create_command_encoder(&cav_gpu::wgpu::CommandEncoderDescriptor::default());
         let fills = volume.update(&gpu, &mut encoder, eye, 1 << 22, &|_, _| false);
         gpu.queue.submit([encoder.finish()]);
         if fills.is_empty() {
+            settled = true;
             break;
         }
     }
+    assert!(settled, "the light volume must finish filling all three levels");
     volume.set_fetch(&gpu, &volume.fetch_for([0.0; 3]));
     gpu.wait_idle().unwrap();
 

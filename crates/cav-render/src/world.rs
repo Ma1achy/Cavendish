@@ -3189,6 +3189,7 @@ impl WorldGpu {
     fn reset_for_world(&mut self, world: u64) {
         *self = Self {
             world,
+            light: self.light.take(),
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),
