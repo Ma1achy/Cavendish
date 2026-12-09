@@ -55,7 +55,8 @@ fn wl_m1_warm_bitwise_greedy_mesh_allocates_zero_heap_bytes() {
     assert!(chunks.len() >= 8);
 
     // Warm thread-local `MesherScratch` and reserve generous `Mesh` capacity once.
-    let mut out = Mesh { vertices: Vec::with_capacity(16_384), indices: Vec::with_capacity(24_576) };
+    let mut out =
+        Mesh { vertices: Vec::with_capacity(16_384), indices: Vec::with_capacity(24_576), ao: false };
     greedy_mesh_into(&dense, [None, Some(&east), None, Some(&north), None, Some(&top)], 3, &mut out);
     assert!(!out.vertices.is_empty());
 

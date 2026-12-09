@@ -18,16 +18,21 @@
 
 #![warn(missing_docs)]
 
+pub mod ao;
+pub mod atmosphere;
 pub mod camera;
 pub mod colour;
+pub mod daylight;
 pub mod exposure;
 pub mod gpu_time;
 pub mod light_shadow;
 pub mod light_volume;
+pub mod look;
 pub mod path;
 pub mod renderer;
 pub mod scene;
 pub mod tracked;
+pub mod voxel_colour;
 pub mod world;
 
 pub use camera::{Camera, PaneRect, pane_rects};

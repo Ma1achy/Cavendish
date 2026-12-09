@@ -68,7 +68,8 @@ impl Lods {
     }
 
     /// Gives each pane's frame the cut its camera wants and its [`cav_sim::world::lod_view::CutHandover`]
-    /// payload (`TASK-S25-63`, `TASK-S25-64`), or none.
+    /// payload (`TASK-S25-63`, `TASK-S25-64`), or none when [`LodFrame::list`] already names an
+    /// explicit tower LOD draw list (`E6`).
     pub fn set_cuts(
         &mut self,
         mut cut: impl FnMut(
@@ -78,9 +79,14 @@ impl Lods {
     ) {
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             if let Some(frame) = slot {
-                let (list, handover) = cut(pane);
-                frame.cut = list;
-                frame.handover = handover;
+                if frame.list.is_none() {
+                    let (list, handover) = cut(pane);
+                    frame.cut = list;
+                    frame.handover = handover;
+                } else {
+                    frame.cut = None;
+                    frame.handover = None;
+                }
             }
         }
     }

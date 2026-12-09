@@ -289,11 +289,23 @@
 # TASK-S25-63 (the cut drawn; LT-1, LT-2, LT-13): 22 new quick tests (cav-sim: live_cut::tests;
 # cav-engine: cuts and streaming cut tests; cav: cut_hole_cpu and corner-ray tests) on main's 1924:
 # quick 1946.
-# TASK-S25-48 (unified all-LOD quads, thin-face widening, octant gate and frame dump): 7 new quick
-# tests in cav-render::world::tests on main's 1946: quick 1953.
-# TASK-S25-64 (the handover drawn; stand-ins retired): +4 new quick tests in cav/tests/handover_cpu.rs
-# less 2 retired clipmap stand-in unit tests (+2 net), on main's 1961: quick 1963.
-quick 1963
+# TASK-S25-48 (unified all-LOD quads, thin-face widening, octant gate, frame dump, rest rule and
+# swap-error measurements): quick 1963.
+# TASK-S21-06 (looks as data: LookSpec, ResolvedLook, lighting commands and badge): 14 new quick
+# tests on main's 1963: quick 1977.
+# TASK-S21-01 (baked ambient occlusion: ao::tests, ao_mesh::tests, W1/W2): 13 new quick tests on
+# main's 1977: quick 1990.
+# TASK-S21-02 (sun and sky light, tone curve, fog off by default: daylight::tests, look::tests,
+# fog-distance margin): 11 new quick tests on main's 1990: quick 2001.
+# TASK-S21-05 (voxel colour: colour_rules::tests, voxel_colour::tests, look::tests): 12 new quick
+# tests on main's 2001: quick 2013.
+# TASK-S21-28 (the LUT atmosphere on the CPU twin and the GPU, T-ATM1): 14 new quick tests
+# (cav-core: 10 in atmosphere::tests; cav-sim: 2 in atmosphere::tests; cav-render: 2 in
+# atmosphere::tests) on main's 2013: quick 2013 + 14 = 2027.
+# TASK-S25-64 (the handover drawn; stand-ins retired): +6 quick tests in cav/tests/handover_cpu.rs
+# and +1 in cav-engine::world::tests less 5 retired stand-in unit tests (2 in cav-sim::clipmap,
+# 3 in cav-render::world) = +2 net, on main's 2027: quick 2029.
+quick 2029
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -313,11 +325,21 @@ quick 1963
 # TASK-S21-11 (6 GPU tests in cav-render/tests/gpu_light_shadow.rs): gpu 110 + 6 = 116.
 # TASK-S25-63 (9 cut flights in gpu_holes.rs and 2 cut swap tests in gpu_lod_swaps.rs):
 # gpu 116 + 11 = 127.
-# TASK-S25-48 (WL-M2, WL-M3 and un-ignored grazing edge check): gpu 127 + 2 = 129.
-# TASK-S25-64 (the handover drawn; 35 partition & control tests + 7 seam-band/rest-fringe tests = 42
-# in gpu_holes.rs, and 11 LT-7 & swap-log tests vs 6 before = +5 net in gpu_lod_swaps.rs), on main's
-# 152: gpu 157.
-gpu 157
+# TASK-S25-48 (WL-M2/WL-M3, un-ignored grazing edge check, and 3 rest-rule checks): gpu 132.
+# TASK-S21-06 (gpu_the_look_decides_whether_the_emitters_light_the_world in gpu_look.rs):
+# gpu 132 + 1 = 133.
+# TASK-S21-01 (2 GPU AO tests in cav-render/tests/gpu_ao.rs):
+# gpu 133 + 2 = 135.
+# TASK-S21-02 (4 GPU daylight tests in cav-render/tests/gpu_daylight.rs):
+# gpu 135 + 4 = 139.
+# TASK-S21-05 (3 GPU voxel-colour tests in cav-render/tests/gpu_voxel_colour.rs):
+# gpu 139 + 3 = 142.
+# TASK-S21-28 (2 GPU atmosphere LUT tests in cav-render/tests/gpu_atmosphere.rs):
+# gpu 142 + 2 = 144.
+# TASK-S25-64 (the handover drawn; 36 partition & control tests + 7 seam-band/rest-fringe tests = 43
+# vs 41 before = +2 net in gpu_holes.rs, and 11 LT-7 & swap-log tests vs 6 before = +5 net in
+# gpu_lod_swaps.rs), on main's 144: gpu 151.
+gpu 151
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

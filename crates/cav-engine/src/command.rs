@@ -493,6 +493,15 @@ pub enum ViewCommand {
         /// Dithered, or cut.
         seams: cav_sim::world::clipmap::Seams,
     },
+    /// How the pane's world is lit: the data look (colour maps exactly as they are), the beauty
+    /// look, or the scene's own (`None`) (TASK-S21-06). A view's: never undone, and in the
+    /// session's journal as its console line.
+    Lighting {
+        /// The pane, from 0.
+        pane: usize,
+        /// The look, or `None` to follow the scene's.
+        look: Option<cav_sim::look::LookSpec>,
+    },
     /// Hide the body of this label from every pane, or show it again (the scene tree's eye, S19).
     /// A view's: the towers still read it, and it is never undone.
     Hide {
@@ -532,7 +541,8 @@ impl ViewCommand {
             | Self::Section { pane, .. }
             | Self::Draw { pane, .. }
             | Self::LodView { pane, .. }
-            | Self::Seams { pane, .. } => Some(pane),
+            | Self::Seams { pane, .. }
+            | Self::Lighting { pane, .. } => Some(pane),
         }
     }
 }

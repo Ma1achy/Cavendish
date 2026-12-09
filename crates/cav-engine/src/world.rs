@@ -160,8 +160,9 @@ pub struct Streaming {
     /// it in the application.
     pub levels_to_the_edge: bool,
     /// Whether the camera's panes want and draw the cut + handover (`TASK-S25-63`, `TASK-S25-64`,
-    /// [`cuts::PaneCuts`]) and not the clipmap (`cav_sim::world::clipmap`: levels in snapped boxes,
-    /// the seams' band), which is the control. `CAV_CUT=1` or [`crate::Engine::set_cut`] turns it on.
+    /// [`cuts::PaneCuts`]) and not the bare clipmap (`cav_sim::world::clipmap`: levels in snapped
+    /// boxes, the seams' band), which is the control. On by default in [`crate::Engine::new`]
+    /// (unless `CAV_CUT=0`); off on bare [`Streaming::default`] for clipmap tests.
     pub use_cut: bool,
     /// Each camera pane's cut and handover, and what is not yet known of it ([`Self::step`] makes it).
     cuts: cuts::PaneCuts,
@@ -438,8 +439,8 @@ impl Streaming {
         };
         let grid = world.grid;
         let n = ring(world_spec.lod.error_px);
-        // A camera pane draws the cut + handover (`TASK-S25-63`, `TASK-S25-64`) unless a LOD view
-        // names its list or the clipmap is asked for (the control).
+        // Every scene pane keeps its camera cut + handover warm (`TASK-S25-63`, `TASK-S25-64`, `E6`)
+        // even while temporarily viewing a tower's `LodView`, unless the clipmap control is asked for.
         let cut_changed = if !self.use_cut {
             let mut c = cuts::PaneCuts::default();
             c.options = self.cuts.options;
@@ -448,22 +449,16 @@ impl Streaming {
             self.cuts = c;
             false
         } else {
-            self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |pane| {
-                lists.get(pane).is_none_or(Option::is_none)
-                    && views.get(pane).is_some_and(|v| v.lod_view.is_camera())
-            })
+            self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
-        // Every non-cut camera, and the levels enough for the farthest of them to see the whole world.
+        // Every non-cut scene pane, and the levels enough for the farthest of them to see the whole
+        // world (kept resident even during a temporary tower `LodView` switch: `E6`).
         let centres: Vec<Vec3> = views
             .iter()
             .zip(contents)
             .enumerate()
-            .filter(|(pane, (_, c))| {
-                **c == PaneContent::Scene
-                    && self.cuts.list(*pane).is_none()
-                    && lists.get(*pane).is_none_or(Option::is_none)
-            })
+            .filter(|(pane, (_, c))| **c == PaneContent::Scene && self.cuts.list(*pane).is_none())
             .map(|(_, (v, _))| lod_centre(v))
             .collect();
         let band = !self.levels_to_the_edge;
@@ -565,6 +560,7 @@ impl Streaming {
         self.frame.grid = Some(grid);
         self.frame.colours.clone_from(&world.colours);
         self.frame.glow.clone_from(&world.glow);
+        self.frame.colour_rules.clone_from(&world.colour_rules);
         self.frame.ring = n;
         self.frame.levels = count;
         self.frame.extent = Some(extent);

@@ -350,9 +350,6 @@ pub struct Renderer {
     /// [`cav_gpu::blocking_polls`] when the last frame ended, so the next frame's counter is the
     /// blocking waits made since.
     polls_seen: std::sync::atomic::AtomicU64,
-    /// For tests: the background drawn in this colour instead of the style's
-    /// ([`Self::set_background_colour`]).
-    background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// Samples a pixel the pipelines draw (the targets must match).
     samples: u32,
 }
@@ -534,7 +531,6 @@ impl Renderer {
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
-            background_colour: std::sync::Mutex::new(None),
             samples,
         }
     }
@@ -572,6 +568,8 @@ impl Renderer {
             ));
         }
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The pane's look: its own, else the scene's (written into the view the world prepares by).
+        let world_view = crate::look::with_scene_look(frame.view, frame.scene);
         let (camera, things, draw) = {
             cav_prof::span!(L1, "render.prepare");
             let [width, height] = target.size;
@@ -618,7 +616,7 @@ impl Renderer {
                             gpu,
                             &self.world,
                             w,
-                            frame.view,
+                            &world_view,
                             &camera,
                             target.size,
                             complete,
@@ -629,7 +627,7 @@ impl Renderer {
                             gpu,
                             &self.world,
                             w,
-                            frame.view,
+                            &world_view,
                             &camera,
                             target.size,
                             complete,
@@ -641,7 +639,7 @@ impl Renderer {
                             gpu,
                             &self.world,
                             w,
-                            frame.view,
+                            &world_view,
                             &camera,
                             target.size,
                             complete,
@@ -713,15 +711,6 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
     }
 
-    /// For tests: clears every later picture to `colour` (`[red, green, blue]`, linear light, each
-    /// 0 to 1) instead of the style's background, or to the style's again with `None`. Two
-    /// pictures cleared to two colours tell the pixels with no background sample at all (the same
-    /// in both) from those an edge leaves partly background (`stand_in_overlap` in
-    /// `crates/cav/tests/gpu_holes.rs`). Never set it in the application.
-    pub fn set_background_colour(&self, colour: Option<[f32; 3]>) {
-        *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = colour;
-    }
-
     /// Allocation and `write_buffer` upload counters of this renderer's persistent scene buffers
     /// (`TASK-S25-46`, `WL-M4`).
     #[must_use]
@@ -762,11 +751,8 @@ impl Renderer {
         // The ground fades out over a range that grows with the camera's distance.
         let range = (frame_range(camera)).min(camera.far * 0.9) as f32;
         let ground = things.ground;
-        let [r, g, b] = self
-            .background_colour
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unwrap_or(things.background);
+        let [r, g, b] =
+            world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)).unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {
             view_proj: camera.view_proj.to_f32(),

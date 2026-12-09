@@ -28,6 +28,16 @@ struct World {
     // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
     // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
     tests: vec4<u32>,
+    // x: the ambient-occlusion strength of the pane's look (TASK-S21-01, `ao.wgsl`), 0 for none;
+    // y: 1 for the test control that never flips an AO quad's cut.
+    look: vec4<f32>,
+    // The beauty look's daylight layer (`daylight.wgsl`), all zero in the data look: [0] x: 1 when
+    // on, y: the fog's density per metre; [1] the sun's direction; [2] its colour; [3] the sky's
+    // ambient; [4] the ground's; [5] the horizon's colour (xyz each, linear).
+    daylight: array<vec4<f32>, 6>,
+    // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
+    // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
+    colour: vec4<f32>,
 };
 
 struct Slot {
@@ -95,11 +105,19 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
+// The key light's term on a face with this normal, 0 to 1.
+fn key_light(normal: vec3<f32>) -> f32 {
+    return max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
+}
+
 fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     if w.params.z < 0.5 {
         return base;
     }
-    let key = max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
+    if w.daylight[0].x > 0.5 {
+        return base * daylight_light(normal, 1.0);
+    }
+    let key = key_light(normal);
     return base * (0.38 + 0.62 * key);
 }
 
@@ -107,9 +125,9 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 // the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
 // added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
 // in metres from the target. With the volume off the result is `shade`'s, bit for bit.
-fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>) -> vec3<f32> {
+fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
     let normal = axis_normal(face);
-    var colour = shade(base, normal);
+    var colour = shade_ao(base, normal, occlusion);
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
@@ -124,6 +142,10 @@ struct MeshOut {
     // x: face | (material << 8) | (level << 16); y: unused; z: slot; w: unused.
     @location(1) @interpolate(flat) info: vec4<u32>,
     @location(2) @interpolate(flat) brick: u32,
+    // The baked ambient occlusion at this point of the quad, 0 open to 3 deepest, interpolated
+    // over its two triangles (`ao.wgsl`, centroid-sampled under 4x MSAA so pixel centres outside a
+    // covered edge never extrapolate negative occlusion); 0 where there is none.
+    @location(3) @interpolate(perspective, centroid) ao: f32,
 };
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
@@ -229,6 +251,7 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
         slot_idx,
         0u);
     out.brick = slot.info.z;
+    out.ao = 0.0;
     return out;
 }
 
@@ -253,6 +276,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.local = vec3<f32>(0.0);
     out.info = vec4<u32>(0u);
     out.brick = 0u;
+    out.ao = 0.0;
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
@@ -267,6 +291,15 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     var corners = array<vec2<u32>, 6>(
         vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),
         vec2<u32>(0u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+    // With baked AO (a look that has the layer) the cut may run the other way, through the odd
+    // corner (`ao_flips`); without it the quad is cut as it always was.
+    let ao_on = w.look.x > 0.0;
+    let ao_bits = ao_byte(word.y);
+    if ao_on && w.look.y < 0.5 && ao_flips(ao_bits) {
+        corners = array<vec2<u32>, 6>(
+            vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),
+            vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+    }
     let raw_c = corners[vertex % 6u];
     let flip = ((face & 1u) == 0u) && (w.tests.y == 0u);
     let c = select(raw_c, vec2<u32>(raw_c.y, raw_c.x), flip);
@@ -302,6 +335,9 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
             }
         }
     }
+    if ao_on {
+        out.ao = ao_corner(ao_bits, c);
+    }
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u),
@@ -328,8 +364,10 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
+    } else if w.colour.x > 0.5 {
+        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
-    return vec4<f32>(shade_lit(base, face, in.local), 1.0);
+    return vec4<f32>(daylight_finish(shade_lit(base, face, in.local, in.ao), in.local), 1.0);
 }
 
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.

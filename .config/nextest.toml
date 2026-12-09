@@ -63,13 +63,14 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(slow_the_world_store_is_bounded) | test(slow_each_chunk_is_voxelised_once_a_read_of_town)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 8 }
-# Partition-form G1 flights and controls (`TASK-S25-64`, `crates/cav/tests/gpu_holes.rs`) and the
-# 600-frame `LT-7` swap-log flights (`crates/cav/tests/gpu_lod_swaps.rs`, `gpu_streaming.rs`): one
-# at a time, up to five minutes each.
+# Partition-form G1 flights and controls (`TASK-S25-64`, `crates/cav/tests/gpu_holes.rs`), the
+# 600-frame `LT-7` swap-log flights (`crates/cav/tests/gpu_lod_swaps.rs`, `gpu_streaming.rs`), and
+# the multi-settle `town` profiler and debug-overlay GPU checks (`prof_tests.rs`, `gpu_debug_overlays.rs`):
+# one at a time, up to eight minutes each in debug builds.
 [[profile.default.overrides]]
-filter = 'test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew)'
+filter = 'test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_pr_p1_) | test(gpu_pr_p5_) | test(gpu_pr_p6a_) | test(gpu_the_debug_views_draw_for_the_world_of_town)'
 test-group = 'whole-machine'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 8 }
 # The seams' band and flicker tests (TASK-S25-27, -29): each flies 240-frame flights over town,
 # every frame drawn two or more times and read back; beside each other in the gpu tier they met
 # the two-minute watchdog. One at a time, up to five minutes each (a watchdog, not a criterion).
@@ -115,9 +116,9 @@ slow-timeout = { period = "60s", terminate-after = 7 }
 # Windows) and the flights that read the town back as 6, until `scripts/test_peak_memory.ps1` has
 # been run on the owner's PC and these are set from what it prints.
 
-# Band 6 (peak over 1,700 MB): the rings' half-radii control and the GPU world-flight tests.
+# Band 6 (peak over 1,700 MB): the rings' half-radii control and the GPU world-flight and town-settle tests.
 [[profile.default.overrides]]
-filter = 'test(slow_the_rings_miss_their_tolerance_at_half_the_radii) | test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/)'
+filter = 'test(slow_the_rings_miss_their_tolerance_at_half_the_radii) | test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/) | test(gpu_pr_p1_) | test(gpu_pr_p5_) | test(gpu_pr_p6a_) | test(gpu_the_debug_views_draw_for_the_world_of_town)'
 threads-required = 6
 # Band 5 (1,360 to 1,700 MB): the town read on any thread count, the world store's bound, a world's
 # scenes, and the quick tier's brute-force box overlap.

@@ -370,9 +370,9 @@ impl Engine {
                 // Natively the world's chunks are made off the frame (TASK-S25-10).
                 let mut world = crate::world::Streaming::default();
                 world.set_background(true);
-                // The cut (TASK-S25-63) is opt-in until the owner's PC has run the gpu tier on it
-                // (the review of PR 419): `CAV_CUT=1`, or `set_cut`. The default is the clipmap.
-                world.use_cut = std::env::var_os("CAV_CUT").is_some_and(|v| v != "0");
+                // Camera panes draw the cut + one-way handover (`TASK-S25-63`, `TASK-S25-64`) by
+                // default; `CAV_CUT=0` or `set_cut(false)` selects the bare clipmap control arm.
+                world.use_cut = std::env::var_os("CAV_CUT").is_none_or(|v| v != "0");
                 world
             },
             dropped: Vec::new(),
@@ -1570,6 +1570,7 @@ impl Engine {
                     body_draw,
                     lod_view,
                     seams: before.seams,
+                    look: before.look,
                     ..home_view(&self.spec, pane, before.style)
                 };
                 // The one camera move that is an edit: undo puts the camera back where it was.
@@ -1590,6 +1591,7 @@ impl Engine {
             ViewCommand::Draw { pane, draw } => self.views[pane].body_draw = draw,
             ViewCommand::LodView { pane, ref view } => self.views[pane].lod_view = view.clone(),
             ViewCommand::Seams { pane, seams } => self.views[pane].seams = seams,
+            ViewCommand::Lighting { pane, look } => self.views[pane].look = look,
             ViewCommand::Hide { ref label, hidden } => {
                 for view in &mut self.views {
                     view.hidden.retain(|l| l != label);
@@ -1880,8 +1882,9 @@ impl Engine {
             self.generation += 1;
         }
         // A cut that learnt a node's error wants other chunks and bricks (and draws other nodes).
-        if self.world.take_cut_dirty() {
-            self.refresh_lods();
+        let cut_dirty = self.world.take_cut_dirty();
+        if cut_dirty {
+            self.refresh_world_cuts();
             self.generation += 1;
         }
         let arrived = self.forward.poll();
@@ -1889,7 +1892,7 @@ impl Engine {
         if compared {
             self.generation += 1;
         }
-        self.took(arrived) || compared || streamed
+        self.took(arrived) || compared || streamed || cut_dirty
     }
 
     /// Waits, at most `patience`, for the signal and the reading to be the current scene's. For
@@ -1951,7 +1954,7 @@ impl Engine {
             }
             // The cut was completed by the step: the cameras want what it draws.
             if self.world.take_cut_dirty() {
-                self.refresh_lods();
+                self.refresh_world_cuts();
                 self.generation += 1;
             }
         }
@@ -1961,12 +1964,12 @@ impl Engine {
         self.world.pending() == 0
     }
 
-    /// Whether the cameras want and draw the cut (`TASK-S25-63`) with `true`, or the clipmap, as
-    /// before the cut, with `false` (the default, unless `CAV_CUT=1` is set when the engine is
-    /// made). Not part of the scene and not journalled.
+    /// Whether the cameras want and draw the cut + handover (`TASK-S25-63`, `TASK-S25-64`) with
+    /// `true` (the default, unless `CAV_CUT=0` is set when the engine is made), or the bare
+    /// clipmap control arm with `false`. Not part of the scene and not journalled.
     pub fn set_cut(&mut self, on: bool) {
         self.world.use_cut = on;
-        self.refresh_lods();
+        self.refresh_world_cuts();
         self.generation += 1;
     }
 
@@ -2045,6 +2048,12 @@ impl Engine {
         let read = self.forward.world_view();
         let world = self.spec.world.is_some();
         self.lods.refresh(&self.views[..self.panes], &self.contents[..self.panes], read, world);
+        self.refresh_world_cuts();
+    }
+
+    /// Refreshes streaming camera cuts and attaches their `(cut, handover)` payloads onto the
+    /// existing per-pane `LodFrame`s without rebuilding tower `ReadView` overlays (`lod.cuts`).
+    fn refresh_world_cuts(&mut self) {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
         self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
@@ -2477,22 +2486,24 @@ mod tests {
     }
 
     #[test]
-    fn the_cameras_draw_the_clipmap_unless_the_cut_is_asked_for() {
-        // Pass criterion (the review of PR 419): a new engine wants and draws the clipmap (no cut
-        // in the renderer's frame, none in the streaming) unless `CAV_CUT` is set; `set_cut(true)`
-        // gives both a cut; `set_cut(false)` takes both away again. Control: the two disagree
-        // the moment the cut is on.
+    fn the_cameras_draw_the_cut_by_default_and_the_clipmap_when_off() {
+        // Pass criterion (`TASK-S25-64`): a new engine wants and draws the cut + handover by
+        // default unless `CAV_CUT=0` is set; `set_cut(false)` switches both the renderer's frame
+        // and the streaming back to the bare clipmap (`(None, None)`); `set_cut(true)` restores
+        // both, and `poll()` returns `true` when `cut_dirty` updates a cut even before any chunk
+        // or brick finishes building.
         let mut engine = Engine::new();
         engine.apply(Command::load(crate::world::tests::cut_spec())).unwrap();
-        if std::env::var_os("CAV_CUT").is_none() {
-            assert!(!engine.streaming().use_cut, "the cut is on by default");
-            assert_eq!(cuts_of(&engine), (None, None));
+        if std::env::var_os("CAV_CUT").is_none_or(|v| v != "0") {
+            assert!(engine.streaming().use_cut, "the cut must be on by default");
+            let (drawn, held) = cuts_of(&engine);
+            assert!(drawn.is_some() && drawn == held, "default engine must carry the cut");
         }
+        engine.set_cut(false);
+        assert_eq!(cuts_of(&engine), (None, None), "set_cut(false) must clear the cut");
         engine.set_cut(true);
         let (drawn, held) = cuts_of(&engine);
-        assert!(drawn.is_some() && drawn == held, "the renderer's frame does not hold the streaming's cut");
-        engine.set_cut(false);
-        assert_eq!(cuts_of(&engine), (None, None), "the clipmap is not back");
+        assert!(drawn.is_some() && drawn == held, "set_cut(true) must restore the cut");
     }
 
     #[test]

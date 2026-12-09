@@ -44,6 +44,7 @@ fn build_world_frame(spec: &SceneSpec) -> WorldFrame {
         grid: Some(world.grid),
         colours: world.colours.clone(),
         glow: world.glow.clone(),
+        colour_rules: world.colour_rules.clone(),
         ring: ring(world_spec.lod.error_px),
         levels: 4,
         extent: world.extent(),

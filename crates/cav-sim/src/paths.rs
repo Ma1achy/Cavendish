@@ -1024,6 +1024,16 @@ mod tests {
         // A world with both kinds of piece, each of the first of its two materials.
         let mut world = dev::world_box().world.unwrap();
         world.materials.push(dev::stress_1e10().world.unwrap().materials[0].clone());
+        // A colour rule with every part present (TASK-S21-05), blending to the world box's own
+        // material: the walk reaches its fields.
+        world.materials[1].colour_rule = Some(crate::materials::ColourRuleSpec {
+            jitter: 0.1,
+            blend: Some(crate::materials::BlendSpec {
+                to: world.materials[0].label.clone(),
+                height: Some([1.0, 3.0]),
+                faces: crate::materials::BlendFaces::Steep,
+            }),
+        });
         world.pieces.extend(dev::stress_1e10().world.unwrap().pieces.pop());
         world.pieces[1].material = 0;
         spec.world = Some(world);

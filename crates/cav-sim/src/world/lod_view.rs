@@ -315,24 +315,68 @@ pub struct LodBox {
     pub share: f64,
 }
 
+static NEXT_GPU_READY_STREAM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Shared GPU readiness report from a [`CutHandover`]'s primary renderer back to the engine's
 /// streaming handover (`TASK-S25-64`), so the engine keeps drawn nodes resident until their
-/// replacements are not only resident on CPU, but also meshed and uploaded on the GPU.
-#[derive(Clone, Debug, Default)]
+/// replacements are not only resident on CPU, but also meshed and uploaded on the GPU. Each
+/// handle carries a unique [`Self::stream_id`] so a shared [`WorldGpu`] maintains an independent
+/// [`super::handover::Handover`] per camera pane.
+#[derive(Clone, Debug)]
 pub struct GpuReady(Arc<Mutex<GpuReadyInner>>);
 
-#[derive(Debug, Default)]
+/// Weak handle to a pane's [`GpuReady`], allowing the renderer to prune per-pane handover state as
+/// soon as the owning scene pane is closed or dropped while keeping it alive across temporary
+/// tower `LodView` switches.
+#[derive(Clone, Debug)]
+pub struct WeakGpuReady(std::sync::Weak<Mutex<GpuReadyInner>>);
+
+impl WeakGpuReady {
+    /// Whether at least one strong [`GpuReady`] handle still exists.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+#[derive(Debug)]
 struct GpuReadyInner {
+    stream_id: u64,
     owner: u64,
     ready: BTreeSet<Entry>,
     drawn: Vec<Entry>,
 }
 
+impl Default for GpuReady {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GpuReady {
-    /// A new, unattached readiness handle.
+    /// A new, unattached readiness handle with a fresh unique [`Self::stream_id`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let stream_id = NEXT_GPU_READY_STREAM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::new(Mutex::new(GpuReadyInner {
+            stream_id,
+            owner: 0,
+            ready: BTreeSet::new(),
+            drawn: Vec::new(),
+        })))
+    }
+
+    /// Unique non-zero stream identifier of this camera pane's handover channel.
+    #[must_use]
+    pub fn stream_id(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).stream_id
+    }
+
+    /// Creates a [`WeakGpuReady`] observer that reports [`WeakGpuReady::is_alive`] while this
+    /// pane's cut slot lives.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakGpuReady {
+        WeakGpuReady(Arc::downgrade(&self.0))
     }
 
     /// Whether a renderer has reported GPU readiness into this handle.

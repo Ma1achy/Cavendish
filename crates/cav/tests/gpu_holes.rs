@@ -37,6 +37,7 @@ use cav_sim::world::clipmap::ancestor;
 use cav_sim::world::cut::{CutSource, NodeKey};
 use cav_sim::world::handover::{Coverage, HandoverOptions, unbalanced};
 use cav_sim::world::lod_view::LodFrame;
+use cav_sim::world::swap_log::SwapLog;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
 #[global_allocator]
@@ -909,6 +910,142 @@ fn gpu_drawn_partition_overlap_and_unbalanced_controls() {
             );
         }
     }
+}
+
+#[test]
+fn gpu_drawn_partition_across_two_panes_at_different_altitudes() {
+    // Criteria (`[B1]`): two stationary camera panes on the same `WorldGpu` at very different
+    // altitudes (Pane 0 at 2.5 m drawing L0 chunks, Pane 1 at 500 m drawing coarse bricks only)
+    // drawing alternately in the same frame hold independent balanced ready partitions with `0`
+    // pixel holes, `incomplete == false`, `0` L0 slot evictions, and `0` false swaps in
+    // `WorldGpu::swap_log` and `WorldGpu::pane_swap_log`; control: interleaving both partitions
+    // into one un-scoped `SwapLog` logs false swaps every frame.
+    let spec = cut_scene("town");
+    let gpu = Gpu::new().expect("a GPU");
+    let renderer = Renderer::with_samples(&gpu, 1);
+    let size = [480u32, 270];
+    let target = PaneTarget::with_samples(&gpu, size, 1);
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let ground = common::Ground::of(&spec);
+
+    let mut low_view = camera_at(&template, LOW, 0.0, 0.0);
+    low_view.distance = 2.5;
+    let mut high_view = camera_at(&template, HIGH, 0.0, 0.0);
+    high_view.distance = 500.0;
+    let views = [low_view, high_view];
+    let contents = [PaneContent::Scene, PaneContent::Scene];
+
+    let sky = {
+        let empty_frame = cav_render::Frame {
+            scene: &bare,
+            view: &views[0],
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: None,
+            lod: None,
+        };
+        renderer.draw_complete(&gpu, &target, empty_frame).unwrap();
+        let empty = gpu.read_rgba8(target.texture()).unwrap();
+        [empty[0], empty[1], empty[2]]
+    };
+
+    let mut streaming = Streaming::default();
+    streaming.use_cut = true;
+    streaming.refresh(&bare, &views, &contents);
+    if let Some(mem) = settled_memories().lock().unwrap().get(&spec.name).cloned() {
+        streaming.recall_cut(&mem);
+        streaming.refresh(&bare, &views, &contents);
+    }
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&bare, &views, &contents);
+        }
+    }
+    if let Some(mem) = streaming.cut_memory() {
+        settled_memories().lock().unwrap().entry(spec.name.clone()).or_default().merge(&mem);
+    }
+
+    let draw_pane = |pane: usize, streaming: &Streaming, complete: bool| -> (Vec<NodeKey>, u64) {
+        let ho = streaming.cut_handover(pane).expect("cut handover");
+        let sid = ho.gpu_ready.stream_id();
+        let lod = LodFrame {
+            cut: streaming.cut_list(pane).map(<[_]>::to_vec),
+            handover: Some(ho.clone()),
+            ..Default::default()
+        };
+        let wf = streaming.frame().expect("world frame");
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &views[pane],
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: Some(wf),
+            lod: Some(&lod),
+        };
+        if complete {
+            renderer.draw_complete(&gpu, &target, frame).unwrap();
+        } else {
+            renderer.draw(&gpu, &target, frame).unwrap();
+        }
+        let rgba = gpu.read_rgba8(target.texture()).unwrap();
+        let mask = if let Some(ground) = ground {
+            let over = common::over_the_world(&views[pane], size, &ground);
+            over.iter().zip(rgba.chunks(4)).map(|(o, p)| *o && p[..3] == sky).collect()
+        } else {
+            holes(&rgba, size, sky)
+        };
+        let px_holes = mask.iter().filter(|h| **h).count();
+        assert_eq!(px_holes, 0, "pane {pane} showed {px_holes} background hole pixels");
+        let drawn = renderer.world_drawn();
+        assert_eq!(Coverage::new().defects(&ho.tree, &drawn), (0, 0), "pane {pane} partition defects");
+        assert_eq!(unbalanced(&ho.tree, &drawn), 0, "pane {pane} unbalanced");
+        let wg = renderer.world_parts().1.lock().unwrap();
+        assert!(drawn.iter().all(|&n| wg.is_node_ready(wf, n)), "pane {pane} drew an unready node");
+        (drawn, sid)
+    };
+
+    // Initial settle draw of both panes.
+    let (d0_init, sid0) = draw_pane(0, &streaming, true);
+    let (d1_init, sid1) = draw_pane(1, &streaming, true);
+    assert_ne!(sid0, sid1);
+    assert_ne!(d0_init, d1_init);
+    assert!(d0_init.iter().any(|n| n.0 == 0), "low pane 0 must draw L0 chunks");
+
+    let dropped_before = {
+        let mut wg = renderer.world_parts().1.lock().unwrap();
+        wg.swap_log = Some(Box::new(SwapLog::new()));
+        wg.dropped_meshes()
+    };
+
+    let mut interleaved_control = SwapLog::new();
+    for _ in 0..8 {
+        let (d0, _) = draw_pane(0, &streaming, false);
+        assert!(!renderer.world_incomplete(), "pane 0 must stay complete once settled");
+        let (d1, _) = draw_pane(1, &streaming, false);
+        assert!(!renderer.world_incomplete(), "pane 1 must stay complete once settled");
+        assert_eq!(d0, d0_init);
+        assert_eq!(d1, d1_init);
+        interleaved_control.observe(&d0);
+        interleaved_control.observe(&d1);
+    }
+
+    let wg = renderer.world_parts().1.lock().unwrap();
+    assert_eq!(wg.dropped_meshes(), dropped_before, "alternating panes must not evict L0 slots");
+    assert!(wg.swap_log.as_ref().unwrap().swaps().is_empty(), "stationary pane 0 logged false swaps");
+    assert!(wg.pane_swap_log(sid1).unwrap().swaps().is_empty(), "stationary pane 1 logged false swaps");
+    assert!(
+        !interleaved_control.swaps().is_empty(),
+        "control: unscoped SwapLog across 2.5 m and 500 m panes must log false swaps"
+    );
 }
 
 // ---- Preserved Seam Band & Rest-Fringe GPU Tests (until TASK-S25-59) ----------------------------

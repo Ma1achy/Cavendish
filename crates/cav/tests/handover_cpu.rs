@@ -397,6 +397,12 @@ fn the_engine_and_gpu_handover_hold_a_ready_balanced_partition_and_lt7_with_cont
 fn engine_frame_carries_cut_handover_when_cut_is_enabled_and_none_when_disabled() {
     let mut engine = Engine::new();
     engine.apply(Command::load(multi_level_world())).unwrap();
+    if std::env::var_os("CAV_CUT").is_none_or(|v| v != "0") {
+        assert!(
+            engine.frame(0).unwrap().lod.and_then(|l| l.handover.as_ref()).is_some(),
+            "Engine::new() must enable the cut + handover path by default"
+        );
+    }
     engine.set_cut(false);
     assert!(
         engine.frame(0).unwrap().lod.and_then(|l| l.handover.as_ref()).is_none(),
@@ -470,11 +476,19 @@ fn handover_adopt_accepts_a_ready_balanced_partition_and_refuses_defects() {
 }
 
 #[test]
-fn gpu_ready_first_owner_claims_reporting_and_tracks_drawn_nodes() {
+fn first_owner_claims_gpu_ready_reporting_and_tracks_drawn_nodes() {
     use cav_core::voxel::world::ChunkKey;
     use cav_sim::world::lod_view::GpuReady;
 
     let ready = GpuReady::new();
+    let other_stream = GpuReady::new();
+    assert_ne!(ready.stream_id(), 0);
+    assert_ne!(ready.stream_id(), other_stream.stream_id(), "each GpuReady gets a distinct stream_id");
+    let weak = other_stream.downgrade();
+    assert!(weak.is_alive());
+    drop(other_stream);
+    assert!(!weak.is_alive(), "WeakGpuReady expires as soon as its pane slot drops");
+
     let n0 = (0, ChunkKey::new(1, 2, 0));
     let n1 = (1, ChunkKey::new(0, 1, 0));
     assert!(!ready.is_attached());
@@ -496,4 +510,245 @@ fn gpu_ready_first_owner_claims_reporting_and_tracks_drawn_nodes() {
     ready.report(202, set2, vec![n1]);
     assert!(ready.is_ready(n0) && !ready.is_ready(n1));
     assert_eq!(ready.drawn(), vec![n0]);
+}
+
+#[test]
+fn two_panes_at_different_altitudes_keep_independent_handovers_without_eviction_or_false_swaps() {
+    // Criteria (`[B1]`, written before measuring): when two scene camera panes sit stationary at
+    // very different altitudes (Pane 0 at 4 m refined to L0 chunks, Pane 1 at 600 m drawing coarse
+    // bricks) and share one world/streaming and one multi-stream GPU handover table:
+    //   1. Pane 0 and Pane 1 receive distinct `GpuReady::stream_id()` values and distinct settled
+    //      partitions (`drawn_0 != drawn_1`, Pane 0 contains L0 chunks while Pane 1 is all coarse).
+    //   2. Across 8 alternating stationary frames (`Pane 0 -> Pane 1 -> Pane 0 -> ...`), per-stream
+    //      handovers and union residency protection keep `0` partition defects, `0` unready nodes,
+    //      `0` slot evictions of either pane's drawn set, `waiting.is_empty()` (`incomplete == false`),
+    //      and `0` swaps in each pane's `SwapLog`.
+    //   3. Control: sharing a SINGLE `Handover` and `SwapLog` across both panes' `CutHandover`s
+    //      ping-pongs refine/coarsen moves on every alternating draw (`shared_moves > 0`,
+    //      `shared_log.swaps() > 0`) and evicts Pane 0's L0 slots during Pane 1's coarse turn.
+    let spec = multi_level_world();
+    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+    let low = view_from(&template, Vec3::new(2.0, 2.0, 4.0));
+    let high = view_from(&template, Vec3::new(2.0, 2.0, 600.0));
+    let views = [low, high];
+    let contents = [PaneContent::Scene, PaneContent::Scene];
+
+    let mut streaming = Streaming::default();
+    streaming.use_cut = true;
+    streaming.refresh(&spec, &views, &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(&spec, &views, &contents);
+        }
+    }
+
+    let h0 = streaming.cut_handover(0).expect("pane 0 handover");
+    let h1 = streaming.cut_handover(1).expect("pane 1 handover");
+    assert_ne!(h0.gpu_ready.stream_id(), h1.gpu_ready.stream_id());
+
+    let wf = streaming.frame().expect("world frame");
+    let is_res = |f: &WorldFrame, n: NodeKey| {
+        f.empty.contains(&n) || if n.0 == 0 { f.chunks.contains_key(&n.1) } else { f.bricks.contains_key(&n) }
+    };
+
+    // Simulated shared `WorldGpu` keyed by `stream_id`, with union eviction across active streams.
+    let mut gpu_uploaded: BTreeSet<NodeKey> =
+        wf.chunks.keys().map(|&k| (0, k)).chain(wf.bricks.keys().copied()).collect();
+    let mut per_stream: std::collections::BTreeMap<u64, (Handover, SwapLog)> =
+        std::collections::BTreeMap::new();
+    let mut evictions = 0usize;
+
+    for frame_idx in 0..8 {
+        let wf = streaming.frame().expect("world frame");
+        for pane in [0usize, 1] {
+            let cin = streaming.cut_handover(pane).expect("cut handover");
+            let sid = cin.gpu_ready.stream_id();
+            for &k in wf.chunks.keys() {
+                gpu_uploaded.insert((0, k));
+            }
+            for &item in wf.bricks.keys() {
+                gpu_uploaded.insert(item);
+            }
+            let (mut ho, mut log) =
+                per_stream.remove(&sid).unwrap_or_else(|| (Handover::new(), SwapLog::new()));
+            if ho.is_empty() {
+                assert!(ho.adopt(&cin.tree, &cin.initial, &|n| {
+                    wf.empty.contains(&n) || gpu_uploaded.contains(&n)
+                }));
+            }
+            let step = ho.step(&cin.tree, &cin.wanted, &cin.needed, &|n| {
+                wf.empty.contains(&n) || gpu_uploaded.contains(&n)
+            });
+            assert!(step.waiting.is_empty(), "settled pane {pane} must not remain incomplete");
+            let drawn = ho.drawn();
+            assert_eq!(Coverage::new().defects(&cin.tree, &drawn), (0, 0));
+            assert_eq!(unbalanced(&cin.tree, &drawn), 0);
+            assert!(
+                drawn.iter().all(|&n| is_res(wf, n) && (wf.empty.contains(&n) || gpu_uploaded.contains(&n)))
+            );
+            log.observe(&drawn);
+            per_stream.insert(sid, (ho, log));
+
+            // Union post-eviction across ALL active streams: nothing drawn by any pane is evicted.
+            let before = gpu_uploaded.len();
+            gpu_uploaded
+                .retain(|&n| is_res(wf, n) || per_stream.values().any(|(other_ho, _)| other_ho.contains(n)));
+            evictions += before - gpu_uploaded.len();
+            cin.gpu_ready.report(1, gpu_uploaded.clone(), drawn);
+        }
+        if frame_idx == 0 {
+            let d0 = per_stream[&h0.gpu_ready.stream_id()].0.drawn();
+            let d1 = per_stream[&h1.gpu_ready.stream_id()].0.drawn();
+            assert_ne!(d0, d1);
+            assert!(d0.iter().any(|n| n.0 == 0), "low pane 0 must draw L0 chunks");
+            assert!(d1.iter().all(|n| n.0 > 0), "high pane 1 at 600 m must draw coarse bricks");
+        }
+    }
+
+    assert_eq!(evictions, 0, "active panes must never evict each other's GPU slots");
+    for (&sid, (_, log)) in &per_stream {
+        assert!(log.swaps().is_empty(), "stationary pane stream {sid} logged false swaps");
+    }
+
+    // Failing control A (multi-level separation, settled `wf` where intermediate L1/L2 bricks were
+    // evicted): a single shared `Handover` stuck on Pane 0's L0 partition cannot step across the
+    // missing intermediate levels to Pane 1's coarse cut, leaving `!step.waiting.is_empty()`
+    // (perpetual `incomplete = true`) on every Pane 1 prepare and never reaching Pane 1's cut.
+    let mut stuck_ho = Handover::new();
+    let mut stuck_incomplete = 0usize;
+    let wf = streaming.frame().expect("world frame");
+    for _ in 0..4 {
+        for pane in [0usize, 1] {
+            let cin = streaming.cut_handover(pane).expect("cut handover");
+            if stuck_ho.is_empty() {
+                let _ = stuck_ho.adopt(&cin.tree, &cin.initial, &|n| is_res(wf, n));
+            }
+            let step = stuck_ho.step(&cin.tree, &cin.wanted, &cin.needed, &|n| is_res(wf, n));
+            if pane == 1 && (!step.waiting.is_empty() || stuck_ho.drawn() != cin.wanted) {
+                stuck_incomplete += 1;
+            }
+        }
+    }
+    assert_eq!(
+        stuck_incomplete, 4,
+        "control A: single shared Handover across 4 m and 600 m panes must stay perpetually incomplete"
+    );
+
+    // Failing control B (all candidate nodes uploaded on the shared GPU): a single shared `Handover`
+    // and unscoped `SwapLog` ping-pongs refine/coarsen moves on every alternating pane prepare and
+    // logs false swaps on stationary cameras.
+    let mut thrash_ho = Handover::new();
+    let mut thrash_log = SwapLog::new();
+    let mut thrash_moves = 0usize;
+    for _ in 0..4 {
+        for pane in [0usize, 1] {
+            let cin = streaming.cut_handover(pane).expect("cut handover");
+            if thrash_ho.is_empty() {
+                let _ = thrash_ho.adopt(&cin.tree, &cin.initial, &|_| true);
+            }
+            let step = thrash_ho.step(&cin.tree, &cin.wanted, &cin.needed, &|_| true);
+            thrash_moves += step.moves.len();
+            thrash_log.observe(&thrash_ho.drawn());
+        }
+    }
+    assert!(thrash_moves > 0, "control B: single shared Handover with uploaded levels must thrash");
+    assert!(
+        !thrash_log.swaps().is_empty(),
+        "control B: interleaved SwapLog across two panes must log false swaps"
+    );
+}
+
+#[test]
+fn switching_a_scene_pane_to_a_tower_lod_view_and_back_keeps_its_camera_handover_warm() {
+    // Criteria (`[B2]` / `E6`, written before measuring): on `Engine::new()` (`use_cut = true`),
+    // when Pane 1 holds `LodView::Tower(1)` and Pane 0 is settled on `LodView::Camera`:
+    //   1. Switching Pane 0 to `LodView::Tower(1)` emits `LodFrame::list.is_some()` and
+    //      `LodFrame::handover.is_none()` / `cut.is_none()` with `streaming().pending() == 0`,
+    //      while keeping Pane 0's camera `PaneCut` warm in `Streaming`.
+    //   2. Switching Pane 0 back to `LodView::Camera` immediately restores the exact same settled
+    //      `CutHandover::initial` partition and `GpuReady::stream_id()` with `pending() == 0`.
+    //   3. Control: once NO pane holds `LodView::Tower(1)` (Pane 1 also switched to `Camera` and
+    //      settled), `Tower(1)`'s exclusive fine bricks are let go, so switching Pane 0 to
+    //      `LodView::Tower(1)` afterwards asks streaming for missing nodes (`pending() > 0`).
+    use cav_engine::ViewCommand;
+    use cav_sim::world::lod_view::LodView;
+
+    let mut spec = cav_sim::dev::world_box();
+    {
+        let world = spec.world.as_mut().expect("a world");
+        world.pitch = 0.5;
+        world.supersample = 1;
+        world.lod.error_px = 64.0;
+        world.pieces = vec![PieceSpec {
+            label: "hills".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-120.0, -120.0],
+                hi: [120.0, 120.0],
+                bottom: -3.0,
+                level: -1.0,
+                relief: 1.5,
+                wavelength: 60.0,
+                seed: 3,
+            },
+        }];
+    }
+
+    let mut engine = Engine::new();
+    engine.set_cut(true);
+    engine.apply(Command::load(spec)).unwrap();
+    engine.run_line("panes 2").unwrap();
+    engine.apply(Command::View(ViewCommand::LodView { pane: 1, view: LodView::Tower(1) })).unwrap();
+    assert!(engine.settle(Duration::from_secs(60)), "world read must arrive");
+    assert!(engine.settle_world(Duration::from_secs(60)), "both panes' worlds must settle");
+
+    let before = engine
+        .frame(0)
+        .unwrap()
+        .lod
+        .and_then(|l| l.handover.clone())
+        .expect("camera pane 0 must carry CutHandover");
+    let before_sid = before.gpu_ready.stream_id();
+    let before_drawn = before.initial.clone();
+    assert!(!before_drawn.is_empty());
+
+    // Switch Pane 0 to `LodView::Tower(1)`: explicit tower list active, handover suppressed on
+    // `LodFrame`, and `pending() == 0`.
+    engine.apply(Command::View(ViewCommand::LodView { pane: 0, view: LodView::Tower(1) })).unwrap();
+    engine.poll();
+    assert_eq!(engine.streaming().pending(), 0, "switching to resident tower view must queue nothing");
+    let tower_lod = engine.frame(0).unwrap().lod.cloned().expect("lod frame");
+    assert!(tower_lod.list.is_some(), "tower LodView must populate LodFrame::list");
+    assert!(
+        tower_lod.cut.is_none() && tower_lod.handover.is_none(),
+        "tower LodView must not attach camera cut/handover while list is present"
+    );
+
+    // Switch Pane 0 back to `LodView::Camera`: camera handover is warm, same stream_id, `pending == 0`.
+    engine.apply(Command::View(ViewCommand::LodView { pane: 0, view: LodView::Camera })).unwrap();
+    engine.poll();
+    assert_eq!(
+        engine.streaming().pending(),
+        0,
+        "switching back to LodView::Camera must not re-queue evicted camera bricks"
+    );
+    let after = engine
+        .frame(0)
+        .unwrap()
+        .lod
+        .and_then(|l| l.handover.clone())
+        .expect("camera pane 0 must carry CutHandover again");
+    assert_eq!(after.gpu_ready.stream_id(), before_sid, "warm PaneCut keeps its stream_id");
+    assert_eq!(after.initial, before_drawn, "warm PaneCut keeps its settled drawn partition");
+
+    // Control: with Pane 1 also on `Camera`, `Tower(1)`'s exclusive fine nodes are dropped, so
+    // switching Pane 0 to `Tower(1)` now must queue missing bricks (`pending() > 0`).
+    engine.apply(Command::View(ViewCommand::LodView { pane: 1, view: LodView::Camera })).unwrap();
+    assert!(engine.settle_world(Duration::from_secs(60)));
+    engine.apply(Command::View(ViewCommand::LodView { pane: 0, view: LodView::Tower(1) })).unwrap();
+    assert!(
+        engine.streaming().pending() > 0,
+        "control: with no pane keeping Tower(1)'s list, switching to it must ask streaming"
+    );
 }

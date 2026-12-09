@@ -1,0 +1,588 @@
+//! The mesher that bakes ambient occlusion into a chunk's greedy quads (TASK-S21-01;
+//! `docs/research/voxel-lighting.md` §3.1). Used only for the chunks and bricks a pane in a look
+//! with AO draws; every other world is meshed by the bitwise mesher of `world.rs`, untouched.
+//!
+//! **The merge rule.** The cells of a face's slice are merged greedily, in rows along `u` and then
+//! down `v`, but only when they have the same material **and** the same AO byte, and a run may
+//! grow along an axis only if the cell's AO does not change along it ([`crate::ao`]'s
+//! `constant_along_u` and `constant_along_v`): else a merged strip of `n` cells would stretch one
+//! cell's gradient over `n` cells. A flat open floor and a plain wall (all corners 0) merge as
+//! fully as before; a cell at an AO gradient stays one cell wide. `the_merged_quads_hold_each_cells_ao`
+//! holds the property by reconstructing each cell's AO from the merged quads.
+//!
+//! **Neighbour reach.** A chunk's six face neighbours are read (the same ones the bitwise mesher
+//! culls against, as `greedy_mesh_chunk` is given them: a neighbour not passed is air); the twelve
+//! edge and eight corner neighbours are not, so a corner vertex of a face on the chunk's rim reads
+//! air where the diagonal chunk may hold matter. That leaves a faint step in AO along a chunk's
+//! edge in the rare case of matter exactly there; the streaming re-meshes a chunk when a face
+//! neighbour changes (`around`), not a diagonal one (`plan/IDEAS.md`).
+//!
+//! Frames and units: cells of the chunk, `0..32` along each axis, as [`super::ChunkVertex`].
+//! Allowed dependencies: `cav-core`'s chunk cells and the parent module's mesh types.
+
+use cav_core::voxel::world::{ChunkCells, cell_index};
+
+use super::{Mesh, emit_quad, facing_layer};
+use crate::ao;
+
+/// The padded side: the chunk's 32 cells and one layer of its face neighbours on each side.
+const PAD: usize = 34;
+
+/// A chunk's cells and the layers of its six face neighbours that touch it, as materials + 1
+/// (0 empty), for reading a cell and what lies beside it. Edge and corner neighbours are air.
+pub struct Padded {
+    cells: Vec<u8>,
+}
+
+impl Padded {
+    /// The chunk `cells` with its face `neighbours` (face order −x, +x, −y, +y, −z, +z; `None` is air).
+    #[must_use]
+    pub fn new(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6]) -> Self {
+        let mut padded = vec![0u8; PAD * PAD * PAD];
+        let own = cells.materials();
+        for z in 0..32 {
+            for y in 0..32 {
+                let at = Self::at(0, y, z);
+                let from = cell_index([0, y as u32, z as u32]);
+                padded[at..at + 32].copy_from_slice(&own[from..from + 32]);
+            }
+        }
+        for (face, nb) in neighbours.iter().enumerate() {
+            let Some(nb) = nb else { continue };
+            let axis = face / 2;
+            let layer = nb.materials_layer(axis, facing_layer(face));
+            let beyond = if face % 2 == 1 { 32 } else { -1 };
+            let near = facing_layer(face) as usize;
+            for b in 0..32usize {
+                for a in 0..32usize {
+                    // The layer holds the cells with coordinate `near` along `axis`.
+                    let mut c = [0usize; 3];
+                    c[axis] = near;
+                    c[(axis + 1) % 3] = a;
+                    c[(axis + 2) % 3] = b;
+                    let m = layer[cell_index([c[0] as u32, c[1] as u32, c[2] as u32])];
+                    let mut p = [0i32; 3];
+                    p[axis] = beyond;
+                    p[(axis + 1) % 3] = a as i32;
+                    p[(axis + 2) % 3] = b as i32;
+                    padded[Self::at(p[0], p[1], p[2])] = m;
+                }
+            }
+        }
+        Self { cells: padded }
+    }
+
+    fn at(x: i32, y: i32, z: i32) -> usize {
+        debug_assert!((-1..=32).contains(&x) && (-1..=32).contains(&y) && (-1..=32).contains(&z));
+        (x + 1) as usize + PAD * ((y + 1) as usize + PAD * (z + 1) as usize)
+    }
+
+    /// The material + 1 at cell `p` (`-1..=32` along each axis; 0 empty).
+    #[must_use]
+    pub fn material(&self, p: [i32; 3]) -> u8 {
+        self.cells[Self::at(p[0], p[1], p[2])]
+    }
+
+    /// Whether cell `p` holds matter.
+    #[must_use]
+    pub fn solid(&self, p: [i32; 3]) -> bool {
+        self.material(p) != 0
+    }
+
+    /// The AO byte of face `face` of the cell `p` (which must be solid): the occlusion at each of its four
+    /// corners from the three cells beside the face's open side ([`ao::vertex_occlusion`]), packed
+    /// ([`ao::pack`]). The cell beyond the face may be in a neighbour's layer (`-1` or `32`); the
+    /// cells beside it that would lie in an edge or corner neighbour read as air.
+    #[must_use]
+    pub fn face_ao(&self, p: [i32; 3], face: usize) -> u8 {
+        let axis = face / 2;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut open = p;
+        open[axis] += if face % 2 == 1 { 1 } else { -1 };
+        let at = |du: i32, dv: i32| {
+            let mut q = open;
+            q[u] += du;
+            q[v] += dv;
+            // Beyond one layer of padding on a second axis: an edge or corner neighbour, air.
+            let inside = q.iter().all(|c| (-1..=32).contains(c));
+            let off = q.iter().filter(|c| !(0..32).contains(*c)).count();
+            inside && off <= 1 && self.solid(q)
+        };
+        let mut corners = [0u8; 4];
+        for cv in 0..2i32 {
+            for cu in 0..2i32 {
+                let (du, dv) = (2 * cu - 1, 2 * cv - 1);
+                corners[(cu + 2 * cv) as usize] = ao::vertex_occlusion(at(du, 0), at(0, dv), at(du, dv));
+            }
+        }
+        ao::pack(corners)
+    }
+}
+
+/// [`super::greedy_mesh_chunk`] with ambient occlusion baked in: the same exposed faces, merged
+/// as the module's rule says, each quad's four vertices carrying its AO byte in `attributes[3]`.
+/// The mesh says so ([`Mesh::ao`]).
+#[must_use]
+pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6], slot: u16) -> Mesh {
+    let mut out = Mesh { ao: true, ..Mesh::default() };
+    if cells.leaves.is_empty() {
+        return out;
+    }
+    let padded = Padded::new(cells, neighbours);
+    // Every exposed face of every cell, by face and slice: `(material + 1, AO byte)`, material 0
+    // for none. One pass over the cells; each solid cell tests its six sides once.
+    let mut grids = vec![[[(0u8, 0u8); 32]; 32]; 6 * 32];
+    let mut any = [0u32; 6];
+    for z in 0..32i32 {
+        for y in 0..32i32 {
+            for x in 0..32i32 {
+                let p = [x, y, z];
+                let m = padded.material(p);
+                if m == 0 {
+                    continue;
+                }
+                for face in 0..6usize {
+                    let axis = face / 2;
+                    let mut beyond = p;
+                    beyond[axis] += if face % 2 == 1 { 1 } else { -1 };
+                    if padded.solid(beyond) {
+                        continue;
+                    }
+                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                    grids[face * 32 + p[axis] as usize][p[v] as usize][p[u] as usize] =
+                        (m, padded.face_ao(p, face));
+                    any[face] |= 1 << p[axis];
+                }
+            }
+        }
+    }
+    for face in 0..6usize {
+        let axis = face / 2;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let positive = face % 2 == 1;
+        for slice in 0..32usize {
+            if (any[face] >> slice) & 1 == 0 {
+                continue;
+            }
+            let grid = &grids[face * 32 + slice];
+            let plane = (slice + usize::from(positive)) as u16;
+            let mut used = [[false; 32]; 32];
+            for b in 0..32usize {
+                for a in 0..32usize {
+                    let key @ (m, byte) = grid[b][a];
+                    if m == 0 || used[b][a] {
+                        continue;
+                    }
+                    let mut width = 1usize;
+                    if ao::constant_along_u(byte) {
+                        while a + width < 32 && !used[b][a + width] && grid[b][a + width] == key {
+                            width += 1;
+                        }
+                    }
+                    let mut height = 1usize;
+                    if ao::constant_along_v(byte) {
+                        while b + height < 32
+                            && (a..a + width).all(|x| !used[b + height][x] && grid[b + height][x] == key)
+                        {
+                            height += 1;
+                        }
+                    }
+                    for row in used.iter_mut().skip(b).take(height) {
+                        row[a..a + width].fill(true);
+                    }
+                    let first = out.vertices.len();
+                    emit_quad(
+                        &mut out,
+                        face,
+                        axis,
+                        u,
+                        v,
+                        plane,
+                        a as u16,
+                        b as u16,
+                        width as u16,
+                        height as u16,
+                        m - 1,
+                        slot,
+                    );
+                    for vertex in &mut out.vertices[first..] {
+                        vertex.attributes[3] = byte;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The AO byte `cell`'s face `face` has, read from a whole world of cells: the oracle the tests
+/// hold the mesher to. `solid` says whether a cell holds matter (any coordinates, so edge and
+/// corner neighbours are read as the world has them).
+#[must_use]
+pub fn reference_face_ao(solid: &dyn Fn([i32; 3]) -> bool, cell: [i32; 3], face: usize) -> u8 {
+    let axis = face / 2;
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let mut open = cell;
+    open[axis] += if face % 2 == 1 { 1 } else { -1 };
+    let at = |du: i32, dv: i32| {
+        let mut q = open;
+        q[u] += du;
+        q[v] += dv;
+        solid(q)
+    };
+    let mut corners = [0u8; 4];
+    for cv in 0..2i32 {
+        for cu in 0..2i32 {
+            let (du, dv) = (2 * cu - 1, 2 * cv - 1);
+            corners[(cu + 2 * cv) as usize] = ao::vertex_occlusion(at(du, 0), at(0, dv), at(du, dv));
+        }
+    }
+    ao::pack(corners)
+}
+
+/// A chunk's cells from a dense array of `32³` materials + 1 (0 empty), x fastest: a helper for the tests.
+#[cfg(test)]
+pub fn cells_of(materials: &[u8]) -> ChunkCells {
+    use cav_core::voxel::tree::Leaf;
+    assert_eq!(materials.len(), cav_core::voxel::world::CHUNK_CELLS);
+    let mut palette: Vec<u8> = materials.iter().filter(|&&m| m != 0).map(|&m| m - 1).collect();
+    palette.sort_unstable();
+    palette.dedup();
+    let mut leaves: Vec<Leaf> = (0..materials.len() as u32)
+        .filter(|&i| materials[i as usize] != 0)
+        .map(|i| Leaf {
+            key: cav_core::voxel::morton::encode([i % 32, (i / 32) % 32, i / 1024]),
+            level: 0,
+            count: 1,
+            material: palette.binary_search(&(materials[i as usize] - 1)).expect("in the palette") as u8,
+        })
+        .collect();
+    leaves.sort_by_key(|l| l.key);
+    ChunkCells { key: cav_core::voxel::world::ChunkKey::new(0, 0, 0), leaves, palette }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pass criteria, written before the first run (TASK-S21-01):
+    //!
+    //! - **AO1** the bytes of hand-worked configurations (a flat floor, a cube's foot, a wall's foot,
+    //!   a concave corner of two walls, a convex top) are exactly the numbers derived by hand from
+    //!   0fps's rule.
+    //! - **AO2** over random worlds of four fills, every exposed face of a cell is covered by
+    //!   exactly one merged quad of its material, and the occlusion at each corner of each cell,
+    //!   read back from the merged quads, equals the unmerged cell's (to 1e-5). *Control:* the
+    //!   bitwise mesher's quads (merged on material alone), each given its first cell's AO, are
+    //!   wrong on at least one cell of the same world.
+    //! - **AO3** a plain box is six quads (the AO rule costs a flat world nothing); a floor with a
+    //!   cube on it has more quads than without the AO rule and fewer than one a cell.
+    //! - **AO4** a face neighbour's layer is read: a wall in the next chunk darkens the floor at its
+    //!   foot, and a chunk meshed without that neighbour is open there. *Control:* the two bytes differ.
+    //! - **AO5** the mesh the data look uses is untouched: `greedy_mesh_chunk` stores the byte 0 in
+    //!   every vertex and every packed quad.
+    use super::*;
+    use crate::world::{greedy_mesh_chunk, pack_quads};
+    use std::collections::HashMap;
+
+    const AIR: u8 = 0;
+
+    /// A dense chunk from a function of the cell (material + 1, 0 for none).
+    fn dense(f: impl Fn([i32; 3]) -> u8) -> Vec<u8> {
+        (0..32768usize).map(|i| f([(i % 32) as i32, ((i / 32) % 32) as i32, (i / 1024) as i32])).collect()
+    }
+
+    fn unit(seed: u64, n: u64) -> f64 {
+        let mut z = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn random(seed: u64, fill: f64) -> Vec<u8> {
+        dense(|p| {
+            let i = (p[0] + 32 * p[1] + 1024 * p[2]) as u64;
+            if unit(seed, i) < fill { 1 + (unit(seed + 1, i) * 3.0) as u8 } else { AIR }
+        })
+    }
+
+    fn solid_of(cells: &[u8]) -> impl Fn([i32; 3]) -> bool + '_ {
+        move |p| {
+            p.iter().all(|c| (0..32).contains(c)) && cells[(p[0] + 32 * p[1] + 1024 * p[2]) as usize] != 0
+        }
+    }
+
+    /// A quad of a mesh: `(face, plane, a, b, width, height, material, byte)`.
+    type Quad = (usize, i32, i32, i32, i32, i32, u8, u8);
+
+    /// The quads of a mesh.
+    fn quads(mesh: &Mesh) -> Vec<Quad> {
+        mesh.vertices
+            .chunks(4)
+            .map(|v| {
+                let face = usize::from(v[0].attributes[0]);
+                let axis = face / 2;
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                let (a, b) = (i32::from(v[0].cell[u]), i32::from(v[0].cell[w]));
+                let width = i32::from(v[2].cell[u]) - a;
+                let height = i32::from(v[2].cell[w]) - b;
+                (
+                    face,
+                    i32::from(v[0].cell[axis]),
+                    a,
+                    b,
+                    width,
+                    height,
+                    v[0].attributes[1],
+                    v[0].attributes[3],
+                )
+            })
+            .collect()
+    }
+
+    /// The cell a quad's cell `(i, j)` is: its coordinates.
+    fn cell_of(face: usize, plane: i32, a: i32, b: i32, i: i32, j: i32) -> [i32; 3] {
+        let axis = face / 2;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut p = [0i32; 3];
+        p[axis] = plane - i32::from(face % 2 == 1);
+        p[u] = a + i;
+        p[v] = b + j;
+        p
+    }
+
+    /// Every exposed face-cell of `cells` (no neighbours), `(face, cell) -> material`.
+    fn exposed(cells: &[u8]) -> HashMap<(usize, [i32; 3]), u8> {
+        let solid = solid_of(cells);
+        let mut out = HashMap::new();
+        for p in (0..32768i32).map(|i| [i % 32, (i / 32) % 32, i / 1024]) {
+            if !solid(p) {
+                continue;
+            }
+            for face in 0..6 {
+                let mut beyond = p;
+                beyond[face / 2] += if face % 2 == 1 { 1 } else { -1 };
+                if !solid(beyond) {
+                    out.insert((face, p), cells[(p[0] + 32 * p[1] + 1024 * p[2]) as usize] - 1);
+                }
+            }
+        }
+        out
+    }
+
+    /// The first AO byte of each face-cell the quads cover whose reconstructed corners differ from
+    /// the oracle's; and how many cells are covered more than once or not at all.
+    fn check(cells: &[u8], quads: &[Quad]) -> (usize, usize) {
+        let solid = solid_of(cells);
+        let want = exposed(cells);
+        let mut seen: HashMap<(usize, [i32; 3]), u32> = HashMap::new();
+        let mut wrong = 0;
+        for &(face, plane, a, b, width, height, material, byte) in quads {
+            for j in 0..height {
+                for i in 0..width {
+                    let p = cell_of(face, plane, a, b, i, j);
+                    *seen.entry((face, p)).or_default() += 1;
+                    if want.get(&(face, p)) != Some(&material) {
+                        wrong += 1;
+                        continue;
+                    }
+                    let oracle = ao::corners(reference_face_ao(&solid, p, face));
+                    for cv in 0..2 {
+                        for cu in 0..2 {
+                            let u = (i + cu) as f32 / width as f32;
+                            let v = (j + cv) as f32 / height as f32;
+                            let got = ao::interpolated(byte, u, v);
+                            if (got - f32::from(oracle[(cu + 2 * cv) as usize])).abs() > 1e-5 {
+                                wrong += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let coverage = want.keys().filter(|k| seen.get(k) != Some(&1)).count()
+            + seen.keys().filter(|k| !want.contains_key(k)).count();
+        (wrong, coverage)
+    }
+
+    #[test]
+    fn ao1_hand_worked_configurations() {
+        // A floor of z < 10 with a cube at (16, 16, 10), a wall of x >= 24 and a wall of y >= 24 above it.
+        let cells = dense(|[x, y, z]| {
+            u8::from(z < 10 || (x == 16 && y == 16 && z == 10) || ((x >= 24 || y >= 24) && z < 20)) * 2
+        });
+        let solid = solid_of(&cells);
+        let byte = |p: [i32; 3], face: usize| {
+            ao::corners(Padded::new(&cells_of(&cells), [None; 6]).face_ao(p, face))
+        };
+        // The floor far from everything: all open.
+        assert_eq!(byte([5, 5, 9], 5), [0, 0, 0, 0]);
+        // The floor beside the cube, at its west foot (cell (15, 16, 9), top face): the cube is the
+        // side at +u (x), both corners at +x touch it: corners (1, 0) and (1, 1) are 1.
+        assert_eq!(byte([15, 16, 9], 5), [0, 1, 0, 1]);
+        // The floor diagonal to the cube: only the corner cell touches it, at corner (1, 1).
+        assert_eq!(byte([15, 15, 9], 5), [0, 0, 0, 1]);
+        // The cube's own top: nothing above, all open (a convex edge is not occluded).
+        assert_eq!(byte([16, 16, 10], 5), [0, 0, 0, 0]);
+        // The floor at the foot of a wall that runs on along y (cell (23, 5, 9)): at each +x corner
+        // the side cell (24, y, 10) and the corner cell (24, y ± 1, 10) are both wall: 1 + 1 = 2.
+        assert_eq!(byte([23, 5, 9], 5), [0, 2, 0, 2]);
+        // The concave corner of two walls (cell (23, 23, 9)): corner (1, 1) has both sides solid: 3;
+        // (1, 0) and (0, 1) have one side and the corner cell each: 2.
+        assert_eq!(byte([23, 23, 9], 5), [0, 2, 2, 3]);
+        // And the oracle says the same for each (the oracle is the rule on a whole world).
+        for p in [[15, 16, 9], [15, 15, 9], [23, 23, 9], [23, 5, 9]] {
+            assert_eq!(ao::corners(reference_face_ao(&solid, p, 5)), byte(p, 5));
+        }
+        // A wall's face at its foot: the wall's -x face at (24, 5, 10), open layer x = 23, the floor
+        // below it (z = 9): the two corners on the floor side (cv = 0) have the side cell and the
+        // corner cell solid (2); the two above are open.
+        let wall = ao::corners(reference_face_ao(&solid, [24, 5, 10], 0));
+        assert_eq!(wall, [2, 2, 0, 0], "{wall:?}");
+        // Control (the rule's failure): `||` for `&&` makes the concave corner and the one-sided
+        // cases the same, so the foot cell's [0, 1, 0, 1] would read 3 at its solid sides.
+        let wrong = |s1: bool, s2: bool, c: bool| if s1 || s2 { 3u8 } else { u8::from(c) };
+        assert_ne!(wrong(true, false, false), ao::vertex_occlusion(true, false, false));
+    }
+
+    #[test]
+    fn ao2_merged_quads_hold_each_cell_s_ao_and_cover_each_face_once() {
+        let mut quad_counts = Vec::new();
+        for (seed, fill) in [(11u64, 0.08), (12, 0.2), (13, 0.5), (14, 0.85)] {
+            let cells = random(seed, fill);
+            let mesh = greedy_mesh_chunk_ao(&cells_of(&cells), [None; 6], 0);
+            assert!(mesh.ao);
+            let q = quads(&mesh);
+            assert_eq!(check(&cells, &q), (0, 0), "fill {fill}");
+            quad_counts.push(q.len());
+        }
+        // A nontrivial world has quads wider than a cell (the merging happens).
+        let cells = dense(|[x, y, z]| u8::from(z < 10 || (x == 16 && y == 16 && z == 10)) * 2);
+        let q = quads(&greedy_mesh_chunk_ao(&cells_of(&cells), [None; 6], 0));
+        assert!(q.iter().any(|&(.., w, h, _, _)| w * h >= 20), "the open floor still merges");
+        assert_eq!(check(&cells, &q), (0, 0));
+
+        // Control: the bitwise mesher merges on material alone. Giving each of its quads its first
+        // cell's AO (what the byte would be if the key had not changed), the same check fails.
+        let cells = random(12, 0.2);
+        let solid = solid_of(&cells);
+        let old = greedy_mesh_chunk(&cells_of(&cells), [None; 6], 0);
+        let controlled: Vec<_> = quads(&old)
+            .into_iter()
+            .map(|(face, plane, a, b, w, h, m, _)| {
+                let first = cell_of(face, plane, a, b, 0, 0);
+                (face, plane, a, b, w, h, m, reference_face_ao(&solid, first, face))
+            })
+            .collect();
+        let (wrong, _) = check(&cells, &controlled);
+        assert!(wrong > 0, "control: merging on material alone must break some cell's AO");
+        // And the AO rule's quads are never fewer than the old key's (it splits, never joins).
+        assert!(quads(&old).len() <= quad_counts[1], "{} vs {}", quads(&old).len(), quad_counts[1]);
+    }
+
+    #[test]
+    fn ao3_a_flat_world_costs_nothing_and_a_feature_splits_locally() {
+        let box_cells =
+            dense(|[x, y, z]| u8::from((8..24).contains(&x) && (8..24).contains(&y) && (8..24).contains(&z)));
+        assert_eq!(greedy_mesh_chunk_ao(&cells_of(&box_cells), [None; 6], 0).vertices.len(), 6 * 4);
+        let floor = dense(|[_, _, z]| u8::from(z < 10));
+        let with_cube = dense(|[x, y, z]| u8::from(z < 10 || (x == 16 && y == 16 && z == 10)));
+        let plain = greedy_mesh_chunk_ao(&cells_of(&floor), [None; 6], 0).vertices.len() / 4;
+        let cube = greedy_mesh_chunk_ao(&cells_of(&with_cube), [None; 6], 0).vertices.len() / 4;
+        let old = greedy_mesh_chunk(&cells_of(&with_cube), [None; 6], 0).vertices.len() / 4;
+        assert_eq!(plain, 6, "a floor is one quad a face of the slab, the rim included (no neighbours)");
+        assert!(
+            cube > old && cube < 100,
+            "{cube} quads with AO, {old} without: a local split, not one a cell"
+        );
+    }
+
+    #[test]
+    fn ao4_the_neighbour_chunk_s_layer_is_read() {
+        let floor = |extra: bool| {
+            dense(move |[x, y, z]| {
+                let _ = (x, y);
+                u8::from(z < 10 || (extra && x == 0 && z < 20 && y == 16))
+            })
+        };
+        let own = cells_of(&dense(|[_, _, z]| u8::from(z < 10)));
+        // The +x neighbour has a wall column at its x = 0, y = 16, to z = 20.
+        let wall = cells_of(&floor(true));
+        let with = Padded::new(&own, [None, Some(&wall), None, None, None, None]);
+        let without = Padded::new(&own, [None; 6]);
+        // Own cell (31, 16, 9)'s top face, open layer z = 10: side +x is the neighbour's (32, 16, 10).
+        let a = with.face_ao([31, 16, 9], 5);
+        let b = without.face_ao([31, 16, 9], 5);
+        assert_eq!(ao::corners(a), [0, 1, 0, 1]);
+        assert_eq!(ao::corners(b), [0; 4]);
+        assert_ne!(a, b, "control: without the neighbour the foot is open");
+        // The edge neighbour (+x, +z) is not read: a cell on the top rim reads it as air.
+        let top = cells_of(&dense(|[_, _, z]| u8::from(z > 20)));
+        let above = cells_of(&dense(|[x, y, z]| u8::from(x == 0 && y == 5 && z == 0)));
+        let rim = Padded::new(&top, [None, None, None, None, None, Some(&above)]);
+        // Cell (31, 5, 31)'s +z face: open layer z = 32 (the +z neighbour), side +x at (32, 5, 32) is
+        // the diagonal chunk: read as air, while the (31, 5, 32) cell is solid in `above`.
+        assert!(!rim.solid([32, 5, 32]), "the edge neighbour is air");
+    }
+
+    #[test]
+    fn ao5_a_mesh_without_ao_stores_the_open_byte() {
+        let cells = cells_of(&random(21, 0.4));
+        let mesh = greedy_mesh_chunk(&cells, [None; 6], 0);
+        assert!(!mesh.ao && mesh.vertices.iter().all(|v| v.attributes[3] == 0));
+        assert!(pack_quads(&mesh).iter().all(|q| (q[1] >> 8) & 255 == 0));
+        // Control: the AO mesh of the same world has bytes (so the check above looks at something).
+        let with = greedy_mesh_chunk_ao(&cells, [None; 6], 0);
+        assert!(pack_quads(&with).iter().any(|q| (q[1] >> 8) & 255 != 0));
+    }
+
+    /// The cost of the AO mesher on the town's chunks, measured (run with `--ignored --release
+    /// --nocapture`). Criteria, fixed before the first run: over the sampled chunks the AO meshes
+    /// have at most 2.5 times the quads of the plain ones (the vertex budget `MAX_WORLD_VERTICES`
+    /// has room for it), and a chunk takes at most 1.5 ms on one thread in release (the plain
+    /// mesher takes about 0.08 ms; the AO path is a plain loop, not bitwise, and is used only by
+    /// a look that asks). Every chunk's AO is also the oracle's (`check`).
+    #[test]
+    #[ignore = "a measurement: cargo test -p cav-render --release --lib ao_cost -- --ignored --nocapture"]
+    fn ao_cost_on_the_town() {
+        use cav_core::voxel::world::{ChunkCells, ChunkKey};
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let mut chunks: HashMap<ChunkKey, ChunkCells> = HashMap::new();
+        for kz in -1..=1 {
+            for ky in -18..=-12 {
+                for kx in 9..=16 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Some(c) = world.chunk(key).expect("voxelise") {
+                        chunks.insert(key, ChunkCells { key, leaves: c.tree.leaves, palette: c.palette });
+                    }
+                }
+            }
+        }
+        let around = |key: ChunkKey| -> [Option<&ChunkCells>; 6] {
+            let d = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+            std::array::from_fn(|f| {
+                chunks.get(&ChunkKey::new(key.x + d[f][0], key.y + d[f][1], key.z + d[f][2]))
+            })
+        };
+        let (mut plain_quads, mut ao_quads) = (0usize, 0usize);
+        let (mut plain_time, mut ao_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for (&key, cells) in &chunks {
+            let t = std::time::Instant::now();
+            let plain = greedy_mesh_chunk(cells, around(key), 0);
+            plain_time += t.elapsed();
+            let t = std::time::Instant::now();
+            let with = greedy_mesh_chunk_ao(cells, around(key), 0);
+            ao_time += t.elapsed();
+            plain_quads += plain.vertices.len() / 4;
+            ao_quads += with.vertices.len() / 4;
+        }
+        let n = chunks.len() as f64;
+        let (plain_ms, ao_ms) = (plain_time.as_secs_f64() * 1e3 / n, ao_time.as_secs_f64() * 1e3 / n);
+        eprintln!(
+            "town: {} chunks; quads {plain_quads} plain, {ao_quads} with AO ({:.2}x); {plain_ms:.3} ms plain, {ao_ms:.3} ms with AO a chunk",
+            chunks.len(),
+            ao_quads as f64 / plain_quads as f64
+        );
+        assert!(ao_quads as f64 <= 2.5 * plain_quads as f64);
+        assert!(ao_ms <= 1.5, "{ao_ms} ms a chunk");
+    }
+}
