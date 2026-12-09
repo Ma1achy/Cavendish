@@ -1,0 +1,81 @@
+% Proposed text: replaces the body of \subsection{The derivation, machine-checked} (\label{sec:lean})
+% and Table 3, and extends Appendix~\ref{app:lean}. Self-contained: needs \tagM, \tagD, \vr from
+% paper.tex, the bibliography entries of sections/lean.bib, and the figure
+% sections/figures/lean-rounding.pdf (docs/research/paper-lean/figure.py).
+% Every number is tagged measured or derived; sources in docs/research/paper-lean.md.
+
+\subsection{The derivation, machine-checked}\label{sec:lean}
+
+The derivation of \S\ref{sec:cf}, and now the two rewrites of \S\ref{sec:stability} that make it stable in
+double precision, are formalised in Lean~4 \citep{moura2021} with Mathlib \citep{mathlib2020}
+(\texttt{proofs/polyhedral-gravity/}, Lean v4.36.0, Mathlib v4.36.0). There is no \texttt{sorry} and no
+\texttt{axiom}: \texttt{\#print axioms} on the 23 theorems listed in \texttt{PolyhedralGravity.lean}
+(which use the others of Table~\ref{tab:lean}) lists only Lean's standard three (\texttt{propext},
+\texttt{Classical.choice}, \texttt{Quot.sound}), and what is not proven is an explicit hypothesis of the
+theorem that uses it. Table~\ref{tab:lean} lists the statements. Points on an edge's extension (where $L_e$
+is finite but $r_0=0$) are not covered, and the derivation is for the attraction integral
+$\int\vr/r^3\,dV$: that it equals $\nabla U$ is not formalised.
+
+\paragraph{The edge logarithm.} The edge term is proven in the form
+$L_e = 2\operatorname{artanh}\bigl(\ell/(r_1+r_2)\bigr)$ with $\ell$ the edge's own length, the norm of
+its endpoints' difference (\texttt{edge\_integral\_artanh}, \texttt{edge\_length}); with the ratio and
+log1p forms already proven equal to it, the three expressions of \S\ref{sec:stability} are one function.
+What no proof here can show is that evaluating one of them is more accurate than another: that is
+measured (Figure~\ref{fig:far}).
+
+\paragraph{The numerator, under a stated rounding model.} Mathlib has no usable floating-point
+arithmetic (its \texttt{Data.FP} is deprecated without replacement and has no theorems about
+rounding; Lean's \texttt{Float} is an opaque machine type), and verified floating-point libraries such
+as Flocq \citep{boldo2011} are for other provers. The rounding claim of \S\ref{sec:stability} is
+therefore proven as a statement over the reals about the standard model of floating-point
+arithmetic, $\mathrm{fl}(x\circ y)=(x\circ y)(1+\delta)$ with $|\delta|\le\varepsilon$ \citep[eq.~2.4]{higham2002},
+which IEEE arithmetic satisfies with $\varepsilon=2^{-53}$ when nothing over- or underflows; the inputs of each
+evaluation are taken as exact (the rounding of $\mathbf{v}_i-\mathbf{p}$ itself is the irreducible
+$\varepsilon|\mathbf{p}|$ class of Figure~\ref{fig:far}, and is not in the model). On that model the
+triple product $\mathbf{a}\cdot(\mathbf{b}\times\mathbf{c})$, evaluated in the order the kernel uses, is
+within $32\,\varepsilon\,\alpha\beta\gamma$ of its exact value when the components of the three vectors
+are bounded by $\alpha,\beta,\gamma$ and $\varepsilon\le10^{-2}$ (\texttt{triple\_error}) \tagD. Applied to
+the offsets $\vr_i=\mathbf{v}_i-\mathbf{p}$, of size $R$, and to $(\vr_1,\mathbf{v}_2-\mathbf{v}_1,
+\mathbf{v}_3-\mathbf{v}_1)$, with edges of size $s$, which have the same exact value
+(\texttt{triple\_eq\_edges}), the bounds are $32\varepsilon R^3$ and $32\varepsilon Rs^2$
+(\texttt{numerator\_error\_ratio}) \tagD: the numerator rule's bound is $(s/R)^2$ times the
+triple product's. Through $\omega=2\arctan(N/D)$, with $\arctan$ 1-Lipschitz, a far face with $D\ge\kappa R^3$ and
+$D$ known to relative $\rho_0$ has its half solid angle within
+$(32\varepsilon+6\rho_0)/(\kappa(1-\rho_0))\cdot(s/R)^2$ (\texttt{omega\_far\_field}) \tagD, which is the
+face term's $\varepsilon(s/R)^2$ of \S\ref{sec:stability}, proven for the numerator's share of it.
+These are upper bounds, for one face; that the triple-product form actually errs in proportion to $R^3$
+is measured, not proven.
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=0.62\linewidth]{sections/figures/lean-rounding.pdf}
+\caption{Absolute error of the numerator $N=\vr_1\cdot(\vr_2\times\vr_3)$ in IEEE double precision,
+against exact rational arithmetic on the same inputs, for the triple product and for the numerator rule
+(mean of 2000 random faces per point; $R=1$, coordinates multiples of $2^{-40}$ so that both forms compute
+the same exact number), with the bounds proved in Lean (dashed). \tagM\
+(\texttt{docs/research/paper-lean/rounding\_check.py}).}\label{fig:lean-rounding}
+\end{figure}
+
+Measured, the largest error over the 12\,000 faces of each form is $0.16$ of its proved bound at most
+\tagM, so the bounds hold with a factor of 6 or more to spare. The triple product's error does not
+fall as the face shrinks ($1.1$--$1.3\times10^{-17}$ at every $R/s$ from 10 to $10^5$ at $R=1$), and the numerator
+rule's falls as $s^2$ ($3.4\times10^{-19}$ at $R/s=10$ to $2.5\times10^{-27}$ at $10^5$): their ratio is
+$37$ at $R/s=10$, $3.6\times10^{3}$ at 100 and $4.6\times10^{9}$ at $10^5$ \tagM, within a factor of
+3 of $(R/s)^2$ from $R/s=10$ up ($2.2$ at $10^{5}$), the factor being the constants of the two evaluations
+(Figure~\ref{fig:lean-rounding}). A control arm fails as it should: the bound with its constant $32$ replaced by $0.01$
+is exceeded in 97--99\,\% of trials, and the triple product exceeds the \emph{numerator rule's} bound by
+a factor $1.2\times10^{1}$ at $R/s=10$ and $1.5\times10^{9}$ at $10^5$.
+
+\paragraph{From a box to a body.} Mathlib proves the divergence theorem for boxes, in any dimension
+\citep{kudryashov2022}, and the steps from the volume to a box's faces and from a face to its edges are
+proven here without hypothesis (\texttt{box\_potential}, \texttt{rect\_face}). They now extend to any
+finite union of disjoint half-open boxes (\texttt{voxel\_potential}): the potential of the union is the sum
+of the boxes' face integrals, which is the form of a voxel body, with the faces that two boxes share
+appearing twice with opposite normals. That they cancel, so that only the body's boundary remains, is not
+proven. A general polyhedron still needs the divergence theorem as a hypothesis. What Mathlib lacks
+for it is (i) a surface measure with a divergence theorem on the boundary of a non-box set (a Euclidean
+Hausdorff measure exists but no divergence theorem uses it), (ii) decomposition of a polyhedron into
+simplices, or into pieces carried to boxes by affine maps, with (iii) the change of the divergence under
+such a map; the planar case for a polygon has the same gap. Formalisations of Green's theorem on
+polygonal cells exist in Isabelle/HOL \citep{abdulaziz2019}.
+
+\input{sections/lean-table}

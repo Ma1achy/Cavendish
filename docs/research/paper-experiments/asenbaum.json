@@ -1,0 +1,92 @@
+{
+ "arm_separation_at_T_cm": 7.061445928106558,
+ "schematic_position_phase_rad": -0.6340028658208968,
+ "paper_rad": 1.0,
+ "scan": [
+  {
+   "shift_cm": -20.0,
+   "phase_rad": -0.8596401501772437
+  },
+  {
+   "shift_cm": -18.0,
+   "phase_rad": -0.8899401987352782
+  },
+  {
+   "shift_cm": -16.0,
+   "phase_rad": -0.9094246774711388
+  },
+  {
+   "shift_cm": -14.0,
+   "phase_rad": -0.9170485487722673
+  },
+  {
+   "shift_cm": -12.0,
+   "phase_rad": -0.9121644160749
+  },
+  {
+   "shift_cm": -10.0,
+   "phase_rad": -0.8945398723298528
+  },
+  {
+   "shift_cm": -8.0,
+   "phase_rad": -0.8643487040208809
+  },
+  {
+   "shift_cm": -6.0,
+   "phase_rad": -0.8221451668898123
+  },
+  {
+   "shift_cm": -4.0,
+   "phase_rad": -0.7688306467503339
+  },
+  {
+   "shift_cm": -2.0,
+   "phase_rad": -0.7056190837983859
+  },
+  {
+   "shift_cm": -0.0,
+   "phase_rad": -0.6340028658208968
+  },
+  {
+   "shift_cm": 2.0,
+   "phase_rad": -0.5557162035575515
+  },
+  {
+   "shift_cm": 4.0,
+   "phase_rad": -0.47268992426100637
+  },
+  {
+   "shift_cm": 6.0,
+   "phase_rad": -0.38699129013444805
+  },
+  {
+   "shift_cm": 8.0,
+   "phase_rad": -0.30074518922063354
+  },
+  {
+   "shift_cm": 10.0,
+   "phase_rad": -0.2160382016787203
+  },
+  {
+   "shift_cm": 12.0,
+   "phase_rad": -0.13481306224566883
+  },
+  {
+   "shift_cm": 14.0,
+   "phase_rad": -0.05876589792856699
+  },
+  {
+   "shift_cm": 16.0,
+   "phase_rad": 0.010739469145791583
+  },
+  {
+   "shift_cm": 18.0,
+   "phase_rad": 0.07272774085059777
+  },
+  {
+   "shift_cm": 20.0,
+   "phase_rad": 0.1266316567070834
+  }
+ ],
+ "assumptions": "brick size, wall layout and vertical position are assumed (see module docstring)"
+}

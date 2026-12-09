@@ -286,11 +286,8 @@
 # TASK-S7-09 (contact, dynamics, the stage): 16 new quick tests on main's 1429: quick 1445.
 # TASK-S7-01 (the soft step on the analytic colliders): 14 new quick tests (cav-sim tests/rigid_dynamics.rs: 8 first, 6 from the review;
 # the pile's frame-to-frame gate is ignored as a known miss) on main's 1549: quick 1563.
-# TASK-S25-48 merged with main (main's quick 1812; the branch added about 10 net). The tier cannot run
-# in the builder's container (winit), so the floor stays main's; `cargo xtask quick` prints the count
-# to raise it to.
-# TASK-S25-48 thin-face widening: 3 new quick tests (cav-render: world::tests); the owner's quick 1831 + 3 = 1834.
-quick 1834
+# TASK-S25-48 thin-face widening: 3 new quick tests (cav-render: world::tests); main's quick 1852 + 3 = 1855.
+quick 1855
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

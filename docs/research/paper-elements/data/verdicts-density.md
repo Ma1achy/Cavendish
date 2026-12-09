@@ -1,0 +1,23 @@
+# Verdicts, polynomial density (written by analyse_density.py)
+
+- **D2** engine `field_linear` vs the Python port of its formulas, R/s ≤ 5.6: worst 2.4e-14 (need ≤ 1e-12) → **PASS**
+- **D3** linear density, textbook closed form (f64): κ = 3.84 (median of 12 directions; range 3.58 … 4.19) → in [2, 6]
+- **D3** quadratic density, textbook closed form (f64): κ = 4.82 (median of 12 directions; range 4.39 … 5.40) → in [2, 6]
+- **D3** linear density, line closed form (f64): κ = 2.80 (median of 12 directions; range 2.39 … 3.41) → in [2, 6]
+- **D3** quadratic density, line closed form (f64): κ = 4.97 (median of 12 directions; range 4.69 … 5.29) → in [2, 6]
+- **D3** the engine's linear kernel (Rust), U: κ = 2.98 (median; range 2.65 … 3.24); g: see table
+  - engine U first exceeds 1e-10 at R/s = 100 and 1e-9 at 316 (s = largest centroid–corner distance; the engine's `size` = 2 s, so its `LINEAR_EXACT_WITHIN` = 20 is R/s = 40)
+  - engine g first exceeds 1e-10 at R/s = 56.2 and 1e-9 at 178 (s = largest centroid–corner distance; the engine's `size` = 2 s, so its `LINEAR_EXACT_WITHIN` = 20 is R/s = 40)
+- **D4** linear: series error ≤ C (s/R)^(L+1) + 8ε: fitted C(max) = L=3: 0.00823, L=6: 0.00169, L=10: 0.000534, L=14: 0.00035 (need ≤ 10) → **PASS**; worst floor beyond convergence: 6.7e-16
+- **D4** quadratic: series error ≤ C (s/R)^(L+1) + 8ε: fitted C(max) = L=3: 0.00831, L=6: 0.00167, L=10: 0.000497, L=14: 0.000335 (need ≤ 10) → **PASS**; worst floor beyond convergence: 7.8e-16
+- **D4 control** (moments rounded to 8 digits, L = 10, R/s = 1e3): error 1.4e-09 (exact moments 7.6e-16); the bound 10 (s/R)^11 + 8ε = 8.9e-16 is broken, as it must be
+- **D5** linear, line-class closed form below R/s = 10, series L = 10 above: worst 1.4e-14 over R/s 1.1 … 1e6 → **PASS**
+- **D5** quadratic, line-class closed form below R/s = 10, series L = 10 above: worst 6.1e-14 over R/s 1.1 … 1e6 → **PASS**
+- **D5** linear, line-class closed form below R/s = 5.6, series L = 14 above: worst 7.0e-15 over R/s 1.1 … 1e6 → **PASS**
+- **D5** quadratic, line-class closed form below R/s = 5.6, series L = 14 above: worst 8.8e-15 over R/s 1.1 … 1e6 → **PASS**
+- **D5** linear, line-class closed form below R/s = 31.6, series L = 6 above: worst 9.4e-13 over R/s 1.1 … 1e6 → **PASS**
+- **D5** quadratic, line-class closed form below R/s = 31.6, series L = 6 above: worst 1.0e-11 over R/s 1.1 … 1e6 → **PASS**
+- **gap** linear, 1e-09: closed (line) holds to R/s = 177.82794100389228, closed (textbook) to 31.622776601683793; series L=3 from 56.23413251903491, L=6 from 10.0, L=10 from 5.623413251903491, L=14 from 3.1622776601683795
+- **gap** linear, 1e-10: closed (line) holds to R/s = 100.0, closed (textbook) to 31.622776601683793; series L=3 from 100.0, L=6 from 17.78279410038923, L=10 from 5.623413251903491, L=14 from 3.1622776601683795
+- **gap** quadratic, 1e-09: closed (line) holds to R/s = 31.622776601683793, closed (textbook) to 31.622776601683793; series L=3 from 56.23413251903491, L=6 from 10.0, L=10 from 5.623413251903491, L=14 from 3.1622776601683795
+- **gap** quadratic, 1e-10: closed (line) holds to R/s = 17.78279410038923, closed (textbook) to 17.78279410038923; series L=3 from 100.0, L=6 from 17.78279410038923, L=10 from 5.623413251903491, L=14 from 3.1622776601683795

@@ -1,0 +1,26 @@
+C1  TL (dB) of a limp leaf, normal incidence, per octave band [ 125  250  500 1000 2000 4000]
+    concrete 200 mm  m'' =   480.0 kg/m2    [53.2 59.2 65.2 71.2 77.3 83.3]   rule 20lg(f m)-42.4 at 1 kHz: 71.2
+    brick 110 mm     m'' =   211.2 kg/m2    [46.1 52.1 58.1 64.1 70.1 76.2]   rule 20lg(f m)-42.4 at 1 kHz: 64.1
+    glass 6 mm       m'' =    15.0 kg/m2    [23.1 29.1 35.1 41.1 47.2 53.2]   rule 20lg(f m)-42.4 at 1 kHz: 41.1
+    oak 25 mm        m'' =    18.8 kg/m2    [25.  31.  37.1 43.1 49.1 55.1]   rule 20lg(f m)-42.4 at 1 kHz: 43.1
+    steel 3 mm       m'' =    23.6 kg/m2    [27.  33.  39.  45.1 51.1 57.1]   rule 20lg(f m)-42.4 at 1 kHz: 45.0
+C1 check: concrete, max |formula - rule of thumb| over 0.5..4 kHz = 0.02 dB (criterion 0.3)
+C1 control: half-space impedance mismatch alone, concrete: c_L 3727 m/s, Z 8.94e+06, TL 37.3 dB, against 65.2 dB (mass law, 500 Hz): off by 27.9 dB
+C2  critical frequencies from the spec's own fields:
+    concrete 200 mm  f_c =        90 Hz
+    brick 110 mm     f_c =       209 Hz
+    glass 6 mm       f_c =      1995 Hz
+    oak 25 mm        f_c =       635 Hz
+    steel 3 mm       f_c =      4104 Hz
+C3  derived half-space absorption alpha = 4 Z1 Z2/(Z1+Z2)^2:
+    concrete 200 mm  derived 1.85e-04   measured (Parker, 125 Hz-2 kHz) (0.01, 0.02)   ratio measured/derived 54-108
+    brick 110 mm     derived 3.00e-04   measured (Parker, 125 Hz-2 kHz) (0.03, 0.05)   ratio measured/derived 100-167
+    glass 6 mm       derived 1.17e-04   measured (Parker, 125 Hz-2 kHz) n/a   ratio measured/derived 
+    oak 25 mm        derived 4.54e-04   measured (Parker, 125 Hz-2 kHz) (0.07, 0.15)   ratio measured/derived 154-330
+    steel 3 mm       derived 3.64e-05   measured (Parker, 125 Hz-2 kHz) n/a   ratio measured/derived 
+C4  Steam Audio presets (transmission as printed, bands 400 Hz / 2.5 kHz / 15 kHz), against 10 lg and 20 lg of the fraction, and the mass-law loss here at the three centres:
+    concrete  fractions 0.015 0.002 0.001 -> as intensity [18.2, 27.0, 30.0] dB; mass law (concrete 200 mm) [63.3 79.2 94.8] dB
+    brick     fractions 0.015 0.015 0.015 -> as intensity [18.2, 18.2, 18.2] dB; mass law (brick 110 mm) [56.2 72.1 87.6] dB
+    glass     fractions 0.060 0.044 0.011 -> as intensity [12.2, 13.6, 19.6] dB; mass law (glass 6 mm) [33.2 49.1 64.7] dB
+    wood      fractions 0.070 0.014 0.005 -> as intensity [11.5, 18.5, 23.0] dB; mass law (oak 25 mm) [35.1 51.  66.6] dB
+    metal     fractions 0.200 0.025 0.010 -> as intensity [7.0, 16.0, 20.0] dB; mass law (steel 3 mm) [37.1 53.  68.6] dB

@@ -1,0 +1,160 @@
+info: syncing channel updates for '1.100.0-x86_64-unknown-linux-gnu'
+info: latest update on 2026-11-12, rust version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading component 'cargo'
+info: downloading component 'clippy'
+info: downloading component 'rust-std'
+info: downloading component 'rustc'
+info: downloading component 'rustfmt'
+info: installing component 'cargo'
+info: installing component 'clippy'
+info: installing component 'rust-std'
+info: installing component 'rustc'
+info: installing component 'rustfmt'
+    Updating git repository `https://github.com/Ma1achy/Cavendish.git`
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded foldhash v0.2.0
+  Downloaded bitflags v2.13.2
+  Downloaded equivalent v1.0.3
+  Downloaded typeid v1.0.3
+  Downloaded dyn-clone v1.0.20
+  Downloaded itoa v1.0.19
+  Downloaded ref-cast v1.0.27
+  Downloaded ref-cast-impl v1.0.27
+  Downloaded schemars_derive v1.2.3
+  Downloaded either v1.19.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded web-time v1.1.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded unicode-ident v1.0.27
+  Downloaded serde_core v1.0.229
+  Downloaded serde_derive_internals v0.30.0
+  Downloaded rayon-core v1.13.0
+  Downloaded serde_derive v1.0.229
+  Downloaded serde v1.0.229
+  Downloaded proc-macro2 v1.0.107
+  Downloaded schemars v1.2.3
+  Downloaded indexmap v2.14.2
+  Downloaded memchr v2.8.3
+  Downloaded rayon v1.12.0
+  Downloaded serde_json v1.0.154
+  Downloaded hashbrown v0.17.2
+  Downloaded ron v0.12.3
+  Downloaded syn v3.0.10
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling zmij v1.0.23
+   Compiling serde v1.0.229
+   Compiling syn v3.0.10
+   Compiling serde_json v1.0.154
+   Compiling hashbrown v0.17.2
+   Compiling ref-cast v1.0.27
+   Compiling typeid v1.0.3
+   Compiling equivalent v1.0.3
+   Compiling math v0.0.0 (https://github.com/Ma1achy/Cavendish.git?rev=56df4ab2126dce30fa0f26cb9321885511a105cc#56df4ab2)
+   Compiling rayon-core v1.13.0
+   Compiling gravity v0.0.0 (https://github.com/Ma1achy/Cavendish.git?rev=56df4ab2126dce30fa0f26cb9321885511a105cc#56df4ab2)
+   Compiling indexmap v2.14.2
+   Compiling serde_derive_internals v0.30.0
+   Compiling memchr v2.8.3
+   Compiling itoa v1.0.19
+   Compiling serde_derive v1.0.229
+   Compiling ref-cast-impl v1.0.27
+   Compiling foldhash v0.2.0
+   Compiling schemars_derive v1.2.3
+   Compiling bitflags v2.13.2
+   Compiling shape v0.0.0 (https://github.com/Ma1achy/Cavendish.git?rev=56df4ab2126dce30fa0f26cb9321885511a105cc#56df4ab2)
+   Compiling either v1.19.0
+   Compiling web-time v1.1.0
+   Compiling cav-core v0.0.0 (/tmp/claude-0/s/316016617682/scratchpad/wt/crates/cav-core)
+   Compiling dyn-clone v1.0.20
+   Compiling cav-prof v0.0.0 (/tmp/claude-0/s/316016617682/scratchpad/wt/crates/cav-prof)
+   Compiling schemars v1.2.3
+   Compiling ron v0.12.3
+   Compiling rayon v1.12.0
+   Compiling source v0.0.0 (https://github.com/Ma1achy/Cavendish.git?rev=56df4ab2126dce30fa0f26cb9321885511a105cc#56df4ab2)
+   Compiling instrument v0.0.0 (https://github.com/Ma1achy/Cavendish.git?rev=56df4ab2126dce30fa0f26cb9321885511a105cc#56df4ab2)
+   Compiling oracle v0.0.0 (/tmp/claude-0/s/316016617682/scratchpad/wt/oracle)
+   Compiling cav-validate v0.0.0 (/tmp/claude-0/s/316016617682/scratchpad/wt/crates/cav-validate)
+   Compiling cav-sim v0.0.0 (/tmp/claude-0/s/316016617682/scratchpad/wt/crates/cav-sim)
+    Finished `release` profile [optimized] target(s) in 57.50s
+     Running tests/polyhedral.rs (/tmp/claude-0/s/316016617682/scratchpad/orc-target/release/build/oracle/450bf53a2fd7d0c5/out/polyhedral-450bf53a2fd7d0c5)
+
+running 1 test
+cube_aligned  R      1 m: U 3.8e-16, g 6.6e-16
+cube_aligned  R    1.5 m: U 6.5e-17, g 1.7e-15
+cube_aligned  R      3 m: U 2.0e-15, g 7.8e-15
+cube_aligned  R     10 m: U 1.1e-14, g 6.7e-14
+cube_aligned  R     30 m: U 9.4e-14, g 4.1e-13
+cube_aligned  R    100 m: U 1.9e-12, g 6.4e-12
+cube_aligned  R    300 m: U 9.8e-12, g 5.8e-11
+cube_aligned  R   1000 m: U 2.2e-10, g 7.2e-10
+cube          R      1 m: U 4.1e-16, g 1.2e-15
+cube          R    1.5 m: U 4.5e-16, g 4.0e-15
+cube          R      3 m: U 5.1e-15, g 1.1e-14
+cube          R     10 m: U 2.8e-14, g 1.4e-13
+cube          R     30 m: U 5.3e-13, g 1.6e-12
+cube          R    100 m: U 2.8e-12, g 1.3e-11
+cube          R    300 m: U 3.8e-11, g 1.2e-10
+cube          R   1000 m: U 8.6e-11, g 6.9e-10
+icosahedron   R      1 m: U 7.0e-16, g 1.3e-15
+icosahedron   R    1.5 m: U 9.1e-16, g 3.0e-15
+icosahedron   R      3 m: U 3.6e-15, g 1.1e-14
+icosahedron   R     10 m: U 5.3e-14, g 1.1e-13
+icosahedron   R     30 m: U 1.7e-13, g 1.2e-12
+icosahedron   R    100 m: U 1.5e-12, g 7.8e-12
+icosahedron   R    300 m: U 2.4e-11, g 1.1e-10
+icosahedron   R   1000 m: U 1.3e-10, g 5.8e-10
+plate         R      1 m: U 8.8e-15, g 1.9e-14
+plate         R    1.5 m: U 5.7e-15, g 2.8e-14
+plate         R      3 m: U 3.4e-14, g 1.4e-13
+plate         R     10 m: U 1.5e-13, g 1.4e-12
+plate         R     30 m: U 4.1e-12, g 1.1e-11
+plate         R    100 m: U 2.6e-11, g 1.6e-10
+plate         R    300 m: U 4.2e-10, g 1.7e-9
+plate         R   1000 m: U 2.0e-9, g 1.7e-8
+sphere        R      1 m: U 9.0e-16, g 1.7e-15
+sphere        R    1.5 m: U 1.6e-15, g 3.5e-15
+sphere        R      3 m: U 3.5e-15, g 9.4e-15
+sphere        R     10 m: U 2.5e-14, g 6.3e-14
+sphere        R     30 m: U 2.1e-13, g 7.5e-13
+sphere        R    100 m: U 3.6e-12, g 1.1e-11
+sphere        R    300 m: U 2.8e-11, g 8.5e-11
+sphere        R   1000 m: U 1.6e-10, g 5.3e-10
+stellated     R      1 m: U 4.0e-16, g 7.9e-16
+stellated     R    1.5 m: U 6.6e-16, g 1.6e-15
+stellated     R      3 m: U 1.9e-15, g 5.7e-15
+stellated     R     10 m: U 2.8e-14, g 1.0e-13
+stellated     R     30 m: U 8.0e-14, g 5.8e-13
+stellated     R    100 m: U 3.0e-12, g 1.0e-11
+stellated     R    300 m: U 3.8e-11, g 8.1e-11
+stellated     R   1000 m: U 9.6e-11, g 5.0e-10
+plate_aligned R      1 m: U 1.8e-15, g 6.9e-15
+plate_aligned R    1.5 m: U 5.8e-15, g 8.5e-15
+plate_aligned R      3 m: U 6.4e-15, g 2.2e-14
+plate_aligned R     10 m: U 4.1e-14, g 6.2e-13
+plate_aligned R     30 m: U 1.3e-12, g 5.9e-12
+plate_aligned R    100 m: U 8.5e-12, g 2.8e-11
+plate_aligned R    300 m: U 1.7e-10, g 6.4e-10
+plate_aligned R   1000 m: U 1.6e-9, g 6.3e-9
+P8: worst within 3 sizes: 1.44e-13 (plate, R = 2.9999999999999996 m)
+P8: worst within 10 sizes: 1.41e-12 (plate, R = 10 m)
+P8: worst within 30 sizes: 1.08e-11 (plate, R = 30.000000000000004 m)
+P8: worst within 100 sizes: 1.64e-10 (plate, R = 99.99999999999999 m)
+decade slope: Cavendish 2.232, ESA (least) 2.939
+test forty_digits_for_the_paper ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.02s
+
+
+real	1m9.331s
+user	2m59.971s
+sys	0m7.978s

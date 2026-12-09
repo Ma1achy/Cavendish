@@ -190,6 +190,46 @@ impl Shots {
         build(spec, from, to, |_| Ok(()))
     }
 
+    /// The shots `range` (the run's numbers) of tower `tower` alone, from its `clock`, as the whole
+    /// run's: the same launches, the same shots taken, numbered as the run numbers them; every
+    /// other tower has no shot. For reading one tower's shots a few at a time under the scene as
+    /// it stands (a rule's [`crate::events::Condition::Reading`]): a block read so is the same bits
+    /// as those shots in the whole run's read, since a shot is a function of the scene and its own
+    /// time and number.
+    ///
+    /// # Panics
+    /// When there is no tower `tower`.
+    #[must_use]
+    pub fn of_tower(
+        spec: &SceneSpec,
+        tower: usize,
+        clock: &crate::timing::PiecedClock,
+        range: std::ops::Range<u64>,
+    ) -> Self {
+        let towers = spec.array.towers.len();
+        let flights: Vec<f64> =
+            (0..towers).map(|d| 2.0 * spec.array.instrument_of(d).half_sequence).collect();
+        let flight = flights[tower];
+        let (mut times, mut valid) = (Vec::new(), Vec::new());
+        for (k, launch) in clock.launches(range.clone()) {
+            valid.push(clock.taken_at(tower, k, launch));
+            times.push(launch + flight);
+        }
+        let n = times.len();
+        let mut first = vec![0; towers];
+        first[tower] = range.start;
+        Self {
+            clock: times,
+            starts: (0..=towers).map(|d| if d <= tower { 0 } else { n }).collect(),
+            first,
+            run: vec![None; towers],
+            offsets: spec.array.towers.iter().map(|t| t.timing.offset).collect(),
+            valid,
+            flights,
+            warnings: Vec::new(),
+        }
+    }
+
     /// As [`shots`] (when `window` is `None`) or [`Self::window`], running `check(total)` on the
     /// exact shot count **before** reserving `clock` and `valid` so a caller with its own byte cap
     /// (`cav-engine`'s contribution store) refuses without allocating the arrays first.
@@ -398,8 +438,27 @@ fn shots_checked(spec: &SceneSpec, check: impl FnOnce(usize) -> Result<(), Strin
     let schedules = spec.array.schedules();
     // Each tower's most, and their sum, before anything is made.
     let mut most = Vec::with_capacity(instruments.len());
-    for (instrument, schedule) in instruments.iter().zip(&schedules) {
-        most.push(most_launches_of(spec, schedule, instrument.cycle)?);
+    for (tower, (instrument, schedule)) in instruments.iter().zip(&schedules).enumerate() {
+        most.push(if spec.array.schedule_pieces(tower).is_empty() {
+            most_launches_of(spec, schedule, instrument.cycle)?
+        } else {
+            // A tower the rules changed the clock of: its pieces' shots, each at the shortest cycle it allows.
+            let mut sum = 0usize;
+            for piece in crate::timing::clock_pieces(&spec.array, tower, spec.duration) {
+                let span = (piece.until().since(piece.origin) - piece.schedule.start).max(0.0);
+                let by_time = (span / piece.schedule.shortest_cycle(instrument.cycle).max(f64::MIN_POSITIVE)).ceil();
+                let most = piece.schedule.count.map_or(by_time, |count| by_time.min(count as f64));
+                if !(most.is_finite() && most <= MAX_SHOTS as f64) {
+                    return Err(format!(
+                        "a piece of tower {}'s schedule could hold {most} shots; a signal is computed for at most \
+                         {MAX_SHOTS}: read a window of it (`Shots::window`, `cav run --from --to`)",
+                        tower + 1
+                    ));
+                }
+                sum += most as usize;
+            }
+            sum
+        });
     }
     let budget = most.iter().try_fold(0usize, |sum, n| sum.checked_add(*n)).unwrap_or(usize::MAX);
     if budget > MAX_SIGNAL_VALUES {
@@ -419,24 +478,31 @@ fn build(
     to: Time,
     check: impl FnOnce(usize) -> Result<(), String>,
 ) -> Result<Shots, String> {
-    use crate::timing::TowerClock;
+    use crate::timing::PiecedClock;
     let instruments = spec.array.instruments();
     let schedules = spec.array.schedules();
     let offsets: Vec<f64> = spec.array.towers.iter().map(|tower| tower.timing.offset).collect();
     // Towers of one cycle and one schedule launch together: one clock for each pair (the cycle by
     // its bits). A tower with a schedule of its own has a clock of its own.
     // (The schedule is compared by its bits, as its JSON text: `-0.0` is not `0.0` to a clock.)
-    let mut clocks: Vec<(u64, String, TowerClock)> = Vec::new();
+    let mut clocks: Vec<(u64, String, PiecedClock)> = Vec::new();
     let mut ranges = Vec::with_capacity(instruments.len());
     let mut budget = 0usize;
-    for (instrument, schedule) in instruments.iter().zip(&schedules) {
+    for (tower, (instrument, schedule)) in instruments.iter().zip(&schedules).enumerate() {
         let key = instrument.cycle.to_bits();
-        let text = serde_json::to_string(schedule).unwrap_or_default();
-        let at =
-            clocks.iter().position(|(cycle, own, _)| *cycle == key && *own == text).unwrap_or_else(|| {
-                clocks.push((key, text.clone(), TowerClock::new(schedule, instrument.cycle, spec.duration)));
+        let mut text = serde_json::to_string(schedule).unwrap_or_default();
+        let pieces = spec.array.schedule_pieces(tower);
+        if !pieces.is_empty() {
+            text.push_str(&serde_json::to_string(pieces).unwrap_or_default());
+        }
+        let at = match clocks.iter().position(|(cycle, own, _)| *cycle == key && *own == text) {
+            Some(at) => at,
+            None => {
+                let clock = PiecedClock::new(&spec.array, tower, instrument.cycle, spec.duration)?;
+                clocks.push((key, text, clock));
                 clocks.len() - 1
-            });
+            }
+        };
         // A walk is summed shot by shot: refuse a run that could pass the bound before summing.
         if matches!(schedule.jitter, Some(j) if j.model == crate::JitterModel::Walk) {
             let by_time = ((schedule.stop(spec.duration) - schedule.start).max(0.0)
@@ -2053,19 +2119,26 @@ impl Signal {
         cav_prof::span!("noise.put");
         let mut values = vec![0.0; self.gradiometer.len()];
         for tower in 0..self.towers {
-            let Some(noise) = model.tower(tower) else { continue };
+            let pieces = model.pieces(tower);
+            if pieces == 0 && model.tower(tower).is_none() {
+                continue;
+            }
             let count = self.count(tower);
             let start = self.starts[tower];
             let blocks = count.div_ceil(NOISE_BLOCK);
             let made = crate::pool::map(crate::read::threads(), blocks, &|block| {
-                let mut sweep = noise.sweep();
+                // One sweep for each piece of the tower's noise, made when a shot first needs it.
+                let mut sweeps: Vec<Option<crate::noise::Sweep>> = (0..=pieces).map(|_| None).collect();
                 (block * NOISE_BLOCK..count.min((block + 1) * NOISE_BLOCK))
                     .map(|k| {
-                        if self.valid[start + k] {
-                            noise.phase_with(&mut sweep, self.first[tower] + k as u64, self.readout(tower, k))
-                        } else {
-                            0.0
+                        if !self.valid[start + k] {
+                            return 0.0;
                         }
+                        let readout = self.readout(tower, k);
+                        let (piece, noise) = model.tower_at(tower, readout);
+                        let Some(noise) = noise else { return 0.0 };
+                        let sweep = sweeps[piece].get_or_insert_with(|| noise.sweep());
+                        noise.phase_with(sweep, self.first[tower] + k as u64, readout)
                     })
                     .collect::<Vec<f64>>()
             });

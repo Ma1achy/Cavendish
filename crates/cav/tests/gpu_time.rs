@@ -202,6 +202,17 @@ fn ring_counts(seen: &std::collections::BTreeMap<u64, GpuFrameTimes>, n: u64) ->
     (passes, dispatches)
 }
 
+/// Waits (non-blocking polls, no fixed sleep) until the frame just drawn has had its numbers
+/// read back, so the ring is empty for the next: a full ring means an untimed frame, and on a
+/// slow or shared GPU no chosen sleep is long enough (the build PC's flake, two GPU tests at once).
+fn settled(renderer: &Renderer, gpu: &Gpu) {
+    let timeout = std::time::Duration::from_secs(30);
+    assert!(
+        renderer.gpu_timer().settle(gpu, timeout),
+        "the GPU's timestamps did not come back in {timeout:?}"
+    );
+}
+
 /// Draws `views` (drained: every mesh made now) with the profiler counting, then a few more
 /// frames, uncounted, to read every frame's numbers back. Returns the `gpu.*` work counters of
 /// the first draws and every frame's numbers from the ring (all of them: the ring's history is
@@ -227,7 +238,7 @@ fn drained(
     cav_prof::with_state(cav_prof::State::Counters, || {
         for v in &views {
             renderer.draw_complete(gpu, &target, frame(&town, v)).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(3));
+            settled(&renderer, gpu);
             take(&renderer);
         }
     });
@@ -242,7 +253,7 @@ fn drained(
     let last = views.last().expect("a view");
     for _ in 0..12 {
         renderer.draw_complete(gpu, &target, frame(&town, last)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        settled(&renderer, gpu);
         take(&renderer);
     }
     let (skipped, dropped, lost) = renderer.gpu_timer().overflow();

@@ -1,0 +1,149 @@
+{
+ "shapes": {
+  "sphere": {
+   "source_url": null,
+   "source_sha256": null,
+   "licence": "generated here (an icosphere of 5120 triangles): no source, no licence",
+   "prepared": {
+    "file": "sphere.obj",
+    "triangles": 5120,
+    "vertices": 2562,
+    "sha256": "1ccc7af1dfd977448262a2854204a3593bee346088df03a6975ee0731d1e875f",
+    "what": "icosphere of 5120 triangles, vertices on the sphere of radius 1.0 m"
+   }
+  },
+  "torus": {
+   "source_url": null,
+   "source_sha256": null,
+   "licence": "generated here (64 x 32 quads, R = 1 m, r = 0.4 m): no source, no licence",
+   "prepared": {
+    "file": "torus.obj",
+    "triangles": 4096,
+    "vertices": 2048,
+    "sha256": "7b6db62320d28f4ebdc72966cbab643b47eb3a2fdd47fe2f3f4d9ace4899c507",
+    "what": "64 × 32 quads split into 4096 triangles, vertices on the torus R = 1.0 m, r = 0.4 m"
+   }
+  },
+  "teapot": {
+   "source_url": "https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/8a4f8642acaf43f9cd7b67858a1502e1055ef202/data/teapot.obj",
+   "source_sha256": "1b5396fedd74b577e32cef41146582c2f2e1a050d5b4915193c0ac1ad4187ed4",
+   "licence": "Utah teapot (Martin Newell 1975, the funet.fi teaset) by way of alecjacobson/common-3d-test-models; that repository states no licence for it",
+   "prepared": {
+    "file": "teapot.obj",
+    "triangles": 6646,
+    "vertices": 3323,
+    "sha256": "5d40f52f1414efd0607f43c1a68194dfab7022926b15ef62bce6cd9206c06bc6",
+    "what": "Utah teapot (Newell 1975) as 6320 triangles: patch seams welded, giving 4 open parts (body open at the top, lid open at its rim, spout and handle open at both ends: 6 holes), each hole capped by a fan to its centroid, the closed parts united with manifold3d (spout and handle pass into the body; the lid sits on the rim); 6646 triangles, the original triangles kept"
+   }
+  },
+  "suzanne": {
+   "source_url": "https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/8a4f8642acaf43f9cd7b67858a1502e1055ef202/data/suzanne.obj",
+   "source_sha256": "d8684326f9bd8cfc24d3d302c1042fa16f63d2e66e49ed56b413fa20bed271e6",
+   "licence": "Suzanne (the Blender Foundation's test mesh) by way of alecjacobson/common-3d-test-models; that repository states no licence for it",
+   "prepared": {
+    "file": "suzanne.obj",
+    "triangles": 1136,
+    "vertices": 570,
+    "sha256": "00a881b0545daf4f9a392a2beae91d0e9f3b4ff2bb3ccbaae0c993c32f3ac47b",
+    "what": "Blender's Suzanne as 968 triangles: welded, 4 parts (head with two open eye sockets, two eyes open at the back, one two-sided sheet of 2 triangles dropped), 4 holes capped by fans to their centroids, the head and eyes united (manifold3d); 1136 triangles, original triangles kept"
+   }
+  },
+  "bunny": {
+   "source_url": "https://graphics.stanford.edu/pub/3Dscanrep/bunny.tar.gz",
+   "source_sha256": "a5720bd96d158df403d153381b8411a727a1d73cff2f33dc9b212d6f75455b84",
+   "licence": "Stanford 3D Scanning Repository: research use with credit to the Stanford Computer Graphics Laboratory, not commercial; 'anything you want' for the bunny and the Armadillo",
+   "prepared": {
+    "file": "bunny.obj",
+    "triangles": 69664,
+    "vertices": 34834,
+    "sha256": "ce9692b0da020739372e568ea5562a9bb9bfa314549a96b583ea19bd5f8c2ef7",
+    "what": "Stanford Bunny (Turk & Levoy 1994, Stanford 3D Scanning Repository, bun_zipper.ply): welded, 1 part, 5 holes capped by ear clipping; 69664 triangles, the original triangles kept"
+   }
+  },
+  "spot": {
+   "source_url": "https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/spot.zip",
+   "source_sha256": "1d4082da4e940f6a4cfdf648fd77e1647ac613c618dbff933f1ba23fad254608",
+   "licence": "CC0 1.0 Universal (Keenan Crane, CMU 3D model repository)",
+   "prepared": {
+    "file": "spot.obj",
+    "triangles": 5856,
+    "vertices": 2930,
+    "sha256": "faee605153b987def73b7973020a9d0ddfbc9a2e3a9a7d4737d6928c8b513a6f",
+    "what": "Spot (Keenan Crane, CC0 1.0, spot_triangulated.obj): welded, 1 part, 0 holes capped; 5856 triangles, the original triangles kept"
+   }
+  },
+  "dragon": {
+   "source_url": "https://graphics.stanford.edu/pub/3Dscanrep/dragon/dragon_recon.tar.gz",
+   "source_sha256": "74ac1d90989c9b1732edee82d57e9ce71452144cf4355f108d8c9c616d28d02f",
+   "licence": "Stanford 3D Scanning Repository: research use with credit to the Stanford Computer Graphics Laboratory, not commercial",
+   "prepared": {
+    "file": "dragon.obj",
+    "triangles": 49138,
+    "vertices": 24567,
+    "sha256": "79e452d3e82a98b3c8fe31ca804cb94349d4d740f32bf44a882667a4911ac4d1",
+    "what": "Stanford Dragon (Curless & Levoy 1996, Stanford 3D Scanning Repository, dragon_vrip.ply): decimated (quadric error, self-crossings cut out and closed) from 871414 to 49138 triangles, welded, 1 part, 0 holes capped; 49138 triangles, the decimated triangles kept"
+   },
+   "original": {
+    "file": "dragon-original.obj",
+    "triangles": 871414,
+    "sha256": "04c3edd85c90765d414ff2929e27ded46f2ac5f10f73d6e4bcc88b20ccef4633"
+   }
+  },
+  "armadillo": {
+   "source_url": "https://graphics.stanford.edu/pub/3Dscanrep/armadillo/Armadillo.ply.gz",
+   "source_sha256": "8b9b56cc36e66d54429b1e1e75bd89e833645bfe0dc7c1afd1205877a7356a3f",
+   "licence": "Stanford 3D Scanning Repository (Venkat Krishnamurthy): research use with credit; 'anything you want' for the Armadillo",
+   "prepared": {
+    "file": "armadillo.obj",
+    "triangles": 59996,
+    "vertices": 30000,
+    "sha256": "5564b0379ef37b1166a7beacc7422c44e0ad6dd7902279f276b0f60abb8735e5",
+    "what": "Armadillo (Krishnamurthy & Levoy 1996, Stanford 3D Scanning Repository, Armadillo.ply): decimated (quadric error, self-crossings cut out and closed) from 345944 to 59996 triangles, welded, 1 part, 0 holes capped; 59996 triangles, the decimated triangles kept"
+   },
+   "original": {
+    "file": "armadillo-original.obj",
+    "triangles": 345944,
+    "sha256": "8071f484307168d72d60aba3a824551e8d12d19cdf64caa8471a7792dd670d47"
+   }
+  },
+  "buddha": {
+   "source_url": "https://graphics.stanford.edu/pub/3Dscanrep/happy/happy_recon.tar.gz",
+   "source_sha256": "409cd294efbfd8244e15a382b95a9423f153b7776e736c9b09f19ec9d3c10ed0",
+   "licence": "Stanford 3D Scanning Repository: research use with credit to the Stanford Computer Graphics Laboratory, not commercial",
+   "prepared": {
+    "file": "buddha.obj",
+    "triangles": 47974,
+    "vertices": 23971,
+    "sha256": "1928b0fe9b64673b613f2473c68be5a462c5e3269530ed35473073e715d09eb3",
+    "what": "Happy Buddha (Curless & Levoy 1996, Stanford 3D Scanning Repository, happy_vrip.ply): decimated (quadric error, self-crossings cut out and closed) from 1087716 to 47974 triangles, welded, 1 part, 0 holes capped; 47974 triangles, the decimated triangles kept"
+   },
+   "original": {
+    "file": "buddha-original.obj",
+    "triangles": 1087716,
+    "sha256": "c0ff5acf22234eddf451e5edbf9816172a6a7738bb6a0f0a39bde728c0ac7a68"
+   }
+  },
+  "bracket": {
+   "source_url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/2d5d3b2f3cd3711028ad75b12788c13b25559ec6/raw_meshes/44950.stl",
+   "source_sha256": "7cfc8f73f29a61da358c15268971fd8026e0680a2aa6edb4d2a60bb023ad24ce",
+   "licence": "Public Domain (Thingi10K metadata of file 44950, Thingiverse thing 13727 'mk7 ball bearing extruder drive' by jag)",
+   "prepared": {
+    "file": "bracket.obj",
+    "triangles": 5280,
+    "vertices": 2628,
+    "sha256": "3e103902824595c4080c0b539d7adc8ed91ee68b3fe0ea36534036fc5b483825",
+    "what": "mk7 ball bearing extruder drive by jag (Thingiverse 13727, Thingi10K 44950, public domain): welded, 1 part, 0 holes capped; 5280 triangles, the original triangles kept"
+   }
+  }
+ },
+ "tools": {
+  "python": "3.13.18",
+  "numpy": "2.5.3",
+  "scipy": "1.18.1",
+  "trimesh": "5.2.2",
+  "scikit-image": "0.26.0",
+  "fast-simplification": "0.2.0",
+  "manifold3d": "3.5.5"
+ },
+ "frame": "stood up (+z), centred on the middle of its bounding box, largest extent 1 m, metres; the study's frame (shapes_lib._raw)"
+}
