@@ -33,3 +33,10 @@ disagree about the time.
 Add a function returning a `SkyPosition` from `(Site, JulianDate)`; put its terms in `Terms` so each can be
 a control; add its oracle rows to the fixture script; write the pass criterion in the slice's report before
 measuring; run `cargo test -p cav-core --lib sky`.
+
+## What reads the Sun and Moon for the light's level
+
+`cav_core::photometry::SkyLight::of(&clock.state())` takes the sines of the two altitudes and the Moon's phase
+angle from a `SkyState`; the pre-exposure is a function of those three numbers. A better ephemeris changes the
+exposure by a hair and nothing else; a new body that lights the scene (a planet, an aurora) adds its
+illuminance to `SkyLight::illuminance_lux` (see [a photometric source](a-photometric-source.md)).

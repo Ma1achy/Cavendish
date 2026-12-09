@@ -742,6 +742,13 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Build nearest first: the provisional leaves are built in the cut's order, not by their distance to the eye.
 - `CoarseMode::Fraction` for the drawn bricks (`LT-10`): the cut's `E` is the fraction field's while the renderer still draws any-cover.
 - The seams' dither on the cut path (`-59` retires the band).
+
+## From TASK-S21-11 (shadows on the GPU)
+- An empty-brick skip in the shadow march (a coarse bit a brick of 8³ blocks, the fine DDA fast-forwarded across empty ones by integer division of the crossing fractions): the march visits every block of its path, at most 190; unmeasured, no card here.
+- Upload a window by slabs (the entering z-planes) instead of whole (2 MiB a move); the world is already asked only for the entering blocks.
+- Rays past the 63-block range continue in the next coarser level's window instead of ending clear (the lamp 40 m away behind a wall at the receiver's far side is not shadowed today).
+- The cap's estimate per region of the box (the cost of a cell varies with where the lamps are), instead of the largest of the last four frames' means.
+- Wire the volume into the application (S21-14): the world's occupancy as the `VoxelSource`, `LightVolume::notes()` as the badges, a `LookSpec` field for the cap; a `cav render` line for the pictures.
 ## From TASK-S6-28 (the vehicle-effects ledger)
 - E1 holds the held rows only. The oscillation rows (roll at 1.2 Hz, bounce at 1.2 Hz; note §5 rows 6 and 7) need a moving source and wait for S29's live motion: then a `Cloud` whose points move by the sprung parts' attitude through the flight.
 - The fuel (33 kg moved 5 cm), tanker (10.65 t moved 10 cm) and trunk-lean rows could be E1 rows too, from the loading model's own fuel box and payload (S6-27), once the note's probe is re-run on the Rust layouts.
@@ -755,11 +762,12 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - The far read of a vehicle (TASK-S6-29) stops at the octupole. A `Summary` of points already carries the fourth and fifth moments; letting `plan` go to order 5 would put the far read at 1e-8 rad closer than the 140 to 300 m where the cars now change from order 2 to 3, and the lorries nearer than 1 km. Not measured. Also: a size-aware ledger for the tolerance a population shares among its members (S6-01).
 - F1's third-moment control does not fire for the electric hatchback (its octupole is below the order-4 ledger); a tighter bound on the first omitted order (A_4 from the exact fourth moments instead of the absolute moments) would shrink every far ledger and could make the control fire.
 
-## From TASK-S21-10 (the light volume on the GPU)
-- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
-- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
-- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
-- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
+- **A per-cell ray budget in the light volume's shader (S21-11).** A cell's rays are walked one after another by one
+  thread, so a cell in a dense emitter field (2 000 lamps: 2 million march steps, 18 000 rays) takes seconds and a
+  driver loses the device, whatever the plan does with the sum over cells (`MAX_SUBMISSION_WORK`). A budget of rays
+  a cell (say 2 000), after which the rest of the cut is taken at node level unshadowed, bounds the longest thread;
+  it changes a cell's value in dense fields (twin and shader alike) so it wants the owner's say. The cut could also
+  be spread over several threads of a workgroup (one node's lobes a thread) with the same values.
 
 ## From the sound research (docs/research/audio.md, 8 Dec 2026)
 - Fill the reverb probe field on the GPU with integer atomics (exact, order-free) once the CPU cost is measured in S31-06.
@@ -780,4 +788,4 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Prague 2021 (Wilkie et al.) tables as an offline reference sky; Haber 2005 or Elek 2010 as twilight comparisons.
 - HDR display output (a wider tone range would change the exposure design).
 - A 3D weather volume for local showers; lightning as an emitter in S21-08's tree.
-
+- Exposure (S21-27): a camera-style `ExposureSpec` (aperture, shutter, ISO) as an alternative authoring of the final EV; the pre-exposure's illuminance law replaced by the atmosphere LUT's own (S21-28, -31) and the Moon's by ROLO; a scotopic weighting that uses the rod response (Kirk and O'Brien 2011) in place of the fixed tint; hysteresis-free automatic pre-exposure from the sky state for the web build.

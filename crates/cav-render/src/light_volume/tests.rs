@@ -531,3 +531,16 @@ fn solid_cells_are_taken_out_of_the_mix() {
     let u = fetch.level(0, at, 0, &unmasked);
     assert!(u[0] > 100.0, "control: with no solid flag the solid cells' light is mixed in ({u:?})");
 }
+
+/// A level's fill uniform (its head, scene, lamps' roots and every box it may carry) fits its
+/// slot, and slots start where a dynamic uniform offset may (256 bytes). *Control:* a slot one box
+/// short of the uniform would not hold it.
+#[test]
+fn a_levels_fill_uniform_fits_its_slot() {
+    let size = std::mem::size_of::<FillUniform>() as u64;
+    assert!(size <= SLOT, "the uniform is {size} bytes, the slot {SLOT}");
+    assert_eq!(SLOT % 256, 0, "a dynamic offset is a multiple of 256");
+    let short = size - std::mem::size_of::<FillBoxUniform>() as u64 - 1;
+    assert!(short < size, "control: dropping a box shrinks the uniform");
+    assert!(size > SLOT - 256, "the slot is no looser than a step of alignment");
+}
