@@ -47,6 +47,8 @@ pub const MAX_CUT_NODES: u64 = 8192;
 /// The most coarse bricks the memo keeps between builds (each about 400 KB while held): the
 /// pyramid of one batch of builds is shared, then let go.
 const MAX_KEPT_BRICKS: usize = 48;
+/// The most the pyramid holds **during** a call (a settle makes hundreds of builds in one).
+const MAX_BRICKS_IN_A_BATCH: usize = 128;
 
 /// What one [`LiveCut::cut`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +107,10 @@ pub struct LiveCut {
     /// What the call in progress may still build.
     allowance: Cell<u64>,
     built: Cell<u64>,
+    /// The most the pyramid may hold during a call ([`MAX_BRICKS_IN_A_BATCH`]; a test lowers it).
+    bound: Cell<usize>,
+    /// The most bricks the pyramid has held, after a build (the memory's high-water mark).
+    held_most: Cell<usize>,
 }
 
 impl LiveCut {
@@ -139,6 +145,8 @@ impl LiveCut {
             failed: Cell::new(0),
             allowance: Cell::new(0),
             built: Cell::new(0),
+            bound: Cell::new(MAX_BRICKS_IN_A_BATCH),
+            held_most: Cell::new(0),
         })
     }
 
@@ -146,6 +154,13 @@ impl LiveCut {
     #[must_use]
     pub fn world(&self) -> &Arc<World> {
         &self.world
+    }
+
+    /// The most bricks the pyramid has held at once since this was made (the memory's high-water
+    /// mark: about 4 MB a brick at the town's pitch).
+    #[must_use]
+    pub fn most_bricks_held(&self) -> usize {
+        self.held_most.get()
     }
 
     /// How many nodes are known (for the memory ledger and the tests).
@@ -220,6 +235,18 @@ impl CutSource for LiveCut {
         self.allowance.set(left - 1);
         self.built.set(self.built.get() + 1);
         let made = self.world.coarse_brick(level, key, &mut self.cache.borrow_mut());
+        // Let go of the pyramid as it passes a bound **between builds**, not only between calls: a
+        // settle of 256 builds in one call held about 960 MB of it (the PC ran out of memory over the
+        // flights, TASK-S25-63). It is only a memo, so this changes no result; the bound is a
+        // balance between the memory and the neighbours' shared children (see the module notes).
+        {
+            // Finest first (the map is ordered by level): the coarse bricks are what the next builds share.
+            let mut cache = self.cache.borrow_mut();
+            while cache.len() > self.bound.get() {
+                cache.pop_first();
+            }
+            self.held_most.set(self.held_most.get().max(cache.len()));
+        }
         let info = match made {
             Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
             Ok(Some(brick)) => NodeInfo {

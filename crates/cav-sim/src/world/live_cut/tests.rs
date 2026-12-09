@@ -147,6 +147,28 @@ fn what_is_known_is_kept_and_the_pyramid_is_bounded() {
 }
 
 #[test]
+fn the_pyramid_is_bounded_during_a_call_and_the_cut_is_the_same() {
+    // Pass criterion, written first (the PC ran out of memory over the flights: a settle of 256
+    // builds in one call held 960 MB of pyramid): at no build does the pyramid hold more than its
+    // bound, and the cut is the one an unbounded pyramid gives (it is only a memo).
+    // Control: with the bound out of the way the same call holds more than the small bound, so the
+    // bound is what holds it.
+    const SMALL: usize = 4;
+    let eye = |bound: usize| {
+        let live = LiveCut::new(world()).expect("matter");
+        live.bound.set(bound);
+        let v = view(live.world(), EYE);
+        let run = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+        (run.cut, live.most_bricks_held())
+    };
+    let (bounded, held) = eye(SMALL);
+    assert!(held <= SMALL, "held {held} bricks against a bound of {SMALL}");
+    let (free, held_free) = eye(usize::MAX);
+    assert!(held_free > SMALL, "the control holds only {held_free}: the bound proves nothing");
+    assert_eq!(bounded, free, "the bound changed the cut");
+}
+
+#[test]
 fn the_budget_is_in_nodes() {
     let live = LiveCut::new(world()).expect("matter");
     let v = view(live.world(), EYE);

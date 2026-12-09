@@ -11,6 +11,7 @@
 
 use cav_engine::world::Streaming;
 use cav_gpu::Gpu;
+use cav_memtest::{Counting, peak_during};
 use cav_render::{PaneTarget, Renderer};
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
@@ -273,7 +274,40 @@ fn settled_memories()
 /// Flies `frames` frames of `spec` along `path` at `speed` m/s (a frame a sixtieth of a second),
 /// the streaming making at most `builds` a frame (a count, not a time, so that the run is the
 /// same on every machine), and counts the hole pixels; `png` gets the worst frame.
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The most heap one flight may hold at once (the world, the cut, the staged meshes, the readbacks),
+/// bytes. The build PC (24 GB) ran out of memory over the cut flights (TASK-S25-63); measured on the
+/// town at 160 m/s: 0.97 GB before the pyramid was bounded during a settle, 0.32 GB after, so 2 GB is
+/// room for the renderer's CPU copies and none for a leak. Counted by [`Counting`] (the Rust heap:
+/// the driver's own memory is not in it).
+const FLIGHT_HEAP_BOUND: usize = 2 << 30;
+
+/// [`fly_unbounded`] under the heap bound: the flight's peak heap is printed and must stay under
+/// [`FLIGHT_HEAP_BOUND`]. Control: the bound is the one the measurement is judged by, and a flight
+/// that held nothing would show a peak far below any real world's (asserted above 1 MB).
 fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, png: Option<&str>) -> Flight {
+    let (flight, peak) = peak_during(|| fly_unbounded(spec, path, speed, builds, fixes, png));
+    println!("heap peak of the flight: {:.0} MB (bound {} MB)", peak as f64 / 1e6, FLIGHT_HEAP_BOUND >> 20);
+    assert!(peak > 1 << 20, "the flight's heap peak {peak} B is nothing: the counter is not counting");
+    assert!(
+        peak < FLIGHT_HEAP_BOUND,
+        "a flight held {:.2} GB of heap, over the {} GB bound",
+        peak as f64 / 1e9,
+        FLIGHT_HEAP_BOUND >> 30
+    );
+    flight
+}
+
+fn fly_unbounded(
+    spec: &SceneSpec,
+    path: Path,
+    speed: f64,
+    builds: usize,
+    fixes: Fixes,
+    png: Option<&str>,
+) -> Flight {
     let gpu = Gpu::new().expect("a GPU");
     let gpu = &gpu;
     let renderer = Renderer::new(gpu);
