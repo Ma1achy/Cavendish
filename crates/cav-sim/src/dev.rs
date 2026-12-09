@@ -841,6 +841,9 @@ pub fn cut_down(scene: &SceneSpec, half: f64) -> SceneSpec {
         PieceKind::Box { centre, size } => {
             for k in 0..2 {
                 let (a, b) = (centre[k] - size[k] / 2.0, centre[k] + size[k] / 2.0);
+                if a >= -half && b <= half {
+                    continue; // wholly inside: left exactly as it is
+                }
                 let (a, b) = (a.max(-half), b.min(half));
                 if b <= a {
                     return false;
@@ -1061,6 +1064,34 @@ mod tests {
 
     fn scene_path(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes/dev").join(format!("{name}.ron"))
+    }
+
+    #[test]
+    fn cut_down_keeps_the_scene_inside_the_square_and_its_pitch() {
+        // Pass criterion, written first: every piece of the cut-down scene lies inside the square;
+        // the pitch and the materials are the scene's; pieces outside are gone and the ground is
+        // cut. Control: the whole scene has pieces outside the square (so the cut did something),
+        // and a square wider than the scene changes no piece.
+        let whole = stress_1e10();
+        let small = cut_down(&whole, 50.0);
+        let (w, s) = (whole.world.as_ref().unwrap(), small.world.as_ref().unwrap());
+        assert_eq!((s.pitch, s.materials.len()), (w.pitch, w.materials.len()));
+        let inside = |spec: &crate::world::WorldSpec, half: f64| {
+            spec.pieces.iter().all(|piece| match &piece.kind {
+                crate::world::PieceKind::Terrain { lo, hi, .. } => {
+                    lo.iter().chain(hi).all(|v| v.abs() <= half + 1e-9)
+                }
+                crate::world::PieceKind::Box { centre, size } => {
+                    (0..2).all(|k| (centre[k].abs() + size[k] / 2.0) <= half + 1e-9)
+                }
+            })
+        };
+        assert!(inside(s, 50.0), "a piece lies outside the square");
+        assert!(!inside(w, 50.0), "the control: the whole scene has nothing outside the square");
+        assert!(s.pieces.len() < w.pieces.len(), "no piece was dropped");
+        assert!(s.pieces.iter().any(|p| p.label == "ground"), "the ground is gone");
+        let wide = cut_down(&whole, 1.0e4);
+        assert_eq!(wide.world.as_ref().unwrap().pieces, w.pieces, "a wider square changed a piece");
     }
 
     #[test]

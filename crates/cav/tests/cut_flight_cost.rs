@@ -62,7 +62,7 @@ fn flight(spec: &cav_sim::SceneSpec, speed: f64, frames: usize) {
             s.refresh(&bare, std::slice::from_ref(&first), &contents);
         }
         steps += 1;
-        if steps % 5 == 0 {
+        if steps.is_multiple_of(5) {
             println!(
                 "settling: {steps} steps, {} pending, {:.0} s, {}",
                 s.pending(),

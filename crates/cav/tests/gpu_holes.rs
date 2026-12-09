@@ -497,10 +497,24 @@ fn no_holes(scene: &str, builds: usize, paths: &[(&str, Path)]) {
     no_holes_with(scene, builds, paths, Fixes::All);
 }
 
+/// The world a cut flight flies over: `town` cut to 50 m either side of the origin and `stress-1e10`
+/// (a kilometre at 5 cm) to 30 m ([`cav_sim::dev::cut_down`]). A settled cut builds a coarse brick
+/// from every chunk under it, so what a flight costs before its first frame is the area: measured in
+/// the dev profile here, `town` whole 61 s (83 s on the build PC), cut to 50 m 11 s; `stress-1e10`
+/// cut to 50 m 67 s, to 100 m 229 s and whole more than 11 minutes, which is why its flights timed
+/// out at 300 s (TASK-S25-63). The pitch, the materials and the hills are the scene's own; the hole
+/// detector counts only background enclosed by the world, so a smaller world's open edge counts for
+/// nothing. The clipmap's flights keep the whole scenes.
+fn cut_scene(name: &str) -> SceneSpec {
+    let whole = cav_sim::load(name).expect("a dev scene");
+    let half = if name == "town" { 50.0 } else { 30.0 };
+    cav_sim::dev::cut_down(&whole, half)
+}
+
 /// [`no_holes`] with the application's wants named: the clipmap's ([`Fixes::All`]) or the cut's
 /// ([`Fixes::Cut`], TASK-S25-63).
 fn no_holes_with(scene: &str, builds: usize, paths: &[(&str, Path)], fixes: Fixes) {
-    let spec = cav_sim::load(scene).expect("a dev scene");
+    let spec = if fixes.cut() { cut_scene(scene) } else { cav_sim::load(scene).expect("a dev scene") };
     let mut found = Vec::new();
     for &(name, path) in paths {
         for speed in [10.0, 40.0, 160.0] {
@@ -537,9 +551,23 @@ fn gpu_no_holes_while_flying_the_cut_over_town_spin() {
     no_holes_with("town", NATIVE, &[("spin", SPIN)], Fixes::Cut);
 }
 
+// At a page's rate the three paths are three tests, each settling its own first view once and
+// flying it at the three speeds: nine flights in one test were three settles and nine flights, past
+// the watchdog on the build PC (TASK-S25-63).
+
 #[test]
-fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate() {
-    no_holes_with("town", PAGE, &ALL_PATHS, Fixes::Cut);
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_low() {
+    no_holes_with("town", PAGE, &[("low", LOW)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_high() {
+    no_holes_with("town", PAGE, &[("high", HIGH)], Fixes::Cut);
+}
+
+#[test]
+fn gpu_no_holes_while_flying_the_cut_over_town_at_a_page_s_rate_spin() {
+    no_holes_with("town", PAGE, &[("spin", SPIN)], Fixes::Cut);
 }
 
 #[test]
@@ -557,10 +585,12 @@ fn gpu_no_holes_while_flying_the_cut_control() {
     // The cut's handover is the stand-ins (until TASK-S25-60): without them a flight at a page's
     // rate has holes in some frame, as the clipmap's controls do. If this finds none, the tests
     // above could not fail.
-    let town = cav_sim::load("town").expect("town");
-    let terrain = cav_sim::load("stress-1e10").expect("stress-1e10");
+    // The flights the clipmap's controls find holes in, over the cut-down worlds the cut flights fly,
+    // the fastest terrain flight first (it is the likeliest and the cheapest to settle).
+    let town = cut_scene("town");
+    let terrain = cut_scene("stress-1e10");
     let flights =
-        [(&town, "town", HIGH, 40.0), (&terrain, "terrain", SPIN, 10.0), (&terrain, "terrain", LOW, 160.0)];
+        [(&terrain, "terrain", LOW, 160.0), (&town, "town", HIGH, 160.0), (&terrain, "terrain", SPIN, 10.0)];
     let mut tried = Vec::new();
     let found = flights.iter().any(|(spec, name, path, speed)| {
         let label = format!("{name}-control-cut-without-stand-ins");
