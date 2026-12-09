@@ -335,14 +335,15 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let sin_horiz = clamp(horizon_cos(ground_r, h0), -1.0, 0.0);
     let lat_horiz = asin(sin_horiz);
+    let half_h = SKY_H / 2u;
+    let below_horizon = gid.y < half_h;
 
-    let v = f32(gid.y) / f32(SKY_H - 1u);
     var lat = 0.0;
-    if v < 0.5 {
-        let s = 1.0 - 2.0 * v;
+    if below_horizon {
+        let s = 1.0 - (f32(gid.y) / f32(half_h - 1u));
         lat = lat_horiz - s * s * (FRAC_PI_2 + lat_horiz);
     } else {
-        let s = 2.0 * v - 1.0;
+        let s = f32(gid.y - half_h) / f32(half_h - 1u);
         lat = lat_horiz + s * s * (FRAC_PI_2 - lat_horiz);
     }
     let sin_lat = sin(lat);
@@ -352,12 +353,14 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
     let az = TAU * u;
     let dir = vec3<f32>(cos_lat * sin(az), cos_lat * cos(az), sin_lat);
 
-    var ray_len = ray_top_distance(ground_r, top_r, h0, dir.z);
-    if v < 0.5 {
-        let tg = ray_ground_distance(ground_r, h0, dir.z);
-        if tg >= 0.0 {
-            ray_len = tg;
-        }
+    var ray_len = 0.0;
+    if below_horizon {
+        let dg0 = h0 * (2.0 * ground_r + h0);
+        let rmu = r0 * dir.z;
+        let disc = max(rmu * rmu - dg0, 0.0);
+        ray_len = dg0 / max(-rmu + sqrt(disc), 1.0e-6);
+    } else {
+        ray_len = ray_top_distance(ground_r, top_r, h0, dir.z);
     }
 
     let cos_theta = dot(dir, sun);

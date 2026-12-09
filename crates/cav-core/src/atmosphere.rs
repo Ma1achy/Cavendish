@@ -465,26 +465,26 @@ impl AerialCamera {
 /// `f32` medium parameters lowered once so the CPU twin and GPU uniform buffer read identical `f32`
 /// numbers.
 #[derive(Clone, Copy, Debug)]
-struct MediumF32 {
-    ground_r: f32,
-    top_r: f32,
-    h_atm: f32,
-    h_max: f32,
-    rayleigh_s: [f32; 3],
-    inv_h_rayleigh: f32,
-    mie_s: [f32; 3],
-    mie_ext: [f32; 3],
-    inv_h_mie: f32,
-    mie_g: f32,
-    ozone_a: [f32; 3],
-    ozone_centre: f32,
-    inv_ozone_half_width: f32,
-    ground_albedo: [f32; 3],
-    s_up_ground: [f32; 3],
+pub(crate) struct MediumF32 {
+    pub(crate) ground_r: f32,
+    pub(crate) top_r: f32,
+    pub(crate) h_atm: f32,
+    pub(crate) h_max: f32,
+    pub(crate) rayleigh_s: [f32; 3],
+    pub(crate) inv_h_rayleigh: f32,
+    pub(crate) mie_s: [f32; 3],
+    pub(crate) mie_ext: [f32; 3],
+    pub(crate) inv_h_mie: f32,
+    pub(crate) mie_g: f32,
+    pub(crate) ozone_a: [f32; 3],
+    pub(crate) ozone_centre: f32,
+    pub(crate) inv_ozone_half_width: f32,
+    pub(crate) ground_albedo: [f32; 3],
+    pub(crate) s_up_ground: [f32; 3],
 }
 
 impl MediumF32 {
-    fn of(atm: &Atmosphere) -> Self {
+    pub(crate) fn of(atm: &Atmosphere) -> Self {
         let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
         let h_max = ((atm.top_radius_m - atm.ground_radius_m) * (atm.top_radius_m + atm.ground_radius_m))
             .max(0.0)
@@ -511,7 +511,7 @@ impl MediumF32 {
     }
 
     #[inline]
-    fn sample_medium(&self, height_m: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    pub(crate) fn sample_medium(&self, height_m: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let h = height_m.max(0.0);
         let dr = (-h * self.inv_h_rayleigh).exp();
         let dm = (-h * self.inv_h_mie).exp();
@@ -524,6 +524,87 @@ impl MediumF32 {
             sr[2] + dm * self.mie_ext[2] + doz * self.ozone_a[2],
         ];
         (sr, sm, ext)
+    }
+
+    /// Marches one of the 64 sphere directions `dir` from altitude `h0` over `MULTI_SCATTER_STEPS`
+    /// (`f32`), returning `(l0_sun, lf_rescatter, t_end, hit_ground)`.
+    ///
+    /// Shared between [`MultiScatteringLut::build`] (`sun_ctx = Some((transmittance, sun))`) and
+    /// [`reference::white_furnace_radiance`] (`sun_ctx = None`) so the white-furnace conservation
+    /// gate (`A4`) directly exercises the production `f_ms` (`lf_rescatter`, including
+    /// `air -> ground -> air` `s_up_ground`) code path.
+    pub(crate) fn march_multiscatter_ray(
+        &self,
+        h0: f32,
+        dir: [f32; 3],
+        sun_ctx: Option<(&TransmittanceLut, [f32; 3])>,
+    ) -> ([f32; 3], [f32; 3], [f32; 3], bool) {
+        let r0 = self.ground_r + h0;
+        let dz = dir[2];
+        let (length, hit_ground) = if let Some(tg) = ray_ground_distance_f32(self.ground_r, h0, dz) {
+            (tg, true)
+        } else {
+            (ray_top_distance_f32(self.ground_r, self.top_r, h0, dz), false)
+        };
+        let dt = length / MULTI_SCATTER_STEPS as f32;
+        let (pr, pm) = if let Some((_, sun)) = sun_ctx {
+            let cos_theta = dot3_f32(dir, sun);
+            (phase_rayleigh_f32(cos_theta), phase_cornette_shanks_f32(cos_theta, self.mie_g))
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut t_prefix = [1.0_f32; 3];
+        let mut l0 = [0.0_f32; 3];
+        let mut lf = [0.0_f32; 3];
+
+        for s in 0..MULTI_SCATTER_STEPS {
+            let t = (s as f32 + 0.5) * dt;
+            let h = altitude_along_ray_f32(self.ground_r, h0, dz, t);
+            let t_sun = if let Some((transmittance, sun)) = sun_ctx {
+                let rt = self.ground_r + h;
+                let px = t * dir[0];
+                let py = t * dir[1];
+                let pz = r0 + t * dz;
+                let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
+                transmittance.sample_with(self, h, mu_s_t)
+            } else {
+                [0.0; 3]
+            };
+            let (sr, sm, ext) = self.sample_medium(h);
+            for c in 0..3 {
+                let tr = (-ext[c] * dt).exp();
+                let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
+                if sun_ctx.is_some() {
+                    let s1 = (sr[c] * pr + sm[c] * pm) * t_sun[c];
+                    l0[c] += t_prefix[c] * s1 * sint;
+                }
+                lf[c] += t_prefix[c] * (sr[c] + sm[c]) * sint;
+                t_prefix[c] *= tr;
+            }
+        }
+
+        if hit_ground {
+            if let Some((transmittance, sun)) = sun_ctx {
+                let gx = length * dir[0];
+                let gy = length * dir[1];
+                let gz = r0 + length * dz;
+                let inv_rg = 1.0 / (gx * gx + gy * gy + gz * gz).sqrt().max(1.0);
+                let mu_s_g = ((gx * sun[0] + gy * sun[1] + gz * sun[2]) * inv_rg).clamp(-1.0, 1.0);
+                if mu_s_g > 0.0 {
+                    let t_sun_g = transmittance.sample_with(self, 0.0, mu_s_g);
+                    let brdf = mu_s_g / std::f32::consts::PI;
+                    for c in 0..3 {
+                        l0[c] += t_prefix[c] * t_sun_g[c] * self.ground_albedo[c] * brdf;
+                    }
+                }
+            }
+            for c in 0..3 {
+                lf[c] += t_prefix[c] * self.ground_albedo[c] * self.s_up_ground[c];
+            }
+        }
+
+        (l0, lf, t_prefix, hit_ground)
     }
 }
 
@@ -739,7 +820,7 @@ impl TransmittanceLut {
         self.sample_with(&m, height_m, mu)
     }
 
-    fn sample_with(&self, m: &MediumF32, height_m: f32, mu: f32) -> [f32; 3] {
+    pub(crate) fn sample_with(&self, m: &MediumF32, height_m: f32, mu: f32) -> [f32; 3] {
         let hc = height_m.clamp(0.0, m.h_atm);
         let rho = (hc * (2.0 * m.ground_r + hc)).max(0.0).sqrt();
         let mu_horiz = -rho / (m.ground_r + hc);
@@ -776,7 +857,6 @@ impl MultiScatteringLut {
         for j in 0..MULTI_SCATTER_SIDE {
             let x_h = j as f32 / (MULTI_SCATTER_SIDE - 1) as f32;
             let h0 = (m.h_atm * x_h * x_h).max(0.5);
-            let r0 = m.ground_r + h0;
             for i in 0..MULTI_SCATTER_SIDE {
                 let x_s = i as f32 / (MULTI_SCATTER_SIDE - 1) as f32;
                 let mu_s = -0.2 + 1.2 * x_s;
@@ -791,60 +871,7 @@ impl MultiScatteringLut {
                     for b in 0..8_u32 {
                         let phi = std::f32::consts::TAU * ((b as f32 + 0.5) / 8.0);
                         let dir = [sin_th * phi.cos(), sin_th * phi.sin(), dz];
-                        let (length, hit_ground) =
-                            if let Some(tg) = ray_ground_distance_f32(m.ground_r, h0, dz) {
-                                (tg, true)
-                            } else {
-                                (ray_top_distance_f32(m.ground_r, m.top_r, h0, dz), false)
-                            };
-                        let dt = length / MULTI_SCATTER_STEPS as f32;
-                        let cos_theta = dot3_f32(dir, sun);
-                        let pr = phase_rayleigh_f32(cos_theta);
-                        let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
-
-                        let mut t_prefix = [1.0_f32; 3];
-                        let mut l0 = [0.0_f32; 3];
-                        let mut lf = [0.0_f32; 3];
-
-                        for s in 0..MULTI_SCATTER_STEPS {
-                            let t = (s as f32 + 0.5) * dt;
-                            let h = altitude_along_ray_f32(m.ground_r, h0, dz, t);
-                            let rt = m.ground_r + h;
-                            let px = t * dir[0];
-                            let py = t * dir[1];
-                            let pz = r0 + t * dz;
-                            let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
-                            let t_sun = transmittance.sample_with(&m, h, mu_s_t);
-                            let (sr, sm, ext) = m.sample_medium(h);
-                            for c in 0..3 {
-                                let tr = (-ext[c] * dt).exp();
-                                let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                                let s1 = (sr[c] * pr + sm[c] * pm) * t_sun[c];
-                                l0[c] += t_prefix[c] * s1 * sint;
-                                lf[c] += t_prefix[c] * (sr[c] + sm[c]) * sint;
-                                t_prefix[c] *= tr;
-                            }
-                        }
-
-                        if hit_ground {
-                            let gx = length * dir[0];
-                            let gy = length * dir[1];
-                            let gz = r0 + length * dz;
-                            let inv_rg = 1.0 / (gx * gx + gy * gy + gz * gz).sqrt().max(1.0);
-                            let mu_s_g =
-                                ((gx * sun[0] + gy * sun[1] + gz * sun[2]) * inv_rg).clamp(-1.0, 1.0);
-                            if mu_s_g > 0.0 {
-                                let t_sun_g = transmittance.sample_with(&m, 0.0, mu_s_g);
-                                let brdf = mu_s_g / std::f32::consts::PI;
-                                for c in 0..3 {
-                                    l0[c] += t_prefix[c] * t_sun_g[c] * m.ground_albedo[c] * brdf;
-                                }
-                            }
-                            for c in 0..3 {
-                                lf[c] += t_prefix[c] * m.ground_albedo[c] * m.s_up_ground[c];
-                            }
-                        }
-
+                        let (l0, lf, _, _) = m.march_multiscatter_ray(h0, dir, Some((transmittance, sun)));
                         for c in 0..3 {
                             l2_sum[c] += l0[c];
                             fms_sum[c] += lf[c];
@@ -909,14 +936,20 @@ impl SkyViewLut {
         let lat_horiz = sin_horiz.asin();
         let half_pi = std::f32::consts::FRAC_PI_2;
 
+        let half_h = SKY_VIEW_HEIGHT / 2;
+        let dg0 = h0 * (2.0 * m.ground_r + h0);
         let mut texels = vec![[0.0_f32; 4]; (SKY_VIEW_WIDTH * SKY_VIEW_HEIGHT) as usize];
         for j in 0..SKY_VIEW_HEIGHT {
-            let v = j as f32 / (SKY_VIEW_HEIGHT - 1) as f32;
-            let lat = if v < 0.5 {
-                let s = 1.0 - 2.0 * v;
+            // Hillaire 2020 §5.3 split half-table mapping: rows `0..=49` cover `[nadir, horizon)`
+            // (`ray_ground_distance` branch) and rows `50..=99` cover `[horizon, zenith]`
+            // (`ray_top_distance` branch), so bilinear lookups never cross the `49 <-> 50` horizon
+            // chord discontinuity.
+            let below_horizon = j < half_h;
+            let lat = if below_horizon {
+                let s = 1.0 - (j as f32 / (half_h - 1) as f32);
                 lat_horiz - s * s * (half_pi + lat_horiz)
             } else {
-                let s = 2.0 * v - 1.0;
+                let s = (j - half_h) as f32 / (half_h - 1) as f32;
                 lat_horiz + s * s * (half_pi - lat_horiz)
             };
             let (sin_lat, cos_lat) = (lat.sin(), lat.cos());
@@ -926,9 +959,10 @@ impl SkyViewLut {
                 let az = std::f32::consts::TAU * u;
                 // Azimuth clockwise from north in (east, north, up): (sin az, cos az).
                 let dir = [cos_lat * az.sin(), cos_lat * az.cos(), sin_lat];
-                let length = if v < 0.5 {
-                    ray_ground_distance_f32(m.ground_r, h0, dir[2])
-                        .unwrap_or_else(|| ray_top_distance_f32(m.ground_r, m.top_r, h0, dir[2]))
+                let length = if below_horizon {
+                    let rmu = r0 * dir[2];
+                    let disc = (rmu * rmu - dg0).max(0.0);
+                    dg0 / (-rmu + disc.sqrt()).max(1.0e-6)
                 } else {
                     ray_top_distance_f32(m.ground_r, m.top_r, h0, dir[2])
                 };
@@ -984,19 +1018,37 @@ impl SkyViewLut {
         let lat = d[2].clamp(-1.0, 1.0).asin();
         let lat_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0).asin();
         let half_pi = std::f32::consts::FRAC_PI_2;
-        let v = if lat < lat_horiz {
+        let half_h = SKY_VIEW_HEIGHT / 2;
+        let (py, j0) = if lat < lat_horiz {
             let denom = (half_pi + lat_horiz).max(1.0e-6);
-            0.5 - 0.5 * ((lat_horiz - lat) / denom).clamp(0.0, 1.0).sqrt()
+            let s = ((lat_horiz - lat) / denom).clamp(0.0, 1.0).sqrt();
+            let py = (1.0 - s) * (half_h - 1) as f32;
+            (py, (py.floor() as u32).min(half_h - 2))
         } else {
             let denom = (half_pi - lat_horiz).max(1.0e-6);
-            0.5 + 0.5 * ((lat - lat_horiz) / denom).clamp(0.0, 1.0).sqrt()
+            let s = ((lat - lat_horiz) / denom).clamp(0.0, 1.0).sqrt();
+            let py = half_h as f32 + s * (half_h - 1) as f32;
+            (py, (py.floor() as u32).clamp(half_h, SKY_VIEW_HEIGHT - 2))
         };
+        let fy = (py - j0 as f32).clamp(0.0, 1.0);
         let mut az = d[0].atan2(d[1]);
         if az < 0.0 {
             az += std::f32::consts::TAU;
         }
         let u = (az / std::f32::consts::TAU).clamp(0.0, 1.0);
-        sample_2d_rgb(&self.texels, SKY_VIEW_WIDTH, SKY_VIEW_HEIGHT, u, v)
+        let px = u * (SKY_VIEW_WIDTH - 1) as f32;
+        let i0 = (px.floor() as u32).min(SKY_VIEW_WIDTH - 2);
+        let fx = (px - i0 as f32).clamp(0.0, 1.0);
+        let at = |i: u32, j: u32| self.texels[(j * SKY_VIEW_WIDTH + i) as usize];
+        let c00 = at(i0, j0);
+        let c10 = at(i0 + 1, j0);
+        let c01 = at(i0, j0 + 1);
+        let c11 = at(i0 + 1, j0 + 1);
+        std::array::from_fn(|k| {
+            let top = c00[k] * (1.0 - fx) + c10[k] * fx;
+            let bot = c01[k] * (1.0 - fx) + c11[k] * fx;
+            top * (1.0 - fy) + bot * fy
+        })
     }
 }
 

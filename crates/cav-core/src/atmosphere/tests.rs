@@ -162,9 +162,20 @@ fn a3_multiple_scattering_factor_matches_bruneton_40_orders_within_ten_percent()
             let etot_40_ref =
                 [e1_ref[0] + ems_40_ref[0], e1_ref[1] + ems_40_ref[1], e1_ref[2] + ems_40_ref[2]];
 
-            // Convergence of orders 5..40: order 40 is < 1e-4 of the total, and 40 orders >= 5 orders.
+            // Convergence of orders 5..40: per-order contributions decay monotonically across
+            // `5..=40`, `40` orders >= `5` orders, and order 40 is < 1e-4 of the total.
             for c in 0..3 {
                 assert!(ems_40_ref[c] >= ems_5_ref[c]);
+                for k in 4..39 {
+                    assert!(
+                        orders[k + 1][c] <= orders[k][c],
+                        "order {} ({:.3e}) must not exceed order {} ({:.3e})",
+                        k + 2,
+                        orders[k + 1][c],
+                        k + 1,
+                        orders[k][c],
+                    );
+                }
                 let tail_share = orders[39][c] / etot_40_ref[c];
                 assert!(tail_share < 1.0e-4, "order 40 not converged: {tail_share:.3e}");
             }
@@ -276,6 +287,7 @@ fn a3_control_scattering_off_gives_zero_and_dropping_multi_scatter_misses_brunet
 
 #[test]
 fn a4_white_furnace_conserves_energy_within_one_percent() {
+    let mut worst_err = 0.0_f64;
     for ray_scale in [1.0_f64, 5.0] {
         let mut lossless = Atmosphere::hillaire_default();
         lossless.rayleigh_scattering_per_m = RAYLEIGH_SCATTERING_PER_M.map(|v| v * ray_scale);
@@ -288,6 +300,7 @@ fn a4_white_furnace_conserves_energy_within_one_percent() {
             let out = white_furnace_radiance(&lossless, elev_deg);
             for (c, &val) in out.iter().enumerate() {
                 let err = (val - 1.0).abs();
+                worst_err = worst_err.max(err);
                 assert!(
                     err <= 0.01,
                     "A4 failed at ray_scale={ray_scale} elev={elev_deg} ch={c}: furnace returned \
@@ -297,6 +310,7 @@ fn a4_white_furnace_conserves_energy_within_one_percent() {
             }
         }
     }
+    eprintln!("A4 white furnace worst error across 1x/5x Rayleigh & 5..90 deg: {:.3} %", worst_err * 100.0);
 }
 
 #[test]
@@ -333,6 +347,21 @@ fn a4_controls_absorption_dark_ground_and_omitted_ground_fms_fail_furnace() {
     assert!(
         (1.0 - out_no_gnd_fms[2]) > 0.01,
         "A4 control 3: omitting ground re-scatter in f_ms must fail 1 % furnace bound, got {out_no_gnd_fms:?}"
+    );
+
+    // Direct assertion on `MultiScatteringLut::build`: including `air -> ground -> air` in `f_ms`
+    // raises `Psi_ms` substantially on the 5x Rayleigh unit-albedo medium.
+    let mut with_gnd_fms = no_gnd_fms;
+    with_gnd_fms.include_ground_in_fms = true;
+    let trans_5x = TransmittanceLut::build(&with_gnd_fms);
+    let ms_with = MultiScatteringLut::build(&with_gnd_fms, &trans_5x);
+    let ms_without = MultiScatteringLut::build(&no_gnd_fms, &trans_5x);
+    let psi_with = ms_with.sample(&with_gnd_fms, 1.0, 0.5);
+    let psi_without = ms_without.sample(&no_gnd_fms, 1.0, 0.5);
+    assert!(
+        psi_with[2] > psi_without[2] * 1.4,
+        "A4 control 3: MultiScatteringLut::build must amplify Psi_ms via ground re-scatter \
+         (with={psi_with:?}, without={psi_without:?})"
     );
 }
 
@@ -531,6 +560,17 @@ fn sky_view_and_aerial_perspective_luts_are_monotone_and_deterministic() {
     assert!(toward[1] > away[1] * 2.0, "sky toward sun ({toward:?}) must exceed anti-sun ({away:?})");
     let zenith = a.sky_view.sample(&atm, cam.observer_height_m, [0.0, 0.0, 1.0]);
     assert!(zenith[2] > zenith[1] && zenith[1] > zenith[0], "clear zenith sky must be blue: {zenith:?}");
+
+    // Horizon split guard (M1): a query 1e-4 deg above the geometric horizon samples row 50..=99
+    // cleanly without blending across the dark below-horizon row 49.
+    let lat_h = horizon_cos_f32(atm.ground_radius_m as f32, cam.observer_height_m).asin();
+    let lat_above = lat_h + 1.0e-4_f32.to_radians();
+    let sky_grazing = a.sky_view.sample(&atm, cam.observer_height_m, [0.0, lat_above.cos(), lat_above.sin()]);
+    let row50_north = a.sky_view.texels[(50 * SKY_VIEW_WIDTH) as usize];
+    assert!(
+        (sky_grazing[1] - row50_north[1]).abs() < row50_north[1] * 0.05,
+        "grazing sky query ({sky_grazing:?}) must stay on the sky side of the horizon ({row50_north:?})"
+    );
 
     // Aerial perspective: zero in-scatter and unit transmittance at d = 0, then in-scatter rises
     // and mean transmittance falls monotonically along the forward horizon ray (`u = 0.5, v = 0.45`).

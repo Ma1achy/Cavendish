@@ -531,98 +531,81 @@ pub fn lut_sky_irradiance(
 
 /// Evaluates the white-furnace outgoing radiance seen by a ground observer looking up at
 /// `view_elevation_deg` when unit isotropic radiance `L_space = 1.0` illuminates the top of the
-/// atmosphere from all directions, solved with the same `32`-altitude `J_all = J_1 / (1 − f_ms)`
-/// closure as [`MultiScatteringLut`].
+/// atmosphere from all directions, executing the production `f32` [`TransmittanceLut::build`] and
+/// `64`-direction × `20`-step `f_ms` kernel (`MediumF32::march_multiscatter_ray`) shared with
+/// [`MultiScatteringLut::build`].
 ///
 /// For a lossless medium (`mie_absorption = 0`, `ozone_absorption = 0`, `ground_albedo = 1`,
 /// `include_ground_in_fms = true`), conservation requires `[1.0, 1.0, 1.0]` within `1 %`.
 #[must_use]
 pub fn white_furnace_radiance(atm: &Atmosphere, view_elevation_deg: f64) -> [f64; 3] {
-    const N_ALT: usize = 32;
-    const N_STEP: usize = 32;
-    let h_atm = atm.thickness_m();
-    let s_up = atm.ground_up_scatter_prob().map(f64::from);
+    use super::{
+        MULTI_SCATTER_DIRS, MULTI_SCATTER_SIDE, MediumF32, SKY_VIEW_STEPS, altitude_along_ray_f32,
+        ray_top_distance_f32,
+    };
 
-    // Direct space irradiance on the ground divided by pi: `int_0^1 T_gnd(mu) * 2 mu dmu`.
-    let mut e_gnd0_over_pi = [0.0_f64; 3];
-    for i in 0..32_usize {
-        let mu = (i as f64 + 0.5) / 32.0;
+    let trans = TransmittanceLut::build(atm);
+    let m = MediumF32::of(atm);
+
+    // Direct space irradiance on the ground divided by pi: `int_0^1 T_Lut(mu) * 2 mu dmu`.
+    let mut e_gnd0_over_pi = [0.0_f32; 3];
+    for i in 0..32_u32 {
+        let mu = (i as f32 + 0.5) / 32.0;
         let w = 2.0 * mu / 32.0;
-        let t_space = transmittance_steps_f64(atm, 1.0, mu, N_STEP);
+        let t_space = trans.sample_with(&m, 1.0, mu);
         for c in 0..3 {
             e_gnd0_over_pi[c] += t_space[c] * w;
         }
     }
 
-    let alt_grid: [f64; N_ALT] = std::array::from_fn(|j| {
-        let x = j as f64 / (N_ALT - 1) as f64;
-        h_atm * x * x
-    });
-    let mut j_all = [[0.0_f64; 3]; N_ALT];
-
-    for (j, &h0) in alt_grid.iter().enumerate() {
-        let h_safe = h0.max(0.5);
-        let mut j1_sum = [0.0_f64; 3];
-        let mut lf_sum = [0.0_f64; 3];
-        for a in 0..8_usize {
-            let dz = 1.0 - 2.0 * ((a as f64 + 0.5) / 8.0);
-            for _b in 0..8_usize {
-                let (length, hit_gnd) =
-                    if let Some(tg) = ray_ground_distance_f64(atm.ground_radius_m, h_safe, dz) {
-                        (tg, true)
-                    } else {
-                        (ray_top_distance_f64(atm.ground_radius_m, atm.top_radius_m, h_safe, dz), false)
-                    };
-                let dt = length / N_STEP as f64;
-                let mut t_prefix = [1.0_f64; 3];
-                let mut lf = [0.0_f64; 3];
-                for s in 0..N_STEP {
-                    let t = (s as f64 + 0.5) * dt;
-                    let h = altitude_along_ray_f64(atm.ground_radius_m, h_safe, dz, t);
-                    let ext = atm.extinction_at_m(h);
-                    let (sr, sm) = atm.scattering_at_m(h);
-                    for c in 0..3 {
-                        let tr = (-ext[c] * dt).exp();
-                        let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                        lf[c] += t_prefix[c] * (sr[c] + sm[c]) * sint;
-                        t_prefix[c] *= tr;
-                    }
-                }
+    // Solve `J_all(h) = J_0(h) / (1 - f_ms(h))` across the 32 `MultiScatteringLut` altitudes
+    // through the exact production `MediumF32::march_multiscatter_ray` kernel.
+    let mut j_all = [[0.0_f32; 3]; MULTI_SCATTER_SIDE as usize];
+    let inv_dirs = 1.0 / MULTI_SCATTER_DIRS as f32;
+    for (j, j_slot) in j_all.iter_mut().enumerate() {
+        let x_h = j as f32 / (MULTI_SCATTER_SIDE - 1) as f32;
+        let h0 = (m.h_atm * x_h * x_h).max(0.5);
+        let mut j0_sum = [0.0_f32; 3];
+        let mut fms_sum = [0.0_f32; 3];
+        for a in 0..8_u32 {
+            let u = (a as f32 + 0.5) / 8.0;
+            let dz = 1.0 - 2.0 * u;
+            let sin_th = (1.0 - dz * dz).max(0.0).sqrt();
+            for b in 0..8_u32 {
+                let phi = std::f32::consts::TAU * ((b as f32 + 0.5) / 8.0);
+                let dir = [sin_th * phi.cos(), sin_th * phi.sin(), dz];
+                let (_, lf, t_end, hit_ground) = m.march_multiscatter_ray(h0, dir, None);
                 for c in 0..3 {
-                    let l0_in = if hit_gnd {
-                        t_prefix[c] * atm.ground_albedo[c] * e_gnd0_over_pi[c]
-                    } else {
-                        t_prefix[c]
-                    };
-                    if hit_gnd {
-                        lf[c] += t_prefix[c] * atm.ground_albedo[c] * s_up[c];
-                    }
-                    j1_sum[c] += l0_in;
-                    lf_sum[c] += lf[c];
+                    let boundary =
+                        if hit_ground { t_end[c] * m.ground_albedo[c] * e_gnd0_over_pi[c] } else { t_end[c] };
+                    j0_sum[c] += boundary;
+                    fms_sum[c] += lf[c];
                 }
             }
         }
-        for c in 0..3 {
-            let j1 = j1_sum[c] / 64.0;
-            let fms = (lf_sum[c] / 64.0).min(0.999_999);
-            j_all[j][c] = j1 / (1.0 - fms);
-        }
+        *j_slot = std::array::from_fn(|c| {
+            let j0 = j0_sum[c] * inv_dirs;
+            let fms = (fms_sum[c] * inv_dirs).min(0.999_99);
+            j0 / (1.0 - fms)
+        });
     }
 
-    let mu_view = view_elevation_deg.to_radians().sin();
-    let length = ray_top_distance_f64(atm.ground_radius_m, atm.top_radius_m, 1.0, mu_view);
-    let n_view = 64_usize;
-    let dt = length / n_view as f64;
-    let mut t_prefix = [1.0_f64; 3];
-    let mut inscatter = [0.0_f64; 3];
-    for s in 0..n_view {
-        let t = (s as f64 + 0.5) * dt;
-        let h = altitude_along_ray_f64(atm.ground_radius_m, 1.0, mu_view, t);
-        let xh = (h / h_atm).clamp(0.0, 1.0).sqrt() * (N_ALT - 1) as f64;
-        let k0 = (xh.floor() as usize).min(N_ALT - 2);
-        let fh = (xh - k0 as f64).clamp(0.0, 1.0);
-        let ext = atm.extinction_at_m(h);
-        let (sr, sm) = atm.scattering_at_m(h);
+    let mu_view = view_elevation_deg.to_radians().sin() as f32;
+    let length = ray_top_distance_f32(m.ground_r, m.top_r, 1.0, mu_view);
+    let mut t_prefix = [1.0_f32; 3];
+    let mut inscatter = [0.0_f32; 3];
+    for s in 0..SKY_VIEW_STEPS {
+        let u0 = s as f32 / SKY_VIEW_STEPS as f32;
+        let u1 = (s + 1) as f32 / SKY_VIEW_STEPS as f32;
+        let t0 = length * u0 * u0;
+        let t1 = length * u1 * u1;
+        let dt = t1 - t0;
+        let t = 0.5 * (t0 + t1);
+        let h = altitude_along_ray_f32(m.ground_r, 1.0, mu_view, t);
+        let xh = (h.max(0.0) / m.h_atm.max(1.0e-6)).clamp(0.0, 1.0).sqrt() * (MULTI_SCATTER_SIDE - 1) as f32;
+        let k0 = (xh.floor() as usize).min(MULTI_SCATTER_SIDE as usize - 2);
+        let fh = (xh - k0 as f32).clamp(0.0, 1.0);
+        let (sr, sm, ext) = m.sample_medium(h);
         for c in 0..3 {
             let j_val = j_all[k0][c] * (1.0 - fh) + j_all[k0 + 1][c] * fh;
             let tr = (-ext[c] * dt).exp();
@@ -631,5 +614,5 @@ pub fn white_furnace_radiance(atm: &Atmosphere, view_elevation_deg: f64) -> [f64
             t_prefix[c] *= tr;
         }
     }
-    std::array::from_fn(|c| t_prefix[c] + inscatter[c])
+    std::array::from_fn(|c| f64::from(t_prefix[c] + inscatter[c]))
 }
