@@ -1,0 +1,16 @@
+Koschmieder visibility V = 3.912 / rho (contrast threshold 0.02):
+  PR 437 fog   rho=1.500e-03/m  V=   2.61 km  fraction at 400 m = 0.4512
+  V=5 km mist  rho=7.824e-04/m  V=   5.00 km  fraction at 400 m = 0.2687
+  V=20 km      rho=1.956e-04/m  V=  20.00 km  fraction at 400 m = 0.0753
+  V=30 km      rho=1.304e-04/m  V=  30.00 km  fraction at 400 m = 0.0508
+  V=50 km      rho=7.824e-05/m  V=  50.00 km  fraction at 400 m = 0.0308
+
+Clean-air extinction at sea level, Hillaire Table 1 (R, G, B):
+  channel R: sigma_t=1.420e-05/m  tau(400 m)=0.00568  fraction=0.00566
+  channel G: sigma_t=2.195e-05/m  tau(400 m)=0.00878  fraction=0.00874
+  channel B: sigma_t=4.150e-05/m  tau(400 m)=0.01660  fraction=0.01646
+
+PR 437 fraction at 400 m = 0.451
+criterion M1 met: True | control (V=30 km under 5 % at 400 m): False
+
+Distance at which clean air reaches 63 % (tau=1), by channel (km): [70.4, 45.5, 24.1]
