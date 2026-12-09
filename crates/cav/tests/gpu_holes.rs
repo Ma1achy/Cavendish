@@ -486,18 +486,12 @@ fn fly_unbounded(
             // A hole is background over the world, enclosed in the picture or not: a missing
             // brick open to the picture's edge is as much a hole (the enclosure test alone could
             // not see it).
-            let enclosed = mask.iter().filter(|h| **h).count();
             mask = over.iter().zip(rgba.chunks(4)).map(|(o, p)| *o && p[..3] == sky).collect();
-            rule.enclosed_kept +=
-                common::holes_over_the_world(&holes(&rgba, size, sky), &view, size, &ground)
-                    .iter()
-                    .filter(|h| **h)
-                    .count();
-            rule.enclosed += enclosed;
         }
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
-        if n > 0 {
+        if n > 0 && flight.frames_with < 3 {
+            // The first three frames with a hole are described (each costs four redraws).
             describe_holes(&renderer, gpu, &target, &bare, &view, &streaming, &mask, &rgba, size, sky, f);
         }
         let any = open > 0 && std::env::var("CAV_HOLES_SHOTS").is_ok_and(|v| v == "any");
@@ -556,9 +550,6 @@ struct RuleCount {
     past_edge: usize,
     over: usize,
     over_background: usize,
-    /// The enclosed background pixels (the old detector's) and how many of them are over the world.
-    enclosed: usize,
-    enclosed_kept: usize,
 }
 
 /// What is round each hole pixel of a frame, printed (the PC's frame-130 hole, TASK-S25-63): the
@@ -779,16 +770,32 @@ fn gpu_no_holes_while_flying_the_cut_control() {
     // the fastest terrain flight first (it is the likeliest and the cheapest to settle).
     let town = cut_scene("town");
     let terrain = cut_scene("stress-1e10");
-    let flights =
-        [(&terrain, "terrain", LOW, 160.0), (&town, "town", HIGH, 160.0), (&terrain, "terrain", SPIN, 10.0)];
+    // At a page's rate the small worlds' cut is rebuilt in time and the control finds nothing (the
+    // build PC's run: no background pixel at all), so the flights go from the most starved: no build
+    // at all after the first view (the stand-ins are then all that covers what the camera comes to
+    // want), then one a frame, then a page's rate.
+    let flights = [
+        (&terrain, "terrain", LOW, 160.0, 0),
+        (&town, "town", HIGH, 160.0, 0),
+        (&terrain, "terrain", LOW, 160.0, 1),
+        (&terrain, "terrain", LOW, 160.0, PAGE),
+        (&town, "town", HIGH, 160.0, PAGE),
+        (&terrain, "terrain", SPIN, 10.0, PAGE),
+    ];
     let mut tried = Vec::new();
-    let found = flights.iter().any(|(spec, name, path, speed)| {
-        let label = format!("{name}-control-cut-without-stand-ins");
-        let flight = fly(spec, *path, *speed, PAGE, Fixes::CutWithoutStandIns, picture(&label).as_deref());
-        println!("G1 control CutWithoutStandIns {name} {speed} m/s: {flight:?}");
+    let found = flights.iter().any(|(spec, name, path, speed, builds)| {
+        let label = format!("{name}-control-cut-without-stand-ins-{builds}");
+        let flight = fly(spec, *path, *speed, *builds, Fixes::CutWithoutStandIns, picture(&label).as_deref());
+        println!("G1 control CutWithoutStandIns {name} {speed} m/s, {builds} builds a frame: {flight:?}");
         tried.push(flight.frames_with);
         flight.frames_with > 0
     });
+    if found {
+        // For the record: the same starved flight with the stand-ins (the property the control
+        // guards: they are what covers it).
+        let flight = fly(&terrain, LOW, 160.0, 0, Fixes::Cut, None);
+        println!("G1 control arm: the same terrain flight with stand-ins, no builds: {flight:?}");
+    }
     assert!(found, "the cut without stand-ins finds no hole in any flight: frames with holes {tried:?}");
 }
 
