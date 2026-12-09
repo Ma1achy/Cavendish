@@ -912,6 +912,7 @@
   title: Per-vertex ambient occlusion baked into the greedy meshes (merge only on equal AO) and the same AO at the far march's hit
 - id: TASK-S21-02
   milestone: S21
+  status: done
   title: Sun and sky light in linear light, a neutral tone curve and distance fog to the sky colour
 - id: TASK-S21-03
   milestone: S21

@@ -58,6 +58,14 @@ pub struct LookSpec {
     /// beside features) and a surface's colour is multiplied, never its field value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ambient_occlusion: bool,
+    /// Sun and sky light in linear light, a neutral tone curve and distance fog to the sky colour
+    /// (TASK-S21-02; `docs/research/voxel-lighting.md` §4, §6): the key light `0.38 + 0.62 n·l`
+    /// becomes a sun plus a hemisphere of ambient, the sum goes through the Khronos PBR Neutral
+    /// curve, and what is far fades to the sky's horizon colour (the pane's background). Off in
+    /// the data look, so a colour map keeps the colour its legend says and the bytes are those of
+    /// a draw without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daylight: bool,
 }
 
 impl LookSpec {
@@ -65,21 +73,22 @@ impl LookSpec {
     /// under the key light the world has always had; the same bytes as before looks existed.
     #[must_use]
     pub const fn data() -> Self {
-        Self { emitter_light: false, ambient_occlusion: false }
+        Self { emitter_light: false, ambient_occlusion: false, daylight: false }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true, ambient_occlusion: true }
+        Self { emitter_light: true, ambient_occlusion: true, daylight: true }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 2] {
+    pub fn layers(&self) -> [Layer; 3] {
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
+            Layer { name: "daylight", on: self.daylight, shifts_colours: true },
         ]
     }
 
@@ -148,8 +157,11 @@ mod tests {
         assert!(!LookSpec::beauty().is_data());
         assert_eq!(
             serde_json::to_string(&LookSpec::beauty()).unwrap(),
-            r#"{"emitter_light":true,"ambient_occlusion":true}"#
+            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true}"#
         );
+        // Each layer writes only itself.
+        let only = LookSpec { daylight: true, ..LookSpec::data() };
+        assert_eq!(serde_json::to_string(&only).unwrap(), r#"{"daylight":true}"#);
     }
 
     #[test]

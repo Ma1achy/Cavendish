@@ -1,8 +1,9 @@
 # Adding a layer to the look
 
-**Example to read:** `emitter_light` (TASK-S21-06) and `ambient_occlusion` (TASK-S21-01) in
+**Example to read:** `emitter_light` (TASK-S21-06), `ambient_occlusion` (TASK-S21-01), and `daylight` (TASK-S21-02) in
 `crates/cav-sim/src/look.rs`, resolved by `crates/cav-render/src/look.rs` and acted on in
-`crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`, `ao.wgsl`, and `crates/cav-render/tests/gpu_ao.rs`.
+`crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`, `ao.wgsl`, `crates/cav-render/src/daylight.rs`,
+`daylight.wgsl`, `crates/cav-render/tests/gpu_ao.rs`, and `crates/cav-render/tests/gpu_daylight.rs`.
 
 A **look** is how a pane's world is lit and finished on its way to the screen. There are two named looks and
 one record. The **data look** is the identity on colour maps: every layer off, the picture the renderer drew
@@ -30,18 +31,20 @@ which borrows when nothing changes).
    stay every layer off).
 4. **Its switch in `cav-render/src/look.rs`**: a field of `ResolvedLook` and one line of `ResolvedLook::of`
    (and include it in `look::badge` if it shifts colours). This is where a layer meets the draw; keep `world.rs`'s
-   part to reading that field (a bind group chosen, a uniform value in `WorldUniform.look`). Put the layer's shader
+   part to reading that field (a bind group chosen, a uniform value in `WorldUniform`). Put the layer's shader
    code in a `.wgsl` file of its own appended to `render_source` (and listed in `xtask/src/web.rs`'s `WGSL_MODULES`),
    falling back to the old expression untouched when the component is 0 so the data look keeps the exact same bytes.
+   Order of the light: lit colour (`albedo × light`, ambient scaled by AO, plus emitter glow) → tone curve → fog/sky
+   (`WorldDraw::sky`).
 5. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's
    word 1 (the free bits are listed on `pack_quads`), mesh with it only when a pane's look asks
    (`WorldGpu::bake_ao` is the pattern: set by the first such pane, kept, and a mesh made without it is made
    again), and keep the data look's meshes the plain ones.
 6. **The tests, each with its control arm**: the data look's bytes are unchanged by the layer (a `gpu_` test
-   beside `crates/cav-render/tests/gpu_look.rs` and `gpu_ao.rs`: the same picture with the layer present and absent,
-   compared byte for byte; *control*: the beauty look with it differs); the layer's own property (a CPU twin
-   where the layer has a formula, plus a test checking the shader's literals against the twin); the badge shows
-   (`look::badge`). Never move a tolerance or regenerate a picture to pass.
+   beside `crates/cav-render/tests/gpu_look.rs`, `gpu_ao.rs`, and `gpu_daylight.rs`: the same picture with the layer
+   present and absent, compared byte for byte; *control*: the beauty look with it differs); the layer's own property
+   (a CPU twin where the layer has a formula, plus a test checking the shader's literals against the twin); the badge
+   shows (`look::badge`). Never move a tolerance or regenerate a picture to pass.
 7. **The docs**: the layer's row in `docs/ARCHITECTURE.md`'s look entry and its note in the slice's section 7.
 
 A layer that is not a colour at all (a pane's wireframe, say) is a draw style, not a look.

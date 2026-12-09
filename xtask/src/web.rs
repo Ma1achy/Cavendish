@@ -64,7 +64,7 @@ pub fn tier(root: &Path) -> Result<(), String> {
 const WGSL_MODULES: [(&str, &[&str]); 7] = [
     ("shaders", &["shaders.wgsl"]),
     ("depth_resolve", &["depth_resolve.wgsl"]),
-    ("world_render", &["world_render.wgsl", "ao.wgsl", "light_fetch.wgsl"]),
+    ("world_render", &["world_render.wgsl", "ao.wgsl", "daylight.wgsl", "light_fetch.wgsl"]),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
     ("world_cull", &["world_cull.wgsl"]),
     ("light_volume", &["light_volume.wgsl"]),

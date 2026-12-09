@@ -26,6 +26,9 @@ pub struct ResolvedLook {
     /// lit (shaded) draw and a look with the layer on; off, the shader reads no AO byte and the
     /// bytes are those of a world drawn before the layer.
     pub ambient_occlusion: bool,
+    /// Whether the sun and sky light, the tone curve and the fog are on (TASK-S21-02,
+    /// [`crate::daylight`]): the lit draw of a look with the `daylight` layer.
+    pub daylight: bool,
 }
 
 impl ResolvedLook {
@@ -38,6 +41,7 @@ impl ResolvedLook {
             key_light,
             emitter_light: key_light && look.emitter_light,
             ambient_occlusion: key_light && look.ambient_occlusion,
+            daylight: key_light && look.daylight,
         }
     }
 }
@@ -69,7 +73,7 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
     let resolved = with_scene_look(view, scene);
     let r = ResolvedLook::of(&resolved);
-    if !world_drawn || !(r.emitter_light || r.ambient_occlusion) {
+    if !world_drawn || !(r.emitter_light || r.ambient_occlusion || r.daylight) {
         return None;
     }
     resolved.look.unwrap_or_default().badge(world_colour_map(view))
@@ -96,6 +100,7 @@ mod tests {
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
             assert!(!r.ambient_occlusion, "{style:?}");
+            assert!(!r.daylight, "{style:?}");
         }
     }
 
@@ -109,6 +114,9 @@ mod tests {
         let mut ao_only = v.clone();
         ao_only.look = Some(LookSpec { ambient_occlusion: true, ..LookSpec::data() });
         assert!(badge(&ao_only, &scene, true).is_some(), "ambient occlusion alone shifts colours too");
+        let mut daylight_only = v.clone();
+        daylight_only.look = Some(LookSpec { daylight: true, ..LookSpec::data() });
+        assert!(badge(&daylight_only, &scene, true).is_some(), "daylight alone shifts colours too");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();
@@ -156,5 +164,20 @@ mod tests {
             ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())),
             ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data()))
         );
+    }
+
+    /// TASK-S21-02: the daylight layer is the beauty look's, in a lit draw, and its own field.
+    /// Control: the data look and a flat draw resolve to none, and a look with only the emitter
+    /// light has none.
+    #[test]
+    fn daylight_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).daylight);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).daylight);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Flat, LookSpec::beauty())).daylight);
+        let only_emitters = LookSpec { emitter_light: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_emitters)).daylight);
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight));
+        assert!(r.daylight && !r.emitter_light);
     }
 }
