@@ -7009,6 +7009,93 @@ mod tests {
         assert_eq!(counted[&(2, k(0, 0, 0))] & 1, 1, "the control (undrawn counted) must set bit 0");
     }
 
+    /// A measurement, not a guard: the two bricks of the dive's frame 151 (level 3 `(3, 3, -1)` and
+    /// level 2 `(6, 7, -1)` of `town`), meshed as the renderer does; how much of the level-3 brick's
+    /// surface in octant 6 (where the level-2 brick lies) has a level-2 face within it, at which
+    /// block size (in level-3 cells).
+    #[test]
+    #[ignore = "a measurement of frame 151's two bricks; run by hand"]
+    fn measure_frame_151_two_bricks() {
+        let spec = cav_sim::dev::town();
+        let world = cav_sim::world::World::new(spec.world.as_ref().expect("town world"));
+        let quads_of = |level: u8, key: ChunkKey| -> Vec<([u32; 3], [u32; 3], usize)> {
+            let brick = world.brick(level, key).expect("a brick");
+            let mut mesh = Mesh::default();
+            greedy_mesh_chunk_into(
+                &brick.effective_cells(),
+                [None, None, None, None, None, None],
+                0,
+                &mut mesh,
+            );
+            let (quads, _) = mesh.vertices.as_chunks::<4>();
+            quads
+                .iter()
+                .map(|v| {
+                    let face = usize::from(v[0].attributes[0]);
+                    let axis = face / 2;
+                    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut lo = [0u32; 3];
+                    let mut hi = [0u32; 3];
+                    lo[axis] = u32::from(v[0].cell[axis]);
+                    hi[axis] = lo[axis];
+                    lo[u] = u32::from(v[0].cell[u]);
+                    hi[u] = u32::from(v[2].cell[u]);
+                    lo[w] = u32::from(v[0].cell[w]);
+                    hi[w] = u32::from(v[2].cell[w]);
+                    (lo, hi, face)
+                })
+                .collect()
+        };
+        let coarse = quads_of(3, ChunkKey::new(3, 3, -1));
+        let fine = quads_of(2, ChunkKey::new(6, 7, -1));
+        println!("MEASURE L3 quads {} L2 quads {}", coarse.len(), fine.len());
+        for (lo, hi, face) in &coarse {
+            println!("MEASURE L3 quad face {face} lo {lo:?} hi {hi:?}");
+        }
+        type Plane = (u32, [u32; 3], [u32; 3]);
+        let mut fine_planes: std::collections::BTreeMap<(usize, u32), Plane> = Default::default();
+        for (lo, hi, face) in &fine {
+            let e = fine_planes.entry((*face, lo[face / 2])).or_insert((0, [99; 3], [0; 3]));
+            e.0 += 1;
+            for i in 0..3 {
+                e.1[i] = e.1[i].min(lo[i]);
+                e.2[i] = e.2[i].max(hi[i]);
+            }
+        }
+        for ((face, plane), (n, lo, hi)) in &fine_planes {
+            println!("MEASURE L2 face {face} plane {plane}: {n} quads, lo {lo:?} hi {hi:?}");
+        }
+        // Level-2 cell c lies in level-3 cell (c / 2 + offset): octant 6 is x 0, y 16, z 16.
+        let off = [0u32, 16, 16];
+        for block in [16u32, 8, 4, 2, 1] {
+            let mut keys = std::collections::HashSet::new();
+            for (lo, hi, _) in &fine {
+                let a: [u32; 3] = std::array::from_fn(|i| (lo[i] / 2 + off[i]) / block);
+                let b: [u32; 3] = std::array::from_fn(|i| (hi[i].div_ceil(2) + off[i]) / block);
+                for x in a[0]..=b[0] {
+                    for y in a[1]..=b[1] {
+                        for z in a[2]..=b[2] {
+                            keys.insert([x, y, z]);
+                        }
+                    }
+                }
+            }
+            let (mut inside, mut covered) = (0u32, 0u32);
+            for (lo, hi, _) in &coarse {
+                let mid: [u32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) / 2);
+                if mid[0] < 16 && mid[1] >= 16 && mid[2] >= 16 {
+                    inside += 1;
+                    if keys.contains(&std::array::from_fn(|i| mid[i] / block)) {
+                        covered += 1;
+                    }
+                }
+            }
+            println!(
+                "MEASURE block {block}: L3 quads in octant 6: {inside}, with an L2 face in their block: {covered}"
+            );
+        }
+    }
+
     /// `FrameDump::covering` and its text round trip: an orthographic Reversed-Z camera looking
     /// down +z (clip = (x, y, 1 - z/100, 1)), pixel (5, 4) of a 10 by 10 picture looks along
     /// (x, y) = (0.1, 0.1): the box over that point is hit at its entry depth, the box beside it
