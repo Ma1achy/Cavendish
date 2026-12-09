@@ -32,7 +32,10 @@ fn cost() {
     let scene = std::env::var("SCENE").unwrap_or("town".into());
     let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
     let frames: usize = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240);
-    let spec = cav_sim::load(&scene).unwrap();
+    let mut spec = cav_sim::load(&scene).unwrap();
+    if let Some(half) = std::env::var("HALF").ok().and_then(|s| s.parse::<f64>().ok()) {
+        spec = cav_sim::dev::cut_down(&spec, half);
+    }
     println!("after scene: {}", rss());
     let rounds: usize = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     for round in 0..rounds {

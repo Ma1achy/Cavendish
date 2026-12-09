@@ -818,6 +818,43 @@ pub fn town() -> SceneSpec {
     scene
 }
 
+/// `scene` cut down to the square of `half` metres either side of the origin, for tests whose cost
+/// is the number of chunks a world holds (a settled cut builds a coarse brick from every chunk under
+/// it, so a world of a quarter the area settles in a quarter of the time: the town's first view is 41 s
+/// in release, 83 s on the build PC's dev profile, and a kilometre of terrain at 5 cm is 20 minutes,
+/// TASK-S25-63). The pitch, the materials and the ground's hills are the scene's own: the terrain is
+/// cut to the square, the boxes (buildings, a road) that lie wholly inside it stay, and a box that
+/// crosses its edge is cut to it. A scene with no world is returned as it is.
+#[must_use]
+pub fn cut_down(scene: &SceneSpec, half: f64) -> SceneSpec {
+    use crate::world::PieceKind;
+    let mut scene = scene.clone();
+    let Some(world) = scene.world.as_mut() else { return scene };
+    world.pieces.retain_mut(|piece| match &mut piece.kind {
+        PieceKind::Terrain { lo, hi, .. } => {
+            for k in 0..2 {
+                lo[k] = lo[k].max(-half);
+                hi[k] = hi[k].min(half);
+            }
+            true
+        }
+        PieceKind::Box { centre, size } => {
+            for k in 0..2 {
+                let (a, b) = (centre[k] - size[k] / 2.0, centre[k] + size[k] / 2.0);
+                let (a, b) = (a.max(-half), b.min(half));
+                if b <= a {
+                    return false;
+                }
+                centre[k] = (a + b) / 2.0;
+                size[k] = b - a;
+            }
+            true
+        }
+    });
+    scene.name = format!("{}-{half:.0}m", scene.name);
+    scene
+}
+
 /// `thin3d`: the seven thin and overhanging structures of `docs/research/lod-transitions.md` §11.4
 /// (a bridge, a tree, an arch, an overhang over a cave, a wall, a pole and a wire) in a row on a
 /// slab of ground, at 10 cm, as recipe pieces (`TASK-S25-62`). The scene the level-of-detail
