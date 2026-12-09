@@ -73,11 +73,19 @@ Why M6 saw `+85 %`:
 2. **Standalone `AtmosphereSpec` in `cav-sim`.** `AtmosphereSpec` is public, validated and schema-derived in `cav-sim`, but not yet embedded in `SceneSpec` (`TASK-S21-41` owns `SkySpec` and the beauty look controls), so existing scene files and `SceneSpec` undo-history byte caps stay unchanged.
 3. **Linke turbidity mapping in the Hosek–Wilkie daytime sanity floor.** Hosek–Wilkie (2012) is parameterised by Linke turbidity `T_L ∈ [1, 10]` rather than Koschmieder visibility `V`; `scripts/hosek_wilkie_fixture.py` maps `V` via `T_L = clamp(1 + τ_Mie,ext(550) / τ_Rayleigh(550), 1, 10)` (`T_L = 1.093` for Hillaire default `178.2 km`, `T_L = 1.716` for `50 km` clear air), giving `26.87 mW / (m² sr nm)` noon RMSE against Bruneton 2017 Table 3's `41.5 mW / (m² sr nm)` Hosek–Wilkie spread.
 
-## 6. For the coordinator (GPU execution on the GTX 1660 SUPER)
+## 6. GPU verification on the GTX 1660 SUPER (9 Dec 2026)
 
-Per the builder rules, `gpu_atmosphere` was compile-checked (`cargo test -p cav-render --test gpu_atmosphere --no-run`) and NOT executed during the build. Please run on `wt-verify`:
+Executed on `NVIDIA GeForce GTX 1660 SUPER · Vulkan · DiscreteGpu · driver NVIDIA 581.29` (`cargo test -p cav-render --test gpu_atmosphere -- --nocapture`, 2/2 passed):
 
-1. `cargo test -p cav-render --test gpu_atmosphere -- --nocapture`
-   - Runs `gpu_all_four_atmosphere_luts_match_cpu_f32_twin_within_1e_minus_3_and_fault_fails` (A2 texel-by-texel parity across all `70 176` texels × 4 channels at `+30°` clear-air `50 km` and `-3°` twilight, two-rebuild bit-identity, plus planted `fault = 1` and zero-scattering controls).
-   - Runs `gpu_atmosphere_lut_rebuild_cost_and_memory_ledger` (A7 `GpuLedger` vs `wgpu` backend `PR-M3` check, 8-cycle zero-allocation stability, and 12-sample median `GpuTimer` pass timings `gpu.atmosphere.transmittance`, `.multiscatter`, `.sky_view`, `.aerial` and total rebuild ms against Hillaire's `0.3 ms` GTX 1080 figure).
+- **A2 (GPU vs CPU `f32` twin parity across all `70 176 × 4 = 280 704` floats × 2 solar states):**
+  - Clear 50 km daytime (`+30°`): `transmittance = 2.384e-6`, `multiscatter = 6.706e-8`, `sky_view = 1.495e-4`, `aerial = 1.073e-6` (**worst `1.495e-4`**, `<= 1e-3`).
+  - Hillaire default twilight (`-3°`): `transmittance = 2.384e-6`, `multiscatter = 6.706e-8`, `sky_view = 3.264e-7`, `aerial = 1.132e-6` (**worst `2.384e-6`**, `<= 1e-3`).
+  - Two consecutive rebuilds produce byte-identical texels; both planted `fault = 1` and zero-scattering controls tripped as required.
+- **A7 (GPU LUT timings & `GpuLedger`):**
+  - `transmittance (256×64)`: **`0.0748 ms`** (on medium change only)
+  - `multiscatter (32×32)`: **`0.7896 ms`** (on medium change only)
+  - `sky_view (200×100)`: **`0.0870 ms`** (per sky/camera frame)
+  - `aerial (32×32×32)`: **`0.0538 ms`** (per sky/camera frame)
+  - **Per-frame (`sky_view + aerial`)**: **`0.1408 ms`** (under half of Hillaire's `0.30 ms` GTX 1080 estimate); cold full 4-LUT rebuild pass sum: **`1.0050 ms`** (`encoder frame: 1.0300 ms`).
+  - `GpuLedger` matches `wgpu` backend counters with zero drift over 8 rebuild cycles.
 

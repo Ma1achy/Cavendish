@@ -38,10 +38,14 @@ fn gpu_meshes_made_off_the_frame_draw_the_same() {
         world: Some(world),
         lod: None,
     };
-    // In the frame, whole.
-    let inline = Renderer::new(&gpu).render_rgba(&gpu, frame(), size).unwrap();
+    // In the frame, whole. (Neither renderer lets the band go at rest: the same still view is drawn
+    // many frames here, and what is compared is the meshes, band and all.)
+    let inline_renderer = Renderer::new(&gpu);
+    inline_renderer.world_parts().1.lock().unwrap().never_at_rest = true;
+    let inline = inline_renderer.render_rgba(&gpu, frame(), size).unwrap();
     // Off the frame: frames drawn until no mesh is waiting.
     let renderer = Renderer::new(&gpu);
+    renderer.world_parts().1.lock().unwrap().never_at_rest = true;
     renderer.set_background_meshing(true);
     let target = PaneTarget::new(&gpu, size);
     renderer.draw(&gpu, &target, frame()).unwrap();

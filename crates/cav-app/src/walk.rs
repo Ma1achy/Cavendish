@@ -1136,12 +1136,14 @@ mod tests {
         for kz in -10..0 {
             for ky in 0..4 {
                 for kx in 0..4 {
+                    let key = ChunkKey::new(kx, ky, kz);
                     bricks.push(Brick {
                         level: 0,
-                        key: ChunkKey::new(kx, ky, kz),
+                        key,
                         bits: vec![u32::MAX; Brick::WORDS],
                         mask: u64::MAX,
                         materials: [1; 64],
+                        cells: cav_core::voxel::world::ChunkCells::empty(key),
                     });
                 }
             }

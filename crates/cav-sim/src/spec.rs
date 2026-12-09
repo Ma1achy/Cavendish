@@ -154,6 +154,12 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub dynamics: Option<crate::dynamics::DynamicsSpec>,
+    /// The look the scene's panes draw in unless a pane has chosen its own (TASK-S21-06): the data
+    /// look (the default, not written) leaves colour maps exactly as they are; the beauty look
+    /// lights and finishes the world ([`crate::look::LookSpec`]). Not read by the towers.
+    #[serde(default, skip_serializing_if = "crate::look::LookSpec::is_data")]
+    #[schemars(extend("x-stage" = "nothing"))]
+    pub look: crate::look::LookSpec,
 }
 
 /// The array of gradiometer towers.
@@ -1254,6 +1260,7 @@ impl SceneSpec {
             injections: Vec::new(),
             events: Vec::new(),
             dynamics: None,
+            look: crate::look::LookSpec::data(),
         }
     }
 
@@ -1843,10 +1850,11 @@ mod tests {
     /// Library scenes added after the hash's anchor commit (the one before folders): they had no
     /// bytes then to be held to, so the hash leaves them out. Each must still write no folder
     /// (the loop over the whole library in `folders_save_and_cost_nothing_unused`).
-    /// `thin3d` (TASK-S25-62) is one: a new scene has no pre-folders bytes, so a value for it cannot
+    /// `town-colour` (TASK-S21-05) is one, as is `thin3d` (TASK-S25-62): a new scene has no pre-folders bytes, so a value for it cannot
     /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
     /// "writes no folder" by the loop, rather than given a value taken from the code under test.
-    const ADDED_SINCE_THE_ANCHOR: [&str; 5] = ["exact-solids", "cut-cells", "plane", "planet", "thin3d"];
+    const ADDED_SINCE_THE_ANCHOR: [&str; 6] =
+        ["exact-solids", "cut-cells", "plane", "planet", "thin3d", "town-colour"];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
     /// [`ADDED_SINCE_THE_ANCHOR`].

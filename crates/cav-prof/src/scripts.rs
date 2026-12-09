@@ -144,6 +144,11 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("light.cells", "light", "points"),
     always_work("light.volume_fills", "light", "fills"),
     always_work("light.volume_cells", "light", "cells"),
+    // GPU shadow rays (S21, TASK-S21-11): counted by the shader, read back a few frames late; a
+    // function of the world and the cells filled, so deterministic for a fixed script
+    always_work("light.gpu_rays", "light", "rays"),
+    always_work("light.gpu_rays_clipped", "light", "rays"),
+    always_work("light.shadow_blocks", "light", "blocks"),
     // Atmosphere LUT rebuild dispatches (S21, TASK-S21-28; deterministic per sky/camera state)
     always_work("atmosphere.lut_rebuilds", "atmosphere", "rebuilds"),
     // LOD cuts made for scene panes (deterministic for any fixed script)
@@ -160,6 +165,9 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("engine.commands", "engine", "commands"),
     // Streaming, meshing, and GPU draw/upload (deterministic when drained, state when async)
     work_when_drained("stream.made", "stream", "chunks"),
+    // The cameras' cuts (`TASK-S25-63`): made when a view moves and as the streaming learns a node's error.
+    work_when_drained("cut.nodes", "cut", "nodes"),
+    work_when_drained("cut.builds", "cut", "bricks"),
     work_when_drained("mesh.chunks_meshed", "mesh", "chunks"),
     work_when_drained("mesh.vertices", "mesh", "vertices"),
     work_when_drained("gpu.passes", "gpu", "passes"),

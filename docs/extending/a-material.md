@@ -60,6 +60,29 @@ body's sparse `GlowSidecar` (`Extras::glow`, `Cube::glow`). The **data look neve
 it**: its draw cannot see the buffer, and a field's colour map reaches the screen unchanged.
 Nothing is lit by it yet; the light is S21-08 onwards (`docs/research/emissive-light.md`).
 
+## A material whose colour varies: `colour_rule` (TASK-S21-05)
+
+A material may carry `colour_rule: Some((jitter: 0.12, blend: Some((to: "rock", height: Some((2.0, 6.0)), faces: Steep))))`
+(`ColourRuleSpec`), read by the **beauty look only** (its `voxel_colour` layer; the data look shows
+the plain colour, byte for byte, with the rule present or not). Both parts are optional:
+
+- `jitter`, 0 to 1: each cell's colour is scaled, in linear light, by `1 + jitter × (h − ½)` for a
+  hash `h` of the cell's place, so the hue is kept; coarser levels get `1 / (1 + level)` of it, so
+  distant ground does not sparkle.
+- `blend`: towards the colour of `to`, a **label of another material of the same list** (a scene's
+  `materials`, or the world's), by `height` (`(from, to)` metres above the origin plane with
+  `from < to`, read at the cell's centre; omit it for any height) and `faces` (`All`, `Steep`: the
+  faces that do not face up, `Flat`: those that do). It needs a height or a face set. The slope of a
+  voxel surface is its face's; a measured slope is in `plan/IDEAS.md`.
+
+Nothing is stored per cell: the shader computes it from the cell's index and its brick's stable
+hash (`voxel_colour.wgsl`, twin `voxel_colour.rs`). Where it goes: `World::colour_rules` /
+`WorldFrame::colour_rules` (`materials::colour_rules`, **empty when no material has one**), a
+uniform bound only in the beauty look, and the saved-world file (material mask bit 7). To add a
+field to the rule: the struct and its `validate` in `materials.rs`, its row in `colour_rules`, the
+twin and the shader together (`the_shader_still_says_the_twins_arithmetic` fails until the text matches), and a case in
+`gpu_voxel_colour.rs`. Voxel bodies are not varied yet.
+
 ## A body of a material, and of several
 
 A voxel body's `shape.material` names one; the body then weighs its density times its volume as
@@ -168,3 +191,21 @@ beyond the glow itself.
 **Holds it:** `flat_tests.rs` (`the_twin_is_within_two_to_the_minus_ten_of_the_reference`, wrong-cosine control),
 `light_volume/tests.rs` (scrolling, unsnapped and dither controls, 60 fixed frames, seam step, shaders valid in
 naga) and, on a GPU, `cav-render/tests/gpu_light.rs`.
+
+## Shadows in the light volume (TASK-S21-11)
+
+The volume is shadowed once it is given the world's solid voxels; a material needs nothing for it.
+
+1. `LightVolume::set_shadows(Some(source))`, `source(lo, hi)` listing the solid voxels in the half-open voxel box
+   `lo..hi` (a sparse world's occupancy: it costs what it holds). `None` switches the shadows off (the light passes
+   through everything). The windows follow the clipmap by themselves; an edit that changes the world needs
+   `set_shadows` again until the incremental relight (S21-13).
+2. `set_ray_cap(Some(rays))` caps the shadow rays of a frame's fill; call `LightVolume::submitted()` after each
+   submit (it asks for the counts) and show `LightVolume::notes()` as badges. A cap only delays cells.
+3. A change to the march or the rule goes in **three** places that must agree: `light/shadow.rs` (`BlockGrid::cast`),
+   `light/flat.rs` (`cut`, `add_leaf`, `nth_face`) and `light_volume.wgsl` (`shadow_ray`, `nth_face`, `cut`).
+
+**Holds it:** `shadow_tests.rs` (the march is the shared ray query at every ray, tie control), `flat_shadow_tests.rs`
+(the twin is the reference, pillar, wall, penumbra with one-ray controls), `light_shadow_tests.rs` (the cap and its badge,
+the window follows the world) and, on a GPU, `cav-render/tests/gpu_light_shadow.rs` (set `CAV_LIGHT_PICTURES=<dir>`
+for pictures of the volume lit and unlit).

@@ -46,6 +46,7 @@ pub mod import;
 pub mod json_f64;
 pub mod library;
 pub mod live;
+pub mod look;
 pub mod materials;
 pub mod mosaic;
 pub mod motion;
@@ -80,7 +81,7 @@ pub use dynamics::{Collider, ContactRef, ContactRole, ContactSpec, DynamicsSpec,
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;
-pub use materials::{GlowMode, GlowSpec, MaterialSpec};
+pub use materials::{BlendFaces, BlendSpec, ColourRuleSpec, GlowMode, GlowSpec, MaterialSpec};
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
 pub use noise::{NoiseModel, NoiseSpec};

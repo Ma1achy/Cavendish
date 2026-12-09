@@ -175,8 +175,14 @@ impl Occupancy {
     /// the top level a side hold them all.
     #[must_use]
     pub fn new(grid: WorldGrid, bricks: impl IntoIterator<Item = Brick>) -> Self {
-        let bricks: HashMap<ChunkKey, Brick> =
-            bricks.into_iter().filter(|b| b.level == 0 && b.mask != 0).map(|b| (b.key, b)).collect();
+        let bricks: HashMap<ChunkKey, Brick> = bricks
+            .into_iter()
+            .filter(|b| b.level == 0 && b.mask != 0)
+            .map(|mut b| {
+                b.cells = super::world::ChunkCells::empty(b.key);
+                (b.key, b)
+            })
+            .collect();
         Self::from_parts(grid, bricks, Vec::new())
     }
 

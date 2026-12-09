@@ -44,6 +44,7 @@ fn build_world_frame(spec: &SceneSpec) -> WorldFrame {
         grid: Some(world.grid),
         colours: world.colours.clone(),
         glow: world.glow.clone(),
+        colour_rules: world.colour_rules.clone(),
         ring: ring(world_spec.lod.error_px),
         levels: 4,
         extent: world.extent(),
@@ -88,8 +89,15 @@ fn gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer() {
     renderer.memory(&gpu, &mut ledger);
 
     assert!(ledger.gpu_live_bytes() > 64 * 1024 * 1024, "world + MSAA targets > 64 MiB");
-    assert!(ledger.gpu_kind(GpuMemoryKind::WorldBricks).live_bytes > 0);
-    assert!(ledger.gpu_kind(GpuMemoryKind::ChunkMeshes).live_bytes > 0);
+    // TASK-S25-48 retired the GPU brick store, the brick instances and the `around` table: the
+    // world's far field is quads in the one arena, which is `ChunkMeshes`. `WorldBricks` is honestly
+    // empty now, and the arena (8 bytes a quad, made whole) is what `ChunkMeshes` holds.
+    assert_eq!(ledger.gpu_kind(GpuMemoryKind::WorldBricks).live_bytes, 0, "no GPU brick store remains");
+    assert!(
+        ledger.gpu_kind(GpuMemoryKind::ChunkMeshes).live_bytes
+            >= (cav_render::world::MAX_WORLD_QUADS * 8) as u64,
+        "the quad arena is ledgered under ChunkMeshes"
+    );
     assert!(ledger.gpu_kind(GpuMemoryKind::Indirect).live_bytes > 0);
     assert!(ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes > 0);
     assert!(ledger.gpu_kind(GpuMemoryKind::Targets).live_bytes > 0);

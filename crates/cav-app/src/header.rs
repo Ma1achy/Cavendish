@@ -175,6 +175,7 @@ fn chosen(shell: &Shell, pane: usize, line: &str) -> Option<bool> {
             ViewCommand::Draw { draw, .. } => Some(view.body_draw == draw),
             ViewCommand::LodView { view: ref lod, .. } => Some(view.lod_view == *lod),
             ViewCommand::Seams { seams, .. } => Some(view.seams == seams),
+            ViewCommand::Lighting { look, .. } => Some(view.look == look),
             ViewCommand::Section { section, .. } => {
                 Some(view.section.map(|s| s.axis) == section.map(|s| s.axis))
             }
@@ -632,6 +633,11 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
                 && let Some(voxels) = frame.voxels
             {
                 notes.extend(voxels.notes.iter().cloned());
+            }
+            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06).
+            if let Ok(frame) = shell.engine.frame(pane) {
+                let world_drawn = frame.world.is_some_and(|w| w.grid.is_some());
+                notes.extend(cav_render::look::badge(frame.view, frame.scene, world_drawn));
             }
         }
         PaneContent::Signal | PaneContent::Periodogram => match shell.engine.signal() {
