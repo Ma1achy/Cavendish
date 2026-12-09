@@ -1,6 +1,6 @@
 # Criteria for the atmosphere measurements (written before any script was run)
 
-Written 9 Dec 2026 on branch `claude/fog-sky-blending-wcwl0y`, before `m1_fog.py` to `m5_sky.py` existed or ran.
+Written 9 Dec 2026 on branch `claude/fog-sky-blending-wcwl0y`, before `m1_fog.py` to `m5_transmittance.py` existed or ran.
 `git log -- docs/research/atmosphere/CRITERIA.md` shows this file first. Each line is a claim the note makes, the
 number that would make it true, and the control that must fail when the property is broken.
 

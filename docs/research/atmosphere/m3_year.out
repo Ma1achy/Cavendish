@@ -12,3 +12,4 @@ minutes per day with the sun in each band (mean over the year, solstices, equino
   20 Mar    {'day>0': 719, 'civil 0..-6': 78, 'naut -6..-12': 80, 'astro -12..-18': 82, 'night<-18': 481} sum 1440
 
 criterion M3: solstice noon 61.68 vs 61.68 -> True
+control: latitude +1 deg moves the solstice noon by -1.0 deg (|change| > 0.5 expected)

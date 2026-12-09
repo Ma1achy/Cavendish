@@ -24,7 +24,7 @@
 | One model for sky, twilight and aerial perspective? | **Yes: Hillaire 2020's lookup-table atmosphere** (transmittance, multiple-scattering, sky-view and aerial-perspective tables, all small compute passes). It handles a sun below the horizon, ozone, the Earth's shadow, aerial perspective and any medium as data. 0.31 ms at 720p on a GTX 1080 for the paper; 1 ms for Fortnite on an iPhone 6s [R]. | §4 |
 | Hosek–Wilkie as a rung? | **No**, as a rendering rung. Ground view only, sun above the horizon only, no aerial perspective, and it overestimated the measured sky (RMSE 41.5 against Bruneton's 11.3 [R, Bruneton 2017]). Use its BSD-3 reference code as an **independent validation oracle** for the daytime sky. | §4.3 |
 | The Sun and Moon positions? | Two published low-order series (USNO's, Jensen 2001's) reproduce astropy to **0.010° and 0.013°** for the Sun and **0.097°** for the Moon over a whole year at the site [M]. One shared function, with S14-01 (physics) as its owner. | §3 |
-| The site's sky through the year? | At 51.76° N the Sun never goes below −18° from **22 May to 21 July (61 nights)**, and never below −12° on the solstice. A summer sky has no astronomical night. | §3.3 [M] |
+| The site's sky through the year? | At 51.76° N the Sun never goes below −18° from **22 May to 21 July (61 nights)**, and on the solstice it bottoms out at **−14.8°**, so there is no true night but nautical twilight (below −12°) does occur every night of the year. A summer sky has no astronomical night. | §3.3 [M] |
 | The dynamic range? | The sun disc's centre is **5.7×10⁴** in the look's units (1.0 = white lit by the sun), a moonlit white is **2.6×10⁻⁶**, a moonless sky about **10⁻⁸**: 42 stops. `rgba16float` holds 30 and **flushes the moonless sky to zero**. A night frame needs **pre-exposure of the light**, not only a final-pass multiply. | §2 [M] |
 | Clouds? | Rungs: none → a 2D layer (the web rung) → a volumetric layer in the manner of Schneider 2015 and Hillaire 2016 (shape and erosion noise, six light samples in a cone, Wrenninge's multiple-scattering octaves, a dual-lobe phase function, energy-conserving integration) → shells on a planet. Their **ground shadows are a 2D transmittance map**. The papers rely on **temporal reprojection**, which `bloom-and-post.md` forbids; a **cloud dome** (re-marched at a budget into a lat-long texture, no history) is the proposed fit. | §6 |
 | Weather? | One `WeatherSpec`: visibility (Koschmieder), cloud cover and type, ground fog scale height, precipitation. Clear, hazy, overcast and fog are the same medium with different numbers; rain is a later rung. | §7 |
@@ -62,7 +62,7 @@ Hillaire 2020 [R]: Rayleigh scattering (5.802, 13.558, 33.1)×10⁻⁶ per m at 
 
 **Criterion M1: met** (V under 5 km, clean-air optical depth to 400 m under 0.05 in every channel, PR 437's fraction over 0.4). The
 control as written ("a 30 km visibility gives a fraction under 5 % at 400 m") **missed by a hair: 5.08 %**; the criterion was not moved
-and the point stands with V = 50 km (3.1 %). **Clear air at 400 m takes 1 to 3 % of a surface's colour, not 45 %.**
+and the point stands with V = 50 km (3.1 %). **Clear air at 400 m takes 0.6 to 1.7 % of a surface's colour in Hillaire's default and up to 3.8 % (blue) at the recommended 50 km, not 45 %.**
 
 ### 1.3 The aerosol default is a decision
 
@@ -105,7 +105,7 @@ reference; S21-28's brief must include one (§10).
 
 `emissive-light.md` §2 fixes **1.0 = the radiance of a perfect white diffuse surface lit by the look's sun at normal incidence**, with
 no exposure model; `bloom-and-post.md` §3 keeps that and applies one `2^EV` before the curve. Call it a *unit white* `W = E_sun/π`. With
-E_sun = 10⁵ lux (Hillaire 2016 quotes 100 000 to 120 000 [R, via Wikipedia, not opened]), `W` = 3.18×10⁴ cd/m². [M `m4_ladder.py`]
+E_sun = 10⁵ lux (Hillaire 2016 quotes 100 000 to 120 000 [R, Hillaire 2016 §4.1]), `W` = 3.18×10⁴ cd/m². [M `m4_ladder.py`]
 
 ### 2.2 The ladder
 
@@ -116,6 +116,11 @@ E_sun = 10⁵ lux (Hillaire 2016 quotes 100 000 to 120 000 [R, via Wikipedia, no
 | Full-Moon disc | **0.115** | `E/Ω` = 0.26 lx / 7.11×10⁻⁵ sr = 3 657 cd/m² (Hillaire 2016 §4.2 [R]); a second route (geometric albedo 0.12, Lambert, 1361 W/m² at 93.7 lm/W [N]) gives 0.153: **33 % apart**, so the M4 "within 5 %" criterion is **missed for the Moon**; the disc is uncertain to a factor of 1.5 until ROLO or Jensen's BRDF fixes it (§5.2). |
 | A white lit by the full Moon | **2.6×10⁻⁶** (−18.6 EV) | 0.26 lx over 10⁵ lx. |
 | Moonless sky | **about 10⁻⁸** (−26.6 EV) | about 1 mlx [N]; Jensen 2001's components are airglow, zodiacal light, integrated starlight (3×10⁻⁸ W/m²) and galactic light [R, §6]. Hillaire 2016 §4.3 prints `E_stars = 3×10⁻² W/m²`, citing Jensen: **six orders more than Jensen's 3×10⁻⁸** [R, both]; Jensen's was used. |
+
+**Corrections after review (PR 441).**
+- *Moon solid angle.* Hillaire 2016 §4.2 pairs a 0.568° diameter with 7.11×10⁻⁵ sr, but 0.568° is π(0.284°)² = 7.7×10⁻⁵ sr, and 7.11×10⁻⁵ is the Sun's value. For the Moon's mean 0.52° the solid angle is 6.5×10⁻⁵ sr [D], which makes the disc 0.26 lx / 6.5×10⁻⁵ sr = 4 000 cd/m² = **0.126 unit-whites**, nearer route B's 0.153. So part of the 33 % gap is a source inconsistency; the Moon scale stays [not verified] until S21-30 settles it against ROLO or Jensen's BRDF.
+- *Moonless sky.* The 10⁻⁸ figure comes from "about 1 mlx [N]", not from Jensen. Jensen's components are radiometric (W/m²: starlight 3×10⁻⁸, airglow 5.1×10⁻⁸, zodiacal about 1.2×10⁻⁷ [R, the reviewer's reading of Jensen's Fig. 2, not rechecked by me]), so comparing them with a photometric unit white needs the luminous efficacy of each component (about 683 lm/W at 555 nm, less for broadband) [N]. S21-31's "within a factor 2 of Jensen's sum" must state that conversion in its brief before the run; until then 10⁻⁸ is a [G] order of magnitude, and the Moon/Sun ratio is 2.6×10⁻⁶ here against 1.6×10⁻⁶ from Jensen's figure.
+- *Limb darkening.* The 1.25 centre/mean and the 5.7×10⁴ centre radiance use the Neckel law with u = 1 (zero at the edge), which §5.1 does not recommend. The polynomial recommended there has not been measured; S21-30's "centre/mean 1.25" is therefore a placeholder to be re-measured for the polynomial, and with the cap of §8.2 at 6×10⁴ the margin is only 5 %, so the cap value is set after that measurement.
 
 ### 2.3 What `rgba16float` does with it [M]
 
@@ -206,7 +211,7 @@ may be fixed. The Sun's direction replaces `daylight.sun` when the look has `sky
 
 | Model | What it is | Limits (paper's own words or my reading) | Cost | Validation in the paper |
 |---|---|---|---|---|
-| **Preetham 1999** (turbidity T = 2 to 6) | Perez formula, linear fits to Nishita 1993 | sunsets at high T "a uniform orange-yellow", negative values (Zotti 2007) [via Hosek 2012] | O(1) | against its source model |
+| **Preetham 1999** (turbidity T = 2 to 6) | Perez formula, linear fits to Nishita 1993 | sunsets at high T "a uniform orange-yellow", negative values (Zotti 2007) [as reported by Hosek 2012, which I read; Zotti not opened] | O(1) | against its source model |
 | **Hosek–Wilkie 2012** | Preetham's idea refitted to a spectral path tracer: 11 bands, T = 1 to 10, albedo 0 to 1 (two end tables, linear in between), Bézier in `x = (η/(π/2))^(1/3)`, circumsolar term χ, a `cos^½θ` zenith term | **sun elevation ≥ 0 only; ground observer; no aerial perspective; no sun disc in the sky model**; worst fit SNR 12.2 dB at T = 10, α = 0, η = 5°45′ | O(1) per pixel per band; tables of 10×2×9×6 per band | SNR 15 to 26 dB average against its own path tracer |
 | **Bruneton & Neyret 2008** | 4D table of single-scattering radiance and an iterated 4D table for multiple scattering (5 orders in 5 s on an 8800 GTS); aerial perspective by `S(x) − T(x,xs) S(xs)`; ground shadows and light shafts by shadow volumes | aerosols constant "depending only on altitude"; no clouds; (no ozone in its model) | 32×128×32×8 table = 8 MB at fp16; 125 fps at 1024×768 in 2008 | the **CIE clear sky** (Fig. 6, 7) |
 | **Hillaire 2020** | the same medium (Rayleigh, Mie, **ozone**) but with four small 2D/3D LUTs and a **multiple-scattering LUT** (`Ψ_ms = L_2nd/(1 − f_ms)`, isotropic phase after order 2, one 2D table 32×32) instead of iterated 4D tables | the multiple-scattering factor loses hue in very dense atmospheres and with strong forward Mie (g = 0.8 RMSE 0.039 against 0.0058 at g = 0); no precomputed shadow from terrain | PC (1080): 0.01 + 0.05 + 0.04 + 0.07 ms for the four LUTs, 0.14 ms to apply, **0.31 ms** total at 720p; iPhone 6s with smaller LUTs; **1 ms** for Fortnite there | RMSE against a path tracer (day 0.94, 1.74, 5.07 ×10⁻³; space views 0.6 to 2 ×10⁻³), CPU twin = open source (MIT) |
@@ -324,7 +329,7 @@ Position and phase: §3.4. Disc and light:
 ### 5.3 Stars
 
 - **Catalogue**: Jensen used the Yale Bright Star Catalog (about 9 000 stars, about 6 000 to the naked eye, J2000 with proper motion; negligible
-  within five centuries) [R]. Hipparcos or the HYG compilation are alternatives **(licences to check)**.
+  within five centuries) [R]. Hipparcos or the HYG compilation are alternatives **(licences to check; HYG is CC BY-SA, a share-alike licence, so it needs the owner's call)**.
 - **Brightness**: `E = 10^(0.4(−m_v − 19)) W/m²` (Jensen Eq. 6; the Sun −26.7, the full Moon −12.2, Sirius −1.6); because we simulate the
   atmosphere, discount its 0.4 mag: `E′ = 10^(0.4(−m_v − 19 + 0.4))` [R]. Naked-eye limit about m = 6 [R]. **Colour**: from B − V to an effective
   temperature to a normalised Planck spectrum, scaled to the irradiance [R].
@@ -547,7 +552,7 @@ look. Numbers in the tasks are the ones measured above; tolerances for new GPU w
 | **S21-40** | **The day against the tone curve, bloom and lamps**: a 24-hour sweep, night exposure, banding, the white balance, the scotopic option | S21-31, S21-27, S21-24 |
 | **S21-41** | **The sky panel and the record**: `SkySpec` schema and panel, presets, screenshots at six times and four weathers, the validation cases, `ARCHITECTURE.md`, the extending recipe | all |
 
-(S21-04 stays as written, the *analytic gradient* half; its atmosphere half is carried by S21-28 to -31 because the ladder is useful on a
+**Plan change.** S21-04's title pairs the analytic gradient with a Hillaire atmosphere "with the planet world" (S24). The gradient half stays with S21-04; the atmosphere for a ground observer moves to S21-28 to -31, and the planet and space view stay with S24. S21-04 has no seam test of its own: the seam test is new in S21-29. (The atmosphere half is carried by S21-28 to -31 because the ladder is useful on a
 flat patch too; the planet and the space view stay with S24.)
 
 ---
@@ -591,7 +596,7 @@ enough); Hillaire's 2015 Frostbite volumetric course (404 at the address I tried
 11. J. Kider, D. Knowlton, J. Newlin, Y. Li, D. Greenberg, "A Framework for the Experimental Comparison of Solar and Skydome Illumination", ACM TOG 33(6), 180, 2014 (the measured sky).
 12. CIE S 011/E:2003 / ISO 15469:2004, *Spatial distribution of daylight — CIE standard general sky* (the clear and overcast formulas).
 13. R. Reda, A. Andreas, "Solar position algorithm for solar radiation applications", Solar Energy 76(5), 577–589, 2004 (NREL/TP-560-34302), and J. Meeus, *Astronomical Algorithms*, 2nd ed., Willmann-Bell, 1998 (if an arcsecond ephemeris is ever wanted for rendering).
-14. A. Sadeghi, B. Ng, M. Pelechano, … "Physically-based simulation of rainbows", ACM TOG 31(1), 3, 2012; J. S. Marshall, W. M. K. Palmer, "The distribution of raindrops with size", J. Meteorology 5, 165–166, 1948; K. Garg, S. Nayar, "Photorealistic rendering of rain streaks", ACM TOG 25(3), 996–1002, 2006. (rain)
+14. A. Sadeghi, A. Muñoz, P. Laven, W. Jarosz, F. Seron, D. Gutierrez, H. W. Jensen, "Physically-based simulation of rainbows", ACM TOG 31(1), 3, 2012; J. S. Marshall, W. M. K. Palmer, "The distribution of raindrops with size", J. Meteorology 5, 165–166, 1948; K. Garg, S. Nayar, "Photorealistic rendering of rain streaks", ACM TOG 25(3), 996–1002, 2006. (rain)
 15. A. Mellinger, "A color all-sky panorama image of the Milky Way", PASP 121, 1180–1187, 2009 (the data's licence, not the paper).
 16. J. Haber, M. Magnor, H.-P. Seidel, "Physically-based simulation of twilight phenomena", ACM TOG 24(4), 1353–1373, 2005; O. Elek, P. Kmoch, "Real-time spectral scattering in large-scale natural participating media", SCCG 2010. (twilight alternatives, optional)
 
