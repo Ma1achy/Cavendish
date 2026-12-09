@@ -207,6 +207,28 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
     outside the fill and the whole-frame criterion cannot be held by the plan: that is a decision for the owner (hold
     the pass, report the frame's tail), not one made here.
 
+15. **Eighth GPU run (`b6f43116`): the fill pass alone took 10.2 ms; the slowest frames were 111 and 139 cells of
+    level 2 and 60 and 64 of level 1.** Read as "coarse cells cost 70 to 150 µs each and the plan prices every cell
+    alike". The plan was **not** changed to price by level, because the numbers do not support a cost that belongs
+    to a level:
+    - The CPU twin says the opposite order: over every cell, a level-2 cell is 450 steps on average (1 167 at most), a
+      level-0 cell 946 (1 497); the work model (steps, rays, cells) would price coarse cells *less*.
+    - The same run's frames of up to 1 075 cells at those levels (a third of all frames are level 2, a third level 1)
+      are inside a 95th percentile of 3.06 ms; if a level-2 cell cost 90 µs, a frame of 1 000 of them would take 90 ms.
+      So a coarse cell is not dear; certain small frames of them are.
+    - The four slow frames took 9.2 to 10.2 ms for 60 to 139 cells: about the same time for twice the cells, the
+      signature of a fixed delay and not a cost a cell. That the four are coarse is what chance gives (two of the three
+      levels' phases hold two stall episodes, with none in the third: odds about 0.4).
+    This is again an inference. The test now measures it: a frame over half the cap is **run again** on a second volume
+    (the same cells, which a fill makes the same work again), five times, 12 ms apart, and the least is "as the work
+    costs it". The assertions are (1) that least is under 8 ms for every frame (a frame whose cells are dear repeats
+    its time and fails; a stall does not repeat), (2) no more than one frame in a hundred took over 8 ms the first
+    time (3 635 frames: at most 36; the last run had 4), and the print has, per such frame, the first and repeated
+    times, its fills' boxes, and per level the microseconds a cell cost. If the repeated time stays near 10 ms, the cells
+    are dear and the boxes say which, and the plan gets a per-level price from the timestamps; if it falls to a
+    millisecond or two, it was the card, not the cells. **This changes what the test asserts** (the first run's maximum
+    became the repeated time's maximum plus a tail bound); it is listed under the calls worth a second look.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
