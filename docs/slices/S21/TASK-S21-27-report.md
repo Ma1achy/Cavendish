@@ -48,7 +48,7 @@ behaviour was not changed to meet them.
   is 2.9e4, so at +1 stop it is 5.8e4 (under 65 520) and the overflow starts at +2. Checked: overflow from +2; at +1 the
   splat is within 4 % of the largest finite value (and the capped sun itself overflows from +1, as C1 says).
 
-GPU tier (written here, not run in the cloud; the coordinator runs them): the three tests of §4, each with a control
+GPU tier (written here, not run in the cloud; the coordinator runs them): the tests of §4, each with a control
 arm that fails on a conforming GPU whatever it does with subnormals (the arms assert a property of the readback
 that the broken variant cannot have, not an exact subnormal value).
 
@@ -100,7 +100,7 @@ a shader written without a GPU shows before the owner's PC). All pass. The figur
 | # | Result |
 |---|---|
 | U1 | unit 1e5 lx, sun 1.0 exactly; a unit of 2e5 halves every ratio exactly; lux read as cd/m² is out by pi (control fails as it must) |
-| U2 | sun disc at 0.536 deg 4.59e4; 4.73e4 at 0.527 and 4.42e4 at 0.545 (the note's solid angles to 0.1 %); the control, a diameter 10 % larger, moves it over 5 % as written (the note: 14.5 %); moonlit white 2.60e-6, moonless 1.00e-8, the span 18.55 stops |
+| U2 | sun disc at 0.536 deg 4.57e4; 4.73e4 at 0.527 and 4.42e4 at 0.545 (the note's solid angles to 0.1 %); the control, a diameter 10 % larger, moves it 17.4 % (the note's 14.5 % was at its own diameter; the bound is 5 %); moonlit white 2.60e-6, moonless 1.00e-8, the span 18.55 stops |
 | F1 | all 65 536 patterns survive; every midpoint of 31 743 adjacent pairs goes to even, one ulp above to the upper and below to the lower; the truncating control fails about half of them |
 | F2 | the moonlit white's step is 2.29 %; the moonless sky stores 0; 5.4e4 stores within 0.05 %; 1.08e5 stores as infinity |
 | E1 | the same bits twice and from a clock split differently; a metered exposure moves the sky by more than 8 codes when a lamp enters the frame (control), the sky-state exposure by 0 |
@@ -120,7 +120,7 @@ a shader written without a GPU shows before the owner's PC). All pass. The figur
 
 ## 4. GPU tests and pictures for the coordinator (the owner's PC; not run here)
 
-No picture. Run `cargo xtask gpu`, which runs these three (`crates/cav-render/tests/gpu_exposure.rs`, criteria in its header,
+No picture. Run `cargo xtask gpu`, which runs these four (`crates/cav-render/tests/gpu_exposure.rs`, criteria in its header,
 written before any run, tolerances unchanged by any run):
 
 1. `gpu_the_half_float_store_keeps_a_night_when_the_light_carries_the_exposure`: a 1 024 pixel ramp in `rgba16float`; the
