@@ -15,6 +15,19 @@ fn cam(t: &ViewSpec, radius: f64, pitch: f64, distance: f64, along: f64) -> View
 
 #[test]
 #[ignore]
+/// Peak and current resident set of this process, MB (`/proc/self/status`).
+fn rss() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok())
+            .map_or(0.0, |kb| kb / 1024.0)
+    };
+    format!("peak {:.0} MB, now {:.0} MB", field("VmHWM:"), field("VmRSS:"))
+}
+
 fn cost() {
     let scene = std::env::var("SCENE").unwrap_or("town".into());
     let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
@@ -36,6 +49,8 @@ fn cost() {
         }
     }
     println!("load {:.2}s, cut {} nodes", t.elapsed().as_secs_f64(), s.cut_list(0).map_or(0, <[_]>::len));
+    println!("after load: {}", rss());
+    println!("key bytes {}", format!("{:?}{:?}", spec.world, first).len());
     let (mut tr, mut ts, mut td) = (0.0, 0.0, 0.0);
     let mut prev = first.clone();
     for f in 1..=frames {
@@ -63,5 +78,6 @@ fn cost() {
             );
         }
     }
+    println!("after flight: {}", rss());
     println!("total refresh {tr:.2}s step {ts:.2}s re-ask {td:.2}s");
 }
