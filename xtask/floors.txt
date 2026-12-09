@@ -271,7 +271,9 @@
 # TASK-S7-09 (contact, dynamics, the stage): 16 new quick tests on main's 1429: quick 1445.
 # TASK-S7-01 (the soft step on the analytic colliders): 14 new quick tests (cav-sim tests/rigid_dynamics.rs: 8 first, 6 from the review;
 # the pile's frame-to-frame gate is ignored as a known miss) on main's 1549: quick 1563.
-quick 1852
+# TASK-S21-27 (photometric unit and pre-exposure; T-ATM5): 20 new quick tests (cav-core: 11 in
+# photometry::tests; cav-render: 8 in exposure::tests, 1 in gpu_exposure) on main's 1880: quick 1900.
+quick 1900
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -284,7 +286,8 @@ quick 1852
 # gpu_pr_m2a_eight_cycle_render_holds_gpu_ledger_exact in cav-render): gpu 88 + 2 = 90.
 # PR #373 re-review M1: gpu_ui_textures_are_gpu_bytes_not_cpu_owners in cav-plot: gpu 90 + 1 = 91.
 # TASK-S25-38, measured on the build PC (verifier A) with main at a62819fc: gpu 106.
-gpu 106
+# TASK-S21-27 (4 GPU tests in cav-render/tests/gpu_exposure.rs): gpu 106 + 4 = 110.
+gpu 110
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
