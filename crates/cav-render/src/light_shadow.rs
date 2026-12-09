@@ -22,6 +22,15 @@
 //! is filled, never what it holds, and the badge says "still filling" while cells wait. Before
 //! the first count arrives the estimate is the prior [`PRIOR_RAYS_PER_CELL`], which is high.
 //!
+//! **The time cap** ([`RayCap::set_time_cap`]). Rays are not time: on the build PC a frame of
+//! 3 000 cells under a cap of 29 000 rays took from 5 to 15 ms (long rays, cache, other work on the
+//! card). The fill's pass is timed with timestamps; the time of a frame is modelled as a floor (the
+//! least time any frame took) plus the cells times the largest time-above-the-floor a cell of the
+//! last [`TIME_HISTORY`] frames, and a frame is planned to [`TIME_MARGIN`] of the cap on that. The
+//! times come back with the counts, a few frames late, so the margin is also the room for a cost
+//! that grew in between (held in a model to 3 times; a cost 3.3 times dearer at once is not held).
+//! A device without timestamp queries gives no time and the cap does nothing.
+//!
 //! **The ceiling** ([`MAX_SUBMISSION_WORK`]). Whatever the cap, no submission is planned to do
 //! more work than the ceiling, counted in *work units* ([`Measured::work`]: a march step is one, a
 //! ray [`WORK_PER_RAY`] for its set-up and its light, a cell [`WORK_PER_CELL`] for walking the tree),
@@ -79,6 +88,14 @@ pub const GROWTH: u64 = 2;
 /// The ceiling plans against this many times the estimated work a cell costs, so that a frame of
 /// cells dearer than any lately counted (a penumbra costs four times a lit or dark cell) still fits.
 pub const CEILING_MARGIN: f64 = 3.0;
+
+/// A frame is planned to take this fraction of the time cap on the cost lately measured: the rest
+/// is the room for a cost that grew since (a dearer region, a burst of other work on the GPU: the
+/// build PC's frames of equal cells varied 3 times in time).
+pub const TIME_MARGIN: f64 = 0.3;
+
+/// How many recent frames' times the time cap's estimate is the largest of.
+pub const TIME_HISTORY: usize = 8;
 
 /// How many recent frames' counts the cap's estimate is the largest of.
 pub const HISTORY: usize = 4;
@@ -211,7 +228,7 @@ impl ShadowWindows {
 }
 
 /// What a frame's fill cost, as the shader counted it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Measured {
     /// Rays cast.
     pub rays: u64,
@@ -221,6 +238,9 @@ pub struct Measured {
     pub clipped: u64,
     /// Cells filled.
     pub cells: u64,
+    /// Milliseconds the fill's compute pass took on the GPU's clock (timestamps around the pass),
+    /// or 0 where the device has no timestamp queries.
+    pub ms: f64,
 }
 
 impl Measured {
@@ -249,6 +269,12 @@ pub struct RayCap {
     ceiling: u64,
     /// Whether frames start as a probe and grow by [`GROWTH`] (off only in a control).
     ramp: bool,
+    /// The time a frame may take on the GPU, milliseconds (`None`: no time cap).
+    time_cap: Option<f64>,
+    /// The time and the cells of the last frames timed, most recent last.
+    times: Vec<(f64, u64)>,
+    /// The least time any frame timed took (a frame's own fixed cost: one thread's longest cell).
+    floor_ms: f64,
     /// Whether the last plan was cut short by the cap or the ceiling.
     limited: bool,
 }
@@ -265,8 +291,46 @@ impl RayCap {
             clipped_recent: Vec::new(),
             ceiling: MAX_SUBMISSION_WORK,
             ramp: true,
+            time_cap: None,
+            times: Vec::new(),
+            floor_ms: f64::MAX,
             limited: false,
         }
+    }
+
+    /// The time cap, milliseconds a frame on the GPU.
+    #[must_use]
+    pub fn time_cap(&self) -> Option<f64> {
+        self.time_cap
+    }
+
+    /// Sets the time cap. The plan then keeps a frame to [`TIME_MARGIN`] of it on the cost the
+    /// GPU's timestamps lately showed: the time of a frame is `floor + cells × k`, the floor the
+    /// least time a frame took and `k` the largest of the last [`TIME_HISTORY`] frames' time above
+    /// the floor, a cell. No time is known before the first count: the probe and the growth limit
+    /// bound those frames.
+    pub fn set_time_cap(&mut self, ms: Option<f64>) {
+        self.time_cap = ms;
+    }
+
+    /// The milliseconds a frame of `cells` is expected to take, if any frame has been timed.
+    #[must_use]
+    pub fn expected_ms(&self, cells: u64) -> Option<f64> {
+        self.slope().map(|k| self.floor_ms + cells as f64 * k)
+    }
+
+    /// Milliseconds a cell adds to a frame: the largest, over the last frames timed, of the time
+    /// above the floor a cell (`None` before any frame is timed).
+    fn slope(&self) -> Option<f64> {
+        if self.times.is_empty() {
+            return None;
+        }
+        Some(
+            self.times
+                .iter()
+                .map(|&(ms, n)| (ms - self.floor_ms).max(0.0) / n.max(1) as f64)
+                .fold(0.0, f64::max),
+        )
     }
 
     /// The cap, rays a frame.
@@ -337,7 +401,13 @@ impl RayCap {
         } else {
             PROBE_CELLS
         };
-        let allowed = requested.min(by_cap).min(by_ceiling).min(by_ramp);
+        let by_time = match (self.time_cap, self.slope()) {
+            (Some(cap), Some(k)) if k > 0.0 => {
+                ((cap * TIME_MARGIN - self.floor_ms) / k).floor().max(1.0) as u64
+            }
+            _ => u64::MAX,
+        };
+        let allowed = requested.min(by_cap).min(by_ceiling).min(by_ramp).min(by_time);
         self.limited = allowed < requested;
         allowed
     }
@@ -351,6 +421,13 @@ impl RayCap {
         self.work_history.push(m.work() as f64 / m.cells as f64);
         self.cells_history.push(m.cells);
         self.clipped_recent.push(m.clipped > 0);
+        if m.ms > 0.0 {
+            self.times.push((m.ms, m.cells));
+            self.floor_ms = self.floor_ms.min(m.ms);
+            if self.times.len() > TIME_HISTORY {
+                self.times.remove(0);
+            }
+        }
         if self.history.len() > HISTORY {
             self.history.remove(0);
             self.work_history.remove(0);
@@ -382,7 +459,10 @@ pub fn notes(cap: &RayCap, pending: u64) -> Vec<String> {
     let mut out = Vec::new();
     if cap.limited() && pending > 0 {
         let rays = cap.limit();
-        out.push(format!("emitter light filling: {pending} cells to go, at most {rays} shadow rays a frame"));
+        let time = cap.time_cap().map_or(String::new(), |ms| format!(" and about {ms} ms"));
+        out.push(format!(
+            "emitter light filling: {pending} cells to go, at most {rays} shadow rays{time} a frame"
+        ));
     }
     if cap.clipped() {
         out.push(format!(
@@ -402,6 +482,16 @@ pub struct StatsReadback {
     /// The slot this frame's copy went to, if any.
     current: Option<usize>,
     next: usize,
+    /// The timestamps around the fill's pass, where the device has them.
+    clock: Option<PassClock>,
+}
+
+/// Two timestamps around the fill's compute pass and where they are resolved to.
+struct PassClock {
+    set: wgpu::QuerySet,
+    resolve: TrackedBuffer,
+    /// Milliseconds a tick of the queue's clock is.
+    ms_per_tick: f64,
 }
 
 impl StatsReadback {
@@ -417,18 +507,51 @@ impl StatsReadback {
                     gpu,
                     K::Readback,
                     &format!("light ray read-back {i}"),
-                    16,
+                    32,
                     U::COPY_DST | U::MAP_READ,
                 )
             })
             .collect();
+        let clock = gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| PassClock {
+            set: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("light fill clock"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve: tracked::buffer(
+                gpu,
+                K::Other,
+                "light fill clock resolve",
+                16,
+                U::QUERY_RESOLVE | U::COPY_SRC,
+            ),
+            ms_per_tick: gpu.timestamp_quantum_ms(),
+        });
         Self {
             counters,
             staging,
             signals: (0..SLOTS).map(|_| Arc::new(AtomicU8::new(0))).collect(),
             current: None,
             next: 0,
+            clock,
         }
+    }
+
+    /// Whether the fill's pass is timed (the device has timestamp queries): the time cap has a
+    /// clock to follow.
+    #[must_use]
+    pub fn timed(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// The timestamps for the fill's compute pass, if the device has them.
+    #[must_use]
+    pub fn pass_writes(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.clock.as_ref().map(|c| wgpu::ComputePassTimestampWrites {
+            query_set: &c.set,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        })
     }
 
     /// Before the fill's pass: zeroes the counters. Picks a free slot for this frame's copy (none
@@ -442,8 +565,14 @@ impl StatsReadback {
 
     /// After the fill's pass: copies the counters to this frame's slot.
     pub fn end(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(c) = &self.clock {
+            encoder.resolve_query_set(&c.set, 0..2, &c.resolve, 0);
+        }
         if let Some(i) = self.current {
             encoder.copy_buffer_to_buffer(&self.counters, 0, &self.staging[i], 0, 16);
+            if let Some(c) = &self.clock {
+                encoder.copy_buffer_to_buffer(&c.resolve, 0, &self.staging[i], 16, 16);
+            }
         }
     }
 
@@ -469,11 +598,16 @@ impl StatsReadback {
                     if let Ok(data) = self.staging[i].slice(..).get_mapped_range() {
                         let w: Vec<u32> =
                             data.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+                        let ticks = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+                        let ms = self.clock.as_ref().map_or(0.0, |c| {
+                            ticks(w[6], w[7]).saturating_sub(ticks(w[4], w[5])) as f64 * c.ms_per_tick
+                        });
                         out.push(Measured {
                             rays: u64::from(w[0]),
                             steps: u64::from(w[1]),
                             clipped: u64::from(w[2]),
                             cells: u64::from(w[3]),
+                            ms,
                         });
                     }
                     self.staging[i].unmap();

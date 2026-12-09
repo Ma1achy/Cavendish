@@ -28,7 +28,9 @@
 //!    counts coming back late), have **identical bytes**; a fixed eye that scrolls 70 cells and
 //!    back gives identical bytes too. *Control:* a per-frame dither (fault 2) gives two fills of one
 //!    eye different bytes.
-//! 6. **The time cap (T11).** Held on the GPU's own clock (timestamps around the frame's encoder;
+//! 6. **The time cap (T11).** The plan follows the fill pass's own timestamps
+//!    (`LightVolume::set_time_cap(8 ms)`, on top of a ray cap that gives the fill frames to hold),
+//!    and the frames are held to it on the GPU's own clock (timestamps around the frame's encoder;
 //!    the wall clock is printed beside it and used only where the device has no timestamps). A
 //!    scene of one lamp and a wall, whose four-cell frame (after the card is warmed) (the floor: one thread's longest cell)
 //!    must itself be under half the time cap: a calibration fill measures the
@@ -897,19 +899,35 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         seen.len()
     );
     assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
-    // The capped fill, to the end.
-    let mut volume = scene_volume();
-    volume.set_ray_cap(Some(cap));
-    let mut samples: Vec<Sample> = Vec::new();
-    let mut badge = false;
-    loop {
-        samples.push(timed_frame(&gpu, clock.as_ref(), &mut volume, eye, 1 << 22));
-        badge |= volume.notes().iter().any(|n| n.contains("filling"));
-        if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
-            break;
+    // The capped fill, to the end: the ray cap (so that there are frames to hold) and the time
+    // cap of 8 ms itself, which the plan follows on the pass's own timestamps, and the first
+    // frames are the probe and the growth limit's. Run first without the time cap (what the ray
+    // cap alone does: measured, not asserted), then with it.
+    let fill_to_the_end = |time_cap: Option<f64>| -> (Vec<Sample>, bool, LightVolume) {
+        let mut volume = scene_volume();
+        volume.set_ray_cap(Some(cap));
+        volume.set_time_cap(time_cap);
+        let mut samples: Vec<Sample> = Vec::new();
+        let mut badge = false;
+        loop {
+            samples.push(timed_frame(&gpu, clock.as_ref(), &mut volume, eye, 1 << 22));
+            badge |= volume.notes().iter().any(|n| n.contains("filling"));
+            if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
+                break;
+            }
+            assert!(samples.len() < MAX_FRAMES, "the capped fill never finishes");
         }
-        assert!(samples.len() < MAX_FRAMES, "the capped fill never finishes");
-    }
+        (samples, badge, volume)
+    };
+    let (ray_only, _, _) = fill_to_the_end(None);
+    let ray_only_worst = ray_only.iter().skip(5).map(Sample::ms).fold(0.0, f64::max);
+    eprintln!(
+        "the ray cap alone: {} frames, worst after the fifth {ray_only_worst:.3} ms, median {:.3}",
+        ray_only.len(),
+        percentile(&ray_only[5.min(ray_only.len())..], 0.5)
+    );
+    let (samples, badge, volume) = fill_to_the_end(Some(TIME_CAP_MS));
+    assert!(volume.timed(), "the device cannot time the fill's pass: the time cap has no clock to follow");
     let held = &samples[5.min(samples.len())..];
     let worst = held.iter().map(Sample::ms).fold(0.0, f64::max);
     let worst_wall = held.iter().map(|s| s.wall_ms).fold(0.0, f64::max);

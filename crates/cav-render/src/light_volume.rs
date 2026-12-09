@@ -952,6 +952,20 @@ impl LightVolume {
         self.cap.set_guards(on);
     }
 
+    /// Sets the time cap: the most milliseconds the fill's pass of a frame may take on the GPU
+    /// (`None`: none). The plan follows the pass's own timestamps, which come back with the ray
+    /// counts, a few frames late ([`crate::light_shadow::RayCap::set_time_cap`]); a device
+    /// without timestamp queries ([`Self::timed`]) gives the plan no time, so the cap does nothing.
+    pub fn set_time_cap(&mut self, ms: Option<f64>) {
+        self.cap.set_time_cap(ms);
+    }
+
+    /// Whether the fill's pass is timed on the GPU, so that a time cap has a clock.
+    #[must_use]
+    pub fn timed(&self) -> bool {
+        self.stats.timed()
+    }
+
     /// The learned cost of a cell, rays (the prior before any count).
     #[must_use]
     pub fn rays_per_cell(&self) -> f64 {
@@ -987,6 +1001,7 @@ impl LightVolume {
             self.totals.steps += m.steps;
             self.totals.clipped += m.clipped;
             self.totals.cells += m.cells;
+            self.totals.ms += m.ms;
             cav_prof::count!(work, "light.gpu_rays", m.rays);
             cav_prof::count!(work, "light.gpu_rays_clipped", m.clipped);
         }
@@ -1009,6 +1024,7 @@ impl LightVolume {
             self.totals.steps += m.steps;
             self.totals.clipped += m.clipped;
             self.totals.cells += m.cells;
+            self.totals.ms += m.ms;
         }
         Ok(())
     }
@@ -1118,7 +1134,7 @@ impl LightVolume {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("light volume"),
-                timestamp_writes: None,
+                timestamp_writes: if shadows { self.stats.pass_writes() } else { None },
             });
             pass.set_pipeline(&self.pipeline);
             for (slot, fill) in fills.iter().enumerate() {

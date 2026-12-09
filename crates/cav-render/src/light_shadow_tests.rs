@@ -86,13 +86,13 @@ fn the_window_follows_the_world_and_asks_only_for_what_entered() {
 fn the_range_badge_follows_the_counts() {
     let mut cap = RayCap::new(Some(1000));
     assert!(notes(&cap, 5).is_empty());
-    cap.observe(&Measured { rays: 100, steps: 900, clipped: 0, cells: 10 });
+    cap.observe(&Measured { rays: 100, steps: 900, clipped: 0, cells: 10, ms: 0.0 });
     assert!(notes(&cap, 0).is_empty());
-    cap.observe(&Measured { rays: 100, steps: 900, clipped: 3, cells: 10 });
+    cap.observe(&Measured { rays: 100, steps: 900, clipped: 3, cells: 10, ms: 0.0 });
     assert!(notes(&cap, 0).iter().any(|n| n.contains("clipped at the range")));
     // It lapses after HISTORY clear frames.
     for _ in 0..HISTORY {
-        cap.observe(&Measured { rays: 100, steps: 900, clipped: 0, cells: 10 });
+        cap.observe(&Measured { rays: 100, steps: 900, clipped: 0, cells: 10, ms: 0.0 });
     }
     assert!(notes(&cap, 0).is_empty());
 }
@@ -299,9 +299,9 @@ fn no_submission_exceeds_the_ceiling_whatever_the_cap() {
 fn a_frame_after_the_probe_grows_by_at_most_the_growth_factor() {
     let mut cap = RayCap::new(None);
     assert_eq!(cap.cells_allowed(1 << 40), PROBE_CELLS);
-    cap.observe(&Measured { rays: 40, steps: 400, clipped: 0, cells: 4 });
+    cap.observe(&Measured { rays: 40, steps: 400, clipped: 0, cells: 4, ms: 0.0 });
     assert_eq!(cap.cells_allowed(1 << 40), GROWTH * 4);
-    cap.observe(&Measured { rays: 80, steps: 800, clipped: 0, cells: 8 });
+    cap.observe(&Measured { rays: 80, steps: 800, clipped: 0, cells: 8, ms: 0.0 });
     assert_eq!(cap.cells_allowed(1 << 40), GROWTH * 8);
     // Control: with the guards off the plan is the requested cells.
     cap.set_guards(false);
@@ -384,5 +384,56 @@ fn a_plan_of_any_budget_covers_each_cell_exactly_once() {
         assert_eq!(seen.len(), 3 * 16 * 16 * 16, "budgets {budgets:?}: cells planned");
         let twice = seen.iter().find(|(_, n)| **n != 1);
         assert!(twice.is_none(), "budgets {budgets:?}: a cell planned {twice:?} times");
+    }
+}
+
+/// A frame's milliseconds in a model of the card: a floor, and a time a cell, which is 3 times
+/// dearer from frame 40 (a dearer region) and 2.8 times for two frames from frame 15 (a burst of
+/// other work on the GPU: the build PC's equal frames varied by that).
+fn model_ms(frame: usize, cells: u64) -> f64 {
+    let region = if frame >= 40 { 3.0 } else { 1.0 };
+    let burst = if (15..17).contains(&frame) { 2.8 } else { 1.0 };
+    0.8 + cells as f64 * 0.002 * region * burst
+}
+
+/// Runs the plan's `cells_allowed` for 120 frames against the model, the times coming back
+/// `late` frames late, and returns each frame's modelled milliseconds.
+fn run_model(time_cap: Option<f64>, late: usize) -> Vec<f64> {
+    let mut cap = RayCap::new(None);
+    cap.set_time_cap(time_cap);
+    let mut in_flight: Vec<(usize, Measured)> = Vec::new();
+    let mut out = Vec::new();
+    for frame in 0..120 {
+        for (_, m) in in_flight.iter().filter(|(due, _)| *due == frame) {
+            cap.observe(m);
+        }
+        in_flight.retain(|(due, _)| *due > frame);
+        let cells = cap.cells_allowed(1 << 40);
+        let ms = model_ms(frame, cells);
+        // Rays and steps scale with the cells and are far under the other limits here.
+        in_flight
+            .push((frame + late, Measured { rays: cells * 10, steps: cells * 1000, clipped: 0, cells, ms }));
+        out.push(ms);
+    }
+    out
+}
+
+#[test]
+fn the_time_cap_holds_when_the_cost_of_a_cell_changes_and_does_not_without_it() {
+    for late in [1usize, 3] {
+        let held = run_model(Some(8.0), late);
+        let worst = held.iter().skip(5).copied().fold(0.0, f64::max);
+        let cells_late = held.last().copied().unwrap_or(0.0);
+        eprintln!("late {late}: worst {worst:.2} ms after the fifth frame, the last {cells_late:.2} ms");
+        assert!(worst <= 8.0, "late {late}: a frame took {worst} ms under a time cap of 8: {held:?}");
+        // Not a hollow pass: the frames use a good part of the cap once the cost is known.
+        assert!(held.iter().skip(5).copied().fold(0.0, f64::max) > 1.5, "the frames never grew: {held:?}");
+        // Control: with no time cap the growth limit alone lets a frame run far over.
+        let free = run_model(None, late);
+        let worst_free = free.iter().skip(5).copied().fold(0.0, f64::max);
+        assert!(
+            worst_free > 8.0,
+            "late {late}: control: no time cap, yet the worst frame is {worst_free} ms"
+        );
     }
 }

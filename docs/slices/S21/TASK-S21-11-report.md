@@ -172,6 +172,21 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
     - If the floor still fails, the message carries its rays and steps: ns a step above about 600 means the card is
       still at a low clock or the read is slower than assumed.
 
+13. **Sixth GPU run (`982ead07`): 10 of 11; a capped frame took 14.7 ms against 8.** The ray cap was held (3 288 cells
+    a frame at 29 184 rays) and the time was not: equal frames took 5.2 ms at the median and 14.7 at the worst. Rays are
+    not time (long rays through empty space, cache behaviour by region, the display's work on the same card), so
+    **the plan now follows time**. The fill's compute pass is timed with timestamps (`timestamp_writes`, read back in
+    the ring with the counts, `Measured::ms`); `RayCap::set_time_cap` plans a frame to 0.3 of the cap on a model
+    `floor + cells × k` (floor: the least frame time seen; `k`: the largest, over the last 8 frames, of the time above
+    the floor a cell). The margin is the room for a cost that grew while the times were in flight; CPU test
+    `the_time_cap_holds_when_the_cost_of_a_cell_changes_and_does_not_without_it` holds frames under 8 ms in a model
+    with a floor, a region 3 times dearer and a 2.8-fold burst, the times 1 and 3 frames late, with the growth limit
+    alone as its control (it runs far over). A cost more than 3.3 times dearer at once is not held; a device without
+    timestamp queries gives no time (`LightVolume::timed`) and the cap does nothing. The app's device asks for
+    timestamps only with `CAV_GPU_TIMING`, so the application wiring (S21-14) must ask for them to use the time cap.
+    The GPU test now runs the fill with the ray cap alone (printed, not asserted) and then with the time cap at 8 ms
+    itself (asserted); the aim of 4 ms for the ray cap stays as the scene's frame-count guard.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
