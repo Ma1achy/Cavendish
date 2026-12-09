@@ -54,22 +54,7 @@ impl Drop for TempDir {
 }
 
 fn mat(label: &str, density: f64, colour: &str) -> MaterialSpec {
-    MaterialSpec {
-        friction: None,
-        restitution: None,
-        label: label.into(),
-        density,
-        colour: colour.into(),
-        young: None,
-        poisson: None,
-        conductivity: None,
-        heat_capacity: None,
-        expansion: None,
-        source: None,
-        field: None,
-        glow: None,
-        colour_rule: None,
-    }
+    MaterialSpec::plain(label, density, colour)
 }
 
 /// A compact world centred on `[0, 0, 0]` whose chunks straddle four 8³-chunk regions:

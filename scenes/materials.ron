@@ -1,59 +1,101 @@
-// The material library: what a voxel body can be made of (docs/slices/S19.md). A body names a
+// The material library: what a voxel body can be made of (docs/slices/S19.md, S31). A body names a
 // material by its label (`shape.material: Some("lead")`); a scene's own `materials` list is looked
 // in first, so a scene can add a material or change one of these for itself.
 //
 // Units: density kg/m³; Young's modulus Pa; Poisson's ratio 1; thermal conductivity W/(m K);
-// specific heat J/(kg K); linear thermal expansion 1/K. Colours sRGB `#rrggbb`, chosen to tell
-// the materials apart in the view (every two at least 15 apart in CIE L*a*b*, held by the test
+// specific heat J/(kg K); linear thermal expansion 1/K; random-incidence acoustic `absorption`
+// across the 8 audible octave bands (63, 125, 250, 500, 1 000, 2 000, 4 000, 8 000 Hz) 1;
+// diffuse `scattering` 1; internal structural damping `loss_factor` η 1; optional flanking cap
+// `max_tl` dB (default 60 dB when omitted). Colours sRGB `#rrggbb`, chosen to tell the materials
+// apart in the view (every two at least 15 apart in CIE L*a*b*, held by the test
 // `every_two_materials_look_apart`), not measured.
 //
 // The numbers are typical values near 20 °C and 1 atm, to three figures, from the sources named.
-// Real samples differ: a rock or a concrete by ±10 % in density and much more in its elastic and
-// thermal properties; a wood by its species, moisture and grain (its modulus is along the grain).
-// A property that has no single value for the material (a fluid's shear modulus, wood's Poisson's
-// ratio across its grain) is left out. Density is the one the forward model uses today; the
-// elastic properties are for rigid dynamics (S7) and the thermal ones for heat (S13).
+// Real samples differ: a rock or a concrete by ±10 % in density and much more in its elastic,
+// thermal and acoustic properties; a wood by its species, moisture and grain (its modulus is along
+// the grain). A property that has no single value for the material (a fluid's shear modulus,
+// wood's Poisson's ratio across its grain) is left out. Where standard room-acoustics tables cover
+// 125 Hz to 4 kHz, the 63 Hz and 8 kHz bands repeat or smoothly continue the nearest measured band.
+// Density is the one the forward model uses today; the elastic properties are for rigid dynamics
+// (S7) and acoustic slab transmission/coincidence (S31), and the thermal ones for heat (S13).
 //
-//   CRC:  W. M. Haynes (ed.), CRC Handbook of Chemistry and Physics, 97th ed. (CRC Press, 2016)
-//   ASM:  ASM Handbook, vol. 2 (non-ferrous) and vol. 1 (steels), ASM International
-//   Typ.: typical engineering values, as tabulated in many textbooks (e.g. Callister,
-//         Materials Science and Engineering, 10th ed., appendix B); a range in nature
+//   CRC:       W. M. Haynes (ed.), CRC Handbook of Chemistry and Physics, 97th ed. (CRC Press, 2016)
+//   ASM:       ASM Handbook, vol. 2 (non-ferrous) and vol. 1 (steels), ASM International
+//   Typ.:      typical engineering values, as tabulated in many textbooks (e.g. Callister,
+//              Materials Science and Engineering, 10th ed., appendix B); a range in nature
+//   CH:        L. Cremer, M. Heckl & B. A. T. Petersson, Structure-Borne Sound, 3rd ed.
+//              (Springer, 2005), ch. 3 & table 5.1 (elastic moduli and internal loss factors η)
+//   Kuttruff:  H. Kuttruff, Room Acoustics, 6th ed. (CRC Press, 2017) (random-incidence absorption)
+//   Cox:       T. J. Cox & P. D'Antonio, Acoustic Absorbers and Diffusers, 3rd ed.
+//              (CRC Press, 2017), appendix A (octave-band absorption and surface scattering)
+//   Vorländer: M. Vorländer, Auralization, 2nd ed. (Springer, 2020) (random-incidence scattering)
 [
     (label: "tungsten", density: 19300.0, colour: "#3f4a5c", young: Some(411.0e9), poisson: Some(0.28),
-     conductivity: Some(173.0), heat_capacity: Some(132.0), expansion: Some(4.5e-6), source: Some("CRC")),
+     conductivity: Some(173.0), heat_capacity: Some(132.0), expansion: Some(4.5e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(3.0e-4),
+     source: Some("CRC; CH / Vorländer (smooth metal surface and intrinsic damping)")),
     (label: "lead", density: 11340.0, colour: "#6e6a8e", young: Some(16.0e9), poisson: Some(0.44),
-     conductivity: Some(35.3), heat_capacity: Some(129.0), expansion: Some(28.9e-6), source: Some("CRC")),
+     conductivity: Some(35.3), heat_capacity: Some(129.0), expansion: Some(28.9e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02, 0.03)), scattering: Some(0.05), loss_factor: Some(0.015),
+     source: Some("CRC; CH table 5.1 (lead high internal damping η ≈ 0.015)")),
     (label: "copper", density: 8960.0, colour: "#b87333", young: Some(120.0e9), poisson: Some(0.34),
-     conductivity: Some(401.0), heat_capacity: Some(385.0), expansion: Some(16.5e-6), source: Some("CRC")),
+     conductivity: Some(401.0), heat_capacity: Some(385.0), expansion: Some(16.5e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(2.0e-3),
+     source: Some("CRC; CH table 5.1 / Vorländer (smooth rolled metal)")),
     (label: "steel", density: 7850.0, colour: "#7b93ab", young: Some(200.0e9), poisson: Some(0.29),
-     conductivity: Some(50.0), heat_capacity: Some(490.0), expansion: Some(12.0e-6), source: Some("ASM; plain carbon steel")),
+     conductivity: Some(50.0), heat_capacity: Some(490.0), expansion: Some(12.0e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(2.0e-4),
+     source: Some("ASM plain carbon steel; CH table 5.1 / Cox (bare steel plate)")),
     (label: "stainless steel", density: 8000.0, colour: "#b9c0c8", young: Some(193.0e9), poisson: Some(0.29),
-     conductivity: Some(16.2), heat_capacity: Some(500.0), expansion: Some(17.3e-6), source: Some("ASM; type 304")),
+     conductivity: Some(16.2), heat_capacity: Some(500.0), expansion: Some(17.3e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(3.0e-4),
+     source: Some("ASM type 304; CH / Vorländer (smooth stainless sheet)")),
     (label: "titanium", density: 4506.0, colour: "#8d8a6b", young: Some(116.0e9), poisson: Some(0.32),
-     conductivity: Some(21.9), heat_capacity: Some(523.0), expansion: Some(8.6e-6), source: Some("CRC")),
+     conductivity: Some(21.9), heat_capacity: Some(523.0), expansion: Some(8.6e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(2.0e-4),
+     source: Some("CRC; CH / Vorländer (smooth structural alloy)")),
     (label: "aluminium", density: 2700.0, colour: "#eceae4", young: Some(69.0e9), poisson: Some(0.33),
-     conductivity: Some(237.0), heat_capacity: Some(897.0), expansion: Some(23.1e-6), source: Some("CRC")),
+     conductivity: Some(237.0), heat_capacity: Some(897.0), expansion: Some(23.1e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(1.0e-4),
+     source: Some("CRC; CH table 5.1 / Vorländer (bare aluminium sheet)")),
     (label: "granite", density: 2700.0, colour: "#9b7f7a", young: Some(50.0e9), poisson: Some(0.25),
-     conductivity: Some(2.9), heat_capacity: Some(790.0), expansion: Some(8.0e-6), source: Some("Typ.; a range in nature")),
+     conductivity: Some(2.9), heat_capacity: Some(790.0), expansion: Some(8.0e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03)), scattering: Some(0.10), loss_factor: Some(0.005),
+     source: Some("Typ.; a range in nature; Cox / Vorländer (dressed stone) & CH")),
     (label: "concrete", density: 2400.0, colour: "#b5ae9e", young: Some(30.0e9), poisson: Some(0.2),
-     conductivity: Some(1.7), heat_capacity: Some(880.0), expansion: Some(12.0e-6), source: Some("Typ.; normal-weight concrete")),
-    (label: "brick", density: 1920.0, colour: "#a5533c", young: None, poisson: None,
-     conductivity: Some(0.72), heat_capacity: Some(840.0), expansion: Some(6.0e-6), source: Some("Typ.; common clay brick")),
+     conductivity: Some(1.7), heat_capacity: Some(880.0), expansion: Some(12.0e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03)), scattering: Some(0.05), loss_factor: Some(0.015),
+     source: Some("Typ. normal-weight concrete; Kuttruff / Cox (smooth poured concrete) & CH")),
+    (label: "brick", density: 1920.0, colour: "#a5533c", young: Some(15.0e9), poisson: Some(0.15),
+     conductivity: Some(0.72), heat_capacity: Some(840.0), expansion: Some(6.0e-6),
+     absorption: Some((0.03, 0.03, 0.03, 0.03, 0.04, 0.05, 0.06, 0.07)), scattering: Some(0.15), loss_factor: Some(0.01),
+     source: Some("Typ. common clay brick; CH table 5.1 (E, ν, η) & Kuttruff / Vorländer (unpainted brickwork)")),
     (label: "glass", density: 2500.0, colour: "#8fd6c6", young: Some(70.0e9), poisson: Some(0.22),
-     conductivity: Some(1.0), heat_capacity: Some(840.0), expansion: Some(9.0e-6), source: Some("Typ.; soda-lime glass")),
+     conductivity: Some(1.0), heat_capacity: Some(840.0), expansion: Some(9.0e-6),
+     absorption: Some((0.10, 0.08, 0.04, 0.03, 0.02, 0.02, 0.02, 0.02)), scattering: Some(0.05), loss_factor: Some(0.002),
+     source: Some("Typ. soda-lime glass; Kuttruff / Cox (heavy plate glazing) & CH table 5.1")),
     (label: "oak", density: 750.0, colour: "#a07a4a", young: Some(11.0e9), poisson: None,
-     conductivity: Some(0.17), heat_capacity: Some(2380.0), expansion: None, source: Some("Typ.; dry, modulus along the grain")),
+     conductivity: Some(0.17), heat_capacity: Some(2380.0), expansion: None,
+     absorption: Some((0.15, 0.15, 0.11, 0.10, 0.07, 0.06, 0.07, 0.07)), scattering: Some(0.10), loss_factor: Some(0.01),
+     source: Some("Typ. dry oak, modulus along grain; Kuttruff / Cox (solid wood panelling) & CH")),
     (label: "water", density: 998.0, colour: "#2f6fa8", young: None, poisson: None,
-     conductivity: Some(0.598), heat_capacity: Some(4182.0), expansion: None, source: Some("CRC; held still, as a solid body")),
+     conductivity: Some(0.598), heat_capacity: Some(4182.0), expansion: None,
+     absorption: Some((0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.03, 0.03)), scattering: Some(0.05), loss_factor: Some(0.001),
+     source: Some("CRC held still; Kuttruff / Cox (calm water surface)")),
     (label: "ice", density: 917.0, colour: "#bfe3ff", young: Some(9.0e9), poisson: Some(0.33),
-     conductivity: Some(2.2), heat_capacity: Some(2050.0), expansion: Some(51.0e-6), source: Some("CRC; near 0 °C")),
+     conductivity: Some(2.2), heat_capacity: Some(2050.0), expansion: Some(51.0e-6),
+     absorption: Some((0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03)), scattering: Some(0.05), loss_factor: Some(0.005),
+     source: Some("CRC near 0 °C; Cox / polycrystalline ice internal damping")),
     (label: "dry soil", density: 1600.0, colour: "#5e4a32", young: None, poisson: None,
-     conductivity: Some(0.3), heat_capacity: Some(800.0), expansion: None, source: Some("Typ.; dry sandy soil, a range in nature")),
+     conductivity: Some(0.3), heat_capacity: Some(800.0), expansion: None,
+     absorption: Some((0.10, 0.15, 0.25, 0.40, 0.55, 0.60, 0.60, 0.65)), scattering: Some(0.25), loss_factor: Some(0.05),
+     source: Some("Typ. dry sandy soil; Cox / Vorländer (porous dry earth) & granular skeletal damping")),
     // The one that shines: `glow` is the light it emits (docs/research/emissive-light.md §2.1): a hue (sRGB;
     // only its chromaticity is used) and a radiance along a face's normal, linear, relative to the look's
     // reference white (1 = a white diffuse surface in full sun). Read by the beauty look only. A starting
     // value to tune by eye: lava 20 to 60.
     (label: "lava", density: 2700.0, colour: "#e8461c", conductivity: Some(1.5), heat_capacity: Some(1200.0),
-     source: Some("Typ.; basalt melt near 1200 °C; the glow is a look value to tune by eye"),
+     absorption: Some((0.03, 0.04, 0.05, 0.06, 0.08, 0.10, 0.10, 0.12)), scattering: Some(0.20), loss_factor: Some(0.10),
+     source: Some("Typ. basalt melt near 1200 °C (glow tuned by eye; crusted vesicular surface acoustics)"),
      glow: Some((colour: "#ff6a20", radiance: 40.0, mode: Surface))),
 ]

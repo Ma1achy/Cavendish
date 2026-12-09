@@ -17,6 +17,8 @@
 //! Turning plain per-tick world snapshots (`TickSnapshot`: listener pose, per-source parameters,
 //! sample-stamped events and interpolated motion poses) and physical [`SoundSource`] definitions
 //! into a deterministic stereo audio stream:
+//! - [`material`]: validated [`AcousticMaterial`] descriptors, single-leaf mass-law and Sharp
+//!   coincidence-damped transmission loss, critical frequency and flanking caps (`SA-3`);
 //! - [`clock`]: the `1 024`-sample [`ControlTick`] (`21.333 ms` at `48 kHz`) on its own sample
 //!   clock, decoupled from the engine's `Time` and `0.05 s` solver step, with keyframe [`PoseTrack`]
 //!   interpolation between engine steps;
@@ -46,6 +48,7 @@
 pub mod bands;
 pub mod clock;
 pub mod delay;
+pub mod material;
 pub mod ramp;
 pub mod render;
 pub mod ring;
@@ -56,6 +59,11 @@ use std::fmt;
 pub use bands::{EarBands, FourBands, OnePole, OnePoleBands};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};
+pub use material::{
+    AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
+    DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING, ElasticSlab, MAX_TL_LIMIT_DB, db_to_amplitude_gain,
+    db_to_power_gain, limp_mass_law_tl_db,
+};
 pub use ramp::Ramp;
 pub use render::{
     AudioEvent, AudioRenderer, ByteIdentityReport, LateTickEvent, RenderConfig, RenderedAudio, SourceParams,
