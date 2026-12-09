@@ -699,7 +699,7 @@ fn is_cut_down(spec: &SceneSpec) -> bool {
 /// from every chunk under it, so what a flight costs before its first frame is the area: measured in
 /// the dev profile here, `town` whole 61 s (83 s on the build PC), cut to 50 m 11 s; `stress-1e10`
 /// cut to 50 m 67 s, to 100 m 229 s and whole more than 11 minutes, which is why its flights timed
-/// out at 300 s (TASK-S25-63). The pitch, the materials and the hills are the scene's own; the hole
+/// out at 300 s (TASK-S25-63). The pitch, the materials and the hills are the scene's own; the
 /// hole rule judges only background over the world (`common`), so a smaller world's open edge counts for
 /// nothing. The clipmap's flights keep the whole scenes.
 fn cut_scene(name: &str) -> SceneSpec {
