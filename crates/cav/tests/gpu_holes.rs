@@ -20,6 +20,26 @@ use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec
 /// The hole pixels of `rgba` (`size` pixels, rows top to bottom) against the background colour
 /// `sky`: background pixels with a non-background pixel on their row on both sides and on their
 /// column above and below. Returns a mask, one entry a pixel.
+/// For each hole pixel, the bricks and chunks of a frame's draw lists whose boxes the pixel's ray
+/// crosses, nearest first (`FrameDump::covering`): kind (`C` drawn chunk, `B` brick the GPU holds,
+/// `U` wanted and not ready), level and key, its box, whether it was selected, a stand-in, in the
+/// draw order, drawn whole, its band mode and mesh size. `margin` grows each box (metres).
+fn cover_report(dump: &cav_render::world::FrameDump, size: [u32; 2], holes: &[(u32, u32)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &(x, y) in holes {
+        let hits = dump.covering(size, x, y, 0.0);
+        lines.push(format!("COVER ({x},{y}): {} boxes on the ray", hits.len()));
+        for (t, i) in hits {
+            lines.push(format!(
+                "COVER   t {t:.5} {} L{} {:?} lo {:?} side {} selected {} stand_in {} in_order {} whole {} mode {} quads {:?} octants {:08b}",
+                i.kind, i.level, i.key, i.lo, i.side, u8::from(i.selected), u8::from(i.stand_in),
+                u8::from(i.in_order), u8::from(i.whole), i.mode, i.quads, i.octants
+            ));
+        }
+    }
+    lines
+}
+
 fn holes(rgba: &[u8], size: [u32; 2], sky: [u8; 3]) -> Vec<bool> {
     let [w, h] = size.map(|v| v as usize);
     let world = |x: usize, y: usize| {
@@ -245,6 +265,9 @@ enum Fixes {
     /// A brick in the seams' band dithered even where nothing finer is drawn under it
     /// (`WorldGpu::band_dithered_without_finer`, TASK-S25-19).
     BandDitheredWithoutFiner,
+    /// A coarse brick's band dithered over every octant, also those with nothing finer drawn
+    /// (`WorldGpu::dither_without_finer_octant`, the dive's frame 151).
+    DitherWithoutFinerOctant,
     /// The camera's pane draws and the streaming wants the cut (`cav_sim::world::cut`,
     /// TASK-S25-63), not the clipmap: what the application draws now, every fix on.
     Cut,
@@ -371,6 +394,13 @@ fn fly_unbounded(
         world.without_stand_ins = fixes == Fixes::CutWithoutStandIns;
         world.stand_ins_dithered = fixes == Fixes::StandInsDithered;
         world.band_dithered_without_finer = fixes == Fixes::BandDitheredWithoutFiner;
+        world.dither_without_finer_octant = fixes == Fixes::DitherWithoutFinerOctant;
+        // `CAV_BAND_OVER_SKY=1`: every flight with the band's pass over the sky mask, to see which
+        // tests of this file the mask is what holds (a measurement; not set in a normal run).
+        world.band_pass_over_the_sky = std::env::var("CAV_BAND_OVER_SKY").is_ok();
+        // The control arm also brings back the old culling against a dithered neighbour, whose cracks
+        // this arm used to find (the faces are kept now, so dithering alone leaves no hole).
+        world.cull_against_dithered = fixes == Fixes::BandDitheredWithoutFiner;
         world.meshes_a_frame =
             (!off_frame).then_some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES });
     }
@@ -513,6 +543,278 @@ fn fly_unbounded(
             }
             let shot = format!("{prefix}-f{f:03}-{n}holes.png");
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
+        }
+        let asked = {
+            std::env::var("CAV_HOLES_AT").ok().and_then(|v| {
+                // `CAV_HOLES_AT=151:385,26;469,82`: a frame and pixels to report on whether or
+                // not they are holes in this run (the threads' timing differs from run to run).
+                let (frame, pixels) = v.split_once(':')?;
+                let pixels: Vec<(u32, u32)> = pixels
+                    .split(';')
+                    .filter_map(|p| {
+                        let (x, y) = p.split_once(',')?;
+                        Some((x.parse().ok()?, y.parse().ok()?))
+                    })
+                    .collect();
+                (frame.parse::<usize>().ok()? == f).then_some(pixels)
+            })
+        };
+        if n > 0 || asked.is_some() {
+            // Where the hole pixels sit, for a rerun on another GPU: the frame drawn again with the
+            // level overlay, and for each of the first few hole pixels the level colours of itself
+            // and its four neighbours (two levels alternating means the seams' band; one level, a
+            // crack in a brick's own mesh).
+            let mut tinted = view.clone();
+            tinted.overlay.bands = true;
+            let levels = draw(&tinted, streaming.frame(), streaming.cut_list(0), false);
+            let colour = |x: usize, y: usize| {
+                let i = (y * size[0] as usize + x) * 4;
+                [levels[i], levels[i + 1], levels[i + 2]]
+            };
+            for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                let (x, y) = (i % size[0] as usize, i / size[0] as usize);
+                let around = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                let around: Vec<[u8; 3]> = around
+                    .iter()
+                    .filter(|(a, b)| *a < size[0] as usize && *b < size[1] as usize)
+                    .map(|&(a, b)| colour(a, b))
+                    .collect();
+                println!(
+                    "HOLE frame {f} ({x},{y}) level colours: itself {:?}, left/right/up/down {around:?}",
+                    colour(x, y)
+                );
+            }
+            // A map of the first hole's surroundings (`.` background, `X` a hole, a letter for each
+            // distinct level colour in order of first sight), up to 31 across and 15 down.
+            if let Some(first) = mask.iter().position(|h| *h) {
+                let (cx, cy) = (first % size[0] as usize, first / size[0] as usize);
+                let mut letters: Vec<[u8; 3]> = Vec::new();
+                println!("HOLE frame {f} map around ({cx},{cy}), columns from {}:", cx.saturating_sub(15));
+                for y in cy.saturating_sub(7)..(cy + 8).min(size[1] as usize) {
+                    let mut row = String::new();
+                    for x in cx.saturating_sub(15)..(cx + 16).min(size[0] as usize) {
+                        let c = colour(x, y);
+                        row.push(if mask[y * size[0] as usize + x] {
+                            'X'
+                        } else if c == sky {
+                            '.'
+                        } else {
+                            let at = letters.iter().position(|l| *l == c).unwrap_or_else(|| {
+                                letters.push(c);
+                                letters.len() - 1
+                            });
+                            char::from(b'a' + at.min(25) as u8)
+                        });
+                    }
+                    println!("HOLE   {row}");
+                }
+                println!("HOLE   letters {letters:?}");
+            }
+            // Which pass wrote each pixel around the first hole, for a rerun on another GPU: the
+            // frame drawn again with `tint_by_region = 5`, each pixel's red, green and blue then
+            // the digits (pass, level, whole) of the fragment that wrote it. Pass 0 is the opaque
+            // and stand-in pipelines, 1 the band's ready pass, 2 the band's own pass.
+            if let Some(first) = mask.iter().position(|h| *h) {
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 5;
+                let passes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 0;
+                let digits = |x: usize, y: usize| {
+                    let i = (y * size[0] as usize + x) * 4;
+                    [0, 1, 2].map(|k| (f32::from(passes[i + k]) * 7.0 / 255.0).round() as u8)
+                };
+                let (cx, cy) = (first % size[0] as usize, first / size[0] as usize);
+                let mut codes: Vec<[u8; 3]> = Vec::new();
+                println!("HOLE frame {f} pass map around ({cx},{cy}) (a letter per (pass, level, whole)):");
+                for y in cy.saturating_sub(7)..(cy + 8).min(size[1] as usize) {
+                    let mut row = String::new();
+                    for x in cx.saturating_sub(15)..(cx + 16).min(size[0] as usize) {
+                        let i = (y * size[0] as usize + x) * 4;
+                        row.push(if mask[y * size[0] as usize + x] {
+                            'X'
+                        } else if passes[i..i + 3] == sky {
+                            '.'
+                        } else {
+                            let d = digits(x, y);
+                            let at = codes.iter().position(|l| *l == d).unwrap_or_else(|| {
+                                codes.push(d);
+                                codes.len() - 1
+                            });
+                            char::from(b'a' + at.min(25) as u8)
+                        });
+                    }
+                    println!("HOLE   {row}");
+                }
+                println!("HOLE   letters (pass, level, whole): {codes:?}");
+                for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                    let (x, y) = (i % size[0] as usize, i / size[0] as usize);
+                    let near: Vec<[u8; 3]> =
+                        [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]
+                            .iter()
+                            .filter(|(a, b)| *a < size[0] as usize && *b < size[1] as usize)
+                            .map(|&(a, b)| digits(a, b))
+                            .collect();
+                    println!(
+                        "HOLE frame {f} ({x},{y}) written by (pass, level, whole), left/right/up/down: {near:?}"
+                    );
+                }
+            }
+            // Which brick (and octant) draws the pixels around each hole, for a rerun on another
+            // GPU: the frame drawn once more with `tint_by_region = 6` (a fragment as its slot index
+            // and octant, `slot_notes` naming the slots), and for each brick its mask and the drawn
+            // coarse items beneath it. A hole pixel written by no brick shows as the sky colour.
+            if flight.frames_with == 0 && mask.iter().any(|h| *h) {
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 6;
+                let bytes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+                let (notes, drawn) = {
+                    let mut w = renderer.world_parts().1.lock().unwrap();
+                    w.tint_by_region = 0;
+                    (w.slot_notes.clone(), w.drawn.clone())
+                };
+                let width = size[0] as usize;
+                let mut named: Vec<u32> = Vec::new();
+                for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                    let (x, y) = (i % width, i / width);
+                    for (label, (a, b)) in [
+                        ("left", (x.wrapping_sub(1), y)),
+                        ("right", (x + 1, y)),
+                        ("up", (x, y.wrapping_sub(1))),
+                        ("down", (x, y + 1)),
+                    ] {
+                        if a >= width || b >= size[1] as usize || mask[b * width + a] {
+                            continue;
+                        }
+                        let at = (b * width + a) * 4;
+                        let slot = u32::from(bytes[at]) | (u32::from(bytes[at + 1]) << 8);
+                        let octant = bytes[at + 2] & 7;
+                        let held = bytes[at + 2] >> 3 & 1;
+                        let what = notes.iter().find(|n| n.0 == slot);
+                        println!(
+                            "HOLE frame {f} ({x},{y}) {label} ({a},{b}): slot {slot} octant {octant} (mask has it: {held}) brick {what:?}"
+                        );
+                        if what.is_some() && !named.contains(&slot) {
+                            named.push(slot);
+                        }
+                    }
+                }
+                for slot in named {
+                    let Some(&(_, level, key, octants, whole)) = notes.iter().find(|n| n.0 == slot) else {
+                        continue;
+                    };
+                    let beneath: Vec<_> = drawn
+                        .iter()
+                        .filter(|(l, k)| {
+                            *l < level && cav_sim::world::clipmap::ancestor(*l, *k, level) == key
+                        })
+                        .collect();
+                    println!(
+                        "HOLE frame {f} slot {slot}: level {level} key {key:?} whole {whole} octant mask {octants:08b}; drawn coarse items beneath it: {beneath:?}"
+                    );
+                }
+            }
+            // Which fragment fills each hole pixel when the band is drawn in one pass, and when
+            // its own pass is let over the sky mask: the pass map (`tint_by_region = 5`) at the
+            // hole pixels of the first draw. That fragment is what the split pass loses.
+            if flight.frames_with == 0 && mask.iter().any(|h| *h) {
+                for (label, set) in [
+                    (
+                        "in one pass",
+                        &(|w: &mut cav_render::world::WorldGpu, on: bool| w.band_in_one_pass = on)
+                            as &dyn Fn(&mut cav_render::world::WorldGpu, bool),
+                    ),
+                    ("over the sky mask", &|w, on| w.band_pass_over_the_sky = on),
+                ] {
+                    {
+                        let mut w = renderer.world_parts().1.lock().unwrap();
+                        set(&mut w, true);
+                        w.tint_by_region = 5;
+                    }
+                    let passes = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+                    {
+                        let mut w = renderer.world_parts().1.lock().unwrap();
+                        set(&mut w, false);
+                        w.tint_by_region = 0;
+                    }
+                    for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                        let at = i * 4;
+                        let d = [0, 1, 2].map(|k| (f32::from(passes[at + k]) * 7.0 / 255.0).round() as u8);
+                        let sky_here = passes[at..at + 3] == sky;
+                        println!(
+                            "HOLE frame {f} ({},{}) with the band {label}: (pass, level, whole) {d:?}{}",
+                            i % size[0] as usize,
+                            i / size[0] as usize,
+                            if sky_here { " (still background)" } else { "" }
+                        );
+                    }
+                }
+            }
+            // Which bricks cover each hole pixel in world space, and which are in the draw lists:
+            // the frame's draw lists dumped (`WorldGpu::dump_frame`), each hole pixel's ray tested
+            // against every box. With `CAV_HOLES_DUMP=<path>` the dump goes to a file too (the hole
+            // pixels, the picture's size, the matrix and the items), for `analyse_a_frame_dump`.
+            if (flight.frames_with == 0 && mask.iter().any(|h| *h)) || asked.is_some() {
+                renderer.world_parts().1.lock().unwrap().dump_frame = true;
+                draw(&view, streaming.frame(), streaming.cut_list(0), false);
+                let dump = {
+                    let mut w = renderer.world_parts().1.lock().unwrap();
+                    w.dump_frame = false;
+                    w.frame_dump.take()
+                };
+                if let Some(dump) = dump {
+                    let width = size[0] as usize;
+                    let pixels: Vec<(u32, u32)> = asked.clone().unwrap_or_else(|| {
+                        (0..mask.len())
+                            .filter(|i| mask[*i])
+                            .take(8)
+                            .map(|i| ((i % width) as u32, (i / width) as u32))
+                            .collect()
+                    });
+                    for line in cover_report(&dump, size, &pixels) {
+                        println!("HOLE frame {f} {line}");
+                    }
+                    if let Ok(path) = std::env::var("CAV_HOLES_DUMP") {
+                        let mut text = format!("S {} {}\n", size[0], size[1]);
+                        for (x, y) in &pixels {
+                            text += &format!("H {x} {y}\n");
+                        }
+                        text += &dump.to_text();
+                        std::fs::write(&path, text).unwrap();
+                        println!("HOLE frame {f} draw lists written to {path}");
+                    }
+                }
+            }
+            // Which draw-time knob closes the first frame's holes, for a rerun on another GPU: the
+            // same view drawn again with one knob flipped at a time (a knob that empties the
+            // frame's holes names the pass at fault; none does means a crack in the quads' own
+            // coverage). The drawn levels are listed too.
+            if flight.frames_with == 0 {
+                let mut levels_drawn = [0usize; 16];
+                for (level, _) in &renderer.world_parts().1.lock().unwrap().drawn {
+                    levels_drawn[usize::from(*level).min(15)] += 1;
+                }
+                println!("HOLE frame {f} chunks drawn by level: {levels_drawn:?}");
+                let count = |label: &str, set: &dyn Fn(&mut cav_render::world::WorldGpu, bool)| {
+                    set(&mut renderer.world_parts().1.lock().unwrap(), true);
+                    let again = draw(&view, streaming.frame(), streaming.cut_list(0), false);
+                    set(&mut renderer.world_parts().1.lock().unwrap(), false);
+                    let holes = holes(&again, size, sky).iter().filter(|h| **h).count();
+                    println!("HOLE frame {f} redrawn with {label}: {holes} hole pixels (first draw {n})");
+                };
+                count("nothing changed", &|_, _| {});
+                count("the band's second pass skipped", &|w, on| w.band_pass_skipped = on);
+                count("the band in one pass", &|w, on| w.band_in_one_pass = on);
+                count("the band's pass over the sky mask", &|w, on| w.band_pass_over_the_sky = on);
+                count("stand-ins hidden", &|w, on| w.stand_ins_hidden = on);
+                count("buried faces drawn", &|w, on| w.buried_faces_drawn = on);
+                count("the octant gate off", &|w, on| w.dither_without_finer_octant = on);
+                count("the thin faces unwidened", &|w, on| w.thin_faces_unwidened = on);
+                count("no band skip", &|w, on| {
+                    w.band_skip = if on {
+                        cav_render::world::BandSkip::Never
+                    } else {
+                        cav_render::world::BandSkip::AsBuilt
+                    };
+                });
+            }
         }
         flight.frames += 1;
         if f % 30 == 0 {
@@ -720,6 +1022,7 @@ fn no_holes_with(scene: &str, builds: usize, paths: &[(&str, Path)], fixes: Fixe
             let flight = fly(&spec, path, speed, builds, fixes, picture(&label).as_deref());
             println!("G1 {label}: {flight:?} in {:.1} s", started.elapsed().as_secs_f64());
             assert_eq!(flight.frames, 240);
+            assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
             if flight.holes > 0 {
                 found.push((label, flight));
             }
@@ -872,10 +1175,8 @@ fn no_holes_off_the_frame(scene: &str) {
             let label = format!("{scene}-{name}-{speed}-off-frame");
             let flight = fly(&spec, path, speed, OFF_FRAME, Fixes::All, picture(&label).as_deref());
             println!("G1 {label}: {flight:?}");
-            // Off the frame the threads' timing can make the far field meet its budget at speed
-            // (its farthest bricks left out, said in the renderer's notes): a stated bound,
-            // counted apart and recorded (`docs/slices/S25.md` §7.9).
-            if flight.holes > flight.cut_holes {
+            assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
+            if flight.holes > 0 {
                 found.push((label, flight));
             }
         }
@@ -975,7 +1276,8 @@ fn no_holes_fast(scene: &str, builds: usize, flights: &[(&str, Path, f64)]) {
         let label = format!("{scene}-{name}-{speed}-{rate}");
         let flight = fly(&spec, path, speed, builds, Fixes::All, picture(&label).as_deref());
         println!("G1 {label}: {flight:?}");
-        if flight.holes > flight.cut_holes {
+        assert_eq!(flight.cut_holes, 0, "WL-M2 retired MAX_BRICK_OVERDRAW: {label} had cut_holes");
+        if flight.holes > 0 {
             found.push((label, flight));
         }
     }
@@ -1149,6 +1451,18 @@ fn fly_drawing_twice(
 /// and the world with it: the band drawn over nothing, a coarse silhouette's surplus dithered
 /// against the sky (TASK-S25-27; what left G1's one hole pixel at the world's far edge).
 fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> BandFlight {
+    band_over_nothing_with(scene, path, speed, one_pass, false)
+}
+
+/// [`band_over_nothing`], with the band's pass let over the sky mask when `over_the_sky`
+/// (`WorldGpu::band_pass_over_the_sky`).
+fn band_over_nothing_with(
+    scene: &str,
+    path: Path,
+    speed: f64,
+    one_pass: bool,
+    over_the_sky: bool,
+) -> BandFlight {
     let mut found = BandFlight::default();
     fly_drawing_twice(
         scene,
@@ -1157,10 +1471,12 @@ fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> Ban
         |world| {
             world.band_in_one_pass = one_pass;
             world.band_pass_skipped = false;
+            world.band_pass_over_the_sky = over_the_sky;
         },
         |world| {
             world.band_in_one_pass = false;
             world.band_pass_skipped = true;
+            world.band_pass_over_the_sky = false;
         },
         |with, without, f, sky| {
             let mut over = 0;
@@ -1259,7 +1575,11 @@ fn pictures_of_the_fast_flights() {
     // The dives before (TASK-S25-19's fix taken out) and after, the same frames.
     for scene in ["town", "stress-1e10"] {
         let spec = cav_sim::load(scene).expect("a dev scene");
-        for (fixes, when) in [(Fixes::BandDitheredWithoutFiner, "before"), (Fixes::All, "after")] {
+        for (fixes, when) in [
+            (Fixes::BandDitheredWithoutFiner, "before"),
+            (Fixes::DitherWithoutFinerOctant, "octant gate off"),
+            (Fixes::All, "after"),
+        ] {
             let label = format!("{when}-{scene}-dive-160-page");
             let flight = fly(&spec, DIVE, 160.0, PAGE, fixes, picture(&label).as_deref());
             println!("pictures {label}: {flight:?}");
@@ -1621,4 +1941,283 @@ fn gpu_a_stand_in_in_front_of_the_ready_is_drawn_control() {
         found.iter().all(|c| c.over == 0),
         "the control draws no stand-in over its own region: {found:?}"
     );
+}
+
+/// Reads the file `CAV_HOLES_DUMP` made (`CAV_HOLES_DUMP=<path>` on a run that found holes) and
+/// prints for each hole pixel the boxes of the draw lists its ray crosses, with no GPU. The
+/// picture and the hole pixels come from the file's `S` and `H` lines.
+#[test]
+#[ignore = "reads CAV_HOLES_DUMP_FILE, a file a run with CAV_HOLES_DUMP made"]
+fn analyse_a_frame_dump() {
+    let path = std::env::var("CAV_HOLES_DUMP_FILE").expect("CAV_HOLES_DUMP_FILE");
+    let text = std::fs::read_to_string(path).expect("the dump file");
+    let mut size = [0u32; 2];
+    let mut pixels = Vec::new();
+    let mut rest = String::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        match f[0] {
+            "S" => size = [f[1].parse().unwrap(), f[2].parse().unwrap()],
+            "H" => pixels.push((f[1].parse().unwrap(), f[2].parse().unwrap())),
+            _ => {
+                rest += line;
+                rest.push('\n');
+            }
+        }
+    }
+    let dump = cav_render::world::FrameDump::from_text(&rest).expect("the dump's lines");
+    for line in cover_report(&dump, size, &pixels) {
+        println!("{line}");
+    }
+}
+
+/// A measurement for the record (not a gate): the pixels the band's pass draws over nothing when
+/// it is let over the sky mask (`WorldGpu::band_pass_over_the_sky`), over the flights of
+/// [`gpu_the_band_is_drawn_only_over_what_is_drawn`]. What the dive's hole costs to close by
+/// leaving the mask out: the sky fringe the mask exists to keep clean.
+#[test]
+#[ignore = "a measurement for the record: the band over the sky mask, over the band's flights"]
+fn the_band_over_the_sky_mask_costs() {
+    for (name, path, speed) in
+        [("dive-turn", DIVE_TURN, 160.0), ("dive-turn", DIVE_TURN, 1000.0), ("dive", DIVE, 160.0)]
+    {
+        let masked = band_over_nothing_with("town", path, speed, false, false);
+        let open = band_over_nothing_with("town", path, speed, false, true);
+        println!("band {name} {speed}: masked {masked:?}; over the sky mask {open:?}");
+    }
+}
+
+/// A measurement of the owner's look report (the town at 400 m, `cav render town --exec "zoom 400"`):
+/// which level and band state the bricks behind the ragged edges of the back buildings are in.
+/// Prints the draw list's bricks on the rays of a block of pixels; `CAV_LOOK_BOX=x0,y0,x1,y1`.
+#[test]
+#[ignore = "a measurement of the town at 400 m, by hand"]
+fn the_town_at_400_m_which_bricks_the_ragged_edges_are() {
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [960u32, 540];
+    let target = PaneTarget::new(gpu, size);
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = 400.0;
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    renderer.world_parts().1.lock().unwrap().dump_frame = true;
+    let mut dump = None;
+    for _ in 0..4 {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw_complete(gpu, &target, frame).unwrap();
+        {
+            let mut w = renderer.world_parts().1.lock().unwrap();
+            dump = w.frame_dump.take().or(dump);
+            w.dump_frame = true;
+        }
+    }
+    let dump = dump.expect("a dump");
+    let mut by_level = std::collections::BTreeMap::<(u8, String, bool), usize>::new();
+    for i in dump.items.iter().filter(|i| i.kind == 'B' && i.in_order) {
+        *by_level.entry((i.level, i.mode.clone(), i.whole)).or_default() += 1;
+    }
+    for ((level, mode, whole), n) in &by_level {
+        println!("LOOK bricks level {level} mode {mode} whole {whole}: {n}");
+    }
+    let (x0, y0, x1, y1) = std::env::var("CAV_LOOK_BOX")
+        .ok()
+        .map(|v| {
+            let n: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+            (n[0], n[1], n[2], n[3])
+        })
+        .unwrap_or((600, 195, 668, 255));
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (_, i) in dump.covering(size, x, y, 0.0) {
+                if i.kind == 'B' && i.in_order && i.quads.unwrap_or(0) > 0 {
+                    let k = format!(
+                        "L{} {:?} side {} mode {} whole {} quads {:?} octants {:08b}",
+                        i.level,
+                        i.key,
+                        i.side,
+                        i.mode,
+                        u8::from(i.whole),
+                        i.quads,
+                        i.octants
+                    );
+                    *seen.entry(k).or_default() += 1;
+                }
+            }
+        }
+    }
+    for (k, n) in &seen {
+        println!("LOOK box ({x0},{y0})-({x1},{y1}) rays {n}: {k}");
+    }
+}
+
+/// A still camera over `town` at `distance` metres for 120 frames (the world made, a frame drawn
+/// each time): the pictures of the frame `early` and of the last, with the seams as `seams` and the
+/// rest rule left out when `never_at_rest`.
+fn still_town(
+    distance: f64,
+    seams: cav_sim::world::clipmap::Seams,
+    never_at_rest: bool,
+    early: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [960u32, 540];
+    let target = PaneTarget::new(gpu, size);
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = distance;
+    view.seams = seams;
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        world.never_at_rest = never_at_rest;
+        world.meshes_a_frame = Some(PAGE_MESHES);
+    }
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    for f in 1..=120 {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw(gpu, &target, frame).unwrap();
+        if f == early || f == 120 {
+            let rgba = gpu.read_rgba8(target.texture()).unwrap();
+            if f == early {
+                first = rgba;
+            } else {
+                last = rgba;
+            }
+        }
+    }
+    (first, last)
+}
+
+/// The owner's look report (the town at 400 m, the back buildings' ragged edges): a camera that has
+/// not moved for 120 frames shows no dithered fringe. Its last frame is the frame with every brick
+/// whole (the seams off) byte for byte, so no pixel of a silhouette is a mix of two levels; and the
+/// frame at the start, before the camera has rested, is not (the band is there to see), so the
+/// comparison measures something.
+#[test]
+fn gpu_a_still_camera_shows_no_dithered_fringe() {
+    use cav_sim::world::clipmap::Seams;
+    for distance in [400.0, 150.0] {
+        let (_, whole) = still_town(distance, Seams::Off, false, 2);
+        let (early, rested) = still_town(distance, Seams::Dither, false, 2);
+        let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+        let (early_differs, rested_differs) = (count(&early, &whole), count(&rested, &whole));
+        println!(
+            "still town at {distance} m: before the rest {early_differs} pixels differ, rested {rested_differs}"
+        );
+        assert_eq!(
+            rested_differs, 0,
+            "{distance} m: a rested camera still shows the band: {rested_differs} pixels"
+        );
+        if distance > 300.0 {
+            assert!(early_differs > 0, "{distance} m: the frame before the rest shows no band to remove");
+        }
+    }
+}
+
+/// Its control: with the rest rule left out (`WorldGpu::never_at_rest`) the band is still there
+/// after 120 frames, so the test above fails when a brick at rest is dithered.
+#[test]
+fn gpu_a_still_camera_shows_no_dithered_fringe_control() {
+    use cav_sim::world::clipmap::Seams;
+    let (_, whole) = still_town(400.0, Seams::Off, false, 2);
+    let (_, kept) = still_town(400.0, Seams::Dither, true, 2);
+    let differs = kept.chunks(4).zip(whole.chunks(4)).filter(|(x, y)| x != y).count();
+    println!("still town at 400 m with the band kept: {differs} pixels differ");
+    assert!(differs > 0, "the band at rest is not seen without the rest rule");
+}
+
+/// A one-shot picture (`cav render`, the owner's town at 400 m on the GTX 1660 SUPER: the back
+/// buildings' notched edges) has no transition to show: drawn once, whole, it is the frame with
+/// every brick whole byte for byte. Control: with the rest rule left out
+/// (`WorldGpu::never_at_rest`) the band's speckle is in the same picture.
+#[test]
+fn gpu_a_one_shot_picture_shows_no_dithered_fringe() {
+    use cav_sim::world::clipmap::Seams;
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let size = [960u32, 540];
+    let once = |seams: Seams, never_at_rest: bool| {
+        let gpu = Gpu::new().expect("a GPU");
+        let gpu = &gpu;
+        let renderer = Renderer::new(gpu);
+        let target = PaneTarget::new(gpu, size);
+        let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        view.distance = 400.0;
+        view.seams = seams;
+        let mut bare = spec.clone();
+        bare.array.towers.clear();
+        let mut streaming = Streaming::default();
+        let contents = [PaneContent::Scene];
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        while streaming.pending() > 0 {
+            streaming.step(usize::MAX, f64::INFINITY);
+        }
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.never_at_rest = never_at_rest;
+            world.at_rest = true;
+        }
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw_complete(gpu, &target, frame).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let whole = once(Seams::Off, false);
+    let shot = once(Seams::Dither, false);
+    let kept = once(Seams::Dither, true);
+    let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+    println!(
+        "one-shot town at 400 m: {} pixels differ from whole, {} with the band kept",
+        count(&shot, &whole),
+        count(&kept, &whole)
+    );
+    assert_eq!(count(&shot, &whole), 0, "a one-shot picture shows the band");
+    assert!(count(&kept, &whole) > 0, "the control shows no band to remove");
 }

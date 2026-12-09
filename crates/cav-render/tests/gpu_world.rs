@@ -269,6 +269,7 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         pitch: 0.5,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
         pieces: vec![PieceSpec {
             label: "hills".into(),
@@ -287,7 +288,6 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
-        hills_frame: [0.0; 2],
         recipe: None,
     };
     let world = World::new(&spec);
@@ -668,6 +668,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             pitch: 0.5,
             supersample: 1,
             origin: [0.0; 3],
+            hills_frame: [0.0; 2],
             materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
             pieces: vec![PieceSpec {
                 label: "hills".into(),
@@ -686,7 +687,6 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             read: Default::default(),
             lod: cav_sim::world::LodSpec { error_px: 32.0 },
             base: Default::default(),
-            hills_frame: [0.0; 2],
             recipe: None,
         };
         World::new(&spec)
@@ -762,6 +762,7 @@ fn seam_world() -> (World, u64) {
         pitch: 0.5,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![MaterialSpec::plain("grass", 1800.0, "#40c040")],
         pieces: vec![PieceSpec {
             label: "hills".into(),
@@ -780,7 +781,6 @@ fn seam_world() -> (World, u64) {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
-        hills_frame: [0.0; 2],
         recipe: None,
     };
     (World::new(&spec), spec.hash())
@@ -973,6 +973,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         pitch: 0.25,
         supersample: 1,
         origin: [0.0; 3],
+        hills_frame: [0.0; 2],
         materials: vec![
             MaterialSpec::plain("stone", 2400.0, "#888890"),
             MaterialSpec::plain("brick", 1900.0, "#b85c44"),
@@ -999,7 +1000,6 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         read: Default::default(),
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
-        hills_frame: [0.0; 2],
         recipe: None,
     };
     let world = World::new(&spec);
@@ -1040,6 +1040,10 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
             wg.per_chunk_draw = per_chunk;
             wg.cell_mesher_reference = cell_ref;
             wg.draw_offsets_off_by_one = offset_fault;
+            // The per-chunk path has no thin-face widening (`vs_chunk` sees one vertex of a quad), so
+            // this comparison of the paths is made with it off in all of them; the widening has its
+            // own checks (`a_face_seen_nearly_edge_on_covers_a_pixel_centre_in_every_column`).
+            wg.thin_faces_unwidened = true;
         }
         r
     };
@@ -1047,6 +1051,10 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
     let r_cell_ref = make_renderer(false, true, false);
     let r_per_chunk = make_renderer(true, false, false);
     let r_fault = make_renderer(false, false, true);
+    // The widening of faces seen edge-on, on (the default).
+    let r_widened = Renderer::with_samples(&gpu, 1);
+    let mut widened_pixels = 0usize;
+    let mut overpainted = 0usize;
 
     let render_on = |r: &Renderer, view: &ViewSpec, wf: Option<&WorldFrame>| -> Vec<u8> {
         let f = Frame {
@@ -1095,6 +1103,25 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         assert_eq!(got_quads, got_cell_ref, "6-axis view {named:?}: bitwise mesher != by_cells reference");
         assert_eq!(got_quads, got_per_chunk, "6-axis view {named:?}: vs_quad != per-chunk vs_chunk");
 
+        // The thin-face widening mostly adds pixels where nothing was drawn; a few it paints over a
+        // surface farther away than the edge-on wall (the wall's own line), counted at the end.
+        let got_widened = render_on(&r_widened, &v, Some(&wframe));
+        for ((wide, plain), bg) in got_widened
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(got_quads.as_chunks::<4>().0)
+            .zip(empty_bg.as_chunks::<4>().0)
+        {
+            if wide != plain {
+                if plain == bg {
+                    widened_pixels += 1;
+                } else {
+                    overpainted += 1;
+                }
+            }
+        }
+
         // Control 1: `draw_offsets_off_by_one` skips quad 0 (`-X` vertical wall, edge-on in `Top`/
         // `Bottom`) and must fail pixel equality on the horizontal views where `-X` faces show.
         let broken = render_on(&r_fault, &v, Some(&wframe));
@@ -1112,4 +1139,554 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
     );
     // Control 2: distinct axis views of the asymmetric multi-material scene produce distinct images.
     assert_ne!(top_picture, north_picture, "Top and North views must differ");
+    // Control 3: the widening does something on these views (the walls seen exactly edge-on).
+    assert!(widened_pixels > 0, "the thin-face widening drew no pixel on the six axis views");
+    assert!(
+        overpainted * 10 <= widened_pixels,
+        "widening painted over {overpainted} drawn pixels against {widened_pixels} filled"
+    );
+}
+
+/// A drawn depth at or below this fraction of the reference's (reversed-Z, so "below" is "farther
+/// away": `z = near / distance`) is a hole: the picture shows a surface at least 1 % farther than
+/// the finer reference does, or the sky. A hole opened by a missing wall at the review's distances
+/// (6 to 20 m, a quarter-metre step) reveals something at least 1.2 % farther; float noise on a
+/// coplanar surface is some 1e-6.
+const HOLE_DEPTH_RATIO: f32 = 0.99;
+
+/// How many pixels `drawn` shows farther than `reference` (reversed-Z depths, `0` is the sky), where
+/// the reference shows a surface at all. No fill, no enclosure test: a hole that opens to the
+/// silhouette, or to the sky, counts as much as one inside a wall.
+fn depth_holes(drawn: &[f32], reference: &[f32]) -> usize {
+    assert_eq!(drawn.len(), reference.len());
+    drawn.iter().zip(reference).filter(|&(&d, &r)| r > 0.0 && d < r * HOLE_DEPTH_RATIO).count()
+}
+
+/// How often the colour changes between neighbouring world pixels (those unlike `background`) along
+/// pixel row `row` of an RGBA8 picture `width` pixels wide.
+fn colour_changes_on_row(picture: &[u8], background: &[u8], width: usize, row: usize) -> usize {
+    let px = |x: usize| {
+        let i = (row * width + x) * 4;
+        (&picture[i..i + 4], &background[i..i + 4])
+    };
+    (1..width)
+        .filter(|&x| {
+            let ((a, ba), (b, bb)) = (px(x - 1), px(x));
+            a != ba && b != bb && a != b
+        })
+        .count()
+}
+
+/// Sixteen one-material stripes (materials 3 and 4 alternating), each 0.72 m wide on a 0.8 m pitch,
+/// making a wall `y in [3.24, 6.36]`, `z in [0.04, 6.36]` in the L2 brick `(0, 0, 0)` (12.8 m,
+/// 0.4 m cells, `8^3`-cell sub-blocks of 3.2 m). Each stripe covers two cells of the grid and no
+/// cell is reached by two stripes, so no cell's material depends on piece order; the margins keep
+/// the cell edges clear of float fuzz in the pieces' bounds.
+fn smear_wall_spec() -> WorldSpec {
+    let pieces = (0..16_u32)
+        .map(|i| {
+            let x0 = 0.8 * f64::from(i) + 0.04;
+            PieceSpec {
+                label: format!("stripe-{i}"),
+                material: 3 + (i % 2) as usize,
+                kind: PieceKind::Box { centre: [x0 + 0.36, 4.8, 3.2], size: [0.72, 3.12, 6.32] },
+            }
+        })
+        .collect();
+    WorldSpec {
+        pitch: 0.1,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![
+            MaterialSpec::plain("turf", 1600.0, "#40a048"),
+            MaterialSpec::plain("asphalt", 2300.0, "#484c54"),
+            MaterialSpec::plain("brick", 1900.0, "#c8543c"),
+            MaterialSpec::plain("concrete", 2400.0, "#c8ccd0"),
+            MaterialSpec::plain("glass", 2500.0, "#3898e8"),
+        ],
+        pieces,
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        base: Default::default(),
+        recipe: None,
+    }
+}
+
+#[test]
+fn wl_m2_the_hole_counter_sees_what_an_open_sky_fill_hid() {
+    // The counter that failed review: sky pixels flood-filled from the top border were excused as
+    // "open sky", and a hole needed geometry on all four sides. A seam crack that reaches the
+    // silhouette is both. `depth_holes` compares with a finer reference instead, so it counts it.
+    // Control: the old counter, kept here, reads zero on the same crack.
+    let (w, h) = (40usize, 30usize);
+    let reference = vec![0.5f32; w * h];
+    let mut cracked = reference.clone();
+    for y in 0..h {
+        cracked[y * w + 20] = 0.0; // a one-pixel crack from the top border to the bottom
+    }
+    let legacy = |depth: &[f32]| -> usize {
+        let mut open_sky = vec![false; w * h];
+        let mut stack: Vec<(usize, usize)> = (0..w).filter(|&x| depth[x] <= 0.0).map(|x| (x, 0)).collect();
+        for &(x, y) in &stack {
+            open_sky[y * w + x] = true;
+        }
+        while let Some((x, y)) = stack.pop() {
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h && !open_sky[ny * w + nx] && depth[ny * w + nx] <= 0.0 {
+                    open_sky[ny * w + nx] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+        let mut holes = 0;
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                if depth[y * w + x] <= 0.0 && !open_sky[y * w + x] {
+                    let l = (0..x).any(|xx| depth[y * w + xx] > 0.0);
+                    let r = (x + 1..w).any(|xx| depth[y * w + xx] > 0.0);
+                    let u = (0..y).any(|yy| depth[yy * w + x] > 0.0);
+                    let d = (y + 1..h).any(|yy| depth[yy * w + x] > 0.0);
+                    holes += usize::from(l && r && u && d);
+                }
+            }
+        }
+        holes
+    };
+    assert_eq!(legacy(&cracked), 0, "the old counter was blind to a crack open to the border");
+    assert_eq!(depth_holes(&cracked, &reference), h, "the new counter counts every pixel of the crack");
+
+    // A gap that shows a farther surface (not the sky) counts; a nearer one, equal depth and the
+    // sky where the reference has none do not.
+    let mut farther = reference.clone();
+    farther[5 * w + 5] = 0.4; // 20 % farther
+    farther[6 * w + 6] = 0.6; // nearer
+    farther[7 * w + 7] = 0.5 * 0.995; // within the tolerance
+    assert_eq!(depth_holes(&farther, &reference), 1);
+    let mut sky_in_reference = reference.clone();
+    sky_in_reference[3 * w + 3] = 0.0;
+    assert_eq!(
+        depth_holes(&sky_in_reference, &sky_in_reference),
+        0,
+        "sky where the reference is sky is not a hole"
+    );
+    assert_eq!(depth_holes(&sky_in_reference, &reference), 1, "sky where the reference has a surface is");
+}
+
+#[test]
+fn wl_m3_the_smear_wall_shows_a_smear_and_the_exact_bricks_do_not() {
+    // The scene of the GPU smear control, on the CPU: the exact L2 brick keeps every stripe's
+    // material on the wall's front face, the smeared one does not, and so a view of the face
+    // (what the GPU test draws) has something to show. The scene it replaces had none.
+    let world = World::new(&smear_wall_spec());
+    let brick = world.brick(2, ChunkKey::new(0, 0, 0)).expect("the wall's L2 brick");
+    let exact = brick.effective_cells().materials();
+    let smeared = brick.smeared_subblock_cells().materials();
+    let at = |m: &[u8], c: [u32; 3]| m[cav_core::voxel::world::cell_index(c)];
+    let (mut front, mut changed) = (0usize, 0usize);
+    for z in 0..16 {
+        for x in 0..32u32 {
+            let stripe = x / 2;
+            let want = 3 + (stripe % 2) as u8 + 1; // materials are stored plus one
+            assert_eq!(at(&exact, [x, 8, z]), want, "exact cell ({x}, 8, {z}) is its stripe's material");
+            front += 1;
+            changed += usize::from(at(&smeared, [x, 8, z]) != want);
+        }
+    }
+    assert_eq!(front, 32 * 16);
+    assert!(changed * 10 >= front * 4, "smearing changed only {changed} of {front} front cells");
+    // Control: the exact cells against themselves change nothing, so the count above is the smear's.
+    let none = (0..16u32)
+        .flat_map(|z| (0..32u32).map(move |x| [x, 8, z]))
+        .filter(|&c| at(&exact, c) != at(&exact, c));
+    assert_eq!(none.count(), 0);
+}
+
+#[test]
+fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
+    // WL-M2 & WL-M3 GPU exit checks (`docs/research/world-lod-and-town.md` §2.1, §2.2, §6):
+    // 1. `WorldPipelines::world_cull_mode()` is `Some(Face::Back)` and `brick_store_bytes() == 0`.
+    // 2. Unified L0 + L1 + L2 multi-material world renders identically byte-for-byte across
+    //    `vs_quad` (`QuadArena`), `per_chunk_draw` (`vs_chunk` + `cs_cull` indirect draws), and
+    //    `cell_mesher_reference` across all 6 axis views; Control A (`cw_negative_faces = true`)
+    //    culls `-X, -Y, -Z` walls and fails on `West, South, Bottom` views.
+    // 3. Across an `L0 | L1` LOD step where `L1` `(0, 0, 0)` is resident in `frame.bricks` (not
+    //    drawn because `L0` children are drawn), same-level-drawn neighbour culling produces `0`
+    //    interior depth holes, whereas Control B (`cull_against_undrawn_resident = true`) leaks
+    //    interior T-junction depth holes (`> 0`).
+    // 4. Multi-material L2 coarse bricks render with `0` smeared pixels vs exact per-cell
+    //    reference, whereas Control C (`smear_coarse_subblock_materials = true`) smears `>= 15%`
+    //    of coarse multi-material pixels.
+    let gpu = gpu();
+    let base_renderer = Renderer::with_samples(&gpu, 1);
+    // As in the 6-axis test: the per-chunk reference path has no thin-face widening.
+    base_renderer.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
+    assert_eq!(base_renderer.world_parts().0.world_cull_mode(), Some(wgpu::Face::Back));
+    assert_eq!(base_renderer.world_parts().1.lock().unwrap().brick_store_bytes(), 0);
+
+    // Part A: 6-axis multi-LOD (`L0 + L1 + L2`) parity + `cw_negative_faces` control.
+    let mut pieces = vec![
+        PieceSpec {
+            label: "ground".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [0.0, 0.0, -2.0], size: [28.0, 28.0, 4.0] },
+        },
+        PieceSpec {
+            label: "road".into(),
+            material: 1,
+            kind: PieceKind::Box { centre: [0.0, 0.0, 0.15], size: [28.0, 5.6, 0.3] },
+        },
+        PieceSpec {
+            label: "hall".into(),
+            material: 2,
+            kind: PieceKind::Box { centre: [-4.0, 7.2, 4.4], size: [9.6, 7.2, 8.8] },
+        },
+    ];
+    for z in [1.2, 4.0, 6.8] {
+        pieces.push(PieceSpec {
+            label: format!("band-{z}"),
+            material: 3,
+            kind: PieceKind::Box { centre: [-4.0, 7.2, z], size: [9.8, 7.4, 0.6] },
+        });
+    }
+    for x in [-7.0, -4.0, -1.0] {
+        for z in [2.4, 5.2] {
+            pieces.push(PieceSpec {
+                label: format!("win-{x}-{z}"),
+                material: 4,
+                kind: PieceKind::Box { centre: [x, 7.2, z], size: [1.6, 7.5, 1.2] },
+            });
+        }
+    }
+    let spec = WorldSpec {
+        pitch: 0.1,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![
+            MaterialSpec::plain("turf", 1600.0, "#40a048"),
+            MaterialSpec::plain("asphalt", 2300.0, "#484c54"),
+            MaterialSpec::plain("brick", 1900.0, "#c8543c"),
+            MaterialSpec::plain("concrete", 2400.0, "#c8ccd0"),
+            MaterialSpec::plain("glass", 2500.0, "#3898e8"),
+        ],
+        pieces,
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        base: Default::default(),
+        recipe: None,
+    };
+    let world = World::new(&spec);
+    let mut mixed_lod_frame = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 2,
+        levels: 3,
+        world: 401,
+        ..WorldFrame::default()
+    };
+    for level in levels(&world.grid, Vec3::ZERO, 2, 3) {
+        let ext = world.extent().unwrap();
+        for key in level.keys(world.grid.bricks_of(level.level, &ext)) {
+            if level.level == 0 {
+                if let Some(c) = world.chunk(key).unwrap() {
+                    mixed_lod_frame.chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                }
+            } else if let Some(b) = world.brick(level.level, key) {
+                mixed_lod_frame.bricks.insert((level.level, key), Arc::new(b));
+            }
+        }
+    }
+    assert!(!mixed_lod_frame.chunks.is_empty() && !mixed_lod_frame.bricks.is_empty());
+
+    let mut scene = SceneSpec::room();
+    scene.floor = None;
+    scene.room = None;
+    scene.array.towers.clear();
+    let size = [320, 240];
+    let target = cav_render::PaneTarget::with_samples(&gpu, size, 1);
+    let draw_rgba = |r: &Renderer, v: &ViewSpec, wf: Option<&WorldFrame>| -> Vec<u8> {
+        let f = Frame {
+            scene: &scene,
+            view: v,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: wf,
+            lod: None,
+        };
+        r.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+
+    let r_per_chunk = Renderer::with_samples(&gpu, 1);
+    r_per_chunk.world_parts().1.lock().unwrap().per_chunk_draw = true;
+    r_per_chunk.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
+    let r_cell_ref = Renderer::with_samples(&gpu, 1);
+    r_cell_ref.world_parts().1.lock().unwrap().cell_mesher_reference = true;
+    r_cell_ref.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
+    let r_cw_fault = Renderer::with_samples(&gpu, 1);
+    r_cw_fault.world_parts().1.lock().unwrap().cw_negative_faces = true;
+    r_cw_fault.world_parts().1.lock().unwrap().thin_faces_unwidened = true;
+
+    for named in [
+        NamedView::Top,
+        NamedView::Bottom,
+        NamedView::North,
+        NamedView::South,
+        NamedView::East,
+        NamedView::West,
+    ] {
+        let mut v = ViewSpec::framing(&scene, named, Projection::Orthographic, DrawStyle::Shaded);
+        v.target = [0.0, 0.0, 2.0];
+        v.distance = 36.0;
+        v.seams = cav_sim::world::clipmap::Seams::Off;
+        let bg = draw_rgba(&base_renderer, &v, None);
+        let got_quads = draw_rgba(&base_renderer, &v, Some(&mixed_lod_frame));
+        let got_per_chunk = draw_rgba(&r_per_chunk, &v, Some(&mixed_lod_frame));
+        let got_cell_ref = draw_rgba(&r_cell_ref, &v, Some(&mixed_lod_frame));
+        let got_cw = draw_rgba(&r_cw_fault, &v, Some(&mixed_lod_frame));
+
+        let world_px = got_quads
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bg.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(world_px >= 1_500, "{named:?} drew only {world_px} multi-LOD pixels");
+        assert_eq!(got_quads, got_per_chunk, "{named:?}: vs_quad != per_chunk_draw across L0..L2");
+        assert_eq!(got_quads, got_cell_ref, "{named:?}: bitwise mesher != cell_mesher_reference");
+        if matches!(named, NamedView::West | NamedView::South | NamedView::Bottom) {
+            let cw_px = got_cw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bg.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                cw_px * 2 < world_px,
+                "WL-M2 control A ({named:?}): CW negative faces were not culled ({cw_px} vs {world_px})"
+            );
+        }
+    }
+
+    // Part B: Watertight same-level-drawn neighbour culling vs resident-undrawn LOD step control.
+    let mut step_pieces = Vec::new();
+    for s in -32..32i32 {
+        let y0 = f64::from(s) * 0.5;
+        let h_even = 2.5 + 0.25 * f64::from(s.rem_euclid(5));
+        step_pieces.push(PieceSpec {
+            label: format!("r0-{s}"),
+            material: 0,
+            kind: PieceKind::Box { centre: [0.0, y0 + 0.125, 0.5 * h_even], size: [32.0, 0.25, h_even] },
+        });
+        step_pieces.push(PieceSpec {
+            label: format!("r1-{s}"),
+            material: 0,
+            kind: PieceKind::Box {
+                centre: [0.0, y0 + 0.375, 0.5 * (h_even - 0.25)],
+                size: [32.0, 0.25, h_even - 0.25],
+            },
+        });
+    }
+    let step_spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![MaterialSpec::plain("stone", 2400.0, "#889098")],
+        pieces: step_pieces,
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        base: Default::default(),
+        recipe: None,
+    };
+    let step_world = World::new(&step_spec);
+    let mut step_frame = WorldFrame {
+        grid: Some(step_world.grid),
+        colours: step_world.colours.clone(),
+        ring: 1,
+        levels: 2,
+        world: 402,
+        ..WorldFrame::default()
+    };
+    // Populate L0 around `x >= 0` (`kx in 0..=1, ky in -1..=0`) and L1 everywhere INCLUDING the
+    // resident-but-undrawn `L1` `(0, 0, 0)` and `(0, -1, 0)` bricks!
+    for ky in -2..=1 {
+        for kx in -2..=1 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some(c) = step_world.chunk(key).unwrap() {
+                step_frame.chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+            }
+            if let Some(b) = step_world.brick(1, key) {
+                step_frame.bricks.insert((1, key), Arc::new(b));
+            }
+        }
+    }
+    let mut step_view_across = view([0.0, 0.0, 2.8], 0.0, 6.0, 6.0);
+    step_view_across.seams = cav_sim::world::clipmap::Seams::Off;
+    // Also test a camera with `eye.x == 0.0` coplanar with the `x = 0.0` `L1 | L0` seam plane!
+    let mut step_view_coplanar = view([0.0, -5.0, 2.2], 90.0, 18.0, 6.0);
+    step_view_coplanar.seams = cav_sim::world::clipmap::Seams::Off;
+    // Draw explicit LOD step list (`x < 0` at L1, `x >= 0` at L0) while `L1` `(0, y, 0)` remains
+    // resident in `step_frame.bricks`!
+    let step_list = vec![
+        (1u8, ChunkKey::new(-1, -1, 0)),
+        (1u8, ChunkKey::new(-1, 0, 0)),
+        (0u8, ChunkKey::new(0, -2, 0)),
+        (0u8, ChunkKey::new(0, -1, 0)),
+        (0u8, ChunkKey::new(0, 0, 0)),
+        (0u8, ChunkKey::new(0, 1, 0)),
+        (0u8, ChunkKey::new(1, -2, 0)),
+        (0u8, ChunkKey::new(1, -1, 0)),
+        (0u8, ChunkKey::new(1, 0, 0)),
+        (0u8, ChunkKey::new(1, 1, 0)),
+    ];
+    let lod_override = cav_sim::world::lod_view::LodFrame { list: Some(step_list), ..Default::default() };
+    // The reference: the same area drawn wholly at L0 (every L0 chunk of `step_frame`, no LOD
+    // step), same views. L1 is a conservative superset of the L0 cells it replaces, so its
+    // first-hit depth along any pixel's ray is never farther than the reference's: a pixel drawn
+    // farther (or as sky) is a hole, and nothing is excused (`depth_holes`).
+    let reference_list = {
+        let mut list = Vec::new();
+        for ky in -2..=1 {
+            for kx in -2..=1 {
+                list.push((0u8, ChunkKey::new(kx, ky, 0)));
+            }
+        }
+        cav_sim::world::lod_view::LodFrame { list: Some(list), ..Default::default() }
+    };
+    let draw_depth =
+        |v: &ViewSpec, lod: &cav_sim::world::lod_view::LodFrame, cull_undrawn: bool| -> Vec<f32> {
+            let r = Renderer::with_samples(&gpu, 1);
+            r.world_parts().1.lock().unwrap().cull_against_undrawn_resident = cull_undrawn;
+            let f = Frame {
+                scene: &scene,
+                view: v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&step_frame),
+                lod: Some(lod),
+            };
+            r.draw_complete(&gpu, &target, f).unwrap();
+            gpu.read_r32float(target.resolved_depth()).unwrap()
+        };
+    let count_holes = |v: &ViewSpec, cull_undrawn: bool| -> usize {
+        let reference = draw_depth(v, &reference_list, false);
+        let covered = reference.iter().filter(|&&d| d > 0.0).count();
+        assert!(covered >= 8_000, "the L0 reference covers only {covered} pixels: the view misses the step");
+        depth_holes(&draw_depth(v, &lod_override, cull_undrawn), &reference)
+    };
+    assert_eq!(
+        count_holes(&step_view_across, false),
+        0,
+        "watertight LOD step (across seam) drew pixels farther than the L0 reference (holes)"
+    );
+    assert_eq!(
+        count_holes(&step_view_coplanar, false),
+        0,
+        "watertight LOD step (eye.x == 0 coplanar with seam) drew pixels farther than the L0 reference (holes)"
+    );
+    // Control B (mutant: faces culled against a resident-but-undrawn neighbour). The L1 brick
+    // `(-1, y, 0)` is taller than the L0 ridge beside it, so its `+X` step wall is real surface;
+    // `cull_against_undrawn_resident` culls it against the undrawn L1 `(0, y, 0)`, leaving a gap
+    // that shows the interior or the sky. The reference counts it (a gap reveals a farther or
+    // empty pixel), and no flood fill or enclosure test excuses it.
+    let control_holes = count_holes(&step_view_across, true);
+    assert!(
+        control_holes > 0,
+        "WL-M2 control B (cull_against_undrawn_resident) opened no hole against the L0 reference"
+    );
+
+    // Part C: WL-M3 on the GPU. A wall of alternating one-material stripes, each two L2 cells
+    // (0.8 m) wide, so every `8^3`-cell sub-block (3.2 m) holds both materials in equal parts:
+    // the exact per-cell bricks draw the stripes (colour changes along a row), and smearing each
+    // sub-block to its commonest material (control C) draws one colour. Written before measuring:
+    // exact image >= 12 colour changes on the row (16 stripes), smeared image <= 2, and >= 30 %
+    // of the wall's pixels differ (half the stripes change material). The earlier scene (a hall
+    // whose bands and windows are narrower than an L2 cell, so the first-listed hall takes every
+    // mixed cell) showed no smear at all: `smear_wall_cpu_twin_*` guards the scene itself.
+    let wall_world = World::new(&smear_wall_spec());
+    let mut l2_only_frame = WorldFrame {
+        grid: Some(wall_world.grid),
+        colours: wall_world.colours.clone(),
+        ring: 4,
+        levels: 3,
+        world: 403,
+        ..WorldFrame::default()
+    };
+    let wall_key = ChunkKey::new(0, 0, 0);
+    let wall_brick = wall_world.brick(2, wall_key).expect("the wall's L2 brick");
+    l2_only_frame.bricks.insert((2, wall_key), Arc::new(wall_brick));
+    let l2_lod =
+        cav_sim::world::lod_view::LodFrame { list: Some(vec![(2u8, wall_key)]), ..Default::default() };
+    let mut facade_view =
+        ViewSpec::framing(&scene, NamedView::South, Projection::Orthographic, DrawStyle::Flat);
+    facade_view.target = [6.4, 4.8, 3.2];
+    facade_view.distance = 24.0;
+    facade_view.seams = cav_sim::world::clipmap::Seams::Off;
+    let render_l2 = |smear: bool, wf: Option<&WorldFrame>| -> Vec<u8> {
+        let r = Renderer::with_samples(&gpu, 1);
+        r.world_parts().1.lock().unwrap().smear_coarse_subblock_materials = smear;
+        let f = Frame {
+            scene: &scene,
+            view: &facade_view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: wf,
+            lod: Some(&l2_lod),
+        };
+        r.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let l2_bg = render_l2(false, None);
+    let l2_exact = render_l2(false, Some(&l2_only_frame));
+    let l2_smeared = render_l2(true, Some(&l2_only_frame));
+    let mut world_pixels = 0usize;
+    let mut smeared_pixels = 0usize;
+    for ((px_exact, px_smear), px_bg) in l2_exact
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(l2_smeared.as_chunks::<4>().0.iter())
+        .zip(l2_bg.as_chunks::<4>().0.iter())
+    {
+        if px_exact != px_bg {
+            world_pixels += 1;
+            if px_smear != px_exact {
+                smeared_pixels += 1;
+            }
+        }
+    }
+    assert!(world_pixels >= 2_000, "L2 wall view drew only {world_pixels} pixels");
+    let row = size[1] as usize / 2;
+    let changes_exact = colour_changes_on_row(&l2_exact, &l2_bg, size[0] as usize, row);
+    let changes_smeared = colour_changes_on_row(&l2_smeared, &l2_bg, size[0] as usize, row);
+    assert!(
+        changes_exact >= 12,
+        "WL-M3: exact L2 bricks show only {changes_exact} stripe edges on the middle row (16 stripes)"
+    );
+    assert!(
+        changes_smeared <= 2,
+        "WL-M3 control C: smeared L2 bricks still show {changes_smeared} stripe edges; the smear flag does not reach the coarse quads"
+    );
+    let gpu_smear_ratio = smeared_pixels as f64 / world_pixels as f64;
+    assert!(
+        gpu_smear_ratio >= 0.3,
+        "WL-M3 GPU control C smeared only {:.1}% ({smeared_pixels}/{world_pixels})",
+        gpu_smear_ratio * 100.0
+    );
 }

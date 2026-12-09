@@ -28,7 +28,8 @@ pub const GPU_CROSS_CHECK_ABS_SLACK_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum GpuMemoryKind {
-    /// Sparse world brick buffer, brick instance table, and around-camera brick lookup grid.
+    /// Sparse world brick buffer, brick instance table, and around-camera brick lookup grid (empty
+    /// since TASK-S25-48: coarse bricks are quads in the `ChunkMeshes` arena).
     WorldBricks = 0,
     /// Chunk quad vertex arena, chunk origins, draw descriptors, and per-chunk draw ranges.
     ChunkMeshes = 1,
