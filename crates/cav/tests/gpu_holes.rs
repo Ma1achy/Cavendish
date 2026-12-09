@@ -432,6 +432,9 @@ fn fly_unbounded(
         let mask = holes(&rgba, size, sky);
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
+        if n > 0 {
+            describe_holes(&renderer, gpu, &target, &bare, &view, &streaming, &mask, &rgba, size, sky, f);
+        }
         let any = open > 0 && std::env::var("CAV_HOLES_SHOTS").is_ok_and(|v| v == "any");
         if let Some(prefix) = png.and_then(|p| p.strip_suffix(".png"))
             && (any || shots().contains(&f))
@@ -472,6 +475,109 @@ fn fly_unbounded(
         std::fs::write(path, cav_render::encode_png(&worst_rgba, size).unwrap()).unwrap();
     }
     flight
+}
+
+/// What is round each hole pixel of a frame, printed (the PC's frame-130 hole, TASK-S25-63): the
+/// hole's position, the colours of the 5 x 5 pixels about it (`.` the background), and the drawn item
+/// (level, key, stand-in) of each of its eight neighbours, found by drawing the same view again with
+/// every item flat in a colour that numbers it (`tint_by_item`, the four codings of
+/// `stand_in_overlap`). The draw is made again with the streaming as it is, no mesh made.
+#[allow(clippy::too_many_arguments)]
+fn describe_holes(
+    renderer: &Renderer,
+    gpu: &Gpu,
+    target: &PaneTarget,
+    bare: &SceneSpec,
+    view: &ViewSpec,
+    streaming: &Streaming,
+    mask: &[bool],
+    rgba: &[u8],
+    size: [u32; 2],
+    sky: [u8; 3],
+    frame: usize,
+) {
+    use cav_render::world::colour_tag;
+    let [w, h] = size.map(|v| v as usize);
+    let lod = streaming
+        .cut_list(0)
+        .map(|list| cav_sim::world::lod_view::LodFrame { cut: Some(list.to_vec()), ..Default::default() });
+    let mut pictures = Vec::new();
+    let mut items = Vec::new();
+    for coding in 1..=4u32 {
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.meshes_a_frame = Some(0);
+            world.retired_held = true;
+            world.tint_by_region = coding;
+            world.tint_by_item = true;
+        }
+        let frame_to_draw = cav_render::Frame {
+            scene: bare,
+            view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: lod.as_ref(),
+        };
+        renderer.draw(gpu, target, frame_to_draw).unwrap();
+        pictures.push(gpu.read_rgba8(target.texture()).unwrap());
+        items = renderer.world_parts().1.lock().unwrap().items.clone();
+    }
+    {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        world.meshes_a_frame = Some(PAGE_MESHES);
+        world.retired_held = false;
+        world.tint_by_region = 0;
+        world.tint_by_item = false;
+    }
+    let item_at = |x: usize, y: usize| -> Option<(u8, cav_core::voxel::world::ChunkKey, bool)> {
+        let at = (y * w + x) * 4;
+        let rgb = |k: usize| [pictures[k][at], pictures[k][at + 1], pictures[k][at + 2]];
+        let nine = |a: usize, b: usize| {
+            let one = colour_tag(rgb(a), a as u32 + 1)?;
+            (colour_tag(rgb(b), b as u32 + 1)? == one).then_some(one)
+        };
+        let index = (nine(0, 1)? | (nine(2, 3)? << 9)) as usize;
+        items.get(index).copied()
+    };
+    for (i, _) in mask.iter().enumerate().filter(|(_, hole)| **hole) {
+        let (x, y) = (i % w, i / w);
+        println!("G1 hole: frame {frame} at pixel ({x}, {y}) of {w} x {h}; the view {view:?}");
+        for dy in -2i64..=2 {
+            let row: String = (-2i64..=2)
+                .map(|dx| {
+                    let (px, py) = (x as i64 + dx, y as i64 + dy);
+                    if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                        return "  ----  ".to_string();
+                    }
+                    let at = (py as usize * w + px as usize) * 4;
+                    if rgba[at..at + 3] == sky {
+                        "   .    ".to_string()
+                    } else {
+                        format!(" {:02x}{:02x}{:02x} ", rgba[at], rgba[at + 1], rgba[at + 2])
+                    }
+                })
+                .collect();
+            println!("G1 hole:   {row}");
+        }
+        for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (px, py) = (x as i64 + dx, y as i64 + dy);
+            if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                continue;
+            }
+            let what = match item_at(px as usize, py as usize) {
+                Some((level, key, stand_in)) => {
+                    format!("level {level} {key:?}{}", if stand_in { " (stand-in)" } else { "" })
+                }
+                None if rgba[(py as usize * w + px as usize) * 4..][..3] == sky => "background".to_string(),
+                None => "not decoded".to_string(),
+            };
+            println!("G1 hole:   neighbour ({dx:+}, {dy:+}): {what}");
+        }
+    }
 }
 
 /// The frames of every flight to keep as pictures, with their holes marked: `CAV_HOLES_SHOTS`, a
