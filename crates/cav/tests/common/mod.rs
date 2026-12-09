@@ -74,3 +74,24 @@ pub fn holes_over_the_world(mask: &[bool], view: &ViewSpec, size: [u32; 2], grou
     let over = over_the_world(view, size, ground);
     mask.iter().zip(&over).map(|(m, o)| *m && *o).collect()
 }
+
+/// Why the hole rule dropped the masked pixels that are not over the world: `(pixels whose rays
+/// do not all go down to the ground plane, pixels whose rays go down but not all inside the
+/// rectangle)`.
+pub fn dropped_by(mask: &[bool], view: &ViewSpec, size: [u32; 2], ground: &Ground) -> (usize, usize) {
+    let [w, _] = size;
+    let (mut skyward, mut past) = (0, 0);
+    for (i, _) in mask.iter().enumerate().filter(|(_, m)| **m) {
+        let (x, y) = (f64::from(i as u32 % w), f64::from(i as u32 / w));
+        let hits: Vec<Option<[f64; 2]>> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+            .iter()
+            .map(|(dx, dy)| ground_hit(view, size, ground, x + dx, y + dy))
+            .collect();
+        if hits.iter().any(Option::is_none) {
+            skyward += 1;
+        } else if !hits.iter().flatten().all(|at| ground.holds(*at)) {
+            past += 1;
+        }
+    }
+    (skyward, past)
+}

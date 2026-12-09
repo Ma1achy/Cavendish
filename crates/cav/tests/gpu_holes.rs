@@ -446,6 +446,7 @@ fn fly_unbounded(
     let (mut stream_s, mut draw_s) = (0.0f64, 0.0f64);
     let ground = if fixes.cut() { common::Ground::of(spec) } else { None };
     let mut flight = Flight::default();
+    let mut rule = RuleCount::default();
     let mut previous = first.clone();
     let mut worst_rgba = Vec::new();
     for f in 1..=240 {
@@ -473,7 +474,26 @@ fn fly_unbounded(
         if let Some(ground) = ground {
             // A cut-down world ends at its edge: only background whose ray meets the ground inside
             // it is a hole (`common`).
-            mask = common::holes_over_the_world(&mask, &view, size, &ground);
+            let (skyward, past) = common::dropped_by(&mask, &view, size, &ground);
+            rule.raw += mask.iter().filter(|h| **h).count();
+            rule.skyward += skyward;
+            rule.past_edge += past;
+            // The rule's own check: the pixels it calls over the world are the world's, drawn.
+            let over = common::over_the_world(&view, size, &ground);
+            rule.over += over.iter().filter(|o| **o).count();
+            rule.over_background +=
+                over.iter().zip(rgba.chunks(4)).filter(|(o, p)| **o && p[..3] == sky).count();
+            // A hole is background over the world, enclosed in the picture or not: a missing
+            // brick open to the picture's edge is as much a hole (the enclosure test alone could
+            // not see it).
+            let enclosed = mask.iter().filter(|h| **h).count();
+            mask = over.iter().zip(rgba.chunks(4)).map(|(o, p)| *o && p[..3] == sky).collect();
+            rule.enclosed_kept +=
+                common::holes_over_the_world(&holes(&rgba, size, sky), &view, size, &ground)
+                    .iter()
+                    .filter(|h| **h)
+                    .count();
+            rule.enclosed += enclosed;
         }
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
@@ -519,7 +539,26 @@ fn fly_unbounded(
     if let (Some(path), false) = (png, worst_rgba.is_empty()) {
         std::fs::write(path, cav_render::encode_png(&worst_rgba, size).unwrap()).unwrap();
     }
+    if let Some(ground) = ground {
+        println!("G1 hole rule over {ground:?}: {rule:?}");
+    }
     flight
+}
+
+/// What the cut-down worlds' hole rule did over a flight (`common`): the hole pixels the detector
+/// found, those dropped because a corner ray does not go down to the ground plane and because the
+/// rays go down but not all inside the rectangle, and the pixels it called over the world with how
+/// many of them were background (the rule is sound where that is a small part of them).
+#[derive(Debug, Default)]
+struct RuleCount {
+    raw: usize,
+    skyward: usize,
+    past_edge: usize,
+    over: usize,
+    over_background: usize,
+    /// The enclosed background pixels (the old detector's) and how many of them are over the world.
+    enclosed: usize,
+    enclosed_kept: usize,
 }
 
 /// What is round each hole pixel of a frame, printed (the PC's frame-130 hole, TASK-S25-63): the
@@ -831,7 +870,9 @@ fn gpu_no_holes_while_flying_off_the_frame_control() {
     // out (the stand-ins dithered) finds them there. I1's own control is the streaming's
     // `a_stand_in_stays_while_its_region_is_made_off_the_frame`: flown, the old rule's holes are
     // covered by the renderer's own copies in every flight tried (`docs/slices/S25.md` §7.9).
-    let town = cav_sim::load("town").expect("town");
+    // Over the cut-down worlds (a settled world's cost is its area, `cut_down`): the whole town's
+    // settle alone was 83 s on the build PC, and the terrain's far longer.
+    let town = cut_scene("town");
     let flight = fly(
         &town,
         HIGH,
@@ -843,8 +884,8 @@ fn gpu_no_holes_while_flying_off_the_frame_control() {
     println!("G1 control off the frame: {flight:?}");
     assert!(flight.holes > flight.cut_holes, "the stand-ins dithered off the frame: {flight:?}");
     // Flown for the record with the old rule (a stand-in let go when handed out).
-    let terrain = cav_sim::load("stress-1e10").expect("stress-1e10");
-    for (path, speed) in [(SPIN, 10.0), (HIGH, 160.0)] {
+    let terrain = cut_scene("stress-1e10");
+    for (path, speed) in [(HIGH, 160.0)] {
         let flight = fly(&terrain, path, speed, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
         println!("G1 the old rule off the frame {path:?} {speed}: {flight:?}");
     }
