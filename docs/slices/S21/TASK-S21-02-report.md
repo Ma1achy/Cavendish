@@ -16,7 +16,7 @@ beauty look's `daylight` field; the data look is untouched.
 The arithmetic: `colour = albedo * (sun * max(n.l, 0) + mix(ground, sky, 0.5 + 0.5 n_z))` (+ emitter glow), then the
 Khronos PBR Neutral curve, then `mix(colour, horizon, 1 - exp(-rho d))`. Defaults: sun (1, 0.92, 0.78) along the
 key light's old direction, sky (0.26, 0.36, 0.55), ground (0.14, 0.12, 0.10), horizon (0.62, 0.72, 0.85),
-rho = 0.0015 per metre. These are data, for the owner to retune.
+rho = 0 (**fog off by default**, see the owner's decision below). These are data, for the owner to retune.
 
 ## Pass criteria and results (CPU tier, run here)
 
@@ -64,8 +64,12 @@ To make them on the PC: `cav render town --out out.png --size 960x540 --exec "li
 
 - Bodies (the triangle pipeline), lines and the ground grid keep the old key light; only the world's meshes take the layer.
 - The beauty look now clears to the horizon colour, not the style's background.
-- Fog is plain exponential by distance from the eye (depth along the view in an orthographic view); density 0.0015
-  makes 400 m already hazy (see the far picture); S21-04 replaces the sky with a gradient and scattering.
+- Fog is plain exponential by distance from the eye (depth along the view in an orthographic view). **Owner's decision on
+  PR 437: fog is off by default (`fog_density` 0).** At 0.0015 per metre the look check found the town at 400 m washed to
+  a pastel (`S21-02-town-beauty-400-fogged-before.png`, kept for the record; the new `S21-02-town-beauty-400.png` has
+  fog off). The arithmetic, its tests and the setting (`WorldGpu::daylight`) stay; the fog tests use a `FOGGY`
+  density. A physically based sky, aerial perspective and height fog replace it later (`docs/research/atmosphere.md`,
+  TASK-S21-26 onward). There is no sky gradient in this PR (the sky is the flat horizon colour; S21-04 owns the gradient).
 - `xtask/floors.txt` kept this branch's `quick 1834` after the merge with S21-06; `cargo xtask quick` prints the true count.
 - Review fixes (PR 437): clippy's `chunks_exact(4)` in `gpu_look.rs` is now `as_chunks::<4>()`, and `cargo clippy -p cav-render --all-targets -D warnings` is clean; the tone curve's dark ramp and its continuity at 0.08 are tested (a 6.0 coefficient fails them); the fog distance is tested off-centre and orthographic; `Daylight`'s units are written down. The data anchor's +-1 and the other tolerances were written before any run; a card that trips them gets an explanation first, not a wider bound.
 - The emitter arm of `gpu_look.rs` has not been seen to pass anywhere (it fails on lavapipe before this task too): the owner's card must run it.

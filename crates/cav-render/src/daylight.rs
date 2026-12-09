@@ -66,7 +66,10 @@ pub struct Daylight {
     /// The colour of the sky at the horizon, which the fog fades to and the pane is cleared to.
     pub horizon: [f32; 3],
     /// The fog's density `ρ`, per metre: the colour is `1 − e⁻¹` of the way to the horizon's at
-    /// `1/ρ`. About 670 m at the default, so a town's streets are clear and the far rings are not.
+    /// `1/ρ`. **Zero by default** (no fog): a single exponential in the distance washed the town
+    /// at 400 m to a pastel (the look check of PR 437), and the owner chose a physically based
+    /// aerial perspective and height fog in its place (`docs/research/atmosphere.md`, TASK-S21-26
+    /// on). The arithmetic and its tests stay, and so does the setting (`WorldGpu::daylight`).
     pub fog_density: f32,
 }
 
@@ -86,7 +89,7 @@ impl Daylight {
         sky: [0.26, 0.36, 0.55],
         ground: [0.14, 0.12, 0.10],
         horizon: [0.62, 0.72, 0.85],
-        fog_density: 0.001_5,
+        fog_density: 0.0,
     };
 
     /// The uniform the shader reads: six `vec4`s, the first of which says whether the layer is on
@@ -177,6 +180,8 @@ mod tests {
     use super::*;
 
     const D: Daylight = Daylight::BEAUTY;
+    /// The default daylight with the fog on, for the tests of the fog's arithmetic.
+    const FOGGY: Daylight = Daylight { fog_density: 1.5e-3, ..Daylight::BEAUTY };
 
     fn encode(v: f32) -> f32 {
         if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
@@ -286,24 +291,39 @@ mod tests {
         assert!(bright[2] / bright[0] > mild[2] / mild[0], "{bright:?} {mild:?}");
     }
 
+    /// The default beauty look has no fog (owner's decision on PR 437): the layer's last step
+    /// returns the tone-mapped colour, and any fog is a setting. Control: the same arithmetic
+    /// with a density (`FOGGY`) moves a far colour most of the way to the horizon.
+    #[test]
+    fn the_default_has_no_fog_and_the_setting_still_works() {
+        assert_eq!(D.fog_density, 0.0);
+        for d in [0.0f32, 12.0, 400.0, 1.0e6] {
+            assert_eq!(D.fog(d), 0.0);
+            assert_eq!(D.finish(true, [0.9, 0.4, 0.1], d), tone([0.9, 0.4, 0.1]));
+        }
+        assert!(FOGGY.fog(2_000.0) > 0.9);
+        assert_ne!(FOGGY.finish(true, [0.9, 0.4, 0.1], 2_000.0), tone([0.9, 0.4, 0.1]));
+    }
+
     /// C5: the fog.
     #[test]
     fn the_fog_fades_to_the_horizon_and_comes_last() {
-        assert_eq!(D.fog(0.0), 0.0);
+        assert_eq!(FOGGY.fog(0.0), 0.0);
         for d in [10.0f32, 100.0, 1000.0] {
-            assert!((D.fog(d) - (1.0 - (-D.fog_density * d).exp())).abs() < 1e-7);
+            assert!((FOGGY.fog(d) - (1.0 - (-FOGGY.fog_density * d).exp())).abs() < 1e-7);
         }
-        assert!(D.fog(100.0) < D.fog(1000.0));
-        let far = 12.0 / D.fog_density;
-        let bright = D.finish(true, [0.9, 0.4, 0.1], far);
+        assert!(FOGGY.fog(100.0) < FOGGY.fog(1000.0));
+        let far = 12.0 / FOGGY.fog_density;
+        let bright = FOGGY.finish(true, [0.9, 0.4, 0.1], far);
         for i in 0..3 {
-            assert!((bright[i] - D.horizon[i]).abs() < 1e-4, "{i}: {bright:?}");
+            assert!((bright[i] - FOGGY.horizon[i]).abs() < 1e-4, "{i}: {bright:?}");
         }
         // Control: the fog before the curve (the curve then moves the horizon's colour) does not
         // reach the horizon.
-        let before: [f32; 3] = std::array::from_fn(|i| 0.9 * (1.0 - D.fog(far)) + D.horizon[i] * D.fog(far));
+        let before: [f32; 3] =
+            std::array::from_fn(|i| 0.9 * (1.0 - FOGGY.fog(far)) + FOGGY.horizon[i] * FOGGY.fog(far));
         let wrong = tone(before);
-        assert!((wrong[0] - D.horizon[0]).abs() > 0.03, "{wrong:?}");
+        assert!((wrong[0] - FOGGY.horizon[0]).abs() > 0.03, "{wrong:?}");
     }
 
     /// Whether `wgsl` declares the curve's four constants with this file's values.
