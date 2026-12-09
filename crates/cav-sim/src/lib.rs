@@ -15,7 +15,8 @@
 //! scene tree's folders ([`folders`]: scene data for people, which the read ignores); and the
 //! world ([`world`]): its pieces and base, the octree and each tower's walk on one ledger, the
 //! chunks' own trees, the rings tier, the local expansion, the clipmap and the LOD views and
-//! overlays that draw what the read made.
+//! overlay's boxes ([`world::lod_view::LodFrame`]); and the spherical atmosphere medium as
+//! validated scene data ([`atmosphere::AtmosphereSpec`], S21).
 //!
 //! ## What it may depend on
 //! Of the workspace, `cav-core` only (`cav-validate` in its tests). Outside it, `rayon` for the
@@ -31,6 +32,7 @@
 #![warn(missing_docs)]
 
 pub mod assets;
+pub mod atmosphere;
 pub mod body_draw;
 pub mod bundle;
 pub mod channels;
@@ -72,6 +74,7 @@ pub mod view;
 pub mod voxel_view;
 pub mod world;
 
+pub use atmosphere::AtmosphereSpec;
 pub use channels::{Channel as SourceChannel, Injection, Towers};
 pub use dynamics::{Collider, ContactRef, ContactRole, ContactSpec, DynamicsSpec, SleepSpec, Tier};
 pub use folders::{FolderEdit, FolderGroup, FolderItem, FolderSpec};

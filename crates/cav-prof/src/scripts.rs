@@ -144,6 +144,8 @@ pub const COUNTER_RULES: &[CounterRule] = &[
     always_work("light.cells", "light", "points"),
     always_work("light.volume_fills", "light", "fills"),
     always_work("light.volume_cells", "light", "cells"),
+    // Atmosphere LUT rebuild dispatches (S21, TASK-S21-28; deterministic per sky/camera state)
+    always_work("atmosphere.lut_rebuilds", "atmosphere", "rebuilds"),
     // LOD cuts made for scene panes (deterministic for any fixed script)
     always_work("lod.cuts", "lod", "cuts"),
     // Events resolver (deterministic everywhere)

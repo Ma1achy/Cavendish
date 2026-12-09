@@ -29,7 +29,9 @@
 //! (speed, `γ`, the traction-free field) and the potential, acceleration and vertical gradient it
 //! makes in closed form (`rayleigh`, S12); a world as a recipe of layers, as data, made into chunks
 //! that are the same bits on every platform (`recipe`, S25); the Sun's and Moon's directions and the
-//! Moon's phase at a UTC instant and a site, to rendering grade (`sky`, S21).
+//! Moon's phase at a UTC instant and a site, to rendering grade (`sky`, S21); the spherical
+//! lookup-table atmosphere (Hillaire 2020 / Bruneton 2008: Rayleigh, Koschmieder Mie and ozone, the
+//! four `f32` LUTs and the order-by-order and white-furnace references, `atmosphere`, S21).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -41,6 +43,7 @@
 
 pub mod analytic;
 pub mod anchors;
+pub mod atmosphere;
 pub mod cadence;
 pub mod constants;
 pub mod defaults;
