@@ -150,8 +150,9 @@ struct MeshOut {
     @location(1) @interpolate(flat) info: vec4<u32>,
     @location(2) @interpolate(flat) brick: u32,
     // The baked ambient occlusion at this point of the quad, 0 open to 3 deepest, interpolated
-    // over its two triangles (`ao.wgsl`); 0 where there is none.
-    @location(3) ao: f32,
+    // over its two triangles (`ao.wgsl`, centroid-sampled under 4x MSAA so pixel centres outside a
+    // covered edge never extrapolate negative occlusion); 0 where there is none.
+    @location(3) @interpolate(perspective, centroid) ao: f32,
 };
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {

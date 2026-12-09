@@ -1,6 +1,6 @@
 # Adding a layer to the look
 
-**Examples to read:** `emitter_light` (TASK-S21-06) and `ambient_occlusion` (TASK-S21-01) in
+**Example to read:** `emitter_light` (TASK-S21-06) and `ambient_occlusion` (TASK-S21-01) in
 `crates/cav-sim/src/look.rs`, resolved by `crates/cav-render/src/look.rs` and acted on in
 `crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`, `ao.wgsl`, and `crates/cav-render/tests/gpu_ao.rs`.
 

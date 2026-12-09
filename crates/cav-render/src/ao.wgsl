@@ -33,7 +33,7 @@ fn ao_factor(occlusion: f32) -> f32 {
 // (`w.look.x > 0`); else `shade`, expression for expression (the data look's bytes).
 fn shade_ao(base: vec3<f32>, normal: vec3<f32>, occlusion: f32) -> vec3<f32> {
     if w.look.x > 0.0 && w.params.z > 0.5 {
-        return base * (0.38 * ao_factor(occlusion) + 0.62 * key_light(normal));
+        return base * (0.38 * ao_factor(clamp(occlusion, 0.0, 3.0)) + 0.62 * key_light(normal));
     }
     return shade(base, normal);
 }

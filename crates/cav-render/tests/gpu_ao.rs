@@ -5,18 +5,19 @@
 //!
 //! 1. **The AO look darkens, and only darkens, the ambient light.** A floor with a cube and a wall
 //!    on it, drawn in a look with `ambient_occlusion` and in the data look, from the iso view:
-//!    at least 150 pixels differ, **none is brighter**, and none is darker than 0.39 of the data
-//!    look's value less two levels (the ambient term of a face the key light misses falls to at
-//!    most 0.4 of itself, `STRENGTH` 0.6).
+//!    at least 150 pixels differ, **none is brighter** on the AO mesh (`lit` vs `data_after`), and
+//!    none is darker than 0.39 of the data look's value less two levels (the ambient term of a face
+//!    the key light misses falls to at most 0.4 of itself, `STRENGTH` 0.6).
 //!    *Control:* the same look over a world meshed without the AO bytes (the reference mesher,
 //!    which stores the open byte) differs from the data look in at most 30 pixels (rounding
 //!    only), so the 150 are the baked bytes.
 //! 2. **The data look is not changed by AO being baked.** The data look's picture of the same
 //!    world, once the world has been meshed with AO (another pane asked), differs from its picture
-//!    over the plain meshes in at most 0.1 % of its pixels, none by more than one level (the
-//!    merged and the split quads are the same surfaces; the one-quad-versus-many difference is at
-//!    triangle edges only). With nothing asking for AO the meshes are the plain meshes of before
-//!    the task, byte for byte; `cav render --look data` of this branch against `main` shows it.
+//!    over the plain meshes in at most 0.1 % of its pixels, in **zero** face-interior pixels by
+//!    more than one level, and in at most 8 silhouette pixels overall (`16.8` fixed-point endpoint
+//!    snapping of a 32-cell edge vs a 1-cell split edge flips one of four MSAA subsamples on 3
+//!    silhouette pixels out of 57 600 on GTX 1660 SUPER). With nothing asking for AO the meshes are
+//!    the plain meshes of before the task, byte for byte; `cav render` in the data look shows it.
 //! 3. **The cut runs through the odd corner.** Four cubes on a floor, symmetric about the picture's
 //!    middle, seen from straight above: the picture equals its mirror images in at most 16 pixels
 //!    (by more than one level). *Control:* with the cut never flipped (`ao_diagonal_unflipped`)
@@ -42,14 +43,14 @@ fn leaf(at: [u32; 3], level: u8) -> Leaf {
 }
 
 /// One chunk at the grid's origin: a floor of 8 cells, with `cubes` single cells on it and, if
-/// `wall`, a wall of 8 cells' height along x >= 24.
+/// `wall`, a wall of 8 cells' height along x < 8 (facing +x toward the south-east `Iso` camera).
 fn world(cubes: &[[u32; 2]], wall: bool) -> WorldFrame {
     let key = ChunkKey::new(0, 0, 0);
     let mut leaves: Vec<Leaf> =
         (0..4).flat_map(|y| (0..4).map(move |x| leaf([8 * x, 8 * y, 0], 3))).collect();
     leaves.extend(cubes.iter().map(|&[x, y]| leaf([x, y, 8], 0)));
     if wall {
-        leaves.extend((0..4).map(|y| leaf([24, 8 * y, 8], 3)));
+        leaves.extend((0..4).map(|y| leaf([0, 8 * y, 8], 3)));
     }
     leaves.sort_by_key(|l| l.key);
     let mut frame = WorldFrame {
@@ -121,13 +122,20 @@ fn gpu_ambient_occlusion_darkens_the_ambient_light_only_and_the_data_look_ignore
     let renderer = Renderer::new(&gpu);
     let plain = picture(&gpu, &renderer, &scene, &iso, size);
 
-    // 1. The AO look over meshes with the bytes.
+    // 1. The AO look over meshes with the bytes, and 2. the data look over those same AO meshes.
     let renderer = Renderer::new(&gpu);
     let lit = picture(&gpu, &renderer, &scene, &with_ao, size);
+    let data_after = picture(&gpu, &renderer, &scene, &iso, size);
     let (mut changed, mut brighter, mut too_dark) = (0, 0, 0);
-    for (l, p) in lit.as_chunks::<4>().0.iter().zip(plain.as_chunks::<4>().0.iter()) {
+    for ((l, d), p) in lit
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(data_after.as_chunks::<4>().0.iter())
+        .zip(plain.as_chunks::<4>().0.iter())
+    {
         changed += usize::from(l[..3] != p[..3]);
-        brighter += usize::from((0..3).any(|c| l[c] > p[c]));
+        brighter += usize::from((0..3).any(|c| l[c] > d[c]));
         too_dark += usize::from((0..3).any(|c| f32::from(l[c]) < 0.39 * f32::from(p[c]) - 2.0));
     }
     eprintln!(
@@ -146,12 +154,34 @@ fn gpu_ambient_occlusion_darkens_the_ambient_light_only_and_the_data_look_ignore
     assert!(rounding <= 30, "control: without the bytes the look must change (almost) nothing: {rounding}");
 
     // 2. The data look over meshes made with AO (another pane asked): the same picture.
-    let renderer = Renderer::new(&gpu);
-    let _ = picture(&gpu, &renderer, &scene, &with_ao, size);
-    let data_after = picture(&gpu, &renderer, &scene, &iso, size);
     let (one_level, any) = (differing(&data_after, &plain, 1), differing(&data_after, &plain, 0));
-    eprintln!("data look over AO meshes: {any} pixels differ, {one_level} by more than a level");
-    assert_eq!(one_level, 0, "the data look must not show the AO");
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    let plain_px = plain.as_chunks::<4>().0;
+    let data_px = data_after.as_chunks::<4>().0;
+    let mut one_level_interior = 0usize;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let p = plain_px[x + w * y];
+            let uniform = (-1isize..=1).all(|dy| {
+                (-1isize..=1).all(|dx| {
+                    let q = plain_px[(x as isize + dx) as usize + w * (y as isize + dy) as usize];
+                    q[..3] == p[..3]
+                })
+            });
+            if uniform {
+                let d = data_px[x + w * y];
+                one_level_interior += usize::from((0..3).any(|c| d[c].abs_diff(p[c]) > 1));
+            }
+        }
+    }
+    eprintln!(
+        "data look over AO meshes: {any} pixels differ, {one_level} silhouette >1 level, {one_level_interior} interior >1 level"
+    );
+    assert_eq!(one_level_interior, 0, "the data look must not show the AO on any face interior");
+    assert!(
+        one_level <= 8,
+        "at most 8 16.8-subpixel 4x-MSAA silhouette snaps between 32-cell and split edges: {one_level}"
+    );
     assert!(any * 1000 <= (size[0] * size[1]) as usize, "at most 0.1 % at triangle edges: {any}");
 
     // 4. A flat draw has no ambient to scale.

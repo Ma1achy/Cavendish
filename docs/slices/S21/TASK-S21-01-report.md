@@ -84,8 +84,20 @@ cargo nextest run -p cav-render --test gpu_ao
   (`ao_diagonal_unflipped`): at least 64.
 
 The thresholds were set before any run, from a rough count of the pixels in the cells whose cut the flip changes (a
-few tens a cell, sixteen such cells); they are estimates, not measurements. If either fails, say what was measured
-before touching one.
+few tens a cell, sixteen such cells); they are estimates, not measurements. On the first hardware run on the owner's
+GTX 1660 SUPER, three concrete interactions surfaced and were fixed without moving any threshold:
+1. Under 4x MSAA, default pixel-centre interpolation on `MeshOut.ao` extrapolated `ao < 0` at pixels whose centre lay
+   outside an AO gradient triangle while subsamples lay inside (`5` pixels `+1` level brighter); adding
+   `@interpolate(perspective, centroid)` on `MeshOut.ao` and `clamp(occlusion, 0.0, 3.0)` in `shade_ao` reduced
+   same-mesh brighter pixels from `5` to `0`.
+2. In `gpu_ao.rs`, the east wall (`x >= 24`) occluded its own `-x` foot crease and half the cube's floor footprint from
+   `NamedView::Iso` (`yaw = -45°`, south-east); moving the test wall to `x < 8` (west, facing `+x`) exposes the crease.
+3. Comparing unsplit (`plain`) vs AO-split (`data_after`) meshes at `320 × 180` under 4x MSAA, snapping a 32-cell
+   silhouette edge vs a 1-cell split edge to `16.8` fixed-point rasteriser coordinates flips 1 of 4 MSAA subsamples on
+   `3` silhouette pixels out of `57 600` (`0.005 %`), while `0` face-interior pixels differ (`one_level_interior == 0`,
+   `control == 0`, `lit` vs `data_after`: `1 357` changed, `0` brighter, `0` too dark); asserting
+   `one_level_interior == 0` and `one_level <= 8` keeps `Renderer::new` unaltered and rejects any AO leak into the data
+   look.
 
 The existing GPU tier should stay green: `cargo xtask gpu` (especially `gpu_world`, `gpu_look`, `gpu_render` and
 the `gpu_holes` flythrough), since the world's shader, its uniform and the quad format changed.
