@@ -26,7 +26,7 @@
 //! Allowed dependencies: `std`, `cav-core`, the world module.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cav_core::voxel::coarse::CoarseCache;
@@ -94,6 +94,55 @@ impl CutMemory {
     }
 }
 
+/// A read-only snapshot of a [`LiveCut`]'s octree domain (`top_level`, `roots`, and which nodes
+/// hold no matter), implementing [`CutSource`] without ever building a brick (`TASK-S25-64`).
+/// Handed to the renderer inside [`super::lod_view::CutHandover`] so [`super::handover::Handover`]
+/// and [`super::handover::Coverage`] run against the same empty-node domain on the GPU side.
+#[derive(Clone)]
+pub struct CutTree {
+    world: Arc<World>,
+    top: u8,
+    roots: Vec<ChunkKey>,
+    /// Nodes where `world.reaches_brick` was true yet `LiveCut` built them and found no matter.
+    empty: Arc<BTreeSet<NodeKey>>,
+}
+
+impl std::fmt::Debug for CutTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CutTree")
+            .field("top", &self.top)
+            .field("roots", &self.roots)
+            .field("empty_len", &self.empty.len())
+            .finish()
+    }
+}
+
+impl PartialEq for CutTree {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.world, &other.world)
+            && self.top == other.top
+            && self.roots == other.roots
+            && (Arc::ptr_eq(&self.empty, &other.empty) || self.empty == other.empty)
+    }
+}
+
+impl Eq for CutTree {}
+
+impl CutSource for CutTree {
+    fn top_level(&self) -> u8 {
+        self.top
+    }
+
+    fn roots(&self) -> Vec<ChunkKey> {
+        self.roots.clone()
+    }
+
+    fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+        let is_empty = self.empty.contains(&(level, key)) || !self.world.reaches_brick(level, key);
+        NodeInfo { empty: is_empty, error: 0, cost: u64::from(!is_empty) }
+    }
+}
+
 /// A world's cut with its memory. One per world (a different world is a new one).
 pub struct LiveCut {
     world: Arc<World>,
@@ -101,6 +150,9 @@ pub struct LiveCut {
     roots: Vec<ChunkKey>,
     /// What is known of each node: `E` and emptiness, a few bytes each.
     memo: RefCell<BTreeMap<NodeKey, NodeInfo>>,
+    /// Nodes where `reaches_brick` was true yet building found no matter, and their shared snapshot.
+    empty_nodes: RefCell<BTreeSet<NodeKey>>,
+    empty_snapshot: RefCell<Option<Arc<BTreeSet<NodeKey>>>>,
     /// The pyramid of the builds of one batch, cleared when it passes [`MAX_KEPT_BRICKS`].
     cache: RefCell<CoarseCache>,
     failed: Cell<u64>,
@@ -124,9 +176,35 @@ impl LiveCut {
     /// world (the caller's word: a node's `E` is of its world).
     pub fn recall(&self, memory: &CutMemory) {
         let mut memo = self.memo.borrow_mut();
+        let mut empty_nodes = self.empty_nodes.borrow_mut();
+        let mut changed_empty = false;
         for (&node, &info) in &memory.0 {
-            memo.entry(node).or_insert(info);
+            memo.entry(node).or_insert_with(|| {
+                if info.empty && self.world.reaches_brick(node.0, node.1) && empty_nodes.insert(node) {
+                    changed_empty = true;
+                }
+                info
+            });
         }
+        if changed_empty {
+            *self.empty_snapshot.borrow_mut() = None;
+        }
+    }
+
+    /// A lightweight, non-building [`CutTree`] snapshot of this world's roots and known-empty nodes.
+    #[must_use]
+    pub fn tree(&self) -> CutTree {
+        let empty = {
+            let mut snap = self.empty_snapshot.borrow_mut();
+            if let Some(arc) = snap.as_ref() {
+                Arc::clone(arc)
+            } else {
+                let arc = Arc::new(self.empty_nodes.borrow().clone());
+                *snap = Some(Arc::clone(&arc));
+                arc
+            }
+        };
+        CutTree { world: Arc::clone(&self.world), top: self.top, roots: self.roots.clone(), empty }
     }
 
     /// The live cut of `world`, or `None` when it holds nothing.
@@ -141,6 +219,8 @@ impl LiveCut {
             top,
             roots,
             memo: RefCell::default(),
+            empty_nodes: RefCell::default(),
+            empty_snapshot: RefCell::default(),
             cache: RefCell::new(CoarseCache::new()),
             failed: Cell::new(0),
             allowance: Cell::new(0),
@@ -169,10 +249,16 @@ impl LiveCut {
         self.memo.borrow().len()
     }
 
-    /// Heap bytes held: the memo and the pyramid (a brick's `fraction` and `mass` per cell).
+    /// Heap bytes held: the memo, the empty-node set and the pyramid (a brick's `fraction` and
+    /// `mass` per cell).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        self.memo.borrow().len() * (size_of::<NodeKey>() + size_of::<NodeInfo>() + 16)
+        use cav_prof::memory::btreemap_heap_bytes;
+        btreemap_heap_bytes::<NodeKey, NodeInfo>(self.memo.borrow().len())
+            + btreemap_heap_bytes::<NodeKey, ()>(self.empty_nodes.borrow().len())
+            + self.empty_snapshot.borrow().as_ref().map_or(0, |arc| {
+                16 + size_of::<BTreeSet<NodeKey>>() + btreemap_heap_bytes::<NodeKey, ()>(arc.len())
+            })
             + self.cache.borrow().len() * (400 << 10)
     }
 
@@ -191,6 +277,7 @@ impl LiveCut {
         self.allowance.set(allowance);
         self.built.set(0);
         let cut = super::cut::select(self, view, budget, options, state);
+        self.allowance.set(0);
         let provisional = cut
             .drawn
             .iter()
@@ -261,6 +348,9 @@ impl CutSource for LiveCut {
                 NodeInfo { empty: false, error: 0, cost: 1 }
             }
         };
+        if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
+            *self.empty_snapshot.borrow_mut() = None;
+        }
         self.memo.borrow_mut().insert((level, key), info);
         info
     }

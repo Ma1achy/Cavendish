@@ -307,209 +307,10 @@ pub fn ancestor(level: u8, key: ChunkKey, to: u8) -> ChunkKey {
     ChunkKey::new(key.x.div_euclid(s), key.y.div_euclid(s), key.z.div_euclid(s))
 }
 
-/// Which of `held` to draw in place of `unready`: the handover between levels (the bug of chunks
-/// vanishing while the camera moves, TASK-S4-26).
-///
-/// When the camera moves, a piece of the world changes level: a chunk leaves level 0 and its
-/// region is drawn next by a brick of level 1, or the other way round. Until what is wanted now
-/// is ready to draw (made by the streaming, meshed or uploaded by the renderer), the region would
-/// be a hole. So what was drawn there before stands in: an item of `held` (by `(level, key)`,
-/// what a renderer still has a copy of but does not draw this frame) is returned when its box
-/// overlaps the box of an item of `unready` (what the camera's clipmap draws there this frame but
-/// cannot yet): the finest held one holding it (the item itself when it is held, being made
-/// again), or the finer ones inside it. A coarser held brick over one already standing in is not
-/// returned (TASK-S25-17: it would only draw over it, and spend the far field's budget, so that
-/// the farthest bricks were cut and left holes). Nothing else of `held` is returned, so a
-/// stand-in goes the frame its region is ready. Order: `held`'s.
-#[must_use]
-pub fn stand_ins(
-    unready: impl IntoIterator<Item = (u8, ChunkKey)>,
-    held: impl IntoIterator<Item = (u8, ChunkKey)>,
-) -> Vec<(u8, ChunkKey)> {
-    use std::collections::HashSet;
-    let unready: Vec<(u8, ChunkKey)> = unready.into_iter().collect();
-    if unready.is_empty() {
-        return Vec::new();
-    }
-    let held: Vec<(u8, ChunkKey)> = held.into_iter().collect();
-    let held_set: HashSet<(u8, ChunkKey)> = held.iter().copied().collect();
-    let unready_set: HashSet<(u8, ChunkKey)> = unready.iter().copied().collect();
-    // For each unready item, the finest held item holding it (or itself).
-    let mut chosen: HashSet<(u8, ChunkKey)> = HashSet::new();
-    for &(level, key) in &unready {
-        if let Some(to) = (level..MAX_LEVELS).find(|&to| held_set.contains(&(to, ancestor(level, key, to)))) {
-            chosen.insert((to, ancestor(level, key, to)));
-        }
-    }
-    held.into_iter()
-        .filter(|&(level, key)| {
-            chosen.contains(&(level, key))
-                || (level + 1..MAX_LEVELS).any(|to| unready_set.contains(&(to, ancestor(level, key, to))))
-        })
-        .collect()
-}
-
-/// A small multiplicative hasher for keys of the world's own (chunk keys and levels): a map a
-/// frame builds of thousands of items is hashed by it, not SipHash. The keys are never an
-/// adversary's.
-#[derive(Default, Clone, Copy)]
-pub struct KeyHasher(u64);
-
-impl std::hash::Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u8(&mut self, i: u8) {
-        self.write_u64(u64::from(i));
-    }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-    fn write_i64(&mut self, i: i64) {
-        self.write_u64(i as u64);
-    }
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-/// A map hashed by [`KeyHasher`].
-pub type KeyMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
-
-/// The most regions [`stand_in_groups`] tells apart: one stencil value each, 1 to 254, of an
-/// 8-bit stencil whose 0 is a sample nothing ready drew and whose 255 is what is ready near no
-/// stand-in (`cav_render::world`: the seams' band is drawn only where something ready drew,
-/// TASK-S25-27). Regions past this share the last value.
-pub const MAX_STAND_IN_GROUPS: usize = 254;
-
-/// Which stand-in region each stand-in and each ready item belongs to: what lets a stand-in draw
-/// in front of a ready item farther away while never over a ready item inside its own region
-/// (TASK-S25-23; the renderer writes the group as each ready item's stencil value and draws a
-/// stand-in only where the stencil is not its own group).
-///
-/// Two items overlap when their boxes do (the levels' boxes are dyadic and aligned, so one holds
-/// the other or they share no volume; boxes that only touch do not overlap). A region is a
-/// connected set of stand-ins under overlap, joined also through any ready item that overlaps
-/// stand-ins of both. Groups are numbered 1, 2, … in the order of `standing`; a ready item that
-/// overlaps no stand-in is in group 0. Past [`MAX_STAND_IN_GROUPS`] regions, the rest share the
-/// last number (counted in [`StandInGroups::shared`]): two of those regions then mask each other
-/// as one, which is the rule before TASK-S25-23 between them, never a stand-in over its own region.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StandInGroups {
-    /// The group of each of `standing`, in its order (1 to [`MAX_STAND_IN_GROUPS`]).
-    pub standing: Vec<u8>,
-    /// The group of each ready item that overlaps a stand-in, by `(level, key)`; any other is 0.
-    pub ready: KeyMap<(u8, ChunkKey), u8>,
-    /// How many regions there are.
-    pub regions: usize,
-    /// How many regions share the last number because there were more than
-    /// [`MAX_STAND_IN_GROUPS`] (0 when each has its own).
-    pub shared: usize,
-}
-
-impl StandInGroups {
-    /// The group of ready item `item`: 0 when it overlaps no stand-in.
-    #[must_use]
-    pub fn of_ready(&self, item: (u8, ChunkKey)) -> u8 {
-        self.ready.get(&item).copied().unwrap_or(0)
-    }
-}
-
-/// The stand-in regions of a frame ([`StandInGroups`]): `standing`, what stands in ([`stand_ins`]),
-/// and `ready`, every item drawn as ready (level 0 a chunk; an item also in `standing` is taken as
-/// standing in). The work is a few hash look-ups an item per level up to the coarsest stand-in.
-#[must_use]
-pub fn stand_in_groups(
-    standing: &[(u8, ChunkKey)],
-    ready: impl IntoIterator<Item = (u8, ChunkKey)>,
-) -> StandInGroups {
-    type HashMap<K, V> = KeyMap<K, V>;
-    if standing.is_empty() {
-        return StandInGroups::default();
-    }
-    // Every stand-in and every ready item is a node; two nodes that overlap are joined. Each
-    // overlapping pair has one holding the other, so walking each node's ancestors finds it.
-    let standing_index: HashMap<(u8, ChunkKey), usize> =
-        standing.iter().enumerate().map(|(i, item)| (*item, i)).collect();
-    let coarsest = standing.iter().map(|(level, _)| *level).max().unwrap_or(0);
-    let finest = standing.iter().map(|(level, _)| *level).min().unwrap_or(0);
-    let ready: Vec<(u8, ChunkKey)> =
-        ready.into_iter().filter(|item| !standing_index.contains_key(item)).collect();
-    let n = standing.len();
-    // Only an item coarser than the finest stand-in can hold one.
-    let ready_index: HashMap<(u8, ChunkKey), usize> = ready
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.0 > finest)
-        .map(|(i, item)| (*item, n + i))
-        .collect();
-    let mut parent: Vec<usize> = (0..n + ready.len()).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    // The smaller index is the root, so a region's root is its first stand-in.
-    fn join(parent: &mut [usize], a: usize, b: usize) {
-        let (a, b) = (find(parent, a), find(parent, b));
-        if a != b {
-            parent[a.max(b)] = a.min(b);
-        }
-    }
-    // A stand-in held by a stand-in or by a ready item.
-    for (i, &(level, key)) in standing.iter().enumerate() {
-        for to in level + 1..MAX_LEVELS {
-            let at = (to, ancestor(level, key, to));
-            if let Some(&j) = standing_index.get(&at).or_else(|| ready_index.get(&at)) {
-                join(&mut parent, i, j);
-            }
-        }
-    }
-    // A ready item held by a stand-in (no stand-in is coarser than `coarsest`).
-    for (r, &(level, key)) in ready.iter().enumerate() {
-        for to in level..=coarsest {
-            if let Some(&j) = standing_index.get(&(to, ancestor(level, key, to))) {
-                join(&mut parent, n + r, j);
-            }
-        }
-    }
-    // Number the regions by their first stand-in.
-    let mut number: HashMap<usize, u8> = HashMap::default();
-    let mut regions = 0usize;
-    let mut groups = Vec::with_capacity(n);
-    for i in 0..n {
-        let root = find(&mut parent, i);
-        let g = *number.entry(root).or_insert_with(|| {
-            regions += 1;
-            regions.min(MAX_STAND_IN_GROUPS) as u8
-        });
-        groups.push(g);
-    }
-    let mut groups_of_ready = HashMap::default();
-    for (r, item) in ready.iter().enumerate() {
-        let root = find(&mut parent, n + r);
-        if root < n {
-            groups_of_ready.insert(*item, groups[root]);
-        }
-    }
-    StandInGroups {
-        standing: groups,
-        ready: groups_of_ready,
-        regions,
-        shared: if regions > MAX_STAND_IN_GROUPS { regions - MAX_STAND_IN_GROUPS + 1 } else { 0 },
-    }
-}
-
 /// What a renderer is handed of the world: the resident chunks and bricks with matter, and what
 /// it needs to draw them. Made and kept by the engine's streaming; the renderer draws what of it
-/// its camera's clipmap wants and holds its own GPU copies keyed by `(level, key)`.
+/// its handover ([`super::handover::Handover`]) or camera clipmap holds and keeps its own GPU
+/// copies keyed by `(level, key)`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldFrame {
     /// The world's grid.
@@ -529,18 +330,19 @@ pub struct WorldFrame {
     pub chunks: BTreeMap<ChunkKey, Arc<ChunkCells>>,
     /// Resident bricks of levels 1 and up with matter, by `(level, key)`.
     pub bricks: BTreeMap<(u8, ChunkKey), Arc<Brick>>,
+    /// Nodes `(level, key)` the streaming has made and verified to hold no matter (`Ok(None)`),
+    /// so the renderer's handover treats them as ready without waiting for a mesh.
+    pub empty: std::collections::HashSet<(u8, ChunkKey)>,
     /// The world's hash ([`super::WorldSpec::hash`]): a renderer's copies of another world are stale.
     pub world: u64,
     /// How many chunks and bricks are still to be made for what the cameras want.
     pub pending: usize,
-    /// Which, by `(level, key)` (level 0 for a chunk): the streaming's queue. A renderer draws
-    /// what it drew before in their place until they are made ([`stand_ins`]); a wanted item
-    /// neither resident nor here has no matter (or was cut by a cap) and needs no stand-in.
+    /// Which, by `(level, key)` (level 0 for a chunk): the streaming's queue and work in flight.
     pub waiting: std::collections::HashSet<(u8, ChunkKey)>,
 }
 
 impl WorldFrame {
-    /// Resident heap bytes held by this frame's chunks, bricks, colours, and waiting set.
+    /// Resident heap bytes held by this frame's chunks, bricks, colours, empty set, and waiting set.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
         use cav_prof::memory::{btreemap_heap_bytes, hashset_heap_bytes};
@@ -554,6 +356,7 @@ impl WorldFrame {
             + chunk_arc_bytes
             + btreemap_heap_bytes::<(u8, ChunkKey), Arc<Brick>>(self.bricks.len())
             + brick_arc_bytes
+            + hashset_heap_bytes::<(u8, ChunkKey)>(self.empty.capacity())
             + hashset_heap_bytes::<(u8, ChunkKey)>(self.waiting.capacity())
     }
 }
@@ -634,34 +437,9 @@ mod tests {
             }
         }
         assert!(wrong > 0, "unsnapped levels happened to nest");
-    }
-
-    #[test]
-    fn what_was_drawn_stands_in_until_what_replaces_it_is_ready() {
-        let k = |x, y, z| ChunkKey::new(x, y, z);
-        // A chunk not yet ready: the level-1 brick holding it stands in, a neighbouring one not,
-        // nor the level-2 brick over the level-1 one (TASK-S25-17); without the level-1 one, the
-        // level-2 brick does.
-        let held = [(1, k(1, 1, 0)), (1, k(2, 2, 0)), (2, k(0, 0, 0)), (0, k(2, 3, 0))];
-        assert_eq!(stand_ins([(0, k(2, 3, 1))], held), vec![(1, k(1, 1, 0))]);
-        assert_eq!(stand_ins([(0, k(2, 3, 1))], [held[1], held[2], held[3]]), vec![(2, k(0, 0, 0))]);
-        // A brick not yet ready: the chunks inside it stand in, those beside it not.
-        let chunks = [(0, k(3, 3, 3)), (0, k(4, 0, 0)), (0, k(0, 0, 0)), (1, k(1, 1, 1)), (3, k(0, 0, 0))];
-        assert_eq!(
-            stand_ins([(2, k(0, 0, 0))], chunks),
-            vec![(0, k(3, 3, 3)), (0, k(0, 0, 0)), (1, k(1, 1, 1)), (3, k(0, 0, 0))]
-        );
-        // Below zero the bricks hold the chunks below them (floor, not truncation): chunk −1 is in
-        // brick −1, not 0.
-        assert_eq!(ancestor(0, k(-1, -1, -3), 1), k(-1, -1, -2));
-        assert_eq!(
-            stand_ins([(0, k(-1, -1, 0))], [(1, k(-1, -1, 0)), (1, k(0, 0, 0))]),
-            vec![(1, k(-1, -1, 0))]
-        );
-        // Control: with everything ready, nothing stands in.
-        assert!(stand_ins([], held).is_empty());
-        // A held item that is itself unready (made again) is its own stand-in.
-        assert_eq!(stand_ins([(1, k(2, 2, 0))], [(1, k(2, 2, 0))]), vec![(1, k(2, 2, 0))]);
+        // Below zero the bricks hold the chunks below them (floor, not truncation): chunk -1 is in
+        // brick -1, not 0.
+        assert_eq!(ancestor(0, ChunkKey::new(-1, -1, -3), 1), ChunkKey::new(-1, -1, -2));
     }
 
     #[test]
@@ -820,103 +598,5 @@ mod tests {
         assert!(reach >= 500.0, "{count} levels reach {reach}");
         // Control: one level fewer does not reach.
         assert!(grid.brick_side(last.level - 1) * clear < 500.0, "{count} levels: one fewer would do");
-    }
-
-    /// [`stand_in_groups`] against a brute force: boxes compared cell by cell in level-0 cells,
-    /// regions found by search.
-    fn brute_groups(standing: &[(u8, ChunkKey)], ready: &[(u8, ChunkKey)]) -> Vec<Option<usize>> {
-        let span = |(level, key): (u8, ChunkKey)| {
-            let s = 1i64 << level;
-            [key.x * s, key.y * s, key.z * s, s]
-        };
-        let overlap = |a: (u8, ChunkKey), b: (u8, ChunkKey)| {
-            let (a, b) = (span(a), span(b));
-            (0..3).all(|i| a[i] < b[i] + b[3] && b[i] < a[i] + a[3])
-        };
-        let nodes: Vec<(u8, ChunkKey)> = standing.iter().chain(ready).copied().collect();
-        let mut region = vec![None; nodes.len()];
-        let mut next = 0;
-        for start in 0..standing.len() {
-            if region[start].is_some() {
-                continue;
-            }
-            let mut stack = vec![start];
-            region[start] = Some(next);
-            while let Some(i) = stack.pop() {
-                for j in 0..nodes.len() {
-                    // Two ready items are not joined by overlapping each other alone.
-                    let both_ready = i >= standing.len() && j >= standing.len();
-                    if region[j].is_none() && !both_ready && overlap(nodes[i], nodes[j]) {
-                        region[j] = Some(next);
-                        stack.push(j);
-                    }
-                }
-            }
-            next += 1;
-        }
-        region
-    }
-
-    #[test]
-    fn stand_in_groups_are_the_overlapping_regions() {
-        let mut seed = 7u64;
-        let mut next = |n: i64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((seed >> 33) % n as u64) as i64
-        };
-        let mut checked = 0;
-        let mut naive_wrong = 0;
-        for _ in 0..300 {
-            let item = |next: &mut dyn FnMut(i64) -> i64| {
-                let level = next(4) as u8;
-                let side = 16 >> level;
-                (level, ChunkKey::new(next(side), next(side), next(2)))
-            };
-            let mut standing: Vec<(u8, ChunkKey)> = (0..1 + next(6)).map(|_| item(&mut next)).collect();
-            standing.sort();
-            standing.dedup();
-            let mut ready: Vec<(u8, ChunkKey)> = (0..next(40)).map(|_| item(&mut next)).collect();
-            ready.sort();
-            ready.dedup();
-            ready.retain(|r| !standing.contains(r));
-            let got = stand_in_groups(&standing, ready.iter().copied());
-            let want = brute_groups(&standing, &ready);
-            let n = standing.len();
-            for i in 0..n {
-                for j in 0..n {
-                    assert_eq!(
-                        got.standing[i] == got.standing[j],
-                        want[i] == want[j],
-                        "{standing:?} {i} {j}"
-                    );
-                }
-            }
-            for (r, item) in ready.iter().enumerate() {
-                let expected = want[n + r]
-                    .map(|region| got.standing[(0..n).find(|&i| want[i] == Some(region)).unwrap()]);
-                assert_eq!(got.of_ready(*item), expected.unwrap_or(0), "{standing:?} {ready:?} {item:?}");
-                checked += 1;
-                // Control: the rule before (every ready item in one group with every stand-in)
-                // disagrees with the regions somewhere.
-                naive_wrong += usize::from(expected.is_none() || got.regions > 1);
-            }
-            assert_eq!(got.regions, want.iter().take(n).flatten().max().map_or(0, |m| m + 1));
-        }
-        assert!(checked > 1000, "{checked}");
-        assert!(naive_wrong > checked / 10, "control: one group for all is right {naive_wrong} of {checked}");
-        // Boxes that only touch do not overlap; a box inside another does.
-        let a = (1, ChunkKey::new(0, 0, 0));
-        let touching = (0, ChunkKey::new(2, 0, 0));
-        let inside = (0, ChunkKey::new(1, 1, 0));
-        let g = stand_in_groups(&[a], [touching, inside]);
-        assert_eq!((g.of_ready(touching), g.of_ready(inside)), (0, 1));
-        // Past the last number, the rest share it.
-        let many: Vec<(u8, ChunkKey)> = (0..300).map(|i| (0, ChunkKey::new(2 * i, 0, 0))).collect();
-        let g = stand_in_groups(&many, []);
-        let last = MAX_STAND_IN_GROUPS;
-        assert_eq!(
-            (g.regions, g.shared, g.standing[last - 2], g.standing[last - 1], g.standing[299]),
-            (300, 300 - last + 1, (last - 1) as u8, last as u8, last as u8)
-        );
     }
 }

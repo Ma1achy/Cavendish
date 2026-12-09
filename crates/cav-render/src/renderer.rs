@@ -609,11 +609,11 @@ impl Renderer {
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size)?;
             let draw = match frame.world {
-                Some(w) => {
-                    // A tower's LOD view names its list; else the camera's cut (`TASK-S25-63`), when the
-                    // streaming made one; else the camera's clipmap (the control).
-                    let list = frame.lod.and_then(|l| l.list.as_deref().or(l.cut.as_deref()));
-                    gpu.checked(|| {
+                Some(w) => gpu.checked(|| {
+                    // A tower's LOD view names an explicit list; a camera pane on the cut steps the
+                    // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
+                    // the camera's clipmap (the control).
+                    if let Some(list) = frame.lod.and_then(|l| l.list.as_deref()) {
                         world.prepare_list(
                             gpu,
                             &self.world,
@@ -622,10 +622,33 @@ impl Renderer {
                             &camera,
                             target.size,
                             complete,
-                            list,
+                            Some(list),
                         )
-                    })?
-                }
+                    } else if let Some(handover) = frame.lod.and_then(|l| l.handover.as_ref()) {
+                        world.prepare_handover(
+                            gpu,
+                            &self.world,
+                            w,
+                            frame.view,
+                            &camera,
+                            target.size,
+                            complete,
+                            handover,
+                        )
+                    } else {
+                        let cut = frame.lod.and_then(|l| l.cut.as_deref());
+                        world.prepare_list(
+                            gpu,
+                            &self.world,
+                            w,
+                            frame.view,
+                            &camera,
+                            target.size,
+                            complete,
+                            cut,
+                        )
+                    }
+                })?,
                 None => None,
             };
             (camera, things, draw)
@@ -793,9 +816,9 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         if let Some((gpu_world, draw)) = world {
-            // A scope only for a pass that runs: `cull` begins none without chunks, and its
+            // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
-            let cull_runs = gpu_world.indirect(draw).0.is_some();
+            let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
             gpu_world.cull(&self.world, &mut encoder, draw, writes);
         }
@@ -927,7 +950,7 @@ impl Renderer {
         let scene_bytes =
             (size_of::<Globals>() as u64) + triangle_bytes.unwrap_or(0) + line_bytes.unwrap_or(0);
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
-        let has_cull = world.is_some_and(|(gw, d)| gw.indirect(d).0.is_some());
+        let has_cull = world.is_some_and(|(_, d)| d.has_items());
         let passes = u64::from(has_cull) + 2; // optional cull compute + scene render + depth_resolve render
         cav_prof::count!(work, "gpu.passes", passes);
         if has_cull {

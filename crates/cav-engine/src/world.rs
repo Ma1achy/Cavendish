@@ -3,15 +3,14 @@
 //! every tower (the instrument always has its neighbourhood: `plan/REBUILD.md` §5.3).
 //!
 //! What is wanted is worked out when the scene or a view changes ([`Streaming::refresh`]): for
-//! each pane that shows the scene, its camera's clipmap (`cav_sim::world::clipmap`), level 0 as
-//! chunks and the levels above as bricks; for each tower, every chunk within
-//! `world.stream.tower_radius` of its atoms' path. Residents no longer wanted are dropped; the
-//! rest wait in a queue, nearest first. What is resident and no longer wanted but overlaps
-//! something wanted and waiting (a coarser brick round finer chunks not yet made, or finer ones
-//! inside a coarser brick) is kept until that is made, so that the renderer has something to draw
-//! there ([`Streaming::standing`], the stand-in rule of TASK-S25-17). Each [`Streaming::step`] (once a frame, from
-//! `Engine::poll`) makes at most a stated number of them within a stated time, so the frame is
-//! never held for long and the work is the same in a page, which has one thread.
+//! each camera pane on the cut (`TASK-S25-63`, `TASK-S25-64`), its [`cav_sim::world::handover::Handover`]
+//! (`Handover::drawn` stays resident, `Step::waiting` is the streaming's queue, nearest first), or
+//! on the legacy clipmap (`cav_sim::world::clipmap`), level 0 as chunks and the levels above as
+//! bricks; for each tower, every chunk within `world.stream.tower_radius` of its atoms' path.
+//! Residents no longer wanted are dropped; the rest wait in a queue, nearest first. Each
+//! [`Streaming::step`] (once a frame, from `Engine::poll`) makes at most a stated number of them
+//! within a stated time, so the frame is never held for long and the work is the same in a page,
+//! which has one thread.
 //!
 //! **Off the frame** (TASK-S25-10). Natively the engine's streaming makes its chunks and bricks on
 //! threads of its own ([`Streaming::set_background`]): a step hands out what is queued, takes in
@@ -36,7 +35,7 @@ use std::sync::Arc;
 use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_sim::world::World;
-use cav_sim::world::clipmap::{WorldFrame, level_count_with, levels, lod_centre, ring, stand_ins};
+use cav_sim::world::clipmap::{WorldFrame, level_count_with, levels, lod_centre, ring};
 use cav_sim::{PaneContent, SceneSpec, ViewSpec};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -131,7 +130,6 @@ pub struct Streaming {
     /// The world being streamed: its hash, and its pieces made solids (shared with the makers).
     world: Option<(u64, Arc<World>)>,
     frame: WorldFrame,
-    known_empty: HashSet<Want>,
     queue: VecDeque<Want>,
     bytes: usize,
     /// Those threads, for the world being streamed (natively, when `background`). Declared before
@@ -154,37 +152,26 @@ pub struct Streaming {
     /// How many things made on the background threads were let go on arrival, the camera having
     /// moved on (for tests: the late arrival's path is taken).
     pub let_go: u64,
-    /// What is resident though no longer wanted, kept because something wanted that overlaps
-    /// its box is not yet made (the stand-in rule, TASK-S25-17): dropped when nothing it stands
-    /// in for is waiting any more.
-    standing: HashSet<Want>,
-    /// The control of `gpu_no_holes_while_flying_controls` (TASK-S25-17): drop what is no
-    /// longer wanted at once, as S4 did, so that a region whose new level is not made yet holds
-    /// nothing the renderer has not drawn before. Never set it in the application.
-    pub without_stand_ins: bool,
     /// Whether chunks and bricks are made on threads of their own ([`Streaming::set_background`]).
     background: bool,
-    /// The control of `gpu_no_holes_while_flying_off_the_frame` (the S25 interim review's I1):
-    /// a stand-in let go as soon as what it covers is handed to a background thread, as the first
-    /// build of TASK-S25-10 did. Never set it in the application.
-    pub stand_ins_go_when_handed_out: bool,
     /// The control of `gpu_the_seams_dither_does_not_crawl` (TASK-S25-27): the levels counted
     /// as before, the last one covering the world to its box's edge, so that the next coarser
     /// level, and the seams' band it fades to, comes into being at a snap over the world. Never set
     /// it in the application.
     pub levels_to_the_edge: bool,
-    /// Whether the camera's panes want and draw the cut (`TASK-S25-63`, [`cuts::PaneCuts`]) and not
-    /// the clipmap (`cav_sim::world::clipmap`: levels in snapped boxes, the seams' band), which is
-    /// the control. Off by default, in a bare `Streaming` and in the engine, until the gpu tier has
-    /// run on the cut; `CAV_CUT=1` or [`crate::Engine::set_cut`] turns it on in the application.
+    /// Whether the camera's panes want and draw the cut + handover (`TASK-S25-63`, `TASK-S25-64`,
+    /// [`cuts::PaneCuts`]) and not the clipmap (`cav_sim::world::clipmap`: levels in snapped boxes,
+    /// the seams' band), which is the control. `CAV_CUT=1` or [`crate::Engine::set_cut`] turns it on.
     pub use_cut: bool,
-    /// Each camera pane's cut (the nodes it wants and the renderer draws), and what is not yet known
-    /// of it ([`Self::step`] makes it).
+    /// Each camera pane's cut and handover, and what is not yet known of it ([`Self::step`] makes it).
     cuts: cuts::PaneCuts,
-    /// Whether a step changed a pane's cut: the engine asks again ([`Self::take_cut_dirty`]).
+    /// Non-cut wants from the last refresh (tower neighbourhood chunks and tower `LodView` lists),
+    /// kept so [`Self::sync_cut_wants`] can merge them with each step's handover wants.
+    non_cut_wants: Vec<(Want, f64)>,
+    /// Whether a step changed a pane's cut or handover: the engine asks again ([`Self::take_cut_dirty`]).
     cut_dirty: bool,
-    /// What the last refresh wanted (and kept standing): something made after the camera moved on
-    /// is let go when it arrives.
+    /// What the last refresh or handover step kept resident or queued: something made after the
+    /// camera moved on is let go when it arrives.
     keep: HashSet<Want>,
 }
 
@@ -263,7 +250,7 @@ impl Streaming {
         }
         if let Some(cells) = self.frame.chunks.get(&key) {
             ChunkLookup::Occupied(cells)
-        } else if self.known_empty.contains(&(0, key)) {
+        } else if self.frame.empty.contains(&(0, key)) {
             ChunkLookup::Empty
         } else {
             ChunkLookup::Missing
@@ -273,13 +260,6 @@ impl Streaming {
     /// What streaming has said since it was last asked; taken once.
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
-    }
-
-    /// How many resident chunks and bricks are held only as stand-ins (no longer wanted, kept
-    /// until what they stand in for is made).
-    #[must_use]
-    pub fn standing(&self) -> usize {
-        self.standing.len()
     }
 
     /// What the cuts have learnt of the world ([`CutMemory`]), to hand to a run of the same world
@@ -302,12 +282,49 @@ impl Streaming {
         self.queue.len() + self.in_flight().len() + self.cuts.provisional() as usize
     }
 
-    /// Pane `pane`'s cut: the nodes its camera draws of the world and the streaming wants,
-    /// `(level, key)` (`cav_sim::world::cut`, a partition of the world's matter); `None` for a pane
-    /// that takes none (a LOD view's, a scene with no world, [`Self::use_cut`] off).
+    /// Pane `pane`'s cut: the nodes its camera wants drawn of the world, `(level, key)`
+    /// (`cav_sim::world::cut`, a partition of the world's matter); `None` for a pane that takes
+    /// none (a LOD view's, a scene with no world, [`Self::use_cut`] off).
     #[must_use]
     pub fn cut_list(&self, pane: usize) -> Option<&[Entry]> {
         self.cuts.list(pane)
+    }
+
+    /// Pane `pane`'s streaming-side [`cav_sim::world::handover::Handover::drawn`] partition, or
+    /// `None` when the pane takes no cut (`TASK-S25-64`).
+    #[must_use]
+    pub fn handover_drawn(&self, pane: usize) -> Option<Vec<Entry>> {
+        self.cuts.handover_drawn(pane)
+    }
+
+    /// Pane `pane`'s [`cav_sim::world::lod_view::CutHandover`] payload for the renderer's own
+    /// [`cav_sim::world::handover::Handover`], or `None` when the pane takes no cut (`TASK-S25-64`).
+    #[must_use]
+    pub fn cut_handover(&self, pane: usize) -> Option<cav_sim::world::lod_view::CutHandover> {
+        self.cuts.handover_frame(pane)
+    }
+
+    /// Rule switches of the cameras' cuts ([`cav_sim::world::cut::CutOptions`]).
+    #[must_use]
+    pub const fn cut_options(&self) -> cav_sim::world::cut::CutOptions {
+        self.cuts.options
+    }
+
+    /// Mutable rule switches of the cameras' cuts (for test control arms: e.g. hysteresis off).
+    pub const fn cut_options_mut(&mut self) -> &mut cav_sim::world::cut::CutOptions {
+        &mut self.cuts.options
+    }
+
+    /// Rule switches of the streaming-side [`cav_sim::world::handover::Handover`].
+    #[must_use]
+    pub const fn handover_options(&self) -> cav_sim::world::handover::HandoverOptions {
+        self.cuts.handover_options
+    }
+
+    /// Mutable rule switches of the streaming-side [`cav_sim::world::handover::Handover`] (for test
+    /// control arms: e.g. non-atomic refine or impatient handover).
+    pub const fn handover_options_mut(&mut self) -> &mut cav_sim::world::handover::HandoverOptions {
+        &mut self.cuts.handover_options
     }
 
     /// The largest `τ_eff` over the cameras' cuts, thousandths of a pixel, and whether a node
@@ -317,8 +334,8 @@ impl Streaming {
         self.cuts.tau_eff_milli()
     }
 
-    /// Whether a step changed a cut since this was last asked (taken once): the cameras want
-    /// something else now, so [`Self::refresh_with`] must be asked again.
+    /// Whether a step changed a cut or handover since this was last asked (taken once): the cameras
+    /// want something else now, so [`Self::refresh_with`] or `refresh_lods` must be asked again.
     pub fn take_cut_dirty(&mut self) -> bool {
         std::mem::take(&mut self.cut_dirty)
     }
@@ -329,8 +346,8 @@ impl Streaming {
         self.bytes
     }
 
-    /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `known_empty`,
-    /// `queue`, `standing`, `keep`, `notes`, `asked`).
+    /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `cuts`,
+    /// `queue`, `non_cut_wants`, `keep`, `notes`, `asked`).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
         use cav_prof::memory::hashset_heap_bytes;
@@ -341,9 +358,8 @@ impl Streaming {
         world_bytes
             + self.frame.resident_bytes()
             + self.cuts.resident_bytes()
-            + hashset_heap_bytes::<Want>(self.known_empty.capacity())
             + self.queue.capacity() * size_of::<Want>()
-            + hashset_heap_bytes::<Want>(self.standing.capacity())
+            + self.non_cut_wants.capacity() * size_of::<(Want, f64)>()
             + hashset_heap_bytes::<Want>(self.keep.capacity())
             + notes_bytes
             + self.asked.capacity() * size_of::<u64>()
@@ -374,20 +390,26 @@ impl Streaming {
         contents: &[PaneContent],
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
+        let preserved_cuts = || {
+            let mut c = cuts::PaneCuts::default();
+            c.options = self.cuts.options;
+            c.handover_options = self.cuts.handover_options;
+            c.budget = self.cuts.budget;
+            c
+        };
         let Some(world_spec) = &spec.world else {
             self.maker.take();
-            let (without_stand_ins, background) = (self.without_stand_ins, self.background);
-            let stand_ins_go_when_handed_out = self.stand_ins_go_when_handed_out;
+            let background = self.background;
             let levels_to_the_edge = self.levels_to_the_edge;
             let use_cut = self.use_cut;
+            let cuts = preserved_cuts();
             *self = Self {
                 cache: self.cache.take(),
                 caps: self.caps,
-                without_stand_ins,
                 background,
-                stand_ins_go_when_handed_out,
                 levels_to_the_edge,
                 use_cut,
+                cuts,
                 ..Self::default()
             };
             return;
@@ -396,86 +418,100 @@ impl Streaming {
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             self.maker.take();
             let cache = self.cache.take();
+            let cuts = preserved_cuts();
             *self = Self {
                 cache,
                 caps: self.caps,
-                without_stand_ins: self.without_stand_ins,
                 background: self.background,
-                stand_ins_go_when_handed_out: self.stand_ins_go_when_handed_out,
                 levels_to_the_edge: self.levels_to_the_edge,
                 use_cut: self.use_cut,
+                cuts,
                 ..Self::default()
             };
             self.world = Some((hash, Arc::new(World::new(world_spec))));
         }
         let Some((_, world)) = &self.world else { return };
+        let world = Arc::clone(world);
         let Some(extent) = world.extent() else {
             self.frame = WorldFrame { grid: Some(world.grid), world: hash, ..WorldFrame::default() };
             return;
         };
         let grid = world.grid;
         let n = ring(world_spec.lod.error_px);
-        // A camera pane draws the cut (`TASK-S25-63`) unless a LOD view names its list or the clipmap
-        // is asked for (the control): its list is wanted below, and its clipmap is not.
+        // A camera pane draws the cut + handover (`TASK-S25-63`, `TASK-S25-64`) unless a LOD view
+        // names its list or the clipmap is asked for (the control).
         let cut_changed = if !self.use_cut {
-            self.cuts = cuts::PaneCuts::default();
+            let mut c = cuts::PaneCuts::default();
+            c.options = self.cuts.options;
+            c.handover_options = self.cuts.handover_options;
+            c.budget = self.cuts.budget;
+            self.cuts = c;
             false
         } else {
-            self.cuts.refresh(world, world_spec.lod.error_px, views, contents, |pane| {
+            self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |pane| {
                 lists.get(pane).is_none_or(Option::is_none)
                     && views.get(pane).is_some_and(|v| v.lod_view.is_camera())
             })
         };
         self.cut_dirty |= cut_changed;
-        let with_cuts: Vec<Option<&[Entry]>> = (0..views.len().max(lists.len()))
-            .map(|pane| lists.get(pane).copied().flatten().or_else(|| self.cuts.list(pane)))
-            .collect();
-        let lists = &with_cuts[..];
-        // Every camera, and the levels enough for the farthest of them to see the whole world.
+        // Every non-cut camera, and the levels enough for the farthest of them to see the whole world.
         let centres: Vec<Vec3> = views
             .iter()
             .zip(contents)
             .enumerate()
-            .filter(|(pane, (_, c))| **c == PaneContent::Scene && self.cuts.list(*pane).is_none())
+            .filter(|(pane, (_, c))| {
+                **c == PaneContent::Scene
+                    && self.cuts.list(*pane).is_none()
+                    && lists.get(*pane).is_none_or(Option::is_none)
+            })
             .map(|(_, (v, _))| lod_centre(v))
             .collect();
         let band = !self.levels_to_the_edge;
         let count = centres.iter().map(|c| level_count_with(&grid, &extent, *c, n, band)).max().unwrap_or(1);
-        // The same boxes and towers as last time: nothing to do (a camera moving inside its
+        // The same boxes, cuts and towers as last time: nothing to do (a camera moving inside its
         // chunk, or a command that is not about the world).
-        let mut asked = vec![hash, n as u64, u64::from(count)];
+        let hash_entry = |(l, k): &(u8, ChunkKey)| {
+            (u64::from(*l) << 56)
+                ^ ((k.x as u64 & 0xf_ffff) << 36)
+                ^ ((k.y as u64 & 0xf_ffff) << 16)
+                ^ (k.z as u64 & 0xffff)
+        };
+        let mut asked = vec![hash, n as u64, u64::from(count), u64::from(self.use_cut)];
         for centre in &centres {
             for level in levels(&grid, *centre, n, count) {
                 asked.extend(level.lo.iter().map(|v| *v as u64));
             }
         }
-        for (n, tower) in spec.array.towers.iter().enumerate() {
+        for (n_t, tower) in spec.array.towers.iter().enumerate() {
             asked.extend(tower.position.map(f64::to_bits));
-            asked.push(spec.array.instrument_of(n).tower_height.to_bits());
+            asked.push(spec.array.instrument_of(n_t).tower_height.to_bits());
         }
         asked.push(world_spec.stream.tower_radius.to_bits());
         for list in lists.iter().flatten() {
             asked.push(list.len() as u64);
-            asked.extend(list.iter().map(|(l, k)| {
-                (u64::from(*l) << 56)
-                    ^ ((k.x as u64 & 0xf_ffff) << 36)
-                    ^ ((k.y as u64 & 0xf_ffff) << 16)
-                    ^ (k.z as u64 & 0xffff)
-            }));
+            asked.extend(list.iter().map(hash_entry));
         }
-        if asked == self.asked {
+        for pane in 0..views.len() {
+            if let Some(cut) = self.cuts.list(pane) {
+                asked.push(cut.len() as u64);
+                asked.extend(cut.iter().map(hash_entry));
+            }
+            if let Some(needed) = self.cuts.needed(pane) {
+                asked.push(needed.len() as u64);
+                asked.extend(needed.iter().map(hash_entry));
+            }
+        }
+        if !cut_changed && asked == self.asked {
             return;
         }
         cav_prof::span!(L1, "stream.refresh");
         self.asked = asked;
-        let mut wanted: BTreeMap<Want, f64> = BTreeMap::new();
+        let mut non_cut: BTreeMap<Want, f64> = BTreeMap::new();
         let mut want = |what: Want, distance: f64| {
-            let entry = wanted.entry(what).or_insert(distance);
+            let entry = non_cut.entry(what).or_insert(distance);
             *entry = entry.min(distance);
         };
-        // Each in the order it matters to the picture: its distance in its own level's bricks
-        // (a coarse brick far away is as urgent as a chunk near by), and only where some piece
-        // may have matter.
+        // Non-cut camera panes (`use_cut == false`): clipmap boxes, nearest first.
         for centre in &centres {
             for level in levels(&grid, *centre, n, count) {
                 let range = grid.bricks_of(level.level, &extent);
@@ -489,7 +525,7 @@ impl Streaming {
                 }
             }
         }
-        // The panes that draw a tower's cut: its entries (chunks at level 0, bricks above).
+        // The panes that draw an explicit tower LOD view (`lists[pane]`): its entries.
         for (pane, list) in lists.iter().enumerate() {
             let (Some(list), Some(view)) = (list, views.get(pane)) else { continue };
             let centre = lod_centre(view);
@@ -501,9 +537,9 @@ impl Streaming {
             }
         }
         let radius = world_spec.stream.tower_radius;
-        for (n, tower) in spec.array.towers.iter().enumerate() {
+        for (n_t, tower) in spec.array.towers.iter().enumerate() {
             let base = Vec3::from_array(tower.position);
-            let top = base + Vec3::new(0.0, 0.0, spec.array.instrument_of(n).tower_height);
+            let top = base + Vec3::new(0.0, 0.0, spec.array.instrument_of(n_t).tower_height);
             let reach = cav_core::voxel::Aabb::new(base, top).grown(radius);
             if !reach.overlaps(&extent) {
                 continue;
@@ -522,46 +558,53 @@ impl Streaming {
                 }
             }
         }
-        let mut wanted: Vec<(Want, f64)> = wanted.into_iter().collect();
-        wanted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        let most = self.caps.resident;
-        // What is wanted and not yet resident: the queue below. What is resident and no longer
-        // wanted but overlaps some of it stays, standing in for it until it is made (the stand-in
-        // rule): its room is taken from the farthest wanted when the cap binds (a hole near the
-        // camera is worse than a far brick made later), at most half the cap; the rest is dropped.
-        let resident_now = |w: &Want| {
-            if w.0 == 0 { self.frame.chunks.contains_key(&w.1) } else { self.frame.bricks.contains_key(w) }
-        };
-        self.standing = if self.without_stand_ins {
-            HashSet::new()
+        self.non_cut_wants = non_cut.into_iter().collect();
+        self.non_cut_wants.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+
+        self.full = false;
+        self.frame.grid = Some(grid);
+        self.frame.colours.clone_from(&world.colours);
+        self.frame.glow.clone_from(&world.glow);
+        self.frame.ring = n;
+        self.frame.levels = count;
+        self.frame.extent = Some(extent);
+        self.frame.world = hash;
+
+        if self.use_cut {
+            self.sync_cut_wants(&world, true, false, true);
         } else {
-            let first: HashSet<Want> = wanted.iter().take(most).map(|(w, _)| *w).collect();
-            let unready = wanted
+            let mut wanted = self.non_cut_wants.clone();
+            let most = self.caps.resident;
+            if wanted.len() > most {
+                // The towers' chunks are wanted at distance 0, so they are the last to go.
+                self.notes.push(format!(
+                    "the world's cameras and towers want {} chunks and bricks; the {most} that matter most are kept",
+                    wanted.len()
+                ));
+                wanted.truncate(most);
+            }
+            let keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
+            self.retain_resident(&keep);
+            let in_flight = self.in_flight();
+            self.queue = wanted
                 .iter()
-                .take(most)
                 .map(|(w, _)| *w)
-                .filter(|w| !resident_now(w) && !self.known_empty.contains(w));
-            let unwanted = self
-                .frame
-                .chunks
-                .keys()
-                .map(|k| (0, *k))
-                .chain(self.frame.bricks.keys().copied())
-                .filter(|w| !first.contains(w));
-            stand_ins(unready, unwanted).into_iter().take(most / 2).collect()
-        };
-        let room = most - self.standing.len();
-        if wanted.len() > room {
-            // The towers' chunks are wanted at distance 0, so they are the last to go.
-            self.notes.push(format!(
-                "the world's cameras and towers want {} chunks and bricks; the {room} that matter most are kept",
-                wanted.len()
-            ));
-            wanted.truncate(room);
+                .filter(|w| !self.is_resident(w) && !self.frame.empty.contains(w) && !in_flight.contains(w))
+                .collect();
+            self.keep = keep;
+            self.frame.waiting = self.queue.iter().copied().collect();
+            self.frame.waiting.extend(in_flight.iter().filter(|w| self.keep.contains(w)));
+            self.frame.pending = self.frame.waiting.len();
         }
-        let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
-        keep.extend(self.standing.iter().copied());
-        // Drop what is no longer wanted.
+        self.sample_gauges();
+    }
+
+    fn is_resident(&self, w: &Want) -> bool {
+        if w.0 == 0 { self.frame.chunks.contains_key(&w.1) } else { self.frame.bricks.contains_key(w) }
+    }
+
+    /// Drops resident chunks and bricks not in `keep`, updating [`Self::bytes`].
+    fn retain_resident(&mut self, keep: &HashSet<Want>) {
         let mut freed = 0usize;
         self.frame.chunks.retain(|key, cells| {
             let stays = keep.contains(&(0, *key));
@@ -578,35 +621,145 @@ impl Streaming {
             stays
         });
         self.bytes -= freed.min(self.bytes);
-        self.full = false;
-        let resident = |w: &Want| {
-            if w.0 == 0 { self.frame.chunks.contains_key(&w.1) } else { self.frame.bricks.contains_key(w) }
+    }
+
+    /// Steps each active cut pane's [`cav_sim::world::handover::Handover`] (`TASK-S25-64`):
+    /// `Handover::drawn` stays resident (`distance = -1.0`, ahead of everything else) and
+    /// `Step::waiting` drives [`Self::queue`] nearest first alongside [`Self::non_cut_wants`].
+    fn sync_cut_wants(
+        &mut self,
+        world: &World,
+        check_gpu: bool,
+        keep_settled_ancestors: bool,
+        emit_cap_note: bool,
+    ) {
+        let grid = world.grid;
+        let handover_changed = {
+            let chunks = &self.frame.chunks;
+            let bricks = &self.frame.bricks;
+            let empty = &self.frame.empty;
+            self.cuts.step_handover(check_gpu, |w| {
+                let resident = if w.0 == 0 { chunks.contains_key(&w.1) } else { bricks.contains_key(&w) };
+                resident || empty.contains(&w)
+            })
         };
+        self.cut_dirty |= handover_changed;
+
+        let mut wanted_map: BTreeMap<Want, f64> = BTreeMap::new();
+        let mut want = |what: Want, distance: f64| {
+            let entry = wanted_map.entry(what).or_insert(distance);
+            *entry = entry.min(distance);
+        };
+        for &(w, d) in &self.non_cut_wants {
+            want(w, d);
+        }
+        let mut pane = 0;
+        while let Some(drawn) = self.cuts.handover_drawn(pane) {
+            for w in drawn {
+                if world.reaches(&grid.brick_box(w.0, w.1)) {
+                    want(w, -1.0);
+                }
+            }
+            if let Some(on_gpu) = self.cuts.gpu_drawn(pane) {
+                for w in on_gpu {
+                    if world.reaches(&grid.brick_box(w.0, w.1)) {
+                        want(w, -1.0);
+                    }
+                }
+            }
+            if let Some((waiting, centre)) = self.cuts.handover_waiting(pane) {
+                for &w in waiting {
+                    let boxed = grid.brick_box(w.0, w.1);
+                    if world.reaches(&boxed) {
+                        want(w, (boxed.centre() - centre).length() / grid.brick_side(w.0));
+                    }
+                }
+            }
+            pane += 1;
+        }
+        let mut wanted: Vec<(Want, f64)> = wanted_map.into_iter().collect();
+        wanted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let most = self.caps.resident;
+        if wanted.len() > most {
+            if emit_cap_note {
+                self.notes.push(format!(
+                    "the world's cameras and towers want {} chunks and bricks; the {most} that matter most are kept",
+                    wanted.len()
+                ));
+            }
+            wanted.truncate(most);
+        }
+        let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
+        if keep_settled_ancestors {
+            keep.extend(self.frame.bricks.keys().copied());
+        }
+        // Keep already-resident siblings/targets of an in-progress atomic refine or coarsen so a
+        // child or parent built ahead of its siblings is not evicted before the rest arrive; once
+        // the transition completes (`drawn` reaches `cut_list`), no extra ancestors or siblings
+        // match and only the cut's drawn partition remains resident.
+        let mut pane = 0;
+        while let Some(drawn) = self.cuts.handover_drawn(pane) {
+            let cut_list = self.cuts.list(pane).unwrap_or(&[]);
+            let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
+            let refining_parents: HashSet<Want> = drawn
+                .iter()
+                .copied()
+                .filter(|&(dl, dk)| {
+                    dl > 0
+                        && cut_list
+                            .iter()
+                            .any(|&(cl, ck)| cl < dl && cav_sim::world::clipmap::ancestor(cl, ck, dl) == dk)
+                        && needed_list
+                            .iter()
+                            .any(|&(nl, nk)| nl < dl && cav_sim::world::clipmap::ancestor(nl, nk, dl) == dk)
+                })
+                .collect();
+            for &k in self.frame.chunks.keys() {
+                if keep.len() < most && refining_parents.contains(&(1, k.parent())) {
+                    keep.insert((0, k));
+                }
+            }
+            for &w in self.frame.bricks.keys() {
+                if keep.len() >= most {
+                    break;
+                }
+                let child_of_refining = refining_parents.contains(&(w.0 + 1, w.1.parent()));
+                let coarsening_target = drawn
+                    .iter()
+                    .any(|&(dl, dk)| dl < w.0 && cav_sim::world::clipmap::ancestor(dl, dk, w.0) == w.1)
+                    && cut_list
+                        .iter()
+                        .any(|&(cl, ck)| cl >= w.0 && cav_sim::world::clipmap::ancestor(w.0, w.1, cl) == ck);
+                if child_of_refining || coarsening_target {
+                    keep.insert(w);
+                }
+            }
+            pane += 1;
+        }
+        self.retain_resident(&keep);
+        if self.full {
+            self.queue.clear();
+            self.frame.waiting.clear();
+            self.frame.pending = 0;
+            self.keep = keep;
+            return;
+        }
         let in_flight = self.in_flight();
         self.queue = wanted
             .iter()
             .map(|(w, _)| *w)
-            .filter(|w| !resident(w) && !self.known_empty.contains(w) && !in_flight.contains(w))
+            .filter(|w| !self.is_resident(w) && !self.frame.empty.contains(w) && !in_flight.contains(w))
             .collect();
         self.keep = keep;
-        self.frame.grid = Some(grid);
-        self.frame.colours.clone_from(&world.colours);
-        self.frame.glow.clone_from(&world.glow);
-        self.frame.ring = n;
-        self.frame.levels = count;
-        self.frame.extent = Some(extent);
-        self.frame.world = hash;
         self.frame.waiting = self.queue.iter().copied().collect();
-        // What is being made for the camera is waiting too; what it no longer wants is not.
         self.frame.waiting.extend(in_flight.iter().filter(|w| self.keep.contains(w)));
         self.frame.pending = self.frame.waiting.len();
-        self.sample_gauges();
     }
 
     fn sample_gauges(&self) {
         cav_prof::gauge!("gauge.stream_queue", self.frame.pending as f64);
         cav_prof::gauge!("gauge.stream_resident_bytes", self.bytes as f64);
-        cav_prof::gauge!("gauge.stream_standing", self.standing.len() as f64);
+        cav_prof::gauge!("gauge.handover_held", self.cuts.held() as f64);
     }
 
     /// Whether chunks and bricks are made on threads of their own, natively (the engine's
@@ -635,18 +788,22 @@ impl Streaming {
     /// within `milliseconds` (reading the region cache on this thread); with `milliseconds`
     /// infinite and something in flight, it waits for one to arrive (a load made whole).
     pub fn step(&mut self, most: usize, milliseconds: f64) -> bool {
+        let infinite = milliseconds.is_infinite();
+        let settle = infinite && most >= MAX_BUILDS_PER_POLL;
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
-        self.cut_dirty |= if milliseconds.is_infinite() {
-            self.cuts.complete()
-        } else {
-            self.cuts.step(milliseconds.min(STEP_MILLISECONDS))
-        };
+        self.cut_dirty |=
+            if infinite { self.cuts.complete() } else { self.cuts.step(milliseconds.min(STEP_MILLISECONDS)) };
         // Taken out while it is used, so that the rest of `self` can change; put back below.
         let Some((hash, world)) = self.world.take() else { return false };
+        let check_gpu = !settle;
+        let keep_ancestors = settle && self.cuts.any_gpu_attached();
+        if self.use_cut {
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+        }
         let changed = if self.background {
-            self.hand_out(hash, &world, most, milliseconds)
+            self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
-            self.make(hash, &world, most, milliseconds)
+            self.make(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         };
         self.world = Some((hash, world));
         self.sample_gauges();
@@ -654,13 +811,22 @@ impl Streaming {
     }
 
     /// The background step: what has been made taken in, what is queued handed out.
-    fn hand_out(&mut self, hash: u64, world: &Arc<World>, most: usize, milliseconds: f64) -> bool {
+    fn hand_out(
+        &mut self,
+        hash: u64,
+        world: &Arc<World>,
+        most: usize,
+        milliseconds: f64,
+        check_gpu: bool,
+        keep_ancestors: bool,
+    ) -> bool {
         let started = web_time::Instant::now();
         if self.maker.as_ref().is_none_or(|m| m.hash != hash) {
             let cache = self.cache.clone();
             self.maker = Some(maker::Maker::new(hash, Arc::clone(world), cache, cav_sim::read::threads()));
         }
         let mut changed = false;
+        let mut took_any = false;
         // Taken in: everything done (a hash map insert each, and the region cache's write).
         let wait = milliseconds.is_infinite();
         let done = self.maker.as_mut().map(|m| m.done(wait)).unwrap_or_default();
@@ -671,7 +837,13 @@ impl Streaming {
                 cav_prof::count!(state, "stream.let_go", 1);
                 continue; // the camera has moved on
             }
+            took_any = true;
             changed |= self.take(hash, &world.grid, want, made);
+        }
+        if self.use_cut && took_any {
+            let before_bytes = self.bytes;
+            self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+            changed |= self.bytes != before_bytes;
         }
         // The cache's notes, when no thread holds it (the frame never waits for a file).
         if let Some(note) = self.cache.as_ref().and_then(|c| c.try_lock().ok().and_then(|mut c| c.note())) {
@@ -692,7 +864,7 @@ impl Streaming {
             }
         }
         self.frame.pending = self.queue.len() + self.maker.as_ref().map_or(0, |m| m.in_flight.len());
-        changed | self.let_stand_ins_go()
+        changed
     }
 
     /// Takes in one thing made: resident (or remembered empty, or its refusal said), the region
@@ -746,7 +918,15 @@ impl Streaming {
         }
     }
 
-    fn make(&mut self, hash: u64, world: &World, most: usize, milliseconds: f64) -> bool {
+    fn make(
+        &mut self,
+        hash: u64,
+        world: &World,
+        most: usize,
+        milliseconds: f64,
+        check_gpu: bool,
+        keep_ancestors: bool,
+    ) -> bool {
         let started = web_time::Instant::now();
         let mut changed = false;
         let mut left = most.min(MAX_BUILDS_PER_POLL);
@@ -810,36 +990,21 @@ impl Streaming {
                     changed |= self.take(hash, &world.grid, want, made);
                 }
             }
+            if self.use_cut && self.queue.is_empty() && left > 0 {
+                let before_bytes = self.bytes;
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                changed |= self.bytes != before_bytes;
+            }
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
         }
-        self.frame.pending = self.queue.len();
-        changed | self.let_stand_ins_go()
-    }
-
-    /// Drops the stand-ins (`standing`) that no longer stand in for anything waiting. True when
-    /// one went.
-    fn let_stand_ins_go(&mut self) -> bool {
-        if self.standing.is_empty() {
-            return false;
+        if self.use_cut {
+            let before_bytes = self.bytes;
+            self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+            changed |= self.bytes != before_bytes;
+        } else {
+            self.frame.pending = self.queue.len();
         }
-        // Waiting: what is queued, and what is being made on the background threads for what is
-        // still wanted (the S25 interim review's I1: counting the queue alone let a stand-in go
-        // the step its region was handed to a thread, a hole until it came back).
-        let in_flight = if self.stand_ins_go_when_handed_out { HashSet::new() } else { self.in_flight() };
-        let waiting =
-            self.queue.iter().copied().chain(in_flight.into_iter().filter(|w| self.keep.contains(w)));
-        let still: HashSet<Want> = stand_ins(waiting, self.standing.iter().copied()).into_iter().collect();
-        let gone: Vec<Want> = self.standing.iter().filter(|w| !still.contains(w)).copied().collect();
-        for want in &gone {
-            let freed = if want.0 == 0 {
-                self.frame.chunks.remove(&want.1).map_or(0, |c| c.bytes())
-            } else {
-                self.frame.bricks.remove(want).map_or(0, |b| b.bytes())
-            };
-            self.bytes -= freed.min(self.bytes);
-        }
-        self.standing = still;
-        !gone.is_empty()
+        changed
     }
 
     /// Whether `more` bytes fit under the bytes cap. When they do not, nothing more is made until
@@ -878,10 +1043,10 @@ impl Streaming {
     }
 
     fn forget_empty(&mut self, what: Want) {
-        if self.known_empty.len() >= MAX_KNOWN_EMPTY {
-            self.known_empty.clear();
+        if self.frame.empty.len() >= MAX_KNOWN_EMPTY {
+            self.frame.empty.retain(|w| self.keep.contains(w));
         }
-        self.known_empty.insert(what);
+        self.frame.empty.insert(what);
     }
 }
 
@@ -1095,49 +1260,81 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stand_in_stays_while_its_region_is_made_off_the_frame() {
-        // The S25 interim review's I1: natively, what is handed to a background thread is still
-        // waiting, so no stand-in goes while something it stands in for is queued or in flight.
-        // The camera comes down over the ground (coarse bricks kept as stand-ins for the finer
-        // chunks now wanted) and the streaming is stepped until nothing waits: at every step, each
-        // stand-in let go has nothing it covers waiting. Control: letting a stand-in go when what
-        // it covers is handed out lets some go with their regions still in flight.
-        let mut spec = cav_sim::dev::stress_1e10();
-        spec.world.as_mut().unwrap().lod.error_px = 32.0;
+    fn the_handover_keeps_drawn_nodes_resident_while_children_are_made_off_the_frame() {
+        // Criteria (`TASK-S25-64`, written before measuring): as a camera on the cut descends from
+        // 400 m to 12 m with background maker threads running (`set_background(true)`, 1 build a
+        // step), at EVERY step until `pending() == 0`:
+        //   (1) `Coverage::defects` on `handover_drawn(0)` is `(0, 0)` (0 holes, 0 overlaps),
+        //   (2) `unbalanced` on `handover_drawn(0)` is `0`,
+        //   (3) every node in `handover_drawn(0)` is resident in `frame` (or verified empty in
+        //       `frame.empty`) — no parent node is let go while any sibling child is still queued
+        //       or in flight on a background thread.
+        // Controls:
+        //   - non-atomic refine (`HandoverOptions { atomic: false, .. }`) drops a parent as soon as
+        //     one child arrives while siblings are still queued/in-flight -> `holes > 0`,
+        //   - impatient handover (`HandoverOptions { wait: false, .. }`) draws unresident nodes
+        //     before background makers finish -> `unready > 0`.
+        use cav_sim::world::handover::{Coverage, HandoverOptions, unbalanced};
+        let spec = cut_spec();
         let contents = [PaneContent::Scene];
-        let mut early = Vec::new();
-        for control in [false, true] {
-            let mut s = Streaming::default();
+        let high = [view_above([5.0, 5.0, 0.0], 3000.0)];
+        let low = [view_above([5.0, 5.0, 0.0], 12.0)];
+
+        let run_descent = |opts: HandoverOptions| -> (u64, u64, u64, u64) {
+            let mut s = Streaming { use_cut: true, ..Streaming::default() };
+            *s.handover_options_mut() = opts;
+            s.refresh(&spec, &high, &contents);
+            settle_cut(&mut s, &spec, &high, &contents);
             s.set_background(true);
-            s.stand_ins_go_when_handed_out = control;
-            s.refresh(&spec, &[view_above([300.0, 0.0, 0.0], 400.0)], &contents);
-            settle(&mut s);
-            s.refresh(&spec, &[view_above([300.0, 0.0, 0.0], 4.0)], &contents);
-            assert!(s.standing() > 0, "the camera's descent keeps stand-ins");
-            let mut gone_early = 0;
+            s.refresh(&spec, &low, &contents);
+
+            let (mut holes, mut overlaps, mut bad_balance, mut unready) = (0u64, 0u64, 0u64, 0u64);
             for _ in 0..100_000 {
+                let drawn = s.handover_drawn(0).expect("cut pane has handover");
+                let live = s.cuts.live().expect("live cut");
+                let tree = live.tree();
+                let (h, o) = Coverage::new().defects(&tree, &drawn);
+                holes += h;
+                overlaps += o;
+                bad_balance += unbalanced(&tree, &drawn);
+                let frame = s.frame().unwrap();
+                unready += drawn
+                    .iter()
+                    .filter(|&&(l, k)| {
+                        let res = if l == 0 {
+                            frame.chunks.contains_key(&k)
+                        } else {
+                            frame.bricks.contains_key(&(l, k))
+                        };
+                        !res && !frame.empty.contains(&(l, k))
+                    })
+                    .count() as u64;
+                if s.take_cut_dirty() {
+                    s.refresh(&spec, &low, &contents);
+                }
                 if s.pending() == 0 {
                     break;
                 }
-                let before = s.standing.clone();
-                s.step(MAX_BUILDS_PER_POLL, 1.0);
-                let waiting: Vec<Want> = s
-                    .queue
-                    .iter()
-                    .copied()
-                    .chain(s.in_flight().into_iter().filter(|w| s.keep.contains(w)))
-                    .collect();
-                for gone in before.difference(&s.standing) {
-                    if !stand_ins(waiting.iter().copied(), [*gone]).is_empty() {
-                        gone_early += 1;
-                    }
-                }
+                s.step(1, 1.0);
             }
-            assert_eq!(s.pending(), 0);
-            early.push(gone_early);
-        }
-        assert_eq!(early[0], 0, "a stand-in went while what it covers was still waiting");
-        assert!(early[1] > 0, "the control: the old rule lets some go early: {early:?}");
+            assert_eq!(s.pending(), 0, "descent must settle");
+            (holes, overlaps, bad_balance, unready)
+        };
+
+        let good = run_descent(HandoverOptions::default());
+        assert_eq!(good, (0, 0, 0, 0), "atomic handover had defects during background descent: {good:?}");
+
+        let non_atomic = run_descent(HandoverOptions { atomic: false, ..HandoverOptions::default() });
+        assert!(
+            non_atomic.0 > 0,
+            "control (non-atomic refine) must open partition holes during background descent: {non_atomic:?}"
+        );
+
+        let impatient = run_descent(HandoverOptions { wait: false, ..HandoverOptions::default() });
+        assert!(
+            impatient.3 > 0,
+            "control (wait = false) must put unresident nodes in drawn during background descent: {impatient:?}"
+        );
     }
 
     #[test]
@@ -1185,24 +1382,18 @@ pub(crate) mod tests {
         assert!(near_camera > 10 && !frame.bricks.is_empty(), "{near_camera}");
         assert!(frame.chunks.len() + frame.bricks.len() <= MAX_RESIDENT);
         assert!(streaming.bytes() <= MAX_RESIDENT_BYTES);
-        // Moving the camera drops what it no longer wants, but never a tower's chunks. Since
-        // TASK-S25-17 a chunk no longer wanted stays while it stands in for the coarser bricks
-        // now wanted over it (no hole as the camera leaves); so at once, every one left there is
-        // a stand-in, and once the streaming settles none is left.
+        // Moving the camera on the bare clipmap drops what it no longer wants at once (stand-ins
+        // retired in TASK-S25-64), while never dropping a tower's chunks.
         let moved = view_above([-300.0, 200.0, 0.0], 4.0);
         streaming.refresh(&spec, std::slice::from_ref(&moved), &contents);
-        let left_behind: Vec<ChunkKey> = streaming
+        let left_behind = streaming
             .frame()
             .unwrap()
             .chunks
             .keys()
             .filter(|k| grid.chunk_box(**k).centre().x > 250.0)
-            .copied()
-            .collect();
-        assert!(
-            left_behind.iter().all(|k| streaming.standing.contains(&(0, *k))),
-            "a chunk kept that stands in for nothing"
-        );
+            .count();
+        assert_eq!(left_behind, 0, "clipmap without stand-ins drops unwanted chunks at once");
         assert!(tower_chunks.iter().all(|k| streaming.frame().unwrap().chunks.contains_key(k)));
         settle(&mut streaming);
         let frame = streaming.frame().unwrap();

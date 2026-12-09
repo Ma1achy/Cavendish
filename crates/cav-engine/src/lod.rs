@@ -67,11 +67,20 @@ impl Lods {
         }
     }
 
-    /// Gives each pane's frame the cut its camera draws (`cut(pane)`: the streaming's), or none.
-    pub fn set_cuts(&mut self, mut cut: impl FnMut(usize) -> Option<Vec<crate::world::Entry>>) {
+    /// Gives each pane's frame the cut its camera wants and its [`cav_sim::world::lod_view::CutHandover`]
+    /// payload (`TASK-S25-63`, `TASK-S25-64`), or none.
+    pub fn set_cuts(
+        &mut self,
+        mut cut: impl FnMut(
+            usize,
+        )
+            -> (Option<Vec<crate::world::Entry>>, Option<cav_sim::world::lod_view::CutHandover>),
+    ) {
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             if let Some(frame) = slot {
-                frame.cut = cut(pane);
+                let (list, handover) = cut(pane);
+                frame.cut = list;
+                frame.handover = handover;
             }
         }
     }

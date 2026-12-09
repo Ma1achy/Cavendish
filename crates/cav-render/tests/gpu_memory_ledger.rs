@@ -52,6 +52,7 @@ fn build_world_frame(spec: &SceneSpec) -> WorldFrame {
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),
+        empty: HashSet::new(),
     }
 }
 

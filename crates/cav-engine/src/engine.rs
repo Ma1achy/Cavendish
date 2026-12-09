@@ -1943,7 +1943,9 @@ impl Engine {
     /// than poll. True when the whole of what the cameras and towers want is resident.
     pub fn settle_world(&mut self, patience: std::time::Duration) -> bool {
         let started = web_time::Instant::now();
-        while self.world.pending() > 0 && started.elapsed() < patience {
+        let mut first_cut_step = self.world.use_cut;
+        while (first_cut_step || self.world.pending() > 0) && started.elapsed() < patience {
+            first_cut_step = false;
             if self.world.step(crate::world::MAX_BUILDS_PER_POLL, f64::INFINITY) {
                 self.generation += 1;
             }
@@ -2046,9 +2048,9 @@ impl Engine {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
         self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
-        // The cut each camera draws, for the renderer (the streaming wants the same nodes).
+        // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
-        self.lods.set_cuts(|pane| world.cut_list(pane).map(<[_]>::to_vec));
+        self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));
     }
 
     fn took(&mut self, (signal, reading): (bool, bool)) -> bool {
