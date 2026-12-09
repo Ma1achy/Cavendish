@@ -1565,3 +1565,238 @@ fn the_band_over_the_sky_mask_costs() {
         println!("band {name} {speed}: masked {masked:?}; over the sky mask {open:?}");
     }
 }
+
+/// A measurement of the owner's look report (the town at 400 m, `cav render town --exec "zoom 400"`):
+/// which level and band state the bricks behind the ragged edges of the back buildings are in.
+/// Prints the draw list's bricks on the rays of a block of pixels; `CAV_LOOK_BOX=x0,y0,x1,y1`.
+#[test]
+#[ignore = "a measurement of the town at 400 m, by hand"]
+fn the_town_at_400_m_which_bricks_the_ragged_edges_are() {
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [960u32, 540];
+    let target = PaneTarget::new(gpu, size);
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = 400.0;
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    renderer.world_parts().1.lock().unwrap().dump_frame = true;
+    let mut dump = None;
+    for _ in 0..4 {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw_complete(gpu, &target, frame).unwrap();
+        {
+            let mut w = renderer.world_parts().1.lock().unwrap();
+            dump = w.frame_dump.take().or(dump);
+            w.dump_frame = true;
+        }
+    }
+    let dump = dump.expect("a dump");
+    let mut by_level = std::collections::BTreeMap::<(u8, String, bool), usize>::new();
+    for i in dump.items.iter().filter(|i| i.kind == 'B' && i.in_order) {
+        *by_level.entry((i.level, i.mode.clone(), i.whole)).or_default() += 1;
+    }
+    for ((level, mode, whole), n) in &by_level {
+        println!("LOOK bricks level {level} mode {mode} whole {whole}: {n}");
+    }
+    let (x0, y0, x1, y1) = std::env::var("CAV_LOOK_BOX")
+        .ok()
+        .map(|v| {
+            let n: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+            (n[0], n[1], n[2], n[3])
+        })
+        .unwrap_or((600, 195, 668, 255));
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (_, i) in dump.covering(size, x, y, 0.0) {
+                if i.kind == 'B' && i.in_order && i.quads.unwrap_or(0) > 0 {
+                    let k = format!(
+                        "L{} {:?} side {} mode {} whole {} quads {:?} octants {:08b}",
+                        i.level,
+                        i.key,
+                        i.side,
+                        i.mode,
+                        u8::from(i.whole),
+                        i.quads,
+                        i.octants
+                    );
+                    *seen.entry(k).or_default() += 1;
+                }
+            }
+        }
+    }
+    for (k, n) in &seen {
+        println!("LOOK box ({x0},{y0})-({x1},{y1}) rays {n}: {k}");
+    }
+}
+
+/// A still camera over `town` at `distance` metres for 120 frames (the world made, a frame drawn
+/// each time): the pictures of the frame `early` and of the last, with the seams as `seams` and the
+/// rest rule left out when `never_at_rest`.
+fn still_town(
+    distance: f64,
+    seams: cav_sim::world::clipmap::Seams,
+    never_at_rest: bool,
+    early: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let gpu = Gpu::new().expect("a GPU");
+    let gpu = &gpu;
+    let renderer = Renderer::new(gpu);
+    let size = [960u32, 540];
+    let target = PaneTarget::new(gpu, size);
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = distance;
+    view.seams = seams;
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut streaming = Streaming::default();
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    while streaming.pending() > 0 {
+        streaming.step(usize::MAX, f64::INFINITY);
+    }
+    {
+        let mut world = renderer.world_parts().1.lock().unwrap();
+        world.never_at_rest = never_at_rest;
+        world.meshes_a_frame = Some(PAGE_MESHES);
+    }
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    for f in 1..=120 {
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw(gpu, &target, frame).unwrap();
+        if f == early || f == 120 {
+            let rgba = gpu.read_rgba8(target.texture()).unwrap();
+            if f == early {
+                first = rgba;
+            } else {
+                last = rgba;
+            }
+        }
+    }
+    (first, last)
+}
+
+/// The owner's look report (the town at 400 m, the back buildings' ragged edges): a camera that has
+/// not moved for 120 frames shows no dithered fringe. Its last frame is the frame with every brick
+/// whole (the seams off) byte for byte, so no pixel of a silhouette is a mix of two levels; and the
+/// frame at the start, before the camera has rested, is not (the band is there to see), so the
+/// comparison measures something.
+#[test]
+fn gpu_a_still_camera_shows_no_dithered_fringe() {
+    use cav_sim::world::clipmap::Seams;
+    for distance in [400.0, 150.0] {
+        let (_, whole) = still_town(distance, Seams::Off, false, 2);
+        let (early, rested) = still_town(distance, Seams::Dither, false, 2);
+        let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+        let (early_differs, rested_differs) = (count(&early, &whole), count(&rested, &whole));
+        println!(
+            "still town at {distance} m: before the rest {early_differs} pixels differ, rested {rested_differs}"
+        );
+        assert_eq!(
+            rested_differs, 0,
+            "{distance} m: a rested camera still shows the band: {rested_differs} pixels"
+        );
+        if distance > 300.0 {
+            assert!(early_differs > 0, "{distance} m: the frame before the rest shows no band to remove");
+        }
+    }
+}
+
+/// Its control: with the rest rule left out (`WorldGpu::never_at_rest`) the band is still there
+/// after 120 frames, so the test above fails when a brick at rest is dithered.
+#[test]
+fn gpu_a_still_camera_shows_no_dithered_fringe_control() {
+    use cav_sim::world::clipmap::Seams;
+    let (_, whole) = still_town(400.0, Seams::Off, false, 2);
+    let (_, kept) = still_town(400.0, Seams::Dither, true, 2);
+    let differs = kept.chunks(4).zip(whole.chunks(4)).filter(|(x, y)| x != y).count();
+    println!("still town at 400 m with the band kept: {differs} pixels differ");
+    assert!(differs > 0, "the band at rest is not seen without the rest rule");
+}
+
+/// A one-shot picture (`cav render`, the owner's town at 400 m on the GTX 1660 SUPER: the back
+/// buildings' notched edges) has no transition to show: drawn once, whole, it is the frame with
+/// every brick whole byte for byte. Control: with the rest rule left out
+/// (`WorldGpu::never_at_rest`) the band's speckle is in the same picture.
+#[test]
+fn gpu_a_one_shot_picture_shows_no_dithered_fringe() {
+    use cav_sim::world::clipmap::Seams;
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let size = [960u32, 540];
+    let once = |seams: Seams, never_at_rest: bool| {
+        let gpu = Gpu::new().expect("a GPU");
+        let gpu = &gpu;
+        let renderer = Renderer::new(gpu);
+        let target = PaneTarget::new(gpu, size);
+        let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        view.distance = 400.0;
+        view.seams = seams;
+        let mut bare = spec.clone();
+        bare.array.towers.clear();
+        let mut streaming = Streaming::default();
+        let contents = [PaneContent::Scene];
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+        while streaming.pending() > 0 {
+            streaming.step(usize::MAX, f64::INFINITY);
+        }
+        {
+            let mut world = renderer.world_parts().1.lock().unwrap();
+            world.never_at_rest = never_at_rest;
+            world.at_rest = true;
+        }
+        let frame = cav_render::Frame {
+            scene: &bare,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: None,
+        };
+        renderer.draw_complete(gpu, &target, frame).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let whole = once(Seams::Off, false);
+    let shot = once(Seams::Dither, false);
+    let kept = once(Seams::Dither, true);
+    let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+    println!(
+        "one-shot town at 400 m: {} pixels differ from whole, {} with the band kept",
+        count(&shot, &whole),
+        count(&kept, &whole)
+    );
+    assert_eq!(count(&shot, &whole), 0, "a one-shot picture shows the band");
+    assert!(count(&kept, &whole) > 0, "the control shows no band to remove");
+}

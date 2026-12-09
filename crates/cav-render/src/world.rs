@@ -2162,6 +2162,12 @@ fn promotable_staged_keys(
     keys
 }
 
+/// How many frames running the camera and the world must be the same for the seams' band to go
+/// (half a second at 60 frames a second): the view is at rest, every level swap has finished, and
+/// each brick is drawn whole. The band cross-fades levels while the camera moves; at rest it is
+/// only noise along a coarse silhouette.
+pub const REST_FRAMES: u32 = 30;
+
 /// The one stencil value every ready item and stand-in is given under the control
 /// [`WorldGpu::one_stencil_value`] (the rule of TASK-S25-21). As built, each stand-in region has
 /// its own value ([`stand_in_groups`], TASK-S25-23). The pane's depth format carries the stencil
@@ -2728,6 +2734,16 @@ pub struct WorldGpu {
     /// `depth_far`), so that it draws where nothing ready was drawn too: the pixels a hole shows
     /// are the band's fragments lost to the mask, and the sky's fringe is drawn as well.
     pub band_pass_over_the_sky: bool,
+    /// True when the caller draws a still picture (a one-shot render): at rest from the first
+    /// frame, no brick dithered.
+    pub at_rest: bool,
+    /// For tests, the control of the rest rule: true to keep the seams' band over a camera that
+    /// has not moved (the dithered fringe the owner saw on the town at 400 m).
+    pub never_at_rest: bool,
+    /// How many frames running the camera and the world have been the same ([`REST_FRAMES`]).
+    rest_frames: u32,
+    /// The camera of the last frame, for [`Self::rest_frames`].
+    rest_camera: Option<(cav_core::Vec3, Mat4)>,
     /// How the seam band's shaders skip fragments outside the band (`gpu_the_band_skip_changes_no_pixel`).
     pub band_skip: BandSkip,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
@@ -3189,6 +3205,8 @@ impl WorldGpu {
             band_in_one_pass: self.band_in_one_pass,
             band_pass_skipped: self.band_pass_skipped,
             band_pass_over_the_sky: self.band_pass_over_the_sky,
+            never_at_rest: self.never_at_rest,
+            at_rest: self.at_rest,
             band_skip: self.band_skip,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
@@ -3258,7 +3276,20 @@ impl WorldGpu {
             self.persistent = Some(Persistent::new(gpu, pipelines, arena));
         }
         let levels = levels(&grid, lod_centre(view), frame.ring, frame.levels.max(1));
+        // A camera that has not moved, over a world with nothing left to make, for REST_FRAMES
+        // frames: every transition has finished, so no brick is dithered (the owner's still frame
+        // of the town at 400 m showed the band's speckle along the back buildings' edges).
+        let same = self.rest_camera.is_some_and(|(o, m)| o == camera.origin && m == camera.view_proj)
+            && frame.pending == 0
+            && frame.waiting.is_empty();
+        self.rest_frames = if same { self.rest_frames.saturating_add(1) } else { 0 };
+        self.rest_camera = Some((camera.origin, camera.view_proj));
+        // A picture the caller says is still (`at_rest`: `cav render`, drawn once) has no
+        // transition to show, so it is at rest from its first frame.
+        let at_rest =
+            list.is_none() && !self.never_at_rest && (self.at_rest || self.rest_frames >= REST_FRAMES);
         let blend = list.is_none()
+            && !at_rest
             && view.seams == cav_sim::world::clipmap::Seams::Dither
             && cav_sim::world::clipmap::seam_band(frame.ring).is_some();
         let centre_at = lod_centre(view);
@@ -7093,6 +7124,90 @@ mod tests {
             println!(
                 "MEASURE block {block}: L3 quads in octant 6: {inside}, with an L2 face in their block: {covered}"
             );
+        }
+    }
+
+    /// A measurement, not a guard: the surface error of a coarse brick against the level under it,
+    /// on the real `town` and `terrain` bricks, as a swap would show it (the coordinator's design
+    /// question on PR 370: a once-only swap at the one-pixel error bound, the coarse brick whole).
+    /// For each pair of levels and each way of making a coarse brick, the columns of the coarse
+    /// brick against the columns of its eight children: how far its top stands above theirs, in
+    /// coarse cells (the overhang: a column whose children hold nothing), then at the swap today
+    /// (11.4 finer bricks out, a coarse cell 9.4 px at 1080 rows and 35 degrees) the pixels, and how
+    /// far out the swap would have to be for one pixel, as finer bricks (the ring is capped at 16).
+    #[test]
+    #[ignore = "a measurement of the swap error on town and terrain; run by hand"]
+    fn measure_the_swap_error_of_coarse_bricks() {
+        use cav_sim::world::coarse::CoarseMode;
+        const FOCAL: f64 = 1713.0;
+        for scene in ["town", "terrain"] {
+            let spec = cav_sim::load(scene).expect("a dev scene");
+            for mode in [CoarseMode::AnyCover, CoarseMode::Fraction] {
+                let world =
+                    cav_sim::world::World::new(spec.world.as_ref().expect("a world")).with_coarse_mode(mode);
+                let grid = world.grid;
+                let extent = world.extent().expect("an extent");
+                for fine in 0..4u8 {
+                    let coarse = fine + 1;
+                    // Top of each column (global column at its level -> top in that level's cells).
+                    let tops = |level: u8| -> StdHashMap<(i64, i64), f64> {
+                        let (lo, hi) = grid.bricks_of(level, &extent);
+                        let mut map: StdHashMap<(i64, i64), f64> = StdHashMap::default();
+                        for kz in lo.z..=hi.z {
+                            for ky in lo.y..=hi.y {
+                                for kx in lo.x..=hi.x {
+                                    let key = ChunkKey::new(kx, ky, kz);
+                                    let Some(brick) = world.brick(level, key) else { continue };
+                                    for cy in 0..32u32 {
+                                        for cx in 0..32u32 {
+                                            if let Some(cz) =
+                                                (0..32u32).rev().find(|&cz| brick.get([cx, cy, cz]))
+                                            {
+                                                let top = (kz * 32 + i64::from(cz) + 1) as f64;
+                                                let at = (kx * 32 + i64::from(cx), ky * 32 + i64::from(cy));
+                                                let e = map.entry(at).or_insert(f64::MIN);
+                                                *e = e.max(top);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        map
+                    };
+                    let (fine_tops, coarse_tops) = (tops(fine), tops(coarse));
+                    let (mut n, mut sum, mut worst, mut over, mut above) =
+                        (0usize, 0.0f64, 0.0f64, 0usize, 0usize);
+                    for (&(gx, gy), &top) in &coarse_tops {
+                        let children = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                            .iter()
+                            .filter_map(|(dx, dy)| fine_tops.get(&(2 * gx + dx, 2 * gy + dy)))
+                            .fold(None, |m: Option<f64>, t| Some(m.map_or(*t, |m| m.max(*t))));
+                        n += 1;
+                        match children {
+                            None => over += 1,
+                            Some(t) => {
+                                let dev = (top - t / 2.0).abs();
+                                sum += dev;
+                                worst = worst.max(dev);
+                                above += usize::from(dev > 0.5);
+                            }
+                        }
+                    }
+                    let cell = grid.brick_side(coarse) / 32.0;
+                    let at_swap = 1713.0 / (11.4 * 32.0 * grid.brick_side(fine) / 32.0 / cell);
+                    // One pixel: the distance at which `worst` cells (+ 1 cell where a column overhangs) is a pixel.
+                    let metres = worst.max(if over > 0 { 1.0 } else { 0.0 }) * cell;
+                    let d1 = metres * FOCAL;
+                    println!(
+                        "SWAP {scene} {mode:?} L{fine}->L{coarse}: {n} columns, mean dev {:.2} cells, worst {worst:.2} cells ({:.2} px at today's swap), >0.5 cell {above}, overhang {over} ({:.1} %); one pixel needs {d1:.0} m = {:.0} finer bricks out (ring cap 16)",
+                        sum / (n - over).max(1) as f64,
+                        worst * at_swap,
+                        100.0 * over as f64 / n as f64,
+                        d1 / grid.brick_side(fine)
+                    );
+                }
+            }
         }
     }
 
