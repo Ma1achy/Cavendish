@@ -1462,7 +1462,7 @@
 - id: TASK-S14-14
   milestone: S14
   title: "R3, air coupling (sway.md sections 2.2, 5): the air solver implements the WindField trait; pieces and cloth take their relative velocity from it and the sink term returns their drag to the air; pass: with the air at rest a tree's response equals R2's still-air decay, a steady uniform air equals the analytic wind within 2 %, mass and momentum are conserved by the exchange to 1e-9, bit-identical replays; controls: coupling off equals R2 exactly, a doubled drag doubles the sink within 1 %"
-- id: TASK-S21-17
+- id: TASK-S21-25
   milestone: S21
   title: "Drawing lines and cloth, and drawn equals mass (sway.md sections 2.5, 4): ropes and cables as instanced thin cylinders or ribbons, cloth as a double-sided thin surface, shadows and AO from the rest geometry, the light volume untouched (emissive-light.md no-flicker, measured over 600 frames); pass: a flag's drawn silhouette centroid equals the read's centre of mass of its particles to 1 mm over a flap cycle, the 200-tree town and a field of 1000 flags draw on the 1660 SUPER and in the browser within the S25 frame budget (measured and recorded); controls: drawing from a different time than the read fails the centroid test, sway applied to the light volume flickers"
 - id: TASK-S25-65
