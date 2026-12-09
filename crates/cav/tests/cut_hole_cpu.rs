@@ -73,7 +73,12 @@ fn the_cut_at_frame_130_is_a_partition() {
                         "control: without the finest nodes the rule finds uncovered ground"
                     );
                     if f == 130 {
-                        assert!(past > 0, "{name}: frame 130 shows the world's edge");
+                        // The 50 m world's edge is in view at frame 130; the whole town's is not.
+                        assert_eq!(
+                            past > 0,
+                            name.contains("cut to"),
+                            "{name}: the edge in view at frame 130"
+                        );
                     }
                 }
             }
