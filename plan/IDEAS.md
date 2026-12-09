@@ -804,4 +804,4 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
 - Prague 2021 (Wilkie et al.) tables as an offline reference sky; Haber 2005 or Elek 2010 as twilight comparisons.
 - HDR display output (a wider tone range would change the exposure design).
 - A 3D weather volume for local showers; lightning as an emitter in S21-08's tree.
-
+- Exposure (S21-27): a camera-style `ExposureSpec` (aperture, shutter, ISO) as an alternative authoring of the final EV; the pre-exposure's illuminance law replaced by the atmosphere LUT's own (S21-28, -31) and the Moon's by ROLO; a scotopic weighting that uses the rod response (Kirk and O'Brien 2011) in place of the fixed tint; hysteresis-free automatic pre-exposure from the sky state for the web build.
