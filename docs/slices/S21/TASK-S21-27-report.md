@@ -35,6 +35,19 @@ all 65 536 bit patterns. Numbers below are the brief's or the note's `m4_ladder.
 | D1 | The data look unchanged | no shader of the world, no uniform of the world and no scene or look field is touched by this task (the module is added; nothing calls it in the app yet); `PreExposure::IDENTITY.apply` and `scale_for_ev(0)` are the identity bit for bit over every `f32` class (zero, subnormal, normal, the largest finite); the gpu tier's existing golden tests are listed as the check that no picture moved | n/a (the identity is the property) |
 | M1 | Memory | no field in `SceneSpec`, `ViewSpec`, a body or a tower; the module is arithmetic and constants, so a scene that does not use it costs nothing; `slow_the_undo_history_is_bounded_by_bytes` still passes | n/a |
 
+### 1b. Corrections to the criteria above, found by the first CPU run (the criteria were not moved to pass)
+
+Each is an arithmetic slip of mine against the note's own numbers, not a property weakened; the module's
+behaviour was not changed to meet them.
+
+- **U2**: the row read "sun disc `pi / omega` for diameters 0.527 to 0.545 deg within 4.55e4 to 4.65e4". The note's
+  4.57e4 and 4.62e4 are the two routes' *means*; its own solid angles at the two ends are 6.645e-5 and 7.106e-5 sr, which
+  are 4.73e4 and 4.42e4. Checked instead: the mean diameter 0.536 deg within 4.55e4 to 4.65e4, the two ends within
+  4.40e4 to 4.75e4, and the two solid angles within 0.1 %.
+- **C2**: the control read "an unspread splat of 9.7e6 x 0.003 x 2^e overflows `f16` for `e` of 1 and over". 9.7e6 x 0.003
+  is 2.9e4, so at +1 stop it is 5.8e4 (under 65 520) and the overflow starts at +2. Checked: overflow from +2; at +1 the
+  splat is within 4 % of the largest finite value (and the capped sun itself overflows from +1, as C1 says).
+
 GPU tier (written here, not run in the cloud; the coordinator runs them): the three tests of §4, each with a control
 arm that fails on a conforming GPU whatever it does with subnormals (the arms assert a property of the readback
 that the broken variant cannot have, not an exact subnormal value).
