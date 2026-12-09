@@ -1116,10 +1116,15 @@ impl LightVolume {
             for (k, &t) in touched.iter().enumerate().filter(|(_, t)| **t) {
                 debug_assert!(t);
                 let cells = self.clipmap.resident(k).unwrap_or_else(|| {
-                    fills.iter().filter(|f| usize::from(f.level) == k).fold(fills[0].cells, |a, f| Box3 {
-                        lo: [0, 1, 2].map(|d| a.lo[d].min(f.cells.lo[d])),
-                        hi: [0, 1, 2].map(|d| a.hi[d].max(f.cells.hi[d])),
-                    })
+                    fills
+                        .iter()
+                        .filter(|f| usize::from(f.level) == k)
+                        .map(|f| f.cells)
+                        .reduce(|a, b| Box3 {
+                            lo: [0, 1, 2].map(|d| a.lo[d].min(b.lo[d])),
+                            hi: [0, 1, 2].map(|d| a.hi[d].max(b.hi[d])),
+                        })
+                        .expect("touched implies at least one fill at level k")
                 });
                 self.windows.sync(k, &cells);
                 if self.windows.is_dirty(k) {

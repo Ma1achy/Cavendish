@@ -779,12 +779,6 @@ would help, the slice it belongs to. The builder adds; the owner prunes.
   it changes a cell's value in dense fields (twin and shader alike) so it wants the owner's say. The cut could also
   be spread over several threads of a workgroup (one node's lobes a thread) with the same values.
 
-## From TASK-S21-10 (the light volume on the GPU)
-- Shadows in the fill, once S21-03's occupancy volume is merged: the shader's cut already splits the way the reference does, the rays go through the coarse occupancy.
-- The seam step near a lamp (4.3 % at 1.8 m from the path): a wider ramp or a smaller first-level cell next to emitters.
-- Positions relative to the clipmap box rather than the grid origin, to hold 2^-10 beyond a few kilometres.
-- A cell-granular budget (bytes of fill a frame) shown in the profiler, once S21-11 puts the volume in the app.
-
 ## From the sound research (docs/research/audio.md, 8 Dec 2026)
 - Fill the reverb probe field on the GPU with integer atomics (exact, order-free) once the CPU cost is measured in S31-06.
 - Adaptive rectangular decomposition (ARD) for the low-frequency wave rung, 10 to 100 times cheaper than FDTD in the literature.
