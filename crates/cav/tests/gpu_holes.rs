@@ -99,6 +99,62 @@ fn depth_holes(depth: &[f32], size: [u32; 2]) -> Vec<bool> {
     depth_holes_where(depth, size, |d| d > 0.0)
 }
 
+/// The holes of `mask` that are closed: background pixels with no path of background pixels to the
+/// picture's border (four-connected). A cut-down world ends at its square's edge, so a notch in
+/// that silhouette can have world on all four sides along its row and column yet be open sky; a
+/// real hole in the drawn world is enclosed.
+fn closed_holes(mask: &[bool], rgba: &[u8], size: [u32; 2], sky: [u8; 3]) -> Vec<bool> {
+    let [w, h] = size.map(|v| v as usize);
+    let background = |i: usize| rgba[i * 4..i * 4 + 3] == sky;
+    let mut open = vec![false; w * h];
+    let mut stack: Vec<usize> = (0..w * h)
+        .filter(|i| (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1) && background(*i))
+        .collect();
+    for &i in &stack {
+        open[i] = true;
+    }
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        let near = [
+            (x > 0).then(|| i - 1),
+            (x + 1 < w).then(|| i + 1),
+            (y > 0).then(|| i - w),
+            (y + 1 < h).then(|| i + w),
+        ];
+        for j in near.into_iter().flatten() {
+            if background(j) && !open[j] {
+                open[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    mask.iter().zip(&open).map(|(m, o)| *m && !*o).collect()
+}
+
+#[test]
+fn only_closed_holes_count_in_a_cut_down_world() {
+    // A 9×7 picture of world with a sky pixel inside it that a one-pixel channel (up, then out to
+    // the left edge) joins to the open sky, and another with no channel (closed).
+    let sky = [10, 20, 30];
+    let size = [9u32, 7];
+    let mut rgba = vec![0u8; 9 * 7 * 4];
+    for y in 0..7usize {
+        for x in 0..9usize {
+            let inside = (2..7).contains(&x) && (1..6).contains(&y);
+            let open_pixel = [(3, 3), (3, 2), (3, 1), (2, 1)].contains(&(x, y));
+            let closed_pixel = (x, y) == (5, 4);
+            let hit = (inside && !open_pixel && !closed_pixel) || (x, y) == (3, 0);
+            let c = if hit { [200, 100, 50] } else { sky };
+            rgba[(y * 9 + x) * 4..(y * 9 + x) * 4 + 3].copy_from_slice(&c);
+        }
+    }
+    let mask = holes(&rgba, size, sky);
+    assert!(mask[3 * 9 + 3] && mask[4 * 9 + 5], "both are enclosed along their rows and columns");
+    let closed = closed_holes(&mask, &rgba, size, sky);
+    assert!(closed[4 * 9 + 5], "the sealed pixel is a hole");
+    assert!(!closed[3 * 9 + 3], "control: the pixel joined to the open sky is not");
+}
+
 #[test]
 fn the_detector_finds_a_hole_and_not_the_sky() {
     // A 9×7 picture: a world block with one background pixel inside it (a hole), a notch open to
@@ -429,7 +485,11 @@ fn fly_unbounded(
         let drawn = std::time::Instant::now();
         let rgba = draw(&view, streaming.frame(), streaming.cut_list(0), false);
         draw_s += drawn.elapsed().as_secs_f64();
-        let mask = holes(&rgba, size, sky);
+        let mut mask = holes(&rgba, size, sky);
+        if fixes.cut() {
+            // The cut-down world ends at its edge: only enclosed background is a hole.
+            mask = closed_holes(&mask, &rgba, size, sky);
+        }
         let n = mask.iter().filter(|h| **h).count();
         let open = rgba.chunks(4).filter(|p| p[..3] == sky).count();
         if n > 0 {

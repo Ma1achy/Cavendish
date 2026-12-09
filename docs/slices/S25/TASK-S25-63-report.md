@@ -104,3 +104,6 @@ three speeds (nine flights in one test were three settles). The control tries te
 if none has a hole; it prints `tried`. Expected on the build PC (to be confirmed there): terrain flight
 about 36 s settle + 11 s of frames + draws, about 50 s; town flight about 19 s + 7 s, about 30 s; the page-rate
 tests about 19 s + 3 x 9 s, about 45 s. Each flight prints its phases (`G1 phase: ...`).
+
+## Frame-130 pixel (round 4)
+CPU: the cut at frames 125–135 over the 50 m town is a partition (0 holes, 0 overlaps). The pixel is judged to be the cut-down world's far edge in view at HIGH; cut flights now count only background enclosed by world (`closed_holes`). The `G1 hole:` print remains for confirmation on the PC.
