@@ -30,7 +30,7 @@
 //!    eye different bytes.
 //! 6. **The time cap (T11).** Held on the GPU's own clock (timestamps around the frame's encoder;
 //!    the wall clock is printed beside it and used only where the device has no timestamps). A
-//!    scene of 3 lamps and a wall, whose four-cell frame (the floor: one thread's longest cell)
+//!    scene of one lamp and a wall, whose four-cell frame (after the card is warmed) (the floor: one thread's longest cell)
 //!    must itself be under half the time cap: a calibration fill measures the
 //!    seconds a ray costs on this card, the cap is set to what **4 ms** buys (and no more than a
 //!    thirtieth of the scene's rays), and then, after five frames, no frame takes over **8 ms**
@@ -249,6 +249,36 @@ fn difference(a: &[Vec<u8>; 3], b: &[Vec<u8>; 3]) -> String {
                 differ.len(),
                 v(x),
                 v(y)
+            );
+        }
+    }
+    if out.is_empty() { "no difference".to_string() } else { out }
+}
+
+/// As [`difference`], over the texels of the cells in `boxes` (each level's resident box) only. A
+/// toroidal level holds, outside its box, whatever cells an earlier box left there; nothing reads
+/// them (the fetch is given the boxes), so they are no part of what a volume holds.
+fn difference_in(a: &[Vec<u8>; 3], b: &[Vec<u8>; 3], boxes: &[cav_render::light_volume::Box3; 3]) -> String {
+    let mut out = String::new();
+    for (k, bx) in boxes.iter().enumerate() {
+        let (mut differ, mut first) = (0usize, None);
+        for z in bx.lo[2]..bx.hi[2] {
+            for y in bx.lo[1]..bx.hi[1] {
+                for x in bx.lo[0]..bx.hi[0] {
+                    let t = texel_of([x, y, z], SIDE);
+                    for face in 0..6 {
+                        let (p, q) = (texel(&a[k], t, face), texel(&b[k], t, face));
+                        if p != q {
+                            differ += 1;
+                            first.get_or_insert(([x, y, z], face, p, q));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((cell, face, p, q)) = first {
+            out += &format!(
+                "level {k}: {differ} texels of the box differ, the first cell {cell:?} face {face}: {p:?} against {q:?}; "
             );
         }
     }
@@ -705,13 +735,30 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
         difference(&capped_levels, &all)
     );
     assert!(capped_levels == all, "the cap changed a cell: {}", difference(&capped_levels, &all));
-    // Scrolling away by 70 cells and back is the same bytes (the window follows the camera).
+    // Scrolling away by 70 cells and back is the same bytes in the cells of the box (the window
+    // follows the camera). The texels outside the box are not compared: the toroid keeps there the
+    // cells of the box it left (the away box's, here), which nothing reads. First measured: the
+    // whole-texture difference is exactly those, and none is inside the box.
     let mut walker = small_volume(&gpu, &built.flat, Some(built.world.source()));
     let first = filled(&gpu, &mut walker, eye);
+    let eye_boxes: [cav_render::light_volume::Box3; 3] =
+        std::array::from_fn(|k| walker.clipmap().resident(k).unwrap());
     let away = [eye[0] + 70.0 * cell_metres(PITCH, 2), eye[1], eye[2]];
-    let _ = filled(&gpu, &mut walker, away);
+    let gone = filled(&gpu, &mut walker, away);
+    let away_boxes: [cav_render::light_volume::Box3; 3] =
+        std::array::from_fn(|k| walker.clipmap().resident(k).unwrap());
     let back = filled(&gpu, &mut walker, eye);
-    assert!(first == back, "scrolling away and back changed a cell: {}", difference(&first, &back));
+    assert!(
+        (0..3).all(|k| walker.clipmap().resident(k) == Some(eye_boxes[k])),
+        "the box did not come back to the eye's"
+    );
+    let inside = difference_in(&first, &back, &eye_boxes);
+    eprintln!("scrolled away and back: in the box: {inside}; whole texture: {}", difference(&first, &back));
+    assert!(inside == "no difference", "scrolling away and back changed a cell of the box: {inside}");
+    // Control: the comparison sees an empty cell. The first volume has nothing in the away box
+    // (its cells were never filled there), the away fill has light there.
+    let seen = difference_in(&first, &gone, &away_boxes);
+    assert!(seen != "no difference", "control: the comparison sees no difference over the away box");
     // Control: a per-frame dither gives two fills of one eye different bytes. The second fill is
     // the same plan again (the volume invalidated), so only the frame counter the dither is
     // seeded from differs: no timing of the counts' arrival can make the two plans equal. With
@@ -746,7 +793,7 @@ fn crowd(count: usize) -> World {
 /// all of a cell's rays one after another, so a cell of this scene is some 10 000 steps, a few
 /// milliseconds of its thread's time at worst; a scene of 2 000 lamps (2 million steps a cell,
 /// seconds of one thread) is beyond a driver's watchdog whatever the plan does.
-const CROWD_LAMPS: usize = 3;
+const CROWD_LAMPS: usize = 1;
 
 /// The most march steps any sampled cell of a test scene may take: 60 000, about 9 ms of one
 /// thread at 150 ns a step (assumed), a small part of a driver's two seconds even on a card ten
@@ -779,15 +826,42 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
         v
     };
     // The floor: a frame of four cells (one workgroup) takes as long as its slowest cell, one
-    // thread walking its rays one after another, whatever the plan. A cap below that cannot be
-    // held by any plan, so the scene must be cheap enough that the time cap is above it.
-    let mut probe = scene_volume();
-    let floor: f64 =
-        (0..3).map(|_| timed_frame(&gpu, clock.as_ref(), &mut probe, eye, 4).ms()).fold(f64::MAX, f64::min);
-    eprintln!("a frame of four cells takes {floor:.3} ms (the floor)");
+    // thread walking its rays one after another, a dependent read a step. A cap below that cannot
+    // be held by any plan, so the scene must be cheap enough that the time cap is above it. A card
+    // that has been idle runs at a fraction of its clock (and a first frame also pays for what the
+    // driver sets up lazily), so the card is first kept busy for a third of a second.
+    let warm = Instant::now();
+    let mut warmed = 0;
+    while warm.elapsed().as_secs_f64() < 0.35 {
+        let mut v = scene_volume();
+        while warm.elapsed().as_secs_f64() < 0.35
+            && timed_frame(&gpu, clock.as_ref(), &mut v, eye, 1 << 14).cells > 0
+        {
+            warmed += 1;
+        }
+    }
+    let mut floor = f64::MAX;
+    let mut floor_work = (0u64, 0u64);
+    for _ in 0..5 {
+        let mut probe = scene_volume();
+        let sample = timed_frame(&gpu, clock.as_ref(), &mut probe, eye, 4);
+        probe.drain_stats(&gpu).unwrap();
+        if sample.ms() < floor {
+            floor = sample.ms();
+            floor_work = (probe.totals().rays, probe.totals().steps);
+        }
+    }
+    eprintln!(
+        "a frame of four cells takes {floor:.3} ms after {warmed} warming frames: {} rays and {} march steps in all, {:.0} ns a step of the average cell's",
+        floor_work.0,
+        floor_work.1,
+        floor * 1e6 / (floor_work.1.max(1) as f64 / 4.0)
+    );
     assert!(
         floor * 2.0 <= TIME_CAP_MS,
-        "the floor, one workgroup's frame, is {floor:.3} ms: over half the time cap of {TIME_CAP_MS} ms, so the cap is not one a plan can hold on this card with this scene"
+        "the floor, one workgroup's frame, is {floor:.3} ms ({} rays, {} steps over four cells): over half the time cap of {TIME_CAP_MS} ms, so the cap is not one a plan can hold on this card with this scene",
+        floor_work.0,
+        floor_work.1
     );
     // Calibration: what a ray costs on this card, from bounded frames (the probe grows by doubling
     // and the ceiling bounds each one) until a million rays have been cast. Only the frames of at

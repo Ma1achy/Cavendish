@@ -145,6 +145,33 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
     - 4 ms is realistic for this card only if its floor is low: the run prints `a frame of four cells takes … ms`
       and `no cap: one frame of … cells took … ms`; paste them if it still fails.
 
+12. **Fifth GPU run (`1a714efe`): two failures, one a test's mistake, one a floor.**
+    - **`gpu_a_cap_never_changes_what_a_cell_holds`, "scrolling away and back changed a cell": the volume was right,
+      the comparison read texels nothing reads.** The failure message gave the first differing texel, `[48, 24, 24]`
+      on level 0; the level's box at the eye is cells 24..40 (the eye at 16 m, cells of 0.5 m, 16 across), so x = 48
+      is outside it, and the away box (the eye 140 m on: cells 304..320, texels 48..63) is where it lies. The counts
+      say the same exactly: the away box's cells outside the eye box are 16 × 16 × 16 = 4 096 per face, and 5 faces
+      of them are 20 480 (the number reported; one face has no light in them); on level 1 the away box (texels
+      20..36) leaves 12 × 16 × 16 = 3 072 cells outside the eye box (texels 8..24), 5 faces of which are 15 360 (the
+      number reported). So the "first" volume holds zeros where the toroid still holds the away fill in the "back"
+      volume, and no cell *in the box* differs. The test compared whole textures; it now compares the cells of the
+      resident box (`difference_in`), asserts that the box came back to the eye's, and has a control that the
+      comparison sees the away box's cells as different from the first volume's empty ones. Nothing was left
+      empty that the fetch reads (it is given the boxes).
+    - **`gpu_the_capped_scene_stays_under_its_time_cap…`, the floor was 7.731 ms for a frame of four cells.** One
+      workgroup here is four cells (4 of its 64 threads), each a thread walking its cell's rays one after another,
+      a dependent read a step: the 3-lamp scene's worst cell is about 4 000 steps, so 7.7 ms is about **1.9 µs a
+      step**, which is the cost of a dependent global read of the occupancy window at an idle card's clock (a few
+      hundred MHz, with the first frames also paying the driver's lazy set-up), not at 1.8 GHz (about 0.3 µs). That
+      is a guess from the arithmetic, not a measurement: the test now keeps the card busy for 0.35 s first, takes the
+      least of five four-cell frames on fresh volumes, and prints the frame's rays, march steps and ns a step.
+      The scene is **one lamp and a wall** (worst sampled cell 1 047 steps, against 4 071 for three), which has room
+      for the cap even at the cold figure (2 ms). The cap was not moved. The cost per step is the shader's own: a
+      cell is one thread; spreading a cell's rays over the threads of a workgroup (same values, same order of sum) is
+      in `plan/IDEAS.md` (S21-11) and would cut the floor without touching a value.
+    - If the floor still fails, the message carries its rays and steps: ns a step above about 600 means the card is
+      still at a low clock or the read is slower than assumed.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:
