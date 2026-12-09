@@ -13,8 +13,6 @@ fn cam(t: &ViewSpec, radius: f64, pitch: f64, distance: f64, along: f64) -> View
     v
 }
 
-#[test]
-#[ignore]
 /// Peak and current resident set of this process, MB (`/proc/self/status`).
 fn rss() -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -28,6 +26,8 @@ fn rss() -> String {
     format!("peak {:.0} MB, now {:.0} MB", field("VmHWM:"), field("VmRSS:"))
 }
 
+#[test]
+#[ignore]
 fn cost() {
     let scene = std::env::var("SCENE").unwrap_or("town".into());
     let speed: f64 = std::env::var("SPEED").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
