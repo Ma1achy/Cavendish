@@ -23,6 +23,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a body made of voxels | [a-voxel-body.md](a-voxel-body.md) | `platonic_row` in `crates/cav-sim/src/dev.rs` |
 | static matter in the world volume: a kind of piece, or a material | [a-world-piece.md](a-world-piece.md) | `PieceKind::Terrain` in `crates/cav-sim/src/world.rs` |
 | a generated world: a recipe of layers and expressions, the same chunk bits everywhere | [a-world-recipe.md](a-world-recipe.md) | `Layer::HeightField` and `Expr::Value` in `crates/cav-core/src/recipe.rs` |
+| where the Sun or Moon is at a time and site (a better ephemeris, a site, a phase), for the sky and the tide | [a-sky-body.md](a-sky-body.md) | `SkyClock` in `crates/cav-core/src/sky.rs` |
 | a vehicle class, a car's fitted layout, or a measured vehicle held out of the fit | [a-vehicle.md](a-vehicle.md) | `car_parts()` in `crates/cav-sim/src/vehicle/classes.rs` |
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
 | a density function on a material, or a new kind of one | [a-density-function.md](a-density-function.md) | `crates/cav-core/src/density/tests.rs` |
