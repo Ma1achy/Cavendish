@@ -17,6 +17,26 @@ use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec
 /// The hole pixels of `rgba` (`size` pixels, rows top to bottom) against the background colour
 /// `sky`: background pixels with a non-background pixel on their row on both sides and on their
 /// column above and below. Returns a mask, one entry a pixel.
+/// For each hole pixel, the bricks and chunks of a frame's draw lists whose boxes the pixel's ray
+/// crosses, nearest first (`FrameDump::covering`): kind (`C` drawn chunk, `B` brick the GPU holds,
+/// `U` wanted and not ready), level and key, its box, whether it was selected, a stand-in, in the
+/// draw order, drawn whole, its band mode and mesh size. `margin` grows each box (metres).
+fn cover_report(dump: &cav_render::world::FrameDump, size: [u32; 2], holes: &[(u32, u32)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &(x, y) in holes {
+        let hits = dump.covering(size, x, y, 0.0);
+        lines.push(format!("COVER ({x},{y}): {} boxes on the ray", hits.len()));
+        for (t, i) in hits {
+            lines.push(format!(
+                "COVER   t {t:.5} {} L{} {:?} lo {:?} side {} selected {} stand_in {} in_order {} whole {} mode {} quads {:?} octants {:08b}",
+                i.kind, i.level, i.key, i.lo, i.side, u8::from(i.selected), u8::from(i.stand_in),
+                u8::from(i.in_order), u8::from(i.whole), i.mode, i.quads, i.octants
+            ));
+        }
+    }
+    lines
+}
+
 fn holes(rgba: &[u8], size: [u32; 2], sky: [u8; 3]) -> Vec<bool> {
     let [w, h] = size.map(|v| v as usize);
     let world = |x: usize, y: usize| {
@@ -349,7 +369,22 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
             let shot = format!("{prefix}-f{f:03}-{n}holes.png");
             std::fs::write(shot, cav_render::encode_png(&marked, size).unwrap()).unwrap();
         }
-        if n > 0 {
+        let asked = {
+            std::env::var("CAV_HOLES_AT").ok().and_then(|v| {
+                // `CAV_HOLES_AT=151:385,26;469,82`: a frame and pixels to report on whether or
+                // not they are holes in this run (the threads' timing differs from run to run).
+                let (frame, pixels) = v.split_once(':')?;
+                let pixels: Vec<(u32, u32)> = pixels
+                    .split(';')
+                    .filter_map(|p| {
+                        let (x, y) = p.split_once(',')?;
+                        Some((x.parse().ok()?, y.parse().ok()?))
+                    })
+                    .collect();
+                (frame.parse::<usize>().ok()? == f).then_some(pixels)
+            })
+        };
+        if n > 0 || asked.is_some() {
             // Where the hole pixels sit, for a rerun on another GPU: the frame drawn again with the
             // level overlay, and for each of the first few hole pixels the level colours of itself
             // and its four neighbours (two levels alternating means the seams' band; one level, a
@@ -499,6 +534,41 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                     println!(
                         "HOLE frame {f} slot {slot}: level {level} key {key:?} whole {whole} octant mask {octants:08b}; drawn coarse items beneath it: {beneath:?}"
                     );
+                }
+            }
+            // Which bricks cover each hole pixel in world space, and which are in the draw lists:
+            // the frame's draw lists dumped (`WorldGpu::dump_frame`), each hole pixel's ray tested
+            // against every box. With `CAV_HOLES_DUMP=<path>` the dump goes to a file too (the hole
+            // pixels, the picture's size, the matrix and the items), for `analyse_a_frame_dump`.
+            if (flight.frames_with == 0 && mask.iter().any(|h| *h)) || asked.is_some() {
+                renderer.world_parts().1.lock().unwrap().dump_frame = true;
+                draw(&view, streaming.frame(), false);
+                let dump = {
+                    let mut w = renderer.world_parts().1.lock().unwrap();
+                    w.dump_frame = false;
+                    w.frame_dump.take()
+                };
+                if let Some(dump) = dump {
+                    let width = size[0] as usize;
+                    let pixels: Vec<(u32, u32)> = asked.clone().unwrap_or_else(|| {
+                        (0..mask.len())
+                            .filter(|i| mask[*i])
+                            .take(8)
+                            .map(|i| ((i % width) as u32, (i / width) as u32))
+                            .collect()
+                    });
+                    for line in cover_report(&dump, size, &pixels) {
+                        println!("HOLE frame {f} {line}");
+                    }
+                    if let Ok(path) = std::env::var("CAV_HOLES_DUMP") {
+                        let mut text = format!("S {} {}\n", size[0], size[1]);
+                        for (x, y) in &pixels {
+                            text += &format!("H {x} {y}\n");
+                        }
+                        text += &dump.to_text();
+                        std::fs::write(&path, text).unwrap();
+                        println!("HOLE frame {f} draw lists written to {path}");
+                    }
                 }
             }
             // Which draw-time knob closes the first frame's holes, for a rerun on another GPU: the
@@ -1396,4 +1466,32 @@ fn gpu_a_stand_in_in_front_of_the_ready_is_drawn_control() {
         found.iter().all(|c| c.over == 0),
         "the control draws no stand-in over its own region: {found:?}"
     );
+}
+
+/// Reads the file `CAV_HOLES_DUMP` made (`CAV_HOLES_DUMP=<path>` on a run that found holes) and
+/// prints for each hole pixel the boxes of the draw lists its ray crosses, with no GPU. The
+/// picture and the hole pixels come from the file's `S` and `H` lines.
+#[test]
+#[ignore = "reads CAV_HOLES_DUMP_FILE, a file a run with CAV_HOLES_DUMP made"]
+fn analyse_a_frame_dump() {
+    let path = std::env::var("CAV_HOLES_DUMP_FILE").expect("CAV_HOLES_DUMP_FILE");
+    let text = std::fs::read_to_string(path).expect("the dump file");
+    let mut size = [0u32; 2];
+    let mut pixels = Vec::new();
+    let mut rest = String::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        match f[0] {
+            "S" => size = [f[1].parse().unwrap(), f[2].parse().unwrap()],
+            "H" => pixels.push((f[1].parse().unwrap(), f[2].parse().unwrap())),
+            _ => {
+                rest += line;
+                rest.push('\n');
+            }
+        }
+    }
+    let dump = cav_render::world::FrameDump::from_text(&rest).expect("the dump's lines");
+    for line in cover_report(&dump, size, &pixels) {
+        println!("{line}");
+    }
 }

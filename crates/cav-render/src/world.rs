@@ -1747,6 +1747,198 @@ fn finer_octants(items: impl IntoIterator<Item = (u8, ChunkKey)>) -> HashMap<(u8
     masks
 }
 
+/// One brick or chunk of a frame's dump (`WorldGpu::dump_frame`): where it is (`lo`, `side`: the
+/// shader's view-relative space, metres) and how the frame treated it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DumpItem {
+    /// `C` a drawn level-0 chunk, `B` a brick the GPU holds, `U` an item wanted and not ready.
+    pub kind: char,
+    /// The level (0 for a chunk).
+    pub level: u8,
+    /// The key at that level.
+    pub key: ChunkKey,
+    /// The brick's low corner in view-relative metres.
+    pub lo: [f32; 3],
+    /// The brick's side in metres.
+    pub side: f32,
+    /// Bricks: wanted by the clipmap this frame (`selected`).
+    pub selected: bool,
+    /// Bricks: stands in for what is not ready.
+    pub stand_in: bool,
+    /// Bricks: in the draw order (`order`), so drawn if `quads > 0`.
+    pub in_order: bool,
+    /// Bricks: drawn whole (not dithered by the band).
+    pub whole: bool,
+    /// Bricks: the band mode, as `Debug` says it.
+    pub mode: String,
+    /// Quads of its mesh (`None`: no mesh yet).
+    pub quads: Option<u32>,
+    /// Bricks: the octant mask the shader reads.
+    pub octants: u32,
+}
+
+/// What a frame drew, for `WorldGpu::dump_frame`: the camera and every item of the draw lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameDump {
+    /// The shader's `view_proj` (columns, Reversed-Z).
+    pub view_proj: [[f32; 4]; 4],
+    /// The items.
+    pub items: Vec<DumpItem>,
+}
+
+impl FrameDump {
+    /// The dump as text, one item a line, for a file a test can read back with
+    /// [`FrameDump::from_text`].
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("V");
+        for v in self.view_proj.iter().flatten() {
+            out += &format!(" {v:e}");
+        }
+        out.push('\n');
+        for i in &self.items {
+            out += &format!(
+                "{} {} {} {} {} {:e} {:e} {:e} {:e} {} {} {} {} {} {} {}\n",
+                i.kind,
+                i.level,
+                i.key.x,
+                i.key.y,
+                i.key.z,
+                i.lo[0],
+                i.lo[1],
+                i.lo[2],
+                i.side,
+                u8::from(i.selected),
+                u8::from(i.stand_in),
+                u8::from(i.in_order),
+                u8::from(i.whole),
+                i.mode,
+                i.quads.map_or(-1, i64::from),
+                i.octants,
+            );
+        }
+        out
+    }
+
+    /// The inverse of [`FrameDump::to_text`]; `None` if a line does not parse.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let first = lines.next()?.strip_prefix("V ")?;
+        let v: Vec<f32> = first.split(' ').map(str::parse).collect::<Result<_, _>>().ok()?;
+        let mut view_proj = [[0f32; 4]; 4];
+        for (n, x) in v.iter().take(16).enumerate() {
+            view_proj[n / 4][n % 4] = *x;
+        }
+        let mut items = Vec::new();
+        for line in lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.len() != 16 {
+                return None;
+            }
+            let n = |i: usize| f[i].parse::<f32>().ok();
+            let b = |i: usize| f[i] == "1";
+            let quads = f[14].parse::<i64>().ok()?;
+            items.push(DumpItem {
+                kind: f[0].chars().next()?,
+                level: f[1].parse().ok()?,
+                key: ChunkKey::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?),
+                lo: [n(5)?, n(6)?, n(7)?],
+                side: n(8)?,
+                selected: b(9),
+                stand_in: b(10),
+                in_order: b(11),
+                whole: b(12),
+                mode: f[13].to_string(),
+                quads: u32::try_from(quads).ok(),
+                octants: f[15].parse().ok()?,
+            });
+        }
+        Some(Self { view_proj, items })
+    }
+
+    /// The items whose boxes the ray through the centre of pixel `(px, py)` of a `size` picture
+    /// crosses, nearest entry first, with the ray parameter of the entry (0 at the near plane, 1
+    /// at the far end of the ray). Reversed-Z: NDC depth 1 is the near plane. The ray goes
+    /// through the pixel's centre; a face a fraction of a pixel wide is crossed by a neighbour's
+    /// ray, so `margin` metres grow every box (use a few cells of the finest level).
+    #[must_use]
+    pub fn covering(&self, size: [u32; 2], px: u32, py: u32, margin: f32) -> Vec<(f64, &DumpItem)> {
+        let ndc_x = (f64::from(px) + 0.5) / f64::from(size[0]) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (f64::from(py) + 0.5) / f64::from(size[1]) * 2.0;
+        let m = self.view_proj.map(|c| c.map(f64::from));
+        let Some(inverse) = invert_columns(m) else { return Vec::new() };
+        let point = |z: f64| {
+            let clip = [ndc_x, ndc_y, z, 1.0];
+            let mut p = [0.0; 4];
+            for (r, p) in p.iter_mut().enumerate() {
+                *p = (0..4).map(|c| inverse[c][r] * clip[c]).sum();
+            }
+            [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+        };
+        let (a, b) = (point(1.0), point(1e-4));
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let mut hits = Vec::new();
+        for item in &self.items {
+            let (mut t0, mut t1) = (0.0f64, 1.0f64);
+            let mut inside = true;
+            for k in 0..3 {
+                let lo = f64::from(item.lo[k] - margin);
+                let hi = f64::from(item.lo[k] + item.side + margin);
+                if d[k].abs() < 1e-12 {
+                    inside &= a[k] >= lo && a[k] <= hi;
+                } else {
+                    let (u, v) = ((lo - a[k]) / d[k], (hi - a[k]) / d[k]);
+                    t0 = t0.max(u.min(v));
+                    t1 = t1.min(u.max(v));
+                }
+            }
+            if inside && t0 <= t1 {
+                hits.push((t0, item));
+            }
+        }
+        hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+        hits
+    }
+}
+
+/// The inverse of a 4 by 4 matrix given as columns (Gauss-Jordan, partial pivoting), as columns.
+fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = cols[c][r];
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for i in 0..4 {
+        let pivot = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs()))?;
+        if a[pivot][i].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(i, pivot);
+        let p = a[i][i];
+        for v in &mut a[i] {
+            *v /= p;
+        }
+        for r in 0..4 {
+            if r != i {
+                let f = a[r][i];
+                for c in 0..8 {
+                    a[r][c] -= f * a[i][c];
+                }
+            }
+        }
+    }
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c][r] = a[r][4 + c];
+        }
+    }
+    Some(out)
+}
+
 /// [`finer_octants`] of the items that are drawn: each `(level, key)` with whether it draws
 /// anything (a level-0 chunk with a mesh; a brick with a mesh and a quad). One that draws nothing,
 /// not meshed yet or without a face, is left out: it leaves no finer surface to take the place of
@@ -2545,6 +2737,10 @@ pub struct WorldGpu {
     /// True to cull a coarse brick's boundary face against a dithered same-level neighbour too (the
     /// cracks `gpu_holes` found; `coarse_face_is_culled_against` control).
     pub cull_against_dithered: bool,
+    /// For tests: true to record the next prepared frame's draw lists in [`WorldGpu::frame_dump`].
+    pub dump_frame: bool,
+    /// The last frame's draw lists, when [`WorldGpu::dump_frame`] was set for it.
+    pub frame_dump: Option<FrameDump>,
     /// True to dither a coarse brick's band over every octant, also where nothing finer is drawn
     /// (what the band did before `finer_octants`: `gpu_no_holes_flying_fast_*` finds its pinholes).
     pub dither_without_finer_octant: bool,
@@ -4170,6 +4366,68 @@ impl WorldGpu {
             total_quads += gb.quads;
         }
         brick_marks.push((draw_items.len(), total_quads));
+        self.frame_dump = self.dump_frame.then(|| {
+            let place = |level: u8, key: ChunkKey| {
+                let lo = grid.brick_lo_from(level, key, origin);
+                ([lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(level) as f32)
+            };
+            let in_order: HashSet<(u8, ChunkKey)> = order.iter().copied().collect();
+            let mut items = Vec::new();
+            for &key in &chunks {
+                let (lo, side) = place(0, key);
+                let quads = self.meshes.get(&key).map(|m| m.quads);
+                items.push(DumpItem {
+                    kind: 'C',
+                    level: 0,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: true,
+                    whole: true,
+                    mode: String::new(),
+                    quads,
+                    octants: 0,
+                });
+            }
+            for (&key, gb) in &self.bricks {
+                let (lo, side) = place(key.0, key.1);
+                let i = order.iter().position(|k| *k == key);
+                items.push(DumpItem {
+                    kind: 'B',
+                    level: key.0,
+                    key: key.1,
+                    lo,
+                    side,
+                    selected: selected(key),
+                    stand_in: standing_set.contains(&key),
+                    in_order: in_order.contains(&key),
+                    whole: whole_set.contains(&key),
+                    mode: i.map_or(String::new(), |i| format!("{:?}", brick_meta(i, &key).2)),
+                    quads: (gb.buffers.is_some() || gb.quads > 0).then_some(gb.quads),
+                    octants: octants_of(&key),
+                });
+            }
+            for &(level, key) in &unready_items {
+                let (lo, side) = place(level, key);
+                items.push(DumpItem {
+                    kind: 'U',
+                    level,
+                    key,
+                    lo,
+                    side,
+                    selected: true,
+                    stand_in: false,
+                    in_order: false,
+                    whole: false,
+                    mode: String::new(),
+                    quads: None,
+                    octants: 0,
+                });
+            }
+            FrameDump { view_proj: camera.view_proj.to_f32(), items }
+        });
 
         let (brick_runs, band_runs) = build_brick_runs(
             order.iter().enumerate().map(|(i, key)| brick_meta(i, key)),
@@ -6740,6 +6998,45 @@ mod tests {
         assert_eq!(masks[&(2, k(0, 0, 0))] & (1 << 7), 1 << 7, "a drawn brick did not");
         let counted = finer_octants(items.iter().map(|(item, _)| *item));
         assert_eq!(counted[&(2, k(0, 0, 0))] & 1, 1, "the control (undrawn counted) must set bit 0");
+    }
+
+    /// `FrameDump::covering` and its text round trip: an orthographic Reversed-Z camera looking
+    /// down +z (clip = (x, y, 1 - z/100, 1)), pixel (5, 4) of a 10 by 10 picture looks along
+    /// (x, y) = (0.1, 0.1): the box over that point is hit at its entry depth, the box beside it
+    /// is not (control), a box behind the first is hit after it, and the text survives.
+    #[test]
+    fn a_frame_dump_finds_the_boxes_on_a_pixels_ray() {
+        let item = |x: f32, z: f32| DumpItem {
+            kind: 'B',
+            level: 2,
+            key: ChunkKey::new(-1, 2, 3),
+            lo: [x, 0.0, z],
+            side: 1.0,
+            selected: true,
+            stand_in: false,
+            in_order: true,
+            whole: false,
+            mode: "BandReadyOnly".to_string(),
+            quads: Some(12),
+            octants: 0b1010_0101,
+        };
+        let dump = FrameDump {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -0.01, 0.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ],
+            items: vec![item(0.0, 20.0), item(0.0, 10.0), item(5.0, 10.0)],
+        };
+        let hits = dump.covering([10, 10], 5, 4, 0.0);
+        assert_eq!(hits.len(), 2, "the box beside the ray was hit, or one over it missed: {hits:?}");
+        assert!((hits[0].0 - 0.10).abs() < 1e-3, "entry of the nearer box: {}", hits[0].0);
+        assert!(hits[0].0 < hits[1].0, "not nearest first");
+        assert_eq!(hits[0].1.lo, [0.0, 0.0, 10.0]);
+        assert!(dump.covering([10, 10], 9, 9, 0.0).is_empty(), "a pixel far from every box hit one");
+        let back = FrameDump::from_text(&dump.to_text()).expect("the text parses");
+        assert_eq!(back, dump, "the text lost something");
     }
 
     #[test]
