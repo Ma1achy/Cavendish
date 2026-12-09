@@ -26,6 +26,7 @@ beside it, lists the files to touch in order, and says which tests then hold the
 | a generated world: a recipe of layers and expressions, the same chunk bits everywhere | [a-world-recipe.md](a-world-recipe.md) | `Layer::HeightField` and `Expr::Value` in `crates/cav-core/src/recipe.rs` |
 | where the Sun or Moon is at a time and site (a better ephemeris, a site, a phase), for the sky and the tide | [a-sky-body.md](a-sky-body.md) | `SkyClock` in `crates/cav-core/src/sky.rs` |
 | a light or emitter whose strength is physical (lux, cd/m²), its exposure, its cap, or the night tone | [a-photometric-source.md](a-photometric-source.md) | `PreExposure::of` in `crates/cav-core/src/photometry.rs` |
+| the spherical atmosphere medium (Rayleigh, Koschmieder Mie visibility, ozone, ground albedo) or its four CPU/GPU lookup tables | [an-atmosphere-medium.md](an-atmosphere-medium.md) | `AtmosphereLuts::build` in `crates/cav-core/src/atmosphere.rs` and `AtmosphereGpu` in `crates/cav-render/src/atmosphere.rs` |
 | a vehicle class, a car's fitted layout, or a measured vehicle held out of the fit | [a-vehicle.md](a-vehicle.md) | `car_parts()` in `crates/cav-sim/src/vehicle/classes.rs` |
 | a material (the library or a scene's own), or a body of several | [a-material.md](a-material.md) | `scenes/materials.ron` |
 | a layer of the look (how a pane's world is lit and finished: AO, sun, sky, tone, fog, colour), with the data look unchanged and the badge | [a-look-layer.md](a-look-layer.md) | `emitter_light` in `crates/cav-sim/src/look.rs` |
