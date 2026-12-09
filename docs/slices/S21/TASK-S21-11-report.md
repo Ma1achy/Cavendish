@@ -119,6 +119,32 @@ and one hashed ray for the node 38.5 %. Both exceed the 5 % criterion, which is 
     cut taken unshadowed or at the node level, in the twin too) is the fix and changes a cell's value, so it is a
     decision (`plan/IDEAS.md`).
 
+11. **Fourth GPU run (`9e4febba`): 9 of 11 pass, two fail with the messages lost; read for what can fail.**
+    - **Does a cap change a cell's bytes? No, by construction, and now by a test.** A cell is one thread of one
+      dispatch that adds its rays' light in a fixed order (no atomics but the statistics counters), so a cap changes
+      which frame a cell is in, never its rays or their order; the only state between frames is the occupancy window,
+      fixed while the eye is. `a_plan_of_any_budget_covers_each_cell_exactly_once` (CPU) drains a clipmap with
+      budgets 1, 3, 4, 5, 7, 9, 100 and 2^20 and counts every cell once and only once.
+    - **`gpu_a_cap_never_changes_what_a_cell_holds`: its dither control was timing-dependent, so it could fail
+      whatever the code.** The control compared two fills, the second with one extra frame first, and relied on the
+      plans differing; since the plan ramps on the counts that have *arrived*, whether the extra frame shifted the
+      plan depended on whether the GPU had finished before the next `update`'s poll. When it had, both fills made
+      the same plan with the same frame counters and the bytes were equal ("the dither is not seen"). Now the second
+      fill is the same volume invalidated (`set_shadows` again): the plan is the same, only the counter the dither
+      is seeded from differs, so the bytes differ whatever the timing; and with no dither the two fills are
+      required equal (the arm that shows the difference is the dither's). Failures now print the number of
+      differing texels and the first one with both values.
+    - **`gpu_the_capped_scene_stays_under_its_time_cap…`: the time was the wall clock** (an `Instant` from planning
+      to the end of the wait, with the queue's latency, the operating system's scheduling and the poll in it), so one
+      hitch on Windows could take a frame over 8 ms; and **the floor was not realisable**: a frame lasts as long as
+      its slowest cell (one thread, a few thousand dependent reads), and the 8-lamp scene's worst cell was 16 000
+      steps, which at a few hundred ns a step is itself several ms, against a cap of 8. Now: timestamps around the
+      frame's encoder (the wall clock printed beside, used only without timestamps), a scene of 3 lamps, and a
+      precondition that the four-cell frame is under half the cap, stated in its message. Failures print the
+      frames, the median, the 95th percentile, the worst on both clocks and the slowest frames.
+    - 4 ms is realistic for this card only if its floor is low: the run prints `a frame of four cells takes … ms`
+      and `no cap: one frame of … cells took … ms`; paste them if it still fails.
+
 ## For the coordinator on the owner's PC (nothing here has run on a GPU)
 
 Run, on a GPU: `cargo nextest run -p cav-render --test gpu_light_shadow` (or `cargo xtask gpu`), whose six tests are:

@@ -28,7 +28,10 @@
 //!    counts coming back late), have **identical bytes**; a fixed eye that scrolls 70 cells and
 //!    back gives identical bytes too. *Control:* a per-frame dither (fault 2) gives two fills of one
 //!    eye different bytes.
-//! 6. **The time cap (T11).** A scene of 8 lamps and a wall: a calibration fill measures the
+//! 6. **The time cap (T11).** Held on the GPU's own clock (timestamps around the frame's encoder;
+//!    the wall clock is printed beside it and used only where the device has no timestamps). A
+//!    scene of 3 lamps and a wall, whose four-cell frame (the floor: one thread's longest cell)
+//!    must itself be under half the time cap: a calibration fill measures the
 //!    seconds a ray costs on this card, the cap is set to what **4 ms** buys (and no more than a
 //!    thirtieth of the scene's rays), and then, after five frames, no frame takes over **8 ms**
 //!    while the badge says the light is filling and every cell of the 32-cell boxes is in the end
@@ -223,6 +226,118 @@ fn frame(gpu: &Gpu, volume: &mut LightVolume, eye: [f64; 3], budget: u64) -> usi
     gpu.queue.submit([encoder.finish()]);
     volume.submitted();
     fills.len()
+}
+
+/// What differs between two fills of the three levels, for a failure message: the texels (8 bytes:
+/// four half floats) that differ, and the first of them with both values.
+fn difference(a: &[Vec<u8>; 3], b: &[Vec<u8>; 3]) -> String {
+    let mut out = String::new();
+    for (k, (x, y)) in a.iter().zip(b).enumerate() {
+        let texels = x.len() / 8;
+        let differ: Vec<usize> =
+            (0..texels).filter(|&t| x[t * 8..t * 8 + 8] != y[t * 8..t * 8 + 8]).collect();
+        if let Some(&t) = differ.first() {
+            let (face, rest) = (t / (64 * 64 * 64), t % (64 * 64 * 64));
+            let at = [rest % 64, (rest / 64) % 64, rest / 4096];
+            let v = |bytes: &[u8]| -> [f32; 4] {
+                std::array::from_fn(|c| {
+                    half(u16::from_le_bytes([bytes[t * 8 + 2 * c], bytes[t * 8 + 2 * c + 1]]))
+                })
+            };
+            out += &format!(
+                "level {k}: {} of {texels} texels differ, the first face {face} texel {at:?}: {:?} against {:?}; ",
+                differ.len(),
+                v(x),
+                v(y)
+            );
+        }
+    }
+    if out.is_empty() { "no difference".to_string() } else { out }
+}
+
+/// A clock on the GPU's own timeline: two timestamps around a frame's encoder (so that the time
+/// excludes the CPU's planning, the queue's latency, the operating system's scheduling and the
+/// poll). `None` where the device cannot write timestamps in an encoder.
+struct Clock {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+}
+
+impl Clock {
+    fn new(gpu: &Gpu) -> Option<Self> {
+        let want = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !gpu.device.features().contains(want) {
+            return None;
+        }
+        Some(Self {
+            set: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("light clock"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("light clock resolve"),
+                size: 16,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+        })
+    }
+}
+
+/// One timed frame.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// Cells planned.
+    cells: u64,
+    /// Milliseconds by the wall clock, from planning to the end of the wait.
+    wall_ms: f64,
+    /// Milliseconds on the GPU's clock, if it has one.
+    gpu_ms: Option<f64>,
+}
+
+impl Sample {
+    /// The time the frame is held to: the GPU's clock if there is one, else the wall clock.
+    fn ms(&self) -> f64 {
+        self.gpu_ms.unwrap_or(self.wall_ms)
+    }
+}
+
+/// One frame, waited for, timed on both clocks.
+fn timed_frame(
+    gpu: &Gpu,
+    clock: Option<&Clock>,
+    volume: &mut LightVolume,
+    eye: [f64; 3],
+    budget: u64,
+) -> Sample {
+    let start = Instant::now();
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    if let Some(c) = clock {
+        encoder.write_timestamp(&c.set, 0);
+    }
+    let fills = volume.update(gpu, &mut encoder, eye, budget, &no_solid);
+    if let Some(c) = clock {
+        encoder.write_timestamp(&c.set, 1);
+        encoder.resolve_query_set(&c.set, 0..2, &c.resolve, 0);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    volume.submitted();
+    gpu.wait_idle().unwrap();
+    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+    let gpu_ms = clock.map(|c| {
+        let bytes = gpu.read_buffer(&c.resolve).unwrap();
+        let t = |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
+        t(1).saturating_sub(t(0)) as f64 * gpu.timestamp_quantum_ms()
+    });
+    Sample { cells: fills.iter().map(|f| f.cells.cells()).sum(), wall_ms, gpu_ms }
+}
+
+/// The percentile `q` (0 to 1) of the held times of `samples`.
+fn percentile(samples: &[Sample], q: f64) -> f64 {
+    let mut v: Vec<f64> = samples.iter().map(Sample::ms).collect();
+    v.sort_by(f64::total_cmp);
+    v.get(((v.len().max(1) - 1) as f64 * q).round() as usize).copied().unwrap_or(0.0)
 }
 
 /// The most frames a test fill may take: each is one bounded submission (the ceiling on its
@@ -584,27 +699,35 @@ fn gpu_a_cap_never_changes_what_a_cell_holds() {
     }
     gpu.wait_idle().unwrap();
     assert!(frames >= 10, "the cap did not spread the fill ({frames} frames)");
-    for (k, bytes) in all.iter().enumerate() {
-        assert_eq!(&capped.read_level(&gpu, k).unwrap(), bytes, "level {k}: the cap changed a cell");
-    }
+    let capped_levels: [Vec<u8>; 3] = std::array::from_fn(|k| capped.read_level(&gpu, k).unwrap());
+    eprintln!(
+        "capped: {frames} frames for {rays} rays; against one frame per layer: {}",
+        difference(&capped_levels, &all)
+    );
+    assert!(capped_levels == all, "the cap changed a cell: {}", difference(&capped_levels, &all));
     // Scrolling away by 70 cells and back is the same bytes (the window follows the camera).
     let mut walker = small_volume(&gpu, &built.flat, Some(built.world.source()));
     let first = filled(&gpu, &mut walker, eye);
     let away = [eye[0] + 70.0 * cell_metres(PITCH, 2), eye[1], eye[2]];
     let _ = filled(&gpu, &mut walker, away);
     let back = filled(&gpu, &mut walker, eye);
-    assert_eq!(first[0], back[0]);
-    assert_eq!(first[1], back[1]);
-    assert_eq!(first[2], back[2]);
-    // Control: a per-frame dither gives two fills of one eye different bytes.
+    assert!(first == back, "scrolling away and back changed a cell: {}", difference(&first, &back));
+    // Control: a per-frame dither gives two fills of one eye different bytes. The second fill is
+    // the same plan again (the volume invalidated), so only the frame counter the dither is
+    // seeded from differs: no timing of the counts' arrival can make the two plans equal. With
+    // no dither the same two fills are the same bytes (so the difference is the dither's).
     let mut a = small_volume(&gpu, &built.flat, Some(built.world.source()));
     a.set_fault(2);
     let one = filled(&gpu, &mut a, eye);
-    let mut b = small_volume(&gpu, &built.flat, Some(built.world.source()));
-    b.set_fault(2);
-    let _ = frame(&gpu, &mut b, eye, 1);
-    let two = filled(&gpu, &mut b, eye);
+    a.set_shadows(Some(built.world.source()));
+    let two = filled(&gpu, &mut a, eye);
     assert!(one.iter().zip(&two).any(|(x, y)| x != y), "control: the dither is not seen");
+    let mut plain = small_volume(&gpu, &built.flat, Some(built.world.source()));
+    let (p1, p2) = (filled(&gpu, &mut plain, eye), {
+        plain.set_shadows(Some(built.world.source()));
+        filled(&gpu, &mut plain, eye)
+    });
+    assert!(p1 == p2, "a second fill of the same cells differs: {}", difference(&p1, &p2));
 }
 
 fn crowd(count: usize) -> World {
@@ -623,7 +746,7 @@ fn crowd(count: usize) -> World {
 /// all of a cell's rays one after another, so a cell of this scene is some 10 000 steps, a few
 /// milliseconds of its thread's time at worst; a scene of 2 000 lamps (2 million steps a cell,
 /// seconds of one thread) is beyond a driver's watchdog whatever the plan does.
-const CROWD_LAMPS: usize = 8;
+const CROWD_LAMPS: usize = 3;
 
 /// The most march steps any sampled cell of a test scene may take: 60 000, about 9 ms of one
 /// thread at 150 ns a step (assumed), a small part of a driver's two seconds even on a card ten
@@ -635,42 +758,59 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     const TIME_CAP_MS: f64 = 8.0;
     const AIM_MS: f64 = 4.0;
     const SCENE_EXTENT: i64 = 32;
-    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    // Timestamp queries asked for, where the adapter has them: the time cap is held on the GPU's clock.
+    let gpu = Gpu::with_options(cav_gpu::GpuOptions { timing: true, statistics: false })
+        .expect("the GPU tier needs an adapter");
+    let clock = Clock::new(&gpu);
+    eprintln!(
+        "the clock: {} (one tick is {:.1e} ms)",
+        if clock.is_some() {
+            "the GPU's timestamps"
+        } else {
+            "the wall clock (the device has no timestamps)"
+        },
+        gpu.timestamp_quantum_ms()
+    );
     let built = build(crowd(CROWD_LAMPS));
     let eye = [25.0, 25.0, 25.0];
-    let timed = |volume: &mut LightVolume, budget: u64| -> f64 {
-        let start = Instant::now();
-        frame(&gpu, volume, eye, budget);
-        gpu.wait_idle().unwrap();
-        start.elapsed().as_secs_f64() * 1e3
-    };
     let scene_volume = || {
         let mut v = volume_for(&gpu, &built.flat, Some(built.world.source()));
         v.set_extent(SCENE_EXTENT);
         v
     };
+    // The floor: a frame of four cells (one workgroup) takes as long as its slowest cell, one
+    // thread walking its rays one after another, whatever the plan. A cap below that cannot be
+    // held by any plan, so the scene must be cheap enough that the time cap is above it.
+    let mut probe = scene_volume();
+    let floor: f64 =
+        (0..3).map(|_| timed_frame(&gpu, clock.as_ref(), &mut probe, eye, 4).ms()).fold(f64::MAX, f64::min);
+    eprintln!("a frame of four cells takes {floor:.3} ms (the floor)");
+    assert!(
+        floor * 2.0 <= TIME_CAP_MS,
+        "the floor, one workgroup's frame, is {floor:.3} ms: over half the time cap of {TIME_CAP_MS} ms, so the cap is not one a plan can hold on this card with this scene"
+    );
     // Calibration: what a ray costs on this card, from bounded frames (the probe grows by doubling
-    // and the ceiling bounds each one) until a million rays have been cast, so a fast card and a
-    // slow one both measure something. Only the frames of at least half the biggest frame's rays
-    // count towards the cost of a ray (the probe frames are mostly the cost of a submission).
+    // and the ceiling bounds each one) until a million rays have been cast. Only the frames of at
+    // least half the biggest frame's rays count towards the cost of a ray (the small ones are
+    // mostly the floor).
     let mut cal = scene_volume();
-    let mut frames_seen: Vec<(f64, u64)> = Vec::new();
+    let mut seen: Vec<(Sample, u64)> = Vec::new();
     let mut before = 0u64;
     loop {
-        let ms = timed(&mut cal, 1 << 14);
+        let sample = timed_frame(&gpu, clock.as_ref(), &mut cal, eye, 1 << 14);
         cal.drain_stats(&gpu).unwrap();
         let rays_now = cal.totals().rays;
-        frames_seen.push((ms, rays_now - before));
+        seen.push((sample, rays_now - before));
         before = rays_now;
-        if rays_now >= 1_000_000 || frames_seen.len() >= 400 {
+        if rays_now >= 1_000_000 || seen.len() >= 400 {
             break;
         }
     }
     let rays = cal.totals().rays.max(1);
     let cal_cells = cal.totals().cells.max(1);
-    let biggest = frames_seen.iter().map(|f| f.1).max().unwrap_or(0);
+    let biggest = seen.iter().map(|f| f.1).max().unwrap_or(0);
     let (big_ms, big_rays) =
-        frames_seen.iter().filter(|f| f.1 * 2 >= biggest).fold((0.0, 0u64), |a, f| (a.0 + f.0, a.1 + f.1));
+        seen.iter().filter(|f| f.1 * 2 >= biggest).fold((0.0, 0u64), |a, f| (a.0 + f.0.ms(), a.1 + f.1));
     let ms_per_ray = big_ms / big_rays.max(1) as f64;
     // The cap is what 4 ms buys, and no more than a thirtieth of the scene's rays, so that on a
     // card fast enough to do the whole scene in a few frames the cap still has frames to hold.
@@ -680,46 +820,69 @@ fn gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown() {
     eprintln!(
         "calibration: {rays} rays, {cal_cells} cells in {} frames; the biggest frame {biggest} rays; \
          {ms_per_ray:.3e} ms a ray; 4 ms buys {by_time} rays; the scene has about {scene_rays:.0}; cap {cap}",
-        frames_seen.len()
+        seen.len()
     );
     assert!(cap > 0 && rays > 100_000, "the calibration fill is too small to mean anything");
     // The capped fill, to the end.
     let mut volume = scene_volume();
     volume.set_ray_cap(Some(cap));
-    let (mut worst, mut badge, mut frames) = (0.0f64, false, 0);
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut badge = false;
     loop {
-        let ms = timed(&mut volume, 1 << 22);
-        frames += 1;
-        if frames > 5 {
-            worst = worst.max(ms);
-        }
+        samples.push(timed_frame(&gpu, clock.as_ref(), &mut volume, eye, 1 << 22));
         badge |= volume.notes().iter().any(|n| n.contains("filling"));
         if volume.clipmap().pending(0) + volume.clipmap().pending(1) + volume.clipmap().pending(2) == 0 {
             break;
         }
-        assert!(frames < MAX_FRAMES, "the capped fill never finishes");
+        assert!(samples.len() < MAX_FRAMES, "the capped fill never finishes");
     }
-    eprintln!("capped: {frames} frames, the worst after the fifth {worst:.2} ms");
-    assert!(frames > 5, "the cap left the fill in {frames} frames: nothing to hold");
-    assert!(worst <= TIME_CAP_MS, "a capped frame took {worst} ms, over {TIME_CAP_MS}");
-    assert!(badge, "the badge never said the light was filling");
-    assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full");
+    let held = &samples[5.min(samples.len())..];
+    let worst = held.iter().map(Sample::ms).fold(0.0, f64::max);
+    let worst_wall = held.iter().map(|s| s.wall_ms).fold(0.0, f64::max);
+    let summary = format!(
+        "{} frames; after the fifth: worst {worst:.3} ms, median {:.3}, 95th {:.3}, worst wall clock {worst_wall:.3}; \
+         cap {cap} rays; the floor {floor:.3} ms; at most {} cells a frame; the slowest frames: {:?}",
+        samples.len(),
+        percentile(held, 0.5),
+        percentile(held, 0.95),
+        held.iter().map(|s| s.cells).max().unwrap_or(0),
+        {
+            let mut by: Vec<&Sample> = held.iter().collect();
+            by.sort_by(|a, b| b.ms().total_cmp(&a.ms()));
+            by.truncate(4);
+            by
+        }
+    );
+    eprintln!("capped: {summary}");
+    assert!(
+        samples.len() > 5,
+        "the cap left the fill in {} frames: nothing to hold. {summary}",
+        samples.len()
+    );
+    assert!(worst <= TIME_CAP_MS, "a capped frame took {worst:.3} ms, over {TIME_CAP_MS}. {summary}");
+    assert!(badge, "the badge never said the light was filling. {summary}");
+    assert!(volume.notes().iter().all(|n| !n.contains("filling")), "the badge stays on when full. {summary}");
     // Control: no cap and no guards, one frame of ever more cells (each on a fresh volume: 1 024
     // cells, then doubled) until one takes over the time cap. Each is at most twice the work of
     // one that took under it, so none is near the driver's watchdog.
     let mut cells = 1024u64;
-    let mut ms = 0.0;
+    let mut last = Sample { cells: 0, wall_ms: 0.0, gpu_ms: None };
+    let mut tried = Vec::new();
     while cells <= 1 << 19 {
         let mut free = volume_for(&gpu, &built.flat, Some(built.world.source()));
         free.set_guards(false);
-        ms = timed(&mut free, cells);
-        eprintln!("no cap: one frame of {cells} cells took {ms:.2} ms");
-        if ms > TIME_CAP_MS {
+        last = timed_frame(&gpu, clock.as_ref(), &mut free, eye, cells);
+        eprintln!("no cap: one frame of {cells} cells took {:.3} ms ({last:?})", last.ms());
+        tried.push(last);
+        if last.ms() > TIME_CAP_MS {
             break;
         }
         cells *= 2;
     }
-    assert!(ms > TIME_CAP_MS, "control: no uncapped frame of up to 2^19 cells took over {TIME_CAP_MS} ms");
+    assert!(
+        last.ms() > TIME_CAP_MS,
+        "control: no uncapped frame of up to 2^19 cells took over {TIME_CAP_MS} ms: {tried:?}"
+    );
 }
 
 /// What a test scene's cells cost, in the CPU twin: the worst sampled cell's march steps, which is

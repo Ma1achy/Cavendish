@@ -352,3 +352,37 @@ fn every_loop_of_the_shader_has_a_hard_bound_and_the_march_fits_its_own() {
     assert!(most <= MOST_STEPS);
     assert!(most > 100, "the rays are too short to test the bound");
 }
+
+#[test]
+fn a_plan_of_any_budget_covers_each_cell_exactly_once() {
+    // A cap splits a layer into rows and runs of cells over frames: every cell of every level
+    // must still be planned once and only once, whatever the budgets (a cell planned twice or
+    // never would differ from an uncapped fill).
+    let eye = [8.0, 8.0, 8.0];
+    for budgets in [vec![1u64], vec![3], vec![4], vec![5, 9, 2], vec![7], vec![100], vec![1 << 20]] {
+        let mut clip = Clipmap::with_side(0.25, 16);
+        let mut seen: std::collections::BTreeMap<(u8, [i64; 3]), u32> = Default::default();
+        let mut i = 0;
+        loop {
+            let budget = budgets[i % budgets.len()];
+            i += 1;
+            let fills = clip.plan(eye, budget);
+            if fills.is_empty() {
+                break;
+            }
+            for f in &fills {
+                for z in f.cells.lo[2]..f.cells.hi[2] {
+                    for y in f.cells.lo[1]..f.cells.hi[1] {
+                        for x in f.cells.lo[0]..f.cells.hi[0] {
+                            *seen.entry((f.level, [x, y, z])).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            assert!(i < 100_000, "the plan never ends for budgets {budgets:?}");
+        }
+        assert_eq!(seen.len(), 3 * 16 * 16 * 16, "budgets {budgets:?}: cells planned");
+        let twice = seen.iter().find(|(_, n)| **n != 1);
+        assert!(twice.is_none(), "budgets {budgets:?}: a cell planned {twice:?} times");
+    }
+}
