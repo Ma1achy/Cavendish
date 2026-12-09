@@ -28,7 +28,8 @@
 //! (`density`), read by `voxel::graded`; the fundamental Rayleigh wave of a homogeneous half-space
 //! (speed, `γ`, the traction-free field) and the potential, acceleration and vertical gradient it
 //! makes in closed form (`rayleigh`, S12); a world as a recipe of layers, as data, made into chunks
-//! that are the same bits on every platform (`recipe`, S25).
+//! that are the same bits on every platform (`recipe`, S25); the Sun's and Moon's directions and the
+//! Moon's phase at a UTC instant and a site, to rendering grade (`sky`, S21).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -51,6 +52,7 @@ pub mod polyhedral;
 pub mod portable;
 pub mod rayleigh;
 pub mod recipe;
+pub mod sky;
 pub mod spectrum;
 pub mod time;
 pub mod trig;
