@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# pyright: strict
+# pyright: basic
 """Write the sky fixtures that hold `cav_core::sky` (the Sun and Moon series) to astropy.
 
     astropy (apparent, refraction off)  ──>  crates/cav-core/tests/fixtures/sky/*.csv
@@ -22,12 +22,14 @@ Usage:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-import astropy.units as u  # pyright: ignore[reportMissingTypeStubs]
 import numpy as np
-import numpy.typing as npt
-from astropy.coordinates import AltAz, EarthLocation, get_body, get_sun  # pyright: ignore[reportMissingTypeStubs]
-from astropy.time import Time  # pyright: ignore[reportMissingTypeStubs]
+
+# astropy ships no type information: its objects are `Any` here, and the numbers leave as floats.
+import astropy.units as u  # pyright: ignore
+from astropy.coordinates import AltAz, EarthLocation, get_body, get_sun  # pyright: ignore
+from astropy.time import Time  # pyright: ignore
 
 OUT = Path(__file__).resolve().parent.parent / "crates" / "cav-core" / "tests" / "fixtures" / "sky"
 LAT_DEG = 51.76
@@ -36,40 +38,50 @@ HEIGHT_M = 60.0
 START = "2026-01-01T00:00:00"
 
 
-def site() -> EarthLocation:
+def site() -> Any:
     """The default site (the Beecroft Building, pending George)."""
-    return EarthLocation(lat = LAT_DEG * u.deg, lon = LON_DEG * u.deg, height = HEIGHT_M * u.m)  # pyright: ignore[reportUnknownMemberType]
+    return EarthLocation(lat = LAT_DEG * u.deg, lon = LON_DEG * u.deg, height = HEIGHT_M * u.m)
+
+
+def instants(step: Any, count: int) -> Any:
+    """`count` UTC instants from the start, `step` apart."""
+    return Time(START, scale = "utc") + np.arange(count) * step
 
 
 def hourly() -> None:
     """Sun, Moon and the Moon's lit fraction, hourly over 2026."""
-    times = Time(START, scale = "utc") + np.arange(365 * 24) * u.hour  # pyright: ignore[reportUnknownVariableType]
+    times = instants(u.hour, 365 * 24)
     frame = AltAz(obstime = times, location = site(), pressure = 0 * u.bar)
-    sun = get_sun(times).transform_to(frame)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    moon = get_body("moon", times, site()).transform_to(frame)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    sun_g = get_sun(times).cartesian.xyz.value  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    moon_g = get_body("moon", times).cartesian.xyz.value  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    cos_e: npt.NDArray[np.float64] = (sun_g * moon_g).sum(0) / np.linalg.norm(sun_g, axis = 0) / np.linalg.norm(moon_g, axis = 0)  # pyright: ignore[reportUnknownArgumentType]
+    sun = get_sun(times).transform_to(frame)
+    moon = get_body("moon", times, site()).transform_to(frame)
+    sun_g = get_sun(times).cartesian.xyz.value
+    moon_g = get_body("moon", times).cartesian.xyz.value
+    cos_e = (sun_g * moon_g).sum(0) / np.linalg.norm(sun_g, axis = 0) / np.linalg.norm(moon_g, axis = 0)
     fraction = 0.5 * (1.0 - cos_e)
     rows = ["hour,sun_alt,sun_az,moon_alt,moon_az,moon_fraction"]
     for i in range(365 * 24):
         rows.append(
-            f"{i},{sun.alt.deg[i]:.4f},{sun.az.deg[i]:.4f},{moon.alt.deg[i]:.4f},{moon.az.deg[i]:.4f},{fraction[i]:.5f}"  # pyright: ignore[reportUnknownMemberType]
+            f"{i},{sun.alt.deg[i]:.4f},{sun.az.deg[i]:.4f},{moon.alt.deg[i]:.4f},"
+            f"{moon.az.deg[i]:.4f},{fraction[i]:.5f}"
         )
     (OUT / "hourly_2026.csv").write_text("\n".join(rows) + "\n")
 
 
 def twilight() -> None:
     """Minutes per day in each band of the Sun's altitude, one-minute samples, from astropy's Sun."""
-    n = 365 * 1440
-    times = Time(START, scale = "utc") + np.arange(n) * u.minute  # pyright: ignore[reportUnknownVariableType]
+    times = instants(u.minute, 365 * 1440)
     frame = AltAz(obstime = times, location = site(), pressure = 0 * u.bar)
-    alt = np.asarray(get_sun(times).transform_to(frame).alt.deg).reshape(365, 1440)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+    alt = np.asarray(get_sun(times).transform_to(frame).alt.deg).reshape(365, 1440)
     rows = ["day,above_0,civil,nautical,astronomical,night"]
     for d in range(365):
         a = alt[d]
-        bands = [int((a > 0).sum()), int(((a <= 0) & (a > -6)).sum()), int(((a <= -6) & (a > -12)).sum()),
-                 int(((a <= -12) & (a > -18)).sum()), int((a <= -18).sum())]
+        bands = [
+            int((a > 0).sum()),
+            int(((a <= 0) & (a > -6)).sum()),
+            int(((a <= -6) & (a > -12)).sum()),
+            int(((a <= -12) & (a > -18)).sum()),
+            int((a <= -18).sum()),
+        ]
         rows.append(f"{d}," + ",".join(str(b) for b in bands))
     (OUT / "twilight_2026.csv").write_text("\n".join(rows) + "\n")
 
