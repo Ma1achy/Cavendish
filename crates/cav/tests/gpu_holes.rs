@@ -885,10 +885,8 @@ fn gpu_no_holes_while_flying_off_the_frame_control() {
     assert!(flight.holes > flight.cut_holes, "the stand-ins dithered off the frame: {flight:?}");
     // Flown for the record with the old rule (a stand-in let go when handed out).
     let terrain = cut_scene("stress-1e10");
-    for (path, speed) in [(HIGH, 160.0)] {
-        let flight = fly(&terrain, path, speed, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
-        println!("G1 the old rule off the frame {path:?} {speed}: {flight:?}");
-    }
+    let flight = fly(&terrain, HIGH, 160.0, OFF_FRAME, Fixes::StandInsGoWhenHandedOut, None);
+    println!("G1 the old rule off the frame {HIGH:?} 160: {flight:?}");
 }
 
 #[test]
