@@ -448,6 +448,59 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                     );
                 }
             }
+            // Which brick (and octant) draws the pixels around each hole, for a rerun on another
+            // GPU: the frame drawn once more with `tint_by_region = 6` (a fragment as its slot index
+            // and octant, `slot_notes` naming the slots), and for each brick its mask and the drawn
+            // coarse items beneath it. A hole pixel written by no brick shows as the sky colour.
+            if flight.frames_with == 0 && mask.iter().any(|h| *h) {
+                renderer.world_parts().1.lock().unwrap().tint_by_region = 6;
+                let bytes = draw(&view, streaming.frame(), false);
+                let (notes, drawn) = {
+                    let mut w = renderer.world_parts().1.lock().unwrap();
+                    w.tint_by_region = 0;
+                    (w.slot_notes.clone(), w.drawn.clone())
+                };
+                let width = size[0] as usize;
+                let mut named: Vec<u32> = Vec::new();
+                for i in (0..mask.len()).filter(|i| mask[*i]).take(8) {
+                    let (x, y) = (i % width, i / width);
+                    for (label, (a, b)) in [
+                        ("left", (x.wrapping_sub(1), y)),
+                        ("right", (x + 1, y)),
+                        ("up", (x, y.wrapping_sub(1))),
+                        ("down", (x, y + 1)),
+                    ] {
+                        if a >= width || b >= size[1] as usize || mask[b * width + a] {
+                            continue;
+                        }
+                        let at = (b * width + a) * 4;
+                        let slot = u32::from(bytes[at]) | (u32::from(bytes[at + 1]) << 8);
+                        let octant = bytes[at + 2] & 7;
+                        let held = bytes[at + 2] >> 3 & 1;
+                        let what = notes.iter().find(|n| n.0 == slot);
+                        println!(
+                            "HOLE frame {f} ({x},{y}) {label} ({a},{b}): slot {slot} octant {octant} (mask has it: {held}) brick {what:?}"
+                        );
+                        if what.is_some() && !named.contains(&slot) {
+                            named.push(slot);
+                        }
+                    }
+                }
+                for slot in named {
+                    let Some(&(_, level, key, octants, whole)) = notes.iter().find(|n| n.0 == slot) else {
+                        continue;
+                    };
+                    let beneath: Vec<_> = drawn
+                        .iter()
+                        .filter(|(l, k)| {
+                            *l < level && cav_sim::world::clipmap::ancestor(*l, *k, level) == key
+                        })
+                        .collect();
+                    println!(
+                        "HOLE frame {f} slot {slot}: level {level} key {key:?} whole {whole} octant mask {octants:08b}; drawn coarse items beneath it: {beneath:?}"
+                    );
+                }
+            }
             // Which draw-time knob closes the first frame's holes, for a rerun on another GPU: the
             // same view drawn again with one knob flipped at a time (a knob that empties the
             // frame's holes names the pass at fault; none does means a crack in the quads' own
@@ -470,6 +523,8 @@ fn fly(spec: &SceneSpec, path: Path, speed: f64, builds: usize, fixes: Fixes, pn
                 count("the band in one pass", &|w, on| w.band_in_one_pass = on);
                 count("stand-ins hidden", &|w, on| w.stand_ins_hidden = on);
                 count("buried faces drawn", &|w, on| w.buried_faces_drawn = on);
+                count("the octant gate off", &|w, on| w.dither_without_finer_octant = on);
+                count("the thin faces unwidened", &|w, on| w.thin_faces_unwidened = on);
                 count("no band skip", &|w, on| {
                     w.band_skip = if on {
                         cav_render::world::BandSkip::Never

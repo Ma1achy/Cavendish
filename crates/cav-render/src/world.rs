@@ -2552,6 +2552,11 @@ pub struct WorldGpu {
     pub one_stencil_value: bool,
     /// For tests: 1 to 4 to draw every world item flat in its region or item tag colour.
     pub tint_by_region: u32,
+    /// For tests: with `tint_by_region` at 6, each fragment is drawn as its slot index (red: low
+    /// byte, green: high byte) and its octant (blue: bits 0 to 2) with whether the slot's mask holds
+    /// that octant (blue bit 3); this lists the last frame's brick slots to read it with:
+    /// `(slot, level, key, octant mask, whole)`.
+    pub slot_notes: Vec<(u32, u8, ChunkKey, u32, bool)>,
     /// For tests: with [`WorldGpu::tint_by_region`] at 1 to 4, tag each item by its index in [`WorldGpu::items`].
     pub tint_by_item: bool,
     /// For tests: far bricks left out of `stand_in_groups` (`gpu_stand_in_regions_from_the_boxes_control`).
@@ -4113,6 +4118,7 @@ impl WorldGpu {
             }
         };
         let mut max_brick_slot = MAX_CHUNK_SLOTS;
+        self.slot_notes.clear();
         let mut brick_marks: Vec<(usize, u32)> = Vec::with_capacity(order.len() + 1);
         for (i, &key) in order.iter().enumerate() {
             brick_marks.push((draw_items.len(), total_quads));
@@ -4131,6 +4137,9 @@ impl WorldGpu {
             let cell_f32 = (side as f32) / 32.0;
             let slot_idx = gb.slot as usize;
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
+            if self.tint_by_region == 6 {
+                self.slot_notes.push((gb.slot, key.0, key.1, octants_of(&key), whole_set.contains(&key)));
+            }
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
                 hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
