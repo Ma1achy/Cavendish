@@ -7140,7 +7140,7 @@ mod tests {
     fn measure_the_swap_error_of_coarse_bricks() {
         use cav_sim::world::coarse::CoarseMode;
         const FOCAL: f64 = 1713.0;
-        for scene in ["town", "terrain"] {
+        for scene in ["town", "stress-1e10"] {
             let spec = cav_sim::load(scene).expect("a dev scene");
             for mode in [CoarseMode::AnyCover, CoarseMode::Fraction] {
                 let world =
@@ -7152,6 +7152,12 @@ mod tests {
                     // Top of each column (global column at its level -> top in that level's cells).
                     let tops = |level: u8| -> StdHashMap<(i64, i64), f64> {
                         let (lo, hi) = grid.bricks_of(level, &extent);
+                        // A window of 24 coarse bricks (4 on stress-1e10) about the origin (`stress-1e10` is huge).
+                        let reach = if scene == "town" { 24i64 } else { 4 } << (coarse - level);
+                        let (lo, hi) = (
+                            ChunkKey::new(lo.x.max(-reach), lo.y.max(-reach), lo.z.max(-reach)),
+                            ChunkKey::new(hi.x.min(reach), hi.y.min(reach), hi.z.min(reach)),
+                        );
                         let mut map: StdHashMap<(i64, i64), f64> = StdHashMap::default();
                         for kz in lo.z..=hi.z {
                             for ky in lo.y..=hi.y {
@@ -7178,6 +7184,7 @@ mod tests {
                     let (fine_tops, coarse_tops) = (tops(fine), tops(coarse));
                     let (mut n, mut sum, mut worst, mut over, mut above) =
                         (0usize, 0.0f64, 0.0f64, 0usize, 0usize);
+                    let mut devs: Vec<f64> = Vec::new();
                     for (&(gx, gy), &top) in &coarse_tops {
                         let children = [(0, 0), (1, 0), (0, 1), (1, 1)]
                             .iter()
@@ -7189,20 +7196,23 @@ mod tests {
                             Some(t) => {
                                 let dev = (top - t / 2.0).abs();
                                 sum += dev;
+                                devs.push(dev);
                                 worst = worst.max(dev);
                                 above += usize::from(dev > 0.5);
                             }
                         }
                     }
+                    devs.sort_by(f64::total_cmp);
+                    let p99 = devs.get(devs.len() * 99 / 100).copied().unwrap_or(0.0);
                     let cell = grid.brick_side(coarse) / 32.0;
                     let at_swap = 1713.0 / (11.4 * 32.0 * grid.brick_side(fine) / 32.0 / cell);
                     // One pixel: the distance at which `worst` cells (+ 1 cell where a column overhangs) is a pixel.
-                    let metres = worst.max(if over > 0 { 1.0 } else { 0.0 }) * cell;
+                    let metres = p99.max(if over > 0 { 1.0 } else { 0.0 }) * cell;
                     let d1 = metres * FOCAL;
                     println!(
-                        "SWAP {scene} {mode:?} L{fine}->L{coarse}: {n} columns, mean dev {:.2} cells, worst {worst:.2} cells ({:.2} px at today's swap), >0.5 cell {above}, overhang {over} ({:.1} %); one pixel needs {d1:.0} m = {:.0} finer bricks out (ring cap 16)",
+                        "SWAP {scene} {mode:?} L{fine}->L{coarse}: {n} columns, mean dev {:.2} cells, 99th percentile {p99:.2} ({:.2} px at today's swap), worst {worst:.2}, >0.5 cell {above}, overhang {over} ({:.1} %); one pixel at the 99th percentile needs {d1:.0} m = {:.0} finer bricks out (ring cap 16)",
                         sum / (n - over).max(1) as f64,
-                        worst * at_swap,
+                        p99 * at_swap,
                         100.0 * over as f64 / n as f64,
                         d1 / grid.brick_side(fine)
                     );
