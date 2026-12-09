@@ -147,6 +147,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 /// workspace crate has a row, so that a new crate is added here on purpose.
 pub const PLAN: &[(&str, &[&str])] = &[
     ("cav-core", &[]),
+    ("cav-audio", &["cav-core"]),
     ("cav-prof-alloc", &[]),
     ("cav-prof", &["cav-prof-alloc"]),
     ("cav-sim", &["cav-core", "cav-prof"]),
@@ -273,6 +274,7 @@ pub const MUST_NOT_LINK: &[(&str, &[&str])] = &[
     ("cav-engine", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-sim", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-core", &["serde", "egui", "wgpu"]),
+    ("cav-audio", &["cav-engine", "cav-app", "egui", "wgpu", "winit", "eframe"]),
     ("cav-prof", &["cav-core", "cav-prof-alloc", "serde", "egui", "wgpu", "winit", "eframe"]),
 ];
 
@@ -602,6 +604,7 @@ cav-app = { path = "crates/cav-app" }
         // among them.
         for held in [
             "cav-core",
+            "cav-audio",
             "cav-prof",
             "cav-prof-alloc",
             "cav-sim",

@@ -1,0 +1,297 @@
+//! Deterministic spatial-audio core: physical sound sources, control-tick clock, fractional delay
+//! lines, click-free parameter ramps, complementary one-pole bands, the fixed 128-sample callback
+//! ring and the bit-exact offline/live renderer (`docs/research/audio.md` §§4.1, 6.1, 9.1).
+//!
+//! Conventions throughout this crate:
+//! - SI units: positions in metres in the world's right-handed frame (`x` east, `y` north, `z` up),
+//!   speeds in `m/s`, acoustic power in watts (`W`), acoustic pressure in pascals (`Pa`, RMS unless
+//!   stated), frequencies in hertz (`Hz`), times in seconds (`s`) or integer audio sample indices
+//!   at [`SAMPLE_RATE_HZ`] (`48 000 Hz`).
+//! - **Bit-exact arithmetic rule** (`docs/research/audio.md` §6.1 rule 5): every sample-rate and
+//!   control-rate calculation on the audio path uses only `+`, `-`, `*`, `/` and `sqrt` of `f64`,
+//!   integer operations, [`cav_core::trig`] (angles in turns) and [`cav_core::cadence::keyed`].
+//!   Neither `mul_add` nor any platform `libm` transcendental (`sin`, `cos`, `exp`, `ln`, `log10`,
+//!   `powf`) appears in non-test source, so native and WebAssembly builds produce identical bits.
+//!
+//! ## What this crate is for
+//! Turning plain per-tick world snapshots (`TickSnapshot`: listener pose, per-source parameters,
+//! sample-stamped events and interpolated motion poses) and physical [`SoundSource`] definitions
+//! into a deterministic stereo audio stream:
+//! - [`clock`]: the `1 024`-sample [`ControlTick`] (`21.333 ms` at `48 kHz`) on its own sample
+//!   clock, decoupled from the engine's `Time` and `0.05 s` solver step, with keyframe [`PoseTrack`]
+//!   interpolation between engine steps;
+//! - [`source`]: [`SoundSource`] with an 8-band audible power spectrum (`63 Hz … 8 kHz`, watts)
+//!   and a 9-band infrasound power spectrum (`0.125 Hz … 32 Hz`, watts), free-field and
+//!   ground-plane RMS pressure laws, directivity and pure sample-indexed generators;
+//! - [`ramp`]: raised-cosine parameter [`Ramp`]s of at least `30 ms` (`1 440` samples at `48 kHz`,
+//!   `SA-6` `<= -60 dB` spectral splatter);
+//! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
+//!   Kaiser-windowed sinc interpolation (`SA-8`);
+//! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters and unity-reconstructing complementary
+//!   [`OnePoleBands`] filter banks;
+//! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
+//!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
+//! - [`render`]: [`AudioRenderer`], multi-threaded per-voice rendering summed in deterministic
+//!   [`SourceId`] order, in-memory IEEE-754 `f64` and 24-bit RIFF/WAVE encoders, late-tick logging
+//!   and the [`verify_byte_identity`] harness (`SA-7`).
+//!
+//! ## What it may depend on
+//! Only `cav-core` (`cav-validate` in `[dev-dependencies]` only). It must never depend on an audio
+//! device or file I/O crate (`cpal`, `std::fs`), on `cav-engine`, or on any GPU or window crate
+//! (`wgpu`, `egui`, `winit`, `eframe`): `cav-app` owns the live output device and web AudioWorklet
+//! glue, and `cav` owns command-line WAV file writing, handing plain per-tick data into this crate.
+
+#![warn(missing_docs)]
+
+pub mod bands;
+pub mod clock;
+pub mod delay;
+pub mod ramp;
+pub mod render;
+pub mod ring;
+pub mod source;
+
+use std::fmt;
+
+pub use bands::{EarBands, FourBands, OnePole, OnePoleBands};
+pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
+pub use delay::{DelayKind, DelayLine};
+pub use ramp::Ramp;
+pub use render::{
+    AudioEvent, AudioRenderer, ByteIdentityReport, LateTickEvent, RenderConfig, RenderedAudio, SourceParams,
+    TickSnapshot, verify_byte_identity,
+};
+pub use ring::{BlockRing, StereoFrame};
+pub use source::{
+    Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS,
+    SoundSource, SourceAttachment, SourceId, TonePartial,
+};
+
+/// Default engine audio sample rate, hertz (`48 000 Hz`).
+pub const SAMPLE_RATE_HZ: u32 = 48_000;
+
+/// Default engine audio sample rate as `f64`, hertz (`48 000.0 Hz`).
+pub const SAMPLE_RATE: f64 = 48_000.0;
+
+/// Fixed internal DSP block length, frames (`128` samples = `2.667 ms` at `48 kHz`, matching the
+/// Web Audio `AudioWorklet` render quantum; `docs/research/audio.md` §3.4, §6.1).
+pub const BLOCK_LEN: usize = 128;
+
+/// Fixed software latency introduced by the [`BlockRing`] callback bridge, frames (`128` samples):
+/// a unit impulse at input sample `n` with zero propagation delay appears at output sample
+/// `n + SOFTWARE_LATENCY_SAMPLES` for every host callback size (`SA-7`).
+pub const SOFTWARE_LATENCY_SAMPLES: usize = BLOCK_LEN;
+
+/// Fixed control-plane update period on the audio sample clock, samples (`1 024` samples =
+/// `21.333 ms` at `48 kHz`, i.e. `8` internal [`BLOCK_LEN`] blocks; `docs/research/audio.md` §9.1).
+pub const CONTROL_TICK_SAMPLES: u64 = 1_024;
+
+/// Number of [`BLOCK_LEN`] DSP blocks per [`CONTROL_TICK_SAMPLES`] control tick (`8`).
+pub const BLOCKS_PER_TICK: usize = (CONTROL_TICK_SAMPLES as usize) / BLOCK_LEN;
+
+/// Minimum click-free parameter ramp duration at [`SAMPLE_RATE_HZ`], samples (`30 ms` = `1 440`
+/// samples; `docs/research/audio.md` §2.8, `SA-6`).
+pub const MIN_RAMP_SAMPLES: usize = 1_440;
+
+/// Default parameter ramp duration at [`SAMPLE_RATE_HZ`], samples (`50 ms` = `2 400` samples).
+pub const DEFAULT_RAMP_SAMPLES: usize = 2_400;
+
+/// Standard dry-air mass density at `20 °C` and `101.325 kPa`, `kg/m³`
+/// (`docs/research/audio/audio_coupling.py`).
+pub const AIR_DENSITY_KG_M3: f64 = 1.204;
+
+/// Standard dry-air speed of sound at `20 °C`, `m/s` (`docs/research/audio/audio_signal.py`).
+pub const SOUND_SPEED_M_S: f64 = 343.2;
+
+/// Near-field distance clamp for point-source `1 / r` pressure evaluation, metres (`0.25 m`;
+/// `docs/research/audio.md` §2.1).
+pub const MIN_DISTANCE_M: f64 = 0.25;
+
+/// Maximum simultaneous sound sources accepted by an [`AudioRenderer`] (`docs/slices/S2.md` §3.1).
+pub const MAX_SOURCES: usize = 256;
+
+/// Maximum delay-line capacity per voice, samples (`96 000` samples = `2.0 s` at `48 kHz`, over
+/// `680 m` of propagation path; `docs/slices/S2.md` §3.1).
+pub const MAX_DELAY_SAMPLES: usize = 96_000;
+
+/// Maximum offline render length in one call, stereo frames (`14 400 000` frames = `5 min` at
+/// `48 kHz`; `docs/slices/S2.md` §3.1).
+pub const MAX_OFFLINE_FRAMES: usize = 14_400_000;
+
+/// Maximum length of an in-memory [`Generator::Sample`] table, samples (`2 400 000` samples =
+/// `50 s` at `48 kHz`; `docs/slices/S2.md` §3.1).
+pub const MAX_SAMPLE_TABLE_LEN: usize = 2_400_000;
+
+/// Errors returned when validating a [`SoundSource`], [`Ramp`], [`DelayLine`] or render request
+/// against its physical and memory bounds before allocating.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioError {
+    /// A sample rate of zero was supplied.
+    InvalidSampleRate {
+        /// The rejected sample rate, hertz.
+        sample_rate_hz: u32,
+    },
+    /// A parameter ramp shorter than `30 ms` was requested on the production path (`SA-6`).
+    RampTooShort {
+        /// Requested ramp length, samples.
+        requested_samples: usize,
+        /// Minimum permitted ramp length at the active sample rate, samples.
+        min_samples: usize,
+    },
+    /// More than [`MAX_SOURCES`] sources were supplied.
+    TooManySources {
+        /// Supplied source count.
+        count: usize,
+        /// Hard cap ([`MAX_SOURCES`]).
+        max: usize,
+    },
+    /// A delay line longer than [`MAX_DELAY_SAMPLES`] was requested.
+    DelayTooLong {
+        /// Requested maximum delay, samples.
+        requested_samples: usize,
+        /// Hard cap ([`MAX_DELAY_SAMPLES`]).
+        max_samples: usize,
+    },
+    /// An offline render longer than [`MAX_OFFLINE_FRAMES`] was requested.
+    TooManyFrames {
+        /// Requested frame count.
+        requested_frames: usize,
+        /// Hard cap ([`MAX_OFFLINE_FRAMES`]).
+        max_frames: usize,
+    },
+    /// A [`Generator::Sample`] waveform exceeded [`MAX_SAMPLE_TABLE_LEN`].
+    SampleTableTooLong {
+        /// Supplied sample count.
+        len: usize,
+        /// Hard cap ([`MAX_SAMPLE_TABLE_LEN`]).
+        max_len: usize,
+    },
+    /// A band power in watts was negative or non-finite.
+    InvalidBandPower {
+        /// Band index within the audible or infrasound array.
+        band: usize,
+        /// Rejected value, watts.
+        watts: f64,
+    },
+    /// A callback size sequence contained zero or was empty.
+    InvalidCallbackSizes,
+}
+
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSampleRate { sample_rate_hz } => {
+                write!(f, "sample rate must be positive, got {sample_rate_hz} Hz")
+            }
+            Self::RampTooShort { requested_samples, min_samples } => write!(
+                f,
+                "parameter ramp of {requested_samples} samples is below the 30 ms click-free minimum \
+                 ({min_samples} samples)"
+            ),
+            Self::TooManySources { count, max } => {
+                write!(f, "scene has {count} sound sources, exceeding the cap of {max}")
+            }
+            Self::DelayTooLong { requested_samples, max_samples } => write!(
+                f,
+                "delay line of {requested_samples} samples exceeds the cap of {max_samples} samples"
+            ),
+            Self::TooManyFrames { requested_frames, max_frames } => write!(
+                f,
+                "offline render of {requested_frames} frames exceeds the cap of {max_frames} frames"
+            ),
+            Self::SampleTableTooLong { len, max_len } => {
+                write!(f, "sample generator of {len} samples exceeds the cap of {max_len} samples")
+            }
+            Self::InvalidBandPower { band, watts } => {
+                write!(f, "band {band} acoustic power must be finite and non-negative, got {watts} W")
+            }
+            Self::InvalidCallbackSizes => {
+                write!(f, "callback size list must be non-empty and every size at least 1 frame")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}
+
+/// Minimum click-free ramp length (`30 ms`, rounded up) at `sample_rate_hz`, in samples.
+#[must_use]
+pub const fn min_ramp_samples_for_rate(sample_rate_hz: u32) -> usize {
+    (30 * (sample_rate_hz as u64)).div_ceil(1_000) as usize
+}
+
+/// Exact floor of a finite `f64` within `i64` range using only integer cast and comparison.
+#[inline]
+pub(crate) fn portable_floor_i64(x: f64) -> i64 {
+    let mut i = x as i64;
+    if (i as f64) > x {
+        i -= 1;
+    }
+    i
+}
+
+/// Nearest integer of a finite `f64` (ties to even, matching NumPy's `np.rint` and IEEE-754
+/// round-to-nearest-even) using only `+`, `-` and integer parity.
+#[inline]
+pub(crate) fn portable_rint_i64(x: f64) -> i64 {
+    let lo = portable_floor_i64(x);
+    let frac = x - (lo as f64);
+    if frac < 0.5 {
+        lo
+    } else if frac > 0.5 {
+        lo + 1
+    } else if (lo & 1) == 0 {
+        lo
+    } else {
+        lo + 1
+    }
+}
+
+/// Modified Bessel function of the first kind `I_0(z)` via its positive-term power series
+/// `sum_{m=0}^{24} ((z^2 / 4)^m / (m!)^2)`, using only `+`, `*` and `/`.
+///
+/// Accurate to `< 1 ulp` for all `|z| <= 12.0` (Kaiser window shapes up to `beta = 12`).
+/// Dimensionless.
+#[must_use]
+pub fn bessel_i0(z: f64) -> f64 {
+    let quarter_z2 = 0.25 * z * z;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut m = 1u32;
+    while m <= 24 {
+        let denom = (m as f64) * (m as f64);
+        term = (term * quarter_z2) / denom;
+        sum += term;
+        m += 1;
+    }
+    sum
+}
+
+/// Normalized cardinal sine `sinc(x) = sin(pi * x) / (pi * x)` (`1.0` at `x = 0`, `0.0` at every
+/// non-zero integer `x`), computed through [`cav_core::trig::sin_turns`] and `+ - * /` only.
+/// Dimensionless.
+#[must_use]
+pub fn portable_sinc(x: f64) -> f64 {
+    const PI: f64 = std::f64::consts::PI;
+    if x.abs() <= 1.0e-9 {
+        let px = PI * x;
+        let px2 = px * px;
+        1.0 - px2 / 6.0 + (px2 * px2) / 120.0
+    } else {
+        cav_core::trig::sin_turns(0.5 * x) / (PI * x)
+    }
+}
+
+/// 64-bit FNV-1a digest of a byte slice, for deterministic byte-identity reporting.
+#[must_use]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests;
