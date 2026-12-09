@@ -86,8 +86,19 @@ untouched.
 
 ## 6. For the coordinator
 
-No GPU test or picture: this task is CPU only. Commands run: `cargo test -p cav-core --lib sky`,
-`cargo clippy -p cav-core --all-targets -- -D warnings`, `cargo fmt`, `cargo xtask quick` (see the PR).
+No GPU test or picture: this task is CPU only. Commands run and their results:
+- `cargo test -p cav-core --lib sky`: 17 passed. `cargo test -p cav-core`: 396 passed, 3 failed
+  (`polyhedral::linear::tests::the_linear_kernel_s_far_slope`, `voxel::cut::tests::validation_c3b_s_*`, a stale
+  platform-libm fixture): the same three fail on `origin/main` in a clean worktree, so they are pre-existing.
+- `cargo fmt --check` clean; `cargo clippy -p cav-core --all-targets -- -D warnings` clean. The workspace-wide
+  clippy does not build here (`winit` reports the platform unsupported in this container); not caused by this change.
+- `cargo test -p xtask` 72 passed, including `the_crates_depend_as_the_plan_says` (no new dependency).
+- `cargo test -p cav-memtest --test spec_bounds slow_the_undo_history`: ok (no scene-spec field was added).
+- `cargo xtask quick` stops at its Python step: pyright (strict, over `python/`) reports 4 errors in
+  `python/tests/test_figures.py:74` (numpy `ArrayLike` partly unknown with this container's numpy), a file this
+  task does not touch; `scripts/style_check.py` passes on the new script. The Rust steps after it were run by hand as above.
+- Profiler: no span or counter was added, so `docs/profile/spans.md`, `COUNTER_RULES` and `prof_tests` are
+  unchanged; no speed claim is made (the whole year's twilight table, 525 600 Sun evaluations, runs inside a 0.2 s test).
 The validation report (`cargo xtask validate --report`) was not regenerated here (it needs the full tiers);
 the sky is not registered as a `cav_validate::case!` yet, so it adds no row: the coordinator may register
 `k1`/`k2`/`k3` as `sky.sun_against_astropy` and `sky.moon_against_astropy` when the report is next regenerated.
