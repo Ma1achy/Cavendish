@@ -1,0 +1,264 @@
+//! `cav audio`: headless offline audio rendering (`TASK-S31-03`, `docs/research/audio.md` §§2.1,
+//! 2.6, 3.4, 8, 9.1).
+//!
+//! Translates a [`cav_sim::SceneSpec`] and its active viewport camera into `R1` direct-sound
+//! [`cav_audio::TickSnapshot`]s on [`cav_audio::SampleClock`]'s `1 024`-sample control ticks and
+//! writes deterministic 24-bit stereo RIFF/WAVE PCM bytes (`48 000 Hz`) with zero GPU and zero
+//! hardware audio dependencies.
+
+use cav_audio::{
+    AirMedium, AudioRenderer, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
+    INFRA_BANDS, MAX_OFFLINE_FRAMES, MAX_SOURCES, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceAttachment,
+    SourceId, SpatialMode, TonePartial, listener_pose_from_camera_basis,
+};
+use cav_core::maths::{Pose, Vec3};
+use cav_core::time::Time;
+use cav_sim::{Poses, SceneSpec};
+
+use crate::args::Args;
+use crate::session::Session;
+
+const AUDIO_USAGE: &str = "\
+cav audio <command>
+
+  render <scene> --out <file.wav> [--duration <s>] [--from <time>]
+         [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
+         [--panning woodworth|equal-power] [--threads <n>] [--exec \"<commands>\"]
+                                 render R1 direct sound (1/r distance, ISO 9613-1 air absorption,
+                                 retarded-time trajectory Doppler, Woodworth ITD + head-shadow
+                                 shelf) to a deterministic 24-bit 48 kHz stereo WAV, headless
+  help                           this text
+";
+
+/// Entry point for `cav audio …`.
+pub fn run(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Result<(), String> {
+    let Some((sub, rest)) = raw.split_first() else {
+        print!("{AUDIO_USAGE}");
+        return Ok(());
+    };
+    match sub.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{AUDIO_USAGE}");
+            Ok(())
+        }
+        "render" => render_wav(rest, parse_time),
+        other => Err(format!("`{other}` is not an audio command\n\n{AUDIO_USAGE}")),
+    }
+}
+
+fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Result<(), String> {
+    let mut args = Args::parse(
+        raw,
+        &["out", "duration", "from", "temperature", "humidity", "pressure", "panning", "threads", "exec"],
+    )?;
+    let out = args.option("out").ok_or("`cav audio render` needs --out <file.wav>")?;
+    if !out.to_ascii_lowercase().ends_with(".wav") {
+        return Err(format!("--out `{out}`: audio output must be a `.wav` file"));
+    }
+
+    let max_duration_s = (MAX_OFFLINE_FRAMES as f64) / f64::from(SAMPLE_RATE_HZ);
+    let asked_duration = match args.option("duration") {
+        Some(text) => {
+            let d = text
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d > 0.0 && *d <= max_duration_s)
+                .ok_or_else(|| {
+                    format!("--duration {text}: expected seconds > 0 and <= {max_duration_s:.1}")
+                })?;
+            Some(d)
+        }
+        None => None,
+    };
+
+    let from_time = match args.option("from") {
+        Some(text) => parse_time(&text)?,
+        None => Time::ZERO,
+    };
+
+    let temperature_c = parse_f64_option(args.option("temperature"), 20.0, "--temperature")?;
+    let humidity_pct = parse_f64_option(args.option("humidity"), 50.0, "--humidity")?;
+    let pressure_kpa = parse_f64_option(args.option("pressure"), 101.325, "--pressure")?;
+    let air = AirMedium::try_new(temperature_c, humidity_pct, pressure_kpa)
+        .map_err(|e| format!("invalid air medium: {e}"))?;
+
+    let spatial_mode = match args.option("panning").as_deref() {
+        None | Some("woodworth") => SpatialMode::WoodworthHeadShadow,
+        Some("equal-power") => SpatialMode::EqualPower,
+        Some(other) => {
+            return Err(format!("--panning {other}: expected `woodworth` or `equal-power`"));
+        }
+    };
+
+    let threads = match args.option("threads") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| format!("--threads {text}: expected an integer from 1 to 64"))?,
+        None => 1,
+    };
+
+    let exec = args.option("exec");
+    let [scene]: [String; 1] =
+        args.finish(1)?.try_into().map_err(|_| "`cav audio render` takes one scene")?;
+
+    let started = std::time::Instant::now();
+    let mut session = Session::new();
+    session.load(&scene)?;
+    if let Some(script) = exec {
+        session.engine.run_script(&script)?;
+    }
+
+    let spec = session.engine.spec();
+    let duration_s = asked_duration.unwrap_or_else(|| {
+        if spec.duration.is_finite() && spec.duration > 0.0 { spec.duration.clamp(0.1, 5.0) } else { 1.0 }
+    });
+    let total_frames = ((duration_s * f64::from(SAMPLE_RATE_HZ)).round() as usize).max(1);
+    if total_frames > MAX_OFFLINE_FRAMES {
+        return Err(format!("requested {total_frames} frames exceeds maximum {MAX_OFFLINE_FRAMES}"));
+    }
+
+    let active = session.engine.active_pane();
+    let pane = if session.engine.content(active) == cav_engine::PaneContent::Scene {
+        active
+    } else {
+        (0..session.engine.panes())
+            .find(|&p| session.engine.content(p) == cav_engine::PaneContent::Scene)
+            .unwrap_or(0)
+    };
+    let view = session.engine.view(pane).clone();
+    let (to_eye, right, up) = view.basis();
+    let eye = [
+        view.target[0] + view.distance * to_eye[0],
+        view.target[1] + view.distance * to_eye[1],
+        view.target[2] + view.distance * to_eye[2],
+    ];
+    let listener_pose = listener_pose_from_camera_basis(eye, to_eye, right, up);
+
+    let (sources, poses) = compile_scene_sources(spec)?;
+    let dcfg = DirectConfig { air, spatial_mode, ..DirectConfig::default() };
+    let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
+    let clock = SampleClock::try_new(SAMPLE_RATE_HZ, from_time).map_err(|e| e.to_string())?;
+
+    let snapshots = model.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &sources,
+        |_| listener_pose,
+        |src, t_audio| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            SourceAttachment::Body(id) => {
+                let idx = id as usize;
+                if idx < poses.len() {
+                    poses.pose(idx, from_time.plus(Time::from_seconds(t_audio)))
+                } else {
+                    Pose::at(Vec3::ZERO)
+                }
+            }
+            SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
+        },
+    );
+
+    let source_count = sources.len();
+    let mut rcfg = dcfg.render_config();
+    rcfg.threads = threads;
+    let rendered =
+        AudioRenderer::render_offline(sources, snapshots, total_frames, rcfg).map_err(|e| e.to_string())?;
+    let wav_bytes = rendered.to_wav_pcm24_bytes();
+    if let Some(parent) = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&out, &wav_bytes).map_err(|e| format!("writing {out}: {e}"))?;
+
+    let digest = rendered.digest_f64_fnv1a();
+    println!(
+        "{out}: {} frames ({:.3} s @ {} Hz, 24-bit stereo), {} bytes, {} source(s), \
+         scene `{}`, {:.1} C / {:.0} % RH, fnv1a={digest:016x}, {:.2} s",
+        rendered.frames(),
+        (rendered.frames() as f64) / f64::from(SAMPLE_RATE_HZ),
+        SAMPLE_RATE_HZ,
+        wav_bytes.len(),
+        source_count,
+        spec.name,
+        air.temperature_c(),
+        air.relative_humidity_pct(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_f64_option(given: Option<String>, default: f64, flag: &str) -> Result<f64, String> {
+    match given {
+        Some(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{flag} {text}: expected a finite number")),
+        None => Ok(default),
+    }
+}
+
+fn compile_scene_sources(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Poses), String> {
+    let resolved = spec.resolved()?;
+    let poses = Poses::try_new(&resolved)?;
+    let mut sources = Vec::new();
+
+    for (idx, body) in resolved.bodies.iter().enumerate() {
+        if sources.len() >= MAX_SOURCES {
+            break;
+        }
+        let mass_kg = if body.mass.is_finite() && body.mass > 0.0 { body.mass } else { 1.0 };
+        let total_watts = (1.0e-3 * (1.0 + mass_kg.sqrt())).min(0.04);
+        let f0 = 220.0 + 55.0 * ((idx % 8) as f64);
+        let partials = vec![
+            TonePartial { frequency_hz: f0, phase_turns: 0.0, weight: 0.40 },
+            TonePartial { frequency_hz: 2.0 * f0, phase_turns: 0.125, weight: 0.30 },
+            TonePartial { frequency_hz: 4.0 * f0, phase_turns: 0.25, weight: 0.18 },
+            TonePartial { frequency_hz: 10.0 * f0, phase_turns: 0.375, weight: 0.12 },
+        ];
+        let mut ear_bands = [0.0; EAR_BANDS];
+        for p in &partials {
+            let b = SoundSource::octave_band_for_hz(p.frequency_hz);
+            ear_bands[b] += total_watts * p.weight;
+        }
+        if let Ok(src) = SoundSource::try_new(
+            SourceId(idx as u64),
+            SourceAttachment::Body(idx as u64),
+            ear_bands,
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::MultiTone { partials },
+        ) {
+            sources.push(src);
+        }
+    }
+
+    if let Some(world) = &resolved.world {
+        let base_id = resolved.bodies.len() as u64;
+        for (p_idx, piece) in world.pieces.iter().enumerate() {
+            if sources.len() >= MAX_SOURCES {
+                break;
+            }
+            if !world.materials.get(piece.material).is_some_and(|m| m.glow.is_some()) {
+                continue;
+            }
+            let centre = match &piece.kind {
+                cav_sim::world::PieceKind::Box { centre, .. } => Vec3::new(centre[0], centre[1], centre[2]),
+                cav_sim::world::PieceKind::Terrain { .. } => continue,
+            };
+            let f0 = 330.0 + 40.0 * ((p_idx % 6) as f64);
+            if let Ok(src) = SoundSource::tone(
+                SourceId(base_id + (p_idx as u64)),
+                SourceAttachment::World(Pose::at(centre)),
+                f0,
+                0.005,
+            ) {
+                sources.push(src);
+            }
+        }
+    }
+
+    Ok((sources, poses))
+}

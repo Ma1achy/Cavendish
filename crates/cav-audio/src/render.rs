@@ -7,11 +7,38 @@ use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AudioError, BLOCK_LEN, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine,
-    EAR_BANDS, EarBands, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES, MAX_SOURCES, Ramp, SAMPLE_RATE_HZ,
-    SoundSource, SourceId, StereoFrame, fnv1a_64, min_ramp_samples_for_rate, portable_rint_i64,
+    AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, CONTROL_TICK_SAMPLES, ControlTick,
+    DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, EAR_BANDS, EarBands, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES,
+    MAX_SOURCES, OctaveShelfBank, Ramp, SAMPLE_RATE_HZ, SoundSource, SourceId, StereoFrame, fnv1a_64,
+    min_ramp_samples_for_rate,
+    panning::{CENTRE_EAR_GAIN, HeadShadowShelf},
+    portable_rint_i64,
     ring::BlockRing,
 };
+
+/// Sub-tick retarded-delay, distance-gain and 3-band head-shadow shelf targets for one
+/// [`SoundSource`] during a `1 024`-sample [`ControlTick`] (`R1`, `TASK-S31-03`).
+///
+/// Delay and continuous `1 / r` trajectory gain are specified as `(value, d_value_per_sample)`
+/// Hermite knots at the `9` internal `128`-sample [`BLOCK_LEN`] boundaries (`0, 128, …, 1 024`) of
+/// the control tick so high-speed close Doppler passes track `sin(2 pi f t_e) / r(t_e)` with zero
+/// ramp lag while keeping `TickSnapshot` pure plain data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BinauralParams {
+    /// Left-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick.
+    pub left_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Right-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick.
+    pub right_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Trajectory distance/directivity `(amplitude_gain, gain_rate_per_sample)` at the `9` block
+    /// boundaries of a tick.
+    pub distance_gain_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Left-ear 3-band head-shadow shelf linear amplitude targets `[dc, mid, high]` (smoothed by
+    /// `>= 30 ms` [`Ramp`]s).
+    pub left_shelf_gains: [f64; 3],
+    /// Right-ear 3-band head-shadow shelf linear amplitude targets `[dc, mid, high]` (smoothed by
+    /// `>= 30 ms` [`Ramp`]s).
+    pub right_shelf_gains: [f64; 3],
+}
 
 /// Target DSP parameters for one [`SoundSource`] during a `1 024`-sample [`ControlTick`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,13 +50,17 @@ pub struct SourceParams {
     /// Per-octave-band linear gains (`63 Hz … 8 kHz`, dimensionless; smoothed per band).
     pub band_gains: [f64; EAR_BANDS],
     /// Target propagation delay in samples (`0 ..= max_delay_samples`; interpolated across the
-    /// `1 024`-sample control tick).
+    /// `1 024`-sample control tick when `binaural` is `None`).
     pub delay_samples: f64,
     /// Equal-power stereo pan in `[-1.0, 1.0]` (`-1.0` hard left, `0.0` centre, `+1.0` hard right;
-    /// smoothed by a `>= 30 ms` [`Ramp`] and evaluated via [`cav_core::trig::sin_cos_turns`]).
+    /// smoothed by a `>= 30 ms` [`Ramp`] and evaluated via [`cav_core::trig::sin_cos_turns`] when
+    /// `binaural` is `None`).
     pub pan: f64,
     /// Fractional delay-line interpolation rule (`Cubic` or `Sinc16`).
     pub delay_kind: DelayKind,
+    /// Optional `R1` binaural Woodworth-ITD + head-shadow shelf + sub-tick Doppler knots (`None`
+    /// selects scalar `delay_samples` and equal-power `pan`).
+    pub binaural: Option<BinauralParams>,
 }
 
 impl SourceParams {
@@ -43,6 +74,7 @@ impl SourceParams {
             delay_samples: 0.0,
             pan: 0.0,
             delay_kind: DelayKind::Cubic,
+            binaural: None,
         }
     }
 }
@@ -137,6 +169,13 @@ pub struct RenderConfig {
     pub threads: usize,
     /// Whether reaching a [`ControlTick`] with no queued [`TickSnapshot`] logs a [`LateTickEvent`].
     pub track_late_ticks: bool,
+    /// Eight-band filter topology (`OnePole` default; `OctaveShelf` for calibrated `R1` ISO 9613-1
+    /// air absorption).
+    pub band_filter: BandFilterKind,
+    /// Whether each voice pre-fills its delay line at negative sample indices
+    /// `-(max_delay_samples + 24) .. 0` from [`SoundSource::sample_at`] so sources already active
+    /// before `t = 0` have wave energy in flight at sample `0`.
+    pub pre_roll_sources: bool,
 }
 
 impl Default for RenderConfig {
@@ -147,6 +186,8 @@ impl Default for RenderConfig {
             max_delay_samples: 8_192,
             threads: 1,
             track_late_ticks: false,
+            band_filter: BandFilterKind::OnePole,
+            pre_roll_sources: false,
         }
     }
 }
@@ -268,10 +309,18 @@ struct VoiceState {
     delay_step_per_sample: f64,
     delay_steps_left: usize,
     delay_target: f64,
-    bands: EarBands,
+    band_filter: BandFilterKind,
+    bands_left: EarBands,
+    bands_right: EarBands,
+    octave_shelf_left: OctaveShelfBank,
+    octave_shelf_right: OctaveShelfBank,
+    head_shadow: HeadShadowShelf,
     gain_ramp: Ramp,
     band_ramps: [Ramp; EAR_BANDS],
     pan_ramp: Ramp,
+    left_shelf_ramps: [Ramp; 3],
+    right_shelf_ramps: [Ramp; 3],
+    active_binaural: Option<(ControlTick, BinauralParams)>,
     pending_events: Vec<AudioEvent>,
     scratch_block: [StereoFrame; BLOCK_LEN],
 }
@@ -279,28 +328,46 @@ struct VoiceState {
 impl VoiceState {
     fn try_new(source: SoundSource, config: &RenderConfig) -> Result<Self, AudioError> {
         let sr = config.sample_rate_hz;
+        let sr_f = f64::from(sr);
         let ramp = config.ramp_samples;
         let gain_ramp = Ramp::try_new(1.0, ramp, sr)?;
         let unit_band = Ramp::try_new(1.0, ramp, sr)?;
         let pan_ramp = Ramp::try_new(0.0, ramp, sr)?;
+        let shelf_ramp = Ramp::try_new(CENTRE_EAR_GAIN, ramp, sr)?;
+        let mut delay_line = DelayLine::try_new(config.max_delay_samples)?;
+        if config.pre_roll_sources {
+            let pre_roll_start = -((config.max_delay_samples as i64) + 24);
+            delay_line.reset_at(pre_roll_start);
+            for i in pre_roll_start..0 {
+                delay_line.push(source.sample_at(i, sr));
+            }
+        }
         Ok(Self {
             source,
-            delay_line: DelayLine::try_new(config.max_delay_samples)?,
+            delay_line,
             delay_kind: DelayKind::Cubic,
             delay_current: 0.0,
             delay_step_per_sample: 0.0,
             delay_steps_left: 0,
             delay_target: 0.0,
-            bands: EarBands::new_octave(f64::from(sr)),
+            band_filter: config.band_filter,
+            bands_left: EarBands::new_octave(sr_f),
+            bands_right: EarBands::new_octave(sr_f),
+            octave_shelf_left: OctaveShelfBank::new(sr_f),
+            octave_shelf_right: OctaveShelfBank::new(sr_f),
+            head_shadow: HeadShadowShelf::new(sr_f),
             gain_ramp,
             band_ramps: [unit_band; EAR_BANDS],
             pan_ramp,
+            left_shelf_ramps: [shelf_ramp; 3],
+            right_shelf_ramps: [shelf_ramp; 3],
+            active_binaural: None,
             pending_events: Vec::new(),
             scratch_block: [StereoFrame::ZERO; BLOCK_LEN],
         })
     }
 
-    fn apply_tick_params(&mut self, params: &SourceParams, snap_initial: bool) {
+    fn apply_tick_params(&mut self, tick: ControlTick, params: &SourceParams, snap_initial: bool) {
         self.delay_kind = params.delay_kind;
         let clamped_delay = params.delay_samples.clamp(0.0, self.delay_line.max_delay_samples() as f64);
         let clamped_pan = params.pan.clamp(-1.0, 1.0);
@@ -331,10 +398,50 @@ impl VoiceState {
                 self.delay_steps_left = CONTROL_TICK_SAMPLES as usize;
             }
         }
+
+        if let Some(bin) = params.binaural {
+            self.active_binaural = Some((tick, bin));
+            if snap_initial {
+                for (r, &g) in self.left_shelf_ramps.iter_mut().zip(bin.left_shelf_gains.iter()) {
+                    r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+                }
+                for (r, &g) in self.right_shelf_ramps.iter_mut().zip(bin.right_shelf_gains.iter()) {
+                    r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+                }
+            } else {
+                for (r, &g) in self.left_shelf_ramps.iter_mut().zip(bin.left_shelf_gains.iter()) {
+                    r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+                }
+                for (r, &g) in self.right_shelf_ramps.iter_mut().zip(bin.right_shelf_gains.iter()) {
+                    r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+                }
+            }
+        } else {
+            self.active_binaural = None;
+        }
+    }
+
+    fn filter_ear_left(&mut self, x: f64, band_gains: &[f64; EAR_BANDS]) -> f64 {
+        match self.band_filter {
+            BandFilterKind::OnePole => self.bands_left.process(x, band_gains),
+            BandFilterKind::OctaveShelf => self.octave_shelf_left.process(x, band_gains),
+        }
+    }
+
+    fn filter_ear_right(&mut self, x: f64, band_gains: &[f64; EAR_BANDS]) -> f64 {
+        match self.band_filter {
+            BandFilterKind::OnePole => self.bands_right.process(x, band_gains),
+            BandFilterKind::OctaveShelf => self.octave_shelf_right.process(x, band_gains),
+        }
     }
 
     fn render_block(&mut self, block_start: u64, sample_rate_hz: u32) {
-        for (q, slot) in self.scratch_block.iter_mut().enumerate() {
+        let current_tick = ControlTick(block_start / CONTROL_TICK_SAMPLES);
+        let block_in_tick = ((block_start % CONTROL_TICK_SAMPLES) / (BLOCK_LEN as u64)) as usize;
+        let max_delay = self.delay_line.max_delay_samples() as f64;
+        let active_bin = self.active_binaural;
+
+        for q in 0..BLOCK_LEN {
             let sample_u64 = block_start + (q as u64);
             let sample_i64 = sample_u64 as i64;
 
@@ -357,39 +464,114 @@ impl VoiceState {
             let dry = self.source.sample_at(sample_i64, sample_rate_hz) + event_impulse;
             self.delay_line.push(dry);
 
-            let delay_now = if self.delay_steps_left > 0 {
-                let d = self.delay_current;
-                self.delay_current += self.delay_step_per_sample;
-                self.delay_steps_left -= 1;
-                if self.delay_steps_left == 0 {
-                    self.delay_current = self.delay_target;
-                }
-                d
-            } else {
-                self.delay_target
-            };
-
-            let delayed = self.delay_line.read(delay_now, self.delay_kind);
-
             let mut band_gains = [1.0; EAR_BANDS];
             for (dst, ramp) in band_gains.iter_mut().zip(self.band_ramps.iter_mut()) {
                 *dst = ramp.next_sample();
             }
-            let filtered = self.bands.process(delayed, &band_gains);
             let gain = self.gain_ramp.next_sample();
-            let mono = filtered * gain;
 
-            // Equal-power stereo pan via portable sin_cos_turns: angle in [0, 1/4] turn.
-            let pan = self.pan_ramp.next_sample();
-            let pan_turns = (pan + 1.0) * 0.125;
-            let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
-            *slot = StereoFrame::new(mono * left_w, mono * right_w);
+            if let Some((bin_tick, ref bin)) = active_bin {
+                let (tau_l, tau_r, dist_g) = if current_tick == bin_tick {
+                    let u = (q as f64) / (BLOCK_LEN as f64);
+                    let tl = hermite_block(
+                        bin.left_delay_knots[block_in_tick],
+                        bin.left_delay_knots[block_in_tick + 1],
+                        u,
+                    )
+                    .clamp(0.0, max_delay);
+                    let tr = hermite_block(
+                        bin.right_delay_knots[block_in_tick],
+                        bin.right_delay_knots[block_in_tick + 1],
+                        u,
+                    )
+                    .clamp(0.0, max_delay);
+                    let dg = hermite_block(
+                        bin.distance_gain_knots[block_in_tick],
+                        bin.distance_gain_knots[block_in_tick + 1],
+                        u,
+                    )
+                    .max(0.0);
+                    (tl, tr, dg)
+                } else {
+                    // Late tick: hold final knot value steady with zero slope.
+                    (
+                        bin.left_delay_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                        bin.right_delay_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                        bin.distance_gain_knots[BLOCKS_PER_TICK].0.max(0.0),
+                    )
+                };
+
+                let (delayed_l, delayed_r) = if tau_l == tau_r {
+                    let d = self.delay_line.read(tau_l, self.delay_kind);
+                    (d, d)
+                } else {
+                    (
+                        self.delay_line.read(tau_l, self.delay_kind),
+                        self.delay_line.read(tau_r, self.delay_kind),
+                    )
+                };
+
+                let scale = gain * dist_g;
+                let mono_l = self.filter_ear_left(delayed_l, &band_gains) * scale;
+                let mono_r = self.filter_ear_right(delayed_r, &band_gains) * scale;
+
+                let l_shelf = [
+                    self.left_shelf_ramps[0].next_sample(),
+                    self.left_shelf_ramps[1].next_sample(),
+                    self.left_shelf_ramps[2].next_sample(),
+                ];
+                let r_shelf = [
+                    self.right_shelf_ramps[0].next_sample(),
+                    self.right_shelf_ramps[1].next_sample(),
+                    self.right_shelf_ramps[2].next_sample(),
+                ];
+                let (left_out, right_out) = self.head_shadow.process(mono_l, mono_r, &l_shelf, &r_shelf);
+                self.scratch_block[q] = StereoFrame::new(left_out, right_out);
+            } else {
+                let delay_now = if self.delay_steps_left > 0 {
+                    let d = self.delay_current;
+                    self.delay_current += self.delay_step_per_sample;
+                    self.delay_steps_left -= 1;
+                    if self.delay_steps_left == 0 {
+                        self.delay_current = self.delay_target;
+                    }
+                    d
+                } else {
+                    self.delay_target
+                };
+
+                let delayed = self.delay_line.read(delay_now, self.delay_kind);
+                let filtered = self.filter_ear_left(delayed, &band_gains);
+                let mono = filtered * gain;
+
+                // Equal-power stereo pan via portable sin_cos_turns: angle in [0, 1/4] turn.
+                let pan = self.pan_ramp.next_sample();
+                let pan_turns = (pan + 1.0) * 0.125;
+                let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
+                self.scratch_block[q] = StereoFrame::new(mono * left_w, mono * right_w);
+            }
         }
         if !self.pending_events.is_empty() {
             let block_end = block_start + (BLOCK_LEN as u64);
             self.pending_events.retain(|ev| ev.sample_index() >= block_end);
         }
     }
+}
+
+/// Cubic Hermite evaluation across one `128`-sample [`BLOCK_LEN`] interval (`u in [0, 1]`), where
+/// `k0.1` and `k1.1` are derivatives per sample (`+ - *` only).
+#[inline]
+fn hermite_block(k0: (f64, f64), k1: (f64, f64), u: f64) -> f64 {
+    let span = BLOCK_LEN as f64;
+    let m0 = k0.1 * span;
+    let m1 = k1.1 * span;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * k0.0 + h10 * m0 + h01 * k1.0 + h11 * m1
 }
 
 /// Deterministic fixed-block audio renderer bridging [`ControlTick`] snapshots and [`SoundSource`]
@@ -473,7 +655,7 @@ impl AudioRenderer {
                     *listener_pose = snapshot.listener_pose;
                     for params in &snapshot.sources {
                         if let Ok(idx) = voices.binary_search_by_key(&params.id, |v| v.source.id()) {
-                            voices[idx].apply_tick_params(params, snap_initial);
+                            voices[idx].apply_tick_params(tick, params, snap_initial);
                         }
                     }
                     for ev in snapshot.events {
