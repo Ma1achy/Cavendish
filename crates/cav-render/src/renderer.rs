@@ -347,15 +347,14 @@ pub struct Renderer {
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
+    /// Optional explicit linear-RGB background clear override for invariance tests (`TASK-S21-04`).
+    background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
     /// queries (native: `CAV_GPU_TIMING`; the page: when the browser offers `timestamp-query`).
     timer: crate::gpu_time::GpuTimer,
     /// [`cav_gpu::blocking_polls`] when the last frame ended, so the next frame's counter is the
     /// blocking waits made since.
     polls_seen: std::sync::atomic::AtomicU64,
-    /// For tests: the background drawn in this colour instead of the style's
-    /// ([`Self::set_background_colour`]).
-    background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// Samples a pixel the pipelines draw (the targets must match).
     samples: u32,
 }
@@ -537,9 +536,9 @@ impl Renderer {
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
+            background_colour: std::sync::Mutex::new(None),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
-            background_colour: std::sync::Mutex::new(None),
             samples,
         }
     }
@@ -617,11 +616,11 @@ impl Renderer {
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size)?;
             let draw = match frame.world {
-                Some(w) => {
-                    // A tower's LOD view names its list; else the camera's cut (`TASK-S25-63`), when the
-                    // streaming made one; else the camera's clipmap (the control).
-                    let list = frame.lod.and_then(|l| l.list.as_deref().or(l.cut.as_deref()));
-                    gpu.checked(|| {
+                Some(w) => gpu.checked(|| {
+                    // A tower's LOD view names an explicit list; a camera pane on the cut steps the
+                    // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
+                    // the camera's clipmap (the control).
+                    if let Some(list) = frame.lod.and_then(|l| l.list.as_deref()) {
                         world.prepare_list(
                             gpu,
                             &self.world,
@@ -630,10 +629,33 @@ impl Renderer {
                             &camera,
                             target.size,
                             complete,
-                            list,
+                            Some(list),
                         )
-                    })?
-                }
+                    } else if let Some(handover) = frame.lod.and_then(|l| l.handover.as_ref()) {
+                        world.prepare_handover(
+                            gpu,
+                            &self.world,
+                            w,
+                            &world_view,
+                            &camera,
+                            target.size,
+                            complete,
+                            handover,
+                        )
+                    } else {
+                        let cut = frame.lod.and_then(|l| l.cut.as_deref());
+                        world.prepare_list(
+                            gpu,
+                            &self.world,
+                            w,
+                            &world_view,
+                            &camera,
+                            target.size,
+                            complete,
+                            cut,
+                        )
+                    }
+                })?,
                 None => None,
             };
             (camera, things, draw)
@@ -702,11 +724,8 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
     }
 
-    /// For tests: clears every later picture to `colour` (`[red, green, blue]`, linear light, each
-    /// 0 to 1) instead of the style's background, or to the style's again with `None`. Two
-    /// pictures cleared to two colours tell the pixels with no background sample at all (the same
-    /// in both) from those an edge leaves partly background (`stand_in_overlap` in
-    /// `crates/cav/tests/gpu_holes.rs`). Never set it in the application.
+    /// Sets or clears an explicit linear-RGB background clear override (disabling the sky dome pass
+    /// while `Some`), used by `SKY-1` background-clear invariance tests (`gpu_sky.rs`).
     pub fn set_background_colour(&self, colour: Option<[f32; 3]>) {
         *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = colour;
     }
@@ -835,9 +854,9 @@ impl Renderer {
             (0, 0)
         };
         if let Some((gpu_world, draw)) = world {
-            // A scope only for a pass that runs: `cull` begins none without chunks, and its
+            // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
-            let cull_runs = gpu_world.indirect(draw).0.is_some();
+            let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
             gpu_world.cull(&self.world, &mut encoder, draw, writes);
         }
@@ -981,7 +1000,7 @@ impl Renderer {
             + line_bytes.unwrap_or(0)
             + sky_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
-        let has_cull = world.is_some_and(|(gw, d)| gw.indirect(d).0.is_some());
+        let has_cull = world.is_some_and(|(_, d)| d.has_items());
         // optional atmosphere LUT compute + optional cull compute + scene render + depth_resolve render
         let passes = sky_compute_passes + u64::from(has_cull) + 2;
         cav_prof::count!(work, "gpu.passes", passes);

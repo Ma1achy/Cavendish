@@ -21,11 +21,14 @@
 
 use std::sync::Arc;
 
+use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 use cav_sim::world::World;
 use cav_sim::world::clipmap::lod_centre;
 use cav_sim::world::cut::{Budget, CutOptions, CutState, View};
+use cav_sim::world::handover::{Handover, HandoverOptions};
 use cav_sim::world::live_cut::{CutMemory, LiveCut, LiveRun, MAX_CUT_NODES};
+use cav_sim::world::lod_view::{CutHandover, GpuReady};
 use cav_sim::{PaneContent, Projection, ViewSpec};
 
 /// One drawn node: `(level, key)`, level 0 a chunk.
@@ -61,14 +64,38 @@ pub fn pane_view(grid: &WorldGrid, view: &ViewSpec, tau_px: f64) -> View {
     }
 }
 
-/// One pane's cut.
-#[derive(Clone, Debug, Default)]
+/// One pane's cut and its streaming-side [`Handover`] (`TASK-S25-64`).
+#[derive(Clone, Debug)]
 struct PaneCut {
     view: Option<View>,
+    centre: Vec3,
     state: CutState,
     list: Vec<Entry>,
+    needed: Vec<Entry>,
+    handover: Handover,
+    waiting: Vec<Entry>,
+    held: usize,
+    gpu_ready: GpuReady,
     provisional: u64,
     limited: bool,
+}
+
+impl Default for PaneCut {
+    fn default() -> Self {
+        Self {
+            view: None,
+            centre: Vec3::ZERO,
+            state: CutState::default(),
+            list: Vec::new(),
+            needed: Vec::new(),
+            handover: Handover::new(),
+            waiting: Vec::new(),
+            held: 0,
+            gpu_ready: GpuReady::new(),
+            provisional: 0,
+            limited: false,
+        }
+    }
 }
 
 /// Every pane's cut, over one world's [`LiveCut`].
@@ -81,6 +108,9 @@ pub struct PaneCuts {
     /// The rule's switches: the whole rule ([`CutOptions::default`]) unless a test asks for a control
     /// arm (no dead band, no balance). Never set in the application.
     pub options: CutOptions,
+    /// The handover's switches: the whole rule ([`HandoverOptions::default`]) unless a test asks for
+    /// a control arm (non-atomic refine, no waiting, no balance). Never set in the application.
+    pub handover_options: HandoverOptions,
     /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
     /// slots, unless a test asks for less. Never raised past it.
     pub budget: u64,
@@ -94,6 +124,7 @@ impl Default for PaneCuts {
             panes: Vec::new(),
             built: 0,
             options: CutOptions::default(),
+            handover_options: HandoverOptions::default(),
             budget: MAX_CUT_NODES,
         }
     }
@@ -137,6 +168,7 @@ impl PaneCuts {
             // A cut over thousands of nodes takes far more than a span's grain (5 µs): only a pane
             // that takes one is timed, not the refresh that finds none.
             cav_prof::span!(L2, "world.cut");
+            let centre = lod_centre(&views[pane]);
             let view = pane_view(&world.grid, &views[pane], tau_px);
             let run = live.cut(
                 &view,
@@ -145,23 +177,28 @@ impl PaneCuts {
                 &self.panes[pane].state,
                 0,
             );
-            changed |= Self::keep(&mut self.panes[pane], view, run);
+            changed |= Self::keep(&mut self.panes[pane], view, Some(centre), run);
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
         changed
     }
 
-    /// Stores `run` as `slot`'s cut. True when its list differs from before.
-    fn keep(slot: &mut PaneCut, view: View, run: LiveRun) -> bool {
-        let list: Vec<Entry> = run.cut.drawn.clone();
-        let changed = slot.list != list;
-        *slot = PaneCut {
-            view: Some(view),
-            state: run.cut.state(),
-            list,
-            provisional: run.provisional,
-            limited: run.cut.limited,
-        };
+    /// Stores `run` as `slot`'s cut while keeping `slot`'s [`Handover`] and [`GpuReady`] across
+    /// frames. True when its `drawn` or `needed` list differs from before.
+    fn keep(slot: &mut PaneCut, view: View, centre: Option<Vec3>, run: LiveRun) -> bool {
+        let state = run.cut.state();
+        let list: Vec<Entry> = run.cut.drawn;
+        let needed: Vec<Entry> = run.cut.needed;
+        let changed = slot.list != list || slot.needed != needed;
+        slot.view = Some(view);
+        if let Some(c) = centre {
+            slot.centre = c;
+        }
+        slot.state = state;
+        slot.list = list;
+        slot.needed = needed;
+        slot.provisional = run.provisional;
+        slot.limited = run.cut.limited;
         changed
     }
 
@@ -203,7 +240,7 @@ impl PaneCuts {
                 );
                 made += run.built;
                 progressed |= run.built > 0;
-                changed |= Self::keep(&mut self.panes[pane], view, run);
+                changed |= Self::keep(&mut self.panes[pane], view, None, run);
             }
             if !progressed {
                 // Nothing could be made (a node over its caps): what is left is drawn as it is.
@@ -245,11 +282,104 @@ impl PaneCuts {
         self.panes.iter().map(|p| p.provisional).sum()
     }
 
-    /// Pane `pane`'s list: the nodes it draws, `(level, key)`, a partition of the world's matter;
-    /// `None` when the pane takes no cut.
+    /// Pane `pane`'s list: the nodes its cut wants drawn, `(level, key)`, a partition of the
+    /// world's matter; `None` when the pane takes no cut.
     #[must_use]
     pub fn list(&self, pane: usize) -> Option<&[Entry]> {
         self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.list.as_slice())
+    }
+
+    /// Pane `pane`'s memoryless target cut (`Cut::needed`), or `None` when the pane takes no cut.
+    #[must_use]
+    pub fn needed(&self, pane: usize) -> Option<&[Entry]> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.needed.as_slice())
+    }
+
+    /// Pane `pane`'s streaming-side [`Handover::drawn`] partition, or `None` when the pane takes no
+    /// cut.
+    #[must_use]
+    pub fn handover_drawn(&self, pane: usize) -> Option<Vec<Entry>> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.handover.drawn())
+    }
+
+    /// Pane `pane`'s streaming-side `Step::waiting` queue and camera centre, or `None` when the
+    /// pane takes no cut.
+    #[must_use]
+    pub fn handover_waiting(&self, pane: usize) -> Option<(&[Entry], Vec3)> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| (p.waiting.as_slice(), p.centre))
+    }
+
+    /// Pane `pane`'s GPU-side drawn partition reported via [`GpuReady`], or `None` when the pane
+    /// takes no cut.
+    #[must_use]
+    pub fn gpu_drawn(&self, pane: usize) -> Option<Vec<Entry>> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.gpu_ready.drawn())
+    }
+
+    /// Whether any active pane's cut has an attached GPU renderer reporting into [`GpuReady`].
+    #[must_use]
+    pub fn any_gpu_attached(&self) -> bool {
+        self.panes.iter().any(|p| p.view.is_some() && p.gpu_ready.is_attached())
+    }
+
+    /// Total drawn nodes held across active panes while their replacements wait (`Step::held`).
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.panes.iter().filter(|p| p.view.is_some()).map(|p| p.held).sum()
+    }
+
+    /// Steps every active pane's streaming-side [`Handover`] toward its cut (`list` and `needed`).
+    /// When `check_gpu` is `true`, a node is ready only when `cpu_ready(node)` holds **and** any
+    /// attached renderer has reported it meshed and uploaded on the GPU. Returns `true` when any
+    /// pane's `handover.drawn()` or `Step::waiting` changed.
+    pub fn step_handover(&mut self, check_gpu: bool, cpu_ready: impl Fn(Entry) -> bool) -> bool {
+        let Some(live) = &self.live else { return false };
+        let tree = live.tree();
+        let mut changed = false;
+        let mut moves = 0u64;
+        for pane in &mut self.panes {
+            if pane.view.is_none() {
+                continue;
+            }
+            pane.handover.set_options(self.handover_options);
+            let before_drawn = pane.handover.drawn();
+            let gpu_ready = &pane.gpu_ready;
+            let step = pane.handover.step(&tree, &pane.list, &pane.needed, &|node| {
+                cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
+            });
+            moves += step.moves.len() as u64;
+            let after_drawn = pane.handover.drawn();
+            if after_drawn != before_drawn || step.waiting != pane.waiting {
+                changed = true;
+            }
+            pane.waiting = step.waiting;
+            pane.held = step.held as usize;
+        }
+        if moves > 0 {
+            cav_prof::count!(work, "handover.moves", moves);
+        }
+        changed
+    }
+
+    /// Pane `pane`'s [`CutHandover`] payload for the renderer's [`Handover`], or `None` when the
+    /// pane takes no cut.
+    #[must_use]
+    pub fn handover_frame(&self, pane: usize) -> Option<CutHandover> {
+        let live = self.live.as_ref()?;
+        let p = self.panes.get(pane).filter(|p| p.view.is_some())?;
+        Some(CutHandover {
+            tree: live.tree(),
+            wanted: p.list.clone(),
+            needed: p.needed.clone(),
+            initial: p.handover.drawn(),
+            gpu_ready: p.gpu_ready.clone(),
+        })
+    }
+
+    /// The [`LiveCut`] source, when a world has been given (for tests checking partition coverage).
+    #[must_use]
+    pub const fn live(&self) -> Option<&LiveCut> {
+        self.live.as_ref()
     }
 
     /// The largest `τ_eff` of the panes, in thousandths of a pixel (the budget's reached `τ`), and
@@ -262,15 +392,20 @@ impl PaneCuts {
         )
     }
 
-    /// Heap bytes held (the live cut's memo and pyramid, the lists).
+    /// Heap bytes held (the live cut's memo and pyramid, the lists, and the handovers).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::btreemap_heap_bytes;
         self.live.as_ref().map_or(0, LiveCut::resident_bytes)
+            + self.panes.capacity() * size_of::<PaneCut>()
             + self
                 .panes
                 .iter()
                 .map(|p| {
-                    p.list.capacity() * size_of::<Entry>() + p.state.drawn.len() * (size_of::<Entry>() + 24)
+                    (p.list.capacity() + p.needed.capacity() + p.waiting.capacity()) * size_of::<Entry>()
+                        + btreemap_heap_bytes::<Entry, ()>(p.state.drawn.len())
+                        + p.handover.resident_bytes()
+                        + p.gpu_ready.resident_bytes()
                 })
                 .sum::<usize>()
     }

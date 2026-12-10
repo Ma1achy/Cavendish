@@ -23,8 +23,7 @@ struct World {
     rings: array<vec4<f32>, 12>,
     // x: how many draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the control
     // of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: 1 to expose buried
-    // brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control); w: for tests, 1 to 4 to
-    // draw each item flat in its region/item tag colour (`region_colour`), else 0.
+    // brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control); w: unused (0).
     draws: vec4<u32>,
     // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
     // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
@@ -46,7 +45,7 @@ struct Slot {
     lo_cell: vec4<f32>,
     // Camera-relative upper corner `hi` (xyz, metres, exact corner of `key + 1`) and padding `w`.
     hi_pad: vec4<f32>,
-    // x: level (0..11); y: (tag << 1) | whole; z: stable brick key hash; w: the octants of the brick
+    // x: level (0..11); y: unused (0); z: stable brick key hash; w: the octants of the brick
     // (bit x + 2 y + 4 z) that hold something drawn at a finer level (`finer_octants`).
     info: vec4<u32>,
 };
@@ -106,22 +105,6 @@ fn hash_unit(v: u32) -> f32 {
     return f32(x >> 8u) / 16777216.0;
 }
 
-// For tests (`WorldGpu::tint_by_region`): tag `tag`'s colour in coding `coding` (1 to 4), linear
-// light, so that the sRGB pane holds `world::tag_colour`'s bytes.
-fn region_colour(tag: u32, coding: u32) -> vec3<f32> {
-    var c = vec3<f32>(0.0);
-    let bits = select(tag, tag >> 9u, coding > 2u);
-    for (var i = 0u; i < 3u; i++) {
-        var d = (bits >> (3u * i)) & 7u;
-        if coding % 2u == 0u {
-            d = 7u - d;
-        }
-        let v = f32(d) / 7.0;
-        c[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
-    }
-    return c;
-}
-
 // The key light's term on a face with this normal, 0 to 1.
 fn key_light(normal: vec3<f32>) -> f32 {
     return max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
@@ -156,7 +139,7 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3
 struct MeshOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) local: vec3<f32>,
-    // x: face | (material << 8) | (level << 16) | (whole << 24); y: tag; z: slot; w: unused.
+    // x: face | (material << 8) | (level << 16); y: unused; z: slot; w: unused.
     @location(1) @interpolate(flat) info: vec4<u32>,
     @location(2) @interpolate(flat) brick: u32,
     // The baked ambient occlusion at this point of the quad, 0 open to 3 deepest, interpolated
@@ -263,8 +246,8 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     out.local = position;
     out.info = vec4<u32>(
-        face | (attributes.y << 8u) | (slot.info.x << 16u) | ((slot.info.y & 1u) << 24u),
-        slot.info.y >> 1u,
+        face | (attributes.y << 8u) | (slot.info.x << 16u),
+        0u,
         slot_idx,
         0u);
     out.brick = slot.info.z;
@@ -357,26 +340,12 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     }
     out.local = position;
     out.info = vec4<u32>(
-        face | (material << 8u) | (slot.info.x << 16u) | ((slot.info.y & 1u) << 24u),
-        slot.info.y >> 1u,
+        face | (material << 8u) | (slot.info.x << 16u),
+        0u,
         d.slot,
         0u);
     out.brick = slot.info.z;
     return out;
-}
-
-// For tests (`WorldGpu::tint_by_pass`, coding 5): a fragment's pass (0 the opaque and stand-in
-// pipelines, 1 the band's ready pass, 2 the band's own pass), its level (at most 7) and whether
-// its brick is drawn whole, one digit of eight each in the red, green and blue, as `region_colour`
-// writes its digits.
-fn pass_colour(pass_id: u32, level: u32, whole: u32) -> vec3<f32> {
-    var c = vec3<f32>(0.0);
-    for (var i = 0u; i < 3u; i++) {
-        let d = select(select(whole, min(level, 7u), i == 1u), pass_id, i == 0u);
-        let v = f32(d) / 7.0;
-        c[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
-    }
-    return c;
 }
 
 // The octant (bit `x + 2 y + 4 z` of the brick's own axes) a quad fragment of a brick lies in.
@@ -388,29 +357,7 @@ fn brick_octant(in: MeshOut) -> u32 {
     return u32(octant_cell.x >= 16.0) + 2u * u32(octant_cell.y >= 16.0) + 4u * u32(octant_cell.z >= 16.0);
 }
 
-// For tests (`tint_by_region` 6): three bytes as the sRGB colour that draws them.
-fn byte_colour(a: u32, b: u32, c: u32) -> vec3<f32> {
-    var out = vec3<f32>(0.0);
-    for (var i = 0u; i < 3u; i++) {
-        let d = select(select(c, b, i == 1u), a, i == 0u);
-        let v = f32(d) / 255.0;
-        out[i] = select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
-    }
-    return out;
-}
-
-fn shade_quad(in: MeshOut, pass_id: u32) -> vec4<f32> {
-    if w.draws.w == 6u {
-        let octant = brick_octant(in);
-        let held = (slots[in.info.z].info.w >> octant) & 1u;
-        return vec4<f32>(byte_colour(in.info.z & 255u, (in.info.z >> 8u) & 255u, octant | (held << 3u)), 1.0);
-    }
-    if w.draws.w == 5u {
-        return vec4<f32>(pass_colour(pass_id, (in.info.x >> 16u) & 255u, (in.info.x >> 24u) & 1u), 1.0);
-    }
-    if w.draws.w > 0u {
-        return vec4<f32>(region_colour(in.info.y, w.draws.w), 1.0);
-    }
+fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;
     let material = (in.info.x >> 8u) & 255u;
     let level = (in.info.x >> 16u) & 255u;
@@ -426,14 +373,13 @@ fn shade_quad(in: MeshOut, pass_id: u32) -> vec4<f32> {
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
 @fragment
 fn fs_chunk(in: MeshOut) -> @location(0) vec4<f32> {
-    return shade_quad(in, 0u);
+    return shade_quad(in);
 }
 
 fn quad_band_discard(in: MeshOut, band_pass: bool) -> bool {
     let face = in.info.x & 255u;
     let level = (in.info.x >> 16u) & 255u;
-    let whole = (in.info.x >> 24u) & 1u;
-    if (w.seams.w < 0.5) || (level == 0u) || (whole != 0u) {
+    if (w.seams.w < 0.5) || (level == 0u) {
         return band_pass;
     }
     let slot = slots[in.info.z];
@@ -511,7 +457,7 @@ fn fs_quad_band_ready(in: MeshOut) -> @location(0) vec4<f32> {
     if quad_band_discard(in, false) {
         discard;
     }
-    return shade_quad(in, 1u);
+    return shade_quad(in);
 }
 
 // Second pass for seam-band coarse bricks (`TASK-S25-27` / `TASK-S25-48`): draws dithered
@@ -521,7 +467,7 @@ fn fs_quad_band(in: MeshOut) -> @location(0) vec4<f32> {
     if quad_band_discard(in, true) {
         discard;
     }
-    return shade_quad(in, 2u);
+    return shade_quad(in);
 }
 
 // Full-screen clip-Z triangles for sky-stencil masking (`stencil == 0`) around `fs_quad_band`,

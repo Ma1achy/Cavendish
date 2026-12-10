@@ -512,7 +512,7 @@ fn pr_p4_catalogue_matches_every_workspace_span_counter_and_gauge() {
     let sites = scan_workspace_sites(workspace_root).expect("scan workspace callsites");
     let cat = parse_catalogue_markdown(&spans_md).expect("parse docs/profile/spans.md");
     assert!(sites.spans.len() >= 45, "scanned spans: {}", sites.spans.len());
-    assert_eq!(sites.counters.len(), 48, "scanned counters: {:?}", sites.counters);
+    assert_eq!(sites.counters.len(), 49, "scanned counters: {:?}", sites.counters);
     assert_eq!(sites.gauges.len(), 5, "scanned gauges: {:?}", sites.gauges);
 
     if let Err(errs) = verify_catalogue_bidirectional(&sites, &cat, COUNTER_RULES) {
@@ -998,7 +998,8 @@ fn gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ() {
     assert_eq!(wd1, wdspin, "PR-P5 flythrough --drain work.* differed under 2 spinner threads");
 
     // 2. Asynchronous `flythrough` across uncontended 8-thread vs spinner-loaded 1-thread schedules:
-    // `gpu.draw_calls` is expected to differ (stand-in stencil runs race background makers/meshers).
+    // GPU upload/item counters (`gpu.bytes_uploaded`, `gpu.chunks_drawn`) race background
+    // makers/meshers and differ across loads (`state` in `FlythroughAsync`, `work` in `FlythroughDrain`).
     let run_async = |threads: usize, spinners: usize| {
         reset();
         with_state(State::Counters, || {
@@ -1029,11 +1030,14 @@ fn gpu_pr_p5_flythrough_drain_is_exact_and_async_draw_calls_differ() {
         work_counters(&a_loaded, ScriptMode::FlythroughAsync),
         "async flythrough work.* counters must stay identical across loads"
     );
-    let draws_fast = a_fast.counters.iter().find(|c| c.name == "gpu.draw_calls").map_or(0, |c| c.value);
-    let draws_loaded = a_loaded.counters.iter().find(|c| c.name == "gpu.draw_calls").map_or(0, |c| c.value);
-    assert_ne!(
-        draws_fast, draws_loaded,
-        "PR-P5 async flythrough gpu.draw_calls must differ across loads (control that state.* class is needed)"
+    let val = |s: &cav_prof::Snapshot, name: &str| {
+        s.counters.iter().find(|c| c.name == name).map_or(0, |c| c.value)
+    };
+    assert!(
+        val(&a_fast, "gpu.bytes_uploaded") != val(&a_loaded, "gpu.bytes_uploaded")
+            || val(&a_fast, "gpu.chunks_drawn") != val(&a_loaded, "gpu.chunks_drawn")
+            || val(&a_fast, "gpu.draw_calls") != val(&a_loaded, "gpu.draw_calls"),
+        "PR-P5 async flythrough gpu.* counters must differ across loads (control that state.* class is needed)"
     );
     // Control: re-declaring draw/upload counters `work` (i.e. using FlythroughDrain rules on async) fails.
     assert_ne!(
