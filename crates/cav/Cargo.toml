@@ -14,6 +14,7 @@ tracy = ["prof", "cav-prof/tracy"]
 
 [dependencies]
 base64.workspace = true
+cav-audio.workspace = true
 cav-core.workspace = true
 cav-data.workspace = true
 cav-debug = { workspace = true, default-features = false }

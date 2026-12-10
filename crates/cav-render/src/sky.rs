@@ -54,10 +54,10 @@ const SKY_DOME_ROW_45: u32 = 85;
 /// `lat_horiz` (`SKY_HORIZ_BLEND` in `sky.wgsl`).
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
-/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass.
+/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` + `sky.wgsl`).
 #[must_use]
 pub fn shader_source() -> &'static str {
-    include_str!("sky.wgsl")
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("sky.wgsl"))
 }
 
 /// Which sky-dome radiance model [`Sky`] evaluates when [`crate::look::ResolvedLook::sky`] is on.
@@ -443,6 +443,21 @@ impl SkyUniform {
         sun_direction: [f32; 3],
         tone_map: bool,
     ) -> Self {
+        Self::of_with_atmosphere_and_route(sky, atm, camera, sun_direction, tone_map, false)
+    }
+
+    /// [`Self::of_with_atmosphere`] with `hdr_linear = true` when drawing into the `Rgba16Float`
+    /// HDR route (`TASK-S21-17`), encoding `analytic_glow[3] = 2.0` when `tone_map` is `true` so
+    /// `fs_sky` writes pre-tone linear radiance for the per-sample final pass.
+    #[must_use]
+    pub fn of_with_atmosphere_and_route(
+        sky: &Sky,
+        atm: &Atmosphere,
+        camera: &SkyCamera,
+        sun_direction: [f32; 3],
+        tone_map: bool,
+        hdr_linear: bool,
+    ) -> Self {
         let ground_r = atm.ground_radius_m as f32;
         let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
         let h0 = camera.observer_height_m.clamp(0.5, h_atm - 0.5);
@@ -480,7 +495,13 @@ impl SkyUniform {
                 sky.analytic.solar_glow[0],
                 sky.analytic.solar_glow[1],
                 sky.analytic.solar_glow[2],
-                if tone_map { 1.0 } else { 0.0 },
+                if !tone_map {
+                    0.0
+                } else if hdr_linear {
+                    2.0
+                } else {
+                    1.0
+                },
             ],
             analytic_ground: [
                 sky.analytic.ground[0],
@@ -695,6 +716,7 @@ pub(crate) struct SkyFrame {
     pub(crate) camera: SkyCamera,
     pub(crate) sun_direction: [f32; 3],
     pub(crate) tone_map: bool,
+    pub(crate) hdr_linear: bool,
     pub(crate) extra_fog_density: f32,
     pub(crate) draw_sky: bool,
     pub(crate) want_aerial: bool,
@@ -795,12 +817,13 @@ impl SkyGpu {
         let u_state = self.uniform_state.as_ref().expect("allocated above");
         let mut bytes_uploaded = 0u64;
         if frame.draw_sky {
-            let u = SkyUniform::of_with_atmosphere(
+            let u = SkyUniform::of_with_atmosphere_and_route(
                 &self.sky,
                 &effective_atm,
                 &frame.camera,
                 frame.sun_direction,
                 frame.tone_map,
+                frame.hdr_linear,
             );
             tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
             bytes_uploaded += size_of::<SkyUniform>() as u64;
@@ -1093,9 +1116,9 @@ mod tests {
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert!(wgsl_constants_agree(wgsl));
 
-        // Controls: an undeclared helper fails naga, and an edited constant fails the constant check.
-        let broken = wgsl.replace("fn sky_tone", "fn sky_tone_broken");
-        assert!(validate_wgsl(&broken).is_err());
+        // Controls: omitting `tone.wgsl` fails naga, and an edited constant fails the constant check.
+        let broken = include_str!("sky.wgsl");
+        assert!(validate_wgsl(broken).is_err(), "sky.wgsl requires tone.wgsl for neutral_tone");
         let drifted = wgsl.replace("const SKY_W: u32 = 200u;", "const SKY_W: u32 = 192u;");
         assert_ne!(drifted, wgsl);
         assert!(!wgsl_constants_agree(&drifted));

@@ -1,6 +1,7 @@
 //! `cav`: Cavendish without a window. Every subcommand drives the same engine API as the app.
 
 mod args;
+mod audio_cli;
 mod bench;
 mod debug_cli;
 mod doctor;
@@ -34,6 +35,11 @@ cav <command>
          [--proj persp|ortho] [--style shaded|flat|xray|wireframe|paper]
          [--size 1280x720] [--exec \"<commands>\"]
                                  draw a scene to a PNG, with no window
+  audio render <scene> --out <file.wav> [--duration <s>] [--from <time>]
+         [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
+         [--panning woodworth|equal-power] [--threads <n>] [--exec \"<commands>\"]
+                                 render R1 direct sound to a deterministic 24-bit stereo WAV,
+                                 with no window or audio device (`cav audio --help`)
   bench flythrough [--scene stress-1e10] [--frames 600] [--size 1280x720] [--speed 15] [--cache <dir>]
                    [--out <trace.csv>] [--max-frame-ms 250] [--read off|beside] [--drain]
                                  fly a scripted camera over a world (stress-1e10, or e.g. town, the loop
@@ -208,6 +214,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             cav_prof::span!(L1, "cli.render");
             render(rest)
         }
+        "audio" => audio_cli::run(rest, time_of),
         "bench" => {
             cav_prof::span!(L1, "cli.bench");
             bench(rest)

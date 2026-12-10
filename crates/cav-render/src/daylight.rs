@@ -93,16 +93,25 @@ impl Daylight {
     };
 
     /// The uniform the shader reads: six `vec4`s, the first of which says whether the layer is on
-    /// (`x`), the fog's density (`y`); then the sun's direction, the sun's colour, the sky, the
-    /// ground and the horizon. All zero when `on` is false, which is what the data look writes.
+    /// (`x`), the fog's density (`y`), and whether the HDR route defers the tone curve to the
+    /// per-sample final pass (`z`: `0.0` in the display route); then the sun's direction, the sun's
+    /// colour, the sky, the ground and the horizon. All zero when `on` is false, which is what the
+    /// data look writes.
     #[must_use]
     pub fn uniform(&self, on: bool) -> [[f32; 4]; 6] {
+        self.uniform_with_hdr(on, false)
+    }
+
+    /// [`Self::uniform`] with `hdr_linear = true` when drawing into the `Rgba16Float` HDR route
+    /// (`TASK-S21-17`), keeping world fragment output in linear radiance before `neutral_tone`.
+    #[must_use]
+    pub fn uniform_with_hdr(&self, on: bool, hdr_linear: bool) -> [[f32; 4]; 6] {
         if !on {
             return [[0.0; 4]; 6];
         }
         let pad = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         [
-            [1.0, self.fog_density, 0.0, 0.0],
+            [1.0, self.fog_density, if hdr_linear { 1.0 } else { 0.0 }, 0.0],
             pad(self.sun_direction),
             pad(self.sun_colour),
             pad(self.sky),
@@ -326,13 +335,14 @@ mod tests {
         assert!((wrong[0] - FOGGY.horizon[0]).abs() > 0.03, "{wrong:?}");
     }
 
-    /// Whether `wgsl` declares the curve's four constants with this file's values.
+    /// Whether `wgsl` (`tone.wgsl`) declares the curve's four constants and cap with Rust's values.
     fn constants_agree(wgsl: &str) -> bool {
         [
             ("TONE_KNEE", TONE_KNEE),
             ("TONE_OFFSET", TONE_OFFSET),
             ("TONE_DARK", TONE_DARK),
             ("TONE_DESATURATION", TONE_DESATURATION),
+            ("TONE_HDR_CAP", cav_core::photometry::FRAMEBUFFER_CAP),
         ]
         .iter()
         .all(|(name, want)| {
@@ -344,19 +354,21 @@ mod tests {
         }) && wgsl.contains("6.25 * darkest * darkest")
     }
 
-    /// C6: the shader's constants are this file's. Control: the check fails on an edited copy.
+    /// C6: the shared `tone.wgsl` include's constants equal this file's, and neither `daylight.wgsl`
+    /// nor `sky.wgsl` duplicates the formula (`TASK-S21-17`). Control: the check fails on an edited copy.
     #[test]
     fn the_wgsl_holds_the_constants_of_the_curve() {
-        let wgsl = include_str!("daylight.wgsl");
+        let wgsl = include_str!("tone.wgsl");
         assert!(constants_agree(wgsl));
+        assert!(!include_str!("daylight.wgsl").contains("6.25 *"));
+        assert!(!include_str!("sky.wgsl").contains("6.25 *"));
         let edited = wgsl.replace("const TONE_OFFSET: f32 = 0.04", "const TONE_OFFSET: f32 = 0.05");
         assert_ne!(edited, wgsl);
         assert!(!constants_agree(&edited));
     }
 
-    /// C6, the module as a whole: the world's render module with the layer in it parses and
-    /// validates (the calls in `shade` and `shade_quad` need the layer's source). Control: a module without the
-    /// layer's source (the call left dangling) does not.
+    /// C6, the module as a whole: the world's render module with `tone.wgsl` and `daylight.wgsl` in
+    /// it parses and validates. Control: removing either include leaves calls unresolved.
     #[test]
     fn the_render_module_validates_with_the_layer() {
         let check = |source: &str| -> Result<(), String> {
@@ -370,6 +382,8 @@ mod tests {
         assert_eq!(check(&full), Ok(()));
         let without = full.replace(include_str!("daylight.wgsl"), "");
         assert!(check(&without).is_err(), "the module's calls need the layer's functions");
+        let without_tone = full.replace(include_str!("tone.wgsl"), "");
+        assert!(check(&without_tone).is_err(), "daylight.wgsl calls neutral_tone from tone.wgsl");
     }
 
     /// The beauty numbers order a cube's faces as light does: the face to the sun brightest, then

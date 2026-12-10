@@ -27,11 +27,6 @@ const SKY_H: u32 = 100u;
 const SKY_DOME_ROW_45: i32 = 85;
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
-const TONE_KNEE: f32 = 0.76;
-const TONE_OFFSET: f32 = 0.04;
-const TONE_DARK: f32 = 0.08;
-const TONE_DESATURATION: f32 = 0.15;
-
 struct SkyUniform {
     // [cam_forward.x, cam_forward.y, cam_forward.z, inv_width]
     cam_forward: vec4<f32>,
@@ -45,7 +40,7 @@ struct SkyUniform {
     analytic_zenith: vec4<f32>,
     // [horizon.r, horizon.g, horizon.b, mode (0 = Atmosphere, 1 = Analytic)]
     analytic_horizon: vec4<f32>,
-    // [solar_glow.r, solar_glow.g, solar_glow.b, tone_map (1 = Khronos PBR Neutral)]
+    // [solar_glow.r, solar_glow.g, solar_glow.b, tone_map (0 = raw, 1 = in-shader Khronos PBR Neutral, 2 = HDR route pre-tone linear)]
     analytic_glow: vec4<f32>,
     // [ground.r, ground.g, ground.b, fault (1 = negate horizontal ray offset)]
     analytic_ground: vec4<f32>,
@@ -66,25 +61,6 @@ struct SkyUniform {
 fn vs_sky(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((vertex << 1u) & 2u), f32(vertex & 2u));
     return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
-}
-
-// Khronos PBR Neutral tone curve (`daylight.rs`, `tone`).
-fn sky_tone(colour: vec3<f32>) -> vec3<f32> {
-    let darkest = min(colour.r, min(colour.g, colour.b));
-    var offset = TONE_OFFSET;
-    if darkest < TONE_DARK {
-        offset = darkest - 6.25 * darkest * darkest;
-    }
-    let c = colour - vec3<f32>(offset);
-    let peak = max(c.r, max(c.g, c.b));
-    if peak < TONE_KNEE {
-        return c;
-    }
-    let d = 1.0 - TONE_KNEE;
-    let new_peak = 1.0 - d * d / (peak + d - TONE_KNEE);
-    let scaled = c * (new_peak / peak);
-    let g = 1.0 - 1.0 / (TONE_DESATURATION * (peak - new_peak) + 1.0);
-    return mix(scaled, vec3<f32>(new_peak), g);
 }
 
 // Exact `f32` twin of `cav_core::atmosphere::SkyViewLut::sample` scaled into unit whites.
@@ -215,9 +191,15 @@ fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     } else {
         linear = sample_analytic_sky(dir);
     }
+    if sky.analytic_glow.w >= 1.5 {
+        // HDR route (`TASK-S21-17`): store hue-capped linear sky radiance (`alpha = 0.0` marks
+        // pre-tone HDR samples so `hdr.wgsl`'s final pass applies `expo_final` and `neutral_tone`
+        // per MSAA sample, never twice).
+        return vec4<f32>(hdr_cap_rgb(max(linear, vec3<f32>(0.0))), 0.0);
+    }
     var out = linear;
     if sky.analytic_glow.w >= 0.5 {
-        out = sky_tone(linear);
+        out = neutral_tone(linear);
     }
     return vec4<f32>(max(out, vec3<f32>(0.0)), 1.0);
 }

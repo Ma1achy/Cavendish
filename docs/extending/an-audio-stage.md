@@ -1,22 +1,30 @@
 # Adding a sound generator or DSP stage (`cav-audio`)
 
-**Example to read:** `AudioRenderer::render_callback` in `crates/cav-audio/src/render.rs`, `DelayLine::read`
+**Example to read:** `AudioRenderer::render_callback` in `crates/cav-audio/src/render.rs`,
+`DirectModel::build_tick_snapshot` in `crates/cav-audio/src/direct.rs`, `AirMedium::alpha_db_per_m` in
+`crates/cav-audio/src/air.rs`, `HeadShadowShelf::process` in `crates/cav-audio/src/panning.rs`, `DelayLine::read`
 in `crates/cav-audio/src/delay.rs` and `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`; the tests that hold
-them are in `crates/cav-audio/src/tests.rs` (`sa6_gain_ramp_splatter_is_below_minus_60_db_and_short_controls_fail`,
+them are in `crates/cav-audio/src/tests.rs`
+(`sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls`,
+`sa6_gain_ramp_splatter_is_below_minus_60_db_and_short_controls_fail`,
 `sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads`,
-`sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`). The design is
-`docs/research/audio.md` §§4.1, 6.1 and 9.1; the record is `docs/slices/S31/TASK-S31-02-report.md`.
+`sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`,
+`sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold`,
+`r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail`). The design is
+`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1 and 9.1; the records are
+`docs/slices/S31/TASK-S31-02-report.md` and `docs/slices/S31/TASK-S31-03-report.md`.
 
 ## The rules
 
 1. **No I/O and no engine dependency.** `crates/cav-audio/Cargo.toml` depends on `cav-core` alone (held by
-   `the_crates_depend_as_the_plan_says` in `xtask/src/workspace.rs`). Device output (`cpal`), Web Audio
-   worklets and WAV file writing belong in `cav-app` and `cav`, which pass plain `TickSnapshot` values in.
+   `the_crates_depend_as_the_plan_says` in `xtask/src/workspace.rs`). Device output (`cpal` behind
+   `crates/cav-app/src/audio/native.rs` and `crates/cav-app/src/audio/web.rs`), Web Audio worklets and WAV file
+   writing (`crates/cav/src/audio_cli.rs`) belong in `cav-app` and `cav`, which pass plain `TickSnapshot` values in.
 2. **Bit-exact arithmetic only.** Every calculation on the audio path uses only `+`, `-`, `*`, `/` and
-   `sqrt` of `f64`, integers, `cav_core::trig` (`sin_turns()`, `cos_turns()`, `sin_cos_turns()`) and
-   `cav_core::cadence::keyed`. Never call `mul_add` or platform `libm` float transcendentals: the source scan
-   `bit_exact_source_scan_and_resource_bounds_hold` rejects them so native and WebAssembly builds produce the
-   same bits.
+   `sqrt` of `f64`, integers, `cav_core::trig` (`sin_turns()`, `cos_turns()`, `sin_cos_turns()`),
+   `cav_core::portable` (`ln()`, `exp()`), `portable_asin()` and `cav_core::cadence::keyed`. Never call `mul_add`
+   or platform `libm` float transcendentals: the source scan `bit_exact_source_scan_and_resource_bounds_hold`
+   rejects them so native and WebAssembly builds produce the same bits.
 3. **Fixed internal block and deterministic voice order.** Host callbacks of arbitrary length go through
    `BlockRing` (`BLOCK_LEN`, `SOFTWARE_LATENCY_SAMPLES`), so DSP blocks always step on `128`-sample boundaries.
    Per-voice blocks may be rendered in parallel across worker threads, and are always summed in ascending

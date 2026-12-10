@@ -40,7 +40,10 @@ which borrows when nothing changes).
    falling back to the old expression untouched when the component is 0 so the data look keeps the exact same bytes.
    Order of the light: lit colour (`albedo × light`, ambient scaled by AO, plus emitter glow) → aerial perspective
    (`aerial_apply` in `crates/cav-render/src/aerial.wgsl`: `colour * T_rgb + π · L_inscatter` in linear unit whites
-   when `ResolvedLook::aerial_perspective` is on) → tone curve (`daylight_tone`) → background sky
+   when `ResolvedLook::aerial_perspective` is on) → shared Khronos PBR Neutral tone curve (`neutral_tone` in
+   `crates/cav-render/src/tone.wgsl`: run in `crates/cav-render/src/daylight.wgsl` and `crates/cav-render/src/sky.wgsl`
+   in the display route, or per MSAA sample in `crates/cav-render/src/hdr.wgsl`'s final pass when
+   `crates/cav-render/src/hdr.rs`'s `Rgba16Float` HDR route is active) → background sky
    (`WorldDraw::sky` when `ResolvedLook::sky` is off; `SkyGpu` fullscreen triangle at Reversed-Z `depth == 0.0` in
    `crates/cav-render/src/sky.rs` when `ResolvedLook::sky` is on).
 5. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's

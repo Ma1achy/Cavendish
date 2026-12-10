@@ -28,8 +28,10 @@ test E1/G2).
    value with `cap_rgb` (WGSL `expo_cap`: hue kept) and give the bloom the uncapped flux
    (`disc_emission`, then `splat_footprint` for the square of texels it is spread over). A capped raster alone
    loses 47 % of a sun at +1 stop (test C2).
-4. **The final pass** reads an `ExposureUniform` (`ExposureUniform::new` refuses an exposure value outside
-   `EXPOSURE_EV_RANGE` by name) and calls `expo_final` before the tone curve.
+4. **The final pass** (`crates/cav-render/src/hdr.rs`, `hdr.wgsl`, `crates/cav-render/tests/gpu_hdr.rs`) reads an
+   `ExposureUniform` inside `HdrFinalUniform` (`ExposureUniform::new` refuses an exposure value outside
+   `EXPOSURE_EV_RANGE` by name) and calls `expo_final` per MSAA sample before the shared `neutral_tone` curve
+   (`crates/cav-render/src/tone.wgsl`).
 5. **Night tone** is `NightTone::BlueShift`; it reads the scene luminance through the pre-exposure
    (`scene_luminance_cd_m2`), so a scene is the same at any pre-exposure. The data look never turns it on.
 6. **The data look is untouched.** `PreExposure::IDENTITY`, `scale_for_ev(0.0)` and `NightTone::Off` are the
