@@ -26,6 +26,7 @@ pub mod colour;
 pub mod daylight;
 pub mod exposure;
 pub mod gpu_time;
+pub mod hdr;
 pub mod light_shadow;
 pub mod light_volume;
 pub mod look;

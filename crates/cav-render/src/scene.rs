@@ -1387,9 +1387,14 @@ pub fn drawables_hiding(
         // body's, turned with it. (The voxels are the engine's and the read's; the picture of a
         // walker is its skeleton's boxes, which move with the gait.)
         if let Some(rig) = &body.rig {
-            for (i, bone) in rig.bones.iter().enumerate() {
-                let bone_pose = rig.bone_pose(i, time);
-                let local = rig.centre_at(i, time);
+            let bone_poses = rig.transforms(time);
+            for (bone, bone_pose) in rig.bones.iter().zip(&bone_poses) {
+                let rest_centre = Vec3::from_array(bone.centre);
+                let local = if bone_pose.rotation.is_identity() {
+                    bone_pose.position + rest_centre
+                } else {
+                    bone_pose.position + bone_pose.rotation.rotate(rest_centre)
+                };
                 let centre =
                     if pose.rotation.is_identity() { at + local } else { at + pose.rotation.rotate(local) };
                 let (lo, hi) = bone

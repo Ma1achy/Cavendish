@@ -1,0 +1,1081 @@
+//! The beauty look's `Rgba16Float` HDR route, plain-average `1x Rgba16Float` bloom resolve, and
+//! per-sample tone-curve final pass (`TASK-S21-17`, `docs/research/bloom-and-post.md` §§1, 6).
+//!
+//! ## Two routes
+//! - **Display route (default):** when no post effect is active (`!post.is_active()`), or when a
+//!   pane uses the data look (`LookSpec::data()`) or any non-`Shaded` draw style, [`crate::Renderer`]
+//!   draws directly into the `Rgba8UnormSrgb` multisampled target and hardware-resolves into the
+//!   pane's `1x Rgba8UnormSrgb` texture. Zero `Rgba16Float` textures are allocated and rendered
+//!   bytes equal pre-`TASK-S21-17` bit for bit.
+//! - **HDR route:** when a `DrawStyle::Shaded` beauty pane has an active post effect (or the forced
+//!   HDR route for `T-HDR1` / `T-HDR2`), the `"scene"` pass draws linear pre-exposed radiance into
+//!   a `samples`× `Rgba16Float` attachment (`alpha = 0.0` tagging pre-tone world and sky samples so
+//!   the shared [`TONE_WGSL`] curve runs once per sample in the final pass, never twice), resolves a
+//!   plain linear average into a `1x Rgba16Float` texture for the bloom pyramid (`TASK-S21-19`), and
+//!   runs the fullscreen final pass (`hdr.wgsl`) applying exposure (`expo_final`) and
+//!   `neutral_tone` **per MSAA sample**, averaging in linear light and encoding into the pane's
+//!   `Rgba8UnormSrgb` target.
+//!
+//! ## Format-feature gating and data-pane refusal
+//! - [`hdr_format_supported`] checks `Rgba16Float` `RENDER_ATTACHMENT | TEXTURE_BINDING`,
+//!   `FILTERABLE | BLENDABLE`, `sample_count_supported(samples)`, and `MULTISAMPLE_RESOLVE` (when
+//!   `samples > 1`). If an adapter lacks support, [`crate::Renderer`] falls back cleanly to the
+//!   display route and emits [`unavailable_badge`] (`"post: unavailable (no rgba16float 4x)"`),
+//!   never panicking.
+//! - [`validate_hdr_pane`] refuses data-look panes ([`HdrRouteError::DataLookRefused`]) and
+//!   non-`Shaded` styles ([`HdrRouteError::UnshadedStyleRefused`]) with named errors whenever a
+//!   caller hands a data pane directly to the HDR final pass.
+
+use std::fmt;
+
+use bytemuck::{Pod, Zeroable};
+use cav_core::photometry::chain::{f16_from_bits, f16_round, srgb_encode, to_code};
+use cav_core::photometry::{NightTone, cap_rgb, luminance, night_tone};
+use cav_gpu::{Gpu, wgpu};
+use cav_sim::DrawStyle;
+use cav_sim::look::LookSpec;
+
+use crate::daylight;
+use crate::exposure::ExposureUniform;
+use crate::renderer::COLOUR_FORMAT;
+use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
+
+/// Linear half-float colour format (`8` bytes/sample) used for the multisampled HDR scene target
+/// and the `1x` plain-average bloom-resolve target (`docs/research/bloom-and-post.md` §1.1).
+pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Standalone WGSL source of the shared Khronos PBR Neutral tone curve (`tone.wgsl`).
+pub const TONE_WGSL: &str = include_str!("tone.wgsl");
+
+/// Complete WGSL module source for the HDR bloom-resolve and per-sample final pass
+/// (`tone.wgsl` + `exposure.wgsl` + `hdr.wgsl`).
+#[must_use]
+pub const fn shader_source() -> &'static str {
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("exposure.wgsl"), "\n", include_str!("hdr.wgsl"))
+}
+
+/// Warning badge text emitted when an adapter lacks `Rgba16Float` multisampled/renderable support
+/// at `samples` samples per pixel (`"post: unavailable (no rgba16float 4x)"` at 4x MSAA,
+/// `docs/research/bloom-and-post.md` §4.1).
+#[must_use]
+pub fn unavailable_badge(samples: u32) -> String {
+    format!("post: unavailable (no rgba16float {samples}x)")
+}
+
+/// Returns `true` when `features` for [`HDR_FORMAT`] (`Rgba16Float`) support rendering, sampling,
+/// blending, `samples`× multisampling, and multisample resolve (`docs/research/bloom-and-post.md`
+/// §1.1).
+#[must_use]
+pub fn hdr_format_supported(features: wgpu::TextureFormatFeatures, samples: u32) -> bool {
+    use wgpu::{TextureFormatFeatureFlags as F, TextureUsages as U};
+    let required_usages = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
+    let resolve_ok = samples <= 1 || features.flags.contains(F::MULTISAMPLE_RESOLVE);
+    features.allowed_usages.contains(required_usages)
+        && features.flags.contains(F::FILTERABLE | F::BLENDABLE)
+        && features.flags.sample_count_supported(samples)
+        && resolve_ok
+}
+
+/// Queries `adapter.get_texture_format_features(HDR_FORMAT)` and checks [`hdr_format_supported`]
+/// for `samples` samples per pixel.
+#[must_use]
+pub fn adapter_supports_hdr(adapter: &wgpu::Adapter, samples: u32) -> bool {
+    hdr_format_supported(adapter.get_texture_format_features(HDR_FORMAT), samples)
+}
+
+/// Named errors returned when a pane or configuration is refused by the HDR route / final pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HdrRouteError {
+    /// Refused because the pane is in the data look (`LookSpec::data()`), which must remain an
+    /// unshifted identity on colour maps and legends.
+    DataLookRefused,
+    /// Refused because the pane's draw style (`Flat`, `Wireframe`, `XRay`, `Paper`) is not
+    /// `DrawStyle::Shaded`.
+    UnshadedStyleRefused(DrawStyle),
+    /// Refused because `bloom_strength` is NaN, infinite, or outside `[0.0, 1.0]`.
+    InvalidBloomStrength,
+    /// Refused because the target's sample count does not match the renderer's.
+    SampleCountMismatch {
+        /// Sample count of the [`crate::PaneTarget`].
+        target: u32,
+        /// Sample count of the [`crate::Renderer`].
+        renderer: u32,
+    },
+    /// Refused when the caller explicitly demanded the HDR route without fallback on an adapter
+    /// lacking `Rgba16Float` capabilities at `samples` samples per pixel.
+    AdapterUnsupported {
+        /// Requested MSAA sample count.
+        samples: u32,
+    },
+    /// Underlying GPU or buffer-limit error during drawing or read-back.
+    Gpu(String),
+}
+
+impl fmt::Display for HdrRouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataLookRefused => {
+                write!(f, "HDR post route refused: data-look panes never run post effects or the final pass")
+            }
+            Self::UnshadedStyleRefused(style) => {
+                write!(f, "HDR post route refused: draw style {style:?} is not Shaded")
+            }
+            Self::InvalidBloomStrength => {
+                write!(f, "HDR post route refused: bloom_strength must be finite and in 0.0..=1.0")
+            }
+            Self::SampleCountMismatch { target, renderer } => {
+                write!(f, "a target of {target} samples a pixel given to a renderer of {renderer}")
+            }
+            Self::AdapterUnsupported { samples } => write!(f, "{}", unavailable_badge(*samples)),
+            Self::Gpu(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for HdrRouteError {}
+
+/// Test-only fault and control modes for `T-HDR1`, `T-HDR2`, and `HDR-3` paired failing controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrControl {
+    /// Physical per-sample `Rgba16Float` HDR route (production behaviour).
+    #[default]
+    None,
+    /// `T-HDR2` failing control: averages all MSAA HDR samples in linear light *before* exposure
+    /// and `neutral_tone` (`tone(mean(s_i))`), producing a `+89`-code halo error on a `10.0` over
+    /// `0.2` `1-of-4` MSAA emitter edge.
+    AverageBeforeTone,
+    /// `T-HDR1` failing control: quantises each HDR sample to `Rg11b10Ufloat` (`6, 6, 5` mantissa
+    /// bits) before `neutral_tone`, shifting `~36.1 %` of colours by at least `1` sRGB code.
+    QuantiseRg11b10,
+    /// `T-HDR1` failing control: applies `neutral_tone` twice, shifting mid-tones by a second
+    /// `-0.04` dielectric offset.
+    DoubleTone,
+    /// `HDR-3` failing control: simulates an adapter that lacks `Rgba16Float` multisampled support
+    /// so [`crate::Renderer`] exercises the graceful display-route fallback and warning badge.
+    ForceUnavailable,
+    /// `HDR-3` failing control: bypasses the data-look refusal gate in [`validate_hdr_pane`].
+    BypassDataRefusal,
+}
+
+impl HdrControl {
+    const fn shader_code(self) -> f32 {
+        match self {
+            Self::None | Self::ForceUnavailable | Self::BypassDataRefusal => 0.0,
+            Self::AverageBeforeTone => 1.0,
+            Self::QuantiseRg11b10 => 2.0,
+            Self::DoubleTone => 3.0,
+        }
+    }
+}
+
+/// Per-draw post-processing configuration for the HDR route (`TASK-S21-17`, extended by
+/// `TASK-S21-18..22`).
+///
+/// Defaults to [`Self::OFF`] (`!is_active()`), where every pane skips the HDR route and draws
+/// directly into `Rgba8UnormSrgb` byte-for-byte identically to pre-`TASK-S21-17`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrPost {
+    /// Forces the `Rgba16Float` HDR route even when `bloom_strength == 0.0` and
+    /// `exposure == ExposureUniform::IDENTITY` (`T-HDR1` and `T-HDR2`).
+    pub forced: bool,
+    /// Photometric exposure uniform (`ExposureUniform::IDENTITY` = `EV 0`, `pre 1`, no night tone).
+    pub exposure: ExposureUniform,
+    /// Energy-conserving linear bloom mix factor `k ∈ [0, 1]` (`mix(scene, bloom, k)`, `0.0` off).
+    pub bloom_strength: f32,
+    /// Forces `neutral_tone` across every sample even when `sample.a >= 0.5`.
+    pub force_tone_all: bool,
+    /// Test control switch (`HdrControl::None` in production).
+    pub control: HdrControl,
+}
+
+impl Default for HdrPost {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl HdrPost {
+    /// Post effects off: every pane uses the display route with zero `Rgba16Float` targets.
+    pub const OFF: Self = Self {
+        forced: false,
+        exposure: ExposureUniform::IDENTITY,
+        bloom_strength: 0.0,
+        force_tone_all: false,
+        control: HdrControl::None,
+    };
+
+    /// Forced HDR route with `bloom_strength = 0.0` and `EV = 0.0` (`ExposureUniform::IDENTITY`),
+    /// used by `T-HDR1` and `T-HDR2` parity tests against the display route.
+    pub const FORCED_IDENTITY: Self = Self {
+        forced: true,
+        exposure: ExposureUniform::IDENTITY,
+        bloom_strength: 0.0,
+        force_tone_all: false,
+        control: HdrControl::None,
+    };
+
+    /// Whether any post effect (or explicit forced HDR route / control) asks a shaded beauty pane
+    /// to take the `Rgba16Float` HDR route.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.forced
+            || self.bloom_strength != 0.0
+            || self.exposure != ExposureUniform::IDENTITY
+            || self.control != HdrControl::None
+    }
+}
+
+/// Validates whether a pane of `(style, look)` is permitted to execute the HDR route and final pass
+/// under `post`.
+///
+/// # Errors
+/// - [`HdrRouteError::InvalidBloomStrength`] if `post.bloom_strength` is non-finite or outside
+///   `[0.0, 1.0]`.
+/// - [`HdrRouteError::DataLookRefused`] if `look.is_data()` (unless
+///   `post.control == HdrControl::BypassDataRefusal`).
+/// - [`HdrRouteError::UnshadedStyleRefused`] if `style != DrawStyle::Shaded` (unless
+///   `post.control == HdrControl::BypassDataRefusal`).
+pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Result<(), HdrRouteError> {
+    if !post.bloom_strength.is_finite() || !(0.0..=1.0).contains(&post.bloom_strength) {
+        return Err(HdrRouteError::InvalidBloomStrength);
+    }
+    if post.control != HdrControl::BypassDataRefusal {
+        if look.is_data() {
+            return Err(HdrRouteError::DataLookRefused);
+        }
+        if style != DrawStyle::Shaded {
+            return Err(HdrRouteError::UnshadedStyleRefused(style));
+        }
+    }
+    Ok(())
+}
+
+/// 32-byte uniform block uploaded to `@group(0) @binding(3)` of `hdr.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct HdrFinalUniform {
+    /// Photometric exposure uniform (`16` bytes).
+    pub expo: ExposureUniform,
+    /// `[bloom_strength, force_tone_all, control_code, 0.0]`.
+    pub params: [f32; 4],
+}
+
+impl HdrFinalUniform {
+    /// Lowers `post` into the GPU uniform layout read by `hdr.wgsl`.
+    #[must_use]
+    pub const fn of(post: &HdrPost) -> Self {
+        Self {
+            expo: post.exposure,
+            params: [
+                post.bloom_strength,
+                if post.force_tone_all { 1.0 } else { 0.0 },
+                post.control.shader_code(),
+                0.0,
+            ],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU `f32` reference twins (`T-HDR1`, `T-HDR2`)
+// ---------------------------------------------------------------------------
+
+/// Quantises a non-negative `f32` to an unsigned small float with a 5-bit exponent (bias `15`),
+/// `mbits` mantissa bits (`6` for R/G11, `5` for B10), subnormals, and saturation (`hdr_formats.py`
+/// `q_float`).
+#[must_use]
+pub fn quantise_ufloat(v: f32, mbits: u32, round_nearest: bool) -> f32 {
+    let x = v.max(0.0);
+    let e = x.max(2.0_f32.powi(-30)).log2().floor().max(-14.0);
+    let step = 2.0_f32.powf(e - (mbits as f32));
+    let q = if round_nearest { (x / step).round() } else { (x / step).floor() };
+    let vmax = (2.0 - 2.0_f32.powi(-(mbits as i32))) * 32_768.0;
+    (q * step).min(vmax)
+}
+
+/// Quantises a linear RGB triple to `Rg11b10Ufloat` (`6, 6, 5` mantissa bits).
+#[must_use]
+pub fn quantise_rg11b10(rgb: [f32; 3], round_nearest: bool) -> [f32; 3] {
+    [
+        quantise_ufloat(rgb[0], 6, round_nearest),
+        quantise_ufloat(rgb[1], 6, round_nearest),
+        quantise_ufloat(rgb[2], 5, round_nearest),
+    ]
+}
+
+/// CPU `f32` twin of the display route on an MSAA pixel whose covered samples have linear pre-tone
+/// radiances `samples`: runs [`daylight::tone`] on each sample, averages the tone-mapped linear RGB
+/// across samples (as hardware `Rgba8UnormSrgb` MSAA resolve does), and encodes to 8-bit sRGB.
+#[must_use]
+pub fn display_route_msaa(samples: &[[f32; 3]]) -> [u8; 3] {
+    assert!(!samples.is_empty(), "at least 1 MSAA sample");
+    let inv = 1.0 / (samples.len() as f32);
+    let mut sum = [0.0_f32; 3];
+    for &s in samples {
+        let t = daylight::tone(s.map(|v| v.max(0.0))).map(|v| v.clamp(0.0, 1.0));
+        for c in 0..3 {
+            sum[c] += t[c];
+        }
+    }
+    sum.map(|v| to_code(srgb_encode(v * inv)))
+}
+
+/// CPU `f32` twin of `fs_resolve_hdr_msaa`: stores each sample in IEEE binary16 (`Rgba16Float`),
+/// computes the plain arithmetic mean in `f32`, caps at `FRAMEBUFFER_CAP`, and stores in binary16
+/// (`1x Rgba16Float`).
+#[must_use]
+pub fn resolve_bloom_plain_average(samples: &[[f32; 3]]) -> [f32; 3] {
+    assert!(!samples.is_empty(), "at least 1 MSAA sample");
+    let inv = 1.0 / (samples.len() as f32);
+    let mut sum = [0.0_f32; 3];
+    for &s in samples {
+        let stored = cap_rgb(s.map(|v| v.max(0.0))).map(f16_round);
+        for c in 0..3 {
+            sum[c] += stored[c];
+        }
+    }
+    cap_rgb(sum.map(|v| v * inv)).map(f16_round)
+}
+
+/// CPU `f32` twin of the `Rgba16Float` HDR route + `fs_hdr_final_msaa` on pre-tone linear MSAA
+/// `samples` and resolved `bloom` under `post` (supporting `HdrControl::None`,
+/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, and `HdrControl::DoubleTone`).
+#[must_use]
+pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) -> [u8; 3] {
+    assert!(!samples.is_empty(), "at least 1 MSAA sample");
+    let stored: Vec<[f32; 3]> =
+        samples.iter().map(|&s| cap_rgb(s.map(|v| v.max(0.0))).map(f16_round)).collect();
+    let bloom_stored = bloom.map(|v| f16_round(v.max(0.0)));
+    let k = post.bloom_strength.clamp(0.0, 1.0);
+    let night = if post.exposure.night >= 0.5 { NightTone::BlueShift } else { NightTone::Off };
+
+    let shade_one = |mut scene_rgb: [f32; 3]| -> [f32; 3] {
+        if post.control == HdrControl::QuantiseRg11b10 {
+            scene_rgb = quantise_rg11b10(scene_rgb, true);
+        }
+        let mixed: [f32; 3] = std::array::from_fn(|c| scene_rgb[c] + (bloom_stored[c] - scene_rgb[c]) * k);
+        let cd = luminance(mixed) * post.exposure.cd_per_stored;
+        let exp_rgb = night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0));
+        let mut toned = daylight::tone(exp_rgb);
+        if post.control == HdrControl::DoubleTone {
+            toned = daylight::tone(toned.map(|v| v.max(0.0)));
+        }
+        toned.map(|v| v.clamp(0.0, 1.0))
+    };
+
+    if post.control == HdrControl::AverageBeforeTone {
+        let inv = 1.0 / (stored.len() as f32);
+        let mut mean = [0.0_f32; 3];
+        for s in &stored {
+            for c in 0..3 {
+                mean[c] += s[c] * inv;
+            }
+        }
+        return shade_one(mean).map(|v| to_code(srgb_encode(v)));
+    }
+
+    let inv = 1.0 / (stored.len() as f32);
+    let mut sum = [0.0_f32; 3];
+    for &s in &stored {
+        let t = shade_one(s);
+        for c in 0..3 {
+            sum[c] += t[c];
+        }
+    }
+    sum.map(|v| to_code(srgb_encode(v * inv)))
+}
+
+// ---------------------------------------------------------------------------
+// GPU pipelines and per-pane `Rgba16Float` targets
+// ---------------------------------------------------------------------------
+
+/// Compiled GPU pipelines, bind-group layouts, and persistent uniform/dummy resources for the HDR
+/// bloom-resolve and per-sample final pass.
+#[derive(Debug)]
+pub struct HdrPipelines {
+    samples: u32,
+    resolve_layout: wgpu::BindGroupLayout,
+    resolve_pipeline: wgpu::RenderPipeline,
+    final_layout: wgpu::BindGroupLayout,
+    final_pipeline: wgpu::RenderPipeline,
+    uniform: TrackedBuffer,
+    _zero_bloom: TrackedTexture,
+    zero_bloom_view: wgpu::TextureView,
+}
+
+impl HdrPipelines {
+    /// Compiles `tone.wgsl + exposure.wgsl + hdr.wgsl` and creates the `1x Rgba16Float` resolve and
+    /// `1x Rgba8UnormSrgb` per-sample final-pass pipelines for `samples` samples per pixel.
+    #[must_use]
+    pub fn new(gpu: &Gpu, samples: u32) -> Self {
+        let device = &gpu.device;
+        let multisampled = samples > 1;
+        let scene_binding = u32::from(!multisampled);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr"),
+            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+        });
+
+        let scene_tex_entry = wgpu::BindGroupLayoutEntry {
+            binding: scene_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled,
+            },
+            count: None,
+        };
+
+        let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr resolve"),
+            entries: &[scene_tex_entry],
+        });
+        let resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr resolve"),
+            bind_group_layouts: &[Some(&resolve_layout)],
+            immediate_size: 0,
+        });
+        let resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hdr resolve"),
+            layout: Some(&resolve_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_hdr"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(if multisampled { "fs_resolve_hdr_msaa" } else { "fs_resolve_hdr_single" }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let final_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr final"),
+            entries: &[
+                scene_tex_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<HdrFinalUniform>() as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let final_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr final"),
+            bind_group_layouts: &[Some(&final_layout)],
+            immediate_size: 0,
+        });
+        let final_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hdr final"),
+            layout: Some(&final_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_hdr"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(if multisampled { "fs_hdr_final_msaa" } else { "fs_hdr_final_single" }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOUR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        cav_prof::count!(work, "gpu.buffers_created", 1);
+        let uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "hdr final uniform",
+            size_of::<HdrFinalUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let zero_bloom = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("hdr zero bloom"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let zero_bloom_view = zero_bloom.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self {
+            samples,
+            resolve_layout,
+            resolve_pipeline,
+            final_layout,
+            final_pipeline,
+            uniform,
+            _zero_bloom: zero_bloom,
+            zero_bloom_view,
+        }
+    }
+
+    /// Uploads `HdrFinalUniform::of(post)` and encodes both the `"hdr resolve"` (`1x Rgba16Float`
+    /// plain linear average) and `"hdr final"` (per-sample exposure + `neutral_tone` -> linear
+    /// average -> `colour_view` `Rgba8UnormSrgb`) render passes.
+    ///
+    /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)` = `(2, 2, 32)`.
+    pub(crate) fn encode(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &HdrPaneTargets,
+        colour_view: &wgpu::TextureView,
+        post: &HdrPost,
+        timing: &mut crate::gpu_time::FrameTiming<'_>,
+    ) -> (u64, u64, u64) {
+        let u = HdrFinalUniform::of(post);
+        tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+        {
+            let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr resolve"),
+                timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.resolved_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            resolve_pass.set_pipeline(&self.resolve_pipeline);
+            resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
+            resolve_pass.draw(0..3, 0..1);
+        }
+        {
+            let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr final"),
+                timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: colour_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            final_pass.set_pipeline(&self.final_pipeline);
+            final_pass.set_bind_group(0, &targets.final_bind_group, &[]);
+            final_pass.draw(0..3, 0..1);
+        }
+        (2, 2, size_of::<HdrFinalUniform>() as u64)
+    }
+}
+
+/// Per-pane `Rgba16Float` targets (`samples`× multisampled linear HDR scene target + `1x`
+/// plain-average bloom-resolve target) and cached bind groups, allocated lazily only on beauty
+/// panes with an active post route.
+#[derive(Debug)]
+pub(crate) struct HdrPaneTargets {
+    pub(crate) pipelines_id: usize,
+    pub(crate) _scene_tex: TrackedTexture,
+    pub(crate) scene_view: wgpu::TextureView,
+    pub(crate) resolved_tex: TrackedTexture,
+    pub(crate) resolved_view: wgpu::TextureView,
+    pub(crate) resolve_bind_group: wgpu::BindGroup,
+    pub(crate) final_bind_group: wgpu::BindGroup,
+}
+
+impl HdrPaneTargets {
+    pub(crate) fn new(gpu: &Gpu, size: [u32; 2], samples: u32, pipelines: &HdrPipelines) -> Self {
+        debug_assert_eq!(samples, pipelines.samples);
+        let extent =
+            wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let scene_tex = tracked::texture(
+            gpu,
+            K::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("pane, hdr scene"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage,
+                view_formats: &[],
+            },
+        );
+        let resolved_tex = tracked::texture(
+            gpu,
+            K::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("pane, hdr resolved"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage,
+                view_formats: &[],
+            },
+        );
+        let view_desc = wgpu::TextureViewDescriptor::default();
+        let scene_view = scene_tex.create_view(&view_desc);
+        let resolved_view = resolved_tex.create_view(&view_desc);
+        let scene_binding = u32::from(samples <= 1);
+        let resolve_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr resolve"),
+            layout: &pipelines.resolve_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: scene_binding,
+                resource: wgpu::BindingResource::TextureView(&scene_view),
+            }],
+        });
+        let final_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr final"),
+            layout: &pipelines.final_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: scene_binding,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&pipelines.zero_bloom_view),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: pipelines.uniform.as_entire_binding() },
+            ],
+        });
+        Self {
+            pipelines_id: std::ptr::from_ref(pipelines).addr(),
+            _scene_tex: scene_tex,
+            scene_view,
+            resolved_tex,
+            resolved_view,
+            resolve_bind_group,
+            final_bind_group,
+        }
+    }
+}
+
+/// Reads back a single-sample `Rgba16Float` texture into `width × height` linear RGB `[f32; 3]`
+/// triples (rows top to bottom), using a temporary tracked `GpuMemoryKind::Readback` staging buffer
+/// so `GpuLedger` returns to `0` `Readback` live bytes before returning.
+///
+/// # Errors
+/// When `texture` is not `1`-sample `Rgba16Float`, or when GPU read-back fails.
+pub fn read_rgba16float_rgb(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<[f32; 3]>, String> {
+    if texture.format() != HDR_FORMAT || texture.sample_count() != 1 {
+        return Err(format!(
+            "expected a 1-sample Rgba16Float texture, got {:?} at {} samples",
+            texture.format(),
+            texture.sample_count()
+        ));
+    }
+    let (w, h) = (texture.width(), texture.height());
+    let row_bytes = w * 8;
+    let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = tracked::buffer(
+        gpu,
+        K::Readback,
+        "hdr rgba16float readback",
+        u64::from(padded_row) * u64::from(h),
+        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+    );
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("hdr rgba16float readback") });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging.raw(),
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let raw = gpu.read_buffer(staging.raw())?;
+    drop(staging);
+
+    let mut out = Vec::with_capacity((w as usize) * (h as usize));
+    for y in 0..h {
+        let start = (y * padded_row) as usize;
+        let row = &raw[start..start + (row_bytes as usize)];
+        for texel in row.as_chunks::<8>().0 {
+            out.push([
+                f16_from_bits(u16::from_le_bytes([texel[0], texel[1]])),
+                f16_from_bits(u16::from_le_bytes([texel[2], texel[3]])),
+                f16_from_bits(u16::from_le_bytes([texel[4], texel[5]])),
+            ]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cav_gpu::memory::texture_byte_size;
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// Uniform float in `[0.0, 1.0)`.
+        fn unit(&mut self) -> f32 {
+            ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+        }
+
+        fn u8_byte(&mut self) -> u8 {
+            (self.next_u64() & 0xff) as u8
+        }
+    }
+
+    fn srgb_decode_u8(b: u8) -> f32 {
+        let c = f32::from(b) / 255.0;
+        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn validate_wgsl(source: &str) -> Result<(), String> {
+        let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// `HDR-0`: `tone.wgsl` is the single shared WGSL tone-curve implementation across
+    /// `world_render`, `sky`, and `hdr`; `hdr::shader_source()` validates in `naga`; and
+    /// `HdrPost::OFF` is inactive by default.
+    #[test]
+    fn hdr0_shared_tone_wgsl_and_hdr_shader_validate_in_naga() {
+        assert_eq!(size_of::<HdrFinalUniform>(), 32);
+        assert_eq!(HdrPost::default(), HdrPost::OFF);
+        assert!(!HdrPost::OFF.is_active());
+        assert!(HdrPost::FORCED_IDENTITY.is_active());
+
+        assert!(TONE_WGSL.contains("fn neutral_tone("));
+        assert!(!include_str!("daylight.wgsl").contains("fn daylight_tone("));
+        assert!(!include_str!("sky.wgsl").contains("fn sky_tone("));
+        assert!(!include_str!("hdr.wgsl").contains("6.25 *"));
+
+        let full = shader_source();
+        assert_eq!(validate_wgsl(full), Ok(()));
+
+        // Paired controls: omitting `tone.wgsl` or `exposure.wgsl` fails `naga` validation.
+        let without_tone = format!("{}\n{}", include_str!("exposure.wgsl"), include_str!("hdr.wgsl"));
+        assert!(validate_wgsl(&without_tone).is_err(), "hdr.wgsl requires tone.wgsl");
+        let without_expo = format!("{}\n{}", include_str!("tone.wgsl"), include_str!("hdr.wgsl"));
+        assert!(validate_wgsl(&without_expo).is_err(), "hdr.wgsl requires exposure.wgsl");
+    }
+
+    /// `T-HDR1`: across 400 000 deterministic linear colours (`hdr_formats.py` §Q), `rgba16float`
+    /// (`f16_round`) stays within `<= 1` sRGB code (`0` colours differ by `>= 2` codes, `~1.98 %`
+    /// differ by `1` code), whereas `Rg11b10Ufloat` shifts `~36.1 %` (`> 30 %`) with `>= 2`-code
+    /// errors and linear `Rgba8Unorm` shifts `~88.6 %` (`max >= 150`).
+    #[test]
+    fn t_hdr1_rgba16float_round_trip_stays_within_one_code_and_rg11b10_control_fails() {
+        const N: usize = 400_000;
+        let mut rng = SplitMix64(0x5211_7001_CAFE_BEEF);
+        let ln_lo = 0.02_f32.ln();
+        let ln_mid = 1.5_f32.ln();
+        let ln_hi = 8.0_f32.ln();
+
+        let mut f16_one_plus = 0usize;
+        let mut f16_two_plus = 0usize;
+        let mut f16_max = 0u8;
+
+        let mut rg11_near_one_plus = 0usize;
+        let mut rg11_near_two_plus = 0usize;
+        let mut rg11_near_max = 0u8;
+
+        let mut rg11_trunc_one_plus = 0usize;
+        let mut rg11_trunc_max = 0u8;
+
+        let mut unorm8_one_plus = 0usize;
+        let mut unorm8_max = 0u8;
+
+        let encode_rgb = |lin: [f32; 3]| daylight::tone(lin).map(|v| to_code(srgb_encode(v)));
+        let max_diff = |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+
+        for _ in 0..N {
+            let alb =
+                [srgb_decode_u8(rng.u8_byte()), srgb_decode_u8(rng.u8_byte()), srgb_decode_u8(rng.u8_byte())];
+            let mult = if rng.unit() < 0.2 {
+                (rng.unit() * ln_hi).exp()
+            } else {
+                (ln_lo + rng.unit() * (ln_mid - ln_lo)).exp()
+            };
+            let c = alb.map(|a| a * mult);
+            let ref_code = encode_rgb(c);
+
+            let d_f16 = max_diff(encode_rgb(c.map(f16_round)), ref_code);
+            f16_one_plus += usize::from(d_f16 >= 1);
+            f16_two_plus += usize::from(d_f16 >= 2);
+            f16_max = f16_max.max(d_f16);
+
+            let d_rg11 = max_diff(encode_rgb(quantise_rg11b10(c, true)), ref_code);
+            rg11_near_one_plus += usize::from(d_rg11 >= 1);
+            rg11_near_two_plus += usize::from(d_rg11 >= 2);
+            rg11_near_max = rg11_near_max.max(d_rg11);
+
+            let d_rg11_t = max_diff(encode_rgb(quantise_rg11b10(c, false)), ref_code);
+            rg11_trunc_one_plus += usize::from(d_rg11_t >= 1);
+            rg11_trunc_max = rg11_trunc_max.max(d_rg11_t);
+
+            let c_u8 = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0);
+            let d_u8 = max_diff(encode_rgb(c_u8), ref_code);
+            unorm8_one_plus += usize::from(d_u8 >= 1);
+            unorm8_max = unorm8_max.max(d_u8);
+        }
+
+        let f16_pct = 100.0 * (f16_one_plus as f64) / (N as f64);
+        let rg11_pct = 100.0 * (rg11_near_one_plus as f64) / (N as f64);
+        let rg11_t_pct = 100.0 * (rg11_trunc_one_plus as f64) / (N as f64);
+        let u8_pct = 100.0 * (unorm8_one_plus as f64) / (N as f64);
+        println!(
+            "T-HDR1 (400k colours): f16 >=1={f16_pct:.2}% (>=2={f16_two_plus}, max={f16_max}); \
+             rg11_near >=1={rg11_pct:.2}% (>=2={rg11_near_two_plus}, max={rg11_near_max}); \
+             rg11_trunc >=1={rg11_t_pct:.2}% (max={rg11_trunc_max}); \
+             u8_linear >=1={u8_pct:.2}% (max={unorm8_max})"
+        );
+
+        assert_eq!(f16_two_plus, 0, "rgba16float must have 0 colours differing by >= 2 codes");
+        assert!(f16_max <= 1, "rgba16float max diff must be <= 1, got {f16_max}");
+        assert!(
+            (1.5..=2.5).contains(&f16_pct),
+            "expected ~1.98 % 1-code shifts for rgba16float, measured {f16_pct:.2} %"
+        );
+
+        // Paired failing controls:
+        assert!(
+            rg11_pct > 30.0 && rg11_near_two_plus > 0 && rg11_near_max >= 2,
+            "rg11b10ufloat (nearest) control must shift > 30 % and produce >= 2-code errors: \
+             {rg11_pct:.2} %, >=2={rg11_near_two_plus}, max={rg11_near_max}"
+        );
+        assert!(
+            rg11_t_pct > 50.0 && rg11_trunc_max >= 4,
+            "rg11b10ufloat (truncate) control: {rg11_t_pct:.2} %, max={rg11_trunc_max}"
+        );
+        assert!(
+            u8_pct > 85.0 && unorm8_max >= 150,
+            "rgba8unorm linear control: {u8_pct:.2} %, max={unorm8_max}"
+        );
+
+        // Double-tone control shifts mid-tones by a second -0.04 offset (>= 6 codes):
+        let mid = [[0.35_f32, 0.45, 0.55]];
+        let single_code = final_pass_msaa(&mid, [0.0; 3], &HdrPost::FORCED_IDENTITY);
+        let double_post = HdrPost { control: HdrControl::DoubleTone, ..HdrPost::FORCED_IDENTITY };
+        let double_code = final_pass_msaa(&mid, [0.0; 3], &double_post);
+        assert!(max_diff(single_code, double_code) >= 6, "{single_code:?} vs {double_code:?}");
+    }
+
+    /// `T-HDR2`: on a 4x MSAA emitter edge (`radiance 10.0` over `0.2` background, `1..3` of `4`
+    /// samples covered), per-sample `neutral_tone` matches the display route (`163`, `200`, `229`)
+    /// within `<= 2` codes (`0` codes diff measured) while `1x Rgba16Float` bloom resolve preserves
+    /// the exact plain linear average (`2.65`, `5.10`, `7.55`); averaging HDR samples before the
+    /// tone curve is `+89` codes off (`252` vs `163`), and Karis resolve is `+25..+44` codes off.
+    #[test]
+    fn t_hdr2_per_sample_tone_preserves_emitter_msaa_edge_and_average_first_is_89_codes_off() {
+        let bg = [0.2_f32; 3];
+        let avg_control = HdrPost { control: HdrControl::AverageBeforeTone, ..HdrPost::FORCED_IDENTITY };
+
+        for e in [1.0_f32, 10.0, 100.0, 1000.0] {
+            for k in 1..=3usize {
+                let samples: [[f32; 3]; 4] = std::array::from_fn(|i| if i < k { [e; 3] } else { bg });
+                let display = display_route_msaa(&samples);
+                let hdr = final_pass_msaa(&samples, [0.0; 3], &HdrPost::FORCED_IDENTITY);
+                let diff = (0..3).map(|c| display[c].abs_diff(hdr[c])).max().unwrap();
+                assert!(
+                    diff <= 2,
+                    "E={e}, k={k}: HDR {hdr:?} must be within <= 2 codes of display {display:?} (diff={diff})"
+                );
+
+                let bloom_resolved = resolve_bloom_plain_average(&samples);
+                let exact_mean = ((k as f32) * e + ((4 - k) as f32) * 0.2) * 0.25;
+                let rel_err = (bloom_resolved[1] - exact_mean).abs() / exact_mean;
+                assert!(
+                    rel_err <= 1.0e-3,
+                    "E={e}, k={k}: bloom resolve {} != plain linear mean {exact_mean} (rel={rel_err})",
+                    bloom_resolved[1]
+                );
+
+                if (e - 10.0).abs() < 1.0e-6 && k == 1 {
+                    assert_eq!(display[1], 163);
+                    assert_eq!(hdr[1], 163);
+                    assert!((bloom_resolved[1] - 2.65).abs() <= 2.0e-3);
+
+                    // Control 1: averaging HDR samples before `neutral_tone` is 89 sRGB codes off.
+                    let wrong_avg = final_pass_msaa(&samples, [0.0; 3], &avg_control);
+                    assert_eq!(wrong_avg[1], 252);
+                    assert_eq!(wrong_avg[1] - display[1], 89);
+
+                    // Control 2: Karis-weighted resolve (1 / (1 + luma)) before `neutral_tone` is
+                    // 25 sRGB codes off at k = 1 and loses bright energy.
+                    let mut w_sum = 0.0_f32;
+                    let mut karis = [0.0_f32; 3];
+                    for s in &samples {
+                        let w = 1.0 / (1.0 + luminance(*s));
+                        w_sum += w;
+                        for c in 0..3 {
+                            karis[c] += s[c] * w;
+                        }
+                    }
+                    let karis_code =
+                        daylight::tone(karis.map(|v| v / w_sum)).map(|v| to_code(srgb_encode(v)));
+                    assert_eq!(karis_code[1], 188);
+                    assert_eq!(karis_code[1] - display[1], 25);
+                }
+            }
+        }
+    }
+
+    /// `HDR-3`: data-look and unshaded panes are refused by `validate_hdr_pane` with named errors,
+    /// `hdr_format_supported` gates every required `Rgba16Float` capability and formats the
+    /// `"post: unavailable (no rgba16float 4x)"` badge, and colour-target memory swaps from
+    /// `20 B/px` (Display) to `44 B/px` (`4x` HDR).
+    #[test]
+    fn hdr3_data_pane_refusal_format_feature_gate_and_target_memory_swap_math() {
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, LookSpec::data(), &HdrPost::FORCED_IDENTITY),
+            Err(HdrRouteError::DataLookRefused)
+        );
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert_eq!(
+                validate_hdr_pane(style, LookSpec::beauty(), &HdrPost::FORCED_IDENTITY),
+                Err(HdrRouteError::UnshadedStyleRefused(style))
+            );
+        }
+        for bad_k in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+            let bad = HdrPost { bloom_strength: bad_k, ..HdrPost::FORCED_IDENTITY };
+            assert_eq!(
+                validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &bad),
+                Err(HdrRouteError::InvalidBloomStrength)
+            );
+        }
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &HdrPost::FORCED_IDENTITY),
+            Ok(())
+        );
+        let custom = LookSpec { daylight: true, ..LookSpec::data() };
+        assert_eq!(validate_hdr_pane(DrawStyle::Shaded, custom, &HdrPost::FORCED_IDENTITY), Ok(()));
+
+        // Paired failing control: bypassing the data refusal accepts `LookSpec::data()`, and
+        // running a 0.5 linear data colour through `daylight::tone` shifts it by 7 sRGB codes.
+        let bypassed = HdrPost { control: HdrControl::BypassDataRefusal, ..HdrPost::FORCED_IDENTITY };
+        assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::data(), &bypassed), Ok(()));
+        let data_code = to_code(srgb_encode(0.5));
+        let shifted_code = to_code(srgb_encode(daylight::tone([0.5; 3])[0]));
+        assert!(data_code.abs_diff(shifted_code) >= 6, "{data_code} vs {shifted_code}");
+
+        // Format-feature gate & unavailable badge:
+        use wgpu::{TextureFormatFeatureFlags as F, TextureFormatFeatures, TextureUsages as U};
+        let full = TextureFormatFeatures {
+            allowed_usages: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
+            flags: F::FILTERABLE | F::BLENDABLE | F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE,
+        };
+        assert!(hdr_format_supported(full, 4));
+        assert!(hdr_format_supported(full, 1));
+        assert_eq!(unavailable_badge(4), "post: unavailable (no rgba16float 4x)");
+
+        // Controls: stripping any required flag or usage flips `hdr_format_supported` to `false`.
+        let no_msaa4 = TextureFormatFeatures { flags: full.flags - F::MULTISAMPLE_X4, ..full };
+        assert!(!hdr_format_supported(no_msaa4, 4));
+        assert!(hdr_format_supported(no_msaa4, 1));
+        let no_resolve = TextureFormatFeatures { flags: full.flags - F::MULTISAMPLE_RESOLVE, ..full };
+        assert!(!hdr_format_supported(no_resolve, 4));
+        let no_blend = TextureFormatFeatures { flags: full.flags - F::BLENDABLE, ..full };
+        assert!(!hdr_format_supported(no_blend, 4));
+        let no_filter = TextureFormatFeatures { flags: full.flags - F::FILTERABLE, ..full };
+        assert!(!hdr_format_supported(no_filter, 4));
+        let no_render =
+            TextureFormatFeatures { allowed_usages: full.allowed_usages - U::RENDER_ATTACHMENT, ..full };
+        assert!(!hdr_format_supported(no_render, 4));
+        let no_sample =
+            TextureFormatFeatures { allowed_usages: full.allowed_usages - U::TEXTURE_BINDING, ..full };
+        assert!(!hdr_format_supported(no_sample, 4));
+
+        // 1080p colour-target VRAM footprint (`bloom-and-post.md` §4.2 & `TASK-S21-22`):
+        let desc = |format, sample_count| wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: U::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        let px = 1920_u64 * 1080;
+        let display_colour =
+            texture_byte_size(&desc(COLOUR_FORMAT, 4)) + texture_byte_size(&desc(COLOUR_FORMAT, 1));
+        let hdr_colour = texture_byte_size(&desc(HDR_FORMAT, 4))
+            + texture_byte_size(&desc(HDR_FORMAT, 1))
+            + texture_byte_size(&desc(COLOUR_FORMAT, 1));
+        assert_eq!(display_colour, 20 * px);
+        assert_eq!(hdr_colour, 44 * px);
+        let four_panes_delta_mib = ((4 * (hdr_colour - display_colour)) as f64) / ((1u64 << 20) as f64);
+        assert!(
+            (four_panes_delta_mib - 189.84).abs() < 0.1,
+            "4 panes without chain = +189.84 MiB (+5.27 MiB shared chain = +195.1 MiB <= 200 MiB): \
+             got {four_panes_delta_mib:.2} MiB"
+        );
+    }
+}

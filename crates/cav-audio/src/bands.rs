@@ -1,5 +1,6 @@
-//! First-order one-pole low-pass filters and unity-reconstructing complementary multi-band filter
-//! banks (`docs/research/audio.md` §6.1, §9.1).
+//! First-order one-pole low-pass filters, unity-reconstructing complementary multi-band filter
+//! banks and calibrated 8th-order Butterworth octave-shelf cascades
+//! (`docs/research/audio.md` §6.1, §9.1).
 //!
 //! Each [`OnePole`] stage advances by `z <- z + a * (x - z)` using `+ - *` only, with `a` derived
 //! from the `-3 dB` cutoff frequency via [`OnePole::cutoff_to_coeff`] using
@@ -13,7 +14,12 @@
 //! `y = g_{N-1} * x + sum_{k=0}^{N-2} (g_k - g_{k+1}) * L_k(x)`, which equals `g * x` to **0 ulp**
 //! whenever all band gains equal `g`, while keeping every filter state warm continuously.
 
-use crate::{SAMPLE_RATE, source::EAR_BANDS};
+use std::f64::consts::SQRT_2;
+
+use crate::{
+    SAMPLE_RATE,
+    source::{EAR_BAND_CENTRES_HZ, EAR_BANDS},
+};
 
 /// Default 7 octave-midpoint crossovers (`63 * sqrt(2) … 4 000 * sqrt(2) Hz`) separating the
 /// 8 audible octave bands (`63, 125, 250, 500, 1 000, 2 000, 4 000, 8 000 Hz`).
@@ -213,5 +219,243 @@ impl FourBands {
 impl Default for FourBands {
     fn default() -> Self {
         Self::new_default(SAMPLE_RATE)
+    }
+}
+
+/// Number of octave crossovers in [`OctaveShelfBank`] (`7` crossovers between `8` bands).
+const SHELF_STAGES: usize = EAR_BANDS - 1;
+
+/// Which 8-band filter topology an [`crate::AudioRenderer`] voice uses for `SourceParams::band_gains`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BandFilterKind {
+    /// First-order complementary [`EarBands`] (`OnePoleBands<8>`): lightweight 7-pole bank from
+    /// `TASK-S31-02`.
+    #[default]
+    OnePole,
+    /// Calibrated 7-crossover 8th-order Butterworth shelf cascade ([`OctaveShelfBank`], 4 cascaded
+    /// biquad sections per crossover): hits target linear gains at all 8 [`EAR_BAND_CENTRES_HZ`]
+    /// (`63 Hz … 8 000 Hz`) within `< 0.01 dB` up to `30.8 dB` half-octave ISO 9613-1
+    /// air-absorption slopes (`SA-1`).
+    OctaveShelf,
+}
+
+/// One Direct-Form-II-Transposed second-order section (`+ - *` only).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Df2tBiquad {
+    s1: f64,
+    s2: f64,
+}
+
+impl Df2tBiquad {
+    #[inline]
+    fn reset(&mut self) {
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> f64 {
+        let y = b0 * x + self.s1;
+        self.s1 = (b1 * x - a1 * y) + self.s2;
+        self.s2 = b2 * x - a2 * y;
+        y
+    }
+}
+
+/// Prewarped bilinear constants and active numerator coefficients for one 8th-order Butterworth
+/// high-shelf crossover (`4` identical cascaded [`Df2tBiquad`] sections, providing up to `30.8 dB`
+/// attenuation in half an octave for `200 m` ISO 9613-1 `8 kHz` roll-off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShelfStage {
+    k_tan: f64,
+    k_sq: f64,
+    inv_d0: f64,
+    a1: f64,
+    a2: f64,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    sec_a: Df2tBiquad,
+    sec_b: Df2tBiquad,
+    sec_c: Df2tBiquad,
+    sec_d: Df2tBiquad,
+}
+
+impl ShelfStage {
+    fn from_cutoff(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
+        let k_tan = prewarped_tan(cutoff_hz, sample_rate_hz);
+        let k_sq = k_tan * k_tan;
+        let d0 = k_sq + SQRT_2 * k_tan + 1.0;
+        let inv_d0 = 1.0 / d0;
+        let a1 = 2.0 * (k_sq - 1.0) * inv_d0;
+        let a2 = (k_sq - SQRT_2 * k_tan + 1.0) * inv_d0;
+        Self {
+            k_tan,
+            k_sq,
+            inv_d0,
+            a1,
+            a2,
+            b0: 1.0,
+            b1: a1,
+            b2: a2,
+            sec_a: Df2tBiquad::default(),
+            sec_b: Df2tBiquad::default(),
+            sec_c: Df2tBiquad::default(),
+            sec_d: Df2tBiquad::default(),
+        }
+    }
+
+    #[inline]
+    fn set_pair_ratio(&mut self, v_pair_gain: f64) {
+        if v_pair_gain == 1.0 {
+            self.b0 = 1.0;
+            self.b1 = self.a1;
+            self.b2 = self.a2;
+            return;
+        }
+        let rho = v_pair_gain.max(0.0).sqrt();
+        let s_rho = (2.0 * rho).sqrt() * self.k_tan;
+        self.b0 = (self.k_sq + s_rho + rho) * self.inv_d0;
+        self.b1 = 2.0 * (self.k_sq - rho) * self.inv_d0;
+        self.b2 = (self.k_sq - s_rho + rho) * self.inv_d0;
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.sec_a.reset();
+        self.sec_b.reset();
+        self.sec_c.reset();
+        self.sec_d.reset();
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let s1 = self.sec_a.process(x, self.b0, self.b1, self.b2, self.a1, self.a2);
+        let s2 = self.sec_b.process(s1, self.b0, self.b1, self.b2, self.a1, self.a2);
+        let s3 = self.sec_c.process(s2, self.b0, self.b1, self.b2, self.a1, self.a2);
+        self.sec_d.process(s3, self.b0, self.b1, self.b2, self.a1, self.a2)
+    }
+}
+
+/// Bilinear prewarped tangent `tan(pi * f / f_s)` evaluated via [`cav_core::trig::sin_cos_turns`].
+#[inline]
+fn prewarped_tan(frequency_hz: f64, sample_rate_hz: f64) -> f64 {
+    if !(frequency_hz > 0.0 && sample_rate_hz > 0.0) {
+        return 1.0e-9;
+    }
+    let clamped = frequency_hz.min(0.495 * sample_rate_hz);
+    let (s, c) = cav_core::trig::sin_cos_turns(0.5 * clamped / sample_rate_hz);
+    s / c.max(1.0e-9)
+}
+
+/// Seven-crossover (`89.1 Hz … 5 656.9 Hz`) 8th-order Butterworth high-shelf cascade (`4`
+/// identical biquad sections per crossover) calibrated so its exact discrete-time magnitude at all
+/// 8 [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) equals the requested per-band linear amplitude
+/// gains (`SA-1`).
+///
+/// Starting from silence with equal band gains `[g; 8]`, every section has `b_0 = 1, b_1 = a_1,
+/// b_2 = a_2` and passes `x` through as `g * x` to `0` ulp.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OctaveShelfBank {
+    stages: [ShelfStage; SHELF_STAGES],
+    omega4: [[f64; SHELF_STAGES]; EAR_BANDS],
+    dc_gain: f64,
+    cached_gains: [f64; EAR_BANDS],
+}
+
+impl OctaveShelfBank {
+    /// Builds a silent calibrated 8-octave-band shelf bank at `sample_rate_hz`.
+    #[must_use]
+    pub fn new(sample_rate_hz: f64) -> Self {
+        let stages = EAR_CROSSOVERS_HZ.map(|fc| ShelfStage::from_cutoff(fc, sample_rate_hz));
+        let mut omega4 = [[0.0; SHELF_STAGES]; EAR_BANDS];
+        for (i, &f_band) in EAR_BAND_CENTRES_HZ.iter().enumerate() {
+            let tan_f = prewarped_tan(f_band, sample_rate_hz);
+            for (k, stage) in stages.iter().enumerate() {
+                let om = tan_f / stage.k_tan;
+                let om2 = om * om;
+                omega4[i][k] = om2 * om2;
+            }
+        }
+        Self { stages, omega4, dc_gain: 1.0, cached_gains: [1.0; EAR_BANDS] }
+    }
+
+    /// Resets all internal biquad states to silence (`0.0`).
+    pub fn reset(&mut self) {
+        for stage in &mut self.stages {
+            stage.reset();
+        }
+    }
+
+    /// Calibrates `(dc_gain, v_0 … v_6)` so `dc_gain * prod_k ((1 + v_k * omega4[i][k]) / (1 +
+    /// omega4[i][k]))^2` matches `gains[i]` across all 8 octave band centres.
+    fn update_gains(&mut self, gains: &[f64; EAR_BANDS]) {
+        self.cached_gains = *gains;
+        let g0 = gains[0].max(0.0);
+        if gains.iter().all(|&g| g == gains[0]) {
+            self.dc_gain = g0;
+            for stage in &mut self.stages {
+                stage.set_pair_ratio(1.0);
+            }
+            return;
+        }
+        let mut dc = g0.max(1.0e-12);
+        let mut v = [1.0; SHELF_STAGES];
+        for k in 0..SHELF_STAGES {
+            let prev = gains[k].max(1.0e-12);
+            let next = gains[k + 1].max(0.0);
+            v[k] = (next / prev).sqrt().clamp(0.0, 16.0);
+        }
+        for _ in 0..16 {
+            let mut prod0 = 1.0;
+            for k in 0..SHELF_STAGES {
+                let c = self.omega4[0][k];
+                let pair = (1.0 + v[k] * c) / (1.0 + c);
+                prod0 *= pair * pair;
+            }
+            if prod0 > 1.0e-18 {
+                dc = (gains[0].max(0.0)) / prod0;
+            }
+            for k in 0..SHELF_STAGES {
+                let i = k + 1;
+                let mut other = dc;
+                for (m, &v_m) in v.iter().enumerate() {
+                    if m != k {
+                        let c = self.omega4[i][m];
+                        let pair = (1.0 + v_m * c) / (1.0 + c);
+                        other *= pair * pair;
+                    }
+                }
+                if other > 1.0e-18 {
+                    let c_ik = self.omega4[i][k];
+                    let wanted_pair = ((gains[i].max(0.0)) / other).sqrt();
+                    let raw_v = (wanted_pair * (1.0 + c_ik) - 1.0) / c_ik;
+                    v[k] = raw_v.clamp(0.0, 16.0);
+                }
+            }
+        }
+        self.dc_gain = dc;
+        for (stage, &v_k) in self.stages.iter_mut().zip(v.iter()) {
+            stage.set_pair_ratio(v_k);
+        }
+    }
+
+    /// Filters one sample `x` with 8-band linear amplitude `gains` (`63 Hz … 8 000 Hz`).
+    #[inline]
+    pub fn process(&mut self, x: f64, gains: &[f64; EAR_BANDS]) -> f64 {
+        if *gains != self.cached_gains {
+            self.update_gains(gains);
+        }
+        let mut y = x;
+        for stage in &mut self.stages {
+            y = stage.process(y);
+        }
+        y * self.dc_gain
+    }
+}
+
+impl Default for OctaveShelfBank {
+    fn default() -> Self {
+        Self::new(SAMPLE_RATE)
     }
 }

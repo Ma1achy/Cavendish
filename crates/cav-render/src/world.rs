@@ -2195,9 +2195,10 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
+        include_str!("tone.wgsl"),
         include_str!("daylight.wgsl"),
         crate::light_volume::fetch_source(),
         include_str!("voxel_colour.wgsl"),
@@ -2508,6 +2509,9 @@ pub struct WorldGpu {
     swap_log_stream: Option<u64>,
     /// The numbers of the beauty look's daylight layer, used by any pane whose look has it.
     pub daylight: crate::daylight::Daylight,
+    /// True while [`crate::renderer::Renderer`] prepares a pane drawn through the `Rgba16Float`
+    /// HDR route (`TASK-S21-17`), deferring `neutral_tone` from `daylight.wgsl` to the final pass.
+    pub(crate) hdr_linear: bool,
     /// For tests (`AP-3` seam control in `gpu_aerial.rs`): true to bind the off `aerial_dummy`
     /// group on coarse-brick (`level >= 1`) runs while keeping aerial perspective on near `level == 0`
     /// chunk runs, reproducing the join seam of a build that forgot far-level aerial perspective.
@@ -2981,6 +2985,7 @@ impl WorldGpu {
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
             daylight: self.daylight,
+            hdr_linear: self.hdr_linear,
             aerial_near_only: self.aerial_near_only,
             ..Self::default()
         };
@@ -4157,7 +4162,7 @@ impl WorldGpu {
                 0.0,
                 0.0,
             ],
-            daylight: self.daylight.uniform(look.daylight),
+            daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
             colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
         };
         self.upload_frame_buffers(
@@ -5664,7 +5669,7 @@ impl WorldGpu {
                 0.0,
                 0.0,
             ],
-            daylight: self.daylight.uniform(look.daylight),
+            daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
             colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
         };
         self.upload_frame_buffers(
@@ -7821,6 +7826,7 @@ mod tests {
             ("world_common.wgsl", include_str!("world_common.wgsl")),
             ("world_cull.wgsl", include_str!("world_cull.wgsl")),
             ("ao.wgsl", include_str!("ao.wgsl")),
+            ("tone.wgsl", include_str!("tone.wgsl")),
             ("daylight.wgsl", include_str!("daylight.wgsl")),
             ("voxel_colour.wgsl", include_str!("voxel_colour.wgsl")),
             ("light_fetch.wgsl", crate::light_volume::fetch_source()),

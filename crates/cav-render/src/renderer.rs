@@ -63,6 +63,17 @@ struct Globals {
     background: [f32; 4],
 }
 
+#[derive(Debug)]
+enum PaneRouteTargets {
+    /// Display route: `samples`× `Rgba8UnormSrgb` resolved in hardware into `colour` (`None` at 1x).
+    Display {
+        multisampled: Option<wgpu::TextureView>,
+        _multisampled_tex: Option<crate::tracked::TrackedTexture>,
+    },
+    /// HDR route (`TASK-S21-17`): `samples`× `Rgba16Float` + `1x Rgba16Float` bloom resolve.
+    Hdr(crate::hdr::HdrPaneTargets),
+}
+
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
 /// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth. Make
 /// one per pane and remake it when the pane's size changes.
@@ -73,10 +84,10 @@ pub struct PaneTarget {
     colour: crate::tracked::TrackedTexture,
     colour_view: wgpu::TextureView,
     encoded_view: wgpu::TextureView,
-    /// The multisampled colour, resolved into `colour`; `None` at one sample a pixel, drawn
-    /// straight into `colour`.
-    multisampled: Option<wgpu::TextureView>,
-    _multisampled_tex: Option<crate::tracked::TrackedTexture>,
+    /// Active colour route targets (`Rgba8UnormSrgb` display MSAA vs `Rgba16Float` HDR targets),
+    /// swapped lazily so display-route panes hold `0` bytes of `Rgba16Float` targets and HDR panes
+    /// drop the unused `4x Rgba8UnormSrgb` target (`docs/research/bloom-and-post.md` §§1.3, 4.2).
+    route_targets: std::sync::Mutex<PaneRouteTargets>,
     depth: wgpu::TextureView,
     depth_only_view: wgpu::TextureView,
     _depth_tex: crate::tracked::TrackedTexture,
@@ -149,8 +160,10 @@ impl PaneTarget {
             samples,
             colour_view: colour.create_view(&view),
             encoded_view: colour.create_view(&encoded),
-            multisampled,
-            _multisampled_tex: msaa_tex,
+            route_targets: std::sync::Mutex::new(PaneRouteTargets::Display {
+                multisampled,
+                _multisampled_tex: msaa_tex,
+            }),
             depth: depth_tex.create_view(&view),
             depth_only_view: depth_tex.create_view(&depth_only),
             _depth_tex: depth_tex,
@@ -159,6 +172,79 @@ impl PaneTarget {
             depth_resolve_bind_group: std::sync::Mutex::new(None),
             colour,
         }
+    }
+
+    fn ensure_display_route(&self, gpu: &Gpu) {
+        let mut guard = self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, PaneRouteTargets::Display { .. }) {
+            return;
+        }
+        // Release `Rgba16Float` targets before allocating the `Rgba8UnormSrgb` MSAA target so peak
+        // VRAM never holds both multisampled colour attachments at once.
+        *guard = PaneRouteTargets::Display { multisampled: None, _multisampled_tex: None };
+        let msaa_tex = (self.samples > 1).then(|| {
+            crate::tracked::texture(
+                gpu,
+                crate::tracked::GpuMemoryKind::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some("pane, multisampled"),
+                    size: wgpu::Extent3d {
+                        width: self.size[0],
+                        height: self.size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: self.samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: COLOUR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                },
+            )
+        });
+        let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        *guard = PaneRouteTargets::Display { multisampled, _multisampled_tex: msaa_tex };
+    }
+
+    fn ensure_hdr_route(&self, gpu: &Gpu, pipelines: &crate::hdr::HdrPipelines) {
+        let mut guard = self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pipe_id = std::ptr::from_ref(pipelines).addr();
+        if let PaneRouteTargets::Hdr(existing) = &*guard
+            && existing.pipelines_id == pipe_id
+        {
+            return;
+        }
+        // Release the `4x Rgba8UnormSrgb` target first so peak VRAM never holds both `4x` targets.
+        *guard = PaneRouteTargets::Display { multisampled: None, _multisampled_tex: None };
+        *guard =
+            PaneRouteTargets::Hdr(crate::hdr::HdrPaneTargets::new(gpu, self.size, self.samples, pipelines));
+    }
+
+    /// Returns `true` when this pane currently holds `Rgba16Float` HDR targets (`false` for data
+    /// panes and beauty panes in the display route).
+    #[must_use]
+    pub fn has_hdr_targets(&self) -> bool {
+        matches!(
+            *self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            PaneRouteTargets::Hdr(_)
+        )
+    }
+
+    /// Reads back the `1x Rgba16Float` plain-average bloom-resolve texture (`width × height` linear
+    /// RGB triples, rows top to bottom) when the last draw on this target used the HDR route, or
+    /// `Ok(None)` when it used the display route.
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    pub fn read_hdr_resolved_rgb(&self, gpu: &Gpu) -> Result<Option<Vec<[f32; 3]>>, String> {
+        let resolved_tex = {
+            let guard = self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*guard {
+                PaneRouteTargets::Hdr(h) => Some(h.resolved_tex.clone()),
+                PaneRouteTargets::Display { .. } => None,
+            }
+        };
+        resolved_tex.map(|tex| crate::hdr::read_rgba16float_rgb(gpu, tex.raw())).transpose()
     }
 
     /// The pane's size in pixels, `[width, height]`.
@@ -328,9 +414,84 @@ impl SceneBuffers {
     }
 }
 
+/// Lazily compiled `Rgba16Float` scene, world, sky, resolve, and per-sample final-pass pipelines
+/// (`TASK-S21-17`), built only on the first draw that enters the HDR route so display-only
+/// renderers pay zero extra pipelines or dummy buffers.
+#[derive(Debug)]
+struct HdrGpuState {
+    mesh: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    ground: wgpu::RenderPipeline,
+    world: crate::world::WorldPipelines,
+    sky: crate::sky::SkyPipelines,
+    hdr: crate::hdr::HdrPipelines,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_scene_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    depth: wgpu::TextureFormat,
+    samples: u32,
+    target_format: wgpu::TextureFormat,
+    label: &str,
+    vertex: &str,
+    fragment: &str,
+    buffer: Option<&wgpu::VertexBufferLayout<'_>>,
+    xray: bool,
+) -> wgpu::RenderPipeline {
+    // X-ray: additive and see-through, with no depth test. Everything else: opaque with depth.
+    let additive = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent::OVER,
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vertex),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[buffer.cloned()],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(!xray),
+            depth_compare: Some(if xray {
+                wgpu::CompareFunction::Always
+            } else {
+                wgpu::CompareFunction::GreaterEqual
+            }),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(if xray { additive } else { wgpu::BlendState::REPLACE }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// The pipelines. Make one per device and keep it.
 #[derive(Debug)]
 pub struct Renderer {
+    scene_shader: wgpu::ShaderModule,
+    scene_layout: wgpu::PipelineLayout,
     mesh: wgpu::RenderPipeline,
     mesh_xray: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
@@ -347,6 +508,12 @@ pub struct Renderer {
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
+    /// Post-effect configuration for the beauty look's `Rgba16Float` HDR route (`TASK-S21-17`).
+    hdr_post: std::sync::Mutex<crate::hdr::HdrPost>,
+    /// Lazily compiled `Rgba16Float` pipelines (`None` until a pane enters the HDR route).
+    hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
+    /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
+    post_note: std::sync::Mutex<Option<String>>,
     /// Optional explicit linear-RGB background clear override for invariance tests (`TASK-S21-04`).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
@@ -405,55 +572,24 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
         };
-        // X-ray: additive and see-through, with no depth test. Everything else: opaque with depth.
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        };
         let pipeline = |label: &str,
                         vertex: &str,
                         fragment: &str,
                         buffer: Option<&wgpu::VertexBufferLayout>,
                         xray: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vertex),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[buffer.cloned()],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth,
-                    depth_write_enabled: Some(!xray),
-                    depth_compare: Some(if xray {
-                        wgpu::CompareFunction::Always
-                    } else {
-                        wgpu::CompareFunction::GreaterEqual
-                    }),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fragment),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOUR_FORMAT,
-                        blend: Some(if xray { additive } else { wgpu::BlendState::REPLACE }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            make_scene_pipeline(
+                device,
+                &layout,
+                &shader,
+                depth,
+                samples,
+                COLOUR_FORMAT,
+                label,
+                vertex,
+                fragment,
+                buffer,
+                xray,
+            )
         };
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("depth resolve"),
@@ -509,12 +645,19 @@ impl Renderer {
             cache: None,
         });
         let scene_buffers = std::sync::Mutex::new(SceneBuffers::new(gpu, &globals_layout));
+        let mesh = pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false);
+        let mesh_xray = pipeline("mesh, x-ray", "vs_mesh", "fs_mesh", Some(&mesh_buffer), true);
+        let line = pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false);
+        let line_xray = pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true);
+        let ground = pipeline("ground", "vs_ground", "fs_ground", None, false);
         Self {
-            mesh: pipeline("mesh", "vs_mesh", "fs_mesh", Some(&mesh_buffer), false),
-            mesh_xray: pipeline("mesh, x-ray", "vs_mesh", "fs_mesh", Some(&mesh_buffer), true),
-            line: pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false),
-            line_xray: pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true),
-            ground: pipeline("ground", "vs_ground", "fs_ground", None, false),
+            scene_shader: shader,
+            scene_layout: layout,
+            mesh,
+            mesh_xray,
+            line,
+            line_xray,
+            ground,
             depth_resolve_layout,
             depth_resolve,
             depth_format: depth,
@@ -523,10 +666,55 @@ impl Renderer {
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
+            hdr_post: std::sync::Mutex::new(crate::hdr::HdrPost::OFF),
+            hdr_gpu: std::sync::Mutex::new(None),
+            post_note: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
             samples,
+        }
+    }
+
+    fn build_hdr_gpu_state(&self, gpu: &Gpu) -> HdrGpuState {
+        let device = &gpu.device;
+        let mesh_buffer = wgpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4],
+        };
+        let line_buffer = wgpu::VertexBufferLayout {
+            array_stride: size_of::<Line>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+        };
+        let make = |label: &str, vertex: &str, fragment: &str, buffer: Option<&wgpu::VertexBufferLayout>| {
+            make_scene_pipeline(
+                device,
+                &self.scene_layout,
+                &self.scene_shader,
+                self.depth_format,
+                self.samples,
+                crate::hdr::HDR_FORMAT,
+                label,
+                vertex,
+                fragment,
+                buffer,
+                false,
+            )
+        };
+        HdrGpuState {
+            mesh: make("mesh, hdr", "vs_mesh", "fs_mesh", Some(&mesh_buffer)),
+            line: make("line, hdr", "vs_line", "fs_line", Some(&line_buffer)),
+            ground: make("ground, hdr", "vs_ground", "fs_ground", None),
+            world: crate::world::WorldPipelines::new(
+                gpu,
+                crate::hdr::HDR_FORMAT,
+                self.samples,
+                self.depth_format,
+            ),
+            sky: crate::sky::SkyPipelines::new(gpu, crate::hdr::HDR_FORMAT, self.samples, self.depth_format),
+            hdr: crate::hdr::HdrPipelines::new(gpu, self.samples),
         }
     }
 
@@ -549,6 +737,60 @@ impl Renderer {
         self.draw_with_world(gpu, target, &frame, true)
     }
 
+    /// Sets the beauty look's post-effect configuration (`TASK-S21-17`, [`crate::hdr::HdrPost`]).
+    /// Defaults to [`crate::hdr::HdrPost::OFF`], where every pane skips the HDR route.
+    pub fn set_hdr_post(&self, post: crate::hdr::HdrPost) {
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = post;
+    }
+
+    /// Current post-effect configuration ([`crate::hdr::HdrPost`]).
+    #[must_use]
+    pub fn hdr_post(&self) -> crate::hdr::HdrPost {
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Draws `frame` into `target` explicitly demanding the `Rgba16Float` HDR route and per-sample
+    /// final pass (refusing data-look panes and non-`Shaded` draw styles with a named
+    /// [`crate::hdr::HdrRouteError`], rather than silently skipping to the display route).
+    ///
+    /// # Errors
+    /// - [`crate::hdr::HdrRouteError::DataLookRefused`] when `frame` resolves to the data look.
+    /// - [`crate::hdr::HdrRouteError::UnshadedStyleRefused`] when `frame.view.style` is not
+    ///   `DrawStyle::Shaded`.
+    /// - [`crate::hdr::HdrRouteError::AdapterUnsupported`] when the adapter lacks `Rgba16Float`
+    ///   support at this renderer's sample count.
+    /// - [`crate::hdr::HdrRouteError::SampleCountMismatch`] or [`crate::hdr::HdrRouteError::Gpu`]
+    ///   when target validation or GPU execution fails.
+    pub fn draw_hdr_only(
+        &self,
+        gpu: &Gpu,
+        target: &PaneTarget,
+        frame: Frame<'_>,
+    ) -> Result<(), crate::hdr::HdrRouteError> {
+        let mut post = self.hdr_post();
+        if !post.is_active() {
+            post.forced = true;
+        }
+        self.draw_with_world_route(gpu, target, &frame, true, Some(post))
+    }
+
+    /// [`Self::draw_hdr_only`] into an offscreen target of `size` pixels (`[width, height]`),
+    /// returning sRGB-encoded RGBA8 bytes (`width × height × 4`).
+    ///
+    /// # Errors
+    /// As [`Self::draw_hdr_only`].
+    pub fn render_rgba_hdr_only(
+        &self,
+        gpu: &Gpu,
+        frame: Frame<'_>,
+        size: [u32; 2],
+    ) -> Result<Vec<u8>, crate::hdr::HdrRouteError> {
+        let target = PaneTarget::with_samples(gpu, size, self.samples);
+        self.draw_hdr_only(gpu, &target, frame)?;
+        cav_prof::span!(L1, "render.readback");
+        gpu.read_rgba8(target.texture()).map_err(crate::hdr::HdrRouteError::Gpu)
+    }
+
     fn draw_with_world(
         &self,
         gpu: &Gpu,
@@ -556,16 +798,63 @@ impl Renderer {
         frame: &Frame<'_>,
         complete: bool,
     ) -> Result<(), String> {
+        self.draw_with_world_route(gpu, target, frame, complete, None).map_err(|e| e.to_string())
+    }
+
+    fn draw_with_world_route(
+        &self,
+        gpu: &Gpu,
+        target: &PaneTarget,
+        frame: &Frame<'_>,
+        complete: bool,
+        explicit_hdr: Option<crate::hdr::HdrPost>,
+    ) -> Result<(), crate::hdr::HdrRouteError> {
+        use crate::hdr::{HdrControl, HdrRouteError};
         if target.samples != self.samples {
-            return Err(format!(
-                "a target of {} samples a pixel given to a renderer of {}",
-                target.samples, self.samples
-            ));
+            return Err(HdrRouteError::SampleCountMismatch {
+                target: target.samples,
+                renderer: self.samples,
+            });
         }
-        let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The pane's look: its own, else the scene's (written into the view the world prepares by).
         let world_view = crate::look::with_scene_look(frame.view, frame.scene);
+        let effective_look = world_view.look.unwrap_or_default();
         let resolved_look = crate::look::ResolvedLook::of(&world_view);
+
+        let post = explicit_hdr.unwrap_or_else(|| self.hdr_post());
+        let use_hdr_route = if let Some(demanded) = explicit_hdr {
+            crate::hdr::validate_hdr_pane(frame.view.style, effective_look, &demanded)?;
+            let supported = demanded.control != HdrControl::ForceUnavailable
+                && crate::hdr::adapter_supports_hdr(&gpu.adapter, self.samples);
+            if !supported {
+                *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(crate::hdr::unavailable_badge(self.samples));
+                return Err(HdrRouteError::AdapterUnsupported { samples: self.samples });
+            }
+            true
+        } else if !post.is_active() {
+            false
+        } else if (effective_look.is_data() || frame.view.style != DrawStyle::Shaded)
+            && post.control != HdrControl::BypassDataRefusal
+        {
+            // Every data pane and non-`Shaded` draw style skips the HDR route (`TASK-S21-17`).
+            false
+        } else {
+            crate::hdr::validate_hdr_pane(frame.view.style, effective_look, &post)?;
+            let supported = post.control != HdrControl::ForceUnavailable
+                && crate::hdr::adapter_supports_hdr(&gpu.adapter, self.samples);
+            if !supported {
+                *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(crate::hdr::unavailable_badge(self.samples));
+                false
+            } else {
+                true
+            }
+        };
+
+        let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        world.hdr_linear = use_hdr_route;
         let (camera, things, draw) = {
             cav_prof::span!(L1, "render.prepare");
             let [width, height] = target.size;
@@ -601,48 +890,50 @@ impl Renderer {
                 );
                 crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
             };
-            check_sizes(&things, gpu.device.limits().max_buffer_size)?;
+            check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
             let draw = match frame.world {
-                Some(w) => gpu.checked(|| {
-                    // A tower's LOD view names an explicit list; a camera pane on the cut steps the
-                    // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
-                    // the camera's clipmap (the control).
-                    if let Some(list) = frame.lod.and_then(|l| l.list.as_deref()) {
-                        world.prepare_list(
-                            gpu,
-                            &self.world,
-                            w,
-                            &world_view,
-                            &camera,
-                            target.size,
-                            complete,
-                            Some(list),
-                        )
-                    } else if let Some(handover) = frame.lod.and_then(|l| l.handover.as_ref()) {
-                        world.prepare_handover(
-                            gpu,
-                            &self.world,
-                            w,
-                            &world_view,
-                            &camera,
-                            target.size,
-                            complete,
-                            handover,
-                        )
-                    } else {
-                        let cut = frame.lod.and_then(|l| l.cut.as_deref());
-                        world.prepare_list(
-                            gpu,
-                            &self.world,
-                            w,
-                            &world_view,
-                            &camera,
-                            target.size,
-                            complete,
-                            cut,
-                        )
-                    }
-                })?,
+                Some(w) => gpu
+                    .checked(|| {
+                        // A tower's LOD view names an explicit list; a camera pane on the cut steps the
+                        // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
+                        // the camera's clipmap (the control).
+                        if let Some(list) = frame.lod.and_then(|l| l.list.as_deref()) {
+                            world.prepare_list(
+                                gpu,
+                                &self.world,
+                                w,
+                                &world_view,
+                                &camera,
+                                target.size,
+                                complete,
+                                Some(list),
+                            )
+                        } else if let Some(handover) = frame.lod.and_then(|l| l.handover.as_ref()) {
+                            world.prepare_handover(
+                                gpu,
+                                &self.world,
+                                w,
+                                &world_view,
+                                &camera,
+                                target.size,
+                                complete,
+                                handover,
+                            )
+                        } else {
+                            let cut = frame.lod.and_then(|l| l.cut.as_deref());
+                            world.prepare_list(
+                                gpu,
+                                &self.world,
+                                w,
+                                &world_view,
+                                &camera,
+                                target.size,
+                                complete,
+                                cut,
+                            )
+                        }
+                    })
+                    .map_err(HdrRouteError::Gpu)?,
                 None => None,
             };
             (camera, things, draw)
@@ -662,8 +953,10 @@ impl Renderer {
                     resolved_look,
                     sun_direction,
                     draw.as_ref().map(|d| (&*world, d)),
+                    use_hdr_route.then_some(post),
                 );
             })
+            .map_err(HdrRouteError::Gpu)
         }
     }
 
@@ -680,7 +973,11 @@ impl Renderer {
     #[must_use]
     pub fn world_counts(&self) -> ([usize; 3], Vec<String>) {
         let world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (world.counts(), world.notes.clone())
+        let mut notes = world.notes.clone();
+        if let Some(note) = self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            notes.push(note);
+        }
+        (world.counts(), notes)
     }
 
     /// The last frame's meshing: how many chunk meshes have been made in all, and the milliseconds
@@ -750,7 +1047,7 @@ impl Renderer {
         gpu.memory(ledger);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn draw_things(
         &self,
         gpu: &Gpu,
@@ -762,6 +1059,7 @@ impl Renderer {
         look: crate::look::ResolvedLook,
         sun_direction: [f32; 3],
         world: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw)>,
+        active_hdr: Option<crate::hdr::HdrPost>,
     ) {
         let [width, height] = target.size;
         let xray = style == DrawStyle::XRay;
@@ -828,6 +1126,22 @@ impl Renderer {
             None
         };
 
+        let mut hdr_lock = if active_hdr.is_some() {
+            let mut guard = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(self.build_hdr_gpu_state(gpu));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        if let Some(hg) = hdr_lock.as_ref() {
+            target.ensure_hdr_route(gpu, &hg.as_ref().expect("built above").hdr);
+        } else {
+            target.ensure_display_route(gpu);
+        }
+        let route_guard = target.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pane") });
         // The timing ring's slot for this frame (inert without timestamp queries). Reads what
@@ -845,6 +1159,7 @@ impl Renderer {
                 camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
                 sun_direction,
                 tone_map: look.daylight,
+                hdr_linear: active_hdr.is_some(),
                 extra_fog_density,
                 draw_sky,
                 want_aerial,
@@ -863,13 +1178,22 @@ impl Renderer {
             gpu_world.cull(&self.world, &mut encoder, draw, writes);
         }
         {
+            let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
+            let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
+                PaneRouteTargets::Display { multisampled, .. } => (
+                    multisampled.as_ref().unwrap_or(&target.colour_view),
+                    multisampled.as_ref().map(|_| &target.colour_view),
+                    if multisampled.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                ),
+                PaneRouteTargets::Hdr(h) => (&h.scene_view, None, wgpu::StoreOp::Store),
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 timestamp_writes: timing.render_writes("gpu.scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target.multisampled.as_ref().unwrap_or(&target.colour_view),
+                    view: scene_view,
                     depth_slice: None,
-                    resolve_target: target.multisampled.as_ref().map(|_| &target.colour_view),
+                    resolve_target: scene_resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: r.into(),
@@ -877,11 +1201,7 @@ impl Renderer {
                             b: b.into(),
                             a: 1.0,
                         }),
-                        store: if target.multisampled.is_some() {
-                            wgpu::StoreOp::Discard
-                        } else {
-                            wgpu::StoreOp::Store
-                        },
+                        store: scene_store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -900,13 +1220,18 @@ impl Renderer {
             pass.set_bind_group(0, &sb.bind_group, &[]);
             timing.statistics_begin(&mut pass);
             if ground.is_some() {
-                pass.set_pipeline(&self.ground);
+                pass.set_pipeline(hdr_state.map_or(&self.ground, |h| &h.ground));
                 pass.draw(0..6, 0..1);
             }
             if let Some(bytes) = triangle_bytes
                 && let Some(triangles) = &sb.triangles.buffer
             {
-                pass.set_pipeline(if xray { &self.mesh_xray } else { &self.mesh });
+                let mesh_pipe = match (hdr_state, xray) {
+                    (Some(h), _) => &h.mesh,
+                    (None, true) => &self.mesh_xray,
+                    (None, false) => &self.mesh,
+                };
+                pass.set_pipeline(mesh_pipe);
                 pass.set_vertex_buffer(0, triangles.slice(..bytes));
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
@@ -916,21 +1241,28 @@ impl Renderer {
             let chunks_start = timing.mark(&mut pass);
             let mut chunks_end = None;
             if let Some((gpu_world, draw)) = world {
+                let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 chunks_end =
-                    gpu_world.draw_with_aerial(&self.world, &mut pass, draw, aerial_group, &mut timing);
+                    gpu_world.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             let lines_start = timing.mark(&mut pass);
             if let Some(bytes) = line_bytes
                 && let Some(lines) = &sb.lines.buffer
             {
-                pass.set_pipeline(if xray { &self.line_xray } else { &self.line });
+                let line_pipe = match (hdr_state, xray) {
+                    (Some(h), _) => &h.line,
+                    (None, true) => &self.line_xray,
+                    (None, false) => &self.line,
+                };
+                pass.set_pipeline(line_pipe);
                 pass.set_vertex_buffer(0, lines.slice(..bytes));
                 pass.draw(0..6, 0..things.lines.len() as u32);
             }
             let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
             if draw_sky && let Some(sg) = sky_lock.as_ref() {
-                sg.draw(&self.sky, &mut pass);
+                let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
+                sg.draw(sky_pipes, &mut pass);
             }
             timing.statistics_end(&mut pass);
             let edges = timing.pass_edges("gpu.scene");
@@ -983,11 +1315,22 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
+        let (hdr_passes, hdr_draws, hdr_bytes_uploaded) = match (active_hdr, &*route_guard, hdr_lock.as_ref())
+        {
+            (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => hg
+                .as_ref()
+                .expect("built above")
+                .hdr
+                .encode(gpu, &mut encoder, hdr_targets, &target.colour_view, &post, &mut timing),
+            _ => (0, 0, 0),
+        };
         timing.frame_end(&mut encoder);
         timing.resolve(&mut encoder);
         gpu.queue.submit([encoder.finish()]);
         // Asks for the slot's numbers and returns: they are read two or three frames on.
         timing.submitted(gpu);
+        drop(route_guard);
+        drop(hdr_lock);
         drop(sky_lock);
         drop(scene_buffers);
         // Blocking waits made since the last frame (the picture-taking read-backs make them; a
@@ -1000,11 +1343,12 @@ impl Renderer {
         let scene_bytes = (size_of::<Globals>() as u64)
             + triangle_bytes.unwrap_or(0)
             + line_bytes.unwrap_or(0)
-            + sky_bytes_uploaded;
+            + sky_bytes_uploaded
+            + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world.is_some_and(|(_, d)| d.has_items());
-        // optional atmosphere LUT compute + optional cull compute + scene render + depth_resolve render
-        let passes = sky_compute_passes + u64::from(has_cull) + 2;
+        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional hdr (resolve + final)
+        let passes = sky_compute_passes + u64::from(has_cull) + 2 + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
         if has_cull {
             cav_prof::count!(work, "gpu.dispatches", 1);
@@ -1014,7 +1358,8 @@ impl Renderer {
             + u64::from(triangle_bytes.is_some())
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
-            + 1; // +1 for depth_resolve fullscreen triangle
+            + 1 // +1 for depth_resolve fullscreen triangle
+            + hdr_draws;
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
         if indirect_draws > 0 {
             cav_prof::count!(work, "gpu.indirect_draws", indirect_draws);

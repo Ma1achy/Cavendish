@@ -1135,3 +1135,139 @@ fn cli_debug_dumps_counters_and_profiles_in_one_shot() {
     let out = cav(&["debug", "profile", "--exec", "select tower 9"]);
     assert!(!out.status.success() && stderr(&out).contains("there is no tower 9"), "{}", stderr(&out));
 }
+
+#[test]
+fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad_inputs() {
+    assert!(stdout(&cav(&["help"])).contains("audio render <scene> --out <file.wav>"));
+    assert!(stdout(&cav(&["audio", "--help"])).contains("render <scene> --out <file.wav>"));
+
+    let wav_a = scratch("audio-pass-a.wav");
+    let wav_b = scratch("audio-pass-b.wav");
+    let wav_mt = scratch("audio-pass-mt.wav");
+
+    let run_a = cav(&["audio", "render", "pass", "--out", wav_a.to_str().unwrap(), "--duration", "0.25"]);
+    assert!(run_a.status.success(), "{}", stderr(&run_a));
+    assert!(
+        stdout(&run_a).contains("12000 frames") && stdout(&run_a).contains("20.0 C / 70 % RH"),
+        "{}",
+        stdout(&run_a)
+    );
+
+    let run_b = cav(&["audio", "render", "pass", "--out", wav_b.to_str().unwrap(), "--duration", "0.25"]);
+    assert!(run_b.status.success(), "{}", stderr(&run_b));
+
+    let run_mt = cav(&[
+        "audio",
+        "render",
+        "pass",
+        "--out",
+        wav_mt.to_str().unwrap(),
+        "--duration",
+        "0.25",
+        "--threads",
+        "4",
+    ]);
+    assert!(run_mt.status.success(), "{}", stderr(&run_mt));
+
+    let bytes_a = std::fs::read(&wav_a).unwrap();
+    let bytes_b = std::fs::read(&wav_b).unwrap();
+    let bytes_mt = std::fs::read(&wav_mt).unwrap();
+
+    // 44-byte RIFF/WAVE PCM-24 header + 12 000 stereo frames * 6 bytes/frame = 72 044 bytes.
+    assert_eq!(bytes_a.len(), 44 + 12_000 * 6);
+    assert_eq!(&bytes_a[0..4], b"RIFF");
+    assert_eq!(&bytes_a[8..12], b"WAVE");
+    assert_eq!(u16::from_le_bytes([bytes_a[20], bytes_a[21]]), 1, "PCM format tag");
+    assert_eq!(u16::from_le_bytes([bytes_a[22], bytes_a[23]]), 2, "stereo channels");
+    assert_eq!(
+        u32::from_le_bytes([bytes_a[24], bytes_a[25], bytes_a[26], bytes_a[27]]),
+        48_000,
+        "48 kHz sample rate"
+    );
+    assert_eq!(u16::from_le_bytes([bytes_a[34], bytes_a[35]]), 24, "24-bit PCM");
+    assert!(bytes_a[44..].iter().any(|&b| b != 0), "moving pass scene must render non-zero audio");
+
+    // SA-7 CLI gate: byte-for-byte identical across separate process runs and 1 vs 4 worker threads.
+    assert_eq!(bytes_a, bytes_b, "two CLI runs must produce bit-identical WAV bytes");
+    assert_eq!(bytes_a, bytes_mt, "1-thread vs 4-thread CLI render must be bit-identical");
+
+    // Physics sensitivity controls: changing ISO 9613-1 relative humidity or camera listener yaw
+    // must change the rendered binaural WAV bytes.
+    let wav_dry = scratch("audio-pass-dry.wav");
+    let run_dry = cav(&[
+        "audio",
+        "render",
+        "pass",
+        "--out",
+        wav_dry.to_str().unwrap(),
+        "--duration",
+        "0.25",
+        "--humidity",
+        "15",
+    ]);
+    assert!(run_dry.status.success(), "{}", stderr(&run_dry));
+    assert_ne!(bytes_a, std::fs::read(&wav_dry).unwrap(), "ISO 9613-1 RH must alter waveform");
+
+    let wav_north = scratch("audio-pass-north.wav");
+    let run_north = cav(&[
+        "audio",
+        "render",
+        "pass",
+        "--out",
+        wav_north.to_str().unwrap(),
+        "--duration",
+        "0.25",
+        "--exec",
+        "view north",
+    ]);
+    assert!(run_north.status.success(), "{}", stderr(&run_north));
+    assert_ne!(
+        bytes_a,
+        std::fs::read(&wav_north).unwrap(),
+        "rotating listener camera must alter binaural ITD/ILD"
+    );
+
+    // Empty scene (`void`, 0 bodies) renders a valid silent WAV without error.
+    let wav_void = scratch("audio-void.wav");
+    let run_void =
+        cav(&["audio", "render", "void", "--out", wav_void.to_str().unwrap(), "--duration", "0.1"]);
+    assert!(run_void.status.success(), "{}", stderr(&run_void));
+    let void_bytes = std::fs::read(&wav_void).unwrap();
+    assert_eq!(void_bytes.len(), 44 + 4_800 * 6);
+    assert!(void_bytes[44..].iter().all(|&b| b == 0));
+
+    // Refusal controls: malformed arguments fail non-zero and leave no output file behind.
+    let never = scratch("audio-never.wav");
+    let bad_ext = scratch("audio-never.png");
+    for (args, expected) in [
+        (vec!["audio", "bogus"], "is not an audio command"),
+        (vec!["audio", "render", "pass"], "needs --out"),
+        (vec!["audio", "render", "pass", "--out", bad_ext.to_str().unwrap()], "must be a `.wav` file"),
+        (vec!["audio", "render", "no_such_scene", "--out", never.to_str().unwrap()], "no_such_scene"),
+        (
+            vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--duration", "0"],
+            "--duration 0",
+        ),
+        (
+            vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--duration", "500"],
+            "--duration 500",
+        ),
+        (
+            vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--humidity", "150"],
+            "invalid air medium",
+        ),
+        (
+            vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--temperature", "-200"],
+            "invalid air medium",
+        ),
+        (
+            vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--panning", "hrtf-sofa"],
+            "--panning hrtf-sofa",
+        ),
+        (vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--threads", "0"], "--threads 0"),
+    ] {
+        let bad = cav(&args);
+        assert!(!bad.status.success() && stderr(&bad).contains(expected), "{args:?}: {}", stderr(&bad));
+    }
+    assert!(!never.exists() && !bad_ext.exists());
+}
