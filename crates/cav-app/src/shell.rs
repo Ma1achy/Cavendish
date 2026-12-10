@@ -111,6 +111,10 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
         "camera-set",
         "the first-person camera's settings, for this session: `camera-set` lists them; `camera-set <sensitivity|fly-speed|sprint|easing|double-tap|speed-shown> <value>` sets one (defaults in `ui/camera.ron`)",
     ),
+    (
+        "audio",
+        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio off` (or `audio r0`) stops it",
+    ),
     ("tab", "the right-hand panel's tab: `tab inspector`, `tab readings` or `tab probe`"),
     (
         "probe-at",
@@ -596,6 +600,8 @@ pub struct Shell {
     /// A `focus` asked for before the first frame, applied once a frame has drawn its element.
     pending_focus: Option<String>,
     title_said: String,
+    /// The live audio output host (`R0` off at first; `audio on` opens `R1` direct sound).
+    pub audio: crate::audio::AudioHost,
 }
 
 /// A drag of the gizmo: the pane, the body, the handle, the gizmo as it was when the drag began
@@ -753,6 +759,7 @@ impl Shell {
             history_said: None,
             pending_focus: None,
             title_said: String::new(),
+            audio: crate::audio::AudioHost::new(),
         }
     }
 
@@ -1618,6 +1625,31 @@ impl Shell {
             };
             self.window_opened("palette", "palette/query", true);
             return Ok(line.to_owned());
+        }
+        // `audio [on|r1|off|r0|status]`: the window's live audio host (`TASK-S31-03`).
+        if name == "audio" {
+            let rest: Vec<&str> = words.collect();
+            let outcome = match rest.as_slice() {
+                [] | ["status"] => Ok(self.audio.state().summary()),
+                ["on" | "r1"] => {
+                    self.audio.start();
+                    self.sync_audio();
+                    Ok(self.audio.state().summary())
+                }
+                ["off" | "r0"] => {
+                    self.audio.stop();
+                    Ok(self.audio.state().summary())
+                }
+                _ => Err(format!("`{line}`: audio <on|r1|off|r0|status>")),
+            };
+            match &outcome {
+                Ok(said) => self.engine.note(Level::Info, Subsystem::App, said.clone()),
+                Err(why) => {
+                    self.engine.note(Level::Error, Subsystem::App, why.clone());
+                    self.console_open = true;
+                }
+            }
+            return outcome;
         }
         // These take their words below; every other takes none.
         let takes_words = matches!(name, "pointer" | "tab" | "probe-at" | "import-mesh" | "tree-fold");
@@ -2508,6 +2540,10 @@ impl Shell {
         self.orphaned_session();
         self.fly_frame(&ctx);
         self.advance(&ctx);
+        self.sync_audio();
+        if self.audio.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
         // Take whatever the forward worker has finished; while it is still at work, keep drawing so
         // that its result is shown when it comes. Nothing here waits.
         self.engine.poll();
@@ -2579,5 +2615,30 @@ impl Shell {
         let view = self.engine.view(pane).clone();
         let factor = factor.clamp(0.05 / view.distance, 1.0e5 / view.distance);
         self.apply(Command::View(crate::camera::zoom_about(&view, pane, size, pointer, factor)));
+    }
+
+    /// Feeds upcoming `1 024`-sample `R1` direct-sound snapshots from the active scene viewport to
+    /// [`Self::audio`] whenever live audio output is running.
+    pub fn sync_audio(&mut self) {
+        if !self.audio.is_active() {
+            return;
+        }
+        let active = self.engine.active_pane();
+        let pane = if self.engine.content(active) == cav_engine::PaneContent::Scene {
+            active
+        } else {
+            (0..self.engine.panes())
+                .find(|&p| self.engine.content(p) == cav_engine::PaneContent::Scene)
+                .unwrap_or(0)
+        };
+        let view = self.engine.view(pane).clone();
+        self.audio.sync_frame(
+            self.engine.spec(),
+            self.engine.generation(),
+            self.engine.time(),
+            self.playing,
+            self.speed,
+            &view,
+        );
     }
 }

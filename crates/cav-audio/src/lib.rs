@@ -1,6 +1,8 @@
-//! Deterministic spatial-audio core: physical sound sources, control-tick clock, fractional delay
-//! lines, click-free parameter ramps, complementary one-pole bands, the fixed 128-sample callback
-//! ring and the bit-exact offline/live renderer (`docs/research/audio.md` §§4.1, 6.1, 9.1).
+//! Deterministic spatial-audio core: physical sound sources, ISO 9613-1 atmospheric medium, `R1`
+//! direct-sound propagation (retarded-time Doppler, Woodworth-ITD + head-shadow shelf),
+//! control-tick clock, fractional delay lines, click-free parameter ramps, complementary one-pole
+//! and 8th-order Butterworth shelf banks, the fixed 128-sample callback ring and the bit-exact
+//! offline/live renderer (`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1, 9.1).
 //!
 //! Conventions throughout this crate:
 //! - SI units: positions in metres in the world's right-handed frame (`x` east, `y` north, `z` up),
@@ -9,14 +11,23 @@
 //!   at [`SAMPLE_RATE_HZ`] (`48 000 Hz`).
 //! - **Bit-exact arithmetic rule** (`docs/research/audio.md` §6.1 rule 5): every sample-rate and
 //!   control-rate calculation on the audio path uses only `+`, `-`, `*`, `/` and `sqrt` of `f64`,
-//!   integer operations, [`cav_core::trig`] (angles in turns) and [`cav_core::cadence::keyed`].
-//!   Neither `mul_add` nor any platform `libm` transcendental (`sin`, `cos`, `exp`, `ln`, `log10`,
-//!   `powf`) appears in non-test source, so native and WebAssembly builds produce identical bits.
+//!   integer operations, [`cav_core::trig`] (angles in turns), [`cav_core::portable`] and
+//!   [`cav_core::cadence::keyed`]. Neither `mul_add` nor any platform `libm` transcendental (`sin`,
+//!   `cos`, `asin`, `atan2`, `exp`, `ln`, `log10`, `powf`) appears in non-test source, so native
+//!   and WebAssembly builds produce identical bits.
 //!
 //! ## What this crate is for
 //! Turning plain per-tick world snapshots (`TickSnapshot`: listener pose, per-source parameters,
 //! sample-stamped events and interpolated motion poses) and physical [`SoundSource`] definitions
 //! into a deterministic stereo audio stream:
+//! - [`air`]: [`AirMedium`], temperature-dependent sound speed and ISO 9613-1:1993 pure-tone and
+//!   octave-band atmospheric absorption (`SA-1`);
+//! - [`panning`]: portable bit-exact [`portable_asin`], listener camera frame basis, Woodworth
+//!   interaural time difference (`a = 0.1024 m`) and [`HeadShadowShelf`] calibrated against the MIT
+//!   KEMAR compact horizontal ILD dataset;
+//! - [`direct`]: `R1` [`DirectModel`] solving exact retarded emission time
+//!   `t_e + |p_s(t_e) - p_l(t)| / c = t`, `1 / r` distance attenuation, directivity and sub-tick
+//!   Doppler + Woodworth-ITD Hermite knots (`SA-1`, `SA-6`, `SA-8`);
 //! - [`material`]: validated [`AcousticMaterial`] descriptors, single-leaf mass-law and Sharp
 //!   coincidence-damped transmission loss, critical frequency and flanking caps (`SA-3`);
 //! - [`clock`]: the `1 024`-sample [`ControlTick`] (`21.333 ms` at `48 kHz`) on its own sample
@@ -29,8 +40,8 @@
 //!   `SA-6` `<= -60 dB` spectral splatter);
 //! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
 //!   Kaiser-windowed sinc interpolation (`SA-8`);
-//! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters and unity-reconstructing complementary
-//!   [`OnePoleBands`] filter banks;
+//! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters, unity-reconstructing complementary
+//!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
 //! - [`render`]: [`AudioRenderer`], multi-threaded per-voice rendering summed in deterministic
@@ -45,10 +56,13 @@
 
 #![warn(missing_docs)]
 
+pub mod air;
 pub mod bands;
 pub mod clock;
 pub mod delay;
+pub mod direct;
 pub mod material;
+pub mod panning;
 pub mod ramp;
 pub mod render;
 pub mod ring;
@@ -56,18 +70,34 @@ pub mod source;
 
 use std::fmt;
 
-pub use bands::{EarBands, FourBands, OnePole, OnePoleBands};
+pub use air::{
+    AirMedium, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, MAX_AIR_PRESSURE_KPA,
+    MAX_AIR_TEMPERATURE_C, MIN_AIR_PRESSURE_KPA, MIN_AIR_TEMPERATURE_C, REFERENCE_DISTANCE_M,
+    STANDARD_PRESSURE_KPA, sound_speed_from_temperature_c,
+};
+pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};
+pub use direct::{
+    DirectConfig, DirectModel, DistanceGainLaw, RetardedSolution, solve_retarded_time,
+    solve_retarded_time_from_poses,
+};
 pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
     DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING, ElasticSlab, MAX_TL_LIMIT_DB, db_to_amplitude_gain,
     db_to_power_gain, limp_mass_law_tl_db,
 };
+pub use panning::{
+    CENTRE_EAR_GAIN, HEAD_SHADOW_HIGH_CUTOFF_HZ, HEAD_SHADOW_LOW_CUTOFF_HZ, HeadShadowShelf,
+    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
+    SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains, head_shadow_ild_db,
+    head_shadow_itd_bias_seconds, lateral_coordinate, listener_basis, listener_pose_from_camera_basis,
+    portable_asin, woodworth_itd_seconds,
+};
 pub use ramp::Ramp;
 pub use render::{
-    AudioEvent, AudioRenderer, ByteIdentityReport, LateTickEvent, RenderConfig, RenderedAudio, SourceParams,
-    TickSnapshot, verify_byte_identity,
+    AudioEvent, AudioRenderer, BinauralParams, ByteIdentityReport, LateTickEvent, MAX_LATE_TICK_EVENTS,
+    RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{
@@ -183,6 +213,13 @@ pub enum AudioError {
     },
     /// A callback size sequence contained zero or was empty.
     InvalidCallbackSizes,
+    /// An [`AirMedium`] or [`DirectConfig`] physical parameter was non-finite or out of domain.
+    InvalidAirMedium {
+        /// Parameter name (`"temperature_c"`, `"relative_humidity_pct"`, `"pressure_kpa"`, etc.).
+        field: &'static str,
+        /// Rejected value.
+        value: f64,
+    },
 }
 
 impl fmt::Display for AudioError {
@@ -215,6 +252,9 @@ impl fmt::Display for AudioError {
             }
             Self::InvalidCallbackSizes => {
                 write!(f, "callback size list must be non-empty and every size at least 1 frame")
+            }
+            Self::InvalidAirMedium { field, value } => {
+                write!(f, "air/direct parameter `{field}` is out of physical domain: {value}")
             }
         }
     }

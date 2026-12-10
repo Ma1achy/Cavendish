@@ -347,7 +347,12 @@ fn slow_a_long_message_does_not_grow_the_log() {
     assert!(last.ends_with("of 50000000 bytes kept"), "{}", &last[last.len() - 80..]);
     assert!(last.starts_with("a line of an answer\n"));
     // A cut never splits a character.
-    engine.note(Level::Info, cav_engine::Subsystem::App, "δφ₁ ".repeat(40_000));
+    let utf8_sample = "δφ₁ ";
+    engine.note(
+        Level::Info,
+        cav_engine::Subsystem::App,
+        utf8_sample.repeat((cav_engine::log::MAX_MESSAGE_BYTES / utf8_sample.len()) + 4_000),
+    );
     let cut = engine.log().iter().next_back().unwrap().message.clone();
     assert!(cut.contains("cut here") && cut.starts_with("δφ₁ δφ₁"));
     // Control: a message of ordinary length is kept whole, to the byte.

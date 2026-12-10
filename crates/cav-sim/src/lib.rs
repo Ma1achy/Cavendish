@@ -91,7 +91,10 @@ pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
-pub use rig::{BoneSpec, Gait, RigSpec, Rigged, Skin, Swing};
+pub use rig::{
+    BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, Gait, RigSpec, Rigged, Skin, SwayJointSpec, SwaySpec,
+    SwayWindProfile, SwayWindSpec, Swing, chain_modes, chain_modes_with,
+};
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,

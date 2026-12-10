@@ -270,13 +270,22 @@ starter in `scenes/starters.ron`.
 
 1. **A new swing or a new gait.** `Gait::Walk` is closed-form sinusoids; a swing is
    `amplitude · sin(2π · harmonic · step_frequency/2 · t + phase)` about an axis through the bone's
-   head, in `RigSpec::local_turns`. The cycle is `turns(f, t)` and the portable trig, as every periodic
-   law is. A bone with no swing is exactly `Quat::IDENTITY`, so a figure at rest does no arithmetic: a
-   `Still` walker is its parts as separate bodies, bit for bit. A new kind of gait is a variant of `Gait`
-   with a branch in `local_turns`, its refusals in `RigSpec::validate`, and its highest frequency in
-   `RigSpec::frequency`.
-2. **Forward kinematics** is `RigSpec::transforms(t)` (every bone) and `bone_pose(i, t)` (one bone from its
-   ancestors, the same bits): a bone's pose maps a rest-frame point `x` to `c + R x` in the body's frame,
+   head, in `RigSpec::local_turns`. `Gait::Sway` (`crates/cav-sim/src/rig/sway.rs`, `SwaySpec`,
+   `SwayWindSpec`, `SwayJointSpec`, `chain_modes()`, `chain_modes_with()`; held by
+   `crates/cav-sim/tests/sway.rs`) is closed-form modal beam sway driven by `AnalyticWind`: it solves
+   the lumped-joint beam eigenproblem (`DEFAULT_BASE_STIFFNESS_FACTOR` = 2 at the root joint, capped by
+   `MAX_SWAY_MODES`) with `+ − × ÷ √` only and evaluates each joint's steady-state harmonic response
+   through `sin_cos_turns()`. The cycle is `turns(f, t)` and the portable trig, as every periodic
+   law is. A bone with no swing (or `Gait::Sway` at `scale = 0` or in calm wind) is exactly
+   `Quat::IDENTITY`, so a figure at rest does no arithmetic: a `Still` or zero-amplitude `Sway` rig is
+   its parts as separate bodies, bit for bit (`swy3_zero_amplitude_and_calm_wind_read_bit_identically_to_rest_tree`).
+   A new kind of gait is a variant of `Gait` with a branch in `RigSpec::local_turn` and `CompiledRig`,
+   its refusals in `RigSpec::validate`, whether it departs from rest in `RigSpec::is_moving`, and its
+   highest frequency in `RigSpec::frequency`.
+2. **Forward kinematics** is `RigSpec::transforms(t)` (every bone), `bone_pose(i, t)` (one bone from its
+   ancestors, the same bits) and `RigSpec::compiled()` (`CompiledRig::transforms`,
+   `CompiledRig::bone_pose`, precompiling parent links and any `Gait::Sway` modal tables once for loops
+   and `Rigged::new`): a bone's pose maps a rest-frame point `x` to `c + R x` in the body's frame,
    turned about its head, the head carried by the parent. Do not compose by hand elsewhere.
 3. **The read.** `rig::Rigged` is one `Source`: each bone's tree is a `TreeBody` at the bone's pose
    composed with the body's, and the differences are summed in bone order. `read::rigged_body` builds it,

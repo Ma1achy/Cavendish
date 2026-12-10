@@ -1147,6 +1147,75 @@ mod tests {
             };
             spec.bodies.push(crate::BodySpec::moving("thrown", 1.0, crate::Motion::Live(live)));
         }
+        // A swaying tree rig (TASK-S6-30) with per-bone overrides, last so that no index moves.
+        {
+            use crate::rig::{
+                BoneSpec, Gait, RigSpec, Skin, SwayJointSpec, SwaySpec, SwayWindProfile, SwayWindSpec,
+            };
+            let trunk_shape =
+                crate::ShapeSpec::new(crate::ShapeKind::Cuboid { size: [0.30, 0.30, 2.0] }, 0.15, 2);
+            let mut tree_body = crate::BodySpec::moving(
+                "swaying-tree",
+                0.0,
+                crate::Motion::Static { position: [8.0, 0.0, 0.0] },
+            );
+            tree_body.rig = Some(Box::new(RigSpec {
+                bones: vec![
+                    BoneSpec {
+                        name: "stem-0".into(),
+                        parent: None,
+                        head: [0.0, 0.0, 0.0],
+                        centre: [0.0, 0.0, 1.0],
+                        part: trunk_shape.clone(),
+                        mass: 180.0,
+                    },
+                    BoneSpec {
+                        name: "stem-1".into(),
+                        parent: Some("stem-0".into()),
+                        head: [0.0, 0.0, 2.0],
+                        centre: [0.0, 0.0, 3.0],
+                        part: trunk_shape,
+                        mass: 120.0,
+                    },
+                ],
+                gait: Gait::Sway(Box::new(SwaySpec {
+                    wind: SwayWindSpec {
+                        seed: 2026,
+                        direction: [1.0, 0.25],
+                        ground_z: -1.0,
+                        reference_height: 10.0,
+                        u_star: 0.45,
+                        profile: SwayWindProfile::LogLaw { roughness_length: 0.10, displacement: 0.2 },
+                        gust_harmonics: 16,
+                        min_frequency: 0.01,
+                        max_frequency: 2.0,
+                        lateral_scale: 1.0,
+                        lateral_spread: 2.8,
+                    },
+                    youngs_modulus: 11.0e9,
+                    section_radius: 0.18,
+                    damping_ratio: 0.05,
+                    drag_coefficient: 1.1,
+                    air_density: 1.225,
+                    base_stiffness_factor: 2.0,
+                    max_modes: 2,
+                    scale: 1.0,
+                    vogel_exponent: -0.5,
+                    include_mean_lean: true,
+                    anchor: [8.0, 0.5, 0.0],
+                    joints: vec![SwayJointSpec {
+                        bone: "stem-1".into(),
+                        length: Some(2.0),
+                        radius: Some(0.14),
+                        youngs_modulus: Some(10.5e9),
+                        drag_area: Some(1.6),
+                        inertia: Some(40.0),
+                    }],
+                })),
+                skin: Skin::Bones,
+            }));
+            spec.bodies.push(tree_body);
+        }
         spec.room = SceneSpec::room().room;
         spec.floor = Some(FloorSpec {
             friction: None,
@@ -1384,7 +1453,7 @@ mod tests {
             assert!(numbers.iter().any(|entry| entry.path.ends_with(under)), "the walk has no {under}");
         }
         assert!(numbers.len() > 100, "{} numbers", numbers.len());
-        let (mut taken, mut refused, mut axes, mut jumps, mut powers) = (0, Vec::new(), 0, 0, 0);
+        let (mut taken, mut refused, mut axes, mut jumps, mut powers, mut rigs) = (0, Vec::new(), 0, 0, 0, 0);
         for entry in &numbers {
             let old = entry.value.as_f64().unwrap();
             // Another value of the same kind, close by: one more for a count, a part in a
@@ -1430,6 +1499,12 @@ mod tests {
                         // A live body's step is a power of two (TASK-S6-13): 0.1 % more is not.
                         assert!(why.contains("power of two"), "{}: {why}", entry.path);
                         powers += 1;
+                    } else if entry.path.ends_with(".radius")
+                        && why.contains("leave `shape` out and the radius at 0")
+                    {
+                        // A rigged body carries its parts on its bones (TASK-S6-02 / TASK-S6-30):
+                        // a non-zero body radius is refused naming `.rig`.
+                        rigs += 1;
                     } else {
                         refused.push(entry.path.clone());
                     }
@@ -1440,7 +1515,8 @@ mod tests {
         assert_eq!(axes, 12, "every component of the four orientations' axes is refused alone");
         assert!(jumps >= 4, "the sequence and the repeat guard their joints: {jumps} refusals");
         assert_eq!(powers, 1, "the live body's step guards its power-of-two constraint");
-        assert!(taken >= numbers.len() - 4 - axes - jumps - powers);
+        assert_eq!(rigs, 1, "the rigged body guards its zero-radius constraint");
+        assert!(taken >= numbers.len() - 4 - axes - jumps - powers - rigs);
         // Control: the comparison sees a field that is not put back.
         let (changed, _) = spec.edited("array.schedule.gaps.on", &json!(5)).unwrap();
         assert_ne!(changed, spec);

@@ -13,6 +13,7 @@ publish = false
 # Exact pins for the fast-moving crates (docs/research/s0-app-stack-and-build-speed.md §5); upgrade on purpose.
 # A dependency is listed here when the first crate needs it, not before.
 [workspace.dependencies]
+cav-audio = { path = "crates/cav-audio" }
 cav-core = { path = "crates/cav-core" }
 cav-data = { path = "crates/cav-data" }
 cav-debug = { path = "crates/cav-debug" }
@@ -28,6 +29,9 @@ cav-sim = { path = "crates/cav-sim" }
 cav-validate = { path = "crates/cav-validate" }
 
 base64 = "0.23"
+# Cross-platform native audio output device host (`TASK-S31-03`, `cav-app` native seam only; Apache-2.0,
+# WASAPI on Windows without ASIO SDK).
+cpal = "0.18.2"
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
 egui = { version = "=0.37.0", default-features = false, features = ["default_fonts"] }
 # No `winit` here: `cav-plot` paints with no window and `cav` must not link one; `cav-app` asks for it.
