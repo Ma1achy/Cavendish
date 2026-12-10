@@ -368,7 +368,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     let lit = aerial_apply(shade_lit(base, face, in.local, in.ao), in.local, in.clip.xy);
-    return vec4<f32>(daylight_finish(lit, in.local), 1.0);
+    return daylight_finish_rgba(lit, in.local);
 }
 
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
