@@ -211,10 +211,15 @@ fn gpu_the_fog_fades_to_the_sky() {
     let renderer = Renderer::new(&gpu);
     let albedo = ALBEDO.map(decode);
     let normal = [1.0, 0.0, 0.0];
-    // Scoped to `sky: false` so `TASK-S21-02`'s legacy exponential distance fog is tested against
-    // its flat `Daylight.horizon` background clear; `LookSpec::beauty()` now also enables the
-    // `TASK-S21-04` sky dome, tested in `gpu_sky.rs`.
-    let east = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec { sky: false, ..LookSpec::beauty() }));
+    // Scoped to `sky: false, aerial_perspective: false` so `TASK-S21-02`'s legacy exponential
+    // distance fog is tested against its flat `Daylight.horizon` background clear; `LookSpec::beauty()`
+    // now also enables the `TASK-S21-04` sky dome (`gpu_sky.rs`) and `TASK-S21-29` physical aerial
+    // perspective (`gpu_aerial.rs`).
+    let east = view(
+        NamedView::East,
+        DrawStyle::Shaded,
+        Some(LookSpec { sky: false, aerial_perspective: false, ..LookSpec::beauty() }),
+    );
 
     // 3. The twin's fog; control: none.
     let misty = Daylight { fog_density: 0.1, ..Daylight::BEAUTY };
@@ -263,9 +268,10 @@ struct DistanceCase {
 const DISTANCE_DENSITY: f32 = 0.1;
 
 fn distance_cases(x_perspective: u32, x_orthographic: u32) -> [DistanceCase; 2] {
-    let persp = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    let daylight_fog_look = Some(LookSpec { sky: false, aerial_perspective: false, ..LookSpec::beauty() });
+    let persp = view(NamedView::East, DrawStyle::Shaded, daylight_fog_look);
     let along = lateral(&persp, x_perspective).hypot(DISTANCE);
-    let mut ortho = view(NamedView::East, DrawStyle::Shaded, Some(LookSpec::beauty()));
+    let mut ortho = view(NamedView::East, DrawStyle::Shaded, daylight_fog_look);
     ortho.projection = Projection::Orthographic;
     let eyes = lateral(&ortho, x_orthographic).hypot(DISTANCE);
     [

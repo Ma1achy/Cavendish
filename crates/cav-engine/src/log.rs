@@ -116,11 +116,12 @@ impl LogFilter {
 
 /// The most bytes one message holds. A longer one is cut there and says how much was left out:
 /// the ring bounds how many entries there are, and this bounds each, so the log has a size
-/// whatever is written to it (an answer of two million lines was once noted whole). 256 KiB
-/// since S6 and S29 (128 KiB in S19): the scene's schema, the console's longest answer of its own,
-/// passed 128 KiB once motion trees (`TASK-S6-10`), live motion (`Motion::Live`) and injections
-/// joined the spec.
-pub const MAX_MESSAGE_BYTES: usize = 256 << 10;
+/// whatever is written to it (an answer of two million lines was once noted whole). 512 KiB
+/// since TASK-S6-30 (256 KiB in S6/S29, 128 KiB in S19): the scene's schema, the console's
+/// longest answer of its own, passed 128 KiB once motion trees (`TASK-S6-10`), live motion
+/// (`Motion::Live`) and injections joined the spec, and passed 256 KiB once vehicles, looks,
+/// acoustic materials and `Gait::Sway` joined.
+pub const MAX_MESSAGE_BYTES: usize = 512 << 10;
 
 /// `message`, cut to [`MAX_MESSAGE_BYTES`] at a character's edge if it is longer.
 fn capped(mut message: String) -> String {

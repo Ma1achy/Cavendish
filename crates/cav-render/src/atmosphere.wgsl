@@ -26,6 +26,7 @@ const SKY_STEPS: u32 = 32u;
 
 const AP_SIDE: u32 = 32u;
 const AP_SUBSTEPS: u32 = 2u;
+const AP_MIN_DIST: f32 = 1.0;
 
 struct AtmosphereUniform {
     // [ground_r, top_r, h_atm, h_max]
@@ -414,6 +415,8 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h0 = clamp(params.sun_obs.w, 0.5, h_atm - 0.5);
     let r0 = ground_r + h0;
     let max_d = max(params.cam_forward.w, 1.0);
+    let min_d = min(AP_MIN_DIST, max_d * 0.5);
+    let log_ratio = log(max_d / min_d);
 
     let u = (f32(gid.x) + 0.5) / f32(AP_SIDE);
     let v = (f32(gid.y) + 0.5) / f32(AP_SIDE);
@@ -421,11 +424,10 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sy = 1.0 - 2.0 * v;
     let dir = normalize(params.cam_forward.xyz + sx * params.cam_right.xyz + sy * params.cam_up.xyz);
 
-    var ray_cap = ray_top_distance(ground_r, top_r, h0, dir.z);
-    let tg = ray_ground_distance(ground_r, h0, dir.z);
-    if tg >= 0.0 {
-        ray_cap = tg;
-    }
+    // Cap only at the top of the atmosphere: `cs_aerial` is sampled at actual drawn surface
+    // distances (`altitude_along_ray` clamps `h >= 0` along downward-pitched views on `Patch`
+    // scenes and valleys instead of truncating at the nominal smooth `R_g` sphere).
+    let ray_cap = ray_top_distance(ground_r, top_r, h0, dir.z);
 
     let cos_theta = dot(dir, sun);
     let pr = phase_rayleigh(cos_theta);
@@ -436,8 +438,8 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
     var prev_d = 0.0;
 
     for (var iz: u32 = 0u; iz < AP_SIDE; iz = iz + 1u) {
-        let s_frac = f32(iz + 1u) / f32(AP_SIDE);
-        let slice_end = min(max_d * s_frac * s_frac, ray_cap);
+        let s_frac = f32(iz) / f32(AP_SIDE - 1u);
+        let slice_end = min(min_d * exp(log_ratio * s_frac), ray_cap);
         if slice_end > prev_d {
             let seg = slice_end - prev_d;
             let dt = seg / f32(AP_SUBSTEPS);
