@@ -44,8 +44,21 @@ The cut says *which* bricks; the mesher says *how* a coarse one is drawn
    has a control arm: cubic faces for terraces, the cells' draw for box volume, a height field or a
    deleted feature for `LT-11` (`cav-sim/src/world/structures/surface.rs` rasterises the mesh back to
    the fixtures' finest cells).
-4. **A mesh is not yet drawn.** `SurfaceMesh::pack` gives the arena's words; the arena, its WGSL and
-   the GPU tests wait for `TASK-S25-48`'s quad arena.
+4. **Geomorph and watertight seams (`TASK-S25-59`).** `World::coarse_surface_linked_cached`
+   (`crates/cav-sim/src/world/coarse.rs`, memoised in `CoarseSurfaceMemo`) links every coarse vertex
+   across all `2³` overlapping parent bricks (`SurfaceMesh::link_parents`), builds cycle-decomposed
+   `2:1` boundary `coarse_stitches` (`SurfaceMesh::build_coarse_stitches`) and matter-clamped inward
+   `L1 -> L0` `finer_skirts` (`SurfaceMesh::build_finer_skirts`), removes `< 1e-4 cell²` slivers,
+   and packs `10` `u32` words per vertex (`SurfaceMesh::pack_gpu`) with exact upper-face `hi_pad`
+   anchoring (`0` ULP across shared `1:1` brick faces). On the GPU (`crates/cav-render/src/world.rs`,
+   `crates/cav-render/src/world_render.wgsl`), `WorldGpu` buddy-allocates `surface_verts` and
+   `surface_indices` storage buffers, computes 27-neighbour coarser/finer pinning bitmasks, and
+   draws smooth surfaces opaque via `vs_surface` / `vs_surface_chunk` and `fs_surface` using
+   exclusively `+ - * / sqrt min max` (`morph_range`, `morph_factor_raw`, `morph_factor_pinned`,
+   `View::morph_scale_f32`), morphed octahedral normals, morphed linear colours, baked AO,
+   `@group(1)` emitter light, and `@group(2)` aerial perspective. All world `discard` statements,
+   the seams' band pass, and stencil level-selection logic are retired (`LT-8`:
+   `WorldPipelines::world_noop_stencil`, `WorldPipelines::is_noop_stencil`).
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
 
 ## Making the application draw the cut (`TASK-S25-63`)

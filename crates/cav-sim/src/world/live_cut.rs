@@ -138,10 +138,20 @@ impl CutSource for CutTree {
     }
 
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
-        let is_empty = self.empty.contains(&(level, key)) || !self.world.reaches_brick(level, key);
+        let is_empty = (level..=self.top)
+            .any(|m| self.empty.contains(&(m, super::clipmap::ancestor(level, key, m))))
+            || !self.world.reaches_brick(level, key);
         NodeInfo { empty: is_empty, error: 0, cost: u64::from(!is_empty) }
     }
 }
+
+/// Optional shared brick lookup hook connecting [`LiveCut`] to streaming's coarse memo (`TASK-S25-59`).
+pub type BrickLookup =
+    Arc<dyn Fn(NodeKey) -> Option<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>> + Send + Sync>;
+
+/// Optional shared brick deposit hook invoked with newly built `level >= 1` coarse bricks
+/// (`Some(brick)` or `None` when empty) before [`LiveCut`] prunes its transient pyramid (`TASK-S25-59`).
+pub type BrickSink = Arc<dyn Fn(NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>) + Send + Sync>;
 
 /// A world's cut with its memory. One per world (a different world is a new one).
 pub struct LiveCut {
@@ -163,6 +173,8 @@ pub struct LiveCut {
     bound: Cell<usize>,
     /// The most bricks the pyramid has held, after a build (the memory's high-water mark).
     held_most: Cell<usize>,
+    lookup: Option<BrickLookup>,
+    sink: Option<BrickSink>,
 }
 
 impl LiveCut {
@@ -227,7 +239,16 @@ impl LiveCut {
             built: Cell::new(0),
             bound: Cell::new(MAX_BRICKS_IN_A_BATCH),
             held_most: Cell::new(0),
+            lookup: None,
+            sink: None,
         })
+    }
+
+    /// Connects optional shared brick lookup and deposit hooks (`TASK-S25-59`) so coarse bricks
+    /// built during cut evaluation are shared directly with streaming's surface mesher.
+    pub fn set_brick_exchange(&mut self, lookup: Option<BrickLookup>, sink: Option<BrickSink>) {
+        self.lookup = lookup;
+        self.sink = sink;
     }
 
     /// The world it cuts.
@@ -284,6 +305,11 @@ impl LiveCut {
             .filter(|&&(level, key)| level > 0 && !self.memo.borrow().contains_key(&(level, key)))
             .filter(|&&(level, key)| self.world.reaches_brick(level, key))
             .count() as u64;
+        if let Some(sink) = &self.sink {
+            for (&k, v) in self.cache.borrow().range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                sink(k, v.clone());
+            }
+        }
         if self.cache.borrow().len() > MAX_KEPT_BRICKS {
             self.cache.borrow_mut().clear();
         }
@@ -319,9 +345,27 @@ impl CutSource for LiveCut {
             // Not known and not to be made now: drawn as it is, asked again later (not kept).
             return NodeInfo { empty: false, error: 0, cost: 1 };
         }
+        if let Some(found) = self.lookup.as_ref().and_then(|f| f((level, key))) {
+            let info = match found {
+                None => NodeInfo { empty: true, error: 0, cost: 0 },
+                Some(brick) => NodeInfo {
+                    empty: false,
+                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                    cost: 1,
+                },
+            };
+            if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
+                *self.empty_snapshot.borrow_mut() = None;
+            }
+            self.memo.borrow_mut().insert((level, key), info);
+            return info;
+        }
         self.allowance.set(left - 1);
         self.built.set(self.built.get() + 1);
         let made = self.world.coarse_brick(level, key, &mut self.cache.borrow_mut());
+        if let (Some(sink), Ok(val)) = (&self.sink, &made) {
+            sink((level, key), val.clone());
+        }
         // Let go of the pyramid as it passes a bound **between builds**, not only between calls: a
         // settle of 256 builds in one call held about 960 MB of it (the PC ran out of memory over the
         // flights, TASK-S25-63). It is only a memo, so this changes no result; the bound is a
@@ -330,7 +374,12 @@ impl CutSource for LiveCut {
             // Finest first (the map is ordered by level): the coarse bricks are what the next builds share.
             let mut cache = self.cache.borrow_mut();
             while cache.len() > self.bound.get() {
-                cache.pop_first();
+                if let Some((k, v)) = cache.pop_first()
+                    && k.0 >= 1
+                    && let Some(sink) = &self.sink
+                {
+                    sink(k, v);
+                }
             }
             self.held_most.set(self.held_most.get().max(cache.len()));
         }

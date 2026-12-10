@@ -60,6 +60,7 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let d = draws[i];
     let slot = cull_slots[d.slot];
-    let seen = box_visible(slot.lo_cell.xyz, slot.lo_cell.w * 32.0);
+    let margin = select(0.0, 2.0 * slot.lo_cell.w, slot.info.x > 0u);
+    let seen = box_visible(slot.lo_cell.xyz - vec3<f32>(margin), slot.lo_cell.w * 32.0 + 2.0 * margin);
     indirect[i] = Indirect(d.count, select(0u, 1u, seen), 0u, 0, 0u);
 }

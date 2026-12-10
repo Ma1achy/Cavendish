@@ -1958,6 +1958,7 @@ impl Engine {
                 self.generation += 1;
             }
         }
+        self.world.end_settle();
         for note in self.world.take_notes() {
             self.log.push(Level::Warn, Subsystem::Render, note);
         }

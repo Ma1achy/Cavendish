@@ -29,7 +29,7 @@
 //! chunk wanted is read from there first. In a page there is no cache (`world/cache_web.rs`):
 //! chunks are made again when wanted again.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use cav_core::Vec3;
@@ -100,9 +100,12 @@ enum Made {
     /// A chunk made now and already written to the cache (by a background thread).
     #[allow(dead_code)] // made only by the native threads (`world/maker_native.rs`)
     Stored(Option<ChunkCells>),
-    /// A brick made now.
+    /// A brick made now (`use_cut == false`).
     Brick(Option<cav_core::voxel::world::Brick>),
-    /// A chunk that could not be made, and why.
+    /// A coarse brick and its parent-linked smooth [`cav_core::voxel::coarse::mesh::SurfaceMesh`]
+    /// made now (`use_cut == true`, `TASK-S25-59`).
+    Coarse(Option<(Arc<cav_core::voxel::world::Brick>, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>)>),
+    /// A chunk or brick that could not be made, and why.
     Refused(String),
 }
 
@@ -154,11 +157,6 @@ pub struct Streaming {
     pub let_go: u64,
     /// Whether chunks and bricks are made on threads of their own ([`Streaming::set_background`]).
     background: bool,
-    /// The control of `gpu_the_seams_dither_does_not_crawl` (TASK-S25-27): the levels counted
-    /// as before, the last one covering the world to its box's edge, so that the next coarser
-    /// level, and the seams' band it fades to, comes into being at a snap over the world. Never set
-    /// it in the application.
-    pub levels_to_the_edge: bool,
     /// Whether the camera's panes want and draw the cut + handover (`TASK-S25-63`, `TASK-S25-64`,
     /// [`cuts::PaneCuts`]) and not the bare clipmap (`cav_sim::world::clipmap`: levels in snapped
     /// boxes, the seams' band), which is the control. On by default in [`crate::Engine::new`]
@@ -174,6 +172,403 @@ pub struct Streaming {
     /// What the last refresh or handover step kept resident or queued: something made after the
     /// camera moved on is let go when it arrives.
     keep: HashSet<Want>,
+    /// Whether the most recent `step` was an infinite-patience settle (`settle_world`).
+    settling: bool,
+    /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
+    /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
+    coarse_memo: Arc<SharedCoarseMemo>,
+}
+
+#[derive(Default)]
+struct CoarseMemoInner {
+    bricks: HashMap<Want, Arc<cav_core::voxel::coarse::CoarseBrick>>,
+    brick_order: VecDeque<Want>,
+    empty_bricks: HashSet<Want>,
+    parent_surfaces: HashMap<Want, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>,
+    parent_order: VecDeque<Want>,
+    empty_parents: HashSet<Want>,
+    in_flight_bricks: std::collections::BTreeSet<Want>,
+    in_flight_parents: std::collections::BTreeSet<Want>,
+}
+
+impl CoarseMemoInner {
+    fn store_brick(
+        &mut self,
+        node: Want,
+        val: Option<Arc<cav_core::voxel::coarse::CoarseBrick>>,
+        max_bricks: usize,
+    ) {
+        if node.0 == 0 {
+            return;
+        }
+        match val {
+            None => {
+                if self.empty_bricks.len() >= MAX_KNOWN_EMPTY {
+                    self.empty_bricks.clear();
+                }
+                self.empty_bricks.insert(node);
+            }
+            Some(arc) => {
+                if max_bricks == 0 {
+                    return;
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = self.bricks.entry(node) {
+                    e.insert(arc);
+                    self.brick_order.push_back(node);
+                }
+                self.trim_bricks(max_bricks);
+            }
+        }
+    }
+
+    fn store_parent(
+        &mut self,
+        node: Want,
+        val: Option<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>,
+        max_parents: usize,
+    ) {
+        match val {
+            None => {
+                if self.empty_parents.len() >= MAX_KNOWN_EMPTY {
+                    self.empty_parents.clear();
+                }
+                self.empty_parents.insert(node);
+            }
+            Some(arc) => {
+                if max_parents == 0 {
+                    return;
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = self.parent_surfaces.entry(node) {
+                    e.insert(arc);
+                    self.parent_order.push_back(node);
+                }
+                self.trim_parents(max_parents);
+            }
+        }
+    }
+
+    fn trim_bricks(&mut self, max_bricks: usize) {
+        if max_bricks == 0 {
+            self.bricks.clear();
+            self.brick_order.clear();
+            return;
+        }
+        while self.bricks.len() > max_bricks {
+            let Some(old) = self.brick_order.pop_front() else { break };
+            self.bricks.remove(&old);
+        }
+    }
+
+    fn trim_parents(&mut self, max_parents: usize) {
+        if max_parents == 0 {
+            self.parent_surfaces.clear();
+            self.parent_order.clear();
+            return;
+        }
+        while self.parent_surfaces.len() > max_parents {
+            let Some(old) = self.parent_order.pop_front() else { break };
+            self.parent_surfaces.remove(&old);
+        }
+    }
+
+    fn seed_subtree(&self, level: u8, key: ChunkKey, out: &mut cav_core::voxel::coarse::CoarseCache) {
+        if level <= 1 {
+            return;
+        }
+        for (&node, b) in &self.bricks {
+            if node.0 >= 1
+                && node.0 < level
+                && cav_sim::world::clipmap::ancestor(node.0, node.1, level) == key
+            {
+                out.insert(node, Some(Arc::clone(b)));
+            }
+        }
+        self.seed_empty_descendants(level, key, 3, out);
+    }
+
+    fn seed_empty_descendants(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        depth_left: u8,
+        out: &mut cav_core::voxel::coarse::CoarseCache,
+    ) {
+        if level <= 1 || depth_left == 0 {
+            return;
+        }
+        let child_level = level - 1;
+        for dz in 0..2i64 {
+            for dy in 0..2i64 {
+                for dx in 0..2i64 {
+                    let ck = ChunkKey::new(2 * key.x + dx, 2 * key.y + dy, 2 * key.z + dz);
+                    let node = (child_level, ck);
+                    if self.empty_bricks.contains(&node) {
+                        out.insert(node, None);
+                    } else if !self.bricks.contains_key(&node) && child_level >= 2 && depth_left > 1 {
+                        self.seed_empty_descendants(child_level, ck, depth_left - 1, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe shared coarse memo deduplicating concurrent `(level, key)` [`CoarseBrick`] and
+/// parent [`SurfaceMesh`] builds across [`LiveCut`] and sibling worker threads (`TASK-S25-59`).
+#[derive(Default)]
+pub(super) struct SharedCoarseMemo {
+    inner: std::sync::Mutex<CoarseMemoInner>,
+    cvar: std::sync::Condvar,
+}
+
+impl SharedCoarseMemo {
+    fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::{hashmap_heap_bytes, hashset_heap_bytes};
+        let Ok(g) = self.inner.lock() else { return 0 };
+        let brick_payload = g.bricks.len() * (420 << 10);
+        let parent_payload: usize = g
+            .parent_surfaces
+            .values()
+            .map(|m| 16 + size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + m.heap_bytes())
+            .sum();
+        hashmap_heap_bytes::<Want, Arc<cav_core::voxel::coarse::CoarseBrick>>(g.bricks.capacity())
+            + g.brick_order.capacity() * size_of::<Want>()
+            + hashset_heap_bytes::<Want>(g.empty_bricks.capacity())
+            + brick_payload
+            + hashmap_heap_bytes::<Want, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>(
+                g.parent_surfaces.capacity(),
+            )
+            + g.parent_order.capacity() * size_of::<Want>()
+            + hashset_heap_bytes::<Want>(g.empty_parents.capacity())
+            + parent_payload
+    }
+
+    fn lookup_cached(&self, node: Want) -> Option<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>> {
+        let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.empty_bricks.contains(&node) { Some(None) } else { g.bricks.get(&node).cloned().map(Some) }
+    }
+
+    fn deposit_brick(
+        &self,
+        node: Want,
+        val: Option<Arc<cav_core::voxel::coarse::CoarseBrick>>,
+        max_bricks: usize,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.store_brick(node, val, max_bricks);
+    }
+
+    fn trim(&self, max_bricks: usize, max_parents: usize) {
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.trim_bricks(max_bricks);
+        g.trim_parents(max_parents);
+    }
+
+    fn get_brick(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+        max_bricks: usize,
+    ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+        if !world.reaches_brick(level, key) {
+            return Ok(None);
+        }
+        let mut local_cache = cav_core::voxel::coarse::CoarseCache::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.empty_bricks.contains(&(level, key)) {
+                    return Ok(None);
+                }
+                if let Some(found) = guard.bricks.get(&(level, key)) {
+                    return Ok(Some(Arc::clone(found)));
+                }
+                if !guard.in_flight_bricks.contains(&(level, key)) {
+                    guard.in_flight_bricks.insert((level, key));
+                    guard.seed_subtree(level, key, &mut local_cache);
+                    break;
+                }
+                guard = self.cvar.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        struct FlightGuard<'a>(&'a SharedCoarseMemo, Want);
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.in_flight_bricks.remove(&self.1);
+                self.0.cvar.notify_all();
+            }
+        }
+        let _flight = FlightGuard(self, (level, key));
+        let built = world.coarse_brick(level, key, &mut local_cache);
+        if let Ok(ref val) = built {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (&k, v) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                guard.store_brick(k, v.clone(), max_bricks);
+            }
+            guard.store_brick((level, key), val.clone(), max_bricks);
+        }
+        built
+    }
+
+    fn get_parent_surface(
+        &self,
+        world: &World,
+        p_level: u8,
+        pk: ChunkKey,
+        max_bricks: usize,
+        max_parents: usize,
+    ) -> Result<Option<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>, String> {
+        if !world.reaches_brick(p_level, pk) {
+            return Ok(None);
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.empty_parents.contains(&(p_level, pk)) {
+                    return Ok(None);
+                }
+                if let Some(found) = guard.parent_surfaces.get(&(p_level, pk)) {
+                    return Ok(Some(Arc::clone(found)));
+                }
+                if !guard.in_flight_parents.contains(&(p_level, pk)) {
+                    guard.in_flight_parents.insert((p_level, pk));
+                    break;
+                }
+                guard = self.cvar.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        struct FlightGuard<'a>(&'a SharedCoarseMemo, Want);
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.in_flight_parents.remove(&self.1);
+                self.0.cvar.notify_all();
+            }
+        }
+        let _flight = FlightGuard(self, (p_level, pk));
+        let built = self.build_unlinked_surface(world, p_level, pk, max_bricks)?.map(|(_, sm)| Arc::new(sm));
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.store_parent((p_level, pk), built.clone(), max_parents);
+        Ok(built)
+    }
+
+    fn build_unlinked_surface(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+        max_bricks: usize,
+    ) -> Result<
+        Option<(Arc<cav_core::voxel::coarse::CoarseBrick>, cav_core::voxel::coarse::mesh::SurfaceMesh)>,
+        String,
+    > {
+        let Some(centre) = self.get_brick(world, level, key, max_bricks)? else { return Ok(None) };
+        let mut around = Vec::with_capacity(26);
+        let mut empty_neg = [false; 3];
+        for dz in -1..=1i32 {
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let nk =
+                        ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
+                    match self.get_brick(world, level, nk, max_bricks)? {
+                        Some(b) => around.push(([dx, dy, dz], b)),
+                        None => {
+                            if (dx, dy, dz) == (-1, 0, 0) {
+                                empty_neg[0] = true;
+                            } else if (dx, dy, dz) == (0, -1, 0) {
+                                empty_neg[1] = true;
+                            } else if (dx, dy, dz) == (0, 0, -1) {
+                                empty_neg[2] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut hood = cav_core::voxel::coarse::mesh::Neighbourhood::alone(&centre).with_empty_neg(empty_neg);
+        for (d, b) in &around {
+            hood = hood.with(*d, b);
+        }
+        let mesh = SURFACE_MESHER.with(|m| m.borrow_mut().mesh(&hood, &world.colours));
+        Ok(Some((centre, mesh)))
+    }
+
+    fn build_linked_surface(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+        max_bricks: usize,
+        max_parents: usize,
+    ) -> Result<
+        Option<(Arc<cav_core::voxel::coarse::CoarseBrick>, cav_core::voxel::coarse::mesh::SurfaceMesh)>,
+        String,
+    > {
+        let Some((centre, mut mesh)) = self.build_unlinked_surface(world, level, key, max_bricks)? else {
+            return Ok(None);
+        };
+        let top_level = cav_sim::world::cut::WorldCut::new(world)
+            .map_or(0, |w| cav_sim::world::cut::CutSource::top_level(&w));
+        if level < top_level {
+            let c = [key.x, key.y, key.z];
+            let p_own = c.map(|v| v.div_euclid(2));
+            let rem = c.map(|v| v.rem_euclid(2));
+            let reach_shift: [bool; 3] = std::array::from_fn(|a| {
+                mesh.vertices
+                    .iter()
+                    .chain(&mesh.extra_vertices)
+                    .any(|v| if rem[a] == 0 { v.cell[a] <= 1 } else { v.cell[a] >= 28 })
+            });
+            let step = rem.map(|r| if r == 0 { -1 } else { 1 });
+            let mut sorted_pkeys = Vec::with_capacity(8);
+            for dz in 0..=i64::from(reach_shift[2]) {
+                for dy in 0..=i64::from(reach_shift[1]) {
+                    for dx in 0..=i64::from(reach_shift[0]) {
+                        sorted_pkeys.push(ChunkKey::new(
+                            p_own[0] + dx * step[0],
+                            p_own[1] + dy * step[1],
+                            p_own[2] + dz * step[2],
+                        ));
+                    }
+                }
+            }
+            let p_level = level + 1;
+            let mut local_parents = BTreeMap::new();
+            for &pk in &sorted_pkeys {
+                local_parents
+                    .insert(pk, self.get_parent_surface(world, p_level, pk, max_bricks, max_parents)?);
+            }
+            sorted_pkeys.sort();
+            let parent_arcs: Vec<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>> =
+                sorted_pkeys.iter().filter_map(|pk| local_parents.get(pk).and_then(Clone::clone)).collect();
+            if !parent_arcs.is_empty() {
+                let parent_refs: Vec<&cav_core::voxel::coarse::mesh::SurfaceMesh> =
+                    parent_arcs.iter().map(Arc::as_ref).collect();
+                mesh.link_parents(&parent_refs);
+            }
+            for axis in 0..3 {
+                if !reach_shift[axis] {
+                    continue;
+                }
+                let side_bit = rem[axis] as usize;
+                let face = 2 * axis + side_bit;
+                let mut pk = p_own;
+                pk[axis] += step[axis];
+                let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
+                let coarse_nbr = local_parents.get(&nbr_key).and_then(|o| o.as_deref());
+                mesh.build_coarse_stitches(face, coarse_nbr);
+            }
+        }
+        if level == 1 {
+            mesh.build_finer_skirts(&centre);
+        }
+        Ok(Some((centre, mesh)))
+    }
 }
 
 impl std::fmt::Debug for Streaming {
@@ -356,9 +751,11 @@ impl Streaming {
             self.world.as_ref().map_or(0, |(_, w)| 16 + size_of::<World>() + w.resident_bytes());
         let notes_bytes = self.notes.capacity() * size_of::<String>()
             + self.notes.iter().map(String::capacity).sum::<usize>();
+        let memo_bytes = self.coarse_memo.resident_bytes();
         world_bytes
             + self.frame.resident_bytes()
             + self.cuts.resident_bytes()
+            + memo_bytes
             + self.queue.capacity() * size_of::<Want>()
             + self.non_cut_wants.capacity() * size_of::<(Want, f64)>()
             + hashset_heap_bytes::<Want>(self.keep.capacity())
@@ -401,14 +798,12 @@ impl Streaming {
         let Some(world_spec) = &spec.world else {
             self.maker.take();
             let background = self.background;
-            let levels_to_the_edge = self.levels_to_the_edge;
             let use_cut = self.use_cut;
             let cuts = preserved_cuts();
             *self = Self {
                 cache: self.cache.take(),
                 caps: self.caps,
                 background,
-                levels_to_the_edge,
                 use_cut,
                 cuts,
                 ..Self::default()
@@ -424,8 +819,8 @@ impl Streaming {
                 cache,
                 caps: self.caps,
                 background: self.background,
-                levels_to_the_edge: self.levels_to_the_edge,
                 use_cut: self.use_cut,
+                settling: self.settling,
                 cuts,
                 ..Self::default()
             };
@@ -449,6 +844,7 @@ impl Streaming {
             self.cuts = c;
             false
         } else {
+            self.attach_cut_exchange();
             self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
@@ -461,8 +857,7 @@ impl Streaming {
             .filter(|(pane, (_, c))| **c == PaneContent::Scene && self.cuts.list(*pane).is_none())
             .map(|(_, (v, _))| lod_centre(v))
             .collect();
-        let band = !self.levels_to_the_edge;
-        let count = centres.iter().map(|c| level_count_with(&grid, &extent, *c, n, band)).max().unwrap_or(1);
+        let count = centres.iter().map(|c| level_count_with(&grid, &extent, *c, n, true)).max().unwrap_or(1);
         // The same boxes, cuts and towers as last time: nothing to do (a camera moving inside its
         // chunk, or a command that is not about the world).
         let hash_entry = |(l, k): &(u8, ChunkKey)| {
@@ -567,7 +962,9 @@ impl Streaming {
         self.frame.world = hash;
 
         if self.use_cut {
-            self.sync_cut_wants(&world, true, false, true);
+            let check_gpu = !self.settling;
+            let keep_ancestors = self.settling && self.cuts.any_gpu_attached();
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, true);
         } else {
             let mut wanted = self.non_cut_wants.clone();
             let most = self.caps.resident;
@@ -613,6 +1010,13 @@ impl Streaming {
             let stays = keep.contains(want);
             if !stays {
                 freed += brick.bytes();
+            }
+            stays
+        });
+        self.frame.surfaces.retain(|want, surface| {
+            let stays = keep.contains(want);
+            if !stays {
+                freed += size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + surface.heap_bytes();
             }
             stays
         });
@@ -710,8 +1114,11 @@ impl Streaming {
                             .any(|&(nl, nk)| nl < dl && cav_sim::world::clipmap::ancestor(nl, nk, dl) == dk)
                 })
                 .collect();
+            let cut_set: HashSet<Want> = cut_list.iter().copied().collect();
             for &k in self.frame.chunks.keys() {
-                if keep.len() < most && refining_parents.contains(&(1, k.parent())) {
+                if keep.len() < most
+                    && (cut_set.contains(&(0, k)) || refining_parents.contains(&(1, k.parent())))
+                {
                     keep.insert((0, k));
                 }
             }
@@ -726,7 +1133,7 @@ impl Streaming {
                     && cut_list
                         .iter()
                         .any(|&(cl, ck)| cl >= w.0 && cav_sim::world::clipmap::ancestor(w.0, w.1, cl) == ck);
-                if child_of_refining || coarsening_target {
+                if cut_set.contains(&w) || child_of_refining || coarsening_target {
                     keep.insert(w);
                 }
             }
@@ -769,6 +1176,11 @@ impl Streaming {
         }
     }
 
+    /// Clears the infinite-patience settle flag after [`crate::Engine::settle_world`] finishes.
+    pub(crate) fn end_settle(&mut self) {
+        self.settling = false;
+    }
+
     /// What is being made on the background threads now (none in a page or when off).
     fn in_flight(&self) -> HashSet<Want> {
         self.maker.as_ref().map(|m| m.in_flight.clone()).unwrap_or_default()
@@ -786,6 +1198,10 @@ impl Streaming {
     pub fn step(&mut self, most: usize, milliseconds: f64) -> bool {
         let infinite = milliseconds.is_infinite();
         let settle = infinite && most >= MAX_BUILDS_PER_POLL;
+        self.settling = settle;
+        if self.use_cut {
+            self.attach_cut_exchange();
+        }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
         self.cut_dirty |=
             if infinite { self.cuts.complete() } else { self.cuts.step(milliseconds.min(STEP_MILLISECONDS)) };
@@ -801,6 +1217,8 @@ impl Streaming {
         } else {
             self.make(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         };
+        let (max_b, max_p) = self.memo_limits();
+        self.coarse_memo.trim(max_b, max_p);
         self.world = Some((hash, world));
         self.sample_gauges();
         changed
@@ -817,9 +1235,19 @@ impl Streaming {
         keep_ancestors: bool,
     ) -> bool {
         let started = web_time::Instant::now();
-        if self.maker.as_ref().is_none_or(|m| m.hash != hash) {
+        let (max_bricks, max_parents) = self.memo_limits();
+        if self.maker.as_ref().is_none_or(|m| m.hash != hash || m.use_cut != self.use_cut) {
             let cache = self.cache.clone();
-            self.maker = Some(maker::Maker::new(hash, Arc::clone(world), cache, cav_sim::read::threads()));
+            let memo = Arc::clone(&self.coarse_memo);
+            self.maker = Some(maker::Maker::new(
+                hash,
+                self.use_cut,
+                Arc::clone(world),
+                cache,
+                memo,
+                (max_bricks, max_parents),
+                cav_sim::read::threads(),
+            ));
         }
         let mut changed = false;
         let mut took_any = false;
@@ -850,7 +1278,8 @@ impl Streaming {
         let mut left = most.min(MAX_BUILDS_PER_POLL);
         while left > 0 && started.elapsed().as_secs_f64() * 1e3 <= milliseconds {
             let Some(maker) = self.maker.as_ref() else { break };
-            if maker.in_flight.len() >= 2 * maker.threads {
+            let cap = if wait { most.min(MAX_BUILDS_PER_POLL) } else { 2 * maker.threads };
+            if maker.in_flight.len() >= cap {
                 break;
             }
             let Some(want) = self.queue.pop_front() else { break };
@@ -907,6 +1336,29 @@ impl Streaming {
                     }
                 }
             }
+            Made::Coarse(item) => {
+                self.made += 1;
+                cav_prof::count!(work, "stream.made", 1);
+                match item {
+                    Some((brick, surface)) => {
+                        let surface_bytes =
+                            size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + surface.heap_bytes();
+                        let total = brick.bytes() + surface_bytes;
+                        if self.fits(total) {
+                            self.bytes += total;
+                            self.frame.bricks.insert((level, key), brick);
+                            self.frame.surfaces.insert((level, key), surface);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        self.forget_empty(want);
+                        false
+                    }
+                }
+            }
             Made::Refused(why) => {
                 self.notes.push(why);
                 false
@@ -957,7 +1409,11 @@ impl Streaming {
                         .map(Made::Cached)
                 })
                 .collect();
-            let make_one = |want: &Want| make_one(world, *want);
+            let use_cut = self.use_cut;
+            let (max_bricks, max_parents) = self.memo_limits();
+            let memo_ref = self.coarse_memo.as_ref();
+            let make_one =
+                |want: &Want| make_one(world, *want, use_cut, Some((memo_ref, max_bricks, max_parents)));
             let missing: Vec<usize> = (0..batch.len()).filter(|&i| found[i].is_none()).collect();
             if missing.len() > 1 {
                 let prof_ctx = cav_prof::context();
@@ -1044,18 +1500,76 @@ impl Streaming {
         }
         self.frame.empty.insert(what);
     }
+
+    fn attach_cut_exchange(&mut self) {
+        let (max_bricks, _) = self.memo_limits();
+        let weak_lookup = Arc::downgrade(&self.coarse_memo);
+        let weak_sink = Arc::downgrade(&self.coarse_memo);
+        let lookup: cav_sim::world::live_cut::BrickLookup =
+            Arc::new(move |node| weak_lookup.upgrade()?.lookup_cached(node));
+        let sink: cav_sim::world::live_cut::BrickSink = Arc::new(move |node, val| {
+            if let Some(memo) = weak_sink.upgrade() {
+                memo.deposit_brick(node, val, max_bricks);
+            }
+        });
+        self.cuts.set_brick_exchange(Some(lookup), Some(sink));
+    }
+
+    fn memo_limits(&self) -> (usize, usize) {
+        let room = self.caps.bytes.saturating_sub(self.bytes) * 3 / 4;
+        let max_bricks = (room / (480 << 10)).min(850);
+        let max_parents = (room / 4 / (100 << 10)).min(512);
+        (max_bricks, max_parents)
+    }
 }
 
-/// Makes one chunk (level 0) or brick of `world`, as wanted.
-fn make_one(world: &World, (level, key): Want) -> Made {
+thread_local! {
+    static SURFACE_MESHER: std::cell::RefCell<cav_core::voxel::coarse::mesh::Mesher> =
+        std::cell::RefCell::new(cav_core::voxel::coarse::mesh::Mesher::new());
+}
+
+/// Makes one chunk (level 0) or coarse brick/surface of `world`, as wanted.
+fn make_one(
+    world: &World,
+    (level, key): Want,
+    use_cut: bool,
+    memo: Option<(&SharedCoarseMemo, usize, usize)>,
+) -> Made {
     cav_prof::span!(L2, "stream.make", u32::from(level));
     if level == 0 {
         match world.chunk(key) {
             Ok(chunk) => Made::Chunk(chunk.as_ref().map(ChunkCells::of)),
             Err(why) => Made::Refused(format!("chunk {:?} is not drawn: {why}", key.to_array())),
         }
-    } else {
+    } else if !use_cut {
         Made::Brick(world.brick(level, key))
+    } else {
+        let built = match memo {
+            Some((shared, max_b, max_p)) => shared.build_linked_surface(world, level, key, max_b, max_p),
+            None => {
+                let mut local_bricks = cav_core::voxel::coarse::CoarseCache::new();
+                let mut local_parents = BTreeMap::new();
+                SURFACE_MESHER.with(|mesher| {
+                    world.coarse_surface_linked_cached(
+                        level,
+                        key,
+                        &mut local_bricks,
+                        &mut local_parents,
+                        &mut mesher.borrow_mut(),
+                    )
+                })
+            }
+        };
+        match built {
+            Ok(Some((cb, surface))) => {
+                let brick = cb.to_brick().unwrap_or_else(|| cav_core::voxel::world::Brick::empty(level, key));
+                Made::Coarse(Some((Arc::new(brick), Arc::new(surface))))
+            }
+            Ok(None) => Made::Coarse(None),
+            Err(why) => {
+                Made::Refused(format!("coarse brick ({level}, {:?}) is not drawn: {why}", key.to_array()))
+            }
+        }
     }
 }
 
@@ -1311,7 +1825,9 @@ pub(crate) mod tests {
                 if s.pending() == 0 {
                     break;
                 }
-                s.step(1, 1.0);
+                if !s.step(1, 1.0) && !s.in_flight().is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             assert_eq!(s.pending(), 0, "descent must settle");
             (holes, overlaps, bad_balance, unready)

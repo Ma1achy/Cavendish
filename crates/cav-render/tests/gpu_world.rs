@@ -751,7 +751,8 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
     assert_ne!(drawn(&mut world, &frame, None), list);
 }
 
-/// The world of the seams' test: rolling ground of 16 m chunks, wide enough for its path.
+/// The world of the seams' test: rolling ground of 16 m chunks (`L1` 32 m smooth surfaces, `L2`
+/// 64 m smooth surfaces), wide enough for its path across 25 `L1 <-> L2` swaps.
 fn seam_world() -> (World, u64) {
     let spec = WorldSpec {
         pitch: 0.5,
@@ -765,10 +766,10 @@ fn seam_world() -> (World, u64) {
             kind: PieceKind::Terrain {
                 lo: [-700.0, -700.0],
                 hi: [2300.0, 700.0],
-                bottom: -4.0,
+                bottom: -8.0,
                 level: -1.0,
-                relief: 2.5,
-                wavelength: 45.0,
+                relief: 3.0,
+                wavelength: 24.0,
                 seed: 5,
             },
         }],
@@ -781,56 +782,85 @@ fn seam_world() -> (World, u64) {
     (World::new(&spec), spec.hash())
 }
 
-/// What a chunk or brick of the seams' test was made as (None: it has no matter).
-type Made = Option<(Option<Arc<ChunkCells>>, Option<Arc<Brick>>)>;
+/// What a coarse brick of the seams' test was made as (`None` when it holds no surface).
+type Made = Option<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>;
 
-/// What the camera of `v` wants of `world` (with the seams' outer hole layers), made or taken
-/// from `made`.
+/// Builds a `2:1`-balanced `L1` (`32 m` bricks) + `L2` (`64 m` bricks) smooth-surface partition
+/// around `v`'s eye, snapping the `L1 <-> L2` boundary every `64 m` (`x = 64 * j`) at `64 m..128 m`
+/// east of the camera (`d_end(L1) = 64 m`).
 fn seam_frame(
     world: &World,
     hash: u64,
     v: &ViewSpec,
+    memo: &mut cav_sim::world::coarse::CoarseSurfaceMemo,
+    mesher: &mut cav_core::voxel::coarse::mesh::Mesher,
     made: &mut std::collections::HashMap<(u8, ChunkKey), Made>,
-) -> WorldFrame {
+) -> (WorldFrame, Vec<(u8, ChunkKey)>) {
     let grid = world.grid;
     let extent = world.extent().unwrap();
-    let n = ring(4.0);
     let centre = lod_centre(v);
-    let count = level_count(&grid, &extent, centre, n);
+    let snapped_l1_x = 2 * ((centre.x / 32.0).floor() as i64).div_euclid(2);
+    let l2_hole_x = (snapped_l1_x / 2 - 2)..(snapped_l1_x / 2 + 2);
     let mut frame = WorldFrame {
         grid: Some(grid),
         colours: world.colours.clone(),
-        ring: n,
-        levels: count,
+        ring: 4,
+        levels: 3,
         extent: Some(extent),
         world: hash,
         ..WorldFrame::default()
     };
-    for level in levels(&grid, centre, n, count) {
-        for key in level.keys_with(grid.bricks_of(level.level, &extent), n, true) {
-            let got = made.entry((level.level, key)).or_insert_with(|| {
-                if level.level == 0 {
-                    world.chunk(key).unwrap().map(|c| (Some(Arc::new(ChunkCells::of(&c))), None))
+    let mut list = Vec::new();
+    for kx in (snapped_l1_x - 4)..(snapped_l1_x + 4) {
+        for ky in -4..4 {
+            for kz in -1..1 {
+                let key = ChunkKey::new(kx, ky, kz);
+                let got = made.entry((1, key)).or_insert_with(|| {
+                    world
+                        .coarse_surface_linked_cached(
+                            1,
+                            key,
+                            &mut memo.bricks,
+                            &mut memo.parent_surfaces,
+                            mesher,
+                        )
+                        .unwrap()
+                        .map(|(_, s)| Arc::new(s))
+                });
+                if let Some(surface) = got {
+                    frame.surfaces.insert((1, key), Arc::clone(surface));
                 } else {
-                    world.brick(level.level, key).map(|b| (None, Some(Arc::new(b))))
+                    frame.empty.insert((1, key));
                 }
-            });
-            match got {
-                Some((Some(cells), _)) => {
-                    frame.chunks.insert(key, Arc::clone(cells));
-                }
-                Some((_, Some(brick))) => {
-                    frame.bricks.insert((level.level, key), Arc::clone(brick));
-                }
-                _ => {}
+                list.push((1, key));
             }
         }
     }
-    frame
+    for kx in (snapped_l1_x / 2 - 8)..(snapped_l1_x / 2 + 8) {
+        for ky in -8..8 {
+            for kz in -1..1 {
+                if l2_hole_x.contains(&kx) && (-2..2).contains(&ky) {
+                    continue;
+                }
+                let key = ChunkKey::new(kx, ky, kz);
+                let got = made.entry((2, key)).or_insert_with(|| {
+                    // `L2` is the coarsest drawn level here (`parent == self`, unmorphed).
+                    world.coarse_surface(2, key, &mut memo.bricks, mesher).unwrap().map(Arc::new)
+                });
+                if let Some(surface) = got {
+                    frame.surfaces.insert((2, key), Arc::clone(surface));
+                } else {
+                    frame.empty.insert((2, key));
+                }
+                list.push((2, key));
+            }
+        }
+    }
+    (frame, list)
 }
 
-/// The seams' test camera: its eye at `x` east, 14 m up, looking east 20° down (the near ring's
-/// edge, 256 m ahead, in the picture; the horizon not).
+/// The seams' test camera: its eye at `x` east, 14 m up, looking east 20° down (the `L1 <-> L2`
+/// swap band, 64 m to 128 m ahead, in the middle of the picture; the horizon not).
 fn seam_view(x: f64, seams: cav_sim::world::clipmap::Seams, style: DrawStyle) -> ViewSpec {
     let (y, p) = (180f64.to_radians(), 20f64.to_radians());
     let dir = Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), p.sin());
@@ -877,77 +907,107 @@ fn masked_difference(a: &[u8], b: &[u8], mask: &[bool]) -> f64 {
 
 #[test]
 fn gpu_ring_seams_are_hidden() {
-    // SE1 (criterion in `docs/slices/S5.md` §7.16, written before measuring): over a path across 50
-    // snaps of the near ring (the eye 1 mm before and 1 mm after each), the mean frame difference in
-    // the bands (pixels within 6 of a change of level) with the dithered cross-fade is at most half
-    // of it with the rings cut; control: with the band measured from the snapped ring and ending on
-    // its edge, at least 0.8 of the cut rings' at the snap frames.
+    // SE1 / LT-6 (`docs/research/lod-transitions.md` §4.2, §6): over a path across 25 `L1 <-> L2`
+    // swaps (the eye 1 mm before and 1 mm after each `x = 64 * j` transition), the mean frame
+    // difference in the seam bands (pixels within 6 of a change of level) with CDLOD per-vertex
+    // geomorph (`morph_scale = 64.0`, reaching `m_1 == 1.0` across `[64 m, 128 m]`) is at most half
+    // of it with geomorph off (`Seams::Off`); control: mis-calibrating `morph_scale = 256.0` so the
+    // morph band starts past the swap edge (`d_start = 179.2 m > 128 m`) leaves the swap pop at
+    // least 0.8 of the unmorphed cut.
     use cav_sim::world::clipmap::Seams;
+    use cav_sim::world::lod_view::LodFrame;
     let gpu = gpu();
     let renderer = Renderer::new(&gpu);
     let (world, hash) = seam_world();
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
     let size = [320u32, 180u32];
-    let chunk = world.grid.chunk_side();
+    let mut memo = cav_sim::world::coarse::CoarseSurfaceMemo::default();
+    let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
     let mut made = std::collections::HashMap::new();
     let (_, store) = renderer.world_parts();
-    let render = |v: &ViewSpec, frame: &WorldFrame, snapped: bool, bands: bool| {
-        store.lock().unwrap().seams_on_the_snapped_edge = snapped;
-        let mut v = v.clone();
-        v.overlay.bands = bands;
-        let f = Frame {
-            scene: &scene,
-            view: &v,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: Some(frame),
-            lod: None,
+    let render =
+        |v: &ViewSpec, frame: &WorldFrame, list: &[(u8, ChunkKey)], morph_scale: f32, bands: bool| {
+            store.lock().unwrap().morph_scale_override = Some(morph_scale);
+            let mut v = v.clone();
+            v.overlay.bands = bands;
+            let lod = LodFrame { list: Some(list.to_vec()), ..LodFrame::default() };
+            let f = Frame {
+                scene: &scene,
+                view: &v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(frame),
+                lod: Some(&lod),
+            };
+            renderer.render_rgba(&gpu, f, size).unwrap()
         };
-        renderer.render_rgba(&gpu, f, size).unwrap()
-    };
-    let (mut cut, mut dithered, mut control) = (0.0, 0.0, 0.0);
-    let (mut cut_ms, mut dither_ms) = (0.0, 0.0);
+    let steps = 25u32;
+    let (mut cut, mut morphed, mut control) = (0.0, 0.0, 0.0);
+    let (mut cut_ms, mut morph_ms) = (0.0, 0.0);
     let started = std::time::Instant::now();
-    for j in 1..=50 {
-        let x = 2.0 * chunk * f64::from(j);
+    for j in 1..=steps {
+        let x = 64.0 * f64::from(j);
         let eyes = [x - 1e-3, x + 1e-3];
-        let frames: Vec<WorldFrame> = eyes
+        let frames: Vec<(WorldFrame, Vec<(u8, ChunkKey)>)> = eyes
             .iter()
-            .map(|&e| seam_frame(&world, hash, &seam_view(e, Seams::Dither, DrawStyle::Shaded), &mut made))
+            .map(|&e| {
+                seam_frame(
+                    &world,
+                    hash,
+                    &seam_view(e, Seams::Dither, DrawStyle::Shaded),
+                    &mut memo,
+                    &mut mesher,
+                    &mut made,
+                )
+            })
             .collect();
         // The bands: near where the flat, level-tinted picture changes colour, before or after.
         let mut mask = vec![false; (size[0] * size[1]) as usize];
         for (k, &e) in eyes.iter().enumerate() {
-            let tinted = render(&seam_view(e, Seams::Off, DrawStyle::Flat), &frames[k], false, true);
+            let tinted =
+                render(&seam_view(e, Seams::Off, DrawStyle::Flat), &frames[k].0, &frames[k].1, 64.0, true);
             near_changes(&tinted, size, &mut mask);
         }
-        let pair = |seams: Seams, snapped: bool, ms: &mut f64| {
+        let pair = |seams: Seams, morph_scale: f32, ms: &mut f64| {
             let timed = std::time::Instant::now();
-            let a = render(&seam_view(eyes[0], seams, DrawStyle::Shaded), &frames[0], snapped, false);
-            let b = render(&seam_view(eyes[1], seams, DrawStyle::Shaded), &frames[1], snapped, false);
+            let a = render(
+                &seam_view(eyes[0], seams, DrawStyle::Shaded),
+                &frames[0].0,
+                &frames[0].1,
+                morph_scale,
+                false,
+            );
+            let b = render(
+                &seam_view(eyes[1], seams, DrawStyle::Shaded),
+                &frames[1].0,
+                &frames[1].1,
+                morph_scale,
+                false,
+            );
             *ms += timed.elapsed().as_secs_f64() * 1e3 / 2.0;
             masked_difference(&a, &b, &mask)
         };
-        cut += pair(Seams::Off, false, &mut cut_ms);
-        dithered += pair(Seams::Dither, false, &mut dither_ms);
-        control += pair(Seams::Dither, true, &mut 0.0);
+        cut += pair(Seams::Off, 64.0, &mut cut_ms);
+        morphed += pair(Seams::Dither, 64.0, &mut morph_ms);
+        control += pair(Seams::Dither, 256.0, &mut 0.0);
     }
-    store.lock().unwrap().seams_on_the_snapped_edge = false;
-    let (cut, dithered, control) = (cut / 50.0, dithered / 50.0, control / 50.0);
+    store.lock().unwrap().morph_scale_override = None;
+    let n = f64::from(steps);
+    let (cut, morphed, control) = (cut / n, morphed / n, control / n);
     eprintln!(
-        "SE1: mean difference in the bands over 50 snaps: cut {cut:.3}, dithered {dithered:.3} ({:.3} of cut), \
-         control {control:.3} ({:.3} of cut); a frame (render and read back, 320x180): cut {:.1} ms, dithered {:.1} ms; {:.1} s",
-        dithered / cut,
+        "SE1/LT-6: mean difference in the bands over {steps} L1<->L2 swaps: cut {cut:.3}, morphed {morphed:.3} ({:.3} of cut), \
+         control {control:.3} ({:.3} of cut); a frame (render and read back, 320x180): cut {:.1} ms, morphed {:.1} ms; {:.1} s",
+        morphed / cut,
         control / cut,
-        cut_ms / 50.0,
-        dither_ms / 50.0,
+        cut_ms / n,
+        morph_ms / n,
         started.elapsed().as_secs_f64()
     );
-    assert!(cut > 0.0, "the cut rings pop at their snaps");
-    assert!(dithered <= 0.5 * cut, "dithered {dithered} against cut {cut}");
+    assert!(cut > 0.0, "the unmorphed swaps pop at their transitions");
+    assert!(morphed <= 0.5 * cut, "morphed {morphed} against cut {cut}");
     assert!(control >= 0.8 * cut, "the control {control} against cut {cut}");
 }
 

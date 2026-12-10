@@ -704,3 +704,406 @@ fn a_fraction_that_is_not_a_number_is_air() {
     assert!(bad == at(0.0), "not a number is air");
     assert!(bad != at(0.9), "control: matter there changes the surface");
 }
+
+/// Explicit IEEE-754 single-precision (`wasm32` `f32.add/sub/mul/div/sqrt/min/max`) step-by-step
+/// reference evaluator for `morph_factor_raw`, forcing every intermediate subexpression through an
+/// `f32` black-box boundary so x87/FMA contraction cannot alter a single bit.
+fn wasm32_f32_morph_ref(pos: [f32; 3], eye: [f32; 3], cell: f32, scale: f32) -> f32 {
+    use std::hint::black_box;
+    if black_box(scale) <= 0.0f32 {
+        return 0.0f32;
+    }
+    let dx = black_box(black_box(pos[0]) - black_box(eye[0]));
+    let dy = black_box(black_box(pos[1]) - black_box(eye[1]));
+    let dz = black_box(black_box(pos[2]) - black_box(eye[2]));
+    let dx2 = black_box(dx * dx);
+    let dy2 = black_box(dy * dy);
+    let dz2 = black_box(dz * dz);
+    let sum_xy = black_box(dx2 + dy2);
+    let sum = black_box(sum_xy + dz2);
+    let d = black_box(sum.sqrt());
+    let b0 = black_box(1.25f32 * black_box(scale));
+    let b = black_box(b0 * black_box(cell));
+    let a = black_box(0.75f32 * b);
+    let span = black_box(b - a);
+    if span <= 0.0f32 {
+        return 0.0f32;
+    }
+    let num = black_box(d - a);
+    let raw = black_box(num / span);
+    let lo = if raw > 0.0f32 { raw } else { 0.0f32 };
+    let t = black_box(if lo < 1.0f32 { lo } else { 1.0f32 });
+    let t2 = black_box(t * t);
+    let two_t = black_box(2.0f32 * t);
+    let three_minus = black_box(3.0f32 - two_t);
+    black_box(t2 * three_minus)
+}
+
+#[test]
+fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_faces() {
+    use super::{
+        evaluate_packed_vertex, morph_factor_raw, morph_range, neighbour_27_bit, touch_27_mask,
+        vertex_face_mask,
+    };
+
+    // 1. Overlapping range & monotonic 0-ULP parity against explicit wasm32 IEEE-754 op-by-op reference.
+    let scale = 1318.0f32; // 1080p 55° FoV, tau = 1 px
+    let eye = [-12.5f32, 7.25f32, 3.75f32];
+    for level in 1..=5u32 {
+        let cell = 0.2f32 * (1u32 << level) as f32;
+        let (a_k, b_k) = morph_range(cell, scale);
+        let (a_next, _) = morph_range(2.0 * cell, scale);
+        // Every refinable parent P at level + 1 has E(P) >= cell, so coarsening occurs at d >= 1.25 * scale * cell = b_k,
+        // and P's own morph start a_{k+1} exceeds b_k + parent brick 3D diagonal.
+        let parent_diag = (3.0f32).sqrt() * 64.0 * cell;
+        assert!(a_k < b_k && b_k + parent_diag < a_next, "level {level}: [{a_k}, {b_k}] vs next {a_next}");
+        assert_eq!(morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, cell, scale), 1.0);
+        assert_eq!(morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, 2.0 * cell, scale), 0.0);
+
+        // Control (i): a non-overlapping late morph window `b_late = 1.6 * scale * cell` has m < 1 at coarsen distance `b_k`.
+        let m_late = morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, cell * (1.6 / 1.25), scale);
+        assert!(m_late < 1.0, "control: late morph window must fail m == 1 at swap (got {m_late})");
+
+        let mut prev = 0.0f32;
+        for step in 0..=400u32 {
+            let dist = (step as f32 / 400.0) * (1.4 * b_k);
+            let pos = [eye[0] + 0.6 * dist, eye[1] - 0.48 * dist, eye[2] + 0.64 * dist];
+            let got = morph_factor_raw(pos, eye, cell, scale);
+            let wasm = wasm32_f32_morph_ref(pos, eye, cell, scale);
+            assert_eq!(got.to_bits(), wasm.to_bits(), "ulp drift at step {step}: {got} vs {wasm}");
+            assert!(got >= prev, "non-monotonic morph: {got} < {prev}");
+            prev = got;
+        }
+    }
+
+    // 2. Verify `touch_27_mask` bit-product formula matches brute-force 27-neighbour enumeration for all 64 face masks.
+    for mask in 0..64u8 {
+        let got = touch_27_mask(mask);
+        let mut expected = 0u32;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let ok_x = dx == 0 || (dx == -1 && mask & 1 != 0) || (dx == 1 && mask & 2 != 0);
+                    let ok_y = dy == 0 || (dy == -1 && mask & 4 != 0) || (dy == 1 && mask & 8 != 0);
+                    let ok_z = dz == 0 || (dz == -1 && mask & 16 != 0) || (dz == 1 && mask & 32 != 0);
+                    if ok_x && ok_y && ok_z {
+                        expected |= neighbour_27_bit([dx, dy, dz]);
+                    }
+                }
+            }
+        }
+        assert_eq!(got, expected, "touch_27_mask mismatch for mask {mask:#08b}");
+    }
+
+    // 3. 0-ULP shared `1:1` boundary face parity across even/odd brick boundary (`key.x = 1` vs `key.x = 2`).
+    let h = |x: f64, y: f64| 15.4 + 0.17 * (x - 64.0) - 0.11 * (y - 16.0) + 2.3 * ((x * 0.07).cos());
+    let make = |lvl: u8, k: ChunkKey| {
+        let s = f64::from(1u32 << lvl);
+        column_field(lvl, k, &|x, y| h(s * x, s * y) / s)
+    };
+    let b1 = make(0, ChunkKey::new(1, 0, 0));
+    let b2 = make(0, ChunkKey::new(2, 0, 0));
+    let b0 = make(0, ChunkKey::new(0, 0, 0));
+    let b3 = make(0, ChunkKey::new(3, 0, 0));
+    let p0 = make(1, ChunkKey::new(0, 0, 0));
+    let p1 = make(1, ChunkKey::new(1, 0, 0));
+    let mp0 = surface_mesh(&Neighbourhood::alone(&p0).with([1, 0, 0], &p1), &COLOURS);
+    let mp1 = surface_mesh(&Neighbourhood::alone(&p1).with([-1, 0, 0], &p0), &COLOURS);
+    let mut m1 =
+        surface_mesh(&Neighbourhood::alone(&b1).with([-1, 0, 0], &b0).with([1, 0, 0], &b2), &COLOURS);
+    let mut m2 =
+        surface_mesh(&Neighbourhood::alone(&b2).with([-1, 0, 0], &b1).with([1, 0, 0], &b3), &COLOURS);
+    m1.link_parents(&[&mp0, &mp1]);
+    m2.link_parents(&[&mp1, &mp0]);
+
+    let gpu1 = m1.pack_gpu();
+    let gpu2 = m2.pack_gpu();
+    let cell_m = 0.4f32;
+    let x_lo1 = (32.0f64 * 0.4 - 19.37) as f32;
+    let x_shared = (64.0f64 * 0.4 - 19.37) as f32;
+    let x_hi2 = (96.0f64 * 0.4 - 19.37) as f32;
+    let y_lo = (-7.13f64) as f32;
+    let y_hi = (32.0f64 * 0.4 - 7.13) as f32;
+    let z_lo = (-3.41f64) as f32;
+    let z_hi = (32.0f64 * 0.4 - 3.41) as f32;
+
+    let mut shared_checked = 0usize;
+    let mut unanchored_ulp_drifts = 0usize;
+    let map2: std::collections::HashMap<[i8; 3], usize> =
+        m2.vertices.iter().enumerate().filter(|(_, v)| v.cell[0] == -1).map(|(i, v)| (v.cell, i)).collect();
+    for (i1, v1) in m1.vertices.iter().enumerate().filter(|(_, v)| v.cell[0] == 31) {
+        let Some(&i2) = map2.get(&[-1, v1.cell[1], v1.cell[2]]) else { continue };
+        let v2 = &m2.vertices[i2];
+        assert_eq!(vertex_face_mask(v1.cell) & 2, 2);
+        assert_eq!(vertex_face_mask(v2.cell) & 1, 1);
+        for fixed in [None, Some(0.0), Some(0.25), Some(0.5), Some(0.75), Some(1.0)] {
+            let (p1_eval, mf1) = evaluate_packed_vertex(
+                &gpu1[i1],
+                [x_lo1, y_lo, z_lo, cell_m],
+                [x_shared, y_hi, z_hi],
+                eye,
+                scale,
+                0,
+                0,
+                fixed,
+                false,
+            );
+            let (p2_eval, mf2) = evaluate_packed_vertex(
+                &gpu2[i2],
+                [x_shared, y_lo, z_lo, cell_m],
+                [x_hi2, y_hi, z_hi],
+                eye,
+                scale,
+                0,
+                0,
+                fixed,
+                false,
+            );
+            assert_eq!(mf1.to_bits(), mf2.to_bits());
+            assert_eq!(
+                p1_eval.map(f32::to_bits),
+                p2_eval.map(f32::to_bits),
+                "shared face vertex {:?} drifted by >= 1 ULP at m={fixed:?}: {p1_eval:?} vs {p2_eval:?}",
+                v1.cell
+            );
+            shared_checked += 1;
+        }
+        // Control (ii): unanchored evaluation (`x_lo1 + v1.position[0] * cell_m` vs `x_shared + v2.position[0] * cell_m`).
+        let unanchored_1 = x_lo1 + v1.position[0] * cell_m;
+        let unanchored_2 = x_shared + v2.position[0] * cell_m;
+        if unanchored_1.to_bits() != unanchored_2.to_bits() {
+            unanchored_ulp_drifts += 1;
+        }
+    }
+    assert!(shared_checked >= 150, "expected >= 150 shared-face checks, got {shared_checked}");
+    assert!(
+        unanchored_ulp_drifts > 0,
+        "control: unanchored f32 evaluation across brick face must exhibit >= 1 ULP drift"
+    );
+}
+
+#[test]
+fn lt6_slivers_below_1e_4_cell_squared_are_collapsed_and_control_keeps_them() {
+    use super::{SLIVER_AREA_CELL2, triangle_area};
+
+    // A brick with a grid-grazing sample (`fraction = 0.5004`, just above `DRAW_FRACTION = 0.5`) beside a hill + box.
+    let mut brick = field(0, ChunkKey::new(0, 0, 0), &|p| {
+        p[2] < 10.0 + 0.15 * p[0]
+            || ((12.2..20.8).contains(&p[0]) && (12.2..20.8).contains(&p[1]) && p[2] < 16.4)
+    });
+    brick.fraction[index([8, 8, 22])] = 0.5004;
+
+    let clean = Mesher::new().mesh(&Neighbourhood::alone(&brick), &COLOURS);
+    let count_slivers = |m: &SurfaceMesh| -> usize {
+        m.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| {
+                triangle_area(
+                    m.vertices[t[0] as usize].position,
+                    m.vertices[t[1] as usize].position,
+                    m.vertices[t[2] as usize].position,
+                ) < SLIVER_AREA_CELL2
+            })
+            .count()
+    };
+    let clean_slivers = count_slivers(&clean);
+    assert_eq!(clean_slivers, 0, "LT-6: expected 0 slivers (< 1e-4 cell²), got {clean_slivers}");
+
+    let mut raw_mesher = Mesher::new();
+    raw_mesher.keep_slivers = true;
+    let raw = raw_mesher.mesh(&Neighbourhood::alone(&brick), &COLOURS);
+    let raw_slivers = count_slivers(&raw);
+    assert!(raw_slivers > 0, "control: keep_slivers = true must retain >= 1 grazed sliver");
+}
+
+#[test]
+fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
+    use super::{evaluate_packed_vertex, neighbour_27_bit};
+
+    // Build a 2:1 cut across X = 64 fine cells (`Coarse` at level 1 key (0, 0, 0) covering x ∈ [0, 64),
+    // and the four touching `Fine` siblings at level 0 keys (2, oy, oz) for oy, oz ∈ {0, 1} covering x ∈ [64, 96)).
+    // Include a curved hill + box + a thin 1-fine-cell ridge crossing X = 64 (`FLAG_NO_PARENT` stitch exercise).
+    let shape = |p: [f64; 3]| -> bool {
+        let base = p[2] < 22.0 + 5.5 * ((p[0] - 64.0) * 0.06).sin() * ((p[1] - 32.0) * 0.07).cos();
+        let boxed = (54.3..74.6).contains(&p[0]) && (20.2..43.7).contains(&p[1]) && p[2] < 31.4;
+        let thin_fin =
+            (58.0..70.0).contains(&p[0]) && (10.1..11.0).contains(&p[1]) && (28.1..29.0).contains(&p[2]);
+        base || boxed || thin_fin
+    };
+    let make_l1 = |kx: i64, ky: i64, kz: i64| {
+        field(1, ChunkKey::new(kx, ky, kz), &|p| shape([2.0 * p[0], 2.0 * p[1], 2.0 * p[2]]))
+    };
+    let make_l0 = |kx: i64, ky: i64, kz: i64| field(0, ChunkKey::new(kx, ky, kz), &shape);
+
+    let mut l1_bricks = std::collections::BTreeMap::new();
+    for kz in -1..=1 {
+        for ky in -1..=1 {
+            for kx in -1..=2 {
+                l1_bricks.insert(ChunkKey::new(kx, ky, kz), make_l1(kx, ky, kz));
+            }
+        }
+    }
+    let mesh_l1 = |key: ChunkKey| -> SurfaceMesh {
+        let c = &l1_bricks[&key];
+        let mut hood = Neighbourhood::alone(c);
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if (dx, dy, dz) != (0, 0, 0)
+                        && let Some(nb) = l1_bricks.get(&ChunkKey::new(
+                            key.x + i64::from(dx),
+                            key.y + i64::from(dy),
+                            key.z + i64::from(dz),
+                        ))
+                    {
+                        hood = hood.with([dx, dy, dz], nb);
+                    }
+                }
+            }
+        }
+        surface_mesh(&hood, &COLOURS)
+    };
+    let coarse_left = mesh_l1(ChunkKey::new(0, 0, 0));
+    let parent_right = mesh_l1(ChunkKey::new(1, 0, 0));
+
+    let mut l0_bricks = std::collections::BTreeMap::new();
+    for kz in -1..=2 {
+        for ky in -1..=2 {
+            for kx in 1..=3 {
+                l0_bricks.insert(ChunkKey::new(kx, ky, kz), make_l0(kx, ky, kz));
+            }
+        }
+    }
+    let mut fine_meshes = Vec::new();
+    for oz in 0..=1i64 {
+        for oy in 0..=1i64 {
+            let key = ChunkKey::new(2, oy, oz);
+            let c = &l0_bricks[&key];
+            let mut hood = Neighbourhood::alone(c);
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if (dx, dy, dz) != (0, 0, 0)
+                            && let Some(nb) = l0_bricks.get(&ChunkKey::new(
+                                key.x + i64::from(dx),
+                                key.y + i64::from(dy),
+                                key.z + i64::from(dz),
+                            ))
+                        {
+                            hood = hood.with([dx, dy, dz], nb);
+                        }
+                    }
+                }
+            }
+            let mut fm = surface_mesh(&hood, &COLOURS);
+            fm.link_parents(&[&parent_right, &coarse_left]);
+            fm.build_coarse_stitches(0, Some(&coarse_left)); // face 0 = -X facing `coarse_left`
+            fine_meshes.push(fm);
+        }
+    }
+
+    // Count uncancelled internal seam edges lying inside the interior slab `x ∈ [62.0, 66.0], y ∈ [3.0, 61.0], z ∈ [3.0, 61.0]`
+    // (covering the entire 2:1 `X = 64` seam and the `Y = 32` / `Z = 32` 1:1 sibling seams while excluding the outer test box border).
+    let count_seam_defects = |fixed_m: Option<f32>, force_zero: bool, with_stitches: bool| -> usize {
+        let quant = |p: [f32; 3]| -> [i64; 3] { p.map(|x| (f64::from(x) * 2048.0).round() as i64) };
+        let mut edges: std::collections::BTreeMap<([i64; 3], [i64; 3]), i32> =
+            std::collections::BTreeMap::new();
+        let eye = [80.0f32, 32.0f32, 40.0f32];
+        let scale = 40.0f32;
+
+        // Evaluate `coarse_left` (level 1, cell = 2.0, lo = [0, 0, 0], hi = [64, 64, 64]; +X neighbour is finer!).
+        let c_packed = coarse_left.pack_gpu();
+        let c_finer_mask = neighbour_27_bit([1, 0, 0]);
+        let c_indices = coarse_left.active_indices(0, 1 << 1, with_stitches, false);
+        let c_pos: Vec<[f32; 3]> = c_packed
+            .iter()
+            .map(|w| {
+                evaluate_packed_vertex(
+                    w,
+                    [0.0, 0.0, 0.0, 2.0],
+                    [64.0, 64.0, 64.0],
+                    eye,
+                    scale,
+                    0,
+                    c_finer_mask,
+                    fixed_m,
+                    force_zero,
+                )
+                .0
+            })
+            .collect();
+        for t in c_indices.as_chunks::<3>().0 {
+            let k = [quant(c_pos[t[0] as usize]), quant(c_pos[t[1] as usize]), quant(c_pos[t[2] as usize])];
+            if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+                continue;
+            }
+            for e in 0..3 {
+                *edges.entry((k[e], k[(e + 1) % 3])).or_insert(0) += 1;
+            }
+        }
+
+        // Evaluate all 4 `fine_meshes` (level 0, cell = 1.0, -X neighbour is coarser!).
+        let f_coarser_mask = neighbour_27_bit([-1, 0, 0])
+            | neighbour_27_bit([-1, -1, 0])
+            | neighbour_27_bit([-1, 1, 0])
+            | neighbour_27_bit([-1, 0, -1])
+            | neighbour_27_bit([-1, 0, 1])
+            | neighbour_27_bit([-1, -1, -1])
+            | neighbour_27_bit([-1, 1, -1])
+            | neighbour_27_bit([-1, -1, 1])
+            | neighbour_27_bit([-1, 1, 1]);
+        for fm in &fine_meshes {
+            let f_packed = fm.pack_gpu();
+            let lo = [fm.key.x as f32 * 32.0, fm.key.y as f32 * 32.0, fm.key.z as f32 * 32.0, 1.0];
+            let hi =
+                [(fm.key.x + 1) as f32 * 32.0, (fm.key.y + 1) as f32 * 32.0, (fm.key.z + 1) as f32 * 32.0];
+            let f_indices = fm.active_indices(1 << 0, 0, with_stitches, false);
+            let f_pos: Vec<[f32; 3]> = f_packed
+                .iter()
+                .map(|w| {
+                    evaluate_packed_vertex(w, lo, hi, eye, scale, f_coarser_mask, 0, fixed_m, force_zero).0
+                })
+                .collect();
+            for t in f_indices.as_chunks::<3>().0 {
+                let k =
+                    [quant(f_pos[t[0] as usize]), quant(f_pos[t[1] as usize]), quant(f_pos[t[2] as usize])];
+                if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+                    continue;
+                }
+                for e in 0..3 {
+                    *edges.entry((k[e], k[(e + 1) % 3])).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let in_seam_zone = |q: [i64; 3]| -> bool {
+            let p = q.map(|v| v as f64 / 2048.0);
+            (60.0..=68.0).contains(&p[0]) && (3.0..=61.0).contains(&p[1]) && (3.0..=61.0).contains(&p[2])
+        };
+        edges
+            .iter()
+            .filter(|&(&(a, b), &fwd)| {
+                let rev = edges.get(&(b, a)).copied().unwrap_or(0);
+                fwd != rev && in_seam_zone(a) && in_seam_zone(b)
+            })
+            .count()
+    };
+
+    for fixed in [Some(0.0), Some(0.25), Some(0.5), Some(0.75), Some(1.0), None] {
+        let defects = count_seam_defects(fixed, false, true);
+        assert_eq!(defects, 0, "LT-6: 2:1 seam had {defects} open/T-junction edges at m = {fixed:?}");
+    }
+
+    // Control (a): forcing face morph to 0 on the shared 2:1 face cracks the seam across curved/sloped relief.
+    let cracked_face_zero = count_seam_defects(Some(0.0), true, false);
+    assert!(cracked_face_zero > 0, "control: forcing face morph to 0 on 2:1 face must crack the seam");
+
+    // Control (c): turning off `coarse_stitches` leaves the 1-fine-cell `FLAG_NO_PARENT` fin open at the 2:1 face.
+    let unstitched = count_seam_defects(Some(0.5), false, false);
+    assert!(
+        unstitched > 0,
+        "control: disabling coarse_stitches on thin/non-manifold 2:1 step must leave open edges"
+    );
+}

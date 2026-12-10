@@ -284,3 +284,249 @@ fn a_world_brick_has_a_surface_mesh_with_parent_links() {
     }
     assert!(linked_any, "no vertex found its parent");
 }
+
+#[test]
+fn lt6_world_multilevel_cut_is_a_closed_sliver_free_manifold_across_all_morphs() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use cav_core::Vec3;
+    use cav_core::voxel::coarse::mesh::{
+        Mesher, SLIVER_AREA_CELL2, SurfaceMesh, evaluate_packed_vertex, neighbour_27_bit, triangle_area,
+    };
+
+    use crate::world::clipmap::ancestor;
+    use crate::world::cut::CutSource;
+    use crate::world::handover::unbalanced;
+
+    // Multi-feature finite world spanning 64 × 64 m (4 × 4 L1 bricks = 2 × 2 L2 bricks = 1 L3 brick)
+    // with 6 m terrain relief (hill), two sharp touching boxes (pinch edge), and a bridge-like beam.
+    let mut wspec = world_of(
+        0.25,
+        vec![
+            PieceSpec {
+                label: "hill".into(),
+                material: 0,
+                kind: PieceKind::Terrain {
+                    lo: [-52.0, -52.0],
+                    hi: [52.0, 52.0],
+                    bottom: -4.0,
+                    level: 1.5,
+                    relief: 4.5,
+                    wavelength: 18.0,
+                    seed: 11,
+                },
+            },
+            PieceSpec {
+                label: "block-a".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [28.0, 28.0, 4.0], size: [8.0, 8.0, 6.0] },
+            },
+            PieceSpec {
+                label: "block-b-pinch".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [36.0, 36.0, 4.0], size: [8.0, 8.0, 6.0] },
+            },
+            PieceSpec {
+                label: "beam".into(),
+                material: 2,
+                kind: PieceKind::Box { centre: [0.0, 20.0, 3.2], size: [18.0, 0.9, 0.9] },
+            },
+        ],
+    );
+    wspec.materials = vec![
+        MaterialSpec::plain("soil", 1800.0, "#78b45a"),
+        MaterialSpec::plain("concrete", 2400.0, "#c8bebb"),
+        MaterialSpec::plain("timber", 800.0, "#964b32"),
+    ];
+    let world = Arc::new(World::new(&wspec));
+
+    // Build a 26-neighbour 2:1-balanced 3-level coarse octree partition (`L1`, `L2`, `L3`):
+    // refine L3 `(0, 0, 0)` and `(0, 0, -1)` into L2 bricks, refine L2 `(1, 1, 0)` into 8 L1
+    // bricks (straddling `block-a`/`block-b-pinch` and hills across `L1 <-> L2`), and keep the
+    // remaining 6 L3 roots at L3 (straddling `beam` and hills across `L2 <-> L3`).
+    let live = crate::world::live_cut::LiveCut::new(Arc::clone(&world)).expect("non-empty world");
+    let tree = live.tree();
+    let mut balanced_drawn: BTreeSet<(u8, ChunkKey)> = BTreeSet::new();
+    for rk in tree.roots() {
+        balanced_drawn.insert((tree.top_level(), rk));
+    }
+    let split_node = |set: &mut BTreeSet<(u8, ChunkKey)>, node: (u8, ChunkKey)| {
+        if set.remove(&node) && node.0 > 1 {
+            let cl = node.0 - 1;
+            for dz in 0..2 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let ck = ChunkKey::new(2 * node.1.x + dx, 2 * node.1.y + dy, 2 * node.1.z + dz);
+                        if world.reaches_brick(cl, ck) {
+                            set.insert((cl, ck));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    while balanced_drawn.iter().any(|&(l, _)| l > 3) {
+        let hi: Vec<_> = balanced_drawn.iter().copied().filter(|&(l, _)| l > 3).collect();
+        for n in hi {
+            split_node(&mut balanced_drawn, n);
+        }
+    }
+    // Create an unbalanced L1 <-> L3 control partition first by splitting `(3, (0, 0, 0))` -> `(2, (0, 0, 0))` -> L1
+    // without splitting face-adjacent `(3, (-1, 0, 0))` / `(3, (0, -1, 0))`!
+    let mut unbalanced_drawn = balanced_drawn.clone();
+    split_node(&mut unbalanced_drawn, (3, ChunkKey::new(0, 0, 0)));
+    split_node(&mut unbalanced_drawn, (2, ChunkKey::new(0, 0, 0)));
+
+    // Balance `balanced_drawn` across all 26 neighbours (`L1`, `L2`, `L3` all active simultaneously).
+    split_node(&mut balanced_drawn, (3, ChunkKey::new(0, 0, 0)));
+    split_node(&mut balanced_drawn, (3, ChunkKey::new(0, 0, -1)));
+    split_node(&mut balanced_drawn, (2, ChunkKey::new(1, 1, 0)));
+
+    let bal_vec: Vec<_> = balanced_drawn.iter().copied().collect();
+    let unbal_vec: Vec<_> = unbalanced_drawn.iter().copied().collect();
+    assert_eq!(unbalanced(&tree, &bal_vec), 0, "balanced partition must satisfy 2:1 rule");
+    assert!(unbalanced(&tree, &unbal_vec) > 0, "control: unbalanced partition must violate 2:1 rule");
+    assert!(
+        bal_vec.iter().any(|&(l, _)| l == 1)
+            && bal_vec.iter().any(|&(l, _)| l == 2)
+            && bal_vec.iter().any(|&(l, _)| l == 3),
+        "partition must exercise L1, L2 and L3 simultaneously: {bal_vec:?}"
+    );
+
+    // Build linked smooth `SurfaceMesh`es for all nodes in both partitions and check `0` slivers (< 1e-4 cell²).
+    let mut cache = CoarseCache::new();
+    let mut parents = BTreeMap::new();
+    let mut mesher = Mesher::new();
+    let mut meshes: BTreeMap<(u8, ChunkKey), SurfaceMesh> = BTreeMap::new();
+    for &node in balanced_drawn.iter().chain(unbalanced_drawn.iter()) {
+        if meshes.contains_key(&node) {
+            continue;
+        }
+        if let Some((_, m)) =
+            world.coarse_surface_linked_cached(node.0, node.1, &mut cache, &mut parents, &mut mesher).unwrap()
+        {
+            for t in m.indices.as_chunks::<3>().0 {
+                let area = triangle_area(
+                    m.vertices[t[0] as usize].position,
+                    m.vertices[t[1] as usize].position,
+                    m.vertices[t[2] as usize].position,
+                );
+                assert!(area >= SLIVER_AREA_CELL2, "LT-6 sliver {area} < {SLIVER_AREA_CELL2} in {node:?}");
+            }
+            meshes.insert(node, m);
+        }
+    }
+
+    let holder_level = |set: &BTreeSet<(u8, ChunkKey)>, level: u8, key: ChunkKey| -> Option<u8> {
+        for to in 1..=4u8 {
+            if to >= level && set.contains(&(to, ancestor(level, key, to))) {
+                return Some(to);
+            }
+        }
+        // Check if refined to finer level `< level`:
+        set.iter().filter(|&&(fl, fk)| fl < level && ancestor(fl, fk, level) == key).map(|&(fl, _)| fl).min()
+    };
+
+    let count_open_edges = |partition: &BTreeSet<(u8, ChunkKey)>,
+                            fixed_m: Option<f32>,
+                            force_face_zero: bool,
+                            with_stitches: bool|
+     -> usize {
+        let quant = |p: [f32; 3]| -> [i64; 3] { p.map(|x| (f64::from(x) * 4096.0).round() as i64) };
+        let mut edge_map: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+        let origin = Vec3::ZERO;
+        let eye = [6.5f32, 5.25f32, 9.0f32];
+        let scale = 65.0f32;
+        const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+
+        for &(level, key) in partition {
+            let Some(m) = meshes.get(&(level, key)) else { continue };
+            let mut coarser_27 = 0u32;
+            let mut finer_27 = 0u32;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if (dx, dy, dz) == (0, 0, 0) {
+                            continue;
+                        }
+                        let nk = ChunkKey::new(
+                            key.x + i64::from(dx),
+                            key.y + i64::from(dy),
+                            key.z + i64::from(dz),
+                        );
+                        if let Some(nl) = holder_level(partition, level, nk) {
+                            if nl > level {
+                                coarser_27 |= neighbour_27_bit([dx, dy, dz]);
+                            } else if nl < level {
+                                finer_27 |= neighbour_27_bit([dx, dy, dz]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut coarse_face = 0u8;
+            let mut finer_face = 0u8;
+            for (f, d) in AROUND.iter().enumerate() {
+                let nk =
+                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+                if let Some(nl) = holder_level(partition, level, nk) {
+                    if nl > level {
+                        coarse_face |= 1u8 << f;
+                    } else if nl < level && nl == 0 {
+                        finer_face |= 1u8 << f;
+                    }
+                }
+            }
+
+            let lo = world.grid.brick_lo_from(level, key, origin);
+            let hi = world.grid.brick_lo_from(level, ChunkKey::new(key.x + 1, key.y + 1, key.z + 1), origin);
+            let cell = (world.grid.pitch * f64::from(1u32 << level)) as f32;
+            let packed = m.pack_gpu();
+            let pos: Vec<[f32; 3]> = packed
+                .iter()
+                .map(|w| {
+                    evaluate_packed_vertex(
+                        w,
+                        [lo.x as f32, lo.y as f32, lo.z as f32, cell],
+                        [hi.x as f32, hi.y as f32, hi.z as f32],
+                        eye,
+                        scale,
+                        coarser_27,
+                        finer_27,
+                        fixed_m,
+                        force_face_zero,
+                    )
+                    .0
+                })
+                .collect();
+            let indices = m.active_indices(coarse_face, finer_face, with_stitches, false);
+            for t in indices.as_chunks::<3>().0 {
+                let k = [quant(pos[t[0] as usize]), quant(pos[t[1] as usize]), quant(pos[t[2] as usize])];
+                if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+                    continue;
+                }
+                for e in 0..3 {
+                    *edge_map.entry((k[e], k[(e + 1) % 3])).or_insert(0) += 1;
+                }
+            }
+        }
+        edge_map.iter().filter(|&(&(a, b), &fwd)| fwd != edge_map.get(&(b, a)).copied().unwrap_or(0)).count()
+    };
+
+    for fixed in [Some(0.0), Some(0.25), Some(0.5), Some(0.75), Some(1.0), None] {
+        let open = count_open_edges(&balanced_drawn, fixed, false, true);
+        assert_eq!(
+            open, 0,
+            "LT-6: multi-level L1+L2+L3 world surface had {open} open boundary/T-junction edges at m = {fixed:?}"
+        );
+    }
+
+    // Control 1: forcing face morph to 0 cracks the 2:1 seams.
+    let open_face_zero = count_open_edges(&balanced_drawn, Some(0.0), true, false);
+    assert!(open_face_zero > 0, "control: forcing 2:1 face morph to 0 must crack the world surface");
+
+    // Control 2: turning off 2:1 balance (`L1 <-> L3` 2-level step) leaves open seam edges.
+    let open_unbalanced = count_open_edges(&unbalanced_drawn, Some(0.5), false, true);
+    assert!(open_unbalanced > 0, "control: 2-level unbalanced L1<->L3 jump must leave open edges");
+}

@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use cav_core::Vec3;
 use cav_core::voxel::Aabb;
+use cav_core::voxel::coarse::mesh::SurfaceMesh;
 use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, WorldGrid};
 
 /// The most levels a clipmap has: level 11's bricks are 2048 chunks across.
@@ -333,6 +334,9 @@ pub struct WorldFrame {
     pub chunks: BTreeMap<ChunkKey, Arc<ChunkCells>>,
     /// Resident bricks of levels 1 and up with matter, by `(level, key)`.
     pub bricks: BTreeMap<(u8, ChunkKey), Arc<Brick>>,
+    /// Resident smooth coarse surface meshes of levels 1 and up linked to their parents for CDLOD
+    /// geomorph (`TASK-S25-57`, `TASK-S25-59`), by `(level, key)`.
+    pub surfaces: BTreeMap<(u8, ChunkKey), Arc<SurfaceMesh>>,
     /// Nodes `(level, key)` the streaming has made and verified to hold no matter (`Ok(None)`),
     /// so the renderer's handover treats them as ready without waiting for a mesh.
     pub empty: std::collections::HashSet<(u8, ChunkKey)>,
@@ -353,6 +357,8 @@ impl WorldFrame {
             self.chunks.values().map(|c| 16 + size_of::<ChunkCells>() + c.resident_bytes()).sum();
         let brick_arc_bytes: usize =
             self.bricks.values().map(|b| 16 + size_of::<Brick>() + b.resident_bytes()).sum();
+        let surface_arc_bytes: usize =
+            self.surfaces.values().map(|s| 16 + size_of::<SurfaceMesh>() + s.heap_bytes()).sum();
         self.colours.capacity() * size_of::<[u8; 3]>()
             + self.glow.capacity() * size_of::<[f32; 4]>()
             + self.colour_rules.capacity() * size_of::<[f32; 4]>()
@@ -360,6 +366,8 @@ impl WorldFrame {
             + chunk_arc_bytes
             + btreemap_heap_bytes::<(u8, ChunkKey), Arc<Brick>>(self.bricks.len())
             + brick_arc_bytes
+            + btreemap_heap_bytes::<(u8, ChunkKey), Arc<SurfaceMesh>>(self.surfaces.len())
+            + surface_arc_bytes
             + hashset_heap_bytes::<(u8, ChunkKey)>(self.empty.capacity())
             + hashset_heap_bytes::<(u8, ChunkKey)>(self.waiting.capacity())
     }

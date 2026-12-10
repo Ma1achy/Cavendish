@@ -71,11 +71,10 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_pr_p1_) | test(gpu_pr_p5_) | test(gpu_pr_p6a_) | test(gpu_the_debug_views_draw_for_the_world_of_town)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 8 }
-# The seams' band and flicker tests (TASK-S25-27, -29): each flies 240-frame flights over town,
-# every frame drawn two or more times and read back; beside each other in the gpu tier they met
-# the two-minute watchdog. One at a time, up to five minutes each (a watchdog, not a criterion).
+# The seams' LT-6 smooth-surface/geomorph and flicker tests (TASK-S25-59): town settle and
+# multi-arm readback checks. One at a time, up to five minutes each (a watchdog, not a criterion).
 [[profile.default.overrides]]
-filter = 'test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/)'
+filter = 'test(gpu_the_seams_dither_does_not_crawl) | test(gpu_lt6_)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 5 }
 # The CRB Monte-Carlo studies (TASK-S11-05: B4, B5, B6's whitening algebra): each builds a
@@ -90,6 +89,14 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(slow_no_default_features_strips_symbols_and_keeps_text_growth_within_bound)'
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 7 }
+
+# Headless editor town-settle ray-picking tests (`crates/cav-app/tests/editor/s25.rs`): each settles
+# `town`'s 1,692-node cut and ~2,200 streamed chunks and smooth coarse surfaces across
+# `cav_sim::read::threads()`. One at a time, up to three minutes each in debug builds.
+[[profile.default.overrides]]
+filter = 'test(picking_finds_the_world) | test(picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern) | test(rays_and_sweeps_over_town_are_brute_force) | test(the_nearer_of_a_body_and_the_world_is_picked)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 3 }
 
 # ---- Memory (the build PC froze on 6 December 2026: 24 GB, two tiers at once) -----------------------
 #
@@ -118,7 +125,7 @@ slow-timeout = { period = "60s", terminate-after = 7 }
 
 # Band 6 (peak over 1,700 MB): the rings' half-radii control and the GPU world-flight and town-settle tests.
 [[profile.default.overrides]]
-filter = 'test(slow_the_rings_miss_their_tolerance_at_half_the_radii) | test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_the_seams_dither_does_not_crawl) | test(/^gpu_the_band_/) | test(gpu_pr_p1_) | test(gpu_pr_p5_) | test(gpu_pr_p6a_) | test(gpu_the_debug_views_draw_for_the_world_of_town)'
+filter = 'test(slow_the_rings_miss_their_tolerance_at_half_the_radii) | test(gpu_drawn_partition_) | test(gpu_lt7_) | test(gpu_swap_log_counts_what_moves_and_nothing_else) | test(gpu_a_moving_camera_never_loses_what_it_drew) | test(gpu_the_seams_dither_does_not_crawl) | test(gpu_lt6_) | test(gpu_pr_p1_) | test(gpu_pr_p5_) | test(gpu_pr_p6a_) | test(gpu_the_debug_views_draw_for_the_world_of_town)'
 threads-required = 6
 # Band 5 (1,360 to 1,700 MB): the town read on any thread count, the world store's bound, a world's
 # scenes, and the quick tier's brute-force box overlap.
@@ -136,9 +143,9 @@ threads-required = 4
 [[profile.default.overrides]]
 filter = 'test(slow_the_forward_store_stays_within_its_budget) | test(slow_the_octree_after_an_edit_is_a_fresh_build_on_town) | test(slow_a_patched_read_is_a_fresh_read_within_their_ledgers_on_town_and_world_box) | test(slow_each_chunk_is_voxelised_once_a_read_of_town) | test(slow_the_whole_town_is_read) | test(wl_o4_scoped_update_bounds_reaches_and_matches_fresh_build)'
 threads-required = 3
-# Band 2 (340 to 680 MB): a figure bounded in series and streamed; and every other GPU test.
+# Band 2 (340 to 680 MB): a figure bounded in series and streamed, headless editor town-settle tests, and every other GPU test.
 [[profile.default.overrides]]
-filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(gpu_)'
+filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(picking_finds_the_world) | test(picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern) | test(rays_and_sweeps_over_town_are_brute_force) | test(the_nearer_of_a_body_and_the_world_is_picked) | test(gpu_)'
 threads-required = 2
 
 # The real comparisons of `cav profile compare` (TASK-S25-40, PR-S2 and PR-S3) time the binary
