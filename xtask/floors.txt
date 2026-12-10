@@ -320,7 +320,9 @@
 # 1 in cav-app, 1 in cav): quick 2065 + 6 = 2071.
 # TASK-S21-17 (Rgba16Float HDR route, shared tone.wgsl include, plain-average bloom resolve, and
 # per-sample final pass): +4 quick tests in cav-render::hdr::tests: quick 2071 + 4 = 2075.
-quick 2075
+# TASK-S31-04 (HRTF: SADIE II 48 kHz set, FIR convolver, time-aligned interpolation, ambisonic bus):
+# +4 quick tests in cav-audio: quick 2075 + 4 = 2079.
+quick 2079
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
