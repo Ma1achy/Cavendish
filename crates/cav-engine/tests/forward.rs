@@ -1753,22 +1753,7 @@ fn editing_a_live_frame_or_its_coupled_partner_recomputes_a_rider() {
     // 3. Material-weighed live carrier: editing custom material density recomputes the rider.
     let mut mat_scene = dev::point();
     mat_scene.duration = 4.0;
-    mat_scene.materials = vec![cav_sim::materials::MaterialSpec {
-        friction: None,
-        restitution: None,
-        label: "carrier_alloy".into(),
-        density: 1_000.0,
-        colour: "#808080".into(),
-        young: None,
-        poisson: None,
-        conductivity: None,
-        heat_capacity: None,
-        expansion: None,
-        source: None,
-        field: None,
-        glow: None,
-        colour_rule: None,
-    }];
+    mat_scene.materials = vec![cav_sim::materials::MaterialSpec::plain("carrier_alloy", 1_000.0, "#808080")];
     let mut cube = ShapeSpec::new(ShapeKind::Cuboid { size: [0.5; 3] }, 0.25, 2);
     cube.material = Some("carrier_alloy".into());
     mat_scene.bodies = vec![

@@ -45,13 +45,20 @@ fn daylight_fog(distance: f32) -> f32 {
 }
 
 // The last steps of the layer on a lit colour at `pos` (metres from the target): the curve, then
-// the fog. The colour back, bit for bit, where the layer is off (the data look).
+// (when physically based `aerial_perspective` is off) the legacy flat-horizon distance fog. When
+// `aerial_perspective` is on (`aerial_is_on()`), `aerial_apply` has already applied `colour * T +
+// L_inscatter` in linear light before the tone curve (`TASK-S21-29`). Returns `colour` bit for bit
+// where `daylight` is off (the data look).
 fn daylight_finish(colour: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     if w.daylight[0].x < 0.5 {
         return colour;
     }
+    let toned = daylight_tone(colour);
+    if aerial_is_on() {
+        return toned;
+    }
     // Along the view: the distance to the eye, or in an orthographic view the depth.
     let to_eye = pos - w.eye.xyz;
     let distance = select(length(to_eye), dot(to_eye, w.forward.xyz), w.eye.w > 0.5);
-    return mix(daylight_tone(colour), w.daylight[5].xyz, daylight_fog(distance));
+    return mix(toned, w.daylight[5].xyz, daylight_fog(distance));
 }

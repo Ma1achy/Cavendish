@@ -127,6 +127,7 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `noise.shots` | `noise` | `shots` | `work` | `work` | `work` | `work` | `work` | Tower shots given keyed instrument noise |
 | `engine.commands` | `engine` | `commands` | `work` | `work` | `work` | `work` | `work` | Commands offered to `Engine::apply` |
 | `stream.made` | `stream` | `chunks` | `state` | `state` | `work` | `state` | `work` | Chunks and bricks freshly voxelised by `Streaming` |
+| `handover.moves` | `stream` | `moves` | `state` | `state` | `work` | `state` | `work` | Atomic refine and coarsen moves stepped by the LOD handover (`Handover::step`) |
 | `mesh.chunks_meshed` | `mesh` | `chunks` | `state` | `state` | `work` | `state` | `work` | Near-field chunk meshes produced and taken in by `WorldGpu` |
 | `mesh.vertices` | `mesh` | `vertices` | `state` | `state` | `work` | `state` | `work` | Greedy-mesh vertices produced across taken-in chunk meshes |
 | `gpu.passes` | `gpu` | `passes` | `state` | `state` | `work` | `state` | `work` | Compute and render passes encoded per drawn pane |
@@ -158,5 +159,5 @@ Canonical catalogue of every CPU [`span!`], [`count!`], and [`gauge!`] instrumen
 | `gauge.store_bytes` | `store` | `bytes` | Resident octree, chunk-tree, and tower-read bytes held in `WorldStore` |
 | `gauge.stream_queue` | `stream` | `chunks` | Queued plus in-flight chunks and bricks in `Streaming` |
 | `gauge.stream_resident_bytes` | `stream` | `bytes` | Resident chunk-cell and brick bytes held in `Streaming` |
-| `gauge.stream_standing` | `stream` | `chunks` | Resident stand-in chunks and bricks held during LOD handovers |
+| `gauge.handover_held` | `stream` | `nodes` | Drawn nodes held by the LOD handover while their replacements wait |
 <!-- END_GAUGES_TABLE -->

@@ -1034,6 +1034,10 @@ mod tests {
                 faces: crate::materials::BlendFaces::Steep,
             }),
         });
+        world.materials[1].absorption = Some([0.02, 0.02, 0.03, 0.03, 0.04, 0.04, 0.05, 0.05]);
+        world.materials[1].scattering = Some(0.12);
+        world.materials[1].loss_factor = Some(0.015);
+        world.materials[1].max_tl = Some(60.0);
         world.pieces.extend(dev::stress_1e10().world.unwrap().pieces.pop());
         world.pieces[1].material = 0;
         spec.world = Some(world);

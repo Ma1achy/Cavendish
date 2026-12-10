@@ -62,10 +62,13 @@ and keep the cut between frames. To change how it does:
    `refresh` runs with allowance 0 (it never builds: it runs on every camera command) and
    `step` spends the builds. Change the pane (nominal rows, aspect) only in `pane_view`, so that
    the cut is a function of the camera and the setting `world.lod.error_px` alone.
-3. **The renderer** takes the list as `LodFrame::cut` and draws it as it draws any list; do not
-   add a second path.
-4. **A test** has a control: a cut drawn from the clipmap (`Engine::set_cut(false)`, bare
-   `Streaming`) for the GPU tests, a planted list for a checker (`max_level_step`).
+3. **The renderer** takes the cut's handover payload as `LodFrame::handover` (`CutHandover`:
+   `tree`, `wanted`, `needed`, `initial`, `gpu_ready`) alongside `LodFrame::cut` and steps its own
+   `Handover` inside `WorldGpu::prepare_handover` (`TASK-S25-64`).
+4. **A test** has a control: the bare clipmap (`Engine::set_cut(false)`, bare `Streaming`, with
+   all stand-ins retired) and `HandoverOptions` switches (`atomic: false`, `wait: false`) for the
+   GPU partition and `LT-7` tests, or a planted list for a checker (`max_level_step`,
+   `Coverage::defects`, `unbalanced`).
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
 
 ## Handing the cut over to what is drawn (`TASK-S25-60`)
@@ -90,6 +93,13 @@ change it:
    today's snapped boxes. The streaming is a model there (`Stream`: a node is ready 1 to 5 frames after
    it is asked for, let go when nothing draws or waits for it); `Coverage::defects` checks holes and
    overlaps in the size of the drawn set, where `partition_defects` walks every level-0 brick.
-4. **Not drawn yet.** The renderer and the engine's streaming still use the clipmap and its stand-ins;
-   `TASK-S25-64` puts them on the handover and deletes the stand-ins (its list is in the task).
+4. **Drawn and streamed (`TASK-S25-64`).** On the cut path (`Streaming::use_cut = true`),
+   `PaneCuts` steps a streaming-side `Handover` (`Handover::drawn` + `GpuReady::drawn` stay
+   resident at priority `-1.0`, `Step::waiting` drives `Streaming::queue`), and `WorldGpu::prepare_handover`
+   steps the renderer's `Handover` with GPU readiness (resident, meshed and uploaded), seals
+   same-level neighbour culling on the final partition, feeds `WorldGpu::swap_log` the handover's
+   drawn list, and reports `(ready, drawn)` back through `CutHandover::gpu_ready`. All clipmap
+   stand-in lists, stencil regions, and stand-in pipelines are retired; use `HandoverOptions`
+   (`WorldGpu::set_handover_options`, `PaneCuts::handover_options`) and `Engine::set_cut` for test
+   control arms.
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.

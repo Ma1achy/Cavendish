@@ -5,10 +5,14 @@
 
 A material is a `MaterialSpec` (`crates/cav-sim/src/materials.rs`): a label, a density in kg/m³,
 a colour `#rrggbb`, and where it has them its Young's modulus (Pa), Poisson's ratio, thermal
-conductivity (W/(m K)), specific heat (J/(kg K)) and linear expansion (1/K), with where the numbers
-come from. Only the density is read by the forward model today; the elastic numbers wait for
-more of rigid dynamics (S7) and the thermal ones for heat (S13). The world volume (S4) uses the same
-kind of material, by index.
+conductivity (W/(m K)), specific heat (J/(kg K)), linear expansion (1/K), and acoustic surface
+fields (`absorption` across the eight audible octave bands `EAR_BAND_CENTRES_HZ` from 63 Hz to
+8 kHz, diffuse `scattering`, internal structural damping `loss_factor` and optional flanking ceiling
+`max_tl` in dB), with where the numbers come from. Only the density is read by the forward model
+today; the elastic numbers serve rigid dynamics (S7) and single-leaf acoustic transmission and
+coincidence (`MaterialSpec::transmission_loss_db`, `MaterialSpec::coincidence_frequency_hz`, S31),
+and the thermal ones wait for heat (S13). The world volume (S4) uses the same kind of material, by
+index.
 
 **Friction and restitution (S7).** A material may say how its surface rubs and bounces: `friction`
 (dimensionless, 0 to 5) and `restitution` (0 dead to 1 elastic). A contact takes them from **the leaf's
@@ -209,3 +213,36 @@ The volume is shadowed once it is given the world's solid voxels; a material nee
 (the twin is the reference, pillar, wall, penumbra with one-ray controls), `light_shadow_tests.rs` (the cap and its badge,
 the window follows the world) and, on a GPU, `cav-render/tests/gpu_light_shadow.rs` (set `CAV_LIGHT_PICTURES=<dir>`
 for pictures of the volume lit and unlit).
+
+## A material that muffles and reflects sound (TASK-S31-01)
+
+Every entry in `scenes/materials.ron` carries optional acoustic fields (`docs/research/audio.md` §2.2):
+
+- `absorption`: eight energy absorption coefficients in `[0, 1]` at `EAR_BAND_CENTRES_HZ`
+  (`63, 125, 250, 500, 1 000, 2 000, 4 000, 8 000 Hz`), because surface porosity and roughness make
+  measured absorption 50 to 330 times larger than the half-space impedance mismatch alone;
+- `scattering`: fraction of reflected energy scattered non-specularly, in `[0, 1]`;
+- `loss_factor`: internal structural damping `η` in `[1e-9, 1]` (`MIN_LOSS_FACTOR` to
+  `MAX_LOSS_FACTOR`), setting the coincidence dip and `9 dB/octave` rise in Sharp's
+  transmission-loss model above `f_c / 2` and modal impact decay;
+- `max_tl`: optional flanking ceiling in dB (`[1e-6, 200]`, `MIN_MAX_TL_DB` to `MAX_TL_LIMIT_DB`),
+  defaulting to `DEFAULT_MAX_TL_DB` (`60 dB`) so thick walls respect real-building flanking and an
+  opened doorway still raises the level by at least `30 dB`.
+
+Single-leaf plate physics lives in `crates/cav-core/src/acoustics.rs` (`ElasticSlab`,
+`limp_mass_law_tl_db()`, `AcousticMaterialError`, portable `+ - * / sqrt` and `cav_core::portable`
+only), called from `MaterialSpec::coincidence_frequency_hz`, `MaterialSpec::bending_stiffness_nm`,
+`MaterialSpec::transmission_loss_db` and `MaterialSpec::band_transmission_loss_db`, and wrapped for
+DSP band gains by `AcousticMaterial` in `crates/cav-audio/src/material.rs`. A material without
+`young` (`water`, `dry soil`, `lava`) or without `poisson` (`oak` across the grain) is refused with
+`AcousticMaterialError::MissingYoungModulus` or `AcousticMaterialError::MissingPoissonRatio` rather
+than guessed; `brick` in `scenes/materials.ron` has its `young` (`15 GPa`) and `poisson` (`0.15`)
+filled from `CH` Table 5.1. None of the acoustic fields enters `WorldKeys` or the gravity read.
+
+**Holds it** (`crates/cav-sim/tests/acoustic_materials.rs` and `crates/cav-audio/src/tests.rs`):
+`sa3_band_level_below_half_coincidence_matches_mass_law_and_impedance_control_fails`,
+`sa3_coincidence_frequency_and_sharp_damping_dip_hold_and_controls_fail`,
+`sa3_flanking_cap_and_open_door_contrast_hold_and_uncapped_or_low_cap_controls_fail`,
+`missing_elastic_constants_and_bad_acoustic_specs_are_refused_by_name`,
+`library_entries_surface_absorption_schema_and_gravity_invariance_hold`, and
+`sa3_acoustic_material_transmission_gains_and_controls_hold`.

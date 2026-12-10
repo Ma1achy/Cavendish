@@ -26,6 +26,7 @@
 //! Frames and units: the world's frame (x east, y north, z up), metres; bounds in radians.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::voxel::Aabb;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
@@ -314,8 +315,150 @@ pub struct LodBox {
     pub share: f64,
 }
 
+static NEXT_GPU_READY_STREAM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Shared GPU readiness report from a [`CutHandover`]'s primary renderer back to the engine's
+/// streaming handover (`TASK-S25-64`), so the engine keeps drawn nodes resident until their
+/// replacements are not only resident on CPU, but also meshed and uploaded on the GPU. Each
+/// handle carries a unique [`Self::stream_id`] so a shared [`WorldGpu`] maintains an independent
+/// [`super::handover::Handover`] per camera pane.
+#[derive(Clone, Debug)]
+pub struct GpuReady(Arc<Mutex<GpuReadyInner>>);
+
+/// Weak handle to a pane's [`GpuReady`], allowing the renderer to prune per-pane handover state as
+/// soon as the owning scene pane is closed or dropped while keeping it alive across temporary
+/// tower `LodView` switches.
+#[derive(Clone, Debug)]
+pub struct WeakGpuReady(std::sync::Weak<Mutex<GpuReadyInner>>);
+
+impl WeakGpuReady {
+    /// Whether at least one strong [`GpuReady`] handle still exists.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+#[derive(Debug)]
+struct GpuReadyInner {
+    stream_id: u64,
+    owner: u64,
+    ready: BTreeSet<Entry>,
+    drawn: Vec<Entry>,
+}
+
+impl Default for GpuReady {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuReady {
+    /// A new, unattached readiness handle with a fresh unique [`Self::stream_id`].
+    #[must_use]
+    pub fn new() -> Self {
+        let stream_id = NEXT_GPU_READY_STREAM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::new(Mutex::new(GpuReadyInner {
+            stream_id,
+            owner: 0,
+            ready: BTreeSet::new(),
+            drawn: Vec::new(),
+        })))
+    }
+
+    /// Unique non-zero stream identifier of this camera pane's handover channel.
+    #[must_use]
+    pub fn stream_id(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).stream_id
+    }
+
+    /// Creates a [`WeakGpuReady`] observer that reports [`WeakGpuReady::is_alive`] while this
+    /// pane's cut slot lives.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakGpuReady {
+        WeakGpuReady(Arc::downgrade(&self.0))
+    }
+
+    /// Whether a renderer has reported GPU readiness into this handle.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).owner != 0
+    }
+
+    /// Whether `node` is currently meshed and uploaded on the attached renderer (`true` when no
+    /// renderer is attached).
+    #[must_use]
+    pub fn is_ready(&self, node: Entry) -> bool {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.owner == 0 || guard.ready.contains(&node)
+    }
+
+    /// The nodes most recently drawn by the attached renderer (empty when none is attached).
+    #[must_use]
+    pub fn drawn(&self) -> Vec<Entry> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).drawn.clone()
+    }
+
+    /// Records the nodes currently meshed and uploaded (`ready`) and currently drawn (`drawn`) on
+    /// renderer `renderer_id` (`!= 0`). The first renderer to report claims ownership so auxiliary
+    /// diagnostic renderers inspecting the same [`LodFrame`] do not overwrite the primary
+    /// renderer's state.
+    pub fn report(&self, renderer_id: u64, ready: BTreeSet<Entry>, drawn: Vec<Entry>) {
+        if renderer_id == 0 {
+            return;
+        }
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.owner == 0 {
+            guard.owner = renderer_id;
+        }
+        if guard.owner == renderer_id {
+            guard.ready = ready;
+            guard.drawn = drawn;
+        }
+    }
+
+    /// Resident heap bytes held inside this handle's allocation.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        16 + size_of::<Mutex<GpuReadyInner>>()
+            + cav_prof::memory::btreemap_heap_bytes::<Entry, ()>(guard.ready.len())
+            + guard.drawn.capacity() * size_of::<Entry>()
+    }
+}
+
+/// What a camera pane's cut hands to the renderer's [`super::handover::Handover`] (`TASK-S25-64`):
+/// the octree's emptiness snapshot (`tree`), the target cut (`wanted`: [`super::cut::Cut::drawn`]),
+/// the memoryless target (`needed`: [`super::cut::Cut::needed`]), the engine's current handover
+/// partition (`initial`, for seeding the renderer's first frame after a synchronous settle), and
+/// the shared GPU readiness report (`gpu_ready`).
+#[derive(Clone, Debug)]
+pub struct CutHandover {
+    /// The world's roots and known-empty nodes, as a non-building [`super::cut::CutSource`].
+    pub tree: super::live_cut::CutTree,
+    /// What the cut wants drawn ([`super::cut::Cut::drawn`]), ascending.
+    pub wanted: Vec<Entry>,
+    /// What the cut wants refined with no dead-band memory ([`super::cut::Cut::needed`]), ascending.
+    pub needed: Vec<Entry>,
+    /// The engine's current handover drawn partition, ascending.
+    pub initial: Vec<Entry>,
+    /// Shared readiness feedback from the primary renderer to the engine's streaming handover.
+    pub gpu_ready: GpuReady,
+}
+
+impl PartialEq for CutHandover {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree == other.tree
+            && self.wanted == other.wanted
+            && self.needed == other.needed
+            && self.initial == other.initial
+    }
+}
+
+impl Eq for CutHandover {}
+
 /// What a pane draws of the world's levels: the draw list of its LOD view (none for the camera,
-/// whose clipmap the renderer works out), and its overlay's boxes.
+/// whose handover or clipmap the renderer works out), and its overlay's boxes.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LodFrame {
     /// The LOD view.
@@ -325,11 +468,14 @@ pub struct LodFrame {
     /// For a tower's or towers' view: the entries to draw, `(level, key)` (level 0 a chunk's mesh,
     /// above a brick), in key order; none for the camera's.
     pub list: Option<Vec<Entry>>,
-    /// For the camera's view: the cut the pane draws, `(level, key)`, a partition of the world's
-    /// matter ([`super::cut`], made by the engine's streaming for the camera's eye: `TASK-S25-63`);
-    /// none when the pane's view has a [`Self::list`] or the streaming has no cut for it (the
-    /// renderer then draws the camera's clipmap). The renderer draws it as it draws a list.
+    /// For the camera's view: the cut the pane wants drawn, `(level, key)`, a partition of the
+    /// world's matter ([`super::cut`], made by the engine's streaming for the camera's eye:
+    /// `TASK-S25-63`); none when the pane's view has a [`Self::list`] or the streaming has no cut
+    /// for it (the renderer then draws the camera's clipmap).
     pub cut: Option<Vec<Entry>>,
+    /// For the camera's view: the handover inputs (`tree`, `wanted`, `needed`) so the renderer
+    /// steps its own [`super::handover::Handover`] with GPU readiness (`TASK-S25-64`).
+    pub handover: Option<CutHandover>,
     /// The overlay's boxes, at most [`MAX_OVERLAY_NODES`].
     pub boxes: Vec<LodBox>,
     /// The levels drawn by the overlay, finest first, for its legend.

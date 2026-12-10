@@ -1,5 +1,6 @@
 //! The world streamed and drawn as a camera flies over `town`: what the camera drew stays drawn
-//! (TASK-S4-26, the owner's report of chunks going black and coming back on the live page).
+//! (`TASK-S4-26`, the owner's report of chunks going black and coming back on the live page; moved
+//! onto [`cav_sim::world::handover::Handover`] in `TASK-S25-64` once stand-ins were retired).
 //!
 //! The streaming (`cav_engine::world::Streaming`) and the renderer's GPU copies
 //! (`cav_render::world::WorldGpu`) are driven frame by frame as the application drives them, with
@@ -46,21 +47,23 @@ struct Flight {
 }
 
 /// Flies `frames` frames at 15 m/s (a frame a sixtieth of a second), the streaming making at
-/// most `builds` a frame, and counts what vanished.
+/// most `builds` a frame, and counts what vanished. With `use_handover` on, the engine and
+/// renderer follow [`cav_sim::world::handover::Handover`] over the camera's cut; with `use_handover`
+/// off (the control), they run the bare clipmap with no handover or stand-ins.
 fn fly(
     gpu: &Gpu,
     renderer: &Renderer,
     spec: &SceneSpec,
     frames: usize,
     builds: usize,
-    stand_ins: bool,
+    use_handover: bool,
 ) -> Flight {
     let size = [640u32, 360];
     let aspect = f64::from(size[0]) / f64::from(size[1]);
     let template = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     let mut streaming = Streaming::default();
+    streaming.use_cut = use_handover;
     let mut world = WorldGpu::default();
-    world.without_stand_ins = !stand_ins;
     let (pipelines, _) = renderer.world_parts();
     let contents = [PaneContent::Scene];
     // The first view made whole and drawn whole, as a load does.
@@ -68,9 +71,18 @@ fn fly(
     streaming.refresh(spec, std::slice::from_ref(&first), &contents);
     while streaming.pending() > 0 {
         streaming.step(usize::MAX, f64::INFINITY);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(spec, std::slice::from_ref(&first), &contents);
+        }
     }
     let frame = streaming.frame().expect("town has a world");
-    world.prepare(gpu, pipelines, frame, &first, &Camera::new(&first, aspect), size, true);
+    let first_cam = Camera::new(&first, aspect);
+    if use_handover {
+        let handover = streaming.cut_handover(0).expect("a camera cut handover");
+        world.prepare_handover(gpu, pipelines, frame, &first, &first_cam, size, true, &handover);
+    } else {
+        world.prepare(gpu, pipelines, frame, &first, &first_cam, size, true);
+    }
     let mut last: Vec<Item> = world.drawn.clone();
     let mut previous = first.clone();
     let mut flight = Flight::default();
@@ -85,9 +97,17 @@ fn fly(
         streaming.refresh(spec, std::slice::from_ref(&view), &contents);
         previous = view.clone();
         streaming.step(builds, f64::INFINITY);
+        if streaming.take_cut_dirty() {
+            streaming.refresh(spec, std::slice::from_ref(&view), &contents);
+        }
         let frame = streaming.frame().expect("town has a world");
         let camera = Camera::new(&view, aspect);
-        world.prepare(gpu, pipelines, frame, &view, &camera, size, false);
+        if use_handover {
+            let handover = streaming.cut_handover(0).expect("a camera cut handover");
+            world.prepare_handover(gpu, pipelines, frame, &view, &camera, size, false, &handover);
+        } else {
+            world.prepare(gpu, pipelines, frame, &view, &camera, size, false);
+        }
         let grid = frame.grid.expect("a grid");
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
         let seen = |(level, key): Item| {
@@ -129,17 +149,12 @@ fn fly(
             if !seen((level, key)) || under.contains(&(level, key)) || over(&now) {
                 continue;
             }
-            // A coarse brick's matter that the finer level has not (a brick's cell is filled when
-            // a piece overlaps it at all, a chunk's when its centre is inside; `plan/IDEAS.md`):
-            // nothing there to draw now, which is right.
             if matter_under.contains(&(level, key)) || over(&matter) {
                 gone += 1;
             } else {
                 phantoms += 1;
             }
         }
-        // A frame whose far field met its budget leaves its farthest bricks out, and says so
-        // (`MAX_BRICK_OVERDRAW`): a bound, not this defect, so such frames are counted apart.
         if world.notes.iter().any(|n| n.starts_with("far field cut")) {
             flight.cut += 1;
             last = drawn;
@@ -165,19 +180,18 @@ fn gpu_a_moving_camera_never_loses_what_it_drew() {
     // 160 frames at 15 m/s: 40 m round the array, six times across a level-0 snap (6.4 m).
     let frames = 160;
     // The page's rate of building (one thread, a few a frame), at which a hole lasts many
-    // frames: what the owner saw. (At a native frame's worth, 256, a hole lasts a frame or two;
-    // measured in release over town's own ring, TASK-S4-26 in `docs/slices/S4.md`.)
+    // frames: what the owner saw.
     let builds = 6;
     let started = std::time::Instant::now();
     let fixed = fly(&gpu, &renderer, &spec, frames, builds, true);
-    println!("with stand-ins: {fixed:?} in {:.1} s", started.elapsed().as_secs_f64());
+    println!("with handover: {fixed:?} in {:.1} s", started.elapsed().as_secs_f64());
     assert_eq!(fixed.frames, frames);
     assert!(fixed.cut < frames / 2, "most frames are counted: {fixed:?}");
     assert!(fixed.most_drawn > 100, "the flight draws the town: {fixed:?}");
     assert_eq!(fixed.vanished, 0, "something drawn went with nothing over it: {fixed:?}");
-    // Control: the handover as it was (each level's own items only) loses what it drew, in
-    // bursts at the clipmap's snaps: at several of them.
+    // Control: the bare clipmap without a handover (each level's own resident items only) loses
+    // what it drew, in bursts at the clipmap's snaps: at several of them.
     let control = fly(&gpu, &renderer, &spec, frames, builds, false);
-    println!("without: {control:?}");
+    println!("without handover: {control:?}");
     assert!(control.frames_with >= 3, "{control:?}");
 }

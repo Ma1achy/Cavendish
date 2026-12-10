@@ -24,6 +24,8 @@ const FRAC_PI_2: f32 = 1.57079632679489661923;
 
 const SKY_W: u32 = 200u;
 const SKY_H: u32 = 100u;
+const SKY_DOME_ROW_45: i32 = 85;
+const SKY_HORIZ_BLEND: f32 = 0.06;
 
 const TONE_KNEE: f32 = 0.76;
 const TONE_OFFSET: f32 = 0.04;
@@ -47,6 +49,14 @@ struct SkyUniform {
     analytic_glow: vec4<f32>,
     // [ground.r, ground.g, ground.b, fault (1 = negate horizontal ray offset)]
     analytic_ground: vec4<f32>,
+    // [ground_albedo.r, ground_albedo.g, ground_albedo.b, 0.0]
+    atmo_ground_albedo: vec4<f32>,
+    // [t_sun_ground * max(mu_s, 0) / pi (rgb), 0.0]
+    atmo_direct_over_pi: vec4<f32>,
+    // [ext_sea_level (rgb, 1/m), 0.0]
+    atmo_ext_ground: vec4<f32>,
+    // [r0 (m), dg0 (m^2), sin_horiz, ground_bounce (1 = lit ground bounce, 0 = raw air chord)]
+    atmo_horizon: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> sky: SkyUniform;
@@ -115,7 +125,39 @@ fn sample_sky_view_lut(dir: vec3<f32>) -> vec3<f32> {
     let c11 = textureLoad(sky_view_lut, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
     let top = c00 * (1.0 - fx) + c10 * fx;
     let bot = c01 * (1.0 - fx) + c11 * fx;
-    return max(top * (1.0 - fy) + bot * fy, vec3<f32>(0.0)) * sky.sun_scale.w;
+    var raw_sr = top * (1.0 - fy) + bot * fy;
+
+    if lat < lat_horiz && sky.atmo_horizon.w >= 0.5 {
+        // Finite `Patch` worlds (`town`, `town-colour`, `thin3d`) leave uncovered background
+        // samples (`depth == 0.0`) below the geometric horizon (`lat < lat_horiz`). Add the
+        // planet's sunlit + skylit Lambertian ground bounce attenuated along the ground chord and
+        // blended smoothly from the above-horizon sky at `lat_horiz` (`TASK-S21-29`).
+        let h0_tex = textureLoad(sky_view_lut, vec2<i32>(i32(i0), i32(half_h)), 0).xyz;
+        let h1_tex = textureLoad(sky_view_lut, vec2<i32>(i32(i0 + 1u), i32(half_h)), 0).xyz;
+        let horiz_sr = h0_tex * (1.0 - fx) + h1_tex * fx;
+
+        let d0 = textureLoad(sky_view_lut, vec2<i32>(0, SKY_DOME_ROW_45), 0).xyz;
+        let d1 = textureLoad(sky_view_lut, vec2<i32>(50, SKY_DOME_ROW_45), 0).xyz;
+        let d2 = textureLoad(sky_view_lut, vec2<i32>(100, SKY_DOME_ROW_45), 0).xyz;
+        let d3 = textureLoad(sky_view_lut, vec2<i32>(150, SKY_DOME_ROW_45), 0).xyz;
+        let mean_sky_sr = (d0 + d1 + d2 + d3) * 0.25;
+
+        let ground_lit_sr = sky.atmo_ground_albedo.xyz * (sky.atmo_direct_over_pi.xyz + mean_sky_sr);
+        let r0 = sky.atmo_horizon.x;
+        let dg0 = sky.atmo_horizon.y;
+        let rmu = r0 * dir.z;
+        let disc = max(rmu * rmu - dg0, 0.0);
+        let d_chord = dg0 / max(-rmu + sqrt(disc), 1.0e-6);
+        let t_chord = exp(-sky.atmo_ext_ground.xyz * d_chord);
+        let chord_sr = raw_sr + t_chord * ground_lit_sr;
+
+        let down = max(sky.atmo_horizon.z - dir.z, 0.0);
+        let d2_down = down * down;
+        let w_ground = d2_down / (d2_down + SKY_HORIZ_BLEND * SKY_HORIZ_BLEND);
+        raw_sr = horiz_sr * (1.0 - w_ground) + chord_sr * w_ground;
+    }
+
+    return max(raw_sr, vec3<f32>(0.0)) * sky.sun_scale.w;
 }
 
 // Smooth Rayleigh zenith-to-horizon gradient plus azimuthal and circumsolar solar glow in unit whites.

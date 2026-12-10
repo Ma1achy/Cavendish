@@ -504,17 +504,12 @@ fn gpu_a_neighbour_arriving_buries_faces() {
     frame.chunks.insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
     prepare(&gpu, &renderer, &mut world, &frame, &v);
     assert_eq!(world.counts(), [2, 0, 10 * 4], "the face between them is buried on both sides");
-    // And when the neighbour goes, the face is drawn again: A is meshed again with six faces. B's
-    // mesh is kept a few frames, retired (TASK-S4-26: it would stand in for anything not yet
-    // ready in its place; here nothing is, so it is not drawn), and then let go.
+    // And when the neighbour goes, the face is drawn again: A is meshed again with six faces, and
+    // B's mesh is let go at once (retired stand-ins removed in TASK-S25-64).
     frame.chunks.remove(&ChunkKey::new(1, 0, 0));
     prepare(&gpu, &renderer, &mut world, &frame, &v);
-    assert_eq!(world.counts(), [2, 0, 6 * 4 + 5 * 4], "A's six faces, and B's five, retired");
+    assert_eq!(world.counts(), [1, 0, 6 * 4], "A's six faces; B is let go at once");
     assert_eq!(world.drawn, vec![(0, ChunkKey::new(0, 0, 0))], "B is not drawn");
-    for _ in 0..cav_render::world::RETIRED_PREPARES {
-        prepare(&gpu, &renderer, &mut world, &frame, &v);
-    }
-    assert_eq!(world.counts(), [1, 0, 6 * 4], "B let go once it has stood in for nothing a while");
 }
 
 #[test]
