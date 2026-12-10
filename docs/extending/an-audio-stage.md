@@ -48,7 +48,7 @@
    (`sound_source_power_spectrum_and_free_field_intensity_are_consistent`).
 6. **Bounded before allocation and open-licenced.** Check counts against `MAX_SOURCES`,
    `MAX_DELAY_SAMPLES`, `MAX_SAMPLE_TABLE_LEN`, `MAX_HRTF_FILE_BYTES`, `MAX_HRTF_DIRECTIONS`,
-   `MAX_HRIR_TAPS`, `MAX_AMBISONIC_CHANNELS` and `MAX_OFFLINE_FRAMES`, and record any new user-sized
+   `MAX_HRIR_TAPS`, `MAX_HRIR_ABS_TAP`, `MAX_AMBISONIC_CHANNELS` and `MAX_OFFLINE_FRAMES`, and record any new user-sized
    allocation in `docs/slices/S2.md` §3.1. Any HRTF dataset must pass `HrtfLicence::from_wire_code`
    (refusing `CIPIC`, `HUTUBS`, `SteamAudio` and `Unverified`) and run direct time-domain FIR
    convolution with zero FFT block-size dependence.

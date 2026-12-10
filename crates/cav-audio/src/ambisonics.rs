@@ -1,12 +1,16 @@
-//! Real spherical-harmonic (ACN/N3D) diffuse ambisonic bus (`Order 1` = `4` ch, `Order 2` = `9`
-//! ch, `Order 3` = `16` ch) and ridge-regularised binaural HRIR decoder (`TASK-S31-04`,
-//! `docs/research/audio.md` §§2.6, 6.2 `SA-5b`, §9.2).
+//! Real spherical-harmonic (**ACN/N3D in the Cavendish listener frame**) diffuse ambisonic bus
+//! (`Order 1` = `4` ch, `Order 2` = `9` ch, `Order 3` = `16` ch) and ridge-regularised binaural
+//! HRIR decoder (`TASK-S31-04`, `docs/research/audio.md` §§2.6, 6.2 `SA-5b`, §9.2).
 //!
 //! Conventions:
-//! - **Coordinate frame**: listener local right-handed frame `(x_right, y_forward, z_up)`
-//!   (`u = (u_x, u_y, u_z)` unit vector, `u_x = cos(el) sin(az_right)`,
-//!   `u_y = cos(el) cos(az_right)`, `u_z = sin(el)`, matching [`crate::hrtf`] and
-//!   `docs/research/audio/audio_hrtf.py`);
+//! - **Coordinate frame (Cavendish listener frame, NOT external AmbiX B-format)**: listener local
+//!   right-handed frame `(x_right, y_forward, z_up)` (`u = (u_x, u_y, u_z)` unit vector,
+//!   `u_x = cos(el) sin(az_right)`, `u_y = cos(el) cos(az_right)`, `u_z = sin(el)`, clockwise
+//!   azimuth from `+Y`, matching [`crate::hrtf`] and `docs/research/audio/audio_hrtf.py`). Under
+//!   this internal convention `ACN 1` (`l = 1, m = -1`) points along `+X` (right ear), `ACN 2`
+//!   (`l = 1, m = 0`) along `+Z` (up), and `ACN 3` (`l = 1, m = +1`) along `+Y` (forward gaze) —
+//!   external AmbiX B-format (`+X` front, `+Y` left, `+Z` up, SN3D) would require permuting/negating
+//!   lateral axes and scaling by [`sn3d_to_n3d_factor`];
 //! - **Channel ordering**: Ambisonic Channel Number (**ACN**), `acn = l * (l + 1) + m` for degree
 //!   `l = 0 ..= L` and order `m = -l ..= +l`, giving `(L + 1)^2` channels (`4`, `9`, `16` for
 //!   orders `1`, `2`, `3`);
@@ -21,12 +25,13 @@
 //!   factorisation.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use cav_core::maths::Vec3;
 
 use crate::{
     AudioError, BLOCK_LEN, StereoFrame,
-    hrtf::{HrirPair, HrtfSet, MAX_HRIR_TAPS},
+    hrtf::{HrirPair, HrtfSet, MAX_HRIR_TAPS, default_hrtf_set},
 };
 
 /// Maximum ambisonic spherical-harmonic order supported by [`AmbisonicDecoder`] and
@@ -83,8 +88,9 @@ pub fn sn3d_to_n3d_factor(degree_l: usize) -> f64 {
 }
 
 /// Evaluates the `(L + 1)^2` orthonormal **ACN/N3D** real spherical harmonics `Y_{l, m}(dir)` up
-/// to `order` (`L <= 3`) at listener-frame direction `dir` (`+X` right ear, `+Y` forward gaze,
-/// `+Z` up) into `out[0 .. order.channels()]`, using **only** `+`, `-`, `*`, `/` and `sqrt`.
+/// to `order` (`L <= 3`) in the **Cavendish listener frame** (`dir`: `+X` right ear, `+Y` forward
+/// gaze, `+Z` up; `ACN 1` = `+X`, `ACN 2` = `+Z`, `ACN 3` = `+Y`) into `out[0 .. order.channels()]`,
+/// using **only** `+`, `-`, `*`, `/` and `sqrt`.
 ///
 /// Matches `sh_matrix` in `docs/research/audio/audio_hrtf.py` to `< 1e-15` across the entire unit
 /// sphere (including the poles `z = ±1`).
@@ -154,6 +160,24 @@ const fn factorial(n: usize) -> u64 {
         k += 1;
     }
     acc
+}
+
+/// Returns the process-wide cached `[Order1, Order2, Order3]` [`AmbisonicDecoder`]s fitted to
+/// [`default_hrtf_set`] once off the audio callback thread.
+#[must_use]
+pub fn default_ambisonic_decoders() -> &'static [AmbisonicDecoder; 3] {
+    static DECODERS: OnceLock<[AmbisonicDecoder; 3]> = OnceLock::new();
+    DECODERS.get_or_init(|| {
+        let set = default_hrtf_set();
+        [
+            AmbisonicDecoder::fit_from_hrtf(&set, AmbisonicOrder::Order1, DEFAULT_SH_RIDGE_LAMBDA)
+                .expect("built-in SADIE II D2 HrtfSet supports Order1 SH decode"),
+            AmbisonicDecoder::fit_from_hrtf(&set, AmbisonicOrder::Order2, DEFAULT_SH_RIDGE_LAMBDA)
+                .expect("built-in SADIE II D2 HrtfSet supports Order2 SH decode"),
+            AmbisonicDecoder::fit_from_hrtf(&set, AmbisonicOrder::Order3, DEFAULT_SH_RIDGE_LAMBDA)
+                .expect("built-in SADIE II D2 HrtfSet supports Order3 SH decode"),
+        ]
+    })
 }
 
 /// Precomputed ridge-regularised binaural spherical-harmonic FIR decoder (`(L + 1)^2` stereo tap
@@ -301,23 +325,33 @@ impl AmbisonicDecoder {
         &self.right_filters[channel]
     }
 
+    /// Writes the reconstructed binaural FIR taps `(left_out, right_out)` (`self.tap_count`
+    /// elements each) for a plane-wave point source arriving from listener-frame direction
+    /// `dir_listener` (`sum_{ch} Y_ch(dir) * W_ch`, `SA-5b`) with zero heap allocations.
+    pub fn reconstruct_hrir_into(&self, dir_listener: Vec3, left_out: &mut [f64], right_out: &mut [f64]) {
+        let n = self.tap_count.min(left_out.len()).min(right_out.len());
+        let ch_count = self.channels();
+        let mut basis = [0.0; MAX_AMBISONIC_CHANNELS];
+        sh_basis_n3d(dir_listener, self.order, &mut basis);
+        left_out[..n].fill(0.0);
+        right_out[..n].fill(0.0);
+        for (c, &w) in basis.iter().enumerate().take(ch_count) {
+            let lf = &self.left_filters[c];
+            let rf = &self.right_filters[c];
+            for t in 0..n {
+                left_out[t] += w * lf[t];
+                right_out[t] += w * rf[t];
+            }
+        }
+    }
+
     /// Reconstructs the effective binaural [`HrirPair`] for a plane-wave point source arriving
     /// from listener-frame direction `dir_listener` (`sum_{ch} Y_ch(dir) * W_ch`, `SA-5b`).
     #[must_use]
     pub fn reconstruct_hrir(&self, dir_listener: Vec3) -> HrirPair {
-        let ch_count = self.channels();
-        let mut basis = [0.0; MAX_AMBISONIC_CHANNELS];
-        sh_basis_n3d(dir_listener, self.order, &mut basis);
         let mut left = vec![0.0; self.tap_count];
         let mut right = vec![0.0; self.tap_count];
-        for (c, &w) in basis.iter().enumerate().take(ch_count) {
-            let lf = &self.left_filters[c];
-            let rf = &self.right_filters[c];
-            for t in 0..self.tap_count {
-                left[t] += w * lf[t];
-                right[t] += w * rf[t];
-            }
-        }
+        self.reconstruct_hrir_into(dir_listener, &mut left, &mut right);
         HrirPair { left, right }
     }
 }

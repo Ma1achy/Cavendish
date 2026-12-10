@@ -1796,6 +1796,114 @@ fn estimate_rendered_itd_us(left: &[f64], right: &[f64], fs_hz: f64) -> f64 {
     (best_lag as f64) / ((up as f64) * fs_hz) * 1.0e6
 }
 
+/// Parabolic sub-bin-refined companion to [`estimate_rendered_itd_us`] (`M-1`): adds 3-point
+/// quadratic vertex interpolation around the `16x` correlation peak so continuous sub-bin lag
+/// differences smaller than one `1/16`-sample (`1.302 us`) discrete correlation bin are resolved.
+fn estimate_rendered_itd_subbin_us(left: &[f64], right: &[f64], fs_hz: f64) -> f64 {
+    assert_eq!(left.len(), right.len());
+    let n = left.len();
+    assert!(n.is_power_of_two());
+
+    let taps = 255usize;
+    let mid = ((taps - 1) as f64) * 0.5;
+    let fc_ratio = 2.0 * 1_500.0 / fs_hz;
+    let mut kernel = vec![0.0; taps];
+    let mut k_sum = 0.0;
+    for (i, slot) in kernel.iter_mut().enumerate() {
+        let t = (i as f64) - mid;
+        let hamming = 0.54 - 0.46 * cos_turns((i as f64) / ((taps - 1) as f64));
+        let w = crate::portable_sinc(fc_ratio * t) * hamming * fc_ratio;
+        *slot = w;
+        k_sum += w;
+    }
+    for slot in &mut kernel {
+        *slot /= k_sum;
+    }
+    let convolve_same = |sig: &[f64]| -> Vec<f64> {
+        let half = taps / 2;
+        let m_lp = (sig.len() + taps).next_power_of_two();
+        let mut fs = vec![Complex::default(); m_lp];
+        let mut fk = vec![Complex::default(); m_lp];
+        for (i, &v) in sig.iter().enumerate() {
+            fs[i] = Complex::new(v, 0.0);
+        }
+        for (i, &h) in kernel.iter().enumerate() {
+            fk[i] = Complex::new(h, 0.0);
+        }
+        let ss = fft(&fs);
+        let sk = fft(&fk);
+        let prod_conj: Vec<Complex> =
+            ss.iter().zip(sk.iter()).map(|(&a, &b)| a.times(b).conjugate()).collect();
+        let inv = fft(&prod_conj);
+        let scale = 1.0 / (m_lp as f64);
+        (0..sig.len()).map(|idx| inv[idx + half].re * scale).collect()
+    };
+    let lp_l = convolve_same(left);
+    let lp_r = convolve_same(right);
+
+    let up = 16usize;
+    let n_up = n * up;
+    let upsample = |sig: &[f64]| -> Vec<f64> {
+        let c_in: Vec<Complex> = sig.iter().map(|&v| Complex::new(v, 0.0)).collect();
+        let spec = fft(&c_in);
+        let mut padded = vec![Complex::default(); n_up];
+        padded[0] = spec[0];
+        for k in 1..(n / 2) {
+            padded[k] = spec[k];
+            padded[n_up - k] = spec[n - k];
+        }
+        padded[n / 2] = Complex::new(0.5 * spec[n / 2].re, 0.5 * spec[n / 2].im);
+        padded[n_up - n / 2] = padded[n / 2].conjugate();
+        let conj_in: Vec<Complex> = padded.iter().map(|c| c.conjugate()).collect();
+        let inv = fft(&conj_in);
+        let scale = 1.0 / (n as f64);
+        inv.iter().map(|c| c.re * scale).collect()
+    };
+    let u_l = upsample(&lp_l);
+    let u_r = upsample(&lp_r);
+
+    let m = 2 * n_up;
+    let mut pad_l = vec![Complex::default(); m];
+    let mut pad_r = vec![Complex::default(); m];
+    for i in 0..n_up {
+        pad_l[i] = Complex::new(u_l[i], 0.0);
+        pad_r[i] = Complex::new(u_r[i], 0.0);
+    }
+    let fl = fft(&pad_l);
+    let fr = fft(&pad_r);
+    let prod_conj: Vec<Complex> =
+        fl.iter().zip(fr.iter()).map(|(&a, &b)| a.times(b.conjugate()).conjugate()).collect();
+    let cc = fft(&prod_conj);
+
+    let search = 1_600isize;
+    let mut best_lag = 0isize;
+    let mut best_val = f64::NEG_INFINITY;
+    for lag in -search..=search {
+        let idx = if lag < 0 { (m as isize + lag) as usize } else { lag as usize };
+        let val = cc[idx].re;
+        if val > best_val {
+            best_val = val;
+            best_lag = lag;
+        }
+    }
+    if best_val <= 1.0e-20 {
+        return 0.0;
+    }
+    let delta = if best_lag.abs() < search {
+        let lag_m = best_lag - 1;
+        let lag_p = best_lag + 1;
+        let idx_m = if lag_m < 0 { (m as isize + lag_m) as usize } else { lag_m as usize };
+        let idx_p = if lag_p < 0 { (m as isize + lag_p) as usize } else { lag_p as usize };
+        let ym = cc[idx_m].re;
+        let yp = cc[idx_p].re;
+        let denom = ym - 2.0 * best_val + yp;
+        if denom < -1.0e-30 { (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5) } else { 0.0 }
+    } else {
+        0.0
+    };
+    ((best_lag as f64) + delta) / ((up as f64) * fs_hz) * 1.0e6
+}
+
 #[test]
 fn r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail() {
     // 1. Portable arcsin accuracy (< 2 ulp / < 5e-16 rad across [-1, 1], exact endpoints).
@@ -2240,10 +2348,11 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
     let hrtf = default_hrtf_set();
     assert_eq!(hrtf.licence(), HrtfLicence::Sadie2Apache2);
     assert_eq!(hrtf.sample_rate_hz(), SAMPLE_RATE_HZ);
-    assert_eq!(hrtf.direction_count(), 710);
+    assert_eq!(hrtf.direction_count(), 708);
     assert_eq!(hrtf.tap_count(), 200);
     assert!(hrtf.title().contains("SADIE II"));
     assert!(DEFAULT_HRTF_CITATION.contains("Apache License, Version 2.0"));
+    assert!(DEFAULT_HRTF_CITATION.contains("modified by Cavendish"));
     assert!(DEFAULT_HRTF_LICENCE_TEXT.contains("Apache License") && DEFAULT_HRTF_LICENCE_TEXT.len() > 10_000);
 
     // Median plane (`az = 0 deg` and `az = 180 deg`, `el = 0 deg`) has exact 0.0 us ITD and 0.0 dB ILD.
@@ -2319,6 +2428,67 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
     let mut bad_scale = DEFAULT_HRTF_BYTES.to_vec();
     bad_scale[22..30].copy_from_slice(&f64::NAN.to_le_bytes());
     assert!(matches!(HrtfSet::from_cavhrtf_bytes(&bad_scale), Err(AudioError::InvalidHrtfDataset { .. })));
+    // I-3: crafted finite `tap_scale = 1e200` (and out-of-range `f32` taps `> 1000`) are refused
+    // cleanly as `InvalidHrtfDataset` rather than overflowing cepstral / FIR taps into `NaN`.
+    let mut huge_scale = DEFAULT_HRTF_BYTES.to_vec();
+    huge_scale[22..30].copy_from_slice(&1.0e200f64.to_le_bytes());
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&huge_scale), Err(AudioError::InvalidHrtfDataset { .. })));
+    let valid_f32_bytes = encode_cavhrtf_bytes(
+        &[(0.0f32, 0.0f32), (90.0f32, 0.0f32)],
+        &[
+            HrirPair { left: vec![0.5; 32], right: vec![0.5; 32] },
+            HrirPair { left: vec![0.25; 32], right: vec![0.75; 32] },
+        ],
+        HrtfLicence::SyntheticAnalytic.wire_code(),
+        HrtfStorage::Float32,
+        false,
+        SAMPLE_RATE_HZ,
+        "valid f32 two-dir test",
+    )
+    .unwrap();
+    let mut huge_f32_tap = valid_f32_bytes.clone();
+    let f32_tap_off = huge_f32_tap.len() - 4;
+    huge_f32_tap[f32_tap_off..f32_tap_off + 4].copy_from_slice(&1.0e20f32.to_le_bytes());
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&huge_f32_tap), Err(AudioError::InvalidHrtfDataset { .. })));
+    // M-7: duplicate directions and left-hemisphere angles in symmetric sets are refused.
+    let mut dup_dir_bytes = valid_f32_bytes;
+    let meta_len =
+        u32::from_le_bytes([dup_dir_bytes[18], dup_dir_bytes[19], dup_dir_bytes[20], dup_dir_bytes[21]])
+            as usize;
+    let d0 = CAVHRTF_HEADER_BYTES + meta_len;
+    let d1 = d0 + 8;
+    dup_dir_bytes.copy_within(d0..d0 + 8, d1);
+    assert!(matches!(
+        HrtfSet::from_cavhrtf_bytes(&dup_dir_bytes),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert!(matches!(
+        encode_cavhrtf_bytes(
+            &[(90.0f32, 0.0f32), (90.0f32, 0.0f32)],
+            &[
+                HrirPair { left: vec![0.5; 32], right: vec![0.5; 32] },
+                HrirPair { left: vec![0.5; 32], right: vec![0.5; 32] },
+            ],
+            HrtfLicence::SyntheticAnalytic.wire_code(),
+            HrtfStorage::Float32,
+            false,
+            SAMPLE_RATE_HZ,
+            "duplicate-dir",
+        ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert!(matches!(
+        encode_cavhrtf_bytes(
+            &[(270.0f32, 0.0f32)],
+            &[HrirPair { left: vec![0.5; 32], right: vec![0.5; 32] }],
+            HrtfLicence::SyntheticAnalytic.wire_code(),
+            HrtfStorage::Float32,
+            true,
+            SAMPLE_RATE_HZ,
+            "left-hemi-in-symmetric",
+        ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
     assert!(matches!(
         HrtfSet::from_cavhrtf_bytes(&DEFAULT_HRTF_BYTES[..DEFAULT_HRTF_BYTES.len() - 2]),
         Err(AudioError::InvalidHrtfDataset { .. })
@@ -2391,6 +2561,7 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
     };
 
     let mut worst_itd_diff_us = 0.0f64;
+    let mut worst_itd_subbin_diff_us = 0.0f64;
     let mut worst_ild_diff_db = 0.0f64;
 
     for az_deg in [30.0, 60.0, 90.0] {
@@ -2400,11 +2571,17 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
         let hrir_itd_us = estimate_hrir_pair_itd_us(&ref_pair, SAMPLE_RATE);
 
         // Pad HRIR to `ild_win_len` so HRIR and noise output share the exact same frequency bin grid,
-        // and also verify agreement with `estimate_hrir_pair_ild_db` (1 024-pt DFT).
+        // and also measure the continuous parabolic-refined sub-bin HRIR ITD (`M-1`, since `1/16`
+        // sample = `1.302 us` equals `1` discrete lag bin of the `16x` correlation grid).
         let mut h_left_pad = vec![0.0; ild_win_len];
         let mut h_right_pad = vec![0.0; ild_win_len];
         h_left_pad[..ref_pair.left.len()].copy_from_slice(&ref_pair.left);
         h_right_pad[..ref_pair.right.len()].copy_from_slice(&ref_pair.right);
+        let hrir_subbin_itd_us = estimate_rendered_itd_subbin_us(
+            &h_left_pad[..itd_win_len],
+            &h_right_pad[..itd_win_len],
+            SAMPLE_RATE,
+        );
         let hrir_ild_4k_db = estimate_rendered_ild_db(&h_left_pad, &h_right_pad, 4_000.0, SAMPLE_RATE);
         let hrir_ild_1024_db = estimate_hrir_pair_ild_db(&ref_pair, 4_000.0, SAMPLE_RATE);
         assert!((hrir_ild_4k_db - hrir_ild_1024_db).abs() < 0.10);
@@ -2413,17 +2590,29 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
             let (l_out, r_out) = render_noise_at(az_deg, SpatialMode::Hrtf(interp), ild_win_len, None);
             let out_itd_us =
                 estimate_rendered_itd_us(&l_out[..sa5_itd_win_len], &r_out[..sa5_itd_win_len], SAMPLE_RATE);
+            let out_subbin_itd_us = estimate_rendered_itd_subbin_us(
+                &l_out[..sa5_itd_win_len],
+                &r_out[..sa5_itd_win_len],
+                SAMPLE_RATE,
+            );
             let out_ild_4k_db = estimate_rendered_ild_db(&l_out, &r_out, 4_000.0, SAMPLE_RATE);
 
             let itd_diff = (out_itd_us - hrir_itd_us).abs();
+            let subbin_diff = (out_subbin_itd_us - hrir_subbin_itd_us).abs();
             let ild_diff = (out_ild_4k_db - hrir_ild_4k_db).abs();
             worst_itd_diff_us = worst_itd_diff_us.max(itd_diff);
+            worst_itd_subbin_diff_us = worst_itd_subbin_diff_us.max(subbin_diff);
             worst_ild_diff_db = worst_ild_diff_db.max(ild_diff);
 
             assert!(
                 itd_diff <= one_sixteenth_sample_us + 1.0e-6,
                 "SA-5 ({interp:?}) az={az_deg} deg: rendered ITD {out_itd_us:.3} us vs HRIR {hrir_itd_us:.3} us \
                  (diff {itd_diff:.3} us > 1/16 sample = {one_sixteenth_sample_us:.3} us)"
+            );
+            assert!(
+                subbin_diff <= one_sixteenth_sample_us,
+                "SA-5 ({interp:?}) az={az_deg} deg: continuous parabolic sub-bin ITD {out_subbin_itd_us:.3} us vs \
+                 HRIR {hrir_subbin_itd_us:.3} us (diff {subbin_diff:.3} us > 1/16 sample = {one_sixteenth_sample_us:.3} us)"
             );
             assert!(
                 ild_diff <= 0.10,
@@ -2507,6 +2696,51 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
     )
     .unwrap();
     let planted_set = Arc::new(HrtfSet::from_cavhrtf_bytes(&planted_bytes).unwrap());
+    // I-4: requesting an `AmbisonicDirect` or `AmbisonicBus` order (`Order3` = 16 SH channels)
+    // that `planted_set` (only 2 directions) cannot support returns `Err(AudioError::InvalidHrtfDataset)`
+    // at construction / snapshot submission rather than panicking on the audio callback thread.
+    let underdet_dcfg = DirectConfig {
+        air,
+        spatial_mode: SpatialMode::AmbisonicDirect(AmbisonicOrder::Order3),
+        head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+        delay_kind: DelayKind::Sinc16,
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: false,
+        max_delay_samples: 4_096,
+        sample_rate_hz: SAMPLE_RATE_HZ,
+    };
+    assert!(matches!(
+        DirectModel::try_with_hrtf(underdet_dcfg, Arc::clone(&planted_set)),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert!(matches!(
+        AudioRenderer::try_with_hrtf_and_ambisonics(
+            Vec::new(),
+            underdet_dcfg.render_config(),
+            Some(Arc::clone(&planted_set)),
+            Some(AmbisonicOrder::Order3),
+        ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    let o3_snaps = DirectModel::try_new(underdet_dcfg).unwrap().build_snapshots_for_frames(
+        &clock,
+        256,
+        &[SoundSource::tone(SourceId(1), SourceAttachment::default(), 440.0, 0.01).unwrap()],
+        |_| Pose::at(Vec3::ZERO),
+        |_, _| Pose::at(Vec3::new(2.0, 1.0, 0.0)),
+    );
+    assert!(matches!(
+        AudioRenderer::render_offline_with_hrtf(
+            vec![SoundSource::tone(SourceId(1), SourceAttachment::default(), 440.0, 0.01).unwrap()],
+            o3_snaps,
+            256,
+            underdet_dcfg.render_config(),
+            Some(Arc::clone(&planted_set)),
+            None,
+        ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+
     let (l_pl, r_pl) =
         render_noise_at(90.0, SpatialMode::Hrtf(HrtfInterpolation::Nearest), ild_win_len, Some(planted_set));
     let planted_ild_4k_db = estimate_rendered_ild_db(&l_pl, &r_pl, 4_000.0, SAMPLE_RATE);
@@ -2523,7 +2757,7 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
 
     eprintln!(
         "SA-5: Woodworth_fit(a={best_a_cm:.2} cm)={best_woodworth_rms_us:.1} us RMS, \
-         worst_noise_ITD_diff={worst_itd_diff_us:.3} us (tol {one_sixteenth_sample_us:.3} us), \
+         worst_noise_ITD_diff={worst_itd_diff_us:.3} us (subbin={worst_itd_subbin_diff_us:.3} us, tol {one_sixteenth_sample_us:.3} us), \
          worst_noise_4k_ILD_diff={worst_ild_diff_db:.3} dB (tol 0.10 dB), \
          horiz_curve_ITD_RMS={curve_rms_us:.2} us (tol 30.0 us), \
          planted_4k_control_err={planted_ild_err_db:.2} dB"
@@ -2564,8 +2798,9 @@ fn hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering() {
     let mut aligned_itd_err_120_us = 0.0;
     let mut naive_itd_err_120_us = 0.0;
     let mut naive_drop_vs_60_120_db = 0.0;
+    let mut bracket_mean_errs_us = [0.0f64; 4];
 
-    for delta_deg in [10.0, 30.0, 60.0, 120.0] {
+    for (d_idx, delta_deg) in [10.0, 30.0, 60.0, 120.0].into_iter().enumerate() {
         let az_a = 60.0 - 0.5 * delta_deg;
         let az_b = 60.0 + 0.5 * delta_deg;
         let idx_a = hrtf.nearest_horizontal_index(az_a);
@@ -2573,13 +2808,13 @@ fn hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering() {
         let ea = &hrtf.entries()[idx_a];
         let eb = &hrtf.entries()[idx_b];
 
-        let mid_dir = (ea.unit_dir * 0.5 + eb.unit_dir * 0.5).normalised();
-        let scale = hrtf.lateral_itd_scale_samples();
-        let kuhn_target_itd_us = ((scale * mid_dir.x
-            + 0.5 * (ea.itd_samples - scale * ea.unit_dir.x)
-            + 0.5 * (eb.itd_samples - scale * eb.unit_dir.x))
-            / SAMPLE_RATE)
-            * 1.0e6;
+        // Pre-registered §1 `INTERP-E4` bracket-mean ITD target `0.5 * (ITD(a) + ITD(b))` (`B-1`):
+        // evaluated unmodified here and reported honestly as FAILED in `TASK-S31-04-report.md` §3.3
+        // (and escalated to the owner in §4 and `plan/PROGRESS.md`), because `ITD(az) ~ sin(az)` is
+        // strictly concave on `(0°, 180°)` so the chord average collapses from `+584.6 us` (`az = 60°`)
+        // down to `+357.4 us` at `Delta = 120°`, whereas physical head diffraction at the midpoint
+        // `az = 60°` remains `+584.6 us`.
+        let bracket_mean_itd_us = 0.5 * ((ea.itd_samples + eb.itd_samples) / SAMPLE_RATE) * 1.0e6;
         let incoh_p4k = 0.5 * (pad_right_power_4k(&ea.raw_right) + pad_right_power_4k(&eb.raw_right));
 
         let aligned = hrtf.blend_directions_time_aligned(idx_a, idx_b, 0.5);
@@ -2588,23 +2823,45 @@ fn hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering() {
         let aligned_itd_us = estimate_hrir_pair_itd_us(&aligned, SAMPLE_RATE);
         let naive_itd_us = estimate_hrir_pair_itd_us(&naive, SAMPLE_RATE);
 
-        let aligned_itd_vs_target = (aligned_itd_us - kuhn_target_itd_us).abs();
+        let aligned_itd_vs_bracket_mean = (aligned_itd_us - bracket_mean_itd_us).abs();
+        bracket_mean_errs_us[d_idx] = aligned_itd_vs_bracket_mean;
+        if delta_deg >= 30.0 {
+            // Document the pre-registered §1 bracket-mean miss explicitly so it cannot silently pass.
+            assert!(
+                aligned_itd_vs_bracket_mean > 2.6,
+                "pre-registered §1 bracket-mean sub-arm missed at wide Delta={delta_deg} deg \
+                 ({aligned_itd_vs_bracket_mean:.2} us > 2.6 us; reported FAILED in §3.3)"
+            );
+        }
+
         let aligned_itd_vs_60 = (aligned_itd_us - ref60_itd_us).abs();
         let aligned_comb_db = 10.0 * (pad_right_power_4k(&aligned.right) / incoh_p4k).log10();
         let naive_comb_db = 10.0 * (pad_right_power_4k(&naive.right) / incoh_p4k).log10();
         let naive_vs_60_db = 10.0 * (pad_right_power_4k(&naive.right) / ref60_p4k).log10();
 
-        assert!(
-            aligned_itd_vs_target <= 2.61,
-            "INTERP-E4 Delta={delta_deg} deg: time-aligned ITD {aligned_itd_us:.2} us missed target \
-             {kuhn_target_itd_us:.2} us by {aligned_itd_vs_target:.2} us (> 2.6 us)"
-        );
-        // Woodworth-guided spherical ITD interpolation stays within <= 30.0 us of measured 60 deg
-        // across ALL Delta <= 120 deg (including Delta = 60 deg and Delta = 120 deg!).
+        // Independent physical midpoint check against the actual measured `az = 60 deg` HRIR
+        // across ALL `Delta <= 120 deg` (never computed from the implementation's own formula).
         assert!(
             aligned_itd_vs_60 <= 30.0,
-            "INTERP-E4 Delta={delta_deg} deg: time-aligned ITD vs 60 deg = {aligned_itd_vs_60:.2} us > 30 us"
+            "INTERP-E4 Delta={delta_deg} deg: time-aligned ITD vs measured 60 deg = {aligned_itd_vs_60:.2} us > 30 us"
         );
+
+        // Post-hoc addendum (`B-1`, NOT the pre-registered §1 arm; see report §3.3 & §4): verifies
+        // that `fractional_shift_kaiser` realises the spherical Kuhn-dipole shift within `<= 2.6 us`.
+        let mid_dir = (ea.unit_dir * 0.5 + eb.unit_dir * 0.5).normalised();
+        let scale = hrtf.lateral_itd_scale_samples();
+        let post_hoc_kuhn_itd_us = ((scale * mid_dir.x
+            + 0.5 * (ea.itd_samples - scale * ea.unit_dir.x)
+            + 0.5 * (eb.itd_samples - scale * eb.unit_dir.x))
+            / SAMPLE_RATE)
+            * 1.0e6;
+        let post_hoc_shift_err_us = (aligned_itd_us - post_hoc_kuhn_itd_us).abs();
+        assert!(
+            post_hoc_shift_err_us <= 2.6,
+            "post-hoc Kuhn shift check Delta={delta_deg} deg: {aligned_itd_us:.2} us vs \
+             {post_hoc_kuhn_itd_us:.2} us (err {post_hoc_shift_err_us:.2} us > 2.6 us)"
+        );
+
         if (delta_deg - 60.0).abs() < 1.0e-9 {
             aligned_comb_60_db = aligned_comb_db;
             naive_comb_60_db = naive_comb_db;
@@ -2635,9 +2892,12 @@ fn hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering() {
     }
 
     eprintln!(
-        "INTERP-E4: Delta=60deg aligned_comb={aligned_comb_60_db:+.2} dB vs naive_comb={naive_comb_60_db:+.2} dB; \
-         Delta=120deg aligned_ITD_vs_60={aligned_itd_err_120_us:.2} us, aligned_comb={aligned_comb_120_db:+.2} dB \
-         vs naive_ITD_err={naive_itd_err_120_us:.1} us, naive_4k_drop={naive_drop_vs_60_120_db:+.2} dB"
+        "INTERP-E4: pre-reg bracket-mean diffs (Delta=10,30,60,120) = [{:.2}, {:.2}, {:.2}, {:.2}] us \
+         (FAILED <= 2.6 us at wide Delta); Delta=60deg aligned_comb={aligned_comb_60_db:+.2} dB vs \
+         naive_comb={naive_comb_60_db:+.2} dB; Delta=120deg aligned_ITD_vs_60={aligned_itd_err_120_us:.2} us, \
+         aligned_comb={aligned_comb_120_db:+.2} dB vs naive_ITD_err={naive_itd_err_120_us:.1} us, \
+         naive_4k_drop={naive_drop_vs_60_120_db:+.2} dB",
+        bracket_mean_errs_us[0], bracket_mean_errs_us[1], bracket_mean_errs_us[2], bracket_mean_errs_us[3]
     );
 }
 
@@ -2976,23 +3236,104 @@ fn sa6_and_sa7_hrtf_orbit_splatter_and_diffuse_bus_byte_identity_hold() {
     assert_eq!(report.differing_f64_bytes, 0);
     assert_eq!(report.differing_wav_bytes, 0);
 
-    // Paired failing control for SA-7: truncating intermediate `f64` samples to `f32` alters bytes.
+    // Paired failing control for SA-7 (`M-2`): run an `f32` callback-boundary-dependent /
+    // non-associative accumulator across the exact 10-run `SA-7` callback (`1 ..= 1 500`) and
+    // thread (`1, 2, 6`) schedule matrix, proving the harness detects both `f32` precision loss
+    // against the `f64` reference AND callback-size / thread-order divergence across schedules.
     let ref_run = AudioRenderer::render_offline_with_hrtf(
-        hrtf_sources,
-        hrtf_snaps,
+        hrtf_sources.clone(),
+        hrtf_snaps.clone(),
         hrtf_frames,
         dcfg.render_config(),
         None,
         Some(AmbisonicOrder::Order2),
     )
     .unwrap();
-    let f32_truncated = RenderedAudio {
-        sample_rate_hz: ref_run.sample_rate_hz,
-        left: ref_run.left.iter().map(|&x| f64::from(x as f32)).collect(),
-        right: ref_run.right.iter().map(|&x| f64::from(x as f32)).collect(),
-        late_ticks: Vec::new(),
+    let ref_f64_bytes = ref_run.to_f64_le_bytes();
+    let ref_wav_bytes = ref_run.to_wav_pcm24_bytes();
+    let mut random_cbs = Vec::with_capacity(64);
+    for k in 0..64u64 {
+        random_cbs.push(1 + (keyed(2026, 77, 0, k) % 1_500) as usize);
+    }
+    let sa7_schedules: [(&[usize], usize); 10] = [
+        (&[128], 1),
+        (&[1], 1),
+        (&[7], 1),
+        (&[64], 1),
+        (&[480], 1),
+        (&[1_000], 1),
+        (&[1_500], 1),
+        (&random_cbs, 1),
+        (&[128], 2),
+        (&[128], 6),
+    ];
+    let run_f32_callback_control = |cbs: &[usize], threads: usize| -> RenderedAudio {
+        let mut cfg = dcfg.render_config();
+        cfg.threads = threads;
+        let mut renderer = AudioRenderer::try_with_hrtf_and_ambisonics(
+            hrtf_sources.clone(),
+            cfg,
+            None,
+            Some(AmbisonicOrder::Order2),
+        )
+        .unwrap();
+        for snap in hrtf_snaps.clone() {
+            renderer.try_submit_snapshot(snap).unwrap();
+        }
+        let mut frames = vec![StereoFrame::ZERO; hrtf_frames];
+        let mut drawn = 0usize;
+        let mut cb_idx = 0usize;
+        while drawn < hrtf_frames {
+            let ask = cbs[cb_idx % cbs.len()].min(hrtf_frames - drawn);
+            cb_idx += 1;
+            let slice = &mut frames[drawn..drawn + ask];
+            renderer.render_callback(slice);
+            // Simulate a broken callback-sized `f32` DC/leakage accumulator reset on every host
+            // callback boundary (violating `BlockRing` + `f64` invariance across callback sizes).
+            let mut dc_l = 0.0f32;
+            let mut dc_r = 0.0f32;
+            for f in slice.iter_mut() {
+                let xl = f.left as f32;
+                let xr = f.right as f32;
+                dc_l = 0.995f32 * dc_l + 0.005f32 * xl;
+                dc_r = 0.995f32 * dc_r + 0.005f32 * xr;
+                f.left = f64::from(xl - 1.0e-3f32 * dc_l);
+                f.right = f64::from(xr - 1.0e-3f32 * dc_r);
+            }
+            drawn += ask;
+        }
+        RenderedAudio {
+            sample_rate_hz: cfg.sample_rate_hz,
+            left: frames.iter().map(|f| f.left).collect(),
+            right: frames.iter().map(|f| f.right).collect(),
+            late_ticks: Vec::new(),
+        }
     };
-    assert_ne!(ref_run.to_f64_le_bytes(), f32_truncated.to_f64_le_bytes());
+    let ctrl_base = run_f32_callback_control(&[128], 1);
+    let ctrl_base_f64 = ctrl_base.to_f64_le_bytes();
+    let ctrl_base_wav = ctrl_base.to_wav_pcm24_bytes();
+    let mut ctrl_vs_ref_f64_diffs = 0usize;
+    let mut ctrl_vs_ref_wav_diffs = 0usize;
+    let mut ctrl_across_cbs_f64_diffs = 0usize;
+    let mut ctrl_across_cbs_wav_diffs = 0usize;
+    for &(cbs, th) in &sa7_schedules {
+        let ctrl_run = run_f32_callback_control(cbs, th);
+        let b64 = ctrl_run.to_f64_le_bytes();
+        let bwav = ctrl_run.to_wav_pcm24_bytes();
+        ctrl_vs_ref_f64_diffs += b64.iter().zip(ref_f64_bytes.iter()).filter(|(a, b)| a != b).count();
+        ctrl_vs_ref_wav_diffs += bwav.iter().zip(ref_wav_bytes.iter()).filter(|(a, b)| a != b).count();
+        ctrl_across_cbs_f64_diffs += b64.iter().zip(ctrl_base_f64.iter()).filter(|(a, b)| a != b).count();
+        ctrl_across_cbs_wav_diffs += bwav.iter().zip(ctrl_base_wav.iter()).filter(|(a, b)| a != b).count();
+    }
+    assert!(
+        ctrl_vs_ref_f64_diffs > 100_000
+            && ctrl_vs_ref_wav_diffs > 1_000
+            && ctrl_across_cbs_f64_diffs > 10_000
+            && ctrl_across_cbs_wav_diffs > 100,
+        "SA-7 f32 callback control must fail byte identity across schedules: \
+         vs_ref=({ctrl_vs_ref_f64_diffs}, {ctrl_vs_ref_wav_diffs}), \
+         across_cbs=({ctrl_across_cbs_f64_diffs}, {ctrl_across_cbs_wav_diffs})"
+    );
 
     eprintln!(
         "SA-6 & SA-7 (HRTF+AmbisonicBus): 360deg/s_hrtf_orbit_splatter={worst_hrtf_orbit_db:.2} dB \

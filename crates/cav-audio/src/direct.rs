@@ -352,7 +352,11 @@ impl DirectModel {
     pub fn try_new(config: DirectConfig) -> Result<Self, AudioError> {
         config.validate()?;
         let hrtf = match config.spatial_mode {
-            SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_) => Some(default_hrtf_set()),
+            SpatialMode::Hrtf(_) => Some(default_hrtf_set()),
+            SpatialMode::AmbisonicDirect(_) => {
+                let _ = crate::default_ambisonic_decoders();
+                Some(default_hrtf_set())
+            }
             SpatialMode::WoodworthHeadShadow | SpatialMode::EqualPower | SpatialMode::WoodworthNoShelf => {
                 None
             }
@@ -364,14 +368,18 @@ impl DirectModel {
     /// [`HrtfSet`] (`SA-5` custom / resampled KEMAR or planted-control datasets).
     ///
     /// # Errors
-    /// Returns [`AudioError`] if `config` fails validation or `hrtf.sample_rate_hz() !=
-    /// config.sample_rate_hz`.
+    /// Returns [`AudioError`] if `config` fails validation, `hrtf.sample_rate_hz() !=
+    /// config.sample_rate_hz`, or `config.spatial_mode` requests an [`crate::AmbisonicOrder`] that
+    /// `hrtf` has too few distinct directions to support.
     pub fn try_with_hrtf(config: DirectConfig, hrtf: Arc<HrtfSet>) -> Result<Self, AudioError> {
         config.validate()?;
         if hrtf.sample_rate_hz() != config.sample_rate_hz {
             return Err(AudioError::InvalidHrtfDataset {
                 reason: "HrtfSet sample rate does not match DirectConfig sample_rate_hz",
             });
+        }
+        if let SpatialMode::AmbisonicDirect(order) = config.spatial_mode {
+            crate::AmbisonicDecoder::fit_from_hrtf(&hrtf, order, crate::DEFAULT_SH_RIDGE_LAMBDA)?;
         }
         Ok(Self { config, hrtf: Some(hrtf), diffuse_send: 0.0 })
     }

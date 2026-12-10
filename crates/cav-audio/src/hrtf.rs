@@ -30,19 +30,25 @@ use crate::{
     panning::listener_basis, portable_rint_i64, portable_sinc,
 };
 
-/// Embedded `48 000 Hz` compact 710-direction SADIE II `D2` (KEMAR dummy head) `.cavhrtf` dataset
-/// (`297 542` bytes, `Apache-2.0`; provenance in `crates/cav-audio/assets/hrtf/SOURCE.md`).
+/// Embedded `48 000 Hz` compact 708-direction (`compact710` deduplicated) SADIE II `D2` (KEMAR
+/// dummy head) `.cavhrtf` dataset (`296 062` bytes, `Apache-2.0`; provenance and Apache-2.0 §4(b)
+/// modification notice in `crates/cav-audio/assets/hrtf/SOURCE.md`).
 pub const DEFAULT_HRTF_BYTES: &[u8] = include_bytes!("../assets/hrtf/sadie2_d2_48k.cavhrtf");
 
 /// Full verbatim Apache License, Version 2.0 text accompanying [`DEFAULT_HRTF_BYTES`] (`SADIE II`,
-/// Zenodo `10886409`), built into the binaries so `cav licences` prints it whole.
+/// Zenodo `10886409` v2-1 / concept `10886408` / `12092466`), built into the binaries so
+/// `cav licences` prints it whole.
 pub const DEFAULT_HRTF_LICENCE_TEXT: &str = include_str!("../assets/hrtf/LICENSE.txt");
 
-/// Canonical citation and copyright notice for [`DEFAULT_HRTF_BYTES`].
+/// Canonical citation, copyright, and Apache-2.0 §4(b) modification notice for
+/// [`DEFAULT_HRTF_BYTES`].
 pub const DEFAULT_HRTF_CITATION: &str = "SADIE II Database (D2 KEMAR dummy head, 48 000 Hz; \
 Copyright 2018, University of York, Licensed under the Apache License, Version 2.0; cite \
 C. Armstrong, L. Thresh, D. Murphy and G. Kearney, Applied Sciences 8(11), 2029, 2018, \
-doi:10.3390/app8112029, Zenodo record 10886409)";
+doi:10.3390/app8112029, Zenodo record 10886409 v2-1 / concept 10886408 / 12092466; modified by \
+Cavendish: compact710 subset of 708 distinct directions from 8 802, half-Hann windowed 256 -> 200 \
+taps, symmetric right-hemisphere mirror + median/pole ear average, i16 quantised; no upstream \
+NOTICE file)";
 
 /// Magic header bytes of Cavendish's compact `.cavhrtf` binary format (`b"CAVH"`).
 pub const CAVHRTF_MAGIC: [u8; 4] = *b"CAVH";
@@ -70,6 +76,11 @@ pub const MAX_HRIR_TAPS: usize = 256;
 
 /// Maximum UTF-8 metadata byte length accepted in a `.cavhrtf` header (`4 096` bytes).
 pub const MAX_HRTF_META_BYTES: usize = 4_096;
+
+/// Maximum linear amplitude magnitude accepted for any `.cavhrtf` `tap_scale` or decoded FIR tap
+/// (`1 000.0`; physical HRIR tap peaks lie around `~0.1..2.0`, so values above `1 000.0` prevent
+/// crafted files from overflowing cepstral / FIR arithmetic into `Inf` or `NaN`).
+pub const MAX_HRIR_ABS_TAP: f64 = 1_000.0;
 
 /// Header flag indicating right-hemisphere symmetric storage (`0° < az < 180°` mirrored to
 /// `360° - az` with left and right ears swapped).
@@ -316,9 +327,9 @@ impl HrtfSet {
         if meta_len > MAX_HRTF_META_BYTES {
             return Err(AudioError::InvalidHrtfDataset { reason: ".cavhrtf metadata exceeds 4096 bytes" });
         }
-        if !(tap_scale.is_finite() && tap_scale > 0.0) {
+        if !(tap_scale.is_finite() && tap_scale > 0.0 && tap_scale <= MAX_HRIR_ABS_TAP) {
             return Err(AudioError::InvalidHrtfDataset {
-                reason: ".cavhrtf tap_scale must be finite and positive",
+                reason: ".cavhrtf tap_scale must be finite and in (0, 1000]",
             });
         }
 
@@ -378,6 +389,11 @@ impl HrtfSet {
             if (az - 360.0).abs() < 1.0e-7 {
                 az = 0.0;
             }
+            if symmetric && az > 180.0 + 1.0e-5 && az < 360.0 - 1.0e-5 && raw_el.abs() < 89.999 {
+                return Err(AudioError::InvalidHrtfDataset {
+                    reason: "symmetric .cavhrtf must not store left-hemisphere directions (180 < az < 360)",
+                });
+            }
 
             let mut raw_left = Vec::with_capacity(tap_count);
             let mut raw_right = Vec::with_capacity(tap_count);
@@ -399,9 +415,9 @@ impl HrtfSet {
                             bytes[off + 3],
                         ])),
                     };
-                    if !val.is_finite() {
+                    if !(val.is_finite() && val.abs() <= MAX_HRIR_ABS_TAP) {
                         return Err(AudioError::InvalidHrtfDataset {
-                            reason: ".cavhrtf contains a non-finite FIR tap",
+                            reason: ".cavhrtf contains a non-finite or out-of-range FIR tap (|tap| > 1000)",
                         });
                     }
                     max_abs_tap = max_abs_tap.max(val.abs());
@@ -414,6 +430,18 @@ impl HrtfSet {
             let itd_samples = estimate_hrir_itd_samples_fast(&raw_left, &raw_right, &lp_spec_512);
             let mp_itd = estimate_hrir_itd_samples_fast(&min_phase_left, &min_phase_right, &lp_spec_512);
             let excess_itd_samples = itd_samples - mp_itd;
+            let mp_cap = MAX_HRIR_ABS_TAP * (tap_count as f64);
+            let decomp_finite = itd_samples.is_finite()
+                && excess_itd_samples.is_finite()
+                && min_phase_left
+                    .iter()
+                    .chain(min_phase_right.iter())
+                    .all(|&v| v.is_finite() && v.abs() <= mp_cap);
+            if !decomp_finite {
+                return Err(AudioError::InvalidHrtfDataset {
+                    reason: ".cavhrtf minimum-phase or ITD decomposition produced non-finite taps",
+                });
+            }
             let unit_dir = spherical_direction(az, raw_el);
 
             let can_mirror = symmetric && az > 1.0e-5 && az < 180.0 - 1.0e-5 && raw_el.abs() < 89.999;
@@ -473,6 +501,17 @@ impl HrtfSet {
         entries.sort_by(|a, b| {
             a.elevation_deg.total_cmp(&b.elevation_deg).then_with(|| a.azimuth_deg.total_cmp(&b.azimuth_deg))
         });
+
+        for i in 0..entries.len() {
+            let ui = entries[i].unit_dir;
+            for other in &entries[(i + 1)..] {
+                if ui.dot(other.unit_dir) >= 1.0 - 1.0e-9 {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: ".cavhrtf contains duplicate direction entries",
+                    });
+                }
+            }
+        }
 
         // Extract the dataset's low-frequency lateral ITD dipole scale `ITD(az = +90°, el = 0°)`
         // (Kuhn 1977 JASA 62(1): `ITD_LF(dir) = (3 a_eff / c) cos(el) sin(az) = scale * dir.x`).
@@ -554,10 +593,14 @@ impl HrtfSet {
         self.nearest_index(spherical_direction(azimuth_right_deg, 0.0))
     }
 
-    /// Up to `4` spherical neighbour indices and `C^1`-continuous normalised weights `(idx, w)`
-    /// around listener-frame direction `dir_listener` using a compactly supported 5th-neighbour
-    /// Wendland-style spherical cutoff `(d_4^2 - d_i^2)^2 / d_i^2` (`+ - * /` only, zero step
-    /// discontinuities as neighbours enter or leave the active stencil during `360°/s` motion).
+    /// Up to `4` spherical neighbour indices and globally `C^0`-continuous normalised weights
+    /// `(idx, w)` around listener-frame direction `dir_listener` using a compactly supported
+    /// 5th-neighbour cutoff `(d_4^2 - d_i^2)^2 / d_i^2` (`+ - * /` only): each weight vanishes with
+    /// zero value and zero radial slope at the 4th/5th-neighbour boundary `d_3 == d_4` (preventing
+    /// step discontinuities as neighbours enter or leave the active 4-point stencil during `360°/s`
+    /// motion, with a `C^0` slope corner across Voronoi hypersurfaces where the 5th and 6th
+    /// candidates swap `d_4`; downstream [`HrirConvolver`] smooths tick updates with a per-sample
+    /// `C^2`-continuous `>= 30 ms` ramp).
     #[must_use]
     pub fn interpolation_weights(&self, dir_listener: Vec3) -> ([(usize, f64); 4], usize) {
         let u = dir_listener.normalised();
@@ -767,7 +810,7 @@ impl HrtfSet {
                 }
                 let target_itd = self.interpolated_itd_samples(dir_listener);
                 let lp_512 = precompute_lowpass_512(1_500.0, SAMPLE_RATE);
-                let mp_itd = estimate_hrir_itd_samples_fast(&lm, &rm, &lp_512);
+                let mp_itd = estimate_hrir_itd_samples_inner(&lm, &rm, &lp_512, true);
                 let excess = target_itd - mp_itd;
                 HrirPair {
                     left: if excess > 0.0 { fractional_shift_kaiser(&lm, excess) } else { lm },
@@ -801,7 +844,7 @@ impl HrtfSet {
             + wa * (ea.itd_samples - scale * ea.unit_dir.x)
             + wb * (eb.itd_samples - scale * eb.unit_dir.x);
         let lp_512 = precompute_lowpass_512(1_500.0, SAMPLE_RATE);
-        let mp_itd = estimate_hrir_itd_samples_fast(&lm, &rm, &lp_512);
+        let mp_itd = estimate_hrir_itd_samples_inner(&lm, &rm, &lp_512, true);
         let excess = target_itd - mp_itd;
         HrirPair {
             left: if excess > 0.0 { fractional_shift_kaiser(&lm, excess) } else { lm },
@@ -864,9 +907,9 @@ pub fn encode_cavhrtf_bytes(
             });
         }
         for &v in pair.left.iter().chain(pair.right.iter()) {
-            if !v.is_finite() {
+            if !(v.is_finite() && v.abs() <= MAX_HRIR_ABS_TAP) {
                 return Err(AudioError::InvalidHrtfDataset {
-                    reason: "encode_cavhrtf_bytes: non-finite HRIR tap",
+                    reason: "encode_cavhrtf_bytes: non-finite or out-of-range HRIR tap (|tap| > 1000)",
                 });
             }
             peak = peak.max(v.abs());
@@ -874,6 +917,48 @@ pub fn encode_cavhrtf_bytes(
     }
     if peak <= 0.0 {
         return Err(AudioError::InvalidHrtfDataset { reason: "encode_cavhrtf_bytes: all-zero HRIR taps" });
+    }
+
+    let mut expanded_dirs = Vec::with_capacity(if symmetric { m_cnt * 2 } else { m_cnt });
+    for &(raw_az, raw_el) in directions_deg {
+        let az_f = f64::from(raw_az);
+        let el_f = f64::from(raw_el);
+        if !(az_f.is_finite() && el_f.is_finite() && (-90.0..=90.0).contains(&el_f)) {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "encode_cavhrtf_bytes: invalid direction angle",
+            });
+        }
+        let mut az = az_f % 360.0;
+        if az < 0.0 {
+            az += 360.0;
+        }
+        if (az - 360.0).abs() < 1.0e-7 {
+            az = 0.0;
+        }
+        if symmetric && az > 180.0 + 1.0e-5 && az < 360.0 - 1.0e-5 && el_f.abs() < 89.999 {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "encode_cavhrtf_bytes: symmetric set cannot store left-hemisphere directions",
+            });
+        }
+        expanded_dirs.push(spherical_direction(az, el_f));
+        if symmetric && az > 1.0e-5 && az < 180.0 - 1.0e-5 && el_f.abs() < 89.999 {
+            expanded_dirs.push(spherical_direction(360.0 - az, el_f));
+        }
+    }
+    if expanded_dirs.len() > MAX_HRTF_DIRECTIONS {
+        return Err(AudioError::InvalidHrtfDataset {
+            reason: "encode_cavhrtf_bytes: expanded symmetric direction count exceeds 4096",
+        });
+    }
+    for i in 0..expanded_dirs.len() {
+        let ui = expanded_dirs[i];
+        for other in &expanded_dirs[(i + 1)..] {
+            if ui.dot(*other) >= 1.0 - 1.0e-9 {
+                return Err(AudioError::InvalidHrtfDataset {
+                    reason: "encode_cavhrtf_bytes: duplicate direction entries",
+                });
+            }
+        }
     }
 
     let meta_bytes = title.as_bytes();
@@ -945,14 +1030,9 @@ pub struct HrirConvolver {
     vel_right: [f64; MAX_HRIR_TAPS],
     curv_left: [f64; MAX_HRIR_TAPS],
     curv_right: [f64; MAX_HRIR_TAPS],
-    block_left: [f64; MAX_HRIR_TAPS],
-    block_right: [f64; MAX_HRIR_TAPS],
-    delta_left: [f64; MAX_HRIR_TAPS],
-    delta_right: [f64; MAX_HRIR_TAPS],
     retargeted: bool,
     ramp_duration: usize,
     ramp_pos: usize,
-    interpolating_block: bool,
 }
 
 impl HrirConvolver {
@@ -990,14 +1070,9 @@ impl HrirConvolver {
             vel_right: [0.0; MAX_HRIR_TAPS],
             curv_left: [0.0; MAX_HRIR_TAPS],
             curv_right: [0.0; MAX_HRIR_TAPS],
-            block_left: unit_l,
-            block_right: unit_r,
-            delta_left: [0.0; MAX_HRIR_TAPS],
-            delta_right: [0.0; MAX_HRIR_TAPS],
             retargeted: false,
             ramp_duration: ramp_samples,
             ramp_pos: ramp_samples,
-            interpolating_block: false,
         })
     }
 
@@ -1032,17 +1107,12 @@ impl HrirConvolver {
         self.start_right[..n].copy_from_slice(&right_taps[..n]);
         self.target_left[..n].copy_from_slice(&left_taps[..n]);
         self.target_right[..n].copy_from_slice(&right_taps[..n]);
-        self.block_left[..n].copy_from_slice(&left_taps[..n]);
-        self.block_right[..n].copy_from_slice(&right_taps[..n]);
-        self.delta_left[..n].fill(0.0);
-        self.delta_right[..n].fill(0.0);
         self.vel_left[..n].fill(0.0);
         self.vel_right[..n].fill(0.0);
         self.curv_left[..n].fill(0.0);
         self.curv_right[..n].fill(0.0);
         self.retargeted = false;
         self.ramp_pos = self.ramp_duration;
-        self.interpolating_block = false;
     }
 
     /// Retargets both ears' FIR taps to `(left_taps, right_taps)` with `C^2`-continuous quintic
@@ -1109,28 +1179,11 @@ impl HrirConvolver {
         self.ramp_pos = 0;
     }
 
-    /// Block hook kept for block-aligned callers; [`Self::process_sample`] evaluates the exact
-    /// `C^2`-continuous ramp basis at every individual sample (`0` `375 Hz` block-chord corners).
-    pub fn begin_block(&mut self, _block_samples: usize) {
-        let n = self.tap_len;
-        if self.ramp_duration == 0 || self.ramp_pos >= self.ramp_duration {
-            self.block_left[..n].copy_from_slice(&self.target_left[..n]);
-            self.block_right[..n].copy_from_slice(&self.target_right[..n]);
-            self.interpolating_block = false;
-        } else {
-            for k in 0..n {
-                self.delta_left[k] = self.target_left[k] - self.start_left[k];
-                self.delta_right[k] = self.target_right[k] - self.start_right[k];
-            }
-            self.interpolating_block = true;
-        }
-    }
-
-    /// Convolves one sample `(left_in, right_in)` at `_sample_in_block`, evaluating the exact
-    /// per-sample `C^2`-continuous FIR tap vector (`1` `cos_turns` call per sample during active
-    /// transitions, `0` when settled) and returning `(left_out, right_out)`.
+    /// Convolves one sample `(left_in, right_in)`, evaluating the exact per-sample
+    /// `C^2`-continuous FIR tap vector (`1` `cos_turns` call per sample during active transitions,
+    /// `0` when settled) and returning `(left_out, right_out)`.
     #[inline]
-    pub fn process_sample(&mut self, left_in: f64, right_in: f64, _sample_in_block: usize) -> (f64, f64) {
+    pub fn process_sample(&mut self, left_in: f64, right_in: f64) -> (f64, f64) {
         let mask = MAX_HRIR_TAPS - 1;
         let wp = self.write_pos & mask;
         self.hist_left[wp] = left_in;
@@ -1150,7 +1203,6 @@ impl HrirConvolver {
             self.ramp_pos += 1;
             if self.ramp_pos >= self.ramp_duration {
                 self.retargeted = false;
-                self.interpolating_block = false;
                 for k in 0..n {
                     let idx = wp.wrapping_sub(k) & mask;
                     sum_l += self.target_left[k] * self.hist_left[idx];
@@ -1195,9 +1247,8 @@ impl HrirConvolver {
         left_out: &mut [f64; BLOCK_LEN],
         right_out: &mut [f64; BLOCK_LEN],
     ) {
-        self.begin_block(BLOCK_LEN);
         for q in 0..BLOCK_LEN {
-            let (l, r) = self.process_sample(left_in[q], right_in[q], q);
+            let (l, r) = self.process_sample(left_in[q], right_in[q]);
             left_out[q] = l;
             right_out[q] = r;
         }
@@ -1344,6 +1395,15 @@ fn precompute_lowpass_512(fc_hz: f64, fs_hz: f64) -> [PortableComplex; 512] {
 /// (`tau_left - tau_right`, in **samples** at `fs_hz`) of an HRIR pair `(left, right)` (`<= 256`
 /// taps) via linear-convolution `512`-pt spectrum zero-padded to `8 192` (`16x` upsampling).
 fn estimate_hrir_itd_samples_fast(left: &[f64], right: &[f64], lp_spec_512: &[PortableComplex; 512]) -> f64 {
+    estimate_hrir_itd_samples_inner(left, right, lp_spec_512, false)
+}
+
+fn estimate_hrir_itd_samples_inner(
+    left: &[f64],
+    right: &[f64],
+    lp_spec_512: &[PortableComplex; 512],
+    subbin_parabolic: bool,
+) -> f64 {
     let n = left.len().min(right.len()).min(MAX_HRIR_TAPS);
     let mut fl = [PortableComplex::default(); 512];
     let mut fr = [PortableComplex::default(); 512];
@@ -1420,7 +1480,22 @@ fn estimate_hrir_itd_samples_fast(left: &[f64], right: &[f64], lp_spec_512: &[Po
             best_lag = lag;
         }
     }
-    if best_val <= 1.0e-24 { 0.0 } else { (best_lag as f64) / (up as f64) }
+    if best_val <= 1.0e-24 {
+        return 0.0;
+    }
+    let delta = if subbin_parabolic && best_lag.abs() < search {
+        let lag_m = best_lag - 1;
+        let lag_p = best_lag + 1;
+        let idx_m = if lag_m < 0 { ((m_up as isize) + lag_m) as usize } else { lag_m as usize };
+        let idx_p = if lag_p < 0 { ((m_up as isize) + lag_p) as usize } else { lag_p as usize };
+        let ym = cl[idx_m].re;
+        let yp = cl[idx_p].re;
+        let denom = ym - 2.0 * best_val + yp;
+        if denom < -1.0e-30 { (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5) } else { 0.0 }
+    } else {
+        0.0
+    };
+    ((best_lag as f64) + delta) / (up as f64)
 }
 
 /// Public diagnostic helper: estimates the `1.5 kHz` low-passed `16x`-upsampled cross-correlation
@@ -1479,7 +1554,7 @@ fn minimum_phase_padded(ear_ir: &[f64], pre_pad: usize) -> Vec<f64> {
 
     let mut cep = [PortableComplex::default(); N_FFT];
     for k in 0..N_FFT {
-        let mag_sq = spec[k].norm_squared().max(1.0e-24);
+        let mag_sq = spec[k].norm_squared().clamp(1.0e-24, 1.0e24);
         cep[k] = PortableComplex::new(0.5 * portable_ln(mag_sq), 0.0);
     }
     portable_radix2_fft(&mut cep, true);

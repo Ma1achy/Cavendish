@@ -185,8 +185,10 @@ STORAGE_F32:           int   = 2
 FLAG_SYMMETRIC_MIRROR: int   = 0x0001
 
 MAX_DIRECTIONS:        int   = 16_384
+MAX_ENCODED_DIRS:      int   = 4_096
 MAX_TAPS:              int   = 256
 MIN_TAPS:              int   = 16
+MAX_ABS_TAP:           float = 1_000.0
 
 KEMAR_ELEVATIONS_DEG: tuple[tuple[int, int], ...] = (
     (-40, 29), (-30, 30), (-20, 36), (-10, 36), (0, 36), (10, 36), (20, 36),
@@ -958,6 +960,66 @@ def resample_ir_kaiser_sinc(
     return out
 
 
+def resample_ir_zoh(
+    ir:          FloatArray,
+    fs_in:       float,
+    fs_out:      float      = float(TARGET_FS_HZ),
+    target_taps: int | None = None,
+) -> FloatArray:
+    """
+    Nearest-neighbour zero-order-hold (ZOH) resampler (``RESAMPLE-48K`` paired failing control (b)):
+    introduces ``sinc(f / fs_in)`` droop and folded alias images producing ``> 0.5 dB`` high-band
+    (``4..8 kHz``) ripple/error compared with Kaiser-windowed sinc resampling.
+
+    Args:
+        ir          (FloatArray): Input HRIR array ``[M, 2, N_in]``.
+        fs_in       (float):      Source sample rate, hertz.
+        fs_out      (float):      Target sample rate, hertz.
+        target_taps (int | None): Desired output tap count.
+    Returns:
+        FloatArray: ZOH-resampled HRIR array ``[M, 2, N_out]``.
+    """
+    n_in    = int(ir.shape[2])
+    ratio   = fs_out / fs_in
+    n_out   = target_taps if target_taps is not None else int(math.ceil(float(n_in) * ratio))
+    src_idx = np.clip(
+        np.floor(np.arange(n_out, dtype = np.float64) / ratio + 1.0e-12).astype(np.int64),
+        0,
+        n_in - 1,
+    )
+    return ir[:, :, src_idx].copy()
+
+
+def highband_zoh_ripple_db(
+    ir_zoh_48k:  FloatArray,
+    ir_sinc_48k: FloatArray,
+    fs_hz:       float = float(TARGET_FS_HZ),
+) -> float:
+    """
+    Worst-case spectral magnitude discrepancy (dB) across ``[4 000 Hz, 8 000 Hz]`` between ZOH and
+    Kaiser-windowed sinc ``48 kHz`` resampled HRIRs over the near ear of lateral horizontal entries.
+    """
+    n_fft  = 1_024
+    freqs  = np.fft.rfftfreq(n_fft, d = 1.0 / fs_hz)
+    band   = (freqs >= 4_000.0) & (freqs <= 8_000.0)
+    worst  = 0.0
+    sample = min(int(ir_zoh_48k.shape[0]), 64)
+    step   = max(1, int(ir_zoh_48k.shape[0]) // sample)
+    for idx in range(0, int(ir_zoh_48k.shape[0]), step):
+        for ear in (0, 1):
+            mag_s = np.abs(np.fft.rfft(ir_sinc_48k[idx, ear], n = n_fft))[band]
+            mag_z = np.abs(np.fft.rfft(ir_zoh_48k[idx, ear], n = n_fft))[band]
+            pk    = float(np.max(mag_s))
+            if pk <= 1.0e-6:
+                continue
+            valid = mag_s >= 0.15 * pk
+            if not np.any(valid):
+                continue
+            diff_db = np.abs(20.0 * np.log10((mag_z[valid] + 1.0e-15) / (mag_s[valid] + 1.0e-15)))
+            worst   = max(worst, float(np.max(diff_db)))
+    return worst
+
+
 def window_taps(ir: FloatArray, target_taps: int) -> FloatArray:
     """
     Crops or zero-pads ``ir`` (``[M, 2, N]``) to ``target_taps`` around the global pre-onset with a
@@ -1038,7 +1100,19 @@ def select_compact710_grid(ds: RawHrtfDataset) -> RawHrtfDataset:
     tgt_el_arr = np.array(tgt_el, dtype = np.float64)
     tgt_vecs   = _spherical_to_unit_vectors(tgt_az_arr, tgt_el_arr)
     dots       = tgt_vecs @ src_vecs.T
-    best_idx   = np.argmax(dots, axis = 1)
+    used_mask  = np.zeros(int(src_vecs.shape[0]), dtype = np.bool_)
+    chosen_list: list[int] = []
+    for q_idx in range(int(tgt_vecs.shape[0])):
+        row = dots[q_idx].copy()
+        row[used_mask] = -2.0
+        pick = int(np.argmax(row))
+        if row[pick] <= -1.5:
+            break
+        chosen_list.append(pick)
+        # Mark any source entry nearly coincident with `pick` so duplicates can never be emitted.
+        coincident = (src_vecs @ src_vecs[pick]) >= (1.0 - 1.0e-8)
+        used_mask |= coincident
+    best_idx = np.array(chosen_list, dtype = np.int64)
 
     return RawHrtfDataset(
         azimuth_deg   = full.azimuth_deg[best_idx].copy(),
@@ -1060,6 +1134,16 @@ def _spherical_to_unit_vectors(az_right_deg: FloatArray, el_deg: FloatArray) -> 
 
 
 # =============================== CAVHRTF BINARY SERIALISER ================================
+
+def _has_duplicate_directions(az_deg: FloatArray, el_deg: FloatArray) -> bool:
+    """Whether any two directions lie within ``dot >= 1 - 1e-9`` on the unit sphere."""
+    if len(az_deg) <= 1:
+        return False
+    vecs = _spherical_to_unit_vectors(az_deg, el_deg)
+    dots = vecs @ vecs.T
+    np.fill_diagonal(dots, -2.0)
+    return bool(np.max(dots) >= 1.0 - 1.0e-9)
+
 
 def encode_cavhrtf_bytes(
     azimuth_deg:   FloatArray,
@@ -1104,13 +1188,25 @@ def encode_cavhrtf_bytes(
         Result[bytes, ConvertError]: Encoded ``.cavhrtf`` bytes.
     """
     m_cnt, ears, t_cnt = ir_48k.shape
-    if ears != 2 or not (1 <= m_cnt <= MAX_DIRECTIONS):
-        return Err(InvalidDataset("directions", f"direction count {m_cnt} outside 1..={MAX_DIRECTIONS}"))
+    if ears != 2 or not (1 <= m_cnt <= MAX_ENCODED_DIRS):
+        return Err(
+            InvalidDataset("directions", f"direction count {m_cnt} outside 1..={MAX_ENCODED_DIRS}")
+        )
     if not (MIN_TAPS <= t_cnt <= MAX_TAPS):
         return Err(InvalidDataset("taps", f"tap count {t_cnt} outside {MIN_TAPS}..={MAX_TAPS}"))
     if not (np.all(np.isfinite(ir_48k)) and np.all(np.isfinite(azimuth_deg))
             and np.all(np.isfinite(elevation_deg))):
         return Err(InvalidDataset("ir", "non-finite value in HRIR taps or directions"))
+    if np.any((elevation_deg < -90.0) | (elevation_deg > 90.0)):
+        return Err(InvalidDataset("elevation", "elevation outside [-90, 90] deg"))
+    az_mod = azimuth_deg % 360.0
+    if symmetric and np.any((az_mod > 180.0 + 1.0e-5) & (az_mod < 360.0 - 1.0e-5)
+                            & (np.abs(elevation_deg) < 89.999)):
+        return Err(
+            InvalidDataset("symmetric", "symmetric .cavhrtf must not store left-hemisphere azimuths")
+        )
+    if _has_duplicate_directions(az_mod, elevation_deg):
+        return Err(InvalidDataset("directions", "duplicate directions in .cavhrtf"))
 
     meta_bytes = title.encode("utf-8")
     if len(meta_bytes) > 4_096:
@@ -1118,8 +1214,10 @@ def encode_cavhrtf_bytes(
     flags = FLAG_SYMMETRIC_MIRROR if symmetric else 0
 
     peak = float(np.max(np.abs(ir_48k)))
-    if peak <= 0.0:
-        return Err(InvalidDataset("ir", "all HRIR taps are identically zero"))
+    if peak <= 0.0 or peak > MAX_ABS_TAP:
+        return Err(
+            InvalidDataset("ir", f"peak HRIR tap magnitude {peak} outside (0, {MAX_ABS_TAP}]")
+        )
 
     tap_scale = (peak / 32_767.0) if storage == STORAGE_I16 else 1.0
     header = struct.pack(
@@ -1169,9 +1267,9 @@ def decode_cavhrtf_bytes(blob: bytes) -> Result[RawHrtfDataset, ConvertError]:
         return Err(FlaggedLicence(f"0x{lic:02x}", "flagged or unverified licence tag in .cavhrtf"))
     if fs_hz != TARGET_FS_HZ:
         return Err(InvalidDataset("sample_rate_hz", f"expected {TARGET_FS_HZ} Hz, got {fs_hz} Hz"))
-    if not (1 <= m_cnt <= MAX_DIRECTIONS) or not (MIN_TAPS <= t_cnt <= MAX_TAPS):
+    if not (1 <= m_cnt <= MAX_ENCODED_DIRS) or not (MIN_TAPS <= t_cnt <= MAX_TAPS):
         return Err(InvalidDataset("bounds", f"invalid counts dirs={m_cnt}, taps={t_cnt}"))
-    if not (math.isfinite(scale) and scale > 0.0) or meta_len > 4_096:
+    if not (math.isfinite(scale) and 0.0 < scale <= MAX_ABS_TAP) or meta_len > 4_096:
         return Err(InvalidDataset("scale", "invalid tap_scale or meta_len"))
 
     elem_bytes = 2 if storage == STORAGE_I16 else (4 if storage == STORAGE_F32 else 0)
@@ -1191,16 +1289,38 @@ def decode_cavhrtf_bytes(blob: bytes) -> Result[RawHrtfDataset, ConvertError]:
     else:
         ir = np.frombuffer(blob[pos:], dtype = "<f4").astype(np.float64).reshape(m_cnt, 2, t_cnt)
 
+    az_f64 = dirs[:, 0].astype(np.float64)
+    el_f64 = dirs[:, 1].astype(np.float64)
+    if not (np.all(np.isfinite(az_f64)) and np.all(np.isfinite(el_f64)) and np.all(np.isfinite(ir))):
+        return Err(InvalidDataset("ir", "non-finite direction or tap in .cavhrtf"))
+    if np.any((el_f64 < -90.0) | (el_f64 > 90.0)):
+        return Err(InvalidDataset("elevation", "elevation outside [-90, 90] deg"))
+    pk_ir = float(np.max(np.abs(ir)))
+    if pk_ir <= 0.0 or pk_ir > MAX_ABS_TAP:
+        return Err(InvalidDataset("ir", f"decoded tap peak {pk_ir} outside (0, {MAX_ABS_TAP}]"))
+
+    is_sym = bool(flags & FLAG_SYMMETRIC_MIRROR)
+    az_mod = az_f64 % 360.0
+    if is_sym and np.any((az_mod > 180.0 + 1.0e-5) & (az_mod < 360.0 - 1.0e-5)
+                         & (np.abs(el_f64) < 89.999)):
+        return Err(
+            InvalidDataset("symmetric", "symmetric .cavhrtf stores left-hemisphere directions")
+        )
     raw = RawHrtfDataset(
-        azimuth_deg   = dirs[:, 0].astype(np.float64),
-        elevation_deg = dirs[:, 1].astype(np.float64),
+        azimuth_deg   = az_mod,
+        elevation_deg = el_f64,
         ir            = ir,
         sample_rate   = float(fs_hz),
         licence_code  = lic,
         title         = title,
-        symmetric_src = bool(flags & FLAG_SYMMETRIC_MIRROR),
+        symmetric_src = is_sym,
     )
-    return Ok(expand_symmetric_hemisphere(raw))
+    expanded = expand_symmetric_hemisphere(raw)
+    if int(expanded.ir.shape[0]) > MAX_ENCODED_DIRS:
+        return Err(InvalidDataset("directions", "expanded directions exceed MAX_ENCODED_DIRS"))
+    if _has_duplicate_directions(expanded.azimuth_deg, expanded.elevation_deg):
+        return Err(InvalidDataset("directions", "duplicate directions after expansion"))
+    return Ok(expanded)
 
 
 # ================================= E1..E5 AUDIT AT 48 KHZ =================================
@@ -1570,6 +1690,90 @@ def audit_dataset_48k(
     )
 
 
+def verify_audit_gates(
+    metrics:             AuditMetrics,
+    src_raw:             RawHrtfDataset | None = None,
+    check_ild_magnitude: bool                  = True,
+) -> list[str]:
+    """
+    Enforces the pre-registered ``RESAMPLE-48K`` (``E1``--``E5``) pass criteria and paired failing
+    controls on ``metrics`` (and ``src_raw`` when resampling occurred), returning human-readable
+    failure descriptions (empty list when every gate holds).
+    """
+    failures: list[str] = []
+    if metrics.woodworth_rms_us > 40.0:
+        failures.append(f"E1 Woodworth RMS {metrics.woodworth_rms_us:.2f} us > 40.0 us")
+    if check_ild_magnitude:
+        if metrics.ild_4k_az90_db < 8.0:
+            failures.append(f"E2 az=90 4 kHz ILD {metrics.ild_4k_az90_db:.2f} dB < 8.0 dB")
+        if not (2.0 <= metrics.ild_500_az90_db <= 8.0):
+            failures.append(
+                f"E2 az=90 500 Hz ILD {metrics.ild_500_az90_db:.2f} dB outside 2.0..8.0 dB"
+            )
+    one_16th_us = 1.0e6 / (16.0 * float(TARGET_FS_HZ))
+    if metrics.e3_max_itd_diff_us > one_16th_us + 1.0e-6:
+        failures.append(
+            f"E3 white-noise ITD diff {metrics.e3_max_itd_diff_us:.3f} us > {one_16th_us:.3f} us"
+        )
+    if metrics.e3_max_ild_diff_db > 0.10:
+        failures.append(f"E3 white-noise 4 kHz ILD diff {metrics.e3_max_ild_diff_db:.3f} dB > 0.10 dB")
+    if metrics.e4_align_comb_60_db < -1.5:
+        failures.append(f"E4 Delta=60 aligned comb {metrics.e4_align_comb_60_db:.2f} dB < -1.5 dB")
+    if metrics.e4_naive_comb_60_db >= -4.0:
+        failures.append(
+            f"E4 control (sample-wise Delta=60) comb {metrics.e4_naive_comb_60_db:.2f} dB >= -4.0 dB"
+        )
+    if abs(metrics.e4_naive_itd_120_us) <= 150.0:
+        failures.append(
+            f"E4 control (sample-wise Delta=120) ITD err {metrics.e4_naive_itd_120_us:.1f} us <= 150 us"
+        )
+    if metrics.e5_order3_itd_rms_us > 15.0:
+        failures.append(f"E5 Order-3 ITD RMS {metrics.e5_order3_itd_rms_us:.2f} us > 15.0 us")
+    if metrics.e5_order1_itd_rms_us <= 100.0:
+        failures.append(
+            f"E5 control (Order-1 ITD RMS) {metrics.e5_order1_itd_rms_us:.2f} us <= 100.0 us"
+        )
+
+    if src_raw is not None and abs(src_raw.sample_rate - float(TARGET_FS_HZ)) > 1.0:
+        if metrics.resample_itd_rms_us > 15.0:
+            failures.append(
+                f"RESAMPLE-48K ITD drift {metrics.resample_itd_rms_us:.2f} us > 15.0 us"
+            )
+        if metrics.resample_ild_rms_db > 0.20:
+            failures.append(
+                f"RESAMPLE-48K 25-pt ILD drift {metrics.resample_ild_rms_db:.3f} dB > 0.20 dB"
+            )
+        # Paired failing control (a): header lie (src_raw taps as 48 kHz) shifts 90 deg ITD > 50 us.
+        src_full   = expand_symmetric_hemisphere(src_raw)
+        h90_src    = _lookup_nearest_horizontal(src_full, 90.0)
+        itd90_true = estimate_itd_us(h90_src, src_raw.sample_rate)
+        itd90_lie  = estimate_itd_us(h90_src, float(TARGET_FS_HZ))
+        lie_shift  = abs(itd90_lie - itd90_true)
+        if lie_shift <= 50.0:
+            failures.append(
+                f"RESAMPLE-48K control (a) header-lie 90-deg ITD shift {lie_shift:.2f} us <= 50.0 us"
+            )
+        # Paired failing control (b): nearest-neighbour ZOH resampling degrades 4..8 kHz by > 0.5 dB.
+        ir_sinc = resample_ir_kaiser_sinc(
+            src_raw.ir[:min(64, int(src_raw.ir.shape[0]))],
+            src_raw.sample_rate,
+            float(TARGET_FS_HZ),
+            metrics.taps,
+        )
+        ir_zoh = resample_ir_zoh(
+            src_raw.ir[:min(64, int(src_raw.ir.shape[0]))],
+            src_raw.sample_rate,
+            float(TARGET_FS_HZ),
+            metrics.taps,
+        )
+        zoh_err_db = highband_zoh_ripple_db(ir_zoh, ir_sinc, float(TARGET_FS_HZ))
+        if zoh_err_db <= 0.50:
+            failures.append(
+                f"RESAMPLE-48K control (b) ZOH 4..8 kHz ripple {zoh_err_db:.3f} dB <= 0.50 dB"
+            )
+    return failures
+
+
 # ================================== CONVERSION PIPELINE ===================================
 
 def convert_hrtf(
@@ -1637,13 +1841,26 @@ def convert_hrtf(
         fs_out      = float(TARGET_FS_HZ),
         target_taps = out_taps,
     )
+
+    changes: list[str] = []
+    if grid == "compact710" and int(src_raw.ir.shape[0]) != 710:
+        changes.append(f"compact710 subset from {src_raw.ir.shape[0]} dirs")
+    if abs(src_raw.sample_rate - float(TARGET_FS_HZ)) > 1.0:
+        changes.append(f"resampled {src_raw.sample_rate:.0f}->48000 Hz")
+    if out_taps != int(src_raw.ir.shape[2]):
+        changes.append(f"windowed {src_raw.ir.shape[2]}->{out_taps} taps")
+    if symmetric and not src_raw.symmetric_src:
+        changes.append("right-hemisphere mirror + median/pole mono average")
+    changes.append("i16 quantised" if storage == STORAGE_I16 else "f32 encoded")
+    mod_title = f"{work.title} [modified: {', '.join(changes)}]"
+
     ds_48k_stored = RawHrtfDataset(
         azimuth_deg   = work.azimuth_deg,
         elevation_deg = work.elevation_deg,
         ir            = ir_48k,
         sample_rate   = float(TARGET_FS_HZ),
         licence_code  = work.licence_code,
-        title         = work.title,
+        title         = mod_title,
         symmetric_src = work.symmetric_src,
     )
     enc = encode_cavhrtf_bytes(
@@ -1690,19 +1907,41 @@ def _synthetic_kemar_44k() -> RawHrtfDataset:
     idx_t  = np.arange(n_taps, dtype = np.float64)
     a_head = 0.1024
 
+    a_lp = math.exp(-2.0 * math.pi * 220.0 / fs_in)
+    a_hi = math.exp(-2.0 * math.pi * 1_800.0 / fs_in)
     for i in range(m_cnt):
-        az_r = math.radians(az_list[i])
-        el_r = math.radians(el_list[i])
-        u    = math.cos(el_r) * math.sin(az_r)
-        th   = math.asin(max(0.0, min(1.0, abs(u))))
-        itd  = math.copysign((a_head / SOUND_SPEED_M_S) * (th + abs(u)), u)
-        for ear, sign in ((0, +0.5), (1, -0.5)):
-            tau = 20.0 + sign * itd * fs_in
-            sinc_main = np.sinc(idx_t - tau) * np.hamming(n_taps)
-            near = -sign * u
-            hf_g = max(0.12, 1.0 + 0.65 * near)
-            lp   = _lowpass_fir(sinc_main, 1_800.0, fs_in, taps = 31)
-            ir[i, ear] = lp + hf_g * (sinc_main - lp)
+        az_r  = math.radians(az_list[i])
+        el_r  = math.radians(el_list[i])
+        u     = math.cos(el_r) * math.sin(az_r)
+        th    = math.asin(max(0.0, min(1.0, abs(u))))
+        itd   = math.copysign((a_head / SOUND_SPEED_M_S) * (th + abs(u)), u) * fs_in
+        tau_l = 36.0 + 0.5 * itd
+        tau_r = 36.0 - 0.5 * itd
+        for ear, tau, signed_near in ((0, tau_l, -u), (1, tau_r, +u)):
+            dt   = idx_t - tau
+            loc  = np.where(np.abs(dt) <= 18.0, 0.5 * (1.0 + np.cos(math.pi * dt / 18.0)), 0.0)
+            base = np.sinc(dt) * loc
+            dt_p = idx_t - (tau + 9.3 * signed_near)
+            locp = np.where(np.abs(dt_p) <= 18.0, 0.5 * (1.0 + np.cos(math.pi * dt_p / 18.0)), 0.0)
+            pinn = np.sinc(dt_p) * locp
+            lp_s  = np.zeros(n_taps, dtype = np.float64)
+            mid_s = np.zeros(n_taps, dtype = np.float64)
+            hi_p  = np.zeros(n_taps, dtype = np.float64)
+            s1    = 0.0
+            s2    = 0.0
+            sp    = 0.0
+            for k_t in range(n_taps):
+                x_k = float(base[k_t])
+                p_k = float(pinn[k_t])
+                s1  = a_lp * s1 + (1.0 - a_lp) * x_k
+                s2  = a_hi * s2 + (1.0 - a_hi) * x_k
+                sp  = a_hi * sp + (1.0 - a_hi) * p_k
+                lp_s[k_t]  = s1
+                mid_s[k_t] = s2 - s1
+                hi_p[k_t]  = p_k - sp
+            g_m  = 10.0 ** ((2.7 * signed_near) / 20.0)
+            g_h  = 10.0 ** ((6.8 * signed_near) / 20.0)
+            ir[i, ear] = lp_s + g_m * mid_s + g_h * hi_p
 
     return RawHrtfDataset(
         azimuth_deg   = np.array(az_list, dtype = np.float64),
@@ -1757,12 +1996,10 @@ def self_test() -> int:
         print(f"self-test FAILED: decode_cavhrtf_bytes failed: {dec.error}")
         return 1
 
-    metrics = audit_dataset_48k(dec.value, src_raw = syn_44, verbose = False)
-    if metrics.resample_itd_rms_us > 5.0 or metrics.e3_max_itd_diff_us > 1.4:
-        print(f"self-test FAILED: 48 kHz resampled ITD drift too large: {metrics}")
-        return 1
-    if metrics.e5_order3_itd_rms_us > 15.0 or metrics.e5_order1_itd_rms_us < 100.0:
-        print(f"self-test FAILED: E5 order-3 vs order-1 separation failed: {metrics}")
+    metrics  = audit_dataset_48k(dec.value, src_raw = syn_44, verbose = False)
+    failures = verify_audit_gates(metrics, src_raw = syn_44, check_ild_magnitude = True)
+    if failures:
+        print("self-test FAILED audit gates:\n  " + "\n  ".join(failures))
         return 1
 
     header_lie = RawHrtfDataset(
@@ -1775,8 +2012,18 @@ def self_test() -> int:
         symmetric_src = True,
     )
     lie_metrics = audit_dataset_48k(header_lie, src_raw = syn_44, verbose = False)
-    if abs(lie_metrics.itd_az90_us - metrics.itd_az90_us) < 40.0:
-        print("self-test FAILED: 44.1->48 kHz header-lie control did not fail ITD (> 40 us)")
+    lie_err_us  = abs(lie_metrics.itd_az90_us - metrics.itd_az90_us)
+    if lie_err_us <= 50.0:
+        print(
+            f"self-test FAILED: 44.1->48 kHz header-lie control shifted 90-deg ITD by "
+            f"{lie_err_us:.2f} us (expected > 50.0 us)"
+        )
+        return 1
+
+    ir_zoh_48  = resample_ir_zoh(syn_44.ir[:36], syn_44.sample_rate, float(TARGET_FS_HZ), 140)
+    zoh_err_db = highband_zoh_ripple_db(ir_zoh_48, ir_48[:36], float(TARGET_FS_HZ))
+    if zoh_err_db <= 0.50:
+        print(f"self-test FAILED: ZOH 4..8 kHz ripple {zoh_err_db:.3f} dB <= 0.50 dB")
         return 1
 
     tampered = bytearray(enc.value)
@@ -1785,9 +2032,23 @@ def self_test() -> int:
         print("self-test FAILED: flagged CIPIC tag in .cavhrtf header was not refused")
         return 1
 
+    huge_scale = bytearray(enc.value)
+    struct.pack_into("<d", huge_scale, 22, 1.0e200)
+    if decode_cavhrtf_bytes(bytes(huge_scale)).is_ok():
+        print("self-test FAILED: crafted tap_scale=1e200 .cavhrtf was not refused")
+        return 1
+
+    dup_az = np.array([0.0, 0.0], dtype = np.float64)
+    dup_el = np.array([0.0, 0.0], dtype = np.float64)
+    if encode_cavhrtf_bytes(dup_az, dup_el, ir_48[:2], LICENCE_SYNTHETIC, "dup").is_ok():
+        print("self-test FAILED: duplicate directions were not refused")
+        return 1
+
     print(
         f"hrtf_convert self-test: ok (48k ITD drift={metrics.resample_itd_rms_us:.2f} us, "
-        f"header-lie control err={abs(lie_metrics.itd_az90_us - metrics.itd_az90_us):.1f} us, "
+        f"ILD drift={metrics.resample_ild_rms_db:.3f} dB, "
+        f"header-lie err={lie_err_us:.1f} us > 50 us, "
+        f"ZOH ripple={zoh_err_db:.2f} dB > 0.5 dB, "
         f"SH o3={metrics.e5_order3_itd_rms_us:.1f} us vs o1={metrics.e5_order1_itd_rms_us:.1f} us)"
     )
     return 0
@@ -1884,7 +2145,12 @@ def main(argv: Sequence[str]) -> int:
         f"dirs={ds_48k.ir.shape[0]}, taps={ds_48k.ir.shape[2]}, fs={TARGET_FS_HZ} Hz)"
     )
     if do_audit:
-        audit_dataset_48k(ds_48k, src_raw = src_raw, verbose = True)
+        audit_m  = audit_dataset_48k(ds_48k, src_raw = src_raw, verbose = True)
+        failures = verify_audit_gates(audit_m, src_raw = src_raw, check_ild_magnitude = True)
+        if failures:
+            print("48k audit FAILED gates:\n  " + "\n  ".join(failures), file = sys.stderr)
+            return 1
+        print("48k audit: all pre-registered RESAMPLE-48K gates and controls passed")
     return 0
 
 

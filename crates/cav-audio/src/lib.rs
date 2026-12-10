@@ -86,7 +86,7 @@ pub use air::{
 };
 pub use ambisonics::{
     AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, DEFAULT_SH_RIDGE_LAMBDA, MAX_AMBISONIC_CHANNELS,
-    MAX_AMBISONIC_ORDER, sh_basis_n3d, sn3d_to_n3d_factor,
+    MAX_AMBISONIC_ORDER, default_ambisonic_decoders, sh_basis_n3d, sn3d_to_n3d_factor,
 };
 pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
@@ -98,9 +98,10 @@ pub use direct::{
 pub use hrtf::{
     CAVHRTF_HEADER_BYTES, CAVHRTF_MAGIC, CAVHRTF_VERSION, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
     DEFAULT_HRTF_LICENCE_TEXT, FLAG_SYMMETRIC_MIRROR, HrirConvolver, HrirPair, HrtfDirectionEntry,
-    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS,
-    MAX_HRTF_FILE_BYTES, MAX_HRTF_META_BYTES, MIN_HRIR_TAPS, default_hrtf_set, encode_cavhrtf_bytes,
-    estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, listener_local_direction, spherical_direction,
+    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, MAX_HRIR_ABS_TAP, MAX_HRIR_TAPS,
+    MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_HRTF_META_BYTES, MIN_HRIR_TAPS, default_hrtf_set,
+    encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, listener_local_direction,
+    spherical_direction,
 };
 pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,

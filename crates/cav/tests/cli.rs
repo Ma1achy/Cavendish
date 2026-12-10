@@ -1275,7 +1275,8 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
     assert_eq!(void_bytes.len(), 44 + 4_800 * 6);
     assert!(void_bytes[44..].iter().all(|&b| b == 0));
 
-    // Flagged non-open `.cavhrtf` header (`0x80` = `CIPIC`) is refused by `--hrtf` before writing.
+    // Flagged non-open `.cavhrtf` header (`0x80` = `CIPIC`) and crafted out-of-range `tap_scale = 1e200`
+    // (`I-3`) are both refused by `--hrtf` before writing any `.wav` file.
     let flagged_hrtf = scratch("flagged-cipic.cavhrtf");
     let mut bad_hdr = [0u8; 32];
     bad_hdr[0..4].copy_from_slice(b"CAVH");
@@ -1283,6 +1284,11 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
     bad_hdr[6] = 0x80; // CIPIC flagged wire code
     bad_hdr[7] = 1;
     std::fs::write(&flagged_hrtf, bad_hdr).unwrap();
+
+    let crafted_scale_hrtf = scratch("crafted-huge-scale.cavhrtf");
+    let mut huge_scale_bytes = cav_audio::DEFAULT_HRTF_BYTES.to_vec();
+    huge_scale_bytes[22..30].copy_from_slice(&1.0e200f64.to_le_bytes());
+    std::fs::write(&crafted_scale_hrtf, huge_scale_bytes).unwrap();
 
     // Refusal controls: malformed arguments fail non-zero and leave no output file behind.
     let never = scratch("audio-never.wav");
@@ -1325,6 +1331,20 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
                 flagged_hrtf.to_str().unwrap(),
             ],
             "CIPIC",
+        ),
+        (
+            vec![
+                "audio",
+                "render",
+                "pass",
+                "--out",
+                never.to_str().unwrap(),
+                "--panning",
+                "hrtf",
+                "--hrtf",
+                crafted_scale_hrtf.to_str().unwrap(),
+            ],
+            "tap_scale must be finite and in (0, 1000]",
         ),
         (vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--threads", "0"], "--threads 0"),
     ] {
