@@ -114,6 +114,8 @@ pub struct PaneCuts {
     /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
     /// slots, unless a test asks for less. Never raised past it.
     pub budget: u64,
+    brick_lookup: Option<cav_sim::world::live_cut::BrickLookup>,
+    brick_sink: Option<cav_sim::world::live_cut::BrickSink>,
 }
 
 impl Default for PaneCuts {
@@ -126,6 +128,8 @@ impl Default for PaneCuts {
             options: CutOptions::default(),
             handover_options: HandoverOptions::default(),
             budget: MAX_CUT_NODES,
+            brick_lookup: None,
+            brick_sink: None,
         }
     }
 }
@@ -140,6 +144,19 @@ impl std::fmt::Debug for PaneCuts {
 }
 
 impl PaneCuts {
+    /// Connects shared coarse-brick lookup and deposit hooks to the active [`LiveCut`] (`TASK-S25-59`).
+    pub fn set_brick_exchange(
+        &mut self,
+        lookup: Option<cav_sim::world::live_cut::BrickLookup>,
+        sink: Option<cav_sim::world::live_cut::BrickSink>,
+    ) {
+        self.brick_lookup = lookup;
+        self.brick_sink = sink;
+        if let Some(live) = &mut self.live {
+            live.set_brick_exchange(self.brick_lookup.clone(), self.brick_sink.clone());
+        }
+    }
+
     /// Makes each eligible pane's cut again for `world` (which the cuts are kept for: another world
     /// forgets what was known). `eligible(pane)` says whether the pane takes a cut. No coarse brick is
     /// made here. True when a pane's list changed.
@@ -152,7 +169,11 @@ impl PaneCuts {
         eligible: impl Fn(usize) -> bool,
     ) -> bool {
         if self.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
-            self.live = LiveCut::new(Arc::clone(world));
+            let mut live = LiveCut::new(Arc::clone(world));
+            if let Some(l) = &mut live {
+                l.set_brick_exchange(self.brick_lookup.clone(), self.brick_sink.clone());
+            }
+            self.live = live;
             self.world = Some(Arc::clone(world));
             self.panes.clear();
         }
@@ -228,7 +249,8 @@ impl PaneCuts {
             let mut progressed = false;
             for pane in 0..self.panes.len() {
                 let Some(view) = self.panes[pane].view else { continue };
-                if self.panes[pane].provisional == 0 {
+                let prev_prov = self.panes[pane].provisional;
+                if prev_prov == 0 {
                     continue;
                 }
                 let run = live.cut(
@@ -239,7 +261,7 @@ impl PaneCuts {
                     batch.min(most - made).max(1),
                 );
                 made += run.built;
-                progressed |= run.built > 0;
+                progressed |= run.built > 0 || run.provisional < prev_prov;
                 changed |= Self::keep(&mut self.panes[pane], view, None, run);
             }
             if !progressed {
@@ -343,6 +365,38 @@ impl PaneCuts {
             }
             pane.handover.set_options(self.handover_options);
             let before_drawn = pane.handover.drawn();
+            if !check_gpu && !pane.gpu_ready.is_attached() && pane.provisional == 0 {
+                let mut dry = pane.handover.clone();
+                dry.set_options(HandoverOptions { wait: false, ..self.handover_options });
+                let mut dry_moves = 0u64;
+                let cap = Handover::pass_cap(cav_sim::world::cut::CutSource::top_level(&tree));
+                for _ in 0..cap {
+                    let s = dry.step(&tree, &pane.list, &pane.needed, &|_| true);
+                    dry_moves += s.moves.len() as u64;
+                    if s.moves.is_empty() {
+                        break;
+                    }
+                }
+                let target = dry.drawn();
+                if target.iter().all(|&n| cpu_ready(n)) {
+                    dry.set_options(self.handover_options);
+                    pane.handover = dry;
+                    moves += dry_moves;
+                    let after_drawn = pane.handover.drawn();
+                    if after_drawn != before_drawn || !pane.waiting.is_empty() {
+                        changed = true;
+                    }
+                    pane.waiting.clear();
+                    pane.held = 0;
+                } else {
+                    if target != pane.waiting {
+                        changed = true;
+                    }
+                    pane.held = before_drawn.len();
+                    pane.waiting = target;
+                }
+                continue;
+            }
             let gpu_ready = &pane.gpu_ready;
             let step = pane.handover.step(&tree, &pane.list, &pane.needed, &|node| {
                 cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))

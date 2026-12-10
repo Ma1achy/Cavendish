@@ -90,6 +90,14 @@ filter = 'test(slow_no_default_features_strips_symbols_and_keeps_text_growth_wit
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 7 }
 
+# Headless editor town-settle ray-picking tests (`crates/cav-app/tests/editor/s25.rs`): each settles
+# `town`'s 1,692-node cut and ~2,200 streamed chunks and smooth coarse surfaces across
+# `cav_sim::read::threads()`. One at a time, up to three minutes each in debug builds.
+[[profile.default.overrides]]
+filter = 'test(picking_finds_the_world) | test(picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern) | test(rays_and_sweeps_over_town_are_brute_force) | test(the_nearer_of_a_body_and_the_world_is_picked)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # ---- Memory (the build PC froze on 6 December 2026: 24 GB, two tiers at once) -----------------------
 #
 # THE RULE. A tier's test threads are slots of 512 MB each (`xtask/src/guard.rs`, SLOT_BYTES), and
@@ -135,9 +143,9 @@ threads-required = 4
 [[profile.default.overrides]]
 filter = 'test(slow_the_forward_store_stays_within_its_budget) | test(slow_the_octree_after_an_edit_is_a_fresh_build_on_town) | test(slow_a_patched_read_is_a_fresh_read_within_their_ledgers_on_town_and_world_box) | test(slow_each_chunk_is_voxelised_once_a_read_of_town) | test(slow_the_whole_town_is_read) | test(wl_o4_scoped_update_bounds_reaches_and_matches_fresh_build)'
 threads-required = 3
-# Band 2 (340 to 680 MB): a figure bounded in series and streamed; and every other GPU test.
+# Band 2 (340 to 680 MB): a figure bounded in series and streamed, headless editor town-settle tests, and every other GPU test.
 [[profile.default.overrides]]
-filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(gpu_)'
+filter = 'test(slow_a_figure_is_bounded_in_series_and_its_data_is_streamed) | test(picking_finds_the_world) | test(picking_a_distant_non_resident_piece_hits_cover_while_resident_chunks_govern) | test(rays_and_sweeps_over_town_are_brute_force) | test(the_nearer_of_a_body_and_the_world_is_picked) | test(gpu_)'
 threads-required = 2
 
 # The real comparisons of `cav profile compare` (TASK-S25-40, PR-S2 and PR-S3) time the binary

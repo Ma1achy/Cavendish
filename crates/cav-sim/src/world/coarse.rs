@@ -385,40 +385,62 @@ impl World {
         let Some((centre, mut mesh)) = self.coarse_surface_with_brick(level, key, cache, mesher)? else {
             return Ok(None);
         };
-        let pkeys = Self::adjacent_parent_keys(key);
-        let p_level = level + 1;
-        for &pk in &pkeys {
-            if let std::collections::btree_map::Entry::Vacant(e) = parent_surfaces.entry((p_level, pk)) {
-                let built = if self.reaches_brick(p_level, pk) {
-                    self.coarse_surface(p_level, pk, cache, mesher)?.map(Arc::new)
-                } else {
-                    None
-                };
-                e.insert(built);
+        let top_level = super::cut::WorldCut::new(self).map_or(0, |w| super::cut::CutSource::top_level(&w));
+        if level < top_level {
+            let c = [key.x, key.y, key.z];
+            let p_own = c.map(|v| v.div_euclid(2));
+            let rem = c.map(|v| v.rem_euclid(2));
+            let reach_shift: [bool; 3] = std::array::from_fn(|a| {
+                mesh.vertices
+                    .iter()
+                    .chain(&mesh.extra_vertices)
+                    .any(|v| if rem[a] == 0 { v.cell[a] <= 1 } else { v.cell[a] >= 28 })
+            });
+            let step = rem.map(|r| if r == 0 { -1 } else { 1 });
+            let mut sorted_pkeys = Vec::with_capacity(8);
+            for dz in 0..=i64::from(reach_shift[2]) {
+                for dy in 0..=i64::from(reach_shift[1]) {
+                    for dx in 0..=i64::from(reach_shift[0]) {
+                        sorted_pkeys.push(ChunkKey::new(
+                            p_own[0] + dx * step[0],
+                            p_own[1] + dy * step[1],
+                            p_own[2] + dz * step[2],
+                        ));
+                    }
+                }
             }
-        }
-        // `pkeys[0]` is `P_own`; sort remaining keys deterministically so parent insertion order into
-        // `link_parents` is identical for any two fine bricks sharing a boundary cell.
-        let mut sorted_pkeys = pkeys;
-        sorted_pkeys.sort();
-        let parent_arcs: Vec<Arc<SurfaceMesh>> = sorted_pkeys
-            .iter()
-            .filter_map(|pk| parent_surfaces.get(&(p_level, *pk)).and_then(Clone::clone))
-            .collect();
-        if !parent_arcs.is_empty() {
-            let parent_refs: Vec<&SurfaceMesh> = parent_arcs.iter().map(Arc::as_ref).collect();
-            mesh.link_parents(&parent_refs);
-        }
-        let c = [key.x, key.y, key.z];
-        let p_own = c.map(|v| v.div_euclid(2));
-        for axis in 0..3 {
-            let side_bit = c[axis].rem_euclid(2) as usize;
-            let face = 2 * axis + side_bit;
-            let mut pk = p_own;
-            pk[axis] += if side_bit == 0 { -1 } else { 1 };
-            let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
-            let coarse_nbr = parent_surfaces.get(&(p_level, nbr_key)).and_then(|o| o.as_deref());
-            mesh.build_coarse_stitches(face, coarse_nbr);
+            let p_level = level + 1;
+            for &pk in &sorted_pkeys {
+                if let std::collections::btree_map::Entry::Vacant(e) = parent_surfaces.entry((p_level, pk)) {
+                    let built = if self.reaches_brick(p_level, pk) {
+                        self.coarse_surface(p_level, pk, cache, mesher)?.map(Arc::new)
+                    } else {
+                        None
+                    };
+                    e.insert(built);
+                }
+            }
+            sorted_pkeys.sort();
+            let parent_arcs: Vec<Arc<SurfaceMesh>> = sorted_pkeys
+                .iter()
+                .filter_map(|pk| parent_surfaces.get(&(p_level, *pk)).and_then(Clone::clone))
+                .collect();
+            if !parent_arcs.is_empty() {
+                let parent_refs: Vec<&SurfaceMesh> = parent_arcs.iter().map(Arc::as_ref).collect();
+                mesh.link_parents(&parent_refs);
+            }
+            for axis in 0..3 {
+                if !reach_shift[axis] {
+                    continue;
+                }
+                let side_bit = rem[axis] as usize;
+                let face = 2 * axis + side_bit;
+                let mut pk = p_own;
+                pk[axis] += step[axis];
+                let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
+                let coarse_nbr = parent_surfaces.get(&(p_level, nbr_key)).and_then(|o| o.as_deref());
+                mesh.build_coarse_stitches(face, coarse_nbr);
+            }
         }
         if level == 1 {
             mesh.build_finer_skirts(&centre);
