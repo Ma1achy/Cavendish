@@ -13,6 +13,7 @@ prof-alloc = ["prof", "dep:cav-prof-alloc", "cav-prof/prof-alloc"]
 tracy = ["prof", "cav-prof/tracy"]
 
 [dependencies]
+cav-audio.workspace = true
 cav-core.workspace = true
 cav-debug = { workspace = true, default-features = false }
 cav-engine = { workspace = true, default-features = false }
@@ -31,6 +32,7 @@ serde_json.workspace = true
 web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal.workspace = true # native live audio device host (`src/audio/native.rs`); web uses AudioWorklet (`TASK-S31-09`)
 egui-wgpu = { workspace = true, features = ["winit"] } # the native window; eframe on the web has none
 
 # The browser build (`src/web.rs`): the runner's future, the console logger, and the page's

@@ -19,16 +19,17 @@
 //! z up).
 //!
 //! ## What it may depend on
-//! Every other library crate of the workspace (`cav-core`, `cav-prof`, optional `cav-prof-alloc`
-//! behind `prof-alloc`, `cav-sim`, `cav-engine`, `cav-gpu`, `cav-render`, `cav-plot`), and nothing
-//! may depend on it: the command line and the MCP server do not link the window. It must hold no
-//! scene state of its own: whatever a panel does is a [`cav_engine::Command`], and whatever it
-//! shows is a reply.
+//! Every other library crate of the workspace (`cav-core`, `cav-audio`, `cav-prof`, optional
+//! `cav-prof-alloc` behind `prof-alloc`, `cav-sim`, `cav-engine`, `cav-gpu`, `cav-render`,
+//! `cav-plot`), and nothing may depend on it: the command line and the MCP server do not link the
+//! window. It must hold no scene state of its own: whatever a panel does is a
+//! [`cav_engine::Command`], and whatever it shows is a reply.
 
 #![warn(missing_docs)]
 
 pub mod actions;
 pub mod app;
+pub mod audio_scene;
 pub mod camera;
 pub mod dialogs;
 pub mod editors;
@@ -83,6 +84,14 @@ pub mod window;
 #[cfg(target_arch = "wasm32")]
 #[path = "window/web.rs"]
 pub mod window;
+// Live audio output (`TASK-S31-03`): `cpal` device stream natively, unavailable in a browser page
+// until `TASK-S31-09`'s AudioWorklet host lands.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "audio/native.rs"]
+pub mod audio;
+#[cfg(target_arch = "wasm32")]
+#[path = "audio/web.rs"]
+pub mod audio;
 
 pub use panes::{GpuPanes, NoSurface, PaneSurface};
 pub use shell::{APP_COMMANDS, ConsoleFilter, Layout, Shell};

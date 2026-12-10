@@ -163,6 +163,7 @@ pub const PLAN: &[(&str, &[&str])] = &[
         "cav-app",
         &[
             "cav-core",
+            "cav-audio",
             "cav-prof",
             "cav-prof-alloc",
             "cav-sim",
@@ -177,6 +178,7 @@ pub const PLAN: &[(&str, &[&str])] = &[
         "cav",
         &[
             "cav-core",
+            "cav-audio",
             "cav-prof",
             "cav-prof-alloc",
             "cav-sim",
@@ -268,13 +270,13 @@ pub fn dependency_faults(manifests: &[Manifest], allowances: &Allowances) -> Vec
 /// What a crate must never link, directly or through anything it depends on: the command line,
 /// the MCP server and the plots run with no window (REBUILD §3.1; S1's review, finding 8).
 pub const MUST_NOT_LINK: &[(&str, &[&str])] = &[
-    ("cav", &["winit", "eframe", "cav-app", "cav-prof-alloc"]),
+    ("cav", &["winit", "eframe", "cav-app", "cav-prof-alloc", "cpal"]),
     ("cav-app", &["cav-prof-alloc"]),
     ("cav-plot", &["winit", "eframe", "cav-app"]),
     ("cav-engine", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-sim", &["egui", "wgpu", "winit", "eframe"]),
     ("cav-core", &["serde", "egui", "wgpu"]),
-    ("cav-audio", &["cav-engine", "cav-app", "egui", "wgpu", "winit", "eframe"]),
+    ("cav-audio", &["cav-engine", "cav-app", "cpal", "egui", "wgpu", "winit", "eframe"]),
     ("cav-prof", &["cav-core", "cav-prof-alloc", "serde", "egui", "wgpu", "winit", "eframe"]),
 ];
 

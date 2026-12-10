@@ -12,13 +12,18 @@ use cav_core::time::Time;
 use cav_core::trig::{cos_turns, sin_turns};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AudioError, AudioEvent, AudioRenderer,
-    BLOCK_LEN, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DelayKind,
-    DelayLine, Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, INFRA_BANDS,
-    LateTickEvent, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M,
-    MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, Ramp, RenderConfig, SAMPLE_RATE, SAMPLE_RATE_HZ,
-    SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, SampleClock, SoundSource, SourceAttachment, SourceId,
-    SourceParams, StereoFrame, TickSnapshot, TonePartial, limp_mass_law_tl_db, verify_byte_identity,
+    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AirMedium, AudioError, AudioEvent,
+    AudioRenderer, BLOCK_LEN, BandFilterKind, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_MAX_TL_DB,
+    DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
+    KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_DELAY_SAMPLES,
+    MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M,
+    MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M, Ramp, RenderConfig,
+    RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
+    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
+    StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M, head_shadow_ild_db, limp_mass_law_tl_db,
+    listener_basis, listener_pose_from_camera_basis, portable_asin, solve_retarded_time,
+    sound_speed_from_temperature_c, verify_byte_identity, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -240,7 +245,15 @@ fn build_sa7_scene() -> (Vec<SoundSource>, Vec<TickSnapshot>) {
                 *slot = hf_roll;
             }
             let delay_kind = if id % 8 == 0 { DelayKind::Sinc16 } else { DelayKind::Cubic };
-            params.push(SourceParams { id: SourceId(id), gain, band_gains, delay_samples, pan, delay_kind });
+            params.push(SourceParams {
+                id: SourceId(id),
+                gain,
+                band_gains,
+                delay_samples,
+                pan,
+                delay_kind,
+                binaural: None,
+            });
         }
         let mut events = Vec::new();
         if t == 2 {
@@ -276,6 +289,8 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
         max_delay_samples: 512,
         threads: 1,
         track_late_ticks: true,
+        band_filter: BandFilterKind::OnePole,
+        pre_roll_sources: false,
     };
     let total_frames = 20_000usize;
 
@@ -316,6 +331,7 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
                     delay_samples: 12.0 + 9.5 * (0.5 + 0.5 * cos_turns(ph * 0.7)),
                     pan: 0.7 * sin_turns(ph * 0.4),
                     delay_kind: DelayKind::Cubic,
+                    binaural: None,
                 }],
                 events: Vec::new(),
             }
@@ -448,6 +464,7 @@ fn sa7_impulse_at_n_appears_at_n_plus_l_for_every_callback_size() {
                 delay_samples: 0.0,
                 pan: -1.0, // hard left: left_w = cos(0) = 1.0 exact, right_w = sin(0) = 0.0 exact
                 delay_kind: DelayKind::Sinc16,
+                binaural: None,
             }],
             events: Vec::new(),
         };
@@ -1170,4 +1187,979 @@ fn sa3_acoustic_material_transmission_gains_and_controls_hold() {
     .unwrap();
     assert!((elastomer.band_reflection_energy()[0] - 0.95).abs() < 1.0e-15);
     assert_eq!(elastomer.slab(0.05), Err(AcousticMaterialError::InvalidPoissonRatio { poisson: 0.5 }));
+}
+
+/// Independent IEEE-754 `std` reference evaluation of ISO 9613-1:1993 Eqs. (3)–(5) (`dB/m`),
+/// matching `docs/research/audio/audio_air.py` (`iso9613_alpha`).
+fn reference_iso9613_alpha_db_per_m(f_hz: f64, t_c: f64, rh_pct: f64, p_kpa: f64) -> f64 {
+    let t = t_c + 273.15;
+    let (t0, t01) = (293.15, 273.16);
+    let pr = p_kpa / 101.325;
+    let c = -6.8346 * (t01 / t).powf(1.261) + 4.6151;
+    let h = rh_pct * 10.0f64.powf(c) / pr;
+    let fr_o = pr * (24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h));
+    let fr_n =
+        pr * (t / t0).powf(-0.5) * (9.0 + 280.0 * h * (-4.170 * ((t / t0).powf(-1.0 / 3.0) - 1.0)).exp());
+    let nit = 0.1068 * (-3_352.0 / t).exp() / (fr_n + f_hz * f_hz / fr_n);
+    let oxy = 0.012_75 * (-2_239.1 / t).exp() / (fr_o + f_hz * f_hz / fr_o);
+    8.686 * f_hz * f_hz * (1.84e-11 / pr * (t / t0).powf(0.5) + (t / t0).powf(-2.5) * (oxy + nit))
+}
+
+#[test]
+fn sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls() {
+    // 1. Sound speed c(T) = 331.3 * sqrt(1 + T / 273.15) (audio_air.py A3).
+    let c20 = sound_speed_from_temperature_c(20.0).unwrap();
+    let c0 = sound_speed_from_temperature_c(0.0).unwrap();
+    assert!((c20 - 343.214_62).abs() < 1.0e-4, "c(20 C) = {c20}");
+    assert!((c0 - 331.3).abs() < 1.0e-12, "c(0 C) = {c0}");
+
+    // Domain refusals before calling portable::{ln, exp}.
+    for bad_t in [f64::NAN, f64::INFINITY, -85.0, 105.0] {
+        assert!(AirMedium::try_new(bad_t, 70.0, STANDARD_PRESSURE_KPA).is_err());
+    }
+    for bad_rh in [f64::NAN, -0.1, 100.1] {
+        assert!(AirMedium::try_new(20.0, bad_rh, STANDARD_PRESSURE_KPA).is_err());
+    }
+    for bad_p in [f64::NAN, 0.0, 0.5, 1_200.0] {
+        assert!(AirMedium::try_new(20.0, 70.0, bad_p).is_err());
+    }
+
+    // 2. SA-1a against ISO 9613-2 Table 2 rounded rows (10 C and 20 C, 70 % RH, 101.325 kPa).
+    let iso_table_10c: [f64; EAR_BANDS] = [0.1, 0.4, 1.0, 1.9, 3.7, 9.7, 32.8, 117.0];
+    let iso_table_20c: [f64; EAR_BANDS] = [0.1, 0.3, 1.1, 2.8, 5.0, 9.0, 22.9, 76.6];
+    for (temp_c, table) in [(10.0, iso_table_10c), (20.0, iso_table_20c)] {
+        let air = AirMedium::try_new(temp_c, 70.0, STANDARD_PRESSURE_KPA).unwrap();
+        let got = air.band_alpha_db_per_km();
+        for (b, (&x, &t)) in got.iter().zip(table.iter()).enumerate() {
+            let tol = (0.03 * t).max(0.05);
+            assert!(
+                (x - t).abs() <= tol,
+                "ISO table {temp_c} C band {} Hz: got {x:.4} dB/km vs table {t:.1} (tol {tol:.3})",
+                EAR_BAND_CENTRES_HZ[b]
+            );
+        }
+    }
+
+    // 3. SA-1a across all 8 climates {0, 10, 20, 35} C x {30, 70} % RH and all 8 octave bands.
+    let mut worst_portable_diff_db_km = 0.0f64;
+    for temp_c in [0.0, 10.0, 20.0, 35.0] {
+        for rh_pct in [30.0, 70.0] {
+            let air = AirMedium::try_new(temp_c, rh_pct, STANDARD_PRESSURE_KPA).unwrap();
+            let bands_km = air.band_alpha_db_per_km();
+            for (b, &f_hz) in EAR_BAND_CENTRES_HZ.iter().enumerate() {
+                let ref_km =
+                    1_000.0 * reference_iso9613_alpha_db_per_m(f_hz, temp_c, rh_pct, STANDARD_PRESSURE_KPA);
+                let diff = (bands_km[b] - ref_km).abs();
+                worst_portable_diff_db_km = worst_portable_diff_db_km.max(diff);
+                let tol = (0.03 * ref_km).max(0.05);
+                assert!(diff <= tol && diff < 1.0e-9, "({temp_c} C, {rh_pct} %) {f_hz} Hz diff={diff:e}");
+            }
+        }
+    }
+
+    // Cross-check published audit figures from docs/research/audio/audio_air.out.txt line 20.
+    let air_20_70 = AirMedium::standard_20c_70rh();
+    let air_20_30 = AirMedium::try_new(20.0, 30.0, STANDARD_PRESSURE_KPA).unwrap();
+    assert!((air_20_70.alpha_db_per_km(1_000.0).unwrap() - 4.978).abs() < 0.002);
+    assert!((air_20_70.alpha_db_per_km(4_000.0).unwrap() - 23.086).abs() < 0.002);
+    assert!((air_20_70.alpha_db_per_km(8_000.0).unwrap() - 77.633).abs() < 0.002);
+    assert!((air_20_30.alpha_db_per_km(1_000.0).unwrap() - 5.01).abs() < 0.01);
+    assert!((air_20_30.alpha_db_per_km(4_000.0).unwrap() - 48.9).abs() < 0.1);
+
+    // Paired failing controls for SA-1a: omitting nitrogen (-19.8 %) and RH as fraction (-69.4 %).
+    let a4k = air_20_70.alpha_db_per_km(4_000.0).unwrap();
+    let no_nit_4k = 1_000.0 * air_20_70.alpha_without_nitrogen_db_per_m(4_000.0).unwrap();
+    let frac_rh_4k = 1_000.0 * air_20_70.alpha_with_rh_as_fraction_db_per_m(4_000.0).unwrap();
+    let no_nit_rel = (no_nit_4k - a4k) / a4k;
+    let frac_rh_rel = (frac_rh_4k - a4k) / a4k;
+    assert!(
+        no_nit_rel < -0.15 && (no_nit_rel - (-0.198)).abs() < 0.01,
+        "control (no nitrogen) expected ~ -19.8 %, got {:+.1} %",
+        100.0 * no_nit_rel
+    );
+    assert!(
+        frac_rh_rel < -0.50 && (frac_rh_rel - (-0.694)).abs() < 0.01,
+        "control (RH as fraction) expected ~ -69.4 %, got {:+.1} %",
+        100.0 * frac_rh_rel
+    );
+
+    // 4. SA-1b: 10 distances 1 .. 200 m within <= 0.05 dB of `20 lg(r_0 / r) - alpha * r`,
+    // measured BOTH analytically AND on actual stereo waveforms rendered through `DirectModel` +
+    // `AudioRenderer` (`R1`).
+    let distances_m: [f64; 10] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0, 150.0, 200.0];
+    let clock = SampleClock::default_48k();
+    // 0.25 s render (12 000 frames); skip first 4 800 frames (0.10 s) so all filter poles settle,
+    // then measure RMS over the remaining 4 800 frames (0.10 s = exact whole cycles of every band).
+    let settle_start = SOFTWARE_LATENCY_SAMPLES + 4_800;
+    let measure_len = 4_800usize;
+    let total_frames = settle_start + measure_len + 256;
+
+    let measure_rendered_level_db = |air: AirMedium,
+                                     freq_hz: f64,
+                                     dist_m: f64,
+                                     distance_law: DistanceGainLaw,
+                                     enable_air: bool,
+                                     band_filter: BandFilterKind|
+     -> f64 {
+        let dcfg = DirectConfig {
+            air,
+            spatial_mode: SpatialMode::WoodworthHeadShadow,
+            head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+            delay_kind: DelayKind::Sinc16,
+            distance_law,
+            enable_air_absorption: enable_air,
+            max_delay_samples: 48_000,
+            sample_rate_hz: SAMPLE_RATE_HZ,
+        };
+        let model = DirectModel::try_new(dcfg).unwrap();
+        let mut rcfg = dcfg.render_config();
+        rcfg.band_filter = band_filter;
+        // Source placed straight ahead (+Y, median plane u = 0) at distance `dist_m` with W = 1 W.
+        let src = SoundSource::tone(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(Vec3::new(0.0, dist_m, 0.0))),
+            freq_hz,
+            1.0,
+        )
+        .unwrap();
+        let sources = vec![src];
+        let snaps = model.build_snapshots_for_frames(
+            &clock,
+            total_frames,
+            &sources,
+            |_| Pose::at(Vec3::ZERO),
+            |s, _| match s.attachment() {
+                SourceAttachment::World(p) => p,
+                _ => Pose::at(Vec3::ZERO),
+            },
+        );
+        let rendered = AudioRenderer::render_offline(sources, snaps, total_frames, rcfg).unwrap();
+        // Combined binaural power left^2 + right^2 equals mono^2 at u = 0 (`CENTRE_EAR_GAIN^2 * 2 = 1`).
+        let mut power_sum = 0.0;
+        for i in settle_start..(settle_start + measure_len) {
+            let l = rendered.left[i];
+            let r = rendered.right[i];
+            power_sum += l * l + r * r;
+        }
+        let rms = (power_sum / (measure_len as f64)).sqrt();
+        20.0 * rms.log10()
+    };
+
+    let mut worst_rendered_err_db = 0.0f64;
+    for (t_c, rh) in [(10.0, 70.0), (20.0, 70.0), (35.0, 30.0)] {
+        let air = AirMedium::try_new(t_c, rh, STANDARD_PRESSURE_KPA).unwrap();
+        for freq_hz in [125.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0] {
+            for &r_m in &distances_m {
+                let expected_db = air.free_field_level_db(r_m, freq_hz).unwrap();
+                let analytic_expected =
+                    20.0 * (REFERENCE_DISTANCE_M / r_m).log10() - air.alpha_db_per_m(freq_hz).unwrap() * r_m;
+                assert!((expected_db - analytic_expected).abs() < 1.0e-12);
+
+                let got_db = measure_rendered_level_db(
+                    air,
+                    freq_hz,
+                    r_m,
+                    DistanceGainLaw::InverseDistance { ref_distance_m: REFERENCE_DISTANCE_M },
+                    true,
+                    BandFilterKind::OctaveShelf,
+                );
+                let err_db = (got_db - expected_db).abs();
+                worst_rendered_err_db = worst_rendered_err_db.max(err_db);
+                assert!(
+                    err_db <= 0.05,
+                    "SA-1b ({t_c} C, {rh} %) {freq_hz} Hz at {r_m} m: rendered {got_db:.4} dB vs \
+                     expected {expected_db:.4} dB (err {err_db:.4} dB > 0.05 dB)"
+                );
+            }
+        }
+    }
+
+    // Near-field clamp below MIN_DISTANCE_M = 0.25 m.
+    assert_eq!(
+        air_20_70.free_field_level_db(0.05, 1_000.0).unwrap(),
+        air_20_70.free_field_level_db(MIN_DISTANCE_M, 1_000.0).unwrap()
+    );
+
+    // Paired failing controls for SA-1b:
+    // (i) Intensity 1/r amplitude law (3.01 dB/doubling) fails badly (> 3 dB at 2 m, > 22 dB at 200 m).
+    let expected_200m_1k = air_20_70.free_field_level_db(200.0, 1_000.0).unwrap();
+    let bad_intensity_2m = air_20_70.intensity_law_control_level_db(2.0, 1_000.0).unwrap();
+    let good_2m = air_20_70.free_field_level_db(2.0, 1_000.0).unwrap();
+    let bad_intensity_rendered_200m = measure_rendered_level_db(
+        air_20_70,
+        1_000.0,
+        200.0,
+        DistanceGainLaw::IntensityControl { ref_distance_m: REFERENCE_DISTANCE_M },
+        true,
+        BandFilterKind::OctaveShelf,
+    );
+    assert!((bad_intensity_2m - good_2m).abs() > 3.0);
+    assert!((bad_intensity_rendered_200m - expected_200m_1k).abs() > 22.0);
+
+    // (ii) Omitting air absorption at 4 kHz, 200 m misses by ~4.62 dB (>> 0.05 dB).
+    let expected_200m_4k = air_20_70.free_field_level_db(200.0, 4_000.0).unwrap();
+    let no_air_rendered_200m_4k = measure_rendered_level_db(
+        air_20_70,
+        4_000.0,
+        200.0,
+        DistanceGainLaw::InverseDistance { ref_distance_m: REFERENCE_DISTANCE_M },
+        false,
+        BandFilterKind::OctaveShelf,
+    );
+    assert!((no_air_rendered_200m_4k - expected_200m_4k).abs() > 4.5);
+
+    // (iii) Uncalibrated 1-pole `OnePole` filter bank at 1 kHz / 4 kHz, 200 m leaks adjacent-band
+    // phase and misses <= 0.05 dB (> 0.10 dB at 1 kHz, > 0.20 dB at 4 kHz).
+    let uncal_onepole_200m_1k = measure_rendered_level_db(
+        air_20_70,
+        1_000.0,
+        200.0,
+        DistanceGainLaw::InverseDistance { ref_distance_m: REFERENCE_DISTANCE_M },
+        true,
+        BandFilterKind::OnePole,
+    );
+    let uncal_onepole_200m_4k = measure_rendered_level_db(
+        air_20_70,
+        4_000.0,
+        200.0,
+        DistanceGainLaw::InverseDistance { ref_distance_m: REFERENCE_DISTANCE_M },
+        true,
+        BandFilterKind::OnePole,
+    );
+    let uncal_err_1k_db = (uncal_onepole_200m_1k - expected_200m_1k).abs();
+    let uncal_err_4k_db = (uncal_onepole_200m_4k - expected_200m_4k).abs();
+    let uncal_err_db = uncal_err_1k_db.max(uncal_err_4k_db);
+    assert!(
+        uncal_err_1k_db > 0.05 && uncal_err_4k_db > 0.20,
+        "control (uncalibrated 1-pole EarBands at 1 kHz / 4 kHz, 200 m) must miss <= 0.05 dB (> 0.20 dB), \
+         got 1k={uncal_err_1k_db:.4} dB, 4k={uncal_err_4k_db:.4} dB"
+    );
+
+    eprintln!(
+        "SA-1: worst_portable_alpha_diff={worst_portable_diff_db_km:.2e} dB/km, \
+         worst_rendered_1_to_200m_err={worst_rendered_err_db:.4} dB (tol 0.05 dB); \
+         controls: no_nit={:+.1}%, rh_frac={:+.1}%, intensity_200m_err={:+.2} dB, uncal_1pole_err={uncal_err_db:.3} dB",
+        100.0 * no_nit_rel,
+        100.0 * frac_rh_rel,
+        bad_intensity_rendered_200m - expected_200m_1k
+    );
+}
+
+#[test]
+fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
+    // End-to-end R1 verification of audio_signal.py (F1): source passing at v = 20 m/s along
+    // x(t) = v * (t - 1.0), y = 2.0 m (closest approach b = 2 m at clock t = 1.0 s, spanning
+    // audio_signal.py's t_rel in [-1.0, 1.0) over clock [0.0, 2.0) s), c = 343.2 m/s, 48 kHz.
+    let v = 20.0;
+    let b = 2.0;
+    let c = SOUND_SPEED_M_S;
+    let air = AirMedium::standard_20c_70rh().with_sound_speed_m_s(c).unwrap();
+    let clock = SampleClock::default_48k();
+    let n_signal = (2.0 * SAMPLE_RATE) as usize; // 96 000 frames
+    let total_frames = n_signal + SOFTWARE_LATENCY_SAMPLES + 256;
+
+    // Exact analytic retarded reference `sin(2 pi f (t_e - 1.0)) / r(t_e)` for each sample n.
+    let mut te_arr = Vec::with_capacity(n_signal);
+    let mut r_arr = Vec::with_capacity(n_signal);
+    for n in 0..n_signal {
+        let t_rel = (n as f64) / SAMPLE_RATE - 1.0;
+        let mut te_rel = t_rel;
+        for _ in 0..60 {
+            let x = v * te_rel;
+            let r = (x * x + b * b).sqrt();
+            let g = te_rel + r / c - t_rel;
+            let dg = 1.0 + (v * x / r) / c;
+            te_rel -= g / dg;
+        }
+        let x = v * te_rel;
+        let r = (x * x + b * b).sqrt();
+        te_arr.push(te_rel);
+        r_arr.push(r);
+    }
+
+    let run_r1_pass = |freq_hz: f64, kind: DelayKind| -> (f64, Vec<f64>) {
+        // Generator::Tone has peak sqrt(2 * W), so W = 0.5 W gives peak amplitude 1.0; phase
+        // sin(2 pi f (t - 1.0)) equals sin(2 pi f t) because f * 1.0 is an integer (1 000 or 6 000)
+        // number of whole turns! With WoodworthNoShelf and listener facing +X (right ear along -Y,
+        // wait: placing source in the median plane x-z so u = 0 gives exact mono per ear * 1/sqrt(2)!).
+        // Even simpler: listener at origin facing +Y, trajectory in the median y-z plane
+        // `y(t) = v * (t - 1.0), z = b` (`u = 0` everywhere, so left == right == signal / sqrt(2)).
+        let dcfg = DirectConfig {
+            air,
+            spatial_mode: SpatialMode::WoodworthHeadShadow,
+            head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+            delay_kind: kind,
+            distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+            enable_air_absorption: false,
+            max_delay_samples: 8_192,
+            sample_rate_hz: SAMPLE_RATE_HZ,
+        };
+        let model = DirectModel::try_new(dcfg).unwrap();
+        let src = SoundSource::tone(SourceId(1), SourceAttachment::Body(0), freq_hz, 0.5).unwrap();
+        let sources = vec![src];
+        let snaps = model.build_snapshots_for_frames(
+            &clock,
+            total_frames,
+            &sources,
+            |_| Pose::at(Vec3::ZERO),
+            |_, t_clock| Pose::at(Vec3::new(0.0, v * (t_clock - 1.0), b)),
+        );
+        let rendered =
+            AudioRenderer::render_offline(sources, snaps, total_frames, dcfg.render_config()).unwrap();
+
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let mut sig = Vec::with_capacity(n_signal);
+        let mut err_sq = 0.0;
+        let mut ref_sq = 0.0;
+        for n in 0..n_signal {
+            let y = rendered.left[n + SOFTWARE_LATENCY_SAMPLES] * sqrt2;
+            sig.push(y);
+            let t_rel = (n as f64) / SAMPLE_RATE - 1.0;
+            if t_rel > -0.5 && t_rel < 0.5 {
+                let exact = sin_turns(freq_hz * te_arr[n]) / r_arr[n];
+                let d = y - exact;
+                err_sq += d * d;
+                ref_sq += exact * exact;
+            }
+        }
+        (10.0 * (err_sq / ref_sq).log10(), sig)
+    };
+
+    let (r1_1k_nearest, _) = run_r1_pass(1_000.0, DelayKind::Nearest);
+    let (r1_1k_cubic, sig_1k_cubic) = run_r1_pass(1_000.0, DelayKind::Cubic);
+    let (r1_1k_sinc16, _) = run_r1_pass(1_000.0, DelayKind::Sinc16);
+
+    let (r1_6k_nearest, _) = run_r1_pass(6_000.0, DelayKind::Nearest);
+    let (r1_6k_linear, _) = run_r1_pass(6_000.0, DelayKind::Linear);
+    let (r1_6k_cubic, _) = run_r1_pass(6_000.0, DelayKind::Cubic);
+    let (r1_6k_sinc16, _) = run_r1_pass(6_000.0, DelayKind::Sinc16);
+
+    assert!(r1_1k_cubic <= -60.0, "R1 1 kHz Cubic {r1_1k_cubic:.2} dB > -60 dB");
+    assert!(r1_1k_sinc16 <= -60.0, "R1 1 kHz Sinc16 {r1_1k_sinc16:.2} dB > -60 dB");
+    assert!(r1_6k_cubic <= -40.0, "R1 6 kHz Cubic {r1_6k_cubic:.2} dB > -40 dB");
+    assert!(r1_6k_sinc16 <= -40.0, "R1 6 kHz Sinc16 {r1_6k_sinc16:.2} dB > -40 dB");
+
+    // Observed instantaneous Doppler frequency at t_rel = -0.9 s (`|t_rel + 0.9| < 0.025 s`).
+    let mut seg = Vec::new();
+    let mut te_sum = 0.0;
+    for n in 0..n_signal {
+        let t_rel = (n as f64) / SAMPLE_RATE - 1.0;
+        if (t_rel + 0.9).abs() < 0.025 {
+            seg.push(sig_1k_cubic[n] * r_arr[n]);
+            te_sum += te_arr[n];
+        }
+    }
+    let te_mean = te_sum / (seg.len() as f64);
+    let xs = v * te_mean;
+    let rr = (xs * xs + b * b).sqrt();
+    let v_r = v * xs / rr;
+    let f_expected = 1_000.0 * c / (c + v_r);
+
+    let n_pad = 131_072usize;
+    let mut padded = vec![Complex::default(); n_pad];
+    let denom = (seg.len() - 1) as f64;
+    for (k, &s) in seg.iter().enumerate() {
+        let hann = 0.5 - 0.5 * cos_turns((k as f64) / denom);
+        padded[k] = Complex::new(s * hann, 0.0);
+    }
+    let spec = fft(&padded);
+    let mut peak_bin = 1usize;
+    let mut peak_mag = 0.0;
+    for (k, bin) in spec.iter().take(n_pad / 2).enumerate().skip(1) {
+        let mag = bin.norm_squared();
+        if mag > peak_mag {
+            peak_mag = mag;
+            peak_bin = k;
+        }
+    }
+    let f_meas = (peak_bin as f64) * SAMPLE_RATE / (n_pad as f64);
+    assert!(
+        (f_meas - f_expected).abs() <= 0.20,
+        "R1 Doppler freq {f_meas:.2} Hz missed {f_expected:.2} Hz by > 0.20 Hz"
+    );
+
+    // Paired failing controls:
+    // (1) Nearest and Linear fail thresholds.
+    assert!(r1_1k_nearest > -60.0 && r1_6k_nearest > -40.0);
+    assert!(r1_6k_linear > -40.0);
+
+    // (2) Tick-rate (1 024-sample = 21.33 ms) linear delay chord (`binaural: None`) fails 6 kHz
+    // because closest-approach curvature `v^2 / b = 200 m/s^2` has a 1.14 cm sagitta (> 1 rad at 6 kHz).
+    let src_6k = SoundSource::tone(SourceId(1), SourceAttachment::Body(0), 6_000.0, 0.5).unwrap();
+    let needed_ticks = ((total_frames as u64) + CONTROL_TICK_SAMPLES).div_ceil(CONTROL_TICK_SAMPLES) + 1;
+    let mut chord_snaps = Vec::with_capacity(needed_ticks as usize);
+    for t_idx in 0..needed_ticks {
+        let n0 = (t_idx * CONTROL_TICK_SAMPLES) as usize;
+        let idx = n0.min(n_signal - 1);
+        let t_rel = (idx as f64) / SAMPLE_RATE - 1.0;
+        let tau = (t_rel - te_arr[idx]) * SAMPLE_RATE;
+        chord_snaps.push(TickSnapshot {
+            tick: ControlTick(t_idx),
+            listener_pose: Pose::at(Vec3::ZERO),
+            sources: vec![SourceParams {
+                id: SourceId(1),
+                gain: 1.0 / r_arr[idx],
+                band_gains: [1.0; EAR_BANDS],
+                delay_samples: tau,
+                pan: -1.0,
+                delay_kind: DelayKind::Cubic,
+                binaural: None,
+            }],
+            events: Vec::new(),
+        });
+    }
+    let rcfg_chord = RenderConfig { pre_roll_sources: true, ..RenderConfig::default() };
+    let rendered_chord =
+        AudioRenderer::render_offline(vec![src_6k], chord_snaps, total_frames, rcfg_chord).unwrap();
+    let mut chord_err_sq = 0.0;
+    let mut chord_ref_sq = 0.0;
+    for n in 0..n_signal {
+        let t_rel = (n as f64) / SAMPLE_RATE - 1.0;
+        if t_rel > -0.5 && t_rel < 0.5 {
+            let y = rendered_chord.left[n + SOFTWARE_LATENCY_SAMPLES];
+            let exact = sin_turns(6_000.0 * te_arr[n]) / r_arr[n];
+            let d = y - exact;
+            chord_err_sq += d * d;
+            chord_ref_sq += exact * exact;
+        }
+    }
+    let chord_6k_db = 10.0 * (chord_err_sq / chord_ref_sq).log10();
+    assert!(
+        chord_6k_db > -20.0,
+        "control (21.33 ms tick-chord delay without sub-tick trajectory) must fail -40 dB, got {chord_6k_db:.1} dB"
+    );
+
+    // Non-finite input guard on public `solve_retarded_time`: never panics or leaks NaN/inf.
+    for (bad_t, bad_c, bad_max_tau, bad_listener) in [
+        (f64::NAN, 343.2, 1.0, Vec3::ZERO),
+        (f64::INFINITY, 343.2, f64::INFINITY, Vec3::ZERO),
+        (0.5, f64::INFINITY, 1.0, Vec3::ZERO),
+        (0.5, f64::NAN, f64::NAN, Vec3::new(f64::NAN, 0.0, 0.0)),
+    ] {
+        let sol = solve_retarded_time(bad_t, bad_listener, Vec3::ZERO, bad_c, bad_max_tau, |_| {
+            (Pose::at(Vec3::new(3.0, 4.0, 0.0)), Vec3::new(10.0, 0.0, 0.0))
+        });
+        assert!(
+            sol.emission_time_s.is_finite()
+                && sol.delay_s.is_finite()
+                && sol.distance_m.is_finite()
+                && sol.doppler_ratio.is_finite()
+                && sol.delay_rate.is_finite(),
+            "non-finite solve_retarded_time input leaked non-finite output: {sol:?}"
+        );
+    }
+    let sol_bad_traj = solve_retarded_time(0.5, Vec3::ZERO, Vec3::ZERO, 343.2, 1.0, |_| {
+        (Pose::at(Vec3::new(f64::INFINITY, f64::NAN, 0.0)), Vec3::new(f64::NAN, 0.0, 0.0))
+    });
+    assert!(sol_bad_traj.doppler_ratio.is_finite() && sol_bad_traj.delay_s.is_finite());
+
+    eprintln!(
+        "SA-8 (R1): 1k cubic={r1_1k_cubic:.1} dB, sinc16={r1_1k_sinc16:.1} dB; \
+         6k cubic={r1_6k_cubic:.1} dB, sinc16={r1_6k_sinc16:.1} dB; f_obs={f_meas:.2} Hz \
+         (exp {f_expected:.2} Hz); tick-chord control={chord_6k_db:.1} dB"
+    );
+}
+
+/// Estimates interaural time difference (`tau_left - tau_right`, microseconds) of a rendered stereo
+/// burst `(left, right)` at `fs_hz` by `1.5 kHz` Hamming-windowed sinc low-pass + `16x` FFT
+/// zero-padded cross-correlation (`docs/research/audio/audio_hrtf.py` `itd_sig`).
+fn estimate_rendered_itd_us(left: &[f64], right: &[f64], fs_hz: f64) -> f64 {
+    assert_eq!(left.len(), right.len());
+    let n = left.len();
+    assert!(n.is_power_of_two());
+
+    // 255-tap Hamming low-pass at fc = 1 500 Hz.
+    let taps = 255usize;
+    let mid = ((taps - 1) as f64) * 0.5;
+    let fc_ratio = 2.0 * 1_500.0 / fs_hz;
+    let mut kernel = vec![0.0; taps];
+    let mut k_sum = 0.0;
+    for (i, slot) in kernel.iter_mut().enumerate() {
+        let t = (i as f64) - mid;
+        let hamming = 0.54 - 0.46 * cos_turns((i as f64) / ((taps - 1) as f64));
+        let w = crate::portable_sinc(fc_ratio * t) * hamming * fc_ratio;
+        *slot = w;
+        k_sum += w;
+    }
+    for slot in &mut kernel {
+        *slot /= k_sum;
+    }
+    let convolve_same = |sig: &[f64]| -> Vec<f64> {
+        let half = taps / 2;
+        (0..sig.len())
+            .map(|idx| {
+                let mut acc = 0.0;
+                for (k, &h) in kernel.iter().enumerate() {
+                    let s_idx = (idx + k) as isize - (half as isize);
+                    if s_idx >= 0 && (s_idx as usize) < sig.len() {
+                        acc += sig[s_idx as usize] * h;
+                    }
+                }
+                acc
+            })
+            .collect()
+    };
+    let lp_l = convolve_same(left);
+    let lp_r = convolve_same(right);
+
+    let up = 16usize;
+    let n_up = n * up;
+    let upsample = |sig: &[f64]| -> Vec<f64> {
+        let c_in: Vec<Complex> = sig.iter().map(|&v| Complex::new(v, 0.0)).collect();
+        let spec = fft(&c_in);
+        let mut padded = vec![Complex::default(); n_up];
+        padded[0] = spec[0];
+        for k in 1..(n / 2) {
+            padded[k] = spec[k];
+            padded[n_up - k] = spec[n - k];
+        }
+        padded[n / 2] = Complex::new(0.5 * spec[n / 2].re, 0.5 * spec[n / 2].im);
+        padded[n_up - n / 2] = padded[n / 2].conjugate();
+        // Inverse FFT: conj(FFT(conj(Y))) / n_up * up = conj(FFT(conj(Y))) / n.
+        let conj_in: Vec<Complex> = padded.iter().map(|c| c.conjugate()).collect();
+        let inv = fft(&conj_in);
+        let scale = 1.0 / (n as f64);
+        inv.iter().map(|c| c.re * scale).collect()
+    };
+    let u_l = upsample(&lp_l);
+    let u_r = upsample(&lp_r);
+
+    // Cross-correlation via 2 * n_up FFT over lags [-1600, +1600] (~ +-2.08 ms at 48 kHz * 16).
+    let m = 2 * n_up;
+    let mut pad_l = vec![Complex::default(); m];
+    let mut pad_r = vec![Complex::default(); m];
+    for i in 0..n_up {
+        pad_l[i] = Complex::new(u_l[i], 0.0);
+        pad_r[i] = Complex::new(u_r[i], 0.0);
+    }
+    let fl = fft(&pad_l);
+    let fr = fft(&pad_r);
+    let prod_conj: Vec<Complex> =
+        fl.iter().zip(fr.iter()).map(|(&a, &b)| a.times(b.conjugate()).conjugate()).collect();
+    let cc = fft(&prod_conj);
+
+    let search = 1_600isize;
+    let mut best_lag = 0isize;
+    let mut best_val = f64::NEG_INFINITY;
+    for lag in -search..=search {
+        let idx = if lag < 0 { (m as isize + lag) as usize } else { lag as usize };
+        let val = cc[idx].re;
+        if val > best_val {
+            best_val = val;
+            best_lag = lag;
+        }
+    }
+    if best_val <= 1.0e-20 {
+        return 0.0;
+    }
+    (best_lag as f64) / ((up as f64) * fs_hz) * 1.0e6
+}
+
+#[test]
+fn r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail() {
+    // 1. Portable arcsin accuracy (< 2 ulp / < 5e-16 rad across [-1, 1], exact endpoints).
+    assert_eq!(portable_asin(0.0), 0.0);
+    assert!((portable_asin(1.0) - std::f64::consts::FRAC_PI_2).abs() < 1.0e-15);
+    assert!((portable_asin(-1.0) + std::f64::consts::FRAC_PI_2).abs() < 1.0e-15);
+    assert!(portable_asin(f64::NAN).is_nan());
+    let mut worst_asin_err = 0.0f64;
+    for k in -10_000..=10_000i32 {
+        let x = f64::from(k) / 10_000.0;
+        worst_asin_err = worst_asin_err.max((portable_asin(x) - x.asin()).abs());
+    }
+    assert!(worst_asin_err < 5.0e-16, "portable_asin max error {worst_asin_err:e} rad");
+
+    // Camera basis -> listener Pose round-trip across views.
+    for (yaw_deg, pitch_deg) in [(0.0, 0.0), (-90.0, 0.0), (45.0, 20.0), (-90.0, 90.0)] {
+        let (yaw, pitch) = (yaw_deg * PI / 180.0, pitch_deg * PI / 180.0);
+        let to_eye = [pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin()];
+        let right = [-yaw.sin(), yaw.cos(), 0.0];
+        let up = [
+            to_eye[1] * right[2] - to_eye[2] * right[1],
+            to_eye[2] * right[0] - to_eye[0] * right[2],
+            to_eye[0] * right[1] - to_eye[1] * right[0],
+        ];
+        let pose = listener_pose_from_camera_basis([1.0, 2.0, 1.7], to_eye, right, up);
+        let (r_out, f_out, u_out) = listener_basis(pose);
+        assert!((r_out - Vec3::new(right[0], right[1], right[2])).length() < 1.0e-12);
+        assert!((f_out - Vec3::new(-to_eye[0], -to_eye[1], -to_eye[2])).length() < 1.0e-12);
+        assert!((u_out - Vec3::new(up[0], up[1], up[2])).length() < 1.0e-12);
+    }
+
+    // 2. Woodworth ITD against KEMAR horizontal ITD table (0..180 deg).
+    let mut itd_sq_err = 0.0;
+    for (&az_deg, &kemar_us) in KEMAR_ITD_AZIMUTHS_DEG.iter().zip(KEMAR_ITD_US.iter()) {
+        let u = sin_turns(az_deg / 360.0);
+        let model_us = woodworth_itd_seconds(u, WOODWORTH_HEAD_RADIUS_M, SOUND_SPEED_M_S) * 1.0e6;
+        let diff = model_us - kemar_us;
+        itd_sq_err += diff * diff;
+    }
+    let woodworth_rms_us = (itd_sq_err / (KEMAR_ITD_AZIMUTHS_DEG.len() as f64)).sqrt();
+    assert!(woodworth_rms_us <= 40.0, "Woodworth RMS residual {woodworth_rms_us:.1} us > 40.0 us");
+
+    // 3. Head-shadow shelf against the 25-point KEMAR horizontal ILD table (`audio_hrtf.out.txt` E2).
+    assert_eq!(head_shadow_ild_db(1_000.0, 0.0, SAMPLE_RATE), 0.0);
+    assert!(head_shadow_ild_db(31.5, 1.0, SAMPLE_RATE).abs() < 0.5, "sub-bass must diffract (< 0.5 dB)");
+
+    let mut sq_all = 0.0;
+    let mut sq_90 = 0.0;
+    let mut sq_no_shelf = 0.0;
+    let mut sq_equal_power = 0.0;
+    for (f_idx, &freq_hz) in KEMAR_ILD_FREQS_HZ.iter().enumerate() {
+        for (a_idx, &az_deg) in KEMAR_ILD_AZIMUTHS_DEG.iter().enumerate() {
+            let u = sin_turns(az_deg / 360.0);
+            let kemar_db = KEMAR_ILD_DB[f_idx][a_idx];
+            let shelf_db = head_shadow_ild_db(freq_hz, u, SAMPLE_RATE);
+            let diff = shelf_db - kemar_db;
+            sq_all += diff * diff;
+            if (az_deg - 90.0).abs() < 1.0e-9 {
+                sq_90 += diff * diff;
+            }
+            // Control 1: Woodworth ITD with no shelf (0 dB ILD everywhere).
+            sq_no_shelf += kemar_db * kemar_db;
+            // Control 2: constant-power stereo pan law (`(u + 1) * pi / 4` -> capped at 40 dB at u = 1).
+            let (rw, lw) = cav_core::trig::sin_cos_turns((u + 1.0) * 0.125);
+            let ep_ild = if lw > 1.0e-2 { 20.0 * (rw / lw).log10() } else { 40.0 };
+            let ep_diff = ep_ild - kemar_db;
+            sq_equal_power += ep_diff * ep_diff;
+        }
+    }
+    let rms_25_db = (sq_all / 25.0).sqrt();
+    let rms_90_db = (sq_90 / 5.0).sqrt();
+    let rms_no_shelf_db = (sq_no_shelf / 25.0).sqrt();
+    let rms_equal_power_db = (sq_equal_power / 25.0).sqrt();
+
+    assert!(rms_25_db <= 3.0, "25-point KEMAR ILD RMS {rms_25_db:.2} dB > 3.0 dB");
+    assert!(rms_90_db <= 2.5, "90-deg KEMAR ILD RMS {rms_90_db:.2} dB > 2.5 dB");
+    assert!(rms_no_shelf_db > 10.0, "control (no shelf) must fail > 10 dB, got {rms_no_shelf_db:.2} dB");
+    assert!(
+        rms_equal_power_db > 6.0,
+        "control (equal-power pan) must fail > 6 dB, got {rms_equal_power_db:.2} dB"
+    );
+
+    // 4. Rendered binaural white-noise output check (audio_hrtf.py E3): render 16 384 frames of
+    // keyed white noise at azimuths 30, 60, 90 deg through `DirectModel` + `AudioRenderer` and
+    // verify rendered ITD agrees with Woodworth ITD within <= 1/16 sample (1.30 us <= 1.5 us),
+    // while equal-power pan gives ~0 us ITD and swapped ears invert the sign!
+    let air = AirMedium::standard_20c_70rh().with_sound_speed_m_s(SOUND_SPEED_M_S).unwrap();
+    let clock = SampleClock::default_48k();
+    let win_len = 8_192usize;
+    let skip = SOFTWARE_LATENCY_SAMPLES + 2_048;
+    let total_frames = skip + win_len + 256;
+    let one_sixteenth_sample_us = 1.0e6 / (16.0 * SAMPLE_RATE); // 1.302 us
+
+    for (az_deg, kemar_itd_ref) in [(30.0, 293.4), (60.0, 610.8), (90.0, 702.9)] {
+        let az_turns = az_deg / 360.0;
+        let pos = Vec3::new(3.0 * sin_turns(az_turns), 3.0 * cos_turns(az_turns), 0.0);
+        let u = sin_turns(az_turns);
+        let expected_itd_us = woodworth_itd_seconds(u, WOODWORTH_HEAD_RADIUS_M, SOUND_SPEED_M_S) * 1.0e6;
+
+        let render_for_mode = |mode: SpatialMode| -> (Vec<f64>, Vec<f64>) {
+            let dcfg = DirectConfig {
+                air,
+                spatial_mode: mode,
+                head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+                delay_kind: DelayKind::Sinc16,
+                distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+                enable_air_absorption: false,
+                max_delay_samples: 4_096,
+                sample_rate_hz: SAMPLE_RATE_HZ,
+            };
+            let model = DirectModel::try_new(dcfg).unwrap();
+            let src = SoundSource::white_noise(
+                SourceId(1),
+                SourceAttachment::World(Pose::at(pos)),
+                [0.125; EAR_BANDS],
+                7_777,
+            )
+            .unwrap();
+            let sources = vec![src];
+            let snaps = model.build_snapshots_for_frames(
+                &clock,
+                total_frames,
+                &sources,
+                |_| Pose::at(Vec3::ZERO),
+                |s, _| match s.attachment() {
+                    SourceAttachment::World(p) => p,
+                    _ => Pose::at(Vec3::ZERO),
+                },
+            );
+            let out =
+                AudioRenderer::render_offline(sources, snaps, total_frames, dcfg.render_config()).unwrap();
+            (out.left[skip..skip + win_len].to_vec(), out.right[skip..skip + win_len].to_vec())
+        };
+
+        let (l_bin, r_bin) = render_for_mode(SpatialMode::WoodworthHeadShadow);
+        let meas_itd_us = estimate_rendered_itd_us(&l_bin, &r_bin, SAMPLE_RATE);
+        let itd_diff = (meas_itd_us - expected_itd_us).abs();
+        assert!(
+            itd_diff <= one_sixteenth_sample_us + 0.2,
+            "az {az_deg} deg rendered ITD {meas_itd_us:.2} us vs Woodworth {expected_itd_us:.2} us \
+             (diff {itd_diff:.2} us)"
+        );
+
+        // Control (a): swapped ears inverts ITD sign (< -250 us).
+        let swapped_itd_us = estimate_rendered_itd_us(&r_bin, &l_bin, SAMPLE_RATE);
+        assert!(swapped_itd_us < -250.0, "control (swapped ears) ITD={swapped_itd_us:.1} us");
+
+        // Control (b): equal-power panning has 0 us ITD, missing KEMAR by >= 290 us.
+        let (l_ep, r_ep) = render_for_mode(SpatialMode::EqualPower);
+        let ep_itd_us = estimate_rendered_itd_us(&l_ep, &r_ep, SAMPLE_RATE);
+        assert!(
+            ep_itd_us.abs() < 2.0 && (ep_itd_us - kemar_itd_ref).abs() > 290.0,
+            "control (equal-power pan) ITD={ep_itd_us:.1} us"
+        );
+    }
+
+    eprintln!(
+        "R1-KEMAR: portable_asin_max_err={worst_asin_err:.2e} rad, Woodworth_ITD_RMS={woodworth_rms_us:.1} us, \
+         KEMAR_ILD_25pt_RMS={rms_25_db:.2} dB, KEMAR_ILD_90deg_RMS={rms_90_db:.2} dB \
+         (controls: no_shelf={rms_no_shelf_db:.2} dB, equal_power={rms_equal_power_db:.2} dB)"
+    );
+}
+
+#[test]
+fn sa6_and_sa7_r1_direct_sound_splatter_and_byte_identity_hold() {
+    let air = AirMedium::standard_20c_70rh();
+    let clock = SampleClock::default_48k();
+    let dcfg = DirectConfig {
+        air,
+        spatial_mode: SpatialMode::WoodworthHeadShadow,
+        head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+        delay_kind: DelayKind::Sinc16,
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: true,
+        max_delay_samples: 8_192,
+        sample_rate_hz: SAMPLE_RATE_HZ,
+    };
+    let model = DirectModel::try_new(dcfg).unwrap();
+
+    // 1. SA-6 through R1:
+    // (a) -20 dB gain transition (1.0 -> 0.1) on a lateral 1 000 Hz R1 source (`az = 60 deg`,
+    //     `r = 3.0 m`, WoodworthHeadShadow + HeadShadowShelf + OctaveShelf + Sinc16) at 30 ms and
+    //     50 ms ramps vs 0 ms step and 20 ms ramp controls through the exact same R1 pipeline;
+    // (b) a continuous 360 deg/s azimuth orbit at constant radius r = 3.0 m around a 1 kHz source.
+    let az60_turns = 60.0 / 360.0;
+    let lat_pos = Vec3::new(3.0 * sin_turns(az60_turns), 3.0 * cos_turns(az60_turns), 0.0);
+    let step_frames = 24_000usize;
+    let step_sample: u64 = 12_000; // 0.25 s (inside ControlTick(11): 11 * 1024 = 11 264)
+    let step_tick = ControlTick(step_sample / CONTROL_TICK_SAMPLES);
+    let lat_src = vec![
+        SoundSource::tone(SourceId(1), SourceAttachment::World(Pose::at(lat_pos)), 1_000.0, 0.5).unwrap(),
+    ];
+    let mut lat_snaps = model.build_snapshots_for_frames(
+        &clock,
+        step_frames,
+        &lat_src,
+        |_| Pose::at(Vec3::ZERO),
+        |s, _| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    for snap in &mut lat_snaps {
+        if snap.tick == step_tick {
+            snap.events.push(AudioEvent::GainTarget {
+                source_id: SourceId(1),
+                sample_index: step_sample,
+                gain: 0.1,
+            });
+        } else if snap.tick > step_tick {
+            for p in &mut snap.sources {
+                p.gain = 0.1;
+            }
+        }
+    }
+    let out_k0 = SOFTWARE_LATENCY_SAMPLES + (step_sample as usize);
+    let eval_r1_gain_splatter = |out: &RenderedAudio| -> f64 {
+        let sp_l = band_splatter_db(&out.left[out_k0 - 2_400..out_k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+        let sp_r = band_splatter_db(&out.right[out_k0 - 2_400..out_k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+        sp_l.max(sp_r)
+    };
+
+    let rcfg_r1_30ms = RenderConfig { ramp_samples: MIN_RAMP_SAMPLES, ..dcfg.render_config() };
+    let rcfg_r1_50ms = RenderConfig { ramp_samples: DEFAULT_RAMP_SAMPLES, ..dcfg.render_config() };
+    let out_r1_30ms =
+        AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, rcfg_r1_30ms).unwrap();
+    let out_r1_50ms =
+        AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, rcfg_r1_50ms).unwrap();
+    let r1_gain_30ms_db = eval_r1_gain_splatter(&out_r1_30ms);
+    let r1_gain_50ms_db = eval_r1_gain_splatter(&out_r1_50ms);
+    assert!(
+        r1_gain_30ms_db <= -60.0,
+        "SA-6 (R1) 30 ms -20 dB gain ramp leaked {r1_gain_30ms_db:.2} dB > -60.0 dB"
+    );
+    assert!(
+        r1_gain_50ms_db <= -60.0,
+        "SA-6 (R1) 50 ms -20 dB gain ramp leaked {r1_gain_50ms_db:.2} dB > -60.0 dB"
+    );
+
+    // Production refusal + paired failing controls (0 ms step and 20 ms = 960 samples) through R1.
+    for short_ramp in [0usize, 960] {
+        let bad_cfg = RenderConfig { ramp_samples: short_ramp, ..dcfg.render_config() };
+        assert!(matches!(
+            AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, bad_cfg),
+            Err(AudioError::RampTooShort { .. })
+        ));
+    }
+    let out_r1_0ms = AudioRenderer::render_offline_unclamped_ramp(
+        lat_src.clone(),
+        lat_snaps.clone(),
+        step_frames,
+        0,
+        dcfg.render_config(),
+    )
+    .unwrap();
+    let out_r1_20ms = AudioRenderer::render_offline_unclamped_ramp(
+        lat_src,
+        lat_snaps,
+        step_frames,
+        960,
+        dcfg.render_config(),
+    )
+    .unwrap();
+    let r1_gain_0ms_db = eval_r1_gain_splatter(&out_r1_0ms);
+    let r1_gain_20ms_db = eval_r1_gain_splatter(&out_r1_20ms);
+    assert!(
+        r1_gain_0ms_db > -20.0,
+        "control (R1 0 ms gain step) must leak > -20 dB, got {r1_gain_0ms_db:.2} dB"
+    );
+    assert!(
+        r1_gain_20ms_db > -60.0,
+        "control (R1 20 ms gain ramp) must fail <= -60 dB, got {r1_gain_20ms_db:.2} dB"
+    );
+
+    let orbit_frames = 48_000 + SOFTWARE_LATENCY_SAMPLES + 1_024;
+    let orbit_src = vec![SoundSource::tone(SourceId(1), SourceAttachment::Body(0), 1_000.0, 0.5).unwrap()];
+    let orbit_snaps = model.build_snapshots_for_frames(
+        &clock,
+        orbit_frames,
+        &orbit_src,
+        |_| Pose::at(Vec3::ZERO),
+        |_, t| {
+            // 360 deg/s = 1.0 turn/s circle of radius 3.0 m in horizontal plane -> constant
+            // propagation distance r = 3.0 m, pure 360 deg/s Woodworth-ITD + head-shadow sweep!
+            Pose::at(Vec3::new(3.0 * sin_turns(t), 3.0 * cos_turns(t), 0.0))
+        },
+    );
+    let mut rcfg_30ms = dcfg.render_config();
+    rcfg_30ms.ramp_samples = MIN_RAMP_SAMPLES;
+    let rendered_orbit =
+        AudioRenderer::render_offline(orbit_src.clone(), orbit_snaps.clone(), orbit_frames, rcfg_30ms)
+            .unwrap();
+
+    // Check 100 ms (4 800-sample) Hann windows across all four quadrants of the 360 deg/s sweep.
+    let mut worst_orbit_splatter_db = f64::NEG_INFINITY;
+    for start_ms in [150usize, 300, 500, 750] {
+        let i0 = SOFTWARE_LATENCY_SAMPLES + start_ms * 48;
+        let sp_l = band_splatter_db(&rendered_orbit.left[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        let sp_r = band_splatter_db(&rendered_orbit.right[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        worst_orbit_splatter_db = worst_orbit_splatter_db.max(sp_l).max(sp_r);
+    }
+    assert!(
+        worst_orbit_splatter_db <= -60.0,
+        "SA-6 360 deg/s R1 azimuth sweep leaked {worst_orbit_splatter_db:.2} dB > -60.0 dB"
+    );
+
+    // Control for SA-6 sweep: stepping Woodworth ear delay discontinuously once per 1 024-sample
+    // control tick (zero derivative, flat step per tick) creates audible tick-rate delay clicks.
+    let mut stepped_delay = DelayLine::try_new(1_024).unwrap();
+    stepped_delay.reset_at(-512);
+    for i in -512..0i64 {
+        stepped_delay.push(sin_turns(1_000.0 * (i as f64) / SAMPLE_RATE));
+    }
+    let mut y_stepped = Vec::with_capacity(24_000);
+    let mut held_tau = 0.0;
+    for n in 0..24_000usize {
+        if n % (CONTROL_TICK_SAMPLES as usize) == 0 {
+            let t = (n as f64) / SAMPLE_RATE;
+            let u = sin_turns(t);
+            held_tau = 400.0
+                + 0.5 * woodworth_itd_seconds(u, WOODWORTH_HEAD_RADIUS_M, SOUND_SPEED_M_S) * SAMPLE_RATE;
+        }
+        stepped_delay.push(sin_turns(1_000.0 * (n as f64) / SAMPLE_RATE));
+        y_stepped.push(stepped_delay.read(held_tau, DelayKind::Cubic));
+    }
+    let stepped_splatter_db = band_splatter_db(&y_stepped[12_000..16_800], 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(
+        stepped_splatter_db > -50.0,
+        "control (tick-stepped un-interpolated ITD) must leak > -60 dB, got {stepped_splatter_db:.2} dB"
+    );
+
+    // 2. SA-7 byte-identity matrix on a multi-source moving R1 scene (Doppler + ISO 9613-1 +
+    // Woodworth ITD + head-shadow shelf across callback sizes 1..=1500 and 1, 2, 6 threads).
+    let r1_sources = vec![
+        SoundSource::tone(SourceId(10), SourceAttachment::Body(0), 440.0, 0.02).unwrap(),
+        SoundSource::white_noise(SourceId(3), SourceAttachment::Body(1), [0.004; EAR_BANDS], 42).unwrap(),
+        SoundSource::try_new(
+            SourceId(7),
+            SourceAttachment::Body(2),
+            [0.0, 0.005, 0.01, 0.01, 0.01, 0.005, 0.002, 0.001],
+            [0.0; INFRA_BANDS],
+            Directivity::Cardioid { axis: Vec3::Y },
+            GainLaw::GroundPlane,
+            Generator::MultiTone {
+                partials: vec![
+                    TonePartial { frequency_hz: 330.0, phase_turns: 0.0, weight: 0.7 },
+                    TonePartial { frequency_hz: 2_640.0, phase_turns: 0.25, weight: 0.3 },
+                ],
+            },
+        )
+        .unwrap(),
+    ];
+    let r1_frames = 12_000usize;
+    let r1_snaps = model.build_snapshots_for_frames(
+        &clock,
+        r1_frames,
+        &r1_sources,
+        |t| Pose::at(Vec3::new(0.5 * t, 0.0, 1.65)),
+        |src, t| match src.id().0 {
+            10 => Pose::at(Vec3::new(-12.0 + 18.0 * t, 4.0, 1.5)),
+            3 => Pose::at(Vec3::new(6.0 * cos_turns(0.4 * t), 8.0 + 3.0 * sin_turns(0.4 * t), 2.0)),
+            _ => Pose::at(Vec3::new(-3.0, -7.0 + 5.0 * t, 0.0)),
+        },
+    );
+    let report = verify_byte_identity(&r1_sources, &r1_snaps, r1_frames, dcfg.render_config()).unwrap();
+    assert_eq!(report.runs_compared, 10);
+    assert_eq!(report.differing_f64_bytes, 0);
+    assert_eq!(report.differing_wav_bytes, 0);
+
+    // 3. Real-time callback memory bounds: `late_ticks` stays capped at pre-reserved
+    // `MAX_LATE_TICK_EVENTS` (`256`) with zero reallocation while `late_tick_count()` counts all
+    // `320` late ticks, and expired `TickSnapshot`s are dropped/pruned to `snapshots_pending() == 0`.
+    let live_cfg = RenderConfig {
+        track_late_ticks: true,
+        pre_roll_sources: false,
+        max_delay_samples: 512,
+        ..dcfg.render_config()
+    };
+    let mut live_renderer = AudioRenderer::try_new(Vec::new(), live_cfg).unwrap();
+    let mut cb_buf = [StereoFrame::ZERO; 1_024];
+    for _ in 0..320 {
+        live_renderer.render_callback(&mut cb_buf);
+    }
+    assert_eq!(live_renderer.late_tick_count(), 320);
+    assert_eq!(live_renderer.late_ticks().len(), MAX_LATE_TICK_EVENTS);
+    assert_eq!(live_renderer.late_ticks()[0].tick, ControlTick(0));
+    assert_eq!(
+        live_renderer.late_ticks()[MAX_LATE_TICK_EVENTS - 1].tick,
+        ControlTick((MAX_LATE_TICK_EVENTS - 1) as u64)
+    );
+    // Submitting an already-passed tick is ignored immediately.
+    live_renderer.submit_snapshot(TickSnapshot::empty(ControlTick(10)));
+    assert_eq!(live_renderer.snapshots_pending(), 0);
+    // Submitting a near-future tick and jumping past it prunes it on the next tick boundary.
+    let next_tick = live_renderer.next_block_sample() / CONTROL_TICK_SAMPLES;
+    live_renderer.submit_snapshot(TickSnapshot::empty(ControlTick(next_tick)));
+    live_renderer.render_callback(&mut cb_buf);
+    assert_eq!(live_renderer.snapshots_pending(), 0);
+
+    eprintln!(
+        "SA-6 & SA-7 (R1): r1_gain_30ms={r1_gain_30ms_db:.2} dB, 50ms={r1_gain_50ms_db:.2} dB \
+         (controls: 0ms={r1_gain_0ms_db:.2} dB, 20ms={r1_gain_20ms_db:.2} dB); \
+         360deg/s_orbit_splatter={worst_orbit_splatter_db:.2} dB \
+         (tick-stepped control={stepped_splatter_db:.2} dB); R1_SA7_f64_digest={:#018x}, \
+         diff_bytes=({}, {})",
+        report.f64_digest, report.differing_f64_bytes, report.differing_wav_bytes
+    );
 }

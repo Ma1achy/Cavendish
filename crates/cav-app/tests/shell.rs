@@ -597,6 +597,7 @@ fn the_console_shows_answers_and_keeps_window_commands_out_of_the_engine() {
                 || (*name == "pointer" && wrong.contains("pointer <"))
                 || (*name == "probe-at" && wrong.contains("probe-at <"))
                 || (*name == "viewport" && wrong.contains("viewport <"))
+                || (*name == "audio" && wrong.contains("audio <"))
                 || *name == "reset"
                 || *name == "focus",
             "{name}: {wrong}"
