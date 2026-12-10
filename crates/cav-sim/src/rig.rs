@@ -46,11 +46,17 @@ use crate::materials::MaterialSpec;
 use crate::{Poses, Representation, ShapeSpec};
 
 pub mod sway;
+pub mod tree;
 
 pub use sway::{
     BendingMode, ChainBeamSpec, DEFAULT_AIR_DENSITY_KG_PER_M3, DEFAULT_BASE_STIFFNESS_FACTOR,
     DEFAULT_SWAY_MODES, MAX_SWAY_MODES, SwayJointSpec, SwaySpec, SwayWindProfile, SwayWindSpec, chain_modes,
     chain_modes_with,
+};
+pub use tree::{
+    DEFAULT_BRANCH_COUNT, DEFAULT_BRANCH_MASS_KG, DEFAULT_BRANCH_PIECES, DEFAULT_FOLIAGE_MASS_KG,
+    DEFAULT_NEAR_RADIUS_M, DEFAULT_STEM_MASS_KG, DEFAULT_STEM_PIECES, GeneratedTreeRig, TreeMassBreakdown,
+    TreeRigSpec, single_material_library_tree_masses,
 };
 
 /// The most bones a rig has.
@@ -766,8 +772,7 @@ impl Rigged {
     /// `breaks` the times its body's motion is not smooth.
     ///
     /// # Errors
-    /// When a bone's tree cannot be made, or a bone's material carries a density field (a turned
-    /// graded body is not read yet), in words naming the bone.
+    /// When a bone's tree cannot be made, in words naming the bone.
     pub fn new(
         rig: &RigSpec,
         materials: &[MaterialSpec],
@@ -782,12 +787,6 @@ impl Rigged {
         let mut masses = Vec::with_capacity(rig.bones.len());
         for (i, tree) in rig.trees(materials)?.into_iter().enumerate() {
             let bone = &rig.bones[i];
-            if !tree.graded.is_empty() {
-                return Err(format!(
-                    "bone `{}`: a bone whose material has a density field is not read yet (a bone is a turned body)",
-                    bone.name
-                ));
-            }
             masses.push(tree.body().mass);
             let (c, p) = (Arc::clone(&compiled), Arc::clone(poses));
             let position: Place = Box::new(move |t| {
@@ -878,6 +877,37 @@ impl Rigged {
     #[must_use]
     pub fn bone(&self, i: usize) -> &TreeBody<Place> {
         &self.bones[i]
+    }
+
+    /// Combined graded-density curvature residual ledger across any graded bones of `self`
+    /// (`TASK-S6-31`, `None` when every bone is uniform or linearly graded).
+    #[must_use]
+    pub fn graded_ledger(&self) -> Option<RiggedGradedLedger<'_>> {
+        self.bones.iter().any(|b| b.graded_ledger().is_some()).then_some(RiggedGradedLedger { rigged: self })
+    }
+}
+
+/// The graded-density residual ledger of a [`Rigged`] body (`TASK-S6-31`), summing each graded
+/// bone's [`TreeBody::graded_ledger`] in bone order (`kg/m`, never negative).
+pub struct RiggedGradedLedger<'a> {
+    rigged: &'a Rigged,
+}
+
+impl cav_core::forward::Source for RiggedGradedLedger<'_> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
+        let mut sum = [0.0; 2];
+        for bone in &self.rigged.bones {
+            if let Some(ledger) = bone.graded_ledger() {
+                let d = ledger.difference(tower, heights, lower, upper, time);
+                sum[0] += d[0];
+                sum[1] += d[1];
+            }
+        }
+        sum
+    }
+
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
+        self.rigged.breaks(from, to, out);
     }
 }
 

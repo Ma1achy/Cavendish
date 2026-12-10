@@ -1057,9 +1057,6 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     /// The same body, turned as `turn` says at each time (see [`Self::turn`]'s documentation).
     /// `position` is then the position of the body's origin, the point the body turns about
     /// (for a spin about an offset pivot, the pose's position, not the pivot).
-    ///
-    /// Not for a graded body (TASK-S6-07): its read along a turned line is not built, and reading
-    /// one at a time when it is turned panics.
     #[must_use]
     pub fn turned(mut self, turn: impl Fn(Time) -> Quat + Send + Sync + 'static) -> Self {
         self.turn = Some(Box::new(turn));
@@ -1293,9 +1290,8 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// What the leaves weigh in all, kilograms: the cubes, then the cut cells' points, then the
-    /// solids' pieces (the graded leaves are not counted: a graded body has none of the first
-    /// three), each summed in the order the read sums them. For a uniform body this is its tree's
-    /// mass up to rounding.
+    /// solids' pieces, then any graded leaves, each summed in the order the read sums them. For a
+    /// uniform or graded body this is its tree's mass up to rounding.
     #[must_use]
     pub fn leaf_mass(&self) -> f64 {
         let mut total = 0.0;
@@ -1307,6 +1303,9 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         }
         for (_, q) in &self.solids {
             total += q.mass;
+        }
+        for g in &self.graded {
+            total += g.mass;
         }
         total
     }
@@ -1480,13 +1479,33 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// [`Self::piece_exact`] with the arm points in the body's frame.
-    fn piece_exact_along(&self, solid: &super::cut::PieceSolid, top: Vec3, direction: Vec3, gap: f64) -> f64 {
+    fn piece_exact_along(
+        &self,
+        k: usize,
+        solid: &super::cut::PieceSolid,
+        top: Vec3,
+        direction: Vec3,
+        gap: f64,
+    ) -> f64 {
+        let d = top - solid.centre;
+        if let Some(&(a, b)) = self.linear.get(k) {
+            if gap == 0.0 {
+                return 0.0;
+            }
+            let lower = d + direction * gap;
+            return solid
+                .parts
+                .iter()
+                .map(|(sign, part)| {
+                    part.field_linear(sign * a, b * *sign, d).potential
+                        - part.field_linear(sign * a, b * *sign, lower).potential
+                })
+                .sum();
+        }
         solid
             .parts
             .iter()
-            .map(|(sign, part)| {
-                part.difference_along(sign * self.density, top - solid.centre, direction, gap)
-            })
+            .map(|(sign, part)| part.difference_along(sign * self.density, d, direction, gap))
             .sum()
     }
 
@@ -1518,9 +1537,6 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         upper: f64,
         time: Time,
     ) -> [f64; 2] {
-        // Graded leaves (TASK-S6-07) have no read along a turned line yet; `cav_sim` refuses such a
-        // body before it gets here.
-        assert!(self.graded.is_empty() && self.linear.is_empty(), "a turned graded body is not read yet");
         let offset = (self.position)(time) - tower;
         let direction = turn.rotate_inverse(Vec3::Z);
         let gap = lower - upper;
@@ -1538,12 +1554,15 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
                     quadrupole_difference_along(q.mass, &q.second, d, direction, gap)
                 };
             }
-            for (solid, q) in &self.solids {
+            for (k, (solid, q)) in self.solids.iter().enumerate() {
                 sum += if self.is_near_along(solid, q, top, direction, gap) {
-                    self.piece_exact_along(solid, top, direction, gap)
+                    self.piece_exact_along(k, solid, top, direction, gap)
                 } else {
                     self.piece_by_moments_along(q, top, direction, gap)
                 };
+            }
+            for g in &self.graded {
+                sum += g.difference_along(top - g.centre, direction, gap);
             }
             sum
         })
@@ -1626,6 +1645,31 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
             return [0.0; 2];
         }
         let offset = (body.position)(time) - tower;
+        if let Some(turn) = body.turn_at(time) {
+            let direction = turn.rotate_inverse(Vec3::Z);
+            let gap = lower - upper;
+            return heights.map(|height| {
+                let top = upper_point_in_body(turn, offset, height, upper);
+                let mut sum = 0.0;
+                for g in &body.graded {
+                    sum += g.residual_bound_along(top - g.centre, direction, gap);
+                }
+                for (k, (solid, q)) in body.solids.iter().enumerate() {
+                    if !body.is_near_along(solid, q, top, direction, gap) {
+                        continue;
+                    }
+                    let Some(&residual) = body.residual.get(k) else { continue };
+                    sum += super::graded::whole_residual_bound_along(
+                        residual,
+                        q.side,
+                        top - solid.centre,
+                        direction,
+                        gap,
+                    );
+                }
+                sum
+            });
+        }
         heights.map(|height| {
             let mut sum = 0.0;
             for g in &body.graded {

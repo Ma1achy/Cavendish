@@ -92,8 +92,11 @@ pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
 pub use rig::{
-    BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, Gait, RigSpec, Rigged, Skin, SwayJointSpec, SwaySpec,
-    SwayWindProfile, SwayWindSpec, Swing, chain_modes, chain_modes_with,
+    BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, DEFAULT_BRANCH_COUNT, DEFAULT_BRANCH_MASS_KG,
+    DEFAULT_BRANCH_PIECES, DEFAULT_FOLIAGE_MASS_KG, DEFAULT_NEAR_RADIUS_M, DEFAULT_STEM_MASS_KG,
+    DEFAULT_STEM_PIECES, Gait, GeneratedTreeRig, MAX_BONES, RigSpec, Rigged, RiggedGradedLedger, Skin,
+    SwayJointSpec, SwaySpec, SwayWindProfile, SwayWindSpec, Swing, TreeMassBreakdown, TreeRigSpec,
+    chain_modes, chain_modes_with, single_material_library_tree_masses,
 };
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{

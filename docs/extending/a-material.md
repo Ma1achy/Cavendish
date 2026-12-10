@@ -5,14 +5,16 @@
 
 A material is a `MaterialSpec` (`crates/cav-sim/src/materials.rs`): a label, a density in kg/m³,
 a colour `#rrggbb`, and where it has them its Young's modulus (Pa), Poisson's ratio, thermal
-conductivity (W/(m K)), specific heat (J/(kg K)), linear expansion (1/K), and acoustic surface
-fields (`absorption` across the eight audible octave bands `EAR_BAND_CENTRES_HZ` from 63 Hz to
-8 kHz, diffuse `scattering`, internal structural damping `loss_factor` and optional flanking ceiling
-`max_tl` in dB), with where the numbers come from. Only the density is read by the forward model
-today; the elastic numbers serve rigid dynamics (S7) and single-leaf acoustic transmission and
-coincidence (`MaterialSpec::transmission_loss_db`, `MaterialSpec::coincidence_frequency_hz`, S31),
-and the thermal ones wait for heat (S13). The world volume (S4) uses the same kind of material, by
-index.
+conductivity (W/(m K)), specific heat (J/(kg K)), linear expansion (1/K), structural sway/rod
+critical-damping ratio (`damping`, dimensionless `ζ` in `[1e-6, 1]`, `MaterialSpec::sway_damping_ratio`,
+TASK-S6-31), and acoustic surface fields (`absorption` across the eight audible octave bands
+`EAR_BAND_CENTRES_HZ` from 63 Hz to 8 kHz, diffuse `scattering`, internal structural damping
+`loss_factor` and optional flanking ceiling `max_tl` in dB), with where the numbers come from. Only the
+density (and `field`) is read by the forward model today; the elastic and sway-damping numbers serve
+tree rigs (`TreeRigSpec`, `SwayJointSpec`, S6), rigid dynamics (S7) and single-leaf acoustic
+transmission and coincidence (`MaterialSpec::transmission_loss_db`,
+`MaterialSpec::coincidence_frequency_hz`, S31), and the thermal ones wait for heat (S13). The world
+volume (S4) uses the same kind of material, by index.
 
 **Friction and restitution (S7).** A material may say how its surface rubs and bounces: `friction`
 (dimensionless, 0 to 5) and `restitution` (0 dead to 1 elastic). A contact takes them from **the leaf's
@@ -246,3 +248,24 @@ filled from `CH` Table 5.1. None of the acoustic fields enters `WorldKeys` or th
 `missing_elastic_constants_and_bad_acoustic_specs_are_refused_by_name`,
 `library_entries_surface_absorption_schema_and_gravity_invariance_hold`, and
 `sa3_acoustic_material_transmission_gains_and_controls_hold`.
+
+## Per-part tree materials and `damping` (TASK-S6-31)
+
+Living broadleaf tree rigs (`crates/cav-sim/src/rig/tree.rs`, `docs/research/sway.md` §§2.1, 9) look
+up per-part density `ρ`, longitudinal Young's modulus `E` (`young`) and first-mode structural sway
+critical-damping ratio `ζ` (`damping`, read through `MaterialSpec::sway_damping_ratio`) in a scene's
+`materials` list first and `scenes/materials.ron` second (`"green oak"`, `"oak bark"`, `"oak branch"`
+and porous `"oak foliage"`, alongside dry `"oak"`). Near-field crown clusters within
+`DEFAULT_NEAR_RADIUS_M` derive a scene-local graded foliage material carrying a zero-mean
+radial-plus-vertical `DensityFieldSpec::Polynomial`, whereas far-field clusters fold into their parent
+branch-tip bone's mass, centre of mass, rotational inertia and drag area.
+
+**Holds it** (`crates/cav-sim/tests/tree_rig.rs`):
+`trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_library_control`,
+`trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_values`,
+`trg3a_turned_graded_foliage_read_and_wind_controls`,
+`trg3b_near_vs_folded_far_field_at_35m_and_drop_control`,
+`trg3b_near_vs_folded_far_field_at_60m`,
+`trg3c_pose_scrub_and_thread_bit_identity`,
+`trg4_max_bones_refusal_in_words_and_parameter_validation`, and
+`trg5_portable_source_scan_schema_units_deny_unknown_fields_and_serde_round_trips`.
