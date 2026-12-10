@@ -442,6 +442,8 @@ pub struct CutHandover {
     pub needed: Vec<Entry>,
     /// The engine's current handover drawn partition, ascending.
     pub initial: Vec<Entry>,
+    /// CDLOD per-vertex morph view scale `κ · s / τ_eff` (`0.0` in orthographic views).
+    pub morph_scale: f32,
     /// Shared readiness feedback from the primary renderer to the engine's streaming handover.
     pub gpu_ready: GpuReady,
 }
@@ -452,6 +454,7 @@ impl PartialEq for CutHandover {
             && self.wanted == other.wanted
             && self.needed == other.needed
             && self.initial == other.initial
+            && self.morph_scale.to_bits() == other.morph_scale.to_bits()
     }
 }
 

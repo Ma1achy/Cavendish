@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use cav_core::voxel::packed;
 use cav_sim::world::World;
 
-use super::{Cache, Made, Want, make_one};
+use super::{Cache, Made, SharedCoarseMemo, Want, make_one};
 
 /// Whether chunks can be made on threads of their own here.
 pub const AVAILABLE: bool = true;
@@ -22,6 +22,8 @@ pub const AVAILABLE: bool = true;
 pub(super) struct Maker {
     /// The world they make.
     pub hash: u64,
+    /// Whether coarse levels build linked smooth `SurfaceMesh`es (`TASK-S25-59`).
+    pub use_cut: bool,
     /// How many threads.
     pub threads: usize,
     /// Handed out, not yet taken in.
@@ -36,18 +38,28 @@ impl Maker {
     /// `threads` threads (at least one) making `world`'s chunks and bricks, reading each chunk
     /// from `cache` first when there is one and writing each one made to it. Workers hold only a
     /// [`Weak`] reference to `cache` and join cleanly on [`Drop`].
-    pub fn new(hash: u64, world: Arc<World>, cache: Option<Arc<Mutex<Cache>>>, threads: usize) -> Self {
+    pub fn new(
+        hash: u64,
+        use_cut: bool,
+        world: Arc<World>,
+        cache: Option<Arc<Mutex<Cache>>>,
+        coarse_memo: Arc<SharedCoarseMemo>,
+        memo_limits: (usize, usize),
+        threads: usize,
+    ) -> Self {
         let threads = threads.max(1);
         let (jobs, wanted) = channel::<(Want, cav_prof::Context)>();
         let wanted = Arc::new(Mutex::new(wanted));
         let (sent, done) = channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let weak_cache = cache.as_ref().map(Arc::downgrade);
+        let weak_memo = Arc::downgrade(&coarse_memo);
         let mut handles = Vec::with_capacity(threads);
         for n in 0..threads {
             let (wanted, sent, world) = (Arc::clone(&wanted), sent.clone(), Arc::clone(&world));
             let worker_stop = Arc::clone(&stopped);
             let cache = weak_cache.clone();
+            let memo = weak_memo.clone();
             // A thread that cannot be made leaves the others to do the work.
             if let Ok(handle) = std::thread::Builder::new().name(format!("cav-world-{n}")).spawn(move || {
                 cav_prof::register_thread(&format!("cav-world-{n}"));
@@ -66,7 +78,7 @@ impl Maker {
                     let result = {
                         let _adopted = cav_prof::adopt(prof_ctx);
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            made(&world, cache.as_ref(), hash, want)
+                            made(&world, cache.as_ref(), &memo, memo_limits, use_cut, hash, want)
                         }))
                         .unwrap_or_else(|_| {
                             Made::Refused(format!(
@@ -83,7 +95,7 @@ impl Maker {
                 handles.push(handle);
             }
         }
-        Self { hash, threads, in_flight: HashSet::new(), stopped, jobs: Some(jobs), done, handles }
+        Self { hash, use_cut, threads, in_flight: HashSet::new(), stopped, jobs: Some(jobs), done, handles }
     }
 
     /// Hands `want` to the threads.
@@ -125,7 +137,15 @@ impl Drop for Maker {
 
 /// One thing wanted, made: a chunk read from `cache` when it is there, else made and staged for
 /// background writing; a brick made.
-fn made(world: &World, cache: Option<&Weak<Mutex<Cache>>>, hash: u64, want: Want) -> Made {
+fn made(
+    world: &World,
+    cache: Option<&Weak<Mutex<Cache>>>,
+    memo: &Weak<SharedCoarseMemo>,
+    memo_limits: (usize, usize),
+    use_cut: bool,
+    hash: u64,
+    want: Want,
+) -> Made {
     let (level, key) = want;
     let strong_cache = cache.and_then(Weak::upgrade);
     let record = if level == 0 {
@@ -141,7 +161,9 @@ fn made(world: &World, cache: Option<&Weak<Mutex<Cache>>>, hash: u64, want: Want
     {
         return Made::Cached(cells);
     }
-    match (make_one(world, want), strong_cache) {
+    let strong_memo = memo.upgrade();
+    let memo_arg = strong_memo.as_deref().map(|m| (m, memo_limits.0, memo_limits.1));
+    match (make_one(world, want, use_cut, memo_arg), strong_cache) {
         (Made::Chunk(cells), Some(cache)) => {
             // A cache poisoned by a panic elsewhere is still used (it holds only files).
             cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).store(

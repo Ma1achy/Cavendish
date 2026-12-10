@@ -228,10 +228,6 @@ const LOW: Path = Path { radius: 30.0, pitch: 30.0, distance: 24.0, spin: 0.0, c
 const HIGH: Path = Path { radius: 30.0, pitch: 45.0, distance: 56.0, spin: 0.0, climb: 0.0, from_top: false };
 const SPIN: Path =
     Path { radius: 12.0, pitch: 30.0, distance: 24.0, spin: 360.0, climb: 0.0, from_top: false };
-const DIVE: Path =
-    Path { radius: 30.0, pitch: 89.0, distance: 15.0, spin: 0.0, climb: 600.0, from_top: false };
-const DIVE_TURN: Path =
-    Path { radius: 30.0, pitch: 60.0, distance: 15.0, spin: 90.0, climb: 600.0, from_top: false };
 /// Multi-level dive from 1,200 m down to 12 m over the origin (refining across L5 -> L0) and back.
 const DIVE_FROM_TOP: Path =
     Path { radius: 0.0, pitch: 89.0, distance: 12.0, spin: 0.0, climb: 1200.0, from_top: true };
@@ -388,7 +384,6 @@ fn fly_unbounded(
         let mut world = renderer.world_parts().1.lock().unwrap();
         world.set_handover_options(mode.handover_options());
         world.swap_log = Some(Box::default());
-        world.band_pass_over_the_sky = std::env::var("CAV_BAND_OVER_SKY").is_ok();
         world.meshes_a_frame = mesh_cap_override
             .or_else(|| (!off_frame).then_some(if builds == NATIVE { NATIVE_MESHES } else { PAGE_MESHES }));
     }
@@ -1048,187 +1043,7 @@ fn gpu_drawn_partition_across_two_panes_at_different_altitudes() {
     );
 }
 
-// ---- Preserved Seam Band & Rest-Fringe GPU Tests (until TASK-S25-59) ----------------------------
-
-#[derive(Debug, Default)]
-struct BandFlight {
-    frames: usize,
-    over_nothing: usize,
-    worst: usize,
-    worst_frame: usize,
-    changed: usize,
-}
-
-fn fly_drawing_twice(
-    scene: &str,
-    path: Path,
-    speed: f64,
-    first: impl Fn(&mut cav_render::world::WorldGpu),
-    second: impl Fn(&mut cav_render::world::WorldGpu),
-    mut compare: impl FnMut(&[u8], &[u8], usize, [u8; 3]),
-) {
-    let spec = cav_sim::load(scene).expect("a dev scene");
-    let gpu = Gpu::new().expect("a GPU");
-    let gpu = &gpu;
-    let renderer = Renderer::new(gpu);
-    let size = [480u32, 270];
-    let target = PaneTarget::new(gpu, size);
-    let template = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
-    let mut bare = spec.clone();
-    bare.array.towers.clear();
-    let mut streaming = Streaming::default();
-    renderer.world_parts().1.lock().unwrap().meshes_a_frame = Some(PAGE_MESHES);
-    let contents = [PaneContent::Scene];
-    let draw = |view: &ViewSpec, world: Option<&cav_sim::world::clipmap::WorldFrame>, complete: bool| {
-        let frame = cav_render::Frame {
-            scene: &bare,
-            view,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world,
-            lod: None,
-        };
-        if complete {
-            renderer.draw_complete(gpu, &target, frame).unwrap();
-        } else {
-            renderer.draw(gpu, &target, frame).unwrap();
-        }
-        gpu.read_rgba8(target.texture()).unwrap()
-    };
-    let set = |how: &dyn Fn(&mut cav_render::world::WorldGpu), meshes: usize| {
-        let mut world = renderer.world_parts().1.lock().unwrap();
-        how(&mut world);
-        world.meshes_a_frame = Some(meshes);
-    };
-    let first_view = camera_at(&template, path, 0.0, 0.0);
-    let empty = draw(&first_view, None, true);
-    let sky = [empty[0], empty[1], empty[2]];
-    streaming.refresh(&bare, std::slice::from_ref(&first_view), &contents);
-    while streaming.pending() > 0 {
-        streaming.step(usize::MAX, f64::INFINITY);
-    }
-    draw(&first_view, streaming.frame(), true);
-    let mut previous = first_view.clone();
-    for f in 1..=240 {
-        let view = camera_at(&template, path, f as f64 * speed / 60.0, f as f64 / 60.0);
-        let mut panned = previous.clone();
-        panned.target = view.target;
-        streaming.refresh(&bare, std::slice::from_ref(&panned), &contents);
-        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
-        previous = view.clone();
-        streaming.step(PAGE, f64::INFINITY);
-        set(&first, PAGE_MESHES);
-        let a = draw(&view, streaming.frame(), false);
-        set(&second, 0);
-        let b = draw(&view, streaming.frame(), false);
-        compare(&a, &b, f, sky);
-    }
-}
-
-fn band_over_nothing(scene: &str, path: Path, speed: f64, one_pass: bool) -> BandFlight {
-    band_over_nothing_with(scene, path, speed, one_pass, false)
-}
-
-fn band_over_nothing_with(
-    scene: &str,
-    path: Path,
-    speed: f64,
-    one_pass: bool,
-    over_the_sky: bool,
-) -> BandFlight {
-    let mut found = BandFlight::default();
-    fly_drawing_twice(
-        scene,
-        path,
-        speed,
-        |world| {
-            world.band_in_one_pass = one_pass;
-            world.band_pass_skipped = false;
-            world.band_pass_over_the_sky = over_the_sky;
-        },
-        |world| {
-            world.band_in_one_pass = false;
-            world.band_pass_skipped = true;
-            world.band_pass_over_the_sky = false;
-        },
-        |with, without, f, sky| {
-            let mut over = 0;
-            for (a, b) in with.chunks(4).zip(without.chunks(4)) {
-                over += usize::from(a[..3] != sky && b[..3] == sky);
-                found.changed += usize::from(a != b);
-            }
-            found.frames += 1;
-            found.over_nothing += over;
-            if over > found.worst {
-                found.worst = over;
-                found.worst_frame = f;
-            }
-        },
-    );
-    found
-}
-
-fn skip_differences(skip: cav_render::world::BandSkip, flights: &[(Path, f64)]) -> (usize, usize) {
-    use cav_render::world::BandSkip;
-    let (mut differ, mut worst) = (0, 0);
-    for &(path, speed) in flights {
-        fly_drawing_twice(
-            "town",
-            path,
-            speed,
-            |world| world.band_skip = skip,
-            |world| world.band_skip = BandSkip::Never,
-            |a, b, _, _| {
-                let n = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
-                differ += n;
-                worst = worst.max(n);
-            },
-        );
-    }
-    (differ, worst)
-}
-
-#[test]
-fn gpu_the_band_skip_changes_no_pixel() {
-    let flights = [(DIVE_TURN, 160.0), (DIVE_TURN, 1000.0), (DIVE, 160.0)];
-    let (differ, worst) = skip_differences(cav_render::world::BandSkip::AsBuilt, &flights);
-    println!("band skip: {differ} pixels differ, at most {worst} in a frame");
-    assert_eq!(differ, 0, "the band's skip changed {differ} pixels");
-}
-
-#[test]
-fn gpu_the_band_skip_changes_no_pixel_control() {
-    use cav_render::world::BandSkip;
-    for fault in [BandSkip::FaultInTheBand, BandSkip::FaultInTheReady, BandSkip::FaultAtTheBandEnd] {
-        let (differ, worst) = skip_differences(fault, &[(DIVE_TURN, 160.0)]);
-        println!("band skip {fault:?}: {differ} pixels differ, at most {worst} in a frame");
-        assert!(differ > 0, "the fault {fault:?} is not seen");
-    }
-}
-
-#[test]
-fn gpu_the_band_is_drawn_only_over_what_is_drawn() {
-    let mut drawn = 0;
-    for (name, path, speed) in
-        [("dive-turn", DIVE_TURN, 160.0), ("dive-turn", DIVE_TURN, 1000.0), ("dive", DIVE, 160.0)]
-    {
-        let flight = band_over_nothing("town", path, speed, false);
-        println!("band {name} {speed}: {flight:?}");
-        assert_eq!(flight.over_nothing, 0, "the band drawn over nothing, {name} at {speed} m/s: {flight:?}");
-        drawn += flight.changed;
-    }
-    assert!(drawn > 0, "the band's pass drew nothing");
-}
-
-#[test]
-fn gpu_the_band_is_drawn_only_over_what_is_drawn_control() {
-    let flight = band_over_nothing("town", DIVE_TURN, 160.0, true);
-    println!("band control: {flight:?}");
-    assert!(flight.over_nothing > 0, "the band in one pass is drawn only over what is drawn: {flight:?}");
-}
+// ---- LT-6 Smooth Coarse Surface & CDLOD Geomorph GPU Seam Gates (`TASK-S25-59`) ------------------
 
 #[test]
 #[ignore = "reads CAV_HOLES_DUMP_FILE, a file a run with CAV_HOLES_DUMP made"]
@@ -1255,226 +1070,606 @@ fn analyse_a_frame_dump() {
     }
 }
 
-#[test]
-#[ignore = "a measurement for the record: the band over the sky mask, over the band's flights"]
-fn the_band_over_the_sky_mask_costs() {
-    for (name, path, speed) in
-        [("dive-turn", DIVE_TURN, 160.0), ("dive-turn", DIVE_TURN, 1000.0), ("dive", DIVE, 160.0)]
-    {
-        let masked = band_over_nothing_with("town", path, speed, false, false);
-        let open = band_over_nothing_with("town", path, speed, false, true);
-        println!("band {name} {speed}: masked {masked:?}; over the sky mask {open:?}");
-    }
+fn count_sky_pixels(rgba: &[u8], sky_rgba: &[u8]) -> usize {
+    rgba.chunks(4).zip(sky_rgba.chunks(4)).filter(|(p, bg)| p[..3] == bg[..3]).count()
 }
 
-#[test]
-#[ignore = "a measurement of the town at 400 m, by hand"]
-fn the_town_at_400_m_which_bricks_the_ragged_edges_are() {
-    let spec = cav_sim::load("town").expect("a dev scene");
-    let gpu = Gpu::new().expect("a GPU");
-    let gpu = &gpu;
-    let renderer = Renderer::new(gpu);
-    let size = [960u32, 540];
-    let target = PaneTarget::new(gpu, size);
-    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    view.distance = 400.0;
-    let mut bare = spec.clone();
-    bare.array.towers.clear();
-    let mut streaming = Streaming::default();
-    let contents = [PaneContent::Scene];
-    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
-    while streaming.pending() > 0 {
-        streaming.step(usize::MAX, f64::INFINITY);
-    }
-    renderer.world_parts().1.lock().unwrap().dump_frame = true;
-    let mut dump = None;
-    for _ in 0..4 {
-        let frame = cav_render::Frame {
-            scene: &bare,
-            view: &view,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: streaming.frame(),
-            lod: None,
-        };
-        renderer.draw_complete(gpu, &target, frame).unwrap();
-        {
-            let mut w = renderer.world_parts().1.lock().unwrap();
-            dump = w.frame_dump.take().or(dump);
-            w.dump_frame = true;
-        }
-    }
-    let dump = dump.expect("a dump");
-    let mut by_level = std::collections::BTreeMap::<(u8, String), usize>::new();
-    for i in dump.items.iter().filter(|i| i.kind == 'B' && i.in_order) {
-        *by_level.entry((i.level, i.mode.clone())).or_default() += 1;
-    }
-    for ((level, mode), n) in &by_level {
-        println!("LOOK bricks level {level} mode {mode}: {n}");
-    }
-    let (x0, y0, x1, y1) = std::env::var("CAV_LOOK_BOX")
-        .ok()
-        .map(|v| {
-            let n: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
-            (n[0], n[1], n[2], n[3])
-        })
-        .unwrap_or((600, 195, 668, 255));
-    let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            for (_, i) in dump.covering(size, x, y, 0.0) {
-                if i.kind == 'B' && i.in_order && i.quads.unwrap_or(0) > 0 {
-                    let k = format!(
-                        "L{} {:?} side {} mode {} quads {:?} octants {:08b}",
-                        i.level, i.key, i.side, i.mode, i.quads, i.octants
-                    );
-                    *seen.entry(k).or_default() += 1;
-                }
-            }
-        }
-    }
-    for (k, n) in &seen {
-        println!("LOOK box ({x0},{y0})-({x1},{y1}) rays {n}: {k}");
-    }
-}
+fn lt6_smooth_two_to_one_fixture() -> (cav_sim::world::clipmap::WorldFrame, LodFrame) {
+    use cav_core::voxel::world::ChunkKey;
+    use cav_sim::world::clipmap::WorldFrame;
+    use cav_sim::world::coarse::CoarseSurfaceMemo;
+    use cav_sim::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
+    use std::sync::Arc;
 
-fn still_town(
-    distance: f64,
-    seams: cav_sim::world::clipmap::Seams,
-    never_at_rest: bool,
-    early: usize,
-) -> (Vec<u8>, Vec<u8>) {
-    let spec = cav_sim::load("town").expect("a dev scene");
-    let gpu = Gpu::new().expect("a GPU");
-    let gpu = &gpu;
-    let renderer = Renderer::new(gpu);
-    let size = [960u32, 540];
-    let target = PaneTarget::new(gpu, size);
-    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    view.distance = distance;
-    view.seams = seams;
-    let mut bare = spec.clone();
-    bare.array.towers.clear();
-    let mut streaming = Streaming::default();
-    let contents = [PaneContent::Scene];
-    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
-    while streaming.pending() > 0 {
-        streaming.step(usize::MAX, f64::INFINITY);
-    }
-    {
-        let mut world = renderer.world_parts().1.lock().unwrap();
-        world.never_at_rest = never_at_rest;
-        world.meshes_a_frame = Some(PAGE_MESHES);
-    }
-    let (mut first, mut last) = (Vec::new(), Vec::new());
-    for f in 1..=120 {
-        let frame = cav_render::Frame {
-            scene: &bare,
-            view: &view,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: streaming.frame(),
-            lod: None,
-        };
-        renderer.draw(gpu, &target, frame).unwrap();
-        if f == early || f == 120 {
-            let rgba = gpu.read_rgba8(target.texture()).unwrap();
-            if f == early {
-                first = rgba;
+    let world_spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![MaterialSpec::plain("stone", 2400.0, "#8a8478")],
+        pieces: vec![PieceSpec {
+            label: "waves".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-192.0, -192.0],
+                hi: [192.0, 256.0],
+                bottom: -16.0,
+                level: 16.0,
+                relief: 4.5,
+                wavelength: 16.0,
+                seed: 11,
+            },
+        }],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 4.0 },
+        base: Default::default(),
+        recipe: None,
+    };
+    let hash = world_spec.hash();
+    let world = World::new(&world_spec);
+    let mut memo = CoarseSurfaceMemo::default();
+    let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+    let mut frame = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 4,
+        levels: 3,
+        extent: world.extent(),
+        world: hash,
+        ..WorldFrame::default()
+    };
+    let mut list = Vec::new();
+    for kx in 0..2 {
+        for ky in -4..6 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some((_, surface)) = world
+                .coarse_surface_linked_cached(
+                    1,
+                    key,
+                    &mut memo.bricks,
+                    &mut memo.parent_surfaces,
+                    &mut mesher,
+                )
+                .unwrap()
+            {
+                frame.surfaces.insert((1, key), Arc::new(surface));
             } else {
-                last = rgba;
+                frame.empty.insert((1, key));
             }
+            list.push((1, key));
         }
     }
-    (first, last)
-}
-
-#[test]
-fn gpu_a_still_camera_shows_no_dithered_fringe() {
-    use cav_sim::world::clipmap::Seams;
-    for distance in [400.0, 150.0] {
-        let (_, whole) = still_town(distance, Seams::Off, false, 2);
-        let (early, rested) = still_town(distance, Seams::Dither, false, 2);
-        let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
-        let (early_differs, rested_differs) = (count(&early, &whole), count(&rested, &whole));
-        println!(
-            "still town at {distance} m: before the rest {early_differs} pixels differ, rested {rested_differs}"
-        );
-        assert_eq!(
-            rested_differs, 0,
-            "{distance} m: a rested camera still shows the band: {rested_differs} pixels"
-        );
-        if distance > 300.0 {
-            assert!(early_differs > 0, "{distance} m: the frame before the rest shows no band to remove");
+    for kx in -3..0 {
+        for ky in -2..3 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some(surface) = world.coarse_surface(2, key, &mut memo.bricks, &mut mesher).unwrap() {
+                frame.surfaces.insert((2, key), Arc::new(surface));
+            } else {
+                frame.empty.insert((2, key));
+            }
+            list.push((2, key));
         }
     }
+    (frame, LodFrame { list: Some(list), ..LodFrame::default() })
 }
 
 #[test]
-fn gpu_a_still_camera_shows_no_dithered_fringe_control() {
-    use cav_sim::world::clipmap::Seams;
-    let (_, whole) = still_town(400.0, Seams::Off, false, 2);
-    let (_, kept) = still_town(400.0, Seams::Dither, true, 2);
-    let differs = kept.chunks(4).zip(whole.chunks(4)).filter(|(x, y)| x != y).count();
-    println!("still town at 400 m with the band kept: {differs} pixels differ");
-    assert!(differs > 0, "the band at rest is not seen without the rest rule");
-}
+fn gpu_lt6_smooth_two_to_one_cut_has_zero_holes_across_morph_factors() {
+    // LT-6 (`docs/research/lod-transitions.md` §4.2, §4.4, §6): across a 2:1-balanced `L1 <-> L2`
+    // smooth-surface cut (`SurfaceArena`) over curved terrain (`wavelength = 16 m, relief = 4.5 m`)
+    // viewed obliquely across the shared `x = 0` boundary so 100 % of the viewport covers ground,
+    // boundary pinning (`m = 1` facing coarser) + `coarse_stitches` produce 0 sky/hole pixels for
+    // `fixed_morph` in `[None, 0.0, 0.25, 0.5, 0.75, 1.0]`.
+    use cav_sim::world::clipmap::{Seams, WorldFrame};
 
-#[test]
-fn gpu_a_one_shot_picture_shows_no_dithered_fringe() {
-    use cav_sim::world::clipmap::Seams;
-    let spec = cav_sim::load("town").expect("a dev scene");
-    let size = [960u32, 540];
-    let once = |seams: Seams, never_at_rest: bool| {
-        let gpu = Gpu::new().expect("a GPU");
-        let gpu = &gpu;
-        let renderer = Renderer::new(gpu);
-        let target = PaneTarget::new(gpu, size);
-        let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-        view.distance = 400.0;
-        view.seams = seams;
-        let mut bare = spec.clone();
-        bare.array.towers.clear();
-        let mut streaming = Streaming::default();
-        let contents = [PaneContent::Scene];
-        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
-        while streaming.pending() > 0 {
-            streaming.step(usize::MAX, f64::INFINITY);
-        }
-        {
-            let mut world = renderer.world_parts().1.lock().unwrap();
-            world.never_at_rest = never_at_rest;
-            world.at_rest = true;
-        }
-        let frame = cav_render::Frame {
-            scene: &bare,
+    let (frame, lod) = lt6_smooth_two_to_one_fixture();
+    let gpu = Gpu::new().expect("a GPU");
+    let renderer = Renderer::new(&gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(&gpu, size);
+    let scene = SceneSpec { world: None, ..SceneSpec::room() };
+    let mut view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.target = [0.0, 32.0, 14.0];
+    view.yaw = 0.0;
+    view.pitch = 28.0;
+    view.distance = 24.0;
+    view.seams = Seams::Dither;
+
+    let render_arm = |world_opt: Option<&WorldFrame>, fixed: Option<f32>| {
+        renderer.world_parts().1.lock().unwrap().fixed_morph = fixed;
+        let f = cav_render::Frame {
+            scene: &scene,
             view: &view,
             highlight: None,
             time: cav_core::time::Time::ZERO,
             content: PaneContent::Scene,
             span: None,
             voxels: None,
-            world: streaming.frame(),
-            lod: None,
+            world: world_opt,
+            lod: world_opt.map(|_| &lod),
         };
-        renderer.draw_complete(gpu, &target, frame).unwrap();
+        renderer.draw_complete(&gpu, &target, f).unwrap();
         gpu.read_rgba8(target.texture()).unwrap()
     };
-    let whole = once(Seams::Off, false);
-    let shot = once(Seams::Dither, false);
-    let kept = once(Seams::Dither, true);
-    let count = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
-    println!(
-        "one-shot town at 400 m: {} pixels differ from whole, {} with the band kept",
-        count(&shot, &whole),
-        count(&kept, &whole)
+
+    let sky = render_arm(None, None);
+    for fixed in [None, Some(0.0), Some(0.25), Some(0.5), Some(0.75), Some(1.0)] {
+        let rgba = render_arm(Some(&frame), fixed);
+        let sky_px = count_sky_pixels(&rgba, &sky);
+        assert_eq!(
+            sky_px, 0,
+            "LT-6: 2:1 smooth L1<->L2 seam leaked {sky_px} sky pixels at fixed_morph={fixed:?}"
+        );
+    }
+    renderer.world_parts().1.lock().unwrap().fixed_morph = None;
+}
+
+#[test]
+fn gpu_lt6_smooth_two_to_one_cut_unpinned_control_cracks() {
+    // Paired failing control (`LT-6` (i)): `force_face_morph_zero = true` unpins the `2:1`
+    // boundary (`m = 0`), opening T-junction cracks (`control_holes > 0`) on the exact same frame.
+    use cav_sim::world::clipmap::{Seams, WorldFrame};
+
+    let (frame, lod) = lt6_smooth_two_to_one_fixture();
+    let gpu = Gpu::new().expect("a GPU");
+    let renderer = Renderer::new(&gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(&gpu, size);
+    let scene = SceneSpec { world: None, ..SceneSpec::room() };
+    let mut view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.target = [0.0, 32.0, 14.0];
+    view.yaw = 0.0;
+    view.pitch = 28.0;
+    view.distance = 24.0;
+    view.seams = Seams::Dither;
+
+    let render_arm = |world_opt: Option<&WorldFrame>, force_zero: bool| {
+        {
+            let mut w = renderer.world_parts().1.lock().unwrap();
+            w.fixed_morph = Some(0.0);
+            w.force_face_morph_zero = force_zero;
+        }
+        let f = cav_render::Frame {
+            scene: &scene,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: world_opt,
+            lod: world_opt.map(|_| &lod),
+        };
+        renderer.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+
+    let sky = render_arm(None, false);
+    let control_rgba = render_arm(Some(&frame), true);
+    let control_holes = count_sky_pixels(&control_rgba, &sky);
+    {
+        let mut w = renderer.world_parts().1.lock().unwrap();
+        w.fixed_morph = None;
+        w.force_face_morph_zero = false;
+    }
+    println!("LT-6 GPU L1<->L2 unpinned control holes = {control_holes}");
+    assert!(
+        control_holes > 0,
+        "control: force_face_morph_zero = true must open T-junction cracks along the 2:1 seam"
     );
-    assert_eq!(count(&shot, &whole), 0, "a one-shot picture shows the band");
-    assert!(count(&kept, &whole) > 0, "the control shows no band to remove");
+}
+
+#[test]
+fn gpu_lt6_unbalanced_two_level_smooth_cut_control_cracks() {
+    // Paired failing control (`LT-6` (ii)): an unbalanced 2-level `L1 <-> L3` (`1 m` vs `4 m`
+    // cells) smooth-surface step violates 2:1 balance (leaving `coarser_27 == 0` because pinning
+    // operates strictly across `2:1` `level ± 1` interfaces) and leaks sky cracks (`holes > 0`).
+    use cav_core::voxel::world::ChunkKey;
+    use cav_sim::world::clipmap::{Seams, WorldFrame};
+    use cav_sim::world::coarse::CoarseSurfaceMemo;
+    use cav_sim::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
+    use std::sync::Arc;
+
+    let world_spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![MaterialSpec::plain("stone", 2400.0, "#8a8478")],
+        pieces: vec![PieceSpec {
+            label: "waves".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-256.0, -256.0],
+                hi: [192.0, 256.0],
+                bottom: -16.0,
+                level: 16.0,
+                relief: 4.5,
+                wavelength: 16.0,
+                seed: 11,
+            },
+        }],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 4.0 },
+        base: Default::default(),
+        recipe: None,
+    };
+    let hash = world_spec.hash();
+    let world = World::new(&world_spec);
+    let mut memo = CoarseSurfaceMemo::default();
+    let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+    let mut frame = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 4,
+        levels: 4,
+        extent: world.extent(),
+        world: hash,
+        ..WorldFrame::default()
+    };
+    let mut list = Vec::new();
+    for kx in 0..2 {
+        for ky in -4..6 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some((_, surface)) = world
+                .coarse_surface_linked_cached(
+                    1,
+                    key,
+                    &mut memo.bricks,
+                    &mut memo.parent_surfaces,
+                    &mut mesher,
+                )
+                .unwrap()
+            {
+                frame.surfaces.insert((1, key), Arc::new(surface));
+            } else {
+                frame.empty.insert((1, key));
+            }
+            list.push((1, key));
+        }
+    }
+    // Unbalanced `L3` (`128 m` bricks, `4 m` cells) directly abutting `L1` across `x = 0`.
+    for kx in -2..0 {
+        for ky in -2..2 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some(surface) = world.coarse_surface(3, key, &mut memo.bricks, &mut mesher).unwrap() {
+                frame.surfaces.insert((3, key), Arc::new(surface));
+            } else {
+                frame.empty.insert((3, key));
+            }
+            list.push((3, key));
+        }
+    }
+    let lod = LodFrame { list: Some(list), ..LodFrame::default() };
+
+    let gpu = Gpu::new().expect("a GPU");
+    let renderer = Renderer::new(&gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(&gpu, size);
+    let scene = SceneSpec { world: None, ..SceneSpec::room() };
+    let mut view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.target = [0.0, 32.0, 14.0];
+    view.yaw = 0.0;
+    view.pitch = 28.0;
+    view.distance = 24.0;
+    view.seams = Seams::Off;
+
+    let sky_f = cav_render::Frame {
+        scene: &scene,
+        view: &view,
+        highlight: None,
+        time: cav_core::time::Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: None,
+        lod: None,
+    };
+    renderer.draw_complete(&gpu, &target, sky_f).unwrap();
+    let sky = gpu.read_rgba8(target.texture()).unwrap();
+
+    let world_f = cav_render::Frame {
+        scene: &scene,
+        view: &view,
+        highlight: None,
+        time: cav_core::time::Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: Some(&frame),
+        lod: Some(&lod),
+    };
+    renderer.draw_complete(&gpu, &target, world_f).unwrap();
+    let rgba = gpu.read_rgba8(target.texture()).unwrap();
+    let holes = count_sky_pixels(&rgba, &sky);
+    println!("LT-6 GPU unbalanced 2-level L1<->L3 control holes = {holes}");
+    assert!(holes > 0, "control: unbalanced L1<->L3 2-level step must leak sky cracks");
+}
+
+fn lt6_l1_to_l0_fixture() -> (cav_sim::world::clipmap::WorldFrame, LodFrame) {
+    use cav_core::voxel::world::{ChunkCells, ChunkKey};
+    use cav_sim::world::clipmap::WorldFrame;
+    use cav_sim::world::coarse::CoarseSurfaceMemo;
+    use cav_sim::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
+    use std::sync::Arc;
+
+    let world_spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![MaterialSpec::plain("earth", 2000.0, "#7c6e5a")],
+        pieces: vec![PieceSpec {
+            label: "waves".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-192.0, -192.0],
+                hi: [192.0, 192.0],
+                bottom: -8.0,
+                level: 8.0,
+                relief: 2.3,
+                wavelength: 10.0,
+                seed: 11,
+            },
+        }],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: cav_sim::world::LodSpec { error_px: 4.0 },
+        base: Default::default(),
+        recipe: None,
+    };
+    let hash = world_spec.hash();
+    let world = World::new(&world_spec);
+    let mut memo = CoarseSurfaceMemo::default();
+    let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+    let mut frame = WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        ring: 4,
+        levels: 2,
+        extent: world.extent(),
+        world: hash,
+        ..WorldFrame::default()
+    };
+    let mut list = Vec::new();
+    for kx in 0..8 {
+        for ky in -8..8 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some(chunk) = world.chunk(key).unwrap() {
+                frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+            } else {
+                frame.empty.insert((0, key));
+            }
+            list.push((0, key));
+        }
+    }
+    for kx in -4..0 {
+        for ky in -4..4 {
+            let key = ChunkKey::new(kx, ky, 0);
+            if let Some((_, surface)) = world
+                .coarse_surface_linked_cached(
+                    1,
+                    key,
+                    &mut memo.bricks,
+                    &mut memo.parent_surfaces,
+                    &mut mesher,
+                )
+                .unwrap()
+            {
+                frame.surfaces.insert((1, key), Arc::new(surface));
+            } else {
+                frame.empty.insert((1, key));
+            }
+            list.push((1, key));
+        }
+    }
+    (frame, LodFrame { list: Some(list), ..LodFrame::default() })
+}
+
+fn lt6_l1_to_l0_holes(frame: &cav_sim::world::clipmap::WorldFrame, lod: &LodFrame, no_skirts: bool) -> usize {
+    use cav_sim::world::clipmap::Seams;
+    let gpu = Gpu::new().expect("a GPU");
+    let renderer = Renderer::new(&gpu);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(&gpu, size);
+    let scene = SceneSpec { world: None, ..SceneSpec::room() };
+    let mut total = 0;
+    for yaw in [0.0, 180.0] {
+        let mut view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        view.target = [0.0, 16.0, 7.5];
+        view.yaw = yaw;
+        view.pitch = 28.0;
+        view.distance = 16.0;
+        view.seams = Seams::Dither;
+        renderer.world_parts().1.lock().unwrap().disable_finer_skirts = no_skirts;
+        let sky_frame = cav_render::Frame {
+            scene: &scene,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: None,
+            lod: None,
+        };
+        renderer.draw_complete(&gpu, &target, sky_frame).unwrap();
+        let sky = gpu.read_rgba8(target.texture()).unwrap();
+
+        let world_frame = cav_render::Frame {
+            scene: &scene,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: Some(frame),
+            lod: Some(lod),
+        };
+        renderer.draw_complete(&gpu, &target, world_frame).unwrap();
+        let rgba = gpu.read_rgba8(target.texture()).unwrap();
+        total += count_sky_pixels(&rgba, &sky);
+    }
+    renderer.world_parts().1.lock().unwrap().disable_finer_skirts = false;
+    total
+}
+
+#[test]
+fn gpu_lt6_l1_to_l0_skirts_seal_greedy_to_smooth_transition() {
+    let (frame, lod) = lt6_l1_to_l0_fixture();
+    let holes = lt6_l1_to_l0_holes(&frame, &lod, false);
+    assert_eq!(holes, 0, "LT-6: L1<->L0 skirted transition leaked {holes} sky pixels");
+}
+
+#[test]
+fn gpu_lt6_l1_to_l0_skirts_disabled_control_leaks() {
+    let (frame, lod) = lt6_l1_to_l0_fixture();
+    let control_holes = lt6_l1_to_l0_holes(&frame, &lod, true);
+    println!("LT-6 GPU L1<->L0 unskirted control holes = {control_holes}");
+    assert!(
+        control_holes > 0,
+        "control: disable_finer_skirts = true must expose gaps at the cubic-to-smooth L0<->L1 step"
+    );
+}
+
+#[test]
+fn gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither() {
+    // LT-8 (`docs/research/lod-transitions.md` §4.2, §6, retiring `REST_FRAMES`, `at_rest`, and
+    // screen-dither fringes): on `town` (`use_cut = true`), frame 1, frame 30, and a fresh one-shot
+    // `draw_complete` with `Seams::Dither` produce 0 differing pixels (no temporal rest timer or
+    // dithered fringe).
+    use cav_sim::world::clipmap::Seams;
+
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = 150.0;
+    view.seams = Seams::Dither;
+
+    let mut streaming = Streaming::default();
+    streaming.use_cut = true;
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    loop {
+        while streaming.pending() > 0 {
+            streaming.step(usize::MAX, f64::INFINITY);
+            if streaming.take_cut_dirty() {
+                streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+            }
+        }
+        if !streaming.take_cut_dirty() {
+            break;
+        }
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    }
+    let lod = LodFrame {
+        cut: streaming.cut_list(0).map(<[_]>::to_vec),
+        handover: streaming.cut_handover(0),
+        ..Default::default()
+    };
+
+    let gpu = Gpu::new().expect("a GPU");
+    let size = [640u32, 360];
+    let count_diff = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+
+    let renderer = Renderer::new(&gpu);
+    let target = PaneTarget::new(&gpu, size);
+    let draw_view = |r: &Renderer, t: &PaneTarget, v: &ViewSpec, complete: bool| {
+        let f = cav_render::Frame {
+            scene: &bare,
+            view: v,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: Some(&lod),
+        };
+        if complete {
+            r.draw_complete(&gpu, t, f).unwrap();
+        } else {
+            r.draw(&gpu, t, f).unwrap();
+        }
+    };
+    draw_view(&renderer, &target, &view, true);
+    let frame_1 = gpu.read_rgba8(target.texture()).unwrap();
+    for _ in 2..=30 {
+        draw_view(&renderer, &target, &view, false);
+    }
+    let frame_30 = gpu.read_rgba8(target.texture()).unwrap();
+    assert_eq!(count_diff(&frame_1, &frame_30), 0, "still camera changed pixels between frame 1 and 30");
+
+    let one_shot_renderer = Renderer::new(&gpu);
+    let one_shot_target = PaneTarget::new(&gpu, size);
+    draw_view(&one_shot_renderer, &one_shot_target, &view, true);
+    let one_shot = gpu.read_rgba8(one_shot_target.texture()).unwrap();
+    assert_eq!(count_diff(&frame_1, &one_shot), 0, "one-shot render differs from settled still render");
+}
+
+#[test]
+fn gpu_lt6_town_geomorph_disabled_control_differs() {
+    // Paired control for `gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither`:
+    // disabling CDLOD geomorph (`Seams::Off`) changes morphed transition vertices on `town` at 150 m.
+    use cav_sim::world::clipmap::Seams;
+
+    let spec = cav_sim::load("town").expect("a dev scene");
+    let mut bare = spec.clone();
+    bare.array.towers.clear();
+    let mut view = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view.distance = 150.0;
+    view.seams = Seams::Dither;
+
+    let mut streaming = Streaming::default();
+    streaming.use_cut = true;
+    let contents = [PaneContent::Scene];
+    streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    loop {
+        while streaming.pending() > 0 {
+            streaming.step(usize::MAX, f64::INFINITY);
+            if streaming.take_cut_dirty() {
+                streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+            }
+        }
+        if !streaming.take_cut_dirty() {
+            break;
+        }
+        streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
+    }
+    let lod = LodFrame {
+        cut: streaming.cut_list(0).map(<[_]>::to_vec),
+        handover: streaming.cut_handover(0),
+        ..Default::default()
+    };
+
+    let gpu = Gpu::new().expect("a GPU");
+    let size = [640u32, 360];
+    let renderer = Renderer::new(&gpu);
+    let target = PaneTarget::new(&gpu, size);
+    let render_seams = |seams: Seams| {
+        let mut v = view.clone();
+        v.seams = seams;
+        let f = cav_render::Frame {
+            scene: &bare,
+            view: &v,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: Some(&lod),
+        };
+        renderer.draw_complete(&gpu, &target, f).unwrap();
+        gpu.read_rgba8(target.texture()).unwrap()
+    };
+    let morphed = render_seams(Seams::Dither);
+    let unmorphed = render_seams(Seams::Off);
+    let differs = morphed.chunks(4).zip(unmorphed.chunks(4)).filter(|(x, y)| x != y).count();
+    println!("LT-6 town at 150 m: morphed vs unmorphed = {differs} differing pixels");
+    assert!(differs > 0, "control: CDLOD geomorph must morph transition vertices on town at 150 m");
 }

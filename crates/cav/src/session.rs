@@ -100,14 +100,6 @@ impl Session {
         self.gpu()?;
         let (gpu, renderer) = self.gpu.as_ref().expect("just created");
         let size = [size[0].max(1), size[1].max(1)];
-        // A picture drawn once is a still one: no level is mid-swap, so no brick is dithered by the
-        // seams' band (the owner's town at 400 m, the back buildings' notched edges).
-        renderer
-            .world_parts()
-            .1
-            .lock()
-            .map_err(|_| "the world's renderer state is poisoned".to_string())?
-            .at_rest = true;
         let mut rgba = renderer.render_rgba(gpu, self.engine.frame(pane)?, size)?;
         // The legends the application paints in the pane's corner, made from what is drawn: the
         // field's at the bottom right and the tree overlay's above it.

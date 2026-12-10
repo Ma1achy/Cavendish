@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cav_sim::world::World;
 
-use super::{Cache, Made, Want};
+use super::{Cache, Made, SharedCoarseMemo, Want};
 
 /// Whether chunks can be made on threads of their own here.
 pub const AVAILABLE: bool = false;
@@ -16,6 +16,8 @@ pub const AVAILABLE: bool = false;
 pub(super) struct Maker {
     /// The world it would make.
     pub hash: u64,
+    /// Whether coarse levels build linked smooth `SurfaceMesh`es.
+    pub use_cut: bool,
     /// How many threads it would have.
     pub threads: usize,
     /// Never anything.
@@ -26,11 +28,14 @@ impl Maker {
     /// A maker that makes nothing.
     pub fn new(
         hash: u64,
+        use_cut: bool,
         _world: Arc<World>,
         _cache: Option<Arc<std::sync::Mutex<Cache>>>,
+        _coarse_memo: Arc<SharedCoarseMemo>,
+        _memo_limits: (usize, usize),
         threads: usize,
     ) -> Self {
-        Self { hash, threads, in_flight: HashSet::new() }
+        Self { hash, use_cut, threads, in_flight: HashSet::new() }
     }
 
     /// Does nothing.

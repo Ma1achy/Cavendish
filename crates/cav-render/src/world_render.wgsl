@@ -1,7 +1,9 @@
-// Cavendish S4 / TASK-S25-48: unified greedy-meshed 8-byte quads across all world LOD levels
-// `0..11`, hardware backface culling (`Face::Back`, `-axis` wound CCW), and hardware Early-Z
-// Reversed-Z rasterisation. Every position is an offset from the view's target, metres (REBUILD
-// §3.4): slot corners are formed in f64 on the CPU and rounded here.
+// Cavendish S4 / S25 (`TASK-S25-48`, `TASK-S25-59`): level-0 greedy-meshed 8-byte quads
+// (`QuadArena`, `vs_quad`) and `level >= 1` smooth dual-contouring coarse surfaces
+// (`SurfaceArena`, `vs_surface`) with CDLOD per-vertex geomorph, hardware backface culling
+// (`Face::Back`, CCW outward winding), and Reversed-Z hardware Early-Z rasterisation.
+// Every position is an offset from the view's target, metres (REBUILD §3.4): slot corners are
+// formed in f64 on the CPU and rounded here.
 
 struct World {
     view_proj: mat4x4<f32>,
@@ -12,21 +14,19 @@ struct World {
     // x: the finest cell, metres; y: 1 to colour by level (the LOD bands); z: 1 when lit; w: a
     // chunk's side, metres.
     params: vec4<f32>,
-    // The camera's continuous place for the clipmap relative to the target (xyz); w: the seams'
-    // mode (0 cut, 1 dithered, 2 the control: the band on the snapped edge).
+    // xyz: camera LOD centre relative to the target (metres); w: CDLOD morph view scale
+    // `kappa * focal_px / tau_eff_px` (0 in orthographic views or when morph is disabled).
     seams: vec4<f32>,
-    // x, y: the band's start and width in the finer level's bricks; z: the rings' half-width; w: 1
-    // when the band is drawn in its own pass (`TASK-S25-27`), 0 when dithered in the ready pass
-    // (`WorldGpu::band_in_one_pass`).
+    // x: fixed morph factor override when `y > 0.5` (for deterministic fixed-`m` tests); y: 1 when
+    // fixed morph override is active, else 0; z, w: unused (0).
     band: vec4<f32>,
-    // For level k from 1: the snapped middle of level k − 1's box (xyz).
-    rings: array<vec4<f32>, 12>,
-    // x: how many draws this frame; y: 1 to fix the seams' dither in the screen (S5's, the control
-    // of `gpu_the_seams_dither_does_not_crawl`), else on the world's cells; z: 1 to expose buried
-    // brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control); w: unused (0).
+    // x: quad draw end (`0..x` are quad draws); y: total draw count (`x..y` are surface draws);
+    // z: 1 to expose buried brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control);
+    // w: first surface draw index (`== x`).
     draws: vec4<u32>,
-    // x: for tests, the seams' band skip (`BandSkip`): 0 as built, 1 never skipped, 2 to 4 planted
-    // faults (`WorldGpu::band_skip`); y: 1 to leave negative-axis faces CW (`WL-M2` control).
+    // x: 1 to force `m = 0` on 2:1 boundary faces (`LT-6` seam-crack control);
+    // y: 1 to leave negative-axis quad faces CW (`WL-M2` control);
+    // z, w: viewport width and height in pixels (`thin_face_offset`).
     tests: vec4<u32>,
     // x: the ambient-occlusion strength of the pane's look (TASK-S21-01, `ao.wgsl`), 0 for none;
     // y: 1 for the test control that never flips an AO quad's cut.
@@ -43,10 +43,11 @@ struct World {
 struct Slot {
     // Camera-relative lower corner `lo` (xyz, metres) and cell pitch `pitch * 2^level` (w, metres).
     lo_cell: vec4<f32>,
-    // Camera-relative upper corner `hi` (xyz, metres, exact corner of `key + 1`) and padding `w`.
+    // Camera-relative upper corner `hi` (xyz, metres, exact corner of `key + 1`);
+    // w: `bitcast<f32>(vert_base)` for `SurfaceArena` draws (0 for `QuadArena` draws).
     hi_pad: vec4<f32>,
-    // x: level (0..11); y: unused (0); z: stable brick key hash; w: the octants of the brick
-    // (bit x + 2 y + 4 z) that hold something drawn at a finer level (`finer_octants`).
+    // x: level (0..11); y: `coarser_27_mask` (26-neighbour bitmask of coarser drawn neighbours);
+    // z: stable brick key hash; w: `finer_27_mask` (26-neighbour bitmask of finer smooth neighbours).
     info: vec4<u32>,
 };
 
@@ -63,17 +64,19 @@ struct Draw {
 @group(0) @binding(3) var<storage, read> quads: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> draws: array<Draw>;
 @group(0) @binding(5) var<storage, read> culled: array<u32>;
+@group(0) @binding(7) var<storage, read> surface_verts: array<u32>;
+@group(0) @binding(8) var<storage, read> surface_indices: array<u32>;
 
 // The world's face normal: 0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z.
 fn axis_normal(face: u32) -> vec3<f32> {
     let axis = face / 2u;
-    let sign = select(-1.0, 1.0, face % 2u == 1u);
+    let sign = select(-1.0, 1.0, (face % 2u) == 1u);
     var n = vec3<f32>(0.0);
     n[axis] = sign;
     return n;
 }
 
-// A colour for level k of the clipmap (the LOD bands): a categorical set, so that neighbouring
+// A colour for level k of the world (the LOD bands): a categorical set, so that neighbouring
 // levels differ in hue (Okabe and Ito's, in linear light, repeating after eight).
 fn band(level: u32) -> vec3<f32> {
     var colours = array<vec3<f32>, 8>(
@@ -86,23 +89,6 @@ fn band(level: u32) -> vec3<f32> {
         vec3<f32>(0.83, 0.79, 0.04),
         vec3<f32>(0.62, 0.25, 0.09));
     return colours[level % 8u];
-}
-
-// The 4×4 ordered-dither threshold of pixel `p`, (i + ½)/16: fixed in the screen, so a picture
-// depends on the camera's place alone.
-fn bayer(p: vec2<f32>) -> f32 {
-    var m = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
-    let x = u32(p.x) % 4u;
-    let y = u32(p.y) % 4u;
-    return (f32(m[x + 4u * y]) + 0.5) / 16.0;
-}
-
-// A number in [0, 1) from `v`, the same for the same `v` (PCG's output step).
-fn hash_unit(v: u32) -> f32 {
-    var x = v * 747796405u + 2891336453u;
-    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-    x = (x >> 22u) ^ x;
-    return f32(x >> 8u) / 16777216.0;
 }
 
 // The key light's term on a face with this normal, 0 to 1.
@@ -128,10 +114,36 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
     let normal = axis_normal(face);
     var colour = shade_ao(base, normal, occlusion);
-    if w.params.z > 0.5 && light.on.x == 1u {
+    if (w.params.z > 0.5) && (light.on.x == 1u) {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
         colour = colour + base * light_irradiance(pos, normal, lobe) * 0.3183099;
+    }
+    return colour;
+}
+
+// Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`):
+// weights the 6 ambient-cube emitter lobes by `n_a^2` (exact identity on axis-aligned normals).
+fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    var colour = shade_ao(base, normal, 0.0);
+    if (w.params.z > 0.5) && (light.on.x == 1u) {
+        var irr = vec3<f32>(0.0);
+        let wx = normal.x * normal.x;
+        let wy = normal.y * normal.y;
+        let wz = normal.z * normal.z;
+        if wx > 1.0e-4 {
+            let lx = select(1u, 0u, normal.x >= 0.0);
+            irr = irr + wx * light_irradiance(pos, normal, lx);
+        }
+        if wy > 1.0e-4 {
+            let ly = select(3u, 2u, normal.y >= 0.0);
+            irr = irr + wy * light_irradiance(pos, normal, ly);
+        }
+        if wz > 1.0e-4 {
+            let lz = select(5u, 4u, normal.z >= 0.0);
+            irr = irr + wz * light_irradiance(pos, normal, lz);
+        }
+        colour = colour + base * irr * 0.3183099;
     }
     return colour;
 }
@@ -146,6 +158,14 @@ struct MeshOut {
     // over its two triangles (`ao.wgsl`, centroid-sampled under 4x MSAA so pixel centres outside a
     // covered edge never extrapolate negative occlusion); 0 where there is none.
     @location(3) @interpolate(perspective, centroid) ao: f32,
+};
+
+struct SurfaceOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) colour: vec3<f32>,
+    @location(3) @interpolate(flat) level_slot: vec2<u32>,
 };
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
@@ -167,12 +187,8 @@ fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>)
 }
 
 // A face seen nearly edge-on is thinner than a pixel on the screen and can lie between the pixel
-// centres, leaving a hole along a silhouette or a level's interface (the owner's GTX 1660 SUPER,
-// `town-dive-turn-1000-off-frame`). Such a quad, thinner than `THIN_TARGET` pixels across and at
-// least `THIN_LONG_MIN` pixels long, is widened to `THIN_TARGET` across its long axis, each corner
-// pushed away from the middle line, and moved `THIN_PUSH` back in depth so that a real surface
-// beside it still wins. `world.rs::thin_face_offset` is the Rust twin (kept equal by a test that
-// reads these three literals).
+// centres, leaving a hole along a silhouette or a level's interface (`world.rs::thin_face_offset`
+// is the Rust twin, kept equal by a test that reads these three literals).
 const THIN_TARGET: f32 = 1.05;
 const THIN_LONG_MIN: f32 = 1.5;
 const THIN_PUSH: f32 = 5.0e-5;
@@ -211,8 +227,6 @@ fn thin_face_offset(px: array<vec2<f32>, 4>, c: vec2<u32>) -> vec2<f32> {
     if across >= THIN_TARGET {
         return vec2<f32>(0.0);
     }
-    // Which side of the middle line a corner is on: by the quad's short edge (a sliver has no
-    // geometry to say), turned to agree with the geometry when it has any.
     let u_long = dot(eu, eu) >= dot(ev, ev);
     let group_gap = select(
         0.5 * (px[1] + px[3]) - 0.5 * (px[0] + px[2]),
@@ -244,26 +258,23 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let clip_pos = pad_quad_tangent(position, slot, axis, corner_uv);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
+    let f0 = face | (attributes.y << 8u);
     out.local = position;
-    out.info = vec4<u32>(
-        face | (attributes.y << 8u) | (slot.info.x << 16u),
-        0u,
-        slot_idx,
-        0u);
+    out.info = vec4<u32>(f0 | (slot.info.x << 16u), 0u, slot_idx, 0u);
     out.brick = slot.info.z;
     out.ao = 0.0;
     return out;
 }
 
-// Unified quad puller across all levels `0..11` (`TASK-S25-11`, `TASK-S25-48`): negative-axis
-// faces (`(face & 1u) == 0u`) swap `(u, v)` corners so all 6 faces wind counter-clockwise from
-// outside (`FrontFace::Ccw`), unlocking `cull_mode: Some(Face::Back)`.
+// Unified quad puller (`TASK-S25-11`, `TASK-S25-48`): negative-axis faces (`(face & 1u) == 0u`)
+// swap `(u, v)` corners so all 6 faces wind counter-clockwise from outside (`FrontFace::Ccw`),
+// unlocking `cull_mode: Some(Face::Back)`.
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     let q = vertex / 6u;
     var lo = 0u;
     var hi = w.draws.x;
-    while hi - lo > 1u {
+    while (hi - lo) > 1u {
         let mid = (lo + hi) / 2u;
         if draws[mid].start <= q {
             lo = mid;
@@ -291,8 +302,6 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     var corners = array<vec2<u32>, 6>(
         vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),
         vec2<u32>(0u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
-    // With baked AO (a look that has the layer) the cut may run the other way, through the odd
-    // corner (`ao_flips`); without it the quad is cut as it always was.
     let ao_on = w.look.x > 0.0;
     let ao_bits = ao_byte(word.y);
     if ao_on && w.look.y < 0.5 && ao_flips(ao_bits) {
@@ -320,14 +329,14 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
             quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u)),
             quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u)),
             quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u)));
-        let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
+        let ahead = (clips[0].w > 1.0e-6) && (clips[1].w > 1.0e-6) && (clips[2].w > 1.0e-6) && (clips[3].w > 1.0e-6);
         if ahead {
             var px: array<vec2<f32>, 4>;
             for (var k = 0u; k < 4u; k = k + 1u) {
                 px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
             }
             let off = thin_face_offset(px, c);
-            if off.x != 0.0 || off.y != 0.0 {
+            if (off.x != 0.0) || (off.y != 0.0) {
                 out.clip = vec4<f32>(
                     out.clip.xy + off / (0.5 * viewport) * out.clip.w,
                     out.clip.z * (1.0 - THIN_PUSH),
@@ -338,23 +347,11 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     if ao_on {
         out.ao = ao_corner(ao_bits, c);
     }
+    let f0 = face | (material << 8u);
     out.local = position;
-    out.info = vec4<u32>(
-        face | (material << 8u) | (slot.info.x << 16u),
-        0u,
-        d.slot,
-        0u);
+    out.info = vec4<u32>(f0 | (slot.info.x << 16u), 0u, d.slot, 0u);
     out.brick = slot.info.z;
     return out;
-}
-
-// The octant (bit `x + 2 y + 4 z` of the brick's own axes) a quad fragment of a brick lies in.
-fn brick_octant(in: MeshOut) -> u32 {
-    let slot = slots[in.info.z];
-    let cell = slot.lo_cell.w;
-    let face = in.info.x & 255u;
-    let octant_cell = clamp(floor((in.local - axis_normal(face) * (0.5 * cell) - slot.lo_cell.xyz) / cell), vec3<f32>(0.0), vec3<f32>(31.0));
-    return u32(octant_cell.x >= 16.0) + 2u * u32(octant_cell.y >= 16.0) + 4u * u32(octant_cell.z >= 16.0);
 }
 
 fn shade_quad(in: MeshOut) -> vec4<f32> {
@@ -371,121 +368,237 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     return vec4<f32>(daylight_finish(lit, in.local), 1.0);
 }
 
-// Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
+// Primary Early-Z opaque fragment shader for all quads.
 @fragment
 fn fs_chunk(in: MeshOut) -> @location(0) vec4<f32> {
     return shade_quad(in);
 }
 
-fn quad_band_discard(in: MeshOut, band_pass: bool) -> bool {
-    let face = in.info.x & 255u;
-    let level = (in.info.x >> 16u) & 255u;
-    if (w.seams.w < 0.5) || (level == 0u) {
-        return band_pass;
+// ---- Smooth coarse surfaces & CDLOD geomorph (`TASK-S25-57`, `TASK-S25-59`) ----
+
+fn decode_oct_normal(packed: u32) -> vec3<f32> {
+    let b0 = packed & 255u;
+    let b1 = (packed >> 8u) & 255u;
+    let u = (f32(b0) / 127.5) - 1.0;
+    let v = (f32(b1) / 127.5) - 1.0;
+    var n = vec3<f32>(u, v, (1.0 - abs(u)) - abs(v));
+    if n.z < 0.0 {
+        let su = select(1.0, -1.0, u < 0.0);
+        let sv = select(1.0, -1.0, v < 0.0);
+        n.x = (1.0 - abs(v)) * su;
+        n.y = (1.0 - abs(u)) * sv;
     }
-    let slot = slots[in.info.z];
+    let l = sqrt(dot(n, n));
+    if l > 1.0e-6 {
+        return n / l;
+    }
+    return vec3<f32>(0.0, 0.0, 1.0);
+}
+
+fn srgb_byte_to_linear(b: u32) -> f32 {
+    let v = f32(b) / 255.0;
+    if v <= 0.04045 {
+        return v / 12.92;
+    }
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_packed_to_linear(word: u32) -> vec3<f32> {
+    let r = word & 255u;
+    let g = (word >> 8u) & 255u;
+    let b = (word >> 16u) & 255u;
+    return vec3<f32>(srgb_byte_to_linear(r), srgb_byte_to_linear(g), srgb_byte_to_linear(b));
+}
+
+// Exact 27-bit neighbour touch mask of a vertex from its 6-bit boundary face mask (`mesh.rs::touch_27_mask`).
+fn surface_touch_27(face_mask: u32) -> u32 {
+    let b0 = face_mask & 1u;
+    let b1 = (face_mask & 2u) << 1u;
+    let mx = (2u | b0) | b1;
+
+    let fy0 = (face_mask >> 2u) & 1u;
+    let fy1 = ((face_mask >> 3u) & 1u) << 2u;
+    let my = (2u | fy0) | fy1;
+
+    let fz0 = (face_mask >> 4u) & 1u;
+    let fz1 = ((face_mask >> 5u) & 1u) << 2u;
+    let mz = (2u | fz0) | fz1;
+
+    let x_bits = mx;
+    let y0 = my & 1u;
+    let y1 = (my & 2u) << 2u;
+    let y2 = (my & 4u) << 4u;
+    let y_bits = (y0 | y1) | y2;
+
+    let z0 = mz & 1u;
+    let z1 = (mz & 2u) << 8u;
+    let z2 = (mz & 4u) << 16u;
+    let z_bits = (z0 | z1) | z2;
+
+    return (x_bits * y_bits) * z_bits;
+}
+
+// Pure IEEE-754 `+ - * / sqrt min max` CDLOD morph factor (`mesh.rs::morph_factor_raw`).
+fn surface_morph_raw(pos: vec3<f32>, eye: vec3<f32>, cell: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let diff = pos - eye;
+    let d = sqrt(((diff.x * diff.x) + (diff.y * diff.y)) + (diff.z * diff.z));
+    let b = (1.25 * scale) * cell;
+    let a = 0.75 * b;
+    let span = b - a;
+    if span <= 0.0 {
+        return 0.0;
+    }
+    let t = min(max((d - a) / span, 0.0), 1.0);
+    return (t * t) * (3.0 - (2.0 * t));
+}
+
+fn surface_morph_factor(
+    pos: vec3<f32>,
+    cell: f32,
+    face_mask: u32,
+    coarser_27: u32,
+    finer_27: u32,
+) -> f32 {
+    let touch = surface_touch_27(face_mask);
+    if (touch & coarser_27) != 0u {
+        if w.tests.x == 1u {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    if (touch & finer_27) != 0u {
+        return 0.0;
+    }
+    if w.band.y > 0.5 {
+        return w.band.x;
+    }
+    return surface_morph_raw(pos, w.seams.xyz, cell, w.seams.w);
+}
+
+fn eval_surface_vertex(
+    slot_idx: u32,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    w4: u32,
+    w5: u32,
+    w6: u32,
+    w7: u32,
+    w8: u32,
+) -> SurfaceOut {
+    let slot = slots[slot_idx];
+    let v_rel = vec3<f32>(bitcast<f32>(w0), bitcast<f32>(w1), bitcast<f32>(w2));
+    let n0 = decode_oct_normal(w3 & 65535u);
+    let np = decode_oct_normal((w3 >> 16u) & 65535u);
+    let c0 = srgb_packed_to_linear(w4);
+    let flags = (w4 >> 24u) & 255u;
+    let anchor_hi = (flags >> 4u) & 7u;
+    let vp_rel = vec3<f32>(bitcast<f32>(w5), bitcast<f32>(w6), bitcast<f32>(w7));
+    let cp = srgb_packed_to_linear(w8);
+    let face_mask = (w8 >> 24u) & 63u;
+
+    let anchor = vec3<f32>(
+        select(slot.lo_cell.x, slot.hi_pad.x, (anchor_hi & 1u) != 0u),
+        select(slot.lo_cell.y, slot.hi_pad.y, (anchor_hi & 2u) != 0u),
+        select(slot.lo_cell.z, slot.hi_pad.z, (anchor_hi & 4u) != 0u),
+    );
     let cell = slot.lo_cell.w;
-    let origin = slot.lo_cell.xyz;
-    let finer = w.params.w * exp2(f32(level - 1u));
-    // The band fades this brick into the finer level beneath it: where that level draws nothing
-    // (the octant of the brick holds nothing finer) the brick is drawn whole instead.
-    let octant = brick_octant(in);
-    if ((slot.info.w >> octant) & 1u) == 0u {
-        return band_pass;
-    }
-    var centre = w.seams.xyz;
-    var start = w.band.x;
-    if w.seams.w > 1.5 {
-        centre = w.rings[min(level, 11u)].xyz;
-        start = w.band.z - w.band.y;
-    }
-    let inside = in.local - axis_normal(face) * (0.5 * cell);
-    if (w.tests.x != 1u) && (w.seams.w < 1.5) && (band_pass || (w.band.w > 0.5)) {
-        let clamped_xy = clamp(inside.xy, origin.xy, origin.xy + vec2<f32>(32.0 * cell));
-        let margin = cell * 0.5625;
-        let far_xy = max(abs(clamped_xy - centre.xy) - vec2<f32>(margin), vec2<f32>(0.0));
-        let near_xy = abs(clamped_xy - centre.xy) + vec2<f32>(margin);
-        let near_z = abs(in.local.z - centre.z) + 1.0e-3 * cell;
-        var skip_begin = start;
-        var skip_end = start + w.band.y;
-        if band_pass {
-            if w.tests.x == 2u {
-                skip_begin = skip_begin + 0.5 * w.band.y;
-            }
-            if w.tests.x == 4u {
-                skip_end = skip_end - 0.5 * w.band.y;
-            }
-            if (max(near_xy.x, near_xy.y) <= skip_begin * finer)
-                || (max(far_xy.x, far_xy.y) >= skip_end * finer)
-            {
-                return true;
-            }
+    let pos_0 = anchor + (v_rel * cell);
+    let m = surface_morph_factor(pos_0, cell, face_mask, slot.info.y, slot.info.w);
+    let one_m = 1.0 - m;
+    let rel_m = (v_rel * one_m) + (vp_rel * m);
+    let pos_m = anchor + (rel_m * cell);
+
+    let raw_n = (n0 * one_m) + (np * m);
+    let nl = sqrt(dot(raw_n, raw_n));
+    let norm_m = select(n0, raw_n / nl, nl > 1.0e-6);
+    let col_m = (c0 * one_m) + (cp * m);
+
+    var out: SurfaceOut;
+    out.clip = w.view_proj * vec4<f32>(pos_m, 1.0);
+    out.local = pos_m;
+    out.normal = norm_m;
+    out.colour = col_m;
+    out.level_slot = vec2<u32>(slot.info.x, slot_idx);
+    return out;
+}
+
+// Single-draw smooth coarse surface vertex puller (`SurfaceArena`).
+@vertex
+fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
+    var lo = w.draws.w;
+    var hi = w.draws.y;
+    while (hi - lo) > 1u {
+        let mid = (lo + hi) / 2u;
+        if draws[mid].start <= vid {
+            lo = mid;
         } else {
-            if w.tests.x == 3u {
-                skip_end = skip_end + 0.5 * w.band.y;
-            }
-            if (max(near_xy.x, near_xy.y) < skip_end * finer) && (near_z < skip_end * finer) {
-                return true;
-            }
+            hi = mid;
         }
     }
-    let cell_f = clamp(floor((inside - origin) / cell), vec3<f32>(0.0), vec3<f32>(31.0));
-    let column = origin.xy + (cell_f.xy + vec2<f32>(0.5)) * cell;
-    let d = abs(vec3<f32>(column, in.local.z) - centre) / finer;
-    var alpha = clamp((max(d.x, d.y) - start) / w.band.y, 0.0, 1.0);
-    if (alpha < 1.0) && (d.z >= start + w.band.y) {
-        let m = abs(in.local - w.rings[min(level, 11u)].xyz) / finer;
-        alpha = select(1.0, 0.0, max(max(m.x, m.y), m.z) < w.band.z);
+    let d = draws[lo];
+    var out: SurfaceOut;
+    out.local = vec3<f32>(0.0);
+    out.normal = vec3<f32>(0.0, 0.0, 1.0);
+    out.colour = vec3<f32>(0.0);
+    out.level_slot = vec2<u32>(0u);
+    if culled[lo * 5u + 1u] == 0u {
+        out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
+        return out;
     }
-    let c = vec3<u32>(cell_f);
-    var threshold = hash_unit(in.brick ^ ((c.x + 32u * c.y) * 2654435761u));
-    if w.draws.y == 1u {
-        threshold = bayer(in.clip.xy);
-    }
-    if band_pass {
-        return (alpha >= 1.0) || (threshold >= alpha);
-    }
-    if w.band.w > 0.5 {
-        return alpha < 1.0;
-    }
-    return threshold >= alpha;
+    let idx_at = d.offset + (vid - d.start);
+    let local_v = surface_indices[idx_at];
+    let slot = slots[d.slot];
+    let vert_base = bitcast<u32>(slot.hi_pad.w);
+    let base = (vert_base + local_v) * 9u;
+    return eval_surface_vertex(
+        d.slot,
+        surface_verts[base],
+        surface_verts[base + 1u],
+        surface_verts[base + 2u],
+        surface_verts[base + 3u],
+        surface_verts[base + 4u],
+        surface_verts[base + 5u],
+        surface_verts[base + 6u],
+        surface_verts[base + 7u],
+        surface_verts[base + 8u],
+    );
 }
 
-// Ready pass for coarse hole-rim (`blends`) bricks: draws `alpha == 1` samples opaque and leaves
-// `alpha < 1` samples to `fs_quad_band` (or dithers in one pass under `band_in_one_pass`).
-@fragment
-fn fs_quad_band_ready(in: MeshOut) -> @location(0) vec4<f32> {
-    if quad_band_discard(in, false) {
-        discard;
-    }
-    return shade_quad(in);
-}
-
-// Second pass for seam-band coarse bricks (`TASK-S25-27` / `TASK-S25-48`): draws dithered
-// `alpha < 1` samples with hardware forward depth bias only where Pass 1 marked the stencil.
-@fragment
-fn fs_quad_band(in: MeshOut) -> @location(0) vec4<f32> {
-    if quad_band_discard(in, true) {
-        discard;
-    }
-    return shade_quad(in);
-}
-
-// Full-screen clip-Z triangles for sky-stencil masking (`stencil == 0`) around `fs_quad_band`,
-// using fixed-function rasteriser depth (`1.0` near / `0.0` far in Reversed-Z).
+// Per-item indirect-draw smooth coarse surface vertex shader (`per_chunk_draw` reference path).
 @vertex
-fn vs_full_near(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((vertex << 1u) & 2u), f32(vertex & 2u));
-    return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 1.0, 1.0);
+fn vs_surface_chunk(
+    @location(0) w0_3: vec4<u32>,
+    @location(1) w4_7: vec4<u32>,
+    @location(2) w8_slot: vec2<u32>,
+) -> SurfaceOut {
+    return eval_surface_vertex(
+        w8_slot.y,
+        w0_3.x,
+        w0_3.y,
+        w0_3.z,
+        w0_3.w,
+        w4_7.x,
+        w4_7.y,
+        w4_7.z,
+        w4_7.w,
+        w8_slot.x,
+    );
 }
 
-@vertex
-fn vs_full_far(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((vertex << 1u) & 2u), f32(vertex & 2u));
-    return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
-}
-
+// Opaque hardware Early-Z fragment shader for smooth coarse surfaces.
 @fragment
-fn fs_depth_only() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
+fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
+    let nl = sqrt(dot(in.normal, in.normal));
+    let normal = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nl, nl > 1.0e-6);
+    var base = in.colour;
+    if w.params.y > 0.5 {
+        base = band(in.level_slot.x);
+    }
+    let lit = aerial_apply(shade_surface_lit(base, normal, in.local), in.local, in.clip.xy);
+    return vec4<f32>(daylight_finish(lit, in.local), 1.0);
 }

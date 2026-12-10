@@ -171,10 +171,47 @@ fn plateau_seam_frame(albedo: [u8; 3]) -> WorldFrame {
         }
     }
     let mut bricks = BTreeMap::new();
+    let mut surfaces = BTreeMap::new();
+    let make_half_z_cb = |z_top: usize, level: u8, key: ChunkKey| {
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(level, key);
+        for z in 0..z_top {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = x + 32 * (y + 32 * z);
+                    cb.fraction[i] = 1.0;
+                    cb.material[i] = 0;
+                }
+            }
+        }
+        cb
+    };
+    let mut cbs_l1 = BTreeMap::new();
+    for y in -3..=13 {
+        for x in -5..=4 {
+            let k1 = ChunkKey::new(x, y, 0);
+            cbs_l1.insert(k1, make_half_z_cb(16, 1, k1));
+        }
+    }
     for y in -2..=12 {
         for x in -4..=3 {
             let k1 = ChunkKey::new(x, y, 0);
             bricks.insert((1, k1), half_z_brick(16, k1));
+            let cb = &cbs_l1[&k1];
+            let mut nb = cav_core::voxel::coarse::mesh::Neighbourhood::alone(cb);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if (dx, dy) == (0, 0) {
+                        continue;
+                    }
+                    let nk = ChunkKey::new(k1.x + i64::from(dx), k1.y + i64::from(dy), 0);
+                    if let Some(ncb) = cbs_l1.get(&nk) {
+                        nb = nb.with([dx, dy, 0], ncb);
+                    }
+                }
+            }
+            let mut sm = cav_core::voxel::coarse::mesh::surface_mesh(&nb, &[albedo]);
+            sm.build_finer_skirts(cb);
+            surfaces.insert((1, k1), Arc::new(sm));
         }
     }
     for y in -1..=6 {
@@ -191,6 +228,7 @@ fn plateau_seam_frame(albedo: [u8; 3]) -> WorldFrame {
         levels: 3,
         chunks,
         bricks,
+        surfaces,
         world: 212_903,
         ..WorldFrame::default()
     }
@@ -405,7 +443,6 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
     {
         let (_, world) = renderer.world_parts();
         let mut w = world.lock().unwrap();
-        w.at_rest = true;
         w.daylight = Daylight { sun_direction: sun_vec(28.0, 20.0), ..Daylight::BEAUTY };
     }
 
@@ -452,7 +489,6 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
         {
             let (_, world) = mode_renderer.world_parts();
             let mut w = world.lock().unwrap();
-            w.at_rest = true;
             w.per_chunk_draw = per_chunk_draw;
         }
         for fog_density in [0.0_f32, 0.003_f32] {

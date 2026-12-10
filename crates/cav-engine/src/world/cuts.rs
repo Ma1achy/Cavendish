@@ -367,11 +367,13 @@ impl PaneCuts {
     pub fn handover_frame(&self, pane: usize) -> Option<CutHandover> {
         let live = self.live.as_ref()?;
         let p = self.panes.get(pane).filter(|p| p.view.is_some())?;
+        let morph_scale = p.view.map_or(0.0, |v| v.morph_scale_f32(p.state.tau_eff_milli));
         Some(CutHandover {
             tree: live.tree(),
             wanted: p.list.clone(),
             needed: p.needed.clone(),
             initial: p.handover.drawn(),
+            morph_scale,
             gpu_ready: p.gpu_ready.clone(),
         })
     }
