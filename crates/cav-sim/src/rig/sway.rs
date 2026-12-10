@@ -483,6 +483,11 @@ pub struct SwayJointSpec {
     pub inertia: Option<f64>,
     /// Per-bone first-mode structural sway critical-damping ratio `ζ_i` (`1e-6` to `1.0`,
     /// `c_i = 2 ζ_i k_i / ω_1`, `TASK-S6-31`; defaults to [`SwaySpec::damping_ratio`]).
+    ///
+    /// **Approximation note:** When `ζ_i` varies across joints, `C` is no longer proportional to
+    /// `K` (non-classical damping); `CompiledSway` uses the diagonal modal damping projection
+    /// `ζ_r = (Σ_j ζ_j k_j φ_{r,j}²) / (ω_1 ω_r)` (`φ_rᵀ C φ_r = 2 ζ_r ω_r`), neglecting
+    /// off-diagonal modal velocity coupling `φ_rᵀ C φ_s` (`r ≠ s`). Exact when all `ζ_i` are equal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1.0e-6, max = 1.0))]
     #[schemars(extend("x-unit" = "1"))]
@@ -1598,6 +1603,8 @@ fn project_harmonics(
         .map(|mode| {
             let wr = mode.omega_rad_per_s;
             if let Some((k_diag, zetas)) = per_joint_damping {
+                // Diagonal modal projection of non-classical `c_j = 2 ζ_j k_j / ω_1`
+                // (`φ_rᵀ C φ_r = 2 ζ_r ω_r`, omitting off-diagonal `r ≠ s` coupling).
                 let mut weighted = 0.0;
                 for j in 0..n {
                     let phi_j = mode.joint_angles[j];

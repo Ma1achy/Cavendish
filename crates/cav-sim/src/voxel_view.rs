@@ -604,8 +604,8 @@ fn leaf_phases_turned(
 ) -> Result<Vec<f64>, String> {
     if turn.is_some() && !tree.graded.is_empty() {
         return Err(
-            "a turned body whose material has a density field is not read yet (read it Exact with a \
-             linear field, or leave it unturned)"
+            "a turned body whose material has a density field is not audited on a standalone body yet \
+             (read it Exact with a linear field, put it on a rig, or leave it unturned)"
                 .into(),
         );
     }
@@ -705,8 +705,8 @@ fn leaf_phase_turned(
 ) -> Result<f64, String> {
     if turn.is_some() && !tree.graded.is_empty() {
         return Err(
-            "a turned body whose material has a density field is not read yet (read it Exact with a \
-             linear field, or leave it unturned)"
+            "a turned body whose material has a density field is not audited on a standalone body yet \
+             (read it Exact with a linear field, put it on a rig, or leave it unturned)"
                 .into(),
         );
     }

@@ -252,10 +252,13 @@ filled from `CH` Table 5.1. None of the acoustic fields enters `WorldKeys` or th
 ## Per-part tree materials and `damping` (TASK-S6-31)
 
 Living broadleaf tree rigs (`crates/cav-sim/src/rig/tree.rs`, `docs/research/sway.md` §§2.1, 9) look
-up per-part density `ρ`, longitudinal Young's modulus `E` (`young`) and first-mode structural sway
-critical-damping ratio `ζ` (`damping`, read through `MaterialSpec::sway_damping_ratio`) in a scene's
-`materials` list first and `scenes/materials.ron` second (`"green oak"`, `"oak bark"`, `"oak branch"`
-and porous `"oak foliage"`, alongside dry `"oak"`). Near-field crown clusters within
+up per-part density `ρ`, longitudinal Young's modulus `E` (`young`) and first-mode whole-structure sway
+critical-damping ratio `ζ` (`damping`, read through `MaterialSpec::sway_damping_ratio` and preserved in
+`SavedWorld` `.cavw` extras) in a scene's `materials` list first and `scenes/materials.ron` second
+(`"green oak"`, `"oak bark"`, `"oak branch"` and porous `"oak foliage"`, alongside dry `"oak"`). Unlike
+`loss_factor` (`η`, intrinsic internal material bending loss for S31 acoustics), `damping` is the modal
+sway critical-damping ratio `ζ` including aerodynamic crown drag and root-plate dissipation (falling back
+to `0.5 * loss_factor` only when `damping` is absent). Near-field crown clusters within
 `DEFAULT_NEAR_RADIUS_M` derive a scene-local graded foliage material carrying a zero-mean
 radial-plus-vertical `DensityFieldSpec::Polynomial`, whereas far-field clusters fold into their parent
 branch-tip bone's mass, centre of mass, rotational inertia and drag area.

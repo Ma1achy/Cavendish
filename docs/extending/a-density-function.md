@@ -70,7 +70,8 @@ build time, not read time, and the GPU never sees it.
   material, or in a body with parts.
 - Be turned as a standalone shaped `BodySpec` (a voxel body with `shape`, a field and an
   `orientation`): `read::voxel_body`, `voxel_view` and `probe` refuse it in words ("a turned body
-  whose material has a density field is not read yet"). An `Exact` body with a linear field, or a
+  whose material has a density field is not audited on a standalone body yet (read it Exact with a
+  linear field, put it on a rig, or leave it unturned)"). An `Exact` body with a linear field, or a
   graded bone on an articulated `Rigged` skeleton (`GradedCube::difference_along` and
   `Rigged::graded_ledger`, TASK-S6-31), may be turned.
 - Ride on a curved solid read by exact cut cells (`Second`): its pieces are not polyhedra. Read it

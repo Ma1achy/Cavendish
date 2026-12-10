@@ -13,13 +13,15 @@
 //!
 //! Per-part density `ρ`, longitudinal Young's modulus `E` and sway critical-damping ratio `ζ` are
 //! read directly from `scene_materials` / `scenes/materials.ron` ([`crate::materials::find`]).
-//! Uses only IEEE-754 `+ − × ÷ √`, `floor`, integer hashes and [`cav_core::trig::sin_cos_turns`]
-//! (`0` platform transcendentals and `0` `mul_add` calls).
+//! Structural beam sections `(E I, ρ A)` are derived from the **same mass-carrying geometry** as
+//! the voxel bones (`∫ ρ π r_eff² ds == m_part` on both trunk and branches; `r_base / r_top` sets
+//! the relative taper profile). Uses only IEEE-754 `+ − × ÷ √`, `floor` and
+//! [`cav_core::trig::sin_cos_turns`] (`0` platform transcendentals and `0` `mul_add` calls).
 
 use std::f64::consts::{PI, TAU};
 
 use cav_core::Vec3;
-use cav_core::density::hash3;
+use cav_core::recipe::{Structure, TreePart};
 use cav_core::trig::sin_cos_turns;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -72,6 +74,16 @@ pub const DEFAULT_BRANCH_MATERIAL: &str = "oak branch";
 /// Default base material label in `scenes/materials.ron` for porous crown foliage clusters.
 pub const DEFAULT_FOLIAGE_MATERIAL: &str = "oak foliage";
 
+/// Effective twig-and-branchlet scaffold section radius (`k_f = E_fol · π r_f⁴ / (4 ℓ_f)`) used for
+/// explicit near-field crown cluster joints, metres (`0.30 m`, keeping local cluster rocking well
+/// above the `0.05 .. 3 Hz` wind sway band).
+pub const DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M: f64 = 0.30;
+
+/// Fallback first-mode sway critical-damping ratio `ζ` used by [`TreeRigSpec::generate`] only when
+/// a part's material specifies neither [`MaterialSpec::damping`] nor [`MaterialSpec::loss_factor`]
+/// (`0.05`, `docs/research/sway.md` §2.1).
+pub const DEFAULT_FALLBACK_SWAY_DAMPING_RATIO: f64 = 0.05;
+
 const fn default_stem_pieces() -> usize {
     DEFAULT_STEM_PIECES
 }
@@ -79,10 +91,10 @@ const fn default_stem_height() -> f64 {
     7.0
 }
 const fn default_stem_base_radius() -> f64 {
-    0.22
+    0.354_581_330_794_393_15
 }
 const fn default_stem_top_radius() -> f64 {
-    0.10
+    0.161_173_332_179_269_62
 }
 const fn default_branch_count() -> usize {
     DEFAULT_BRANCH_COUNT
@@ -97,10 +109,10 @@ const fn default_branch_rise() -> f64 {
     1.8
 }
 const fn default_branch_base_radius() -> f64 {
-    0.09
+    0.084_215_192_114_995_82
 }
 const fn default_branch_tip_radius() -> f64 {
-    0.045
+    0.042_107_596_057_497_91
 }
 const fn default_azimuth_offset() -> f64 {
     10.0
@@ -214,6 +226,13 @@ pub struct TreeRigSpec {
     #[schemars(range(min = -360.0, max = 360.0))]
     #[schemars(extend("x-unit" = "°"))]
     pub azimuth_offset_deg: f64,
+    /// Optional single-whorl trunk height `z` at which all primary branches attach, metres
+    /// (`0.05 ..= stem_height_m`, e.g. `Some(6.0)` for [`Structure::Tree`]; `None` distributes
+    /// branches across the upper `1..=3` trunk whorl nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.05, max = 80.0))]
+    #[schemars(extend("x-unit" = "m"))]
+    pub branch_attachment_z_m: Option<f64>,
     /// Target total fresh trunk + bark mass, kilograms (`1 470 kg` for the `sway.md` oak).
     #[serde(default = "default_stem_mass")]
     #[schemars(range(min = 1.0e-3, max = 1.0e9))]
@@ -365,62 +384,81 @@ pub struct GeneratedTreeRig {
     pub stem_density_kg_m3: f64,
     /// Resolved sway critical-damping ratio `ζ` of the trunk material.
     pub stem_damping_ratio: f64,
+    /// Mass-consistent circular trunk `[base, top]` section radii `r_eff` satisfying
+    /// `∫_0^{L_stem} ρ_stem π r_eff(z)² dz == stem_mass_kg`, metres.
+    pub effective_stem_radii_m: [f64; 2],
+    /// Mass-consistent circular primary-branch `[base, tip]` section radii `r_b_eff` satisfying
+    /// `branch_count · ∫_0^{L_b} ρ_branch π r_b_eff(s)² ds == branch_mass_kg`, metres.
+    pub effective_branch_radii_m: [f64; 2],
     /// 1-D tapered-stem + tip-lumped crown cantilever beam fundamental frequency `f_1`, hertz
     /// (`sway.md` §2.1 reference before 3-D branch compliance and elevated crown centre of mass).
     pub stem_cantilever_beam_f1_hz: f64,
 }
 
 impl TreeRigSpec {
-    /// Canonical `13 m`, `40 cm` DBH open-grown broadleaf oak of `docs/research/sway.md` §§1, 2.1
-    /// (`1 470 kg` stem, `400 kg` branches, `55 kg` foliage, total `1 925 kg`).
+    /// Canonical `13 m` broadleaf oak of `docs/research/sway.md` §§1, 2.1 and `signal_sizes.py`
+    /// (`7.0 m` clear bole with `11 : 5` taper, `10` primary branches `3.0 m` out / `1.8 m` up,
+    /// `1 470 kg` stem, `400 kg` branches, `55 kg` foliage, total `1 925 kg`), with mass-consistent
+    /// `"green oak"` (`960 kg/m³`) and `"oak branch"` (`880 kg/m³`) circular beam radii
+    /// (`r_stem = 0.3546 → 0.1612 m`, `r_branch = 0.0842 → 0.0421 m`).
     #[must_use]
     pub fn sway_oak() -> Self {
         Self {
             stem_pieces: DEFAULT_STEM_PIECES,
-            stem_height_m: 7.0,
-            stem_base_radius_m: 0.22,
-            stem_top_radius_m: 0.10,
+            stem_height_m: default_stem_height(),
+            stem_base_radius_m: default_stem_base_radius(),
+            stem_top_radius_m: default_stem_top_radius(),
             branch_count: DEFAULT_BRANCH_COUNT,
             branch_pieces: DEFAULT_BRANCH_PIECES,
-            branch_out_m: 3.0,
-            branch_rise_m: 1.8,
-            branch_base_radius_m: 0.09,
-            branch_tip_radius_m: 0.045,
-            azimuth_offset_deg: 10.0,
+            branch_out_m: default_branch_out(),
+            branch_rise_m: default_branch_rise(),
+            branch_base_radius_m: default_branch_base_radius(),
+            branch_tip_radius_m: default_branch_tip_radius(),
+            azimuth_offset_deg: default_azimuth_offset(),
+            branch_attachment_z_m: None,
             stem_mass_kg: DEFAULT_STEM_MASS_KG,
             branch_mass_kg: DEFAULT_BRANCH_MASS_KG,
             foliage_mass_kg: DEFAULT_FOLIAGE_MASS_KG,
-            foliage_cluster_height_m: 1.10,
-            foliage_drag_area_m2: 18.0,
-            foliage_radial_drop: 0.30,
-            foliage_vertical_grade: 0.15,
+            foliage_cluster_height_m: default_foliage_height(),
+            foliage_drag_area_m2: default_foliage_drag_area(),
+            foliage_radial_drop: default_foliage_radial_drop(),
+            foliage_vertical_grade: default_foliage_vertical_grade(),
             near_radius_m: DEFAULT_NEAR_RADIUS_M,
-            pitch_m: 0.25,
-            foliage_pitch_m: 0.40,
+            pitch_m: default_pitch(),
+            foliage_pitch_m: default_foliage_pitch(),
             stem_material: DEFAULT_STEM_MATERIAL.into(),
             branch_material: DEFAULT_BRANCH_MATERIAL.into(),
             foliage_material: DEFAULT_FOLIAGE_MATERIAL.into(),
             tree_position: [0.0, 0.0, 0.0],
-            drag_coefficient: 1.10,
-            vogel_exponent: -0.40,
+            drag_coefficient: default_drag_coeff(),
+            vogel_exponent: default_vogel(),
             wind: Some(SwayWindSpec::default()),
         }
     }
 
-    /// Builds a [`TreeRigSpec`] directly from the geometric dimensions of
-    /// [`cav_core::recipe::Structure::Tree`] (`7 m` trunk, `10` branches at
-    /// `10° + 36°·k` extending `3.0 m` out and `1.8 m` up, `13 m` crown height), calibrated to the
-    /// allometric `1 470 / 400 / 55 kg` mass split and `scenes/materials.ron`'s per-part oak
-    /// materials (`sway.md` §9).
+    /// Builds a [`TreeRigSpec`] directly from [`Structure::Tree::boxes`] (`7.0 m` uniform-cylinder
+    /// trunk of `0.40 m` nominal radius, single primary-branch whorl at `z = 6.0 m` extending
+    /// `3.0 m` out and `1.8 m` up in `0.10 m` cylindrical limbs), calibrated to the allometric
+    /// `1 470 / 400 / 55 kg` mass split (`generate` scales the `1 : 1` cylinder radii uniformly to
+    /// `r_stem_eff = 0.2640 m` and `r_branch_eff = 0.0643 m` so mass and beam section agree).
     #[must_use]
     pub fn from_library_tree() -> Self {
-        let extent = cav_core::recipe::Structure::Tree.size();
-        // `Structure::Tree` sits inside a `10 × 10 × 13 m` box with a `7.0 m` trunk, ten branches
-        // reaching `3.0 m` radially and `1.8 m` vertically from the upper stem, and crown top near
-        // `12.1 .. 13.0 m`.
+        let boxes = Structure::Tree.boxes();
+        let (trunk_lo, trunk_hi) = boxes[0];
+        let (crown_lo, crown_hi) = boxes[1];
+        let trunk_h = (trunk_hi[2] - trunk_lo[2]).max(0.2);
+        let trunk_r = (0.5 * (trunk_hi[0] - trunk_lo[0])).max(MIN_SECTION_RADIUS_M);
+        let crown_half_w = 0.5 * (crown_hi[0] - crown_lo[0]);
+        // `Structure::Tree` extends branches `3.0 m` radially inside a `3.5 m`-half-width crown box.
+        let branch_out = (crown_half_w - 0.5).max(0.5);
         let mut spec = Self::sway_oak();
-        spec.stem_height_m = 7.0_f64.min(extent[2]);
-        spec.branch_out_m = 0.30 * extent[0];
+        spec.stem_height_m = trunk_h;
+        spec.stem_base_radius_m = trunk_r;
+        spec.stem_top_radius_m = trunk_r;
+        spec.branch_out_m = branch_out;
+        spec.branch_base_radius_m = 0.10;
+        spec.branch_tip_radius_m = 0.10;
+        spec.branch_attachment_z_m = Some(crown_lo[2].clamp(0.05, trunk_h));
         spec
     }
 
@@ -484,6 +522,14 @@ impl TreeRigSpec {
             return Err(format!(
                 "tree_rig.azimuth_offset_deg: {}° must be finite and in -360..=360",
                 self.azimuth_offset_deg
+            ));
+        }
+        if let Some(z_att) = self.branch_attachment_z_m
+            && !(z_att.is_finite() && (0.05..=self.stem_height_m).contains(&z_att))
+        {
+            return Err(format!(
+                "tree_rig.branch_attachment_z_m: {z_att} m must be finite and in 0.05..={} m (stem_height_m)",
+                self.stem_height_m
             ));
         }
         if !(self.stem_mass_kg.is_finite()
@@ -593,14 +639,19 @@ impl TreeRigSpec {
     }
 
     /// Generates a validated [`GeneratedTreeRig`] by looking up per-part `E / ρ / damping` in
-    /// `scene_materials` (falling back to `scenes/materials.ron`), emitting explicit graded-density
-    /// foliage bones for crown clusters within `self.near_radius_m` of any tower in `towers`, and
-    /// folding all farther clusters into their parent branch-tip bones.
+    /// `scene_materials` (falling back to `scenes/materials.ron`, and to
+    /// [`DEFAULT_FALLBACK_SWAY_DAMPING_RATIO`] only when a material states neither `damping` nor
+    /// `loss_factor`), deriving mass-consistent circular beam tapers `r_eff` so
+    /// `∫ ρ π r_eff² ds == m_part` on both trunk and branches, emitting explicit graded-density
+    /// foliage bones (with twig-scaffold joint radius [`DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M`]) for
+    /// crown clusters within `self.near_radius_m` of any tower in `towers`, and folding all farther
+    /// clusters into their parent branch-tip bones.
     ///
     /// # Errors
     /// Refuses in words if any parameter or material is invalid, if a required material lacks
-    /// positive density or Young's modulus `young`, or if the resulting bone count exceeds
-    /// [`MAX_BONES`].
+    /// positive density or Young's modulus `young`, if the mass-consistent beam radius falls
+    /// outside `MIN_SECTION_RADIUS_M..=MAX_SECTION_RADIUS_M`, or if the resulting bone count
+    /// exceeds [`MAX_BONES`].
     pub fn generate(
         &self,
         scene_materials: &[MaterialSpec],
@@ -637,7 +688,7 @@ impl TreeRigSpec {
                     "tree_rig.{field_name}: material `{label}` has invalid Young's modulus {young} Pa"
                 ));
             }
-            let zeta = mat.sway_damping_ratio().unwrap_or(0.05);
+            let zeta = mat.sway_damping_ratio().unwrap_or(DEFAULT_FALLBACK_SWAY_DAMPING_RATIO);
             Ok((mat, mat.density, young, zeta))
         };
 
@@ -681,7 +732,12 @@ impl TreeRigSpec {
         for b in 0..b_count {
             let turns = self.azimuth_offset_deg / 360.0 + (b as f64) / (b_count as f64);
             let (sin_a, cos_a) = sin_cos_turns(turns);
-            let par_stem = n_stem - 1 - (b % whorl_levels);
+            let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                raw.clamp(0, (n_stem - 1) as isize) as usize
+            } else {
+                n_stem - 1 - (b % whorl_levels)
+            };
             let z_attach = ((par_stem + 1) as f64) * ell_s;
             let delta = Vec3::new(self.branch_out_m * cos_a, self.branch_out_m * sin_a, self.branch_rise_m);
             let u_axis = delta * (1.0 / len_b);
@@ -715,11 +771,26 @@ impl TreeRigSpec {
             ));
         }
 
-        // 1. Stem pieces: frustum-weighted mass split summing identically to `self.stem_mass_kg`.
-        let r_stem_at = |z: f64| {
-            self.stem_base_radius_m
-                + (self.stem_top_radius_m - self.stem_base_radius_m) * (z / self.stem_height_m)
-        };
+        // 1. Stem pieces: derive mass-consistent circular taper `r_stem_at(z)` so
+        //    `∫_0^{L_stem} ρ_stem π r_stem_at(z)² dz == self.stem_mass_kg` identically, ensuring
+        //    every segment's beam stiffness `E I` and voxel cross-section `width²` share the exact
+        //    same mass-carrying cross-section area (`review I1`).
+        let (rs0, rs1) = (self.stem_base_radius_m, self.stem_top_radius_m);
+        let v_stem_shape = (PI * self.stem_height_m / 3.0) * (rs0 * rs0 + rs0 * rs1 + rs1 * rs1);
+        let alpha_stem = ((self.stem_mass_kg / rho_stem) / v_stem_shape).sqrt();
+        let r_stem_eff_base = rs0 * alpha_stem;
+        let r_stem_eff_top = rs1 * alpha_stem;
+        for (name, r_eff) in
+            [("effective stem base radius", r_stem_eff_base), ("effective stem top radius", r_stem_eff_top)]
+        {
+            if !(r_eff.is_finite() && (MIN_SECTION_RADIUS_M..=MAX_SECTION_RADIUS_M).contains(&r_eff)) {
+                return Err(format!(
+                    "tree_rig: mass-consistent {name} ({r_eff} m) lies outside {MIN_SECTION_RADIUS_M}..={MAX_SECTION_RADIUS_M} m"
+                ));
+            }
+        }
+        let r_stem_at =
+            |z: f64| r_stem_eff_base + (r_stem_eff_top - r_stem_eff_base) * (z / self.stem_height_m);
         let stem_weights: Vec<f64> = (0..n_stem)
             .map(|i| {
                 let r0 = r_stem_at((i as f64) * ell_s);
@@ -735,7 +806,7 @@ impl TreeRigSpec {
         for (i, &m_seg) in stem_masses.iter().enumerate() {
             let z0 = (i as f64) * ell_s;
             let z_mid = z0 + 0.5 * ell_s;
-            let r_joint = r_stem_at(z0).clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M);
+            let r_joint = r_stem_at(z0);
             let vol = m_seg / rho_stem;
             let width = (vol / ell_s).sqrt();
             let part = ShapeSpec {
@@ -781,10 +852,28 @@ impl TreeRigSpec {
             vec![0.0; b_count]
         };
 
-        // Within each branch, taper weights across `0..m_bp`.
-        let r_branch_at = |frac: f64| {
-            self.branch_base_radius_m + (self.branch_tip_radius_m - self.branch_base_radius_m) * frac
+        // Within each branch, derive mass-consistent circular taper `r_branch_at(frac)` so
+        // `b_count · ∫_0^{len_b} ρ_branch π r_branch_at(s/len_b)² ds == self.branch_mass_kg`.
+        let (r_branch_eff_base, r_branch_eff_tip) = if b_count > 0 && self.branch_mass_kg > 0.0 {
+            let (rb0, rb1) = (self.branch_base_radius_m, self.branch_tip_radius_m);
+            let v_b_shape = (PI * len_b / 3.0) * (rb0 * rb0 + rb0 * rb1 + rb1 * rb1);
+            let alpha_b = (((self.branch_mass_kg / (b_count as f64)) / rho_branch) / v_b_shape).sqrt();
+            let eff0 = rb0 * alpha_b;
+            let eff1 = rb1 * alpha_b;
+            for (name, r_eff) in
+                [("effective branch base radius", eff0), ("effective branch tip radius", eff1)]
+            {
+                if !(r_eff.is_finite() && (MIN_SECTION_RADIUS_M..=MAX_SECTION_RADIUS_M).contains(&r_eff)) {
+                    return Err(format!(
+                        "tree_rig: mass-consistent {name} ({r_eff} m) lies outside {MIN_SECTION_RADIUS_M}..={MAX_SECTION_RADIUS_M} m"
+                    ));
+                }
+            }
+            (eff0, eff1)
+        } else {
+            (self.branch_base_radius_m, self.branch_tip_radius_m)
         };
+        let r_branch_at = |frac: f64| r_branch_eff_base + (r_branch_eff_tip - r_branch_eff_base) * frac;
         let seg_weights: Vec<f64> = (0..m_bp)
             .map(|p| {
                 let r0 = r_branch_at((p as f64) / (m_bp as f64));
@@ -889,7 +978,7 @@ impl TreeRigSpec {
                 let f_mid = (p as f64 + 0.5) / (m_bp as f64);
                 let head = attach + delta * f0;
                 let wood_centre = attach + delta * f_mid;
-                let r_joint = r_branch_at(f0).clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M);
+                let r_joint = r_branch_at(f0);
                 let parent_name =
                     if p == 0 { format!("stem-{par_stem}") } else { format!("branch-{b}-{}", p - 1) };
                 let name = format!("branch-{b}-{p}");
@@ -997,7 +1086,8 @@ impl TreeRigSpec {
                 let ell_f = (2.0 * (cf - tip).length()).clamp(MIN_SEGMENT_LENGTH_M, MAX_SEGMENT_LENGTH_M);
                 // Effective twig-and-branchlet scaffold radius keeping local cluster rocking well
                 // above the `0.05 .. 3 Hz` wind sway band (`k_f = E_fol * π r_f⁴ / (4 ℓ_f)`).
-                let r_fol_joint = 0.30_f64.clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M);
+                let r_fol_joint =
+                    DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M.clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M);
                 let a_f = 0.5 * w_f;
                 let c_r = self.foliage_radial_drop;
                 let c_z = self.foliage_vertical_grade;
@@ -1039,7 +1129,7 @@ impl TreeRigSpec {
             Some(wind) => Gait::Sway(Box::new(SwaySpec {
                 wind,
                 youngs_modulus: e_stem,
-                section_radius: self.stem_base_radius_m,
+                section_radius: r_stem_eff_base,
                 damping_ratio: zeta_stem,
                 drag_coefficient: self.drag_coefficient,
                 air_density: DEFAULT_AIR_DENSITY_KG_PER_M3,
@@ -1076,6 +1166,8 @@ impl TreeRigSpec {
             stem_youngs_modulus_pa: e_stem,
             stem_density_kg_m3: rho_stem,
             stem_damping_ratio: zeta_stem,
+            effective_stem_radii_m: [r_stem_eff_base, r_stem_eff_top],
+            effective_branch_radii_m: [r_branch_eff_base, r_branch_eff_tip],
             stem_cantilever_beam_f1_hz,
         })
     }
@@ -1282,7 +1374,7 @@ fn tapered_stem_beam_f1_hz(
             wind: SwayWindSpec { u_star: 0.0, ..SwayWindSpec::default() },
             youngs_modulus: e_stem,
             section_radius: r_stem_at(0.0).clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M),
-            damping_ratio: 0.05,
+            damping_ratio: DEFAULT_FALLBACK_SWAY_DAMPING_RATIO,
             drag_coefficient: 1.0,
             air_density: DEFAULT_AIR_DENSITY_KG_PER_M3,
             base_stiffness_factor: DEFAULT_BASE_STIFFNESS_FACTOR,
@@ -1307,15 +1399,16 @@ fn tapered_stem_beam_f1_hz(
 }
 
 /// Evaluates the component masses `(stem_kg, branch_kg, canopy_kg)` of the single-material thin
-/// library tree ([`cav_core::recipe::Structure::Tree`]) on a deterministic voxel lattice
-/// of spacing `pitch_m` (metres) when every occupied cell is filled with `material_label`
-/// (`sway.md` §9 control: trunk, branches and canopy clumps are one uniform material).
+/// library tree ([`Structure::Tree`]) on a deterministic voxel lattice of spacing `pitch_m`
+/// (metres) when every occupied cell is filled with `material_label` (`sway.md` §9 control:
+/// trunk, branches and canopy clumps are one uniform material).
 ///
-/// Uses the exact indicator rules and constants of `cav_core::recipe::Structure::Tree`
-/// (`+ − × ÷`, `floor` and [`hash3`] only; `0` platform transcendentals).
+/// Calls [`Structure::tree_part`] directly on every lattice point and verifies cell-for-cell
+/// equivalence with [`Structure::contains`] so the control can never drift from the library tree.
 ///
 /// # Errors
-/// Refuses if `pitch_m` is outside `0.02..=2.0 m` or `material_label` is unknown or weightless.
+/// Refuses if `pitch_m` is outside `0.02..=2.0 m`, if `material_label` is unknown or weightless,
+/// or if [`Structure::tree_part`] ever disagrees with [`Structure::contains`].
 pub fn single_material_library_tree_masses(
     pitch_m: f64,
     seed: u64,
@@ -1332,24 +1425,7 @@ pub fn single_material_library_tree_masses(
         return Err(format!("material `{material_label}` must have positive density"));
     }
 
-    const BRANCH_DIRECTIONS: [(f64, f64); 10] = [
-        (0.984_808, 0.173_648),
-        (0.694_658, 0.719_340),
-        (0.139_173, 0.990_268),
-        (-0.469_472, 0.882_948),
-        (-0.898_794, 0.438_371),
-        (-0.984_808, -0.173_648),
-        (-0.694_658, -0.719_340),
-        (-0.139_173, -0.990_268),
-        (0.469_472, -0.882_948),
-        (0.898_794, -0.438_371),
-    ];
-    const CLUMP: f64 = 0.6;
-    const CLUMP_RADIUS2: f64 = 0.3 * 0.3;
-    const CLUMP_PERCENT: u64 = 55;
-    const CLUMP_SALT: u64 = 0x7265_6573_6f6e_6163;
-
-    let [sx, sy, sz] = cav_core::recipe::Structure::Tree.size();
+    let [sx, sy, sz] = Structure::Tree.size();
     let nx = ((sx / pitch_m).floor() as usize).max(1);
     let ny = ((sy / pitch_m).floor() as usize).max(1);
     let nz = ((sz / pitch_m).floor() as usize).max(1);
@@ -1358,55 +1434,33 @@ pub fn single_material_library_tree_masses(
     let mut stem_cells = 0u64;
     let mut branch_cells = 0u64;
     let mut canopy_cells = 0u64;
+    let mut contains_cells = 0u64;
 
     for iz in 0..nz {
         let z = (iz as f64 + 0.5) * pitch_m;
         for iy in 0..ny {
             let y = (iy as f64 + 0.5) * pitch_m;
-            let dy = y - 5.0;
             for ix in 0..nx {
                 let x = (ix as f64 + 0.5) * pitch_m;
-                let dx = x - 5.0;
-                // 1. Trunk (`Structure::tree` priority 1).
-                if (0.0..=7.0).contains(&z) && dx * dx + dy * dy <= 0.16 {
-                    stem_cells += 1;
-                    continue;
+                let part = Structure::tree_part(x, y, z, seed);
+                if Structure::Tree.contains(x, y, z, seed) {
+                    contains_cells += 1;
                 }
-                // 2. Ten primary branch capsules (`Structure::tree` priority 2).
-                let mut in_branch = false;
-                if (5.9..=8.0).contains(&z) {
-                    for (cx, cy) in BRANCH_DIRECTIONS {
-                        let (ex, ey, ez) = (3.0 * cx, 3.0 * cy, 1.8);
-                        let (px, py, pz) = (dx, dy, z - 6.0);
-                        let along =
-                            ((px * ex + py * ey + pz * ez) / (ex * ex + ey * ey + ez * ez)).clamp(0.0, 1.0);
-                        let (qx, qy, qz) = (px - along * ex, py - along * ey, pz - along * ez);
-                        if qx * qx + qy * qy + qz * qz <= 0.01 {
-                            in_branch = true;
-                            break;
-                        }
-                    }
-                }
-                if in_branch {
-                    branch_cells += 1;
-                    continue;
-                }
-                // 3. Canopy clumps (`Structure::tree` priority 3).
-                if (6.6..=12.4).contains(&z) && (-3.5..=3.5).contains(&dx) && (-3.5..=3.5).contains(&dy) {
-                    let (ci, cj, ck) = ((x / CLUMP).floor(), (y / CLUMP).floor(), (z / CLUMP).floor());
-                    let (ccx, ccy, ccz) = ((ci + 0.5) * CLUMP, (cj + 0.5) * CLUMP, (ck + 0.5) * CLUMP);
-                    let (ex, ey, ez) = ((ccx - 5.0) / 3.2, (ccy - 5.0) / 3.2, (ccz - 9.5) / 2.6);
-                    if ex * ex + ey * ey + ez * ez <= 1.0
-                        && hash3(ci as i64, cj as i64, ck as i64, seed ^ CLUMP_SALT) % 100 < CLUMP_PERCENT
-                    {
-                        let (qx, qy, qz) = (x - ccx, y - ccy, z - ccz);
-                        if qx * qx + qy * qy + qz * qz <= CLUMP_RADIUS2 {
-                            canopy_cells += 1;
-                        }
-                    }
+                match part {
+                    Some(TreePart::Trunk) => stem_cells += 1,
+                    Some(TreePart::Branch) => branch_cells += 1,
+                    Some(TreePart::Canopy) => canopy_cells += 1,
+                    None => {}
                 }
             }
         }
+    }
+
+    if stem_cells + branch_cells + canopy_cells != contains_cells {
+        return Err(format!(
+            "Structure::tree_part cell sum ({}) disagreed with Structure::Tree::contains ({contains_cells})",
+            stem_cells + branch_cells + canopy_cells
+        ));
     }
 
     Ok((

@@ -663,4 +663,102 @@ mod tests {
         assert!(worst <= 1e-11, "{worst:e}");
         assert!(control >= 1e-4, "{control:e}");
     }
+
+    #[test]
+    fn residual_bound_along_holds_near_and_far_and_near_omission_control_fails() {
+        // I2(a): `GradedCube::residual_bound_along` and `whole_residual_bound_along` against a
+        // dense independent `4³` sub-box × `7³` Gauss–Legendre quadrature (`21 952` nodes, exact to
+        // degree 13 on `s/4` sub-boxes; independent of the kernel's `4³`/`5³` rules) on a curved
+        // quadratic leaf `ρ(x) = 2000 + 180 x − 90 y + 240 z + 3500 z²`. Checks both regimes:
+        // - near (`nearer < RESIDUAL_WITHIN * reach`), including face, edge and multi-slab crossings;
+        // - far (`nearer ≥ RESIDUAL_WITHIN * reach`), where orders ≥ 4 are bounded by `moments_bound_along`.
+        // Asserts `bound ≥ err > 0` and `bound ≤ 1000 × err` on every segment, `INFINITY` inside the
+        // cube, and that a control dropping the near-regime term fails (`broken < err`).
+        use crate::density::{DensityField, box_moments, residual_mass};
+        use crate::voxel::Aabb;
+
+        let (s, rho0) = (0.4, 2000.0);
+        let h = 0.5 * s;
+        let reach = h * 3.0_f64.sqrt();
+        let field = DensityField::Polynomial(vec![
+            ([1, 0, 0], 180.0),
+            ([0, 1, 0], -90.0),
+            ([0, 0, 1], 240.0),
+            ([0, 0, 2], 3500.0),
+        ]);
+        let half = Vec3::new(h, h, h);
+        let block = Aabb::new(-half, half);
+        let (m, _) = box_moments(rho0, &field, &block).unwrap();
+        let res_m = residual_mass(&field, &block, None);
+        let leaf = GradedCube::of(&m, Vec3::ZERO, s, true, res_m);
+        assert!(leaf.residual_mass > 0.0 && leaf.residual_mass <= res_m);
+
+        // Dense independent `4³ × 7³` quadrature of `ρ(x)` along `(d, dir, gap)`.
+        let gl7 = crate::forward::gauss_legendre(7);
+        let dense_exact = |d: Vec3, dir: Vec3, gap: f64| -> f64 {
+            let bot = d + dir * gap;
+            let sub = 4usize;
+            let ds = s / (sub as f64);
+            let jac = 0.125 * ds * ds * ds;
+            let mut sum = 0.0;
+            for ix in 0..sub {
+                let cx = -h + (ix as f64 + 0.5) * ds;
+                for iy in 0..sub {
+                    let cy = -h + (iy as f64 + 0.5) * ds;
+                    for iz in 0..sub {
+                        let cz = -h + (iz as f64 + 0.5) * ds;
+                        for &(gx, wx) in &gl7 {
+                            let x = cx + 0.5 * ds * gx;
+                            for &(gy, wy) in &gl7 {
+                                let y = cy + 0.5 * ds * gy;
+                                for &(gz, wz) in &gl7 {
+                                    let z = cz + 0.5 * ds * gz;
+                                    let rho = rho0 + 180.0 * x - 90.0 * y + 240.0 * z + 3500.0 * z * z;
+                                    let dm = rho * (jac * wx * wy * wz);
+                                    let p = Vec3::new(x, y, z);
+                                    let (du, dl) = (d - p, bot - p);
+                                    let (a, b) = (du.length(), dl.length());
+                                    sum += -dm * gap * dir.dot(du + dl) / (a * b * (a + b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sum
+        };
+
+        let cases = [
+            ("near_face", Vec3::new(0.04, -0.03, 0.30), Vec3::new(0.48, -0.64, 0.60), 0.18, true),
+            ("near_slab_cross", Vec3::new(-0.21, 0.02, 0.29), Vec3::new(0.80, 0.0, 0.60), 0.54, true),
+            ("near_edge", Vec3::new(0.23, 0.03, 0.25), Vec3::new(0.36, -0.48, 0.80), 0.18, true),
+            ("far_2.2x", Vec3::new(0.08, -0.06, 2.2 * reach), Vec3::new(0.48, -0.64, 0.60), 0.30, false),
+            ("far_3.5x", Vec3::new(0.10, 0.08, 3.5 * reach), Vec3::new(-0.36, 0.48, 0.80), 0.40, false),
+        ];
+
+        for (label, d, dir, gap, expect_near) in cases {
+            let bot = d + dir * gap;
+            let nearer = d.length().min(bot.length());
+            assert_eq!(nearer < RESIDUAL_WITHIN * reach, expect_near, "{label}");
+            let got = leaf.difference_along(d, dir, gap);
+            let want = dense_exact(d, dir, gap);
+            let err = (got - want).abs();
+            let bnd = leaf.residual_bound_along(d, dir, gap);
+            assert!(err > 0.0, "{label}: expected non-zero curvature error");
+            assert!(bnd >= err, "{label}: bound {bnd:e} < error {err:e}");
+            assert!(bnd <= 1_000.0 * err, "{label}: bound/err = {:.1} > 1000", bnd / err);
+
+            // Control: dropping the near-regime `whole_residual_bound_along` term fails on every near case.
+            let broken_no_near = if nearer < RESIDUAL_WITHIN * reach { 0.0 } else { bnd };
+            if expect_near {
+                assert!(broken_no_near < err, "{label}: near-omission control must fail");
+            }
+        }
+
+        // An arm endpoint inside the cube must return `INFINITY`.
+        assert!(
+            whole_residual_bound_along(leaf.residual_mass, s, Vec3::new(0.05, -0.02, 0.01), Vec3::Z, 0.30)
+                .is_infinite()
+        );
+    }
 }

@@ -274,8 +274,12 @@ starter in `scenes/starters.ron`.
    `SwayWindSpec`, `SwayJointSpec`, `chain_modes()`, `chain_modes_with()`; held by
    `crates/cav-sim/tests/sway.rs`) is closed-form modal beam sway driven by `AnalyticWind`: it solves
    the lumped-joint beam eigenproblem (`DEFAULT_BASE_STIFFNESS_FACTOR` = 2 at the root joint, capped by
-   `MAX_SWAY_MODES`) with `+ − × ÷ √` only and evaluates each joint's steady-state harmonic response
-   through `sin_cos_turns()`. The cycle is `turns(f, t)` and the portable trig, as every periodic
+   `MAX_SWAY_MODES`; per-bone `SwayJointSpec::drag_centre` separates aerodynamic centre of pressure from
+   mass centroid on crown-loaded branch tips, and heterogeneous per-bone `SwayJointSpec::damping_ratio`
+   uses the diagonal stiffness-energy modal projection `ζ_r = (Σ ζ_j k_j φ_{r,j}²) / (ω_1 ω_r)`,
+   neglecting off-diagonal non-classical modal coupling) with `+ − × ÷ √` only and evaluates each
+   joint's steady-state harmonic response through `sin_cos_turns()`. The cycle is `turns(f, t)` and the
+   portable trig, as every periodic
    law is. A bone with no swing (or `Gait::Sway` at `scale = 0` or in calm wind) is exactly
    `Quat::IDENTITY`, so a figure at rest does no arithmetic: a `Still` or zero-amplitude `Sway` rig is
    its parts as separate bodies, bit for bit (`swy3_zero_amplitude_and_calm_wind_read_bit_identically_to_rest_tree`).

@@ -124,11 +124,14 @@ pub struct MaterialSpec {
         title = "Max transmission loss"
     )]
     pub max_tl: Option<f64>,
-    /// First-mode structural sway or rod critical-damping ratio `ζ` (`c_i = 2 ζ k_i / ω_1`),
+    /// Whole-structure first-mode sway or rod critical-damping ratio `ζ` (`c_i = 2 ζ k_i / ω_1`),
     /// dimensionless, from [`crate::rig::sway::MIN_DAMPING_RATIO`] (`1e-6`) to
     /// [`crate::rig::sway::MAX_DAMPING_RATIO`] (`1.0`, `TASK-S6-31`; `docs/research/sway.md` §2.1).
-    /// Absent for matter that states no sway damping ratio (falls back to `0.5 * loss_factor`
-    /// where `loss_factor` is present: [`Self::sway_damping_ratio`]).
+    /// Distinct from [`Self::loss_factor`] (`η`, intrinsic internal material bending loss for S31
+    /// acoustics): on living trees `damping` includes aerodynamic leaf/crown drag and root-plate or
+    /// bark friction, so it is typically several times `η / 2`. Absent for matter that states no
+    /// whole-structure sway ratio (falls back to `0.5 * loss_factor` where `loss_factor` is
+    /// present: [`Self::sway_damping_ratio`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1.0e-6, max = 1.0), extend("x-unit" = "1"), title = "Damping ratio ζ")]
     pub damping: Option<f64>,

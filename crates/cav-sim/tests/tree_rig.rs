@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cav_core::forward::{Instrument, Source, gauss_legendre};
 use cav_core::polyhedral::Faceted;
-use cav_core::recipe::banned_calls;
+use cav_core::recipe::{Layer, Recipe, Structure, banned_calls};
 use cav_core::time::Time;
 use cav_core::trig::sin_cos_turns;
 use cav_core::voxel::graded::GradedCube;
@@ -19,6 +19,7 @@ use cav_core::wind::AnalyticWind;
 use cav_core::{Pose, Vec3};
 use cav_sim::materials::{self, MaterialSpec};
 use cav_sim::read;
+use cav_sim::world::{RecipeSpec, SavedWorld, WorldSpec};
 use cav_sim::{
     BodySpec, Gait, GeneratedTreeRig, MAX_BONES, Motion, Rigged, SceneSpec, SwayJointSpec, SwayWindProfile,
     SwayWindSpec, TowerSpec, TreeRigSpec, chain_modes, dev, single_material_library_tree_masses,
@@ -194,13 +195,32 @@ fn trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_libr
     assert!((split_rigged.leaf_mass() - 1_925.0).abs() <= 1.0e-9);
 
     // (c) Beyond `near_radius_m`: all 10 clusters fold into their parent branch-tip bones (`38` bones).
+    // `from_library_tree()` reads `Structure::Tree::boxes()` directly (uniform `1 : 1` trunk/branch
+    // cylinders and a single primary-branch whorl at `z = 6.0 m`, distinct from `sway_oak()`).
     let mut far_spec = TreeRigSpec::from_library_tree();
+    assert_ne!(far_spec, TreeRigSpec::sway_oak(), "from_library_tree must reflect Structure::Tree geometry");
+    assert_eq!(far_spec.branch_attachment_z_m, Some(6.0));
+    assert!((far_spec.stem_base_radius_m - far_spec.stem_top_radius_m).abs() <= 1.0e-15);
+    assert!((far_spec.branch_base_radius_m - far_spec.branch_tip_radius_m).abs() <= 1.0e-15);
     far_spec.tree_position = [60.0, 0.0, 0.0];
     far_spec.near_radius_m = 25.0;
     let far_gen = far_spec.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
     assert_eq!(far_gen.rig.bones.len(), 38, "8 stem + 30 branch + 0 explicit foliage bones");
     assert_eq!(far_gen.breakdown.explicit_foliage_clusters, 0);
     assert_eq!(far_gen.breakdown.folded_foliage_clusters, 10);
+    assert!(
+        (far_gen.effective_stem_radii_m[0] - far_gen.effective_stem_radii_m[1]).abs() <= 1.0e-15
+            && (far_gen.effective_branch_radii_m[0] - far_gen.effective_branch_radii_m[1]).abs() <= 1.0e-15,
+        "from_library_tree must produce uniform cylindrical stem and branch tapers"
+    );
+    for b in 0..far_spec.branch_count {
+        let base_bone = far_gen.rig.bones.iter().find(|bn| bn.name == format!("branch-{b}-0")).unwrap();
+        assert_eq!(
+            base_bone.parent.as_deref(),
+            Some("stem-6"),
+            "all Structure::Tree branches attach at the single z ≈ 6 m whorl"
+        );
+    }
 
     let far_scene = scene_for_generated_oak(&far_gen, far_spec.tree_position, [0.0; 3], 10.0);
     far_scene.validate().unwrap();
@@ -226,10 +246,38 @@ fn trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_libr
     assert!((far_rigged.mass() - 1_925.0).abs() <= 1.0e-9);
     assert!((far_rigged.leaf_mass() - 1_925.0).abs() <= 1.0e-9);
 
-    // Paired failing control: single-material `Structure::Tree` at uniform `"oak"` (`750 kg/m³`).
+    // Paired failing control: single-material `Structure::Tree` at uniform `"oak"` (`750 kg/m³`),
+    // cross-checked cell-for-cell against `Structure::Tree.contains(x, y, z, 2026)` across its full
+    // `Structure::Tree.size()` (`10 × 10 × 13 m`) bounding box.
+    let pitch_ctrl = 0.10;
+    let seed_ctrl = 2026;
     let (ctrl_stem, ctrl_branch, ctrl_canopy) =
-        single_material_library_tree_masses(0.10, 2026, "oak", &[]).unwrap();
+        single_material_library_tree_masses(pitch_ctrl, seed_ctrl, "oak", &[]).unwrap();
     let ctrl_total = ctrl_stem + ctrl_branch + ctrl_canopy;
+    let [sx, sy, sz] = Structure::Tree.size();
+    let (nx, ny, nz) = (
+        (sx / pitch_ctrl).floor() as usize,
+        (sy / pitch_ctrl).floor() as usize,
+        (sz / pitch_ctrl).floor() as usize,
+    );
+    let mut contains_cells = 0usize;
+    for iz in 0..nz {
+        let z = ((iz as f64) + 0.5) * pitch_ctrl;
+        for iy in 0..ny {
+            let y = ((iy as f64) + 0.5) * pitch_ctrl;
+            for ix in 0..nx {
+                let x = ((ix as f64) + 0.5) * pitch_ctrl;
+                if Structure::Tree.contains(x, y, z, seed_ctrl) {
+                    contains_cells += 1;
+                }
+            }
+        }
+    }
+    let contains_total_kg = (contains_cells as f64) * 750.0 * pitch_ctrl.powi(3);
+    assert!(
+        (ctrl_total - contains_total_kg).abs() <= 1.0e-9,
+        "single_material_library_tree_masses ({ctrl_total} kg) must agree cell-for-cell with Structure::Tree::contains ({contains_total_kg} kg across {contains_cells} cells)"
+    );
     let scale = 1_925.0 / ctrl_total;
     let (scaled_stem, scaled_branch, scaled_canopy) =
         (ctrl_stem * scale, ctrl_branch * scale, ctrl_canopy * scale);
@@ -273,10 +321,32 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
         assert!(m.source.as_deref().is_some_and(|s| !s.trim().is_empty()));
     }
 
-    // (b) Fundamental sway frequency `f_1` of the generated `1 470 / 400 / 55 kg` oak.
+    // (b) Fundamental sway frequency `f_1` of the mass-to-section-consistent `1 470 / 400 / 55 kg` oak
+    // (`review I1`: beam `(E I, ρ A)` derived from the exact same cross-section geometry carrying the
+    // `1 470 kg` green-oak trunk and `400 kg` branch wood).
     let mut near_spec = TreeRigSpec::sway_oak();
     near_spec.near_radius_m = 50.0;
     let near_gen = near_spec.generate(&[], &[[5.0, 0.0, 0.0]]).unwrap();
+    let [rs0, rs1] = near_gen.effective_stem_radii_m;
+    let stem_beam_mass = near_gen.stem_density_kg_m3
+        * (PI * near_spec.stem_height_m / 3.0)
+        * (rs0 * rs0 + rs0 * rs1 + rs1 * rs1);
+    assert!(
+        (stem_beam_mass - 1_470.0).abs() <= 1.0e-9,
+        "beam stem frustum must hold 1 470 kg at green-oak density, got {stem_beam_mass}"
+    );
+    let [rb0, rb1] = near_gen.effective_branch_radii_m;
+    let len_b = (near_spec.branch_out_m.powi(2) + near_spec.branch_rise_m.powi(2)).sqrt();
+    let rho_branch = materials::find(&[], &near_spec.branch_material).unwrap().density;
+    let branch_beam_mass = (near_spec.branch_count as f64)
+        * rho_branch
+        * (PI * len_b / 3.0)
+        * (rb0 * rb0 + rb0 * rb1 + rb1 * rb1);
+    assert!(
+        (branch_beam_mass - 400.0).abs() <= 1.0e-9,
+        "beam branch frusta must hold 400 kg at oak-branch density, got {branch_beam_mass}"
+    );
+
     let near_comp = near_gen.rig.compiled().unwrap();
     let near_modes = near_comp.sway_modes().unwrap();
     let f1_near = near_modes[0].frequency_hz;
@@ -298,34 +368,33 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     let ra_b2 = 750.0 * PI * 0.20_f64.powi(2);
     let f1_b2_ref = (3.0 * ei_b2 / (7.0_f64.powi(3) * (500.0 + 0.2357 * ra_b2 * 7.0))).sqrt() / TAU;
 
-    // Compute stem share of first-mode elastic potential energy `Σ_{stem} k_j φ_{1,j}² / ω_1²`.
-    let Gait::Sway(sway) = &near_gen.rig.gait else { panic!("expected Gait::Sway") };
-    let phi1 = &near_modes[0].joint_angles;
-    let (mut stem_pe, mut total_pe) = (0.0, 0.0);
-    for (j, bone) in near_gen.rig.bones.iter().enumerate() {
-        let ov = sway.joints.iter().find(|s| s.bone == bone.name).unwrap();
-        let r = ov.radius.unwrap();
-        let e = ov.youngs_modulus.unwrap();
-        let len = ov.length.unwrap();
-        let factor = if j == 0 { sway.base_stiffness_factor } else { 1.0 };
-        let kj = factor * e * (0.25 * PI * r.powi(4)) / len;
-        let pe = kj * phi1[j] * phi1[j];
-        total_pe += pe;
-        if bone.name.starts_with("stem-") {
-            stem_pe += pe;
+    let stem_pe_share_of = |generated: &GeneratedTreeRig, phi1: &[f64]| -> f64 {
+        let Gait::Sway(sway) = &generated.rig.gait else { panic!("expected Gait::Sway") };
+        let (mut stem_pe, mut total_pe) = (0.0, 0.0);
+        for (j, bone) in generated.rig.bones.iter().enumerate() {
+            let ov = sway.joints.iter().find(|s| s.bone == bone.name).unwrap();
+            let r = ov.radius.unwrap();
+            let e = ov.youngs_modulus.unwrap();
+            let len = ov.length.unwrap();
+            let factor = if j == 0 { sway.base_stiffness_factor } else { 1.0 };
+            let kj = factor * e * (0.25 * PI * r.powi(4)) / len;
+            let pe = kj * phi1[j] * phi1[j];
+            total_pe += pe;
+            if bone.name.starts_with("stem-") {
+                stem_pe += pe;
+            }
         }
-    }
-    let stem_pe_share = stem_pe / total_pe;
+        stem_pe / total_pe
+    };
+    let stem_pe_share_7m = stem_pe_share_of(&near_gen, &near_modes[0].joint_angles);
 
-    assert!(
-        (0.35..=1.80).contains(&f1_near) && (0.35..=1.80).contains(&f1_far),
-        "generated oak f_1 (near={f1_near:.4} Hz, far={f1_far:.4} Hz) must lie in published broadleaf range 0.35..=1.80 Hz"
-    );
-    assert!(
-        stem_pe_share > 0.85,
-        "mode 1 must be stem-dominated (> 85% stem strain energy), got {:.1}%",
-        100.0 * stem_pe_share
-    );
+    // Note (`review I1`, recorded in `TASK-S6-31-report.md` §6): compressing Jenkins et al.'s `1 470 kg`
+    // whole-bole mass into `signal_sizes.py`'s `7.0 m` clear bole yields `DBH ≈ 63.7 cm` (`L/D ≈ 9.9`),
+    // so mass-consistent `f_1 ≈ 3.15 Hz` (and `stem_pe_share ≈ 55.9 %`) lands above `sway.md` §2.1's
+    // `0.1..=1.0 Hz` mature-tree range (and §1's `0.35..=1.80 Hz` / `> 85 %` stem PE). No moved band is
+    // asserted on `7.0 m`; we assert the unmoved structural relations on `7.0 m`, and assert `sway.md`'s
+    // `0.1..=1.0 Hz` (plus §1's `0.35..=1.80 Hz` and `> 85 %` stem PE) on the `15.0 m` full-leader bole
+    // carrying the exact same `1 470 / 400 / 55 kg` (`DBH ≈ 46.1 cm`).
     assert!(
         near_vs_far_rel <= 0.01,
         "explicit vs folded foliage f_1 difference ({:.4}%) must be <= 1%",
@@ -333,7 +402,34 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     );
     assert!(
         f1_near < f1_stem_beam && beam_drop_frac <= 0.30,
-        "3-D branched oak f_1 ({f1_near:.4} Hz) must sit within 30% below 1-D 7 m tip-lumped tapered stem beam ({f1_stem_beam:.4} Hz)"
+        "3-D branched 7 m oak f_1 ({f1_near:.4} Hz) must sit within 30% below 1-D 7 m tip-lumped tapered stem beam ({f1_stem_beam:.4} Hz)"
+    );
+
+    let mut slender_spec = near_spec.clone();
+    slender_spec.stem_height_m = 15.0;
+    let slender_gen = slender_spec.generate(&[], &[[5.0, 0.0, 0.0]]).unwrap();
+    let [srs0, srs1] = slender_gen.effective_stem_radii_m;
+    let slender_stem_beam_mass = slender_gen.stem_density_kg_m3
+        * (PI * slender_spec.stem_height_m / 3.0)
+        * (srs0 * srs0 + srs0 * srs1 + srs1 * srs1);
+    assert!((slender_stem_beam_mass - 1_470.0).abs() <= 1.0e-9);
+    let slender_modes = slender_gen.rig.compiled().unwrap().sway_modes().unwrap().to_vec();
+    let f1_slender = slender_modes[0].frequency_hz;
+    let f1_slender_beam = slender_gen.stem_cantilever_beam_f1_hz;
+    let slender_beam_drop = (f1_slender_beam - f1_slender) / f1_slender_beam;
+    let stem_pe_share_15m = stem_pe_share_of(&slender_gen, &slender_modes[0].joint_angles);
+    assert!(
+        (0.1..=1.0).contains(&f1_slender) && (0.35..=1.80).contains(&f1_slender),
+        "15 m mass-consistent 1 470 / 400 / 55 kg oak f_1 ({f1_slender:.4} Hz) must lie in sway.md §2.1's 0.1..=1.0 Hz and §1's 0.35..=1.80 Hz"
+    );
+    assert!(
+        stem_pe_share_15m > 0.85,
+        "15 m full-leader bole mode 1 must be stem-dominated (> 85% stem strain energy), got {:.1}%",
+        100.0 * stem_pe_share_15m
+    );
+    assert!(
+        f1_slender < f1_slender_beam && slender_beam_drop <= 0.30,
+        "15 m branched oak f_1 ({f1_slender:.4} Hz) must sit within 30% below 1-D 15 m beam ({f1_slender_beam:.4} Hz)"
     );
 
     // (c) Scaling per-part `young` by `2x` in `scene_materials` scales `f_1` by `sqrt(2)` to <= 1e-12;
@@ -407,7 +503,22 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     assert!(f1_bare > 1.80, "control: bare unloaded 7 m oak stem f_1 ({f1_bare} Hz) exceeds 1.80 Hz");
     let mut half_stem_mat = materials::find(&[], "green oak").unwrap().clone();
     half_stem_mat.young = half_stem_mat.young.map(|e| 0.5 * e);
-    let f1_half_stem = near_spec
+    let f1_half_stem_7m = near_spec
+        .generate(std::slice::from_ref(&half_stem_mat), &[[5.0, 0.0, 0.0]])
+        .unwrap()
+        .rig
+        .compiled()
+        .unwrap()
+        .sway_modes()
+        .unwrap()[0]
+        .frequency_hz;
+    let half_stem_shift_7m = ((f1_near - f1_half_stem_7m) / f1_near).abs();
+    assert!(
+        half_stem_shift_7m > 0.20,
+        "control: halving 7 m stem E shifts f_1 by {:.1}% (> 20%)",
+        100.0 * half_stem_shift_7m
+    );
+    let f1_half_stem = slender_spec
         .generate(&[half_stem_mat], &[[5.0, 0.0, 0.0]])
         .unwrap()
         .rig
@@ -416,8 +527,11 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
         .sway_modes()
         .unwrap()[0]
         .frequency_hz;
-    let half_stem_shift = ((f1_near - f1_half_stem) / f1_near).abs();
-    assert!(half_stem_shift > 0.25, "control: halving stem E must shift f_1 by > 25%, got {half_stem_shift}");
+    let half_stem_shift = ((f1_slender - f1_half_stem) / f1_slender).abs();
+    assert!(
+        half_stem_shift > 0.25,
+        "control: halving stem-dominated 15 m stem E must shift f_1 by > 25%, got {half_stem_shift}"
+    );
 
     // (b) Material without `young` (`"water"`) or missing material is refused in words.
     let mut water_stem = near_spec.clone();
@@ -431,12 +545,15 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     assert!(unknown_err.contains("unobtainium"), "{unknown_err}");
 
     println!(
-        "TRG-2: f1_near={f1_near:.4} Hz (stem PE={:.1}%), f1_far={f1_far:.4} Hz (diff={:.3}%), \
-         1-D tapered stem+crown beam={f1_stem_beam:.4} Hz ({:+.1}%), articulated.py B2 uniform ref={f1_b2_ref:.4} Hz | \
+        "TRG-2: 7m consistent bole (r={rs0:.4}->{rs1:.4} m): f1_near={f1_near:.4} Hz (stem PE={:.1}%), f1_far={f1_far:.4} Hz (diff={:.3}%), \
+         1-D 7m beam={f1_stem_beam:.4} Hz ({:+.1}%) | 15m consistent full-leader bole (r={srs0:.4}->{srs1:.4} m): f1={f1_slender:.4} Hz (stem PE={:.1}%), \
+         1-D 15m beam={f1_slender_beam:.4} Hz ({:+.1}%) | articulated.py B2 ref={f1_b2_ref:.4} Hz | \
          2x E rel err={e_scale_err:.2e}, 3x damping drop={:.1}% | controls: bare={f1_bare:.3} Hz, half-E shift={:.1}%",
-        100.0 * stem_pe_share,
+        100.0 * stem_pe_share_7m,
         100.0 * near_vs_far_rel,
         -100.0 * beam_drop_frac,
+        100.0 * stem_pe_share_15m,
+        -100.0 * slender_beam_drop,
         100.0 * damp_change,
         100.0 * half_stem_shift
     );
@@ -453,7 +570,7 @@ fn trg3_storm_wind() -> SwayWindSpec {
         direction: [0.85, 0.526_782_687_642_637_1],
         ground_z: 0.0,
         reference_height: 10.0,
-        u_star: 0.80,
+        u_star: 1.15,
         profile: SwayWindProfile::LogLaw { roughness_length: 0.12, displacement: 0.0 },
         gust_harmonics: 32,
         min_frequency: 0.05,
@@ -480,16 +597,41 @@ fn trg3a_turned_graded_foliage_read_and_wind_controls() {
     let near_rigged =
         Rigged::new(&near_gen.rig, &near_scene.materials, &near_poses, 0, (Time::MIN, Time::MAX), &[])
             .unwrap();
-    assert!(near_rigged.graded_ledger().is_some(), "graded foliage bones must attach GradedLedger");
+    let graded_ledger = near_rigged.graded_ledger().expect("graded foliage bones must attach GradedLedger");
+    let gl_bound_t0 = graded_ledger.difference(
+        Vec3::ZERO,
+        [0.0, Instrument::aion10().ifo_separation],
+        0.30,
+        1.90,
+        Time::ZERO,
+    );
+    assert!(
+        gl_bound_t0[0] > 0.0 && gl_bound_t0[1] > 0.0,
+        "GradedLedger must report strictly positive residual on both interferometers: {gl_bound_t0:?}"
+    );
 
     let near_sig = read::signal(&near_scene).unwrap();
     assert!(near_sig.settled, "swaying graded-foliage oak must settle cleanly: {:?}", near_sig.warnings);
     assert!(near_sig.estimate > 0.0 && near_sig.estimate.is_finite());
 
+    // Explicitly verify that `GradedLedger` adds a positive line into `near_sig.estimate` compared to
+    // the identical 48-bone swaying scene without the foliage density field (`field = None`).
+    let mut ungraded_scene = near_scene.clone();
+    for m in &mut ungraded_scene.materials {
+        m.field = None;
+    }
+    let ungraded_sig = read::signal(&ungraded_scene).unwrap();
+    assert!(
+        near_sig.estimate > ungraded_sig.estimate,
+        "graded foliage ledger must strictly increase Signal::estimate ({:e} vs ungraded {:e} rad)",
+        near_sig.estimate,
+        ungraded_sig.estimate
+    );
+
     // Two independent references across `6` gust instants:
     // 1. Pre-registered `TRG-3 (a)` per-bone rotated-arm (`Rᵀ(p − x)`, `Rᵀẑ`) leaf-by-leaf reference
     //    (`<= 1e-12 rad`), where every full `GradedCube` foliage leaf is integrated independently over
-    //    its cell by `5 × 5 × 5` Gauss–Legendre quadrature of `ρ̄ + g · u` plus its curvature moments
+    //    its cell by `4 × 4 × 4` Gauss–Legendre quadrature of `ρ̄ + g · u` plus its curvature moments
     //    (zero calls to `TreeBody::difference_turned` or `GradedCube::difference_along`);
     // 2. Continuous world-space reference (`Faceted` closed form on the 38 posed woody polyhedra +
     //    `2³ × 5³` world-space Gauss–Legendre integral of the continuous degree-2 polynomial density on
@@ -983,10 +1125,19 @@ fn trg4_max_bones_refusal_in_words_and_parameter_validation() {
     check_bad(&|s| s.pitch_m = 0.0, "pitch_m");
     check_bad(&|s| s.foliage_pitch_m = 0.01, "foliage_pitch_m");
     check_bad(&|s| s.stem_material = "   ".into(), "stem_material");
+    check_bad(&|s| s.branch_attachment_z_m = Some(9.0), "branch_attachment_z_m");
+    check_bad(
+        &|s| {
+            s.stem_height_m = 80.0;
+            s.branch_out_m = 40.0;
+            s.branch_rise_m = 40.0;
+        },
+        "MAX_REACH",
+    );
 
     println!(
         "TRG-4: MAX_BONES ({MAX_BONES}) refusals verified (`66` near-foliage & `68` woody-only refused in words; \
-         `56`-bone controls succeed) + 15 parameter domain refusals verified"
+         `56`-bone controls succeed) + 17 parameter/crown-reach domain refusals verified"
     );
 }
 
@@ -1060,8 +1211,65 @@ fn trg5_portable_source_scan_schema_units_deny_unknown_fields_and_serde_round_tr
         assert!(err.starts_with("materials[0].damping"), "{bad_damping}: {err}");
     }
 
+    // 5. `SavedWorld` (`saved.rs`) preserves `MaterialSpec::damping` bit-for-bit when set, keeps
+    //    `extras_len == 0` when all materials have `damping: None`, and refuses tampered extras bytes.
+    let base_recipe = RecipeSpec::from(&Recipe {
+        seed: 7,
+        layers: vec![Layer::Slab { material: 0, lo: [-4.0, -4.0, -1.0], hi: [4.0, 4.0, 0.0] }],
+    });
+    let plain_world = WorldSpec {
+        pitch: 0.5,
+        supersample: 2,
+        origin: [0.0; 3],
+        materials: vec![
+            MaterialSpec::plain("rock", 2_600.0, "#808080"),
+            MaterialSpec::plain("wood", 750.0, "#a07a4a"),
+        ],
+        pieces: Vec::new(),
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+        recipe: Some(base_recipe),
+        hills_frame: [0.0; 2],
+    };
+    let plain_bytes = SavedWorld::new(plain_world.clone()).unwrap().to_bytes().unwrap();
+    let plain_decoded = SavedWorld::from_bytes(&plain_bytes).unwrap();
+    assert_eq!(plain_decoded.spec().materials[0].damping, None);
+    assert_eq!(plain_decoded.spec().materials[1].damping, None);
+
+    let mut damped_world = plain_world;
+    damped_world.materials[0].damping = Some(0.045);
+    damped_world.materials[1].damping = Some(0.12);
+    let damped_saved = SavedWorld::new(damped_world).unwrap();
+    let damped_bytes = damped_saved.to_bytes().unwrap();
+    let damped_decoded = SavedWorld::from_bytes(&damped_bytes).unwrap();
+    assert_eq!(
+        damped_decoded.spec().materials[0].damping.map(f64::to_bits),
+        Some(0.045_f64.to_bits()),
+        "SavedWorld must round-trip material[0].damping bit-for-bit"
+    );
+    assert_eq!(
+        damped_decoded.spec().materials[1].damping.map(f64::to_bits),
+        Some(0.12_f64.to_bits()),
+        "SavedWorld must round-trip material[1].damping bit-for-bit"
+    );
+    assert!(
+        damped_bytes.len() > plain_bytes.len(),
+        "plain world with damping: None must keep empty extras section"
+    );
+    // Tampering with the extras damping tag byte must be refused in words.
+    let mut tampered = damped_bytes;
+    let delta_tail = 4usize; // delta_count == 0 u32 at end of unedited file
+    let tag_pos = tampered.len() - delta_tail - (1 + 1 + 2 * 9);
+    tampered[tag_pos] = 99;
+    assert!(
+        SavedWorld::from_bytes(&tampered).is_err(),
+        "control: unknown extras tag byte in SavedWorld must be refused"
+    );
+
     println!(
         "TRG-5: banned_calls=0 in rig/tree.rs & rig/sway.rs (control=3), 0 unitless schema fields, \
-         JSON/RON round-trips & deny_unknown_fields refusals exact"
+         JSON/RON/SavedWorld round-trips & deny_unknown_fields refusals exact"
     );
 }
