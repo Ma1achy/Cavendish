@@ -100,8 +100,9 @@ pub struct BoneSpec {
     /// The solid it carries, voxelised once into a tree in the bone's own frame (the shape centred
     /// on `centre` at rest). Read `Exact` is not supported for a bone.
     pub part: ShapeSpec,
-    /// What the part weighs, kilograms, when it has no material (a part with a material weighs its
-    /// density times its volume as voxelised, and this is not used).
+    /// What the part weighs, kilograms, when it has no material (for gravity, a part with a
+    /// material weighs its density times its volume as voxelised; [`Gait::Sway`] always uses this
+    /// field as the piece's dynamic mass in the modal inertia matrix `M_rel`).
     #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0))]
     #[schemars(extend("x-unit" = "kg"))]
     pub mass: f64,
@@ -534,7 +535,10 @@ impl RigSpec {
                 }
             }
             Gait::Sway(sway) => {
-                sway.validate(&format!("{at}.gait.Sway"), &self.bones)?;
+                let sway_at = format!("{at}.gait.Sway");
+                sway.validate(&sway_at, &self.bones)?;
+                let parents = self.parents();
+                sway::CompiledSway::build_validated(&self.bones, &parents, sway, &sway_at)?;
             }
         }
         Ok(())

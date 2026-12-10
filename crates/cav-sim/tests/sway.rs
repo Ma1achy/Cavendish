@@ -389,6 +389,50 @@ fn swy1_cantilever_chain_modes_and_rig_modal_compilation() {
         }
     }
 
+    // Extreme-scale Frobenius-scaled Jacobi diagonalisation check (`F ~ 1e+160` where unscaled
+    // `frob2` overflows to `+∞` and `F ~ 1e-160` where unscaled `frob2` underflows to `0`).
+    let check_extreme_scale = |ei_ext: f64, rho_ext: f64, scale_sqrt: f64| {
+        let len_ext = 8.0;
+        let modes_ext = chain_modes(8, len_ext, ei_ext, rho_ext).unwrap();
+        let beta1 = 1.875_104_068_711_961_f64;
+        let f1_eb_ext = (beta1 * beta1 / (TAU * len_ext * len_ext)) * scale_sqrt;
+        let err_ext = (modes_ext[0].frequency_hz / f1_eb_ext - 1.0) * 100.0;
+        assert!(err_ext.abs() <= 1.0, "extreme-scale f1 error {err_ext:.4}% exceeds 1.0%");
+        let ell_ext = 1.0_f64;
+        let m_seg_ext = rho_ext * ell_ext;
+        let i_seg_ext = m_seg_ext / 12.0;
+        let mut m_ext = [[0.0_f64; 8]; 8];
+        for i in 0..8 {
+            for (j, row) in m_ext.iter_mut().enumerate().take(i + 1) {
+                let aj = (i - j) as f64 + 0.5;
+                for (l, cell) in row.iter_mut().enumerate().take(i + 1) {
+                    let al = (i - l) as f64 + 0.5;
+                    *cell += m_seg_ext * aj * al + i_seg_ext;
+                }
+            }
+        }
+        let mut worst_ext_ortho = 0.0_f64;
+        for r in 0..8 {
+            for s in 0..8 {
+                let mut dot = 0.0;
+                for (j, row) in m_ext.iter().enumerate() {
+                    for (l, &m_jl) in row.iter().enumerate() {
+                        dot += (modes_ext[r].joint_angles[j] * m_jl) * modes_ext[s].joint_angles[l];
+                    }
+                }
+                let want = if r == s { 1.0 } else { 0.0 };
+                worst_ext_ortho = worst_ext_ortho.max((dot - want).abs());
+            }
+        }
+        assert!(worst_ext_ortho <= 1.0e-12, "extreme-scale M-ortho {worst_ext_ortho:e}");
+    };
+    check_extreme_scale(1.0e-140, 1.0e20, 1.0e-80);
+    check_extreme_scale(1.0e140, 1.0e-20, 1.0e80);
+    assert!(
+        chain_modes(8, 8.0, 1.0e-300, 1.0e300).is_err(),
+        "control: beyond-f64 flexibility overflow must return Err rather than NaN"
+    );
+
     // Paired failing control (a): N = 1 piece misses Euler–Bernoulli f1 by >= 20 %.
     let f1_one = chain_modes(1, length, ei, rho_a).unwrap()[0].frequency_hz;
     let err_f1_1 = (f1_one / f1_eb - 1.0) * 100.0;
@@ -984,6 +1028,28 @@ fn swy5_portable_source_scan_byte_size_serde_round_trip_and_invalid_spec_refusal
     let walker_json = serde_json::to_string(&walker).unwrap();
     assert!(!walker_json.contains("Sway"), "existing Walk rigs keep their exact format without Sway");
 
+    // `SwayWindProfile` carries `#[serde(deny_unknown_fields)]`: unknown or misspelled fields in
+    // `LogLaw` or `PowerLaw` are refused on deserialisation instead of falling back to defaults.
+    assert!(
+        serde_json::from_str::<SwayWindProfile>(r#"{"LogLaw":{"roughness_length":0.2}}"#).is_ok(),
+        "valid LogLaw JSON must deserialise"
+    );
+    assert!(
+        serde_json::from_str::<SwayWindProfile>(r#"{"LogLaw":{"roughness_lenght":0.2}}"#).is_err(),
+        "unknown field inside SwayWindProfile::LogLaw JSON must be refused"
+    );
+    assert!(
+        serde_json::from_str::<SwayWindProfile>(
+            r#"{"PowerLaw":{"reference_speed":8.0,"exponent":0.2,"exponnet":0.2}}"#
+        )
+        .is_err(),
+        "unknown field inside SwayWindProfile::PowerLaw JSON must be refused"
+    );
+    assert!(
+        ron::from_str::<SwayWindProfile>("LogLaw(roughness_lenght: 0.2)").is_err(),
+        "unknown field inside SwayWindProfile::LogLaw RON must be refused"
+    );
+
     // 4. Schema units check.
     let unitless = cav_sim::paths::fields_without_a_unit(&SceneSpec::schema());
     assert!(unitless.is_empty(), "every numeric field must carry an x-unit: {unitless:?}");
@@ -1002,13 +1068,18 @@ fn swy5_portable_source_scan_byte_size_serde_round_trip_and_invalid_spec_refusal
     };
 
     check_refused(&|s| s.youngs_modulus = 0.0, "youngs_modulus");
+    check_refused(&|s| s.youngs_modulus = 1.0e-30, "youngs_modulus");
     check_refused(&|s| s.youngs_modulus = f64::NAN, "youngs_modulus");
     check_refused(&|s| s.section_radius = -0.1, "section_radius");
+    check_refused(&|s| s.section_radius = 1.0e-85, "section_radius");
     check_refused(&|s| s.damping_ratio = 0.0, "damping_ratio");
+    check_refused(&|s| s.damping_ratio = 1.0e-12, "damping_ratio");
     check_refused(&|s| s.damping_ratio = 1.5, "damping_ratio");
     check_refused(&|s| s.drag_coefficient = -0.1, "drag_coefficient");
     check_refused(&|s| s.air_density = 0.0, "air_density");
+    check_refused(&|s| s.air_density = 1.0e-12, "air_density");
     check_refused(&|s| s.base_stiffness_factor = 0.0, "base_stiffness_factor");
+    check_refused(&|s| s.base_stiffness_factor = 1.0e-6, "base_stiffness_factor");
     check_refused(&|s| s.max_modes = 0, "max_modes");
     check_refused(&|s| s.max_modes = 65, "max_modes");
     check_refused(&|s| s.scale = -1.0, "scale");
@@ -1018,13 +1089,48 @@ fn swy5_portable_source_scan_byte_size_serde_round_trip_and_invalid_spec_refusal
     check_refused(&|s| s.joints[0].bone = "no-such-bone".into(), "no bone is named");
     check_refused(&|s| s.joints[1].bone = s.joints[0].bone.clone(), "listed twice");
     check_refused(&|s| s.joints[0].length = Some(0.0), "joints[0].length");
+    check_refused(&|s| s.joints[0].length = Some(1.0e-8), "joints[0].length");
     check_refused(&|s| s.joints[0].radius = Some(-1.0), "joints[0].radius");
+    check_refused(&|s| s.joints[0].radius = Some(1.0e-8), "joints[0].radius");
+    check_refused(&|s| s.joints[0].youngs_modulus = Some(0.1), "joints[0].youngs_modulus");
     check_refused(&|s| s.joints[0].drag_area = Some(-0.5), "joints[0].drag_area");
     check_refused(&|s| s.joints[0].inertia = Some(0.0), "joints[0].inertia");
+    check_refused(&|s| s.joints[0].inertia = Some(1.0e-20), "joints[0].inertia");
     check_refused(&|s| s.wind.direction = [0.0, 0.0], "wind.direction");
     check_refused(&|s| s.wind.u_star = -0.1, "wind.u_star");
     check_refused(&|s| s.wind.gust_harmonics = 0, "wind.gust_harmonics");
     check_refused(&|s| s.wind.max_frequency = s.wind.min_frequency, "wind.max_frequency");
+
+    // Sub-bound bone dynamic mass (`< 1e-6 kg`) is refused naming `bones[0].mass`.
+    let mut sub_mass_scene = scene.clone();
+    sub_mass_scene.bodies[0].rig.as_mut().unwrap().bones[0].mass = 1.0e-12;
+    let sub_mass_err = sub_mass_scene.validate().unwrap_err().to_string();
+    assert!(sub_mass_err.contains("bones[0].mass"), "got: {sub_mass_err}");
+
+    // Boundary-minimum valid physical inputs pass `SceneSpec::validate()` and produce finite unit poses.
+    let mut min_valid_scene = scene.clone();
+    if let Gait::Sway(sw) = &mut min_valid_scene.bodies[0].rig.as_mut().unwrap().gait {
+        sw.youngs_modulus = 1.0;
+        sw.section_radius = 1.0e-4;
+        sw.damping_ratio = 1.0e-6;
+        sw.air_density = 1.0e-6;
+        sw.base_stiffness_factor = 1.0e-3;
+        sw.joints.clear();
+    }
+    min_valid_scene.validate().expect("minimum physical bounds must validate cleanly");
+    let min_poses = min_valid_scene.bodies[0].rig.as_ref().unwrap().transforms(Time::from_seconds(3.7));
+    for p in &min_poses {
+        assert!(
+            p.position.x.is_finite()
+                && p.position.y.is_finite()
+                && p.position.z.is_finite()
+                && p.rotation.w.is_finite()
+                && p.rotation.x.is_finite()
+                && p.rotation.y.is_finite()
+                && p.rotation.z.is_finite(),
+            "validated minimum-bound rig must emit strictly finite poses: {p:?}"
+        );
+    }
 
     // Zero derived bone length (`head == centre` without an explicit `joints` `.length`) is refused.
     let mut zero_len_scene = scene.clone();
@@ -1037,6 +1143,6 @@ fn swy5_portable_source_scan_byte_size_serde_round_trip_and_invalid_spec_refusal
 
     println!(
         "SWY-5: banned_calls=0 (control=3), size_of::<Gait>()={gait_bytes} B (unboxed SwaySpec={sway_spec_bytes} B), \
-         JSON/RON round-trips exact, 25 invalid specs refused naming paths"
+         JSON/RON round-trips & unknown-field refusals exact, 35 invalid specs refused naming paths"
     );
 }

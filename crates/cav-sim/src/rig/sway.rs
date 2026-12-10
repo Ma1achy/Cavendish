@@ -31,17 +31,35 @@ use super::{BoneSpec, MAX_BONES};
 /// Standard sea-level dry air density `ρ_air`, kilograms per cubic metre (`1.225 kg/m³`).
 pub const DEFAULT_AIR_DENSITY_KG_PER_M3: f64 = 1.225;
 
+/// Lower bound on air density `ρ_air`, kilograms per cubic metre.
+pub const MIN_AIR_DENSITY_KG_PER_M3: f64 = 1.0e-6;
+
 /// Upper bound on air density `ρ_air`, kilograms per cubic metre.
 pub const MAX_AIR_DENSITY_KG_PER_M3: f64 = 100.0;
+
+/// Lower bound on Young's modulus `E` along the grain, pascals (`1 Pa`).
+pub const MIN_YOUNGS_MODULUS_PA: f64 = 1.0;
 
 /// Upper bound on Young's modulus `E` along the grain, pascals (`10 TPa`).
 pub const MAX_YOUNGS_MODULUS_PA: f64 = 1.0e13;
 
+/// Lower bound on cross-section radius `r`, metres (`0.1 mm`).
+pub const MIN_SECTION_RADIUS_M: f64 = 1.0e-4;
+
 /// Upper bound on cross-section radius `r`, metres.
 pub const MAX_SECTION_RADIUS_M: f64 = 50.0;
 
+/// Lower bound on a piece's beam length `ℓ`, metres (`0.1 mm`).
+pub const MIN_SEGMENT_LENGTH_M: f64 = 1.0e-4;
+
 /// Upper bound on a piece's beam length `ℓ`, metres.
 pub const MAX_SEGMENT_LENGTH_M: f64 = 200.0;
+
+/// Lower bound on first-mode damping ratio `ζ`, dimensionless.
+pub const MIN_DAMPING_RATIO: f64 = 1.0e-6;
+
+/// Upper bound on first-mode damping ratio `ζ`, dimensionless.
+pub const MAX_DAMPING_RATIO: f64 = 1.0;
 
 /// Upper bound on aerodynamic drag coefficient `C_d`, dimensionless.
 pub const MAX_DRAG_COEFFICIENT: f64 = 20.0;
@@ -49,13 +67,25 @@ pub const MAX_DRAG_COEFFICIENT: f64 = 20.0;
 /// Upper bound on explicit effective drag area `C_d A_ref`, square metres.
 pub const MAX_DRAG_AREA_M2: f64 = 1.0e5;
 
+/// Lower bound on explicit piece rotational inertia about its centre, `kg·m²`.
+pub const MIN_JOINT_INERTIA_KG_M2: f64 = 1.0e-12;
+
 /// Upper bound on explicit piece rotational inertia about its centre, `kg·m²`.
 pub const MAX_JOINT_INERTIA_KG_M2: f64 = 1.0e12;
+
+/// Lower bound on dynamic piece mass `bone.mass` under [`super::Gait::Sway`], kilograms (`1 mg`).
+pub const MIN_SWAY_BONE_MASS_KG: f64 = 1.0e-6;
+
+/// Upper bound on dynamic piece mass `bone.mass` under [`super::Gait::Sway`], kilograms.
+pub const MAX_SWAY_BONE_MASS_KG: f64 = 1.0e12;
 
 /// Default root-joint boundary stiffness factor (`2.0`, so `k_0 = 2 E I / ℓ`: the clamp plane sits
 /// half a segment from the first piece's centre, giving `O(1/N²)` frequency convergence;
 /// `docs/research/sway.md` §2.1 B1).
 pub const DEFAULT_BASE_STIFFNESS_FACTOR: f64 = 2.0;
+
+/// Lower bound on `base_stiffness_factor`, dimensionless.
+pub const MIN_BASE_STIFFNESS_FACTOR: f64 = 1.0e-3;
 
 /// Upper bound on `base_stiffness_factor`, dimensionless.
 pub const MAX_BASE_STIFFNESS_FACTOR: f64 = 10.0;
@@ -135,6 +165,7 @@ const fn yes() -> bool {
 
 /// Vertical mean wind shear law `U(z)` above `ground_z` for [`SwayWindSpec`] (`sway.md` §5).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub enum SwayWindProfile {
     /// Neutral Monin–Obukhov logarithmic profile `U(z) = (u_* / κ) ln((h − d_0) / z_0)` above `z_0`.
     LogLaw {
@@ -413,20 +444,22 @@ pub struct SwayJointSpec {
     /// Name of the bone in [`super::RigSpec::bones`] this override applies to (unique in `joints`).
     #[schemars(length(min = 1, max = 200))]
     pub bone: String,
-    /// Structural segment length `ℓ_i`, metres (defaults to `2 · |centre − head|`).
+    /// Structural segment length `ℓ_i`, metres (`1e-4` to `200`; defaults to `2 · |centre − head|`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 200.0), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0e-4, max = 200.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub length: Option<f64>,
-    /// Structural circular cross-section radius `r_i` at the joint, metres (`I_i = π r_i⁴ / 4` and
-    /// default projected drag area `2 r_i ℓ_i`; defaults to [`SwaySpec::section_radius`]).
+    /// Structural circular cross-section radius `r_i` at the joint, metres (`1e-4` to `50`;
+    /// `I_i = π r_i⁴ / 4` and default projected drag area `2 r_i ℓ_i`; defaults to
+    /// [`SwaySpec::section_radius`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 50.0), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0e-4, max = 50.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub radius: Option<f64>,
-    /// Young's modulus `E_i` along the grain, pascals (defaults to [`SwaySpec::youngs_modulus`]).
+    /// Young's modulus `E_i` along the grain, pascals (`1` to `1e13`; defaults to
+    /// [`SwaySpec::youngs_modulus`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 1.0e13), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0, max = 1.0e13))]
     #[schemars(extend("x-unit" = "Pa"))]
     pub youngs_modulus: Option<f64>,
     /// Effective aerodynamic drag area `(C_d A_ref)_i`, square metres (overrides
@@ -436,9 +469,9 @@ pub struct SwayJointSpec {
     #[schemars(extend("x-unit" = "m^2"))]
     pub drag_area: Option<f64>,
     /// Rotational inertia `I_i` of the piece about its centre around horizontal bending axes,
-    /// `kg·m²` (defaults to uniform-rod inertia `m_i ℓ_i² / 12`).
+    /// `kg·m²` (`1e-12` to `1e12`; defaults to uniform-rod inertia `m_i ℓ_i² / 12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 1.0e12), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0e-12, max = 1.0e12))]
     #[schemars(extend("x-unit" = "kg*m^2"))]
     pub inertia: Option<f64>,
 }
@@ -450,17 +483,17 @@ pub struct SwayJointSpec {
 pub struct SwaySpec {
     /// Analytic atmospheric boundary-layer wind field driving the rig.
     pub wind: SwayWindSpec,
-    /// Default Young's modulus `E` along the grain, pascals (`> 0`, at most `1e13`; e.g. `11e9` oak).
-    #[schemars(range(max = 1.0e13), extend("exclusiveMinimum" = 0.0))]
+    /// Default Young's modulus `E` along the grain, pascals (`1` to `1e13`; e.g. `11e9` oak).
+    #[schemars(range(min = 1.0, max = 1.0e13))]
     #[schemars(extend("x-unit" = "Pa"))]
     pub youngs_modulus: f64,
-    /// Default circular section radius `r` at joints, metres (`> 0`, at most `50`; `I = π r⁴ / 4`).
-    #[schemars(range(max = 50.0), extend("exclusiveMinimum" = 0.0))]
+    /// Default circular section radius `r` at joints, metres (`1e-4` to `50`; `I = π r⁴ / 4`).
+    #[schemars(range(min = 1.0e-4, max = 50.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub section_radius: f64,
-    /// First-mode structural/aerodynamic damping ratio `ζ`, dimensionless (`(0, 1]`, e.g. `0.05`);
-    /// higher modes carry stiffness-proportional damping `ζ_r = ζ (ω_r / ω_1)`.
-    #[schemars(range(max = 1.0), extend("exclusiveMinimum" = 0.0))]
+    /// First-mode structural/aerodynamic damping ratio `ζ`, dimensionless (`1e-6` to `1`, e.g.
+    /// `0.05`); higher modes carry stiffness-proportional damping `ζ_r = ζ (ω_r / ω_1)`.
+    #[schemars(range(min = 1.0e-6, max = 1.0))]
     #[schemars(extend("x-unit" = "1"))]
     pub damping_ratio: f64,
     /// Default bluff-body drag coefficient `C_d`, dimensionless (`0` to `20`, default `1.0`).
@@ -468,16 +501,16 @@ pub struct SwaySpec {
     #[schemars(range(min = 0.0, max = 20.0))]
     #[schemars(extend("x-unit" = "1"))]
     pub drag_coefficient: f64,
-    /// Air density `ρ_air`, kilograms per cubic metre (`> 0`, at most `100`, default `1.225`).
+    /// Air density `ρ_air`, kilograms per cubic metre (`1e-6` to `100`, default `1.225`).
     #[serde(default = "default_air_density")]
-    #[schemars(range(max = 100.0), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0e-6, max = 100.0))]
     #[schemars(extend("x-unit" = "kg/m^3"))]
     pub air_density: f64,
-    /// Multiplier on the root joint's bending spring `k_0 = factor · E_0 I_0 / ℓ_0` (`2.0` by
-    /// default: the clamp plane sits half a cell below the first piece's centre; `1.0` gives
-    /// uniform springs).
+    /// Multiplier on the root joint's bending spring `k_0 = factor · E_0 I_0 / ℓ_0` (`1e-3` to
+    /// `10`, `2.0` by default: the clamp plane sits half a cell below the first piece's centre;
+    /// `1.0` gives uniform springs).
     #[serde(default = "default_base_factor")]
-    #[schemars(range(max = 10.0), extend("exclusiveMinimum" = 0.0))]
+    #[schemars(range(min = 1.0e-3, max = 10.0))]
     #[schemars(extend("x-unit" = "1"))]
     pub base_stiffness_factor: f64,
     /// Maximum number of lowest structural bending modes summed per horizontal plane (`1` to `64`).
@@ -516,25 +549,28 @@ impl SwaySpec {
     pub fn validate(&self, at: &str, bones: &[BoneSpec]) -> Result<(), String> {
         self.wind.validate(&format!("{at}.wind"))?;
         if !(self.youngs_modulus.is_finite()
-            && self.youngs_modulus > 0.0
-            && self.youngs_modulus <= MAX_YOUNGS_MODULUS_PA)
+            && (MIN_YOUNGS_MODULUS_PA..=MAX_YOUNGS_MODULUS_PA).contains(&self.youngs_modulus))
         {
             return Err(format!(
-                "{at}.youngs_modulus: {} Pa must be above 0 and at most {MAX_YOUNGS_MODULUS_PA}",
+                "{at}.youngs_modulus: {} Pa must be in {MIN_YOUNGS_MODULUS_PA}..={MAX_YOUNGS_MODULUS_PA}",
                 self.youngs_modulus
             ));
         }
         if !(self.section_radius.is_finite()
-            && self.section_radius > 0.0
-            && self.section_radius <= MAX_SECTION_RADIUS_M)
+            && (MIN_SECTION_RADIUS_M..=MAX_SECTION_RADIUS_M).contains(&self.section_radius))
         {
             return Err(format!(
-                "{at}.section_radius: {} m must be above 0 and at most {MAX_SECTION_RADIUS_M}",
+                "{at}.section_radius: {} m must be in {MIN_SECTION_RADIUS_M}..={MAX_SECTION_RADIUS_M}",
                 self.section_radius
             ));
         }
-        if !(self.damping_ratio.is_finite() && self.damping_ratio > 0.0 && self.damping_ratio <= 1.0) {
-            return Err(format!("{at}.damping_ratio: {} must be above 0 and at most 1", self.damping_ratio));
+        if !(self.damping_ratio.is_finite()
+            && (MIN_DAMPING_RATIO..=MAX_DAMPING_RATIO).contains(&self.damping_ratio))
+        {
+            return Err(format!(
+                "{at}.damping_ratio: {} must be in {MIN_DAMPING_RATIO}..={MAX_DAMPING_RATIO}",
+                self.damping_ratio
+            ));
         }
         if !(self.drag_coefficient.is_finite()
             && (0.0..=MAX_DRAG_COEFFICIENT).contains(&self.drag_coefficient))
@@ -545,20 +581,18 @@ impl SwaySpec {
             ));
         }
         if !(self.air_density.is_finite()
-            && self.air_density > 0.0
-            && self.air_density <= MAX_AIR_DENSITY_KG_PER_M3)
+            && (MIN_AIR_DENSITY_KG_PER_M3..=MAX_AIR_DENSITY_KG_PER_M3).contains(&self.air_density))
         {
             return Err(format!(
-                "{at}.air_density: {} kg/m³ must be above 0 and at most {MAX_AIR_DENSITY_KG_PER_M3}",
+                "{at}.air_density: {} kg/m³ must be in {MIN_AIR_DENSITY_KG_PER_M3}..={MAX_AIR_DENSITY_KG_PER_M3}",
                 self.air_density
             ));
         }
         if !(self.base_stiffness_factor.is_finite()
-            && self.base_stiffness_factor > 0.0
-            && self.base_stiffness_factor <= MAX_BASE_STIFFNESS_FACTOR)
+            && (MIN_BASE_STIFFNESS_FACTOR..=MAX_BASE_STIFFNESS_FACTOR).contains(&self.base_stiffness_factor))
         {
             return Err(format!(
-                "{at}.base_stiffness_factor: {} must be above 0 and at most {MAX_BASE_STIFFNESS_FACTOR}",
+                "{at}.base_stiffness_factor: {} must be in {MIN_BASE_STIFFNESS_FACTOR}..={MAX_BASE_STIFFNESS_FACTOR}",
                 self.base_stiffness_factor
             ));
         }
@@ -594,24 +628,24 @@ impl SwaySpec {
                 return Err(format!("{here}.bone: `{}` is listed twice", j.bone));
             }
             if let Some(len) = j.length
-                && !(len.is_finite() && len > 0.0 && len <= MAX_SEGMENT_LENGTH_M)
+                && !(len.is_finite() && (MIN_SEGMENT_LENGTH_M..=MAX_SEGMENT_LENGTH_M).contains(&len))
             {
                 return Err(format!(
-                    "{here}.length: {len} m must be above 0 and at most {MAX_SEGMENT_LENGTH_M}"
+                    "{here}.length: {len} m must be in {MIN_SEGMENT_LENGTH_M}..={MAX_SEGMENT_LENGTH_M}"
                 ));
             }
             if let Some(r) = j.radius
-                && !(r.is_finite() && r > 0.0 && r <= MAX_SECTION_RADIUS_M)
+                && !(r.is_finite() && (MIN_SECTION_RADIUS_M..=MAX_SECTION_RADIUS_M).contains(&r))
             {
                 return Err(format!(
-                    "{here}.radius: {r} m must be above 0 and at most {MAX_SECTION_RADIUS_M}"
+                    "{here}.radius: {r} m must be in {MIN_SECTION_RADIUS_M}..={MAX_SECTION_RADIUS_M}"
                 ));
             }
             if let Some(e) = j.youngs_modulus
-                && !(e.is_finite() && e > 0.0 && e <= MAX_YOUNGS_MODULUS_PA)
+                && !(e.is_finite() && (MIN_YOUNGS_MODULUS_PA..=MAX_YOUNGS_MODULUS_PA).contains(&e))
             {
                 return Err(format!(
-                    "{here}.youngs_modulus: {e} Pa must be above 0 and at most {MAX_YOUNGS_MODULUS_PA}"
+                    "{here}.youngs_modulus: {e} Pa must be in {MIN_YOUNGS_MODULUS_PA}..={MAX_YOUNGS_MODULUS_PA}"
                 ));
             }
             if let Some(da) = j.drag_area
@@ -620,26 +654,28 @@ impl SwaySpec {
                 return Err(format!("{here}.drag_area: {da} m² must be from 0 to {MAX_DRAG_AREA_M2}"));
             }
             if let Some(iner) = j.inertia
-                && !(iner.is_finite() && iner > 0.0 && iner <= MAX_JOINT_INERTIA_KG_M2)
+                && !(iner.is_finite() && (MIN_JOINT_INERTIA_KG_M2..=MAX_JOINT_INERTIA_KG_M2).contains(&iner))
             {
                 return Err(format!(
-                    "{here}.inertia: {iner} kg·m² must be above 0 and at most {MAX_JOINT_INERTIA_KG_M2}"
+                    "{here}.inertia: {iner} kg·m² must be in {MIN_JOINT_INERTIA_KG_M2}..={MAX_JOINT_INERTIA_KG_M2}"
                 ));
             }
         }
         for (i, bone) in bones.iter().enumerate() {
-            if !(bone.mass.is_finite() && bone.mass > 0.0 && bone.mass <= 1.0e12) {
+            if !(bone.mass.is_finite()
+                && (MIN_SWAY_BONE_MASS_KG..=MAX_SWAY_BONE_MASS_KG).contains(&bone.mass))
+            {
                 return Err(format!(
-                    "{at}: bone `{}` (bones[{i}].mass = {} kg) must carry a positive dynamic mass in (0, 1e12] kg for modal sway",
+                    "{at}: bone `{}` (bones[{i}].mass = {} kg) must carry a dynamic mass in {MIN_SWAY_BONE_MASS_KG}..={MAX_SWAY_BONE_MASS_KG} kg for modal sway",
                     bone.name, bone.mass
                 ));
             }
             let ov = self.joints.iter().find(|j| j.bone == bone.name);
             let derived_len = 2.0 * (Vec3::from_array(bone.centre) - Vec3::from_array(bone.head)).length();
             let len = ov.and_then(|j| j.length).unwrap_or(derived_len);
-            if !(len.is_finite() && len > 1.0e-6 && len <= MAX_SEGMENT_LENGTH_M) {
+            if !(len.is_finite() && (MIN_SEGMENT_LENGTH_M..=MAX_SEGMENT_LENGTH_M).contains(&len)) {
                 return Err(format!(
-                    "{at}: bone `{}` has zero or out-of-range beam length ({len} m); separate `centre` from `head` or set `joints` `.length` in (1e-6, {MAX_SEGMENT_LENGTH_M}] m",
+                    "{at}: bone `{}` has zero or out-of-range beam length ({len} m); separate `centre` from `head` or set `joints` `.length` in {MIN_SEGMENT_LENGTH_M}..={MAX_SEGMENT_LENGTH_M} m",
                     bone.name
                 ));
             }
@@ -744,6 +780,10 @@ pub fn chain_modes_with(spec: &ChainBeamSpec) -> Result<Vec<BendingMode>, String
     let ell = spec.length_m / (n as f64);
     let m_seg = spec.rho_a_kg_per_m * ell;
     let i_seg = m_seg * ell * ell / 12.0;
+    if !(ell.is_finite() && ell > 0.0 && m_seg.is_finite() && m_seg > 0.0 && i_seg.is_finite() && i_seg > 0.0)
+    {
+        return Err("beam segment length, mass or inertia overflowed or underflowed finite f64 range".into());
+    }
 
     // Build M_rel in relative joint coordinates q (`θ_i = Σ_{j ≤ i} q_j`).
     // Centre of segment i is at z_i = (i + 0.5) ℓ; joint j is at z_j = j ℓ, so lever arm is (i - j + 0.5) ℓ.
@@ -832,12 +872,19 @@ fn solve_diagonal_k_modes(m_rel: &[f64], k_diag: &[f64], n: usize) -> Result<Vec
     let mut modes = Vec::with_capacity(n);
     for r in order {
         let omega = 1.0 / mu[r].sqrt();
+        let freq = omega / TAU;
+        if !(omega.is_finite() && omega > 0.0 && freq.is_finite() && freq > 0.0) {
+            return Err("modal natural frequency overflowed or underflowed finite f64 range".into());
+        }
         let mut phi = vec![0.0; n];
         for j in 0..n {
             phi[j] = omega * inv_sqrt_k[j] * psi[j * n + r];
         }
+        if !phi.iter().all(|v| v.is_finite()) {
+            return Err("modal eigenvector overflowed finite f64 range".into());
+        }
         canonicalise_sign(&mut phi);
-        modes.push(BendingMode { frequency_hz: omega / TAU, omega_rad_per_s: omega, joint_angles: phi });
+        modes.push(BendingMode { frequency_hz: freq, omega_rad_per_s: omega, joint_angles: phi });
     }
     Ok(modes)
 }
@@ -902,6 +949,10 @@ fn solve_general_spd_k_modes(m_rel: &[f64], k_rel: &[f64], n: usize) -> Result<V
     let mut modes = Vec::with_capacity(n);
     for r in order {
         let omega = 1.0 / mu[r].sqrt();
+        let freq = omega / TAU;
+        if !(omega.is_finite() && omega > 0.0 && freq.is_finite() && freq > 0.0) {
+            return Err("modal natural frequency overflowed or underflowed finite f64 range".into());
+        }
         // φ = ω L⁻ᵀ ψ_r (back substitution: Lᵀ x = ω ψ_r).
         let mut phi = vec![0.0; n];
         for i in (0..n).rev() {
@@ -911,8 +962,11 @@ fn solve_general_spd_k_modes(m_rel: &[f64], k_rel: &[f64], n: usize) -> Result<V
             }
             phi[i] = sum / chol[i * n + i];
         }
+        if !phi.iter().all(|v| v.is_finite()) {
+            return Err("modal eigenvector overflowed finite f64 range".into());
+        }
         canonicalise_sign(&mut phi);
-        modes.push(BendingMode { frequency_hz: omega / TAU, omega_rad_per_s: omega, joint_angles: phi });
+        modes.push(BendingMode { frequency_hz: freq, omega_rad_per_s: omega, joint_angles: phi });
     }
     Ok(modes)
 }
@@ -944,23 +998,40 @@ fn canonicalise_sign(phi: &mut [f64]) {
 /// `wasm32` targets produce identical bits. Returns `(eigenvalues, eigenvectors_row_major)` where
 /// column `r` (`v[i * n + r]`) is the `r`-th unit eigenvector.
 fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut a = matrix.to_vec();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut v = vec![0.0; n * n];
     for i in 0..n {
         v[i * n + i] = 1.0;
     }
-    if n <= 1 {
-        return (vec![a[0]], v);
+    if n == 1 {
+        return (vec![matrix[0]], v);
     }
+
+    // Scale `matrix` by `max_abs` before accumulating the Frobenius norm so `frob2` lies strictly
+    // in `[1, n²]` across the entire normal and subnormal `f64` exponent range (never overflowing
+    // to `+∞`, which would trigger sweep-0 early exit, and never underflowing to `0`).
+    let mut max_abs = 0.0_f64;
+    for &x in matrix {
+        if !x.is_finite() {
+            return (vec![f64::NAN; n], v);
+        }
+        let ax = x.abs();
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if max_abs == 0.0 {
+        return (vec![0.0; n], v);
+    }
+    let mut a: Vec<f64> = matrix.iter().map(|&x| x / max_abs).collect();
 
     let mut frob2 = 0.0;
     for &x in &a {
         frob2 += x * x;
     }
     let frob = frob2.sqrt();
-    if frob == 0.0 {
-        return (vec![0.0; n], v);
-    }
 
     for sweep in 0..MAX_JACOBI_SWEEPS {
         let mut off2 = 0.0;
@@ -1034,17 +1105,23 @@ fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
     }
 
-    let diag = (0..n).map(|i| a[i * n + i]).collect();
+    let diag = (0..n).map(|i| a[i * n + i] * max_abs).collect();
     (diag, v)
 }
 
 /// `base^exponent` for `base > 0` via cross-platform [`portable_ln`] and [`portable_exp`].
 fn portable_pow(base: f64, exponent: f64) -> f64 {
-    if !(base > 0.0 && base.is_finite()) {
-        return 0.0;
+    if !exponent.is_finite() {
+        return f64::NAN;
     }
     if base == 1.0 || exponent == 0.0 {
         return 1.0;
+    }
+    if !(base > 0.0 && base.is_finite()) {
+        return 0.0;
+    }
+    if base < f64::MIN_POSITIVE {
+        return if exponent > 0.0 { 0.0 } else { f64::INFINITY };
     }
     let arg = exponent * portable_ln(base);
     if arg < -700.0 {
@@ -1105,7 +1182,16 @@ impl CompiledSway {
         sway: &SwaySpec,
     ) -> Result<Self, String> {
         sway.validate("rig.gait.Sway", bones)?;
-        let wind = AnalyticWind::new(sway.wind.to_core_spec()).map_err(|e| e.to_string())?;
+        Self::build_validated(bones, parents, sway, "rig.gait.Sway")
+    }
+
+    pub(crate) fn build_validated(
+        bones: &[BoneSpec],
+        parents: &[Option<usize>],
+        sway: &SwaySpec,
+        at: &str,
+    ) -> Result<Self, String> {
+        let wind = AnalyticWind::new(sway.wind.to_core_spec()).map_err(|e| format!("{at}.wind: {e}"))?;
         let n = bones.len();
         let dir = wind.direction();
         let cross = wind.crosswind_direction();
@@ -1143,8 +1229,16 @@ impl CompiledSway {
             resolved.push(ResolvedBone { head, centre, mass, inertia, drag_area });
         }
 
-        let along_all = solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_u)?;
-        let cross_all = solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_v)?;
+        let along_all =
+            solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_u).map_err(|e| format!("{at}: {e}"))?;
+        let cross_all =
+            solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_v).map_err(|e| format!("{at}: {e}"))?;
+        for mode in along_all.iter().chain(cross_all.iter()) {
+            let w2 = mode.omega_rad_per_s * mode.omega_rad_per_s;
+            if !(w2.is_finite() && w2 > 0.0) {
+                return Err(format!("{at}: modal stiffness ω² ({w2}) is outside finite positive f64 range"));
+            }
+        }
         let keep_u = sway.max_modes.min(along_all.len());
         let keep_v = sway.max_modes.min(cross_all.len());
         let along_wind_modes = along_all[..keep_u].to_vec();
@@ -1275,6 +1369,15 @@ impl CompiledSway {
         );
 
         let highest_frequency_hz = max_fu.max(max_fv);
+        if !highest_frequency_hz.is_finite()
+            || !u_mean_turns.iter().all(|v| v.is_finite())
+            || !u_cos_turns.iter().all(|v| v.is_finite())
+            || !u_sin_turns.iter().all(|v| v.is_finite())
+            || !v_cos_turns.iter().all(|v| v.is_finite())
+            || !v_sin_turns.iter().all(|v| v.is_finite())
+        {
+            return Err(format!("{at}: modal sway response overflowed finite f64 range"));
+        }
         if highest_frequency_hz > 0.0 {
             has_any_deflection = true;
         }
