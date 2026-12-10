@@ -1,0 +1,223 @@
+// Cavendish S21 / TASK-S21-19: dual-filter `Rgba16Float` bloom pyramid
+// (`docs/research/bloom-and-post.md` §§2, 6; `docs/research/bloom-and-post/bloom_filters.py`).
+//
+// Entry points:
+//   1. `vs_bloom`: fullscreen clip-space triangle (`ndc_z = 0.0`).
+//   2. `fs_bloom_down`: 13-tap energy-conserving Jimenez downsample (`36` `textureLoad`s forming the
+//      13 overlapping `2x2` bilinear taps at exact `2.0`-texel stride, with zero outside the pane so
+//      border emitters never gain energy and core WebGPU needs no border-colour sampler feature).
+//   3. `fs_bloom_up`: 9-tap `3x3` tent (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) upsample (`16`
+//      `textureLoad`s forming the 9 overlapping `2x2` bilinear taps at exact `0.5`-texel stride,
+//      zero outside), combined with `a_k * M_k` via hardware additive blending
+//      (`src * 1 + dst * blend_constant(a_k)`).
+
+struct BloomPassUniform {
+    // x: output scale (`1.0` in `fs_bloom_down`; `a_{L-1}` on the coarsest `fs_bloom_up`, `1.0` after),
+    // y: `1.0` on the first downsample level (`k == 0`), `0.0` on deeper levels,
+    // z: test control mode:
+    //      0.0 = physical energy-conserving zero-outside chain (`BloomControl::None` / `UnnormalisedAdditive`),
+    //      1.0 = clamp-to-edge texel addressing (`BloomControl::ClampToEdge`),
+    //      2.0 = Karis `1 / (1 + luma)` first-level weighted average (`BloomControl::KarisFirstLevel`),
+    //      3.0 = hard radiance threshold `max(c - thr, 0)` on level 0 (`BloomControl::HardThreshold1`),
+    // w: hard threshold value (`1.0` for `HardThreshold1`, `0.0` otherwise).
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var bloom_src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> bloom_pass: BloomPassUniform;
+
+@vertex
+fn vs_bloom(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((vertex << 1u) & 2u), f32(vertex & 2u));
+    return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+fn bloom_luma(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
+fn bloom_load(x: i32, y: i32, dims: vec2<i32>, clamp_edge: bool, thr: f32) -> vec3<f32> {
+    var tx = x;
+    var ty = y;
+    if clamp_edge {
+        tx = clamp(tx, 0, dims.x - 1);
+        ty = clamp(ty, 0, dims.y - 1);
+    } else if tx < 0 || ty < 0 || tx >= dims.x || ty >= dims.y {
+        return vec3<f32>(0.0);
+    }
+    var c = max(textureLoad(bloom_src, vec2<i32>(tx, ty), 0).rgb, vec3<f32>(0.0));
+    if thr > 0.0 {
+        c = max(c - vec3<f32>(thr), vec3<f32>(0.0));
+    }
+    return c;
+}
+
+fn box2x2(c00: vec3<f32>, c10: vec3<f32>, c01: vec3<f32>, c11: vec3<f32>) -> vec3<f32> {
+    return c00 * 0.25 + c10 * 0.25 + c01 * 0.25 + c11 * 0.25;
+}
+
+@fragment
+fn fs_bloom_down(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let control = bloom_pass.params.z;
+    let is_first = bloom_pass.params.y > 0.5;
+    let clamp_edge = (control > 0.5) && (control < 1.5);
+    let use_karis = is_first && (control > 1.5) && (control < 2.5);
+    var thr = 0.0;
+    if is_first && (control > 2.5) {
+        thr = bloom_pass.params.w;
+    }
+
+    // `u = 2 * coord.x + 1`, `v = 2 * coord.y + 1`: all 13 bilinear taps at `dx, dy in {-2..2}`
+    // read from the `6 x 6` source block `[2 * coord - 2 ..= 2 * coord + 3]`.
+    let bx = coord.x * 2 - 2;
+    let by = coord.y * 2 - 2;
+
+    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, thr);
+    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, thr);
+    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, thr);
+    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, thr);
+    let p40 = bloom_load(bx + 4, by + 0, dims, clamp_edge, thr);
+    let p50 = bloom_load(bx + 5, by + 0, dims, clamp_edge, thr);
+
+    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, thr);
+    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, thr);
+    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, thr);
+    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, thr);
+    let p41 = bloom_load(bx + 4, by + 1, dims, clamp_edge, thr);
+    let p51 = bloom_load(bx + 5, by + 1, dims, clamp_edge, thr);
+
+    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, thr);
+    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, thr);
+    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, thr);
+    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, thr);
+    let p42 = bloom_load(bx + 4, by + 2, dims, clamp_edge, thr);
+    let p52 = bloom_load(bx + 5, by + 2, dims, clamp_edge, thr);
+
+    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, thr);
+    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, thr);
+    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, thr);
+    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, thr);
+    let p43 = bloom_load(bx + 4, by + 3, dims, clamp_edge, thr);
+    let p53 = bloom_load(bx + 5, by + 3, dims, clamp_edge, thr);
+
+    let p04 = bloom_load(bx + 0, by + 4, dims, clamp_edge, thr);
+    let p14 = bloom_load(bx + 1, by + 4, dims, clamp_edge, thr);
+    let p24 = bloom_load(bx + 2, by + 4, dims, clamp_edge, thr);
+    let p34 = bloom_load(bx + 3, by + 4, dims, clamp_edge, thr);
+    let p44 = bloom_load(bx + 4, by + 4, dims, clamp_edge, thr);
+    let p54 = bloom_load(bx + 5, by + 4, dims, clamp_edge, thr);
+
+    let p05 = bloom_load(bx + 0, by + 5, dims, clamp_edge, thr);
+    let p15 = bloom_load(bx + 1, by + 5, dims, clamp_edge, thr);
+    let p25 = bloom_load(bx + 2, by + 5, dims, clamp_edge, thr);
+    let p35 = bloom_load(bx + 3, by + 5, dims, clamp_edge, thr);
+    let p45 = bloom_load(bx + 4, by + 5, dims, clamp_edge, thr);
+    let p55 = bloom_load(bx + 5, by + 5, dims, clamp_edge, thr);
+
+    let a = box2x2(p00, p10, p01, p11);
+    let b = box2x2(p20, p30, p21, p31);
+    let c = box2x2(p40, p50, p41, p51);
+    let d = box2x2(p02, p12, p03, p13);
+    let e = box2x2(p22, p32, p23, p33);
+    let f = box2x2(p42, p52, p43, p53);
+    let g = box2x2(p04, p14, p05, p15);
+    let hh = box2x2(p24, p34, p25, p35);
+    let i = box2x2(p44, p54, p45, p55);
+    let j = box2x2(p11, p21, p12, p22);
+    let k = box2x2(p31, p41, p32, p42);
+    let l = box2x2(p13, p23, p14, p24);
+    let m = box2x2(p33, p43, p34, p44);
+
+    if use_karis {
+        // Paired failing control (`BloomControl::KarisFirstLevel`): `1 / (1 + luma)` suppresses
+        // bright emitters and discards ~37 % of a flux-40 pixel.
+        let g0 = (j + k + l + m) * 0.25;
+        let g1 = (a + b + d + e) * 0.25;
+        let g2 = (b + c + e + f) * 0.25;
+        let g3 = (d + e + g + hh) * 0.25;
+        let g4 = (e + f + hh + i) * 0.25;
+        let w0 = 0.5 / (1.0 + bloom_luma(g0));
+        let w1 = 0.125 / (1.0 + bloom_luma(g1));
+        let w2 = 0.125 / (1.0 + bloom_luma(g2));
+        let w3 = 0.125 / (1.0 + bloom_luma(g3));
+        let w4 = 0.125 / (1.0 + bloom_luma(g4));
+        let w_sum = max(w0 + w1 + w2 + w3 + w4, 1e-20);
+        let karis_out = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) * (bloom_pass.params.x / w_sum);
+        return vec4<f32>(karis_out, 1.0);
+    }
+
+    let out = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + hh) * 0.0625 + (j + k + l + m) * 0.125;
+    return vec4<f32>(out * bloom_pass.params.x, 1.0);
+}
+
+fn bilerp2x2(
+    c00: vec3<f32>,
+    c10: vec3<f32>,
+    c01: vec3<f32>,
+    c11: vec3<f32>,
+    w00: f32,
+    w10: f32,
+    w01: f32,
+    w11: f32,
+) -> vec3<f32> {
+    return c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+}
+
+@fragment
+fn fs_bloom_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let control = bloom_pass.params.z;
+    let clamp_edge = (control > 0.5) && (control < 1.5);
+
+    // `u = (coord.x + 0.5) * 0.5`: for even `coord.x = 2m`, `x = m - 0.25` (`bx = m - 2`, `fx = 0.75`);
+    // for odd `coord.x = 2m + 1`, `x = m + 0.25` (`bx = m - 1`, `fx = 0.25`).
+    let half_x = coord.x / 2;
+    let half_y = coord.y / 2;
+    let odd_x = (coord.x - half_x * 2) != 0;
+    let odd_y = (coord.y - half_y * 2) != 0;
+    let bx = half_x - select(2, 1, odd_x);
+    let by = half_y - select(2, 1, odd_y);
+    let fx = select(0.75, 0.25, odd_x);
+    let fy = select(0.75, 0.25, odd_y);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
+    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
+    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
+    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
+
+    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
+    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
+    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
+    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+
+    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
+    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
+    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
+    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+
+    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
+    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
+    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
+    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+
+    let s00 = bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
+    let sn0 = bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
+    let sp0 = bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
+    let s0n = bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
+    let s0p = bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
+    let snn = bilerp2x2(p00, p10, p01, p11, w00, w10, w01, w11);
+    let spn = bilerp2x2(p20, p30, p21, p31, w00, w10, w01, w11);
+    let snp = bilerp2x2(p02, p12, p03, p13, w00, w10, w01, w11);
+    let spp = bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
+
+    let tent = (s00 * 4.0 + (sn0 + sp0 + s0n + s0p) * 2.0 + (snn + spn + snp + spp)) * (1.0 / 16.0);
+    return vec4<f32>(tent * bloom_pass.params.x, 1.0);
+}

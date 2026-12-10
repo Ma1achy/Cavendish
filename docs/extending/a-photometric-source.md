@@ -28,10 +28,15 @@ test E1/G2).
    value with `cap_rgb` (WGSL `expo_cap`: hue kept) and give the bloom the uncapped flux
    (`disc_emission`, then `splat_footprint` for the square of texels it is spread over). A capped raster alone
    loses 47 % of a sun at +1 stop (test C2).
-4. **The final pass** (`crates/cav-render/src/hdr.rs`, `hdr.wgsl`, `crates/cav-render/tests/gpu_hdr.rs`) reads an
+4. **The final pass** (`crates/cav-render/src/hdr.rs`, `hdr.wgsl`, `crates/cav-render/tests/gpu_hdr.rs`) and **the
+   bloom pyramid** (`crates/cav-render/src/bloom.rs`, `bloom.wgsl`, `crates/cav-render/tests/gpu_bloom.rs`): when
+   `HdrPost::bloom_strength` is above zero, `BloomPipelines` downsamples the `1x Rgba16Float` plain linear resolve
+   through `4..=7` ceil-halved `Rgba16Float` levels (13-tap Jimenez filter, zero outside the pane, no threshold and no
+   Karis suppression) and tent-upsamples with non-negative `BloomPsf` weights (`resolve_psf_weights`, fitted by
+   `solve_nnls` and cached by `(psf, pane_height, levels)`, summing to `1.0`), then `hdr.wgsl` reads an
    `ExposureUniform` inside `HdrFinalUniform` (`ExposureUniform::new` refuses an exposure value outside
-   `EXPOSURE_EV_RANGE` by name) and calls `expo_final` per MSAA sample before the shared `neutral_tone` curve
-   (`crates/cav-render/src/tone.wgsl`).
+   `EXPOSURE_EV_RANGE` by name), mixes `mix(scene_rgb, bloom_rgb, k)` in linear light, and calls `expo_final` per MSAA
+   sample before the shared `neutral_tone` curve (`crates/cav-render/src/tone.wgsl`).
 5. **Night tone** is `NightTone::BlueShift`; it reads the scene luminance through the pre-exposure
    (`scene_luminance_cd_m2`), so a scene is the same at any pre-exposure. The data look never turns it on.
 6. **The data look is untouched.** `PreExposure::IDENTITY`, `scale_for_ev(0.0)` and `NightTone::Off` are the

@@ -71,7 +71,7 @@ enum PaneRouteTargets {
         _multisampled_tex: Option<crate::tracked::TrackedTexture>,
     },
     /// HDR route (`TASK-S21-17`): `samples`× `Rgba16Float` + `1x Rgba16Float` bloom resolve.
-    Hdr(crate::hdr::HdrPaneTargets),
+    Hdr(Box<crate::hdr::HdrPaneTargets>),
 }
 
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
@@ -216,8 +216,12 @@ impl PaneTarget {
         }
         // Release the `4x Rgba8UnormSrgb` target first so peak VRAM never holds both `4x` targets.
         *guard = PaneRouteTargets::Display { multisampled: None, _multisampled_tex: None };
-        *guard =
-            PaneRouteTargets::Hdr(crate::hdr::HdrPaneTargets::new(gpu, self.size, self.samples, pipelines));
+        *guard = PaneRouteTargets::Hdr(Box::new(crate::hdr::HdrPaneTargets::new(
+            gpu,
+            self.size,
+            self.samples,
+            pipelines,
+        )));
     }
 
     /// Returns `true` when this pane currently holds `Rgba16Float` HDR targets (`false` for data
@@ -425,6 +429,7 @@ struct HdrGpuState {
     world: crate::world::WorldPipelines,
     sky: crate::sky::SkyPipelines,
     hdr: crate::hdr::HdrPipelines,
+    bloom_pyramid: crate::bloom::BloomPyramid,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,6 +733,7 @@ impl Renderer {
             ),
             sky: crate::sky::SkyPipelines::new(gpu, crate::hdr::HDR_FORMAT, self.samples, self.depth_format),
             hdr: crate::hdr::HdrPipelines::new(gpu, self.samples),
+            bloom_pyramid: crate::bloom::BloomPyramid::new(),
         }
     }
 
@@ -760,6 +766,24 @@ impl Renderer {
     #[must_use]
     pub fn hdr_post(&self) -> crate::hdr::HdrPost {
         *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns `Some((size, levels))` when this renderer currently holds an allocated shared
+    /// `Rgba16Float` [`crate::bloom::BloomPyramid`], or `None` when no bloom chain is allocated.
+    #[must_use]
+    pub fn bloom_pyramid_info(&self) -> Option<([u32; 2], usize)> {
+        let guard = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_ref()?;
+        (state.bloom_pyramid.levels() > 0)
+            .then_some((state.bloom_pyramid.size(), state.bloom_pyramid.levels()))
+    }
+
+    /// Releases the shared `Rgba16Float` [`crate::bloom::BloomPyramid`] textures back to
+    /// `GpuLedger` (`0` bloom chain bytes retained until the next draw with `bloom_strength > 0`).
+    pub fn clear_bloom_pyramid(&self) {
+        if let Some(state) = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            state.bloom_pyramid.clear();
+        }
     }
 
     /// Draws `frame` into `target` explicitly demanding the `Rgba16Float` HDR route and per-sample
@@ -1329,13 +1353,21 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
-        let (hdr_passes, hdr_draws, hdr_bytes_uploaded) = match (active_hdr, &*route_guard, hdr_lock.as_ref())
+        let (hdr_passes, hdr_draws, hdr_bytes_uploaded) = match (active_hdr, &*route_guard, hdr_lock.as_mut())
         {
-            (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => hg
-                .as_ref()
-                .expect("built above")
-                .hdr
-                .encode(gpu, &mut encoder, hdr_targets, &target.colour_view, &post, &mut timing),
+            (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => {
+                let state = hg.as_mut().expect("built above");
+                state.hdr.encode(
+                    gpu,
+                    &mut encoder,
+                    hdr_targets,
+                    target.size,
+                    &mut state.bloom_pyramid,
+                    &target.colour_view,
+                    &post,
+                    &mut timing,
+                )
+            }
             _ => (0, 0, 0),
         };
         timing.frame_end(&mut encoder);

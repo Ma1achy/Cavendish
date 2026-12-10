@@ -35,6 +35,10 @@ use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
 use cav_sim::look::LookSpec;
 
+use crate::bloom::{
+    BloomControl, BloomError, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
+    DEFAULT_REFERENCE_HEIGHT_PX, next_bloom_source_id, resolve_psf_weights,
+};
 use crate::daylight;
 use crate::exposure::ExposureUniform;
 use crate::renderer::COLOUR_FORMAT;
@@ -94,6 +98,8 @@ pub enum HdrRouteError {
     UnshadedStyleRefused(DrawStyle),
     /// Refused because `bloom_strength` is NaN, infinite, or outside `[0.0, 1.0]`.
     InvalidBloomStrength,
+    /// Refused because `bloom_levels` or `bloom_psf` failed validation (`TASK-S21-19`).
+    Bloom(BloomError),
     /// Refused because the target's sample count does not match the renderer's.
     SampleCountMismatch {
         /// Sample count of the [`crate::PaneTarget`].
@@ -123,6 +129,7 @@ impl fmt::Display for HdrRouteError {
             Self::InvalidBloomStrength => {
                 write!(f, "HDR post route refused: bloom_strength must be finite and in 0.0..=1.0")
             }
+            Self::Bloom(err) => write!(f, "HDR post route refused: {err}"),
             Self::SampleCountMismatch { target, renderer } => {
                 write!(f, "a target of {target} samples a pixel given to a renderer of {renderer}")
             }
@@ -182,6 +189,13 @@ pub struct HdrPost {
     pub exposure: ExposureUniform,
     /// Energy-conserving linear bloom mix factor `k ∈ [0, 1]` (`mix(scene, bloom, k)`, `0.0` off).
     pub bloom_strength: f32,
+    /// Radial point spread function for the bloom pyramid (`TASK-S21-19`,
+    /// [`BloomPsf::DEFAULT_POWER_LAW`] default).
+    pub bloom_psf: BloomPsf,
+    /// Number of `Rgba16Float` bloom pyramid levels (`4..=7`, default [`DEFAULT_BLOOM_LEVELS`] = `6`).
+    pub bloom_levels: u8,
+    /// Test-only bloom fault control ([`BloomControl::None`] in production).
+    pub bloom_control: BloomControl,
     /// Forces `neutral_tone` across every sample even when `sample.a >= 0.5`.
     pub force_tone_all: bool,
     /// Test control switch (`HdrControl::None` in production).
@@ -200,16 +214,22 @@ impl HdrPost {
         forced: false,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
+        bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
     };
 
     /// Forced HDR route with `bloom_strength = 0.0` and `EV = 0.0` (`ExposureUniform::IDENTITY`),
-    /// used by `T-HDR1` and `T-HDR2` parity tests against the display route.
+    /// used by `T-HDR1`, `T-HDR2`, and `T-BLM4` parity tests against the display route.
     pub const FORCED_IDENTITY: Self = Self {
         forced: true,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
+        bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
     };
@@ -222,6 +242,7 @@ impl HdrPost {
             || self.bloom_strength != 0.0
             || self.exposure != ExposureUniform::IDENTITY
             || self.control != HdrControl::None
+            || self.bloom_control != BloomControl::None
     }
 }
 
@@ -231,6 +252,7 @@ impl HdrPost {
 /// # Errors
 /// - [`HdrRouteError::InvalidBloomStrength`] if `post.bloom_strength` is non-finite or outside
 ///   `[0.0, 1.0]`.
+/// - [`HdrRouteError::Bloom`] if `post.bloom_levels` or `post.bloom_psf` is invalid.
 /// - [`HdrRouteError::DataLookRefused`] if `look.is_data()` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
 /// - [`HdrRouteError::UnshadedStyleRefused`] if `style != DrawStyle::Shaded` (unless
@@ -239,6 +261,8 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
     if !post.bloom_strength.is_finite() || !(0.0..=1.0).contains(&post.bloom_strength) {
         return Err(HdrRouteError::InvalidBloomStrength);
     }
+    resolve_psf_weights(post.bloom_psf, DEFAULT_REFERENCE_HEIGHT_PX, usize::from(post.bloom_levels))
+        .map_err(HdrRouteError::Bloom)?;
     if post.control != HdrControl::BypassDataRefusal {
         if look.is_data() {
             return Err(HdrRouteError::DataLookRefused);
@@ -256,7 +280,7 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
 pub struct HdrFinalUniform {
     /// Photometric exposure uniform (`16` bytes).
     pub expo: ExposureUniform,
-    /// `[bloom_strength, force_tone_all, control_code, 0.0]`.
+    /// `[bloom_strength, force_tone_all, control_code, bloom_clamp_edge]`.
     pub params: [f32; 4],
 }
 
@@ -270,7 +294,7 @@ impl HdrFinalUniform {
                 post.bloom_strength,
                 if post.force_tone_all { 1.0 } else { 0.0 },
                 post.control.shader_code(),
-                0.0,
+                if matches!(post.bloom_control, BloomControl::ClampToEdge) { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -345,7 +369,7 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
     assert!(!samples.is_empty(), "at least 1 MSAA sample");
     let stored: Vec<[f32; 3]> =
         samples.iter().map(|&s| cap_rgb(s.map(|v| v.max(0.0))).map(f16_round)).collect();
-    let bloom_stored = bloom.map(|v| f16_round(v.max(0.0)));
+    let bloom_stored = bloom.map(|v| v.max(0.0));
     let k = post.bloom_strength.clamp(0.0, 1.0);
     let night = if post.exposure.night >= 0.5 { NightTone::BlueShift } else { NightTone::Off };
 
@@ -398,6 +422,7 @@ pub struct HdrPipelines {
     resolve_pipeline: wgpu::RenderPipeline,
     final_layout: wgpu::BindGroupLayout,
     final_pipeline: wgpu::RenderPipeline,
+    bloom: BloomPipelines,
     uniform: TrackedBuffer,
     _zero_bloom: TrackedTexture,
     zero_bloom_view: wgpu::TextureView,
@@ -543,28 +568,41 @@ impl HdrPipelines {
         );
         let zero_bloom_view = zero_bloom.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let bloom = BloomPipelines::new(gpu);
+
         Self {
             samples,
             resolve_layout,
             resolve_pipeline,
             final_layout,
             final_pipeline,
+            bloom,
             uniform,
             _zero_bloom: zero_bloom,
             zero_bloom_view,
         }
     }
 
-    /// Uploads `HdrFinalUniform::of(post)` and encodes both the `"hdr resolve"` (`1x Rgba16Float`
-    /// plain linear average) and `"hdr final"` (per-sample exposure + `neutral_tone` -> linear
-    /// average -> `colour_view` `Rgba8UnormSrgb`) render passes.
+    /// Accessor to the compiled bloom pyramid pipelines (`TASK-S21-19`).
+    #[must_use]
+    pub const fn bloom(&self) -> &BloomPipelines {
+        &self.bloom
+    }
+
+    /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
+    /// linear average), optional `"bloom down"` / `"bloom up"` pyramid passes when
+    /// `post.bloom_strength > 0.0`, and `"hdr final"` (per-sample bloom mix + exposure +
+    /// `neutral_tone` -> linear average -> `colour_view` `Rgba8UnormSrgb`).
     ///
-    /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)` = `(2, 2, 32)`.
+    /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         targets: &HdrPaneTargets,
+        pane_size: [u32; 2],
+        pyramid: &mut BloomPyramid,
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
@@ -591,7 +629,37 @@ impl HdrPipelines {
             resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
+
+        let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
+            let weights =
+                resolve_psf_weights(post.bloom_psf, pane_size[1].max(1), usize::from(post.bloom_levels))
+                    .expect("validated before draw");
+            let (bp, bd, bb) = self.bloom.encode(
+                gpu,
+                encoder,
+                pyramid,
+                targets.source_id,
+                &targets.resolved_view,
+                pane_size,
+                &weights,
+                post.bloom_control,
+                None,
+                timing,
+            );
+            targets.ensure_final_bloom_bind_group(gpu, self, pyramid);
+            (bp, bd, bb, true)
+        } else {
+            (0, 0, 0, false)
+        };
+
         {
+            let bloom_bg_guard = use_bloom_view.then(|| {
+                targets.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let final_bg = match bloom_bg_guard.as_ref() {
+                Some(guard) => &guard.as_ref().expect("created above").1,
+                None => &targets.final_zero_bind_group,
+            };
             let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr final"),
                 timestamp_writes: timing.render_writes("gpu.hdr_final"),
@@ -608,10 +676,10 @@ impl HdrPipelines {
                 ..Default::default()
             });
             final_pass.set_pipeline(&self.final_pipeline);
-            final_pass.set_bind_group(0, &targets.final_bind_group, &[]);
+            final_pass.set_bind_group(0, final_bg, &[]);
             final_pass.draw(0..3, 0..1);
         }
-        (2, 2, size_of::<HdrFinalUniform>() as u64)
+        (2 + bloom_passes, 2 + bloom_draws, (size_of::<HdrFinalUniform>() as u64) + bloom_bytes)
     }
 }
 
@@ -621,12 +689,15 @@ impl HdrPipelines {
 #[derive(Debug)]
 pub(crate) struct HdrPaneTargets {
     pub(crate) pipelines_id: usize,
+    pub(crate) source_id: u64,
+    pub(crate) samples: u32,
     pub(crate) _scene_tex: TrackedTexture,
     pub(crate) scene_view: wgpu::TextureView,
     pub(crate) resolved_tex: TrackedTexture,
     pub(crate) resolved_view: wgpu::TextureView,
     pub(crate) resolve_bind_group: wgpu::BindGroup,
-    pub(crate) final_bind_group: wgpu::BindGroup,
+    pub(crate) final_zero_bind_group: wgpu::BindGroup,
+    pub(crate) final_bloom_bind_group: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
 }
 
 impl HdrPaneTargets {
@@ -677,8 +748,8 @@ impl HdrPaneTargets {
                 resource: wgpu::BindingResource::TextureView(&scene_view),
             }],
         });
-        let final_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hdr final"),
+        let final_zero_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr final zero bloom"),
             layout: &pipelines.final_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -694,13 +765,39 @@ impl HdrPaneTargets {
         });
         Self {
             pipelines_id: std::ptr::from_ref(pipelines).addr(),
+            source_id: next_bloom_source_id(),
+            samples,
             _scene_tex: scene_tex,
             scene_view,
             resolved_tex,
             resolved_view,
             resolve_bind_group,
-            final_bind_group,
+            final_zero_bind_group,
+            final_bloom_bind_group: std::sync::Mutex::new(None),
         }
+    }
+
+    fn ensure_final_bloom_bind_group(&self, gpu: &Gpu, pipelines: &HdrPipelines, pyramid: &BloomPyramid) {
+        let gen_id = pyramid.generation();
+        let mut guard = self.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(id, _)| *id == gen_id) {
+            return;
+        }
+        let top_view = pyramid.top_view().expect("bloom pyramid populated");
+        let scene_binding = u32::from(self.samples <= 1);
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr final bloom"),
+            layout: &pipelines.final_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: scene_binding,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(top_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: pipelines.uniform.as_entire_binding() },
+            ],
+        });
+        *guard = Some((gen_id, bg));
     }
 }
 
