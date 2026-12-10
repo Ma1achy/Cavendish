@@ -1,11 +1,11 @@
 # Adding a layer to the look
 
 **Example to read:** `emitter_light` (TASK-S21-06), `ambient_occlusion` (TASK-S21-01), `daylight` (TASK-S21-02),
-`voxel_colour` (TASK-S21-05), and `sky` (TASK-S21-04) in `crates/cav-sim/src/look.rs`, resolved by
-`crates/cav-render/src/look.rs` and acted on in `crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`,
-`ao.wgsl`, `crates/cav-render/src/daylight.rs`, `daylight.wgsl`, `crates/cav-render/src/sky.rs`, `sky.wgsl`,
-`crates/cav-render/tests/gpu_ao.rs`, `crates/cav-render/tests/gpu_daylight.rs`, and
-`crates/cav-render/tests/gpu_sky.rs`.
+`voxel_colour` (TASK-S21-05), `sky` (TASK-S21-04), and `aerial_perspective` (TASK-S21-29) in `crates/cav-sim/src/look.rs`,
+resolved by `crates/cav-render/src/look.rs` and acted on in `crates/cav-render/src/world.rs`, `crates/cav-render/src/ao.rs`,
+`ao.wgsl`, `crates/cav-render/src/daylight.rs`, `daylight.wgsl`, `crates/cav-render/src/aerial.rs`, `aerial.wgsl`,
+`crates/cav-render/src/sky.rs`, `sky.wgsl`, `crates/cav-render/tests/gpu_ao.rs`, `crates/cav-render/tests/gpu_daylight.rs`,
+`crates/cav-render/tests/gpu_aerial.rs`, and `crates/cav-render/tests/gpu_sky.rs`.
 
 A **look** is how a pane's world is lit and finished on its way to the screen. There are two named looks and
 one record. The **data look** is the identity on colour maps: every layer off, the picture the renderer drew
@@ -38,7 +38,9 @@ which borrows when nothing changes).
    part to reading that field (a bind group chosen, a uniform value in `WorldUniform`). Put the layer's shader
    code in a `.wgsl` file of its own appended to `render_source` (and listed in `xtask/src/web.rs`'s `WGSL_MODULES`),
    falling back to the old expression untouched when the component is 0 so the data look keeps the exact same bytes.
-   Order of the light: lit colour (`albedo × light`, ambient scaled by AO, plus emitter glow) → tone curve → fog/sky
+   Order of the light: lit colour (`albedo × light`, ambient scaled by AO, plus emitter glow) → aerial perspective
+   (`aerial_apply` in `crates/cav-render/src/aerial.wgsl`: `colour * T_rgb + π · L_inscatter` in linear unit whites
+   when `ResolvedLook::aerial_perspective` is on) → tone curve (`daylight_tone`) → background sky
    (`WorldDraw::sky` when `ResolvedLook::sky` is off; `SkyGpu` fullscreen triangle at Reversed-Z `depth == 0.0` in
    `crates/cav-render/src/sky.rs` when `ResolvedLook::sky` is on).
 5. **Baked into the geometry?** If the layer needs data in the meshes (AO does), put the byte in the quad's

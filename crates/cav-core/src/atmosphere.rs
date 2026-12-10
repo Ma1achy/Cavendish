@@ -102,6 +102,10 @@ pub const SKY_VIEW_STEPS: u32 = 32;
 pub const AERIAL_SIDE: u32 = 32;
 /// Integration sub-steps marched across each depth slice of the aerial-perspective LUT.
 pub const AERIAL_SUBSTEPS_PER_SLICE: u32 = 2;
+/// Near depth of the first aerial-perspective froxel slice (`z = 0`), metres
+/// (`docs/research/atmosphere.md` §4.5: exponentially spaced slices from `1 m` to the far plane;
+/// distances in `[0, 1 m]` interpolate smoothly from `[0, 0, 0, 1]` at the camera).
+pub const AERIAL_MIN_DISTANCE_M: f32 = 1.0;
 /// Default far depth of the 32nd aerial-perspective slice, metres (Hillaire 2020 §5.4: `32 km`).
 pub const DEFAULT_AERIAL_MAX_DISTANCE_M: f32 = 32_000.0;
 
@@ -196,6 +200,43 @@ impl Atmosphere {
         let (mie_s, mie_a) = mie_from_visibility_m(visibility_m, self.rayleigh_scattering_per_m[1], ssa);
         self.mie_scattering_per_m = [mie_s; 3];
         self.mie_absorption_per_m = [mie_a; 3];
+        self
+    }
+
+    /// Artist Mie-scale multiplier `sqrt(1 + (fog_density_per_m / σ_M,e)²)` corresponding to an
+    /// artist aerosol extinction `fog_density_per_m` (`m⁻¹`, `Daylight::fog_density` in
+    /// `TASK-S21-29`, `docs/research/atmosphere.md` §4.5): quadrature combination keeps `0.0` at
+    /// `1.0×` (clear air), grows smoothly for every `fog_density_per_m > 0`, and avoids
+    /// double-counting the `50 km` background Mie aerosol when reproducing Koschmieder mist
+    /// (`fog_density = 0.0015 m⁻¹` -> `V ≈ 2.6 km`, `45 %` extinction at `400 m`). Returns `1.0`
+    /// when `fog_density_per_m` is zero, negative or non-finite.
+    #[must_use]
+    pub fn mie_scale_for_fog_density(&self, fog_density_per_m: f64) -> f64 {
+        if !(fog_density_per_m.is_finite() && fog_density_per_m > 0.0) {
+            return 1.0;
+        }
+        let base_e = self.mie_scattering_per_m[1] + self.mie_absorption_per_m[1];
+        if base_e > 0.0 { 1.0_f64.hypot(fog_density_per_m / base_e) } else { 1.0 }
+    }
+
+    /// Returns a copy whose Mie aerosol scale is multiplied by [`Self::mie_scale_for_fog_density`]
+    /// (`1.0` when `fog_density_per_m <= 0.0`, preserving `mie_single_scatter_albedo`, or
+    /// introducing [`HILLAIRE_MIE_SINGLE_SCATTER_ALBEDO`] aerosols when base Mie extinction is `0`).
+    #[must_use]
+    pub fn with_fog_density(mut self, fog_density_per_m: f64) -> Self {
+        if !(fog_density_per_m.is_finite() && fog_density_per_m > 0.0) {
+            return self;
+        }
+        let base_e = self.mie_scattering_per_m[1] + self.mie_absorption_per_m[1];
+        if base_e > 0.0 {
+            let mult = 1.0_f64.hypot(fog_density_per_m / base_e);
+            self.mie_scattering_per_m = self.mie_scattering_per_m.map(|v| v * mult);
+            self.mie_absorption_per_m = self.mie_absorption_per_m.map(|v| v * mult);
+        } else {
+            let ssa = HILLAIRE_MIE_SINGLE_SCATTER_ALBEDO;
+            self.mie_scattering_per_m = [fog_density_per_m * ssa; 3];
+            self.mie_absorption_per_m = [fog_density_per_m * (1.0 - ssa); 3];
+        }
         self
     }
 
@@ -1059,8 +1100,9 @@ impl SkyViewLut {
 /// The `32 × 32 × 32` aerial-perspective froxel volume (`RGB` = in-scattered radiance `L / E_sun`
 /// in `sr⁻¹`, `A` = mean RGB transmittance `(T_r + T_g + T_b) / 3`).
 ///
-/// Indexed `[((z * 32) + y) * 32 + x]`, with slice `z ∈ 0..32` ending at quadratic distance
-/// `max_distance_m · ((z + 1) / 32)²`.
+/// Indexed `[((z * 32) + y) * 32 + x]`, with slice `z ∈ 0..32` ending at exponentially spaced
+/// distance `min_d · (max_distance_m / min_d)^(z / 31)` from `1 m` to `max_distance_m`
+/// (`TASK-S21-29`, `docs/research/atmosphere.md` §4.5).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AerialPerspectiveLut {
     /// `32 × 32 × 32 = 32 768` RGBA `f32` froxels.
@@ -1070,8 +1112,20 @@ pub struct AerialPerspectiveLut {
 }
 
 impl AerialPerspectiveLut {
+    /// End distance (metres) of exponential froxel slice `iz ∈ 0..AERIAL_SIDE` for far range
+    /// `max_distance_m`.
+    #[inline]
+    #[must_use]
+    pub fn slice_distance_m(iz: u32, max_distance_m: f32) -> f32 {
+        let max_d = max_distance_m.max(1.0);
+        let min_d = AERIAL_MIN_DISTANCE_M.min(max_d * 0.5);
+        let log_ratio = (max_d / min_d).ln();
+        let s_frac = iz.min(AERIAL_SIDE - 1) as f32 / (AERIAL_SIDE - 1) as f32;
+        min_d * (log_ratio * s_frac).exp()
+    }
+
     /// Builds the `32 × 32 × 32` aerial-perspective volume on the CPU in `f32` (twin of `cs_aerial`),
-    /// marching one prefix ray per `(x, y)` column across all 32 depth slices.
+    /// marching one prefix ray per `(x, y)` column across all 32 exponentially spaced depth slices.
     #[must_use]
     pub fn build(
         atm: &Atmosphere,
@@ -1085,6 +1139,8 @@ impl AerialPerspectiveLut {
         let h0 = camera.observer_height_m.clamp(0.5, m.h_atm - 0.5);
         let r0 = m.ground_r + h0;
         let max_d = camera.max_distance_m.max(1.0);
+        let min_d = AERIAL_MIN_DISTANCE_M.min(max_d * 0.5);
+        let log_ratio = (max_d / min_d).ln();
         let side = AERIAL_SIDE;
         let mut texels = vec![[0.0_f32; 4]; (side * side * side) as usize];
 
@@ -1093,8 +1149,11 @@ impl AerialPerspectiveLut {
             for ix in 0..side {
                 let u = (ix as f32 + 0.5) / side as f32;
                 let dir = camera.ray_direction(u, v);
-                let ray_cap = ray_ground_distance_f32(m.ground_r, h0, dir[2])
-                    .unwrap_or_else(|| ray_top_distance_f32(m.ground_r, m.top_r, h0, dir[2]));
+                // Surface aerial perspective is evaluated only at drawn geometry of known camera
+                // distance `d`: cap only at the top of the atmosphere (never at the nominal smooth
+                // `R_g` sphere, which would truncate downward isometric rays on `Patch` worlds or
+                // valleys at a few metres while `altitude_along_ray_f32` already clamps `h >= 0`).
+                let ray_cap = ray_top_distance_f32(m.ground_r, m.top_r, h0, dir[2]);
 
                 let cos_theta = dot3_f32(dir, sun);
                 let pr = phase_rayleigh_f32(cos_theta);
@@ -1105,8 +1164,8 @@ impl AerialPerspectiveLut {
                 let mut prev_d = 0.0_f32;
 
                 for iz in 0..side {
-                    let s_frac = (iz + 1) as f32 / side as f32;
-                    let slice_end = (max_d * s_frac * s_frac).min(ray_cap);
+                    let s_frac = iz as f32 / (side - 1) as f32;
+                    let slice_end = (min_d * (log_ratio * s_frac).exp()).min(ray_cap);
                     if slice_end > prev_d {
                         let seg = slice_end - prev_d;
                         let dt = seg / AERIAL_SUBSTEPS_PER_SLICE as f32;
@@ -1142,16 +1201,15 @@ impl AerialPerspectiveLut {
     }
 
     /// Trilinear lookup at viewport `(u, v) ∈ [0, 1]²` and world `distance_m` (`>= 0`), fading
-    /// cleanly to `[0, 0, 0, 1]` between `distance_m = 0` and the first slice `z = 0`.
+    /// cleanly to `[0, 0, 0, 1]` between `distance_m = 0` and the first slice `z = 0` (`1 m`).
     #[must_use]
     pub fn sample(&self, u: f32, v: f32, distance_m: f32) -> [f32; 4] {
         let side = AERIAL_SIDE;
         let px = (u.clamp(0.0, 1.0) * side as f32 - 0.5).clamp(0.0, (side - 1) as f32);
         let py = (v.clamp(0.0, 1.0) * side as f32 - 0.5).clamp(0.0, (side - 1) as f32);
-        // Slice `iz` holds `d = max_d * ((iz + 1) / side)^2`, so `s * side - 1.0` maps slice `0`
-        // to `pz = 0.0` and `d = 0` to `s = 0` (interpolated against `[0, 0, 0, 1]`).
-        let s = (distance_m.max(0.0) / self.max_distance_m.max(1.0)).clamp(0.0, 1.0).sqrt();
-        let slice_coord = s * side as f32;
+        let max_d = self.max_distance_m.max(1.0);
+        let min_d = AERIAL_MIN_DISTANCE_M.min(max_d * 0.5);
+        let d = distance_m.max(0.0);
 
         let i0 = (px.floor() as u32).min(side - 2);
         let j0 = (py.floor() as u32).min(side - 2);
@@ -1171,12 +1229,13 @@ impl AerialPerspectiveLut {
             })
         };
 
-        if slice_coord <= 1.0 {
+        if d <= min_d {
             let s0 = bilerp_slice(0);
-            let fz = slice_coord.clamp(0.0, 1.0);
+            let fz = (d / min_d.max(1.0e-6)).clamp(0.0, 1.0);
             [s0[0] * fz, s0[1] * fz, s0[2] * fz, 1.0 + (s0[3] - 1.0) * fz]
         } else {
-            let pz = (slice_coord - 1.0).clamp(0.0, (side - 1) as f32);
+            let inv_log = 1.0 / (max_d / min_d).ln().max(1.0e-6);
+            let pz = ((d / min_d).ln() * inv_log * (side - 1) as f32).clamp(0.0, (side - 1) as f32);
             let k0 = (pz.floor() as u32).min(side - 2);
             let fz = (pz - k0 as f32).clamp(0.0, 1.0);
             let a = bilerp_slice(k0);

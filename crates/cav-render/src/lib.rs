@@ -18,6 +18,7 @@
 
 #![warn(missing_docs)]
 
+pub mod aerial;
 pub mod ao;
 pub mod atmosphere;
 pub mod camera;

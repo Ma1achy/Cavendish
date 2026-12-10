@@ -80,6 +80,15 @@ pub struct LookSpec {
     /// background clear byte for byte; does not shift any surface or colour-map legend colour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sky: bool,
+    /// Physically based aerial perspective on drawn world surfaces (`TASK-S21-29`,
+    /// `docs/research/atmosphere.md` §§1, 4.5): replaces the flat-horizon exponential distance fog
+    /// with Hillaire 2020's `32 × 32 × 32` exponentially spaced froxel volume (`1 m` to `32 km`) and
+    /// per-channel spherical transmittance (`colour = colour × T + π L_inscatter` in linear light
+    /// before the Khronos PBR Neutral curve), keeping `Daylight::fog_density` (`0.0` by default) as
+    /// an artist multiplier of the Mie aerosol scale. Off in the data look, so surfaces keep their
+    /// unattenuated data-look colours byte for byte.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aerial_perspective: bool,
 }
 
 impl LookSpec {
@@ -93,24 +102,33 @@ impl LookSpec {
             daylight: false,
             voxel_colour: false,
             sky: false,
+            aerial_perspective: false,
         }
     }
 
     /// The beauty look: every layer there is on. Its fields grow with the tasks of S21.
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { emitter_light: true, ambient_occlusion: true, daylight: true, voxel_colour: true, sky: true }
+        Self {
+            emitter_light: true,
+            ambient_occlusion: true,
+            daylight: true,
+            voxel_colour: true,
+            sky: true,
+            aerial_perspective: true,
+        }
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 5] {
+    pub fn layers(&self) -> [Layer; 6] {
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
             Layer { name: "daylight", on: self.daylight, shifts_colours: true },
             Layer { name: "voxel_colour", on: self.voxel_colour, shifts_colours: true },
             Layer { name: "sky", on: self.sky, shifts_colours: false },
+            Layer { name: "aerial_perspective", on: self.aerial_perspective, shifts_colours: true },
         ]
     }
 
@@ -179,18 +197,25 @@ mod tests {
         assert!(!LookSpec::beauty().is_data());
         assert_eq!(
             serde_json::to_string(&LookSpec::beauty()).unwrap(),
-            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true}"#
+            r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true,"aerial_perspective":true}"#
         );
         // Each layer writes only itself.
         let only = LookSpec { daylight: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&only).unwrap(), r#"{"daylight":true}"#);
         let sky_only = LookSpec { sky: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&sky_only).unwrap(), r#"{"sky":true}"#);
+        let aerial_only = LookSpec { aerial_perspective: true, ..LookSpec::data() };
+        assert_eq!(serde_json::to_string(&aerial_only).unwrap(), r#"{"aerial_perspective":true}"#);
     }
 
     #[test]
     fn both_looks_round_trip_and_an_old_file_reads_as_data() {
-        for look in [LookSpec::data(), LookSpec::beauty(), LookSpec { sky: true, ..LookSpec::data() }] {
+        for look in [
+            LookSpec::data(),
+            LookSpec::beauty(),
+            LookSpec { sky: true, ..LookSpec::data() },
+            LookSpec { aerial_perspective: true, ..LookSpec::data() },
+        ] {
             let text = serde_json::to_string(&look).unwrap();
             assert_eq!(serde_json::from_str::<LookSpec>(&text).unwrap(), look);
             let ron_text = ron::to_string(&look).unwrap();
@@ -232,6 +257,7 @@ mod tests {
         let beauty_badge = LookSpec::beauty().badge(true).expect("beauty shifts surface colours");
         assert!(beauty_badge.starts_with("lit: colours shifted"));
         assert!(!beauty_badge.contains("sky"), "{beauty_badge}");
+        assert!(beauty_badge.contains("aerial_perspective"), "{beauty_badge}");
         assert_eq!(LookSpec::beauty().badge(false), None);
         // Sky alone paints background pixels where nothing drew, so it never shifts a colour map.
         let sky_only = LookSpec { sky: true, ..LookSpec::data() };

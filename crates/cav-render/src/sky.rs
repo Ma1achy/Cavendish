@@ -25,11 +25,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::atmosphere::{
-    AerialCamera, Atmosphere, DEFAULT_AERIAL_MAX_DISTANCE_M, SkyViewLut, horizon_cos_f32,
+    AerialCamera, Atmosphere, DEFAULT_AERIAL_MAX_DISTANCE_M, SKY_VIEW_HEIGHT, SKY_VIEW_WIDTH, SkyViewLut,
+    altitude_along_ray_f32, horizon_cos_f32, ray_top_distance_f32,
 };
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
 
+use crate::aerial::{self, AerialUniform};
 use crate::atmosphere::AtmosphereGpu;
 use crate::camera::{Camera, scene_camera_altitude};
 use crate::daylight;
@@ -43,6 +45,14 @@ pub const UNIT_WHITE_PER_SR: f32 = std::f32::consts::PI;
 /// Minimum observer eye height above the ground surface for sky-dome evaluation, metres (`1.6 m`,
 /// human eye height, matching [`AerialCamera::default`]).
 pub const DEFAULT_OBSERVER_HEIGHT_M: f32 = 1.6;
+
+/// `SkyViewLut` row index (`85` of `0..100`, `~45°` above horizon) sampled across four cardinal
+/// azimuths to estimate diffuse sky irradiance on uncovered below-horizon ground (`SKY_DOME_ROW_45`
+/// in `sky.wgsl`).
+const SKY_DOME_ROW_45: u32 = 85;
+/// `C^1`-smooth angular horizon-haze blend scale `down² / (down² + SKY_HORIZ_BLEND²)` below
+/// `lat_horiz` (`SKY_HORIZ_BLEND` in `sky.wgsl`).
+const SKY_HORIZ_BLEND: f32 = 0.06;
 
 /// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass.
 #[must_use]
@@ -154,9 +164,17 @@ pub struct Sky {
     /// Optional explicit observer altitude above the planet/ground surface, metres (`None` derives
     /// it from [`observer_height_for_scene`]).
     pub observer_height_override_m: Option<f32>,
+    /// Whether uncovered background rays below the geometric horizon (`lat < lat_horiz`) include
+    /// the sunlit-and-skylit Lambertian ground bounce and smooth horizon haze blend (`true` by
+    /// default so finite `Patch` scenes never show a near-black void band below the horizon; `false`
+    /// serves as `AP-4(b)`'s failing control reproducing the bare air-chord void).
+    pub ground_bounce: bool,
     /// Shader fault control for `SKY-3` (`0` = physical ray reconstruction, `1` = mirror horizontal
     /// ray offset `sx -> -sx`).
     pub fault: u32,
+    /// Shader fault control for `AP-5` (`0` = physical froxel lookup, `1` = mirror horizontal
+    /// froxel coordinate `u -> 1 - u` in `aerial.wgsl`).
+    pub aerial_fault: u32,
 }
 
 impl Default for Sky {
@@ -168,7 +186,9 @@ impl Default for Sky {
             exposure_scale: 1.0,
             unit_white_per_sr_override: None,
             observer_height_override_m: None,
+            ground_bounce: true,
             fault: 0,
+            aerial_fault: 0,
         }
     }
 }
@@ -197,10 +217,37 @@ impl Sky {
         direction: [f32; 3],
         sun_direction: [f32; 3],
     ) -> [f32; 3] {
+        self.sample_linear_with_atmosphere(
+            &self.atmosphere,
+            sky_view,
+            observer_height_m,
+            direction,
+            sun_direction,
+        )
+    }
+
+    /// [`Self::sample_linear`] evaluated against an explicit effective [`Atmosphere`] (for example
+    /// [`Atmosphere::with_fog_density`] when `Daylight::fog_density > 0`).
+    #[must_use]
+    pub fn sample_linear_with_atmosphere(
+        &self,
+        atm: &Atmosphere,
+        sky_view: Option<&SkyViewLut>,
+        observer_height_m: f32,
+        direction: [f32; 3],
+        sun_direction: [f32; 3],
+    ) -> [f32; 3] {
         match (self.mode, sky_view) {
             (SkyMode::Atmosphere, Some(lut)) => {
                 let scale = self.lut_radiance_scale();
-                let raw = sample_sky_view_lut_twin(lut, &self.atmosphere, observer_height_m, direction);
+                let raw = sample_sky_view_lut_twin(
+                    lut,
+                    atm,
+                    observer_height_m,
+                    direction,
+                    sun_direction,
+                    self.ground_bounce,
+                );
                 raw.map(|v| v.max(0.0) * scale)
             }
             _ => self.analytic.sample(direction, sun_direction, self.exposure_scale),
@@ -348,7 +395,7 @@ impl SkyCamera {
     }
 }
 
-/// 128-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 192-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -368,6 +415,14 @@ pub struct SkyUniform {
     pub analytic_glow: [f32; 4],
     /// `[ground.r, ground.g, ground.b, fault]`.
     pub analytic_ground: [f32; 4],
+    /// `[ground_albedo.r, ground_albedo.g, ground_albedo.b, 0.0]`.
+    pub atmo_ground_albedo: [f32; 4],
+    /// `[t_sun_ground * max(mu_s, 0) / π (rgb), 0.0]`, `sr⁻¹`.
+    pub atmo_direct_over_pi: [f32; 4],
+    /// `[ext_sea_level (rgb, m⁻¹), 0.0]`.
+    pub atmo_ext_ground: [f32; 4],
+    /// `[r0 (m), dg0 (m²), sin_horiz, ground_bounce (1.0 or 0.0)]`.
+    pub atmo_horizon: [f32; 4],
 }
 
 impl SkyUniform {
@@ -375,11 +430,29 @@ impl SkyUniform {
     /// `sky.wgsl`.
     #[must_use]
     pub fn of(sky: &Sky, camera: &SkyCamera, sun_direction: [f32; 3], tone_map: bool) -> Self {
-        let ground_r = sky.atmosphere.ground_radius_m as f32;
-        let h_atm = (sky.atmosphere.top_radius_m - sky.atmosphere.ground_radius_m) as f32;
+        Self::of_with_atmosphere(sky, &sky.atmosphere, camera, sun_direction, tone_map)
+    }
+
+    /// [`Self::of`] lowered from an explicit effective [`Atmosphere`] (such as
+    /// [`Atmosphere::with_fog_density`]).
+    #[must_use]
+    pub fn of_with_atmosphere(
+        sky: &Sky,
+        atm: &Atmosphere,
+        camera: &SkyCamera,
+        sun_direction: [f32; 3],
+        tone_map: bool,
+    ) -> Self {
+        let ground_r = atm.ground_radius_m as f32;
+        let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
         let h0 = camera.observer_height_m.clamp(0.5, h_atm - 0.5);
-        let lat_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0).asin();
+        let r0 = ground_r + h0;
+        let dg0 = h0 * (2.0 * ground_r + h0);
+        let sin_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0);
+        let lat_horiz = sin_horiz.asin();
         let sun = normalise3(sun_direction);
+        let direct_over_pi = direct_sun_ground_over_pi(atm, sun);
+        let ext0 = atm.extinction_at_m(0.0).map(|v| v as f32);
         let inv_w = 1.0 / (camera.size[0].max(1) as f32);
         let inv_h = 1.0 / (camera.size[1].max(1) as f32);
         let mode_f = match sky.mode {
@@ -415,6 +488,15 @@ impl SkyUniform {
                 sky.analytic.ground[2],
                 sky.fault as f32,
             ],
+            atmo_ground_albedo: [
+                atm.ground_albedo[0] as f32,
+                atm.ground_albedo[1] as f32,
+                atm.ground_albedo[2] as f32,
+                0.0,
+            ],
+            atmo_direct_over_pi: [direct_over_pi[0], direct_over_pi[1], direct_over_pi[2], 0.0],
+            atmo_ext_ground: [ext0[0], ext0[1], ext0[2], 0.0],
+            atmo_horizon: [r0, dg0, sin_horiz, if sky.ground_bounce { 1.0 } else { 0.0 }],
         }
     }
 }
@@ -550,6 +632,25 @@ impl LutCacheKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AerialCamKey {
+    forward_bits: [u32; 3],
+    right_bits: [u32; 3],
+    up_bits: [u32; 3],
+    max_distance_bits: u32,
+}
+
+impl AerialCamKey {
+    fn of(cam: &AerialCamera) -> Self {
+        Self {
+            forward_bits: cam.forward.map(f32::to_bits),
+            right_bits: cam.right_scaled.map(f32::to_bits),
+            up_bits: cam.up_scaled.map(f32::to_bits),
+            max_distance_bits: cam.max_distance_m.to_bits(),
+        }
+    }
+}
+
 struct SkyUniformState {
     uniform: TrackedBuffer,
     _placeholder_lut: TrackedTexture,
@@ -559,13 +660,17 @@ struct SkyUniformState {
 struct SkyAtmosphereState {
     gpu: AtmosphereGpu,
     bind_group: wgpu::BindGroup,
+    aerial_uniform: TrackedBuffer,
+    aerial_bind_group: wgpu::BindGroup,
     last_key: Option<LutCacheKey>,
+    last_aerial_cam: Option<AerialCamKey>,
     atmo_fault: u32,
 }
 
-/// Persistent GPU resources for the beauty look's sky dome, lazily allocated on the first pane
-/// whose [`crate::look::ResolvedLook::sky`] is `true` so data-only renderers allocate `0` bytes of
-/// atmosphere lookup tables.
+/// Persistent GPU resources for the beauty look's sky dome and surface aerial perspective, lazily
+/// allocated on the first pane whose [`crate::look::ResolvedLook::sky`] or
+/// [`crate::look::ResolvedLook::aerial_perspective`] is `true` so data-only renderers allocate `0`
+/// bytes of atmosphere lookup tables.
 #[derive(Default)]
 pub struct SkyGpu {
     /// Sky configuration (`Atmosphere` / `Analytic`, medium, exposure scale and test controls).
@@ -584,12 +689,15 @@ impl std::fmt::Debug for SkyGpu {
     }
 }
 
-/// Per-pane camera, solar and tone-mapping inputs to [`SkyGpu::prepare`].
+/// Per-pane camera, solar, fog-density and layer inputs to [`SkyGpu::prepare`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SkyFrame {
     pub(crate) camera: SkyCamera,
     pub(crate) sun_direction: [f32; 3],
     pub(crate) tone_map: bool,
+    pub(crate) extra_fog_density: f32,
+    pub(crate) draw_sky: bool,
+    pub(crate) want_aerial: bool,
 }
 
 impl SkyGpu {
@@ -605,6 +713,7 @@ impl SkyGpu {
     pub fn invalidate_luts(&mut self) {
         if let Some(atmo) = &mut self.atmosphere_state {
             atmo.last_key = None;
+            atmo.last_aerial_cam = None;
         }
     }
 
@@ -615,17 +724,30 @@ impl SkyGpu {
             atmo.atmo_fault = fault;
             atmo.gpu.set_fault(fault);
             atmo.last_key = None;
+            atmo.last_aerial_cam = None;
         }
     }
 
-    /// Uploads [`SkyUniform`] and, in [`SkyMode::Atmosphere`], encodes the four LUT compute passes
-    /// into `encoder` whenever `(atmosphere, observer_height_m, sun_direction)` changed.
+    /// `@group(2)` aerial-perspective bind group for [`crate::world::WorldGpu::draw_with_aerial`]
+    /// when [`AtmosphereGpu`] is resident and [`SkyMode::Atmosphere`] is active.
+    #[must_use]
+    pub(crate) fn aerial_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        if self.sky.mode != SkyMode::Atmosphere {
+            return None;
+        }
+        self.atmosphere_state.as_ref().map(|a| &a.aerial_bind_group)
+    }
+
+    /// Uploads [`SkyUniform`] / [`AerialUniform`] and, in [`SkyMode::Atmosphere`], encodes the LUT
+    /// compute passes into `encoder` (`4` passes when medium/observer/sun changed, `1` `cs_aerial`
+    /// pass when only the camera frustum rotated and `want_aerial` is on, `0` when cached).
     ///
     /// Returns `(compute_passes_encoded, uniform_bytes_uploaded)`.
     pub(crate) fn prepare(
         &mut self,
         gpu: &Gpu,
         pipelines: &SkyPipelines,
+        aerial_layout: &wgpu::BindGroupLayout,
         encoder: &mut wgpu::CommandEncoder,
         frame: &SkyFrame,
         timing: &mut FrameTiming<'_>,
@@ -669,15 +791,25 @@ impl SkyGpu {
                 Some(SkyUniformState { uniform, _placeholder_lut: placeholder_lut, analytic_group });
         }
 
+        let effective_atm = self.sky.atmosphere.with_fog_density(f64::from(frame.extra_fog_density));
         let u_state = self.uniform_state.as_ref().expect("allocated above");
-        let u = SkyUniform::of(&self.sky, &frame.camera, frame.sun_direction, frame.tone_map);
-        tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
-        let mut bytes_uploaded = size_of::<SkyUniform>() as u64;
+        let mut bytes_uploaded = 0u64;
+        if frame.draw_sky {
+            let u = SkyUniform::of_with_atmosphere(
+                &self.sky,
+                &effective_atm,
+                &frame.camera,
+                frame.sun_direction,
+                frame.tone_map,
+            );
+            tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
+            bytes_uploaded += size_of::<SkyUniform>() as u64;
+        }
         let mut compute_passes = 0u64;
 
-        if self.sky.mode == SkyMode::Atmosphere {
+        if self.sky.mode == SkyMode::Atmosphere && (frame.draw_sky || frame.want_aerial) {
             if self.atmosphere_state.is_none() {
-                cav_prof::count!(work, "gpu.buffers_created", 1);
+                cav_prof::count!(work, "gpu.buffers_created", 2);
                 let atmo_gpu = AtmosphereGpu::new(gpu);
                 let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("sky atmosphere"),
@@ -690,29 +822,75 @@ impl SkyGpu {
                         },
                     ],
                 });
-                self.atmosphere_state =
-                    Some(SkyAtmosphereState { gpu: atmo_gpu, bind_group, last_key: None, atmo_fault: 0 });
+                let aerial_uniform = tracked::buffer(
+                    gpu,
+                    K::Globals,
+                    "aerial perspective uniform",
+                    size_of::<AerialUniform>() as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                );
+                let aerial_bind_group = aerial::make_bind_group(
+                    &gpu.device,
+                    aerial_layout,
+                    &aerial_uniform,
+                    atmo_gpu.aerial_perspective_view(),
+                );
+                self.atmosphere_state = Some(SkyAtmosphereState {
+                    gpu: atmo_gpu,
+                    bind_group,
+                    aerial_uniform,
+                    aerial_bind_group,
+                    last_key: None,
+                    last_aerial_cam: None,
+                    atmo_fault: 0,
+                });
             }
             let atmo = self.atmosphere_state.as_mut().expect("allocated above");
+            let aerial_cam = frame.camera.to_aerial_camera();
             let key = LutCacheKey::of(
-                &self.sky.atmosphere,
+                &effective_atm,
                 frame.camera.observer_height_m,
                 frame.sun_direction,
                 atmo.atmo_fault,
             );
+            let cam_key = AerialCamKey::of(&aerial_cam);
             if atmo.last_key != Some(key) {
-                let aerial_cam = frame.camera.to_aerial_camera();
                 atmo.gpu.rebuild_timed(
                     gpu,
                     encoder,
-                    &self.sky.atmosphere,
+                    &effective_atm,
                     &aerial_cam,
                     frame.sun_direction,
                     Some(timing),
                 );
                 atmo.last_key = Some(key);
+                atmo.last_aerial_cam = Some(cam_key);
                 compute_passes = 4;
                 bytes_uploaded += size_of::<crate::atmosphere::AtmosphereUniform>() as u64;
+            } else if frame.want_aerial && atmo.last_aerial_cam != Some(cam_key) {
+                atmo.gpu.rebuild_aerial_only_timed(
+                    gpu,
+                    encoder,
+                    &effective_atm,
+                    &aerial_cam,
+                    frame.sun_direction,
+                    Some(timing),
+                );
+                atmo.last_aerial_cam = Some(cam_key);
+                compute_passes = 1;
+                bytes_uploaded += size_of::<crate::atmosphere::AtmosphereUniform>() as u64;
+            }
+            if frame.want_aerial {
+                let au = AerialUniform::on(
+                    &effective_atm,
+                    frame.camera.size,
+                    frame.camera.observer_height_m,
+                    aerial_cam.max_distance_m,
+                    self.sky.lut_radiance_scale(),
+                    self.sky.aerial_fault,
+                );
+                tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
+                bytes_uploaded += size_of::<AerialUniform>() as u64;
             }
         }
 
@@ -733,20 +911,104 @@ impl SkyGpu {
     }
 }
 
-/// Exact `f32` CPU twin of `sample_sky_view_lut` in `sky.wgsl` (with the `dir.xy == 0` pole guard
-/// matching `cav_core::atmosphere::SkyViewLut::sample`).
+/// Direct horizontal solar irradiance at sea level divided by `π` (`T_sun(0, μ_s) · max(μ_s, 0) / π`,
+/// `sr⁻¹` per unit extraterrestrial solar irradiance), shared between [`SkyUniform::of_with_atmosphere`]
+/// and [`sample_sky_view_lut_twin`].
+fn direct_sun_ground_over_pi(atm: &Atmosphere, sun_direction: [f32; 3]) -> [f32; 3] {
+    let sun = normalise3(sun_direction);
+    let mu_s = sun[2];
+    if mu_s <= 0.0 {
+        return [0.0; 3];
+    }
+    const STEPS: u32 = 32;
+    let ground_r = atm.ground_radius_m as f32;
+    let top_r = atm.top_radius_m as f32;
+    let ray_len = ray_top_distance_f32(ground_r, top_r, 0.0, mu_s);
+    let dt = ray_len / STEPS as f32;
+    let mut tau = [0.0_f32; 3];
+    for s in 0..STEPS {
+        let t = (s as f32 + 0.5) * dt;
+        let h = altitude_along_ray_f32(ground_r, 0.0, mu_s, t);
+        let ext = atm.extinction_at_m(f64::from(h));
+        for c in 0..3 {
+            tau[c] += (ext[c] as f32) * dt;
+        }
+    }
+    let scale = mu_s / std::f32::consts::PI;
+    [(-tau[0]).exp() * scale, (-tau[1]).exp() * scale, (-tau[2]).exp() * scale]
+}
+
+/// Exact `f32` CPU twin of `sample_sky_view_lut` in `sky.wgsl` (including the `dir.xy == 0` pole
+/// guard and the below-horizon sunlit/skylit ground bounce + horizon haze blend).
 fn sample_sky_view_lut_twin(
     lut: &SkyViewLut,
     atm: &Atmosphere,
     observer_height_m: f32,
     direction: [f32; 3],
+    sun_direction: [f32; 3],
+    ground_bounce: bool,
 ) -> [f32; 3] {
-    let d = normalise3(direction);
-    if d[0] * d[0] + d[1] * d[1] <= 1.0e-20 {
-        let pole = [0.0, 0.0, if d[2] >= 0.0 { 1.0 } else { -1.0 }];
-        return lut.sample(atm, observer_height_m, pole);
+    let d_raw = normalise3(direction);
+    let d = if d_raw[0] * d_raw[0] + d_raw[1] * d_raw[1] <= 1.0e-20 {
+        [0.0, 0.0, if d_raw[2] >= 0.0 { 1.0 } else { -1.0 }]
+    } else {
+        d_raw
+    };
+    let mut raw_sr = lut.sample(atm, observer_height_m, d);
+
+    let ground_r = atm.ground_radius_m as f32;
+    let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+    let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+    let sin_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0);
+    let lat_horiz = sin_horiz.asin();
+    let lat = d[2].clamp(-1.0, 1.0).asin();
+
+    if lat < lat_horiz && ground_bounce {
+        let mut az = 0.0_f32;
+        if d[0] * d[0] + d[1] * d[1] > 1.0e-20 {
+            az = d[0].atan2(d[1]);
+            if az < 0.0 {
+                az += std::f32::consts::TAU;
+            }
+        }
+        let u = (az / std::f32::consts::TAU).clamp(0.0, 1.0);
+        let px = u * (SKY_VIEW_WIDTH - 1) as f32;
+        let i0 = (px.floor() as u32).min(SKY_VIEW_WIDTH - 2);
+        let fx = (px - i0 as f32).clamp(0.0, 1.0);
+        let half_h = SKY_VIEW_HEIGHT / 2;
+        let at = |ix: u32, iy: u32| lut.texels[(iy * SKY_VIEW_WIDTH + ix) as usize];
+
+        let h0_tex = at(i0, half_h);
+        let h1_tex = at(i0 + 1, half_h);
+        let horiz_sr: [f32; 3] = std::array::from_fn(|c| h0_tex[c] * (1.0 - fx) + h1_tex[c] * fx);
+
+        let d0 = at(0, SKY_DOME_ROW_45);
+        let d1 = at(50, SKY_DOME_ROW_45);
+        let d2 = at(100, SKY_DOME_ROW_45);
+        let d3 = at(150, SKY_DOME_ROW_45);
+        let mean_sky_sr: [f32; 3] = std::array::from_fn(|c| (d0[c] + d1[c] + d2[c] + d3[c]) * 0.25);
+
+        let direct_over_pi = direct_sun_ground_over_pi(atm, sun_direction);
+        let albedo = atm.ground_albedo.map(|v| v as f32);
+        let ground_lit_sr: [f32; 3] =
+            std::array::from_fn(|c| albedo[c] * (direct_over_pi[c] + mean_sky_sr[c]));
+
+        let r0 = ground_r + h0;
+        let dg0 = h0 * (2.0 * ground_r + h0);
+        let rmu = r0 * d[2];
+        let disc = (rmu * rmu - dg0).max(0.0);
+        let d_chord = dg0 / (-rmu + disc.sqrt()).max(1.0e-6);
+        let ext0 = atm.extinction_at_m(0.0).map(|v| v as f32);
+        let t_chord = ext0.map(|e| (-e * d_chord).exp());
+        let chord_sr: [f32; 3] = std::array::from_fn(|c| raw_sr[c] + t_chord[c] * ground_lit_sr[c]);
+
+        let down = (sin_horiz - d[2]).max(0.0);
+        let d2_down = down * down;
+        let w_ground = d2_down / (d2_down + SKY_HORIZ_BLEND * SKY_HORIZ_BLEND);
+        raw_sr = std::array::from_fn(|c| horiz_sr[c] * (1.0 - w_ground) + chord_sr[c] * w_ground);
     }
-    lut.sample(atm, observer_height_m, d)
+
+    raw_sr
 }
 
 #[inline]
@@ -795,6 +1057,7 @@ mod tests {
             ("PI", std::f32::consts::PI),
             ("TAU", std::f32::consts::TAU),
             ("FRAC_PI_2", std::f32::consts::FRAC_PI_2),
+            ("SKY_HORIZ_BLEND", SKY_HORIZ_BLEND),
             ("TONE_KNEE", daylight::TONE_KNEE),
             ("TONE_OFFSET", daylight::TONE_OFFSET),
             ("TONE_DARK", daylight::TONE_DARK),
@@ -808,19 +1071,24 @@ mod tests {
                 .and_then(|v| v.trim().trim_end_matches(';').parse::<f32>().ok())
                 .is_some_and(|got| (got - want).abs() < 1.0e-6)
         });
-        let uint_ok = [("SKY_W", SKY_VIEW_WIDTH), ("SKY_H", SKY_VIEW_HEIGHT)].iter().all(|(name, want)| {
-            wgsl.lines()
-                .find(|l| l.starts_with(&format!("const {name}:")))
-                .and_then(|l| l.split('=').nth(1))
-                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
-                .is_some_and(|got| got == *want)
-        });
+        let uint_ok =
+            [("SKY_W", SKY_VIEW_WIDTH), ("SKY_H", SKY_VIEW_HEIGHT), ("SKY_DOME_ROW_45", SKY_DOME_ROW_45)]
+                .iter()
+                .all(|(name, want)| {
+                    wgsl.lines()
+                        .find(|l| l.starts_with(&format!("const {name}:")))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|v| {
+                            v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok()
+                        })
+                        .is_some_and(|got| got == *want)
+                });
         float_ok && uint_ok && wgsl.contains("6.25 * darkest * darkest")
     }
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 8 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 12 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert!(wgsl_constants_agree(wgsl));
@@ -1091,5 +1359,90 @@ mod tests {
             "SKY-2(e) worst f32 ray reprojection error across all views & sizes: {worst_px_err:.3e} px"
         );
         assert!((fx - 299.5).abs() < 0.01 && (fx - 20.5).abs() > 250.0);
+    }
+
+    /// AP-4(b): uncovered background rays below the geometric horizon (`lat < lat_horiz`) on finite
+    /// `Patch` worlds (`town`, `town-colour`, `thin3d`, pinned to `h0 = 1.6 m`) join continuously
+    /// across `lat_horiz +/- 1e-3` rad (`jump < 2e-3` unit whites) and retain daytime lit-ground +
+    /// horizon haze luminance `>= 0.05` unit whites across `[-45 deg, 0 deg]`.
+    /// Control: disabling `ground_bounce` (`false`, the bare air-chord integral of `TASK-S21-04`)
+    /// collapses to `< 0.002` unit whites at `-15 deg` and steps by `> 0.08` unit whites across
+    /// `lat_horiz`.
+    #[test]
+    fn ap4_below_horizon_ground_bounce_eliminates_void_band_and_stays_continuous() {
+        let sky = Sky::default();
+        let h0 = DEFAULT_OBSERVER_HEIGHT_M;
+        let sun = daylight::Daylight::BEAUTY.sun_direction;
+        let cam = AerialCamera::default();
+        let luts = AtmosphereLuts::build(&sky.atmosphere, &cam, sun);
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+
+        let ground_r = sky.atmosphere.ground_radius_m as f32;
+        let lat_horiz_deg = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0).asin().to_degrees();
+        let eps_deg = 1.0e-3_f32.to_degrees();
+
+        // 1. Direct C^0 continuity right across `lat_horiz + 1e-3` rad vs `lat_horiz - 1e-3` rad.
+        let mut worst_horiz_jump = 0.0_f32;
+        for az_deg in [0.0_f32, 90.0, 180.0, 220.0, 310.0] {
+            let just_above = sky.sample_linear(
+                Some(&luts.sky_view),
+                h0,
+                dir_from_angles(lat_horiz_deg + eps_deg, az_deg),
+                sun,
+            );
+            let just_below = sky.sample_linear(
+                Some(&luts.sky_view),
+                h0,
+                dir_from_angles(lat_horiz_deg - eps_deg, az_deg),
+                sun,
+            );
+            for c in 0..3 {
+                let jump = (just_above[c] - just_below[c]).abs();
+                worst_horiz_jump = worst_horiz_jump.max(jump);
+                assert!(
+                    jump < 2.0e-3,
+                    "horizon jump at az={az_deg} ch {c}: above={just_above:?} vs below={just_below:?} (jump={jump})"
+                );
+            }
+        }
+
+        // 2. No near-black void band anywhere in `[-45 deg, 0 deg]` in daytime clear air.
+        let mut min_below_luma = f32::INFINITY;
+        for elev_deg in [-0.2_f32, -1.0, -3.0, -8.0, -15.0, -25.0, -45.0] {
+            for az_deg in [40.0_f32, 130.0, 220.0, 310.0] {
+                let rgb = sky.sample_linear(Some(&luts.sky_view), h0, dir_from_angles(elev_deg, az_deg), sun);
+                let y = luma(rgb);
+                min_below_luma = min_below_luma.min(y);
+                assert!(
+                    y >= 0.05,
+                    "below-horizon void at elev={elev_deg}, az={az_deg}: {rgb:?} (luma={y} < 0.05)"
+                );
+            }
+        }
+
+        // Control: disabling `ground_bounce` drops `-15 deg` luma below `0.002` unit whites and
+        // creates a `> 0.08` unit-white cliff across `lat_horiz +/- 1e-3` rad.
+        let no_bounce = Sky { ground_bounce: false, ..sky };
+        let void_15 = no_bounce.sample_linear(Some(&luts.sky_view), h0, dir_from_angles(-15.0, 90.0), sun);
+        let void_below = no_bounce.sample_linear(
+            Some(&luts.sky_view),
+            h0,
+            dir_from_angles(lat_horiz_deg - eps_deg, 90.0),
+            sun,
+        );
+        let sky_above = no_bounce.sample_linear(
+            Some(&luts.sky_view),
+            h0,
+            dir_from_angles(lat_horiz_deg + eps_deg, 90.0),
+            sun,
+        );
+        let cliff = (sky_above[2] - void_below[2]).abs();
+        eprintln!(
+            "AP-4(b) below-horizon sky: worst_horiz_jump={worst_horiz_jump:.3e}, min_below_luma={min_below_luma:.4} \
+             (control no-bounce @ -15 deg luma={:.5}, horizon cliff={cliff:.4})",
+            luma(void_15)
+        );
+        assert!(luma(void_15) < 0.002, "control must collapse to near-black void, got {void_15:?}");
+        assert!(cliff > 0.08, "control must step across horizon by > 0.08 unit whites, got {cliff}");
     }
 }

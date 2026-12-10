@@ -2,18 +2,22 @@
 
 **Example to read:** `cav_core::atmosphere` (`crates/cav-core/src/atmosphere.rs`,
 `crates/cav-core/src/atmosphere/reference.rs`, `crates/cav-core/src/atmosphere/tests.rs`),
-`cav_sim::atmosphere` (`crates/cav-sim/src/atmosphere.rs`), and `cav_render::atmosphere`
+`cav_sim::atmosphere` (`crates/cav-sim/src/atmosphere.rs`), `cav_render::atmosphere`
 (`crates/cav-render/src/atmosphere.rs`, `crates/cav-render/src/atmosphere.wgsl`,
-`crates/cav-render/tests/gpu_atmosphere.rs`). The daytime sanity fixture is
+`crates/cav-render/tests/gpu_atmosphere.rs`), and `cav_render::aerial`
+(`crates/cav-render/src/aerial.rs`, `crates/cav-render/src/aerial.wgsl`,
+`crates/cav-render/tests/gpu_aerial.rs`). The daytime sanity fixture is
 `crates/cav-core/tests/fixtures/sky/hosek_wilkie_200.csv`, generated offline by
 `scripts/hosek_wilkie_fixture.py`. The design is `docs/research/atmosphere.md` §1.2–1.4, §4 and §10;
-the record is `docs/slices/S21/TASK-S21-28-report.md`.
+the records are `docs/slices/S21/TASK-S21-28-report.md` and `docs/slices/S21/TASK-S21-29-report.md`.
 
 **One medium across clear air, haze and fog.** Clear air, haze, mist and weather share one spherical
 participating medium (`Atmosphere`, authored as `AtmosphereSpec`): Rayleigh molecules, Mie aerosols
-derived from Koschmieder meteorological visibility at 550 nm (`mie_from_visibility_m()`), and a
-stratospheric ozone tent over a Lambertian ground. Do not add a separate distance-blend fog colour
-beside it.
+derived from Koschmieder meteorological visibility at 550 nm (`mie_from_visibility_m()`, with the
+artist `fog_density` multiplier folded in via `Atmosphere::with_fog_density`), and a stratospheric
+ozone tent over a Lambertian ground, sampled across exponentially spaced `1 m … 32 km` froxel depth
+slices (`AERIAL_MIN_DISTANCE_M`, `AerialPerspectiveLut::slice_distance_m`). Do not add a separate
+distance-blend fog colour beside it.
 
 ## The rules
 

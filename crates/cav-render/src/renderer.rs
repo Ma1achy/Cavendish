@@ -784,12 +784,17 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let mut sky_lock =
-            draw_sky.then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let want_aerial = look.aerial_perspective && world.is_some();
+        let mut sky_lock = (draw_sky || want_aerial)
+            .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
             .or_else(|| {
-                sky_lock.as_ref().map(|sg| {
-                    sg.sky.horizon_clear_colour(camera.forward.to_f32(), sun_direction, look.daylight)
+                draw_sky.then(|| {
+                    sky_lock.as_ref().expect("locked").sky.horizon_clear_colour(
+                        camera.forward.to_f32(),
+                        sun_direction,
+                        look.daylight,
+                    )
                 })
             })
             .or_else(|| world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
@@ -842,17 +847,27 @@ impl Renderer {
         // the GPU has finished, never waits for it.
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
+        let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
+            world.map_or(0.0, |(gw, _)| gw.daylight.fog_density.max(0.0))
+        } else {
+            0.0
+        };
         let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
             let obs_h = sg.sky.observer_height_m(scene, camera);
             let sky_frame = crate::sky::SkyFrame {
                 camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
                 sun_direction,
                 tone_map: look.daylight,
+                extra_fog_density,
+                draw_sky,
+                want_aerial,
             };
-            sg.prepare(gpu, &self.sky, &mut encoder, &sky_frame, &mut timing)
+            sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, &sky_frame, &mut timing)
         } else {
             (0, 0)
         };
+        let aerial_group =
+            want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
         if let Some((gpu_world, draw)) = world {
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
@@ -915,7 +930,8 @@ impl Renderer {
             let chunks_start = timing.mark(&mut pass);
             let mut chunks_end = None;
             if let Some((gpu_world, draw)) = world {
-                chunks_end = gpu_world.draw(&self.world, &mut pass, draw, &mut timing);
+                chunks_end =
+                    gpu_world.draw_with_aerial(&self.world, &mut pass, draw, aerial_group, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             let lines_start = timing.mark(&mut pass);
@@ -926,8 +942,8 @@ impl Renderer {
                 pass.set_vertex_buffer(0, lines.slice(..bytes));
                 pass.draw(0..6, 0..things.lines.len() as u32);
             }
-            let sky_start = sky_lock.as_ref().and_then(|_| timing.mark(&mut pass));
-            if let Some(sg) = sky_lock.as_ref() {
+            let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
+            if draw_sky && let Some(sg) = sky_lock.as_ref() {
                 sg.draw(&self.sky, &mut pass);
             }
             timing.statistics_end(&mut pass);
@@ -935,7 +951,7 @@ impl Renderer {
             timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
             timing.between("gpu.scene.chunks", chunks_start, chunks_end);
             timing.between("gpu.scene.bricks", chunks_end, lines_start);
-            if sky_lock.is_some() {
+            if draw_sky {
                 timing.between("gpu.scene.lines", lines_start, sky_start);
                 timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
             } else {

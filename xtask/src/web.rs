@@ -66,7 +66,14 @@ const WGSL_MODULES: [(&str, &[&str]); 9] = [
     ("depth_resolve", &["depth_resolve.wgsl"]),
     (
         "world_render",
-        &["world_render.wgsl", "ao.wgsl", "daylight.wgsl", "light_fetch.wgsl", "voxel_colour.wgsl"],
+        &[
+            "world_render.wgsl",
+            "ao.wgsl",
+            "daylight.wgsl",
+            "light_fetch.wgsl",
+            "voxel_colour.wgsl",
+            "aerial.wgsl",
+        ],
     ),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
     ("world_cull", &["world_cull.wgsl"]),
