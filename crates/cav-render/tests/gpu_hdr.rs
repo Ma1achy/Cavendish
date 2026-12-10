@@ -391,7 +391,7 @@ fn gpu_t_hdr2_emitter_msaa_edge_matches_display_route_within_two_codes_and_resol
             sun_colour: [9.8, 9.8, 9.8],
             sky: [0.2, 0.2, 0.2],
             ground: [0.2, 0.2, 0.2],
-            horizon: [0.16, 0.16, 0.16],
+            horizon: [0.02, 0.02, 0.05],
             fog_density: 0.0,
         },
     );
@@ -475,8 +475,9 @@ fn gpu_t_hdr2_emitter_msaa_edge_matches_display_route_within_two_codes_and_resol
         }
     }
     assert!(
-        exact_265_count > 0,
-        "expected 1-of-4 MSAA edge pixels to resolve plain linear average 2.65 in 1x Rgba16Float"
+        exact_265_count >= 8,
+        "expected >= 8 1-of-4 MSAA edge pixels to resolve plain linear average 2.65 in 1x Rgba16Float, \
+         got {exact_265_count}"
     );
 
     // 3. Paired failing control (`HdrControl::AverageBeforeTone`): averaging the 4 HDR samples

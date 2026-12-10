@@ -40,7 +40,7 @@ struct SkyUniform {
     analytic_zenith: vec4<f32>,
     // [horizon.r, horizon.g, horizon.b, mode (0 = Atmosphere, 1 = Analytic)]
     analytic_horizon: vec4<f32>,
-    // [solar_glow.r, solar_glow.g, solar_glow.b, tone_map (1 = Khronos PBR Neutral)]
+    // [solar_glow.r, solar_glow.g, solar_glow.b, tone_map (0 = raw, 1 = in-shader Khronos PBR Neutral, 2 = HDR route pre-tone linear)]
     analytic_glow: vec4<f32>,
     // [ground.r, ground.g, ground.b, fault (1 = negate horizontal ray offset)]
     analytic_ground: vec4<f32>,
