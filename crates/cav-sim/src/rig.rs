@@ -1,8 +1,10 @@
-//! Walkers: an articulated figure on per-bone voxel trees (TASK-S6-02; `docs/slices/S6.md` §2).
+//! Walkers and swaying trees: an articulated figure or beam hierarchy on per-bone voxel trees
+//! (TASK-S6-02, TASK-S6-30; `docs/slices/S6.md` §2, `docs/research/sway.md` §2.2).
 //!
 //! A body with a [`RigSpec`] is a skeleton. Each [`BoneSpec`] has a joint (its `head`), a
 //! parent, a part (a [`ShapeSpec`], voxelised once into a tree in the bone's own frame) and a
-//! mass. A [`Gait`] turns the bones as closed-form sinusoids in time, and
+//! mass. A [`Gait`] turns the bones as closed-form sinusoids in time (`Walk` for a stepping
+//! figure, `Sway` for steady-state modal beam response to [`cav_core::wind::AnalyticWind`]), and
 //! [`RigSpec::transforms`] composes them down the skeleton (forward kinematics).
 //!
 //! **One source.** The read takes the walker as one source ([`Rigged`]): every bone's tree is a
@@ -42,6 +44,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::materials::MaterialSpec;
 use crate::{Poses, Representation, ShapeSpec};
+
+pub mod sway;
+
+pub use sway::{
+    BendingMode, ChainBeamSpec, DEFAULT_AIR_DENSITY_KG_PER_M3, DEFAULT_BASE_STIFFNESS_FACTOR,
+    DEFAULT_SWAY_MODES, MAX_SWAY_MODES, SwayJointSpec, SwaySpec, SwayWindProfile, SwayWindSpec, chain_modes,
+    chain_modes_with,
+};
 
 /// The most bones a rig has.
 pub const MAX_BONES: usize = 64;
@@ -122,6 +132,10 @@ pub enum Gait {
         /// The clip's name.
         name: String,
     },
+    /// Closed-form modal beam sway driven by [`cav_core::wind::AnalyticWind`] (`TASK-S6-30`,
+    /// `docs/research/sway.md` §2.2): each joint turns as a sum of steady-state harmonic mode
+    /// responses with portable trig and no time-stepping solver.
+    Sway(Box<SwaySpec>),
 }
 
 impl Gait {
@@ -246,22 +260,38 @@ impl RigSpec {
             .fold(0.0_f64, f64::max)
     }
 
-    /// Whether any bone ever moves from its rest pose: a stepping gait.
+    /// Whether any bone ever moves from its rest pose: a stepping gait with swings, or an active
+    /// modal wind sway.
     #[must_use]
     pub fn is_moving(&self) -> bool {
-        matches!(self.gait, Gait::Walk { ref swing, .. } if !swing.is_empty())
+        match &self.gait {
+            Gait::Walk { swing, .. } => !swing.is_empty(),
+            Gait::Sway(_) => self.compiled().is_ok_and(|c| c.is_moving()),
+            Gait::Still | Gait::Clip { .. } => false,
+        }
     }
 
-    /// The fastest swing, hertz: 0 for a rig that does not move. The walker's comb is at
-    /// multiples of this and the stride cycle ([`Gait`]).
+    /// The fastest swing or gust harmonic driving the rig, hertz: 0 for a rig that does not move.
+    /// A walker's comb is at multiples of this and the stride cycle ([`Gait`]).
     #[must_use]
     pub fn frequency(&self) -> f64 {
         match &self.gait {
             Gait::Walk { step_frequency, swing, .. } => {
                 swing.iter().map(|s| f64::from(s.harmonic)).fold(0.0, f64::max) * 0.5 * step_frequency
             }
-            _ => 0.0,
+            Gait::Sway(_) => self.compiled().map_or(0.0, |c| c.frequency()),
+            Gait::Still | Gait::Clip { .. } => 0.0,
         }
+    }
+
+    /// Precompiles parent links and any [`Gait::Sway`] beam modes and gust response tables once, so
+    /// repeated pose evaluations across quadrature nodes or frames perform no matrix solves and
+    /// return the exact bits of [`Self::transforms`] and [`Self::bone_pose`].
+    ///
+    /// # Errors
+    /// When the skeleton's parent links or [`Gait::Sway`] parameters are invalid, in words.
+    pub fn compiled(&self) -> Result<CompiledRig, String> {
+        CompiledRig::new(self)
     }
 
     /// The swings' turn of every bone at `t`, in the bone's parent's frame at rest: the gait's
@@ -270,6 +300,11 @@ impl RigSpec {
     #[must_use]
     pub fn local_turns(&self, t: impl Into<Time>) -> Vec<Quat> {
         let t = t.into();
+        if matches!(self.gait, Gait::Sway(_)) {
+            return self
+                .compiled()
+                .map_or_else(|_| vec![Quat::IDENTITY; self.bones.len()], |c| c.local_turns(t));
+        }
         (0..self.bones.len()).map(|i| self.local_turn(i, t)).collect()
     }
 
@@ -281,16 +316,11 @@ impl RigSpec {
     #[must_use]
     pub fn local_turn(&self, i: usize, t: Time) -> Quat {
         let name = &self.bones[i].name;
-        let Gait::Walk { step_frequency, swing, .. } = &self.gait else { return Quat::IDENTITY };
-        let mut out = Quat::IDENTITY;
-        for s in swing.iter().filter(|s| &s.bone == name) {
-            // sin(2π·(h·f/2)·t + φ): the frequency's phase is reduced exactly from the instant.
-            let cycle = turns(0.5 * f64::from(s.harmonic) * step_frequency, t) + in_turns(s.phase);
-            let angle = in_turns(s.amplitude) * sin_turns(cycle);
-            let q = Quat::from_axis_turns(Vec3::from_array(s.axis), angle);
-            out = if out.is_identity() { q } else { out.mul(q) };
+        match &self.gait {
+            Gait::Walk { step_frequency, swing, .. } => walk_local_turn(name, *step_frequency, swing, t),
+            Gait::Sway(_) => self.compiled().map_or(Quat::IDENTITY, |c| c.local_turn(i, t)),
+            Gait::Still | Gait::Clip { .. } => Quat::IDENTITY,
         }
-        out
     }
 
     /// Forward kinematics: every bone's pose at `t`, the map from the rest frame to the body's
@@ -327,6 +357,11 @@ impl RigSpec {
     /// When there is no bone `i`.
     #[must_use]
     pub fn bone_pose_with(&self, parents: &[Option<usize>], i: usize, t: Time) -> Pose {
+        if matches!(self.gait, Gait::Sway(_))
+            && let Ok(compiled) = self.compiled()
+        {
+            return compiled.bone_pose(i, t);
+        }
         let mut chain = vec![i];
         while let Some(p) = parents[*chain.last().expect("a chain")] {
             chain.push(p);
@@ -498,8 +533,184 @@ impl RigSpec {
                     }
                 }
             }
+            Gait::Sway(sway) => {
+                sway.validate(&format!("{at}.gait.Sway"), &self.bones)?;
+            }
         }
         Ok(())
+    }
+}
+
+fn walk_local_turn(name: &str, step_frequency: f64, swing: &[Swing], t: Time) -> Quat {
+    let mut out = Quat::IDENTITY;
+    for s in swing.iter().filter(|s| s.bone == name) {
+        // sin(2π·(h·f/2)·t + φ): the frequency's phase is reduced exactly from the instant.
+        let cycle = turns(0.5 * f64::from(s.harmonic) * step_frequency, t) + in_turns(s.phase);
+        let angle = in_turns(s.amplitude) * sin_turns(cycle);
+        let q = Quat::from_axis_turns(Vec3::from_array(s.axis), angle);
+        out = if out.is_identity() { q } else { out.mul(q) };
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum CompiledGait {
+    Still,
+    Walk { step_frequency: f64, swing: Vec<Swing> },
+    Sway(Box<sway::CompiledSway>),
+}
+
+/// A [`RigSpec`] with its parent indices and any [`Gait::Sway`] modal beam response precompiled
+/// once (`TASK-S6-30`), evaluating poses at any [`Time`] without allocations or matrix solves.
+#[derive(Clone, Debug)]
+pub struct CompiledRig {
+    bones: Vec<BoneSpec>,
+    parents: Vec<Option<usize>>,
+    gait: CompiledGait,
+}
+
+impl CompiledRig {
+    fn new(rig: &RigSpec) -> Result<Self, String> {
+        if rig.bones.is_empty() || rig.bones.len() > MAX_BONES {
+            return Err(format!("rig.bones: {} bones; a rig has from 1 to {MAX_BONES}", rig.bones.len()));
+        }
+        let parents = rig.parents();
+        for (i, bone) in rig.bones.iter().enumerate() {
+            if i == 0 && bone.parent.is_some() {
+                return Err("rig.bones[0].parent: the first bone is the root and has no parent".into());
+            }
+            if i > 0 && parents[i].is_none() {
+                return Err(format!(
+                    "rig.bones[{i}].parent: bone `{}` needs a valid earlier parent",
+                    bone.name
+                ));
+            }
+        }
+        let gait = match &rig.gait {
+            Gait::Still => CompiledGait::Still,
+            Gait::Clip { name } => {
+                return Err(format!(
+                    "rig.gait.Clip: clip `{name}`; clips come with the glTF import (TASK-S6-17) and are not read yet"
+                ));
+            }
+            Gait::Walk { step_frequency, swing, .. } => {
+                CompiledGait::Walk { step_frequency: *step_frequency, swing: swing.clone() }
+            }
+            Gait::Sway(sway) => {
+                CompiledGait::Sway(Box::new(sway::CompiledSway::build(&rig.bones, &parents, sway)?))
+            }
+        };
+        Ok(Self { bones: rig.bones.clone(), parents, gait })
+    }
+
+    /// Whether any bone ever departs from its rest pose.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        match &self.gait {
+            CompiledGait::Still => false,
+            CompiledGait::Walk { swing, .. } => !swing.is_empty(),
+            CompiledGait::Sway(sway) => sway.is_moving(),
+        }
+    }
+
+    /// Highest driving frequency in hertz (`0.0` when still).
+    #[must_use]
+    pub fn frequency(&self) -> f64 {
+        match &self.gait {
+            CompiledGait::Still => 0.0,
+            CompiledGait::Walk { step_frequency, swing } => {
+                swing.iter().map(|s| f64::from(s.harmonic)).fold(0.0, f64::max) * 0.5 * step_frequency
+            }
+            CompiledGait::Sway(sway) => sway.highest_frequency_hz(),
+        }
+    }
+
+    /// Precomputed along-wind natural bending modes (sorted ascending by frequency), or `None` when
+    /// the gait is not [`Gait::Sway`].
+    #[must_use]
+    pub fn sway_modes(&self) -> Option<&[BendingMode]> {
+        match &self.gait {
+            CompiledGait::Sway(sway) => Some(sway.along_wind_modes()),
+            _ => None,
+        }
+    }
+
+    /// Precomputed cross-wind natural bending modes (sorted ascending by frequency), or `None` when
+    /// the gait is not [`Gait::Sway`].
+    #[must_use]
+    pub fn sway_cross_modes(&self) -> Option<&[BendingMode]> {
+        match &self.gait {
+            CompiledGait::Sway(sway) => Some(sway.cross_wind_modes()),
+            _ => None,
+        }
+    }
+
+    /// Bone `i`'s own relative turn at `t`, before composition with its ancestors.
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn local_turn(&self, i: usize, t: Time) -> Quat {
+        let name = &self.bones[i].name;
+        match &self.gait {
+            CompiledGait::Still => Quat::IDENTITY,
+            CompiledGait::Walk { step_frequency, swing } => walk_local_turn(name, *step_frequency, swing, t),
+            CompiledGait::Sway(sway) => sway.local_turn(i, t),
+        }
+    }
+
+    /// Every bone's own relative turn at `t`, bit-identical to [`RigSpec::local_turns`].
+    #[must_use]
+    pub fn local_turns(&self, t: impl Into<Time>) -> Vec<Quat> {
+        let t = t.into();
+        match &self.gait {
+            CompiledGait::Still => vec![Quat::IDENTITY; self.bones.len()],
+            CompiledGait::Walk { .. } => (0..self.bones.len()).map(|i| self.local_turn(i, t)).collect(),
+            CompiledGait::Sway(sway) => sway.local_turns(t),
+        }
+    }
+
+    /// Forward kinematics of all bones at `t`, bit-identical to [`RigSpec::transforms`].
+    #[must_use]
+    pub fn transforms(&self, t: impl Into<Time>) -> Vec<Pose> {
+        let local = self.local_turns(t);
+        let mut poses: Vec<Pose> = Vec::with_capacity(self.bones.len());
+        for (i, bone) in self.bones.iter().enumerate() {
+            let head = Vec3::from_array(bone.head);
+            poses.push(compose(self.parents[i].map(|p| poses[p]), local[i], head));
+        }
+        poses
+    }
+
+    /// Bone `i`'s pose at `t` from its ancestors alone, bit-identical to [`RigSpec::bone_pose`].
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn bone_pose(&self, i: usize, t: impl Into<Time>) -> Pose {
+        let t = t.into();
+        let mut chain = [0usize; MAX_BONES];
+        let mut depth = 1usize;
+        chain[0] = i;
+        while let Some(p) = self.parents[chain[depth - 1]] {
+            chain[depth] = p;
+            depth += 1;
+        }
+        let mut pose: Option<Pose> = None;
+        for &k in chain[..depth].iter().rev() {
+            pose = Some(compose(pose, self.local_turn(k, t), Vec3::from_array(self.bones[k].head)));
+        }
+        pose.expect("a root")
+    }
+
+    /// Where bone `i`'s part's centre sits at `t`, in the body's frame, metres.
+    ///
+    /// # Panics
+    /// When there is no bone `i`.
+    #[must_use]
+    pub fn centre_at(&self, i: usize, t: impl Into<Time>) -> Vec3 {
+        let pose = self.bone_pose(i, t);
+        place(&pose, Vec3::from_array(self.bones[i].centre))
     }
 }
 
@@ -561,8 +772,7 @@ impl Rigged {
         exists: (Time, Time),
         breaks: &[Time],
     ) -> Result<Self, String> {
-        let rig = Arc::new(rig.clone());
-        let parents = Arc::new(rig.parents());
+        let compiled = Arc::new(rig.compiled()?);
         let mut bones = Vec::with_capacity(rig.bones.len());
         let mut cubes = 0;
         let mut masses = Vec::with_capacity(rig.bones.len());
@@ -575,9 +785,9 @@ impl Rigged {
                 ));
             }
             masses.push(tree.body().mass);
-            let (r, p, up) = (Arc::clone(&rig), Arc::clone(poses), Arc::clone(&parents));
+            let (c, p) = (Arc::clone(&compiled), Arc::clone(poses));
             let position: Place = Box::new(move |t| {
-                let at = r.centre_with(&up, i, t);
+                let at = c.centre_at(i, t);
                 let body = p.pose(n, t);
                 if body.rotation.is_identity() {
                     body.position + at
@@ -593,10 +803,10 @@ impl Rigged {
             } else {
                 TreeBody::read_as(&tree, bone.part.representation.core(), position)
             };
-            let (r, p, up) = (Arc::clone(&rig), Arc::clone(poses), Arc::clone(&parents));
+            let (c, p) = (Arc::clone(&compiled), Arc::clone(poses));
             source = source.turned(move |t| {
                 let body = p.rotation(n, t);
-                let own = r.bone_pose_with(&up, i, t).rotation;
+                let own = c.bone_pose(i, t).rotation;
                 if own.is_identity() {
                     body
                 } else if body.is_identity() {

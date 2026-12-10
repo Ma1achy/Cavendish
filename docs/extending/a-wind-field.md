@@ -39,8 +39,11 @@ same trait so moving structures take their relative velocity through one interfa
    log-bin's variance so single-seed band energy and multi-seed FFT periodograms match the target
    within the stated tolerance (`wnd2a_modal_quadrature_matches_kaimal_within_five_percent`,
    `wnd2b_time_series_fft_psd_matches_kaimal_within_five_percent`).
-3. For steady-state modal consumers (`AnalyticWind::u_harmonics`, `AnalyticWind::harmonic_phase_turns`),
-   keep harmonic frequencies, amplitudes and frozen-turbulence wavenumbers accessible without
-   stepping (`wnd3_frozen_turbulence_advection_delay_and_crosswind_coherence`).
+3. For steady-state modal consumers (`AnalyticWind::u_harmonics`, `AnalyticWind::v_harmonics`,
+   `AnalyticWind::harmonic_phase_turns`, consumed by `Gait::Sway` and `SwaySpec` in
+   `crates/cav-sim/src/rig/sway.rs` and checked by
+   `swy4_seekable_scrub_order_threads_time_spans_sdof_response_and_taylor_advection` in
+   `crates/cav-sim/tests/sway.rs`), keep harmonic frequencies, amplitudes and frozen-turbulence
+   wavenumbers accessible without stepping (`wnd3_frozen_turbulence_advection_delay_and_crosswind_coherence`).
 4. Pre-register the pass criterion and its failing control arm in the slice report before measuring,
    then run `cargo test -p cav-core --lib wind::` and `cargo test -p xtask`.
