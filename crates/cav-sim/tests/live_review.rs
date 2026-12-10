@@ -1023,22 +1023,7 @@ fn material_weighed_live_bodies_use_their_material_mass_everywhere() {
     // Control 2: a zero-mass material body (zero-density custom material, or empty Sampled shape)
     // on a stepped law is refused in validate_scene and never produces NaN in Poses or BodySpec::pose.
     let mut zero_scene = SceneSpec::room();
-    zero_scene.materials.push(cav_sim::materials::MaterialSpec {
-        friction: None,
-        restitution: None,
-        label: "weightless".into(),
-        density: 0.0,
-        colour: "#888888".into(),
-        young: None,
-        poisson: None,
-        conductivity: None,
-        heat_capacity: None,
-        expansion: None,
-        source: None,
-        field: None,
-        glow: None,
-        colour_rule: None,
-    });
+    zero_scene.materials.push(cav_sim::materials::MaterialSpec::plain("weightless", 0.0, "#888888"));
     let mut ghost_shape = ShapeSpec::new(ShapeKind::Cuboid { size: [0.4; 3] }, 0.1, 2);
     ghost_shape.material = Some("weightless".into());
     let forced = Live {

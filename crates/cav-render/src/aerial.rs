@@ -18,7 +18,7 @@
 //!   1.6 %` in Hillaire's `178.2 km` default) while matching `AerialPerspectiveLut`'s mean alpha
 //!   transmittance `(T_r + T_g + T_b) / 3`.
 //! - **Artist `fog_density` multiplier.** `Daylight::fog_density` (`0.0` by default) scales the
-//!   atmosphere's Mie aerosol coefficients via [`Atmosphere::with_fog_density`] (`1 + ρ / σ_M,e`),
+//!   atmosphere's Mie aerosol coefficients via [`Atmosphere::with_fog_density`] (`sqrt(1 + (ρ / σ_M,e)²)`),
 //!   so `fog_density = 0.0015 m⁻¹` (`V ≈ 2.5–2.6 km`) reproduces PR 437's `45 %` extinction at
 //!   `400 m` within `<= 2` percentage points with directional solar in-scattering instead of a flat
 //!   pastel wash.
@@ -455,14 +455,14 @@ mod tests {
             );
         }
 
-        // (c) `V = 2.6 km` and artist `fog_density = 0.0015 m^-1` (`Mie x24.19`) both reproduce
+        // (c) `V = 2.6 km` and artist `fog_density = 0.0015 m^-1` (`Mie x23.21`) both reproduce
         // PR 437's `45.1 %` within `<= 2` percentage points (`[43.1 %, 47.1 %]`).
         let vis_2_6km = Atmosphere::clear_50km().with_visibility_m(2_600.0);
         let ap_2_6km = Aerial::new(&vis_2_6km, size, h0, UNIT_WHITE_PER_SR);
         let ext_vis_400 = ap_2_6km.transmittance(0.0, 400.0).map(|t| 1.0 - t);
 
         let fog_mult = clear50.mie_scale_for_fog_density(0.0015);
-        assert!(fog_mult > 20.0, "fog_density=0.0015 must scale 50 km Mie by ~24.2x, got {fog_mult}");
+        assert!(fog_mult > 20.0, "fog_density=0.0015 must scale 50 km Mie by ~23.2x, got {fog_mult}");
         let foggy = clear50.with_fog_density(0.0015);
         let ap_foggy = Aerial::new(&foggy, size, h0, UNIT_WHITE_PER_SR);
         let ext_fog_400 = ap_foggy.transmittance(0.0, 400.0).map(|t| 1.0 - t);

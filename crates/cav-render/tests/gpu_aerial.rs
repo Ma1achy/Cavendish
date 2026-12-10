@@ -207,12 +207,21 @@ fn small_dev_world_frame(spec: &SceneSpec) -> WorldFrame {
                 let key = ChunkKey::new(x, y, z);
                 if let Some(chunk) = world.chunk(key).expect("voxelise chunk") {
                     let cells = Arc::new(ChunkCells::of(&chunk));
-                    if let Some(b) = world.brick(1, key.parent()) {
-                        bricks.insert((1, key.parent()), Arc::new(b));
-                    } else {
-                        bricks.insert((1, key.parent()), Arc::new(Brick::of_cells(&cells)));
-                    }
                     chunks.insert(key, cells);
+                }
+            }
+        }
+    }
+    // Populate coarse octree levels `1..=7` around the origin so a `distance = 400 m` camera's
+    // clipmap rings reach the origin patch even on `0.1 m`-pitch `thin3d` (`3.2 m * 2^7 = 409.6 m`).
+    for lvl in 1..=7 {
+        for bz in -1..=0 {
+            for by in -1..=0 {
+                for bx in -1..=0 {
+                    let bkey = ChunkKey::new(bx, by, bz);
+                    if let Some(b) = world.brick(lvl, bkey) {
+                        bricks.insert((lvl, bkey), Arc::new(b));
+                    }
                 }
             }
         }
@@ -223,13 +232,14 @@ fn small_dev_world_frame(spec: &SceneSpec) -> WorldFrame {
         glow: world.glow.clone(),
         colour_rules: world.colour_rules.clone(),
         ring: ring(world_spec.lod.error_px),
-        levels: 2,
+        levels: 8,
         extent: world.extent(),
         chunks,
         bricks,
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),
+        ..WorldFrame::default()
     }
 }
 
@@ -435,15 +445,25 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
     shaded_view.look = Some(seam_look);
 
     for per_chunk_draw in [false, true] {
+        // Construct a fresh 1x MSAA renderer per draw path so `per_chunk_draw = true` meshes
+        // L0 chunks with per-chunk vertex/index buffers (`GpuMesh.buffers = Some(...)`) on the
+        // first draw rather than reusing QuadArena-only (`buffers = None`) cached L0 entries.
+        let mode_renderer = Renderer::with_samples(&gpu, 1);
+        {
+            let (_, world) = mode_renderer.world_parts();
+            let mut w = world.lock().unwrap();
+            w.at_rest = true;
+            w.per_chunk_draw = per_chunk_draw;
+        }
         for fog_density in [0.0_f32, 0.003_f32] {
             {
-                let (_, world) = renderer.world_parts();
+                let (_, world) = mode_renderer.world_parts();
                 let mut w = world.lock().unwrap();
                 w.per_chunk_draw = per_chunk_draw;
                 w.aerial_near_only = false;
                 w.daylight = Daylight { sun_direction: sun_vec(28.0, 20.0), fog_density, ..Daylight::BEAUTY };
             }
-            let rgba = render_rgba(&gpu, &renderer, &scene, Some(&wf), &shaded_view);
+            let rgba = render_rgba(&gpu, &mode_renderer, &scene, Some(&wf), &shaded_view);
             // Check 5 columns across the plateau around `mid_x`.
             let mut worst_join_diff = 0_u8;
             for dx in [-40_i32, -20, 0, 20, 40] {
@@ -467,14 +487,14 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
         // Paired failing control (`AP-3`): omitting aerial perspective on `level >= 1` coarse-brick
         // runs (`aerial_near_only = true`) opens a > 10 sRGB-code seam across the exact same join!
         {
-            let (_, world) = renderer.world_parts();
+            let (_, world) = mode_renderer.world_parts();
             let mut w = world.lock().unwrap();
             w.per_chunk_draw = per_chunk_draw;
             w.aerial_near_only = true;
             w.daylight =
                 Daylight { sun_direction: sun_vec(28.0, 20.0), fog_density: 0.003, ..Daylight::BEAUTY };
         }
-        let ctrl_rgba = render_rgba(&gpu, &renderer, &scene, Some(&wf), &shaded_view);
+        let ctrl_rgba = render_rgba(&gpu, &mode_renderer, &scene, Some(&wf), &shaded_view);
         let c0 = pixel_rgb(&ctrl_rgba, SIZE[0], mid_x, y_l0);
         let c1 = pixel_rgb(&ctrl_rgba, SIZE[0], mid_x, y_l1);
         let ctrl_diff = max_channel_diff(c0, c1);
@@ -647,32 +667,40 @@ fn gpu_ap5_aerial_perspective_matches_cpu_f32_twin_and_is_brighter_toward_sun() 
         renderer.sky_gpu().lock().unwrap().sky = Sky::default();
     }
 
-    // 2. `AP-2` on GPU: on a black absorber wall (`albedo = [0, 0, 0]`, so both solar and anti-solar
-    //    faces have `surface_lit == [0, 0, 0]` and the rendered pixel is pure tone-mapped
-    //    `pi * L_inscatter`) at `400 m`, looking toward the `+Y` sun (`NamedView::South`) renders
-    //    strictly brighter than looking away from the sun (`NamedView::North`), whereas PR 437's
-    //    flat blend renders identical pixels in both directions!
-    let black_wall = single_chunk_frame(20.0, [0, 0, 0], 212_920);
+    // 2. `AP-2` on GPU: on a horizontal `-Z` underside deck (`normal = [0, 0, -1]`, `albedo = [220, 220, 220]`
+    //    so `surface_lit` is identical in all azimuths and sits well above `daylight_tone`'s `< 0.08`
+    //    chromatic dark toe) at `distance = 400 m` and upward camera ray `view.pitch = -20 deg`
+    //    (`camera.forward.z = +sin(20 deg)`, within `5 deg` of the `+25 deg` `+Y` sun in the Mie aureole
+    //    when looking north via `NamedView::South`), `toward_view` renders strictly brighter in luminance
+    //    and every RGB channel than `away_view` (`NamedView::North`), whereas PR 437's flat blend renders
+    //    identical pixels in both directions!
+    let neutral_plateau = single_chunk_frame(20.0, [220, 220, 220], 212_920);
+    let plateau_centre = [0.5 * side_400, 0.5 * side_400, 0.0];
     for fog_density in [0.0_f32, 0.0015_f32] {
         set_daylight(&renderer, Daylight { sun_direction: sun_north, fog_density, ..Daylight::BEAUTY });
         let mut toward_view =
             ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-        toward_view.target = [0.5 * side_400, 0.0, 0.5 * side_400];
+        toward_view.target = plateau_centre;
+        toward_view.pitch = -20.0;
         toward_view.distance = 400.0;
         toward_view.look = Some(ap_look);
 
         let mut away_view =
             ViewSpec::framing(&scene, NamedView::North, Projection::Perspective, DrawStyle::Shaded);
-        away_view.target = [0.5 * side_400, side_400, 0.5 * side_400];
+        away_view.target = plateau_centre;
+        away_view.pitch = -20.0;
         away_view.distance = 400.0;
         away_view.look = Some(ap_look);
 
-        let rgba_toward = render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &toward_view);
-        let rgba_away = render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &away_view);
+        let rgba_toward = render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &toward_view);
+        let rgba_away = render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &away_view);
         let px_toward = pixel_rgb(&rgba_toward, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
         let px_away = pixel_rgb(&rgba_away, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
         assert!(
-            luma_u8(px_toward) > luma_u8(px_away) && px_toward[0] > px_away[0] && px_toward[1] > px_away[1],
+            luma_u8(px_toward) > luma_u8(px_away)
+                && px_toward[0] > px_away[0]
+                && px_toward[1] > px_away[1]
+                && px_toward[2] > px_away[2],
             "AP-2 failed at 400 m (fog={fog_density}): toward-sun {px_toward:?} must exceed away-from-sun {px_away:?}"
         );
     }
@@ -683,22 +711,24 @@ fn gpu_ap5_aerial_perspective_matches_cpu_f32_twin_and_is_brighter_toward_sun() 
     set_daylight(&renderer, Daylight { sun_direction: sun_north, fog_density: 0.0015, ..Daylight::BEAUTY });
     let mut flat_toward =
         ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    flat_toward.target = [0.5 * side_400, 0.0, 0.5 * side_400];
+    flat_toward.target = plateau_centre;
+    flat_toward.pitch = -20.0;
     flat_toward.distance = 400.0;
     flat_toward.look = Some(flat_fog_look);
     let mut flat_away =
         ViewSpec::framing(&scene, NamedView::North, Projection::Perspective, DrawStyle::Shaded);
-    flat_away.target = [0.5 * side_400, side_400, 0.5 * side_400];
+    flat_away.target = plateau_centre;
+    flat_away.pitch = -20.0;
     flat_away.distance = 400.0;
     flat_away.look = Some(flat_fog_look);
     let flat_px_toward = pixel_rgb(
-        &render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &flat_toward),
+        &render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &flat_toward),
         SIZE[0],
         SIZE[0] / 2,
         SIZE[1] / 2,
     );
     let flat_px_away = pixel_rgb(
-        &render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &flat_away),
+        &render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &flat_away),
         SIZE[0],
         SIZE[0] / 2,
         SIZE[1] / 2,
@@ -763,21 +793,23 @@ fn gpu_ap5_aerial_perspective_matches_cpu_f32_twin_and_is_brighter_toward_sun() 
     );
 
     // 4. Planted shader fault control (`sky.aerial_fault = 1`, mirroring horizontal froxel `u`):
-    //    put the sun due east (`+X`, `az = 90 deg`) and look north (`NamedView::South`, `right = +X`)
-    //    at the `400 m` dark wall under `fog_density = 0.003` so the east/right side is solar-lit
-    //    and the west/left side is anti-solar.
-    let sun_east = sun_vec(22.0, 90.0);
-    set_daylight(&renderer, Daylight { sun_direction: sun_east, fog_density: 0.003, ..Daylight::BEAUTY });
+    //    put the `25 deg`-high sun near the right edge of the upward-pitched viewport (`az = 25 deg`)
+    //    under moderate haze (`fog_density = 0.0004`, keeping `T_sun` strong through the 1.2 km Mie
+    //    scale height) so the right side (`u ~ 0.95`, `theta ~ 3 deg`) sits inside the Mie solar
+    //    aureole while the left side (`x = 16`, `u ~ 0.05`) sits ~46 deg away.
+    let sun_east = sun_vec(25.0, 25.0);
+    set_daylight(&renderer, Daylight { sun_direction: sun_east, fog_density: 0.0004, ..Daylight::BEAUTY });
     let mut cross_view =
         ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    cross_view.target = [0.5 * side_400, 0.0, 0.5 * side_400];
+    cross_view.target = plateau_centre;
+    cross_view.pitch = -22.0;
     cross_view.distance = 400.0;
     cross_view.look = Some(ap_look);
-    let true_cross_rgba = render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &cross_view);
+    let true_cross_rgba = render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &cross_view);
     {
         renderer.sky_gpu().lock().unwrap().sky.aerial_fault = 1;
     }
-    let faulty_cross_rgba = render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &cross_view);
+    let faulty_cross_rgba = render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &cross_view);
     {
         renderer.sky_gpu().lock().unwrap().sky.aerial_fault = 0;
     }
@@ -803,7 +835,7 @@ fn gpu_ap5_aerial_perspective_matches_cpu_f32_twin_and_is_brighter_toward_sun() 
         );
         let mut v = cross_view.clone();
         v.pitch = cycle as f64;
-        let _ = render_rgba(&gpu, &renderer, &scene, Some(&black_wall), &v);
+        let _ = render_rgba(&gpu, &renderer, &scene, Some(&neutral_plateau), &v);
         gpu.wait_idle().expect("wait_idle");
         let _ = gpu.backend_memory();
         if cycle == 3 {

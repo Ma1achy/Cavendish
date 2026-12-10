@@ -10,11 +10,19 @@
 //! varies with position in the body's frame, and each voxel weighs its exact integral.
 //!
 //! Only the density (and its field) is read by the forward model today; the elastic properties and
-//! the friction and restitution (S7) are for rigid dynamics and the thermal ones for heat (S13).
-//! Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K.
+//! the friction and restitution (S7) are for rigid dynamics, the thermal ones for heat (S13), and
+//! the acoustic ones (`absorption`, `scattering`, `loss_factor`, `max_tl`, plus mass-law / Sharp
+//! transmission loss and coincidence frequency from `density`, `young` and `poisson`, S31) for
+//! spatial sound (`docs/research/audio.md` §2.2).
+//! Units: kg/m³, Pa, 1, W/(m K), J/(kg K), 1/K, dB.
 
 use std::sync::OnceLock;
 
+pub use cav_core::acoustics::{
+    AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR, DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, ElasticSlab, MAX_LOSS_FACTOR, MAX_THICKNESS_M, MAX_TL_LIMIT_DB,
+    MIN_LOSS_FACTOR, MIN_MAX_TL_DB, MIN_THICKNESS_M, limp_mass_law_tl_db,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +97,33 @@ pub struct MaterialSpec {
     /// a flat colour. The data look never reads it (`docs/research/voxel-lighting.md` §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour_rule: Option<ColourRuleSpec>,
+    /// Random-incidence acoustic energy absorption coefficient per audible octave band
+    /// (`63, 125, 250, 500, 1 000, 2 000, 4 000, 8 000 Hz`, [`EAR_BAND_CENTRES_HZ`]),
+    /// dimensionless, each from `0` to `1` (`TASK-S31-01`, `docs/research/audio.md` §2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "1"))]
+    pub absorption: Option<[f64; EAR_BANDS]>,
+    /// Surface acoustic scattering coefficient (fraction of reflected energy scattered
+    /// non-specularly), dimensionless, `0` (specular) to `1` (Lambertian) (`TASK-S31-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub scattering: Option<f64>,
+    /// Internal structural damping loss factor `η`, dimensionless, from [`MIN_LOSS_FACTOR`]
+    /// (`1e-9`) to `1` (`TASK-S31-01`: sets Sharp's coincidence dip/rise above `f_c` and modal
+    /// impact decay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1.0e-9, max = 1.0), extend("x-unit" = "1"), title = "Loss factor η")]
+    pub loss_factor: Option<f64>,
+    /// Per-material flanking transmission-loss ceiling, decibels (`dB`), from [`MIN_MAX_TL_DB`]
+    /// (`1e-6 dB`) to [`MAX_TL_LIMIT_DB`] (`200 dB`); absent for [`DEFAULT_MAX_TL_DB`] (`60 dB`,
+    /// `docs/research/audio.md` §2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        range(min = 1.0e-6, max = 200.0),
+        extend("x-unit" = "dB"),
+        title = "Max transmission loss"
+    )]
+    pub max_tl: Option<f64>,
 }
 
 /// How a material's colour varies over the cells it fills, **computed at draw time** from the
@@ -446,6 +481,10 @@ impl MaterialSpec {
             field: None,
             glow: None,
             colour_rule: None,
+            absorption: None,
+            scattering: None,
+            loss_factor: None,
+            max_tl: None,
         }
     }
 
@@ -490,6 +529,20 @@ impl MaterialSpec {
         if let Some(rule) = &self.colour_rule {
             rule.validate(&format!("{at}.colour_rule"))?;
         }
+        if let Some(bands) = &self.absorption {
+            for (band, &alpha) in bands.iter().enumerate() {
+                crate::spec::within(&format!("{at}.absorption[{band}]"), alpha, (0.0, 1.0))?;
+            }
+        }
+        if let Some(s) = self.scattering {
+            crate::spec::within(&format!("{at}.scattering"), s, (0.0, 1.0))?;
+        }
+        if let Some(eta) = self.loss_factor {
+            crate::spec::within(&format!("{at}.loss_factor"), eta, (MIN_LOSS_FACTOR, MAX_LOSS_FACTOR))?;
+        }
+        if let Some(cap) = self.max_tl {
+            crate::spec::within(&format!("{at}.max_tl"), cap, (MIN_MAX_TL_DB, MAX_TL_LIMIT_DB))?;
+        }
         Ok(())
     }
 
@@ -497,6 +550,154 @@ impl MaterialSpec {
     #[must_use]
     pub fn rgb(&self) -> [u8; 3] {
         crate::world::parse_colour(&self.colour).unwrap_or([128; 3])
+    }
+
+    /// Per-band surface absorption (`63 Hz … 8 kHz`), falling back to [`DEFAULT_ABSORPTION`] when
+    /// `self.absorption` is `None`.
+    #[must_use]
+    pub fn effective_absorption(&self) -> [f64; EAR_BANDS] {
+        self.absorption.unwrap_or(DEFAULT_ABSORPTION)
+    }
+
+    /// Diffuse surface scattering coefficient in `[0, 1]`, falling back to [`DEFAULT_SCATTERING`]
+    /// when `self.scattering` is `None`.
+    #[must_use]
+    pub fn effective_scattering(&self) -> f64 {
+        self.scattering.unwrap_or(DEFAULT_SCATTERING)
+    }
+
+    /// Internal structural damping loss factor `η` in `(0, 1]`, falling back to
+    /// [`DEFAULT_LOSS_FACTOR`] when `self.loss_factor` is `None`.
+    #[must_use]
+    pub fn effective_loss_factor(&self) -> f64 {
+        self.loss_factor.unwrap_or(DEFAULT_LOSS_FACTOR)
+    }
+
+    /// Flanking transmission-loss ceiling (`dB`), falling back to [`DEFAULT_MAX_TL_DB`] (`60 dB`)
+    /// when `self.max_tl` is `None`.
+    #[must_use]
+    pub fn effective_max_tl_db(&self) -> f64 {
+        self.max_tl.unwrap_or(DEFAULT_MAX_TL_DB)
+    }
+
+    /// Builds a validated flanking-capped [`ElasticSlab`] of `thickness_m` metres from this
+    /// material's `density`, `young`, `poisson`, `loss_factor` and `max_tl`.
+    ///
+    /// # Errors
+    /// Refuses with [`AcousticMaterialError::MissingYoungModulus`] when `self.young` is `None` or
+    /// [`AcousticMaterialError::MissingPoissonRatio`] when `self.poisson` is `None` (never guessing
+    /// missing elastic constants), or with [`AcousticMaterialError::InvalidDensity`],
+    /// [`AcousticMaterialError::InvalidYoungModulus`],
+    /// [`AcousticMaterialError::InvalidPoissonRatio`] (e.g. `poisson` on the `-1.0` or `0.5`
+    /// boundary), [`AcousticMaterialError::InvalidThickness`],
+    /// [`AcousticMaterialError::InvalidLossFactor`] or [`AcousticMaterialError::InvalidMaxTl`] when
+    /// any parameter lies outside its physical plate domain.
+    pub fn elastic_slab(&self, thickness_m: f64) -> Result<ElasticSlab, AcousticMaterialError> {
+        ElasticSlab::try_new(
+            self.density,
+            self.young,
+            self.poisson,
+            thickness_m,
+            self.effective_loss_factor(),
+            Some(self.effective_max_tl_db()),
+        )
+    }
+
+    /// Builds a validated uncapped [`ElasticSlab`] (`max_tl = None`) of `thickness_m` metres.
+    ///
+    /// # Errors
+    /// As [`Self::elastic_slab`].
+    pub fn uncapped_elastic_slab(&self, thickness_m: f64) -> Result<ElasticSlab, AcousticMaterialError> {
+        ElasticSlab::try_new(
+            self.density,
+            self.young,
+            self.poisson,
+            thickness_m,
+            self.effective_loss_factor(),
+            None,
+        )
+    }
+
+    /// Isotropic plate bending stiffness per unit width `B = E h³ / (12 (1 - ν²))` (`N·m`) for a
+    /// slab of `thickness_m` metres.
+    ///
+    /// # Errors
+    /// As [`Self::elastic_slab`].
+    pub fn bending_stiffness_nm(&self, thickness_m: f64) -> Result<f64, AcousticMaterialError> {
+        Ok(self.elastic_slab(thickness_m)?.bending_stiffness_nm())
+    }
+
+    /// Critical (coincidence) frequency `f_c = (c_0² / (2 π)) √(m'' / B)` (`Hz`) in standard
+    /// `20 °C` air (`c_0 = 343.2 m/s`) for a slab of `thickness_m` metres.
+    ///
+    /// # Errors
+    /// As [`Self::elastic_slab`].
+    pub fn coincidence_frequency_hz(&self, thickness_m: f64) -> Result<f64, AcousticMaterialError> {
+        Ok(self.elastic_slab(thickness_m)?.coincidence_frequency_hz())
+    }
+
+    /// Normal-incidence limp-leaf mass-law transmission loss `10 lg[1 + (π f m'' / Z_0)²]` (`dB`)
+    /// at `frequency_hz` through a slab of `thickness_m` metres (`m'' = density * thickness_m`).
+    ///
+    /// # Errors
+    /// Returns [`AcousticMaterialError::InvalidDensity`],
+    /// [`AcousticMaterialError::InvalidThickness`] or [`AcousticMaterialError::InvalidFrequency`]
+    /// when `density`, `thickness_m` or `frequency_hz` lies outside its physical domain.
+    pub fn limp_mass_law_tl_db(
+        &self,
+        thickness_m: f64,
+        frequency_hz: f64,
+    ) -> Result<f64, AcousticMaterialError> {
+        if !(self.density.is_finite()
+            && (cav_core::acoustics::MIN_SLAB_DENSITY_KG_M3..=cav_core::acoustics::MAX_SLAB_DENSITY_KG_M3)
+                .contains(&self.density))
+        {
+            return Err(AcousticMaterialError::InvalidDensity { density_kg_m3: self.density });
+        }
+        if !(thickness_m.is_finite() && (MIN_THICKNESS_M..=MAX_THICKNESS_M).contains(&thickness_m)) {
+            return Err(AcousticMaterialError::InvalidThickness { thickness_m });
+        }
+        limp_mass_law_tl_db(self.density * thickness_m, frequency_hz)
+    }
+
+    /// Flanking-capped single-leaf transmission loss (`dB`) at `frequency_hz` through a slab of
+    /// `thickness_m` metres (mass law below `f_c / 2`, Sharp's `loss_factor`-damped model above,
+    /// capped at [`Self::effective_max_tl_db`]; `docs/research/audio.md` §2.2, `SA-3`).
+    ///
+    /// # Errors
+    /// As [`Self::elastic_slab`], or [`AcousticMaterialError::InvalidFrequency`] when
+    /// `frequency_hz <= 0` or non-finite.
+    pub fn transmission_loss_db(
+        &self,
+        thickness_m: f64,
+        frequency_hz: f64,
+    ) -> Result<f64, AcousticMaterialError> {
+        self.elastic_slab(thickness_m)?.transmission_loss_db(frequency_hz)
+    }
+
+    /// Uncapped single-leaf transmission loss (`dB`) at `frequency_hz` through a slab of
+    /// `thickness_m` metres (`max_tl` cap omitted).
+    ///
+    /// # Errors
+    /// As [`Self::transmission_loss_db`].
+    pub fn uncapped_transmission_loss_db(
+        &self,
+        thickness_m: f64,
+        frequency_hz: f64,
+    ) -> Result<f64, AcousticMaterialError> {
+        self.uncapped_elastic_slab(thickness_m)?.uncapped_transmission_loss_db(frequency_hz)
+    }
+
+    /// Flanking-capped single-leaf transmission loss (`dB`) across all 8 audible octave bands
+    /// ([`EAR_BAND_CENTRES_HZ`], `63 Hz … 8 kHz`) for a slab of `thickness_m` metres.
+    ///
+    /// # Errors
+    /// As [`Self::elastic_slab`].
+    pub fn band_transmission_loss_db(
+        &self,
+        thickness_m: f64,
+    ) -> Result<[f64; EAR_BANDS], AcousticMaterialError> {
+        Ok(self.elastic_slab(thickness_m)?.band_transmission_loss_db())
     }
 }
 
@@ -635,7 +836,18 @@ mod tests {
         let all = library();
         assert!(all.len() >= 12, "{} materials", all.len());
         assert_eq!(validate(all), Ok(()));
-        assert!(all.iter().all(|m| m.density > 0.0 && m.source.is_some()), "each weighs and says whence");
+        assert!(
+            all.iter().all(|m| {
+                m.density > 0.0
+                    && m.source.is_some()
+                    && m.absorption.is_some()
+                    && m.scattering.is_some()
+                    && m.loss_factor.is_some()
+            }),
+            "each weighs, carries acoustic surface data and says whence"
+        );
+        let brick = find(&[], "brick").expect("library holds brick");
+        assert!(brick.young.is_some() && brick.poisson.is_some(), "brick E and nu filled for S31");
         assert_eq!(find(&[], "lead").map(|m| m.density), Some(11340.0));
         let mut doubled = all.to_vec();
         doubled.push(all[0].clone());

@@ -1016,10 +1016,15 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             field: None,
             glow,
             colour_rule,
-            // The saved format (TASK-S24-07) has no slot for friction or restitution (S7): a saved
-            // world's materials read back with the defaults. `plan/IDEAS.md` has the format change.
+            // The saved format (TASK-S24-07) has no slot for friction, restitution (S7) or
+            // acoustic surface fields (S31): a saved world's materials read back with the defaults.
+            // `plan/IDEAS.md` has the format change.
             friction: None,
             restitution: None,
+            absorption: None,
+            scattering: None,
+            loss_factor: None,
+            max_tl: None,
         });
     }
     Ok(out)

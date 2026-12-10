@@ -1071,13 +1071,18 @@ mod tests {
                 .and_then(|v| v.trim().trim_end_matches(';').parse::<f32>().ok())
                 .is_some_and(|got| (got - want).abs() < 1.0e-6)
         });
-        let uint_ok = [("SKY_W", SKY_VIEW_WIDTH), ("SKY_H", SKY_VIEW_HEIGHT)].iter().all(|(name, want)| {
-            wgsl.lines()
-                .find(|l| l.starts_with(&format!("const {name}:")))
-                .and_then(|l| l.split('=').nth(1))
-                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
-                .is_some_and(|got| got == *want)
-        });
+        let uint_ok =
+            [("SKY_W", SKY_VIEW_WIDTH), ("SKY_H", SKY_VIEW_HEIGHT), ("SKY_DOME_ROW_45", SKY_DOME_ROW_45)]
+                .iter()
+                .all(|(name, want)| {
+                    wgsl.lines()
+                        .find(|l| l.starts_with(&format!("const {name}:")))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|v| {
+                            v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok()
+                        })
+                        .is_some_and(|got| got == *want)
+                });
         float_ok && uint_ok && wgsl.contains("6.25 * darkest * darkest")
     }
 
