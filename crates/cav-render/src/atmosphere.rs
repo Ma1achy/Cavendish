@@ -479,6 +479,30 @@ impl AtmosphereGpu {
         }
     }
 
+    /// Updates [`AtmosphereUniform`] and re-dispatches only `cs_aerial` (`32 × 32 × 32`), reusing
+    /// the resident `transmittance` and `multi_scatter` textures when only the camera frustum
+    /// orientation or field of view changed at fixed medium, observer height and sun direction.
+    pub fn rebuild_aerial_only_timed(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        timing: Option<&mut FrameTiming<'_>>,
+    ) {
+        let u = AtmosphereUniform::of(atm, camera, sun_direction, self.fault);
+        tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("atmosphere aerial"),
+            timestamp_writes: timing.and_then(|t| t.compute_writes("gpu.atmosphere.aerial")),
+        });
+        pass.set_pipeline(&self.aerial_pipeline);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        pass.set_bind_group(1, &self.sky_aerial_group, &[]);
+        pass.dispatch_workgroups(AERIAL_SIDE.div_ceil(8), AERIAL_SIDE.div_ceil(8), 1);
+    }
+
     /// Reads all four GPU textures back to CPU memory as an [`AtmosphereLuts`] (waits for the GPU;
     /// for `gpu_atmosphere` parity tests and offline inspection only).
     ///

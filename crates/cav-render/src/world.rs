@@ -2237,6 +2237,10 @@ pub struct WorldPipelines {
     light_layout: wgpu::BindGroupLayout,
     /// What group 1 is when no light volume is set: `on = 0`, so nothing is read.
     light_dummy: wgpu::BindGroup,
+    /// Bind group 2 of the render pipelines: aerial perspective (`aerial.wgsl`, `TASK-S21-29`).
+    aerial_layout: wgpu::BindGroupLayout,
+    /// What group 2 is when `aerial_perspective` is off (the data look): `on = 0`, nothing read.
+    aerial_dummy: crate::aerial::AerialDummy,
     chunk: wgpu::RenderPipeline,
     chunk_seam_opaque: wgpu::RenderPipeline,
     chunk_band_ready: wgpu::RenderPipeline,
@@ -2359,12 +2363,13 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("daylight.wgsl"),
         crate::light_volume::fetch_source(),
-        include_str!("voxel_colour.wgsl")
+        include_str!("voxel_colour.wgsl"),
+        crate::aerial::fetch_source(),
     )
 }
 
@@ -2385,6 +2390,12 @@ impl WorldPipelines {
     #[must_use]
     pub fn light_layout(&self) -> &wgpu::BindGroupLayout {
         &self.light_layout
+    }
+
+    /// The layout of bind group 2, which the aerial-perspective froxel group must have.
+    #[must_use]
+    pub fn aerial_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.aerial_layout
     }
 
     /// Compiles the world's shaders for targets of `format`, `samples` samples and depth
@@ -2426,9 +2437,11 @@ impl WorldPipelines {
         });
         let light_layout = crate::light_volume::fetch_layout(device);
         let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
+        let aerial_layout = crate::aerial::fetch_layout(device);
+        let aerial_dummy = crate::aerial::AerialDummy::new(gpu, &aerial_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
-            bind_group_layouts: &[Some(&layout), Some(&light_layout)],
+            bind_group_layouts: &[Some(&layout), Some(&light_layout), Some(&aerial_layout)],
             immediate_size: 0,
         });
         // What is ready writes its region in the stencil; a stand-in draws only where it is not its own.
@@ -2686,6 +2699,8 @@ impl WorldPipelines {
             layout,
             light_layout,
             light_dummy,
+            aerial_layout,
+            aerial_dummy,
             chunk,
             chunk_seam_opaque,
             chunk_band_ready,
@@ -2776,6 +2791,10 @@ pub struct WorldGpu {
     /// The numbers of the beauty look's daylight layer, used by any pane whose look has it
     /// ([`crate::daylight::Daylight::BEAUTY`] unless a test or the owner's retuning says other).
     pub daylight: crate::daylight::Daylight,
+    /// For tests (`AP-3` seam control in `gpu_aerial.rs`): true to bind the off `aerial_dummy`
+    /// group on coarse-brick (`level >= 1`) runs while keeping aerial perspective on near `level == 0`
+    /// chunk runs, reproducing the join seam of a build that forgot far-level aerial perspective.
+    pub aerial_near_only: bool,
     /// True to draw no stand-ins (`gpu_a_moving_camera_never_loses_what_it_drew` control).
     pub without_stand_ins: bool,
     /// True to draw in stand-in only what this renderer already has a copy of
@@ -3316,6 +3335,7 @@ impl WorldGpu {
             swap_log: self.swap_log.take(),
             seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
             daylight: self.daylight,
+            aerial_near_only: self.aerial_near_only,
             ..Self::default()
         };
     }
@@ -4709,16 +4729,30 @@ impl WorldGpu {
 
     /// Draws the frame's level-0 chunks and coarse LOD bricks into `pass` from the unified
     /// `QuadArena` (`vs_quad`, or per-item `vs_chunk` under `per_chunk_draw`), with hardware
-    /// `Face::Back` culling and zero `frag_depth` (`TASK-S25-48`, `WL-M2`).
-    ///
-    /// Returns the query index of the mark written between the chunks and the bricks (`None`
-    /// where `timing` is inert or the adapter cannot write inside a pass), for the caller to
-    /// close the inner scopes with ([`crate::gpu_time::FrameTiming::between`]).
+    /// `Face::Back` culling and zero `frag_depth` (`TASK-S25-48`, `WL-M2`), without an active
+    /// aerial-perspective group.
     pub fn draw<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
         pass: &mut wgpu::RenderPass<'a>,
         draw: &'a WorldDraw,
+        timing: &mut crate::gpu_time::FrameTiming<'_>,
+    ) -> Option<u32> {
+        self.draw_with_aerial(pipelines, pass, draw, None, timing)
+    }
+
+    /// [`Self::draw`] binding `aerial` (or `pipelines.aerial_dummy` when `None`) at `@group(2)`
+    /// across both near `level == 0` chunk runs and far `level >= 1` coarse-brick / seam-band runs.
+    ///
+    /// Returns the query index of the mark written between the chunks and the bricks (`None`
+    /// where `timing` is inert or the adapter cannot write inside a pass), for the caller to
+    /// close the inner scopes with ([`crate::gpu_time::FrameTiming::between`]).
+    pub fn draw_with_aerial<'a>(
+        &'a self,
+        pipelines: &'a WorldPipelines,
+        pass: &mut wgpu::RenderPass<'a>,
+        draw: &'a WorldDraw,
+        aerial: Option<&'a wgpu::BindGroup>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> Option<u32> {
         let Some(p) = &self.persistent else { return None };
@@ -4727,6 +4761,7 @@ impl WorldGpu {
         // look binds the off group, so its bytes are those of a world without emitters.
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
+        pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
         let over = self.stand_ins_over_the_ready;
         let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
             pass.set_stencil_reference(run.stencil);
@@ -4788,6 +4823,9 @@ impl WorldGpu {
         draw_opaque_or_stand_in(pass, &draw.chunk_runs, false);
         // (The chunks' time ends here: the stand-in chunks, few, are timed with the bricks.)
         let chunks_end = timing.mark(pass);
+        if self.aerial_near_only {
+            pass.set_bind_group(2, &pipelines.aerial_dummy.bind_group, &[]);
+        }
         draw_opaque_or_stand_in(pass, &draw.brick_runs, false);
         draw_ready_seams(pass, &draw.brick_runs);
 
@@ -4812,7 +4850,13 @@ impl WorldGpu {
             }
         }
 
+        if self.aerial_near_only {
+            pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
+        }
         draw_opaque_or_stand_in(pass, &draw.chunk_runs, true);
+        if self.aerial_near_only {
+            pass.set_bind_group(2, &pipelines.aerial_dummy.bind_group, &[]);
+        }
         draw_opaque_or_stand_in(pass, &draw.brick_runs, true);
         chunks_end
     }

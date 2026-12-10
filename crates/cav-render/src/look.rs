@@ -37,6 +37,10 @@ pub struct ResolvedLook {
     /// (TASK-S21-04, [`crate::sky`]): only in a lit (`Shaded`) draw and a look with `sky` on, so
     /// flat, wireframe, x-ray and paper styles keep their own plain backgrounds.
     pub sky: bool,
+    /// Whether drawn world surfaces apply physically based aerial perspective from the
+    /// `32 × 32 × 32` froxel volume and per-channel transmittance (`TASK-S21-29`,
+    /// [`crate::aerial`]): only in a lit (`Shaded`) draw and a look with `aerial_perspective` on.
+    pub aerial_perspective: bool,
 }
 
 impl ResolvedLook {
@@ -52,6 +56,7 @@ impl ResolvedLook {
             daylight: key_light && look.daylight,
             voxel_colour: look.voxel_colour,
             sky: key_light && look.sky,
+            aerial_perspective: key_light && look.aerial_perspective,
         }
     }
 }
@@ -83,7 +88,7 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
     let resolved = with_scene_look(view, scene);
     let r = ResolvedLook::of(&resolved);
-    if !world_drawn || !(r.emitter_light || r.ambient_occlusion || r.daylight) {
+    if !world_drawn || !(r.emitter_light || r.ambient_occlusion || r.daylight || r.aerial_perspective) {
         return None;
     }
     resolved.look.unwrap_or_default().badge(world_colour_map(view))
@@ -113,6 +118,7 @@ mod tests {
             assert!(!r.daylight, "{style:?}");
             assert!(!r.voxel_colour, "{style:?}");
             assert!(!r.sky, "{style:?}");
+            assert!(!r.aerial_perspective, "{style:?}");
         }
     }
 
@@ -132,6 +138,9 @@ mod tests {
         let mut sky_only = v.clone();
         sky_only.look = Some(LookSpec { sky: true, ..LookSpec::data() });
         assert_eq!(badge(&sky_only, &scene, true), None, "sky only paints uncovered background pixels");
+        let mut aerial_only = v.clone();
+        aerial_only.look = Some(LookSpec { aerial_perspective: true, ..LookSpec::data() });
+        assert!(badge(&aerial_only, &scene, true).is_some(), "aerial perspective shifts surface colours");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();
@@ -223,6 +232,23 @@ mod tests {
         assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight)).sky);
         let only_sky = LookSpec { sky: true, ..LookSpec::data() };
         let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_sky));
-        assert!(r.sky && !r.daylight && !r.emitter_light);
+        assert!(r.sky && !r.daylight && !r.emitter_light && !r.aerial_perspective);
+    }
+
+    /// TASK-S21-29: aerial perspective resolves on in the beauty look's shaded style only, behind
+    /// its own `aerial_perspective` field. Control: the data look, non-shaded styles, and a look
+    /// with only `sky` or `daylight` on resolve `aerial_perspective` to `false`.
+    #[test]
+    fn aerial_perspective_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).aerial_perspective);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).aerial_perspective);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).aerial_perspective, "{style:?}");
+        }
+        let only_sky = LookSpec { sky: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_sky)).aerial_perspective);
+        let only_aerial = LookSpec { aerial_perspective: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_aerial));
+        assert!(r.aerial_perspective && !r.sky && !r.daylight && !r.emitter_light);
     }
 }
