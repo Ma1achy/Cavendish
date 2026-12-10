@@ -282,11 +282,16 @@ fn cli_prints_the_font_licence() {
     let out = cav(&["licences"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
-    // The licence itself, whole, as it is in the repository beside the font.
+    // The font licence itself, whole, as it is in the repository beside the font.
     let file = include_str!("../../cav-plot/assets/fonts/UFL.txt").replace("\r\n", "\n");
     assert!(text.contains("Ubuntu Mono") && text.contains("Ubuntu Font Licence 1.0"), "{text}");
     assert!(text.contains(file.trim()), "the licence text is not printed whole");
     assert!(file.len() > 3000, "the file is the licence, not a stub");
+    // The built-in SADIE II HRTF Apache-2.0 licence and citation are printed whole as well.
+    let hrtf_lic = include_str!("../../cav-audio/assets/hrtf/LICENSE.txt").replace("\r\n", "\n");
+    assert!(text.contains("SADIE II Database") && text.contains("Apache License, Version 2.0"), "{text}");
+    assert!(text.contains(hrtf_lic.trim()), "the SADIE II Apache-2.0 licence text is not printed whole");
+    assert!(hrtf_lic.len() > 10_000, "the HRTF licence file is the full Apache-2.0 text");
     // The American spelling finds it too; `help` lists it.
     assert_eq!(stdout(&cav(&["licenses"])), text);
     assert!(stdout(&cav(&["help"])).contains("licences"));
@@ -1227,6 +1232,40 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
         "rotating listener camera must alter binaural ITD/ILD"
     );
 
+    // HRTF FIR spatialisation (`--panning hrtf`) is bit-identical across 1 vs 4 threads and differs
+    // from the Woodworth head-shadow shelf fallback.
+    let wav_hrtf_1 = scratch("audio-pass-hrtf-1.wav");
+    let wav_hrtf_4 = scratch("audio-pass-hrtf-4.wav");
+    let run_hrtf_1 = cav(&[
+        "audio",
+        "render",
+        "pass",
+        "--out",
+        wav_hrtf_1.to_str().unwrap(),
+        "--duration",
+        "0.25",
+        "--panning",
+        "hrtf",
+    ]);
+    assert!(run_hrtf_1.status.success(), "{}", stderr(&run_hrtf_1));
+    let run_hrtf_4 = cav(&[
+        "audio",
+        "render",
+        "pass",
+        "--out",
+        wav_hrtf_4.to_str().unwrap(),
+        "--duration",
+        "0.25",
+        "--panning",
+        "hrtf",
+        "--threads",
+        "4",
+    ]);
+    assert!(run_hrtf_4.status.success(), "{}", stderr(&run_hrtf_4));
+    let hrtf_bytes = std::fs::read(&wav_hrtf_1).unwrap();
+    assert_eq!(hrtf_bytes, std::fs::read(&wav_hrtf_4).unwrap(), "HRTF 1-thread vs 4-thread byte identity");
+    assert_ne!(bytes_a, hrtf_bytes, "200-tap SADIE II HRTF FIR must differ from 3-band Woodworth shelf");
+
     // Empty scene (`void`, 0 bodies) renders a valid silent WAV without error.
     let wav_void = scratch("audio-void.wav");
     let run_void =
@@ -1235,6 +1274,15 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
     let void_bytes = std::fs::read(&wav_void).unwrap();
     assert_eq!(void_bytes.len(), 44 + 4_800 * 6);
     assert!(void_bytes[44..].iter().all(|&b| b == 0));
+
+    // Flagged non-open `.cavhrtf` header (`0x80` = `CIPIC`) is refused by `--hrtf` before writing.
+    let flagged_hrtf = scratch("flagged-cipic.cavhrtf");
+    let mut bad_hdr = [0u8; 32];
+    bad_hdr[0..4].copy_from_slice(b"CAVH");
+    bad_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+    bad_hdr[6] = 0x80; // CIPIC flagged wire code
+    bad_hdr[7] = 1;
+    std::fs::write(&flagged_hrtf, bad_hdr).unwrap();
 
     // Refusal controls: malformed arguments fail non-zero and leave no output file behind.
     let never = scratch("audio-never.wav");
@@ -1263,6 +1311,20 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
         (
             vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--panning", "hrtf-sofa"],
             "--panning hrtf-sofa",
+        ),
+        (
+            vec![
+                "audio",
+                "render",
+                "pass",
+                "--out",
+                never.to_str().unwrap(),
+                "--panning",
+                "hrtf",
+                "--hrtf",
+                flagged_hrtf.to_str().unwrap(),
+            ],
+            "CIPIC",
         ),
         (vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--threads", "0"], "--threads 0"),
     ] {

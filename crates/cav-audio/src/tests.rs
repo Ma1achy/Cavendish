@@ -3,6 +3,7 @@
 
 use std::f64::consts::PI;
 use std::path::Path;
+use std::sync::Arc;
 
 use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Quat, Vec3};
@@ -12,18 +13,23 @@ use cav_core::time::Time;
 use cav_core::trig::{cos_turns, sin_turns};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AirMedium, AudioError, AudioEvent,
-    AudioRenderer, BLOCK_LEN, BandFilterKind, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_MAX_TL_DB,
-    DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
-    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
-    KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_DELAY_SAMPLES,
-    MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M,
-    MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M, Ramp, RenderConfig,
-    RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
-    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
-    StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M, head_shadow_ild_db, limp_mass_law_tl_db,
-    listener_basis, listener_pose_from_camera_basis, portable_asin, solve_retarded_time,
-    sound_speed_from_temperature_c, verify_byte_identity, woodworth_itd_seconds,
+    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AirMedium, AmbisonicBus, AmbisonicDecoder,
+    AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind, CAVHRTF_HEADER_BYTES,
+    CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT,
+    DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig,
+    DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator,
+    HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS,
+    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
+    LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS,
+    MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
+    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M,
+    Ramp, RenderConfig, RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES,
+    SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId,
+    SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M,
+    default_hrtf_set, encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us,
+    head_shadow_ild_db, limp_mass_law_tl_db, listener_basis, listener_pose_from_camera_basis, portable_asin,
+    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
+    spherical_direction, verify_byte_identity, verify_byte_identity_with_hrtf, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -1083,6 +1089,37 @@ fn bit_exact_source_scan_and_resource_bounds_hold() {
     );
     let _ = StereoFrame::new(0.25, -0.25) * 2.0 + StereoFrame::ZERO;
     assert_eq!(DEFAULT_RAMP_SAMPLES, 2_400);
+
+    // HRTF and ambisonic resource caps (docs/slices/S2.md §3.1 row A28): refused before allocation.
+    assert!(matches!(
+        HrtfSet::from_cavhrtf_bytes(&vec![0u8; MAX_HRTF_FILE_BYTES + 1]),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert!(matches!(
+        HrirConvolver::try_new(MIN_HRIR_TAPS - 1, DEFAULT_RAMP_SAMPLES, SAMPLE_RATE_HZ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert!(matches!(
+        HrirConvolver::try_new(MAX_HRIR_TAPS + 1, DEFAULT_RAMP_SAMPLES, SAMPLE_RATE_HZ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert_eq!(
+        HrirConvolver::try_new(128, MIN_RAMP_SAMPLES - 1, SAMPLE_RATE_HZ).unwrap_err(),
+        AudioError::RampTooShort { requested_samples: MIN_RAMP_SAMPLES - 1, min_samples: MIN_RAMP_SAMPLES }
+    );
+    let unit_pair = HrirPair { left: vec![1.0; 32], right: vec![1.0; 32] };
+    assert!(matches!(
+        encode_cavhrtf_bytes(
+            &vec![(0.0f32, 0.0f32); MAX_HRTF_DIRECTIONS + 1],
+            &vec![unit_pair; MAX_HRTF_DIRECTIONS + 1],
+            HrtfLicence::Sadie2Apache2.wire_code(),
+            HrtfStorage::QuantisedI16,
+            false,
+            SAMPLE_RATE_HZ,
+            "too-many-dirs",
+        ),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
 }
 
 #[test]
@@ -1686,18 +1723,22 @@ fn estimate_rendered_itd_us(left: &[f64], right: &[f64], fs_hz: f64) -> f64 {
     }
     let convolve_same = |sig: &[f64]| -> Vec<f64> {
         let half = taps / 2;
-        (0..sig.len())
-            .map(|idx| {
-                let mut acc = 0.0;
-                for (k, &h) in kernel.iter().enumerate() {
-                    let s_idx = (idx + k) as isize - (half as isize);
-                    if s_idx >= 0 && (s_idx as usize) < sig.len() {
-                        acc += sig[s_idx as usize] * h;
-                    }
-                }
-                acc
-            })
-            .collect()
+        let m_lp = (sig.len() + taps).next_power_of_two();
+        let mut fs = vec![Complex::default(); m_lp];
+        let mut fk = vec![Complex::default(); m_lp];
+        for (i, &v) in sig.iter().enumerate() {
+            fs[i] = Complex::new(v, 0.0);
+        }
+        for (i, &h) in kernel.iter().enumerate() {
+            fk[i] = Complex::new(h, 0.0);
+        }
+        let ss = fft(&fs);
+        let sk = fft(&fk);
+        let prod_conj: Vec<Complex> =
+            ss.iter().zip(sk.iter()).map(|(&a, &b)| a.times(b).conjugate()).collect();
+        let inv = fft(&prod_conj);
+        let scale = 1.0 / (m_lp as f64);
+        (0..sig.len()).map(|idx| inv[idx + half].re * scale).collect()
     };
     let lp_l = convolve_same(left);
     let lp_r = convolve_same(right);
@@ -2161,5 +2202,802 @@ fn sa6_and_sa7_r1_direct_sound_splatter_and_byte_identity_hold() {
          (tick-stepped control={stepped_splatter_db:.2} dB); R1_SA7_f64_digest={:#018x}, \
          diff_bytes=({}, {})",
         report.f64_digest, report.differing_f64_bytes, report.differing_wav_bytes
+    );
+}
+
+/// Octave-band power (`linear mean-square spectrum sum` in `[centre_hz / sqrt(2), centre_hz * sqrt(2))`)
+/// of a power-of-two real waveform `signal` at `fs_hz`.
+fn octave_band_power(signal: &[f64], centre_hz: f64, fs_hz: f64) -> f64 {
+    let n = signal.len();
+    assert!(n.is_power_of_two());
+    let c_in: Vec<Complex> = signal.iter().map(|&v| Complex::new(v, 0.0)).collect();
+    let spec = fft(&c_in);
+    let root2 = std::f64::consts::SQRT_2;
+    let f_lo = centre_hz / root2;
+    let f_hi = centre_hz * root2;
+    let mut sum = 1.0e-30;
+    for (k, bin) in spec.iter().take(n / 2 + 1).enumerate() {
+        let freq = (k as f64) * fs_hz / (n as f64);
+        if freq >= f_lo && freq < f_hi {
+            sum += bin.norm_squared();
+        }
+    }
+    sum
+}
+
+/// Octave-band ILD (`dB`, right ear minus left ear across `[centre_hz / sqrt(2), centre_hz * sqrt(2))`)
+/// of a power-of-two stereo record `(left, right)` at `fs_hz`.
+fn estimate_rendered_ild_db(left: &[f64], right: &[f64], centre_hz: f64, fs_hz: f64) -> f64 {
+    assert_eq!(left.len(), right.len());
+    let pl = octave_band_power(left, centre_hz, fs_hz);
+    let pr = octave_band_power(right, centre_hz, fs_hz);
+    10.0 * (pr / pl).log10()
+}
+
+#[test]
+fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
+    // 1. Built-in 48 kHz SADIE II D2 (Apache-2.0) dataset provenance & physical sanity.
+    let hrtf = default_hrtf_set();
+    assert_eq!(hrtf.licence(), HrtfLicence::Sadie2Apache2);
+    assert_eq!(hrtf.sample_rate_hz(), SAMPLE_RATE_HZ);
+    assert_eq!(hrtf.direction_count(), 710);
+    assert_eq!(hrtf.tap_count(), 200);
+    assert!(hrtf.title().contains("SADIE II"));
+    assert!(DEFAULT_HRTF_CITATION.contains("Apache License, Version 2.0"));
+    assert!(DEFAULT_HRTF_LICENCE_TEXT.contains("Apache License") && DEFAULT_HRTF_LICENCE_TEXT.len() > 10_000);
+
+    // Median plane (`az = 0 deg` and `az = 180 deg`, `el = 0 deg`) has exact 0.0 us ITD and 0.0 dB ILD.
+    for az_med in [0.0, 180.0] {
+        let idx = hrtf.nearest_horizontal_index(az_med);
+        let entry = &hrtf.entries()[idx];
+        assert!(entry.itd_samples.abs() < 1.0e-12, "median az={az_med} ITD={}", entry.itd_samples);
+        assert_eq!(entry.raw_left, entry.raw_right, "median az={az_med} ears must be symmetric");
+    }
+
+    // Dataset horizontal ITD (`0 ..= 180 deg`, `5 deg` steps) fits Woodworth within <= 40.0 us RMS.
+    let mut best_woodworth_rms_us = f64::INFINITY;
+    let mut best_a_cm = 0.0;
+    for a_mm_x10 in 950..=1150i32 {
+        let a_m = f64::from(a_mm_x10) * 1.0e-4;
+        let mut sq = 0.0;
+        let mut cnt = 0usize;
+        for step in 0..=36 {
+            let az = f64::from(step * 5);
+            let idx = hrtf.nearest_horizontal_index(az);
+            let ds_us = (hrtf.entries()[idx].itd_samples / SAMPLE_RATE) * 1.0e6;
+            let u = sin_turns(az / 360.0);
+            let ww_us = woodworth_itd_seconds(u, a_m, SOUND_SPEED_M_S) * 1.0e6;
+            let d = ds_us - ww_us;
+            sq += d * d;
+            cnt += 1;
+        }
+        let rms = (sq / (cnt as f64)).sqrt();
+        if rms < best_woodworth_rms_us {
+            best_woodworth_rms_us = rms;
+            best_a_cm = a_m * 100.0;
+        }
+    }
+    assert!(
+        best_woodworth_rms_us <= 40.0,
+        "48 kHz dataset horizontal ITD Woodworth RMS {best_woodworth_rms_us:.1} us > 40.0 us"
+    );
+
+    // 2. Licence & corruption refusals (`LICENCE`): `CIPIC`, `HUTUBS`, `SteamAudio`, `Unverified`
+    // and malformed `.cavhrtf` byte slices are all refused with typed errors before use.
+    for (bad_code, expected_tag) in [
+        (0x80u8, "CIPIC"),
+        (0x81u8, "HUTUBS"),
+        (0x82u8, "SteamAudio"),
+        (0xFFu8, "Unverified"),
+        (0x00u8, "Unverified"),
+    ] {
+        let mut raw = DEFAULT_HRTF_BYTES[..128].to_vec();
+        raw[6] = bad_code;
+        match HrtfSet::from_cavhrtf_bytes(&raw) {
+            Err(AudioError::FlaggedHrtfLicence { tag }) => {
+                assert!(tag.contains(expected_tag), "code 0x{bad_code:02x} gave tag `{tag}`");
+            }
+            other => panic!("expected FlaggedHrtfLicence for 0x{bad_code:02x}, got {other:?}"),
+        }
+    }
+
+    // Truncated header, bad magic, bad version, non-48kHz sample rate (`44 100 Hz`), bad length,
+    // non-positive `tap_scale`, and all-zero taps are refused as `InvalidHrtfDataset`.
+    assert!(matches!(
+        HrtfSet::from_cavhrtf_bytes(&DEFAULT_HRTF_BYTES[..16]),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    let mut bad_magic = DEFAULT_HRTF_BYTES.to_vec();
+    bad_magic[0..4].copy_from_slice(b"SOFA");
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&bad_magic), Err(AudioError::InvalidHrtfDataset { .. })));
+    let mut bad_ver = DEFAULT_HRTF_BYTES.to_vec();
+    bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&bad_ver), Err(AudioError::InvalidHrtfDataset { .. })));
+    let mut bad_sr = DEFAULT_HRTF_BYTES.to_vec();
+    bad_sr[10..14].copy_from_slice(&44_100u32.to_le_bytes());
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&bad_sr), Err(AudioError::InvalidHrtfDataset { .. })));
+    let mut bad_scale = DEFAULT_HRTF_BYTES.to_vec();
+    bad_scale[22..30].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(matches!(HrtfSet::from_cavhrtf_bytes(&bad_scale), Err(AudioError::InvalidHrtfDataset { .. })));
+    assert!(matches!(
+        HrtfSet::from_cavhrtf_bytes(&DEFAULT_HRTF_BYTES[..DEFAULT_HRTF_BYTES.len() - 2]),
+        Err(AudioError::InvalidHrtfDataset { .. })
+    ));
+    assert_eq!(CAVHRTF_HEADER_BYTES, 32);
+
+    // 3. SA-5 white-noise convolution through `DirectModel` + `AudioRenderer` at 30, 60, 90 deg:
+    //    - rendered ITD within <= 1/16 sample (1.302 us < 1.4 us) of the 48 kHz HRIR pair's ITD;
+    //    - rendered 4 kHz octave-band ILD within <= 0.10 dB of the 48 kHz HRIR pair's 4 kHz ILD;
+    //    - rendered horizontal ITD curve across 0..=180 deg within <= 30.0 us RMS of dataset.
+    let air = AirMedium::standard_20c_70rh().with_sound_speed_m_s(SOUND_SPEED_M_S).unwrap();
+    let clock = SampleClock::default_48k();
+    let ild_win_len = 262_144usize; // 2^18 = 5.46 s steady-state window (`std ~ 0.03 dB` at 4 kHz)
+    let sa5_itd_win_len = 65_536usize; // 2^16 = 1.37 s window for <= 1/16 sample white-noise ITD
+    let itd_win_len = 8_192usize; // 2^13 slice for sweep & control checks
+    let skip = SOFTWARE_LATENCY_SAMPLES + 2_048;
+    let total_frames = skip + ild_win_len + 256;
+    let one_sixteenth_sample_us = 1.0e6 / (16.0 * SAMPLE_RATE); // 1.302083 us
+
+    let render_noise_at = |az_deg: f64,
+                           mode: SpatialMode,
+                           win: usize,
+                           custom_set: Option<Arc<HrtfSet>>|
+     -> (Vec<f64>, Vec<f64>) {
+        let az_turns = az_deg / 360.0;
+        let pos = Vec3::new(3.0 * sin_turns(az_turns), 3.0 * cos_turns(az_turns), 0.0);
+        let dcfg = DirectConfig {
+            air,
+            spatial_mode: mode,
+            head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+            delay_kind: DelayKind::Sinc16,
+            distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+            enable_air_absorption: false,
+            max_delay_samples: 4_096,
+            sample_rate_hz: SAMPLE_RATE_HZ,
+        };
+        let model = match custom_set.clone() {
+            Some(set) => DirectModel::try_with_hrtf(dcfg, set).unwrap(),
+            None => DirectModel::try_new(dcfg).unwrap(),
+        };
+        let src = SoundSource::white_noise(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(pos)),
+            [0.125; EAR_BANDS],
+            42_424,
+        )
+        .unwrap();
+        let sources = vec![src];
+        let frames = skip + win + 256;
+        let snaps = model.build_snapshots_for_frames(
+            &clock,
+            frames,
+            &sources,
+            |_| Pose::at(Vec3::ZERO),
+            |s, _| match s.attachment() {
+                SourceAttachment::World(p) => p,
+                _ => Pose::at(Vec3::ZERO),
+            },
+        );
+        let out = AudioRenderer::render_offline_with_hrtf(
+            sources,
+            snaps,
+            frames,
+            dcfg.render_config(),
+            custom_set,
+            None,
+        )
+        .unwrap();
+        (out.left[skip..skip + win].to_vec(), out.right[skip..skip + win].to_vec())
+    };
+
+    let mut worst_itd_diff_us = 0.0f64;
+    let mut worst_ild_diff_db = 0.0f64;
+
+    for az_deg in [30.0, 60.0, 90.0] {
+        let idx = hrtf.nearest_horizontal_index(az_deg);
+        let entry = &hrtf.entries()[idx];
+        let ref_pair = HrirPair { left: entry.raw_left.clone(), right: entry.raw_right.clone() };
+        let hrir_itd_us = estimate_hrir_pair_itd_us(&ref_pair, SAMPLE_RATE);
+
+        // Pad HRIR to `ild_win_len` so HRIR and noise output share the exact same frequency bin grid,
+        // and also verify agreement with `estimate_hrir_pair_ild_db` (1 024-pt DFT).
+        let mut h_left_pad = vec![0.0; ild_win_len];
+        let mut h_right_pad = vec![0.0; ild_win_len];
+        h_left_pad[..ref_pair.left.len()].copy_from_slice(&ref_pair.left);
+        h_right_pad[..ref_pair.right.len()].copy_from_slice(&ref_pair.right);
+        let hrir_ild_4k_db = estimate_rendered_ild_db(&h_left_pad, &h_right_pad, 4_000.0, SAMPLE_RATE);
+        let hrir_ild_1024_db = estimate_hrir_pair_ild_db(&ref_pair, 4_000.0, SAMPLE_RATE);
+        assert!((hrir_ild_4k_db - hrir_ild_1024_db).abs() < 0.10);
+
+        for interp in [HrtfInterpolation::Nearest, HrtfInterpolation::TimeAligned] {
+            let (l_out, r_out) = render_noise_at(az_deg, SpatialMode::Hrtf(interp), ild_win_len, None);
+            let out_itd_us =
+                estimate_rendered_itd_us(&l_out[..sa5_itd_win_len], &r_out[..sa5_itd_win_len], SAMPLE_RATE);
+            let out_ild_4k_db = estimate_rendered_ild_db(&l_out, &r_out, 4_000.0, SAMPLE_RATE);
+
+            let itd_diff = (out_itd_us - hrir_itd_us).abs();
+            let ild_diff = (out_ild_4k_db - hrir_ild_4k_db).abs();
+            worst_itd_diff_us = worst_itd_diff_us.max(itd_diff);
+            worst_ild_diff_db = worst_ild_diff_db.max(ild_diff);
+
+            assert!(
+                itd_diff <= one_sixteenth_sample_us + 1.0e-6,
+                "SA-5 ({interp:?}) az={az_deg} deg: rendered ITD {out_itd_us:.3} us vs HRIR {hrir_itd_us:.3} us \
+                 (diff {itd_diff:.3} us > 1/16 sample = {one_sixteenth_sample_us:.3} us)"
+            );
+            assert!(
+                ild_diff <= 0.10,
+                "SA-5 ({interp:?}) az={az_deg} deg: rendered 4 kHz ILD {out_ild_4k_db:.3} dB vs HRIR \
+                 {hrir_ild_4k_db:.3} dB (diff {ild_diff:.3} dB > 0.10 dB)"
+            );
+
+            // Paired control (i): ears swapped -> ITD sign inverted (< -250 us, error > 500 us).
+            let swapped_itd_us =
+                estimate_rendered_itd_us(&r_out[..itd_win_len], &l_out[..itd_win_len], SAMPLE_RATE);
+            assert!(
+                swapped_itd_us < -250.0 && (swapped_itd_us - hrir_itd_us).abs() > 500.0,
+                "control (swapped ears) at az={az_deg} must invert ITD, got {swapped_itd_us:.1} us"
+            );
+        }
+
+        // Paired control (ii): constant-power panning (`SpatialMode::EqualPower`) gives ~0 us ITD,
+        // missing dataset ITD by >= 290 us.
+        let (l_ep, r_ep) = render_noise_at(az_deg, SpatialMode::EqualPower, itd_win_len, None);
+        let ep_itd_us = estimate_rendered_itd_us(&l_ep, &r_ep, SAMPLE_RATE);
+        assert!(
+            ep_itd_us.abs() < 2.0 && (ep_itd_us - hrir_itd_us).abs() > 290.0,
+            "control (equal-power pan) at az={az_deg} must miss ITD by > 290 us, got {ep_itd_us:.1} us"
+        );
+    }
+
+    // Horizontal ITD sweep across `0 ..= 180 deg` (`30 deg` steps): rendered output tracks dataset
+    // horizontal ITD curve within <= 30.0 us RMS.
+    let mut curve_sq = 0.0;
+    let sweep_azs = [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0];
+    for &az_deg in &sweep_azs {
+        let idx = hrtf.nearest_horizontal_index(az_deg);
+        let ds_itd_us = (hrtf.entries()[idx].itd_samples / SAMPLE_RATE) * 1.0e6;
+        let (l_sw, r_sw) =
+            render_noise_at(az_deg, SpatialMode::Hrtf(HrtfInterpolation::TimeAligned), itd_win_len, None);
+        let got_us = estimate_rendered_itd_us(&l_sw, &r_sw, SAMPLE_RATE);
+        let d = got_us - ds_itd_us;
+        curve_sq += d * d;
+    }
+    let curve_rms_us = (curve_sq / (sweep_azs.len() as f64)).sqrt();
+    assert!(
+        curve_rms_us <= 30.0 && total_frames > ild_win_len,
+        "SA-5 horizontal ITD curve RMS {curve_rms_us:.2} us > 30.0 us"
+    );
+
+    // Paired control (iii): planted HRIR dataset whose right-ear 4 kHz octave band is boosted by
+    // +2.5 dB misses the unperturbed reference 4 kHz ILD by > 1.0 dB (fails <= 0.10 dB).
+    let idx90 = hrtf.nearest_horizontal_index(90.0);
+    let e90 = &hrtf.entries()[idx90];
+    let n_fft_p = 256usize;
+    let mut spec_r = vec![Complex::default(); n_fft_p];
+    for (k, &v) in e90.raw_right.iter().enumerate() {
+        spec_r[k] = Complex::new(v, 0.0);
+    }
+    let mut dft_r = fft(&spec_r);
+    let boost_lin = 10.0f64.powf(2.5 / 20.0); // +2.5 dB
+    let f_lo = 4_000.0 / std::f64::consts::SQRT_2;
+    let f_hi = 4_000.0 * std::f64::consts::SQRT_2;
+    for k in 1..(n_fft_p / 2) {
+        let freq = (k as f64) * SAMPLE_RATE / (n_fft_p as f64);
+        if freq >= f_lo && freq < f_hi {
+            dft_r[k] = Complex::new(dft_r[k].re * boost_lin, dft_r[k].im * boost_lin);
+            dft_r[n_fft_p - k] = dft_r[k].conjugate();
+        }
+    }
+    let conj_in: Vec<Complex> = dft_r.iter().map(|c| c.conjugate()).collect();
+    let inv_r = fft(&conj_in);
+    let planted_right: Vec<f64> =
+        inv_r.iter().take(hrtf.tap_count()).map(|c| c.re / (n_fft_p as f64)).collect();
+    let planted_bytes = encode_cavhrtf_bytes(
+        &[(90.0f32, 0.0f32), (0.0f32, 0.0f32)],
+        &[
+            HrirPair { left: e90.raw_left.clone(), right: planted_right },
+            HrirPair { left: e90.raw_left.clone(), right: e90.raw_left.clone() },
+        ],
+        HrtfLicence::SyntheticAnalytic.wire_code(),
+        HrtfStorage::Float32,
+        false,
+        SAMPLE_RATE_HZ,
+        "planted +2.5 dB 4 kHz ILD control",
+    )
+    .unwrap();
+    let planted_set = Arc::new(HrtfSet::from_cavhrtf_bytes(&planted_bytes).unwrap());
+    let (l_pl, r_pl) =
+        render_noise_at(90.0, SpatialMode::Hrtf(HrtfInterpolation::Nearest), ild_win_len, Some(planted_set));
+    let planted_ild_4k_db = estimate_rendered_ild_db(&l_pl, &r_pl, 4_000.0, SAMPLE_RATE);
+    let ref90_ild_4k_db = estimate_hrir_pair_ild_db(
+        &HrirPair { left: e90.raw_left.clone(), right: e90.raw_right.clone() },
+        4_000.0,
+        SAMPLE_RATE,
+    );
+    let planted_ild_err_db = (planted_ild_4k_db - ref90_ild_4k_db).abs();
+    assert!(
+        planted_ild_err_db > 1.0,
+        "control (planted +2.5 dB 4 kHz HRIR) must miss reference 4 kHz ILD by > 1.0 dB, got {planted_ild_err_db:.3} dB"
+    );
+
+    eprintln!(
+        "SA-5: Woodworth_fit(a={best_a_cm:.2} cm)={best_woodworth_rms_us:.1} us RMS, \
+         worst_noise_ITD_diff={worst_itd_diff_us:.3} us (tol {one_sixteenth_sample_us:.3} us), \
+         worst_noise_4k_ILD_diff={worst_ild_diff_db:.3} dB (tol 0.10 dB), \
+         horiz_curve_ITD_RMS={curve_rms_us:.2} us (tol 30.0 us), \
+         planted_4k_control_err={planted_ild_err_db:.2} dB"
+    );
+}
+
+#[test]
+fn hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering() {
+    let hrtf = default_hrtf_set();
+
+    // 1. `HrtfInterpolation::Nearest` returns exact 0-ulp raw taps on measured grid nodes.
+    for probe_az in [0.0, 35.0, 60.0, 90.0, 145.0, 270.0] {
+        let idx = hrtf.nearest_horizontal_index(probe_az);
+        let entry = &hrtf.entries()[idx];
+        let nearest = hrtf.lookup(entry.unit_dir, HrtfInterpolation::Nearest);
+        assert_eq!(nearest.left, entry.raw_left, "0-ulp exact left taps on grid node az={probe_az}");
+        assert_eq!(nearest.right, entry.raw_right, "0-ulp exact right taps on grid node az={probe_az}");
+        let (weights, count) = hrtf.interpolation_weights(entry.unit_dir);
+        assert_eq!(count, 1);
+        assert_eq!(weights[0], (idx, 1.0));
+    }
+
+    // 2. `INTERP-E4` midpoint `(el = 0 deg, az = 60 deg)` from `(60 - Delta/2, 60 + Delta/2)` for
+    //    `Delta in {10, 30, 60, 120}` deg (`docs/research/audio/audio_hrtf.py` E4).
+    let idx60 = hrtf.nearest_horizontal_index(60.0);
+    let e60 = &hrtf.entries()[idx60];
+    let ref60_itd_us = (e60.itd_samples / SAMPLE_RATE) * 1.0e6;
+    let pad_right_power_4k = |right_taps: &[f64]| -> f64 {
+        let mut buf = vec![0.0; 1_024];
+        buf[..right_taps.len()].copy_from_slice(right_taps);
+        octave_band_power(&buf, 4_000.0, SAMPLE_RATE)
+    };
+    let ref60_p4k = pad_right_power_4k(&e60.raw_right);
+
+    let mut aligned_comb_60_db = 0.0;
+    let mut naive_comb_60_db = 0.0;
+    let mut aligned_comb_120_db = 0.0;
+    let mut aligned_itd_err_120_us = 0.0;
+    let mut naive_itd_err_120_us = 0.0;
+    let mut naive_drop_vs_60_120_db = 0.0;
+
+    for delta_deg in [10.0, 30.0, 60.0, 120.0] {
+        let az_a = 60.0 - 0.5 * delta_deg;
+        let az_b = 60.0 + 0.5 * delta_deg;
+        let idx_a = hrtf.nearest_horizontal_index(az_a);
+        let idx_b = hrtf.nearest_horizontal_index(az_b);
+        let ea = &hrtf.entries()[idx_a];
+        let eb = &hrtf.entries()[idx_b];
+
+        let mid_dir = (ea.unit_dir * 0.5 + eb.unit_dir * 0.5).normalised();
+        let scale = hrtf.lateral_itd_scale_samples();
+        let kuhn_target_itd_us = ((scale * mid_dir.x
+            + 0.5 * (ea.itd_samples - scale * ea.unit_dir.x)
+            + 0.5 * (eb.itd_samples - scale * eb.unit_dir.x))
+            / SAMPLE_RATE)
+            * 1.0e6;
+        let incoh_p4k = 0.5 * (pad_right_power_4k(&ea.raw_right) + pad_right_power_4k(&eb.raw_right));
+
+        let aligned = hrtf.blend_directions_time_aligned(idx_a, idx_b, 0.5);
+        let naive = hrtf.blend_directions_sample_wise(idx_a, idx_b, 0.5);
+
+        let aligned_itd_us = estimate_hrir_pair_itd_us(&aligned, SAMPLE_RATE);
+        let naive_itd_us = estimate_hrir_pair_itd_us(&naive, SAMPLE_RATE);
+
+        let aligned_itd_vs_target = (aligned_itd_us - kuhn_target_itd_us).abs();
+        let aligned_itd_vs_60 = (aligned_itd_us - ref60_itd_us).abs();
+        let aligned_comb_db = 10.0 * (pad_right_power_4k(&aligned.right) / incoh_p4k).log10();
+        let naive_comb_db = 10.0 * (pad_right_power_4k(&naive.right) / incoh_p4k).log10();
+        let naive_vs_60_db = 10.0 * (pad_right_power_4k(&naive.right) / ref60_p4k).log10();
+
+        assert!(
+            aligned_itd_vs_target <= 2.61,
+            "INTERP-E4 Delta={delta_deg} deg: time-aligned ITD {aligned_itd_us:.2} us missed target \
+             {kuhn_target_itd_us:.2} us by {aligned_itd_vs_target:.2} us (> 2.6 us)"
+        );
+        // Woodworth-guided spherical ITD interpolation stays within <= 30.0 us of measured 60 deg
+        // across ALL Delta <= 120 deg (including Delta = 60 deg and Delta = 120 deg!).
+        assert!(
+            aligned_itd_vs_60 <= 30.0,
+            "INTERP-E4 Delta={delta_deg} deg: time-aligned ITD vs 60 deg = {aligned_itd_vs_60:.2} us > 30 us"
+        );
+        if (delta_deg - 60.0).abs() < 1.0e-9 {
+            aligned_comb_60_db = aligned_comb_db;
+            naive_comb_60_db = naive_comb_db;
+            assert!(
+                aligned_comb_db >= -1.5,
+                "INTERP-E4 Delta=60 deg: time-aligned 4 kHz comb loss {aligned_comb_db:.2} dB < -1.5 dB"
+            );
+            assert!(
+                naive_comb_db < -4.0,
+                "control (sample-wise Delta=60 deg) must suffer < -4.0 dB comb loss, got {naive_comb_db:.2} dB"
+            );
+        }
+        if (delta_deg - 120.0).abs() < 1.0e-9 {
+            aligned_comb_120_db = aligned_comb_db;
+            aligned_itd_err_120_us = aligned_itd_vs_60;
+            naive_itd_err_120_us = (naive_itd_us - ref60_itd_us).abs();
+            naive_drop_vs_60_120_db = naive_vs_60_db;
+            assert!(
+                aligned_comb_db >= -2.5,
+                "INTERP-E4 Delta=120 deg: time-aligned 4 kHz comb loss {aligned_comb_db:.2} dB < -2.5 dB"
+            );
+            assert!(
+                naive_itd_err_120_us > 150.0 && naive_vs_60_db < -5.0,
+                "control (sample-wise Delta=120 deg) must fail ITD (> 150 us) and 4 kHz (< -5 dB), \
+                 got ITD_err={naive_itd_err_120_us:.1} us, drop={naive_vs_60_db:.2} dB"
+            );
+        }
+    }
+
+    eprintln!(
+        "INTERP-E4: Delta=60deg aligned_comb={aligned_comb_60_db:+.2} dB vs naive_comb={naive_comb_60_db:+.2} dB; \
+         Delta=120deg aligned_ITD_vs_60={aligned_itd_err_120_us:.2} us, aligned_comb={aligned_comb_120_db:+.2} dB \
+         vs naive_ITD_err={naive_itd_err_120_us:.1} us, naive_4k_drop={naive_drop_vs_60_120_db:+.2} dB"
+    );
+}
+
+#[test]
+fn sa5b_ambisonic_order3_vs_order1_itd_and_diffuse_bus_hold() {
+    // 1. Pure-polynomial `sh_basis_n3d` regularity at poles (`z = +-1`) and SN3D -> N3D factors.
+    assert!((sn3d_to_n3d_factor(0) - 1.0).abs() < 1.0e-15);
+    assert!((sn3d_to_n3d_factor(1) - 3.0f64.sqrt()).abs() < 1.0e-15);
+    assert!((sn3d_to_n3d_factor(2) - 5.0f64.sqrt()).abs() < 1.0e-15);
+    assert!((sn3d_to_n3d_factor(3) - 7.0f64.sqrt()).abs() < 1.0e-15);
+
+    for pole_z in [1.0, -1.0] {
+        let mut b = [0.0; MAX_AMBISONIC_CHANNELS];
+        sh_basis_n3d(Vec3::new(0.0, 0.0, pole_z), AmbisonicOrder::Order3, &mut b);
+        assert!(b.iter().all(|v| v.is_finite()));
+        for deg_l in 0..=3usize {
+            for m_signed in -(deg_l as isize)..=(deg_l as isize) {
+                let acn = (deg_l * (deg_l + 1)) as isize + m_signed;
+                let got = b[acn as usize];
+                if m_signed == 0 {
+                    let sign = if deg_l % 2 == 1 { pole_z } else { 1.0 };
+                    let expected = (((2 * deg_l + 1) as f64) / (4.0 * PI)).sqrt() * sign;
+                    assert!((got - expected).abs() < 1.0e-14);
+                } else {
+                    assert!(got.abs() < 1.0e-15);
+                }
+            }
+        }
+    }
+
+    // Spherical orthonormality `integral_{S^2} Y_a Y_b dOmega = delta_{ab}` via midpoint rule in
+    // azimuth (`64` uniform points -> exact for `|m| <= 6`) and 16-point Gauss-Legendre in `z`
+    // (exact for polynomials in `z` up to degree `31 >> 6`), checked across all `16 x 16` pairs!
+    // 8-point symmetric positive Gauss-Legendre nodes/weights on `[-1, 1]` (16 points total, exact
+    // to degree 31).
+    let gl_pos: [(f64, f64); 8] = [
+        (0.095_012_509_837_637_44, 0.189_450_610_455_068_5),
+        (0.281_603_550_779_258_9, 0.182_603_415_044_923_58),
+        (0.458_016_777_657_227_37, 0.169_156_519_395_002_54),
+        (0.617_876_244_402_643_8, 0.149_595_988_816_576_74),
+        (0.755_404_408_355_003, 0.124_628_971_255_533_88),
+        (0.865_631_202_387_831_8, 0.095_158_511_682_492_79),
+        (0.944_575_023_073_232_6, 0.062_253_523_938_647_894),
+        (0.989_400_934_991_649_9, 0.027_152_459_411_754_096),
+    ];
+    let n_az = 32usize;
+    let d_az = 2.0 * PI / (n_az as f64);
+    let mut gram = [[0.0; MAX_AMBISONIC_CHANNELS]; MAX_AMBISONIC_CHANNELS];
+    let mut y_buf = [0.0; MAX_AMBISONIC_CHANNELS];
+    for &(z_abs, wz) in &gl_pos {
+        for z in [-z_abs, z_abs] {
+            let r_xy = (1.0 - z * z).sqrt();
+            for k_az in 0..n_az {
+                let turns = (k_az as f64) / (n_az as f64);
+                let dir = Vec3::new(r_xy * sin_turns(turns), r_xy * cos_turns(turns), z);
+                sh_basis_n3d(dir, AmbisonicOrder::Order3, &mut y_buf);
+                let w = wz * d_az;
+                for a in 0..MAX_AMBISONIC_CHANNELS {
+                    for b_idx in 0..MAX_AMBISONIC_CHANNELS {
+                        gram[a][b_idx] += w * y_buf[a] * y_buf[b_idx];
+                    }
+                }
+            }
+        }
+    }
+    for (a, row) in gram.iter().enumerate() {
+        for (b_idx, &val) in row.iter().enumerate() {
+            let expected = if a == b_idx { 1.0 } else { 0.0 };
+            assert!(
+                (val - expected).abs() < 1.0e-13,
+                "SH N3D orthonormality failed at ({a}, {b_idx}): got {val}, expected {expected}"
+            );
+        }
+    }
+
+    // 2. `SA-5b` held-out horizontal directions (`|el| < 0.5 deg`, `az` multiple of `10 deg`,
+    //    matching `docs/research/audio/audio_hrtf.py` `E5`): Order-3 ITD RMS <= 15.0 us while
+    //    Order-1 ITD RMS > 100.0 us.
+    let hrtf = default_hrtf_set();
+    let is_held_out = |idx: usize| -> bool {
+        let e = &hrtf.entries()[idx];
+        let rem10 = e.azimuth_deg - 10.0 * (e.azimuth_deg / 10.0).round();
+        e.elevation_deg.abs() < 0.5 && rem10.abs() < 0.1
+    };
+    let held_indices: Vec<usize> = (0..hrtf.direction_count()).filter(|&i| is_held_out(i)).collect();
+    assert_eq!(held_indices.len(), 36, "expected 36 held-out horizontal 10-deg directions");
+
+    let eval_held_out_order = |order: AmbisonicOrder| -> f64 {
+        let dec =
+            AmbisonicDecoder::fit_from_subset(&hrtf, order, DEFAULT_SH_RIDGE_LAMBDA, |i| !is_held_out(i))
+                .unwrap();
+        let mut sq = 0.0;
+        for &idx in &held_indices {
+            let e = &hrtf.entries()[idx];
+            let direct_us = (e.itd_samples / SAMPLE_RATE) * 1.0e6;
+            let recon = dec.reconstruct_hrir(e.unit_dir);
+            let recon_us = estimate_hrir_pair_itd_us(&recon, SAMPLE_RATE);
+            let d = recon_us - direct_us;
+            sq += d * d;
+        }
+        (sq / (held_indices.len() as f64)).sqrt()
+    };
+
+    let o1_rms_us = eval_held_out_order(AmbisonicOrder::Order1);
+    let o2_rms_us = eval_held_out_order(AmbisonicOrder::Order2);
+    let o3_rms_us = eval_held_out_order(AmbisonicOrder::Order3);
+
+    assert!(o3_rms_us <= 15.0, "SA-5b Order-3 held-out horizontal ITD RMS {o3_rms_us:.2} us > 15.0 us");
+    assert!(
+        o1_rms_us > 100.0,
+        "SA-5b Order-1 held-out horizontal ITD RMS {o1_rms_us:.2} us must exceed 100.0 us"
+    );
+    assert!(o3_rms_us < o2_rms_us && o2_rms_us < o1_rms_us);
+
+    // 3. Paired failing control through `DirectModel` + `AudioRenderer`: routing horizontal point
+    //    sources through `SpatialMode::AmbisonicDirect(AmbisonicOrder::Order1)` fails the direct
+    //    path's `<= 30.0 us` ITD gate with `> 100.0 us` RMS error.
+    let air = AirMedium::standard_20c_70rh().with_sound_speed_m_s(SOUND_SPEED_M_S).unwrap();
+    let clock = SampleClock::default_48k();
+    let win = 8_192usize;
+    let skip = SOFTWARE_LATENCY_SAMPLES + 2_048;
+    let frames = skip + win + 256;
+    let dcfg_o1 = DirectConfig {
+        air,
+        spatial_mode: SpatialMode::AmbisonicDirect(AmbisonicOrder::Order1),
+        head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+        delay_kind: DelayKind::Sinc16,
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: false,
+        max_delay_samples: 4_096,
+        sample_rate_hz: SAMPLE_RATE_HZ,
+    };
+    let model_o1 = DirectModel::try_new(dcfg_o1).unwrap();
+    let test_azs = [30.0, 60.0, 90.0, 120.0, 150.0];
+    let mut o1_render_sq = 0.0;
+    for &az_deg in &test_azs {
+        let az_turns = az_deg / 360.0;
+        let pos = Vec3::new(3.0 * sin_turns(az_turns), 3.0 * cos_turns(az_turns), 0.0);
+        let src = SoundSource::white_noise(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(pos)),
+            [0.125; EAR_BANDS],
+            9_001,
+        )
+        .unwrap();
+        let sources = vec![src];
+        let snaps = model_o1.build_snapshots_for_frames(
+            &clock,
+            frames,
+            &sources,
+            |_| Pose::at(Vec3::ZERO),
+            |s, _| match s.attachment() {
+                SourceAttachment::World(p) => p,
+                _ => Pose::at(Vec3::ZERO),
+            },
+        );
+        let out = AudioRenderer::render_offline(sources, snaps, frames, dcfg_o1.render_config()).unwrap();
+        let got_us =
+            estimate_rendered_itd_us(&out.left[skip..skip + win], &out.right[skip..skip + win], SAMPLE_RATE);
+        let ds_us = (hrtf.entries()[hrtf.nearest_horizontal_index(az_deg)].itd_samples / SAMPLE_RATE) * 1.0e6;
+        let d = got_us - ds_us;
+        o1_render_sq += d * d;
+    }
+    let o1_render_rms_us = (o1_render_sq / (test_azs.len() as f64)).sqrt();
+    assert!(
+        o1_render_rms_us > 100.0,
+        "control (Order-1 ambisonic direct path) must fail <= 30 us with > 100 us RMS, got {o1_render_rms_us:.1} us"
+    );
+
+    // 4. `AmbisonicBus` (`Order 2`) superposition linearity and bilateral mirror symmetry.
+    let mut bus_a = AmbisonicBus::try_new(&hrtf, AmbisonicOrder::Order2).unwrap();
+    let mut bus_b = AmbisonicBus::try_new(&hrtf, AmbisonicOrder::Order2).unwrap();
+    let mut bus_ab = AmbisonicBus::try_new(&hrtf, AmbisonicOrder::Order2).unwrap();
+    let mut sig_a = [0.0; BLOCK_LEN];
+    let mut sig_b = [0.0; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        sig_a[i] = gaussian(keyed(2026, 51, 0, i as u64));
+        sig_b[i] = gaussian(keyed(2026, 52, 0, i as u64));
+    }
+    let dir_right = spherical_direction(55.0, 15.0);
+    let dir_left = spherical_direction(305.0, 15.0);
+
+    bus_a.clear_block();
+    bus_a.encode_mono_block(dir_right, 0.6, &sig_a);
+    let out_a = bus_a.decode_block();
+
+    bus_b.clear_block();
+    bus_b.encode_mono_block(dir_left, 0.4, &sig_b);
+    let out_b = bus_b.decode_block();
+
+    bus_ab.clear_block();
+    bus_ab.encode_mono_block(dir_right, 0.6, &sig_a);
+    bus_ab.encode_mono_block(dir_left, 0.4, &sig_b);
+    let out_ab = bus_ab.decode_block();
+
+    for i in 0..BLOCK_LEN {
+        assert!((out_ab[i].left - (out_a[i].left + out_b[i].left)).abs() < 1.0e-13);
+        assert!((out_ab[i].right - (out_a[i].right + out_b[i].right)).abs() < 1.0e-13);
+    }
+
+    let mut bus_mirror = AmbisonicBus::try_new(&hrtf, AmbisonicOrder::Order2).unwrap();
+    bus_mirror.clear_block();
+    bus_mirror.encode_mono_block(dir_left, 0.6, &sig_a);
+    let out_mirror = bus_mirror.decode_block();
+    for i in 0..BLOCK_LEN {
+        assert!((out_a[i].left - out_mirror[i].right).abs() < 1.0e-12);
+        assert!((out_a[i].right - out_mirror[i].left).abs() < 1.0e-12);
+    }
+
+    eprintln!(
+        "SA-5b: held-out SH ITD RMS: Order1={o1_rms_us:.1} us (> 100 us), Order2={o2_rms_us:.1} us, \
+         Order3={o3_rms_us:.1} us (<= 15.0 us); rendered Order1 direct control={o1_render_rms_us:.1} us"
+    );
+}
+
+#[test]
+fn sa6_and_sa7_hrtf_orbit_splatter_and_diffuse_bus_byte_identity_hold() {
+    let air = AirMedium::standard_20c_70rh();
+    let clock = SampleClock::default_48k();
+    let dcfg = DirectConfig {
+        air,
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        head_radius_m: WOODWORTH_HEAD_RADIUS_M,
+        delay_kind: DelayKind::Sinc16,
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: true,
+        max_delay_samples: 8_192,
+        sample_rate_hz: SAMPLE_RATE_HZ,
+    };
+    let model = DirectModel::try_new(dcfg).unwrap();
+
+    // 1. SA-6: 360 deg/s azimuth sweep (`r = 3.0 m`, `1 000 Hz` tone) through `SpatialMode::Hrtf`
+    //    with `MIN_RAMP_SAMPLES` (`30 ms`) keeps spectral splatter `<= -60.0 dB` across all four
+    //    quadrants, while unaligned `0 ms` tick-stepped `Nearest` HRIR switching leaks `> -50.0 dB`.
+    let orbit_frames = 48_000 + SOFTWARE_LATENCY_SAMPLES + 1_024;
+    let orbit_src = vec![SoundSource::tone(SourceId(1), SourceAttachment::Body(0), 1_000.0, 0.5).unwrap()];
+    let orbit_snaps = model.build_snapshots_for_frames(
+        &clock,
+        orbit_frames,
+        &orbit_src,
+        |_| Pose::at(Vec3::ZERO),
+        |_, t| Pose::at(Vec3::new(3.0 * sin_turns(t), 3.0 * cos_turns(t), 0.0)),
+    );
+    let rcfg_30ms = RenderConfig { ramp_samples: MIN_RAMP_SAMPLES, ..dcfg.render_config() };
+    let rendered_orbit =
+        AudioRenderer::render_offline(orbit_src.clone(), orbit_snaps, orbit_frames, rcfg_30ms).unwrap();
+
+    let mut worst_hrtf_orbit_db = f64::NEG_INFINITY;
+    for start_ms in [150usize, 300, 500, 750] {
+        let i0 = SOFTWARE_LATENCY_SAMPLES + start_ms * 48;
+        let sp_l = band_splatter_db(&rendered_orbit.left[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        let sp_r = band_splatter_db(&rendered_orbit.right[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        worst_hrtf_orbit_db = worst_hrtf_orbit_db.max(sp_l).max(sp_r);
+    }
+    assert!(
+        worst_hrtf_orbit_db <= -60.0,
+        "SA-6 (HRTF) 360 deg/s orbit leaked {worst_hrtf_orbit_db:.2} dB > -60.0 dB"
+    );
+
+    // Paired failing control for SA-6 (HRTF): unaligned `0 ms` instantaneous `Nearest` HRIR
+    // switching every `1 024`-sample control tick during the exact same `360 deg/s` orbit.
+    let dcfg_nearest = DirectConfig { spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::Nearest), ..dcfg };
+    let model_nearest = DirectModel::try_new(dcfg_nearest).unwrap();
+    let nearest_snaps = model_nearest.build_snapshots_for_frames(
+        &clock,
+        orbit_frames,
+        &orbit_src,
+        |_| Pose::at(Vec3::ZERO),
+        |_, t| Pose::at(Vec3::new(3.0 * sin_turns(t), 3.0 * cos_turns(t), 0.0)),
+    );
+    let out_stepped_hrtf = AudioRenderer::render_offline_unclamped_ramp(
+        orbit_src,
+        nearest_snaps,
+        orbit_frames,
+        0,
+        dcfg_nearest.render_config(),
+    )
+    .unwrap();
+    let mut worst_stepped_hrtf_db = f64::NEG_INFINITY;
+    for start_ms in [150usize, 300, 500, 750] {
+        let i0 = SOFTWARE_LATENCY_SAMPLES + start_ms * 48;
+        let sp_l = band_splatter_db(&out_stepped_hrtf.left[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        let sp_r = band_splatter_db(&out_stepped_hrtf.right[i0..i0 + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+        worst_stepped_hrtf_db = worst_stepped_hrtf_db.max(sp_l).max(sp_r);
+    }
+    assert!(
+        worst_stepped_hrtf_db > -50.0,
+        "control (0 ms tick-stepped unaligned HRIR switch) must leak > -50 dB, got {worst_stepped_hrtf_db:.2} dB"
+    );
+
+    // 2. SA-7 byte-identity matrix on a multi-source moving `SpatialMode::Hrtf(TimeAligned)` +
+    //    `Order 2` diffuse `AmbisonicBus` (`diffuse_send = 0.25`) scene across all 10 callback
+    //    (`1 ..= 1 500`) and thread (`1, 2, 6`) configurations.
+    let model_diffuse = model.with_diffuse_send(0.25);
+    let hrtf_sources = vec![
+        SoundSource::tone(SourceId(10), SourceAttachment::Body(0), 440.0, 0.02).unwrap(),
+        SoundSource::white_noise(SourceId(3), SourceAttachment::Body(1), [0.004; EAR_BANDS], 42).unwrap(),
+        SoundSource::try_new(
+            SourceId(7),
+            SourceAttachment::Body(2),
+            [0.0, 0.005, 0.01, 0.01, 0.01, 0.005, 0.002, 0.001],
+            [0.0; INFRA_BANDS],
+            Directivity::Cardioid { axis: Vec3::Y },
+            GainLaw::GroundPlane,
+            Generator::MultiTone {
+                partials: vec![
+                    TonePartial { frequency_hz: 330.0, phase_turns: 0.0, weight: 0.7 },
+                    TonePartial { frequency_hz: 2_640.0, phase_turns: 0.25, weight: 0.3 },
+                ],
+            },
+        )
+        .unwrap(),
+    ];
+    let hrtf_frames = 12_000usize;
+    let hrtf_snaps = model_diffuse.build_snapshots_for_frames(
+        &clock,
+        hrtf_frames,
+        &hrtf_sources,
+        |t| Pose::at(Vec3::new(0.5 * t, 0.0, 1.65)),
+        |src, t| match src.id().0 {
+            10 => Pose::at(Vec3::new(-12.0 + 18.0 * t, 4.0, 1.5)),
+            3 => Pose::at(Vec3::new(6.0 * cos_turns(0.4 * t), 8.0 + 3.0 * sin_turns(0.4 * t), 2.0)),
+            _ => Pose::at(Vec3::new(-3.0, -7.0 + 5.0 * t, 0.0)),
+        },
+    );
+    let report = verify_byte_identity_with_hrtf(
+        &hrtf_sources,
+        &hrtf_snaps,
+        hrtf_frames,
+        dcfg.render_config(),
+        None,
+        Some(AmbisonicOrder::Order2),
+    )
+    .unwrap();
+    assert_eq!(report.runs_compared, 10);
+    assert_eq!(report.differing_f64_bytes, 0);
+    assert_eq!(report.differing_wav_bytes, 0);
+
+    // Paired failing control for SA-7: truncating intermediate `f64` samples to `f32` alters bytes.
+    let ref_run = AudioRenderer::render_offline_with_hrtf(
+        hrtf_sources,
+        hrtf_snaps,
+        hrtf_frames,
+        dcfg.render_config(),
+        None,
+        Some(AmbisonicOrder::Order2),
+    )
+    .unwrap();
+    let f32_truncated = RenderedAudio {
+        sample_rate_hz: ref_run.sample_rate_hz,
+        left: ref_run.left.iter().map(|&x| f64::from(x as f32)).collect(),
+        right: ref_run.right.iter().map(|&x| f64::from(x as f32)).collect(),
+        late_ticks: Vec::new(),
+    };
+    assert_ne!(ref_run.to_f64_le_bytes(), f32_truncated.to_f64_le_bytes());
+
+    eprintln!(
+        "SA-6 & SA-7 (HRTF+AmbisonicBus): 360deg/s_hrtf_orbit_splatter={worst_hrtf_orbit_db:.2} dB \
+         (0ms_stepped_hrtf_control={worst_stepped_hrtf_db:.2} dB); \
+         SA7_hrtf_ambisonic_f64_digest={:#018x}, wav24_digest={:#018x}, diff_bytes=({}, {})",
+        report.f64_digest, report.wav24_digest, report.differing_f64_bytes, report.differing_wav_bytes
     );
 }

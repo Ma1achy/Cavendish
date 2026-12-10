@@ -24,7 +24,7 @@ use std::f64::consts::FRAC_PI_2;
 use cav_core::acoustics::{db_to_amplitude_gain, portable_log10};
 use cav_core::maths::{Pose, Quat, Vec3};
 
-use crate::{OnePole, OnePoleBands, SAMPLE_RATE};
+use crate::{AmbisonicOrder, HrtfInterpolation, OnePole, OnePoleBands, SAMPLE_RATE};
 
 /// Effective spherical head radius `a` fitted to the MIT KEMAR compact horizontal HRIRs
 /// (`10.24 cm` = `0.1024 m`, `27.5 µs` RMS residual across `0° … 180°`;
@@ -71,7 +71,7 @@ pub const KEMAR_ILD_DB: [[f64; 5]; 5] = [
     [0.0, 13.0, 21.8, 19.4, 18.3], // 8 000 Hz
 ];
 
-/// Spatialisation mode for `R1` direct sound (`docs/research/audio.md` §2.6, §9.2).
+/// Spatialisation mode for `R1`–`R4` direct sound (`docs/research/audio.md` §2.6, §9.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpatialMode {
     /// Binaural Woodworth interaural delay plus the 3-band head-shadow shelving filter
@@ -84,6 +84,13 @@ pub enum SpatialMode {
     /// Woodworth interaural delay with unity `0 dB` ILD across all frequencies (control arm
     /// isolating ITD from the head-shadow shelf).
     WoodworthNoShelf,
+    /// Direct time-domain `48 000 Hz` HRIR FIR convolution (`Nearest` or Kistler & Wightman
+    /// `TimeAligned` minimum-phase + excess-ITD interpolation; `TASK-S31-04`, `SA-5`).
+    Hrtf(HrtfInterpolation),
+    /// Direct point-source path encoded and decoded through a low-order spherical-harmonic
+    /// ambisonic intermediate (`SA-5b` paired control arm: `Order1` fails `<= 30 µs` with
+    /// `> 100 µs` ITD RMS error, while `Order3` achieves `<= 15 µs`).
+    AmbisonicDirect(AmbisonicOrder),
 }
 
 /// Portable bit-exact principal inverse sine `arcsin(x)` in radians (`[-pi / 2, +pi / 2]`) for
