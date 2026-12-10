@@ -12,12 +12,13 @@ use cav_core::time::Time;
 use cav_core::trig::{cos_turns, sin_turns};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, CONTROL_TICK_SAMPLES, ControlTick,
-    DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, Directivity, EAR_BANDS, EarBands, GainLaw, Generator,
-    INFRA_BANDS, LateTickEvent, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
-    MIN_DISTANCE_M, MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, Ramp, RenderConfig, SAMPLE_RATE,
-    SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, SampleClock, SoundSource, SourceAttachment,
-    SourceId, SourceParams, StereoFrame, TickSnapshot, TonePartial, verify_byte_identity,
+    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AudioError, AudioEvent, AudioRenderer,
+    BLOCK_LEN, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DelayKind,
+    DelayLine, Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, INFRA_BANDS,
+    LateTickEvent, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M,
+    MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, Ramp, RenderConfig, SAMPLE_RATE, SAMPLE_RATE_HZ,
+    SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, SampleClock, SoundSource, SourceAttachment, SourceId,
+    SourceParams, StereoFrame, TickSnapshot, TonePartial, limp_mass_law_tl_db, verify_byte_identity,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -969,7 +970,16 @@ fn bit_exact_source_scan_and_resource_bounds_hold() {
             violations.push(format!("{}: {v}", path.display()));
         }
     }
-    assert!(scanned >= 7, "expected >= 7 non-test cav-audio source files, found {scanned}");
+    assert!(scanned >= 8, "expected >= 8 non-test cav-audio source files, found {scanned}");
+    // Also scan the non-test prefix of `crates/cav-core/src/acoustics.rs`, which `cav_audio::material`
+    // delegates its portable slab arithmetic to (PR #449 review M2).
+    let core_acoustics_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cav-core/src/acoustics.rs");
+    let core_acoustics_full = std::fs::read_to_string(&core_acoustics_path).unwrap();
+    let core_acoustics_prod = core_acoustics_full.split("#[cfg(test)]").next().expect("non-test prefix");
+    assert!(core_acoustics_prod.lines().count() > 100);
+    for v in find_forbidden_float_ops(core_acoustics_prod) {
+        violations.push(format!("{}: {v}", core_acoustics_path.display()));
+    }
     assert!(
         violations.is_empty(),
         "forbidden non-portable float operations on bit-exact path:\n{}",
@@ -1056,4 +1066,108 @@ fn bit_exact_source_scan_and_resource_bounds_hold() {
     );
     let _ = StereoFrame::new(0.25, -0.25) * 2.0 + StereoFrame::ZERO;
     assert_eq!(DEFAULT_RAMP_SAMPLES, 2_400);
+}
+
+#[test]
+fn sa3_acoustic_material_transmission_gains_and_controls_hold() {
+    let glass = AcousticMaterial::try_new(
+        2_500.0,
+        Some(70.0e9),
+        Some(0.22),
+        [0.10, 0.08, 0.04, 0.03, 0.02, 0.02, 0.02, 0.02],
+        0.05,
+        0.002,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let concrete = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+
+    // 6 mm glass: f_c ~ 1 995 Hz -> bands 63..500 Hz (< f_c / 2) match mass law within 0.5 dB,
+    // and linear amplitude gains invert back to TL_dB within 1e-12 dB.
+    let fc_glass = glass.coincidence_frequency_hz(0.006).unwrap();
+    assert!((fc_glass - 1_995.0).abs() / 1_995.0 < 0.02);
+    let gains = glass.band_transmission_gains(0.006).unwrap();
+    let tls = glass.band_transmission_loss_db(0.006).unwrap();
+    for b in 0..4 {
+        let f = EAR_BAND_CENTRES_HZ[b];
+        assert!(f < 0.5 * fc_glass);
+        let mass_db = limp_mass_law_tl_db(2_500.0 * 0.006, f).unwrap();
+        let gain_db = -20.0 * gains[b].log10();
+        assert!((tls[b] - mass_db).abs() <= 0.5);
+        assert!((gain_db - mass_db).abs() <= 0.5);
+    }
+
+    // Thick concrete wall (0.40 m): capped at <= 60 dB; open door (0 dB) raises level >= 30 dB.
+    let capped_400 = concrete.band_transmission_loss_db(0.40).unwrap();
+    assert!(capped_400.iter().all(|&tl| tl <= 60.0));
+    assert!(capped_400[3] >= 30.0, "closed wall vs open door at 500 Hz must differ by >= 30 dB");
+
+    // Control 1: uncapped 0.40 m concrete exceeds 60 dB.
+    let uncapped_400 = concrete.uncapped_slab(0.40).unwrap().uncapped_band_transmission_loss_db();
+    assert!(uncapped_400.iter().any(|&tl| tl > 60.0));
+
+    // Control 2: half-space impedance alone on 0.20 m concrete at 500 Hz misses mass law by ~28 dB.
+    let half_db = concrete.slab(0.20).unwrap().half_space_impedance_tl_db();
+    let mass_500 = limp_mass_law_tl_db(2_400.0 * 0.20, 500.0).unwrap();
+    assert!((mass_500 - half_db).abs() > 27.0);
+
+    // Refusals on missing E or nu and out-of-range surface fields.
+    let water = AcousticMaterial::try_new(
+        998.0,
+        None,
+        None,
+        [0.01, 0.01, 0.01, 0.01, 0.02, 0.02, 0.03, 0.03],
+        0.05,
+        0.001,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    assert_eq!(water.transmission_loss_db(0.10, 500.0), Err(AcousticMaterialError::MissingYoungModulus));
+    assert_eq!(
+        AcousticMaterial::try_new(
+            1_000.0,
+            Some(1.0e9),
+            Some(0.2),
+            [0.1, 1.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+            0.1,
+            0.01,
+            60.0
+        ),
+        Err(AcousticMaterialError::InvalidAbsorption { band: 1, value: 1.2 })
+    );
+    assert_eq!(
+        AcousticMaterial::try_new(1_000.0, Some(1.0e9), Some(0.2), [0.1; EAR_BANDS], -0.1, 0.01, 60.0),
+        Err(AcousticMaterialError::InvalidScattering { scattering: -0.1 })
+    );
+    assert_eq!(
+        AcousticMaterial::try_new(1_000.0, Some(1.0e9), Some(0.2), [0.1; EAR_BANDS], 0.1, 0.0, 60.0),
+        Err(AcousticMaterialError::InvalidLossFactor { loss_factor: 0.0 })
+    );
+    assert_eq!(
+        AcousticMaterial::try_new(1_000.0, Some(1.0e9), Some(0.2), [0.1; EAR_BANDS], 0.1, 1.0e-308, 60.0),
+        Err(AcousticMaterialError::InvalidLossFactor { loss_factor: 1.0e-308 })
+    );
+    // Incompressible boundary `poisson = 0.5` is accepted as a surface reflector (matching
+    // `MaterialSpec::validate`) and deferred-refused when queried as an elastic plate (`slab`).
+    let elastomer = AcousticMaterial::try_new(
+        1_100.0,
+        Some(1.0e7),
+        Some(0.5),
+        [0.05; EAR_BANDS],
+        0.10,
+        0.10,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    assert!((elastomer.band_reflection_energy()[0] - 0.95).abs() < 1.0e-15);
+    assert_eq!(elastomer.slab(0.05), Err(AcousticMaterialError::InvalidPoissonRatio { poisson: 0.5 }));
 }

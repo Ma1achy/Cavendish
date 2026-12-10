@@ -36,7 +36,9 @@
 //! four `f32` LUTs and the order-by-order and white-furnace references, `atmosphere`, S21); the
 //! wind-field trait and the stateless seekable analytic boundary-layer wind field (`wind`, S6:
 //! logarithmic and power-law vertical mean shear plus keyed Kaimal gust sinusoids with
-//! frozen-turbulence advection delay).
+//! frozen-turbulence advection delay); single-leaf acoustic material physics (`acoustics`, S31:
+//! areal mass, plate bending stiffness, coincidence frequency, limp-leaf mass-law and Sharp's
+//! coincidence-damped transmission loss with flanking caps, portable bit-exact arithmetic).
 //!
 //! ## What it may depend on
 //! No other workspace crate, and no outside crate either (`cav-validate` in its tests only).
@@ -46,6 +48,7 @@
 
 #![warn(missing_docs)]
 
+pub mod acoustics;
 pub mod analytic;
 pub mod anchors;
 pub mod atmosphere;
