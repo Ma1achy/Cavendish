@@ -809,7 +809,7 @@ pub struct FrameTiming<'a> {
 }
 
 impl<'a> FrameTiming<'a> {
-    fn inert() -> Self {
+    pub(crate) fn inert() -> Self {
         Self {
             timer: None,
             slot: 0,
