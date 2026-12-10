@@ -313,7 +313,9 @@
 # cav-audio, 5 in cav-sim/tests/acoustic_materials.rs): quick 2047 + 7 = 2054.
 # TASK-S21-29 (aerial perspective replaces distance fog): +6 quick tests (1 in cav-render::look,
 # 1 in cav-render::sky, 4 in cav-render::aerial): quick 2054 + 6 = 2060.
-quick 2060
+# TASK-S6-30 (R1 closed-form Gait::Sway modal driver, SWY-1..SWY-5): +5 quick tests in
+# cav-sim/tests/sway.rs: quick 2060 + 5 = 2065.
+quick 2065
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

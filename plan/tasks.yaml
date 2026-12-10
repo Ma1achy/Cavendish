@@ -1439,6 +1439,7 @@
   title: "The paper's remaining provisional rows through cav: the flight-phase figure's passes (point masses, Spot, a moving voxel torus), and the ten shapes' scenes for the sweep, cost, crossover, whole-mesh and decimation tables and the cut-away figure"
 - id: TASK-S6-30
   milestone: S6
+  status: done
   title: "R1, the Sway driver (docs/research/sway.md section 2.2): a closed-form Gait::Sway beside Gait::Walk in cav-sim rig.rs, each joint a sum of modes from the beam model (chain_modes) driven by the keyed gust of -33, portable trig, no solver; a tree rig's gravity is exact per piece; pass: the rig's read equals the moved-tetrahedra / per-bone closed form (S6-08, S6-29) at 10 times in a gust to 1e-10 rad; the cantilever chain's f1 is within 1 % of Euler-Bernoulli at 8 pieces (base joint 2EI/l) and f2 within 5 % at 6; controls: one piece is >= 20 % off f1, uniform base springs miss 1 % at 8 pieces, amplitude zero reads exactly the rest tree"
 - id: TASK-S6-31
   milestone: S6
