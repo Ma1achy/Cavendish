@@ -201,6 +201,67 @@ impl Handover {
         Self { options, ..Self::new() }
     }
 
+    /// Its rule switches ([`HandoverOptions`]).
+    #[must_use]
+    pub const fn options(&self) -> HandoverOptions {
+        self.options
+    }
+
+    /// Sets its rule switches (for the control arms of tests).
+    pub fn set_options(&mut self, options: HandoverOptions) {
+        self.options = options;
+    }
+
+    /// Clears the drawn set and frame counter while keeping [`Self::options`].
+    pub fn clear(&mut self) {
+        self.drawn.clear();
+        self.frame = 0;
+    }
+
+    /// Whether node `node` is currently in [`Self::drawn`].
+    #[must_use]
+    pub fn contains(&self, node: NodeKey) -> bool {
+        self.drawn.contains(&node)
+    }
+
+    /// Whether nothing is drawn yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.drawn.is_empty()
+    }
+
+    /// Resident heap bytes held by the handover's drawn `BTreeSet`.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        cav_prof::memory::btreemap_heap_bytes::<NodeKey, ()>(self.drawn.len())
+    }
+
+    /// Adopts `partition` (the drawn list of another [`Handover`] on the same `source`, such as the
+    /// engine's settled handover on the renderer's first frame) when this handover has drawn
+    /// nothing yet, every node of `partition` is non-empty and ready (or `!options.wait`), and
+    /// `partition` is a balanced partition of `source`. Returns `true` when adopted.
+    pub fn adopt(
+        &mut self,
+        source: &dyn CutSource,
+        partition: &[NodeKey],
+        ready: &dyn Fn(NodeKey) -> bool,
+    ) -> bool {
+        if !self.drawn.is_empty() || partition.is_empty() {
+            return false;
+        }
+        let drawable = |node: NodeKey| !self.options.wait || ready(node);
+        if !partition.iter().all(|&n| !source.info(n.0, n.1).empty && drawable(n)) {
+            return false;
+        }
+        if Coverage::new().defects(source, partition) != (0, 0)
+            || (self.options.balance && unbalanced(source, partition) != 0)
+        {
+            return false;
+        }
+        self.drawn = partition.iter().copied().collect();
+        true
+    }
+
     /// The drawn nodes, ascending: a balanced partition of what has been drawn so far.
     #[must_use]
     pub fn drawn(&self) -> Vec<NodeKey> {
@@ -233,6 +294,9 @@ impl Handover {
         let mut waiting = BTreeSet::new();
         let mut held = BTreeSet::new();
         let drawable = |node: NodeKey| !options.wait || ready(node);
+
+        // Drop any previously provisional node that `source` has since proved holds no matter.
+        self.drawn.retain(|&(l, k)| !source.info(l, k).empty);
 
         // The roots, as each becomes ready.
         let covered: BTreeSet<ChunkKey> = self.drawn.iter().map(|&(l, k)| ancestor(l, k, top)).collect();

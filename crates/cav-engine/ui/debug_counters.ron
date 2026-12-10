@@ -12,8 +12,8 @@
         ],
     )),
     ("counters.stream", (
-        counters: ["stream.made", "stream.let_go", "mesh."],
-        gauges: ["gauge.stream_queue", "gauge.stream_resident_bytes", "gauge.stream_standing"],
+        counters: ["stream.made", "stream.let_go", "handover.", "mesh."],
+        gauges: ["gauge.stream_queue", "gauge.stream_resident_bytes", "gauge.handover_held"],
         rates: [
             PerSecond("chunks made per s", "stream.made"),
         ],
