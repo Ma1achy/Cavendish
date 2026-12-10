@@ -20,7 +20,8 @@ use std::sync::OnceLock;
 
 pub use cav_core::acoustics::{
     AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR, DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING,
-    EAR_BAND_CENTRES_HZ, EAR_BANDS, ElasticSlab, MAX_TL_LIMIT_DB, limp_mass_law_tl_db,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, ElasticSlab, MAX_LOSS_FACTOR, MAX_THICKNESS_M, MAX_TL_LIMIT_DB,
+    MIN_LOSS_FACTOR, MIN_MAX_TL_DB, MIN_THICKNESS_M, limp_mass_law_tl_db,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -107,16 +108,21 @@ pub struct MaterialSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
     pub scattering: Option<f64>,
-    /// Internal structural damping loss factor `η`, dimensionless, above `0` and at most `1`
-    /// (`TASK-S31-01`: sets Sharp's coincidence dip/rise above `f_c` and modal impact decay).
+    /// Internal structural damping loss factor `η`, dimensionless, from [`MIN_LOSS_FACTOR`]
+    /// (`1e-9`) to `1` (`TASK-S31-01`: sets Sharp's coincidence dip/rise above `f_c` and modal
+    /// impact decay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-unit" = "1"), title = "Loss factor η")]
+    #[schemars(range(min = 1.0e-9, max = 1.0), extend("x-unit" = "1"), title = "Loss factor η")]
     pub loss_factor: Option<f64>,
-    /// Per-material flanking transmission-loss ceiling, decibels (`dB`), above `0` and at most
-    /// [`MAX_TL_LIMIT_DB`] (`200 dB`); absent for [`DEFAULT_MAX_TL_DB`] (`60 dB`,
+    /// Per-material flanking transmission-loss ceiling, decibels (`dB`), from [`MIN_MAX_TL_DB`]
+    /// (`1e-6 dB`) to [`MAX_TL_LIMIT_DB`] (`200 dB`); absent for [`DEFAULT_MAX_TL_DB`] (`60 dB`,
     /// `docs/research/audio.md` §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-unit" = "dB"), title = "Max transmission loss")]
+    #[schemars(
+        range(min = 1.0e-6, max = 200.0),
+        extend("x-unit" = "dB"),
+        title = "Max transmission loss"
+    )]
     pub max_tl: Option<f64>,
 }
 
@@ -531,8 +537,12 @@ impl MaterialSpec {
         if let Some(s) = self.scattering {
             crate::spec::within(&format!("{at}.scattering"), s, (0.0, 1.0))?;
         }
-        open("loss_factor", self.loss_factor, 1.0)?;
-        open("max_tl", self.max_tl, MAX_TL_LIMIT_DB)?;
+        if let Some(eta) = self.loss_factor {
+            crate::spec::within(&format!("{at}.loss_factor"), eta, (MIN_LOSS_FACTOR, MAX_LOSS_FACTOR))?;
+        }
+        if let Some(cap) = self.max_tl {
+            crate::spec::within(&format!("{at}.max_tl"), cap, (MIN_MAX_TL_DB, MAX_TL_LIMIT_DB))?;
+        }
         Ok(())
     }
 
@@ -576,7 +586,12 @@ impl MaterialSpec {
     /// # Errors
     /// Refuses with [`AcousticMaterialError::MissingYoungModulus`] when `self.young` is `None` or
     /// [`AcousticMaterialError::MissingPoissonRatio`] when `self.poisson` is `None` (never guessing
-    /// missing elastic constants), or when `density <= 0` or `thickness_m <= 0`.
+    /// missing elastic constants), or with [`AcousticMaterialError::InvalidDensity`],
+    /// [`AcousticMaterialError::InvalidYoungModulus`],
+    /// [`AcousticMaterialError::InvalidPoissonRatio`] (e.g. `poisson` on the `-1.0` or `0.5`
+    /// boundary), [`AcousticMaterialError::InvalidThickness`],
+    /// [`AcousticMaterialError::InvalidLossFactor`] or [`AcousticMaterialError::InvalidMaxTl`] when
+    /// any parameter lies outside its physical plate domain.
     pub fn elastic_slab(&self, thickness_m: f64) -> Result<ElasticSlab, AcousticMaterialError> {
         ElasticSlab::try_new(
             self.density,
@@ -627,16 +642,19 @@ impl MaterialSpec {
     /// # Errors
     /// Returns [`AcousticMaterialError::InvalidDensity`],
     /// [`AcousticMaterialError::InvalidThickness`] or [`AcousticMaterialError::InvalidFrequency`]
-    /// when `density`, `thickness_m` or `frequency_hz` is non-positive or non-finite.
+    /// when `density`, `thickness_m` or `frequency_hz` lies outside its physical domain.
     pub fn limp_mass_law_tl_db(
         &self,
         thickness_m: f64,
         frequency_hz: f64,
     ) -> Result<f64, AcousticMaterialError> {
-        if !(self.density.is_finite() && self.density > 0.0) {
+        if !(self.density.is_finite()
+            && (cav_core::acoustics::MIN_SLAB_DENSITY_KG_M3..=cav_core::acoustics::MAX_SLAB_DENSITY_KG_M3)
+                .contains(&self.density))
+        {
             return Err(AcousticMaterialError::InvalidDensity { density_kg_m3: self.density });
         }
-        if !(thickness_m.is_finite() && thickness_m > 0.0) {
+        if !(thickness_m.is_finite() && (MIN_THICKNESS_M..=MAX_THICKNESS_M).contains(&thickness_m)) {
             return Err(AcousticMaterialError::InvalidThickness { thickness_m });
         }
         limp_mass_law_tl_db(self.density * thickness_m, frequency_hz)

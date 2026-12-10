@@ -971,6 +971,15 @@ fn bit_exact_source_scan_and_resource_bounds_hold() {
         }
     }
     assert!(scanned >= 8, "expected >= 8 non-test cav-audio source files, found {scanned}");
+    // Also scan the non-test prefix of `crates/cav-core/src/acoustics.rs`, which `cav_audio::material`
+    // delegates its portable slab arithmetic to (PR #449 review M2).
+    let core_acoustics_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cav-core/src/acoustics.rs");
+    let core_acoustics_full = std::fs::read_to_string(&core_acoustics_path).unwrap();
+    let core_acoustics_prod = core_acoustics_full.split("#[cfg(test)]").next().expect("non-test prefix");
+    assert!(core_acoustics_prod.lines().count() > 100);
+    for v in find_forbidden_float_ops(core_acoustics_prod) {
+        violations.push(format!("{}: {v}", core_acoustics_path.display()));
+    }
     assert!(
         violations.is_empty(),
         "forbidden non-portable float operations on bit-exact path:\n{}",
@@ -1143,4 +1152,22 @@ fn sa3_acoustic_material_transmission_gains_and_controls_hold() {
         AcousticMaterial::try_new(1_000.0, Some(1.0e9), Some(0.2), [0.1; EAR_BANDS], 0.1, 0.0, 60.0),
         Err(AcousticMaterialError::InvalidLossFactor { loss_factor: 0.0 })
     );
+    assert_eq!(
+        AcousticMaterial::try_new(1_000.0, Some(1.0e9), Some(0.2), [0.1; EAR_BANDS], 0.1, 1.0e-308, 60.0),
+        Err(AcousticMaterialError::InvalidLossFactor { loss_factor: 1.0e-308 })
+    );
+    // Incompressible boundary `poisson = 0.5` is accepted as a surface reflector (matching
+    // `MaterialSpec::validate`) and deferred-refused when queried as an elastic plate (`slab`).
+    let elastomer = AcousticMaterial::try_new(
+        1_100.0,
+        Some(1.0e7),
+        Some(0.5),
+        [0.05; EAR_BANDS],
+        0.10,
+        0.10,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    assert!((elastomer.band_reflection_energy()[0] - 0.95).abs() < 1.0e-15);
+    assert_eq!(elastomer.slab(0.05), Err(AcousticMaterialError::InvalidPoissonRatio { poisson: 0.5 }));
 }

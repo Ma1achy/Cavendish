@@ -222,11 +222,12 @@ Every entry in `scenes/materials.ron` carries optional acoustic fields (`docs/re
   (`63, 125, 250, 500, 1 000, 2 000, 4 000, 8 000 Hz`), because surface porosity and roughness make
   measured absorption 50 to 330 times larger than the half-space impedance mismatch alone;
 - `scattering`: fraction of reflected energy scattered non-specularly, in `[0, 1]`;
-- `loss_factor`: internal structural damping `η` in `(0, 1]`, setting the coincidence dip and
-  `9 dB/octave` rise in Sharp's transmission-loss model above `f_c / 2` and modal impact decay;
-- `max_tl`: optional flanking ceiling in dB (`(0, 200]`), defaulting to `DEFAULT_MAX_TL_DB` (`60 dB`)
-  so thick walls respect real-building flanking and an opened doorway still raises the level by at
-  least `30 dB`.
+- `loss_factor`: internal structural damping `η` in `[1e-9, 1]` (`MIN_LOSS_FACTOR` to
+  `MAX_LOSS_FACTOR`), setting the coincidence dip and `9 dB/octave` rise in Sharp's
+  transmission-loss model above `f_c / 2` and modal impact decay;
+- `max_tl`: optional flanking ceiling in dB (`[1e-6, 200]`, `MIN_MAX_TL_DB` to `MAX_TL_LIMIT_DB`),
+  defaulting to `DEFAULT_MAX_TL_DB` (`60 dB`) so thick walls respect real-building flanking and an
+  opened doorway still raises the level by at least `30 dB`.
 
 Single-leaf plate physics lives in `crates/cav-core/src/acoustics.rs` (`ElasticSlab`,
 `limp_mass_law_tl_db()`, `AcousticMaterialError`, portable `+ - * / sqrt` and `cav_core::portable`

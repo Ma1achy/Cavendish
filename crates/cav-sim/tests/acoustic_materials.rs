@@ -206,7 +206,7 @@ fn sa3_flanking_cap_and_open_door_contrast_hold_and_uncapped_or_low_cap_controls
 
     // Closed vs open doorway (`TL_open = 0 dB`):
     // - Across every band in `500 Hz .. 4 kHz` (bands 3..=6), opening a doorway in a 110 mm brick
-    //   wall (`45.4 .. 60.0 dB`) or 200 mm concrete wall (`48.5 .. 60.0 dB`) raises the transmitted
+    //   wall (`39.9 .. 60.0 dB`) or 200 mm concrete wall (`52.5 .. 60.0 dB`) raises the transmitted
     //   level by >= 30.0 dB.
     // - On a thin 25 mm oak door (`f_c = 635 Hz`, `eta = 0.01`, `nu = 0.35` isotropic panel),
     //   `1 kHz` sits inside Sharp's coincidence dip (`23.09 dB` vs limp-mass `43.09 dB`), while
@@ -343,18 +343,25 @@ fn missing_elastic_constants_and_bad_acoustic_specs_are_refused_by_name() {
         let why = m.validate("materials[0]").unwrap_err().0;
         assert!(why.starts_with("materials[0].scattering"), "{bad}: {why}");
     }
-    for bad in [0.0, -0.01, 1.01, f64::NAN, f64::INFINITY] {
+    for bad in [0.0, 1.0e-308, -0.01, 1.01, f64::NAN, f64::INFINITY] {
         let mut m = plain.clone();
         m.loss_factor = Some(bad);
         let why = m.validate("materials[0]").unwrap_err().0;
         assert!(why.starts_with("materials[0].loss_factor"), "{bad}: {why}");
     }
-    for bad in [0.0, -10.0, MAX_TL_LIMIT_DB + 1.0, f64::NAN, f64::INFINITY] {
+    for bad in [0.0, 1.0e-12, -10.0, MAX_TL_LIMIT_DB + 1.0, f64::NAN, f64::INFINITY] {
         let mut m = plain.clone();
         m.max_tl = Some(bad);
         let why = m.validate("materials[0]").unwrap_err().0;
         assert!(why.starts_with("materials[0].max_tl"), "{bad}: {why}");
     }
+    // `poisson: Some(0.5)` is valid material data (`MaterialSpec::validate` accepts `[-1, 0.5]`),
+    // while `elastic_slab` refuses the `0.5` incompressible boundary with `InvalidPoissonRatio`.
+    let mut rubber = plain.clone();
+    rubber.young = Some(1.0e7);
+    rubber.poisson = Some(0.5);
+    assert_eq!(rubber.validate("materials[0]"), Ok(()));
+    assert_eq!(rubber.elastic_slab(0.05), Err(AcousticMaterialError::InvalidPoissonRatio { poisson: 0.5 }));
 
     // Boundary values that ARE valid pass cleanly.
     let mut boundary = plain;
