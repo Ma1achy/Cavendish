@@ -574,14 +574,24 @@ fn hermite_block(k0: (f64, f64), k1: (f64, f64), u: f64) -> f64 {
     h00 * k0.0 + h10 * m0 + h01 * k1.0 + h11 * m1
 }
 
+/// Maximum number of individual [`LateTickEvent`] records retained in
+/// [`AudioRenderer::late_ticks`] (`256`).
+///
+/// Pre-reserved up front when [`RenderConfig::track_late_ticks`] is `true` so real-time device
+/// callbacks never reallocate or grow memory unboundedly while a window is idle or minimised;
+/// [`AudioRenderer::late_tick_count`] continues counting every late tick without bound.
+pub const MAX_LATE_TICK_EVENTS: usize = 256;
+
 /// Deterministic fixed-block audio renderer bridging [`ControlTick`] snapshots and [`SoundSource`]
 /// voices to arbitrary host callback sizes via [`BlockRing`].
+#[derive(Debug)]
 pub struct AudioRenderer {
     config: RenderConfig,
     voices: Vec<VoiceState>,
     snapshots: BTreeMap<ControlTick, TickSnapshot>,
     listener_pose: Pose,
     late_ticks: Vec<LateTickEvent>,
+    late_tick_count: u64,
     ring: BlockRing,
 }
 
@@ -605,19 +615,41 @@ impl AudioRenderer {
         for src in sorted {
             voices.push(VoiceState::try_new(src, &config)?);
         }
+        let late_ticks =
+            if config.track_late_ticks { Vec::with_capacity(MAX_LATE_TICK_EVENTS) } else { Vec::new() };
         Ok(Self {
             config,
             voices,
             snapshots: BTreeMap::new(),
             listener_pose: Pose::at(Vec3::ZERO),
-            late_ticks: Vec::new(),
+            late_ticks,
+            late_tick_count: 0,
             ring: BlockRing::new(),
         })
     }
 
     /// Queues a control-plane [`TickSnapshot`] keyed by its [`ControlTick`].
+    ///
+    /// Snapshots whose [`ControlTick`] start sample lies strictly behind
+    /// [`Self::next_block_sample`] have already been rendered and are ignored so stale control
+    /// deliveries after a UI hitch cannot accumulate in memory.
     pub fn submit_snapshot(&mut self, snapshot: TickSnapshot) {
+        if snapshot.tick.sample_start() < self.ring.next_block_sample() {
+            return;
+        }
         self.snapshots.insert(snapshot.tick, snapshot);
+    }
+
+    /// Sample index at which the next internal `128`-sample DSP block will begin.
+    #[must_use]
+    pub const fn next_block_sample(&self) -> u64 {
+        self.ring.next_block_sample()
+    }
+
+    /// Number of future [`TickSnapshot`]s currently queued and waiting to be consumed.
+    #[must_use]
+    pub fn snapshots_pending(&self) -> usize {
+        self.snapshots.len()
     }
 
     /// Most recent listener [`Pose`] applied on a control-tick boundary.
@@ -626,10 +658,17 @@ impl AudioRenderer {
         self.listener_pose
     }
 
-    /// Late control ticks logged so far.
+    /// Bounded log of up to [`MAX_LATE_TICK_EVENTS`] (`256`) late control ticks recorded so far.
     #[must_use]
     pub fn late_ticks(&self) -> &[LateTickEvent] {
         &self.late_ticks
+    }
+
+    /// Total count of late control ticks encountered so far (`0` when `track_late_ticks` is `false`
+    /// or every tick arrived on time), uncapped past [`MAX_LATE_TICK_EVENTS`].
+    #[must_use]
+    pub const fn late_tick_count(&self) -> u64 {
+        self.late_tick_count
     }
 
     /// Stated fixed software latency in stereo frames (`128` samples).
@@ -646,10 +685,18 @@ impl AudioRenderer {
         let snapshots = &mut self.snapshots;
         let listener_pose = &mut self.listener_pose;
         let late_ticks = &mut self.late_ticks;
+        let late_tick_count = &mut self.late_tick_count;
 
         self.ring.pull_callback(output, |block_start, out_block| {
             if block_start % CONTROL_TICK_SAMPLES == 0 {
                 let tick = ControlTick(block_start / CONTROL_TICK_SAMPLES);
+                while let Some((&oldest, _)) = snapshots.first_key_value() {
+                    if oldest < tick {
+                        snapshots.pop_first();
+                    } else {
+                        break;
+                    }
+                }
                 let snap_initial = block_start == 0;
                 if let Some(snapshot) = snapshots.remove(&tick) {
                     *listener_pose = snapshot.listener_pose;
@@ -664,7 +711,10 @@ impl AudioRenderer {
                         }
                     }
                 } else if config.track_late_ticks {
-                    late_ticks.push(LateTickEvent { tick, sample_index: block_start });
+                    *late_tick_count = late_tick_count.saturating_add(1);
+                    if late_ticks.len() < MAX_LATE_TICK_EVENTS {
+                        late_ticks.push(LateTickEvent { tick, sample_index: block_start });
+                    }
                 }
             }
 
@@ -756,6 +806,45 @@ impl AudioRenderer {
         }
         Ok(RenderedAudio {
             sample_rate_hz: config.sample_rate_hz,
+            left,
+            right,
+            late_ticks: renderer.late_ticks,
+        })
+    }
+
+    /// Control-arm offline renderer for `SA-6` tests: runs the full `R1` stereo voice pipeline with
+    /// an unrestricted ramp duration (`0` for a step or `< 30 ms` for sub-threshold ramp splatter
+    /// controls) while production [`Self::try_new`] / [`Self::render_offline`] refuse `< 30 ms`.
+    #[cfg(test)]
+    pub(crate) fn render_offline_unclamped_ramp(
+        sources: Vec<SoundSource>,
+        snapshots: Vec<TickSnapshot>,
+        total_frames: usize,
+        unclamped_ramp_samples: usize,
+        base_config: RenderConfig,
+    ) -> Result<RenderedAudio, AudioError> {
+        let valid_cfg = RenderConfig { ramp_samples: crate::MIN_RAMP_SAMPLES, ..base_config };
+        let mut renderer = Self::try_new(sources, valid_cfg)?;
+        for voice in &mut renderer.voices {
+            voice.gain_ramp = Ramp::unclamped(1.0, unclamped_ramp_samples);
+            voice.band_ramps = [Ramp::unclamped(1.0, unclamped_ramp_samples); EAR_BANDS];
+            voice.pan_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
+            voice.left_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+            voice.right_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+        }
+        for snap in snapshots {
+            renderer.submit_snapshot(snap);
+        }
+        let mut frames = vec![StereoFrame::ZERO; total_frames];
+        renderer.render_callback(&mut frames);
+        let mut left = Vec::with_capacity(total_frames);
+        let mut right = Vec::with_capacity(total_frames);
+        for f in frames {
+            left.push(f.left);
+            right.push(f.right);
+        }
+        Ok(RenderedAudio {
+            sample_rate_hz: valid_cfg.sample_rate_hz,
             left,
             right,
             late_ticks: renderer.late_ticks,

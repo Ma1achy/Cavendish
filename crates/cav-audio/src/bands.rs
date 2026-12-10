@@ -1,5 +1,6 @@
-//! First-order one-pole low-pass filters and unity-reconstructing complementary multi-band filter
-//! banks (`docs/research/audio.md` §6.1, §9.1).
+//! First-order one-pole low-pass filters, unity-reconstructing complementary multi-band filter
+//! banks and calibrated 8th-order Butterworth octave-shelf cascades
+//! (`docs/research/audio.md` §6.1, §9.1).
 //!
 //! Each [`OnePole`] stage advances by `z <- z + a * (x - z)` using `+ - *` only, with `a` derived
 //! from the `-3 dB` cutoff frequency via [`OnePole::cutoff_to_coeff`] using
@@ -231,9 +232,10 @@ pub enum BandFilterKind {
     /// `TASK-S31-02`.
     #[default]
     OnePole,
-    /// Calibrated 7-crossover 4th-order Butterworth shelf cascade ([`OctaveShelfBank`]): hits target
-    /// linear gains at all 8 [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) within `< 0.01 dB` up to
-    /// `26 dB/octave` ISO 9613-1 air-absorption slopes (`SA-1`).
+    /// Calibrated 7-crossover 8th-order Butterworth shelf cascade ([`OctaveShelfBank`], 4 cascaded
+    /// biquad sections per crossover): hits target linear gains at all 8 [`EAR_BAND_CENTRES_HZ`]
+    /// (`63 Hz … 8 000 Hz`) within `< 0.01 dB` up to `30.8 dB` half-octave ISO 9613-1
+    /// air-absorption slopes (`SA-1`).
     OctaveShelf,
 }
 
@@ -346,9 +348,10 @@ fn prewarped_tan(frequency_hz: f64, sample_rate_hz: f64) -> f64 {
     s / c.max(1.0e-9)
 }
 
-/// Seven-crossover (`89.1 Hz … 5 656.9 Hz`) 4th-order Butterworth high-shelf cascade calibrated so
-/// its exact discrete-time magnitude at all 8 [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) equals
-/// the requested per-band linear amplitude gains (`SA-1`).
+/// Seven-crossover (`89.1 Hz … 5 656.9 Hz`) 8th-order Butterworth high-shelf cascade (`4`
+/// identical biquad sections per crossover) calibrated so its exact discrete-time magnitude at all
+/// 8 [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) equals the requested per-band linear amplitude
+/// gains (`SA-1`).
 ///
 /// Starting from silence with equal band gains `[g; 8]`, every section has `b_0 = 1, b_1 = a_1,
 /// b_2 = a_2` and passes `x` through as `g * x` to `0` ulp.

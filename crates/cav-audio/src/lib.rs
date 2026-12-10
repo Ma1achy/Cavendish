@@ -1,7 +1,7 @@
 //! Deterministic spatial-audio core: physical sound sources, ISO 9613-1 atmospheric medium, `R1`
 //! direct-sound propagation (retarded-time Doppler, Woodworth-ITD + head-shadow shelf),
 //! control-tick clock, fractional delay lines, click-free parameter ramps, complementary one-pole
-//! and 4th-order Butterworth shelf banks, the fixed 128-sample callback ring and the bit-exact
+//! and 8th-order Butterworth shelf banks, the fixed 128-sample callback ring and the bit-exact
 //! offline/live renderer (`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1, 9.1).
 //!
 //! Conventions throughout this crate:
@@ -41,7 +41,7 @@
 //! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
 //!   Kaiser-windowed sinc interpolation (`SA-8`);
 //! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters, unity-reconstructing complementary
-//!   [`OnePoleBands`] filter banks and calibrated 4th-order Butterworth [`OctaveShelfBank`]s;
+//!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
 //! - [`render`]: [`AudioRenderer`], multi-threaded per-voice rendering summed in deterministic
@@ -96,8 +96,8 @@ pub use panning::{
 };
 pub use ramp::Ramp;
 pub use render::{
-    AudioEvent, AudioRenderer, BinauralParams, ByteIdentityReport, LateTickEvent, RenderConfig,
-    RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
+    AudioEvent, AudioRenderer, BinauralParams, ByteIdentityReport, LateTickEvent, MAX_LATE_TICK_EVENTS,
+    RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{

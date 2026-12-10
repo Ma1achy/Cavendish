@@ -17,13 +17,13 @@ use crate::{
     DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
     EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
     KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_DELAY_SAMPLES,
-    MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_RAMP_SAMPLES, OnePole,
-    PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M, Ramp, RenderConfig, SAMPLE_RATE, SAMPLE_RATE_HZ,
-    SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock, SoundSource,
-    SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial,
-    WOODWORTH_HEAD_RADIUS_M, head_shadow_ild_db, limp_mass_law_tl_db, listener_basis,
-    listener_pose_from_camera_basis, portable_asin, sound_speed_from_temperature_c, verify_byte_identity,
-    woodworth_itd_seconds,
+    MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M,
+    MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M, Ramp, RenderConfig,
+    RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
+    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
+    StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M, head_shadow_ild_db, limp_mass_law_tl_db,
+    listener_basis, listener_pose_from_camera_basis, portable_asin, solve_retarded_time,
+    sound_speed_from_temperature_c, verify_byte_identity, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -1629,6 +1629,30 @@ fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
         "control (21.33 ms tick-chord delay without sub-tick trajectory) must fail -40 dB, got {chord_6k_db:.1} dB"
     );
 
+    // Non-finite input guard on public `solve_retarded_time`: never panics or leaks NaN/inf.
+    for (bad_t, bad_c, bad_max_tau, bad_listener) in [
+        (f64::NAN, 343.2, 1.0, Vec3::ZERO),
+        (f64::INFINITY, 343.2, f64::INFINITY, Vec3::ZERO),
+        (0.5, f64::INFINITY, 1.0, Vec3::ZERO),
+        (0.5, f64::NAN, f64::NAN, Vec3::new(f64::NAN, 0.0, 0.0)),
+    ] {
+        let sol = solve_retarded_time(bad_t, bad_listener, Vec3::ZERO, bad_c, bad_max_tau, |_| {
+            (Pose::at(Vec3::new(3.0, 4.0, 0.0)), Vec3::new(10.0, 0.0, 0.0))
+        });
+        assert!(
+            sol.emission_time_s.is_finite()
+                && sol.delay_s.is_finite()
+                && sol.distance_m.is_finite()
+                && sol.doppler_ratio.is_finite()
+                && sol.delay_rate.is_finite(),
+            "non-finite solve_retarded_time input leaked non-finite output: {sol:?}"
+        );
+    }
+    let sol_bad_traj = solve_retarded_time(0.5, Vec3::ZERO, Vec3::ZERO, 343.2, 1.0, |_| {
+        (Pose::at(Vec3::new(f64::INFINITY, f64::NAN, 0.0)), Vec3::new(f64::NAN, 0.0, 0.0))
+    });
+    assert!(sol_bad_traj.doppler_ratio.is_finite() && sol_bad_traj.delay_s.is_finite());
+
     eprintln!(
         "SA-8 (R1): 1k cubic={r1_1k_cubic:.1} dB, sinc16={r1_1k_sinc16:.1} dB; \
          6k cubic={r1_6k_cubic:.1} dB, sinc16={r1_6k_sinc16:.1} dB; f_obs={f_meas:.2} Hz \
@@ -1910,8 +1934,101 @@ fn sa6_and_sa7_r1_direct_sound_splatter_and_byte_identity_hold() {
     };
     let model = DirectModel::try_new(dcfg).unwrap();
 
-    // 1. SA-6 through R1: (a) -20 dB gain event on a lateral source (`az = 60 deg`) at 30 ms ramp,
-    // and (b) a continuous 360 deg/s azimuth orbit at constant radius r = 3.0 m around a 1 kHz source.
+    // 1. SA-6 through R1:
+    // (a) -20 dB gain transition (1.0 -> 0.1) on a lateral 1 000 Hz R1 source (`az = 60 deg`,
+    //     `r = 3.0 m`, WoodworthHeadShadow + HeadShadowShelf + OctaveShelf + Sinc16) at 30 ms and
+    //     50 ms ramps vs 0 ms step and 20 ms ramp controls through the exact same R1 pipeline;
+    // (b) a continuous 360 deg/s azimuth orbit at constant radius r = 3.0 m around a 1 kHz source.
+    let az60_turns = 60.0 / 360.0;
+    let lat_pos = Vec3::new(3.0 * sin_turns(az60_turns), 3.0 * cos_turns(az60_turns), 0.0);
+    let step_frames = 24_000usize;
+    let step_sample: u64 = 12_000; // 0.25 s (inside ControlTick(11): 11 * 1024 = 11 264)
+    let step_tick = ControlTick(step_sample / CONTROL_TICK_SAMPLES);
+    let lat_src = vec![
+        SoundSource::tone(SourceId(1), SourceAttachment::World(Pose::at(lat_pos)), 1_000.0, 0.5).unwrap(),
+    ];
+    let mut lat_snaps = model.build_snapshots_for_frames(
+        &clock,
+        step_frames,
+        &lat_src,
+        |_| Pose::at(Vec3::ZERO),
+        |s, _| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    for snap in &mut lat_snaps {
+        if snap.tick == step_tick {
+            snap.events.push(AudioEvent::GainTarget {
+                source_id: SourceId(1),
+                sample_index: step_sample,
+                gain: 0.1,
+            });
+        } else if snap.tick > step_tick {
+            for p in &mut snap.sources {
+                p.gain = 0.1;
+            }
+        }
+    }
+    let out_k0 = SOFTWARE_LATENCY_SAMPLES + (step_sample as usize);
+    let eval_r1_gain_splatter = |out: &RenderedAudio| -> f64 {
+        let sp_l = band_splatter_db(&out.left[out_k0 - 2_400..out_k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+        let sp_r = band_splatter_db(&out.right[out_k0 - 2_400..out_k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+        sp_l.max(sp_r)
+    };
+
+    let rcfg_r1_30ms = RenderConfig { ramp_samples: MIN_RAMP_SAMPLES, ..dcfg.render_config() };
+    let rcfg_r1_50ms = RenderConfig { ramp_samples: DEFAULT_RAMP_SAMPLES, ..dcfg.render_config() };
+    let out_r1_30ms =
+        AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, rcfg_r1_30ms).unwrap();
+    let out_r1_50ms =
+        AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, rcfg_r1_50ms).unwrap();
+    let r1_gain_30ms_db = eval_r1_gain_splatter(&out_r1_30ms);
+    let r1_gain_50ms_db = eval_r1_gain_splatter(&out_r1_50ms);
+    assert!(
+        r1_gain_30ms_db <= -60.0,
+        "SA-6 (R1) 30 ms -20 dB gain ramp leaked {r1_gain_30ms_db:.2} dB > -60.0 dB"
+    );
+    assert!(
+        r1_gain_50ms_db <= -60.0,
+        "SA-6 (R1) 50 ms -20 dB gain ramp leaked {r1_gain_50ms_db:.2} dB > -60.0 dB"
+    );
+
+    // Production refusal + paired failing controls (0 ms step and 20 ms = 960 samples) through R1.
+    for short_ramp in [0usize, 960] {
+        let bad_cfg = RenderConfig { ramp_samples: short_ramp, ..dcfg.render_config() };
+        assert!(matches!(
+            AudioRenderer::render_offline(lat_src.clone(), lat_snaps.clone(), step_frames, bad_cfg),
+            Err(AudioError::RampTooShort { .. })
+        ));
+    }
+    let out_r1_0ms = AudioRenderer::render_offline_unclamped_ramp(
+        lat_src.clone(),
+        lat_snaps.clone(),
+        step_frames,
+        0,
+        dcfg.render_config(),
+    )
+    .unwrap();
+    let out_r1_20ms = AudioRenderer::render_offline_unclamped_ramp(
+        lat_src,
+        lat_snaps,
+        step_frames,
+        960,
+        dcfg.render_config(),
+    )
+    .unwrap();
+    let r1_gain_0ms_db = eval_r1_gain_splatter(&out_r1_0ms);
+    let r1_gain_20ms_db = eval_r1_gain_splatter(&out_r1_20ms);
+    assert!(
+        r1_gain_0ms_db > -20.0,
+        "control (R1 0 ms gain step) must leak > -20 dB, got {r1_gain_0ms_db:.2} dB"
+    );
+    assert!(
+        r1_gain_20ms_db > -60.0,
+        "control (R1 20 ms gain ramp) must fail <= -60 dB, got {r1_gain_20ms_db:.2} dB"
+    );
+
     let orbit_frames = 48_000 + SOFTWARE_LATENCY_SAMPLES + 1_024;
     let orbit_src = vec![SoundSource::tone(SourceId(1), SourceAttachment::Body(0), 1_000.0, 0.5).unwrap()];
     let orbit_snaps = model.build_snapshots_for_frames(
@@ -2007,8 +2124,40 @@ fn sa6_and_sa7_r1_direct_sound_splatter_and_byte_identity_hold() {
     assert_eq!(report.differing_f64_bytes, 0);
     assert_eq!(report.differing_wav_bytes, 0);
 
+    // 3. Real-time callback memory bounds: `late_ticks` stays capped at pre-reserved
+    // `MAX_LATE_TICK_EVENTS` (`256`) with zero reallocation while `late_tick_count()` counts all
+    // `320` late ticks, and expired `TickSnapshot`s are dropped/pruned to `snapshots_pending() == 0`.
+    let live_cfg = RenderConfig {
+        track_late_ticks: true,
+        pre_roll_sources: false,
+        max_delay_samples: 512,
+        ..dcfg.render_config()
+    };
+    let mut live_renderer = AudioRenderer::try_new(Vec::new(), live_cfg).unwrap();
+    let mut cb_buf = [StereoFrame::ZERO; 1_024];
+    for _ in 0..320 {
+        live_renderer.render_callback(&mut cb_buf);
+    }
+    assert_eq!(live_renderer.late_tick_count(), 320);
+    assert_eq!(live_renderer.late_ticks().len(), MAX_LATE_TICK_EVENTS);
+    assert_eq!(live_renderer.late_ticks()[0].tick, ControlTick(0));
+    assert_eq!(
+        live_renderer.late_ticks()[MAX_LATE_TICK_EVENTS - 1].tick,
+        ControlTick((MAX_LATE_TICK_EVENTS - 1) as u64)
+    );
+    // Submitting an already-passed tick is ignored immediately.
+    live_renderer.submit_snapshot(TickSnapshot::empty(ControlTick(10)));
+    assert_eq!(live_renderer.snapshots_pending(), 0);
+    // Submitting a near-future tick and jumping past it prunes it on the next tick boundary.
+    let next_tick = live_renderer.next_block_sample() / CONTROL_TICK_SAMPLES;
+    live_renderer.submit_snapshot(TickSnapshot::empty(ControlTick(next_tick)));
+    live_renderer.render_callback(&mut cb_buf);
+    assert_eq!(live_renderer.snapshots_pending(), 0);
+
     eprintln!(
-        "SA-6 & SA-7 (R1): 360deg/s_orbit_splatter={worst_orbit_splatter_db:.2} dB \
+        "SA-6 & SA-7 (R1): r1_gain_30ms={r1_gain_30ms_db:.2} dB, 50ms={r1_gain_50ms_db:.2} dB \
+         (controls: 0ms={r1_gain_0ms_db:.2} dB, 20ms={r1_gain_20ms_db:.2} dB); \
+         360deg/s_orbit_splatter={worst_orbit_splatter_db:.2} dB \
          (tick-stepped control={stepped_splatter_db:.2} dB); R1_SA7_f64_digest={:#018x}, \
          diff_bytes=({}, {})",
         report.f64_digest, report.differing_f64_bytes, report.differing_wav_bytes

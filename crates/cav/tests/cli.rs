@@ -1147,7 +1147,11 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
 
     let run_a = cav(&["audio", "render", "pass", "--out", wav_a.to_str().unwrap(), "--duration", "0.25"]);
     assert!(run_a.status.success(), "{}", stderr(&run_a));
-    assert!(stdout(&run_a).contains("12000 frames"), "{}", stdout(&run_a));
+    assert!(
+        stdout(&run_a).contains("12000 frames") && stdout(&run_a).contains("20.0 C / 70 % RH"),
+        "{}",
+        stdout(&run_a)
+    );
 
     let run_b = cav(&["audio", "render", "pass", "--out", wav_b.to_str().unwrap(), "--duration", "0.25"]);
     assert!(run_b.status.success(), "{}", stderr(&run_b));

@@ -68,7 +68,8 @@ pub struct RetardedSolution {
 /// only `+`, `-`, `*`, `/` and `sqrt`.
 ///
 /// `source_state(t_e)` returns `(source_pose_at_te, source_velocity_m_s_at_te)` in the world
-/// frame. Clamps `delay_s` to `[0.0, max_delay_s]`.
+/// frame. Clamps `delay_s` to `[0.0, max_delay_s]` and returns a total finite fallback solution if
+/// any input is non-finite.
 #[must_use]
 pub fn solve_retarded_time(
     recv_time_s: f64,
@@ -78,23 +79,62 @@ pub fn solve_retarded_time(
     max_delay_s: f64,
     source_state: impl Fn(f64) -> (Pose, Vec3),
 ) -> RetardedSolution {
-    let c = sound_speed_m_s.max(1.0);
-    let max_tau = max_delay_s.max(0.0);
-    let t_min = recv_time_s - max_tau;
+    let vec3_finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !recv_time_s.is_finite() || !vec3_finite(listener_pos) {
+        return RetardedSolution {
+            emission_time_s: 0.0,
+            delay_s: 0.0,
+            distance_m: MIN_DISTANCE_M,
+            clamped_distance_m: MIN_DISTANCE_M,
+            direction_to_source: Vec3::ZERO,
+            source_pose: Pose::at(Vec3::ZERO),
+            source_radial_speed_m_s: 0.0,
+            listener_radial_speed_m_s: 0.0,
+            doppler_ratio: 1.0,
+            delay_rate: 0.0,
+        };
+    }
+    let c =
+        if sound_speed_m_s.is_finite() { sound_speed_m_s.clamp(1.0, 1.0e5) } else { crate::SOUND_SPEED_M_S };
+    let max_tau = if max_delay_s.is_finite() && max_delay_s > 0.0 { max_delay_s } else { 0.0 };
+    let safe_listener_vel = if vec3_finite(listener_vel_m_s) { listener_vel_m_s } else { Vec3::ZERO };
+    let t_min = (recv_time_s - max_tau).max(-1.0e300);
 
     let (pose_now, _) = source_state(recv_time_s);
+    if !vec3_finite(pose_now.position) {
+        return RetardedSolution {
+            emission_time_s: recv_time_s,
+            delay_s: 0.0,
+            distance_m: MIN_DISTANCE_M,
+            clamped_distance_m: MIN_DISTANCE_M,
+            direction_to_source: Vec3::ZERO,
+            source_pose: Pose::at(listener_pos),
+            source_radial_speed_m_s: 0.0,
+            listener_radial_speed_m_s: 0.0,
+            doppler_ratio: 1.0,
+            delay_rate: 0.0,
+        };
+    }
     let r_now = (pose_now.position - listener_pos).length();
-    let mut te = (recv_time_s - (r_now / c).min(max_tau)).clamp(t_min, recv_time_s);
+    let init_tau = if r_now.is_finite() { (r_now / c).min(max_tau) } else { 0.0 };
+    let mut te = (recv_time_s - init_tau).clamp(t_min, recv_time_s);
 
     for _ in 0..12 {
         let (pose_e, vel_e) = source_state(te);
+        if !vec3_finite(pose_e.position) {
+            break;
+        }
         let diff = pose_e.position - listener_pos;
         let r = diff.length();
+        if !r.is_finite() {
+            break;
+        }
         let g = (te + r / c) - recv_time_s;
         if g.abs() <= 1.0e-14 {
             break;
         }
-        let v_sr = if r > 1.0e-12 { diff.dot(vel_e) / r } else { 0.0 };
+        let safe_vel_e = if vec3_finite(vel_e) { vel_e } else { Vec3::ZERO };
+        let v_sr = if r > 1.0e-12 { diff.dot(safe_vel_e) / r } else { 0.0 };
         // Safeguard derivative 1 + v_{s,r} / c >= 0.05 against transonic/supersonic inputs.
         let dg = (1.0 + v_sr / c).max(0.05);
         let next_te = (te - g / dg).clamp(t_min, recv_time_s);
@@ -105,13 +145,17 @@ pub fn solve_retarded_time(
         }
     }
 
-    let (source_pose, vel_e) = source_state(te);
+    let (raw_pose, raw_vel_e) = source_state(te);
+    let source_pose = if vec3_finite(raw_pose.position) { raw_pose } else { pose_now };
+    let vel_e = if vec3_finite(raw_vel_e) { raw_vel_e } else { Vec3::ZERO };
     let diff = source_pose.position - listener_pos;
-    let distance_m = diff.length();
+    let raw_dist = diff.length();
+    let distance_m = if raw_dist.is_finite() { raw_dist } else { MIN_DISTANCE_M };
     let clamped_distance_m = if distance_m > MIN_DISTANCE_M { distance_m } else { MIN_DISTANCE_M };
-    let direction_to_source = if distance_m > 1.0e-12 { diff * (1.0 / distance_m) } else { Vec3::ZERO };
+    let direction_to_source =
+        if distance_m > 1.0e-12 && vec3_finite(diff) { diff * (1.0 / distance_m) } else { Vec3::ZERO };
     let v_sr = direction_to_source.dot(vel_e);
-    let v_lr = direction_to_source.dot(listener_vel_m_s);
+    let v_lr = direction_to_source.dot(safe_listener_vel);
     let denom = (c + v_sr).max(0.05 * c);
     let doppler_ratio = ((c + v_lr).max(0.0)) / denom;
     let delay_rate = 1.0 - doppler_ratio;
@@ -192,7 +236,8 @@ pub struct DirectConfig {
     pub spatial_mode: SpatialMode,
     /// Effective spherical head radius for Woodworth ITD, metres (`0.1024 m` KEMAR default).
     pub head_radius_m: f64,
-    /// Fractional delay-line interpolation rule (`Cubic` default; `Sinc16` for tonal/close pass).
+    /// Fractional delay-line interpolation rule (`Sinc16` default for `R1` direct sound; `Cubic`
+    /// for lower-cost reflection taps).
     pub delay_kind: DelayKind,
     /// Distance-to-amplitude conversion rule.
     pub distance_law: DistanceGainLaw,

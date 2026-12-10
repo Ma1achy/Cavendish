@@ -7,9 +7,10 @@
 //! hardware audio dependencies.
 
 use cav_audio::{
-    AirMedium, AudioRenderer, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
-    INFRA_BANDS, MAX_OFFLINE_FRAMES, MAX_SOURCES, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceAttachment,
-    SourceId, SpatialMode, TonePartial, listener_pose_from_camera_basis,
+    AirMedium, AudioRenderer, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, DirectConfig,
+    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, INFRA_BANDS, MAX_OFFLINE_FRAMES, MAX_SOURCES,
+    SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode,
+    TonePartial, listener_pose_from_camera_basis,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
@@ -76,9 +77,11 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
         None => Time::ZERO,
     };
 
-    let temperature_c = parse_f64_option(args.option("temperature"), 20.0, "--temperature")?;
-    let humidity_pct = parse_f64_option(args.option("humidity"), 50.0, "--humidity")?;
-    let pressure_kpa = parse_f64_option(args.option("pressure"), 101.325, "--pressure")?;
+    let temperature_c =
+        parse_f64_option(args.option("temperature"), DEFAULT_AIR_TEMPERATURE_C, "--temperature")?;
+    let humidity_pct =
+        parse_f64_option(args.option("humidity"), DEFAULT_RELATIVE_HUMIDITY_PCT, "--humidity")?;
+    let pressure_kpa = parse_f64_option(args.option("pressure"), STANDARD_PRESSURE_KPA, "--pressure")?;
     let air = AirMedium::try_new(temperature_c, humidity_pct, pressure_kpa)
         .map_err(|e| format!("invalid air medium: {e}"))?;
 
