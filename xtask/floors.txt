@@ -302,10 +302,14 @@
 # TASK-S21-28 (the LUT atmosphere on the CPU twin and the GPU, T-ATM1): 14 new quick tests
 # (cav-core: 10 in atmosphere::tests; cav-sim: 2 in atmosphere::tests; cav-render: 2 in
 # atmosphere::tests) on main's 2013: quick 2013 + 14 = 2027.
+# TASK-S31-02 (cav-audio core: SA-6, SA-7, SA-8, control ticks, power, bands, arithmetic scan):
+# 8 new quick tests in cav-audio::tests on main's 2027: quick 2027 + 8 = 2035.
+# TASK-S21-04 (sky dome in beauty look: look::tests + sky::tests): 4 new quick tests on main's
+# 2035: quick 2035 + 4 = 2039.
+# TASK-S6-33 (analytic wind field: 6 tests in cav-core::wind::tests): quick 2039 + 6 = 2045.
 # TASK-S25-64 (the handover drawn; stand-ins retired): +6 quick tests in cav/tests/handover_cpu.rs
-# and +1 in cav-engine::world::tests less 5 retired stand-in unit tests (2 in cav-sim::clipmap,
-# 3 in cav-render::world) = +2 net, on main's 2027: quick 2029.
-quick 2029
+# and +1 in cav-engine::world::tests less 5 retired stand-in unit tests = +2 net: quick 2045 + 2 = 2047.
+quick 2047
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -336,10 +340,11 @@ quick 2029
 # gpu 139 + 3 = 142.
 # TASK-S21-28 (2 GPU atmosphere LUT tests in cav-render/tests/gpu_atmosphere.rs):
 # gpu 142 + 2 = 144.
-# TASK-S25-64 (the handover drawn; 36 partition & control tests + 7 seam-band/rest-fringe tests = 43
-# vs 41 before = +2 net in gpu_holes.rs, and 11 LT-7 & swap-log tests vs 6 before = +5 net in
-# gpu_lod_swaps.rs), on main's 144: gpu 151.
-gpu 151
+# TASK-S21-04 (3 GPU sky dome tests in cav-render/tests/gpu_sky.rs):
+# gpu 144 + 3 = 147.
+# TASK-S25-64 (the handover drawn; +2 net in gpu_holes.rs and +5 net in gpu_lod_swaps.rs = +7 net):
+# gpu 147 + 7 = 154.
+gpu 154
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

@@ -41,6 +41,10 @@ pub const STREAM_NOISE_SHARED: u64 = 18;
 /// The stream of a spectral line's keyed phase, `STREAM_NOISE_LINE + (term << 8)` (TASK-S11-08).
 pub const STREAM_NOISE_LINE: u64 = 19;
 
+/// The stream of [`keyed`] numbers that an analytic wind field draws its gust frequencies,
+/// phases and cross-wind wavenumbers from (`TASK-S6-33`, `docs/research/sway.md` §5).
+pub const STREAM_WIND: u64 = 32;
+
 /// SplitMix64's increment: 2⁶⁴ over the golden ratio.
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 

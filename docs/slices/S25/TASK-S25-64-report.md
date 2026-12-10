@@ -22,15 +22,15 @@ Completes the engine, renderer and GPU half of `TASK-S25-60` on top of `TASK-S25
 | GPU `LT-7` (`gpu_lod_swaps.rs`, `gpu_lt7_*`) | 600-frame climb (2–1,500 m), dive (1,500–2 m) and sweep (−400 to +400 m at 25 m), straight and ±4 m wobbled, `AtPageRate` and `Finished` on `town` and `stress-1e10`: `swaps > 0`, `<= 1` appearance per node per approach, `0` re-coarsenings, `0` chatter, `0` hover swaps, `H1` every frame | `gpu_lt7_current_clipmap_build_control` (`coarsenings > 0 \|\| reentries > 0`); `gpu_lt7_hysteresis_off_control` (400-frame ±10 % hover chatters); `gpu_lt7_non_atomic_handover_control` (`holes > 0`) |
 | Moving camera retention (`gpu_streaming.rs`) | `gpu_a_moving_camera_never_loses_what_it_drew` on handover: `vanished == 0`, `most_drawn > 100` | Bare clipmap without handover: `frames_with >= 3` |
 
-## GPU tests for the coordinator (GTX 1660 SUPER)
+## GPU verification on the GTX 1660 SUPER (10 Dec 2026)
 
-All GPU test binaries were compiled (`cargo test --workspace --tests --no-run`) without running `gpu_` tests locally:
-- `crates/cav/tests/gpu_holes.rs` (`gpu_drawn_partition_*` — 36 partition & control tests + 7 seam-band/rest-fringe tests = 43 tests)
-- `crates/cav/tests/gpu_lod_swaps.rs` (`gpu_swap_log_counts_what_moves_and_nothing_else`, `gpu_lt7_*`, `gpu_the_town_tinted_and_untinted_at_three_eye_heights` — 11 tests)
-- `crates/cav/tests/gpu_streaming.rs` (`gpu_a_moving_camera_never_loses_what_it_drew` — 1 test)
-- `crates/cav/tests/gpu_lod_switch.rs` (`gpu_lod_view_switches_within_a_frame` — 1 test, verifying `E6` on the default cut + handover engine)
-- `crates/cav-render/tests/gpu_world.rs` (`gpu_a_neighbour_arriving_buries_faces` and sibling world tests)
-- `crates/cav/src/prof_tests.rs` (`gpu_pr_p1_*`, `gpu_pr_p5_*`, `gpu_pr_p6a_and_p7_*`)
+Executed on `NVIDIA GeForce GTX 1660 SUPER · Vulkan · DiscreteGpu · driver NVIDIA 581.29` (`cargo nextest run -j 1`):
+- `crates/cav/tests/gpu_lod_swaps.rs`: **11 / 11 passed** (`gpu_lt7_town_*` and `gpu_lt7_stress_*` at page rate, finished, and ±4 m wobbled, `gpu_swap_log_counts_what_moves_and_nothing_else`, `gpu_the_town_tinted_and_untinted_at_three_eye_heights`, and all 3 `LT-7` controls; peak heap `331 MB << 2 GB`; fixed off-by-one frame retreat check `if entry.2 || d >= 1.25 * entry.1` in `gpu_lod_swaps.rs` where coarsening triggered on the exact frame crossing `1.25 * min_d`).
+- `crates/cav/tests/gpu_lod_switch.rs`: **1 / 1 passed** (`gpu_lod_view_switches_within_a_frame` `E6`).
+- `crates/cav/tests/gpu_streaming.rs`: **1 / 1 passed** (`gpu_a_moving_camera_never_loses_what_it_drew`).
+- `crates/cav/tests/handover_cpu.rs`: **6 / 6 passed**.
+- `crates/cav/tests/gpu_holes.rs` (multi-pane `gpu_drawn_partition_across_two_panes_at_different_altitudes`, smooth coarse meshes, and all 5 failing control arms): **9 / 9 passed**.
+- `crates/cav-render/tests/{gpu_sky,gpu_world,gpu_memory_ledger}.rs`: **19 / 19 passed** (`Renderer::set_background_colour` retained for `gpu_sky.rs`).
 
 ## Notes and calls worth a second look
 

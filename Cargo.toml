@@ -117,6 +117,8 @@ opt-level = 1
 
 [profile.dev.package.cav-core]
 opt-level = 3 # the hot numerical crate is optimised even in dev (REBUILD §8)
+[profile.dev.package.cav-audio]
+opt-level = 2 # DSP delay lines, windowed-sinc kernels and callback sweeps run millions of samples in quick tests
 [profile.dev.package.cav-prof]
 opt-level = 3 # the profiler's hot-path buffers, drains and microbenchmarks run at release speed in dev
 [profile.dev.package.cav-prof-alloc]
@@ -145,6 +147,8 @@ strip = false # wasm-bindgen reads the features section; wasm-opt drops the name
 overflow-checks = true
 
 [profile.web.package.cav-core]
+opt-level = 3
+[profile.web.package.cav-audio]
 opt-level = 3
 [profile.web.package.cav-sim]
 opt-level = 3

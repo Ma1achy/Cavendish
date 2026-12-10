@@ -371,8 +371,9 @@ fn fly_path_unbounded(
             let d = distance_to_node(&grid, node, cam);
             let entry = episodes.entry(node).or_insert((false, d, false, 0));
             if !entry.0 {
-                if entry.2 {
-                    // Genuine retreat completed while absent: new episode begins.
+                if entry.2 || d >= 1.25 * entry.1 {
+                    // Genuine retreat completed while absent (or reached on this coarsening frame):
+                    // new episode begins.
                     *entry = (true, d, false, 1);
                 } else {
                     entry.0 = true;
