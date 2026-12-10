@@ -468,12 +468,25 @@ pub struct SwayJointSpec {
     #[schemars(range(min = 0.0, max = 1.0e5))]
     #[schemars(extend("x-unit" = "m^2"))]
     pub drag_area: Option<f64>,
+    /// Optional aerodynamic centre of pressure `[x, y, z]` in the rig's rest frame, metres
+    /// (`±1e6`; `TASK-S6-31`, for branch tips carrying folded-in crown foliage whose wind drag
+    /// acts outward and upward of the combined wood-plus-foliage mass centroid; defaults to
+    /// [`BoneSpec::centre`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "m"))]
+    pub drag_centre: Option<[f64; 3]>,
     /// Rotational inertia `I_i` of the piece about its centre around horizontal bending axes,
     /// `kg·m²` (`1e-12` to `1e12`; defaults to uniform-rod inertia `m_i ℓ_i² / 12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1.0e-12, max = 1.0e12))]
     #[schemars(extend("x-unit" = "kg*m^2"))]
     pub inertia: Option<f64>,
+    /// Per-bone first-mode structural sway critical-damping ratio `ζ_i` (`1e-6` to `1.0`,
+    /// `c_i = 2 ζ_i k_i / ω_1`, `TASK-S6-31`; defaults to [`SwaySpec::damping_ratio`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1.0e-6, max = 1.0))]
+    #[schemars(extend("x-unit" = "1"))]
+    pub damping_ratio: Option<f64>,
 }
 
 /// Parameters of [`super::Gait::Sway`]: closed-form steady-state modal beam response of an
@@ -653,11 +666,25 @@ impl SwaySpec {
             {
                 return Err(format!("{here}.drag_area: {da} m² must be from 0 to {MAX_DRAG_AREA_M2}"));
             }
+            if let Some(dc) = j.drag_centre
+                && !dc.iter().all(|c| c.is_finite() && c.abs() <= MAX_ANCHOR_COORD_M)
+            {
+                return Err(format!(
+                    "{here}.drag_centre: {dc:?} m must be finite and within ±{MAX_ANCHOR_COORD_M}"
+                ));
+            }
             if let Some(iner) = j.inertia
                 && !(iner.is_finite() && (MIN_JOINT_INERTIA_KG_M2..=MAX_JOINT_INERTIA_KG_M2).contains(&iner))
             {
                 return Err(format!(
                     "{here}.inertia: {iner} kg·m² must be in {MIN_JOINT_INERTIA_KG_M2}..={MAX_JOINT_INERTIA_KG_M2}"
+                ));
+            }
+            if let Some(zeta) = j.damping_ratio
+                && !(zeta.is_finite() && (MIN_DAMPING_RATIO..=MAX_DAMPING_RATIO).contains(&zeta))
+            {
+                return Err(format!(
+                    "{here}.damping_ratio: {zeta} must be in {MIN_DAMPING_RATIO}..={MAX_DAMPING_RATIO}"
                 ));
             }
         }
@@ -1170,6 +1197,7 @@ pub(crate) struct CompiledSway {
 struct ResolvedBone {
     head: Vec3,
     centre: Vec3,
+    drag_centre: Vec3,
     mass: f64,
     inertia: f64,
     drag_area: f64,
@@ -1211,6 +1239,8 @@ impl CompiledSway {
 
         let mut resolved = Vec::with_capacity(n);
         let mut k_diag = Vec::with_capacity(n);
+        let mut joint_zetas = Vec::with_capacity(n);
+        let mut any_joint_damping = false;
         for (i, bone) in bones.iter().enumerate() {
             let ov = sway.joints.iter().find(|j| j.bone == bone.name);
             let head = Vec3::from_array(bone.head);
@@ -1225,9 +1255,17 @@ impl CompiledSway {
             let mass = bone.mass;
             let inertia = ov.and_then(|j| j.inertia).unwrap_or(mass * len * len / 12.0);
             let drag_area = ov.and_then(|j| j.drag_area).unwrap_or(sway.drag_coefficient * 2.0 * r * len);
+            let drag_centre = ov.and_then(|j| j.drag_centre).map_or(centre, Vec3::from_array);
+            if let Some(z_ov) = ov.and_then(|j| j.damping_ratio) {
+                any_joint_damping = true;
+                joint_zetas.push(z_ov);
+            } else {
+                joint_zetas.push(sway.damping_ratio);
+            }
             k_diag.push(stiffness);
-            resolved.push(ResolvedBone { head, centre, mass, inertia, drag_area });
+            resolved.push(ResolvedBone { head, centre, drag_centre, mass, inertia, drag_area });
         }
+        let per_joint_damping = any_joint_damping.then_some((k_diag.as_slice(), joint_zetas.as_slice()));
 
         let along_all =
             solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_u).map_err(|e| format!("{at}: {e}"))?;
@@ -1271,7 +1309,7 @@ impl CompiledSway {
         let mut drag_const = vec![0.0; n];
         let mut any_drag = false;
         for (i, b) in resolved.iter().enumerate() {
-            let z_world = anchor.z + b.centre.z;
+            let z_world = anchor.z + b.drag_centre.z;
             let ui = wind.mean_speed_at_z(z_world);
             let gi = wind.gust_envelope_at_z(z_world);
             let reconfig = if sway.vogel_exponent == 0.0 || u_adv <= 0.0 || ui <= 0.0 {
@@ -1317,7 +1355,7 @@ impl CompiledSway {
                 }
                 for (j, slot) in tau_mean.iter_mut().enumerate() {
                     if is_ancestor[i * n + j] {
-                        let lever = axis_u.cross(resolved[i].centre - resolved[j].head);
+                        let lever = axis_u.cross(resolved[i].drag_centre - resolved[j].head);
                         *slot += f_mean * dir.dot(lever);
                     }
                 }
@@ -1351,6 +1389,7 @@ impl CompiledSway {
             &drag_const,
             2.0 * sway.scale,
             sway.damping_ratio,
+            per_joint_damping,
         );
         let (v_cos_turns, v_sin_turns, max_fv) = project_harmonics(
             &resolved,
@@ -1366,6 +1405,7 @@ impl CompiledSway {
             &drag_const,
             sway.scale,
             sway.damping_ratio,
+            per_joint_damping,
         );
 
         let highest_frequency_hz = max_fu.max(max_fv);
@@ -1545,6 +1585,7 @@ fn project_harmonics(
     drag_const: &[f64],
     force_scale: f64,
     zeta_1: f64,
+    per_joint_damping: Option<(&[f64], &[f64])>,
 ) -> (Vec<f64>, Vec<f64>, f64) {
     let n = bones.len();
     let m_count = harmonics.len();
@@ -1552,17 +1593,33 @@ fn project_harmonics(
         return (Vec::new(), Vec::new(), 0.0);
     }
     let omega_1 = modes[0].omega_rad_per_s;
+    let modal_zetas: Vec<f64> = modes
+        .iter()
+        .map(|mode| {
+            let wr = mode.omega_rad_per_s;
+            if let Some((k_diag, zetas)) = per_joint_damping {
+                let mut weighted = 0.0;
+                for j in 0..n {
+                    let phi_j = mode.joint_angles[j];
+                    weighted += zetas[j] * k_diag[j] * phi_j * phi_j;
+                }
+                weighted / (omega_1 * wr)
+            } else {
+                zeta_1 * (wr / omega_1)
+            }
+        })
+        .collect();
     let mut cos_table = vec![0.0; n * m_count];
     let mut sin_table = vec![0.0; n * m_count];
     let mut max_freq = 0.0_f64;
     let mut any_non_zero = false;
 
-    // Precompute virtual-work lever projections `force_dir · (bend_axis × (c_i − h_j))`.
+    // Precompute virtual-work lever projections `force_dir · (bend_axis × (c_aero,i − h_j))`.
     let mut lever_proj = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..n {
             if is_ancestor[i * n + j] {
-                lever_proj[i * n + j] = force_dir.dot(bend_axis.cross(bones[i].centre - bones[j].head));
+                lever_proj[i * n + j] = force_dir.dot(bend_axis.cross(bones[i].drag_centre - bones[j].head));
             }
         }
     }
@@ -1579,8 +1636,8 @@ fn project_harmonics(
             if fi == 0.0 {
                 continue;
             }
-            let dx_u = wind_dir.dot(bones[i].centre);
-            let dx_v = cross_dir.dot(bones[i].centre);
+            let dx_u = wind_dir.dot(bones[i].drag_centre);
+            let dx_v = cross_dir.dot(bones[i].drag_centre);
             let delta_turns = harm.streamwise_wavenumber_per_m * dx_u + harm.lateral_wavenumber_per_m * dx_v;
             let (sin_d, cos_d) = if delta_turns == 0.0 { (0.0, 1.0) } else { sin_cos_turns(delta_turns) };
             let f_cos = fi * cos_d;
@@ -1600,7 +1657,7 @@ fn project_harmonics(
             continue;
         }
         let omega = TAU * harm.frequency_hz;
-        for mode in modes {
+        for (r, mode) in modes.iter().enumerate() {
             let mut p_cos = 0.0;
             let mut p_sin = 0.0;
             for j in 0..n {
@@ -1608,7 +1665,7 @@ fn project_harmonics(
                 p_sin += mode.joint_angles[j] * tau_sin[j];
             }
             let wr = mode.omega_rad_per_s;
-            let zeta_r = zeta_1 * (wr / omega_1);
+            let zeta_r = modal_zetas[r];
             let dr = wr * wr - omega * omega;
             let di = 2.0 * zeta_r * wr * omega;
             let denom = dr * dr + di * di;

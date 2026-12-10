@@ -124,6 +124,14 @@ pub struct MaterialSpec {
         title = "Max transmission loss"
     )]
     pub max_tl: Option<f64>,
+    /// First-mode structural sway or rod critical-damping ratio `ζ` (`c_i = 2 ζ k_i / ω_1`),
+    /// dimensionless, from [`crate::rig::sway::MIN_DAMPING_RATIO`] (`1e-6`) to
+    /// [`crate::rig::sway::MAX_DAMPING_RATIO`] (`1.0`, `TASK-S6-31`; `docs/research/sway.md` §2.1).
+    /// Absent for matter that states no sway damping ratio (falls back to `0.5 * loss_factor`
+    /// where `loss_factor` is present: [`Self::sway_damping_ratio`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1.0e-6, max = 1.0), extend("x-unit" = "1"), title = "Damping ratio ζ")]
+    pub damping: Option<f64>,
 }
 
 /// How a material's colour varies over the cells it fills, **computed at draw time** from the
@@ -485,6 +493,7 @@ impl MaterialSpec {
             scattering: None,
             loss_factor: None,
             max_tl: None,
+            damping: None,
         }
     }
 
@@ -543,6 +552,13 @@ impl MaterialSpec {
         if let Some(cap) = self.max_tl {
             crate::spec::within(&format!("{at}.max_tl"), cap, (MIN_MAX_TL_DB, MAX_TL_LIMIT_DB))?;
         }
+        if let Some(zeta) = self.damping {
+            crate::spec::within(
+                &format!("{at}.damping"),
+                zeta,
+                (crate::rig::sway::MIN_DAMPING_RATIO, crate::rig::sway::MAX_DAMPING_RATIO),
+            )?;
+        }
         Ok(())
     }
 
@@ -578,6 +594,19 @@ impl MaterialSpec {
     #[must_use]
     pub fn effective_max_tl_db(&self) -> f64 {
         self.max_tl.unwrap_or(DEFAULT_MAX_TL_DB)
+    }
+
+    /// Structural sway / rod critical-damping ratio `ζ` in `[MIN_DAMPING_RATIO, MAX_DAMPING_RATIO]`
+    /// (`TASK-S6-31`, `docs/research/sway.md` §2.1): returns `self.damping` when explicitly given,
+    /// otherwise `0.5 * loss_factor` (small-damping hysteretic conversion `ζ = η / 2`) when
+    /// `self.loss_factor` is set, or `None` when neither is present.
+    #[must_use]
+    pub fn sway_damping_ratio(&self) -> Option<f64> {
+        self.damping.or_else(|| {
+            self.loss_factor.map(|eta| {
+                (0.5 * eta).clamp(crate::rig::sway::MIN_DAMPING_RATIO, crate::rig::sway::MAX_DAMPING_RATIO)
+            })
+        })
     }
 
     /// Builds a validated flanking-capped [`ElasticSlab`] of `thickness_m` metres from this

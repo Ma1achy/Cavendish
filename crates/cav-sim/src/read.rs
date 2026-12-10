@@ -1543,7 +1543,17 @@ impl VoxelBody<'_> {
                 audited
             }
             Shaped::Rigged(source) => {
-                reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes)
+                let mut audited =
+                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
+                if let Some(ledger) = source.graded_ledger() {
+                    let bound = reader.read(tower, &ledger, readout);
+                    let bound = bound.lower.abs() + bound.upper.abs();
+                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    }
+                }
+                audited
             }
             Shaped::Exact(source) => {
                 let mut audited =

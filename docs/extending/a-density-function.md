@@ -68,9 +68,11 @@ build time, not read time, and the GPU never sees it.
 
 - Live in a world's materials (refused: the world's chunks read uniform leaves), or in a part's
   material, or in a body with parts.
-- Be turned (a voxel body with a field and an `orientation`): the turned read has no graded leaves
-  yet, and refuses it in words ("a turned body whose material has a density field is not read
-  yet"). An `Exact` body with a linear field may be turned.
+- Be turned as a standalone shaped `BodySpec` (a voxel body with `shape`, a field and an
+  `orientation`): `read::voxel_body`, `voxel_view` and `probe` refuse it in words ("a turned body
+  whose material has a density field is not read yet"). An `Exact` body with a linear field, or a
+  graded bone on an articulated `Rigged` skeleton (`GradedCube::difference_along` and
+  `Rigged::graded_ledger`, TASK-S6-31), may be turned.
 - Ride on a curved solid read by exact cut cells (`Second`): its pieces are not polyhedra. Read it
   `Sampled`, or make it a polyhedron or a mesh (`Pieces`).
 - Be read `Exact` unless it is a polynomial of degree ≤ 1 (TASK-S6-07's review: refused in words
