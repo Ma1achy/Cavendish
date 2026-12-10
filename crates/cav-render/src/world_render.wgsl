@@ -32,8 +32,9 @@ struct World {
     // y: 1 for the test control that never flips an AO quad's cut.
     look: vec4<f32>,
     // The beauty look's daylight layer (`daylight.wgsl`), all zero in the data look: [0] x: 1 when
-    // on, y: the fog's density per metre; [1] the sun's direction; [2] its colour; [3] the sky's
-    // ambient; [4] the ground's; [5] the horizon's colour (xyz each, linear).
+    // on, y: the fog's density per metre, z: 1 in the HDR route (`hdr.wgsl` runs `neutral_tone`
+    // per sample); [1] the sun's direction; [2] its colour; [3] the sky's ambient; [4] the
+    // ground's; [5] the horizon's colour (xyz each, linear).
     daylight: array<vec4<f32>, 6>,
     // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
     // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
@@ -368,7 +369,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     let lit = aerial_apply(shade_lit(base, face, in.local, in.ao), in.local, in.clip.xy);
-    return vec4<f32>(daylight_finish(lit, in.local), 1.0);
+    return daylight_finish_rgba(lit, in.local);
 }
 
 // Primary Early-Z opaque fragment shader for all non-band quads across levels `0..11`.
