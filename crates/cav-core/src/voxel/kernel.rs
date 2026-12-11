@@ -2626,22 +2626,32 @@ mod tests {
         let graded = grade(&cut_tree, rho0, &field, Some(&parts)).unwrap();
         let tree = cut_tree.with_graded_linear(graded.moments).unwrap();
 
+        let heights = [0.0, 0.32];
         let (lower, upper) = (0.95, 1.15);
-        let pos = Vec3::new(0.48, -0.08, 1.05); // all 12 cut cells sit inside PIECE_WITHIN = 4 cells (1.28 m)
+        let pos = Vec3::new(0.48, -0.08, 1.21); // all 12 cut cells sit inside PIECE_WITHIN = 4 cells (1.28 m) on both interferometers
         let turn = Quat::from_axis_turns(Vec3::new(0.48, -0.64, 0.60), 0.19);
         let solids = piece_solids(&poly, &tree).unwrap();
         let body = TreeBody::with_pieces(&tree, solids, move |_| pos).turned(move |_| turn);
         assert!(!body.linear.is_empty());
 
-        // Confirm every cut cell takes `is_near_along == true` (`piece_exact_along` linear branch).
-        let top_b = upper_point_in_body(turn, pos, 0.0, upper);
+        // Confirm every cut cell takes `is_near_along == true` (`piece_exact_along` linear branch) on both interferometers.
         let dir_b = turn.rotate_inverse(Vec3::Z);
         let gap = lower - upper;
-        let near_cuts =
-            body.solids.iter().filter(|(solid, q)| body.is_near_along(solid, q, top_b, dir_b, gap)).count();
-        assert_eq!(near_cuts, body.solids.len(), "every cut cell must hit near-arm `piece_exact_along`");
+        for (ifo, &h0) in heights.iter().enumerate() {
+            let top_b = upper_point_in_body(turn, pos, h0, upper);
+            let near_cuts = body
+                .solids
+                .iter()
+                .filter(|(solid, q)| body.is_near_along(solid, q, top_b, dir_b, gap))
+                .count();
+            assert_eq!(
+                near_cuts,
+                body.solids.len(),
+                "ifo {ifo}: every cut cell must hit near-arm `piece_exact_along`"
+            );
+        }
 
-        let got = body.difference(Vec3::ZERO, [0.0, 5.0], lower, upper, Time::ZERO);
+        let got = body.difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
 
         // World-space rotated `Faceted::field_linear`: at world point `x_w = pos + turn.rotate(x_b)`,
         // `ρ(x_b) = rho0 + g_loc · x_b = rho0 + (turn.rotate(g_loc)) · (x_w − pos)`.
@@ -2652,23 +2662,30 @@ mod tests {
         // `Faceted` vertices are relative to `Vec3::ZERO` (since `world_pts` are already in world coords),
         // so density at `x_w` is `(rho0 - g_world.dot(pos)) + g_world.dot(x_w)`.
         let a_world = rho0 - g_world.dot(pos);
-        let want = [0.0, 5.0].map(|h0| {
+        let want = heights.map(|h0| {
             let p_hi = Vec3::new(0.0, 0.0, h0 + upper);
             let p_lo = Vec3::new(0.0, 0.0, h0 + lower);
             world_faceted.field_linear(a_world, g_world, p_hi).potential
                 - world_faceted.field_linear(a_world, g_world, p_lo).potential
         });
 
-        let rel_err = (got[0] - want[0]).abs() / want[0].abs();
-        assert!(rel_err <= 1.0e-12, "turned linear `piece_exact_along` rel_err = {rel_err:e}");
+        for ifo in 0..2 {
+            let rel_err = (got[ifo] - want[ifo]).abs() / want[ifo].abs();
+            assert!(rel_err <= 1.0e-12, "ifo {ifo}: turned linear `piece_exact_along` rel_err = {rel_err:e}");
+        }
 
-        // Control: dropping `body.linear` falls back to uniform `self.density` on cut cells and misses.
+        // Control: dropping `body.linear` falls back to uniform `self.density` on cut cells and misses on both interferometers.
         let solids_ctrl = piece_solids(&poly, &tree).unwrap();
         let mut flat_cuts = TreeBody::with_pieces(&tree, solids_ctrl, move |_| pos).turned(move |_| turn);
         flat_cuts.linear.clear();
-        let ctrl = flat_cuts.difference(Vec3::ZERO, [0.0, 5.0], lower, upper, Time::ZERO);
-        let ctrl_rel = (ctrl[0] - want[0]).abs() / want[0].abs();
-        assert!(ctrl_rel >= 1.0e-4, "uniform-cut control must miss linear field, got {ctrl_rel:e}");
+        let ctrl = flat_cuts.difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
+        for ifo in 0..2 {
+            let ctrl_rel = (ctrl[ifo] - want[ifo]).abs() / want[ifo].abs();
+            assert!(
+                ctrl_rel >= 1.0e-4,
+                "ifo {ifo}: uniform-cut control must miss linear field, got {ctrl_rel:e}"
+            );
+        }
     }
 
     #[test]

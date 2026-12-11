@@ -14,6 +14,12 @@
 //! delta_count u32 · delta_count × (key i64×3 · record_len u32 · record)
 //! ```
 //!
+//! `extras_bytes` is empty (`extras_len == 0`) when `stream`, `read`, `lod`, `base` and `pieces`
+//! take their defaults and no material sets [`MaterialSpec::damping`]; otherwise it holds the
+//! fixed `stream`/`read`/`lod`/`base`/`pieces` block followed, when any material carries
+//! [`MaterialSpec::damping`], by the tagged tail `EXTRAS_TAG_DAMPING (1u8) · count u8 · count ×
+//! (material_idx u8 · damping f64)` in strictly ascending `material_idx` order (`TASK-S6-31`).
+//!
 //! Each delta `record` is self-describing by its leading version byte:
 //! - [`cav_core::voxel::packed::CELL_DELTA_VERSION`] (`3`): compact per-cell sparse delta against
 //!   the recipe-generated chunk ([`cav_core::voxel::delta`]), chosen automatically when smaller;

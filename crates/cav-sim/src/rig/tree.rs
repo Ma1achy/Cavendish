@@ -181,12 +181,18 @@ pub struct TreeRigSpec {
     #[schemars(range(min = 0.2, max = 80.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub stem_height_m: f64,
-    /// Structural circular section radius at the trunk base `z = 0`, metres.
+    /// Nominal circular section radius at the trunk base `z = 0`, metres. Only the taper ratio
+    /// `stem_base_radius_m : stem_top_radius_m` is used by [`Self::generate`], which rescales both
+    /// radii uniformly to [`GeneratedTreeRig::effective_stem_radii_m`] so
+    /// `∫_0^{L_stem} ρ_stem π r_eff(z)² dz == stem_mass_kg`.
     #[serde(default = "default_stem_base_radius")]
     #[schemars(range(min = 1.0e-3, max = 10.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub stem_base_radius_m: f64,
-    /// Structural circular section radius at the trunk top `z = stem_height_m`, metres.
+    /// Nominal circular section radius at the trunk top `z = stem_height_m`, metres. Only the
+    /// taper ratio `stem_base_radius_m : stem_top_radius_m` is used by [`Self::generate`], which
+    /// rescales both radii uniformly to [`GeneratedTreeRig::effective_stem_radii_m`] to match
+    /// `stem_mass_kg` at the trunk material's density.
     #[serde(default = "default_stem_top_radius")]
     #[schemars(range(min = 1.0e-3, max = 10.0))]
     #[schemars(extend("x-unit" = "m"))]
@@ -211,12 +217,18 @@ pub struct TreeRigSpec {
     #[schemars(range(min = -20.0, max = 40.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub branch_rise_m: f64,
-    /// Structural circular section radius at branch attachment, metres.
+    /// Nominal circular section radius at branch attachment, metres. Only the taper ratio
+    /// `branch_base_radius_m : branch_tip_radius_m` is used by [`Self::generate`], which rescales
+    /// both radii uniformly to [`GeneratedTreeRig::effective_branch_radii_m`] so
+    /// `branch_count · ∫_0^{L_b} ρ_branch π r_b_eff(s)² ds == branch_mass_kg`.
     #[serde(default = "default_branch_base_radius")]
     #[schemars(range(min = 1.0e-3, max = 5.0))]
     #[schemars(extend("x-unit" = "m"))]
     pub branch_base_radius_m: f64,
-    /// Structural circular section radius at branch tip, metres.
+    /// Nominal circular section radius at branch tip, metres. Only the taper ratio
+    /// `branch_base_radius_m : branch_tip_radius_m` is used by [`Self::generate`], which rescales
+    /// both radii uniformly to [`GeneratedTreeRig::effective_branch_radii_m`] to match
+    /// `branch_mass_kg` at the branch material's density.
     #[serde(default = "default_branch_tip_radius")]
     #[schemars(range(min = 1.0e-3, max = 5.0))]
     #[schemars(extend("x-unit" = "m"))]

@@ -673,7 +673,14 @@ mod tests {
         // - near (`nearer < RESIDUAL_WITHIN * reach`), including face, edge and multi-slab crossings;
         // - far (`nearer ≥ RESIDUAL_WITHIN * reach`), where orders ≥ 4 are bounded by `moments_bound_along`.
         // Asserts `bound ≥ err > 0` and `bound ≤ 1000 × err` on every segment, `INFINITY` inside the
-        // cube, and that a control dropping the near-regime term fails (`broken < err`).
+        // cube, and that two plausible wrong `whole_residual_bound_along` formulas fail:
+        // (1) measuring distance to the cube's centre (`|p|`) instead of its `[−h, h]³` boundary
+        //     underestimates the residual difference of an admissible corner-concentrated residual
+        //     mass (`wrong_centre < true_corner_diff ≤ whole_residual_bound_along`) and stays finite
+        //     at an interior arm point; and
+        // (2) evaluating `least` at the segment endpoints only (`box_dist(d).min(box_dist(lower))`),
+        //     omitting the 7-slab interior minimum, underestimates `whole_residual_bound_along` on a
+        //     corner-grazing oblique segment.
         use crate::density::{DensityField, box_moments, residual_mass};
         use crate::voxel::Aabb;
 
@@ -747,18 +754,55 @@ mod tests {
             assert!(err > 0.0, "{label}: expected non-zero curvature error");
             assert!(bnd >= err, "{label}: bound {bnd:e} < error {err:e}");
             assert!(bnd <= 1_000.0 * err, "{label}: bound/err = {:.1} > 1000", bnd / err);
-
-            // Control: dropping the near-regime `whole_residual_bound_along` term fails on every near case.
-            let broken_no_near = if nearer < RESIDUAL_WITHIN * reach { 0.0 } else { bnd };
-            if expect_near {
-                assert!(broken_no_near < err, "{label}: near-omission control must fail");
-            }
         }
 
-        // An arm endpoint inside the cube must return `INFINITY`.
+        // Plausible wrong bound control 1: replacing `box_dist(p)` with cube-centre distance `|p|`
+        // fails (`wrong_centre < true_corner_diff <= bnd_corner`) for an admissible residual mass `m0`
+        // concentrated near corner `(h, h, h)` inside `[−h, h]³`, and fails to return `INFINITY` inside.
+        let m0 = 1.0;
+        let p_corner = Vec3::new(h - 1.0e-4, h - 1.0e-4, h - 1.0e-4);
+        let d_corner = Vec3::new(h + 0.004, h + 0.004, h + 0.004);
+        let dir_corner = Vec3::new(1.0, 1.0, 1.0).normalised();
+        let gap_corner = 0.25;
+        let lo_corner = d_corner + dir_corner * gap_corner;
+        let true_corner_diff =
+            (m0 / (d_corner - p_corner).length() - m0 / (lo_corner - p_corner).length()).abs();
+        let bnd_corner = whole_residual_bound_along(m0, s, d_corner, dir_corner, gap_corner);
+        let centre_ends = m0 / d_corner.length() + m0 / lo_corner.length();
+        let foot_c = (-d_corner.dot(dir_corner)).clamp(0.0, gap_corner);
+        let least_c = (d_corner + dir_corner * foot_c).length();
+        let wrong_centre = centre_ends.min(gap_corner * m0 / (least_c * least_c));
         assert!(
-            whole_residual_bound_along(leaf.residual_mass, s, Vec3::new(0.05, -0.02, 0.01), Vec3::Z, 0.30)
-                .is_infinite()
+            bnd_corner >= true_corner_diff && wrong_centre < true_corner_diff,
+            "cube-centre control must underestimate corner residual ({wrong_centre:e} < {true_corner_diff:e} <= {bnd_corner:e})"
         );
+
+        // Plausible wrong bound control 2: endpoint-only `least = box_dist(d).min(box_dist(lower))`
+        // (omitting the 7-slab interior minimum) underestimates `whole_residual_bound_along` on a
+        // short oblique segment grazing past corner `(h, h, 0)`.
+        let d_graze = Vec3::new(0.19, 0.30, 0.0);
+        let lo_graze = Vec3::new(0.30, 0.19, 0.0);
+        let delta_g = lo_graze - d_graze;
+        let gap_g = delta_g.length();
+        let dir_g = delta_g * (1.0 / gap_g);
+        let bnd_graze = whole_residual_bound_along(m0, s, d_graze, dir_g, gap_g);
+        let box_dist = |p: Vec3| {
+            let ex = (p.x.abs() - h).max(0.0);
+            let ey = (p.y.abs() - h).max(0.0);
+            let ez = (p.z.abs() - h).max(0.0);
+            (ex * ex + ey * ey + ez * ez).sqrt()
+        };
+        let ends_g = m0 / box_dist(d_graze) + m0 / box_dist(lo_graze);
+        let least_ends_only = box_dist(d_graze).min(box_dist(lo_graze));
+        let wrong_endpoint_only = ends_g.min(gap_g * m0 / (least_ends_only * least_ends_only));
+        assert!(
+            wrong_endpoint_only < bnd_graze,
+            "endpoint-only `least` control ({wrong_endpoint_only:e}) must underestimate true slab-minimum bound ({bnd_graze:e})"
+        );
+
+        // An arm endpoint inside the cube must return `INFINITY` (whereas cube-centre distance is finite).
+        let d_inside = Vec3::new(0.05, -0.02, 0.01);
+        assert!(whole_residual_bound_along(leaf.residual_mass, s, d_inside, Vec3::Z, 0.30).is_infinite());
+        assert!((leaf.residual_mass / d_inside.length()).is_finite());
     }
 }

@@ -388,13 +388,18 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     };
     let stem_pe_share_7m = stem_pe_share_of(&near_gen, &near_modes[0].joint_angles);
 
-    // Note (`review I1`, recorded in `TASK-S6-31-report.md` §6): compressing Jenkins et al.'s `1 470 kg`
-    // whole-bole mass into `signal_sizes.py`'s `7.0 m` clear bole yields `DBH ≈ 63.7 cm` (`L/D ≈ 9.9`),
-    // so mass-consistent `f_1 ≈ 3.15 Hz` (and `stem_pe_share ≈ 55.9 %`) lands above `sway.md` §2.1's
-    // `0.1..=1.0 Hz` mature-tree range (and §1's `0.35..=1.80 Hz` / `> 85 %` stem PE). No moved band is
-    // asserted on `7.0 m`; we assert the unmoved structural relations on `7.0 m`, and assert `sway.md`'s
-    // `0.1..=1.0 Hz` (plus §1's `0.35..=1.80 Hz` and `> 85 %` stem PE) on the `15.0 m` full-leader bole
-    // carrying the exact same `1 470 / 400 / 55 kg` (`DBH ≈ 46.1 cm`).
+    // Note (`review I1` & re-review `I1`/`I2`, recorded in `TASK-S6-31-report.md` §§3, 4, 6):
+    // Compressing Jenkins et al.'s `1 470 kg` whole-bole fresh mass into `signal_sizes.py`'s `7.0 m`
+    // clear trunk yields a squat `DBH ≈ 63.7 cm` (`L/D ≈ 9.9`) bole whose mass-consistent
+    // `f_1 = 3.1596 Hz` and `stem_pe_share = 55.9 %` FAIL pre-registered `TRG-2(b)`'s `0.35..=1.80 Hz`
+    // frequency range and `> 85 %` stem strain-energy clauses (and `sway.md` §2.1's `0.1..=1.0 Hz`).
+    // We pin those two misses explicitly so they cannot silently pass before the owner rules, and
+    // assert the unmoved `TRG-2(b)` clauses (`near_vs_far_rel <= 0.01` and `beam_drop_frac <= 0.30`).
+    assert!(
+        f1_near > 1.80 && stem_pe_share_7m < 0.85,
+        "pre-registered TRG-2(b) 0.35..=1.80 Hz and > 85% stem PE clauses are MISSED on 7 m sway_oak() (f1={f1_near:.4} Hz, stem PE={:.1}%), pinned until the owner rules",
+        100.0 * stem_pe_share_7m
+    );
     assert!(
         near_vs_far_rel <= 0.01,
         "explicit vs folded foliage f_1 difference ({:.4}%) must be <= 1%",
@@ -405,6 +410,8 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
         "3-D branched 7 m oak f_1 ({f1_near:.4} Hz) must sit within 30% below 1-D 7 m tip-lumped tapered stem beam ({f1_stem_beam:.4} Hz)"
     );
 
+    // Post-hoc addendum (NOT pre-registered in §1): 15.0 m full-leader bole carrying the exact same
+    // 1 470 / 400 / 55 kg allometric split (`DBH ≈ 46.1 cm`), recorded for the owner's ruling.
     let mut slender_spec = near_spec.clone();
     slender_spec.stem_height_m = 15.0;
     let slender_gen = slender_spec.generate(&[], &[[5.0, 0.0, 0.0]]).unwrap();
@@ -420,16 +427,16 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     let stem_pe_share_15m = stem_pe_share_of(&slender_gen, &slender_modes[0].joint_angles);
     assert!(
         (0.1..=1.0).contains(&f1_slender) && (0.35..=1.80).contains(&f1_slender),
-        "15 m mass-consistent 1 470 / 400 / 55 kg oak f_1 ({f1_slender:.4} Hz) must lie in sway.md §2.1's 0.1..=1.0 Hz and §1's 0.35..=1.80 Hz"
+        "post-hoc 15 m mass-consistent oak f_1 ({f1_slender:.4} Hz) lies in sway.md §2.1's 0.1..=1.0 Hz and 0.35..=1.80 Hz"
     );
     assert!(
         stem_pe_share_15m > 0.85,
-        "15 m full-leader bole mode 1 must be stem-dominated (> 85% stem strain energy), got {:.1}%",
+        "post-hoc 15 m full-leader bole mode 1 has > 85% stem strain energy, got {:.1}%",
         100.0 * stem_pe_share_15m
     );
     assert!(
         f1_slender < f1_slender_beam && slender_beam_drop <= 0.30,
-        "15 m branched oak f_1 ({f1_slender:.4} Hz) must sit within 30% below 1-D 15 m beam ({f1_slender_beam:.4} Hz)"
+        "post-hoc 15 m branched oak f_1 ({f1_slender:.4} Hz) sits within 30% below 1-D 15 m beam ({f1_slender_beam:.4} Hz)"
     );
 
     // (c) Scaling per-part `young` by `2x` in `scene_materials` scales `f_1` by `sqrt(2)` to <= 1e-12;
@@ -513,11 +520,16 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
         .unwrap()[0]
         .frequency_hz;
     let half_stem_shift_7m = ((f1_near - f1_half_stem_7m) / f1_near).abs();
+    // Pre-registered control (a) (`> 25 %` f_1 shift on halving stem E) FAILS on the squat 7 m
+    // `sway_oak()` (`21.4 %`, because the 7 m trunk holds only 55.9 % of mode-1 strain energy);
+    // assert the miss explicitly (`< 0.25`) rather than weakening the threshold.
     assert!(
-        half_stem_shift_7m > 0.20,
-        "control: halving 7 m stem E shifts f_1 by {:.1}% (> 20%)",
+        half_stem_shift_7m < 0.25,
+        "pre-registered > 25% half-stem-E control is MISSED on 7 m sway_oak() ({:.1}% < 25%), pinned until the owner rules",
         100.0 * half_stem_shift_7m
     );
+    // Post-hoc addendum (NOT pre-registered in §1): on the 15.0 m full-leader bole (`99.4 %` stem PE),
+    // halving stem E shifts `f_1` by `29.2 % > 25 %`.
     let f1_half_stem = slender_spec
         .generate(&[half_stem_mat], &[[5.0, 0.0, 0.0]])
         .unwrap()
@@ -530,7 +542,7 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     let half_stem_shift = ((f1_slender - f1_half_stem) / f1_slender).abs();
     assert!(
         half_stem_shift > 0.25,
-        "control: halving stem-dominated 15 m stem E must shift f_1 by > 25%, got {half_stem_shift}"
+        "post-hoc 15 m addendum: halving stem E shifts f_1 by > 25%, got {half_stem_shift}"
     );
 
     // (b) Material without `young` (`"water"`) or missing material is refused in words.
@@ -545,17 +557,18 @@ fn trg2_materials_ron_per_part_properties_and_oak_f1_against_published_and_beam_
     assert!(unknown_err.contains("unobtainium"), "{unknown_err}");
 
     println!(
-        "TRG-2: 7m consistent bole (r={rs0:.4}->{rs1:.4} m): f1_near={f1_near:.4} Hz (stem PE={:.1}%), f1_far={f1_far:.4} Hz (diff={:.3}%), \
-         1-D 7m beam={f1_stem_beam:.4} Hz ({:+.1}%) | 15m consistent full-leader bole (r={srs0:.4}->{srs1:.4} m): f1={f1_slender:.4} Hz (stem PE={:.1}%), \
-         1-D 15m beam={f1_slender_beam:.4} Hz ({:+.1}%) | articulated.py B2 ref={f1_b2_ref:.4} Hz | \
-         2x E rel err={e_scale_err:.2e}, 3x damping drop={:.1}% | controls: bare={f1_bare:.3} Hz, half-E shift={:.1}%",
+        "TRG-2: 7m sway_oak (r={rs0:.4}->{rs1:.4} m): f1_near={f1_near:.4} Hz (stem PE={:.1}% [FAILED >85%], FAILED 0.35..1.80 Hz), f1_far={f1_far:.4} Hz (diff={:.3}%), \
+         1-D 7m beam={f1_stem_beam:.4} Hz ({:+.1}%), 7m half-E shift={:.1}% [FAILED >25%] | post-hoc 15m bole (r={srs0:.4}->{srs1:.4} m): f1={f1_slender:.4} Hz (stem PE={:.1}%), \
+         1-D 15m beam={f1_slender_beam:.4} Hz ({:+.1}%), 15m half-E shift={:.1}% | B2 ref={f1_b2_ref:.4} Hz | \
+         2x E rel err={e_scale_err:.2e}, 3x damping drop={:.1}% | bare={f1_bare:.3} Hz",
         100.0 * stem_pe_share_7m,
         100.0 * near_vs_far_rel,
         -100.0 * beam_drop_frac,
+        100.0 * half_stem_shift_7m,
         100.0 * stem_pe_share_15m,
         -100.0 * slender_beam_drop,
-        100.0 * damp_change,
-        100.0 * half_stem_shift
+        100.0 * half_stem_shift,
+        100.0 * damp_change
     );
 }
 
