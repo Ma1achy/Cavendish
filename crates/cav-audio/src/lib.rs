@@ -28,6 +28,13 @@
 //! - [`direct`]: `R1` [`DirectModel`] solving exact retarded emission time
 //!   `t_e + |p_s(t_e) - p_l(t)| / c = t`, `1 / r` distance attenuation, directivity and sub-tick
 //!   Doppler + Woodworth-ITD Hermite knots (`SA-1`, `SA-6`, `SA-8`);
+//! - [`hrtf`]: compact `48 000 Hz` `.cavhrtf` (`CAVH` v1) loader ([`HrtfSet`]), open licence
+//!   enforcement (`SADIE II` Apache-2.0 default, `MIT Media Lab KEMAR` fallback; `CIPIC`, `HUTUBS`
+//!   and `SteamAudio` refused), Kistler & Wightman time-aligned minimum-phase HRIR interpolation
+//!   and direct time-domain [`HrirConvolver`] (`SA-5`, `SA-6`, `SA-7`);
+//! - [`ambisonics`]: real spherical-harmonic (ACN/N3D, `+ - * / sqrt` polynomial basis)
+//!   ridge-regularised [`AmbisonicDecoder`] and block-rate diffuse [`AmbisonicBus`] (`Order 1..3`,
+//!   `SA-5b`);
 //! - [`material`]: validated [`AcousticMaterial`] descriptors, single-leaf mass-law and Sharp
 //!   coincidence-damped transmission loss, critical frequency and flanking caps (`SA-3`);
 //! - [`clock`]: the `1 024`-sample [`ControlTick`] (`21.333 ms` at `48 kHz`) on its own sample
@@ -57,10 +64,12 @@
 #![warn(missing_docs)]
 
 pub mod air;
+pub mod ambisonics;
 pub mod bands;
 pub mod clock;
 pub mod delay;
 pub mod direct;
+pub mod hrtf;
 pub mod material;
 pub mod panning;
 pub mod ramp;
@@ -75,12 +84,24 @@ pub use air::{
     MAX_AIR_TEMPERATURE_C, MIN_AIR_PRESSURE_KPA, MIN_AIR_TEMPERATURE_C, REFERENCE_DISTANCE_M,
     STANDARD_PRESSURE_KPA, sound_speed_from_temperature_c,
 };
+pub use ambisonics::{
+    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, DEFAULT_SH_RIDGE_LAMBDA, MAX_AMBISONIC_CHANNELS,
+    MAX_AMBISONIC_ORDER, default_ambisonic_decoders, sh_basis_n3d, sn3d_to_n3d_factor,
+};
 pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};
 pub use direct::{
     DirectConfig, DirectModel, DistanceGainLaw, RetardedSolution, solve_retarded_time,
     solve_retarded_time_from_poses,
+};
+pub use hrtf::{
+    CAVHRTF_HEADER_BYTES, CAVHRTF_MAGIC, CAVHRTF_VERSION, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
+    DEFAULT_HRTF_LICENCE_TEXT, FLAG_SYMMETRIC_MIRROR, HrirConvolver, HrirPair, HrtfDirectionEntry,
+    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, MAX_HRIR_ABS_TAP, MAX_HRIR_TAPS,
+    MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_HRTF_META_BYTES, MIN_HRIR_TAPS, default_hrtf_set,
+    encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, listener_local_direction,
+    spherical_direction,
 };
 pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
@@ -96,8 +117,9 @@ pub use panning::{
 };
 pub use ramp::Ramp;
 pub use render::{
-    AudioEvent, AudioRenderer, BinauralParams, ByteIdentityReport, LateTickEvent, MAX_LATE_TICK_EVENTS,
-    RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
+    AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, LateTickEvent,
+    MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
+    verify_byte_identity_with_hrtf,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{
@@ -220,6 +242,18 @@ pub enum AudioError {
         /// Rejected value.
         value: f64,
     },
+    /// An HRTF dataset carried a flagged, non-open, or unverified licence tag (`CIPIC`, `HUTUBS`,
+    /// `SteamAudio` default HRTF, or `Unverified`; `docs/research/audio.md` §8).
+    FlaggedHrtfLicence {
+        /// Rejected licence tag name.
+        tag: String,
+    },
+    /// A `.cavhrtf` dataset or ambisonic configuration violated structural, sample-rate, or
+    /// numerical bounds.
+    InvalidHrtfDataset {
+        /// Diagnostic description of the fault.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for AudioError {
@@ -255,6 +289,14 @@ impl fmt::Display for AudioError {
             }
             Self::InvalidAirMedium { field, value } => {
                 write!(f, "air/direct parameter `{field}` is out of physical domain: {value}")
+            }
+            Self::FlaggedHrtfLicence { tag } => write!(
+                f,
+                "HRTF dataset licence `{tag}` is flagged or unverified; allowed open datasets are \
+                 SADIE II (Apache-2.0) and MIT Media Lab KEMAR (citation)"
+            ),
+            Self::InvalidHrtfDataset { reason } => {
+                write!(f, "invalid HRTF or ambisonic dataset: {reason}")
             }
         }
     }
