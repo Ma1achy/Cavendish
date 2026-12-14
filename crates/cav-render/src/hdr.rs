@@ -30,7 +30,10 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::photometry::chain::{f16_from_bits, f16_round, srgb_encode, to_code};
-use cav_core::photometry::{NightTone, cap_rgb, luminance, night_tone};
+use cav_core::photometry::{
+    EXPOSURE_EV_RANGE, ExposureError, NightTone, PRE_EXPOSURE_MAX_EV, Photometry, PreExposure, cap_rgb,
+    luminance, night_tone, scale_for_ev, validate_ev,
+};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
 use cav_sim::look::LookSpec;
@@ -84,7 +87,7 @@ pub fn adapter_supports_hdr(adapter: &wgpu::Adapter, samples: u32) -> bool {
 }
 
 /// Named errors returned when a pane or configuration is refused by the HDR route / final pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HdrRouteError {
     /// Refused because the pane is in the data look (`LookSpec::data()`), which must remain an
     /// unshifted identity on colour maps and legends.
@@ -94,6 +97,9 @@ pub enum HdrRouteError {
     UnshadedStyleRefused(DrawStyle),
     /// Refused because `bloom_strength` is NaN, infinite, or outside `[0.0, 1.0]`.
     InvalidBloomStrength,
+    /// Refused because `exposure_ev` (or its uniform scale) is NaN, infinite, or outside
+    /// [`EXPOSURE_EV_RANGE`] (`-24.0..=24.0` stops, `TASK-S21-18`).
+    InvalidExposure(ExposureError),
     /// Refused because the target's sample count does not match the renderer's.
     SampleCountMismatch {
         /// Sample count of the [`crate::PaneTarget`].
@@ -123,6 +129,9 @@ impl fmt::Display for HdrRouteError {
             Self::InvalidBloomStrength => {
                 write!(f, "HDR post route refused: bloom_strength must be finite and in 0.0..=1.0")
             }
+            Self::InvalidExposure(err) => {
+                write!(f, "HDR post route refused: {err}")
+            }
             Self::SampleCountMismatch { target, renderer } => {
                 write!(f, "a target of {target} samples a pixel given to a renderer of {renderer}")
             }
@@ -134,7 +143,8 @@ impl fmt::Display for HdrRouteError {
 
 impl std::error::Error for HdrRouteError {}
 
-/// Test-only fault and control modes for `T-HDR1`, `T-HDR2`, and `HDR-3` paired failing controls.
+/// Test-only fault and control modes for `T-HDR1`, `T-HDR2`, `HDR-3`, and `T-EXP1` paired failing
+/// controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HdrControl {
     /// Physical per-sample `Rgba16Float` HDR route (production behaviour).
@@ -150,22 +160,172 @@ pub enum HdrControl {
     /// `T-HDR1` failing control: applies `neutral_tone` twice, shifting mid-tones by a second
     /// `-0.04` dielectric offset.
     DoubleTone,
+    /// `T-EXP1` bit-for-bit identity reference: skips `expo_final` completely on the forced HDR
+    /// route so `EV = 0` (`HdrPost::FORCED_IDENTITY`) can be checked against no multiply bit for bit.
+    SkipExposureMultiply,
+    /// `T-EXP1` failing control: applies `expo_final` *after* `neutral_tone` instead of before,
+    /// failing the linear doubling test and clipping highlights.
+    ExposureAfterCurve,
     /// `HDR-3` failing control: simulates an adapter that lacks `Rgba16Float` multisampled support
     /// so [`crate::Renderer`] exercises the graceful display-route fallback and warning badge.
     ForceUnavailable,
     /// `HDR-3` failing control: bypasses the data-look refusal gate in [`validate_hdr_pane`].
     BypassDataRefusal,
+    /// `T-EXP1` failing control: bypasses the [`EXPOSURE_EV_RANGE`] check in
+    /// [`validate_exposure_ev`] and [`validate_hdr_pane`], accepting `1e30` without error.
+    BypassExposureRange,
 }
 
 impl HdrControl {
     const fn shader_code(self) -> f32 {
         match self {
-            Self::None | Self::ForceUnavailable | Self::BypassDataRefusal => 0.0,
+            Self::None | Self::ForceUnavailable | Self::BypassDataRefusal | Self::BypassExposureRange => 0.0,
             Self::AverageBeforeTone => 1.0,
             Self::QuantiseRg11b10 => 2.0,
             Self::DoubleTone => 3.0,
+            Self::SkipExposureMultiply => 4.0,
+            Self::ExposureAfterCurve => 5.0,
         }
     }
+}
+
+/// Validated exposure-as-data setting for the HDR final pass (`TASK-S21-18`, `T-EXP1`).
+///
+/// Stores `exposure_ev` in stops within [`EXPOSURE_EV_RANGE`] (`-24.0..=24.0`), paired with the
+/// sky-derived [`PreExposure`], [`Photometry`], and [`NightTone`]. `EV = 0.0` is the identity
+/// (`scale = 1.0`, preserving `emissive-light.md` glow figures) and `EV = +1.0` doubles linear
+/// light before `neutral_tone`. `TASK-S21-21` embeds `exposure_ev` inside `LookSpec::post`
+/// (`PostSpec`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostExposure {
+    /// Final-pass manual/trim exposure in stops, validated to [`EXPOSURE_EV_RANGE`] (`-24..=+24`).
+    pub exposure_ev: f32,
+    /// Sky-state pre-exposure (`PreExposure::IDENTITY` for day / un-pre-exposed scenes).
+    pub pre_exposure: PreExposure,
+    /// Photometric unit scale (`Photometry::DEFAULT` = `1e5 lx`).
+    pub photometry: Photometry,
+    /// Optional scotopic Purkinje blue-shift (`NightTone::Off` by default).
+    pub night_tone: NightTone,
+}
+
+impl Default for PostExposure {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl PostExposure {
+    /// Zero-EV identity: `exposure_ev = 0.0`, `PreExposure::IDENTITY`, `Photometry::DEFAULT`,
+    /// `NightTone::Off`.
+    pub const IDENTITY: Self = Self {
+        exposure_ev: 0.0,
+        pre_exposure: PreExposure::IDENTITY,
+        photometry: Photometry::DEFAULT,
+        night_tone: NightTone::Off,
+    };
+
+    /// Validates `exposure_ev` (stops in [`EXPOSURE_EV_RANGE`]) with [`PreExposure::IDENTITY`],
+    /// [`Photometry::DEFAULT`], and [`NightTone::Off`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is NaN, infinite, or outside
+    /// `-24.0..=24.0` stops.
+    pub fn from_ev(exposure_ev: f32) -> Result<Self, HdrRouteError> {
+        Self::new(exposure_ev, PreExposure::IDENTITY, Photometry::DEFAULT, NightTone::Off)
+    }
+
+    /// Validates and constructs a [`PostExposure`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is outside [`EXPOSURE_EV_RANGE`] or
+    /// non-finite, `pre_exposure.ev` is non-finite or outside `0..=PRE_EXPOSURE_MAX_EV`, or
+    /// `photometry` illuminances are not positive and finite.
+    pub fn new(
+        exposure_ev: f32,
+        pre_exposure: PreExposure,
+        photometry: Photometry,
+        night_tone: NightTone,
+    ) -> Result<Self, HdrRouteError> {
+        let exposure_ev = validate_ev(exposure_ev).map_err(HdrRouteError::InvalidExposure)?;
+        let candidate = Self { exposure_ev, pre_exposure, photometry, night_tone };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    /// Validates all fields of `self`, returning the validated `exposure_ev` in stops.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] if any field is out of range or non-finite.
+    pub fn validate(&self) -> Result<f32, HdrRouteError> {
+        let ev = validate_ev(self.exposure_ev).map_err(HdrRouteError::InvalidExposure)?;
+        if !self.pre_exposure.ev.is_finite()
+            || self.pre_exposure.ev < 0.0
+            || self.pre_exposure.ev > PRE_EXPOSURE_MAX_EV
+        {
+            return Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite));
+        }
+        Photometry::new(self.photometry.unit_white_lux, self.photometry.sun_normal_lux)
+            .map_err(HdrRouteError::InvalidExposure)?;
+        Ok(ev)
+    }
+
+    /// Linear multiplier `2^exposure_ev` (`1.0` bit for bit when `exposure_ev == 0.0`).
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        scale_for_ev(self.exposure_ev)
+    }
+
+    /// Validates `self` and lowers it into the 16-byte [`ExposureUniform`] read by `hdr.wgsl`.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when any field fails validation.
+    pub fn to_uniform(&self) -> Result<ExposureUniform, HdrRouteError> {
+        let ev = self.validate()?;
+        ExposureUniform::new(self.pre_exposure, ev, self.photometry, self.night_tone)
+            .map_err(HdrRouteError::InvalidExposure)
+    }
+}
+
+/// Validates an exposure value in stops against [`EXPOSURE_EV_RANGE`], unless `control` is
+/// [`HdrControl::BypassExposureRange`] (`T-EXP1` failing control).
+///
+/// # Errors
+/// [`HdrRouteError::InvalidExposure`] when `ev` is NaN, infinite, or outside `-24.0..=24.0`.
+pub fn validate_exposure_ev(ev: f32, control: HdrControl) -> Result<f32, HdrRouteError> {
+    if control == HdrControl::BypassExposureRange {
+        Ok(ev)
+    } else {
+        validate_ev(ev).map_err(HdrRouteError::InvalidExposure)
+    }
+}
+
+/// Validates an already-built [`ExposureUniform`] against [`EXPOSURE_EV_RANGE`] and positivity /
+/// finiteness invariants so direct struct literals cannot smuggle NaN or `1e30` into the HDR pass.
+///
+/// # Errors
+/// [`ExposureError`] when `expo.ev`, `expo.pre`, `expo.cd_per_stored`, or `expo.night` is invalid.
+pub fn validate_exposure_uniform(expo: &ExposureUniform) -> Result<(), ExposureError> {
+    if !expo.ev.is_finite() || expo.ev <= 0.0 {
+        return Err(ExposureError::NotFinite);
+    }
+    let min_scale = scale_for_ev(*EXPOSURE_EV_RANGE.start());
+    let max_scale = scale_for_ev(*EXPOSURE_EV_RANGE.end());
+    if expo.ev < min_scale {
+        return Err(ExposureError::TooLow { ev: expo.ev.log2(), min: *EXPOSURE_EV_RANGE.start() });
+    }
+    if expo.ev > max_scale {
+        return Err(ExposureError::TooHigh { ev: expo.ev.log2(), max: *EXPOSURE_EV_RANGE.end() });
+    }
+    if !expo.pre.is_finite() || expo.pre <= 0.0 {
+        return Err(ExposureError::NotPositive("pre_exposure", f64::from(expo.pre)));
+    }
+    if !expo.cd_per_stored.is_finite() || expo.cd_per_stored <= 0.0 {
+        return Err(ExposureError::NotPositive("cd_per_stored", f64::from(expo.cd_per_stored)));
+    }
+    if !expo.night.is_finite() {
+        return Err(ExposureError::NotFinite);
+    }
+    Ok(())
 }
 
 /// Per-draw post-processing configuration for the HDR route (`TASK-S21-17`, extended by
@@ -223,6 +383,31 @@ impl HdrPost {
             || self.exposure != ExposureUniform::IDENTITY
             || self.control != HdrControl::None
     }
+
+    /// Returns a copy of `self` with `exposure_ev` (stops in [`EXPOSURE_EV_RANGE`]) validated and
+    /// lowered into [`ExposureUniform`], keeping `PreExposure::IDENTITY` and `NightTone::Off`.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is NaN, infinite, or outside
+    /// `-24.0..=24.0` stops.
+    pub fn with_exposure_ev(self, exposure_ev: f32) -> Result<Self, HdrRouteError> {
+        self.with_post_exposure(PostExposure::from_ev(exposure_ev)?)
+    }
+
+    /// Returns a copy of `self` with `exposure` validated and lowered into [`ExposureUniform`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure` fails validation.
+    pub fn with_post_exposure(self, exposure: PostExposure) -> Result<Self, HdrRouteError> {
+        let uniform = exposure.to_uniform()?;
+        Ok(Self { exposure: uniform, ..self })
+    }
+
+    /// Effective final-pass exposure value in stops (`log2(exposure.ev)`).
+    #[must_use]
+    pub fn exposure_ev(&self) -> f32 {
+        self.exposure.ev.log2()
+    }
 }
 
 /// Validates whether a pane of `(style, look)` is permitted to execute the HDR route and final pass
@@ -231,6 +416,8 @@ impl HdrPost {
 /// # Errors
 /// - [`HdrRouteError::InvalidBloomStrength`] if `post.bloom_strength` is non-finite or outside
 ///   `[0.0, 1.0]`.
+/// - [`HdrRouteError::InvalidExposure`] if `post.exposure` is non-finite or outside
+///   [`EXPOSURE_EV_RANGE`] (unless `post.control == HdrControl::BypassExposureRange`).
 /// - [`HdrRouteError::DataLookRefused`] if `look.is_data()` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
 /// - [`HdrRouteError::UnshadedStyleRefused`] if `style != DrawStyle::Shaded` (unless
@@ -238,6 +425,9 @@ impl HdrPost {
 pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Result<(), HdrRouteError> {
     if !post.bloom_strength.is_finite() || !(0.0..=1.0).contains(&post.bloom_strength) {
         return Err(HdrRouteError::InvalidBloomStrength);
+    }
+    if post.control != HdrControl::BypassExposureRange {
+        validate_exposure_uniform(&post.exposure).map_err(HdrRouteError::InvalidExposure)?;
     }
     if post.control != HdrControl::BypassDataRefusal {
         if look.is_data() {
@@ -339,7 +529,8 @@ pub fn resolve_bloom_plain_average(samples: &[[f32; 3]]) -> [f32; 3] {
 
 /// CPU `f32` twin of the `Rgba16Float` HDR route + `fs_hdr_final_msaa` on pre-tone linear MSAA
 /// `samples` and resolved `bloom` under `post` (supporting `HdrControl::None`,
-/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, and `HdrControl::DoubleTone`).
+/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, `HdrControl::DoubleTone`,
+/// `HdrControl::SkipExposureMultiply`, and `HdrControl::ExposureAfterCurve`).
 #[must_use]
 pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) -> [u8; 3] {
     assert!(!samples.is_empty(), "at least 1 MSAA sample");
@@ -354,8 +545,17 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
             scene_rgb = quantise_rg11b10(scene_rgb, true);
         }
         let mixed: [f32; 3] = std::array::from_fn(|c| scene_rgb[c] + (bloom_stored[c] - scene_rgb[c]) * k);
-        let cd = luminance(mixed) * post.exposure.cd_per_stored;
-        let exp_rgb = night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0));
+        if post.control == HdrControl::ExposureAfterCurve {
+            let toned = daylight::tone(mixed).map(|v| v.max(0.0));
+            let cd = luminance(toned) * post.exposure.cd_per_stored;
+            return night_tone(night, toned.map(|v| v * post.exposure.ev), cd).map(|v| v.clamp(0.0, 1.0));
+        }
+        let exp_rgb = if post.control == HdrControl::SkipExposureMultiply {
+            mixed
+        } else {
+            let cd = luminance(mixed) * post.exposure.cd_per_stored;
+            night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0))
+        };
         let mut toned = daylight::tone(exp_rgb);
         if post.control == HdrControl::DoubleTone {
             toned = daylight::tone(toned.map(|v| v.max(0.0)));
@@ -1077,5 +1277,230 @@ mod tests {
             "4 panes without chain = +189.84 MiB (+5.27 MiB shared chain = +195.1 MiB <= 200 MiB): \
              got {four_panes_delta_mib:.2} MiB"
         );
+    }
+
+    /// `T-EXP1a`: `EV = 0` is the bit-for-bit identity on the forced HDR route (`SkipExposureMultiply`
+    /// comparison) and preserves `emissive-light.md` glow figures.
+    #[test]
+    fn t_exp1a_ev_zero_identity_matches_without_multiply_bit_for_bit_and_keeps_glow() {
+        assert_eq!(PostExposure::default(), PostExposure::IDENTITY);
+        assert_eq!(PostExposure::IDENTITY.exposure_ev, 0.0);
+        assert_eq!(PostExposure::IDENTITY.scale().to_bits(), 1.0_f32.to_bits());
+        assert_eq!(PostExposure::IDENTITY.to_uniform(), Ok(ExposureUniform::IDENTITY));
+
+        let off_ev0 = HdrPost::OFF.with_exposure_ev(0.0).unwrap();
+        assert_eq!(off_ev0, HdrPost::OFF);
+        assert!(!off_ev0.is_active());
+
+        let forced_ev0 = HdrPost::FORCED_IDENTITY.with_exposure_ev(0.0).unwrap();
+        assert_eq!(forced_ev0, HdrPost::FORCED_IDENTITY);
+        assert_eq!(forced_ev0.exposure_ev(), 0.0);
+        assert!(forced_ev0.is_active());
+
+        let skip_mult = HdrPost { control: HdrControl::SkipExposureMultiply, ..HdrPost::FORCED_IDENTITY };
+        let values = [
+            0.0_f32,
+            -0.0,
+            1.0e-20,
+            6.103_515_6e-5,
+            0.02,
+            0.2,
+            0.3, // emissive-light.md §2.1 screen
+            0.5,
+            1.0,  // emissive-light.md §2.1 unit white / screen
+            20.0, // emissive-light.md §2.1 lava
+            40.0, // emissive-light.md §2.1 lamp
+            200.0,
+            60_000.0,
+        ];
+        for v in values {
+            let exp_bits = cav_core::photometry::exposed(
+                [v; 3],
+                PostExposure::IDENTITY.scale(),
+                PreExposure::IDENTITY,
+                Photometry::DEFAULT,
+                NightTone::Off,
+            )
+            .map(f32::to_bits);
+            assert_eq!(exp_bits, [v.to_bits(); 3], "exposed(EV=0) must keep exact f32 bits for {v}");
+
+            let with_ev0 = final_pass_msaa(&[[v; 3]], [0.0; 3], &forced_ev0);
+            let without_mult = final_pass_msaa(&[[v; 3]], [0.0; 3], &skip_mult);
+            assert_eq!(with_ev0, without_mult, "EV=0 must match no-multiply bit for bit at {v}");
+        }
+
+        // Mixed 4x MSAA glow edge (`40.0` over `0.2`, 1 of 4 samples): EV=0 == no-multiply bit for bit.
+        let glow_edge = [[40.0; 3], [0.2; 3], [0.2; 3], [0.2; 3]];
+        assert_eq!(
+            final_pass_msaa(&glow_edge, [0.0; 3], &forced_ev0),
+            final_pass_msaa(&glow_edge, [0.0; 3], &skip_mult)
+        );
+
+        // Paired control: non-zero exposure (`EV = +1.0`) shifts mid-tones away from no-multiply.
+        let ev_plus_one = HdrPost::FORCED_IDENTITY.with_exposure_ev(1.0).unwrap();
+        let shifted = final_pass_msaa(&[[0.2; 3]], [0.0; 3], &ev_plus_one);
+        let unshifted = final_pass_msaa(&[[0.2; 3]], [0.0; 3], &skip_mult);
+        assert!(shifted[0].abs_diff(unshifted[0]) >= 50, "EV=+1 {shifted:?} vs no-mult {unshifted:?}");
+    }
+
+    /// `T-EXP1b`: `EV = +1` doubles linear light before `neutral_tone` to `f16` rounding; applying
+    /// exposure *after* `neutral_tone` (`HdrControl::ExposureAfterCurve`) fails the doubling test.
+    #[test]
+    fn t_exp1b_ev_plus_one_doubles_linear_to_f16_before_curve_and_after_curve_fails() {
+        let ev_plus_one = HdrPost::FORCED_IDENTITY.with_exposure_ev(1.0).unwrap();
+        assert_eq!(ev_plus_one.exposure.ev, 2.0_f32);
+        assert!((ev_plus_one.exposure_ev() - 1.0).abs() < 1e-6);
+
+        let radiances = [0.01_f32, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 10.0, 40.0, 200.0];
+        for l in radiances {
+            let exposed_ev1 = cav_core::photometry::exposed(
+                [f16_round(l); 3],
+                ev_plus_one.exposure.ev,
+                PreExposure::IDENTITY,
+                Photometry::DEFAULT,
+                NightTone::Off,
+            );
+            let rel_err = (exposed_ev1[1] - 2.0 * l).abs() / (2.0 * l);
+            assert!(
+                rel_err <= 1.0e-3,
+                "L={l}: exposed_ev1={} vs 2*L={} (rel={rel_err})",
+                exposed_ev1[1],
+                2.0 * l
+            );
+
+            let at_ev1 = final_pass_msaa(&[[l; 3]], [0.0; 3], &ev_plus_one);
+            let doubled_f16 =
+                final_pass_msaa(&[[2.0 * f16_round(l); 3]], [0.0; 3], &HdrPost::FORCED_IDENTITY);
+            let doubled_exact = final_pass_msaa(&[[2.0 * l; 3]], [0.0; 3], &HdrPost::FORCED_IDENTITY);
+            assert_eq!(at_ev1, doubled_f16, "L={l}: EV=+1 must equal 2*f16_round(L) at EV=0");
+            let code_diff = (0..3).map(|c| at_ev1[c].abs_diff(doubled_exact[c])).max().unwrap();
+            assert!(code_diff <= 1, "L={l}: EV=+1 {at_ev1:?} vs 2*L at EV=0 {doubled_exact:?}");
+        }
+
+        // Straight-segment inversion test: for L in [0.10, 0.35], 2*L is in [0.20, 0.70] where
+        // `neutral_tone(x) = x - 0.04`, so inverting sRGB + 0.04 recovers 2*L within <= 3e-3.
+        for l in [0.10_f32, 0.15, 0.20, 0.25, 0.35] {
+            let code = final_pass_msaa(&[[l; 3]], [0.0; 3], &ev_plus_one);
+            let recovered_linear = srgb_decode_u8(code[1]) + 0.04;
+            let err = (recovered_linear - 2.0 * l).abs();
+            assert!(
+                err <= 3.0e-3,
+                "L={l}: recovered pre-curve {recovered_linear} vs 2*L={} (err={err})",
+                2.0 * l
+            );
+        }
+
+        // Paired failing control (`HdrControl::ExposureAfterCurve`):
+        let after_curve = HdrPost { control: HdrControl::ExposureAfterCurve, ..ev_plus_one };
+        // At L = 0.20, before-curve = 162 (`0.36` linear -> `0.40` pre-curve), after-curve = 153 (`0.32` -> `0.36`!).
+        let good_020 = final_pass_msaa(&[[0.20; 3]], [0.0; 3], &ev_plus_one);
+        let bad_020 = final_pass_msaa(&[[0.20; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_020[1], 162);
+        assert_eq!(bad_020[1], 153);
+        assert_eq!(good_020[1] - bad_020[1], 9);
+        let bad_recovered = srgb_decode_u8(bad_020[1]) + 0.04;
+        assert!((bad_recovered - 0.40).abs() > 0.035, "after-curve must fail doubling: {bad_recovered}");
+
+        // At L = 0.50, before-curve = 240, after-curve = 246 (6 codes off).
+        let good_050 = final_pass_msaa(&[[0.50; 3]], [0.0; 3], &ev_plus_one);
+        let bad_050 = final_pass_msaa(&[[0.50; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_050[1], 240);
+        assert_eq!(bad_050[1], 246);
+        assert_eq!(bad_050[1] - good_050[1], 6);
+
+        // At L = 1.00, before-curve = 250, after-curve clips to 255.
+        let good_100 = final_pass_msaa(&[[1.00; 3]], [0.0; 3], &ev_plus_one);
+        let bad_100 = final_pass_msaa(&[[1.00; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_100[1], 250);
+        assert_eq!(bad_100[1], 255);
+    }
+
+    /// `T-EXP1c`: `exposure_ev` in `EXPOSURE_EV_RANGE` (`-24..=+24` stops) is validated with named
+    /// errors (`HdrRouteError::InvalidExposure`), data/unshaded panes remain refused, and
+    /// `HdrControl::BypassExposureRange` accepts `1e30` and `NaN` as the paired failing control.
+    #[test]
+    fn t_exp1c_exposure_ev_range_validation_named_errors_and_control() {
+        assert_eq!((*EXPOSURE_EV_RANGE.start(), *EXPOSURE_EV_RANGE.end()), (-24.0, 24.0));
+        for ev in [-24.0_f32, -18.6, -1.0, -0.0, 0.0, 1.0, 18.6, 24.0] {
+            let pe = PostExposure::from_ev(ev).expect("in-range EV accepted");
+            assert_eq!(pe.scale(), scale_for_ev(ev));
+            let post = HdrPost::OFF.with_post_exposure(pe).expect("lowered to HdrPost");
+            assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &post), Ok(()));
+        }
+        assert_eq!(PostExposure::from_ev(-0.0).unwrap().scale().to_bits(), 1.0_f32.to_bits());
+
+        // Out-of-range and non-finite values refused with named errors:
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                PostExposure::from_ev(bad),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+            assert_eq!(
+                HdrPost::OFF.with_exposure_ev(bad),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+            assert_eq!(
+                validate_exposure_ev(bad, HdrControl::None),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+        }
+        for bad_hi in [24.01_f32, 1.0e30] {
+            assert_eq!(
+                PostExposure::from_ev(bad_hi),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooHigh { ev: bad_hi, max: 24.0 }))
+            );
+            assert_eq!(
+                HdrPost::OFF.with_exposure_ev(bad_hi),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooHigh { ev: bad_hi, max: 24.0 }))
+            );
+        }
+        for bad_lo in [-24.01_f32, -1.0e30] {
+            assert_eq!(
+                PostExposure::from_ev(bad_lo),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooLow { ev: bad_lo, min: -24.0 }))
+            );
+        }
+
+        // Direct `ExposureUniform` smuggling is also caught by `validate_hdr_pane`:
+        for (bad_scale, expected) in [
+            (f32::NAN, ExposureError::NotFinite),
+            (f32::INFINITY, ExposureError::NotFinite),
+            (0.0, ExposureError::NotFinite),
+            (-1.0, ExposureError::NotFinite),
+            (2.0_f32.powi(25), ExposureError::TooHigh { ev: 25.0, max: 24.0 }),
+            (2.0_f32.powi(-25), ExposureError::TooLow { ev: -25.0, min: -24.0 }),
+        ] {
+            let smuggled = HdrPost {
+                forced: true,
+                exposure: ExposureUniform { ev: bad_scale, ..ExposureUniform::IDENTITY },
+                ..HdrPost::OFF
+            };
+            assert_eq!(
+                validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &smuggled),
+                Err(HdrRouteError::InvalidExposure(expected))
+            );
+        }
+
+        // Data look and non-Shaded styles are still refused even with valid exposure:
+        let valid_ev2 = HdrPost::OFF.with_exposure_ev(2.0).unwrap();
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, LookSpec::data(), &valid_ev2),
+            Err(HdrRouteError::DataLookRefused)
+        );
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Flat, LookSpec::beauty(), &valid_ev2),
+            Err(HdrRouteError::UnshadedStyleRefused(DrawStyle::Flat))
+        );
+
+        // Paired failing control (`HdrControl::BypassExposureRange`): accepts 1e30 and NaN.
+        assert_eq!(validate_exposure_ev(1.0e30, HdrControl::BypassExposureRange), Ok(1.0e30));
+        assert!(validate_exposure_ev(f32::NAN, HdrControl::BypassExposureRange).unwrap().is_nan());
+        let bypassed = HdrPost {
+            forced: true,
+            exposure: ExposureUniform { ev: 2.0_f32.powi(30), ..ExposureUniform::IDENTITY },
+            control: HdrControl::BypassExposureRange,
+            ..HdrPost::OFF
+        };
+        assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &bypassed), Ok(()));
     }
 }
