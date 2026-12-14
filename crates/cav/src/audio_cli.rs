@@ -6,11 +6,14 @@
 //! writes deterministic 24-bit stereo RIFF/WAVE PCM bytes (`48 000 Hz`) with zero GPU and zero
 //! hardware audio dependencies.
 
+use std::io::Read as _;
+use std::sync::Arc;
+
 use cav_audio::{
     AirMedium, AudioRenderer, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, DirectConfig,
-    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, INFRA_BANDS, MAX_OFFLINE_FRAMES, MAX_SOURCES,
-    SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode,
-    TonePartial, listener_pose_from_camera_basis,
+    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS,
+    MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock,
+    SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial, listener_pose_from_camera_basis,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
@@ -24,10 +27,11 @@ cav audio <command>
 
   render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
-         [--panning woodworth|equal-power] [--threads <n>] [--exec \"<commands>\"]
+         [--panning woodworth|equal-power|hrtf|hrtf-nearest]
+         [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
                                  render R1 direct sound (1/r distance, ISO 9613-1 air absorption,
-                                 retarded-time trajectory Doppler, Woodworth ITD + head-shadow
-                                 shelf) to a deterministic 24-bit 48 kHz stereo WAV, headless
+                                 retarded-time trajectory Doppler, Woodworth shelf or 48 kHz HRTF
+                                 FIR convolution) to a deterministic 24-bit stereo WAV, headless
   help                           this text
 ";
 
@@ -50,7 +54,18 @@ pub fn run(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Resu
 fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Result<(), String> {
     let mut args = Args::parse(
         raw,
-        &["out", "duration", "from", "temperature", "humidity", "pressure", "panning", "threads", "exec"],
+        &[
+            "out",
+            "duration",
+            "from",
+            "temperature",
+            "humidity",
+            "pressure",
+            "panning",
+            "hrtf",
+            "threads",
+            "exec",
+        ],
     )?;
     let out = args.option("out").ok_or("`cav audio render` needs --out <file.wav>")?;
     if !out.to_ascii_lowercase().ends_with(".wav") {
@@ -88,9 +103,25 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let spatial_mode = match args.option("panning").as_deref() {
         None | Some("woodworth") => SpatialMode::WoodworthHeadShadow,
         Some("equal-power") => SpatialMode::EqualPower,
+        Some("hrtf") => SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        Some("hrtf-nearest") => SpatialMode::Hrtf(HrtfInterpolation::Nearest),
         Some(other) => {
-            return Err(format!("--panning {other}: expected `woodworth` or `equal-power`"));
+            return Err(format!(
+                "--panning {other}: expected `woodworth`, `equal-power`, `hrtf` or `hrtf-nearest`"
+            ));
         }
+    };
+
+    let custom_hrtf = match args.option("hrtf") {
+        Some(hrtf_path) => {
+            let file = std::fs::File::open(&hrtf_path).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            let cap = MAX_HRTF_FILE_BYTES + 1;
+            let mut buf = Vec::new();
+            file.take(cap as u64).read_to_end(&mut buf).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            let set = HrtfSet::from_cavhrtf_bytes(&buf).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            Some(Arc::new(set))
+        }
+        None => None,
     };
 
     let threads = match args.option("threads") {
@@ -141,7 +172,10 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
 
     let (sources, poses) = compile_scene_sources(spec)?;
     let dcfg = DirectConfig { air, spatial_mode, ..DirectConfig::default() };
-    let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
+    let model = match custom_hrtf {
+        Some(ref set) => DirectModel::try_with_hrtf(dcfg, Arc::clone(set)).map_err(|e| e.to_string())?,
+        None => DirectModel::try_new(dcfg).map_err(|e| e.to_string())?,
+    };
     let clock = SampleClock::try_new(SAMPLE_RATE_HZ, from_time).map_err(|e| e.to_string())?;
 
     let snapshots = model.build_snapshots_for_frames(
@@ -167,7 +201,8 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let mut rcfg = dcfg.render_config();
     rcfg.threads = threads;
     let rendered =
-        AudioRenderer::render_offline(sources, snapshots, total_frames, rcfg).map_err(|e| e.to_string())?;
+        AudioRenderer::render_offline_with_hrtf(sources, snapshots, total_frames, rcfg, custom_hrtf, None)
+            .map_err(|e| e.to_string())?;
     let wav_bytes = rendered.to_wav_pcm24_bytes();
     if let Some(parent) = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;

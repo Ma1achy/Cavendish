@@ -37,7 +37,8 @@ cav <command>
                                  draw a scene to a PNG, with no window
   audio render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
-         [--panning woodworth|equal-power] [--threads <n>] [--exec \"<commands>\"]
+         [--panning woodworth|equal-power|hrtf|hrtf-nearest]
+         [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
                                  render R1 direct sound to a deterministic 24-bit stereo WAV,
                                  with no window or audio device (`cav audio --help`)
   bench flythrough [--scene stress-1e10] [--frames 600] [--size 1280x720] [--speed 15] [--cache <dir>]
@@ -116,7 +117,7 @@ cav <command>
                                  an hour unless --patience says otherwise; nothing else is waited for
   debug <list|dump|show|profile> the debug views and counter sets, and a one-shot profile (`cav debug --help`)
   mcp                            serve the engine to an agent: an MCP server on stdin and stdout
-  licences                       the licences of what is built into the binaries (the two fonts)
+  licences                       the licences of what is built into the binaries (the two fonts and the SADIE II HRTF)
   fonts --out <dir>              write the two faces built into the binaries and their licence, for
                                  redrawing a figure in them (python: redraw(figure, out, fonts = dir))
   help                          this text
@@ -238,6 +239,11 @@ fn run(raw: &[String]) -> Result<(), String> {
                 cav_plot::fonts::MONO_FONT_NAME
             );
             println!("{}", cav_plot::fonts::MONO_FONT_LICENCE);
+            println!(
+                "\n{}\nBuilt into cav-audio (`sadie2_d2_48k.cavhrtf`) under the Apache License, Version 2.0:\n",
+                cav_audio::DEFAULT_HRTF_CITATION
+            );
+            println!("{}", cav_audio::DEFAULT_HRTF_LICENCE_TEXT);
             Ok(())
         }
         "fonts" => fonts(rest),
