@@ -21,6 +21,7 @@
 pub mod aerial;
 pub mod ao;
 pub mod atmosphere;
+pub mod bloom;
 pub mod camera;
 pub mod colour;
 pub mod daylight;
