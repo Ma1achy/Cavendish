@@ -38,6 +38,18 @@ pub enum Structure {
     Wire,
 }
 
+/// Which anatomical region of [`Structure::Tree`] owns a filled point `(x, y, z)`, in the same
+/// trunk → branch → canopy precedence order as [`Structure::contains`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TreePart {
+    /// The `0.4 m`-radius vertical trunk (`0 ≤ z ≤ 7 m`).
+    Trunk,
+    /// One of the ten `0.1 m`-radius primary branch capsules rising from `z = 6 m` (outside the trunk).
+    Branch,
+    /// One of the `0.3 m`-radius canopy clumps on the `0.6 m` crown lattice (outside trunk and branches).
+    Canopy,
+}
+
 /// Every kind, in the order the `thin3d` scene lays them out.
 pub const ALL_STRUCTURES: [Structure; 7] = [
     Structure::Bridge,
@@ -225,10 +237,14 @@ impl Structure {
         rail || post
     }
 
-    fn tree(x: f64, y: f64, z: f64, seed: u64) -> bool {
+    /// Classifies a point `(x, y, z)` in [`Self::Tree`]'s local frame into its owning [`TreePart`]
+    /// (`Trunk`, `Branch`, or `Canopy`), or `None` when the point is air. [`Self::contains`] for
+    /// [`Self::Tree`] is `Self::tree_part(x, y, z, seed).is_some()`.
+    #[must_use]
+    pub fn tree_part(x: f64, y: f64, z: f64, seed: u64) -> Option<TreePart> {
         let (dx, dy) = (x - 5.0, y - 5.0);
         if within(z, 0.0, 7.0) && dx * dx + dy * dy <= 0.16 {
-            return true; // the trunk
+            return Some(TreePart::Trunk);
         }
         // Branches: capsules of 0.1 m radius from (5, 5, 6) to 3 m out and 1.8 m up.
         if within(z, 5.9, 8.0) {
@@ -238,7 +254,7 @@ impl Structure {
                 let along = ((px * ex + py * ey + pz * ez) / (ex * ex + ey * ey + ez * ez)).clamp(0.0, 1.0);
                 let (qx, qy, qz) = (px - along * ex, py - along * ey, pz - along * ez);
                 if qx * qx + qy * qy + qz * qz <= 0.01 {
-                    return true;
+                    return Some(TreePart::Branch);
                 }
             }
         }
@@ -252,9 +268,15 @@ impl Structure {
                 && hash3(i as i64, j as i64, k as i64, seed ^ CLUMP_SALT) % 100 < CLUMP_PERCENT
             {
                 let (qx, qy, qz) = (x - cx, y - cy, z - cz);
-                return qx * qx + qy * qy + qz * qz <= CLUMP_RADIUS * CLUMP_RADIUS;
+                if qx * qx + qy * qy + qz * qz <= CLUMP_RADIUS * CLUMP_RADIUS {
+                    return Some(TreePart::Canopy);
+                }
             }
         }
-        false
+        None
+    }
+
+    fn tree(x: f64, y: f64, z: f64, seed: u64) -> bool {
+        Self::tree_part(x, y, z, seed).is_some()
     }
 }

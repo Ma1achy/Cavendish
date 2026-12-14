@@ -322,7 +322,12 @@ fn a_turned_graded_body_is_refused_in_words() {
     assert_eq!(why_not(&scene), "");
     scene.bodies[0].orientation = Some(cav_sim::Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle: 30.0 });
     let why = why_not(&scene);
-    assert!(why.contains("a turned body whose material has a density field is not read yet"), "{why}");
+    assert!(
+        why.contains(
+            "a turned body whose material has a density field is not audited on a standalone body yet"
+        ),
+        "{why}"
+    );
     let mut plain = cube_scene(linear.clone(), 0.125, [1.0, 0.0, 2.0]);
     plain.materials[0].field = None;
     plain.bodies[0].orientation = scene.bodies[0].orientation.clone();

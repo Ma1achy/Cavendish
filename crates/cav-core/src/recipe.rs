@@ -41,7 +41,7 @@
 //! Those stages are further layers and expressions on this format.
 
 mod structures;
-pub use structures::{ALL_STRUCTURES, Structure};
+pub use structures::{ALL_STRUCTURES, Structure, TreePart};
 
 use crate::Vec3;
 use crate::density::{fade, hash3};

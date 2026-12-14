@@ -324,7 +324,9 @@
 # +4 quick tests in cav-audio: quick 2075 + 4 = 2079.
 # TASK-S21-19 (Rgba16Float bloom pyramid, NNLS PSF solver, in-shader RNE upsample combine):
 # +5 quick tests in cav-render::bloom::tests: quick 2079 + 5 = 2084.
-quick 2084
+# TASK-S6-31 (tree-rig generator, per-part broadleaf materials, turned graded-density reads):
+# +8 quick tests in cav-sim::tree_rig + 3 in cav-core (graded/kernel): quick 2084 + 11 = 2095.
+quick 2095
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
