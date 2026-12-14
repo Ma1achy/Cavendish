@@ -157,7 +157,8 @@ fn gpu_t_blm1_energy_conservation_border_nongain_and_four_paired_failing_control
     let gauss = BloomPsf::gaussian_px(6.0, 1080).unwrap();
     let pow = BloomPsf::DEFAULT_POWER_LAW;
 
-    for (levels, psf) in [(4usize, gauss), (6, gauss), (6, pow), (6, BloomPsf::uniform(6).unwrap())] {
+    let uni6 = BloomPsf::uniform(6).unwrap();
+    for (levels, psf) in [(4usize, gauss), (6, gauss), (6, pow), (6, uni6)] {
         let weights = resolve_psf_weights(psf, 1080, levels).unwrap();
         let gpu_out = pipelines
             .evaluate_rgb(&gpu, &mut pyramid, &center, [n, n], &weights, BloomControl::None)
@@ -166,14 +167,29 @@ fn gpu_t_blm1_energy_conservation_border_nongain_and_four_paired_failing_control
 
         let gpu_ratio = sum_green_f64(&gpu_out) / 40.0;
         let cpu_f16_ratio = sum_green_f64(&cpu_f16) / 40.0;
+        println!(
+            "T-BLM1 GPU (L={levels}): gpu_ratio={gpu_ratio:.7}, cpu_f16_ratio={cpu_f16_ratio:.7}, |gpu-1|={:.5e}",
+            (gpu_ratio - 1.0).abs()
+        );
         assert!(
             (gpu_ratio - 1.0).abs() <= 2.0_f64.powi(-10),
             "T-BLM1 GPU interior energy (L={levels}): |{gpu_ratio:.7} - 1| > 2^-10"
         );
         assert!(
-            (gpu_ratio - cpu_f16_ratio).abs() <= 2.0e-4,
+            (gpu_ratio - cpu_f16_ratio).abs() <= 1.0e-6,
             "T-BLM1 GPU vs f16 CPU twin (L={levels}): gpu={gpu_ratio:.7} vs twin={cpu_f16_ratio:.7}"
         );
+        if psf == uni6 {
+            // Pin the owner-reported criterion disagreement (`TASK-S21-19-report.md` §4,
+            // `plan/PROGRESS.md` "Questions for the owner"): 10-bit `Rgba16Float` intermediate
+            // storage has 1 ULP = 2^-10 (~9.77e-4), so its quantized sum sits ~1.01e-4 from 1.0
+            // (missing the plan's literal 1e-6 while holding §1's 2^-10 and matching the RNE f16
+            // CPU twin within 1e-6).
+            assert!(
+                (gpu_ratio - 1.0).abs() > 1.0e-6,
+                "expected Rgba16Float 6-level uniform sum to exceed literal 1e-6 rounding, got {gpu_ratio:.9}"
+            );
+        }
     }
 
     // 2. Paired Failing Control 1 (`UnnormalisedAdditive`, weight 1 per level, L = 6 -> ~6.00x):
@@ -532,6 +548,11 @@ fn gpu_t_blm4_strength_zero_is_bit_identical_to_forced_hdr_route_and_ledger_hold
 
     // 5. Two equal-sized beauty panes share the single `BloomPyramid` (`0` extra chain bytes on pane 2),
     //    and 8 toggle/resize cycles satisfy `PR-M3` and `PR-M2a` (`0`-byte leak).
+    renderer.clear_bloom_pyramid();
+    let mut ledger_zero = MemoryLedger::empty();
+    renderer.memory(&gpu, &mut ledger_zero);
+    let targets_before = ledger_zero.gpu_kind(GpuMemoryKind::Targets).live_bytes;
+
     renderer.set_hdr_post(HdrPost { bloom_strength: 0.03, ..HdrPost::OFF });
     let pane_a = PaneTarget::new(&gpu, SIZE);
     renderer.draw_complete(&gpu, &pane_a, make_frame(&wb, &wb_beauty, Some(&wb_world))).unwrap();
@@ -544,14 +565,24 @@ fn gpu_t_blm4_strength_zero_is_bit_identical_to_forced_hdr_route_and_ledger_hold
     let mut ledger_two = MemoryLedger::empty();
     renderer.memory(&gpu, &mut ledger_two);
     let targets_after_two = ledger_two.gpu_kind(GpuMemoryKind::Targets).live_bytes;
+
     let chain_bytes = pyramid_byte_size(SIZE, 6);
-    // `pane_b` adds its own per-pane targets (`44 B/px` colour + `20 B/px` depth = `64 B/px`),
-    // NEVER a second `chain_bytes` bloom pyramid!
-    let pane_only_bytes = 64 * u64::from(SIZE[0]) * u64::from(SIZE[1]);
+    // Per-pane HDR targets: `1x Rgba8UnormSrgb` (4 B/px) + `4x depth` (`4 * depth_bps`, i.e. 32 B/px
+    // on `Depth32FloatStencil8` or 16 B/px on `Depth24PlusStencil8`) + `1x R32Float` resolved depth
+    // (4 B/px) + `4x Rgba16Float` HDR scene (32 B/px) + `1x Rgba16Float` HDR resolve (8 B/px)
+    // = `80 B/px` (`4 608 000` B at `320 x 180`) on `Depth32FloatStencil8`, or `64 B/px` on `Depth24PlusStencil8`.
+    let depth_bps = cav_gpu::memory::format_bytes_per_sample(cav_render::renderer::depth_format(&gpu.device));
+    let pane_bpp = 4 + 4 * depth_bps + 4 + 32 + 8;
+    let pane_only_bytes = pane_bpp * u64::from(SIZE[0]) * u64::from(SIZE[1]);
+    assert_eq!(
+        targets_after_one - targets_before,
+        pane_only_bytes + chain_bytes,
+        "first HDR beauty pane must allocate {pane_only_bytes} per-pane bytes + {chain_bytes} shared BloomPyramid bytes"
+    );
     assert_eq!(
         targets_after_two - targets_after_one,
         pane_only_bytes,
-        "second equal-sized pane must share the existing {chain_bytes}-byte BloomPyramid"
+        "second equal-sized pane must share the existing {chain_bytes}-byte BloomPyramid (0 extra pyramid bytes)"
     );
     drop((pane_a, pane_b));
 

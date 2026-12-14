@@ -763,10 +763,10 @@ pub fn mip_chain_sizes(size: [u32; 2], levels: usize) -> Vec<[u32; 2]> {
     out
 }
 
-/// Exact `Rgba16Float` (`8` bytes/texel) byte count of the `levels` sub-resolution bloom textures
-/// `size_1 … size_L` (`5 528 880` B = `5.27 MiB` at `1920 × 1080`, `levels = 6`).
+/// Exact `Rgba16Float` (`8` bytes/texel) byte count of the `levels` downsample mip textures
+/// `M_1 … M_L` (`5 528 880` B = `5.27 MiB` at `1920 × 1080`, `levels = 6`).
 #[must_use]
-pub fn pyramid_byte_size(size: [u32; 2], levels: usize) -> u64 {
+pub fn downsample_chain_byte_size(size: [u32; 2], levels: usize) -> u64 {
     let sizes = mip_chain_sizes(size, levels);
     sizes[1..]
         .iter()
@@ -783,6 +783,30 @@ pub fn pyramid_byte_size(size: [u32; 2], levels: usize) -> u64 {
             })
         })
         .sum()
+}
+
+/// Exact `Rgba16Float` (`8` bytes/texel) byte count of the full [`BloomPyramid`] allocation: `levels`
+/// downsample mip textures `M_1 … M_L` plus `levels - 1` upsample textures `U_1 … U_{L-1}` so
+/// `fs_bloom_up` combines `a_k * M_k + up_tent(U_{k+1})` in `f32` and pre-rounds via IEEE-754 RNE
+/// (`11 053 680` B = `10.54 MiB` at `1920 × 1080`, `levels = 6`).
+#[must_use]
+pub fn pyramid_byte_size(size: [u32; 2], levels: usize) -> u64 {
+    let sizes = mip_chain_sizes(size, levels);
+    let tex_bytes = |[w, h]: [u32; 2]| {
+        texture_byte_size(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let down_bytes: u64 = sizes[1..].iter().copied().map(tex_bytes).sum();
+    let up_bytes: u64 = if levels > 1 { sizes[1..levels].iter().copied().map(tex_bytes).sum() } else { 0 };
+    down_bytes + up_bytes
 }
 
 #[inline]
@@ -1259,14 +1283,15 @@ pub(crate) fn next_bloom_source_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Compiled `Rgba16Float` downsample and additive/replace `3×3` tent-upsample pipelines plus a
+/// Compiled `Rgba16Float` downsample and RNE shader-combined `3×3` tent-upsample pipelines plus a
 /// persistent dynamic-offset uniform buffer (`16` aligned slots, `0` per-frame buffer allocations).
 #[derive(Debug)]
 pub struct BloomPipelines {
-    layout: wgpu::BindGroupLayout,
+    down_layout: wgpu::BindGroupLayout,
+    up_layout: wgpu::BindGroupLayout,
     down_pipeline: wgpu::RenderPipeline,
-    up_blend_pipeline: wgpu::RenderPipeline,
-    up_replace_pipeline: wgpu::RenderPipeline,
+    up_mip_pipeline: wgpu::RenderPipeline,
+    up_full_pipeline: wgpu::RenderPipeline,
     uniform: TrackedBuffer,
     uniform_stride: u32,
 }
@@ -1280,42 +1305,50 @@ impl BloomPipelines {
             label: Some("bloom"),
             source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bloom pass"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<BloomPassUniform>() as u64),
-                    },
-                    count: None,
-                },
-            ],
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size_of::<BloomPassUniform>() as u64),
+            },
+            count: None,
+        };
+        let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom down"),
+            entries: &[tex_entry(0), uniform_entry],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("bloom"),
-            bind_group_layouts: &[Some(&layout)],
+        let up_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom up"),
+            entries: &[tex_entry(0), uniform_entry, tex_entry(2)],
+        });
+        let down_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom down"),
+            bind_group_layouts: &[Some(&down_layout)],
+            immediate_size: 0,
+        });
+        let up_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom up"),
+            bind_group_layouts: &[Some(&up_layout)],
             immediate_size: 0,
         });
 
         let make_pipeline =
-            |label: &str, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+            |label: &str, pipe_layout: &wgpu::PipelineLayout, entry: &str, format: wgpu::TextureFormat| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(&pipeline_layout),
+                    layout: Some(pipe_layout),
                     vertex: wgpu::VertexState {
                         module: &module,
                         entry_point: Some("vs_bloom"),
@@ -1331,7 +1364,7 @@ impl BloomPipelines {
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
-                            blend,
+                            blend: None,
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                     }),
@@ -1340,25 +1373,20 @@ impl BloomPipelines {
                 })
             };
 
-        let down_pipeline = make_pipeline("bloom down", "fs_bloom_down", HDR_FORMAT, None);
-        let up_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::Constant,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let up_blend_pipeline = make_pipeline("bloom up blend", "fs_bloom_up", HDR_FORMAT, Some(up_blend));
+        let down_pipeline = make_pipeline("bloom down", &down_pipeline_layout, "fs_bloom_down", HDR_FORMAT);
+        // Pyramid upsample pass (`blend: None`): combines `a_k * M_k + src_scale * up_tent(U_{k+1})`
+        // in `f32` inside `fs_bloom_up` and pre-rounds via `bloom_f16_rne3` before writing to
+        // `Rgba16Float`, avoiding hardware ROP round-toward-zero truncation bias on D3D12/Vulkan.
+        let up_mip_pipeline = make_pipeline("bloom up mip", &up_pipeline_layout, "fs_bloom_up", HDR_FORMAT);
         // Full-resolution inspection pass (`blend: None`, core WebGPU 1.0 `Rgba32Float` render
         // attachment) reads `U_1` (`Rgba16Float`) via `fs_bloom_up` in `f32` without adding a
         // spurious `(L + 1)`-th binary16 rounding that `hdr.wgsl`'s `hdr_bloom_tent_up` avoids.
-        let up_replace_pipeline =
-            make_pipeline("bloom up replace", "fs_bloom_up", wgpu::TextureFormat::Rgba32Float, None);
+        let up_full_pipeline = make_pipeline(
+            "bloom up full",
+            &up_pipeline_layout,
+            "fs_bloom_up",
+            wgpu::TextureFormat::Rgba32Float,
+        );
 
         let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
         let uniform_stride = (size_of::<BloomPassUniform>() as u32).next_multiple_of(align);
@@ -1371,15 +1399,28 @@ impl BloomPipelines {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
 
-        Self { layout, down_pipeline, up_blend_pipeline, up_replace_pipeline, uniform, uniform_stride }
+        Self {
+            down_layout,
+            up_layout,
+            down_pipeline,
+            up_mip_pipeline,
+            up_full_pipeline,
+            uniform,
+            uniform_stride,
+        }
     }
 
-    fn create_source_bind_group(&self, gpu: &Gpu, label: &str, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn create_down_bind_group(
+        &self,
+        gpu: &Gpu,
+        label: &str,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
-            layout: &self.layout,
+            layout: &self.down_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -1392,9 +1433,34 @@ impl BloomPipelines {
         })
     }
 
-    /// Encodes `L` 13-tap downsample passes (`"gpu.bloom_down"`) and `L - 1` additive `3×3` tent
-    /// upsample passes (`"gpu.bloom_up"`), leaving the half-resolution weighted sum `U_1` in
-    /// `pyramid.top_view()`. If `full_res_output` is `Some(view)`, also encodes the `L`-th `3×3`
+    fn create_up_bind_group(
+        &self,
+        gpu: &Gpu,
+        label: &str,
+        src_view: &wgpu::TextureView,
+        curr_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.up_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.uniform.raw(),
+                        offset: 0,
+                        size: wgpu::BufferSize::new(size_of::<BloomPassUniform>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(curr_view) },
+            ],
+        })
+    }
+
+    /// Encodes `L` 13-tap downsample passes (`"gpu.bloom_down"`) and `L - 1` RNE shader-combined
+    /// `3×3` tent upsample passes (`"gpu.bloom_up"`), leaving the half-resolution weighted sum `U_1`
+    /// in `pyramid.top_view()`. If `full_res_output` is `Some(view)`, also encodes the `L`-th `3×3`
     /// tent upsample pass (`"gpu.bloom_up"`) writing full-resolution `B = up_tent(U_1)` into `view`.
     ///
     /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)`.
@@ -1429,34 +1495,35 @@ impl BloomPipelines {
         let ctrl_code = control.shader_code();
         let thr = control.threshold_value();
 
-        let mut write_slot = |slot: usize, scale: f32, first_down: bool| {
-            let u = BloomPassUniform { params: [scale, if first_down { 1.0 } else { 0.0 }, ctrl_code, thr] };
+        let mut write_slot = |slot: usize, params: [f32; 4]| {
+            let u = BloomPassUniform { params };
             let off = slot * stride;
             staged[off..off + size_of::<BloomPassUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
         };
 
         for k in 0..levels {
-            write_slot(k, 1.0, k == 0);
+            write_slot(k, [1.0, if k == 0 { 1.0 } else { 0.0 }, ctrl_code, thr]);
         }
-        for step in 0..(levels - 1) {
+        for (step, k) in (0..(levels - 1)).rev().enumerate() {
             let src_scale = if step == 0 { eff_w(levels - 1) } else { 1.0 };
-            write_slot(levels + step, src_scale, false);
+            let dst_weight = eff_w(k);
+            write_slot(levels + step, [src_scale, dst_weight, ctrl_code, 1.0]);
         }
         if full_res_output.is_some() {
-            write_slot(2 * levels - 1, 1.0, false);
+            write_slot(2 * levels - 1, [1.0, 0.0, ctrl_code, 0.0]);
         }
         tracked::write_buffer(gpu, &self.uniform, 0, &staged);
 
-        // 1. `L` 13-tap downsample passes (`M_1 … M_L`).
+        // 1. `L` 13-tap downsample passes (`M_1 … M_L` into `down_views[0 .. L]`).
         let input_bg = &pyramid.input_bind_group.as_ref().expect("bound above").1;
         for k in 0..levels {
-            let src_bg = if k == 0 { input_bg } else { &pyramid.mip_bind_groups[k - 1] };
+            let src_bg = if k == 0 { input_bg } else { &pyramid.down_src_bind_groups[k - 1] };
             let dyn_offset = (k as u32) * self.uniform_stride;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom down"),
                 timestamp_writes: timing.render_writes("gpu.bloom_down"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &pyramid.views[k],
+                    view: &pyramid.down_views[k],
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1472,31 +1539,33 @@ impl BloomPipelines {
             pass.draw(0..3, 0..1);
         }
 
-        // 2. `L - 1` additive `3×3` tent upsample passes (`U_L -> U_{L-1} -> … -> U_1` in `views[0]`).
+        // 2. `L - 1` shader-combined `3×3` tent upsample passes (`U_{L-1} -> … -> U_1` in `up_views[0]`).
         for (step, k) in (0..(levels - 1)).rev().enumerate() {
             let dyn_offset = ((levels + step) as u32) * self.uniform_stride;
-            let wk = f64::from(eff_w(k));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom up"),
                 timestamp_writes: timing.render_writes("gpu.bloom_up"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &pyramid.views[k],
+                    view: &pyramid.up_views[k],
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.up_blend_pipeline);
-            pass.set_blend_constant(wgpu::Color { r: wk, g: wk, b: wk, a: 1.0 });
-            pass.set_bind_group(0, &pyramid.mip_bind_groups[k + 1], &[dyn_offset]);
+            pass.set_pipeline(&self.up_mip_pipeline);
+            pass.set_bind_group(0, &pyramid.up_bind_groups[k], &[dyn_offset]);
             pass.draw(0..3, 0..1);
         }
 
-        // 3. Optional `L`-th `3×3` tent upsample into full-resolution `[W_0, H_0]` `Rgba16Float`.
+        // 3. Optional `L`-th `3×3` tent upsample into full-resolution `[W_0, H_0]` `Rgba32Float`.
         if let Some(out_view) = full_res_output {
             let dyn_offset = ((2 * levels - 1) as u32) * self.uniform_stride;
+            let full_bg = pyramid.full_res_bind_group.as_ref().expect("built for L >= 2");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom up full"),
                 timestamp_writes: timing.render_writes("gpu.bloom_up"),
@@ -1512,8 +1581,8 @@ impl BloomPipelines {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.up_replace_pipeline);
-            pass.set_bind_group(0, &pyramid.mip_bind_groups[0], &[dyn_offset]);
+            pass.set_pipeline(&self.up_full_pipeline);
+            pass.set_bind_group(0, full_bg, &[dyn_offset]);
             pass.draw(0..3, 0..1);
         }
 
@@ -1663,18 +1732,23 @@ fn read_rgba32float_rgb(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<[f32; 
     Ok(out)
 }
 
-/// Reusable `L`-level `Rgba16Float` bloom texture chain (`size_1 … size_L`, `5.27 MiB` at
-/// `1920 × 1080` for `L = 6`), tracked under [`GpuMemoryKind::Targets`] and shared across draws of
-/// equal size (`docs/research/bloom-and-post.md` §4.2).
+/// Reusable `L`-level `Rgba16Float` bloom texture chain (`L` downsample textures `M_1 … M_L` +
+/// `L - 1` upsample textures `U_1 … U_{L-1}`, `10.54 MiB` at `1920 × 1080` for `L = 6`), tracked
+/// under [`GpuMemoryKind::Targets`] and shared across draws of equal size
+/// (`docs/research/bloom-and-post.md` §4.2).
 #[derive(Debug, Default)]
 pub struct BloomPyramid {
     pipelines_id: usize,
     generation: u64,
     size: [u32; 2],
     levels: usize,
-    _mips: Vec<TrackedTexture>,
-    views: Vec<wgpu::TextureView>,
-    mip_bind_groups: Vec<wgpu::BindGroup>,
+    _down_mips: Vec<TrackedTexture>,
+    down_views: Vec<wgpu::TextureView>,
+    down_src_bind_groups: Vec<wgpu::BindGroup>,
+    _up_mips: Vec<TrackedTexture>,
+    up_views: Vec<wgpu::TextureView>,
+    up_bind_groups: Vec<wgpu::BindGroup>,
+    full_res_bind_group: Option<wgpu::BindGroup>,
     input_bind_group: Option<(u64, wgpu::BindGroup)>,
 }
 
@@ -1687,9 +1761,13 @@ impl BloomPyramid {
             generation: 0,
             size: [0, 0],
             levels: 0,
-            _mips: Vec::new(),
-            views: Vec::new(),
-            mip_bind_groups: Vec::new(),
+            _down_mips: Vec::new(),
+            down_views: Vec::new(),
+            down_src_bind_groups: Vec::new(),
+            _up_mips: Vec::new(),
+            up_views: Vec::new(),
+            up_bind_groups: Vec::new(),
+            full_res_bind_group: None,
             input_bind_group: None,
         }
     }
@@ -1697,9 +1775,13 @@ impl BloomPyramid {
     /// Releases all `Rgba16Float` mip textures immediately back to `GpuLedger`.
     pub fn clear(&mut self) {
         self.input_bind_group = None;
-        self.mip_bind_groups.clear();
-        self.views.clear();
-        self._mips.clear();
+        self.full_res_bind_group = None;
+        self.up_bind_groups.clear();
+        self.up_views.clear();
+        self._up_mips.clear();
+        self.down_src_bind_groups.clear();
+        self.down_views.clear();
+        self._down_mips.clear();
         self.generation = 0;
         self.size = [0, 0];
         self.levels = 0;
@@ -1727,7 +1809,7 @@ impl BloomPyramid {
     /// [`BloomPipelines::encode`] completes, or `None` when empty.
     #[must_use]
     pub fn top_view(&self) -> Option<&wgpu::TextureView> {
-        self.views.first()
+        self.up_views.first().or_else(|| self.down_views.first())
     }
 
     pub(crate) fn ensure(&mut self, gpu: &Gpu, pipelines: &BloomPipelines, size: [u32; 2], levels: usize) {
@@ -1742,11 +1824,11 @@ impl BloomPyramid {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let view_desc = wgpu::TextureViewDescriptor::default();
 
-        let mut mips = Vec::with_capacity(levels);
-        let mut views = Vec::with_capacity(levels);
-        let mut bgs = Vec::with_capacity(levels);
+        let mut down_mips = Vec::with_capacity(levels);
+        let mut down_views = Vec::with_capacity(levels);
+        let mut down_src_bgs = Vec::with_capacity(levels.saturating_sub(1));
         for (idx, &[w, h]) in chain_sizes[1..].iter().enumerate() {
-            let label = format!("bloom mip {}", idx + 1);
+            let label = format!("bloom down mip {}", idx + 1);
             let tex = tracked::texture(
                 gpu,
                 K::Targets,
@@ -1762,18 +1844,57 @@ impl BloomPyramid {
                 },
             );
             let view = tex.create_view(&view_desc);
-            let bg = pipelines.create_source_bind_group(gpu, &label, &view);
-            mips.push(tex);
-            views.push(view);
-            bgs.push(bg);
+            if idx + 1 < levels {
+                down_src_bgs.push(pipelines.create_down_bind_group(gpu, &label, &view));
+            }
+            down_mips.push(tex);
+            down_views.push(view);
         }
+
+        let up_count = levels.saturating_sub(1);
+        let mut up_mips = Vec::with_capacity(up_count);
+        let mut up_views = Vec::with_capacity(up_count);
+        for (idx, &[w, h]) in chain_sizes[1..levels].iter().enumerate() {
+            let label = format!("bloom up mip {}", idx + 1);
+            let tex = tracked::texture(
+                gpu,
+                K::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some(&label),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage,
+                    view_formats: &[],
+                },
+            );
+            let view = tex.create_view(&view_desc);
+            up_mips.push(tex);
+            up_views.push(view);
+        }
+
+        let mut up_bgs = Vec::with_capacity(up_count);
+        for k in 0..up_count {
+            let src_view = if k + 1 == up_count { &down_views[levels - 1] } else { &up_views[k + 1] };
+            let label = format!("bloom up bg {}", k + 1);
+            up_bgs.push(pipelines.create_up_bind_group(gpu, &label, src_view, &down_views[k]));
+        }
+        let full_res_bg = (!up_views.is_empty())
+            .then(|| pipelines.create_up_bind_group(gpu, "bloom up full bg", &up_views[0], &down_views[0]));
+
         self.pipelines_id = pipe_id;
         self.generation = next_bloom_source_id();
         self.size = size;
         self.levels = levels;
-        self._mips = mips;
-        self.views = views;
-        self.mip_bind_groups = bgs;
+        self._down_mips = down_mips;
+        self.down_views = down_views;
+        self.down_src_bind_groups = down_src_bgs;
+        self._up_mips = up_mips;
+        self.up_views = up_views;
+        self.up_bind_groups = up_bgs;
+        self.full_res_bind_group = full_res_bg;
     }
 
     fn ensure_input_bind_group(
@@ -1786,7 +1907,7 @@ impl BloomPyramid {
         if self.input_bind_group.as_ref().is_some_and(|(id, _)| *id == source_id) {
             return;
         }
-        let bg = pipelines.create_source_bind_group(gpu, "bloom input", source_view);
+        let bg = pipelines.create_down_bind_group(gpu, "bloom input", source_view);
         self.input_bind_group = Some((source_id, bg));
     }
 }
@@ -1862,11 +1983,40 @@ mod tests {
         // Control: a planted `.exp(` call is caught immediately.
         assert_eq!(has_banned_platform_transcendental("let y = (-x).exp();"), Some(".exp("));
 
-        // 1080p 6-level chain VRAM = 5,528,880 B = 5.27275 MiB (`bloom-and-post.md` §4.2).
+        // 1080p 6-level downsample chain = 5,528,880 B (`5.27 MiB`), plus 5-level upsample chain
+        // = 5,524,800 B -> total `BloomPyramid` = 11,053,680 B (`10.54 MiB`).
+        let down_1080p = downsample_chain_byte_size([1920, 1080], 6);
+        assert_eq!(down_1080p, 5_528_880);
         let bytes_1080p = pyramid_byte_size([1920, 1080], 6);
-        assert_eq!(bytes_1080p, 5_528_880);
+        assert_eq!(bytes_1080p, 11_053_680);
         let mib = (bytes_1080p as f64) / ((1u64 << 20) as f64);
-        assert!((mib - 5.272_75).abs() < 1.0e-3, "1080p 6-level pyramid = {mib:.4} MiB");
+        assert!((mib - 10.541_61).abs() < 1.0e-3, "1080p 6-level pyramid = {mib:.4} MiB");
+
+        // Exact 0-ULP equivalence of `bloom.wgsl`'s `bloom_f16_rne` bit-rounding formula against
+        // `cav_core::photometry::chain::f16_round` across subnormals, ties-to-even, and normals:
+        let wgsl_f16_rne_twin = |x: f32| -> f32 {
+            let a = x.max(0.0);
+            let bits = a.to_bits();
+            if bits < 0x3880_0000 {
+                let q = (a + 0.5).to_bits() - 0x3f00_0000;
+                return (q as f32) * (1.0 / 16_777_216.0);
+            }
+            if bits >= 0x477f_e000 {
+                return 65_504.0;
+            }
+            let odd = (bits >> 13) & 1;
+            let rounded = (bits + (0x0fff + odd)) & 0xffff_e000;
+            f32::from_bits(rounded)
+        };
+        for bits in (0u32..0x3880_2000).step_by(97).chain((0x387f_f000..0x4780_0000).step_by(251)) {
+            let v = f32::from_bits(bits);
+            let expected = f16_round(v).min(65_504.0);
+            assert_eq!(
+                wgsl_f16_rne_twin(v).to_bits(),
+                expected.to_bits(),
+                "bloom_f16_rne mismatch at 0x{bits:08x} ({v})"
+            );
+        }
 
         // All 65,536 binary16 bit patterns round-trip through `f16_from_bits` -> `f16_to_bits`:
         for bits in 0..=u16::MAX {

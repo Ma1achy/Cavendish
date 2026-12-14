@@ -8,23 +8,27 @@
 //      border emitters never gain energy and core WebGPU needs no border-colour sampler feature).
 //   3. `fs_bloom_up`: 9-tap `3x3` tent (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) upsample (`16`
 //      `textureLoad`s forming the 9 overlapping `2x2` bilinear taps at exact `0.5`-texel stride,
-//      zero outside), combined with `a_k * M_k` via hardware additive blending
-//      (`src * 1 + dst * blend_constant(a_k)`).
+//      zero outside), combined with `a_k * M_k` in `f32` inside the fragment shader and pre-rounded
+//      to IEEE-754 binary16 round-to-nearest-even (`bloom_f16_rne3`) before writing to `Rgba16Float`
+//      with `blend: None` (eliminating hardware ROP round-toward-zero truncation bias on D3D12/Vulkan).
 
 struct BloomPassUniform {
-    // x: output scale (`1.0` in `fs_bloom_down`; `a_{L-1}` on the coarsest `fs_bloom_up`, `1.0` after),
-    // y: `1.0` on the first downsample level (`k == 0`), `0.0` on deeper levels,
+    // x: `src_scale` (`1.0` in `fs_bloom_down`; `a_{L-1}` on coarsest `fs_bloom_up`, `1.0` after),
+    // y: in `fs_bloom_down`, `1.0` on the first downsample level (`k == 0`), `0.0` on deeper levels;
+    //    in `fs_bloom_up`, `dst_weight` (`a_k` for `M_k`, `0.0` on full-res `Rgba32Float` output),
     // z: test control mode:
     //      0.0 = physical energy-conserving zero-outside chain (`BloomControl::None` / `UnnormalisedAdditive`),
     //      1.0 = clamp-to-edge texel addressing (`BloomControl::ClampToEdge`),
     //      2.0 = Karis `1 / (1 + luma)` first-level weighted average (`BloomControl::KarisFirstLevel`),
     //      3.0 = hard radiance threshold `max(c - thr, 0)` on level 0 (`BloomControl::HardThreshold1`),
-    // w: hard threshold value (`1.0` for `HardThreshold1`, `0.0` otherwise).
+    // w: in `fs_bloom_down`, hard threshold value (`1.0` for `HardThreshold1`, `0.0` otherwise);
+    //    in `fs_bloom_up`, `1.0` when writing `Rgba16Float` (`bloom_f16_rne3`), `0.0` for `f32` output.
     params: vec4<f32>,
 };
 
 @group(0) @binding(0) var bloom_src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> bloom_pass: BloomPassUniform;
+@group(0) @binding(2) var bloom_curr: texture_2d<f32>;
 
 @vertex
 fn vs_bloom(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
@@ -34,6 +38,29 @@ fn vs_bloom(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> 
 
 fn bloom_luma(c: vec3<f32>) -> f32 {
     return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
+// Rounds non-negative `f32` `x` to an exact IEEE-754 binary16 value (round-to-nearest-even,
+// subnormal spacing `2^-24`, clamped at `65504.0`) widened back to `f32`. Because the returned `f32`
+// already has zero in its low 13 mantissa bits, hardware ROP `f32 -> Rgba16Float` round-toward-zero
+// conversion stores the exact RNE binary16 bit pattern on every GPU.
+fn bloom_f16_rne(x: f32) -> f32 {
+    let a = max(x, 0.0);
+    let bits = bitcast<u32>(a);
+    if bits < 0x38800000u {
+        let q = bitcast<u32>(a + 0.5) - 0x3f000000u;
+        return f32(q) * (1.0 / 16777216.0);
+    }
+    if bits >= 0x477fe000u {
+        return 65504.0;
+    }
+    let odd = (bits >> 13u) & 1u;
+    let rounded = (bits + (0x0fffu + odd)) & 0xffffe000u;
+    return bitcast<f32>(rounded);
+}
+
+fn bloom_f16_rne3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(bloom_f16_rne(c.r), bloom_f16_rne(c.g), bloom_f16_rne(c.b));
 }
 
 fn bloom_load(x: i32, y: i32, dims: vec2<i32>, clamp_edge: bool, thr: f32) -> vec3<f32> {
@@ -145,11 +172,11 @@ fn fs_bloom_down(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
         let w4 = 0.125 / (1.0 + bloom_luma(g4));
         let w_sum = max(w0 + w1 + w2 + w3 + w4, 1e-20);
         let karis_out = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) * (bloom_pass.params.x / w_sum);
-        return vec4<f32>(karis_out, 1.0);
+        return vec4<f32>(bloom_f16_rne3(karis_out), 1.0);
     }
 
     let out = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + hh) * 0.0625 + (j + k + l + m) * 0.125;
-    return vec4<f32>(out * bloom_pass.params.x, 1.0);
+    return vec4<f32>(bloom_f16_rne3(out * bloom_pass.params.x), 1.0);
 }
 
 fn bilerp2x2(
@@ -219,5 +246,14 @@ fn fs_bloom_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let spp = bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
 
     let tent = (s00 * 4.0 + (sn0 + sp0 + s0n + s0p) * 2.0 + (snn + spn + snp + spp)) * (1.0 / 16.0);
-    return vec4<f32>(tent * bloom_pass.params.x, 1.0);
+    var combined = tent * bloom_pass.params.x;
+    let curr_w = bloom_pass.params.y;
+    if curr_w > 0.0 {
+        let curr = max(textureLoad(bloom_curr, coord, 0).rgb, vec3<f32>(0.0));
+        combined = combined + curr * curr_w;
+    }
+    if bloom_pass.params.w > 0.5 {
+        return vec4<f32>(bloom_f16_rne3(combined), 1.0);
+    }
+    return vec4<f32>(combined, 1.0);
 }
