@@ -322,7 +322,9 @@
 # per-sample final pass): +4 quick tests in cav-render::hdr::tests: quick 2071 + 4 = 2075.
 # TASK-S31-04 (HRTF: SADIE II 48 kHz set, FIR convolver, time-aligned interpolation, ambisonic bus):
 # +4 quick tests in cav-audio: quick 2075 + 4 = 2079.
-quick 2079
+# TASK-S21-19 (Rgba16Float bloom pyramid, NNLS PSF solver, in-shader RNE upsample combine):
+# +5 quick tests in cav-render::bloom::tests: quick 2079 + 5 = 2084.
+quick 2084
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -361,7 +363,9 @@ quick 2079
 # gpu 154 + 3 = 157.
 # TASK-S21-17 (4 GPU HDR-route tests in cav-render/tests/gpu_hdr.rs):
 # gpu 157 + 4 = 161.
-gpu 161
+# TASK-S21-19 (4 GPU bloom-pyramid tests in cav-render/tests/gpu_bloom.rs):
+# gpu 161 + 4 = 165.
+gpu 165
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
