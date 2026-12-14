@@ -27,7 +27,9 @@ struct HdrFinalUniform {
     //      0.0 = physical per-sample `rgba16float` final pass,
     //      1.0 = average MSAA HDR samples *before* `neutral_tone` (`T-HDR2` failing control),
     //      2.0 = quantise HDR samples to `rg11b10ufloat` precision (`T-HDR1` failing control),
-    //      3.0 = apply `neutral_tone` twice (`T-HDR1` double-tone control);
+    //      3.0 = apply `neutral_tone` twice (`T-HDR1` double-tone control),
+    //      4.0 = skip `expo_final` multiply (`T-EXP1` EV=0 bit-for-bit identity reference),
+    //      5.0 = apply `expo_final` *after* `neutral_tone` (`T-EXP1` failing control);
     // w: 1.0 to clamp `hdr_bloom` tent taps to the border (`BloomControl::ClampToEdge`), 0.0 for
     //    zero outside the pane (production).
     params: vec4<f32>,
@@ -88,13 +90,26 @@ fn shade_hdr_sample(sample: vec4<f32>, bloom_rgb: vec3<f32>) -> vec3<f32> {
     }
     let k = clamp(hdr_post.params.x, 0.0, 1.0);
     let mixed = mix(scene_rgb, bloom_rgb, k);
-    let exposed = max(expo_final(mixed, hdr_post.expo), vec3<f32>(0.0));
     let needs_tone = (sample.a < 0.5) || (hdr_post.params.y >= 0.5);
+    if control > 4.5 && control < 5.5 {
+        // Paired failing control (`HdrControl::ExposureAfterCurve`, `T-EXP1`): tone-map first,
+        // then multiply by `2^EV`, failing the linear doubling test and clipping highlights.
+        var toned = mixed;
+        if needs_tone {
+            toned = neutral_tone(mixed);
+        }
+        let after = max(expo_final(toned, hdr_post.expo), vec3<f32>(0.0));
+        return clamp(after, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    var exposed = mixed;
+    if !(control > 3.5 && control < 4.5) {
+        exposed = max(expo_final(mixed, hdr_post.expo), vec3<f32>(0.0));
+    }
     var out = exposed;
     if needs_tone {
         out = neutral_tone(exposed);
     }
-    if control > 2.5 {
+    if control > 2.5 && control < 3.5 {
         out = neutral_tone(max(out, vec3<f32>(0.0)));
     }
     return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));

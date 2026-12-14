@@ -794,6 +794,8 @@ impl Renderer {
     /// - [`crate::hdr::HdrRouteError::DataLookRefused`] when `frame` resolves to the data look.
     /// - [`crate::hdr::HdrRouteError::UnshadedStyleRefused`] when `frame.view.style` is not
     ///   `DrawStyle::Shaded`.
+    /// - [`crate::hdr::HdrRouteError::InvalidExposure`] or
+    ///   [`crate::hdr::HdrRouteError::InvalidBloomStrength`] when `hdr_post` carries invalid data.
     /// - [`crate::hdr::HdrRouteError::AdapterUnsupported`] when the adapter lacks `Rgba16Float`
     ///   support at this renderer's sample count.
     /// - [`crate::hdr::HdrRouteError::SampleCountMismatch`] or [`crate::hdr::HdrRouteError::Gpu`]
