@@ -1057,9 +1057,6 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     /// The same body, turned as `turn` says at each time (see [`Self::turn`]'s documentation).
     /// `position` is then the position of the body's origin, the point the body turns about
     /// (for a spin about an offset pivot, the pose's position, not the pivot).
-    ///
-    /// Not for a graded body (TASK-S6-07): its read along a turned line is not built, and reading
-    /// one at a time when it is turned panics.
     #[must_use]
     pub fn turned(mut self, turn: impl Fn(Time) -> Quat + Send + Sync + 'static) -> Self {
         self.turn = Some(Box::new(turn));
@@ -1293,9 +1290,8 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// What the leaves weigh in all, kilograms: the cubes, then the cut cells' points, then the
-    /// solids' pieces (the graded leaves are not counted: a graded body has none of the first
-    /// three), each summed in the order the read sums them. For a uniform body this is its tree's
-    /// mass up to rounding.
+    /// solids' pieces, then any graded leaves, each summed in the order the read sums them. For a
+    /// uniform or graded body this is its tree's mass up to rounding.
     #[must_use]
     pub fn leaf_mass(&self) -> f64 {
         let mut total = 0.0;
@@ -1307,6 +1303,9 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         }
         for (_, q) in &self.solids {
             total += q.mass;
+        }
+        for g in &self.graded {
+            total += g.mass;
         }
         total
     }
@@ -1340,7 +1339,7 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     #[must_use]
     pub fn graded_ledger(&self) -> Option<GradedLedger<'_, P>> {
         (self.curved && (!self.graded.is_empty() || !self.linear.is_empty()))
-            .then_some(GradedLedger { body: self })
+            .then_some(GradedLedger { body: self, leave_out: None })
     }
 
     /// Whether a cut cell is read as its exact piece at this interferometer: its cell's centre
@@ -1480,13 +1479,33 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     }
 
     /// [`Self::piece_exact`] with the arm points in the body's frame.
-    fn piece_exact_along(&self, solid: &super::cut::PieceSolid, top: Vec3, direction: Vec3, gap: f64) -> f64 {
+    fn piece_exact_along(
+        &self,
+        k: usize,
+        solid: &super::cut::PieceSolid,
+        top: Vec3,
+        direction: Vec3,
+        gap: f64,
+    ) -> f64 {
+        let d = top - solid.centre;
+        if let Some(&(a, b)) = self.linear.get(k) {
+            if gap == 0.0 {
+                return 0.0;
+            }
+            let lower = d + direction * gap;
+            return solid
+                .parts
+                .iter()
+                .map(|(sign, part)| {
+                    part.field_linear(sign * a, b * *sign, d).potential
+                        - part.field_linear(sign * a, b * *sign, lower).potential
+                })
+                .sum();
+        }
         solid
             .parts
             .iter()
-            .map(|(sign, part)| {
-                part.difference_along(sign * self.density, top - solid.centre, direction, gap)
-            })
+            .map(|(sign, part)| part.difference_along(sign * self.density, d, direction, gap))
             .sum()
     }
 
@@ -1518,9 +1537,6 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         upper: f64,
         time: Time,
     ) -> [f64; 2] {
-        // Graded leaves (TASK-S6-07) have no read along a turned line yet; `cav_sim` refuses such a
-        // body before it gets here.
-        assert!(self.graded.is_empty() && self.linear.is_empty(), "a turned graded body is not read yet");
         let offset = (self.position)(time) - tower;
         let direction = turn.rotate_inverse(Vec3::Z);
         let gap = lower - upper;
@@ -1538,12 +1554,15 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
                     quadrupole_difference_along(q.mass, &q.second, d, direction, gap)
                 };
             }
-            for (solid, q) in &self.solids {
+            for (k, (solid, q)) in self.solids.iter().enumerate() {
                 sum += if self.is_near_along(solid, q, top, direction, gap) {
-                    self.piece_exact_along(solid, top, direction, gap)
+                    self.piece_exact_along(k, solid, top, direction, gap)
                 } else {
                     self.piece_by_moments_along(q, top, direction, gap)
                 };
+            }
+            for g in &self.graded {
+                sum += g.difference_along(top - g.centre, direction, gap);
             }
             sum
         })
@@ -1617,6 +1636,19 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for PiecesLedger<'_, P> {
 /// bounded there).
 pub struct GradedLedger<'a, P: Fn(Time) -> Vec3 + Sync> {
     body: &'a TreeBody<P>,
+    /// A control only: one graded full leaf (by its index in `body.graded`) whose term is left out
+    /// of the ledger. `None` for every read.
+    leave_out: Option<usize>,
+}
+
+impl<P: Fn(Time) -> Vec3 + Sync> GradedLedger<'_, P> {
+    /// The same ledger with graded leaf `k`'s term left out: a control that must fail, never for a
+    /// read.
+    #[cfg(test)]
+    pub(crate) fn leaving_out(mut self, k: usize) -> Self {
+        self.leave_out = Some(k);
+        self
+    }
 }
 
 impl<P: Fn(Time) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
@@ -1626,11 +1658,40 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for GradedLedger<'_, P> {
             return [0.0; 2];
         }
         let offset = (body.position)(time) - tower;
+        if let Some(turn) = body.turn_at(time) {
+            let direction = turn.rotate_inverse(Vec3::Z);
+            let gap = lower - upper;
+            return heights.map(|height| {
+                let top = upper_point_in_body(turn, offset, height, upper);
+                let mut sum = 0.0;
+                for (k, g) in body.graded.iter().enumerate() {
+                    if Some(k) != self.leave_out {
+                        sum += g.residual_bound_along(top - g.centre, direction, gap);
+                    }
+                }
+                for (k, (solid, q)) in body.solids.iter().enumerate() {
+                    if !body.is_near_along(solid, q, top, direction, gap) {
+                        continue;
+                    }
+                    let Some(&residual) = body.residual.get(k) else { continue };
+                    sum += super::graded::whole_residual_bound_along(
+                        residual,
+                        q.side,
+                        top - solid.centre,
+                        direction,
+                        gap,
+                    );
+                }
+                sum
+            });
+        }
         heights.map(|height| {
             let mut sum = 0.0;
-            for g in &body.graded {
-                let at = offset + g.centre;
-                sum += g.residual_bound([-at.x, -at.y], height + lower - at.z, height + upper - at.z);
+            for (k, g) in body.graded.iter().enumerate() {
+                if Some(k) != self.leave_out {
+                    let at = offset + g.centre;
+                    sum += g.residual_bound([-at.x, -at.y], height + lower - at.z, height + upper - at.z);
+                }
             }
             for (k, (solid, q)) in body.solids.iter().enumerate() {
                 if !body.is_near(solid, q, offset, height, lower, upper) {
@@ -2528,5 +2589,198 @@ mod tests {
         assert!((centre + want).abs() < 1e-14, "{centre} against {want}");
         // Control: the series is not used where it does not converge.
         assert_eq!(order_needed(1.0, 0.5), None);
+    }
+
+    #[test]
+    fn turned_linear_cut_pieces_near_arm_match_rotated_closed_form() {
+        // I2(b): Exercises the linear-density branch of `TreeBody::piece_exact_along` on a turned
+        // body with oblique cut cells within `PIECE_WITHIN = 4` cells of the interferometer arm,
+        // comparing against a world-space rotated `Faceted::field_linear` closed form. Control:
+        // dropping `body.linear` (reading cut cells at uniform base density) misses by ≥ 1e-4.
+        use crate::density::{DensityField, grade};
+        use crate::polyhedral::Faceted;
+        use crate::voxel::cut::{Weight, piece_parts, piece_solids, voxelise_cut};
+        use crate::voxel::shape::{Polyhedron, Shape};
+        use crate::voxel::{Budget, Grid};
+
+        let tilt_b = Quat::from_axis_turns(Vec3::new(0.36, 0.48, 0.80), 0.11);
+        let mut pts = Vec::with_capacity(8);
+        for sx in [-0.20, 0.20] {
+            for sy in [-0.18, 0.18] {
+                for sz in [-0.22, 0.22] {
+                    pts.push(tilt_b.rotate(Vec3::new(sx, sy, sz)));
+                }
+            }
+        }
+        let poly = Polyhedron::hull(&pts).unwrap();
+        let grid = Grid::around(poly.bounds(), 0.32, 2).unwrap();
+        let rho0 = 1800.0;
+        let g_loc = Vec3::new(420.0, -310.0, 540.0);
+        let field =
+            DensityField::Polynomial(vec![([1, 0, 0], g_loc.x), ([0, 1, 0], g_loc.y), ([0, 0, 1], g_loc.z)]);
+
+        let cut_tree =
+            voxelise_cut(&poly, &grid, Weight::Density(rho0), 0, Budget::with_bytes(usize::MAX)).unwrap();
+        assert!(!cut_tree.cuts.is_empty(), "tilted prism must produce cut boundary cells");
+        let parts = piece_parts(&poly, &cut_tree).unwrap();
+        let graded = grade(&cut_tree, rho0, &field, Some(&parts)).unwrap();
+        let tree = cut_tree.with_graded_linear(graded.moments).unwrap();
+
+        let heights = [0.0, 0.32];
+        let (lower, upper) = (0.95, 1.15);
+        let pos = Vec3::new(0.48, -0.08, 1.21); // all 12 cut cells sit inside PIECE_WITHIN = 4 cells (1.28 m) on both interferometers
+        let turn = Quat::from_axis_turns(Vec3::new(0.48, -0.64, 0.60), 0.19);
+        let solids = piece_solids(&poly, &tree).unwrap();
+        let body = TreeBody::with_pieces(&tree, solids, move |_| pos).turned(move |_| turn);
+        assert!(!body.linear.is_empty());
+
+        // Confirm every cut cell takes `is_near_along == true` (`piece_exact_along` linear branch) on both interferometers.
+        let dir_b = turn.rotate_inverse(Vec3::Z);
+        let gap = lower - upper;
+        for (ifo, &h0) in heights.iter().enumerate() {
+            let top_b = upper_point_in_body(turn, pos, h0, upper);
+            let near_cuts = body
+                .solids
+                .iter()
+                .filter(|(solid, q)| body.is_near_along(solid, q, top_b, dir_b, gap))
+                .count();
+            assert_eq!(
+                near_cuts,
+                body.solids.len(),
+                "ifo {ifo}: every cut cell must hit near-arm `piece_exact_along`"
+            );
+        }
+
+        let got = body.difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
+
+        // World-space rotated `Faceted::field_linear`: at world point `x_w = pos + turn.rotate(x_b)`,
+        // `ρ(x_b) = rho0 + g_loc · x_b = rho0 + (turn.rotate(g_loc)) · (x_w − pos)`.
+        let world_pts: Vec<Vec3> = pts.iter().map(|&v| pos + turn.rotate(v)).collect();
+        let world_hull = Polyhedron::hull(&world_pts).unwrap();
+        let world_faceted = Faceted::from_polyhedron(&world_hull).unwrap();
+        let g_world = turn.rotate(g_loc);
+        // `Faceted` vertices are relative to `Vec3::ZERO` (since `world_pts` are already in world coords),
+        // so density at `x_w` is `(rho0 - g_world.dot(pos)) + g_world.dot(x_w)`.
+        let a_world = rho0 - g_world.dot(pos);
+        let want = heights.map(|h0| {
+            let p_hi = Vec3::new(0.0, 0.0, h0 + upper);
+            let p_lo = Vec3::new(0.0, 0.0, h0 + lower);
+            world_faceted.field_linear(a_world, g_world, p_hi).potential
+                - world_faceted.field_linear(a_world, g_world, p_lo).potential
+        });
+
+        for ifo in 0..2 {
+            let rel_err = (got[ifo] - want[ifo]).abs() / want[ifo].abs();
+            assert!(rel_err <= 1.0e-12, "ifo {ifo}: turned linear `piece_exact_along` rel_err = {rel_err:e}");
+        }
+
+        // Control: dropping `body.linear` falls back to uniform `self.density` on cut cells and misses on both interferometers.
+        let solids_ctrl = piece_solids(&poly, &tree).unwrap();
+        let mut flat_cuts = TreeBody::with_pieces(&tree, solids_ctrl, move |_| pos).turned(move |_| turn);
+        flat_cuts.linear.clear();
+        let ctrl = flat_cuts.difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
+        for ifo in 0..2 {
+            let ctrl_rel = (ctrl[ifo] - want[ifo]).abs() / want[ifo].abs();
+            assert!(
+                ctrl_rel >= 1.0e-4,
+                "ifo {ifo}: uniform-cut control must miss linear field, got {ctrl_rel:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn turned_graded_ledger_bounds_true_error_and_leave_one_out_control_fails() {
+        // I2(c): On a turned body of two curved graded leaves (leaf 0 in the near residual regime
+        // `< 2 * reach`, leaf 1 in the far regime `≥ 2 * reach`), `GradedLedger::difference`
+        // (turned branch) bounds the true error against a dense world-space quadrature
+        // (`bound ≥ err > 0`, `bound ≤ 1000 × err`), while `GradedLedger::leaving_out(0)` fails
+        // (`incomplete < err`).
+        use crate::density::{DensityField, grade};
+        use crate::voxel::{Grid, Leaf, VoxTree, morton};
+
+        let s = 0.40;
+        let grid = Grid { origin: Vec3::ZERO, pitch: s, depth: 3, cells: [5, 1, 1], supersample: 1 };
+        let leaves = vec![
+            Leaf { key: morton::encode([0, 0, 0]), level: 0, count: 1, material: 0 },
+            Leaf { key: morton::encode([4, 0, 0]), level: 0, count: 1, material: 0 },
+        ];
+        let raw_tree = VoxTree::build(grid, leaves, 1.0).unwrap();
+        let rho0 = 1500.0;
+        let field = DensityField::Polynomial(vec![([0, 0, 2], 18_000.0), ([1, 0, 0], 200.0)]);
+        let graded = grade(&raw_tree, rho0, &field, None).unwrap();
+        let tree =
+            raw_tree.with_graded(graded.moments).unwrap().with_graded_residual(graded.residual).unwrap();
+
+        let turn = Quat::from_axis_angle(Vec3::new(0.48, -0.64, 0.60), 0.32);
+        let heights = [0.0, 5.0];
+        let (lower, upper) = (0.85, 1.03);
+        let gap = lower - upper;
+        let dir_b = turn.rotate_inverse(Vec3::Z);
+        let c0 = tree.block_centre(tree.leaves[0].key, 0);
+        let c1 = tree.block_centre(tree.leaves[1].key, 0);
+        let target_top_b = c0 + Vec3::new(0.04, -0.03, 0.30) - dir_b * gap;
+        let pos = Vec3::new(0.0, 0.0, heights[0] + upper) - turn.rotate(target_top_b);
+
+        let body = TreeBody::new(&tree, move |_| pos).turned(move |_| turn);
+        assert_eq!(body.graded.len(), 2);
+
+        let got = body.difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
+        let ledger = body.graded_ledger().unwrap().difference(Vec3::ZERO, heights, lower, upper, Time::ZERO);
+
+        // Dense world-space `2 × (2³ × 6³)` Gauss–Legendre reference over both `0.40 m` leaves.
+        let gl6 = crate::forward::gauss_legendre(6);
+        let sub = 2usize;
+        let ds = s / (sub as f64);
+        let jac = 0.125 * ds * ds * ds;
+        let mut want = [0.0; 2];
+        for cell_c in [c0, c1] {
+            for ix in 0..sub {
+                let cx = cell_c.x - 0.5 * s + (ix as f64 + 0.5) * ds;
+                for iy in 0..sub {
+                    let cy = cell_c.y - 0.5 * s + (iy as f64 + 0.5) * ds;
+                    for iz in 0..sub {
+                        let cz = cell_c.z - 0.5 * s + (iz as f64 + 0.5) * ds;
+                        for &(gx, wx) in &gl6 {
+                            let lx = cx + 0.5 * ds * gx;
+                            for &(gy, wy) in &gl6 {
+                                let ly = cy + 0.5 * ds * gy;
+                                for &(gz, wz) in &gl6 {
+                                    let lz = cz + 0.5 * ds * gz;
+                                    let loc = Vec3::new(lx, ly, lz);
+                                    let rho = rho0 + 200.0 * lx + 18_000.0 * lz * lz;
+                                    let dm = rho * (jac * wx * wy * wz);
+                                    let xw = pos + turn.rotate(loc);
+                                    for (ifo, &h0) in heights.iter().enumerate() {
+                                        let p_hi = Vec3::new(0.0, 0.0, h0 + upper);
+                                        let p_lo = Vec3::new(0.0, 0.0, h0 + lower);
+                                        let (a, b) = ((p_hi - xw).length(), (p_lo - xw).length());
+                                        want[ifo] += -dm * gap * ((p_hi.z - xw.z) + (p_lo.z - xw.z))
+                                            / (a * b * (a + b));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let err0 = (got[0] - want[0]).abs();
+        assert!(err0 > 0.0, "expected non-zero curvature error");
+        assert!(ledger[0] >= err0, "turned GradedLedger ({:e}) < true error ({err0:e})", ledger[0]);
+        assert!(ledger[0] <= 1_000.0 * err0, "turned GradedLedger/err = {:.1} > 1000", ledger[0] / err0);
+
+        let incomplete = body.graded_ledger().unwrap().leaving_out(0).difference(
+            Vec3::ZERO,
+            heights,
+            lower,
+            upper,
+            Time::ZERO,
+        );
+        assert!(
+            incomplete[0] < err0,
+            "leaving out dominant near graded leaf #0 must break bound: incomplete={:e} vs err={err0:e}",
+            incomplete[0]
+        );
     }
 }
