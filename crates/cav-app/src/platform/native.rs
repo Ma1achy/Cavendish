@@ -8,6 +8,10 @@ use crate::Shell;
 /// owns its keys); in a browser no (`platform/web.rs`: Ctrl+W closes the tab).
 pub const CTRL_SPRINTS: bool = true;
 
+/// Whether HDR post-processing defaults to `off` on this platform (`false` natively on desktop;
+/// `true` in a browser page, `TASK-S21-22`).
+pub const DEFAULT_POST_OFF: bool = false;
+
 /// Natively: says that `cav-web` is the browser build and how to build it, and ends the process
 /// unsuccessfully.
 pub fn start() {

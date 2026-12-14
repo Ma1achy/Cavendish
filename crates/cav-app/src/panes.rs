@@ -50,6 +50,29 @@ pub trait PaneSurface {
     fn uses_gpu(&self) -> bool {
         false
     }
+
+    /// Updates runtime post-processing quality caps from the window/viewport size (`TASK-S21-22`).
+    fn set_post_caps(&mut self, _caps: cav_render::hdr::PostCaps) {}
+}
+
+/// Logical window width threshold (points) at or below which a viewport is treated as a phone
+/// layout (`390×844` pt), defaulting HDR post-processing to `off` (`TASK-S21-22`).
+pub const PHONE_MAX_LOGICAL_WIDTH_PT: f32 = 600.0;
+
+/// Chooses the platform and viewport [`cav_render::hdr::PostCaps`] (`PostCaps::phone()` on
+/// compact phone viewports, `PostCaps::web()` in a browser page, else `PostCaps::desktop()`).
+#[must_use]
+pub const fn default_post_caps(logical_window_size: [f32; 2]) -> cav_render::hdr::PostCaps {
+    let w = logical_window_size[0];
+    let h = logical_window_size[1];
+    let min_side = if w <= h { w } else { h };
+    if w > 0.0 && h > 0.0 && (w <= PHONE_MAX_LOGICAL_WIDTH_PT || min_side <= 500.0) {
+        cav_render::hdr::PostCaps::phone()
+    } else if crate::platform::DEFAULT_POST_OFF {
+        cav_render::hdr::PostCaps::web()
+    } else {
+        cav_render::hdr::PostCaps::desktop()
+    }
 }
 
 /// No GPU: the shell draws an empty pane. For tests of layout and input.
@@ -92,6 +115,9 @@ impl GpuPanes {
     pub fn new(gpu: Gpu, egui: Arc<RwLock<egui_wgpu::Renderer>>) -> Self {
         let renderer = Renderer::new(&gpu);
         renderer.set_background_meshing(true);
+        if crate::platform::DEFAULT_POST_OFF {
+            renderer.set_post_caps(cav_render::hdr::PostCaps::web());
+        }
         Self {
             gpu,
             renderer,
@@ -184,6 +210,12 @@ impl PaneSurface for GpuPanes {
 
     fn uses_gpu(&self) -> bool {
         true
+    }
+
+    fn set_post_caps(&mut self, caps: cav_render::hdr::PostCaps) {
+        if self.renderer.post_caps() != caps {
+            self.renderer.set_post_caps(caps);
+        }
     }
 }
 

@@ -66,8 +66,19 @@ const BASIS_GRID_SIDE: u32 = 512;
 /// Maximum radius in integer pixels tabulated in the universal phase-0 impulse basis.
 const BASIS_MAX_RADIUS: usize = 256;
 
-/// Maximum dynamic-uniform pass slots needed in one bloom evaluation (`7` down + `7` up = `14 <= 16`).
-const MAX_BLOOM_PASS_SLOTS: usize = 16;
+/// Maximum dynamic-uniform pass slots needed in one bloom evaluation (`2` prefilter + `7` down + `7` up = `16 <= 20`).
+const MAX_BLOOM_PASS_SLOTS: usize = 20;
+
+/// Filter kernel family used by the bloom pyramid (`TASK-S21-22`, `docs/research/bloom-and-post.md`
+/// §§2, 4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BloomFilter {
+    /// Bjørge dual Kawase (`5`-tap downsample, `8`-tap upsample, zero outside): `low` quality tier.
+    DualKawase,
+    /// Jimenez 13-tap downsample + `3×3` tent upsample (zero outside): `standard` and `high` tiers.
+    #[default]
+    Cod13,
+}
 
 /// Named validation errors for bloom pyramid levels and [`BloomPsf`] configurations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -841,6 +852,28 @@ pub fn pyramid_byte_size(size: [u32; 2], levels: usize) -> u64 {
     down_bytes + up_bytes
 }
 
+/// Exact `Rgba16Float` byte count of [`BloomPyramid`] including the two full-resolution scratch
+/// textures (`prefilter_h` and `prefilter_v`, `16` bytes/px) allocated when `prefilter` is `true`
+/// (`high` quality tier).
+#[must_use]
+pub fn pyramid_with_prefilter_byte_size(size: [u32; 2], levels: usize, prefilter: bool) -> u64 {
+    let base = pyramid_byte_size(size, levels);
+    if !prefilter {
+        return base;
+    }
+    let full = texture_byte_size(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    base + 2 * full
+}
+
 #[inline]
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -1108,6 +1141,358 @@ pub fn bloom_pyramid_f16(
     full
 }
 
+/// Separable `(1, 4, 6, 4, 1) / 16` full-resolution binomial-5 prefilter (`high` tier),
+/// zero outside the pane (`f32`).
+#[must_use]
+pub fn binomial5_f32(input: &[[f32; 3]], size: [u32; 2], clamp_edge: bool) -> Vec<[f32; 3]> {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    assert_eq!(input.len(), w * h);
+    let mut horiz = vec![[0.0_f32; 3]; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_rgb_f32(input, size, x - 2, y, clamp_edge, 0.0);
+            let pm1 = load_rgb_f32(input, size, x - 1, y, clamp_edge, 0.0);
+            let p0 = load_rgb_f32(input, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_rgb_f32(input, size, x + 1, y, clamp_edge, 0.0);
+            let pp2 = load_rgb_f32(input, size, x + 2, y, clamp_edge, 0.0);
+            horiz[(y as usize) * w + (x as usize)] =
+                add3(add3(scale3(add3(pm2, pp2), 0.0625), scale3(add3(pm1, pp1), 0.25)), scale3(p0, 0.375));
+        }
+    }
+    let mut out = vec![[0.0_f32; 3]; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_rgb_f32(&horiz, size, x, y - 2, clamp_edge, 0.0);
+            let pm1 = load_rgb_f32(&horiz, size, x, y - 1, clamp_edge, 0.0);
+            let p0 = load_rgb_f32(&horiz, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_rgb_f32(&horiz, size, x, y + 1, clamp_edge, 0.0);
+            let pp2 = load_rgb_f32(&horiz, size, x, y + 2, clamp_edge, 0.0);
+            out[(y as usize) * w + (x as usize)] =
+                add3(add3(scale3(add3(pm2, pp2), 0.0625), scale3(add3(pm1, pp1), 0.25)), scale3(p0, 0.375));
+        }
+    }
+    out
+}
+
+fn binomial5_f16(input: &[[f32; 3]], size: [u32; 2], clamp_edge: bool) -> Vec<[f32; 3]> {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    assert_eq!(input.len(), w * h);
+    let mut horiz = vec![[0.0_f32; 3]; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_rgb_f32(input, size, x - 2, y, clamp_edge, 0.0);
+            let pm1 = load_rgb_f32(input, size, x - 1, y, clamp_edge, 0.0);
+            let p0 = load_rgb_f32(input, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_rgb_f32(input, size, x + 1, y, clamp_edge, 0.0);
+            let pp2 = load_rgb_f32(input, size, x + 2, y, clamp_edge, 0.0);
+            horiz[(y as usize) * w + (x as usize)] =
+                add3(add3(scale3(add3(pm2, pp2), 0.0625), scale3(add3(pm1, pp1), 0.25)), scale3(p0, 0.375))
+                    .map(f16_round);
+        }
+    }
+    let mut out = vec![[0.0_f32; 3]; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_rgb_f32(&horiz, size, x, y - 2, clamp_edge, 0.0);
+            let pm1 = load_rgb_f32(&horiz, size, x, y - 1, clamp_edge, 0.0);
+            let p0 = load_rgb_f32(&horiz, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_rgb_f32(&horiz, size, x, y + 1, clamp_edge, 0.0);
+            let pp2 = load_rgb_f32(&horiz, size, x, y + 2, clamp_edge, 0.0);
+            out[(y as usize) * w + (x as usize)] =
+                add3(add3(scale3(add3(pm2, pp2), 0.0625), scale3(add3(pm1, pp1), 0.25)), scale3(p0, 0.375))
+                    .map(f16_round);
+        }
+    }
+    out
+}
+
+fn down_dualk_f32(
+    src: &[[f32; 3]],
+    src_size: [u32; 2],
+    dst_size: [u32; 2],
+    clamp_edge: bool,
+) -> Vec<[f32; 3]> {
+    let (wd, hd) = (dst_size[0] as usize, dst_size[1] as usize);
+    let mut out = vec![[0.0_f32; 3]; wd * hd];
+    for yd in 0..(hd as i32) {
+        let by = yd * 2 - 1;
+        for xd in 0..(wd as i32) {
+            let bx = xd * 2 - 1;
+            let p: [[[f32; 3]; 4]; 4] = std::array::from_fn(|iy| {
+                std::array::from_fn(|ix| {
+                    load_rgb_f32(src, src_size, bx + (ix as i32), by + (iy as i32), clamp_edge, 0.0)
+                })
+            });
+            let q =
+                |ix: usize, iy: usize| box2x2_f32(p[iy][ix], p[iy][ix + 1], p[iy + 1][ix], p[iy + 1][ix + 1]);
+            let c = q(1, 1);
+            let diag = add3(add3(q(0, 0), q(2, 0)), add3(q(0, 2), q(2, 2)));
+            out[(yd as usize) * wd + (xd as usize)] = scale3(add3(scale3(c, 4.0), diag), 0.125);
+        }
+    }
+    out
+}
+
+/// Evaluates the 8-tap dual Kawase upsample (`low` tier) at `coord = [xd, yd]` from `src`
+/// (`src_size`), matching `bloom.wgsl`'s `fs_bloom_dualk_up` and `hdr.wgsl`'s
+/// `hdr_bloom_dualk_up` bit for bit.
+#[must_use]
+pub fn dualk_upsample_pixel_f32(
+    src: &[[f32; 3]],
+    src_size: [u32; 2],
+    coord: [i32; 2],
+    clamp_edge: bool,
+) -> [f32; 3] {
+    let half_x = coord[0] / 2;
+    let half_y = coord[1] / 2;
+    let odd_x = (coord[0] - half_x * 2) != 0;
+    let odd_y = (coord[1] - half_y * 2) != 0;
+    let bx = half_x - if odd_x { 1 } else { 2 };
+    let by = half_y - if odd_y { 1 } else { 2 };
+    let fx = if odd_x { 0.25_f32 } else { 0.75_f32 };
+    let fy = if odd_y { 0.25_f32 } else { 0.75_f32 };
+    let (w00, w10, w01, w11) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
+
+    let p: [[[f32; 3]; 4]; 4] = std::array::from_fn(|iy| {
+        std::array::from_fn(|ix| {
+            load_rgb_f32(src, src_size, bx + (ix as i32), by + (iy as i32), clamp_edge, 0.0)
+        })
+    });
+    let bilerp = |ix: usize, iy: usize, bw00: f32, bw10: f32, bw01: f32, bw11: f32| -> [f32; 3] {
+        let (c00, c10, c01, c11) = (p[iy][ix], p[iy][ix + 1], p[iy + 1][ix], p[iy + 1][ix + 1]);
+        [
+            c00[0] * bw00 + c10[0] * bw10 + c01[0] * bw01 + c11[0] * bw11,
+            c00[1] * bw00 + c10[1] * bw10 + c01[1] * bw01 + c11[1] * bw11,
+            c00[2] * bw00 + c10[2] * bw10 + c01[2] * bw01 + c11[2] * bw11,
+        ]
+    };
+    let ax = add3(
+        add3(bilerp(0, 1, w00, w10, w01, w11), bilerp(2, 1, w00, w10, w01, w11)),
+        add3(bilerp(1, 0, w00, w10, w01, w11), bilerp(1, 2, w00, w10, w01, w11)),
+    );
+
+    let gx0 = usize::from(!odd_x);
+    let gy0 = usize::from(!odd_y);
+    let fx_dg = if odd_x { 0.75_f32 } else { 0.25_f32 };
+    let fy_dg = if odd_y { 0.75_f32 } else { 0.25_f32 };
+    let (dw00, dw10, dw01, dw11) =
+        ((1.0 - fx_dg) * (1.0 - fy_dg), fx_dg * (1.0 - fy_dg), (1.0 - fx_dg) * fy_dg, fx_dg * fy_dg);
+    let dg = add3(
+        add3(bilerp(gx0, gy0, dw00, dw10, dw01, dw11), bilerp(gx0 + 1, gy0, dw00, dw10, dw01, dw11)),
+        add3(bilerp(gx0, gy0 + 1, dw00, dw10, dw01, dw11), bilerp(gx0 + 1, gy0 + 1, dw00, dw10, dw01, dw11)),
+    );
+    scale3(add3(ax, scale3(dg, 2.0)), 1.0 / 12.0)
+}
+
+fn up_dualk_f32(src: &[[f32; 3]], src_size: [u32; 2], dst_size: [u32; 2], clamp_edge: bool) -> Vec<[f32; 3]> {
+    let (wd, hd) = (dst_size[0] as usize, dst_size[1] as usize);
+    let mut out = vec![[0.0_f32; 3]; wd * hd];
+    for yd in 0..(hd as i32) {
+        for xd in 0..(wd as i32) {
+            out[(yd as usize) * wd + (xd as usize)] =
+                dualk_upsample_pixel_f32(src, src_size, [xd, yd], clamp_edge);
+        }
+    }
+    out
+}
+
+/// CPU `f32` reference twin supporting both [`BloomFilter::Cod13`] and [`BloomFilter::DualKawase`]
+/// plus optional full-resolution binomial-5 prefiltering (`T-BLM6`).
+#[must_use]
+pub fn bloom_pyramid_with_filter_f32(
+    input: &[[f32; 3]],
+    size: [u32; 2],
+    weights: &[f32],
+    filter: BloomFilter,
+    prefilter: bool,
+    control: BloomControl,
+) -> Vec<[f32; 3]> {
+    let levels = weights.len();
+    assert!((MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&levels));
+    assert_eq!(input.len(), (size[0] as usize) * (size[1] as usize));
+    let sizes = mip_chain_sizes(size, levels);
+    let clamp_edge = control == BloomControl::ClampToEdge;
+    let karis_first = control == BloomControl::KarisFirstLevel;
+    let thr_first = control.threshold_value();
+
+    let prefiltered = prefilter.then(|| binomial5_f32(input, size, clamp_edge));
+    let src0 = prefiltered.as_deref().unwrap_or(input);
+
+    let mut mips: Vec<Vec<[f32; 3]>> = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let prev = if k == 0 { src0 } else { mips[k - 1].as_slice() };
+        let mip = match filter {
+            BloomFilter::Cod13 => down_cod13_f32(
+                prev,
+                sizes[k],
+                sizes[k + 1],
+                clamp_edge,
+                karis_first && k == 0,
+                if k == 0 && !prefilter { thr_first } else { 0.0 },
+            ),
+            BloomFilter::DualKawase => down_dualk_f32(prev, sizes[k], sizes[k + 1], clamp_edge),
+        };
+        mips.push(mip);
+    }
+
+    let eff_w =
+        |k: usize| -> f32 { if control == BloomControl::UnnormalisedAdditive { 1.0 } else { weights[k] } };
+    let mut acc: Vec<[f32; 3]> = mips[levels - 1].iter().map(|&c| scale3(c, eff_w(levels - 1))).collect();
+    for k in (0..(levels - 1)).rev() {
+        let up = match filter {
+            BloomFilter::Cod13 => up_tent_f32(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+            BloomFilter::DualKawase => up_dualk_f32(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+        };
+        let wk = eff_w(k);
+        acc = mips[k].iter().zip(up.iter()).map(|(&m, &u)| add3(scale3(m, wk), u)).collect();
+    }
+    match filter {
+        BloomFilter::Cod13 => up_tent_f32(&acc, sizes[1], sizes[0], clamp_edge),
+        BloomFilter::DualKawase => up_dualk_f32(&acc, sizes[1], sizes[0], clamp_edge),
+    }
+}
+
+/// CPU `Rgba16Float`-quantised twin of [`bloom_pyramid_with_filter_f32`], rounding every
+/// intermediate binary16 target write via [`f16_round`].
+#[must_use]
+pub fn bloom_pyramid_with_filter_f16(
+    input: &[[f32; 3]],
+    size: [u32; 2],
+    weights: &[f32],
+    filter: BloomFilter,
+    prefilter: bool,
+    control: BloomControl,
+    store_final_f16: bool,
+) -> Vec<[f32; 3]> {
+    let levels = weights.len();
+    assert!((MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&levels));
+    assert_eq!(input.len(), (size[0] as usize) * (size[1] as usize));
+    let sizes = mip_chain_sizes(size, levels);
+    let clamp_edge = control == BloomControl::ClampToEdge;
+    let karis_first = control == BloomControl::KarisFirstLevel;
+    let thr_first = control.threshold_value();
+
+    let input_f16: Vec<[f32; 3]> = input.iter().map(|c| c.map(|v| f16_round(v.max(0.0)))).collect();
+    let prefiltered = prefilter.then(|| binomial5_f16(&input_f16, size, clamp_edge));
+    let src0 = prefiltered.as_deref().unwrap_or(input_f16.as_slice());
+
+    let mut mips: Vec<Vec<[f32; 3]>> = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let prev = if k == 0 { src0 } else { mips[k - 1].as_slice() };
+        let mut mip = match filter {
+            BloomFilter::Cod13 => down_cod13_f32(
+                prev,
+                sizes[k],
+                sizes[k + 1],
+                clamp_edge,
+                karis_first && k == 0,
+                if k == 0 && !prefilter { thr_first } else { 0.0 },
+            ),
+            BloomFilter::DualKawase => down_dualk_f32(prev, sizes[k], sizes[k + 1], clamp_edge),
+        };
+        for px in &mut mip {
+            *px = px.map(f16_round);
+        }
+        mips.push(mip);
+    }
+
+    let eff_w =
+        |k: usize| -> f32 { if control == BloomControl::UnnormalisedAdditive { 1.0 } else { weights[k] } };
+    let mut acc = mips[levels - 1].clone();
+    for k in (0..(levels - 1)).rev() {
+        let src_scale = if k + 1 == levels - 1 { eff_w(levels - 1) } else { 1.0 };
+        let up = match filter {
+            BloomFilter::Cod13 => up_tent_f32(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+            BloomFilter::DualKawase => up_dualk_f32(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+        };
+        let wk = eff_w(k);
+        acc = mips[k]
+            .iter()
+            .zip(up.iter())
+            .map(|(&m, &u)| add3(scale3(m, wk), scale3(u, src_scale)).map(f16_round))
+            .collect();
+    }
+    let mut full = match filter {
+        BloomFilter::Cod13 => up_tent_f32(&acc, sizes[1], sizes[0], clamp_edge),
+        BloomFilter::DualKawase => up_dualk_f32(&acc, sizes[1], sizes[0], clamp_edge),
+    };
+    if store_final_f16 {
+        for px in &mut full {
+            *px = px.map(f16_round);
+        }
+    }
+    full
+}
+
+/// Computes shift variance (swim) `max_{dx in 0..64} sum|B(dx) - shift(B(0), dx)| / sum|B(0)|`
+/// across integer horizontal impulse shifts on `size` (`bloom_filters.py` §S) for the given filter
+/// and prefilter on CPU `f32`.
+#[must_use]
+pub fn bloom_swim_f32(
+    size: [u32; 2],
+    weights: &[f32],
+    filter: BloomFilter,
+    prefilter: bool,
+    control: BloomControl,
+) -> f64 {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    let cy = h / 2;
+    let x0 = (w / 2).saturating_sub(32).max(64).min(w.saturating_sub(65));
+    let mut base_in = vec![[0.0_f32; 3]; w * h];
+    base_in[cy * w + x0] = [1.0, 1.0, 1.0];
+    let base = bloom_pyramid_with_filter_f32(&base_in, size, weights, filter, prefilter, control);
+    let base_l1: f64 = base.iter().map(|c| f64::from(c[1].abs())).sum();
+    let mut worst = 0.0_f64;
+    for dx in 0..64usize {
+        if x0 + dx >= w {
+            break;
+        }
+        let mut shifted_in = vec![[0.0_f32; 3]; w * h];
+        shifted_in[cy * w + (x0 + dx)] = [1.0, 1.0, 1.0];
+        let b = bloom_pyramid_with_filter_f32(&shifted_in, size, weights, filter, prefilter, control);
+        let mut diff_l1 = 0.0_f64;
+        for y in 0..h {
+            for x in 0..w {
+                let ref_val = if x >= dx { base[y * w + (x - dx)][1] } else { 0.0 };
+                diff_l1 += f64::from((b[y * w + x][1] - ref_val).abs());
+            }
+        }
+        worst = worst.max(diff_l1 / base_l1);
+    }
+    worst
+}
+
+/// Computes shift variance (swim) for the naive `2×2` box-downsample control
+/// (`bloom_box_pyramid_f32`, `~47.5 %` swim).
+#[must_use]
+pub fn bloom_box_swim_f32(size: [u32; 2], weights: &[f32]) -> f64 {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    let cy = h / 2;
+    let x0 = (w / 2).saturating_sub(32).max(64).min(w.saturating_sub(65));
+    let mut base_in = vec![[0.0_f32; 3]; w * h];
+    base_in[cy * w + x0] = [1.0, 1.0, 1.0];
+    let base = bloom_box_pyramid_f32(&base_in, size, weights);
+    let base_l1: f64 = base.iter().map(|c| f64::from(c[1].abs())).sum();
+    let mut worst = 0.0_f64;
+    for dx in 0..64usize {
+        if x0 + dx >= w {
+            break;
+        }
+        let mut shifted_in = vec![[0.0_f32; 3]; w * h];
+        shifted_in[cy * w + (x0 + dx)] = [1.0, 1.0, 1.0];
+        let b = bloom_box_pyramid_f32(&shifted_in, size, weights);
+        let mut diff_l1 = 0.0_f64;
+        for y in 0..h {
+            for x in 0..w {
+                let ref_val = if x >= dx { base[y * w + (x - dx)][1] } else { 0.0 };
+                diff_l1 += f64::from((b[y * w + x][1] - ref_val).abs());
+            }
+        }
+        worst = worst.max(diff_l1 / base_l1);
+    }
+    worst
+}
+
 /// Naive `2×2` box-downsample + `3×3` tent-upsample CPU `f32` pyramid (`bloom_filters.py` `down_box`),
 /// used as a paired failing control in `T-BLM2` (`47.5 %` swim, `> 10 %` per-pixel error vs 13-tap).
 #[must_use]
@@ -1274,6 +1659,152 @@ pub fn bloom_pyramid_f64(input: &[f64], size: [u32; 2], weights: &[f64], control
     up_tent_f64(&acc, sizes[1], sizes[0], clamp_edge)
 }
 
+fn binomial5_f64(input: &[f64], size: [u32; 2], clamp_edge: bool) -> Vec<f64> {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    assert_eq!(input.len(), w * h);
+    let mut horiz = vec![0.0_f64; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_f64(input, size, x - 2, y, clamp_edge, 0.0);
+            let pm1 = load_f64(input, size, x - 1, y, clamp_edge, 0.0);
+            let p0 = load_f64(input, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_f64(input, size, x + 1, y, clamp_edge, 0.0);
+            let pp2 = load_f64(input, size, x + 2, y, clamp_edge, 0.0);
+            horiz[(y as usize) * w + (x as usize)] = (pm2 + pp2) * 0.0625 + (pm1 + pp1) * 0.25 + p0 * 0.375;
+        }
+    }
+    let mut out = vec![0.0_f64; w * h];
+    for y in 0..(h as i32) {
+        for x in 0..(w as i32) {
+            let pm2 = load_f64(&horiz, size, x, y - 2, clamp_edge, 0.0);
+            let pm1 = load_f64(&horiz, size, x, y - 1, clamp_edge, 0.0);
+            let p0 = load_f64(&horiz, size, x, y, clamp_edge, 0.0);
+            let pp1 = load_f64(&horiz, size, x, y + 1, clamp_edge, 0.0);
+            let pp2 = load_f64(&horiz, size, x, y + 2, clamp_edge, 0.0);
+            out[(y as usize) * w + (x as usize)] = (pm2 + pp2) * 0.0625 + (pm1 + pp1) * 0.25 + p0 * 0.375;
+        }
+    }
+    out
+}
+
+fn down_dualk_f64(src: &[f64], src_size: [u32; 2], dst_size: [u32; 2], clamp_edge: bool) -> Vec<f64> {
+    let (wd, hd) = (dst_size[0] as usize, dst_size[1] as usize);
+    let mut out = vec![0.0_f64; wd * hd];
+    for yd in 0..(hd as i32) {
+        let by = yd * 2 - 1;
+        for xd in 0..(wd as i32) {
+            let bx = xd * 2 - 1;
+            let p: [[f64; 4]; 4] = std::array::from_fn(|iy| {
+                std::array::from_fn(|ix| {
+                    load_f64(src, src_size, bx + (ix as i32), by + (iy as i32), clamp_edge, 0.0)
+                })
+            });
+            let q =
+                |ix: usize, iy: usize| (p[iy][ix] + p[iy][ix + 1] + p[iy + 1][ix] + p[iy + 1][ix + 1]) * 0.25;
+            out[(yd as usize) * wd + (xd as usize)] =
+                (q(1, 1) * 4.0 + q(0, 0) + q(2, 0) + q(0, 2) + q(2, 2)) * 0.125;
+        }
+    }
+    out
+}
+
+fn up_dualk_f64(src: &[f64], src_size: [u32; 2], dst_size: [u32; 2], clamp_edge: bool) -> Vec<f64> {
+    let (wd, hd) = (dst_size[0] as usize, dst_size[1] as usize);
+    let mut out = vec![0.0_f64; wd * hd];
+    for yd in 0..(hd as i32) {
+        let half_y = yd / 2;
+        let odd_y = (yd - half_y * 2) != 0;
+        let by = half_y - if odd_y { 1 } else { 2 };
+        let fy = if odd_y { 0.25_f64 } else { 0.75_f64 };
+        let fy_dg = if odd_y { 0.75_f64 } else { 0.25_f64 };
+        let gy0 = usize::from(!odd_y);
+        for xd in 0..(wd as i32) {
+            let half_x = xd / 2;
+            let odd_x = (xd - half_x * 2) != 0;
+            let bx = half_x - if odd_x { 1 } else { 2 };
+            let fx = if odd_x { 0.25_f64 } else { 0.75_f64 };
+            let fx_dg = if odd_x { 0.75_f64 } else { 0.25_f64 };
+            let gx0 = usize::from(!odd_x);
+            let (w00, w10, w01, w11) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
+            let (dw00, dw10, dw01, dw11) =
+                ((1.0 - fx_dg) * (1.0 - fy_dg), fx_dg * (1.0 - fy_dg), (1.0 - fx_dg) * fy_dg, fx_dg * fy_dg);
+            let p: [[f64; 4]; 4] = std::array::from_fn(|iy| {
+                std::array::from_fn(|ix| {
+                    load_f64(src, src_size, bx + (ix as i32), by + (iy as i32), clamp_edge, 0.0)
+                })
+            });
+            let b = |ix: usize, iy: usize, bw00: f64, bw10: f64, bw01: f64, bw11: f64| {
+                p[iy][ix] * bw00 + p[iy][ix + 1] * bw10 + p[iy + 1][ix] * bw01 + p[iy + 1][ix + 1] * bw11
+            };
+            let ax = b(0, 1, w00, w10, w01, w11)
+                + b(2, 1, w00, w10, w01, w11)
+                + b(1, 0, w00, w10, w01, w11)
+                + b(1, 2, w00, w10, w01, w11);
+            let dg = b(gx0, gy0, dw00, dw10, dw01, dw11)
+                + b(gx0 + 1, gy0, dw00, dw10, dw01, dw11)
+                + b(gx0, gy0 + 1, dw00, dw10, dw01, dw11)
+                + b(gx0 + 1, gy0 + 1, dw00, dw10, dw01, dw11);
+            out[(yd as usize) * wd + (xd as usize)] = (ax + dg * 2.0) * (1.0 / 12.0);
+        }
+    }
+    out
+}
+
+/// Scalar `f64` reference twin supporting [`BloomFilter`] and optional full-resolution binomial-5
+/// prefilter (`T-BLM6`).
+#[must_use]
+pub fn bloom_pyramid_with_filter_f64(
+    input: &[f64],
+    size: [u32; 2],
+    weights: &[f64],
+    filter: BloomFilter,
+    prefilter: bool,
+    control: BloomControl,
+) -> Vec<f64> {
+    let levels = weights.len();
+    assert!((MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&levels));
+    assert_eq!(input.len(), (size[0] as usize) * (size[1] as usize));
+    let sizes = mip_chain_sizes(size, levels);
+    let clamp_edge = control == BloomControl::ClampToEdge;
+    let karis_first = control == BloomControl::KarisFirstLevel;
+    let thr_first = f64::from(control.threshold_value());
+
+    let prefiltered = prefilter.then(|| binomial5_f64(input, size, clamp_edge));
+    let src0 = prefiltered.as_deref().unwrap_or(input);
+
+    let mut mips: Vec<Vec<f64>> = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let prev = if k == 0 { src0 } else { mips[k - 1].as_slice() };
+        let mip = match filter {
+            BloomFilter::Cod13 => down_cod13_f64(
+                prev,
+                sizes[k],
+                sizes[k + 1],
+                clamp_edge,
+                karis_first && k == 0,
+                if k == 0 && !prefilter { thr_first } else { 0.0 },
+            ),
+            BloomFilter::DualKawase => down_dualk_f64(prev, sizes[k], sizes[k + 1], clamp_edge),
+        };
+        mips.push(mip);
+    }
+    let eff_w =
+        |k: usize| -> f64 { if control == BloomControl::UnnormalisedAdditive { 1.0 } else { weights[k] } };
+    let mut acc: Vec<f64> = mips[levels - 1].iter().map(|&v| v * eff_w(levels - 1)).collect();
+    for k in (0..(levels - 1)).rev() {
+        let up = match filter {
+            BloomFilter::Cod13 => up_tent_f64(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+            BloomFilter::DualKawase => up_dualk_f64(&acc, sizes[k + 2], sizes[k + 1], clamp_edge),
+        };
+        let wk = eff_w(k);
+        acc = mips[k].iter().zip(up.iter()).map(|(&m, &u)| m * wk + u).collect();
+    }
+    match filter {
+        BloomFilter::Cod13 => up_tent_f64(&acc, sizes[1], sizes[0], clamp_edge),
+        BloomFilter::DualKawase => up_dualk_f64(&acc, sizes[1], sizes[0], clamp_edge),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GPU `BloomPipelines` and reusable `BloomPyramid` (`Rgba16Float`)
 // ---------------------------------------------------------------------------
@@ -1321,9 +1852,14 @@ pub(crate) fn next_bloom_source_id() -> u64 {
 pub struct BloomPipelines {
     down_layout: wgpu::BindGroupLayout,
     up_layout: wgpu::BindGroupLayout,
+    binom5_h_pipeline: wgpu::RenderPipeline,
+    binom5_v_pipeline: wgpu::RenderPipeline,
     down_pipeline: wgpu::RenderPipeline,
     up_mip_pipeline: wgpu::RenderPipeline,
     up_full_pipeline: wgpu::RenderPipeline,
+    dualk_down_pipeline: wgpu::RenderPipeline,
+    dualk_up_mip_pipeline: wgpu::RenderPipeline,
+    dualk_up_full_pipeline: wgpu::RenderPipeline,
     uniform: TrackedBuffer,
     uniform_stride: u32,
 }
@@ -1405,6 +1941,10 @@ impl BloomPipelines {
                 })
             };
 
+        let binom5_h_pipeline =
+            make_pipeline("bloom binom5 h", &down_pipeline_layout, "fs_bloom_binom5_h", HDR_FORMAT);
+        let binom5_v_pipeline =
+            make_pipeline("bloom binom5 v", &down_pipeline_layout, "fs_bloom_binom5_v", HDR_FORMAT);
         let down_pipeline = make_pipeline("bloom down", &down_pipeline_layout, "fs_bloom_down", HDR_FORMAT);
         // Pyramid upsample pass (`blend: None`): combines `a_k * M_k + src_scale * up_tent(U_{k+1})`
         // in `f32` inside `fs_bloom_up` and pre-rounds via `bloom_f16_rne3` before writing to
@@ -1417,6 +1957,16 @@ impl BloomPipelines {
             "bloom up full",
             &up_pipeline_layout,
             "fs_bloom_up",
+            wgpu::TextureFormat::Rgba32Float,
+        );
+        let dualk_down_pipeline =
+            make_pipeline("bloom dualk down", &down_pipeline_layout, "fs_bloom_dualk_down", HDR_FORMAT);
+        let dualk_up_mip_pipeline =
+            make_pipeline("bloom dualk up mip", &up_pipeline_layout, "fs_bloom_dualk_up", HDR_FORMAT);
+        let dualk_up_full_pipeline = make_pipeline(
+            "bloom dualk up full",
+            &up_pipeline_layout,
+            "fs_bloom_dualk_up",
             wgpu::TextureFormat::Rgba32Float,
         );
 
@@ -1434,9 +1984,14 @@ impl BloomPipelines {
         Self {
             down_layout,
             up_layout,
+            binom5_h_pipeline,
+            binom5_v_pipeline,
             down_pipeline,
             up_mip_pipeline,
             up_full_pipeline,
+            dualk_down_pipeline,
+            dualk_up_mip_pipeline,
+            dualk_up_full_pipeline,
             uniform,
             uniform_stride,
         }
@@ -1490,14 +2045,14 @@ impl BloomPipelines {
         })
     }
 
-    /// Encodes `L` 13-tap downsample passes (`"gpu.bloom_down"`) and `L - 1` RNE shader-combined
-    /// `3×3` tent upsample passes (`"gpu.bloom_up"`), leaving the half-resolution weighted sum `U_1`
-    /// in `pyramid.top_view()`. If `full_res_output` is `Some(view)`, also encodes the `L`-th `3×3`
-    /// tent upsample pass (`"gpu.bloom_up"`) writing full-resolution `B = up_tent(U_1)` into `view`.
+    /// Encodes optional full-resolution separable binomial-5 prefilter passes (`"gpu.bloom_prefilter"`),
+    /// `L` downsample passes (`"gpu.bloom_down"`), and `L - 1` RNE shader-combined upsample passes
+    /// (`"gpu.bloom_up"`) for [`BloomFilter::Cod13`] or [`BloomFilter::DualKawase`], plus an
+    /// optional full-resolution `Rgba32Float` output pass.
     ///
     /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode(
+    pub(crate) fn encode_filtered(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
@@ -1506,26 +2061,29 @@ impl BloomPipelines {
         source_view: &wgpu::TextureView,
         size: [u32; 2],
         weights: &[f32],
+        filter: BloomFilter,
+        prefilter: bool,
         control: BloomControl,
         full_res_output: Option<&wgpu::TextureView>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64) {
         let levels = weights.len();
         debug_assert!((MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&levels));
-        pyramid.ensure(gpu, self, size, levels);
+        pyramid.ensure_with_prefilter(gpu, self, size, levels, prefilter);
         pyramid.ensure_input_bind_group(gpu, self, source_id, source_view);
 
         let eff_w = |k: usize| -> f32 {
             if control == BloomControl::UnnormalisedAdditive { 1.0 } else { weights[k].max(0.0) }
         };
-        let total_passes = levels + (levels - 1) + usize::from(full_res_output.is_some());
+        let pre_passes = if prefilter { 2 } else { 0 };
+        let total_passes = pre_passes + levels + (levels - 1) + usize::from(full_res_output.is_some());
         debug_assert!(total_passes <= MAX_BLOOM_PASS_SLOTS);
 
         let stride = self.uniform_stride as usize;
         let upload_len = (total_passes - 1) * stride + size_of::<BloomPassUniform>();
         let mut staged = vec![0u8; upload_len];
         let ctrl_code = control.shader_code();
-        let thr = control.threshold_value();
+        let thr = if prefilter { 0.0 } else { control.threshold_value() };
 
         let mut write_slot = |slot: usize, params: [f32; 4]| {
             let u = BloomPassUniform { params };
@@ -1533,24 +2091,70 @@ impl BloomPipelines {
             staged[off..off + size_of::<BloomPassUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
         };
 
+        if prefilter {
+            write_slot(0, [1.0, 0.0, ctrl_code, 0.0]);
+            write_slot(1, [1.0, 0.0, ctrl_code, 0.0]);
+        }
         for k in 0..levels {
-            write_slot(k, [1.0, if k == 0 { 1.0 } else { 0.0 }, ctrl_code, thr]);
+            write_slot(pre_passes + k, [1.0, if k == 0 { 1.0 } else { 0.0 }, ctrl_code, thr]);
         }
         for (step, k) in (0..(levels - 1)).rev().enumerate() {
             let src_scale = if step == 0 { eff_w(levels - 1) } else { 1.0 };
             let dst_weight = eff_w(k);
-            write_slot(levels + step, [src_scale, dst_weight, ctrl_code, 1.0]);
+            write_slot(pre_passes + levels + step, [src_scale, dst_weight, ctrl_code, 1.0]);
         }
         if full_res_output.is_some() {
-            write_slot(2 * levels - 1, [1.0, 0.0, ctrl_code, 0.0]);
+            write_slot(pre_passes + 2 * levels - 1, [1.0, 0.0, ctrl_code, 0.0]);
         }
         tracked::write_buffer(gpu, &self.uniform, 0, &staged);
 
-        // 1. `L` 13-tap downsample passes (`M_1 … M_L` into `down_views[0 .. L]`).
         let input_bg = &pyramid.input_bind_group.as_ref().expect("bound above").1;
+        if prefilter {
+            let h_view = pyramid.prefilter_h_view.as_ref().expect("prefilter h view");
+            let v_view = pyramid.prefilter_v_view.as_ref().expect("prefilter v view");
+            let h_bg = pyramid.prefilter_h_bg.as_ref().expect("prefilter h bg");
+            for (slot, (pipe, src_bg, dst_view, label)) in [
+                (&self.binom5_h_pipeline, input_bg, h_view, "bloom binom5 h"),
+                (&self.binom5_v_pipeline, h_bg, v_view, "bloom binom5 v"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let dyn_offset = (slot as u32) * self.uniform_stride;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: timing.render_writes("gpu.bloom_prefilter"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, src_bg, &[dyn_offset]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        let (down_pipe, up_mip_pipe, up_full_pipe) = match filter {
+            BloomFilter::Cod13 => (&self.down_pipeline, &self.up_mip_pipeline, &self.up_full_pipeline),
+            BloomFilter::DualKawase => {
+                (&self.dualk_down_pipeline, &self.dualk_up_mip_pipeline, &self.dualk_up_full_pipeline)
+            }
+        };
+
+        // 1. `L` downsample passes (`M_1 … M_L` into `down_views[0 .. L]`).
+        let level0_bg =
+            if prefilter { pyramid.prefilter_v_down_bg.as_ref().expect("prefilter v bg") } else { input_bg };
         for k in 0..levels {
-            let src_bg = if k == 0 { input_bg } else { &pyramid.down_src_bind_groups[k - 1] };
-            let dyn_offset = (k as u32) * self.uniform_stride;
+            let src_bg = if k == 0 { level0_bg } else { &pyramid.down_src_bind_groups[k - 1] };
+            let dyn_offset = ((pre_passes + k) as u32) * self.uniform_stride;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom down"),
                 timestamp_writes: timing.render_writes("gpu.bloom_down"),
@@ -1566,14 +2170,14 @@ impl BloomPipelines {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.down_pipeline);
+            pass.set_pipeline(down_pipe);
             pass.set_bind_group(0, src_bg, &[dyn_offset]);
             pass.draw(0..3, 0..1);
         }
 
-        // 2. `L - 1` shader-combined `3×3` tent upsample passes (`U_{L-1} -> … -> U_1` in `up_views[0]`).
+        // 2. `L - 1` shader-combined upsample passes (`U_{L-1} -> … -> U_1` in `up_views[0]`).
         for (step, k) in (0..(levels - 1)).rev().enumerate() {
-            let dyn_offset = ((levels + step) as u32) * self.uniform_stride;
+            let dyn_offset = ((pre_passes + levels + step) as u32) * self.uniform_stride;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom up"),
                 timestamp_writes: timing.render_writes("gpu.bloom_up"),
@@ -1589,14 +2193,14 @@ impl BloomPipelines {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.up_mip_pipeline);
+            pass.set_pipeline(up_mip_pipe);
             pass.set_bind_group(0, &pyramid.up_bind_groups[k], &[dyn_offset]);
             pass.draw(0..3, 0..1);
         }
 
-        // 3. Optional `L`-th `3×3` tent upsample into full-resolution `[W_0, H_0]` `Rgba32Float`.
+        // 3. Optional `L`-th upsample into full-resolution `[W_0, H_0]` `Rgba32Float`.
         if let Some(out_view) = full_res_output {
-            let dyn_offset = ((2 * levels - 1) as u32) * self.uniform_stride;
+            let dyn_offset = ((pre_passes + 2 * levels - 1) as u32) * self.uniform_stride;
             let full_bg = pyramid.full_res_bind_group.as_ref().expect("built for L >= 2");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom up full"),
@@ -1613,7 +2217,7 @@ impl BloomPipelines {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.up_full_pipeline);
+            pass.set_pipeline(up_full_pipe);
             pass.set_bind_group(0, full_bg, &[dyn_offset]);
             pass.draw(0..3, 0..1);
         }
@@ -1624,8 +2228,8 @@ impl BloomPipelines {
 
     /// Uploads a linear RGB `input` image (`size = [width, height]`) to a temporary tracked
     /// `Rgba16Float` source texture, runs the full `2L`-pass GPU bloom pyramid into a temporary
-    /// tracked `Rgba16Float` destination texture, and reads back the GPU's full-resolution
-    /// `Rgba16Float` bloom output (`T-BLM1`..`T-BLM3`).
+    /// tracked `Rgba32Float` destination texture, and reads back the GPU's full-resolution bloom
+    /// output (`T-BLM1`..`T-BLM3`).
     ///
     /// # Errors
     /// When `levels` is outside `4..=7`, `input.len() != width * height`, or GPU read-back fails.
@@ -1636,6 +2240,26 @@ impl BloomPipelines {
         input: &[[f32; 3]],
         size: [u32; 2],
         weights: &[f32],
+        control: BloomControl,
+    ) -> Result<Vec<[f32; 3]>, String> {
+        self.evaluate_rgb_filtered(gpu, pyramid, input, size, weights, BloomFilter::Cod13, false, control)
+    }
+
+    /// Evaluates the GPU bloom pyramid for an arbitrary [`BloomFilter`] and optional binomial-5
+    /// prefilter (`T-BLM6`), reading back the full-resolution `Rgba32Float` output.
+    ///
+    /// # Errors
+    /// When `levels` is outside `4..=7`, `input.len() != width * height`, or GPU read-back fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_rgb_filtered(
+        &self,
+        gpu: &Gpu,
+        pyramid: &mut BloomPyramid,
+        input: &[[f32; 3]],
+        size: [u32; 2],
+        weights: &[f32],
+        filter: BloomFilter,
+        prefilter: bool,
         control: BloomControl,
     ) -> Result<Vec<[f32; 3]>, String> {
         let levels = weights.len();
@@ -1700,7 +2324,7 @@ impl BloomPipelines {
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bloom eval") });
         let mut inert_timing = crate::gpu_time::FrameTiming::inert();
-        self.encode(
+        self.encode_filtered(
             gpu,
             &mut encoder,
             pyramid,
@@ -1708,6 +2332,8 @@ impl BloomPipelines {
             &src_view,
             [w, h],
             weights,
+            filter,
+            prefilter,
             control,
             Some(&dst_view),
             &mut inert_timing,
@@ -1774,6 +2400,13 @@ pub struct BloomPyramid {
     generation: u64,
     size: [u32; 2],
     levels: usize,
+    prefilter_active: bool,
+    _prefilter_h: Option<TrackedTexture>,
+    prefilter_h_view: Option<wgpu::TextureView>,
+    prefilter_h_bg: Option<wgpu::BindGroup>,
+    _prefilter_v: Option<TrackedTexture>,
+    prefilter_v_view: Option<wgpu::TextureView>,
+    prefilter_v_down_bg: Option<wgpu::BindGroup>,
     _down_mips: Vec<TrackedTexture>,
     down_views: Vec<wgpu::TextureView>,
     down_src_bind_groups: Vec<wgpu::BindGroup>,
@@ -1793,6 +2426,13 @@ impl BloomPyramid {
             generation: 0,
             size: [0, 0],
             levels: 0,
+            prefilter_active: false,
+            _prefilter_h: None,
+            prefilter_h_view: None,
+            prefilter_h_bg: None,
+            _prefilter_v: None,
+            prefilter_v_view: None,
+            prefilter_v_down_bg: None,
             _down_mips: Vec::new(),
             down_views: Vec::new(),
             down_src_bind_groups: Vec::new(),
@@ -1814,9 +2454,22 @@ impl BloomPyramid {
         self.down_src_bind_groups.clear();
         self.down_views.clear();
         self._down_mips.clear();
+        self.prefilter_v_down_bg = None;
+        self.prefilter_v_view = None;
+        self._prefilter_v = None;
+        self.prefilter_h_bg = None;
+        self.prefilter_h_view = None;
+        self._prefilter_h = None;
+        self.prefilter_active = false;
         self.generation = 0;
         self.size = [0, 0];
         self.levels = 0;
+    }
+
+    /// Whether the full-resolution binomial-5 prefilter scratch textures are currently allocated.
+    #[must_use]
+    pub const fn has_prefilter(&self) -> bool {
+        self.prefilter_active
     }
 
     /// Monotonic generation ID of the current texture allocation (`0` when unallocated).
@@ -1844,10 +2497,26 @@ impl BloomPyramid {
         self.up_views.first().or_else(|| self.down_views.first())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure(&mut self, gpu: &Gpu, pipelines: &BloomPipelines, size: [u32; 2], levels: usize) {
+        self.ensure_with_prefilter(gpu, pipelines, size, levels, false);
+    }
+
+    pub(crate) fn ensure_with_prefilter(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &BloomPipelines,
+        size: [u32; 2],
+        levels: usize,
+        prefilter: bool,
+    ) {
         let size = [size[0].max(1), size[1].max(1)];
         let pipe_id = std::ptr::from_ref(pipelines).addr();
         if self.pipelines_id == pipe_id && self.size == size && self.levels == levels {
+            if self.prefilter_active == prefilter {
+                return;
+            }
+            self.sync_prefilter(gpu, pipelines, size, prefilter);
             return;
         }
         // Release previous textures before allocating the new chain so peak VRAM never holds two chains.
@@ -1927,6 +2596,51 @@ impl BloomPyramid {
         self.up_views = up_views;
         self.up_bind_groups = up_bgs;
         self.full_res_bind_group = full_res_bg;
+        self.sync_prefilter(gpu, pipelines, size, prefilter);
+    }
+
+    fn sync_prefilter(&mut self, gpu: &Gpu, pipelines: &BloomPipelines, size: [u32; 2], prefilter: bool) {
+        self.prefilter_v_down_bg = None;
+        self.prefilter_v_view = None;
+        self._prefilter_v = None;
+        self.prefilter_h_bg = None;
+        self.prefilter_h_view = None;
+        self._prefilter_h = None;
+        self.prefilter_active = prefilter;
+        if !prefilter {
+            return;
+        }
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let view_desc = wgpu::TextureViewDescriptor::default();
+        let make = |label: &str| {
+            tracked::texture(
+                gpu,
+                K::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage,
+                    view_formats: &[],
+                },
+            )
+        };
+        let tex_h = make("bloom prefilter h");
+        let view_h = tex_h.create_view(&view_desc);
+        let bg_h = pipelines.create_down_bind_group(gpu, "bloom prefilter h bg", &view_h);
+        let tex_v = make("bloom prefilter v");
+        let view_v = tex_v.create_view(&view_desc);
+        let bg_v = pipelines.create_down_bind_group(gpu, "bloom prefilter v bg", &view_v);
+        self._prefilter_h = Some(tex_h);
+        self.prefilter_h_view = Some(view_h);
+        self.prefilter_h_bg = Some(bg_h);
+        self._prefilter_v = Some(tex_v);
+        self.prefilter_v_view = Some(view_v);
+        self.prefilter_v_down_bg = Some(bg_v);
     }
 
     fn ensure_input_bind_group(
@@ -2473,5 +3187,280 @@ mod tests {
         let active =
             final_pass_msaa(&dark, [10.0; 3], &HdrPost { bloom_strength: 0.03, ..HdrPost::FORCED_IDENTITY });
         assert!(active[1] >= base[1] + 3, "active bloom=0.03 must lift dark veil: {base:?} -> {active:?}");
+    }
+
+    #[test]
+    fn t_blm6_dualk_and_high_wgsl_naga_and_cpu_parity_and_energy() {
+        // 1. WGSL validation and constant sync for dual Kawase + binomial-5 prefilter:
+        assert_eq!(validate_wgsl(BLOOM_WGSL), Ok(()));
+        let broken_dk = BLOOM_WGSL.replacen("fs_bloom_dualk_down", "fs_bloom_dualk_down_x", 1);
+        assert!(validate_wgsl(&broken_dk).is_ok()); // entry-point rename still parses cleanly
+        let broken_call = BLOOM_WGSL.replacen("bloom_f16_rne3(", "missing_bloom_f16_rne3(", 1);
+        assert!(validate_wgsl(&broken_call).is_err());
+        for sym in ["fs_bloom_binom5_h", "fs_bloom_binom5_v", "fs_bloom_dualk_down", "fs_bloom_dualk_up"] {
+            assert!(BLOOM_WGSL.contains(sym), "bloom.wgsl missing `{sym}`");
+        }
+        assert!(include_str!("hdr.wgsl").contains("hdr_bloom_dualk_up"));
+        assert!(include_str!("hdr.wgsl").contains("1.0 / 12.0"));
+
+        // 2. 0-ULP equivalence between `dualk_upsample_pixel_f32` and direct continuous `(u, v)`
+        //    8-tap dual Kawase formula across an asymmetric `19 x 15` RGB field:
+        let size = [19u32, 15u32];
+        let src_img: Vec<[f32; 3]> = (0..(19 * 15))
+            .map(|i| {
+                [
+                    ((i * 17 + 3) % 97) as f32 * 0.125,
+                    ((i * 31 + 7) % 89) as f32 * 0.0625,
+                    ((i * 43 + 11) % 83) as f32 * 0.25,
+                ]
+            })
+            .collect();
+        let bilinear_naive = |im: &[[f32; 3]], dims: [u32; 2], u: f32, v: f32| -> [f32; 3] {
+            let x = u - 0.5;
+            let y = v - 0.5;
+            let x0 = x.floor() as i32;
+            let y0 = y.floor() as i32;
+            let fx = x - (x0 as f32);
+            let fy = y - (y0 as f32);
+            let c00 = load_rgb_f32(im, dims, x0, y0, false, 0.0);
+            let c10 = load_rgb_f32(im, dims, x0 + 1, y0, false, 0.0);
+            let c01 = load_rgb_f32(im, dims, x0, y0 + 1, false, 0.0);
+            let c11 = load_rgb_f32(im, dims, x0 + 1, y0 + 1, false, 0.0);
+            std::array::from_fn(|c| {
+                c00[c] * ((1.0 - fx) * (1.0 - fy))
+                    + c10[c] * (fx * (1.0 - fy))
+                    + c01[c] * ((1.0 - fx) * fy)
+                    + c11[c] * (fx * fy)
+            })
+        };
+        for yd in 0..30 {
+            for xd in 0..38 {
+                let (u, v) = ((xd as f32 + 0.5) * 0.5, (yd as f32 + 0.5) * 0.5);
+                let s = |dx: f32, dy: f32| bilinear_naive(&src_img, size, u + dx, v + dy);
+                let ax = add3(add3(s(-1.0, 0.0), s(1.0, 0.0)), add3(s(0.0, -1.0), s(0.0, 1.0)));
+                let dg = add3(add3(s(-0.5, -0.5), s(0.5, -0.5)), add3(s(-0.5, 0.5), s(0.5, 0.5)));
+                let ref_dk = scale3(add3(ax, scale3(dg, 2.0)), 1.0 / 12.0);
+                assert_eq!(dualk_upsample_pixel_f32(&src_img, size, [xd, yd], false), ref_dk);
+            }
+        }
+
+        // 3. `Low` tier (`DualKawase`, L=4): interior energy (`f64`, `f32`, `f16`), `f16` vs `f32`
+        //    parity `<= 2^-10`, 3 px border non-gain, and failing controls:
+        let bound_rel = 2.0_f64.powi(-10);
+        let side4 = 256u32;
+        let mut imp4_f64 = vec![0.0_f64; (side4 * side4) as usize];
+        imp4_f64[(128 * side4 + 128) as usize] = 40.0;
+        let mut imp4_rgb = vec![[0.0_f32; 3]; (side4 * side4) as usize];
+        imp4_rgb[(128 * side4 + 128) as usize] = [40.0, 32.0, 24.0];
+
+        let w4 = resolve_psf_weights(BloomPsf::DEFAULT_POWER_LAW, 1080, 4).unwrap();
+        let w4_f64: Vec<f64> = {
+            let s: f64 = w4.iter().map(|&v| f64::from(v)).sum();
+            w4.iter().map(|&v| f64::from(v) / s).collect()
+        };
+        let dk_f64 = bloom_pyramid_with_filter_f64(
+            &imp4_f64,
+            [side4, side4],
+            &w4_f64,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::None,
+        );
+        let r_dk64 = dk_f64.iter().sum::<f64>() / 40.0;
+        assert!((r_dk64 - 1.0).abs() <= 1.0e-9, "Low DualKawase f64 energy: {r_dk64}");
+
+        let dk_f32 = bloom_pyramid_with_filter_f32(
+            &imp4_rgb,
+            [side4, side4],
+            &w4,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::None,
+        );
+        let r_dk32 = sum_green_f64(&dk_f32) / 32.0;
+        assert!((r_dk32 - 1.0).abs() <= 1.0e-6, "Low DualKawase f32 energy: {r_dk32}");
+
+        let dk_f16 = bloom_pyramid_with_filter_f16(
+            &imp4_rgb,
+            [side4, side4],
+            &w4,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::None,
+            false,
+        );
+        let r_dk16 = sum_green_f64(&dk_f16) / 32.0;
+        assert!((r_dk16 - 1.0).abs() <= bound_rel, "Low DualKawase f16 energy: {r_dk16}");
+        for (r, g) in dk_f32.iter().zip(dk_f16.iter()) {
+            for c in 0..3 {
+                let d = f64::from((g[c] - r[c]).abs());
+                if r[c] >= 1.0e-3 {
+                    assert!(d / f64::from(r[c]) <= bound_rel, "Low parity err {}", d / f64::from(r[c]));
+                }
+            }
+        }
+
+        // Low border non-gain vs ClampToEdge (>= 1.05x) & UnnormalisedAdditive (4.00x) controls:
+        let w4_uni = resolve_psf_weights(BloomPsf::uniform(4).unwrap(), 1080, 4).unwrap();
+        let mut border4 = vec![[0.0_f32; 3]; (side4 * side4) as usize];
+        border4[(128 * side4) as usize] = [1.0, 1.0, 1.0];
+        let dk_border_zero = bloom_pyramid_with_filter_f32(
+            &border4,
+            [side4, side4],
+            &w4_uni,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::None,
+        );
+        assert!(sum_green_f64(&dk_border_zero) < 0.75);
+        let dk_border_clamp = bloom_pyramid_with_filter_f32(
+            &border4,
+            [side4, side4],
+            &w4_uni,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::ClampToEdge,
+        );
+        assert!(
+            sum_green_f64(&dk_border_clamp) > 1.0,
+            "DualKawase ClampToEdge border control must exceed input (> 1.0), got {}",
+            sum_green_f64(&dk_border_clamp)
+        );
+        let dk_add = bloom_pyramid_with_filter_f32(
+            &imp4_rgb,
+            [side4, side4],
+            &w4_uni,
+            BloomFilter::DualKawase,
+            false,
+            BloomControl::UnnormalisedAdditive,
+        );
+        assert!((sum_green_f64(&dk_add) / 32.0 - 4.0).abs() <= 1.0e-4);
+
+        // 4. `High` tier (`binomial5 + Cod13`, L=7): interior energy on `2048^2` (`f64` & `f32`)
+        //    and `f16` parity + border non-gain on `256^2` + unprefiltered impulse-peak control:
+        let side7 = 2048u32;
+        let mut imp7_f64 = vec![0.0_f64; (side7 * side7) as usize];
+        imp7_f64[(1024 * side7 + 1024) as usize] = 40.0;
+        let mut imp7_rgb = vec![[0.0_f32; 3]; (side7 * side7) as usize];
+        imp7_rgb[(1024 * side7 + 1024) as usize] = [40.0, 32.0, 24.0];
+        let w7 = resolve_psf_weights(BloomPsf::DEFAULT_POWER_LAW, 1080, 7).unwrap();
+        let w7_f64: Vec<f64> = {
+            let s: f64 = w7.iter().map(|&v| f64::from(v)).sum();
+            w7.iter().map(|&v| f64::from(v) / s).collect()
+        };
+        let hi_f64 = bloom_pyramid_with_filter_f64(
+            &imp7_f64,
+            [side7, side7],
+            &w7_f64,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::None,
+        );
+        let r_hi64 = hi_f64.iter().sum::<f64>() / 40.0;
+        assert!((r_hi64 - 1.0).abs() <= 1.0e-9, "High f64 energy: {r_hi64}");
+        let hi_f32 = bloom_pyramid_with_filter_f32(
+            &imp7_rgb,
+            [side7, side7],
+            &w7,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::None,
+        );
+        let r_hi32 = sum_green_f64(&hi_f32) / 32.0;
+        assert!((r_hi32 - 1.0).abs() <= 1.0e-6, "High f32 energy: {r_hi32}");
+
+        // Compact L=7 `256 x 256` `f16` vs `f32` parity + prefiltered vs unprefiltered peak control:
+        let hi_small_f32 = bloom_pyramid_with_filter_f32(
+            &imp4_rgb,
+            [side4, side4],
+            &w7,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::None,
+        );
+        let hi_small_f16 = bloom_pyramid_with_filter_f16(
+            &imp4_rgb,
+            [side4, side4],
+            &w7,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::None,
+            false,
+        );
+        for (r, g) in hi_small_f32.iter().zip(hi_small_f16.iter()) {
+            for c in 0..3 {
+                let d = f64::from((g[c] - r[c]).abs());
+                if r[c] >= 1.0e-3 {
+                    assert!(d / f64::from(r[c]) <= bound_rel, "High parity err {}", d / f64::from(r[c]));
+                }
+            }
+        }
+        let no_pre_f32 = bloom_pyramid_with_filter_f32(
+            &imp4_rgb,
+            [side4, side4],
+            &w7,
+            BloomFilter::Cod13,
+            false,
+            BloomControl::None,
+        );
+        let c_idx = (128 * side4 + 128) as usize;
+        let peak_rel_diff = (no_pre_f32[c_idx][0] - hi_small_f32[c_idx][0]).abs() / hi_small_f32[c_idx][0];
+        assert!(peak_rel_diff > 0.10, "prefilter control peak diff {peak_rel_diff:.3} must exceed 10%");
+
+        // High 3 px border non-gain vs ClampToEdge (>= 1.05x) control (`L=6` uniform):
+        let w6_uni = resolve_psf_weights(BloomPsf::uniform(6).unwrap(), 1080, 6).unwrap();
+        let mut border_hi = vec![[0.0_f32; 3]; (side4 * side4) as usize];
+        border_hi[(128 * side4 + 3) as usize] = [1.0, 1.0, 1.0];
+        let hi_border_zero = bloom_pyramid_with_filter_f32(
+            &border_hi,
+            [side4, side4],
+            &w6_uni,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::None,
+        );
+        assert!(sum_green_f64(&hi_border_zero) < 0.90);
+        let hi_border_clamp = bloom_pyramid_with_filter_f32(
+            &border_hi,
+            [side4, side4],
+            &w6_uni,
+            BloomFilter::Cod13,
+            true,
+            BloomControl::ClampToEdge,
+        );
+        assert!(
+            sum_green_f64(&hi_border_clamp) >= 1.05,
+            "High ClampToEdge 3 px control must gain >= 1.05, got {}",
+            sum_green_f64(&hi_border_clamp)
+        );
+    }
+
+    #[test]
+    fn t_blm6d_swim_standard_and_high_within_caps_and_box_control() {
+        let size = [256u32, 256u32];
+        let w6_uni = resolve_psf_weights(BloomPsf::uniform(6).unwrap(), 1080, 6).unwrap();
+        let w7_pow = resolve_psf_weights(BloomPsf::DEFAULT_POWER_LAW, 1080, 7).unwrap();
+
+        let swim_std = bloom_swim_f32(size, &w6_uni, BloomFilter::Cod13, false, BloomControl::None);
+        let swim_high_6 = bloom_swim_f32(size, &w6_uni, BloomFilter::Cod13, true, BloomControl::None);
+        let swim_high_7 = bloom_swim_f32(size, &w7_pow, BloomFilter::Cod13, true, BloomControl::None);
+        let swim_box = bloom_box_swim_f32(size, &w6_uni);
+
+        println!(
+            "T-BLM6d swim CPU: std_6={:.2}%, high_6={:.2}%, high_7_pow={:.2}%, box_6={:.2}%",
+            swim_std * 100.0,
+            swim_high_6 * 100.0,
+            swim_high_7 * 100.0,
+            swim_box * 100.0
+        );
+        assert!(swim_std <= 0.06, "standard swim {:.4} > 6.0%", swim_std * 100.0);
+        assert!(swim_high_6 <= 0.045, "high (6-lvl uniform) swim {:.4} > 4.5%", swim_high_6 * 100.0);
+        assert!(swim_high_7 <= 0.045, "high (7-lvl power-law) swim {:.4} > 4.5%", swim_high_7 * 100.0);
+        assert!(swim_box >= 0.40, "2x2 box swim control {:.4} < 40%", swim_box * 100.0);
+
+        let b_std = pyramid_with_prefilter_byte_size([1920, 1080], 6, false);
+        let b_high = pyramid_with_prefilter_byte_size([1920, 1080], 7, true);
+        assert_eq!(b_std, pyramid_byte_size([1920, 1080], 6));
+        assert_eq!(b_high - pyramid_byte_size([1920, 1080], 7), 2 * 8 * 1920 * 1080);
     }
 }
