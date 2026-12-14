@@ -11,13 +11,17 @@
 //! - **Portable bit-exact arithmetic**: uses only `+`, `-`, `*`, `/` and `sqrt` of `f64` together
 //!   with [`crate::air::AirMedium`] and [`crate::panning`].
 
+use std::sync::Arc;
+
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, ControlTick,
-    DEFAULT_RAMP_SAMPLES, DelayKind, GainLaw, MAX_DELAY_SAMPLES, MIN_DISTANCE_M, RenderConfig,
-    SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams, TickSnapshot,
+    AIR_DENSITY_KG_M3, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
+    BinauralSpatialiser, ControlTick, DEFAULT_RAMP_SAMPLES, DelayKind, GainLaw, HrtfInterpolation, HrtfSet,
+    MAX_DELAY_SAMPLES, MIN_DISTANCE_M, RenderConfig, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams,
+    TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
+    default_hrtf_set, listener_local_direction,
     panning::{
         CENTRE_EAR_GAIN, SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains,
         head_shadow_itd_bias_seconds, lateral_coordinate, woodworth_itd_seconds,
@@ -276,6 +280,13 @@ impl DirectConfig {
         if self.sample_rate_hz == 0 {
             return Err(AudioError::InvalidSampleRate { sample_rate_hz: self.sample_rate_hz });
         }
+        if matches!(self.spatial_mode, SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_))
+            && self.sample_rate_hz != SAMPLE_RATE_HZ
+        {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "HRTF and ambisonic spatialisation require 48 000 Hz sample rate",
+            });
+        }
         if self.max_delay_samples > MAX_DELAY_SAMPLES {
             return Err(AudioError::DelayTooLong {
                 requested_samples: self.max_delay_samples,
@@ -323,21 +334,68 @@ impl DirectConfig {
     }
 }
 
-/// Stateless `R1` control-plane evaluator turning world trajectories into per-tick
+/// Stateless `R1`–`R4` control-plane evaluator turning world trajectories into per-tick
 /// [`TickSnapshot`]s for [`crate::AudioRenderer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DirectModel {
     config: DirectConfig,
+    hrtf: Option<Arc<HrtfSet>>,
+    diffuse_send: f64,
 }
 
 impl DirectModel {
-    /// Validates `config` and constructs a [`DirectModel`].
+    /// Validates `config` and constructs a [`DirectModel`] (attaching [`default_hrtf_set`] when
+    /// `config.spatial_mode` uses HRTF or ambisonic spatialisation).
     ///
     /// # Errors
     /// Propagates any [`AudioError`] from [`DirectConfig::validate`].
     pub fn try_new(config: DirectConfig) -> Result<Self, AudioError> {
         config.validate()?;
-        Ok(Self { config })
+        let hrtf = match config.spatial_mode {
+            SpatialMode::Hrtf(_) => Some(default_hrtf_set()),
+            SpatialMode::AmbisonicDirect(_) => {
+                let _ = crate::default_ambisonic_decoders();
+                Some(default_hrtf_set())
+            }
+            SpatialMode::WoodworthHeadShadow | SpatialMode::EqualPower | SpatialMode::WoodworthNoShelf => {
+                None
+            }
+        };
+        Ok(Self { config, hrtf, diffuse_send: 0.0 })
+    }
+
+    /// Validates `config` and constructs a [`DirectModel`] bound to a caller-supplied `48 000 Hz`
+    /// [`HrtfSet`] (`SA-5` custom / resampled KEMAR or planted-control datasets).
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `config` fails validation, `hrtf.sample_rate_hz() !=
+    /// config.sample_rate_hz`, or `config.spatial_mode` requests an [`crate::AmbisonicOrder`] that
+    /// `hrtf` has too few distinct directions to support.
+    pub fn try_with_hrtf(config: DirectConfig, hrtf: Arc<HrtfSet>) -> Result<Self, AudioError> {
+        config.validate()?;
+        if hrtf.sample_rate_hz() != config.sample_rate_hz {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "HrtfSet sample rate does not match DirectConfig sample_rate_hz",
+            });
+        }
+        if let SpatialMode::AmbisonicDirect(order) = config.spatial_mode {
+            crate::AmbisonicDecoder::fit_from_hrtf(&hrtf, order, crate::DEFAULT_SH_RIDGE_LAMBDA)?;
+        }
+        Ok(Self { config, hrtf: Some(hrtf), diffuse_send: 0.0 })
+    }
+
+    /// Sets the linear diffuse-field ambisonic send gain (`>= 0.0`, `0.0` default) stamped onto
+    /// emitted [`BinauralParams`] for `R3` / `SA-7` diffuse-bus rendering.
+    #[must_use]
+    pub fn with_diffuse_send(mut self, diffuse_send: f64) -> Self {
+        self.diffuse_send = if diffuse_send.is_finite() && diffuse_send > 0.0 { diffuse_send } else { 0.0 };
+        self
+    }
+
+    /// Attached [`HrtfSet`], if any.
+    #[must_use]
+    pub fn hrtf(&self) -> Option<&Arc<HrtfSet>> {
+        self.hrtf.as_ref()
     }
 
     /// Active [`DirectConfig`].
@@ -452,7 +510,16 @@ impl DirectModel {
                     SpatialMode::WoodworthNoShelf => {
                         woodworth_itd_seconds(u_k, self.config.head_radius_m, c) * sr
                     }
-                    SpatialMode::EqualPower => 0.0,
+                    SpatialMode::Hrtf(HrtfInterpolation::TimeAligned) => {
+                        let local_dir_k =
+                            listener_local_direction(listener_poses[k], sol.direction_to_source);
+                        self.hrtf
+                            .as_deref()
+                            .map_or(0.0, |set| set.interpolated_excess_itd_samples(local_dir_k))
+                    }
+                    SpatialMode::EqualPower
+                    | SpatialMode::Hrtf(HrtfInterpolation::Nearest)
+                    | SpatialMode::AmbisonicDirect(_) => 0.0,
                 };
             }
 
@@ -471,6 +538,7 @@ impl DirectModel {
             let rep = mid_sol.expect("BLOCKS_PER_TICK / 2 visited");
             let mid_pose = listener_poses[BLOCKS_PER_TICK / 2];
             let u_mid = lateral_coordinate(mid_pose, rep.direction_to_source);
+            let dir_listener = listener_local_direction(mid_pose, rep.direction_to_source);
 
             let band_gains = if self.config.enable_air_absorption {
                 self.config.air.band_air_absorption_gains(rep.clamped_distance_m)
@@ -485,6 +553,17 @@ impl DirectModel {
                     let pan_turns = (u_mid + 1.0) * 0.125;
                     let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
                     ([left_w; 3], [right_w; 3])
+                }
+                SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_) => ([1.0; 3], [1.0; 3]),
+            };
+
+            let spatialiser = match self.config.spatial_mode {
+                SpatialMode::WoodworthHeadShadow
+                | SpatialMode::WoodworthNoShelf
+                | SpatialMode::EqualPower => BinauralSpatialiser::HeadShadowShelf,
+                SpatialMode::Hrtf(interpolation) => BinauralSpatialiser::Hrtf { dir_listener, interpolation },
+                SpatialMode::AmbisonicDirect(order) => {
+                    BinauralSpatialiser::AmbisonicDirect { dir_listener, order }
                 }
             };
 
@@ -501,6 +580,8 @@ impl DirectModel {
                     distance_gain_knots,
                     left_shelf_gains,
                     right_shelf_gains,
+                    spatialiser,
+                    diffuse_send: self.diffuse_send,
                 }),
             });
         }
