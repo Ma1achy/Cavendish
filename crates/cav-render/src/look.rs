@@ -8,10 +8,11 @@
 
 use std::borrow::Cow;
 
+use cav_sim::look::{PostQuality, PostSpec};
 use cav_sim::{DrawStyle, SceneSpec, ViewSpec};
 
 /// What a pane's draw does with the look, decided once a frame on the CPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedLook {
     /// Whether surfaces take the key light (`base * (0.38 + 0.62 n·l)`); the draw style `Shaded`
     /// today, in every look.
@@ -41,6 +42,9 @@ pub struct ResolvedLook {
     /// `32 × 32 × 32` froxel volume and per-channel transmittance (`TASK-S21-29`,
     /// [`crate::aerial`]): only in a lit (`Shaded`) draw and a look with `aerial_perspective` on.
     pub aerial_perspective: bool,
+    /// Post-processing settings (`TASK-S21-21`, [`PostSpec`]): only in a lit (`Shaded`) draw,
+    /// never in the data look (`is_data_layers()`), and `None` when `quality == PostQuality::Off`.
+    pub post: Option<PostSpec>,
 }
 
 impl ResolvedLook {
@@ -49,6 +53,11 @@ impl ResolvedLook {
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
         let look = view.look.unwrap_or_default();
+        let post = if key_light && !look.is_data_layers() {
+            look.post.filter(|p| p.quality != PostQuality::Off)
+        } else {
+            None
+        };
         Self {
             key_light,
             emitter_light: key_light && look.emitter_light,
@@ -57,6 +66,7 @@ impl ResolvedLook {
             voxel_colour: look.voxel_colour,
             sky: key_light && look.sky,
             aerial_perspective: key_light && look.aerial_perspective,
+            post,
         }
     }
 }
@@ -88,16 +98,35 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
     let resolved = with_scene_look(view, scene);
     let r = ResolvedLook::of(&resolved);
-    if !world_drawn || !(r.emitter_light || r.ambient_occlusion || r.daylight || r.aerial_perspective) {
+    let post_on = r.post.is_some_and(|p| p.is_active());
+    if !world_drawn
+        || !(r.emitter_light || r.ambient_occlusion || r.daylight || r.aerial_perspective || post_on)
+    {
         return None;
     }
     resolved.look.unwrap_or_default().badge(world_colour_map(view))
 }
 
+/// The `post:` badge for a pane (`"post: bloom 0.03, exposure +0.0 EV, quality standard"`),
+/// shown whenever the HDR/post route is active on a shaded beauty pane (`TASK-S21-21`,
+/// `docs/research/bloom-and-post.md` §4.1), regardless of whether a colour map is shown.
+#[must_use]
+pub fn post_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    ResolvedLook::of(&resolved).post.and_then(|p| p.badge())
+}
+
+/// [`post_badge`] with reached cap notes (`"post: ...; capped (frame time)"`).
+#[must_use]
+pub fn post_badge_with_caps(view: &ViewSpec, scene: &SceneSpec, caps: &[&str]) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    ResolvedLook::of(&resolved).post.and_then(|p| p.badge_with_caps(caps))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cav_sim::look::LookSpec;
+    use cav_sim::look::{BloomSpec, LookSpec, PostQuality, PostSpec};
     use cav_sim::{NamedView, Projection, SceneSpec};
 
     fn view(style: DrawStyle, look: LookSpec) -> ViewSpec {
@@ -119,6 +148,7 @@ mod tests {
             assert!(!r.voxel_colour, "{style:?}");
             assert!(!r.sky, "{style:?}");
             assert!(!r.aerial_perspective, "{style:?}");
+            assert_eq!(r.post, None, "{style:?}");
         }
     }
 
@@ -141,6 +171,10 @@ mod tests {
         let mut aerial_only = v.clone();
         aerial_only.look = Some(LookSpec { aerial_perspective: true, ..LookSpec::data() });
         assert!(badge(&aerial_only, &scene, true).is_some(), "aerial perspective shifts surface colours");
+        let mut sky_plus_post = v.clone();
+        sky_plus_post.look = Some(LookSpec { sky: true, post: Some(PostSpec::beauty()), ..LookSpec::data() });
+        let post_lit_badge = badge(&sky_plus_post, &scene, true).expect("active post shifts colours");
+        assert!(post_lit_badge.contains("post"), "{post_lit_badge}");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();
@@ -161,6 +195,58 @@ mod tests {
         assert_eq!(badge(&follows, &scene, true), None);
         scene.look = LookSpec::beauty();
         assert!(badge(&follows, &scene, true).is_some());
+    }
+
+    /// `T-LOOK1d`: `post_badge` emits the golden `post: ...` string on shaded beauty panes even
+    /// with no colour map shown, follows `scene.look` when `view.look` is `None`, and is refused
+    /// on data layers, non-`Shaded` styles, `PostQuality::Off`, and inactive post.
+    #[test]
+    fn t_look1d_post_badge_golden_and_controls() {
+        let mut scene = SceneSpec::room();
+        let beauty_plain = view(DrawStyle::Shaded, LookSpec::beauty());
+        assert_eq!(
+            post_badge(&beauty_plain, &scene).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard")
+        );
+        assert_eq!(
+            post_badge_with_caps(&beauty_plain, &scene, &["capped (frame time)"]).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard; capped (frame time)")
+        );
+
+        // Controls: data look, unvalidated data+post, non-Shaded styles, Off quality, and
+        // zero-strength/zero-EV all emit `None`.
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, LookSpec::data()), &scene), None);
+        let unvalidated_data_post =
+            view(DrawStyle::Shaded, LookSpec { post: Some(PostSpec::beauty()), ..LookSpec::data() });
+        assert_eq!(ResolvedLook::of(&unvalidated_data_post).post, None);
+        assert_eq!(post_badge(&unvalidated_data_post, &scene), None);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert_eq!(post_badge(&view(style, LookSpec::beauty()), &scene), None, "{style:?}");
+        }
+        let off_quality = LookSpec {
+            post: Some(PostSpec { quality: PostQuality::Off, ..PostSpec::beauty() }),
+            ..LookSpec::beauty()
+        };
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, off_quality), &scene), None);
+        let inert = LookSpec {
+            post: Some(PostSpec {
+                exposure_ev: 0.0,
+                bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
+                quality: PostQuality::Standard,
+            }),
+            ..LookSpec::beauty()
+        };
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, inert), &scene), None);
+
+        // Scene look inheritance:
+        let mut inherits = beauty_plain.clone();
+        inherits.look = None;
+        assert_eq!(post_badge(&inherits, &scene), None);
+        scene.look = LookSpec::beauty();
+        assert_eq!(
+            post_badge(&inherits, &scene).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard")
+        );
     }
 
     /// A pane with no look of its own takes the scene's; its own wins; the data scene copies

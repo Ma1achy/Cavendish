@@ -278,15 +278,17 @@ fn gpu_sky3_atmosphere_and_analytic_sky_match_cpu_f32_twin_within_two_srgb_codes
     let mut views = Vec::new();
     // 1. Perspective views looking South (horizon + elevation sweep), East (cross-sun azimuth
     //    sweep), Bottom (straight up at zenith pole `[0, 0, +1]`), and pitched up toward the sun.
+    // Scope out `post` (bloom, TASK-S21-21) so `SKY-3` checks the raw sky dome pixels against the CPU twin.
+    let sky_beauty = LookSpec { post: None, ..LookSpec::beauty() };
     for named in [NamedView::South, NamedView::East, NamedView::Bottom] {
         let mut v = ViewSpec::framing(&scene, named, Projection::Perspective, DrawStyle::Shaded);
-        v.look = Some(LookSpec::beauty());
+        v.look = Some(sky_beauty);
         views.push((format!("persp-{named:?}-beauty"), v, true));
     }
     let mut sunward = ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
     sunward.yaw = 220.0;
     sunward.pitch = -30.0; // looking 30 deg above the horizon toward the SW sun
-    sunward.look = Some(LookSpec::beauty());
+    sunward.look = Some(sky_beauty);
     views.push(("persp-sunward-beauty".to_owned(), sunward.clone(), true));
 
     // Un-tonemapped `sky`-only custom look (`daylight: false, sky: true`).
@@ -297,7 +299,7 @@ fn gpu_sky3_atmosphere_and_analytic_sky_match_cpu_f32_twin_within_two_srgb_codes
     // 2. Orthographic view (parallel rays along `camera.forward`).
     let mut ortho_east =
         ViewSpec::framing(&scene, NamedView::East, Projection::Orthographic, DrawStyle::Shaded);
-    ortho_east.look = Some(LookSpec::beauty());
+    ortho_east.look = Some(sky_beauty);
     views.push(("ortho-east-beauty".to_owned(), ortho_east, true));
 
     for samples in [1_u32, 4_u32] {
@@ -360,7 +362,7 @@ fn gpu_sky3_atmosphere_and_analytic_sky_match_cpu_f32_twin_within_two_srgb_codes
     let renderer = Renderer::new(&gpu);
     let mut ctrl_view =
         ViewSpec::framing(&scene, NamedView::North, Projection::Perspective, DrawStyle::Shaded);
-    ctrl_view.look = Some(LookSpec::beauty());
+    ctrl_view.look = Some(sky_beauty);
     let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
     let cam = Camera::for_scene(&ctrl_view, aspect, &scene, true);
     let sky_cam = SkyCamera::of(&cam, SIZE, DEFAULT_OBSERVER_HEIGHT_M);
@@ -394,7 +396,7 @@ fn gpu_sky3_atmosphere_and_analytic_sky_match_cpu_f32_twin_within_two_srgb_codes
         let mut sg = renderer.sky_gpu().lock().unwrap();
         sg.sky = Sky::default();
     }
-    let no_sky_view = ViewSpec { look: Some(LookSpec { sky: false, ..LookSpec::beauty() }), ..ctrl_view };
+    let no_sky_view = ViewSpec { look: Some(LookSpec { sky: false, ..sky_beauty }), ..ctrl_view };
     let no_sky_rgba = render_world(&gpu, &renderer, &scene, None, &no_sky_view);
     let got_top = pixel_rgb(&no_sky_rgba, SIZE[0], SIZE[0] / 2, 8);
     let want_top = encode_srgb8_rgb(default_sky.sample_finished(
@@ -417,14 +419,15 @@ fn gpu_sky3_opaque_foreground_and_msaa_silhouettes_preserve_geometry_and_zero_sk
     let scene = empty_sky_scene();
     let world = cube_frame();
 
+    let sky_only_beauty = LookSpec { post: None, ..LookSpec::beauty() };
     let mut view_with_sky =
         ViewSpec::framing(&SceneSpec::room(), NamedView::East, Projection::Perspective, DrawStyle::Shaded);
     view_with_sky.target = [4.0, 4.0, 4.0];
     view_with_sky.distance = 22.0;
-    view_with_sky.look = Some(LookSpec::beauty());
+    view_with_sky.look = Some(sky_only_beauty);
 
     let view_no_sky =
-        ViewSpec { look: Some(LookSpec { sky: false, ..LookSpec::beauty() }), ..view_with_sky.clone() };
+        ViewSpec { look: Some(LookSpec { sky: false, ..sky_only_beauty }), ..view_with_sky.clone() };
 
     let rgba_sky = render_world(&gpu, &renderer, &scene, Some(&world), &view_with_sky);
     let rgba_no_sky = render_world(&gpu, &renderer, &scene, Some(&world), &view_no_sky);

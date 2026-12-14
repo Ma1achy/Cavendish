@@ -176,7 +176,9 @@ fn gpu_the_beauty_look_is_the_cpu_twin() {
     let albedo = ALBEDO.map(decode);
     let mut seen = Vec::new();
     for (named, normal) in FACES {
-        let beauty = picture(&gpu, &renderer, &view(named, DrawStyle::Shaded, Some(LookSpec::beauty())));
+        // Scope out `post` (bloom, TASK-S21-21) so `daylight` is checked directly against `Daylight::BEAUTY.shade`.
+        let beauty_no_post = LookSpec { post: None, ..LookSpec::beauty() };
+        let beauty = picture(&gpu, &renderer, &view(named, DrawStyle::Shaded, Some(beauty_no_post)));
         let want = encode3(Daylight::BEAUTY.shade(albedo, normal, DISTANCE));
         assert!(
             within(middle(&beauty), want, 2),
