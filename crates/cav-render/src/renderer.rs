@@ -526,8 +526,10 @@ pub struct Renderer {
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
-    /// Post-effect configuration for the beauty look's `Rgba16Float` HDR route (`TASK-S21-17`).
-    hdr_post: std::sync::Mutex<crate::hdr::HdrPost>,
+    /// Optional explicit post-effect override for the beauty look's `Rgba16Float` HDR route
+    /// (`TASK-S21-17`). When `None` (the default), [`Self::draw`] resolves [`crate::hdr::HdrPost`]
+    /// from the pane's [`crate::look::ResolvedLook::post`].
+    hdr_post: std::sync::Mutex<Option<crate::hdr::HdrPost>>,
     /// Lazily compiled `Rgba16Float` pipelines (`None` until a pane enters the HDR route).
     hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
@@ -684,7 +686,7 @@ impl Renderer {
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
-            hdr_post: std::sync::Mutex::new(crate::hdr::HdrPost::OFF),
+            hdr_post: std::sync::Mutex::new(None),
             hdr_gpu: std::sync::Mutex::new(None),
             post_note: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
@@ -756,16 +758,25 @@ impl Renderer {
         self.draw_with_world(gpu, target, &frame, true)
     }
 
-    /// Sets the beauty look's post-effect configuration (`TASK-S21-17`, [`crate::hdr::HdrPost`]).
-    /// Defaults to [`crate::hdr::HdrPost::OFF`], where every pane skips the HDR route.
+    /// Sets an explicit post-effect override for the beauty look's `Rgba16Float` HDR route
+    /// (`TASK-S21-17`, [`crate::hdr::HdrPost`]), overriding `LookSpec::post` until
+    /// [`Self::clear_hdr_post`] is called.
     pub fn set_hdr_post(&self, post: crate::hdr::HdrPost) {
-        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = post;
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(post);
     }
 
-    /// Current post-effect configuration ([`crate::hdr::HdrPost`]).
+    /// Clears any explicit [`Self::set_hdr_post`] override so each pane uses its own `LookSpec::post`.
+    pub fn clear_hdr_post(&self) {
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Current explicit post-effect override (or [`crate::hdr::HdrPost::OFF`] when driven by `LookSpec::post`).
     #[must_use]
     pub fn hdr_post(&self) -> crate::hdr::HdrPost {
-        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.hdr_post
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(crate::hdr::HdrPost::OFF)
     }
 
     /// Returns `Some((size, levels))` when this renderer currently holds an allocated shared
@@ -794,6 +805,8 @@ impl Renderer {
     /// - [`crate::hdr::HdrRouteError::DataLookRefused`] when `frame` resolves to the data look.
     /// - [`crate::hdr::HdrRouteError::UnshadedStyleRefused`] when `frame.view.style` is not
     ///   `DrawStyle::Shaded`.
+    /// - [`crate::hdr::HdrRouteError::InvalidExposure`] or
+    ///   [`crate::hdr::HdrRouteError::InvalidBloomStrength`] when `hdr_post` carries invalid data.
     /// - [`crate::hdr::HdrRouteError::AdapterUnsupported`] when the adapter lacks `Rgba16Float`
     ///   support at this renderer's sample count.
     /// - [`crate::hdr::HdrRouteError::SampleCountMismatch`] or [`crate::hdr::HdrRouteError::Gpu`]
@@ -804,7 +817,17 @@ impl Renderer {
         target: &PaneTarget,
         frame: Frame<'_>,
     ) -> Result<(), crate::hdr::HdrRouteError> {
-        let mut post = self.hdr_post();
+        let mut post = if let Some(override_post) =
+            *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            override_post
+        } else {
+            let world_view = crate::look::with_scene_look(frame.view, frame.scene);
+            match crate::look::ResolvedLook::of(&world_view).post {
+                Some(spec) => crate::hdr::HdrPost::from_spec(spec)?,
+                None => crate::hdr::HdrPost::OFF,
+            }
+        };
         if !post.is_active() {
             post.forced = true;
         }
@@ -859,7 +882,17 @@ impl Renderer {
         let effective_look = world_view.look.unwrap_or_default();
         let resolved_look = crate::look::ResolvedLook::of(&world_view);
 
-        let post = explicit_hdr.unwrap_or_else(|| self.hdr_post());
+        let post = if let Some(demanded) = explicit_hdr {
+            demanded
+        } else if let Some(override_post) =
+            *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            override_post
+        } else if let Some(spec) = resolved_look.post {
+            crate::hdr::HdrPost::from_spec(spec)?
+        } else {
+            crate::hdr::HdrPost::OFF
+        };
         let use_hdr_route = if let Some(demanded) = explicit_hdr {
             crate::hdr::validate_hdr_pane(frame.view.style, effective_look, &demanded)?;
             let supported = demanded.control != HdrControl::ForceUnavailable
@@ -872,7 +905,7 @@ impl Renderer {
             true
         } else if !post.is_active() {
             false
-        } else if (effective_look.is_data() || frame.view.style != DrawStyle::Shaded)
+        } else if (effective_look.is_data_layers() || frame.view.style != DrawStyle::Shaded)
             && post.control != HdrControl::BypassDataRefusal
         {
             // Every data pane and non-`Shaded` draw style skips the HDR route (`TASK-S21-17`).

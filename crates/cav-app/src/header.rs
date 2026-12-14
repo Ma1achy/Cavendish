@@ -634,10 +634,27 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
             {
                 notes.extend(voxels.notes.iter().cloned());
             }
-            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06).
+            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06, S21-21).
             if let Ok(frame) = shell.engine.frame(pane) {
                 let world_drawn = frame.world.is_some_and(|w| w.grid.is_some());
                 notes.extend(cav_render::look::badge(frame.view, frame.scene, world_drawn));
+                if !notes.iter().any(|n| n.starts_with("post: unavailable")) {
+                    let cap_strings: Vec<String> = notes
+                        .iter()
+                        .filter_map(|n| {
+                            n.strip_prefix("post: ").filter(|s| s.starts_with("capped")).map(str::to_owned)
+                        })
+                        .collect();
+                    let caps: Vec<&str> = cap_strings.iter().map(String::as_str).collect();
+                    if let Some(post_line) =
+                        cav_render::look::post_badge_with_caps(frame.view, frame.scene, &caps)
+                    {
+                        if !caps.is_empty() {
+                            notes.retain(|n| !n.starts_with("post: capped"));
+                        }
+                        notes.push(post_line);
+                    }
+                }
             }
         }
         PaneContent::Signal | PaneContent::Periodogram => match shell.engine.signal() {

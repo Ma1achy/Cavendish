@@ -324,7 +324,13 @@
 # +4 quick tests in cav-audio: quick 2075 + 4 = 2079.
 # TASK-S21-19 (Rgba16Float bloom pyramid, NNLS PSF solver, in-shader RNE upsample combine):
 # +5 quick tests in cav-render::bloom::tests: quick 2079 + 5 = 2084.
-quick 2084
+# TASK-S6-31 (tree-rig generator, per-part broadleaf materials, turned graded-density reads):
+# +8 quick tests in cav-sim::tree_rig + 3 in cav-core (graded/kernel): quick 2084 + 11 = 2095.
+# TASK-S21-18 (exposure as data, PostExposure -24..+24 EV, T-EXP1):
+# +3 quick tests in cav-render::hdr::tests: quick 2095 + 3 = 2098.
+# TASK-S21-21 (PostSpec in LookSpec, schema, badge, data-look refusal, T-LOOK1):
+# +3 quick in cav-sim + 2 in cav-render + 1 in cav-app: quick 2098 + 6 = 2104.
+quick 2104
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -365,7 +371,11 @@ quick 2084
 # gpu 157 + 4 = 161.
 # TASK-S21-19 (4 GPU bloom-pyramid tests in cav-render/tests/gpu_bloom.rs):
 # gpu 161 + 4 = 165.
-gpu 165
+# TASK-S21-18 (3 GPU exposure tests in cav-render/tests/gpu_exp.rs):
+# gpu 165 + 3 = 168.
+# TASK-S21-21 (2 GPU PostSpec look tests in cav-render/tests/gpu_post_look.rs):
+# gpu 168 + 2 = 170.
+gpu 170
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

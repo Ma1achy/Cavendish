@@ -1529,6 +1529,7 @@ impl SceneSpec {
             let poses = crate::Poses::try_new(self).map_err(SpecError)?;
             poses.check(self.duration).map_err(SpecError)?;
         }
+        self.look.validate_at("look").map_err(SpecError)?;
         crate::folders::validate(self)
     }
 

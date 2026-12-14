@@ -381,9 +381,9 @@ fn missing_elastic_constants_and_bad_acoustic_specs_are_refused_by_name() {
 
 #[test]
 fn library_entries_surface_absorption_schema_and_gravity_invariance_hold() {
-    // 1. Every one of the 16 library entries is valid and carries acoustic data + source.
+    // 1. Every one of the 20 library entries is valid and carries acoustic data + source.
     let all = library();
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 20);
     assert_eq!(materials::validate(all), Ok(()));
     for m in all {
         assert!(m.source.as_deref().is_some_and(|s| !s.trim().is_empty()), "{} lacks source", m.label);
