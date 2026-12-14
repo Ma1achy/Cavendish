@@ -172,6 +172,7 @@ fn turned_box_scene() -> (SceneSpec, ViewSpec, VoxelFrame) {
 fn gpu_hdr0_no_post_is_byte_identical_across_golden_scenes_and_allocates_zero_hdr_targets() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
+    renderer.set_hdr_post(HdrPost::OFF);
     assert_eq!(renderer.hdr_post(), HdrPost::OFF);
 
     // 1. Anchored golden PNG (`turned-box-60.png`, 800 x 600) must match byte for byte.
@@ -384,6 +385,7 @@ fn emitter_step_world() -> WorldFrame {
 fn gpu_t_hdr2_emitter_msaa_edge_matches_display_route_within_two_codes_and_resolves_plain_average() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
+    renderer.set_hdr_post(HdrPost::OFF);
     set_daylight(
         &renderer,
         Daylight {
@@ -501,6 +503,7 @@ fn gpu_t_hdr2_emitter_msaa_edge_matches_display_route_within_two_codes_and_resol
 fn gpu_hdr3_data_pane_refusal_format_fallback_badge_and_eight_cycle_memory_ledger() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::new(&gpu);
+    renderer.set_hdr_post(HdrPost::OFF);
     let wb = dev::world_box();
     let wb_world = small_world_frame(&wb);
 

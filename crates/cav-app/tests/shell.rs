@@ -1759,3 +1759,45 @@ fn a_mixed_array_has_lanes_of_each_tower_s_own_shots() {
         "{caption}"
     );
 }
+
+#[test]
+fn t_look1d_header_warnings_show_post_and_lit_badges() {
+    let mut rig = Rig::new([1280, 720]);
+    rig.shell.run("load world-box").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty(), "data look emits no post/lit badge");
+
+    rig.shell.run("lighting beauty").unwrap();
+    let beauty_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert_eq!(
+        beauty_notes,
+        vec!["post: bloom 0.03, exposure +0.0 EV, quality standard".to_owned()],
+        "beauty look emits post badge even without colour map"
+    );
+
+    // Turning on a colour map adds the `lit:` badge listing `post` alongside the other layers.
+    rig.shell.run("overlay bands").unwrap();
+    let colour_map_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        colour_map_notes.iter().any(|n| n == "post: bloom 0.03, exposure +0.0 EV, quality standard"),
+        "{colour_map_notes:?}"
+    );
+    assert!(
+        colour_map_notes.iter().any(|n| n.starts_with("lit: colours shifted") && n.contains("post")),
+        "{colour_map_notes:?}"
+    );
+
+    // Reaching a cap merges it into the `post:` badge; returning to data clears both.
+    rig.shell.render_notes = vec!["post: capped (frame time)".to_owned()];
+    let capped_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        capped_notes
+            .iter()
+            .any(|n| n == "post: bloom 0.03, exposure +0.0 EV, quality standard; capped (frame time)"),
+        "{capped_notes:?}"
+    );
+
+    rig.shell.render_notes.clear();
+    rig.shell.run("lighting data").unwrap();
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+}

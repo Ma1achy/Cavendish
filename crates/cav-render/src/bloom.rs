@@ -270,6 +270,38 @@ impl BloomPsf {
         }
         Self::explicit(&vec![1.0_f32; levels])
     }
+
+    /// Converts a scene-data [`cav_sim::look::BloomPsfSpec`] into a [`BloomPsf`] (`TASK-S21-21`).
+    ///
+    /// # Errors
+    /// Returns [`BloomError`] if any radius fraction, level count, or explicit weight is invalid.
+    pub fn from_spec(spec: cav_sim::look::BloomPsfSpec) -> Result<Self, BloomError> {
+        match spec {
+            cav_sim::look::BloomPsfSpec::PowerLaw { r0_frac, cutoff_frac } => {
+                if !r0_frac.is_finite()
+                    || !cutoff_frac.is_finite()
+                    || r0_frac <= 0.0
+                    || cutoff_frac <= r0_frac
+                {
+                    return Err(BloomError::InvalidPsfRadius);
+                }
+                Ok(Self::PowerLaw { r0_height_frac: r0_frac, cutoff_height_frac: cutoff_frac })
+            }
+            cav_sim::look::BloomPsfSpec::Gaussian { sigma_frac } => {
+                if !sigma_frac.is_finite() || sigma_frac <= 0.0 {
+                    return Err(BloomError::InvalidPsfRadius);
+                }
+                Ok(Self::Gaussian { sigma_height_frac: sigma_frac })
+            }
+            cav_sim::look::BloomPsfSpec::Levels { weights, len } => {
+                let n = usize::from(len);
+                if !(MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&n) {
+                    return Err(BloomError::InvalidLevels(n));
+                }
+                Self::explicit(&weights[..n])
+            }
+        }
+    }
 }
 
 /// Normalises a non-negative `f64` slice with positive sum into `f32` weights summing to `1.0`

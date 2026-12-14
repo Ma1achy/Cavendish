@@ -429,6 +429,52 @@ impl HdrPost {
     pub fn exposure_ev(&self) -> f32 {
         self.exposure.ev.log2()
     }
+
+    /// Lowers a validated scene-data [`cav_sim::look::PostSpec`] into [`HdrPost`] (`TASK-S21-21`).
+    ///
+    /// Returns [`Self::OFF`] when `spec.quality == PostQuality::Off`.
+    ///
+    /// # Errors
+    /// - [`HdrRouteError::InvalidExposure`] when `spec.exposure_ev` is out of range or non-finite.
+    /// - [`HdrRouteError::InvalidBloomStrength`] when `spec.bloom.strength` is outside `0.0..=0.25`.
+    /// - [`HdrRouteError::Bloom`] when `spec.bloom.levels` or `spec.bloom.psf` is invalid.
+    pub fn from_spec(spec: cav_sim::look::PostSpec) -> Result<Self, HdrRouteError> {
+        use cav_sim::look::{BloomPsfSpec, LookError, PostQuality};
+        if let Err(err) = spec.validate() {
+            return Err(match err {
+                LookError::PostOnDataLook => HdrRouteError::DataLookRefused,
+                LookError::InvalidExposureEv { ev } => {
+                    HdrRouteError::InvalidExposure(validate_ev(ev).unwrap_err())
+                }
+                LookError::InvalidBloomStrength { .. } => HdrRouteError::InvalidBloomStrength,
+                LookError::InvalidBloomLevels { levels } => {
+                    HdrRouteError::Bloom(BloomError::InvalidLevels(usize::from(levels)))
+                }
+                LookError::InvalidBloomPsf(_) => match spec.bloom.psf {
+                    BloomPsfSpec::Levels { len, .. } if !(4..=7).contains(&len) => {
+                        HdrRouteError::Bloom(BloomError::InvalidLevels(usize::from(len)))
+                    }
+                    BloomPsfSpec::Levels { .. } => HdrRouteError::Bloom(BloomError::InvalidExplicitWeights),
+                    _ => HdrRouteError::Bloom(BloomError::InvalidPsfRadius),
+                },
+            });
+        }
+        if spec.quality == PostQuality::Off {
+            return Ok(Self::OFF);
+        }
+        let exposure = PostExposure::from_ev(spec.exposure_ev)?.to_uniform()?;
+        let bloom_psf = BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?;
+        Ok(Self {
+            forced: false,
+            exposure,
+            bloom_strength: spec.bloom.strength,
+            bloom_psf,
+            bloom_levels: spec.bloom.levels,
+            bloom_control: BloomControl::None,
+            force_tone_all: false,
+            control: HdrControl::None,
+        })
+    }
 }
 
 /// Validates whether a pane of `(style, look)` is permitted to execute the HDR route and final pass
@@ -440,7 +486,7 @@ impl HdrPost {
 /// - [`HdrRouteError::InvalidExposure`] if `post.exposure` is non-finite or outside
 ///   [`EXPOSURE_EV_RANGE`] (unless `post.control == HdrControl::BypassExposureRange`).
 /// - [`HdrRouteError::Bloom`] if `post.bloom_levels` or `post.bloom_psf` is invalid.
-/// - [`HdrRouteError::DataLookRefused`] if `look.is_data()` (unless
+/// - [`HdrRouteError::DataLookRefused`] if `look.is_data_layers()` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
 /// - [`HdrRouteError::UnshadedStyleRefused`] if `style != DrawStyle::Shaded` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
@@ -454,7 +500,7 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
     resolve_psf_weights(post.bloom_psf, DEFAULT_REFERENCE_HEIGHT_PX, usize::from(post.bloom_levels))
         .map_err(HdrRouteError::Bloom)?;
     if post.control != HdrControl::BypassDataRefusal {
-        if look.is_data() {
+        if look.is_data_layers() {
             return Err(HdrRouteError::DataLookRefused);
         }
         if style != DrawStyle::Shaded {
@@ -1599,5 +1645,121 @@ mod tests {
             ..HdrPost::OFF
         };
         assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &bypassed), Ok(()));
+    }
+
+    /// `T-LOOK1`: `HdrPost::from_spec` lowers `PostSpec` cleanly, `validate_hdr_pane` refuses an
+    /// unvalidated data-layers look carrying `post`, and the same `LookSpec` PSF at `720p` and
+    /// `1440p` keeps `R50` and `R90` equal in pane-height units within `<= 15 %` while a fixed pixel
+    /// radius differs by `~2x`.
+    #[test]
+    fn t_look1_hdr_post_from_spec_and_scale_invariance_720p_1440p() {
+        use crate::bloom::{
+            bloom_pyramid_f32, encircled_energy_radius, image_encircled_energy_profile,
+            target_encircled_energy,
+        };
+        use cav_sim::look::{BloomPsfSpec, PostQuality, PostSpec};
+
+        let beauty_hdr = HdrPost::from_spec(PostSpec::beauty()).expect("valid beauty post");
+        assert!(beauty_hdr.is_active());
+        assert_eq!(beauty_hdr.bloom_strength, 0.03);
+        assert_eq!(beauty_hdr.bloom_levels, 6);
+        assert_eq!(beauty_hdr.exposure_ev(), 0.0);
+
+        let off_hdr = HdrPost::from_spec(PostSpec { quality: PostQuality::Off, ..PostSpec::beauty() })
+            .expect("off post");
+        assert_eq!(off_hdr, HdrPost::OFF);
+        assert!(!off_hdr.is_active());
+
+        // Unvalidated data-layers look carrying `post` is still refused with `DataLookRefused`.
+        let unvalidated_data = LookSpec { post: Some(PostSpec::beauty()), ..LookSpec::data() };
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, unvalidated_data, &beauty_hdr),
+            Err(HdrRouteError::DataLookRefused)
+        );
+
+        // `T-LOOK1c` CPU reference: same `LookSpec` at 720p and 1440p gives bloom radii equal in
+        // pane-height units within `<= 15 %`, while raw pixel radii scale by `~2.0x`.
+        let side = 512u32;
+        let centre = [256u32, 256u32];
+        let mut impulse = vec![[0.0_f32; 3]; (side * side) as usize];
+        impulse[(centre[1] * side + centre[0]) as usize] = [64.0, 64.0, 64.0];
+
+        for psf_spec in [BloomPsfSpec::DEFAULT_POWER_LAW, BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1080.0 }]
+        {
+            let psf = BloomPsf::from_spec(psf_spec).unwrap();
+            let w720 = resolve_psf_weights(psf, 720, 6).unwrap();
+            let w1440 = resolve_psf_weights(psf, 1440, 6).unwrap();
+
+            let b720 = bloom_pyramid_f32(&impulse, [side, side], &w720, BloomControl::None);
+            let b1440 = bloom_pyramid_f32(&impulse, [side, side], &w1440, BloomControl::None);
+
+            let t720 = target_encircled_energy(psf, 720).unwrap();
+            let t1440 = target_encircled_energy(psf, 1440).unwrap();
+            let p720 = image_encircled_energy_profile(&b720, [side, side], centre, t720.len());
+            let p1440 = image_encircled_energy_profile(&b1440, [side, side], centre, t1440.len());
+
+            for (label, frac) in [("R50", 0.5), ("R90", 0.9)] {
+                let r_720_px = encircled_energy_radius(&p720, frac);
+                let r_1440_px = encircled_energy_radius(&p1440, frac);
+                let h720 = r_720_px / 720.0;
+                let h1440 = r_1440_px / 1440.0;
+                let rel_between = (h1440 - h720).abs() / (0.5 * (h1440 + h720));
+                let target_720 = encircled_energy_radius(&t720, frac);
+                let target_1440 = encircled_energy_radius(&t1440, frac);
+                println!(
+                    "T-LOOK1c {psf_spec:?} {label}: 720p={r_720_px:.2}/{target_720:.2} px (h={h720:.6}), \
+                     1440p={r_1440_px:.2}/{target_1440:.2} px (h={h1440:.6}), rel_between={rel_between:.3}"
+                );
+                assert!(
+                    rel_between <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label}: 720p={h720:.6} vs 1440p={h1440:.6} (rel={rel_between:.3})"
+                );
+                assert!(
+                    (r_720_px - target_720).abs() / target_720 <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label} 720p: got {r_720_px:.2} vs target {target_720:.2}"
+                );
+                assert!(
+                    (r_1440_px - target_1440).abs() / target_1440 <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label} 1440p: got {r_1440_px:.2} vs target {target_1440:.2}"
+                );
+
+                // Paired failing control (pixel ratio ~2.0x between 720p and 1440p).
+                let px_ratio = r_1440_px / r_720_px;
+                assert!(
+                    (1.75..=2.25).contains(&px_ratio),
+                    "T-LOOK1c pixel control {psf_spec:?} {label}: expected ~2x pixel ratio, got {px_ratio:.3}"
+                );
+            }
+        }
+
+        // Paired failing control: a fixed pixel radius (6.0 px at both 720p and 1440p) differs by
+        // ~2x in pane-height units (> 60 %, failing <= 15 %).
+        let fixed_720 = BloomPsf::from_spec(BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 720.0 }).unwrap();
+        let fixed_1440 = BloomPsf::from_spec(BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1440.0 }).unwrap();
+        let b_fixed_720 = bloom_pyramid_f32(
+            &impulse,
+            [side, side],
+            &resolve_psf_weights(fixed_720, 720, 6).unwrap(),
+            BloomControl::None,
+        );
+        let b_fixed_1440 = bloom_pyramid_f32(
+            &impulse,
+            [side, side],
+            &resolve_psf_weights(fixed_1440, 1440, 6).unwrap(),
+            BloomControl::None,
+        );
+        let r90_fixed_720_h = encircled_energy_radius(
+            &image_encircled_energy_profile(&b_fixed_720, [side, side], centre, 96),
+            0.9,
+        ) / 720.0;
+        let r90_fixed_1440_h = encircled_energy_radius(
+            &image_encircled_energy_profile(&b_fixed_1440, [side, side], centre, 96),
+            0.9,
+        ) / 1440.0;
+        let fixed_ratio = r90_fixed_720_h / r90_fixed_1440_h;
+        assert!(
+            (1.75..=2.25).contains(&fixed_ratio),
+            "T-LOOK1c fixed-pixel control must differ by ~2x in pane-height units, got {fixed_ratio:.3}"
+        );
     }
 }
