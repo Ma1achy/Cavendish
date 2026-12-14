@@ -1,18 +1,26 @@
 # Adding a sound generator or DSP stage (`cav-audio`)
 
 **Example to read:** `AudioRenderer::render_callback` in `crates/cav-audio/src/render.rs`,
-`DirectModel::build_tick_snapshot` in `crates/cav-audio/src/direct.rs`, `AirMedium::alpha_db_per_m` in
-`crates/cav-audio/src/air.rs`, `HeadShadowShelf::process` in `crates/cav-audio/src/panning.rs`, `DelayLine::read`
-in `crates/cav-audio/src/delay.rs` and `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`; the tests that hold
-them are in `crates/cav-audio/src/tests.rs`
+`DirectModel::build_tick_snapshot` in `crates/cav-audio/src/direct.rs`,
+`HrtfSet::from_cavhrtf_bytes` and `HrirConvolver::process_sample` in `crates/cav-audio/src/hrtf.rs`,
+`AmbisonicBus::decode_and_add_block` in `crates/cav-audio/src/ambisonics.rs`,
+`AirMedium::alpha_db_per_m` in `crates/cav-audio/src/air.rs`, `HeadShadowShelf::process` in
+`crates/cav-audio/src/panning.rs`, `DelayLine::read` in `crates/cav-audio/src/delay.rs` and
+`Ramp::try_new` in `crates/cav-audio/src/ramp.rs`; the tests that hold them are in
+`crates/cav-audio/src/tests.rs`
 (`sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls`,
+`sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold`,
+`hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering`,
+`sa5b_ambisonic_order3_vs_order1_itd_and_diffuse_bus_hold`,
 `sa6_gain_ramp_splatter_is_below_minus_60_db_and_short_controls_fail`,
+`sa6_and_sa7_hrtf_orbit_splatter_and_diffuse_bus_byte_identity_hold`,
 `sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads`,
 `sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`,
 `sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold`,
 `r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail`). The design is
-`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1 and 9.1; the records are
-`docs/slices/S31/TASK-S31-02-report.md` and `docs/slices/S31/TASK-S31-03-report.md`.
+`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1, 8, 9.1 and 9.2; the records are
+`docs/slices/S31/TASK-S31-02-report.md`, `docs/slices/S31/TASK-S31-03-report.md` and
+`docs/slices/S31/TASK-S31-04-report.md`.
 
 ## The rules
 
@@ -38,9 +46,12 @@ them are in `crates/cav-audio/src/tests.rs`
    Every `Generator` in `crates/cav-audio/src/source.rs` is a pure function of the integer sample index whose
    mean-square output equals `SoundSource::total_ear_power_watts`
    (`sound_source_power_spectrum_and_free_field_intensity_are_consistent`).
-6. **Bounded before allocation.** Check counts against `MAX_SOURCES`, `MAX_DELAY_SAMPLES`,
-   `MAX_SAMPLE_TABLE_LEN` and `MAX_OFFLINE_FRAMES`, and record any new user-sized allocation in
-   `docs/slices/S2.md` §3.1.
+6. **Bounded before allocation and open-licenced.** Check counts against `MAX_SOURCES`,
+   `MAX_DELAY_SAMPLES`, `MAX_SAMPLE_TABLE_LEN`, `MAX_HRTF_FILE_BYTES`, `MAX_HRTF_DIRECTIONS`,
+   `MAX_HRIR_TAPS`, `MAX_HRIR_ABS_TAP`, `MAX_AMBISONIC_CHANNELS` and `MAX_OFFLINE_FRAMES`, and record any new user-sized
+   allocation in `docs/slices/S2.md` §3.1. Any HRTF dataset must pass `HrtfLicence::from_wire_code`
+   (refusing `CIPIC`, `HUTUBS`, `SteamAudio` and `Unverified`) and run direct time-domain FIR
+   convolution with zero FFT block-size dependence.
 
 ## Steps to add a generator or per-voice stage
 
