@@ -407,6 +407,12 @@ impl Occupancy {
         }
     }
 
+    /// Whether finest cell `cell` (indices from the grid's origin) is occupied.
+    #[must_use]
+    pub fn is_occupied(&self, cell: [i64; 3]) -> bool {
+        self.marked(CELL_SHIFT, cell)
+    }
+
     /// The first occupied cell the ray `origin + t·direction`, `0 ≤ t ≤ max_t`, meets
     /// ([module docs](self)). `direction` need not be a unit vector (`t` is in its units); a zero
     /// direction meets the cell it starts in, if occupied.

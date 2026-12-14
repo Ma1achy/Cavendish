@@ -20,3 +20,80 @@ criterion or tolerance below is moved after measuring.
 | OCC-9 & BODY | **9-ray occlusion pattern & dynamic posed body occluders** | `OCCLUSION_RAYS = 9` (1 centre + 8-point deterministic ring via `sin_cos_turns`) returns `0 / 9` when unblocked, partial fraction (`1..=8 / 9`) across a grazing wall edge, and `9 / 9` when fully occluded; a moving `VoxTree` rigid body attached via `Occupancy::cast_posed` occludes when positioned across the line of sight and clears when moved out | Moving the body occluder out of the beam or setting `QualityRung::R1` restores `0 / 9` occlusion and `0 dB` excess loss |
 | SA-6 & SA-7 (R2) | **Click-free `R2` transitions, `SA-7` byte identity, bounds & portable scan** | (a) `SA-6`: moving a source into shadow or closing a door in `R2` (`>= 30 ms` ramps) keeps out-of-band spectral splatter (`\|f - f_0\| > 100 Hz` re carrier, `100 ms` Hann window) **`<= -60.0 dB`**; (b) `SA-7`: occluded multi-source `R2` scene (transmission + Fresnel diffraction + Woodworth/HRTF) produces **`0` differing `f64` and 24-bit WAV bytes** across `verify_byte_identity` (`10` runs across callback sizes `1 … 1 500` and `1, 2, 6` threads); (c) non-test source scan of `crates/cav-audio/src/*.rs` finds **`0`** `.mul_add(` or platform `libm` calls, zero `HashMap` iteration into floats/outputs, zero `unsafe`, and all bounded corner-graph / slab-march caps enforced and recorded in `docs/slices/S2.md` §3.1 | (a) `0 ms` gain step on door closure leaks **`> -40 dB`** (fails `<= -60.0 dB`); (b) synthetic `.mul_add(` / `libm` snippets are rejected by the scanner |
 | RAY-COST & CLI | **First measured CPU ray cost & `cav` / `cav-app` `R2` integration** | Measure and report exact CPU ray counts, DDA steps/ray, ns/ray (`MRays/s`), corner-graph search cost per occluded pair, and 32-source `R2` tick cost on this host (noting `TASK-S21-03` has not landed on `main`, so no GPU twin ray cost applies); `cav audio render <scene> --rung r2 --out <file.wav>` requires zero GPU, writes deterministic `0`-diff WAV bytes across runs/threads, and alters bytes when an occluding wall is present vs absent; `Shell::run("audio r2")` toggles `R2` without touching the engine journal; `wasm32` clippy and `xtask` workspace/doc/seam tests pass clean | `cav audio render --rung r1` vs `--rung r2` on an occluded scene differs in bytes; invalid `--rung` flags return non-zero without creating `--out` |
+
+## 2. What was built
+
+| Piece | Where |
+|---|---|
+| Public O(1) occupied-cell lookup (`Occupancy::is_occupied`) over `Occupancy::marked(CELL_SHIFT, cell)` | `crates/cav-core/src/voxel/ray.rs` |
+| Portable Fresnel diffraction (`fresnel_number`, `fresnel_parameter`, `fresnel_parameter_sqrt_n_control`, `fresnel_diffraction_f`, `fresnel_knife_edge_gain`, `fresnel_knife_edge_loss_db`, `band_fresnel_diffraction_gains`), 9-ray deterministic ring pattern (`OCCLUSION_RAYS = 9`), inward slab-thickness march + `AcousticMaterial` per-band transmission (`max_tl`), static + dynamic posed `BodyOccluder` tracing (`AcousticWorld`), face-walk + grazing-sweep Fermat edge discovery, bounded `<= 64`-node lazy A\* corner-graph search, and `OcclusionStats` | `crates/cav-audio/src/occlusion.rs`, `crates/cav-audio/src/lib.rs` |
+| 4-pass 4th-order Butterworth conjugate-pair `ShelfStage` (`omega^8`, 0-ulp flat unity pass-through) handling `> 40 dB` single-octave coincidence jumps | `crates/cav-audio/src/bands.rs` |
+| `QualityRung::{R0, R1, R2}`, `DirectConfig` (`rung`, `occlusion_ring_radius_m`, `enable_diffraction`, `use_sqrt_n_diffraction_control`), `DirectModel::try_with_world`, continuous sub-tick Hermite diffraction delay knots (`L_diff(t_k) / c` via `edge_point`), and `build_tick_snapshot_with_bodies` | `crates/cav-audio/src/direct.rs` |
+| Two-tap diffraction voice DSP path (`DiffractionParams`, `DiffractionVoiceState` reading `delay_line` at `tau_diff`, smoothed via `>= 30 ms` `Ramp`s and spatialised via head-shadow shelf or HRTF along `dir_to_edge`) | `crates/cav-audio/src/render.rs` |
+| Bounded static acoustic world voxeliser (`World::voxelise_for_occupancy`, `MAX_ACOUSTIC_CHUNKS = 4 096`, `MAX_ACOUSTIC_CANDIDATE_CHUNKS = 65 536`) | `crates/cav-sim/src/world.rs`, `crates/cav-sim/src/world/tests.rs` |
+| Live `R2` scene bridge (`acoustic_material_of_spec`, `scene_acoustic_world`, `new_live_audio_pair_with_rung`), `cpal` / `wasm32` `start_rung`, and `Shell`'s `audio r2` command | `crates/cav-app/src/audio_scene.rs`, `crates/cav-app/src/audio/native.rs`, `crates/cav-app/src/audio/web.rs`, `crates/cav-app/src/shell.rs` |
+| Headless CLI `cav audio render --rung r1\|r2` (`compile_acoustic_world` + ray/diffraction summary) | `crates/cav/src/audio_cli.rs`, `crates/cav/tests/cli.rs` |
+| End-to-end `SA-3 (R2)`, `SA-4a/b/c`, `OCC-9 & BODY`, `SA-6/SA-7 (R2)`, CPU ray-cost suite, resource-cap table, architecture & recipe docs | `crates/cav-audio/src/tests.rs`, `docs/slices/S2.md`, `docs/slices/S31.md`, `docs/ARCHITECTURE.md`, `docs/extending/an-audio-stage.md` |
+
+## 3. Results (CPU, `cav-audio` debug & release + `cav-sim` + `cav-app` + `cav` CLI + `xtask quick`)
+
+| # | Measured | Criterion | Control arm (measured) |
+|---|---|---|---|
+| SA-3 (R2) | End-to-end `R2` voxel slabs across all `13` below-`f_c/2` bands (`6 mm` glass `63…500 Hz`, `3 mm` steel `63…2 000 Hz`, `110 mm` brick `63 Hz`, `40 mm` concrete `63, 125 Hz`): max mass-law error **`0.007 dB`**; `6 mm` glass `2 000 Hz` coincidence dip rendered **`18.22 dB`** vs Sharp **`18.22 dB`** (**`0.00 dB`** error, **`28.94 dB`** below limp mass); sealed `200 mm` concrete ceiling **`<= 60.0 dB`** across `63 Hz … 8 kHz` (`60.0 dB` at `2…8 kHz`); open-door rise `>= 30.0 dB` for brick, concrete (`500 Hz…4 kHz`) and `25 mm` oak (`250 Hz, 2…8 kHz`) | `<= 0.50 dB` mass law; `<= 0.50 dB` Sharp dip (`> 20 dB` drop); `<= 60.5 dB` ceiling; `>= 30.0 dB` door contrast | Half-space impedance alone (`200 mm` concrete `500 Hz`): **`37.33 dB`** vs **`65.22 dB`** (**`27.89 dB`** off); limp mass on `6 mm` glass `2 kHz`: **`47.16 dB`** (**`+28.94 dB`** overshoot); uncapped `200 mm` concrete (`max_tl = 200`): **`79.56 dB`** at `4 kHz` (`> 70 dB`, fails); `max_tl = 20 dB` cap: **`20.00 dB`** open-door contrast (`< 25 dB`, fails) |
+| SA-4a | `F(0) = (0.5, 0.0)` (`A(0) = 6.0206 dB`), max complex error vs independent `8 000`-panel Cartesian Simpson quadrature across `v in [-1.0, 10.0]`: **`1.08e-7`**; paraxial half-plane (`30 m / 40 m, 500 Hz, y_r in {-2, -6, -12} m`): max end-to-end rendered error vs `A(v)` = **`0.019 dB`** and vs independent `9 001 × 500` 2D Fresnel–Kirchhoff integral = **`0.199 dB`** (`y_r = -2`: `9.002 vs 9.048`, `y_r = -12`: `19.385 vs 19.584 dB`) | `<= 1e-6` quadrature; `<= 0.20 dB` vs `A(v)` and 2D Kirchhoff | No diffraction (`enable_diffraction = false`): geometric shadow **`>= 60 dB`** loss (fails `<= 0.20 dB`); `v = sqrt(N)` bug (`use_sqrt_n_diffraction_control = true`) at `y_r = -12 m`: under-predicts by **`2.801 dB`** (`~3 dB` bias, fails) |
+| SA-4b | Slots `w = 2.5 m` (`3.64 lambda`, `z_r in {9, 12} m`) and `w = 5.0 m` (`7.28 lambda`, `z_r in {14, 22} m`) at `500 Hz` (`d_1 = 3 m, d_2 = 4 m`, `N >= 1.0`): max end-to-end error vs independent 2D Fresnel–Kirchhoff = **`2.26 dB`**; sub-wavelength observation `w = 0.5 m` (`0.73 lambda`, `z_r = 4 m`): rendered `17.63 dB` vs Kirchhoff `13.49 dB` (`4.14 dB` outside `>= 3 lambda` claim) | `<= 3.0 dB` vs 2D Kirchhoff for `w >= 3 lambda`, `N >= 1.0` | No diffraction (`enable_diffraction = false`) on `0.40 m` rigid slotted wall misses Kirchhoff by **`> 30 dB`**; `v = sqrt(N)` misses `A(v)` at `N >= 2` by **`>= 2.0 dB`** (`~3 dB`) |
+| SA-4c | Thick block (`6 × 4 × 4 m` at `0.25 m` pitch): corner-graph A\* finds **`2`**-edge path (`L_diff > 8.0 m`); sealed enclosure returns **`None`** diffraction; `Generator::Impulse` arrival across `delta in [0.36, 2.0] m` (`z_r in {-2.8, -3.6, -5.0, -6.8} m`): worst peak timing error **`0` samples** (`<= 1` sample at `48 kHz`) | `>= 2` edges on thick block; `None` in sealed room; `<= 1` sample delay error | `enable_diffraction = false` yields no diffracted peak near `t_direct + delta / c` (only direct/transmitted pulse, `> 25` samples earlier) |
+| OCC-9 & BODY | `OCCLUSION_RAYS = 9`: open **`0 / 9`**, grazing **`3 / 9`**, blocked **`9 / 9`**; posed `BodyOccluder` (`Occupancy::of_tree` + `cast_posed`): **`9 / 9`** in beam, **`0 / 9`** when moved out | `0/9`, `1..=8/9`, `9/9`; posed move toggles | Moving body out or setting `QualityRung::R1` restores `0 / 9` and `0 dB` excess loss |
+| SA-6 & SA-7 (R2) | `SA-6 (R2)` splatter (`1 000 Hz`): dynamic door slam **`-70.39 dB`**, continuous listener walk into wall shadow **`-83.44 dB`**; `SA-7 (R2)` `16`-source occluded + diffracted `verify_byte_identity`: **`0`** differing `f64` bytes and **`0`** differing 24-bit WAV bytes across `10` runs; non-test source scan of `cav-audio/src/*.rs`: **`0`** forbidden float ops, `0` `unsafe`, all caps recorded in `S2.md` §3.1 (`A30`) | `<= -60.0 dB` splatter; `(0, 0)` byte diffs; `0` forbidden ops / `unsafe` | `0 ms` gain-step control leaks **`-15.99 dB`** (fails `<= -60 dB`); synthetic `.mul_add` / `libm` calls rejected by scanner |
+| RAY-COST & CLI | First CPU ray cost (`0.05 m` concrete wall, `2 000` rays, `avg_steps = 7.62`, `1 000/2 000` hit) — **Debug:** **`600.0 ns/ray`** (**`1.67 MRays/s`**), `32`-source `R2` tick **`11 847.7 µs/tick`** (`occ_rays = 288, diff_rays = 3 170, graph_nodes = 288, dda_steps = 62 524`); **Release (`--release`):** **`541.0 ns/ray`** (**`1.85 MRays/s`**), `32`-source `R2` tick **`9 386.7 µs/tick`** (`288` occ rays, `3 170` diff rays, `288` nodes, `62 524` steps); `cav audio render --rung r2` deterministic (`0`-diff WAV across `1` vs `2` threads) and alters bytes vs `--rung r1`; `Shell::run("audio r2")` keeps engine journal empty; `cav-sim` `voxelise_for_occupancy` + chunk cap pass; `wasm32` clippy and `xtask quick` (`2 089 / 2 089` passed) clean | Exact measured CPU cost (`TASK-S21-03` GPU twin absent); `0`-diff CLI WAV; clean `wasm32` & `xtask` | `--rung r1` vs `--rung r2` WAV differs on walled scene; `--rung r9` rejected cleanly without writing file |
+
+## 4. Where the plan, the note and the build disagree
+
+- **`TASK-S21-03` GPU ray query has not landed on `main`:** `plan/tasks.yaml` lines 917–920 mark
+  `TASK-S21-03` unstarted, so only the CPU `Occupancy::cast` / `cast_posed` ray cost and 32-source
+  `R2` tick cost were measured and recorded; no GPU twin comparison applies.
+- **`cav-audio` keeps its `cav-core`-only dependency edge:** `cav-sim::World::voxelise_for_occupancy`
+  exposes `cav-core` voxel types (`Occupancy`, `ChunkCells`) without adding `cav-audio` to `cav-sim`
+  or `cav-sim` to `cav-audio`, while `cav-app` (`audio_scene.rs`) and `cav` (`audio_cli.rs`) translate
+  `SceneSpec` materials, static pieces/recipes and voxel `Body` shapes into `AcousticWorld`.
+- **Steep single-octave coincidence steps (`3 mm` steel at `2 -> 4 kHz`, `+41 dB`):** The prior
+  2nd-order Butterworth shelf pair had a `24.6 dB/octave` physical slew ceiling, leaving a `3.27 dB`
+  bleed at `2 000 Hz`. Upgrading `OctaveShelfBank`'s `ShelfStage` to 4 passes of a 4th-order
+  Butterworth conjugate pair (`omega^8`, 8 biquads per crossover, identical `0`-ulp flat unity
+  pass-through) keeps `SA-3` mass law within `0.007 dB` (`<= 0.50 dB`) and `SA-1` within `0.0040 dB`.
+- **Continuous diffraction path delay derivatives across `1 024`-sample ticks:** Evaluating diffraction
+  excess length at tick midpoint only caused `1.4`-sample tick-boundary phase steps (`-57.8 dB`
+  splatter) during fast motion past an edge (`2.0 m/s`). Tracking the last edge waypoint
+  `edge_point` across the 9 internal `128`-sample Hermite knots reduced walking shadow-entry splatter
+  to **`-83.44 dB`**.
+
+## 5. Calls worth a second look
+
+1. **Multi-edge moving-source prefix length in `DirectModel` (`direct.rs`):** `diff_left_knots` /
+   `diff_right_knots` vary the listener-to-`edge_point` distance smoothly across sub-tick knots while
+   treating the prefix before `edge_point` at tick midpoint. If future `R2` scenes move acoustic sources
+   rapidly behind static diffracting edges (`> 10 m/s`), propagating source velocity onto the first
+   edge leg (`p_s -> first_edge`) avoids tick-boundary phase steps on the source side as well.
+2. **Release-mode ray cost scaling:** `32`-source `R2` control ticks with 16 occluded paths spent
+  `~9.39 ms/tick` (`~0.59 ms` per occluded edge search including corner-graph visibility probes and
+  angular grazing sweep in release) vs a `21.33 ms` tick budget (`~44 %` of one core for 32 heavy
+  occluded sources), which can be throttled via edge caching across ticks (`TASK-S31-06+`) if
+  large interactive scenes exceed 32 occluded sources per listener.
+
+## 6. For the coordinator
+
+- **Quick-tier floor bump (`xtask/floors.txt`):** **`+5` new quick tests** (`+4` in
+  `crates/cav-audio/src/tests.rs` and `+1` in `crates/cav-sim/src/world/tests.rs`; `2 089` ran vs
+  `2 084` floor; `0` new `slow_` or `gpu_` tests). `xtask/floors.txt` and `plan/tasks.yaml` were left
+  untouched on this branch per instructions.
+- No GPU test or screenshot applies (`100 %` pure CPU; `TASK-S21-03` has not landed on `main`).
+- Commands run via `C:\src\Cavendish-orch\cargo-s25.ps1` (`$env:CAV_JOBS = "2"; $env:NEXTEST_TEST_THREADS = "2";`):
+  - `cargo test -p cav-audio -- --nocapture`: 21 passed, 0 failed.
+  - `cargo test -p cav-audio --release occ9_body_occluders_sa6_sa7_r2_and_cpu_ray_cost -- --nocapture`: 1 passed (`541.0 ns/ray`, `1.85 MRays/s`, `9 386.7 µs/tick`).
+  - `cargo test -p cav-sim voxelise_for_occupancy -- --nocapture`: 1 passed.
+  - `cargo test -p cav-app audio_scene -- --nocapture`: 1 passed.
+  - `cargo test -p cav --test cli audio -- --nocapture`: 1 passed.
+  - `cargo fmt --check`: clean (`0` diff).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: clean (`0` warnings/errors).
+  - `cargo clippy --target wasm32-unknown-unknown -p cav-app --no-default-features --lib --bins -- -D warnings`: clean (`0` warnings/errors).
+  - `cargo xtask quick`: `2 089` ran, `2 089` passed (`0` failed; `xtask: quick: 2089 tests ran, floor 2084`).

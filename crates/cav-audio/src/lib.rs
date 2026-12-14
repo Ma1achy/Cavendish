@@ -71,6 +71,7 @@ pub mod delay;
 pub mod direct;
 pub mod hrtf;
 pub mod material;
+pub mod occlusion;
 pub mod panning;
 pub mod ramp;
 pub mod render;
@@ -108,6 +109,14 @@ pub use material::{
     DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING, ElasticSlab, MAX_TL_LIMIT_DB, db_to_amplitude_gain,
     db_to_power_gain, limp_mass_law_tl_db,
 };
+pub use occlusion::{
+    AcousticWorld, BodyOccluder, DEFAULT_OCCLUSION_RING_RADIUS_M, DiffractionPath,
+    MAX_CORNER_ASTAR_EXPANSIONS, MAX_CORNER_GRAPH_NODES, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_EDGE_SPAN_CELLS,
+    MAX_FACE_WALK_CELLS, MAX_SLAB_MARCH_CELLS, MAX_WORLD_MATERIALS, OCCLUSION_RAYS, OcclusionResult,
+    OcclusionStats, QualityRung, band_fresnel_diffraction_gains, fresnel_diffraction_f,
+    fresnel_knife_edge_gain, fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter,
+    fresnel_parameter_sqrt_n_control, trace_occlusion_and_diffraction,
+};
 pub use panning::{
     CENTRE_EAR_GAIN, HEAD_SHADOW_HIGH_CUTOFF_HZ, HEAD_SHADOW_LOW_CUTOFF_HZ, HeadShadowShelf,
     KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
@@ -117,9 +126,9 @@ pub use panning::{
 };
 pub use ramp::Ramp;
 pub use render::{
-    AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, LateTickEvent,
-    MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
-    verify_byte_identity_with_hrtf,
+    AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, DiffractionParams,
+    LateTickEvent, MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams, TickSnapshot,
+    verify_byte_identity, verify_byte_identity_with_hrtf,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{

@@ -262,78 +262,85 @@ impl Df2tBiquad {
     }
 }
 
-/// Prewarped bilinear constants and active numerator coefficients for one 8th-order Butterworth
-/// high-shelf crossover (`4` identical cascaded [`Df2tBiquad`] sections, providing up to `30.8 dB`
-/// attenuation in half an octave for `200 m` ISO 9613-1 `8 kHz` roll-off).
+/// Prewarped bilinear constants and active numerator coefficients for one high-order Butterworth
+/// high-shelf crossover (`4` passes of a 4th-order Butterworth conjugate pair, `8` [`Df2tBiquad`]
+/// sections total, so `|H| = ((1 + v * omega^8) / (1 + omega^8))^2` matches steep `> 40 dB`
+/// single-octave coincidence jumps while keeping `0`-ulp unity pass-through).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ShelfStage {
     k_tan: f64,
     k_sq: f64,
-    inv_d0: f64,
-    a1: f64,
-    a2: f64,
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    sec_a: Df2tBiquad,
-    sec_b: Df2tBiquad,
-    sec_c: Df2tBiquad,
-    sec_d: Df2tBiquad,
+    c_q: [f64; 2],
+    inv_d0: [f64; 2],
+    a1: [f64; 2],
+    a2: [f64; 2],
+    b0: [f64; 2],
+    b1: [f64; 2],
+    b2: [f64; 2],
+    secs: [Df2tBiquad; 8],
 }
 
 impl ShelfStage {
     fn from_cutoff(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
         let k_tan = prewarped_tan(cutoff_hz, sample_rate_hz);
         let k_sq = k_tan * k_tan;
-        let d0 = k_sq + SQRT_2 * k_tan + 1.0;
-        let inv_d0 = 1.0 / d0;
-        let a1 = 2.0 * (k_sq - 1.0) * inv_d0;
-        let a2 = (k_sq - SQRT_2 * k_tan + 1.0) * inv_d0;
+        let c_q = [(2.0 + SQRT_2).sqrt(), (2.0 - SQRT_2).sqrt()];
+        let mut inv_d0 = [0.0; 2];
+        let mut a1 = [0.0; 2];
+        let mut a2 = [0.0; 2];
+        for q in 0..2 {
+            let d0 = k_sq + c_q[q] * k_tan + 1.0;
+            inv_d0[q] = 1.0 / d0;
+            a1[q] = 2.0 * (k_sq - 1.0) * inv_d0[q];
+            a2[q] = (k_sq - c_q[q] * k_tan + 1.0) * inv_d0[q];
+        }
         Self {
             k_tan,
             k_sq,
+            c_q,
             inv_d0,
             a1,
             a2,
-            b0: 1.0,
+            b0: [1.0, 1.0],
             b1: a1,
             b2: a2,
-            sec_a: Df2tBiquad::default(),
-            sec_b: Df2tBiquad::default(),
-            sec_c: Df2tBiquad::default(),
-            sec_d: Df2tBiquad::default(),
+            secs: [Df2tBiquad::default(); 8],
         }
     }
 
     #[inline]
     fn set_pair_ratio(&mut self, v_pair_gain: f64) {
         if v_pair_gain == 1.0 {
-            self.b0 = 1.0;
+            self.b0 = [1.0, 1.0];
             self.b1 = self.a1;
             self.b2 = self.a2;
             return;
         }
-        let rho = v_pair_gain.max(0.0).sqrt();
-        let s_rho = (2.0 * rho).sqrt() * self.k_tan;
-        self.b0 = (self.k_sq + s_rho + rho) * self.inv_d0;
-        self.b1 = 2.0 * (self.k_sq - rho) * self.inv_d0;
-        self.b2 = (self.k_sq - s_rho + rho) * self.inv_d0;
+        let rho = v_pair_gain.max(0.0).sqrt().sqrt();
+        let sqrt_rho = rho.sqrt();
+        for q in 0..2 {
+            let s_rho = self.c_q[q] * sqrt_rho * self.k_tan;
+            self.b0[q] = (self.k_sq + s_rho + rho) * self.inv_d0[q];
+            self.b1[q] = 2.0 * (self.k_sq - rho) * self.inv_d0[q];
+            self.b2[q] = (self.k_sq - s_rho + rho) * self.inv_d0[q];
+        }
     }
 
     #[inline]
     fn reset(&mut self) {
-        self.sec_a.reset();
-        self.sec_b.reset();
-        self.sec_c.reset();
-        self.sec_d.reset();
+        for s in &mut self.secs {
+            s.reset();
+        }
     }
 
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
-        let s1 = self.sec_a.process(x, self.b0, self.b1, self.b2, self.a1, self.a2);
-        let s2 = self.sec_b.process(s1, self.b0, self.b1, self.b2, self.a1, self.a2);
-        let s3 = self.sec_c.process(s2, self.b0, self.b1, self.b2, self.a1, self.a2);
-        self.sec_d.process(s3, self.b0, self.b1, self.b2, self.a1, self.a2)
+        let mut y = x;
+        for (idx, sec) in self.secs.iter_mut().enumerate() {
+            let q = idx & 1;
+            y = sec.process(y, self.b0[q], self.b1[q], self.b2[q], self.a1[q], self.a2[q]);
+        }
+        y
     }
 }
 
@@ -348,17 +355,17 @@ fn prewarped_tan(frequency_hz: f64, sample_rate_hz: f64) -> f64 {
     s / c.max(1.0e-9)
 }
 
-/// Seven-crossover (`89.1 Hz … 5 656.9 Hz`) 8th-order Butterworth high-shelf cascade (`4`
-/// identical biquad sections per crossover) calibrated so its exact discrete-time magnitude at all
-/// 8 [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) equals the requested per-band linear amplitude
-/// gains (`SA-1`).
+/// Seven-crossover (`89.1 Hz … 5 656.9 Hz`) 16th-order Butterworth high-shelf cascade (`4` biquad
+/// sections per crossover) calibrated so its exact discrete-time magnitude at all 8
+/// [`EAR_BAND_CENTRES_HZ`] (`63 Hz … 8 000 Hz`) equals the requested per-band linear amplitude
+/// gains (`SA-1`, `SA-3`).
 ///
 /// Starting from silence with equal band gains `[g; 8]`, every section has `b_0 = 1, b_1 = a_1,
 /// b_2 = a_2` and passes `x` through as `g * x` to `0` ulp.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OctaveShelfBank {
     stages: [ShelfStage; SHELF_STAGES],
-    omega4: [[f64; SHELF_STAGES]; EAR_BANDS],
+    omega8: [[f64; SHELF_STAGES]; EAR_BANDS],
     dc_gain: f64,
     cached_gains: [f64; EAR_BANDS],
 }
@@ -368,16 +375,17 @@ impl OctaveShelfBank {
     #[must_use]
     pub fn new(sample_rate_hz: f64) -> Self {
         let stages = EAR_CROSSOVERS_HZ.map(|fc| ShelfStage::from_cutoff(fc, sample_rate_hz));
-        let mut omega4 = [[0.0; SHELF_STAGES]; EAR_BANDS];
+        let mut omega8 = [[0.0; SHELF_STAGES]; EAR_BANDS];
         for (i, &f_band) in EAR_BAND_CENTRES_HZ.iter().enumerate() {
             let tan_f = prewarped_tan(f_band, sample_rate_hz);
             for (k, stage) in stages.iter().enumerate() {
                 let om = tan_f / stage.k_tan;
                 let om2 = om * om;
-                omega4[i][k] = om2 * om2;
+                let om4 = om2 * om2;
+                omega8[i][k] = om4 * om4;
             }
         }
-        Self { stages, omega4, dc_gain: 1.0, cached_gains: [1.0; EAR_BANDS] }
+        Self { stages, omega8, dc_gain: 1.0, cached_gains: [1.0; EAR_BANDS] }
     }
 
     /// Resets all internal biquad states to silence (`0.0`).
@@ -387,9 +395,10 @@ impl OctaveShelfBank {
         }
     }
 
-    /// Calibrates `(dc_gain, v_0 … v_6)` so `dc_gain * prod_k ((1 + v_k * omega4[i][k]) / (1 +
-    /// omega4[i][k]))^2` matches `gains[i]` across all 8 octave band centres.
+    /// Calibrates `(dc_gain, v_0 … v_6)` so `dc_gain * prod_k ((1 + v_k * omega8[i][k]) / (1 +
+    /// omega8[i][k]))^2` matches `gains[i]` across all 8 octave band centres.
     fn update_gains(&mut self, gains: &[f64; EAR_BANDS]) {
+        const V_CAP: f64 = 64.0;
         self.cached_gains = *gains;
         let g0 = gains[0].max(0.0);
         if gains.iter().all(|&g| g == gains[0]) {
@@ -404,12 +413,12 @@ impl OctaveShelfBank {
         for k in 0..SHELF_STAGES {
             let prev = gains[k].max(1.0e-12);
             let next = gains[k + 1].max(0.0);
-            v[k] = (next / prev).sqrt().clamp(0.0, 16.0);
+            v[k] = (next / prev).sqrt().clamp(0.0, V_CAP);
         }
-        for _ in 0..16 {
+        for _ in 0..48 {
             let mut prod0 = 1.0;
             for k in 0..SHELF_STAGES {
-                let c = self.omega4[0][k];
+                let c = self.omega8[0][k];
                 let pair = (1.0 + v[k] * c) / (1.0 + c);
                 prod0 *= pair * pair;
             }
@@ -421,16 +430,16 @@ impl OctaveShelfBank {
                 let mut other = dc;
                 for (m, &v_m) in v.iter().enumerate() {
                     if m != k {
-                        let c = self.omega4[i][m];
+                        let c = self.omega8[i][m];
                         let pair = (1.0 + v_m * c) / (1.0 + c);
                         other *= pair * pair;
                     }
                 }
                 if other > 1.0e-18 {
-                    let c_ik = self.omega4[i][k];
+                    let c_ik = self.omega8[i][k];
                     let wanted_pair = ((gains[i].max(0.0)) / other).sqrt();
                     let raw_v = (wanted_pair * (1.0 + c_ik) - 1.0) / c_ik;
-                    v[k] = raw_v.clamp(0.0, 16.0);
+                    v[k] = 0.5 * v[k] + 0.5 * raw_v.clamp(0.0, V_CAP);
                 }
             }
         }

@@ -1,9 +1,11 @@
 //! Unit and verification tests for `cav-audio` core (`TASK-S31-02`: `SA-6`, `SA-7`, `SA-8`,
 //! `C-TICK`, `C-POW`, `C-BANDS`, `C-ARITH`), each paired with a failing control arm.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Quat, Vec3};
@@ -11,25 +13,31 @@ use cav_core::portable::gaussian;
 use cav_core::spectrum::{Complex, fft};
 use cav_core::time::Time;
 use cav_core::trig::{cos_turns, sin_turns};
+use cav_core::voxel::ray::Occupancy;
+use cav_core::voxel::shape::Cuboid;
+use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, Piece, WorldGrid, voxelise_chunk};
+use cav_core::voxel::{Aabb, Grid, voxelise};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AirMedium, AmbisonicBus, AmbisonicDecoder,
-    AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind, CAVHRTF_HEADER_BYTES,
-    CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT,
-    DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig,
-    DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator,
-    HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS,
-    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
-    LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS,
-    MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
-    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OnePole, PoseKeyframe, PoseTrack, REFERENCE_DISTANCE_M,
-    Ramp, RenderConfig, RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES,
-    SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId,
-    SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M,
-    default_hrtf_set, encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us,
-    head_shadow_ild_db, limp_mass_law_tl_db, listener_basis, listener_pose_from_camera_basis, portable_asin,
-    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
-    spherical_direction, verify_byte_identity, verify_byte_identity_with_hrtf, woodworth_itd_seconds,
+    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium, AmbisonicBus,
+    AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind,
+    BodyOccluder, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES,
+    DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES,
+    DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation,
+    HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ,
+    KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES,
+    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
+    MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS,
+    OcclusionStats, OnePole, PoseKeyframe, PoseTrack, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig,
+    RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
+    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
+    StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M, default_hrtf_set, encode_cavhrtf_bytes,
+    estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fresnel_diffraction_f, fresnel_knife_edge_loss_db,
+    fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db, listener_basis,
+    listener_pose_from_camera_basis, portable_asin, sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time,
+    sound_speed_from_temperature_c, spherical_direction, trace_occlusion_and_diffraction,
+    verify_byte_identity, verify_byte_identity_with_hrtf, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -259,6 +267,7 @@ fn build_sa7_scene() -> (Vec<SoundSource>, Vec<TickSnapshot>) {
                 pan,
                 delay_kind,
                 binaural: None,
+                diffraction: None,
             });
         }
         let mut events = Vec::new();
@@ -338,6 +347,7 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
                     pan: 0.7 * sin_turns(ph * 0.4),
                     delay_kind: DelayKind::Cubic,
                     binaural: None,
+                    diffraction: None,
                 }],
                 events: Vec::new(),
             }
@@ -471,6 +481,7 @@ fn sa7_impulse_at_n_appears_at_n_plus_l_for_every_callback_size() {
                 pan: -1.0, // hard left: left_w = cos(0) = 1.0 exact, right_w = sin(0) = 0.0 exact
                 delay_kind: DelayKind::Sinc16,
                 binaural: None,
+                diffraction: None,
             }],
             events: Vec::new(),
         };
@@ -1347,6 +1358,7 @@ fn sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls() {
             enable_air_absorption: enable_air,
             max_delay_samples: 48_000,
             sample_rate_hz: SAMPLE_RATE_HZ,
+            ..DirectConfig::default()
         };
         let model = DirectModel::try_new(dcfg).unwrap();
         let mut rcfg = dcfg.render_config();
@@ -1530,6 +1542,7 @@ fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
             enable_air_absorption: false,
             max_delay_samples: 8_192,
             sample_rate_hz: SAMPLE_RATE_HZ,
+            ..DirectConfig::default()
         };
         let model = DirectModel::try_new(dcfg).unwrap();
         let src = SoundSource::tone(SourceId(1), SourceAttachment::Body(0), freq_hz, 0.5).unwrap();
@@ -1641,6 +1654,7 @@ fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
                 pan: -1.0,
                 delay_kind: DelayKind::Cubic,
                 binaural: None,
+                diffraction: None,
             }],
             events: Vec::new(),
         });
@@ -2013,6 +2027,7 @@ fn r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail() {
                 enable_air_absorption: false,
                 max_delay_samples: 4_096,
                 sample_rate_hz: SAMPLE_RATE_HZ,
+                ..DirectConfig::default()
             };
             let model = DirectModel::try_new(dcfg).unwrap();
             let src = SoundSource::white_noise(
@@ -2080,6 +2095,7 @@ fn sa6_and_sa7_r1_direct_sound_splatter_and_byte_identity_hold() {
         enable_air_absorption: true,
         max_delay_samples: 8_192,
         sample_rate_hz: SAMPLE_RATE_HZ,
+        ..DirectConfig::default()
     };
     let model = DirectModel::try_new(dcfg).unwrap();
 
@@ -2524,6 +2540,7 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
             enable_air_absorption: false,
             max_delay_samples: 4_096,
             sample_rate_hz: SAMPLE_RATE_HZ,
+            ..DirectConfig::default()
         };
         let model = match custom_set.clone() {
             Some(set) => DirectModel::try_with_hrtf(dcfg, set).unwrap(),
@@ -2708,6 +2725,7 @@ fn sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold() {
         enable_air_absorption: false,
         max_delay_samples: 4_096,
         sample_rate_hz: SAMPLE_RATE_HZ,
+        ..DirectConfig::default()
     };
     assert!(matches!(
         DirectModel::try_with_hrtf(underdet_dcfg, Arc::clone(&planted_set)),
@@ -3029,6 +3047,7 @@ fn sa5b_ambisonic_order3_vs_order1_itd_and_diffuse_bus_hold() {
         enable_air_absorption: false,
         max_delay_samples: 4_096,
         sample_rate_hz: SAMPLE_RATE_HZ,
+        ..DirectConfig::default()
     };
     let model_o1 = DirectModel::try_new(dcfg_o1).unwrap();
     let test_azs = [30.0, 60.0, 90.0, 120.0, 150.0];
@@ -3126,6 +3145,7 @@ fn sa6_and_sa7_hrtf_orbit_splatter_and_diffuse_bus_byte_identity_hold() {
         enable_air_absorption: true,
         max_delay_samples: 8_192,
         sample_rate_hz: SAMPLE_RATE_HZ,
+        ..DirectConfig::default()
     };
     let model = DirectModel::try_new(dcfg).unwrap();
 
@@ -3340,5 +3360,1025 @@ fn sa6_and_sa7_hrtf_orbit_splatter_and_diffuse_bus_byte_identity_hold() {
          (0ms_stepped_hrtf_control={worst_stepped_hrtf_db:.2} dB); \
          SA7_hrtf_ambisonic_f64_digest={:#018x}, wav24_digest={:#018x}, diff_bytes=({}, {})",
         report.f64_digest, report.wav24_digest, report.differing_f64_bytes, report.differing_wav_bytes
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TASK-S31-05: R2 occlusion, slab transmission, Fresnel diffraction & ray cost
+// ---------------------------------------------------------------------------
+
+/// Voxelises axis-aligned boxes (`(lo, hi, material_index)`) on `grid` into an `AcousticWorld`.
+fn voxel_world_from_boxes(
+    origin: Vec3,
+    pitch: f64,
+    materials: Vec<AcousticMaterial>,
+    boxes: &[([f64; 3], [f64; 3], u8)],
+) -> Arc<AcousticWorld> {
+    let grid = WorldGrid { origin, pitch, supersample: 1 };
+    let cuboids: Vec<(Cuboid, u8)> = boxes
+        .iter()
+        .map(|&(lo, hi, m)| {
+            let c = Vec3::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2]));
+            let half = Vec3::new(0.5 * (hi[0] - lo[0]), 0.5 * (hi[1] - lo[1]), 0.5 * (hi[2] - lo[2]));
+            (Cuboid { centre: c, half }, m)
+        })
+        .collect();
+    let pieces: Vec<Piece<'_>> = cuboids.iter().map(|(c, m)| Piece { solid: c, material: *m }).collect();
+    let mut keys = BTreeSet::new();
+    for (c, _) in &cuboids {
+        let aabb = Aabb::new(c.centre - c.half, c.centre + c.half);
+        let (k_lo, k_hi) = grid.bricks_of(0, &aabb);
+        for kz in k_lo.z..=k_hi.z {
+            for ky in k_lo.y..=k_hi.y {
+                for kx in k_lo.x..=k_hi.x {
+                    keys.insert(ChunkKey::new(kx, ky, kz));
+                }
+            }
+        }
+    }
+    let mut bricks = Vec::new();
+    let mut chunks = BTreeMap::new();
+    for key in keys {
+        if let Some(chunk) = voxelise_chunk(&pieces, &grid, key).unwrap() {
+            bricks.push(Brick::of_chunk(&chunk));
+            chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+        }
+    }
+    let occ = Occupancy::new(grid, bricks);
+    Arc::new(
+        AcousticWorld::try_from_static(
+            Some(Arc::new(occ)),
+            materials,
+            chunks,
+            AcousticWorld::default_concrete_material(),
+        )
+        .unwrap(),
+    )
+}
+
+/// Builds a closed 6-wall concrete enclosure around `src` whose front (`+Y`) wall at `y in [0, h]`
+/// uses material `front_mat` (zero open diffraction path for pure single-leaf `SA-3` tests).
+fn sealed_slab_enclosure(front_mat: AcousticMaterial, thickness_m: f64, pitch_m: f64) -> Arc<AcousticWorld> {
+    let enclosure_mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.01; EAR_BANDS],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let inner = 0.32_f64;
+    let t = (0.16 / pitch_m).ceil().max(4.0) * pitch_m;
+    let outer = inner + t;
+    let y0 = -0.32_f64;
+    let boxes = [
+        ([-outer, 0.0, -outer], [outer, thickness_m, outer], 0u8),
+        ([-outer, y0, -outer], [-inner, 0.0, outer], 1u8),
+        ([inner, y0, -outer], [outer, 0.0, outer], 1u8),
+        ([-outer, y0, -outer], [outer, 0.0, -inner], 1u8),
+        ([-outer, y0, inner], [outer, 0.0, outer], 1u8),
+        ([-outer, y0 - t, -outer], [outer, y0, outer], 1u8),
+    ];
+    voxel_world_from_boxes(Vec3::ZERO, pitch_m, vec![front_mat, enclosure_mat], &boxes)
+}
+
+/// Renders a stationary pure tone (`freq_hz`) end-to-end through `DirectModel` + `AudioRenderer` and
+/// returns the steady-state stereo RMS level in `dB` over the second half of a `0.6 s` render.
+fn render_steady_tone_db(
+    world: Option<&Arc<AcousticWorld>>,
+    src_pos: Vec3,
+    dst_pos: Vec3,
+    freq_hz: f64,
+    customise: impl Fn(&mut DirectConfig),
+) -> (f64, OcclusionStats) {
+    let src =
+        SoundSource::tone(SourceId(1), SourceAttachment::World(Pose::at(src_pos)), freq_hz, 0.02).unwrap();
+    let mut dcfg = DirectConfig {
+        rung: if world.is_some() { QualityRung::R2 } else { QualityRung::R1 },
+        air: AirMedium::standard_20c_70rh(),
+        spatial_mode: SpatialMode::EqualPower,
+        enable_air_absorption: true,
+        ..DirectConfig::default()
+    };
+    customise(&mut dcfg);
+    let model = match world {
+        Some(w) => DirectModel::try_with_world(dcfg, Arc::clone(w)).unwrap(),
+        None => DirectModel::try_new(dcfg).unwrap(),
+    };
+    let clock = SampleClock::default_48k();
+    let total_frames = 28_800usize; // 0.60 s at 48 kHz
+    let (snaps, stats) = model.build_snapshots_for_frames_with_bodies(
+        &clock,
+        total_frames,
+        std::slice::from_ref(&src),
+        |_| Pose::at(dst_pos),
+        |_, _| Pose::at(src_pos),
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    let rendered =
+        AudioRenderer::render_offline(vec![src], snaps, total_frames, dcfg.render_config()).unwrap();
+    let start = total_frames / 2;
+    let mut sum_sq = 0.0;
+    for (&l, &r) in rendered.left[start..].iter().zip(rendered.right[start..].iter()) {
+        sum_sq += 0.5 * (l * l + r * r);
+    }
+    let rms = (sum_sq / ((total_frames - start) as f64)).sqrt();
+    let _ = 0.0_f64;
+    (20.0 * rms.max(1.0e-18).log10(), stats)
+}
+
+/// Independent high-resolution `std` quadrature of `F(v) = ((1 + j)/2) * ((0.5 - C(v)) - j *
+/// (0.5 - S(v)))` by integrating `C(v) = int_0^v cos(pi t^2 / 2) dt` and `S(v) = int_0^v sin(pi
+/// t^2 / 2) dt` directly on `[0, v]` (`N = 8 000` composite Simpson panels, independent of
+/// `occlusion.rs`'s rotated contour).
+fn reference_fresnel_f_std(v: f64) -> Complex {
+    if v < 0.0 {
+        let pos = reference_fresnel_f_std(-v);
+        return Complex::new(1.0 - pos.re, -pos.im);
+    }
+    if v == 0.0 {
+        return Complex::new(0.5, 0.0);
+    }
+    let n = 8_000usize;
+    let h = v / (n as f64);
+    let mut sum_c = 0.0;
+    let mut sum_s = 0.0;
+    for i in 0..=n {
+        let t = (i as f64) * h;
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let arg = 0.5 * PI * t * t;
+        sum_c += w * arg.cos();
+        sum_s += w * arg.sin();
+    }
+    let c_val = sum_c * (h / 3.0);
+    let s_val = sum_s * (h / 3.0);
+    let a = 0.5 - c_val;
+    let b = 0.5 - s_val;
+    Complex::new(0.5 * (a + b), 0.5 * (a - b))
+}
+
+/// Independent IEEE-754 `std` 2D Fresnel–Kirchhoff aperture integral matching
+/// `docs/research/audio/audio_diffraction.py` (`kirchhoff_2d`, `p / p_free`) with `30 %` raised-cosine
+/// truncation tapers on finite numerical boundaries.
+#[allow(clippy::too_many_arguments)]
+fn reference_kirchhoff_2d_aperture_db(
+    d1: f64,
+    d2: f64,
+    y_r: f64,
+    y_lo: f64,
+    y_hi: f64,
+    taper_y_far: bool,
+    freq_hz: f64,
+    c: f64,
+) -> f64 {
+    let lam = c / freq_hz;
+    let k = 2.0 * PI / lam;
+    let r_direct = ((d1 + d2) * (d1 + d2) + y_r * y_r).sqrt();
+    let (zmax, nz_half, ny) = if taper_y_far {
+        (120.0_f64, 500usize, 9_001usize)
+    } else {
+        (40.0_f64, 160usize, ((y_hi - y_lo) / (0.04 * lam)).ceil().max(120.0) as usize)
+    };
+    let dz = zmax / (nz_half as f64);
+    let dy = (y_hi - y_lo) / ((ny - 1) as f64);
+    let w_y = y_hi - y_lo;
+
+    let mut sum_re = 0.0;
+    let mut sum_im = 0.0;
+    for iy in 0..ny {
+        let y = y_lo + (iy as f64) * dy;
+        let wy_w = if iy == 0 || iy + 1 == ny { 0.5 * dy } else { dy };
+        let taper_y = if taper_y_far {
+            let t = ((y_hi - y) / (0.3 * w_y)).clamp(0.0, 1.0);
+            0.5 - 0.5 * (PI * t).cos()
+        } else {
+            1.0
+        };
+        let dy_r = y_r - y;
+        let d1y2 = d1 * d1 + y * y;
+        let d2y2 = d2 * d2 + dy_r * dy_r;
+        let row_scale = wy_w * taper_y;
+        for iz in 0..nz_half {
+            let z = ((iz as f64) + 0.5) * dz;
+            let z2 = z * z;
+            let t_z = ((zmax - z) / (0.3 * zmax)).clamp(0.0, 1.0);
+            let wz = 0.5 - 0.5 * (PI * t_z).cos();
+            let r1 = (d1y2 + z2).sqrt();
+            let r2 = (d2y2 + z2).sqrt();
+            let obliquity = 0.5 * (d1 / r1 + d2 / r2);
+            let mag = (k / (2.0 * PI)) * obliquity / (r1 * r2) * (2.0 * dz * wz * row_scale);
+            let phase = -k * (r1 + r2 - r_direct);
+            sum_re += mag * phase.cos();
+            sum_im += mag * phase.sin();
+        }
+    }
+    let p_re = -sum_im * r_direct;
+    let p_im = sum_re * r_direct;
+    let mag_ratio = (p_re * p_re + p_im * p_im).sqrt();
+    -20.0 * mag_ratio.max(1.0e-18).log10()
+}
+
+#[test]
+fn sa3_r2_voxel_transmission_coincidence_flanking_and_doorway_controls() {
+    let glass = AcousticMaterial::try_new(
+        2_500.0,
+        Some(70.0e9),
+        Some(0.22),
+        [0.10, 0.08, 0.04, 0.03, 0.02, 0.02, 0.02, 0.02],
+        0.05,
+        0.002,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let steel = AcousticMaterial::try_new(
+        7_850.0,
+        Some(200.0e9),
+        Some(0.30),
+        [0.02; EAR_BANDS],
+        0.05,
+        0.001,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let brick = AcousticMaterial::try_new(
+        1_920.0,
+        Some(14.0e9),
+        Some(0.20),
+        [0.02, 0.02, 0.03, 0.03, 0.04, 0.04, 0.05, 0.05],
+        0.10,
+        0.01,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let concrete = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let oak = AcousticMaterial::try_new(
+        700.0,
+        Some(12.0e9),
+        Some(0.35),
+        [0.15, 0.11, 0.10, 0.07, 0.06, 0.07, 0.07, 0.08],
+        0.10,
+        0.01,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+
+    let src_pos = Vec3::new(0.0, -0.15, 0.0);
+    let dst_pos = Vec3::new(0.0, 2.0, 0.0);
+
+    // (a) End-to-end rendered R2 mass-law agreement <= 0.50 dB below f_c / 2 across 4 slabs.
+    let mut worst_mass_err = 0.0_f64;
+    let w_glass = sealed_slab_enclosure(glass, 0.006, 0.006);
+    for &f_hz in &[63.0, 125.0, 250.0, 500.0] {
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, stats) = render_steady_tone_db(Some(&w_glass), src_pos, dst_pos, f_hz, |_| {});
+        assert_eq!(stats.blocked_rays, stats.occlusion_rays);
+        assert_eq!(stats.diffraction_paths, 0);
+        let tl_rendered = free_db - occ_db;
+        let tl_mass = limp_mass_law_tl_db(2_500.0 * 0.006, f_hz).unwrap();
+        let err = (tl_rendered - tl_mass).abs();
+        worst_mass_err = worst_mass_err.max(err);
+        assert!(err <= 0.50, "glass 6mm @ {f_hz} Hz: rendered={tl_rendered:.3} vs mass={tl_mass:.3}");
+    }
+
+    let w_steel = sealed_slab_enclosure(steel, 0.003, 0.003);
+    for &f_hz in &[63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0] {
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, _) = render_steady_tone_db(Some(&w_steel), src_pos, dst_pos, f_hz, |_| {});
+        let tl_rendered = free_db - occ_db;
+        let tl_mass = limp_mass_law_tl_db(7_850.0 * 0.003, f_hz).unwrap();
+        let err = (tl_rendered - tl_mass).abs();
+        worst_mass_err = worst_mass_err.max(err);
+        assert!(err <= 0.50, "steel 3mm @ {f_hz} Hz: rendered={tl_rendered:.3} vs mass={tl_mass:.3}");
+    }
+
+    let w_brick = sealed_slab_enclosure(brick, 0.11, 0.01);
+    {
+        let f_hz = 63.0;
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, _) = render_steady_tone_db(Some(&w_brick), src_pos, dst_pos, f_hz, |_| {});
+        let tl_rendered = free_db - occ_db;
+        let tl_mass = limp_mass_law_tl_db(1_920.0 * 0.11, f_hz).unwrap();
+        let err = (tl_rendered - tl_mass).abs();
+        worst_mass_err = worst_mass_err.max(err);
+        assert!(err <= 0.50, "brick 110mm @ 63 Hz: rendered={tl_rendered:.3} vs mass={tl_mass:.3}");
+    }
+
+    let w_conc40 = sealed_slab_enclosure(concrete, 0.04, 0.02);
+    for &f_hz in &[63.0, 125.0] {
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, _) = render_steady_tone_db(Some(&w_conc40), src_pos, dst_pos, f_hz, |_| {});
+        let tl_rendered = free_db - occ_db;
+        let tl_mass = limp_mass_law_tl_db(2_400.0 * 0.04, f_hz).unwrap();
+        let err = (tl_rendered - tl_mass).abs();
+        worst_mass_err = worst_mass_err.max(err);
+        assert!(err <= 0.50, "concrete 40mm @ {f_hz} Hz: rendered={tl_rendered:.3} vs mass={tl_mass:.3}");
+    }
+
+    // (b) 6 mm glass coincidence dip at 2 000 Hz (f_c ~ 1 995.3 Hz): matches Sharp <= 0.50 dB
+    // and drops > 20 dB below pure limp mass law (47.2 dB).
+    let glass_sharp_2k = glass.transmission_loss_db(0.006, 2_000.0).unwrap();
+    let glass_mass_2k = limp_mass_law_tl_db(2_500.0 * 0.006, 2_000.0).unwrap();
+    let (free_2k, _) = render_steady_tone_db(None, src_pos, dst_pos, 2_000.0, |_| {});
+    let (occ_glass_2k, _) = render_steady_tone_db(Some(&w_glass), src_pos, dst_pos, 2_000.0, |_| {});
+    let glass_rendered_2k = free_2k - occ_glass_2k;
+    assert!(
+        (glass_rendered_2k - glass_sharp_2k).abs() <= 0.50,
+        "glass coincidence dip: rendered={glass_rendered_2k:.3} vs sharp={glass_sharp_2k:.3}"
+    );
+    assert!(
+        glass_mass_2k - glass_rendered_2k > 20.0,
+        "glass dip must be > 20 dB below limp mass ({glass_mass_2k:.2} vs {glass_rendered_2k:.2})"
+    );
+
+    // (c) Sealed 200 mm concrete partition: max_tl = 60.0 dB cap across all 8 bands + open-door contrast.
+    let w_conc200 = sealed_slab_enclosure(concrete, 0.20, 0.02);
+    for &f_hz in &EAR_BAND_CENTRES_HZ {
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, _) = render_steady_tone_db(Some(&w_conc200), src_pos, dst_pos, f_hz, |_| {});
+        let tl_rendered = free_db - occ_db;
+        assert!(tl_rendered <= 60.5, "concrete 200mm @ {f_hz} Hz exceeded 60.5 dB ({tl_rendered:.3} dB)");
+        if f_hz >= 2_000.0 {
+            assert!(
+                (tl_rendered - 60.0).abs() <= 0.50,
+                "concrete 200mm @ {f_hz} Hz should saturate near 60.0 dB, got {tl_rendered:.3}"
+            );
+        }
+    }
+
+    // Open doorway vs closed 200 mm concrete, 110 mm brick (500..4000 Hz) and 25 mm oak (250, 2..8 kHz).
+    let open_door_world = voxel_world_from_boxes(
+        Vec3::ZERO,
+        0.02,
+        vec![concrete],
+        &[([-0.40, 0.0, -0.40], [-0.20, 0.20, 0.40], 0)],
+    );
+    let (free_500, _) = render_steady_tone_db(None, src_pos, dst_pos, 500.0, |_| {});
+    let (door_open_500, open_stats) =
+        render_steady_tone_db(Some(&open_door_world), src_pos, dst_pos, 500.0, |_| {});
+    assert_eq!(open_stats.blocked_rays, 0);
+    for &f_hz in &[500.0, 1_000.0, 2_000.0, 4_000.0] {
+        let (f_free, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (f_brick, _) = render_steady_tone_db(Some(&w_brick), src_pos, dst_pos, f_hz, |_| {});
+        let (f_conc, _) = render_steady_tone_db(Some(&w_conc200), src_pos, dst_pos, f_hz, |_| {});
+        assert!(f_free - f_brick >= 30.0, "brick open-door contrast @ {f_hz} Hz < 30 dB");
+        assert!(f_free - f_conc >= 30.0, "concrete open-door contrast @ {f_hz} Hz < 30 dB");
+    }
+    let w_oak = sealed_slab_enclosure(oak, 0.025, 0.025);
+    for &f_hz in &[250.0, 2_000.0, 4_000.0, 8_000.0] {
+        let (f_free, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (f_oak, _) = render_steady_tone_db(Some(&w_oak), src_pos, dst_pos, f_hz, |_| {});
+        assert!(f_free - f_oak >= 30.0, "oak 25mm open-door contrast @ {f_hz} Hz = {:.2} dB", f_free - f_oak);
+    }
+
+    // Controls: (i) half-space impedance alone, (ii) limp mass at f_c, (iii) uncapped max_tl = 200,
+    // (iv) low cap max_tl = 20 dB.
+    let half_space_conc = concrete.slab(0.20).unwrap().half_space_impedance_tl_db();
+    let mass_conc_500 = limp_mass_law_tl_db(2_400.0 * 0.20, 500.0).unwrap();
+    assert!((mass_conc_500 - half_space_conc).abs() > 20.0);
+
+    let uncapped_conc = AcousticMaterial::try_new(
+        concrete.density_kg_m3(),
+        concrete.young_pa(),
+        concrete.poisson(),
+        *concrete.absorption(),
+        concrete.scattering(),
+        concrete.loss_factor(),
+        200.0,
+    )
+    .unwrap();
+    let w_uncapped = sealed_slab_enclosure(uncapped_conc, 0.20, 0.02);
+    let (free_4k, _) = render_steady_tone_db(None, src_pos, dst_pos, 4_000.0, |_| {});
+    let (occ_uncapped_4k, _) = render_steady_tone_db(Some(&w_uncapped), src_pos, dst_pos, 4_000.0, |_| {});
+    assert!(free_4k - occ_uncapped_4k > 70.0, "uncapped concrete @ 4 kHz should exceed 70 dB");
+
+    let lowcap_conc = AcousticMaterial::try_new(
+        concrete.density_kg_m3(),
+        concrete.young_pa(),
+        concrete.poisson(),
+        *concrete.absorption(),
+        concrete.scattering(),
+        concrete.loss_factor(),
+        20.0,
+    )
+    .unwrap();
+    let w_lowcap = sealed_slab_enclosure(lowcap_conc, 0.20, 0.02);
+    let (occ_lowcap_500, _) = render_steady_tone_db(Some(&w_lowcap), src_pos, dst_pos, 500.0, |_| {});
+    assert!(
+        door_open_500 - occ_lowcap_500 < 25.0,
+        "20 dB max_tl control should restrict door contrast below 25 dB, got {:.2}",
+        door_open_500 - occ_lowcap_500
+    );
+
+    eprintln!(
+        "SA-3 (R2 engine): max_mass_law_err={worst_mass_err:.3} dB (<= 0.50), \
+         glass_6mm_2kHz_rendered={glass_rendered_2k:.2} dB (sharp={glass_sharp_2k:.2}, \
+         limp_ctrl={glass_mass_2k:.2}), half_space_ctrl={half_space_conc:.2} dB (vs {mass_conc_500:.2}), \
+         uncapped_4kHz_ctrl={:.2} dB, lowcap20_contrast={:.2} dB, open_500={:.2} dB",
+        free_4k - occ_uncapped_4k,
+        door_open_500 - occ_lowcap_500,
+        free_500 - door_open_500,
+    );
+}
+
+#[test]
+fn sa4a_portable_fresnel_quadrature_and_paraxial_half_plane_within_0_2_db() {
+    // 1. Portable F(0) = 0.5 + 0j, A(0) = 6.0206 dB, and agreement <= 1e-6 across v in [-1, 10].
+    let (f0_re, f0_im) = fresnel_diffraction_f(0.0);
+    assert!((f0_re - 0.5).abs() < 1.0e-7 && f0_im.abs() < 1.0e-7, "F(0)=({f0_re},{f0_im})");
+    let a0_db = fresnel_knife_edge_loss_db(0.0);
+    assert!((a0_db - 6.020_599_913_279_624).abs() < 1.0e-4, "A(0)={a0_db}");
+
+    let mut worst_quad_err = 0.0_f64;
+    for k in -20..=200 {
+        let v = (k as f64) * 0.05; // [-1.0, 10.0]
+        let (pre, pim) = fresnel_diffraction_f(v);
+        let ref_c = reference_fresnel_f_std(v);
+        let mag_err = ((pre - ref_c.re).powi(2) + (pim - ref_c.im).powi(2)).sqrt();
+        worst_quad_err = worst_quad_err.max(mag_err);
+        assert!(mag_err <= 1.0e-6, "F({v:.2}) err={mag_err:.3e}");
+    }
+
+    // 2. End-to-end R2 paraxial half-plane (d1 = 30 m, d2 = 40 m, 500 Hz, y_r in {-2, -6, -12}).
+    let rigid = AcousticMaterial::try_new(
+        11_340.0,
+        Some(16.0e9),
+        Some(0.44),
+        [0.01; EAR_BANDS],
+        0.05,
+        0.50,
+        140.0, // negligible wall transmission (>= 65 dB) so edge diffraction dominates cleanly
+    )
+    .unwrap();
+    // 0.10 m thick wall covering z <= 0 (`y in [-0.05, 0.05]`, `x in [-16, 16]`, `z in [-16, 0]`).
+    let half_plane = voxel_world_from_boxes(
+        Vec3::new(0.0, -0.05, 0.0),
+        0.10,
+        vec![rigid],
+        &[([-16.0, -0.05, -16.0], [16.0, 0.05, 0.0], 0)],
+    );
+
+    let d1 = 30.0_f64;
+    let d2 = 40.0_f64;
+    let f_hz = 500.0_f64;
+    let air = AirMedium::standard_20c_70rh();
+    let lam = air.sound_speed_m_s() / f_hz;
+    let src_pos = Vec3::new(0.0, -d1, 0.0);
+
+    let mut worst_av_err = 0.0_f64;
+    let mut worst_kirch_err = 0.0_f64;
+    for &y_r in &[-2.0_f64, -6.0, -12.0] {
+        let dst_pos = Vec3::new(0.0, d2, y_r);
+        let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+        let (occ_db, stats) = render_steady_tone_db(Some(&half_plane), src_pos, dst_pos, f_hz, |_| {});
+        assert!(stats.diffraction_paths > 0, "half-plane must find edge path @ y_r={y_r}");
+        let rendered_loss = free_db - occ_db;
+
+        let r_direct = (d1 + d2).hypot(y_r);
+        let delta = d1 + d2.hypot(y_r) - r_direct;
+        let v_exact = fresnel_parameter(delta, lam);
+        let a_v = fresnel_knife_edge_loss_db(v_exact);
+        let kirch =
+            reference_kirchhoff_2d_aperture_db(d1, d2, y_r, 0.0, 540.0, true, f_hz, air.sound_speed_m_s());
+
+        let err_av = (rendered_loss - a_v).abs();
+        let err_kirch = (rendered_loss - kirch).abs();
+        worst_av_err = worst_av_err.max(err_av);
+        worst_kirch_err = worst_kirch_err.max(err_kirch);
+        assert!(err_av <= 0.20, "half-plane y_r={y_r}: rendered={rendered_loss:.3} dB vs A(v)={a_v:.3} dB");
+        assert!(
+            err_kirch <= 0.20,
+            "half-plane y_r={y_r}: rendered={rendered_loss:.3} dB vs Kirchhoff={kirch:.3} dB"
+        );
+
+        // Control (i): disabling diffraction yields geometric shadow >= 60 dB.
+        let (nodiff_db, _) = render_steady_tone_db(Some(&half_plane), src_pos, dst_pos, f_hz, |cfg| {
+            cfg.enable_diffraction = false;
+        });
+        assert!(
+            free_db - nodiff_db >= 60.0,
+            "no-diffraction control @ y_r={y_r} gave {:.2} dB",
+            free_db - nodiff_db
+        );
+    }
+
+    // Control (ii): v = sqrt(N) bug misses A(v) at y_r = -12 m by 2.5..3.2 dB (~3 dB).
+    let deep_dst = Vec3::new(0.0, d2, -12.0);
+    let (free_deep, _) = render_steady_tone_db(None, src_pos, deep_dst, f_hz, |_| {});
+    let (sqrt_n_db, _) = render_steady_tone_db(Some(&half_plane), src_pos, deep_dst, f_hz, |cfg| {
+        cfg.use_sqrt_n_diffraction_control = true;
+    });
+    let delta_deep = d1 + d2.hypot(-12.0) - (d1 + d2).hypot(-12.0);
+    let av_deep = fresnel_knife_edge_loss_db(fresnel_parameter(delta_deep, lam));
+    let sqrt_n_loss = free_deep - sqrt_n_db;
+    let sqrt_n_bias = av_deep - sqrt_n_loss;
+    assert!(
+        (2.5..=3.2).contains(&sqrt_n_bias),
+        "sqrt(N) bug bias expected in [2.5, 3.2] dB, got {sqrt_n_bias:.3} dB (A(v)={av_deep:.2}, wrong={sqrt_n_loss:.2})"
+    );
+
+    eprintln!(
+        "SA-4a: worst_quad_err={worst_quad_err:.2e} (<= 1e-6), \
+         half_plane_max_err_Av={worst_av_err:.3} dB (<= 0.20), \
+         half_plane_max_err_Kirchhoff={worst_kirch_err:.3} dB (<= 0.20), \
+         sqrt_N_bias={sqrt_n_bias:.3} dB"
+    );
+}
+
+#[test]
+fn sa4b_and_c_slots_3lambda_kirchhoff_multi_edge_and_arrival_delay() {
+    let rigid =
+        AcousticMaterial::try_new(8_000.0, Some(30.0e9), Some(0.20), [0.01; EAR_BANDS], 0.05, 0.40, 140.0)
+            .unwrap();
+    let d1 = 3.0_f64;
+    let d2 = 4.0_f64;
+    let f_hz = 500.0_f64;
+    let air = AirMedium::standard_20c_70rh();
+    let c = air.sound_speed_m_s();
+    let lam = c / f_hz;
+    let src_pos = Vec3::new(0.0, -d1, 0.0);
+
+    // 1. Slots w >= 3 lambda (`w = 2.5 m ~ 3.6 lambda` and `w = 5.0 m ~ 7.3 lambda`) vs 2D Kirchhoff.
+    let mut worst_slot_err = 0.0_f64;
+    for &(w, ys) in &[(2.5_f64, [9.0_f64, 12.0]), (5.0_f64, [14.0_f64, 22.0])] {
+        let half_w = 0.5 * w;
+        // Two coplanar opaque wings at y in [-0.20, 0.20] (`0.40 m` thick -> > 70 dB TL) leaving z in [-half_w, +half_w] open.
+        let slot_world = voxel_world_from_boxes(
+            Vec3::new(0.0, -0.20, 0.0),
+            0.10,
+            vec![rigid],
+            &[
+                ([-12.0, -0.20, half_w], [12.0, 0.20, half_w + 14.0], 0),
+                ([-12.0, -0.20, -half_w - 14.0], [12.0, 0.20, -half_w], 0),
+            ],
+        );
+        for &z_r in &ys {
+            let dst_pos = Vec3::new(0.0, d2, z_r);
+            let edge_z = half_w;
+            let delta = (d1.hypot(edge_z) + d2.hypot(z_r - edge_z)) - (d1 + d2).hypot(z_r);
+            let n_fresnel = fresnel_number(delta, lam);
+            assert!(n_fresnel >= 1.0, "expected N >= 1 beyond one Fresnel zone, got {n_fresnel}");
+
+            let (free_db, _) = render_steady_tone_db(None, src_pos, dst_pos, f_hz, |_| {});
+            let (occ_db, stats) = render_steady_tone_db(Some(&slot_world), src_pos, dst_pos, f_hz, |_| {});
+            assert!(stats.diffraction_paths > 0);
+            let rendered_loss = free_db - occ_db;
+            let kirch = reference_kirchhoff_2d_aperture_db(d1, d2, z_r, -half_w, half_w, false, f_hz, c);
+            let err = (rendered_loss - kirch).abs();
+            worst_slot_err = worst_slot_err.max(err);
+            assert!(
+                err <= 3.0,
+                "slot w={w}m z_r={z_r}m (N={n_fresnel:.2}): rendered={rendered_loss:.2} dB vs Kirchhoff={kirch:.2} dB"
+            );
+
+            // Control (i): no diffraction fails Kirchhoff by > 30 dB.
+            let (nodiff_db, _) = render_steady_tone_db(Some(&slot_world), src_pos, dst_pos, f_hz, |cfg| {
+                cfg.enable_diffraction = false;
+            });
+            assert!((free_db - nodiff_db) - kirch > 30.0);
+
+            // Control (ii): sqrt(N) misses A(v) by ~3 dB when N >= 2.
+            if n_fresnel >= 2.0 {
+                let (wr_db, _) = render_steady_tone_db(Some(&slot_world), src_pos, dst_pos, f_hz, |cfg| {
+                    cfg.use_sqrt_n_diffraction_control = true;
+                });
+                let av = fresnel_knife_edge_loss_db(fresnel_parameter(delta, lam));
+                assert!((av - (free_db - wr_db)).abs() >= 2.0);
+            }
+        }
+    }
+
+    // Sub-wavelength slot control/observation (`w = 0.5 m ~ 0.73 lambda`), reported without `<= 3 dB` claim.
+    let sub_slot = voxel_world_from_boxes(
+        Vec3::new(0.0, -0.05, 0.0),
+        0.10,
+        vec![rigid],
+        &[([-12.0, -0.05, 0.25], [12.0, 0.05, 14.0], 0), ([-12.0, -0.05, -14.0], [12.0, 0.05, -0.25], 0)],
+    );
+    let (free_sub, _) = render_steady_tone_db(None, src_pos, Vec3::new(0.0, d2, 4.0), f_hz, |_| {});
+    let (occ_sub, _) = render_steady_tone_db(Some(&sub_slot), src_pos, Vec3::new(0.0, d2, 4.0), f_hz, |_| {});
+    let sub_kirch = reference_kirchhoff_2d_aperture_db(d1, d2, 4.0, -0.25, 0.25, false, f_hz, c);
+
+    // 2. Multi-edge corner-graph search & sealed-enclosure `None`.
+    let thick_block =
+        voxel_world_from_boxes(Vec3::ZERO, 0.25, vec![rigid], &[([-3.0, -2.0, -3.0], [3.0, 2.0, 1.0], 0)]);
+    let block_occ = trace_occlusion_and_diffraction(
+        &thick_block,
+        Vec3::new(0.0, -4.0, -0.5),
+        Vec3::new(0.0, 4.0, -0.5),
+        0.15,
+        c,
+        true,
+        false,
+        &|_| Pose::at(Vec3::ZERO),
+    );
+    let diff = block_occ.diffraction.expect("thick block must yield multi-edge corner-graph path");
+    assert!(
+        diff.edge_count >= 2 && diff.path_length_m > 8.0,
+        "expected >= 2 edges around thick block, got edge_count={}, len={:.3}",
+        diff.edge_count,
+        diff.path_length_m
+    );
+
+    let sealed_box = sealed_slab_enclosure(rigid, 0.20, 0.05);
+    let sealed_occ = trace_occlusion_and_diffraction(
+        &sealed_box,
+        Vec3::new(0.0, -0.15, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        0.05,
+        c,
+        true,
+        false,
+        &|_| Pose::at(Vec3::ZERO),
+    );
+    assert!(sealed_occ.diffraction.is_none(), "sealed room must yield None diffraction");
+
+    // 3. Arrival delay == path difference over c (`<= 1` sample at 48 kHz across delta in [0.2, 3.0] m).
+    let delay_wall = voxel_world_from_boxes(
+        Vec3::new(0.0, -0.05, 0.0),
+        0.10,
+        vec![rigid],
+        &[([-10.0, -0.05, -10.0], [10.0, 0.05, 0.0], 0)],
+    );
+    let s_imp = Vec3::new(0.0, -3.0, 0.0);
+    let mut worst_sample_err = 0i64;
+    for &(y_r, z_r) in &[(4.0_f64, -2.8), (4.0, -3.6), (4.0, -5.0), (4.0, -6.8)] {
+        let l_imp = Vec3::new(0.0, y_r, z_r);
+        let occ = trace_occlusion_and_diffraction(&delay_wall, s_imp, l_imp, 0.15, c, true, false, &|_| {
+            Pose::at(Vec3::ZERO)
+        });
+        let dp = occ.diffraction.unwrap();
+        assert!((0.20..=3.20).contains(&dp.path_diff_m), "delta={:.3}", dp.path_diff_m);
+
+        let imp_idx = 2_400i64;
+        let imp_src = SoundSource::try_new(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(s_imp)),
+            [0.02 / 8.0; EAR_BANDS],
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::Impulse { at_sample: imp_idx },
+        )
+        .unwrap();
+        let dcfg = DirectConfig {
+            rung: QualityRung::R2,
+            air,
+            spatial_mode: SpatialMode::EqualPower,
+            ..DirectConfig::default()
+        };
+        let model = DirectModel::try_with_world(dcfg, Arc::clone(&delay_wall)).unwrap();
+        let clock = SampleClock::default_48k();
+        let total_frames = 8_192usize;
+        let snaps = model.build_snapshots_for_frames(
+            &clock,
+            total_frames,
+            std::slice::from_ref(&imp_src),
+            |_| Pose::at(l_imp),
+            |_, _| Pose::at(s_imp),
+        );
+        let mut rcfg = dcfg.render_config();
+        rcfg.pre_roll_sources = false;
+        let rendered = AudioRenderer::render_offline(vec![imp_src], snaps, total_frames, rcfg).unwrap();
+        let (peak_idx, peak_val) =
+            rendered.left.iter().enumerate().fold((0usize, 0.0_f64), |(bi, bv), (i, &v)| {
+                if v.abs() > bv { (i, v.abs()) } else { (bi, bv) }
+            });
+        assert!(peak_val > 1.0e-5, "diffracted impulse peak vanished");
+        let expected_idx =
+            (imp_idx as f64) + (dp.path_length_m / c) * SAMPLE_RATE + (SOFTWARE_LATENCY_SAMPLES as f64);
+        let sample_err = ((peak_idx as f64) - expected_idx).round().abs() as i64;
+        worst_sample_err = worst_sample_err.max(sample_err);
+        assert!(
+            sample_err <= 1,
+            "arrival delay mismatch @ z_r={z_r}: peak={peak_idx}, expected={expected_idx:.2}"
+        );
+
+        // Control: no diffraction removes the diffracted arrival completely (> 25 samples off).
+        let nodiff_dcfg = DirectConfig { enable_diffraction: false, ..dcfg };
+        let nodiff_model = DirectModel::try_with_world(nodiff_dcfg, Arc::clone(&delay_wall)).unwrap();
+        let nodiff_snaps = nodiff_model.build_snapshots_for_frames(
+            &clock,
+            total_frames,
+            std::slice::from_ref(
+                &SoundSource::try_new(
+                    SourceId(1),
+                    SourceAttachment::World(Pose::at(s_imp)),
+                    [0.02 / 8.0; EAR_BANDS],
+                    [0.0; INFRA_BANDS],
+                    Directivity::Monopole,
+                    GainLaw::FreeField,
+                    Generator::Impulse { at_sample: imp_idx },
+                )
+                .unwrap(),
+            ),
+            |_| Pose::at(l_imp),
+            |_, _| Pose::at(s_imp),
+        );
+        let nodiff_rendered = AudioRenderer::render_offline(
+            vec![
+                SoundSource::try_new(
+                    SourceId(1),
+                    SourceAttachment::World(Pose::at(s_imp)),
+                    [0.02 / 8.0; EAR_BANDS],
+                    [0.0; INFRA_BANDS],
+                    Directivity::Monopole,
+                    GainLaw::FreeField,
+                    Generator::Impulse { at_sample: imp_idx },
+                )
+                .unwrap(),
+            ],
+            nodiff_snaps,
+            total_frames,
+            rcfg,
+        )
+        .unwrap();
+        let (nd_peak_idx, _) =
+            nodiff_rendered.left.iter().enumerate().fold((0usize, 0.0_f64), |(bi, bv), (i, &v)| {
+                if v.abs() > bv { (i, v.abs()) } else { (bi, bv) }
+            });
+        assert!(
+            ((peak_idx as i64) - (nd_peak_idx as i64)).abs() > 25,
+            "no-diffraction peak {nd_peak_idx} too close to diffracted {peak_idx}"
+        );
+    }
+
+    eprintln!(
+        "SA-4b & SA-4c: slot_3lambda_max_err={worst_slot_err:.2} dB (<= 3.0), \
+         subwavelength_0.73lambda=(rendered={:.2} dB, kirchhoff={sub_kirch:.2} dB), \
+         thick_block_edges={}, arrival_delay_max_err={worst_sample_err} sample (<= 1)",
+        free_sub - occ_sub,
+        diff.edge_count,
+    );
+}
+
+#[test]
+fn occ9_body_occluders_sa6_sa7_r2_and_cpu_ray_cost() {
+    let concrete = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.01; EAR_BANDS],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let wall = voxel_world_from_boxes(
+        Vec3::ZERO,
+        0.05,
+        vec![concrete],
+        &[([-2.0, -0.05, -2.0], [2.0, 0.05, 0.0], 0)],
+    );
+
+    // 1. OCC-9: 0/9 open, partial grazing 1..=8/9, 9/9 occluded.
+    let res_open = trace_occlusion_and_diffraction(
+        &wall,
+        Vec3::new(0.0, -2.0, 0.5),
+        Vec3::new(0.0, 2.0, 0.5),
+        0.15,
+        SOUND_SPEED_M_S,
+        true,
+        false,
+        &|_| Pose::at(Vec3::ZERO),
+    );
+    let res_grazing = trace_occlusion_and_diffraction(
+        &wall,
+        Vec3::new(0.0, -2.0, 0.02),
+        Vec3::new(0.0, 2.0, 0.02),
+        0.15,
+        SOUND_SPEED_M_S,
+        true,
+        false,
+        &|_| Pose::at(Vec3::ZERO),
+    );
+    let res_blocked = trace_occlusion_and_diffraction(
+        &wall,
+        Vec3::new(0.0, -2.0, -0.5),
+        Vec3::new(0.0, 2.0, -0.5),
+        0.15,
+        SOUND_SPEED_M_S,
+        true,
+        false,
+        &|_| Pose::at(Vec3::ZERO),
+    );
+    assert_eq!(res_open.blocked_rays, 0);
+    assert!((1..OCCLUSION_RAYS).contains(&res_grazing.blocked_rays));
+    assert_eq!(res_blocked.blocked_rays, OCCLUSION_RAYS);
+
+    // 2. Dynamic BodyOccluder via Occupancy::of_tree + cast_posed.
+    let cuboid = Cuboid { centre: Vec3::ZERO, half: Vec3::new(0.8, 0.1, 0.8) };
+    let grid =
+        Grid::around(Aabb::new(Vec3::new(-0.9, -0.2, -0.9), Vec3::new(0.9, 0.2, 0.9)), 0.1, 1).unwrap();
+    let tree = voxelise(&cuboid, &grid, 1.0, 0).unwrap();
+    let body_occ = BodyOccluder::new(7, Arc::new(Occupancy::of_tree(&tree)), concrete);
+    let body_world = Arc::new(AcousticWorld::empty().with_bodies(vec![body_occ]));
+    let s = Vec3::new(0.0, -2.0, 0.0);
+    let l = Vec3::new(0.0, 2.0, 0.0);
+    let in_beam =
+        trace_occlusion_and_diffraction(&body_world, s, l, 0.15, SOUND_SPEED_M_S, true, false, &|_| {
+            Pose::at(Vec3::ZERO)
+        });
+    let moved_out =
+        trace_occlusion_and_diffraction(&body_world, s, l, 0.15, SOUND_SPEED_M_S, true, false, &|_| {
+            Pose::at(Vec3::new(4.0, 0.0, 0.0))
+        });
+    assert_eq!(in_beam.blocked_rays, OCCLUSION_RAYS);
+    assert_eq!(moved_out.blocked_rays, 0);
+
+    // 3. SA-6 (R2): sudden dynamic door closure (`BodyOccluder` slamming closed at tick 5) AND
+    //    smooth walking into wall shadow keep splatter <= -60 dB vs 0 ms gain step > -40 dB.
+    let door_model = DirectModel::try_with_world(
+        DirectConfig {
+            rung: QualityRung::R2,
+            spatial_mode: SpatialMode::EqualPower,
+            ..DirectConfig::default()
+        },
+        Arc::clone(&body_world),
+    )
+    .unwrap();
+    let src_door =
+        SoundSource::tone(SourceId(1), SourceAttachment::World(Pose::at(s)), 1_000.0, 0.02).unwrap();
+    let clock = SampleClock::default_48k();
+    let door_snaps: Vec<TickSnapshot> = (0..12u64)
+        .map(|t| {
+            // Door jumps across the line of sight between ticks 4 and 5 (stationary S and L).
+            let x_door = if t < 5 { 4.0 } else { 0.0 };
+            door_model
+                .build_tick_snapshot_with_bodies(
+                    &clock,
+                    ControlTick(t),
+                    std::slice::from_ref(&src_door),
+                    |_| Pose::at(l),
+                    |_, _| Pose::at(s),
+                    |_, _| Pose::at(Vec3::new(x_door, 0.0, 0.0)),
+                )
+                .0
+        })
+        .collect();
+    let door_rendered = AudioRenderer::render_offline(
+        vec![src_door],
+        door_snaps,
+        12 * 1_024,
+        door_model.config().render_config(),
+    )
+    .unwrap();
+    let win_start = 5 * 1_024 - 2_400;
+    let splatter_door_r2 =
+        band_splatter_db(&door_rendered.left[win_start..win_start + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(splatter_door_r2 <= -60.0, "SA-6 R2 door closure splatter={splatter_door_r2:.2} dB (> -60 dB)");
+
+    let r2_cfg = DirectConfig {
+        rung: QualityRung::R2,
+        spatial_mode: SpatialMode::EqualPower,
+        ..DirectConfig::default()
+    };
+    let r2_model = DirectModel::try_with_world(r2_cfg, Arc::clone(&wall)).unwrap();
+    let src_tonal = SoundSource::tone(
+        SourceId(1),
+        SourceAttachment::World(Pose::at(Vec3::new(0.0, -2.0, -0.25))),
+        1_000.0,
+        0.02,
+    )
+    .unwrap();
+    let walk_snaps: Vec<TickSnapshot> = (0..16u64)
+        .map(|t| {
+            r2_model.build_tick_snapshot(
+                &clock,
+                ControlTick(t),
+                std::slice::from_ref(&src_tonal),
+                |t_a| Pose::at(Vec3::new(0.0, 2.0, 0.45 - 2.0 * t_a)),
+                |_, _| Pose::at(Vec3::new(0.0, -2.0, -0.25)),
+            )
+        })
+        .collect();
+    let walk_rendered =
+        AudioRenderer::render_offline(vec![src_tonal], walk_snaps, 16 * 1_024, r2_cfg.render_config())
+            .unwrap();
+    let walk_win = 7 * 1_024 - 2_400;
+    let splatter_r2 =
+        band_splatter_db(&walk_rendered.left[walk_win..walk_win + 4_800], 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(splatter_r2 <= -60.0, "SA-6 R2 walk-shadow splatter={splatter_r2:.2} dB (> -60 dB)");
+
+    let mut step_ctrl = Vec::with_capacity(4_800);
+    for k in 0..4_800usize {
+        let tone = sin_turns((k as f64) * 1_000.0 / SAMPLE_RATE);
+        step_ctrl.push(if k < 2_400 { tone } else { 0.02 * tone });
+    }
+    let splatter_step_ctrl = band_splatter_db(&step_ctrl, 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(splatter_step_ctrl > -40.0);
+
+    // 4. SA-7 (R2): 16-source occluded + diffracted scene across verify_byte_identity -> 0 diff bytes.
+    let mut sa7_sources = Vec::new();
+    for id in 0..16u64 {
+        let f0 = 240.0 + 75.0 * (id as f64);
+        let p = Vec3::new(-1.5 + 0.2 * (id as f64), -2.5, if id % 2 == 0 { -0.4 } else { 0.4 });
+        sa7_sources
+            .push(SoundSource::tone(SourceId(id), SourceAttachment::World(Pose::at(p)), f0, 0.01).unwrap());
+    }
+    let sa7_r2_cfg = DirectConfig {
+        rung: QualityRung::R2,
+        spatial_mode: SpatialMode::WoodworthHeadShadow,
+        ..DirectConfig::default()
+    };
+    let sa7_r2_model = DirectModel::try_with_world(sa7_r2_cfg, Arc::clone(&wall)).unwrap();
+    let sa7_snaps = sa7_r2_model.build_snapshots_for_frames(
+        &clock,
+        8_192,
+        &sa7_sources,
+        |t| Pose::at(Vec3::new(0.2 * t, 2.5, -0.3 + 0.6 * (t * 2.0))),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let report = verify_byte_identity(&sa7_sources, &sa7_snaps, 8_192, sa7_r2_cfg.render_config()).unwrap();
+    assert_eq!(report.differing_f64_bytes, 0);
+    assert_eq!(report.differing_wav_bytes, 0);
+
+    // 5. First measured CPU ray cost (no wall-time assertion; prints exact metrics for report).
+    let bench_rays = 2_000usize;
+    let occ_ref = wall.static_occupancy().unwrap();
+    let t_ray0 = Instant::now();
+    let mut total_steps = 0u64;
+    let mut blocked_count = 0usize;
+    for i in 0..bench_rays {
+        let z = -0.8 + 1.6 * ((i as f64) / (bench_rays as f64));
+        let d = Vec3::new(0.0, 4.0, z * 0.2).normalised();
+        let cast = occ_ref.cast(Vec3::new(0.0, -2.0, z), d, 8.0);
+        total_steps += cast.steps;
+        blocked_count += usize::from(cast.hit.is_some());
+    }
+    let ray_ns = t_ray0.elapsed().as_nanos() as f64 / (bench_rays as f64);
+    let mrays_s = if ray_ns > 0.0 { 1_000.0 / ray_ns } else { 0.0 };
+
+    // 32-source R2 tick benchmark (mixed open + occluded + diffracted pairs).
+    let bench_sources: Vec<SoundSource> = (0..32u64)
+        .map(|id| {
+            let p = Vec3::new(-1.5 + 0.1 * (id as f64), -2.0, if id % 2 == 0 { -0.45 } else { 0.45 });
+            SoundSource::tone(
+                SourceId(id),
+                SourceAttachment::World(Pose::at(p)),
+                300.0 + 30.0 * (id as f64),
+                0.01,
+            )
+            .unwrap()
+        })
+        .collect();
+    let bench_model = DirectModel::try_with_world(r2_cfg, Arc::clone(&wall)).unwrap();
+    let t_tick0 = Instant::now();
+    let ticks = 50usize;
+    let mut agg_stats = OcclusionStats::default();
+    for tk in 0..ticks {
+        let (_, st) = bench_model.build_tick_snapshot_with_bodies(
+            &clock,
+            ControlTick(tk as u64),
+            &bench_sources,
+            |_| Pose::at(Vec3::new(0.0, 2.0, -0.3)),
+            |src, _| match src.attachment() {
+                SourceAttachment::World(p) => p,
+                _ => Pose::at(Vec3::ZERO),
+            },
+            |_, _| Pose::at(Vec3::ZERO),
+        );
+        agg_stats.add_assign(&st);
+    }
+    let us_per_32src_tick = t_tick0.elapsed().as_secs_f64() * 1.0e6 / (ticks as f64);
+
+    eprintln!(
+        "OCC-9 & SA-6/SA-7 (R2) & RAY-COST: rays_open={}/{}, grazing={}/{}, blocked={}/{}; \
+         SA-6_R2_door={splatter_door_r2:.2} dB, walk={splatter_r2:.2} dB (step_ctrl={splatter_step_ctrl:.2} dB); \
+         SA-7_R2_diff=({}, {}); \
+         CPU_ray_cost={ray_ns:.1} ns/ray ({mrays_s:.2} MRays/s, avg_steps={:.2}, blocked={blocked_count}/{bench_rays}); \
+         R2_32src_tick={us_per_32src_tick:.1} us/tick (occ_rays={}, diff_rays={}, graph_nodes={}, dda_steps={})",
+        res_open.blocked_rays,
+        OCCLUSION_RAYS,
+        res_grazing.blocked_rays,
+        OCCLUSION_RAYS,
+        res_blocked.blocked_rays,
+        OCCLUSION_RAYS,
+        report.differing_f64_bytes,
+        report.differing_wav_bytes,
+        (total_steps as f64) / (bench_rays as f64),
+        agg_stats.occlusion_rays / (ticks as u64),
+        agg_stats.diffraction_rays / (ticks as u64),
+        agg_stats.graph_nodes / (ticks as u64),
+        agg_stats.dda_steps / (ticks as u64),
     );
 }
