@@ -113,7 +113,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "audio",
-        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio off` (or `audio r0`) stops it",
+        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio r2` opens `R2` occluded and diffracted sound, `audio off` (or `audio r0`) stops it",
     ),
     ("tab", "the right-hand panel's tab: `tab inspector`, `tab readings` or `tab probe`"),
     (
@@ -1626,13 +1626,18 @@ impl Shell {
             self.window_opened("palette", "palette/query", true);
             return Ok(line.to_owned());
         }
-        // `audio [on|r1|off|r0|status]`: the window's live audio host (`TASK-S31-03`).
+        // `audio [on|r1|r2|off|r0|status]`: the window's live audio host (`TASK-S31-03`, `TASK-S31-05`).
         if name == "audio" {
             let rest: Vec<&str> = words.collect();
             let outcome = match rest.as_slice() {
                 [] | ["status"] => Ok(self.audio.state().summary()),
                 ["on" | "r1"] => {
-                    self.audio.start();
+                    self.audio.start_rung(cav_audio::QualityRung::R1);
+                    self.sync_audio();
+                    Ok(self.audio.state().summary())
+                }
+                ["r2"] => {
+                    self.audio.start_rung(cav_audio::QualityRung::R2);
                     self.sync_audio();
                     Ok(self.audio.state().summary())
                 }
@@ -1640,7 +1645,7 @@ impl Shell {
                     self.audio.stop();
                     Ok(self.audio.state().summary())
                 }
-                _ => Err(format!("`{line}`: audio <on|r1|off|r0|status>")),
+                _ => Err(format!("`{line}`: audio <on|r1|r2|off|r0|status>")),
             };
             match &outcome {
                 Ok(said) => self.engine.note(Level::Info, Subsystem::App, said.clone()),

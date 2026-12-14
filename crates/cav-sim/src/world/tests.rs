@@ -2055,3 +2055,36 @@ fn world_brick_and_cast_respect_air_carvings_repaints_and_max_key() {
         .expect("ray passes through carved tunnel to hit airborne override chunk");
     assert_eq!(through.cell, [128, 4, 4]);
 }
+
+#[test]
+fn voxelise_for_occupancy_builds_static_ray_world_and_enforces_chunk_cap() {
+    use cav_core::voxel::Aabb;
+    let spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![concrete()],
+        pieces: vec![PieceSpec {
+            label: "wall".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [0.0, 0.0, 0.0], size: [4.0, 0.5, 4.0] },
+        }],
+        stream: StreamSpec::default(),
+        read: WorldReadSpec::default(),
+        lod: LodSpec::default(),
+        base: BaseSpec::default(),
+        recipe: None,
+    };
+    let w = World::new(&spec);
+    let (occ, chunks) = w.voxelise_for_occupancy(None, MAX_ACOUSTIC_CHUNKS).unwrap();
+    assert!(!chunks.is_empty());
+    let hit = occ.cast(Vec3::new(0.0, -3.0, 0.0), Vec3::Y, 10.0).hit;
+    assert!(hit.is_some(), "voxelised wall must block beam along +Y");
+
+    let empty_focus = Aabb::new(Vec3::new(20.0, 20.0, 20.0), Vec3::new(25.0, 25.0, 25.0));
+    let (_, empty_chunks) = w.voxelise_for_occupancy(Some(&empty_focus), MAX_ACOUSTIC_CHUNKS).unwrap();
+    assert!(empty_chunks.is_empty());
+
+    assert!(w.voxelise_for_occupancy(None, 0).is_err(), "max_chunks = 0 must refuse non-empty world");
+}

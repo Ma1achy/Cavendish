@@ -1347,9 +1347,97 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
             "tap_scale must be finite and in (0, 1000]",
         ),
         (vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--threads", "0"], "--threads 0"),
+        (vec!["audio", "render", "pass", "--out", never.to_str().unwrap(), "--rung", "r9"], "--rung r9"),
     ] {
         let bad = cav(&args);
         assert!(!bad.status.success() && stderr(&bad).contains(expected), "{args:?}: {}", stderr(&bad));
     }
     assert!(!never.exists() && !bad_ext.exists());
+
+    // R2 CLI (`TASK-S31-05`): bit-identical across runs & thread counts, and alters bytes relative
+    // to R1 on an occluded world scene created in-test.
+    let walled_scene = scratch("audio-walled-r2.ron");
+    let mut walled_spec = cav_sim::dev::pass();
+    let cam_view = cav_sim::ViewSpec::home(&walled_spec);
+    let (to_eye, _, _) = cam_view.basis();
+    let cam_pos = [
+        cam_view.target[0] + cam_view.distance * to_eye[0],
+        cam_view.target[1] + cam_view.distance * to_eye[1],
+        cam_view.target[2] + cam_view.distance * to_eye[2],
+    ];
+    let resolved_pass = walled_spec.resolved().unwrap();
+    let body_pos =
+        cav_sim::Poses::try_new(&resolved_pass).unwrap().pose(0, cav_core::time::Time::ZERO).position;
+    let mid =
+        [0.5 * (cam_pos[0] + body_pos.x), 0.5 * (cam_pos[1] + body_pos.y), 0.5 * (cam_pos[2] + body_pos.z)];
+    let concrete = cav_sim::materials::find(&walled_spec.materials, "concrete").cloned().unwrap();
+    walled_spec.world = Some(cav_sim::world::WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![concrete],
+        pieces: vec![cav_sim::world::PieceSpec {
+            label: "wall".to_owned(),
+            material: 0,
+            kind: cav_sim::world::PieceKind::Box { centre: mid, size: [6.0, 6.0, 6.0] },
+        }],
+        stream: cav_sim::world::StreamSpec::default(),
+        read: cav_sim::world::WorldReadSpec::default(),
+        lod: cav_sim::world::LodSpec::default(),
+        base: cav_sim::world::BaseSpec::default(),
+        recipe: None,
+    });
+    std::fs::write(&walled_scene, walled_spec.to_ron()).unwrap();
+
+    let wav_r1 = scratch("audio-walled-r1.wav");
+    let wav_r2_a = scratch("audio-walled-r2-a.wav");
+    let wav_r2_b = scratch("audio-walled-r2-b.wav");
+    let out_r1 = cav(&[
+        "audio",
+        "render",
+        walled_scene.to_str().unwrap(),
+        "--out",
+        wav_r1.to_str().unwrap(),
+        "--rung",
+        "r1",
+        "--duration",
+        "0.25",
+    ]);
+    assert!(out_r1.status.success(), "{}", stderr(&out_r1));
+    let out_r2_a = cav(&[
+        "audio",
+        "render",
+        walled_scene.to_str().unwrap(),
+        "--out",
+        wav_r2_a.to_str().unwrap(),
+        "--rung",
+        "r2",
+        "--duration",
+        "0.25",
+        "--threads",
+        "1",
+    ]);
+    assert!(out_r2_a.status.success(), "{}", stderr(&out_r2_a));
+    assert!(stdout(&out_r2_a).contains("R2 (rays="), "{}", stdout(&out_r2_a));
+    let out_r2_b = cav(&[
+        "audio",
+        "render",
+        walled_scene.to_str().unwrap(),
+        "--out",
+        wav_r2_b.to_str().unwrap(),
+        "--rung",
+        "r2",
+        "--duration",
+        "0.25",
+        "--threads",
+        "2",
+    ]);
+    assert!(out_r2_b.status.success(), "{}", stderr(&out_r2_b));
+
+    let bytes_r1 = std::fs::read(&wav_r1).unwrap();
+    let bytes_r2_a = std::fs::read(&wav_r2_a).unwrap();
+    let bytes_r2_b = std::fs::read(&wav_r2_b).unwrap();
+    assert_eq!(bytes_r2_a, bytes_r2_b, "R2 CLI WAV must be bit-identical across threads");
+    assert_ne!(bytes_r1, bytes_r2_a, "R2 occlusion must alter WAV bytes vs R1 on walled scene");
 }

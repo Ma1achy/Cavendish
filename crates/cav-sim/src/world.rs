@@ -71,6 +71,12 @@ pub const MAX_READ_RADIUS: f64 = 1.0e4;
 /// The finest pitch a world may have, metres: a chunk is then 3.2 cm, and a world a kilometre
 /// across is 3×10⁷ chunks along a side, inside the keys' range.
 pub const MIN_PITCH: f64 = 1.0e-3;
+/// Maximum non-empty world chunks voxelised into an acoustic [`cav_core::voxel::ray::Occupancy`]
+/// snapshot (`TASK-S31-05`, `docs/slices/S2.md` §3.1).
+pub const MAX_ACOUSTIC_CHUNKS: usize = 4_096;
+/// Maximum candidate chunk keys scanned while discovering occupied acoustic chunks
+/// (`TASK-S31-05`, `docs/slices/S2.md` §3.1).
+pub const MAX_ACOUSTIC_CANDIDATE_CHUNKS: u128 = 65_536;
 
 /// A scene's world: static matter in one volume.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -853,6 +859,75 @@ impl World {
         let override_boxes =
             self.overrides.iter().filter_map(|(&k, entry)| entry.as_ref().map(|_| self.grid.chunk_box(k)));
         piece_boxes.chain(recipe_boxes).chain(override_boxes).reduce(|a, b| a.union(&b))
+    }
+
+    /// Voxelises static chunks overlapping `focus` (or [`Self::extent`] when `None`) into a
+    /// hierarchical ray [`cav_core::voxel::ray::Occupancy`] and per-chunk [`ChunkCells`] material
+    /// palette map (`TASK-S31-05`).
+    ///
+    /// Returns an empty occupancy and map when the world holds no matter inside `focus`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if the bounded candidate scan or non-empty chunk count exceeds
+    /// [`MAX_ACOUSTIC_CANDIDATE_CHUNKS`] or `max_chunks`, or if chunk voxelisation fails.
+    pub fn voxelise_for_occupancy(
+        &self,
+        focus: Option<&Aabb>,
+        max_chunks: usize,
+    ) -> Result<(cav_core::voxel::ray::Occupancy, BTreeMap<ChunkKey, Arc<ChunkCells>>), String> {
+        let Some(extent) = self.extent() else {
+            return Ok((
+                cav_core::voxel::ray::Occupancy::new(self.grid, std::iter::empty()),
+                BTreeMap::new(),
+            ));
+        };
+        let region = match focus {
+            Some(f) => {
+                let lo = Vec3::new(extent.lo.x.max(f.lo.x), extent.lo.y.max(f.lo.y), extent.lo.z.max(f.lo.z));
+                let hi = Vec3::new(extent.hi.x.min(f.hi.x), extent.hi.y.min(f.hi.y), extent.hi.z.min(f.hi.z));
+                if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+                    return Ok((
+                        cav_core::voxel::ray::Occupancy::new(self.grid, std::iter::empty()),
+                        BTreeMap::new(),
+                    ));
+                }
+                Aabb::new(lo, hi)
+            }
+            None => extent,
+        };
+        let (k_lo, k_hi) = self.grid.bricks_of(0, &region);
+        let span = |lo: i64, hi: i64| -> u128 {
+            if hi < lo { 0 } else { (i128::from(hi) - i128::from(lo) + 1) as u128 }
+        };
+        let candidates =
+            span(k_lo.x, k_hi.x).saturating_mul(span(k_lo.y, k_hi.y)).saturating_mul(span(k_lo.z, k_hi.z));
+        if candidates > MAX_ACOUSTIC_CANDIDATE_CHUNKS {
+            return Err(format!(
+                "acoustic world voxelisation spans {candidates} candidate chunks (limit {MAX_ACOUSTIC_CANDIDATE_CHUNKS})"
+            ));
+        }
+
+        let mut bricks = Vec::new();
+        let mut cells = BTreeMap::new();
+        for kz in k_lo.z..=k_hi.z {
+            for ky in k_lo.y..=k_hi.y {
+                for kx in k_lo.x..=k_hi.x {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if !self.reaches(&self.grid.chunk_box(key)) {
+                        continue;
+                    }
+                    let Some(chunk) = self.chunk(key)? else {
+                        continue;
+                    };
+                    if bricks.len() >= max_chunks {
+                        return Err(format!("acoustic world exceeds {max_chunks} non-empty chunks"));
+                    }
+                    bricks.push(Brick::of_chunk(&chunk));
+                    cells.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                }
+            }
+        }
+        Ok((cav_core::voxel::ray::Occupancy::new(self.grid, bricks), cells))
     }
 
     /// About how many finest cells the world's matter fills: each piece's and recipe layer's

@@ -330,7 +330,9 @@
 # +3 quick tests in cav-render::hdr::tests: quick 2095 + 3 = 2098.
 # TASK-S21-21 (PostSpec in LookSpec, schema, badge, data-look refusal, T-LOOK1):
 # +3 quick in cav-sim + 2 in cav-render + 1 in cav-app: quick 2098 + 6 = 2104.
-quick 2104
+# TASK-S31-05 (R2 occlusion, slab transmission, Fresnel diffraction, SA-3/SA-4):
+# +4 quick in cav-audio + 1 in cav-sim::world: quick 2104 + 5 = 2109.
+quick 2109
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

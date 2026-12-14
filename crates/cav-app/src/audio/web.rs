@@ -2,6 +2,7 @@
 //! seam (`audio/native.rs` is the `cpal` side; `TASK-S31-09` adds the Web Audio `AudioWorklet`
 //! host).
 
+use cav_audio::QualityRung;
 use cav_core::time::Time;
 use cav_sim::{SceneSpec, ViewSpec};
 
@@ -46,6 +47,15 @@ impl AudioHost {
 
     /// Reports that the browser `AudioWorklet` host lands in `TASK-S31-09` without panicking.
     pub fn start(&mut self) -> &AudioHostState {
+        self.start_rung(QualityRung::R1)
+    }
+
+    /// Transitions to `R0` or reports that the browser `AudioWorklet` host lands in `TASK-S31-09`.
+    pub fn start_rung(&mut self, rung: QualityRung) -> &AudioHostState {
+        if rung == QualityRung::R0 {
+            self.stop();
+            return &self.state;
+        }
         self.state = AudioHostState::Unavailable {
             reason: "browser AudioWorklet host lands in TASK-S31-09".to_owned(),
         };

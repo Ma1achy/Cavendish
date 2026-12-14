@@ -71,6 +71,32 @@ pub struct BinauralParams {
     pub diffuse_send: f64,
 }
 
+/// Sub-tick retarded-delay, band-loss and spatialisation targets for one [`SoundSource`]'s
+/// nearest-edge Fresnel diffraction path during a `1 024`-sample [`ControlTick`] (`R2`,
+/// `TASK-S31-05`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffractionParams {
+    /// Broadband linear diffraction amplitude gain (`occ_frac * dist_gain`, `>= 0`; smoothed by a
+    /// `>= 30 ms` [`Ramp`]).
+    pub gain: f64,
+    /// Per-octave-band linear gains (`air(L_diff) * fresnel_gain(v_b)`, `63 Hz … 8 kHz`; smoothed
+    /// per band).
+    pub band_gains: [f64; EAR_BANDS],
+    /// Left-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick
+    /// (`tau_direct + delta / c + 0.5 * itd_edge`).
+    pub left_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Right-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick
+    /// (`tau_direct + delta / c - 0.5 * itd_edge`).
+    pub right_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Left-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the diffraction edge.
+    pub left_shelf_gains: [f64; 3],
+    /// Right-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the diffraction edge.
+    pub right_shelf_gains: [f64; 3],
+    /// Active binaural spectral spatialiser toward the diffraction edge (`HeadShadowShelf`, `Hrtf`,
+    /// or `AmbisonicDirect`).
+    pub spatialiser: BinauralSpatialiser,
+}
+
 /// Target DSP parameters for one [`SoundSource`] during a `1 024`-sample [`ControlTick`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceParams {
@@ -92,6 +118,9 @@ pub struct SourceParams {
     /// Optional `R1` binaural Woodworth-ITD + head-shadow shelf + sub-tick Doppler knots (`None`
     /// selects scalar `delay_samples` and equal-power `pan`).
     pub binaural: Option<BinauralParams>,
+    /// Optional `R2` nearest-edge Fresnel diffraction path delayed by `delta / c` (`None` when
+    /// unoccluded or when in `R1`).
+    pub diffraction: Option<DiffractionParams>,
 }
 
 impl SourceParams {
@@ -106,6 +135,7 @@ impl SourceParams {
             pan: 0.0,
             delay_kind: DelayKind::Cubic,
             binaural: None,
+            diffraction: None,
         }
     }
 }
@@ -330,6 +360,141 @@ impl RenderedAudio {
     }
 }
 
+/// Per-source stateful `R2` diffraction branch owned by [`VoiceState`].
+#[derive(Clone, Debug)]
+struct DiffractionVoiceState {
+    bands_left: EarBands,
+    bands_right: EarBands,
+    octave_shelf_left: OctaveShelfBank,
+    octave_shelf_right: OctaveShelfBank,
+    head_shadow: HeadShadowShelf,
+    gain_ramp: Ramp,
+    band_ramps: [Ramp; EAR_BANDS],
+    left_shelf_ramps: [Ramp; 3],
+    right_shelf_ramps: [Ramp; 3],
+    hrir_convolver: Box<HrirConvolver>,
+    active_params: Option<(ControlTick, DiffractionParams)>,
+}
+
+impl DiffractionVoiceState {
+    fn try_new(config: &RenderConfig, hrtf_tap_len: usize) -> Result<Self, AudioError> {
+        let sr = config.sample_rate_hz;
+        let sr_f = f64::from(sr);
+        let ramp = config.ramp_samples;
+        let gain_ramp = Ramp::try_new(0.0, ramp, sr)?;
+        let unit_band = Ramp::try_new(1.0, ramp, sr)?;
+        let shelf_ramp = Ramp::try_new(CENTRE_EAR_GAIN, ramp, sr)?;
+        let hrir_convolver = Box::new(HrirConvolver::try_new(hrtf_tap_len, ramp, sr)?);
+        Ok(Self {
+            bands_left: EarBands::new_octave(sr_f),
+            bands_right: EarBands::new_octave(sr_f),
+            octave_shelf_left: OctaveShelfBank::new(sr_f),
+            octave_shelf_right: OctaveShelfBank::new(sr_f),
+            head_shadow: HeadShadowShelf::new(sr_f),
+            gain_ramp,
+            band_ramps: [unit_band; EAR_BANDS],
+            left_shelf_ramps: [shelf_ramp; 3],
+            right_shelf_ramps: [shelf_ramp; 3],
+            hrir_convolver,
+            active_params: None,
+        })
+    }
+
+    fn apply_tick_params(
+        &mut self,
+        tick: ControlTick,
+        diffraction: Option<DiffractionParams>,
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
+        let Some(dp) = diffraction else {
+            if snap_initial {
+                self.gain_ramp.snap(0.0);
+                self.active_params = None;
+            } else {
+                self.gain_ramp.set_target(0.0);
+            }
+            return;
+        };
+
+        let clamped_gain = if dp.gain.is_finite() && dp.gain >= 0.0 { dp.gain } else { 0.0 };
+        let snap_spectral = snap_initial || (self.gain_ramp.is_settled() && self.gain_ramp.current() == 0.0);
+        self.active_params = Some((tick, dp));
+
+        if snap_initial {
+            self.gain_ramp.snap(clamped_gain);
+        } else {
+            self.gain_ramp.set_target(clamped_gain);
+        }
+
+        if snap_spectral {
+            for (r, &g) in self.band_ramps.iter_mut().zip(dp.band_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.left_shelf_ramps.iter_mut().zip(dp.left_shelf_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.right_shelf_ramps.iter_mut().zip(dp.right_shelf_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+        } else {
+            for (r, &g) in self.band_ramps.iter_mut().zip(dp.band_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.left_shelf_ramps.iter_mut().zip(dp.left_shelf_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.right_shelf_ramps.iter_mut().zip(dp.right_shelf_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+        }
+
+        match dp.spatialiser {
+            BinauralSpatialiser::HeadShadowShelf => {}
+            BinauralSpatialiser::Hrtf { dir_listener, interpolation } => {
+                let hrtf = &hrtf_ctx.hrtf;
+                let tap_len = hrtf.tap_count();
+                let mut left_taps = [0.0; MAX_HRIR_TAPS];
+                let mut right_taps = [0.0; MAX_HRIR_TAPS];
+                hrtf.lookup_voice_taps(
+                    dir_listener,
+                    interpolation,
+                    &mut left_taps[..tap_len],
+                    &mut right_taps[..tap_len],
+                );
+                if snap_spectral {
+                    self.hrir_convolver.snap_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+                } else {
+                    self.hrir_convolver.set_target_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+                }
+            }
+            BinauralSpatialiser::AmbisonicDirect { dir_listener, order } => {
+                let mut left_taps = [0.0; MAX_HRIR_TAPS];
+                let mut right_taps = [0.0; MAX_HRIR_TAPS];
+                let tap_len = if let Some(dec) = hrtf_ctx.decoder(order) {
+                    let n = dec.tap_count();
+                    dec.reconstruct_hrir_into(dir_listener, &mut left_taps[..n], &mut right_taps[..n]);
+                    n
+                } else {
+                    let n = hrtf_ctx.hrtf.tap_count();
+                    hrtf_ctx.hrtf.lookup_voice_taps(
+                        dir_listener,
+                        HrtfInterpolation::Nearest,
+                        &mut left_taps[..n],
+                        &mut right_taps[..n],
+                    );
+                    n
+                };
+                if snap_spectral {
+                    self.hrir_convolver.snap_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+                } else {
+                    self.hrir_convolver.set_target_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+                }
+            }
+        }
+    }
+}
+
 /// Per-source stateful DSP voice owned by [`AudioRenderer`].
 #[derive(Clone, Debug)]
 struct VoiceState {
@@ -353,6 +518,7 @@ struct VoiceState {
     right_shelf_ramps: [Ramp; 3],
     hrir_convolver: Box<HrirConvolver>,
     active_binaural: Option<(ControlTick, BinauralParams)>,
+    diff: DiffractionVoiceState,
     pending_events: Vec<AudioEvent>,
     scratch_block: [StereoFrame; BLOCK_LEN],
     diffuse_block: [f64; BLOCK_LEN],
@@ -399,6 +565,7 @@ impl VoiceState {
             right_shelf_ramps: [shelf_ramp; 3],
             hrir_convolver,
             active_binaural: None,
+            diff: DiffractionVoiceState::try_new(config, hrtf_tap_len)?,
             pending_events: Vec::new(),
             scratch_block: [StereoFrame::ZERO; BLOCK_LEN],
             diffuse_block: [0.0; BLOCK_LEN],
@@ -516,6 +683,7 @@ impl VoiceState {
             self.active_binaural = None;
             self.diffuse_gain = 0.0;
         }
+        self.diff.apply_tick_params(tick, params.diffraction, snap_initial, hrtf_ctx);
     }
 
     fn filter_ear_left(&mut self, x: f64, band_gains: &[f64; EAR_BANDS]) -> f64 {
@@ -658,6 +826,76 @@ impl VoiceState {
                 let pan_turns = (pan + 1.0) * 0.125;
                 let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
                 self.scratch_block[q] = StereoFrame::new(mono * left_w, mono * right_w);
+            }
+
+            if let Some((diff_tick, ref dp)) = self.diff.active_params
+                && !(self.diff.gain_ramp.is_settled() && self.diff.gain_ramp.current() == 0.0)
+            {
+                let d_gain = self.diff.gain_ramp.next_sample();
+                let mut d_bands = [1.0; EAR_BANDS];
+                for (dst, ramp) in d_bands.iter_mut().zip(self.diff.band_ramps.iter_mut()) {
+                    *dst = ramp.next_sample();
+                }
+                let (tau_dl, tau_dr) = if current_tick == diff_tick {
+                    let u = (q as f64) / (BLOCK_LEN as f64);
+                    let tl = hermite_block(
+                        dp.left_delay_knots[block_in_tick],
+                        dp.left_delay_knots[block_in_tick + 1],
+                        u,
+                    )
+                    .clamp(0.0, max_delay);
+                    let tr = hermite_block(
+                        dp.right_delay_knots[block_in_tick],
+                        dp.right_delay_knots[block_in_tick + 1],
+                        u,
+                    )
+                    .clamp(0.0, max_delay);
+                    (tl, tr)
+                } else {
+                    (
+                        dp.left_delay_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                        dp.right_delay_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                    )
+                };
+                let (dl_in, dr_in) = if tau_dl == tau_dr {
+                    let d = self.delay_line.read(tau_dl, self.delay_kind);
+                    (d, d)
+                } else {
+                    (
+                        self.delay_line.read(tau_dl, self.delay_kind),
+                        self.delay_line.read(tau_dr, self.delay_kind),
+                    )
+                };
+                let (mono_dl, mono_dr) = match self.band_filter {
+                    BandFilterKind::OnePole => (
+                        self.diff.bands_left.process(dl_in, &d_bands) * d_gain,
+                        self.diff.bands_right.process(dr_in, &d_bands) * d_gain,
+                    ),
+                    BandFilterKind::OctaveShelf => (
+                        self.diff.octave_shelf_left.process(dl_in, &d_bands) * d_gain,
+                        self.diff.octave_shelf_right.process(dr_in, &d_bands) * d_gain,
+                    ),
+                };
+                let dl_shelf = [
+                    self.diff.left_shelf_ramps[0].next_sample(),
+                    self.diff.left_shelf_ramps[1].next_sample(),
+                    self.diff.left_shelf_ramps[2].next_sample(),
+                ];
+                let dr_shelf = [
+                    self.diff.right_shelf_ramps[0].next_sample(),
+                    self.diff.right_shelf_ramps[1].next_sample(),
+                    self.diff.right_shelf_ramps[2].next_sample(),
+                ];
+                let diff_uses_convolver = matches!(
+                    dp.spatialiser,
+                    BinauralSpatialiser::Hrtf { .. } | BinauralSpatialiser::AmbisonicDirect { .. }
+                );
+                let (dl_out, dr_out) = if diff_uses_convolver {
+                    self.diff.hrir_convolver.process_sample(mono_dl, mono_dr)
+                } else {
+                    self.diff.head_shadow.process(mono_dl, mono_dr, &dl_shelf, &dr_shelf)
+                };
+                self.scratch_block[q] += StereoFrame::new(dl_out, dr_out);
             }
         }
         if !self.pending_events.is_empty() {
@@ -821,32 +1059,41 @@ impl AudioRenderer {
     pub fn try_submit_snapshot(&mut self, snapshot: TickSnapshot) -> Result<(), AudioError> {
         for params in &snapshot.sources {
             if let Some(bin) = params.binaural {
-                match bin.spatialiser {
-                    BinauralSpatialiser::HeadShadowShelf => {}
-                    BinauralSpatialiser::Hrtf { .. } => {
-                        if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
-                            return Err(AudioError::InvalidHrtfDataset {
-                                reason: "HRTF spatialisation requires 48 000 Hz sample rate",
-                            });
-                        }
-                    }
-                    BinauralSpatialiser::AmbisonicDirect { order, .. } => {
-                        if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
-                            return Err(AudioError::InvalidHrtfDataset {
-                                reason: "AmbisonicDirect requires 48 000 Hz sample rate",
-                            });
-                        }
-                        if self.hrtf_ctx.decoder(order).is_none() {
-                            return Err(AudioError::InvalidHrtfDataset {
-                                reason: "ambisonic fit subset has fewer directions than SH channels",
-                            });
-                        }
-                    }
-                }
+                self.validate_spatialiser(bin.spatialiser)?;
+            }
+            if let Some(dp) = params.diffraction {
+                self.validate_spatialiser(dp.spatialiser)?;
             }
         }
         self.submit_snapshot(snapshot);
         Ok(())
+    }
+
+    fn validate_spatialiser(&self, spatialiser: BinauralSpatialiser) -> Result<(), AudioError> {
+        match spatialiser {
+            BinauralSpatialiser::HeadShadowShelf => Ok(()),
+            BinauralSpatialiser::Hrtf { .. } => {
+                if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "HRTF spatialisation requires 48 000 Hz sample rate",
+                    });
+                }
+                Ok(())
+            }
+            BinauralSpatialiser::AmbisonicDirect { order, .. } => {
+                if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "AmbisonicDirect requires 48 000 Hz sample rate",
+                    });
+                }
+                if self.hrtf_ctx.decoder(order).is_none() {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "ambisonic fit subset has fewer directions than SH channels",
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Queues a control-plane [`TickSnapshot`] keyed by its [`ControlTick`].
@@ -1114,9 +1361,14 @@ impl AudioRenderer {
             voice.pan_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
             voice.left_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
             voice.right_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+            voice.diff.gain_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
+            voice.diff.band_ramps = [Ramp::unclamped(1.0, unclamped_ramp_samples); EAR_BANDS];
+            voice.diff.left_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+            voice.diff.right_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
             if unclamped_ramp_samples < crate::MIN_RAMP_SAMPLES {
                 let tap_len = renderer.hrtf_ctx.hrtf.tap_count();
                 *voice.hrir_convolver = HrirConvolver::unclamped(tap_len, unclamped_ramp_samples);
+                *voice.diff.hrir_convolver = HrirConvolver::unclamped(tap_len, unclamped_ramp_samples);
             }
         }
         for snap in snapshots {
