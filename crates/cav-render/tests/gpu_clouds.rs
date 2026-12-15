@@ -143,6 +143,7 @@ fn flat_ground_and_wall_frame(with_wall: bool) -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 888,
+        chunks,
         ..WorldFrame::default()
     }
 }
@@ -307,12 +308,13 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
     spec.domain_size_m = 1024.0; // 4.0 m per cell!
     spec.optical_depth_max = 24.0;
 
-    // Plant a single isolated cloud patch covering cell `(3, 0)` (`x in [12, 16) m, y in [0, 4) m`),
-    // so under 45° sun from +X, its shadow lands at `x in [0, 4) m, y in [0, 4) m` (cell `(0, 0)`),
-    // while `x in [12, 16) m` directly beneath the cloud remains fully sunlit!
+    // Plant a single isolated cloud patch covering `ix in 3..=4` (`x in [12, 20) m`) and
+    // `iy in 0..=3` (`y in [0, 16) m`), so under 45° sun from +X (`h = 11.75 m` above ground),
+    // its shadow lands at `x in [0.25, 8.25) m, y in [0, 16) m`, while `x in [12, 20) m` directly
+    // beneath the cloud remains fully sunlit!
     let mut tile = vec![0u8; (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize];
     for ix in 3..=4 {
-        for iy in 0..=1 {
+        for iy in 0..=3 {
             tile[iy * CLOUD_TILE_SIDE as usize + ix] = 255;
         }
     }
@@ -330,7 +332,7 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
     };
 
     let mut top_view = ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
-    top_view.target = [4.0, 2.0, 0.25];
+    top_view.target = [6.0, 6.0, 0.25];
     top_view.distance = 40.0;
     top_view.look = Some(look_clouds);
 
@@ -348,8 +350,8 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
         ViewSpec { look: Some(LookSpec { clouds: false, ..look_clouds }), ..top_view.clone() };
     let rgba_clear = render_at_time(&gpu, &renderer, &scene, Some(&wf), &view_no_clouds, Time::ZERO);
 
-    // Inspect pixel at world `(x = 2.0, y = 2.0)` (expected shadow spot) vs `(x = 14.0, y = 2.0)`
-    // (directly underneath the cloud, must be sunlit!).
+    // Inspect pixel at world `(x = 2.0, y = 10.0)` (expected shadow spot, clear of the wall at
+    // `y in [1.0, 7.0]`) vs `(x = 14.0, y = 10.0)` (directly underneath the cloud, must be sunlit!).
     let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
     let cam = Camera::for_scene(&top_view, aspect, &scene, true);
     let world_to_px = |wx: f64, wy: f64, wz: f64| -> (u32, u32) {
@@ -362,19 +364,19 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
         (px.min(SIZE[0] - 1), py.min(SIZE[1] - 1))
     };
 
-    let (sx, sy) = world_to_px(2.0, 2.0, 0.25);
-    let (ux, uy) = world_to_px(14.0, 2.0, 0.25);
+    let (sx, sy) = world_to_px(2.0, 10.0, 0.25);
+    let (ux, uy) = world_to_px(14.0, 10.0, 0.25);
     let px_shadow_spot = pixel_rgb(&rgba_cloudy, SIZE[0], sx, sy);
     let px_clear_spot = pixel_rgb(&rgba_clear, SIZE[0], sx, sy);
     assert!(
         px_clear_spot[0] > px_shadow_spot[0] + 25,
-        "projected cloud shadow must darken (2, 2): clear={px_clear_spot:?} vs cloudy={px_shadow_spot:?}"
+        "projected cloud shadow must darken (2, 10): clear={px_clear_spot:?} vs cloudy={px_shadow_spot:?}"
     );
     let px_under_cloud = pixel_rgb(&rgba_cloudy, SIZE[0], ux, uy);
     let px_under_clear = pixel_rgb(&rgba_clear, SIZE[0], ux, uy);
     assert!(
         max_channel_diff(px_under_cloud, px_under_clear) <= 1,
-        "directly under cloud at (14, 2) must stay sunlit: cloudy={px_under_cloud:?} vs clear={px_under_clear:?}"
+        "directly under cloud at (14, 10) must stay sunlit: cloudy={px_under_cloud:?} vs clear={px_under_clear:?}"
     );
 
     // Verify S21-03 wall building shadow at `(2.5, 4.0, 0.25)` (wall at x=3..3.5, H=4m casts shadow
@@ -387,7 +389,7 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
         "overlapping building shadow + cloud shadow must not double-darken: cloudy={wall_cloudy:?} vs clear={wall_clear:?}"
     );
 
-    // Paired failing control: `IgnoreSunElevation` moves shadow from `(2, 2)` to `(14, 2)`!
+    // Paired failing control: `IgnoreSunElevation` moves shadow from `(2, 10)` to `(14, 10)`!
     {
         let mut cg = renderer.clouds_gpu().lock().unwrap();
         cg.control = CloudControl::IgnoreSunElevation;
@@ -397,11 +399,11 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
     let bad_under_cloud = pixel_rgb(&rgba_bad, SIZE[0], ux, uy);
     assert!(
         bad_at_expected[0] > px_shadow_spot[0] + 25,
-        "control IgnoreSunElevation must leave true shadow spot (2, 2) sunlit: bad={bad_at_expected:?}"
+        "control IgnoreSunElevation must leave true shadow spot (2, 10) sunlit: bad={bad_at_expected:?}"
     );
     assert!(
         px_under_clear[0] > bad_under_cloud[0] + 25,
-        "control IgnoreSunElevation drops shadow directly under cloud (14, 2): bad={bad_under_cloud:?}"
+        "control IgnoreSunElevation drops shadow directly under cloud (14, 10): bad={bad_under_cloud:?}"
     );
 }
 
