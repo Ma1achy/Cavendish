@@ -305,9 +305,9 @@ pub fn unpack_quad(quad: [u32; 2], slot: u16) -> [ChunkVertex; 4] {
 /// top comes down when the highest blocks are free (the S25 interim review's M2: without
 /// merging, a long session whose meshes change size only fragmented the buffer).
 #[derive(Debug, Default)]
-struct QuadArena {
+pub(crate) struct QuadArena {
     /// The first quad above every block given out or free.
-    top: u32,
+    pub(crate) top: u32,
     /// The free blocks, by size class (a block of class `c` holds `2^c` quads), by first quad.
     free: Vec<std::collections::BTreeSet<u32>>,
 }
@@ -322,7 +322,7 @@ impl QuadArena {
 
     /// A block for `quads` quads: its first quad and size class, or none when the buffer
     /// (`capacity` quads) has no room.
-    fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
+    pub(crate) fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
         let class = quads.max(1).next_power_of_two().trailing_zeros() as usize;
         if let Some(at) = self.class_list(class).pop_first() {
             return Some((at, class as u8));
@@ -377,7 +377,7 @@ impl QuadArena {
 
     /// Gives a block back, merged with its buddy while that is free; the top lowered while the
     /// block below it is free.
-    fn give(&mut self, (at, class): (u32, u8)) {
+    pub(crate) fn give(&mut self, (at, class): (u32, u8)) {
         let (mut at, mut class) = (at, usize::from(class));
         loop {
             let buddy = at ^ (1u32 << class);

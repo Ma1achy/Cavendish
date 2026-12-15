@@ -33,6 +33,7 @@ pub mod light_volume;
 pub mod look;
 pub mod path;
 pub mod renderer;
+pub mod rig;
 pub mod scene;
 pub mod sky;
 pub mod sun_shadow;
@@ -45,6 +46,7 @@ pub use renderer::{
     COLOUR_FORMAT, Frame, PaneTarget, Renderer, SceneBufferStats, decode_png, encode_png, is_float_depth,
     reversed_z_depth_bias,
 };
+pub use rig::{RigDrawBatch, RigGpuStats, RigInstance};
 pub use scene::{
     BACKGROUND_SRGB, BODY_RADIUS, BODY_SRGB, Drawables, MAX_MARKS, PAPER_SRGB, Part, decimation, drawables,
     drawables_at, mark_step, tower_srgb,
