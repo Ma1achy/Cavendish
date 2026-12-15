@@ -1325,7 +1325,7 @@ impl Renderer {
                     resolved_look,
                     sun_direction,
                     frame.time,
-                    &mut *world,
+                    &mut world,
                     draw.as_ref(),
                     rig_draw.as_ref(),
                     use_hdr_route.then_some(post),
