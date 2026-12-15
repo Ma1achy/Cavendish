@@ -1276,21 +1276,17 @@ fn summarise_chunks_parallel(
     type ChunkSummaryJob = (usize, ChunkKey, Result<SourceSummary, SourceTreeError>);
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<ChunkSummaryJob>> = Mutex::new(Vec::with_capacity(chunk_slices.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut mine = Vec::new();
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= chunk_slices.len() {
-                        break;
-                    }
-                    let (key, leaves) = chunk_slices[idx];
-                    mine.push((idx, key, summarise_one(key, leaves)));
-                }
-                results.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
-            });
+    crate::parallel::run_indexed(workers, |_| {
+        let mut mine = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= chunk_slices.len() {
+                break;
+            }
+            let (key, leaves) = chunk_slices[idx];
+            mine.push((idx, key, summarise_one(key, leaves)));
         }
+        results.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
     });
     let mut collected = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     collected.sort_unstable_by_key(|(idx, _, _)| *idx);

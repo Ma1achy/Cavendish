@@ -29,6 +29,12 @@ struct LiveStream {
     feed: LiveAudioFeed,
 }
 
+/// Returns `false` natively (`true` only inside a browser `AudioWorkletGlobalScope` on `wasm32`).
+#[must_use]
+pub const fn serve_if_worklet() -> bool {
+    false
+}
+
 /// Live audio output controller owned by [`crate::Shell`].
 #[derive(Default)]
 pub struct AudioHost {
