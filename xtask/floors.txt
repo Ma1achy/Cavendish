@@ -350,7 +350,9 @@
 # +5 quick in cav-render::sway: quick 2145 + 5 = 2150.
 # TASK-S21-20 (the emitter splat rule: compute-culled bilinear splat for < 6 px emitters, T-BLM5):
 # +4 quick in cav-render::emitter_splat::tests: quick 2150 + 4 = 2154.
-quick 2154
+# TASK-S21-34 (Clouds C1: 2-D quantized voxel-cell cloud shell, wind advection, lighting, silver lining, ground shadows):
+# +5 quick in cav-core::clouds::tests: quick 2154 + 5 = 2159.
+quick 2159
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -407,7 +409,9 @@ quick 2154
 # gpu 185 + 3 = 188.
 # TASK-S21-20 (3 GPU emitter-splat tests in cav-render/tests/gpu_emitter_splat.rs):
 # gpu 188 + 3 = 191.
-gpu 191
+# TASK-S21-34 (3 GPU C1 cloud tests in cav-render/tests/gpu_clouds.rs):
+# gpu 191 + 3 = 194.
+gpu 194
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

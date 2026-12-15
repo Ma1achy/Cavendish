@@ -1838,11 +1838,11 @@ impl Renderer {
                         .and_then(|sg| sg.aerial_uniform())
                         .unwrap_or_else(crate::aerial::AerialUniform::off);
                     let splat = if post.bloom_strength > 0.0 && splat_ctrl.threshold_px() > 0.0 {
-                        world.and_then(|(gw, draw)| {
+                        world_draw.and_then(|draw| {
                             if draw.emitter_quads.is_empty() {
                                 return None;
                             }
-                            let bufs = gw.emitter_buffers()?;
+                            let bufs = world_gpu.emitter_buffers()?;
                             let mut su = draw.splat_uniform;
                             su.counts[1] =
                                 u32::from(splat_ctrl == crate::emitter_splat::SplatControl::IgnoreDepth);
