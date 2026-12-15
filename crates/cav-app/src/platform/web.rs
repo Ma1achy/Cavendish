@@ -30,6 +30,10 @@ use crate::{GpuPanes, Shell, theme};
 /// finding 3); the double tap of W sprints instead.
 pub const CTRL_SPRINTS: bool = false;
 
+/// Whether HDR post-processing defaults to `off` on this platform (`true` in a browser page,
+/// `docs/research/bloom-and-post.md` §4.2, `TASK-S21-22`).
+pub const DEFAULT_POST_OFF: bool = true;
+
 /// The id of the canvas the page gives the application.
 pub const CANVAS_ID: &str = "cavendish";
 

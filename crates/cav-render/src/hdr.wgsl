@@ -30,8 +30,10 @@ struct HdrFinalUniform {
     //      3.0 = apply `neutral_tone` twice (`T-HDR1` double-tone control),
     //      4.0 = skip `expo_final` multiply (`T-EXP1` EV=0 bit-for-bit identity reference),
     //      5.0 = apply `expo_final` *after* `neutral_tone` (`T-EXP1` failing control);
-    // w: 1.0 to clamp `hdr_bloom` tent taps to the border (`BloomControl::ClampToEdge`), 0.0 for
-    //    zero outside the pane (production).
+    // w: bloom upsample mode:
+    //      0.0 = 3x3 tent zero-outside (production Standard / High),
+    //      1.0 = 3x3 tent clamp-to-edge (BloomControl::ClampToEdge),
+    //      2.0 = dual Kawase 8-tap upsample zero-outside (production Low tier).
     params: vec4<f32>,
 };
 
@@ -192,13 +194,98 @@ fn hdr_bloom_tent_up(coord: vec2<i32>, clamp_edge: bool) -> vec3<f32> {
     return (s00 * 4.0 + (sn0 + sp0 + s0n + s0p) * 2.0 + (snn + spn + snp + spp)) * (1.0 / 16.0);
 }
 
+// Final dual Kawase 8-tap upsample from the half-resolution top bloom level `U_1` (`hdr_bloom`)
+// to full pane resolution in `f32` (`low` quality tier, `TASK-S21-22`).
+// Loaded purely into SSA registers (13 texels total, zero local array spill).
+fn hdr_bloom_dualk_up(coord: vec2<i32>, clamp_edge: bool) -> vec3<f32> {
+    let dims = vec2<i32>(textureDimensions(hdr_bloom));
+    let half_x = coord.x / 2;
+    let half_y = coord.y / 2;
+    let odd_x = (coord.x - half_x * 2) != 0;
+    let odd_y = (coord.y - half_y * 2) != 0;
+    let bx = half_x - select(2, 1, odd_x);
+    let by = half_y - select(2, 1, odd_y);
+    let fx = select(0.75, 0.25, odd_x);
+    let fy = select(0.75, 0.25, odd_y);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let p10 = hdr_bloom_load(bx + 1, by + 0, dims, clamp_edge);
+    let p20 = hdr_bloom_load(bx + 2, by + 0, dims, clamp_edge);
+    let p01 = hdr_bloom_load(bx + 0, by + 1, dims, clamp_edge);
+    let p11 = hdr_bloom_load(bx + 1, by + 1, dims, clamp_edge);
+    let p21 = hdr_bloom_load(bx + 2, by + 1, dims, clamp_edge);
+    let p31 = hdr_bloom_load(bx + 3, by + 1, dims, clamp_edge);
+    let p02 = hdr_bloom_load(bx + 0, by + 2, dims, clamp_edge);
+    let p12 = hdr_bloom_load(bx + 1, by + 2, dims, clamp_edge);
+    let p22 = hdr_bloom_load(bx + 2, by + 2, dims, clamp_edge);
+    let p32 = hdr_bloom_load(bx + 3, by + 2, dims, clamp_edge);
+    let p13 = hdr_bloom_load(bx + 1, by + 3, dims, clamp_edge);
+    let p23 = hdr_bloom_load(bx + 2, by + 3, dims, clamp_edge);
+    let pc = hdr_bloom_load(bx + select(3, 0, odd_x), by + select(3, 0, odd_y), dims, clamp_edge);
+
+    let ax_xm = hdr_bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
+    let ax_xp = hdr_bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
+    let ax_ym = hdr_bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
+    let ax_yp = hdr_bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
+    let ax = ax_xm + ax_xp + ax_ym + ax_yp;
+
+    let outer_m = select(p13, p10, odd_y);
+    let outer_p = select(p23, p20, odd_y);
+    let o0 = select(outer_m, pc, odd_x);
+    let o1 = select(outer_p, outer_m, odd_x);
+    let o2 = select(pc, outer_p, odd_x);
+    let a0 = select(p11, p01, odd_x);
+    let a1 = select(p21, p11, odd_x);
+    let a2 = select(p31, p21, odd_x);
+    let b0 = select(p12, p02, odd_x);
+    let b1 = select(p22, p12, odd_x);
+    let b2 = select(p32, p22, odd_x);
+
+    let r00 = select(a0, o0, odd_y);
+    let r01 = select(a1, o1, odd_y);
+    let r02 = select(a2, o2, odd_y);
+    let r10 = select(b0, a0, odd_y);
+    let r11 = select(b1, a1, odd_y);
+    let r12 = select(b2, a2, odd_y);
+    let r20 = select(o0, b0, odd_y);
+    let r21 = select(o1, b1, odd_y);
+    let r22 = select(o2, b2, odd_y);
+
+    let fx_dg = select(0.25, 0.75, odd_x);
+    let fy_dg = select(0.25, 0.75, odd_y);
+    let dw00 = (1.0 - fx_dg) * (1.0 - fy_dg);
+    let dw10 = fx_dg * (1.0 - fy_dg);
+    let dw01 = (1.0 - fx_dg) * fy_dg;
+    let dw11 = fx_dg * fy_dg;
+
+    let d_mm = hdr_bilerp2x2(r00, r01, r10, r11, dw00, dw10, dw01, dw11);
+    let d_pm = hdr_bilerp2x2(r01, r02, r11, r12, dw00, dw10, dw01, dw11);
+    let d_mp = hdr_bilerp2x2(r10, r11, r20, r21, dw00, dw10, dw01, dw11);
+    let d_pp = hdr_bilerp2x2(r11, r12, r21, r22, dw00, dw10, dw01, dw11);
+    let dg = d_mm + d_pm + d_mp + d_pp;
+
+    return (ax + dg * 2.0) * (1.0 / 12.0);
+}
+
+fn hdr_sample_bloom(coord: vec2<i32>) -> vec3<f32> {
+    if hdr_post.params.x <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let mode = hdr_post.params.w;
+    if mode > 1.5 {
+        return hdr_bloom_dualk_up(coord, false);
+    }
+    return hdr_bloom_tent_up(coord, mode > 0.5);
+}
+
 @fragment
 fn fs_hdr_final_msaa(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(clip.xy);
-    var bloom_rgb = vec3<f32>(0.0);
-    if hdr_post.params.x > 0.0 {
-        bloom_rgb = hdr_bloom_tent_up(coord, hdr_post.params.w > 0.5);
-    }
+    let bloom_rgb = hdr_sample_bloom(coord);
     let samples = textureNumSamples(hdr_msaa);
     if hdr_post.params.z > 0.5 && hdr_post.params.z < 1.5 {
         // Paired failing control (`HdrControl::AverageBeforeTone`, `T-HDR2`): plain-average the
@@ -224,10 +311,7 @@ fn fs_hdr_final_msaa(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f3
 @fragment
 fn fs_hdr_final_single(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(clip.xy);
-    var bloom_rgb = vec3<f32>(0.0);
-    if hdr_post.params.x > 0.0 {
-        bloom_rgb = hdr_bloom_tent_up(coord, hdr_post.params.w > 0.5);
-    }
+    let bloom_rgb = hdr_sample_bloom(coord);
     let samp = textureLoad(hdr_single, coord, 0);
     return vec4<f32>(shade_hdr_sample(samp, bloom_rgb), 1.0);
 }

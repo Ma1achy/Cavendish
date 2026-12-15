@@ -2024,6 +2024,8 @@ fn figure(shell: &mut Shell, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {
         // Down, so that it never runs under a panel.
         vec2((raw.width() * ppp + 1e-3).floor() / ppp, (raw.height() * ppp + 1e-3).floor() / ppp),
     );
+    let win_size = ui.ctx().content_rect().size();
+    surface.set_post_caps(crate::panes::default_post_caps([win_size.x, win_size.y]));
     ui.painter().rect_filled(area, 0.0, theme::BACKGROUND);
     shell.layout.figure = area;
     shell.building.place("viewport", area);

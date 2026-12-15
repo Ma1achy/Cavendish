@@ -632,6 +632,12 @@ impl GpuTimer {
         self.lock().results
     }
 
+    /// Monotonic frame counter value to be assigned to the next timed frame.
+    #[must_use]
+    pub fn next_frame(&self) -> u64 {
+        self.lock().next_frame
+    }
+
     /// Frames that went untimed because the ring was full, scopes or marks dropped for want of
     /// query indices, and read-back frames dropped unread: `(frames_skipped, scopes_dropped,
     /// results_lost)`.
