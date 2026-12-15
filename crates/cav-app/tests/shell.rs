@@ -1801,3 +1801,27 @@ fn t_look1d_header_warnings_show_post_and_lit_badges() {
     rig.shell.run("lighting data").unwrap();
     assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
 }
+
+#[test]
+fn t_blm6_default_post_caps_and_cap_badge_merging() {
+    use cav_render::hdr::{CapReason, PostCaps};
+
+    assert_eq!(cav_app::panes::default_post_caps([390.0, 844.0]), PostCaps::phone());
+    assert_ne!(cav_app::panes::default_post_caps([1440.0, 900.0]), PostCaps::phone());
+
+    let mut rig = Rig::new([1280, 720]);
+    rig.shell.run("load world-box").unwrap();
+    rig.shell.run("lighting beauty").unwrap();
+    rig.shell.render_notes = vec![format!(
+        "post: {}; {}",
+        CapReason::PaneSize.badge_phrase(),
+        CapReason::PaneMemory.badge_phrase()
+    )];
+    let notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        notes.iter().any(|n| n.contains("post:")
+            && n.contains("capped (pane size)")
+            && n.contains("capped (pane memory)")),
+        "{notes:?}"
+    );
+}
