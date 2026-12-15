@@ -392,6 +392,31 @@ fn brick_octant(in: MeshOut) -> u32 {
     return u32(octant_cell.x >= 16.0) + 2u * u32(octant_cell.y >= 16.0) + 4u * u32(octant_cell.z >= 16.0);
 }
 
+// Applies `colour = colour * T_rgb + L_inscatter` in linear unit-white light before tone mapping
+// (`pos` in target-relative metres, `frag_xy` in fragment pixel coordinates `@builtin(position).xy`),
+// using `aerial_transmittance` and `aerial_inscatter` from `aerial.wgsl`.
+fn aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+    if !aerial_is_on() {
+        return colour;
+    }
+    let from_eye = pos - w.eye.xyz;
+    let ortho = w.eye.w > 0.5;
+    let raw_dist = select(length(from_eye), dot(from_eye, w.forward.xyz), ortho);
+    let distance = max(raw_dist, 0.0);
+    var dir_z = clamp(w.forward.z, -1.0, 1.0);
+    if !ortho && raw_dist > 1.0e-6 {
+        dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
+    }
+    var u = frag_xy.x * aerial.viewport.x;
+    if aerial.extra.y >= 0.5 {
+        u = 1.0 - u;
+    }
+    let v = frag_xy.y * aerial.viewport.y;
+    let t_rgb = aerial_transmittance(dir_z, distance);
+    let l_in = aerial_inscatter(u, v, distance);
+    return colour * t_rgb + l_in;
+}
+
 fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;
     let material = (in.info.x >> 8u) & 255u;

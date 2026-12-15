@@ -1496,7 +1496,12 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let want_aerial = look.aerial_perspective && world_draw.is_some();
+        let clouds_c2_will_run = self
+            .clouds_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .will_run_c2(look.clouds);
+        let want_aerial = look.aerial_perspective && (world_draw.is_some() || clouds_c2_will_run);
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
@@ -1609,18 +1614,20 @@ impl Renderer {
             (0, 0)
         };
         let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (clouds_prepared, clouds_bytes_uploaded) = clouds_lock.prepare(
+        let (clouds_prepared, clouds_prep_bytes) = clouds_lock.prepare(
             gpu,
             self.sky.clouds_layout(),
+            self.world.aerial_layout(),
             look.clouds,
             &clouds_atm,
             time,
-            [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y],
-            camera.origin.to_array(),
+            camera,
+            target.size,
             clouds_obs_h,
             sun_direction,
             clouds_exposure,
         );
+        let c2_active = clouds_prepared.as_ref().is_some_and(|cp| cp.c2_active);
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
         if let Some(draw) = world_draw {
@@ -1729,7 +1736,7 @@ impl Renderer {
                 sg.draw_with_clouds(
                     sky_pipes,
                     &mut pass,
-                    clouds_prepared.as_ref().map(|cp| cp.sky_bind_group),
+                    clouds_prepared.as_ref().and_then(|cp| cp.sky_bind_group),
                 );
             }
             timing.statistics_end(&mut pass);
@@ -1783,6 +1790,27 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
+        let (clouds_passes, clouds_draws, clouds_enc_bytes) = if c2_active {
+            let (scene_comp_view, hdr_samples) = match &*route_guard {
+                PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+            };
+            let aerial_bg = aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group());
+            clouds_lock.encode_c2(
+                gpu,
+                &mut encoder,
+                target.size,
+                &target.resolved_depth_view,
+                aerial_bg,
+                scene_comp_view,
+                hdr_samples,
+                active_hdr.is_none() && look.daylight,
+                &mut timing,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let clouds_bytes_uploaded = clouds_prep_bytes + clouds_enc_bytes;
         let (haze_passes, haze_draws, haze_bytes_uploaded) =
             if let (Some((haze_params, haze_plan)), Some(light_group)) =
                 (active_haze, world_gpu.light_group())
@@ -1905,8 +1933,8 @@ impl Renderer {
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
-        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional haze (march + composite) + optional hdr (resolve + splat + bloom + final)
-        let passes = sky_compute_passes + u64::from(has_cull) + 2 + haze_passes + hdr_passes;
+        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional hdr (resolve + splat + bloom + final)
+        let passes = sky_compute_passes + u64::from(has_cull) + 2 + clouds_passes + haze_passes + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
         let dispatches = u64::from(has_cull) + hdr_dispatches;
         if dispatches > 0 {
@@ -1920,6 +1948,7 @@ impl Renderer {
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
             + 1 // +1 for depth_resolve fullscreen triangle
+            + clouds_draws
             + haze_draws
             + hdr_draws;
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);

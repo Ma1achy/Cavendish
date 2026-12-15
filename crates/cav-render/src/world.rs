@@ -2451,6 +2451,12 @@ impl WorldPipelines {
         &self.aerial_layout
     }
 
+    /// The off-state bind group (`on = 0`) for bind group 2 when aerial perspective is disabled.
+    #[must_use]
+    pub(crate) fn aerial_dummy_group(&self) -> &wgpu::BindGroup {
+        &self.aerial_dummy.bind_group
+    }
+
     /// Compiles the world's shaders for targets of `format`, `samples` samples and depth
     /// `depth`.
     #[must_use]

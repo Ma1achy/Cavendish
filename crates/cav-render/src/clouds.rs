@@ -1,10 +1,16 @@
-//! GPU state and `f32` uniform lowering for C1 clouds (`TASK-S21-34`,
-//! `docs/research/atmosphere.md` §6.2 & §6.4):
+//! GPU state and `f32` uniform lowering for C1 (`TASK-S21-34`) and C2 (`TASK-S21-35`) clouds
+//! (`docs/research/atmosphere.md` §6.1–6.4):
 //! - `clouds_c1.wgsl`: 2-D quantized voxel-cell cloud shell inside `sky.wgsl` (`@group(1)` of
 //!   `SkyPipelines`), evaluating at most **1 `textureLoad` fetch per pixel** from the `256 × 256`
 //!   `R8Unorm` coverage tile (`64 KiB`);
 //! - `clouds_shadow.wgsl`: projected ground shadow along the sun direction (`offset = h / tan(elev)`)
-//!   inside `@group(3)` of `WorldPipelines`, multiplying `sun_vis` alone.
+//!   inside `@group(3)` of `WorldPipelines`, multiplying `sun_vis` alone;
+//! - `clouds_march.wgsl`: half-resolution 2-level hierarchical voxel DDA volumetric cloud march
+//!   using Schneider–Vos (2015) `128³` shape + `32³` erosion + `256²` weather textures, 6 cone sun
+//!   samples, Wrenninge octaves (`a <= b`), dual-lobe HG, Beer–powder, analytic step integration,
+//!   and aerial perspective at `D_cloud`;
+//! - `clouds_composite.wgsl`: depth-aware bilateral upsample and alpha-over composite onto the scene
+//!   target (`Rgba16Float` HDR or `Rgba8UnormSrgb` display).
 //!
 //! **Data-look & zero-coverage invariance.** [`CloudsGpu`] stays unallocated (`0 B` in `GpuLedger`)
 //! whenever `ResolvedLook::clouds == false` or `CloudSpec::coverage == 0.0`.
@@ -12,15 +18,44 @@
 use bytemuck::{Pod, Zeroable};
 use cav_core::atmosphere::Atmosphere;
 use cav_core::clouds::{
-    CLOUD_TILE_SIDE, CloudC1Cpu, CloudControl, CloudSpec, CloudWindProfile, MIN_SHADOW_SUN_Z,
+    CLOUD_EROSION_SIDE, CLOUD_MAX_FINE_STEPS, CLOUD_SHAPE_SIDE, CLOUD_TILE_SIDE, CloudC1Cpu, CloudC2Cpu,
+    CloudControl, CloudSpec, CloudWindProfile, MIN_SHADOW_SUN_Z, build_weather_map,
+    canonical_erosion_noise_32, canonical_shape_noise_128,
 };
 use cav_core::time::Time;
 use cav_gpu::{Gpu, wgpu};
 
+use crate::camera::Camera;
+use crate::gpu_time::FrameTiming;
+use crate::hdr::HDR_FORMAT;
+use crate::renderer::COLOUR_FORMAT;
+use crate::sky::SkyCamera;
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
 /// Exact byte size of the `256 × 256` `R8Unorm` C1 cloud coverage texture (`65 536 B = 64 KiB`).
 pub const CLOUD_COVERAGE_BYTES: u64 = (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as u64;
+
+/// Exact byte size of the `128³` `Rgba8Unorm` Schneider–Vos shape noise texture (`8 MiB`).
+pub const CLOUD_SHAPE_BYTES: u64 = (CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * 4) as u64;
+
+/// Exact byte size of the `32³` `Rgba8Unorm` Schneider–Vos erosion noise texture (`128 KiB`).
+pub const CLOUD_EROSION_BYTES: u64 =
+    (CLOUD_EROSION_SIDE * CLOUD_EROSION_SIDE * CLOUD_EROSION_SIDE * 4) as u64;
+
+/// Exact byte size of the `256 × 256` `Rgba8Unorm` C2 weather map (`256 KiB`).
+pub const CLOUD_WEATHER_BYTES: u64 = (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE * 4) as u64;
+
+/// Cloud rendering rung (`TASK-S21-34` C1 2-D shell vs `TASK-S21-35` C2 3-D volumetric voxel DDA).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudRung {
+    /// Clouds disabled (`0 B` GPU memory).
+    Off,
+    /// C1 2-D quantized voxel-cell shell inside `fs_sky` (`TASK-S21-34`, web/phone rung).
+    ShellC1,
+    /// C2 3-D hierarchical voxel DDA volumetric clouds (`TASK-S21-35`, desktop beauty default).
+    #[default]
+    VolumetricC2,
+}
 
 /// WGSL source for C1 sky-shell rendering (`clouds_c1.wgsl`).
 #[must_use]
@@ -28,10 +63,30 @@ pub fn sky_source() -> &'static str {
     include_str!("clouds_c1.wgsl")
 }
 
-/// WGSL source for C1 projected ground shadows (`clouds_shadow.wgsl`).
+/// WGSL source for C1/C2 projected ground shadows (`clouds_shadow.wgsl`).
 #[must_use]
 pub fn shadow_source() -> &'static str {
     include_str!("clouds_shadow.wgsl")
+}
+
+/// WGSL source for C2 half-resolution volumetric cloud march (`tone.wgsl` + `aerial.wgsl` +
+/// `clouds_march.wgsl`).
+#[must_use]
+pub const fn march_shader_source() -> &'static str {
+    concat!(
+        include_str!("tone.wgsl"),
+        "\n",
+        include_str!("aerial.wgsl"),
+        "\n",
+        include_str!("clouds_march.wgsl")
+    )
+}
+
+/// WGSL source for C2 depth-aware bilateral upsample & composite (`tone.wgsl` +
+/// `clouds_composite.wgsl`).
+#[must_use]
+pub const fn composite_shader_source() -> &'static str {
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("clouds_composite.wgsl"))
 }
 
 /// 96-byte uniform block bound at `@group(1) @binding(0)` of `sky.wgsl` (`clouds_c1.wgsl`).
@@ -241,6 +296,128 @@ impl TileKey {
     }
 }
 
+/// 288-byte uniform block bound at `@group(0) @binding(0)` of `clouds_march.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct CloudC2Uniform {
+    /// `[cam_forward.xyz, inv_half_width]`.
+    pub cam_forward: [f32; 4],
+    /// `[cam_right_scaled.xyz, inv_half_height]`.
+    pub cam_right: [f32; 4],
+    /// `[cam_up_scaled.xyz, near_m]`.
+    pub cam_up: [f32; 4],
+    /// `[eye.xyz, ortho_far_m]`.
+    pub eye_far: [f32; 4],
+    /// `[ortho_right.xyz, ortho_half_width_m]`.
+    pub ortho_right: [f32; 4],
+    /// `[ortho_up.xyz, ortho_half_height_m]`.
+    pub ortho_up: [f32; 4],
+    /// `[base_altitude_m, thickness_m, ground_radius_m, observer_height_m]`.
+    pub shell: [f32; 4],
+    /// `[voxel_pitch_u, voxel_pitch_v, voxel_pitch_z, domain_size_m]`.
+    pub pitch_dom: [f32; 4],
+    /// `[basis_u.x, basis_u.y, origin_wrapped_u, origin_wrapped_v]`.
+    pub basis_orig: [f32; 4],
+    /// `[shear_offset_u, shear_offset_v, weather_cell_m, extinction_per_m]`.
+    pub shear_ext: [f32; 4],
+    /// `[boil_z_a, boil_z_b, boil_blend, updraft_offset_m]`.
+    pub boil: [f32; 4],
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, single_scatter_albedo]`.
+    pub sun_albedo: [f32; 4],
+    /// `[sun_irradiance_cloud.r, g, b, powder_strength]`.
+    pub sun_irrad: [f32; 4],
+    /// `[sky_ambient_top.r, g, b, wrenninge_a]`.
+    pub sky_top: [f32; 4],
+    /// `[sky_ambient_bottom.r, g, b, wrenninge_b]`.
+    pub sky_bot: [f32; 4],
+    /// `[g0, g1, w, wrenninge_c]`.
+    pub phase_wren: [f32; 4],
+    /// `[full_width, full_height, half_width, half_height]`.
+    pub dims: [u32; 4],
+    /// `[cloud_type_code, flags, max_fine_steps, wrenninge_octaves]`.
+    pub counts: [u32; 4],
+}
+
+impl CloudC2Uniform {
+    /// Lowers `(cpu, camera, pane_size, control)` into the exact `CloudC2Uniform` layout read by
+    /// `clouds_march.wgsl`.
+    #[must_use]
+    pub fn of(cpu: &CloudC2Cpu, camera: &Camera, pane_size: [u32; 2], control: CloudControl) -> Self {
+        let full_w = pane_size[0].max(1);
+        let full_h = pane_size[1].max(1);
+        let half_w = full_w.div_ceil(2);
+        let half_h = full_h.div_ceil(2);
+        let sky_cam = SkyCamera::of(camera, [full_w, full_h], cpu.observer_height_m);
+        let eye = camera.eye.to_f32();
+        let right = camera.right.to_f32();
+        let up = camera.up.to_f32();
+        let aspect = (f64::from(full_w) / f64::from(full_h)) as f32;
+        let half_height = camera.half_height as f32;
+
+        let mut flags = u32::from(cpu.enabled);
+        if cpu.binary_pop_control {
+            flags |= 2;
+        }
+        if control == CloudControl::DisableAerialPerspective {
+            flags |= 4;
+        }
+
+        Self {
+            cam_forward: [sky_cam.forward[0], sky_cam.forward[1], sky_cam.forward[2], 1.0 / (half_w as f32)],
+            cam_right: [
+                sky_cam.right_scaled[0],
+                sky_cam.right_scaled[1],
+                sky_cam.right_scaled[2],
+                1.0 / (half_h as f32),
+            ],
+            cam_up: [sky_cam.up_scaled[0], sky_cam.up_scaled[1], sky_cam.up_scaled[2], camera.near as f32],
+            eye_far: [eye[0], eye[1], eye[2], camera.far as f32],
+            ortho_right: [right[0], right[1], right[2], half_height * aspect],
+            ortho_up: [up[0], up[1], up[2], half_height],
+            shell: [cpu.base_altitude_m, cpu.thickness_m, cpu.ground_radius_m, cpu.observer_height_m],
+            pitch_dom: [cpu.voxel_pitch_m[0], cpu.voxel_pitch_m[1], cpu.voxel_pitch_m[2], cpu.domain_size_m],
+            basis_orig: [cpu.basis_u[0], cpu.basis_u[1], cpu.origin_wrapped_uv[0], cpu.origin_wrapped_uv[1]],
+            shear_ext: [
+                cpu.shear_offset_uv[0],
+                cpu.shear_offset_uv[1],
+                cpu.weather_cell_m,
+                cpu.extinction_per_m,
+            ],
+            boil: cpu.boil_params,
+            sun_albedo: [cpu.sun_dir[0], cpu.sun_dir[1], cpu.sun_dir[2], cpu.single_scatter_albedo],
+            sun_irrad: [
+                cpu.sun_irradiance_cloud[0],
+                cpu.sun_irradiance_cloud[1],
+                cpu.sun_irradiance_cloud[2],
+                cpu.powder_strength,
+            ],
+            sky_top: [
+                cpu.sky_ambient_top[0],
+                cpu.sky_ambient_top[1],
+                cpu.sky_ambient_top[2],
+                cpu.wrenninge.a,
+            ],
+            sky_bot: [
+                cpu.sky_ambient_bottom[0],
+                cpu.sky_ambient_bottom[1],
+                cpu.sky_ambient_bottom[2],
+                cpu.wrenninge.b,
+            ],
+            phase_wren: [cpu.dual_phase[0], cpu.dual_phase[1], cpu.dual_phase[2], cpu.wrenninge.c],
+            dims: [full_w, full_h, half_w, half_h],
+            counts: [cpu.cloud_type.code(), flags, CLOUD_MAX_FINE_STEPS, cpu.wrenninge.octaves],
+        }
+    }
+}
+
+/// 16-byte uniform block bound at `@group(0) @binding(0)` of `clouds_composite.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct CloudCompositeUniform {
+    /// `[inv_full_width, inv_full_height, tone_in_comp, 0.0]`.
+    pub params: [f32; 4],
+}
+
 struct CloudsGpuResources {
     coverage_tex: TrackedTexture,
     coverage_view: wgpu::TextureView,
@@ -252,7 +429,430 @@ struct CloudsGpuResources {
     last_shadow_uniform: Option<CloudShadowUniform>,
 }
 
-/// Persistent GPU resources and configuration for C1 clouds (`TASK-S21-34`).
+struct CloudsC2Scratch {
+    size: [u32; 2],
+    tex: TrackedTexture,
+    view: wgpu::TextureView,
+}
+
+impl CloudsC2Scratch {
+    fn new(gpu: &Gpu, pane_size: [u32; 2]) -> Self {
+        let half = [pane_size[0].max(1).div_ceil(2), pane_size[1].max(1).div_ceil(2)];
+        let tex = tracked::texture(
+            gpu,
+            K::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("clouds c2 half-res"),
+                size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { size: half, tex, view }
+    }
+}
+
+struct CloudsC2Resources {
+    _shape_tex: TrackedTexture,
+    _erosion_tex: TrackedTexture,
+    weather_tex: TrackedTexture,
+    weather_view: wgpu::TextureView,
+    march_uniform: TrackedBuffer,
+    shadow_uniform: TrackedBuffer,
+    comp_uniform: TrackedBuffer,
+    march_bg_0: wgpu::BindGroup,
+    march_depth_layout: wgpu::BindGroupLayout,
+    march_pipeline: wgpu::RenderPipeline,
+    comp_layout: wgpu::BindGroupLayout,
+    comp_display: wgpu::RenderPipeline,
+    comp_hdr: Option<(u32, wgpu::RenderPipeline)>,
+    comp_module: wgpu::ShaderModule,
+    comp_pipeline_layout: wgpu::PipelineLayout,
+    scratch: Option<CloudsC2Scratch>,
+    last_weather_key: Option<TileKey>,
+    last_march_uniform: Option<CloudC2Uniform>,
+    last_shadow_uniform: Option<CloudShadowUniform>,
+    last_comp_uniform: Option<CloudCompositeUniform>,
+}
+
+impl CloudsC2Resources {
+    fn new(gpu: &Gpu, aerial_layout: &wgpu::BindGroupLayout) -> Self {
+        let device = &gpu.device;
+
+        let shape_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("clouds c2 shape 128"),
+                size: wgpu::Extent3d {
+                    width: CLOUD_SHAPE_SIDE,
+                    height: CLOUD_SHAPE_SIDE,
+                    depth_or_array_layers: CLOUD_SHAPE_SIDE,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        let shape_bytes = canonical_shape_noise_128();
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: shape_tex.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &shape_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(CLOUD_SHAPE_SIDE * 4),
+                rows_per_image: Some(CLOUD_SHAPE_SIDE),
+            },
+            wgpu::Extent3d {
+                width: CLOUD_SHAPE_SIDE,
+                height: CLOUD_SHAPE_SIDE,
+                depth_or_array_layers: CLOUD_SHAPE_SIDE,
+            },
+        );
+        let shape_view = shape_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let erosion_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("clouds c2 erosion 32"),
+                size: wgpu::Extent3d {
+                    width: CLOUD_EROSION_SIDE,
+                    height: CLOUD_EROSION_SIDE,
+                    depth_or_array_layers: CLOUD_EROSION_SIDE,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        let erosion_bytes = canonical_erosion_noise_32();
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: erosion_tex.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &erosion_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(CLOUD_EROSION_SIDE * 4),
+                rows_per_image: Some(CLOUD_EROSION_SIDE),
+            },
+            wgpu::Extent3d {
+                width: CLOUD_EROSION_SIDE,
+                height: CLOUD_EROSION_SIDE,
+                depth_or_array_layers: CLOUD_EROSION_SIDE,
+            },
+        );
+        let erosion_view = erosion_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let weather_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("clouds c2 weather 256"),
+                size: wgpu::Extent3d {
+                    width: CLOUD_TILE_SIDE,
+                    height: CLOUD_TILE_SIDE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        let weather_view = weather_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let march_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "clouds c2 march uniform",
+            size_of::<CloudC2Uniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let shadow_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "clouds c2 shadow uniform",
+            size_of::<CloudShadowUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let comp_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "clouds c2 comp uniform",
+            size_of::<CloudCompositeUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let march_layout_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clouds c2 march 0"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<CloudC2Uniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let march_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clouds c2 march depth"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+
+        let march_bg_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds c2 march 0"),
+            layout: &march_layout_0,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: march_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shape_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&erosion_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&weather_view),
+                },
+            ],
+        });
+
+        let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds c2 march"),
+            source: wgpu::ShaderSource::Wgsl(march_shader_source().into()),
+        });
+        let march_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clouds c2 march"),
+            bind_group_layouts: &[Some(&march_layout_0), Some(&march_depth_layout), Some(aerial_layout)],
+            immediate_size: 0,
+        });
+        let march_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clouds c2 march"),
+            layout: Some(&march_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &march_module,
+                entry_point: Some("vs_clouds_march"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &march_module,
+                entry_point: Some("fs_clouds_march"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clouds c2 composite"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<CloudCompositeUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let comp_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds c2 composite"),
+            source: wgpu::ShaderSource::Wgsl(composite_shader_source().into()),
+        });
+        let comp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clouds c2 composite"),
+            bind_group_layouts: &[Some(&comp_layout)],
+            immediate_size: 0,
+        });
+        let comp_display =
+            make_c2_comp_pipeline(device, &comp_pipeline_layout, &comp_module, COLOUR_FORMAT, 1);
+
+        Self {
+            _shape_tex: shape_tex,
+            _erosion_tex: erosion_tex,
+            weather_tex,
+            weather_view,
+            march_uniform,
+            shadow_uniform,
+            comp_uniform,
+            march_bg_0,
+            march_depth_layout,
+            march_pipeline,
+            comp_layout,
+            comp_display,
+            comp_hdr: None,
+            comp_module,
+            comp_pipeline_layout,
+            scratch: None,
+            last_weather_key: None,
+            last_march_uniform: None,
+            last_shadow_uniform: None,
+            last_comp_uniform: None,
+        }
+    }
+
+    fn bytes_live(&self) -> u64 {
+        let scratch_bytes = self.scratch.as_ref().map_or(0, |s| s.tex.byte_size());
+        CLOUD_SHAPE_BYTES
+            + CLOUD_EROSION_BYTES
+            + self.weather_tex.byte_size()
+            + self.march_uniform.size()
+            + self.shadow_uniform.size()
+            + self.comp_uniform.size()
+            + scratch_bytes
+    }
+}
+
+fn make_c2_comp_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    samples: u32,
+) -> wgpu::RenderPipeline {
+    let blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::SrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("clouds c2 composite"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_clouds_comp"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_clouds_comp"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::COLOR,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Persistent GPU resources and configuration for C1 (`TASK-S21-34`) and C2 (`TASK-S21-35`)
+/// clouds.
 ///
 /// Lazily allocates GPU resources only when `ResolvedLook::clouds` (or `CloudControl::ForceOnDataLook`)
 /// is active AND `spec.is_active()` (`coverage > 0.0`), leaving data-look and clear-sky renderers at
@@ -265,9 +865,12 @@ pub struct CloudsGpu {
     pub wind: CloudWindProfile,
     /// Paired failing-control toggle for tests.
     pub control: CloudControl,
+    /// Active rendering rung (`ShellC1` or `VolumetricC2`, defaulting to `VolumetricC2`).
+    pub rung: CloudRung,
     /// Optional explicit `256 × 256` `u8` coverage tile override (for isolated shadow-geometry tests).
     pub test_tile_override: Option<Vec<u8>>,
     resources: Option<CloudsGpuResources>,
+    c2_resources: Option<CloudsC2Resources>,
 }
 
 impl std::fmt::Debug for CloudsGpu {
@@ -276,47 +879,84 @@ impl std::fmt::Debug for CloudsGpu {
             .field("spec", &self.spec)
             .field("wind", &self.wind)
             .field("control", &self.control)
-            .field("allocated", &self.resources.is_some())
+            .field("rung", &self.rung)
+            .field("c1_allocated", &self.resources.is_some())
+            .field("c2_allocated", &self.c2_resources.is_some())
             .finish()
     }
 }
 
 /// Per-frame GPU handles returned by [`CloudsGpu::prepare`] when clouds are active.
 pub(crate) struct CloudsPrepared<'a> {
-    pub(crate) sky_bind_group: &'a wgpu::BindGroup,
+    pub(crate) sky_bind_group: Option<&'a wgpu::BindGroup>,
     pub(crate) coverage_view: &'a wgpu::TextureView,
     pub(crate) shadow_uniform: &'a TrackedBuffer,
+    pub(crate) c2_active: bool,
 }
 
 impl CloudsGpu {
     /// GPU bytes currently allocated by `CloudsGpu` (`0 B` until clouds with `coverage > 0` draw).
     #[must_use]
-    pub const fn allocated_bytes(&self) -> u64 {
-        if self.resources.is_some() {
+    pub fn allocated_bytes(&self) -> u64 {
+        let c1 = if self.resources.is_some() {
             CLOUD_COVERAGE_BYTES + size_of::<CloudC1Uniform>() as u64 + size_of::<CloudShadowUniform>() as u64
         } else {
             0
+        };
+        let c2 = self.c2_resources.as_ref().map_or(0, CloudsC2Resources::bytes_live);
+        c1 + c2
+    }
+
+    /// Whether `CloudsGpu` has allocated GPU resources (`0 B` when `false`).
+    #[must_use]
+    pub const fn has_gpu_resources(&self) -> bool {
+        self.resources.is_some() || self.c2_resources.is_some()
+    }
+
+    /// Returns `true` when C2 volumetric clouds will actively render for `want_clouds`.
+    #[must_use]
+    pub fn will_run_c2(&self, want_clouds: bool) -> bool {
+        let active_look = want_clouds || self.control == CloudControl::ForceOnDataLook;
+        self.rung == CloudRung::VolumetricC2 && active_look && self.spec.is_active()
+    }
+
+    /// Drops the half-resolution C2 scratch texture while keeping noise LUTs and pipelines.
+    pub fn clear_c2_scratch(&mut self) {
+        if let Some(c2) = self.c2_resources.as_mut() {
+            c2.scratch = None;
         }
     }
 
-    /// Whether `CloudsGpu` has allocated its `256 × 256` coverage texture on the GPU.
-    #[must_use]
-    pub const fn has_gpu_resources(&self) -> bool {
-        self.resources.is_some()
+    /// Releases all lazily allocated C1 and C2 cloud GPU textures and buffers (`0 B` retained).
+    pub fn clear_gpu(&mut self) {
+        self.resources = None;
+        self.c2_resources = None;
     }
 
-    /// Prepares GPU coverage tile and uniforms for the current frame, returning `None` (`0 B`
-    /// allocated if not yet created) when clouds are off or `coverage == 0.0`.
+    /// Reads back the half-resolution `Rgba16Float` C2 cloud march output (`[r, g, b]` linear
+    /// unit-whites, rows top to bottom) when allocated (waits for GPU: tests only).
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    pub fn read_c2_half_res_rgb(&self, gpu: &Gpu) -> Result<Option<Vec<[f32; 3]>>, String> {
+        let Some(c2) = self.c2_resources.as_ref() else { return Ok(None) };
+        let Some(s) = c2.scratch.as_ref() else { return Ok(None) };
+        crate::hdr::read_rgba16float_rgb(gpu, s.tex.raw()).map(Some)
+    }
+
+    /// Prepares GPU coverage/weather/noise textures and uniforms for the current frame, returning
+    /// `None` (`0 B` allocated if not yet created) when clouds are off or `coverage == 0.0`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare<'a>(
         &'a mut self,
         gpu: &Gpu,
         sky_layout: &wgpu::BindGroupLayout,
+        aerial_layout: &wgpu::BindGroupLayout,
         want_clouds: bool,
         atm: &Atmosphere,
         time: Time,
-        camera_world_xy: [f64; 2],
-        target_world: [f64; 3],
+        camera: &Camera,
+        pane_size: [u32; 2],
         observer_height_m: f32,
         sun_direction: [f32; 3],
         exposure_scale: f32,
@@ -326,11 +966,14 @@ impl CloudsGpu {
             .test_tile_override
             .as_ref()
             .is_some_and(|v| v.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize);
-        if !active_look || (!self.spec.is_active() && !has_override) {
+        if self.rung == CloudRung::Off || !active_look || (!self.spec.is_active() && !has_override) {
             return (None, 0);
         }
 
-        let mut cpu = CloudC1Cpu::build(
+        let camera_world_xy = [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y];
+        let target_world = camera.origin.to_array();
+
+        let mut cpu_c1 = CloudC1Cpu::build(
             &self.spec,
             &self.wind,
             atm,
@@ -345,8 +988,79 @@ impl CloudsGpu {
         if let Some(ov) = &self.test_tile_override
             && ov.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize
         {
-            cpu.enabled = true;
-            cpu.tile = ov.iter().map(|&b| f32::from(b) / 255.0).collect();
+            cpu_c1.enabled = true;
+            cpu_c1.tile = ov.iter().map(|&b| f32::from(b) / 255.0).collect();
+        }
+
+        if self.rung == CloudRung::VolumetricC2 && !has_override {
+            let cpu_c2 = CloudC2Cpu::build(
+                &self.spec,
+                &self.wind,
+                atm,
+                time,
+                camera_world_xy,
+                observer_height_m,
+                sun_direction,
+                exposure_scale,
+                self.control,
+            );
+            let mut uploaded = 0u64;
+            if self.c2_resources.is_none() {
+                cav_prof::count!(work, "gpu.buffers_created", 6);
+                self.c2_resources = Some(CloudsC2Resources::new(gpu, aerial_layout));
+                uploaded += CLOUD_SHAPE_BYTES + CLOUD_EROSION_BYTES;
+            }
+            let c2 = self.c2_resources.as_mut().expect("allocated above");
+
+            let weather_key = TileKey::of(&self.spec, None);
+            if c2.last_weather_key.as_ref() != Some(&weather_key) {
+                let bytes = build_weather_map(&self.spec);
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: c2.weather_tex.raw(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(CLOUD_TILE_SIDE * 4),
+                        rows_per_image: Some(CLOUD_TILE_SIDE),
+                    },
+                    wgpu::Extent3d {
+                        width: CLOUD_TILE_SIDE,
+                        height: CLOUD_TILE_SIDE,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                c2.last_weather_key = Some(weather_key);
+                uploaded += bytes.len() as u64;
+            }
+
+            let march_u = CloudC2Uniform::of(&cpu_c2, camera, pane_size, self.control);
+            if c2.last_march_uniform != Some(march_u) {
+                tracked::write_buffer(gpu, &c2.march_uniform, 0, bytemuck::bytes_of(&march_u));
+                c2.last_march_uniform = Some(march_u);
+                uploaded += size_of::<CloudC2Uniform>() as u64;
+            }
+
+            let shadow_u = CloudShadowUniform::of(&cpu_c1);
+            if c2.last_shadow_uniform != Some(shadow_u) {
+                tracked::write_buffer(gpu, &c2.shadow_uniform, 0, bytemuck::bytes_of(&shadow_u));
+                c2.last_shadow_uniform = Some(shadow_u);
+                uploaded += size_of::<CloudShadowUniform>() as u64;
+            }
+
+            return (
+                Some(CloudsPrepared {
+                    sky_bind_group: None,
+                    coverage_view: &c2.weather_view,
+                    shadow_uniform: &c2.shadow_uniform,
+                    c2_active: true,
+                }),
+                uploaded,
+            );
         }
 
         if self.resources.is_none() {
@@ -440,14 +1154,14 @@ impl CloudsGpu {
             uploaded += bytes.len() as u64;
         }
 
-        let sky_u = CloudC1Uniform::of(&cpu);
+        let sky_u = CloudC1Uniform::of(&cpu_c1);
         if res.last_sky_uniform != Some(sky_u) {
             tracked::write_buffer(gpu, &res.sky_uniform, 0, bytemuck::bytes_of(&sky_u));
             res.last_sky_uniform = Some(sky_u);
             uploaded += size_of::<CloudC1Uniform>() as u64;
         }
 
-        let shadow_u = CloudShadowUniform::of(&cpu);
+        let shadow_u = CloudShadowUniform::of(&cpu_c1);
         if res.last_shadow_uniform != Some(shadow_u) {
             tracked::write_buffer(gpu, &res.shadow_uniform, 0, bytemuck::bytes_of(&shadow_u));
             res.last_shadow_uniform = Some(shadow_u);
@@ -456,12 +1170,134 @@ impl CloudsGpu {
 
         (
             Some(CloudsPrepared {
-                sky_bind_group: &res.sky_bind_group,
+                sky_bind_group: Some(&res.sky_bind_group),
                 coverage_view: &res.coverage_view,
                 shadow_uniform: &res.shadow_uniform,
+                c2_active: false,
             }),
             uploaded,
         )
+    }
+
+    /// Encodes the C2 half-resolution volumetric march (`"clouds march"`) and depth-aware bilateral
+    /// composite (`"clouds composite"`), returning `(passes, draws, bytes_uploaded)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_c2(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        pane_size: [u32; 2],
+        resolved_depth_view: &wgpu::TextureView,
+        aerial_group: &wgpu::BindGroup,
+        scene_target_view: &wgpu::TextureView,
+        hdr_samples: Option<u32>,
+        tone_in_comp: bool,
+        timing: &mut FrameTiming<'_>,
+    ) -> (u64, u64, u64) {
+        let Some(c2) = self.c2_resources.as_mut() else {
+            return (0, 0, 0);
+        };
+        let full_w = pane_size[0].max(1);
+        let full_h = pane_size[1].max(1);
+        let half = [full_w.div_ceil(2), full_h.div_ceil(2)];
+        if c2.scratch.as_ref().is_none_or(|s| s.size != half) {
+            c2.scratch = Some(CloudsC2Scratch::new(gpu, pane_size));
+        }
+
+        let comp_u = CloudCompositeUniform {
+            params: [1.0 / (full_w as f32), 1.0 / (full_h as f32), if tone_in_comp { 1.0 } else { 0.0 }, 0.0],
+        };
+        let mut uploaded = 0u64;
+        if c2.last_comp_uniform != Some(comp_u) {
+            tracked::write_buffer(gpu, &c2.comp_uniform, 0, bytemuck::bytes_of(&comp_u));
+            c2.last_comp_uniform = Some(comp_u);
+            uploaded += size_of::<CloudCompositeUniform>() as u64;
+        }
+
+        let march_bg_1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds c2 march depth"),
+            layout: &c2.march_depth_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+            }],
+        });
+
+        let scratch_view = &c2.scratch.as_ref().expect("allocated above").view;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clouds march"),
+                timestamp_writes: timing.render_writes("gpu.clouds.march"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scratch_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&c2.march_pipeline);
+            pass.set_bind_group(0, &c2.march_bg_0, &[]);
+            pass.set_bind_group(1, &march_bg_1, &[]);
+            pass.set_bind_group(2, aerial_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        let comp_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds c2 composite"),
+            layout: &c2.comp_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: c2.comp_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scratch_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                },
+            ],
+        });
+        let comp_pipe = if let Some(samples) = hdr_samples {
+            if c2.comp_hdr.as_ref().is_none_or(|(s, _)| *s != samples) {
+                c2.comp_hdr = Some((
+                    samples,
+                    make_c2_comp_pipeline(
+                        &gpu.device,
+                        &c2.comp_pipeline_layout,
+                        &c2.comp_module,
+                        HDR_FORMAT,
+                        samples,
+                    ),
+                ));
+            }
+            &c2.comp_hdr.as_ref().expect("populated above").1
+        } else {
+            &c2.comp_display
+        };
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clouds composite"),
+                timestamp_writes: timing.render_writes("gpu.clouds.composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(comp_pipe);
+            pass.set_bind_group(0, &comp_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        (2, 2, uploaded)
     }
 }
 
@@ -503,5 +1339,29 @@ mod tests {
         // Paired failing control: adding a second fetch violates the 1-fetch/px budget.
         let with_extra = format!("{sky_wgsl}\n// textureLoad(cloud_coverage_tex, vec2<i32>(0), 0)");
         assert!(count_texture_fetches(&with_extra) > 1);
+    }
+
+    /// `C2-4`: C2 march & composite WGSL shaders validate in `naga`, use core WebGPU `textureLoad`
+    /// only (`0` `textureSample`), and match Rust uniform sizes & constants.
+    #[test]
+    fn c2_wgsl_validates_in_naga_and_matches_rust_constants() {
+        assert_eq!(size_of::<CloudC2Uniform>(), 288);
+        assert_eq!(size_of::<CloudCompositeUniform>(), 16);
+
+        let march_src = march_shader_source();
+        let comp_src = composite_shader_source();
+        assert_eq!(validate_wgsl(march_src), Ok(()));
+        assert_eq!(validate_wgsl(comp_src), Ok(()));
+        assert_eq!(march_src.matches("textureSample").count(), 0, "core WebGPU only");
+        assert_eq!(comp_src.matches("textureSample").count(), 0, "core WebGPU only");
+
+        let march_only = include_str!("clouds_march.wgsl");
+        assert!(march_only.contains(&format!("const C2_SHAPE_SIDE: i32 = {CLOUD_SHAPE_SIDE};")));
+        assert!(march_only.contains(&format!("const C2_EROSION_SIDE: i32 = {CLOUD_EROSION_SIDE};")));
+        assert!(march_only.contains(&format!("const C2_WEATHER_SIDE: i32 = {CLOUD_TILE_SIDE};")));
+
+        // Paired failing control: removing `aerial.wgsl` leaves `aerial_is_on` unresolved.
+        let without_aerial = march_src.replace(include_str!("aerial.wgsl"), "");
+        assert!(validate_wgsl(&without_aerial).is_err());
     }
 }

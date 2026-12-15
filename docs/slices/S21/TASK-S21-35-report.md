@@ -16,3 +16,40 @@ weakened after measurement.
 | `C2-3` | Slab validation against `f64` Monte Carlo path-traced reference | Against a CPU `f64` Monte Carlo path-traced slab oracle (`ω_0 = 1`, dual-lobe Henyey–Greenstein phase), the volumetric slab integrator with Wrenninge octaves (`a <= b`) agrees within **`<= 10 %` in transmittance** and **`<= 20 %` in reflected radiance** (and C1 `thin_layer_transmittance` agrees within `<= 15 %` of C2 slab transmittance as required by `TASK-S21-34`) | Single scattering only (`N = 1` octave, no multiple scattering) or `a > b` (`a = 0.65, b = 0.40`) falls outside the `20 %` reflected-radiance / `10 %` transmittance bounds |
 | `C2-4` | Schneider–Vos 3D noise, hierarchical voxel DDA, 6 cone light samples, wind/boiling determinism & aerial perspective | (a) Deterministic `128³` `Rgba8Unorm` Perlin–Worley + 3-octave Worley shape noise (`8 MiB`), `32³` `Rgba8Unorm` 3-octave Worley erosion noise (`128 KiB`), and `256²` `Rgba8Unorm` coverage/type/precipitation weather map (`256 KiB`) drive a 2-level hierarchical voxel DDA (`4³` macro-block cheap sampler -> `1³` quantized fine voxel full sampler) with 6 cone sun samples, Beer–powder rim, voxel-face shading / 6-neighbour AO / edge bevel, and dual-lobe HG phase; (b) dual-phase convective boiling evolves smoothly (`<= 3 %` max per-second luminance step on `1 s` steps over `60 s`) and `WindField` Ekman shear + `f64` `turns` advection gives **bit-identical** RGBA/PNG bytes across arbitrary seek orders (`0 -> 10^6 -> 42 -> 42 s`); (c) aerial perspective (`aerial_transmittance`, `aerial_inscatter` at transmittance-weighted mean depth `D_cloud`) attenuates distant horizon clouds cleanly without double `pre_exposure` multiplication; (d) all new WGSL modules are registered in `WGSL_MODULES` (`xtask/src/web.rs`) and pass `naga` + `wgsl_grammar` | (i) Binary threshold density (`CloudControl::BinaryVoxelPop`) causes `> 25 %` single-step luminance pops; (ii) omitting aerial perspective leaves distant low-elevation clouds unattenuated relative to `D_cloud` |
 | `C2-5` | Data-look invariance, `0 B` VRAM when off, exact `GpuMemoryLedger`, and GTX 1660 SUPER cost | (a) In `LookSpec::data()`, non-`Shaded` draw styles, or `coverage == 0.0`, `CloudsGpu` allocates **`0 B`** in `GpuMemoryLedger` and rendered PNG bytes on `town`, `town-colour`, and `thin3d` remain **bit-for-bit identical** with overcast C2 clouds attached vs absent (including after a cloudy C2 beauty draw on the same `Renderer`); (b) when C2 is active, 8-cycle `PR-M2a` and `PR-M3` `GpuMemoryLedger` checks hold exact (zero unledgered buffers, zero leaks, zero stack-pointer-keyed bind-group caches); (c) GTX 1660 SUPER frame cost (`gpu.clouds.march` + `gpu.clouds.composite` at `1920 × 1080` and test resolutions) is measured via `FrameTiming` and recorded in `§5` (`<= 1.50 ms` target at `1080p`) | Planting `CloudControl::ForceOnDataLook` mutates data-look bytes and allocates `> 0 B` cloud VRAM |
+
+
+## 2. What was built
+
+- **Schneider–Vos (2015) noise, C2 volumetric physics core, and slab validation twins** ([`crates/cav-core/src/clouds.rs`](crates/cav-core/src/clouds.rs)):
+  - Added deterministic tileable 3-D noise generators (`build_shape_noise_128`: `128³` `Rgba8Unorm` Perlin–Worley + 3 Worley octaves, `8 MiB`; `build_erosion_noise_32`: `32³` `Rgba8Unorm` 3-octave Worley erosion, `128 KiB`; memoised via `OnceLock`) and the `256 × 256` `Rgba8Unorm` 2-D weather map (`build_weather_map`: coverage `R`, precipitation `G`, cloud type `B`, top-height modulation `A`, `256 KiB`).
+  - Added per-`CloudType` vertical height profiles (`vertical_profile`), convective shear tilt timescales (`tilt_time_s`), and Beer–powder strengths (`powder_strength`).
+  - Implemented `WrenningeParams` (`N = 3`, `a = 0.45 <= b = 0.50, c = 0.50` with `clamped_energy_safe`), `analytic_step_integral` (`S · (1 − exp(−σ_t Δs)) / σ_t` with stable Taylor fallback), `beer_powder`, slab validation helpers (`march_uniform_slab_analytic`, `march_uniform_slab_s_before_t`, `eval_furnace_slab`, `eval_wrenninge_slab_fluxes`), the `f64` Monte Carlo path-traced slab oracle (`mc_path_trace_slab_f64`), and `CloudC2Cpu` (the exact `f32` CPU twin of `clouds_march.wgsl`).
+- **C2 2-level hierarchical voxel DDA march, aerial perspective, and depth-aware bilateral composite** ([`crates/cav-render/src/clouds.rs`](crates/cav-render/src/clouds.rs), `clouds_march.wgsl`, `clouds_composite.wgsl`, `aerial.wgsl`, `world_render.wgsl`, `world.rs`, `renderer.rs`, `xtask/src/web.rs`):
+  - Added `CloudRung::{Off, ShellC1, VolumetricC2}` to `CloudsGpu` (preserving C1 for web/phones and `0 B` VRAM when `coverage == 0.0`, `LookSpec::data()`, or non-`Shaded` draw styles).
+  - `clouds_march.wgsl` executes at half resolution (`ceil(w/2) × ceil(h/2)` `Rgba16Float`) with spherical planetary shell clipping (`intersect_cloud_shell`), Level-0 `4 × 4 × 4` macro-block DDA skipping empty sky, Level-1 `1 × 1 × 1` fine voxel DDA with cheap (`128³`) -> full (`32³` erosion + dual-phase convective boiling) sampling, 6 cone light samples, subtle voxel-face shading / 6-neighbour AO / UV edge bevel, Wrenninge multiple-scattering octaves (`a <= b`), dual-lobe Henyey–Greenstein phase, Beer–powder rim, Frostbite analytic step integration, and aerial perspective (`aerial_transmittance`, `aerial_inscatter` at transmittance-weighted mean depth `D_cloud`, sharing `aerial.wgsl` without double `pre_exposure` multiplication).
+  - `clouds_composite.wgsl` performs a depth-aware bilateral upsample using `resolved_depth` (`R32Float`) and alpha-over blends onto the active scene target (`Rgba16Float` HDR before `hdr resolve`, or `Rgba8UnormSrgb` display route) while preserving destination alpha.
+  - Registered `clouds_march.wgsl` and `clouds_composite.wgsl` in `WGSL_MODULES` (`xtask/src/web.rs`) and updated `docs/ARCHITECTURE.md`.
+
+## 3. CPU checks (`xtask quick` & `gpu_clouds --no-run`)
+
+- `cargo fmt --all`: clean.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean (`0` errors, `0` warnings).
+- `cargo xtask quick` (`CAV_JOBS=3`, `NEXTEST_TEST_THREADS=3`): **`2164` tests ran, `2164` passed** (`0` failures; Python style & pyright clean).
+  - `cav-core::clouds::tests`: `c2_1_analytic_step_integral_converges_at_24_samples_vs_s_before_t_512`, `c2_2_energy_conservation_albedo_1_slab_and_a_gt_b_control`, `c2_3_slab_matches_path_traced_mc_reference_and_c1_overcast`, and `c2_4_schneider_vos_noise_pop_free_boiling_and_wind_seek_determinism` all passed (alongside all C1 tests).
+  - `cav-render::clouds::tests`: `c2_wgsl_validates_in_naga_and_matches_rust_constants` and `c1_3_shaders_cost_at_most_one_texture_fetch_and_validate` passed.
+  - `cav-render::wgsl_grammar`: all `3 / 3` checks passed.
+- `cargo test --no-run -p cav-render --test gpu_clouds`: compiled cleanly with `0` warnings.
+
+## 4. Test floor delta (`xtask/floors.txt`)
+
+`xtask/floors.txt` was left untouched on this branch (`quick 2159`, `gpu 194` on `origin/main` `0f94e9a6`) to avoid merge conflicts:
+- **Quick tier delta:** **`+5`** (`2159 -> 2164`: `4` in `cav_core::clouds::tests`, `1` in `cav_render::clouds::tests`).
+- **GPU tier delta:** **`+2`** new C2 GPU tests in `crates/cav-render/tests/gpu_clouds.rs`.
+
+## 5. Coordinator GPU test command & GTX 1660 SUPER cost
+
+To run GPU verification and record `gpu.clouds.march` / `gpu.clouds.composite` frame timings at `1920 × 1080` on the GTX 1660 SUPER:
+
+```powershell
+powershell -NoProfile -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-35 -Cmd '$env:CAV_JOBS = "3"; $env:NEXTEST_TEST_THREADS = "3"; $env:CAV_GPU_TIMING = "1"; cargo test -p cav-render --test gpu_clouds --test gpu_sky --test gpu_sun_shadows --test gpu_daylight --test gpu_aerial --test gpu_look --test gpu_memory_ledger -- --nocapture'
+```

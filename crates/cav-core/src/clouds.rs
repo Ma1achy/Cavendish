@@ -19,6 +19,7 @@
 //!   [`crate::time::turns`] so native and `wasm32` builds produce identical bytes at any seek time.
 
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 use crate::Vec3;
 use crate::atmosphere::{Atmosphere, altitude_along_ray_f32, ray_top_distance_f32};
@@ -29,8 +30,34 @@ use crate::trig::{cos_turns, sin_turns};
 use crate::wind::{AnalyticWind, WindField, WindSpec};
 
 /// Side length of the quantized 2-D voxel-cell coverage texture, texels (`256 × 256`, `64 KiB` in
-/// `R8Unorm`).
+/// `R8Unorm` for C1, `256 KiB` in `Rgba8Unorm` for C2 weather map).
 pub const CLOUD_TILE_SIDE: u32 = 256;
+
+/// Side length of the Schneider–Vos (2015) 3-D Perlin–Worley shape noise texture (`128³`
+/// `Rgba8Unorm`, `8 MiB`).
+pub const CLOUD_SHAPE_SIDE: u32 = 128;
+
+/// Side length of the Schneider–Vos (2015) 3-D Worley erosion noise texture (`32³`
+/// `Rgba8Unorm`, `128 KiB`).
+pub const CLOUD_EROSION_SIDE: u32 = 32;
+
+/// Canonical deterministic seed for the tileable 3-D shape and erosion basis LUTs.
+pub const CLOUD_DEFAULT_NOISE_SEED: u64 = 2015;
+
+/// Default periodic convective boiling cycle duration, seconds (`180 s`).
+pub const CLOUD_BOIL_PERIOD_S: f64 = 180.0;
+
+/// Default vertical thermal updraft velocity for 3-D erosion advection, `m/s`.
+pub const CLOUD_BOIL_UPDRAFT_M_PER_S: f64 = 0.45;
+
+/// Maximum volumetric C2 cloud ray-march distance, metres (`45 km`).
+pub const CLOUD_MAX_MARCH_DISTANCE_M: f32 = 45_000.0;
+
+/// Number of voxels along each axis of a C2 Level-0 macro-block (`4 × 4 × 4` voxels).
+pub const CLOUD_MACRO_CELLS: u32 = 4;
+
+/// Maximum Level-1 fine voxel DDA steps per ray in `clouds_march.wgsl` and `CloudC2Cpu`.
+pub const CLOUD_MAX_FINE_STEPS: u32 = 96;
 
 /// Default periodic macro-domain period `L_dom`, metres (`16 384 m = 256 × 64 m` voxel cells).
 pub const DEFAULT_CLOUD_DOMAIN_M: f64 = 16_384.0;
@@ -172,6 +199,64 @@ impl CloudType {
     pub const fn effective_asymmetry_g(self) -> f64 {
         let [g0, g1, w] = self.params().dual_phase;
         (1.0 - w) * g0 + w * g1
+    }
+
+    /// Integer code (`0..=5`) shared with `clouds_march.wgsl`.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Cumulus => 0,
+            Self::Stratocumulus => 1,
+            Self::Stratus => 2,
+            Self::Altocumulus => 3,
+            Self::Cirrus => 4,
+            Self::Cumulonimbus => 5,
+        }
+    }
+
+    /// Wind-shear convective tilt timescale `τ_tilt`, seconds (`voxel-clouds-plan.md` §2.1).
+    #[must_use]
+    pub const fn tilt_time_s(self) -> f64 {
+        match self {
+            Self::Cumulus => 45.0,
+            Self::Stratocumulus | Self::Stratus | Self::Altocumulus => 20.0,
+            Self::Cirrus => 120.0,
+            Self::Cumulonimbus => 90.0,
+        }
+    }
+
+    /// Beer–powder sugar-rim darkening strength `κ_powder ∈ [0, 0.8]` (`voxel-clouds-plan.md` §2.2).
+    #[must_use]
+    pub const fn powder_strength(self) -> f32 {
+        match self {
+            Self::Cumulus | Self::Cumulonimbus => 0.55,
+            Self::Stratocumulus | Self::Altocumulus => 0.35,
+            Self::Stratus => 0.20,
+            Self::Cirrus => 0.15,
+        }
+    }
+
+    /// Normalised vertical height profile `h_prof(y) ∈ [0, 1]` for `y ∈ [0, 1]` inside the layer
+    /// (`voxel-clouds-plan.md` §1).
+    #[must_use]
+    pub fn vertical_profile(self, y: f32) -> f32 {
+        let yn = y.clamp(0.0, 1.0);
+        let ss = |a: f32, b: f32, v: f32| -> f32 {
+            let t = ((v - a) / (b - a).max(1.0e-5)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        match self {
+            Self::Cumulus => ss(0.0, 0.12, yn) * (1.0 - ss(0.45, 1.0, yn)),
+            Self::Stratocumulus => ss(0.0, 0.18, yn) * (1.0 - ss(0.70, 1.0, yn)),
+            Self::Stratus => ss(0.0, 0.16, yn) * (1.0 - ss(0.74, 1.0, yn)),
+            Self::Altocumulus => ss(0.0, 0.25, yn) * (1.0 - ss(0.65, 1.0, yn)),
+            Self::Cirrus => (std::f32::consts::PI * yn).sin().max(0.0).powf(0.8),
+            Self::Cumulonimbus => {
+                let base_turret = ss(0.0, 0.08, yn) * (1.0 - ss(0.68, 0.85, yn));
+                let anvil = ss(0.74, 0.84, yn) * (1.0 - ss(0.90, 1.0, yn));
+                (base_turret + 0.90 * anvil).min(1.0)
+            }
+        }
     }
 }
 
@@ -409,7 +494,8 @@ impl CloudWindProfile {
     }
 }
 
-/// Paired failing-control toggles for `TASK-S21-34` validation (`C1-1`..`C1-5`).
+/// Paired failing-control toggles for `TASK-S21-34` (`C1-1`..`C1-5`) and `TASK-S21-35`
+/// (`C2-1`..`C2-5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloudControl {
     /// Production physical behaviour.
@@ -418,14 +504,22 @@ pub enum CloudControl {
     /// `C1-1` failing control: ignores `h / tan(elevation)` and projects cloud shadows straight down
     /// (`dx = 0, dy = 0`).
     IgnoreSunElevation,
-    /// `C1-5` failing control: forces clouds active even on `LookSpec::data()` / non-`Shaded`
-    /// styles.
+    /// `C1-5` / `C2-5` failing control: forces clouds active even on `LookSpec::data()` /
+    /// non-`Shaded` styles.
     ForceOnDataLook,
     /// `C1-2` failing control: uses unattenuated constant white `[1, 1, 1]` sun at the cloud layer
     /// instead of Hillaire `Transmittance`.
     ConstantWhiteSun,
     /// `C1-2` failing control: sets dual-lobe phase to isotropic (`g_0 = g_1 = 0`).
     IsotropicPhase,
+    /// `C2-2` / `C2-3` failing control: uses Wrenninge octaves with `a = 0.65 > b = 0.40`, gaining
+    /// energy (`R + T > 1.05`).
+    WrenningeEnergyGain,
+    /// `C2-4` failing control: hard binary voxel threshold instead of continuous Beer–Lambert edge
+    /// fade, producing `> 25 %` luminance pops under evolution.
+    BinaryVoxelPop,
+    /// `C2-4` failing control: omits aerial perspective on volumetric C2 clouds.
+    DisableAerialPerspective,
 }
 
 /// Two-stream diffuse transmittance of a conservatively scattering cloud layer of optical thickness
@@ -814,6 +908,1341 @@ impl CloudC1Cpu {
     }
 }
 
+// ===============================================================================================
+// C2 Volumetric Voxel Clouds (`TASK-S21-35`, `docs/research/atmosphere.md` §6.1)
+// ===============================================================================================
+
+const STREAM_CLOUD_NOISE: u64 = STREAM_CLOUD + 16;
+
+static CANONICAL_SHAPE_128: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+static CANONICAL_EROSION_32: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+
+#[inline]
+fn smoothstep_f32(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a).max(1.0e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn remap_f32(val: f32, old_min: f32, old_max: f32, new_min: f32, new_max: f32) -> f32 {
+    let denom = (old_max - old_min).max(1.0e-5);
+    new_min + ((val - old_min) / denom) * (new_max - new_min)
+}
+
+/// Generates a tileable 3-D Worley cellular field (`1 - d_min`) on a `side³` grid with integer
+/// cell period `period`, deterministic across native and `wasm32` via [`unit`].
+fn tileable_worley_3d(side: u32, period: u32, seed: u64, stream: u64) -> Vec<f32> {
+    let p = period.max(1) as usize;
+    let s = side.max(1) as usize;
+    let p3 = p * p * p;
+    let mut pts = Vec::with_capacity(p3);
+    for cz in 0..p {
+        for cy in 0..p {
+            for cx in 0..p {
+                let id = ((cz * p + cy) * p + cx) as u64;
+                pts.push([
+                    unit(seed, stream, id, 0) as f32,
+                    unit(seed, stream, id, 1) as f32,
+                    unit(seed, stream, id, 2) as f32,
+                ]);
+            }
+        }
+    }
+
+    let scale = p as f32 / s as f32;
+    let mut x_cells = Vec::with_capacity(s);
+    for ix in 0..s {
+        let pos = (ix as f32 + 0.5) * scale;
+        let cx = (pos.floor() as usize).min(p - 1);
+        let fx = pos - cx as f32;
+        let nx = [(cx + p - 1) % p, cx, (cx + 1) % p];
+        let ox = [-1.0 - fx, -fx, 1.0 - fx];
+        x_cells.push((nx, ox));
+    }
+
+    let mut out = vec![0.0_f32; s * s * s];
+    for iz in 0..s {
+        let pos_z = (iz as f32 + 0.5) * scale;
+        let cz = (pos_z.floor() as usize).min(p - 1);
+        let fz = pos_z - cz as f32;
+        let nz = [(cz + p - 1) % p, cz, (cz + 1) % p];
+        let oz = [-1.0 - fz, -fz, 1.0 - fz];
+        for iy in 0..s {
+            let pos_y = (iy as f32 + 0.5) * scale;
+            let cy = (pos_y.floor() as usize).min(p - 1);
+            let fy = pos_y - cy as f32;
+            let ny = [(cy + p - 1) % p, cy, (cy + 1) % p];
+            let oy = [-1.0 - fy, -fy, 1.0 - fy];
+            let row_base = (iz * s + iy) * s;
+            for (ix, &(nx, ox)) in x_cells.iter().enumerate() {
+                let mut min_d2 = 4.0_f32;
+                for dz_i in 0..3 {
+                    let dz = oz[dz_i];
+                    let dz2 = dz * dz;
+                    if dz2 >= min_d2 {
+                        continue;
+                    }
+                    let z_base = nz[dz_i] * p * p;
+                    for dy_i in 0..3 {
+                        let dy = oy[dy_i];
+                        let dyz2 = dy * dy + dz2;
+                        if dyz2 >= min_d2 {
+                            continue;
+                        }
+                        let zy_base = z_base + ny[dy_i] * p;
+                        for dx_i in 0..3 {
+                            let pt = pts[zy_base + nx[dx_i]];
+                            let vx = pt[0] + ox[dx_i];
+                            let vy = pt[1] + oy[dy_i];
+                            let vz = pt[2] + dz;
+                            let d2 = vx * vx + vy * vy + vz * vz;
+                            if d2 < min_d2 {
+                                min_d2 = d2;
+                            }
+                        }
+                    }
+                }
+                out[row_base + ix] = (1.0 - min_d2.sqrt()).clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Generates a tileable 3-D gradient Perlin field normalised to `[0, 1]` on a `side³` grid with
+/// integer cell period `period`.
+fn tileable_perlin_3d(side: u32, period: u32, seed: u64, stream: u64) -> Vec<f32> {
+    const GRADS: [[f32; 3]; 12] = [
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [-1.0, -1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [-1.0, 0.0, 1.0],
+        [1.0, 0.0, -1.0],
+        [-1.0, 0.0, -1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, -1.0, 1.0],
+        [0.0, 1.0, -1.0],
+        [0.0, -1.0, -1.0],
+    ];
+    let p = period.max(1) as usize;
+    let s = side.max(1) as usize;
+    let mut grads = Vec::with_capacity(p * p * p);
+    for cz in 0..p {
+        for cy in 0..p {
+            for cx in 0..p {
+                let id = ((cz * p + cy) * p + cx) as u64;
+                let idx = ((unit(seed, stream, id, 0) * 12.0).floor() as usize).min(11);
+                grads.push(GRADS[idx]);
+            }
+        }
+    }
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let scale = p as f32 / s as f32;
+    let mut out = vec![0.0_f32; s * s * s];
+    for iz in 0..s {
+        let pz = (iz as f32 + 0.5) * scale;
+        let z0 = (pz.floor() as usize).min(p - 1);
+        let z1 = (z0 + 1) % p;
+        let fz = pz - z0 as f32;
+        let wz = fade(fz);
+        for iy in 0..s {
+            let py = (iy as f32 + 0.5) * scale;
+            let y0 = (py.floor() as usize).min(p - 1);
+            let y1 = (y0 + 1) % p;
+            let fy = py - y0 as f32;
+            let wy = fade(fy);
+            let row = (iz * s + iy) * s;
+            for ix in 0..s {
+                let px = (ix as f32 + 0.5) * scale;
+                let x0 = (px.floor() as usize).min(p - 1);
+                let x1 = (x0 + 1) % p;
+                let fx = px - x0 as f32;
+                let wx = fade(fx);
+
+                let gdot = |cx: usize, cy: usize, cz: usize, dx: f32, dy: f32, dz: f32| -> f32 {
+                    let g = grads[(cz * p + cy) * p + cx];
+                    g[0] * dx + g[1] * dy + g[2] * dz
+                };
+                let c000 = gdot(x0, y0, z0, fx, fy, fz);
+                let c100 = gdot(x1, y0, z0, fx - 1.0, fy, fz);
+                let c010 = gdot(x0, y1, z0, fx, fy - 1.0, fz);
+                let c110 = gdot(x1, y1, z0, fx - 1.0, fy - 1.0, fz);
+                let c001 = gdot(x0, y0, z1, fx, fy, fz - 1.0);
+                let c101 = gdot(x1, y0, z1, fx - 1.0, fy, fz - 1.0);
+                let c011 = gdot(x0, y1, z1, fx, fy - 1.0, fz - 1.0);
+                let c111 = gdot(x1, y1, z1, fx - 1.0, fy - 1.0, fz - 1.0);
+
+                let x00 = c000 + (c100 - c000) * wx;
+                let x10 = c010 + (c110 - c010) * wx;
+                let x01 = c001 + (c101 - c001) * wx;
+                let x11 = c011 + (c111 - c011) * wx;
+                let y0_v = x00 + (x10 - x00) * wy;
+                let y1_v = x01 + (x11 - x01) * wy;
+                let val = y0_v + (y1_v - y0_v) * wz;
+                out[row + ix] = (0.5 + 0.5 * val).clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Generates Schneider & Vos (2015)'s `128 × 128 × 128` 4-channel `Rgba8Unorm` shape noise
+/// (`8 MiB`):
+/// - `R`: Perlin–Worley base billow (`remap(perlin_fbm, 1 - worley_4, 1, 0, 1)`)
+/// - `G, B, A`: three tileable Worley FBM octaves at periods `8, 16, 32`.
+#[must_use]
+pub fn build_shape_noise_128(seed: u64) -> Vec<u8> {
+    let side = CLOUD_SHAPE_SIDE;
+    let total = (side * side * side) as usize;
+    let p4 = tileable_perlin_3d(side, 4, seed, STREAM_CLOUD_NOISE);
+    let p8 = tileable_perlin_3d(side, 8, seed, STREAM_CLOUD_NOISE + 1);
+    let w4 = tileable_worley_3d(side, 4, seed, STREAM_CLOUD_NOISE + 2);
+    let w8 = tileable_worley_3d(side, 8, seed, STREAM_CLOUD_NOISE + 3);
+    let w16 = tileable_worley_3d(side, 16, seed, STREAM_CLOUD_NOISE + 4);
+    let w32 = tileable_worley_3d(side, 32, seed, STREAM_CLOUD_NOISE + 5);
+
+    let mut out = Vec::with_capacity(total * 4);
+    for i in 0..total {
+        let perlin_fbm = (0.65 * p4[i] + 0.35 * p8[i]).clamp(0.0, 1.0);
+        let worley_base = (0.625 * w4[i] + 0.25 * w8[i] + 0.125 * w16[i]).clamp(0.0, 1.0);
+        let pw = remap_f32(perlin_fbm, 0.0, 1.0, worley_base * 0.65, 1.0).clamp(0.0, 1.0);
+        out.push((pw * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((w8[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((w16[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((w32[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    out
+}
+
+/// Generates Schneider & Vos (2015)'s `32 × 32 × 32` 3-channel Worley erosion noise (`Rgba8Unorm`,
+/// `128 KiB`, periods `4, 8, 16` in `R, G, B`; `A = 255`).
+#[must_use]
+pub fn build_erosion_noise_32(seed: u64) -> Vec<u8> {
+    let side = CLOUD_EROSION_SIDE;
+    let total = (side * side * side) as usize;
+    let w4 = tileable_worley_3d(side, 4, seed, STREAM_CLOUD_NOISE + 8);
+    let w8 = tileable_worley_3d(side, 8, seed, STREAM_CLOUD_NOISE + 9);
+    let w16 = tileable_worley_3d(side, 16, seed, STREAM_CLOUD_NOISE + 10);
+    let mut out = Vec::with_capacity(total * 4);
+    for i in 0..total {
+        out.push((w4[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((w8[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((w16[i] * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push(255);
+    }
+    out
+}
+
+/// Returns the memoised canonical `128³` shape noise table (`CLOUD_DEFAULT_NOISE_SEED`).
+#[must_use]
+pub fn canonical_shape_noise_128() -> Arc<Vec<u8>> {
+    Arc::clone(CANONICAL_SHAPE_128.get_or_init(|| Arc::new(build_shape_noise_128(CLOUD_DEFAULT_NOISE_SEED))))
+}
+
+/// Returns the memoised canonical `32³` erosion noise table (`CLOUD_DEFAULT_NOISE_SEED`).
+#[must_use]
+pub fn canonical_erosion_noise_32() -> Arc<Vec<u8>> {
+    Arc::clone(
+        CANONICAL_EROSION_32.get_or_init(|| Arc::new(build_erosion_noise_32(CLOUD_DEFAULT_NOISE_SEED))),
+    )
+}
+
+/// Builds the `256 × 256` `Rgba8Unorm` 2-D weather map (`262 144 B = 256 KiB`) for `spec`:
+/// - `R`: horizontal cloud coverage `[0, 1]` (matching [`build_coverage_tile`]);
+/// - `G`: precipitation / rain absorption factor `[0, 1]`;
+/// - `B`: cloud-type height/anvil factor `[0, 1]`;
+/// - `A`: local top-height modulation `[0.65, 1.0]`.
+#[must_use]
+pub fn build_weather_map(spec: &CloudSpec) -> Vec<u8> {
+    let total = (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize;
+    if !spec.is_active() {
+        return vec![0u8; total * 4];
+    }
+    let cov_bytes = build_coverage_tile(spec);
+    let type_code = match spec.cloud_type {
+        CloudType::Stratus | CloudType::Stratocumulus => 0.15_f64,
+        CloudType::Altocumulus => 0.35,
+        CloudType::Cirrus => 0.25,
+        CloudType::Cumulus => 0.55,
+        CloudType::Cumulonimbus => 1.00,
+    };
+    let precip_base = match spec.cloud_type {
+        CloudType::Cumulonimbus => 0.65_f64,
+        CloudType::Stratus => 0.20,
+        CloudType::Stratocumulus => 0.10,
+        _ => 0.0,
+    };
+    let side = f64::from(CLOUD_TILE_SIDE);
+    let mut out = Vec::with_capacity(total * 4);
+    for iy in 0..CLOUD_TILE_SIDE {
+        let v = (f64::from(iy) + 0.5) / side;
+        for ix in 0..CLOUD_TILE_SIDE {
+            let u = (f64::from(ix) + 0.5) / side;
+            let idx = (iy * CLOUD_TILE_SIDE + ix) as usize;
+            let cov = cov_bytes[idx];
+            let cov_f = f64::from(cov) / 255.0;
+            let mod_n = periodic_value_noise(spec.seed, 7, u * 4.0, v * 4.0, 4);
+            let precip = (precip_base * cov_f * (0.6 + 0.4 * mod_n)).clamp(0.0, 1.0);
+            let type_v = (type_code * (0.85 + 0.15 * mod_n)).clamp(0.0, 1.0);
+            let height_v = match spec.cloud_type {
+                CloudType::Stratus | CloudType::Stratocumulus => 0.85 + 0.15 * mod_n,
+                _ => 0.65 + 0.35 * mod_n,
+            };
+            out.push(cov);
+            out.push((precip * 255.0).round().clamp(0.0, 255.0) as u8);
+            out.push((type_v * 255.0).round().clamp(0.0, 255.0) as u8);
+            out.push((height_v * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// Parameters for Wrenninge's multiple-scattering octaves (Hillaire 2016 §5):
+/// octave `n ∈ 0..octaves` uses `σ_s' = σ_s aⁿ`, `σ_e' = σ_e bⁿ`, `g' = g cⁿ`.
+/// Energy conservation requires `a <= b`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WrenningeParams {
+    /// Number of scattering octaves (`3` default, `1..=6`).
+    pub octaves: u32,
+    /// Scattering attenuation per octave (`0.45` default).
+    pub a: f32,
+    /// Extinction attenuation per octave (`0.50` default; energy conservation requires `a <= b`).
+    pub b: f32,
+    /// Phase eccentricity attenuation per octave (`0.50` default).
+    pub c: f32,
+}
+
+impl Default for WrenningeParams {
+    fn default() -> Self {
+        Self { octaves: 3, a: 0.45, b: 0.50, c: 0.50 }
+    }
+}
+
+impl WrenningeParams {
+    /// Enforces `a <= b` (`0.0 <= a <= b <= 1.0`) for physical energy conservation.
+    #[must_use]
+    pub fn clamped_energy_safe(self) -> Self {
+        let b = self.b.clamp(1.0e-3, 1.0);
+        let a = self.a.clamp(0.0, b);
+        let c = self.c.clamp(0.0, 1.0);
+        Self { octaves: self.octaves.clamp(1, 6), a, b, c }
+    }
+
+    /// Failing control (`C2-2` / `C2-3`): `a = 0.65 > b = 0.40`, gaining energy across octaves.
+    #[must_use]
+    pub const fn energy_gain_control() -> Self {
+        Self { octaves: 3, a: 0.65, b: 0.40, c: 0.50 }
+    }
+}
+
+/// Frostbite / Hillaire (2016 §5) analytic step integral over a homogeneous voxel chord `ds` with
+/// constant extinction `sigma_t` and scattering source `scatter_source`:
+/// `∫_0^ds exp(-σ_t x) S dx = S (1 - exp(-σ_t ds)) / σ_t`.
+#[inline]
+#[must_use]
+pub fn analytic_step_integral(scatter_source: f32, sigma_t: f32, ds: f32) -> f32 {
+    if ds <= 0.0 || scatter_source <= 0.0 {
+        return 0.0;
+    }
+    let tau = sigma_t * ds;
+    if tau < 1.0e-4 {
+        return scatter_source * ds * (1.0 - 0.5 * tau);
+    }
+    scatter_source * (1.0 - (-tau).exp()) / sigma_t
+}
+
+/// Beer–powder sugar-rim term (`Schneider & Vos 2015`, `voxel-clouds-plan.md` §2.2):
+/// `1 - κ_powder exp(-2 τ_sun) · (0.5 + 0.5 (1 - cos θ))`.
+#[inline]
+#[must_use]
+pub fn beer_powder(tau_sun: f32, cos_theta: f32, strength: f32) -> f32 {
+    let k = strength.clamp(0.0, 0.9);
+    let back_weight = 0.5 + 0.5 * (1.0 - cos_theta.clamp(-1.0, 1.0));
+    (1.0 - k * (-2.0 * tau_sun.max(0.0)).exp() * back_weight).clamp(0.05, 1.0)
+}
+
+/// Integrates a uniform plane-parallel slab of total vertical optical depth `tau_0`, albedo
+/// `omega_0`, dual-lobe phase `(g_0, g_1, w)`, and Wrenninge octaves along view zenith cosine
+/// `mu_v > 0` looking down onto the slab under collimated unit sun at `mu_s > 0` (`cos_theta`),
+/// using the Frostbite analytic per-step integral. Returns `(L_reflected, T_beam)`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn march_uniform_slab_analytic(
+    tau_0: f32,
+    omega_0: f32,
+    dual_phase: [f32; 3],
+    wrenninge: WrenningeParams,
+    mu_v: f32,
+    mu_s: f32,
+    cos_theta: f32,
+    steps: u32,
+) -> (f32, f32) {
+    let n_steps = steps.max(1);
+    let dz = tau_0 / (n_steps as f32);
+    let ds = dz / mu_v.max(1.0e-4);
+    let octs = wrenninge.octaves.clamp(1, 6);
+    let mut l_total = 0.0_f32;
+    let mut a_n = 1.0_f32;
+    let mut b_n = 1.0_f32;
+    let mut c_n = 1.0_f32;
+    for _ in 0..octs {
+        let p = dual_lobe_hg(cos_theta, dual_phase[0] * c_n, dual_phase[1] * c_n, dual_phase[2]);
+        let mut t_view = 1.0_f32;
+        let mut acc = 0.0_f32;
+        for k in 0..n_steps {
+            let z_mid = (k as f32 + 0.5) * dz;
+            let tau_sun = z_mid / mu_s.max(1.0e-4);
+            let s_n = a_n * omega_0 * p * (-b_n * tau_sun).exp();
+            acc += t_view * analytic_step_integral(s_n, b_n, ds);
+            t_view *= (-b_n * ds).exp();
+        }
+        l_total += acc;
+        a_n *= wrenninge.a;
+        b_n *= wrenninge.b;
+        c_n *= wrenninge.c;
+    }
+    (l_total, (-tau_0 / mu_v.max(1.0e-4)).exp())
+}
+
+/// Naive `S-before-T` Euler integration loop (`L += T * S * ds; T *= exp(-b_n * ds)`) on the same
+/// uniform slab (`C2-1` failing control: requires `~512` samples to match `analytic` at `24`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn march_uniform_slab_s_before_t(
+    tau_0: f32,
+    omega_0: f32,
+    dual_phase: [f32; 3],
+    wrenninge: WrenningeParams,
+    mu_v: f32,
+    mu_s: f32,
+    cos_theta: f32,
+    steps: u32,
+) -> (f32, f32) {
+    let n_steps = steps.max(1);
+    let dz = tau_0 / (n_steps as f32);
+    let ds = dz / mu_v.max(1.0e-4);
+    let octs = wrenninge.octaves.clamp(1, 6);
+    let mut l_total = 0.0_f32;
+    let mut a_n = 1.0_f32;
+    let mut b_n = 1.0_f32;
+    let mut c_n = 1.0_f32;
+    for _ in 0..octs {
+        let p = dual_lobe_hg(cos_theta, dual_phase[0] * c_n, dual_phase[1] * c_n, dual_phase[2]);
+        let mut t_view = 1.0_f32;
+        let mut acc = 0.0_f32;
+        for k in 0..n_steps {
+            let z_mid = (k as f32 + 0.5) * dz;
+            let tau_sun = z_mid / mu_s.max(1.0e-4);
+            let s_n = a_n * omega_0 * p * (-b_n * tau_sun).exp();
+            acc += t_view * s_n * ds;
+            t_view *= (-b_n * ds).exp();
+        }
+        l_total += acc;
+        a_n *= wrenninge.a;
+        b_n *= wrenninge.b;
+        c_n *= wrenninge.c;
+    }
+    (l_total, (-tau_0 / mu_v.max(1.0e-4)).exp())
+}
+
+/// Evaluates an isotropic unit-radiance furnace slab (`L_in = 1`, optical depth `tau_0`, albedo
+/// `omega_0`) with either the analytic step integral or the `S-before-T` Euler loop, returning
+/// `(R_scattered, T_transmitted)`.
+#[must_use]
+pub fn eval_furnace_slab(tau_0: f32, omega_0: f32, steps: u32, analytic: bool) -> (f32, f32) {
+    let n_steps = steps.max(1);
+    let ds = tau_0 / (n_steps as f32);
+    let mut t_view = 1.0_f32;
+    let mut r_acc = 0.0_f32;
+    for _ in 0..n_steps {
+        let dl = if analytic { analytic_step_integral(omega_0, 1.0, ds) } else { omega_0 * ds };
+        r_acc += t_view * dl;
+        t_view *= (-ds).exp();
+    }
+    (r_acc, t_view)
+}
+
+/// Integrates hemispherical reflectance `R`, direct beam transmittance `T_direct`, and diffuse
+/// downward transmittance `T_diffuse` of a slab under unit collimated sun at zenith cosine `mu_s`
+/// using Wrenninge octaves (`C2-2` / `C2-3`).
+#[must_use]
+pub fn eval_wrenninge_slab_fluxes(
+    tau_0: f32,
+    omega_0: f32,
+    dual_phase: [f32; 3],
+    wrenninge: WrenningeParams,
+    mu_s: f32,
+    steps: u32,
+) -> (f32, f32, f32) {
+    const MU_BINS: u32 = 16;
+    const PHI_BINS: u32 = 16;
+    let ms = mu_s.max(1.0e-4);
+    let t_dir = (-tau_0 / ms).exp();
+    let sin_s = (1.0 - ms * ms).max(0.0).sqrt();
+    let n_steps = steps.max(1);
+    let dz = tau_0 / (n_steps as f32);
+    let octs = wrenninge.octaves.clamp(1, 6);
+
+    let mut r_sum = 0.0_f32;
+    let mut t_diff_sum = 0.0_f32;
+    let dmu = 1.0 / (MU_BINS as f32);
+    for m in 0..MU_BINS {
+        let mu_v = (m as f32 + 0.5) * dmu;
+        let sin_v = (1.0 - mu_v * mu_v).max(0.0).sqrt();
+        let ds = dz / mu_v;
+        let mut l_up_avg = 0.0_f32;
+        let mut l_dn_avg = 0.0_f32;
+        for p_idx in 0..PHI_BINS {
+            let phi = std::f32::consts::TAU * (p_idx as f32 + 0.5) / (PHI_BINS as f32);
+            let horiz = sin_v * sin_s * phi.cos();
+            let cos_up = (horiz - mu_v * ms).clamp(-1.0, 1.0);
+            let cos_dn = (horiz + mu_v * ms).clamp(-1.0, 1.0);
+            let mut a_n = 1.0_f32;
+            let mut b_n = 1.0_f32;
+            let mut c_n = 1.0_f32;
+            for _ in 0..octs {
+                let p_up = dual_lobe_hg(cos_up, dual_phase[0] * c_n, dual_phase[1] * c_n, dual_phase[2]);
+                let p_dn = dual_lobe_hg(cos_dn, dual_phase[0] * c_n, dual_phase[1] * c_n, dual_phase[2]);
+                let mut t_u = 1.0_f32;
+                let mut t_d = 1.0_f32;
+                let mut acc_u = 0.0_f32;
+                let mut acc_d = 0.0_f32;
+                let tr = (-b_n * ds).exp();
+                for k in 0..n_steps {
+                    let z_top = (k as f32 + 0.5) * dz;
+                    let z_bot = tau_0 - z_top;
+                    let s_u = a_n * omega_0 * p_up * (-b_n * (z_top / ms)).exp();
+                    let s_d = a_n * omega_0 * p_dn * (-b_n * (z_bot / ms)).exp();
+                    acc_u += t_u * analytic_step_integral(s_u, b_n, ds);
+                    acc_d += t_d * analytic_step_integral(s_d, b_n, ds);
+                    t_u *= tr;
+                    t_d *= tr;
+                }
+                l_up_avg += acc_u / (PHI_BINS as f32);
+                l_dn_avg += acc_d / (PHI_BINS as f32);
+                a_n *= wrenninge.a;
+                b_n *= wrenninge.b;
+                c_n *= wrenninge.c;
+            }
+        }
+        let weight = 2.0 * std::f32::consts::PI * mu_v * dmu / ms;
+        r_sum += l_up_avg * weight;
+        t_diff_sum += l_dn_avg * weight;
+    }
+    (r_sum, t_dir, t_diff_sum)
+}
+
+/// Output of the `f64` Monte Carlo path-traced slab reference oracle (`C2-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct McSlabResult {
+    /// Hemispherical reflected flux fraction `R ∈ [0, 1]`.
+    pub reflected_flux: f64,
+    /// Direct unscattered transmitted flux fraction `T_direct = exp(-τ_0 / μ_s)`.
+    pub direct_transmitted_flux: f64,
+    /// Multiply-scattered downward transmitted flux fraction `T_diffuse`.
+    pub diffuse_transmitted_flux: f64,
+    /// Azimuthally averaged upward reflected radiance `L_up(μ_v)` in 10 equal `μ_v` bins (`0..1`)
+    /// per unit collimated normal solar irradiance `E_sun = 1`.
+    pub reflected_radiance_bins: [f64; 10],
+}
+
+/// Exact `f64` Monte Carlo path-traced plane-parallel slab reference oracle (`C2-3`), tracking
+/// multiple anisotropic scattering with dual-lobe Henyey–Greenstein phase.
+#[must_use]
+pub fn mc_path_trace_slab_f64(
+    tau_0: f64,
+    omega_0: f64,
+    dual_phase: [f64; 3],
+    mu_s: f64,
+    n_photons: usize,
+    seed: u64,
+) -> McSlabResult {
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut rand_f64 = || -> f64 { ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64) };
+
+    let ms = mu_s.clamp(1.0e-3, 1.0);
+    let [g0, g1, w_phase] = dual_phase;
+    let mut refl = 0_usize;
+    let mut t_dir = 0_usize;
+    let mut t_diff = 0_usize;
+    let mut up_bins = [0.0_f64; 10];
+
+    for _ in 0..n_photons {
+        let mut z = tau_0;
+        let mut vz = -ms;
+        let mut vx = (1.0 - vz * vz).max(0.0).sqrt();
+        let mut vy = 0.0_f64;
+        let mut scattered = false;
+        loop {
+            let u_free = rand_f64().max(1.0e-12);
+            let s = -u_free.ln();
+            let z_next = z + s * vz;
+            if z_next >= tau_0 {
+                refl += 1;
+                let bin = ((vz * 10.0).floor() as usize).min(9);
+                up_bins[bin] += 1.0;
+                break;
+            }
+            if z_next <= 0.0 {
+                if scattered {
+                    t_diff += 1;
+                } else {
+                    t_dir += 1;
+                }
+                break;
+            }
+            if rand_f64() > omega_0 {
+                break;
+            }
+            z = z_next;
+            scattered = true;
+
+            let g = if rand_f64() < w_phase { g1 } else { g0 };
+            let u = rand_f64();
+            let cos_t = if g.abs() < 1.0e-6 {
+                2.0 * u - 1.0
+            } else {
+                let sq = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
+                ((1.0 + g * g - sq * sq) / (2.0 * g)).clamp(-1.0, 1.0)
+            };
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let phi = 2.0 * PI * rand_f64();
+            let (ux, uy, uz) = if vz.abs() < 0.999 {
+                let inv = 1.0 / (vx * vx + vy * vy).sqrt();
+                (-vy * inv, vx * inv, 0.0)
+            } else {
+                (1.0, 0.0, 0.0)
+            };
+            let wx = uy * vz - uz * vy;
+            let wy = uz * vx - ux * vz;
+            let wz = ux * vy - uy * vx;
+            let (cp, sp) = (phi.cos(), phi.sin());
+            let nvx = sin_t * (cp * ux + sp * wx) + cos_t * vx;
+            let nvy = sin_t * (cp * uy + sp * wy) + cos_t * vy;
+            let nvz = sin_t * (cp * uz + sp * wz) + cos_t * vz;
+            let len = (nvx * nvx + nvy * nvy + nvz * nvz).sqrt().max(1.0e-12);
+            vx = nvx / len;
+            vy = nvy / len;
+            vz = nvz / len;
+        }
+    }
+
+    let nf = n_photons.max(1) as f64;
+    let reflected_radiance_bins = std::array::from_fn(|b| {
+        let mu_v = (b as f64 + 0.5) * 0.1;
+        up_bins[b] * ms / (nf * 2.0 * PI * 0.1 * mu_v)
+    });
+    McSlabResult {
+        reflected_flux: (refl as f64) / nf,
+        direct_transmitted_flux: (t_dir as f64) / nf,
+        diffuse_transmitted_flux: (t_diff as f64) / nf,
+        reflected_radiance_bins,
+    }
+}
+
+/// Analytic cancellation-free intersection of ray `(observer_height_m, rd_z)` with the spherical
+/// planetary shell `[z_base_m, z_top_m]` over `ground_radius_m`, returning `(t_enter, t_exit)`
+/// clipped to `[0, max_t]`.
+#[must_use]
+pub fn intersect_cloud_shell(
+    ground_radius_m: f32,
+    observer_height_m: f32,
+    z_base_m: f32,
+    z_top_m: f32,
+    rd_z: f32,
+    max_t: f32,
+) -> Option<(f32, f32)> {
+    if z_top_m <= z_base_m || max_t <= 0.0 {
+        return None;
+    }
+    let h0 = observer_height_m.max(0.0);
+    let r0 = ground_radius_m + h0;
+    let b = r0 * rd_z;
+
+    let hit_sphere = |h_shell: f32| -> Option<(f32, f32)> {
+        let r_s = ground_radius_m + h_shell;
+        let c_term = (h0 - h_shell) * (r0 + r_s);
+        let disc = b * b - c_term;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = disc.sqrt();
+        if c_term < 0.0 {
+            // Observer strictly inside sphere (`h0 < h_shell`): positive root via cancellation-free form.
+            let t_neg = if b >= 0.0 { -b - s } else { c_term / (s - b) };
+            let t_far = if b >= 0.0 { (-c_term) / (s + b) } else { -b + s };
+            Some((t_neg, t_far))
+        } else {
+            let t0 = if b >= 0.0 { -b - s } else { c_term / (s - b) };
+            let t1 = if b >= 0.0 { (-c_term) / (s + b) } else { -b + s };
+            Some((t0.min(t1), t0.max(t1)))
+        }
+    };
+
+    if h0 < z_base_m {
+        let (b0, b1) = hit_sphere(z_base_m)?;
+        let (_, t1) = hit_sphere(z_top_m)?;
+        let enter = b1.max(0.0);
+        let exit = t1.min(max_t);
+        let _ = b0;
+        if exit > enter { Some((enter, exit)) } else { None }
+    } else if h0 <= z_top_m {
+        let (_, t1) = hit_sphere(z_top_m)?;
+        let exit = if let Some((b0, _)) = hit_sphere(z_base_m).filter(|(t0, _)| *t0 > 0.0) {
+            t1.min(b0).min(max_t)
+        } else {
+            t1.min(max_t)
+        };
+        if exit > 0.0 { Some((0.0, exit)) } else { None }
+    } else {
+        let (t0, t1) = hit_sphere(z_top_m)?;
+        let enter = t0.max(0.0);
+        let mut exit = t1.min(max_t);
+        if let Some((b0, _)) = hit_sphere(z_base_m)
+            && b0 > enter
+        {
+            exit = exit.min(b0);
+        }
+        if exit > enter { Some((enter, exit)) } else { None }
+    }
+}
+
+/// Exact `f32` CPU twin of `clouds_march.wgsl` (`TASK-S21-35`).
+#[derive(Clone, Debug)]
+pub struct CloudC2Cpu {
+    /// Active flag (`false` when `coverage <= 0` or layer disabled).
+    pub enabled: bool,
+    /// Cloud genre.
+    pub cloud_type: CloudType,
+    /// Base altitude AGL, metres.
+    pub base_altitude_m: f32,
+    /// Layer thickness, metres (`top = base + thickness`).
+    pub thickness_m: f32,
+    /// Planet ground radius `R_g`, metres.
+    pub ground_radius_m: f32,
+    /// Observer altitude above ground level, metres.
+    pub observer_height_m: f32,
+    /// Macro periodic domain side `L_dom`, metres.
+    pub domain_size_m: f32,
+    /// Weather map cell size `L_dom / 256`, metres.
+    pub weather_cell_m: f32,
+    /// Anisotropic voxel pitch `(Δ_u, Δ_v, Δ_z)`, metres.
+    pub voxel_pitch_m: [f32; 3],
+    /// Wind-aligned horizontal basis `u` vector `[ux, uy]` (`v = [-uy, ux]`).
+    pub basis_u: [f32; 2],
+    /// Camera `(u, v)` wrapped in `[0, L_dom)` minus modular advection, metres.
+    pub origin_wrapped_uv: [f32; 2],
+    /// Relative top-to-base horizontal wind shear displacement in `(u, v)`, metres.
+    pub shear_offset_uv: [f32; 2],
+    /// Dual-phase convective boiling state `[boil_z_a, boil_z_b, boil_blend, updraft_offset_m]`.
+    pub boil_params: [f32; 4],
+    /// Unit sun direction `[sx, sy, sz]`.
+    pub sun_dir: [f32; 3],
+    /// Direct solar irradiance at cloud altitude in photometric unit-whites (`π · T_sun · pre_exp`).
+    pub sun_irradiance_cloud: [f32; 3],
+    /// Sky ambient top & bottom radiance in photometric unit-whites.
+    pub sky_ambient_top: [f32; 3],
+    /// Ground-bounce ambient radiance for downward voxel faces.
+    pub sky_ambient_bottom: [f32; 3],
+    /// Characteristic extinction `σ_t`, `m⁻¹`.
+    pub extinction_per_m: f32,
+    /// Single-scatter albedo `ω_0`.
+    pub single_scatter_albedo: f32,
+    /// Dual-lobe HG parameters `[g_0, g_1, w]`.
+    pub dual_phase: [f32; 3],
+    /// Wrenninge octave parameters (`a <= b` in production).
+    pub wrenninge: WrenningeParams,
+    /// Beer–powder darkening strength.
+    pub powder_strength: f32,
+    /// Binary voxel pop control (`CloudControl::BinaryVoxelPop`).
+    pub binary_pop_control: bool,
+    /// `128³` 4-channel Perlin–Worley + Worley shape noise (`Rgba8Unorm`).
+    pub shape_128: Arc<Vec<u8>>,
+    /// `32³` 4-channel Worley erosion noise (`Rgba8Unorm`).
+    pub erosion_32: Arc<Vec<u8>>,
+    /// `256²` 4-channel weather map (`R` cov, `G` precip, `B` type, `A` height).
+    pub weather_256: Vec<u8>,
+}
+
+impl CloudC2Cpu {
+    /// Builds the C2 `f32` CPU twin from scene/atmosphere/wind/camera parameters.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build(
+        spec: &CloudSpec,
+        wind: &CloudWindProfile,
+        atm: &Atmosphere,
+        time: Time,
+        camera_world_xy: [f64; 2],
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        exposure_scale: f32,
+        control: CloudControl,
+    ) -> Self {
+        let len = (sun_direction[0] * sun_direction[0]
+            + sun_direction[1] * sun_direction[1]
+            + sun_direction[2] * sun_direction[2])
+            .sqrt();
+        let sun_dir = if len > 1.0e-12 {
+            [sun_direction[0] / len, sun_direction[1] / len, sun_direction[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        let enabled = spec.is_active();
+        let p = spec.cloud_type.params();
+        let base_alt = spec.altitude_m.max(10.0);
+        let thick = spec.thickness_m.max(10.0);
+        let top_alt = base_alt + thick;
+        let domain = spec.domain_size_m.max(1.0);
+
+        let u_base = wind.velocity_at_altitude_m(base_alt);
+        let u_top = wind.velocity_at_altitude_m(top_alt);
+        let u_mid = wind.velocity_at_altitude_m(0.5 * (base_alt + top_alt));
+        let basis_u = if spec.cloud_type == CloudType::Cirrus {
+            let sp = (u_mid[0] * u_mid[0] + u_mid[1] * u_mid[1]).sqrt();
+            if sp > 1.0e-6 { [(u_mid[0] / sp) as f32, (u_mid[1] / sp) as f32] } else { [1.0, 0.0] }
+        } else {
+            [1.0, 0.0]
+        };
+        let basis_v = [-basis_u[1], basis_u[0]];
+        let to_uv = |xy: [f64; 2]| -> [f64; 2] {
+            [
+                xy[0] * f64::from(basis_u[0]) + xy[1] * f64::from(basis_u[1]),
+                xy[0] * f64::from(basis_v[0]) + xy[1] * f64::from(basis_v[1]),
+            ]
+        };
+        let adv_xy = wind.advection_offset_m(base_alt, domain, time, spec.wind_scale);
+        let cam_uv = to_uv(camera_world_xy);
+        let adv_uv = to_uv(adv_xy);
+        let wrap = |v: f64| v.rem_euclid(domain) as f32;
+        let origin_wrapped_uv = [wrap(cam_uv[0] - adv_uv[0]), wrap(cam_uv[1] - adv_uv[1])];
+
+        let du_xy = [
+            (u_top[0] - u_base[0]) * spec.wind_scale * spec.shear_scale,
+            (u_top[1] - u_base[1]) * spec.wind_scale * spec.shear_scale,
+        ];
+        let du_uv = to_uv(du_xy);
+        let tilt_s = spec.cloud_type.tilt_time_s();
+        let shear_offset_uv = [(du_uv[0] * tilt_s) as f32, (du_uv[1] * tilt_s) as f32];
+
+        // Deterministic dual-phase convective boiling via `f64` modular `turns`.
+        let boil_phase = turns(1.0 / CLOUD_BOIL_PERIOD_S, time);
+        let cycle_idx = (time.seconds() / CLOUD_BOIL_PERIOD_S).floor().rem_euclid(64.0) as u32;
+        let next_idx = (cycle_idx + 1) % 64;
+        let boil_blend = (boil_phase * boil_phase * (3.0 - 2.0 * boil_phase)) as f32;
+        let updraft_period_m = 512.0_f64;
+        let updraft_offset_m =
+            (turns(CLOUD_BOIL_UPDRAFT_M_PER_S / updraft_period_m, time) * updraft_period_m) as f32;
+        let boil_params =
+            [(cycle_idx as f32) * 0.171_875, (next_idx as f32) * 0.171_875, boil_blend, updraft_offset_m];
+
+        let scale = exposure_scale.max(0.0);
+        let t_sun = if control == CloudControl::ConstantWhiteSun {
+            [1.0_f32; 3]
+        } else {
+            direct_sun_transmittance(atm, (0.5 * (base_alt + top_alt)) as f32, sun_dir[2])
+        };
+        let pi_s = std::f32::consts::PI * scale;
+        let sun_irradiance_cloud = [t_sun[0] * pi_s, t_sun[1] * pi_s, t_sun[2] * pi_s];
+
+        let day_factor = ((sun_dir[2] + 0.08) / 0.35).clamp(0.0, 1.0);
+        // Moonlit night fallback when sun < -6 deg (`voxel-clouds-plan.md` §2.2).
+        let moon_floor = if sun_dir[2] < -0.10 { 0.0025_f32 } else { 0.0 };
+        let sky_ambient_top = [
+            (0.11 * day_factor * t_sun[0] + 0.002 + moon_floor) * scale,
+            (0.16 * day_factor * t_sun[1] + 0.003 + moon_floor) * scale,
+            (0.28 * day_factor * t_sun[2] + 0.006 + moon_floor * 1.4) * scale,
+        ];
+        let sky_ambient_bottom = [
+            (0.05 * day_factor * t_sun[0] + 0.001) * scale,
+            (0.05 * day_factor * t_sun[1] + 0.001) * scale,
+            (0.06 * day_factor * t_sun[2] + 0.002) * scale,
+        ];
+
+        let dual_phase = if control == CloudControl::IsotropicPhase {
+            [0.0, 0.0, 0.0]
+        } else {
+            p.dual_phase.map(|v| v as f32)
+        };
+        let wrenninge = if control == CloudControl::WrenningeEnergyGain {
+            WrenningeParams::energy_gain_control()
+        } else {
+            WrenningeParams::default().clamped_energy_safe()
+        };
+
+        Self {
+            enabled,
+            cloud_type: spec.cloud_type,
+            base_altitude_m: base_alt as f32,
+            thickness_m: thick as f32,
+            ground_radius_m: atm.ground_radius_m as f32,
+            observer_height_m: observer_height_m.max(0.5),
+            domain_size_m: domain as f32,
+            weather_cell_m: (domain / f64::from(CLOUD_TILE_SIDE)) as f32,
+            voxel_pitch_m: p.voxel_pitch_m.map(|v| v.max(1.0) as f32),
+            basis_u,
+            origin_wrapped_uv,
+            shear_offset_uv,
+            boil_params,
+            sun_dir,
+            sun_irradiance_cloud,
+            sky_ambient_top,
+            sky_ambient_bottom,
+            extinction_per_m: p.extinction_per_m as f32,
+            single_scatter_albedo: p.single_scatter_albedo as f32,
+            dual_phase,
+            wrenninge,
+            powder_strength: spec.cloud_type.powder_strength(),
+            binary_pop_control: control == CloudControl::BinaryVoxelPop,
+            shape_128: if enabled { canonical_shape_noise_128() } else { Arc::new(Vec::new()) },
+            erosion_32: if enabled { canonical_erosion_noise_32() } else { Arc::new(Vec::new()) },
+            weather_256: if enabled { build_weather_map(spec) } else { Vec::new() },
+        }
+    }
+
+    fn trilinear_3d(data: &[u8], side: u32, uvw: [f32; 3]) -> [f32; 4] {
+        if data.is_empty() {
+            return [0.0; 4];
+        }
+        let s = side as i32;
+        let sf = side as f32;
+        let px = uvw[0].rem_euclid(1.0) * sf - 0.5;
+        let py = uvw[1].rem_euclid(1.0) * sf - 0.5;
+        let pz = uvw[2].rem_euclid(1.0) * sf - 0.5;
+        let x0 = px.floor() as i32;
+        let y0 = py.floor() as i32;
+        let z0 = pz.floor() as i32;
+        let fx = px - x0 as f32;
+        let fy = py - y0 as f32;
+        let fz = pz - z0 as f32;
+
+        let load = |ix: i32, iy: i32, iz: i32| -> [f32; 4] {
+            let wx = ix.rem_euclid(s) as usize;
+            let wy = iy.rem_euclid(s) as usize;
+            let wz = iz.rem_euclid(s) as usize;
+            let idx = ((wz * (side as usize) + wy) * (side as usize) + wx) * 4;
+            [
+                f32::from(data[idx]) / 255.0,
+                f32::from(data[idx + 1]) / 255.0,
+                f32::from(data[idx + 2]) / 255.0,
+                f32::from(data[idx + 3]) / 255.0,
+            ]
+        };
+        let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ]
+        };
+        let c000 = load(x0, y0, z0);
+        let c100 = load(x0 + 1, y0, z0);
+        let c010 = load(x0, y0 + 1, z0);
+        let c110 = load(x0 + 1, y0 + 1, z0);
+        let c001 = load(x0, y0, z0 + 1);
+        let c101 = load(x0 + 1, y0, z0 + 1);
+        let c011 = load(x0, y0 + 1, z0 + 1);
+        let c111 = load(x0 + 1, y0 + 1, z0 + 1);
+        let x00 = lerp4(c000, c100, fx);
+        let x10 = lerp4(c010, c110, fx);
+        let x01 = lerp4(c001, c101, fx);
+        let x11 = lerp4(c011, c111, fx);
+        lerp4(lerp4(x00, x10, fy), lerp4(x01, x11, fy), fz)
+    }
+
+    /// Samples the `128³` Schneider–Vos shape noise texture at periodic UVW `[0, 1)³`.
+    #[must_use]
+    pub fn sample_shape_128(&self, uvw: [f32; 3]) -> [f32; 4] {
+        Self::trilinear_3d(&self.shape_128, CLOUD_SHAPE_SIDE, uvw)
+    }
+
+    /// Samples the `32³` Schneider–Vos Worley erosion texture at periodic UVW `[0, 1)³`.
+    #[must_use]
+    pub fn sample_erosion_32(&self, uvw: [f32; 3]) -> [f32; 3] {
+        let v = Self::trilinear_3d(&self.erosion_32, CLOUD_EROSION_SIDE, uvw);
+        [v[0], v[1], v[2]]
+    }
+
+    /// Samples the `256 × 256` weather map `[coverage, precip, type, height]` at wrapped `(u, v)`.
+    #[must_use]
+    pub fn sample_weather_256(&self, u_m: f32, v_m: f32) -> [f32; 4] {
+        if self.weather_256.is_empty() {
+            return [0.0; 4];
+        }
+        let side = CLOUD_TILE_SIDE as i32;
+        let cx = (u_m / self.weather_cell_m).floor() as i32;
+        let cy = (v_m / self.weather_cell_m).floor() as i32;
+        let ix = cx.rem_euclid(side) as usize;
+        let iy = cy.rem_euclid(side) as usize;
+        let idx = (iy * (CLOUD_TILE_SIDE as usize) + ix) * 4;
+        [
+            f32::from(self.weather_256[idx]) / 255.0,
+            f32::from(self.weather_256[idx + 1]) / 255.0,
+            f32::from(self.weather_256[idx + 2]) / 255.0,
+            f32::from(self.weather_256[idx + 3]) / 255.0,
+        ]
+    }
+
+    /// Cheap sampler: weather map + vertical profile + `128³` Perlin–Worley shape noise (zero
+    /// `32³` erosion fetches). Returns normalised base shape density `[0, 1]`.
+    #[must_use]
+    pub fn sample_cheap(&self, voxel_center_uvz: [f32; 3], y_norm: f32) -> f32 {
+        if y_norm <= 0.0 || y_norm >= 1.0 {
+            return 0.0;
+        }
+        let shear_f = y_norm.powf(1.4);
+        let u_s = voxel_center_uvz[0] - self.shear_offset_uv[0] * shear_f;
+        let v_s = voxel_center_uvz[1] - self.shear_offset_uv[1] * shear_f;
+        let w = self.sample_weather_256(u_s, v_s);
+        let anvil_boost = if self.cloud_type == CloudType::Cumulonimbus && y_norm > 0.78 {
+            0.45 * smoothstep_f32(0.76, 0.88, y_norm)
+        } else {
+            0.0
+        };
+        let cov = (w[0] + anvil_boost).clamp(0.0, 1.0);
+        if cov <= 0.0 {
+            return 0.0;
+        }
+        let top_mod = w[3].max(0.25);
+        let y_scaled = (y_norm / top_mod).clamp(0.0, 1.0);
+        if y_scaled >= 1.0 {
+            return 0.0;
+        }
+        let h_prof = self.cloud_type.vertical_profile(y_scaled);
+        if h_prof <= 1.0e-4 {
+            return 0.0;
+        }
+
+        let shape_scale = 1.0 / self.domain_size_m.max(1.0);
+        let uvw =
+            [u_s * shape_scale * 2.0, v_s * shape_scale * 2.0, y_scaled * 0.5 + self.boil_params[3] * 0.0005];
+        let s = self.sample_shape_128(uvw);
+        let low_fbm = 0.625 * s[1] + 0.25 * s[2] + 0.125 * s[3];
+        let base_shape = remap_f32(s[0], -(1.0 - low_fbm), 1.0, 0.0, 1.0).clamp(0.0, 1.0);
+        let shaped = base_shape * h_prof;
+        let threshold = 1.0 - cov * 0.85;
+        remap_f32(shaped, threshold, 1.0, 0.0, 1.0).clamp(0.0, 1.0)
+    }
+
+    /// Full sampler: applies dual-phase convective-boiled `32³` Worley erosion to `cheap_density` and
+    /// scales by `extinction_per_m` (`m⁻¹`), returning continuous pop-free cell extinction.
+    #[must_use]
+    pub fn sample_full(&self, voxel_center_uvz: [f32; 3], y_norm: f32, cheap_density: f32) -> f32 {
+        if cheap_density <= 0.0 {
+            return 0.0;
+        }
+        let shear_f = y_norm.powf(1.4);
+        let u_s = voxel_center_uvz[0] - self.shear_offset_uv[0] * shear_f;
+        let v_s = voxel_center_uvz[1] - self.shear_offset_uv[1] * shear_f;
+        let inv_erode = 1.0 / 1_200.0_f32;
+        let uvw_a = [
+            u_s * inv_erode + self.boil_params[0],
+            v_s * inv_erode,
+            (voxel_center_uvz[2] - self.boil_params[3]) * inv_erode + self.boil_params[0],
+        ];
+        let uvw_b = [
+            u_s * inv_erode + self.boil_params[1],
+            v_s * inv_erode,
+            (voxel_center_uvz[2] - self.boil_params[3]) * inv_erode + self.boil_params[1],
+        ];
+        let e_a = self.sample_erosion_32(uvw_a);
+        let e_b = self.sample_erosion_32(uvw_b);
+        let blend = self.boil_params[2];
+        let e = [
+            e_a[0] + (e_b[0] - e_a[0]) * blend,
+            e_a[1] + (e_b[1] - e_a[1]) * blend,
+            e_a[2] + (e_b[2] - e_a[2]) * blend,
+        ];
+        let erod_fbm = 0.625 * e[0] + 0.25 * e[1] + 0.125 * e[2];
+        let erod_mod = (1.0 - erod_fbm) * (0.35 + 0.65 * y_norm);
+        let eroded = remap_f32(cheap_density, erod_mod * 0.45, 1.0, 0.0, 1.0).clamp(0.0, 1.0);
+        let density_frac =
+            if self.binary_pop_control { if eroded > 0.35 { 1.0 } else { 0.0 } } else { eroded };
+        let anvil_scale =
+            if self.cloud_type == CloudType::Cumulonimbus && y_norm > 0.78 { 0.35 } else { 1.0 };
+        self.extinction_per_m * anvil_scale * density_frac
+    }
+
+    /// Evaluates 6 cone light samples toward `sun_dir` (5 short cone steps + 1 far shadow sample),
+    /// returning solar optical depth `τ_sun`.
+    #[must_use]
+    pub fn cone_light_optical_depth(&self, pos_uvz: [f32; 3]) -> f32 {
+        const CONE_OFFSETS: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [0.35, 0.0, 0.15],
+            [-0.25, 0.30, 0.10],
+            [-0.20, -0.32, 0.20],
+            [0.25, -0.25, -0.15],
+            [0.05, 0.05, 0.0],
+        ];
+        const STEP_MULTS: [f32; 6] = [0.6, 1.3, 2.2, 3.3, 4.6, 10.5];
+        let sun_u = self.sun_dir[0] * self.basis_u[0] + self.sun_dir[1] * self.basis_u[1];
+        let sun_v = -self.sun_dir[0] * self.basis_u[1] + self.sun_dir[1] * self.basis_u[0];
+        let sun_uvz = [sun_u, sun_v, self.sun_dir[2]];
+        let step_base = self.voxel_pitch_m[0].max(self.voxel_pitch_m[2]);
+        let mut tau = 0.0_f32;
+        for m in 0..6 {
+            let dist = STEP_MULTS[m] * step_base;
+            let cone_r = if m < 5 { 0.28 * dist } else { 0.10 * dist };
+            let px = pos_uvz[0] + sun_uvz[0] * dist + CONE_OFFSETS[m][0] * cone_r;
+            let py = pos_uvz[1] + sun_uvz[1] * dist + CONE_OFFSETS[m][1] * cone_r;
+            let pz = pos_uvz[2] + sun_uvz[2] * dist + CONE_OFFSETS[m][2] * cone_r;
+            let y_norm = (pz - self.base_altitude_m) / self.thickness_m;
+            if y_norm > 0.0 && y_norm < 1.0 {
+                let d_cheap = self.sample_cheap([px, py, pz], y_norm);
+                let ds_cone = if m == 0 {
+                    step_base * 0.8
+                } else if m < 5 {
+                    step_base * (STEP_MULTS[m] - STEP_MULTS[m - 1])
+                } else {
+                    step_base * 3.0
+                };
+                tau += d_cheap * self.extinction_per_m * 0.75 * ds_cone;
+            }
+        }
+        tau
+    }
+
+    /// Exact `f32` CPU twin of `clouds_march.wgsl` marching a single ray `(ro, rd)` up to `t_max`,
+    /// returning `(L_cloud_rgb, T_beam, D_cloud)`.
+    #[must_use]
+    pub fn march_ray(&self, ro_eye_rel: [f32; 3], rd: [f32; 3], t_max: f32) -> ([f32; 3], f32, f32) {
+        if !self.enabled {
+            return ([0.0; 3], 1.0, 0.0);
+        }
+        let max_dist = t_max.min(CLOUD_MAX_MARCH_DISTANCE_M);
+        let Some((t_enter, t_exit)) = intersect_cloud_shell(
+            self.ground_radius_m,
+            self.observer_height_m,
+            self.base_altitude_m,
+            self.base_altitude_m + self.thickness_m,
+            rd[2],
+            max_dist,
+        ) else {
+            return ([0.0; 3], 1.0, 0.0);
+        };
+
+        let basis_v = [-self.basis_u[1], self.basis_u[0]];
+        let ro_u =
+            ro_eye_rel[0] * self.basis_u[0] + ro_eye_rel[1] * self.basis_u[1] + self.origin_wrapped_uv[0];
+        let ro_v = ro_eye_rel[0] * basis_v[0] + ro_eye_rel[1] * basis_v[1] + self.origin_wrapped_uv[1];
+        let ro_z = self.observer_height_m + ro_eye_rel[2];
+        let rd_u = rd[0] * self.basis_u[0] + rd[1] * self.basis_u[1];
+        let rd_v = rd[0] * basis_v[0] + rd[1] * basis_v[1];
+        let rd_z = rd[2];
+
+        let du = self.voxel_pitch_m[0];
+        let dv = self.voxel_pitch_m[1];
+        let dz = self.voxel_pitch_m[2];
+        let m_du = du * (CLOUD_MACRO_CELLS as f32);
+        let m_dv = dv * (CLOUD_MACRO_CELLS as f32);
+        let m_dz = dz * (CLOUD_MACRO_CELLS as f32);
+
+        let inv_du = if rd_u.abs() > 1.0e-7 { 1.0 / rd_u } else { 1.0e7_f32.copysign(rd_u) };
+        let inv_dv = if rd_v.abs() > 1.0e-7 { 1.0 / rd_v } else { 1.0e7_f32.copysign(rd_v) };
+        let inv_dz = if rd_z.abs() > 1.0e-7 { 1.0 / rd_z } else { 1.0e7_f32.copysign(rd_z) };
+
+        let step_u = if rd_u >= 0.0 { 1 } else { -1 };
+        let step_v = if rd_v >= 0.0 { 1 } else { -1 };
+        let step_z = if rd_z >= 0.0 { 1 } else { -1 };
+
+        let cos_theta =
+            (rd[0] * self.sun_dir[0] + rd[1] * self.sun_dir[1] + rd[2] * self.sun_dir[2]).clamp(-1.0, 1.0);
+        let a = self.wrenninge.a;
+        let b = self.wrenninge.b;
+        let c = self.wrenninge.c;
+        let b_pow = [1.0_f32, b, b * b];
+        let a_pow = [1.0_f32, a, a * a];
+        let phase_oct = [
+            dual_lobe_hg(cos_theta, self.dual_phase[0], self.dual_phase[1], self.dual_phase[2]),
+            dual_lobe_hg(cos_theta, self.dual_phase[0] * c, self.dual_phase[1] * c, self.dual_phase[2]),
+            dual_lobe_hg(
+                cos_theta,
+                self.dual_phase[0] * c * c,
+                self.dual_phase[1] * c * c,
+                self.dual_phase[2],
+            ),
+        ];
+
+        let mut l_acc = [0.0_f32; 3];
+        let mut t_beam = 1.0_f32;
+        let mut t_oct = [1.0_f32; 3];
+        let mut depth_sum = 0.0_f32;
+
+        // Level 0 Macro-Block DDA (`4 × 4 × 4` voxels).
+        let eps_t = 1.0e-3_f32;
+        let start_p = [
+            ro_u + (t_enter + eps_t) * rd_u,
+            ro_v + (t_enter + eps_t) * rd_v,
+            ro_z + (t_enter + eps_t) * rd_z,
+        ];
+        let mut mu = (start_p[0] / m_du).floor() as i32;
+        let mut mv = (start_p[1] / m_dv).floor() as i32;
+        let mut mz = (start_p[2] / m_dz).floor() as i32;
+
+        let mut m_tmax_u = (((mu + i32::from(step_u > 0)) as f32) * m_du - ro_u) * inv_du;
+        let mut m_tmax_v = (((mv + i32::from(step_v > 0)) as f32) * m_dv - ro_v) * inv_dv;
+        let mut m_tmax_z = (((mz + i32::from(step_z > 0)) as f32) * m_dz - ro_z) * inv_dz;
+        let m_tdelta_u = (m_du * inv_du).abs();
+        let m_tdelta_v = (m_dv * inv_dv).abs();
+        let m_tdelta_z = (m_dz * inv_dz).abs();
+
+        let mut t_curr = t_enter;
+        let mut fine_steps = 0_u32;
+        let mut macro_steps = 0_u32;
+
+        while t_curr < t_exit && t_beam > 0.005 && fine_steps < CLOUD_MAX_FINE_STEPS && macro_steps < 64 {
+            macro_steps += 1;
+            let t_macro_next = m_tmax_u.min(m_tmax_v).min(m_tmax_z).min(t_exit);
+            let mc_u = (mu as f32 + 0.5) * m_du;
+            let mc_v = (mv as f32 + 0.5) * m_dv;
+            let mc_z = (mz as f32 + 0.5) * m_dz;
+            let drop = (t_curr * t_curr) / (2.0 * self.ground_radius_m);
+            let y_mid = ((mc_z - drop) - self.base_altitude_m) / self.thickness_m;
+            let cov_macro = self.sample_weather_256(mc_u, mc_v)[0]
+                .max(self.sample_weather_256(mc_u - 0.4 * m_du, mc_v)[0])
+                .max(self.sample_weather_256(mc_u + 0.4 * m_du, mc_v)[0])
+                .max(self.sample_weather_256(mc_u, mc_v - 0.4 * m_dv)[0])
+                .max(self.sample_weather_256(mc_u, mc_v + 0.4 * m_dv)[0]);
+            let anvil_maybe = self.cloud_type == CloudType::Cumulonimbus && y_mid > 0.65;
+
+            if (cov_macro > 0.0 || anvil_maybe) && t_macro_next > t_curr {
+                // Level 1 Fine Voxel DDA inside active macro-block.
+                let fp = [
+                    ro_u + (t_curr + eps_t) * rd_u,
+                    ro_v + (t_curr + eps_t) * rd_v,
+                    ro_z + (t_curr + eps_t) * rd_z,
+                ];
+                let mut iu = (fp[0] / du).floor() as i32;
+                let mut iv = (fp[1] / dv).floor() as i32;
+                let mut iz = (fp[2] / dz).floor() as i32;
+                let mut f_tmax_u = (((iu + i32::from(step_u > 0)) as f32) * du - ro_u) * inv_du;
+                let mut f_tmax_v = (((iv + i32::from(step_v > 0)) as f32) * dv - ro_v) * inv_dv;
+                let mut f_tmax_z = (((iz + i32::from(step_z > 0)) as f32) * dz - ro_z) * inv_dz;
+                let f_tdelta_u = (du * inv_du).abs();
+                let f_tdelta_v = (dv * inv_dv).abs();
+                let f_tdelta_z = (dz * inv_dz).abs();
+
+                let mut ft = t_curr;
+                let mut last_face = [0.0_f32, 0.0, if rd_z >= 0.0 { -1.0 } else { 1.0 }];
+                while ft < t_macro_next && t_beam > 0.005 && fine_steps < CLOUD_MAX_FINE_STEPS {
+                    fine_steps += 1;
+                    let ft_next = f_tmax_u.min(f_tmax_v).min(f_tmax_z).min(t_macro_next);
+                    let ds = (ft_next - ft).max(0.0);
+                    if ds > 1.0e-4 {
+                        let cu = (iu as f32 + 0.5) * du;
+                        let cv = (iv as f32 + 0.5) * dv;
+                        let cz = (iz as f32 + 0.5) * dz;
+                        let t_mid = 0.5 * (ft + ft_next);
+                        let h_drop = (t_mid * t_mid) / (2.0 * self.ground_radius_m);
+                        let y_norm = ((cz - h_drop) - self.base_altitude_m) / self.thickness_m;
+                        let cheap = self.sample_cheap([cu, cv, cz - h_drop], y_norm);
+                        if cheap > 0.0 {
+                            let sigma_t = self.sample_full([cu, cv, cz - h_drop], y_norm, cheap);
+                            if sigma_t > 1.0e-5 {
+                                let tau_sun = self.cone_light_optical_depth([cu, cv, cz - h_drop]);
+                                let powder = beer_powder(tau_sun, cos_theta, self.powder_strength);
+                                let tr_beam = (-sigma_t * ds).exp();
+                                let w_step = t_beam * (1.0 - tr_beam);
+                                depth_sum += w_step * t_mid;
+
+                                // Subtle voxel-face normal shading & neighbour AO.
+                                let n_world = [
+                                    last_face[0] * self.basis_u[0] + last_face[1] * basis_v[0],
+                                    last_face[0] * self.basis_u[1] + last_face[1] * basis_v[1],
+                                    last_face[2],
+                                ];
+                                let alpha_face =
+                                    (sigma_t / self.extinction_per_m.max(1.0e-4)).clamp(0.0, 1.0);
+                                let sun_face = 0.85
+                                    + 0.30
+                                        * (n_world[0] * self.sun_dir[0]
+                                            + n_world[1] * self.sun_dir[1]
+                                            + n_world[2] * self.sun_dir[2])
+                                            .max(-0.5);
+                                let face_mod = 1.0 + (sun_face - 1.0) * 0.45 * alpha_face;
+
+                                for oct in 0..3 {
+                                    let sigma_n = sigma_t * b_pow[oct];
+                                    let tr_n = (-sigma_n * ds).exp();
+                                    let factor = a_pow[oct]
+                                        * self.single_scatter_albedo
+                                        * sigma_t
+                                        * phase_oct[oct]
+                                        * (-b_pow[oct] * tau_sun).exp()
+                                        * powder
+                                        * face_mod;
+                                    let step_int = analytic_step_integral(factor, sigma_n, ds);
+                                    for c_idx in 0..3 {
+                                        l_acc[c_idx] +=
+                                            t_oct[oct] * self.sun_irradiance_cloud[c_idx] * step_int;
+                                    }
+                                    t_oct[oct] *= tr_n;
+                                }
+
+                                let amb_step = analytic_step_integral(
+                                    self.single_scatter_albedo * sigma_t * face_mod,
+                                    sigma_t,
+                                    ds,
+                                );
+                                let up_mix = (0.35 + 0.65 * y_norm) * (0.85 + 0.15 * n_world[2]);
+                                for c_idx in 0..3 {
+                                    let amb = self.sky_ambient_bottom[c_idx]
+                                        + (self.sky_ambient_top[c_idx] - self.sky_ambient_bottom[c_idx])
+                                            * up_mix;
+                                    l_acc[c_idx] += t_beam * amb * amb_step;
+                                }
+                                t_beam *= tr_beam;
+                            }
+                        }
+                    }
+
+                    ft = ft_next;
+                    if f_tmax_u <= f_tmax_v && f_tmax_u <= f_tmax_z {
+                        iu += step_u;
+                        f_tmax_u += f_tdelta_u;
+                        last_face = [-(step_u as f32), 0.0, 0.0];
+                    } else if f_tmax_v <= f_tmax_z {
+                        iv += step_v;
+                        f_tmax_v += f_tdelta_v;
+                        last_face = [0.0, -(step_v as f32), 0.0];
+                    } else {
+                        iz += step_z;
+                        f_tmax_z += f_tdelta_z;
+                        last_face = [0.0, 0.0, -(step_z as f32)];
+                    }
+                }
+            }
+
+            t_curr = t_macro_next;
+            if m_tmax_u <= m_tmax_v && m_tmax_u <= m_tmax_z {
+                mu += step_u;
+                m_tmax_u += m_tdelta_u;
+            } else if m_tmax_v <= m_tmax_z {
+                mv += step_v;
+                m_tmax_v += m_tdelta_v;
+            } else {
+                mz += step_z;
+                m_tmax_z += m_tdelta_z;
+            }
+        }
+
+        let d_cloud = if t_beam < 0.9999 { depth_sum / (1.0 - t_beam).max(1.0e-5) } else { 0.0 };
+        (l_acc, t_beam, d_cloud)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +2497,328 @@ mod tests {
         let sky_out = cpu_clear.eval_sky_ray([0.2, 0.3, 0.9], sky_in);
         assert_eq!(sky_out.map(f32::to_bits), sky_in.map(f32::to_bits));
         assert_eq!(cpu_clear.eval_ground_shadow([10.0, 20.0, 0.0]).to_bits(), 1.0_f32.to_bits());
+    }
+
+    /// `C2-1`: Analytic step integral converges at `24` samples to within `<= 2 %` of `512`
+    /// samples on a thick cumulus slab (`τ_view = 20`); `S-before-T` Euler fails (`> 10 %`) at `24`
+    /// samples and needs `512` samples to converge.
+    #[test]
+    fn c2_1_analytic_step_integral_converges_at_24_samples_vs_s_before_t_512() {
+        let phase = CloudType::Cumulus.params().dual_phase.map(|v| v as f32);
+        let wren = WrenningeParams::default();
+        let tau_view = 20.0_f32;
+        let cos_theta = -0.25_f32;
+
+        let integrate_slab = |steps: u32, analytic: bool, tau_sun_span: f32| -> f32 {
+            let ds = tau_view / (steps as f32);
+            let mut l_total = 0.0_f32;
+            let mut a_n = 1.0_f32;
+            let mut b_n = 1.0_f32;
+            let mut c_n = 1.0_f32;
+            for _ in 0..wren.octaves {
+                let p = dual_lobe_hg(cos_theta, phase[0] * c_n, phase[1] * c_n, phase[2]);
+                let mut t_view = 1.0_f32;
+                let mut acc = 0.0_f32;
+                for k in 0..steps {
+                    let frac = (k as f32 + 0.5) / (steps as f32);
+                    let tau_sun = tau_sun_span * frac;
+                    let s_n = a_n * 0.999 * p * (-b_n * tau_sun).exp();
+                    let dl = if analytic { analytic_step_integral(s_n, b_n, ds) } else { s_n * ds };
+                    acc += t_view * dl;
+                    t_view *= (-b_n * ds).exp();
+                }
+                l_total += acc;
+                a_n *= wren.a;
+                b_n *= wren.b;
+                c_n *= wren.c;
+            }
+            l_total
+        };
+
+        for &tau_sun_span in &[0.0_f32, 2.0_f32] {
+            let l_ref_analytic = integrate_slab(512, true, tau_sun_span);
+            let l_ref_euler_512 = integrate_slab(512, false, tau_sun_span);
+            let l_24_analytic = integrate_slab(24, true, tau_sun_span);
+            let err_vs_512_analytic = ((l_24_analytic - l_ref_analytic) / l_ref_analytic).abs();
+            let err_vs_512_euler = ((l_24_analytic - l_ref_euler_512) / l_ref_euler_512).abs();
+            assert!(
+                err_vs_512_analytic <= 0.02 && err_vs_512_euler <= 0.02,
+                "tau_sun_span={tau_sun_span}: analytic 24-sample L={l_24_analytic:.6} vs 512 \
+                 (err_a={:.3}%, err_e={:.3}%)",
+                100.0 * err_vs_512_analytic,
+                100.0 * err_vs_512_euler
+            );
+
+            // Paired failing control: S-before-T loop at 24 samples errs > 10%, needing 512 samples.
+            let l_24_euler = integrate_slab(24, false, tau_sun_span);
+            let err_24_euler = ((l_24_euler - l_ref_analytic) / l_ref_analytic).abs();
+            assert!(
+                err_24_euler > 0.10,
+                "control S-before-T at 24 samples must err > 10% (got {:.2}%)",
+                100.0 * err_24_euler
+            );
+            let err_512_euler = ((l_ref_euler_512 - l_ref_analytic) / l_ref_analytic).abs();
+            assert!(
+                err_512_euler <= 0.02,
+                "S-before-T converges at 512 samples (got {:.2}%)",
+                100.0 * err_512_euler
+            );
+        }
+    }
+
+    /// `C2-2`: Pure-scattering (`ω_0 = 1`) slab conserves energy (`R + T = 1.00 ± 0.03`) with
+    /// `a <= b`; paired failing control `a > b` (`a = 0.65, b = 0.40`) gains energy (`R + T > 1.05`).
+    #[test]
+    fn c2_2_energy_conservation_albedo_1_slab_and_a_gt_b_control() {
+        // 1. Uniform furnace slab across optical depths.
+        for tau in [0.5_f32, 2.0, 8.0, 24.0] {
+            let (r_furn, t_furn) = eval_furnace_slab(tau, 1.0, 24, true);
+            assert!((r_furn + t_furn - 1.0).abs() <= 0.03, "furnace tau={tau}: R+T={} != 1", r_furn + t_furn);
+            // Control: S-before-T at 24 steps on thick furnace slab gains > 10% energy.
+            if tau >= 8.0 {
+                let (r_bad, t_bad) = eval_furnace_slab(tau, 1.0, 24, false);
+                assert!(r_bad + t_bad > 1.05, "S-before-T furnace must overshoot 1.0");
+            }
+        }
+
+        // 2. Wrenninge octaves on ω_0 = 1 slab with `a <= b` vs `a > b`.
+        let phase = CloudType::Cumulus.params().dual_phase.map(|v| v as f32);
+        let wren_safe = WrenningeParams::default().clamped_energy_safe();
+        assert!(wren_safe.a <= wren_safe.b);
+        let (r_w, t_dir_w, t_diff_w) = eval_wrenninge_slab_fluxes(1.0, 1.0, phase, wren_safe, 1.0, 32);
+        let tot_safe = r_w + t_dir_w + t_diff_w;
+        assert!(
+            (tot_safe - 1.0).abs() <= 0.03,
+            "ω_0=1 Wrenninge (a<=b) slab R+T={tot_safe:.4} must be within 3% of 1.0"
+        );
+
+        let wren_gain = WrenningeParams::energy_gain_control();
+        assert!(wren_gain.a > wren_gain.b);
+        let (r_g, t_dir_g, t_diff_g) = eval_wrenninge_slab_fluxes(1.0, 1.0, phase, wren_gain, 1.0, 32);
+        let tot_gain = r_g + t_dir_g + t_diff_g;
+        assert!(tot_gain > 1.05, "control a > b must gain energy (R+T={tot_gain:.4} > 1.05)");
+    }
+
+    /// `C2-3`: Slab transmittance (`<= 10 %`) and reflected radiance (`<= 20 %`) against `f64` Monte
+    /// Carlo path-traced oracle, plus C1 `thin_layer_transmittance` parity (`<= 15 %`).
+    #[test]
+    fn c2_3_slab_matches_path_traced_mc_reference_and_c1_overcast() {
+        let phase_f64 = CloudType::Cumulus.params().dual_phase;
+        let phase_f32 = phase_f64.map(|v| v as f32);
+        let tau_0 = 1.0_f64;
+        let mu_s = 0.70_f64;
+        let mc = mc_path_trace_slab_f64(tau_0, 1.0, phase_f64, mu_s, 120_000, 2026);
+        let t_mc = mc.direct_transmitted_flux + mc.diffuse_transmitted_flux;
+
+        let wren = WrenningeParams::default().clamped_energy_safe();
+        let (r_w, t_dir_w, t_diff_w) =
+            eval_wrenninge_slab_fluxes(tau_0 as f32, 1.0, phase_f32, wren, mu_s as f32, 32);
+        let t_wren = f64::from(t_dir_w + t_diff_w);
+        let err_t = ((t_wren - t_mc) / t_mc).abs();
+        assert!(
+            err_t <= 0.10,
+            "Wrenninge slab transmittance {t_wren:.4} vs MC {t_mc:.4} (err={:.2}% > 10%)",
+            100.0 * err_t
+        );
+
+        // Compare azimuthally averaged upward reflected radiance at μ_v = 0.55 and 0.85.
+        for bin_idx in [5usize, 8usize] {
+            let mu_v = (bin_idx as f32 + 0.5) * 0.1;
+            let sin_v = (1.0 - mu_v * mu_v).sqrt();
+            let sin_s = (1.0 - (mu_s as f32).powi(2)).sqrt();
+            let mut l_wren = 0.0_f32;
+            for p_idx in 0..16u32 {
+                let phi = std::f32::consts::TAU * (p_idx as f32 + 0.5) / 16.0;
+                let cos_up = (sin_v * sin_s * phi.cos() - mu_v * (mu_s as f32)).clamp(-1.0, 1.0);
+                let (l_dir, _) = march_uniform_slab_analytic(
+                    tau_0 as f32,
+                    1.0,
+                    phase_f32,
+                    wren,
+                    mu_v,
+                    mu_s as f32,
+                    cos_up,
+                    32,
+                );
+                l_wren += l_dir / 16.0;
+            }
+            let l_mc = mc.reflected_radiance_bins[bin_idx];
+            let err_r = ((f64::from(l_wren) - l_mc) / l_mc).abs();
+            assert!(
+                err_r <= 0.20,
+                "bin={bin_idx} (μ_v={mu_v:.2}): Wrenninge L={l_wren:.4} vs MC L={l_mc:.4} (err={:.2}% > 20%)",
+                100.0 * err_r
+            );
+        }
+
+        // Cross-check C1 `thin_layer_transmittance` against MC slab transmittance within <= 15 %.
+        let g_eff = CloudType::Cumulus.effective_asymmetry_g() as f32;
+        for &tau_c1 in &[1.0_f64, 4.0, 12.0] {
+            let mc_k = mc_path_trace_slab_f64(tau_c1, 1.0, phase_f64, 0.70, 60_000, 3000 + tau_c1 as u64);
+            let t_mc_k = mc_k.direct_transmitted_flux + mc_k.diffuse_transmitted_flux;
+            let t_thin = f64::from(thin_layer_transmittance(tau_c1 as f32, g_eff));
+            let err_c1 = ((t_thin - t_mc_k) / t_mc_k).abs();
+            assert!(
+                err_c1 <= 0.15,
+                "C1 thin_layer_transmittance tau={tau_c1}: {t_thin:.4} vs MC {t_mc_k:.4} (err={:.2}% > 15%)",
+                100.0 * err_c1
+            );
+        }
+
+        // Paired failing control: single-scattering only (N=1) underpredicts reflected radiance by > 20% at τ=2.
+        let mc2 = mc_path_trace_slab_f64(2.0, 1.0, phase_f64, 1.0, 80_000, 99);
+        let wren_single = WrenningeParams { octaves: 1, ..wren };
+        let (l_single, _) =
+            march_uniform_slab_analytic(2.0, 1.0, phase_f32, wren_single, 0.55, 1.0, -0.55, 32);
+        let err_single =
+            ((f64::from(l_single) - mc2.reflected_radiance_bins[5]) / mc2.reflected_radiance_bins[5]).abs();
+        assert!(err_single > 0.20, "control N=1 must fail > 20% (got {:.2}%)", 100.0 * err_single);
+        let _ = r_w;
+    }
+
+    /// `C2-4`: Schneider–Vos 128³ / 32³ / 256² noise generation, pop-free boiling (`<= 3 %`/s vs
+    /// binary pop control `> 25 %`), and deterministic WindField seek across `10^6 s`.
+    #[test]
+    fn c2_4_schneider_vos_noise_pop_free_boiling_and_wind_seek_determinism() {
+        let shape = canonical_shape_noise_128();
+        let erosion = canonical_erosion_noise_32();
+        assert_eq!(shape.len(), (CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * 4) as usize);
+        assert_eq!(
+            erosion.len(),
+            (CLOUD_EROSION_SIDE * CLOUD_EROSION_SIDE * CLOUD_EROSION_SIDE * 4) as usize
+        );
+        let weather = build_weather_map(&CloudSpec::storm_cumulonimbus());
+        assert_eq!(weather.len(), (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE * 4) as usize);
+
+        let wind_spec = WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 10.0, 10.0, 0.10)
+            .expect("valid wind");
+        let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+        let atm = Atmosphere::clear_50km();
+        let spec = CloudSpec::fair_weather_cumulus();
+
+        // Seek determinism: t = 0 -> 10^6 -> 42 -> 42 yields bit-identical march results.
+        let c_42_a = CloudC2Cpu::build(
+            &spec,
+            &wind,
+            &atm,
+            Time::from_seconds(42.0),
+            [0.0, 0.0],
+            1.6,
+            sun_at(35.0, 200.0),
+            1.0,
+            CloudControl::None,
+        );
+        let _c_far = CloudC2Cpu::build(
+            &spec,
+            &wind,
+            &atm,
+            Time::from_seconds(1.0e6),
+            [0.0, 0.0],
+            1.6,
+            sun_at(35.0, 200.0),
+            1.0,
+            CloudControl::None,
+        );
+        let c_42_b = CloudC2Cpu::build(
+            &spec,
+            &wind,
+            &atm,
+            Time::from_seconds(42.0),
+            [0.0, 0.0],
+            1.6,
+            sun_at(35.0, 200.0),
+            1.0,
+            CloudControl::None,
+        );
+        let ray = [0.25_f32, 0.35, 0.90];
+        let r_len = (ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]).sqrt();
+        let rd = ray.map(|v| v / r_len);
+        let res_a = c_42_a.march_ray([0.0; 3], rd, 45_000.0);
+        let res_b = c_42_b.march_ray([0.0; 3], rd, 45_000.0);
+        assert_eq!(res_a.0.map(f32::to_bits), res_b.0.map(f32::to_bits));
+        assert_eq!(res_a.1.to_bits(), res_b.1.to_bits());
+
+        // Pop-free boiling on stationary voxel cell vs binary threshold control.
+        let calm = CloudWindProfile::calm();
+        let mut cell_uvz = None;
+        for iu in 0..64 {
+            for iv in 0..64 {
+                let u = (iu as f32 + 0.5) * 60.0;
+                let v = (iv as f32 + 0.5) * 60.0;
+                let z = 1_500.0_f32;
+                let y = (z - c_42_a.base_altitude_m) / c_42_a.thickness_m;
+                let cheap = c_42_a.sample_cheap([u, v, z], y);
+                if cheap > 0.20 && cheap < 0.55 {
+                    cell_uvz = Some([u, v, z]);
+                    break;
+                }
+            }
+            if cell_uvz.is_some() {
+                break;
+            }
+        }
+        let p_cell = cell_uvz.expect("edge cloud cell must exist");
+        let mut prev_t: Option<f32> = None;
+        let mut max_pop_step = 0.0_f32;
+        for sec in 0..30u32 {
+            let cpu_t = CloudC2Cpu::build(
+                &spec,
+                &calm,
+                &atm,
+                Time::from_seconds(f64::from(sec)),
+                [0.0, 0.0],
+                1.6,
+                sun_at(45.0, 180.0),
+                1.0,
+                CloudControl::None,
+            );
+            let y = (p_cell[2] - cpu_t.base_altitude_m) / cpu_t.thickness_m;
+            let cheap = cpu_t.sample_cheap(p_cell, y);
+            let sigma = cpu_t.sample_full(p_cell, y, cheap);
+            let trans = (-sigma * 60.0_f32).exp();
+            if let Some(pt) = prev_t {
+                max_pop_step = max_pop_step.max((trans - pt).abs());
+            }
+            prev_t = Some(trans);
+        }
+        assert!(max_pop_step <= 0.03, "continuous voxel boiling step {max_pop_step:.4} must be <= 0.03");
+
+        // Paired failing control: BinaryVoxelPop produces > 0.25 single-step pop across boiling.
+        let mut max_bin_pop = 0.0_f32;
+        let mut cpu_0 = CloudC2Cpu::build(
+            &spec,
+            &calm,
+            &atm,
+            Time::ZERO,
+            [0.0, 0.0],
+            1.6,
+            sun_at(45.0, 180.0),
+            1.0,
+            CloudControl::BinaryVoxelPop,
+        );
+        let mut cpu_1 = cpu_0.clone();
+        'outer: for iu in 0..48 {
+            for iv in 0..48 {
+                let c = [(iu as f32 + 0.5) * 60.0, (iv as f32 + 0.5) * 60.0, 1_500.0_f32];
+                let y = (c[2] - cpu_0.base_altitude_m) / cpu_0.thickness_m;
+                let ch0 = cpu_0.sample_cheap(c, y);
+                if ch0 <= 0.10 {
+                    continue;
+                }
+                for sec in 0..180u32 {
+                    let phase0 = turns(1.0 / CLOUD_BOIL_PERIOD_S, Time::from_seconds(f64::from(sec)));
+                    let phase1 = turns(1.0 / CLOUD_BOIL_PERIOD_S, Time::from_seconds(f64::from(sec + 1)));
+                    cpu_0.boil_params[2] = (phase0 * phase0 * (3.0 - 2.0 * phase0)) as f32;
+                    cpu_1.boil_params[2] = (phase1 * phase1 * (3.0 - 2.0 * phase1)) as f32;
+                    let t0 = (-cpu_0.sample_full(c, y, ch0) * 60.0_f32).exp();
+                    let t1 = (-cpu_1.sample_full(c, y, ch0) * 60.0_f32).exp();
+                    max_bin_pop = max_bin_pop.max((t1 - t0).abs());
+                    if max_bin_pop > 0.25 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        assert!(max_bin_pop > 0.25, "control BinaryVoxelPop must produce > 0.25 pop (got {max_bin_pop})");
     }
 }
