@@ -11,5 +11,8 @@ cav-core.workspace = true
 [dev-dependencies]
 cav-validate.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.80"
+
 [lints]
 workspace = true

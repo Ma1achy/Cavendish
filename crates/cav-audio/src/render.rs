@@ -1474,13 +1474,9 @@ impl AudioRenderer {
             } else {
                 let workers = threads.min(voices.len());
                 let chunk_len = voices.len().div_ceil(workers);
-                std::thread::scope(|scope| {
-                    for chunk in voices.chunks_mut(chunk_len) {
-                        scope.spawn(move || {
-                            for voice in chunk {
-                                voice.render_block(block_start, sr);
-                            }
-                        });
+                crate::parallel::for_each_mut_chunk(voices, workers, chunk_len, |chunk| {
+                    for voice in chunk {
+                        voice.render_block(block_start, sr);
                     }
                 });
             }

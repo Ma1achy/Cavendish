@@ -20,31 +20,33 @@ use cav_core::voxel::{Aabb, Grid, voxelise};
 
 use crate::source_tree::*;
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium, AmbisonicBus,
-    AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind,
+    AIR_DENSITY_KG_M3, AUDIO_STATUS_BYTES, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium,
+    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, AudioWireMessage,
+    AudioWireStatus, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
     BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS,
     DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB,
-    DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig, DirectModel,
-    Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig,
-    EchoTapParams, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator, HrirConvolver, HrirPair,
-    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB,
-    KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS,
-    MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES,
-    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
-    MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
-    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
+    DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DiffractionParams, DirectConfig,
+    DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands,
+    EchoFanConfig, EchoTapParams, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator, HrirConvolver,
+    HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
+    KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent,
+    MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS,
+    MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS,
+    MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN,
+    MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
     PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
     QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE,
     SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock,
     SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot,
-    TonePartial, WOODWORTH_HEAD_RADIUS_M, band_fresnel_diffraction_gains, default_hrtf_set,
-    encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fibonacci_sphere_direction,
-    fresnel_diffraction_f, fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db,
-    limp_mass_law_tl_db, listener_basis, listener_pose_from_camera_basis, portable_asin, schroeder_t20_x3,
-    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
-    spherical_direction, trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction,
-    trace_probe, trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity,
-    verify_byte_identity_with_hrtf, woodworth_itd_seconds,
+    TonePartial, WOODWORTH_HEAD_RADIUS_M, WorkletAudioEngine, band_fresnel_diffraction_gains, decode_message,
+    decode_status, default_hrtf_set, encode_cavhrtf_bytes, encode_message, encode_status,
+    estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fibonacci_sphere_direction, fresnel_diffraction_f,
+    fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db,
+    listener_basis, listener_pose_from_camera_basis, portable_asin, schroeder_t20_x3, sh_basis_n3d,
+    sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c, spherical_direction,
+    trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction, trace_probe,
+    trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity, verify_byte_identity_with_hrtf,
+    woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -6713,4 +6715,306 @@ fn source_tree_a33_bounds_and_invalid_config_refusals() {
         .validate()
         .is_err()
     );
+}
+
+#[test]
+fn wire_codec_round_trips_r1_to_r3_and_refuses_corrupt_or_oversized_messages() {
+    let tone = SoundSource::tone(
+        SourceId(1),
+        SourceAttachment::World(Pose::at(Vec3::new(1.5, 2.5, 1.0))),
+        440.0,
+        0.02,
+    )
+    .unwrap();
+    let multi = SoundSource::try_new(
+        SourceId(2),
+        SourceAttachment::Body(7),
+        [0.01; EAR_BANDS],
+        [0.0; INFRA_BANDS],
+        Directivity::Dipole { weight: 0.4, axis: Vec3::new(0.0, 1.0, 0.0) },
+        GainLaw::GroundPlane,
+        Generator::MultiTone {
+            partials: vec![
+                TonePartial { frequency_hz: 220.0, phase_turns: 0.125, weight: 0.7 },
+                TonePartial { frequency_hz: 440.0, phase_turns: 0.25, weight: 0.3 },
+            ],
+        },
+    )
+    .unwrap();
+    let sample_src = SoundSource::try_new(
+        SourceId(3),
+        SourceAttachment::Emitter(9),
+        [0.005; EAR_BANDS],
+        [0.001; INFRA_BANDS],
+        Directivity::Cardioid { axis: Vec3::X },
+        GainLaw::FreeField,
+        Generator::Sample { samples: vec![0.1, -0.2, 0.3, -0.4], start_sample: -8, looping: true },
+    )
+    .unwrap();
+    let noise =
+        SoundSource::white_noise(SourceId(4), SourceAttachment::default(), [0.002; EAR_BANDS], 42).unwrap();
+    let impulse = SoundSource::impulse(SourceId(5), SourceAttachment::default(), 100, 1.0).unwrap();
+    let silence = SoundSource::try_new(
+        SourceId(6),
+        SourceAttachment::default(),
+        [0.0; EAR_BANDS],
+        [0.0; INFRA_BANDS],
+        Directivity::Monopole,
+        GainLaw::FreeField,
+        Generator::Silence,
+    )
+    .unwrap();
+
+    let cfg = RenderConfig {
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        ramp_samples: MIN_RAMP_SAMPLES,
+        max_delay_samples: 8_192,
+        threads: 1,
+        track_late_ticks: true,
+        band_filter: BandFilterKind::OctaveShelf,
+        pre_roll_sources: true,
+        max_echo_taps: 4,
+    };
+    let install = AudioWireMessage::InstallScene {
+        epoch: 3,
+        config: cfg,
+        diffuse_order: Some(AmbisonicOrder::Order1),
+        sources: vec![tone, multi, sample_src, noise, impulse, silence],
+    };
+    let encoded_install = encode_message(&install).unwrap();
+    assert_eq!(decode_message(&encoded_install).unwrap(), install);
+
+    let bin = BinauralParams {
+        left_delay_knots: [(12.5, 0.001); BLOCKS_PER_TICK + 1],
+        right_delay_knots: [(13.25, -0.001); BLOCKS_PER_TICK + 1],
+        distance_gain_knots: [(0.45, 0.0); BLOCKS_PER_TICK + 1],
+        left_shelf_gains: [1.0, 0.9, 0.8],
+        right_shelf_gains: [1.0, 0.7, 0.5],
+        spatialiser: BinauralSpatialiser::Hrtf {
+            dir_listener: Vec3::new(0.6, 0.8, 0.0).normalised(),
+            interpolation: HrtfInterpolation::TimeAligned,
+        },
+        diffuse_send: 0.25,
+    };
+    let diff = DiffractionParams {
+        gain: 0.3,
+        band_gains: [0.8; EAR_BANDS],
+        left_delay_knots: [(20.0, 0.0); BLOCKS_PER_TICK + 1],
+        right_delay_knots: [(20.5, 0.0); BLOCKS_PER_TICK + 1],
+        left_shelf_gains: [1.0, 0.85, 0.7],
+        right_shelf_gains: [1.0, 0.8, 0.6],
+        spatialiser: BinauralSpatialiser::AmbisonicDirect {
+            dir_listener: Vec3::Y,
+            order: AmbisonicOrder::Order2,
+        },
+    };
+    let tap = EchoTapParams {
+        tap_key: 0x1234_5678,
+        gain: 0.2,
+        band_gains: [0.6; EAR_BANDS],
+        left_delay_knots: [(400.0, 0.0); BLOCKS_PER_TICK + 1],
+        right_delay_knots: [(402.0, 0.0); BLOCKS_PER_TICK + 1],
+        distance_gain_knots: [(0.15, 0.0); BLOCKS_PER_TICK + 1],
+        left_shelf_gains: [1.0, 0.9, 0.85],
+        right_shelf_gains: [1.0, 0.9, 0.85],
+        spatialiser: BinauralSpatialiser::HeadShadowShelf,
+        dir_world: Vec3::new(-1.0, 0.0, 0.0),
+        delay_s: 0.01,
+        is_diffracted: true,
+    };
+    let snap = AudioWireMessage::Snapshot {
+        epoch: 3,
+        snapshot: Box::new(TickSnapshot {
+            tick: ControlTick(7),
+            listener_pose: Pose {
+                position: Vec3::new(1.0, -2.0, 1.6),
+                rotation: cav_core::maths::Quat::IDENTITY,
+            },
+            sources: vec![SourceParams {
+                id: SourceId(1),
+                gain: 0.8,
+                band_gains: [0.95; EAR_BANDS],
+                delay_samples: 14.0,
+                pan: -0.25,
+                delay_kind: DelayKind::Sinc16,
+                binaural: Some(bin),
+                diffraction: Some(diff),
+                echo_taps: vec![tap],
+            }],
+            events: vec![
+                AudioEvent::Impulse { source_id: SourceId(5), sample_index: 7_200, amplitude: 0.5 },
+                AudioEvent::GainTarget { source_id: SourceId(1), sample_index: 7_400, gain: 0.4 },
+            ],
+            reverb: Some(ReverbParams {
+                t60_s: [0.8; EAR_BANDS],
+                early_to_late: [1.2; EAR_BANDS],
+                wet_gain: 0.35,
+                mean_free_path_m: 4.8,
+            }),
+        }),
+    };
+    let encoded_snap = encode_message(&snap).unwrap();
+    assert_eq!(decode_message(&encoded_snap).unwrap(), snap);
+
+    for msg in [AudioWireMessage::SetMasterGain(0.75), AudioWireMessage::Stop] {
+        let bytes = encode_message(&msg).unwrap();
+        assert_eq!(decode_message(&bytes).unwrap(), msg);
+    }
+
+    let status =
+        AudioWireStatus { active_epoch: 3, played_samples: 12_288, next_block_sample: 12_288, late_ticks: 1 };
+    assert_eq!(decode_status(&encode_status(status)).unwrap(), status);
+
+    // Control arms: bad magic, bad version, truncated, trailing byte, and A33 cap violations refused.
+    let mut bad_magic = encoded_snap.clone();
+    bad_magic[0] = b'X';
+    assert!(decode_message(&bad_magic).is_err());
+
+    let mut bad_ver = encoded_snap.clone();
+    bad_ver[4] = 99;
+    assert!(decode_message(&bad_ver).is_err());
+
+    assert!(decode_message(&encoded_snap[..encoded_snap.len() - 1]).is_err());
+    let mut trailing = encoded_snap.clone();
+    trailing.push(0);
+    assert!(decode_message(&trailing).is_err());
+
+    let mut over_sources = encoded_install.clone();
+    // Overwrite source count u32 right after header(6) + epoch(8) + render_config(23) + diffuse(1) = 38.
+    over_sources[38..42].copy_from_slice(&((MAX_SOURCES as u32) + 1).to_le_bytes());
+    assert!(decode_message(&over_sources).is_err());
+
+    assert!(decode_status(&[0u8; AUDIO_STATUS_BYTES - 1]).is_err());
+}
+
+#[test]
+fn worklet_engine_wire_split_matches_offline_sa7_and_logs_late_ticks() {
+    let (sources, snapshots) = build_sa7_scene();
+    let cfg = RenderConfig {
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        ramp_samples: MIN_RAMP_SAMPLES,
+        max_delay_samples: 512,
+        threads: 1,
+        track_late_ticks: true,
+        band_filter: BandFilterKind::OnePole,
+        pre_roll_sources: false,
+        max_echo_taps: 0,
+    };
+    let total_frames = 20_000usize;
+    let offline =
+        AudioRenderer::render_offline(sources.clone(), snapshots.clone(), total_frames, cfg).unwrap();
+
+    // Control plane encodes InstallScene + tick-keyed Snapshots -> wire bytes -> WorkletAudioEngine.
+    let mut engine = WorkletAudioEngine::try_new(SAMPLE_RATE_HZ).unwrap();
+    let install_bytes = encode_message(&AudioWireMessage::InstallScene {
+        epoch: 1,
+        config: cfg,
+        diffuse_order: None,
+        sources: sources.clone(),
+    })
+    .unwrap();
+    engine.apply_wire_bytes(&install_bytes).unwrap();
+    for snap in &snapshots {
+        let snap_bytes =
+            encode_message(&AudioWireMessage::Snapshot { epoch: 1, snapshot: Box::new(snap.clone()) })
+                .unwrap();
+        engine.apply_wire_bytes(&snap_bytes).unwrap();
+    }
+
+    // Pull in 128-frame AudioWorklet quanta (with a trailing 32-frame remainder to reach 20 000).
+    let mut left = Vec::with_capacity(total_frames);
+    let mut right = Vec::with_capacity(total_frames);
+    let mut done = 0usize;
+    while done < total_frames {
+        let ask = BLOCK_LEN.min(total_frames - done);
+        let (frames, _) = engine.pull_frames(ask);
+        for f in frames {
+            left.push(f.left);
+            right.push(f.right);
+        }
+        done += ask;
+    }
+    let worklet_rendered = RenderedAudio {
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        left,
+        right,
+        late_ticks: engine.renderer().unwrap().late_ticks().to_vec(),
+    };
+    assert_eq!(worklet_rendered.late_ticks.len(), 0);
+    assert_eq!(worklet_rendered.to_f64_le_bytes(), offline.to_f64_le_bytes());
+    assert_eq!(worklet_rendered.to_wav_pcm24_bytes(), offline.to_wav_pcm24_bytes());
+
+    // Planar f32 quantum output emits tick-rate status reports and non-zero finite samples.
+    let mut planar_engine = WorkletAudioEngine::try_new(SAMPLE_RATE_HZ).unwrap();
+    planar_engine.apply_wire_bytes(&install_bytes).unwrap();
+    for snap in &snapshots {
+        let snap_bytes =
+            encode_message(&AudioWireMessage::Snapshot { epoch: 1, snapshot: Box::new(snap.clone()) })
+                .unwrap();
+        planar_engine.apply_wire_bytes(&snap_bytes).unwrap();
+    }
+    let mut l_q = [0.0f32; BLOCK_LEN];
+    let mut r_q = [0.0f32; BLOCK_LEN];
+    let mut status_reports = 0usize;
+    for _ in 0..16 {
+        if planar_engine.process_planar_f32(&mut l_q, Some(&mut r_q)).is_some() {
+            status_reports += 1;
+        }
+    }
+    assert!(status_reports >= 2);
+    assert_eq!(planar_engine.status().played_samples, (16 * BLOCK_LEN) as u64);
+    assert!(l_q.iter().chain(r_q.iter()).all(|s| s.is_finite() && s.abs() <= 1.0));
+
+    // Control arm: omit ControlTick(1) over the wire -> late tick logged and bytes depart.
+    let mut late_engine = WorkletAudioEngine::try_new(SAMPLE_RATE_HZ).unwrap();
+    late_engine.apply_wire_bytes(&install_bytes).unwrap();
+    for snap in snapshots.iter().filter(|s| s.tick != ControlTick(1)) {
+        let snap_bytes =
+            encode_message(&AudioWireMessage::Snapshot { epoch: 1, snapshot: Box::new(snap.clone()) })
+                .unwrap();
+        late_engine.apply_wire_bytes(&snap_bytes).unwrap();
+    }
+    let mut late_left = Vec::with_capacity(total_frames);
+    let mut late_right = Vec::with_capacity(total_frames);
+    let mut done_late = 0usize;
+    while done_late < total_frames {
+        let ask = BLOCK_LEN.min(total_frames - done_late);
+        let (frames, _) = late_engine.pull_frames(ask);
+        for f in frames {
+            late_left.push(f.left);
+            late_right.push(f.right);
+        }
+        done_late += ask;
+    }
+    assert!(late_engine.status().late_ticks >= 1);
+    assert_eq!(late_engine.renderer().unwrap().late_ticks()[0].tick, ControlTick(1));
+    let late_rendered = RenderedAudio {
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        left: late_left,
+        right: late_right,
+        late_ticks: late_engine.renderer().unwrap().late_ticks().to_vec(),
+    };
+    assert_ne!(late_rendered.to_f64_le_bytes(), offline.to_f64_le_bytes());
+}
+
+#[test]
+fn sa20_libm_sin_control_diverges_from_portable_trig() {
+    let freqs = [217.3_f64, 443.1, 887.7, 1_319.9, 2_741.5];
+    let mut portable_bytes = Vec::with_capacity(freqs.len() * 256 * 8);
+    let mut libm_bytes = Vec::with_capacity(freqs.len() * 256 * 8);
+    let mut diffs = 0usize;
+    for &freq in &freqs {
+        for sample in 0..256i64 {
+            let phase_turns = (sample as f64) * freq / SAMPLE_RATE;
+            let p = sin_turns(phase_turns);
+            let l = (std::f64::consts::TAU * phase_turns).sin();
+            if p.to_bits() != l.to_bits() {
+                diffs += 1;
+            }
+            portable_bytes.extend_from_slice(&p.to_le_bytes());
+            libm_bytes.extend_from_slice(&l.to_le_bytes());
+        }
+    }
+    assert!(diffs > 100, "libm sin must differ in bits from portable sin_turns ({diffs} diffs)");
+    assert_ne!(portable_bytes, libm_bytes);
 }
