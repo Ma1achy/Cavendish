@@ -352,7 +352,9 @@
 # +4 quick in cav-render::emitter_splat::tests: quick 2150 + 4 = 2154.
 # TASK-S21-34 (Clouds C1: 2-D quantized voxel-cell cloud shell, wind advection, lighting, silver lining, ground shadows):
 # +5 quick in cav-core::clouds::tests: quick 2154 + 5 = 2159.
-quick 2159
+# TASK-S31-09 (web audio: AudioWorklet host, postMessage wire codec, native == wasm32 bit identity, SA-7/SA-20):
+# +4 quick in cav-audio + 1 in cav-app + 1 in xtask: quick 2159 + 6 = 2165.
+quick 2165
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

@@ -1633,6 +1633,7 @@
   title: "Source tree (docs/research/audio.md section 7, the pattern of S21-08): integer fixed-point summaries on the octree, the cut and audibility culling, world-snapped with no history; SA-12 flux sums equal the leaf sums exactly through every level, the cut's unshadowed level within epsilon of the all-leaf sum including two equal sources at opposite corners of a node, the cut a pure function (controls: a float-averaged summary that depends on order, a geometric-centre summary whose error goes as s/d not (s/d)^2). After S21-08"
 - id: TASK-S31-09
   milestone: S31
+  status: done
   title: "Web audio (docs/research/audio.md sections 3.4 and 6.1): the AudioWorklet host with the control plane and audio plane split, tick-keyed parameter snapshots by postMessage (no SharedArrayBuffer), the Wasm instance in the worklet, cpal and the worklet host checked; SA-7 as in -02 on both targets, SA-20 the offline render's bytes equal between a native and a Wasm build (control: libm sin in the sound path, which differs by platform). After -02 and S17"
 - id: TASK-S31-10
   milestone: S31
