@@ -10,9 +10,10 @@ use cav_core::maths::{Pose, Vec3};
 use crate::{
     AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind,
     CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine,
-    EAR_BANDS, EarBands, HrirConvolver, HrtfInterpolation, HrtfSet, MAX_DELAY_SAMPLES, MAX_HRIR_TAPS,
-    MAX_OFFLINE_FRAMES, MAX_SOURCES, OctaveShelfBank, Ramp, SAMPLE_RATE_HZ, SoundSource, SourceId,
-    StereoFrame, default_ambisonic_decoders, default_hrtf_set, fnv1a_64, min_ramp_samples_for_rate,
+    EAR_BANDS, EarBands, FDN_LINES, FdnConfig, FdnReverb, HrirConvolver, HrtfInterpolation, HrtfSet,
+    MAX_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_OFFLINE_FRAMES, MAX_SOURCES, OctaveShelfBank, Ramp, ReverbParams,
+    SAMPLE_RATE_HZ, SoundSource, SourceId, StereoFrame, default_ambisonic_decoders, default_hrtf_set,
+    fdn_ambisonic_direction, fnv1a_64, min_ramp_samples_for_rate,
     panning::{CENTRE_EAR_GAIN, HeadShadowShelf},
     portable_rint_i64,
     ring::BlockRing,
@@ -194,13 +195,21 @@ pub struct TickSnapshot {
     pub sources: Vec<SourceParams>,
     /// Sample-accurate events falling within `[tick.sample_start(), (tick + 1).sample_start())`.
     pub events: Vec<AudioEvent>,
+    /// Optional `R3` listener-position late reverberation targets (`None` in `R0`–`R2`).
+    pub reverb: Option<ReverbParams>,
 }
 
 impl TickSnapshot {
     /// Empty snapshot at `tick` with listener at the world origin.
     #[must_use]
     pub const fn empty(tick: ControlTick) -> Self {
-        Self { tick, listener_pose: Pose::at(Vec3::ZERO), sources: Vec::new(), events: Vec::new() }
+        Self {
+            tick,
+            listener_pose: Pose::at(Vec3::ZERO),
+            sources: Vec::new(),
+            events: Vec::new(),
+            reverb: None,
+        }
     }
 }
 
@@ -974,6 +983,8 @@ pub struct AudioRenderer {
     ring: BlockRing,
     hrtf_ctx: HrtfRenderContext,
     ambisonic_bus: Option<AmbisonicBus>,
+    fdn_reverb: Box<FdnReverb>,
+    reverb_wet_ramp: Ramp,
 }
 
 impl AudioRenderer {
@@ -1035,6 +1046,13 @@ impl AudioRenderer {
         }
         let late_ticks =
             if config.track_late_ticks { Vec::with_capacity(MAX_LATE_TICK_EVENTS) } else { Vec::new() };
+        let fdn_cfg = FdnConfig {
+            sample_rate_hz: config.sample_rate_hz,
+            ramp_samples: config.ramp_samples,
+            ..FdnConfig::default()
+        };
+        let fdn_reverb = Box::new(FdnReverb::try_new(fdn_cfg)?);
+        let reverb_wet_ramp = Ramp::try_new(0.0, config.ramp_samples, config.sample_rate_hz)?;
         Ok(Self {
             config,
             voices,
@@ -1045,6 +1063,8 @@ impl AudioRenderer {
             ring: BlockRing::new(),
             hrtf_ctx,
             ambisonic_bus,
+            fdn_reverb,
+            reverb_wet_ramp,
         })
     }
 
@@ -1156,6 +1176,8 @@ impl AudioRenderer {
         let late_tick_count = &mut self.late_tick_count;
         let hrtf_ctx = &self.hrtf_ctx;
         let ambisonic_bus = &mut self.ambisonic_bus;
+        let fdn_reverb = &mut self.fdn_reverb;
+        let reverb_wet_ramp = &mut self.reverb_wet_ramp;
 
         self.ring.pull_callback(output, |block_start, out_block| {
             if block_start % CONTROL_TICK_SAMPLES == 0 {
@@ -1179,6 +1201,20 @@ impl AudioRenderer {
                         if let Ok(idx) = voices.binary_search_by_key(&ev.source_id(), |v| v.source.id()) {
                             voices[idx].pending_events.push(ev);
                         }
+                    }
+                    if let Some(rev) = snapshot.reverb {
+                        fdn_reverb.set_target_t60(&rev.t60_s, snap_initial);
+                        let target_wet =
+                            if rev.wet_gain.is_finite() && rev.wet_gain >= 0.0 { rev.wet_gain } else { 0.0 };
+                        if snap_initial {
+                            reverb_wet_ramp.snap(target_wet);
+                        } else {
+                            reverb_wet_ramp.set_target(target_wet);
+                        }
+                    } else if snap_initial {
+                        reverb_wet_ramp.snap(0.0);
+                    } else {
+                        reverb_wet_ramp.set_target(0.0);
                     }
                 } else if config.track_late_ticks {
                     *late_tick_count = late_tick_count.saturating_add(1);
@@ -1215,14 +1251,57 @@ impl AudioRenderer {
                 }
             }
 
+            let fdn_active =
+                fdn_reverb.is_active() && !(reverb_wet_ramp.is_settled() && reverb_wet_ramp.current() == 0.0);
+
             if let Some(bus) = ambisonic_bus.as_mut() {
                 bus.clear_block();
-                for voice in voices.iter() {
-                    if voice.diffuse_gain > 0.0 {
-                        bus.encode_mono_block(voice.diffuse_dir, voice.diffuse_gain, &voice.diffuse_block);
+                if fdn_active {
+                    let mut fdn_in = [0.0; BLOCK_LEN];
+                    for voice in voices.iter() {
+                        if voice.diffuse_gain > 0.0 {
+                            for (dst, &s) in fdn_in.iter_mut().zip(voice.diffuse_block.iter()) {
+                                *dst += voice.diffuse_gain * s;
+                            }
+                        }
+                    }
+                    let mut line_blocks = [[0.0; BLOCK_LEN]; FDN_LINES];
+                    for (q, &inp) in fdn_in.iter().enumerate() {
+                        let wet = reverb_wet_ramp.next_sample();
+                        let lines = fdn_reverb.process_sample_lines(inp);
+                        for (i, &lv) in lines.iter().enumerate() {
+                            line_blocks[i][q] = lv * wet;
+                        }
+                    }
+                    const INV_SQRT_8: f64 = 0.353_553_390_593_273_8;
+                    for (i, block) in line_blocks.iter().enumerate() {
+                        bus.encode_mono_block(fdn_ambisonic_direction(i), INV_SQRT_8, block);
+                    }
+                } else {
+                    for voice in voices.iter() {
+                        if voice.diffuse_gain > 0.0 {
+                            bus.encode_mono_block(
+                                voice.diffuse_dir,
+                                voice.diffuse_gain,
+                                &voice.diffuse_block,
+                            );
+                        }
                     }
                 }
                 bus.decode_and_add_block(out_block);
+            } else if fdn_active {
+                let mut fdn_in = [0.0; BLOCK_LEN];
+                for voice in voices.iter() {
+                    if voice.diffuse_gain > 0.0 {
+                        for (dst, &s) in fdn_in.iter_mut().zip(voice.diffuse_block.iter()) {
+                            *dst += voice.diffuse_gain * s;
+                        }
+                    }
+                }
+                for (q, dst) in out_block.iter_mut().enumerate() {
+                    let wet = reverb_wet_ramp.next_sample();
+                    *dst += fdn_reverb.process_sample_stereo(fdn_in[q]) * wet;
+                }
             }
         });
     }
@@ -1371,6 +1450,7 @@ impl AudioRenderer {
                 *voice.diff.hrir_convolver = HrirConvolver::unclamped(tap_len, unclamped_ramp_samples);
             }
         }
+        renderer.reverb_wet_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
         for snap in snapshots {
             renderer.try_submit_snapshot(snap)?;
         }

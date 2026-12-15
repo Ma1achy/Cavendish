@@ -51,6 +51,7 @@ impl AudioHostState {
             Self::Off => "audio: off (R0)".to_owned(),
             Self::Active { sample_rate_hz, channels, rung } => {
                 let tag = match rung {
+                    QualityRung::R3 => "R3",
                     QualityRung::R2 => "R2",
                     QualityRung::R0 | QualityRung::R1 => "R1",
                 };
@@ -72,6 +73,7 @@ const RECLAIM_RING_CAP: usize = 16;
 
 /// Lock-free control-plane message sent from the UI thread to the real-time audio callback worker.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AudioControlMessage {
     /// Installs a pre-allocated, pre-rolled [`AudioRenderer`] constructed on the UI thread for
     /// `epoch`, returning the retired renderer over the reclaim ring so the real-time callback
@@ -132,21 +134,24 @@ impl LiveAudioFeed {
         self.reclaimed_renderers
     }
 
-    /// Active propagation quality rung (`R1` or `R2`).
+    /// Active propagation quality rung (`R1`, `R2` or `R3`).
     #[must_use]
     pub const fn rung(&self) -> QualityRung {
         self.model.config().rung
     }
 
-    /// Switches the active propagation quality rung (`R1` or `R2`), triggering an [`AcousticWorld`]
-    /// refresh on the next [`Self::sync_frame`] when moving to `R2`.
+    /// Switches the active propagation quality rung (`R1`, `R2` or `R3`), triggering an
+    /// [`AcousticWorld`] refresh on the next [`Self::sync_frame`] when moving to `R2`/`R3`.
     pub fn set_rung(&mut self, rung: QualityRung) {
         if self.model.config().rung == rung {
             return;
         }
         self.model.set_rung(rung);
-        if rung != QualityRung::R2 {
+        if !matches!(rung, QualityRung::R2 | QualityRung::R3) {
             self.model.set_world(None);
+            self.model.set_probe_field(None);
+        } else if rung != QualityRung::R3 {
+            self.model.set_probe_field(None);
         }
         self.synced_generation = None;
     }
@@ -199,12 +204,24 @@ impl LiveAudioFeed {
             let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
                 return;
             };
-            if self.model.config().rung == QualityRung::R2 {
+            if matches!(self.model.config().rung, QualityRung::R2 | QualityRung::R3) {
                 let listener = listener_pose_of_view(view);
-                let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses);
+                let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
+                    if self.model.config().rung == QualityRung::R3 {
+                        Arc::new((*w).clone().with_built_coarse_normals())
+                    } else {
+                        w
+                    }
+                });
                 self.model.set_world(world);
+                if self.model.config().rung == QualityRung::R3 {
+                    let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
+                } else {
+                    self.model.set_probe_field(None);
+                }
             } else {
                 self.model.set_world(None);
+                self.model.set_probe_field(None);
             }
             if self.epoch == 0 || sources != self.sources {
                 let mut rcfg = self.model.config().render_config();
@@ -868,6 +885,11 @@ mod tests {
         assert!(
             started_r2.starts_with("audio: R2 active") || started_r2.starts_with("audio: unavailable"),
             "{started_r2}"
+        );
+        let started_r3 = shell.run("audio r3").unwrap();
+        assert!(
+            started_r3.starts_with("audio: R3 active") || started_r3.starts_with("audio: unavailable"),
+            "{started_r3}"
         );
         assert_eq!(shell.run("audio off").unwrap(), "audio: off (R0)");
         assert!(shell.run("audio bogus").unwrap_err().contains("audio <"));

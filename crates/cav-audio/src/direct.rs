@@ -17,9 +17,10 @@ use cav_core::maths::{Pose, Vec3};
 
 use crate::{
     AIR_DENSITY_KG_M3, AcousticWorld, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
-    BinauralSpatialiser, ControlTick, DEFAULT_OCCLUSION_RING_RADIUS_M, DEFAULT_RAMP_SAMPLES, DelayKind,
-    DiffractionParams, EAR_BANDS, GainLaw, HrtfInterpolation, HrtfSet, MAX_DELAY_SAMPLES, MIN_DISTANCE_M,
-    OcclusionStats, QualityRung, RenderConfig, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams,
+    BinauralSpatialiser, ControlTick, DEFAULT_OCCLUSION_RING_RADIUS_M, DEFAULT_PROBE_SPACING_M,
+    DEFAULT_RAMP_SAMPLES, DelayKind, DiffractionParams, EAR_BANDS, GainLaw, HrtfInterpolation, HrtfSet,
+    MAX_DELAY_SAMPLES, MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
+    QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams,
     TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
     default_hrtf_set, listener_local_direction,
@@ -266,6 +267,10 @@ pub struct DirectConfig {
     pub max_delay_samples: usize,
     /// Audio sample rate, hertz (`48 000 Hz` default).
     pub sample_rate_hz: u32,
+    /// World-snapped reverberation probe grid spacing in metres (`2.0 m` default, `R3`).
+    pub probe_spacing_m: f64,
+    /// Late-reverb wet send multiplier (`1.0` default, `R3`).
+    pub reverb_wet_scale: f64,
 }
 
 impl Default for DirectConfig {
@@ -283,6 +288,8 @@ impl Default for DirectConfig {
             use_sqrt_n_diffraction_control: false,
             max_delay_samples: 48_000, // 1.0 s (~343 m) default; configurable up to 96 000 (2.0 s)
             sample_rate_hz: SAMPLE_RATE_HZ,
+            probe_spacing_m: DEFAULT_PROBE_SPACING_M,
+            reverb_wet_scale: 1.0,
         }
     }
 }
@@ -319,6 +326,18 @@ impl DirectConfig {
             return Err(AudioError::InvalidAirMedium {
                 field: "occlusion_ring_radius_m",
                 value: self.occlusion_ring_radius_m,
+            });
+        }
+        if !(self.probe_spacing_m.is_finite() && (0.5..=32.0).contains(&self.probe_spacing_m)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "probe_spacing_m",
+                value: self.probe_spacing_m,
+            });
+        }
+        if !(self.reverb_wet_scale.is_finite() && (0.0..=10.0).contains(&self.reverb_wet_scale)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "reverb_wet_scale",
+                value: self.reverb_wet_scale,
             });
         }
         match self.distance_law {
@@ -366,6 +385,7 @@ pub struct DirectModel {
     config: DirectConfig,
     hrtf: Option<Arc<HrtfSet>>,
     world: Option<Arc<AcousticWorld>>,
+    probe_field: Option<Arc<ProbeField>>,
     diffuse_send: f64,
 }
 
@@ -375,6 +395,7 @@ impl PartialEq for DirectModel {
             && self.hrtf == other.hrtf
             && self.diffuse_send == other.diffuse_send
             && self.world.as_ref().map(Arc::as_ptr) == other.world.as_ref().map(Arc::as_ptr)
+            && self.probe_field.as_ref().map(Arc::as_ptr) == other.probe_field.as_ref().map(Arc::as_ptr)
     }
 }
 
@@ -396,7 +417,7 @@ impl DirectModel {
                 None
             }
         };
-        Ok(Self { config, hrtf, world: None, diffuse_send: 0.0 })
+        Ok(Self { config, hrtf, world: None, probe_field: None, diffuse_send: 0.0 })
     }
 
     /// Validates `config` and constructs a [`DirectModel`] bound to an [`AcousticWorld`] for `R2`
@@ -425,10 +446,11 @@ impl DirectModel {
         if let SpatialMode::AmbisonicDirect(order) = config.spatial_mode {
             crate::AmbisonicDecoder::fit_from_hrtf(&hrtf, order, crate::DEFAULT_SH_RIDGE_LAMBDA)?;
         }
-        Ok(Self { config, hrtf: Some(hrtf), world: None, diffuse_send: 0.0 })
+        Ok(Self { config, hrtf: Some(hrtf), world: None, probe_field: None, diffuse_send: 0.0 })
     }
 
-    /// Attaches or replaces the [`AcousticWorld`] used in [`QualityRung::R2`].
+    /// Attaches or replaces the [`AcousticWorld`] used in [`QualityRung::R2`] and
+    /// [`QualityRung::R3`].
     #[must_use]
     pub fn with_world(mut self, world: Arc<AcousticWorld>) -> Self {
         self.world = Some(world);
@@ -438,6 +460,51 @@ impl DirectModel {
     /// Replaces or clears the [`AcousticWorld`] in place.
     pub fn set_world(&mut self, world: Option<Arc<AcousticWorld>>) {
         self.world = world;
+    }
+
+    /// Attaches or replaces the world-snapped [`ProbeField`] used in [`QualityRung::R3`].
+    #[must_use]
+    pub fn with_probe_field(mut self, field: Arc<ProbeField>) -> Self {
+        self.probe_field = Some(field);
+        self
+    }
+
+    /// Replaces or clears the [`ProbeField`] in place.
+    pub fn set_probe_field(&mut self, field: Option<Arc<ProbeField>>) {
+        self.probe_field = field;
+    }
+
+    /// Attached [`ProbeField`], if any.
+    #[must_use]
+    pub fn probe_field(&self) -> Option<&Arc<ProbeField>> {
+        self.probe_field.as_ref()
+    }
+
+    /// Builds and attaches a [`ProbeField`] over `bounds` from the attached [`AcousticWorld`].
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if the grid spans more than [`crate::MAX_PROBE_GRID_PROBES`].
+    pub fn build_probe_field(
+        &mut self,
+        bounds: &cav_core::voxel::Aabb,
+        threads: usize,
+    ) -> Result<(), AudioError> {
+        let Some(world) = self.world.as_deref() else {
+            self.probe_field = None;
+            return Ok(());
+        };
+        let cfg = ProbeFieldConfig {
+            spacing_m: self.config.probe_spacing_m,
+            origin: Vec3::ZERO,
+            trace: ProbeTraceConfig {
+                threads: threads.max(1),
+                enable_air_absorption: self.config.enable_air_absorption,
+                ..ProbeTraceConfig::default()
+            },
+        };
+        let field = ProbeField::build(world, &self.config.air, cfg, bounds)?;
+        self.probe_field = Some(Arc::new(field));
+        Ok(())
     }
 
     /// Switches the active [`QualityRung`] in place.
@@ -557,10 +624,33 @@ impl DirectModel {
                 source_params.push(p);
             }
             return (
-                TickSnapshot { tick, listener_pose, sources: source_params, events: Vec::new() },
+                TickSnapshot {
+                    tick,
+                    listener_pose,
+                    sources: source_params,
+                    events: Vec::new(),
+                    reverb: None,
+                },
                 total_stats,
             );
         }
+
+        let tick_reverb = if self.config.rung == QualityRung::R3 {
+            let mut rev = self.probe_field.as_deref().map_or_else(ReverbParams::dry, |pf| {
+                pf.sample_trilinear(listener_poses[BLOCKS_PER_TICK / 2].position)
+            });
+            rev.wet_gain *= self.config.reverb_wet_scale;
+            Some(rev)
+        } else {
+            None
+        };
+        let effective_diffuse_send = if self.diffuse_send > 0.0 {
+            self.diffuse_send
+        } else if tick_reverb.is_some_and(|r| r.wet_gain > 0.0) {
+            1.0
+        } else {
+            0.0
+        };
 
         for src in sources {
             let mut centre_delays = [0.0; BLOCKS_PER_TICK + 1];
@@ -637,7 +727,7 @@ impl DirectModel {
                 self.spatial_terms_for(mid_pose, rep.direction_to_source, u_mid);
 
             let mut diffraction_params = None;
-            if self.config.rung == QualityRung::R2
+            if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3)
                 && let Some(world) = self.world.as_deref()
             {
                 let occ_res = trace_occlusion_and_diffraction(
@@ -723,13 +813,22 @@ impl DirectModel {
                     left_shelf_gains,
                     right_shelf_gains,
                     spatialiser,
-                    diffuse_send: self.diffuse_send,
+                    diffuse_send: effective_diffuse_send,
                 }),
                 diffraction: diffraction_params,
             });
         }
 
-        (TickSnapshot { tick, listener_pose, sources: source_params, events: Vec::new() }, total_stats)
+        (
+            TickSnapshot {
+                tick,
+                listener_pose,
+                sources: source_params,
+                events: Vec::new(),
+                reverb: tick_reverb,
+            },
+            total_stats,
+        )
     }
 
     /// Builds the full sequence of [`TickSnapshot`]s needed to render `total_frames` stereo frames
