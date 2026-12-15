@@ -413,6 +413,125 @@ impl Occupancy {
         self.marked(CELL_SHIFT, cell)
     }
 
+    /// Sorted list of level-0 chunk keys that hold at least one occupied cell (from explicit
+    /// bricks or `full` blocks), for deterministic coarse-normal construction.
+    #[must_use]
+    pub fn chunk_keys(&self) -> Vec<ChunkKey> {
+        let mut keys: Vec<ChunkKey> = self.bricks.keys().copied().collect();
+        for (u, set) in self.full.iter().enumerate() {
+            let span = 1i64 << u;
+            for &k in set {
+                let bx = k.x << u;
+                let by = k.y << u;
+                let bz = k.z << u;
+                for dz in 0..span {
+                    for dy in 0..span {
+                        for dx in 0..span {
+                            keys.push(ChunkKey::new(bx + dx, by + dy, bz + dz));
+                        }
+                    }
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Returns a copy of this occupancy with finest-cell `edits` (`(cell, occupied)`) applied and
+    /// all coarser hierarchy masks rebuilt, identical to a fresh [`Occupancy::new`].
+    #[must_use]
+    pub fn with_cell_edits(&self, edits: &[([i64; 3], bool)]) -> Self {
+        let mut out = self.clone();
+        if edits.is_empty() {
+            return out;
+        }
+        let side = i64::from(BRICK_SIDE);
+        let mut touched_chunks = HashSet::new();
+        for &(cell, occupied) in edits {
+            let k = cell.map(|c| c.div_euclid(side));
+            let key = ChunkKey::new(k[0], k[1], k[2]);
+            let local = cell.map(|c| c.rem_euclid(side) as u32);
+            if occupied {
+                if out.in_full(0, k) {
+                    continue;
+                }
+                let brick = out.bricks.entry(key).or_insert_with(|| Brick::empty(0, key));
+                brick.set(local);
+                touched_chunks.insert(key);
+            } else {
+                // Split any `full` block holding `key` down to an explicit level-0 brick.
+                if !out.bricks.contains_key(&key) {
+                    let found = (0..out.full.len())
+                        .rev()
+                        .find(|&u| out.full[u].remove(&ChunkKey::new(key.x >> u, key.y >> u, key.z >> u)));
+                    if let Some(top_u) = found {
+                        for u in (1..=top_u).rev() {
+                            let parent = [key.x >> u, key.y >> u, key.z >> u];
+                            let chosen = [key.x >> (u - 1), key.y >> (u - 1), key.z >> (u - 1)];
+                            for octant in 0..8i64 {
+                                let child = [
+                                    2 * parent[0] + (octant & 1),
+                                    2 * parent[1] + ((octant >> 1) & 1),
+                                    2 * parent[2] + ((octant >> 2) & 1),
+                                ];
+                                if child != chosen {
+                                    out.full[u - 1].insert(ChunkKey::new(child[0], child[1], child[2]));
+                                }
+                            }
+                        }
+                        let mut brick = Brick::empty(0, key);
+                        brick.bits.fill(u32::MAX);
+                        brick.mask = u64::MAX;
+                        out.bricks.insert(key, brick);
+                    }
+                }
+                if let Some(brick) = out.bricks.get_mut(&key) {
+                    let word_idx = (local[1] + BRICK_SIDE * local[2]) as usize;
+                    brick.bits[word_idx] &= !(1u32 << local[0]);
+                    touched_chunks.insert(key);
+                }
+            }
+        }
+        // Recompute sub-block masks on touched bricks and drop empty bricks.
+        for key in touched_chunks {
+            let empty = if let Some(brick) = out.bricks.get_mut(&key) {
+                let mut mask = 0u64;
+                for sz in 0..4u32 {
+                    for sy in 0..4u32 {
+                        for sx in 0..4u32 {
+                            let shift_x = sx * SUB_SIDE;
+                            let sub_mask = 0xffu32 << shift_x;
+                            let mut any = false;
+                            for z in (sz * SUB_SIDE)..((sz + 1) * SUB_SIDE) {
+                                for y in (sy * SUB_SIDE)..((sy + 1) * SUB_SIDE) {
+                                    if brick.bits[(y + BRICK_SIDE * z) as usize] & sub_mask != 0 {
+                                        any = true;
+                                        break;
+                                    }
+                                }
+                                if any {
+                                    break;
+                                }
+                            }
+                            if any {
+                                mask |= 1u64 << (sx + 4 * sy + 16 * sz);
+                            }
+                        }
+                    }
+                }
+                brick.mask = mask;
+                mask == 0
+            } else {
+                false
+            };
+            if empty {
+                out.bricks.remove(&key);
+            }
+        }
+        Self::from_parts(out.grid, out.bricks, out.full)
+    }
+
     /// The first occupied cell the ray `origin + t·direction`, `0 ≤ t ≤ max_t`, meets
     /// ([module docs](self)). `direction` need not be a unit vector (`t` is in its units); a zero
     /// direction meets the cell it starts in, if occupied.

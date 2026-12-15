@@ -334,7 +334,9 @@
 # +4 quick in cav-audio + 1 in cav-sim::world: quick 2104 + 5 = 2109.
 # TASK-S21-22 (bloom quality ladder Off/Low/Standard/High, shared resolve scratch, runtime caps, T-BLM6):
 # +3 quick in cav-render + 1 in cav-app: quick 2109 + 4 = 2113.
-quick 2113
+# TASK-S31-06 (R3 late reverberation: world-snapped probe field, coarse stair-step normals, FDN reverb, SA-2/SA-2b/SA-9/SA-10):
+# +6 quick in cav-audio + 1 in cav::cli: quick 2113 + 7 = 2120.
+quick 2120
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
