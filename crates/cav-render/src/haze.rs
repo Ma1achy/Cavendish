@@ -870,7 +870,6 @@ pub(crate) struct HazeGpu {
     uniform: TrackedBuffer,
     cores: TrackedBuffer,
     scratch: Option<HazeScratch>,
-    march_bg_cache: Option<(usize, wgpu::BindGroup)>,
     frame_index: u32,
 }
 
@@ -997,7 +996,6 @@ impl HazeGpu {
             uniform,
             cores,
             scratch: None,
-            march_bg_cache: None,
             frame_index: 0,
         }
     }
@@ -1056,23 +1054,18 @@ impl HazeGpu {
             self.scratch = Some(HazeScratch::new(gpu, &self.comp_layout, pane_size));
         }
 
-        let depth_id = std::ptr::from_ref(resolved_depth_view).addr();
-        if self.march_bg_cache.as_ref().is_none_or(|(id, _)| *id != depth_id) {
-            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("haze march"),
-                layout: &self.march_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                    },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.cores.as_entire_binding() },
-                ],
-            });
-            self.march_bg_cache = Some((depth_id, bg));
-        }
-        let march_bg = &self.march_bg_cache.as_ref().expect("cached above").1;
+        let march_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("haze march"),
+            layout: &self.march_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: self.cores.as_entire_binding() },
+            ],
+        });
         let scratch = self.scratch.as_ref().expect("allocated above");
 
         {
@@ -1092,7 +1085,7 @@ impl HazeGpu {
                 ..Default::default()
             });
             pass.set_pipeline(&self.march_pipeline);
-            pass.set_bind_group(0, march_bg, &[]);
+            pass.set_bind_group(0, &march_bg, &[]);
             pass.set_bind_group(1, light_group, &[]);
             pass.draw(0..3, 0..1);
         }
