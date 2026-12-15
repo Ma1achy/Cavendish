@@ -160,6 +160,11 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "crate::look::LookSpec::is_data")]
     #[schemars(extend("x-stage" = "nothing"))]
     pub look: crate::look::LookSpec,
+    /// Optional scene-wide analytic wind field (`TASK-S6-34`, `TASK-S6-33`) driving visual-only
+    /// vertex sway and leaf flutter on world materials in the beauty look when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub wind: Option<crate::rig::SwayWindSpec>,
 }
 
 /// The array of gradiometer towers.
@@ -1261,6 +1266,7 @@ impl SceneSpec {
             events: Vec::new(),
             dynamics: None,
             look: crate::look::LookSpec::data(),
+            wind: None,
         }
     }
 
@@ -1530,6 +1536,9 @@ impl SceneSpec {
             poses.check(self.duration).map_err(SpecError)?;
         }
         self.look.validate_at("look").map_err(SpecError)?;
+        if let Some(wind) = &self.wind {
+            wind.validate("wind").map_err(SpecError)?;
+        }
         crate::folders::validate(self)
     }
 

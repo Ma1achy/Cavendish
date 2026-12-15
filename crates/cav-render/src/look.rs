@@ -49,6 +49,9 @@ pub struct ResolvedLook {
     /// Post-processing settings (`TASK-S21-21`, [`PostSpec`]): only in a lit (`Shaded`) draw,
     /// never in the data look (`is_data_layers()`), and `None` when `quality == PostQuality::Off`.
     pub post: Option<PostSpec>,
+    /// Whether visual-only vertex-shader wind sway and leaf flutter are active (`TASK-S6-34`,
+    /// `sway.wgsl`): `false` in the data look (`0.0` displacement bit-for-bit).
+    pub visual_sway: bool,
 }
 
 impl ResolvedLook {
@@ -72,6 +75,7 @@ impl ResolvedLook {
             aerial_perspective: key_light && look.aerial_perspective,
             sun_shadows: key_light && look.sun_shadows,
             post,
+            visual_sway: look.visual_sway,
         }
     }
 }
@@ -159,6 +163,7 @@ mod tests {
             assert!(!r.sky, "{style:?}");
             assert!(!r.aerial_perspective, "{style:?}");
             assert!(!r.sun_shadows, "{style:?}");
+            assert!(!r.visual_sway, "{style:?}");
             assert_eq!(r.post, None, "{style:?}");
         }
     }

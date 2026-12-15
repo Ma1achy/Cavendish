@@ -40,6 +40,9 @@ impl SceneSpec {
         if let Some(floor) = &mut out.floor {
             floor.height += by[2];
         }
+        if let Some(wind) = &mut out.wind {
+            wind.ground_z += by[2];
+        }
         if let Some(world) = &mut out.world {
             for k in 0..3 {
                 world.origin[k] += by[k];

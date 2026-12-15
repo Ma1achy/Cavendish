@@ -83,7 +83,7 @@ pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;
 pub use materials::{
     AcousticMaterialError, BlendFaces, BlendSpec, ColourRuleSpec, ElasticSlab, GlowMode, GlowSpec,
-    MaterialSpec,
+    MaterialSpec, SwayKind, SwayRuleSpec,
 };
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};

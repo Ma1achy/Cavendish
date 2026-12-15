@@ -1020,6 +1020,32 @@ impl Renderer {
                 }
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
+            let sway_rules = frame
+                .scene
+                .world
+                .as_ref()
+                .map(|w| cav_sim::materials::sway_rules(&w.materials))
+                .unwrap_or_default();
+            let rig_sway_rule = frame
+                .scene
+                .materials
+                .iter()
+                .find_map(|m| m.sway.as_ref())
+                .map(crate::sway::SwayRule::from_spec)
+                .unwrap_or_else(|| {
+                    crate::sway::SwayRule::from_spec(&cav_sim::materials::SwayRuleSpec::oak_foliage())
+                });
+            let max_world_inflate = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
+                m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_amplitude_m())
+            });
+            let wind_state = crate::sway::WindFrameState::resolve(
+                frame.scene,
+                frame.time,
+                camera.origin,
+                resolved_look.visual_sway,
+                max_world_inflate,
+            );
+            world.set_visual_sway(wind_state, sway_rules);
             let rig_draw = rig
                 .prepare(
                     gpu,
@@ -1031,6 +1057,8 @@ impl Renderer {
                         highlight: frame.highlight,
                         style: frame.view.style,
                         hidden: &frame.view.hidden,
+                        wind: wind_state,
+                        sway_rule: rig_sway_rule,
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;

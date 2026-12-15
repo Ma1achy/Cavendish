@@ -13,3 +13,41 @@ Branch `task/TASK-S6-34`. Brief: `plan/tasks.yaml` `TASK-S6-34` (`docs/research/
 | VSW-3 | Smooth modal bend `1 + L ≤ 1.25`, `1 px` per-leaf flutter fade, & inflated far-march / frustum bounds (`sway.md` §§3, 4.2, 4.6; `lod-transitions.md` §10) | **(a) Modal bend Lipschitz bound:** over a 40,000-point crown (`0.8 m` coarse cells vs fine points, pair separation `dx > 0.05 m`), the modal bend field (`A = 0.50 m`, `H = 12.0 m`, `(1.5 ξ² − 0.5 ξ³)` + smooth gust) has Lipschitz constant `L ≤ 0.25` (swap error multiplier `1 + L ≤ 1.25`, matching `visible.py`'s `1.06`); **(b) `1 px` per-leaf flutter fade:** per-leaf flutter (`A = 0.03 m`, `s = 1713 px`, `κ = 1.41`, `d_1px = 72.46 m`) attenuates smoothly to **exact `0.0`** by `d ≤ 72.0 m` (where projected amplitude is `< 1 px`) and is `0.0` for all coarse LOD levels (`level ≥ 1`), so **no LOD swap shows it**; **(c) Inflated bounds:** `visible_inflated` (`world_cull.wgsl` `box_visible_inflated`) and `inflate_brick_bounds` (`world_common.wgsl`) inflate bounds by `A` when visual sway is active (keeping swaying boundary geometry unculled) and stay bit-identical to rest bounds when sway is off | **(a) Random-phase flutter control (`plan/tasks.yaml`):** a per-leaf random-phase field (`0.03 m` amplitude on `0.15 m` cells) gives `L ≥ 1.14` (`1 + L ≥ 2.14 > 1.25`), breaking the dead-band bound; **(b) Unfaded flutter control:** disabling the `1 px` distance fade leaves non-zero flutter past `72 m` / at `level ≥ 1`; **(c) Uninflated cull control:** `inflate = 0.0` culls a swaying boundary brick whose displaced vertices enter the frustum |
 | VSW-4 | Light volume, AO & sun shadows remain on rest geometry: zero flicker over `600` frames (`emissive-light.md`, `sway.md` §4.4) | Across **`600` consecutive frames** (`t = 0 .. 10.0 s` at `60 Hz`) of active wind and swaying foliage next to emitters and shadow casters: **(a)** `LightVolume` (`FlatLight` + `Clipmap` on CPU, and GPU `LightVolume::update` + `read_level` across all 3 clipmap levels) exhibits **0** recomputed cells after initial drain and **0** unstable texel bits (`100 %` byte-for-byte equal to frame `0`); **(b)** `ao` byte in `QuadArena` and `sun_shadow_visibility` / `light_irradiance` evaluated at `MeshOut.local` (rest geometry) depend solely on rest geometry and camera-independent world cells, producing **0** light/AO/shadow flicker | **Sway-on-light-volume control (`plan/tasks.yaml`):** applying the active sway displacement field to the light volume's emitter/sample coordinates over the same `600` frames changes stored texel bits across frames (`unstable > 0`, non-zero byte diffs / flicker) |
 | VSW-5 | WebGPU WGSL compliance, workspace lints, and compile-clean GPU suite | `sway.wgsl` is registered in `WGSL_MODULES` (`xtask/src/web.rs`), passes `naga::front::wgsl::parse_str`, `naga::valid::Validator` (WebGPU core capabilities) and `wgsl_grammar`, `cargo clippy --workspace --all-targets -- -D warnings` is clean, all CPU quick tests pass, and `gpu_sway` compiles cleanly (`--no-run`) | Missing `sway.wgsl` from `WGSL_MODULES` or invalid WGSL expression operator mixing fails `wgsl_grammar` / `naga` |
+
+
+## 2. Implementation summary
+
+- **Material rules, wind & look layer (`crates/cav-sim` & `scenes/materials.ron`):**
+  - Added `SwayKind` (`None`, `Foliage`, `Grass`, `ClothSail`, `RopeCable`, `RopeHanging`) and `SwayRuleSpec` (with JSON-Schema `x-unit` metadata, range validation, and `SwayRuleSpec::oak_foliage()`) onto `MaterialSpec::sway` and enabled `SwayKind::Foliage` (`amplitude_m: 0.08`, `flutter_amplitude_m: 0.03`, `fade_distance_m: 72.0`) on `"oak foliage"` in `scenes/materials.ron`.
+  - Added `LookSpec::visual_sway` (`false` in `LookSpec::data()`, `true` in `LookSpec::beauty()`, registered in `LookSpec::layers()` and `is_data_layers()`), `SceneSpec::wind: Option<SwayWindSpec>` (shifted along `z` in `SceneSpec::shifted`), and `cav_sim::materials::sway_rules(&[MaterialSpec])`.
+- **Zero-bloat sidecar & CPU twin (`crates/cav-render/src/sway.rs`, `scene.rs`, `world.rs`, `rig.rs`):**
+  - Added `SwaySidecarEntry` (`2 B`/voxel) and `SwaySidecar` (`0` heap bytes when rigid), packing `(kind, weight)` into bits `16..23` of `QuadArena` `word.y` (still `8 B`/quad, keeping `Mesh` untouched) and into `BodyQuad::sway` (filling the alignment hole before `colour` at `28 B`) / `GpuRigQuad.coords[3]` (still `32 B`/quad).
+  - Implemented `cav_render::sway` (`WindFrameState`, `SwayRule`, `flutter_fade`, `sway_displace`, `modal_bend_only`, `random_phase_flutter_control`, `lipschitz_swap_multiplier`) matching `sway.wgsl` cleanly in `f32`.
+- **World, rig, culling & renderer integration (`sway.wgsl`, `world_render.wgsl`, `world_cull.wgsl`, `world_common.wgsl`, `rig.wgsl`, `renderer.rs`):**
+  - Displaced rendered vertices by a pure single-valued function of wrapped rest position and time in `world_render.wgsl` (`world_sway_displace`) and `rig.wgsl` (`rig_sway_displace`), keeping orthogonal shared voxel corners bit-identically welded and `MeshOut.local` / `RigOut.offset` rest-locked so lighting, light volume (`LightVolume`), baked AO, and sun shadows read rest geometry with zero flicker.
+  - Bound `sway_rules` at `@group(0) @binding(7)` in `world.rs` and `GpuRigWind` at `@group(1) @binding(2)` in `rig.rs` (leaving `shaders.wgsl::Globals` unchanged at `176 B`).
+  - Added `visible_inflated` / `box_visible` inflation (`slot.hi_pad.w`) in `world.rs` / `world_cull.wgsl` and `inflate_brick_bounds` in `world.rs` / `world_common.wgsl` when `look.visual_sway` is active; disabled displacement bit-identically in `LookSpec::data()`.
+
+## 3. CPU measurements & verification (`cargo xtask quick`)
+
+| Check / Test | Outcome | Key measured values |
+|---|---|---|
+| `VSW-1` (`vsw_1_sidecar_packing_zero_bloat_crack_free_and_pins`) | Pass | `size_of::<SwaySidecarEntry>() == 2`; rigid sidecar `0` B; `0..=255` round-trip in `word.y` (`8 B`/quad); bit-identical shared orthogonal cube corners (`gap > 0.07 m` in split control); pinned `Grass`/`ClothSail`/`RopeCable` ends `< 1e-6 m` |
+| `VSW-2` (`vsw_2_data_look_zero_and_beauty_sway_active`) | Pass | `LookSpec::data()` gives `WindFrameState::OFF` and `[0, 0, 0]` (`+0.0` bits) across all 5 `DrawStyle` variants; `LookSpec::beauty()` moves swaying vertices (`> 1e-3 m`) |
+| `VSW-3` (`vsw_3_modal_lipschitz_bound_one_px_flutter_fade_and_inflated_bounds`) | Pass | Modal bend over 40,000-point canopy (`0.8 m` cells, `dx > 0.05 m`): **`L = 0.0624` (`1 + L = 1.0624 <= 1.25`)**; random-phase control (`0.15 m` cells, `0.03 m`): **`L = 1.1861` (`1 + L = 2.1861 >= 2.14`)**; `d_1px(0.03 m) = 72.46 m`; `flutter_fade` hits `0.0` at `d >= 72.0 m` & coarse `level >= 1`; `visible_inflated(..., 0.11)` retains frustum boundary box dropped by uninflated `visible` |
+| `VSW-4` (`vsw_4_light_volume_zero_flicker_600_frames`) | Pass | Over `600` frames at `60 Hz` with active wind: `0` clipmap refills and `0` bit changes in rest `FlatLight::ambient_cube`; swayed-sample control flickers |
+| `VSW-5` (`vsw_5_wgsl_parses_cleanly_in_naga_and_wgsl_modules`, `wgsl_grammar`) | Pass | `sway.wgsl` listed in `WGSL_MODULES` (`xtask/src/web.rs`); `naga` WebGPU core validation and `wgsl_grammar` pass |
+| `cargo xtask quick` (`CAV_JOBS=3`, `NEXTEST_TEST_THREADS=3`) | Pass | **`2136` passed / `2136` run** (`372` skipped; `+5` quick tests over floor `2131`); `fmt`, workspace `clippy --all-targets -- -D warnings`, `python style`, `pyright`, `hrtf converter` all clean |
+
+## 4. GPU test suite build (`cargo test -p cav-render --test gpu_sway --no-run`)
+
+Per the GPU ownership rule, GPU binaries are compiled locally and left for `cargo xtask gpu` on dedicated GTX 1660 SUPER hardware (`+3` new GPU tests over `181`):
+
+- `gpu_vsw_1_2_data_look_bit_identical_and_beauty_sway_crack_free`
+- `gpu_vsw_3_inflated_bounds_and_one_px_flutter_fade`
+- `gpu_vsw_4_light_volume_zero_flicker_600_frames`
+
+## 5. Floor & task deltas (coordinator action on merge)
+
+- `quick`: `2131 -> 2136` (`+5`)
+- `gpu`: `181 -> 184` (`+3`)
