@@ -1566,3 +1566,190 @@ fn cli_audio_render_r3_room_reverb_determinism_and_contrast() {
         stdout(&out_rr3_a)
     );
 }
+
+#[test]
+fn cli_audio_render_r3_r4_echo_and_r4_diffraction_flag() {
+    // Open-air wall + intervening barrier (`TASK-S31-07`):
+    // Wall at x = 12 m (`[12..13] × [-12..12] × [-2..10]`), barrier at x = 6 m (`[6..6.5] × [-2..2] × [-2..4]`),
+    // source at (3, 0, 2), camera at (3, 6, 2) looking at (12, 3, 2).
+    // R3/R4 without --r4-diffraction sees 0 unoccluded reflection taps (leg 2 blocked);
+    // R4 with --r4-diffraction finds the diffracted reflection tap (`r4_diff >= 1`) deterministically across threads.
+    let mut spec = cav_sim::dev::pass();
+    spec.bodies = vec![cav_sim::BodySpec::point("bell", 5.0, [3.0, 0.0, 2.0])];
+    let concrete = cav_sim::materials::find(&spec.materials, "concrete").cloned().unwrap();
+    spec.world = Some(cav_sim::world::WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![concrete],
+        pieces: vec![
+            cav_sim::world::PieceSpec {
+                label: "wall".to_owned(),
+                material: 0,
+                kind: cav_sim::world::PieceKind::Box { centre: [12.5, 0.0, 4.0], size: [1.0, 24.0, 12.0] },
+            },
+            cav_sim::world::PieceSpec {
+                label: "barrier".to_owned(),
+                material: 0,
+                kind: cav_sim::world::PieceKind::Box { centre: [6.25, 0.0, 1.0], size: [0.5, 4.0, 6.0] },
+            },
+        ],
+        stream: cav_sim::world::StreamSpec::default(),
+        read: cav_sim::world::WorldReadSpec::default(),
+        lod: cav_sim::world::LodSpec::default(),
+        base: cav_sim::world::BaseSpec::default(),
+        recipe: None,
+    });
+    let scene_path = scratch("audio-echo-r4.ron");
+    std::fs::write(&scene_path, spec.to_ron()).unwrap();
+    let wav_r4_off = scratch("audio-echo-r4-off.wav");
+    let wav_r4_on_1 = scratch("audio-echo-r4-on-1.wav");
+    let wav_r4_on_2 = scratch("audio-echo-r4-on-2.wav");
+
+    let out_off = cav(&[
+        "audio",
+        "render",
+        scene_path.to_str().unwrap(),
+        "--out",
+        wav_r4_off.to_str().unwrap(),
+        "--exec",
+        "camera 3 6 2 12 3 2",
+        "--rung",
+        "r4",
+        "--panning",
+        "hrtf",
+        "--duration",
+        "0.15",
+    ]);
+    assert!(out_off.status.success(), "{}", stderr(&out_off));
+    assert!(stdout(&out_off).contains("r4_diff=0"), "{}", stdout(&out_off));
+
+    let out_on_1 = cav(&[
+        "audio",
+        "render",
+        scene_path.to_str().unwrap(),
+        "--out",
+        wav_r4_on_1.to_str().unwrap(),
+        "--exec",
+        "camera 3 6 2 12 3 2",
+        "--rung",
+        "r4",
+        "--r4-diffraction",
+        "--panning",
+        "hrtf",
+        "--duration",
+        "0.15",
+        "--threads",
+        "1",
+    ]);
+    assert!(out_on_1.status.success(), "{}", stderr(&out_on_1));
+    assert!(!stdout(&out_on_1).contains("r4_diff=0"), "{}", stdout(&out_on_1));
+
+    let out_on_2 = cav(&[
+        "audio",
+        "render",
+        scene_path.to_str().unwrap(),
+        "--out",
+        wav_r4_on_2.to_str().unwrap(),
+        "--exec",
+        "camera 3 6 2 12 3 2",
+        "--rung",
+        "r4",
+        "--r4-diffraction",
+        "--panning",
+        "hrtf",
+        "--duration",
+        "0.15",
+        "--threads",
+        "2",
+    ]);
+    assert!(out_on_2.status.success(), "{}", stderr(&out_on_2));
+
+    let b_off = std::fs::read(&wav_r4_off).unwrap();
+    let b_on_1 = std::fs::read(&wav_r4_on_1).unwrap();
+    let b_on_2 = std::fs::read(&wav_r4_on_2).unwrap();
+    assert_eq!(b_on_1, b_on_2, "R4 CLI WAV must be bit-identical across threads");
+    assert_ne!(b_off, b_on_1, "--r4-diffraction must alter WAV bytes when barrier blocks reflection leg");
+
+    // Flat 40 m wall echo scene: R3 (`--threads 1` vs `2`) emits deterministic WAV with `echo_taps=1`
+    // and differs from R1.
+    let mut wall_spec = cav_sim::dev::pass();
+    wall_spec.bodies = vec![cav_sim::BodySpec::point("bell", 5.0, [0.0, 0.0, 2.0])];
+    let concrete_w = cav_sim::materials::find(&wall_spec.materials, "concrete").cloned().unwrap();
+    wall_spec.world = Some(cav_sim::world::WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![concrete_w],
+        pieces: vec![cav_sim::world::PieceSpec {
+            label: "wall_40m".to_owned(),
+            material: 0,
+            kind: cav_sim::world::PieceKind::Box { centre: [40.5, 0.0, 2.0], size: [1.0, 40.0, 24.0] },
+        }],
+        stream: cav_sim::world::StreamSpec::default(),
+        read: cav_sim::world::WorldReadSpec::default(),
+        lod: cav_sim::world::LodSpec::default(),
+        base: cav_sim::world::BaseSpec::default(),
+        recipe: None,
+    });
+    let wall_scene = scratch("audio-echo-40m.ron");
+    std::fs::write(&wall_scene, wall_spec.to_ron()).unwrap();
+    let wav_w_r1 = scratch("audio-echo-40m-r1.wav");
+    let wav_w_r3_1 = scratch("audio-echo-40m-r3-1.wav");
+    let wav_w_r3_2 = scratch("audio-echo-40m-r3-2.wav");
+
+    let out_w_r1 = cav(&[
+        "audio",
+        "render",
+        wall_scene.to_str().unwrap(),
+        "--out",
+        wav_w_r1.to_str().unwrap(),
+        "--exec",
+        "camera 0 0 2 40 0 2",
+        "--rung",
+        "r1",
+        "--duration",
+        "0.30",
+    ]);
+    assert!(out_w_r1.status.success(), "{}", stderr(&out_w_r1));
+    let out_w_r3_1 = cav(&[
+        "audio",
+        "render",
+        wall_scene.to_str().unwrap(),
+        "--out",
+        wav_w_r3_1.to_str().unwrap(),
+        "--exec",
+        "camera 0 0 2 40 0 2",
+        "--rung",
+        "r3",
+        "--duration",
+        "0.30",
+        "--threads",
+        "1",
+    ]);
+    assert!(out_w_r3_1.status.success(), "{}", stderr(&out_w_r3_1));
+    assert!(stdout(&out_w_r3_1).contains("echo_taps=1"), "{}", stdout(&out_w_r3_1));
+    let out_w_r3_2 = cav(&[
+        "audio",
+        "render",
+        wall_scene.to_str().unwrap(),
+        "--out",
+        wav_w_r3_2.to_str().unwrap(),
+        "--exec",
+        "camera 0 0 2 40 0 2",
+        "--rung",
+        "r3",
+        "--duration",
+        "0.30",
+        "--threads",
+        "2",
+    ]);
+    assert!(out_w_r3_2.status.success(), "{}", stderr(&out_w_r3_2));
+    let bw1 = std::fs::read(&wav_w_r1).unwrap();
+    let bw3_1 = std::fs::read(&wav_w_r3_1).unwrap();
+    let bw3_2 = std::fs::read(&wav_w_r3_2).unwrap();
+    assert_eq!(bw3_1, bw3_2, "R3 40m echo WAV must be bit-identical across threads");
+    assert_ne!(bw1, bw3_1, "R3 40m echo WAV must differ from R1");
+}
