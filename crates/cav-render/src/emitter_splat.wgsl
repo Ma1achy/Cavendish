@@ -24,7 +24,7 @@ struct SplatUniform {
     counts: vec4<u32>,
     // [buried_faces (0 or 1), cw_negative (0 or 1), thin_w, thin_h]
     tests: vec4<u32>,
-    // [threshold_px, bloom_strength, pre_exposure, frame_cap]
+    // `[threshold_px, bloom_strength, reserved (1.0; pre-exposure already applied on CPU), frame_cap]`
     splat_params: vec4<f32>,
     // [daylight_on, lit_on, hdr_linear, fog_density]
     daylight_params: vec4<f32>,
@@ -375,7 +375,8 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
     }
     let t_rgb = splat_aerial_transmittance(dir_z, dist);
-    let flux_rgb = rad * t_rgb * area_px * su.splat_params.z;
+    // `rad` and `shaded` already carry CPU `PreExposure`; do not multiply by `pre` again here.
+    let flux_rgb = rad * t_rgb * area_px;
     let max_flux = max(flux_rgb.r, max(flux_rgb.g, flux_rgb.b));
     let cap = su.splat_params.w;
     let fp_side = splat_footprint_side(max_flux, cap);
@@ -387,7 +388,7 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fy = clamp(start.y - j0, 0.0, 1.0);
 
     let shaded = splat_surface_shade(splat_colour_palette[material].rgb, normal);
-    let linear_total = (shaded + rad) * t_rgb * su.splat_params.z;
+    let linear_total = (shaded + rad) * t_rgb;
     let capped_total = hdr_cap_rgb(max(linear_total, vec3<f32>(0.0)));
     var readd = vec4<f32>(capped_total, 0.0);
     if su.daylight_params.x > 0.5

@@ -235,18 +235,18 @@ fn gpu_t_blm5_emitter_splat_rule_flux_flicker_and_controls() {
         "super-bright splat must conserve 100k flux above 6e4 cap, got {super_sum:.1}"
     );
 
-    // Paired failing controls:
+    // Paired failing controls (tightened to §1 exact bounds: >= 30%, >= 12%, >= 300%, >= 800%):
     renderer.set_splat_control(SplatControl::OnePixelFootprintOnly);
     let (pp_13, _, _) = measure_pan(&gpu, &renderer, &target, 1.3, 40.0, false);
     let (pp_33, _, _) = measure_pan(&gpu, &renderer, &target, 3.3, 40.0, false);
-    assert!(pp_13 >= 0.25, "Control 1 (1px) at 1.3 px expected >= 25%, got {:.2}%", pp_13 * 100.0);
+    assert!(pp_13 >= 0.30, "Control 1 (1px) at 1.3 px expected >= 30%, got {:.2}%", pp_13 * 100.0);
     assert!(pp_33 >= 0.12, "Control 1 (1px) at 3.3 px expected >= 12%, got {:.2}%", pp_33 * 100.0);
 
     renderer.set_splat_control(SplatControl::NoRule);
     let (pp_norule_02, _, _) = measure_pan(&gpu, &renderer, &target, 0.2, 40.0, false);
     assert!(
-        pp_norule_02 >= 2.0,
-        "Control 2 (NoRule 4x) at 0.2 px expected >= 200%, got {:.2}%",
+        pp_norule_02 >= 3.0,
+        "Control 2 (NoRule 4x) at 0.2 px expected >= 300%, got {:.2}%",
         pp_norule_02 * 100.0
     );
 
@@ -256,7 +256,7 @@ fn gpu_t_blm5_emitter_splat_rule_flux_flicker_and_controls() {
     renderer_1x.set_splat_control(SplatControl::NoRule);
     let target_1x = PaneTarget::with_samples(&gpu, TEST_SIZE, 1);
     let (pp_1x_02, _, _) = measure_pan(&gpu, &renderer_1x, &target_1x, 0.2, 40.0, false);
-    assert!(pp_1x_02 >= 5.0, "Control 3 (1 sample) at 0.2 px expected >= 500%, got {:.2}%", pp_1x_02 * 100.0);
+    assert!(pp_1x_02 >= 8.0, "Control 3 (1 sample) at 0.2 px expected >= 800%, got {:.2}%", pp_1x_02 * 100.0);
 }
 
 #[test]
@@ -286,6 +286,26 @@ fn gpu_t_blm5b_bloom_exclusion_occlusion_and_four_1080p_vram_budget() {
     assert!(leak_sum >= 20.0, "Control 5 (IgnoreDepth) expected bloom leak >= 20, got {leak_sum:.2}");
     renderer.clear_splat_control();
     drop(occ_target);
+
+    // Regression: two sequential stack-allocated `PaneTarget`s dropped between draws without calling
+    // `clear_bloom_pyramid()` must neither alias dropped depth views nor leak targets.
+    #[inline(never)]
+    fn draw_stack_pane(gpu: &Gpu, renderer: &Renderer, frame: Frame<'_>) -> f64 {
+        let t = PaneTarget::new(gpu, TEST_SIZE);
+        renderer.draw_complete(gpu, &t, frame).unwrap();
+        let resolved = t.read_hdr_resolved_rgb(gpu).unwrap().unwrap();
+        resolved.iter().map(|c| f64::from(c[1])).sum()
+    }
+    let unocc_world = single_emitter_world(160.0);
+    let unocc_view = ortho_top_view(0.5, [0.5, 0.5], [128.5, 128.5], TEST_SIZE);
+    let stack_unocc_sum =
+        draw_stack_pane(&gpu, &renderer, make_frame(&occ_scene, &unocc_view, Some(&unocc_world)));
+    assert!(stack_unocc_sum >= 35.0, "first stack pane expected >= 35 flux, got {stack_unocc_sum:.2}");
+    let stack_occ_sum = draw_stack_pane(&gpu, &renderer, make_frame(&occ_scene, &occ_view, Some(&occ_world)));
+    assert!(
+        stack_occ_sum <= 0.05,
+        "second sequential stack pane must sample its own depth view (not stale target), got {stack_occ_sum:.4}"
+    );
 
     // 2. Lazy allocation: 0 B emitter splat buffers when inactive (no glow / data look / strength = 0).
     renderer.clear_bloom_pyramid();

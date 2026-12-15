@@ -1538,14 +1538,14 @@ impl Renderer {
                             su.counts[1] =
                                 u32::from(splat_ctrl == crate::emitter_splat::SplatControl::IgnoreDepth);
                             su.splat_params[1] = post.bloom_strength;
-                            su.splat_params[2] = post.exposure.pre;
+                            // PreExposure is already applied to uploaded palettes on the CPU.
+                            su.splat_params[2] = 1.0;
                             su.aerial = aerial_u;
                             Some(crate::emitter_splat::HdrSplatContext {
                                 pipelines: &state.emitter_splat,
                                 state: &mut state.emitter_splat_state,
                                 emitter_quads: draw.emitter_quads.as_slice(),
                                 uniform: su,
-                                world_id: gw.id_value(),
                                 buffers: bufs,
                                 resolved_depth_view: &target.resolved_depth_view,
                                 hdr_depth_view: &target.depth,

@@ -1187,7 +1187,6 @@ impl HdrPipelines {
                         let input = crate::emitter_splat::EmitterSplatInput {
                             emitter_quads: ctx.emitter_quads,
                             uniform: ctx.uniform,
-                            world_id: ctx.world_id,
                             glow_palette: ctx.buffers.glow_palette,
                             colour_palette: ctx.buffers.colour_palette,
                             slots: ctx.buffers.slots,

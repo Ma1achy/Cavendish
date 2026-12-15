@@ -5937,10 +5937,6 @@ impl WorldGpu {
         out
     }
 
-    pub(crate) fn id_value(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn emitter_buffers(&self) -> Option<crate::emitter_splat::EmitterWorldBuffers<'_>> {
         self.persistent.as_ref().map(|p| crate::emitter_splat::EmitterWorldBuffers {
             glow_palette: p.glow_palette.raw(),

@@ -159,7 +159,6 @@ pub(crate) struct HdrSplatContext<'a> {
     pub(crate) state: &'a mut EmitterSplatState,
     pub(crate) emitter_quads: &'a [[u32; 4]],
     pub(crate) uniform: SplatUniform,
-    pub(crate) world_id: u64,
     pub(crate) buffers: EmitterWorldBuffers<'a>,
     pub(crate) resolved_depth_view: &'a wgpu::TextureView,
     pub(crate) hdr_depth_view: &'a wgpu::TextureView,
@@ -171,8 +170,6 @@ pub struct EmitterSplatInput<'a> {
     pub emitter_quads: &'a [[u32; 4]],
     /// Per-draw splat uniform matching the `"scene"` pass.
     pub uniform: SplatUniform,
-    /// Stable world GPU identity for bind-group caching.
-    pub world_id: u64,
     /// `WorldGpu::Persistent::glow_palette` buffer.
     pub glow_palette: &'a wgpu::Buffer,
     /// `WorldGpu::Persistent::palette` buffer.
@@ -442,32 +439,27 @@ impl EmitterSplatPipelines {
         tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
         let uploaded = (size_of::<SplatUniform>() as u64) + emitter_bytes + 16;
 
-        let depth_ptr = std::ptr::from_ref(input.resolved_depth_view).addr();
-        let compute_key = (input.world_id, depth_ptr, state.capacity);
-        if state.compute_key != Some(compute_key) || state.compute_bg.is_none() {
-            state.compute_bg = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("emitter splat compute"),
-                layout: &self.compute_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: input.glow_palette.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: input.colour_palette.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: quads_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: input.slots.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: input.draws.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: input.culled.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(input.resolved_depth_view),
-                    },
-                    wgpu::BindGroupEntry { binding: 8, resource: instances_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: indirect_buf.as_entire_binding() },
-                ],
-            }));
-            state.compute_key = Some(compute_key);
-        }
-
-        let compute_bg = state.compute_bg.as_ref().expect("created above");
+        // Construct the compute bind group locally so `input.resolved_depth_view` is never cached
+        // by raw pointer address or retained beyond this command submission.
+        let compute_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("emitter splat compute"),
+            layout: &self.compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: input.glow_palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: input.colour_palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: quads_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: input.slots.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: input.draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: input.culled.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(input.resolved_depth_view),
+                },
+                wgpu::BindGroupEntry { binding: 8, resource: instances_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: indirect_buf.as_entire_binding() },
+            ],
+        });
         let draw_bg = state.draw_bg.as_ref().expect("created with instances");
 
         {
@@ -476,7 +468,7 @@ impl EmitterSplatPipelines {
                 timestamp_writes: timing.compute_writes("gpu.emitter_splat_cull"),
             });
             cpass.set_pipeline(&self.compute_pipeline);
-            cpass.set_bind_group(0, compute_bg, &[]);
+            cpass.set_bind_group(0, &compute_bg, &[]);
             cpass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         }
 
@@ -539,26 +531,14 @@ pub(crate) struct EmitterSplatState {
     instances: Option<TrackedBuffer>,
     indirect: Option<TrackedBuffer>,
     draw_bg: Option<wgpu::BindGroup>,
-    compute_bg: Option<wgpu::BindGroup>,
-    compute_key: Option<(u64, usize, usize)>,
 }
 
 impl EmitterSplatState {
     pub(crate) const fn new() -> Self {
-        Self {
-            capacity: 0,
-            emitter_quads: None,
-            instances: None,
-            indirect: None,
-            draw_bg: None,
-            compute_bg: None,
-            compute_key: None,
-        }
+        Self { capacity: 0, emitter_quads: None, instances: None, indirect: None, draw_bg: None }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.compute_bg = None;
-        self.compute_key = None;
         self.draw_bg = None;
         self.indirect = None;
         self.instances = None;
