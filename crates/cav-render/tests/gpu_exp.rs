@@ -256,7 +256,9 @@ fn gpu_t_exp1a_ev_zero_on_forced_route_equals_without_multiply_bit_for_bit_and_k
         ViewSpec::framing(&bare_scene, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
     glow_view.target = [4.0, 4.0, 4.0];
     glow_view.distance = 10.0;
-    glow_view.look = Some(LookSpec::beauty());
+    // Scope off volumetric haze (`S21-23`): `T-EXP1a` compares Display post-tone vs HDR pre-tone
+    // `exposure_ev = 0` identity; volumetric haze accuracy is tested independently by `gpu_haze.rs`.
+    glow_view.look = Some(LookSpec { haze: false, ..LookSpec::beauty() });
     let (to_eye, _, _) = glow_view.basis();
     let glow_eye = [0, 1, 2].map(|a| glow_view.target[a] + glow_view.distance * to_eye[a]);
     let _volume = attach_lamp_volume(&gpu, &renderer, glow_eye);

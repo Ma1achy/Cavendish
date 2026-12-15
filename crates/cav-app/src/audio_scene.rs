@@ -51,6 +51,7 @@ impl AudioHostState {
             Self::Off => "audio: off (R0)".to_owned(),
             Self::Active { sample_rate_hz, channels, rung } => {
                 let tag = match rung {
+                    QualityRung::R4 => "R4",
                     QualityRung::R3 => "R3",
                     QualityRung::R2 => "R2",
                     QualityRung::R0 | QualityRung::R1 => "R1",
@@ -118,6 +119,7 @@ pub struct LiveAudioFeed {
     poses: Option<Poses>,
     next_tick_to_send: u64,
     reclaimed_renderers: u64,
+    renderer_max_echo_taps: usize,
 }
 
 impl LiveAudioFeed {
@@ -140,17 +142,17 @@ impl LiveAudioFeed {
         self.model.config().rung
     }
 
-    /// Switches the active propagation quality rung (`R1`, `R2` or `R3`), triggering an
-    /// [`AcousticWorld`] refresh on the next [`Self::sync_frame`] when moving to `R2`/`R3`.
+    /// Switches the active propagation quality rung (`R1`, `R2`, `R3` or `R4`), triggering an
+    /// [`AcousticWorld`] refresh on the next [`Self::sync_frame`] when moving to `R2`–`R4`.
     pub fn set_rung(&mut self, rung: QualityRung) {
         if self.model.config().rung == rung {
             return;
         }
         self.model.set_rung(rung);
-        if !matches!(rung, QualityRung::R2 | QualityRung::R3) {
+        if !matches!(rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
             self.model.set_world(None);
             self.model.set_probe_field(None);
-        } else if rung != QualityRung::R3 {
+        } else if !matches!(rung, QualityRung::R3 | QualityRung::R4) {
             self.model.set_probe_field(None);
         }
         self.synced_generation = None;
@@ -204,17 +206,17 @@ impl LiveAudioFeed {
             let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
                 return;
             };
-            if matches!(self.model.config().rung, QualityRung::R2 | QualityRung::R3) {
+            if matches!(self.model.config().rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
                 let listener = listener_pose_of_view(view);
                 let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
-                    if self.model.config().rung == QualityRung::R3 {
+                    if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
                         Arc::new((*w).clone().with_built_coarse_normals())
                     } else {
                         w
                     }
                 });
                 self.model.set_world(world);
-                if self.model.config().rung == QualityRung::R3 {
+                if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
                     let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
                 } else {
                     self.model.set_probe_field(None);
@@ -223,8 +225,12 @@ impl LiveAudioFeed {
                 self.model.set_world(None);
                 self.model.set_probe_field(None);
             }
-            if self.epoch == 0 || sources != self.sources {
-                let mut rcfg = self.model.config().render_config();
+            let rcfg_base = self.model.config().render_config();
+            if self.epoch == 0
+                || sources != self.sources
+                || rcfg_base.max_echo_taps > self.renderer_max_echo_taps
+            {
+                let mut rcfg = rcfg_base;
                 rcfg.track_late_ticks = true;
                 let Ok(renderer) = AudioRenderer::try_new(sources.clone(), rcfg) else {
                     return;
@@ -236,6 +242,7 @@ impl LiveAudioFeed {
                 });
                 self.sources = sources;
                 self.next_tick_to_send = 0;
+                self.renderer_max_echo_taps = rcfg.max_echo_taps;
             }
             self.poses = Some(poses);
             self.synced_generation = Some(generation);
@@ -410,6 +417,7 @@ pub fn new_live_audio_pair_with_rung(
         poses: None,
         next_tick_to_send: 0,
         reclaimed_renderers: 0,
+        renderer_max_echo_taps: init_rcfg.max_echo_taps,
     };
     let worker = AudioCallbackWorker {
         rx,
@@ -890,6 +898,11 @@ mod tests {
         assert!(
             started_r3.starts_with("audio: R3 active") || started_r3.starts_with("audio: unavailable"),
             "{started_r3}"
+        );
+        let started_r4 = shell.run("audio r4").unwrap();
+        assert!(
+            started_r4.starts_with("audio: R4 active") || started_r4.starts_with("audio: unavailable"),
+            "{started_r4}"
         );
         assert_eq!(shell.run("audio off").unwrap(), "audio: off (R0)");
         assert!(shell.run("audio bogus").unwrap_err().contains("audio <"));

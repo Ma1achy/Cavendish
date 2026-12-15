@@ -107,6 +107,7 @@
     (label: "oak foliage", density: 2.0, colour: "#26943b", young: Some(2.5e7), poisson: None,
      conductivity: Some(0.05), heat_capacity: Some(3200.0), expansion: None, damping: Some(0.12),
      absorption: Some((0.02, 0.04, 0.08, 0.14, 0.22, 0.30, 0.38, 0.45)), scattering: Some(0.65), loss_factor: Some(0.15),
+     sway: Some((kind: Foliage, amplitude_m: 0.08, frequency_hz: 0.4, stiffness: 1.0, wavenumber_rad_per_m: 0.05, flutter_amplitude_m: 0.03, flutter_frequency_hz: 1.8, fade_distance_m: 72.0, height_scale_m: 12.0)),
      source: Some("Porous broadleaf leaf-and-twig crown cluster bulk medium (55 kg over 27.5 m³, Jenkins et al. 2003 & Finnigan 2000 [recalled, not verified]); crown sway damping ζ from James, Haritos & Ades 2006")),
     (label: "water", density: 998.0, colour: "#2f6fa8", young: None, poisson: None,
      conductivity: Some(0.598), heat_capacity: Some(4182.0), expansion: None,

@@ -3,10 +3,10 @@
 //
 // Concatenated into `WorldPipelines::render_source()` after `sun_shadow.wgsl` so `w`, `slots`,
 // `palette` and `slot_position` are already in scope. In the data look (or unlit styles)
-// `w.look.z == 0.0` AND `@binding(7)` (`emitter_palette`) binds the all-zero `emitter_dummy`, so
+// `w.look.z == 0.0` AND `@binding(8)` (`emitter_palette`) binds the all-zero `emitter_dummy`, so
 // `emitter_is_on()` returns `false` and `emitter_radiance` returns `vec3<f32>(0.0)`.
 
-@group(0) @binding(7) var<uniform> emitter_palette: array<vec4<f32>, 256>;
+@group(0) @binding(8) var<uniform> emitter_palette: array<vec4<f32>, 256>;
 
 fn emitter_is_on() -> bool {
     return w.look.z >= 0.5;

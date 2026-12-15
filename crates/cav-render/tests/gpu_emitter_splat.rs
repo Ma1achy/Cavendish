@@ -106,16 +106,7 @@ fn ortho_top_view(
         emitter_centre_xy[1] + (screen_px[1] - half_h_px) / side_px,
         1.0,
     ];
-    v.look = Some(LookSpec {
-        emitter_light: true,
-        ambient_occlusion: false,
-        daylight: false,
-        voxel_colour: false,
-        sky: false,
-        aerial_perspective: false,
-        sun_shadows: false,
-        post: Some(PostSpec::beauty()),
-    });
+    v.look = Some(LookSpec { emitter_light: true, post: Some(PostSpec::beauty()), ..LookSpec::data() });
     v
 }
 

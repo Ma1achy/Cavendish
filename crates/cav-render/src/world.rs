@@ -276,13 +276,21 @@ pub struct Mesh {
 ///
 /// # Panics
 /// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
+/// [`pack_quads`] with an optional per-quad 8-bit visual-sway sidecar (`TASK-S6-34`,
+/// [`crate::sway`]): packs `sway_bytes[i]` into bits `16..23` of `word.y` (`0` when `sway_bytes`
+/// is empty or shorter than the quad count), keeping each quad strictly `8` bytes (`0` `QuadArena`
+/// memory bloat).
+///
+/// # Panics
+/// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
 #[must_use]
-pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
+pub fn pack_quads_with_sway(mesh: &Mesh, sway_bytes: &[u8]) -> Vec<[u32; 2]> {
     let (quads, rest) = mesh.vertices.as_chunks::<4>();
     assert!(rest.is_empty(), "not greedy_mesh's: four vertices a quad");
     quads
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(qi, v)| {
             let face = u32::from(v[0].attributes[0]);
             let axis = (face / 2) as usize;
             let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -291,14 +299,28 @@ pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
             let height = u32::from(v[2].cell[w]) - b;
             assert!(width >= 1 && height >= 1 && a < 32 && b < 32, "not greedy_mesh's quad");
             let plane = u32::from(v[0].cell[axis]);
+            let sway = u32::from(sway_bytes.get(qi).copied().unwrap_or(0));
             [
                 plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
                 u32::from(v[0].attributes[1])
                     | u32::from(v[0].attributes[3]) << 8
+                    | sway << 16
                     | u32::from(v[0].attributes[2]) << 24,
             ]
         })
         .collect()
+}
+
+/// Extracts the 8-bit visual-sway sidecar packed in bits `16..23` of `word.y` ([`pack_quads_with_sway`]).
+#[must_use]
+pub const fn unpack_quad_sway(quad: [u32; 2]) -> u8 {
+    ((quad[1] >> 16) & 255) as u8
+}
+
+/// Packs a [`Mesh`] into `QuadArena` `word.x`/`word.y` pairs with zeroed sway sidecars (`0`).
+#[must_use]
+pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
+    pack_quads_with_sway(mesh, &[])
 }
 
 /// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s counter-clockwise
@@ -337,9 +359,9 @@ pub fn unpack_quad(quad: [u32; 2], slot: u16) -> [ChunkVertex; 4] {
 /// top comes down when the highest blocks are free (the S25 interim review's M2: without
 /// merging, a long session whose meshes change size only fragmented the buffer).
 #[derive(Debug, Default)]
-struct QuadArena {
+pub(crate) struct QuadArena {
     /// The first quad above every block given out or free.
-    top: u32,
+    pub(crate) top: u32,
     /// The free blocks, by size class (a block of class `c` holds `2^c` quads), by first quad.
     free: Vec<std::collections::BTreeSet<u32>>,
 }
@@ -354,7 +376,7 @@ impl QuadArena {
 
     /// A block for `quads` quads: its first quad and size class, or none when the buffer
     /// (`capacity` quads) has no room.
-    fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
+    pub(crate) fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
         let class = quads.max(1).next_power_of_two().trailing_zeros() as usize;
         if let Some(at) = self.class_list(class).pop_first() {
             return Some((at, class as u8));
@@ -409,7 +431,7 @@ impl QuadArena {
 
     /// Gives a block back, merged with its buddy while that is free; the top lowered while the
     /// block below it is free.
-    fn give(&mut self, (at, class): (u32, u8)) {
+    pub(crate) fn give(&mut self, (at, class): (u32, u8)) {
         let (mut at, mut class) = (at, usize::from(class));
         loop {
             let buddy = at ^ (1u32 << class);
@@ -443,6 +465,8 @@ struct Persistent {
     palette: crate::tracked::TrackedBuffer,
     /// Each material's colour rule (`colour_rules_table`), read by the beauty look's voxel colour.
     colour_rules: crate::tracked::TrackedBuffer,
+    /// Each material's visual-sway rule (`sway::sway_rules_table`, `TASK-S6-34`).
+    sway_rules: crate::tracked::TrackedBuffer,
     slots: crate::tracked::TrackedBuffer,
     /// Each material's glow (`[r, g, b, kind]`, linear, [`glow_palette`]), beside the colour
     /// palette and bound by no shader yet: the data look's passes cannot read it (TASK-S21-07).
@@ -1527,12 +1551,28 @@ pub fn frustum_planes(view_proj: &Mat4) -> [[f64; 4]; 6] {
 /// Whether the box from `lo` of side `side` (metres from the target) is on the inner side of every
 /// plane: its corner farthest along each plane's normal is tested. Conservative (a box near a
 /// frustum's corner may be kept). The CPU twin of `world_cull.wgsl`'s `box_visible`, in `f32`.
+/// Whether the box `[lo, lo + side]` inflated by `inflate` metres along every face is on the
+/// inner side of every frustum plane (the CPU twin of `world_cull.wgsl`'s `box_visible`).
 #[must_use]
-pub fn visible(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32) -> bool {
+pub fn visible_inflated(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32, inflate: f32) -> bool {
     planes.iter().all(|p| {
-        let far = [0, 1, 2].map(|a| lo[a] + if p[a] > 0.0 { side } else { 0.0 });
+        let far = [0, 1, 2].map(|a| lo[a] + if p[a] > 0.0 { side + inflate } else { -inflate });
         p[0] * far[0] + p[1] * far[1] + p[2] * far[2] + p[3] >= 0.0
     })
+}
+
+/// Whether the axis-aligned box `[lo, lo + side]` is inside all six frustum planes.
+#[must_use]
+pub fn visible(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32) -> bool {
+    visible_inflated(planes, lo, side, 0.0)
+}
+
+/// Inflates a brick's axis-aligned bounds `(lo, hi)` by visual-sway `amplitude` metres
+/// (`sway.md` §4.2, `TASK-S6-34`), matching `inflate_brick_bounds` in `world_common.wgsl`.
+#[must_use]
+pub fn inflate_brick_bounds(lo: [f32; 3], hi: [f32; 3], amplitude: f32) -> ([f32; 3], [f32; 3]) {
+    let pad = amplitude.max(0.0);
+    ([lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad])
 }
 
 /// A brick as the GPU holds it: [`BRICK_WORDS`] words.
@@ -1714,6 +1754,8 @@ struct WorldUniform {
     /// the beauty look's `voxel_colour` layer on a world with a rule, else 0; y: the target's height above the world's
     /// origin plane, metres; z, w: 0.
     colour: [f32; 4],
+    /// Visual-only wind sway uniforms (`sway.wgsl`, `TASK-S6-34`), all zero in the data look.
+    wind: [[f32; 4]; 3],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -2369,7 +2411,7 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("tone.wgsl"),
@@ -2379,6 +2421,7 @@ pub fn render_source() -> String {
         crate::aerial::fetch_source(),
         crate::sun_shadow::fetch_source(),
         crate::emitter_splat::world_fetch_source(),
+        include_str!("sway.wgsl"),
     )
 }
 
@@ -2443,6 +2486,7 @@ impl WorldPipelines {
                 entry(5, storage),
                 entry(6, uniform),
                 entry(7, uniform),
+                entry(8, uniform),
             ],
         });
         cav_prof::count!(work, "gpu.buffers_created", 1);
@@ -2729,6 +2773,12 @@ impl WorldPipelines {
 pub struct WorldGpu {
     /// The light volume's fetch group, when the frame has one ([`Self::set_light`]).
     light: Option<wgpu::BindGroup>,
+    /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
+    haze_cores: Vec<crate::haze::HazeCore>,
+    /// World grid origin in metres for [`Self::haze_cores`] (`TASK-S21-23`).
+    haze_grid_origin: cav_core::Vec3,
+    /// Finest clipmap cell side in metres for [`Self::light`] (`TASK-S21-23`).
+    haze_cell0_m: Option<f32>,
     caps: GpuCaps,
     world: u64,
     meshes: HashMap<ChunkKey, GpuMesh>,
@@ -2894,6 +2944,12 @@ pub struct WorldGpu {
     sun_shadow: Option<crate::sun_shadow::SunShadowGpu>,
     /// Per-frame ray/step budget and test control knobs for direct sun cast shadows (`TASK-S21-03`).
     pub sun_shadow_budget: crate::sun_shadow::SunShadowBudget,
+    /// Per-frame visual wind state (`sway.wgsl`, `TASK-S6-34`), zeroed in `LookSpec::data()`.
+    wind_state: crate::sway::WindFrameState,
+    /// Per-material visual sway rules (`cav_sim::materials::sway_rules`), uploaded when active.
+    sway_rules: Vec<[f32; 4]>,
+    /// Whether `Persistent::sway_rules` currently holds non-zero rows on the GPU.
+    sway_rules_uploaded: bool,
 }
 
 impl WorldDraw {
@@ -3039,6 +3095,61 @@ impl WorldGpu {
     /// picture is what it was without the volume). From [`crate::light_volume::LightVolume::fetch_group`].
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.light = group;
+        if self.light.is_none() {
+            self.haze_cores.clear();
+            self.haze_cell0_m = None;
+        }
+    }
+
+    /// Attaches `volume` (both its S21-10 fetch group and its S21-23 analytic near-field haze
+    /// cores and finest cell size) at `grid_origin`, or clears both when `None`.
+    pub fn set_light_volume(
+        &mut self,
+        volume: Option<&crate::light_volume::LightVolume>,
+        grid_origin: cav_core::Vec3,
+    ) {
+        self.set_light(volume.map(|v| v.fetch_group().clone()));
+        if let Some(v) = volume {
+            self.haze_cores = v.haze_cores().to_vec();
+            self.haze_grid_origin = grid_origin;
+            self.haze_cell0_m = Some(crate::light_volume::cell_metres(v.pitch(), 0) as f32);
+        }
+    }
+
+    /// Overrides the analytic near-field haze cores and finest clipmap cell size paired with
+    /// [`Self::set_light`] (`TASK-S21-23`).
+    pub fn set_haze_cores(
+        &mut self,
+        grid_origin: cav_core::Vec3,
+        cell0_m: f32,
+        cores: Vec<crate::haze::HazeCore>,
+    ) {
+        self.haze_grid_origin = grid_origin;
+        self.haze_cell0_m = Some(cell0_m.max(1.0e-3));
+        self.haze_cores = cores;
+    }
+
+    pub(crate) fn light_group(&self) -> Option<&wgpu::BindGroup> {
+        self.light.as_ref()
+    }
+
+    pub(crate) fn haze_cores(&self) -> &[crate::haze::HazeCore] {
+        &self.haze_cores
+    }
+
+    pub(crate) fn haze_grid_origin(&self) -> cav_core::Vec3 {
+        self.haze_grid_origin
+    }
+
+    pub(crate) fn haze_cell0_m(&self) -> f32 {
+        self.haze_cell0_m.unwrap_or(0.5)
+    }
+
+    /// Sets the visual-only wind uniform state and per-material sway rules (`TASK-S6-34`) for the
+    /// next prepared frame.
+    pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
+        self.wind_state = wind;
+        self.sway_rules = rules;
     }
 
     /// Whether chunk meshes are made on threads of their own, natively (the application's
@@ -3298,6 +3409,9 @@ impl WorldGpu {
             id: self.id,
             handover_options: self.handover_options,
             light: self.light.take(),
+            haze_cores: std::mem::take(&mut self.haze_cores),
+            haze_grid_origin: self.haze_grid_origin,
+            haze_cell0_m: self.haze_cell0_m,
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),
@@ -3337,6 +3451,9 @@ impl WorldGpu {
             aerial_near_only: self.aerial_near_only,
             sun_shadow: self.sun_shadow.take(),
             sun_shadow_budget: self.sun_shadow_budget,
+            wind_state: self.wind_state,
+            sway_rules: std::mem::take(&mut self.sway_rules),
+            sway_rules_uploaded: self.sway_rules_uploaded,
             ..Self::default()
         };
     }
@@ -3997,6 +4114,7 @@ impl WorldGpu {
         let chunk_cell_f32 = (grid.chunk_side() as f32) / 32.0;
         let mut max_mesh_slot = 0usize;
 
+        let inflate = if look.visual_sway { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
         for &(level, key) in &self.drawn {
             if level != 0 {
                 continue;
@@ -4009,7 +4127,7 @@ impl WorldGpu {
                 max_mesh_slot = max_mesh_slot.max(slot_idx + 1);
                 self.slots_buf[slot_idx] = GpuSlot {
                     lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, chunk_cell_f32],
-                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                     info: [0, 0, slot_brick_hash(0, key), 0],
                 };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -4055,7 +4173,7 @@ impl WorldGpu {
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
-                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                 info: [u32::from(key.0), 0, slot_brick_hash(key.0, key.1), 0],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -4562,6 +4680,14 @@ impl WorldGpu {
             let rules = colour_rules_table(&frame.colour_rules);
             crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(&rules));
             uploaded_bytes += size_of_val(&rules) as u64;
+        }
+        let sway_on = !self.sway_rules.is_empty() && uniform.wind[0][0] > 0.5;
+        if sway_on || self.sway_rules_uploaded {
+            let sway_table =
+                if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] };
+            crate::tracked::write_buffer(gpu, &p.sway_rules, 0, bytemuck::cast_slice(&sway_table));
+            uploaded_bytes += size_of_val(&sway_table) as u64;
+            self.sway_rules_uploaded = sway_on;
         }
         if max_mesh_slot > 0 {
             crate::tracked::write_buffer(gpu, &p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
@@ -5230,9 +5356,15 @@ impl WorldGpu {
         // meshing runs once the visible drawn bricks and finer coverage determine each brick's
         // same-level drawn neighbours (`WL-M2`).
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
+        let inflate = if look.visual_sway { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
-            visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(key.0) as f32)
+            visible_inflated(
+                &planes,
+                [lo.x as f32, lo.y as f32, lo.z as f32],
+                grid.brick_side(key.0) as f32,
+                inflate,
+            )
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self.bricks.keys().filter(|k| !seen(k)).copied().collect();
         for (key, brick) in &far {
@@ -5310,7 +5442,7 @@ impl WorldGpu {
                 max_mesh_slot = max_mesh_slot.max(slot_idx + 1);
                 self.slots_buf[slot_idx] = GpuSlot {
                     lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, chunk_cell_f32],
-                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                     info: [0, 0, slot_brick_hash(0, key), 0],
                 };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -5603,7 +5735,7 @@ impl WorldGpu {
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
-                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                 info: [u32::from(key.0), 0, slot_brick_hash(key.0, key.1), octants_of(&key)],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -5761,6 +5893,7 @@ impl WorldGpu {
         let split = seams_mode > 0.5 && !self.band_in_one_pass;
         let emitter_on = look.emitter_light && has_glow;
         let vp_packed = (pixels[0].min(0xffff)) | (pixels[1].min(0xffff) << 16);
+        let wind = if look.visual_sway { self.wind_state } else { crate::sway::WindFrameState::OFF };
         WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
@@ -5794,6 +5927,7 @@ impl WorldGpu {
                 if emitter_on { self.splat_control_code } else { 0.0 },
                 if emitter_on && self.use_cell_glow_scale { 1.0 } else { 0.0 },
             ],
+            wind: [wind.wind0, wind.wind1, wind.wind2],
         }
     }
 
@@ -6163,6 +6297,7 @@ impl Persistent {
         let slots = buffer(K::ChunkMeshes, "world slots", MAX_WORLD_SLOTS * size_of::<GpuSlot>(), U::STORAGE);
         let glow_palette = buffer(K::Globals, "world glow palette", 256 * 16, U::UNIFORM);
         let colour_rules = buffer(K::Globals, "world colour rules", 512 * 16, U::UNIFORM);
+        let sway_rules = buffer(K::Globals, "world sway rules", 512 * 16, U::UNIFORM);
         let draws = buffer(K::ChunkMeshes, "world draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let indirect = buffer(
             K::Indirect,
@@ -6183,7 +6318,8 @@ impl Persistent {
                     wgpu::BindGroupEntry { binding: 4, resource: draws.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: indirect.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: colour_rules.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: emitter_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: sway_rules.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: emitter_buf.as_entire_binding() },
                 ],
             })
         };
@@ -6203,6 +6339,7 @@ impl Persistent {
             uniform,
             palette,
             colour_rules,
+            sway_rules,
             slots,
             glow_palette,
             draws,

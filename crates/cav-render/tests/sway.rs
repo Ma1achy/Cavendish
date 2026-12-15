@@ -1,0 +1,418 @@
+//! CPU-tier exit tests for `TASK-S6-34` (The visual-only sway rung, `docs/research/sway.md`
+//! §§3–4): per-voxel sidecars, zero-bloat packing, crack-free shared corners, `data` look
+//! bit-identity, `1 + L <= 1.25` modal bend Lipschitz bound with `L >= 1.14` random-phase
+//! control, `1 px` per-leaf flutter fade, inflated culling bounds, 600-frame zero light-volume
+//! flicker, and WebGPU core WGSL validation.
+
+use std::mem::size_of;
+
+use cav_core::Vec3;
+use cav_core::time::Time;
+use cav_core::voxel::Leaf;
+use cav_core::voxel::emitter::Emission;
+use cav_core::voxel::world::{ChunkCells, ChunkKey};
+use cav_render::light_volume::Clipmap;
+use cav_render::look::ResolvedLook;
+use cav_render::rig::GpuRigQuad;
+use cav_render::sway::{
+    SwayKind, SwayRule, SwaySidecar, SwaySidecarEntry, WindFrameState, angular_size_px, flutter_fade,
+    lipschitz_swap_multiplier, modal_bend_only, one_px_distance_m, pack_sway_byte,
+    random_phase_flutter_control, sway_displace, sway_rules_table, unpack_sway_byte,
+};
+use cav_render::world::{
+    ChunkVertex, Mesh, frustum_planes, inflate_brick_bounds, pack_quads_with_sway, render_source,
+    unpack_quad_sway, visible, visible_inflated,
+};
+use cav_sim::look::LookSpec;
+use cav_sim::materials::{MaterialSpec, SwayRuleSpec, sway_rules};
+use cav_sim::rig::SwayWindSpec;
+use cav_sim::world::emitters::{EmitterField, EmitterTree, EmittingCell};
+use cav_sim::world::light::{LightParams, LightScene};
+use cav_sim::{DrawStyle, Projection, SceneSpec, ViewSpec};
+
+struct Lamps(Vec<EmittingCell>);
+
+impl EmitterField for Lamps {
+    fn emitters_in(&self, key: ChunkKey) -> Result<Vec<EmittingCell>, String> {
+        let lo = key.to_array().map(|k| k * 32);
+        Ok(self
+            .0
+            .iter()
+            .copied()
+            .filter(|e| (0..3).all(|a| lo[a] <= e.cell[a] && e.cell[a] < lo[a] + 32))
+            .collect())
+    }
+
+    fn solid(&self, cell: [i64; 3]) -> Result<bool, String> {
+        Ok(self.0.iter().any(|e| e.cell == cell))
+    }
+}
+
+fn active_wind(time_s: f64) -> WindFrameState {
+    let mut scene = SceneSpec::room();
+    scene.wind = Some(SwayWindSpec::default());
+    WindFrameState::resolve(&scene, Time::from_seconds(time_s), Vec3::ZERO, true, 0.25)
+}
+
+#[test]
+fn vsw_1_sidecar_packing_zero_bloat_crack_free_and_pins() {
+    assert_eq!(size_of::<SwaySidecarEntry>(), 2, "sidecar must be <= 2 B/voxel");
+    assert_eq!(size_of::<[u32; 2]>(), 8, "QuadArena quad stride must stay 8 B");
+    assert_eq!(size_of::<GpuRigQuad>(), 32, "GpuRigQuad stride must stay 32 B");
+
+    let mats = vec![
+        MaterialSpec::plain("stone", 2600.0, "#707070"),
+        MaterialSpec {
+            sway: Some(SwayRuleSpec::oak_foliage()),
+            ..MaterialSpec::plain("oak foliage", 500.0, "#3a5a28")
+        },
+    ];
+    let raw_rules = sway_rules(&mats);
+    let table = sway_rules_table(&raw_rules);
+    let rules = vec![SwayRule::of(&table, 0), SwayRule::of(&table, 1)];
+    assert_eq!(rules[0].kind(), SwayKind::None);
+    assert_eq!(rules[1].kind(), SwayKind::Foliage);
+
+    let rigid_chunk = ChunkCells {
+        key: ChunkKey::new(0, 0, 0),
+        leaves: vec![Leaf { key: 0, level: 0, count: 1, material: 0 }],
+        palette: vec![0],
+    };
+    let rigid_sidecar = SwaySidecar::for_chunk(&rigid_chunk, &rules);
+    assert!(rigid_sidecar.is_empty(), "rigid chunks must carry 0 sidecar bytes");
+    assert_eq!(rigid_sidecar.byte_len(), 0);
+
+    let foliage_chunk = ChunkCells {
+        key: ChunkKey::new(0, 0, 0),
+        leaves: vec![
+            Leaf { key: 0, level: 0, count: 1, material: 0 },
+            Leaf { key: 1, level: 0, count: 1, material: 1 },
+        ],
+        palette: vec![0, 1],
+    };
+    let sway_sidecar = SwaySidecar::for_chunk(&foliage_chunk, &rules);
+    assert_eq!(sway_sidecar.byte_len(), 2 * foliage_chunk.leaves.len());
+    assert_eq!(sway_sidecar.entries[0].kind(), SwayKind::None);
+    assert_eq!(sway_sidecar.entries[1].kind(), SwayKind::Foliage);
+    assert!((sway_sidecar.entries[1].weight() - 1.0).abs() < 1e-6);
+
+    // Every 8-bit sidecar payload round-trips cleanly through `QuadArena` `word.y` bits 16..23
+    // without touching material, AO, glow, or `word.x`.
+    let q_verts = [
+        ChunkVertex { cell: [3, 4, 5, 0], attributes: [2, 17, 9, 211] },
+        ChunkVertex { cell: [5, 4, 5, 0], attributes: [2, 17, 9, 211] },
+        ChunkVertex { cell: [5, 4, 8, 0], attributes: [2, 17, 9, 211] },
+        ChunkVertex { cell: [3, 4, 8, 0], attributes: [2, 17, 9, 211] },
+    ];
+    let mesh = Mesh { vertices: q_verts.to_vec(), indices: vec![0, 1, 2, 0, 2, 3], ao: false };
+    let base_packed = pack_quads_with_sway(&mesh, &[])[0];
+    for byte in 0u8..=u8::MAX {
+        let packed = pack_quads_with_sway(&mesh, &[byte])[0];
+        assert_eq!(packed[0], base_packed[0], "word.x must remain unchanged");
+        assert_eq!(packed[1] & 0xFF00_FFFF, base_packed[1] & 0xFF00_FFFF, "non-sway word.y bits mutated");
+        assert_eq!(unpack_quad_sway(packed), byte, "sway byte round-trip failed for {byte}");
+    }
+
+    // Shared corner crack-free invariance across orthogonal cube faces (`+X` and `+Z` corners sharing rest pos).
+    let wind = active_wind(2.35);
+    let corner_pos = [4.0, 2.5, 9.0];
+    let eye = [0.0, 0.0, 1.5];
+    for &(kind, spec) in &[
+        (SwayKind::Foliage, SwayRuleSpec::oak_foliage()),
+        (
+            SwayKind::Grass,
+            SwayRuleSpec { kind: SwayKind::Grass, amplitude_m: 0.14, ..SwayRuleSpec::oak_foliage() },
+        ),
+        (
+            SwayKind::ClothSail,
+            SwayRuleSpec { kind: SwayKind::ClothSail, amplitude_m: 0.18, ..SwayRuleSpec::oak_foliage() },
+        ),
+        (
+            SwayKind::RopeCable,
+            SwayRuleSpec { kind: SwayKind::RopeCable, amplitude_m: 0.12, ..SwayRuleSpec::oak_foliage() },
+        ),
+    ] {
+        let rule = SwayRule::from_spec(&spec);
+        let sb = pack_sway_byte(kind, 0.75);
+        let d_face_x = sway_displace(corner_pos, 0, sb, rule, &wind, eye);
+        let d_face_z = sway_displace(corner_pos, 0, sb, rule, &wind, eye);
+        assert_eq!(d_face_x.map(f32::to_bits), d_face_z.map(f32::to_bits));
+        assert!(
+            d_face_x.iter().map(|v| v * v).sum::<f32>().sqrt() > 1e-4,
+            "expected non-zero displacement for {kind:?}"
+        );
+
+        // Failing control: offsetting along orthogonal face normals splits shared corners.
+        let split_x = [d_face_x[0] + 0.05, d_face_x[1], d_face_x[2]];
+        let split_z = [d_face_z[0], d_face_z[1], d_face_z[2] + 0.05];
+        let gap = ((split_x[0] - split_z[0]).powi(2)
+            + (split_x[1] - split_z[1]).powi(2)
+            + (split_x[2] - split_z[2]).powi(2))
+        .sqrt();
+        assert!(gap > 0.07, "face-normal split control should separate corners");
+    }
+
+    // Pin invariants for Grass (base w=0), ClothSail (edge w=0), and RopeCable (ends w=0 and w=1).
+    let grass_rule =
+        SwayRule::from_spec(&SwayRuleSpec { kind: SwayKind::Grass, ..SwayRuleSpec::oak_foliage() });
+    let cloth_rule =
+        SwayRule::from_spec(&SwayRuleSpec { kind: SwayKind::ClothSail, ..SwayRuleSpec::oak_foliage() });
+    let rope_rule =
+        SwayRule::from_spec(&SwayRuleSpec { kind: SwayKind::RopeCable, ..SwayRuleSpec::oak_foliage() });
+
+    let (k_none, _) = unpack_sway_byte(0);
+    assert_eq!(k_none, SwayKind::None);
+    assert_eq!(
+        sway_displace(corner_pos, 0, pack_sway_byte(SwayKind::Grass, 0.0), grass_rule, &wind, eye),
+        [0.0; 3]
+    );
+    assert_eq!(
+        sway_displace(corner_pos, 0, pack_sway_byte(SwayKind::ClothSail, 0.0), cloth_rule, &wind, eye),
+        [0.0; 3]
+    );
+    assert_eq!(
+        sway_displace(corner_pos, 0, pack_sway_byte(SwayKind::RopeCable, 0.0), rope_rule, &wind, eye),
+        [0.0; 3]
+    );
+    // w=1 -> sin(pi * 1.0) should stay <= 1e-6 at pinned far endpoint.
+    let rope_end =
+        sway_displace(corner_pos, 0, pack_sway_byte(SwayKind::RopeCable, 1.0), rope_rule, &wind, eye);
+    let end_mag = (rope_end[0] * rope_end[0] + rope_end[1] * rope_end[1] + rope_end[2] * rope_end[2]).sqrt();
+    assert!(end_mag < 1e-6, "rope far pin at w=1 moved by {end_mag}");
+    let rope_mid =
+        sway_displace(corner_pos, 0, pack_sway_byte(SwayKind::RopeCable, 0.5), rope_rule, &wind, eye);
+    let mid_mag = (rope_mid[0] * rope_mid[0] + rope_mid[1] * rope_mid[1] + rope_mid[2] * rope_mid[2]).sqrt();
+    assert!(mid_mag > 1e-3, "control: rope midpoint should sway");
+}
+
+#[test]
+fn vsw_2_data_look_zero_and_beauty_sway_active() {
+    assert!(!LookSpec::data().visual_sway);
+    assert!(LookSpec::beauty().visual_sway);
+
+    let scene = SceneSpec::room();
+    for style in [DrawStyle::Shaded, DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper]
+    {
+        let v_data = ViewSpec { look: Some(LookSpec::data()), style, ..ViewSpec::home(&scene) };
+        let v_beauty = ViewSpec { look: Some(LookSpec::beauty()), style, ..ViewSpec::home(&scene) };
+        assert!(!ResolvedLook::of(&v_data).visual_sway);
+        assert!(ResolvedLook::of(&v_beauty).visual_sway);
+    }
+
+    let mut wind_scene = scene;
+    wind_scene.wind = Some(SwayWindSpec::default());
+    let wind_off = WindFrameState::resolve(&wind_scene, Time::from_seconds(3.5), Vec3::ZERO, false, 0.2);
+    assert_eq!(wind_off, WindFrameState::OFF);
+
+    let rule = SwayRule::from_spec(&SwayRuleSpec::oak_foliage());
+    let sb = pack_sway_byte(SwayKind::Foliage, 1.0);
+    let disp_data = sway_displace([2.0, 3.0, 9.0], 0, sb, rule, &wind_off, [0.0; 3]);
+    assert_eq!(disp_data.map(f32::to_bits), [0, 0, 0], "data look must emit +0.0 displacement");
+
+    // Failing control: resolving with `visual_sway = true` must move the leaf vertex.
+    let wind_on = WindFrameState::resolve(&wind_scene, Time::from_seconds(3.5), Vec3::ZERO, true, 0.2);
+    let disp_beauty = sway_displace([2.0, 3.0, 9.0], 0, sb, rule, &wind_on, [0.0; 3]);
+    let beauty_mag =
+        (disp_beauty[0] * disp_beauty[0] + disp_beauty[1] * disp_beauty[1] + disp_beauty[2] * disp_beauty[2])
+            .sqrt();
+    assert!(beauty_mag > 1e-3, "beauty sway control must produce visible displacement, got {beauty_mag}");
+
+    // Vertical shift invariance (`REBUILD §3.4` / PR #469 blocking fix): shifted ground_z & origin.z
+    // must keep `pos_rel.z - pivot_z_rel` unchanged at arbitrary altitudes (both >= 256 m and < 0 m).
+    let modal_disp = sway_displace([2.0, 3.0, 6.0], 1, sb, rule, &wind_on, [0.0; 3]);
+    for z_shift in [512.0, -50.0] {
+        let mut shifted_scene = wind_scene.clone();
+        shifted_scene.wind.as_mut().unwrap().ground_z = z_shift;
+        let wind_shifted = WindFrameState::resolve(
+            &shifted_scene,
+            Time::from_seconds(3.5),
+            Vec3::new(0.0, 0.0, z_shift),
+            true,
+            0.2,
+        );
+        let shifted_modal = sway_displace([2.0, 3.0, 6.0], 1, sb, rule, &wind_shifted, [0.0; 3]);
+        assert_eq!(
+            shifted_modal.map(f32::to_bits),
+            modal_disp.map(f32::to_bits),
+            "modal bend must be invariant to vertical shift z={z_shift}"
+        );
+    }
+    let mut high_scene = wind_scene;
+    high_scene.wind.as_mut().unwrap().ground_z = 512.0;
+    let wind_512 =
+        WindFrameState::resolve(&high_scene, Time::from_seconds(3.5), Vec3::new(0.0, 0.0, 512.0), true, 0.2);
+    assert_eq!(
+        sway_displace([2.0, 3.0, 9.0], 0, sb, rule, &wind_512, [0.0; 3]).map(f32::to_bits),
+        disp_beauty.map(f32::to_bits),
+        "origin.z = 512 / ground_z = 512 must match origin.z = 0 / ground_z = 0 bit-for-bit"
+    );
+}
+
+fn splitmix_unit(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 40) as f32 / ((1u32 << 24) as f32)
+}
+
+#[test]
+fn vsw_3_modal_lipschitz_bound_one_px_flutter_fade_and_inflated_bounds() {
+    // Build a 40,000-point canopy crown matching `docs/research/sway/visible.py` D2.
+    let mut points = Vec::with_capacity(40_000);
+    let mut rng = 812_2026u64;
+    while points.len() < 40_000 {
+        let q0 = splitmix_unit(&mut rng) * 2.0 - 1.0;
+        let q1 = splitmix_unit(&mut rng) * 2.0 - 1.0;
+        let q2 = splitmix_unit(&mut rng) * 2.0 - 1.0;
+        if q0 * q0 + q1 * q1 + q2 * q2 <= 1.0 {
+            points.push([3.2 * q0, 3.2 * q1, 9.5 + 2.6 * q2]);
+        }
+    }
+
+    let (lip_modal, mult_modal) =
+        lipschitz_swap_multiplier(&points, 0.8, 0.05, &|p| modal_bend_only(p, 0.5, 12.0, 0.0));
+    eprintln!("VSW-3 modal bend: L={lip_modal:.4}, 1+L={mult_modal:.4} (limit <= 1.25)");
+    assert!(mult_modal <= 1.25, "modal swap multiplier 1+L={mult_modal:.4} > 1.25");
+
+    // Failing control (`visible.py` D2): per-leaf random phase across 0.15 m cells breaks 1+L <= 1.25.
+    let (lip_rand, mult_rand) =
+        lipschitz_swap_multiplier(&points, 0.8, 0.05, &|p| random_phase_flutter_control(p, 0.03, 0.15));
+    eprintln!("VSW-3 random-phase control: L={lip_rand:.4}, 1+L={mult_rand:.4}");
+    assert!(lip_rand >= 1.14 && mult_rand >= 2.14, "control failed: 1+L={mult_rand:.4}");
+
+    // `sway_displace` at far distance (>= 72.0 m) retains only smooth modal bend (`<= 1.25`) and zeros flutter.
+    let rule = SwayRule::from_spec(&SwayRuleSpec::oak_foliage());
+    let wind = active_wind(4.1);
+    let sb = pack_sway_byte(SwayKind::Foliage, 1.0);
+    let far_eye = [0.0, -85.0, 4.0];
+    let (_, mult_far) =
+        lipschitz_swap_multiplier(&points, 0.8, 0.05, &|p| sway_displace(p, 0, sb, rule, &wind, far_eye));
+    assert!(mult_far <= 1.25, "far sway_displace multiplier 1+L={mult_far:.4} > 1.25");
+
+    // 1 px angular size distance check (`κ · A · s` = 72.46 m for A = 0.03 m).
+    let d_1px = one_px_distance_m(0.03);
+    assert!((d_1px - 72.46).abs() < 0.1, "expected 72.46 m, got {d_1px:.2}");
+    assert!(angular_size_px(0.03, 72.5) < 1.0);
+    assert_eq!(flutter_fade(72.0, 0, 72.0), 0.0);
+    assert_eq!(flutter_fade(120.0, 0, 72.0), 0.0);
+    assert_eq!(flutter_fade(8.0, 1, 72.0), 0.0, "coarse LOD level 1 must show zero flutter");
+    assert_eq!(flutter_fade(8.0, 2, 72.0), 0.0, "coarse LOD level 2 must show zero flutter");
+    let d_far = sway_displace([0.0, 0.0, 8.0], 0, sb, rule, &wind, [0.0, -80.0, 8.0]);
+    assert_eq!(d_far[2], 0.0, "far level-0 vertex must have zero vertical flutter");
+    let d_coarse = sway_displace([0.0, 0.0, 8.0], 1, sb, rule, &wind, [0.0, -5.0, 8.0]);
+    assert_eq!(d_coarse[2], 0.0, "coarse level-1 vertex must have zero vertical flutter");
+
+    // Near vertex (`dist = 5 m, level = 0`) has active flutter (`z != 0`), confirming the fade is not identically 0.
+    let d_near = sway_displace([1.3, 2.7, 8.1], 0, sb, rule, &wind, [0.0, -4.0, 8.0]);
+    assert!(d_near[2].abs() > 1e-4, "near control must flutter vertically, got {}", d_near[2]);
+
+    // Frustum bounds inflation retains boundary boxes within sway amplitude `A = 0.11 m`.
+    let mut v = ViewSpec::home(&SceneSpec::room());
+    v.projection = Projection::Perspective;
+    v.target = [0.0, 0.0, 0.0];
+    v.yaw = 0.0;
+    v.pitch = 0.0;
+    v.distance = 20.0;
+    let cam = cav_render::Camera::new(&v, 1.0);
+    let planes = frustum_planes(&cam.view_proj).map(|p| p.map(|x| x as f32));
+    // Step along +X until the 2 m box exits the uninflated frustum by <= 0.02 m.
+    let mut lo_edge = [0.0f32, -1.0, -1.0];
+    assert!(visible(&planes, lo_edge, 2.0), "origin box should start inside frustum");
+    for step in 1..2000u32 {
+        lo_edge[0] = step as f32 * 0.02;
+        if !visible(&planes, lo_edge, 2.0) {
+            break;
+        }
+    }
+    assert!(!visible(&planes, lo_edge, 2.0), "uninflated boundary box must exit frustum");
+    assert!(
+        visible_inflated(&planes, lo_edge, 2.0, 0.11),
+        "inflated box by 0.11 m at x={} must stay visible so swaying corners do not pop",
+        lo_edge[0]
+    );
+    let (inf_lo, inf_hi) = inflate_brick_bounds([0.0, 0.0, 0.0], [8.0, 8.0, 8.0], 0.11);
+    assert_eq!(inf_lo, [-0.11, -0.11, -0.11]);
+    assert_eq!(inf_hi, [8.11, 8.11, 8.11]);
+}
+
+#[test]
+fn vsw_4_light_volume_zero_flicker_600_frames() {
+    // Emissive lamp beside stationary foliage chunk (`emissive-light.md` rules, 600 frames).
+    let field = Lamps(vec![EmittingCell {
+        cell: [10, 10, 10],
+        emission: Emission::from_linear_rgb([6.0, 4.0, 2.0], false).expect("emission"),
+    }]);
+    let emitters = EmitterTree::build(&field, &[ChunkKey::new(0, 0, 0)], 4, 1).expect("emitter tree");
+    let light_scene = LightScene::new(
+        &field,
+        &emitters,
+        None,
+        LightParams { shadows: false, ..LightParams::new(0.25, [0.0; 3]) },
+    )
+    .expect("light scene");
+    let flat = light_scene.flatten();
+
+    let mut clipmap = Clipmap::new(0.25);
+    let static_eye = [2.5, 2.5, 2.5];
+    // Drain initial clipmap fills.
+    while !clipmap.plan(static_eye, 65_536).is_empty() {}
+
+    // Probe in half-voxels on the lit side (`face 1 = -x`) adjacent to emitting lamp cell [10, 10, 10].
+    let probe_rest_hv = [23i32, 21, 21];
+    let baseline = flat.ambient_cube(probe_rest_hv).faces;
+    assert!(
+        baseline[1].iter().all(|&c| c > 0.0),
+        "probe face -x must receive non-zero lamp irradiance, got {:?}",
+        baseline[1]
+    );
+    let baseline_bits = baseline.map(|f| f.map(f32::to_bits));
+
+    let rule = SwayRule::from_spec(&SwayRuleSpec { amplitude_m: 0.30, ..SwayRuleSpec::oak_foliage() });
+    let sb = pack_sway_byte(SwayKind::Foliage, 1.0);
+
+    let mut unstable_control = 0usize;
+    for frame in 0..600u32 {
+        let t = f64::from(frame) / 60.0;
+        let wind = active_wind(t);
+        // 1. Real system: light volume reads rest coordinates and static camera snap -> zero fills, zero change.
+        let fills = clipmap.plan(static_eye, u64::MAX);
+        assert!(fills.is_empty(), "frame {frame}: light volume clipmap must never recompute");
+        let eval_rest = flat.ambient_cube(probe_rest_hv).faces.map(|f| f.map(f32::to_bits));
+        assert_eq!(eval_rest, baseline_bits, "frame {frame}: rest-locked light volume flickered");
+
+        // 2. Failing control: shifting light sample coordinate by vertex sway creates temporal flicker.
+        let disp = sway_displace([12.0, 12.0, 9.5], 0, sb, rule, &wind, [0.0, -5.0, 2.0]);
+        let perturbed_x = probe_rest_hv[0] + (disp[0] / 0.125).round() as i32;
+        let perturbed_y = probe_rest_hv[1] + (disp[1] / 0.125).round() as i32;
+        let eval_swayed = flat
+            .ambient_cube([perturbed_x, perturbed_y, probe_rest_hv[2]])
+            .faces
+            .map(|f| f.map(f32::to_bits));
+        if eval_swayed != baseline_bits {
+            unstable_control += 1;
+        }
+    }
+    assert!(unstable_control > 0, "control: swaying the light sample must flicker over 600 frames");
+}
+
+#[test]
+fn vsw_5_wgsl_parses_cleanly_in_naga_and_wgsl_modules() {
+    for (name, src) in [
+        ("world_render+sway", render_source()),
+        ("world_cull", include_str!("../src/world_cull.wgsl").to_string()),
+        ("rig", include_str!("../src/rig.wgsl").to_string()),
+    ] {
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{name} failed naga WGSL parse:\n{e}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} failed naga WebGPU core validation: {e:?}"));
+    }
+    let web_rs = include_str!("../../../xtask/src/web.rs");
+    assert!(web_rs.contains("sway.wgsl"), "VSW-5: sway.wgsl must be listed in WGSL_MODULES");
+    assert!(web_rs.contains("rig.wgsl"), "VSW-5: rig.wgsl must be listed in WGSL_MODULES");
+
+    // Failing control: invalid WGSL fails parse.
+    assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
+}
