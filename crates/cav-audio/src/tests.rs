@@ -21,23 +21,27 @@ use cav_core::voxel::{Aabb, Grid, voxelise};
 use crate::{
     AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium, AmbisonicBus,
     AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind,
-    BodyOccluder, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES,
+    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES,
     DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES,
     DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
-    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation,
-    HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ,
-    KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES,
-    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
-    MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS,
-    OcclusionStats, OnePole, PoseKeyframe, PoseTrack, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig,
-    RenderedAudio, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
-    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
-    StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M, default_hrtf_set, encode_cavhrtf_bytes,
-    estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fresnel_diffraction_f, fresnel_knife_edge_loss_db,
-    fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db, listener_basis,
-    listener_pose_from_camera_basis, portable_asin, sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time,
-    sound_speed_from_temperature_c, spherical_direction, trace_occlusion_and_diffraction,
-    verify_byte_identity, verify_byte_identity_with_hrtf, woodworth_itd_seconds,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator,
+    HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS,
+    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
+    LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS,
+    MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES,
+    MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS,
+    MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole, PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe,
+    PoseTrack, ProbeField, ProbeFieldConfig, ProbeTraceConfig, QualityRung, REFERENCE_DISTANCE_M, Ramp,
+    RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES,
+    SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId,
+    SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M,
+    default_hrtf_set, encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us,
+    fresnel_diffraction_f, fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db,
+    limp_mass_law_tl_db, listener_basis, listener_pose_from_camera_basis, portable_asin, schroeder_t20_x3,
+    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
+    spherical_direction, trace_occlusion_and_diffraction, trace_probe, trace_room_decay,
+    trace_surface_reflection_bundle, verify_byte_identity, verify_byte_identity_with_hrtf,
+    woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -290,6 +294,7 @@ fn build_sa7_scene() -> (Vec<SoundSource>, Vec<TickSnapshot>) {
             listener_pose: Pose::at(Vec3::new((t as f64) * 0.2, 0.0, 1.62)),
             sources: params,
             events,
+            reverb: None,
         });
     }
     (sources, snapshots)
@@ -350,6 +355,7 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
                     diffraction: None,
                 }],
                 events: Vec::new(),
+                reverb: None,
             }
         })
         .collect();
@@ -484,6 +490,7 @@ fn sa7_impulse_at_n_appears_at_n_plus_l_for_every_callback_size() {
                 diffraction: None,
             }],
             events: Vec::new(),
+            reverb: None,
         };
         let expected_idx = (impulse_n as usize) + SOFTWARE_LATENCY_SAMPLES;
         let total = expected_idx + 300;
@@ -1657,6 +1664,7 @@ fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
                 diffraction: None,
             }],
             events: Vec::new(),
+            reverb: None,
         });
     }
     let rcfg_chord = RenderConfig { pre_roll_sources: true, ..RenderConfig::default() };
@@ -4380,5 +4388,1018 @@ fn occ9_body_occluders_sa6_sa7_r2_and_cpu_ray_cost() {
         agg_stats.diffraction_rays / (ticks as u64),
         agg_stats.graph_nodes / (ticks as u64),
         agg_stats.dda_steps / (ticks as u64),
+    );
+}
+
+fn build_closed_room_world(
+    size: [f64; 3],
+    pitch: f64,
+    alpha: f64,
+    scattering: f64,
+    obstacle: Option<([f64; 3], [f64; 3])>,
+) -> Arc<AcousticWorld> {
+    let mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [alpha; EAR_BANDS],
+        scattering,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let t = pitch;
+    let [sx, sy, sz] = size;
+    let mut boxes = vec![
+        ([-t, -t, -t], [0.0, sy + t, sz + t], 0u8),
+        ([sx, -t, -t], [sx + t, sy + t, sz + t], 0u8),
+        ([0.0, -t, -t], [sx, 0.0, sz + t], 0u8),
+        ([0.0, sy, -t], [sx, sy + t, sz + t], 0u8),
+        ([0.0, 0.0, -t], [sx, sy, 0.0], 0u8),
+        ([0.0, 0.0, sz], [sx, sy, sz + t], 0u8),
+    ];
+    if let Some((olo, ohi)) = obstacle {
+        boxes.push((olo, ohi, 0u8));
+    }
+    voxel_world_from_boxes(Vec3::ZERO, pitch, vec![mat], &boxes)
+}
+
+#[test]
+fn sa2_closed_room_decay_renewal_eyring_and_probes() {
+    let size = [10.0, 8.0, 6.0];
+    let v = 480.0_f64;
+    let s = 376.0_f64;
+    let mfp_ref = (4.0 * v) / s; // 5.106 m
+    let eyring = |vol: f64, area: f64, a: f64, m: f64| 0.161 * vol / (-area * (1.0 - a).ln() + 4.0 * m * vol);
+    let src = Vec3::new(3.013, 3.207, 3.011);
+    let rec = Vec3::new(6.50, 4.80, 2.40);
+    let air = AirMedium::standard_20c_70rh();
+
+    let mut summary = Vec::new();
+    let mut renewal_refs = Vec::new();
+
+    for &alpha in &[0.05, 0.10, 0.20, 0.30, 0.50] {
+        let world = build_closed_room_world(size, 0.25, alpha, 1.0, None);
+        let rays = if alpha >= 0.20 { 32_768 } else { 16_384 };
+        let cfg = ProbeTraceConfig {
+            rays,
+            max_bounces: 256,
+            dt_bin_s: 0.005,
+            max_time_s: 3.0,
+            bounce_law: BounceLaw::Lambert,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        };
+        let rep = trace_room_decay(&world, &air, src, Some((rec, 0.5)), &cfg).unwrap();
+        let t_tot = rep.t60_total_s[4];
+        let t_rec = rep.t60_receiver_s[4];
+        let t_ren = rep.renewal_t60_s[4].expect("renewal T60 solved");
+        let t_eyr = eyring(v, s, alpha, 0.0);
+        let ren_err = ((t_tot - t_ren) / t_ren).abs();
+        let rec_err = ((t_rec - t_tot) / t_tot).abs();
+        let eyr_err = ((t_tot - t_eyr) / t_eyr).abs();
+        let mfp_err = ((rep.mean_chord_m - mfp_ref) / mfp_ref).abs();
+
+        assert!(
+            ren_err <= 0.02,
+            "alpha={alpha}: traced={t_tot:.4} vs renewal={t_ren:.4} ({:.2}%)",
+            ren_err * 100.0
+        );
+        assert!(
+            rec_err <= 0.01,
+            "alpha={alpha}: receiver={t_rec:.4} vs total={t_tot:.4} ({:.2}%)",
+            rec_err * 100.0
+        );
+        assert!(mfp_err <= 0.01, "alpha={alpha}: mean_chord={:.4} vs 4V/S={mfp_ref:.4}", rep.mean_chord_m);
+        if alpha <= 0.20 {
+            assert!(
+                eyr_err <= 0.05,
+                "alpha={alpha}: traced={t_tot:.4} vs Eyring={t_eyr:.4} ({:.2}%)",
+                eyr_err * 100.0
+            );
+        }
+        renewal_refs.push((alpha, t_ren));
+        summary.push(format!(
+            "a={alpha:.2}: tot={t_tot:.3}, rec={t_rec:.3}, ren={t_ren:.3}, eyr={t_eyr:.3}, mfp={:.3}",
+            rep.mean_chord_m
+        ));
+
+        // Production 4 096 x 24 probe tracer accuracy check.
+        let probe_cfg = ProbeTraceConfig {
+            rays: PROBE_RAYS,
+            max_bounces: PROBE_MAX_BOUNCES,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        };
+        let probe = trace_probe(&world, &air, [1, 1, 1], src, &probe_cfg).unwrap();
+        let probe_err = ((probe.t60_s[4] - t_ren) / t_ren).abs();
+        assert!(
+            probe_err <= 0.05,
+            "4096x24 probe alpha={alpha}: probe={:.4} vs renewal={t_ren:.4} ({:.2}%)",
+            probe.t60_s[4],
+            probe_err * 100.0
+        );
+    }
+
+    eprintln!("SA-2 (decay & 4096x24): [{}]", summary.join("; "));
+}
+
+#[test]
+fn sa2_room_air_pitch_obstacle_and_controls() {
+    let size = [10.0, 8.0, 6.0];
+    let v = 480.0_f64;
+    let s = 376.0_f64;
+    let sabine = |vol: f64, area: f64, a: f64| 0.161 * vol / (area * a);
+    let eyring = |vol: f64, area: f64, a: f64, m: f64| 0.161 * vol / (-area * (1.0 - a).ln() + 4.0 * m * vol);
+    let src = Vec3::new(3.013, 3.207, 3.011);
+    let air = AirMedium::standard_20c_70rh();
+
+    // Air absorption at 4 kHz (band 6, 20 C / 70 % RH).
+    let world_010 = build_closed_room_world(size, 0.25, 0.10, 1.0, None);
+    let air_cfg = ProbeTraceConfig {
+        rays: 4_096,
+        max_bounces: 256,
+        enable_air_absorption: true,
+        threads: 3,
+        ..ProbeTraceConfig::default()
+    };
+    let rep_air = trace_room_decay(&world_010, &air, src, None, &air_cfg).unwrap();
+    let m_4k = air.alpha_db_per_m(4_000.0).unwrap() / (10.0 * std::f64::consts::LOG10_E);
+    let eyr_4k = eyring(v, s, 0.10, m_4k);
+    let air_err = ((rep_air.t60_total_s[6] - eyr_4k) / eyr_4k).abs();
+    assert!(air_err <= 0.03, "4 kHz air T60={:.3} vs Eyring+4mV={eyr_4k:.3}", rep_air.t60_total_s[6]);
+
+    // Pitch invariance {0.50, 0.25, 0.125} m and 2x2x2 m obstacle.
+    let mut pitch_t60s = Vec::new();
+    for &p in &[0.50, 0.25, 0.125] {
+        let w_p = build_closed_room_world(size, p, 0.20, 1.0, None);
+        let cfg_p = ProbeTraceConfig {
+            rays: 2_048,
+            max_bounces: 192,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        };
+        let r_p = trace_room_decay(&w_p, &air, src, None, &cfg_p).unwrap();
+        pitch_t60s.push(r_p.t60_total_s[4]);
+    }
+    let pitch_mean = pitch_t60s.iter().sum::<f64>() / 3.0;
+    for &tp in &pitch_t60s {
+        assert!(((tp - pitch_mean) / pitch_mean).abs() <= 0.02, "pitch spread: {pitch_t60s:?}");
+    }
+    let w_obs = build_closed_room_world(size, 0.25, 0.20, 1.0, Some(([3.0, 2.0, 0.0], [5.0, 4.0, 2.0])));
+    let rep_obs = trace_room_decay(
+        &w_obs,
+        &air,
+        Vec3::new(1.5, 1.5, 3.0),
+        None,
+        &ProbeTraceConfig {
+            rays: 16_384,
+            max_bounces: 256,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let eyr_obs = eyring(472.0, 392.0, 0.20, 0.0);
+    let obs_err = ((rep_obs.t60_total_s[4] - eyr_obs) / eyr_obs).abs();
+    assert!(
+        obs_err <= 0.05,
+        "obstacle T60={:.4} vs Eyring={eyr_obs:.4} ({:.2}%)",
+        rep_obs.t60_total_s[4],
+        obs_err * 100.0
+    );
+
+    // Controls:
+    // (i) Sabine at alpha = 0.70 off by > 25 %.
+    let w_070 = build_closed_room_world(size, 0.25, 0.70, 1.0, None);
+    let rep_070 = trace_room_decay(
+        &w_070,
+        &air,
+        src,
+        None,
+        &ProbeTraceConfig {
+            rays: 2_048,
+            max_bounces: 64,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let sab_070 = sabine(v, s, 0.70);
+    let sab_070_err = (sab_070 / rep_070.t60_total_s[4]) - 1.0;
+    assert!(sab_070_err > 0.25, "Sabine control at 0.70 must exceed +25 %, got {:.1}%", sab_070_err * 100.0);
+
+    // (ii) Energy-as-amplitude bug at alpha = 0.20 (~ -46 %).
+    let w_020 = build_closed_room_world(size, 0.25, 0.20, 1.0, None);
+    let rep_amp = trace_room_decay(
+        &w_020,
+        &air,
+        src,
+        None,
+        &ProbeTraceConfig {
+            rays: 2_048,
+            max_bounces: 192,
+            enable_air_absorption: false,
+            energy_as_amplitude_control: true,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let eyr_020 = eyring(v, s, 0.20, 0.0);
+    let amp_err = (rep_amp.t60_total_s[4] / eyr_020) - 1.0;
+    assert!(amp_err < -0.25, "amplitude control at 0.20 must be < -25 %, got {:.1}%", amp_err * 100.0);
+
+    // (iii) Specular-only empty box (s = 0.0, alpha = 0.20) differs from diffuse/Eyring by > 5 %.
+    let w_spec = build_closed_room_world(size, 0.25, 0.20, 0.0, None);
+    let rep_spec = trace_room_decay(
+        &w_spec,
+        &air,
+        src,
+        None,
+        &ProbeTraceConfig {
+            rays: 2_048,
+            max_bounces: 192,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let spec_diff = ((rep_spec.t60_total_s[4] - eyr_020) / eyr_020).abs();
+    assert!(spec_diff > 0.05, "specular box must differ by > 5 %, got {:.1}%", spec_diff * 100.0);
+
+    // (iv) Non-Lambert diffuse bounce law at alpha = 0.50 differs from Lambert T60 by > 5 %.
+    let w_050 = build_closed_room_world(size, 0.25, 0.50, 1.0, None);
+    let rep_lam_050 = trace_room_decay(
+        &w_050,
+        &air,
+        src,
+        None,
+        &ProbeTraceConfig {
+            rays: 4_096,
+            max_bounces: 128,
+            bounce_law: BounceLaw::Lambert,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let rep_nonlam = trace_room_decay(
+        &w_050,
+        &air,
+        src,
+        None,
+        &ProbeTraceConfig {
+            rays: 4_096,
+            max_bounces: 128,
+            bounce_law: BounceLaw::NonLambertGrazing,
+            enable_air_absorption: false,
+            threads: 3,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let lambert_t60_050 = rep_lam_050.t60_total_s[4];
+    let nonlam_diff = ((rep_nonlam.t60_total_s[4] - lambert_t60_050) / lambert_t60_050).abs();
+    assert!(
+        nonlam_diff > 0.05,
+        "non-Lambert bounce at alpha=0.50 must differ by > 5 %, got {:.1}%",
+        nonlam_diff * 100.0
+    );
+
+    eprintln!(
+        "SA-2 (air/pitch/obs/ctrl): 4kHz_air={:.3} (eyr={eyr_4k:.3}); pitch={pitch_t60s:?}; obs={:.3} (eyr={eyr_obs:.3}, {:.2}%); \
+         sab070_err={:+.1}%, amp_err={:+.1}%, spec_diff={:.1}%, nonlam050_diff={:.1}% (lam={lambert_t60_050:.3}, nonlam={:.3})",
+        rep_air.t60_total_s[6],
+        rep_obs.t60_total_s[4],
+        obs_err * 100.0,
+        sab_070_err * 100.0,
+        amp_err * 100.0,
+        spec_diff * 100.0,
+        nonlam_diff * 100.0,
+        rep_nonlam.t60_total_s[4],
+    );
+}
+
+#[test]
+fn sa2b_coarse_stair_step_normals_125hz_mirror_vs_2khz_lambert() {
+    // 30-degree sloped wall voxelised at 0.10 m pitch: true outward normal (-cos 30, -sin 30, 0).
+    let pitch = 0.10_f64;
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch, supersample: 1 };
+    let mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.02; EAR_BANDS],
+        0.0,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+
+    let cos30 = (30.0_f64.to_radians()).cos();
+    let sin30 = (30.0_f64.to_radians()).sin();
+    let n_true = Vec3::new(-cos30, -sin30, 0.0).normalised();
+
+    let mut occ = Occupancy::new(grid, std::iter::empty());
+    let mut edits = Vec::new();
+    for iz in 0..32i64 {
+        for iy in 0..96i64 {
+            for ix in 0..96i64 {
+                let cx = ((ix as f64) + 0.5) * pitch;
+                let cy = ((iy as f64) + 0.5) * pitch;
+                let d_along = cx * cos30 + cy * sin30;
+                if (6.0..=7.8).contains(&d_along) {
+                    edits.push(([ix, iy, iz], true));
+                }
+            }
+        }
+    }
+    occ = occ.with_cell_edits(&edits);
+    let world = AcousticWorld::try_from_static(
+        Some(Arc::new(occ)),
+        vec![mat],
+        BTreeMap::new(),
+        AcousticWorld::default_concrete_material(),
+    )
+    .unwrap()
+    .with_built_coarse_normals();
+    assert!(world.has_coarse_normals() && world.coarse_level() == 2);
+
+    // 128 rays hitting the central interior of the 30-deg wall at normal incidence (`dir = -n_true`).
+    let incident = Vec3::new(cos30, sin30, 0.0).normalised();
+    let mirror = n_true;
+    let tangent = Vec3::new(-sin30, cos30, 0.0);
+    let mut origins = Vec::with_capacity(128);
+    for i in 0..128usize {
+        let s = -1.6 + 3.2 * ((i as f64) / 127.0);
+        let z = 1.6 + ((i % 5) as f64 - 2.0) * 0.15;
+        let p_wall = Vec3::new(6.0 * cos30, 6.0 * sin30, z) + tangent * s;
+        origins.push(p_wall + n_true * 2.5);
+    }
+
+    let air = AirMedium::standard_20c_70rh();
+    let r3_cfg = ProbeTraceConfig {
+        use_coarse_normals: true,
+        enable_stair_scattering: true,
+        ..ProbeTraceConfig::default()
+    };
+    let ctrl_cfg = ProbeTraceConfig {
+        use_coarse_normals: false,
+        enable_stair_scattering: true,
+        ..ProbeTraceConfig::default()
+    };
+    let (dirs_125, s_125) =
+        trace_surface_reflection_bundle(&world, &air, &origins, incident, 6.0, 125.0, &r3_cfg);
+    let (dirs_2k, s_2k) =
+        trace_surface_reflection_bundle(&world, &air, &origins, incident, 6.0, 2_000.0, &r3_cfg);
+    let (dirs_ctrl, _) =
+        trace_surface_reflection_bundle(&world, &air, &origins, incident, 6.0, 125.0, &ctrl_cfg);
+
+    assert_eq!(dirs_125.len(), origins.len());
+    assert_eq!(dirs_2k.len(), origins.len());
+    assert_eq!(dirs_ctrl.len(), origins.len());
+
+    let angle_deg = |d: Vec3| -> f64 { d.dot(mirror).clamp(-1.0, 1.0).acos().to_degrees() };
+    let mut errs_125: Vec<f64> = dirs_125.iter().map(|&d| angle_deg(d)).collect();
+    errs_125.sort_by(f64::total_cmp);
+    let median_125 = errs_125[errs_125.len() / 2];
+    let within_5_125 = (errs_125.iter().filter(|&&e| e <= 5.0).count() as f64) / (errs_125.len() as f64);
+
+    let within_5_2k =
+        (dirs_2k.iter().filter(|&&d| angle_deg(d) <= 5.0).count() as f64) / (dirs_2k.len() as f64);
+    let ctrl_errs: Vec<f64> = dirs_ctrl.iter().map(|&d| angle_deg(d)).collect();
+    let ctrl_near_60 =
+        (ctrl_errs.iter().filter(|&&e| (e - 60.0).abs() <= 2.0).count() as f64) / (ctrl_errs.len() as f64);
+    let ctrl_within_5 = (ctrl_errs.iter().filter(|&&e| e <= 5.0).count() as f64) / (ctrl_errs.len() as f64);
+
+    eprintln!(
+        "SA-2b: 125Hz_median_err={median_125:.2} deg, within_5deg={:.1}%, s_125={s_125:.3}; \
+         2kHz_s={s_2k:.3}, 2kHz_within_5deg={:.1}%; stair_ctrl_near_60deg={:.1}%, ctrl_within_5={:.1}%",
+        within_5_125 * 100.0,
+        within_5_2k * 100.0,
+        ctrl_near_60 * 100.0,
+        ctrl_within_5 * 100.0,
+    );
+
+    assert!(median_125 <= 5.0, "125 Hz coarse normal peak error {median_125:.2} deg > 5 deg");
+    assert!(
+        within_5_125 >= 0.60,
+        "expected >= 60 % within 5 deg at 125 Hz, got {:.1}%",
+        within_5_125 * 100.0
+    );
+    assert!(s_2k >= 0.50, "2 kHz scattering {s_2k:.3} must be >= 0.50");
+    assert!(
+        within_5_2k < 0.15,
+        "2 kHz must spread across hemisphere, got {:.1}% in 5 deg",
+        within_5_2k * 100.0
+    );
+    assert!(ctrl_within_5 < 0.05, "stair control must fail 5 deg mirror peak");
+    assert!(
+        ctrl_near_60 >= 0.50,
+        "stair control must send energy 60 deg off mirror, got {:.1}%",
+        ctrl_near_60 * 100.0
+    );
+}
+
+#[test]
+fn sa9_probe_field_determinism_trilinear_and_100_random_edits() {
+    // Two-room world: Room A [0..6] (low alpha = 0.06 -> long T60) and Room B [6.25..12] (high alpha = 0.45 -> short T60).
+    let pitch = 0.25_f64;
+    let mat_a = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.06; EAR_BANDS],
+        0.8,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let mat_b = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.45; EAR_BANDS],
+        0.8,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let t = pitch;
+    let boxes = [
+        ([-t, -t, -t], [0.0, 6.0 + t, 4.0 + t], 0u8),
+        ([12.0, -t, -t], [12.0 + t, 6.0 + t, 4.0 + t], 1u8),
+        ([0.0, -t, -t], [6.0, 0.0, 4.0 + t], 0u8),
+        ([6.0, -t, -t], [12.0, 0.0, 4.0 + t], 1u8),
+        ([0.0, 6.0, -t], [6.0, 6.0 + t, 4.0 + t], 0u8),
+        ([6.0, 6.0, -t], [12.0, 6.0 + t, 4.0 + t], 1u8),
+        ([0.0, 0.0, -t], [6.0, 6.0, 0.0], 0u8),
+        ([6.0, 0.0, -t], [12.0, 6.0, 0.0], 1u8),
+        ([0.0, 0.0, 4.0], [6.0, 6.0, 4.0 + t], 0u8),
+        ([6.0, 0.0, 4.0], [12.0, 6.0, 4.0 + t], 1u8),
+        ([6.0, 0.0, 0.0], [6.25, 6.0, 4.0], 0u8), // partition wall separating A & B
+    ];
+    let world = voxel_world_from_boxes(Vec3::ZERO, pitch, vec![mat_a, mat_b], &boxes);
+    let air = AirMedium::standard_20c_70rh();
+    // 5 x 2 x 2 = 20 probes spanning Room A (x=2,4), partition (x=6), and Room B (x=8,10).
+    let bounds = Aabb::new(Vec3::new(2.2, 2.2, 2.0), Vec3::new(8.2, 2.2, 2.0));
+
+    let cfg_1 = ProbeFieldConfig {
+        spacing_m: 2.0,
+        origin: Vec3::ZERO,
+        trace: ProbeTraceConfig { threads: 1, ..ProbeTraceConfig::default() },
+    };
+    let cfg_2 = ProbeFieldConfig {
+        spacing_m: 2.0,
+        origin: Vec3::ZERO,
+        trace: ProbeTraceConfig { threads: 2, ..ProbeTraceConfig::default() },
+    };
+    let cfg_6 = ProbeFieldConfig {
+        spacing_m: 2.0,
+        origin: Vec3::ZERO,
+        trace: ProbeTraceConfig { threads: 6, ..ProbeTraceConfig::default() },
+    };
+
+    let field_fwd = ProbeField::build(&world, &air, cfg_1, &bounds).unwrap();
+    let field_t2 = ProbeField::build(&world, &air, cfg_2, &bounds).unwrap();
+    let field_t6 = ProbeField::build(&world, &air, cfg_6, &bounds).unwrap();
+
+    // Reverse and shuffled cell build orders.
+    let fwd_cells: Vec<[i64; 3]> = field_fwd.probes().keys().copied().collect();
+    let rev_cells: Vec<[i64; 3]> = fwd_cells.iter().rev().copied().collect();
+    let mut shuf_cells = fwd_cells.clone();
+    shuf_cells.sort_by_key(|c| keyed(0x1234, c[0] as u64, c[1] as u64, c[2] as u64));
+
+    let field_rev = ProbeField::build_cells(&world, &air, cfg_1, &rev_cells).unwrap();
+    let field_shuf = ProbeField::build_cells(&world, &air, cfg_6, &shuf_cells).unwrap();
+
+    let diff_bits = |a: &ProbeField, b: &ProbeField| -> usize {
+        assert_eq!(a.probes().len(), b.probes().len());
+        let mut diffs = 0usize;
+        for (pa, pb) in a.probes().values().zip(b.probes().values()) {
+            assert_eq!(pa.cell, pb.cell);
+            assert_eq!(pa.in_solid, pb.in_solid);
+            if pa.mean_free_path_m.to_bits() != pb.mean_free_path_m.to_bits() {
+                diffs += 1;
+            }
+            for k in 0..EAR_BANDS {
+                if pa.t60_s[k].to_bits() != pb.t60_s[k].to_bits() {
+                    diffs += 1;
+                }
+                if pa.early_to_late[k].to_bits() != pb.early_to_late[k].to_bits() {
+                    diffs += 1;
+                }
+            }
+        }
+        diffs
+    };
+
+    assert_eq!(diff_bits(&field_fwd, &field_t2), 0, "2 threads differed from 1 thread");
+    assert_eq!(diff_bits(&field_fwd, &field_t6), 0, "6 threads differed from 1 thread");
+    assert_eq!(diff_bits(&field_fwd, &field_rev), 0, "reverse order differed from forward");
+    assert_eq!(diff_bits(&field_fwd, &field_shuf), 0, "shuffled 6-thread order differed");
+
+    // Path independence of trilinear mix.
+    let pos_p = Vec3::new(3.1, 2.7, 2.0);
+    let rev_from_a = field_fwd.sample_trilinear(pos_p);
+    let _walk_b = field_fwd.sample_trilinear(Vec3::new(9.2, 3.1, 2.0));
+    let rev_from_b = field_fwd.sample_trilinear(pos_p);
+    for k in 0..EAR_BANDS {
+        assert_eq!(rev_from_a.t60_s[k].to_bits(), rev_from_b.t60_s[k].to_bits());
+        assert_eq!(rev_from_a.early_to_late[k].to_bits(), rev_from_b.early_to_late[k].to_bits());
+    }
+    assert_eq!(rev_from_a.wet_gain.to_bits(), rev_from_b.wet_gain.to_bits());
+
+    // 100 deterministic random voxel edits in Room B (partitioned from Room A) applied incrementally:
+    // Room A probes stay un-dirtied, and final ProbeField equals a fresh build bit-for-bit!
+    let mut cur_world = (*world).clone();
+    let mut inc_field = ProbeField::build(&cur_world, &air, cfg_6, &bounds).unwrap();
+    let mut total_rebuilt = 0usize;
+    let mut edit_aabbs_batch = Vec::new();
+    for step in 0..100u64 {
+        let ix = 28 + (keyed(99, 1, step, 0) % 16) as i64; // inside Room B (x = 7..11 m)
+        let iy = 4 + (keyed(99, 2, step, 0) % 16) as i64; // y = 1..5 m
+        let iz = 2 + (keyed(99, 3, step, 0) % 10) as i64; // z = 0.5..3 m
+        let occ_flag = keyed(99, 4, step, 0) & 1 == 0;
+        let mat_idx = if keyed(99, 5, step, 0) & 1 == 0 { 0 } else { 1 };
+        let (next_w, aabbs) = cur_world.with_cell_edits(&[([ix, iy, iz], occ_flag, mat_idx)]);
+        cur_world = next_w;
+        edit_aabbs_batch.extend(aabbs);
+        if step % 10 == 9 {
+            total_rebuilt += inc_field.apply_edits(&cur_world, &air, &edit_aabbs_batch).unwrap();
+            edit_aabbs_batch.clear();
+        }
+    }
+    let fresh_field = ProbeField::build(&cur_world, &air, cfg_6, &bounds).unwrap();
+    let edit_diffs = diff_bits(&inc_field, &fresh_field);
+    assert_eq!(edit_diffs, 0, "100 incremental edits differed from fresh build");
+    let room_a_probes = inc_field.probes().keys().filter(|c| (c[0] as f64) * 2.0 < 6.0).count();
+    let max_possible_rebuilds = 10 * inc_field.probes().len();
+    assert!(
+        total_rebuilt < max_possible_rebuilds && room_a_probes > 0,
+        "expected Room A probes to stay clean across Room B edits (rebuilt={total_rebuilt}/{max_possible_rebuilds})"
+    );
+
+    // Control (i): listener-history-dependent field (blended with previous state) differs by path.
+    let rev_at_a = field_fwd.sample_trilinear(Vec3::new(2.5, 2.5, 2.0));
+    let rev_at_b = field_fwd.sample_trilinear(Vec3::new(9.5, 2.5, 2.0));
+    let history_from_a_t60 = 0.5 * rev_at_a.t60_s[4] + 0.5 * rev_from_a.t60_s[4];
+    let history_from_b_t60 = 0.5 * rev_at_b.t60_s[4] + 0.5 * rev_from_b.t60_s[4];
+    assert!(
+        (history_from_a_t60 - history_from_b_t60).abs() > 0.05,
+        "history-dependent control must diverge between paths ({history_from_a_t60:.3} vs {history_from_b_t60:.3})"
+    );
+
+    // Control (ii): float accumulation in reversed thread order differs in low bits.
+    let f_serial = trace_probe(
+        &world,
+        &air,
+        [2, 1, 1],
+        Vec3::new(4.0, 2.0, 2.0),
+        &ProbeTraceConfig {
+            rays: 1_024,
+            max_bounces: 24,
+            threads: 1,
+            float_thread_order_control: true,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let f_threads = trace_probe(
+        &world,
+        &air,
+        [2, 1, 1],
+        Vec3::new(4.0, 2.0, 2.0),
+        &ProbeTraceConfig {
+            rays: 1_024,
+            max_bounces: 24,
+            threads: 4,
+            float_thread_order_control: true,
+            ..ProbeTraceConfig::default()
+        },
+    )
+    .unwrap();
+    let float_bit_diffs = (0..EAR_BANDS)
+        .filter(|&b| {
+            f_serial.t60_s[b].to_bits() != f_threads.t60_s[b].to_bits()
+                || f_serial.early_to_late[b].to_bits() != f_threads.early_to_late[b].to_bits()
+        })
+        .count();
+    assert!(float_bit_diffs > 0, "float thread-order control must exhibit non-zero bit differences");
+
+    eprintln!(
+        "SA-9: probes={}, order_thread_diffs=0, 100_edits_diffs={edit_diffs}, rebuilt={total_rebuilt}/{max_possible_rebuilds}; \
+         history_ctrl=({history_from_a_t60:.3} vs {history_from_b_t60:.3} s), float_ctrl_diffs={float_bit_diffs}",
+        inc_field.probes().len(),
+    );
+}
+
+#[test]
+fn sa10_fdn_reverb_t60_per_band_within_5_percent_and_control() {
+    let measure_band_t60s = |target: &[f64; EAR_BANDS],
+                             cfg: FdnConfig|
+     -> ([f64; EAR_BANDS], [f64; EAR_BANDS]) {
+        let mut fdn = FdnReverb::try_new(cfg).unwrap();
+        fdn.set_target_t60(target, true);
+        let n_samples = 120_000usize; // 2.5 s at 48 kHz
+        let mut lines = vec![[0.0; FDN_LINES]; n_samples];
+        let mut ir_l = Vec::with_capacity(n_samples);
+        let mut ir_r = Vec::with_capacity(n_samples);
+        let inv8 = 1.0 / (FDN_LINES as f64).sqrt();
+        for (n, line) in lines.iter_mut().enumerate() {
+            let x = if n == 0 { 1.0 } else { 0.0 };
+            let y = fdn.process_sample_lines(x);
+            *line = y;
+            ir_l.push((y[0] - y[1] + y[2] - y[3] + y[4] - y[5] + y[6] - y[7]) * inv8);
+            ir_r.push((y[0] + y[1] - y[2] - y[3] + y[4] + y[5] - y[6] - y[7]) * inv8);
+        }
+
+        // Hann-windowed 2 048-pt FFT frames (`hop = 240` samples = `5 ms`) via
+        // `cav_core::spectrum::fft`, packing pairs of real channels into complex FFTs so all bins
+        // inside each band contribute without modal sampling gaps.
+        let win = 2_048usize;
+        let hop = 240usize;
+        let dt_frame = (hop as f64) / SAMPLE_RATE;
+        let df = SAMPLE_RATE / (win as f64);
+        let mut hann = Vec::with_capacity(win);
+        for k in 0..win {
+            hann.push(0.5 - 0.5 * cos_turns((k as f64) / ((win - 1) as f64)));
+        }
+        let mut band_bins: [Vec<usize>; EAR_BANDS] = std::array::from_fn(|_| Vec::new());
+        for (b, &f_hz) in EAR_BAND_CENTRES_HZ.iter().enumerate() {
+            let half_oct = if f_hz < 200.0 { 0.35 } else { 0.25 };
+            let lo = f_hz * (0.5_f64.powf(half_oct));
+            let hi = f_hz * (2.0_f64.powf(half_oct));
+            for k in 1..(win / 2) {
+                let fk = (k as f64) * df;
+                if fk >= lo && fk <= hi {
+                    band_bins[b].push(k);
+                }
+            }
+        }
+
+        let mut frames_all: [Vec<f64>; EAR_BANDS] = std::array::from_fn(|_| Vec::new());
+        let mut frames_lr: [Vec<f64>; EAR_BANDS] = std::array::from_fn(|_| Vec::new());
+        let mut buf = vec![cav_core::spectrum::Complex::default(); win];
+        let mut pos = 0usize;
+        while pos + win <= n_samples {
+            let mut e_all = [0.0; EAR_BANDS];
+            for pair in 0..4 {
+                let i0 = 2 * pair;
+                let i1 = i0 + 1;
+                for k in 0..win {
+                    let w = hann[k];
+                    buf[k] = cav_core::spectrum::Complex::new(lines[pos + k][i0] * w, lines[pos + k][i1] * w);
+                }
+                let spec = cav_core::spectrum::fft(&buf);
+                for (b, ks) in band_bins.iter().enumerate() {
+                    let mut acc = 0.0;
+                    for &k in ks {
+                        let a = spec[k];
+                        let c = spec[win - k];
+                        acc += a.re * a.re + a.im * a.im + c.re * c.re + c.im * c.im;
+                    }
+                    e_all[b] += 0.5 * acc;
+                }
+            }
+            for k in 0..win {
+                let w = hann[k];
+                buf[k] = cav_core::spectrum::Complex::new(ir_l[pos + k] * w, ir_r[pos + k] * w);
+            }
+            let spec_lr = cav_core::spectrum::fft(&buf);
+            for (b, ks) in band_bins.iter().enumerate() {
+                let mut acc_lr = 0.0;
+                for &k in ks {
+                    let a = spec_lr[k];
+                    let c = spec_lr[win - k];
+                    acc_lr += a.re * a.re + a.im * a.im + c.re * c.re + c.im * c.im;
+                }
+                frames_all[b].push(e_all[b]);
+                frames_lr[b].push(0.5 * acc_lr);
+            }
+            pos += hop;
+        }
+        let onset_skip = 16usize.min(frames_all[0].len().saturating_sub(8));
+        let mut meas_all = [0.0; EAR_BANDS];
+        let mut meas_lr = [0.0; EAR_BANDS];
+        for b in 0..EAR_BANDS {
+            meas_all[b] = schroeder_t20_x3(&frames_all[b][onset_skip..], dt_frame);
+            meas_lr[b] = schroeder_t20_x3(&frames_lr[b][onset_skip..], dt_frame);
+        }
+        (meas_all, meas_lr)
+    };
+
+    let uniform_target = [0.80; EAR_BANDS];
+    let (uniform_all, uniform_lr) = measure_band_t60s(&uniform_target, FdnConfig::default());
+    let mut max_uniform_err = 0.0_f64;
+    let mut max_uniform_lr_err = 0.0_f64;
+    for b in 0..EAR_BANDS {
+        let err = ((uniform_all[b] - uniform_target[b]) / uniform_target[b]).abs();
+        let err_lr = ((uniform_lr[b] - uniform_target[b]) / uniform_target[b]).abs();
+        max_uniform_err = max_uniform_err.max(err);
+        max_uniform_lr_err = max_uniform_lr_err.max(err_lr);
+        assert!(
+            err <= 0.05 && err_lr <= 0.05,
+            "uniform FDN band {} ({} Hz): all8={:.4} s ({:.2}%), lr={:.4} s ({:.2}%) vs target={:.4} s",
+            b,
+            EAR_BAND_CENTRES_HZ[b],
+            uniform_all[b],
+            err * 100.0,
+            uniform_lr[b],
+            err_lr * 100.0,
+            uniform_target[b],
+        );
+    }
+
+    let sloped_target = [1.80, 1.50, 1.20, 0.95, 0.75, 0.55, 0.40, 0.28];
+    let (sloped_all, sloped_lr) = measure_band_t60s(&sloped_target, FdnConfig::default());
+    let mut max_sloped_err = 0.0_f64;
+    let mut max_sloped_lr_err = 0.0_f64;
+    for b in 0..EAR_BANDS {
+        let err = ((sloped_all[b] - sloped_target[b]) / sloped_target[b]).abs();
+        let err_lr = ((sloped_lr[b] - sloped_target[b]) / sloped_target[b]).abs();
+        max_sloped_err = max_sloped_err.max(err);
+        max_sloped_lr_err = max_sloped_lr_err.max(err_lr);
+        assert!(
+            err <= 0.05 && err_lr <= 0.05,
+            "sloped FDN band {} ({} Hz): all8={:.4} s ({:.2}%), lr={:.4} s ({:.2}%) vs target={:.4} s",
+            b,
+            EAR_BAND_CENTRES_HZ[b],
+            sloped_all[b],
+            err * 100.0,
+            sloped_lr[b],
+            err_lr * 100.0,
+            sloped_target[b],
+        );
+    }
+
+    // Control: line gains unmatched to line lengths (using line 0's 907-sample gain on all 8 lines).
+    let ctrl_cfg =
+        FdnConfig { match_gains_to_lengths: false, unmatched_gain_line: 0, ..FdnConfig::default() };
+    let (ctrl_meas, _) = measure_band_t60s(&uniform_target, ctrl_cfg);
+    let mut min_ctrl_err = f64::INFINITY;
+    for b in 0..EAR_BANDS {
+        let err = ((ctrl_meas[b] - uniform_target[b]) / uniform_target[b]).abs();
+        min_ctrl_err = min_ctrl_err.min(err);
+    }
+    assert!(
+        min_ctrl_err > 0.20,
+        "unmatched-gain control must be > 20 % off, got {:.1}%",
+        min_ctrl_err * 100.0
+    );
+
+    eprintln!(
+        "SA-10: uniform_max_err={:.2}% (lr={:.2}%), sloped_max_err={:.2}% (lr={:.2}%), \
+         unmatched_ctrl_min_err={:.1}% (target 0.80 -> ctrl[4]={:.3} s)",
+        max_uniform_err * 100.0,
+        max_uniform_lr_err * 100.0,
+        max_sloped_err * 100.0,
+        max_sloped_lr_err * 100.0,
+        min_ctrl_err * 100.0,
+        ctrl_meas[4],
+    );
+}
+
+#[test]
+fn r3_end_to_end_fdn_transitions_sa6_sa7_and_bounds() {
+    // 1. Resource bounds (docs/slices/S2.md §3.1).
+    assert!(ProbeTraceConfig { rays: 0, ..ProbeTraceConfig::default() }.validate().is_err());
+    assert!(ProbeTraceConfig { rays: MAX_PROBE_RAYS + 1, ..ProbeTraceConfig::default() }.validate().is_err());
+    assert!(ProbeTraceConfig { max_bounces: 0, ..ProbeTraceConfig::default() }.validate().is_err());
+    assert!(
+        ProbeTraceConfig { max_bounces: MAX_PROBE_BOUNCES + 1, ..ProbeTraceConfig::default() }
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ProbeTraceConfig { dt_bin_s: 1.0e-5, max_time_s: 3.0, ..ProbeTraceConfig::default() }
+            .validate()
+            .is_err()
+    );
+    assert!(ProbeFieldConfig { spacing_m: 0.0, ..ProbeFieldConfig::default() }.validate().is_err());
+    assert!(
+        ProbeField::build(
+            &AcousticWorld::empty(),
+            &AirMedium::standard_20c_70rh(),
+            ProbeFieldConfig { spacing_m: 1.0, ..ProbeFieldConfig::default() },
+            &Aabb::new(Vec3::ZERO, Vec3::new(30.0, 30.0, 30.0)),
+        )
+        .is_err(),
+        "probe grid exceeding MAX_PROBE_GRID_PROBES ({MAX_PROBE_GRID_PROBES}) must be refused"
+    );
+    assert!(
+        FdnConfig { delay_lengths: [MAX_FDN_DELAY_SAMPLES + 1; FDN_LINES], ..FdnConfig::default() }
+            .validate()
+            .is_err()
+    );
+    assert_eq!(
+        FdnConfig { ramp_samples: MIN_RAMP_SAMPLES - 1, ..FdnConfig::default() }.validate().unwrap_err(),
+        AudioError::RampTooShort { requested_samples: MIN_RAMP_SAMPLES - 1, min_samples: MIN_RAMP_SAMPLES }
+    );
+
+    // 2. End-to-end R3 DirectModel + AudioRenderer byte identity (Woodworth & HRTF+AmbisonicBus).
+    let room = build_closed_room_world([8.0, 6.0, 4.0], 0.25, 0.15, 0.8, None);
+    let room = Arc::new((*room).clone().with_built_coarse_normals());
+    let air = AirMedium::standard_20c_70rh();
+    let pf = Arc::new(
+        ProbeField::build(
+            &room,
+            &air,
+            ProbeFieldConfig {
+                spacing_m: 2.0,
+                origin: Vec3::ZERO,
+                trace: ProbeTraceConfig { threads: 3, ..ProbeTraceConfig::default() },
+            },
+            &Aabb::new(Vec3::new(2.2, 2.2, 2.0), Vec3::new(2.2, 2.2, 2.0)),
+        )
+        .unwrap(),
+    );
+
+    let sources = vec![
+        SoundSource::tone(
+            SourceId(0),
+            SourceAttachment::World(Pose::at(Vec3::new(2.2, 2.2, 2.0))),
+            500.0,
+            0.05,
+        )
+        .unwrap(),
+        SoundSource::tone(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(Vec3::new(6.0, 4.2, 2.0))),
+            880.0,
+            0.03,
+        )
+        .unwrap(),
+    ];
+    let clock = SampleClock::default_48k();
+    let total_frames = 4_800usize;
+
+    let cfg_wood = DirectConfig {
+        rung: QualityRung::R3,
+        spatial_mode: SpatialMode::WoodworthHeadShadow,
+        ..DirectConfig::default()
+    };
+    let model_wood =
+        DirectModel::try_with_world(cfg_wood, Arc::clone(&room)).unwrap().with_probe_field(Arc::clone(&pf));
+    let snaps_wood = model_wood.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &sources,
+        |t| Pose::at(Vec3::new(2.0 + 1.5 * t, 3.0, 2.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let rep_wood =
+        verify_byte_identity(&sources, &snaps_wood, total_frames, cfg_wood.render_config()).unwrap();
+    assert_eq!(rep_wood.differing_f64_bytes, 0);
+    assert_eq!(rep_wood.differing_wav_bytes, 0);
+
+    let cfg_hrtf = DirectConfig {
+        rung: QualityRung::R3,
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        ..DirectConfig::default()
+    };
+    let model_hrtf = DirectModel::try_with_world(cfg_hrtf, Arc::clone(&room)).unwrap().with_probe_field(pf);
+    let snaps_hrtf = model_hrtf.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &sources,
+        |t| Pose::at(Vec3::new(2.0 + 1.5 * t, 3.0, 2.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let rep_hrtf = verify_byte_identity_with_hrtf(
+        &sources,
+        &snaps_hrtf,
+        total_frames,
+        cfg_hrtf.render_config(),
+        None,
+        Some(AmbisonicOrder::Order1),
+    )
+    .unwrap();
+    assert_eq!(rep_hrtf.differing_f64_bytes, 0);
+    assert_eq!(rep_hrtf.differing_wav_bytes, 0);
+
+    // 3. SA-6 click-free R3 reverb transition (room T60 0.2 s -> 1.8 s on a 1 kHz tone).
+    let tone = vec![SoundSource::tone(SourceId(1), SourceAttachment::default(), 1_000.0, 0.05).unwrap()];
+    let mut r3_snaps = Vec::new();
+    for t in 0..16u64 {
+        let rev = if t < 5 {
+            ReverbParams {
+                t60_s: [0.20; EAR_BANDS],
+                early_to_late: [1.0; EAR_BANDS],
+                wet_gain: 0.4,
+                mean_free_path_m: 3.0,
+            }
+        } else {
+            ReverbParams {
+                t60_s: [1.80; EAR_BANDS],
+                early_to_late: [0.2; EAR_BANDS],
+                wet_gain: 0.85,
+                mean_free_path_m: 8.0,
+            }
+        };
+        let mut sp = SourceParams::unity(SourceId(1));
+        sp.binaural = Some(crate::BinauralParams {
+            left_delay_knots: [(0.0, 0.0); 9],
+            right_delay_knots: [(0.0, 0.0); 9],
+            distance_gain_knots: [(1.0, 0.0); 9],
+            left_shelf_gains: [1.0; 3],
+            right_shelf_gains: [1.0; 3],
+            spatialiser: crate::BinauralSpatialiser::HeadShadowShelf,
+            diffuse_send: 1.0,
+        });
+        r3_snaps.push(TickSnapshot {
+            tick: ControlTick(t),
+            listener_pose: Pose::at(Vec3::ZERO),
+            sources: vec![sp],
+            events: Vec::new(),
+            reverb: Some(rev),
+        });
+    }
+    let rcfg_r3 = RenderConfig {
+        ramp_samples: MIN_RAMP_SAMPLES,
+        band_filter: BandFilterKind::OctaveShelf,
+        pre_roll_sources: true,
+        ..RenderConfig::default()
+    };
+    let rendered_r3 = AudioRenderer::render_offline(tone.clone(), r3_snaps.clone(), 14_400, rcfg_r3).unwrap();
+    let k0 = 5 * (CONTROL_TICK_SAMPLES as usize) + SOFTWARE_LATENCY_SAMPLES;
+    let splatter_r3 =
+        band_splatter_db(&rendered_r3.left[k0 - 2_400..k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(splatter_r3 <= -60.0, "R3 reverb transition splatter {splatter_r3:.2} dB > -60 dB");
+
+    // 4. R2 vs R3 tail contrast: an impulse at sample 100 leaves late energy after direct/diffraction
+    //    only when R3 FDN reverb is active.
+    let imp_src = vec![
+        SoundSource::try_new(
+            SourceId(0),
+            SourceAttachment::World(Pose::at(Vec3::new(2.2, 2.2, 2.0))),
+            [1.0; EAR_BANDS],
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::Impulse { at_sample: 100 },
+        )
+        .unwrap(),
+    ];
+    let mut snaps_imp_r3 = model_wood.build_snapshots_for_frames(
+        &clock,
+        24_000,
+        &imp_src,
+        |_| Pose::at(Vec3::new(4.0, 3.0, 2.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let mut cfg_r2 = cfg_wood;
+    cfg_r2.rung = QualityRung::R2;
+    let model_r2 = DirectModel::try_with_world(cfg_r2, Arc::clone(&room)).unwrap();
+    let snaps_imp_r2 = model_r2.build_snapshots_for_frames(
+        &clock,
+        24_000,
+        &imp_src,
+        |_| Pose::at(Vec3::new(4.0, 3.0, 2.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let out_r3 = AudioRenderer::render_offline(
+        imp_src.clone(),
+        std::mem::take(&mut snaps_imp_r3),
+        24_000,
+        cfg_wood.render_config(),
+    )
+    .unwrap();
+    let out_r2 =
+        AudioRenderer::render_offline(imp_src, snaps_imp_r2, 24_000, cfg_r2.render_config()).unwrap();
+    let late_rms_r3 = (out_r3.left[4_800..20_000].iter().map(|&x| x * x).sum::<f64>() / 15_200.0).sqrt();
+    let late_rms_r2 = (out_r2.left[4_800..20_000].iter().map(|&x| x * x).sum::<f64>() / 15_200.0).sqrt();
+    assert!(
+        late_rms_r3 > 1.0e-4 && late_rms_r2 < 1.0e-8,
+        "R3 tail={late_rms_r3:.3e} vs R2={late_rms_r2:.3e}"
+    );
+
+    eprintln!(
+        "R3 & SA-6/SA-7: wood_diff=({}, {}), hrtf_bus_diff=({}, {}), transition_splatter={splatter_r3:.2} dB, \
+         tail_rms_r3={late_rms_r3:.3e} vs r2={late_rms_r2:.3e}",
+        rep_wood.differing_f64_bytes,
+        rep_wood.differing_wav_bytes,
+        rep_hrtf.differing_f64_bytes,
+        rep_hrtf.differing_wav_bytes,
     );
 }

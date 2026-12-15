@@ -75,6 +75,7 @@ pub mod occlusion;
 pub mod panning;
 pub mod ramp;
 pub mod render;
+pub mod reverb;
 pub mod ring;
 pub mod source;
 
@@ -110,7 +111,7 @@ pub use material::{
     db_to_power_gain, limp_mass_law_tl_db,
 };
 pub use occlusion::{
-    AcousticWorld, BodyOccluder, DEFAULT_OCCLUSION_RING_RADIUS_M, DiffractionPath,
+    AcousticWorld, BodyOccluder, DEFAULT_OCCLUSION_RING_RADIUS_M, DiffractionPath, MAX_COARSE_NORMAL_BRICKS,
     MAX_CORNER_ASTAR_EXPANSIONS, MAX_CORNER_GRAPH_NODES, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_EDGE_SPAN_CELLS,
     MAX_FACE_WALK_CELLS, MAX_SLAB_MARCH_CELLS, MAX_WORLD_MATERIALS, OCCLUSION_RAYS, OcclusionResult,
     OcclusionStats, QualityRung, band_fresnel_diffraction_gains, fresnel_diffraction_f,
@@ -129,6 +130,14 @@ pub use render::{
     AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, DiffractionParams,
     LateTickEvent, MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams, TickSnapshot,
     verify_byte_identity, verify_byte_identity_with_hrtf,
+};
+pub use reverb::{
+    BounceLaw, DEFAULT_PROBE_SPACING_M, FDN_AMBISONIC_DIRECTIONS, FDN_DELAY_SAMPLES, FDN_LINES, FdnConfig,
+    FdnReverb, MAX_FDN_DELAY_SAMPLES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_HIST_BINS,
+    MAX_PROBE_RAYS, MAX_PROBE_T60_S, PROBE_DT_BIN_S, PROBE_FIXED_SCALE, PROBE_HIST_BINS, PROBE_MAX_BOUNCES,
+    PROBE_MAX_TIME_S, PROBE_RAYS, ProbeData, ProbeField, ProbeFieldConfig, ProbeTraceConfig, ReverbParams,
+    RoomDecayReport, fdn_ambisonic_direction, probe_cell_seed, schroeder_t20_x3, solve_renewal_t60_s,
+    trace_probe, trace_room_decay, trace_surface_reflection_bundle,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{
