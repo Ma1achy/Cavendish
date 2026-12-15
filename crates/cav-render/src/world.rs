@@ -2326,7 +2326,7 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("tone.wgsl"),
@@ -2335,6 +2335,7 @@ pub fn render_source() -> String {
         include_str!("voxel_colour.wgsl"),
         crate::aerial::fetch_source(),
         crate::sun_shadow::fetch_source(),
+        crate::clouds::shadow_source(),
     )
 }
 
@@ -2832,7 +2833,13 @@ pub struct WorldGpu {
     sun_shadow: Option<crate::sun_shadow::SunShadowGpu>,
     /// Per-frame ray/step budget and test control knobs for direct sun cast shadows (`TASK-S21-03`).
     pub sun_shadow_budget: crate::sun_shadow::SunShadowBudget,
+    /// Cached `@group(3)` bind group pairing sun-shadow buffers with active C1 cloud shadows.
+    cloud_shadow_group_cache: Option<CloudShadowGroupCache>,
+    /// Whether the current draw binds [`Self::cloud_shadow_group_cache`] at `@group(3)`.
+    active_cloud_shadow_group: bool,
 }
+
+type CloudShadowGroupCache = ((usize, usize, usize, usize, usize), wgpu::BindGroup);
 
 impl WorldDraw {
     /// The colour the pane is cleared to, linear light, when its look has the daylight layer: the
@@ -3285,6 +3292,44 @@ impl WorldGpu {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
     }
 
+    /// Prepares the `@group(3)` bind group combining sun shadows and optional C1 cloud shadows.
+    pub(crate) fn prepare_cloud_shadow_group(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines: &WorldPipelines,
+        draw: &WorldDraw,
+        clouds_shadow: Option<(&wgpu::TextureView, &crate::tracked::TrackedBuffer)>,
+    ) {
+        let Some((cloud_view, cloud_uniform)) = clouds_shadow else {
+            self.active_cloud_shadow_group = false;
+            return;
+        };
+        let (sun_uniform, sun_occ) = match self.sun_shadow.as_ref().filter(|_| draw.sun_shadows) {
+            Some(ss) => (ss.uniform_buf(), ss.occ_buf()),
+            None => (&pipelines.sun_shadow_dummy.uniform, &pipelines.sun_shadow_dummy.occ),
+        };
+        let key = (
+            std::ptr::from_ref(&pipelines.sun_shadow_layout).addr(),
+            std::ptr::from_ref(sun_uniform).addr(),
+            std::ptr::from_ref(sun_occ).addr(),
+            std::ptr::from_ref(cloud_view).addr(),
+            std::ptr::from_ref(cloud_uniform).addr(),
+        );
+        let hit = self.cloud_shadow_group_cache.as_ref().is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let bg = crate::sun_shadow::make_group_with_clouds(
+                device,
+                &pipelines.sun_shadow_layout,
+                sun_uniform,
+                sun_occ,
+                cloud_view,
+                cloud_uniform,
+            );
+            self.cloud_shadow_group_cache = Some((key, bg));
+        }
+        self.active_cloud_shadow_group = true;
+    }
+
     fn prepare_sun_shadows_for_draw(
         &mut self,
         gpu: &Gpu,
@@ -3304,9 +3349,13 @@ impl WorldGpu {
             self.notes.push(note.clone());
         }
         let sun_dir = if look.daylight { self.daylight.sun_direction } else { [-0.45, -0.55, 0.70] };
-        let ss = self
-            .sun_shadow
-            .get_or_insert_with(|| crate::sun_shadow::SunShadowGpu::new(gpu, &pipelines.sun_shadow_layout));
+        let ss = self.sun_shadow.get_or_insert_with(|| {
+            crate::sun_shadow::SunShadowGpu::new(
+                gpu,
+                &pipelines.sun_shadow_layout,
+                &pipelines.sun_shadow_dummy,
+            )
+        });
         let uploaded = ss.prepare(
             gpu,
             frame,
@@ -5681,11 +5730,16 @@ impl WorldGpu {
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
-        let sun_shadow_group = self
-            .sun_shadow
-            .as_ref()
-            .filter(|_| draw.sun_shadows)
-            .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group);
+        let sun_shadow_group = if self.active_cloud_shadow_group
+            && let Some((_, bg)) = &self.cloud_shadow_group_cache
+        {
+            bg
+        } else {
+            self.sun_shadow
+                .as_ref()
+                .filter(|_| draw.sun_shadows)
+                .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group)
+        };
         pass.set_bind_group(3, sun_shadow_group, &[]);
         let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
             pass.set_stencil_reference(READY_STENCIL);

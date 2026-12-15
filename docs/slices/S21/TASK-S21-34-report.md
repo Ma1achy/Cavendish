@@ -16,3 +16,40 @@ weakened after measurement.
 | `C1-3` | At most one texture fetch per pixel & core WebGPU WGSL hygiene | In both `clouds_c1.wgsl` (`fs_sky` shell evaluation) and `clouds_shadow.wgsl` (`cloud_shadow_visibility` ground shadow lookup), the cloud layer executes **at most `1` texture fetch per pixel** (`textureLoad` on `cloud_coverage_tex`, `0` `textureSample` calls, core WebGPU without `float32-filterable`), all new `.wgsl` files are registered in `WGSL_MODULES` (`xtask/src/web.rs`), and pass `naga` validation plus `wgsl_grammar` | Adding a second texture fetch (`textureLoad`/`textureSample`) or omitting a `.wgsl` file from `WGSL_MODULES` fails the static WGSL fetch-count / `WGSL_MODULES` gate |
 | `C1-4` | Wind-coupled deterministic advection & bit-identical repeatability (`WindField`) | `CloudWindProfile` couples to `cav_core::wind::WindField` / `WindSpec` with Ekman-spiral altitude veering and modular `f64` `time::turns` advection (`0` drift up to `t = 10^8 s`); at wind speed `U(z) > 0`, cloud pattern translates downwind by `U(z) · Δt ± 1` cell over `Δt = 20 s`; two consecutive GPU frames and arbitrary seek paths (`0 -> 10^6 -> 42 -> 42 s`) produce **bit-for-bit identical** PNG/RGBA bytes | Unwrapped `f32` accumulation or ignoring `WindField` breaks seek determinism or leaves cloud centroid stationary (`0` cells moved under `U = 15 m/s, Δt = 20 s`) |
 | `C1-5` | `coverage = 0` clear-sky identity, data-look invariance & `0 B` VRAM | (a) With `coverage == 0.0` (clear sky), `LookSpec::beauty()` allocates **`0 B`** for `CloudsGpu` and produces **bit-for-bit identical** PNG/RGBA bytes to `clouds: false` (`clear sky`); (b) with `LookSpec::data()` (or `None`, or non-`Shaded` draw styles `Flat`, `Wireframe`, `XRay`, `Paper`), even with `CloudSpec::overcast_stratus()` attached, `CloudsGpu` allocates **`0 B`** in `GpuLedger` and rendered PNG bytes on `town`, `town-colour`, and `thin3d` remain **bit-for-bit identical** to pre-`TASK-S21-34` (including after a cloudy beauty draw on the same `Renderer`); (c) `LookSpec::clouds` (`bool`, `false` in `data()`, `true` in `beauty()`, `shifts_colours: true` in `LookSpec::layers()`) round-trips through JSON, RON, and `JsonSchema` | (i) Setting `coverage > 0.0` (`FairWeatherCumulus` or `OvercastStratus`) alters `>= 500` sky/ground pixels away from clear sky; (ii) planting `CloudControl::ForceOnDataLook` mutates data-look bytes and allocates `> 0 B` VRAM |
+
+
+## 2. What was built
+
+- **Shared cloud & wind physics core** ([`crates/cav-core/src/clouds.rs`](crates/cav-core/src/clouds.rs)):
+  - Added `CloudType` (`Cumulus`, `Stratocumulus`, `Stratus`, `Altocumulus`, `Cirrus`, `Cumulonimbus`) with meteorological altitude bounds, anisotropic `TASK-S21-35` voxel pitches, Hess–Koepke–Schult extinctions, single-scatter albedos, dual-lobe Henyey–Greenstein phase parameters `(g0, g1, w)`, and C1 optical depths, plus `CloudSpec` (`clear()`, `fair_weather_cumulus()`, `overcast_stratus()`, `breezy_cirrus()`, `storm_cumulonimbus()`).
+  - Added `CloudWindProfile`, coupled to `cav_core::wind::WindSpec` / `AnalyticWind` and `WindField`, modelling Ekman-spiral veering (`22°`, `H_ekman = 1 200 m`), power-law shear (`α_c = 0.14`), optional jet ramp, and zero-drift `f64` modular advection via `cav_core::time::turns`.
+  - Implemented deterministic `256 × 256` quantized voxel-cell coverage tile generation (`build_coverage_tile`), two-stream `thin_layer_transmittance(τ, g_eff)`, `dual_lobe_hg`, Hillaire direct solar transmittance at cloud altitude, and `CloudC1Cpu` (the `f32` CPU twin of `clouds_c1.wgsl` and `clouds_shadow.wgsl`).
+- **`LookSpec::clouds` & `ResolvedLook::clouds`** ([`crates/cav-sim/src/look.rs`](crates/cav-sim/src/look.rs), [`crates/cav-render/src/look.rs`](crates/cav-render/src/look.rs)):
+  - Added `clouds: bool` (`false` in `LookSpec::data()`, `true` in `LookSpec::beauty()`, `shifts_colours: true` in `LookSpec::layers()`), resolved behind `DrawStyle::Shaded` in `ResolvedLook::of`.
+- **C1 GPU cloud shell & projected ground shadows** ([`crates/cav-render/src/clouds.rs`](crates/cav-render/src/clouds.rs), `clouds_c1.wgsl`, `clouds_shadow.wgsl`, `sky.rs`, `sky.wgsl`, `sun_shadow.rs`, `sun_shadow.wgsl`, `world_render.wgsl`, `world.rs`, `renderer.rs`, `xtask/src/web.rs`):
+  - `CloudsGpu` lazily allocates its `256 × 256` `R8Unorm` (`64 KiB`) coverage texture and uniforms (`96 B` sky + `64 B` shadow) only when `ResolvedLook::clouds` is true and `coverage > 0.0` (staying at `0 B` in `LookSpec::data()`, non-`Shaded` styles, and clear sky `coverage = 0.0`).
+  - `clouds_c1.wgsl` evaluates the curved spherical shell at `altitude_m` AGL inside `fs_sky` (`@group(1)` of `SkyPipelines`) with **1 `textureLoad` fetch per pixel**, Hillaire solar transmittance, sky ambient, dual-lobe HG silver lining, overcast deck at `coverage = 1.0`, and smooth horizon fade.
+  - `clouds_shadow.wgsl` projects ground shadows along `sun_dir` (`offset = h / tan(elevation)`) inside `@group(3)` of `WorldPipelines` with **1 `textureLoad` fetch per pixel**, multiplying `sun_vis` alone in `shade_lit` / `shade_ao_shadowed` (no double darkening with S21-03 building shadows, no effect on S21-10 lamps or sky ambient).
+  - Registered `clouds_c1.wgsl` and `clouds_shadow.wgsl` in `WGSL_MODULES` (`xtask/src/web.rs`) and documented the layer in `docs/ARCHITECTURE.md`.
+
+## 3. CPU checks (`xtask quick` & `gpu_clouds --no-run`)
+
+- `cargo fmt --all`: clean.
+- `cargo xtask quick` (`CAV_JOBS=3`, `NEXTEST_TEST_THREADS=3`): **`2141` tests ran, `2141` passed** (`0` failures; `clippy --workspace --all-targets -- -D warnings` clean; Python style & pyright clean).
+  - `cav-core::clouds::tests`: `c1_1_projected_shadow_lands_at_h_over_tan_elevation_within_one_cell`, `c1_2_overcast_thin_layer_transmittance_silver_lining_and_sunset_tint`, `c1_4_c1_5_wind_advection_determinism_and_zero_coverage_identity` all passed.
+  - `cav-render::clouds::tests`: `c1_3_shaders_cost_at_most_one_texture_fetch_and_validate` passed (`1` `textureLoad` fetch/px and `0` `textureSample` calls in both `clouds_c1.wgsl` and `clouds_shadow.wgsl`; `naga` validation passed on both `sky::shader_source()` and `world::render_source()`).
+  - `cav-render::look::tests`: `clouds_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field` passed; `cav-sim::look::tests::every_field_of_the_record_is_a_layer` and `the_badge_needs_a_colour_map_and_a_layer_that_shifts_it` passed.
+  - `cav-render::wgsl_grammar`: all `3 / 3` checks passed.
+- `cargo test --no-run -p cav-render --test gpu_clouds`: compiled cleanly with `0` warnings.
+
+## 4. Test floor delta (`xtask/floors.txt`)
+
+`xtask/floors.txt` was left untouched on this branch (`quick 2136`, `gpu 181` on `origin/main` `89257e80`) to avoid merge conflicts:
+- **Quick tier delta:** **`+5`** (`2136 -> 2141`: `3` in `cav_core::clouds::tests`, `1` in `cav_render::clouds::tests`, `1` in `cav_render::look::tests`).
+- **GPU tier delta:** **`+3`** new GPU tests in `crates/cav-render/tests/gpu_clouds.rs`.
+
+## 5. Coordinator GPU test command (GTX 1660 SUPER)
+
+```powershell
+powershell -NoProfile -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-34 -Cmd '$env:CAV_JOBS = "3"; $env:NEXTEST_TEST_THREADS = "3"; cargo test -p cav-render --test gpu_clouds --test gpu_sky --test gpu_sun_shadows --test gpu_daylight --test gpu_aerial --test gpu_look --test gpu_memory_ledger -- --nocapture'
+```

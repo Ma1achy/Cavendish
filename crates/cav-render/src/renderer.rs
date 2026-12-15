@@ -536,6 +536,8 @@ pub struct Renderer {
     rig_gpu: std::sync::Mutex<crate::rig::RigGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
+    /// C1 clouds configuration and lazily allocated `256 × 256` coverage tile (`TASK-S21-34`).
+    clouds_gpu: std::sync::Mutex<crate::clouds::CloudsGpu>,
     /// Optional explicit post-effect override for the beauty look's `Rgba16Float` HDR route
     /// (`TASK-S21-17`). When `None` (the default), [`Self::draw`] resolves [`crate::hdr::HdrPost`]
     /// from the pane's [`crate::look::ResolvedLook::post`].
@@ -703,6 +705,7 @@ impl Renderer {
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             rig_gpu: std::sync::Mutex::new(crate::rig::RigGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
+            clouds_gpu: std::sync::Mutex::new(crate::clouds::CloudsGpu::default()),
             hdr_post: std::sync::Mutex::new(None),
             post_caps: std::sync::Mutex::new(crate::hdr::PostCaps::desktop()),
             post_cap_state: std::sync::Mutex::new(crate::hdr::PostCapState::default()),
@@ -1095,7 +1098,8 @@ impl Renderer {
                     frame.view.style,
                     resolved_look,
                     sun_direction,
-                    draw.as_ref().map(|d| (&*world, d)),
+                    frame.time,
+                    draw.as_ref().map(|d| (&mut *world, d)),
                     rig_draw.as_ref(),
                     use_hdr_route.then_some(post),
                 );
@@ -1206,6 +1210,20 @@ impl Renderer {
         &self.sky_gpu
     }
 
+    /// C1 clouds configuration and GPU state ([`crate::clouds::CloudsGpu`]), for setting cloud
+    /// presets, wind coupling, or planting test controls (`TASK-S21-34`).
+    #[must_use]
+    pub fn clouds_gpu(&self) -> &std::sync::Mutex<crate::clouds::CloudsGpu> {
+        &self.clouds_gpu
+    }
+
+    /// Bytes currently allocated by [`crate::clouds::CloudsGpu`] (`0` until a shaded pane
+    /// enables `clouds` with `coverage > 0.0`).
+    #[must_use]
+    pub fn clouds_bytes(&self) -> u64 {
+        self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allocated_bytes()
+    }
+
     /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`, `"mesh_cache.rig"`)
     /// into `ledger`.
     pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
@@ -1232,7 +1250,8 @@ impl Renderer {
         style: DrawStyle,
         look: crate::look::ResolvedLook,
         sun_direction: [f32; 3],
-        world: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw)>,
+        time: cav_core::time::Time,
+        mut world: Option<(&mut crate::world::WorldGpu, &crate::world::WorldDraw)>,
         rig_draw: Option<&crate::rig::RigDraw<'_>>,
         active_hdr: Option<crate::hdr::HdrPost>,
     ) {
@@ -1257,7 +1276,7 @@ impl Renderer {
                     )
                 })
             })
-            .or_else(|| world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
+            .or_else(|| world.as_ref().and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
             .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {
@@ -1324,9 +1343,22 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
-            world.map_or(0.0, |(gw, _)| gw.daylight.fog_density.max(0.0))
+            world.as_ref().map_or(0.0, |(gw, _)| gw.daylight.fog_density.max(0.0))
         } else {
             0.0
+        };
+        let (clouds_atm, clouds_obs_h, clouds_exposure) = if let Some(sg) = sky_lock.as_ref() {
+            (
+                sg.sky.atmosphere.with_fog_density(f64::from(extra_fog_density)),
+                sg.sky.observer_height_m(scene, camera),
+                sg.sky.exposure_scale,
+            )
+        } else {
+            (
+                cav_core::atmosphere::Atmosphere::clear_50km(),
+                crate::sky::observer_height_for_scene(scene, camera),
+                1.0,
+            )
         };
         let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
             let obs_h = sg.sky.observer_height_m(scene, camera);
@@ -1343,9 +1375,22 @@ impl Renderer {
         } else {
             (0, 0)
         };
+        let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (clouds_prepared, clouds_bytes_uploaded) = clouds_lock.prepare(
+            gpu,
+            self.sky.clouds_layout(),
+            look.clouds,
+            &clouds_atm,
+            time,
+            [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y],
+            camera.origin.to_array(),
+            clouds_obs_h,
+            sun_direction,
+            clouds_exposure,
+        );
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
-        if let Some((gpu_world, draw)) = world {
+        if let Some((gpu_world, draw)) = world.as_ref() {
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
@@ -1354,6 +1399,12 @@ impl Renderer {
         }
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
+            if let Some((gpu_world, draw)) = world.as_mut() {
+                let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
+                let cloud_shadow_res =
+                    clouds_prepared.as_ref().map(|cp| (cp.coverage_view, cp.shadow_uniform));
+                gpu_world.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
+            }
             let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
                 PaneRouteTargets::Display { multisampled, .. } => (
                     multisampled.as_ref().unwrap_or(&target.colour_view),
@@ -1420,7 +1471,7 @@ impl Renderer {
             // at the world's end and the lines at the pass's.
             let chunks_start = timing.mark(&mut pass);
             let mut chunks_end = None;
-            if let Some((gpu_world, draw)) = world {
+            if let Some((gpu_world, draw)) = world.as_ref() {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 chunks_end =
                     gpu_world.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
@@ -1442,7 +1493,11 @@ impl Renderer {
             let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
             if draw_sky && let Some(sg) = sky_lock.as_ref() {
                 let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
-                sg.draw(sky_pipes, &mut pass);
+                sg.draw_with_clouds(
+                    sky_pipes,
+                    &mut pass,
+                    clouds_prepared.as_ref().map(|cp| cp.sky_bind_group),
+                );
             }
             timing.statistics_end(&mut pass);
             let edges = timing.pass_edges("gpu.scene");
@@ -1520,6 +1575,7 @@ impl Renderer {
         timing.submitted(gpu);
         drop(route_guard);
         drop(hdr_lock);
+        drop(clouds_lock);
         drop(sky_lock);
         drop(scene_buffers);
         // Blocking waits made since the last frame (the picture-taking read-backs make them; a
@@ -1534,16 +1590,17 @@ impl Renderer {
             + line_bytes.unwrap_or(0)
             + rig_draw.map_or(0, |r| r.bytes_uploaded)
             + sky_bytes_uploaded
+            + clouds_bytes_uploaded
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
-        let has_cull = world.is_some_and(|(_, d)| d.has_items());
+        let has_cull = world.as_ref().is_some_and(|(_, d)| d.has_items());
         // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional hdr (resolve + final)
         let passes = sky_compute_passes + u64::from(has_cull) + 2 + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
         if has_cull {
             cav_prof::count!(work, "gpu.dispatches", 1);
         }
-        let (world_draws, indirect_draws) = world.map_or((0, 0), |(gw, d)| gw.draw_counts(d));
+        let (world_draws, indirect_draws) = world.as_ref().map_or((0, 0), |(gw, d)| gw.draw_counts(d));
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
             + rig_draw.map_or(0, |r| r.batches.len() as u64)

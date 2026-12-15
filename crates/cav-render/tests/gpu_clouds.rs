@@ -1,0 +1,595 @@
+//! GPU verification suite for `TASK-S21-34` (Clouds C1: quantized 2-D voxel-cell cloud shell,
+//! wind advection, Hillaire LUT lighting, dual-lobe HG silver lining, overcast thin-layer
+//! transmittance, projected ground shadows along `h / tan(elevation)`, and data-look /
+//! zero-coverage invariance).
+//!
+//! Compile-checked by the builder (`cargo test -p cav-render --test gpu_clouds --no-run`) and
+//! executed on the build PC's GTX 1660 SUPER by the coordinator
+//! (`cargo test -p cav-render --test gpu_clouds`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use cav_core::Vec3;
+use cav_core::atmosphere::AtmosphereLuts;
+use cav_core::clouds::{
+    CLOUD_TILE_SIDE, CloudC1Cpu, CloudControl, CloudSpec, CloudWindProfile, thin_layer_transmittance,
+};
+use cav_core::time::Time;
+use cav_core::voxel::Leaf;
+use cav_core::voxel::morton;
+use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, WorldGrid};
+use cav_core::wind::WindSpec;
+use cav_gpu::Gpu;
+use cav_prof::memory::{LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles};
+use cav_render::daylight::{Daylight, tone};
+use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, SkyCamera};
+use cav_render::{Camera, Frame, PaneTarget, Renderer};
+use cav_sim::look::LookSpec;
+use cav_sim::world::World;
+use cav_sim::world::clipmap::{WorldFrame, ring};
+use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec, dev};
+
+const SIZE: [u32; 2] = [320, 180];
+
+fn encode_srgb8(linear: f32) -> u8 {
+    let v = linear.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round() as u8
+}
+
+fn encode_srgb8_rgb(c: [f32; 3]) -> [u8; 3] {
+    c.map(encode_srgb8)
+}
+
+fn pixel_rgb(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let idx = ((y * width + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
+}
+
+fn max_channel_diff(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0)
+}
+
+fn sun_at(elev_deg: f64, az_deg: f64) -> [f32; 3] {
+    let (el, az) = (elev_deg.to_radians(), az_deg.to_radians());
+    [(el.cos() * az.sin()) as f32, (el.cos() * az.cos()) as f32, el.sin() as f32]
+}
+
+fn empty_sky_scene() -> SceneSpec {
+    let mut scene = SceneSpec::room();
+    scene.room = None;
+    scene.floor = None;
+    scene.array.towers.clear();
+    scene.bodies.clear();
+    scene.world = None;
+    scene
+}
+
+fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
+    let world_spec = spec.world.as_ref().expect("world scene");
+    let world = World::new(world_spec);
+    let mut chunks = BTreeMap::new();
+    let mut bricks = BTreeMap::new();
+    for z in -1..=1 {
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let key = ChunkKey::new(x, y, z);
+                if let Some(chunk) = world.chunk(key).expect("voxelise chunk") {
+                    let cells = Arc::new(ChunkCells::of(&chunk));
+                    if let Some(b) = world.brick(1, key.parent()) {
+                        bricks.insert((1, key.parent()), Arc::new(b));
+                    } else {
+                        bricks.insert((1, key.parent()), Arc::new(Brick::of_cells(&cells)));
+                    }
+                    chunks.insert(key, cells);
+                }
+            }
+        }
+    }
+    WorldFrame {
+        grid: Some(world.grid),
+        colours: world.colours.clone(),
+        glow: world.glow.clone(),
+        colour_rules: world.colour_rules.clone(),
+        ring: ring(world_spec.lod.error_px),
+        levels: 2,
+        extent: world.extent(),
+        chunks,
+        bricks,
+        world: world_spec.hash(),
+        pending: 0,
+        waiting: HashSet::new(),
+        empty: HashSet::new(),
+    }
+}
+
+fn flat_ground_and_wall_frame(with_wall: bool) -> WorldFrame {
+    // Ground plane spanning x in [-32, +32) chunks (-256..+256 m at 0.25 m pitch) -> actually
+    // cover -32..+32 m at 0.25 m pitch (`cx in -4..=3`, `cy in -4..=3`, `z = 0`).
+    let pitch = 0.25;
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch, supersample: 1 };
+    let mut chunks = BTreeMap::new();
+    for cy in -4..=3 {
+        for cx in -4..=3 {
+            let ck = ChunkKey::new(cx, cy, 0);
+            let mut leaves = Vec::new();
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    leaves.push(Leaf { key: morton::encode([x, y, 0]), level: 0, count: 1, material: 0 });
+                }
+            }
+            if with_wall && cx == 0 && cy == 0 {
+                for z in 1..=16u32 {
+                    for y in 4..28u32 {
+                        for x in 12..=13u32 {
+                            leaves.push(Leaf {
+                                key: morton::encode([x, y, z]),
+                                level: 0,
+                                count: 1,
+                                material: 1,
+                            });
+                        }
+                    }
+                }
+            }
+            leaves.sort_by_key(|l| l.key);
+            chunks.insert(ck, Arc::new(ChunkCells { key: ck, leaves, palette: vec![0, 1] }));
+        }
+    }
+    WorldFrame {
+        grid: Some(grid),
+        colours: vec![[190, 190, 185], [130, 115, 100]],
+        ring: 16,
+        levels: 1,
+        world: 888,
+        ..WorldFrame::default()
+    }
+}
+
+fn render_at_time(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    scene: &SceneSpec,
+    world: Option<&WorldFrame>,
+    view: &ViewSpec,
+    time: Time,
+) -> Vec<u8> {
+    let frame = Frame {
+        scene,
+        view,
+        highlight: None,
+        time,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world,
+        lod: None,
+    };
+    renderer.render_rgba(gpu, frame, SIZE).expect("render_rgba")
+}
+
+fn render_png_at_time(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    scene: &SceneSpec,
+    world: Option<&WorldFrame>,
+    view: &ViewSpec,
+    time: Time,
+) -> Vec<u8> {
+    let frame = Frame {
+        scene,
+        view,
+        highlight: None,
+        time,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world,
+        lod: None,
+    };
+    renderer.render_png(gpu, frame, SIZE).expect("render_png")
+}
+
+/// `C1-5`: Data-look byte-for-byte invariance, `0 B` VRAM, and `coverage = 0.0` clear-sky
+/// byte-for-byte identity (with paired failing controls).
+#[test]
+fn gpu_c1_5_data_look_zero_bytes_and_zero_coverage_clear_sky_identity() {
+    let gpu = Gpu::new().expect("GPU adapter");
+
+    for (label, mut scene) in [("town", dev::town()), ("thin3d", dev::thin3d())] {
+        scene.array.towers.clear();
+        let wf = small_world_frame(&scene);
+        let mut base_view =
+            ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        base_view.target = [0.0, 0.0, 2.0];
+        base_view.pitch = 10.0;
+        base_view.distance = 24.0;
+
+        let renderer_clean = Renderer::new(&gpu);
+        let view_data = ViewSpec { look: Some(LookSpec::data()), ..base_view.clone() };
+        let png_clean = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &view_data, Time::ZERO);
+
+        let renderer_clouds = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_clouds.clouds_gpu().lock().unwrap();
+            cg.spec = CloudSpec::overcast_stratus();
+        }
+        let png_data_with_overcast =
+            render_png_at_time(&gpu, &renderer_clouds, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(
+            png_clean, png_data_with_overcast,
+            "{label}: data look with overcast attached must be byte-identical"
+        );
+        assert_eq!(renderer_clouds.clouds_bytes(), 0, "{label}: data look must allocate 0 B cloud VRAM");
+
+        // Non-shaded styles keep zero cloud VRAM and match data look without clouds.
+        let beauty_no_vc = LookSpec { voxel_colour: false, ..LookSpec::beauty() };
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            let v_b = ViewSpec { style, look: Some(beauty_no_vc), ..base_view.clone() };
+            let v_d = ViewSpec { style, look: Some(LookSpec::data()), ..base_view.clone() };
+            let pb = render_png_at_time(&gpu, &renderer_clouds, &scene, Some(&wf), &v_b, Time::ZERO);
+            let pd = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &v_d, Time::ZERO);
+            assert_eq!(pb, pd, "{label} {style:?}: non-shaded draw must ignore clouds");
+        }
+        assert_eq!(renderer_clouds.clouds_bytes(), 0);
+
+        // Draw a cloudy beauty frame, then return to `LookSpec::data()` on the SAME renderer:
+        // must still match `png_clean` byte-for-byte!
+        let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view.clone() };
+        let _beauty_cloudy =
+            render_png_at_time(&gpu, &renderer_clouds, &scene, Some(&wf), &view_beauty, Time::ZERO);
+        assert!(renderer_clouds.clouds_bytes() > 0);
+        let png_data_after =
+            render_png_at_time(&gpu, &renderer_clouds, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(
+            png_clean, png_data_after,
+            "{label}: data look after cloudy beauty draw must restore exact bytes"
+        );
+
+        // Paired failing control: `ForceOnDataLook` mutates data-look bytes!
+        let renderer_ctrl = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_ctrl.clouds_gpu().lock().unwrap();
+            cg.spec = CloudSpec::overcast_stratus();
+            cg.control = CloudControl::ForceOnDataLook;
+        }
+        let png_ctrl = render_png_at_time(&gpu, &renderer_ctrl, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_ne!(png_clean, png_ctrl, "{label}: control ForceOnDataLook must alter data-look bytes");
+        assert!(renderer_ctrl.clouds_bytes() > 0);
+    }
+
+    // `coverage = 0.0` in `LookSpec::beauty()` equals clear sky bytes (`clouds: false`) and 0 B VRAM.
+    let sky_scene = empty_sky_scene();
+    let mut sky_view =
+        ViewSpec::framing(&sky_scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
+    sky_view.pitch = -20.0;
+    let no_post_beauty = LookSpec { post: None, ..LookSpec::beauty() };
+    let view_cov0 = ViewSpec { look: Some(no_post_beauty), ..sky_view.clone() };
+    let view_no_clouds = ViewSpec { look: Some(LookSpec { clouds: false, ..no_post_beauty }), ..sky_view };
+
+    let renderer_clear = Renderer::new(&gpu);
+    let rgba_cov0 = render_at_time(&gpu, &renderer_clear, &sky_scene, None, &view_cov0, Time::ZERO);
+    let rgba_off = render_at_time(&gpu, &renderer_clear, &sky_scene, None, &view_no_clouds, Time::ZERO);
+    assert_eq!(rgba_cov0, rgba_off, "coverage == 0.0 must equal clear sky bytes");
+    assert_eq!(renderer_clear.clouds_bytes(), 0, "coverage == 0.0 must allocate 0 B cloud VRAM");
+
+    // Control: `coverage > 0.0` alters >= 500 sky pixels.
+    {
+        let mut cg = renderer_clear.clouds_gpu().lock().unwrap();
+        cg.spec = CloudSpec::fair_weather_cumulus();
+    }
+    let rgba_cumulus = render_at_time(&gpu, &renderer_clear, &sky_scene, None, &view_cov0, Time::ZERO);
+    let changed = rgba_cumulus
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_off.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| max_channel_diff([a[0], a[1], a[2]], [b[0], b[1], b[2]]) > 2)
+        .count();
+    assert!(changed >= 500, "control coverage=0.45 must alter >= 500 pixels, got {changed}");
+}
+
+/// `C1-1`: Ground shadow lands at `offset = h / tan(elevation)` within 1 cell on GPU, avoids
+/// double-darkening S21-03 building shadows, and fails when `IgnoreSunElevation` is planted.
+#[test]
+fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let scene = empty_sky_scene();
+    let wf = flat_ground_and_wall_frame(true);
+
+    // Sun at 45° elevation from East (+X): shadow projects -X by h / tan(45°) = h.
+    // Put cloud shell at h = 10.0 m AGL (`cell_m = 64.0 m`? Wait: use `domain_size_m = 1024.0` -> `cell_m = 4.0 m`
+    // and `altitude_m = 12.0 m`, so offset = 12.0 / tan(45°) = 12.0 m = 3 cells!).
+    let sun_dir = sun_at(45.0, 90.0); // East (+X), 45 deg elevation
+    let mut spec = CloudSpec::fair_weather_cumulus();
+    spec.altitude_m = 12.0;
+    spec.domain_size_m = 1024.0; // 4.0 m per cell!
+    spec.optical_depth_max = 24.0;
+
+    // Plant a single isolated cloud patch covering cell `(3, 0)` (`x in [12, 16) m, y in [0, 4) m`),
+    // so under 45° sun from +X, its shadow lands at `x in [0, 4) m, y in [0, 4) m` (cell `(0, 0)`),
+    // while `x in [12, 16) m` directly beneath the cloud remains fully sunlit!
+    let mut tile = vec![0u8; (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize];
+    for ix in 3..=4 {
+        for iy in 0..=1 {
+            tile[iy * CLOUD_TILE_SIDE as usize + ix] = 255;
+        }
+    }
+
+    let look_clouds = LookSpec {
+        sky: false,
+        daylight: true,
+        clouds: true,
+        sun_shadows: true,
+        aerial_perspective: false,
+        ambient_occlusion: false,
+        voxel_colour: false,
+        emitter_light: false,
+        post: None,
+    };
+
+    let mut top_view = ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+    top_view.target = [4.0, 2.0, 0.25];
+    top_view.distance = 40.0;
+    top_view.look = Some(look_clouds);
+
+    let renderer = Renderer::new(&gpu);
+    renderer.world_parts().1.lock().unwrap().daylight =
+        Daylight { sun_direction: sun_dir, ..Daylight::BEAUTY };
+    {
+        let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.spec = spec;
+        cg.test_tile_override = Some(tile.clone());
+    }
+    let rgba_cloudy = render_at_time(&gpu, &renderer, &scene, Some(&wf), &top_view, Time::ZERO);
+
+    let view_no_clouds =
+        ViewSpec { look: Some(LookSpec { clouds: false, ..look_clouds }), ..top_view.clone() };
+    let rgba_clear = render_at_time(&gpu, &renderer, &scene, Some(&wf), &view_no_clouds, Time::ZERO);
+
+    // Inspect pixel at world `(x = 2.0, y = 2.0)` (expected shadow spot) vs `(x = 14.0, y = 2.0)`
+    // (directly underneath the cloud, must be sunlit!).
+    let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
+    let cam = Camera::for_scene(&top_view, aspect, &scene, true);
+    let world_to_px = |wx: f64, wy: f64, wz: f64| -> (u32, u32) {
+        let p = cav_core::Vec3::new(wx, wy, wz) - cam.origin;
+        let clip = cam.view_proj.transform(p);
+        let ndc_x = clip[0] / clip[3];
+        let ndc_y = clip[1] / clip[3];
+        let px = ((ndc_x * 0.5 + 0.5) * f64::from(SIZE[0])).round() as u32;
+        let py = ((0.5 - ndc_y * 0.5) * f64::from(SIZE[1])).round() as u32;
+        (px.min(SIZE[0] - 1), py.min(SIZE[1] - 1))
+    };
+
+    let (sx, sy) = world_to_px(2.0, 2.0, 0.25);
+    let (ux, uy) = world_to_px(14.0, 2.0, 0.25);
+    let px_shadow_spot = pixel_rgb(&rgba_cloudy, SIZE[0], sx, sy);
+    let px_clear_spot = pixel_rgb(&rgba_clear, SIZE[0], sx, sy);
+    assert!(
+        px_clear_spot[0] > px_shadow_spot[0] + 25,
+        "projected cloud shadow must darken (2, 2): clear={px_clear_spot:?} vs cloudy={px_shadow_spot:?}"
+    );
+    let px_under_cloud = pixel_rgb(&rgba_cloudy, SIZE[0], ux, uy);
+    let px_under_clear = pixel_rgb(&rgba_clear, SIZE[0], ux, uy);
+    assert!(
+        max_channel_diff(px_under_cloud, px_under_clear) <= 1,
+        "directly under cloud at (14, 2) must stay sunlit: cloudy={px_under_cloud:?} vs clear={px_under_clear:?}"
+    );
+
+    // Verify S21-03 wall building shadow at `(2.5, 4.0, 0.25)` (wall at x=3..3.5, H=4m casts shadow
+    // over x=-1..+3 at y=1..7) does NOT double-darken when cloud shadow also lands on it!
+    let (wx_s, wy_s) = world_to_px(2.5, 4.0, 0.25);
+    let wall_cloudy = pixel_rgb(&rgba_cloudy, SIZE[0], wx_s, wy_s);
+    let wall_clear = pixel_rgb(&rgba_clear, SIZE[0], wx_s, wy_s);
+    assert!(
+        max_channel_diff(wall_cloudy, wall_clear) <= 1,
+        "overlapping building shadow + cloud shadow must not double-darken: cloudy={wall_cloudy:?} vs clear={wall_clear:?}"
+    );
+
+    // Paired failing control: `IgnoreSunElevation` moves shadow from `(2, 2)` to `(14, 2)`!
+    {
+        let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.control = CloudControl::IgnoreSunElevation;
+    }
+    let rgba_bad = render_at_time(&gpu, &renderer, &scene, Some(&wf), &top_view, Time::ZERO);
+    let bad_at_expected = pixel_rgb(&rgba_bad, SIZE[0], sx, sy);
+    let bad_under_cloud = pixel_rgb(&rgba_bad, SIZE[0], ux, uy);
+    assert!(
+        bad_at_expected[0] > px_shadow_spot[0] + 25,
+        "control IgnoreSunElevation must leave true shadow spot (2, 2) sunlit: bad={bad_at_expected:?}"
+    );
+    assert!(
+        px_under_clear[0] > bad_under_cloud[0] + 25,
+        "control IgnoreSunElevation drops shadow directly under cloud (14, 2): bad={bad_under_cloud:?}"
+    );
+}
+
+/// `C1-2`, `C1-4`, `PR-M3`, `PR-M2a`: Sky shell GPU-vs-CPU `f32` twin parity (overcast, cumulus
+/// silver lining, 2° sunset), deterministic wind advection & seek repeatability, and 8-cycle
+/// GPU memory ledger checks.
+#[test]
+fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let scene = empty_sky_scene();
+    let sun_30 = sun_at(30.0, 220.0);
+    let sky_beauty = LookSpec { post: None, ..LookSpec::beauty() };
+
+    let wind_spec =
+        WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 12.0, 10.0, 0.10).expect("valid wind");
+    let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+
+    let mut sunward = ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    sunward.yaw = 220.0;
+    sunward.pitch = -35.0; // looking upward toward 30 deg sun for silver lining
+    sunward.look = Some(sky_beauty);
+
+    for (spec_label, spec) in
+        [("cumulus", CloudSpec::fair_weather_cumulus()), ("overcast", CloudSpec::overcast_stratus())]
+    {
+        for samples in [1u32, 4u32] {
+            let renderer = Renderer::with_samples(&gpu, samples);
+            renderer.world_parts().1.lock().unwrap().daylight =
+                Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+            {
+                let mut cg = renderer.clouds_gpu().lock().unwrap();
+                cg.spec = spec;
+                cg.wind = wind;
+            }
+            let rgba1 = render_at_time(&gpu, &renderer, &scene, None, &sunward, Time::from_seconds(42.0));
+            let rgba2 = render_at_time(&gpu, &renderer, &scene, None, &sunward, Time::from_seconds(42.0));
+            assert_eq!(rgba1, rgba2, "{spec_label} samples={samples}: consecutive frames must match");
+
+            let sky_cfg = renderer.sky_gpu().lock().unwrap().sky;
+            let luts = AtmosphereLuts::build(&sky_cfg.atmosphere, &Default::default(), sun_30);
+            let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
+            let cam = Camera::for_scene(&sunward, aspect, &scene, true);
+            let obs_h = DEFAULT_OBSERVER_HEIGHT_M;
+            let sky_cam = SkyCamera::of(&cam, SIZE, obs_h);
+            let cpu = CloudC1Cpu::build(
+                &spec,
+                &wind,
+                &sky_cfg.atmosphere,
+                Time::from_seconds(42.0),
+                [cam.origin.x + cam.eye.x, cam.origin.y + cam.eye.y],
+                cam.origin.to_array(),
+                obs_h,
+                sun_30,
+                sky_cfg.exposure_scale,
+                CloudControl::None,
+            );
+
+            let mut worst = 0u8;
+            for gy in 0..9u32 {
+                for gx in 0..16u32 {
+                    let px = gx * 20 + 10;
+                    let py = gy * 20 + 10;
+                    let ray = sky_cam.pixel_ray(px, py);
+                    let sky_lin = sky_cfg.sample_linear(Some(&luts.sky_view), obs_h, ray, sun_30);
+                    let cloud_lin = cpu.eval_sky_ray(ray, sky_lin);
+                    let want = encode_srgb8_rgb(tone(cloud_lin).map(|v| v.max(0.0)));
+                    let got = pixel_rgb(&rgba1, SIZE[0], px, py);
+                    worst = worst.max(max_channel_diff(got, want));
+                }
+            }
+            assert!(
+                worst <= 2,
+                "{spec_label} samples={samples}: GPU vs CPU twin worst diff {worst} > 2 sRGB codes"
+            );
+        }
+    }
+
+    // Wind advection moves clouds between t = 0 and t = 20 s, and arbitrary seek order matches bits.
+    let renderer = Renderer::new(&gpu);
+    renderer.world_parts().1.lock().unwrap().daylight =
+        Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+    {
+        let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.spec = CloudSpec::fair_weather_cumulus();
+        cg.wind = wind;
+    }
+    let png_t0 = render_png_at_time(&gpu, &renderer, &scene, None, &sunward, Time::ZERO);
+    let png_t20 = render_png_at_time(&gpu, &renderer, &scene, None, &sunward, Time::from_seconds(20.0));
+    assert_ne!(png_t0, png_t20, "wind advection must translate clouds over 20 s");
+    let _seek_far = render_png_at_time(&gpu, &renderer, &scene, None, &sunward, Time::from_seconds(1.0e6));
+    let png_t20_again = render_png_at_time(&gpu, &renderer, &scene, None, &sunward, Time::from_seconds(20.0));
+    assert_eq!(png_t20, png_t20_again, "seek determinism: t=20s after 10^6s must be bit-identical");
+
+    // Overcast `coverage = 1.0` ground sun term matches `thin_layer_transmittance` on GPU too.
+    let g_eff = CloudSpec::overcast_stratus().cloud_type.effective_asymmetry_g() as f32;
+    let tau_sample = 16.0_f32;
+    let t_ref = thin_layer_transmittance(tau_sample, g_eff);
+    assert!(t_ref > 0.05 && t_ref < 0.45);
+    {
+        let wf = flat_ground_and_wall_frame(false);
+        let mut top_view =
+            ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+        top_view.target = [0.0, 0.0, 0.25];
+        top_view.distance = 20.0;
+        let overcast_look = LookSpec {
+            sky: false,
+            daylight: true,
+            clouds: true,
+            sun_shadows: false,
+            aerial_perspective: false,
+            ambient_occlusion: false,
+            voxel_colour: false,
+            emitter_light: false,
+            post: None,
+        };
+        top_view.look = Some(overcast_look);
+        let overcast_spec = CloudSpec::overcast_stratus();
+        let renderer_ov = Renderer::new(&gpu);
+        let dl = Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+        renderer_ov.world_parts().1.lock().unwrap().daylight = dl;
+        {
+            let mut cg = renderer_ov.clouds_gpu().lock().unwrap();
+            cg.spec = overcast_spec;
+        }
+        let rgba_ov = render_at_time(&gpu, &renderer_ov, &scene, Some(&wf), &top_view, Time::ZERO);
+        let got_ov = pixel_rgb(&rgba_ov, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+
+        let atm_clear = renderer_ov.sky_gpu().lock().unwrap().sky.atmosphere;
+        let cpu_ov = CloudC1Cpu::build(
+            &overcast_spec,
+            &CloudWindProfile::calm(),
+            &atm_clear,
+            Time::ZERO,
+            [0.0, 0.0],
+            [0.0, 0.0, 0.25],
+            DEFAULT_OBSERVER_HEIGHT_M,
+            sun_30,
+            1.0,
+            CloudControl::None,
+        );
+        let t_ov = cpu_ov.eval_ground_shadow([0.0, 0.0, 0.0]);
+        let decode_c = |b: u8| -> f32 {
+            let v = f32::from(b) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let albedo = [190u8, 190, 185].map(decode_c);
+        let cos_sun = sun_30[2].max(0.0);
+        let amb = dl.ambient([0.0, 0.0, 1.0]);
+        let lin_want: [f32; 3] =
+            std::array::from_fn(|c| albedo[c] * (dl.sun_colour[c] * cos_sun * t_ov + amb[c]));
+        let want_ov = encode_srgb8_rgb(tone(lin_want).map(|v| v.max(0.0)));
+        assert!(
+            max_channel_diff(got_ov, want_ov) <= 2,
+            "overcast ground sun term GPU={got_ov:?} vs thin-layer twin {want_ov:?} (T={t_ov:.3})"
+        );
+    }
+
+    // PR-M3 & PR-M2a 8-cycle GPU memory ledger check with clouds active.
+    let mut samples = Vec::with_capacity(8);
+    let mut last_gpu_live_bytes = 0u64;
+    for cycle in 1..=8 {
+        {
+            let target = PaneTarget::new(&gpu, [640, 360]);
+            let frame = Frame {
+                scene: &scene,
+                view: &sunward,
+                highlight: None,
+                time: Time::from_seconds(cycle as f64 * 0.5),
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: None,
+                lod: None,
+            };
+            renderer.draw_complete(&gpu, &target, frame).expect("draw_complete");
+            let _ = gpu.read_rgba8(target.texture()).expect("readback");
+        }
+        let _ = gpu.backend_memory();
+        let mut ledger = MemoryLedger::empty();
+        renderer.memory(&gpu, &mut ledger);
+        last_gpu_live_bytes = ledger.gpu_live_bytes();
+        samples.push(LeakCycleSample::from_ledger(cycle, 64 << 20, &ledger));
+    }
+    let report = evaluate_leak_cycles(&samples, 64 << 20);
+    assert!(report.gpu_exact_passed && report.passed, "PR-M2a leak check failed: {report:?}");
+    let backend = gpu.backend_memory();
+    if backend.total_bytes() > 0 {
+        let check = check_gpu_ledger_vs_backend(last_gpu_live_bytes, backend.total_bytes());
+        assert!(check.passed, "PR-M3 ledger mismatch: {check:?}");
+    }
+}

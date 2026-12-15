@@ -29,7 +29,7 @@ use cav_sim::world::light::shadow::{BlockGrid, WINDOW, WINDOW_WORDS};
 
 use crate::light_shadow::ShadowWindows;
 use crate::light_volume::{Box3, LEVELS};
-use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer};
+use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
 /// Number of hierarchical coarse occupancy levels (`256^3` toroidal bit-grids each).
 pub const SUN_SHADOW_LEVELS: usize = LEVELS;
@@ -710,7 +710,7 @@ fn stamp_brick(
     }
 }
 
-/// Bind group layout for `@group(3)` (`sun_shadow.wgsl`).
+/// Bind group layout for `@group(3)` (`sun_shadow.wgsl` + `clouds_shadow.wgsl`).
 #[must_use]
 pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -736,23 +736,51 @@ pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        size_of::<crate::clouds::CloudShadowUniform>() as u64
+                    ),
+                },
+                count: None,
+            },
         ],
     })
 }
 
-/// Minimal `@group(3)` binding (`0` shadow-volume bytes) bound when sun shadows are off.
+/// Minimal `@group(3)` binding (`0` shadow-volume bytes) bound when sun shadows and clouds are off.
 #[derive(Debug)]
 pub struct SunShadowDummy {
     /// Zeroed uniform (`params.x == 0`).
     pub uniform: TrackedBuffer,
     /// Single 4-byte placeholder storage word.
     pub occ: TrackedBuffer,
-    /// Bind group bound at `@group(3)` when `sun_shadows` is off.
+    /// Placeholder `1 × 1` `R8Unorm` cloud coverage texture.
+    pub cloud_tex: TrackedTexture,
+    /// View of [`Self::cloud_tex`].
+    pub cloud_view: wgpu::TextureView,
+    /// Zeroed cloud shadow uniform (`params.x == 0`).
+    pub cloud_uniform: TrackedBuffer,
+    /// Bind group bound at `@group(3)` when `sun_shadows` and clouds are off.
     pub bind_group: wgpu::BindGroup,
 }
 
 impl SunShadowDummy {
-    /// Creates the off bind group (`128 + 4` bytes, zero shadow volume).
+    /// Creates the off bind group (`128 + 4` bytes + `1×1` cloud placeholder, zero shadow volume).
     #[must_use]
     pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
         use wgpu::BufferUsages as U;
@@ -766,16 +794,60 @@ impl SunShadowDummy {
         tracked::write_buffer(gpu, &uniform, 0, bytemuck::bytes_of(&SunShadowUniform::off()));
         let occ = tracked::buffer(gpu, K::Globals, "sun shadow dummy occ", 4, U::STORAGE | U::COPY_DST);
         tracked::write_buffer(gpu, &occ, 0, &[0u8; 4]);
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow dummy"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: occ.as_entire_binding() },
-            ],
-        });
-        Self { uniform, occ, bind_group }
+        let cloud_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("cloud shadow dummy tex"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let cloud_view = cloud_tex.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let cloud_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "cloud shadow dummy uniform",
+            size_of::<crate::clouds::CloudShadowUniform>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        tracked::write_buffer(
+            gpu,
+            &cloud_uniform,
+            0,
+            bytemuck::bytes_of(&crate::clouds::CloudShadowUniform::off()),
+        );
+        let bind_group =
+            make_group_with_clouds(&gpu.device, layout, &uniform, &occ, &cloud_view, &cloud_uniform);
+        Self { uniform, occ, cloud_tex, cloud_view, cloud_uniform, bind_group }
     }
+}
+
+/// Builds a `@group(3)` bind group pairing sun-shadow buffers with cloud-shadow resources.
+#[must_use]
+pub fn make_group_with_clouds(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sun_uniform: &TrackedBuffer,
+    sun_occ: &TrackedBuffer,
+    cloud_view: &wgpu::TextureView,
+    cloud_uniform: &TrackedBuffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sun & cloud shadow"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: sun_uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: sun_occ.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(cloud_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: cloud_uniform.as_entire_binding() },
+        ],
+    })
 }
 
 /// Lazily allocated GPU state for direct sun cast shadows (`6 MiB` occupancy buffer + `128 B` uniform).
@@ -791,7 +863,7 @@ impl SunShadowGpu {
     /// Allocates the `6 MiB` 3-level occupancy buffer and uniform on the first shaded frame with
     /// `sun_shadows: true`.
     #[must_use]
-    pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout, dummy: &SunShadowDummy) -> Self {
         use wgpu::BufferUsages as U;
         cav_prof::count!(work, "gpu.buffers_created", 2);
         let uniform_buf = tracked::buffer(
@@ -808,14 +880,14 @@ impl SunShadowGpu {
             SUN_SHADOW_BUFFER_BYTES,
             U::STORAGE | U::COPY_DST,
         );
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow"),
+        let bind_group = make_group_with_clouds(
+            &gpu.device,
             layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: occ_buf.as_entire_binding() },
-            ],
-        });
+            &uniform_buf,
+            &occ_buf,
+            &dummy.cloud_view,
+            &dummy.cloud_uniform,
+        );
         Self {
             windows: SunShadowWindows::new(),
             uniform_buf,
@@ -823,6 +895,18 @@ impl SunShadowGpu {
             bind_group,
             last_uniform: SunShadowUniform::off(),
         }
+    }
+
+    /// Underlying `SunShadowUniform` GPU buffer.
+    #[must_use]
+    pub const fn uniform_buf(&self) -> &TrackedBuffer {
+        &self.uniform_buf
+    }
+
+    /// Underlying `sun_occ` GPU occupancy buffer.
+    #[must_use]
+    pub const fn occ_buf(&self) -> &TrackedBuffer {
+        &self.occ_buf
     }
 
     /// Synchronises `ShadowWindows` from `frame`, uploads dirty `2 MiB` windows and the updated

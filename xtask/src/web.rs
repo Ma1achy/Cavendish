@@ -76,6 +76,7 @@ const WGSL_MODULES: [(&str, &[&str]); 12] = [
             "voxel_colour.wgsl",
             "aerial.wgsl",
             "sun_shadow.wgsl",
+            "clouds_shadow.wgsl",
         ],
     ),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
@@ -83,7 +84,7 @@ const WGSL_MODULES: [(&str, &[&str]); 12] = [
     ("light_volume", &["light_volume.wgsl"]),
     ("exposure", &["exposure.wgsl"]),
     ("atmosphere", &["atmosphere.wgsl"]),
-    ("sky", &["tone.wgsl", "sky.wgsl"]),
+    ("sky", &["tone.wgsl", "clouds_c1.wgsl", "sky.wgsl"]),
     ("bloom", &["bloom.wgsl"]),
     ("hdr", &["tone.wgsl", "exposure.wgsl", "hdr.wgsl"]),
 ];
