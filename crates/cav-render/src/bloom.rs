@@ -2497,6 +2497,13 @@ impl BloomPyramid {
         self.up_views.first().or_else(|| self.down_views.first())
     }
 
+    /// Underlying `1x Rgba16Float` texture of the top (`half`-resolution, `size_1`) bloom level
+    /// holding `U_1`, or `None` when empty.
+    #[must_use]
+    pub fn top_texture(&self) -> Option<&wgpu::Texture> {
+        self._up_mips.first().or_else(|| self._down_mips.first()).map(TrackedTexture::raw)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn ensure(&mut self, gpu: &Gpu, pipelines: &BloomPipelines, size: [u32; 2], levels: usize) {
         self.ensure_with_prefilter(gpu, pipelines, size, levels, false);
@@ -2522,7 +2529,9 @@ impl BloomPyramid {
         // Release previous textures before allocating the new chain so peak VRAM never holds two chains.
         self.clear();
         let chain_sizes = mip_chain_sizes(size, levels);
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
         let view_desc = wgpu::TextureViewDescriptor::default();
 
         let mut down_mips = Vec::with_capacity(levels);
@@ -2611,7 +2620,9 @@ impl BloomPyramid {
             return;
         }
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
         let view_desc = wgpu::TextureViewDescriptor::default();
         let make = |label: &str| {
             tracked::texture(

@@ -367,12 +367,15 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     if ao_on {
         out.ao = ao_corner(ao_bits, c);
     }
+    let scale_byte = (word.y >> 24u) & 255u;
+    let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
+    let splat_flag = select(0u, 1u, emitter_is_splatted(slot, word, em_vp));
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u),
-        0u,
+        scale_byte,
         d.slot,
-        0u);
+        splat_flag);
     out.brick = slot.info.z;
     return out;
 }
@@ -390,6 +393,9 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;
     let material = (in.info.x >> 8u) & 255u;
     let level = (in.info.x >> 16u) & 255u;
+    if emitter_is_splat_excluded(in.info.w) {
+        return vec4<f32>(0.0);
+    }
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
@@ -397,7 +403,8 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     let cell_m = slots[in.info.z].lo_cell.w;
-    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m), in.local, in.clip.xy);
+    let emission = emitter_radiance(material, in.info.y);
+    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m) + emission, in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }
 
