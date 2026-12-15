@@ -257,3 +257,164 @@ fn fs_bloom_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(combined, 1.0);
 }
+
+// Separable full-resolution binomial-5 prefilter `(1, 4, 6, 4, 1) / 16` (`high` tier, `TASK-S21-22`),
+// zero outside the pane, pre-rounded to IEEE-754 binary16 RNE.
+@fragment
+fn fs_bloom_binom5_h(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let clamp_edge = (bloom_pass.params.z > 0.5) && (bloom_pass.params.z < 1.5);
+    let p_m2 = bloom_load(coord.x - 2, coord.y, dims, clamp_edge, 0.0);
+    let p_m1 = bloom_load(coord.x - 1, coord.y, dims, clamp_edge, 0.0);
+    let p_0  = bloom_load(coord.x,     coord.y, dims, clamp_edge, 0.0);
+    let p_p1 = bloom_load(coord.x + 1, coord.y, dims, clamp_edge, 0.0);
+    let p_p2 = bloom_load(coord.x + 2, coord.y, dims, clamp_edge, 0.0);
+    let out = (p_m2 + p_p2) * 0.0625 + (p_m1 + p_p1) * 0.25 + p_0 * 0.375;
+    return vec4<f32>(bloom_f16_rne3(out), 1.0);
+}
+
+@fragment
+fn fs_bloom_binom5_v(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let clamp_edge = (bloom_pass.params.z > 0.5) && (bloom_pass.params.z < 1.5);
+    let p_m2 = bloom_load(coord.x, coord.y - 2, dims, clamp_edge, 0.0);
+    let p_m1 = bloom_load(coord.x, coord.y - 1, dims, clamp_edge, 0.0);
+    let p_0  = bloom_load(coord.x, coord.y,     dims, clamp_edge, 0.0);
+    let p_p1 = bloom_load(coord.x, coord.y + 1, dims, clamp_edge, 0.0);
+    let p_p2 = bloom_load(coord.x, coord.y + 2, dims, clamp_edge, 0.0);
+    let out = (p_m2 + p_p2) * 0.0625 + (p_m1 + p_p1) * 0.25 + p_0 * 0.375;
+    return vec4<f32>(bloom_f16_rne3(out), 1.0);
+}
+
+// Bjørge dual Kawase 5-tap downsample (`low` tier, `bloom_filters.py` `dual_kawase_down`):
+// centre 2x2 * 4 + four diagonal 2x2 taps, divided by 8, zero outside the pane.
+@fragment
+fn fs_bloom_dualk_down(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let clamp_edge = (bloom_pass.params.z > 0.5) && (bloom_pass.params.z < 1.5);
+    let bx = coord.x * 2 - 1;
+    let by = coord.y * 2 - 1;
+
+    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
+    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
+    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
+    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
+
+    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
+    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
+    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
+    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+
+    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
+    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
+    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
+    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+
+    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
+    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
+    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
+    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+
+    let c   = box2x2(p11, p21, p12, p22);
+    let d00 = box2x2(p00, p10, p01, p11);
+    let d10 = box2x2(p20, p30, p21, p31);
+    let d01 = box2x2(p02, p12, p03, p13);
+    let d11 = box2x2(p22, p32, p23, p33);
+
+    let out = (c * 4.0 + d00 + d10 + d01 + d11) * 0.125;
+    return vec4<f32>(bloom_f16_rne3(out * bloom_pass.params.x), 1.0);
+}
+
+// Bjørge dual Kawase 8-tap upsample (`low` tier, `bloom_filters.py` `dual_kawase_up`):
+// four axial taps at +-1 src texel (weight 1) + four diagonal taps at +-0.5 src texel (weight 2), /12.
+// Loaded purely into SSA registers (13 texels total, zero local array spill).
+@fragment
+fn fs_bloom_dualk_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(clip.xy);
+    let dims = vec2<i32>(textureDimensions(bloom_src));
+    let clamp_edge = (bloom_pass.params.z > 0.5) && (bloom_pass.params.z < 1.5);
+
+    let half_x = coord.x / 2;
+    let half_y = coord.y / 2;
+    let odd_x = (coord.x - half_x * 2) != 0;
+    let odd_y = (coord.y - half_y * 2) != 0;
+    let bx = half_x - select(2, 1, odd_x);
+    let by = half_y - select(2, 1, odd_y);
+    let fx = select(0.75, 0.25, odd_x);
+    let fy = select(0.75, 0.25, odd_y);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
+    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
+    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
+    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
+    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
+    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
+    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
+    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
+    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
+    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
+    let pc = bloom_load(bx + select(3, 0, odd_x), by + select(3, 0, odd_y), dims, clamp_edge, 0.0);
+
+    let ax_xm = bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
+    let ax_xp = bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
+    let ax_ym = bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
+    let ax_yp = bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
+    let ax = ax_xm + ax_xp + ax_ym + ax_yp;
+
+    let outer_m = select(p13, p10, odd_y);
+    let outer_p = select(p23, p20, odd_y);
+    let o0 = select(outer_m, pc, odd_x);
+    let o1 = select(outer_p, outer_m, odd_x);
+    let o2 = select(pc, outer_p, odd_x);
+    let a0 = select(p11, p01, odd_x);
+    let a1 = select(p21, p11, odd_x);
+    let a2 = select(p31, p21, odd_x);
+    let b0 = select(p12, p02, odd_x);
+    let b1 = select(p22, p12, odd_x);
+    let b2 = select(p32, p22, odd_x);
+
+    let r00 = select(a0, o0, odd_y);
+    let r01 = select(a1, o1, odd_y);
+    let r02 = select(a2, o2, odd_y);
+    let r10 = select(b0, a0, odd_y);
+    let r11 = select(b1, a1, odd_y);
+    let r12 = select(b2, a2, odd_y);
+    let r20 = select(o0, b0, odd_y);
+    let r21 = select(o1, b1, odd_y);
+    let r22 = select(o2, b2, odd_y);
+
+    let fx_dg = select(0.25, 0.75, odd_x);
+    let fy_dg = select(0.25, 0.75, odd_y);
+    let dw00 = (1.0 - fx_dg) * (1.0 - fy_dg);
+    let dw10 = fx_dg * (1.0 - fy_dg);
+    let dw01 = (1.0 - fx_dg) * fy_dg;
+    let dw11 = fx_dg * fy_dg;
+
+    let d_mm = bilerp2x2(r00, r01, r10, r11, dw00, dw10, dw01, dw11);
+    let d_pm = bilerp2x2(r01, r02, r11, r12, dw00, dw10, dw01, dw11);
+    let d_mp = bilerp2x2(r10, r11, r20, r21, dw00, dw10, dw01, dw11);
+    let d_pp = bilerp2x2(r11, r12, r21, r22, dw00, dw10, dw01, dw11);
+    let dg = d_mm + d_pm + d_mp + d_pp;
+
+    let dualk = (ax + dg * 2.0) * (1.0 / 12.0);
+    var combined = dualk * bloom_pass.params.x;
+    let curr_w = bloom_pass.params.y;
+    if curr_w > 0.0 {
+        let curr = max(textureLoad(bloom_curr, coord, 0).rgb, vec3<f32>(0.0));
+        combined = combined + curr * curr_w;
+    }
+    if bloom_pass.params.w > 0.5 {
+        return vec4<f32>(bloom_f16_rne3(combined), 1.0);
+    }
+    return vec4<f32>(combined, 1.0);
+}

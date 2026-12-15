@@ -49,14 +49,14 @@ All checks ran through `C:\src\Cavendish-orch\cargo-s25.ps1` after the final cod
 | `SS-5` | `world::render_source()` validates under `naga::valid::Validator::all()`; `MAX_SUN_SHADOW_STEPS = 128`, `MAX_LEVEL_STEPS = 64`, `EDGE_FADE_BLOCKS = 16.0`, `SUN_OCC_WORDS_PER_LEVEL = 524288` match WGSL literals; `0` unbounded `loop`/`while` tokens; outer fade at `-120` blocks gives `vis ≈ 0.50` (`[0.4, 0.6]`) | Bounded loops (`<= 128`), `WGSL_MODULES` + `naga`, smooth 16-block fade | Drifting `MAX_SUN_SHADOW_STEPS` fails literal check; removing `sun_shadow.wgsl` fails `naga`; `HardEdgeClip` gives binary `0.0` at `-120` blocks |
 | `SS-6` | `SunShadowBudget::default().plan([1920, 1080])` returns `max_steps = 128, capped = false, note = None`; `[2560, 1440]` and tight budget (`200 x 100`, cap `1000` rays / `20 000` steps -> `max_steps = 1`) set `capped = true` and emit `"sun shadows capped: ..."` | Deterministic ray/step cap + `"sun shadows capped: ..."` badge | `SunShadowControl::IgnoreBudgetCap` keeps `max_steps = 64, capped = false, note = None` on the same tight budget |
 
-- **`cargo xtask quick` summary:** **`2116 tests run: 2116 passed (8 slow), 361 skipped`** (`fmt`, `fmt (oracle)`, `fmt (sampler)`, `clippy --workspace --all-targets -- -D warnings`, Python style, `pyright`, `xtask` (`72/72`), `cav-render --lib` (`169/169`)).
+- **`cargo xtask quick` summary:** **`2120 tests run: 2120 passed (8 slow), 365 skipped`** (`fmt`, `fmt (oracle)`, `fmt (sampler)`, `clippy --workspace --all-targets -- -D warnings`, Python style, `pyright`, all workspace quick suites).
 - **GPU compile-check (`cargo test -p cav-render --tests --no-run` + `--test gpu_sun_shadows -- --list`):** all integration targets including `gpu_sun_shadows.rs` (`3` GPU tests) compiled with `0` warnings.
 
 ## 4. Test floor delta (`xtask/floors.txt`)
 
-`xtask/floors.txt` and `plan/tasks.yaml` were left untouched on this branch (`quick 2109`, `gpu 170` from `origin/main`):
-- **Quick tier delta:** **`+7`** new CPU quick tests (`+1` in `cav_sim::world::light::shadow_tests`, `+1` in `cav_render::look::tests`, `+5` in `cav_render::sun_shadow::tests`; `2109 -> 2116`, directly verified by `cargo xtask quick`).
-- **GPU tier delta:** **`+3`** new GPU integration tests in `crates/cav-render/tests/gpu_sun_shadows.rs` (`170 -> 173`).
+`xtask/floors.txt` and `plan/tasks.yaml` were left untouched relative to merged `origin/main` `8a61bbd4` (`quick 2113`, `gpu 174`):
+- **Quick tier delta:** **`+7`** new CPU quick tests (`+1` in `cav_sim::world::light::shadow_tests`, `+1` in `cav_render::look::tests`, `+5` in `cav_render::sun_shadow::tests`; `2113 -> 2120`, directly verified by `cargo xtask quick`).
+- **GPU tier delta:** **`+3`** new GPU integration tests in `crates/cav-render/tests/gpu_sun_shadows.rs` (`174 -> 177`).
 
 ## 5. Coordinator GPU test & 1080p verification commands (GTX 1660 SUPER)
 

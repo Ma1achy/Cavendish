@@ -244,7 +244,12 @@ impl PaneTarget {
         let resolved_tex = {
             let guard = self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &*guard {
-                PaneRouteTargets::Hdr(h) => Some(h.resolved_tex.clone()),
+                PaneRouteTargets::Hdr(h) => h
+                    .last_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade),
                 PaneRouteTargets::Display { .. } => None,
             }
         };
@@ -429,6 +434,7 @@ struct HdrGpuState {
     world: crate::world::WorldPipelines,
     sky: crate::sky::SkyPipelines,
     hdr: crate::hdr::HdrPipelines,
+    resolve_scratch: crate::hdr::HdrResolveScratch,
     bloom_pyramid: crate::bloom::BloomPyramid,
 }
 
@@ -530,6 +536,11 @@ pub struct Renderer {
     /// (`TASK-S21-17`). When `None` (the default), [`Self::draw`] resolves [`crate::hdr::HdrPost`]
     /// from the pane's [`crate::look::ResolvedLook::post`].
     hdr_post: std::sync::Mutex<Option<crate::hdr::HdrPost>>,
+    /// Runtime post-processing quality caps (frame time, per-pane memory, pane size, web/phone
+    /// default `Off`; `TASK-S21-22`).
+    post_caps: std::sync::Mutex<crate::hdr::PostCaps>,
+    /// Stateful frame-time cap tier tracker for `post_caps` (`TASK-S21-22`).
+    post_cap_state: std::sync::Mutex<crate::hdr::PostCapState>,
     /// Lazily compiled `Rgba16Float` pipelines (`None` until a pane enters the HDR route).
     hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
@@ -687,6 +698,8 @@ impl Renderer {
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
             hdr_post: std::sync::Mutex::new(None),
+            post_caps: std::sync::Mutex::new(crate::hdr::PostCaps::desktop()),
+            post_cap_state: std::sync::Mutex::new(crate::hdr::PostCapState::default()),
             hdr_gpu: std::sync::Mutex::new(None),
             post_note: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
@@ -735,6 +748,7 @@ impl Renderer {
             ),
             sky: crate::sky::SkyPipelines::new(gpu, crate::hdr::HDR_FORMAT, self.samples, self.depth_format),
             hdr: crate::hdr::HdrPipelines::new(gpu, self.samples),
+            resolve_scratch: crate::hdr::HdrResolveScratch::new(),
             bloom_pyramid: crate::bloom::BloomPyramid::new(),
         }
     }
@@ -789,11 +803,30 @@ impl Renderer {
             .then_some((state.bloom_pyramid.size(), state.bloom_pyramid.levels()))
     }
 
-    /// Releases the shared `Rgba16Float` [`crate::bloom::BloomPyramid`] textures back to
-    /// `GpuLedger` (`0` bloom chain bytes retained until the next draw with `bloom_strength > 0`).
+    /// Sets runtime post-processing caps (`TASK-S21-22`, [`crate::hdr::PostCaps`]) and resets any
+    /// prior frame-time step-down state.
+    pub fn set_post_caps(&self, caps: crate::hdr::PostCaps) {
+        *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        self.post_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Current runtime post-processing caps (`TASK-S21-22`).
+    #[must_use]
+    pub fn post_caps(&self) -> crate::hdr::PostCaps {
+        *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears any sticky frame-time step-down override in `post_cap_state`.
+    pub fn reset_post_caps(&self) {
+        self.post_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Releases the shared `Rgba16Float` [`crate::bloom::BloomPyramid`] and resolve scratch
+    /// textures back to `GpuLedger` (`0` post scratch bytes retained until the next HDR draw).
     pub fn clear_bloom_pyramid(&self) {
         if let Some(state) = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
             state.bloom_pyramid.clear();
+            state.resolve_scratch.clear();
         }
     }
 
@@ -882,6 +915,7 @@ impl Renderer {
         let effective_look = world_view.look.unwrap_or_default();
         let resolved_look = crate::look::ResolvedLook::of(&world_view);
 
+        let mut cap_note: Option<String> = None;
         let post = if let Some(demanded) = explicit_hdr {
             demanded
         } else if let Some(override_post) =
@@ -889,10 +923,23 @@ impl Renderer {
         {
             override_post
         } else if let Some(spec) = resolved_look.post {
-            crate::hdr::HdrPost::from_spec(spec)?
+            let caps = *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest_times = self.timer.latest();
+            let next_frame = self.timer.next_frame();
+            let time_cap_tier = self
+                .post_cap_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update(spec.quality, &caps, latest_times.as_ref(), next_frame);
+            let capped = crate::hdr::resolve_capped_post(spec, target.size, &caps, time_cap_tier);
+            cap_note = capped.note;
+            crate::hdr::HdrPost::from_spec(capped.effective)?
         } else {
             crate::hdr::HdrPost::OFF
         };
+        if cap_note.is_some() && !effective_look.is_data_layers() && frame.view.style == DrawStyle::Shaded {
+            *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cap_note;
+        }
         let use_hdr_route = if let Some(demanded) = explicit_hdr {
             crate::hdr::validate_hdr_pane(frame.view.style, effective_look, &demanded)?;
             let supported = demanded.control != HdrControl::ForceUnavailable
@@ -1402,6 +1449,7 @@ impl Renderer {
                     &mut encoder,
                     hdr_targets,
                     target.size,
+                    &mut state.resolve_scratch,
                     &mut state.bloom_pyramid,
                     &target.colour_view,
                     &post,

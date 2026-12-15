@@ -69,6 +69,9 @@ pub enum PostQuality {
 }
 
 impl PostQuality {
+    /// All quality tiers in ascending order (`Off`, `Low`, `Standard`, `High`).
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Standard, Self::High];
+
     /// Lowercase tier name used in badges and logs.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -78,6 +81,44 @@ impl PostQuality {
             Self::Standard => "standard",
             Self::High => "high",
         }
+    }
+
+    /// Monotonic rank (`0` = `Off`, `1` = `Low`, `2` = `Standard`, `3` = `High`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 1,
+            Self::Standard => 2,
+            Self::High => 3,
+        }
+    }
+
+    /// Canonical pyramid level count for this quality tier (`0`, `4`, `6`, `7`).
+    #[must_use]
+    pub const fn tier_levels(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 4,
+            Self::Standard => 6,
+            Self::High => 7,
+        }
+    }
+
+    /// Steps one tier down the quality ladder (`High -> Standard -> Low -> Off`).
+    #[must_use]
+    pub const fn step_down(self) -> Self {
+        match self {
+            Self::Off | Self::Low => Self::Off,
+            Self::Standard => Self::Low,
+            Self::High => Self::Standard,
+        }
+    }
+
+    /// Returns the lower-ranked of `self` and `other`.
+    #[must_use]
+    pub const fn min_tier(self, other: Self) -> Self {
+        if self.rank() <= other.rank() { self } else { other }
     }
 }
 

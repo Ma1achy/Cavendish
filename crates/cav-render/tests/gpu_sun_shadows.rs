@@ -21,13 +21,19 @@ use cav_render::{Frame, PaneTarget, Renderer};
 use cav_sim::look::LookSpec;
 use cav_sim::world::World;
 use cav_sim::world::clipmap::{WorldFrame, ring};
+use cav_sim::world::lod_view::LodFrame;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec, dev};
 
 const SIZE: [u32; 2] = [320, 180];
 const FLOOR_ALBEDO: [u8; 3] = [180, 175, 165];
 const WALL_ALBEDO: [u8; 3] = [140, 120, 110];
 
-fn make_frame<'a>(scene: &'a SceneSpec, view: &'a ViewSpec, world: Option<&'a WorldFrame>) -> Frame<'a> {
+fn make_frame_with_lod<'a>(
+    scene: &'a SceneSpec,
+    view: &'a ViewSpec,
+    world: Option<&'a WorldFrame>,
+    lod: Option<&'a LodFrame>,
+) -> Frame<'a> {
     Frame {
         scene,
         view,
@@ -37,8 +43,12 @@ fn make_frame<'a>(scene: &'a SceneSpec, view: &'a ViewSpec, world: Option<&'a Wo
         span: None,
         voxels: None,
         world,
-        lod: None,
+        lod,
     }
+}
+
+fn make_frame<'a>(scene: &'a SceneSpec, view: &'a ViewSpec, world: Option<&'a WorldFrame>) -> Frame<'a> {
+    make_frame_with_lod(scene, view, world, None)
 }
 
 fn build_dev_world_frame(spec: &SceneSpec) -> WorldFrame {
@@ -85,9 +95,10 @@ fn build_wall_and_overhang_frame(include_coarse_brick: bool) -> WorldFrame {
     let mut chunks = BTreeMap::new();
     let mut bricks = BTreeMap::new();
 
-    // Floor across `x in [-32, 64), y in [-32, 64), z = 0` (`z in [0.0, 0.25) m`).
-    for cy in -1..=1 {
-        for cx in -1..=1 {
+    // Floor across `x in [-64, 96), y in [-32, 96), z = 0` (`-16..+24 m` in X, `-8..+24 m` in Y)
+    // so orthographic Top views never clip past the floor edge into sky background.
+    for cy in -1..=2 {
+        for cx in -2..=2 {
             let ck = ChunkKey::new(cx, cy, 0);
             let mut leaves = Vec::new();
             for y in 0..32u32 {
@@ -223,12 +234,19 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
     plain_scene.room = None;
     plain_scene.array.towers.clear();
 
+    let wb = dev::world_box();
+    let wb_wf = build_dev_world_frame(&wb);
+    let town_only = dev::town();
+    let town_only_wf = build_dev_world_frame(&town_only);
     let town = dev::town_colour();
     let town_wf = build_dev_world_frame(&town);
     let thin = dev::thin3d();
     let thin_wf = build_dev_world_frame(&thin);
 
-    // Views tested for SS-2: data look, no look, non-Shaded styles, and beauty with `sun_shadows: false`.
+    // Views tested for SS-2: data look, no look, non-Shaded styles, and sun_shadows-off look.
+    // Note: keep `ambient_occlusion: false` on the shared `renderer` so sticky `WorldGpu::bake_ao`
+    // re-meshing (tested independently in `gpu_ao.rs`) does not shift 16.8 silhouette vertices on
+    // subsequent data-look draws; we test full `LookSpec::beauty()` parity separately below.
     let base_view = ViewSpec {
         target: [3.0, 4.0, 0.25],
         distance: 14.0,
@@ -237,7 +255,12 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
     };
     let no_look_view = ViewSpec { look: None, ..base_view.clone() };
     let no_shadow_beauty = ViewSpec {
-        look: Some(LookSpec { sun_shadows: false, post: None, ..LookSpec::beauty() }),
+        look: Some(LookSpec {
+            ambient_occlusion: false,
+            sun_shadows: false,
+            post: None,
+            ..LookSpec::beauty()
+        }),
         ..base_view.clone()
     };
     let flat_view = ViewSpec { style: DrawStyle::Flat, look: Some(LookSpec::beauty()), ..base_view.clone() };
@@ -271,7 +294,13 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
     );
     assert_eq!(data_before, none_before);
 
-    // Town-colour & thin3d in LookSpec::data() also allocate 0 shadow-volume bytes.
+    // world_box, town, town-colour & thin3d in LookSpec::data() also allocate 0 shadow-volume bytes.
+    let wb_data_view = ViewSpec::home(&wb);
+    let wb_data = renderer.render_rgba(&gpu, make_frame(&wb, &wb_data_view, Some(&wb_wf)), SIZE).unwrap();
+    let town_only_data_view = ViewSpec::home(&town_only);
+    let town_only_data = renderer
+        .render_rgba(&gpu, make_frame(&town_only, &town_only_data_view, Some(&town_only_wf)), SIZE)
+        .unwrap();
     let town_data_view = ViewSpec::home(&town);
     let town_data =
         renderer.render_rgba(&gpu, make_frame(&town, &town_data_view, Some(&town_wf)), SIZE).unwrap();
@@ -280,14 +309,17 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
         renderer.render_rgba(&gpu, make_frame(&thin, &thin_data_view, Some(&thin_wf)), SIZE).unwrap();
     assert_eq!(renderer.sun_shadow_bytes(), 0);
 
-    // 2. Render beauty `sun_shadows: true`: lazily allocates SUN_SHADOW_BUFFER_BYTES and shifts shaded pixels.
-    let beauty_on_view =
-        ViewSpec { look: Some(LookSpec { post: None, ..LookSpec::beauty() }), ..base_view.clone() };
-    let beauty_on =
-        renderer.render_rgba(&gpu, make_frame(&plain_scene, &beauty_on_view, Some(&wall_wf)), SIZE).unwrap();
+    // 2. Render `sun_shadows: true` (`ambient_occlusion: false`): lazily allocates SUN_SHADOW_BUFFER_BYTES
+    //    and shifts shaded wall shadow pixels by >= 10 sRGB codes.
+    let sun_on_view = ViewSpec {
+        look: Some(LookSpec { ambient_occlusion: false, post: None, ..LookSpec::beauty() }),
+        ..base_view.clone()
+    };
+    let sun_on =
+        renderer.render_rgba(&gpu, make_frame(&plain_scene, &sun_on_view, Some(&wall_wf)), SIZE).unwrap();
     assert_eq!(renderer.sun_shadow_bytes(), SUN_SHADOW_BUFFER_BYTES);
 
-    let (changed, worst) = max_channel_diff(&off_beauty_before, &beauty_on);
+    let (changed, worst) = max_channel_diff(&off_beauty_before, &sun_on);
     assert!(
         changed > 200 && worst >= 10,
         "enabling sun_shadows on beauty look must shift wall shadow pixels ({changed} px, worst={worst})"
@@ -315,6 +347,11 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
         renderer.render_rgba(&gpu, make_frame(&plain_scene, &xray_view, Some(&wall_wf)), SIZE).unwrap();
     let paper_after =
         renderer.render_rgba(&gpu, make_frame(&plain_scene, &paper_view, Some(&wall_wf)), SIZE).unwrap();
+    let wb_data_after =
+        renderer.render_rgba(&gpu, make_frame(&wb, &wb_data_view, Some(&wb_wf)), SIZE).unwrap();
+    let town_only_data_after = renderer
+        .render_rgba(&gpu, make_frame(&town_only, &town_only_data_view, Some(&town_only_wf)), SIZE)
+        .unwrap();
     let town_data_after =
         renderer.render_rgba(&gpu, make_frame(&town, &town_data_view, Some(&town_wf)), SIZE).unwrap();
     let thin_data_after =
@@ -328,8 +365,32 @@ fn gpu_ss2_data_look_and_non_shaded_styles_invariant_with_zero_shadow_bytes() {
     assert_eq!(wire_before, wire_after);
     assert_eq!(xray_before, xray_after);
     assert_eq!(paper_before, paper_after);
+    assert_eq!(wb_data, wb_data_after);
+    assert_eq!(town_only_data, town_only_data_after);
     assert_eq!(town_data, town_data_after);
     assert_eq!(thin_data, thin_data_after);
+
+    // Also confirm full `LookSpec::beauty()` (`sun_shadows: true, ambient_occlusion: true`) vs
+    // `LookSpec { sun_shadows: false, ..LookSpec::beauty() }` matches on subsequent `LookSpec::data()`.
+    let renderer_a = Renderer::new(&gpu);
+    let renderer_b = Renderer::new(&gpu);
+    let beauty_full = ViewSpec { look: Some(LookSpec::beauty()), ..base_view.clone() };
+    let beauty_no_sun =
+        ViewSpec { look: Some(LookSpec { sun_shadows: false, ..LookSpec::beauty() }), ..base_view.clone() };
+    let _ =
+        renderer_a.render_rgba(&gpu, make_frame(&plain_scene, &beauty_full, Some(&wall_wf)), SIZE).unwrap();
+    let _ =
+        renderer_b.render_rgba(&gpu, make_frame(&plain_scene, &beauty_no_sun, Some(&wall_wf)), SIZE).unwrap();
+    assert_eq!(renderer_a.sun_shadow_bytes(), SUN_SHADOW_BUFFER_BYTES);
+    assert_eq!(renderer_b.sun_shadow_bytes(), 0);
+    let data_after_full_beauty =
+        renderer_a.render_rgba(&gpu, make_frame(&plain_scene, &base_view, Some(&wall_wf)), SIZE).unwrap();
+    let data_after_ao_only =
+        renderer_b.render_rgba(&gpu, make_frame(&plain_scene, &base_view, Some(&wall_wf)), SIZE).unwrap();
+    assert_eq!(
+        data_after_full_beauty, data_after_ao_only,
+        "data look after full beauty() (with sun_shadows) must match data look after sun_shadows: false"
+    );
 
     // 4. Failing control (SS-2): forcing shadows on data look shifts pixels away from LookSpec::data().
     set_shadow_budget(
@@ -439,7 +500,10 @@ fn gpu_ss3_ss4_wall_overhang_coarse_bricks_match_cpu_twin_and_zero_acne() {
     let mut coarse_view = view_near.clone();
     coarse_view.target = [40.0, 8.0, 0.5];
     coarse_view.distance = 22.0;
-    let coarse_ok = renderer_1x.render_rgba(&gpu, make_frame(&scene, &coarse_view, Some(&wf)), SIZE).unwrap();
+    let coarse_lod = LodFrame { list: Some(vec![(1, ChunkKey::new(2, 0, 0))]), ..LodFrame::default() };
+    let coarse_ok = renderer_1x
+        .render_rgba(&gpu, make_frame_with_lod(&scene, &coarse_view, Some(&wf), Some(&coarse_lod)), SIZE)
+        .unwrap();
     let mid_coarse = pixel(&coarse_ok, SIZE, SIZE[0] / 2, SIZE[1] / 2);
     assert!(
         (0..3).all(|c| mid_coarse[c].abs_diff(want_shadow[c]) <= 2),
@@ -468,8 +532,9 @@ fn gpu_ss3_ss4_wall_overhang_coarse_bricks_match_cpu_twin_and_zero_acne() {
         &renderer_1x,
         SunShadowBudget { control: SunShadowControl::OmitCoarseBricks, ..SunShadowBudget::default() },
     );
-    let coarse_omitted =
-        renderer_1x.render_rgba(&gpu, make_frame(&scene, &coarse_view, Some(&wf)), SIZE).unwrap();
+    let coarse_omitted = renderer_1x
+        .render_rgba(&gpu, make_frame_with_lod(&scene, &coarse_view, Some(&wf), Some(&coarse_lod)), SIZE)
+        .unwrap();
     let mid_omitted = pixel(&coarse_omitted, SIZE, SIZE[0] / 2, SIZE[1] / 2);
     assert!(
         (0..3).map(|c| mid_omitted[c].abs_diff(mid_coarse[c])).max().unwrap() > 15,
@@ -581,10 +646,11 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
         "uncapped frame must not emit cap badge: {notes_uncapped:?}"
     );
 
-    // Tight step budget (`max_steps_per_ray = 4`): near-wall pixels stay shadowed, distant pixels become lit.
+    // Tight ray budget (`max_rays_per_frame = 3_600` on `57_600` px with `max_steps_per_ray = 64` ->
+    // effective `4` steps/ray): near-wall pixels stay shadowed, distant pixels become lit, badge shown.
     set_shadow_budget(
         &renderer,
-        SunShadowBudget { max_steps_per_ray: 4, max_rays_per_frame: 57_600, ..SunShadowBudget::default() },
+        SunShadowBudget { max_steps_per_ray: 64, max_rays_per_frame: 3_600, ..SunShadowBudget::default() },
     );
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view, Some(&wf))).unwrap();
     let capped = gpu.read_rgba8(target.texture()).unwrap();
@@ -603,8 +669,8 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
     set_shadow_budget(
         &renderer,
         SunShadowBudget {
-            max_steps_per_ray: 4,
-            max_rays_per_frame: 57_600,
+            max_steps_per_ray: 64,
+            max_rays_per_frame: 3_600,
             control: SunShadowControl::IgnoreBudgetCap,
             ..SunShadowBudget::default()
         },
@@ -676,14 +742,20 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
     edge_view.distance = 120.0;
     edge_view.look = Some(shadow_look);
 
-    let smooth_edge =
-        renderer_edge.render_rgba(&gpu, make_frame(&scene, &edge_view, Some(&edge_wf)), SIZE).unwrap();
+    let edge_lod = LodFrame {
+        list: Some(vec![(4, ChunkKey::new(-4, 0, 0)), (4, ChunkKey::new(-3, 0, 0))]),
+        ..LodFrame::default()
+    };
+    let smooth_edge = renderer_edge
+        .render_rgba(&gpu, make_frame_with_lod(&scene, &edge_view, Some(&edge_wf), Some(&edge_lod)), SIZE)
+        .unwrap();
     set_shadow_budget(
         &renderer_edge,
         SunShadowBudget { control: SunShadowControl::HardEdgeClip, ..SunShadowBudget::default() },
     );
-    let hard_edge =
-        renderer_edge.render_rgba(&gpu, make_frame(&scene, &edge_view, Some(&edge_wf)), SIZE).unwrap();
+    let hard_edge = renderer_edge
+        .render_rgba(&gpu, make_frame_with_lod(&scene, &edge_view, Some(&edge_wf), Some(&edge_lod)), SIZE)
+        .unwrap();
     let (edge_diff, _) = max_channel_diff(&smooth_edge, &hard_edge);
     assert!(
         edge_diff > 5,

@@ -27,6 +27,7 @@
 //!   caller hands a data pane directly to the HDR final pass.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::photometry::chain::{f16_from_bits, f16_round, srgb_encode, to_code};
@@ -36,11 +37,11 @@ use cav_core::photometry::{
 };
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
-use cav_sim::look::LookSpec;
+use cav_sim::look::{LookSpec, PostQuality, PostSpec};
 
 use crate::bloom::{
-    BloomControl, BloomError, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
-    DEFAULT_REFERENCE_HEIGHT_PX, next_bloom_source_id, resolve_psf_weights,
+    BloomControl, BloomError, BloomFilter, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
+    DEFAULT_REFERENCE_HEIGHT_PX, next_bloom_source_id, pyramid_with_prefilter_byte_size, resolve_psf_weights,
 };
 use crate::daylight;
 use crate::exposure::ExposureUniform;
@@ -181,12 +182,20 @@ pub enum HdrControl {
     /// `T-EXP1` failing control: bypasses the [`EXPOSURE_EV_RANGE`] check in
     /// [`validate_exposure_ev`] and [`validate_hdr_pane`], accepting `1e30` without error.
     BypassExposureRange,
+    /// `T-BLM6` failing control: allocates an unshared `1x Rgba16Float` resolve texture and
+    /// `BloomPyramid` per pane instead of sharing one scratch chain across equal-sized panes,
+    /// exceeding the `200 MiB` 4×1080p delta cap (`~232 MiB > 200 MiB`).
+    ChainPerPane,
 }
 
 impl HdrControl {
     const fn shader_code(self) -> f32 {
         match self {
-            Self::None | Self::ForceUnavailable | Self::BypassDataRefusal | Self::BypassExposureRange => 0.0,
+            Self::None
+            | Self::ForceUnavailable
+            | Self::BypassDataRefusal
+            | Self::BypassExposureRange
+            | Self::ChainPerPane => 0.0,
             Self::AverageBeforeTone => 1.0,
             Self::QuantiseRg11b10 => 2.0,
             Self::DoubleTone => 3.0,
@@ -354,6 +363,11 @@ pub struct HdrPost {
     pub bloom_psf: BloomPsf,
     /// Number of `Rgba16Float` bloom pyramid levels (`4..=7`, default [`DEFAULT_BLOOM_LEVELS`] = `6`).
     pub bloom_levels: u8,
+    /// Bloom filter family (`DualKawase` for `Low`, `Cod13` for `Standard` / `High`, `TASK-S21-22`).
+    pub bloom_filter: BloomFilter,
+    /// Whether the full-resolution separable binomial-5 prefilter runs before downsampling (`High`
+    /// quality tier, `TASK-S21-22`).
+    pub bloom_prefilter: bool,
     /// Test-only bloom fault control ([`BloomControl::None`] in production).
     pub bloom_control: BloomControl,
     /// Forces `neutral_tone` across every sample even when `sample.a >= 0.5`.
@@ -376,6 +390,8 @@ impl HdrPost {
         bloom_strength: 0.0,
         bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
         bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_filter: BloomFilter::Cod13,
+        bloom_prefilter: false,
         bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
@@ -389,6 +405,8 @@ impl HdrPost {
         bloom_strength: 0.0,
         bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
         bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_filter: BloomFilter::Cod13,
+        bloom_prefilter: false,
         bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
@@ -463,17 +481,287 @@ impl HdrPost {
             return Ok(Self::OFF);
         }
         let exposure = PostExposure::from_ev(spec.exposure_ev)?.to_uniform()?;
-        let bloom_psf = BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?;
+        let (bloom_filter, bloom_prefilter, target_levels) = match spec.quality {
+            PostQuality::Off => unreachable!(),
+            PostQuality::Low => (BloomFilter::DualKawase, false, 4u8),
+            PostQuality::Standard => (BloomFilter::Cod13, false, spec.bloom.levels.min(6)),
+            PostQuality::High => (BloomFilter::Cod13, true, spec.bloom.levels.max(7)),
+        };
+        let (bloom_levels, bloom_psf) = match spec.bloom.psf {
+            BloomPsfSpec::Levels { weights, len } => {
+                if usize::from(target_levels) < usize::from(len) {
+                    let sliced = &weights[..usize::from(target_levels)];
+                    let psf = BloomPsf::explicit(sliced)
+                        .or_else(|_| BloomPsf::uniform(usize::from(target_levels)))
+                        .map_err(HdrRouteError::Bloom)?;
+                    (target_levels, psf)
+                } else {
+                    (len, BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?)
+                }
+            }
+            _ => (target_levels, BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?),
+        };
         Ok(Self {
             forced: false,
             exposure,
             bloom_strength: spec.bloom.strength,
             bloom_psf,
-            bloom_levels: spec.bloom.levels,
+            bloom_levels,
+            bloom_filter,
+            bloom_prefilter,
             bloom_control: BloomControl::None,
             force_tone_all: false,
             control: HdrControl::None,
         })
+    }
+}
+
+/// Default per-frame GPU time budget for post-processing quality caps (`60 fps` budget, `16.0 ms`,
+/// `TASK-S21-22`).
+pub const DEFAULT_FRAME_TIME_CAP_MS: f64 = 16.0;
+
+/// Default per-pane HDR colour + shared-chain memory cap (`256 MiB`, allowing `1080p` and `1440p`
+/// while stepping down `4K` and oversized panes, `TASK-S21-22`).
+pub const DEFAULT_PANE_MEMORY_CAP_BYTES: u64 = 256 << 20;
+
+/// Maximum pixel count (`width * height`) allowed at [`PostQuality::High`] before stepping down
+/// (`1440p` = `3 686 400 px`, `TASK-S21-22`).
+pub const DEFAULT_MAX_HIGH_PIXELS: u64 = 3_700_000;
+
+/// Maximum pixel count (`width * height`) allowed at [`PostQuality::Standard`] before stepping down
+/// (`4K` `3840 × 2160 = 8 294 400 px` steps down, `TASK-S21-22`).
+pub const DEFAULT_MAX_STANDARD_PIXELS: u64 = 6_000_000;
+
+/// Reason a post-processing quality tier was stepped down by [`PostCaps`] (`TASK-S21-22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapReason {
+    /// Pane pixel count exceeded [`PostCaps::max_high_pixels`] or [`PostCaps::max_standard_pixels`].
+    PaneSize,
+    /// Estimated per-pane HDR colour + post-chain memory exceeded [`PostCaps::pane_memory_cap_bytes`].
+    PaneMemory,
+    /// Measured GPU frame time exceeded [`PostCaps::frame_time_cap_ms`].
+    FrameTime,
+}
+
+impl CapReason {
+    /// Short badge label formatted after `"post: capped (...)"` (merged into the `post:` header
+    /// warning by `cav_app::header::warnings`).
+    #[must_use]
+    pub const fn badge_phrase(self) -> &'static str {
+        match self {
+            Self::PaneSize => "capped (pane size)",
+            Self::PaneMemory => "capped (pane memory)",
+            Self::FrameTime => "capped (frame time)",
+        }
+    }
+}
+
+/// Runtime caps and platform defaults for the bloom quality ladder (`TASK-S21-22`,
+/// `docs/research/bloom-and-post.md` §§4.1, 4.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostCaps {
+    /// Optional per-frame GPU time ceiling in milliseconds (`None` disables the time cap).
+    pub frame_time_cap_ms: Option<f64>,
+    /// Optional per-pane HDR colour-target + post-chain memory ceiling in bytes (`None` disables).
+    pub pane_memory_cap_bytes: Option<u64>,
+    /// Maximum pane pixels (`width * height`) permitted for [`PostQuality::High`].
+    pub max_high_pixels: u64,
+    /// Maximum pane pixels (`width * height`) permitted for [`PostQuality::Standard`].
+    pub max_standard_pixels: u64,
+    /// When `true` (web browser or phone viewport), the uncustomised beauty default
+    /// ([`PostSpec::beauty`]) defaults to [`PostQuality::Off`].
+    pub default_off: bool,
+}
+
+impl Default for PostCaps {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+impl PostCaps {
+    /// Desktop default caps (`16.0 ms` frame time cap, `256 MiB` per-pane memory cap, `1440p`
+    /// max `High`, `default_off = false`).
+    #[must_use]
+    pub const fn desktop() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(DEFAULT_PANE_MEMORY_CAP_BYTES),
+            max_high_pixels: DEFAULT_MAX_HIGH_PIXELS,
+            max_standard_pixels: DEFAULT_MAX_STANDARD_PIXELS,
+            default_off: false,
+        }
+    }
+
+    /// Web browser default caps (`default_off = true`, `192 MiB` per-pane memory cap, `1080p` max
+    /// `High`, `1440p` max `Standard`).
+    #[must_use]
+    pub const fn web() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(192 << 20),
+            max_high_pixels: 2_200_000,
+            max_standard_pixels: DEFAULT_MAX_HIGH_PIXELS,
+            default_off: true,
+        }
+    }
+
+    /// Phone / compact touch viewport caps (`default_off = true`, `128 MiB` per-pane memory cap,
+    /// stepping `1170 × 2532` panes down).
+    #[must_use]
+    pub const fn phone() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(128 << 20),
+            max_high_pixels: 1_500_000,
+            max_standard_pixels: 2_500_000,
+            default_off: true,
+        }
+    }
+
+    /// Disables all caps and platform `Off` defaults (used for `PostCaps` failing controls).
+    #[must_use]
+    pub const fn uncapped() -> Self {
+        Self {
+            frame_time_cap_ms: None,
+            pane_memory_cap_bytes: None,
+            max_high_pixels: u64::MAX,
+            max_standard_pixels: u64::MAX,
+            default_off: false,
+        }
+    }
+}
+
+/// Estimates the `Rgba16Float` + `Rgba8UnormSrgb` colour-target and post-chain VRAM footprint in
+/// bytes of one pane of `size = [width, height]` at `quality` and `levels` (`0` for `Off`).
+#[must_use]
+pub fn estimated_pane_hdr_bytes(size: [u32; 2], quality: PostQuality, levels: u8) -> u64 {
+    if quality == PostQuality::Off {
+        return 0;
+    }
+    let px = u64::from(size[0].max(1)) * u64::from(size[1].max(1));
+    // 4x Rgba16Float (32 B/px) + 1x Rgba16Float resolve (8 B/px) + 1x Rgba8UnormSrgb (4 B/px) = 44 B/px.
+    let colour_bytes = 44 * px;
+    let tier_levels = match quality {
+        PostQuality::Off => 0,
+        PostQuality::Low => 4,
+        PostQuality::Standard => usize::from(levels.clamp(4, 6)),
+        PostQuality::High => usize::from(levels.clamp(7, 7)),
+    };
+    colour_bytes + pyramid_with_prefilter_byte_size(size, tier_levels, quality == PostQuality::High)
+}
+
+/// Outcome of applying [`PostCaps`] and any active frame-time step-down to a pane's [`PostSpec`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CappedPost {
+    /// Effective [`PostSpec`] after platform defaults, pane-size, memory, and frame-time caps.
+    pub effective: PostSpec,
+    /// Active cap reasons in order of application.
+    pub reasons: Vec<CapReason>,
+    /// Formatted `"post: capped (...)"` badge note when any cap stepped the tier down, else `None`.
+    pub note: Option<String>,
+}
+
+/// Applies [`PostCaps`] and an optional `time_cap_tier` ceiling to `spec` for a pane of `size`
+/// pixels (`TASK-S21-22`).
+#[must_use]
+pub fn resolve_capped_post(
+    spec: PostSpec,
+    size: [u32; 2],
+    caps: &PostCaps,
+    time_cap_tier: Option<PostQuality>,
+) -> CappedPost {
+    let mut quality = spec.quality;
+    let mut reasons = Vec::new();
+    if caps.default_off && spec == PostSpec::beauty() {
+        quality = PostQuality::Off;
+    }
+    if quality != PostQuality::Off {
+        let px = u64::from(size[0].max(1)) * u64::from(size[1].max(1));
+        if px > caps.max_standard_pixels && quality.rank() > PostQuality::Low.rank() {
+            quality = PostQuality::Low;
+            reasons.push(CapReason::PaneSize);
+        } else if px > caps.max_high_pixels && quality.rank() > PostQuality::Standard.rank() {
+            quality = PostQuality::Standard;
+            reasons.push(CapReason::PaneSize);
+        }
+        if let Some(mem_cap) = caps.pane_memory_cap_bytes {
+            let mut stepped = false;
+            while quality != PostQuality::Off
+                && estimated_pane_hdr_bytes(size, quality, spec.bloom.levels) > mem_cap
+            {
+                quality = quality.step_down();
+                stepped = true;
+            }
+            if stepped {
+                reasons.push(CapReason::PaneMemory);
+            }
+        }
+        if let Some(cap_tier) = time_cap_tier
+            && quality.rank() > cap_tier.rank()
+        {
+            quality = cap_tier;
+            reasons.push(CapReason::FrameTime);
+        }
+    }
+    let effective = PostSpec { quality, ..spec };
+    let note = (!reasons.is_empty()).then(|| {
+        let phrases: Vec<&str> = reasons.iter().map(|r| r.badge_phrase()).collect();
+        format!("post: {}", phrases.join("; "))
+    });
+    CappedPost { effective, reasons, note }
+}
+
+/// Stateful per-frame GPU time cap tracker for [`crate::Renderer`] (`TASK-S21-22`), ignoring
+/// stale in-flight [`crate::gpu_time::GpuFrameTimes`] submitted before the previous step-down.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PostCapState {
+    requested_quality: Option<PostQuality>,
+    time_cap_tier: Option<PostQuality>,
+    last_decision_frame: u64,
+    last_seen_frame: Option<u64>,
+}
+
+impl PostCapState {
+    pub(crate) fn reset(&mut self) {
+        self.requested_quality = None;
+        self.time_cap_tier = None;
+        self.last_decision_frame = 0;
+        self.last_seen_frame = None;
+    }
+
+    /// Updates `time_cap_tier` from `latest_times` (non-blocking) if a newer post-decision GPU
+    /// frame exceeded `caps.frame_time_cap_ms`.
+    pub(crate) fn update(
+        &mut self,
+        requested: PostQuality,
+        caps: &PostCaps,
+        latest_times: Option<&crate::gpu_time::GpuFrameTimes>,
+        submitted_count: u64,
+    ) -> Option<PostQuality> {
+        if self.requested_quality != Some(requested) {
+            self.requested_quality = Some(requested);
+            self.time_cap_tier = None;
+            self.last_decision_frame = submitted_count;
+        }
+        let Some(cap_ms) = caps.frame_time_cap_ms else {
+            self.time_cap_tier = None;
+            return None;
+        };
+        if let Some(times) = latest_times
+            && self.last_seen_frame != Some(times.frame)
+        {
+            self.last_seen_frame = Some(times.frame);
+            if times.frame >= self.last_decision_frame && times.frame_ms > cap_ms {
+                let current = self.time_cap_tier.map_or(requested, |t| t.min_tier(requested));
+                let next = current.step_down();
+                if next != current || self.time_cap_tier.is_none() {
+                    self.time_cap_tier = Some(next);
+                    self.last_decision_frame = submitted_count;
+                }
+            }
+        }
+        self.time_cap_tier
     }
 }
 
@@ -524,13 +812,20 @@ impl HdrFinalUniform {
     /// Lowers `post` into the GPU uniform layout read by `hdr.wgsl`.
     #[must_use]
     pub const fn of(post: &HdrPost) -> Self {
+        let bloom_mode = if matches!(post.bloom_control, BloomControl::ClampToEdge) {
+            1.0
+        } else if matches!(post.bloom_filter, BloomFilter::DualKawase) {
+            2.0
+        } else {
+            0.0
+        };
         Self {
             expo: post.exposure,
             params: [
                 post.bloom_strength,
                 if post.force_tone_all { 1.0 } else { 0.0 },
                 post.control.shader_code(),
-                if matches!(post.bloom_control, BloomControl::ClampToEdge) { 1.0 } else { 0.0 },
+                bloom_mode,
             ],
         }
     }
@@ -836,8 +1131,8 @@ impl HdrPipelines {
     }
 
     /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
-    /// linear average), optional `"bloom down"` / `"bloom up"` pyramid passes when
-    /// `post.bloom_strength > 0.0`, and `"hdr final"` (per-sample bloom mix + exposure +
+    /// linear average), optional `"bloom prefilter"` / `"bloom down"` / `"bloom up"` pyramid passes
+    /// when `post.bloom_strength > 0.0`, and `"hdr final"` (per-sample bloom mix + exposure +
     /// `neutral_tone` -> linear average -> `colour_view` `Rgba8UnormSrgb`).
     ///
     /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)`.
@@ -848,6 +1143,7 @@ impl HdrPipelines {
         encoder: &mut wgpu::CommandEncoder,
         targets: &HdrPaneTargets,
         pane_size: [u32; 2],
+        resolve_scratch: &mut HdrResolveScratch,
         pyramid: &mut BloomPyramid,
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
@@ -855,12 +1151,98 @@ impl HdrPipelines {
     ) -> (u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+
+        if post.control == HdrControl::ChainPerPane {
+            let mut per_pane_guard =
+                targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let chain = per_pane_guard.get_or_insert_with(|| Box::new(PerPaneChain::new(gpu, pane_size)));
+            if chain.size != pane_size {
+                **chain = PerPaneChain::new(gpu, pane_size);
+            }
+            {
+                let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("hdr resolve"),
+                    timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &chain.resolved_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                resolve_pass.set_pipeline(&self.resolve_pipeline);
+                resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
+                resolve_pass.draw(0..3, 0..1);
+            }
+            *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::downgrade(&chain.resolved_tex));
+            let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
+                let weights =
+                    resolve_psf_weights(post.bloom_psf, pane_size[1].max(1), usize::from(post.bloom_levels))
+                        .expect("validated before draw");
+                let (bp, bd, bb) = self.bloom.encode_filtered(
+                    gpu,
+                    encoder,
+                    &mut chain.pyramid,
+                    chain.source_id,
+                    &chain.resolved_view,
+                    pane_size,
+                    &weights,
+                    post.bloom_filter,
+                    post.bloom_prefilter,
+                    post.bloom_control,
+                    None,
+                    timing,
+                );
+                targets.ensure_final_bloom_bind_group(gpu, self, &chain.pyramid);
+                (bp, bd, bb, true)
+            } else {
+                (0, 0, 0, false)
+            };
+            {
+                let bloom_bg_guard = use_bloom_view.then(|| {
+                    targets.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                let final_bg = match bloom_bg_guard.as_ref() {
+                    Some(guard) => &guard.as_ref().expect("created above").1,
+                    None => &targets.final_zero_bind_group,
+                };
+                let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("hdr final"),
+                    timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: colour_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                final_pass.set_pipeline(&self.final_pipeline);
+                final_pass.set_bind_group(0, final_bg, &[]);
+                final_pass.draw(0..3, 0..1);
+            }
+            return (2 + bloom_passes, 2 + bloom_draws, (size_of::<HdrFinalUniform>() as u64) + bloom_bytes);
+        }
+
+        // Release any leftover per-pane chain if this pane previously ran the `ChainPerPane` control.
+        *targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
         {
             let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr resolve"),
                 timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.resolved_view,
+                    view: resolved_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -875,19 +1257,23 @@ impl HdrPipelines {
             resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
+        *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::downgrade(resolved_arc));
 
         let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
             let weights =
                 resolve_psf_weights(post.bloom_psf, pane_size[1].max(1), usize::from(post.bloom_levels))
                     .expect("validated before draw");
-            let (bp, bd, bb) = self.bloom.encode(
+            let (bp, bd, bb) = self.bloom.encode_filtered(
                 gpu,
                 encoder,
                 pyramid,
-                targets.source_id,
-                &targets.resolved_view,
+                resolve_source_id,
+                resolved_view,
                 pane_size,
                 &weights,
+                post.bloom_filter,
+                post.bloom_prefilter,
                 post.bloom_control,
                 None,
                 timing,
@@ -929,21 +1315,126 @@ impl HdrPipelines {
     }
 }
 
-/// Per-pane `Rgba16Float` targets (`samples`× multisampled linear HDR scene target + `1x`
-/// plain-average bloom-resolve target) and cached bind groups, allocated lazily only on beauty
-/// panes with an active post route.
+/// Shared `1x Rgba16Float` plain-average bloom-resolve scratch texture owned by [`HdrGpuState`]
+/// and reused sequentially across equal-sized HDR panes (`TASK-S21-22`, saving `8 B/px` = `15.82 MiB`
+/// per additional 1080p pane).
+#[derive(Debug, Default)]
+pub(crate) struct HdrResolveScratch {
+    size: [u32; 2],
+    source_id: u64,
+    tex: Option<Arc<TrackedTexture>>,
+    view: Option<wgpu::TextureView>,
+}
+
+impl HdrResolveScratch {
+    pub(crate) const fn new() -> Self {
+        Self { size: [0, 0], source_id: 0, tex: None, view: None }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.view = None;
+        self.tex = None;
+        self.size = [0, 0];
+        self.source_id = 0;
+    }
+
+    pub(crate) fn ensure(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+    ) -> (&Arc<TrackedTexture>, &wgpu::TextureView, u64) {
+        let size = [size[0].max(1), size[1].max(1)];
+        if self.size != size || self.tex.is_none() {
+            self.clear();
+            let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC;
+            let tex = Arc::new(tracked::texture(
+                gpu,
+                K::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some("hdr resolve scratch"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage,
+                    view_formats: &[],
+                },
+            ));
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.size = size;
+            self.source_id = next_bloom_source_id();
+            self.tex = Some(tex);
+            self.view = Some(view);
+        }
+        (
+            self.tex.as_ref().expect("allocated above"),
+            self.view.as_ref().expect("allocated above"),
+            self.source_id,
+        )
+    }
+}
+
+/// Unshared per-pane `1x Rgba16Float` resolve + `BloomPyramid` allocated ONLY under
+/// [`HdrControl::ChainPerPane`] (`T-BLM6b` paired failing control).
+#[derive(Debug)]
+pub(crate) struct PerPaneChain {
+    pub(crate) size: [u32; 2],
+    pub(crate) source_id: u64,
+    pub(crate) resolved_tex: Arc<TrackedTexture>,
+    pub(crate) resolved_view: wgpu::TextureView,
+    pub(crate) pyramid: BloomPyramid,
+}
+
+impl PerPaneChain {
+    fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+        let size = [size[0].max(1), size[1].max(1)];
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let resolved_tex = Arc::new(tracked::texture(
+            gpu,
+            K::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("pane, unshared hdr resolved"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage,
+                view_formats: &[],
+            },
+        ));
+        let resolved_view = resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            size,
+            source_id: next_bloom_source_id(),
+            resolved_tex,
+            resolved_view,
+            pyramid: BloomPyramid::new(),
+        }
+    }
+}
+
+/// Per-pane `Rgba16Float` scene target (`samples`× multisampled linear HDR scene target) and
+/// cached bind groups, allocated lazily only on beauty panes with an active post route. The `1x`
+/// resolve scratch and bloom pyramid are shared across equal-sized panes in `HdrGpuState`.
 #[derive(Debug)]
 pub(crate) struct HdrPaneTargets {
     pub(crate) pipelines_id: usize,
-    pub(crate) source_id: u64,
     pub(crate) samples: u32,
     pub(crate) _scene_tex: TrackedTexture,
     pub(crate) scene_view: wgpu::TextureView,
-    pub(crate) resolved_tex: TrackedTexture,
-    pub(crate) resolved_view: wgpu::TextureView,
     pub(crate) resolve_bind_group: wgpu::BindGroup,
     pub(crate) final_zero_bind_group: wgpu::BindGroup,
-    pub(crate) final_bloom_bind_group: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
+    pub(crate) final_bloom_bind_group: Mutex<Option<(u64, wgpu::BindGroup)>>,
+    pub(crate) last_resolved: Mutex<Option<Weak<TrackedTexture>>>,
+    pub(crate) per_pane_chain: Mutex<Option<Box<PerPaneChain>>>,
 }
 
 impl HdrPaneTargets {
@@ -968,23 +1459,8 @@ impl HdrPaneTargets {
                 view_formats: &[],
             },
         );
-        let resolved_tex = tracked::texture(
-            gpu,
-            K::Targets,
-            &wgpu::TextureDescriptor {
-                label: Some("pane, hdr resolved"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HDR_FORMAT,
-                usage,
-                view_formats: &[],
-            },
-        );
         let view_desc = wgpu::TextureViewDescriptor::default();
         let scene_view = scene_tex.create_view(&view_desc);
-        let resolved_view = resolved_tex.create_view(&view_desc);
         let scene_binding = u32::from(samples <= 1);
         let resolve_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hdr resolve"),
@@ -1011,15 +1487,14 @@ impl HdrPaneTargets {
         });
         Self {
             pipelines_id: std::ptr::from_ref(pipelines).addr(),
-            source_id: next_bloom_source_id(),
             samples,
             _scene_tex: scene_tex,
             scene_view,
-            resolved_tex,
-            resolved_view,
             resolve_bind_group,
             final_zero_bind_group,
-            final_bloom_bind_group: std::sync::Mutex::new(None),
+            final_bloom_bind_group: Mutex::new(None),
+            last_resolved: Mutex::new(None),
+            per_pane_chain: Mutex::new(None),
         }
     }
 
@@ -1760,6 +2235,94 @@ mod tests {
         assert!(
             (1.75..=2.25).contains(&fixed_ratio),
             "T-LOOK1c fixed-pixel control must differ by ~2x in pane-height units, got {fixed_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn t_blm6_ladder_lowering_memory_estimate_and_post_caps() {
+        use cav_sim::look::{BloomPsfSpec, BloomSpec, PostQuality, PostSpec};
+
+        // 1. Quality ladder lowering (`Off`, `Low`, `Standard`, `High`):
+        let spec_for = |quality: PostQuality| PostSpec {
+            quality,
+            bloom: BloomSpec { levels: 6, ..PostSpec::beauty().bloom },
+            ..PostSpec::beauty()
+        };
+        let low = HdrPost::from_spec(spec_for(PostQuality::Low)).unwrap();
+        assert_eq!(low.bloom_filter, BloomFilter::DualKawase);
+        assert!(!low.bloom_prefilter);
+        assert_eq!(low.bloom_levels, 4);
+
+        let std_post = HdrPost::from_spec(spec_for(PostQuality::Standard)).unwrap();
+        assert_eq!(std_post.bloom_filter, BloomFilter::Cod13);
+        assert!(!std_post.bloom_prefilter);
+        assert_eq!(std_post.bloom_levels, 6);
+
+        let high = HdrPost::from_spec(spec_for(PostQuality::High)).unwrap();
+        assert_eq!(high.bloom_filter, BloomFilter::Cod13);
+        assert!(high.bloom_prefilter);
+        assert_eq!(high.bloom_levels, 7);
+
+        let explicit6 = PostSpec {
+            quality: PostQuality::Low,
+            bloom: BloomSpec {
+                psf: BloomPsfSpec::Levels { weights: [0.4, 0.3, 0.15, 0.1, 0.03, 0.02, 0.0], len: 6 },
+                ..PostSpec::beauty().bloom
+            },
+            ..PostSpec::beauty()
+        };
+        let low_sliced = HdrPost::from_spec(explicit6).unwrap();
+        assert_eq!(low_sliced.bloom_levels, 4);
+
+        // 2. Web & phone `default_off`: uncustomised `PostSpec::beauty()` becomes `Off` while
+        //    an explicitly requested bloom keeps its requested tier (subject to pane-size/memory caps):
+        let res_web_default = resolve_capped_post(PostSpec::beauty(), [1280, 720], &PostCaps::web(), None);
+        assert_eq!(res_web_default.effective.quality, PostQuality::Off);
+        assert!(res_web_default.reasons.is_empty());
+        assert_eq!(res_web_default.note, None);
+
+        let custom_high = PostSpec { quality: PostQuality::High, ..PostSpec::beauty() };
+        let res_phone_size = resolve_capped_post(custom_high, [1920, 1080], &PostCaps::phone(), None);
+        assert_eq!(res_phone_size.effective.quality, PostQuality::Standard);
+        assert!(res_phone_size.reasons.contains(&CapReason::PaneSize));
+        assert!(res_phone_size.note.as_deref().unwrap().contains("capped (pane size)"));
+
+        // 3. Per-pane memory cap steps `High` down to `Standard` with badge, while `uncapped()` keeps `High`:
+        let est_1080p_high = estimated_pane_hdr_bytes([1920, 1080], PostQuality::High, 7);
+        let est_1080p_std = estimated_pane_hdr_bytes([1920, 1080], PostQuality::Standard, 6);
+        assert!(est_1080p_high > 110 << 20);
+        assert!(est_1080p_std <= 110 << 20);
+        let mem_caps = PostCaps { pane_memory_cap_bytes: Some(110 << 20), ..PostCaps::desktop() };
+        let res_mem = resolve_capped_post(custom_high, [1920, 1080], &mem_caps, None);
+        assert_eq!(res_mem.effective.quality, PostQuality::Standard);
+        assert_eq!(res_mem.reasons, vec![CapReason::PaneMemory]);
+        assert_eq!(res_mem.note.as_deref(), Some("post: capped (pane memory)"));
+
+        let res_uncapped = resolve_capped_post(custom_high, [1920, 1080], &PostCaps::uncapped(), None);
+        assert_eq!(res_uncapped.effective.quality, PostQuality::High);
+        assert!(res_uncapped.reasons.is_empty());
+
+        // 4. `PostCapState` ignores stale pre-decision GPU timestamps and steps down cleanly:
+        let mut cap_state = PostCapState::default();
+        let time_caps = PostCaps { frame_time_cap_ms: Some(10.0), ..PostCaps::desktop() };
+        assert_eq!(cap_state.update(PostQuality::High, &time_caps, None, 1), None);
+        // Stale frame `0` from before `requested_quality` decision at frame `1` is ignored:
+        let frame_times = |frame: u64, frame_ms: f64| crate::gpu_time::GpuFrameTimes {
+            frame,
+            scopes: Vec::new(),
+            frame_ms,
+            frame_source: crate::gpu_time::FrameSource::Passes,
+            alignment: None,
+            vertex_invocations: None,
+            fragment_invocations: None,
+        };
+        let stale = frame_times(0, 40.0);
+        assert_eq!(cap_state.update(PostQuality::High, &time_caps, Some(&stale), 2), None);
+        // Post-decision frame `2` exceeding `10.0 ms` steps `High -> Standard`:
+        let slow = frame_times(2, 15.0);
+        assert_eq!(
+            cap_state.update(PostQuality::High, &time_caps, Some(&slow), 3),
+            Some(PostQuality::Standard)
         );
     }
 }

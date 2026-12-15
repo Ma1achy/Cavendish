@@ -567,22 +567,25 @@ fn gpu_t_blm4_strength_zero_is_bit_identical_to_forced_hdr_route_and_ledger_hold
     let targets_after_two = ledger_two.gpu_kind(GpuMemoryKind::Targets).live_bytes;
 
     let chain_bytes = pyramid_byte_size(SIZE, 6);
+    let px = u64::from(SIZE[0]) * u64::from(SIZE[1]);
+    let resolve_bytes = 8 * px;
     // Per-pane HDR targets: `1x Rgba8UnormSrgb` (4 B/px) + `4x depth` (`4 * depth_bps`, i.e. 32 B/px
     // on `Depth32FloatStencil8` or 16 B/px on `Depth24PlusStencil8`) + `1x R32Float` resolved depth
-    // (4 B/px) + `4x Rgba16Float` HDR scene (32 B/px) + `1x Rgba16Float` HDR resolve (8 B/px)
-    // = `80 B/px` (`4 608 000` B at `320 x 180`) on `Depth32FloatStencil8`, or `64 B/px` on `Depth24PlusStencil8`.
+    // (4 B/px) + `4x Rgba16Float` HDR scene (32 B/px) = `72 B/px` on `Depth32FloatStencil8`, while
+    // both the `1x Rgba16Float` resolve scratch (8 B/px) and `BloomPyramid` are shared across
+    // equal-sized panes (`TASK-S21-22`).
     let depth_bps = cav_gpu::memory::format_bytes_per_sample(cav_render::renderer::depth_format(&gpu.device));
-    let pane_bpp = 4 + 4 * depth_bps + 4 + 32 + 8;
-    let pane_only_bytes = pane_bpp * u64::from(SIZE[0]) * u64::from(SIZE[1]);
+    let pane_bpp = 4 + 4 * depth_bps + 4 + 32;
+    let pane_only_bytes = pane_bpp * px;
     assert_eq!(
         targets_after_one - targets_before,
-        pane_only_bytes + chain_bytes,
-        "first HDR beauty pane must allocate {pane_only_bytes} per-pane bytes + {chain_bytes} shared BloomPyramid bytes"
+        pane_only_bytes + resolve_bytes + chain_bytes,
+        "first HDR beauty pane must allocate {pane_only_bytes} per-pane bytes + {resolve_bytes} shared resolve + {chain_bytes} shared BloomPyramid bytes"
     );
     assert_eq!(
         targets_after_two - targets_after_one,
         pane_only_bytes,
-        "second equal-sized pane must share the existing {chain_bytes}-byte BloomPyramid (0 extra pyramid bytes)"
+        "second equal-sized pane must share the existing {resolve_bytes}-byte resolve and {chain_bytes}-byte BloomPyramid (0 extra scratch bytes)"
     );
     drop((pane_a, pane_b));
 
