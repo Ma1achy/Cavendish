@@ -305,9 +305,9 @@ pub fn unpack_quad(quad: [u32; 2], slot: u16) -> [ChunkVertex; 4] {
 /// top comes down when the highest blocks are free (the S25 interim review's M2: without
 /// merging, a long session whose meshes change size only fragmented the buffer).
 #[derive(Debug, Default)]
-struct QuadArena {
+pub(crate) struct QuadArena {
     /// The first quad above every block given out or free.
-    top: u32,
+    pub(crate) top: u32,
     /// The free blocks, by size class (a block of class `c` holds `2^c` quads), by first quad.
     free: Vec<std::collections::BTreeSet<u32>>,
 }
@@ -322,7 +322,7 @@ impl QuadArena {
 
     /// A block for `quads` quads: its first quad and size class, or none when the buffer
     /// (`capacity` quads) has no room.
-    fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
+    pub(crate) fn take(&mut self, quads: u32, capacity: u32) -> Option<(u32, u8)> {
         let class = quads.max(1).next_power_of_two().trailing_zeros() as usize;
         if let Some(at) = self.class_list(class).pop_first() {
             return Some((at, class as u8));
@@ -377,7 +377,7 @@ impl QuadArena {
 
     /// Gives a block back, merged with its buddy while that is free; the top lowered while the
     /// block below it is free.
-    fn give(&mut self, (at, class): (u32, u8)) {
+    pub(crate) fn give(&mut self, (at, class): (u32, u8)) {
         let (mut at, mut class) = (at, usize::from(class));
         loop {
             let buddy = at ^ (1u32 << class);
@@ -2202,6 +2202,10 @@ pub struct WorldPipelines {
     aerial_layout: wgpu::BindGroupLayout,
     /// What group 2 is when `aerial_perspective` is off (the data look): `on = 0`, nothing read.
     aerial_dummy: crate::aerial::AerialDummy,
+    /// Bind group 3 of the render pipelines: direct sun cast shadows (`sun_shadow.wgsl`, `TASK-S21-03`).
+    sun_shadow_layout: wgpu::BindGroupLayout,
+    /// What group 3 is when `sun_shadows` is off: `params.x = 0`, `0` shadow-volume bytes.
+    sun_shadow_dummy: crate::sun_shadow::SunShadowDummy,
     chunk: wgpu::RenderPipeline,
     chunk_seam_opaque: wgpu::RenderPipeline,
     chunk_band_ready: wgpu::RenderPipeline,
@@ -2322,7 +2326,7 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("tone.wgsl"),
@@ -2330,6 +2334,7 @@ pub fn render_source() -> String {
         crate::light_volume::fetch_source(),
         include_str!("voxel_colour.wgsl"),
         crate::aerial::fetch_source(),
+        crate::sun_shadow::fetch_source(),
     )
 }
 
@@ -2399,9 +2404,16 @@ impl WorldPipelines {
         let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
         let aerial_layout = crate::aerial::fetch_layout(device);
         let aerial_dummy = crate::aerial::AerialDummy::new(gpu, &aerial_layout);
+        let sun_shadow_layout = crate::sun_shadow::fetch_layout(device);
+        let sun_shadow_dummy = crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
-            bind_group_layouts: &[Some(&layout), Some(&light_layout), Some(&aerial_layout)],
+            bind_group_layouts: &[
+                Some(&layout),
+                Some(&light_layout),
+                Some(&aerial_layout),
+                Some(&sun_shadow_layout),
+            ],
             immediate_size: 0,
         });
         // What is drawn marks `READY_STENCIL` in the stencil so `depth_near` masks `stencil == 0` sky.
@@ -2635,6 +2647,8 @@ impl WorldPipelines {
             light_dummy,
             aerial_layout,
             aerial_dummy,
+            sun_shadow_layout,
+            sun_shadow_dummy,
             chunk,
             chunk_seam_opaque,
             chunk_band_ready,
@@ -2813,6 +2827,11 @@ pub struct WorldGpu {
     /// Reusable CPU staging table for `Persistent::slots`, avoiding a `1.5 MiB` zeroed allocation
     /// on every `prepare_list` call.
     slots_buf: Vec<GpuSlot>,
+    /// Lazily allocated 3-level coarse occupancy volume and uniform for direct sun cast shadows
+    /// (`TASK-S21-03`). Remains `None` (`0` bytes allocated) until a shaded pane enables `sun_shadows`.
+    sun_shadow: Option<crate::sun_shadow::SunShadowGpu>,
+    /// Per-frame ray/step budget and test control knobs for direct sun cast shadows (`TASK-S21-03`).
+    pub sun_shadow_budget: crate::sun_shadow::SunShadowBudget,
 }
 
 impl WorldDraw {
@@ -2853,6 +2872,8 @@ pub struct WorldDraw {
     /// Whether the pane's look has the daylight layer (`crate::look::ResolvedLook::daylight`): its
     /// background is then the sky's horizon colour ([`WorldDraw::sky`]).
     daylight: bool,
+    /// Whether the pane's look binds the direct sun cast-shadow occupancy volume (`TASK-S21-03`).
+    sun_shadows: bool,
 }
 
 impl WorldDraw {
@@ -3245,8 +3266,57 @@ impl WorldGpu {
             daylight: self.daylight,
             hdr_linear: self.hdr_linear,
             aerial_near_only: self.aerial_near_only,
+            sun_shadow: self.sun_shadow.take(),
+            sun_shadow_budget: self.sun_shadow_budget,
             ..Self::default()
         };
+    }
+
+    /// Bytes currently allocated by the sun-shadow occupancy volume (`0` until a shaded pane
+    /// enables `sun_shadows`).
+    #[must_use]
+    pub const fn sun_shadow_bytes(&self) -> u64 {
+        if self.sun_shadow.is_some() { crate::sun_shadow::SUN_SHADOW_BUFFER_BYTES } else { 0 }
+    }
+
+    /// Underlying CPU sun-shadow windows twin when allocated.
+    #[must_use]
+    pub fn sun_shadow_windows(&self) -> Option<&crate::sun_shadow::SunShadowWindows> {
+        self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
+    }
+
+    fn prepare_sun_shadows_for_draw(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        pixels: [u32; 2],
+        look: crate::look::ResolvedLook,
+    ) -> (bool, u64) {
+        let active = look.sun_shadows
+            || self.sun_shadow_budget.control == crate::sun_shadow::SunShadowControl::ForceOnDataLook;
+        if !active {
+            return (false, 0);
+        }
+        let plan = self.sun_shadow_budget.plan(pixels);
+        if let Some(note) = &plan.note {
+            self.notes.push(note.clone());
+        }
+        let sun_dir = if look.daylight { self.daylight.sun_direction } else { [-0.45, -0.55, 0.70] };
+        let ss = self
+            .sun_shadow
+            .get_or_insert_with(|| crate::sun_shadow::SunShadowGpu::new(gpu, &pipelines.sun_shadow_layout));
+        let uploaded = ss.prepare(
+            gpu,
+            frame,
+            view.target,
+            view.distance,
+            sun_dir,
+            &plan,
+            self.sun_shadow_budget.control,
+        );
+        (true, uploaded)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4007,6 +4077,8 @@ impl WorldGpu {
             daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
             colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
         };
+        let (sun_shadows_on, ss_bytes) =
+            self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         self.upload_frame_buffers(
             gpu,
             frame,
@@ -4016,7 +4088,7 @@ impl WorldGpu {
             max_mesh_slot,
             max_brick_slot,
             rules_on,
-            uploaded_bytes,
+            uploaded_bytes + ss_bytes,
         );
         Some(WorldDraw {
             chunks,
@@ -4026,6 +4098,7 @@ impl WorldGpu {
             band_runs: Vec::new(),
             emitter_light: look.emitter_light,
             daylight: look.daylight,
+            sun_shadows: sun_shadows_on,
         })
     }
 
@@ -5528,6 +5601,8 @@ impl WorldGpu {
             daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
             colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
         };
+        let (sun_shadows_on, ss_bytes) =
+            self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         self.upload_frame_buffers(
             gpu,
             frame,
@@ -5537,7 +5612,7 @@ impl WorldGpu {
             max_mesh_slot,
             max_brick_slot,
             rules_on,
-            uploaded_bytes,
+            uploaded_bytes + ss_bytes,
         );
         Some(WorldDraw {
             chunks,
@@ -5547,6 +5622,7 @@ impl WorldGpu {
             band_runs,
             emitter_light: look.emitter_light,
             daylight: look.daylight,
+            sun_shadows: sun_shadows_on,
         })
     }
 
@@ -5605,6 +5681,12 @@ impl WorldGpu {
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
+        let sun_shadow_group = self
+            .sun_shadow
+            .as_ref()
+            .filter(|_| draw.sun_shadows)
+            .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group);
+        pass.set_bind_group(3, sun_shadow_group, &[]);
         let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
             pass.set_stencil_reference(READY_STENCIL);
             if self.per_chunk_draw {

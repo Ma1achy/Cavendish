@@ -916,6 +916,7 @@
   title: Sun and sky light in linear light, a neutral tone curve and distance fog to the sky colour
 - id: TASK-S21-03
   milestone: S21
+  status: done
   title: "Sun shadows: one ray per pixel through a camera-centred coarse occupancy volume, capped per frame (measure first)"
 - id: TASK-S21-04
   milestone: S21
@@ -1452,6 +1453,7 @@
   title: "A tree-rig generator and per-part materials (sway.md sections 2.1, 9): rigs from the library tree structure or parameters (stem n pieces, branches 2 to 4, leaf clusters folded into the branch mass beyond a near radius), density as a function for foliage, wood E/rho/damping from materials.ron per part; pass: a generated oak's masses sum to the allometric stem/branch/foliage split (1 470/400/55 kg for the sway.md tree) to 1e-9, its f1 against the published range and the beam value reported; controls: the single-material library tree fails the mass split, a rig past MAX_BONES is refused in words"
 - id: TASK-S6-32
   milestone: S6
+  status: done
   title: "Drawing many rigs (sway.md section 9): instanced draw of per-bone voxel grids for a town of trees through the body-local mesh cache and quad arena, rigs shared per species with per-instance transforms; pass: sway off leaves pixels and readings bit-identical to the rest scene (hash of the frame and of every tower's phase), a 200-tree town draws within the S25 budget on the 1660 SUPER; control: a deliberately stale transform changes the hash"
 - id: TASK-S6-33
   milestone: S6
