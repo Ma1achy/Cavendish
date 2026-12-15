@@ -361,6 +361,14 @@ fn gpu_t_blm6a_quality_ladder_parity_energy_and_1080p_cost() {
         return;
     }
 
+    // Warm up the GPU clocks (`P0`) before measuring any tier so `Low` is not timed on cold `P8`.
+    let warm_view = town_beauty_view(&town, PostQuality::High);
+    for _ in 0..12 {
+        renderer.draw_complete(&gpu, &target, make_frame(&town, &warm_view, Some(&town_world))).unwrap();
+        assert!(renderer.gpu_timer().settle(&gpu, Duration::from_secs(2)));
+    }
+    let _ = renderer.gpu_timer().drain_results();
+
     let measure_tier = |quality: PostQuality| -> (f64, f64, f64, Vec<f64>) {
         let view = town_beauty_view(&town, quality);
         let expected_levels = match quality {
@@ -370,7 +378,7 @@ fn gpu_t_blm6a_quality_ladder_parity_energy_and_1080p_cost() {
             PostQuality::High => 7,
         };
         let _ = renderer.gpu_timer().drain_results();
-        for _ in 0..4 {
+        for _ in 0..8 {
             renderer.draw_complete(&gpu, &target, make_frame(&town, &view, Some(&town_world))).unwrap();
             assert!(renderer.gpu_timer().settle(&gpu, Duration::from_secs(2)));
         }

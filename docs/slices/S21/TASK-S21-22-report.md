@@ -44,6 +44,13 @@ Executed via `cargo-s25.ps1`: `cargo xtask quick` ran `2108` tests and passed al
 | `T-BLM6c` | `PostCaps::web()` and `PostCaps::phone()` (`[390.0, 844.0]` phone viewport) step `PostSpec::beauty()` to `Off` with `None` cap note; `[1920, 1080]` `High` (`129.7 MiB`) steps down to `Standard` (`97.55 MiB`) under `110 MiB` memory cap (`"post: capped (pane memory)"`) and under phone `max_high_pixels` (`"post: capped (pane size)"`); `PostCapState` ignores frame `0` pre-decision timing and steps `High -> Standard` on slow frame `2`; `header::warnings` merges cap phrases | Tier-down + badges + web/phone `Off` default + stale-frame immunity | `PostCaps::uncapped()` keeps `High` on oversized/over-budget panes with `reasons.is_empty()` and no badge |
 | `T-BLM6d` | `256 × 256` CPU swim: **`4.19 %`** (`Standard`, `Cod13 L=6` uniform `<= 6.0 %`), **`2.96 %`** (`High`, `binom5 + Cod13 L=6` uniform `<= 4.5 %`), and **`2.11 %`** (`High`, `binom5 + Cod13 L=7` `PowerLaw` `<= 4.5 %`) | `Standard <= 6.0 %`, `High <= 4.5 %` | `bloom_box_swim_f32` (`2 × 2` box + `3 × 3` tent, `L=6` uniform) swims **`60.18 %`** (`>= 40 %`) |
 
+### Coordinator GTX 1660 SUPER run (`4be4540d`, prior to `Low` local-array fix)
+
+On `4be4540d` (`Vulkan · NVIDIA 581.29`):
+- `gpu_bloom` (`4/4`): **PASSED** (`gpu_t_blm1`..`gpu_t_blm4`).
+- `gpu_bloom_ladder` (`3/4` passed): `gpu_t_blm6b` (`<= 200 MiB` 4×1080p shared chain), `gpu_t_blm6c` (caps & badges), and `gpu_t_blm6d` (GPU swim vs box control) **PASSED**.
+- `gpu_t_blm6a` timed `1920 × 1080` `Standard` (`resolve = 0.1781 ms`, `down = 0.5705 ms`, `up = 0.1684 ms`, `final = 0.8804 ms`, **`chain = 0.7382 ms`**, `post_total = 1.7977 ms`) and `High` (`resolve = 0.1757 ms`, `prefilter = 0.3851 ms`, `down = 0.5701 ms`, `up = 0.1692 ms`, `final = 0.8714 ms`, **`chain = 1.1244 ms`**, `post_total = 2.1710 ms`), while `Low` had `up = 0.6480 ms` and `final = 1.7511 ms` (`chain = 1.1793 ms`) due to local-memory spilling of `var p: array<vec3<f32>, 16>` in `fs_bloom_dualk_up` / `hdr_bloom_dualk_up` plus cold clock (`resolve = 0.2055 ms`). Replaced the indexed array with 13 SSA register loads and added a 12-frame `P0` warmup before timing tiers; queued for re-run on GTX 1660 SUPER.
+
 ## 4. Test floor delta (`xtask/floors.txt`)
 
 `xtask/floors.txt` and `plan/tasks.yaml` were left untouched on this branch (`quick 2104`, `gpu 170` from `origin/main` `09ee6701`):
