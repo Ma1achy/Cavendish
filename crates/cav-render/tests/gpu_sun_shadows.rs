@@ -135,7 +135,7 @@ fn build_wall_and_overhang_frame(include_coarse_brick: bool) -> WorldFrame {
                 }
             }
             leaves.sort_by_key(|l| l.key);
-            chunks.insert(ck, Arc::new(ChunkCells { key: ck, leaves, palette: vec![1, 2] }));
+            chunks.insert(ck, Arc::new(ChunkCells { key: ck, leaves, palette: vec![0, 1] }));
         }
     }
 
@@ -161,7 +161,7 @@ fn build_wall_and_overhang_frame(include_coarse_brick: bool) -> WorldFrame {
 
     WorldFrame {
         grid: Some(grid),
-        colours: vec![[0, 0, 0], FLOOR_ALBEDO, WALL_ALBEDO],
+        colours: vec![FLOOR_ALBEDO, WALL_ALBEDO],
         ring: 20,
         levels: 4,
         world: if include_coarse_brick { 401 } else { 402 },
@@ -451,14 +451,23 @@ fn gpu_ss3_ss4_wall_overhang_coarse_bricks_match_cpu_twin_and_zero_acne() {
     );
 
     // Scan middle horizontal row across sunlit open ground (`x < -1.2 m`), umbra behind wall
-    // (`-0.8 m < x < 2.8 m`), and sunlit ground far to the right (`x > 6.5 m` past eave).
-    // With `Top` ortho (`distance = 20 m`, FOV_Y = 39.6 deg -> span_y = 2*20*tan(19.8) ≈ 14.4 m,
-    // span_x = 14.4 * 16/9 ≈ 25.6 m -> ~12.5 pixels/m around target.x = 1.5 m).
+    // (`-0.8 m < x < 2.8 m`), and sunlit ground far to the right (`x > 5.8 m` past eave).
+    // With `Top` ortho (`distance = 20 m`, `FOV_Y = 35 deg` -> `span_y = 2*20*tan(17.5) ≈ 12.61 m`,
+    // `span_x = 12.61 * 16/9 ≈ 22.42 m` -> `~14.27 px/m` around `target.x = 1.5 m`), skip only
+    // columns within `0.15 m` (`~2 px`) of the vertical wall/overhang cliffs (`x = 3.0 m, 5.5 m`)
+    // where `thin_face_offset` widens the edge-on vertical cliff face.
+    let half_x = 20.0 * (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan() * (SIZE[0] as f64 / SIZE[1] as f64);
     let y_mid = SIZE[1] / 2;
     let mut shadow_cols = 0usize;
     let mut lit_cols = 0usize;
     let mut acne_cols = 0usize;
+    let mut first_anomaly = None;
     for x in 10..(SIZE[0] - 10) {
+        let world_x =
+            view_near.target[0] + ((f64::from(x) + 0.5) / (f64::from(SIZE[0]) * 0.5) - 1.0) * half_x;
+        if (world_x - 3.0).abs() < 0.15 || (world_x - 5.5).abs() < 0.15 {
+            continue;
+        }
         let p = pixel(&img1, SIZE, x, y_mid);
         let d_lit = (0..3).map(|c| p[c].abs_diff(want_lit[c])).max().unwrap();
         let d_sh = (0..3).map(|c| p[c].abs_diff(want_shadow[c])).max().unwrap();
@@ -471,13 +480,19 @@ fn gpu_ss3_ss4_wall_overhang_coarse_bricks_match_cpu_twin_and_zero_acne() {
             let wall_top = shade_daylight_shadowed(WALL_ALBEDO, [0.0, 0.0, 1.0], &daylight, 1.0);
             let d_wall = (0..3).map(|c| p[c].abs_diff(wall_top[c])).max().unwrap();
             if d_wall > 2 {
+                if first_anomaly.is_none() {
+                    first_anomaly = Some((x, p, want_lit, want_shadow, wall_top));
+                }
                 acne_cols += 1;
             }
         }
     }
     assert!(shadow_cols >= 25, "expected clear wall shadow band (~50 px at 12.5 px/m), got {shadow_cols}");
     assert!(lit_cols >= 120, "expected broad open sunlit floor, got {lit_cols}");
-    assert_eq!(acne_cols, 0, "expected 0 mid-tone/acne anomalies on floor scan, got {acne_cols}");
+    assert_eq!(
+        acne_cols, 0,
+        "expected 0 mid-tone/acne anomalies on floor scan, got {acne_cols} (first={first_anomaly:?})"
+    );
 
     // 4x MSAA parity check on sunlit ground (`0` self-shadowing acne under 4x MSAA too).
     let renderer_4x = Renderer::new(&gpu);
@@ -556,23 +571,25 @@ fn gpu_ss3_ss4_wall_overhang_coarse_bricks_match_cpu_twin_and_zero_acne() {
         "control ShiftWindowOneBlock must displace wall shadow boundary ({shift_changed} px, worst={shift_worst})"
     );
 
-    // Failing control 3 (SS-4): `ZeroOffset` at grazing sun elevation causes widespread acne (> 50 px)
-    // across a sunlit stepped cube scene with grazing +X / -Y slopes.
-    let grazing = Daylight { sun_direction: unit3([1.0, -0.3, 0.18]), fog_density: 0.0, ..Daylight::BEAUTY };
-    set_daylight(&renderer_1x, grazing);
+    // Failing control 3 (SS-4): `ZeroOffset` on sunlit `-X`/`-Y` wall faces and floor causes widespread
+    // self-shadowing acne (> 50 px) while production (`SunShadowControl::None`) stays clean.
+    let front_sun =
+        Daylight { sun_direction: unit3([-1.0, -0.8, 0.5]), fog_density: 0.0, ..Daylight::BEAUTY };
+    set_daylight(&renderer_1x, front_sun);
     set_shadow_budget(&renderer_1x, SunShadowBudget::default());
     let mut iso_view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    iso_view.target = [-2.0, 4.0, 0.25];
+    iso_view.target = [3.0, 1.0, 2.0];
+    iso_view.yaw = -135.0;
+    iso_view.pitch = 35.0;
     iso_view.distance = 8.0;
     iso_view.look = Some(shadow_look);
-    let grazing_clean =
-        renderer_1x.render_rgba(&gpu, make_frame(&scene, &iso_view, Some(&wf)), SIZE).unwrap();
+    let wall_clean = renderer_1x.render_rgba(&gpu, make_frame(&scene, &iso_view, Some(&wf)), SIZE).unwrap();
     set_shadow_budget(
         &renderer_1x,
         SunShadowBudget { control: SunShadowControl::ZeroOffset, ..SunShadowBudget::default() },
     );
-    let grazing_zero = renderer_1x.render_rgba(&gpu, make_frame(&scene, &iso_view, Some(&wf)), SIZE).unwrap();
-    let (acne_px, acne_worst) = max_channel_diff(&grazing_clean, &grazing_zero);
+    let wall_zero = renderer_1x.render_rgba(&gpu, make_frame(&scene, &iso_view, Some(&wf)), SIZE).unwrap();
+    let (acne_px, acne_worst) = max_channel_diff(&wall_clean, &wall_zero);
     assert!(
         acne_px > 50 && acne_worst > 10,
         "control ZeroOffset must create obvious self-shadow acne (> 50 px, got {acne_px} px, worst={acne_worst})"
@@ -709,8 +726,10 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
             }
         }
         if bkx == -3 {
-            // Blocker wall at `x = -384 m` (`lx = 0..2, lz = 1..20`, height `80 m`).
-            for lz in 1..20 {
+            // Blocker wall at `x = -384..-376 m` (`lx = 0..2, lz = 1..6`, top `24 m`, height `20 m`).
+            // Under low sun `[1, 0, 0.08]`, shadow extends `250 m` west across the entire `[-512, -448] m`
+            // fade band while leaving the `pitch = 30 deg` sightline unobstructed (`z = 33.9 m > 24.0 m`).
+            for lz in 1..6 {
                 for ly in 0..32 {
                     for lx in 0..2 {
                         b.set([lx, ly, lz]);
@@ -722,7 +741,7 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
     }
     let edge_wf = WorldFrame {
         grid: Some(grid),
-        colours: vec![[0, 0, 0], FLOOR_ALBEDO, WALL_ALBEDO],
+        colours: vec![FLOOR_ALBEDO, WALL_ALBEDO],
         ring: 16,
         levels: 6,
         world: 902,
@@ -732,14 +751,14 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
     let renderer_edge = Renderer::with_samples(&gpu, 1);
     set_daylight(
         &renderer_edge,
-        Daylight { sun_direction: unit3([1.0, 0.0, 0.2]), fog_density: 0.0, ..Daylight::BEAUTY },
+        Daylight { sun_direction: unit3([1.0, 0.0, 0.08]), fog_density: 0.0, ..Daylight::BEAUTY },
     );
     let mut edge_view =
         ViewSpec::framing(&scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
     edge_view.target = [0.0, 64.0, 4.0];
     edge_view.yaw = 0.0;
-    edge_view.pitch = 10.0;
-    edge_view.distance = 120.0;
+    edge_view.pitch = 30.0;
+    edge_view.distance = 650.0;
     edge_view.look = Some(shadow_look);
 
     let edge_lod = LodFrame {
