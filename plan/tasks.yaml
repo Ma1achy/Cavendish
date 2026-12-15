@@ -1462,6 +1462,7 @@
   title: "The analytic wind field (sway.md section 5): WindField velocity(x, t) with a mean profile and gusts as a seekable sum of sinusoids with keyed phases (cadence::keyed, a Kaimal-type spectrum, frozen-turbulence phase delay between trees), no mutable state, the trait S14's air solver later implements; pass: a replayed gust gives identical frame hashes and identical phase bits at any scrub order, the spectrum matches nS_u/u*^2 = 105 f/(1+33 f)^(5/3) within 5 % over 0.01 to 2 Hz; controls: a different key changes the hash, a mutable-RNG variant fails the scrub-order test"
 - id: TASK-S6-34
   milestone: S6
+  status: done
   title: "The visual-only sway rung (sway.md sections 3, 4): per-voxel pivot/weight sidecar, a bend field that is a pure function of rest position and time in the vertex shader and (inflated bounds by the amplitude, or a bounded drop at the 1 px rule) the far march; light, AO and shadows use the rest geometry; pass: the swap error multiplier 1+L is <= 1.25 for the modal bend (measured 1.06) and the per-leaf flutter is faded below 1 px so no LOD swap shows it; no flicker in the light volume (the emissive-light.md rules, measured over 600 frames); controls: a per-leaf random-phase field with L = 1.14 (so 1+L = 2.14) breaks the bound, sway applied to the light volume flickers"
 - id: TASK-S6-35
   milestone: S6
