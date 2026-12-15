@@ -53,6 +53,7 @@ pub mod analytic;
 pub mod anchors;
 pub mod atmosphere;
 pub mod cadence;
+pub mod clouds;
 pub mod constants;
 pub mod defaults;
 pub mod density;

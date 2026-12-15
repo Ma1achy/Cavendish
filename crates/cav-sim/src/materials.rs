@@ -135,6 +135,200 @@ pub struct MaterialSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1.0e-6, max = 1.0), extend("x-unit" = "1"), title = "Damping ratio ζ")]
     pub damping: Option<f64>,
+    /// Visual-only vertex-shader wind sway and flutter rule (`TASK-S6-34`, `docs/research/sway.md`
+    /// §§3–4): absent for rigid matter. Read only when [`crate::look::LookSpec::visual_sway`] is
+    /// enabled; the data look, light volume, AO, sun shadows and gravity forward read never use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sway: Option<SwayRuleSpec>,
+}
+
+/// Visual-only wind displacement mode for a material (`TASK-S6-34`, `docs/research/sway.md` §§3–4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum SwayKind {
+    /// Rigid matter: zero visual wind displacement.
+    #[default]
+    None,
+    /// Leaves, needles, and twigs: smooth modal bend plus sub-voxel leaf flutter faded out below
+    /// `1 px` (`fade_distance_m`) before any LOD swap.
+    Foliage,
+    /// Ground-pinned grass and tall flora: quadratic bend (`w²`) leaning downwind with travelling
+    /// meadow gust ripples and arc-length vertical dip.
+    Grass,
+    /// Edge-pinned flags, banners, and sails: travelling wave along the span, downwind billow, and
+    /// trailing-edge flutter.
+    ClothSail,
+    /// Dual-pinned ropes and cables: `sin(π w)` span sway plus Aeolian cross-wind flutter.
+    RopeCable,
+    /// Top-pinned hanging fronds and vines: `w²` cantilever pendulum sway and tip flutter.
+    RopeHanging,
+}
+
+impl SwayKind {
+    /// Compact 3-bit integer tag packed into `QuadArena` `word.y` bits `16..18` and `sway_rules`.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Foliage => 1,
+            Self::Grass => 2,
+            Self::ClothSail => 3,
+            Self::RopeCable => 4,
+            Self::RopeHanging => 5,
+        }
+    }
+
+    /// Recovers a [`SwayKind`] from its compact 3-bit integer tag (`None` for invalid tags `6..=7`).
+    #[must_use]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::None),
+            1 => Some(Self::Foliage),
+            2 => Some(Self::Grass),
+            3 => Some(Self::ClothSail),
+            4 => Some(Self::RopeCable),
+            5 => Some(Self::RopeHanging),
+            _ => None,
+        }
+    }
+}
+
+/// Maximum peak visual modal bend amplitude allowed in [`SwayRuleSpec`], metres (`5.0 m`).
+pub const MAX_VISUAL_SWAY_AMPLITUDE_M: f64 = 5.0;
+/// Maximum primary sway frequency allowed in [`SwayRuleSpec`], hertz (`20.0 Hz`).
+pub const MAX_VISUAL_SWAY_FREQUENCY_HZ: f64 = 20.0;
+/// Maximum dimensionless stiffness / billow multiplier allowed in [`SwayRuleSpec`].
+pub const MAX_VISUAL_SWAY_STIFFNESS: f64 = 10.0;
+/// Maximum spatial wavenumber allowed in [`SwayRuleSpec`], radians per metre (`50.0 rad/m`).
+pub const MAX_VISUAL_SWAY_WAVENUMBER: f64 = 50.0;
+/// Maximum sub-voxel detail flutter amplitude allowed in [`SwayRuleSpec`], metres (`1.0 m`).
+pub const MAX_VISUAL_FLUTTER_AMPLITUDE_M: f64 = 1.0;
+/// Maximum detail flutter frequency allowed in [`SwayRuleSpec`], hertz (`30.0 Hz`).
+pub const MAX_VISUAL_FLUTTER_FREQUENCY_HZ: f64 = 30.0;
+/// Maximum `1 px` flutter fade distance allowed in [`SwayRuleSpec`], metres (`10 000 m`).
+pub const MAX_VISUAL_FADE_DISTANCE_M: f64 = 10_000.0;
+/// Minimum modal height scale allowed in [`SwayRuleSpec`], metres (`0.1 m`).
+pub const MIN_VISUAL_HEIGHT_SCALE_M: f64 = 0.1;
+/// Maximum modal height scale allowed in [`SwayRuleSpec`], metres (`200.0 m`).
+pub const MAX_VISUAL_HEIGHT_SCALE_M: f64 = 200.0;
+
+const fn default_sway_height_scale() -> f64 {
+    12.0
+}
+
+/// Per-material visual-only wind sway and leaf-flutter parameters (`TASK-S6-34`, `docs/research/sway.md`
+/// §§3–4). All physical properties, gravity reads, light volumes, AO and shadows ignore this rule.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwayRuleSpec {
+    /// Behaviour class (`Foliage`, `Grass`, `ClothSail`, `RopeCable`, `RopeHanging`, or `None`).
+    pub kind: SwayKind,
+    /// Peak primary bend/sway amplitude at unit weight (`1.0`), metres (`0` to `5`).
+    #[schemars(range(min = 0.0, max = 5.0), extend("x-unit" = "m"))]
+    pub amplitude_m: f64,
+    /// Primary sway oscillation frequency, hertz (`0` to `20`).
+    #[schemars(range(min = 0.0, max = 20.0), extend("x-unit" = "Hz"))]
+    pub frequency_hz: f64,
+    /// Dimensionless billow / harmonic coupling factor (`0` to `10`).
+    #[schemars(range(min = 0.0, max = 10.0), extend("x-unit" = "1"))]
+    pub stiffness: f64,
+    /// Spatial gust or span wave number, radians per metre (`0` to `50`).
+    #[schemars(range(min = 0.0, max = 50.0), extend("x-unit" = "rad/m"))]
+    pub wavenumber_rad_per_m: f64,
+    /// High-frequency sub-voxel leaf/edge flutter amplitude, metres (`0` to `1`; `0.03` for oak
+    /// foliage). Faded smoothly to `0` by [`Self::fade_distance_m`] under the `1 px` rule.
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "m"))]
+    pub flutter_amplitude_m: f64,
+    /// High-frequency detail flutter multiplier, hertz (`0` to `30`).
+    #[schemars(range(min = 0.0, max = 30.0), extend("x-unit" = "Hz"))]
+    pub flutter_frequency_hz: f64,
+    /// Distance beyond which sub-voxel flutter is `0` under the `1 px` rule, metres (`0` to `10 000`;
+    /// `72.0 m` for `0.03 m` leaf flutter).
+    #[schemars(range(min = 0.0, max = 10_000.0), extend("x-unit" = "m"))]
+    pub fade_distance_m: f64,
+    /// Reference canopy or blade height scale `H` for smooth modal profile `(1.5 ξ² − 0.5 ξ³)`,
+    /// metres (`0.1` to `200`; `12.0 m` for trees).
+    #[serde(default = "default_sway_height_scale")]
+    #[schemars(range(min = 0.1, max = 200.0), extend("x-unit" = "m"))]
+    pub height_scale_m: f64,
+}
+
+impl Default for SwayRuleSpec {
+    fn default() -> Self {
+        Self {
+            kind: SwayKind::None,
+            amplitude_m: 0.0,
+            frequency_hz: 0.0,
+            stiffness: 0.0,
+            wavenumber_rad_per_m: 0.0,
+            flutter_amplitude_m: 0.0,
+            flutter_frequency_hz: 0.0,
+            fade_distance_m: 72.0,
+            height_scale_m: 12.0,
+        }
+    }
+}
+
+impl SwayRuleSpec {
+    /// Default broadleaf foliage rule (`0.08 m` canopy gust swell, `0.03 m` leaf flutter faded by
+    /// `72.0 m` under the `1 px` rule, `12.0 m` canopy height scale).
+    #[must_use]
+    pub const fn oak_foliage() -> Self {
+        Self {
+            kind: SwayKind::Foliage,
+            amplitude_m: 0.08,
+            frequency_hz: 0.4,
+            stiffness: 1.0,
+            wavenumber_rad_per_m: 0.05,
+            flutter_amplitude_m: 0.03,
+            flutter_frequency_hz: 1.8,
+            fade_distance_m: 72.0,
+            height_scale_m: 12.0,
+        }
+    }
+
+    /// Checks every numeric field of `self` under `at` (`materials[0].sway`).
+    ///
+    /// # Errors
+    /// Names the first non-finite or out-of-range field.
+    pub fn validate(&self, at: &str) -> Result<(), SpecError> {
+        crate::spec::within(
+            &format!("{at}.amplitude_m"),
+            self.amplitude_m,
+            (0.0, MAX_VISUAL_SWAY_AMPLITUDE_M),
+        )?;
+        crate::spec::within(
+            &format!("{at}.frequency_hz"),
+            self.frequency_hz,
+            (0.0, MAX_VISUAL_SWAY_FREQUENCY_HZ),
+        )?;
+        crate::spec::within(&format!("{at}.stiffness"), self.stiffness, (0.0, MAX_VISUAL_SWAY_STIFFNESS))?;
+        crate::spec::within(
+            &format!("{at}.wavenumber_rad_per_m"),
+            self.wavenumber_rad_per_m,
+            (0.0, MAX_VISUAL_SWAY_WAVENUMBER),
+        )?;
+        crate::spec::within(
+            &format!("{at}.flutter_amplitude_m"),
+            self.flutter_amplitude_m,
+            (0.0, MAX_VISUAL_FLUTTER_AMPLITUDE_M),
+        )?;
+        crate::spec::within(
+            &format!("{at}.flutter_frequency_hz"),
+            self.flutter_frequency_hz,
+            (0.0, MAX_VISUAL_FLUTTER_FREQUENCY_HZ),
+        )?;
+        crate::spec::within(
+            &format!("{at}.fade_distance_m"),
+            self.fade_distance_m,
+            (0.0, MAX_VISUAL_FADE_DISTANCE_M),
+        )?;
+        crate::spec::within(
+            &format!("{at}.height_scale_m"),
+            self.height_scale_m,
+            (MIN_VISUAL_HEIGHT_SCALE_M, MAX_VISUAL_HEIGHT_SCALE_M),
+        )?;
+        Ok(())
+    }
 }
 
 /// How a material's colour varies over the cells it fills, **computed at draw time** from the
@@ -497,6 +691,7 @@ impl MaterialSpec {
             loss_factor: None,
             max_tl: None,
             damping: None,
+            sway: None,
         }
     }
 
@@ -561,6 +756,9 @@ impl MaterialSpec {
                 zeta,
                 (crate::rig::sway::MIN_DAMPING_RATIO, crate::rig::sway::MAX_DAMPING_RATIO),
             )?;
+        }
+        if let Some(sway) = &self.sway {
+            sway.validate(&format!("{at}.sway"))?;
         }
         Ok(())
     }
@@ -788,6 +986,45 @@ pub fn colour_rules(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
         let has_height = blend.is_some_and(|b| b.height.is_some());
         rows.push([rule.jitter as f32, to.map_or(0.0, |i| (i + 1) as f32), h0, h1]);
         rows.push([f32::from(u8::from(has_height)) + 2.0 * faces, 0.0, 0.0, 0.0]);
+    }
+    rows
+}
+
+/// Visual-only sway rules of a list of materials (by index) as the GPU's uniform table holds
+/// them (`TASK-S6-34`): two rows per material, `[kind_tag, amplitude_m, frequency_hz,
+/// height_or_stiffness]` then `[wavenumber_rad_per_m, flutter_amplitude_m, flutter_frequency_hz,
+/// fade_distance_m]`.
+///
+/// **Empty when no material carries a sway rule**, so scenes without swaying materials carry and
+/// upload nothing.
+#[must_use]
+pub fn sway_rules(materials: &[MaterialSpec]) -> Vec<[f32; 4]> {
+    if materials.iter().all(|m| m.sway.is_none()) {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(materials.len() * 2);
+    for m in materials {
+        let Some(sway) = &m.sway else {
+            rows.push([0.0; 4]);
+            rows.push([0.0; 4]);
+            continue;
+        };
+        let scale_or_stiff = match sway.kind {
+            SwayKind::Foliage | SwayKind::Grass => sway.height_scale_m as f32,
+            _ => sway.stiffness as f32,
+        };
+        rows.push([
+            f32::from(sway.kind.as_u8()),
+            sway.amplitude_m as f32,
+            sway.frequency_hz as f32,
+            scale_or_stiff,
+        ]);
+        rows.push([
+            sway.wavenumber_rad_per_m as f32,
+            sway.flutter_amplitude_m as f32,
+            sway.flutter_frequency_hz as f32,
+            sway.fade_distance_m as f32,
+        ]);
     }
     rows
 }

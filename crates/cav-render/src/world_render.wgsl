@@ -39,6 +39,11 @@ struct World {
     // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
     // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
     colour: vec4<f32>,
+    // Visual-only wind sway (`sway.wgsl`), all zero in the data look:
+    // [0]: (enabled, time_wrapped_s, wind_speed_mps, gust_strength)
+    // [1]: (dir_x, dir_y, origin_mod_x, origin_mod_y)
+    // [2]: (origin_mod_z, pivot_z_world, default_height_m, inflate_m)
+    wind: array<vec4<f32>, 3>,
 };
 
 struct Slot {
@@ -137,6 +142,9 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     if w.params.z > 0.5 && sun_shadow_is_on() {
         sun_vis = sun_shadow_visibility(pos, normal, cell_m);
     }
+    if w.params.z > 0.5 && cloud_shadow_is_on() {
+        sun_vis = sun_vis * cloud_shadow_visibility(pos);
+    }
     var colour = shade_ao_shadowed(base, normal, occlusion, sun_vis);
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
@@ -187,14 +195,26 @@ const THIN_TARGET: f32 = 1.05;
 const THIN_LONG_MIN: f32 = 1.5;
 const THIN_PUSH: f32 = 5.0e-5;
 
-// The corner `c` of a quad in clip space, padded as `vs_quad` pads it.
-fn quad_corner_clip(slot: Slot, axis: u32, plane: u32, a: u32, b: u32, width: u32, height: u32, c: vec2<u32>) -> vec4<f32> {
+// The corner `c` of a quad in clip space, displaced by visual sway and padded as `vs_quad` pads it.
+fn quad_corner_clip(
+    slot: Slot,
+    axis: u32,
+    plane: u32,
+    a: u32,
+    b: u32,
+    width: u32,
+    height: u32,
+    c: vec2<u32>,
+    material: u32,
+    word_y: u32,
+) -> vec4<f32> {
     var cell = vec3<u32>(0u);
     cell[axis] = plane;
     cell[(axis + 1u) % 3u] = a + c.x * width;
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let position = slot_position(slot, cell);
-    return w.view_proj * vec4<f32>(pad_quad_tangent(position, slot, axis, c), 1.0);
+    let displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c), 1.0);
 }
 
 // The screen offset, pixels, of corner `c` (`c.x + 2 c.y` in `px`) that widens a thin quad; zero
@@ -251,7 +271,8 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let plane = cell[axis];
     let position = slot_position(slot, cell.xyz);
     let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
-    let clip_pos = pad_quad_tangent(position, slot, axis, corner_uv);
+    let displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     out.local = position;
@@ -320,16 +341,17 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let slot = slots[d.slot];
     let position = slot_position(slot, cell);
-    let clip_pos = pad_quad_tangent(position, slot, axis, c);
     let material = word.y & 255u;
+    let displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, c);
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
     if viewport.x > 0.0 {
         var clips = array<vec4<f32>, 4>(
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u)));
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
         let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
         if ahead {
             var px: array<vec2<f32>, 4>;
@@ -348,12 +370,15 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     if ao_on {
         out.ao = ao_corner(ao_bits, c);
     }
+    let scale_byte = (word.y >> 24u) & 255u;
+    let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
+    let splat_flag = select(0u, 1u, emitter_is_splatted(slot, word, em_vp));
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u),
-        0u,
+        scale_byte,
         d.slot,
-        0u);
+        splat_flag);
     out.brick = slot.info.z;
     return out;
 }
@@ -371,6 +396,9 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;
     let material = (in.info.x >> 8u) & 255u;
     let level = (in.info.x >> 16u) & 255u;
+    if emitter_is_splat_excluded(in.info.w) {
+        return vec4<f32>(0.0);
+    }
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
@@ -378,7 +406,8 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
     let cell_m = slots[in.info.z].lo_cell.w;
-    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m), in.local, in.clip.xy);
+    let emission = emitter_radiance(material, in.info.y);
+    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m) + emission, in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }
 

@@ -1033,6 +1033,7 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             loss_factor: None,
             max_tl: None,
             damping: None,
+            sway: None,
         });
     }
     Ok(out)

@@ -289,6 +289,9 @@ pub(crate) struct BodyQuad {
     pub(crate) v1: u16,
     /// `0..6` in face order `-X, +X, -Y, +Y, -Z, +Z`.
     pub(crate) face: u8,
+    /// Packed visual-sway sidecar byte (`crate::sway::pack_sway_byte`; `0` = rigid). Fills the
+    /// alignment hole before `colour` so `size_of::<BodyQuad>()` remains `28` bytes.
+    pub(crate) sway: u8,
     pub(crate) colour: [f32; 4],
 }
 
@@ -546,6 +549,7 @@ fn compute_body_mesh_key(
 fn compute_rig_bone_mesh_key(
     tree: &cav_core::voxel::VoxTree,
     palette: &[[u8; 3]],
+    sway_palette: &[u8],
     fallback_rgb: [u8; 3],
     key_salt: u8,
 ) -> BodyMeshKey {
@@ -553,11 +557,11 @@ fn compute_rig_bone_mesh_key(
     let mut hash_b = 0x9e37_79b9_7f4a_7c15u64;
     for leaf in &tree.leaves {
         let rgb = palette.get(usize::from(leaf.material)).copied().unwrap_or(fallback_rgb);
+        let sway = sway_palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
         let packed = (u64::from(leaf.key) << 32)
             | (u64::from(leaf.level) << 24)
-            | (u64::from(rgb[0]) << 16)
-            | (u64::from(rgb[1]) << 8)
-            | u64::from(rgb[2]);
+            | (u64::from(sway) << 20)
+                ^ ((u64::from(rgb[0]) << 16) | (u64::from(rgb[1]) << 8) | u64::from(rgb[2]));
         hash_packed_leaf(&mut hash_a, &mut hash_b, packed);
     }
     BodyMeshKey {
@@ -571,10 +575,12 @@ fn compute_rig_bone_mesh_key(
 }
 
 /// Looks up or greedy-meshes one bone's [`cav_core::voxel::VoxTree`] through the thread-local
-/// `BODY_MESH_CACHE` (`TASK-S6-32`, `sway.md` §9), tinting each leaf by its material colour.
+/// `BODY_MESH_CACHE` (`TASK-S6-32`, `sway.md` §9), tinting each leaf by its material colour and
+/// packing any per-material visual sway sidecar byte (`TASK-S6-34`).
 pub(crate) fn get_or_build_rig_bone_mesh(
     tree: &cav_core::voxel::VoxTree,
     palette: &[[u8; 3]],
+    sway_palette: &[u8],
     fallback_rgb: [u8; 3],
     key_salt: u8,
 ) -> std::sync::Arc<BodyLocalMesh> {
@@ -585,12 +591,12 @@ pub(crate) fn get_or_build_rig_bone_mesh(
             quads: Vec::new(),
         });
     }
-    let key = compute_rig_bone_mesh_key(tree, palette, fallback_rgb, key_salt);
+    let key = compute_rig_bone_mesh_key(tree, palette, sway_palette, fallback_rgb, key_salt);
     BODY_MESH_CACHE.with(|cache| {
         if let Some(hit) = cache.borrow_mut().get(&key) {
             return hit;
         }
-        let built = std::sync::Arc::new(build_rig_bone_local_mesh(tree, palette, fallback_rgb));
+        let built = std::sync::Arc::new(build_rig_bone_local_mesh(tree, palette, sway_palette, fallback_rgb));
         cache.borrow_mut().insert(key, std::sync::Arc::clone(&built));
         built
     })
@@ -599,6 +605,7 @@ pub(crate) fn get_or_build_rig_bone_mesh(
 fn build_rig_bone_local_mesh(
     tree: &cav_core::voxel::VoxTree,
     palette: &[[u8; 3]],
+    sway_palette: &[u8],
     fallback_rgb: [u8; 3],
 ) -> BodyLocalMesh {
     BODY_MESHER_SCRATCH.with(|cell| {
@@ -618,7 +625,11 @@ fn build_rig_bone_local_mesh(
                 max_c[k] = max_c[k].max(hi[k]);
             }
             let rgb = palette.get(usize::from(leaf.material)).copied().unwrap_or(fallback_rgb);
-            let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            let sway = sway_palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
+            let hex = (u32::from(sway) << 24)
+                | (u32::from(rgb[0]) << 16)
+                | (u32::from(rgb[1]) << 8)
+                | u32::from(rgb[2]);
             scratch.blocks.push(BodyBlock { lo, hi, hex });
         }
         greedy_mesh_blocks(&mut scratch, tree.grid, min_level, min_c, max_c)
@@ -807,7 +818,8 @@ fn greedy_mesh_blocks(
                         }
                     }
 
-                    let colour = linear(hex, 1.0);
+                    let sway = (hex >> 24) as u8;
+                    let colour = linear(hex & 0x00ff_ffff, 1.0);
                     if words_per_row == 1 {
                         for r in v_min..v_max {
                             let mut row = mat_bits[r];
@@ -829,6 +841,7 @@ fn greedy_mesh_blocks(
                                     u1: (a + width) as u16,
                                     v1: (r + height) as u16,
                                     face,
+                                    sway,
                                     colour,
                                 });
                             }
@@ -885,6 +898,7 @@ fn greedy_mesh_blocks(
                                     u1: (a + width) as u16,
                                     v1: (r + height) as u16,
                                     face,
+                                    sway,
                                     colour,
                                 });
                             }

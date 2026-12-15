@@ -191,6 +191,38 @@ pub fn glow_palette(glow: &[[f32; 4]]) -> [[f32; 4]; 256] {
     out
 }
 
+fn glow_mask_of(glow: &[[f32; 4]]) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    for (i, g) in glow.iter().enumerate().take(256) {
+        if g[3] >= 0.5 && (g[0] > 0.0 || g[1] > 0.0 || g[2] > 0.0) {
+            mask[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    mask
+}
+
+fn palette_has_glow(palette: &[u8], mask: &[u64; 4]) -> bool {
+    *mask != [0; 4]
+        && palette.iter().any(|&m| {
+            let idx = usize::from(m);
+            (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+        })
+}
+
+fn extract_glow_quads_from_packed(packed: &[[u32; 2]], mask: &[u64; 4]) -> Vec<[u32; 2]> {
+    if *mask == [0; 4] {
+        return Vec::new();
+    }
+    packed
+        .iter()
+        .copied()
+        .filter(|&[_, w1]| {
+            let idx = (w1 & 255) as usize;
+            (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+        })
+        .collect()
+}
+
 /// The colour rules as the GPU's buffer holds them: 512 rows (two a material, 256 materials), zero
 /// past `rules` (TASK-S21-05; [`cav_sim::materials::colour_rules`]). A pure function of `rules`,
 /// so a test holds the upload without a GPU.
@@ -244,13 +276,21 @@ pub struct Mesh {
 ///
 /// # Panics
 /// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
+/// [`pack_quads`] with an optional per-quad 8-bit visual-sway sidecar (`TASK-S6-34`,
+/// [`crate::sway`]): packs `sway_bytes[i]` into bits `16..23` of `word.y` (`0` when `sway_bytes`
+/// is empty or shorter than the quad count), keeping each quad strictly `8` bytes (`0` `QuadArena`
+/// memory bloat).
+///
+/// # Panics
+/// When `mesh` is not [`greedy_mesh`]'s: four vertices a quad, in its order.
 #[must_use]
-pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
+pub fn pack_quads_with_sway(mesh: &Mesh, sway_bytes: &[u8]) -> Vec<[u32; 2]> {
     let (quads, rest) = mesh.vertices.as_chunks::<4>();
     assert!(rest.is_empty(), "not greedy_mesh's: four vertices a quad");
     quads
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(qi, v)| {
             let face = u32::from(v[0].attributes[0]);
             let axis = (face / 2) as usize;
             let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -259,14 +299,28 @@ pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
             let height = u32::from(v[2].cell[w]) - b;
             assert!(width >= 1 && height >= 1 && a < 32 && b < 32, "not greedy_mesh's quad");
             let plane = u32::from(v[0].cell[axis]);
+            let sway = u32::from(sway_bytes.get(qi).copied().unwrap_or(0));
             [
                 plane | a << 6 | b << 11 | (width - 1) << 16 | (height - 1) << 21 | face << 26,
                 u32::from(v[0].attributes[1])
                     | u32::from(v[0].attributes[3]) << 8
+                    | sway << 16
                     | u32::from(v[0].attributes[2]) << 24,
             ]
         })
         .collect()
+}
+
+/// Extracts the 8-bit visual-sway sidecar packed in bits `16..23` of `word.y` ([`pack_quads_with_sway`]).
+#[must_use]
+pub const fn unpack_quad_sway(quad: [u32; 2]) -> u8 {
+    ((quad[1] >> 16) & 255) as u8
+}
+
+/// Packs a [`Mesh`] into `QuadArena` `word.x`/`word.y` pairs with zeroed sway sidecars (`0`).
+#[must_use]
+pub fn pack_quads(mesh: &Mesh) -> Vec<[u32; 2]> {
+    pack_quads_with_sway(mesh, &[])
 }
 
 /// The four corners of a packed quad ([`pack_quads`]), in [`greedy_mesh`]'s counter-clockwise
@@ -411,6 +465,8 @@ struct Persistent {
     palette: crate::tracked::TrackedBuffer,
     /// Each material's colour rule (`colour_rules_table`), read by the beauty look's voxel colour.
     colour_rules: crate::tracked::TrackedBuffer,
+    /// Each material's visual-sway rule (`sway::sway_rules_table`, `TASK-S6-34`).
+    sway_rules: crate::tracked::TrackedBuffer,
     slots: crate::tracked::TrackedBuffer,
     /// Each material's glow (`[r, g, b, kind]`, linear, [`glow_palette`]), beside the colour
     /// palette and bound by no shader yet: the data look's passes cannot read it (TASK-S21-07).
@@ -418,7 +474,8 @@ struct Persistent {
     draws: crate::tracked::TrackedBuffer,
     indirect: crate::tracked::TrackedBuffer,
     cull_uniform: crate::tracked::TrackedBuffer,
-    bind_group: wgpu::BindGroup,
+    bind_group_lit: wgpu::BindGroup,
+    bind_group_data: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
 }
 
@@ -1494,12 +1551,28 @@ pub fn frustum_planes(view_proj: &Mat4) -> [[f64; 4]; 6] {
 /// Whether the box from `lo` of side `side` (metres from the target) is on the inner side of every
 /// plane: its corner farthest along each plane's normal is tested. Conservative (a box near a
 /// frustum's corner may be kept). The CPU twin of `world_cull.wgsl`'s `box_visible`, in `f32`.
+/// Whether the box `[lo, lo + side]` inflated by `inflate` metres along every face is on the
+/// inner side of every frustum plane (the CPU twin of `world_cull.wgsl`'s `box_visible`).
 #[must_use]
-pub fn visible(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32) -> bool {
+pub fn visible_inflated(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32, inflate: f32) -> bool {
     planes.iter().all(|p| {
-        let far = [0, 1, 2].map(|a| lo[a] + if p[a] > 0.0 { side } else { 0.0 });
+        let far = [0, 1, 2].map(|a| lo[a] + if p[a] > 0.0 { side + inflate } else { -inflate });
         p[0] * far[0] + p[1] * far[1] + p[2] * far[2] + p[3] >= 0.0
     })
+}
+
+/// Whether the axis-aligned box `[lo, lo + side]` is inside all six frustum planes.
+#[must_use]
+pub fn visible(planes: &[[f32; 4]; 6], lo: [f32; 3], side: f32) -> bool {
+    visible_inflated(planes, lo, side, 0.0)
+}
+
+/// Inflates a brick's axis-aligned bounds `(lo, hi)` by visual-sway `amplitude` metres
+/// (`sway.md` §4.2, `TASK-S6-34`), matching `inflate_brick_bounds` in `world_common.wgsl`.
+#[must_use]
+pub fn inflate_brick_bounds(lo: [f32; 3], hi: [f32; 3], amplitude: f32) -> ([f32; 3], [f32; 3]) {
+    let pad = amplitude.max(0.0);
+    ([lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad])
 }
 
 /// A brick as the GPU holds it: [`BRICK_WORDS`] words.
@@ -1681,6 +1754,8 @@ struct WorldUniform {
     /// the beauty look's `voxel_colour` layer on a world with a rule, else 0; y: the target's height above the world's
     /// origin plane, metres; z, w: 0.
     colour: [f32; 4],
+    /// Visual-only wind sway uniforms (`sway.wgsl`, `TASK-S6-34`), all zero in the data look.
+    wind: [[f32; 4]; 3],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -2022,6 +2097,10 @@ struct GpuMesh {
     /// Whether it has ambient occlusion baked in ([`Mesh::ao`], TASK-S21-01): re-meshed when a pane's
     /// look wants AO and it has none.
     ao: bool,
+    /// Active glow material bitmask this mesh's cached `glow_quads` were extracted against.
+    glow_mask: [u64; 4],
+    /// Packed `[word0, word1]` quads carrying glowing materials in this chunk.
+    glow_quads: Vec<[u32; 2]>,
 }
 
 /// One coarse brick's (`level >= 1`) greedy mesh on the GPU (`TASK-S25-48`, `WL-M2`, `WL-M3`).
@@ -2038,6 +2117,10 @@ struct GpuBrick {
     per_chunk: bool,
     /// As [`GpuMesh::ao`].
     ao: bool,
+    /// Active glow material bitmask this brick's cached `glow_quads` were extracted against.
+    glow_mask: [u64; 4],
+    /// Packed `[word0, word1]` quads carrying glowing materials in this brick.
+    glow_quads: Vec<[u32; 2]>,
 }
 
 /// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
@@ -2194,6 +2277,8 @@ pub const READY_STENCIL: u32 = 255;
 #[derive(Debug)]
 pub struct WorldPipelines {
     layout: wgpu::BindGroupLayout,
+    /// Zeroed 4 KiB emitter palette bound at `@group(0) @binding(7)` in data-look / unlit draws.
+    emitter_dummy: crate::tracked::TrackedBuffer,
     /// Bind group 1 of the render pipelines: the light volume's fetch (`light_fetch.wgsl`).
     light_layout: wgpu::BindGroupLayout,
     /// What group 1 is when no light volume is set: `on = 0`, so nothing is read.
@@ -2326,7 +2411,7 @@ pub fn set_corner_bits(quad: &mut [ChunkVertex]) {
 #[must_use]
 pub fn render_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("world_render.wgsl"),
         include_str!("ao.wgsl"),
         include_str!("tone.wgsl"),
@@ -2335,6 +2420,9 @@ pub fn render_source() -> String {
         include_str!("voxel_colour.wgsl"),
         crate::aerial::fetch_source(),
         crate::sun_shadow::fetch_source(),
+        crate::clouds::shadow_source(),
+        crate::emitter_splat::world_fetch_source(),
+        include_str!("sway.wgsl"),
     )
 }
 
@@ -2398,8 +2486,18 @@ impl WorldPipelines {
                 entry(4, storage),
                 entry(5, storage),
                 entry(6, uniform),
+                entry(7, uniform),
+                entry(8, uniform),
             ],
         });
+        cav_prof::count!(work, "gpu.buffers_created", 1);
+        let emitter_dummy = crate::tracked::buffer(
+            gpu,
+            crate::tracked::GpuMemoryKind::Globals,
+            "world emitter palette off",
+            256 * 16,
+            wgpu::BufferUsages::UNIFORM,
+        );
         let light_layout = crate::light_volume::fetch_layout(device);
         let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
         let aerial_layout = crate::aerial::fetch_layout(device);
@@ -2643,6 +2741,7 @@ impl WorldPipelines {
         });
         Self {
             layout,
+            emitter_dummy,
             light_layout,
             light_dummy,
             aerial_layout,
@@ -2754,6 +2853,14 @@ pub struct WorldGpu {
     /// True while [`crate::renderer::Renderer`] prepares a pane drawn through the `Rgba16Float`
     /// HDR route (`TASK-S21-17`), deferring `neutral_tone` from `daylight.wgsl` to the final pass.
     pub(crate) hdr_linear: bool,
+    /// Active `< 6 px` emitter splat threshold in pixels (`0.0` disables splat exclusion, e.g. under
+    /// `SplatControl::NoRule` or on the display route; `TASK-S21-20`).
+    pub(crate) splat_threshold_px: f32,
+    /// Shader uniform control code for `WorldUniform.colour.z` (`TASK-S21-20`).
+    pub(crate) splat_control_code: f32,
+    /// True when chunk/brick packed quads carry explicit per-cell glow scales in `word1 >> 24`
+    /// (`false` on standard unscaled world meshes, where glowing materials emit at scale `1.0`).
+    pub(crate) use_cell_glow_scale: bool,
     /// For tests (`AP-3` seam control in `gpu_aerial.rs`): true to bind the off `aerial_dummy`
     /// group on coarse-brick (`level >= 1`) runs while keeping aerial perspective on near `level == 0`
     /// chunk runs, reproducing the join seam of a build that forgot far-level aerial perspective.
@@ -2838,7 +2945,19 @@ pub struct WorldGpu {
     sun_shadow: Option<crate::sun_shadow::SunShadowGpu>,
     /// Per-frame ray/step budget and test control knobs for direct sun cast shadows (`TASK-S21-03`).
     pub sun_shadow_budget: crate::sun_shadow::SunShadowBudget,
+    /// Cached `@group(3)` bind group pairing sun-shadow buffers with active C1 cloud shadows.
+    cloud_shadow_group_cache: Option<CloudShadowGroupCache>,
+    /// Whether the current draw binds [`Self::cloud_shadow_group_cache`] at `@group(3)`.
+    active_cloud_shadow_group: bool,
+    /// Per-frame visual wind state (`sway.wgsl`, `TASK-S6-34`), zeroed in `LookSpec::data()`.
+    wind_state: crate::sway::WindFrameState,
+    /// Per-material visual sway rules (`cav_sim::materials::sway_rules`), uploaded when active.
+    sway_rules: Vec<[f32; 4]>,
+    /// Whether `Persistent::sway_rules` currently holds non-zero rows on the GPU.
+    sway_rules_uploaded: bool,
 }
+
+type CloudShadowGroupCache = ((usize, usize, usize, usize, usize), wgpu::BindGroup);
 
 impl WorldDraw {
     /// The colour the pane is cleared to, linear light, when its look has the daylight layer: the
@@ -2880,6 +2999,10 @@ pub struct WorldDraw {
     daylight: bool,
     /// Whether the pane's look binds the direct sun cast-shadow occupancy volume (`TASK-S21-03`).
     sun_shadows: bool,
+    /// Visible `[draw_idx, word0, word1, 0]` emitter quads for the compute splat pass (`TASK-S21-20`).
+    pub(crate) emitter_quads: Vec<[u32; 4]>,
+    /// Base splat uniform matching the world uniform for this draw (`TASK-S21-20`).
+    pub(crate) splat_uniform: crate::emitter_splat::SplatUniform,
 }
 
 impl WorldDraw {
@@ -3027,6 +3150,13 @@ impl WorldGpu {
 
     pub(crate) fn haze_cell0_m(&self) -> f32 {
         self.haze_cell0_m.unwrap_or(0.5)
+    }
+
+    /// Sets the visual-only wind uniform state and per-material sway rules (`TASK-S6-34`) for the
+    /// next prepared frame.
+    pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
+        self.wind_state = wind;
+        self.sway_rules = rules;
     }
 
     /// Whether chunk meshes are made on threads of their own, natively (the application's
@@ -3322,9 +3452,15 @@ impl WorldGpu {
             seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
             daylight: self.daylight,
             hdr_linear: self.hdr_linear,
+            splat_threshold_px: self.splat_threshold_px,
+            splat_control_code: self.splat_control_code,
+            use_cell_glow_scale: self.use_cell_glow_scale,
             aerial_near_only: self.aerial_near_only,
             sun_shadow: self.sun_shadow.take(),
             sun_shadow_budget: self.sun_shadow_budget,
+            wind_state: self.wind_state,
+            sway_rules: std::mem::take(&mut self.sway_rules),
+            sway_rules_uploaded: self.sway_rules_uploaded,
             ..Self::default()
         };
     }
@@ -3340,6 +3476,44 @@ impl WorldGpu {
     #[must_use]
     pub fn sun_shadow_windows(&self) -> Option<&crate::sun_shadow::SunShadowWindows> {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
+    }
+
+    /// Prepares the `@group(3)` bind group combining sun shadows and optional C1 cloud shadows.
+    pub(crate) fn prepare_cloud_shadow_group(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines: &WorldPipelines,
+        draw: &WorldDraw,
+        clouds_shadow: Option<(&wgpu::TextureView, &crate::tracked::TrackedBuffer)>,
+    ) {
+        let Some((cloud_view, cloud_uniform)) = clouds_shadow else {
+            self.active_cloud_shadow_group = false;
+            return;
+        };
+        let (sun_uniform, sun_occ) = match self.sun_shadow.as_ref().filter(|_| draw.sun_shadows) {
+            Some(ss) => (ss.uniform_buf(), ss.occ_buf()),
+            None => (&pipelines.sun_shadow_dummy.uniform, &pipelines.sun_shadow_dummy.occ),
+        };
+        let key = (
+            std::ptr::from_ref(&pipelines.sun_shadow_layout).addr(),
+            std::ptr::from_ref(sun_uniform).addr(),
+            std::ptr::from_ref(sun_occ).addr(),
+            std::ptr::from_ref(cloud_view).addr(),
+            std::ptr::from_ref(cloud_uniform).addr(),
+        );
+        let hit = self.cloud_shadow_group_cache.as_ref().is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let bg = crate::sun_shadow::make_group_with_clouds(
+                device,
+                &pipelines.sun_shadow_layout,
+                sun_uniform,
+                sun_occ,
+                cloud_view,
+                cloud_uniform,
+            );
+            self.cloud_shadow_group_cache = Some((key, bg));
+        }
+        self.active_cloud_shadow_group = true;
     }
 
     fn prepare_sun_shadows_for_draw(
@@ -3361,9 +3535,13 @@ impl WorldGpu {
             self.notes.push(note.clone());
         }
         let sun_dir = if look.daylight { self.daylight.sun_direction } else { [-0.45, -0.55, 0.70] };
-        let ss = self
-            .sun_shadow
-            .get_or_insert_with(|| crate::sun_shadow::SunShadowGpu::new(gpu, &pipelines.sun_shadow_layout));
+        let ss = self.sun_shadow.get_or_insert_with(|| {
+            crate::sun_shadow::SunShadowGpu::new(
+                gpu,
+                &pipelines.sun_shadow_layout,
+                &pipelines.sun_shadow_dummy,
+            )
+        });
         let uploaded = ss.prepare(
             gpu,
             frame,
@@ -3697,9 +3875,19 @@ impl WorldGpu {
             )
         };
 
+        let glow_mask = glow_mask_of(&frame.glow);
         for (key, cells, now, mesh) in ready {
-            uploaded_bytes +=
-                self.upload_l0_mesh(gpu, arena, arena_room, &make_buffers, key, &cells, now, mesh);
+            uploaded_bytes += self.upload_l0_mesh(
+                gpu,
+                arena,
+                arena_room,
+                &make_buffers,
+                key,
+                &cells,
+                now,
+                mesh,
+                &glow_mask,
+            );
         }
 
         // Reserve slots and upload all resident coarse bricks (`level >= 1`, independent of frustum
@@ -3740,6 +3928,8 @@ impl WorldGpu {
                     cell_ref: false,
                     per_chunk: false,
                     ao: false,
+                    glow_mask: [0; 4],
+                    glow_quads: Vec::new(),
                 },
             );
         }
@@ -3864,9 +4054,19 @@ impl WorldGpu {
                 };
                 cav_prof::count!(work, "mesh.chunks_meshed", 1);
                 cav_prof::count!(work, "mesh.vertices", mesh.vertices.len() as u64);
+                let glow_mask = glow_mask_of(&frame.glow);
                 self.meshed += 1;
-                uploaded_bytes +=
-                    self.upload_l0_mesh(gpu, arena, arena_room, &make_buffers, key, &cells, desired, mesh);
+                uploaded_bytes += self.upload_l0_mesh(
+                    gpu,
+                    arena,
+                    arena_room,
+                    &make_buffers,
+                    key,
+                    &cells,
+                    desired,
+                    mesh,
+                    &glow_mask,
+                );
             }
         }
 
@@ -3963,6 +4163,7 @@ impl WorldGpu {
         let chunk_cell_f32 = (grid.chunk_side() as f32) / 32.0;
         let mut max_mesh_slot = 0usize;
 
+        let inflate = if look.visual_sway { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
         for &(level, key) in &self.drawn {
             if level != 0 {
                 continue;
@@ -3975,7 +4176,7 @@ impl WorldGpu {
                 max_mesh_slot = max_mesh_slot.max(slot_idx + 1);
                 self.slots_buf[slot_idx] = GpuSlot {
                     lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, chunk_cell_f32],
-                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                     info: [0, 0, slot_brick_hash(0, key), 0],
                 };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -4021,7 +4222,7 @@ impl WorldGpu {
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
-                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                 info: [u32::from(key.0), 0, slot_brick_hash(key.0, key.1), 0],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -4097,43 +4298,25 @@ impl WorldGpu {
         });
 
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
-        let eye_f32 = camera.eye.to_f32();
-        let forward = camera.forward.to_f32();
-        let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let lit = f32::from(u8::from(look.key_light));
-        let by_level =
-            view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
-        let centre = (lod_centre(view) - origin).to_f32();
         let rules_on = look.voxel_colour && !frame.colour_rules.is_empty();
-        let uniform = WorldUniform {
-            view_proj: camera.view_proj.to_f32(),
-            eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
-            forward: [forward[0], forward[1], forward[2], 0.0],
-            params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
-            seams: [centre[0], centre[1], centre[2], 0.0],
-            band: [0.0, 1.0, frame.ring as f32, 0.0],
-            rings: [[0.0; 4]; 12],
-            draws: [
-                draws.len() as u32,
-                u32::from(self.dither_in_the_screen),
-                u32::from(self.buried_faces_drawn),
-                0,
-            ],
-            tests: [
-                self.band_skip as u32,
-                u32::from(self.cw_negative_faces),
-                if self.thin_faces_unwidened { 0 } else { pixels[0] },
-                if self.thin_faces_unwidened { 0 } else { pixels[1] },
-            ],
-            look: [
-                if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 },
-                f32::from(u8::from(self.ao_diagonal_unflipped)),
-                0.0,
-                0.0,
-            ],
-            daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
-            colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
-        };
+        let glow_mask = glow_mask_of(&frame.glow);
+        let uniform = self.build_world_uniform(
+            &grid,
+            camera,
+            view,
+            pixels,
+            look,
+            frame.ring,
+            draws.len() as u32,
+            0.0,
+            [0.0, 1.0],
+            [[0.0; 4]; 12],
+            rules_on,
+            !frame.glow.is_empty(),
+        );
+        let emitter_quads =
+            self.collect_emitter_quads(frame, &draw_items, &glow_mask, look.emitter_light, want_ao);
+        let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         self.upload_frame_buffers(
@@ -4156,6 +4339,8 @@ impl WorldGpu {
             emitter_light: look.emitter_light,
             daylight: look.daylight,
             sun_shadows: sun_shadows_on,
+            emitter_quads,
+            splat_uniform,
         })
     }
 
@@ -4170,6 +4355,7 @@ impl WorldGpu {
         cells: &Arc<ChunkCells>,
         now: [bool; 6],
         mut mesh: Mesh,
+        mesh_glow_mask: &[u64; 4],
     ) -> u64
     where
         F: Fn(&mut Mesh, u32) -> (crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer),
@@ -4271,17 +4457,26 @@ impl WorldGpu {
             Some(old) => old.slot,
             None => self.free_meshes.pop().expect("a free slot, checked above"),
         };
+        let mut packed_cache = if block.is_some() || palette_has_glow(&cells.palette, mesh_glow_mask) {
+            Some(pack_quads(&mesh))
+        } else {
+            None
+        };
         let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
         if buffers.is_some() {
             uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
                 + mesh.indices.len() * size_of::<u32>()) as u64;
         }
         if let Some((at, _)) = block {
-            let packed = pack_quads(&mesh);
-            let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+            let packed = packed_cache.get_or_insert_with(|| pack_quads(&mesh));
+            let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
             uploaded_bytes += quad_bytes.len() as u64;
             crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
         }
+        let glow_quads = packed_cache
+            .as_deref()
+            .map(|p| extract_glow_quads_from_packed(p, mesh_glow_mask))
+            .unwrap_or_default();
         self.vertices += mesh.vertices.len();
         self.meshes.insert(
             key,
@@ -4295,6 +4490,8 @@ impl WorldGpu {
                 source: Arc::clone(cells),
                 around: now,
                 ao: mesh.ao,
+                glow_mask: *mesh_glow_mask,
+                glow_quads,
             },
         );
         uploaded_bytes
@@ -4464,17 +4661,28 @@ impl WorldGpu {
             }
         };
         let mut uploaded_bytes = 0u64;
+        let brick_glow_mask = glow_mask_of(&frame.glow);
+        let mut packed_cache =
+            if block.is_some() || palette_has_glow(&src_brick.cells.palette, &brick_glow_mask) {
+                Some(pack_quads(coarse_mesh_buf))
+            } else {
+                None
+            };
         let buffers = per_chunk.then(|| make_buffers(coarse_mesh_buf, slot));
         if buffers.is_some() {
             uploaded_bytes += (coarse_mesh_buf.vertices.len() * size_of::<ChunkVertex>()
                 + coarse_mesh_buf.indices.len() * size_of::<u32>()) as u64;
         }
         if let Some((at, _)) = block {
-            let packed = pack_quads(coarse_mesh_buf);
-            let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+            let packed = packed_cache.get_or_insert_with(|| pack_quads(coarse_mesh_buf));
+            let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
             uploaded_bytes += quad_bytes.len() as u64;
             crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
         }
+        let glow_quads = packed_cache
+            .as_deref()
+            .map(|p| extract_glow_quads_from_packed(p, &brick_glow_mask))
+            .unwrap_or_default();
         if let Some(gb) = self.bricks.get_mut(&key) {
             gb.buffers = buffers;
             gb.block = block;
@@ -4486,6 +4694,8 @@ impl WorldGpu {
             gb.cell_ref = use_cell_ref;
             gb.per_chunk = per_chunk;
             gb.ao = coarse_mesh_buf.ao;
+            gb.glow_mask = brick_glow_mask;
+            gb.glow_quads = glow_quads;
         }
         uploaded_bytes
     }
@@ -4519,6 +4729,14 @@ impl WorldGpu {
             let rules = colour_rules_table(&frame.colour_rules);
             crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(&rules));
             uploaded_bytes += size_of_val(&rules) as u64;
+        }
+        let sway_on = !self.sway_rules.is_empty() && uniform.wind[0][0] > 0.5;
+        if sway_on || self.sway_rules_uploaded {
+            let sway_table =
+                if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] };
+            crate::tracked::write_buffer(gpu, &p.sway_rules, 0, bytemuck::cast_slice(&sway_table));
+            uploaded_bytes += size_of_val(&sway_table) as u64;
+            self.sway_rules_uploaded = sway_on;
         }
         if max_mesh_slot > 0 {
             crate::tracked::write_buffer(gpu, &p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
@@ -5117,17 +5335,27 @@ impl WorldGpu {
                 Some(old) => old.slot,
                 None => self.free_meshes.pop().expect("a free slot, checked above"),
             };
+            let list_glow_mask = glow_mask_of(&frame.glow);
+            let mut packed_cache = if block.is_some() || palette_has_glow(&cells.palette, &list_glow_mask) {
+                Some(pack_quads(&mesh))
+            } else {
+                None
+            };
             let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
             if buffers.is_some() {
                 uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
                     + mesh.indices.len() * size_of::<u32>()) as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&mesh);
-                let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+                let packed = packed_cache.get_or_insert_with(|| pack_quads(&mesh));
+                let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
             }
+            let glow_quads = packed_cache
+                .as_deref()
+                .map(|p| extract_glow_quads_from_packed(p, &list_glow_mask))
+                .unwrap_or_default();
             self.vertices += mesh.vertices.len();
             self.meshes.insert(
                 *key,
@@ -5141,6 +5369,8 @@ impl WorldGpu {
                     source: Arc::clone(cells),
                     around: now,
                     ao: mesh.ao,
+                    glow_mask: list_glow_mask,
+                    glow_quads,
                 },
             );
         }
@@ -5175,9 +5405,15 @@ impl WorldGpu {
         // meshing runs once the visible drawn bricks and finer coverage determine each brick's
         // same-level drawn neighbours (`WL-M2`).
         let planes = frustum_planes(&camera.view_proj).map(|p| p.map(|v| v as f32));
+        let inflate = if look.visual_sway { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
-            visible(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], grid.brick_side(key.0) as f32)
+            visible_inflated(
+                &planes,
+                [lo.x as f32, lo.y as f32, lo.z as f32],
+                grid.brick_side(key.0) as f32,
+                inflate,
+            )
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self.bricks.keys().filter(|k| !seen(k)).copied().collect();
         for (key, brick) in &far {
@@ -5213,6 +5449,8 @@ impl WorldGpu {
                     cell_ref: false,
                     per_chunk: false,
                     ao: false,
+                    glow_mask: [0; 4],
+                    glow_quads: Vec::new(),
                 },
             );
         }
@@ -5253,7 +5491,7 @@ impl WorldGpu {
                 max_mesh_slot = max_mesh_slot.max(slot_idx + 1);
                 self.slots_buf[slot_idx] = GpuSlot {
                     lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, chunk_cell_f32],
-                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                    hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                     info: [0, 0, slot_brick_hash(0, key), 0],
                 };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -5480,6 +5718,13 @@ impl WorldGpu {
                 }
                 got
             };
+            let brick_glow_mask = glow_mask_of(&frame.glow);
+            let mut packed_cache =
+                if block.is_some() || palette_has_glow(&src_brick.cells.palette, &brick_glow_mask) {
+                    Some(pack_quads(&coarse_mesh_buf))
+                } else {
+                    None
+                };
             let buffers = per_chunk.then(|| make_buffers(&mut coarse_mesh_buf, slot));
             if buffers.is_some() {
                 uploaded_bytes += (coarse_mesh_buf.vertices.len() * size_of::<ChunkVertex>()
@@ -5487,11 +5732,15 @@ impl WorldGpu {
                     as u64;
             }
             if let Some((at, _)) = block {
-                let packed = pack_quads(&coarse_mesh_buf);
-                let quad_bytes: &[u8] = bytemuck::cast_slice(&packed);
+                let packed = packed_cache.get_or_insert_with(|| pack_quads(&coarse_mesh_buf));
+                let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
                 uploaded_bytes += quad_bytes.len() as u64;
                 crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
             }
+            let glow_quads = packed_cache
+                .as_deref()
+                .map(|p| extract_glow_quads_from_packed(p, &brick_glow_mask))
+                .unwrap_or_default();
             if let Some(gb) = self.bricks.get_mut(&key) {
                 gb.buffers = buffers;
                 gb.block = block;
@@ -5503,6 +5752,8 @@ impl WorldGpu {
                 gb.cell_ref = use_cell_ref;
                 gb.per_chunk = per_chunk;
                 gb.ao = coarse_mesh_buf.ao;
+                gb.glow_mask = brick_glow_mask;
+                gb.glow_quads = glow_quads;
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
@@ -5533,7 +5784,7 @@ impl WorldGpu {
             max_brick_slot = max_brick_slot.max(slot_idx + 1);
             self.slots_buf[slot_idx] = GpuSlot {
                 lo_cell: [lo.x as f32, lo.y as f32, lo.z as f32, cell_f32],
-                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, 0.0],
+                hi_pad: [hi.x as f32, hi.y as f32, hi.z as f32, inflate],
                 info: [u32::from(key.0), 0, slot_brick_hash(key.0, key.1), octants_of(&key)],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
@@ -5603,20 +5854,11 @@ impl WorldGpu {
         });
 
         let (brick_runs, band_runs) = build_brick_runs(order.iter().map(&band_mode), &brick_marks, split);
-
-        let eye = camera.eye.to_f32();
-        let forward = camera.forward.to_f32();
-        let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
-        let lit = f32::from(u8::from(look.key_light));
-        // The world tinted by level: `overlay bands`, or `overlay level` (S5).
-        let by_level =
-            view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         let mode = match (blend, self.seams_on_the_snapped_edge) {
             (false, _) => 0.0,
             (true, false) => 1.0,
             (true, true) => 2.0,
         };
-        let centre = (lod_centre(view) - origin).to_f32();
         let mut rings = [[0f32; 4]; 12];
         for (k, ring) in rings.iter_mut().enumerate().skip(1) {
             if let Some(finer) = levels.get(k - 1) {
@@ -5629,35 +5871,24 @@ impl WorldGpu {
         // Voxel colour is on only where the look asks and the world has a rule: the buffer is then
         // this frame's, and a world with none never reads a stale one (TASK-S21-05).
         let rules_on = look.voxel_colour && !frame.colour_rules.is_empty();
-        let uniform = WorldUniform {
-            view_proj: camera.view_proj.to_f32(),
-            eye: [eye[0], eye[1], eye[2], ortho],
-            forward: [forward[0], forward[1], forward[2], 0.0],
-            params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
-            seams: [centre[0], centre[1], centre[2], mode],
-            band: [band.0 as f32, band.1 as f32, frame.ring as f32, f32::from(u8::from(split))],
+        let glow_mask = glow_mask_of(&frame.glow);
+        let uniform = self.build_world_uniform(
+            &grid,
+            camera,
+            view,
+            pixels,
+            look,
+            frame.ring,
+            draws.len() as u32,
+            mode,
+            [band.0 as f32, band.1 as f32],
             rings,
-            draws: [
-                draws.len() as u32,
-                u32::from(self.dither_in_the_screen),
-                u32::from(self.buried_faces_drawn),
-                0,
-            ],
-            tests: [
-                self.band_skip as u32,
-                u32::from(self.cw_negative_faces),
-                if self.thin_faces_unwidened { 0 } else { pixels[0] },
-                if self.thin_faces_unwidened { 0 } else { pixels[1] },
-            ],
-            look: [
-                if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 },
-                f32::from(u8::from(self.ao_diagonal_unflipped)),
-                0.0,
-                0.0,
-            ],
-            daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
-            colour: [f32::from(u8::from(rules_on)), camera.origin.z as f32, 0.0, 0.0],
-        };
+            rules_on,
+            !frame.glow.is_empty(),
+        );
+        let emitter_quads =
+            self.collect_emitter_quads(frame, &draw_items, &glow_mask, look.emitter_light, want_ao);
+        let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         self.upload_frame_buffers(
@@ -5680,6 +5911,222 @@ impl WorldGpu {
             emitter_light: look.emitter_light,
             daylight: look.daylight,
             sun_shadows: sun_shadows_on,
+            emitter_quads,
+            splat_uniform,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_world_uniform(
+        &self,
+        grid: &WorldGrid,
+        camera: &Camera,
+        view: &ViewSpec,
+        pixels: [u32; 2],
+        look: crate::look::ResolvedLook,
+        ring_n: i64,
+        draw_count: u32,
+        seams_mode: f32,
+        band_pair: [f32; 2],
+        rings: [[f32; 4]; 12],
+        rules_on: bool,
+        has_glow: bool,
+    ) -> WorldUniform {
+        let eye_f32 = camera.eye.to_f32();
+        let forward = camera.forward.to_f32();
+        let ortho = f32::from(u8::from(view.projection == cav_sim::Projection::Orthographic));
+        let lit = f32::from(u8::from(look.key_light));
+        let by_level =
+            view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
+        let centre = (lod_centre(view) - camera.origin).to_f32();
+        let split = seams_mode > 0.5 && !self.band_in_one_pass;
+        let emitter_on = look.emitter_light && has_glow;
+        let vp_packed = (pixels[0].min(0xffff)) | (pixels[1].min(0xffff) << 16);
+        let wind = if look.visual_sway { self.wind_state } else { crate::sway::WindFrameState::OFF };
+        WorldUniform {
+            view_proj: camera.view_proj.to_f32(),
+            eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
+            forward: [forward[0], forward[1], forward[2], 0.0],
+            params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
+            seams: [centre[0], centre[1], centre[2], seams_mode],
+            band: [band_pair[0], band_pair[1], ring_n as f32, f32::from(u8::from(split))],
+            rings,
+            draws: [
+                draw_count,
+                u32::from(self.dither_in_the_screen),
+                u32::from(self.buried_faces_drawn),
+                vp_packed,
+            ],
+            tests: [
+                self.band_skip as u32,
+                u32::from(self.cw_negative_faces),
+                if self.thin_faces_unwidened { 0 } else { pixels[0] },
+                if self.thin_faces_unwidened { 0 } else { pixels[1] },
+            ],
+            look: [
+                if look.ambient_occlusion { crate::ao::STRENGTH } else { 0.0 },
+                f32::from(u8::from(self.ao_diagonal_unflipped)),
+                if emitter_on { 1.0 } else { 0.0 },
+                if emitter_on { self.splat_threshold_px } else { 0.0 },
+            ],
+            daylight: self.daylight.uniform_with_hdr(look.daylight, self.hdr_linear),
+            colour: [
+                f32::from(u8::from(rules_on)),
+                camera.origin.z as f32,
+                if emitter_on { self.splat_control_code } else { 0.0 },
+                if emitter_on && self.use_cell_glow_scale { 1.0 } else { 0.0 },
+            ],
+            wind: [wind.wind0, wind.wind1, wind.wind2],
+        }
+    }
+
+    fn build_splat_uniform(&self, u: &WorldUniform, pixels: [u32; 2]) -> crate::emitter_splat::SplatUniform {
+        let w = pixels[0].max(1) as f32;
+        let h = pixels[1].max(1) as f32;
+        crate::emitter_splat::SplatUniform {
+            view_proj: u.view_proj,
+            eye: u.eye,
+            forward: u.forward,
+            viewport: [w, h, 1.0 / w, 1.0 / h],
+            counts: [0, 0, u32::from(u.colour[3] >= 0.5), 0],
+            tests: [u.draws[2], u.tests[1], u.tests[2], u.tests[3]],
+            splat_params: [u.look[3], 0.0, 1.0, cav_core::photometry::FRAMEBUFFER_CAP],
+            daylight_params: [u.daylight[0][0], u.params[2], u.daylight[0][2], u.daylight[0][1]],
+            sun_dir: u.daylight[1],
+            sun_colour: u.daylight[2],
+            sky_ambient: u.daylight[3],
+            ground_ambient: u.daylight[4],
+            horizon_colour: u.daylight[5],
+            aerial: crate::aerial::AerialUniform::off(),
+        }
+    }
+
+    fn collect_emitter_quads(
+        &mut self,
+        frame: &WorldFrame,
+        draw_items: &[(u8, ChunkKey)],
+        glow_mask: &[u64; 4],
+        emitter_light: bool,
+        want_ao: bool,
+    ) -> Vec<[u32; 4]> {
+        if !emitter_light || *glow_mask == [0; 4] || self.splat_threshold_px <= 0.0 {
+            return Vec::new();
+        }
+        let smear = self.smear_coarse_subblock_materials;
+        let use_cell_ref = self.cell_mesher_reference;
+        let buried = self.buried_faces_drawn;
+        let cull_undrawn = self.cull_against_undrawn_resident;
+        let mut out = Vec::new();
+        for (draw_idx, &(level, key)) in draw_items.iter().enumerate() {
+            if level == 0 {
+                if let Some(m) = self.meshes.get_mut(&key) {
+                    if m.glow_mask != *glow_mask {
+                        if !palette_has_glow(&m.source.palette, glow_mask) {
+                            m.glow_mask = *glow_mask;
+                            m.glow_quads.clear();
+                        } else {
+                            let cells = Arc::clone(&m.source);
+                            let around = m.around;
+                            let nbs: [Option<Arc<ChunkCells>>; 6] = std::array::from_fn(|face| {
+                                if !around[face] && !buried && !cull_undrawn {
+                                    return None;
+                                }
+                                let d = AROUND[face];
+                                let nb = ChunkKey::new(
+                                    key.x + i64::from(d[0]),
+                                    key.y + i64::from(d[1]),
+                                    key.z + i64::from(d[2]),
+                                );
+                                if around[face] { frame.chunks.get(&nb).cloned() } else { None }
+                            });
+                            let mesh = if use_cell_ref {
+                                let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+                                    nbs[face]
+                                        .as_ref()
+                                        .map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
+                                });
+                                greedy_mesh_by_cells(
+                                    &cells.materials(),
+                                    layers.each_ref().map(Option::as_deref),
+                                    0,
+                                )
+                            } else if want_ao && m.ao {
+                                ao_mesh::greedy_mesh_chunk_ao(&cells, nbs.each_ref().map(Option::as_deref), 0)
+                            } else {
+                                greedy_mesh_chunk(&cells, nbs.each_ref().map(Option::as_deref), 0)
+                            };
+                            let packed = pack_quads(&mesh);
+                            m.glow_quads = extract_glow_quads_from_packed(&packed, glow_mask);
+                            m.glow_mask = *glow_mask;
+                        }
+                    }
+                    for &[w0, w1] in &m.glow_quads {
+                        out.push([draw_idx as u32, w0, w1, 0]);
+                    }
+                }
+            } else if let Some(gb) = self.bricks.get_mut(&(level, key)) {
+                if gb.glow_mask != *glow_mask {
+                    if !palette_has_glow(&gb.source.cells.palette, glow_mask) {
+                        gb.glow_mask = *glow_mask;
+                        gb.glow_quads.clear();
+                    } else {
+                        let own = if smear {
+                            std::borrow::Cow::Owned(gb.source.smeared_subblock_cells())
+                        } else {
+                            gb.source.effective_cells()
+                        };
+                        let around = gb.around;
+                        let nbs: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
+                            if !around[face] {
+                                return None;
+                            }
+                            let d = AROUND[face];
+                            let nb = (
+                                level,
+                                ChunkKey::new(
+                                    key.x + i64::from(d[0]),
+                                    key.y + i64::from(d[1]),
+                                    key.z + i64::from(d[2]),
+                                ),
+                            );
+                            frame.bricks.get(&nb).cloned()
+                        });
+                        let nb_cells: [Option<std::borrow::Cow<'_, ChunkCells>>; 6] =
+                            std::array::from_fn(|face| {
+                                nbs[face].as_deref().map(|b| {
+                                    if smear {
+                                        std::borrow::Cow::Owned(b.smeared_subblock_cells())
+                                    } else {
+                                        b.effective_cells()
+                                    }
+                                })
+                            });
+                        let nb_refs: [Option<&ChunkCells>; 6] = nb_cells.each_ref().map(|c| c.as_deref());
+                        let mesh = if gb.ao {
+                            ao_mesh::greedy_mesh_chunk_ao(&own, nb_refs, 0)
+                        } else {
+                            greedy_mesh_chunk(&own, nb_refs, 0)
+                        };
+                        let packed = pack_quads(&mesh);
+                        gb.glow_quads = extract_glow_quads_from_packed(&packed, glow_mask);
+                        gb.glow_mask = *glow_mask;
+                    }
+                }
+                for &[w0, w1] in &gb.glow_quads {
+                    out.push([draw_idx as u32, w0, w1, 0]);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn emitter_buffers(&self) -> Option<crate::emitter_splat::EmitterWorldBuffers<'_>> {
+        self.persistent.as_ref().map(|p| crate::emitter_splat::EmitterWorldBuffers {
+            glow_palette: p.glow_palette.raw(),
+            colour_palette: p.palette.raw(),
+            slots: p.slots.raw(),
+            draws: p.draws.raw(),
+            culled: p.indirect.raw(),
         })
     }
 
@@ -5732,17 +6179,23 @@ impl WorldGpu {
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> Option<u32> {
         let Some(p) = &self.persistent else { return None };
-        pass.set_bind_group(0, &p.bind_group, &[]);
+        let bg0 = if draw.emitter_light { &p.bind_group_lit } else { &p.bind_group_data };
+        pass.set_bind_group(0, bg0, &[]);
         // The light volume is bound only where the pane's look has emitter light (S21-06): the data
         // look binds the off group, so its bytes are those of a world without emitters.
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
-        let sun_shadow_group = self
-            .sun_shadow
-            .as_ref()
-            .filter(|_| draw.sun_shadows)
-            .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group);
+        let sun_shadow_group = if self.active_cloud_shadow_group
+            && let Some((_, bg)) = &self.cloud_shadow_group_cache
+        {
+            bg
+        } else {
+            self.sun_shadow
+                .as_ref()
+                .filter(|_| draw.sun_shadows)
+                .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group)
+        };
         pass.set_bind_group(3, sun_shadow_group, &[]);
         let emit_run = |pass: &mut wgpu::RenderPass<'a>, run: &Run| {
             pass.set_stencil_reference(READY_STENCIL);
@@ -5898,6 +6351,7 @@ impl Persistent {
         let slots = buffer(K::ChunkMeshes, "world slots", MAX_WORLD_SLOTS * size_of::<GpuSlot>(), U::STORAGE);
         let glow_palette = buffer(K::Globals, "world glow palette", 256 * 16, U::UNIFORM);
         let colour_rules = buffer(K::Globals, "world colour rules", 512 * 16, U::UNIFORM);
+        let sway_rules = buffer(K::Globals, "world sway rules", 512 * 16, U::UNIFORM);
         let draws = buffer(K::ChunkMeshes, "world draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let indirect = buffer(
             K::Indirect,
@@ -5906,19 +6360,25 @@ impl Persistent {
             U::STORAGE | U::INDIRECT | U::COPY_SRC,
         );
         let cull_uniform = buffer(K::Globals, "world cull", size_of::<CullUniform>(), U::UNIFORM);
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world"),
-            layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: arena.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: draws.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: indirect.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: colour_rules.as_entire_binding() },
-            ],
-        });
+        let make_bind_group = |label, emitter_buf: &wgpu::Buffer| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: arena.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: draws.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: indirect.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: colour_rules.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: sway_rules.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: emitter_buf.as_entire_binding() },
+                ],
+            })
+        };
+        let bind_group_lit = make_bind_group("world lit", glow_palette.raw());
+        let bind_group_data = make_bind_group("world data", pipelines.emitter_dummy.raw());
         let cull_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world cull"),
             layout: &pipelines.cull_layout,
@@ -5933,12 +6393,14 @@ impl Persistent {
             uniform,
             palette,
             colour_rules,
+            sway_rules,
             slots,
             glow_palette,
             draws,
             indirect,
             cull_uniform,
-            bind_group,
+            bind_group_lit,
+            bind_group_data,
             cull_group,
         }
     }
@@ -6333,6 +6795,8 @@ mod tests {
                     source: Arc::clone(&cells),
                     around,
                     ao,
+                    glow_mask: [0; 4],
+                    glow_quads: Vec::new(),
                 },
             );
             let eye = cav_core::Vec3::new(1.0, 1.0, 1.0);
@@ -7956,6 +8420,8 @@ mod tests {
             source: Arc::clone(cells),
             around,
             ao: false,
+            glow_mask: [0; 4],
+            glow_quads: Vec::new(),
         };
 
         // Part (a1): Rate-capped (`most = 2`) arrival across `(0,0,0)..(3,0,0)`.
