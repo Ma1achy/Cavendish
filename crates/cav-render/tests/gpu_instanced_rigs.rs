@@ -123,8 +123,8 @@ fn gpu_rig_1_sway_off_bit_identical_to_rest_and_stale_control_changes_hash() {
     let (town_still, _) = build_tree_town(200, None, 17.0).expect("town still");
     let mut town_view =
         ViewSpec::framing(&town_off, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    town_view.target = [0.0, 72.0, 4.0];
-    town_view.distance = 85.0;
+    town_view.target = [0.0, 54.0, 4.0];
+    town_view.distance = 110.0;
 
     let r_town_off = Renderer::new(&gpu);
     let r_town_still = Renderer::new(&gpu);
@@ -204,23 +204,54 @@ fn gpu_rig_2_material_colours_ccw_and_coplanar_z_fighting() {
         "RIG-2: missing material hues (fol={foliage_px}, bark={bark_px})"
     );
 
-    // Paired coplanar/backface control (`walker` flush stacked boxes):
-    // Drawing with `Face::Back` + `Greater` is deterministic; enabling `set_rig_coplanar_control_for_test`
-    // (unculled + unflipped negative faces + `GreaterEqual`) changes overlapping seam pixels!
-    let mut wscene = dev::void();
-    let mut walker = cav_sim::starters::find("walker").unwrap().body.clone().unwrap();
-    walker.motion = Motion::Static { position: [0.0, 0.0, 1.0] };
-    wscene.bodies.push(walker);
-    let mut wview = ViewSpec::framing(&wscene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    wview.target = [0.0, 0.0, 1.0];
-    wview.distance = 3.0;
-    let r_w = Renderer::with_samples(&gpu, 1);
-    let clean_w = render_rgba_at(&gpu, &r_w, &wscene, &wview, SIZE_UNIT, Time::ZERO);
-    r_w.set_rig_coplanar_control_for_test(true);
-    let unculled_w = render_rgba_at(&gpu, &r_w, &wscene, &wview, SIZE_UNIT, Time::ZERO);
+    // Paired coplanar control (`RIG-2b`): two distinct-material bones sharing the exact `z = 0.0`
+    // top plane (`stem-0` amber `"green oak"` and `stem-1` green `"oak foliage"`).
+    // With `Face::Back` + Reversed-Z `CompareFunction::Greater`, equal-depth coplanar triangles are
+    // deterministic (first-drawn bone wins with 0 interference); switching to `GreaterEqual` +
+    // `cull_mode = None` via `set_rig_coplanar_control_for_test(true)` causes the second coplanar
+    // bone to overwrite the shared region, changing pixels.
+    let make_bone = |name: &str, parent: Option<&str>, centre: [f64; 3], size: [f64; 3], mat: &str| {
+        cav_sim::rig::BoneSpec {
+            name: name.into(),
+            parent: parent.map(str::to_owned),
+            head: centre,
+            centre,
+            part: cav_sim::ShapeSpec {
+                kind: cav_sim::ShapeKind::Cuboid { size },
+                pitch: 0.25,
+                supersample: 2,
+                material: Some(mat.into()),
+                parts: Vec::new(),
+                representation: cav_sim::Representation::Pieces,
+            },
+            mass: 500.0,
+        }
+    };
+    let coplanar_rig = cav_sim::rig::RigSpec {
+        bones: vec![
+            make_bone("lower", None, [0.0, 0.0, -0.5], [2.0, 2.0, 1.0], "green oak"),
+            make_bone("upper", Some("lower"), [0.4, 0.0, -0.5], [1.6, 1.6, 1.0], "oak foliage"),
+        ],
+        gait: cav_sim::Gait::Still,
+        skin: Default::default(),
+    };
+    let mut cscene = dev::void();
+    let cmass = coplanar_rig.mass(&cscene.materials).expect("coplanar mass");
+    let mut cbody = BodySpec::moving("coplanar", cmass, Motion::Static { position: [0.0, 0.0, 0.0] });
+    cbody.rig = Some(Box::new(coplanar_rig));
+    cscene.bodies.push(cbody);
+    let mut cview = ViewSpec::framing(&cscene, NamedView::Top, Projection::Orthographic, DrawStyle::Flat);
+    cview.target = [0.2, 0.0, 0.0];
+    cview.distance = 6.0;
+    let r_c = Renderer::with_samples(&gpu, 1);
+    let clean_c1 = render_rgba_at(&gpu, &r_c, &cscene, &cview, SIZE_UNIT, Time::ZERO);
+    let clean_c2 = render_rgba_at(&gpu, &r_c, &cscene, &cview, SIZE_UNIT, Time::ZERO);
+    assert_eq!(clean_c1, clean_c2, "RIG-2: Greater depth test on coplanar bones must be deterministic");
+    r_c.set_rig_coplanar_control_for_test(true);
+    let ge_c = render_rgba_at(&gpu, &r_c, &cscene, &cview, SIZE_UNIT, Time::ZERO);
     assert!(
-        differ(&clean_w, &unculled_w, 0) > 0.0,
-        "RIG-2 control: disabling CCW backface culling must alter coplanar/shaded faces"
+        differ(&clean_c1, &ge_c, 0) > 0.01,
+        "RIG-2 control: GreaterEqual / unculled must flip overlapping coplanar bone pixels"
     );
 }
 

@@ -1288,9 +1288,10 @@ impl RigGpu {
                 } else {
                     body_pose.rotation.mul(bone_pose.rotation)
                 };
-                if self.test_stale_transform && self.scratch_raw.is_empty() {
-                    // Planted failing control (`RIG-1`): tilt the root bone deliberately when idle
-                    // poses alone would equal `Time::ZERO` (e.g. for still vs stale tests).
+                if self.test_stale_transform {
+                    // Planted failing control (`RIG-1`): stale evaluation (`Time::ZERO`) plus a
+                    // deterministic bone tilt so stale transforms visibly diverge across the
+                    // viewport even when bodies are otherwise at rest.
                     world_rot = world_rot.mul(cav_core::Quat::from_axis_turns(Vec3::Y, 0.05));
                 }
                 // Subtract `origin` (camera target) in `f64` before casting to `f32` (`REBUILD §3.4`).
