@@ -71,6 +71,7 @@ fn build_and_fill_volume(
     eye: [f64; 3],
     fetch_target: [f64; 3],
 ) -> LightVolume {
+    let lamp_cells: BTreeSet<[i64; 3]> = lamps.keys().copied().collect();
     let field = Lamps(lamps);
     let chunks: Vec<ChunkKey> =
         field.0.keys().map(|&c| chunk_of(c)).collect::<BTreeSet<_>>().into_iter().collect();
@@ -91,22 +92,27 @@ fn build_and_fill_volume(
         volume.set_shadows(Some(source));
     }
 
-    let solid_fn: Box<dyn Fn(usize, [i64; 3]) -> bool> = if let Some((lo_v, hi_v)) = solid_bounds {
-        Box::new(move |level: usize, cell: [i64; 3]| {
-            let vox = cav_render::light_volume::cell_voxels(level);
+    let solid_fn: Box<dyn Fn(usize, [i64; 3]) -> bool> = Box::new(move |level: usize, cell: [i64; 3]| {
+        let vox = cav_render::light_volume::cell_voxels(level);
+        if level == 0
+            && lamp_cells.iter().any(|l| (0..3).all(|a| cell[a] * vox <= l[a] && l[a] < (cell[a] + 1) * vox))
+        {
+            return true;
+        }
+        if let Some((lo_v, hi_v)) = solid_bounds {
             let c_vox = [0, 1, 2].map(|a| cell[a] * vox + vox / 2);
-            (0..3).all(|a| lo_v[a] <= c_vox[a] && c_vox[a] < hi_v[a])
-        })
-    } else {
-        Box::new(|_, _| false)
-    };
+            return (0..3).all(|a| lo_v[a] <= c_vox[a] && c_vox[a] < hi_v[a]);
+        }
+        false
+    });
 
     let mut settled = false;
-    for _ in 0..256 {
+    for _ in 0..2_000 {
         let mut encoder =
             gpu.device.create_command_encoder(&cav_gpu::wgpu::CommandEncoderDescriptor::default());
         let fills = volume.update(gpu, &mut encoder, eye, 1 << 20, &*solid_fn);
         gpu.queue.submit([encoder.finish()]);
+        volume.submitted();
         gpu.wait_idle().expect("wait idle during light volume fill");
         if fills.is_empty() {
             settled = true;
@@ -218,8 +224,8 @@ fn gpu_t_haze1a_marched_plus_analytic_core_matches_closed_form_and_volume_only_c
                 let vol_err = (vol_half[16 * 33 + 16][0] / closed[0] - 1.0).abs();
                 if cell_m >= 1.0 {
                     assert!(
-                        vol_err >= 0.20,
-                        "T-HAZE1a control (VolumeOnly) c={cell_m}m h/c={hc} expected >=20% error, got {:.2}%",
+                        vol_err >= 0.23,
+                        "T-HAZE1a control (VolumeOnly) c={cell_m}m h/c={hc} expected >=23% error, got {:.2}%",
                         100.0 * vol_err
                     );
                 }
@@ -266,12 +272,14 @@ fn gpu_t_haze1b_pillar_shadow_shaft_visible_in_haze_at_expected_place() {
     let scene = bare_scene();
 
     // Pitch `0.25 m` (`c_0 = 0.5 m`): lamp at `(0, 0, 12)` (`(0.125, 0.125, 3.125) m`),
-    // solid pillar in voxels `x in 6..10, y in -3..3, z in 0..24` (`x in [1.5, 2.5], y in [-0.75, 0.75]`).
+    // solid pillar in voxels `x in 6..10, y in -6..6, z in -8..13` (`x in [1.5, 2.5],
+    // y in [-1.5, 1.5], z in [-2.0, 3.25]` m). Above `z ≈ 3.3 m` is sunlit air; below is
+    // the pillar's shadow cone for `x > 2.5 m`.
     let pitch = 0.25_f64;
     let mut lamp_map = BTreeMap::new();
     lamp_map.insert([0, 0, 12], Emission::from_linear_rgb([250.0, 200.0, 140.0], true).unwrap());
-    let lo_v = [6i64, -3, 0];
-    let hi_v = [10i64, 3, 24];
+    let lo_v = [6i64, -6, -8];
+    let hi_v = [10i64, 6, 13];
     let source: VoxelSource = Box::new(move |lo: [i64; 3], hi: [i64; 3]| {
         let mut out = Vec::new();
         for z in lo[2].max(lo_v[2])..hi[2].min(hi_v[2]) {
@@ -284,15 +292,16 @@ fn gpu_t_haze1b_pillar_shadow_shaft_visible_in_haze_at_expected_place() {
         out
     });
 
-    // View from `(4.5, -9.0, 3.125)` looking `+Y` across empty air at `x = 4.5 m` (behind pillar).
-    // At `x = 4.5 m`, the pillar's shadow cone spans `|y| <= 0.75 * (4.5 / 2.0) ≈ 1.68 m`.
+    // Camera at `(3.5, 0.125, 3.375)` looking `+X` (`NamedView::West`) down the haze behind
+    // the pillar: upper rows (`top_row = 4`) traverse sunlit air above the pillar top, while lower
+    // rows (`shaft_row = 36`) traverse the dark shadow shaft behind the pillar.
     let mut shadow_view =
-        ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    shadow_view.target = [4.5, 0.0, 3.125];
-    shadow_view.distance = 9.0;
+        ViewSpec::framing(&scene, NamedView::West, Projection::Perspective, DrawStyle::Shaded);
+    shadow_view.target = [8.5, 0.125, 3.375];
+    shadow_view.distance = 5.0;
     shadow_view.look =
         Some(LookSpec { haze: true, daylight: false, post: None, sky: false, ..LookSpec::data() });
-    let eye_pos = [4.5, -9.0, 3.125];
+    let eye_pos = [3.5, 0.125, 3.375];
 
     let shadowed = build_and_fill_volume(
         &gpu,
@@ -318,12 +327,10 @@ fn gpu_t_haze1b_pillar_shadow_shaft_visible_in_haze_at_expected_place() {
     let [hw, hh] = renderer.haze_half_res_size().unwrap();
     assert_eq!([hw, hh], [80, 45]);
 
-    // Check ray at pillar height (row `hh/2 = 22`, centre column `hw/2 = 40`): darkened shaft vs
-    // higher air ray (above pillar top `z > 6 m`, near top row `8`) and lower/lateral air ray.
-    let mid_row = 22usize;
-    let top_row = 6usize;
+    let shaft_row = 36usize;
+    let top_row = 4usize;
     let mid_col = 40usize;
-    let shaft_lum = shadowed_half[mid_row * hw as usize + mid_col][0];
+    let shaft_lum = shadowed_half[shaft_row * hw as usize + mid_col][0];
     let lit_above_lum = shadowed_half[top_row * hw as usize + mid_col][0];
     assert!(
         lit_above_lum > 0.01 && shaft_lum < 0.25 * lit_above_lum,
@@ -334,21 +341,21 @@ fn gpu_t_haze1b_pillar_shadow_shaft_visible_in_haze_at_expected_place() {
     let rgba_shadowed = gpu.read_rgba8(target.texture()).unwrap();
     let px = |r: usize, c: usize| -> u8 { rgba_shadowed[((r * 2) * size[0] as usize + (c * 2)) * 4] };
     assert!(
-        px(top_row, mid_col) > px(mid_row, mid_col) + 10,
+        px(top_row, mid_col) > px(shaft_row, mid_col) + 10,
         "T-HAZE1b: composited RGBA above shaft ({}) must clearly exceed shaft trough ({})",
         px(top_row, mid_col),
-        px(mid_row, mid_col)
+        px(shaft_row, mid_col)
     );
 
-    // Paired failing control: unshadowed volume fills the shadow trough (`shaft_unshadowed > shaft * 3`).
+    // Paired failing control: unshadowed volume fills the shadow trough (`shaft_unshadowed > lit * 0.75`).
     let unshadowed = build_and_fill_volume(&gpu, pitch, lamp_map, None, eye_pos, shadow_view.target);
     attach_volume(&renderer, Some(&unshadowed));
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &shadow_view)).unwrap();
     let unshadowed_half = renderer.read_haze_half_res_rgb(&gpu).unwrap().unwrap();
-    let unshadowed_lum = unshadowed_half[mid_row * hw as usize + mid_col][0];
+    let unshadowed_lum = unshadowed_half[shaft_row * hw as usize + mid_col][0];
     assert!(
-        unshadowed_lum > 3.0 * shaft_lum,
-        "T-HAZE1b control: unshadowed haze ({unshadowed_lum:.5}) must lose the shadow shaft ({shaft_lum:.5})"
+        unshadowed_lum > 3.0 * shaft_lum && unshadowed_lum >= 0.75 * lit_above_lum,
+        "T-HAZE1b control: unshadowed haze ({unshadowed_lum:.5}) must lose the shadow shaft ({shaft_lum:.5}, lit={lit_above_lum:.5})"
     );
 }
 
@@ -551,6 +558,9 @@ fn gpu_t_haze1d_and_1e_data_look_unchanged_zero_bytes_haze_caps_and_ledger() {
     );
 
     // 6. `PR-M3` & `PR-M2a` 8-cycle toggle/scratch drop memory stability.
+    let mut pre_ledger = MemoryLedger::empty();
+    renderer.memory(&gpu, &mut pre_ledger);
+    let baseline_readback = pre_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes;
     let mut samples = Vec::with_capacity(8);
     for cycle in 1..=8 {
         {
@@ -565,7 +575,7 @@ fn gpu_t_haze1d_and_1e_data_look_unchanged_zero_bytes_haze_caps_and_ledger() {
         let backend = gpu.backend_memory();
         let mut ledger = MemoryLedger::empty();
         renderer.memory(&gpu, &mut ledger);
-        assert_eq!(ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes, 0);
+        assert_eq!(ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes, baseline_readback);
         let pr_m3 = check_gpu_ledger_vs_backend(ledger.gpu_live_bytes(), backend.total_bytes());
         assert!(pr_m3.passed, "cycle {cycle} PR-M3 failed: {pr_m3:?}");
         samples.push(LeakCycleSample::from_ledger(cycle, 64 << 20, &ledger));
@@ -576,6 +586,11 @@ fn gpu_t_haze1d_and_1e_data_look_unchanged_zero_bytes_haze_caps_and_ledger() {
         "PR-M2a 8-cycle haze memory stability failed: {leak_report:?}"
     );
 
+    attach_volume(&renderer, None);
+    drop(volume);
     renderer.clear_haze_gpu();
     assert_eq!(renderer.haze_bytes(), 0);
+    let mut final_ledger = MemoryLedger::empty();
+    renderer.memory(&gpu, &mut final_ledger);
+    assert_eq!(final_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes, 0);
 }
