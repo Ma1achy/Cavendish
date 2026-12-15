@@ -71,7 +71,7 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
     let d_hat = w.wind[1].xy;
     let e_v = vec2<f32>(-d_hat.y, d_hat.x);
     let p_w = pos_rel + vec3<f32>(w.wind[1].z, w.wind[1].w, w.wind[2].x);
-    let pivot_z = w.wind[2].y;
+    let pivot_z_rel = w.wind[2].y;
     let default_h = max(w.wind[2].z, 1.0);
     let along = dot(p_w.xy, d_hat);
     let cross_p = dot(p_w.xy, e_v);
@@ -81,7 +81,7 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
     if mode == 1u {
         // ---- 1. Foliage: smooth modal cantilever bend + 1 px faded sub-voxel leaf flutter ----
         let h_scale = max(select(default_h, r0.w, r0.w > 0.0), 1.0);
-        let xi = clamp((p_w.z - pivot_z) / h_scale, 0.0, 1.0);
+        let xi = clamp((pos_rel.z - pivot_z_rel) / h_scale, 0.0, 1.0);
         let modal_shape = 1.5 * xi * xi - 0.5 * xi * xi * xi;
         let gust_env = 0.65 + 0.35 * sin(along * r1.x - t * r0.z * SWAY_TAU);
         let bend_xy = d_hat * (r0.y * modal_shape * weight * gust_env * (0.25 + 0.75 * u_norm) * gust);

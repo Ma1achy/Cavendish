@@ -94,14 +94,14 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>) -> vec3
     let gust = rig_wind.wind0.w;
     let d_hat = rig_wind.wind1.xy;
     let p_w = pos_rel + vec3<f32>(rig_wind.wind1.z, rig_wind.wind1.w, rig_wind.wind2.x);
-    let pivot_z = rig_wind.wind2.y;
+    let pivot_z_rel = rig_wind.wind2.y;
     let default_h = max(rig_wind.wind2.z, 1.0);
     let along = dot(p_w.xy, d_hat);
     let u_norm = clamp(speed / 12.0, 0.0, 2.0);
     let dist_m = length(pos_rel - eye);
 
     let h_scale = max(select(default_h, r0.w, r0.w > 0.0), 1.0);
-    let xi = clamp((p_w.z - pivot_z) / h_scale, 0.0, 1.0);
+    let xi = clamp((pos_rel.z - pivot_z_rel) / h_scale, 0.0, 1.0);
     let modal_shape = 1.5 * xi * xi - 0.5 * xi * xi * xi;
     let gust_env = 0.65 + 0.35 * sin(along * r1.x - t * r0.z * 6.28318530);
     let bend_xy = d_hat * (r0.y * modal_shape * weight * gust_env * (0.25 + 0.75 * u_norm) * gust);

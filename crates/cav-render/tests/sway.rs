@@ -216,6 +216,36 @@ fn vsw_2_data_look_zero_and_beauty_sway_active() {
         (disp_beauty[0] * disp_beauty[0] + disp_beauty[1] * disp_beauty[1] + disp_beauty[2] * disp_beauty[2])
             .sqrt();
     assert!(beauty_mag > 1e-3, "beauty sway control must produce visible displacement, got {beauty_mag}");
+
+    // Vertical shift invariance (`REBUILD §3.4` / PR #469 blocking fix): shifted ground_z & origin.z
+    // must keep `pos_rel.z - pivot_z_rel` unchanged at arbitrary altitudes (both >= 256 m and < 0 m).
+    let modal_disp = sway_displace([2.0, 3.0, 6.0], 1, sb, rule, &wind_on, [0.0; 3]);
+    for z_shift in [512.0, -50.0] {
+        let mut shifted_scene = wind_scene.clone();
+        shifted_scene.wind.as_mut().unwrap().ground_z = z_shift;
+        let wind_shifted = WindFrameState::resolve(
+            &shifted_scene,
+            Time::from_seconds(3.5),
+            Vec3::new(0.0, 0.0, z_shift),
+            true,
+            0.2,
+        );
+        let shifted_modal = sway_displace([2.0, 3.0, 6.0], 1, sb, rule, &wind_shifted, [0.0; 3]);
+        assert_eq!(
+            shifted_modal.map(f32::to_bits),
+            modal_disp.map(f32::to_bits),
+            "modal bend must be invariant to vertical shift z={z_shift}"
+        );
+    }
+    let mut high_scene = wind_scene;
+    high_scene.wind.as_mut().unwrap().ground_z = 512.0;
+    let wind_512 =
+        WindFrameState::resolve(&high_scene, Time::from_seconds(3.5), Vec3::new(0.0, 0.0, 512.0), true, 0.2);
+    assert_eq!(
+        sway_displace([2.0, 3.0, 9.0], 0, sb, rule, &wind_512, [0.0; 3]).map(f32::to_bits),
+        disp_beauty.map(f32::to_bits),
+        "origin.z = 512 / ground_z = 512 must match origin.z = 0 / ground_z = 0 bit-for-bit"
+    );
 }
 
 fn splitmix_unit(state: &mut u64) -> f32 {

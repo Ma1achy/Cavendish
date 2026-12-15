@@ -217,7 +217,7 @@ pub struct WindFrameState {
     pub wind0: [f32; 4],
     /// `[dir_x, dir_y, origin_mod_x, origin_mod_y]`.
     pub wind1: [f32; 4],
-    /// `[origin_mod_z, pivot_z_world, default_height_m, inflate_m]`.
+    /// `[origin_mod_z, pivot_z_rel, default_height_m, inflate_m]` (`pivot_z_rel = ground_z - origin.z`).
     pub wind2: [f32; 4],
 }
 
@@ -249,19 +249,19 @@ impl WindFrameState {
             _ => None,
         });
 
-        let (dir, speed, gust, pivot_z) = if let Some(w_spec) = &scene.wind {
+        let (dir, speed, gust, pivot_z_rel) = if let Some(w_spec) = &scene.wind {
             let core_spec = w_spec.to_core_spec();
             let (speed, dir, gust) = eval_analytic_wind(&core_spec, origin, time);
-            (dir, speed, gust, w_spec.ground_z as f32)
+            (dir, speed, gust, (w_spec.ground_z - origin.z) as f32)
         } else if let Some(sway) = rig_sway {
             if sway.scale == 0.0 {
                 return Self::OFF;
             }
             let core_spec = sway.wind.to_core_spec();
             let (speed, dir, gust) = eval_analytic_wind(&core_spec, origin, time);
-            (dir, speed * sway.scale as f32, gust, sway.wind.ground_z as f32)
+            (dir, speed * sway.scale as f32, gust, (sway.wind.ground_z - origin.z) as f32)
         } else if scene.world.is_some() {
-            ([1.0f32, 0.0f32], DEFAULT_VISUAL_WIND_SPEED_MPS as f32, 1.0f32, 0.0f32)
+            ([1.0f32, 0.0f32], DEFAULT_VISUAL_WIND_SPEED_MPS as f32, 1.0f32, -origin.z as f32)
         } else {
             return Self::OFF;
         };
@@ -269,7 +269,7 @@ impl WindFrameState {
         Self {
             wind0: [1.0, t_wrapped, speed, gust],
             wind1: [dir[0], dir[1], origin_mod[0], origin_mod[1]],
-            wind2: [origin_mod[2], pivot_z, 12.0, inflate_m.max(0.0)],
+            wind2: [origin_mod[2], pivot_z_rel, 12.0, inflate_m.max(0.0)],
         }
     }
 }
@@ -352,7 +352,7 @@ pub fn sway_displace(
     let d_hat = [wind.wind1[0], wind.wind1[1]];
     let e_v = [-d_hat[1], d_hat[0]];
     let p_w = [pos_rel[0] + wind.wind1[2], pos_rel[1] + wind.wind1[3], pos_rel[2] + wind.wind2[0]];
-    let pivot_z = wind.wind2[1];
+    let pivot_z_rel = wind.wind2[1];
     let default_h = wind.wind2[2].max(1.0);
     let along = p_w[0] * d_hat[0] + p_w[1] * d_hat[1];
     let cross_p = p_w[0] * e_v[0] + p_w[1] * e_v[1];
@@ -367,7 +367,7 @@ pub fn sway_displace(
     match mode {
         1 => {
             let h_scale = (if r0[3] > 0.0 { r0[3] } else { default_h }).max(1.0);
-            let xi = ((p_w[2] - pivot_z) / h_scale).clamp(0.0, 1.0);
+            let xi = ((pos_rel[2] - pivot_z_rel) / h_scale).clamp(0.0, 1.0);
             let modal_shape = 1.5 * xi * xi - 0.5 * xi * xi * xi;
             let gust_env = 0.65 + 0.35 * (along * r1[0] - t * r0[2] * TAU).sin();
             let scale = r0[1] * modal_shape * weight * gust_env * (0.25 + 0.75 * u_norm) * gust;
