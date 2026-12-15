@@ -17,13 +17,16 @@ use cav_core::maths::{Pose, Vec3};
 
 use crate::{
     AIR_DENSITY_KG_M3, AcousticWorld, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
-    BinauralSpatialiser, ControlTick, DEFAULT_OCCLUSION_RING_RADIUS_M, DEFAULT_PROBE_SPACING_M,
-    DEFAULT_RAMP_SAMPLES, DelayKind, DiffractionParams, EAR_BANDS, GainLaw, HrtfInterpolation, HrtfSet,
-    MAX_DELAY_SAMPLES, MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
-    QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams,
-    TickSnapshot,
+    BinauralSpatialiser, ControlTick, DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS,
+    DEFAULT_OCCLUSION_RING_RADIUS_M, DEFAULT_PROBE_SPACING_M, DEFAULT_RAMP_SAMPLES, DelayKind,
+    DiffractionParams, EAR_BANDS, ECHO_FAN_RAYS, EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation,
+    HrtfSet, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig,
+    ProbeTraceConfig, QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource,
+    SourceParams, TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
-    default_hrtf_set, listener_local_direction,
+    default_hrtf_set,
+    echo::{trace_echo_fan, trace_echo_taps_for_source},
+    listener_local_direction,
     occlusion::trace_occlusion_and_diffraction,
     panning::{
         CENTRE_EAR_GAIN, SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains,
@@ -267,10 +270,23 @@ pub struct DirectConfig {
     pub max_delay_samples: usize,
     /// Audio sample rate, hertz (`48 000 Hz` default).
     pub sample_rate_hz: u32,
-    /// World-snapped reverberation probe grid spacing in metres (`2.0 m` default, `R3`).
+    /// World-snapped reverberation probe grid spacing in metres (`2.0 m` default, `R3`–`R4`).
     pub probe_spacing_m: f64,
-    /// Late-reverb wet send multiplier (`1.0` default, `R3`).
+    /// Late-reverb wet send multiplier (`1.0` default, `R3`–`R4`).
     pub reverb_wet_scale: f64,
+    /// Whether `R3`–`R4` casts the 256-ray Fibonacci echo & early-reflection fan (`true` default;
+    /// `false` is the `SA-11` no-fan control arm).
+    pub enable_echo_fan: bool,
+    /// Maximum early-reflection / echo taps emitted per source (`8` default in `R3`, `<=
+    /// MAX_ECHO_TAPS` = `16`).
+    pub max_echo_taps: usize,
+    /// Maximum ray distance for the 256-ray echo fan, metres (`200.0 m` default).
+    pub echo_max_dist_m: f64,
+    /// Minimum reflection tap delay, seconds (`0.0 s` default).
+    pub min_echo_delay_s: f64,
+    /// Flag gating `R4` diffracted early-reflection paths around foreground barriers (`false`
+    /// default; active only when `rung == QualityRung::R4 && enable_r4_diffraction_paths`).
+    pub enable_r4_diffraction_paths: bool,
 }
 
 impl Default for DirectConfig {
@@ -290,6 +306,11 @@ impl Default for DirectConfig {
             sample_rate_hz: SAMPLE_RATE_HZ,
             probe_spacing_m: DEFAULT_PROBE_SPACING_M,
             reverb_wet_scale: 1.0,
+            enable_echo_fan: true,
+            max_echo_taps: DEFAULT_ECHO_TAPS,
+            echo_max_dist_m: DEFAULT_ECHO_MAX_DIST_M,
+            min_echo_delay_s: 0.0,
+            enable_r4_diffraction_paths: false,
         }
     }
 }
@@ -340,6 +361,24 @@ impl DirectConfig {
                 value: self.reverb_wet_scale,
             });
         }
+        if self.max_echo_taps > MAX_ECHO_TAPS {
+            return Err(AudioError::InvalidAirMedium {
+                field: "max_echo_taps",
+                value: self.max_echo_taps as f64,
+            });
+        }
+        if !(self.echo_max_dist_m.is_finite() && (0.5..=2_000.0).contains(&self.echo_max_dist_m)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "echo_max_dist_m",
+                value: self.echo_max_dist_m,
+            });
+        }
+        if !(self.min_echo_delay_s.is_finite() && self.min_echo_delay_s >= 0.0) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "min_echo_delay_s",
+                value: self.min_echo_delay_s,
+            });
+        }
         match self.distance_law {
             DistanceGainLaw::PhysicalPressurePa { full_scale_pa } => {
                 if !(full_scale_pa.is_finite() && full_scale_pa > 0.0) {
@@ -366,6 +405,10 @@ impl DirectConfig {
     /// filter and negative-time source pre-rolling enabled).
     #[must_use]
     pub const fn render_config(&self) -> RenderConfig {
+        let max_echo_taps = match self.rung {
+            QualityRung::R3 | QualityRung::R4 => self.max_echo_taps,
+            QualityRung::R0 | QualityRung::R1 | QualityRung::R2 => 0,
+        };
         RenderConfig {
             sample_rate_hz: self.sample_rate_hz,
             ramp_samples: DEFAULT_RAMP_SAMPLES,
@@ -374,6 +417,7 @@ impl DirectConfig {
             track_late_ticks: false,
             band_filter: BandFilterKind::OctaveShelf,
             pre_roll_sources: true,
+            max_echo_taps,
         }
     }
 }
@@ -635,7 +679,7 @@ impl DirectModel {
             );
         }
 
-        let tick_reverb = if self.config.rung == QualityRung::R3 {
+        let tick_reverb = if matches!(self.config.rung, QualityRung::R3 | QualityRung::R4) {
             let mut rev = self.probe_field.as_deref().map_or_else(ReverbParams::dry, |pf| {
                 pf.sample_trilinear(listener_poses[BLOCKS_PER_TICK / 2].position)
             });
@@ -650,6 +694,37 @@ impl DirectModel {
             1.0
         } else {
             0.0
+        };
+
+        let echo_cfg = EchoFanConfig {
+            rays: ECHO_FAN_RAYS,
+            max_dist_m: self.config.echo_max_dist_m,
+            hist_bin_m: DEFAULT_ECHO_HIST_BIN_M,
+            min_delay_s: self.config.min_echo_delay_s,
+            min_cluster_rays: 1,
+            max_taps_per_source: self.config.max_echo_taps,
+            use_coarse_normals: true,
+            enable_r4_diffraction_paths: self.config.rung == QualityRung::R4
+                && self.config.enable_r4_diffraction_paths,
+        };
+        let mid_pose_tick = listener_poses[BLOCKS_PER_TICK / 2];
+        let mid_time_tick = knot_times[BLOCKS_PER_TICK / 2];
+        let echo_fan = if matches!(self.config.rung, QualityRung::R3 | QualityRung::R4)
+            && self.config.enable_echo_fan
+            && self.config.max_echo_taps > 0
+            && let Some(world) = self.world.as_deref()
+        {
+            trace_echo_fan(
+                world,
+                &self.config.air,
+                mid_pose_tick.position,
+                &echo_cfg,
+                &|body_id| body_pose_at(body_id, mid_time_tick),
+                &mut total_stats,
+            )
+            .ok()
+        } else {
+            None
         };
 
         for src in sources {
@@ -727,7 +802,7 @@ impl DirectModel {
                 self.spatial_terms_for(mid_pose, rep.direction_to_source, u_mid);
 
             let mut diffraction_params = None;
-            if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3)
+            if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
                 && let Some(world) = self.world.as_deref()
             {
                 let occ_res = trace_occlusion_and_diffraction(
@@ -799,6 +874,119 @@ impl DirectModel {
                 }
             }
 
+            let mut echo_taps = Vec::new();
+            if let Some(fan) = echo_fan.as_ref()
+                && let Some(world) = self.world.as_deref()
+            {
+                let tap_candidates = trace_echo_taps_for_source(
+                    world,
+                    &self.config.air,
+                    fan,
+                    rep.source_pose.position,
+                    mid_pose.position,
+                    max_delay_s * c,
+                    self.config.enable_air_absorption,
+                    &echo_cfg,
+                    &|body_id| body_pose_at(body_id, mid_time),
+                    &mut total_stats,
+                );
+                let tap_spatial_mode = match self.config.spatial_mode {
+                    SpatialMode::Hrtf(_) => SpatialMode::Hrtf(if self.config.rung == QualityRung::R4 {
+                        HrtfInterpolation::TimeAligned
+                    } else {
+                        HrtfInterpolation::Nearest
+                    }),
+                    other => other,
+                };
+                for cand in tap_candidates {
+                    let extra_delay_s = cand.diffraction_delta_m / c;
+                    let mut tap_centre_delays = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_centre_rates = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_itd_samples = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_gains = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+
+                    for k in 0..=BLOCKS_PER_TICK {
+                        let sol_k = solve_retarded_time_from_poses(
+                            knot_times[k],
+                            listener_poses[k].position,
+                            listener_vels[k],
+                            c,
+                            max_delay_s,
+                            |te| {
+                                let sp = source_pose_at(src, te);
+                                let d = (sp.position - cand.plane_point).dot(cand.plane_normal);
+                                Pose {
+                                    position: sp.position - cand.plane_normal * (2.0 * d),
+                                    rotation: sp.rotation,
+                                }
+                            },
+                        );
+                        let tau_k = (sol_k.delay_s + extra_delay_s).clamp(0.0, max_delay_s);
+                        tap_centre_delays[k] = (tau_k * sr).clamp(0.0, max_delay_f);
+                        tap_centre_rates[k] = sol_k.delay_rate;
+
+                        let eff_dist_k =
+                            (sol_k.clamped_distance_m + cand.diffraction_delta_m).max(MIN_DISTANCE_M);
+                        let raw_from_src = cand.reflection_point - sol_k.source_pose.position;
+                        let dir_from_src = raw_from_src.normalised();
+                        let local_from_src = sol_k.source_pose.rotation.conjugate().rotate(dir_from_src);
+                        let directivity = src.directivity().amplitude_factor(local_from_src);
+
+                        let (g_dist, dg_per_sample) = self.evaluate_distance_gain_and_rate(
+                            base_scale * directivity,
+                            eff_dist_k,
+                            eff_dist_k,
+                            sol_k.delay_rate,
+                            c,
+                            sr,
+                        );
+                        tap_dist_gains[k] = g_dist;
+                        tap_dist_rates[k] = dg_per_sample;
+
+                        let dir_k = if cand.is_diffracted || sol_k.direction_to_source == Vec3::ZERO {
+                            cand.dir_to_tap
+                        } else {
+                            sol_k.direction_to_source
+                        };
+                        let u_k = lateral_coordinate(listener_poses[k], dir_k);
+                        tap_itd_samples[k] =
+                            self.itd_samples_for_mode(tap_spatial_mode, listener_poses[k], dir_k, u_k, c, sr);
+                    }
+
+                    let tap_itd_rates = knot_derivatives_per_sample(&tap_itd_samples);
+                    let mut tap_left_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    let mut tap_right_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    for k in 0..=BLOCKS_PER_TICK {
+                        let tl = (tap_centre_delays[k] + 0.5 * tap_itd_samples[k]).clamp(0.0, max_delay_f);
+                        let tr = (tap_centre_delays[k] - 0.5 * tap_itd_samples[k]).clamp(0.0, max_delay_f);
+                        tap_left_knots[k] = (tl, tap_centre_rates[k] + 0.5 * tap_itd_rates[k]);
+                        tap_right_knots[k] = (tr, tap_centre_rates[k] - 0.5 * tap_itd_rates[k]);
+                        tap_dist_knots[k] = (tap_dist_gains[k], tap_dist_rates[k]);
+                    }
+
+                    let u_tap = lateral_coordinate(mid_pose, cand.dir_to_tap);
+                    let (tl_shelf, tr_shelf, tap_spatialiser) =
+                        self.spatial_terms_for_mode(tap_spatial_mode, mid_pose, cand.dir_to_tap, u_tap);
+
+                    echo_taps.push(EchoTapParams {
+                        tap_key: cand.tap_key,
+                        gain: 1.0,
+                        band_gains: cand.band_gains,
+                        left_delay_knots: tap_left_knots,
+                        right_delay_knots: tap_right_knots,
+                        distance_gain_knots: tap_dist_knots,
+                        left_shelf_gains: tl_shelf,
+                        right_shelf_gains: tr_shelf,
+                        spatialiser: tap_spatialiser,
+                        dir_world: cand.dir_to_tap,
+                        delay_s: cand.delay_s,
+                        is_diffracted: cand.is_diffracted,
+                    });
+                }
+            }
+
             source_params.push(SourceParams {
                 id: src.id(),
                 gain: 1.0,
@@ -816,6 +1004,7 @@ impl DirectModel {
                     diffuse_send: effective_diffuse_send,
                 }),
                 diffraction: diffraction_params,
+                echo_taps,
             });
         }
 
@@ -893,7 +1082,27 @@ impl DirectModel {
         sound_speed_m_s: f64,
         sr: f64,
     ) -> f64 {
-        match self.config.spatial_mode {
+        self.itd_samples_for_mode(
+            self.config.spatial_mode,
+            listener_pose,
+            direction_to_source,
+            lateral_u,
+            sound_speed_m_s,
+            sr,
+        )
+    }
+
+    #[inline]
+    fn itd_samples_for_mode(
+        &self,
+        spatial_mode: SpatialMode,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+        sound_speed_m_s: f64,
+        sr: f64,
+    ) -> f64 {
+        match spatial_mode {
             SpatialMode::WoodworthHeadShadow => {
                 let raw_s = woodworth_itd_seconds(lateral_u, self.config.head_radius_m, sound_speed_m_s);
                 let shelf_bias_s = head_shadow_itd_bias_seconds(lateral_u, sr);
@@ -919,8 +1128,19 @@ impl DirectModel {
         direction_to_source: Vec3,
         lateral_u: f64,
     ) -> ([f64; 3], [f64; 3], BinauralSpatialiser) {
+        self.spatial_terms_for_mode(self.config.spatial_mode, listener_pose, direction_to_source, lateral_u)
+    }
+
+    #[inline]
+    fn spatial_terms_for_mode(
+        &self,
+        spatial_mode: SpatialMode,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+    ) -> ([f64; 3], [f64; 3], BinauralSpatialiser) {
         let dir_listener = listener_local_direction(listener_pose, direction_to_source);
-        let (left_shelf_gains, right_shelf_gains) = match self.config.spatial_mode {
+        let (left_shelf_gains, right_shelf_gains) = match spatial_mode {
             SpatialMode::WoodworthHeadShadow => head_shadow_ear_gains(lateral_u),
             SpatialMode::WoodworthNoShelf => ([CENTRE_EAR_GAIN; 3], [CENTRE_EAR_GAIN; 3]),
             SpatialMode::EqualPower => {
@@ -930,7 +1150,7 @@ impl DirectModel {
             }
             SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_) => ([1.0; 3], [1.0; 3]),
         };
-        let spatialiser = match self.config.spatial_mode {
+        let spatialiser = match spatial_mode {
             SpatialMode::WoodworthHeadShadow | SpatialMode::WoodworthNoShelf | SpatialMode::EqualPower => {
                 BinauralSpatialiser::HeadShadowShelf
             }

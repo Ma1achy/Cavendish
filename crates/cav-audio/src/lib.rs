@@ -47,7 +47,11 @@
 //!   `SA-6` `<= -60 dB` spectral splatter);
 //! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
 //!   Kaiser-windowed sinc interpolation (`SA-8`);
-//! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters, unity-reconstructing complementary
+//! - [`reverb`]: world-snapped `ProbeField` (`4 096 × 24`, fixed-point `u64` histograms,
+//!   trilinear mix) and 8-line Jot/Walsh–Hadamard [`FdnReverb`] (`SA-2`, `SA-9`, `SA-10`);
+//! - [`echo`]: deterministic `256`-ray Fibonacci sphere fan, first-hit distance histogram and
+//!   planar reflector clustering, image-source delay taps (`2d / c`, `(1 - alpha)^(1/2) / (2d)`),
+//!   per-tap HRIR, and flagged `R4` diffracted early-reflection paths (`SA-11`);
 //!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
@@ -69,6 +73,7 @@ pub mod bands;
 pub mod clock;
 pub mod delay;
 pub mod direct;
+pub mod echo;
 pub mod hrtf;
 pub mod material;
 pub mod occlusion;
@@ -96,6 +101,12 @@ pub use delay::{DelayKind, DelayLine};
 pub use direct::{
     DirectConfig, DirectModel, DistanceGainLaw, RetardedSolution, solve_retarded_time,
     solve_retarded_time_from_poses,
+};
+pub use echo::{
+    DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS, ECHO_FAN_RAYS, EchoFanConfig,
+    EchoFanResult, EchoTapCandidate, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS,
+    MAX_REFLECTOR_CANDIDATES, ReflectorPlane, fibonacci_sphere_direction, trace_echo_fan,
+    trace_echo_taps_for_source,
 };
 pub use hrtf::{
     CAVHRTF_HEADER_BYTES, CAVHRTF_MAGIC, CAVHRTF_VERSION, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
@@ -128,8 +139,8 @@ pub use panning::{
 pub use ramp::Ramp;
 pub use render::{
     AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, DiffractionParams,
-    LateTickEvent, MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams, TickSnapshot,
-    verify_byte_identity, verify_byte_identity_with_hrtf,
+    EchoTapParams, LateTickEvent, MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams,
+    TickSnapshot, verify_byte_identity, verify_byte_identity_with_hrtf,
 };
 pub use reverb::{
     BounceLaw, DEFAULT_PROBE_SPACING_M, FDN_AMBISONIC_DIRECTIONS, FDN_DELAY_SAMPLES, FDN_LINES, FdnConfig,

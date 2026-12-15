@@ -30,11 +30,12 @@ cav audio <command>
 
   render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
-         [--rung r1|r2|r3] [--panning woodworth|equal-power|hrtf|hrtf-nearest]
+         [--rung r1|r2|r3|r4] [--r4-diffraction]
+         [--panning woodworth|equal-power|hrtf|hrtf-nearest]
          [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
-                                 render R1 direct sound, R2 occluded + diffracted sound, or R3
-                                 late reverberation (probe field + FDN) to a deterministic 24-bit
-                                 stereo WAV, headless
+                                 render R1 direct sound, R2 occluded + diffracted sound, R3
+                                 reverberation + 256-ray echoes, or R4 full traced propagation to
+                                 a deterministic 24-bit stereo WAV, headless
   help                           this text
 ";
 
@@ -55,7 +56,7 @@ pub fn run(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Resu
 }
 
 fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Result<(), String> {
-    let mut args = Args::parse(
+    let mut args = Args::parse_with_flags(
         raw,
         &[
             "out",
@@ -70,6 +71,7 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
             "threads",
             "exec",
         ],
+        &["r4-diffraction"],
     )?;
     let out = args.option("out").ok_or("`cav audio render` needs --out <file.wav>")?;
     if !out.to_ascii_lowercase().ends_with(".wav") {
@@ -108,8 +110,10 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
         None | Some("r1" | "R1") => QualityRung::R1,
         Some("r2" | "R2") => QualityRung::R2,
         Some("r3" | "R3") => QualityRung::R3,
-        Some(other) => return Err(format!("--rung {other}: expected `r1`, `r2` or `r3`")),
+        Some("r4" | "R4") => QualityRung::R4,
+        Some(other) => return Err(format!("--rung {other}: expected `r1`, `r2`, `r3` or `r4`")),
     };
+    let enable_r4_diffraction_paths = args.flag("r4-diffraction");
 
     let spatial_mode = match args.option("panning").as_deref() {
         None | Some("woodworth") => SpatialMode::WoodworthHeadShadow,
@@ -182,18 +186,19 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let listener_pose = listener_pose_from_camera_basis(eye, to_eye, right, up);
 
     let (sources, poses) = compile_scene_sources(spec)?;
-    let dcfg = DirectConfig { rung, air, spatial_mode, ..DirectConfig::default() };
+    let dcfg =
+        DirectConfig { rung, air, spatial_mode, enable_r4_diffraction_paths, ..DirectConfig::default() };
     let mut model = match custom_hrtf {
         Some(ref set) => DirectModel::try_with_hrtf(dcfg, Arc::clone(set)).map_err(|e| e.to_string())?,
         None => DirectModel::try_new(dcfg).map_err(|e| e.to_string())?,
     };
-    if matches!(rung, QualityRung::R2 | QualityRung::R3) {
+    if matches!(rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
         let mut acoustic_world = compile_acoustic_world(spec, listener_pose.position, &poses, from_time)?;
-        if rung == QualityRung::R3 {
+        if matches!(rung, QualityRung::R3 | QualityRung::R4) {
             acoustic_world = Arc::new((*acoustic_world).clone().with_built_coarse_normals());
         }
         model.set_world(Some(acoustic_world));
-        if rung == QualityRung::R3 {
+        if matches!(rung, QualityRung::R3 | QualityRung::R4) {
             model
                 .build_probe_field(&Aabb::new(listener_pose.position, listener_pose.position), threads)
                 .map_err(|e| e.to_string())?;
@@ -226,9 +231,17 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let source_count = sources.len();
     let mut rcfg = dcfg.render_config();
     rcfg.threads = threads;
-    let rendered =
-        AudioRenderer::render_offline_with_hrtf(sources, snapshots, total_frames, rcfg, custom_hrtf, None)
-            .map_err(|e| e.to_string())?;
+    let diffuse_order =
+        if matches!(spatial_mode, SpatialMode::Hrtf(_)) { rung.recommended_diffuse_order() } else { None };
+    let rendered = AudioRenderer::render_offline_with_hrtf(
+        sources,
+        snapshots,
+        total_frames,
+        rcfg,
+        custom_hrtf,
+        diffuse_order,
+    )
+    .map_err(|e| e.to_string())?;
     let wav_bytes = rendered.to_wav_pcm24_bytes();
     if let Some(parent) = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -237,13 +250,26 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
 
     let digest = rendered.digest_f64_fnv1a();
     let rung_tag = match rung {
-        QualityRung::R3 => {
+        QualityRung::R4 => {
             let (t60_1k, wet) = first_reverb.map_or((0.0, 0.0), |r| (r.t60_s[4], r.wet_gain));
             format!(
-                "R3 (rays={}/{}, diff_edges={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
+                "R4 (rays={}/{}, diff_edges={}, echo_taps={}, r4_diff={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
                 occ_stats.blocked_rays,
                 occ_stats.occlusion_rays,
                 occ_stats.diffraction_paths,
+                occ_stats.echo_taps,
+                occ_stats.r4_diffraction_paths,
+                model.probe_field().map_or(0, |pf| pf.probes().len()),
+            )
+        }
+        QualityRung::R3 => {
+            let (t60_1k, wet) = first_reverb.map_or((0.0, 0.0), |r| (r.t60_s[4], r.wet_gain));
+            format!(
+                "R3 (rays={}/{}, diff_edges={}, echo_taps={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
+                occ_stats.blocked_rays,
+                occ_stats.occlusion_rays,
+                occ_stats.diffraction_paths,
+                occ_stats.echo_taps,
                 model.probe_field().map_or(0, |pf| pf.probes().len()),
             )
         }
