@@ -31,6 +31,11 @@ use cav_core::acoustics::{
 use cav_core::maths::{Pose, Vec3};
 use cav_core::portable::exp;
 use cav_core::trig::sin_cos_turns;
+use cav_core::voxel::Aabb;
+use cav_core::voxel::coarse::{
+    CoarseBrick, SIDE as COARSE_SIDE, cell_of as coarse_cell_of, encode_normal as encode_coarse_normal,
+    index as coarse_index,
+};
 use cav_core::voxel::morton;
 use cav_core::voxel::ray::{Cast, Hit, Occupancy, plane};
 use cav_core::voxel::world::{BRICK_SIDE, ChunkCells, ChunkKey};
@@ -71,6 +76,9 @@ pub const MAX_DYNAMIC_BODY_OCCLUDERS: usize = 256;
 /// Maximum material palette entries attached to an [`AcousticWorld`] (`docs/slices/S2.md` §3.1).
 pub const MAX_WORLD_MATERIALS: usize = 256;
 
+/// Maximum coarse-LOD normal bricks retained by an [`AcousticWorld`] (`docs/slices/S2.md` §3.1).
+pub const MAX_COARSE_NORMAL_BRICKS: usize = 4_096;
+
 /// Audio propagation quality rung (`docs/research/audio.md` §9.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QualityRung {
@@ -83,6 +91,10 @@ pub enum QualityRung {
     /// `R2`: `R1` plus 9-ray voxel occlusion, per-band slab transmission (`max_tl`), and
     /// nearest-edge Fresnel diffraction with arrival delay `delta / c`.
     R2,
+    /// `R3`: `R2` plus world-snapped reverberation probe field (4 096 counter-based rays, 24
+    /// bounces, fixed-point integer histograms, coarse-LOD stair-step normals) and 8-line FDN
+    /// reverb.
+    R3,
 }
 
 /// Fresnel number `N = 2 * delta / lambda` (dimensionless) for path difference `path_diff_m` (`m`)
@@ -302,8 +314,11 @@ pub struct AcousticWorld {
     static_occupancy: Option<Arc<Occupancy>>,
     materials: Vec<AcousticMaterial>,
     chunks: BTreeMap<ChunkKey, Arc<ChunkCells>>,
+    cell_material_overrides: BTreeMap<[i64; 3], u8>,
     default_material: AcousticMaterial,
     bodies: Vec<BodyOccluder>,
+    coarse_bricks: BTreeMap<ChunkKey, Arc<CoarseBrick>>,
+    coarse_level: u8,
 }
 
 impl AcousticWorld {
@@ -330,8 +345,11 @@ impl AcousticWorld {
             static_occupancy: None,
             materials: Vec::new(),
             chunks: BTreeMap::new(),
+            cell_material_overrides: BTreeMap::new(),
             default_material: Self::default_concrete_material(),
             bodies: Vec::new(),
+            coarse_bricks: BTreeMap::new(),
+            coarse_level: 0,
         }
     }
 
@@ -350,7 +368,16 @@ impl AcousticWorld {
         if materials.len() > MAX_WORLD_MATERIALS {
             return Err(AcousticMaterialError::InvalidMaxTl { max_tl_db: materials.len() as f64 });
         }
-        Ok(Self { static_occupancy: occupancy, materials, chunks, default_material, bodies: Vec::new() })
+        Ok(Self {
+            static_occupancy: occupancy,
+            materials,
+            chunks,
+            cell_material_overrides: BTreeMap::new(),
+            default_material,
+            bodies: Vec::new(),
+            coarse_bricks: BTreeMap::new(),
+            coarse_level: 0,
+        })
     }
 
     /// Attaches dynamic [`BodyOccluder`]s (sorted deterministically by `body_id`, capped at
@@ -361,6 +388,36 @@ impl AcousticWorld {
         bodies.truncate(MAX_DYNAMIC_BODY_OCCLUDERS);
         self.bodies = bodies;
         self
+    }
+
+    /// Attaches pre-built coarse-LOD [`CoarseBrick`]s (`<= MAX_COARSE_NORMAL_BRICKS`) storing
+    /// octahedral surface normals at `coarse_level` (`docs/research/audio.md` §2.4, `SA-2b`).
+    #[must_use]
+    pub fn with_coarse_bricks(mut self, level: u8, bricks: BTreeMap<ChunkKey, Arc<CoarseBrick>>) -> Self {
+        self.coarse_level = level;
+        self.coarse_bricks = bricks.into_iter().take(MAX_COARSE_NORMAL_BRICKS).collect();
+        self
+    }
+
+    /// Builds coarse-LOD [`CoarseBrick`] octahedral surface normals directly from static occupancy
+    /// at a coarse cell size targeting `~0.4 m` (`0.2 .. 0.5 m`), up to
+    /// [`MAX_COARSE_NORMAL_BRICKS`].
+    #[must_use]
+    pub fn with_built_coarse_normals(mut self) -> Self {
+        self.rebuild_coarse_normals();
+        self
+    }
+
+    /// Coarse LOD level used by [`Self::surface_normal_and_scattering`] (`0` when unset).
+    #[must_use]
+    pub const fn coarse_level(&self) -> u8 {
+        self.coarse_level
+    }
+
+    /// Whether coarse-LOD octahedral normals are populated on this world.
+    #[must_use]
+    pub fn has_coarse_normals(&self) -> bool {
+        !self.coarse_bricks.is_empty()
     }
 
     /// Static world occupancy, if any.
@@ -384,6 +441,11 @@ impl AcousticWorld {
     /// Resolves the [`AcousticMaterial`] at static world cell `cell` (`[i64; 3]`).
     #[must_use]
     pub fn static_material_at(&self, cell: [i64; 3]) -> &AcousticMaterial {
+        if let Some(&mat_idx) = self.cell_material_overrides.get(&cell)
+            && let Some(mat) = self.materials.get(usize::from(mat_idx))
+        {
+            return mat;
+        }
         let side = i64::from(BRICK_SIDE);
         let key = ChunkKey::new(cell[0].div_euclid(side), cell[1].div_euclid(side), cell[2].div_euclid(side));
         if let Some(cells) = self.chunks.get(&key) {
@@ -399,6 +461,227 @@ impl AcousticWorld {
             }
         }
         self.materials.first().unwrap_or(&self.default_material)
+    }
+
+    /// Returns a copy of this world with finest-cell `edits` (`(cell, occupied, material_index)`)
+    /// applied to static occupancy, material overrides and coarse normals, plus the world-space
+    /// [`Aabb`] of each edited cell (for incremental probe-field dirtying, `SA-9`).
+    #[must_use]
+    pub fn with_cell_edits(&self, edits: &[([i64; 3], bool, u8)]) -> (Self, Vec<Aabb>) {
+        let mut out = self.clone();
+        if edits.is_empty() {
+            return (out, Vec::new());
+        }
+        let Some(occ) = &self.static_occupancy else {
+            return (out, Vec::new());
+        };
+        let grid = *occ.grid();
+        let occ_edits: Vec<([i64; 3], bool)> = edits.iter().map(|&(c, occ_flag, _)| (c, occ_flag)).collect();
+        let next_occ = Arc::new(occ.with_cell_edits(&occ_edits));
+        let mut aabbs = Vec::with_capacity(edits.len());
+        for &(cell, occupied, mat_idx) in edits {
+            if occupied {
+                out.cell_material_overrides.insert(cell, mat_idx);
+            } else {
+                out.cell_material_overrides.remove(&cell);
+            }
+            let lo = Vec3::new(plane(&grid, 0, cell[0]), plane(&grid, 1, cell[1]), plane(&grid, 2, cell[2]));
+            let hi = Vec3::new(
+                plane(&grid, 0, cell[0] + 1),
+                plane(&grid, 1, cell[1] + 1),
+                plane(&grid, 2, cell[2] + 1),
+            );
+            aabbs.push(Aabb::new(lo, hi));
+        }
+        out.static_occupancy = Some(next_occ);
+        if !self.coarse_bricks.is_empty() {
+            out.rebuild_coarse_normals();
+        }
+        (out, aabbs)
+    }
+
+    /// Returns `(reflection_normal, stair_scattering_floor)` for a ray hitting static cell `cell`
+    /// with axis-aligned voxel entry normal `stair_normal` at `frequency_hz` (`SA-2b`).
+    ///
+    /// Below `500 Hz`, uses the coarse node's stored octahedral normal when available so sloped
+    /// voxel walls reflect about their true normal; at `>= 500 Hz` on stair-stepped faces
+    /// (`n_coarse · n_stair < 0.995`), evaluates Rayleigh stair-step roughness `k * h_r` to switch
+    /// to Lambert scattering (`>= 0.50` at `>= 500 Hz`).
+    #[must_use]
+    pub fn surface_normal_and_scattering(
+        &self,
+        cell: [i64; 3],
+        stair_normal: Vec3,
+        frequency_hz: f64,
+        sound_speed_m_s: f64,
+        use_coarse_normals: bool,
+        enable_stair_scattering: bool,
+    ) -> (Vec3, f64) {
+        if !use_coarse_normals || self.coarse_bricks.is_empty() {
+            return (stair_normal, 0.0);
+        }
+        let pitch = self.static_occupancy.as_ref().map_or(0.25, |o| o.grid().pitch);
+        let coarse_n = self.lookup_coarse_normal(cell, stair_normal);
+        let Some(n_c) = coarse_n else {
+            return (stair_normal, 0.0);
+        };
+        let alignment = n_c.dot(stair_normal);
+        if alignment <= 0.05 {
+            return (stair_normal, 0.0);
+        }
+        let is_stair_stepped = alignment < 0.995;
+        if frequency_hz < 500.0 {
+            return (n_c, 0.0);
+        }
+        if enable_stair_scattering && is_stair_stepped && sound_speed_m_s > 0.0 {
+            let k_hr = ((2.0 * PI * frequency_hz) / sound_speed_m_s) * pitch;
+            let k_hr2 = k_hr * k_hr;
+            let s_stair = if k_hr2 >= 700.0 { 1.0 } else { 1.0 - exp(-k_hr2) };
+            (stair_normal, s_stair.clamp(0.0, 1.0))
+        } else {
+            (stair_normal, 0.0)
+        }
+    }
+
+    fn lookup_coarse_normal(&self, cell: [i64; 3], stair_normal: Vec3) -> Option<Vec3> {
+        let lvl = self.coarse_level;
+        let query_at = |c: [i64; 3]| -> Option<Vec3> {
+            let cc = [c[0] >> lvl, c[1] >> lvl, c[2] >> lvl];
+            let side = COARSE_SIDE as i64;
+            let bkey = ChunkKey::new(cc[0].div_euclid(side), cc[1].div_euclid(side), cc[2].div_euclid(side));
+            let brick = self.coarse_bricks.get(&bkey)?;
+            let local = cc.map(|v| v.rem_euclid(side) as usize);
+            let arr = brick.normal_of(coarse_index(local))?;
+            let v = Vec3::new(arr[0], arr[1], arr[2]).normalised();
+            if v == Vec3::ZERO { None } else { Some(v) }
+        };
+        if let Some(n) = query_at(cell)
+            && n.dot(stair_normal) > 0.05
+        {
+            return Some(n);
+        }
+        let step = [
+            if stair_normal.x > 0.5 {
+                1
+            } else if stair_normal.x < -0.5 {
+                -1
+            } else {
+                0
+            },
+            if stair_normal.y > 0.5 {
+                1
+            } else if stair_normal.y < -0.5 {
+                -1
+            } else {
+                0
+            },
+            if stair_normal.z > 0.5 {
+                1
+            } else if stair_normal.z < -0.5 {
+                -1
+            } else {
+                0
+            },
+        ];
+        let step_c = 1i64 << lvl;
+        let air_cell = [cell[0] + step[0] * step_c, cell[1] + step[1] * step_c, cell[2] + step[2] * step_c];
+        query_at(air_cell).filter(|n| n.dot(stair_normal) > 0.05)
+    }
+
+    fn rebuild_coarse_normals(&mut self) {
+        self.coarse_bricks.clear();
+        self.coarse_level = 0;
+        let Some(occ) = self.static_occupancy.as_deref() else {
+            return;
+        };
+        let pitch = occ.grid().pitch;
+        let mut target_level = 1u8;
+        while target_level < 4 && (pitch * f64::from(1u32 << (target_level + 1))) <= 0.45 {
+            target_level += 1;
+        }
+        if pitch >= 0.45 {
+            target_level = 0;
+        }
+        self.coarse_level = target_level;
+
+        let keys = occ.chunk_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let side = i64::from(BRICK_SIDE);
+        let mut current: BTreeMap<ChunkKey, CoarseBrick> = BTreeMap::new();
+        for key in keys.into_iter().take(MAX_COARSE_NORMAL_BRICKS) {
+            let mut brick = CoarseBrick::empty(0, key);
+            let base = [key.x * side, key.y * side, key.z * side];
+            let mut any = false;
+            for z in 0..COARSE_SIDE {
+                for y in 0..COARSE_SIDE {
+                    for x in 0..COARSE_SIDE {
+                        if occ.is_occupied([base[0] + x as i64, base[1] + y as i64, base[2] + z as i64]) {
+                            brick.fraction[coarse_index([x, y, z])] = 1.0;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if any {
+                current.insert(key, brick);
+            }
+        }
+
+        for lvl in 1..=target_level {
+            let mut parent_keys: BTreeMap<ChunkKey, ()> = BTreeMap::new();
+            for &ck in current.keys() {
+                let pk = ChunkKey::new(ck.x.div_euclid(2), ck.y.div_euclid(2), ck.z.div_euclid(2));
+                parent_keys.insert(pk, ());
+            }
+            let mut next: BTreeMap<ChunkKey, CoarseBrick> = BTreeMap::new();
+            for pk in parent_keys.keys().copied().take(MAX_COARSE_NORMAL_BRICKS) {
+                let mut parent = CoarseBrick::empty(lvl, pk);
+                let mut any = false;
+                for octant in 0..8i64 {
+                    let ox = (octant & 1) as usize;
+                    let oy = ((octant >> 1) & 1) as usize;
+                    let oz = ((octant >> 2) & 1) as usize;
+                    let ck = ChunkKey::new(
+                        2 * pk.x + (octant & 1),
+                        2 * pk.y + ((octant >> 1) & 1),
+                        2 * pk.z + ((octant >> 2) & 1),
+                    );
+                    let Some(child) = current.get(&ck) else {
+                        continue;
+                    };
+                    for (i, &f) in child.fraction.iter().enumerate() {
+                        if f == 0.0 {
+                            continue;
+                        }
+                        any = true;
+                        let [x, y, z] = coarse_cell_of(i);
+                        let pi = coarse_index([
+                            (ox * COARSE_SIDE + x) / 2,
+                            (oy * COARSE_SIDE + y) / 2,
+                            (oz * COARSE_SIDE + z) / 2,
+                        ]);
+                        parent.fraction[pi] += f * 0.125;
+                    }
+                }
+                if any {
+                    next.insert(pk, parent);
+                }
+            }
+            current = next;
+        }
+
+        // Compute Sobel normals with cross-brick neighbour lookup so walls crossing chunk seams
+        // have unbiased normals.
+        let mut out = BTreeMap::new();
+        for (&pk, brick) in &current {
+            let mut finished = brick.clone();
+            finished.compute_normals();
+            compute_boundary_normals(&current, pk, &mut finished);
+            out.insert(pk, Arc::new(finished));
+        }
+        self.coarse_bricks = out;
     }
 
     /// Casts `origin + t * dir_unit` (`0 <= t <= max_t`) against static world voxels and dynamic
@@ -698,7 +981,13 @@ fn orthonormal_perp_basis(dir: Vec3) -> (Vec3, Vec3) {
 
 /// Recovers the outward voxel entry face normal `[-1|0|+1; 3]` when a ray enters `cell` from
 /// `origin` along `dir`.
-fn entry_face_normal(occ: &Occupancy, origin: Vec3, dir: Vec3, cell: [i64; 3], hit_t: f64) -> [i64; 3] {
+pub(crate) fn entry_face_normal(
+    occ: &Occupancy,
+    origin: Vec3,
+    dir: Vec3,
+    cell: [i64; 3],
+    hit_t: f64,
+) -> [i64; 3] {
     let grid = occ.grid();
     let (o, d) = (origin.to_array(), dir.to_array());
     if hit_t > 0.0 {
@@ -1346,6 +1635,74 @@ fn collect_body_edges(body: &BodyOccluder, pose: Pose, p_s: Vec3, p_l: Vec3, nod
                 let out_vec = Vec3::from_array(out_arr).normalised();
                 let s_star = fermat_edge_param(edge_origin, edge_dir, ls, ll).clamp(0.0, s_hi);
                 push_unique_node(nodes, to_world(edge_origin + edge_dir * s_star + out_vec * eps));
+            }
+        }
+    }
+}
+
+/// Refines octahedral normals on the `1`-cell outer shell of `brick` using neighbouring coarse
+/// bricks in `bricks` so surfaces crossing chunk boundaries have unbiased 3×3×3 Sobel normals.
+fn compute_boundary_normals(
+    bricks: &BTreeMap<ChunkKey, CoarseBrick>,
+    key: ChunkKey,
+    brick: &mut CoarseBrick,
+) {
+    const W: [f64; 3] = [1.0, 2.0, 1.0];
+    let side = COARSE_SIDE as isize;
+    let at = |gx: isize, gy: isize, gz: isize| -> f64 {
+        let bx = key.x + (gx.div_euclid(side) as i64);
+        let by = key.y + (gy.div_euclid(side) as i64);
+        let bz = key.z + (gz.div_euclid(side) as i64);
+        let Some(nb) = bricks.get(&ChunkKey::new(bx, by, bz)) else {
+            return 0.0;
+        };
+        let lx = gx.rem_euclid(side) as usize;
+        let ly = gy.rem_euclid(side) as usize;
+        let lz = gz.rem_euclid(side) as usize;
+        f64::from(nb.fraction[coarse_index([lx, ly, lz])])
+    };
+    for z in 0..COARSE_SIDE {
+        for y in 0..COARSE_SIDE {
+            for x in 0..COARSE_SIDE {
+                let on_border = x == 0
+                    || x + 1 == COARSE_SIDE
+                    || y == 0
+                    || y + 1 == COARSE_SIDE
+                    || z == 0
+                    || z + 1 == COARSE_SIDE;
+                if !on_border {
+                    continue;
+                }
+                let (xi, yi, zi) = (x as isize, y as isize, z as isize);
+                let f = at(xi, yi, zi);
+                let near = at(xi - 1, yi, zi) != f
+                    || at(xi + 1, yi, zi) != f
+                    || at(xi, yi - 1, zi) != f
+                    || at(xi, yi + 1, zi) != f
+                    || at(xi, yi, zi - 1) != f
+                    || at(xi, yi, zi + 1) != f;
+                if !near {
+                    continue;
+                }
+                let mut g = [0.0f64; 3];
+                for (a, ga) in g.iter_mut().enumerate() {
+                    for (ib, wb) in W.iter().enumerate() {
+                        for (ic, wc) in W.iter().enumerate() {
+                            let (b, c) = (ib as isize - 1, ic as isize - 1);
+                            let w = wb * wc;
+                            let (lo, hi) = match a {
+                                0 => (at(xi - 1, yi + b, zi + c), at(xi + 1, yi + b, zi + c)),
+                                1 => (at(xi + b, yi - 1, zi + c), at(xi + b, yi + 1, zi + c)),
+                                _ => (at(xi + b, yi + c, zi - 1), at(xi + b, yi + c, zi + 1)),
+                            };
+                            *ga += w * (hi - lo);
+                        }
+                    }
+                }
+                let n = [-g[0], -g[1], -g[2]];
+                if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0e-12 {
+                    brick.normal[coarse_index([x, y, z])] = encode_coarse_normal(n);
+                }
             }
         }
     }

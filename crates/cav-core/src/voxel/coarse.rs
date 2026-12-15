@@ -325,7 +325,7 @@ impl CoarseBrick {
     /// (Sobel weights 1-2-1; indices clamped at the brick's faces): the outward normal is the
     /// negative gradient, as matter has the higher fraction.
     #[allow(clippy::needless_range_loop)]
-    pub(super) fn compute_normals(&mut self) {
+    pub fn compute_normals(&mut self) {
         let at = |x: isize, y: isize, z: isize| -> f64 {
             let c = |v: isize| v.clamp(0, SIDE as isize - 1) as usize;
             f64::from(self.fraction[index([c(x), c(y), c(z)])])

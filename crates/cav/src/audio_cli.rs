@@ -30,11 +30,10 @@ cav audio <command>
 
   render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
-         [--rung r1|r2] [--panning woodworth|equal-power|hrtf|hrtf-nearest]
+         [--rung r1|r2|r3] [--panning woodworth|equal-power|hrtf|hrtf-nearest]
          [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
-                                 render R1 direct sound or R2 occluded + Fresnel-diffracted sound
-                                 (9-ray occlusion, per-band slab transmission with max_tl,
-                                 nearest-edge corner-graph diffraction) to a deterministic 24-bit
+                                 render R1 direct sound, R2 occluded + diffracted sound, or R3
+                                 late reverberation (probe field + FDN) to a deterministic 24-bit
                                  stereo WAV, headless
   help                           this text
 ";
@@ -108,7 +107,8 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let rung = match args.option("rung").as_deref() {
         None | Some("r1" | "R1") => QualityRung::R1,
         Some("r2" | "R2") => QualityRung::R2,
-        Some(other) => return Err(format!("--rung {other}: expected `r1` or `r2`")),
+        Some("r3" | "R3") => QualityRung::R3,
+        Some(other) => return Err(format!("--rung {other}: expected `r1`, `r2` or `r3`")),
     };
 
     let spatial_mode = match args.option("panning").as_deref() {
@@ -187,9 +187,17 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
         Some(ref set) => DirectModel::try_with_hrtf(dcfg, Arc::clone(set)).map_err(|e| e.to_string())?,
         None => DirectModel::try_new(dcfg).map_err(|e| e.to_string())?,
     };
-    if rung == QualityRung::R2 {
-        let acoustic_world = compile_acoustic_world(spec, listener_pose.position, &poses, from_time)?;
+    if matches!(rung, QualityRung::R2 | QualityRung::R3) {
+        let mut acoustic_world = compile_acoustic_world(spec, listener_pose.position, &poses, from_time)?;
+        if rung == QualityRung::R3 {
+            acoustic_world = Arc::new((*acoustic_world).clone().with_built_coarse_normals());
+        }
         model.set_world(Some(acoustic_world));
+        if rung == QualityRung::R3 {
+            model
+                .build_probe_field(&Aabb::new(listener_pose.position, listener_pose.position), threads)
+                .map_err(|e| e.to_string())?;
+        }
     }
     let clock = SampleClock::try_new(SAMPLE_RATE_HZ, from_time).map_err(|e| e.to_string())?;
 
@@ -214,6 +222,7 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
         pose_at,
     );
 
+    let first_reverb = snapshots.first().and_then(|s| s.reverb);
     let source_count = sources.len();
     let mut rcfg = dcfg.render_config();
     rcfg.threads = threads;
@@ -228,6 +237,16 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
 
     let digest = rendered.digest_f64_fnv1a();
     let rung_tag = match rung {
+        QualityRung::R3 => {
+            let (t60_1k, wet) = first_reverb.map_or((0.0, 0.0), |r| (r.t60_s[4], r.wet_gain));
+            format!(
+                "R3 (rays={}/{}, diff_edges={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
+                occ_stats.blocked_rays,
+                occ_stats.occlusion_rays,
+                occ_stats.diffraction_paths,
+                model.probe_field().map_or(0, |pf| pf.probes().len()),
+            )
+        }
         QualityRung::R2 => format!(
             "R2 (rays={}/{}, diff_edges={})",
             occ_stats.blocked_rays, occ_stats.occlusion_rays, occ_stats.diffraction_paths
