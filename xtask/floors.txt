@@ -342,7 +342,9 @@
 # +4 quick in cav-render::instanced_rigs: quick 2127 + 4 = 2131.
 # TASK-S31-07 (echoes and early reflections: 256-ray fan, image-source taps, per-tap HRIR, R4 diffraction, SA-11):
 # +4 quick in cav-audio + 1 in cav::cli: quick 2131 + 5 = 2136.
-quick 2136
+# TASK-S21-23 (volumetric lamp haze from S21-10 light volume + analytic atan cores, T-HAZE1):
+# +5 quick in cav-render: quick 2136 + 5 = 2141.
+quick 2141
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -393,7 +395,9 @@ quick 2136
 # gpu 174 + 3 = 177.
 # TASK-S6-32 (4 GPU instanced-rig tests in cav-render/tests/gpu_instanced_rigs.rs):
 # gpu 177 + 4 = 181.
-gpu 181
+# TASK-S21-23 (4 GPU lamp-haze tests in cav-render/tests/gpu_haze.rs):
+# gpu 181 + 4 = 185.
+gpu 185
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
