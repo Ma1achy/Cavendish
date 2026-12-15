@@ -27,8 +27,9 @@ threshold out to $100$--$300$~m, making environmental wind sway a first-order si
 alongside the anthropogenic moving sources of \citet{carlton2023}.
 
 Evaluating eq.~(\ref{eq:phase}) on a swaying tree also exposes two traps of approximation. First,
-freezing the moving source at the $\pi$ pulse misses the full flight integral by $27.7\%$ at $0.1$~m
-tip amplitude and $476\%$ at $1.0$~m \tagM\ \citep{papersway}, because the instrument's triangular
+freezing the moving source at the $\pi$ pulse misses the full flight integral by $27.7\%$ at
+$f=0.4$~Hz (at both $0.1$~m and $1.0$~m tip amplitude) and by $476.1\%$ at $0.1$~m ($474.3\%$ at
+$1.0$~m) at $f=1.0$~Hz \tagM\ \citep{papersway}, because the instrument's triangular
 response $\operatorname{sinc}^2(\pi f T)$ \citep{cheinet2008} still admits sway modes below
 $1/T = 1.37$~Hz (\S\ref{sec:read}). Second, in Cavendish's articulated oak rigs
 (\texttt{TASK-S6-30}, \texttt{TASK-S6-31}), wind sway shifts the gradiometer reading of a
@@ -46,8 +47,9 @@ atmospheric forcing from structural dynamics through two stateless primitives: \
 (\texttt{cav\_sim::rig::sway}, \texttt{TASK-S6-30}). The \texttt{WindField::velocity(x, t)} trait
 takes a world position and scene instant \texttt{Time} by shared reference and is trait-compatible
 with future 3-D fluid solvers; its analytic implementation, \texttt{AnalyticWind}, combines a
-vertical mean profile (\texttt{LogLaw} $U(z)=(u_*/\kappa)\ln((z-d_0)/z_0)$ with $\kappa=0.40$, or
-\texttt{PowerLaw}, both vanishing identically at and below $z_\mathrm{ground}+d_0$) with $M$
+vertical mean profile (\texttt{LogLaw} $U(z)=(u_*/\kappa)\ln((z-z_\mathrm{ground}-d_0)/z_0)$
+above $z_\mathrm{ground}+d_0+z_0$ with $\kappa=0.40$, or \texttt{PowerLaw}, both vanishing
+identically at and below $z_\mathrm{ground}+d_0$) with $M$
 log-spaced gust harmonics ($128$ default across $0.002$--$4.0$~Hz, capped at $4\,096$). Each bin
 draws a keyed stratified frequency and phase via \texttt{cav\_core::cadence::keyed} and sets its
 amplitude by $3$-point Gauss--Legendre quadrature of the surface-layer Kaimal spectra
@@ -76,9 +78,11 @@ $2.16147$~Hz), whereas $N=1$ misses by $-30.33\%$ and a uniform root spring $k_0
 misses by $-11.137\%$ \tagM. To isolate the low-frequency sway modes from stiff optical segment
 modes without platform transcendentals, the flexibility-weighted mass matrix
 $F = L_K^{-1} M_\mathrm{rel} L_K^{-\mathsf{T}}$ ($\omega_r = 1/\sqrt{\mu_r}$) is diagonalised by a
-\texttt{max\_abs}-scaled cyclic threshold Jacobi solver using only IEEE-754 $+,-,\times,\div,\sqrt{\cdot}$
-($8.716\times10^{-14}$ relative frequency match and $3.908\times10^{-13}$ $M$-orthonormality across
-$F\sim 10^{\pm 160}$). Mean drag (with optional Vogel reconfiguration; \citealp{finnigan2000}) and
+\texttt{max\_abs}-scaled cyclic threshold Jacobi solver using only IEEE-754 $+,-,\times,\div,\sqrt{\cdot}$.
+On the $N=8$ $7.0$~m oak cantilever, \texttt{RigSpec} matches \texttt{chain\_modes} to
+$8.716\times10^{-14}$ relative in frequency with $M$-orthonormality residual $3.908\times10^{-13}$,
+while extreme-scale checks at $F\sim 10^{\pm 160}$ hold Euler--Bernoulli $f_1$ within $\le 1\%$ and
+$M$-orthonormality within $\le 10^{-12}$. Mean drag (with optional Vogel reconfiguration; \citealp{finnigan2000}) and
 linearised gusts project by 3-D virtual work onto the $R\le 64$ lowest modes through the
 stiffness-proportional single-degree-of-freedom response
 $H_r(\omega) = [(\omega_r^2 - \omega^2) + i\cdot 2\zeta_r\omega_r\omega]^{-1}$
@@ -127,9 +131,9 @@ moments, while \texttt{GradedLedger} bounds omitted degree-$\ge 2$ density curva
 under storm wind ($u_*=1.15$~m\,s$^{-1}$, \texttt{TRG-3(a)}), the $48$-bone graded oak matches an
 independent per-bone rotated-arm $4^3$ Gauss--Legendre leaf reference across $6$ gust instants to
 $3.553\times10^{-15}$~rad, and matches a continuous world-space polyhedral plus $2^3\times 5^3$
-degree-$2$ polynomial integral to $2.428\times10^{-8}$~rad, strictly inside the
-\texttt{GradedLedger} estimate of $9.177\times10^{-8}$~rad (unturned-to-turned seam
-$8.235\times10^{-17}$~rad) \tagM.
+degree-$2$ polynomial integral to $2.428\times10^{-8}$~rad, strictly inside
+\texttt{Signal::estimate} $= 9.177\times10^{-8}$~rad (which carries the positive \texttt{GradedLedger}
+bound above the ungraded estimate; unturned-to-turned seam $8.235\times10^{-17}$~rad) \tagM.
 
 \paragraph{Quadrupole-matched far-field crown folding and aerodynamic centre separation.}
 Beyond \texttt{near\_radius\_m}, explicit foliage bones are folded into their parent branch-tip
@@ -175,10 +179,11 @@ $1\,470 / 400 / 55$~kg over a $15.0$~m full-leader bole ($r_\mathrm{stem}=0.2422
 $\mathrm{DBH}=46.1$~cm) gives $f_1=0.6499$~Hz ($99.4\%$ stem strain energy, $1.5\%$ below the
 $0.6599$~Hz 1-D $15.0$~m beam, $29.2\%$ half-$E$ shift) \tagM; the canonical reference choice
 ($15.0$~m leader vs lighter $\sim 570$~kg $7.0$~m bole vs revised targets) remains open. Second,
-high-frequency GPU leaf, cloth and rope flutter is kept strictly zero-mean and perceptual in the
-vertex shader outside the gravity kernel: incoherent $3$~cm leaf flutter reads $35.2$~\textmu rad at
-$5$~m and $<1$~\textmu rad beyond $20$~m \tagM\ \citep{papersway}, audited through the
-displacement ledger rather than per-leaf geometry. Third, per-part material stiffness and density
+high-frequency GPU leaf, cloth and rope flutter is planned to remain strictly zero-mean and
+perceptual in the vertex shader outside the gravity kernel (\texttt{TASK-S6-34}, \texttt{TASK-S6-35},
+\texttt{TASK-S7-20}--\texttt{23}): incoherent $3$~cm leaf flutter at $1$~Hz is bounded at
+$35.2$~\textmu rad at $5$~m and $<1$~\textmu rad beyond $20$~m \tagM\ \citep{papersway}, and will be
+audited through the displacement ledger rather than per-leaf geometry. Third, per-part material stiffness and density
 entries in \texttt{scenes/materials.ron} marked as recalled from secondary sources
 \citep{miles2009}, along with dynamic $1/240$~s implicit Featherstone joints, discrete elastic rods,
 cloth and two-way S14 fluid coupling, await empirical verification and slice implementation.
