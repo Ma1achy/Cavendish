@@ -4,11 +4,16 @@
 `DirectModel::build_tick_snapshot` in `crates/cav-audio/src/direct.rs`,
 `HrtfSet::from_cavhrtf_bytes` and `HrirConvolver::process_sample` in `crates/cav-audio/src/hrtf.rs`,
 `AmbisonicBus::decode_and_add_block` in `crates/cav-audio/src/ambisonics.rs`,
-`AirMedium::alpha_db_per_m` in `crates/cav-audio/src/air.rs`, `HeadShadowShelf::process` in
-`crates/cav-audio/src/panning.rs`, `DelayLine::read` in `crates/cav-audio/src/delay.rs` and
-`Ramp::try_new` in `crates/cav-audio/src/ramp.rs`; the tests that hold them are in
-`crates/cav-audio/src/tests.rs`
+`AirMedium::alpha_db_per_m` in `crates/cav-audio/src/air.rs`,
+`trace_occlusion_and_diffraction` in `crates/cav-audio/src/occlusion.rs`,
+`HeadShadowShelf::process` in `crates/cav-audio/src/panning.rs`, `DelayLine::read` in
+`crates/cav-audio/src/delay.rs` and `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`;
+the tests that hold them are in `crates/cav-audio/src/tests.rs`
 (`sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls`,
+`sa3_r2_voxel_transmission_coincidence_flanking_and_doorway_controls`,
+`sa4a_portable_fresnel_quadrature_and_paraxial_half_plane_within_0_2_db`,
+`sa4b_and_c_slots_3lambda_kirchhoff_multi_edge_and_arrival_delay`,
+`occ9_body_occluders_sa6_sa7_r2_and_cpu_ray_cost`,
 `sa5_hrtf_white_noise_itd_ild_licence_and_controls_hold`,
 `hrtf_time_aligned_interpolation_eliminates_wide_angle_comb_filtering`,
 `sa5b_ambisonic_order3_vs_order1_itd_and_diffuse_bus_hold`,
@@ -18,9 +23,9 @@
 `sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`,
 `sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold`,
 `r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail`). The design is
-`docs/research/audio.md` §§2.1, 2.6, 3.4, 4.1, 6.1, 8, 9.1 and 9.2; the records are
-`docs/slices/S31/TASK-S31-02-report.md`, `docs/slices/S31/TASK-S31-03-report.md` and
-`docs/slices/S31/TASK-S31-04-report.md`.
+`docs/research/audio.md` §§2.1, 2.2, 2.3, 2.6, 3.4, 4.1, 6.1, 8, 9.1 and 9.2; the records are
+`docs/slices/S31/TASK-S31-02-report.md`, `docs/slices/S31/TASK-S31-03-report.md`,
+`docs/slices/S31/TASK-S31-04-report.md` and `docs/slices/S31/TASK-S31-05-report.md`.
 
 ## The rules
 
@@ -48,10 +53,13 @@
    (`sound_source_power_spectrum_and_free_field_intensity_are_consistent`).
 6. **Bounded before allocation and open-licenced.** Check counts against `MAX_SOURCES`,
    `MAX_DELAY_SAMPLES`, `MAX_SAMPLE_TABLE_LEN`, `MAX_HRTF_FILE_BYTES`, `MAX_HRTF_DIRECTIONS`,
-   `MAX_HRIR_TAPS`, `MAX_HRIR_ABS_TAP`, `MAX_AMBISONIC_CHANNELS` and `MAX_OFFLINE_FRAMES`, and record any new user-sized
-   allocation in `docs/slices/S2.md` §3.1. Any HRTF dataset must pass `HrtfLicence::from_wire_code`
-   (refusing `CIPIC`, `HUTUBS`, `SteamAudio` and `Unverified`) and run direct time-domain FIR
-   convolution with zero FFT block-size dependence.
+   `MAX_HRIR_TAPS`, `MAX_HRIR_ABS_TAP`, `MAX_AMBISONIC_CHANNELS`, `MAX_OFFLINE_FRAMES`,
+   `MAX_SLAB_MARCH_CELLS`, `MAX_FACE_WALK_CELLS`, `MAX_EDGE_SPAN_CELLS`,
+   `MAX_CORNER_GRAPH_NODES`, `MAX_CORNER_ASTAR_EXPANSIONS`, `MAX_DYNAMIC_BODY_OCCLUDERS`,
+   `MAX_WORLD_MATERIALS`, and record any new user-sized allocation in `docs/slices/S2.md` §3.1.
+   Any HRTF dataset must pass `HrtfLicence::from_wire_code` (refusing `CIPIC`, `HUTUBS`,
+   `SteamAudio` and `Unverified`) and run direct time-domain FIR convolution with zero FFT
+   block-size dependence.
 
 ## Steps to add a generator or per-voice stage
 
