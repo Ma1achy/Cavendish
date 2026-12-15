@@ -916,6 +916,7 @@
   title: Sun and sky light in linear light, a neutral tone curve and distance fog to the sky colour
 - id: TASK-S21-03
   milestone: S21
+  status: done
   title: "Sun shadows: one ray per pixel through a camera-centred coarse occupancy volume, capped per frame (measure first)"
 - id: TASK-S21-04
   milestone: S21
