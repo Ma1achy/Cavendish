@@ -348,10 +348,6 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x1 = clamp(i32(floor(max_s.x)), 0, dims.x - 1);
         let y0 = clamp(i32(floor(min_s.y)), 0, dims.y - 1);
         let y1 = clamp(i32(floor(max_s.y)), 0, dims.y - 1);
-        var z_quad = max_ndc_z;
-        for (var k = 0u; k < 4u; k = k + 1u) {
-            z_quad = max(z_quad, pad_clip[k].z / max(pad_clip[k].w, 1.0e-6));
-        }
         var min_scene_depth = 1.0;
         let x_hi = min(x1, x0 + 15);
         let y_hi = min(y1, y0 + 15);
@@ -360,7 +356,10 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
                 min_scene_depth = min(min_scene_depth, textureLoad(resolved_depth, vec2<i32>(px, py), 0).r);
             }
         }
-        if min_scene_depth > z_quad + 2.0e-4 {
+        // Nearest corner `max_ndc_z` over unpadded quad corners bounds every point on the quad in
+        // Reversed-Z; a 2e-6 tolerance covers single-texel float rounding without masking close
+        // orthographic occluders.
+        if min_scene_depth > max_ndc_z + 2.0e-6 {
             return;
         }
     }

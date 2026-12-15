@@ -65,7 +65,9 @@ fn emitter_plus_wall_world(radiance: f32) -> WorldFrame {
     let key = ChunkKey::new(0, 0, 0);
     let mut frame = WorldFrame {
         grid: Some(WorldGrid { origin: Vec3::ZERO, pitch: 1.0, supersample: 1 }),
-        colours: vec![[0, 0, 0], [180, 180, 180]],
+        // Black opaque matte occluder wall (`[0, 0, 0]`, `glow = 0`) so `resolve_scratch`
+        // directly isolates any leaked emitter bloom without wall diffuse offset.
+        colours: vec![[0, 0, 0], [0, 0, 0]],
         glow: vec![[radiance, radiance, radiance, 1.0], [0.0; 4]],
         ring: 16,
         levels: 1,
@@ -98,8 +100,6 @@ fn ortho_top_view(
     let half_w_px = 0.5 * f64::from(size[0]);
     let mut v =
         ViewSpec::framing(&empty_scene(), NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
-    v.yaw = 0.0;
-    v.pitch = 90.0;
     v.distance = distance;
     v.target = [
         emitter_centre_xy[0] - (screen_px[0] - half_w_px) / side_px,
