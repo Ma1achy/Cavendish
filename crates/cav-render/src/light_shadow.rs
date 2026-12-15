@@ -133,13 +133,31 @@ impl ShadowWindows {
     /// Windows with no source: shadows are off.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_levels([0, 1, 2])
+    }
+
+    /// Windows for explicit coarse occupancy shifts `levels` (`2^levels[k]` voxels per block).
+    #[must_use]
+    pub fn with_levels(levels: [u32; LEVELS]) -> Self {
         Self {
-            grids: std::array::from_fn(|k| BlockGrid::new(k as u32)),
+            grids: std::array::from_fn(|k| BlockGrid::new(levels[k])),
             resident: [None; LEVELS],
             dirty: [false; LEVELS],
             source: None,
             asked: 0,
         }
+    }
+
+    /// Changes the coarse occupancy shifts of the three windows, clearing any resident blocks.
+    pub fn set_levels(&mut self, levels: [u32; LEVELS]) {
+        if self.grids.iter().enumerate().all(|(k, g)| g.level() == levels[k]) {
+            return;
+        }
+        self.resident = [None; LEVELS];
+        for (k, g) in self.grids.iter_mut().enumerate() {
+            *g = BlockGrid::new(levels[k]);
+        }
+        self.dirty = [true; LEVELS];
     }
 
     /// Whether shadows are on (there is a source).
@@ -152,10 +170,61 @@ impl ShadowWindows {
     pub fn set_source(&mut self, source: Option<VoxelSource>) {
         self.source = source;
         self.resident = [None; LEVELS];
-        for (k, g) in self.grids.iter_mut().enumerate() {
-            *g = BlockGrid::new(k as u32);
+        for g in &mut self.grids {
+            *g = BlockGrid::new(g.level());
         }
         self.dirty = [self.source.is_some(); LEVELS];
+    }
+
+    /// Synchronises `level`'s `256^3` block window directly to `want`, calling `fill` with the
+    /// newly entering boxes (`want.minus(have)`) after clearing them.
+    ///
+    /// # Panics
+    /// When `want` is wider than [`WINDOW`] along any axis.
+    pub fn sync_box_with(
+        &mut self,
+        level: usize,
+        want: Box3,
+        fill: impl FnOnce(&mut BlockGrid, &[Box3]),
+    ) -> bool {
+        assert!(
+            (0..3).all(|a| want.hi[a] - want.lo[a] <= i64::from(WINDOW)),
+            "a level box of {want:?} is wider than the window"
+        );
+        if self.resident[level] == Some(want) {
+            return false;
+        }
+        let (entering, fresh) = match &self.resident[level] {
+            Some(have) => (want.minus(have), false),
+            None => {
+                self.grids[level] = BlockGrid::new(self.grids[level].level());
+                (vec![want], true)
+            }
+        };
+        let grid = &mut self.grids[level];
+        for e in &entering {
+            if !fresh {
+                grid.clear_box(e.lo, e.hi);
+            }
+            self.asked += e.cells();
+        }
+        fill(grid, &entering);
+        self.resident[level] = Some(want);
+        self.dirty[level] = true;
+        true
+    }
+
+    /// Resident block box of `level`, if initialised.
+    #[must_use]
+    pub fn resident(&self, level: usize) -> Option<Box3> {
+        self.resident[level]
+    }
+
+    /// Mutable access to `level`'s [`BlockGrid`] and marks it dirty (for incremental resident
+    /// chunk/brick updates inside the current window).
+    pub fn grid_mut_dirty(&mut self, level: usize) -> &mut BlockGrid {
+        self.dirty[level] = true;
+        &mut self.grids[level]
     }
 
     /// Makes `level`'s window hold the blocks its rays may meet for a clipmap box `cells`: the

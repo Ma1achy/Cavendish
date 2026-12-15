@@ -132,10 +132,55 @@ impl BlockGrid {
 
     /// Clears the blocks of `lo..hi` (indices, `hi` exclusive).
     pub fn clear_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
-        for z in lo[2]..hi[2] {
-            for y in lo[1]..hi[1] {
-                for x in lo[0]..hi[0] {
-                    self.set([x, y, z], false);
+        self.fill_box(lo, hi, false);
+    }
+
+    /// Marks every block of `lo..hi` (indices, `hi` exclusive) solid.
+    pub fn set_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        self.fill_box(lo, hi, true);
+    }
+
+    fn fill_box(&mut self, lo: [i64; 3], hi: [i64; 3], solid: bool) {
+        if (0..3).any(|a| hi[a] <= lo[a]) {
+            return;
+        }
+        let w_i64 = i64::from(WINDOW);
+        let mask_i64 = w_i64 - 1;
+        let len_x = (hi[0] - lo[0]).min(w_i64) as usize;
+        let len_y = (hi[1] - lo[1]).min(w_i64);
+        let len_z = (hi[2] - lo[2]).min(w_i64);
+        let x0 = (lo[0] & mask_i64) as usize;
+        let mut x_spans = [(0usize, 0usize); 2];
+        let span_count = if x0 + len_x <= WINDOW as usize {
+            x_spans[0] = (x0, x0 + len_x);
+            1
+        } else {
+            x_spans[0] = (x0, WINDOW as usize);
+            x_spans[1] = (0, x0 + len_x - WINDOW as usize);
+            2
+        };
+        let words_per_row = WINDOW as usize / 32;
+        for dz in 0..len_z {
+            let z = ((lo[2] + dz) & mask_i64) as usize;
+            for dy in 0..len_y {
+                let y = ((lo[1] + dy) & mask_i64) as usize;
+                let row_base = (y + (WINDOW as usize) * z) * words_per_row;
+                for &(a, b) in &x_spans[..span_count] {
+                    if a >= b {
+                        continue;
+                    }
+                    let w0 = a / 32;
+                    let w1 = (b - 1) / 32;
+                    for w in w0..=w1 {
+                        let sb = if w == w0 { a % 32 } else { 0 };
+                        let eb = if w == w1 { (b - 1) % 32 } else { 31 };
+                        let m = (!0u32 >> (31 - (eb - sb))) << sb;
+                        if solid {
+                            self.words[row_base + w] |= m;
+                        } else {
+                            self.words[row_base + w] &= !m;
+                        }
+                    }
                 }
             }
         }
