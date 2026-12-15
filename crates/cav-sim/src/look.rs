@@ -581,7 +581,7 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 9] {
+    pub fn layers(&self) -> [Layer; 10] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
