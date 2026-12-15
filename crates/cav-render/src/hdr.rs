@@ -1131,11 +1131,11 @@ impl HdrPipelines {
     }
 
     /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
-    /// linear average), optional `"bloom prefilter"` / `"bloom down"` / `"bloom up"` pyramid passes
-    /// when `post.bloom_strength > 0.0`, and `"hdr final"` (per-sample bloom mix + exposure +
-    /// `neutral_tone` -> linear average -> `colour_view` `Rgba8UnormSrgb`).
+    /// linear average), optional `< 6 px` emitter splat passes (`cs_emitter_splat`,
+    /// `"emitter bloom splat"`, `"emitter scene readd"`), optional bloom pyramid passes when
+    /// `post.bloom_strength > 0.0`, and `"hdr final"`.
     ///
-    /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)`.
+    /// Returns `(passes_encoded, draw_calls_encoded, compute_dispatches, indirect_draws, bytes_uploaded)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
@@ -1147,10 +1147,127 @@ impl HdrPipelines {
         pyramid: &mut BloomPyramid,
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
+        mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
-    ) -> (u64, u64, u64) {
+    ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+
+        let mut encode_chain =
+            |resolved_view: &wgpu::TextureView,
+             source_id: u64,
+             active_pyramid: &mut BloomPyramid,
+             splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
+             timing: &mut crate::gpu_time::FrameTiming<'_>| {
+                {
+                    let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hdr resolve"),
+                        timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: resolved_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    resolve_pass.set_pipeline(&self.resolve_pipeline);
+                    resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
+                    resolve_pass.draw(0..3, 0..1);
+                }
+
+                let (splat_passes, splat_draws, splat_dispatches, splat_indirect, splat_bytes) =
+                    if post.bloom_strength > 0.0
+                        && let Some(ctx) = splat_opt.as_mut()
+                    {
+                        let input = crate::emitter_splat::EmitterSplatInput {
+                            emitter_quads: ctx.emitter_quads,
+                            uniform: ctx.uniform,
+                            world_id: ctx.world_id,
+                            glow_palette: ctx.buffers.glow_palette,
+                            colour_palette: ctx.buffers.colour_palette,
+                            slots: ctx.buffers.slots,
+                            draws: ctx.buffers.draws,
+                            culled: ctx.buffers.culled,
+                            resolved_depth_view: ctx.resolved_depth_view,
+                            resolve_scratch_view: resolved_view,
+                            hdr_scene_view: &targets.scene_view,
+                            hdr_depth_view: ctx.hdr_depth_view,
+                        };
+                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, timing)
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
+
+                let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
+                    let weights = resolve_psf_weights(
+                        post.bloom_psf,
+                        pane_size[1].max(1),
+                        usize::from(post.bloom_levels),
+                    )
+                    .expect("validated before draw");
+                    let (bp, bd, bb) = self.bloom.encode_filtered(
+                        gpu,
+                        encoder,
+                        active_pyramid,
+                        source_id,
+                        resolved_view,
+                        pane_size,
+                        &weights,
+                        post.bloom_filter,
+                        post.bloom_prefilter,
+                        post.bloom_control,
+                        None,
+                        timing,
+                    );
+                    targets.ensure_final_bloom_bind_group(gpu, self, active_pyramid);
+                    (bp, bd, bb, true)
+                } else {
+                    (0, 0, 0, false)
+                };
+
+                {
+                    let bloom_bg_guard = use_bloom_view.then(|| {
+                        targets
+                            .final_bloom_bind_group
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    });
+                    let final_bg = match bloom_bg_guard.as_ref() {
+                        Some(guard) => &guard.as_ref().expect("created above").1,
+                        None => &targets.final_zero_bind_group,
+                    };
+                    let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hdr final"),
+                        timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: colour_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    final_pass.set_pipeline(&self.final_pipeline);
+                    final_pass.set_bind_group(0, final_bg, &[]);
+                    final_pass.draw(0..3, 0..1);
+                }
+                (
+                    2 + splat_passes + bloom_passes,
+                    2 + splat_draws + bloom_draws,
+                    splat_dispatches,
+                    splat_indirect,
+                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + bloom_bytes,
+                )
+            };
 
         if post.control == HdrControl::ChainPerPane {
             let mut per_pane_guard =
@@ -1159,159 +1276,24 @@ impl HdrPipelines {
             if chain.size != pane_size {
                 **chain = PerPaneChain::new(gpu, pane_size);
             }
-            {
-                let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("hdr resolve"),
-                    timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &chain.resolved_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                resolve_pass.set_pipeline(&self.resolve_pipeline);
-                resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
-                resolve_pass.draw(0..3, 0..1);
-            }
             *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(Arc::downgrade(&chain.resolved_tex));
-            let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
-                let weights =
-                    resolve_psf_weights(post.bloom_psf, pane_size[1].max(1), usize::from(post.bloom_levels))
-                        .expect("validated before draw");
-                let (bp, bd, bb) = self.bloom.encode_filtered(
-                    gpu,
-                    encoder,
-                    &mut chain.pyramid,
-                    chain.source_id,
-                    &chain.resolved_view,
-                    pane_size,
-                    &weights,
-                    post.bloom_filter,
-                    post.bloom_prefilter,
-                    post.bloom_control,
-                    None,
-                    timing,
-                );
-                targets.ensure_final_bloom_bind_group(gpu, self, &chain.pyramid);
-                (bp, bd, bb, true)
-            } else {
-                (0, 0, 0, false)
-            };
-            {
-                let bloom_bg_guard = use_bloom_view.then(|| {
-                    targets.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                });
-                let final_bg = match bloom_bg_guard.as_ref() {
-                    Some(guard) => &guard.as_ref().expect("created above").1,
-                    None => &targets.final_zero_bind_group,
-                };
-                let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("hdr final"),
-                    timestamp_writes: timing.render_writes("gpu.hdr_final"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: colour_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                final_pass.set_pipeline(&self.final_pipeline);
-                final_pass.set_bind_group(0, final_bg, &[]);
-                final_pass.draw(0..3, 0..1);
-            }
-            return (2 + bloom_passes, 2 + bloom_draws, (size_of::<HdrFinalUniform>() as u64) + bloom_bytes);
+            let chain_mut = &mut **chain;
+            return encode_chain(
+                &chain_mut.resolved_view,
+                chain_mut.source_id,
+                &mut chain_mut.pyramid,
+                &mut splat,
+                timing,
+            );
         }
 
         // Release any leftover per-pane chain if this pane previously ran the `ChainPerPane` control.
         *targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
-        {
-            let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr resolve"),
-                timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: resolved_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            resolve_pass.set_pipeline(&self.resolve_pipeline);
-            resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
-            resolve_pass.draw(0..3, 0..1);
-        }
         *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Arc::downgrade(resolved_arc));
-
-        let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
-            let weights =
-                resolve_psf_weights(post.bloom_psf, pane_size[1].max(1), usize::from(post.bloom_levels))
-                    .expect("validated before draw");
-            let (bp, bd, bb) = self.bloom.encode_filtered(
-                gpu,
-                encoder,
-                pyramid,
-                resolve_source_id,
-                resolved_view,
-                pane_size,
-                &weights,
-                post.bloom_filter,
-                post.bloom_prefilter,
-                post.bloom_control,
-                None,
-                timing,
-            );
-            targets.ensure_final_bloom_bind_group(gpu, self, pyramid);
-            (bp, bd, bb, true)
-        } else {
-            (0, 0, 0, false)
-        };
-
-        {
-            let bloom_bg_guard = use_bloom_view.then(|| {
-                targets.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            let final_bg = match bloom_bg_guard.as_ref() {
-                Some(guard) => &guard.as_ref().expect("created above").1,
-                None => &targets.final_zero_bind_group,
-            };
-            let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr final"),
-                timestamp_writes: timing.render_writes("gpu.hdr_final"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: colour_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            final_pass.set_pipeline(&self.final_pipeline);
-            final_pass.set_bind_group(0, final_bg, &[]);
-            final_pass.draw(0..3, 0..1);
-        }
-        (2 + bloom_passes, 2 + bloom_draws, (size_of::<HdrFinalUniform>() as u64) + bloom_bytes)
+        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, timing)
     }
 }
 
