@@ -111,24 +111,33 @@ fn key_light(normal: vec3<f32>) -> f32 {
     return max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
 }
 
-fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+fn shade_shadowed(base: vec3<f32>, normal: vec3<f32>, sun_vis: f32) -> vec3<f32> {
     if w.params.z < 0.5 {
         return base;
     }
     if w.daylight[0].x > 0.5 {
-        return base * daylight_light(normal, 1.0);
+        return base * daylight_light_shadowed(normal, 1.0, sun_vis);
     }
-    let key = key_light(normal);
+    let key = key_light(normal) * sun_vis;
     return base * (0.38 + 0.62 * key);
+}
+
+fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    return shade_shadowed(base, normal, 1.0);
 }
 
 // `shade` and, where the light volume is on (bind group 1, `light_fetch.wgsl`) and the draw is lit,
 // the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
 // added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
-// in metres from the target. With the volume off the result is `shade`'s, bit for bit.
-fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
+// in metres from the target, `cell_m` the rendered cell pitch in metres. With the volume and sun
+// shadows off the result is `shade`'s, bit for bit.
+fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m: f32) -> vec3<f32> {
     let normal = axis_normal(face);
-    var colour = shade_ao(base, normal, occlusion);
+    var sun_vis = 1.0;
+    if w.params.z > 0.5 && sun_shadow_is_on() {
+        sun_vis = sun_shadow_visibility(pos, normal, cell_m);
+    }
+    var colour = shade_ao_shadowed(base, normal, occlusion, sun_vis);
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
@@ -368,7 +377,8 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     } else if w.colour.x > 0.5 {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
-    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao), in.local, in.clip.xy);
+    let cell_m = slots[in.info.z].lo_cell.w;
+    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m), in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }
 

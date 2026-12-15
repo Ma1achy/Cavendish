@@ -8,13 +8,17 @@
 // Appended to `world_render.wgsl` after `tone.wgsl` (it reads `w`); `shade` and `shade_quad` call
 // these functions.
 
-// The light a face of unit normal `n` receives: the sun's by the cosine, plus the ambient (the
-// ground's colour for a face turned down, the sky's for one turned up, linear in between, scaled by
-// `ambient_scale` when baked AO is on).
-fn daylight_light(n: vec3<f32>, ambient_scale: f32) -> vec3<f32> {
-    let cos_sun = max(dot(n, w.daylight[1].xyz), 0.0);
+// The light a face of unit normal `n` receives: the sun's by the cosine (scaled by `sun_vis` in
+// `[0, 1]` from `sun_shadow.wgsl`), plus the ambient (the ground's colour for a face turned down,
+// the sky's for one turned up, linear in between, scaled by `ambient_scale` when baked AO is on).
+fn daylight_light_shadowed(n: vec3<f32>, ambient_scale: f32, sun_vis: f32) -> vec3<f32> {
+    let cos_sun = max(dot(n, w.daylight[1].xyz), 0.0) * sun_vis;
     let ambient = mix(w.daylight[4].xyz, w.daylight[3].xyz, 0.5 + 0.5 * n.z);
     return w.daylight[2].xyz * cos_sun + ambient * ambient_scale;
+}
+
+fn daylight_light(n: vec3<f32>, ambient_scale: f32) -> vec3<f32> {
+    return daylight_light_shadowed(n, ambient_scale, 1.0);
 }
 
 // The pane's distance fog's share at `distance` metres from the eye along the view.

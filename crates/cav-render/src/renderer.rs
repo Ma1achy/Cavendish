@@ -1143,6 +1143,13 @@ impl Renderer {
         (&self.world, &self.world_gpu)
     }
 
+    /// Bytes currently allocated for the sun-shadow occupancy volume (`0` until a shaded pane
+    /// enables `sun_shadows`).
+    #[must_use]
+    pub fn sun_shadow_bytes(&self) -> u64 {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes()
+    }
+
     /// The beauty look's sky-dome configuration and GPU state ([`crate::sky::SkyGpu`]), for
     /// switching between [`crate::sky::SkyMode::Atmosphere`] and [`crate::sky::SkyMode::Analytic`],
     /// tuning the atmosphere medium, or planting test controls.
