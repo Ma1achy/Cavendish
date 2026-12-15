@@ -1,0 +1,184 @@
+% Proposed text for the polyhedral-gravity paper: wind-driven articulated moving-mass sway and
+% time-continuous atom-interferometer gravity reads. Self-contained: needs the macros \tagM, \tagD,
+% \vr (guarded with \providecommand below so it compiles standalone or inside paper.tex), the table
+% sections/tables/sway-summary.tex and the bibliography entries in sections/sway.bib (plus
+% badurina2020, carlton2023, cheinet2008 from refs.bib). Every number is from
+% docs/research/sway.md and docs/slices/S6/TASK-S6-{30,31,33}-report.md. Not merged into
+% paper.tex: the editor decides what goes in and where.
+\providecommand{\tagM}{\textsf{\small[measured]}}
+\providecommand{\tagD}{\textsf{\small[derived]}}
+\providecommand{\vr}{\mathbf{r}}
+
+\subsection{Wind-driven articulated sway and continuous-time reads}\label{sec:sway}
+
+Section~\ref{sec:motion} examined rigid translations of a single body. On an outdoor site such as
+AION-10 \citep{badurina2020}, the moving masses around the tower are not rigid blocks but trees,
+poles and other compliant structures whose trunks, limbs and crowns flex continuously during the
+$2T = 1.46$~s atom free fall of eq.~(\ref{eq:phase}). To matter to the gradiometer, a swaying mass
+must be compared against the instrument's $50$~\textmu rad single-shot goal noise (\S\ref{sec:read})
+and Cavendish's $1$~\textmu rad population tolerance: using the first-order displacement bound
+$B = \sum_i m_i |\mathbf{U}_i|\,G_i$ on the flight-integral kernel, a $1\,925$~kg broadleaf oak
+($1\,470$~kg stem, $400$~kg branches, $55$~kg foliage; \citealp{jenkins2003}) swaying $0.1$~m at its
+top at $0.4$~Hz produces $40.7$~mrad at $5$~m, $7.43$~mrad at $10$~m, $685$~\textmu rad at $20$~m,
+$147$~\textmu rad at $30$~m, $19.9$~\textmu rad at $50$~m and $1.27$~\textmu rad at $100$~m (and up
+to $205$~mrad at $5$~m for a $0.5$~m storm sway) \tagM\ \citep{papersway}. It therefore sits above
+a $250$~\textmu rad operational threshold out to $20$--$70$~m and above the $1$~\textmu rad audit
+threshold out to $100$--$300$~m, making environmental wind sway a first-order site systematic
+alongside the anthropogenic moving sources of \citet{carlton2023}.
+
+Evaluating eq.~(\ref{eq:phase}) on a swaying tree also exposes two traps of approximation. First,
+freezing the moving source at the $\pi$ pulse misses the full flight integral by $27.7\%$ at $0.1$~m
+tip amplitude and $476\%$ at $1.0$~m \tagM\ \citep{papersway}, because the instrument's triangular
+response $\operatorname{sinc}^2(\pi f T)$ \citep{cheinet2008} still admits sway modes below
+$1/T = 1.37$~Hz (\S\ref{sec:read}). Second, in Cavendish's articulated oak rigs
+(\texttt{TASK-S6-30}, \texttt{TASK-S6-31}), wind sway shifts the gradiometer reading of a
+$1\,925$~kg tree at $8$~m by $4.322$~mrad against the still tree ($11.50$~mrad for the $6$-piece
+test rig at $6$~m), and locking interior joints so the tree pivots only as a rigid root lean misses
+the articulated per-piece closed form across $10$ gust shots by $8.211$~mrad \tagM. Meanwhile, the
+bound $B$ bounds the true first-mode signal by $1.34$--$3.22\times$ over $5$--$100$~m and decays as
+$d^{-3.98}$ in the far field, but extrapolating its far-field asymptote inside $\sim 10$~m
+over-predicts by $4.1\times$ at $3$~m and $15\times$ at $1.5$~m \tagM\ \citep{papersway}.
+
+\paragraph{Closed-form, scrub-deterministic kinematics.}
+To integrate eq.~(\ref{eq:phase}) without time-stepping drift or solver state, Cavendish separates
+atmospheric forcing from structural dynamics through two stateless primitives: \texttt{WindField}
+(\texttt{cav\_core::wind}, \texttt{TASK-S6-33}) and \texttt{Gait::Sway}
+(\texttt{cav\_sim::rig::sway}, \texttt{TASK-S6-30}). The \texttt{WindField::velocity(x, t)} trait
+takes a world position and scene instant \texttt{Time} by shared reference and is trait-compatible
+with future 3-D fluid solvers; its analytic implementation, \texttt{AnalyticWind}, combines a
+vertical mean profile (\texttt{LogLaw} $U(z)=(u_*/\kappa)\ln((z-d_0)/z_0)$ with $\kappa=0.40$, or
+\texttt{PowerLaw}, both vanishing identically at and below $z_\mathrm{ground}+d_0$) with $M$
+log-spaced gust harmonics ($128$ default across $0.002$--$4.0$~Hz, capped at $4\,096$). Each bin
+draws a keyed stratified frequency and phase via \texttt{cav\_core::cadence::keyed} and sets its
+amplitude by $3$-point Gauss--Legendre quadrature of the surface-layer Kaimal spectra
+\citep{kaimal1972,simiu2019}, $n S_u(n)/u_*^2 = 105 f/(1+33f)^{5/3}$ (with $17f/(1+9.5f)^{5/3}$
+lateral and $2f/(1+5.3f^{5/3})$ vertical, $f=n(z_\mathrm{ref}-d_0)/U_\mathrm{adv}$). Spatial
+coherence follows Taylor's frozen turbulence via a cancellation-free double-word delay
+\texttt{Time::add\_exact}$(-(\hat{\mathbf{d}}\cdot\mathbf{x})/U_\mathrm{adv})$ and Gaussian
+cross-wind wavenumbers ($\sigma_v=2.8$, matching Davenport lateral decay
+$c_y\approx\sqrt{2}\pi\sigma_v\approx 12.4$; \citealp{simiu2019}). Measured across $0.01$--$2.0$~Hz
+(\texttt{WND-2}), total longitudinal variance matches the closed-form Kaimal antiderivative to
+$1.515\times10^{-11}$ relative, single-seed $12$-band modal energy matches within $1.281\%$, and a
+$96$-seed Hann-windowed FFT periodogram ($8$~Hz, $T=2\,048$~s) matches within $2.30\%$ with
+$|\mathrm{corr}|\le 0.039$ (failing controls: white modal weights miss by $949.7\%$, and a wrong
+inertial exponent $1.0$ misses by $1\,747.6\%$) \tagM.
+
+Each articulated tree rig drives its joint rotations from \texttt{AnalyticWind} through a
+lumped-joint pseudo-rigid-body cantilever model \citep{howell2001} under \texttt{Gait::Sway} (stored
+boxed inside \texttt{Gait}, leaving \texttt{size\_of::<Gait>()} unchanged at $40$~bytes). Interior
+joints carry stiffness $k_i=E_i I_i/\ell_i$ while the root joint carries $k_0 = 2 E_0 I_0/\ell_0$,
+reflecting the clamp plane half a segment below the first joint. On a $7.0$~m oak cantilever
+($r=0.20$~m, $E=11$~GPa, $\rho=750$~kg\,m$^{-3}$), the doubled root spring achieves $O(N^{-2})$
+convergence against continuous Euler--Bernoulli theory: at $N=8$ pieces $f_1=4.34248$~Hz
+($-0.712\%$ of $4.37361$~Hz; $-0.179\%$ at $N=16$), at $N=6$ $f_2=26.25783$~Hz ($-4.20\%$ of
+$27.40898$~Hz), and with a $500$~kg crown tip mass at $N=8$ $f_1=2.14973$~Hz ($-0.543\%$ of
+$2.16147$~Hz), whereas $N=1$ misses by $-30.33\%$ and a uniform root spring $k_0=EI/\ell$ at $N=8$
+misses by $-11.137\%$ \tagM. To isolate the low-frequency sway modes from stiff optical segment
+modes without platform transcendentals, the flexibility-weighted mass matrix
+$F = L_K^{-1} M_\mathrm{rel} L_K^{-\mathsf{T}}$ ($\omega_r = 1/\sqrt{\mu_r}$) is diagonalised by a
+\texttt{max\_abs}-scaled cyclic threshold Jacobi solver using only IEEE-754 $+,-,\times,\div,\sqrt{\cdot}$
+($8.716\times10^{-14}$ relative frequency match and $3.908\times10^{-13}$ $M$-orthonormality across
+$F\sim 10^{\pm 160}$). Mean drag (with optional Vogel reconfiguration; \citealp{finnigan2000}) and
+linearised gusts project by 3-D virtual work onto the $R\le 64$ lowest modes through the
+stiffness-proportional single-degree-of-freedom response
+$H_r(\omega) = [(\omega_r^2 - \omega^2) + i\cdot 2\zeta_r\omega_r\omega]^{-1}$
+($\zeta_r = \zeta\,\omega_r/\omega_1$), split directly into cosine/sine quadrature without
+\texttt{atan2} ($1.020\times10^{-15}$ relative match to complex $H_r(\omega)$; dropping quadrature
+misses near resonance by $1\,430\%$) \tagM.
+
+Because every joint angle $q_j(t)$ is an analytic sum evaluated at exact continuous \texttt{Time}
+using portable modular phase reduction (\texttt{cav\_core::time::turns} and
+\texttt{cav\_core::trig}), the atom free-fall integrator reads smooth kinematics with zero
+stateful integration drift. Across $128$ instants spanning $[-50.25\text{~s}, \text{year } 33]$
+(\texttt{SWY-4}, \texttt{span=1000}) and $[-25\text{~s}, \text{year } 33]$ (\texttt{TRG-3(c)}),
+pose digests (\texttt{0xc2eeeedb35316b24} and \texttt{0xab0ea01da974914a}) and gradiometer
+contributions are $100\%$ bit-identical across forward, reverse and Fisher--Yates shuffled scrub
+orders and across $1,2,4$ worker threads, while \texttt{cav\_core::recipe::banned\_calls} reports
+zero platform transcendentals and zero \texttt{mul\_add} calls across \texttt{wind.rs},
+\texttt{sway.rs} and \texttt{tree.rs} \tagM. By contrast, naive $(n t)\bmod 1$ phase reduction at
+\texttt{span=1000} loses $1.295\times10^{-7}$~turns in the wind field and $3.933\times10^{-7}$~turns
+in the rig driver \tagM. On the $6$-piece $1\,925$~kg tree at $6$~m ($u_*=0.85$~m\,s$^{-1}$),
+full-flight \texttt{read::signal\_at} across $10$ gust shots agrees with $36$ independently moving
+Kuhn-tetrahedron \texttt{ExactBody} sources to $1.412\times10^{-13}$~rad ($1.990\times10^{-12}$~rad
+instantaneously) \tagM.
+
+\paragraph{Turned voxel and graded-density gravity integration.}
+To replace the uniform single-material library test tree ($32\,123.25$~kg total and $28\,659.8$~kg
+canopy when evaluated at uniform \texttt{"oak"} density $750$~kg\,m$^{-3}$), \texttt{TreeRigSpec}
+(\texttt{TASK-S6-31}) builds mass-exact broadleaf oaks from credited per-part entries in
+\texttt{scenes/materials.ron} (\texttt{"green oak"}, \texttt{"oak bark"}, \texttt{"oak branch"},
+\texttt{"oak foliage"}, pairwise CIE~1976 $\Delta E^*_{ab}\ge 22.3$, carrying longitudinal $E$, $\rho$
+and sway damping $\zeta$ alongside \texttt{poisson: None} so isotropic plate acoustics cannot
+mistake wood for an isotropic solid). Both trunk ($8$ pieces, $1\,470.0$~kg) and primary branches
+($10\times 3$ pieces, $400.0$~kg) derive their effective beam tapers directly from the mass-carrying
+voxel geometry ($\int\rho\pi r_\mathrm{eff}^2\,ds = m_\mathrm{part}$), while crown clusters within
+\texttt{near\_radius\_m} ($25$~m default) are emitted as explicit child bones carrying a positive
+radial-plus-vertical polynomial density field ($55.0$~kg, core-to-corner contrast $5.28\times$, total
+$1\,925.0$~kg to $<10^{-12}$~kg across near, straddling and far regimes).
+
+Each posed bone maps the vertical interferometer arm line into its local voxel frame,
+$\mathbf{d}=R^{\mathsf{T}}(\mathbf{p}-\mathbf{x})$ and $\hat{\mathbf{d}}_\mathrm{arm}=R^{\mathsf{T}}\hat{\mathbf{z}}$.
+Because standalone turned graded \texttt{BodySpec}s remain intentionally refused in Cavendish,
+\texttt{TASK-S6-31} adds \texttt{GradedCube::difference\_along} and
+\texttt{GradedCube::residual\_bound\_along} and wires \texttt{Rigged::graded\_ledger()} into the
+flight read: near cells ($<5$ sides) use the exact linear-density polyhedral kernel, intermediate
+cells use $4^3$ or $5^3$ Gauss--Legendre product rules, and far cells use dipole-plus-octupole
+moments, while \texttt{GradedLedger} bounds omitted degree-$\ge 2$ density curvature. At $8$~m
+under storm wind ($u_*=1.15$~m\,s$^{-1}$, \texttt{TRG-3(a)}), the $48$-bone graded oak matches an
+independent per-bone rotated-arm $4^3$ Gauss--Legendre leaf reference across $6$ gust instants to
+$3.553\times10^{-15}$~rad, and matches a continuous world-space polyhedral plus $2^3\times 5^3$
+degree-$2$ polynomial integral to $2.428\times10^{-8}$~rad, strictly inside the
+\texttt{GradedLedger} estimate of $9.177\times10^{-8}$~rad (unturned-to-turned seam
+$8.235\times10^{-17}$~rad) \tagM.
+
+\paragraph{Quadrupole-matched far-field crown folding and aerodynamic centre separation.}
+Beyond \texttt{near\_radius\_m}, explicit foliage bones are folded into their parent branch-tip
+bones ($48\to 38$ bones, respecting \texttt{MAX\_BONES=64}). A naive collapse into a wood-sized
+tip prism with wind drag applied at the mass centroid left a $7.48\times10^{-6}$~rad error at $35$~m
+for two physical reasons: wood carries $57\%$ of the limb-tip mass whereas foliage carries $92\%$
+of the wind drag area $0.43$~m higher in the \texttt{LogLaw} shear layer
+($c_\mathrm{aero}\ne\mathrm{bary}$), underestimating overturning torque by $\sim 8\%$; and collapsing
+the $1.20$~m wood-to-foliage separation and $1.58\times 1.58\times 1.10$~m crown cloud dropped
+$\sim 12$~kg\,m$^2$ of static quadrupole moment ($2.17\times10^{-6}$~rad at $35$~m) \tagM.
+Separating the aerodynamic centre of pressure (\texttt{SwayJointSpec::drag\_centre}) from the mass
+centroid and replacing the limb tip with \texttt{crown\_loaded\_envelope}---a principal-axis box
+aligned by a $2\times 2$ $+,-,\times,\div,\sqrt{\cdot}$ Jacobi solve in the vertical--radial
+meridian plane that matches monopole mass ($455.0$~kg branches plus foliage), dipole-shifted
+barycentre and all six second central quadrupole moments---reduces the folded ($38$-bone) vs
+all-explicit ($48$-bone) full-flight discrepancy across $8$ gust shots to
+$1.048\times10^{-7}$~rad ($0.105$~\textmu rad) at $35$~m and $1.165\times10^{-8}$~rad
+($0.012$~\textmu rad) at $60$~m, against $1.921\times10^{-3}$~rad if the $55$~kg foliage is
+omitted \tagM\ (Table~\ref{tab:sway-summary}).
+
+\begin{table}[tbp]\centering\scriptsize
+\caption{Measured verification and paired failing controls for wind forcing (\texttt{TASK-S6-33}),
+closed-form cantilever sway (\texttt{TASK-S6-30}) and procedural broadleaf rigs
+(\texttt{TASK-S6-31}). All numbers are from the respective slice test suites (\tagM).}
+\label{tab:sway-summary}
+\setlength{\tabcolsep}{4pt}
+\input{sections/tables/sway-summary}
+\end{table}
+
+\paragraph{Honest limitations and open allometry.}
+Three boundaries remain open. First, on the pre-registered $7.0$~m \texttt{sway\_oak()} rig,
+combining \citet{jenkins2003}'s $1\,470$~kg bole mass of a $40$~cm DBH mature hardwood with the
+$7.0$~m clear trunk box of \texttt{Structure::Tree} at green-oak density ($960$~kg\,m$^{-3}$,
+$11{:}5$ taper) forces a squat cylinder ($r_\mathrm{stem}=0.3546\to 0.1612$~m,
+$\mathrm{DBH}=63.7$~cm, aspect ratio $L/D=9.9$). That rig sways at $f_1=3.1596$~Hz
+($3.1505$~Hz folded, $0.289\%$ difference; $28.8\%$ below the $4.4354$~Hz 1-D tapered green-oak
+beam), stores only $55.9\%$ of its first-mode elastic strain energy in the stem ($44.1\%$ in the
+$10$ branches), and shifts by $21.4\%$ when stem $E$ is halved---failing all three pre-registered
+broadleaf criteria ($0.35\le f_1\le 1.80$~Hz from
+\citealp{baker1997,james2006,sellier2008,jackson2021}, $>85\%$ stem strain energy, and $>25\%$
+half-$E$ shift) \tagM. As a post-hoc (not pre-registered) check, spreading the same
+$1\,470 / 400 / 55$~kg over a $15.0$~m full-leader bole ($r_\mathrm{stem}=0.2422\to 0.1101$~m,
+$\mathrm{DBH}=46.1$~cm) gives $f_1=0.6499$~Hz ($99.4\%$ stem strain energy, $1.5\%$ below the
+$0.6599$~Hz 1-D $15.0$~m beam, $29.2\%$ half-$E$ shift) \tagM; the canonical reference choice
+($15.0$~m leader vs lighter $\sim 570$~kg $7.0$~m bole vs revised targets) remains open. Second,
+high-frequency GPU leaf, cloth and rope flutter is kept strictly zero-mean and perceptual in the
+vertex shader outside the gravity kernel: incoherent $3$~cm leaf flutter reads $35.2$~\textmu rad at
+$5$~m and $<1$~\textmu rad beyond $20$~m \tagM\ \citep{papersway}, audited through the
+displacement ledger rather than per-leaf geometry. Third, per-part material stiffness and density
+entries in \texttt{scenes/materials.ron} marked as recalled from secondary sources
+\citep{miles2009}, along with dynamic $1/240$~s implicit Featherstone joints, discrete elastic rods,
+cloth and two-way S14 fluid coupling, await empirical verification and slice implementation.

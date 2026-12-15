@@ -1,0 +1,29 @@
+% Summary table of measured figures and paired failing controls across TASK-S6-33 (wind),
+% TASK-S6-30 (Gait::Sway) and TASK-S6-31 (TreeRigSpec, turned graded reads and far-field folding).
+\begin{tabular}{@{}p{4.3cm}p{3.8cm}p{2.7cm}p{4.4cm}@{}}
+\toprule
+test / quantity & measured & criterion & paired failing control \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Analytic Kaimal wind field (\texttt{TASK-S6-33}, \texttt{cav\_core::wind})}} \\
+\midrule
+WND-1: 4\,096-query digest ($[-100.25\text{~s}, \text{yr } 33]$) & \texttt{0x020407ac8318b560}; 0~ulp at yr~33 dyadic period & bit-identical (scrub, 4 threads, \texttt{Time} splits) & naive $(n t)\bmod 1$ at \texttt{span=1000}: $1.295\times10^{-7}$~turns; stateful RNG fails scrub \\
+WND-2: Kaimal variance \& 12-band PSD ($0.01$--$2.0$~Hz) & var.\ rel.\ err.\ $1.515\times10^{-11}$; modal $1.281\%$; 96-seed FFT $2.30\%$; $|\mathrm{corr}|\le 0.039$ & var.\ $\le 10^{-8}$; PSD $\le 5\%$; $|\mathrm{corr}|\le 0.05$ & white weights: $949.7\%$; exponent $1.0$: $1\,747.6\%$ in $0.5$--$2.0$~Hz \\
+WND-3: Taylor advection \& cross-wind coherence & dyadic bit-exact; oblique $8.287\times10^{-15}$~m\,s$^{-1}$; lag $+40$ ($r=1.000$); $r(0.5\text{~m})=0.929$, $r(50\text{~m})=0.162$ & downwind $\le 10^{-12}$~m\,s$^{-1}$; $r(0.5)\ge 0.85$; $|r(50)|\le 0.25$ & $\kappa_u=0$ peaks at lag $0$; $\sigma_v=0$ leaves $r(50\text{~m})=1.000$ \\
+WND-4/5: shear, calm \& portable scan & exact $+0.0$ calm; shear $\le 10^{-14}$ rel.; 19 invalid refused; 0 banned calls & exact 0 calm; $\le 10^{-14}$; 0 banned calls & $\alpha=0$ fails monotonicity; snippet flags 3 banned calls \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Closed-form modal cantilever sway (\texttt{TASK-S6-30}, \texttt{cav\_sim::rig::sway})}} \\
+\midrule
+SWY-1: 7~m oak cantilever ($N=8$, $k_0=2EI/\ell$) & $f_1=4.34248$~Hz ($-0.712\%$); $f_2(N{=}6)=-4.20\%$; +500~kg tip $-0.543\%$; $M$-ortho $3.908\times10^{-13}$ & $f_1\le 1\%$; $f_2\le 5\%$; tip $\le 1\%$; ortho $\le 10^{-12}$ & $N=1$: $-30.33\%$; uniform $k_0=EI/\ell$ at $N=8$: $-11.137\%$ \\
+SWY-2: 6-piece 1\,925~kg tree at 6~m (10 gusts, $u_*=0.85$) & instant vs 36 Kuhn tets $1.990\times10^{-12}$~rad; flight \texttt{signal\_at} $1.412\times10^{-13}$~rad & $\le 10^{-10}$~rad across all 30 channels & rest tree (\texttt{Gait::Still}): $11.50$~mrad; rigid root lean ($q_{1..5}=0$): $8.211$~mrad \\
+SWY-3/4: calm, scrub, $H_r(\omega)$ & bit-exact \texttt{Still} at \texttt{scale=0}/calm; digest \texttt{0xc2eeeedb35316b24}; $H_r(\omega)$ $1.020\times10^{-15}$ rel. & bit-exact scrub/threads; $H_r(\omega)\le 10^{-12}$ & \texttt{scale=1}, $u_*=0.80$: $12.24$~mrad; $\mathrm{Im}(H_r)=0$: $1\,430\%$ near resonance; naive $f t$: $3.933\times10^{-7}$~turns \\
+SWY-5: niche size \& portable scan & \texttt{size\_of::<Gait>()}=40~B (0~B added); 35 invalid refused; 0 banned calls & $\le 48$~B; 0 banned calls & unboxed \texttt{SwaySpec}: 248~B; snippet flags 3 banned calls \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Broadleaf tree generator, graded reads \& crown folding (\texttt{TASK-S6-31}, \texttt{cav\_sim::rig::tree})}} \\
+\midrule
+TRG-1: 1\,470/400/55~kg split (48/41/38 bones) & 1\,470.0/400.0/55.0~kg (48 bones) \& 1\,470.0/455.0~kg (38 bones), $<10^{-12}$~kg; $5.28\times$ fol.\ contrast & $\le 10^{-9}$~kg; contrast $\ge 3\times$ & uniform-oak \texttt{Structure::Tree}: 32\,123.25~kg (canopy 28\,659.8~kg; rescaled canopy 1\,717.4~kg) \\
+TRG-2: materials \& 7.0~m squat bole vs 15.0~m leader & $\Delta E^*_{ab}\ge 22.3$; $2\times E\to\sqrt{2}$ ($0.00$ err); near/far $\Delta f_1=0.289\%$; \emph{7~m miss:} $f_1=3.1596$~Hz, 55.9\% stem PE; \emph{15~m post-hoc:} $0.6499$~Hz, 99.4\% PE & $0.35\le f_1\le 1.80$~Hz; stem PE $>85\%$; $\Delta f_1\le 1\%$ & 7~m bare dry cylinder $4.342$~Hz; 7~m half-$E$ shift $21.4\%$ (\emph{failed} $>25\%$; 15~m post-hoc: $29.2\%$) \\
+TRG-3(a): turned graded foliage at 8~m ($u_*=1.15$) & vs $4^3$ GL ref $3.553\times10^{-15}$~rad; vs $2^3{\times}5^3$ poly $2.428\times10^{-8}\le 9.177\times10^{-8}$~rad ledger & $\le 10^{-12}$~rad vs GL ref; error $\le$ ledger & \texttt{scale=0}: $4.322$~mrad; \texttt{seed\^{}1}: $1.672$~mrad \\
+TRG-3(b,c): far folding \& scrub/thread identity & 35~m: $1.048\times10^{-7}$~rad ($0.105$~\textmu rad); 60~m: $1.165\times10^{-8}$~rad; digest \texttt{0xab0ea01da974914a} (1/2/4 thr.) & 35~m $\le 1$~\textmu rad; 60~m $\le 0.1$~\textmu rad; bit-identical & dropping 55~kg foliage at 35~m: $1.921\times10^{-3}$~rad ($1\,921$~\textmu rad) \\
+TRG-4/5: bounds, schemas \& portable scan & 66/68 bones refused vs \texttt{MAX\_BONES}=64; 17 invalid refused; 0 banned calls & 0 banned calls; round-trips exact & 56-bone controls pass; snippet flags 3 banned calls \\
+\bottomrule
+\end{tabular}
