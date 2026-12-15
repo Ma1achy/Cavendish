@@ -56,6 +56,12 @@ impl AudioHost {
             self.stop();
             return &self.state;
         }
+        if rung == QualityRung::R4 {
+            self.state = AudioHostState::Unavailable {
+                reason: "R4 full traced propagation is native-only (R0..R3 on web)".to_owned(),
+            };
+            return &self.state;
+        }
         self.state = AudioHostState::Unavailable {
             reason: "browser AudioWorklet host lands in TASK-S31-09".to_owned(),
         };

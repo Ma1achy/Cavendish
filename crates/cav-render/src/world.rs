@@ -2719,6 +2719,12 @@ impl WorldPipelines {
 pub struct WorldGpu {
     /// The light volume's fetch group, when the frame has one ([`Self::set_light`]).
     light: Option<wgpu::BindGroup>,
+    /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
+    haze_cores: Vec<crate::haze::HazeCore>,
+    /// World grid origin in metres for [`Self::haze_cores`] (`TASK-S21-23`).
+    haze_grid_origin: cav_core::Vec3,
+    /// Finest clipmap cell side in metres for [`Self::light`] (`TASK-S21-23`).
+    haze_cell0_m: Option<f32>,
     caps: GpuCaps,
     world: u64,
     meshes: HashMap<ChunkKey, GpuMesh>,
@@ -3023,6 +3029,54 @@ impl WorldGpu {
     /// picture is what it was without the volume). From [`crate::light_volume::LightVolume::fetch_group`].
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.light = group;
+        if self.light.is_none() {
+            self.haze_cores.clear();
+            self.haze_cell0_m = None;
+        }
+    }
+
+    /// Attaches `volume` (both its S21-10 fetch group and its S21-23 analytic near-field haze
+    /// cores and finest cell size) at `grid_origin`, or clears both when `None`.
+    pub fn set_light_volume(
+        &mut self,
+        volume: Option<&crate::light_volume::LightVolume>,
+        grid_origin: cav_core::Vec3,
+    ) {
+        self.set_light(volume.map(|v| v.fetch_group().clone()));
+        if let Some(v) = volume {
+            self.haze_cores = v.haze_cores().to_vec();
+            self.haze_grid_origin = grid_origin;
+            self.haze_cell0_m = Some(crate::light_volume::cell_metres(v.pitch(), 0) as f32);
+        }
+    }
+
+    /// Overrides the analytic near-field haze cores and finest clipmap cell size paired with
+    /// [`Self::set_light`] (`TASK-S21-23`).
+    pub fn set_haze_cores(
+        &mut self,
+        grid_origin: cav_core::Vec3,
+        cell0_m: f32,
+        cores: Vec<crate::haze::HazeCore>,
+    ) {
+        self.haze_grid_origin = grid_origin;
+        self.haze_cell0_m = Some(cell0_m.max(1.0e-3));
+        self.haze_cores = cores;
+    }
+
+    pub(crate) fn light_group(&self) -> Option<&wgpu::BindGroup> {
+        self.light.as_ref()
+    }
+
+    pub(crate) fn haze_cores(&self) -> &[crate::haze::HazeCore] {
+        &self.haze_cores
+    }
+
+    pub(crate) fn haze_grid_origin(&self) -> cav_core::Vec3 {
+        self.haze_grid_origin
+    }
+
+    pub(crate) fn haze_cell0_m(&self) -> f32 {
+        self.haze_cell0_m.unwrap_or(0.5)
     }
 
     /// Sets the visual-only wind uniform state and per-material sway rules (`TASK-S6-34`) for the
@@ -3289,6 +3343,9 @@ impl WorldGpu {
             id: self.id,
             handover_options: self.handover_options,
             light: self.light.take(),
+            haze_cores: std::mem::take(&mut self.haze_cores),
+            haze_grid_origin: self.haze_grid_origin,
+            haze_cell0_m: self.haze_cell0_m,
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),

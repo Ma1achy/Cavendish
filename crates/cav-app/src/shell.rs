@@ -113,7 +113,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "audio",
-        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio r2` opens `R2` occluded and diffracted sound, `audio r3` opens `R3` late reverberation, `audio off` (or `audio r0`) stops it",
+        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio r2` opens `R2` occluded and diffracted sound, `audio r3` opens `R3` late reverberation and 256-ray echoes, `audio r4` opens `R4` full traced propagation (native), `audio off` (or `audio r0`) stops it",
     ),
     ("tab", "the right-hand panel's tab: `tab inspector`, `tab readings` or `tab probe`"),
     (
@@ -1646,11 +1646,16 @@ impl Shell {
                     self.sync_audio();
                     Ok(self.audio.state().summary())
                 }
+                ["r4"] => {
+                    self.audio.start_rung(cav_audio::QualityRung::R4);
+                    self.sync_audio();
+                    Ok(self.audio.state().summary())
+                }
                 ["off" | "r0"] => {
                     self.audio.stop();
                     Ok(self.audio.state().summary())
                 }
-                _ => Err(format!("`{line}`: audio <on|r1|r2|r3|off|r0|status>")),
+                _ => Err(format!("`{line}`: audio <on|r1|r2|r3|r4|off|r0|status>")),
             };
             match &outcome {
                 Ok(said) => self.engine.note(Level::Info, Subsystem::App, said.clone()),
