@@ -696,6 +696,7 @@ struct SkyAtmosphereState {
     aerial_bind_group: wgpu::BindGroup,
     last_key: Option<LutCacheKey>,
     last_aerial_cam: Option<AerialCamKey>,
+    last_aerial_uniform: Option<AerialUniform>,
     atmo_fault: u32,
 }
 
@@ -769,6 +770,15 @@ impl SkyGpu {
             return None;
         }
         self.atmosphere_state.as_ref().map(|a| &a.aerial_bind_group)
+    }
+
+    /// Most recent `AerialUniform` uploaded for surface aerial perspective when active.
+    #[must_use]
+    pub(crate) fn aerial_uniform(&self) -> Option<AerialUniform> {
+        if self.sky.mode != SkyMode::Atmosphere {
+            return None;
+        }
+        self.atmosphere_state.as_ref().and_then(|a| a.last_aerial_uniform)
     }
 
     /// Uploads [`SkyUniform`] / [`AerialUniform`] and, in [`SkyMode::Atmosphere`], encodes the LUT
@@ -876,6 +886,7 @@ impl SkyGpu {
                     aerial_bind_group,
                     last_key: None,
                     last_aerial_cam: None,
+                    last_aerial_uniform: None,
                     atmo_fault: 0,
                 });
             }
@@ -924,7 +935,10 @@ impl SkyGpu {
                     self.sky.aerial_fault,
                 );
                 tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
+                atmo.last_aerial_uniform = Some(au);
                 bytes_uploaded += size_of::<AerialUniform>() as u64;
+            } else {
+                atmo.last_aerial_uniform = None;
             }
         }
 
