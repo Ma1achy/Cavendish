@@ -16,15 +16,16 @@ use std::sync::Arc;
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticWorld, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
-    BinauralSpatialiser, ControlTick, DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS,
-    DEFAULT_OCCLUSION_RING_RADIUS_M, DEFAULT_PROBE_SPACING_M, DEFAULT_RAMP_SAMPLES, DelayKind,
-    DiffractionParams, EAR_BANDS, ECHO_FAN_RAYS, EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation,
-    HrtfSet, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig,
-    ProbeTraceConfig, QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource,
-    SourceParams, TickSnapshot,
+    AIR_DENSITY_KG_M3, AcousticWorld, AudibilityConfig, AudibilityItemInput, AudioError, BLOCK_LEN,
+    BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser, ControlTick,
+    DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS, DEFAULT_OCCLUSION_RING_RADIUS_M,
+    DEFAULT_PROBE_SPACING_M, DEFAULT_RAMP_SAMPLES, DelayKind, DiffractionParams, EAR_BANDS, ECHO_FAN_RAYS,
+    EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation, HrtfSet, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS,
+    MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig, ProbeTraceConfig, QualityRung,
+    RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceCutConfig, SourceCutResult,
+    SourceParams, SourceTree, SourceTreeError, TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
-    default_hrtf_set,
+    cull_audibility, default_hrtf_set,
     echo::{trace_echo_fan, trace_echo_taps_for_source},
     listener_local_direction,
     occlusion::trace_occlusion_and_diffraction,
@@ -287,6 +288,13 @@ pub struct DirectConfig {
     /// Flag gating `R4` diffracted early-reflection paths around foreground barriers (`false`
     /// default; active only when `rung == QualityRung::R4 && enable_r4_diffraction_paths`).
     pub enable_r4_diffraction_paths: bool,
+    /// Whether fixed-point integer audibility culling (`TASK-S31-08`, `docs/research/audio.md` §7)
+    /// silences sources below threshold / masking floor before `R2`–`R4` ray tracing (`false`
+    /// default).
+    pub enable_audibility_culling: bool,
+    /// Threshold and integer masking-floor configuration used when `enable_audibility_culling` is
+    /// `true`.
+    pub audibility: AudibilityConfig,
 }
 
 impl Default for DirectConfig {
@@ -311,6 +319,8 @@ impl Default for DirectConfig {
             echo_max_dist_m: DEFAULT_ECHO_MAX_DIST_M,
             min_echo_delay_s: 0.0,
             enable_r4_diffraction_paths: false,
+            enable_audibility_culling: false,
+            audibility: AudibilityConfig::default(),
         }
     }
 }
@@ -379,6 +389,14 @@ impl DirectConfig {
                 value: self.min_echo_delay_s,
             });
         }
+        if let Err(err) = self.audibility.validate() {
+            return match err {
+                SourceTreeError::InvalidCutConfig { field, value } => {
+                    Err(AudioError::InvalidAirMedium { field, value })
+                }
+                _ => Err(AudioError::InvalidAirMedium { field: "audibility", value: 0.0 }),
+            };
+        }
         match self.distance_law {
             DistanceGainLaw::PhysicalPressurePa { full_scale_pa } => {
                 if !(full_scale_pa.is_finite() && full_scale_pa > 0.0) {
@@ -430,6 +448,7 @@ pub struct DirectModel {
     hrtf: Option<Arc<HrtfSet>>,
     world: Option<Arc<AcousticWorld>>,
     probe_field: Option<Arc<ProbeField>>,
+    source_tree: Option<Arc<SourceTree>>,
     diffuse_send: f64,
 }
 
@@ -440,6 +459,7 @@ impl PartialEq for DirectModel {
             && self.diffuse_send == other.diffuse_send
             && self.world.as_ref().map(Arc::as_ptr) == other.world.as_ref().map(Arc::as_ptr)
             && self.probe_field.as_ref().map(Arc::as_ptr) == other.probe_field.as_ref().map(Arc::as_ptr)
+            && self.source_tree.as_ref().map(Arc::as_ptr) == other.source_tree.as_ref().map(Arc::as_ptr)
     }
 }
 
@@ -461,7 +481,7 @@ impl DirectModel {
                 None
             }
         };
-        Ok(Self { config, hrtf, world: None, probe_field: None, diffuse_send: 0.0 })
+        Ok(Self { config, hrtf, world: None, probe_field: None, source_tree: None, diffuse_send: 0.0 })
     }
 
     /// Validates `config` and constructs a [`DirectModel`] bound to an [`AcousticWorld`] for `R2`
@@ -490,7 +510,14 @@ impl DirectModel {
         if let SpatialMode::AmbisonicDirect(order) = config.spatial_mode {
             crate::AmbisonicDecoder::fit_from_hrtf(&hrtf, order, crate::DEFAULT_SH_RIDGE_LAMBDA)?;
         }
-        Ok(Self { config, hrtf: Some(hrtf), world: None, probe_field: None, diffuse_send: 0.0 })
+        Ok(Self {
+            config,
+            hrtf: Some(hrtf),
+            world: None,
+            probe_field: None,
+            source_tree: None,
+            diffuse_send: 0.0,
+        })
     }
 
     /// Attaches or replaces the [`AcousticWorld`] used in [`QualityRung::R2`] and
@@ -522,6 +549,40 @@ impl DirectModel {
     #[must_use]
     pub fn probe_field(&self) -> Option<&Arc<ProbeField>> {
         self.probe_field.as_ref()
+    }
+
+    /// Attaches or replaces the world-snapped [`SourceTree`].
+    #[must_use]
+    pub fn with_source_tree(mut self, tree: Arc<SourceTree>) -> Self {
+        self.source_tree = Some(tree);
+        self
+    }
+
+    /// Replaces or clears the attached [`SourceTree`] in place.
+    pub fn set_source_tree(&mut self, tree: Option<Arc<SourceTree>>) {
+        self.source_tree = tree;
+    }
+
+    /// Attached [`SourceTree`], if any.
+    #[must_use]
+    pub fn source_tree(&self) -> Option<&Arc<SourceTree>> {
+        self.source_tree.as_ref()
+    }
+
+    /// Evaluates the attached [`SourceTree`]'s world-snapped unshadowed cut at `listener_pos`.
+    ///
+    /// # Errors
+    /// Propagates [`SourceTreeError`] if `cut_config` is invalid.
+    pub fn evaluate_source_tree_cut(
+        &self,
+        listener_pos: Vec3,
+        cut_config: &SourceCutConfig,
+    ) -> Result<Option<SourceCutResult>, SourceTreeError> {
+        let Some(tree) = self.source_tree.as_deref() else {
+            return Ok(None);
+        };
+        let air = if self.config.enable_air_absorption { Some(&self.config.air) } else { None };
+        tree.evaluate_cut(listener_pos, cut_config, air, self.config.air.sound_speed_m_s()).map(Some)
     }
 
     /// Builds and attaches a [`ProbeField`] over `bounds` from the attached [`AcousticWorld`].
@@ -709,7 +770,39 @@ impl DirectModel {
         };
         let mid_pose_tick = listener_poses[BLOCKS_PER_TICK / 2];
         let mid_time_tick = knot_times[BLOCKS_PER_TICK / 2];
-        let echo_fan = if matches!(self.config.rung, QualityRung::R3 | QualityRung::R4)
+
+        let kept_sources: Option<Vec<bool>> = if self.config.enable_audibility_culling {
+            let mut items = Vec::with_capacity(sources.len());
+            for src in sources {
+                let sp = source_pose_at(src, mid_time_tick);
+                let d = (sp.position - mid_pose_tick.position).length();
+                let factor = match src.gain_law() {
+                    GainLaw::FreeField => 1.0,
+                    GainLaw::GroundPlane => 4.0,
+                };
+                let ear = src.ear_power_watts();
+                let band_power_watts = std::array::from_fn(|b| ear[b] * factor);
+                items.push(AudibilityItemInput {
+                    band_power_watts,
+                    distance_m: d,
+                    tl_lower_bound_db: [0.0; EAR_BANDS],
+                });
+            }
+            cull_audibility(
+                &items,
+                &self.config.air,
+                self.config.enable_air_absorption,
+                &self.config.audibility,
+            )
+            .ok()
+            .map(|r| r.kept)
+        } else {
+            None
+        };
+        let any_audible = kept_sources.as_ref().is_none_or(|k| k.iter().any(|&v| v));
+
+        let echo_fan = if any_audible
+            && matches!(self.config.rung, QualityRung::R3 | QualityRung::R4)
             && self.config.enable_echo_fan
             && self.config.max_echo_taps > 0
             && let Some(world) = self.world.as_deref()
@@ -727,7 +820,14 @@ impl DirectModel {
             None
         };
 
-        for src in sources {
+        for (src_idx, src) in sources.iter().enumerate() {
+            if kept_sources.as_ref().is_some_and(|k| !k[src_idx]) {
+                total_stats.culled_sources += 1;
+                let mut culled_params = SourceParams::unity(src.id());
+                culled_params.gain = 0.0;
+                source_params.push(culled_params);
+                continue;
+            }
             let mut centre_delays = [0.0; BLOCKS_PER_TICK + 1];
             let mut centre_rates = [0.0; BLOCKS_PER_TICK + 1];
             let mut itd_samples = [0.0; BLOCKS_PER_TICK + 1];

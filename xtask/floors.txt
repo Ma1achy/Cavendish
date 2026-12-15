@@ -344,7 +344,9 @@
 # +4 quick in cav-audio + 1 in cav::cli: quick 2131 + 5 = 2136.
 # TASK-S21-23 (volumetric lamp haze from S21-10 light volume + analytic atan cores, T-HAZE1):
 # +5 quick in cav-render: quick 2136 + 5 = 2141.
-quick 2141
+# TASK-S31-08 (acoustic source tree: integer fixed-point octree summaries, cut, audibility culling, SA-12):
+# +4 quick in cav-audio: quick 2141 + 4 = 2145.
+quick 2145
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
