@@ -510,6 +510,12 @@ pub struct LookSpec {
     /// colour maps bit-for-bit identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sun_shadows: bool,
+    /// Cloud layer (`TASK-S21-34`..`S21-38`, `docs/research/atmosphere.md` §6): quantized 2-D
+    /// voxel-cell cloud shell on the sky dome (C1) and projected ground shadow along the sun
+    /// direction. Off in the data look, allocating zero cloud GPU bytes and keeping colour maps
+    /// bit-for-bit identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clouds: bool,
     /// Volumetric haze around lamps from the light volume (`TASK-S21-23`;
     /// `docs/research/bloom-and-post.md` §5): a half-resolution ray march through the S21-10
     /// clipmap integrating `σ_s E(x) / 4π` with the nearest emitters' cores added analytically
@@ -542,6 +548,7 @@ impl LookSpec {
             sky: false,
             aerial_perspective: false,
             sun_shadows: false,
+            clouds: false,
             haze: false,
             post: None,
             visual_sway: false,
@@ -559,6 +566,7 @@ impl LookSpec {
             sky: true,
             aerial_perspective: true,
             sun_shadows: true,
+            clouds: true,
             haze: true,
             post: Some(PostSpec::beauty()),
             visual_sway: true,
@@ -575,13 +583,14 @@ impl LookSpec {
             && !self.sky
             && !self.aerial_perspective
             && !self.sun_shadows
+            && !self.clouds
             && !self.haze
             && !self.visual_sway
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 10] {
+    pub fn layers(&self) -> [Layer; 11] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
@@ -591,6 +600,7 @@ impl LookSpec {
             Layer { name: "sky", on: self.sky, shifts_colours: false },
             Layer { name: "aerial_perspective", on: self.aerial_perspective, shifts_colours: true },
             Layer { name: "sun_shadows", on: self.sun_shadows, shifts_colours: true },
+            Layer { name: "clouds", on: self.clouds, shifts_colours: true },
             Layer { name: "haze", on: self.haze, shifts_colours: true },
             Layer { name: "post", on: post_active, shifts_colours: post_active },
             Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
@@ -701,7 +711,7 @@ mod tests {
         let beauty_json = serde_json::to_string(&LookSpec::beauty()).unwrap();
         assert!(
             beauty_json.starts_with(
-                r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true,"aerial_perspective":true,"sun_shadows":true,"haze":true,"post":"#
+                r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true,"aerial_perspective":true,"sun_shadows":true,"clouds":true,"haze":true,"post":"#
             ),
             "{beauty_json}"
         );
@@ -714,6 +724,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&aerial_only).unwrap(), r#"{"aerial_perspective":true}"#);
         let shadow_only = LookSpec { sun_shadows: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&shadow_only).unwrap(), r#"{"sun_shadows":true}"#);
+        let clouds_only = LookSpec { clouds: true, ..LookSpec::data() };
+        assert_eq!(serde_json::to_string(&clouds_only).unwrap(), r#"{"clouds":true}"#);
         let haze_only = LookSpec { haze: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&haze_only).unwrap(), r#"{"haze":true}"#);
     }
@@ -726,6 +738,7 @@ mod tests {
             LookSpec { sky: true, ..LookSpec::data() },
             LookSpec { aerial_perspective: true, ..LookSpec::data() },
             LookSpec { sun_shadows: true, ..LookSpec::data() },
+            LookSpec { clouds: true, ..LookSpec::data() },
             LookSpec { haze: true, ..LookSpec::data() },
             LookSpec {
                 daylight: true,
@@ -954,6 +967,7 @@ mod tests {
         assert!(!beauty_badge.contains("sky"), "{beauty_badge}");
         assert!(beauty_badge.contains("aerial_perspective"), "{beauty_badge}");
         assert!(beauty_badge.contains("sun_shadows"), "{beauty_badge}");
+        assert!(beauty_badge.contains("clouds"), "{beauty_badge}");
         assert!(beauty_badge.contains("haze"), "{beauty_badge}");
         assert!(beauty_badge.contains("post"), "{beauty_badge}");
         assert_eq!(LookSpec::beauty().badge(false), None);
@@ -961,11 +975,13 @@ mod tests {
         let sky_only = LookSpec { sky: true, ..LookSpec::data() };
         assert!(!sky_only.is_data() && !sky_only.shifts_colours());
         assert_eq!(sky_only.badge(true), None);
-        // Control: daylight, sun_shadows and haze shift surface colours and turn the badge on.
+        // Control: daylight, sun_shadows, clouds and haze shift surface colours and turn the badge on.
         let daylight_only = LookSpec { daylight: true, ..LookSpec::data() };
         assert!(daylight_only.shifts_colours() && daylight_only.badge(true).is_some());
         let shadows_only = LookSpec { sun_shadows: true, ..LookSpec::data() };
         assert!(shadows_only.shifts_colours() && shadows_only.badge(true).is_some());
+        let clouds_only = LookSpec { clouds: true, ..LookSpec::data() };
+        assert!(clouds_only.shifts_colours() && clouds_only.badge(true).is_some());
         let haze_only = LookSpec { haze: true, ..LookSpec::data() };
         assert!(haze_only.shifts_colours() && haze_only.badge(true).is_some());
     }

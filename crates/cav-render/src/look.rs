@@ -46,6 +46,10 @@ pub struct ResolvedLook {
     /// 3-level coarse occupancy volume (`TASK-S21-03`, [`crate::sun_shadow`]): only in a lit
     /// (`Shaded`) draw and a look with `sun_shadows` on.
     pub sun_shadows: bool,
+    /// Whether the cloud layer (`TASK-S21-34`, [`crate::clouds`]) renders on the sky dome and
+    /// casts projected ground shadows onto shaded world surfaces: only in a lit (`Shaded`) draw
+    /// and a look with `clouds` on.
+    pub clouds: bool,
     /// Whether volumetric haze around glowing emitters from the S21-10 light volume is active
     /// (`TASK-S21-23`, [`crate::haze`]): only in a lit (`Shaded`) draw and a look with `haze` on.
     pub haze: bool,
@@ -77,6 +81,7 @@ impl ResolvedLook {
             sky: key_light && look.sky,
             aerial_perspective: key_light && look.aerial_perspective,
             sun_shadows: key_light && look.sun_shadows,
+            clouds: key_light && look.clouds,
             haze: key_light && look.haze,
             post,
             visual_sway: look.visual_sway,
@@ -118,6 +123,7 @@ pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<St
             || r.daylight
             || r.aerial_perspective
             || r.sun_shadows
+            || r.clouds
             || r.haze
             || post_on)
     {
@@ -168,6 +174,7 @@ mod tests {
             assert!(!r.sky, "{style:?}");
             assert!(!r.aerial_perspective, "{style:?}");
             assert!(!r.sun_shadows, "{style:?}");
+            assert!(!r.clouds, "{style:?}");
             assert!(!r.haze, "{style:?}");
             assert!(!r.visual_sway, "{style:?}");
             assert_eq!(r.post, None, "{style:?}");
@@ -196,6 +203,9 @@ mod tests {
         let mut shadows_only = v.clone();
         shadows_only.look = Some(LookSpec { sun_shadows: true, ..LookSpec::data() });
         assert!(badge(&shadows_only, &scene, true).is_some(), "sun shadows shift surface colours");
+        let mut clouds_only = v.clone();
+        clouds_only.look = Some(LookSpec { clouds: true, ..LookSpec::data() });
+        assert!(badge(&clouds_only, &scene, true).is_some(), "clouds shift surface colours");
         let mut haze_only = v.clone();
         haze_only.look = Some(LookSpec { haze: true, ..LookSpec::data() });
         assert!(badge(&haze_only, &scene, true).is_some(), "volumetric haze shifts colours");
@@ -381,6 +391,23 @@ mod tests {
         let only_shadows = LookSpec { sun_shadows: true, ..LookSpec::data() };
         let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_shadows));
         assert!(r.sun_shadows && !r.daylight && !r.sky && !r.aerial_perspective && !r.emitter_light);
+    }
+
+    /// TASK-S21-34: clouds resolve on in the beauty look's shaded style only, behind their own
+    /// `clouds` field. Control: the data look, non-shaded styles, and a look with only `sky` on
+    /// resolve `clouds` to `false`.
+    #[test]
+    fn clouds_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).clouds);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).clouds);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).clouds, "{style:?}");
+        }
+        let only_sky = LookSpec { sky: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_sky)).clouds);
+        let only_clouds = LookSpec { clouds: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_clouds));
+        assert!(r.clouds && !r.daylight && !r.sky && !r.sun_shadows && !r.emitter_light);
     }
 
     /// TASK-S21-23: volumetric haze resolves on in the beauty look's shaded style only, behind its

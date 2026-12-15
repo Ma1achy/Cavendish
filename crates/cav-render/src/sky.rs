@@ -54,10 +54,11 @@ const SKY_DOME_ROW_45: u32 = 85;
 /// `lat_horiz` (`SKY_HORIZ_BLEND` in `sky.wgsl`).
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
-/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` + `sky.wgsl`).
+/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` +
+/// `clouds_c1.wgsl` + `sky.wgsl`).
 #[must_use]
 pub fn shader_source() -> &'static str {
-    concat!(include_str!("tone.wgsl"), "\n", include_str!("sky.wgsl"))
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("clouds_c1.wgsl"), "\n", include_str!("sky.wgsl"))
 }
 
 /// Which sky-dome radiance model [`Sky`] evaluates when [`crate::look::ResolvedLook::sky`] is on.
@@ -526,6 +527,8 @@ impl SkyUniform {
 #[derive(Debug)]
 pub struct SkyPipelines {
     layout: wgpu::BindGroupLayout,
+    clouds_layout: wgpu::BindGroupLayout,
+    clouds_dummy: crate::clouds::CloudsSkyDummy,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -569,9 +572,11 @@ impl SkyPipelines {
                 },
             ],
         });
+        let clouds_layout = crate::clouds::sky_layout(device);
+        let clouds_dummy = crate::clouds::CloudsSkyDummy::new(gpu, &clouds_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&clouds_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -605,7 +610,13 @@ impl SkyPipelines {
             multiview_mask: None,
             cache: None,
         });
-        Self { layout, pipeline }
+        Self { layout, clouds_layout, clouds_dummy, pipeline }
+    }
+
+    /// `@group(1)` bind-group layout for C1 clouds (`clouds_c1.wgsl`).
+    #[must_use]
+    pub fn clouds_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.clouds_layout
     }
 }
 
@@ -935,8 +946,14 @@ impl SkyGpu {
     }
 
     /// Draws the fullscreen sky triangle at Reversed-Z `depth == 0.0` (`CompareFunction::Equal`)
-    /// into `pass`. Must be called after [`Self::prepare`].
-    pub(crate) fn draw<'a>(&'a self, pipelines: &'a SkyPipelines, pass: &mut wgpu::RenderPass<'a>) {
+    /// into `pass` with an optional C1 clouds `@group(1)` bind group (`pipelines.clouds_dummy`
+    /// when `None`). Must be called after [`Self::prepare`].
+    pub(crate) fn draw_with_clouds<'a>(
+        &'a self,
+        pipelines: &'a SkyPipelines,
+        pass: &mut wgpu::RenderPass<'a>,
+        clouds_sky: Option<&'a wgpu::BindGroup>,
+    ) {
         let Some(u_state) = &self.uniform_state else { return };
         let bind_group = match (self.sky.mode, &self.atmosphere_state) {
             (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
@@ -944,6 +961,7 @@ impl SkyGpu {
         };
         pass.set_pipeline(&pipelines.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        pass.set_bind_group(1, clouds_sky.unwrap_or(&pipelines.clouds_dummy.bind_group), &[]);
         pass.draw(0..3, 0..1);
     }
 }

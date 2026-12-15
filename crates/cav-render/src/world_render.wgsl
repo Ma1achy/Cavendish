@@ -142,6 +142,9 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     if w.params.z > 0.5 && sun_shadow_is_on() {
         sun_vis = sun_shadow_visibility(pos, normal, cell_m);
     }
+    if w.params.z > 0.5 && cloud_shadow_is_on() {
+        sun_vis = sun_vis * cloud_shadow_visibility(pos);
+    }
     var colour = shade_ao_shadowed(base, normal, occlusion, sun_vis);
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
