@@ -300,17 +300,19 @@ fn gpu_vsw_3_inflated_bounds_and_one_px_flutter_fade() {
     };
     world_frame.chunks.insert(key, cells);
 
-    // Position camera facing +Y at [4.0, 4.0, 4.0] and step `target[0]` outward along X until the
-    // uninflated `[0..8, 0..8, 0..8]` chunk exits the frustum by <= 0.05 m (inside `inflate = 0.30`).
+    // Step `v.target` laterally along `cam0.right` until the uninflated `[0..8, 0..8, 0..8]` chunk
+    // exits the left frustum edge by <= 0.05 m (inside `inflate = 0.30`).
     let mut v = ViewSpec::framing(&dev::void(), NamedView::South, Projection::Perspective, DrawStyle::Flat);
     v.yaw = 0.0;
     v.pitch = 0.0;
     v.distance = 20.0;
+    v.target = [4.0, 4.0, 4.0];
     let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
+    let lateral = Camera::new(&v, aspect).right;
     let side = grid.chunk_side() as f32;
     let mut found_boundary = None;
-    for step in 0..1000u32 {
-        v.target = [4.0 + f64::from(step) * 0.05, 4.0, 4.0];
+    for step in 0..2000u32 {
+        v.target = (Vec3::new(4.0, 4.0, 4.0) + lateral * (f64::from(step) * 0.05)).to_array();
         let cam = Camera::new(&v, aspect);
         let planes = frustum_planes(&cam.view_proj).map(|p| p.map(|x| x as f32));
         let lo_rel = (grid.chunk_box(key).lo - cam.origin).to_f32();
