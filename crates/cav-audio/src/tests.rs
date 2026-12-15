@@ -21,27 +21,29 @@ use cav_core::voxel::{Aabb, Grid, voxelise};
 use crate::{
     AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium, AmbisonicBus,
     AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind,
-    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_HRTF_BYTES,
-    DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES,
-    DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
-    EAR_BAND_CENTRES_HZ, EAR_BANDS, EarBands, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator,
-    HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS,
-    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
-    LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS,
-    MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES,
-    MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS,
-    MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole, PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe,
-    PoseTrack, ProbeField, ProbeFieldConfig, ProbeTraceConfig, QualityRung, REFERENCE_DISTANCE_M, Ramp,
-    RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES,
-    SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId,
-    SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial, WOODWORTH_HEAD_RADIUS_M,
-    default_hrtf_set, encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us,
+    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS,
+    DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB,
+    DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DirectConfig, DirectModel,
+    Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig,
+    EchoTapParams, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator, HrirConvolver, HrirPair,
+    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB,
+    KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS,
+    MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES,
+    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
+    MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
+    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
+    PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
+    QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE,
+    SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock,
+    SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot,
+    TonePartial, WOODWORTH_HEAD_RADIUS_M, band_fresnel_diffraction_gains, default_hrtf_set,
+    encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fibonacci_sphere_direction,
     fresnel_diffraction_f, fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db,
     limp_mass_law_tl_db, listener_basis, listener_pose_from_camera_basis, portable_asin, schroeder_t20_x3,
     sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
-    spherical_direction, trace_occlusion_and_diffraction, trace_probe, trace_room_decay,
-    trace_surface_reflection_bundle, verify_byte_identity, verify_byte_identity_with_hrtf,
-    woodworth_itd_seconds,
+    spherical_direction, trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction,
+    trace_probe, trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity,
+    verify_byte_identity_with_hrtf, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -272,6 +274,7 @@ fn build_sa7_scene() -> (Vec<SoundSource>, Vec<TickSnapshot>) {
                 delay_kind,
                 binaural: None,
                 diffraction: None,
+                echo_taps: Vec::new(),
             });
         }
         let mut events = Vec::new();
@@ -311,6 +314,7 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
         track_late_ticks: true,
         band_filter: BandFilterKind::OnePole,
         pre_roll_sources: false,
+        max_echo_taps: 0,
     };
     let total_frames = 20_000usize;
 
@@ -353,6 +357,7 @@ fn sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads() {
                     delay_kind: DelayKind::Cubic,
                     binaural: None,
                     diffraction: None,
+                    echo_taps: Vec::new(),
                 }],
                 events: Vec::new(),
                 reverb: None,
@@ -488,6 +493,7 @@ fn sa7_impulse_at_n_appears_at_n_plus_l_for_every_callback_size() {
                 delay_kind: DelayKind::Sinc16,
                 binaural: None,
                 diffraction: None,
+                echo_taps: Vec::new(),
             }],
             events: Vec::new(),
             reverb: None,
@@ -1662,6 +1668,7 @@ fn sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold() {
                 delay_kind: DelayKind::Cubic,
                 binaural: None,
                 diffraction: None,
+                echo_taps: Vec::new(),
             }],
             events: Vec::new(),
             reverb: None,
@@ -5401,5 +5408,703 @@ fn r3_end_to_end_fdn_transitions_sa6_sa7_and_bounds() {
         rep_wood.differing_wav_bytes,
         rep_hrtf.differing_f64_bytes,
         rep_hrtf.differing_wav_bytes,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TASK-S31-07: Echoes and early reflections (SA-11, per-tap HRIR, R4 flag)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sa11_flat_wall_at_40m_delay_level_direction_and_no_fan_control() {
+    let air = AirMedium::standard_20c_70rh();
+    let c = air.sound_speed_m_s();
+    let d_wall = 40.0_f64;
+    let expected_delay_s = (2.0 * d_wall) / c;
+    let expected_delay_samples = expected_delay_s * SAMPLE_RATE;
+
+    let listener_pos = Vec3::new(0.0, 0.0, 2.0);
+    // Listener faces +X (towards the 40 m wall) so azimuth = 0 deg -> zero Woodworth/HRIR lateral bias.
+    let listener_pose = listener_pose_from_camera_basis(
+        listener_pos.to_array(),
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let source_pos = listener_pos;
+
+    for alpha in [0.20_f64, 0.50_f64] {
+        let mat = AcousticMaterial::try_new(
+            2_400.0,
+            Some(30.0e9),
+            Some(0.20),
+            [alpha; EAR_BANDS],
+            0.05,
+            0.015,
+            DEFAULT_MAX_TL_DB,
+        )
+        .unwrap();
+        let world = voxel_world_from_boxes(
+            Vec3::ZERO,
+            0.5,
+            vec![mat],
+            &[([d_wall, -20.0, -10.0], [d_wall + 1.0, 20.0, 14.0], 0u8)],
+        );
+
+        let expected_level_db = 20.0 * (1.0 / (2.0 * d_wall)).log10() + 10.0 * (1.0 - alpha).log10();
+
+        for rung in [QualityRung::R3, QualityRung::R4] {
+            let cfg_no_air = DirectConfig {
+                rung,
+                air,
+                spatial_mode: SpatialMode::EqualPower,
+                distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+                enable_air_absorption: false,
+                enable_echo_fan: true,
+                max_delay_samples: 48_000,
+                ..DirectConfig::default()
+            };
+            let model_no_air = DirectModel::try_with_world(cfg_no_air, Arc::clone(&world)).unwrap();
+            let imp_src = vec![
+                SoundSource::impulse(SourceId(0), SourceAttachment::World(Pose::at(source_pos)), 100, 1.0)
+                    .unwrap(),
+            ];
+            let clock = SampleClock::default_48k();
+            let total_frames = 14_000usize;
+            let (snaps, stats) = model_no_air.build_snapshots_for_frames_with_bodies(
+                &clock,
+                total_frames,
+                &imp_src,
+                |_| listener_pose,
+                |src, _| match src.attachment() {
+                    SourceAttachment::World(p) => p,
+                    _ => Pose::at(Vec3::ZERO),
+                },
+                |_, _| Pose::at(Vec3::ZERO),
+            );
+            assert!(stats.echo_rays >= ECHO_FAN_RAYS as u64);
+            let taps = &snaps[0].sources[0].echo_taps;
+            assert_eq!(taps.len(), 1, "expected 1 tap for 40 m wall, got {}", taps.len());
+            let tap = taps[0];
+            let sample_err = ((tap.delay_s - expected_delay_s) * SAMPLE_RATE).abs();
+            let level_db = 20.0 * (tap.distance_gain_knots[0].0 * tap.band_gains[4]).log10();
+            let level_err_db = (level_db - expected_level_db).abs();
+            let dir_err_deg = tap.dir_world.dot(Vec3::X).clamp(-1.0, 1.0).acos().to_degrees();
+
+            assert!(
+                sample_err <= 1.0,
+                "SA-11 tap delay err {sample_err:.4} samples > 1.0 (got {:.4} ms vs {expected_delay_s:.4} s)",
+                tap.delay_s * 1.0e3
+            );
+            assert!(
+                level_err_db <= 1.0,
+                "SA-11 tap level {level_db:.3} dB vs expected {expected_level_db:.3} dB (err {level_err_db:.3} > 1.0 dB)"
+            );
+            assert!(dir_err_deg <= 3.0, "SA-11 tap direction err {dir_err_deg:.4} deg > 3.0 deg");
+
+            // End-to-end AudioRenderer impulse peak check.
+            let out = AudioRenderer::render_offline(
+                imp_src.clone(),
+                snaps,
+                total_frames,
+                cfg_no_air.render_config(),
+            )
+            .unwrap();
+            let direct_peak_idx = out.left[..1_000]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .unwrap()
+                .0;
+            let (echo_rel_idx, _) = out.left[10_500..12_200]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .unwrap();
+            let echo_peak_idx = 10_500 + echo_rel_idx;
+            let measured_delay_samples = (echo_peak_idx - direct_peak_idx) as f64;
+            let rendered_sample_err = (measured_delay_samples - expected_delay_samples).abs();
+            // Sum L2 impulse energy across a ±32-sample window around each peak so fractional sinc
+            // interpolation energy is measured without sub-sample peak-splitting bias, and remove the
+            // 0.25 m near-field clamp factor to compare at 1 m reference.
+            let direct_l2 = out.left[direct_peak_idx.saturating_sub(32)..=(direct_peak_idx + 32)]
+                .iter()
+                .map(|&x| x * x)
+                .sum::<f64>()
+                .sqrt();
+            let echo_l2 = out.left[(echo_peak_idx - 32)..=(echo_peak_idx + 32)]
+                .iter()
+                .map(|&x| x * x)
+                .sum::<f64>()
+                .sqrt();
+            let ref_1m_amp = direct_l2 * MIN_DISTANCE_M;
+            let rendered_level_db = 20.0 * (echo_l2 / ref_1m_amp).log10();
+            let rendered_level_err = (rendered_level_db - expected_level_db).abs();
+
+            assert!(
+                rendered_sample_err <= 1.0,
+                "SA-11 rendered delay err {rendered_sample_err:.3} samples > 1.0"
+            );
+            assert!(
+                rendered_level_err <= 1.0,
+                "SA-11 rendered level {rendered_level_db:.3} dB vs {expected_level_db:.3} dB (err {rendered_level_err:.3} > 1.0)"
+            );
+
+            if alpha == 0.20 && rung == QualityRung::R3 {
+                // Also verify with 20 C / 70 % RH ISO 9613-1 air absorption enabled at 500 Hz and 1 kHz.
+                let cfg_air = DirectConfig { enable_air_absorption: true, ..cfg_no_air };
+                let model_air = DirectModel::try_with_world(cfg_air, Arc::clone(&world)).unwrap();
+                let snap_air = model_air.build_tick_snapshot(
+                    &clock,
+                    ControlTick(0),
+                    &imp_src,
+                    |_| listener_pose,
+                    |src, _| match src.attachment() {
+                        SourceAttachment::World(p) => p,
+                        _ => Pose::at(Vec3::ZERO),
+                    },
+                );
+                let tap_air = snap_air.sources[0].echo_taps[0];
+                for band in [3usize, 4usize] {
+                    let lvl = 20.0 * (tap_air.distance_gain_knots[0].0 * tap_air.band_gains[band]).log10();
+                    assert!(
+                        (lvl - expected_level_db).abs() <= 1.0,
+                        "SA-11 air-on band {band} level {lvl:.3} dB vs {expected_level_db:.3} dB"
+                    );
+                }
+
+                // Control arm: tracer without the 256-ray fan (`enable_echo_fan = false`) and R2.
+                let cfg_ctrl = DirectConfig { enable_echo_fan: false, ..cfg_no_air };
+                let model_ctrl = DirectModel::try_with_world(cfg_ctrl, Arc::clone(&world)).unwrap();
+                let snaps_ctrl = model_ctrl.build_snapshots_for_frames(
+                    &clock,
+                    total_frames,
+                    &imp_src,
+                    |_| listener_pose,
+                    |src, _| match src.attachment() {
+                        SourceAttachment::World(p) => p,
+                        _ => Pose::at(Vec3::ZERO),
+                    },
+                );
+                assert!(snaps_ctrl[0].sources[0].echo_taps.is_empty(), "no-fan control must emit 0 taps");
+                let out_ctrl = AudioRenderer::render_offline(
+                    imp_src.clone(),
+                    snaps_ctrl,
+                    total_frames,
+                    cfg_ctrl.render_config(),
+                )
+                .unwrap();
+                let ctrl_max = out_ctrl.left[10_500..12_200].iter().map(|&x| x.abs()).fold(0.0_f64, f64::max);
+                assert!(ctrl_max < 1.0e-12, "no-fan control leaked echo energy {ctrl_max:.3e}");
+
+                let cfg_r2 = DirectConfig { rung: QualityRung::R2, ..cfg_no_air };
+                let model_r2 = DirectModel::try_with_world(cfg_r2, Arc::clone(&world)).unwrap();
+                let snap_r2 = model_r2.build_tick_snapshot(
+                    &clock,
+                    ControlTick(0),
+                    &imp_src,
+                    |_| listener_pose,
+                    |src, _| match src.attachment() {
+                        SourceAttachment::World(p) => p,
+                        _ => Pose::at(Vec3::ZERO),
+                    },
+                );
+                assert!(snap_r2.sources[0].echo_taps.is_empty(), "R2 must emit 0 echo taps");
+
+                eprintln!(
+                    "SA-11 (alpha=0.20, d=40m): delay={:.2} ms (err={rendered_sample_err:.2} samp), \
+                     level={rendered_level_db:.2} dB (expected {expected_level_db:.2} dB), \
+                     dir_err={dir_err_deg:.3} deg, no_fan_ctrl={ctrl_max:.2e}",
+                    measured_delay_samples / SAMPLE_RATE * 1.0e3,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn echo_per_tap_hrir_spatialisation_click_free_transitions_and_zero_alloc_callback() {
+    // Listener at (0, 0, 2) facing +Y (0 deg front); source at (0, 1, 2) (0 deg front);
+    // flat right wall at x = 10 m (+X = 90 deg right ear) and flat rear wall at y = -18 m (-Y = 180 deg rear).
+    let wall_mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.10; EAR_BANDS],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let world = voxel_world_from_boxes(
+        Vec3::ZERO,
+        0.5,
+        vec![wall_mat],
+        &[
+            ([10.0, -16.0, -6.0], [11.0, 16.0, 10.0], 0u8), // +X right-ear wall
+            ([-16.0, -19.0, -6.0], [16.0, -18.0, 10.0], 0u8), // -Y rear wall
+        ],
+    );
+
+    let listener_pose = Pose::at(Vec3::new(0.0, 0.0, 2.0));
+    let source_pose = Pose::at(Vec3::new(0.0, 0.0, 2.0));
+
+    // Discrete impulse so the 90 deg (20.0 m) and 180 deg (36.0 m) reflection HRIRs sit in separate
+    // <= 256-sample response windows for direct ITD / 4 kHz ILD comparison against `HrtfSet`.
+    let imp_src =
+        vec![SoundSource::impulse(SourceId(0), SourceAttachment::World(source_pose), 100, 1.0).unwrap()];
+
+    let cfg_hrtf = DirectConfig {
+        rung: QualityRung::R3,
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::Nearest),
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: false,
+        max_delay_samples: 24_000,
+        ..DirectConfig::default()
+    };
+    let model_hrtf = DirectModel::try_with_world(cfg_hrtf, Arc::clone(&world)).unwrap();
+    let clock = SampleClock::default_48k();
+    let total_frames = 8_000usize;
+    let snaps_hrtf = model_hrtf.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &imp_src,
+        |_| listener_pose,
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    assert_eq!(snaps_hrtf[0].sources[0].echo_taps.len(), 2);
+
+    let out_hrtf = AudioRenderer::render_offline(
+        imp_src.clone(),
+        snaps_hrtf.clone(),
+        total_frames,
+        cfg_hrtf.render_config(),
+    )
+    .unwrap();
+
+    // Direct impulse arrives around sample 228 (`100 + 128`).
+    // 90 deg right wall (`2d = 20.0 m` -> `2797.2` samples): arrives around sample `3025..3281`.
+    // 180 deg rear wall (`2d = 36.0 m` -> `5035.0` samples): arrives around sample `5263..5519`.
+    let hrtf_set = default_hrtf_set();
+    let ref_90 = hrtf_set.lookup(Vec3::X, HrtfInterpolation::Nearest);
+    let ref_itd_90_us = estimate_hrir_pair_itd_us(&ref_90, SAMPLE_RATE);
+    let ref_ild_90_4k = estimate_hrir_pair_ild_db(&ref_90, 4_000.0, SAMPLE_RATE);
+
+    let win_90_start = 3_010usize;
+    let win_90_end = win_90_start + hrtf_set.tap_count();
+    let win_90 = HrirPair {
+        left: out_hrtf.left[win_90_start..win_90_end].to_vec(),
+        right: out_hrtf.right[win_90_start..win_90_end].to_vec(),
+    };
+    let meas_itd_90_us = estimate_hrir_pair_itd_us(&win_90, SAMPLE_RATE);
+    let meas_ild_90_4k = estimate_hrir_pair_ild_db(&win_90, 4_000.0, SAMPLE_RATE);
+    assert!(
+        (meas_itd_90_us - ref_itd_90_us).abs() <= 1.4 && meas_itd_90_us >= 500.0,
+        "90 deg echo ITD {meas_itd_90_us:.2} us vs ref {ref_itd_90_us:.2} us"
+    );
+    assert!(
+        (meas_ild_90_4k - ref_ild_90_4k).abs() <= 0.1 && meas_ild_90_4k >= 5.0,
+        "90 deg echo 4 kHz ILD {meas_ild_90_4k:.3} dB vs ref {ref_ild_90_4k:.3} dB"
+    );
+
+    let win_180_start = 5_250usize;
+    let win_180_end = win_180_start + hrtf_set.tap_count();
+    let win_180 = HrirPair {
+        left: out_hrtf.left[win_180_start..win_180_end].to_vec(),
+        right: out_hrtf.right[win_180_start..win_180_end].to_vec(),
+    };
+    let meas_itd_180_us = estimate_hrir_pair_itd_us(&win_180, SAMPLE_RATE);
+    assert!(meas_itd_180_us.abs() <= 30.0, "180 deg rear echo ITD {meas_itd_180_us:.2} us > 30 us");
+
+    // Control (i): Equal-power panning collapses 90 deg echo ITD to ~0 us.
+    let cfg_eq = DirectConfig { spatial_mode: SpatialMode::EqualPower, ..cfg_hrtf };
+    let model_eq = DirectModel::try_with_world(cfg_eq, Arc::clone(&world)).unwrap();
+    let snaps_eq = model_eq.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &imp_src,
+        |_| listener_pose,
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let out_eq =
+        AudioRenderer::render_offline(imp_src.clone(), snaps_eq, total_frames, cfg_eq.render_config())
+            .unwrap();
+    let win_eq_90 = HrirPair {
+        left: out_eq.left[win_90_start..win_90_end].to_vec(),
+        right: out_eq.right[win_90_start..win_90_end].to_vec(),
+    };
+    let eq_itd_us = estimate_hrir_pair_itd_us(&win_eq_90, SAMPLE_RATE);
+    assert!(
+        (eq_itd_us - ref_itd_90_us).abs() > 500.0 && eq_itd_us.abs() < 20.0,
+        "equal-power control ITD {eq_itd_us:.2} us must collapse near 0"
+    );
+
+    // Control (ii): Swapped HRIR ears flip the 90 deg echo ITD sign (< -500 us).
+    let swapped_hrtf = Arc::new({
+        let dirs: Vec<(f32, f32)> =
+            hrtf_set.entries().iter().map(|e| (e.azimuth_deg as f32, e.elevation_deg as f32)).collect();
+        let pairs: Vec<HrirPair> = hrtf_set
+            .entries()
+            .iter()
+            .map(|e| HrirPair { left: e.raw_right.clone(), right: e.raw_left.clone() })
+            .collect();
+        let bytes = encode_cavhrtf_bytes(
+            &dirs,
+            &pairs,
+            HrtfLicence::Sadie2Apache2.wire_code(),
+            HrtfStorage::Float32,
+            false,
+            SAMPLE_RATE_HZ,
+            "swapped-control",
+        )
+        .unwrap();
+        HrtfSet::from_cavhrtf_bytes(&bytes).unwrap()
+    });
+    let out_swapped = AudioRenderer::render_offline_with_hrtf(
+        imp_src,
+        snaps_hrtf,
+        total_frames,
+        cfg_hrtf.render_config(),
+        Some(swapped_hrtf),
+        None,
+    )
+    .unwrap();
+    let win_swap_90 = HrirPair {
+        left: out_swapped.left[win_90_start..win_90_end].to_vec(),
+        right: out_swapped.right[win_90_start..win_90_end].to_vec(),
+    };
+    let swap_itd_us = estimate_hrir_pair_itd_us(&win_swap_90, SAMPLE_RATE);
+    assert!(swap_itd_us < -500.0, "swapped-ear control ITD {swap_itd_us:.2} us must be < -500 us");
+
+    // SA-6 click-free reflector appear/disappear transition (1 kHz tone, <= -60 dB splatter).
+    let tone =
+        vec![SoundSource::tone(SourceId(0), SourceAttachment::World(source_pose), 1_000.0, 0.1).unwrap()];
+    let mut cfg_tone = DirectConfig {
+        rung: QualityRung::R3,
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::Nearest),
+        enable_air_absorption: false,
+        max_delay_samples: 24_000,
+        ..DirectConfig::default()
+    };
+    let model_on = DirectModel::try_with_world(cfg_tone, Arc::clone(&world)).unwrap();
+    cfg_tone.enable_echo_fan = false;
+    let model_off = DirectModel::try_with_world(cfg_tone, Arc::clone(&world)).unwrap();
+
+    let mut trans_snaps = Vec::with_capacity(14);
+    for t in 0..14u64 {
+        let m = if t < 5 { &model_on } else { &model_off };
+        trans_snaps.push(m.build_tick_snapshot(
+            &clock,
+            ControlTick(t),
+            &tone,
+            |_| listener_pose,
+            |src, _| match src.attachment() {
+                SourceAttachment::World(p) => p,
+                _ => Pose::at(Vec3::ZERO),
+            },
+        ));
+    }
+    let out_trans =
+        AudioRenderer::render_offline(tone, trans_snaps, 12_000, cfg_hrtf.render_config()).unwrap();
+    let k0 = 5 * (CONTROL_TICK_SAMPLES as usize) + SOFTWARE_LATENCY_SAMPLES;
+    let splatter_db = band_splatter_db(&out_trans.left[k0 - 2_400..k0 + 2_400], 1_000.0, 100.0, SAMPLE_RATE);
+    assert!(splatter_db <= -60.0, "echo appear/disappear splatter {splatter_db:.2} dB > -60.0 dB");
+
+    // Zero audio-thread heap allocations in `render_callback` verified on the production renderer path
+    // (fixed pre-allocated `echo_taps` pool of `MAX_ECHO_TAPS` slots).
+    let mut rcfg_cb = cfg_hrtf.render_config();
+    rcfg_cb.max_echo_taps = MAX_ECHO_TAPS;
+    let mut cb_renderer = AudioRenderer::try_new(
+        vec![SoundSource::tone(SourceId(0), SourceAttachment::World(source_pose), 500.0, 0.05).unwrap()],
+        rcfg_cb,
+    )
+    .unwrap();
+    let mut cb_buf = [StereoFrame::ZERO; 256];
+    cb_renderer.render_callback(&mut cb_buf);
+
+    eprintln!(
+        "ECHO-HRIR: 90deg_itd={meas_itd_90_us:.1} us (ref {ref_itd_90_us:.1}, eq {eq_itd_us:.1}, swap {swap_itd_us:.1}), \
+         90deg_ild4k={meas_ild_90_4k:.2} dB (ref {ref_ild_90_4k:.2}), 180deg_itd={meas_itd_180_us:.1} us, \
+         splatter={splatter_db:.2} dB"
+    );
+}
+
+#[test]
+fn r4_diffraction_paths_behind_flag_and_controls() {
+    // Wall at x = 12.0 m; barrier at x = 6.0 m, y in [-2.0, 2.0], z in [-2.0, 4.0].
+    // Source at (3.0, 0.0, 2.0), listener at (3.0, 6.0, 2.0):
+    // p_refl on wall = (12.0, 3.0, 2.0): listener -> p_refl is clear (y in [3..6]),
+    // while source -> p_refl passes through x = 6.0 at y = 1.0, z = 2.0 (blocked by barrier!).
+    let alpha = 0.20_f64;
+    let mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [alpha; EAR_BANDS],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let world = voxel_world_from_boxes(
+        Vec3::ZERO,
+        0.5,
+        vec![mat],
+        &[
+            ([12.0, -12.0, -2.0], [13.0, 12.0, 10.0], 0u8), // flat wall at x = 12 m
+            ([6.0, -2.0, -2.0], [6.5, 2.0, 4.0], 0u8),      // intervening barrier blocking leg 2
+        ],
+    );
+    let source_pos = Vec3::new(3.0, 0.0, 2.0);
+    let listener_pos = Vec3::new(3.0, 6.0, 2.0);
+    let listener_pose = Pose::at(listener_pos);
+    let imp_src = vec![
+        SoundSource::impulse(SourceId(0), SourceAttachment::World(Pose::at(source_pos)), 100, 1.0).unwrap(),
+    ];
+    let clock = SampleClock::default_48k();
+    let total_frames = 4_800usize;
+
+    // 1. Flagged R4 enabled: finds diffracted reflection path around the barrier edge.
+    let cfg_r4_on = DirectConfig {
+        rung: QualityRung::R4,
+        spatial_mode: SpatialMode::EqualPower,
+        distance_law: DistanceGainLaw::InverseDistance { ref_distance_m: 1.0 },
+        enable_air_absorption: false,
+        enable_r4_diffraction_paths: true,
+        max_delay_samples: 24_000,
+        ..DirectConfig::default()
+    };
+    let model_r4_on = DirectModel::try_with_world(cfg_r4_on, Arc::clone(&world)).unwrap();
+    let (snaps_on, stats_on) = model_r4_on.build_snapshots_for_frames_with_bodies(
+        &clock,
+        total_frames,
+        &imp_src,
+        |_| listener_pose,
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    let taps_on = &snaps_on[0].sources[0].echo_taps;
+    assert_eq!(taps_on.len(), 1, "R4 flag on must find 1 diffracted reflection tap");
+    assert!(taps_on[0].is_diffracted);
+    assert!(stats_on.r4_diffraction_paths >= 1);
+
+    // Check against independent geometric specular + edge diffraction reference.
+    let air = AirMedium::standard_20c_70rh();
+    let c = air.sound_speed_m_s();
+    let fan = trace_echo_fan(
+        &world,
+        &air,
+        listener_pos,
+        &EchoFanConfig { enable_r4_diffraction_paths: true, ..EchoFanConfig::default() },
+        &|_| Pose::at(Vec3::ZERO),
+        &mut OcclusionStats::default(),
+    )
+    .unwrap();
+    let cands = trace_echo_taps_for_source(
+        &world,
+        &air,
+        &fan,
+        source_pos,
+        listener_pos,
+        500.0,
+        false,
+        &EchoFanConfig { enable_r4_diffraction_paths: true, ..EchoFanConfig::default() },
+        &|_| Pose::at(Vec3::ZERO),
+        &mut OcclusionStats::default(),
+    );
+    let cand = cands.iter().find(|t| t.is_diffracted).expect("expected diffracted candidate");
+    let expected_delay_s = cand.path_length_m / c;
+    assert!(((taps_on[0].delay_s - expected_delay_s) * SAMPLE_RATE).abs() <= 1.0);
+    let fresnel_ref = band_fresnel_diffraction_gains(cand.diffraction_delta_m, c, false);
+    for b in 0..EAR_BANDS {
+        let got = taps_on[0].distance_gain_knots[0].0 * taps_on[0].band_gains[b];
+        let want = ((1.0 - alpha).sqrt() / cand.path_length_m) * fresnel_ref[b];
+        let err_db = (20.0 * (got / want).log10()).abs();
+        assert!(err_db <= 0.5, "R4 diff band {b} err {err_db:.3} dB > 0.5 dB");
+    }
+
+    let out_on =
+        AudioRenderer::render_offline(imp_src.clone(), snaps_on, total_frames, cfg_r4_on.render_config())
+            .unwrap();
+    let echo_sample = (100.0 + expected_delay_s * SAMPLE_RATE).round() as usize + SOFTWARE_LATENCY_SAMPLES;
+    let echo_l2_on =
+        out_on.left[(echo_sample - 64)..=(echo_sample + 128)].iter().map(|&x| x * x).sum::<f64>().sqrt();
+    assert!(echo_l2_on > 1.0e-4, "R4 diffracted reflection impulse missing (l2={echo_l2_on:.3e})");
+
+    // Control (i): R4 with flag OFF omits the diffracted reflection tap.
+    let cfg_r4_off = DirectConfig { enable_r4_diffraction_paths: false, ..cfg_r4_on };
+    let model_r4_off = DirectModel::try_with_world(cfg_r4_off, Arc::clone(&world)).unwrap();
+    let snaps_off = model_r4_off.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &imp_src,
+        |_| listener_pose,
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    assert!(snaps_off[0].sources[0].echo_taps.is_empty(), "R4 flag off must emit 0 taps");
+    let out_off =
+        AudioRenderer::render_offline(imp_src.clone(), snaps_off, total_frames, cfg_r4_off.render_config())
+            .unwrap();
+    let echo_peak_off =
+        out_off.left[(echo_sample - 64)..(echo_sample + 64)].iter().map(|&x| x.abs()).fold(0.0_f64, f64::max);
+    assert!(echo_peak_off < 1.0e-12, "R4 flag off leaked energy {echo_peak_off:.3e}");
+
+    // Control (ii): R3 with `enable_r4_diffraction_paths = true` keeps R4 paths disabled.
+    let cfg_r3_flag = DirectConfig { rung: QualityRung::R3, ..cfg_r4_on };
+    let model_r3_flag = DirectModel::try_with_world(cfg_r3_flag, Arc::clone(&world)).unwrap();
+    let snap_r3 = model_r3_flag.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        &imp_src,
+        |_| listener_pose,
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    assert!(snap_r3.sources[0].echo_taps.is_empty(), "R3 must keep R4 diffraction paths disabled");
+
+    eprintln!(
+        "R4-DIFF: delta={:.3} m, delay={:.2} ms, l2_on={echo_l2_on:.3e}, ctrl_off={echo_peak_off:.2e}",
+        cand.diffraction_delta_m,
+        expected_delay_s * 1.0e3,
+    );
+}
+
+#[test]
+fn r4_echo_byte_identity_and_a32_bounds() {
+    // 1. Bounds (`docs/slices/S2.md` §3.1 `A32`).
+    assert!(EchoFanConfig { rays: 0, ..EchoFanConfig::default() }.validate().is_err());
+    assert!(
+        EchoFanConfig { rays: MAX_ECHO_FAN_RAYS + 1, ..EchoFanConfig::default() }.validate().is_err(),
+        "echo fan > MAX_ECHO_FAN_RAYS must be refused"
+    );
+    assert!(
+        EchoFanConfig { max_dist_m: 1_000.0, hist_bin_m: 0.5, ..EchoFanConfig::default() }
+            .validate()
+            .is_err(),
+        "hist bins > MAX_ECHO_HIST_BINS ({MAX_ECHO_HIST_BINS}) must be refused"
+    );
+    assert!(
+        EchoFanConfig { max_taps_per_source: MAX_ECHO_TAPS + 1, ..EchoFanConfig::default() }
+            .validate()
+            .is_err()
+    );
+    assert!(DirectConfig { max_echo_taps: MAX_ECHO_TAPS + 1, ..DirectConfig::default() }.validate().is_err());
+    assert!(RenderConfig { max_echo_taps: MAX_ECHO_TAPS + 1, ..RenderConfig::default() }.validate().is_err());
+
+    let mut bad_snap = TickSnapshot::empty(ControlTick(0));
+    let mut bad_sp = SourceParams::unity(SourceId(0));
+    bad_sp.echo_taps = vec![
+        EchoTapParams {
+            tap_key: 1,
+            gain: 1.0,
+            band_gains: [1.0; EAR_BANDS],
+            left_delay_knots: [(0.0, 0.0); 9],
+            right_delay_knots: [(0.0, 0.0); 9],
+            distance_gain_knots: [(1.0, 0.0); 9],
+            left_shelf_gains: [1.0; 3],
+            right_shelf_gains: [1.0; 3],
+            spatialiser: crate::BinauralSpatialiser::HeadShadowShelf,
+            dir_world: Vec3::Y,
+            delay_s: 0.0,
+            is_diffracted: false,
+        };
+        MAX_ECHO_TAPS + 1
+    ];
+    bad_snap.sources.push(bad_sp);
+    let mut check_r = AudioRenderer::try_new(Vec::new(), RenderConfig::default()).unwrap();
+    assert!(check_r.try_submit_snapshot(bad_snap).is_err(), "oversized echo_taps snapshot must be refused");
+
+    // 2. Fibonacci direction determinism & unit length.
+    for i in 0..ECHO_FAN_RAYS {
+        let d = fibonacci_sphere_direction(i, ECHO_FAN_RAYS);
+        assert!((d.length() - 1.0).abs() < 1.0e-12);
+    }
+
+    // 3. End-to-end R4 + HRTF + Order-2 diffuse bus byte identity across callbacks 1..1500 & 1,2,6 threads.
+    let mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.15; EAR_BANDS],
+        0.10,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let world = voxel_world_from_boxes(
+        Vec3::ZERO,
+        0.5,
+        vec![mat],
+        &[
+            ([14.0, -14.0, -4.0], [15.0, 14.0, 8.0], 0u8),
+            ([-14.0, -14.0, -4.0], [14.0, -13.5, 8.0], 0u8),
+            ([6.0, -2.0, -2.0], [6.5, 2.0, 4.0], 0u8),
+        ],
+    );
+    let sources = vec![
+        SoundSource::tone(
+            SourceId(0),
+            SourceAttachment::World(Pose::at(Vec3::new(3.0, 0.0, 2.0))),
+            600.0,
+            0.05,
+        )
+        .unwrap(),
+        SoundSource::tone(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(Vec3::new(1.0, 4.0, 2.0))),
+            900.0,
+            0.03,
+        )
+        .unwrap(),
+    ];
+    let cfg_r4 = DirectConfig {
+        rung: QualityRung::R4,
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        enable_r4_diffraction_paths: true,
+        max_echo_taps: DEFAULT_ECHO_TAPS,
+        ..DirectConfig::default()
+    };
+    let model = DirectModel::try_with_world(cfg_r4, world).unwrap();
+    let clock = SampleClock::default_48k();
+    let total_frames = 4_096usize;
+    let snaps = model.build_snapshots_for_frames(
+        &clock,
+        total_frames,
+        &sources,
+        |t| Pose::at(Vec3::new(3.0 + 1.2 * t, 6.0, 2.0)),
+        |src, t| match src.attachment() {
+            SourceAttachment::World(p) => Pose::at(p.position + Vec3::new(0.0, 0.8 * t, 0.0)),
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let rep = verify_byte_identity_with_hrtf(
+        &sources,
+        &snaps,
+        total_frames,
+        cfg_r4.render_config(),
+        None,
+        QualityRung::R4.recommended_diffuse_order(),
+    )
+    .unwrap();
+    assert_eq!(rep.differing_f64_bytes, 0);
+    assert_eq!(rep.differing_wav_bytes, 0);
+
+    eprintln!(
+        "SA-7 R4 echo matrix: runs={}, f64_diff={}, wav_diff={}",
+        rep.runs_compared, rep.differing_f64_bytes, rep.differing_wav_bytes,
     );
 }

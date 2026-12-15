@@ -92,9 +92,26 @@ pub enum QualityRung {
     /// nearest-edge Fresnel diffraction with arrival delay `delta / c`.
     R2,
     /// `R3`: `R2` plus world-snapped reverberation probe field (4 096 counter-based rays, 24
-    /// bounces, fixed-point integer histograms, coarse-LOD stair-step normals) and 8-line FDN
-    /// reverb.
+    /// bounces, fixed-point integer histograms, coarse-LOD stair-step normals), 8-line FDN
+    /// reverb, and the 256-ray listener-centred echo & early-reflection fan (`SA-11`).
     R3,
+    /// `R4`: `R3` plus per-path time-aligned HRIR, order-2 diffuse bus, and optional flagged
+    /// diffracted early-reflection paths (`enable_r4_diffraction_paths`; native only per
+    /// `docs/research/audio.md` §9.2).
+    R4,
+}
+
+impl QualityRung {
+    /// Recommended diffuse [`crate::AmbisonicBus`] spherical-harmonic order for this rung
+    /// (`Order1` in `R3`, `Order2` in `R4`, `None` in `R0`–`R2`; `docs/research/audio.md` §9.2).
+    #[must_use]
+    pub const fn recommended_diffuse_order(self) -> Option<crate::AmbisonicOrder> {
+        match self {
+            Self::R0 | Self::R1 | Self::R2 => None,
+            Self::R3 => Some(crate::AmbisonicOrder::Order1),
+            Self::R4 => Some(crate::AmbisonicOrder::Order2),
+        }
+    }
 }
 
 /// Fresnel number `N = 2 * delta / lambda` (dimensionless) for path difference `path_diff_m` (`m`)
@@ -686,7 +703,7 @@ impl AcousticWorld {
 
     /// Casts `origin + t * dir_unit` (`0 <= t <= max_t`) against static world voxels and dynamic
     /// bodies, returning the closest hit and updating `stats`.
-    fn cast_closest(
+    pub(crate) fn cast_closest(
         &self,
         origin: Vec3,
         dir_unit: Vec3,
@@ -736,7 +753,7 @@ impl AcousticWorld {
 
     /// Whether the straight segment `a -> b` (trimmed inside `[eps, dist - eps]` at endpoints) is
     /// clear of all static and dynamic occluders.
-    fn is_segment_clear(
+    pub(crate) fn is_segment_clear(
         &self,
         a: Vec3,
         b: Vec3,
@@ -785,20 +802,50 @@ impl AcousticWorld {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum WorldHit {
+pub(crate) enum WorldHit {
     Static(Hit),
     Body { index: usize, pose: Pose, hit: Hit },
 }
 
 impl WorldHit {
-    fn distance(self) -> f64 {
+    pub(crate) fn distance(self) -> f64 {
         match self {
             Self::Static(h) | Self::Body { hit: h, .. } => h.t,
         }
     }
+
+    pub(crate) fn outward_normal(self, world: &AcousticWorld, origin: Vec3, dir: Vec3) -> Vec3 {
+        match self {
+            Self::Static(h) => {
+                let Some(occ) = world.static_occupancy() else {
+                    return Vec3::Z;
+                };
+                let n = entry_face_normal(occ, origin, dir, h.cell, h.t);
+                Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64)
+            }
+            Self::Body { index, pose, hit } => {
+                let occ = &world.bodies[index].occupancy;
+                let (local_o, local_d) = if pose.rotation.is_identity() {
+                    (origin - pose.position, dir)
+                } else {
+                    (pose.rotation.rotate_inverse(origin - pose.position), pose.rotation.rotate_inverse(dir))
+                };
+                let n = entry_face_normal(occ, local_o, local_d, hit.cell, hit.t);
+                let local_n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                if pose.rotation.is_identity() { local_n } else { pose.rotation.rotate(local_n).normalised() }
+            }
+        }
+    }
+
+    pub(crate) fn material(self, world: &AcousticWorld) -> &AcousticMaterial {
+        match self {
+            Self::Static(h) => world.static_material_at(h.cell),
+            Self::Body { index, .. } => &world.bodies[index].material,
+        }
+    }
 }
 
-/// Deterministic ray and graph counters emitted by `R2` tracing (`TASK-S31-05` measured ray cost).
+/// Deterministic ray and graph counters emitted by `R2`–`R4` tracing (`TASK-S31-05`, `TASK-S31-07`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OcclusionStats {
     /// Total straight-line occlusion rays cast (`Occupancy::cast` / `cast_posed`).
@@ -809,6 +856,12 @@ pub struct OcclusionStats {
     pub diffraction_rays: u64,
     /// Total successful diffraction paths found.
     pub diffraction_paths: u64,
+    /// Total 256-ray echo fan & specular-verification rays cast (`R3`–`R4`).
+    pub echo_rays: u64,
+    /// Total discrete early-reflection / echo taps emitted (`R3`–`R4`).
+    pub echo_taps: u64,
+    /// Total `R4` diffracted early-reflection paths found behind `enable_r4_diffraction_paths`.
+    pub r4_diffraction_paths: u64,
     /// Total hierarchical DDA steps reported across all casts.
     pub dda_steps: u64,
     /// Candidate convex edge/corner nodes evaluated in corner-graph A\*.
@@ -818,10 +871,10 @@ pub struct OcclusionStats {
 }
 
 impl OcclusionStats {
-    /// Total rays (`occlusion_rays + diffraction_rays`).
+    /// Total rays (`occlusion_rays + diffraction_rays + echo_rays`).
     #[must_use]
     pub const fn total_rays(&self) -> u64 {
-        self.occlusion_rays + self.diffraction_rays
+        self.occlusion_rays + self.diffraction_rays + self.echo_rays
     }
 
     /// Accumulates counters from another trace.
@@ -830,6 +883,9 @@ impl OcclusionStats {
         self.blocked_rays += other.blocked_rays;
         self.diffraction_rays += other.diffraction_rays;
         self.diffraction_paths += other.diffraction_paths;
+        self.echo_rays += other.echo_rays;
+        self.echo_taps += other.echo_taps;
+        self.r4_diffraction_paths += other.r4_diffraction_paths;
         self.dda_steps += other.dda_steps;
         self.graph_nodes += other.graph_nodes;
         self.graph_expansions += other.graph_expansions;
@@ -1127,7 +1183,7 @@ fn accumulate_slab_tl(
 /// Discovers convex voxel edges around the occluding hit and runs a bounded lazy A\* search on
 /// the corner graph for the shortest unobstructed path from `p_s` to `p_l`.
 #[allow(clippy::too_many_arguments)]
-fn find_diffraction_path(
+pub(crate) fn find_diffraction_path(
     world: &AcousticWorld,
     p_s: Vec3,
     p_l: Vec3,
