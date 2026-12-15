@@ -522,6 +522,11 @@ pub struct LookSpec {
     /// (`None`) in the data look and refused with [`LookError::PostOnDataLook`] if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<PostSpec>,
+    /// Visual-only vertex-shader wind sway and leaf flutter (`TASK-S6-34`, `docs/research/sway.md`
+    /// §§3–4): smooth modal bend plus sub-voxel flutter faded out below `1 px`, while light volume,
+    /// AO and sun shadows stay on rest geometry. Always `false` in the data look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visual_sway: bool,
 }
 
 impl LookSpec {
@@ -539,6 +544,7 @@ impl LookSpec {
             sun_shadows: false,
             haze: false,
             post: None,
+            visual_sway: false,
         }
     }
 
@@ -555,6 +561,7 @@ impl LookSpec {
             sun_shadows: true,
             haze: true,
             post: Some(PostSpec::beauty()),
+            visual_sway: true,
         }
     }
 
@@ -569,11 +576,12 @@ impl LookSpec {
             && !self.aerial_perspective
             && !self.sun_shadows
             && !self.haze
+            && !self.visual_sway
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 9] {
+    pub fn layers(&self) -> [Layer; 10] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
@@ -585,6 +593,7 @@ impl LookSpec {
             Layer { name: "sun_shadows", on: self.sun_shadows, shifts_colours: true },
             Layer { name: "haze", on: self.haze, shifts_colours: true },
             Layer { name: "post", on: post_active, shifts_colours: post_active },
+            Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
         ]
     }
 

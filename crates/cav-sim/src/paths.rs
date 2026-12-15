@@ -1039,9 +1039,11 @@ mod tests {
         world.materials[1].loss_factor = Some(0.015);
         world.materials[1].max_tl = Some(60.0);
         world.materials[1].damping = Some(0.045);
+        world.materials[1].sway = Some(crate::materials::SwayRuleSpec::oak_foliage());
         world.pieces.extend(dev::stress_1e10().world.unwrap().pieces.pop());
         world.pieces[1].material = 0;
         spec.world = Some(world);
+        spec.wind = Some(crate::rig::SwayWindSpec::default());
         spec.bodies.extend(dev::pass().bodies);
         spec.bodies.extend(dev::flash().bodies);
         spec.bodies[5].label = "flash".into();
@@ -1531,7 +1533,18 @@ mod tests {
         let top: Vec<String> = ls(&spec, "").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(
             top,
-            ["version", "name", "description", "duration", "array", "room", "floor", "bodies", "world"]
+            [
+                "version",
+                "name",
+                "description",
+                "duration",
+                "array",
+                "room",
+                "floor",
+                "bodies",
+                "world",
+                "wind"
+            ]
         );
         let instrument = ls(&spec, "array.instrument").unwrap();
         let cycle = instrument.iter().find(|e| e.name == "cycle").unwrap();

@@ -76,6 +76,7 @@ const WGSL_MODULES: [(&str, &[&str]); 14] = [
             "voxel_colour.wgsl",
             "aerial.wgsl",
             "sun_shadow.wgsl",
+            "sway.wgsl",
         ],
     ),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
