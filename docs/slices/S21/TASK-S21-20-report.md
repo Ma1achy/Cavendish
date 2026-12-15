@@ -23,8 +23,8 @@ Branch `task/TASK-S21-20`. Brief: `plan/tasks.yaml` TASK-S21-20; `docs/research/
     3. **`vs_emitter_scene_readd` / `fs_emitter_scene_readd`:** re-adds the sub-`6.0 px` emitter raster core (`emitter_radiance`) back into the `4x Rgba16Float` `scene_view` using a hardware `CompareFunction::GreaterEqual` depth test against the pane's main depth buffer (`depth_only_view`), preserving occlusion while keeping the emitter core visible in `"hdr final"`.
   - **Tracked memory impact:** adds **`0 B`** of `GpuMemoryKind::Targets` textures (`4 × 1080p` target delta remains `<= 200 MiB` at `Standard` and `High`). Indirect/storage splat buffers (`EmitterWorldBuffers` / `EmitterSplatState`) are lazily allocated and hold **`0 B`** when glowing materials are absent, under `LookSpec::data()`, or when HDR/bloom is inactive.
 - **Shaders and WGSL module registry (`emitter_world.wgsl`, `emitter_splat.wgsl`, `xtask/src/web.rs`):**
-  - `world_render.wgsl` keeps zero `"glow"` identifiers (satisfying `T-BLM5d` / `glow_never_reaches_the_data_look_s_inputs`), reading emitter parameters via `emitter_world.wgsl` (`@group(0) @binding(7)` `emitter_palette`; bound to a zeroed `emitter_dummy` on `LookSpec::data()` with `emitter_glow_on == 0`).
-  - Registered `emitter_world.wgsl` in `world_render` and added `("emitter_splat", &["tone.wgsl", "exposure.wgsl", "emitter_splat.wgsl"])` in `xtask/src/web.rs` `WGSL_MODULES` (`12` modules).
+  - `world_render.wgsl` keeps zero `"glow"` identifiers (satisfying `T-BLM5d` / `glow_never_reaches_the_data_look_s_inputs`), reading emitter parameters via `emitter_world.wgsl` (`@group(0) @binding(8)` `emitter_palette`; bound to a zeroed `emitter_dummy` on `LookSpec::data()` with `emitter_glow_on == 0`).
+  - Registered `emitter_world.wgsl` in `world_render` and added `("emitter_splat", &["tone.wgsl", "exposure.wgsl", "emitter_splat.wgsl"])` in `xtask/src/web.rs` `WGSL_MODULES` (`15` modules after merging `origin/main` `43582dfc`).
 - **Controls and GPU testability (`emitter_splat.rs`, `bloom.rs`, `hdr.rs`, `renderer.rs`, `sky.rs`):**
   - Added `SplatControl` (`None`, `OnePixelFootprintOnly`, `NoRule`, `IgnoreDepth`) on `Renderer` (`set_splat_control`, `clear_splat_control`, `splat_control`), `BloomPyramid::top_texture()`, `SkyGpu::aerial_uniform()`, and `Renderer::read_hdr_bloom_top_rgb` / `read_hdr_bloom_rgb` (`HdrBloomTop`) for GPU sub-pixel probe inspection.
   - Added 4 CPU unit tests in `crates/cav-render/src/emitter_splat.rs` and 3 GPU integration tests in `crates/cav-render/tests/gpu_emitter_splat.rs`.
@@ -42,9 +42,9 @@ All workspace checks passed via `cargo-s25.ps1` (`cargo xtask quick`: **`2131/21
 
 ## 4. Test floor delta (`xtask/floors.txt`) and GPU status
 
-`xtask/floors.txt` and `plan/tasks.yaml` were left untouched on `task/TASK-S21-20` (baseline floors from `origin/main` `a74efbc4`: `quick 2127`, `gpu 177`).
-- **Quick tier delta:** **`+4`** new CPU tests (`cav_render::emitter_splat::tests::*`, `2127 -> 2131`), all passing in `cargo xtask quick` (`2131/2131`).
-- **GPU tier delta:** **`+3`** new GPU integration tests in `crates/cav-render/tests/gpu_emitter_splat.rs` (`177 -> 180`). Per builder GPU ownership rules, `gpu_*` tests were **not** executed by the builder; `gpu_emitter_splat`, `gpu_glow`, `gpu_bloom`, `gpu_bloom_ladder`, `gpu_hdr`, and `gpu_memory_ledger` compiled cleanly with `cargo test --no-run` (`0` warnings/errors), and `cargo test -p cav-render --test gpu_emitter_splat -- --list` listed:
+After merging `origin/main` (`43582dfc`, baseline floors `quick 2150`, `gpu 188`), `xtask/floors.txt` was bumped to `quick 2154` and `gpu 191`, and `plan/tasks.yaml` marks `TASK-S21-20` `status: done`:
+- **Quick tier delta:** **`+4`** new CPU tests (`cav_render::emitter_splat::tests::*`, `2150 -> 2154`).
+- **GPU tier delta:** **`+3`** new GPU integration tests in `crates/cav-render/tests/gpu_emitter_splat.rs` (`188 -> 191`), passing `3/3` on the GTX 1660 SUPER (`8eaf2a50` and post-merge):
   1. `gpu_t_blm5_emitter_splat_rule_flux_flicker_and_controls`
   2. `gpu_t_blm5b_bloom_exclusion_occlusion_and_four_1080p_vram_budget`
   3. `gpu_t_blm5d_data_look_ignores_glowing_emitters_and_splats`
