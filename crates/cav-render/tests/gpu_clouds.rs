@@ -319,17 +319,8 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
         }
     }
 
-    let look_clouds = LookSpec {
-        sky: false,
-        daylight: true,
-        clouds: true,
-        sun_shadows: true,
-        aerial_perspective: false,
-        ambient_occlusion: false,
-        voxel_colour: false,
-        emitter_light: false,
-        post: None,
-    };
+    let look_clouds =
+        LookSpec { sky: false, daylight: true, clouds: true, sun_shadows: true, ..LookSpec::data() };
 
     let mut top_view = ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
     top_view.target = [6.0, 6.0, 0.25];
@@ -508,17 +499,7 @@ fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
             ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
         top_view.target = [0.0, 0.0, 0.25];
         top_view.distance = 20.0;
-        let overcast_look = LookSpec {
-            sky: false,
-            daylight: true,
-            clouds: true,
-            sun_shadows: false,
-            aerial_perspective: false,
-            ambient_occlusion: false,
-            voxel_colour: false,
-            emitter_light: false,
-            post: None,
-        };
+        let overcast_look = LookSpec { sky: false, daylight: true, clouds: true, ..LookSpec::data() };
         top_view.look = Some(overcast_look);
         let overcast_spec = CloudSpec::overcast_stratus();
         let renderer_ov = Renderer::new(&gpu);

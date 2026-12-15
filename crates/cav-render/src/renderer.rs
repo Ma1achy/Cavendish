@@ -551,6 +551,17 @@ pub struct Renderer {
     hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
     post_note: std::sync::Mutex<Option<String>>,
+    /// Volumetric haze medium parameters (`TASK-S21-23`).
+    haze_params: std::sync::Mutex<crate::haze::HazeParams>,
+    /// Runtime volumetric haze caps (`TASK-S21-23`).
+    haze_caps: std::sync::Mutex<crate::haze::HazeCaps>,
+    /// Stateful frame-time cap tracker for `haze_caps` (`TASK-S21-23`).
+    haze_cap_state: std::sync::Mutex<crate::haze::HazeCapState>,
+    /// Lazily compiled pipelines and half-resolution scratch texture for volumetric haze (`None`
+    /// until haze draws with an attached light volume).
+    haze_gpu: std::sync::Mutex<Option<crate::haze::HazeGpu>>,
+    /// Warning badge note from the last draw when volumetric haze stepped down under a cap.
+    haze_note: std::sync::Mutex<Option<String>>,
     /// Optional explicit linear-RGB background clear override for invariance tests (`TASK-S21-04`).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
@@ -711,6 +722,11 @@ impl Renderer {
             post_cap_state: std::sync::Mutex::new(crate::hdr::PostCapState::default()),
             hdr_gpu: std::sync::Mutex::new(None),
             post_note: std::sync::Mutex::new(None),
+            haze_params: std::sync::Mutex::new(crate::haze::HazeParams::default()),
+            haze_caps: std::sync::Mutex::new(crate::haze::HazeCaps::desktop()),
+            haze_cap_state: std::sync::Mutex::new(crate::haze::HazeCapState::default()),
+            haze_gpu: std::sync::Mutex::new(None),
+            haze_note: std::sync::Mutex::new(None),
             background_colour: std::sync::Mutex::new(None),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
@@ -840,6 +856,80 @@ impl Renderer {
         }
     }
 
+    /// Sets volumetric haze medium parameters (`TASK-S21-23`, [`crate::haze::HazeParams`]).
+    pub fn set_haze_params(&self, params: crate::haze::HazeParams) {
+        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = params;
+    }
+
+    /// Current volumetric haze medium parameters (`TASK-S21-23`).
+    #[must_use]
+    pub fn haze_params(&self) -> crate::haze::HazeParams {
+        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets runtime volumetric haze caps (`TASK-S21-23`, [`crate::haze::HazeCaps`]) and resets
+    /// any sticky frame-time step-down state.
+    pub fn set_haze_caps(&self, caps: crate::haze::HazeCaps) {
+        *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        self.haze_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Current runtime volumetric haze caps (`TASK-S21-23`).
+    #[must_use]
+    pub fn haze_caps(&self) -> crate::haze::HazeCaps {
+        *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears any sticky frame-time step-down override in `haze_cap_state`.
+    pub fn reset_haze_caps(&self) {
+        self.haze_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Drops the shared half-resolution haze scratch texture (`0` scratch bytes retained until the
+    /// next haze draw), while keeping compiled pipelines and uniforms.
+    pub fn clear_haze_scratch(&self) {
+        if let Some(hg) = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            hg.clear_scratch();
+        }
+    }
+
+    /// Releases the entire lazily allocated volumetric haze GPU state (`0` bytes retained).
+    pub fn clear_haze_gpu(&self) {
+        *self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Total GPU bytes currently held by volumetric haze buffers and half-res scratch (`0` when
+    /// haze has never run on a light volume or after [`Self::clear_haze_gpu`]).
+    #[must_use]
+    pub fn haze_bytes(&self) -> u64 {
+        self.haze_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::haze::HazeGpu::bytes_live)
+    }
+
+    /// Half-resolution `[width, height]` of the current haze scratch texture, if allocated.
+    #[must_use]
+    pub fn haze_half_res_size(&self) -> Option<[u32; 2]> {
+        self.haze_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(crate::haze::HazeGpu::half_res_size)
+    }
+
+    /// Reads back the half-resolution `Rgba16Float` volumetric haze march output (`[r, g, b]` in
+    /// linear unit-white radiance, rows top to bottom) when allocated (waits for the GPU: tests
+    /// only).
+    ///
+    /// # Errors
+    /// When the GPU read-back or buffer mapping fails.
+    pub fn read_haze_half_res_rgb(&self, gpu: &Gpu) -> Result<Option<Vec<[f32; 3]>>, String> {
+        let guard = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|hg| hg.read_half_res_rgb(gpu)).transpose().map(Option::flatten)
+    }
+
     /// Draws `frame` into `target` explicitly demanding the `Rgba16Float` HDR route and per-sample
     /// final pass (refusing data-look panes and non-`Shaded` draw styles with a named
     /// [`crate::hdr::HdrRouteError`], rather than silently skipping to the display route).
@@ -920,6 +1010,7 @@ impl Renderer {
             });
         }
         *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The pane's look: its own, else the scene's (written into the view the world prepares by).
         let world_view = crate::look::with_scene_look(frame.view, frame.scene);
         let effective_look = world_view.look.unwrap_or_default();
@@ -1023,6 +1114,32 @@ impl Renderer {
                 }
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
+            let sway_rules = frame
+                .scene
+                .world
+                .as_ref()
+                .map(|w| cav_sim::materials::sway_rules(&w.materials))
+                .unwrap_or_default();
+            let rig_sway_rule = frame
+                .scene
+                .materials
+                .iter()
+                .find_map(|m| m.sway.as_ref())
+                .map(crate::sway::SwayRule::from_spec)
+                .unwrap_or_else(|| {
+                    crate::sway::SwayRule::from_spec(&cav_sim::materials::SwayRuleSpec::oak_foliage())
+                });
+            let max_world_inflate = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
+                m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_amplitude_m())
+            });
+            let wind_state = crate::sway::WindFrameState::resolve(
+                frame.scene,
+                frame.time,
+                camera.origin,
+                resolved_look.visual_sway,
+                max_world_inflate,
+            );
+            world.set_visual_sway(wind_state, sway_rules);
             let rig_draw = rig
                 .prepare(
                     gpu,
@@ -1034,6 +1151,8 @@ impl Renderer {
                         highlight: frame.highlight,
                         style: frame.view.style,
                         hidden: &frame.view.hidden,
+                        wind: wind_state,
+                        sway_rule: rig_sway_rule,
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;
@@ -1088,6 +1207,35 @@ impl Renderer {
         {
             cav_prof::span!(L1, "render.encode");
             let sun_direction = world.daylight.sun_direction;
+            let haze_params = *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let haze_active = world.light_group().is_some()
+                && (resolved_look.haze || haze_params.control == crate::haze::HazeControl::ForceOnDataLook);
+            let haze_plan = if haze_active {
+                let caps = *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let latest_times = self.timer.latest();
+                let next_frame = self.timer.next_frame();
+                let time_cap_steps = self
+                    .haze_cap_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .update(haze_params.steps, &caps, latest_times.as_ref(), next_frame);
+                let plan = caps.plan(
+                    target.size,
+                    haze_params.steps,
+                    world.haze_cores().len() as u32,
+                    time_cap_steps,
+                );
+                if plan.note.is_some()
+                    && ((!effective_look.is_data_layers() && frame.view.style == DrawStyle::Shaded)
+                        || haze_params.control == crate::haze::HazeControl::ForceOnDataLook)
+                {
+                    *self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        plan.note.clone();
+                }
+                Some(plan)
+            } else {
+                None
+            };
             gpu.checked(|| {
                 self.draw_things(
                     gpu,
@@ -1099,9 +1247,11 @@ impl Renderer {
                     resolved_look,
                     sun_direction,
                     frame.time,
-                    draw.as_ref().map(|d| (&mut *world, d)),
+                    &mut *world,
+                    draw.as_ref(),
                     rig_draw.as_ref(),
                     use_hdr_route.then_some(post),
+                    haze_plan.as_ref().map(|p| (&haze_params, p)),
                 );
             })
             .map_err(HdrRouteError::Gpu)
@@ -1123,6 +1273,9 @@ impl Renderer {
         let world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut notes = world.notes.clone();
         if let Some(note) = self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            notes.push(note);
+        }
+        if let Some(note) = self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             notes.push(note);
         }
         (world.counts(), notes)
@@ -1251,9 +1404,11 @@ impl Renderer {
         look: crate::look::ResolvedLook,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
-        mut world: Option<(&mut crate::world::WorldGpu, &crate::world::WorldDraw)>,
+        world_gpu: &mut crate::world::WorldGpu,
+        world_draw: Option<&crate::world::WorldDraw>,
         rig_draw: Option<&crate::rig::RigDraw<'_>>,
         active_hdr: Option<crate::hdr::HdrPost>,
+        active_haze: Option<(&crate::haze::HazeParams, &crate::haze::HazePlan)>,
     ) {
         let [width, height] = target.size;
         let xray = style == DrawStyle::XRay;
@@ -1263,7 +1418,7 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let want_aerial = look.aerial_perspective && world.is_some();
+        let want_aerial = look.aerial_perspective && world_draw.is_some();
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
@@ -1276,7 +1431,7 @@ impl Renderer {
                     )
                 })
             })
-            .or_else(|| world.as_ref().and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
+            .or_else(|| world_draw.and_then(|draw| draw.sky(&world_gpu.daylight)))
             .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {
@@ -1343,7 +1498,7 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
-            world.as_ref().map_or(0.0, |(gw, _)| gw.daylight.fog_density.max(0.0))
+            if world_draw.is_some() { world_gpu.daylight.fog_density.max(0.0) } else { 0.0 }
         } else {
             0.0
         };
@@ -1390,20 +1545,20 @@ impl Renderer {
         );
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
-        if let Some((gpu_world, draw)) = world.as_ref() {
+        if let Some(draw) = world_draw {
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
-            gpu_world.cull(&self.world, &mut encoder, draw, writes);
+            world_gpu.cull(&self.world, &mut encoder, draw, writes);
         }
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
-            if let Some((gpu_world, draw)) = world.as_mut() {
+            if let Some(draw) = world_draw {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 let cloud_shadow_res =
                     clouds_prepared.as_ref().map(|cp| (cp.coverage_view, cp.shadow_uniform));
-                gpu_world.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
+                world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
             }
             let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
                 PaneRouteTargets::Display { multisampled, .. } => (
@@ -1471,10 +1626,10 @@ impl Renderer {
             // at the world's end and the lines at the pass's.
             let chunks_start = timing.mark(&mut pass);
             let mut chunks_end = None;
-            if let Some((gpu_world, draw)) = world.as_ref() {
+            if let Some(draw) = world_draw {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 chunks_end =
-                    gpu_world.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
+                    world_gpu.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             let lines_start = timing.mark(&mut pass);
@@ -1550,6 +1705,50 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
+        let (haze_passes, haze_draws, haze_bytes_uploaded) =
+            if let (Some((haze_params, haze_plan)), Some(light_group)) =
+                (active_haze, world_gpu.light_group())
+                && haze_plan.steps > 0
+                && haze_params.sigma_s > 0.0
+            {
+                let mut haze_guard = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hg = haze_guard
+                    .get_or_insert_with(|| crate::haze::HazeGpu::new(gpu, self.world.light_layout()));
+                let cores = crate::haze::select_nearest_cores(
+                    world_gpu.haze_cores(),
+                    world_gpu.haze_grid_origin(),
+                    camera,
+                    haze_plan.max_cores as usize,
+                );
+                let core_radius_m = haze_params.core_radius_cells.max(0.0) * world_gpu.haze_cell0_m();
+                let uniform = crate::haze::HazeUniform::of(
+                    camera,
+                    target.size,
+                    haze_params,
+                    core_radius_m,
+                    haze_plan.steps,
+                    cores.len() as u32,
+                    0,
+                );
+                let (scene_comp_view, hdr_samples) = match &*route_guard {
+                    PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                    PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+                };
+                hg.encode(
+                    gpu,
+                    &mut encoder,
+                    target.size,
+                    &target.resolved_depth_view,
+                    light_group,
+                    scene_comp_view,
+                    hdr_samples,
+                    &uniform,
+                    &cores,
+                    &mut timing,
+                )
+            } else {
+                (0, 0, 0)
+            };
         let (hdr_passes, hdr_draws, hdr_bytes_uploaded) = match (active_hdr, &*route_guard, hdr_lock.as_mut())
         {
             (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => {
@@ -1591,28 +1790,30 @@ impl Renderer {
             + rig_draw.map_or(0, |r| r.bytes_uploaded)
             + sky_bytes_uploaded
             + clouds_bytes_uploaded
+            + haze_bytes_uploaded
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
-        let has_cull = world.as_ref().is_some_and(|(_, d)| d.has_items());
-        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional hdr (resolve + final)
-        let passes = sky_compute_passes + u64::from(has_cull) + 2 + hdr_passes;
+        let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
+        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional haze (march + composite) + optional hdr (resolve + final)
+        let passes = sky_compute_passes + u64::from(has_cull) + 2 + haze_passes + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
         if has_cull {
             cav_prof::count!(work, "gpu.dispatches", 1);
         }
-        let (world_draws, indirect_draws) = world.as_ref().map_or((0, 0), |(gw, d)| gw.draw_counts(d));
+        let (world_draws, indirect_draws) = world_draw.map_or((0, 0), |d| world_gpu.draw_counts(d));
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
             + rig_draw.map_or(0, |r| r.batches.len() as u64)
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
             + 1 // +1 for depth_resolve fullscreen triangle
+            + haze_draws
             + hdr_draws;
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
         if indirect_draws > 0 {
             cav_prof::count!(work, "gpu.indirect_draws", indirect_draws);
         }
-        if let Some((_, d)) = world {
+        if let Some(d) = world_draw {
             let (chunks_drawn, bricks_marched) = crate::world::WorldGpu::item_counts(d);
             cav_prof::count!(work, "gpu.chunks_drawn", chunks_drawn);
             cav_prof::count!(work, "gpu.bricks_marched", bricks_marched);

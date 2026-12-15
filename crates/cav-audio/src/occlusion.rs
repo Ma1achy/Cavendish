@@ -868,6 +868,8 @@ pub struct OcclusionStats {
     pub graph_nodes: u64,
     /// A\* node expansions executed.
     pub graph_expansions: u64,
+    /// Sources culled by fixed-point integer audibility culling (`TASK-S31-08`).
+    pub culled_sources: u64,
 }
 
 impl OcclusionStats {
@@ -889,6 +891,7 @@ impl OcclusionStats {
         self.dda_steps += other.dda_steps;
         self.graph_nodes += other.graph_nodes;
         self.graph_expansions += other.graph_expansions;
+        self.culled_sources += other.culled_sources;
     }
 }
 

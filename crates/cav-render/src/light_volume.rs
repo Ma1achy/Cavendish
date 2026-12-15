@@ -639,6 +639,8 @@ pub struct LightVolume {
     frame: u32,
     /// Rays a lobe in the adaptive rule: 4, the reference's (1 is a control).
     strata: u32,
+    /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
+    haze_cores: Vec<crate::haze::HazeCore>,
 }
 
 impl LightVolume {
@@ -755,6 +757,7 @@ impl LightVolume {
             shift: [0.0; 3],
             frame: 0,
             strata: 4,
+            haze_cores: Vec::new(),
         }
     }
 
@@ -925,7 +928,20 @@ impl LightVolume {
             roots: flat.roots,
         });
         self.clipmap.invalidate();
+        self.haze_cores = crate::haze::extract_cores_from_flat(flat);
         Ok(())
+    }
+
+    /// Analytic near-field emitter cores extracted from the current light scene (`TASK-S21-23`).
+    #[must_use]
+    pub fn haze_cores(&self) -> &[crate::haze::HazeCore] {
+        &self.haze_cores
+    }
+
+    /// Base voxel side length in metres of this light volume's clipmap.
+    #[must_use]
+    pub const fn pitch(&self) -> f64 {
+        self.clipmap.pitch
     }
 
     /// Gives the volume the world its shadow rays see, or `None` to switch the shadows off (the

@@ -50,9 +50,15 @@ pub struct ResolvedLook {
     /// casts projected ground shadows onto shaded world surfaces: only in a lit (`Shaded`) draw
     /// and a look with `clouds` on.
     pub clouds: bool,
+    /// Whether volumetric haze around glowing emitters from the S21-10 light volume is active
+    /// (`TASK-S21-23`, [`crate::haze`]): only in a lit (`Shaded`) draw and a look with `haze` on.
+    pub haze: bool,
     /// Post-processing settings (`TASK-S21-21`, [`PostSpec`]): only in a lit (`Shaded`) draw,
     /// never in the data look (`is_data_layers()`), and `None` when `quality == PostQuality::Off`.
     pub post: Option<PostSpec>,
+    /// Whether visual-only vertex-shader wind sway and leaf flutter are active (`TASK-S6-34`,
+    /// `sway.wgsl`): `false` in the data look (`0.0` displacement bit-for-bit).
+    pub visual_sway: bool,
 }
 
 impl ResolvedLook {
@@ -76,7 +82,9 @@ impl ResolvedLook {
             aerial_perspective: key_light && look.aerial_perspective,
             sun_shadows: key_light && look.sun_shadows,
             clouds: key_light && look.clouds,
+            haze: key_light && look.haze,
             post,
+            visual_sway: look.visual_sway,
         }
     }
 }
@@ -116,6 +124,7 @@ pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<St
             || r.aerial_perspective
             || r.sun_shadows
             || r.clouds
+            || r.haze
             || post_on)
     {
         return None;
@@ -166,6 +175,8 @@ mod tests {
             assert!(!r.aerial_perspective, "{style:?}");
             assert!(!r.sun_shadows, "{style:?}");
             assert!(!r.clouds, "{style:?}");
+            assert!(!r.haze, "{style:?}");
+            assert!(!r.visual_sway, "{style:?}");
             assert_eq!(r.post, None, "{style:?}");
         }
     }
@@ -195,6 +206,9 @@ mod tests {
         let mut clouds_only = v.clone();
         clouds_only.look = Some(LookSpec { clouds: true, ..LookSpec::data() });
         assert!(badge(&clouds_only, &scene, true).is_some(), "clouds shift surface colours");
+        let mut haze_only = v.clone();
+        haze_only.look = Some(LookSpec { haze: true, ..LookSpec::data() });
+        assert!(badge(&haze_only, &scene, true).is_some(), "volumetric haze shifts colours");
         let mut sky_plus_post = v.clone();
         sky_plus_post.look = Some(LookSpec { sky: true, post: Some(PostSpec::beauty()), ..LookSpec::data() });
         let post_lit_badge = badge(&sky_plus_post, &scene, true).expect("active post shifts colours");
@@ -394,5 +408,22 @@ mod tests {
         let only_clouds = LookSpec { clouds: true, ..LookSpec::data() };
         let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_clouds));
         assert!(r.clouds && !r.daylight && !r.sky && !r.sun_shadows && !r.emitter_light);
+    }
+
+    /// TASK-S21-23: volumetric haze resolves on in the beauty look's shaded style only, behind its
+    /// own `haze` field. Control: the data look, non-shaded styles, and a look with only `daylight`
+    /// on resolve `haze` to `false`.
+    #[test]
+    fn haze_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).haze);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).haze);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).haze, "{style:?}");
+        }
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight)).haze);
+        let only_haze = LookSpec { haze: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_haze));
+        assert!(r.haze && !r.daylight && !r.sky && !r.aerial_perspective && !r.emitter_light);
     }
 }

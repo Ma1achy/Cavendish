@@ -18,6 +18,7 @@ use cav_core::voxel::shape::Cuboid;
 use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, Piece, WorldGrid, voxelise_chunk};
 use cav_core::voxel::{Aabb, Grid, voxelise};
 
+use crate::source_tree::*;
 use crate::{
     AIR_DENSITY_KG_M3, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium, AmbisonicBus,
     AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCK_LEN, BandFilterKind,
@@ -6106,5 +6107,610 @@ fn r4_echo_byte_identity_and_a32_bounds() {
     eprintln!(
         "SA-7 R4 echo matrix: runs={}, f64_diff={}, wav_diff={}",
         rep.runs_compared, rep.differing_f64_bytes, rep.differing_wav_bytes,
+    );
+}
+
+fn test_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn test_unit_f64(state: &mut u64) -> f64 {
+    (test_splitmix64(state) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+#[test]
+fn sa12a_source_tree_integer_summaries_conservation_order_threads_and_edits() {
+    use cav_core::voxel::world::{ChunkKey, WorldGrid};
+
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
+    let mut rng = 0x5A12_0001u64;
+    let mut entries = Vec::with_capacity(200);
+    for i in 0..200u64 {
+        let x = -40.0 + 80.0 * test_unit_f64(&mut rng);
+        let y = -40.0 + 80.0 * test_unit_f64(&mut rng);
+        let z = -20.0 + 40.0 * test_unit_f64(&mut rng);
+        let mut bands = [0.0; EAR_BANDS];
+        for (b, slot) in bands.iter_mut().enumerate() {
+            if !test_splitmix64(&mut rng).is_multiple_of(3) {
+                *slot = 1.0e-3 + 25.0 * test_unit_f64(&mut rng) * (1.0 + 0.1 * (b as f64));
+            }
+        }
+        let src = SoundSource::try_new(
+            SourceId(i),
+            SourceAttachment::World(Pose::at(Vec3::new(x, y, z))),
+            bands,
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            if i % 5 == 0 { GainLaw::GroundPlane } else { GainLaw::FreeField },
+            Generator::Silence,
+        )
+        .unwrap();
+        entries.push(SourceEntry::from_sound_source(&src, Vec3::new(x, y, z)));
+    }
+
+    let tree_t1 = SourceTree::build(&entries, grid, 4, 1).unwrap();
+    let tree_t2 = SourceTree::build(&entries, grid, 4, 2).unwrap();
+    let tree_t6 = SourceTree::build(&entries, grid, 4, 6).unwrap();
+    assert_eq!(tree_t1, tree_t2, "1 vs 2 threads must produce identical trees");
+    assert_eq!(tree_t1, tree_t6, "1 vs 6 threads must produce identical trees");
+
+    // Exact integer flux conservation through every level (`SA-12a`).
+    let leaf_sum = tree_t1.leaf_flux_sum().unwrap();
+    for lvl in 0..tree_t1.levels() {
+        let lvl_sum = tree_t1.level_flux(lvl).unwrap();
+        assert_eq!(
+            lvl_sum, leaf_sum,
+            "level {lvl} integer flux sum {lvl_sum:?} must equal leaf sum {leaf_sum:?}"
+        );
+    }
+
+    // 100 random input permutations produce identical tree summaries and bytes.
+    let mut perm = entries.clone();
+    for p in 0..100 {
+        for i in (1..perm.len()).rev() {
+            let j = (test_splitmix64(&mut rng) as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        let tree_p = SourceTree::build(&perm, grid, 4, 2).unwrap();
+        assert_eq!(tree_p, tree_t1, "permutation {p} must yield identical SourceTree");
+    }
+
+    // Compact node far from its corner keeps exact integer-anchored spread without cancellation.
+    let far_shift = [1i64 << 32, 1i64 << 32, 1i64 << 32];
+    let s_local = SourceSummary::of_source([100, 100, 100], [POWER_ONE; EAR_BANDS])
+        .unwrap()
+        .checked_add(&SourceSummary::of_source([120, 100, 100], [POWER_ONE; EAR_BANDS]).unwrap())
+        .unwrap();
+    let s_far = s_local.shifted(far_shift).unwrap();
+    assert!(
+        (s_far.spread(0) - s_local.spread(0)).abs() <= 1.0e-6 * s_local.spread(0),
+        "far spread {} vs local {}",
+        s_far.spread(0),
+        s_local.spread(0)
+    );
+
+    // Incremental `SourceTree::update` equals fresh `SourceTree::build` bit for bit across 30 edits.
+    let mut world_entries = entries.clone();
+    let mut current_tree = tree_t1.clone();
+    for step in 0..30u64 {
+        let idx = (test_splitmix64(&mut rng) as usize) % world_entries.len();
+        let old_chunk = chunk_of_pos_units([0, 1, 2].map(|a| {
+            crate::portable_rint_i64(
+                (world_entries[idx].position.to_array()[a] - grid.origin.to_array()[a])
+                    * (CELL_POS_UNITS as f64)
+                    / grid.pitch,
+            )
+        }));
+        if step % 3 == 0 {
+            world_entries.swap_remove(idx);
+            let in_old: Vec<SourceEntry> = world_entries
+                .iter()
+                .copied()
+                .filter(|e| {
+                    let k = chunk_of_pos_units([0, 1, 2].map(|a| {
+                        crate::portable_rint_i64(
+                            (e.position.to_array()[a] - grid.origin.to_array()[a]) * (CELL_POS_UNITS as f64)
+                                / grid.pitch,
+                        )
+                    }));
+                    k == old_chunk
+                })
+                .collect();
+            current_tree = current_tree.update(&[old_chunk], &in_old, 2).unwrap();
+        } else {
+            let new_pos = Vec3::new(
+                -30.0 + 60.0 * test_unit_f64(&mut rng),
+                -30.0 + 60.0 * test_unit_f64(&mut rng),
+                -15.0 + 30.0 * test_unit_f64(&mut rng),
+            );
+            world_entries[idx].position = new_pos;
+            world_entries[idx].band_power_watts[0] += 0.5;
+            let new_chunk = chunk_of_pos_units([0, 1, 2].map(|a| {
+                crate::portable_rint_i64(
+                    (new_pos.to_array()[a] - grid.origin.to_array()[a]) * (CELL_POS_UNITS as f64)
+                        / grid.pitch,
+                )
+            }));
+            let dirty_chunks = [old_chunk, new_chunk];
+            let replacement: Vec<SourceEntry> = world_entries
+                .iter()
+                .copied()
+                .filter(|e| {
+                    let k = chunk_of_pos_units([0, 1, 2].map(|a| {
+                        crate::portable_rint_i64(
+                            (e.position.to_array()[a] - grid.origin.to_array()[a]) * (CELL_POS_UNITS as f64)
+                                / grid.pitch,
+                        )
+                    }));
+                    k == old_chunk || k == new_chunk
+                })
+                .collect();
+            current_tree = current_tree.update(&dirty_chunks, &replacement, 2).unwrap();
+        }
+        let fresh = SourceTree::build(&world_entries, grid, 4, 1).unwrap();
+        assert_eq!(current_tree, fresh, "incremental update step {step} must equal fresh build");
+    }
+
+    // Control (i): Float-averaged summary depends on input order.
+    let wide_dynamic = vec![
+        SourceEntry::new(SourceId(1), Vec3::new(1.0, 2.0, 3.0), [1.0e5; EAR_BANDS]),
+        SourceEntry::new(SourceId(2), Vec3::new(10.0, -4.0, 7.0), [2.5e-3; EAR_BANDS]),
+        SourceEntry::new(SourceId(3), Vec3::new(-5.0, 6.0, 1.0), [2.5e-3; EAR_BANDS]),
+        SourceEntry::new(SourceId(4), Vec3::new(2.0, 3.0, -2.0), [2.5e-3; EAR_BANDS]),
+    ];
+    let mut wide_rev = wide_dynamic.clone();
+    wide_rev.reverse();
+    let f_fwd = FloatAveragedSummaryControl::from_entries(&wide_dynamic);
+    let f_rev = FloatAveragedSummaryControl::from_entries(&wide_rev);
+    assert_ne!(
+        f_fwd.power[0].to_bits(),
+        f_rev.power[0].to_bits(),
+        "float-averaged summary control must depend on source order"
+    );
+    assert_ne!(
+        f_fwd.centroid[0][0].to_bits(),
+        f_rev.centroid[0][0].to_bits(),
+        "float-averaged centroid control must depend on source order"
+    );
+
+    // Control (ii): Overflowing sum is refused cleanly rather than wrapping.
+    let huge = SourceSummary::of_source([1, 1, 1], [u64::MAX; EAR_BANDS]).unwrap();
+    let mut huge_shifted = huge;
+    huge_shifted.flux[0] = u128::MAX - 10;
+    assert_eq!(huge_shifted.checked_add(&huge), Err(SourceTreeError::FluxOverflow));
+    assert_eq!(ChunkKey::new(0, 0, 0), chunk_of_pos_units([0, 0, 0]));
+
+    eprintln!(
+        "SA-12a: nodes={}, leaves={}, bytes={}, float_ctrl_diff={:.3e}",
+        tree_t1.len(),
+        tree_t1.leaf_count(),
+        tree_t1.bytes(),
+        (f_fwd.power[0] - f_rev.power[0]).abs(),
+    );
+}
+
+#[test]
+fn sa12b_source_tree_cut_two_corners_scaling_pure_function_and_controls() {
+    use cav_core::voxel::world::{ChunkKey, WorldGrid};
+
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
+    let air = AirMedium::standard_20c_70rh();
+    let c_sound = air.sound_speed_m_s();
+
+    // 1. Random multi-chunk scene: 1 000 listener points, epsilon = 0.05, air off and on.
+    let mut rng = 0x5A12_0002u64;
+    let mut scene_entries = Vec::with_capacity(120);
+    for i in 0..120u64 {
+        let pos = Vec3::new(
+            48.0 * test_unit_f64(&mut rng),
+            48.0 * test_unit_f64(&mut rng),
+            24.0 * test_unit_f64(&mut rng),
+        );
+        let mut bands = [0.0; EAR_BANDS];
+        for slot in &mut bands {
+            *slot = 0.05 + 5.0 * test_unit_f64(&mut rng);
+        }
+        scene_entries.push(SourceEntry::new(SourceId(i), pos, bands));
+    }
+    let scene_tree = SourceTree::build(&scene_entries, grid, 4, 2).unwrap();
+    let cut_cfg = SourceCutConfig { epsilon: 0.05, ..SourceCutConfig::default() };
+
+    let mut worst_rel_no_air = 0.0f64;
+    let mut worst_rel_air = 0.0f64;
+    let mut merged_points = 0usize;
+    for pt_idx in 0..1_000 {
+        let p = Vec3::new(
+            -120.0 + 280.0 * test_unit_f64(&mut rng),
+            -120.0 + 280.0 * test_unit_f64(&mut rng),
+            -60.0 + 160.0 * test_unit_f64(&mut rng),
+        );
+        let cut_no_air = scene_tree.evaluate_cut(p, &cut_cfg, None, c_sound).unwrap();
+        let ref_no_air = scene_tree.evaluate_all_leaves(p, None, MIN_DISTANCE_M, c_sound, false);
+        let cut_air = scene_tree.evaluate_cut(p, &cut_cfg, Some(&air), c_sound).unwrap();
+        let ref_air = scene_tree.evaluate_all_leaves(p, Some(&air), MIN_DISTANCE_M, c_sound, false);
+
+        if cut_no_air.bands[0].nodes_used > 0 {
+            merged_points += 1;
+        }
+        for b in 0..EAR_BANDS {
+            let rel_no = (cut_no_air.bands[b].total_intensity - ref_no_air[b].total_intensity).abs()
+                / ref_no_air[b].total_intensity;
+            let rel_air = (cut_air.bands[b].total_intensity - ref_air[b].total_intensity).abs()
+                / ref_air[b].total_intensity;
+            worst_rel_no_air = worst_rel_no_air.max(rel_no);
+            worst_rel_air = worst_rel_air.max(rel_air);
+            assert!(
+                rel_no <= cut_cfg.epsilon + 1.0e-12,
+                "pt {pt_idx} band {b} no-air cut rel err {rel_no} > {}",
+                cut_cfg.epsilon
+            );
+            assert!(
+                rel_air <= cut_cfg.epsilon + 1.0e-12,
+                "pt {pt_idx} band {b} air cut rel err {rel_air} > {}",
+                cut_cfg.epsilon
+            );
+        }
+    }
+    assert!(merged_points >= 200, "cut only merged at {merged_points} of 1 000 points");
+
+    // 2. Two equal sources at opposite corners of chunk (0, 0, 0) (`s = 8.0 m`).
+    let s_m = 32.0 * grid.pitch;
+    let corner_entries = vec![
+        SourceEntry::new(SourceId(0), Vec3::new(0.125, 0.125, 0.125), [2.0; EAR_BANDS]),
+        SourceEntry::new(SourceId(1), Vec3::new(7.875, 7.875, 7.875), [2.0; EAR_BANDS]),
+    ];
+    let corner_tree = SourceTree::build(&corner_entries, grid, 2, 1).unwrap();
+    let centre_box = Vec3::new(0.5 * s_m, 0.5 * s_m, 0.5 * s_m);
+
+    let mut two_corner_worst_rig = 0.0f64;
+    let mut two_corner_nodes_far = 0usize;
+    let mut two_corner_fit_d3 = 0.0f64;
+    let fit_cfg = SourceCutConfig { rule: SourceCutRule::FitControl, ..cut_cfg };
+
+    for &ratio in &[3.0, 4.0, 8.0, 12.0] {
+        for i in 0..100 {
+            let dir = fibonacci_sphere_direction(i, 100);
+            let p = centre_box + dir * (ratio * s_m);
+            let cut_rig = corner_tree.evaluate_cut(p, &cut_cfg, None, c_sound).unwrap();
+            let all_ref = corner_tree.evaluate_all_leaves(p, None, MIN_DISTANCE_M, c_sound, false);
+            for b in 0..EAR_BANDS {
+                let rel = (cut_rig.bands[b].total_intensity - all_ref[b].total_intensity).abs()
+                    / all_ref[b].total_intensity;
+                two_corner_worst_rig = two_corner_worst_rig.max(rel);
+                assert!(
+                    rel <= cut_cfg.epsilon + 1.0e-12,
+                    "two-corner ratio {ratio} band {b} rig err {rel} > 0.05"
+                );
+            }
+            if ratio >= 12.0 {
+                two_corner_nodes_far += cut_rig.bands[0].nodes_used;
+            }
+            // Also verify with air absorption at ratio 12.0.
+            let cut_air = corner_tree.evaluate_cut(p, &cut_cfg, Some(&air), c_sound).unwrap();
+            let all_air = corner_tree.evaluate_all_leaves(p, Some(&air), MIN_DISTANCE_M, c_sound, false);
+            for b in 0..EAR_BANDS {
+                let rel = (cut_air.bands[b].total_intensity - all_air[b].total_intensity).abs()
+                    / all_air[b].total_intensity;
+                assert!(rel <= cut_cfg.epsilon + 1.0e-12, "two-corner air err {rel} > 0.05");
+            }
+            if ratio == 3.0 {
+                let cut_fit = corner_tree.evaluate_cut(p, &fit_cfg, None, c_sound).unwrap();
+                let rel_fit = (cut_fit.bands[0].total_intensity - all_ref[0].total_intensity).abs()
+                    / all_ref[0].total_intensity;
+                two_corner_fit_d3 = two_corner_fit_d3.max(rel_fit);
+            }
+        }
+    }
+    assert!(two_corner_nodes_far > 0, "rigorous gate must merge two-corner node at d = 12 s");
+    assert!(two_corner_fit_d3 > 0.10, "FitControl at d = 3 s must fail > 10%, got {two_corner_fit_d3:.4}");
+
+    // 3. Asymmetric off-centre node: power-weighted centroid O((s/d)^2) vs geometric-centre O(s/d).
+    let asym_entries = vec![
+        SourceEntry::new(SourceId(0), Vec3::new(1.0, 1.0, 1.0), [4.0; EAR_BANDS]),
+        SourceEntry::new(SourceId(1), Vec3::new(1.5, 1.0, 1.0), [1.0; EAR_BANDS]),
+    ];
+    let asym_tree = SourceTree::build(&asym_entries, grid, 1, 1).unwrap();
+    let chunk0 = SourceNodeKey::chunk(ChunkKey::new(0, 0, 0));
+    let ratios = [4.0f64, 8.0, 16.0, 32.0, 64.0];
+    let mut cen_errs = Vec::with_capacity(ratios.len());
+    let mut geom_errs = Vec::with_capacity(ratios.len());
+    for &r in &ratios {
+        let p = centre_box + Vec3::new(r * s_m, 0.2 * r * s_m, 0.1 * r * s_m);
+        let exact = asym_tree.evaluate_all_leaves(p, None, MIN_DISTANCE_M, c_sound, false)[0].total_intensity;
+        let cen = asym_tree.evaluate_node_band(chunk0, 0, p, None, false, MIN_DISTANCE_M).unwrap();
+        let geom = asym_tree.evaluate_node_band(chunk0, 0, p, None, true, MIN_DISTANCE_M).unwrap();
+        cen_errs.push((cen - exact).abs() / exact);
+        geom_errs.push((geom - exact).abs() / exact);
+    }
+    let log_slope = |ys: &[f64]| -> f64 {
+        let xs: Vec<f64> = ratios.iter().map(|&r| r.ln()).collect();
+        let lns: Vec<f64> = ys.iter().map(|&y| y.ln()).collect();
+        let mx = xs.iter().sum::<f64>() / (xs.len() as f64);
+        let my = lns.iter().sum::<f64>() / (lns.len() as f64);
+        let num: f64 = xs.iter().zip(&lns).map(|(x, y)| (x - mx) * (y - my)).sum();
+        let den: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
+        num / den
+    };
+    let slope_cen = log_slope(&cen_errs);
+    let slope_geom = log_slope(&geom_errs);
+    assert!(slope_cen <= -1.85, "power-weighted centroid must scale as O((s/d)^2), got slope {slope_cen:.3}");
+    assert!(
+        (-1.15..=-0.85).contains(&slope_geom),
+        "geometric-centre control must scale as O(s/d), got slope {slope_geom:.3}"
+    );
+    assert!(
+        geom_errs[3] > 10.0 * cen_errs[3],
+        "at d=32s geometric-centre error {} must exceed 10x centroid error {}",
+        geom_errs[3],
+        cen_errs[3]
+    );
+    // Cut-level check of GeometricCentreControl at d = 12 s.
+    let p_12 = centre_box + Vec3::new(12.0 * s_m, 0.0, 0.0);
+    let exact_12 =
+        asym_tree.evaluate_all_leaves(p_12, None, MIN_DISTANCE_M, c_sound, false)[0].total_intensity;
+    let cut_geom = asym_tree
+        .evaluate_cut(
+            p_12,
+            &SourceCutConfig { rule: SourceCutRule::GeometricCentreControl, ..cut_cfg },
+            None,
+            c_sound,
+        )
+        .unwrap();
+    let rel_geom_cut = (cut_geom.bands[0].total_intensity - exact_12).abs() / exact_12;
+    assert!(
+        rel_geom_cut > cut_cfg.epsilon,
+        "GeometricCentreControl cut error {rel_geom_cut:.4} must violate epsilon = {}",
+        cut_cfg.epsilon
+    );
+
+    // 4. Pure function, world-snapped, no history: identical bits regardless of prior listener path.
+    let target_p = Vec3::new(82.3, -44.7, 19.1);
+    let snapped_cfg = SourceCutConfig { snap_listener_to_cell: true, ..cut_cfg };
+    for cfg in [cut_cfg, snapped_cfg] {
+        let direct_cut = scene_tree.evaluate_cut(target_p, &cfg, Some(&air), c_sound).unwrap();
+        let _ = scene_tree.evaluate_cut(Vec3::new(-10.0, 5.0, 2.0), &cfg, Some(&air), c_sound).unwrap();
+        let _ = scene_tree.evaluate_cut(Vec3::new(200.0, 120.0, 40.0), &cfg, Some(&air), c_sound).unwrap();
+        let path_a_cut = scene_tree.evaluate_cut(target_p, &cfg, Some(&air), c_sound).unwrap();
+        let _ = scene_tree.evaluate_cut(Vec3::new(0.0, -250.0, -30.0), &cfg, Some(&air), c_sound).unwrap();
+        let path_b_cut = scene_tree.evaluate_cut(target_p, &cfg, Some(&air), c_sound).unwrap();
+        assert_eq!(direct_cut, path_a_cut, "cut must be a pure function of position (path A)");
+        assert_eq!(direct_cut, path_b_cut, "cut must be a pure function of position (path B)");
+    }
+
+    // 5. `max_nodes` cap raises `effective_epsilon` while still bounding error at `effective_epsilon`.
+    let cap_cfg = SourceCutConfig { epsilon: 1.0e-4, max_nodes: 16, ..cut_cfg };
+    let cap_p = Vec3::new(220.0, 180.0, 60.0);
+    let cap_cut = scene_tree.evaluate_cut(cap_p, &cap_cfg, None, c_sound).unwrap();
+    let cap_ref = scene_tree.evaluate_all_leaves(cap_p, None, MIN_DISTANCE_M, c_sound, false);
+    assert!(cap_cut.bands[0].effective_epsilon > cap_cfg.epsilon);
+    assert!(cap_cut.bands[0].nodes_used + cap_cut.bands[0].leaves_used <= 16);
+    let cap_rel =
+        (cap_cut.bands[0].total_intensity - cap_ref[0].total_intensity).abs() / cap_ref[0].total_intensity;
+    assert!(cap_rel <= cap_cut.bands[0].effective_epsilon + 1.0e-12);
+
+    eprintln!(
+        "SA-12b: rand_worst_no_air={worst_rel_no_air:.4}, rand_worst_air={worst_rel_air:.4}, \
+         two_corner_rig={two_corner_worst_rig:.4}, two_corner_fit_d3={two_corner_fit_d3:.4}, \
+         slope_cen={slope_cen:.3}, slope_geom={slope_geom:.3}, geom_32s={:.4} vs cen_32s={:.6}",
+        geom_errs[3], cen_errs[3],
+    );
+}
+
+#[test]
+fn audibility_culling_fixed_point_order_independent_and_direct_model_integration() {
+    let air = AirMedium::standard_20c_70rh();
+    let aud_cfg = AudibilityConfig::default();
+
+    // 0: Loud masker (1.0 W at 5 m -> ~89 dB SPL).
+    // 1: Sub-threshold source (1e-12 W at 50 m -> < -30 dB SPL).
+    // 2: Quiet source above absolute threshold (~27 dB SPL at 1 kHz) but > 61 dB below masker!
+    // 3: Audible unmasked source (0.05 W at 10 m -> ~70 dB SPL).
+    // 4: Occluded source (0.05 W at 10 m with 60 dB TL lower bound -> ~10 dB SPL, masked by 79 dB).
+    let items = vec![
+        AudibilityItemInput {
+            band_power_watts: [1.0; EAR_BANDS],
+            distance_m: 5.0,
+            tl_lower_bound_db: [0.0; EAR_BANDS],
+        },
+        AudibilityItemInput {
+            band_power_watts: [1.0e-12; EAR_BANDS],
+            distance_m: 50.0,
+            tl_lower_bound_db: [0.0; EAR_BANDS],
+        },
+        AudibilityItemInput {
+            band_power_watts: [1.0e-4; EAR_BANDS],
+            distance_m: 60.0,
+            tl_lower_bound_db: [0.0; EAR_BANDS],
+        },
+        AudibilityItemInput {
+            band_power_watts: [0.05; EAR_BANDS],
+            distance_m: 10.0,
+            tl_lower_bound_db: [0.0; EAR_BANDS],
+        },
+        AudibilityItemInput {
+            band_power_watts: [0.05; EAR_BANDS],
+            distance_m: 10.0,
+            tl_lower_bound_db: [60.0; EAR_BANDS],
+        },
+    ];
+    let rep = cull_audibility(&items, &air, true, &aud_cfg).unwrap();
+    assert_eq!(rep.kept, vec![true, false, false, true, false]);
+    assert_eq!(rep.culled_count, 3);
+
+    // Order independence of the integer sum & masking floor.
+    let rev_items: Vec<_> = items.iter().copied().rev().collect();
+    let rep_rev = cull_audibility(&rev_items, &air, true, &aud_cfg).unwrap();
+    assert_eq!(rep.total_received_fixed, rep_rev.total_received_fixed);
+    assert_eq!(rep.masking_floor_fixed, rep_rev.masking_floor_fixed);
+    let mut unrev_kept = rep_rev.kept.clone();
+    unrev_kept.reverse();
+    assert_eq!(rep.kept, unrev_kept);
+
+    // Removing the loud masker rescues item 2 (which is above absolute threshold at 1 kHz)!
+    let no_masker = vec![items[1], items[2]];
+    let rep_nomask = cull_audibility(&no_masker, &air, true, &aud_cfg).unwrap();
+    assert_eq!(rep_nomask.kept, vec![false, true]);
+
+    // End-to-end `DirectModel` (`R2` + `enable_audibility_culling = true`) & `AudioRenderer` (`SA-7`).
+    let mat = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.10; EAR_BANDS],
+        0.05,
+        0.015,
+        DEFAULT_MAX_TL_DB,
+    )
+    .unwrap();
+    let world =
+        voxel_world_from_boxes(Vec3::ZERO, 0.5, vec![mat], &[([20.0, -4.0, -2.0], [21.0, 4.0, 4.0], 0u8)]);
+    let sources = vec![
+        SoundSource::tone(
+            SourceId(0),
+            SourceAttachment::World(Pose::at(Vec3::new(0.0, 5.0, 1.0))),
+            1_000.0,
+            1.0,
+        )
+        .unwrap(),
+        SoundSource::tone(
+            SourceId(1),
+            SourceAttachment::World(Pose::at(Vec3::new(0.0, 50.0, 1.0))),
+            1_000.0,
+            1.0e-12,
+        )
+        .unwrap(),
+        SoundSource::tone(
+            SourceId(2),
+            SourceAttachment::World(Pose::at(Vec3::new(0.0, 60.0, 1.0))),
+            1_000.0,
+            1.0e-4,
+        )
+        .unwrap(),
+        SoundSource::tone(
+            SourceId(3),
+            SourceAttachment::World(Pose::at(Vec3::new(0.0, 10.0, 1.0))),
+            600.0,
+            0.05,
+        )
+        .unwrap(),
+    ];
+    let dcfg_cull =
+        DirectConfig { rung: QualityRung::R2, enable_audibility_culling: true, ..DirectConfig::default() };
+    let model_cull = DirectModel::try_with_world(dcfg_cull, Arc::clone(&world)).unwrap();
+    let clock = SampleClock::default_48k();
+    let total_frames = 2_048usize;
+    let (snaps_cull, stats_cull) = model_cull.build_snapshots_for_frames_with_bodies(
+        &clock,
+        total_frames,
+        &sources,
+        |_| Pose::at(Vec3::new(0.0, 0.0, 1.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    assert_eq!(snaps_cull[0].sources[0].gain, 1.0);
+    assert_eq!(snaps_cull[0].sources[1].gain, 0.0);
+    assert_eq!(snaps_cull[0].sources[2].gain, 0.0);
+    assert_eq!(snaps_cull[0].sources[3].gain, 1.0);
+    assert!(stats_cull.culled_sources >= 2);
+    // 2 kept sources * 9 occlusion rays per tick (3 ticks) = 54 rays (not 108).
+    assert_eq!(stats_cull.occlusion_rays, 2 * 9 * (snaps_cull.len() as u64));
+
+    let rep_id =
+        verify_byte_identity(&sources, &snaps_cull, total_frames, dcfg_cull.render_config()).unwrap();
+    assert_eq!(rep_id.differing_f64_bytes, 0);
+    assert_eq!(rep_id.differing_wav_bytes, 0);
+
+    // Control: disabling audibility culling restores all 4 sources & occlusion rays.
+    let dcfg_nocull = DirectConfig { enable_audibility_culling: false, ..dcfg_cull };
+    let model_nocull = DirectModel::try_with_world(dcfg_nocull, world).unwrap();
+    let (snaps_nocull, stats_nocull) = model_nocull.build_snapshots_for_frames_with_bodies(
+        &clock,
+        total_frames,
+        &sources,
+        |_| Pose::at(Vec3::new(0.0, 0.0, 1.0)),
+        |src, _| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    assert_eq!(stats_nocull.culled_sources, 0);
+    assert_eq!(snaps_nocull[0].sources[2].gain, 1.0);
+    assert_eq!(stats_nocull.occlusion_rays, 4 * 9 * (snaps_nocull.len() as u64));
+
+    eprintln!(
+        "AUDIBILITY: culled={}, rays_with_cull={}, rays_without_cull={}, f64_diff={}",
+        rep.culled_count, stats_cull.occlusion_rays, stats_nocull.occlusion_rays, rep_id.differing_f64_bytes,
+    );
+}
+
+#[test]
+fn source_tree_a33_bounds_and_invalid_config_refusals() {
+    use cav_core::voxel::world::WorldGrid;
+
+    let valid_grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
+    let bad_grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.0, supersample: 1 };
+    assert_eq!(SourceTree::build(&[], bad_grid, 1, 1).unwrap_err(), SourceTreeError::InvalidGrid);
+    assert_eq!(
+        SourceTree::build(&[], valid_grid, MAX_SOURCE_TREE_LEVEL + 1, 1).unwrap_err(),
+        SourceTreeError::LevelOutOfRange { level: MAX_SOURCE_TREE_LEVEL + 1, max: MAX_SOURCE_TREE_LEVEL }
+    );
+
+    let dummy = SourceEntry::new(SourceId(0), Vec3::ZERO, [1.0; EAR_BANDS]);
+    let oversized = vec![dummy; MAX_SOURCE_TREE_SOURCES + 1];
+    assert_eq!(
+        SourceTree::build(&oversized, valid_grid, 1, 1).unwrap_err(),
+        SourceTreeError::TooManySources { count: MAX_SOURCE_TREE_SOURCES + 1, max: MAX_SOURCE_TREE_SOURCES }
+    );
+
+    let bad_power = SourceEntry::new(SourceId(0), Vec3::ZERO, [MAX_BAND_POWER_WATTS * 1.1; EAR_BANDS]);
+    assert!(matches!(
+        SourceTree::build(&[bad_power], valid_grid, 1, 1),
+        Err(SourceTreeError::BadPower { band: 0, .. })
+    ));
+    let nan_power = SourceEntry::new(SourceId(0), Vec3::ZERO, [f64::NAN; EAR_BANDS]);
+    assert!(matches!(
+        SourceTree::build(&[nan_power], valid_grid, 1, 1),
+        Err(SourceTreeError::BadPower { band: 0, .. })
+    ));
+    let neg_power = SourceEntry::new(SourceId(0), Vec3::ZERO, [-0.1; EAR_BANDS]);
+    assert!(matches!(
+        SourceTree::build(&[neg_power], valid_grid, 1, 1),
+        Err(SourceTreeError::BadPower { band: 0, .. })
+    ));
+    let bad_pos = SourceEntry::new(SourceId(0), Vec3::new(f64::INFINITY, 0.0, 0.0), [1.0; EAR_BANDS]);
+    assert!(matches!(
+        SourceTree::build(&[bad_pos], valid_grid, 1, 1),
+        Err(SourceTreeError::PositionOutOfRange { .. })
+    ));
+
+    assert!(SourceCutConfig { epsilon: 0.0, ..SourceCutConfig::default() }.validate().is_err());
+    assert!(SourceCutConfig { max_angular_deg: 0.0, ..SourceCutConfig::default() }.validate().is_err());
+    assert!(SourceCutConfig { max_nodes: 0, ..SourceCutConfig::default() }.validate().is_err());
+    assert!(
+        SourceCutConfig { max_nodes: MAX_CUT_NODES + 1, ..SourceCutConfig::default() }.validate().is_err()
+    );
+    assert!(
+        AudibilityConfig { masking_shift_bits: MAX_MASKING_SHIFT_BITS + 1, ..AudibilityConfig::default() }
+            .validate()
+            .is_err()
+    );
+    assert!(
+        DirectConfig {
+            audibility: AudibilityConfig {
+                masking_shift_bits: MAX_MASKING_SHIFT_BITS + 1,
+                ..AudibilityConfig::default()
+            },
+            ..DirectConfig::default()
+        }
+        .validate()
+        .is_err()
     );
 }

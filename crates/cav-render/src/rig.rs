@@ -72,6 +72,23 @@ pub struct GpuRigMesh {
     pub quads: [u32; 4],
 }
 
+/// GPU uniform payload for visual-only sway and leaf flutter on instanced rigs (`80 B`),
+/// matching `RigWind` in `rig.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuRigWind {
+    /// `[enabled (0.0 | 1.0), time_wrapped_s, wind_speed_mps, gust_strength]`.
+    pub wind0: [f32; 4],
+    /// `[dir_x, dir_y, origin_mod_x, origin_mod_y]`.
+    pub wind1: [f32; 4],
+    /// `[origin_mod_z, pivot_z_world, default_height_m, inflate_m]`.
+    pub wind2: [f32; 4],
+    /// `[kind_tag, amplitude_m, frequency_hz, height_or_stiffness]`.
+    pub rule0: [f32; 4],
+    /// `[wavenumber_rad_per_m, flutter_amplitude_m, flutter_frequency_hz, fade_distance_m]`.
+    pub rule1: [f32; 4],
+}
+
 /// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
 /// `VertexStepMode::Instance`.
 #[repr(C)]
@@ -162,6 +179,8 @@ pub(crate) struct RigViewParams<'a> {
     pub(crate) highlight: Option<Target>,
     pub(crate) style: DrawStyle,
     pub(crate) hidden: &'a [String],
+    pub(crate) wind: crate::sway::WindFrameState,
+    pub(crate) sway_rule: crate::sway::SwayRule,
 }
 
 /// Compiled render pipelines and `@group(1)` layout for instanced rig bone meshes.
@@ -207,6 +226,16 @@ impl RigPipelines {
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -794,17 +823,37 @@ fn hash_materials(materials: &[MaterialSpec]) -> u128 {
         } else {
             h.u64(0);
         }
+        if let Some(sway) = &m.sway {
+            h.u64(1);
+            h.u64(u64::from(sway.kind.as_u8()));
+            h.f64(sway.amplitude_m);
+            h.f64(sway.flutter_amplitude_m);
+        } else {
+            h.u64(0);
+        }
     }
     h.finish()
 }
 
-fn hash_bone_mesh_key(bone: &BoneSpec, palette: &[[u8; 3]], fallback_rgb: [u8; 3], key_salt: u8) -> u128 {
+fn hash_bone_mesh_key(
+    bone: &BoneSpec,
+    palette: &[[u8; 3]],
+    sway_palette: &[u8],
+    fallback_rgb: [u8; 3],
+    key_salt: u8,
+) -> u128 {
     let mut h = Digest128::new();
     feed_shape_spec(&mut h, &bone.part);
     h.f64(bone.mass);
     h.u64(palette.len() as u64);
-    for &rgb in palette {
-        h.u64((u64::from(rgb[0]) << 16) | (u64::from(rgb[1]) << 8) | u64::from(rgb[2]));
+    for (idx, &rgb) in palette.iter().enumerate() {
+        let sway = sway_palette.get(idx).copied().unwrap_or(0);
+        h.u64(
+            (u64::from(sway) << 24)
+                | (u64::from(rgb[0]) << 16)
+                | (u64::from(rgb[1]) << 8)
+                | u64::from(rgb[2]),
+        );
     }
     h.u64(
         (u64::from(fallback_rgb[0]) << 16) | (u64::from(fallback_rgb[1]) << 8) | u64::from(fallback_rgb[2]),
@@ -851,6 +900,7 @@ struct RigGpuBuffers {
     meshes_capacity: u32,
     instances: TrackedBuffer,
     instances_capacity: u32,
+    wind: TrackedBuffer,
     bind_group: wgpu::BindGroup,
 }
 
@@ -1075,8 +1125,12 @@ impl RigGpu {
     ) -> Result<u32, String> {
         let resolved =
             bone.part.materials(materials, "").map_err(|why| format!("bone `{}`: {why}", bone.name))?;
-        let palette: Vec<[u8; 3]> = resolved.into_iter().map(MaterialSpec::rgb).collect();
-        let key = hash_bone_mesh_key(bone, &palette, fallback_rgb, key_salt);
+        let palette: Vec<[u8; 3]> = resolved.iter().copied().map(MaterialSpec::rgb).collect();
+        let sway_palette: Vec<u8> = resolved
+            .iter()
+            .map(|m| m.sway.as_ref().map_or(0, |s| crate::sway::pack_sway_byte(s.kind, 1.0)))
+            .collect();
+        let key = hash_bone_mesh_key(bone, &palette, &sway_palette, fallback_rgb, key_salt);
         let seq = self.frame_seq;
         if let Some(&mesh_id) = self.slots_by_key.get(&key) {
             if let Some(slot) = self.slots[mesh_id as usize].as_mut() {
@@ -1087,7 +1141,7 @@ impl RigGpu {
         }
 
         let tree = self.get_or_build_bone_tree(bone, materials, key)?;
-        let local_mesh = get_or_build_rig_bone_mesh(&tree, &palette, fallback_rgb, key_salt);
+        let local_mesh = get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, fallback_rgb, key_salt);
         let quad_count = u32::try_from(local_mesh.quads.len())
             .map_err(|_| format!("bone `{}`: too many quads ({})", bone.name, local_mesh.quads.len()))?;
         let block = self.alloc_arena_block(quad_count)?;
@@ -1404,7 +1458,14 @@ impl RigGpu {
                 u64::from(instances_cap) * size_of::<RigInstance>() as u64,
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             );
-            let bind_group = create_rig_bind_group(gpu, &pipelines.bind_group_layout, &quads, &meshes);
+            let wind = tracked::buffer(
+                gpu,
+                GpuMemoryKind::Globals,
+                "rig wind",
+                size_of::<GpuRigWind>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let bind_group = create_rig_bind_group(gpu, &pipelines.bind_group_layout, &quads, &meshes, &wind);
             self.stats.quad_allocs += 1;
             self.stats.mesh_allocs += 1;
             self.stats.instance_allocs += 1;
@@ -1417,6 +1478,7 @@ impl RigGpu {
                 meshes_capacity: meshes_cap,
                 instances,
                 instances_capacity: instances_cap,
+                wind,
                 bind_group,
             });
         }
@@ -1463,8 +1525,13 @@ impl RigGpu {
             self.stats.instance_allocs += 1;
         }
         if bind_group_dirty {
-            bufs.bind_group =
-                create_rig_bind_group(gpu, &pipelines.bind_group_layout, &bufs.quads, &bufs.meshes);
+            bufs.bind_group = create_rig_bind_group(
+                gpu,
+                &pipelines.bind_group_layout,
+                &bufs.quads,
+                &bufs.meshes,
+                &bufs.wind,
+            );
         }
 
         // Upload dirty quads into the quad arena buffer.
@@ -1512,6 +1579,17 @@ impl RigGpu {
         tracked::write_buffer(gpu, &bufs.instances, 0, inst_bytes);
         bytes_uploaded += inst_bytes.len() as u64;
 
+        let rig_wind = GpuRigWind {
+            wind0: view.wind.wind0,
+            wind1: view.wind.wind1,
+            wind2: view.wind.wind2,
+            rule0: view.sway_rule.row0,
+            rule1: view.sway_rule.row1,
+        };
+        let wind_bytes = bytemuck::bytes_of(&rig_wind);
+        tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
+        bytes_uploaded += wind_bytes.len() as u64;
+
         let bufs = self.buffers.as_ref().expect("present");
         Ok(Some(RigDraw {
             bind_group: &bufs.bind_group,
@@ -1533,7 +1611,7 @@ pub(crate) fn pack_mesh_quads(mesh: &BodyLocalMesh, out: &mut Vec<GpuRigQuad>) {
                 u32::from(q.plane) | (u32::from(q.u0) << 16),
                 u32::from(q.u1) | (u32::from(q.v0) << 16),
                 u32::from(q.v1) | (u32::from(q.face) << 16),
-                0,
+                u32::from(q.sway),
             ],
             colour: q.colour,
         });
@@ -1573,6 +1651,7 @@ fn create_rig_bind_group(
     layout: &wgpu::BindGroupLayout,
     quads: &TrackedBuffer,
     meshes: &TrackedBuffer,
+    wind: &TrackedBuffer,
 ) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rig"),
@@ -1580,6 +1659,7 @@ fn create_rig_bind_group(
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: quads.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: meshes.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wind.as_entire_binding() },
         ],
     })
 }

@@ -43,6 +43,9 @@
 //! - [`source`]: [`SoundSource`] with an 8-band audible power spectrum (`63 Hz … 8 kHz`, watts)
 //!   and a 9-band infrasound power spectrum (`0.125 Hz … 32 Hz`, watts), free-field and
 //!   ground-plane RMS pressure laws, directivity and pure sample-indexed generators;
+//! - [`source_tree`]: world-snapped acoustic [`SourceTree`] with integer fixed-point octree
+//!   summaries (`POWER_ONE = 2^40`, `CELL_POS_UNITS = 4 096`, `u128`/`i128`/`U256`), rigorous
+//!   `10°` + second-order cut (`SA-12`), and fixed-point integer audibility culling;
 //! - [`ramp`]: raised-cosine parameter [`Ramp`]s of at least `30 ms` (`1 440` samples at `48 kHz`,
 //!   `SA-6` `<= -60 dB` spectral splatter);
 //! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
@@ -83,6 +86,7 @@ pub mod render;
 pub mod reverb;
 pub mod ring;
 pub mod source;
+pub mod source_tree;
 
 use std::fmt;
 
@@ -154,6 +158,17 @@ pub use ring::{BlockRing, StereoFrame};
 pub use source::{
     Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS,
     SoundSource, SourceAttachment, SourceId, TonePartial,
+};
+pub use source_tree::{
+    AudibilityConfig, AudibilityItemInput, AudibilityReport, BandCutResult, CELL_POS_BITS, CELL_POS_UNITS,
+    CHUNK_POS_UNITS, DEFAULT_ABS_THRESHOLD_DB_SPL, DEFAULT_CUT_EPSILON, DEFAULT_CUT_MAX_ANGULAR_DEG,
+    DEFAULT_CUT_MAX_NODES, DEFAULT_MASKING_SHIFT_BITS, FloatAveragedSummaryControl, MAX_BAND_POWER_WATTS,
+    MAX_CUT_NODES, MAX_MASKING_SHIFT_BITS, MAX_SOURCE_TREE_CHUNKS, MAX_SOURCE_TREE_KEY,
+    MAX_SOURCE_TREE_LEVEL, MAX_SOURCE_TREE_NODES, MAX_SOURCE_TREE_SOURCES, POWER_ONE, POWER_UNIT_BITS,
+    SourceCutConfig, SourceCutItem, SourceCutResult, SourceCutRule, SourceEntry, SourceLeaf, SourceNodeKey,
+    SourceSummary, SourceTree, SourceTreeError, chunk_of_pos_units, corner_pos_units, cull_audibility,
+    fit_audio_gate_passes, intensity_to_db_spl, power_to_fixed_flux, rigorous_audio_gate_passes,
+    unshadowed_intensity,
 };
 
 /// Default engine audio sample rate, hertz (`48 000 Hz`).
