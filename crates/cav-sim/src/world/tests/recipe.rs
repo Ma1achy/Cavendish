@@ -643,3 +643,428 @@ fn town_s_terrain_moves_by_rounding_only() {
     }
     assert!(moved > 32, "the 1 mm control moved only {moved} cells");
 }
+
+#[test]
+fn seamless_360_radial_and_coastal_heightfields_have_no_cliff_walls() {
+    use crate::world::recipe::{ExprSpec, LayerSpec};
+
+    // 1. Alpine valley: meadow in centre -> rolling foothills -> towering peaks -> smooth outer fade.
+    let meadow = ExprSpec::Add(
+        Box::new(ExprSpec::Const(2.0)),
+        Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 0.6, salt: 1 }),
+    );
+    let foothills = ExprSpec::Add(
+        Box::new(ExprSpec::Const(18.0)),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(8.0)),
+            Box::new(ExprSpec::Sines { wavelength: 80.0, salt: 2 }),
+        )),
+    );
+    let ridged_peaks = ExprSpec::Add(
+        Box::new(ExprSpec::Const(95.0)),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(35.0)),
+            Box::new(ExprSpec::Add(
+                Box::new(ExprSpec::Const(1.0)),
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(-1.0)),
+                    Box::new(ExprSpec::Abs(Box::new(ExprSpec::Value {
+                        spacing_log2: 5,
+                        amplitude: 1.0,
+                        salt: 3,
+                    }))),
+                )),
+            )),
+        )),
+    );
+    let r_domain = ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 500.0, ry: 500.0 };
+    let foothill_blend = ExprSpec::Smoothstep { edge0: 0.20, edge1: 0.45, x: Box::new(r_domain.clone()) };
+    let peak_blend = ExprSpec::Smoothstep { edge0: 0.48, edge1: 0.72, x: Box::new(r_domain.clone()) };
+    let outer_fade = ExprSpec::Smoothstep { edge0: 0.96, edge1: 0.76, x: Box::new(r_domain) };
+
+    let valley_to_foothills =
+        ExprSpec::Mix { a: Box::new(meadow), b: Box::new(foothills), t: Box::new(foothill_blend) };
+    let with_peaks = ExprSpec::Mix {
+        a: Box::new(valley_to_foothills),
+        b: Box::new(ridged_peaks),
+        t: Box::new(peak_blend),
+    };
+    let alpine = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(0.0)),
+        b: Box::new(ExprSpec::Clamp { lo: 0.0, hi: 160.0, x: Box::new(with_peaks) }),
+        t: Box::new(outer_fade),
+    };
+
+    let alpine_spec = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 777,
+        layers: vec![LayerSpec::HeightField {
+            material: 0,
+            lo: [-500.0, -500.0],
+            hi: [500.0, 500.0],
+            bottom: -10.0,
+            height: alpine.clone(),
+        }],
+    };
+    alpine_spec.validate().expect("valid alpine recipe");
+    let core_expr: Expr = (&alpine).into();
+    let slope_bound = core_expr.slope();
+
+    // Sample 360 degrees at multiple radii: smooth azimuthal continuity, zero rectangular cliff walls.
+    let mut saw_meadow = false;
+    let mut saw_peak = false;
+    for r in [40.0, 140.0, 260.0, 360.0, 440.0, 490.0] {
+        let mut prev_h: Option<f64> = None;
+        let arc_step = 2.0 * std::f64::consts::PI * r / 360.0;
+        for deg in 0..=360 {
+            let rad = (deg as f64).to_radians();
+            let (x, y) = (r * rad.cos(), r * rad.sin());
+            let h = core_expr.eval(x, y, alpine_spec.seed);
+            if r < 60.0 && h < 4.0 {
+                saw_meadow = true;
+            }
+            if r > 320.0 && r < 400.0 && h > 50.0 {
+                saw_peak = true;
+            }
+            if r >= 488.0 {
+                assert!(
+                    h.abs() < 1e-9,
+                    "outer perimeter at r={r}, deg={deg} must fade smoothly to 0, got {h}"
+                );
+            }
+            if let Some(ph) = prev_h {
+                assert!(
+                    (h - ph).abs() <= slope_bound * arc_step + 1e-6,
+                    "azimuthal cliff jump at r={r}, deg={deg}: {} vs bound {}",
+                    (h - ph).abs(),
+                    slope_bound * arc_step
+                );
+            }
+            prev_h = Some(h);
+        }
+    }
+    assert!(saw_meadow && saw_peak, "alpine valley must span meadow and peaks");
+
+    // 2. Greek seaside coastal terrain: sea -> harbour -> terraced hillside -> rocky headland -> outer fade.
+    let sea_to_hill = ExprSpec::Smoothstep {
+        edge0: 0.15,
+        edge1: 0.85,
+        x: Box::new(ExprSpec::Ramp { x0: -250.0, y0: -250.0, x1: 250.0, y1: 250.0 }),
+    };
+    let headland = ExprSpec::Gaussian { cx: 140.0, cy: 110.0, sx: 65.0, sy: 55.0 };
+    let island_fade = ExprSpec::Smoothstep {
+        edge0: 0.98,
+        edge1: 0.72,
+        x: Box::new(ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 350.0, ry: 350.0 }),
+    };
+    let coastal = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(-4.0)),
+        b: Box::new(ExprSpec::Add(
+            Box::new(ExprSpec::Mul(Box::new(ExprSpec::Const(45.0)), Box::new(sea_to_hill))),
+            Box::new(ExprSpec::Mul(Box::new(ExprSpec::Const(28.0)), Box::new(headland))),
+        )),
+        t: Box::new(island_fade),
+    };
+    let coastal_spec = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 888,
+        layers: vec![LayerSpec::HeightField {
+            material: 0,
+            lo: [-350.0, -350.0],
+            hi: [350.0, 350.0],
+            bottom: -12.0,
+            height: coastal.clone(),
+        }],
+    };
+    coastal_spec.validate().expect("valid coastal recipe");
+    let coastal_core: Expr = (&coastal).into();
+    assert!(coastal_core.eval(-200.0, -200.0, 888) < 0.0, "harbour/sea stays below 0 m");
+    assert!(coastal_core.eval(140.0, 110.0, 888) > 25.0, "headland rises above hillside");
+    for deg in 0..360 {
+        let rad = (deg as f64).to_radians();
+        let h = coastal_core.eval(348.0 * rad.cos(), 348.0 * rad.sin(), 888);
+        assert!(
+            (h - (-4.0)).abs() < 1e-9,
+            "coastal perimeter at deg={deg} must fade to seabed (-4 m), got {h}"
+        );
+    }
+}
+
+#[test]
+fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bounds() {
+    use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, TreeSize, TreeSpecies};
+    use cav_core::recipe::{ALL_TREE_SIZES, ALL_TREE_SPECIES};
+
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 };
+    let all_species = [
+        TreeSpecies::Oak,
+        TreeSpecies::NorwaySpruce,
+        TreeSpecies::MediterraneanCypress,
+        TreeSpecies::Olive,
+        TreeSpecies::WeepingWillow,
+        TreeSpecies::Birch,
+        TreeSpecies::ScotsPine,
+    ];
+    let all_sizes = [TreeSize::Sapling, TreeSize::Medium, TreeSize::OldGrowth];
+    assert_eq!(all_species.len(), ALL_TREE_SPECIES.len());
+    assert_eq!(all_sizes.len(), ALL_TREE_SIZES.len());
+
+    // 1. Every species x size generates both bark and foliage materials cleanly.
+    for sp in all_species {
+        for sz in all_sizes {
+            let spec = RecipeSpec {
+                version: cav_core::recipe::RECIPE_VERSION,
+                seed: 4242,
+                layers: vec![
+                    LayerSpec::Forest {
+                        bark_material: 1,
+                        foliage_material: 2,
+                        lo: [-16.0, -16.0],
+                        hi: [16.0, 16.0],
+                        surface: ExprSpec::Const(0.0),
+                        density_per_ha: 900.0,
+                        min_elevation: -5.0,
+                        max_elevation: 10.0,
+                        max_slope: 1.0,
+                        size_weights: [1.0, 1.0, 1.0],
+                        species: vec![ForestSpeciesSpec { species: sp, size: Some(sz), weight: 1.0 }],
+                        salt: 3,
+                    },
+                    LayerSpec::Slab { material: 0, lo: [-20.0, -20.0, -2.0], hi: [20.0, 20.0, 0.0] },
+                ],
+            };
+            let generator = spec.generator().unwrap_or_else(|e| panic!("{sp:?}/{sz:?}: {e}"));
+            let (mut bark, mut foliage) = (0usize, 0usize);
+            for z in 0..=1 {
+                if let Some(chunk) = generator.chunk(&grid, ChunkKey::new(0, 0, z)).unwrap() {
+                    let (c, m) = chunk.expand();
+                    for (&cnt, &mat) in c.iter().zip(&m) {
+                        if cnt > 0 {
+                            if mat == 1 {
+                                bark += 1;
+                            } else if mat == 2 {
+                                foliage += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(bark > 0 && foliage > 0, "{sp:?}/{sz:?}: bark={bark}, foliage={foliage}");
+        }
+    }
+
+    // 2. Multi-species mixed forest on rolling terrain: thread & order determinism.
+    let surface = ExprSpec::Add(
+        Box::new(ExprSpec::Const(2.0)),
+        Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 1.5, salt: 9 }),
+    );
+    let mixed = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 9001,
+        layers: vec![
+            LayerSpec::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                lo: [-32.0, -32.0],
+                hi: [32.0, 32.0],
+                surface: surface.clone(),
+                density_per_ha: 500.0,
+                min_elevation: -2.0,
+                max_elevation: 20.0,
+                max_slope: 0.8,
+                size_weights: [0.25, 0.55, 0.20],
+                species: all_species
+                    .into_iter()
+                    .map(|species| ForestSpeciesSpec { species, size: None, weight: 1.0 })
+                    .collect(),
+                salt: 11,
+            },
+            LayerSpec::HeightField {
+                material: 0,
+                lo: [-32.0, -32.0],
+                hi: [32.0, 32.0],
+                bottom: -10.0,
+                height: surface,
+            },
+        ],
+    };
+    let generator = mixed.generator().unwrap();
+    let mut region: Vec<ChunkKey> = (-1..=0)
+        .flat_map(|y| (-1..=0).flat_map(move |x| (0..=1).map(move |z| ChunkKey::new(x, y, z))))
+        .collect();
+    region.sort();
+    let reference: Vec<(ChunkKey, Option<ChunkCells>)> =
+        region.iter().map(|k| (*k, cells(generator.chunk(&grid, *k).unwrap()))).collect();
+    for (n, threads) in [1usize, 2, 6].into_iter().enumerate() {
+        let order = shuffled(&region, 500 + n as u64);
+        let made = on_threads(threads, &order, &|k, _| cells(generator.chunk(&grid, k).unwrap()));
+        assert_eq!(made, reference, "forest must be bit-identical on {threads} threads");
+    }
+
+    // 3. Respects elevation and slope bounds: trees in flat mid-elevation zone, absent on steep cliffs & extremes.
+    // Ramp rises steeply from x=-10 (z=0) to x=10 (z=30) -> slope = 1.5!
+    // Left side x < -10 is flat at z=0 (valid), right side x > 10 is flat at z=30 (above max_elevation=12).
+    let cliff_surface = ExprSpec::Mul(
+        Box::new(ExprSpec::Const(30.0)),
+        Box::new(ExprSpec::Ramp { x0: -10.0, y0: 0.0, x1: 10.0, y1: 0.0 }),
+    );
+    let bounded_forest = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 31415,
+        layers: vec![LayerSpec::Forest {
+            bark_material: 1,
+            foliage_material: 2,
+            lo: [-48.0, -24.0],
+            hi: [48.0, 24.0],
+            surface: cliff_surface,
+            density_per_ha: 1200.0,
+            min_elevation: -1.0,
+            max_elevation: 12.0,
+            max_slope: 0.5,
+            size_weights: [0.0, 1.0, 0.0],
+            species: vec![ForestSpeciesSpec {
+                species: TreeSpecies::Oak,
+                size: Some(TreeSize::Medium),
+                weight: 1.0,
+            }],
+            salt: 0,
+        }],
+    };
+    let bgen = bounded_forest.generator().unwrap();
+    // Valid flat zone x in [-40, -20] (chunks x = -2) must have trees.
+    let mut flat_voxels = 0usize;
+    for y in -1..=0 {
+        for z in 0..=1 {
+            if let Some(chunk) = bgen.chunk(&grid, ChunkKey::new(-2, y, z)).unwrap() {
+                flat_voxels += chunk.expand().0.iter().filter(|&&c| c > 0).count();
+            }
+        }
+    }
+    assert!(flat_voxels > 50, "valid flat elevation zone must contain trees");
+    // Above max_elevation (x >= 20, chunks x = 1, 2) must have ZERO tree voxels.
+    for x in 1..=2 {
+        for y in -1..=0 {
+            for z in 1..=3 {
+                assert!(
+                    bgen.chunk(&grid, ChunkKey::new(x, y, z)).unwrap().is_none(),
+                    "plateau above max_elevation at chunk ({x},{y},{z}) must have no trees"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recipe_spec_with_blending_and_forest_round_trips_ron_json_and_schema() {
+    use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, TreeSize, TreeSpecies};
+    use crate::{MaterialSpec, SceneSpec};
+
+    let mut scene = crate::dev::world_box();
+    let mut world = scene.world.clone().unwrap();
+    world.materials.push(MaterialSpec::plain("oak bark", 620.0, "#2a2018"));
+    world.materials.push(MaterialSpec::plain("oak foliage", 180.0, "#26943b"));
+
+    let blended_surface = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(0.5)),
+        b: Box::new(ExprSpec::Clamp {
+            lo: 0.0,
+            hi: 30.0,
+            x: Box::new(ExprSpec::Add(
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(12.0)),
+                    Box::new(ExprSpec::Gaussian { cx: 0.0, cy: 0.0, sx: 40.0, sy: 40.0 }),
+                )),
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(8.0)),
+                    Box::new(ExprSpec::Smoothstep {
+                        edge0: 0.1,
+                        edge1: 0.9,
+                        x: Box::new(ExprSpec::Ramp { x0: -40.0, y0: 0.0, x1: 40.0, y1: 0.0 }),
+                    }),
+                )),
+            )),
+        }),
+        t: Box::new(ExprSpec::Smoothstep {
+            edge0: 0.95,
+            edge1: 0.65,
+            x: Box::new(ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 60.0, ry: 60.0 }),
+        }),
+    };
+
+    world.recipe = Some(RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 20261215,
+        layers: vec![
+            LayerSpec::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                lo: [-40.0, -40.0],
+                hi: [40.0, 40.0],
+                surface: blended_surface.clone(),
+                density_per_ha: 300.0,
+                min_elevation: 0.0,
+                max_elevation: 25.0,
+                max_slope: 0.75,
+                size_weights: [0.25, 0.55, 0.20],
+                species: vec![
+                    ForestSpeciesSpec {
+                        species: TreeSpecies::Oak,
+                        size: Some(TreeSize::Medium),
+                        weight: 0.6,
+                    },
+                    ForestSpeciesSpec { species: TreeSpecies::Birch, size: None, weight: 0.4 },
+                ],
+                salt: 4,
+            },
+            LayerSpec::HeightField {
+                material: 0,
+                lo: [-60.0, -60.0],
+                hi: [60.0, 60.0],
+                bottom: -8.0,
+                height: blended_surface,
+            },
+        ],
+    });
+    scene.world = Some(world);
+    scene.validate().expect("scene with blending + forest validates");
+
+    // RON round-trip
+    let ron_text = scene.to_ron();
+    let ron_back = SceneSpec::from_ron(&ron_text).expect("RON round-trip");
+    assert_eq!(ron_back, scene);
+
+    // JSON round-trip
+    let rec = scene.world.as_ref().unwrap().recipe.as_ref().unwrap();
+    let json_text = rec.to_json();
+    let json_back = RecipeSpec::from_json(&json_text).expect("JSON round-trip");
+    assert_eq!(&json_back, rec);
+    assert_eq!(json_back.recipe().hash(), rec.recipe().hash());
+
+    // Schema units & paths
+    assert_eq!(crate::paths::fields_without_a_unit(&SceneSpec::schema()), Vec::<String>::new());
+    let forest_ls = crate::paths::ls(&scene, "world.recipe.layers[0].Forest").expect("ls Forest");
+    assert!(forest_ls.iter().any(|e| e.name == "density_per_ha"));
+    assert!(forest_ls.iter().any(|e| e.name == "species"));
+    assert!(crate::paths::schema_at("world.recipe.layers[0].Forest.species[0].species").is_ok());
+    assert!(crate::paths::schema_at("world.recipe.layers[1].HeightField.height.Mix.t").is_ok());
+
+    // Material bounds checks on bark_material & foliage_material
+    let mut bad_bark = scene.clone();
+    if let LayerSpec::Forest { bark_material, .. } =
+        &mut bad_bark.world.as_mut().unwrap().recipe.as_mut().unwrap().layers[0]
+    {
+        *bark_material = 99;
+    }
+    assert!(bad_bark.validate().unwrap_err().0.contains("bark_material"));
+
+    let mut bad_fol = scene.clone();
+    if let LayerSpec::Forest { foliage_material, .. } =
+        &mut bad_fol.world.as_mut().unwrap().recipe.as_mut().unwrap().layers[0]
+    {
+        *foliage_material = 99;
+    }
+    assert!(bad_fol.validate().unwrap_err().0.contains("foliage_material"));
+
+    // deny_unknown_fields check on Forest
+    assert!(RecipeSpec::from_json(&json_text.replace("\"density_per_ha\"", "\"density_bogus\"")).is_err());
+}

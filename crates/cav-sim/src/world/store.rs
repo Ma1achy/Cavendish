@@ -160,6 +160,11 @@ impl WorldKeys {
                     .word(mat as u64)
                     .float(density)
                     .bytes(&one_layer.to_bytes());
+                if let cav_core::recipe::Layer::Forest { foliage_material, .. } = layer {
+                    let fol = usize::from(*foliage_material);
+                    let fol_density = spec.materials.get(fol).map_or(0.0, |m| m.density);
+                    hash.word(fol as u64).float(fol_density);
+                }
                 pieces.push((solid.bounds(), hash.0));
             }
         }
