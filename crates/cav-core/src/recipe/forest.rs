@@ -557,6 +557,7 @@ pub(crate) struct ForestEvaluator {
     max_slope: f64,
     size_weights: [f64; 3],
     species: Vec<ForestSpecies>,
+    surface_seed: u64,
     seed: u64,
     cell_m: f64,
     max_r: f64,
@@ -591,10 +592,13 @@ impl ForestEvaluator {
         max_slope: f64,
         size_weights: [f64; 3],
         species: Vec<ForestSpecies>,
+        surface_seed: u64,
         seed: u64,
     ) -> Self {
         let cell_m = (10_000.0 / density_per_ha.max(1.0e-3)).sqrt();
-        let (s_lo, s_hi) = surface.range();
+        let summary = surface.summary();
+        let s_lo = summary.lo - 2.0 * summary.rounding;
+        let s_hi = summary.hi + 2.0 * summary.rounding;
         let z_base_lo = s_lo.max(min_elevation);
         let z_base_hi = s_hi.min(max_elevation);
         let has_valid_z = z_base_lo <= z_base_hi;
@@ -632,6 +636,7 @@ impl ForestEvaluator {
             max_slope,
             size_weights,
             species,
+            surface_seed,
             seed,
             cell_m,
             max_r,
@@ -698,15 +703,15 @@ impl ForestEvaluator {
 
     /// Evaluates ground elevation and slope for a candidate that passed horizontal proximity.
     fn place_on_surface(&self, cand: &mut TreeInstance) -> bool {
-        let z = self.surface.eval(cand.tx, cand.ty, self.seed);
+        let z = self.surface.eval(cand.tx, cand.ty, self.surface_seed);
         if z < self.min_elevation || z > self.max_elevation {
             return false;
         }
         let h = 0.5;
-        let dz_dx = self.surface.eval(cand.tx + h, cand.ty, self.seed)
-            - self.surface.eval(cand.tx - h, cand.ty, self.seed);
-        let dz_dy = self.surface.eval(cand.tx, cand.ty + h, self.seed)
-            - self.surface.eval(cand.tx, cand.ty - h, self.seed);
+        let dz_dx = self.surface.eval(cand.tx + h, cand.ty, self.surface_seed)
+            - self.surface.eval(cand.tx - h, cand.ty, self.surface_seed);
+        let dz_dy = self.surface.eval(cand.tx, cand.ty + h, self.surface_seed)
+            - self.surface.eval(cand.tx, cand.ty - h, self.surface_seed);
         let slope = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt();
         if slope > self.max_slope {
             return false;

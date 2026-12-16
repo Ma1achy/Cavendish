@@ -794,6 +794,7 @@ fn seamless_360_radial_and_coastal_heightfields_have_no_cliff_walls() {
 fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bounds() {
     use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, TreeSize, TreeSpecies};
     use cav_core::recipe::{ALL_TREE_SIZES, ALL_TREE_SPECIES};
+    use cav_core::voxel::world::Solid;
 
     let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 };
     let all_species = [
@@ -853,10 +854,17 @@ fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bo
         }
     }
 
-    // 2. Multi-species mixed forest on rolling terrain: thread & order determinism.
+    // 2. Multi-species mixed forest on rolling terrain (with salt != 0): thread/order determinism
+    // AND surface seed parity with the underlying HeightField (no floating/sunken trunks).
     let surface = ExprSpec::Add(
         Box::new(ExprSpec::Const(2.0)),
-        Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 1.5, salt: 9 }),
+        Box::new(ExprSpec::Add(
+            Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 2.5, salt: 9 }),
+            Box::new(ExprSpec::Mul(
+                Box::new(ExprSpec::Const(1.2)),
+                Box::new(ExprSpec::Sines { wavelength: 24.0, salt: 3 }),
+            )),
+        )),
     );
     let mixed = RecipeSpec {
         version: cav_core::recipe::RECIPE_VERSION,
@@ -889,6 +897,26 @@ fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bo
         ],
     };
     let generator = mixed.generator().unwrap();
+    // Forest and HeightField must evaluate the exact same terrain surface even when Forest has salt != 0.
+    for sample in [-12.3, -1.5, 4.2, 15.7] {
+        let h_forest = generator.solids()[0].height(sample, -sample * 0.5).unwrap();
+        let h_ground = generator.solids()[1].height(sample, -sample * 0.5).unwrap();
+        assert_eq!(h_forest.to_bits(), h_ground.to_bits(), "forest surface diverged from HeightField");
+    }
+    let trunk_boxes =
+        mixed.recipe().layers[0].forest_trunk_boxes([-16.0, -16.0, -10.0], [16.0, 16.0, 40.0], mixed.seed);
+    assert!(!trunk_boxes.is_empty(), "expected placed trunks inside [-16, 16]^2");
+    for (lo, hi) in &trunk_boxes {
+        let (tx, ty) = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+        let z_hf = generator.solids()[1].height(tx, ty).unwrap();
+        assert!(
+            ((lo[2] + 0.35) - z_hf).abs() < 1e-12,
+            "trunk base {} diverged from HeightField surface {z_hf}",
+            lo[2] + 0.35
+        );
+        assert!(generator.solids()[0].contains(Vec3::new(tx, ty, z_hf + 0.2)));
+        assert!(!generator.solids()[0].contains(Vec3::new(tx, ty, z_hf - 0.5)));
+    }
     let mut region: Vec<ChunkKey> = (-1..=0)
         .flat_map(|y| (-1..=0).flat_map(move |x| (0..=1).map(move |z| ChunkKey::new(x, y, z))))
         .collect();
@@ -901,13 +929,24 @@ fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bo
         assert_eq!(made, reference, "forest must be bit-identical on {threads} threads");
     }
 
-    // 3. Respects elevation and slope bounds: trees in flat mid-elevation zone, absent on steep cliffs & extremes.
-    // Ramp rises steeply from x=-10 (z=0) to x=10 (z=30) -> slope = 1.5!
-    // Left side x < -10 is flat at z=0 (valid), right side x > 10 is flat at z=30 (above max_elevation=12).
-    let cliff_surface = ExprSpec::Mul(
-        Box::new(ExprSpec::Const(30.0)),
-        Box::new(ExprSpec::Ramp { x0: -10.0, y0: 0.0, x1: 10.0, y1: 0.0 }),
+    // 3. Respects elevation and slope bounds:
+    //    - x in [-48, -30]: flat at z = -5.0 m (below min_elevation = -1.0 m) -> 0 voxels
+    //    - x in [-26, -12]: flat at z = 0.0 m (valid) -> trees present
+    //    - x in [-10, 10]:  steep ramp z = 0 -> 30 m (slope = 1.5 > max_slope = 0.5) -> 0 voxels
+    //    - x in [10, 48]:   flat at z = 30.0 m (above max_elevation = 12.0 m) -> 0 voxels
+    let low_to_mid = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(-5.0)),
+        b: Box::new(ExprSpec::Const(0.0)),
+        t: Box::new(ExprSpec::Ramp { x0: -30.0, y0: 0.0, x1: -28.0, y1: 0.0 }),
+    };
+    let cliff_surface = ExprSpec::Add(
+        Box::new(low_to_mid),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(30.0)),
+            Box::new(ExprSpec::Ramp { x0: -10.0, y0: 0.0, x1: 10.0, y1: 0.0 }),
+        )),
     );
+    let core_cliff: Expr = (&cliff_surface).into();
     let bounded_forest = RecipeSpec {
         version: cav_core::recipe::RECIPE_VERSION,
         seed: 31415,
@@ -917,21 +956,21 @@ fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bo
             lo: [-48.0, -24.0],
             hi: [48.0, 24.0],
             surface: cliff_surface,
-            density_per_ha: 1200.0,
+            density_per_ha: 2000.0,
             min_elevation: -1.0,
             max_elevation: 12.0,
             max_slope: 0.5,
-            size_weights: [0.0, 1.0, 0.0],
+            size_weights: [1.0, 0.0, 0.0],
             species: vec![ForestSpeciesSpec {
                 species: TreeSpecies::Oak,
-                size: Some(TreeSize::Medium),
+                size: Some(TreeSize::Sapling),
                 weight: 1.0,
             }],
             salt: 0,
         }],
     };
     let bgen = bounded_forest.generator().unwrap();
-    // Valid flat zone x in [-40, -20] (chunks x = -2) must have trees.
+    // Valid flat zone x in [-26, -14] (chunk x = -2, [-32, -16]) must have trees.
     let mut flat_voxels = 0usize;
     for y in -1..=0 {
         for z in 0..=1 {
@@ -941,17 +980,84 @@ fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bo
         }
     }
     assert!(flat_voxels > 50, "valid flat elevation zone must contain trees");
-    // Above max_elevation (x >= 20, chunks x = 1, 2) must have ZERO tree voxels.
-    for x in 1..=2 {
+    // Below min_elevation (chunk x = -3, x in [-48, -32], z = -5 < -1) must have ZERO tree voxels.
+    for y in -1..=0 {
+        for z in -1..=1 {
+            assert!(
+                bgen.chunk(&grid, ChunkKey::new(-3, y, z)).unwrap().is_none(),
+                "basin below min_elevation at chunk (-3,{y},{z}) must have no trees"
+            );
+        }
+    }
+    // Steep ramp (x in [0, 10], slope = 1.5 > 0.5) and high plateau (x >= 10, z = 30 > 12) in chunk x = 0..=2 must have ZERO tree voxels.
+    for x in 0..=2 {
         for y in -1..=0 {
-            for z in 1..=3 {
+            for z in 0..=3 {
                 assert!(
                     bgen.chunk(&grid, ChunkKey::new(x, y, z)).unwrap().is_none(),
-                    "plateau above max_elevation at chunk ({x},{y},{z}) must have no trees"
+                    "steep cliff / high plateau at chunk ({x},{y},{z}) must have no trees"
                 );
             }
         }
     }
+    // Also confirm every placed trunk across [-48, 48] respects elevation and slope bounds.
+    let all_trunks = bounded_forest.recipe().layers[0].forest_trunk_boxes(
+        [-48.0, -24.0, -20.0],
+        [48.0, 24.0, 50.0],
+        31415,
+    );
+    assert!(!all_trunks.is_empty());
+    for (lo, hi) in &all_trunks {
+        let (tx, ty) = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+        let z = core_cliff.eval(tx, ty, 31415);
+        let dz = core_cliff.eval(tx + 0.5, ty, 31415) - core_cliff.eval(tx - 0.5, ty, 31415);
+        assert!(
+            (-1.0..=12.0).contains(&z) && dz.abs() <= 0.5,
+            "illegal trunk at ({tx}, {ty}, {z}), slope {dz}"
+        );
+    }
+
+    // 4. Chunk-boundary straddling tree parity: trees crossing x = 0.0 voxelise identically on both sides.
+    let seam_grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 2 };
+    let seam_forest = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 777,
+        layers: vec![LayerSpec::Forest {
+            bark_material: 1,
+            foliage_material: 2,
+            lo: [-12.0, -12.0],
+            hi: [12.0, 12.0],
+            surface: ExprSpec::Const(0.0),
+            density_per_ha: 1500.0,
+            min_elevation: -5.0,
+            max_elevation: 10.0,
+            max_slope: 1.0,
+            size_weights: [0.0, 1.0, 0.0],
+            species: vec![ForestSpeciesSpec {
+                species: TreeSpecies::Oak,
+                size: Some(TreeSize::Medium),
+                weight: 1.0,
+            }],
+            salt: 2,
+        }],
+    };
+    let sgen = seam_forest.generator().unwrap();
+    let mut seam_matter_cells = 0usize;
+    for y in -1..=0 {
+        for z in 0..=2 {
+            let left_key = ChunkKey::new(-1, y, z);
+            let right_key = ChunkKey::new(0, y, z);
+            let upper = sgen.shared_face(&seam_grid, left_key, 0).unwrap();
+            let right_chunk = sgen.chunk(&seam_grid, right_key).unwrap();
+            let lower = low_face_of_chunk(right_chunk.as_ref(), 0);
+            assert_eq!(upper, lower, "straddling tree face mismatch at ({y}, {z})");
+            seam_matter_cells += upper.iter().filter(|&&(c, _)| c > 0).count();
+        }
+    }
+    assert!(
+        seam_matter_cells > 20,
+        "expected straddling tree cells on x=0 chunk seam, got {seam_matter_cells}"
+    );
 }
 
 #[test]

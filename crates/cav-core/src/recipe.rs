@@ -1763,6 +1763,7 @@ impl Layer {
             *max_slope,
             *size_weights,
             species.clone(),
+            seed,
             keyed(seed, *salt),
         );
         eval.trunk_boxes_in(min, max)
@@ -1815,6 +1816,7 @@ impl LayerSolid {
                     *max_slope,
                     *size_weights,
                     species.clone(),
+                    seed,
                     keyed(seed, *salt),
                 ));
                 let parts = Box::new(ForestPartSolids {
@@ -1835,7 +1837,7 @@ impl LayerSolid {
         match &self.layer {
             Layer::Slab { .. } | Layer::Structure { .. } => None,
             Layer::HeightField { height, .. } => Some(height.eval(x, y, self.seed)),
-            Layer::Forest { surface, salt, .. } => Some(surface.eval(x, y, keyed(self.seed, *salt))),
+            Layer::Forest { surface, .. } => Some(surface.eval(x, y, self.seed)),
         }
     }
 
