@@ -45,6 +45,10 @@ pub const STREAM_NOISE_LINE: u64 = 19;
 /// phases and cross-wind wavenumbers from (`TASK-S6-33`, `docs/research/sway.md` §5).
 pub const STREAM_WIND: u64 = 32;
 
+/// The base stream of [`keyed`] numbers that procedural forest placement and tree variation draw
+/// from (`feat/terrain-masks-and-forest`).
+pub const STREAM_FOREST: u64 = 33;
+
 /// SplitMix64's increment: 2⁶⁴ over the golden ratio.
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 

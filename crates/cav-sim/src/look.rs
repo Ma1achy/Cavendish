@@ -418,6 +418,10 @@ pub enum LookError {
     },
     /// `post.bloom.psf` has invalid parameters or mismatches `post.bloom.levels`.
     InvalidBloomPsf(String),
+    /// Refused because the data look must never carry any `weather` configuration.
+    WeatherOnDataLook,
+    /// `weather` failed range or invariant validation.
+    InvalidWeather(String),
 }
 
 impl fmt::Display for LookError {
@@ -444,6 +448,13 @@ impl fmt::Display for LookError {
                 write!(f, "post.bloom.levels: {levels} must be in {MIN_BLOOM_LEVELS}..={MAX_BLOOM_LEVELS}")
             }
             Self::InvalidBloomPsf(msg) => write!(f, "{msg}"),
+            Self::WeatherOnDataLook => {
+                write!(
+                    f,
+                    "data look refuses any `weather` configuration; enable a beauty layer or set `weather: None`"
+                )
+            }
+            Self::InvalidWeather(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -453,11 +464,13 @@ impl std::error::Error for LookError {}
 /// Test-only control switch for `T-LOOK1b` (the build without data-look refusal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LookControl {
-    /// Production validation: refuses any `post` field on the data look.
+    /// Production validation: refuses any `post` or `weather` field on the data look.
     #[default]
     None,
     /// Paired failing control (`T-LOOK1b`): accepts `post` on a data look without error.
     AcceptPostOnDataLook,
+    /// Paired failing control (`WTH-5`): accepts `weather` on a data look without error.
+    AcceptWeatherOnDataLook,
 }
 
 /// One layer of a look: its name as the badge and the console say it, whether it is on, and
@@ -532,6 +545,12 @@ pub struct LookSpec {
     /// colour maps bit-for-bit identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sun_shadows: bool,
+    /// Cloud layer (`TASK-S21-34`..`S21-38`, `docs/research/atmosphere.md` §6): quantized 2-D
+    /// voxel-cell cloud shell on the sky dome (C1) and projected ground shadow along the sun
+    /// direction. Off in the data look, allocating zero cloud GPU bytes and keeping colour maps
+    /// bit-for-bit identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clouds: bool,
     /// Volumetric haze around lamps from the light volume (`TASK-S21-23`;
     /// `docs/research/bloom-and-post.md` §5): a half-resolution ray march through the S21-10
     /// clipmap integrating `σ_s E(x) / 4π` with the nearest emitters' cores added analytically
@@ -549,6 +568,12 @@ pub struct LookSpec {
     /// AO and sun shadows stay on rest geometry. Always `false` in the data look.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visual_sway: bool,
+    /// Weather preset and medium/cloud/wind parameters (`TASK-S21-38`,
+    /// `docs/research/atmosphere.md` §7): visibility, ground fog, cloud coverage/type/heights,
+    /// wind, precipitation, and wetness. Always absent (`None`) in the data look and refused with
+    /// [`LookError::WeatherOnDataLook`] if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather: Option<crate::weather::WeatherSpec>,
 }
 
 impl LookSpec {
@@ -564,9 +589,11 @@ impl LookSpec {
             sky: false,
             aerial_perspective: false,
             sun_shadows: false,
+            clouds: false,
             haze: false,
             post: None,
             visual_sway: false,
+            weather: None,
         }
     }
 
@@ -581,13 +608,16 @@ impl LookSpec {
             sky: true,
             aerial_perspective: true,
             sun_shadows: true,
+            clouds: true,
             haze: true,
             post: Some(PostSpec::beauty()),
             visual_sway: true,
+            weather: Some(crate::weather::WeatherSpec::clear()),
         }
     }
 
-    /// Whether every non-post layer is off (the data look's layers, regardless of `post`).
+    /// Whether every non-post, non-weather layer is off (the data look's layers, regardless of
+    /// `post` or `weather`).
     #[must_use]
     pub const fn is_data_layers(&self) -> bool {
         !self.emitter_light
@@ -597,14 +627,16 @@ impl LookSpec {
             && !self.sky
             && !self.aerial_perspective
             && !self.sun_shadows
+            && !self.clouds
             && !self.haze
             && !self.visual_sway
     }
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 10] {
+    pub fn layers(&self) -> [Layer; 12] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
+        let weather_active = !self.is_data_layers() && self.weather.is_some();
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
@@ -613,9 +645,11 @@ impl LookSpec {
             Layer { name: "sky", on: self.sky, shifts_colours: false },
             Layer { name: "aerial_perspective", on: self.aerial_perspective, shifts_colours: true },
             Layer { name: "sun_shadows", on: self.sun_shadows, shifts_colours: true },
+            Layer { name: "clouds", on: self.clouds, shifts_colours: true },
             Layer { name: "haze", on: self.haze, shifts_colours: true },
             Layer { name: "post", on: post_active, shifts_colours: post_active },
             Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
+            Layer { name: "weather", on: weather_active, shifts_colours: weather_active },
         ]
     }
 
@@ -631,8 +665,9 @@ impl LookSpec {
         self.layers().iter().any(|l| l.on && l.shifts_colours)
     }
 
-    /// Validates `self`, refusing any `post` on a data look with [`LookError::PostOnDataLook`] and
-    /// validating all [`PostSpec`] fields and ranges.
+    /// Validates `self`, refusing any `post` or `weather` on a data look with
+    /// [`LookError::PostOnDataLook`] / [`LookError::WeatherOnDataLook`], and validating all fields
+    /// and ranges.
     ///
     /// # Errors
     /// Returns [`LookError`] naming the first violated invariant.
@@ -640,8 +675,9 @@ impl LookSpec {
         self.validate_with_control(LookControl::None)
     }
 
-    /// Validates `self` under test `control` (`LookControl::AcceptPostOnDataLook` is the `T-LOOK1b`
-    /// paired failing control without data-look refusal).
+    /// Validates `self` under test `control` (`LookControl::AcceptPostOnDataLook` and
+    /// `LookControl::AcceptWeatherOnDataLook` are the paired failing controls without data-look
+    /// refusal).
     ///
     /// # Errors
     /// Returns [`LookError`] naming the first violated invariant.
@@ -651,6 +687,12 @@ impl LookSpec {
                 return Err(LookError::PostOnDataLook);
             }
             post.validate()?;
+        }
+        if let Some(weather) = &self.weather {
+            if self.is_data_layers() && control != LookControl::AcceptWeatherOnDataLook {
+                return Err(LookError::WeatherOnDataLook);
+            }
+            weather.validate("weather").map_err(|e| LookError::InvalidWeather(e.0))?;
         }
         Ok(())
     }
@@ -665,6 +707,12 @@ impl LookSpec {
                 return Err(format!("{at}.post: {}", LookError::PostOnDataLook));
             }
             post.validate_with_prefix(&format!("{at}.post")).map_err(|(msg, _)| msg)?;
+        }
+        if let Some(weather) = &self.weather {
+            if self.is_data_layers() {
+                return Err(format!("{at}.weather: {}", LookError::WeatherOnDataLook));
+            }
+            weather.validate(&format!("{at}.weather")).map_err(|e| e.0)?;
         }
         Ok(())
     }
@@ -699,13 +747,30 @@ impl LookSpec {
         if !colour_map_shown || !self.shifts_colours() {
             return None;
         }
-        let names: Vec<&str> =
-            self.layers().iter().filter(|l| l.on && l.shifts_colours).map(|l| l.name).collect();
+        let names: Vec<String> = self
+            .layers()
+            .iter()
+            .filter(|l| l.on && l.shifts_colours)
+            .map(|l| match (l.name, self.weather) {
+                ("weather", Some(w)) => format!("weather ({})", w.preset.name()),
+                _ => l.name.to_owned(),
+            })
+            .collect();
         Some(format!(
             "lit: colours shifted by the {} look ({}); the legend is the data look's. `lighting data` restores them",
             self.name(),
             names.join(", ")
         ))
+    }
+
+    /// Formats the `weather: <preset>, ...` badge when weather is configured on a non-data look,
+    /// else `None`.
+    #[must_use]
+    pub fn weather_badge(&self) -> Option<String> {
+        if self.is_data_layers() {
+            return None;
+        }
+        self.weather.map(|w| w.badge())
     }
 }
 
@@ -723,7 +788,7 @@ mod tests {
         let beauty_json = serde_json::to_string(&LookSpec::beauty()).unwrap();
         assert!(
             beauty_json.starts_with(
-                r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true,"aerial_perspective":true,"sun_shadows":true,"haze":true,"post":"#
+                r#"{"emitter_light":true,"ambient_occlusion":true,"daylight":true,"voxel_colour":true,"sky":true,"aerial_perspective":true,"sun_shadows":true,"clouds":true,"haze":true,"post":"#
             ),
             "{beauty_json}"
         );
@@ -736,6 +801,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&aerial_only).unwrap(), r#"{"aerial_perspective":true}"#);
         let shadow_only = LookSpec { sun_shadows: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&shadow_only).unwrap(), r#"{"sun_shadows":true}"#);
+        let clouds_only = LookSpec { clouds: true, ..LookSpec::data() };
+        assert_eq!(serde_json::to_string(&clouds_only).unwrap(), r#"{"clouds":true}"#);
         let haze_only = LookSpec { haze: true, ..LookSpec::data() };
         assert_eq!(serde_json::to_string(&haze_only).unwrap(), r#"{"haze":true}"#);
     }
@@ -748,6 +815,7 @@ mod tests {
             LookSpec { sky: true, ..LookSpec::data() },
             LookSpec { aerial_perspective: true, ..LookSpec::data() },
             LookSpec { sun_shadows: true, ..LookSpec::data() },
+            LookSpec { clouds: true, ..LookSpec::data() },
             LookSpec { haze: true, ..LookSpec::data() },
             LookSpec {
                 daylight: true,
@@ -979,6 +1047,7 @@ mod tests {
         assert!(!beauty_badge.contains("sky"), "{beauty_badge}");
         assert!(beauty_badge.contains("aerial_perspective"), "{beauty_badge}");
         assert!(beauty_badge.contains("sun_shadows"), "{beauty_badge}");
+        assert!(beauty_badge.contains("clouds"), "{beauty_badge}");
         assert!(beauty_badge.contains("haze"), "{beauty_badge}");
         assert!(beauty_badge.contains("post"), "{beauty_badge}");
         assert_eq!(LookSpec::beauty().badge(false), None);
@@ -986,11 +1055,13 @@ mod tests {
         let sky_only = LookSpec { sky: true, ..LookSpec::data() };
         assert!(!sky_only.is_data() && !sky_only.shifts_colours());
         assert_eq!(sky_only.badge(true), None);
-        // Control: daylight, sun_shadows and haze shift surface colours and turn the badge on.
+        // Control: daylight, sun_shadows, clouds and haze shift surface colours and turn the badge on.
         let daylight_only = LookSpec { daylight: true, ..LookSpec::data() };
         assert!(daylight_only.shifts_colours() && daylight_only.badge(true).is_some());
         let shadows_only = LookSpec { sun_shadows: true, ..LookSpec::data() };
         assert!(shadows_only.shifts_colours() && shadows_only.badge(true).is_some());
+        let clouds_only = LookSpec { clouds: true, ..LookSpec::data() };
+        assert!(clouds_only.shifts_colours() && clouds_only.badge(true).is_some());
         let haze_only = LookSpec { haze: true, ..LookSpec::data() };
         assert!(haze_only.shifts_colours() && haze_only.badge(true).is_some());
     }
@@ -1000,5 +1071,77 @@ mod tests {
         assert_eq!(LookSpec::parse(LookSpec::data().name()), Some(LookSpec::data()));
         assert_eq!(LookSpec::parse(LookSpec::beauty().name()), Some(LookSpec::beauty()));
         assert_eq!(LookSpec::parse("glossy"), None);
+    }
+
+    /// `WTH-4` & `WTH-5`: `WeatherSpec` inside `LookSpec` round-trips through RON, JSON, `JsonSchema`
+    /// (`x-unit` on every numeric field), and `SceneSpec` path edits; `LookSpec::badge(true)` and
+    /// `weather_badge()` report the active preset; data look refuses any `weather` field with
+    /// `LookError::WeatherOnDataLook` (and `LookControl::AcceptWeatherOnDataLook` fails the check).
+    #[test]
+    fn wth4_wth5_look_weather_schema_round_trip_badge_and_data_refusal() {
+        use crate::weather::{WeatherPreset, WeatherSpec};
+
+        // 1. Every WeatherPreset round-trips inside LookSpec (RON + JSON) and reports its preset
+        //    in both `badge(true)` and `weather_badge()`.
+        for preset in WeatherPreset::ALL {
+            let spec = preset.spec();
+            let look = LookSpec { weather: Some(spec), ..LookSpec::beauty() };
+            look.validate().expect("valid beauty look with weather");
+
+            let ron_text = ron::to_string(&look).expect("serialize look RON");
+            assert_eq!(ron::from_str::<LookSpec>(&ron_text).expect("deserialize look RON"), look);
+            let json_text = serde_json::to_string(&look).expect("serialize look JSON");
+            assert_eq!(serde_json::from_str::<LookSpec>(&json_text).expect("deserialize look JSON"), look);
+
+            let lit_badge = look.badge(true).expect("beauty look emits lit badge");
+            assert!(
+                lit_badge.contains(&format!("weather ({})", preset.name())),
+                "lit badge `{lit_badge}` must contain `weather ({})`",
+                preset.name()
+            );
+            let w_badge = look.weather_badge().expect("beauty look emits weather badge");
+            assert!(w_badge.contains(preset.name()), "weather badge `{w_badge}` missing preset");
+        }
+
+        // 2. JSON Schema carries `x-unit` on every weather numeric field and `SceneSpec` path
+        //    edits round-trip cleanly.
+        let root = crate::SceneSpec::schema();
+        assert_eq!(crate::paths::fields_without_a_unit(&root), Vec::<String>::new());
+        assert_eq!(root["$defs"]["WeatherSpec"]["properties"]["visibility_m"]["x-unit"], "m");
+        assert_eq!(root["$defs"]["WeatherSpec"]["properties"]["precipitation_mm_h"]["x-unit"], "mm/h");
+        assert_eq!(root["$defs"]["WeatherSpec"]["properties"]["ground_wetness"]["x-unit"], "1");
+        assert_eq!(root["$defs"]["GroundFogSpec"]["properties"]["height_scale_m"]["x-unit"], "m");
+
+        let mut scene = crate::SceneSpec::room();
+        scene.look = LookSpec { weather: Some(WeatherSpec::fog()), ..LookSpec::beauty() };
+        assert_eq!(scene.validate(), Ok(()));
+        for (path, val) in [
+            ("look.weather.visibility_m", serde_json::json!(800.0)),
+            ("look.weather.ground_fog.height_scale_m", serde_json::json!(220.0)),
+            ("look.weather.clouds.coverage", serde_json::json!(0.6)),
+            ("look.weather.clouds.cloud_type", serde_json::json!("Stratus")),
+            ("look.weather.precipitation_mm_h", serde_json::json!(4.5)),
+            ("look.weather.ground_wetness", serde_json::json!(0.7)),
+        ] {
+            let (edited, prev) = scene.edited(path, &val).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_ne!(edited, scene, "{path} must mutate scene");
+            let (restored, _) = edited.edited(path, &prev).unwrap();
+            assert_eq!(restored, scene, "{path} must round-trip");
+        }
+
+        // 3. `WTH-5`: Data look refuses any `weather` field with `LookError::WeatherOnDataLook`.
+        assert_eq!(LookSpec::data().weather_badge(), None);
+        for preset in WeatherPreset::ALL {
+            let bad = LookSpec { weather: Some(preset.spec()), ..LookSpec::data() };
+            assert_eq!(bad.validate(), Err(LookError::WeatherOnDataLook));
+            assert!(bad.validate_at("look").unwrap_err().contains("look.weather"));
+
+            let mut bad_scene = crate::SceneSpec::room();
+            bad_scene.look = bad;
+            assert!(bad_scene.validate().unwrap_err().0.contains("look.weather"));
+
+            // Paired failing control: `AcceptWeatherOnDataLook` accepts it without error.
+            assert_eq!(bad.validate_with_control(LookControl::AcceptWeatherOnDataLook), Ok(()));
+        }
     }
 }

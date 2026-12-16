@@ -509,39 +509,38 @@ fn trace_probe_internal(
         combined.merge_from(&local, config.float_thread_order_control);
     } else {
         let chunk_len = config.rays.div_ceil(threads);
-        let mut parts: Vec<RayChunkAccum> = (0..threads).map(|_| RayChunkAccum::new(bins)).collect();
-        std::thread::scope(|scope| {
-            for (t_idx, part) in parts.iter_mut().enumerate() {
-                let start = t_idx * chunk_len;
-                let end = ((t_idx + 1) * chunk_len).min(config.rays);
+        let mut parts: Vec<(usize, RayChunkAccum)> =
+            (0..threads).map(|t| (t, RayChunkAccum::new(bins))).collect();
+        crate::parallel::for_each_mut_chunk(&mut parts, threads, 1, |slice| {
+            for (t_idx, part) in slice {
+                let start = *t_idx * chunk_len;
+                let end = ((*t_idx + 1) * chunk_len).min(config.rays);
                 if start >= end {
                     continue;
                 }
-                scope.spawn(move || {
-                    trace_ray_range(
-                        world,
-                        occ,
-                        position,
-                        c,
-                        &m_air,
-                        bins,
-                        seed,
-                        start..end,
-                        config,
-                        receiver,
-                        collect_chords,
-                        part,
-                    );
-                });
+                trace_ray_range(
+                    world,
+                    occ,
+                    position,
+                    c,
+                    &m_air,
+                    bins,
+                    seed,
+                    start..end,
+                    config,
+                    receiver,
+                    collect_chords,
+                    part,
+                );
             }
         });
         if config.float_thread_order_control {
             // Control arm: reverse worker reduction order to expose float non-associativity.
-            for part in parts.iter().rev() {
+            for (_, part) in parts.iter().rev() {
                 combined.merge_from(part, true);
             }
         } else {
-            for part in &parts {
+            for (_, part) in &parts {
                 combined.merge_from(part, false);
             }
         }

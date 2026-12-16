@@ -187,7 +187,7 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
 }
 
 fn shade_ao_shadowed(base: vec3<f32>, normal: vec3<f32>, occlusion: f32, sun_vis: f32) -> vec3<f32> {
-    if !sun_shadow_is_on() {
+    if !sun_shadow_is_on() && !cloud_shadow_is_on() {
         return shade_ao(base, normal, occlusion);
     }
     if w.look.x > 0.0 && w.params.z > 0.5 {

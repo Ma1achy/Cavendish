@@ -605,6 +605,7 @@ fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     if sky.disc_controls.x < 0.5 {
         linear = linear + eval_sun_and_moon_at_pixel(px_int, dir);
     }
+    linear = apply_c1_clouds(dir, linear);
     if sky.analytic_glow.w >= 1.5 {
         // HDR route (`TASK-S21-17`): store hue-capped linear sky radiance (`alpha = 0.0` marks
         // pre-tone HDR samples so `hdr.wgsl`'s final pass applies `expo_final` and `neutral_tone`

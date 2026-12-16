@@ -57,7 +57,10 @@ use serde::{Deserialize, Serialize};
 use crate::spec::{SpecError, limits};
 pub use base::{BaseSpec, LayerSpec};
 use octree::Octree;
-pub use recipe::RecipeSpec;
+pub use recipe::{
+    ExprSpec, ForestSpeciesSpec, LayerSpec as RecipeLayerSpec, RecipeSpec, StructureSpec, TreeSize,
+    TreeSpecies,
+};
 pub use saved::{
     DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, MAX_WORLD_FILE_BYTES, MAX_WORLD_SPEC_BYTES, SavedWorld,
     WORLD_FILE_MAGIC, WORLD_FILE_VERSION,
@@ -962,6 +965,10 @@ impl World {
                             let (r_lo, r_hi) = height.range();
                             let mean_h = 0.5 * (r_lo + r_hi);
                             (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (mean_h - bottom).max(0.0)
+                        }
+                        CoreLayer::Forest { lo, hi, density_per_ha, .. } => {
+                            let ha = ((hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0)) / 10_000.0;
+                            ha * density_per_ha * 10.0
                         }
                     })
                     .sum()

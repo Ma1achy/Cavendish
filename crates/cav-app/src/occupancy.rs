@@ -193,6 +193,7 @@ impl<'a> Matter<'a> {
                 cav_core::recipe::Layer::Slab { lo, .. } => lo[2],
                 cav_core::recipe::Layer::HeightField { bottom, .. } => bottom,
                 cav_core::recipe::Layer::Structure { at, .. } => at[2],
+                cav_core::recipe::Layer::Forest { surface, .. } => surface.range().0,
             });
         let net = piece_underside.chain(recipe_underside).fold(ground, f64::min);
         let room = spec.room.as_ref().is_some_and(|room| {
@@ -342,6 +343,11 @@ impl<'a> Matter<'a> {
                             &mut cells,
                             solids_out.as_deref_mut(),
                         );
+                    }
+                    cav_core::recipe::Layer::Forest { .. } => {
+                        for (lo, hi) in layer.forest_trunk_boxes(region.min, region.max, recipe.seed) {
+                            add_box(lo, hi, &mut used, &mut cells, &mut solids_out);
+                        }
                     }
                 }
             }

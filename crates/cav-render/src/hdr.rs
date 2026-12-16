@@ -480,6 +480,8 @@ impl HdrPost {
                     BloomPsfSpec::Levels { .. } => HdrRouteError::Bloom(BloomError::InvalidExplicitWeights),
                     _ => HdrRouteError::Bloom(BloomError::InvalidPsfRadius),
                 },
+                LookError::WeatherOnDataLook => HdrRouteError::DataLookRefused,
+                LookError::InvalidWeather(msg) => HdrRouteError::Gpu(msg),
             });
         }
         if spec.quality == PostQuality::Off {

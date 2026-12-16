@@ -87,6 +87,14 @@ pub mod reverb;
 pub mod ring;
 pub mod source;
 pub mod source_tree;
+pub mod wire;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "parallel/native.rs"]
+pub(crate) mod parallel;
+#[cfg(target_arch = "wasm32")]
+#[path = "parallel/web.rs"]
+pub(crate) mod parallel;
 
 use std::fmt;
 
@@ -169,6 +177,11 @@ pub use source_tree::{
     SourceSummary, SourceTree, SourceTreeError, chunk_of_pos_units, corner_pos_units, cull_audibility,
     fit_audio_gate_passes, intensity_to_db_spl, power_to_fixed_flux, rigorous_audio_gate_passes,
     unshadowed_intensity,
+};
+pub use wire::{
+    AUDIO_STATUS_BYTES, AUDIO_WIRE_MAGIC, AUDIO_WIRE_VERSION, AudioWireMessage, AudioWireStatus,
+    MAX_WIRE_BYTES, MAX_WIRE_EVENTS, MAX_WIRE_PARTIALS, WorkletAudioEngine, decode_message, decode_status,
+    encode_message, encode_status, is_web_supported_rung, worklet_render_config,
 };
 
 /// Default engine audio sample rate, hertz (`48 000 Hz`).

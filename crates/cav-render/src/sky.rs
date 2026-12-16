@@ -67,18 +67,21 @@ const SKY_DOME_ROW_45: u32 = 85;
 /// `lat_horiz` (`SKY_HORIZ_BLEND` in `sky.wgsl`).
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
-/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` + `sky.wgsl`).
+/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` +
+/// `clouds_c1.wgsl` + `sky.wgsl`).
 #[must_use]
 pub fn shader_source() -> &'static str {
-    concat!(include_str!("tone.wgsl"), "\n", include_str!("sky.wgsl"))
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("clouds_c1.wgsl"), "\n", include_str!("sky.wgsl"))
 }
 
 /// WGSL source of the HDR Sun & Moon disc bloom-splat and scene-readd passes (`tone.wgsl` +
-/// `sky.wgsl` + `sky_disc_splat.wgsl`).
+/// `clouds_c1.wgsl` + `sky.wgsl` + `sky_disc_splat.wgsl`).
 #[must_use]
 pub const fn splat_shader_source() -> &'static str {
     concat!(
         include_str!("tone.wgsl"),
+        "\n",
+        include_str!("clouds_c1.wgsl"),
         "\n",
         include_str!("sky.wgsl"),
         "\n",
@@ -1020,6 +1023,8 @@ impl SkyUniform {
 #[derive(Debug)]
 pub struct SkyPipelines {
     layout: wgpu::BindGroupLayout,
+    clouds_layout: wgpu::BindGroupLayout,
+    clouds_dummy: crate::clouds::CloudsSkyDummy,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -1073,9 +1078,11 @@ impl SkyPipelines {
                 },
             ],
         });
+        let clouds_layout = crate::clouds::sky_layout(device);
+        let clouds_dummy = crate::clouds::CloudsSkyDummy::new(gpu, &clouds_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&clouds_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1109,7 +1116,13 @@ impl SkyPipelines {
             multiview_mask: None,
             cache: None,
         });
-        Self { layout, pipeline }
+        Self { layout, clouds_layout, clouds_dummy, pipeline }
+    }
+
+    /// `@group(1)` bind-group layout for C1 clouds (`clouds_c1.wgsl`).
+    #[must_use]
+    pub fn clouds_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.clouds_layout
     }
 
     pub(crate) const fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -1231,7 +1244,7 @@ impl std::fmt::Debug for SkyGpu {
     }
 }
 
-/// Per-pane camera, solar, fog-density, splat and layer inputs to [`SkyGpu::prepare`].
+/// Per-pane camera, solar, fog-density, splat, atmosphere-override, and layer inputs to [`SkyGpu::prepare`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SkyFrame {
     pub(crate) camera: SkyCamera,
@@ -1242,6 +1255,7 @@ pub(crate) struct SkyFrame {
     pub(crate) draw_sky: bool,
     pub(crate) want_aerial: bool,
     pub(crate) disc_splat_params: Option<[f32; 2]>,
+    pub(crate) atmosphere_override: Option<Atmosphere>,
 }
 
 impl SkyGpu {
@@ -1381,7 +1395,8 @@ impl SkyGpu {
                 Some(SkyUniformState { uniform, _placeholder_lut: placeholder_lut, analytic_group });
         }
 
-        let effective_atm = self.sky.atmosphere.with_fog_density(f64::from(frame.extra_fog_density));
+        let base_atm = frame.atmosphere_override.as_ref().unwrap_or(&self.sky.atmosphere);
+        let effective_atm = base_atm.with_fog_density(f64::from(frame.extra_fog_density));
         let u_state = self.uniform_state.as_ref().expect("allocated above");
         let mut bytes_uploaded = 0u64;
         if frame.draw_sky {
@@ -1506,8 +1521,14 @@ impl SkyGpu {
     }
 
     /// Draws the fullscreen sky triangle at Reversed-Z `depth == 0.0` (`CompareFunction::Equal`)
-    /// into `pass`. Must be called after [`Self::prepare`].
-    pub(crate) fn draw<'a>(&'a self, pipelines: &'a SkyPipelines, pass: &mut wgpu::RenderPass<'a>) {
+    /// into `pass` with an optional C1 clouds `@group(1)` bind group (`pipelines.clouds_dummy`
+    /// when `None`). Must be called after [`Self::prepare`].
+    pub(crate) fn draw_with_clouds<'a>(
+        &'a self,
+        pipelines: &'a SkyPipelines,
+        pass: &mut wgpu::RenderPass<'a>,
+        clouds_sky: Option<&'a wgpu::BindGroup>,
+    ) {
         let Some(u_state) = &self.uniform_state else { return };
         let bind_group = match (self.sky.mode, &self.atmosphere_state) {
             (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
@@ -1515,6 +1536,7 @@ impl SkyGpu {
         };
         pass.set_pipeline(&pipelines.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        pass.set_bind_group(1, clouds_sky.unwrap_or(&pipelines.clouds_dummy.bind_group), &[]);
         pass.draw(0..3, 0..1);
     }
 }

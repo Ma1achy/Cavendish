@@ -23,6 +23,7 @@ pub mod ao;
 pub mod atmosphere;
 pub mod bloom;
 pub mod camera;
+pub mod clouds;
 pub mod colour;
 pub mod daylight;
 pub mod emitter_splat;
