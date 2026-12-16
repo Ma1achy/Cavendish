@@ -26,11 +26,12 @@ use cav_core::time::Time;
 use cav_gpu::Gpu;
 use cav_prof::memory::{LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles};
 use cav_render::emitter_splat::{detrend_poly5_flicker, peak_to_peak_variation};
+use cav_render::hdr::{HdrPost, PostCaps};
 use cav_render::sky::{
     AnalyticSky, DEFAULT_OBSERVER_HEIGHT_M, DiscControl, MoonDisc, Sky, SkyCamera, SkyMode,
 };
 use cav_render::{Camera, Frame, PaneTarget, Renderer};
-use cav_sim::look::{BloomSpec, LookSpec, PostQuality, PostSpec};
+use cav_sim::look::{BloomPsfSpec, BloomSpec, LookSpec, PostQuality, PostSpec};
 use cav_sim::world::clipmap::WorldFrame;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec, dev};
 
@@ -97,7 +98,15 @@ fn hdr_sky_view(sun_glare: f32, bloom_strength: f32, exposure_ev: f32, yaw: f64,
         daylight: true,
         post: Some(PostSpec {
             exposure_ev,
-            bloom: BloomSpec { strength: bloom_strength, sun_glare, ..BloomSpec::beauty() },
+            bloom: BloomSpec {
+                strength: bloom_strength,
+                sun_glare,
+                psf: BloomPsfSpec::PowerLaw {
+                    r0_frac: 3.0 / (TEST_SIZE[1] as f32),
+                    cutoff_frac: 64.0 / (TEST_SIZE[1] as f32),
+                },
+                ..BloomSpec::beauty()
+            },
             quality: PostQuality::Standard,
         }),
         ..LookSpec::data()
@@ -119,6 +128,7 @@ fn gpu_sd1_analytic_disc_pan_flux_flicker_super_bright_and_raster_control() {
         / (TEST_SIZE[1] as f32);
 
     let renderer = Renderer::new(&gpu);
+    renderer.set_post_caps(PostCaps::uncapped());
     let target = PaneTarget::new(&gpu, TEST_SIZE);
 
     let probe_radii = [3_usize, 6, 12, 24];
@@ -251,6 +261,7 @@ fn gpu_sd2_sd3_limb_darkening_transmittance_reddening_and_moon_second_light() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let scene = empty_sky_scene();
     let renderer = Renderer::new(&gpu);
+    renderer.set_hdr_post(HdrPost::FORCED_IDENTITY);
     let target = PaneTarget::new(&gpu, TEST_SIZE);
 
     // 1. Solar limb darkening centre/mean on GPU (`bloom_strength = 0.0`, exposure_scale = 0.001 so
@@ -331,8 +342,10 @@ fn gpu_sd2_sd3_limb_darkening_transmittance_reddening_and_moon_second_light() {
 
     // 3. Moon phase, ROLO scale, zero limb darkening at Full Moon, crescent earthshine (<= 20 % Jensen Eq. 1),
     //    and Moon as second directional light in SkyViewLut!
-    let night_sun = [0.0, -0.422_618_27_f32, -0.906_307_8]; // -65 deg below horizon
     let moon_dir = pixel_subray(&sky_cam, 128.5, 128.5);
+    // Opposition (`sun = -moon_dir`, ~-30 deg below horizon < -18 deg astronomical twilight) so
+    // `elongation = pi` matches the geometric Sun direction for true Full Moon.
+    let night_sun = [-moon_dir[0], -moon_dir[1], -moon_dir[2]];
     renderer.world_parts().1.lock().unwrap().daylight.sun_direction = night_sun;
 
     // 3a. Full Moon (`elongation = pi`, `atmosphere_light = true`): centre matches ROLO, flat disc, sky > 0.

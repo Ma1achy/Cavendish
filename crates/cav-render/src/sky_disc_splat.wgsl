@@ -123,13 +123,10 @@ fn cs_sky_disc_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     var total_weight = 0.0;
     var peak_rgb = vec3<f32>(0.0);
     var any_cov = false;
+    var any_occluded = false;
 
     for (var py = y0; py <= y1; py = py + 1) {
         for (var px = x0; px <= x1; px = px + 1) {
-            let depth = textureLoad(disc_resolved_depth, vec2<i32>(px, py), 0).r;
-            if depth > 0.0 {
-                continue;
-            }
             let px_int = vec2<f32>(f32(px), f32(py));
             let px_ctr = px_int + vec2<f32>(0.5, 0.5);
             let dir = sky_raw_dir_norm(px_ctr);
@@ -140,6 +137,11 @@ fn cs_sky_disc_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
                 val = eval_moon_disc_with_cov(px_int, dir);
             }
             if val.w > 0.0 {
+                let depth = textureLoad(disc_resolved_depth, vec2<i32>(px, py), 0).r;
+                if depth > 0.0 {
+                    any_occluded = true;
+                    continue;
+                }
                 any_cov = true;
                 total_flux = total_flux + val.rgb;
                 let w = max(val.r, max(val.g, val.b));
@@ -172,8 +174,11 @@ fn cs_sky_disc_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         let max_flux = max(glare_flux.r, max(glare_flux.g, glare_flux.b));
         let fp_side = sky_disc_footprint_side(max_flux, cap);
         fp_f = f32(fp_side);
+        // Use the exact continuous projected disc centre when unoccluded so sub-pixel pans do
+        // not snap to integer pixel centres; fall back to the visible-pixel centroid only when
+        // foreground geometry partially occludes the disc.
         var splat_centre = centre_px;
-        if total_weight > 0.0 {
+        if any_occluded && total_weight > 0.0 {
             splat_centre = weighted_pos / total_weight;
         }
         let start = splat_centre - vec2<f32>(0.5 * fp_f);
