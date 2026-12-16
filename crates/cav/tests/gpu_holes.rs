@@ -1609,12 +1609,27 @@ fn gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither() {
     draw_view(&one_shot_renderer, &one_shot_target, &view, true);
     let one_shot = gpu.read_rgba8(one_shot_target.texture()).unwrap();
     assert_eq!(count_diff(&frame_1, &one_shot), 0, "one-shot render differs from settled still render");
+
+    // Single-variable failing control (`I2`): planting a frame-indexed temporal morph perturbation
+    // (`plant_temporal_morph_jitter = true`) breaks still-camera frame-to-frame determinism.
+    renderer.world_parts().1.lock().unwrap().plant_temporal_morph_jitter = true;
+    draw_view(&renderer, &target, &view, false);
+    let jitter_a = gpu.read_rgba8(target.texture()).unwrap();
+    draw_view(&renderer, &target, &view, false);
+    let jitter_b = gpu.read_rgba8(target.texture()).unwrap();
+    renderer.world_parts().1.lock().unwrap().plant_temporal_morph_jitter = false;
+    let jitter_diff = count_diff(&jitter_a, &jitter_b);
+    println!("LT-8 still town temporal-jitter control: {jitter_diff} differing pixels");
+    assert!(
+        jitter_diff > 0,
+        "control: planted frame-indexed morph jitter must fail still-camera determinism"
+    );
 }
 
 #[test]
 fn gpu_lt6_town_geomorph_disabled_control_differs() {
-    // Paired control for `gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither`:
-    // disabling CDLOD geomorph (`Seams::Off`) changes morphed transition vertices on `town` at 150 m.
+    // Active-displacement check on `town` at 150 m: enabling CDLOD geomorph (`Seams::Dither`)
+    // genuinely displaces transition vertices relative to unmorphed `Seams::Off`.
     use cav_sim::world::clipmap::Seams;
 
     let spec = cav_sim::load("town").expect("a dev scene");

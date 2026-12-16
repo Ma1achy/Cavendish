@@ -32,7 +32,6 @@ impl Maker {
         _world: Arc<World>,
         _cache: Option<Arc<std::sync::Mutex<Cache>>>,
         _coarse_memo: Arc<SharedCoarseMemo>,
-        _memo_limits: (usize, usize),
         threads: usize,
     ) -> Self {
         Self { hash, use_cut, threads, in_flight: HashSet::new() }

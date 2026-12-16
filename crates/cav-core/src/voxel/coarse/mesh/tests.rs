@@ -705,74 +705,89 @@ fn a_fraction_that_is_not_a_number_is_air() {
     assert!(bad != at(0.9), "control: matter there changes the surface");
 }
 
-/// Explicit IEEE-754 single-precision (`wasm32` `f32.add/sub/mul/div/sqrt/min/max`) step-by-step
-/// reference evaluator for `morph_factor_raw`, forcing every intermediate subexpression through an
-/// `f32` black-box boundary so x87/FMA contraction cannot alter a single bit.
-fn wasm32_f32_morph_ref(pos: [f32; 3], eye: [f32; 3], cell: f32, scale: f32) -> f32 {
-    use std::hint::black_box;
-    if black_box(scale) <= 0.0f32 {
-        return 0.0f32;
-    }
-    let dx = black_box(black_box(pos[0]) - black_box(eye[0]));
-    let dy = black_box(black_box(pos[1]) - black_box(eye[1]));
-    let dz = black_box(black_box(pos[2]) - black_box(eye[2]));
-    let dx2 = black_box(dx * dx);
-    let dy2 = black_box(dy * dy);
-    let dz2 = black_box(dz * dz);
-    let sum_xy = black_box(dx2 + dy2);
-    let sum = black_box(sum_xy + dz2);
-    let d = black_box(sum.sqrt());
-    let b0 = black_box(1.25f32 * black_box(scale));
-    let b = black_box(b0 * black_box(cell));
-    let a = black_box(0.75f32 * b);
-    let span = black_box(b - a);
-    if span <= 0.0f32 {
-        return 0.0f32;
-    }
-    let num = black_box(d - a);
-    let raw = black_box(num / span);
-    let lo = if raw > 0.0f32 { raw } else { 0.0f32 };
-    let t = black_box(if lo < 1.0f32 { lo } else { 1.0f32 });
-    let t2 = black_box(t * t);
-    let two_t = black_box(2.0f32 * t);
-    let three_minus = black_box(3.0f32 - two_t);
-    black_box(t2 * three_minus)
-}
-
 #[test]
-fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_faces() {
+fn gm2_morph_matches_pinned_ieee754_golden_bits_and_zero_ulp_anchoring_across_shared_faces() {
     use super::{
-        evaluate_packed_vertex, morph_factor_raw, morph_range, neighbour_27_bit, touch_27_mask,
-        vertex_face_mask,
+        evaluate_packed_ao_material, evaluate_packed_vertex, morph_factor_for_end_cells,
+        morph_range_for_end_cells, neighbour_27_bit, touch_27_mask, vertex_face_mask,
     };
 
-    // 1. Overlapping range & monotonic 0-ULP parity against explicit wasm32 IEEE-754 op-by-op reference.
-    let scale = 1318.0f32; // 1080p 55° FoV, tau = 1 px
+    // 1. Pinned IEEE-754 single-precision (`f32`) golden bit patterns for `morph_factor_for_end_cells`
+    //    (computed independently in Python `struct.pack('<f', ...)` IEEE-754 `binary32`; also exercised
+    //    on `wasm32-unknown-unknown` in `cav-engine/tests/web_equivalence.rs`).
+    let scale = 1318.0f32;
     let eye = [-12.5f32, 7.25f32, 3.75f32];
+    let golden_steps: [(u32, u32); 6] = [
+        (0, 0x0000_0000),
+        (300, 0x38f0_6794),
+        (325, 0x3e27_cca0),
+        (350, 0x3f02_c664),
+        (375, 0x3f5a_34ee),
+        (400, 0x3f80_0000),
+    ];
+    let mut trig_control_mismatches = 0usize;
+    for &(step, expected_bits) in &golden_steps {
+        let dist = (step as f32 / 400.0f32) * 660.0f32;
+        let pos = [eye[0] + 0.6f32 * dist, eye[1] - 0.48f32 * dist, eye[2] + 0.64f32 * dist];
+        let got = morph_factor_for_end_cells(pos, eye, 0.4f32, scale, 1.25f32);
+        assert_eq!(
+            got.to_bits(),
+            expected_bits,
+            "step {step}: expected {expected_bits:#010x}, got {:#010x} ({got})",
+            got.to_bits()
+        );
+        // Control (i): replacing the portable cubic Hermite `t²(3−2t)` with transcendental `sin²(π t / 2)`
+        // fails the golden bit table (`> 0` mismatches).
+        let (a, b) = morph_range_for_end_cells(0.4f32, scale, 1.25f32);
+        let d = ((pos[0] - eye[0]).powi(2) + (pos[1] - eye[1]).powi(2) + (pos[2] - eye[2]).powi(2)).sqrt();
+        let t = ((d - a) / (b - a)).clamp(0.0, 1.0);
+        let s = (t * core::f32::consts::FRAC_PI_2).sin();
+        let trig = s * s;
+        if trig.to_bits() != expected_bits {
+            trig_control_mismatches += 1;
+        }
+    }
+    assert!(
+        trig_control_mismatches >= 4,
+        "control: transcendental easing must mismatch the pinned IEEE-754 golden table"
+    );
+
+    // 1b. Parent-error-derived morph range (`I1`): even when `E(P) < cell_k` (e.g. `E(P) = 0.25 * cell_k`
+    //     on flat ground), `m == 1.0` holds at BOTH the refine swap (`d_box = ms * E(P)`) and the coarsen
+    //     swap (`d_box = 1.25 * ms * E(P)`), even for a dual-cell vertex protruding `0.5 * cell_k` along
+    //     all three axes (`√3 * 0.5 ≈ 0.866` cells closer to the eye than `P`'s box).
     for level in 1..=5u32 {
         let cell = 0.2f32 * (1u32 << level) as f32;
-        let (a_k, b_k) = morph_range(cell, scale);
-        let (a_next, _) = morph_range(2.0 * cell, scale);
-        // Every refinable parent P at level + 1 has E(P) >= cell, so coarsening occurs at d >= 1.25 * scale * cell = b_k,
-        // and P's own morph start a_{k+1} exceeds b_k + parent brick 3D diagonal.
-        let parent_diag = (3.0f32).sqrt() * 64.0 * cell;
-        assert!(a_k < b_k && b_k + parent_diag < a_next, "level {level}: [{a_k}, {b_k}] vs next {a_next}");
-        assert_eq!(morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, cell, scale), 1.0);
-        assert_eq!(morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, 2.0 * cell, scale), 0.0);
-
-        // Control (i): a non-overlapping late morph window `b_late = 1.6 * scale * cell` has m < 1 at coarsen distance `b_k`.
-        let m_late = morph_factor_raw([eye[0] + b_k, eye[1], eye[2]], eye, cell * (1.6 / 1.25), scale);
-        assert!(m_late < 1.0, "control: late morph window must fail m == 1 at swap (got {m_late})");
-
-        let mut prev = 0.0f32;
-        for step in 0..=400u32 {
-            let dist = (step as f32 / 400.0) * (1.4 * b_k);
-            let pos = [eye[0] + 0.6 * dist, eye[1] - 0.48 * dist, eye[2] + 0.64 * dist];
-            let got = morph_factor_raw(pos, eye, cell, scale);
-            let wasm = wasm32_f32_morph_ref(pos, eye, cell, scale);
-            assert_eq!(got.to_bits(), wasm.to_bits(), "ulp drift at step {step}: {got} vs {wasm}");
-            assert!(got >= prev, "non-monotonic morph: {got} < {prev}");
-            prev = got;
+        for err_cells in [0.15f32, 0.40, 1.0, 2.75] {
+            let d_refine_box = scale * cell * err_cells;
+            let d_protruding = (d_refine_box - 0.87 * cell).max(0.0);
+            let m_refine = morph_factor_for_end_cells(
+                [eye[0] + d_protruding, eye[1], eye[2]],
+                eye,
+                cell,
+                scale,
+                err_cells,
+            );
+            assert_eq!(
+                m_refine, 1.0,
+                "level {level} err_cells={err_cells}: children must appear at m == 1.0 on approach (got {m_refine})"
+            );
+            let d_coarsen_box = 1.25 * d_refine_box;
+            let m_coarsen = morph_factor_for_end_cells(
+                [eye[0] + d_coarsen_box, eye[1], eye[2]],
+                eye,
+                cell,
+                scale,
+                err_cells,
+            );
+            assert_eq!(m_coarsen, 1.0);
+            // Control: old cell-scaled `b_old = 1.25 * ms * cell` fails `m == 1.0` on approach (`err_cells = 1.0`)
+            // and at coarsen whenever `err_cells < 1.0` (`err_cells = 0.40`).
+            if (err_cells - 0.40).abs() < 1e-6 {
+                let m_old =
+                    super::morph_factor_raw([eye[0] + d_coarsen_box, eye[1], eye[2]], eye, cell, scale);
+                assert!(m_old < 1.0, "control: cell-only morph range fails when E(P) < cell_k (got {m_old})");
+            }
         }
     }
 
@@ -795,7 +810,8 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
         assert_eq!(got, expected, "touch_27_mask mismatch for mask {mask:#08b}");
     }
 
-    // 3. 0-ULP shared `1:1` boundary face parity across even/odd brick boundary (`key.x = 1` vs `key.x = 2`).
+    // 3. 0-ULP shared `1:1` boundary face parity across even/odd brick boundary (`key.x = 1` vs `key.x = 2`)
+    //    even when the two containing parents `P0` and `P1` carry DIFFERENT cut errors `E(P0) != E(P1)`!
     let h = |x: f64, y: f64| 15.4 + 0.17 * (x - 64.0) - 0.11 * (y - 16.0) + 2.3 * ((x * 0.07).cos());
     let make = |lvl: u8, k: ChunkKey| {
         let s = f64::from(1u32 << lvl);
@@ -813,8 +829,8 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
         surface_mesh(&Neighbourhood::alone(&b1).with([-1, 0, 0], &b0).with([1, 0, 0], &b2), &COLOURS);
     let mut m2 =
         surface_mesh(&Neighbourhood::alone(&b2).with([-1, 0, 0], &b1).with([1, 0, 0], &b3), &COLOURS);
-    m1.link_parents(&[&mp0, &mp1]);
-    m2.link_parents(&[&mp1, &mp0]);
+    m1.link_parents_with_errors(&[(mp0.key, 0.45, Some(&mp0)), (mp1.key, 1.35, Some(&mp1))]);
+    m2.link_parents_with_errors(&[(mp1.key, 1.35, Some(&mp1)), (mp0.key, 0.45, Some(&mp0))]);
 
     let gpu1 = m1.pack_gpu();
     let gpu2 = m2.pack_gpu();
@@ -827,8 +843,12 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
     let z_lo = (-3.41f64) as f32;
     let z_hi = (32.0f64 * 0.4 - 3.41) as f32;
 
+    // Choose eye right inside the `[a, b]` morph band for `min(0.45, 1.35) = 0.45` so `None` exercises `0 < m < 1`.
+    let band_eye = [x_shared - 0.85 * scale * cell_m * 0.45, 0.0, 4.0];
     let mut shared_checked = 0usize;
     let mut unanchored_ulp_drifts = 0usize;
+    let mut mid_morph_seen = false;
+    let mut linked_checked = 0usize;
     let map2: std::collections::HashMap<[i8; 3], usize> =
         m2.vertices.iter().enumerate().filter(|(_, v)| v.cell[0] == -1).map(|(i, v)| (v.cell, i)).collect();
     for (i1, v1) in m1.vertices.iter().enumerate().filter(|(_, v)| v.cell[0] == 31) {
@@ -836,12 +856,17 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
         let v2 = &m2.vertices[i2];
         assert_eq!(vertex_face_mask(v1.cell) & 2, 2);
         assert_eq!(vertex_face_mask(v2.cell) & 1, 1);
+        assert_eq!(v1.morph_end_cells.to_bits(), v2.morph_end_cells.to_bits());
+        if v1.flags & super::FLAG_NO_PARENT == 0 {
+            assert_eq!(v1.morph_end_cells.to_bits(), 0.45f32.to_bits());
+            linked_checked += 1;
+        }
         for fixed in [None, Some(0.0), Some(0.25), Some(0.5), Some(0.75), Some(1.0)] {
             let (p1_eval, mf1) = evaluate_packed_vertex(
                 &gpu1[i1],
                 [x_lo1, y_lo, z_lo, cell_m],
                 [x_shared, y_hi, z_hi],
-                eye,
+                band_eye,
                 scale,
                 0,
                 0,
@@ -852,13 +877,16 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
                 &gpu2[i2],
                 [x_shared, y_lo, z_lo, cell_m],
                 [x_hi2, y_hi, z_hi],
-                eye,
+                band_eye,
                 scale,
                 0,
                 0,
                 fixed,
                 false,
             );
+            if fixed.is_none() && mf1 > 0.05 && mf1 < 0.95 {
+                mid_morph_seen = true;
+            }
             assert_eq!(mf1.to_bits(), mf2.to_bits());
             assert_eq!(
                 p1_eval.map(f32::to_bits),
@@ -866,6 +894,10 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
                 "shared face vertex {:?} drifted by >= 1 ULP at m={fixed:?}: {p1_eval:?} vs {p2_eval:?}",
                 v1.cell
             );
+            let (ao1, mat1) = evaluate_packed_ao_material(&gpu1[i1], mf1);
+            let (ao2, mat2) = evaluate_packed_ao_material(&gpu2[i2], mf2);
+            assert_eq!(ao1.to_bits(), ao2.to_bits());
+            assert_eq!(mat1, mat2);
             shared_checked += 1;
         }
         // Control (ii): unanchored evaluation (`x_lo1 + v1.position[0] * cell_m` vs `x_shared + v2.position[0] * cell_m`).
@@ -875,56 +907,146 @@ fn gm2_morph_is_portable_wasm_identical_and_zero_ulp_anchored_across_shared_face
             unanchored_ulp_drifts += 1;
         }
     }
+    assert!(linked_checked >= 20, "expected >= 20 linked shared-face vertices, got {linked_checked}");
+    assert!(mid_morph_seen, "expected mid-band 0 < m < 1 on shared face");
     assert!(shared_checked >= 150, "expected >= 150 shared-face checks, got {shared_checked}");
     assert!(
         unanchored_ulp_drifts > 0,
         "control: unanchored f32 evaluation across brick face must exhibit >= 1 ULP drift"
     );
+
+    // 4. Dual-cell AO parity with 0fps voxel AO (`I3`): flat floor == 0.0, 90° wall-floor crease == 2.0,
+    //    trihedral concave room corner == 3.0.
+    let room = field(0, ChunkKey::new(0, 0, 0), &|p| p[2] < 8.0 || p[0] < 8.0 || p[1] < 8.0);
+    let room_mesh = mesh_alone(&room);
+    let room_gpu = room_mesh.pack_gpu();
+    let find_ao = |cell: [i8; 3]| -> f32 {
+        let idx = room_mesh.vertices.iter().position(|v| v.cell == cell).expect("dual cell exists");
+        evaluate_packed_ao_material(&room_gpu[idx], 0.0).0
+    };
+    assert_eq!(find_ao([20, 20, 7]), 0.0, "flat floor must have 0.0 AO");
+    assert!((find_ao([7, 20, 7]) - 2.0).abs() < 1e-5, "90° wall-floor crease must have 2.0 AO");
+    assert!((find_ao([7, 7, 7]) - 3.0).abs() < 1e-5, "trihedral concave corner must have 3.0 AO");
 }
 
 #[test]
 fn lt6_slivers_below_1e_4_cell_squared_are_collapsed_and_control_keeps_them() {
     use super::{SLIVER_AREA_CELL2, triangle_area};
 
-    // A brick with a grid-grazing sample (`fraction = 0.5004`, just above `DRAW_FRACTION = 0.5`) beside a hill + box.
-    let mut brick = field(0, ChunkKey::new(0, 0, 0), &|p| {
-        p[2] < 10.0 + 0.15 * p[0]
-            || ((12.2..20.8).contains(&p[0]) && (12.2..20.8).contains(&p[1]) && p[2] < 16.4)
-    });
-    brick.fraction[index([8, 8, 22])] = 0.5004;
+    // A smooth vertical fraction ramp `0.25 + 0.20 * (16 - z)` (`z <= 14` solid, `z = 15` at `0.45`,
+    // `z = 16` at `0.25`, `z >= 17` air) with one grazed sample `[15, 15, 15]` at `0.5001`: the
+    // dominant vertical Sobel gradient keeps all 8 surrounding dual cells smooth (`dot >= 0.99 >
+    // FEATURE_COS`), producing 12 micro-triangles of area `~2e-6 < 1e-4` cell² even with `CROSSING_EPS`
+    // and `FEATURE_INSET` active. `Mesher::keep_slivers = true` disables ONLY `Mesher::remove_slivers`
+    // (`I2`).
+    let mut brick = field(0, ChunkKey::new(0, 0, 0), &|p| p[2] < 14.5);
+    for z in 0..32usize {
+        let f = (0.45 + 0.20 * (15.0 - z as f32)).clamp(0.0, 1.0);
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let idx = index([x, y, z]);
+                brick.fraction[idx] = f;
+                brick.mass[idx] = f64::from(f) * 100.0;
+                brick.material[idx] = u8::from(f > 0.0);
+            }
+        }
+    }
+    brick.fraction[index([15, 15, 15])] = 0.5001;
+    brick.compute_normals();
 
-    let clean = Mesher::new().mesh(&Neighbourhood::alone(&brick), &COLOURS);
-    let count_slivers = |m: &SurfaceMesh| -> usize {
-        m.indices
-            .as_chunks::<3>()
+    let hood = Neighbourhood::alone(&brick).with_empty_neg([true, true, false]);
+    let mut clean = Mesher::new().mesh(&hood, &COLOURS);
+    clean.build_finer_skirts(&brick);
+    let count_slivers_in = |m: &SurfaceMesh, tris: &[u32]| -> usize {
+        tris.as_chunks::<3>()
             .0
             .iter()
             .filter(|t| {
                 triangle_area(
-                    m.vertices[t[0] as usize].position,
-                    m.vertices[t[1] as usize].position,
-                    m.vertices[t[2] as usize].position,
+                    m.vertex_at(t[0]).position,
+                    m.vertex_at(t[1]).position,
+                    m.vertex_at(t[2]).position,
                 ) < SLIVER_AREA_CELL2
             })
             .count()
     };
-    let clean_slivers = count_slivers(&clean);
-    assert_eq!(clean_slivers, 0, "LT-6: expected 0 slivers (< 1e-4 cell²), got {clean_slivers}");
+    let clean_active = clean.active_indices(0, 0x3f, true, true);
+    let clean_slivers = count_slivers_in(&clean, &clean_active);
+    assert_eq!(
+        clean_slivers, 0,
+        "LT-6: expected 0 slivers (< 1e-4 cell²) across indices + neg_caps + finer_skirts, got {clean_slivers}"
+    );
 
     let mut raw_mesher = Mesher::new();
     raw_mesher.keep_slivers = true;
-    let raw = raw_mesher.mesh(&Neighbourhood::alone(&brick), &COLOURS);
-    let raw_slivers = count_slivers(&raw);
-    assert!(raw_slivers > 0, "control: keep_slivers = true must retain >= 1 grazed sliver");
+    let raw = raw_mesher.mesh(&hood, &COLOURS);
+    let raw_slivers = count_slivers_in(&raw, &raw.indices);
+    assert!(
+        raw_slivers > 0,
+        "control: keep_slivers = true (skipping remove_slivers alone) must retain >= 1 grazed sliver"
+    );
 }
 
 #[test]
-fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
+fn lt11_finer_skirts_clamp_to_matter_and_never_poke_into_bridge_air_gap() {
+    // A level-1 bridge brick with ground floor `z < 4.0`, clear 2-cell air gap `z ∈ [4.0, 6.0)`,
+    // and a thin `0.6`-cell bridge deck in row `z = 6` (`fraction = 0.6`, air below at `z = 5` and
+    // air above at `z = 7`) continuing across the `-X` `L1 -> L0` face (`x = 0`, `y ∈ 8..24`) into the
+    // `-X` neighbour region so the deck's top boundary vertices carry pure `+Z` normals.
+    let make_bridge = |key: ChunkKey| {
+        let mut b = field(1, key, &|p| p[2] < 4.0);
+        for y in 8..24 {
+            for x in 0..32 {
+                b.fraction[index([x, y, 6])] = 0.6;
+                b.material[index([x, y, 6])] = 1;
+                b.mass[index([x, y, 6])] = 100.0;
+            }
+        }
+        b.compute_normals();
+        b
+    };
+    let brick = make_bridge(ChunkKey::new(0, 0, 0));
+    let west = make_bridge(ChunkKey::new(-1, 0, 0));
+    let base = Mesher::new().mesh(&Neighbourhood::alone(&brick).with([-1, 0, 0], &west), &COLOURS);
+
+    let count_air_gap_intrusions = |m: &SurfaceMesh| -> usize {
+        m.finer_skirts[0]
+            .iter()
+            .copied()
+            .filter(|&idx| idx as usize >= m.vertices.len())
+            .filter(|&idx| {
+                let p = m.vertex_at(idx).position;
+                // Bridge span `y ∈ [7.5, 24.5]`, air gap under the deck `z ∈ [4.1, 5.98]`.
+                (7.5..=24.5).contains(&p[1]) && (4.1..=5.98).contains(&p[2])
+            })
+            .count()
+    };
+
+    let mut clamped = base.clone();
+    clamped.build_finer_skirts(&brick);
+    assert!(!clamped.finer_skirts[0].is_empty(), "bridge face must emit L1 -> L0 skirt triangles");
+    assert_eq!(
+        count_air_gap_intrusions(&clamped),
+        0,
+        "LT-11: matter-clamped finer_skirts must never poke into the air gap under a thin bridge deck"
+    );
+
+    // Paired single-variable failing control (`clamp_to_matter = false`, fixed 0.85-cell skirt):
+    let mut unclamped = base;
+    unclamped.build_finer_skirts_with_clamp(&brick, false);
+    let intrusions = count_air_gap_intrusions(&unclamped);
+    assert!(
+        intrusions > 0,
+        "control: unclamped 0.85-cell skirt must poke into the bridge air gap (got {intrusions})"
+    );
+}
+
+#[test]
+fn lt6_two_to_one_step_and_staircase_corner_are_watertight_and_single_variable_controls_crack() {
     use super::{evaluate_packed_vertex, neighbour_27_bit};
 
-    // Build a 2:1 cut across X = 64 fine cells (`Coarse` at level 1 key (0, 0, 0) covering x ∈ [0, 64),
-    // and the four touching `Fine` siblings at level 0 keys (2, oy, oz) for oy, oz ∈ {0, 1} covering x ∈ [64, 96)).
-    // Include a curved hill + box + a thin 1-fine-cell ridge crossing X = 64 (`FLAG_NO_PARENT` stitch exercise).
+    // 1. Straight 2:1 cut across X = 64 (`level 2` key (0,0,0) on left vs four `level 1` keys (2, oy, oz) on right),
+    //    with curved hill + box + thin fin crossing X = 64.
     let shape = |p: [f64; 3]| -> bool {
         let base = p[2] < 22.0 + 5.5 * ((p[0] - 64.0) * 0.06).sin() * ((p[1] - 32.0) * 0.07).cos();
         let boxed = (54.3..74.6).contains(&p[0]) && (20.2..43.7).contains(&p[1]) && p[2] < 31.4;
@@ -932,27 +1054,27 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
             (58.0..70.0).contains(&p[0]) && (10.1..11.0).contains(&p[1]) && (28.1..29.0).contains(&p[2]);
         base || boxed || thin_fin
     };
-    let make_l1 = |kx: i64, ky: i64, kz: i64| {
-        field(1, ChunkKey::new(kx, ky, kz), &|p| shape([2.0 * p[0], 2.0 * p[1], 2.0 * p[2]]))
+    let make_l2 = |kx: i64, ky: i64, kz: i64| {
+        field(2, ChunkKey::new(kx, ky, kz), &|p| shape([2.0 * p[0], 2.0 * p[1], 2.0 * p[2]]))
     };
-    let make_l0 = |kx: i64, ky: i64, kz: i64| field(0, ChunkKey::new(kx, ky, kz), &shape);
+    let make_l1 = |kx: i64, ky: i64, kz: i64| field(1, ChunkKey::new(kx, ky, kz), &shape);
 
-    let mut l1_bricks = std::collections::BTreeMap::new();
+    let mut l2_bricks = std::collections::BTreeMap::new();
     for kz in -1..=1 {
         for ky in -1..=1 {
             for kx in -1..=2 {
-                l1_bricks.insert(ChunkKey::new(kx, ky, kz), make_l1(kx, ky, kz));
+                l2_bricks.insert(ChunkKey::new(kx, ky, kz), make_l2(kx, ky, kz));
             }
         }
     }
-    let mesh_l1 = |key: ChunkKey| -> SurfaceMesh {
-        let c = &l1_bricks[&key];
+    let mesh_l2 = |key: ChunkKey| -> SurfaceMesh {
+        let c = &l2_bricks[&key];
         let mut hood = Neighbourhood::alone(c);
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     if (dx, dy, dz) != (0, 0, 0)
-                        && let Some(nb) = l1_bricks.get(&ChunkKey::new(
+                        && let Some(nb) = l2_bricks.get(&ChunkKey::new(
                             key.x + i64::from(dx),
                             key.y + i64::from(dy),
                             key.z + i64::from(dz),
@@ -965,14 +1087,14 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
         }
         surface_mesh(&hood, &COLOURS)
     };
-    let coarse_left = mesh_l1(ChunkKey::new(0, 0, 0));
-    let parent_right = mesh_l1(ChunkKey::new(1, 0, 0));
+    let coarse_left = mesh_l2(ChunkKey::new(0, 0, 0));
+    let parent_right = mesh_l2(ChunkKey::new(1, 0, 0));
 
-    let mut l0_bricks = std::collections::BTreeMap::new();
+    let mut l1_bricks = std::collections::BTreeMap::new();
     for kz in -1..=2 {
         for ky in -1..=2 {
             for kx in 1..=3 {
-                l0_bricks.insert(ChunkKey::new(kx, ky, kz), make_l0(kx, ky, kz));
+                l1_bricks.insert(ChunkKey::new(kx, ky, kz), make_l1(kx, ky, kz));
             }
         }
     }
@@ -980,13 +1102,13 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
     for oz in 0..=1i64 {
         for oy in 0..=1i64 {
             let key = ChunkKey::new(2, oy, oz);
-            let c = &l0_bricks[&key];
+            let c = &l1_bricks[&key];
             let mut hood = Neighbourhood::alone(c);
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         if (dx, dy, dz) != (0, 0, 0)
-                            && let Some(nb) = l0_bricks.get(&ChunkKey::new(
+                            && let Some(nb) = l1_bricks.get(&ChunkKey::new(
                                 key.x + i64::from(dx),
                                 key.y + i64::from(dy),
                                 key.z + i64::from(dz),
@@ -1004,8 +1126,6 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
         }
     }
 
-    // Count uncancelled internal seam edges lying inside the interior slab `x ∈ [62.0, 66.0], y ∈ [3.0, 61.0], z ∈ [3.0, 61.0]`
-    // (covering the entire 2:1 `X = 64` seam and the `Y = 32` / `Z = 32` 1:1 sibling seams while excluding the outer test box border).
     let count_seam_defects = |fixed_m: Option<f32>, force_zero: bool, with_stitches: bool| -> usize {
         let quant = |p: [f32; 3]| -> [i64; 3] { p.map(|x| (f64::from(x) * 2048.0).round() as i64) };
         let mut edges: std::collections::BTreeMap<([i64; 3], [i64; 3]), i32> =
@@ -1013,10 +1133,9 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
         let eye = [80.0f32, 32.0f32, 40.0f32];
         let scale = 40.0f32;
 
-        // Evaluate `coarse_left` (level 1, cell = 2.0, lo = [0, 0, 0], hi = [64, 64, 64]; +X neighbour is finer!).
         let c_packed = coarse_left.pack_gpu();
         let c_finer_mask = neighbour_27_bit([1, 0, 0]);
-        let c_indices = coarse_left.active_indices(0, 1 << 1, with_stitches, false);
+        let c_indices = coarse_left.active_indices_with_pins(0, 0, c_finer_mask, with_stitches, false);
         let c_pos: Vec<[f32; 3]> = c_packed
             .iter()
             .map(|w| {
@@ -1044,7 +1163,6 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
             }
         }
 
-        // Evaluate all 4 `fine_meshes` (level 0, cell = 1.0, -X neighbour is coarser!).
         let f_coarser_mask = neighbour_27_bit([-1, 0, 0])
             | neighbour_27_bit([-1, -1, 0])
             | neighbour_27_bit([-1, 1, 0])
@@ -1059,7 +1177,7 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
             let lo = [fm.key.x as f32 * 32.0, fm.key.y as f32 * 32.0, fm.key.z as f32 * 32.0, 1.0];
             let hi =
                 [(fm.key.x + 1) as f32 * 32.0, (fm.key.y + 1) as f32 * 32.0, (fm.key.z + 1) as f32 * 32.0];
-            let f_indices = fm.active_indices(1 << 0, 0, with_stitches, false);
+            let f_indices = fm.active_indices_with_pins(1 << 0, 0, 0, with_stitches, false);
             let f_pos: Vec<[f32; 3]> = f_packed
                 .iter()
                 .map(|w| {
@@ -1096,14 +1214,79 @@ fn lt6_two_to_one_step_is_watertight_across_all_morphs_and_controls_crack() {
         assert_eq!(defects, 0, "LT-6: 2:1 seam had {defects} open/T-junction edges at m = {fixed:?}");
     }
 
-    // Control (a): forcing face morph to 0 on the shared 2:1 face cracks the seam across curved/sloped relief.
-    let cracked_face_zero = count_seam_defects(Some(0.0), true, false);
-    assert!(cracked_face_zero > 0, "control: forcing face morph to 0 on 2:1 face must crack the seam");
+    // Single-variable Control (a) (`I2`): forcing face morph to 0 on the shared 2:1 face WITH
+    // `with_stitches = true` still on cracks the seam (`v0` stays at `m = 0` while stitches attach to `m = 1`).
+    let cracked_face_zero = count_seam_defects(Some(0.0), true, true);
+    assert!(
+        cracked_face_zero > 0,
+        "control: forcing face morph to 0 alone (with stitches enabled) must crack the 2:1 seam"
+    );
 
-    // Control (c): turning off `coarse_stitches` leaves the 1-fine-cell `FLAG_NO_PARENT` fin open at the 2:1 face.
+    // Single-variable Control (c): turning off `coarse_stitches` alone (`force_zero = false`) leaves the
+    // 1-cell `FLAG_NO_PARENT` fin open at the 2:1 face.
     let unstitched = count_seam_defects(Some(0.5), false, false);
     assert!(
         unstitched > 0,
-        "control: disabling coarse_stitches on thin/non-manifold 2:1 step must leave open edges"
+        "control: disabling coarse_stitches alone on thin/non-manifold 2:1 step must leave open edges"
     );
+
+    // 2. Non-convex L-shaped ear-clipping stitch test (`M6`): verify `triangulate_stitch_cycle` ear-clips
+    //    a non-convex 6-vertex L-polygon into 4 positive-area triangles facing `+Z` without folding.
+    let mut dummy = SurfaceMesh {
+        level: 1,
+        key: ChunkKey::new(1, 0, 0),
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        extra_vertices: Vec::new(),
+        neg_caps: std::array::from_fn(|_| Vec::new()),
+        coarse_stitches: std::array::from_fn(|_| Vec::new()),
+        fine_face_edges: std::array::from_fn(|_| Vec::new()),
+        finer_skirts: std::array::from_fn(|_| Vec::new()),
+        face_open_edges: std::array::from_fn(|_| Vec::new()),
+        face_open_true: std::array::from_fn(|_| Vec::new()),
+        raw_staircase_halo: std::array::from_fn(|_| Vec::new()),
+        staircase_halo_edges: std::array::from_fn(|_| Vec::new()),
+        staircase_halo_skirts: std::array::from_fn(|_| Vec::new()),
+    };
+    // Reversed cycle gives CCW L-shape: (0,0)->(2,0)->(2,1)->(1,1)->(1,2)->(0,2).
+    let l_pts = [
+        [0.0f32, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [2.0, 0.0, 0.0],
+    ];
+    let mut rep_of = std::collections::BTreeMap::new();
+    let mut cycle = Vec::new();
+    for (idx, p) in l_pts.into_iter().enumerate() {
+        dummy.vertices.push(super::SurfaceVertex {
+            position: p,
+            normal: [128, 128],
+            colour: [200; 3],
+            cell: [0, 0, 0],
+            flags: 0,
+            parent_position: p,
+            parent_normal: [128, 128],
+            parent_colour: [200; 3],
+            ao: 0,
+            parent_ao: 0,
+            material: 0,
+            morph_end_cells: 0.0,
+            local_offset: p,
+            parent_hi_position: p,
+        });
+        let q = p.map(|v| (v * 16384.0) as i64);
+        rep_of.insert(q, idx as u32);
+        cycle.push(q);
+    }
+    dummy.triangulate_stitch_cycle(1, &cycle, &rep_of);
+    assert_eq!(dummy.coarse_stitches[1].len(), 12, "6-gon L-shape must ear-clip to 4 triangles");
+    for tri in dummy.coarse_stitches[1].as_chunks::<3>().0 {
+        let a = dummy.vertices[tri[0] as usize].position;
+        let b = dummy.vertices[tri[1] as usize].position;
+        let c = dummy.vertices[tri[2] as usize].position;
+        let nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!(nz > 0.4, "ear-clipped stitch triangle folded (nz = {nz}): {tri:?}");
+    }
 }

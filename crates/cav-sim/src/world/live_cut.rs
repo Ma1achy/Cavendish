@@ -145,12 +145,10 @@ impl CutSource for CutTree {
     }
 }
 
-/// Optional shared brick lookup hook connecting [`LiveCut`] to streaming's coarse memo (`TASK-S25-59`).
-pub type BrickLookup =
-    Arc<dyn Fn(NodeKey) -> Option<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>> + Send + Sync>;
-
-/// Optional shared brick deposit hook invoked with newly built `level >= 1` coarse bricks
+/// Optional one-way shared brick deposit hook invoked with newly built `level >= 1` coarse bricks
 /// (`Some(brick)` or `None` when empty) before [`LiveCut`] prunes its transient pyramid (`TASK-S25-59`).
+/// Strictly one-way (`LiveCut` -> streaming memo) so [`LiveCut::info`] never reads worker-cached bricks
+/// and cut evaluation remains 100 % independent of worker thread count and scheduling (`I5`).
 pub type BrickSink = Arc<dyn Fn(NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>) + Send + Sync>;
 
 /// A world's cut with its memory. One per world (a different world is a new one).
@@ -173,7 +171,6 @@ pub struct LiveCut {
     bound: Cell<usize>,
     /// The most bricks the pyramid has held, after a build (the memory's high-water mark).
     held_most: Cell<usize>,
-    lookup: Option<BrickLookup>,
     sink: Option<BrickSink>,
 }
 
@@ -239,15 +236,14 @@ impl LiveCut {
             built: Cell::new(0),
             bound: Cell::new(MAX_BRICKS_IN_A_BATCH),
             held_most: Cell::new(0),
-            lookup: None,
             sink: None,
         })
     }
 
-    /// Connects optional shared brick lookup and deposit hooks (`TASK-S25-59`) so coarse bricks
-    /// built during cut evaluation are shared directly with streaming's surface mesher.
-    pub fn set_brick_exchange(&mut self, lookup: Option<BrickLookup>, sink: Option<BrickSink>) {
-        self.lookup = lookup;
+    /// Connects an optional one-way shared brick deposit hook (`TASK-S25-59`, `I5`) so coarse bricks
+    /// built during cut evaluation are forwarded to streaming's surface mesher without allowing worker
+    /// scheduling to influence [`Self::info`].
+    pub fn set_brick_sink(&mut self, sink: Option<BrickSink>) {
         self.sink = sink;
     }
 
@@ -270,17 +266,26 @@ impl LiveCut {
         self.memo.borrow().len()
     }
 
-    /// Heap bytes held: the memo, the empty-node set and the pyramid (a brick's `fraction` and
-    /// `mass` per cell).
+    /// Heap bytes held: the memo, the empty-node set and any coarse bricks uniquely held in the
+    /// transient pyramid (`PR-M2b`, `I4`).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
+        use cav_core::voxel::coarse::CoarseBrick;
         use cav_prof::memory::btreemap_heap_bytes;
+        let cache = self.cache.borrow();
+        let unique_bricks: usize = cache
+            .values()
+            .flatten()
+            .filter(|b| Arc::strong_count(b) == 1)
+            .map(|b| 16 + size_of::<CoarseBrick>() + b.resident_bytes())
+            .sum();
         btreemap_heap_bytes::<NodeKey, NodeInfo>(self.memo.borrow().len())
             + btreemap_heap_bytes::<NodeKey, ()>(self.empty_nodes.borrow().len())
             + self.empty_snapshot.borrow().as_ref().map_or(0, |arc| {
                 16 + size_of::<BTreeSet<NodeKey>>() + btreemap_heap_bytes::<NodeKey, ()>(arc.len())
             })
-            + self.cache.borrow().len() * (400 << 10)
+            + btreemap_heap_bytes::<NodeKey, Option<Arc<CoarseBrick>>>(cache.len())
+            + unique_bricks
     }
 
     /// This frame's cut for `view` ([`super::cut::select`] over the nodes this has made and at most
@@ -344,21 +349,6 @@ impl CutSource for LiveCut {
         if left == 0 {
             // Not known and not to be made now: drawn as it is, asked again later (not kept).
             return NodeInfo { empty: false, error: 0, cost: 1 };
-        }
-        if let Some(found) = self.lookup.as_ref().and_then(|f| f((level, key))) {
-            let info = match found {
-                None => NodeInfo { empty: true, error: 0, cost: 0 },
-                Some(brick) => NodeInfo {
-                    empty: false,
-                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                    cost: 1,
-                },
-            };
-            if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
-                *self.empty_snapshot.borrow_mut() = None;
-            }
-            self.memo.borrow_mut().insert((level, key), info);
-            return info;
         }
         self.allowance.set(left - 1);
         self.built.set(self.built.get() + 1);

@@ -2,9 +2,10 @@
 // distance fog (`docs/research/atmosphere.md` §§1, 4.5, 8.5, 10; Hillaire 2020 §5.4).
 //
 // Appended to `world_render.wgsl` by `world::render_source` (`crates/cav-render/src/aerial.rs` is
-// its exact `f32` CPU twin). Bound at `@group(2)` across all world render pipelines (`vs_chunk` and
-// `vs_quad`, `fs_chunk`, `fs_quad_band_ready` and `fs_quad_band`, so near L0 meshes and far coarse
-// LOD bricks evaluate the exact same camera-to-surface distance and froxel lookup with zero seam).
+// its exact `f32` CPU twin). Bound at `@group(2)` across all world render pipelines (`vs_chunk`,
+// `vs_quad`, `vs_surface`, `vs_surface_chunk`, `fs_chunk` and `fs_surface`, so near L0 meshes and
+// far smooth coarse LOD surfaces evaluate the exact same camera-to-surface distance and froxel lookup
+// with zero seam).
 //
 // In the data look (or when `aerial_perspective` is off), `aerial.viewport.z` is `0.0` (`aerial_dummy`
 // bound at `@group(2)`), `aerial_apply` returns `colour` untouched, and `daylight_finish` falls back

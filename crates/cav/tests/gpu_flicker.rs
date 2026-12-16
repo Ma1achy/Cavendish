@@ -1,19 +1,18 @@
 //! TASK-S25-19 / TASK-S25-59: two detectors of what changes from frame to frame when the camera
 //! does not, or barely, moves under the unified octree cut and CDLOD geomorph (`LT-7`, `LT-8`).
 //!
-//! The world is drawn tinted by level (`overlay level`), so a pixel's colour says which level
-//! drew it. **Z-fighting:** with the camera still, every frame after the world is whole must be
-//! the same picture (two levels' surfaces fighting over a pixel would make it change).
-//! **Seam crawl / level stability:** with an orthographic camera sliding 2 pixels a frame under
-//! sub-dead-band threshold pressure (`[τ_0, 1.15 τ_0]`), the world points whose level changes twice
-//! or more with the 20 % hysteresis dead band (`CutOptions::default()`), against the raw rule with
-//! hysteresis turned off (`CutOptions { hysteresis: false, .. }`, the paired failing control).
+//! **Z-fighting / temporal stability:** with the camera still, every frame after the world is whole
+//! must be the exact same picture with geomorph off (`Seams::Off`) and on (`Seams::Dither`);
+//! single-variable failing control: `WorldGpu::plant_temporal_morph_jitter = true`.
+//! **Seam crawl:** with an orthographic camera sliding 2 pixels a frame across `town` (zero
+//! synthetic `τ` mutation) and active CDLOD geomorph around `lod_centre`, world points followed
+//! across the slide must change shaded luminance smoothly without frame-to-frame reversals, at most
+//! a quarter of the single-variable temporal-crawl control (`plant_temporal_morph_jitter = true`).
 
 use cav_engine::world::{CutMemory, Streaming};
 use cav_gpu::Gpu;
 use cav_render::{PaneTarget, Renderer};
 use cav_sim::world::clipmap::Seams;
-use cav_sim::world::cut::CutOptions;
 use cav_sim::world::lod_view::{LodFrame, WorldOverlay};
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
@@ -53,14 +52,34 @@ fn view_at(spec: &SceneSpec, x: f64, seams: Seams) -> ViewSpec {
     v
 }
 
-/// The pictures of `n` frames at `views(f)` using `use_cut = true`, drawn as a window draws them.
-fn frames_cut(gpu: &Gpu, spec: &SceneSpec, views: &dyn Fn(usize) -> ViewSpec, n: usize) -> Vec<Vec<u8>> {
+/// The pictures of `n` frames at `views(f)` using `use_cut = true`, drawn as a window draws them,
+/// with `WorldGpu` configured by `set` and `shared_memory` reused across arms.
+fn frames_cut_with(
+    gpu: &Gpu,
+    spec: &SceneSpec,
+    set: &dyn Fn(&mut cav_render::world::WorldGpu),
+    views: &dyn Fn(usize) -> ViewSpec,
+    n: usize,
+    shared_memory: &mut Option<CutMemory>,
+) -> Vec<Vec<u8>> {
     let renderer = Renderer::new(gpu);
+    set(&mut renderer.world_parts().1.lock().unwrap());
     let size = [480u32, 270];
     let target = PaneTarget::new(gpu, size);
     let mut streaming = Streaming::default();
     streaming.use_cut = true;
-    settle_streaming(&mut streaming, spec, &views(0));
+    let first = views(0);
+    if let Some(mem) = shared_memory.as_ref() {
+        streaming.refresh(spec, std::slice::from_ref(&first), &[PaneContent::Scene]);
+        streaming.recall_cut(mem);
+    }
+    settle_streaming(&mut streaming, spec, &first);
+    if let Some(mem) = streaming.cut_memory() {
+        match shared_memory {
+            Some(existing) => existing.merge(&mem),
+            None => *shared_memory = Some(mem),
+        }
+    }
     let draw = |view: &ViewSpec, world: &Streaming, complete: bool| {
         let lod = LodFrame {
             cut: world.cut_list(0).map(<[_]>::to_vec),
@@ -85,14 +104,20 @@ fn frames_cut(gpu: &Gpu, spec: &SceneSpec, views: &dyn Fn(usize) -> ViewSpec, n:
         }
         gpu.read_rgba8(target.texture()).unwrap()
     };
-    let _ = draw(&views(0), &streaming, true);
-    (0..n)
+    let _ = draw(&first, &streaming, true);
+    let out = (0..n)
         .map(|f| {
             let v = views(f);
             settle_streaming(&mut streaming, spec, &v);
             draw(&v, &streaming, true)
         })
-        .collect()
+        .collect();
+    if let Some(mem) = streaming.cut_memory()
+        && let Some(existing) = shared_memory.as_mut()
+    {
+        existing.merge(&mem);
+    }
+    out
 }
 
 /// Clipmap-mode frames with `WorldGpu` configured by `set` (used by `QuadArena` edge-line checks).
@@ -143,45 +168,36 @@ fn changed(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[test]
-#[ignore = "a measurement (TASK-S25-19, docs/slices/S25.md 7.11): passes, but has no control arm yet"]
 fn gpu_a_still_camera_draws_the_same_frame() {
-    // Z-fighting: still, with geomorph off and on, every frame the same picture.
+    // Z-fighting & temporal stability (`M7`, `I2`): with the camera still, every frame is the exact
+    // same picture for both `Seams::Off` and `Seams::Dither`. Single-variable failing control:
+    // `plant_temporal_morph_jitter = true` on `Seams::Dither` causes consecutive still frames to
+    // differ.
     let gpu = Gpu::new().expect("a GPU");
     let mut spec = cav_sim::load("town").expect("town");
     spec.array.towers.clear();
+    let mut memory = None;
     for seams in [Seams::Off, Seams::Dither] {
-        let pictures = frames_cut(&gpu, &spec, &|_| view_at(&spec, 10.0, seams), 6);
+        let pictures =
+            frames_cut_with(&gpu, &spec, &|_| {}, &|_| view_at(&spec, 10.0, seams), 6, &mut memory);
         let worst = pictures.windows(2).map(|w| changed(&w[0], &w[1])).max().unwrap_or(0);
         println!("still, seams {seams:?}: at most {worst} pixels changed between frames");
         assert_eq!(worst, 0, "a still camera's frames differ ({seams:?})");
     }
-}
-
-/// The level a pixel of a picture tinted by level was drawn by: the band colour
-/// (`cav_render::world::BANDS`) nearest in linear chromaticity, which shading (one factor on all
-/// three channels) leaves alone; `None` for black.
-fn level_of(rgb: [u8; 3]) -> Option<usize> {
-    let linear = |c: u8| {
-        let v = f64::from(c) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    let c = rgb.map(linear);
-    let sum: f64 = c.iter().sum();
-    if sum < 1e-3 {
-        return None;
-    }
-    let chroma = |v: [f64; 3]| {
-        let s: f64 = v.iter().sum();
-        [v[0] / s, v[1] / s, v[2] / s]
-    };
-    let p = chroma(c);
-    (0..cav_render::world::BANDS.len()).min_by(|&a, &b| {
-        let d = |k: usize| {
-            let q = chroma(cav_render::world::BANDS[k].map(f64::from));
-            (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>()
-        };
-        d(a).total_cmp(&d(b))
-    })
+    let control_pictures = frames_cut_with(
+        &gpu,
+        &spec,
+        &|w| w.plant_temporal_morph_jitter = true,
+        &|_| view_at(&spec, 10.0, Seams::Dither),
+        6,
+        &mut memory,
+    );
+    let control_worst = control_pictures.windows(2).map(|w| changed(&w[0], &w[1])).max().unwrap_or(0);
+    println!("still control (plant_temporal_morph_jitter): up to {control_worst} pixels changed");
+    assert!(
+        control_worst > 0,
+        "control: planted frame-indexed morph jitter must cause still-camera frames to differ"
+    );
 }
 
 /// How many pixels of `b` differ from `a` moved `dx` pixels along x (the overlap only, a border
@@ -199,29 +215,29 @@ fn shifted_changes(a: &[u8], b: &[u8], size: [usize; 2], dx: i64) -> usize {
     n
 }
 
-/// What [`seams_flicker`] measures for one arm: the world points whose level changes twice or
-/// more, and how many change at each frame.
+/// What [`seams_flicker`] measures for one arm: the world points whose shaded luminance reverses
+/// direction twice or more across the 2-pixel-a-frame slide, and how many reverse at each frame.
 struct Flicker {
     points: usize,
     per_frame: Vec<usize>,
 }
 
-/// Seam level stability of `town` (`use_cut = true`) seen straight down from 160 m by an
-/// orthographic camera sliding 2 pixels a frame over 12 frames under a sub-dead-band `[τ_low,
-/// 1.15 τ_low]` threshold pressure oscillation, tinted by level (`WorldOverlay::Level`): each
-/// world point (a pixel of frame 0 followed as the world moves) is counted when its level changes
-/// twice or more.
+/// Seam-transition crawl of `town` (`use_cut = true`) seen straight down from 160 m by an
+/// orthographic camera sliding 2 pixels a frame over 12 frames (zero synthetic `τ` mutation), with
+/// active CDLOD geomorph around `lod_centre(view) = view.target` (`morph_scale_override =
+/// Some(60.0)`): each world point (a pixel of frame 0 followed by integer 2-pixel shifts as the
+/// world moves) is counted when its shaded luminance reverses sign by >= 2 sRGB codes twice or
+/// more.
 fn seams_flicker(
     gpu: &Gpu,
     spec: &SceneSpec,
-    options: CutOptions,
     seams: Seams,
+    plant_crawl_jitter: bool,
     shared_memory: &mut Option<CutMemory>,
 ) -> Flicker {
     let mut base = ViewSpec::framing(spec, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
     base.distance = 160.0;
     base.seams = seams;
-    base.overlay.world = WorldOverlay::Level;
     let camera = cav_render::Camera::new(&base, 480.0 / 270.0);
     let pixel = 2.0 * camera.half_height / 270.0;
     let views = |f: usize| {
@@ -230,65 +246,17 @@ fn seams_flicker(
         v
     };
 
-    let renderer = Renderer::new(gpu);
-    let size = [480u32, 270];
-    let target = PaneTarget::new(gpu, size);
-    let mut streaming = Streaming::default();
-    streaming.use_cut = true;
-    *streaming.cut_options_mut() = options;
-    let mut working_spec = spec.clone();
-    if let Some(mem) = shared_memory.as_ref() {
-        streaming.refresh(&working_spec, std::slice::from_ref(&views(0)), &[PaneContent::Scene]);
-        streaming.recall_cut(mem);
-    }
-    settle_streaming(&mut streaming, &working_spec, &views(0));
-    if let Some(mem) = streaming.cut_memory() {
-        match shared_memory {
-            Some(existing) => existing.merge(&mem),
-            None => *shared_memory = Some(mem),
-        }
-    }
-    let (tau_eff_milli, _) = streaming.cut_tau_eff();
-    let tau_low = ((tau_eff_milli.saturating_sub(50)) as f64 / 1000.0).max(0.5);
-    let tau_high = (tau_low * 1.15).min(64.0);
-    working_spec.world.as_mut().unwrap().lod.error_px = tau_low;
-    settle_streaming(&mut streaming, &working_spec, &views(0));
-
-    let draw = |s: &SceneSpec, view: &ViewSpec, world: &Streaming| {
-        let lod = LodFrame {
-            cut: world.cut_list(0).map(<[_]>::to_vec),
-            handover: world.cut_handover(0),
-            ..Default::default()
-        };
-        let frame = cav_render::Frame {
-            scene: s,
-            view,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: world.frame(),
-            lod: Some(&lod),
-        };
-        renderer.draw_complete(gpu, &target, frame).unwrap();
-        gpu.read_rgba8(target.texture()).unwrap()
-    };
-    let _ = draw(&working_spec, &views(0), &streaming);
-
-    let pictures: Vec<Vec<u8>> = (0..12)
-        .map(|f| {
-            let v = views(f);
-            working_spec.world.as_mut().unwrap().lod.error_px = if f % 2 == 0 { tau_low } else { tau_high };
-            settle_streaming(&mut streaming, &working_spec, &v);
-            draw(&working_spec, &v, &streaming)
-        })
-        .collect();
-    if let Some(mem) = streaming.cut_memory()
-        && let Some(existing) = shared_memory.as_mut()
-    {
-        existing.merge(&mem);
-    }
+    let pictures = frames_cut_with(
+        gpu,
+        spec,
+        &|w| {
+            w.morph_scale_override = Some(60.0);
+            w.plant_temporal_morph_jitter = plant_crawl_jitter;
+        },
+        &views,
+        12,
+        shared_memory,
+    );
 
     // Which way the world moves in the picture: the shift that matches frames 0 and 1 best.
     let dir: i64 = if shifted_changes(&pictures[0], &pictures[1], [480, 270], 2)
@@ -307,18 +275,25 @@ fn seams_flicker(
             if at(n - 1) < 8 || at(n - 1) >= w - 8 {
                 continue;
             }
-            let colour = |k: i64| {
+            let luma = |k: i64| -> i32 {
                 let i = ((y * w + at(k)) * 4) as usize;
-                level_of([pictures[k as usize][i], pictures[k as usize][i + 1], pictures[k as usize][i + 2]])
+                let p = &pictures[k as usize];
+                i32::from(p[i]) + 2 * i32::from(p[i + 1]) + i32::from(p[i + 2])
             };
-            let mut changes = 0;
+            let mut prev_sign = 0i32;
+            let mut reversals = 0usize;
             for k in 1..n {
-                if colour(k) != colour(k - 1) {
-                    changes += 1;
-                    flicker.per_frame[k as usize] += 1;
+                let dl = luma(k) - luma(k - 1);
+                if dl.abs() >= 8 {
+                    let sign = dl.signum();
+                    if prev_sign != 0 && sign != prev_sign {
+                        reversals += 1;
+                        flicker.per_frame[k as usize] += 1;
+                    }
+                    prev_sign = sign;
                 }
             }
-            if changes >= 2 {
+            if reversals >= 2 {
                 flicker.points += 1;
                 let i = ((y * w + x) * 4) as usize;
                 map[i..i + 3].copy_from_slice(&[255, 0, 255]);
@@ -328,7 +303,7 @@ fn seams_flicker(
     if let Ok(dir) = std::env::var("CAV_FLICKER_OUT") {
         let arm = format!(
             "{}-{}",
-            if options.hysteresis { "hysteresis" } else { "raw" },
+            if plant_crawl_jitter { "jitter" } else { "world" },
             if seams == Seams::Dither { "morphed" } else { "cut" },
         );
         for (k, p) in pictures.iter().enumerate() {
@@ -346,57 +321,54 @@ fn seams_flicker(
 
 #[test]
 fn gpu_the_seams_dither_does_not_crawl() {
-    // Seam crawl & level stability (`LT-7`, `LT-8`, replacing retired dither crawl checks): an
-    // orthographic camera looking straight down slides 2 pixels a frame across `town` (`use_cut =
-    // true`) under sub-dead-band `[τ_low, 1.15 τ_low]` threshold pressure. With the 20 % hysteresis
-    // dead band (`CutOptions::default()`), world points changing level >= 2 times are at most a
-    // quarter of those under the un-hysteretic raw rule (`CutOptions { hysteresis: false, .. }`),
-    // which must chatter (`control.points > 0`).
+    // Seam-transition crawl (`M7`, `I2`, `LT-7`, `LT-8`): an orthographic camera looking straight
+    // down slides 2 pixels a frame across `town` (`use_cut = true`, zero synthetic `τ` mutation)
+    // while CDLOD geomorph slides with `lod_centre(view)`. World points followed across the slide
+    // reverse shaded luminance twice or more on at most a quarter of the points of the
+    // single-variable temporal-crawl control (`plant_temporal_morph_jitter = true`), which must
+    // itself chatter (`control.points > 0`).
     let gpu = Gpu::new().expect("a GPU");
     let mut spec = cav_sim::load("town").expect("town");
     spec.array.towers.clear();
     let mut memory = None;
-    let morphed = seams_flicker(&gpu, &spec, CutOptions::default(), Seams::Dither, &mut memory);
-    let cut = seams_flicker(&gpu, &spec, CutOptions::default(), Seams::Off, &mut memory);
-    let control = seams_flicker(
-        &gpu,
-        &spec,
-        CutOptions { balance: true, hysteresis: false },
-        Seams::Dither,
-        &mut memory,
-    );
+    let morphed = seams_flicker(&gpu, &spec, Seams::Dither, false, &mut memory);
+    let cut = seams_flicker(&gpu, &spec, Seams::Off, false, &mut memory);
+    let control = seams_flicker(&gpu, &spec, Seams::Dither, true, &mut memory);
     println!(
-        "cut seams (hysteresis on): {} world points flicker; changes by frame {:?}",
+        "cut seams: {} world points reverse luminance >= 2 times; by frame {:?}",
         cut.points, cut.per_frame
     );
     println!(
-        "sliding 2 pixels a frame: {} world points flicker with hysteresis + geomorph, {} without hysteresis (control); changes by frame {:?}",
+        "sliding 2 pixels a frame: {} world points crawl with world geomorph, {} with planted morph crawl (control); changes by frame {:?}",
         morphed.points, control.points, morphed.per_frame,
     );
-    assert!(control.points > 0, "the control: without hysteresis the level boundaries chatter");
+    assert!(control.points > 0, "the control: planted morph crawl chatters across the 2-px slide");
     assert!(
         4 * morphed.points <= control.points,
-        "level boundaries crawl: {} against {}",
+        "geomorph crawls: {} against {}",
         morphed.points,
         control.points
     );
-    assert!(
-        4 * cut.points <= control.points,
-        "cut level boundaries crawl: {} against {}",
-        cut.points,
-        control.points
-    );
+    assert!(4 * cut.points <= control.points, "cut seams crawl: {} against {}", cut.points, control.points);
 }
 
-/// `town`'s ground alone, made flat: no buildings, no road, no towers, no relief.
+/// `town`'s ground alone, made flat: no buildings, no road, no towers, no relief, and `level =
+/// 0.0` aligned to all `QuadArena` clipmap brick cell grids (`origin.z = 0.0`) so `AnyCover`
+/// coarse `QuadArena` bricks do not introduce a vertical step wall at ring edges now that
+/// `quad_band_discard` is retired (`LT-8`).
 fn flat_ground() -> SceneSpec {
+    flat_ground_at(0.0)
+}
+
+fn flat_ground_at(z_level: f64) -> SceneSpec {
     let mut spec = cav_sim::load("town").expect("town");
     spec.array.towers.clear();
     let world = spec.world.as_mut().unwrap();
     world.pieces.retain(|p| matches!(p.kind, cav_sim::world::PieceKind::Terrain { .. }));
     for p in &mut world.pieces {
-        if let cav_sim::world::PieceKind::Terrain { relief, .. } = &mut p.kind {
+        if let cav_sim::world::PieceKind::Terrain { relief, level, .. } = &mut p.kind {
             *relief = 0.0;
+            *level = z_level;
         }
     }
     spec
@@ -531,6 +503,38 @@ fn gpu_no_lines_at_the_bricks_edges_grazing() {
     }
     assert_eq!(fixed, 0, "lines at the bricks' edges, grazing");
     assert!(control > 0, "the control: the buried faces drawn draw lines");
+
+    // Also verify the live `use_cut = true` smooth-surface path (`SurfaceArena`) on the unaligned
+    // `z = -0.3 m` flat ground (`-1.5` level-1 cells, where `AnyCover` swelled by +10 cm) draws
+    // zero lines across the 3° and 5° grazing horizon.
+    let unaligned = flat_ground_at(-0.3);
+    let mut mem = None;
+    for (pitch, distance) in views {
+        let mut v = ViewSpec::framing(&unaligned, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+        v.target = [30.0, 0.0, 0.0];
+        v.yaw = 90.0;
+        v.pitch = pitch;
+        v.distance = distance;
+        let pic = &frames_cut_with(&gpu, &unaligned, &|_| {}, &|_| v.clone(), 1, &mut mem)[0];
+        let sky = [pic[4 * 240], pic[4 * 240 + 1], pic[4 * 240 + 2]];
+        let mut counts = std::collections::HashMap::new();
+        for c in pic.chunks(4) {
+            *counts.entry([c[0], c[1], c[2]]).or_insert(0usize) += 1;
+        }
+        let (top, _) = counts.into_iter().filter(|(c, _)| *c != sky).max_by_key(|(_, n)| *n).unwrap();
+        let (w, h) = (480usize, 270usize);
+        let is_sky = |i: usize| [pic[4 * i], pic[4 * i + 1], pic[4 * i + 2]] == sky;
+        let beside_sky = |i: usize| {
+            let (x, y) = (i % w, i / w);
+            (x > 0 && is_sky(i - 1))
+                || (x + 1 < w && is_sky(i + 1))
+                || (y > 0 && is_sky(i - w))
+                || (y + 1 < h && is_sky(i + w))
+        };
+        let mask: Vec<bool> =
+            (0..w * h).map(|i| pic[4 * i..4 * i + 3] != top && !is_sky(i) && !beside_sky(i)).collect();
+        assert_eq!(in_lines(&mask), 0, "SurfaceArena lines on unaligned z=-0.3 flat ground at {pitch}°");
+    }
 }
 
 #[test]

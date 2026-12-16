@@ -540,6 +540,62 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
              across L0/L1 join, got L0={c0:?} vs L1={c1:?} (diff={ctrl_diff})"
         );
     }
+
+    // `I3`: Beauty-look (`ambient_occlusion: true`, `voxel_colour: true`) L0 -> L1 shading parity on a
+    // vertical wall (`BlendFaces::Steep` blending material 0 green `[60, 170, 60]` to material 1 rock
+    // `[150, 140, 125]`) meeting the horizontal floor (90° concave AO crease): `fs_surface` on `L1`
+    // `SurfaceArena` must apply BOTH `surface_voxel_colour` (steep rock blend) and `shade_ao` (concave
+    // crease darkening), matching `L0` `QuadArena`!
+    let mut beauty_wf = wf.clone();
+    beauty_wf.world = 212_904;
+    beauty_wf.colours = vec![[60, 170, 60], [150, 140, 125]];
+    // Material 0 blends to material 1 (`target + 1 = 2.0`) on steep faces (`flags = 1 << 1 = 2.0`).
+    beauty_wf.colour_rules = vec![[0.0, 2.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]];
+    // Build an L-shaped wall+floor in `L1` `(0, 4, 0)` (drawn in `L1` right beyond the `L0` ring) so
+    // vertical steep wall (`x < 16, z >= 16`) blends to rock and crease (`x == 16, z == 16`) has AO = 2.0.
+    {
+        let k1 = ChunkKey::new(0, 4, 0);
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, k1);
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    if z < 16 || x < 8 {
+                        cb.fraction[x + 32 * (y + 32 * z)] = 1.0;
+                    }
+                }
+            }
+        }
+        let sm = cav_core::voxel::coarse::mesh::surface_mesh(
+            &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&cb),
+            &beauty_wf.colours,
+        );
+        assert!(
+            sm.vertices.iter().any(|v| v.ao >= 160),
+            "I3: L1 wall-floor crease must carry concave dual-cell AO >= 1.9 (ao_u8 >= 160)"
+        );
+        beauty_wf.surfaces.insert((1, k1), Arc::new(sm));
+    }
+    let beauty_renderer = Renderer::new(&gpu);
+    set_daylight(
+        &beauty_renderer,
+        Daylight { sun_direction: sun_vec(45.0, 90.0), fog_density: 0.0, ..Daylight::BEAUTY },
+    );
+    let mut wall_view =
+        ViewSpec::framing(&scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
+    wall_view.target = [16.0, 288.0, 44.0];
+    wall_view.pitch = 10.0;
+    wall_view.distance = 40.0;
+    wall_view.look = Some(LookSpec::beauty());
+    let with_rules = render_rgba(&gpu, &beauty_renderer, &scene, Some(&beauty_wf), &wall_view);
+    let mut no_rules_wf = beauty_wf.clone();
+    no_rules_wf.colour_rules.clear();
+    let without_rules = render_rgba(&gpu, &beauty_renderer, &scene, Some(&no_rules_wf), &wall_view);
+    let p_with = pixel_rgb(&with_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+    let p_without = pixel_rgb(&without_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+    assert!(
+        max_channel_diff(p_with, p_without) > 15,
+        "I3: fs_surface must apply voxel_colour steep rock blend on L1 smooth wall ({p_with:?} vs unblended green {p_without:?})"
+    );
 }
 
 /// Target-relative hit position on the wall passing through `view.target` perpendicular to

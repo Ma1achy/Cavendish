@@ -44,7 +44,6 @@ impl Maker {
         world: Arc<World>,
         cache: Option<Arc<Mutex<Cache>>>,
         coarse_memo: Arc<SharedCoarseMemo>,
-        memo_limits: (usize, usize),
         threads: usize,
     ) -> Self {
         let threads = threads.max(1);
@@ -78,7 +77,7 @@ impl Maker {
                     let result = {
                         let _adopted = cav_prof::adopt(prof_ctx);
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            made(&world, cache.as_ref(), &memo, memo_limits, use_cut, hash, want)
+                            made(&world, cache.as_ref(), &memo, use_cut, hash, want)
                         }))
                         .unwrap_or_else(|_| {
                             Made::Refused(format!(
@@ -107,16 +106,26 @@ impl Maker {
         }
     }
 
-    /// What is done; when `wait` and nothing is, waits (up to a second) for the first.
+    /// What is done; when `wait` and nothing is, waits (up to a second) for the first and, while
+    /// enough work remains in flight to keep every worker busy, gathers a small wave so a settle of
+    /// thousands of chunks does not wake the main thread once per item.
     pub fn done(&mut self, wait: bool) -> Vec<(Want, Made)> {
         let mut out: Vec<(Want, Made)> = self.done.try_iter().collect();
-        if out.is_empty()
-            && wait
-            && !self.in_flight.is_empty()
-            && let Ok(first) = self.done.recv_timeout(std::time::Duration::from_secs(1))
-        {
-            out.push(first);
-            out.extend(self.done.try_iter());
+        if wait && !self.in_flight.is_empty() {
+            if out.is_empty()
+                && let Ok(first) = self.done.recv_timeout(std::time::Duration::from_secs(1))
+            {
+                out.push(first);
+                out.extend(self.done.try_iter());
+            }
+            let wave = (2 * self.threads).clamp(8, 64);
+            while out.len() < wave && self.in_flight.len().saturating_sub(out.len()) > self.threads {
+                let Ok(next) = self.done.recv_timeout(std::time::Duration::from_millis(15)) else {
+                    break;
+                };
+                out.push(next);
+                out.extend(self.done.try_iter());
+            }
         }
         for (want, _) in &out {
             self.in_flight.remove(want);
@@ -141,7 +150,6 @@ fn made(
     world: &World,
     cache: Option<&Weak<Mutex<Cache>>>,
     memo: &Weak<SharedCoarseMemo>,
-    memo_limits: (usize, usize),
     use_cut: bool,
     hash: u64,
     want: Want,
@@ -162,8 +170,7 @@ fn made(
         return Made::Cached(cells);
     }
     let strong_memo = memo.upgrade();
-    let memo_arg = strong_memo.as_deref().map(|m| (m, memo_limits.0, memo_limits.1));
-    match (make_one(world, want, use_cut, memo_arg), strong_cache) {
+    match (make_one(world, want, use_cut, strong_memo.as_deref()), strong_cache) {
         (Made::Chunk(cells), Some(cache)) => {
             // A cache poisoned by a panic elsewhere is still used (it holds only files).
             cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).store(

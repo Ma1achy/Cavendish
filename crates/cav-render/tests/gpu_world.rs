@@ -800,7 +800,6 @@ fn seam_frame(
     let extent = world.extent().unwrap();
     let centre = lod_centre(v);
     let snapped_l1_x = 2 * ((centre.x / 32.0).floor() as i64).div_euclid(2);
-    let l2_hole_x = (snapped_l1_x / 2 - 2)..(snapped_l1_x / 2 + 2);
     let mut frame = WorldFrame {
         grid: Some(grid),
         colours: world.colours.clone(),
@@ -811,8 +810,8 @@ fn seam_frame(
         ..WorldFrame::default()
     };
     let mut list = Vec::new();
-    for kx in (snapped_l1_x - 4)..(snapped_l1_x + 4) {
-        for ky in -4..4 {
+    for kx in (snapped_l1_x - 1)..(snapped_l1_x + 4) {
+        for ky in -3..3 {
             for kz in -1..1 {
                 let key = ChunkKey::new(kx, ky, kz);
                 let got = made.entry((1, key)).or_insert_with(|| {
@@ -836,13 +835,23 @@ fn seam_frame(
             }
         }
     }
-    for kx in (snapped_l1_x / 2 - 8)..(snapped_l1_x / 2 + 8) {
-        for ky in -8..8 {
+    let l2_lo_x = (snapped_l1_x - 1).div_euclid(2) - 1;
+    let l2_hi_x = (snapped_l1_x + 4).div_euclid(2) + 3;
+    let l1_covered = |l2_k: ChunkKey| {
+        let x0 = l2_k.x * 2;
+        let y0 = l2_k.y * 2;
+        ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&x0)
+            && ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&(x0 + 1))
+            && (-3..3).contains(&y0)
+            && (-3..3).contains(&(y0 + 1))
+    };
+    for kx in l2_lo_x..l2_hi_x {
+        for ky in -3..3 {
             for kz in -1..1 {
-                if l2_hole_x.contains(&kx) && (-2..2).contains(&ky) {
+                let key = ChunkKey::new(kx, ky, kz);
+                if l1_covered(key) {
                     continue;
                 }
-                let key = ChunkKey::new(kx, ky, kz);
                 let got = made.entry((2, key)).or_insert_with(|| {
                     // `L2` is the coarsest drawn level here (`parent == self`, unmorphed).
                     world.coarse_surface(2, key, &mut memo.bricks, mesher).unwrap().map(Arc::new)
@@ -921,6 +930,7 @@ fn gpu_ring_seams_are_hidden() {
     let (world, hash) = seam_world();
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
     let size = [320u32, 180u32];
+    let target = cav_render::PaneTarget::new(&gpu, size);
     let mut memo = cav_sim::world::coarse::CoarseSurfaceMemo::default();
     let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
     let mut made = std::collections::HashMap::new();
@@ -942,7 +952,8 @@ fn gpu_ring_seams_are_hidden() {
                 world: Some(frame),
                 lod: Some(&lod),
             };
-            renderer.render_rgba(&gpu, f, size).unwrap()
+            renderer.draw_complete(&gpu, &target, f).unwrap();
+            gpu.read_rgba8(target.texture()).unwrap()
         };
     let steps = 25u32;
     let (mut cut, mut morphed, mut control) = (0.0, 0.0, 0.0);
@@ -964,11 +975,38 @@ fn gpu_ring_seams_are_hidden() {
                 )
             })
             .collect();
+        // Calibrate the ring test's `morph_scale` so every `L1` vertex in the `[64 m, 128 m]` swap
+        // strip reaches `b(v) <= 64 m` (`m_1 == 1.0`), while the mis-calibrated control starts its
+        // morph band past `128 m` (`a(v) >= 144 m`, `m_1 == 0.0`).
+        let mut max_end = 1.0f32;
+        let mut min_end = f32::MAX;
+        for f in &frames {
+            for (&(lvl, _), surf) in &f.0.surfaces {
+                if lvl == 1 {
+                    for vert in &surf.vertices {
+                        if vert.morph_end_cells > 0.0 {
+                            max_end = max_end.max(vert.morph_end_cells);
+                            min_end = min_end.min(vert.morph_end_cells);
+                        }
+                    }
+                }
+            }
+        }
+        if min_end == f32::MAX {
+            min_end = 1.0;
+        }
+        let morphed_scale = 64.0 / max_end;
+        let control_scale = 256.0 / min_end;
         // The bands: near where the flat, level-tinted picture changes colour, before or after.
         let mut mask = vec![false; (size[0] * size[1]) as usize];
         for (k, &e) in eyes.iter().enumerate() {
-            let tinted =
-                render(&seam_view(e, Seams::Off, DrawStyle::Flat), &frames[k].0, &frames[k].1, 64.0, true);
+            let tinted = render(
+                &seam_view(e, Seams::Off, DrawStyle::Flat),
+                &frames[k].0,
+                &frames[k].1,
+                morphed_scale,
+                true,
+            );
             near_changes(&tinted, size, &mut mask);
         }
         let pair = |seams: Seams, morph_scale: f32, ms: &mut f64| {
@@ -990,9 +1028,9 @@ fn gpu_ring_seams_are_hidden() {
             *ms += timed.elapsed().as_secs_f64() * 1e3 / 2.0;
             masked_difference(&a, &b, &mask)
         };
-        cut += pair(Seams::Off, 64.0, &mut cut_ms);
-        morphed += pair(Seams::Dither, 64.0, &mut morph_ms);
-        control += pair(Seams::Dither, 256.0, &mut 0.0);
+        cut += pair(Seams::Off, morphed_scale, &mut cut_ms);
+        morphed += pair(Seams::Dither, morphed_scale, &mut morph_ms);
+        control += pair(Seams::Dither, control_scale, &mut 0.0);
     }
     store.lock().unwrap().morph_scale_override = None;
     let n = f64::from(steps);

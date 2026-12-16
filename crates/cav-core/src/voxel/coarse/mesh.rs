@@ -47,7 +47,7 @@
 //! Colours are sRGB bytes. Only `+ − × ÷ √` are used (no sine, logarithm or arc tangent), so the same samples
 //! give the same bits on every platform. Allowed dependencies: `std` and the rest of `cav-core`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use super::{CoarseBrick, DRAW_FRACTION, SIDE, decode_normal, encode_normal};
@@ -80,10 +80,13 @@ pub const FLAG_SPLIT: u8 = 4;
 pub const ANCHOR_HI_SHIFT: u32 = 4;
 /// Triangle area threshold below which a coarse-surface triangle counts as a sliver (`LT-6`), cell².
 pub const SLIVER_AREA_CELL2: f64 = 1e-4;
-/// Hysteresis coarsening multiplier (`5 / 4 = 1.25`) scaling `b_k` so `m == 1` before coarsening swap.
+/// Hysteresis coarsening multiplier (`5 / 4 = 1.25`).
 pub const MORPH_END_FACTOR: f32 = 1.25;
 /// Ratio `a_k / b_k` (`0.75`, giving a 25 % CDLOD morph band `[a_k, b_k]`).
 pub const MORPH_START_RATIO: f32 = 0.75;
+/// Cell-unit protrusion margin subtracted from `ms · E(P)` so dual-cell vertices protruding up to
+/// `√3 / 2 ≈ 0.866` cells outside `P`'s AABB reach `m == 1.0` at the refine swap threshold (`I1`).
+pub const MORPH_PROTRUSION_CELLS: f32 = 0.90;
 
 /// Maximum squared fine-cell distance `(2√3)² = 12` for linking a vertex to a 26-neighbour parent cell.
 const MAX_PARENT_DIST_SQ: f64 = 12.0;
@@ -137,15 +140,25 @@ pub const fn touch_27_mask(face_mask: u8) -> u32 {
 }
 
 /// CDLOD morph interval `(a_k, b_k)` in metres for coarse cell pitch `cell_metres` and view scale
-/// `morph_scale = κ · focal_px / τ_eff_px`. Uses only IEEE-754 `*`.
+/// `morph_scale = κ · focal_px / τ_eff_px` under unit error `E(P) = 1.25 · cell_metres`. Uses only IEEE-754 `*`.
 #[must_use]
 pub fn morph_range(cell_metres: f32, morph_scale: f32) -> (f32, f32) {
     let b = MORPH_END_FACTOR * morph_scale * cell_metres;
     (MORPH_START_RATIO * b, b)
 }
 
-/// Pure distance-based CDLOD morph factor `m ∈ [0, 1]` using only IEEE-754 `+ - * / sqrt min max`
-/// (cubic Hermite `t² (3 − 2 t)`, zero transcendental calls).
+/// CDLOD morph interval `(a, b)` in metres derived from the containing parent brick's cut error ratio
+/// `morph_end_cells = min_{P ∋ g_k} (E_cut(P) / cell_k)`: `b = max(ms · cell · morph_end_cells − 0.90 · cell, 0)`
+/// and `a = 0.75 · b`, guaranteeing `m == 1.0` at both the refine swap (`d_box = ms · E_cut(P)`) and the
+/// coarsen swap (`d_box = 1.25 · ms · E_cut(P)`). Uses only IEEE-754 `+ - * max`.
+#[must_use]
+pub fn morph_range_for_end_cells(cell_metres: f32, morph_scale: f32, morph_end_cells: f32) -> (f32, f32) {
+    let b = (morph_scale * cell_metres * morph_end_cells - MORPH_PROTRUSION_CELLS * cell_metres).max(0.0);
+    (MORPH_START_RATIO * b, b)
+}
+
+/// Pure distance-based CDLOD morph factor `m ∈ [0, 1]` for cell-scaled range [`morph_range`], using
+/// only IEEE-754 `+ - * / sqrt min max` (cubic Hermite `t² (3 − 2 t)`, zero transcendental calls).
 #[must_use]
 pub fn morph_factor_raw(pos: [f32; 3], eye: [f32; 3], cell_metres: f32, morph_scale: f32) -> f32 {
     if morph_scale <= 0.0 {
@@ -164,9 +177,41 @@ pub fn morph_factor_raw(pos: [f32; 3], eye: [f32; 3], cell_metres: f32, morph_sc
     t * t * (3.0 - 2.0 * t)
 }
 
-/// CDLOD morph factor with `2:1` boundary pinning: `1.0` where the vertex touches a coarser drawn
-/// neighbour (`coarser_27_mask`), `0.0` where it touches a finer smooth neighbour (`finer_27_mask`).
-/// `force_face_morph_zero` is the `LT-6` paired failing control forcing `m = 0.0` on `2:1` faces.
+/// Pure distance-based CDLOD morph factor `m ∈ [0, 1]` derived from `morph_end_cells = E_cut(P) / cell_k`,
+/// op-for-op identical to `surface_morph_factor` in `world_render.wgsl` (`0` transcendental calls).
+#[must_use]
+pub fn morph_factor_for_end_cells(
+    pos: [f32; 3],
+    eye: [f32; 3],
+    cell_metres: f32,
+    morph_scale: f32,
+    morph_end_cells: f32,
+) -> f32 {
+    if morph_scale <= 0.0 || morph_end_cells <= 0.0 {
+        return 0.0;
+    }
+    let (a, b) = morph_range_for_end_cells(cell_metres, morph_scale, morph_end_cells);
+    if b <= 0.0 {
+        return 1.0;
+    }
+    let dx = pos[0] - eye[0];
+    let dy = pos[1] - eye[1];
+    let dz = pos[2] - eye[2];
+    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    let span = b - a;
+    if span <= 0.0 {
+        return if d >= b { 1.0 } else { 0.0 };
+    }
+    let t = ((d - a) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// CDLOD morph factor with **finer-first** `2:1` boundary pinning (`B1`): `0.0` where the vertex touches
+/// any finer drawn neighbour (`finer_27_mask`), else `1.0` where it touches a coarser drawn neighbour
+/// (`coarser_27_mask`). Finer-first ensures every coarse vertex facing a finer brick stays at `m = 0.0`
+/// (matching [`SurfaceMesh::build_coarse_stitches`] even at staircase corners touching two levels), while
+/// [`SurfaceMesh::active_indices_with_pins`] bridges fine staircase-corner vertices to their `m = 1.0`
+/// stitch partners. `force_face_morph_zero` is the `LT-6` single-variable failing control.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn morph_factor_pinned(
@@ -174,26 +219,27 @@ pub fn morph_factor_pinned(
     eye: [f32; 3],
     cell_metres: f32,
     morph_scale: f32,
+    morph_end_cells: f32,
     face_mask: u8,
     coarser_27_mask: u32,
     finer_27_mask: u32,
     force_face_morph_zero: bool,
 ) -> f32 {
     let touch = touch_27_mask(face_mask);
-    if (touch & coarser_27_mask) != 0 {
-        return if force_face_morph_zero { 0.0 } else { 1.0 };
-    }
     if (touch & finer_27_mask) != 0 {
         return 0.0;
     }
-    morph_factor_raw(pos, eye, cell_metres, morph_scale)
+    if (touch & coarser_27_mask) != 0 {
+        return if force_face_morph_zero { 0.0 } else { 1.0 };
+    }
+    morph_factor_for_end_cells(pos, eye, cell_metres, morph_scale, morph_end_cells)
 }
 
 /// Evaluates one GPU-packed surface vertex (`pack_gpu`) op-for-op identically to `vs_surface` in WGSL.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_packed_vertex(
-    words: &[u32; PACKED_WORDS],
+    words: &[u32; GPU_PACKED_WORDS],
     lo_cell: [f32; 4],
     hi_pad: [f32; 3],
     eye: [f32; 3],
@@ -208,6 +254,7 @@ pub fn evaluate_packed_vertex(
     let anchor_hi = (flags >> ANCHOR_HI_SHIFT) & 7;
     let vp_rel = [f32::from_bits(words[5]), f32::from_bits(words[6]), f32::from_bits(words[7])];
     let face_mask = ((words[8] >> 24) & 0x3f) as u8;
+    let morph_end_cells = f32::from_bits(words[10]);
     let anchor = [
         if (anchor_hi & 1) != 0 { hi_pad[0] } else { lo_cell[0] },
         if (anchor_hi & 2) != 0 { hi_pad[1] } else { lo_cell[1] },
@@ -218,9 +265,11 @@ pub fn evaluate_packed_vertex(
     let m = match fixed_morph {
         Some(fixed) => {
             let touch = touch_27_mask(face_mask);
-            if (touch & coarser_27_mask) != 0 {
+            if (touch & finer_27_mask) != 0 {
+                0.0
+            } else if (touch & coarser_27_mask) != 0 {
                 if force_face_morph_zero { 0.0 } else { 1.0 }
-            } else if (touch & finer_27_mask) != 0 {
+            } else if morph_end_cells <= 0.0 {
                 0.0
             } else {
                 fixed
@@ -231,6 +280,7 @@ pub fn evaluate_packed_vertex(
             eye,
             cell,
             morph_scale,
+            morph_end_cells,
             face_mask,
             coarser_27_mask,
             finer_27_mask,
@@ -245,6 +295,16 @@ pub fn evaluate_packed_vertex(
     ];
     let pos_m = [anchor[0] + rel_m[0] * cell, anchor[1] + rel_m[1] * cell, anchor[2] + rel_m[2] * cell];
     (pos_m, m)
+}
+
+/// Evaluates the morphed ambient occlusion `ao ∈ [0.0, 3.0]` and material index of a `pack_gpu` vertex
+/// at morph factor `m`, matching `eval_surface_vertex` in `world_render.wgsl`.
+#[must_use]
+pub fn evaluate_packed_ao_material(words: &[u32; GPU_PACKED_WORDS], m: f32) -> (f32, u8) {
+    let ao0 = (words[9] & 0xff) as f32 / 85.0;
+    let ao1 = ((words[9] >> 8) & 0xff) as f32 / 85.0;
+    let mat = ((words[9] >> 16) & 0xff) as u8;
+    (ao0 * (1.0 - m) + ao1 * m, mat)
 }
 
 /// A vertex of a coarse surface. See the module's documentation for frames and units.
@@ -267,6 +327,15 @@ pub struct SurfaceVertex {
     pub parent_normal: [u8; 2],
     /// The parent vertex's colour.
     pub parent_colour: [u8; 3],
+    /// Dual-cell ambient occlusion (`0..=255`, encoding `occlusion ∈ [0.0, 3.0]` as `round(occ * 85)`).
+    pub ao: u8,
+    /// The parent vertex's ambient occlusion (`0..=255`).
+    pub parent_ao: u8,
+    /// Mass-majority world material index of the dual cell's inside corners.
+    pub material: u8,
+    /// Minimum parent cut-error ratio `E_cut(P) / cell_k` over parent bricks containing this dual cell
+    /// (`0.0` when unlinked, top-level, or `FLAG_NO_PARENT`).
+    pub morph_end_cells: f32,
     /// Dual-cell-centred offset `(local_pos − 1.0) ∈ [−0.5, +0.5]³`: equals `position` when `cell == −1`
     /// and equals `position − 32` (without `f32` cancellation) when `cell == 31`.
     pub(crate) local_offset: [f32; 3],
@@ -275,8 +344,14 @@ pub struct SurfaceVertex {
     pub(crate) parent_hi_position: [f32; 3],
 }
 
-/// The bytes a vertex takes on the GPU: nine words (36 B). See [`SurfaceMesh::pack`].
+/// Words per base vertex in [`SurfaceMesh::pack`]: nine words (36 B).
 pub const PACKED_WORDS: usize = 9;
+/// Words per GPU-packed vertex in [`SurfaceMesh::pack_gpu`] (`SurfaceArena`): eleven words (44 B).
+pub const GPU_PACKED_WORDS: usize = 11;
+
+/// Four vertex indices `(a0, a1, b0, b1)` plus perpendicular face index `0..6` for staircase-corner quads.
+pub(crate) type StaircaseQuadEdge = (u32, u32, u32, u32, u8);
+type FaceStitchLists = (Vec<u32>, Vec<(u32, u32, u32, u32)>, Vec<StaircaseQuadEdge>);
 
 /// A coarse brick's surface: vertices and counter-clockwise triangles, plus conditional seam/skirt data.
 #[derive(Clone, Debug, PartialEq)]
@@ -297,9 +372,27 @@ pub struct SurfaceMesh {
     /// Conditional `2:1` transition stitch triangles per face `0..6` (`-X, +X, -Y, +Y, -Z, +Z`), drawn
     /// when a coarser drawn neighbour covers that face.
     pub coarse_stitches: [Vec<u32>; 6],
+    /// Open base-mesh directed edges `(v0, v1, b0, b1)` per face `0..6` pairing each base boundary edge
+    /// with its `m = 1` pinned stitch vertices `(b0, b1)` so staircase corners touching both finer and
+    /// coarser neighbours close with zero T-junctions (`B1`).
+    pub fine_face_edges: [Vec<(u32, u32, u32, u32)>; 6],
     /// Conditional `L1 -> L0` matter-clamped inward face skirts per face `0..6`, drawn when `level == 1`
     /// borders drawn `level == 0` chunks across that face.
     pub finer_skirts: [Vec<u32>; 6],
+    /// Exact open directed boundary edges `(u -> v)` on each brick face `0..6` (`-X, +X, -Y, +Y, -Z, +Z`).
+    pub(crate) face_open_edges: [Vec<(u32, u32)>; 6],
+    /// Per-edge flag aligned with `face_open_edges`: `false` only for flat `+axis` (`cell == 31`) sheet
+    /// side-border edges claimed solely by a perpendicular face neighbour (`B1`).
+    pub(crate) face_open_true: [Vec<bool>; 6],
+    /// Raw 4-brick staircase-corner halo edges `(v0, v1, perp_face)` per negative face `0, 2, 4` where
+    /// `L_k(F)` across `perp_face` and `L_k(P)` across `face` share a corner dual-cell edge (`B1`).
+    pub(crate) raw_staircase_halo: [Vec<(u32, u32, u8)>; 6],
+    /// Linked 4-brick staircase-corner bridge edges `(v0, v1, b0, b1, perp_face)` per face `0..6`, emitted
+    /// when `face` borders a coarser brick `P(k+1)` and `perp_face` borders a finer brick `F(k-1)` (`B1`).
+    pub(crate) staircase_halo_edges: [Vec<StaircaseQuadEdge>; 6],
+    /// Conditional `L1` (`Q(1)`) matter-clamped inward skirts `(b0, b1, sb0, sb1, perp_face)` per coarser
+    /// face `0..6` sealing direct `P(2) <-> F(0)` diagonal staircase-corner contacts (`B1`, `LT-11`).
+    pub(crate) staircase_halo_skirts: [Vec<StaircaseQuadEdge>; 6],
 }
 
 impl SurfaceMesh {
@@ -338,20 +431,56 @@ impl SurfaceMesh {
         for s in &self.coarse_stitches {
             bytes += s.capacity() * std::mem::size_of::<u32>();
         }
+        for e in &self.fine_face_edges {
+            bytes += e.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>();
+        }
         for s in &self.finer_skirts {
             bytes += s.capacity() * std::mem::size_of::<u32>();
+        }
+        for o in &self.face_open_edges {
+            bytes += o.capacity() * std::mem::size_of::<(u32, u32)>();
+        }
+        for t in &self.face_open_true {
+            bytes += t.capacity() * std::mem::size_of::<bool>();
+        }
+        for r in &self.raw_staircase_halo {
+            bytes += r.capacity() * std::mem::size_of::<(u32, u32, u8)>();
+        }
+        for h in &self.staircase_halo_edges {
+            bytes += h.capacity() * std::mem::size_of::<StaircaseQuadEdge>();
+        }
+        for hs in &self.staircase_halo_skirts {
+            bytes += hs.capacity() * std::mem::size_of::<StaircaseQuadEdge>();
         }
         bytes
     }
 
     /// Active index list for a brick given its 6-bit coarser face neighbour mask (`coarse_face_mask`),
     /// 6-bit finer face neighbour mask (`finer_face_mask`), and test switches (`with_stitches`,
-    /// `with_skirts`).
+    /// `with_skirts`), with `finer_27_mask = 0`.
     #[must_use]
     pub fn active_indices(
         &self,
         coarse_face_mask: u8,
         finer_face_mask: u8,
+        with_stitches: bool,
+        with_skirts: bool,
+    ) -> Vec<u32> {
+        self.active_indices_with_pins(coarse_face_mask, finer_face_mask, 0, with_stitches, with_skirts)
+    }
+
+    /// Active index list for a brick given its 6-bit coarser face neighbour mask (`coarse_face_mask`),
+    /// 6-bit `L1 -> L0` finer face mask (`finer_face_mask`), 27-neighbour finer mask (`finer_27_mask`),
+    /// and switches (`with_stitches`, `with_skirts`). When a `2:1` coarser-facing boundary vertex also
+    /// touches a finer neighbour (`(touch_27_mask(face_mask) & finer_27_mask) != 0`, staircase corner `B1`),
+    /// finer-first pinning holds that vertex at `m = 0.0`, and this method emits the pre-indexed corner-bridge
+    /// triangles connecting it cleanly to its `m = 1.0` stitch partner with zero dynamic vertex uploads.
+    #[must_use]
+    pub fn active_indices_with_pins(
+        &self,
+        coarse_face_mask: u8,
+        finer_face_mask: u8,
+        finer_27_mask: u32,
         with_stitches: bool,
         with_skirts: bool,
     ) -> Vec<u32> {
@@ -363,16 +492,27 @@ impl SurfaceMesh {
             }
         }
         if with_stitches {
-            for (face, stitch) in self.coarse_stitches.iter().enumerate() {
+            for face in 0..6 {
                 if (coarse_face_mask >> face) & 1 != 0 {
-                    extra_len += stitch.len();
+                    extra_len += self.coarse_stitches[face].len();
+                    if self.level > 1 && finer_27_mask != 0 {
+                        extra_len +=
+                            6 * (self.fine_face_edges[face].len() + self.staircase_halo_edges[face].len());
+                    }
                 }
             }
         }
         if with_skirts {
             for (face, skirt) in self.finer_skirts.iter().enumerate() {
-                if (finer_face_mask >> face) & 1 != 0 {
+                if (finer_face_mask >> face) & 1 != 0 || (finer_27_mask != 0 && !skirt.is_empty()) {
                     extra_len += skirt.len();
+                }
+            }
+            if finer_27_mask != 0 {
+                for (face, h_skirts) in self.staircase_halo_skirts.iter().enumerate() {
+                    if (coarse_face_mask >> face) & 1 != 0 {
+                        extra_len += 6 * h_skirts.len();
+                    }
                 }
             }
         }
@@ -388,6 +528,50 @@ impl SurfaceMesh {
             for (face, stitch) in self.coarse_stitches.iter().enumerate() {
                 if (coarse_face_mask >> face) & 1 != 0 {
                     out.extend_from_slice(stitch);
+                    if self.level > 1 && finer_27_mask != 0 {
+                        for &(v0, v1, b0, b1) in &self.fine_face_edges[face] {
+                            let f0 = (touch_27_mask(vertex_face_mask(self.vertex_at(v0).cell))
+                                & finer_27_mask)
+                                != 0;
+                            let f1 = (touch_27_mask(vertex_face_mask(self.vertex_at(v1).cell))
+                                & finer_27_mask)
+                                != 0;
+                            match (f0, f1) {
+                                (false, false) => {}
+                                (false, true) => {
+                                    if v0 != b1 && b1 != v1 && v0 != v1 {
+                                        out.extend_from_slice(&[v0, b1, v1]);
+                                    }
+                                }
+                                (true, false) => {
+                                    if b0 != v1 && v1 != v0 && b0 != v0 {
+                                        out.extend_from_slice(&[b0, v1, v0]);
+                                    }
+                                }
+                                (true, true) => {
+                                    if b0 != b1 && b1 != v1 && b0 != v1 {
+                                        out.extend_from_slice(&[b0, b1, v1]);
+                                    }
+                                    if b0 != v1 && v1 != v0 && b0 != v0 {
+                                        out.extend_from_slice(&[b0, v1, v0]);
+                                    }
+                                }
+                            }
+                        }
+                        const AROUND_6: [[i32; 3]; 6] =
+                            [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+                        for &(v0, v1, b0, b1, perp_face) in &self.staircase_halo_edges[face] {
+                            if (finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) == 0 {
+                                continue;
+                            }
+                            if b0 != b1 && b1 != v1 && b0 != v1 {
+                                out.extend_from_slice(&[b0, b1, v1]);
+                            }
+                            if b0 != v1 && v1 != v0 && b0 != v0 {
+                                out.extend_from_slice(&[b0, v1, v0]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -395,6 +579,32 @@ impl SurfaceMesh {
             for (face, skirt) in self.finer_skirts.iter().enumerate() {
                 if (finer_face_mask >> face) & 1 != 0 {
                     out.extend_from_slice(skirt);
+                } else if finer_27_mask != 0 && !skirt.is_empty() {
+                    for (&(u, w), tri_pair) in self.face_open_edges[face].iter().zip(skirt.as_chunks::<6>().0)
+                    {
+                        let common_fm = vertex_face_mask(self.vertex_at(u).cell)
+                            & vertex_face_mask(self.vertex_at(w).cell);
+                        if (touch_27_mask(common_fm) & finer_27_mask) != 0 {
+                            out.extend_from_slice(tri_pair);
+                        }
+                    }
+                }
+            }
+            if finer_27_mask != 0 {
+                const AROUND_6: [[i32; 3]; 6] =
+                    [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+                for (face, h_skirts) in self.staircase_halo_skirts.iter().enumerate() {
+                    if (coarse_face_mask >> face) & 1 == 0 {
+                        continue;
+                    }
+                    for &(b0, b1, sb0, sb1, perp_face) in h_skirts {
+                        if (finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) != 0
+                            && b0 != b1
+                            && sb0 != sb1
+                        {
+                            out.extend_from_slice(&[b1, sb1, b0, b0, sb1, sb0]);
+                        }
+                    }
                 }
             }
         }
@@ -435,24 +645,35 @@ impl SurfaceMesh {
             .collect()
     }
 
-    /// Packs `vertices` followed by `extra_vertices` for the GPU `SurfaceArena`, anchoring `+axis`
-    /// boundary vertices (`cell[a] == 31`) relative to `slot.hi_pad` (`anchor_hi` in bits `4..7` of
-    /// `flags`) for 0-ULP shared-face parity and storing the 6-bit `vertex_face_mask` in the spare high
-    /// byte of word 8.
+    /// Packs `vertices` followed by `extra_vertices` for the GPU `SurfaceArena` ([`GPU_PACKED_WORDS`] = 11
+    /// `u32` words, 44 B/vertex), anchoring `+axis` boundary and upper-slab morphed vertices (`cell[a] == 31`
+    /// or base `parent_position[a] >= 28.0`) relative to `slot.hi_pad` (`anchor_hi` in bits `4..7` of `flags`)
+    /// for 0-ULP shared-face and `2:1` stitch parity, storing the 6-bit `vertex_face_mask` in the high byte of
+    /// word 8, packing `ao | parent_ao << 8 | material << 16` in word 9, and storing `morph_end_cells.to_bits()`
+    /// in word 10.
     #[must_use]
-    pub fn pack_gpu(&self) -> Vec<[u32; PACKED_WORDS]> {
+    pub fn pack_gpu(&self) -> Vec<[u32; GPU_PACKED_WORDS]> {
         let hi = (SIDE - 1) as i8;
+        let hi_anchor_thresh = (SIDE - 4) as f32;
+        let base_len = self.vertices.len();
         self.vertices
             .iter()
             .chain(&self.extra_vertices)
-            .map(|v| {
+            .enumerate()
+            .map(|(idx, v)| {
+                let is_base = idx < base_len;
                 let mut anchor_hi = 0u8;
                 let mut pos = v.position;
                 let mut ppos = v.parent_position;
                 for a in 0..3 {
-                    if v.cell[a] == hi {
+                    if v.cell[a] == hi || (is_base && v.parent_position[a] >= hi_anchor_thresh) {
                         anchor_hi |= 1u8 << a;
-                        pos[a] = v.local_offset[a];
+                        pos[a] = if v.cell[a] == hi {
+                            v.local_offset[a]
+                        } else {
+                            (f64::from(i32::from(v.cell[a]) - SIDE as i32)
+                                + (1.0 + f64::from(v.local_offset[a]))) as f32
+                        };
                         ppos[a] = v.parent_hi_position[a];
                     }
                 }
@@ -470,6 +691,7 @@ impl SurfaceMesh {
                     | u32::from(v.parent_colour[1]) << 8
                     | u32::from(v.parent_colour[2]) << 16
                     | u32::from(face_mask) << 24;
+                let ao_mat = u32::from(v.ao) | u32::from(v.parent_ao) << 8 | u32::from(v.material) << 16;
                 [
                     pos[0].to_bits(),
                     pos[1].to_bits(),
@@ -480,6 +702,8 @@ impl SurfaceMesh {
                     ppos[1].to_bits(),
                     ppos[2].to_bits(),
                     pc,
+                    ao_mat,
+                    v.morph_end_cells.to_bits(),
                 ]
             })
             .collect()
@@ -536,24 +760,49 @@ impl SurfaceMesh {
     }
 
     /// Links every vertex (and extra vertex) to its parent vertex across `parents` (`level == self.level + 1`),
-    /// covering both the containing parent brick and adjacent parent bricks so shared `1:1` boundary
-    /// vertices across even/odd brick boundaries search the identical 26-neighbourhood of `home` with
-    /// global `(cell, ordinal)` tie-breaking and `i64`-exact relative distances (`stress-1e10`-safe).
+    /// assigning default unit parent error ratio `MORPH_END_FACTOR + MORPH_PROTRUSION_CELLS / 1024.0` when
+    /// `CoarseError` is not supplied by the caller.
     ///
     /// # Panics
     /// When any mesh in `parents` does not have `level == self.level + 1`.
     pub fn link_parents(&mut self, parents: &[&Self]) {
-        for p in parents {
-            assert_eq!(p.level, self.level + 1, "every parent mesh must be one level up");
+        let entries: Vec<(ChunkKey, f32, Option<&Self>)> =
+            parents.iter().map(|&p| (p.key, MORPH_END_FACTOR, Some(p))).collect();
+        self.link_parents_with_errors(&entries);
+    }
+
+    /// Links every vertex (and extra vertex) to its parent vertex across `parents`
+    /// (`(parent_key, parent_error_cells, parent_mesh)` at `level == self.level + 1`), setting
+    /// [`SurfaceVertex::morph_end_cells`] to the minimum positive `parent_error_cells = E_cut(P) / cell_k`
+    /// over all parent bricks `P` whose `[-1..=31]³` child dual-cell domain contains `g_k`. Because that
+    /// owner set depends solely on global dual cell `g_k`, `morph_end_cells` is bit-identical across every
+    /// `1:1` brick boundary (`GM-2`) while guaranteeing `m == 1.0` at both the refine swap and the coarsen
+    /// swap (`I1`).
+    ///
+    /// # Panics
+    /// When any mesh in `parents` does not have `level == self.level + 1`.
+    pub fn link_parents_with_errors(&mut self, parents: &[(ChunkKey, f32, Option<&Self>)]) {
+        for &(_, _, p_opt) in parents {
+            if let Some(p) = p_opt {
+                assert_eq!(p.level, self.level + 1, "every parent mesh must be one level up");
+            }
         }
         let half = |k: i64| k.div_euclid(2);
         let side = SIDE as i64;
+        let mut error_by_key: HashMap<[i64; 3], f32> = HashMap::new();
+        let mut meshes: Vec<&Self> = Vec::with_capacity(parents.len());
         // Map global parent dual cell -> list of (piece_ordinal, parent_mesh_idx, vertex_idx),
         // inserting a cell from its first seen parent mesh only so duplicate boundary cells across
         // adjacent parent bricks are never entered twice.
         let mut by_cell: HashMap<[i64; 3], Vec<(u8, usize, u32)>> = HashMap::new();
-        for (pi, parent) in parents.iter().enumerate() {
-            let pkey = [parent.key.x, parent.key.y, parent.key.z];
+        for &(pkey_ck, err_cells, p_opt) in parents {
+            let pkey = [pkey_ck.x, pkey_ck.y, pkey_ck.z];
+            if err_cells > 0.0 {
+                error_by_key.entry(pkey).and_modify(|e| *e = (*e).min(err_cells)).or_insert(err_cells);
+            }
+            let Some(parent) = p_opt else { continue };
+            let pi = meshes.len();
+            meshes.push(parent);
             let mut local_cells: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
             for (vi, pv) in parent.vertices.iter().enumerate() {
                 let g = [0, 1, 2].map(|a| pkey[a] * side + i64::from(pv.cell[a]));
@@ -568,6 +817,23 @@ impl SurfaceMesh {
         let ckey = [self.key.x, self.key.y, self.key.z];
         for v in self.vertices.iter_mut().chain(&mut self.extra_vertices) {
             let g = [0, 1, 2].map(|a| ckey[a] * side + i64::from(v.cell[a]));
+            let mut min_err = f32::INFINITY;
+            let p_ranges: [[i64; 2]; 3] = [0, 1, 2].map(|a| {
+                let c0 = g[a].div_euclid(side);
+                let p0 = c0.div_euclid(2);
+                let p1 = if g[a].rem_euclid(side) == side - 1 { (c0 + 1).div_euclid(2) } else { p0 };
+                [p0, p1]
+            });
+            for &pz in &p_ranges[2] {
+                for &py in &p_ranges[1] {
+                    for &px in &p_ranges[0] {
+                        if let Some(&e) = error_by_key.get(&[px, py, pz]) {
+                            min_err = min_err.min(e);
+                        }
+                    }
+                }
+            }
+            let end_cells = if min_err.is_finite() { min_err } else { 0.0 };
             let home = g.map(half);
             let v_local = v.local_offset.map(|o| 1.0 + f64::from(o));
             let dist_sq = |gp: [i64; 3], pv: &SurfaceVertex| -> f64 {
@@ -584,7 +850,7 @@ impl SurfaceMesh {
             let consider = |best: &mut Option<ParentMatch>, cell: [i64; 3]| {
                 if let Some(list) = by_cell.get(&cell) {
                     for &(ord, pi, vi) in list {
-                        let d = dist_sq(cell, &parents[pi].vertices[vi as usize]);
+                        let d = dist_sq(cell, &meshes[pi].vertices[vi as usize]);
                         if d > MAX_PARENT_DIST_SQ {
                             continue;
                         }
@@ -597,9 +863,11 @@ impl SurfaceMesh {
             };
             consider(&mut best, home);
             if best.is_none() {
-                for dz in -1..=1 {
-                    for dy in -1..=1 {
-                        for dx in -1..=1 {
+                let r =
+                    [0, 1, 2].map(|a| if home[a].rem_euclid(side) == side - 1 { (0, 0) } else { (-1, 1) });
+                for dz in r[2].0..=r[2].1 {
+                    for dy in r[1].0..=r[1].1 {
+                        for dx in r[0].0..=r[0].1 {
                             consider(&mut best, [home[0] + dx, home[1] + dy, home[2] + dz]);
                         }
                     }
@@ -607,7 +875,7 @@ impl SurfaceMesh {
             }
             match best {
                 Some((_, (gp, _), pi, vi)) => {
-                    let p = &parents[pi].vertices[vi as usize];
+                    let p = &meshes[pi].vertices[vi as usize];
                     let p_local = p.local_offset.map(|o| 1.0 + f64::from(o));
                     v.parent_position =
                         [0, 1, 2].map(|a| ((2 * gp[a] - side * ckey[a]) as f64 + 2.0 * p_local[a]) as f32);
@@ -615,6 +883,8 @@ impl SurfaceMesh {
                         .map(|a| ((2 * gp[a] - side * (ckey[a] + 1)) as f64 + 2.0 * p_local[a]) as f32);
                     v.parent_normal = p.normal;
                     v.parent_colour = p.colour;
+                    v.parent_ao = p.ao;
+                    v.morph_end_cells = end_cells;
                     v.flags &= !FLAG_NO_PARENT;
                 }
                 None => {
@@ -629,6 +899,8 @@ impl SurfaceMesh {
                     });
                     v.parent_normal = v.normal;
                     v.parent_colour = v.colour;
+                    v.parent_ao = v.ao;
+                    v.morph_end_cells = 0.0;
                     v.flags |= FLAG_NO_PARENT;
                 }
             }
@@ -636,188 +908,665 @@ impl SurfaceMesh {
     }
 
     /// Builds conditional `2:1` transition stitch triangles on outer octant face `face` (`0..6`)
-    /// reconciling this fine mesh (pinned to `m = 1.0` on `face`) against the adjacent coarser
-    /// neighbour mesh `coarse` (`coarse.level == self.level + 1`, `m = 0.0`).
+    /// reconciling this fine mesh (pinned to `m = 1.0` on `face`, with staircase-corner pairs recorded
+    /// in `fine_face_edges[face]` for `B1`) against the adjacent coarser neighbour mesh `coarse`
+    /// (`coarse.level == self.level + 1`, `m = 0.0` everywhere on `face_opp` under finer-first pinning).
     pub fn build_coarse_stitches(&mut self, face: usize, coarse: Option<&Self>) {
-        self.coarse_stitches[face].clear();
+        self.build_coarse_stitches_with_neighbours(face, coarse, &[]);
+    }
+
+    /// As [`Self::build_coarse_stitches`], also supplying transverse-adjacent parent meshes
+    /// (`extra_coarse`, all at `self.level + 1` sharing `face_opp`) so cross-parent `31 | 0` seam
+    /// crossings route along the exact same `face_opp` boundary edges on both fine bricks (`B1`).
+    pub fn build_coarse_stitches_with_neighbours(
+        &mut self,
+        face: usize,
+        coarse: Option<&Self>,
+        extra_coarse: &[&Self],
+    ) {
+        let (stitches, edges, halo_bridges) = self.build_stitch_lists_for_face(face, coarse, extra_coarse);
+        self.coarse_stitches[face] = stitches;
+        self.fine_face_edges[face] = edges;
+        self.staircase_halo_edges[face] = halo_bridges;
+    }
+
+    fn build_stitch_lists_for_face(
+        &mut self,
+        face: usize,
+        coarse: Option<&Self>,
+        extra_coarse: &[&Self],
+    ) -> FaceStitchLists {
+        let mut out_stitches = Vec::new();
+        let mut out_fine_edges = Vec::new();
+        let mut out_halo_bridges = Vec::new();
         let axis = face / 2;
         let side_bit = face % 2;
         let ckey = [self.key.x, self.key.y, self.key.z];
         if (ckey[axis].rem_euclid(2) as usize) != side_bit {
             // Interior octant face inside `P_own`: always borders a sibling at `<= self.level`.
-            return;
+            return (out_stitches, out_fine_edges, out_halo_bridges);
         }
-        let quant = |p: [f32; 3]| -> [i64; 3] { p.map(|x| (f64::from(x) * 16384.0).round() as i64) };
+        let ob_all = ckey.map(|k| k.rem_euclid(2) != 0);
+        let s = SIDE as i64;
+        let grid_step = s * 16384;
+        let quant_thresh = (SIDE - 6) as f32;
+        // Quantize in global fine-cell units anchored to the canonical `[-6, 26)` window around each
+        // fine brick origin (`0`-ULP identical between linked fine vertices in `[-4.04, 36.04]` and
+        // `ckey`-independent coarse vertices across all four sibling quadrants and `31 | 0` seams).
+        let quant_global = |p0: [f32; 3], phi: [f32; 3]| -> [i64; 3] {
+            [0, 1, 2].map(|a| {
+                if p0[a] >= quant_thresh {
+                    (ckey[a] + 1) * grid_step + (f64::from(phi[a]) * 16384.0).round() as i64
+                } else {
+                    ckey[a] * grid_step + (f64::from(p0[a]) * 16384.0).round() as i64
+                }
+            })
+        };
+        let quant_coarse = |cm: &Self, cv: &SurfaceVertex| -> [i64; 3] {
+            let pk = [cm.key.x, cm.key.y, cm.key.z];
+            let gp = [0, 1, 2].map(|a| pk[a] * s + i64::from(cv.cell[a]));
+            let pl = cv.local_offset.map(|o| 1.0 + f64::from(o));
+            [0, 1, 2].map(|a| {
+                let x_glob = (2 * gp[a]) as f64 + 2.0 * pl[a];
+                let mut ak = ((x_glob + 6.0) / (SIDE as f64)).floor() as i64;
+                let mut rel = ((2 * gp[a] - s * ak) as f64 + 2.0 * pl[a]) as f32;
+                if rel >= quant_thresh {
+                    ak += 1;
+                    rel = ((2 * gp[a] - s * ak) as f64 + 2.0 * pl[a]) as f32;
+                } else if rel < -6.0 {
+                    ak -= 1;
+                    rel = ((2 * gp[a] - s * ak) as f64 + 2.0 * pl[a]) as f32;
+                }
+                ak * grid_step + (f64::from(rel) * 16384.0).round() as i64
+            })
+        };
         let mut net_edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
         let mut rep_of: BTreeMap<[i64; 3], u32> = BTreeMap::new();
+        let mut true_edges: BTreeSet<([i64; 3], [i64; 3])> = BTreeSet::new();
+        let mut fine_side_only: BTreeSet<([i64; 3], [i64; 3])> = BTreeSet::new();
 
-        // 1. Open boundary edges of `self` on `face`, evaluated at `m = 1.0` (`parent_position`).
-        let fine_open = self.open_face_edges(face);
-        for (u, w) in fine_open {
+        // 1. Open boundary edges of `self` on `face`, evaluated at `m = 1.0` (`parent_position`),
+        //    plus `(u, w, bu, bw)` pairs (`is_true` only) for finer-first staircase-corner bridging (`B1`).
+        //    When a perpendicular-claimed (`!is_true`) brick-edge segment maps at `m = 1.0` to the
+        //    exact reverse `(kw, ku)` of one of `self`'s own `is_true` open edges on `face` (a collapsed
+        //    `[D, A, D]` ribbon whose `!is_true` side mates `1:1` across the perpendicular face), omit
+        //    that `!is_true` reverse duplicate from `net_edges` so it never self-cancels `self`'s real
+        //    `face` boundary (`B1`).
+        let fine_open: Vec<(u32, u32, bool)> = self.face_open_edges[face]
+            .iter()
+            .copied()
+            .zip(self.face_open_true[face].iter().copied())
+            .map(|((u, w), t)| (u, w, t))
+            .collect();
+        let mut fine_true_counts: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+        for &(u, w, is_true) in &fine_open {
+            if is_true {
+                let vu = self.vertex_at(u);
+                let vw = self.vertex_at(w);
+                let ku = quant_global(vu.parent_position, vu.parent_hi_position);
+                let kw = quant_global(vw.parent_position, vw.parent_hi_position);
+                if ku != kw {
+                    *fine_true_counts.entry((ku, kw)).or_insert(0) += 1;
+                }
+            }
+        }
+        for (u, w, is_true) in fine_open {
             let vu = *self.vertex_at(u);
             let vw = *self.vertex_at(w);
-            let ku = quant(vu.parent_position);
-            let kw = quant(vw.parent_position);
-            rep_of.entry(ku).or_insert_with(|| {
-                self.push_pinned_stitch_vertex(face, &vu, vu.parent_position, vu.parent_hi_position)
+            let ku = quant_global(vu.parent_position, vu.parent_hi_position);
+            let kw = quant_global(vw.parent_position, vw.parent_hi_position);
+            let bu = *rep_of.entry(ku).or_insert_with(|| {
+                self.push_pinned_stitch_vertex(
+                    &vu,
+                    vu.parent_position,
+                    vu.parent_hi_position,
+                    vu.parent_normal,
+                    vu.parent_colour,
+                    vu.parent_ao,
+                )
             });
-            rep_of.entry(kw).or_insert_with(|| {
-                self.push_pinned_stitch_vertex(face, &vw, vw.parent_position, vw.parent_hi_position)
+            let bw = *rep_of.entry(kw).or_insert_with(|| {
+                self.push_pinned_stitch_vertex(
+                    &vw,
+                    vw.parent_position,
+                    vw.parent_hi_position,
+                    vw.parent_normal,
+                    vw.parent_colour,
+                    vw.parent_ao,
+                )
             });
+            if is_true {
+                out_fine_edges.push((u, w, bu, bw));
+            }
             if ku != kw {
-                *net_edges.entry((ku, kw)).or_insert(0) += 1;
+                if is_true {
+                    *net_edges.entry((ku, kw)).or_insert(0) += 1;
+                    true_edges.insert((ku, kw));
+                } else if let Some(opp) = fine_true_counts.get_mut(&(kw, ku))
+                    && *opp > 0
+                {
+                    *opp -= 1;
+                } else {
+                    *net_edges.entry((ku, kw)).or_insert(0) += 1;
+                    fine_side_only.insert((ku, kw));
+                }
             }
         }
 
         // 2. Open boundary edges of `coarse` on `face_opp` inside `self`'s quadrant `(ob, oc)`.
+        //    When `coarse` is `None` (an empty `iso-0.5` coarse brick still drawn in `cut.drawn`),
+        //    steps 3 & 4 below still cap any sub-cell fine mound loop poking through `face`.
+        let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mid_b = (2 * ckey[b].div_euclid(2) + 1) * grid_step;
+        let mid_c = (2 * ckey[c].div_euclid(2) + 1) * grid_step;
+        let mut coarse_side_only: BTreeSet<([i64; 3], [i64; 3])> = BTreeSet::new();
+        let prune_dead_end_side_chains =
+            |net: &mut BTreeMap<([i64; 3], [i64; 3]), i32>,
+             f_side: &BTreeSet<([i64; 3], [i64; 3])>,
+             c_side: &BTreeSet<([i64; 3], [i64; 3])>,
+             trues: &BTreeSet<([i64; 3], [i64; 3])>| {
+                if f_side.is_empty() && c_side.is_empty() {
+                    return;
+                }
+                let mid_tol = 2 * 16384 + 2048;
+                let at_midline = |k: [i64; 3]| -> bool {
+                    (k[b] - mid_b).abs() <= mid_tol || (k[c] - mid_c).abs() <= mid_tol
+                };
+                loop {
+                    let mut in_deg: BTreeMap<[i64; 3], i32> = BTreeMap::new();
+                    let mut out_deg: BTreeMap<[i64; 3], i32> = BTreeMap::new();
+                    let mut pos_adj: BTreeMap<[i64; 3], Vec<[i64; 3]>> = BTreeMap::new();
+                    for (&(a, b_k), &fwd) in net.iter() {
+                        let rev = net.get(&(b_k, a)).copied().unwrap_or(0);
+                        if fwd > rev {
+                            let d = fwd - rev;
+                            *out_deg.entry(a).or_insert(0) += d;
+                            *in_deg.entry(b_k).or_insert(0) += d;
+                            pos_adj.entry(a).or_default().push(b_k);
+                        }
+                    }
+                    let can_reach = |start: [i64; 3], goal: [i64; 3]| -> bool {
+                        let mut seen: BTreeSet<[i64; 3]> = BTreeSet::new();
+                        let mut q = std::collections::VecDeque::new();
+                        seen.insert(start);
+                        q.push_back(start);
+                        while let Some(cur) = q.pop_front() {
+                            if cur == goal {
+                                return true;
+                            }
+                            if let Some(nbrs) = pos_adj.get(&cur) {
+                                for &nx in nbrs {
+                                    if seen.insert(nx) {
+                                        q.push_back(nx);
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    };
+                    let mut pruned = false;
+                    for &(u_k, w_k) in f_side.iter().chain(c_side.iter()) {
+                        if trues.contains(&(u_k, w_k)) {
+                            continue;
+                        }
+                        let fwd = net.get(&(u_k, w_k)).copied().unwrap_or(0);
+                        let rev = net.get(&(w_k, u_k)).copied().unwrap_or(0);
+                        if fwd <= rev {
+                            continue;
+                        }
+                        let od_u = out_deg.get(&u_k).copied().unwrap_or(0);
+                        let id_u = in_deg.get(&u_k).copied().unwrap_or(0);
+                        let od_w = out_deg.get(&w_k).copied().unwrap_or(0);
+                        let id_w = in_deg.get(&w_k).copied().unwrap_or(0);
+                        let is_c_only = !f_side.contains(&(u_k, w_k));
+                        let dead_u = od_u > id_u && (!is_c_only || !at_midline(u_k));
+                        let dead_w = id_w > od_w && (!is_c_only || !at_midline(w_k));
+                        if (dead_u || dead_w) && !can_reach(w_k, u_k) {
+                            if let Some(cnt) = net.get_mut(&(u_k, w_k)) {
+                                *cnt -= 1;
+                            }
+                            pruned = true;
+                            break;
+                        }
+                    }
+                    if !pruned {
+                        break;
+                    }
+                }
+            };
+
+        let face_opp = 2 * axis + (1 - side_bit);
+        let face_opp_bit = 1u8 << face_opp;
+        let to_fine_of = |cm: &Self, cv: &SurfaceVertex| -> ([f32; 3], [f32; 3]) {
+            let pk = [cm.key.x, cm.key.y, cm.key.z];
+            let gp = [0, 1, 2].map(|a| pk[a] * s + i64::from(cv.cell[a]));
+            let pl = cv.local_offset.map(|o| 1.0 + f64::from(o));
+            let p0 = [0, 1, 2].map(|a| ((2 * gp[a] - s * ckey[a]) as f64 + 2.0 * pl[a]) as f32);
+            let p32 = [0, 1, 2].map(|a| ((2 * gp[a] - s * (ckey[a] + 1)) as f64 + 2.0 * pl[a]) as f32);
+            (p0, p32)
+        };
+        type CoarseVertRef<'a> = (&'a SurfaceMesh, u32, [f32; 3], [f32; 3]);
+        let mut all_coarse_open: Vec<([i64; 3], [i64; 3], u8)> = Vec::new();
+        let mut coarse_meta: BTreeMap<[i64; 3], CoarseVertRef<'_>> = BTreeMap::new();
+        let mut extra_meta: BTreeMap<[i64; 3], CoarseVertRef<'_>> = BTreeMap::new();
+        let mut extra_open: BTreeMap<([i64; 3], [i64; 3]), u8> = BTreeMap::new();
+        let mut extra_opp_counts: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+        for &cm in extra_coarse {
+            assert_eq!(cm.level, self.level + 1);
+            for (&(j0, j1), &is_true) in
+                cm.face_open_edges[face_opp].iter().zip(cm.face_open_true[face_opp].iter())
+            {
+                let cv0 = cm.vertex_at(j0);
+                let cv1 = cm.vertex_at(j1);
+                let (p0, hi0) = to_fine_of(cm, cv0);
+                let (p1, hi1) = to_fine_of(cm, cv1);
+                let k0 = quant_coarse(cm, cv0);
+                let k1 = quant_coarse(cm, cv1);
+                extra_meta.entry(k0).or_insert((cm, j0, p0, hi0));
+                extra_meta.entry(k1).or_insert((cm, j1, p1, hi1));
+                if k0 != k1 {
+                    let tier = u8::from(is_true);
+                    extra_open.entry((k0, k1)).and_modify(|t| *t = (*t).min(tier)).or_insert(tier);
+                    *extra_opp_counts.entry((k0, k1)).or_insert(0) += 1;
+                }
+            }
+        }
+
         if let Some(coarse) = coarse {
             assert_eq!(coarse.level, self.level + 1);
-            let face_opp = 2 * axis + (1 - side_bit);
-            let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
-            let ob = ckey[b].rem_euclid(2) as usize;
-            let oc = ckey[c].rem_euclid(2) as usize;
-            let pkey = [coarse.key.x, coarse.key.y, coarse.key.z];
-            let s = SIDE as i64;
-            let to_fine = |cv: &SurfaceVertex| -> ([f32; 3], [f32; 3]) {
-                let gp = [0, 1, 2].map(|a| pkey[a] * s + i64::from(cv.cell[a]));
-                let pl = cv.local_offset.map(|o| 1.0 + f64::from(o));
-                let p0 = [0, 1, 2].map(|a| ((2 * gp[a] - s * ckey[a]) as f64 + 2.0 * pl[a]) as f32);
-                let p32 = [0, 1, 2].map(|a| ((2 * gp[a] - s * (ckey[a] + 1)) as f64 + 2.0 * pl[a]) as f32);
-                (p0, p32)
-            };
-            for (j0, j1) in coarse.open_face_edges(face_opp) {
+            let ob = usize::from(ob_all[b]);
+            let oc = usize::from(ob_all[c]);
+            let coarse_edges = &coarse.face_open_edges[face_opp];
+            let coarse_flags = &coarse.face_open_true[face_opp];
+            let mut coarse_true_counts: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+            for (&(j0, j1), &is_true) in coarse_edges.iter().zip(coarse_flags.iter()) {
+                if !is_true {
+                    continue;
+                }
                 let cv0 = coarse.vertex_at(j0);
                 let cv1 = coarse.vertex_at(j1);
+                let qb = usize::from(cv0.cell[b].max(cv1.cell[b]) > 15);
+                let qc = usize::from(cv0.cell[c].max(cv1.cell[c]) > 15);
+                if qb == ob && qc == oc {
+                    let k0 = quant_coarse(coarse, cv0);
+                    let k1 = quant_coarse(coarse, cv1);
+                    if k0 != k1 {
+                        *coarse_true_counts.entry((k0, k1)).or_insert(0) += 1;
+                    }
+                }
+            }
+            all_coarse_open.reserve(coarse_edges.len());
+            for (&(j0, j1), &is_true) in coarse_edges.iter().zip(coarse_flags.iter()) {
+                let cv0 = coarse.vertex_at(j0);
+                let cv1 = coarse.vertex_at(j1);
+                let (p0, hi0) = to_fine_of(coarse, cv0);
+                let (p1, hi1) = to_fine_of(coarse, cv1);
+                let k0 = quant_coarse(coarse, cv0);
+                let k1 = quant_coarse(coarse, cv1);
+                coarse_meta.entry(k0).or_insert((coarse, j0, p0, hi0));
+                coarse_meta.entry(k1).or_insert((coarse, j1, p1, hi1));
+                if k0 != k1 {
+                    all_coarse_open.push((k0, k1, u8::from(is_true)));
+                    if let Some(rem_opp) = extra_opp_counts.get_mut(&(k1, k0))
+                        && *rem_opp > 0
+                    {
+                        *rem_opp -= 1;
+                        continue;
+                    }
+                }
                 let qb = usize::from(cv0.cell[b].max(cv1.cell[b]) > 15);
                 let qc = usize::from(cv0.cell[c].max(cv1.cell[c]) > 15);
                 if qb != ob || qc != oc {
                     continue;
                 }
-                let (p0, hi0) = to_fine(cv0);
-                let (p1, hi1) = to_fine(cv1);
-                let k0 = quant(p0);
-                let k1 = quant(p1);
-                rep_of.entry(k0).or_insert_with(|| self.push_pinned_stitch_vertex(face, cv0, p0, hi0));
-                rep_of.entry(k1).or_insert_with(|| self.push_pinned_stitch_vertex(face, cv1, p1, hi1));
+                if !is_true
+                    && k0 != k1
+                    && let Some(opp) = coarse_true_counts.get_mut(&(k1, k0))
+                    && *opp > 0
+                {
+                    *opp -= 1;
+                    continue;
+                }
+                rep_of.entry(k0).or_insert_with(|| {
+                    self.push_pinned_stitch_vertex(cv0, p0, hi0, cv0.normal, cv0.colour, cv0.ao)
+                });
+                rep_of.entry(k1).or_insert_with(|| {
+                    self.push_pinned_stitch_vertex(cv1, p1, hi1, cv1.normal, cv1.colour, cv1.ao)
+                });
                 if k0 != k1 {
                     *net_edges.entry((k0, k1)).or_insert(0) += 1;
+                    if is_true {
+                        true_edges.insert((k0, k1));
+                    } else {
+                        coarse_side_only.insert((k0, k1));
+                    }
+                }
+            }
+        }
+
+        prune_dead_end_side_chains(&mut net_edges, &fine_side_only, &coarse_side_only, &true_edges);
+
+        // 2b. Quadrant-midline, `(16, 16)` central-cross, and cross-parent `31 | 0` Eulerian closure (`B1`).
+        if coarse.is_some() || !extra_coarse.is_empty() {
+            let mut bal: BTreeMap<[i64; 3], i32> = BTreeMap::new();
+            for (&(a, b_k), &cnt) in &net_edges {
+                if cnt != 0 {
+                    *bal.entry(a).or_insert(0) += cnt;
+                    *bal.entry(b_k).or_insert(0) -= cnt;
+                }
+            }
+            bal.retain(|_, &mut d| d != 0);
+            if !bal.is_empty() {
+                if let Some(cm) = coarse {
+                    for (j, cv) in cm.vertices.iter().enumerate() {
+                        if (vertex_face_mask(cv.cell) & face_opp_bit) != 0 {
+                            let (p, hi) = to_fine_of(cm, cv);
+                            let k = quant_coarse(cm, cv);
+                            coarse_meta.entry(k).or_insert((cm, j as u32, p, hi));
+                        }
+                    }
+                }
+                for &cm in extra_coarse {
+                    for (j, cv) in cm.vertices.iter().enumerate() {
+                        if (vertex_face_mask(cv.cell) & face_opp_bit) != 0 {
+                            let (p, hi) = to_fine_of(cm, cv);
+                            let k = quant_coarse(cm, cv);
+                            extra_meta.entry(k).or_insert((cm, j as u32, p, hi));
+                        }
+                    }
+                }
+                for (&k, &v) in &extra_meta {
+                    coarse_meta.entry(k).or_insert(v);
+                }
+                all_coarse_open.extend(extra_open.iter().map(|(&(k0, k1), &tier)| (k0, k1, tier)));
+                let meta_keys: Vec<[i64; 3]> = coarse_meta.keys().copied().collect();
+                let seam = SeamBox {
+                    axes: (b, c),
+                    ckey_bc: (ckey[b], ckey[c]),
+                    ob_bc: (ob_all[b], ob_all[c]),
+                    grid_step,
+                };
+                balance_quadrant_stitch_edges(
+                    &mut net_edges,
+                    &mut true_edges,
+                    &bal,
+                    &meta_keys,
+                    &all_coarse_open,
+                    seam,
+                );
+                for (&(a, b_k), &fwd) in &net_edges {
+                    let rev = net_edges.get(&(b_k, a)).copied().unwrap_or(0);
+                    if fwd > rev {
+                        for key in [a, b_k] {
+                            if !rep_of.contains_key(&key)
+                                && let Some(&(cm, j, p, hi)) =
+                                    coarse_meta.get(&key).or_else(|| extra_meta.get(&key))
+                            {
+                                let cv = cm.vertex_at(j);
+                                let idx =
+                                    self.push_pinned_stitch_vertex(cv, p, hi, cv.normal, cv.colour, cv.ao);
+                                rep_of.insert(key, idx);
+                            }
+                        }
+                    }
                 }
             }
         }
 
         // 3. Cancel opposing directed edges `(a -> b)` vs `(b -> a)`.
         let mut adj: BTreeMap<[i64; 3], Vec<[i64; 3]>> = BTreeMap::new();
-        for (&(a, b), &fwd) in &net_edges {
-            let rev = net_edges.get(&(b, a)).copied().unwrap_or(0);
-            if fwd > rev {
+        for (&(a, b_k), &fwd) in &net_edges {
+            let rev = net_edges.get(&(b_k, a)).copied().unwrap_or(0);
+            if fwd > rev && rep_of.contains_key(&a) && rep_of.contains_key(&b_k) {
                 for _ in 0..(fwd - rev) {
-                    adj.entry(a).or_default().push(b);
+                    adj.entry(a).or_default().push(b_k);
                 }
             }
         }
-        if adj.is_empty() {
-            return;
-        }
-
-        // 4. Decompose remaining directed edges into simple cycles and emit opposing fan triangles.
-        let starts: Vec<[i64; 3]> = adj.keys().copied().collect();
-        for start in starts {
-            while adj.get(&start).is_some_and(|v| !v.is_empty()) {
-                let mut stack: Vec<[i64; 3]> = vec![start];
-                while let Some(&curr) = stack.last() {
-                    let next_opt = adj.get_mut(&curr).and_then(Vec::pop);
-                    let Some(next) = next_opt else {
-                        stack.pop();
-                        continue;
-                    };
-                    if let Some(pos) = stack.iter().position(|&k| k == next) {
-                        let cycle = &stack[pos..];
-                        if cycle.len() >= 3 {
-                            let r0 = rep_of[&cycle[0]];
-                            for i in 1..(cycle.len() - 1) {
-                                let ra = rep_of[&cycle[i + 1]];
-                                let rb = rep_of[&cycle[i]];
-                                if r0 != ra && ra != rb && r0 != rb {
-                                    self.coarse_stitches[face].extend_from_slice(&[r0, ra, rb]);
+        // 4. Decompose remaining directed edges into simple cycles and triangulate by 2D-projected
+        //    Newell ear-clipping (`M6`), skipping pure flat-sheet side-perimeter loops (`!has_true`).
+        if !adj.is_empty() {
+            let starts: Vec<[i64; 3]> = adj.keys().copied().collect();
+            for start in starts {
+                while adj.get(&start).is_some_and(|v| !v.is_empty()) {
+                    let mut stack: Vec<[i64; 3]> = vec![start];
+                    while let Some(&curr) = stack.last() {
+                        let next_opt = adj.get_mut(&curr).and_then(Vec::pop);
+                        let Some(next) = next_opt else {
+                            stack.pop();
+                            continue;
+                        };
+                        if let Some(pos) = stack.iter().position(|&k| k == next) {
+                            let cycle = &stack[pos..];
+                            if cycle.len() >= 3 {
+                                let has_true = (0..cycle.len())
+                                    .any(|i| true_edges.contains(&(cycle[i], cycle[(i + 1) % cycle.len()])));
+                                if has_true {
+                                    self.triangulate_stitch_cycle_into(&mut out_stitches, cycle, &rep_of);
                                 }
                             }
+                            stack.truncate(pos + 1);
+                        } else {
+                            stack.push(next);
                         }
-                        stack.truncate(pos + 1);
-                    } else {
-                        stack.push(next);
                     }
                 }
             }
+        }
+
+        let raw_halo: Vec<(u32, u32, u8)> = self.raw_staircase_halo[face].clone();
+        for (u, w, perp_face) in raw_halo {
+            let vu = *self.vertex_at(u);
+            let vw = *self.vertex_at(w);
+            let ku = quant_global(vu.parent_position, vu.parent_hi_position);
+            let kw = quant_global(vw.parent_position, vw.parent_hi_position);
+            let bu = *rep_of.entry(ku).or_insert_with(|| {
+                self.push_pinned_stitch_vertex(
+                    &vu,
+                    vu.parent_position,
+                    vu.parent_hi_position,
+                    vu.parent_normal,
+                    vu.parent_colour,
+                    vu.parent_ao,
+                )
+            });
+            let bw = *rep_of.entry(kw).or_insert_with(|| {
+                self.push_pinned_stitch_vertex(
+                    &vw,
+                    vw.parent_position,
+                    vw.parent_hi_position,
+                    vw.parent_normal,
+                    vw.parent_colour,
+                    vw.parent_ao,
+                )
+            });
+            out_halo_bridges.push((u, w, bu, bw, perp_face));
+        }
+
+        (out_stitches, out_fine_edges, out_halo_bridges)
+    }
+
+    /// Ear-clips the reversed polygon of `cycle` onto its dominant Newell normal plane (`M6`),
+    /// preserving 100 % of directed boundary edges while avoiding folded triangles under `Face::Back`.
+    #[cfg(test)]
+    fn triangulate_stitch_cycle(
+        &mut self,
+        face: usize,
+        cycle: &[[i64; 3]],
+        rep_of: &BTreeMap<[i64; 3], u32>,
+    ) {
+        let mut buf = std::mem::take(&mut self.coarse_stitches[face]);
+        self.triangulate_stitch_cycle_into(&mut buf, cycle, rep_of);
+        self.coarse_stitches[face] = buf;
+    }
+
+    fn triangulate_stitch_cycle_into(
+        &self,
+        out_stitches: &mut Vec<u32>,
+        cycle: &[[i64; 3]],
+        rep_of: &BTreeMap<[i64; 3], u32>,
+    ) {
+        let mut poly: Vec<u32> = Vec::with_capacity(cycle.len());
+        poly.push(rep_of[&cycle[0]]);
+        for i in (1..cycle.len()).rev() {
+            let r = rep_of[&cycle[i]];
+            if poly.last().copied() != Some(r) {
+                poly.push(r);
+            }
+        }
+        while poly.len() > 1 && poly.last() == poly.first() {
+            poly.pop();
+        }
+        if poly.len() < 3 {
+            return;
+        }
+        if poly.len() == 3 {
+            if poly[0] != poly[1] && poly[1] != poly[2] && poly[0] != poly[2] {
+                out_stitches.extend_from_slice(&[poly[0], poly[1], poly[2]]);
+            }
+            return;
+        }
+        let mut n_poly = [0.0f64; 3];
+        for i in 0..poly.len() {
+            let a = self.vertex_at(poly[i]).position.map(f64::from);
+            let b = self.vertex_at(poly[(i + 1) % poly.len()]).position.map(f64::from);
+            n_poly[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            n_poly[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            n_poly[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        let abs_n = n_poly.map(f64::abs);
+        let dom = if abs_n[0] >= abs_n[1] && abs_n[0] >= abs_n[2] {
+            0
+        } else if abs_n[1] >= abs_n[2] {
+            1
+        } else {
+            2
+        };
+        let (u_ax, v_ax) =
+            if n_poly[dom] >= 0.0 { ((dom + 1) % 3, (dom + 2) % 3) } else { ((dom + 2) % 3, (dom + 1) % 3) };
+        let mut pts: Vec<[f64; 2]> = poly
+            .iter()
+            .map(|&id| {
+                let p = self.vertex_at(id).position.map(f64::from);
+                [p[u_ax], p[v_ax]]
+            })
+            .collect();
+        let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let dist2 = |a: [f64; 2], b: [f64; 2]| -> f64 { (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) };
+        while poly.len() > 3 {
+            let len = poly.len();
+            let mut best_ear: Option<(f64, usize)> = None;
+            let mut best_fallback: Option<(f64, usize)> = None;
+            for i in 0..len {
+                let prev = (i + len - 1) % len;
+                let next = (i + 1) % len;
+                let (ia, ib, ic) = (poly[prev], poly[i], poly[next]);
+                if ia == ib || ib == ic || ia == ic {
+                    best_ear = Some((f64::INFINITY, i));
+                    break;
+                }
+                let (pa, pb, pc) = (pts[prev], pts[i], pts[next]);
+                let area2 = cross2(pa, pb, pc);
+                let perim2 = (dist2(pa, pb) + dist2(pb, pc) + dist2(pc, pa)).max(1e-24);
+                let quality = area2 / perim2;
+                if best_fallback.is_none_or(|(bq, _)| quality > bq) {
+                    best_fallback = Some((quality, i));
+                }
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let contains_other = (0..len).any(|j| {
+                    let pj_id = poly[j];
+                    if pj_id == ia || pj_id == ib || pj_id == ic {
+                        return false;
+                    }
+                    let pj = pts[j];
+                    cross2(pa, pb, pj) >= -1e-12
+                        && cross2(pb, pc, pj) >= -1e-12
+                        && cross2(pc, pa, pj) >= -1e-12
+                });
+                if !contains_other && best_ear.is_none_or(|(bq, _)| quality > bq) {
+                    best_ear = Some((quality, i));
+                }
+            }
+            let pick = best_ear.or(best_fallback).map_or(1, |(_, idx)| idx);
+            let prev = (pick + len - 1) % len;
+            let next = (pick + 1) % len;
+            let (ia, ib, ic) = (poly[prev], poly[pick], poly[next]);
+            if ia != ib && ib != ic && ia != ic {
+                out_stitches.extend_from_slice(&[ia, ib, ic]);
+            }
+            poly.remove(pick);
+            pts.remove(pick);
+        }
+        if poly.len() == 3 && poly[0] != poly[1] && poly[1] != poly[2] && poly[0] != poly[2] {
+            out_stitches.extend_from_slice(&[poly[0], poly[1], poly[2]]);
         }
     }
 
     fn push_pinned_stitch_vertex(
         &mut self,
-        face: usize,
         template: &SurfaceVertex,
         pos_0: [f32; 3],
         pos_hi: [f32; 3],
+        normal: [u8; 2],
+        colour: [u8; 3],
+        ao: u8,
     ) -> u32 {
-        let axis = face / 2;
-        let side_bit = face % 2;
         let hi_i8 = (SIDE - 1) as i8;
-        let mut cell = [15i8; 3];
-        cell[axis] = if side_bit == 0 { -1 } else { hi_i8 };
-        for a in 0..3 {
-            if a != axis {
-                if pos_0[a] <= 0.5 {
-                    cell[a] = -1;
-                } else if pos_0[a] >= (SIDE as f32 - 0.5) {
-                    cell[a] = hi_i8;
-                }
-            }
-        }
+        let hi_anchor_thresh = (SIDE - 4) as f32;
+        // Anchor any upper-boundary coordinate in `[28, 36]` to `hi_pad` (`32.0`) and `[-4, 28)` to
+        // `lo_cell` (`0.0`), matching `pack_gpu()` so both base `m = 1.0` vertices and adjacent bricks
+        // sharing a `32.0 / 0.0` boundary evaluate `b` from the exact same world anchor to 0 ULP (`B1`, `GM-2`).
+        let cell = [0, 1, 2].map(|a| if pos_0[a] >= hi_anchor_thresh { hi_i8 } else { 0 });
         let local_offset = [0, 1, 2].map(|a| if cell[a] == hi_i8 { pos_hi[a] } else { pos_0[a] });
         let idx = (self.vertices.len() + self.extra_vertices.len()) as u32;
         self.extra_vertices.push(SurfaceVertex {
             position: pos_0,
-            normal: template.parent_normal,
-            colour: template.parent_colour,
+            normal,
+            colour,
             cell,
             flags: template.flags & (FLAG_NO_PARENT | FLAG_FEATURE | FLAG_SPLIT),
             parent_position: pos_0,
-            parent_normal: template.parent_normal,
-            parent_colour: template.parent_colour,
+            parent_normal: normal,
+            parent_colour: colour,
+            ao,
+            parent_ao: ao,
+            material: template.material,
+            morph_end_cells: 0.0,
             local_offset,
             parent_hi_position: pos_hi,
         });
         idx
     }
 
-    /// Open directed boundary edges `(u -> v)` of `self.indices` (plus perpendicular `neg_caps`)
-    /// whose endpoints both lie on `face` (`0..6`).
+    /// Exact open directed boundary edges `(u -> v)` of `self.indices` (plus perpendicular `neg_caps`)
+    /// crossing `face` (`0..6`), partitioned against the 1-cell halo quads in [`Mesher`].
     #[must_use]
     pub fn open_face_edges(&self, face: usize) -> Vec<(u32, u32)> {
-        let axis = face / 2;
-        let bit = 1u8 << face;
-        let on_face = |idx: u32| (vertex_face_mask(self.vertex_at(idx).cell) & bit) != 0;
-        let mut counts: BTreeMap<(u32, u32), i32> = BTreeMap::new();
-        let mut add_tris = |tris: &[u32]| {
-            for t in tris.as_chunks::<3>().0 {
-                for k in 0..3 {
-                    let (a, b) = (t[k], t[(k + 1) % 3]);
-                    if on_face(a) && on_face(b) {
-                        *counts.entry((a, b)).or_insert(0) += 1;
-                    }
-                }
-            }
-        };
-        add_tris(&self.indices);
-        for (perp_axis, cap) in self.neg_caps.iter().enumerate() {
-            if perp_axis != axis {
-                add_tris(cap);
-            }
-        }
+        self.face_open_edges[face].clone()
+    }
+
+    /// Active `(b0, b1)` pinned `m = 1.0` staircase-corner edges on `L1` (`self.level == 1`) where `face`
+    /// borders a drawn `L2` brick (`(coarse_face_mask >> face) & 1 != 0`) and `perp_face` borders drawn `L0`
+    /// chunks (`l0_finer_27_mask`), covered on GPU by `staircase_halo_skirts` (`B1`, `LT-11`).
+    #[must_use]
+    pub fn active_staircase_l0_edges(&self, coarse_face_mask: u8, l0_finer_27_mask: u32) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        for (&(a, b), &fwd) in &counts {
-            let rev = counts.get(&(b, a)).copied().unwrap_or(0);
-            for _ in 0..(fwd - rev).max(0) {
-                out.push((a, b));
+        if self.level != 1 || coarse_face_mask == 0 || l0_finer_27_mask == 0 {
+            return out;
+        }
+        const AROUND_6: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+        for (face, h_edges) in self.staircase_halo_edges.iter().enumerate() {
+            if (coarse_face_mask >> face) & 1 == 0 {
+                continue;
+            }
+            for &(_, _, b0, b1, perp_face) in h_edges {
+                if (l0_finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) != 0 && b0 != b1 {
+                    out.push((b0, b1));
+                }
             }
         }
         out
@@ -827,28 +1576,48 @@ impl SurfaceMesh {
     /// brick's occupancy `fraction` field so thin sheets/decks clamp inside matter without poking
     /// into air gaps (`LT-11`).
     pub fn build_finer_skirts(&mut self, centre: &CoarseBrick) {
+        self.build_finer_skirts_with_clamp(centre, true);
+    }
+
+    /// Builds `finer_skirts` with matter clamping (`clamp_to_matter == true`) or fixed `0.85`-cell
+    /// depth (`clamp_to_matter == false`, `LT-11` paired failing control).
+    pub(crate) fn build_finer_skirts_with_clamp(&mut self, centre: &CoarseBrick, clamp_to_matter: bool) {
+        let hi_i8 = (SIDE - 1) as i8;
         for face in 0..6 {
             self.finer_skirts[face].clear();
+            self.staircase_halo_skirts[face].clear();
             let open = self.open_face_edges(face);
-            if open.is_empty() {
-                continue;
-            }
-            let axis = face / 2;
-            let side_bit = face % 2;
-            let hi_i8 = (SIDE - 1) as i8;
-            let mut skirt_of: BTreeMap<u32, u32> = BTreeMap::new();
-            for (u, w) in open {
-                let su = *skirt_of
-                    .entry(u)
-                    .or_insert_with(|| self.make_skirt_vertex(face, axis, side_bit, hi_i8, u, centre));
-                let sw = *skirt_of
-                    .entry(w)
-                    .or_insert_with(|| self.make_skirt_vertex(face, axis, side_bit, hi_i8, w, centre));
-                if u != su && su != w && u != w {
-                    self.finer_skirts[face].extend_from_slice(&[u, su, w]);
+            if !open.is_empty() {
+                let axis = face / 2;
+                let side_bit = face % 2;
+                let mut skirt_of: BTreeMap<u32, u32> = BTreeMap::new();
+                for (u, w) in open {
+                    let su = *skirt_of.entry(u).or_insert_with(|| {
+                        self.make_skirt_vertex(axis, side_bit, hi_i8, u, centre, clamp_to_matter)
+                    });
+                    let sw = *skirt_of.entry(w).or_insert_with(|| {
+                        self.make_skirt_vertex(axis, side_bit, hi_i8, w, centre, clamp_to_matter)
+                    });
+                    debug_assert!(u != w && u != su && su != w && w != sw && su != sw);
+                    self.finer_skirts[face].extend_from_slice(&[u, su, w, w, su, sw]);
                 }
-                if w != su && su != sw && w != sw {
-                    self.finer_skirts[face].extend_from_slice(&[w, su, sw]);
+            }
+            let halo = self.staircase_halo_edges[face].clone();
+            if !halo.is_empty() {
+                let mut halo_skirt_of: BTreeMap<(u8, u32), u32> = BTreeMap::new();
+                for (_, _, b0, b1, perp_face) in halo {
+                    if b0 == b1 {
+                        continue;
+                    }
+                    let p_axis = usize::from(perp_face) / 2;
+                    let p_side = usize::from(perp_face) % 2;
+                    let sb0 = *halo_skirt_of.entry((perp_face, b0)).or_insert_with(|| {
+                        self.make_skirt_vertex(p_axis, p_side, hi_i8, b0, centre, clamp_to_matter)
+                    });
+                    let sb1 = *halo_skirt_of.entry((perp_face, b1)).or_insert_with(|| {
+                        self.make_skirt_vertex(p_axis, p_side, hi_i8, b1, centre, clamp_to_matter)
+                    });
+                    self.staircase_halo_skirts[face].push((b0, b1, sb0, sb1, perp_face));
                 }
             }
         }
@@ -856,12 +1625,12 @@ impl SurfaceMesh {
 
     fn make_skirt_vertex(
         &mut self,
-        _face: usize,
         axis: usize,
         side_bit: usize,
         hi_i8: i8,
         idx: u32,
         centre: &CoarseBrick,
+        clamp_to_matter: bool,
     ) -> u32 {
         let v = *self.vertex_at(idx);
         let n = decode_normal(v.normal).unwrap_or([0.0, 0.0, 1.0]);
@@ -873,18 +1642,35 @@ impl SurfaceMesh {
         let near_cell = [0, 1, 2].map(|a| (v.cell[a] as i32).clamp(0, (SIDE - 1) as i32) as usize);
         let f_inward = centre.fraction[super::index(probe)];
         let f_near = centre.fraction[super::index(near_cell)];
-        let beta = if f_inward >= DRAW_FRACTION {
+        let beta = if !clamp_to_matter || f_inward >= DRAW_FRACTION {
             0.85f64
         } else {
             (0.40 * f64::from(f_inward.max(f_near))).clamp(0.18, 0.45)
         };
+        let np = decode_normal(v.parent_normal).unwrap_or(n);
         let mut s_pos = [0, 1, 2].map(|a| (f64::from(v.position[a]) - beta * n[a]) as f32);
-        if side_bit == 0 {
-            s_pos[axis] = s_pos[axis].min(-0.02);
-        } else {
-            s_pos[axis] = s_pos[axis].max(SIDE as f32 + 0.02);
+        let mut s_ppos = [0, 1, 2].map(|a| (f64::from(v.parent_position[a]) - beta * np[a]) as f32);
+        let nudge_target = if side_bit == 0 { -0.02f32 } else { SIDE as f32 + 0.02 };
+        let wants_nudge = |cur: f32| if side_bit == 0 { cur > nudge_target } else { cur < nudge_target };
+        if wants_nudge(s_pos[axis]) {
+            let mut cand = s_pos;
+            cand[axis] = nudge_target;
+            let dot_n: f64 = (0..3).map(|a| (f64::from(cand[a]) - f64::from(v.position[a])) * n[a]).sum();
+            if dot_n <= -0.1 * beta {
+                s_pos = cand;
+            }
+        }
+        if wants_nudge(s_ppos[axis]) {
+            let mut cand = s_ppos;
+            cand[axis] = nudge_target;
+            let dot_np: f64 =
+                (0..3).map(|a| (f64::from(cand[a]) - f64::from(v.parent_position[a])) * np[a]).sum();
+            if dot_np <= -0.1 * beta {
+                s_ppos = cand;
+            }
         }
         let s_hi = [0, 1, 2].map(|a| (f64::from(s_pos[a]) - SIDE as f64) as f32);
+        let s_phi = [0, 1, 2].map(|a| (f64::from(s_ppos[a]) - SIDE as f64) as f32);
         let mut cell = v.cell;
         cell[axis] = if side_bit == 0 { -1 } else { hi_i8 };
         let local_offset = [0, 1, 2].map(|a| if cell[a] == hi_i8 { s_hi[a] } else { s_pos[a] });
@@ -895,11 +1681,15 @@ impl SurfaceMesh {
             colour: v.colour,
             cell,
             flags: v.flags,
-            parent_position: s_pos,
+            parent_position: s_ppos,
             parent_normal: v.parent_normal,
             parent_colour: v.parent_colour,
+            ao: v.ao,
+            parent_ao: v.parent_ao,
+            material: v.material,
+            morph_end_cells: v.morph_end_cells,
             local_offset,
-            parent_hi_position: s_hi,
+            parent_hi_position: s_phi,
         });
         out_idx
     }
@@ -946,6 +1736,316 @@ impl<'a> Neighbourhood<'a> {
     /// The brick at the centre.
     fn centre(&self) -> &CoarseBrick {
         self.bricks[Self::slot([0, 0, 0])].expect("a neighbourhood holds its own brick")
+    }
+}
+
+/// Routes quadrant-boundary imbalances `bal[v] = out_q(v) - in_q(v)` along a canonical single-tree
+/// Kruskal MST built solely from `coarse`'s boundary-slab vertices (`coarse_meta`, prioritizing actual
+#[derive(Clone, Copy)]
+struct SeamBox {
+    axes: (usize, usize),
+    ckey_bc: (i64, i64),
+    ob_bc: (bool, bool),
+    grid_step: i64,
+}
+
+/// Routes boundary imbalances `bal[v] = out_q(v) - in_q(v)` in two stages (`B1`):
+/// 1. Disjoint 1D outer-parent-wall segments (`outer_b` and `outer_c`, strictly interior to `self`'s
+///    transverse span away from `15 | 16` midlines and 4-brick corners) pair connected wall imbalances
+///    via canonical `minmax(u, v)` shortest paths so local `31 | 0` wall chains never detour around cycles.
+/// 2. All remaining `15 | 16` quadrant-midline, `(16, 16)` central-cross, and multi-brick imbalances
+///    route along the canonical Kruskal spanning tree over `nodes`, guaranteeing linear cancellation
+///    (`∑_q bal_q[v] == 0`) across 3- and 4-brick junctions and eye-shaped boundary lenses.
+fn balance_quadrant_stitch_edges(
+    net_edges: &mut BTreeMap<([i64; 3], [i64; 3]), i32>,
+    true_edges: &mut BTreeSet<([i64; 3], [i64; 3])>,
+    bal: &BTreeMap<[i64; 3], i32>,
+    nodes: &[[i64; 3]],
+    all_coarse_open: &[([i64; 3], [i64; 3], u8)],
+    seam: SeamBox,
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    let dist_sq = |a: [i64; 3], b: [i64; 3]| -> i128 {
+        let dx = i128::from(a[0]) - i128::from(b[0]);
+        let dy = i128::from(a[1]) - i128::from(b[1]);
+        let dz = i128::from(a[2]) - i128::from(b[2]);
+        dx * dx + dy * dy + dz * dz
+    };
+    let edge_len =
+        |a: [i64; 3], b: [i64; 3]| -> i64 { ((dist_sq(a, b) as f64).sqrt().round() as i64).max(1) };
+
+    let (b, c) = seam.axes;
+    let b_lo = seam.ckey_bc.0 * seam.grid_step;
+    let b_hi = (seam.ckey_bc.0 + 1) * seam.grid_step;
+    let c_lo = seam.ckey_bc.1 * seam.grid_step;
+    let c_hi = (seam.ckey_bc.1 + 1) * seam.grid_step;
+    let outer_b = if seam.ob_bc.0 { b_hi } else { b_lo };
+    let outer_c = if seam.ob_bc.1 { c_hi } else { c_lo };
+    let wall_tol = 2 * 16384 + 2048;
+
+    let mut rem_bal = bal.clone();
+    let wall_nodes: Vec<[i64; 3]> = {
+        let s: BTreeSet<[i64; 3]> = nodes.iter().copied().chain(rem_bal.keys().copied()).collect();
+        s.into_iter().collect()
+    };
+    let wn = wall_nodes.len();
+    for wall_id in 0..2 {
+        let in_wall = |k: [i64; 3]| -> bool {
+            if wall_id == 0 {
+                (k[b] - outer_b).abs() <= wall_tol && k[c] > c_lo + wall_tol && k[c] < c_hi - wall_tol
+            } else {
+                (k[c] - outer_c).abs() <= wall_tol && k[b] > b_lo + wall_tol && k[b] < b_hi - wall_tol
+            }
+        };
+        let mut pos: Vec<(usize, i32)> = Vec::new();
+        let mut neg: Vec<(usize, i32)> = Vec::new();
+        for (&k, &deg) in &rem_bal {
+            if deg != 0
+                && in_wall(k)
+                && let Ok(idx) = wall_nodes.binary_search(&k)
+            {
+                if deg > 0 {
+                    pos.push((idx, deg));
+                } else {
+                    neg.push((idx, -deg));
+                }
+            }
+        }
+        if pos.is_empty() || neg.is_empty() {
+            continue;
+        }
+        let mut raw_wall: BTreeMap<(usize, usize), i64> = BTreeMap::new();
+        for &(ka, kb, is_true_bit) in all_coarse_open {
+            if in_wall(ka)
+                && in_wall(kb)
+                && let (Ok(ia), Ok(ib)) = (wall_nodes.binary_search(&ka), wall_nodes.binary_search(&kb))
+                && ia != ib
+            {
+                let (u, v) = if ia < ib { (ia, ib) } else { (ib, ia) };
+                let w = edge_len(wall_nodes[u], wall_nodes[v]) * 2 + i64::from(is_true_bit != 0);
+                raw_wall.entry((u, v)).and_modify(|e| *e = (*e).min(w)).or_insert(w);
+            }
+        }
+        if raw_wall.is_empty() {
+            continue;
+        }
+        let mut w_adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); wn];
+        for (&(u, v), &w) in &raw_wall {
+            w_adj[u].push((v, w));
+            w_adj[v].push((u, w));
+        }
+        let mut dijkstra_cache: BTreeMap<usize, (Vec<i64>, Vec<usize>)> = BTreeMap::new();
+        let run_dijkstra = |lo: usize| -> (Vec<i64>, Vec<usize>) {
+            let mut dist = vec![i64::MAX; wn];
+            let mut prev = vec![usize::MAX; wn];
+            let mut heap = std::collections::BinaryHeap::new();
+            dist[lo] = 0;
+            heap.push(std::cmp::Reverse((0_i64, wall_nodes[lo], lo)));
+            while let Some(std::cmp::Reverse((d, _, u))) = heap.pop() {
+                if d > dist[u] {
+                    continue;
+                }
+                for &(nx, w) in &w_adj[u] {
+                    let nd = d.saturating_add(w);
+                    let better = if nd < dist[nx] {
+                        true
+                    } else if nd == dist[nx] && prev[nx] != usize::MAX {
+                        wall_nodes[u] < wall_nodes[prev[nx]]
+                    } else {
+                        false
+                    };
+                    if better {
+                        dist[nx] = nd;
+                        prev[nx] = u;
+                        heap.push(std::cmp::Reverse((nd, wall_nodes[nx], nx)));
+                    }
+                }
+            }
+            (dist, prev)
+        };
+        type WallPairKey = (i64, [i64; 3], [i64; 3], usize, usize);
+        let mut pairs: Vec<WallPairKey> = Vec::new();
+        for (pi, &(u, _)) in pos.iter().enumerate() {
+            for (ni, &(v, _)) in neg.iter().enumerate() {
+                if u == v {
+                    continue;
+                }
+                let (lo, hi) = if wall_nodes[u] <= wall_nodes[v] { (u, v) } else { (v, u) };
+                let (dists, _) = dijkstra_cache.entry(lo).or_insert_with(|| run_dijkstra(lo));
+                if dists[hi] < i64::MAX {
+                    pairs.push((dists[hi], wall_nodes[lo], wall_nodes[hi], pi, ni));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        let mut path_buf: Vec<usize> = Vec::new();
+        for (_, _, _, pi, ni) in pairs {
+            let take = pos[pi].1.min(neg[ni].1);
+            if take <= 0 {
+                continue;
+            }
+            let u_pos = pos[pi].0;
+            let v_neg = neg[ni].0;
+            let (lo, hi) =
+                if wall_nodes[u_pos] <= wall_nodes[v_neg] { (u_pos, v_neg) } else { (v_neg, u_pos) };
+            let (_, prev) = &dijkstra_cache[&lo];
+            if prev[hi] == usize::MAX {
+                continue;
+            }
+            pos[pi].1 -= take;
+            neg[ni].1 -= take;
+            *rem_bal.entry(wall_nodes[u_pos]).or_insert(0) -= take;
+            *rem_bal.entry(wall_nodes[v_neg]).or_insert(0) += take;
+            path_buf.clear();
+            let mut cur = hi;
+            while cur != lo {
+                path_buf.push(cur);
+                cur = prev[cur];
+            }
+            path_buf.push(lo);
+            path_buf.reverse();
+            if v_neg == lo {
+                for i in 0..(path_buf.len() - 1) {
+                    let (a_k, b_k) = (wall_nodes[path_buf[i]], wall_nodes[path_buf[i + 1]]);
+                    *net_edges.entry((a_k, b_k)).or_insert(0) += take;
+                    true_edges.insert((a_k, b_k));
+                }
+            } else {
+                for i in (1..path_buf.len()).rev() {
+                    let (a_k, b_k) = (wall_nodes[path_buf[i]], wall_nodes[path_buf[i - 1]]);
+                    *net_edges.entry((a_k, b_k)).or_insert(0) += take;
+                    true_edges.insert((a_k, b_k));
+                }
+            }
+        }
+    }
+    rem_bal.retain(|_, &mut d| d != 0);
+    if rem_bal.is_empty() {
+        return;
+    }
+
+    let stays_in_one_quadrant = |ka: [i64; 3], kb: [i64; 3]| -> u8 {
+        u8::from(
+            ka[b].div_euclid(seam.grid_step) == kb[b].div_euclid(seam.grid_step)
+                && ka[c].div_euclid(seam.grid_step) == kb[c].div_euclid(seam.grid_step),
+        )
+    };
+    let n = nodes.len();
+    let mut uf: Vec<usize> = (0..n).collect();
+    fn find(uf: &mut [usize], mut x: usize) -> usize {
+        while uf[x] != x {
+            uf[x] = uf[uf[x]];
+            x = uf[x];
+        }
+        x
+    }
+    type KruskalP0Edge = (u8, [i64; 3], [i64; 3], usize, usize);
+    type KruskalP1Edge = (i128, u8, [i64; 3], [i64; 3], usize, usize);
+    let mut tree_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut p0_edges: Vec<KruskalP0Edge> = Vec::with_capacity(all_coarse_open.len());
+    for &(ka, kb, _) in all_coarse_open {
+        if let (Ok(ia), Ok(ib)) = (nodes.binary_search(&ka), nodes.binary_search(&kb))
+            && ia != ib
+        {
+            let (u, v) = if nodes[ia] < nodes[ib] { (ia, ib) } else { (ib, ia) };
+            p0_edges.push((stays_in_one_quadrant(nodes[u], nodes[v]), nodes[u], nodes[v], u, v));
+        }
+    }
+    p0_edges.sort_unstable();
+    p0_edges.dedup();
+    let mut components = n;
+    for (_, _, _, u, v) in p0_edges {
+        let (ru, rv) = (find(&mut uf, u), find(&mut uf, v));
+        if ru != rv {
+            let (lo, hi) = if ru < rv { (ru, rv) } else { (rv, ru) };
+            uf[hi] = lo;
+            tree_adj[u].push(v);
+            tree_adj[v].push(u);
+            components -= 1;
+        }
+    }
+    if components > 1 {
+        let mut p1_edges: Vec<KruskalP1Edge> = Vec::new();
+        for u in 0..n {
+            for v in (u + 1)..n {
+                if find(&mut uf, u) != find(&mut uf, v) {
+                    p1_edges.push((
+                        dist_sq(nodes[u], nodes[v]),
+                        stays_in_one_quadrant(nodes[u], nodes[v]),
+                        nodes[u],
+                        nodes[v],
+                        u,
+                        v,
+                    ));
+                }
+            }
+        }
+        p1_edges.sort_unstable();
+        for (_, _, _, _, u, v) in p1_edges {
+            let (ru, rv) = (find(&mut uf, u), find(&mut uf, v));
+            if ru != rv {
+                let (lo, hi) = if ru < rv { (ru, rv) } else { (rv, ru) };
+                uf[hi] = lo;
+                tree_adj[u].push(v);
+                tree_adj[v].push(u);
+                components -= 1;
+                if components == 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut parent_of: Vec<Option<usize>> = vec![None; n];
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::with_capacity(n);
+    visited[0] = true;
+    queue.push_back(0);
+    while let Some(u) = queue.pop_front() {
+        for &w in &tree_adj[u] {
+            if !visited[w] {
+                visited[w] = true;
+                parent_of[w] = Some(u);
+                queue.push_back(w);
+            }
+        }
+    }
+
+    let add_step = |net: &mut BTreeMap<([i64; 3], [i64; 3]), i32>,
+                    trues: &mut BTreeSet<([i64; 3], [i64; 3])>,
+                    child: [i64; 3],
+                    par: [i64; 3],
+                    d: i32| {
+        if d > 0 {
+            *net.entry((par, child)).or_insert(0) += d;
+            trues.insert((par, child));
+        } else if d < 0 {
+            *net.entry((child, par)).or_insert(0) += -d;
+            trues.insert((child, par));
+        }
+    };
+
+    for (&k, &deg) in &rem_bal {
+        let mut idx = match nodes.binary_search(&k) {
+            Ok(i) => i,
+            Err(_) => {
+                let mut best = (i128::MAX, [i64::MAX; 3], 0usize);
+                for (i, &nk) in nodes.iter().enumerate() {
+                    let key = (dist_sq(k, nk), nk, i);
+                    if (key.0, key.1) < (best.0, best.1) {
+                        best = key;
+                    }
+                }
+                add_step(net_edges, true_edges, k, nodes[best.2], deg);
+                best.2
+            }
+        };
+        while let Some(p) = parent_of[idx] {
+            add_step(net_edges, true_edges, nodes[idx], nodes[p], deg);
+            idx = p;
+        }
     }
 }
 
@@ -1164,13 +2264,22 @@ impl Mesher {
             extra_vertices: Vec::new(),
             neg_caps: std::array::from_fn(|_| Vec::new()),
             coarse_stitches: std::array::from_fn(|_| Vec::new()),
+            fine_face_edges: std::array::from_fn(|_| Vec::new()),
             finer_skirts: std::array::from_fn(|_| Vec::new()),
+            face_open_edges: std::array::from_fn(|_| Vec::new()),
+            face_open_true: std::array::from_fn(|_| Vec::new()),
+            raw_staircase_halo: std::array::from_fn(|_| Vec::new()),
+            staircase_halo_edges: std::array::from_fn(|_| Vec::new()),
+            staircase_halo_skirts: std::array::from_fn(|_| Vec::new()),
         };
         self.make_vertices(hood, colours, &mut mesh);
         self.make_quads(hood.empty_neg, &mut mesh);
+        let mut halo_edges = self.record_halo_edges(hood.empty_neg);
+        mesh.raw_staircase_halo = self.record_staircase_corner_edges();
         if !self.keep_slivers {
-            Self::remove_slivers(&mut mesh);
+            Self::remove_slivers(&mut mesh, &mut halo_edges);
         }
+        Self::finalise_face_open_edges(&halo_edges, &mut mesh);
         self.reset();
         mesh
     }
@@ -1292,11 +2401,8 @@ impl Mesher {
         let (f0, f1) = (at(self, q), at(self, q1));
         let iso = f64::from(DRAW_FRACTION);
         const CROSSING_EPS: f64 = 3.0e-3;
-        let clamp_t = |v: f64, keep: bool| {
-            if keep { v.clamp(0.0, 1.0) } else { v.clamp(CROSSING_EPS, 1.0 - CROSSING_EPS) }
-        };
-        let keep = self.keep_slivers;
-        let mut t = clamp_t((iso - f0) / (f1 - f0), keep);
+        let clamp_t = |v: f64| v.clamp(CROSSING_EPS, 1.0 - CROSSING_EPS);
+        let mut t = clamp_t((iso - f0) / (f1 - f0));
         // Where the column through this edge runs from matter to air (or back) over four cells, the
         // matter in it says where the surface is (exact for a plane at any tilt: a cell's fraction is
         // its footprint's mean height); otherwise the linear crossing of the fraction (off by up to
@@ -1312,10 +2418,10 @@ impl Mesher {
             let sum = a + f0 + f1 + b;
             if f0 >= iso && a >= 1.0 - EDGE && b <= EDGE {
                 // Matter below: its surface is `sum` above the start of cell `q − 1`; `t` from `q`'s centre.
-                t = clamp_t(sum - 1.5, keep);
+                t = clamp_t(sum - 1.5);
             } else if f0 < iso && a <= EDGE && b >= 1.0 - EDGE {
                 // Matter above: the surface is `sum` below the end of cell `q + 2`.
-                t = clamp_t(2.5 - sum, keep);
+                t = clamp_t(2.5 - sum);
             }
         }
         let (g0, g1) = (self.gradient(q), self.gradient(q1));
@@ -1441,11 +2547,7 @@ impl Mesher {
             // grid-aligned sharp edge never collapse onto a zero-area duplicate boundary triangle.
             if inside_cell(x) {
                 const FEATURE_INSET: f64 = 2.0e-2;
-                local_pos = if self.keep_slivers {
-                    x
-                } else {
-                    x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET))
-                };
+                local_pos = x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET));
                 flags |= FLAG_FEATURE;
             }
         }
@@ -1485,6 +2587,15 @@ impl Mesher {
                 _ => Some(t),
             })
             .map_or(0, |t| t.0);
+        let mut sum_8 = 0.0f32;
+        for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    sum_8 += self.fraction[(w[0] + dx) + WINDOW * ((w[1] + dy) + WINDOW * (w[2] + dz))];
+                }
+            }
+        }
+        let ao = ((sum_8 - 4.0).clamp(0.0, 3.0) * 85.0).round() as u8;
         let colour = colours.get(usize::from(best)).copied().unwrap_or([128; 3]);
         let normal = encode_normal(mean);
         let cell = [0, 1, 2].map(|a| (w[a] as i64 - PAD as i64) as i8);
@@ -1506,6 +2617,10 @@ impl Mesher {
             parent_position: position,
             parent_normal: normal,
             parent_colour: colour,
+            ao,
+            parent_ao: ao,
+            material: best,
+            morph_end_cells: 0.0,
             local_offset,
             parent_hi_position,
         }
@@ -1568,7 +2683,7 @@ impl Mesher {
 
     /// Collapses interior shortest edges of sliver triangles (`area < SLIVER_AREA_CELL2 = 1e-4 cell²`)
     /// without moving brick-boundary vertices (`LT-6`).
-    fn remove_slivers(mesh: &mut SurfaceMesh) {
+    fn remove_slivers(mesh: &mut SurfaceMesh, halo_edges: &mut [Vec<(u32, u32)>; 6]) {
         let has_sliver = |tris: &[u32], verts: &[SurfaceVertex]| -> bool {
             tris.as_chunks::<3>().0.iter().any(|t| {
                 triangle_area(
@@ -1645,7 +2760,7 @@ impl Mesher {
                                     src,
                                     dst,
                                 ));
-                            } else if d <= 4e-10 && (f_src & !f_dst) == 0 {
+                            } else if d <= 1.2e-8 && (f_src & !f_dst) == 0 {
                                 let allow = if f_src != f_dst {
                                     true
                                 } else {
@@ -1706,6 +2821,411 @@ impl Mesher {
             for idx in cap {
                 *idx = new_idx[*idx as usize];
             }
+        }
+        Self::flip_sliver_diagonals(&mut mesh.indices, &mesh.vertices);
+        for cap in &mut mesh.neg_caps {
+            Self::flip_sliver_diagonals(cap, &mesh.vertices);
+        }
+        for edges in halo_edges {
+            edges.retain_mut(|(u, v)| {
+                let ru = find(&mut remap, *u);
+                let rv = find(&mut remap, *v);
+                let nu = new_idx[ru as usize];
+                let nv = new_idx[rv as usize];
+                if nu != NONE && nv != NONE && nu != nv {
+                    *u = nu;
+                    *v = nv;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        for edges in &mut mesh.raw_staircase_halo {
+            edges.retain_mut(|(u, v, _)| {
+                let ru = find(&mut remap, *u);
+                let rv = find(&mut remap, *v);
+                let nu = new_idx[ru as usize];
+                let nv = new_idx[rv as usize];
+                if nu != NONE && nv != NONE && nu != nv {
+                    *u = nu;
+                    *v = nv;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    /// Records 4-brick staircase-corner edges `(v0, v1, perp_face)` on the `(+, +)` level-`k` brick `Q(k)`
+    /// (`face = 2 * axis`, `perp_face = 2 * p_axis`) where `L_k(F)` across `perp_face` (`(+, -)`) and
+    /// `L_k(P)` across `face` (`(-, +)`) share a direct corner dual-cell edge (`B1`).
+    fn record_staircase_corner_edges(&self) -> [Vec<(u32, u32, u8)>; 6] {
+        let mut out: [Vec<(u32, u32, u8)>; 6] = std::array::from_fn(|_| Vec::new());
+        let vert_of = |v: [usize; 3], q_axis: usize, db: usize, dc: usize| -> u32 {
+            let slot = (v[0] - 1) + DUALS * ((v[1] - 1) + DUALS * (v[2] - 1));
+            let rec_idx = self.record_of[slot];
+            debug_assert_ne!(rec_idx, NONE, "staircase corner dual cell must have a record");
+            let n = self.records[rec_idx as usize];
+            let piece = self.pieces_of(usize::from(n.mask)).of_edge[4 * q_axis + db + 2 * dc];
+            debug_assert_ne!(piece, NO_PIECE, "a crossing edge belongs to a piece");
+            n.first + u32::from(piece)
+        };
+        let inside_at = |p: [usize; 3]| -> u8 { self.inside[p[0] + WINDOW * (p[1] + WINDOW * p[2])] };
+        for axis in 0..3 {
+            let face = 2 * axis;
+            let (bp, cp) = ((axis + 1) % 3, (axis + 2) % 3);
+            for p_axis in 0..3 {
+                if p_axis == axis {
+                    continue;
+                }
+                let perp_face = 2 * p_axis;
+                let t_axis = 3 - axis - p_axis;
+                let (bf, cf) = ((p_axis + 1) % 3, (p_axis + 2) % 3);
+                for wt in PAD..PAD + SIDE {
+                    let mut w_q = [0usize; 3];
+                    w_q[axis] = PAD;
+                    w_q[p_axis] = PAD;
+                    w_q[t_axis] = wt;
+                    let mut w_p = w_q;
+                    w_p[axis] = PAD - 1;
+                    let mut w_f = w_q;
+                    w_f[p_axis] = PAD - 1;
+                    let s_q = inside_at(w_q);
+                    if inside_at(w_p) == s_q || inside_at(w_f) == s_q {
+                        continue;
+                    }
+                    let at_f = |db: usize, dc: usize| -> u32 {
+                        let mut v = w_f;
+                        v[bf] -= db;
+                        v[cf] -= dc;
+                        vert_of(v, p_axis, db, dc)
+                    };
+                    let here_f = inside_at(w_f);
+                    let (v0, v1) = if bf == t_axis {
+                        debug_assert_eq!(cf, axis);
+                        let (i11, i01) = (at_f(1, 1), at_f(0, 1));
+                        if here_f == 1 { (i11, i01) } else { (i01, i11) }
+                    } else {
+                        debug_assert_eq!(bf, axis);
+                        debug_assert_eq!(cf, t_axis);
+                        let (i10, i11) = (at_f(1, 0), at_f(1, 1));
+                        if here_f == 1 { (i10, i11) } else { (i11, i10) }
+                    };
+                    let at_p = |db: usize, dc: usize| -> u32 {
+                        let mut v = w_p;
+                        v[bp] -= db;
+                        v[cp] -= dc;
+                        vert_of(v, axis, db, dc)
+                    };
+                    let here_p = inside_at(w_p);
+                    let (v0_p, v1_p) = if bp == p_axis {
+                        debug_assert_eq!(cp, t_axis);
+                        let (i10, i11) = (at_p(1, 0), at_p(1, 1));
+                        if here_p == 1 { (i11, i10) } else { (i10, i11) }
+                    } else {
+                        debug_assert_eq!(cp, p_axis);
+                        debug_assert_eq!(bp, t_axis);
+                        let (i01, i11) = (at_p(0, 1), at_p(1, 1));
+                        if here_p == 1 { (i01, i11) } else { (i11, i01) }
+                    };
+                    if v0 != v1 && (v0, v1) == (v0_p, v1_p) {
+                        out[face].push((v0, v1, perp_face as u8));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Records the directed edges `(u -> v)` of `mesh` whose mating dual-contouring quad lies in each
+    /// of the 6 face-adjacent bricks (`w[f_axis] == PAD - 1` or `PAD + SIDE`).
+    fn record_halo_edges(&self, empty_neg: [bool; 3]) -> [Vec<(u32, u32)>; 6] {
+        let mut halo: [Vec<(u32, u32)>; 6] = std::array::from_fn(|_| Vec::new());
+        let vert_of = |v: [usize; 3], q_axis: usize, db: usize, dc: usize| -> u32 {
+            let slot = (v[0] - 1) + DUALS * ((v[1] - 1) + DUALS * (v[2] - 1));
+            let rec_idx = self.record_of[slot];
+            debug_assert_ne!(rec_idx, NONE, "halo crossing dual cell must have a record");
+            let n = self.records[rec_idx as usize];
+            let piece = self.pieces_of(usize::from(n.mask)).of_edge[4 * q_axis + db + 2 * dc];
+            debug_assert_ne!(piece, NO_PIECE, "a crossing edge belongs to a piece");
+            n.first + u32::from(piece)
+        };
+        let inside_at = |p: [usize; 3]| -> u8 { self.inside[p[0] + WINDOW * (p[1] + WINDOW * p[2])] };
+        for f_axis in 0..3 {
+            let (u1, u2) = ((f_axis + 1) % 3, (f_axis + 2) % 3);
+            for f_side in 0..2 {
+                let face = 2 * f_axis + f_side;
+                let wf = if f_side == 0 { PAD - 1 } else { PAD + SIDE };
+                for q_axis in 0..3 {
+                    if f_side == 1 && q_axis == f_axis {
+                        continue;
+                    }
+                    let lo1 = if q_axis == u1 && empty_neg[u1] { PAD - 1 } else { PAD };
+                    let lo2 = if q_axis == u2 && empty_neg[u2] { PAD - 1 } else { PAD };
+                    let (b, c) = ((q_axis + 1) % 3, (q_axis + 2) % 3);
+                    for w1 in lo1..PAD + SIDE {
+                        for w2 in lo2..PAD + SIDE {
+                            let mut w = [0usize; 3];
+                            w[f_axis] = wf;
+                            w[u1] = w1;
+                            w[u2] = w2;
+                            let mut w_end = w;
+                            w_end[q_axis] += 1;
+                            let here = inside_at(w);
+                            if here == inside_at(w_end) {
+                                continue;
+                            }
+                            let at = |db: usize, dc: usize| -> u32 {
+                                let mut v = w;
+                                v[b] -= db;
+                                v[c] -= dc;
+                                vert_of(v, q_axis, db, dc)
+                            };
+                            if f_side == 0 {
+                                if q_axis == f_axis {
+                                    let mut ids = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+                                    if here == 0 {
+                                        ids.reverse();
+                                    }
+                                    for k in 0..4 {
+                                        halo[face].push((ids[(k + 1) % 4], ids[k]));
+                                    }
+                                } else if b == f_axis {
+                                    let (i00, i01) = (at(0, 0), at(0, 1));
+                                    halo[face].push(if here == 1 { (i00, i01) } else { (i01, i00) });
+                                } else {
+                                    debug_assert_eq!(c, f_axis);
+                                    let (i00, i10) = (at(0, 0), at(1, 0));
+                                    halo[face].push(if here == 1 { (i10, i00) } else { (i00, i10) });
+                                }
+                            } else if b == f_axis {
+                                let (i10, i11) = (at(1, 0), at(1, 1));
+                                halo[face].push(if here == 1 { (i11, i10) } else { (i10, i11) });
+                            } else {
+                                debug_assert_eq!(c, f_axis);
+                                let (i11, i01) = (at(1, 1), at(0, 1));
+                                halo[face].push(if here == 1 { (i01, i11) } else { (i11, i01) });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Edge-diagonal `(-neg_ax, +pos_ax)` crossings (`w[neg_ax]: 1 -> 2` at `w[pos_ax] == 34`),
+        // whose mating quad lies in the diagonal brick `d[neg_ax] = -1, d[pos_ax] = +1`.
+        for neg_ax in 0..3 {
+            for pos_ax in 0..3 {
+                if neg_ax == pos_ax {
+                    continue;
+                }
+                let third_ax = 3 - neg_ax - pos_ax;
+                let (b, c) = ((neg_ax + 1) % 3, (neg_ax + 2) % 3);
+                let face_neg = 2 * neg_ax;
+                let face_pos = 2 * pos_ax + 1;
+                for wt in PAD..PAD + SIDE {
+                    let mut w = [0usize; 3];
+                    w[neg_ax] = PAD - 1;
+                    w[pos_ax] = PAD + SIDE;
+                    w[third_ax] = wt;
+                    let mut w_end = w;
+                    w_end[neg_ax] += 1;
+                    let here = inside_at(w);
+                    if here == inside_at(w_end) {
+                        continue;
+                    }
+                    let at = |db: usize, dc: usize| -> u32 {
+                        let mut v = w;
+                        v[b] -= db;
+                        v[c] -= dc;
+                        vert_of(v, neg_ax, db, dc)
+                    };
+                    let edge = if b == pos_ax {
+                        let (i10, i11) = (at(1, 0), at(1, 1));
+                        if here == 1 { (i11, i10) } else { (i10, i11) }
+                    } else {
+                        debug_assert_eq!(c, pos_ax);
+                        let (i11, i01) = (at(1, 1), at(0, 1));
+                        if here == 1 { (i01, i11) } else { (i11, i01) }
+                    };
+                    halo[face_neg].push(edge);
+                    halo[face_pos].push(edge);
+                }
+            }
+        }
+        halo
+    }
+
+    /// Flips shared interior edges of any remaining collinear `< SLIVER_AREA_CELL2` triangles when the
+    /// alternate quad diagonal yields larger, positively oriented triangles without altering a single
+    /// boundary vertex or boundary directed edge (`LT-6`).
+    fn flip_sliver_diagonals(tris: &mut [u32], verts: &[SurfaceVertex]) {
+        let tri_cross = |a: u32, b: u32, c: u32| -> [f64; 3] {
+            let pa = verts[a as usize].position.map(f64::from);
+            let pb = verts[b as usize].position.map(f64::from);
+            let pc = verts[c as usize].position.map(f64::from);
+            let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        };
+        let tri_area = |a: u32, b: u32, c: u32| -> f64 {
+            triangle_area(verts[a as usize].position, verts[b as usize].position, verts[c as usize].position)
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+        let num_tris = tris.len() / 3;
+        if !(0..num_tris).any(|i| tri_area(tris[3 * i], tris[3 * i + 1], tris[3 * i + 2]) < SLIVER_AREA_CELL2)
+        {
+            return;
+        }
+        for _ in 0..4 {
+            let mut flipped = false;
+            for ti in 0..num_tris {
+                let t1 = [tris[3 * ti], tris[3 * ti + 1], tris[3 * ti + 2]];
+                let a1 = tri_area(t1[0], t1[1], t1[2]);
+                if a1 >= SLIVER_AREA_CELL2 {
+                    continue;
+                }
+                let mut best: Option<(f64, usize, [u32; 3], [u32; 3])> = None;
+                for e1 in 0..3 {
+                    let (u, w, x) = (t1[e1], t1[(e1 + 1) % 3], t1[(e1 + 2) % 3]);
+                    let mut mate: Option<(usize, u32)> = None;
+                    let mut multi = false;
+                    for tj in 0..num_tris {
+                        if tj == ti {
+                            continue;
+                        }
+                        let t2 = [tris[3 * tj], tris[3 * tj + 1], tris[3 * tj + 2]];
+                        for e2 in 0..3 {
+                            if t2[e2] == w && t2[(e2 + 1) % 3] == u {
+                                if mate.is_some() {
+                                    multi = true;
+                                } else {
+                                    mate = Some((tj, t2[(e2 + 2) % 3]));
+                                }
+                            }
+                        }
+                    }
+                    if multi {
+                        continue;
+                    }
+                    let Some((tj, y)) = mate else { continue };
+                    if y == x || y == u || y == w {
+                        continue;
+                    }
+                    let a2 = tri_area(w, u, y);
+                    let old_min = a1.min(a2);
+                    let n1 = [x, u, y];
+                    let n2 = [y, w, x];
+                    let na1 = tri_area(n1[0], n1[1], n1[2]);
+                    let na2 = tri_area(n2[0], n2[1], n2[2]);
+                    let new_min = na1.min(na2);
+                    if new_min <= old_min {
+                        continue;
+                    }
+                    let c_old1 = tri_cross(u, w, x);
+                    let c_old2 = tri_cross(w, u, y);
+                    let c_sum = [c_old1[0] + c_old2[0], c_old1[1] + c_old2[1], c_old1[2] + c_old2[2]];
+                    let cn1 = tri_cross(n1[0], n1[1], n1[2]);
+                    let cn2 = tri_cross(n2[0], n2[1], n2[2]);
+                    if dot(cn1, c_sum) <= 0.0 || dot(cn2, c_sum) <= 0.0 || dot(cn1, cn2) <= 0.0 {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|b| new_min > b.0) {
+                        best = Some((new_min, tj, n1, n2));
+                    }
+                }
+                if let Some((_, tj, n1, n2)) = best {
+                    tris[3 * ti..3 * ti + 3].copy_from_slice(&n1);
+                    tris[3 * tj..3 * tj + 3].copy_from_slice(&n2);
+                    flipped = true;
+                }
+            }
+            if !flipped {
+                break;
+            }
+        }
+    }
+
+    /// Intersects `mesh`'s net open boundary edges with `halo_edges` to assign every open edge to the
+    /// exact face(s) whose neighbour brick owns its mating quad (`B1`).
+    fn finalise_face_open_edges(halo_edges: &[Vec<(u32, u32)>; 6], mesh: &mut SurfaceMesh) {
+        let mut raw_base: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                *raw_base.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+        let mut base_net: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+        for (&(a, b), &fwd) in &raw_base {
+            let net = fwd - raw_base.get(&(b, a)).copied().unwrap_or(0);
+            if net != 0 {
+                base_net.insert((a, b), net);
+            }
+        }
+        let halo_nets: [BTreeMap<(u32, u32), i32>; 6] = std::array::from_fn(|f| {
+            let mut m: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+            for &(a, b) in &halo_edges[f] {
+                if a != b {
+                    *m.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+            m
+        });
+        for face in 0..6 {
+            let axis = face / 2;
+            let bit = 1u8 << face;
+            let mut net = base_net.clone();
+            for (perp_axis, cap) in mesh.neg_caps.iter().enumerate() {
+                if perp_axis != axis {
+                    for t in cap.as_chunks::<3>().0 {
+                        for k in 0..3 {
+                            let (a, b) = (t[k], t[(k + 1) % 3]);
+                            *net.entry((a, b)).or_insert(0) += 1;
+                            *net.entry((b, a)).or_insert(0) -= 1;
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let mut out_true = Vec::new();
+            for (&(a, b), &rem) in &net {
+                if rem <= 0 {
+                    continue;
+                }
+                let common = vertex_face_mask(mesh.vertices[a as usize].cell)
+                    & vertex_face_mask(mesh.vertices[b as usize].cell);
+                if (common & bit) == 0 {
+                    continue;
+                }
+                let is_true = if common == bit {
+                    true
+                } else {
+                    let hmap = &halo_nets[face];
+                    let hf = (hmap.get(&(a, b)).copied().unwrap_or(0)
+                        - hmap.get(&(b, a)).copied().unwrap_or(0))
+                    .max(0);
+                    if hf > 0 {
+                        true
+                    } else {
+                        let claimed_elsewhere = (0..6).any(|f| {
+                            f != face
+                                && (common >> f) & 1 != 0
+                                && (halo_nets[f].get(&(a, b)).copied().unwrap_or(0)
+                                    - halo_nets[f].get(&(b, a)).copied().unwrap_or(0))
+                                    > 0
+                        });
+                        !claimed_elsewhere
+                    }
+                };
+                for _ in 0..rem {
+                    out.push((a, b));
+                    out_true.push(is_true);
+                }
+            }
+            mesh.face_open_edges[face] = out;
+            mesh.face_open_true[face] = out_true;
         }
     }
 }

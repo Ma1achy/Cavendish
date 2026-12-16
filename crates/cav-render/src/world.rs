@@ -123,10 +123,10 @@ pub const MAX_WORLD_VERTICES: usize = 12 << 20;
 /// each, 48 MiB): twice the quads of [`MAX_WORLD_VERTICES`], for the arena's blocks are rounded up
 /// to a power of two.
 pub const MAX_WORLD_QUADS: usize = MAX_WORLD_VERTICES / 2;
-/// Initial smooth coarse surface vertex capacity (`65,536 * 36 B = 2.25 MiB`), grown by `2×` on
+/// Initial smooth coarse surface vertex capacity (`65,536 * 44 B = 2.75 MiB`), grown by `2×` on
 /// demand up to [`MAX_SURFACE_VERTICES`].
 pub const INITIAL_SURFACE_VERTICES: usize = 65_536;
-/// Maximum smooth coarse surface vertex capacity (`2,097,152 * 36 B = 72 MiB <= 128 MiB` WebGPU
+/// Maximum smooth coarse surface vertex capacity (`2,097,152 * 44 B = 88 MiB <= 128 MiB` WebGPU
 /// storage binding limit).
 pub const MAX_SURFACE_VERTICES: usize = 2 << 20;
 /// Initial smooth coarse surface index capacity (`393,216 * 4 B = 1.5 MiB`), grown by `2×` on
@@ -135,8 +135,9 @@ pub const INITIAL_SURFACE_INDICES: usize = 393_216;
 /// Maximum smooth coarse surface index capacity (`12,582,912 * 4 B = 48 MiB <= 128 MiB` WebGPU
 /// storage binding limit).
 pub const MAX_SURFACE_INDICES: usize = 12 << 20;
-/// Bytes per packed smooth surface vertex (`9 * u32 = 36 B`).
-const SURFACE_VERTEX_BYTES: usize = 36;
+/// Bytes per GPU-packed smooth surface vertex (`11 * u32 = 44 B`).
+const SURFACE_VERTEX_BYTES: usize = cav_core::voxel::coarse::mesh::GPU_PACKED_WORDS * 4;
+const _: () = assert!(SURFACE_VERTEX_BYTES == 44, "GPU_PACKED_WORDS is 11 u32 words (44 B)");
 /// The most chunk meshes made in one frame of a window (a picture taken once makes them all).
 pub const MAX_MESHES_PER_DRAW: usize = 96;
 /// The longest a frame of a window spends making chunk meshes, milliseconds: it makes no new
@@ -1915,10 +1916,10 @@ struct GpuBrick {
 /// (`TASK-S25-57`, `TASK-S25-59`, `LT-6`).
 struct GpuSurface {
     slot: u32,
-    /// Per-item vertex (`40 B/vert`: 9 packed words + `slot`) and index (`u32`) buffers for
+    /// Per-item vertex (`48 B/vert`: 11 packed words + `slot`) and index (`u32`) buffers for
     /// [`WorldGpu::per_chunk_draw`].
     buffers: Option<(crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer)>,
-    /// Buddy block `(vert_base, class)` in `surface_verts_buf` (`36 B/vert`).
+    /// Buddy block `(vert_base, class)` in `surface_verts_buf` (`44 B/vert`).
     vert_block: Option<(u32, u8)>,
     /// Buddy block `(idx_base, class)` in `surface_indices_buf` (`4 B/index`).
     idx_block: Option<(u32, u8)>,
@@ -1927,8 +1928,8 @@ struct GpuSurface {
     source: Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>,
     /// Whether `vert_block` currently holds `source.pack_gpu()`.
     verts_uploaded: bool,
-    /// `(coarse_face_mask, finer_face_mask, stitches_on, skirts_on, per_chunk)` of the active index list.
-    index_key: (u8, u8, bool, bool, bool),
+    /// `(coarse_face_mask, finer_face_mask, finer_27_mask, stitches_on, skirts_on, per_chunk)` of the active index list.
+    index_key: (u8, u8, u32, bool, bool, bool),
 }
 
 /// Which layer of a neighbour across face `face` (face order) lies against the chunk: its first
@@ -2357,9 +2358,9 @@ impl WorldPipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &vertex_attributes,
         };
-        let surface_vertex_attributes = wgpu::vertex_attr_array![0 => Uint32x4, 1 => Uint32x4, 2 => Uint32x2];
+        let surface_vertex_attributes = wgpu::vertex_attr_array![0 => Uint32x4, 1 => Uint32x4, 2 => Uint32x4];
         let surface_vertices = || wgpu::VertexBufferLayout {
-            array_stride: 40,
+            array_stride: 48,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &surface_vertex_attributes,
         };
@@ -2539,6 +2540,10 @@ pub struct WorldGpu {
     /// Optional override for `w.seams.w` (`morph_scale`) when a test drives [`Self::prepare_list`]
     /// at a custom pixel-error threshold `τ`.
     pub morph_scale_override: Option<f32>,
+    /// True to perturb `morph_scale` by `±4 %` on alternating frames (`LT-6` / still-camera
+    /// single-variable temporal determinism failing control, `I2`).
+    pub plant_temporal_morph_jitter: bool,
+    jitter_phase: u32,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
     pub buried_faces_drawn: bool,
     /// True to leave negative-axis (`-X`, `-Y`, `-Z`) faces clockwise in `vs_quad`, causing
@@ -2976,6 +2981,7 @@ impl WorldGpu {
             disable_geomorph: self.disable_geomorph,
             fixed_morph: self.fixed_morph,
             morph_scale_override: self.morph_scale_override,
+            plant_temporal_morph_jitter: self.plant_temporal_morph_jitter,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
@@ -3121,8 +3127,8 @@ impl WorldGpu {
                 && gs.count != u32::MAX
                 && let Some((at, _)) = gs.idx_block
             {
-                let (cf, ff, st, sk, _) = gs.index_key;
-                let active = gs.source.active_indices(cf, ff, st, sk);
+                let (cf, ff, f27, st, sk, _) = gs.index_key;
+                let active = gs.source.active_indices_with_pins(cf, ff, f27, st, sk);
                 let bytes: &[u8] = bytemuck::cast_slice(&active);
                 if !bytes.is_empty() {
                     uploaded += bytes.len() as u64;
@@ -3143,6 +3149,7 @@ impl WorldGpu {
         (true, uploaded)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_coarse_surface(
         &mut self,
         gpu: &Gpu,
@@ -3151,6 +3158,7 @@ impl WorldGpu {
         key: (u8, ChunkKey),
         coarse_face: u8,
         finer_face: u8,
+        finer_27: u32,
     ) -> u64 {
         let Some(src) = frame
             .surfaces
@@ -3163,7 +3171,7 @@ impl WorldGpu {
         let per_chunk = self.per_chunk_draw;
         let stitches_on = !self.disable_coarse_stitches;
         let skirts_on = !self.disable_finer_skirts && key.0 == 1;
-        let want_key = (coarse_face, finer_face, stitches_on, skirts_on, per_chunk);
+        let want_key = (coarse_face, finer_face, finer_27, stitches_on, skirts_on, per_chunk);
         let up_to_date = self.surfaces.get(&key).is_some_and(|gs| {
             gs.count != u32::MAX
                 && Arc::ptr_eq(&gs.source, &src)
@@ -3182,7 +3190,7 @@ impl WorldGpu {
         }) else {
             return 0;
         };
-        let active = src.active_indices(coarse_face, finer_face, stitches_on, skirts_on);
+        let active = src.active_indices_with_pins(coarse_face, finer_face, finer_27, stitches_on, skirts_on);
         if active.is_empty() || (src.vertices.is_empty() && src.extra_vertices.is_empty()) {
             if let Some(vb) = old_vb {
                 self.surface_vert_arena.give(vb);
@@ -3210,11 +3218,11 @@ impl WorldGpu {
                 self.surface_idx_arena.give(ib);
             }
             let packed = src.pack_gpu();
-            let verts_10: Vec<[u32; 10]> = packed
+            let verts_12: Vec<[u32; 12]> = packed
                 .into_iter()
-                .map(|w| [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], slot])
+                .map(|w| [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], slot])
                 .collect();
-            let v_bytes: &[u8] = bytemuck::cast_slice(&verts_10);
+            let v_bytes: &[u8] = bytemuck::cast_slice(&verts_12);
             let i_bytes: &[u8] = bytemuck::cast_slice(&active);
             cav_prof::count!(work, "gpu.buffers_created", 2);
             let vbuf = crate::tracked::buffer_init(
@@ -3675,7 +3683,7 @@ impl WorldGpu {
                             count: u32::MAX,
                             source: Arc::clone(surface),
                             verts_uploaded: false,
-                            index_key: (0, 0, false, false, false),
+                            index_key: (0, 0, 0, false, false, false),
                         },
                     );
                 }
@@ -3721,7 +3729,7 @@ impl WorldGpu {
         let mut coarse_mesh_buf = Mesh::default();
         for &key in &far_keys {
             if self.surfaces.contains_key(&key) {
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0);
+                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
             } else if self.bricks.contains_key(&key) {
                 uploaded_bytes += self.ensure_coarse_brick(
                     gpu,
@@ -3842,9 +3850,14 @@ impl WorldGpu {
         let drawn_coarse_vec: Vec<(u8, ChunkKey)> = drawn_coarse.iter().copied().collect();
         for key in drawn_coarse_vec {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) = surface_neighbor_masks(&drawn_set, &has_finer_set, key.0, key.1);
+                let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn_set, &has_finer_set, key.0, key.1);
                 surface_masks.insert(key, (c27, f27));
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff);
+                let idx_f27 = if key.0 == 1 {
+                    cav_sim::world::coarse::l1_finer_27_mask(&drawn_set, &has_finer_set, key.0, key.1)
+                } else {
+                    f27
+                };
+                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, idx_f27);
             } else {
                 uploaded_bytes += self.ensure_coarse_brick(
                     gpu,
@@ -4124,14 +4137,19 @@ impl WorldGpu {
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         let centre = (lod_centre(view) - origin).to_f32();
-        let morph_scale = if self.disable_geomorph
-            || view.seams == cav_sim::world::clipmap::Seams::Off
-            || view.projection == cav_sim::Projection::Orthographic
-        {
+        let mut morph_scale = if self.disable_geomorph || view.seams == cav_sim::world::clipmap::Seams::Off {
+            0.0
+        } else if let Some(ms) = self.morph_scale_override {
+            ms
+        } else if view.projection == cav_sim::Projection::Orthographic {
             0.0
         } else {
-            self.morph_scale_override.unwrap_or(handover_in.morph_scale)
+            handover_in.morph_scale
         };
+        if self.plant_temporal_morph_jitter && morph_scale > 0.0 {
+            self.jitter_phase ^= 1;
+            morph_scale *= if self.jitter_phase != 0 { 1.08 } else { 0.92 };
+        }
         let band_override = match self.fixed_morph {
             Some(m) => [m, 1.0, 0.0, 0.0],
             None => [0.0, 0.0, 0.0, 0.0],
@@ -5166,7 +5184,7 @@ impl WorldGpu {
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
             let side = grid.brick_side(key.0) as f32;
-            let margin = if key.0 > 0 { 2.0 * (side / 32.0) } else { 0.0 };
+            let margin = if key.0 > 0 { 4.0 * (side / 32.0) } else { 0.0 };
             visible(
                 &planes,
                 [lo.x as f32 - margin, lo.y as f32 - margin, lo.z as f32 - margin],
@@ -5219,7 +5237,7 @@ impl WorldGpu {
                         count: u32::MAX,
                         source: Arc::clone(surface),
                         verts_uploaded: false,
-                        index_key: (0, 0, false, false, false),
+                        index_key: (0, 0, 0, false, false, false),
                     },
                 );
             } else if let Some(brick) = frame.bricks.get(&key) {
@@ -5334,9 +5352,15 @@ impl WorldGpu {
         let mut coarse_mesh_buf = Mesh::default();
         for &key in &order {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) = surface_neighbor_masks(&partition_set, &has_finer_set, key.0, key.1);
+                let (c27, f27, cf, ff) =
+                    surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1);
                 surface_masks.insert(key, (c27, f27));
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff);
+                let idx_f27 = if key.0 == 1 {
+                    cav_sim::world::coarse::l1_finer_27_mask(&partition_set, &has_finer_set, key.0, key.1)
+                } else {
+                    f27
+                };
+                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, idx_f27);
                 continue;
             }
             let Some(src_brick) = brick_source(&self.bricks, &key) else { continue };
@@ -5631,14 +5655,19 @@ impl WorldGpu {
         let by_level =
             view.overlay.bands || view.overlay.world == cav_sim::world::lod_view::WorldOverlay::Level;
         let centre = (lod_centre(view) - origin).to_f32();
-        let morph_scale = if self.disable_geomorph
-            || view.seams == cav_sim::world::clipmap::Seams::Off
-            || view.projection == cav_sim::Projection::Orthographic
-        {
+        let mut morph_scale = if self.disable_geomorph || view.seams == cav_sim::world::clipmap::Seams::Off {
+            0.0
+        } else if let Some(ms) = self.morph_scale_override {
+            ms
+        } else if view.projection == cav_sim::Projection::Orthographic {
             0.0
         } else {
-            self.morph_scale_override.unwrap_or_else(|| nominal_morph_scale(&grid, view))
+            nominal_morph_scale(&grid, view)
         };
+        if self.plant_temporal_morph_jitter && morph_scale > 0.0 {
+            self.jitter_phase ^= 1;
+            morph_scale *= if self.jitter_phase != 0 { 1.08 } else { 0.92 };
+        }
         let band_override = match self.fixed_morph {
             Some(m) => [m, 1.0, 0.0, 0.0],
             None => [0.0, 0.0, 0.0, 0.0],
@@ -5893,55 +5922,13 @@ fn build_has_finer_set(drawn_set: &HashSet<(u8, ChunkKey)>) -> HashSet<(u8, Chun
     has_finer
 }
 
-fn surface_neighbor_masks(
+fn surface_neighbour_masks(
     drawn_set: &HashSet<(u8, ChunkKey)>,
     has_finer_set: &HashSet<(u8, ChunkKey)>,
     level: u8,
     key: ChunkKey,
 ) -> (u32, u32, u8, u8) {
-    use cav_core::voxel::coarse::mesh::neighbour_27_bit;
-    let holder_rel = |nk: ChunkKey| -> i8 {
-        for to in level + 1..cav_sim::world::clipmap::MAX_LEVELS {
-            if drawn_set.contains(&(to, cav_sim::world::clipmap::ancestor(level, nk, to))) {
-                return 1;
-            }
-        }
-        if drawn_set.contains(&(level, nk)) {
-            return 0;
-        }
-        if has_finer_set.contains(&(level, nk)) {
-            return -1;
-        }
-        0
-    };
-    let mut coarser_27 = 0u32;
-    let mut finer_27 = 0u32;
-    for dz in -1..=1i32 {
-        for dy in -1..=1i32 {
-            for dx in -1..=1i32 {
-                if (dx, dy, dz) == (0, 0, 0) {
-                    continue;
-                }
-                let nk = ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
-                match holder_rel(nk) {
-                    1 => coarser_27 |= neighbour_27_bit([dx, dy, dz]),
-                    -1 => finer_27 |= neighbour_27_bit([dx, dy, dz]),
-                    _ => {}
-                }
-            }
-        }
-    }
-    let mut coarse_face = 0u8;
-    let mut finer_face = 0u8;
-    for (f, d) in AROUND.iter().enumerate() {
-        let nk = ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
-        match holder_rel(nk) {
-            1 => coarse_face |= 1u8 << f,
-            -1 if level == 1 => finer_face |= 1u8 << f,
-            _ => {}
-        }
-    }
-    (coarser_27, finer_27, coarse_face, finer_face)
+    cav_sim::world::coarse::surface_neighbour_masks(drawn_set, has_finer_set, level, key)
 }
 
 impl Persistent {
@@ -8207,6 +8194,56 @@ mod tests {
         let noop = WorldPipelines::world_noop_stencil();
         assert!(WorldPipelines::is_noop_stencil(&noop), "LT-8: world_noop_stencil must pass is_noop_stencil");
 
+        // Source scan across every `.rs` file in `crates/cav-render/src` (`M3`):
+        //   1. `0` calls to `set_stencil_reference(` outside comments,
+        //   2. Every `stencil:` initializer inside `WorldPipelines::new` uses `stencil_state` (`world_noop_stencil`).
+        fn strip_rs_comments(src: &str) -> String {
+            src.lines()
+                .map(|line| match line.find("//") {
+                    Some(idx) => &line[..idx],
+                    None => line,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let needle = ["set_stencil", "_reference("].concat();
+        let count_stencil_ref_calls =
+            |src: &str| -> usize { strip_rs_comments(src).matches(&needle).count() };
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = 0usize;
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read cav-render/src").flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    rs_files += 1;
+                    let text = std::fs::read_to_string(&p).expect("read .rs");
+                    assert_eq!(
+                        count_stencil_ref_calls(&text),
+                        0,
+                        "LT-8: {} retains a set_stencil_reference call",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert!(rs_files >= 5, "expected >= 5 cav-render source files, scanned {rs_files}");
+        let world_src = strip_rs_comments(include_str!("world.rs"));
+        assert!(
+            world_src.contains("let stencil_state = Self::world_noop_stencil();")
+                && world_src.contains("stencil: stencil_state.clone(),"),
+            "WorldPipelines::new must bind Self::world_noop_stencil() on every world render pipeline"
+        );
+        // Paired source-scan control (`M3`): a planted stencil-reference call is caught.
+        let planted = format!("fn draw() {{ pass.{needle}1); }}\n");
+        assert_eq!(
+            count_stencil_ref_calls(&planted),
+            1,
+            "control: planted set_stencil_reference must be caught"
+        );
+
         // Control (ii-a): retired `READY_STENCIL` writer (`StencilOperation::Replace`, `write_mask = 0xff`).
         let retired_marks = {
             let f = wgpu::StencilFaceState {
@@ -8239,25 +8276,29 @@ mod tests {
     }
 
     #[test]
-    fn lt6_surface_neighbor_masks_pin_coarser_and_finer_27_neighbors_and_preserve_knobs_across_reset() {
+    fn lt6_surface_neighbour_masks_pin_coarser_and_finer_27_neighbours_and_preserve_knobs_across_reset() {
         use cav_core::voxel::coarse::mesh::neighbour_27_bit;
         let k = ChunkKey::new;
-        // Partition around L1 `(1, (0, 0, 0))`:
-        // - `-X` (`(1, (-1, 0, 0))`) is covered by coarser L2 `(2, (-1, 0, 0))` -> coarser_27 & coarse_face bit 0!
-        // - `+X` (`(1, (1, 0, 0))`) is refined to L0 `(0, (2, 0, 0))` -> finer_27 & finer_face bit 1!
         let drawn: HashSet<(u8, ChunkKey)> =
             [(1, k(0, 0, 0)), (2, k(-1, 0, 0)), (0, k(2, 0, 0))].into_iter().collect();
         let has_finer = build_has_finer_set(&drawn);
-        let (c27, f27, cf, ff) = surface_neighbor_masks(&drawn, &has_finer, 1, k(0, 0, 0));
+        let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn, &has_finer, 1, k(0, 0, 0));
+        let std_drawn: std::collections::HashSet<(u8, ChunkKey)> = drawn.iter().copied().collect();
+        let std_finer = cav_sim::world::coarse::build_has_finer_set(&std_drawn);
+        assert_eq!(
+            (c27, f27, cf, ff),
+            cav_sim::world::coarse::surface_neighbour_masks(&std_drawn, &std_finer, 1, k(0, 0, 0)),
+            "KeyHasher surface_neighbour_masks must match cav_sim::world::coarse::surface_neighbour_masks identically"
+        );
         assert_ne!(c27 & neighbour_27_bit([-1, 0, 0]), 0, "coarser -X neighbour must set coarser_27");
-        assert_ne!(f27 & neighbour_27_bit([1, 0, 0]), 0, "finer +X L0 neighbour must set finer_27");
+        assert_eq!(f27, 0, "L1 facing cubic L0 uses finer_face skirts, not smooth finer_27 stitch pins");
         assert_eq!(cf, 1 << 0, "coarse_face must mark -X (bit 0)");
         assert_eq!(ff, 1 << 1, "finer_face at L1 must mark +X L0 step (bit 1)");
 
-        // Control: at L2 facing L1 (`nl == 1 != 0`), `finer_face` (L1->L0 skirts) must remain 0.
+        // Control: at L2 facing smooth L1 (`nl == 1`), `finer_27` marks `+X` while `finer_face` (L1->L0 skirts) stays 0.
         let drawn_l2: HashSet<(u8, ChunkKey)> = [(2, k(0, 0, 0)), (1, k(2, 0, 0))].into_iter().collect();
         let has_finer_l2 = build_has_finer_set(&drawn_l2);
-        let (_, f27_l2, _, ff_l2) = surface_neighbor_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0));
+        let (_, f27_l2, _, ff_l2) = surface_neighbour_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0));
         assert_ne!(f27_l2 & neighbour_27_bit([1, 0, 0]), 0);
         assert_eq!(ff_l2, 0, "L2 facing smooth L1 must not activate L1->L0 finer_skirts");
 
@@ -8269,6 +8310,7 @@ mod tests {
             disable_geomorph: true,
             fixed_morph: Some(0.5),
             morph_scale_override: Some(1234.0),
+            plant_temporal_morph_jitter: true,
             ..WorldGpu::default()
         };
         gpu.reset_for_world(99);
@@ -8278,6 +8320,7 @@ mod tests {
         assert!(gpu.disable_geomorph);
         assert_eq!(gpu.fixed_morph, Some(0.5));
         assert_eq!(gpu.morph_scale_override, Some(1234.0));
+        assert!(gpu.plant_temporal_morph_jitter);
     }
 
     /// A measurement, not a guard: the two bricks of the dive's frame 151 (level 3 `(3, 3, -1)` and
@@ -8737,17 +8780,19 @@ mod tests {
 
     #[test]
     fn gm1_coarse_cull_margin_keeps_morphed_boundary_vertices_and_leaves_l0_identical() {
-        // GM-1 / LT-6 (`world_cull.wgsl`): coarse (`level >= 1`) slots expand their frustum box by
-        // `2.0 * cell` on each side so morphed / skirted dual-contouring vertices in `[-1, 33]` are
-        // never culled early, while `level == 0` chunks keep `margin == 0.0` bit-identically.
+        // GM-1 / M1 (`world_cull.wgsl`): a coarse boundary vertex can sit `0.5 * cell` outside the brick box
+        // and morph up to `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ = 12`) to its parent vertex
+        // (`0.5 + 3.464 = 3.964 * cell`), so `level >= 1` slots expand by `4.0 * cell` on each side while
+        // `level == 0` chunks keep `margin == 0.0` bit-identically.
         let cull_wgsl = include_str!("world_cull.wgsl");
         assert!(
-            cull_wgsl.contains("select(0.0, 2.0 * slot.lo_cell.w, slot.info.x > 0u)"),
-            "world_cull.wgsl must expand level >= 1 boxes by 2.0 * cell and keep level == 0 at 0.0"
+            cull_wgsl.contains("select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u)"),
+            "world_cull.wgsl must expand level >= 1 boxes by 4.0 * cell and keep level == 0 at 0.0"
         );
-        // Frustum plane `x >= 0`: a brick at `x in [-32.5, -0.5]` (`side = 32, cell = 1`) has a
-        // morphed / skirted vertex reaching `x = +0.4`; `level >= 1` (`margin = 2.0`) keeps it
-        // visible while `level == 0` (`margin = 0.0`, control) culls it.
+        // Frustum plane `x >= 0`: a brick at `x in [-35.6, -3.6]` (`side = 32, cell = 1`, `3.6 * cell`
+        // outside `x >= 0`) has a morphed boundary vertex reaching `x = -3.6 + 0.5 + 3.4 = +0.3 >= 0`.
+        // `4.0 * cell` keeps it visible, while both `0.0` (`L0`) and the insufficient `2.0 * cell`
+        // margin (failing control) cull it early!
         let planes = [
             [1.0f32, 0.0, 0.0, 0.0],
             [-1.0, 0.0, 0.0, 1000.0],
@@ -8756,21 +8801,30 @@ mod tests {
             [0.0, 0.0, 1.0, 1000.0],
             [0.0, 0.0, -1.0, 1000.0],
         ];
-        let lo = [-32.5f32, -16.0, -16.0];
+        let lo = [-35.6f32, -16.0, -16.0];
         let side = 32.0f32;
         let cell = side / 32.0;
-        let coarse_margin = 2.0 * cell;
+        let coarse_margin = 4.0 * cell;
         assert!(
             visible(
                 &planes,
                 [lo[0] - coarse_margin, lo[1] - coarse_margin, lo[2] - coarse_margin],
                 side + 2.0 * coarse_margin,
             ),
-            "coarse brick within 2 * cell of the frustum must stay visible for morphed boundary vertices"
+            "coarse brick within 3.964 * cell of the frustum must stay visible under 4.0 * cell margin"
+        );
+        let tight_margin = 2.0 * cell;
+        assert!(
+            !visible(
+                &planes,
+                [lo[0] - tight_margin, lo[1] - tight_margin, lo[2] - tight_margin],
+                side + 2.0 * tight_margin,
+            ),
+            "control (M1): 2.0 * cell margin prematurely culls a 3.6-cell morphed boundary vertex"
         );
         assert!(
             !visible(&planes, lo, side),
-            "control: unexpanded L0 box at [-32.5, -0.5] must be culled by x >= 0"
+            "control: unexpanded L0 box at [-35.6, -3.6] must be culled by x >= 0"
         );
     }
 }

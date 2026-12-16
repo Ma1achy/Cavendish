@@ -124,9 +124,9 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3
 }
 
 // Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`):
-// weights the 6 ambient-cube emitter lobes by `n_a^2` (exact identity on axis-aligned normals).
-fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    var colour = shade_ao(base, normal, 0.0);
+// applies morphed dual-cell ambient occlusion (`I3`) and weights the 6 ambient-cube emitter lobes by `n_a^2`.
+fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
+    var colour = shade_ao(base, normal, occlusion);
     if (w.params.z > 0.5) && (light.on.x == 1u) {
         var irr = vec3<f32>(0.0);
         let wx = normal.x * normal.x;
@@ -166,7 +166,8 @@ struct SurfaceOut {
     @location(0) local: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) colour: vec3<f32>,
-    @location(3) @interpolate(flat) level_slot: vec2<u32>,
+    @location(3) @interpolate(flat) level_slot_mat_brick: vec4<u32>,
+    @location(4) @interpolate(perspective, centroid) ao: f32,
 };
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
@@ -439,18 +440,21 @@ fn surface_touch_27(face_mask: u32) -> u32 {
     return (x_bits * y_bits) * z_bits;
 }
 
-// Pure IEEE-754 `+ - * / sqrt min max` CDLOD morph factor (`mesh.rs::morph_factor_raw`).
-fn surface_morph_raw(pos: vec3<f32>, eye: vec3<f32>, cell: f32, scale: f32) -> f32 {
-    if scale <= 0.0 {
+// Pure IEEE-754 `+ - * / sqrt min max` CDLOD morph factor (`mesh.rs::morph_factor_for_end_cells`).
+fn surface_morph_raw(pos: vec3<f32>, eye: vec3<f32>, cell: f32, scale: f32, morph_end_cells: f32) -> f32 {
+    if (scale <= 0.0) || (morph_end_cells <= 0.0) {
         return 0.0;
     }
+    let b = max(((scale * cell) * morph_end_cells) - (0.90 * cell), 0.0);
+    if b <= 0.0 {
+        return 1.0;
+    }
+    let a = 0.75 * b;
     let diff = pos - eye;
     let d = sqrt(((diff.x * diff.x) + (diff.y * diff.y)) + (diff.z * diff.z));
-    let b = (1.25 * scale) * cell;
-    let a = 0.75 * b;
     let span = b - a;
     if span <= 0.0 {
-        return 0.0;
+        return select(0.0, 1.0, d >= b);
     }
     let t = min(max((d - a) / span, 0.0), 1.0);
     return (t * t) * (3.0 - (2.0 * t));
@@ -459,24 +463,25 @@ fn surface_morph_raw(pos: vec3<f32>, eye: vec3<f32>, cell: f32, scale: f32) -> f
 fn surface_morph_factor(
     pos: vec3<f32>,
     cell: f32,
+    morph_end_cells: f32,
     face_mask: u32,
     coarser_27: u32,
     finer_27: u32,
 ) -> f32 {
     let touch = surface_touch_27(face_mask);
+    if (touch & finer_27) != 0u {
+        return 0.0;
+    }
     if (touch & coarser_27) != 0u {
         if w.tests.x == 1u {
             return 0.0;
         }
         return 1.0;
     }
-    if (touch & finer_27) != 0u {
-        return 0.0;
-    }
     if w.band.y > 0.5 {
         return w.band.x;
     }
-    return surface_morph_raw(pos, w.seams.xyz, cell, w.seams.w);
+    return surface_morph_raw(pos, w.seams.xyz, cell, w.seams.w, morph_end_cells);
 }
 
 fn eval_surface_vertex(
@@ -490,6 +495,8 @@ fn eval_surface_vertex(
     w6: u32,
     w7: u32,
     w8: u32,
+    w9: u32,
+    w10: u32,
 ) -> SurfaceOut {
     let slot = slots[slot_idx];
     let v_rel = vec3<f32>(bitcast<f32>(w0), bitcast<f32>(w1), bitcast<f32>(w2));
@@ -501,6 +508,10 @@ fn eval_surface_vertex(
     let vp_rel = vec3<f32>(bitcast<f32>(w5), bitcast<f32>(w6), bitcast<f32>(w7));
     let cp = srgb_packed_to_linear(w8);
     let face_mask = (w8 >> 24u) & 63u;
+    let ao0 = f32(w9 & 255u) / 85.0;
+    let ao1 = f32((w9 >> 8u) & 255u) / 85.0;
+    let material = (w9 >> 16u) & 255u;
+    let morph_end_cells = bitcast<f32>(w10);
 
     let anchor = vec3<f32>(
         select(slot.lo_cell.x, slot.hi_pad.x, (anchor_hi & 1u) != 0u),
@@ -509,7 +520,7 @@ fn eval_surface_vertex(
     );
     let cell = slot.lo_cell.w;
     let pos_0 = anchor + (v_rel * cell);
-    let m = surface_morph_factor(pos_0, cell, face_mask, slot.info.y, slot.info.w);
+    let m = surface_morph_factor(pos_0, cell, morph_end_cells, face_mask, slot.info.y, slot.info.w);
     let one_m = 1.0 - m;
     let rel_m = (v_rel * one_m) + (vp_rel * m);
     let pos_m = anchor + (rel_m * cell);
@@ -518,17 +529,19 @@ fn eval_surface_vertex(
     let nl = sqrt(dot(raw_n, raw_n));
     let norm_m = select(n0, raw_n / nl, nl > 1.0e-6);
     let col_m = (c0 * one_m) + (cp * m);
+    let ao_m = select(0.0, (ao0 * one_m) + (ao1 * m), w.look.x > 0.0);
 
     var out: SurfaceOut;
     out.clip = w.view_proj * vec4<f32>(pos_m, 1.0);
     out.local = pos_m;
     out.normal = norm_m;
     out.colour = col_m;
-    out.level_slot = vec2<u32>(slot.info.x, slot_idx);
+    out.level_slot_mat_brick = vec4<u32>(slot.info.x, slot_idx, material, slot.info.z);
+    out.ao = ao_m;
     return out;
 }
 
-// Single-draw smooth coarse surface vertex puller (`SurfaceArena`).
+// Single-draw smooth coarse surface vertex puller (`SurfaceArena`, 11 `u32` words = 44 B/vertex).
 @vertex
 fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     var lo = w.draws.w;
@@ -546,7 +559,8 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     out.local = vec3<f32>(0.0);
     out.normal = vec3<f32>(0.0, 0.0, 1.0);
     out.colour = vec3<f32>(0.0);
-    out.level_slot = vec2<u32>(0u);
+    out.level_slot_mat_brick = vec4<u32>(0u);
+    out.ao = 0.0;
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
@@ -555,7 +569,7 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     let local_v = surface_indices[idx_at];
     let slot = slots[d.slot];
     let vert_base = bitcast<u32>(slot.hi_pad.w);
-    let base = (vert_base + local_v) * 9u;
+    let base = (vert_base + local_v) * 11u;
     return eval_surface_vertex(
         d.slot,
         surface_verts[base],
@@ -567,18 +581,20 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
         surface_verts[base + 6u],
         surface_verts[base + 7u],
         surface_verts[base + 8u],
+        surface_verts[base + 9u],
+        surface_verts[base + 10u],
     );
 }
 
-// Per-item indirect-draw smooth coarse surface vertex shader (`per_chunk_draw` reference path).
+// Per-item indirect-draw smooth coarse surface vertex shader (`per_chunk_draw` reference path, 48 B/vertex).
 @vertex
 fn vs_surface_chunk(
     @location(0) w0_3: vec4<u32>,
     @location(1) w4_7: vec4<u32>,
-    @location(2) w8_slot: vec2<u32>,
+    @location(2) w8_10_slot: vec4<u32>,
 ) -> SurfaceOut {
     return eval_surface_vertex(
-        w8_slot.y,
+        w8_10_slot.w,
         w0_3.x,
         w0_3.y,
         w0_3.z,
@@ -587,8 +603,49 @@ fn vs_surface_chunk(
         w4_7.y,
         w4_7.z,
         w4_7.w,
-        w8_slot.x,
+        w8_10_slot.x,
+        w8_10_slot.y,
+        w8_10_slot.z,
     );
+}
+
+// Smooth-normal beauty-look `voxel_colour` twin for `SurfaceArena` (`I3`), matching `voxel_colour.wgsl`'s
+// PCG cell-hash jitter (`1 / (1 + level)` attenuation) and height/steepness palette blend.
+fn surface_voxel_colour(
+    base: vec3<f32>,
+    material: u32,
+    normal: vec3<f32>,
+    level: u32,
+    slot_index: u32,
+    brick: u32,
+    pos: vec3<f32>,
+) -> vec3<f32> {
+    let r0 = colour_rules[2u * material];
+    let r1 = colour_rules[2u * material + 1u];
+    if (r0.x == 0.0) && (r0.y == 0.0) {
+        return base;
+    }
+    let slot = slots[slot_index];
+    let cell = slot.lo_cell.w;
+    let inside = pos - (normal * (0.5 * cell));
+    let cell_f = clamp(floor((inside - slot.lo_cell.xyz) / cell), vec3<f32>(0.0), vec3<f32>(31.0));
+    var colour = base;
+    if r0.y > 0.5 {
+        var t = 1.0;
+        let flags = u32(r1.x);
+        if (flags & 1u) != 0u {
+            let height = (slot.lo_cell.z + ((cell_f.z + 0.5) * cell)) + w.colour.y;
+            t = smoothstep(r0.z, r0.w, height);
+        }
+        let faces = (flags >> 1u) & 3u;
+        let up = normal.z > 0.5;
+        if ((faces == 1u) && up) || ((faces == 2u) && !up) {
+            t = 0.0;
+        }
+        colour = mix(base, palette[u32(r0.y) - 1u].rgb, t);
+    }
+    let h = vc_cell_unit(brick, vec3<u32>(cell_f));
+    return colour * (1.0 + ((r0.x * (h - 0.5)) / (1.0 + f32(level))));
 }
 
 // Opaque hardware Early-Z fragment shader for smooth coarse surfaces.
@@ -596,10 +653,16 @@ fn vs_surface_chunk(
 fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
     let nl = sqrt(dot(in.normal, in.normal));
     let normal = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nl, nl > 1.0e-6);
+    let level = in.level_slot_mat_brick.x;
+    let slot_idx = in.level_slot_mat_brick.y;
+    let material = in.level_slot_mat_brick.z;
+    let brick = in.level_slot_mat_brick.w;
     var base = in.colour;
     if w.params.y > 0.5 {
-        base = band(in.level_slot.x);
+        base = band(level);
+    } else if w.colour.x > 0.5 {
+        base = surface_voxel_colour(base, material, normal, level, slot_idx, brick, in.local);
     }
-    let lit = aerial_apply(shade_surface_lit(base, normal, in.local), in.local, in.clip.xy);
+    let lit = aerial_apply(shade_surface_lit(base, normal, in.local, in.ao), in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }

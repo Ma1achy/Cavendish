@@ -60,7 +60,9 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let d = draws[i];
     let slot = cull_slots[d.slot];
-    let margin = select(0.0, 2.0 * slot.lo_cell.w, slot.info.x > 0u);
+    // Coarse smooth surfaces (`level >= 1`) can protrude up to `0.5 * cell` at `m = 0` and morph up to
+    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`).
+    let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
     let seen = box_visible(slot.lo_cell.xyz - vec3<f32>(margin), slot.lo_cell.w * 32.0 + 2.0 * margin);
     indirect[i] = Indirect(d.count, select(0u, 1u, seen), 0u, 0, 0u);
 }

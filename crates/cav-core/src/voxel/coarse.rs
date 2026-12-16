@@ -146,6 +146,30 @@ impl CoarseBrick {
         }
     }
 
+    /// Resident heap bytes owned by this coarse brick's dense cell arrays (`fraction`, `mass`,
+    /// `material`, `normal`: 480 KiB at `32³`) plus its sparse `tally` and `quadric` B-trees (`PR-M2b`).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let ptr_overhead = 2 * size_of::<usize>();
+        let tally_bytes: usize = self
+            .tally
+            .values()
+            .map(|v| {
+                size_of::<(u32, Vec<(u8, f64, f32)>)>()
+                    + ptr_overhead
+                    + v.capacity() * size_of::<(u8, f64, f32)>()
+            })
+            .sum();
+        let quadric_bytes = self.quadric.len() * (size_of::<(u32, Quadric)>() + ptr_overhead);
+        self.fraction.capacity() * size_of::<f32>()
+            + self.mass.capacity() * size_of::<f64>()
+            + self.material.capacity() * size_of::<u8>()
+            + self.normal.capacity() * size_of::<[u8; 2]>()
+            + tally_bytes
+            + quadric_bytes
+    }
+
     /// The level-0 brick of `chunk`: a finest cell's fraction is its leaf's `count / k³` of
     /// samples, its mass the leaf's mass shared evenly (a leaf is a uniform cube), `densities`
     /// the world materials' kg/m³.

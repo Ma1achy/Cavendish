@@ -141,11 +141,15 @@ impl Level {
     Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 pub enum Seams {
-    /// Cross-faded by a 4×4 ordered dither over a band inside each finer ring's edge, weighted by
-    /// the camera's continuous place ([`seam_band`]): the default.
+    /// Smooth transitions enabled (default): on the cut + `SurfaceArena` path (`TASK-S25-59`), enables
+    /// continuous CDLOD per-vertex geomorph (`morph_scale > 0`) with `2:1` boundary pinning, stitches,
+    /// and `L1 -> L0` skirts. Retains the serialized variant name `Dither` (`"dither"`) so saved scene
+    /// specs and scripts remain compatible after retiring the legacy screen-dither band pass (`LT-8`).
     #[default]
     Dither,
-    /// Each ring cut at its snapped edge (S4's picture): a step, and a pop when the ring snaps.
+    /// Geomorph disabled (`morph_scale = 0`): interior coarse vertices stay at `m = 0` and snap when
+    /// levels swap (`2:1` boundary pinning and stitches remain watertight; on the legacy clipmap path,
+    /// each ring cuts at its snapped edge).
     Off,
 }
 

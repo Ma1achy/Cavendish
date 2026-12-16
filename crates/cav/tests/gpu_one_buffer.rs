@@ -11,28 +11,7 @@ use cav_render::{Frame, Renderer};
 use cav_sim::world::lod_view::LodFrame;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
-fn picture(
-    gpu: &Gpu,
-    spec: &SceneSpec,
-    view: &ViewSpec,
-    use_cut: bool,
-    per_chunk: bool,
-    caps: Option<GpuCaps>,
-) -> Vec<u8> {
-    picture_with(gpu, spec, view, use_cut, per_chunk, caps, false)
-}
-
-fn picture_with(
-    gpu: &Gpu,
-    spec: &SceneSpec,
-    view: &ViewSpec,
-    use_cut: bool,
-    per_chunk: bool,
-    caps: Option<GpuCaps>,
-    fault: bool,
-) -> Vec<u8> {
-    let mut streaming = Streaming::default();
-    streaming.use_cut = use_cut;
+fn settle_for_view(streaming: &mut Streaming, spec: &SceneSpec, view: &ViewSpec) {
     let views = std::slice::from_ref(view);
     let contents = [PaneContent::Scene];
     streaming.refresh(spec, views, &contents);
@@ -45,6 +24,17 @@ fn picture_with(
         }
         streaming.step(usize::MAX, f64::INFINITY);
     }
+}
+
+fn render_settled(
+    gpu: &Gpu,
+    spec: &SceneSpec,
+    view: &ViewSpec,
+    streaming: &Streaming,
+    flags: (bool, bool, bool),
+    caps: Option<GpuCaps>,
+) -> Vec<u8> {
+    let (use_cut, per_chunk, fault) = flags;
     let lod = use_cut.then(|| LodFrame {
         cut: streaming.cut_list(0).map(<[_]>::to_vec),
         handover: streaming.cut_handover(0),
@@ -97,35 +87,51 @@ fn gpu_the_world_draws_the_same_from_one_buffer() {
         v
     })
     .collect();
+    let caps = GpuCaps { meshes: 200, vertices: 40_000, bricks: 64 };
     for use_cut in [false, true] {
+        let mut streaming = Streaming::default();
+        streaming.use_cut = use_cut;
         let mut drawn = 0;
         for (i, view) in views.iter().enumerate() {
-            let one = picture(&gpu, &spec, view, use_cut, false, None);
-            let reference = picture(&gpu, &spec, view, use_cut, true, None);
+            settle_for_view(&mut streaming, &spec, view);
+            let one = render_settled(&gpu, &spec, view, &streaming, (use_cut, false, false), None);
+            let reference = render_settled(&gpu, &spec, view, &streaming, (use_cut, true, false), None);
             assert!(
                 one == reference,
                 "use_cut={use_cut} view {i}: the one-buffer picture differs from the per-chunk one"
             );
             drawn += one.chunks(4).filter(|p| p[..3] != one[..3]).count();
+            if i == 0 {
+                // Control: shifting draw offsets by 1 quad / 1 surface index produces a different picture.
+                assert!(
+                    render_settled(&gpu, &spec, view, &streaming, (use_cut, false, true), None) != reference,
+                    "use_cut={use_cut} control: off-by-one draw offset drew the same picture"
+                );
+                if !use_cut {
+                    // At a cap (few meshes, the nearest drawn), the same.
+                    assert!(
+                        render_settled(&gpu, &spec, view, &streaming, (false, false, false), Some(caps))
+                            == render_settled(
+                                &gpu,
+                                &spec,
+                                view,
+                                &streaming,
+                                (false, true, false),
+                                Some(caps),
+                            )
+                    );
+                } else {
+                    // And the comparison sees a change of one cell (the camera's target moved 10 cm).
+                    let mut moved = view.clone();
+                    moved.target[0] += 0.1;
+                    settle_for_view(&mut streaming, &spec, &moved);
+                    assert!(
+                        render_settled(&gpu, &spec, &moved, &streaming, (true, false, false), None)
+                            != reference
+                    );
+                }
+            }
         }
         assert!(drawn > 100_000, "use_cut={use_cut}: the views draw the world: {drawn} pixels");
-        // Control: shifting draw offsets by 1 quad / 1 surface index produces a different picture.
-        assert!(
-            picture_with(&gpu, &spec, &views[0], use_cut, false, None, true)
-                != picture(&gpu, &spec, &views[0], use_cut, true, None),
-            "use_cut={use_cut} control: off-by-one draw offset drew the same picture"
-        );
     }
-    // At a cap (few meshes, the nearest drawn), the same.
-    let caps = GpuCaps { meshes: 200, vertices: 40_000, bricks: 64 };
-    assert!(
-        picture(&gpu, &spec, &views[0], false, false, Some(caps))
-            == picture(&gpu, &spec, &views[0], false, true, Some(caps))
-    );
-    // And the comparison sees a change of one cell (the camera's target moved 10 cm).
-    let mut moved = views[0].clone();
-    moved.target[0] += 0.1;
-    assert!(
-        picture(&gpu, &spec, &moved, true, false, None) != picture(&gpu, &spec, &views[0], true, true, None)
-    );
 }

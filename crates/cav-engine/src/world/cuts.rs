@@ -78,6 +78,8 @@ struct PaneCut {
     gpu_ready: GpuReady,
     provisional: u64,
     limited: bool,
+    fast_forward_unattached: bool,
+    fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
 }
 
 impl Default for PaneCut {
@@ -94,6 +96,8 @@ impl Default for PaneCut {
             gpu_ready: GpuReady::new(),
             provisional: 0,
             limited: false,
+            fast_forward_unattached: false,
+            fast_forward_cache: None,
         }
     }
 }
@@ -114,7 +118,6 @@ pub struct PaneCuts {
     /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
     /// slots, unless a test asks for less. Never raised past it.
     pub budget: u64,
-    brick_lookup: Option<cav_sim::world::live_cut::BrickLookup>,
     brick_sink: Option<cav_sim::world::live_cut::BrickSink>,
 }
 
@@ -128,7 +131,6 @@ impl Default for PaneCuts {
             options: CutOptions::default(),
             handover_options: HandoverOptions::default(),
             budget: MAX_CUT_NODES,
-            brick_lookup: None,
             brick_sink: None,
         }
     }
@@ -144,17 +146,29 @@ impl std::fmt::Debug for PaneCuts {
 }
 
 impl PaneCuts {
-    /// Connects shared coarse-brick lookup and deposit hooks to the active [`LiveCut`] (`TASK-S25-59`).
-    pub fn set_brick_exchange(
-        &mut self,
-        lookup: Option<cav_sim::world::live_cut::BrickLookup>,
-        sink: Option<cav_sim::world::live_cut::BrickSink>,
-    ) {
-        self.brick_lookup = lookup;
+    /// Connects a one-way shared coarse-brick deposit hook to the active [`LiveCut`] (`TASK-S25-59`, `I5`).
+    pub fn set_brick_sink(&mut self, sink: Option<cav_sim::world::live_cut::BrickSink>) {
         self.brick_sink = sink;
         if let Some(live) = &mut self.live {
-            live.set_brick_exchange(self.brick_lookup.clone(), self.brick_sink.clone());
+            live.set_brick_sink(self.brick_sink.clone());
         }
+    }
+
+    /// Enables or clears self-clearing headless fast-forward on panes that have **no** attached GPU
+    /// renderer (`!gpu_ready.is_attached()`, `I4`). Automatically clears itself per pane as soon as
+    /// that pane's target cut becomes CPU-ready or a GPU renderer attaches.
+    pub fn set_unattached_fast_forward(&mut self, on: bool) {
+        for p in &mut self.panes {
+            p.fast_forward_unattached = on && p.view.is_some() && !p.gpu_ready.is_attached();
+            if !p.fast_forward_unattached {
+                p.fast_forward_cache = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fast_forwarding(&self, pane: usize) -> bool {
+        self.panes.get(pane).is_some_and(|p| p.fast_forward_unattached)
     }
 
     /// Makes each eligible pane's cut again for `world` (which the cuts are kept for: another world
@@ -171,7 +185,7 @@ impl PaneCuts {
         if self.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
             let mut live = LiveCut::new(Arc::clone(world));
             if let Some(l) = &mut live {
-                l.set_brick_exchange(self.brick_lookup.clone(), self.brick_sink.clone());
+                l.set_brick_sink(self.brick_sink.clone());
             }
             self.live = live;
             self.world = Some(Arc::clone(world));
@@ -220,6 +234,9 @@ impl PaneCuts {
         slot.needed = needed;
         slot.provisional = run.provisional;
         slot.limited = run.cut.limited;
+        if changed || run.provisional > 0 {
+            slot.fast_forward_cache = None;
+        }
         changed
     }
 
@@ -364,36 +381,49 @@ impl PaneCuts {
                 continue;
             }
             pane.handover.set_options(self.handover_options);
+            if pane.gpu_ready.is_attached() {
+                pane.fast_forward_unattached = false;
+                pane.fast_forward_cache = None;
+            }
             let before_drawn = pane.handover.drawn();
-            if !check_gpu && !pane.gpu_ready.is_attached() && pane.provisional == 0 {
-                let mut dry = pane.handover.clone();
-                dry.set_options(HandoverOptions { wait: false, ..self.handover_options });
-                let mut dry_moves = 0u64;
-                let cap = Handover::pass_cap(cav_sim::world::cut::CutSource::top_level(&tree));
-                for _ in 0..cap {
-                    let s = dry.step(&tree, &pane.list, &pane.needed, &|_| true);
-                    dry_moves += s.moves.len() as u64;
-                    if s.moves.is_empty() {
-                        break;
+            if pane.fast_forward_unattached && !pane.gpu_ready.is_attached() && pane.provisional == 0 {
+                let recomputed = pane
+                    .fast_forward_cache
+                    .as_ref()
+                    .is_none_or(|(opts, _, _)| *opts != self.handover_options);
+                if recomputed {
+                    let mut dry = pane.handover.clone();
+                    dry.set_options(HandoverOptions { wait: false, ..self.handover_options });
+                    let mut dry_moves = 0u64;
+                    let cap = Handover::pass_cap(cav_sim::world::cut::CutSource::top_level(&tree));
+                    for _ in 0..cap {
+                        let s = dry.step(&tree, &pane.list, &pane.needed, &|_| true);
+                        dry_moves += s.moves.len() as u64;
+                        if s.moves.is_empty() {
+                            break;
+                        }
                     }
+                    let target = dry.drawn();
+                    if target != pane.waiting {
+                        changed = true;
+                    }
+                    pane.held = before_drawn.len();
+                    pane.waiting = target;
+                    pane.fast_forward_cache = Some((self.handover_options, dry, dry_moves));
                 }
-                let target = dry.drawn();
-                if target.iter().all(|&n| cpu_ready(n)) {
-                    dry.set_options(self.handover_options);
-                    pane.handover = dry;
-                    moves += dry_moves;
+                if pane.waiting.iter().all(|&n| cpu_ready(n)) {
+                    if let Some((_, mut dry, dry_moves)) = pane.fast_forward_cache.take() {
+                        dry.set_options(self.handover_options);
+                        pane.handover = dry;
+                        moves += dry_moves;
+                    }
+                    pane.fast_forward_unattached = false;
                     let after_drawn = pane.handover.drawn();
                     if after_drawn != before_drawn || !pane.waiting.is_empty() {
                         changed = true;
                     }
                     pane.waiting.clear();
                     pane.held = 0;
-                } else {
-                    if target != pane.waiting {
-                        changed = true;
-                    }
-                    pane.held = before_drawn.len();
-                    pane.waiting = target;
                 }
                 continue;
             }
@@ -461,6 +491,7 @@ impl PaneCuts {
                     (p.list.capacity() + p.needed.capacity() + p.waiting.capacity()) * size_of::<Entry>()
                         + btreemap_heap_bytes::<Entry, ()>(p.state.drawn.len())
                         + p.handover.resident_bytes()
+                        + p.fast_forward_cache.as_ref().map_or(0, |(_, h, _)| h.resident_bytes())
                         + p.gpu_ready.resident_bytes()
                 })
                 .sum::<usize>()
@@ -768,5 +799,85 @@ pub(super) mod tests {
         assert!(cuts.list(0).is_some_and(|l| !l.is_empty()), "an eligible scene pane has a cut");
         assert!(cuts.list(1).is_none(), "an ineligible pane (a tower's LOD view) has none");
         assert!(cuts.list(2).is_none(), "a pane that is not a scene has none");
+    }
+
+    #[test]
+    fn unattached_fast_forward_matches_stepwise_handover_self_clears_and_respects_attached_gpu() {
+        // `I4`: Verify `PaneCuts::set_unattached_fast_forward`:
+        //   1. Produces the exact same final `handover.drawn()` partition as step-by-step `Handover`
+        //      while queuing the target leaf wave directly (skipping intermediate ancestor waves),
+        //   2. Automatically clears `fast_forward_unattached` to `false` once `target` is CPU-ready
+        //      (so direct `Streaming` callers without `end_settle` never stay in fast-forward mode),
+        //   3. Control: when a GPU renderer is attached (`gpu_ready.is_attached()`), `set_unattached_fast_forward(true)`
+        //      refuses to activate and `step_handover(true, ...)` preserves the GPU-readiness gate!
+        let world = world();
+        let view = view_at([0.0, 0.0, 0.0], 18.0);
+        let views = std::slice::from_ref(&view);
+
+        // Reference stepwise handover (`fast_forward_unattached = false`):
+        let mut stepwise = PaneCuts::default();
+        stepwise.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+        stepwise.complete();
+        let mut step_resident: HashSet<Entry> = HashSet::new();
+        let mut step_waves = 0usize;
+        for _ in 0..16 {
+            stepwise.step_handover(true, |n| step_resident.contains(&n));
+            let waiting = stepwise.handover_waiting(0).unwrap().0.to_vec();
+            if waiting.is_empty() {
+                break;
+            }
+            step_waves += 1;
+            step_resident.extend(waiting);
+        }
+        let step_final = stepwise.handover_drawn(0).unwrap();
+
+        // Unattached fast-forward handover:
+        let mut fast = PaneCuts::default();
+        fast.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+        fast.complete();
+        fast.set_unattached_fast_forward(true);
+        assert!(fast.is_fast_forwarding(0), "unattached pane must enter fast-forward");
+        let mut fast_resident: HashSet<Entry> = HashSet::new();
+        fast.step_handover(true, |n| fast_resident.contains(&n));
+        let first_wave = fast.handover_waiting(0).unwrap().0.to_vec();
+        assert!(!first_wave.is_empty());
+        assert!(
+            fast.is_fast_forwarding(0),
+            "fast-forward stays active while target items are still building"
+        );
+        fast_resident.extend(first_wave);
+        fast.step_handover(true, |n| fast_resident.contains(&n));
+        assert!(
+            !fast.is_fast_forwarding(0),
+            "fast-forward must automatically clear itself as soon as target items are ready"
+        );
+        assert_eq!(fast.handover_waiting(0).unwrap().0.len(), 0);
+        assert_eq!(fast.handover_drawn(0).unwrap(), step_final, "fast-forward must match stepwise handover");
+        assert!(
+            step_waves >= 2,
+            "control: stepwise handover takes {step_waves} >= 2 ancestor waves vs 1 fast-forward wave"
+        );
+
+        // Attached-GPU control (`I4`): simulate an attached renderer that has only uploaded the initial
+        // coarse roots (`initial_roots`), NOT the refined target leaves!
+        let mut attached = PaneCuts::default();
+        attached.refresh(&world, 1.0, views, &[PaneContent::Scene], |_| true);
+        attached.complete();
+        attached.step_handover(true, |_| false); // initialize `handover` to coarse roots
+        let initial_roots = attached.handover_drawn(0).unwrap();
+        let hf = attached.handover_frame(0).expect("handover frame");
+        let root_set: std::collections::BTreeSet<Entry> = initial_roots.iter().copied().collect();
+        hf.gpu_ready.report(1, root_set, initial_roots.clone());
+        assert!(attached.any_gpu_attached());
+        attached.set_unattached_fast_forward(true);
+        assert!(!attached.is_fast_forwarding(0), "attached GPU pane must refuse unattached fast-forward");
+        // Even though every node is CPU-ready (`|_| true`), GPU only has `initial_roots`, so `check_gpu = true`
+        // MUST hold `initial_roots` drawn and refuse to advance prematurely!
+        attached.step_handover(true, |_| true);
+        assert_eq!(
+            attached.handover_drawn(0).unwrap(),
+            initial_roots,
+            "control (I4): attached GPU pane must preserve the GPU-readiness gate during settle/refresh"
+        );
     }
 }
