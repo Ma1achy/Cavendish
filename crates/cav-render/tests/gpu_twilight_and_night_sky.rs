@@ -16,7 +16,7 @@ use cav_prof::memory::{
     GpuMemoryKind, LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles,
 };
 use cav_render::atmosphere::AtmosphereGpu;
-use cav_render::hdr::PostCaps;
+use cav_render::hdr::{HdrPost, PostCaps};
 use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, MoonDisc, Sky, SkyCamera, SkyMode};
 use cav_render::{Camera, Frame, PaneTarget, Renderer};
 use cav_sim::look::{BloomSpec, LookSpec, PostQuality, PostSpec};
@@ -182,6 +182,7 @@ fn gpu_tw1_tw3_twilight_luts_earth_shadow_moon_and_night_sky_parity() {
     // 3. HDR moonless astronomical night (`Sun = -25 deg`): GPU zenith luminance within 2x of Jensen's
     //    sum (`6.29e-5 cd/m^2`), dropping when `airglow_w_m2_sr = 0.0`, and collapsing to `0.0` under
     //    the paired failing control `NightSky::OFF`.
+    renderer.set_hdr_post(HdrPost::FORCED_IDENTITY);
     let target = PaneTarget::new(&gpu, TEST_SIZE);
     let zen_view = hdr_sky_view(0.0, -89.0);
     let night_sun = sun_vec(-25.0, 220.0);
@@ -297,6 +298,10 @@ fn gpu_tw5_data_look_zero_vram_invariance_and_memory_ledger() {
     // 1. Data look and non-Shaded styles allocate `0 B` of sky/atmosphere resources and emit
     //    byte-identical PNGs with twilight + night-sky + Moon configured.
     let renderer_data = Renderer::new(&gpu);
+    let mut baseline_ledger = MemoryLedger::empty();
+    renderer_data.memory(&gpu, &mut baseline_ledger);
+    let baseline_other = baseline_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes;
+    let baseline_indirect = baseline_ledger.gpu_kind(GpuMemoryKind::Indirect).live_bytes;
     renderer_data.world_parts().1.lock().unwrap().daylight.sun_direction = sun_vec(-6.0, 220.0);
     {
         let mut sg = renderer_data.sky_gpu().lock().unwrap();
@@ -328,7 +333,8 @@ fn gpu_tw5_data_look_zero_vram_invariance_and_memory_ledger() {
     assert!(!renderer_data.sky_gpu().lock().unwrap().has_atmosphere_luts());
     let mut data_ledger = MemoryLedger::empty();
     renderer_data.memory(&gpu, &mut data_ledger);
-    assert_eq!(data_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes, 0);
+    assert_eq!(data_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes, baseline_other);
+    assert_eq!(data_ledger.gpu_kind(GpuMemoryKind::Indirect).live_bytes, baseline_indirect);
 
     // 2. 8-cycle beauty twilight/night render stability & `PR-M3` cross-check.
     let renderer = Renderer::new(&gpu);
