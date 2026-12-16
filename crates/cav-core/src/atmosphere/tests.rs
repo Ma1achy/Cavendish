@@ -630,3 +630,219 @@ fn sd3_moon_as_second_directional_light_in_sky_view_and_aerial_luts() {
     );
     assert!(ap_on[2] > 0.0 && ap_on[3] < 1.0, "moonlit aerial haze must scatter > 0: {ap_on:?}");
 }
+
+#[test]
+fn tw1_twilight_plus10_to_minus20_continuous_earth_shadow_and_moon_plus_sun() {
+    use crate::photometry::{LUMA, Photometry, PreExposure};
+    use crate::sky::disc::moon_atmosphere_irradiance_over_sun;
+    use crate::sky::{HandoverControl, JulianDate, NightSky, Site, SkyClock};
+
+    let atm = Atmosphere::clear_50km();
+    let trans = TransmittanceLut::build(&atm);
+    let ms = MultiScatteringLut::build(&atm, &trans);
+    let h0 = 1.6_f32;
+    let photometry = Photometry::DEFAULT;
+    let night_sky = NightSky::JENSEN_2001;
+    let no_moon = [0.0, 0.0, -1.0];
+    let az_sun = 220.0_f32.to_radians();
+
+    let luma = |rgb: [f32; 3]| -> f64 {
+        f64::from(rgb[0]) * f64::from(LUMA[0])
+            + f64::from(rgb[1]) * f64::from(LUMA[1])
+            + f64::from(rgb[2]) * f64::from(LUMA[2])
+    };
+    let dir_deg = |elev_deg: f32, az_rad: f32| -> [f32; 3] {
+        let e = elev_deg.to_radians();
+        [e.cos() * az_rad.sin(), e.cos() * az_rad.cos(), e.sin()]
+    };
+
+    // Precompute dome directions and atmospheric exit night-sky radiance (invariant to Sun).
+    let t_zen = trans.sample(&atm, h0, 1.0);
+    let night_zen = night_sky.sample_atmo_exit(atm.ground_radius_m as f32, h0, 1.0, t_zen, photometry);
+    let mut dome_dirs = Vec::with_capacity(6 * 12);
+    let mut dome_nights = Vec::with_capacity(6 * 12);
+    for ie in 0..6_u32 {
+        let mu = (ie as f32 + 0.5) / 6.0;
+        let st = (1.0 - mu * mu).max(0.0).sqrt();
+        let t_d = trans.sample(&atm, h0, mu);
+        let n_d = night_sky.sample_atmo_exit(atm.ground_radius_m as f32, h0, mu, t_d, photometry);
+        for ia in 0..12_u32 {
+            let az = std::f32::consts::TAU * (ia as f32 / 12.0);
+            dome_dirs.push([st * az.sin(), st * az.cos(), mu]);
+            dome_nights.push(n_d);
+        }
+    }
+
+    let mut prev_raw_zen = f64::INFINITY;
+    let mut prev_pre_zen = None::<f64>;
+    let mut prev_pre_dome = None::<f64>;
+    let mut worst_zen_step_pct = 0.0_f64;
+    let mut worst_dome_step_pct = 0.0_f64;
+    let mut zen_at_minus17_9 = 0.0_f64;
+    let mut zen_at_minus18_1 = 0.0_f64;
+    let mut pre_at_minus17_9 = 1.0_f32;
+    let mut pre_at_minus18_1 = 1.0_f32;
+
+    for k in 0..=300_u32 {
+        let elev_deg = 10.0_f32 - 0.1 * k as f32;
+        let sun = dir_deg(elev_deg, az_sun);
+        let sv = SkyViewLut::build_with_lights(&atm, &trans, &ms, h0, sun, no_moon, [0.0; 3]);
+        let e_lux =
+            sv.horizontal_illuminance_lux(&trans, &atm, h0, sun, no_moon, [0.0; 3], &night_sky, photometry);
+        let pre = PreExposure::from_illuminance_lux(e_lux, photometry);
+        let p = pre.scale();
+
+        let z_sv = sv.sample(&atm, h0, [0.0, 0.0, 1.0]);
+        let z_raw_rgb = [
+            z_sv[0] * std::f32::consts::PI + night_zen[0],
+            z_sv[1] * std::f32::consts::PI + night_zen[1],
+            z_sv[2] * std::f32::consts::PI + night_zen[2],
+        ];
+        let z_raw = luma(z_raw_rgb);
+        let z_pre = z_raw * f64::from(p);
+
+        assert!(
+            z_raw <= prev_raw_zen * (1.0 + 1.0e-5),
+            "TW-1: un-exposed zenith radiance must fall monotonically across +10..-20 deg \
+             (elev={elev_deg:.1}: {z_raw:.6e} > {prev_raw_zen:.6e})"
+        );
+        prev_raw_zen = z_raw;
+
+        let mut dome_sum = 0.0_f64;
+        for (dir, n_d) in dome_dirs.iter().zip(&dome_nights) {
+            let d_sv = sv.sample(&atm, h0, *dir);
+            let rgb = [
+                d_sv[0] * std::f32::consts::PI + n_d[0],
+                d_sv[1] * std::f32::consts::PI + n_d[1],
+                d_sv[2] * std::f32::consts::PI + n_d[2],
+            ];
+            dome_sum += luma(rgb) * f64::from(p);
+        }
+        let d_pre = dome_sum / dome_dirs.len() as f64;
+
+        if let (Some(pz), Some(pd)) = (prev_pre_zen, prev_pre_dome) {
+            let step_z = 100.0 * (z_pre - pz).abs() / z_pre.max(pz);
+            let step_d = 100.0 * (d_pre - pd).abs() / d_pre.max(pd);
+            worst_zen_step_pct = worst_zen_step_pct.max(step_z);
+            worst_dome_step_pct = worst_dome_step_pct.max(step_d);
+            assert!(
+                step_z <= 2.0,
+                "TW-1: zenith neighbour step at elev={elev_deg:.1} deg is {step_z:.3}% > 2.0%"
+            );
+            assert!(
+                step_d <= 2.0,
+                "TW-1: dome-mean neighbour step at elev={elev_deg:.1} deg is {step_d:.3}% > 2.0%"
+            );
+        }
+        prev_pre_zen = Some(z_pre);
+        prev_pre_dome = Some(d_pre);
+
+        if (elev_deg - (-17.9)).abs() < 0.01 {
+            zen_at_minus17_9 = luma(z_sv.map(|v| v * std::f32::consts::PI));
+            pre_at_minus17_9 = p;
+        }
+        if (elev_deg - (-18.1)).abs() < 0.01 {
+            zen_at_minus18_1 = luma(night_zen);
+            pre_at_minus18_1 = p;
+        }
+    }
+
+    // Paired failing control (`HardSwitchMinus18`): switching twilight scattering off / night-sky on at -18.0 deg.
+    let ctrl_before = zen_at_minus17_9 * f64::from(pre_at_minus17_9);
+    let ctrl_after = zen_at_minus18_1 * f64::from(pre_at_minus18_1);
+    let ctrl_step_pct = 100.0 * (ctrl_after - ctrl_before).abs() / ctrl_after.max(ctrl_before);
+    assert_ne!(HandoverControl::HardSwitchMinus18, HandoverControl::None);
+    assert!(
+        ctrl_step_pct > 2.0,
+        "TW-1 control (HardSwitchMinus18): step across -18 deg must exceed 2.0 %, got {ctrl_step_pct:.2}%"
+    );
+
+    // Earth's shadow crescent during twilight (-4 deg sun): anti-solar lower arch is darker than upper arch & solar arch.
+    let twi_sun = dir_deg(-4.0, az_sun);
+    let twi_sv = SkyViewLut::build(&atm, &trans, &ms, h0, twi_sun);
+    let anti_2 = luma(twi_sv.sample(&atm, h0, dir_deg(2.0, az_sun + std::f32::consts::PI)));
+    let anti_10 = luma(twi_sv.sample(&atm, h0, dir_deg(10.0, az_sun + std::f32::consts::PI)));
+    let solar_2 = luma(twi_sv.sample(&atm, h0, dir_deg(2.0, az_sun)));
+    assert!(
+        anti_2 < anti_10 && anti_2 < solar_2,
+        "TW-1(b) Earth's shadow at -4 deg: L_anti(2)={anti_2:.3e} must sit below L_anti(10)={anti_10:.3e} \
+         and L_solar(2)={solar_2:.3e}"
+    );
+
+    // Moon + Sun both as lights in SkyViewLut and AerialPerspectiveLut during twilight (-12 deg Sun).
+    let cam = AerialCamera::default();
+    let moon_state = SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, 5, 1, 20, 0, 0.0)).moon();
+    let moon_irr = moon_atmosphere_irradiance_over_sun(&moon_state, true);
+    let moon_dir = dir_deg(35.0, 40.0_f32.to_radians());
+    let twi_deep = dir_deg(-12.0, az_sun);
+    let sun_only = AtmosphereLuts::build_with_lights(&atm, &cam, twi_deep, no_moon, [0.0; 3]);
+    let sun_and_moon = AtmosphereLuts::build_with_lights(&atm, &cam, twi_deep, moon_dir, moon_irr);
+    let sv_s = sun_only.sky_view.sample(&atm, h0, [0.0, 0.0, 1.0]);
+    let sv_sm = sun_and_moon.sky_view.sample(&atm, h0, [0.0, 0.0, 1.0]);
+    let ap_s = sun_only.aerial_perspective.sample(0.5, 0.45, 10_000.0);
+    let ap_sm = sun_and_moon.aerial_perspective.sample(0.5, 0.45, 10_000.0);
+    assert!(sv_sm[2] > sv_s[2] && ap_sm[2] > ap_s[2], "Moon + Sun must both scatter into LUTs");
+
+    eprintln!(
+        "TW-1 sweep (+10..-20 deg, 0.1 deg steps): max zenith step={worst_zen_step_pct:.3}%, \
+         max dome-mean step={worst_dome_step_pct:.3}%, HardSwitchMinus18 step={ctrl_step_pct:.2}%, \
+         Earth shadow L_anti(2)={anti_2:.3e} < L_anti(10)={anti_10:.3e}"
+    );
+}
+
+#[test]
+fn tw2_direct_sun_transmittance_table_and_ozone_shift() {
+    let atm = Atmosphere::hillaire_default();
+    let trans = TransmittanceLut::build(&atm);
+    let mut no_ozone = atm;
+    no_ozone.ozone_absorption_per_m = [0.0; 3];
+    let trans_no_oz = TransmittanceLut::build(&no_ozone);
+
+    let elevations_deg = [90.0_f64, 30.0, 10.0, 5.0, 2.0, 0.0];
+    let mut prev = [2.0_f32; 3];
+    let mut max_err_4096 = 0.0_f64;
+    let mut b_over_r_2deg = 0.0_f64;
+    let mut g_over_b_5deg_oz = 0.0_f64;
+    let mut g_over_b_5deg_no = 0.0_f64;
+
+    for elev_deg in elevations_deg {
+        let mu = elev_deg.to_radians().sin();
+        let got = trans.sample(&atm, 1.0, mu as f32);
+        let want = reference::transmittance_reference_4096(&atm, 1.0, mu);
+        let got_no = trans_no_oz.sample(&no_ozone, 1.0, mu as f32);
+        for c in 0..3 {
+            max_err_4096 = max_err_4096.max((f64::from(got[c]) - want[c]).abs());
+            assert!(
+                (f64::from(got[c]) - want[c]).abs() <= 1.0e-3,
+                "TW-2 elev={elev_deg} ch={c}: got={got:?} vs 4096-step={want:?}"
+            );
+            assert!(got[c] < prev[c], "TW-2 non-monotone at elev={elev_deg} ch={c}");
+        }
+        prev = got;
+        if (elev_deg - 2.0).abs() < 1.0e-6 {
+            b_over_r_2deg = f64::from(got[2] / got[0]);
+        }
+        if (elev_deg - 5.0).abs() < 1.0e-6 {
+            g_over_b_5deg_oz = f64::from(got[1] / got[2]);
+            g_over_b_5deg_no = f64::from(got_no[1] / got_no[2]);
+        }
+    }
+
+    assert!(
+        (b_over_r_2deg - 0.019).abs() <= 0.003,
+        "TW-2 B/R at 2 deg = {b_over_r_2deg:.4}, expected 0.019 +/- 0.003"
+    );
+    let ozone_shift_pct = 100.0 * (g_over_b_5deg_no - g_over_b_5deg_oz) / g_over_b_5deg_oz;
+    assert!(
+        (22.0..=26.0).contains(&ozone_shift_pct),
+        "TW-2 ozone G/B shift at 5 deg = {ozone_shift_pct:.2}% (with={g_over_b_5deg_oz:.3}, without={g_over_b_5deg_no:.3})"
+    );
+    // Paired failing control (`no ozone`): wrong G/B at 5 deg exceeds 5 % tolerance.
+    let no_oz_err_pct = 100.0 * (g_over_b_5deg_no - g_over_b_5deg_oz).abs() / g_over_b_5deg_oz;
+    assert!(no_oz_err_pct > 5.0, "TW-2 control must fail <= 5 % G/B check");
+
+    eprintln!(
+        "TW-2 transmittance: max_err_vs_4096={max_err_4096:.3e}, B/R@2deg={b_over_r_2deg:.4}, \
+         G/B@5deg with_oz={g_over_b_5deg_oz:.3} without_oz={g_over_b_5deg_no:.3} (shift={ozone_shift_pct:.2}%)"
+    );
+}

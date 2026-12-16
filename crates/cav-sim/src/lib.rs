@@ -51,6 +51,7 @@ pub mod materials;
 pub mod mosaic;
 pub mod motion;
 pub mod motion_tree;
+pub mod night_sky;
 pub mod noise;
 pub mod orientation;
 pub mod paths;
@@ -88,6 +89,7 @@ pub use materials::{
 };
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
+pub use night_sky::NightSkySpec;
 pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
