@@ -67,6 +67,8 @@ fn empty_world_spec(materials: Vec<MaterialSpec>) -> WorldSpec {
         lod: Default::default(),
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     }
 }
 

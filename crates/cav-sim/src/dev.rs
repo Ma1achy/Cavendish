@@ -671,6 +671,8 @@ pub fn world_box() -> SceneSpec {
             base: crate::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
             recipe: None,
+            prefabs: std::collections::BTreeMap::new(),
+            instances: Vec::new(),
         }),
         ..SceneSpec::room()
     }
@@ -757,6 +759,8 @@ pub fn stress_1e10() -> SceneSpec {
             base: crate::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
             recipe: None,
+            prefabs: std::collections::BTreeMap::new(),
+            instances: Vec::new(),
         }),
         ..SceneSpec::room()
     }
@@ -925,6 +929,8 @@ pub fn thin3d() -> SceneSpec {
             lod: crate::world::LodSpec::default(),
             base: crate::world::BaseSpec::Patch,
             recipe: Some(RecipeSpec { version: cav_core::recipe::RECIPE_VERSION, seed: 1, layers }),
+            prefabs: std::collections::BTreeMap::new(),
+            instances: Vec::new(),
         }),
         ..SceneSpec::room()
     }
@@ -984,6 +990,8 @@ pub fn plane() -> SceneSpec {
             base: crate::world::BaseSpec::Plane { surface: 0.0, density: 2000.0, thickness: 8.0 },
             hills_frame: [0.0; 2],
             recipe: None,
+            prefabs: std::collections::BTreeMap::new(),
+            instances: Vec::new(),
         }),
         ..SceneSpec::room()
     }
@@ -1031,6 +1039,8 @@ pub fn planet() -> SceneSpec {
             },
             hills_frame: [0.0; 2],
             recipe: None,
+            prefabs: std::collections::BTreeMap::new(),
+            instances: Vec::new(),
         }),
         ..SceneSpec::room()
     }
