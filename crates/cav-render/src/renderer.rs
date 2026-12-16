@@ -1834,9 +1834,11 @@ impl Renderer {
             clouds_lock.encode_c2(
                 gpu,
                 &mut encoder,
+                camera,
                 target.size,
                 &target.resolved_depth_view,
                 aerial_bg,
+                self.world.aerial_layout(),
                 scene_comp_view,
                 hdr_samples,
                 active_hdr.is_none() && look.daylight,

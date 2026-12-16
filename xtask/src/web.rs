@@ -61,7 +61,7 @@ pub fn tier(root: &Path) -> Result<(), String> {
 
 /// The renderer's WGSL modules as the page makes them: a module of several files is the files
 /// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
-const WGSL_MODULES: [(&str, &[&str]); 17] = [
+const WGSL_MODULES: [(&str, &[&str]); 20] = [
     ("shaders", &["shaders.wgsl"]),
     ("rig", &["rig.wgsl"]),
     ("depth_resolve", &["depth_resolve.wgsl"]),
@@ -87,8 +87,11 @@ const WGSL_MODULES: [(&str, &[&str]); 17] = [
     ("exposure", &["exposure.wgsl"]),
     ("atmosphere", &["atmosphere.wgsl"]),
     ("sky", &["tone.wgsl", "clouds_c1.wgsl", "sky.wgsl"]),
-    ("clouds_march", &["tone.wgsl", "aerial.wgsl", "clouds_march.wgsl"]),
+    ("clouds_march", &["tone.wgsl", "aerial.wgsl", "clouds_common.wgsl", "clouds_march.wgsl"]),
     ("clouds_composite", &["tone.wgsl", "clouds_composite.wgsl"]),
+    ("clouds_dome_march", &["tone.wgsl", "clouds_common.wgsl", "clouds_dome_march.wgsl"]),
+    ("clouds_dome_composite", &["tone.wgsl", "aerial.wgsl", "clouds_dome_composite.wgsl"]),
+    ("clouds_reproject", &["tone.wgsl", "aerial.wgsl", "clouds_common.wgsl", "clouds_reproject.wgsl"]),
     ("bloom", &["bloom.wgsl"]),
     ("hdr", &["tone.wgsl", "exposure.wgsl", "hdr.wgsl"]),
     ("emitter_splat", &["tone.wgsl", "exposure.wgsl", "emitter_splat.wgsl"]),
