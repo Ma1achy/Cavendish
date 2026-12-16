@@ -167,7 +167,7 @@ pub fn capture_lost() -> bool {
 /// browser's frames. If it cannot start, the reason replaces the canvas on the page.
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
-    if serve_if_worker() {
+    if crate::audio::serve_if_worklet() || serve_if_worker() {
         return;
     }
     match Remote::start() {
