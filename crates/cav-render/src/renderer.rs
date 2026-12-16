@@ -1668,20 +1668,23 @@ impl Renderer {
                 Some((w.to_cloud_spec(), w.to_cloud_wind_profile(scene.wind.as_ref())))
             }
         });
-        let (clouds_prepared, clouds_prep_bytes) = clouds_lock.prepare(
-            gpu,
-            self.sky.clouds_layout(),
-            self.world.aerial_layout(),
-            look.clouds,
-            weather_clouds.as_ref().map(|(s, w)| (s, w)),
-            &clouds_atm,
-            time,
-            camera,
-            target.size,
-            clouds_obs_h,
-            sun_direction,
-            clouds_exposure,
-        );
+        let (clouds_prepared, clouds_prep_bytes, clouds_prep_passes, clouds_prep_dispatches) = clouds_lock
+            .prepare(
+                gpu,
+                self.sky.clouds_layout(),
+                self.world.aerial_layout(),
+                &mut encoder,
+                look.clouds,
+                weather_clouds.as_ref().map(|(s, w)| (s, w)),
+                &clouds_atm,
+                time,
+                camera,
+                target.size,
+                clouds_obs_h,
+                sun_direction,
+                clouds_exposure,
+                &mut timing,
+            );
         let c2_active = clouds_prepared.as_ref().is_some_and(|cp| cp.c2_active);
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
@@ -1697,7 +1700,7 @@ impl Renderer {
             if let Some(draw) = world_draw {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 let cloud_shadow_res =
-                    clouds_prepared.as_ref().map(|cp| (cp.coverage_view, cp.shadow_uniform));
+                    clouds_prepared.as_ref().map(|cp| (cp.coverage_view, cp.shadow_uniform, cp.resource_gen));
                 world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
             }
             let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
@@ -2004,9 +2007,15 @@ impl Renderer {
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
         // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional hdr (resolve + splat + bloom + final)
-        let passes = sky_compute_passes + u64::from(has_cull) + 2 + clouds_passes + haze_passes + hdr_passes;
+        let passes = sky_compute_passes
+            + clouds_prep_passes
+            + u64::from(has_cull)
+            + 2
+            + clouds_passes
+            + haze_passes
+            + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
-        let dispatches = u64::from(has_cull) + hdr_dispatches;
+        let dispatches = clouds_prep_dispatches + u64::from(has_cull) + hdr_dispatches;
         if dispatches > 0 {
             cav_prof::count!(work, "gpu.dispatches", dispatches);
         }

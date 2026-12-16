@@ -18,9 +18,10 @@
 use bytemuck::{Pod, Zeroable};
 use cav_core::atmosphere::Atmosphere;
 use cav_core::clouds::{
-    CLOUD_EROSION_SIDE, CLOUD_MAX_FINE_STEPS, CLOUD_SHAPE_SIDE, CLOUD_TILE_SIDE, CloudC1Cpu, CloudC2Cpu,
-    CloudControl, CloudSpec, CloudWindProfile, MIN_SHADOW_SUN_Z, build_weather_map,
-    canonical_erosion_noise_32, canonical_shape_noise_128,
+    CLOUD_EROSION_SIDE, CLOUD_MAX_FINE_STEPS, CLOUD_SHADOW_MAP_SIDE, CLOUD_SHADOW_MAP_STEPS,
+    CLOUD_SHAPE_SIDE, CLOUD_TILE_SIDE, CloudC1Cpu, CloudC2Cpu, CloudControl, CloudShadowMapCpu, CloudSpec,
+    CloudWindProfile, MIN_SHADOW_SUN_Z, build_weather_map, canonical_erosion_noise_32,
+    canonical_shape_noise_128,
 };
 use cav_core::time::Time;
 use cav_gpu::{Gpu, wgpu};
@@ -44,6 +45,9 @@ pub const CLOUD_EROSION_BYTES: u64 =
 
 /// Exact byte size of the `256 × 256` `Rgba8Unorm` C2 weather map (`256 KiB`).
 pub const CLOUD_WEATHER_BYTES: u64 = (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE * 4) as u64;
+
+/// Exact byte size of the `256 × 256` `R32Float` C2 2-D cloud transmittance map (`256 KiB`).
+pub const CLOUD_SHADOW_MAP_BYTES: u64 = (CLOUD_SHADOW_MAP_SIDE * CLOUD_SHADOW_MAP_SIDE * 4) as u64;
 
 /// Cloud rendering rung (`TASK-S21-34` C1 2-D shell vs `TASK-S21-35` C2 3-D volumetric voxel DDA).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,7 +74,7 @@ pub fn shadow_source() -> &'static str {
 }
 
 /// WGSL source for C2 half-resolution volumetric cloud march (`tone.wgsl` + `aerial.wgsl` +
-/// `clouds_march.wgsl`).
+/// `clouds_density.wgsl` + `clouds_march.wgsl`).
 #[must_use]
 pub const fn march_shader_source() -> &'static str {
     concat!(
@@ -78,8 +82,17 @@ pub const fn march_shader_source() -> &'static str {
         "\n",
         include_str!("aerial.wgsl"),
         "\n",
+        include_str!("clouds_density.wgsl"),
+        "\n",
         include_str!("clouds_march.wgsl")
     )
+}
+
+/// WGSL source for the C2 world-snapped `256 × 256` `R32Float` volumetric cloud transmittance map
+/// compute pass (`clouds_density.wgsl` + `clouds_shadow_map.wgsl`).
+#[must_use]
+pub const fn shadow_map_shader_source() -> &'static str {
+    concat!(include_str!("clouds_density.wgsl"), "\n", include_str!("clouds_shadow_map.wgsl"))
 }
 
 /// WGSL source for C2 depth-aware bilateral upsample & composite (`tone.wgsl` +
@@ -152,13 +165,15 @@ impl CloudC1Uniform {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct CloudShadowUniform {
-    /// `[enabled (1u or 0u), ignore_sun_elevation (1u or 0u), tile_side (256u), 0u]`.
+    /// `[enabled (1u or 0u), flags (bit 0 = ignore_sun_elev, bit 1 = shadow_on_lamps), tile_side (256u), mode (0u = C1, 1u = C2)]`.
     pub params: [u32; 4],
-    /// `[target_wrapped_x, target_wrapped_y, cell_size_m, z_cloud_rel_m]`.
+    /// C1 (`mode 0`): `[target_wrapped_x, target_wrapped_y, cell_size_m, z_cloud_rel_m]`.
+    /// C2 (`mode 1`): `[origin_rel_x, origin_rel_y, texel_m, z_top_rel_m]`.
     pub grid: [f32; 4],
     /// `[sun_dir.x, sun_dir.y, sun_dir.z, optical_depth_max]`.
     pub sun_tau: [f32; 4],
-    /// `[g_eff, min_sun_z, 0.0, 0.0]`.
+    /// C1 (`mode 0`): `[g_eff, min_sun_z, 0.0, 0.0]`.
+    /// C2 (`mode 1`): `[0.0, min_sun_z, ground_rel_z_m, thickness_m]`.
     pub trans: [f32; 4],
 }
 
@@ -169,14 +184,18 @@ impl CloudShadowUniform {
         Self { params: [0; 4], grid: [0.0; 4], sun_tau: [0.0; 4], trans: [0.0; 4] }
     }
 
-    /// Lowers a [`CloudC1Cpu`] twin into [`CloudShadowUniform`].
+    /// Lowers a [`CloudC1Cpu`] twin into [`CloudShadowUniform`] (mode `0u`).
     #[must_use]
-    pub const fn of(cpu: &CloudC1Cpu) -> Self {
+    pub const fn of(cpu: &CloudC1Cpu, control: CloudControl) -> Self {
         if !cpu.enabled {
             return Self::off();
         }
+        let mut flags = if cpu.ignore_sun_elevation { 1 } else { 0 };
+        if matches!(control, CloudControl::ShadowOnLampLight) {
+            flags |= 2;
+        }
         Self {
-            params: [1, if cpu.ignore_sun_elevation { 1 } else { 0 }, CLOUD_TILE_SIDE, 0],
+            params: [1, flags, CLOUD_TILE_SIDE, 0],
             grid: [
                 cpu.target_wrapped_xy[0],
                 cpu.target_wrapped_xy[1],
@@ -185,6 +204,59 @@ impl CloudShadowUniform {
             ],
             sun_tau: [cpu.sun_dir[0], cpu.sun_dir[1], cpu.sun_dir[2], cpu.optical_depth_max],
             trans: [cpu.g_eff, MIN_SHADOW_SUN_Z, 0.0, 0.0],
+        }
+    }
+
+    /// Lowers a [`CloudShadowMapCpu`] twin into [`CloudShadowUniform`] (mode `1u`).
+    #[must_use]
+    pub const fn of_c2(map: &CloudShadowMapCpu) -> Self {
+        if !map.enabled {
+            return Self::off();
+        }
+        let mut flags = if map.ignore_sun_elevation { 1 } else { 0 };
+        if map.shadow_on_lamps {
+            flags |= 2;
+        }
+        Self {
+            params: [1, flags, map.side, 1],
+            grid: [
+                map.origin_rel_xy[0],
+                map.origin_rel_xy[1],
+                map.texel_m,
+                map.ground_rel_z_m + map.base_altitude_m + map.thickness_m,
+            ],
+            sun_tau: [map.sun_dir[0], map.sun_dir[1], map.sun_dir[2], 0.0],
+            trans: [0.0, MIN_SHADOW_SUN_Z, map.ground_rel_z_m, map.thickness_m],
+        }
+    }
+}
+
+/// 48-byte uniform block bound at `@group(1) @binding(0)` of `clouds_shadow_map.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct CloudShadowMapUniform {
+    /// `[shadow_origin_wrapped_u, shadow_origin_wrapped_v, texel_m, min_sun_z]`.
+    pub origin_grid: [f32; 4],
+    /// `[sun_u, sun_v, sun_z, 0.0]`.
+    pub sun_uvz: [f32; 4],
+    /// `[map_side (256u), steps (24u), flags (bit 0 = enabled, bit 1 = ignore_sun_elev), 0u]`.
+    pub counts: [u32; 4],
+}
+
+impl CloudShadowMapUniform {
+    /// Lowers [`CloudShadowMapCpu`] into [`CloudShadowMapUniform`].
+    #[must_use]
+    pub const fn of(map: &CloudShadowMapCpu) -> Self {
+        let flags = (if map.enabled { 1 } else { 0 }) | (if map.ignore_sun_elevation { 2 } else { 0 });
+        Self {
+            origin_grid: [
+                map.shadow_origin_wrapped_uv[0],
+                map.shadow_origin_wrapped_uv[1],
+                map.texel_m,
+                MIN_SHADOW_SUN_Z,
+            ],
+            sun_uvz: [map.sun_uvz[0], map.sun_uvz[1], map.sun_uvz[2], 0.0],
+            counts: [map.side, CLOUD_SHADOW_MAP_STEPS, flags, 0],
         }
     }
 }
@@ -459,17 +531,48 @@ impl CloudsC2Scratch {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct ShadowMapCacheKey {
+    weather: TileKey,
+    shadow_map_u: CloudShadowMapUniform,
+    shell: [u32; 4],
+    pitch_dom: [u32; 4],
+    basis_xy: [u32; 2],
+    shear_ext: [u32; 4],
+    boil: [u32; 4],
+    counts_xy: [u32; 2],
+}
+
+impl ShadowMapCacheKey {
+    fn of(weather: &TileKey, shadow_map_u: &CloudShadowMapUniform, march_u: &CloudC2Uniform) -> Self {
+        Self {
+            weather: weather.clone(),
+            shadow_map_u: *shadow_map_u,
+            shell: march_u.shell.map(f32::to_bits),
+            pitch_dom: march_u.pitch_dom.map(f32::to_bits),
+            basis_xy: [march_u.basis_orig[0].to_bits(), march_u.basis_orig[1].to_bits()],
+            shear_ext: march_u.shear_ext.map(f32::to_bits),
+            boil: march_u.boil.map(f32::to_bits),
+            counts_xy: [march_u.counts[0], march_u.counts[1]],
+        }
+    }
+}
+
 struct CloudsC2Resources {
     _shape_tex: TrackedTexture,
     _erosion_tex: TrackedTexture,
     weather_tex: TrackedTexture,
-    weather_view: wgpu::TextureView,
+    shadow_map_tex: TrackedTexture,
+    shadow_map_view: wgpu::TextureView,
     march_uniform: TrackedBuffer,
     shadow_uniform: TrackedBuffer,
+    shadow_map_uniform: TrackedBuffer,
     comp_uniform: TrackedBuffer,
     march_bg_0: wgpu::BindGroup,
     march_depth_layout: wgpu::BindGroupLayout,
     march_pipeline: wgpu::RenderPipeline,
+    shadow_map_bg_1: wgpu::BindGroup,
+    shadow_map_pipeline: wgpu::ComputePipeline,
     comp_layout: wgpu::BindGroupLayout,
     comp_display: wgpu::RenderPipeline,
     comp_hdr: Option<(u32, wgpu::RenderPipeline)>,
@@ -479,6 +582,8 @@ struct CloudsC2Resources {
     last_weather_key: Option<TileKey>,
     last_march_uniform: Option<CloudC2Uniform>,
     last_shadow_uniform: Option<CloudShadowUniform>,
+    last_shadow_map_uniform: Option<CloudShadowMapUniform>,
+    last_shadow_map_key: Option<ShadowMapCacheKey>,
     last_comp_uniform: Option<CloudCompositeUniform>,
 }
 
@@ -586,6 +691,28 @@ impl CloudsC2Resources {
         );
         let weather_view = weather_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let shadow_map_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("clouds c2 shadow map 256"),
+                size: wgpu::Extent3d {
+                    width: CLOUD_SHADOW_MAP_SIDE,
+                    height: CLOUD_SHADOW_MAP_SIDE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+        );
+        let shadow_map_view = shadow_map_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let march_uniform = tracked::buffer(
             gpu,
             K::Globals,
@@ -600,6 +727,13 @@ impl CloudsC2Resources {
             size_of::<CloudShadowUniform>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
+        let shadow_map_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "clouds c2 shadow map uniform",
+            size_of::<CloudShadowMapUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         let comp_uniform = tracked::buffer(
             gpu,
             K::Globals,
@@ -608,12 +742,13 @@ impl CloudsC2Resources {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
 
+        let march_vis = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let march_layout_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clouds c2 march 0"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: march_vis,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -623,7 +758,7 @@ impl CloudsC2Resources {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: march_vis,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D3,
@@ -633,7 +768,7 @@ impl CloudsC2Resources {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: march_vis,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D3,
@@ -643,7 +778,7 @@ impl CloudsC2Resources {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: march_vis,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -757,6 +892,60 @@ impl CloudsC2Resources {
                 },
             ],
         });
+        let shadow_map_layout_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clouds c2 shadow map 1"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<CloudShadowMapUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let shadow_map_bg_1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds c2 shadow map 1"),
+            layout: &shadow_map_layout_1,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: shadow_map_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_map_view),
+                },
+            ],
+        });
+        let shadow_map_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds c2 shadow map"),
+            source: wgpu::ShaderSource::Wgsl(shadow_map_shader_source().into()),
+        });
+        let shadow_map_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clouds c2 shadow map"),
+            bind_group_layouts: &[Some(&march_layout_0), Some(&shadow_map_layout_1)],
+            immediate_size: 0,
+        });
+        let shadow_map_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("clouds c2 shadow map"),
+            layout: Some(&shadow_map_pipeline_layout),
+            module: &shadow_map_module,
+            entry_point: Some("cs_cloud_shadow_map"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         let comp_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("clouds c2 composite"),
             source: wgpu::ShaderSource::Wgsl(composite_shader_source().into()),
@@ -773,13 +962,17 @@ impl CloudsC2Resources {
             _shape_tex: shape_tex,
             _erosion_tex: erosion_tex,
             weather_tex,
-            weather_view,
+            shadow_map_tex,
+            shadow_map_view,
             march_uniform,
             shadow_uniform,
+            shadow_map_uniform,
             comp_uniform,
             march_bg_0,
             march_depth_layout,
             march_pipeline,
+            shadow_map_bg_1,
+            shadow_map_pipeline,
             comp_layout,
             comp_display,
             comp_hdr: None,
@@ -789,6 +982,8 @@ impl CloudsC2Resources {
             last_weather_key: None,
             last_march_uniform: None,
             last_shadow_uniform: None,
+            last_shadow_map_uniform: None,
+            last_shadow_map_key: None,
             last_comp_uniform: None,
         }
     }
@@ -798,8 +993,10 @@ impl CloudsC2Resources {
         CLOUD_SHAPE_BYTES
             + CLOUD_EROSION_BYTES
             + self.weather_tex.byte_size()
+            + self.shadow_map_tex.byte_size()
             + self.march_uniform.size()
             + self.shadow_uniform.size()
+            + self.shadow_map_uniform.size()
             + self.comp_uniform.size()
             + scratch_bytes
     }
@@ -871,6 +1068,7 @@ pub struct CloudsGpu {
     pub test_tile_override: Option<Vec<u8>>,
     resources: Option<CloudsGpuResources>,
     c2_resources: Option<CloudsC2Resources>,
+    resource_gen: u64,
 }
 
 impl std::fmt::Debug for CloudsGpu {
@@ -892,6 +1090,7 @@ pub(crate) struct CloudsPrepared<'a> {
     pub(crate) coverage_view: &'a wgpu::TextureView,
     pub(crate) shadow_uniform: &'a TrackedBuffer,
     pub(crate) c2_active: bool,
+    pub(crate) resource_gen: u64,
 }
 
 impl CloudsGpu {
@@ -950,14 +1149,26 @@ impl CloudsGpu {
         crate::hdr::read_rgba16float_rgb(gpu, s.tex.raw()).map(Some)
     }
 
-    /// Prepares GPU coverage/weather/noise textures and uniforms for the current frame, returning
-    /// `None` (`0 B` allocated if not yet created) when clouds are off or `coverage == 0.0`.
+    /// Reads back the `256 × 256` `R32Float` C2 2-D cloud transmittance map (`exp(-τ)` values, rows
+    /// top to bottom) when allocated (waits for GPU: tests only).
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    pub fn read_c2_shadow_map(&self, gpu: &Gpu) -> Result<Option<Vec<f32>>, String> {
+        let Some(c2) = self.c2_resources.as_ref() else { return Ok(None) };
+        gpu.read_r32float(c2.shadow_map_tex.raw()).map(Some)
+    }
+
+    /// Prepares GPU coverage/weather/noise textures and uniforms for the current frame, dispatching
+    /// the C2 world-snapped cloud shadow map compute pass when active. Returns `(prepared,
+    /// bytes_uploaded, compute_passes, dispatches)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare<'a>(
         &'a mut self,
         gpu: &Gpu,
         sky_layout: &wgpu::BindGroupLayout,
         aerial_layout: &wgpu::BindGroupLayout,
+        encoder: &mut wgpu::CommandEncoder,
         want_clouds: bool,
         weather_override: Option<(&CloudSpec, &CloudWindProfile)>,
         atm: &Atmosphere,
@@ -967,7 +1178,8 @@ impl CloudsGpu {
         observer_height_m: f32,
         sun_direction: [f32; 3],
         exposure_scale: f32,
-    ) -> (Option<CloudsPrepared<'a>>, u64) {
+        timing: &mut FrameTiming<'_>,
+    ) -> (Option<CloudsPrepared<'a>>, u64, u64, u64) {
         let (spec, wind) = match weather_override {
             Some((s, w)) => (s, w),
             None => (&self.spec, &self.wind),
@@ -978,7 +1190,7 @@ impl CloudsGpu {
             .as_ref()
             .is_some_and(|v| v.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize);
         if self.rung == CloudRung::Off || !active_look || (!spec.is_active() && !has_override) {
-            return (None, 0);
+            return (None, 0, 0, 0);
         }
 
         let camera_world_xy = [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y];
@@ -1017,8 +1229,9 @@ impl CloudsGpu {
             );
             let mut uploaded = 0u64;
             if self.c2_resources.is_none() {
-                cav_prof::count!(work, "gpu.buffers_created", 6);
+                cav_prof::count!(work, "gpu.buffers_created", 8);
                 self.c2_resources = Some(CloudsC2Resources::new(gpu, aerial_layout));
+                self.resource_gen = self.resource_gen.wrapping_add(1);
                 uploaded += CLOUD_SHAPE_BYTES + CLOUD_EROSION_BYTES;
             }
             let c2 = self.c2_resources.as_mut().expect("allocated above");
@@ -1045,7 +1258,7 @@ impl CloudsGpu {
                         depth_or_array_layers: 1,
                     },
                 );
-                c2.last_weather_key = Some(weather_key);
+                c2.last_weather_key = Some(weather_key.clone());
                 uploaded += bytes.len() as u64;
             }
 
@@ -1056,26 +1269,57 @@ impl CloudsGpu {
                 uploaded += size_of::<CloudC2Uniform>() as u64;
             }
 
-            let shadow_u = CloudShadowUniform::of(&cpu_c1);
+            let shadow_map_cpu =
+                CloudShadowMapCpu::build(spec, &cpu_c2, camera_world_xy, target_world, self.control);
+            let shadow_u = CloudShadowUniform::of_c2(&shadow_map_cpu);
             if c2.last_shadow_uniform != Some(shadow_u) {
                 tracked::write_buffer(gpu, &c2.shadow_uniform, 0, bytemuck::bytes_of(&shadow_u));
                 c2.last_shadow_uniform = Some(shadow_u);
                 uploaded += size_of::<CloudShadowUniform>() as u64;
             }
 
+            let shadow_map_u = CloudShadowMapUniform::of(&shadow_map_cpu);
+            if c2.last_shadow_map_uniform != Some(shadow_map_u) {
+                tracked::write_buffer(gpu, &c2.shadow_map_uniform, 0, bytemuck::bytes_of(&shadow_map_u));
+                c2.last_shadow_map_uniform = Some(shadow_map_u);
+                uploaded += size_of::<CloudShadowMapUniform>() as u64;
+            }
+
+            let mut compute_passes = 0u64;
+            let mut dispatches = 0u64;
+            let shadow_map_key = ShadowMapCacheKey::of(&weather_key, &shadow_map_u, &march_u);
+            if c2.last_shadow_map_key.as_ref() != Some(&shadow_map_key) {
+                let groups = CLOUD_SHADOW_MAP_SIDE.div_ceil(8);
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("clouds shadow map"),
+                    timestamp_writes: timing.compute_writes("gpu.clouds.shadow"),
+                });
+                cpass.set_pipeline(&c2.shadow_map_pipeline);
+                cpass.set_bind_group(0, &c2.march_bg_0, &[]);
+                cpass.set_bind_group(1, &c2.shadow_map_bg_1, &[]);
+                cpass.dispatch_workgroups(groups, groups, 1);
+                c2.last_shadow_map_key = Some(shadow_map_key);
+                compute_passes = 1;
+                dispatches = 1;
+            }
+
             return (
                 Some(CloudsPrepared {
                     sky_bind_group: None,
-                    coverage_view: &c2.weather_view,
+                    coverage_view: &c2.shadow_map_view,
                     shadow_uniform: &c2.shadow_uniform,
                     c2_active: true,
+                    resource_gen: self.resource_gen,
                 }),
                 uploaded,
+                compute_passes,
+                dispatches,
             );
         }
 
         if self.resources.is_none() {
             cav_prof::count!(work, "gpu.buffers_created", 2);
+            self.resource_gen = self.resource_gen.wrapping_add(1);
             let coverage_tex = tracked::texture(
                 gpu,
                 K::Other,
@@ -1172,7 +1416,7 @@ impl CloudsGpu {
             uploaded += size_of::<CloudC1Uniform>() as u64;
         }
 
-        let shadow_u = CloudShadowUniform::of(&cpu_c1);
+        let shadow_u = CloudShadowUniform::of(&cpu_c1, self.control);
         if res.last_shadow_uniform != Some(shadow_u) {
             tracked::write_buffer(gpu, &res.shadow_uniform, 0, bytemuck::bytes_of(&shadow_u));
             res.last_shadow_uniform = Some(shadow_u);
@@ -1185,8 +1429,11 @@ impl CloudsGpu {
                 coverage_view: &res.coverage_view,
                 shadow_uniform: &res.shadow_uniform,
                 c2_active: false,
+                resource_gen: self.resource_gen,
             }),
             uploaded,
+            0,
+            0,
         )
     }
 
@@ -1352,27 +1599,35 @@ mod tests {
         assert!(count_texture_fetches(&with_extra) > 1);
     }
 
-    /// `C2-4`: C2 march & composite WGSL shaders validate in `naga`, use core WebGPU `textureLoad`
-    /// only (`0` `textureSample`), and match Rust uniform sizes & constants.
+    /// `C2-4` & `CS-4`: C2 march, shadow-map, & composite WGSL shaders validate in `naga`, use core
+    /// WebGPU `textureLoad` only (`0` `textureSample`), and match Rust uniform sizes & constants.
     #[test]
     fn c2_wgsl_validates_in_naga_and_matches_rust_constants() {
         assert_eq!(size_of::<CloudC2Uniform>(), 288);
         assert_eq!(size_of::<CloudCompositeUniform>(), 16);
+        assert_eq!(size_of::<CloudShadowMapUniform>(), 48);
 
         let march_src = march_shader_source();
         let comp_src = composite_shader_source();
+        let shadow_map_src = shadow_map_shader_source();
         assert_eq!(validate_wgsl(march_src), Ok(()));
         assert_eq!(validate_wgsl(comp_src), Ok(()));
+        assert_eq!(validate_wgsl(shadow_map_src), Ok(()));
         assert_eq!(march_src.matches("textureSample").count(), 0, "core WebGPU only");
         assert_eq!(comp_src.matches("textureSample").count(), 0, "core WebGPU only");
+        assert_eq!(shadow_map_src.matches("textureSample").count(), 0, "core WebGPU only");
 
-        let march_only = include_str!("clouds_march.wgsl");
-        assert!(march_only.contains(&format!("const C2_SHAPE_SIDE: i32 = {CLOUD_SHAPE_SIDE};")));
-        assert!(march_only.contains(&format!("const C2_EROSION_SIDE: i32 = {CLOUD_EROSION_SIDE};")));
-        assert!(march_only.contains(&format!("const C2_WEATHER_SIDE: i32 = {CLOUD_TILE_SIDE};")));
+        let density_only = include_str!("clouds_density.wgsl");
+        assert!(density_only.contains(&format!("const C2_SHAPE_SIDE: i32 = {CLOUD_SHAPE_SIDE};")));
+        assert!(density_only.contains(&format!("const C2_EROSION_SIDE: i32 = {CLOUD_EROSION_SIDE};")));
+        assert!(density_only.contains(&format!("const C2_WEATHER_SIDE: i32 = {CLOUD_TILE_SIDE};")));
 
         // Paired failing control: removing `aerial.wgsl` leaves `aerial_is_on` unresolved.
         let without_aerial = march_src.replace(include_str!("aerial.wgsl"), "");
         assert!(validate_wgsl(&without_aerial).is_err());
+
+        // Paired failing control: removing `clouds_density.wgsl` leaves `c2_sample_cheap` unresolved.
+        let without_density = shadow_map_src.replace(density_only, "");
+        assert!(validate_wgsl(&without_density).is_err());
     }
 }
