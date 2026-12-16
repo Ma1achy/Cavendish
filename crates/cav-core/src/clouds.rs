@@ -2024,7 +2024,7 @@ impl CloudC2Cpu {
         let max_dist = t_max.min(CLOUD_MAX_MARCH_DISTANCE_M);
         let Some((t_enter, t_exit)) = intersect_cloud_shell(
             self.ground_radius_m,
-            self.observer_height_m,
+            (self.observer_height_m + ro_eye_rel[2]).max(0.0),
             self.base_altitude_m,
             self.base_altitude_m + self.thickness_m,
             rd[2],
@@ -2738,7 +2738,8 @@ mod tests {
         assert_eq!(res_a.0.map(f32::to_bits), res_b.0.map(f32::to_bits));
         assert_eq!(res_a.1.to_bits(), res_b.1.to_bits());
 
-        // Pop-free boiling on stationary voxel cell vs binary threshold control.
+        // Pop-free boiling over 60 s at 1 s steps (both stationary cell and marched ray luminance)
+        // vs binary threshold control.
         let calm = CloudWindProfile::calm();
         let mut cell_uvz = None;
         for iu in 0..64 {
@@ -2758,9 +2759,21 @@ mod tests {
             }
         }
         let p_cell = cell_uvz.expect("edge cloud cell must exist");
+        let ray_edge = [
+            p_cell[0] - c_42_a.origin_wrapped_uv[0],
+            p_cell[1] - c_42_a.origin_wrapped_uv[1],
+            p_cell[2] - c_42_a.observer_height_m,
+        ];
+        let re_len =
+            (ray_edge[0] * ray_edge[0] + ray_edge[1] * ray_edge[1] + ray_edge[2] * ray_edge[2]).sqrt();
+        let rd_edge = ray_edge.map(|v| v / re_len);
+        let sky_bg = [0.22_f32, 0.36, 0.62];
+
         let mut prev_t: Option<f32> = None;
+        let mut prev_lum: Option<f32> = None;
         let mut max_pop_step = 0.0_f32;
-        for sec in 0..30u32 {
+        let mut max_lum_step = 0.0_f32;
+        for sec in 0..=60u32 {
             let cpu_t = CloudC2Cpu::build(
                 &spec,
                 &calm,
@@ -2780,8 +2793,17 @@ mod tests {
                 max_pop_step = max_pop_step.max((trans - pt).abs());
             }
             prev_t = Some(trans);
+
+            let (l_c, t_c, _) = cpu_t.march_ray([0.0; 3], rd_edge, 45_000.0);
+            let rgb = [l_c[0] + t_c * sky_bg[0], l_c[1] + t_c * sky_bg[1], l_c[2] + t_c * sky_bg[2]];
+            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            if let Some(pl) = prev_lum {
+                max_lum_step = max_lum_step.max(((lum - pl) / pl.max(1.0e-4)).abs());
+            }
+            prev_lum = Some(lum);
         }
         assert!(max_pop_step <= 0.03, "continuous voxel boiling step {max_pop_step:.4} must be <= 0.03");
+        assert!(max_lum_step <= 0.03, "60 s 1 Hz marched luminance step {max_lum_step:.4} must be <= 0.03");
 
         // Paired failing control: BinaryVoxelPop produces > 0.25 single-step pop across boiling.
         let mut max_bin_pop = 0.0_f32;

@@ -699,6 +699,66 @@ fn gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective() {
 #[test]
 fn gpu_c2_5_data_look_zero_bytes_eight_cycle_ledger_and_1080p_cost() {
     let gpu = Gpu::new().expect("GPU adapter");
+    for (label, mut scene) in
+        [("town", dev::town()), ("town-colour", dev::town_colour()), ("thin3d", dev::thin3d())]
+    {
+        scene.array.towers.clear();
+        let wf = small_world_frame(&scene);
+        let mut base_view =
+            ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        base_view.target = [0.0, 0.0, 2.0];
+        base_view.pitch = -12.0;
+        base_view.distance = 24.0;
+
+        let renderer_clean = Renderer::new(&gpu);
+        let view_data = ViewSpec { look: Some(LookSpec::data()), ..base_view.clone() };
+        let png_clean = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &view_data, Time::ZERO);
+
+        let renderer_c2 = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_c2.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.spec = CloudSpec::storm_cumulonimbus();
+        }
+        let png_data_c2 = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(png_clean, png_data_c2, "{label}: C2 data look must remain bit-identical");
+        assert_eq!(renderer_c2.clouds_bytes(), 0, "{label}: C2 data look must allocate 0 B cloud VRAM");
+
+        // Non-shaded styles keep zero cloud VRAM and match data look without clouds.
+        let beauty_no_vc = LookSpec { voxel_colour: false, ..LookSpec::beauty() };
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            let v_b = ViewSpec { style, look: Some(beauty_no_vc), ..base_view.clone() };
+            let v_d = ViewSpec { style, look: Some(LookSpec::data()), ..base_view.clone() };
+            let pb = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &v_b, Time::ZERO);
+            let pd = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &v_d, Time::ZERO);
+            assert_eq!(pb, pd, "{label} {style:?}: non-shaded draw must ignore C2 clouds");
+        }
+        assert_eq!(renderer_c2.clouds_bytes(), 0, "{label}: non-shaded draws keep 0 B");
+
+        // Cloudy beauty draw allocates C2 textures, then subsequent data draw still matches `png_clean`.
+        let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
+        let _beauty = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_beauty, Time::ZERO);
+        assert!(renderer_c2.clouds_bytes() >= 8 * 1024 * 1024);
+        let png_data_after =
+            render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(
+            png_clean, png_data_after,
+            "{label}: data look after C2 beauty draw must restore exact bytes"
+        );
+
+        // Paired failing control: `ForceOnDataLook` mutates data-look bytes and allocates > 0 B!
+        let renderer_ctrl = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_ctrl.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.spec = CloudSpec::storm_cumulonimbus();
+            cg.control = CloudControl::ForceOnDataLook;
+        }
+        let png_ctrl = render_png_at_time(&gpu, &renderer_ctrl, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_ne!(png_clean, png_ctrl, "{label}: control ForceOnDataLook must alter data-look bytes");
+        assert!(renderer_ctrl.clouds_bytes() > 0);
+    }
+
     let mut scene = dev::town();
     scene.array.towers.clear();
     let wf = small_world_frame(&scene);
@@ -706,27 +766,13 @@ fn gpu_c2_5_data_look_zero_bytes_eight_cycle_ledger_and_1080p_cost() {
     base_view.target = [0.0, 0.0, 2.0];
     base_view.pitch = -12.0;
     base_view.distance = 24.0;
-
-    let renderer_clean = Renderer::new(&gpu);
-    let view_data = ViewSpec { look: Some(LookSpec::data()), ..base_view.clone() };
-    let png_clean = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &view_data, Time::ZERO);
-
+    let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
     let renderer_c2 = Renderer::new(&gpu);
     {
         let mut cg = renderer_c2.clouds_gpu().lock().unwrap();
         cg.rung = CloudRung::VolumetricC2;
         cg.spec = CloudSpec::storm_cumulonimbus();
     }
-    let png_data_c2 = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
-    assert_eq!(png_clean, png_data_c2, "C2 data look must remain bit-identical");
-    assert_eq!(renderer_c2.clouds_bytes(), 0, "C2 data look must allocate 0 B cloud VRAM");
-
-    // Cloudy beauty draw allocates C2 textures, then subsequent data draw still matches `png_clean`.
-    let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
-    let _beauty = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_beauty, Time::ZERO);
-    assert!(renderer_c2.clouds_bytes() >= 8 * 1024 * 1024);
-    let png_data_after = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
-    assert_eq!(png_clean, png_data_after, "data look after C2 beauty draw must restore exact bytes");
 
     // 8-cycle PR-M2a & PR-M3 GPU memory ledger stability with C2 active.
     let mut samples = Vec::with_capacity(8);

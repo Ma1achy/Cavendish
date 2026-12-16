@@ -46,9 +46,23 @@ weakened after measurement.
 - **Quick tier delta:** **`+5`** (`2159 -> 2164`: `4` in `cav_core::clouds::tests`, `1` in `cav_render::clouds::tests`).
 - **GPU tier delta:** **`+2`** new C2 GPU tests in `crates/cav-render/tests/gpu_clouds.rs`.
 
-## 5. Coordinator GPU test command & GTX 1660 SUPER cost
+## 5. GTX 1660 SUPER GPU test results & measured `1080p` frame cost
 
-To run GPU verification and record `gpu.clouds.march` / `gpu.clouds.composite` frame timings at `1920 × 1080` on the GTX 1660 SUPER:
+Executed on the GTX 1660 SUPER (`CAV_GPU_TIMING=1`, `cargo nextest run --no-fail-fast --no-capture -j 1 -p cav-render --test gpu_clouds`): **`5 / 5` tests passed (`0` skipped)**:
+- `gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control` — passed (`2.21 s`)
+- `gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger` — passed (`3.41 s`)
+- `gpu_c1_5_data_look_zero_bytes_and_zero_coverage_clear_sky_identity` — passed (`4.53 s`)
+- `gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective` — passed (`5.34 s`)
+- `gpu_c2_5_data_look_zero_bytes_eight_cycle_ledger_and_1080p_cost` — passed (`5.85 s`)
+
+Measured `FrameTiming` (`gpu.clouds.march` + `gpu.clouds.composite`) on `town` with `CloudSpec::storm_cumulonimbus()` (`10.6 km` tower + anvil):
+- `640 × 360` (frame 7, ring lag from cycle 8): `march = 7.736 ms`, `composite = 0.535 ms`, `total = 8.270 ms`
+- `1920 × 1080` (frame 8, first `1080p` frame): `march = 38.894 ms`, `composite = 2.951 ms`, `total = 41.845 ms`
+- `1920 × 1080` (steady frames 9..11): **`march = 27.664..28.058 ms`, `composite = 2.800..3.422 ms`, `total = 30.658..31.087 ms`** (median steady total `30.861 ms`).
+
+*(Recorded verbatim as baseline screen-space C2 cost for `TASK-S21-36`: the full-screen half-resolution `960 × 540` march uses manual `textureLoad` trilinear interpolation across 6 cone light samples × up to 96 fine DDA steps, explaining why `TASK-S21-36` benchmarks a lat-long cloud dome / reduced-fetch scheme against the `<= 1.50 ms` interactive budget.)*
+
+Full GPU regression command:
 
 ```powershell
 powershell -NoProfile -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-35 -Cmd '$env:CAV_JOBS = "3"; $env:NEXTEST_TEST_THREADS = "3"; $env:CAV_GPU_TIMING = "1"; cargo test -p cav-render --test gpu_clouds --test gpu_sky --test gpu_sun_shadows --test gpu_daylight --test gpu_aerial --test gpu_look --test gpu_memory_ledger -- --nocapture'

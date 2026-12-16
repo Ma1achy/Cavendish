@@ -305,14 +305,14 @@ fn c2_hit_sphere(r0: f32, h0: f32, ground_r: f32, b: f32, h_shell: f32) -> vec3<
     return vec3<f32>(min(t0, t1), max(t0, t1), 1.0);
 }
 
-fn c2_intersect_shell(rd_z: f32, max_t: f32) -> vec3<f32> {
+fn c2_intersect_shell(h0_in: f32, rd_z: f32, max_t: f32) -> vec3<f32> {
     let z_base = c2.shell.x;
     let z_top = z_base + c2.shell.y;
     if z_top <= z_base || max_t <= 0.0 {
         return vec3<f32>(0.0);
     }
     let ground_r = c2.shell.z;
-    let h0 = max(c2.shell.w, 0.0);
+    let h0 = max(h0_in, 0.0);
     let r0 = ground_r + h0;
     let b = r0 * rd_z;
 
@@ -377,7 +377,10 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
     let sy = 1.0 - 2.0 * v_px;
 
     let near = c2.cam_up.w;
-    var ro = c2.eye_far.xyz;
+    // `c2.basis_orig.zw` (`origin_wrapped_uv`) and `c2.shell.w` (`observer_height_m`) already
+    // include `camera.origin + camera.eye`; keep `ro_rel = 0` in perspective and only add the
+    // camera-relative ortho pixel offset in orthographic mode.
+    var ro_rel = vec3<f32>(0.0);
     var rd = c2.cam_forward.xyz;
     var t_scene = C2_MAX_DIST_M;
     if near > 0.0 {
@@ -391,15 +394,15 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
         }
     } else {
         let far = c2.eye_far.w;
-        ro = c2.eye_far.xyz
-            + sx * c2.ortho_right.xyz * c2.ortho_right.w
+        ro_rel = sx * c2.ortho_right.xyz * c2.ortho_right.w
             + sy * c2.ortho_up.xyz * c2.ortho_up.w;
         if d_min > 0.0 {
             t_scene = clamp(far * (1.0 - 2.0 * d_min), 0.0, C2_MAX_DIST_M);
         }
     }
 
-    let hit = c2_intersect_shell(rd.z, t_scene);
+    let h0_ray = max(c2.shell.w + ro_rel.z, 0.0);
+    let hit = c2_intersect_shell(h0_ray, rd.z, t_scene);
     if hit.z < 0.5 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -408,9 +411,9 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
 
     let bu = c2.basis_orig.xy;
     let bv = vec2<f32>(-bu.y, bu.x);
-    let ro_u = ro.x * bu.x + ro.y * bu.y + c2.basis_orig.z;
-    let ro_v = ro.x * bv.x + ro.y * bv.y + c2.basis_orig.w;
-    let ro_z = c2.shell.w + ro.z;
+    let ro_u = ro_rel.x * bu.x + ro_rel.y * bu.y + c2.basis_orig.z;
+    let ro_v = ro_rel.x * bv.x + ro_rel.y * bv.y + c2.basis_orig.w;
+    let ro_z = c2.shell.w + ro_rel.z;
     let rd_u = rd.x * bu.x + rd.y * bu.y;
     let rd_v = rd.x * bv.x + rd.y * bv.y;
     let rd_z = rd.z;
