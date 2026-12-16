@@ -1122,6 +1122,7 @@ mod tests {
             ("look.weather.clouds.cloud_type", serde_json::json!("Stratus")),
             ("look.weather.precipitation_mm_h", serde_json::json!(4.5)),
             ("look.weather.ground_wetness", serde_json::json!(0.7)),
+            ("look.weather.rainbow", serde_json::json!(true)),
         ] {
             let (edited, prev) = scene.edited(path, &val).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_ne!(edited, scene, "{path} must mutate scene");

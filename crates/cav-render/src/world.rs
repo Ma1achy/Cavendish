@@ -1756,6 +1756,8 @@ struct WorldUniform {
     colour: [f32; 4],
     /// Visual-only wind sway uniforms (`sway.wgsl`, `TASK-S6-34`), all zero in the data look.
     wind: [[f32; 4]; 3],
+    /// Ground wetness BRDF (`rain.rs`, `TASK-S21-39`), all zero when dry or in the data look.
+    rain: [f32; 4],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -2961,6 +2963,10 @@ pub struct WorldGpu {
     sway_rules: Vec<[f32; 4]>,
     /// Whether `Persistent::sway_rules` currently holds non-zero rows on the GPU.
     sway_rules_uploaded: bool,
+    /// Ground wetness fraction in `[0, 1]` (`TASK-S21-39`), zero in `LookSpec::data()`.
+    ground_wetness: f32,
+    /// Test-only failing control (`RainControl::DryAlbedo`): keeps diffuse albedo dry (`1.0×`).
+    rain_dry_control: bool,
 }
 
 type CloudShadowGroupCache = ((usize, usize, usize, usize, usize), wgpu::BindGroup);
@@ -3163,6 +3169,12 @@ impl WorldGpu {
     pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
         self.wind_state = wind;
         self.sway_rules = rules;
+    }
+
+    /// Sets surface wetness fraction and `DryAlbedo` failing-control flag (`TASK-S21-39`).
+    pub fn set_rain(&mut self, ground_wetness: f32, dry_albedo_control: bool) {
+        self.ground_wetness = ground_wetness.clamp(0.0, 1.0);
+        self.rain_dry_control = dry_albedo_control;
     }
 
     /// Whether chunk meshes are made on threads of their own, natively (the application's
@@ -3467,6 +3479,8 @@ impl WorldGpu {
             wind_state: self.wind_state,
             sway_rules: std::mem::take(&mut self.sway_rules),
             sway_rules_uploaded: self.sway_rules_uploaded,
+            ground_wetness: self.ground_wetness,
+            rain_dry_control: self.rain_dry_control,
             ..Self::default()
         };
     }
@@ -5949,6 +5963,17 @@ impl WorldGpu {
         let emitter_on = look.emitter_light && has_glow;
         let vp_packed = (pixels[0].min(0xffff)) | (pixels[1].min(0xffff) << 16);
         let wind = if look.visual_sway { self.wind_state } else { crate::sway::WindFrameState::OFF };
+        let wet_on = look.key_light && look.weather.is_some() && self.ground_wetness > 0.0;
+        let rain = if wet_on {
+            [
+                self.ground_wetness.clamp(0.0, 1.0),
+                crate::rain::WET_ALBEDO_FACTOR,
+                1.0,
+                if self.rain_dry_control { 1.0 } else { 0.0 },
+            ]
+        } else {
+            [0.0; 4]
+        };
         WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
@@ -5983,6 +6008,7 @@ impl WorldGpu {
                 if emitter_on && self.use_cell_glow_scale { 1.0 } else { 0.0 },
             ],
             wind: [wind.wind0, wind.wind1, wind.wind2],
+            rain,
         }
     }
 
