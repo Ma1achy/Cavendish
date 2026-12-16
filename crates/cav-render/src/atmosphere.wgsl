@@ -19,6 +19,9 @@ const TRANS_STEPS: u32 = 256u;
 
 const MS_SIDE: u32 = 32u;
 const MS_STEPS: u32 = 20u;
+const MS_MU_S_MIN: f32 = -0.45;
+const MS_MU_S_SPAN: f32 = 1.45;
+const SUN_PENUMBRA_HALF_WIDTH_RAD: f32 = 0.00465047;
 
 const SKY_W: u32 = 200u;
 const SKY_H: u32 = 100u;
@@ -176,19 +179,65 @@ fn lookup_transmittance(tex: texture_2d<f32>, height_m: f32, mu: f32) -> vec3<f3
     return sample_2d_rgb(tex, TRANS_W, TRANS_H, x_mu, x_r);
 }
 
+fn lookup_transmittance_sun_penumbra(tex: texture_2d<f32>, height_m: f32, mu_s: f32) -> vec3<f32> {
+    let ground_r = params.radii.x;
+    let h_atm = params.radii.z;
+    let hc = clamp(height_m, 0.0, h_atm);
+    let rho = sqrt(max(0.0, hc * (2.0 * ground_r + hc)));
+    let mu_horiz = -rho / (ground_r + hc);
+    let u = clamp((mu_s - (mu_horiz - SUN_PENUMBRA_HALF_WIDTH_RAD)) / (2.0 * SUN_PENUMBRA_HALF_WIDTH_RAD), 0.0, 1.0);
+    if u <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let penumbra = u * u * (3.0 - 2.0 * u);
+    return lookup_transmittance(tex, hc, max(mu_s, mu_horiz)) * penumbra;
+}
+
+fn multiscatter_polar_node_weight(a: u32) -> vec2<f32> {
+    var sum_w = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let vk = 1.0 - 2.0 * ((f32(k) + 0.5) / 8.0);
+        sum_w = sum_w + (0.15 + 2.55 * vk * vk);
+    }
+    let v = 1.0 - 2.0 * ((f32(a) + 0.5) / 8.0);
+    let v2 = v * v;
+    let dz = v * (0.15 + 0.85 * v2);
+    let w = (0.15 + 2.55 * v2) / sum_w;
+    return vec2<f32>(dz, w);
+}
+
 fn lookup_multiscatter(tex: texture_2d<f32>, height_m: f32, sun_zenith_cos: f32) -> vec3<f32> {
     if params.ground_rescatter.w >= 0.5 {
         // Control fault 1: omit multiple scattering in downstream LUTs.
         return vec3<f32>(0.0);
     }
-    let fade = clamp((sun_zenith_cos + 0.31) / 0.11, 0.0, 1.0);
-    if fade <= 0.0 {
-        return vec3<f32>(0.0);
-    }
     let h_atm = params.radii.z;
-    let x_s = clamp((sun_zenith_cos + 0.2) / 1.2, 0.0, 1.0);
+    let x_s = clamp((sun_zenith_cos - MS_MU_S_MIN) / MS_MU_S_SPAN, 0.0, 1.0);
     let x_h = sqrt(clamp(max(height_m, 0.0) / max(h_atm, 1.0e-6), 0.0, 1.0));
-    return sample_2d_rgb(tex, MS_SIDE, MS_SIDE, x_s, x_h) * fade;
+    let px = x_s * f32(MS_SIDE - 1u);
+    let py = x_h * f32(MS_SIDE - 1u);
+    let i0 = min(u32(floor(px)), MS_SIDE - 2u);
+    let j0 = min(u32(floor(py)), MS_SIDE - 2u);
+    let fx = clamp(px - f32(i0), 0.0, 1.0);
+    let fy = clamp(py - f32(j0), 0.0, 1.0);
+    let c00 = textureLoad(tex, vec2<i32>(i32(i0), i32(j0)), 0).xyz;
+    let c10 = textureLoad(tex, vec2<i32>(i32(i0 + 1u), i32(j0)), 0).xyz;
+    let c01 = textureLoad(tex, vec2<i32>(i32(i0), i32(j0 + 1u)), 0).xyz;
+    let c11 = textureLoad(tex, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
+    let v0 = c00 * (1.0 - fy) + c01 * fy;
+    let v1 = c10 * (1.0 - fy) + c11 * fy;
+    var out = vec3<f32>(0.0);
+    for (var ch: u32 = 0u; ch < 3u; ch = ch + 1u) {
+        let a = v0[ch];
+        let b = v1[ch];
+        if a > 1.0e-20 && b > 1.0e-20 {
+            let log_ratio = clamp(log(b / a), -35.0, 35.0);
+            out[ch] = a * exp(fx * log_ratio);
+        } else {
+            out[ch] = a * (1.0 - fx) + b * fx;
+        }
+    }
+    return out;
 }
 
 // ===============================================================================================
@@ -259,15 +308,16 @@ fn cs_multiscatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r0 = ground_r + h0;
 
     let x_s = f32(gid.x) / f32(MS_SIDE - 1u);
-    let mu_s = -0.2 + 1.2 * x_s;
+    let mu_s = MS_MU_S_MIN + MS_MU_S_SPAN * x_s;
     let sun = vec3<f32>(0.0, sqrt(max(0.0, 1.0 - mu_s * mu_s)), mu_s);
 
     var l2_sum = vec3<f32>(0.0);
     var fms_sum = vec3<f32>(0.0);
 
     for (var a: u32 = 0u; a < 8u; a = a + 1u) {
-        let u = (f32(a) + 0.5) / 8.0;
-        let dz = 1.0 - 2.0 * u;
+        let nw = multiscatter_polar_node_weight(a);
+        let dz = nw.x;
+        let w = nw.y * 0.125;
         let sin_th = sqrt(max(0.0, 1.0 - dz * dz));
         for (var b: u32 = 0u; b < 8u; b = b + 1u) {
             let phi = TAU * ((f32(b) + 0.5) / 8.0);
@@ -298,7 +348,7 @@ fn cs_multiscatter(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let rt = ground_r + h;
                 let p = vec3<f32>(t * dir.x, t * dir.y, r0 + t * dz);
                 let mu_s_t = clamp(dot(p, sun) / rt, -1.0, 1.0);
-                let t_sun = lookup_transmittance(tex_trans_ms, h, mu_s_t);
+                let t_sun = lookup_transmittance_sun_penumbra(tex_trans_ms, h, mu_s_t);
                 let med = sample_medium(h);
 
                 let tr = exp(-med.ext * dt);
@@ -321,14 +371,13 @@ fn cs_multiscatter(@builtin(global_invocation_id) gid: vec3<u32>) {
                 lf = lf + t_prefix * albedo * s_up_ground;
             }
 
-            l2_sum = l2_sum + l0;
-            fms_sum = fms_sum + lf;
+            l2_sum = l2_sum + l0 * w;
+            fms_sum = fms_sum + lf * w;
         }
     }
 
-    let inv_dirs = 1.0 / 64.0;
-    let l2 = l2_sum * inv_dirs;
-    let fms = min(fms_sum * inv_dirs, vec3<f32>(0.99999));
+    let l2 = l2_sum;
+    let fms = min(fms_sum, vec3<f32>(0.99999));
     let psi = l2 / (vec3<f32>(1.0) - fms);
     textureStore(out_multiscatter, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(psi, 1.0));
 }
@@ -411,7 +460,7 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p = vec3<f32>(t * dir.x, t * dir.y, r0 + t * dir.z);
         let mu_s_t = clamp(dot(p, sun) / rt, -1.0, 1.0);
 
-        let t_sun = lookup_transmittance(tex_trans, h, mu_s_t);
+        let t_sun = lookup_transmittance_sun_penumbra(tex_trans, h, mu_s_t);
         let psi = lookup_multiscatter(tex_ms, h, mu_s_t);
         let med = sample_medium(h);
 
@@ -420,7 +469,7 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
         var source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
         if has_moon {
             let mu_m_t = clamp(dot(p, moon) / rt, -1.0, 1.0);
-            let t_moon = lookup_transmittance(tex_trans, h, mu_m_t);
+            let t_moon = lookup_transmittance_sun_penumbra(tex_trans, h, mu_m_t);
             let psi_moon = lookup_multiscatter(tex_ms, h, mu_m_t);
             let moon_src = (med.sr * pr_m + med.sm * pm_m) * t_moon + (med.sr + med.sm) * psi_moon;
             source = source + moon_irr * moon_src;
@@ -495,7 +544,7 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let p = vec3<f32>(t * dir.x, t * dir.y, r0 + t * dir.z);
                 let mu_s_t = clamp(dot(p, sun) / rt, -1.0, 1.0);
 
-                let t_sun = lookup_transmittance(tex_trans, h, mu_s_t);
+                let t_sun = lookup_transmittance_sun_penumbra(tex_trans, h, mu_s_t);
                 let psi = lookup_multiscatter(tex_ms, h, mu_s_t);
                 let med = sample_medium(h);
 
@@ -504,7 +553,7 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
                 if has_moon {
                     let mu_m_t = clamp(dot(p, moon) / rt, -1.0, 1.0);
-                    let t_moon = lookup_transmittance(tex_trans, h, mu_m_t);
+                    let t_moon = lookup_transmittance_sun_penumbra(tex_trans, h, mu_m_t);
                     let psi_moon = lookup_multiscatter(tex_ms, h, mu_m_t);
                     let moon_src = (med.sr * pr_m + med.sm * pm_m) * t_moon + (med.sr + med.sm) * psi_moon;
                     source = source + moon_irr * moon_src;

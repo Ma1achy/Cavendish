@@ -529,3 +529,82 @@ fn sd3_moon_rolo_scale_hapke_brdf_and_jensen_earthshine() {
         assert_eq!(dark_off, [0.0; 3], "control: no earthshine must leave 0 dark-side radiance");
     }
 }
+
+#[test]
+fn tw3_night_sky_components_conversion_and_moonless_zenith_within_2x_of_jensen() {
+    use crate::atmosphere::{Atmosphere, TransmittanceLut};
+    use crate::photometry::Photometry;
+    use crate::sky::{JENSEN_ZODIACAL_W_M2_SR, NightSky};
+
+    let jensen = NightSky::JENSEN_2001;
+    let photometry = Photometry::DEFAULT;
+    let toa_cd_m2 = jensen.toa_zenith_cd_m2();
+    // 5.1e-8 * 500 + (1.2e-7 + 3.0e-8 + 1.0e-8) * 234 = 2.55e-5 + 3.744e-5 = 6.294e-5 cd/m^2.
+    assert!((toa_cd_m2 - 6.294e-5).abs() < 1.0e-8, "TOA Jensen sum={toa_cd_m2:.4e}");
+
+    let atm = Atmosphere::clear_50km();
+    let trans = TransmittanceLut::build(&atm);
+    let t_zen = trans.sample(&atm, 1.6, 1.0);
+    let zen_rgb = jensen.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    let zen_cd_m2 = NightSky::rgb_unit_whites_to_cd_m2(zen_rgb, photometry);
+    let ratio = zen_cd_m2 / toa_cd_m2;
+    assert!(
+        (0.5..=2.0).contains(&ratio),
+        "TW-3: moonless zenith {zen_cd_m2:.3e} cd/m^2 vs Jensen sum {toa_cd_m2:.3e} (ratio={ratio:.3})"
+    );
+
+    // Turning airglow down independently keeps zodiacal + starlight + galactic active (~60 % left).
+    let no_airglow = NightSky { airglow_w_m2_sr: 0.0, ..jensen };
+    assert_eq!(no_airglow.zodiacal_w_m2_sr, JENSEN_ZODIACAL_W_M2_SR);
+    let no_ag_rgb = no_airglow.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    let no_ag_cd_m2 = NightSky::rgb_unit_whites_to_cd_m2(no_ag_rgb, photometry);
+    assert!(no_ag_cd_m2 > 0.4 * zen_cd_m2 && no_ag_cd_m2 < 0.7 * zen_cd_m2);
+
+    // Paired failing control (`NightSky::OFF`): zenith luminance collapses to 0.0 cd/m^2.
+    let off_rgb = NightSky::OFF.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    assert_eq!(NightSky::rgb_unit_whites_to_cd_m2(off_rgb, photometry), 0.0);
+
+    eprintln!(
+        "TW-3 moonless zenith: TOA_sum={toa_cd_m2:.3e} cd/m^2, ground_zenith={zen_cd_m2:.3e} cd/m^2 \
+         (ratio={ratio:.3}x), no_airglow={no_ag_cd_m2:.3e} cd/m^2"
+    );
+}
+
+#[test]
+fn tw4_61_days_from_22_may_without_astronomical_night_show_no_stars() {
+    let mut min_sun_alt_in_61_days = f64::INFINITY;
+    for day in 141..=201_u32 {
+        let midnight = start().plus_seconds(f64::from(day) * DAY_SECONDS);
+        let tm = twilight_minutes(Site::BEECROFT, midnight);
+        assert_eq!(tm.night, 0, "TW-4: day {day} must have zero astronomical night");
+        for minute in 0..1440_u32 {
+            let clock = SkyClock::new(Site::BEECROFT, midnight.plus_seconds(f64::from(minute) * 60.0));
+            let sun_alt = clock.sun().altitude_deg;
+            min_sun_alt_in_61_days = min_sun_alt_in_61_days.min(sun_alt);
+            assert!(
+                !clock.is_astronomical_night(),
+                "TW-4: day {day} minute {minute} must not be astronomical night (alt={sun_alt:.3})"
+            );
+            assert_eq!(
+                astronomical_star_visibility(sun_alt),
+                0.0,
+                "TW-4: no stars during summer white nights (day {day} alt={sun_alt:.3})"
+            );
+        }
+    }
+    assert!(min_sun_alt_in_61_days > -18.0 && min_sun_alt_in_61_days < -14.0);
+
+    // Bracketing days: 21 May (day 140) and 22 July (day 202) both reach astronomical night.
+    assert!(twilight_minutes(Site::BEECROFT, start().plus_seconds(140.0 * DAY_SECONDS)).night > 0);
+    assert!(twilight_minutes(Site::BEECROFT, start().plus_seconds(202.0 * DAY_SECONDS)).night > 0);
+
+    // Controls: lower latitude (39.76 deg N) on 21 June and winter solstice (21 Dec) at Beecroft reach <= -18 deg.
+    let lower_lat = Site { latitude_deg: 39.76, ..Site::BEECROFT };
+    let june_21 = JulianDate::from_utc(2026, 6, 21, 0, 0, 0.0);
+    let dec_21 = JulianDate::from_utc(2026, 12, 21, 0, 0, 0.0);
+    assert!(twilight_minutes(lower_lat, june_21).night > 0);
+    assert!(twilight_minutes(Site::BEECROFT, dec_21).night > 0);
+    let dec_midnight = SkyClock::new(Site::BEECROFT, dec_21);
+    assert!(dec_midnight.is_astronomical_night());
+    assert!(astronomical_star_visibility(dec_midnight.sun().altitude_deg) > 0.9);
+}

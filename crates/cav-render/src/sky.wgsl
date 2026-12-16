@@ -30,6 +30,7 @@ const SKY_HORIZ_BLEND: f32 = 0.06;
 const TRANS_W: u32 = 256u;
 const TRANS_H: u32 = 64u;
 const LIMB_N: u32 = 65u;
+const HARD_SWITCH_MINUS_18_SIN: f32 = -0.309017;
 
 struct SkyUniform {
     // [cam_forward.x, cam_forward.y, cam_forward.z, inv_width]
@@ -70,8 +71,10 @@ struct SkyUniform {
     moon_full_toa: vec4<f32>,
     // [threshold_px, glare_scale, framebuffer_cap, sun_angular_radius_rad]
     disc_splat_params: vec4<f32>,
-    // [moon_angular_radius_rad, moon_light_on (0/1), 0.0, 0.0]
+    // [moon_angular_radius_rad, moon_light_on (0/1), night_ground_mean_uw, 0.0]
     disc_splat_extra: vec4<f32>,
+    // [airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]
+    night_sky: vec4<f32>,
     // 65 Neckel-Labs P5 limb-darkening knots at mu = i / 64 across [0, 1] ([R, G, B, 0]).
     limb_table: array<vec4<f32>, 65>,
 };
@@ -106,7 +109,21 @@ fn sky_raw_dir_norm(frag_xy: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, 1.0);
 }
 
-// Exact `f32` twin of `cav_core::atmosphere::SkyViewLut::sample` scaled into unit whites.
+fn eval_night_sky_at_mu(mu: f32, night_on: f32) -> vec3<f32> {
+    let ag = sky.night_sky.x;
+    let bb = sky.night_sky.y;
+    if night_on < 0.5 || (ag <= 0.0 && bb <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let sin2 = max(1.0 - mu * mu, 0.0);
+    let vr = 1.0 / sqrt(max(1.0 - sky.night_sky.z * sin2, 1.0e-4));
+    let toa_uw = ag * vr + bb;
+    let t_rgb = sample_transmittance_lut_raw(mu);
+    return t_rgb * (toa_uw * sky.analytic_zenith.w);
+}
+
+// Exact `f32` twin of `cav_core::atmosphere::SkyViewLut::sample` scaled into unit whites plus
+// transmitted night-sky emission when a ray exits the atmosphere (`TASK-S21-31`).
 fn sample_sky_view_lut(dir: vec3<f32>) -> vec3<f32> {
     let lat = asin(clamp(dir.z, -1.0, 1.0));
     let lat_horiz = sky.cam_up.w;
@@ -146,37 +163,53 @@ fn sample_sky_view_lut(dir: vec3<f32>) -> vec3<f32> {
     let bot = c01 * (1.0 - fx) + c11 * fx;
     var raw_sr = top * (1.0 - fy) + bot * fy;
 
-    if lat < lat_horiz && sky.atmo_horizon.w >= 0.5 {
+    var scatter_scale = sky.sun_scale.w;
+    var night_on = 1.0;
+    if sky.night_sky.w >= 0.5 {
+        if sky.sun_scale.z > HARD_SWITCH_MINUS_18_SIN {
+            night_on = 0.0;
+        } else {
+            scatter_scale = 0.0;
+        }
+    }
+
+    var sky_uw = max(raw_sr, vec3<f32>(0.0)) * scatter_scale;
+    if lat >= lat_horiz {
+        sky_uw = sky_uw + eval_night_sky_at_mu(max(dir.z, sky.atmo_horizon.z), night_on);
+    } else if sky.atmo_horizon.w >= 0.5 {
         // Finite `Patch` worlds (`town`, `town-colour`, `thin3d`) leave uncovered background
         // samples (`depth == 0.0`) below the geometric horizon (`lat < lat_horiz`). Add the
         // planet's sunlit + skylit Lambertian ground bounce attenuated along the ground chord and
         // blended smoothly from the above-horizon sky at `lat_horiz` (`TASK-S21-29`).
         let h0_tex = textureLoad(sky_view_lut, vec2<i32>(i32(i0), i32(half_h)), 0).xyz;
         let h1_tex = textureLoad(sky_view_lut, vec2<i32>(i32(i0 + 1u), i32(half_h)), 0).xyz;
-        let horiz_sr = h0_tex * (1.0 - fx) + h1_tex * fx;
+        let horiz_sr = max(h0_tex * (1.0 - fx) + h1_tex * fx, vec3<f32>(0.0));
+        let horiz_uw = horiz_sr * scatter_scale + eval_night_sky_at_mu(sky.atmo_horizon.z, night_on);
 
         let d0 = textureLoad(sky_view_lut, vec2<i32>(0, SKY_DOME_ROW_45), 0).xyz;
         let d1 = textureLoad(sky_view_lut, vec2<i32>(50, SKY_DOME_ROW_45), 0).xyz;
         let d2 = textureLoad(sky_view_lut, vec2<i32>(100, SKY_DOME_ROW_45), 0).xyz;
         let d3 = textureLoad(sky_view_lut, vec2<i32>(150, SKY_DOME_ROW_45), 0).xyz;
-        let mean_sky_sr = (d0 + d1 + d2 + d3) * 0.25;
+        let mean_sky_sr = max((d0 + d1 + d2 + d3) * 0.25, vec3<f32>(0.0));
 
-        let ground_lit_sr = sky.atmo_ground_albedo.xyz * (sky.atmo_direct_over_pi.xyz + mean_sky_sr);
+        let night_gnd_uw = sky.disc_splat_extra.z * sky.analytic_zenith.w * night_on;
+        let ground_lit_uw = sky.atmo_ground_albedo.xyz
+            * ((sky.atmo_direct_over_pi.xyz + mean_sky_sr) * scatter_scale + vec3<f32>(night_gnd_uw));
         let r0 = sky.atmo_horizon.x;
         let dg0 = sky.atmo_horizon.y;
         let rmu = r0 * dir.z;
         let disc = max(rmu * rmu - dg0, 0.0);
         let d_chord = dg0 / max(-rmu + sqrt(disc), 1.0e-6);
         let t_chord = exp(-sky.atmo_ext_ground.xyz * d_chord);
-        let chord_sr = raw_sr + t_chord * ground_lit_sr;
+        let chord_uw = sky_uw + t_chord * ground_lit_uw;
 
         let down = max(sky.atmo_horizon.z - dir.z, 0.0);
         let d2_down = down * down;
         let w_ground = d2_down / (d2_down + SKY_HORIZ_BLEND * SKY_HORIZ_BLEND);
-        raw_sr = horiz_sr * (1.0 - w_ground) + chord_sr * w_ground;
+        sky_uw = horiz_uw * (1.0 - w_ground) + chord_uw * w_ground;
     }
 
-    return max(raw_sr, vec3<f32>(0.0)) * sky.sun_scale.w;
+    return max(sky_uw, vec3<f32>(0.0));
 }
 
 // Smooth Rayleigh zenith-to-horizon gradient plus azimuthal and circumsolar solar glow in unit whites.
@@ -220,8 +253,8 @@ fn sample_sky_only(dir: vec3<f32>) -> vec3<f32> {
 }
 
 // Exact `f32` twin of `cav_core::atmosphere::TransmittanceLut::sample_with`.
-fn sample_transmittance_lut(mu: f32) -> vec3<f32> {
-    if sky.analytic_horizon.w >= 0.5 || sky.disc_controls.w >= 0.5 {
+fn sample_transmittance_lut_raw(mu: f32) -> vec3<f32> {
+    if sky.analytic_horizon.w >= 0.5 {
         return vec3<f32>(1.0);
     }
     if mu < sky.atmo_horizon.z {
@@ -245,6 +278,13 @@ fn sample_transmittance_lut(mu: f32) -> vec3<f32> {
     let top = c00 * (1.0 - fx) + c10 * fx;
     let bot = c01 * (1.0 - fx) + c11 * fx;
     return max(top * (1.0 - fy) + bot * fy, vec3<f32>(0.0));
+}
+
+fn sample_transmittance_lut(mu: f32) -> vec3<f32> {
+    if sky.disc_controls.w >= 0.5 {
+        return vec3<f32>(1.0);
+    }
+    return sample_transmittance_lut_raw(mu);
 }
 
 fn disc_tangent_basis(centre_dir: vec3<f32>) -> mat3x3<f32> {

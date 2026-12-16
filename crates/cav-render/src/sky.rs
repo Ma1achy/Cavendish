@@ -32,14 +32,13 @@ use cav_core::atmosphere::{
     TransmittanceLut, altitude_along_ray_f32, horizon_cos_f32, ray_top_distance_f32,
 };
 use cav_core::photometry::{FRAMEBUFFER_CAP, Photometry};
-use cav_core::sky::MoonState;
-use cav_core::sky::SUN_ANGULAR_RADIUS_RAD;
 use cav_core::sky::disc::{
     EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2, HAPKE_G, HAPKE_T, LIMB_TABLE_LEN, LimbDarkeningTable,
     MOON_MEAN_ANGULAR_RADIUS_RAD, circle_quad_coverage_and_centroid, circle_quad_limb_coverage,
     full_moon_toa_radiance, hapke_opposition_b, hapke_scattering_s, jensen_earthshine_w_m2,
     lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, sun_uniform_radiance,
 };
+use cav_core::sky::{HARD_SWITCH_MINUS_18_SIN, HandoverControl, MoonState, NightSky, SUN_ANGULAR_RADIUS_RAD};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
 
@@ -325,6 +324,11 @@ pub struct Sky {
     pub moon: MoonDisc,
     /// Test-only disc control (`DiscControl::None` by default).
     pub disc_control: DiscControl,
+    /// Night-sky emission background components (`NightSky::JENSEN_2001` by default,
+    /// `atmosphere.md` §5.4).
+    pub night_sky: NightSky,
+    /// Test-only twilight-to-night handover control (`HandoverControl::None` continuous by default).
+    pub handover_control: HandoverControl,
 }
 
 impl Default for Sky {
@@ -346,6 +350,8 @@ impl Default for Sky {
             photometry: Photometry::DEFAULT,
             moon: MoonDisc::OFF,
             disc_control: DiscControl::None,
+            night_sky: NightSky::JENSEN_2001,
+            handover_control: HandoverControl::None,
         }
     }
 }
@@ -409,7 +415,8 @@ impl Sky {
         direction: [f32; 3],
         sun_direction: [f32; 3],
     ) -> [f32; 3] {
-        let sky_rgb = self.sample_sky_only(atm, sky_view, observer_height_m, direction, sun_direction);
+        let sky_rgb =
+            self.sample_sky_only(atm, sky_view, transmittance, observer_height_m, direction, sun_direction);
         let dir = normalise3(direction);
         let sun = normalise3(sun_direction);
         let disc_rgb = self.sample_discs_point_twin(atm, transmittance, observer_height_m, dir, sun);
@@ -431,7 +438,8 @@ impl Sky {
         sun_direction: [f32; 3],
     ) -> [f32; 3] {
         let dir = camera.pixel_ray_with_fault(px, py, self.fault);
-        let sky_rgb = self.sample_sky_only(atm, sky_view, camera.observer_height_m, dir, sun_direction);
+        let sky_rgb =
+            self.sample_sky_only(atm, sky_view, transmittance, camera.observer_height_m, dir, sun_direction);
         let sun = normalise3(sun_direction);
         let disc_rgb = self.sample_discs_pixel_twin(atm, transmittance, camera, [px, py], dir, sun);
         [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
@@ -441,6 +449,7 @@ impl Sky {
         &self,
         atm: &Atmosphere,
         sky_view: Option<&SkyViewLut>,
+        transmittance: Option<&TransmittanceLut>,
         observer_height_m: f32,
         direction: [f32; 3],
         sun_direction: [f32; 3],
@@ -448,28 +457,31 @@ impl Sky {
         match (self.mode, sky_view) {
             (SkyMode::Atmosphere, Some(lut)) => {
                 let scale = self.lut_radiance_scale();
-                let raw = sample_sky_view_lut_twin(
+                let exposure = self.exposure_scale.max(0.0);
+                sample_sky_view_lut_twin(
+                    self,
                     lut,
+                    transmittance,
                     atm,
                     observer_height_m,
                     direction,
                     sun_direction,
-                    self.ground_bounce,
-                );
-                raw.map(|v| v.max(0.0) * scale)
+                    scale,
+                    exposure,
+                )
             }
             _ => self.analytic.sample(direction, sun_direction, self.exposure_scale),
         }
     }
 
-    fn effective_transmittance(
+    fn sky_transmittance_raw(
         &self,
         atm: &Atmosphere,
         transmittance: Option<&TransmittanceLut>,
         observer_height_m: f32,
         mu: f32,
     ) -> [f32; 3] {
-        if self.mode != SkyMode::Atmosphere || self.disc_control == DiscControl::NoTransmittance {
+        if self.mode != SkyMode::Atmosphere {
             return [1.0; 3];
         }
         if let Some(lut) = transmittance {
@@ -496,6 +508,19 @@ impl Sky {
             }
         }
         [(-tau[0]).exp(), (-tau[1]).exp(), (-tau[2]).exp()]
+    }
+
+    fn effective_transmittance(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        mu: f32,
+    ) -> [f32; 3] {
+        if self.mode != SkyMode::Atmosphere || self.disc_control == DiscControl::NoTransmittance {
+            return [1.0; 3];
+        }
+        self.sky_transmittance_raw(atm, transmittance, observer_height_m, mu)
     }
 
     fn effective_limb_enabled(&self) -> bool {
@@ -800,7 +825,7 @@ impl SkyCamera {
     }
 }
 
-/// 1360-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 1376-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -842,13 +867,15 @@ pub struct SkyUniform {
     pub moon_full_toa: [f32; 4],
     /// `[threshold_px, glare_scale, framebuffer_cap, sun_angular_radius_rad]`.
     pub disc_splat_params: [f32; 4],
-    /// `[moon_angular_radius_rad, moon_light_on (0/1), 0.0, 0.0]`.
+    /// `[moon_angular_radius_rad, moon_light_on (0/1), night_ground_mean_uw, 0.0]`.
     pub disc_splat_extra: [f32; 4],
+    /// `[airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]`.
+    pub night_sky: [f32; 4],
     /// `[r, g, b, 0.0]` Neckel–Labs P5 solar limb-darkening table at `μ = i / 64` across `[0, 1]`.
     pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
 }
 
-const _: () = assert!(size_of::<SkyUniform>() == 85 * 16);
+const _: () = assert!(size_of::<SkyUniform>() == 86 * 16);
 
 impl SkyUniform {
     /// Lowers `(sky, camera, sun_direction, tone_map)` into the exact `f32` uniform layout read by
@@ -1011,8 +1038,14 @@ impl SkyUniform {
             disc_splat_extra: [
                 sky.moon.angular_radius_rad,
                 if sky.moon.enabled && sky.moon.atmosphere_light { 1.0 } else { 0.0 },
+                sky.night_sky.hemispherical_mean_unit_whites(ground_r, h0, sky.photometry),
                 0.0,
-                0.0,
+            ],
+            night_sky: [
+                sky.night_sky.airglow_unit_whites(sky.photometry) as f32,
+                sky.night_sky.broadband_unit_whites(sky.photometry) as f32,
+                sky.night_sky.van_rhijn_ratio_sq(ground_r, h0),
+                if sky.handover_control == HandoverControl::HardSwitchMinus18 { 1.0 } else { 0.0 },
             ],
             limb_table,
         }
@@ -1909,14 +1942,18 @@ fn direct_sun_ground_over_pi(atm: &Atmosphere, sun_direction: [f32; 3]) -> [f32;
 }
 
 /// Exact `f32` CPU twin of `sample_sky_view_lut` in `sky.wgsl` (including the `dir.xy == 0` pole
-/// guard and the below-horizon sunlit/skylit ground bounce + horizon haze blend).
+/// guard, night-sky emission on atmosphere-exiting rays, and the below-horizon ground bounce).
+#[allow(clippy::too_many_arguments)]
 fn sample_sky_view_lut_twin(
+    sky: &Sky,
     lut: &SkyViewLut,
+    transmittance: Option<&TransmittanceLut>,
     atm: &Atmosphere,
     observer_height_m: f32,
     direction: [f32; 3],
     sun_direction: [f32; 3],
-    ground_bounce: bool,
+    lut_scale: f32,
+    exposure_scale: f32,
 ) -> [f32; 3] {
     let d_raw = normalise3(direction);
     let d = if d_raw[0] * d_raw[0] + d_raw[1] * d_raw[1] <= 1.0e-20 {
@@ -1924,7 +1961,8 @@ fn sample_sky_view_lut_twin(
     } else {
         d_raw
     };
-    let mut raw_sr = lut.sample(atm, observer_height_m, d);
+    let sun = normalise3(sun_direction);
+    let raw_sr = lut.sample(atm, observer_height_m, d);
 
     let ground_r = atm.ground_radius_m as f32;
     let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
@@ -1933,7 +1971,31 @@ fn sample_sky_view_lut_twin(
     let lat_horiz = sin_horiz.asin();
     let lat = d[2].clamp(-1.0, 1.0).asin();
 
-    if lat < lat_horiz && ground_bounce {
+    let (scatter_scale, night_on) = match sky.handover_control {
+        HandoverControl::None => (lut_scale, 1.0_f32),
+        HandoverControl::HardSwitchMinus18 => {
+            if sun[2] > HARD_SWITCH_MINUS_18_SIN {
+                (lut_scale, 0.0)
+            } else {
+                (0.0, 1.0)
+            }
+        }
+    };
+
+    let eval_night = |mu: f32| -> [f32; 3] {
+        if night_on < 0.5 {
+            return [0.0; 3];
+        }
+        let t_atm = sky.sky_transmittance_raw(atm, transmittance, h0, mu);
+        let uw = sky.night_sky.sample_atmo_exit(ground_r, h0, mu, t_atm, sky.photometry);
+        [uw[0] * exposure_scale, uw[1] * exposure_scale, uw[2] * exposure_scale]
+    };
+
+    let mut sky_uw: [f32; 3] = raw_sr.map(|v| v.max(0.0) * scatter_scale);
+    if lat >= lat_horiz {
+        let night_uw = eval_night(d[2].max(sin_horiz));
+        sky_uw = [sky_uw[0] + night_uw[0], sky_uw[1] + night_uw[1], sky_uw[2] + night_uw[2]];
+    } else if sky.ground_bounce {
         let mut az = 0.0_f32;
         if d[0] * d[0] + d[1] * d[1] > 1.0e-20 {
             az = d[0].atan2(d[1]);
@@ -1950,18 +2012,25 @@ fn sample_sky_view_lut_twin(
 
         let h0_tex = at(i0, half_h);
         let h1_tex = at(i0 + 1, half_h);
-        let horiz_sr: [f32; 3] = std::array::from_fn(|c| h0_tex[c] * (1.0 - fx) + h1_tex[c] * fx);
+        let horiz_sr: [f32; 3] = std::array::from_fn(|c| (h0_tex[c] * (1.0 - fx) + h1_tex[c] * fx).max(0.0));
+        let horiz_night = eval_night(sin_horiz);
+        let horiz_uw: [f32; 3] = std::array::from_fn(|c| horiz_sr[c] * scatter_scale + horiz_night[c]);
 
         let d0 = at(0, SKY_DOME_ROW_45);
         let d1 = at(50, SKY_DOME_ROW_45);
         let d2 = at(100, SKY_DOME_ROW_45);
         let d3 = at(150, SKY_DOME_ROW_45);
-        let mean_sky_sr: [f32; 3] = std::array::from_fn(|c| (d0[c] + d1[c] + d2[c] + d3[c]) * 0.25);
+        let mean_sky_sr: [f32; 3] =
+            std::array::from_fn(|c| ((d0[c] + d1[c] + d2[c] + d3[c]) * 0.25).max(0.0));
 
-        let direct_over_pi = direct_sun_ground_over_pi(atm, sun_direction);
+        let direct_over_pi = direct_sun_ground_over_pi(atm, sun);
         let albedo = atm.ground_albedo.map(|v| v as f32);
-        let ground_lit_sr: [f32; 3] =
-            std::array::from_fn(|c| albedo[c] * (direct_over_pi[c] + mean_sky_sr[c]));
+        let night_gnd_uw = sky.night_sky.hemispherical_mean_unit_whites(ground_r, h0, sky.photometry)
+            * exposure_scale
+            * night_on;
+        let ground_lit_uw: [f32; 3] = std::array::from_fn(|c| {
+            albedo[c] * ((direct_over_pi[c] + mean_sky_sr[c]) * scatter_scale + night_gnd_uw)
+        });
 
         let r0 = ground_r + h0;
         let dg0 = h0 * (2.0 * ground_r + h0);
@@ -1970,15 +2039,15 @@ fn sample_sky_view_lut_twin(
         let d_chord = dg0 / (-rmu + disc.sqrt()).max(1.0e-6);
         let ext0 = atm.extinction_at_m(0.0).map(|v| v as f32);
         let t_chord = ext0.map(|e| (-e * d_chord).exp());
-        let chord_sr: [f32; 3] = std::array::from_fn(|c| raw_sr[c] + t_chord[c] * ground_lit_sr[c]);
+        let chord_uw: [f32; 3] = std::array::from_fn(|c| sky_uw[c] + t_chord[c] * ground_lit_uw[c]);
 
         let down = (sin_horiz - d[2]).max(0.0);
         let d2_down = down * down;
         let w_ground = d2_down / (d2_down + SKY_HORIZ_BLEND * SKY_HORIZ_BLEND);
-        raw_sr = std::array::from_fn(|c| horiz_sr[c] * (1.0 - w_ground) + chord_sr[c] * w_ground);
+        sky_uw = std::array::from_fn(|c| horiz_uw[c] * (1.0 - w_ground) + chord_uw[c] * w_ground);
     }
 
-    raw_sr
+    sky_uw.map(|v| v.max(0.0))
 }
 
 fn disc_tangent_basis(centre_dir: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
@@ -2296,7 +2365,7 @@ mod tests {
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 85 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 86 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));
@@ -2472,12 +2541,12 @@ mod tests {
         );
 
         // Control (ii): zeroing Rayleigh and Mie scattering collapses `SkyViewLut` to `[0, 0, 0]`,
-        // failing `[0.02, 0.60]`.
+        // failing `[0.02, 0.60]` (when night-sky emission is also turned off).
         let mut vacuum = sky_atmo.atmosphere;
         vacuum.rayleigh_scattering_per_m = [0.0; 3];
         vacuum.mie_scattering_per_m = [0.0; 3];
         let vacuum_luts = AtmosphereLuts::build(&vacuum, &cam, sun);
-        let vacuum_sky = Sky { atmosphere: vacuum, ..sky_atmo };
+        let vacuum_sky = Sky { atmosphere: vacuum, night_sky: NightSky::OFF, ..sky_atmo };
         assert_eq!(
             vacuum_sky.sample_linear(Some(&vacuum_luts.sky_view), h0, [0.0, 0.0, 1.0], sun),
             [0.0, 0.0, 0.0]
@@ -2746,9 +2815,94 @@ mod tests {
             &atm,
             Some(&luts.transmittance),
             DEFAULT_OBSERVER_HEIGHT_M,
-            sun_dir(-2.0, 0.0),
-            sun_dir(-2.0, 0.0),
+            dir_from_angles(-2.0, 0.0),
+            dir_from_angles(-2.0, 0.0),
         );
         assert_eq!(disc_below, [0.0; 3], "below-horizon Sun disc must vanish");
+    }
+
+    #[test]
+    fn tw1_sky_dome_continuous_plus10_to_minus20_and_hard_switch_control() {
+        use cav_core::atmosphere::{MultiScatteringLut, SkyViewLut, TransmittanceLut};
+        use cav_core::photometry::{LUMA, PreExposure};
+
+        let atm = Atmosphere::clear_50km();
+        let trans = TransmittanceLut::build(&atm);
+        let ms = MultiScatteringLut::build(&atm, &trans);
+        let h0 = DEFAULT_OBSERVER_HEIGHT_M;
+        let photometry = Photometry::DEFAULT;
+        let night_sky = NightSky::JENSEN_2001;
+        let no_moon = [0.0, 0.0, -1.0];
+        let luma = |rgb: [f32; 3]| -> f64 {
+            f64::from(rgb[0]) * f64::from(LUMA[0])
+                + f64::from(rgb[1]) * f64::from(LUMA[1])
+                + f64::from(rgb[2]) * f64::from(LUMA[2])
+        };
+
+        // Full 301-step 0.1 deg sweep from +10.0 deg down to -20.0 deg through `Sky`.
+        let mut prev_zen = None::<f64>;
+        let mut worst_step_pct = 0.0_f64;
+        for k in 0..=300_u32 {
+            let elev_deg = 10.0_f32 - 0.1 * k as f32;
+            let sun = sun_dir(elev_deg, 220.0);
+            let sv = SkyViewLut::build_with_lights(&atm, &trans, &ms, h0, sun, no_moon, [0.0; 3]);
+            let e_lux = sv
+                .horizontal_illuminance_lux(&trans, &atm, h0, sun, no_moon, [0.0; 3], &night_sky, photometry);
+            let pre = PreExposure::from_illuminance_lux(e_lux, photometry);
+            let sky = Sky { exposure_scale: pre.scale(), night_sky, ..Sky::default() };
+            let zen_y =
+                luma(sky.sample_linear_with_luts(&atm, Some(&sv), Some(&trans), h0, [0.0, 0.0, 1.0], sun));
+            if let Some(py) = prev_zen {
+                let step_pct = 100.0 * (zen_y - py).abs() / zen_y.max(py);
+                worst_step_pct = worst_step_pct.max(step_pct);
+                assert!(step_pct <= 2.0, "Sky tw1 step at {elev_deg:.1} deg = {step_pct:.3}% > 2%");
+            }
+            prev_zen = Some(zen_y);
+        }
+
+        // Control (`HandoverControl::HardSwitchMinus18`): step across -18.0 deg exceeds 2.0 %.
+        let sun_before = sun_dir(-17.9, 220.0);
+        let sun_after = sun_dir(-18.1, 220.0);
+        let sv_before = SkyViewLut::build(&atm, &trans, &ms, h0, sun_before);
+        let sv_after = SkyViewLut::build(&atm, &trans, &ms, h0, sun_after);
+        let e_before = sv_before.horizontal_illuminance_lux(
+            &trans, &atm, h0, sun_before, no_moon, [0.0; 3], &night_sky, photometry,
+        );
+        let e_after = sv_after.horizontal_illuminance_lux(
+            &trans, &atm, h0, sun_after, no_moon, [0.0; 3], &night_sky, photometry,
+        );
+        let pre_before = PreExposure::from_illuminance_lux(e_before, photometry);
+        let pre_after = PreExposure::from_illuminance_lux(e_after, photometry);
+        let ctrl_before = Sky {
+            exposure_scale: pre_before.scale(),
+            handover_control: HandoverControl::HardSwitchMinus18,
+            ..Sky::default()
+        };
+        let ctrl_after = Sky {
+            exposure_scale: pre_after.scale(),
+            handover_control: HandoverControl::HardSwitchMinus18,
+            ..Sky::default()
+        };
+        let y_b = luma(ctrl_before.sample_linear_with_luts(
+            &atm,
+            Some(&sv_before),
+            Some(&trans),
+            h0,
+            [0.0, 0.0, 1.0],
+            sun_before,
+        ));
+        let y_a = luma(ctrl_after.sample_linear_with_luts(
+            &atm,
+            Some(&sv_after),
+            Some(&trans),
+            h0,
+            [0.0, 0.0, 1.0],
+            sun_after,
+        ));
+        let ctrl_step = 100.0 * (y_a - y_b).abs() / y_a.max(y_b);
+        assert!(ctrl_step > 20.0, "HardSwitchMinus18 must step > 20 %, got {ctrl_step:.2}%");
+        eprintln!(
+            "Sky TW-1 0.1-deg twilight step max={worst_step_pct:.3}%, HardSwitchMinus18={ctrl_step:.2}%"
+        );
     }
 }
