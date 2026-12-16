@@ -40,7 +40,15 @@
 //! the mass-consistent levels of detail (TASK-S24-08), the Minecraft-style stages (TASK-S24-09).
 //! Those stages are further layers and expressions on this format.
 
+mod forest;
 mod structures;
+use std::sync::Arc;
+
+use forest::ForestEvaluator;
+pub use forest::{
+    ALL_TREE_SIZES, ALL_TREE_SPECIES, ForestSpecies, MAX_FOREST_DENSITY_PER_HA, MAX_FOREST_SPECIES, TreeSize,
+    TreeSpecies,
+};
 pub use structures::{ALL_STRUCTURES, Structure, TreePart};
 
 use crate::Vec3;
@@ -76,6 +84,8 @@ pub const MAX_EXPRESSION_MAGNITUDE: f64 = 1.0e8;
 pub const MIN_WAVELENGTH: f64 = 1.0e-6;
 /// The longest wavelength of [`Expr::Sines`], metres.
 pub const MAX_WAVELENGTH: f64 = 1.0e12;
+/// The smallest spatial scale of [`Expr::Radial`], [`Expr::Gaussian`] and [`Expr::Ramp`], metres (1 mm).
+pub const MIN_SPATIAL_SCALE: f64 = 1.0e-3;
 /// The most floating-point rounding an expression may accumulate from its real-valued formula,
 /// metres: refuses cancellation-then-amplification chains whose step jumps could rival a cell.
 pub const MAX_EXPRESSION_ROUNDING: f64 = 1.0e-3;
@@ -123,6 +133,66 @@ pub enum Expr {
     Max(Box<Expr>, Box<Expr>),
     /// The magnitude of an expression (ridged noise is `1 − |n|`).
     Abs(Box<Expr>),
+    /// Clamps `x` to `[lo, hi]`.
+    Clamp {
+        /// Lower bound, metres (or dimensionless factor).
+        lo: f64,
+        /// Upper bound, metres (or dimensionless factor).
+        hi: f64,
+        /// Input expression.
+        x: Box<Expr>,
+    },
+    /// Hermite smoothstep of `x` across `edge0..edge1`, in `[0, 1]` (`edge0 > edge1` inverts).
+    Smoothstep {
+        /// Edge where output reaches 0.
+        edge0: f64,
+        /// Edge where output reaches 1.
+        edge1: f64,
+        /// Input expression.
+        x: Box<Expr>,
+    },
+    /// Convex blend `(1 − u)·a + u·b` with `u = clamp(t, 0, 1)`.
+    Mix {
+        /// Value at `t <= 0`.
+        a: Box<Expr>,
+        /// Value at `t >= 1`.
+        b: Box<Expr>,
+        /// Blend factor (clamped to `[0, 1]`).
+        t: Box<Expr>,
+    },
+    /// Clamped normalised elliptical distance `min(1, sqrt(((x−cx)/rx)² + ((y−cy)/ry)²))`, in `[0, 1]`.
+    Radial {
+        /// Centre easting, metres.
+        cx: f64,
+        /// Centre northing, metres.
+        cy: f64,
+        /// Semi-axis along easting, metres (`>= 1e-3`).
+        rx: f64,
+        /// Semi-axis along northing, metres (`>= 1e-3`).
+        ry: f64,
+    },
+    /// Portable 2-D Gaussian bell `exp(−0.5·(((x−cx)/sx)² + ((y−cy)/sy)²))`, in `[0, 1]`.
+    Gaussian {
+        /// Centre easting, metres.
+        cx: f64,
+        /// Centre northing, metres.
+        cy: f64,
+        /// Standard deviation along easting, metres (`>= 1e-3`).
+        sx: f64,
+        /// Standard deviation along northing, metres (`>= 1e-3`).
+        sy: f64,
+    },
+    /// Clamped linear projection from `(x0, y0)` (`0`) to `(x1, y1)` (`1`), in `[0, 1]`.
+    Ramp {
+        /// Start easting (`0`), metres.
+        x0: f64,
+        /// Start northing (`0`), metres.
+        y0: f64,
+        /// End easting (`1`), metres.
+        x1: f64,
+        /// End northing (`1`), metres.
+        y1: f64,
+    },
 }
 
 /// One layer of a recipe: matter of one material. Earlier layers take precedence where they
@@ -164,6 +234,34 @@ pub enum Layer {
         kind: Structure,
         /// The corner of its bounding box, `[x, y, z]` metres.
         at: [f64; 3],
+    },
+    /// A deterministic multi-species, multi-size procedural forest placed on `surface` within
+    /// elevation and slope bounds.
+    Forest {
+        /// World material for trunks and branches, below [`MAX_MATERIALS`].
+        bark_material: u8,
+        /// World material for foliage canopy, below [`MAX_MATERIALS`].
+        foliage_material: u8,
+        /// South-west corner `[x, y]`, metres.
+        lo: [f64; 2],
+        /// North-east corner `[x, y]`, metres.
+        hi: [f64; 2],
+        /// Ground surface height expression `z(x, y)`, metres.
+        surface: Expr,
+        /// Target tree density, trees per hectare (`1e-3` to [`MAX_FOREST_DENSITY_PER_HA`]).
+        density_per_ha: f64,
+        /// Minimum ground elevation for tree placement, metres.
+        min_elevation: f64,
+        /// Maximum ground elevation for tree placement, metres.
+        max_elevation: f64,
+        /// Maximum terrain slope `|∇z|` (rise over run) for tree placement.
+        max_slope: f64,
+        /// Relative weights for `[Sapling, Medium, OldGrowth]` when a species has `size: None`.
+        size_weights: [f64; 3],
+        /// Species mix and relative weights (1 to [`MAX_FOREST_SPECIES`]).
+        species: Vec<ForestSpecies>,
+        /// Keys placement and tree variation with the recipe's seed; 0 uses the seed itself.
+        salt: u32,
     },
 }
 
@@ -274,6 +372,11 @@ struct CheckedExpr {
     rounding: f64,
 }
 
+fn smoothstep_scalar(edge0: f64, edge1: f64, v: f64) -> f64 {
+    let t = ((v - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl Expr {
     /// The expression at `(x, y)`, metres, with the recipe's `seed`.
     #[must_use]
@@ -290,6 +393,30 @@ impl Expr {
             Self::Min(a, b) => a.eval(x, y, seed).min(b.eval(x, y, seed)),
             Self::Max(a, b) => a.eval(x, y, seed).max(b.eval(x, y, seed)),
             Self::Abs(a) => a.eval(x, y, seed).abs(),
+            Self::Clamp { lo, hi, x: inner } => inner.eval(x, y, seed).clamp(*lo, *hi),
+            Self::Smoothstep { edge0, edge1, x: inner } => {
+                smoothstep_scalar(*edge0, *edge1, inner.eval(x, y, seed))
+            }
+            Self::Mix { a, b, t } => {
+                let u = t.eval(x, y, seed).clamp(0.0, 1.0);
+                a.eval(x, y, seed) * (1.0 - u) + b.eval(x, y, seed) * u
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                let u = (x - cx) / rx;
+                let v = (y - cy) / ry;
+                (u * u + v * v).sqrt().min(1.0)
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                let u = (x - cx) / sx;
+                let v = (y - cy) / sy;
+                let q = 0.5 * (u * u + v * v);
+                if q >= 700.0 { 0.0 } else { crate::portable::portable_exp(-q) }
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len2 = dx * dx + dy * dy;
+                (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0)
+            }
         }
     }
 
@@ -351,6 +478,56 @@ impl Expr {
                     (0.0, (-l).max(h))
                 }
             }
+            Self::Clamp { lo, hi, x } => {
+                let (xl, xh) = x.range();
+                if lo.is_nan() || hi.is_nan() || xl.is_nan() || xh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (xl.clamp(*lo, *hi), xh.clamp(*lo, *hi))
+                }
+            }
+            Self::Smoothstep { edge0, edge1, x } => {
+                let (xl, xh) = x.range();
+                if edge0.is_nan() || edge1.is_nan() || xl.is_nan() || xh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let a = smoothstep_scalar(*edge0, *edge1, xl);
+                    let b = smoothstep_scalar(*edge0, *edge1, xh);
+                    (a.min(b), a.max(b))
+                }
+            }
+            Self::Mix { a, b, t } => {
+                let ((al, ah), (bl, bh), (tl, th)) = (a.range(), b.range(), t.range());
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() || tl.is_nan() || th.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let (ul, uh) = (tl.clamp(0.0, 1.0), th.clamp(0.0, 1.0));
+                    let lo = (al * (1.0 - ul) + bl * ul).min(al * (1.0 - uh) + bl * uh);
+                    let hi = (ah * (1.0 - ul) + bh * ul).max(ah * (1.0 - uh) + bh * uh);
+                    (lo, hi)
+                }
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                if cx.is_nan() || cy.is_nan() || rx.is_nan() || ry.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                if cx.is_nan() || cy.is_nan() || sx.is_nan() || sy.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                if x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
         }
     }
 
@@ -374,6 +551,30 @@ impl Expr {
             }
             Self::Min(a, b) | Self::Max(a, b) => a.slope().max(b.slope()),
             Self::Abs(a) => a.slope(),
+            Self::Clamp { lo, hi, x } => {
+                let (xl, xh) = x.range();
+                if xh <= *lo || xl >= *hi { 0.0 } else { x.slope() }
+            }
+            Self::Smoothstep { edge0, edge1, x } => {
+                let (xl, xh) = x.range();
+                let (min_e, max_e) = (edge0.min(*edge1), edge0.max(*edge1));
+                if xh <= min_e || xl >= max_e { 0.0 } else { (1.5 / (edge1 - edge0).abs()) * x.slope() }
+            }
+            Self::Mix { a, b, t } => {
+                let ((al, ah), (bl, bh), (tl, th)) = (a.range(), b.range(), t.range());
+                let (ul, uh) = (tl.clamp(0.0, 1.0), th.clamp(0.0, 1.0));
+                let (sa, sb) = (a.slope(), b.slope());
+                let mix_slope = ((1.0 - ul) * sa + ul * sb).max((1.0 - uh) * sa + uh * sb);
+                let diff = (bh - al).abs().max((ah - bl).abs());
+                let st = if th <= 0.0 || tl >= 1.0 { 0.0 } else { t.slope() };
+                mix_slope + diff * st
+            }
+            Self::Radial { rx, ry, .. } => 1.0 / rx.abs().min(ry.abs()),
+            Self::Gaussian { sx, sy, .. } => 0.61 / sx.abs().min(sy.abs()),
+            Self::Ramp { x0, y0, x1, y1 } => {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                1.0 / (dx * dx + dy * dy).sqrt()
+            }
         }
     }
 
@@ -472,6 +673,99 @@ impl Expr {
                     rounding: ca.rounding,
                 }
             }
+            Self::Clamp { lo, hi, x } => {
+                let cx = x.summary();
+                let (r_lo, r_hi) = if lo.is_nan() || hi.is_nan() || cx.lo.is_nan() || cx.hi.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (cx.lo.clamp(*lo, *hi), cx.hi.clamp(*lo, *hi))
+                };
+                let slope = if cx.hi <= *lo || cx.lo >= *hi { 0.0 } else { cx.slope };
+                let own_mag = r_lo.abs().max(r_hi.abs());
+                CheckedExpr {
+                    lo: r_lo,
+                    hi: r_hi,
+                    slope,
+                    max_mag: cx.max_mag.max(own_mag),
+                    rounding: cx.rounding,
+                }
+            }
+            Self::Smoothstep { edge0, edge1, x } => {
+                let cx = x.summary();
+                let (r_lo, r_hi) = if edge0.is_nan() || edge1.is_nan() || cx.lo.is_nan() || cx.hi.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let a = smoothstep_scalar(*edge0, *edge1, cx.lo);
+                    let b = smoothstep_scalar(*edge0, *edge1, cx.hi);
+                    (a.min(b), a.max(b))
+                };
+                let span = (edge1 - edge0).abs();
+                let (min_e, max_e) = (edge0.min(*edge1), edge0.max(*edge1));
+                let slope = if cx.hi <= min_e || cx.lo >= max_e { 0.0 } else { (1.5 / span) * cx.slope };
+                let x_mag = cx.lo.abs().max(cx.hi.abs());
+                let rounding = (1.5 / span) * (cx.rounding + f64::EPSILON * (x_mag + edge0.abs() + span))
+                    + 8.0 * f64::EPSILON;
+                CheckedExpr { lo: r_lo, hi: r_hi, slope, max_mag: cx.max_mag.max(1.0), rounding }
+            }
+            Self::Mix { a, b, t } => {
+                let (ca, cb, ct) = (a.summary(), b.summary(), t.summary());
+                let (ul, uh) = (ct.lo.clamp(0.0, 1.0), ct.hi.clamp(0.0, 1.0));
+                let (lo, hi) = if ca.lo.is_nan()
+                    || ca.hi.is_nan()
+                    || cb.lo.is_nan()
+                    || cb.hi.is_nan()
+                    || ct.lo.is_nan()
+                    || ct.hi.is_nan()
+                {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (
+                        (ca.lo * (1.0 - ul) + cb.lo * ul).min(ca.lo * (1.0 - uh) + cb.lo * uh),
+                        (ca.hi * (1.0 - ul) + cb.hi * ul).max(ca.hi * (1.0 - uh) + cb.hi * uh),
+                    )
+                };
+                let mix_slope =
+                    ((1.0 - ul) * ca.slope + ul * cb.slope).max((1.0 - uh) * ca.slope + uh * cb.slope);
+                let diff = (cb.hi - ca.lo).abs().max((ca.hi - cb.lo).abs());
+                let st = if ct.hi <= 0.0 || ct.lo >= 1.0 { 0.0 } else { ct.slope };
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let own_mag = lo.abs().max(hi.abs());
+                let rounding = ca.rounding.max(cb.rounding)
+                    + diff * ct.rounding
+                    + f64::EPSILON * (mag_a + mag_b + ca.rounding + cb.rounding + 4.0);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: mix_slope + diff * st,
+                    max_mag: ca.max_mag.max(cb.max_mag).max(ct.max_mag).max(own_mag),
+                    rounding,
+                }
+            }
+            Self::Radial { cx, cy, rx, ry } => CheckedExpr {
+                lo: 0.0,
+                hi: 1.0,
+                slope: 1.0 / rx.abs().min(ry.abs()),
+                max_mag: 1.0,
+                rounding: 16.0 * f64::EPSILON * (1.0 + cx.abs() / rx.abs() + cy.abs() / ry.abs()),
+            },
+            Self::Gaussian { cx, cy, sx, sy } => CheckedExpr {
+                lo: 0.0,
+                hi: 1.0,
+                slope: 0.61 / sx.abs().min(sy.abs()),
+                max_mag: 1.0,
+                rounding: 16.0 * f64::EPSILON * (1.0 + cx.abs() / sx.abs() + cy.abs() / sy.abs()),
+            },
+            Self::Ramp { x0, y0, x1, y1 } => {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len = (dx * dx + dy * dy).sqrt();
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: 1.0,
+                    slope: 1.0 / len,
+                    max_mag: 1.0,
+                    rounding: 16.0 * f64::EPSILON * (1.0 + (x0.abs() + y0.abs()) / len),
+                }
+            }
         }
     }
 
@@ -479,14 +773,23 @@ impl Expr {
     #[cfg(test)]
     fn size(&self) -> (usize, usize) {
         match self {
-            Self::Const(_) | Self::Value { .. } | Self::Sines { .. } => (1, 1),
-            Self::Abs(a) => {
+            Self::Const(_)
+            | Self::Value { .. }
+            | Self::Sines { .. }
+            | Self::Radial { .. }
+            | Self::Gaussian { .. }
+            | Self::Ramp { .. } => (1, 1),
+            Self::Abs(a) | Self::Clamp { x: a, .. } | Self::Smoothstep { x: a, .. } => {
                 let (n, d) = a.size();
                 (n + 1, d + 1)
             }
             Self::Add(a, b) | Self::Mul(a, b) | Self::Min(a, b) | Self::Max(a, b) => {
                 let ((an, ad), (bn, bd)) = (a.size(), b.size());
                 (an + bn + 1, ad.max(bd) + 1)
+            }
+            Self::Mix { a, b, t } => {
+                let ((an, ad), (bn, bd), (tn, td)) = (a.size(), b.size(), t.size());
+                (an + bn + tn + 1, ad.max(bd).max(td) + 1)
             }
         }
     }
@@ -620,6 +923,150 @@ impl Expr {
                 };
                 CheckedExpr { lo, hi, slope: ca.slope, max_mag: ca.max_mag, rounding: ca.rounding }
             }
+            Self::Clamp { lo, hi, x } => {
+                if !(lo.is_finite()
+                    && hi.is_finite()
+                    && lo.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && hi.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && lo <= hi)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: clamp bounds [{lo}, {hi}] must be finite, ordered, and within ±{MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                let cx = x.check_tree(at, depth + 1, nodes)?;
+                let r_lo = cx.lo.clamp(*lo, *hi);
+                let r_hi = cx.hi.clamp(*lo, *hi);
+                let slope = if cx.hi <= *lo || cx.lo >= *hi { 0.0 } else { cx.slope };
+                CheckedExpr { lo: r_lo, hi: r_hi, slope, max_mag: cx.max_mag, rounding: cx.rounding }
+            }
+            Self::Smoothstep { edge0, edge1, x } => {
+                if !(edge0.is_finite()
+                    && edge1.is_finite()
+                    && edge0.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && edge1.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && (edge1 - edge0).abs() >= MIN_WAVELENGTH)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: smoothstep edges ({edge0}, {edge1}) must be finite, within ±{MAX_EXPRESSION_MAGNITUDE}, and differ by at least {MIN_WAVELENGTH}"
+                    )));
+                }
+                let cx = x.check_tree(at, depth + 1, nodes)?;
+                let a = smoothstep_scalar(*edge0, *edge1, cx.lo);
+                let b = smoothstep_scalar(*edge0, *edge1, cx.hi);
+                let (lo, hi) = (a.min(b), a.max(b));
+                let span = (edge1 - edge0).abs();
+                let (min_e, max_e) = (edge0.min(*edge1), edge0.max(*edge1));
+                let slope = if cx.hi <= min_e || cx.lo >= max_e { 0.0 } else { (1.5 / span) * cx.slope };
+                let x_mag = cx.lo.abs().max(cx.hi.abs());
+                let rounding = (1.5 / span) * (cx.rounding + f64::EPSILON * (x_mag + edge0.abs() + span))
+                    + 8.0 * f64::EPSILON;
+                CheckedExpr { lo, hi, slope, max_mag: cx.max_mag.max(1.0), rounding }
+            }
+            Self::Mix { a, b, t } => {
+                let ca = a.check_tree(at, depth + 1, nodes)?;
+                let cb = b.check_tree(at, depth + 1, nodes)?;
+                let ct = t.check_tree(at, depth + 1, nodes)?;
+                let (ul, uh) = (ct.lo.clamp(0.0, 1.0), ct.hi.clamp(0.0, 1.0));
+                let lo = (ca.lo * (1.0 - ul) + cb.lo * ul).min(ca.lo * (1.0 - uh) + cb.lo * uh);
+                let hi = (ca.hi * (1.0 - ul) + cb.hi * ul).max(ca.hi * (1.0 - uh) + cb.hi * uh);
+                let mix_slope =
+                    ((1.0 - ul) * ca.slope + ul * cb.slope).max((1.0 - uh) * ca.slope + uh * cb.slope);
+                let diff = (cb.hi - ca.lo).abs().max((ca.hi - cb.lo).abs());
+                let st = if ct.hi <= 0.0 || ct.lo >= 1.0 { 0.0 } else { ct.slope };
+                let (mag_a, mag_b) = (ca.lo.abs().max(ca.hi.abs()), cb.lo.abs().max(cb.hi.abs()));
+                let rounding = ca.rounding.max(cb.rounding)
+                    + diff * ct.rounding
+                    + f64::EPSILON * (mag_a + mag_b + ca.rounding + cb.rounding + 4.0);
+                CheckedExpr {
+                    lo,
+                    hi,
+                    slope: mix_slope + diff * st,
+                    max_mag: ca.max_mag.max(cb.max_mag).max(ct.max_mag),
+                    rounding,
+                }
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && cx.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && cy.abs() <= MAX_EXPRESSION_MAGNITUDE)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: radial centre ({cx}, {cy}) must be finite and within ±{MAX_EXPRESSION_MAGNITUDE} m"
+                    )));
+                }
+                if !(rx.is_finite()
+                    && ry.is_finite()
+                    && *rx >= MIN_SPATIAL_SCALE
+                    && *ry >= MIN_SPATIAL_SCALE
+                    && *rx <= MAX_EXPRESSION_MAGNITUDE
+                    && *ry <= MAX_EXPRESSION_MAGNITUDE)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: radial radii ({rx}, {ry}) m must be in {MIN_SPATIAL_SCALE}..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: 1.0,
+                    slope: 1.0 / rx.min(*ry),
+                    max_mag: 1.0,
+                    rounding: 16.0 * f64::EPSILON * (1.0 + cx.abs() / rx + cy.abs() / ry),
+                }
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && cx.abs() <= MAX_EXPRESSION_MAGNITUDE
+                    && cy.abs() <= MAX_EXPRESSION_MAGNITUDE)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: gaussian centre ({cx}, {cy}) must be finite and within ±{MAX_EXPRESSION_MAGNITUDE} m"
+                    )));
+                }
+                if !(sx.is_finite()
+                    && sy.is_finite()
+                    && *sx >= MIN_SPATIAL_SCALE
+                    && *sy >= MIN_SPATIAL_SCALE
+                    && *sx <= MAX_EXPRESSION_MAGNITUDE
+                    && *sy <= MAX_EXPRESSION_MAGNITUDE)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: gaussian sigmas ({sx}, {sy}) m must be in {MIN_SPATIAL_SCALE}..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: 1.0,
+                    slope: 0.61 / sx.min(*sy),
+                    max_mag: 1.0,
+                    rounding: 16.0 * f64::EPSILON * (1.0 + cx.abs() / sx + cy.abs() / sy),
+                }
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                for (name, v) in [("x0", x0), ("y0", y0), ("x1", x1), ("y1", y1)] {
+                    if !(v.is_finite() && v.abs() <= MAX_EXPRESSION_MAGNITUDE) {
+                        return Err(VoxelError(format!(
+                            "{at}: ramp {name} = {v} m must be finite and within ±{MAX_EXPRESSION_MAGNITUDE}"
+                        )));
+                    }
+                }
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len = (dx * dx + dy * dy).sqrt();
+                if !(len.is_finite() && len >= MIN_SPATIAL_SCALE) {
+                    return Err(VoxelError(format!(
+                        "{at}: ramp span {len} m must be at least {MIN_SPATIAL_SCALE} m"
+                    )));
+                }
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: 1.0,
+                    slope: 1.0 / len,
+                    max_mag: 1.0,
+                    rounding: 16.0 * f64::EPSILON * (1.0 + (x0.abs() + y0.abs()) / len),
+                }
+            }
         };
         let own_mag = checked.lo.abs().max(checked.hi.abs());
         checked.max_mag = checked.max_mag.max(own_mag);
@@ -670,7 +1117,45 @@ impl Expr {
                 a.check_coordinates(at, reach_coord)?;
                 b.check_coordinates(at, reach_coord)
             }
-            Self::Abs(a) => a.check_coordinates(at, reach_coord),
+            Self::Abs(a) | Self::Clamp { x: a, .. } | Self::Smoothstep { x: a, .. } => {
+                a.check_coordinates(at, reach_coord)
+            }
+            Self::Mix { a, b, t } => {
+                a.check_coordinates(at, reach_coord)?;
+                b.check_coordinates(at, reach_coord)?;
+                t.check_coordinates(at, reach_coord)
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                let u = (reach_coord + cx.abs()) / *rx;
+                let v = (reach_coord + cy.abs()) / *ry;
+                if !(u.is_finite() && v.is_finite() && u < MAX_PHASE_COORD && v < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at radial scale ({rx}, {ry}) m exceeds precision"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                let u = (reach_coord + cx.abs()) / *sx;
+                let v = (reach_coord + cy.abs()) / *sy;
+                if !(u.is_finite() && v.is_finite() && u < MAX_PHASE_COORD && v < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at gaussian scale ({sx}, {sy}) m exceeds precision"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len = (dx * dx + dy * dy).sqrt();
+                let u = (reach_coord + x0.abs().max(y0.abs())) / len;
+                if !(u.is_finite() && u < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at ramp span {len:e} m exceeds precision"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -706,6 +1191,42 @@ impl Expr {
                 out.push(7);
                 a.write(out);
             }
+            Self::Clamp { lo, hi, x } => {
+                out.push(8);
+                out.extend(lo.to_bits().to_le_bytes());
+                out.extend(hi.to_bits().to_le_bytes());
+                x.write(out);
+            }
+            Self::Smoothstep { edge0, edge1, x } => {
+                out.push(9);
+                out.extend(edge0.to_bits().to_le_bytes());
+                out.extend(edge1.to_bits().to_le_bytes());
+                x.write(out);
+            }
+            Self::Mix { a, b, t } => {
+                out.push(10);
+                a.write(out);
+                b.write(out);
+                t.write(out);
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                out.push(11);
+                for v in [cx, cy, rx, ry] {
+                    out.extend(v.to_bits().to_le_bytes());
+                }
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                out.push(12);
+                for v in [cx, cy, sx, sy] {
+                    out.extend(v.to_bits().to_le_bytes());
+                }
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                out.push(13);
+                for v in [x0, y0, x1, y1] {
+                    out.extend(v.to_bits().to_le_bytes());
+                }
+            }
         }
     }
 
@@ -734,7 +1255,25 @@ impl Expr {
                 })
             }
             7 => Ok(Self::Abs(Box::new(Self::read(cur, depth + 1, nodes)?))),
-            tag => Err(format!("expression node tag {tag} is not 0..=7")),
+            8 => Ok(Self::Clamp {
+                lo: cur.f64()?,
+                hi: cur.f64()?,
+                x: Box::new(Self::read(cur, depth + 1, nodes)?),
+            }),
+            9 => Ok(Self::Smoothstep {
+                edge0: cur.f64()?,
+                edge1: cur.f64()?,
+                x: Box::new(Self::read(cur, depth + 1, nodes)?),
+            }),
+            10 => Ok(Self::Mix {
+                a: Box::new(Self::read(cur, depth + 1, nodes)?),
+                b: Box::new(Self::read(cur, depth + 1, nodes)?),
+                t: Box::new(Self::read(cur, depth + 1, nodes)?),
+            }),
+            11 => Ok(Self::Radial { cx: cur.f64()?, cy: cur.f64()?, rx: cur.f64()?, ry: cur.f64()? }),
+            12 => Ok(Self::Gaussian { cx: cur.f64()?, cy: cur.f64()?, sx: cur.f64()?, sy: cur.f64()? }),
+            13 => Ok(Self::Ramp { x0: cur.f64()?, y0: cur.f64()?, x1: cur.f64()?, y1: cur.f64()? }),
+            tag => Err(format!("expression node tag {tag} is not 0..=13")),
         }
     }
 }
@@ -786,6 +1325,82 @@ impl Recipe {
                         )));
                     }
                 }
+                Layer::Forest {
+                    bark_material,
+                    foliage_material,
+                    lo,
+                    hi,
+                    surface,
+                    density_per_ha,
+                    min_elevation,
+                    max_elevation,
+                    max_slope,
+                    size_weights,
+                    species,
+                    ..
+                } => {
+                    check_material(&format!("{at}.bark_material"), *bark_material)?;
+                    check_material(&format!("{at}.foliage_material"), *foliage_material)?;
+                    check_box(&at, lo.iter().chain(hi.iter()))?;
+                    if !(lo[0] < hi[0] && lo[1] < hi[1]) {
+                        return Err(VoxelError(format!("{at}: lo {lo:?} must be south-west of hi {hi:?}")));
+                    }
+                    let surface_at = format!("{at}.surface");
+                    let mut nodes = 0usize;
+                    surface.check_tree(&surface_at, 1, &mut nodes)?;
+                    let reach_coord = lo[0].abs().max(hi[0].abs()).max(lo[1].abs()).max(hi[1].abs()) + 1024.0;
+                    surface.check_coordinates(&surface_at, reach_coord)?;
+                    if !(density_per_ha.is_finite()
+                        && *density_per_ha >= 1.0e-3
+                        && *density_per_ha <= MAX_FOREST_DENSITY_PER_HA)
+                    {
+                        return Err(VoxelError(format!(
+                            "{at}.density_per_ha: {density_per_ha} must be in 1e-3..={MAX_FOREST_DENSITY_PER_HA}"
+                        )));
+                    }
+                    if !(min_elevation.is_finite()
+                        && max_elevation.is_finite()
+                        && min_elevation.abs() <= MAX_EXPRESSION_MAGNITUDE
+                        && max_elevation.abs() <= MAX_EXPRESSION_MAGNITUDE
+                        && min_elevation <= max_elevation)
+                    {
+                        return Err(VoxelError(format!(
+                            "{at}: elevation bounds [{min_elevation}, {max_elevation}] m must be finite, ordered, and within ±{MAX_EXPRESSION_MAGNITUDE}"
+                        )));
+                    }
+                    if !(max_slope.is_finite() && *max_slope >= 0.0 && *max_slope <= 1.0e6) {
+                        return Err(VoxelError(format!(
+                            "{at}.max_slope: {max_slope} must be finite and in 0..=1e6"
+                        )));
+                    }
+                    let sw_sum: f64 = size_weights.iter().sum();
+                    if !(size_weights.iter().all(|w| w.is_finite() && *w >= 0.0 && *w <= 1.0e6)
+                        && sw_sum > 0.0)
+                    {
+                        return Err(VoxelError(format!(
+                            "{at}.size_weights: weights must be finite in 0..=1e6 with a positive sum"
+                        )));
+                    }
+                    if species.is_empty() || species.len() > MAX_FOREST_SPECIES {
+                        return Err(VoxelError(format!(
+                            "{at}.species: {} entries; must be 1..={MAX_FOREST_SPECIES}",
+                            species.len()
+                        )));
+                    }
+                    let mut weight_sum = 0.0_f64;
+                    for (k, entry) in species.iter().enumerate() {
+                        if !(entry.weight.is_finite() && entry.weight >= 0.0 && entry.weight <= 1.0e6) {
+                            return Err(VoxelError(format!(
+                                "{at}.species[{k}].weight: {} must be finite and in 0..=1e6",
+                                entry.weight
+                            )));
+                        }
+                        weight_sum += entry.weight;
+                    }
+                    if weight_sum <= 0.0 || weight_sum.is_nan() {
+                        return Err(VoxelError(format!("{at}.species: total weight must be positive")));
+                    }
+                }
             }
         }
         Ok(())
@@ -823,6 +1438,40 @@ impl Recipe {
                     for v in at {
                         out.extend(v.to_bits().to_le_bytes());
                     }
+                }
+                Layer::Forest {
+                    bark_material,
+                    foliage_material,
+                    lo,
+                    hi,
+                    surface,
+                    density_per_ha,
+                    min_elevation,
+                    max_elevation,
+                    max_slope,
+                    size_weights,
+                    species,
+                    salt,
+                } => {
+                    out.push(3);
+                    out.push(*bark_material);
+                    out.push(*foliage_material);
+                    for v in lo
+                        .iter()
+                        .chain(hi)
+                        .chain([density_per_ha, min_elevation, max_elevation, max_slope])
+                        .chain(size_weights)
+                    {
+                        out.extend(v.to_bits().to_le_bytes());
+                    }
+                    out.extend(salt.to_le_bytes());
+                    out.extend((species.len() as u32).to_le_bytes());
+                    for entry in species {
+                        out.push(entry.species.tag());
+                        out.push(entry.size.map_or(255, TreeSize::tag));
+                        out.extend(entry.weight.to_bits().to_le_bytes());
+                    }
+                    surface.write(&mut out);
                 }
             }
         }
@@ -888,7 +1537,61 @@ impl Recipe {
                         let at = [cur.f64()?, cur.f64()?, cur.f64()?];
                         layers.push(Layer::Structure { material, kind, at });
                     }
-                    tag => return Err(format!("layer tag {tag} is not 0, 1 or 2")),
+                    3 => {
+                        let bark_material = cur.byte()?;
+                        let foliage_material = cur.byte()?;
+                        let lo = [cur.f64()?, cur.f64()?];
+                        let hi = [cur.f64()?, cur.f64()?];
+                        let density_per_ha = cur.f64()?;
+                        let min_elevation = cur.f64()?;
+                        let max_elevation = cur.f64()?;
+                        let max_slope = cur.f64()?;
+                        let size_weights = [cur.f64()?, cur.f64()?, cur.f64()?];
+                        let salt = cur.u32()?;
+                        let sp_count = cur.u32()? as usize;
+                        if sp_count == 0 || sp_count > MAX_FOREST_SPECIES {
+                            return Err(format!(
+                                "forest species count {sp_count} must be 1..={MAX_FOREST_SPECIES}"
+                            ));
+                        }
+                        if sp_count.saturating_mul(10) > cur.bytes.len() {
+                            return Err("the recipe bytes are cut short".into());
+                        }
+                        let mut species = Vec::with_capacity(sp_count);
+                        for _ in 0..sp_count {
+                            let sp_tag = cur.byte()?;
+                            let sp = TreeSpecies::from_tag(sp_tag)
+                                .ok_or_else(|| format!("tree species tag {sp_tag} is not 0..=6"))?;
+                            let sz_tag = cur.byte()?;
+                            let sz = if sz_tag == 255 {
+                                None
+                            } else {
+                                Some(
+                                    TreeSize::from_tag(sz_tag)
+                                        .ok_or_else(|| format!("tree size tag {sz_tag} is not 0..=2"))?,
+                                )
+                            };
+                            let weight = cur.f64()?;
+                            species.push(ForestSpecies { species: sp, size: sz, weight });
+                        }
+                        let mut nodes = 0usize;
+                        let surface = Expr::read(&mut cur, 1, &mut nodes)?;
+                        layers.push(Layer::Forest {
+                            bark_material,
+                            foliage_material,
+                            lo,
+                            hi,
+                            surface,
+                            density_per_ha,
+                            min_elevation,
+                            max_elevation,
+                            max_slope,
+                            size_weights,
+                            species,
+                            salt,
+                        });
+                    }
+                    tag => return Err(format!("layer tag {tag} is not 0..=3")),
                 }
             }
             if !cur.bytes.is_empty() {
@@ -991,6 +1694,82 @@ fn structure_box(kind: Structure, at: [f64; 3]) -> Aabb {
     Aabb::new(Vec3::from_array(at), Vec3::new(at[0] + size[0], at[1] + size[1], at[2] + size[2]))
 }
 
+/// Which part of a [`Layer::Forest`] a [`ForestPartSolid`] represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForestPartKind {
+    Wood,
+    Foliage,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ForestPartSolid {
+    eval: Arc<ForestEvaluator>,
+    kind: ForestPartKind,
+}
+
+impl Solid for ForestPartSolid {
+    fn bounds(&self) -> Aabb {
+        self.eval.bounds()
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        match self.kind {
+            ForestPartKind::Wood => self.eval.contains_wood(p),
+            ForestPartKind::Foliage => self.eval.contains_foliage(p),
+        }
+    }
+
+    fn cover(&self, b: &Aabb) -> Cover {
+        self.eval.cover(b)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ForestPartSolids {
+    bark_material: u8,
+    foliage_material: u8,
+    wood: ForestPartSolid,
+    foliage: ForestPartSolid,
+}
+
+impl Layer {
+    /// Trunk collision boxes for a [`Layer::Forest`] overlapping `[min, max]`, metres (empty for
+    /// non-forest layers).
+    #[must_use]
+    pub fn forest_trunk_boxes(&self, min: [f64; 3], max: [f64; 3], seed: u64) -> Vec<([f64; 3], [f64; 3])> {
+        let Self::Forest {
+            lo,
+            hi,
+            surface,
+            density_per_ha,
+            min_elevation,
+            max_elevation,
+            max_slope,
+            size_weights,
+            species,
+            salt,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let eval = ForestEvaluator::new(
+            *lo,
+            *hi,
+            surface.clone(),
+            *density_per_ha,
+            *min_elevation,
+            *max_elevation,
+            *max_slope,
+            *size_weights,
+            species.clone(),
+            seed,
+            keyed(seed, *salt),
+        );
+        eval.trunk_boxes_in(min, max)
+    }
+}
+
 /// One layer made into a [`Solid`], with the recipe's seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSolid {
@@ -1000,20 +1779,56 @@ pub struct LayerSolid {
     slope: f64,
     max_mag: f64,
     rounding: f64,
+    forest: Option<Box<ForestPartSolids>>,
 }
 
 impl LayerSolid {
     /// The layer `layer` of a recipe with seed `seed`.
     #[must_use]
     pub fn new(layer: Layer, seed: u64) -> Self {
-        let (range, slope, max_mag, rounding) = match &layer {
-            Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0),
+        let (range, slope, max_mag, rounding, forest) = match &layer {
+            Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0, None),
             Layer::HeightField { height, .. } => {
                 let c = height.summary();
-                ((c.lo, c.hi), c.slope, c.max_mag, c.rounding)
+                ((c.lo, c.hi), c.slope, c.max_mag, c.rounding, None)
+            }
+            Layer::Forest {
+                bark_material,
+                foliage_material,
+                lo,
+                hi,
+                surface,
+                density_per_ha,
+                min_elevation,
+                max_elevation,
+                max_slope,
+                size_weights,
+                species,
+                salt,
+            } => {
+                let eval = Arc::new(ForestEvaluator::new(
+                    *lo,
+                    *hi,
+                    surface.clone(),
+                    *density_per_ha,
+                    *min_elevation,
+                    *max_elevation,
+                    *max_slope,
+                    *size_weights,
+                    species.clone(),
+                    seed,
+                    keyed(seed, *salt),
+                ));
+                let parts = Box::new(ForestPartSolids {
+                    bark_material: *bark_material,
+                    foliage_material: *foliage_material,
+                    wood: ForestPartSolid { eval: Arc::clone(&eval), kind: ForestPartKind::Wood },
+                    foliage: ForestPartSolid { eval, kind: ForestPartKind::Foliage },
+                });
+                ((0.0, 0.0), 0.0, 0.0, 0.0, Some(parts))
             }
         };
-        Self { layer, seed, range, slope, max_mag, rounding }
+        Self { layer, seed, range, slope, max_mag, rounding, forest }
     }
 
     /// The layer's surface height at `(x, y)`, metres; `None` for a slab.
@@ -1022,6 +1837,7 @@ impl LayerSolid {
         match &self.layer {
             Layer::Slab { .. } | Layer::Structure { .. } => None,
             Layer::HeightField { height, .. } => Some(height.eval(x, y, self.seed)),
+            Layer::Forest { surface, .. } => Some(surface.eval(x, y, self.seed)),
         }
     }
 
@@ -1032,6 +1848,7 @@ impl LayerSolid {
             Layer::Slab { material, .. }
             | Layer::HeightField { material, .. }
             | Layer::Structure { material, .. } => *material,
+            Layer::Forest { bark_material, .. } => *bark_material,
         }
     }
 }
@@ -1045,6 +1862,7 @@ impl Solid for LayerSolid {
                 Vec3::new(lo[0], lo[1], *bottom),
                 Vec3::new(hi[0], hi[1], self.range.1 + 2.0 * self.rounding),
             ),
+            Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.bounds(),
         }
     }
 
@@ -1064,6 +1882,7 @@ impl Solid for LayerSolid {
                     && p.z >= *bottom
                     && p.z <= height.eval(p.x, p.y, self.seed)
             }
+            Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.eval.contains_any(p),
         }
     }
 
@@ -1104,6 +1923,7 @@ impl Solid for LayerSolid {
                     |x, y| height.eval(x, y, self.seed),
                 )
             }
+            Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.cover(b),
         }
     }
 }
@@ -1147,7 +1967,16 @@ impl Generator {
     /// The layers as the world's pieces ([`Piece`]), for a world built beside other pieces.
     #[must_use]
     pub fn pieces(&self) -> Vec<Piece<'_>> {
-        self.solids.iter().map(|s| Piece { solid: s, material: s.material() }).collect()
+        let mut out = Vec::with_capacity(self.solids.len());
+        for s in &self.solids {
+            if let Some(parts) = &s.forest {
+                out.push(Piece { solid: &parts.wood, material: parts.bark_material });
+                out.push(Piece { solid: &parts.foliage, material: parts.foliage_material });
+            } else {
+                out.push(Piece { solid: s, material: s.material() });
+            }
+        }
+        out
     }
 
     /// Chunk `key` on `grid`: a pure function of the recipe, the grid and the key, with every

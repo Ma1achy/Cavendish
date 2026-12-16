@@ -569,6 +569,7 @@ fn generators_call_no_transcendentals() {
     assert!(world_prod.contains("pub fn voxelise_chunk") && world_prod.contains("pub fn height_field_cover"));
     for (file, source) in [
         ("recipe.rs", include_str!("../recipe.rs")),
+        ("recipe/forest.rs", include_str!("forest.rs")),
         ("recipe/structures.rs", include_str!("structures.rs")),
         ("voxel/world.rs (production)", world_prod),
         ("voxel/mod.rs", include_str!("../voxel/mod.rs")),
@@ -950,4 +951,135 @@ fn a_structures_collision_boxes_hold_it_and_keep_its_gap() {
     );
     // Control: the pole's box does not hold the bridge's deck.
     assert!(!Pole.boxes().iter().any(|(lo, hi)| lo[0] <= 10.0 && 10.0 <= hi[0]));
+}
+
+#[test]
+fn blending_expressions_keep_range_slope_bytes_and_raster_oracle() {
+    let radial = Expr::Radial { cx: 1.5, cy: -2.0, rx: 14.0, ry: 10.0 };
+    let gaussian = Expr::Gaussian { cx: -3.0, cy: 2.5, sx: 8.0, sy: 6.0 };
+    let ramp = Expr::Ramp { x0: -12.0, y0: -6.0, x1: 12.0, y1: 6.0 };
+    let smooth = Expr::Smoothstep { edge0: 0.2, edge1: 0.85, x: boxed(radial.clone()) };
+    let clamped = Expr::Clamp { lo: -1.5, hi: 2.5, x: boxed(hills()) };
+    let mixed = Expr::Mix {
+        a: boxed(Expr::Const(1.0)),
+        b: boxed(Expr::Add(
+            boxed(Expr::Const(6.0)),
+            boxed(Expr::Mul(boxed(Expr::Const(4.0)), boxed(gaussian.clone()))),
+        )),
+        t: boxed(Expr::Smoothstep { edge0: 0.1, edge1: 0.9, x: boxed(ramp.clone()) }),
+    };
+
+    for (n, e) in [&radial, &gaussian, &ramp, &smooth, &clamped, &mixed].into_iter().enumerate() {
+        e.validate("blend").unwrap_or_else(|err| panic!("expr {n}: {err}"));
+        let (lo, hi) = e.range();
+        let slope = e.slope();
+        for (i, (x, y)) in points(20_000, 30.0).enumerate() {
+            let v = e.eval(x, y, 17);
+            assert!(v >= lo - 1e-12 && v <= hi + 1e-12, "expr {n}: {v} outside [{lo}, {hi}]");
+            let idx = (n as u64) * 50_000 + i as u64;
+            let (mut ux, uy) = (unit_from(9, idx) - 0.5, unit_from(10, idx) - 0.5);
+            if ux == 0.0 && uy == 0.0 {
+                ux = 0.5;
+            }
+            let step_scale = exp2i(-5 - (i % 8) as i32);
+            let norm = (ux * ux + uy * uy).sqrt();
+            let (dx, dy) = (ux / norm * step_scale, uy / norm * step_scale);
+            let w = e.eval(x + dx, y + dy, 17);
+            let dist = (dx * dx + dy * dy).sqrt();
+            assert!(
+                (w - v).abs() <= slope * dist + 1e-12,
+                "expr {n}: step diff {} over {dist} m exceeds slope {slope}",
+                (w - v).abs()
+            );
+        }
+    }
+
+    // Invalid bounds are refused.
+    assert!(Expr::Clamp { lo: 2.0, hi: 1.0, x: boxed(Expr::Const(0.0)) }.validate("e").is_err());
+    assert!(Expr::Smoothstep { edge0: 1.0, edge1: 1.0, x: boxed(Expr::Const(0.0)) }.validate("e").is_err());
+    assert!(Expr::Radial { cx: 0.0, cy: 0.0, rx: 0.0, ry: 5.0 }.validate("e").is_err());
+    assert!(Expr::Gaussian { cx: 0.0, cy: 0.0, sx: 5.0, sy: -1.0 }.validate("e").is_err());
+    assert!(Expr::Ramp { x0: 3.0, y0: 4.0, x1: 3.0, y1: 4.0 }.validate("e").is_err());
+
+    // Canonical bytes round-trip and raster oracle equality.
+    let blended_recipe = Recipe {
+        seed: 77,
+        layers: vec![Layer::HeightField {
+            material: 0,
+            lo: [-16.0, -16.0],
+            hi: [16.0, 16.0],
+            bottom: -4.0,
+            height: Expr::Clamp { lo: -2.0, hi: 12.0, x: boxed(mixed) },
+        }],
+    };
+    let bytes = blended_recipe.to_bytes();
+    assert_eq!(Recipe::from_bytes(&bytes).unwrap(), blended_recipe);
+
+    let g = Generator::new(&blended_recipe).unwrap();
+    let w = WorldGrid { origin: Vec3::new(0.1, -0.2, 0.0), pitch: 0.5, supersample: 2 };
+    let empty = || (vec![0u8; CHUNK_CELLS], vec![0u8; CHUNK_CELLS]);
+    for z in -1..=1 {
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let key = ChunkKey::new(x, y, z);
+                let got = g.chunk(&w, key).unwrap().as_ref().map_or_else(empty, Chunk::expand);
+                let expected = g.raster_chunk(&w, key).unwrap();
+                assert_eq!(got, expected, "blended raster mismatch at {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn forest_layer_matches_raster_oracle_and_round_trips_bytes() {
+    let forest_recipe = Recipe {
+        seed: 2026,
+        layers: vec![
+            Layer::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                lo: [-12.0, -12.0],
+                hi: [12.0, 12.0],
+                surface: Expr::Const(0.0),
+                density_per_ha: 600.0,
+                min_elevation: -5.0,
+                max_elevation: 20.0,
+                max_slope: 1.0,
+                size_weights: [0.3, 0.5, 0.2],
+                species: ALL_TREE_SPECIES
+                    .into_iter()
+                    .map(|species| ForestSpecies { species, size: None, weight: 1.0 })
+                    .collect(),
+                salt: 5,
+            },
+            Layer::Slab { material: 0, lo: [-16.0, -16.0, -2.0], hi: [16.0, 16.0, 0.0] },
+        ],
+    };
+    forest_recipe.validate().unwrap();
+    let bytes = forest_recipe.to_bytes();
+    assert_eq!(Recipe::from_bytes(&bytes).unwrap(), forest_recipe);
+
+    let g = Generator::new(&forest_recipe).unwrap();
+    let w = WorldGrid { origin: Vec3::new(0.05, -0.05, 0.0), pitch: 0.25, supersample: 1 };
+    let empty = || (vec![0u8; CHUNK_CELLS], vec![0u8; CHUNK_CELLS]);
+    let (mut bark_cells, mut foliage_cells) = (0usize, 0usize);
+    for z in 0..=1 {
+        for x in -1..=0 {
+            let key = ChunkKey::new(x, 0, z);
+            let fast = g.chunk(&w, key).unwrap();
+            let got = fast.as_ref().map_or_else(empty, Chunk::expand);
+            let expected = g.raster_chunk(&w, key).unwrap();
+            assert_eq!(got, expected, "forest raster mismatch at {key:?}");
+            for (&c, &m) in got.0.iter().zip(&got.1) {
+                if c > 0 {
+                    if m == 1 {
+                        bark_cells += 1;
+                    } else if m == 2 {
+                        foliage_cells += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bark_cells > 10 && foliage_cells > 50, "bark={bark_cells}, foliage={foliage_cells}");
 }
