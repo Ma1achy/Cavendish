@@ -653,12 +653,12 @@ mod tests {
             }
         }
         assert!(
-            (41.4..=42.9).contains(&best_ang[0]),
+            (41.5..=42.8).contains(&best_ang[0]),
             "primary red peak must be near 42°: got {:.2}°",
             best_ang[0]
         );
         assert!(
-            (40.3..=41.7).contains(&best_ang[2]),
+            (40.3..=41.6).contains(&best_ang[2]),
             "primary blue peak must be inside red (~41°): got {:.2}°",
             best_ang[2]
         );

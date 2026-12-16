@@ -191,19 +191,23 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         let sun_dir = w.daylight[1].xyz;
         let ndl = max(dot(normal, sun_dir), 0.0);
         if ndl > 0.0 && sun_vis > 0.0 {
-            let half_v = normalize(sun_dir + view_dir);
-            let ndh = max(dot(normal, half_v), 0.0);
-            let vdh = max(dot(view_dir, half_v), 0.0);
-            let f_sun = wet_schlick_fresnel(vdh);
-            let alpha = mix(0.30, 0.06, face_wet);
-            let a2 = alpha * alpha;
-            let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-            let ndf = a2 / (3.14159265 * max(denom * denom, 1.0e-6));
-            let vis = 1.0 / max(
-                (ndl + sqrt(a2 + (1.0 - a2) * ndl * ndl)) * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)),
-                1.0e-6
-            );
-            spec = spec + sun_vis * w.daylight[2].xyz * (f_sun * ndf * vis * ndl);
+            let half_raw = sun_dir + view_dir;
+            let half_len = length(half_raw);
+            if half_len > 1.0e-6 {
+                let half_v = half_raw / half_len;
+                let ndh = max(dot(normal, half_v), 0.0);
+                let vdh = max(dot(view_dir, half_v), 0.0);
+                let f_sun = wet_schlick_fresnel(vdh);
+                let alpha = mix(0.30, 0.06, face_wet);
+                let a2 = alpha * alpha;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (3.14159265 * max(denom * denom, 1.0e-6));
+                let vis = 1.0 / max(
+                    (ndl + sqrt(a2 + (1.0 - a2) * ndl * ndl)) * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)),
+                    1.0e-6
+                );
+                spec = spec + sun_vis * w.daylight[2].xyz * (f_sun * ndf * vis * ndl);
+            }
         }
         colour = colour + face_wet * w.rain.z * spec;
     }

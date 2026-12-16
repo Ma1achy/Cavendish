@@ -12,7 +12,8 @@ use std::sync::Arc;
 use cav_core::Vec3;
 use cav_core::atmosphere::AtmosphereLuts;
 use cav_core::rain::{
-    RainExtinctionControl, marshall_palmer_extinction_analytic_per_m, marshall_palmer_extinction_with_control,
+    RainExtinctionControl, RainbowPhaseLut, marshall_palmer_extinction_analytic_per_m,
+    marshall_palmer_extinction_with_control,
 };
 use cav_core::time::Time;
 use cav_core::voxel::Leaf;
@@ -22,7 +23,9 @@ use cav_gpu::Gpu;
 use cav_prof::memory::{LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles};
 use cav_render::aerial::Aerial;
 use cav_render::daylight::{Daylight, tone};
-use cav_render::rain::{RainControl, WET_ALBEDO_FACTOR, wet_surface_radiance};
+use cav_render::rain::{
+    RainControl, RainUniform, WET_ALBEDO_FACTOR, eval_rain_pixel_twin, wet_surface_radiance,
+};
 use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, SkyCamera, UNIT_WHITE_PER_SR};
 use cav_render::{Camera, Frame, PaneTarget, Renderer};
 use cav_sim::look::LookSpec;
@@ -249,16 +252,32 @@ fn gpu_rain1_marshall_palmer_extinction_attenuates_distant_wall_and_controls_fai
     let with_ap = ap.apply(
         &luts.aerial_perspective,
         lit_wall,
-        [0.0, 0.0, 4.0],
+        [0.0, 0.0, 0.0],
         cam.eye.to_f32(),
         cam.forward.to_f32(),
         false,
         SIZE[0] / 2,
         SIZE[1] / 2,
     );
-    let want = tone(with_ap).map(encode_srgb8);
-    // Allow small tolerance for any faint rain streak over the centre pixel.
-    assert!(max_channel_diff(px_rain, want) <= 6, "50 mm/h 400 m wall GPU={px_rain:?} vs CPU twin={want:?}");
+    let rain_src = rain_50.to_rain_source(scene.wind.as_ref());
+    let rain_u = RainUniform::of(
+        &cam,
+        SIZE,
+        &rain_src,
+        Time::ZERO,
+        sun,
+        Daylight::BEAUTY.sun_colour,
+        Daylight::BEAUTY.sky,
+        UNIT_WHITE_PER_SR,
+        true,
+        &RainbowPhaseLut::build(rain_50.precipitation_mm_h),
+        [0.0, 0.0],
+    );
+    let d_raw = (cam.near / 400.0) as f32;
+    let rain_add = eval_rain_pixel_twin(&rain_u, SIZE[0] / 2, SIZE[1] / 2, d_raw);
+    let toned = tone(with_ap);
+    let want = [0, 1, 2].map(|c| encode_srgb8(toned[c] + rain_add[c]));
+    assert!(max_channel_diff(px_rain, want) <= 2, "50 mm/h 400 m wall GPU={px_rain:?} vs CPU twin={want:?}");
 
     // Paired failing control check on Marshall-Palmer extinction.
     let analytic = marshall_palmer_extinction_analytic_per_m(50.0);
@@ -456,24 +475,35 @@ fn gpu_rain4_optional_mie_rainbow_at_antisolar_42_deg() {
     let rgba_bow = render_at_time(&gpu, &renderer, &scene, None, &view_bow, Time::ZERO);
 
     let mut max_red_delta = 0_i32;
+    let mut max_outer_rim_r_minus_b = 0_i32;
     let mut bow_pixels = 0_usize;
     for y in 0..SIZE[1] {
         for x in 0..SIZE[0] {
             let a = pixel_rgb(&rgba_no_bow, SIZE[0], x, y);
             let b = pixel_rgb(&rgba_bow, SIZE[0], x, y);
             let dr = i32::from(b[0]) - i32::from(a[0]);
+            let db = i32::from(b[2]) - i32::from(a[2]);
             if max_channel_diff(a, b) > 4 {
                 bow_pixels += 1;
             }
             if dr > max_red_delta {
                 max_red_delta = dr;
             }
+            if dr > 6 && dr - db > max_outer_rim_r_minus_b {
+                max_outer_rim_r_minus_b = dr - db;
+            }
         }
     }
     assert!(
-        bow_pixels >= 200 && max_red_delta >= 12,
-        "optional ~42 deg rainbow must light >= 200 pixels with visible red rim: pixels={bow_pixels}, max_dr={max_red_delta}"
+        bow_pixels >= 200 && max_red_delta >= 12 && max_outer_rim_r_minus_b > 0,
+        "optional ~42 deg rainbow must light >= 200 pixels with red outer rim (R - B > 0): pixels={bow_pixels}, max_dr={max_red_delta}, outer_r_minus_b={max_outer_rim_r_minus_b}"
     );
+
+    // Below-horizon sun produces exact zero rainbow contribution (`rainbow == true` matches `false`).
+    renderer.world_parts().1.lock().unwrap().daylight.sun_direction = [0.95_f32, 0.0, -0.312_25];
+    let rgba_sub_bow = render_at_time(&gpu, &renderer, &scene, None, &view_bow, Time::ZERO);
+    let rgba_sub_no_bow = render_at_time(&gpu, &renderer, &scene, None, &view_no_bow, Time::ZERO);
+    assert_eq!(rgba_sub_bow, rgba_sub_no_bow, "below-horizon sun must yield exact 0.0 rainbow contribution");
 }
 
 /// `RAIN-5`: Data look and non-`Shaded` draw styles allocate `0 B` `RainGpu` VRAM, stay
@@ -532,8 +562,20 @@ fn gpu_rain5_data_look_invariance_zero_vram_and_ledger() {
     let _ = render_png_at_time(&gpu, &renderer, &scene, Some(&wf), &view_storm, Time::ZERO);
     assert!(renderer.rain_bytes() > 0, "active Storm rain must allocate RainGpu uniform buffer");
 
+    // Storm -> Clear dry transition releases RainGpu immediately to 0 B.
+    let _ = render_png_at_time(&gpu, &renderer, &scene, Some(&wf), &view_clear, Time::ZERO);
+    assert_eq!(renderer.rain_bytes(), 0, "storm -> Clear dry transition must release RainGpu to 0 B");
+
+    // Storm -> Data transition also releases RainGpu to 0 B and stays bit-identical.
+    let _ = render_png_at_time(&gpu, &renderer, &scene, Some(&wf), &view_storm, Time::ZERO);
+    assert!(renderer.rain_bytes() > 0);
     let png_after = render_png_at_time(&gpu, &renderer, &scene, Some(&wf), &view_data, Time::ZERO);
     assert_eq!(png_clean, png_after, "data look after Storm+Rainbow must stay bit-identical");
+    assert_eq!(
+        renderer.rain_bytes(),
+        0,
+        "returning to data look after Storm+Rainbow must release RainGpu to 0 B"
+    );
 
     // PR-M2a / PR-M3 8-cycle GPU memory ledger check cycling dry/rainy/rainbow presets.
     let sky_scene = empty_sky_scene();

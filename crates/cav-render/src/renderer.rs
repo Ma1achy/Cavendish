@@ -1981,6 +1981,7 @@ impl Renderer {
                 &mut timing,
             )
         } else {
+            self.clear_rain_gpu();
             (0, 0, 0)
         };
         let (hdr_passes, hdr_draws, hdr_dispatches, hdr_indirect_draws, hdr_bytes_uploaded) =
