@@ -3852,12 +3852,7 @@ impl WorldGpu {
             if self.surfaces.contains_key(&key) {
                 let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn_set, &has_finer_set, key.0, key.1);
                 surface_masks.insert(key, (c27, f27));
-                let idx_f27 = if key.0 == 1 {
-                    cav_sim::world::coarse::l1_finer_27_mask(&drawn_set, &has_finer_set, key.0, key.1)
-                } else {
-                    f27
-                };
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, idx_f27);
+                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
             } else {
                 uploaded_bytes += self.ensure_coarse_brick(
                     gpu,
@@ -5355,12 +5350,7 @@ impl WorldGpu {
                 let (c27, f27, cf, ff) =
                     surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1);
                 surface_masks.insert(key, (c27, f27));
-                let idx_f27 = if key.0 == 1 {
-                    cav_sim::world::coarse::l1_finer_27_mask(&partition_set, &has_finer_set, key.0, key.1)
-                } else {
-                    f27
-                };
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, idx_f27);
+                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
                 continue;
             }
             let Some(src_brick) = brick_source(&self.bricks, &key) else { continue };
@@ -8291,7 +8281,11 @@ mod tests {
             "KeyHasher surface_neighbour_masks must match cav_sim::world::coarse::surface_neighbour_masks identically"
         );
         assert_ne!(c27 & neighbour_27_bit([-1, 0, 0]), 0, "coarser -X neighbour must set coarser_27");
-        assert_eq!(f27, 0, "L1 facing cubic L0 uses finer_face skirts, not smooth finer_27 stitch pins");
+        assert_ne!(
+            f27 & neighbour_27_bit([1, 0, 0]),
+            0,
+            "L1 facing cubic L0 must set finer_27 so L0|L1 + L1|L2 staircase corners stay pinned and bridged"
+        );
         assert_eq!(cf, 1 << 0, "coarse_face must mark -X (bit 0)");
         assert_eq!(ff, 1 << 1, "finer_face at L1 must mark +X L0 step (bit 1)");
 

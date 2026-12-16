@@ -149,25 +149,34 @@ fn gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer() {
     // increases by the exact `2×` `SurfaceArena` delta, and `PR-M3` vs `wgpu` backend holds!
     let chunk_meshes_before = ledger.gpu_kind(GpuMemoryKind::ChunkMeshes).live_bytes;
     let big_surface = {
-        let w = World::new(scene.world.as_ref().expect("world"));
-        let mut cache = cav_core::voxel::coarse::CoarseCache::new();
-        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::new();
-        let mut sm = w
-            .coarse_surface(1, ChunkKey::new(0, 0, -1), &mut cache, &mut mesher)
-            .expect("build coarse surface")
-            .expect("non-empty coarse surface");
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, ChunkKey::new(0, 0, 0));
+        for z in 0..16 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    cb.fraction[x + 32 * (y + 32 * z)] = 1.0;
+                }
+            }
+        }
+        let mut sm = cav_core::voxel::coarse::mesh::surface_mesh(
+            &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&cb),
+            &wf.colours,
+        );
+        assert!(!sm.vertices.is_empty(), "half-filled L1 brick must produce a non-empty SurfaceMesh");
         let v0 = sm.vertices[0];
         sm.vertices.resize(40_000, v0);
         sm.indices = (0..240_000u32).map(|i| i % 3).collect();
         Arc::new(sm)
     };
     let mut wf_grown = wf.clone();
-    // Place two `40,000`-vertex / `240,000`-index surfaces in the outer `L1` ring (`ring = 4` ->
-    // `L1` draws outside the central `L0` hole, e.g. `(1, (-3, 0, 0))` and `(1, (3, 0, 0))`), so
+    let k_left = (1, ChunkKey::new(-3, 0, 0));
+    let k_right = (1, ChunkKey::new(3, 0, 0));
+    // Place two `40,000`-vertex / `240,000`-index surfaces on an explicit `LodFrame::list` so
     // buddy allocations (`2 × 65,536 > 65,536` verts and `2 × 262,144 > 393,216` indices) grow both!
-    wf_grown.surfaces.insert((1, ChunkKey::new(-3, 0, 0)), Arc::clone(&big_surface));
-    wf_grown.surfaces.insert((1, ChunkKey::new(3, 0, 0)), Arc::clone(&big_surface));
-    let grown_frame = Frame { world: Some(&wf_grown), ..frame };
+    wf_grown.surfaces.insert(k_left, Arc::clone(&big_surface));
+    wf_grown.surfaces.insert(k_right, Arc::clone(&big_surface));
+    let grown_lod =
+        cav_sim::world::lod_view::LodFrame { list: Some(vec![k_left, k_right]), ..Default::default() };
+    let grown_frame = Frame { world: Some(&wf_grown), lod: Some(&grown_lod), ..frame };
     renderer.draw_complete(&gpu, &target, grown_frame).expect("draw_complete with SurfaceArena growth");
     let _ = gpu.read_rgba8(target.texture()).expect("read_rgba8 after growth");
 

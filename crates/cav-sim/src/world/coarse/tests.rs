@@ -880,10 +880,10 @@ fn lt6_real_live_cut_flights_on_town_hill_and_thin3d_have_watertight_staircase_c
                         }
                     }
                 }
-                for (b0, b1) in m.active_staircase_l0_edges(cf, l0_27) {
+                for (u, w) in m.active_staircase_l0_edges(cf, l0_27) {
                     assert!(
-                        covered_rev.contains(&(b0, b1)),
-                        "{name} L1 {key:?}: missing L2->L0 staircase skirt on edge ({b0}, {b1}) (cf={cf:#04x}, l0_27={l0_27:#09x})"
+                        covered_rev.contains(&(w, u)),
+                        "{name} L1 {key:?}: missing L2->L0 staircase skirt on edge ({u}, {w}) (cf={cf:#04x}, l0_27={l0_27:#09x})"
                     );
                 }
             }

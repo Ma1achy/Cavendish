@@ -785,21 +785,52 @@ fn seam_world() -> (World, u64) {
 /// What a coarse brick of the seams' test was made as (`None` when it holds no surface).
 type Made = Option<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>;
 
+fn seam_partition_keys(v: &ViewSpec) -> (Vec<ChunkKey>, Vec<ChunkKey>) {
+    let centre = lod_centre(v);
+    let snapped_l1_x = 2 * ((centre.x / 32.0).floor() as i64).div_euclid(2);
+    let mut l1 = Vec::new();
+    for kx in (snapped_l1_x - 1)..(snapped_l1_x + 4) {
+        for ky in -2..2 {
+            for kz in -1..1 {
+                l1.push(ChunkKey::new(kx, ky, kz));
+            }
+        }
+    }
+    let l2_lo_x = (snapped_l1_x - 1).div_euclid(2) - 1;
+    let l2_hi_x = (snapped_l1_x + 4).div_euclid(2) + 2;
+    let l1_covered = |l2_k: ChunkKey| {
+        let x0 = l2_k.x * 2;
+        let y0 = l2_k.y * 2;
+        ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&x0)
+            && ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&(x0 + 1))
+            && (-2..2).contains(&y0)
+            && (-2..2).contains(&(y0 + 1))
+    };
+    let mut l2 = Vec::new();
+    for kx in l2_lo_x..l2_hi_x {
+        for ky in -2..2 {
+            for kz in -1..1 {
+                let key = ChunkKey::new(kx, ky, kz);
+                if !l1_covered(key) {
+                    l2.push(key);
+                }
+            }
+        }
+    }
+    (l1, l2)
+}
+
 /// Builds a `2:1`-balanced `L1` (`32 m` bricks) + `L2` (`64 m` bricks) smooth-surface partition
-/// around `v`'s eye, snapping the `L1 <-> L2` boundary every `64 m` (`x = 64 * j`) at `64 m..128 m`
-/// east of the camera (`d_end(L1) = 64 m`).
+/// around `v`'s eye from pre-built `made` surfaces, snapping the `L1 <-> L2` boundary every `64 m`
+/// (`x = 64 * j`) at `64 m..128 m` east of the camera (`d_end(L1) = 64 m`).
 fn seam_frame(
     world: &World,
     hash: u64,
     v: &ViewSpec,
-    memo: &mut cav_sim::world::coarse::CoarseSurfaceMemo,
-    mesher: &mut cav_core::voxel::coarse::mesh::Mesher,
-    made: &mut std::collections::HashMap<(u8, ChunkKey), Made>,
+    made: &std::collections::HashMap<(u8, ChunkKey), Made>,
 ) -> (WorldFrame, Vec<(u8, ChunkKey)>) {
     let grid = world.grid;
     let extent = world.extent().unwrap();
-    let centre = lod_centre(v);
-    let snapped_l1_x = 2 * ((centre.x / 32.0).floor() as i64).div_euclid(2);
     let mut frame = WorldFrame {
         grid: Some(grid),
         colours: world.colours.clone(),
@@ -809,61 +840,23 @@ fn seam_frame(
         world: hash,
         ..WorldFrame::default()
     };
-    let mut list = Vec::new();
-    for kx in (snapped_l1_x - 1)..(snapped_l1_x + 4) {
-        for ky in -3..3 {
-            for kz in -1..1 {
-                let key = ChunkKey::new(kx, ky, kz);
-                let got = made.entry((1, key)).or_insert_with(|| {
-                    world
-                        .coarse_surface_linked_cached(
-                            1,
-                            key,
-                            &mut memo.bricks,
-                            &mut memo.parent_surfaces,
-                            mesher,
-                        )
-                        .unwrap()
-                        .map(|(_, s)| Arc::new(s))
-                });
-                if let Some(surface) = got {
-                    frame.surfaces.insert((1, key), Arc::clone(surface));
-                } else {
-                    frame.empty.insert((1, key));
-                }
-                list.push((1, key));
-            }
+    let (l1_keys, l2_keys) = seam_partition_keys(v);
+    let mut list = Vec::with_capacity(l1_keys.len() + l2_keys.len());
+    for key in l1_keys {
+        if let Some(Some(surface)) = made.get(&(1, key)) {
+            frame.surfaces.insert((1, key), Arc::clone(surface));
+        } else {
+            frame.empty.insert((1, key));
         }
+        list.push((1, key));
     }
-    let l2_lo_x = (snapped_l1_x - 1).div_euclid(2) - 1;
-    let l2_hi_x = (snapped_l1_x + 4).div_euclid(2) + 3;
-    let l1_covered = |l2_k: ChunkKey| {
-        let x0 = l2_k.x * 2;
-        let y0 = l2_k.y * 2;
-        ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&x0)
-            && ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&(x0 + 1))
-            && (-3..3).contains(&y0)
-            && (-3..3).contains(&(y0 + 1))
-    };
-    for kx in l2_lo_x..l2_hi_x {
-        for ky in -3..3 {
-            for kz in -1..1 {
-                let key = ChunkKey::new(kx, ky, kz);
-                if l1_covered(key) {
-                    continue;
-                }
-                let got = made.entry((2, key)).or_insert_with(|| {
-                    // `L2` is the coarsest drawn level here (`parent == self`, unmorphed).
-                    world.coarse_surface(2, key, &mut memo.bricks, mesher).unwrap().map(Arc::new)
-                });
-                if let Some(surface) = got {
-                    frame.surfaces.insert((2, key), Arc::clone(surface));
-                } else {
-                    frame.empty.insert((2, key));
-                }
-                list.push((2, key));
-            }
+    for key in l2_keys {
+        if let Some(Some(surface)) = made.get(&(2, key)) {
+            frame.surfaces.insert((2, key), Arc::clone(surface));
+        } else {
+            frame.empty.insert((2, key));
         }
+        list.push((2, key));
     }
     (frame, list)
 }
@@ -931,9 +924,95 @@ fn gpu_ring_seams_are_hidden() {
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
     let size = [320u32, 180u32];
     let target = cav_render::PaneTarget::new(&gpu, size);
-    let mut memo = cav_sim::world::coarse::CoarseSurfaceMemo::default();
-    let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
-    let mut made = std::collections::HashMap::new();
+    let steps = 25u32;
+    let mut made: std::collections::HashMap<(u8, ChunkKey), Made> = std::collections::HashMap::new();
+    {
+        let mut l1_set = std::collections::BTreeSet::new();
+        let mut l2_set = std::collections::BTreeSet::new();
+        for j in 1..=steps {
+            let x = 64.0 * f64::from(j);
+            for e in [x - 1e-3, x + 1e-3] {
+                let (l1, l2) = seam_partition_keys(&seam_view(e, Seams::Dither, DrawStyle::Shaded));
+                l1_set.extend(l1);
+                l2_set.extend(l2);
+            }
+        }
+        let l1_all: Vec<ChunkKey> = l1_set.into_iter().collect();
+        let n_threads = cav_sim::read::threads().clamp(1, 6);
+        let chunk_len = l1_all.len().div_ceil(n_threads).max(1);
+        let worker_results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = l1_all
+                .chunks(chunk_len)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        let mut memo = cav_sim::world::coarse::CoarseSurfaceMemo::default();
+                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                        let mut out: Vec<((u8, ChunkKey), Made)> = Vec::with_capacity(slice.len());
+                        for &key in slice {
+                            let built = world_ref
+                                .coarse_surface_linked_cached(
+                                    1,
+                                    key,
+                                    &mut memo.bricks,
+                                    &mut memo.parent_surfaces,
+                                    &mut mesher,
+                                )
+                                .unwrap()
+                                .map(|(_, sm)| Arc::new(sm));
+                            out.push(((1u8, key), built));
+                        }
+                        (out, memo.parent_surfaces)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (l1_entries, parents) in worker_results {
+            for (k, v) in l1_entries {
+                made.insert(k, v);
+            }
+            for (pk, pv) in parents {
+                if pk.0 == 2 {
+                    made.entry(pk).or_insert_with(|| pv.map(|(_, sm)| sm));
+                }
+            }
+        }
+        let missing_l2: Vec<ChunkKey> = l2_set.into_iter().filter(|&k| !made.contains_key(&(2, k))).collect();
+        if !missing_l2.is_empty() {
+            let l2_chunk = missing_l2.len().div_ceil(n_threads).max(1);
+            let l2_built: Vec<Vec<((u8, ChunkKey), Made)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = missing_l2
+                    .chunks(l2_chunk)
+                    .map(|slice| {
+                        let world_ref = &world;
+                        s.spawn(move || {
+                            let mut bricks = cav_core::voxel::coarse::CoarseCache::default();
+                            let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                            slice
+                                .iter()
+                                .map(|&key| {
+                                    (
+                                        (2, key),
+                                        world_ref
+                                            .coarse_surface(2, key, &mut bricks, &mut mesher)
+                                            .unwrap()
+                                            .map(Arc::new),
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for batch in l2_built {
+                for (k, v) in batch {
+                    made.insert(k, v);
+                }
+            }
+        }
+    }
     let (_, store) = renderer.world_parts();
     let render =
         |v: &ViewSpec, frame: &WorldFrame, list: &[(u8, ChunkKey)], morph_scale: f32, bands: bool| {
@@ -955,7 +1034,6 @@ fn gpu_ring_seams_are_hidden() {
             renderer.draw_complete(&gpu, &target, f).unwrap();
             gpu.read_rgba8(target.texture()).unwrap()
         };
-    let steps = 25u32;
     let (mut cut, mut morphed, mut control) = (0.0, 0.0, 0.0);
     let (mut cut_ms, mut morph_ms) = (0.0, 0.0);
     let started = std::time::Instant::now();
@@ -964,16 +1042,7 @@ fn gpu_ring_seams_are_hidden() {
         let eyes = [x - 1e-3, x + 1e-3];
         let frames: Vec<(WorldFrame, Vec<(u8, ChunkKey)>)> = eyes
             .iter()
-            .map(|&e| {
-                seam_frame(
-                    &world,
-                    hash,
-                    &seam_view(e, Seams::Dither, DrawStyle::Shaded),
-                    &mut memo,
-                    &mut mesher,
-                    &mut made,
-                )
-            })
+            .map(|&e| seam_frame(&world, hash, &seam_view(e, Seams::Dither, DrawStyle::Shaded), &made))
             .collect();
         // Calibrate the ring test's `morph_scale` so every `L1` vertex in the `[64 m, 128 m]` swap
         // strip reaches `b(v) <= 64 m` (`m_1 == 1.0`), while the mis-calibrated control starts its

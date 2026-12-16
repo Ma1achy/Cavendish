@@ -1246,7 +1246,7 @@ fn lt6_two_to_one_step_and_staircase_corner_are_watertight_and_single_variable_c
         face_open_true: std::array::from_fn(|_| Vec::new()),
         raw_staircase_halo: std::array::from_fn(|_| Vec::new()),
         staircase_halo_edges: std::array::from_fn(|_| Vec::new()),
-        staircase_halo_skirts: std::array::from_fn(|_| Vec::new()),
+        corner_skirt_of: std::collections::BTreeMap::new(),
     };
     // Reversed cycle gives CCW L-shape: (0,0)->(2,0)->(2,1)->(1,1)->(1,2)->(0,2).
     let l_pts = [

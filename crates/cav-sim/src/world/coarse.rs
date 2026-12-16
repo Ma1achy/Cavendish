@@ -81,7 +81,7 @@ pub fn surface_neighbour_masks<S: std::hash::BuildHasher>(
                 let nk = ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
                 match holder_rel(nk) {
                     1 => coarser_27 |= neighbour_27_bit([dx, dy, dz]),
-                    -1 if level > 1 => finer_27 |= neighbour_27_bit([dx, dy, dz]),
+                    -1 => finer_27 |= neighbour_27_bit([dx, dy, dz]),
                     _ => {}
                 }
             }

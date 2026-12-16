@@ -390,9 +390,10 @@ pub struct SurfaceMesh {
     /// Linked 4-brick staircase-corner bridge edges `(v0, v1, b0, b1, perp_face)` per face `0..6`, emitted
     /// when `face` borders a coarser brick `P(k+1)` and `perp_face` borders a finer brick `F(k-1)` (`B1`).
     pub(crate) staircase_halo_edges: [Vec<StaircaseQuadEdge>; 6],
-    /// Conditional `L1` (`Q(1)`) matter-clamped inward skirts `(b0, b1, sb0, sb1, perp_face)` per coarser
-    /// face `0..6` sealing direct `P(2) <-> F(0)` diagonal staircase-corner contacts (`B1`, `LT-11`).
-    pub(crate) staircase_halo_skirts: [Vec<StaircaseQuadEdge>; 6],
+    /// Pre-built `(perp_face, vertex_idx) -> skirt_vertex_idx` lookup on `level == 1` (`Q(1)`) so any
+    /// net `L1 -> L0` boundary edge exposed by `fine_face_edges` or `staircase_halo_edges` emits an
+    /// exact CCW matter-clamped inward skirt (`B1`, `LT-11`).
+    pub(crate) corner_skirt_of: BTreeMap<(u8, u32), u32>,
 }
 
 impl SurfaceMesh {
@@ -449,9 +450,8 @@ impl SurfaceMesh {
         for h in &self.staircase_halo_edges {
             bytes += h.capacity() * std::mem::size_of::<StaircaseQuadEdge>();
         }
-        for hs in &self.staircase_halo_skirts {
-            bytes += hs.capacity() * std::mem::size_of::<StaircaseQuadEdge>();
-        }
+        bytes += self.corner_skirt_of.len()
+            * (std::mem::size_of::<((u8, u32), u32)>() + 2 * std::mem::size_of::<usize>());
         bytes
     }
 
@@ -495,26 +495,25 @@ impl SurfaceMesh {
             for face in 0..6 {
                 if (coarse_face_mask >> face) & 1 != 0 {
                     extra_len += self.coarse_stitches[face].len();
-                    if self.level > 1 && finer_27_mask != 0 {
+                    if finer_27_mask != 0 {
                         extra_len +=
                             6 * (self.fine_face_edges[face].len() + self.staircase_halo_edges[face].len());
                     }
                 }
             }
         }
+        let corner_l0 = if with_skirts && self.level == 1 && coarse_face_mask != 0 && finer_27_mask != 0 {
+            self.active_corner_l0_edges(coarse_face_mask, finer_27_mask)
+        } else {
+            Vec::new()
+        };
         if with_skirts {
             for (face, skirt) in self.finer_skirts.iter().enumerate() {
                 if (finer_face_mask >> face) & 1 != 0 || (finer_27_mask != 0 && !skirt.is_empty()) {
                     extra_len += skirt.len();
                 }
             }
-            if finer_27_mask != 0 {
-                for (face, h_skirts) in self.staircase_halo_skirts.iter().enumerate() {
-                    if (coarse_face_mask >> face) & 1 != 0 {
-                        extra_len += 6 * h_skirts.len();
-                    }
-                }
-            }
+            extra_len += 6 * corner_l0.len();
         }
         let mut out = Vec::with_capacity(self.indices.len() + extra_len);
         out.extend_from_slice(&self.indices);
@@ -528,7 +527,7 @@ impl SurfaceMesh {
             for (face, stitch) in self.coarse_stitches.iter().enumerate() {
                 if (coarse_face_mask >> face) & 1 != 0 {
                     out.extend_from_slice(stitch);
-                    if self.level > 1 && finer_27_mask != 0 {
+                    if finer_27_mask != 0 {
                         for &(v0, v1, b0, b1) in &self.fine_face_edges[face] {
                             let f0 = (touch_27_mask(vertex_face_mask(self.vertex_at(v0).cell))
                                 & finer_27_mask)
@@ -590,21 +589,13 @@ impl SurfaceMesh {
                     }
                 }
             }
-            if finer_27_mask != 0 {
-                const AROUND_6: [[i32; 3]; 6] =
-                    [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
-                for (face, h_skirts) in self.staircase_halo_skirts.iter().enumerate() {
-                    if (coarse_face_mask >> face) & 1 == 0 {
-                        continue;
-                    }
-                    for &(b0, b1, sb0, sb1, perp_face) in h_skirts {
-                        if (finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) != 0
-                            && b0 != b1
-                            && sb0 != sb1
-                        {
-                            out.extend_from_slice(&[b1, sb1, b0, b0, sb1, sb0]);
-                        }
-                    }
+            for (u, w, pf) in corner_l0 {
+                if let (Some(&su), Some(&sw)) =
+                    (self.corner_skirt_of.get(&(pf, u)), self.corner_skirt_of.get(&(pf, w)))
+                    && u != w
+                    && su != sw
+                {
+                    out.extend_from_slice(&[u, su, w, w, su, sw]);
                 }
             }
         }
@@ -1551,21 +1542,119 @@ impl SurfaceMesh {
 
     /// Active `(b0, b1)` pinned `m = 1.0` staircase-corner edges on `L1` (`self.level == 1`) where `face`
     /// borders a drawn `L2` brick (`(coarse_face_mask >> face) & 1 != 0`) and `perp_face` borders drawn `L0`
-    /// chunks (`l0_finer_27_mask`), covered on GPU by `staircase_halo_skirts` (`B1`, `LT-11`).
+    /// Returns net exposed `L1 -> L0` directed boundary edges `(u -> w)` created on `self` (`level == 1`)
+    /// by active `fine_face_edges` and `staircase_halo_edges` corner-bridge triangles facing drawn `L0`
+    /// chunks (`l0_finer_27_mask`), covered on GPU by `corner_skirt_of` (`B1`, `LT-11`).
     #[must_use]
     pub fn active_staircase_l0_edges(&self, coarse_face_mask: u8, l0_finer_27_mask: u32) -> Vec<(u32, u32)> {
+        self.active_corner_l0_edges(coarse_face_mask, l0_finer_27_mask)
+            .into_iter()
+            .map(|(u, w, _)| (u, w))
+            .collect()
+    }
+
+    fn active_corner_l0_edges(&self, coarse_face_mask: u8, l0_finer_27_mask: u32) -> Vec<(u32, u32, u8)> {
         let mut out = Vec::new();
         if self.level != 1 || coarse_face_mask == 0 || l0_finer_27_mask == 0 {
             return out;
         }
         const AROUND_6: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
-        for (face, h_edges) in self.staircase_halo_edges.iter().enumerate() {
+        let base_len = self.vertices.len() as u32;
+        for face in 0..6 {
             if (coarse_face_mask >> face) & 1 == 0 {
                 continue;
             }
-            for &(_, _, b0, b1, perp_face) in h_edges {
-                if (l0_finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) != 0 && b0 != b1 {
-                    out.push((b0, b1));
+            let mut bridge_tris: Vec<[u32; 3]> = Vec::new();
+            for &(v0, v1, b0, b1) in &self.fine_face_edges[face] {
+                let f0 = (touch_27_mask(vertex_face_mask(self.vertex_at(v0).cell)) & l0_finer_27_mask) != 0;
+                let f1 = (touch_27_mask(vertex_face_mask(self.vertex_at(v1).cell)) & l0_finer_27_mask) != 0;
+                match (f0, f1) {
+                    (false, false) => {}
+                    (false, true) => {
+                        if v0 != b1 && b1 != v1 && v0 != v1 {
+                            bridge_tris.push([v0, b1, v1]);
+                        }
+                    }
+                    (true, false) => {
+                        if b0 != v1 && v1 != v0 && b0 != v0 {
+                            bridge_tris.push([b0, v1, v0]);
+                        }
+                    }
+                    (true, true) => {
+                        if b0 != b1 && b1 != v1 && b0 != v1 {
+                            bridge_tris.push([b0, b1, v1]);
+                        }
+                        if b0 != v1 && v1 != v0 && b0 != v0 {
+                            bridge_tris.push([b0, v1, v0]);
+                        }
+                    }
+                }
+            }
+            for &(v0, v1, b0, b1, perp_face) in &self.staircase_halo_edges[face] {
+                if (l0_finer_27_mask & neighbour_27_bit(AROUND_6[perp_face as usize])) == 0 {
+                    continue;
+                }
+                if b0 != b1 && b1 != v1 && b0 != v1 {
+                    bridge_tris.push([b0, b1, v1]);
+                }
+                if b0 != v1 && v1 != v0 && b0 != v0 {
+                    bridge_tris.push([b0, v1, v0]);
+                }
+            }
+            if bridge_tris.is_empty() {
+                continue;
+            }
+            let mut net: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+            let mut add_edge = |a: u32, b: u32| {
+                if a == b {
+                    return;
+                }
+                if let Some(rev) = net.get_mut(&(b, a))
+                    && *rev > 0
+                {
+                    *rev -= 1;
+                    return;
+                }
+                *net.entry((a, b)).or_insert(0) += 1;
+            };
+            for tri in &bridge_tris {
+                add_edge(tri[0], tri[1]);
+                add_edge(tri[1], tri[2]);
+                add_edge(tri[2], tri[0]);
+            }
+            for (u, w) in self.open_face_edges(face) {
+                add_edge(u, w);
+            }
+            for st in self.coarse_stitches[face].as_chunks::<3>().0 {
+                add_edge(st[0], st[1]);
+                add_edge(st[1], st[2]);
+                add_edge(st[2], st[0]);
+            }
+            let bridge_edges: BTreeSet<(u32, u32)> =
+                bridge_tris.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).collect();
+            let own_axis_bits = 3u8 << (2 * (face / 2));
+            for ((u, w), cnt) in net {
+                if cnt <= 0 || !bridge_edges.contains(&(u, w)) {
+                    continue;
+                }
+                let raw_mask = match (u < base_len, w < base_len) {
+                    (true, true) => {
+                        vertex_face_mask(self.vertex_at(u).cell) & vertex_face_mask(self.vertex_at(w).cell)
+                    }
+                    (true, false) => vertex_face_mask(self.vertex_at(u).cell),
+                    (false, true) => vertex_face_mask(self.vertex_at(w).cell),
+                    (false, false) => 0,
+                };
+                let perp_mask = raw_mask & !own_axis_bits;
+                for pf in 0..6u8 {
+                    if (perp_mask >> pf) & 1 != 0
+                        && (l0_finer_27_mask & neighbour_27_bit(AROUND_6[pf as usize])) != 0
+                    {
+                        for _ in 0..cnt {
+                            out.push((u, w, pf));
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1579,13 +1668,13 @@ impl SurfaceMesh {
         self.build_finer_skirts_with_clamp(centre, true);
     }
 
-    /// Builds `finer_skirts` with matter clamping (`clamp_to_matter == true`) or fixed `0.85`-cell
+    /// Builds `finer_skirts` with matter clamping (`clamp_to_matter == true`) or fixed `1.10`-cell
     /// depth (`clamp_to_matter == false`, `LT-11` paired failing control).
     pub(crate) fn build_finer_skirts_with_clamp(&mut self, centre: &CoarseBrick, clamp_to_matter: bool) {
         let hi_i8 = (SIDE - 1) as i8;
+        self.corner_skirt_of.clear();
         for face in 0..6 {
             self.finer_skirts[face].clear();
-            self.staircase_halo_skirts[face].clear();
             let open = self.open_face_edges(face);
             if !open.is_empty() {
                 let axis = face / 2;
@@ -1593,31 +1682,60 @@ impl SurfaceMesh {
                 let mut skirt_of: BTreeMap<u32, u32> = BTreeMap::new();
                 for (u, w) in open {
                     let su = *skirt_of.entry(u).or_insert_with(|| {
-                        self.make_skirt_vertex(axis, side_bit, hi_i8, u, centre, clamp_to_matter)
+                        let s = self.make_skirt_vertex(axis, side_bit, hi_i8, u, centre, clamp_to_matter);
+                        self.corner_skirt_of.insert((face as u8, u), s);
+                        s
                     });
                     let sw = *skirt_of.entry(w).or_insert_with(|| {
-                        self.make_skirt_vertex(axis, side_bit, hi_i8, w, centre, clamp_to_matter)
+                        let s = self.make_skirt_vertex(axis, side_bit, hi_i8, w, centre, clamp_to_matter);
+                        self.corner_skirt_of.insert((face as u8, w), s);
+                        s
                     });
                     debug_assert!(u != w && u != su && su != w && w != sw && su != sw);
                     self.finer_skirts[face].extend_from_slice(&[u, su, w, w, su, sw]);
                 }
             }
-            let halo = self.staircase_halo_edges[face].clone();
-            if !halo.is_empty() {
-                let mut halo_skirt_of: BTreeMap<(u8, u32), u32> = BTreeMap::new();
-                for (_, _, b0, b1, perp_face) in halo {
-                    if b0 == b1 {
-                        continue;
+        }
+        for face in 0..6 {
+            let own_axis_bits = 3u8 << (2 * (face / 2));
+            let fine_edges = self.fine_face_edges[face].clone();
+            for (v0, v1, b0, b1) in fine_edges {
+                for (v_base, b_st) in [(v0, b0), (v1, b1)] {
+                    let perp_mask = vertex_face_mask(self.vertex_at(v_base).cell) & !own_axis_bits;
+                    for pf in 0..6u8 {
+                        if (perp_mask >> pf) & 1 == 0 {
+                            continue;
+                        }
+                        let p_axis = usize::from(pf) / 2;
+                        let p_side = usize::from(pf) % 2;
+                        if !self.corner_skirt_of.contains_key(&(pf, v_base)) {
+                            let sv = self.make_skirt_vertex(
+                                p_axis,
+                                p_side,
+                                hi_i8,
+                                v_base,
+                                centre,
+                                clamp_to_matter,
+                            );
+                            self.corner_skirt_of.insert((pf, v_base), sv);
+                        }
+                        if !self.corner_skirt_of.contains_key(&(pf, b_st)) {
+                            let sb =
+                                self.make_skirt_vertex(p_axis, p_side, hi_i8, b_st, centre, clamp_to_matter);
+                            self.corner_skirt_of.insert((pf, b_st), sb);
+                        }
                     }
-                    let p_axis = usize::from(perp_face) / 2;
-                    let p_side = usize::from(perp_face) % 2;
-                    let sb0 = *halo_skirt_of.entry((perp_face, b0)).or_insert_with(|| {
-                        self.make_skirt_vertex(p_axis, p_side, hi_i8, b0, centre, clamp_to_matter)
-                    });
-                    let sb1 = *halo_skirt_of.entry((perp_face, b1)).or_insert_with(|| {
-                        self.make_skirt_vertex(p_axis, p_side, hi_i8, b1, centre, clamp_to_matter)
-                    });
-                    self.staircase_halo_skirts[face].push((b0, b1, sb0, sb1, perp_face));
+                }
+            }
+            let halo = self.staircase_halo_edges[face].clone();
+            for (v0, v1, b0, b1, perp_face) in halo {
+                let p_axis = usize::from(perp_face) / 2;
+                let p_side = usize::from(perp_face) % 2;
+                for idx in [v0, v1, b0, b1] {
+                    if !self.corner_skirt_of.contains_key(&(perp_face, idx)) {
+                        let s = self.make_skirt_vertex(p_axis, p_side, hi_i8, idx, centre, clamp_to_matter);
+                        self.corner_skirt_of.insert((perp_face, idx), s);
+                    }
                 }
             }
         }
@@ -1632,47 +1750,75 @@ impl SurfaceMesh {
         centre: &CoarseBrick,
         clamp_to_matter: bool,
     ) -> u32 {
+        let is_base = (idx as usize) < self.vertices.len();
         let v = *self.vertex_at(idx);
         let n = decode_normal(v.normal).unwrap_or([0.0, 0.0, 1.0]);
-        // Probe local matter backing one step inward along `-n` inside `centre` to clamp skirt depth.
-        let probe = [0, 1, 2].map(|a| {
-            let c = (f64::from(v.position[a]) - 0.8 * n[a]).floor() as i32;
-            c.clamp(0, (SIDE - 1) as i32) as usize
-        });
+        let face_dir = |norm: [f64; 3]| -> [f64; 3] {
+            let mut d = norm;
+            d[axis] *= 0.25;
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if len > 0.15 { d.map(|c| c / len) } else { norm }
+        };
+        let dir = face_dir(n);
+        // Probe both the mid-step (`0.65`) and the candidate full-skirt destination (`FULL_BETA = 1.05`)
+        // along `-dir` inside `centre` so a skirt never lands inside an air cell (`LT-11`).
+        const FULL_BETA: f64 = 1.05;
+        let probe_at = |step: f64| -> [usize; 3] {
+            [0, 1, 2].map(|a| {
+                let c = (f64::from(v.position[a]) - step * dir[a]).floor() as i32;
+                c.clamp(0, (SIDE - 1) as i32) as usize
+            })
+        };
         let near_cell = [0, 1, 2].map(|a| (v.cell[a] as i32).clamp(0, (SIDE - 1) as i32) as usize);
-        let f_inward = centre.fraction[super::index(probe)];
+        let f_mid = centre.fraction[super::index(probe_at(0.65))];
+        let f_dest = centre.fraction[super::index(probe_at(FULL_BETA))];
+        let f_inward = f_mid.min(f_dest);
         let f_near = centre.fraction[super::index(near_cell)];
         let beta = if !clamp_to_matter || f_inward >= DRAW_FRACTION {
-            0.85f64
+            FULL_BETA
         } else {
-            (0.40 * f64::from(f_inward.max(f_near))).clamp(0.18, 0.45)
+            (0.40 * f64::from(f_mid.max(f_near))).clamp(0.18, 0.45)
         };
         let np = decode_normal(v.parent_normal).unwrap_or(n);
-        let mut s_pos = [0, 1, 2].map(|a| (f64::from(v.position[a]) - beta * n[a]) as f32);
-        let mut s_ppos = [0, 1, 2].map(|a| (f64::from(v.parent_position[a]) - beta * np[a]) as f32);
+        let dir_p = face_dir(np);
+        let mut s_pos = [0, 1, 2].map(|a| (f64::from(v.position[a]) - beta * dir[a]) as f32);
+        let mut s_ppos = if is_base {
+            [0, 1, 2].map(|a| (f64::from(v.parent_position[a]) - beta * dir_p[a]) as f32)
+        } else {
+            s_pos
+        };
         let nudge_target = if side_bit == 0 { -0.02f32 } else { SIDE as f32 + 0.02 };
         let wants_nudge = |cur: f32| if side_bit == 0 { cur > nudge_target } else { cur < nudge_target };
         if wants_nudge(s_pos[axis]) {
             let mut cand = s_pos;
             cand[axis] = nudge_target;
             let dot_n: f64 = (0..3).map(|a| (f64::from(cand[a]) - f64::from(v.position[a])) * n[a]).sum();
-            if dot_n <= -0.1 * beta {
+            if dot_n <= -0.05 * beta {
                 s_pos = cand;
             }
         }
-        if wants_nudge(s_ppos[axis]) {
+        if is_base && wants_nudge(s_ppos[axis]) {
             let mut cand = s_ppos;
             cand[axis] = nudge_target;
             let dot_np: f64 =
                 (0..3).map(|a| (f64::from(cand[a]) - f64::from(v.parent_position[a])) * np[a]).sum();
-            if dot_np <= -0.1 * beta {
+            if dot_np <= -0.05 * beta {
                 s_ppos = cand;
             }
         }
+        if !is_base {
+            s_ppos = s_pos;
+        }
         let s_hi = [0, 1, 2].map(|a| (f64::from(s_pos[a]) - SIDE as f64) as f32);
         let s_phi = [0, 1, 2].map(|a| (f64::from(s_ppos[a]) - SIDE as f64) as f32);
-        let mut cell = v.cell;
-        cell[axis] = if side_bit == 0 { -1 } else { hi_i8 };
+        let cell = if is_base {
+            let mut c = v.cell;
+            c[axis] = if side_bit == 0 { -1 } else { hi_i8 };
+            c
+        } else {
+            let hi_anchor_thresh = (SIDE - 4) as f32;
+            [0, 1, 2].map(|a| if s_pos[a] >= hi_anchor_thresh { hi_i8 } else { 0 })
+        };
         let local_offset = [0, 1, 2].map(|a| if cell[a] == hi_i8 { s_hi[a] } else { s_pos[a] });
         let out_idx = (self.vertices.len() + self.extra_vertices.len()) as u32;
         self.extra_vertices.push(SurfaceVertex {
@@ -1687,7 +1833,7 @@ impl SurfaceMesh {
             ao: v.ao,
             parent_ao: v.parent_ao,
             material: v.material,
-            morph_end_cells: v.morph_end_cells,
+            morph_end_cells: if is_base { v.morph_end_cells } else { 0.0 },
             local_offset,
             parent_hi_position: s_phi,
         });
@@ -2270,7 +2416,7 @@ impl Mesher {
             face_open_true: std::array::from_fn(|_| Vec::new()),
             raw_staircase_halo: std::array::from_fn(|_| Vec::new()),
             staircase_halo_edges: std::array::from_fn(|_| Vec::new()),
-            staircase_halo_skirts: std::array::from_fn(|_| Vec::new()),
+            corner_skirt_of: BTreeMap::new(),
         };
         self.make_vertices(hood, colours, &mut mesh);
         self.make_quads(hood.empty_neg, &mut mesh);

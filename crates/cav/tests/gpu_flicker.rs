@@ -172,26 +172,51 @@ fn gpu_a_still_camera_draws_the_same_frame() {
     // Z-fighting & temporal stability (`M7`, `I2`): with the camera still, every frame is the exact
     // same picture for both `Seams::Off` and `Seams::Dither`. Single-variable failing control:
     // `plant_temporal_morph_jitter = true` on `Seams::Dither` causes consecutive still frames to
-    // differ.
+    // differ. Settle `Streaming` once at the still camera and reuse its resident cut across all
+    // three arms so debug runtime stays well under 60 s.
     let gpu = Gpu::new().expect("a GPU");
     let mut spec = cav_sim::load("town").expect("town");
     spec.array.towers.clear();
-    let mut memory = None;
+    let base_view = view_at(&spec, 10.0, Seams::Dither);
+    let mut streaming = Streaming::default();
+    streaming.use_cut = true;
+    settle_streaming(&mut streaming, &spec, &base_view);
+    let size = [480u32, 270];
+    let target = PaneTarget::new(&gpu, size);
+    let render_arm = |seams: Seams, jitter: bool| -> Vec<Vec<u8>> {
+        let renderer = Renderer::new(&gpu);
+        renderer.world_parts().1.lock().unwrap().plant_temporal_morph_jitter = jitter;
+        let v = view_at(&spec, 10.0, seams);
+        let lod = LodFrame {
+            cut: streaming.cut_list(0).map(<[_]>::to_vec),
+            handover: streaming.cut_handover(0),
+            ..Default::default()
+        };
+        let draw_once = || {
+            let frame = cav_render::Frame {
+                scene: &spec,
+                view: &v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: streaming.frame(),
+                lod: Some(&lod),
+            };
+            renderer.draw_complete(&gpu, &target, frame).unwrap();
+            gpu.read_rgba8(target.texture()).unwrap()
+        };
+        let _ = draw_once();
+        (0..6).map(|_| draw_once()).collect()
+    };
     for seams in [Seams::Off, Seams::Dither] {
-        let pictures =
-            frames_cut_with(&gpu, &spec, &|_| {}, &|_| view_at(&spec, 10.0, seams), 6, &mut memory);
+        let pictures = render_arm(seams, false);
         let worst = pictures.windows(2).map(|w| changed(&w[0], &w[1])).max().unwrap_or(0);
         println!("still, seams {seams:?}: at most {worst} pixels changed between frames");
         assert_eq!(worst, 0, "a still camera's frames differ ({seams:?})");
     }
-    let control_pictures = frames_cut_with(
-        &gpu,
-        &spec,
-        &|w| w.plant_temporal_morph_jitter = true,
-        &|_| view_at(&spec, 10.0, Seams::Dither),
-        6,
-        &mut memory,
-    );
+    let control_pictures = render_arm(Seams::Dither, true);
     let control_worst = control_pictures.windows(2).map(|w| changed(&w[0], &w[1])).max().unwrap_or(0);
     println!("still control (plant_temporal_morph_jitter): up to {control_worst} pixels changed");
     assert!(
@@ -353,11 +378,12 @@ fn gpu_the_seams_dither_does_not_crawl() {
 }
 
 /// `town`'s ground alone, made flat: no buildings, no road, no towers, no relief, and `level =
-/// 0.0` aligned to all `QuadArena` clipmap brick cell grids (`origin.z = 0.0`) so `AnyCover`
-/// coarse `QuadArena` bricks do not introduce a vertical step wall at ring edges now that
-/// `quad_band_discard` is retired (`LT-8`).
+/// -1.0e-4` (`0.1 mm` below `origin.z = 0.0`, well above `L0`'s `-0.05 m` sample layer while
+/// keeping closed-interval `Aabb` `piece.solid.cover(&block)` `Cover::Outside` on every `z >= 0`
+/// coarse cell across `L1..L8`) so `AnyCover` coarse `QuadArena` bricks align all rings to `z = 0`
+/// without introducing a vertical step wall now that `quad_band_discard` is retired (`LT-8`).
 fn flat_ground() -> SceneSpec {
-    flat_ground_at(0.0)
+    flat_ground_at(-1.0e-4)
 }
 
 fn flat_ground_at(z_level: f64) -> SceneSpec {

@@ -553,9 +553,9 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
     beauty_wf.colour_rules = vec![[0.0, 2.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]];
     // Build an L-shaped wall+floor in `L1` `(0, 4, 0)` (drawn in `L1` right beyond the `L0` ring) so
     // vertical steep wall (`x < 16, z >= 16`) blends to rock and crease (`x == 16, z == 16`) has AO = 2.0.
+    let k1_wall = ChunkKey::new(0, 4, 0);
     {
-        let k1 = ChunkKey::new(0, 4, 0);
-        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, k1);
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, k1_wall);
         for z in 0..32 {
             for y in 0..32 {
                 for x in 0..32 {
@@ -573,7 +573,7 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
             sm.vertices.iter().any(|v| v.ao >= 160),
             "I3: L1 wall-floor crease must carry concave dual-cell AO >= 1.9 (ao_u8 >= 160)"
         );
-        beauty_wf.surfaces.insert((1, k1), Arc::new(sm));
+        beauty_wf.surfaces.insert((1, k1_wall), Arc::new(sm));
     }
     let beauty_renderer = Renderer::new(&gpu);
     set_daylight(
@@ -582,14 +582,38 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
     );
     let mut wall_view =
         ViewSpec::framing(&scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
-    wall_view.target = [16.0, 288.0, 44.0];
-    wall_view.pitch = 10.0;
-    wall_view.distance = 40.0;
+    // At `pitch = 0.5 m`, `L1` brick `(0, 4, 0)` spans `x ∈ [0, 32], y ∈ [128, 160], z ∈ [0, 32]`,
+    // with its `+X`-facing vertical cliff wall at `x = 8 m, y ∈ [128, 160], z ∈ [16, 32]`.
+    wall_view.target = [8.0, 144.0, 24.0];
+    wall_view.pitch = 0.0;
+    wall_view.distance = 16.0;
     wall_view.look = Some(LookSpec::beauty());
-    let with_rules = render_rgba(&gpu, &beauty_renderer, &scene, Some(&beauty_wf), &wall_view);
+    let wall_lod =
+        cav_sim::world::lod_view::LodFrame { list: Some(vec![(1, k1_wall)]), ..Default::default() };
+    let render_wall = |wf_arg: &WorldFrame| {
+        beauty_renderer
+            .render_rgba(
+                &gpu,
+                Frame {
+                    scene: &scene,
+                    view: &wall_view,
+                    highlight: None,
+                    time: Time::ZERO,
+                    content: PaneContent::Scene,
+                    span: None,
+                    voxels: None,
+                    world: Some(wf_arg),
+                    lod: Some(&wall_lod),
+                },
+                SIZE,
+            )
+            .expect("render_rgba wall")
+    };
+    let with_rules = render_wall(&beauty_wf);
     let mut no_rules_wf = beauty_wf.clone();
+    no_rules_wf.world = 212_905;
     no_rules_wf.colour_rules.clear();
-    let without_rules = render_rgba(&gpu, &beauty_renderer, &scene, Some(&no_rules_wf), &wall_view);
+    let without_rules = render_wall(&no_rules_wf);
     let p_with = pixel_rgb(&with_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
     let p_without = pixel_rgb(&without_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
     assert!(
