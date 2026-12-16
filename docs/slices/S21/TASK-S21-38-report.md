@@ -34,17 +34,17 @@ weakened after measurement.
 - **`crates/cav-render/tests/gpu_weather.rs` (new) & `crates/cav-app/tests/shell.rs`:**
   - Added 6 new CPU quick tests and 4 GPU verification tests (plus paired failing controls) covering `WTH-1`..`WTH-5`, schema widget coverage (`every_schema_field_has_a_widget`), and `PR-M3` / `PR-M2a` GPU memory ledger checks.
 
-## 3. CPU results (builder, `cargo-s25.ps1`)
+## 3. Verification results (`cargo-s25.ps1`)
 
 - `cargo fmt --all`: clean (exit `0`).
 - `cargo clippy --workspace --all-targets -- -D warnings`: `0` warnings, `0` errors (exit `0`).
-- `cargo test --no-run -p cav-render --test gpu_weather`: compiled cleanly (exit `0`).
-- `cargo xtask quick` (`CAV_JOBS = 3`, `NEXTEST_TEST_THREADS = 3`): **`2171 tests run: 2171 passed (10 slow), 387 skipped`** (includes `every_schema_field_has_a_widget`, `wgsl_grammar`, `cav_core::atmosphere::tests`, `cav_sim::weather::tests`, `cav_sim::look::tests`, `cav_render::look::tests`, and `cav_app::tests::shell::wth4_weather_schema_widgets_and_header_preset_badge`; exit `0`).
+- Pre-merge `cargo xtask quick` (`CAV_JOBS = 3`, `NEXTEST_TEST_THREADS = 3`): **`2171 tests run: 2171 passed (10 slow), 387 skipped`** (includes `every_schema_field_has_a_widget`, `wgsl_grammar`, `cav_core::atmosphere::tests`, `cav_sim::weather::tests`, `cav_sim::look::tests`, `cav_render::look::tests`, and `cav_app::tests::shell::wth4_weather_schema_widgets_and_header_preset_badge`; exit `0`).
+- Post-merge GTX 1660 SUPER GPU suite (`cargo nextest run --no-fail-fast -j 1 -p cav-render --test gpu_weather --test gpu_clouds`): **`9 tests run: 9 passed, 0 skipped`** (`gpu_clouds` `5/5` C1+C2, `gpu_weather` `4/4` `gpu_wth1`, `gpu_wth2`, `gpu_wth3`, `gpu_wth5`; exit `0`).
 
-## 4. Test floor delta (coordinator applies to `xtask/floors.txt` on merge)
+## 4. Test floor delta (applied to `xtask/floors.txt` on merge with `origin/main` `dd2ddd56`)
 
-- `quick`: `2165 -> 2171` (`+6`: `wth1_presets_reproduce_koschmieder_visibility_and_clear_mie_control_fails`, `wth2_fog_preset_is_grey_white_not_sky_blue_and_pr437_control_fails`, `wth4_weather_spec_ron_json_schema_badges_and_refusals`, `wth4_wth5_look_weather_schema_round_trip_badge_and_data_refusal`, `weather_badge_reads_preset_and_refuses_data_and_unshaded`, `wth4_weather_schema_widgets_and_header_preset_badge`).
-- `gpu`: `194 -> 198` (`+4` in `crates/cav-render/tests/gpu_weather.rs`: `gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin`, `gpu_wth2_fog_preset_renders_grey_white_and_pr437_control_is_sky_blue`, `gpu_wth3_weather_drives_clouds_wind_and_passes_memory_ledger`, `gpu_wth5_data_look_ignores_weather_zero_vram_and_byte_identical`).
+- `quick`: `2170 -> 2176` (`+6`: `wth1_presets_reproduce_koschmieder_visibility_and_clear_mie_control_fails`, `wth2_fog_preset_is_grey_white_not_sky_blue_and_pr437_control_fails`, `wth4_weather_spec_ron_json_schema_badges_and_refusals`, `wth4_wth5_look_weather_schema_round_trip_badge_and_data_refusal`, `weather_badge_reads_preset_and_refuses_data_and_unshaded`, `wth4_weather_schema_widgets_and_header_preset_badge`).
+- `gpu`: `196 -> 200` (`+4` in `crates/cav-render/tests/gpu_weather.rs`: `gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin`, `gpu_wth2_fog_preset_renders_grey_white_and_pr437_control_is_sky_blue`, `gpu_wth3_weather_drives_clouds_wind_and_passes_memory_ledger`, `gpu_wth5_data_look_ignores_weather_zero_vram_and_byte_identical`).
 
 ## 5. Coordinator GPU verification command (GTX 1660 SUPER)
 

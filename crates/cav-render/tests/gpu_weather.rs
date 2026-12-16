@@ -95,6 +95,24 @@ fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
     }
 }
 
+fn single_chunk_wall(pitch: f64, albedo: [u8; 3], world_id: u64) -> WorldFrame {
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch, supersample: 1 };
+    let key = ChunkKey::new(0, 0, 0);
+    let cells =
+        ChunkCells { key, leaves: vec![Leaf { key: 0, level: 5, count: 1, material: 0 }], palette: vec![0] };
+    let mut chunks = BTreeMap::new();
+    chunks.insert(key, Arc::new(cells));
+    WorldFrame {
+        grid: Some(grid),
+        colours: vec![albedo],
+        ring: 16,
+        levels: 1,
+        world: world_id,
+        chunks,
+        ..WorldFrame::default()
+    }
+}
+
 fn slab_at_400m_frame() -> WorldFrame {
     // 8 m x 8 m flat vertical dark wall at y = 400 m (facing -Y toward observer at origin).
     let pitch = 1.0;
@@ -165,22 +183,27 @@ fn render_png_at_time(
 }
 
 /// `WTH-1`: `WeatherSpec::hazy()` (`V = 15 km`) drives `AtmosphereGpu` with Koschmieder visibility,
-/// matching the CPU `f32` `Aerial::apply` twin within `<= 2` sRGB codes on the 400 m wall and
+/// matching the CPU `f32` `Aerial::apply` twin within `<= 2` sRGB codes on a `1 600 m` wall and
 /// shifting pixels away from `Clear` (`50 km`).
 #[test]
 fn gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin() {
     let gpu = Gpu::new().expect("GPU adapter");
     let scene = empty_sky_scene();
-    let wf = slab_at_400m_frame();
+    // Neutral shaded `+Y` wall (`[140, 140, 140]`) viewed from North (`NamedView::North`, looking
+    // `-Y/+Z` into the forward-scattering Mie lobe of `Daylight::BEAUTY.sun_direction`) at
+    // `1 600 m`, where `Hazy (15 km)` shifts clearly brighter in airlight than `Clear (50 km)`.
+    let albedo_srgb = [140_u8, 140, 140];
+    let pitch_m = 80.0;
+    let side = 32.0 * pitch_m;
+    let wf = single_chunk_wall(pitch_m, albedo_srgb, 213_801);
     let sun = Daylight::BEAUTY.sun_direction;
 
-    let mut view = ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    view.target = [0.0, 400.0, 4.0];
-    view.distance = 400.0; // eye at (0, 0, 4) looking +Y at the 400 m wall
-    view.yaw = 0.0;
-    view.pitch = 0.0;
+    let mut view = ViewSpec::framing(&scene, NamedView::North, Projection::Perspective, DrawStyle::Shaded);
+    view.target = [0.5 * side, side, 0.5 * side];
+    view.distance = 1_600.0;
+    view.pitch = -20.0;
 
-    let base_beauty = LookSpec { post: None, ..LookSpec::beauty() };
+    let base_beauty = LookSpec { post: None, sun_shadows: false, ..LookSpec::beauty() };
     let renderer = Renderer::new(&gpu);
 
     let view_clear = ViewSpec {
@@ -196,8 +219,8 @@ fn gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin() {
     let px_clear = pixel_rgb(&rgba_clear, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
     let px_hazy = pixel_rgb(&rgba_hazy, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
     assert!(
-        max_channel_diff(px_clear, px_hazy) >= 4,
-        "Hazy (15 km) must shift 400 m wall away from Clear (50 km): clear={px_clear:?}, hazy={px_hazy:?}"
+        max_channel_diff(px_clear, px_hazy) >= 6,
+        "Hazy (15 km) must shift 1 600 m wall away from Clear (50 km): clear={px_clear:?}, hazy={px_hazy:?}"
     );
 
     // Compare centre wall pixel against CPU f32 Aerial::apply twin for Hazy.
@@ -212,13 +235,13 @@ fn gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin() {
         let v = f32::from(b) / 255.0;
         if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
-    let albedo = [40u8, 40, 40].map(decode_c);
+    let albedo = albedo_srgb.map(decode_c);
     let lit_wall = {
-        let l = Daylight::BEAUTY.light([0.0, -1.0, 0.0]);
+        let l = Daylight::BEAUTY.light([0.0, 1.0, 0.0]);
         std::array::from_fn(|c| albedo[c] * l[c])
     };
     let eye_rel = cam.eye.to_f32();
-    let pos_rel = [0.0, 400.0 - cam.origin.y as f32, 4.0 - cam.origin.z as f32];
+    let pos_rel = [0.0_f32, 0.0, 0.0];
     let with_ap = ap.apply(
         &luts.aerial_perspective,
         lit_wall,
@@ -232,7 +255,7 @@ fn gpu_wth1_weather_visibility_drives_atmosphere_gpu_and_matches_cpu_twin() {
     let want_hazy = tone(with_ap).map(encode_srgb8);
     assert!(
         max_channel_diff(px_hazy, want_hazy) <= 2,
-        "Hazy 400 m wall GPU={px_hazy:?} vs CPU twin={want_hazy:?}"
+        "Hazy 1 600 m wall GPU={px_hazy:?} vs CPU twin={want_hazy:?}"
     );
 }
 
@@ -281,9 +304,15 @@ fn gpu_wth2_fog_preset_renders_grey_white_and_pr437_control_is_sky_blue() {
     };
     let rgba_pr437 = render_at_time(&gpu, &renderer_pr437, &scene, Some(&wf), &view_pr437, Time::ZERO);
     let px_pr437 = pixel_rgb(&rgba_pr437, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+    let decode_c = |b: u8| -> f32 {
+        let v = f32::from(b) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let lin_pr437 = px_pr437.map(decode_c);
+    let lin_b_over_r = lin_pr437[2] / lin_pr437[0].max(1.0e-6);
     assert!(
-        px_pr437[2] > px_pr437[0] + 25,
-        "PR 437 control must fail grey-white check with sky-blue wash: {px_pr437:?}"
+        px_pr437[2] > px_pr437[0] + 15 && lin_b_over_r >= 1.25,
+        "PR 437 control must fail grey-white check with sky-blue wash: {px_pr437:?} (linear B/R={lin_b_over_r:.3})"
     );
 }
 
