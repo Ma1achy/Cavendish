@@ -310,11 +310,15 @@ impl Atmosphere {
             let mu = (i as f64 + 0.5) / N_MU as f64;
             let weight = 2.0 * mu / N_MU as f64; // int_0^1 2 mu dmu = 1
             let length = ray_top_distance_f64(self.ground_radius_m, self.top_radius_m, 1.0, mu);
-            let dt = length / N_STEP as f64;
             let mut t_prefix = [1.0_f64; 3];
             let mut ray_scatter = [0.0_f64; 3];
             for k in 0..N_STEP {
-                let t = (k as f64 + 0.5) * dt;
+                let u0 = k as f64 / N_STEP as f64;
+                let u1 = (k + 1) as f64 / N_STEP as f64;
+                let t0 = length * u0 * u0;
+                let t1 = length * u1 * u1;
+                let dt = t1 - t0;
+                let t = 0.5 * (t0 + t1);
                 let h = altitude_along_ray_f64(self.ground_radius_m, 1.0, mu, t);
                 let ext = self.extinction_at_m(h);
                 let (sr, sm) = self.scattering_at_m(h);
@@ -587,7 +591,6 @@ impl MediumF32 {
         } else {
             (ray_top_distance_f32(self.ground_r, self.top_r, h0, dz), false)
         };
-        let dt = length / MULTI_SCATTER_STEPS as f32;
         let (pr, pm) = if let Some((_, sun)) = sun_ctx {
             let cos_theta = dot3_f32(dir, sun);
             (phase_rayleigh_f32(cos_theta), phase_cornette_shanks_f32(cos_theta, self.mie_g))
@@ -600,7 +603,12 @@ impl MediumF32 {
         let mut lf = [0.0_f32; 3];
 
         for s in 0..MULTI_SCATTER_STEPS {
-            let t = (s as f32 + 0.5) * dt;
+            let u0 = s as f32 / MULTI_SCATTER_STEPS as f32;
+            let u1 = (s + 1) as f32 / MULTI_SCATTER_STEPS as f32;
+            let t0 = length * u0 * u0;
+            let t1 = length * u1 * u1;
+            let dt = t1 - t0;
+            let t = 0.5 * (t0 + t1);
             let h = altitude_along_ray_f32(self.ground_r, h0, dz, t);
             let t_sun = if let Some((transmittance, sun)) = sun_ctx {
                 let rt = self.ground_r + h;
@@ -810,10 +818,14 @@ impl TransmittanceLut {
                     ((2.0 * r * d_min - delta_d * (d + d_min)) / (2.0 * r * d)).clamp(mu_horiz, 1.0)
                 };
                 let length = ray_top_distance_f32(m.ground_r, m.top_r, h0, mu);
-                let dt = length / TRANSMITTANCE_STEPS as f32;
                 let mut tau = [0.0_f32; 3];
                 for s in 0..TRANSMITTANCE_STEPS {
-                    let t = (s as f32 + 0.5) * dt;
+                    let u0 = s as f32 / TRANSMITTANCE_STEPS as f32;
+                    let u1 = (s + 1) as f32 / TRANSMITTANCE_STEPS as f32;
+                    let t0 = length * u0 * u0;
+                    let t1 = length * u1 * u1;
+                    let dt = t1 - t0;
+                    let t = 0.5 * (t0 + t1);
                     let h = altitude_along_ray_f32(m.ground_r, h0, mu, t);
                     let (_, _, ext) = m.sample_medium(h);
                     tau[0] += ext[0] * dt;

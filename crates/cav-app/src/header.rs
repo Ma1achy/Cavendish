@@ -634,10 +634,19 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
             {
                 notes.extend(voxels.notes.iter().cloned());
             }
-            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06, S21-21).
+            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06, S21-21, S21-38).
             if let Ok(frame) = shell.engine.frame(pane) {
                 let world_drawn = frame.world.is_some_and(|w| w.grid.is_some());
                 notes.extend(cav_render::look::badge(frame.view, frame.scene, world_drawn));
+                if let Some(w_badge) = cav_render::look::weather_badge(frame.view, frame.scene) {
+                    let resolved_view = cav_render::look::with_scene_look(frame.view, frame.scene);
+                    let is_default_clear = cav_render::look::ResolvedLook::of(&resolved_view)
+                        .weather
+                        .is_some_and(|w| w == cav_sim::weather::WeatherSpec::clear());
+                    if !is_default_clear {
+                        notes.push(w_badge);
+                    }
+                }
                 if !notes.iter().any(|n| n.starts_with("post: unavailable")) {
                     let cap_strings: Vec<String> = notes
                         .iter()

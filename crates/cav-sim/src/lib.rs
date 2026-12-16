@@ -73,6 +73,7 @@ pub mod timing;
 pub mod vehicle;
 pub mod view;
 pub mod voxel_view;
+pub mod weather;
 pub mod world;
 
 pub use atmosphere::AtmosphereSpec;
@@ -109,3 +110,4 @@ pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,
     ViewSpec,
 };
+pub use weather::{CloudKind, CloudWeatherSpec, GroundFogSpec, WeatherPreset, WeatherSpec, WeatherWindSpec};

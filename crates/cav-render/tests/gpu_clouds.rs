@@ -22,6 +22,7 @@ use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, WorldGrid};
 use cav_core::wind::WindSpec;
 use cav_gpu::Gpu;
 use cav_prof::memory::{LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles};
+use cav_render::clouds::CloudRung;
 use cav_render::daylight::{Daylight, tone};
 use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, SkyCamera};
 use cav_render::{Camera, Frame, PaneTarget, Renderer};
@@ -332,6 +333,7 @@ fn gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control() {
         Daylight { sun_direction: sun_dir, ..Daylight::BEAUTY };
     {
         let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::ShellC1;
         cg.spec = spec;
         cg.test_tile_override = Some(tile.clone());
     }
@@ -426,6 +428,7 @@ fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
                 Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
             {
                 let mut cg = renderer.clouds_gpu().lock().unwrap();
+                cg.rung = CloudRung::ShellC1;
                 cg.spec = spec;
                 cg.wind = wind;
             }
@@ -478,6 +481,7 @@ fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
         Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
     {
         let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::ShellC1;
         cg.spec = CloudSpec::fair_weather_cumulus();
         cg.wind = wind;
     }
@@ -507,6 +511,7 @@ fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
         renderer_ov.world_parts().1.lock().unwrap().daylight = dl;
         {
             let mut cg = renderer_ov.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::ShellC1;
             cg.spec = overcast_spec;
         }
         let rgba_ov = render_at_time(&gpu, &renderer_ov, &scene, Some(&wf), &top_view, Time::ZERO);
@@ -574,5 +579,268 @@ fn gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger() {
     if backend.total_bytes() > 0 {
         let check = check_gpu_ledger_vs_backend(last_gpu_live_bytes, backend.total_bytes());
         assert!(check.passed, "PR-M3 ledger mismatch: {check:?}");
+    }
+}
+
+/// `C2-4`: Volumetric C2 multi-type clouds (`Cumulus`, `Stratus`, `Cirrus`, `Cumulonimbus`),
+/// deterministic wind advection & seek across `10^6 s`, finite HDR radiances, and aerial
+/// perspective on the cloud (`DisableAerialPerspective` failing control).
+#[test]
+fn gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let scene = empty_sky_scene();
+    let sun_30 = sun_at(30.0, 210.0);
+
+    let wind_spec =
+        WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 14.0, 10.0, 0.10).expect("valid wind");
+    let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+
+    let mut view_up = ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    view_up.yaw = 210.0;
+    view_up.pitch = -22.0;
+    view_up.look = Some(LookSpec::beauty());
+
+    let clear_view =
+        ViewSpec { look: Some(LookSpec { clouds: false, ..LookSpec::beauty() }), ..view_up.clone() };
+    let renderer_clear = Renderer::new(&gpu);
+    let rgba_clear = render_at_time(&gpu, &renderer_clear, &scene, None, &clear_view, Time::ZERO);
+
+    for (label, spec) in [
+        ("cumulus", CloudSpec::fair_weather_cumulus()),
+        ("overcast_stratus", CloudSpec::overcast_stratus()),
+        ("cirrus", CloudSpec::breezy_cirrus()),
+        ("cumulonimbus", CloudSpec::storm_cumulonimbus()),
+    ] {
+        let renderer = Renderer::new(&gpu);
+        renderer.world_parts().1.lock().unwrap().daylight =
+            Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+        {
+            let mut cg = renderer.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.spec = spec;
+            cg.wind = wind;
+        }
+        let rgba_a = render_at_time(&gpu, &renderer, &scene, None, &view_up, Time::from_seconds(12.0));
+        let rgba_b = render_at_time(&gpu, &renderer, &scene, None, &view_up, Time::from_seconds(12.0));
+        assert_eq!(rgba_a, rgba_b, "{label}: consecutive C2 frames must be bit-identical");
+
+        let changed = rgba_a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba_clear.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| max_channel_diff([a[0], a[1], a[2]], [b[0], b[1], b[2]]) > 2)
+            .count();
+        assert!(changed >= 200, "{label}: C2 volumetric clouds must alter >= 200 pixels, got {changed}");
+
+        let half_rgb = renderer
+            .clouds_gpu()
+            .lock()
+            .unwrap()
+            .read_c2_half_res_rgb(&gpu)
+            .expect("read_c2_half_res_rgb")
+            .expect("c2 scratch allocated");
+        assert!(
+            half_rgb.iter().all(|rgb| rgb.iter().all(|v| v.is_finite() && *v >= 0.0)),
+            "{label}: C2 half-res output must contain zero NaN/inf/negative values"
+        );
+    }
+
+    // Wind advection and arbitrary seek determinism (0 -> 20 -> 10^6 -> 20 s).
+    let renderer_seek = Renderer::new(&gpu);
+    renderer_seek.world_parts().1.lock().unwrap().daylight =
+        Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+    {
+        let mut cg = renderer_seek.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.spec = CloudSpec::fair_weather_cumulus();
+        cg.wind = wind;
+    }
+    let png_0 = render_png_at_time(&gpu, &renderer_seek, &scene, None, &view_up, Time::ZERO);
+    let png_20 = render_png_at_time(&gpu, &renderer_seek, &scene, None, &view_up, Time::from_seconds(20.0));
+    assert_ne!(png_0, png_20, "C2 wind advection must move clouds over 20 s");
+    let _far = render_png_at_time(&gpu, &renderer_seek, &scene, None, &view_up, Time::from_seconds(1.0e6));
+    let png_20_again =
+        render_png_at_time(&gpu, &renderer_seek, &scene, None, &view_up, Time::from_seconds(20.0));
+    assert_eq!(png_20, png_20_again, "C2 seek 0 -> 10^6 -> 20 must be bit-identical");
+
+    // Aerial perspective on distant low-elevation clouds vs DisableAerialPerspective control.
+    let mut view_horiz = view_up.clone();
+    view_horiz.pitch = -6.0;
+    let renderer_ap = Renderer::new(&gpu);
+    renderer_ap.world_parts().1.lock().unwrap().daylight =
+        Daylight { sun_direction: sun_30, fog_density: 0.0012, ..Daylight::BEAUTY };
+    {
+        let mut cg = renderer_ap.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.spec = CloudSpec::overcast_stratus();
+    }
+    let rgba_ap_on = render_at_time(&gpu, &renderer_ap, &scene, None, &view_horiz, Time::ZERO);
+    {
+        let mut cg = renderer_ap.clouds_gpu().lock().unwrap();
+        cg.control = CloudControl::DisableAerialPerspective;
+    }
+    let rgba_ap_off = render_at_time(&gpu, &renderer_ap, &scene, None, &view_horiz, Time::ZERO);
+    let ap_diff = rgba_ap_on
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_ap_off.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| max_channel_diff([a[0], a[1], a[2]], [b[0], b[1], b[2]]) > 2)
+        .count();
+    assert!(
+        ap_diff >= 100,
+        "aerial perspective on horizon clouds must differ from DisableAerialPerspective (diff={ap_diff})"
+    );
+}
+
+/// `C2-5`: C2 data-look invariance (`0 B` VRAM, bit-identical PNGs before and after cloudy beauty
+/// draw), 8-cycle `PR-M2a` / `PR-M3` `GpuMemoryLedger` checks, and `1080p` GTX 1660 SUPER timing.
+#[test]
+fn gpu_c2_5_data_look_zero_bytes_eight_cycle_ledger_and_1080p_cost() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    for (label, mut scene) in
+        [("town", dev::town()), ("town-colour", dev::town_colour()), ("thin3d", dev::thin3d())]
+    {
+        scene.array.towers.clear();
+        let wf = small_world_frame(&scene);
+        let mut base_view =
+            ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        base_view.target = [0.0, 0.0, 2.0];
+        base_view.pitch = -12.0;
+        base_view.distance = 24.0;
+
+        let renderer_clean = Renderer::new(&gpu);
+        let view_data = ViewSpec { look: Some(LookSpec::data()), ..base_view.clone() };
+        let png_clean = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &view_data, Time::ZERO);
+
+        let renderer_c2 = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_c2.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.spec = CloudSpec::storm_cumulonimbus();
+        }
+        let png_data_c2 = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(png_clean, png_data_c2, "{label}: C2 data look must remain bit-identical");
+        assert_eq!(renderer_c2.clouds_bytes(), 0, "{label}: C2 data look must allocate 0 B cloud VRAM");
+
+        // Non-shaded styles keep zero cloud VRAM and match data look without clouds.
+        let beauty_no_vc = LookSpec { voxel_colour: false, ..LookSpec::beauty() };
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            let v_b = ViewSpec { style, look: Some(beauty_no_vc), ..base_view.clone() };
+            let v_d = ViewSpec { style, look: Some(LookSpec::data()), ..base_view.clone() };
+            let pb = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &v_b, Time::ZERO);
+            let pd = render_png_at_time(&gpu, &renderer_clean, &scene, Some(&wf), &v_d, Time::ZERO);
+            assert_eq!(pb, pd, "{label} {style:?}: non-shaded draw must ignore C2 clouds");
+        }
+        assert_eq!(renderer_c2.clouds_bytes(), 0, "{label}: non-shaded draws keep 0 B");
+
+        // Cloudy beauty draw allocates C2 textures, then subsequent data draw still matches `png_clean`.
+        let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
+        let _beauty = render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_beauty, Time::ZERO);
+        assert!(renderer_c2.clouds_bytes() >= 8 * 1024 * 1024);
+        let png_data_after =
+            render_png_at_time(&gpu, &renderer_c2, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_eq!(
+            png_clean, png_data_after,
+            "{label}: data look after C2 beauty draw must restore exact bytes"
+        );
+
+        // Paired failing control: `ForceOnDataLook` mutates data-look bytes and allocates > 0 B!
+        let renderer_ctrl = Renderer::new(&gpu);
+        {
+            let mut cg = renderer_ctrl.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.spec = CloudSpec::storm_cumulonimbus();
+            cg.control = CloudControl::ForceOnDataLook;
+        }
+        let png_ctrl = render_png_at_time(&gpu, &renderer_ctrl, &scene, Some(&wf), &view_data, Time::ZERO);
+        assert_ne!(png_clean, png_ctrl, "{label}: control ForceOnDataLook must alter data-look bytes");
+        assert!(renderer_ctrl.clouds_bytes() > 0);
+    }
+
+    let mut scene = dev::town();
+    scene.array.towers.clear();
+    let wf = small_world_frame(&scene);
+    let mut base_view = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    base_view.target = [0.0, 0.0, 2.0];
+    base_view.pitch = -12.0;
+    base_view.distance = 24.0;
+    let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
+    let renderer_c2 = Renderer::new(&gpu);
+    {
+        let mut cg = renderer_c2.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.spec = CloudSpec::storm_cumulonimbus();
+    }
+
+    // 8-cycle PR-M2a & PR-M3 GPU memory ledger stability with C2 active.
+    let mut samples = Vec::with_capacity(8);
+    let mut last_gpu_live_bytes = 0u64;
+    for cycle in 1..=8 {
+        {
+            let target = PaneTarget::new(&gpu, [640, 360]);
+            let frame = Frame {
+                scene: &scene,
+                view: &view_beauty,
+                highlight: None,
+                time: Time::from_seconds(cycle as f64 * 0.5),
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&wf),
+                lod: None,
+            };
+            renderer_c2.draw_complete(&gpu, &target, frame).expect("draw_complete");
+            let _ = gpu.read_rgba8(target.texture()).expect("readback");
+        }
+        let _ = gpu.backend_memory();
+        let mut ledger = MemoryLedger::empty();
+        renderer_c2.memory(&gpu, &mut ledger);
+        last_gpu_live_bytes = ledger.gpu_live_bytes();
+        samples.push(LeakCycleSample::from_ledger(cycle, 64 << 20, &ledger));
+    }
+    let report = evaluate_leak_cycles(&samples, 64 << 20);
+    assert!(report.gpu_exact_passed && report.passed, "C2 PR-M2a leak check failed: {report:?}");
+    let backend = gpu.backend_memory();
+    if backend.total_bytes() > 0 {
+        let check = check_gpu_ledger_vs_backend(last_gpu_live_bytes, backend.total_bytes());
+        assert!(check.passed, "C2 PR-M3 ledger mismatch: {check:?}");
+    }
+
+    // Measure 1920 x 1080 C2 cloud pass cost if timestamp queries are active (`CAV_GPU_TIMING`).
+    let target_1080p = PaneTarget::new(&gpu, [1920, 1080]);
+    for f in 0..5u32 {
+        let frame = Frame {
+            scene: &scene,
+            view: &view_beauty,
+            highlight: None,
+            time: Time::from_seconds(f as f64 * 0.1),
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: Some(&wf),
+            lod: None,
+        };
+        renderer_c2.draw_complete(&gpu, &target_1080p, frame).expect("draw_complete 1080p");
+        let _ = gpu.read_rgba8(target_1080p.texture()).expect("readback 1080p");
+        if let Some(times) = renderer_c2.gpu_timing() {
+            let mut march_ms = None;
+            let mut comp_ms = None;
+            for s in &times.scopes {
+                if s.name == "gpu.clouds.march" {
+                    march_ms = Some(s.ms);
+                } else if s.name == "gpu.clouds.composite" {
+                    comp_ms = Some(s.ms);
+                }
+            }
+            if let (Some(m), Some(c)) = (march_ms, comp_ms) {
+                eprintln!(
+                    "C2 1080p GPU timing frame {}: march={m:.3} ms, composite={c:.3} ms, total={:.3} ms",
+                    times.frame,
+                    m + c
+                );
+            }
+        }
     }
 }
