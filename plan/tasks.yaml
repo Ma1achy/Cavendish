@@ -1545,6 +1545,7 @@
   title: "Cloud shadow map and the aerial-perspective coupling (atmosphere.md sections 6.1, 6.4): a 2D transmittance map around the camera multiplying the direct sun of every surface, combined with S21-03's occupancy shadows by a product, the cloud's own aerial perspective by the transmittance-weighted mean depth, and the cloud's effect on the in-scatter. Pass: a ground point under an optical depth tau gets exp(-tau) of the sun within 2 %, an overcast sky removes the sun shadow term as the layer's transmittance says, no double darkening where the two shadows meet, the data look unchanged (controls: a cloud shadow added to the lamp light flickers; one without the aerial coupling shows a cloud brighter than the fog in front of it). After S21-35, S21-29 and S21-03"
 - id: TASK-S21-38
   milestone: S21
+  status: done
   title: "Haze and weather presets (atmosphere.md section 7): a WeatherSpec (visibility, ground fog scale height, cloud coverage and type, layer heights, wind, precipitation, wetness) with clear, hazy, overcast and fog presets, read by the sky and clouds; one source of truth with S14-03 when it exists. Pass: each preset's visibility reproduces Koschmieder (3.912 / V) at 550 nm within 5 %, the fog preset is grey-white and not the sky colour, the badge reads the preset, round-trip through RON and the JSON schema, the data look refuses weather fields (controls: PR 437's flat fog fails the colour test; a preset that keeps the clear Mie scale fails the visibility test). After S21-29 and S21-34"
 - id: TASK-S21-39
   milestone: S21

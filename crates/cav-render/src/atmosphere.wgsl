@@ -215,10 +215,14 @@ fn cs_transmittance(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let ray_len = ray_top_distance(ground_r, top_r, h0, mu);
-    let dt = ray_len / f32(TRANS_STEPS);
     var tau = vec3<f32>(0.0);
     for (var s: u32 = 0u; s < TRANS_STEPS; s = s + 1u) {
-        let t = (f32(s) + 0.5) * dt;
+        let u0 = f32(s) / f32(TRANS_STEPS);
+        let u1 = f32(s + 1u) / f32(TRANS_STEPS);
+        let t0 = ray_len * u0 * u0;
+        let t1 = ray_len * u1 * u1;
+        let dt = t1 - t0;
+        let t = 0.5 * (t0 + t1);
         let h = altitude_along_ray(ground_r, h0, mu, t);
         let med = sample_medium(h);
         tau = tau + med.ext * dt;
@@ -267,7 +271,6 @@ fn cs_multiscatter(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !hit_ground {
                 ray_len = ray_top_distance(ground_r, top_r, h0, dz);
             }
-            let dt = ray_len / f32(MS_STEPS);
             let cos_theta = dot(dir, sun);
             let pr = phase_rayleigh(cos_theta);
             let pm = phase_cornette_shanks(cos_theta, mie_g);
@@ -277,7 +280,12 @@ fn cs_multiscatter(@builtin(global_invocation_id) gid: vec3<u32>) {
             var lf = vec3<f32>(0.0);
 
             for (var s: u32 = 0u; s < MS_STEPS; s = s + 1u) {
-                let t = (f32(s) + 0.5) * dt;
+                let u0 = f32(s) / f32(MS_STEPS);
+                let u1 = f32(s + 1u) / f32(MS_STEPS);
+                let t0 = ray_len * u0 * u0;
+                let t1 = ray_len * u1 * u1;
+                let dt = t1 - t0;
+                let t = 0.5 * (t0 + t1);
                 let h = altitude_along_ray(ground_r, h0, dz, t);
                 let rt = ground_r + h;
                 let p = vec3<f32>(t * dir.x, t * dir.y, r0 + t * dz);

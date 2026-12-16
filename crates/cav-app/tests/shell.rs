@@ -1825,3 +1825,63 @@ fn t_blm6_default_post_caps_and_cap_badge_merging() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn wth4_weather_schema_widgets_and_header_preset_badge() {
+    use cav_app::editors::{Widget, widget_for};
+    use cav_sim::look::LookSpec;
+    use cav_sim::paths::{self, Kind};
+    use cav_sim::weather::WeatherPreset;
+
+    // 1. Every leaf under `look.weather` across all WeatherPresets maps to a dedicated Widget.
+    for preset in WeatherPreset::ALL {
+        let mut spec = cav_sim::dev::void();
+        spec.look = LookSpec { weather: Some(preset.spec()), ..LookSpec::beauty() };
+        assert_eq!(spec.validate(), Ok(()));
+        let leaves = paths::leaves(&spec, "look.weather", 1_000).unwrap();
+        assert!(!leaves.is_empty());
+        for entry in &leaves {
+            let widget = widget_for(entry);
+            let fits = match (&entry.kind, &entry.value, widget) {
+                (_, serde_json::Value::Null, Widget::Absent) => true,
+                (Kind::Number, _, Widget::Number) | (Kind::Integer, _, Widget::Integer) => true,
+                (Kind::Vector(n), _, Widget::Vector(m)) => *n == m,
+                (Kind::Text, _, Widget::Text) | (Kind::Flag, _, Widget::Flag) => true,
+                (Kind::Choice(_), value, Widget::Choice) => value.is_string(),
+                (Kind::Choice(_), value, Widget::Variant) => value.is_object(),
+                _ => false,
+            };
+            assert!(fits, "{preset:?} `{}`: {:?} got {widget:?}", entry.path, entry.kind);
+        }
+    }
+
+    // 2. Header warnings show the active non-clear weather preset and `overlay bands` shows
+    //    `weather (<preset>)` in the `lit:` badge; `lighting data` clears both.
+    let mut rig = Rig::new([1280, 720]);
+    rig.shell.run("load world-box").unwrap();
+    let fog_look =
+        serde_json::to_string(&LookSpec { weather: Some(WeatherPreset::Fog.spec()), ..LookSpec::beauty() })
+            .unwrap();
+    rig.shell.run(&format!("set look {fog_look}")).unwrap();
+    let fog_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        fog_notes.iter().any(|n| n.starts_with("weather: fog")),
+        "header warnings must show weather preset badge: {fog_notes:?}"
+    );
+    rig.shell.run("overlay bands").unwrap();
+    let band_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        band_notes.iter().any(|n| n.starts_with("lit: colours shifted") && n.contains("weather (fog)")),
+        "lit badge must name `weather (fog)`: {band_notes:?}"
+    );
+    rig.shell.run("lighting beauty").unwrap();
+    let beauty_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        !beauty_notes.iter().any(|n| n.starts_with("weather:")),
+        "default beauty look override must not emit non-clear weather badge: {beauty_notes:?}"
+    );
+    rig.shell.run("lighting scene").unwrap();
+    assert!(cav_app::header::warnings(&rig.shell, 0).iter().any(|n| n.starts_with("weather: fog")));
+    rig.shell.run("lighting data").unwrap();
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+}

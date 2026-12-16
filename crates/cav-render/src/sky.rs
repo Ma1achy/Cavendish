@@ -722,7 +722,7 @@ impl std::fmt::Debug for SkyGpu {
     }
 }
 
-/// Per-pane camera, solar, fog-density and layer inputs to [`SkyGpu::prepare`].
+/// Per-pane camera, solar, fog-density, atmosphere-override, and layer inputs to [`SkyGpu::prepare`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SkyFrame {
     pub(crate) camera: SkyCamera,
@@ -732,6 +732,7 @@ pub(crate) struct SkyFrame {
     pub(crate) extra_fog_density: f32,
     pub(crate) draw_sky: bool,
     pub(crate) want_aerial: bool,
+    pub(crate) atmosphere_override: Option<Atmosphere>,
 }
 
 impl SkyGpu {
@@ -834,7 +835,8 @@ impl SkyGpu {
                 Some(SkyUniformState { uniform, _placeholder_lut: placeholder_lut, analytic_group });
         }
 
-        let effective_atm = self.sky.atmosphere.with_fog_density(f64::from(frame.extra_fog_density));
+        let base_atm = frame.atmosphere_override.as_ref().unwrap_or(&self.sky.atmosphere);
+        let effective_atm = base_atm.with_fog_density(f64::from(frame.extra_fog_density));
         let u_state = self.uniform_state.as_ref().expect("allocated above");
         let mut bytes_uploaded = 0u64;
         if frame.draw_sky {
