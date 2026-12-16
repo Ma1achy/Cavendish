@@ -441,6 +441,8 @@ struct HdrGpuState {
     bloom_pyramid: crate::bloom::BloomPyramid,
     emitter_splat: crate::emitter_splat::EmitterSplatPipelines,
     emitter_splat_state: crate::emitter_splat::EmitterSplatState,
+    sky_disc_splat: crate::sky::SkyDiscSplatPipelines,
+    sky_disc_splat_state: crate::sky::SkyDiscSplatState,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -789,6 +791,13 @@ impl Renderer {
                 self.depth_format,
             ),
             emitter_splat_state: crate::emitter_splat::EmitterSplatState::new(),
+            sky_disc_splat: crate::sky::SkyDiscSplatPipelines::new(
+                gpu,
+                self.sky.layout(),
+                self.samples,
+                self.depth_format,
+            ),
+            sky_disc_splat_state: crate::sky::SkyDiscSplatState::new(),
         }
     }
 
@@ -868,6 +877,7 @@ impl Renderer {
             state.bloom_pyramid.clear();
             state.resolve_scratch.clear();
             state.emitter_splat_state.clear();
+            state.sky_disc_splat_state.clear();
         }
     }
 
@@ -1620,10 +1630,16 @@ impl Renderer {
                 1.0,
             )
         };
-        let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
+        let sky_frame_opt = sky_lock.as_ref().map(|sg| {
             let obs_h = sg.sky.observer_height_m(scene, camera);
+            let disc_splat_params = active_hdr.and_then(|post| {
+                (post.bloom_strength > 0.0).then_some([
+                    crate::emitter_splat::DEFAULT_EMITTER_SPLAT_THRESHOLD_PX,
+                    post.sun_glare / post.bloom_strength,
+                ])
+            });
             let atmosphere_override = weather_atm_for_sky(&sg.sky.atmosphere);
-            let sky_frame = crate::sky::SkyFrame {
+            crate::sky::SkyFrame {
                 camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
                 sun_direction,
                 tone_map: look.daylight,
@@ -1631,12 +1647,16 @@ impl Renderer {
                 extra_fog_density,
                 draw_sky,
                 want_aerial,
+                disc_splat_params,
                 atmosphere_override,
+            }
+        });
+        let (sky_compute_passes, sky_bytes_uploaded) =
+            if let (Some(sg), Some(sky_frame)) = (sky_lock.as_mut(), sky_frame_opt.as_ref()) {
+                sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, sky_frame, &mut timing)
+            } else {
+                (0, 0)
             };
-            sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, &sky_frame, &mut timing)
-        } else {
-            (0, 0)
-        };
         let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let weather_clouds = look.weather.and_then(|w| {
             if w == default_weather
@@ -1926,6 +1946,20 @@ impl Renderer {
                     } else {
                         None
                     };
+                    let sky_splat = sky_frame_opt.as_ref().and_then(|sf| {
+                        let sg = sky_lock.as_ref()?;
+                        if !sg.wants_disc_splat(sf) {
+                            return None;
+                        }
+                        let sky_bg = sg.active_bind_group()?;
+                        Some(crate::sky::HdrSkyDiscSplatContext {
+                            pipelines: &state.sky_disc_splat,
+                            state: &mut state.sky_disc_splat_state,
+                            sky_bind_group: sky_bg,
+                            resolved_depth_view: &target.resolved_depth_view,
+                            hdr_depth_view: &target.depth,
+                        })
+                    });
                     state.hdr.encode(
                         gpu,
                         &mut encoder,
@@ -1936,6 +1970,7 @@ impl Renderer {
                         &target.colour_view,
                         &post,
                         splat,
+                        sky_splat,
                         &mut timing,
                     )
                 }

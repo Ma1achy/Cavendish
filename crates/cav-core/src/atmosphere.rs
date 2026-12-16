@@ -952,9 +952,16 @@ impl MultiScatteringLut {
     }
 
     fn sample_raw(&self, h_atm: f32, height_m: f32, sun_zenith_cos: f32) -> [f32; 3] {
+        // Fade Ψ_ms smoothly from column 0 (`μ_s = -0.2`, −11.5°) to 0 below astronomical twilight
+        // (`μ_s <= -0.31`, −18°), keeping ≥ −11.5° bit-identical while preventing twilight leak at night.
+        let fade = ((sun_zenith_cos + 0.31) / 0.11).clamp(0.0, 1.0);
+        if fade <= 0.0 {
+            return [0.0; 3];
+        }
         let x_s = ((sun_zenith_cos + 0.2) / 1.2).clamp(0.0, 1.0);
         let x_h = (height_m.max(0.0) / h_atm.max(1.0e-6)).clamp(0.0, 1.0).sqrt();
-        sample_2d_rgb(&self.texels, MULTI_SCATTER_SIDE, MULTI_SCATTER_SIDE, x_s, x_h)
+        let raw = sample_2d_rgb(&self.texels, MULTI_SCATTER_SIDE, MULTI_SCATTER_SIDE, x_s, x_h);
+        [raw[0] * fade, raw[1] * fade, raw[2] * fade]
     }
 }
 
@@ -981,8 +988,35 @@ impl SkyViewLut {
         observer_height_m: f32,
         sun_direction: [f32; 3],
     ) -> Self {
+        Self::build_with_lights(
+            atm,
+            transmittance,
+            multi_scatter,
+            observer_height_m,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+        )
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2),
+    /// adding `moon_irradiance_over_sun` times the atmosphere's response along `moon_direction`.
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        transmittance: &TransmittanceLut,
+        multi_scatter: &MultiScatteringLut,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let m = MediumF32::of(atm);
         let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let has_moon =
+            moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0;
         let h0 = observer_height_m.clamp(0.5, m.h_atm - 0.5);
         let r0 = m.ground_r + h0;
         let sin_horiz = horizon_cos_f32(m.ground_r, h0).clamp(-1.0, 0.0);
@@ -1023,6 +1057,12 @@ impl SkyViewLut {
                 let cos_theta = dot3_f32(dir, sun);
                 let pr = phase_rayleigh_f32(cos_theta);
                 let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
+                let (pr_m, pm_m) = if has_moon {
+                    let cm = dot3_f32(dir, moon);
+                    (phase_rayleigh_f32(cm), phase_cornette_shanks_f32(cm, m.mie_g))
+                } else {
+                    (0.0, 0.0)
+                };
 
                 let mut t_prefix = [1.0_f32; 3];
                 let mut radiance = [0.0_f32; 3];
@@ -1046,10 +1086,25 @@ impl SkyViewLut {
                     let psi = multi_scatter.sample_raw(m.h_atm, h, mu_s_t);
                     let (sr, sm, ext) = m.sample_medium(h);
 
+                    let (t_moon, psi_moon) = if has_moon {
+                        let mu_m_t = ((px * moon[0] + py * moon[1] + pz * moon[2]) / rt).clamp(-1.0, 1.0);
+                        (
+                            transmittance.sample_with(&m, h, mu_m_t),
+                            multi_scatter.sample_raw(m.h_atm, h, mu_m_t),
+                        )
+                    } else {
+                        ([0.0; 3], [0.0; 3])
+                    };
+
                     for c in 0..3 {
                         let tr = (-ext[c] * dt).exp();
                         let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                        let source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                        let mut source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                        if has_moon {
+                            let moon_src =
+                                (sr[c] * pr_m + sm[c] * pm_m) * t_moon[c] + (sr[c] + sm[c]) * psi_moon[c];
+                            source += moon_irradiance_over_sun[c] * moon_src;
+                        }
                         radiance[c] += t_prefix[c] * source * sint;
                         t_prefix[c] *= tr;
                     }
@@ -1146,8 +1201,34 @@ impl AerialPerspectiveLut {
         camera: &AerialCamera,
         sun_direction: [f32; 3],
     ) -> Self {
+        Self::build_with_lights(
+            atm,
+            transmittance,
+            multi_scatter,
+            camera,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+        )
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        transmittance: &TransmittanceLut,
+        multi_scatter: &MultiScatteringLut,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let m = MediumF32::of(atm);
         let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let has_moon =
+            moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0;
         let h0 = camera.observer_height_m.clamp(0.5, m.h_atm - 0.5);
         let r0 = m.ground_r + h0;
         let max_d = camera.max_distance_m.max(1.0);
@@ -1170,6 +1251,12 @@ impl AerialPerspectiveLut {
                 let cos_theta = dot3_f32(dir, sun);
                 let pr = phase_rayleigh_f32(cos_theta);
                 let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
+                let (pr_m, pm_m) = if has_moon {
+                    let cm = dot3_f32(dir, moon);
+                    (phase_rayleigh_f32(cm), phase_cornette_shanks_f32(cm, m.mie_g))
+                } else {
+                    (0.0, 0.0)
+                };
 
                 let mut t_prefix = [1.0_f32; 3];
                 let mut inscatter = [0.0_f32; 3];
@@ -1193,10 +1280,27 @@ impl AerialPerspectiveLut {
                             let psi = multi_scatter.sample_raw(m.h_atm, h, mu_s_t);
                             let (sr, sm, ext) = m.sample_medium(h);
 
+                            let (t_moon, psi_moon) = if has_moon {
+                                let mu_m_t =
+                                    ((px * moon[0] + py * moon[1] + pz * moon[2]) / rt).clamp(-1.0, 1.0);
+                                (
+                                    transmittance.sample_with(&m, h, mu_m_t),
+                                    multi_scatter.sample_raw(m.h_atm, h, mu_m_t),
+                                )
+                            } else {
+                                ([0.0; 3], [0.0; 3])
+                            };
+
                             for c in 0..3 {
                                 let tr = (-ext[c] * dt).exp();
                                 let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                                let source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                                let mut source =
+                                    (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                                if has_moon {
+                                    let moon_src = (sr[c] * pr_m + sm[c] * pm_m) * t_moon[c]
+                                        + (sr[c] + sm[c]) * psi_moon[c];
+                                    source += moon_irradiance_over_sun[c] * moon_src;
+                                }
                                 inscatter[c] += t_prefix[c] * source * sint;
                                 t_prefix[c] *= tr;
                             }
@@ -1276,12 +1380,38 @@ impl AtmosphereLuts {
     /// sky-view and aerial perspective.
     #[must_use]
     pub fn build(atm: &Atmosphere, camera: &AerialCamera, sun_direction: [f32; 3]) -> Self {
+        Self::build_with_lights(atm, camera, sun_direction, [0.0, 0.0, -1.0], [0.0; 3])
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let transmittance = TransmittanceLut::build(atm);
         let multi_scatter = MultiScatteringLut::build(atm, &transmittance);
-        let sky_view =
-            SkyViewLut::build(atm, &transmittance, &multi_scatter, camera.observer_height_m, sun_direction);
-        let aerial_perspective =
-            AerialPerspectiveLut::build(atm, &transmittance, &multi_scatter, camera, sun_direction);
+        let sky_view = SkyViewLut::build_with_lights(
+            atm,
+            &transmittance,
+            &multi_scatter,
+            camera.observer_height_m,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+        );
+        let aerial_perspective = AerialPerspectiveLut::build_with_lights(
+            atm,
+            &transmittance,
+            &multi_scatter,
+            camera,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+        );
         Self { transmittance, multi_scatter, sky_view, aerial_perspective }
     }
 }

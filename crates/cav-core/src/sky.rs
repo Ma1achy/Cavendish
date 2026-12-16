@@ -497,5 +497,15 @@ fn twilight_with(site: Site, midnight: JulianDate, terms: Terms) -> TwilightMinu
     out
 }
 
+pub mod disc;
 #[cfg(test)]
 mod tests;
+
+pub use disc::{
+    EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2, HAPKE_G, HAPKE_T, JENSEN_EARTHSHINE_MAX_W_M2,
+    JENSEN_LUNAR_ALBEDO_AVG, LIMB_TABLE_LEN, LUNAR_SPECTRAL_RAMP, LimbDarkeningTable, NECKEL_LABS_P5_COEFFS,
+    ROLO_FULL_MOON_ALBEDO_550, SOLAR_LUMINOUS_EFFICACY_LM_W, circle_quad_coverage, disc_solid_angle_rad,
+    full_moon_toa_radiance, hapke_opposition_b, hapke_scattering_s, jensen_earthshine_w_m2,
+    lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, moon_surface_radiance,
+    neckel_1996_u1_centre_to_mean, sun_centre_radiance, sun_uniform_radiance,
+};

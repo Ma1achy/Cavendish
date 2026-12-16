@@ -594,3 +594,39 @@ fn sky_view_and_aerial_perspective_luts_are_monotone_and_deterministic() {
         "control: aerial in-scatter toward sun ({ap_front:?}) must exceed away from sun ({ap_back:?})"
     );
 }
+
+#[test]
+fn sd3_moon_as_second_directional_light_in_sky_view_and_aerial_luts() {
+    use crate::sky::disc::moon_atmosphere_irradiance_over_sun;
+    use crate::sky::{JulianDate, Site, SkyClock};
+
+    let atm = Atmosphere::clear_50km();
+    let cam = AerialCamera::default();
+    let night_sun = sun_vec_elev_deg(-25.0);
+    let full_moon = [0.0, 0.707_106_77_f32, 0.707_106_77];
+
+    // Control: with Moon irradiance disabled (`[0, 0, 0]`), astronomical night (`sun = -25 deg`)
+    // yields exact zero sky-view & aerial scatter, while enabling the Moon produces Rayleigh-blue
+    // moonlit sky and positive aerial haze.
+    let no_moon = AtmosphereLuts::build_with_lights(&atm, &cam, night_sun, full_moon, [0.0; 3]);
+    let sv_off = no_moon.sky_view.sample(&atm, cam.observer_height_m, [0.0, 0.0, 1.0]);
+    let ap_off = no_moon.aerial_perspective.sample(0.5, 0.45, 10_000.0);
+    assert_eq!(sv_off, [0.0; 3]);
+    assert_eq!([ap_off[0], ap_off[1], ap_off[2]], [0.0; 3]);
+
+    // Default `AtmosphereLuts::build` is bit-identical to `build_with_lights(..., [0, 0, 0])`.
+    assert_eq!(AtmosphereLuts::build(&atm, &cam, night_sun), no_moon);
+
+    // Enabling Moon second directional light produces positive Rayleigh-blue moonlit sky & aerial haze.
+    let moon_state = SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, 5, 1, 20, 0, 0.0)).moon();
+    let moon_irr = moon_atmosphere_irradiance_over_sun(&moon_state, true);
+    let with_moon = AtmosphereLuts::build_with_lights(&atm, &cam, night_sun, full_moon, moon_irr);
+    let sv_on = with_moon.sky_view.sample(&atm, cam.observer_height_m, [0.0, 0.0, 1.0]);
+    let ap_on = with_moon.aerial_perspective.sample(0.5, 0.45, 10_000.0);
+    eprintln!("SD-3 Moon LUT light: sv_off={sv_off:?}, sv_on={sv_on:?}, ap_off={ap_off:?}, ap_on={ap_on:?}");
+    assert!(
+        sv_on[2] > sv_on[1] && sv_on[1] > sv_on[0] && sv_on[0] > 0.0,
+        "moonlit zenith must be Rayleigh blue: {sv_on:?}"
+    );
+    assert!(ap_on[2] > 0.0 && ap_on[3] < 1.0, "moonlit aerial haze must scatter > 0: {ap_on:?}");
+}

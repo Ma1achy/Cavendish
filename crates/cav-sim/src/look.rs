@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 
 /// Default bloom linear mix factor (`docs/research/bloom-and-post.md` §3.3, §4.1).
 pub const DEFAULT_BLOOM_STRENGTH: f32 = 0.03;
+/// Default separate bloom mix factor for the Sun disc (`0.003`, one tenth of
+/// [`DEFAULT_BLOOM_STRENGTH`], `docs/research/atmosphere.md` §§5.1, 8.2).
+pub const DEFAULT_SUN_GLARE: f32 = 0.003;
 /// Maximum bloom linear mix factor allowed in [`BloomSpec`].
 pub const MAX_BLOOM_STRENGTH: f32 = 0.25;
 /// Minimum bloom pyramid level count (`docs/research/bloom-and-post.md` §4.1).
@@ -52,6 +55,10 @@ pub const MAX_PSF_CUTOFF_FRAC: f32 = 1.0;
 
 const fn default_power_law_cutoff_frac() -> f32 {
     DEFAULT_POWER_LAW_CUTOFF_FRAC
+}
+
+const fn default_sun_glare() -> f32 {
+    DEFAULT_SUN_GLARE
 }
 
 /// Post-processing quality tier (`docs/research/bloom-and-post.md` §4.2).
@@ -175,6 +182,11 @@ pub struct BloomSpec {
     /// Linear mix factor `k` (`mix(scene, bloom, k)`), from `0.0` (off) to `0.25`; default `0.03`.
     #[schemars(range(min = 0.0, max = 0.25), extend("x-unit" = "1"))]
     pub strength: f32,
+    /// Separate linear bloom mix factor for the Sun disc (`0.0..=0.25`; default `0.003`, one tenth
+    /// of `strength`, `docs/research/atmosphere.md` §§5.1, 8.2).
+    #[serde(default = "default_sun_glare")]
+    #[schemars(range(min = 0.0, max = 0.25), extend("x-unit" = "1"))]
+    pub sun_glare: f32,
     /// Radial point spread function, with radii as fractions of the pane height.
     pub psf: BloomPsfSpec,
     /// Number of `Rgba16Float` pyramid levels (`4..=7`, default `6`).
@@ -189,11 +201,12 @@ impl Default for BloomSpec {
 }
 
 impl BloomSpec {
-    /// Default beauty bloom settings (`strength = 0.03`, `PowerLaw` `r0 = 3/1080`, `levels = 6`).
+    /// Default beauty bloom settings (`strength = 0.03`, `sun_glare = 0.003`, `PowerLaw` `r0 = 3/1080`, `levels = 6`).
     #[must_use]
     pub const fn beauty() -> Self {
         Self {
             strength: DEFAULT_BLOOM_STRENGTH,
+            sun_glare: DEFAULT_SUN_GLARE,
             psf: BloomPsfSpec::DEFAULT_POWER_LAW,
             levels: DEFAULT_BLOOM_LEVELS,
         }
@@ -301,6 +314,15 @@ impl PostSpec {
                     self.bloom.strength
                 ),
                 LookError::InvalidBloomStrength { strength: self.bloom.strength },
+            ));
+        }
+        if !self.bloom.sun_glare.is_finite() || !(0.0..=MAX_BLOOM_STRENGTH).contains(&self.bloom.sun_glare) {
+            return Err((
+                format!(
+                    "{at}.bloom.sun_glare: {} must be finite and in 0..={MAX_BLOOM_STRENGTH}",
+                    self.bloom.sun_glare
+                ),
+                LookError::InvalidBloomStrength { strength: self.bloom.sun_glare },
             ));
         }
         if !(MIN_BLOOM_LEVELS..=MAX_BLOOM_LEVELS).contains(&self.bloom.levels) {
@@ -801,6 +823,7 @@ mod tests {
                     exposure_ev: -1.5,
                     bloom: BloomSpec {
                         strength: 0.12,
+                        sun_glare: 0.015,
                         psf: BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1080.0 },
                         levels: 5,
                     },
@@ -816,6 +839,7 @@ mod tests {
                         strength: 0.05,
                         psf: BloomPsfSpec::Levels { weights: [0.4, 0.3, 0.2, 0.1, 0.0, 0.0, 0.0], len: 4 },
                         levels: 4,
+                        ..BloomSpec::beauty()
                     },
                     quality: PostQuality::Low,
                 }),
@@ -864,6 +888,7 @@ mod tests {
         for (path, val) in [
             ("look.post.exposure_ev", serde_json::json!(1.5)),
             ("look.post.bloom.strength", serde_json::json!(0.1)),
+            ("look.post.bloom.sun_glare", serde_json::json!(0.012)),
             ("look.post.bloom.levels", serde_json::json!(5)),
             ("look.post.quality", serde_json::json!("High")),
         ] {

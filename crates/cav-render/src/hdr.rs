@@ -37,7 +37,7 @@ use cav_core::photometry::{
 };
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
-use cav_sim::look::{LookSpec, PostQuality, PostSpec};
+use cav_sim::look::{DEFAULT_SUN_GLARE, LookSpec, PostQuality, PostSpec};
 
 use crate::bloom::{
     BloomControl, BloomError, BloomFilter, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
@@ -358,6 +358,9 @@ pub struct HdrPost {
     pub exposure: ExposureUniform,
     /// Energy-conserving linear bloom mix factor `k ∈ [0, 1]` (`mix(scene, bloom, k)`, `0.0` off).
     pub bloom_strength: f32,
+    /// Separate linear bloom mix factor for the Sun disc (`0.003` default, a tenth of
+    /// `0.03` lamp bloom, `docs/research/atmosphere.md` §§5.1, 8.2).
+    pub sun_glare: f32,
     /// Radial point spread function for the bloom pyramid (`TASK-S21-19`,
     /// [`BloomPsf::DEFAULT_POWER_LAW`] default).
     pub bloom_psf: BloomPsf,
@@ -388,6 +391,7 @@ impl HdrPost {
         forced: false,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        sun_glare: DEFAULT_SUN_GLARE,
         bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
         bloom_levels: DEFAULT_BLOOM_LEVELS,
         bloom_filter: BloomFilter::Cod13,
@@ -403,6 +407,7 @@ impl HdrPost {
         forced: true,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        sun_glare: DEFAULT_SUN_GLARE,
         bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
         bloom_levels: DEFAULT_BLOOM_LEVELS,
         bloom_filter: BloomFilter::Cod13,
@@ -507,6 +512,7 @@ impl HdrPost {
             forced: false,
             exposure,
             bloom_strength: spec.bloom.strength,
+            sun_glare: spec.bloom.sun_glare,
             bloom_psf,
             bloom_levels,
             bloom_filter,
@@ -782,6 +788,9 @@ impl PostCapState {
 ///   `post.control == HdrControl::BypassDataRefusal`).
 pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Result<(), HdrRouteError> {
     if !post.bloom_strength.is_finite() || !(0.0..=1.0).contains(&post.bloom_strength) {
+        return Err(HdrRouteError::InvalidBloomStrength);
+    }
+    if !post.sun_glare.is_finite() || !(0.0..=1.0).contains(&post.sun_glare) {
         return Err(HdrRouteError::InvalidBloomStrength);
     }
     if post.control != HdrControl::BypassExposureRange {
@@ -1134,8 +1143,9 @@ impl HdrPipelines {
 
     /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
     /// linear average), optional `< 6 px` emitter splat passes (`cs_emitter_splat`,
-    /// `"emitter bloom splat"`, `"emitter scene readd"`), optional bloom pyramid passes when
-    /// `post.bloom_strength > 0.0`, and `"hdr final"`.
+    /// `"emitter bloom splat"`, `"emitter scene readd"`), optional Sun/Moon disc splat passes
+    /// (`cs_sky_disc_splat`, `"sky disc bloom splat"`, `"sky disc scene readd"`), optional bloom
+    /// pyramid passes when `post.bloom_strength > 0.0`, and `"hdr final"`.
     ///
     /// Returns `(passes_encoded, draw_calls_encoded, compute_dispatches, indirect_draws, bytes_uploaded)`.
     #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1160,7 @@ impl HdrPipelines {
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
         mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
+        mut sky_splat: Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
@@ -1160,6 +1171,7 @@ impl HdrPipelines {
              source_id: u64,
              active_pyramid: &mut BloomPyramid,
              splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
+             sky_splat_opt: &mut Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
              timing: &mut crate::gpu_time::FrameTiming<'_>| {
                 {
                     let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1203,6 +1215,25 @@ impl HdrPipelines {
                     } else {
                         (0, 0, 0, 0, 0)
                     };
+
+                let (sky_passes, sky_draws, sky_dispatches, sky_indirect, sky_bytes) = if post.bloom_strength
+                    > 0.0
+                    && let Some(ctx) = sky_splat_opt.as_mut()
+                {
+                    ctx.pipelines.encode(
+                        gpu,
+                        encoder,
+                        ctx.state,
+                        ctx.sky_bind_group,
+                        ctx.resolved_depth_view,
+                        resolved_view,
+                        &targets.scene_view,
+                        ctx.hdr_depth_view,
+                        timing,
+                    )
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
 
                 let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
                     let weights = resolve_psf_weights(
@@ -1262,11 +1293,11 @@ impl HdrPipelines {
                     final_pass.draw(0..3, 0..1);
                 }
                 (
-                    2 + splat_passes + bloom_passes,
-                    2 + splat_draws + bloom_draws,
-                    splat_dispatches,
-                    splat_indirect,
-                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + bloom_bytes,
+                    2 + splat_passes + sky_passes + bloom_passes,
+                    2 + splat_draws + sky_draws + bloom_draws,
+                    splat_dispatches + sky_dispatches,
+                    splat_indirect + sky_indirect,
+                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + sky_bytes + bloom_bytes,
                 )
             };
 
@@ -1285,6 +1316,7 @@ impl HdrPipelines {
                 chain_mut.source_id,
                 &mut chain_mut.pyramid,
                 &mut splat,
+                &mut sky_splat,
                 timing,
             );
         }
@@ -1294,7 +1326,7 @@ impl HdrPipelines {
         let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
         *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Arc::downgrade(resolved_arc));
-        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, timing)
+        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, &mut sky_splat, timing)
     }
 }
 
