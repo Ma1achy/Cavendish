@@ -105,10 +105,10 @@ fn c2_beer_powder(tau_sun: f32, cos_theta: f32, strength: f32) -> f32 {
 fn c2_vertical_profile(cloud_type: u32, y: f32) -> f32 {
     let yn = clamp(y, 0.0, 1.0);
     if cloud_type == 0u {
-        return smoothstep(0.0, 0.12, yn) * (1.0 - smoothstep(0.45, 1.0, yn));
+        return smoothstep(0.0, 0.26, yn) * (1.0 - smoothstep(0.45, 1.0, yn));
     }
     if cloud_type == 1u {
-        return smoothstep(0.0, 0.18, yn) * (1.0 - smoothstep(0.70, 1.0, yn));
+        return smoothstep(0.0, 0.24, yn) * (1.0 - smoothstep(0.70, 1.0, yn));
     }
     if cloud_type == 2u {
         return smoothstep(0.0, 0.16, yn) * (1.0 - smoothstep(0.74, 1.0, yn));
@@ -208,15 +208,27 @@ fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
         return 0.0;
     }
     let top_mod = max(w.w, 0.25);
-    let y_scaled = clamp(y_norm / top_mod, 0.0, 1.0);
-    if y_scaled >= 1.0 {
+    let shape_scale = 1.0 / max(c2.pitch_dom.w, 1.0);
+    let base_uvw = vec3<f32>(
+        u_s * shape_scale * 1.5,
+        v_s * shape_scale * 1.5,
+        0.18 + c2.boil.w * 0.0002,
+    );
+    let sb = c2_sample_shape_128(base_uvw);
+    let base_var = mix(sb.x, sb.y, 0.55);
+    var lift_amp = 0.22;
+    if c2.counts.x == 1u || c2.counts.x == 3u { lift_amp = 0.16; } // Stratocumulus / Altocumulus
+    if c2.counts.x == 2u || c2.counts.x == 4u { lift_amp = 0.06; } // Stratus / Cirrus
+    let base_lift = lift_amp * (1.0 - 0.35 * cov) * smoothstep(0.15, 0.85, base_var);
+    let span = max(top_mod - base_lift, 0.22);
+    let y_scaled = clamp((y_norm - base_lift) / span, 0.0, 1.0);
+    if y_norm <= base_lift || y_scaled >= 1.0 {
         return 0.0;
     }
     let h_prof = c2_vertical_profile(c2.counts.x, y_scaled);
     if h_prof <= 1.0e-4 {
         return 0.0;
     }
-    let shape_scale = 1.0 / max(c2.pitch_dom.w, 1.0);
     let uvw = vec3<f32>(
         u_s * shape_scale * 2.0,
         v_s * shape_scale * 2.0,
@@ -226,7 +238,8 @@ fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
     let low_fbm = 0.625 * s.y + 0.25 * s.z + 0.125 * s.w;
     let base_shape = clamp(c2_remap(s.x, -(1.0 - low_fbm), 1.0, 0.0, 1.0), 0.0, 1.0);
     let shaped = base_shape * h_prof;
-    let threshold = 1.0 - cov * 0.85;
+    let edge_soft = smoothstep(0.0, 0.30, y_scaled);
+    let threshold = clamp(1.0 - cov * mix(0.68, 0.88, edge_soft), 0.10, 0.96);
     return clamp(c2_remap(shaped, threshold, 1.0, 0.0, 1.0), 0.0, 1.0);
 }
 
@@ -537,7 +550,9 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
                                 last_face.z,
                             );
                             let alpha_face = clamp(sigma_t / ext_ref, 0.0, 1.0);
-                            let sun_face = 0.85 + 0.30 * max(dot(n_world, c2.sun_albedo.xyz), -0.5);
+                            let face_weight = smoothstep(0.05, 0.65, alpha_face);
+                            let bottom_damp = mix(0.50, 1.0, smoothstep(-0.8, 0.0, n_world.z));
+                            let sun_face = 0.92 + 0.18 * dot(n_world, c2.sun_albedo.xyz) * bottom_damp;
 
                             var bevel_ao = 1.0;
                             if alpha_face > 0.25 {
@@ -562,9 +577,9 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
                                 let bevel = 0.90 + 0.10 * smoothstep(0.0, 0.08, edge);
                                 let up_n = c2_sample_cheap(cell_pos + vec3<f32>(0.0, 0.0, dz), y_norm + dz / c2.shell.y);
                                 let occ = clamp(1.0 - 0.18 * up_n, 0.78, 1.0);
-                                bevel_ao = mix(1.0, bevel * occ, alpha_face);
+                                bevel_ao = mix(1.0, bevel * occ, face_weight);
                             }
-                            let face_mod = (1.0 + (sun_face - 1.0) * 0.45 * alpha_face) * bevel_ao;
+                            let face_mod = (1.0 + (sun_face - 1.0) * 0.45 * face_weight) * bevel_ao;
 
                             let n_oct = min(c2.counts.w, 3u);
                             for (var oct = 0u; oct < n_oct; oct = oct + 1u) {
@@ -583,7 +598,11 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
                             }
 
                             let amb_step = c2_analytic_step(omega_0 * sigma_t * face_mod, sigma_t, ds);
-                            let up_mix = (0.35 + 0.65 * y_norm) * (0.85 + 0.15 * n_world.z);
+                            let up_mix = clamp(
+                                (0.35 + 0.65 * y_norm) * (0.92 + 0.08 * n_world.z * face_weight),
+                                0.0,
+                                1.0,
+                            );
                             let amb = mix(c2.sky_bot.xyz, c2.sky_top.xyz, up_mix);
                             l_acc = l_acc + amb * (t_beam * amb_step);
                             t_beam = t_beam * tr_beam;
