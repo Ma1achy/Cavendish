@@ -313,6 +313,7 @@ impl CloudsGpu {
         gpu: &Gpu,
         sky_layout: &wgpu::BindGroupLayout,
         want_clouds: bool,
+        weather_override: Option<(&CloudSpec, &CloudWindProfile)>,
         atm: &Atmosphere,
         time: Time,
         camera_world_xy: [f64; 2],
@@ -321,18 +322,22 @@ impl CloudsGpu {
         sun_direction: [f32; 3],
         exposure_scale: f32,
     ) -> (Option<CloudsPrepared<'a>>, u64) {
+        let (spec, wind) = match weather_override {
+            Some((s, w)) => (s, w),
+            None => (&self.spec, &self.wind),
+        };
         let active_look = want_clouds || self.control == CloudControl::ForceOnDataLook;
         let has_override = self
             .test_tile_override
             .as_ref()
             .is_some_and(|v| v.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize);
-        if !active_look || (!self.spec.is_active() && !has_override) {
+        if !active_look || (!spec.is_active() && !has_override) {
             return (None, 0);
         }
 
         let mut cpu = CloudC1Cpu::build(
-            &self.spec,
-            &self.wind,
+            spec,
+            wind,
             atm,
             time,
             camera_world_xy,
@@ -410,7 +415,7 @@ impl CloudsGpu {
         let res = self.resources.as_mut().expect("allocated above");
         let mut uploaded = 0u64;
 
-        let tile_key = TileKey::of(&self.spec, self.test_tile_override.as_deref());
+        let tile_key = TileKey::of(spec, self.test_tile_override.as_deref());
         if res.last_tile_key.as_ref() != Some(&tile_key) {
             let owned;
             let bytes: &[u8] = if let Some(ov) = &self.test_tile_override
@@ -418,7 +423,7 @@ impl CloudsGpu {
             {
                 ov.as_slice()
             } else {
-                owned = cav_core::clouds::build_coverage_tile(&self.spec);
+                owned = cav_core::clouds::build_coverage_tile(spec);
                 &owned
             };
             gpu.queue.write_texture(

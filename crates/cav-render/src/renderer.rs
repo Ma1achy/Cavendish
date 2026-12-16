@@ -1580,21 +1580,35 @@ impl Renderer {
         } else {
             0.0
         };
+        let default_weather = cav_sim::weather::WeatherSpec::clear();
+        let weather_atm_for_sky = |sky_atm: &cav_core::atmosphere::Atmosphere| {
+            look.weather.and_then(|w| {
+                if w == default_weather && *sky_atm != cav_core::atmosphere::Atmosphere::clear_50km() {
+                    None
+                } else {
+                    Some(w.to_atmosphere())
+                }
+            })
+        };
         let (clouds_atm, clouds_obs_h, clouds_exposure) = if let Some(sg) = sky_lock.as_ref() {
+            let base_atm = weather_atm_for_sky(&sg.sky.atmosphere).unwrap_or(sg.sky.atmosphere);
             (
-                sg.sky.atmosphere.with_fog_density(f64::from(extra_fog_density)),
+                base_atm.with_fog_density(f64::from(extra_fog_density)),
                 sg.sky.observer_height_m(scene, camera),
                 sg.sky.exposure_scale,
             )
         } else {
             (
-                cav_core::atmosphere::Atmosphere::clear_50km(),
+                look.weather
+                    .map_or_else(cav_core::atmosphere::Atmosphere::clear_50km, |w| w.to_atmosphere())
+                    .with_fog_density(f64::from(extra_fog_density)),
                 crate::sky::observer_height_for_scene(scene, camera),
                 1.0,
             )
         };
         let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
             let obs_h = sg.sky.observer_height_m(scene, camera);
+            let atmosphere_override = weather_atm_for_sky(&sg.sky.atmosphere);
             let sky_frame = crate::sky::SkyFrame {
                 camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
                 sun_direction,
@@ -1603,16 +1617,28 @@ impl Renderer {
                 extra_fog_density,
                 draw_sky,
                 want_aerial,
+                atmosphere_override,
             };
             sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, &sky_frame, &mut timing)
         } else {
             (0, 0)
         };
         let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weather_clouds = look.weather.and_then(|w| {
+            if w == default_weather
+                && (clouds_lock.spec != cav_core::clouds::CloudSpec::clear()
+                    || clouds_lock.test_tile_override.is_some())
+            {
+                None
+            } else {
+                Some((w.to_cloud_spec(), w.to_cloud_wind_profile(scene.wind.as_ref())))
+            }
+        });
         let (clouds_prepared, clouds_bytes_uploaded) = clouds_lock.prepare(
             gpu,
             self.sky.clouds_layout(),
             look.clouds,
+            weather_clouds.as_ref().map(|(s, w)| (s, w)),
             &clouds_atm,
             time,
             [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y],
