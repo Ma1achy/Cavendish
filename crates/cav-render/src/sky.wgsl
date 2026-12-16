@@ -1,5 +1,5 @@
-// Cavendish S21 / TASK-S21-04: the beauty look's sky dome pass (`docs/research/voxel-lighting.md`
-// §6, `docs/research/atmosphere.md` §2.1, §4, §8.5, §10).
+// Cavendish S21 / TASK-S21-04 & TASK-S21-30: the beauty look's sky dome and analytic Sun & Moon
+// discs (`docs/research/voxel-lighting.md` §6, `docs/research/atmosphere.md` §§2.1, 4, 5.1, 5.2, 8.5, 10).
 //
 // Drawn at the end of the multisampled `scene` render pass as a fullscreen triangle at Reversed-Z
 // `ndc_z = 0.0` with `CompareFunction::Equal` and `depth_write_enabled = false`, so hardware
@@ -10,7 +10,8 @@
 //   - `mode == 0` (`SkyMode::Atmosphere`, default): bilinear `textureLoad` fetch from Hillaire
 //     (2020)'s `200 x 100` `rgba32float` `SkyViewLut` (`Float { filterable: false }`, core WebGPU
 //     without `float32-filterable`), scaled by `pi` from `L / E_sun` (`sr^-1`) into the beauty
-//     look's photometric unit whites (`1.0 = E_sun / pi`);
+//     look's photometric unit whites (`1.0 = E_sun / pi`), plus analytic Sun and Moon discs dimmed
+//     by `TransmittanceLut` (`256 x 64` `rgba32float`).
 //   - `mode == 1` (`SkyMode::Analytic`): smooth Rayleigh zenith-to-horizon gradient plus warm
 //     azimuthal and circumsolar forward glow in unit whites, evaluated with elementary arithmetic
 //     only (no `pow`), matching `sky.rs` to floating-point rounding.
@@ -26,6 +27,9 @@ const SKY_W: u32 = 200u;
 const SKY_H: u32 = 100u;
 const SKY_DOME_ROW_45: i32 = 85;
 const SKY_HORIZ_BLEND: f32 = 0.06;
+const TRANS_W: u32 = 256u;
+const TRANS_H: u32 = 64u;
+const LIMB_N: u32 = 65u;
 
 struct SkyUniform {
     // [cam_forward.x, cam_forward.y, cam_forward.z, inv_width]
@@ -52,15 +56,54 @@ struct SkyUniform {
     atmo_ext_ground: vec4<f32>,
     // [r0 (m), dg0 (m^2), sin_horiz, ground_bounce (1 = lit ground bounce, 0 = raw air chord)]
     atmo_horizon: vec4<f32>,
+    // [top_r^2 (m^2), x_r, d_min (m), d_max (m)]
+    atmo_trans: vec4<f32>,
+    // [sun_tan_r, sun_uniform_rad, sun_disc_on (0/1), limb_on (0/1)]
+    sun_disc_params: vec4<f32>,
+    // [splat_mode_active (0/1), raster_only (0/1), hdr_linear (0/1), no_transmittance (0/1)]
+    disc_controls: vec4<f32>,
+    // [moon_dir.x, moon_dir.y, moon_dir.z, moon_tan_r]
+    moon_dir_tan: vec4<f32>,
+    // [moon_on (0/1), hapke_b_times_s, earth_term, sphere_mean_factor]
+    moon_phase: vec4<f32>,
+    // [full_toa_r, full_toa_g, full_toa_b, 0.0]
+    moon_full_toa: vec4<f32>,
+    // [threshold_px, glare_scale, framebuffer_cap, sun_angular_radius_rad]
+    disc_splat_params: vec4<f32>,
+    // [moon_angular_radius_rad, moon_light_on (0/1), 0.0, 0.0]
+    disc_splat_extra: vec4<f32>,
+    // 65 Neckel-Labs P5 limb-darkening knots at mu = i / 64 across [0, 1] ([R, G, B, 0]).
+    limb_table: array<vec4<f32>, 65>,
 };
 
 @group(0) @binding(0) var<uniform> sky: SkyUniform;
 @group(0) @binding(1) var sky_view_lut: texture_2d<f32>;
+@group(0) @binding(2) var transmittance_lut: texture_2d<f32>;
 
 @vertex
 fn vs_sky(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((vertex << 1u) & 2u), f32(vertex & 2u));
     return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+fn sky_raw_ray(frag_xy: vec2<f32>) -> vec3<f32> {
+    let u = frag_xy.x * sky.cam_forward.w;
+    let v = frag_xy.y * sky.cam_right.w;
+    var sx = 2.0 * u - 1.0;
+    if sky.analytic_ground.w >= 0.5 {
+        sx = -sx;
+    }
+    let sy = 1.0 - 2.0 * v;
+    return sky.cam_forward.xyz + sx * sky.cam_right.xyz + sy * sky.cam_up.xyz;
+}
+
+fn sky_raw_dir_norm(frag_xy: vec2<f32>) -> vec3<f32> {
+    let raw_dir = sky_raw_ray(frag_xy);
+    let raw_len = length(raw_dir);
+    if raw_len > 1.0e-12 {
+        return raw_dir / raw_len;
+    }
+    return vec3<f32>(0.0, 0.0, 1.0);
 }
 
 // Exact `f32` twin of `cav_core::atmosphere::SkyViewLut::sample` scaled into unit whites.
@@ -169,27 +212,398 @@ fn sample_analytic_sky(dir: vec3<f32>) -> vec3<f32> {
     return max(lit, vec3<f32>(0.0)) * sky.analytic_zenith.w;
 }
 
-@fragment
-fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let u = frag_pos.x * sky.cam_forward.w;
-    let v = frag_pos.y * sky.cam_right.w;
-    var sx = 2.0 * u - 1.0;
-    if sky.analytic_ground.w >= 0.5 {
-        sx = -sx;
+fn sample_sky_only(dir: vec3<f32>) -> vec3<f32> {
+    if sky.analytic_horizon.w < 0.5 {
+        return sample_sky_view_lut(dir);
     }
-    let sy = 1.0 - 2.0 * v;
-    let raw_dir = sky.cam_forward.xyz + sx * sky.cam_right.xyz + sy * sky.cam_up.xyz;
-    let raw_len = length(raw_dir);
-    var dir = vec3<f32>(0.0, 0.0, 1.0);
-    if raw_len > 1.0e-12 {
-        dir = raw_dir / raw_len;
+    return sample_analytic_sky(dir);
+}
+
+// Exact `f32` twin of `cav_core::atmosphere::TransmittanceLut::sample_with`.
+fn sample_transmittance_lut(mu: f32) -> vec3<f32> {
+    if sky.analytic_horizon.w >= 0.5 || sky.disc_controls.w >= 0.5 {
+        return vec3<f32>(1.0);
+    }
+    if mu < sky.atmo_horizon.z {
+        return vec3<f32>(0.0);
+    }
+    let r0 = sky.atmo_horizon.x;
+    let disc = max(r0 * r0 * (mu * mu - 1.0) + sky.atmo_trans.x, 0.0);
+    let d = max(-r0 * mu + sqrt(disc), 0.0);
+    let x_mu = clamp((d - sky.atmo_trans.z) / max(sky.atmo_trans.w - sky.atmo_trans.z, 1.0e-6), 0.0, 1.0);
+    let x_r = clamp(sky.atmo_trans.y, 0.0, 1.0);
+    let px = x_mu * f32(TRANS_W - 1u);
+    let py = x_r * f32(TRANS_H - 1u);
+    let i0 = min(u32(floor(px)), TRANS_W - 2u);
+    let j0 = min(u32(floor(py)), TRANS_H - 2u);
+    let fx = clamp(px - f32(i0), 0.0, 1.0);
+    let fy = clamp(py - f32(j0), 0.0, 1.0);
+    let c00 = textureLoad(transmittance_lut, vec2<i32>(i32(i0), i32(j0)), 0).xyz;
+    let c10 = textureLoad(transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0)), 0).xyz;
+    let c01 = textureLoad(transmittance_lut, vec2<i32>(i32(i0), i32(j0 + 1u)), 0).xyz;
+    let c11 = textureLoad(transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
+    let top = c00 * (1.0 - fx) + c10 * fx;
+    let bot = c01 * (1.0 - fx) + c11 * fx;
+    return max(top * (1.0 - fy) + bot * fy, vec3<f32>(0.0));
+}
+
+fn disc_tangent_basis(centre_dir: vec3<f32>) -> mat3x3<f32> {
+    var hint = vec3<f32>(0.0, 0.0, 1.0);
+    if abs(centre_dir.z) > 0.99 {
+        hint = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let u = normalize(cross(hint, centre_dir));
+    let v = cross(centre_dir, u);
+    return mat3x3<f32>(u, v, centre_dir);
+}
+
+fn tri_or_arc_moments(p: vec2<f32>, q: vec2<f32>, inside: bool) -> vec3<f32> {
+    let cross_v = p.x * q.y - p.y * q.x;
+    if inside {
+        return vec3<f32>(
+            0.5 * cross_v,
+            (p.x + q.x) * cross_v / 6.0,
+            (p.y + q.y) * cross_v / 6.0,
+        );
+    }
+    let da = 0.5 * atan2(cross_v, dot(p, q));
+    let p_hat = p / sqrt(max(dot(p, p), 1.0e-20));
+    let q_hat = q / sqrt(max(dot(q, q), 1.0e-20));
+    return vec3<f32>(da, (q_hat.y - p_hat.y) / 3.0, (p_hat.x - q_hat.x) / 3.0);
+}
+
+fn unit_circle_edge_moments(a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
+    let d = b - a;
+    let qa = dot(d, d);
+    if qa <= 1.0e-20 {
+        return vec3<f32>(0.0);
+    }
+    let inv_qa = 1.0 / qa;
+    let t_mid = -dot(a, d) * inv_qa;
+    let m = a + d * t_mid;
+    let h2 = 1.0 - dot(m, m);
+    if h2 <= 0.0 {
+        return tri_or_arc_moments(a, b, false);
+    }
+    let t_half = sqrt(h2 * inv_qa);
+    let t_lo = t_mid - t_half;
+    let t_hi = t_mid + t_half;
+    if t_hi <= 0.0 || t_lo >= 1.0 {
+        return tri_or_arc_moments(a, b, false);
+    }
+    if t_lo <= 0.0 && t_hi >= 1.0 {
+        return tri_or_arc_moments(a, b, true);
+    }
+    let u0 = max(t_lo, 0.0);
+    let u1 = min(t_hi, 1.0);
+    let p0 = a + d * u0;
+    let p1 = a + d * u1;
+    var moments = vec3<f32>(0.0);
+    if u0 > 0.0 {
+        moments = moments + tri_or_arc_moments(a, p0, false);
+    }
+    if u1 > u0 {
+        moments = moments + tri_or_arc_moments(p0, p1, true);
+    }
+    if u1 < 1.0 {
+        moments = moments + tri_or_arc_moments(p1, b, false);
+    }
+    return moments;
+}
+
+struct DiscPixelSample {
+    cov: f32,
+    q_ov: vec2<f32>,
+    h_px: f32,
+};
+
+// Returns analytic coverage, exact 2-D overlap centroid `q_ov` (in unit-disc coords), and
+// pixel half-width `h_px` across pixel `px_int`.
+fn disc_pixel_coverage_and_local(
+    px_int: vec2<f32>,
+    ray_c: vec3<f32>,
+    centre_dir: vec3<f32>,
+    tan_r: f32,
+    angular_radius_rad: f32,
+) -> DiscPixelSample {
+    let empty = DiscPixelSample(0.0, vec2<f32>(0.0), 0.0);
+    if !(tan_r > 0.0) || dot(ray_c, centre_dir) <= 0.0 {
+        return empty;
+    }
+    let is_persp = (dot(sky.cam_right.xyz, sky.cam_right.xyz) > 0.0)
+        && (dot(sky.cam_up.xyz, sky.cam_up.xyz) > 0.0);
+    let basis = disc_tangent_basis(centre_dir);
+    let w_c = max(dot(ray_c, centre_dir), 1.0e-5);
+    let q_c = vec2<f32>(dot(ray_c, basis[0]), dot(ray_c, basis[1])) / (w_c * tan_r);
+
+    if !is_persp {
+        let ang = acos(clamp(dot(ray_c, centre_dir), -1.0, 1.0));
+        if ang <= angular_radius_rad {
+            return DiscPixelSample(1.0, q_c, 0.0);
+        }
+        return empty;
     }
 
-    var linear = vec3<f32>(0.0);
-    if sky.analytic_horizon.w < 0.5 {
-        linear = sample_sky_view_lut(dir);
-    } else {
-        linear = sample_analytic_sky(dir);
+    let px_step_bound = length(sky.cam_right.xyz) * (2.0 * sky.cam_forward.w)
+        + length(sky.cam_up.xyz) * (2.0 * sky.cam_right.w);
+    let bound = 2.0 * tan_r + px_step_bound;
+    let chord_d = ray_c - centre_dir;
+    if dot(chord_d, chord_d) > bound * bound {
+        return empty;
+    }
+
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    var v: array<vec2<f32>, 4>;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let raw_k = sky_raw_ray(px_int + offsets[k]);
+        let w_k = dot(raw_k, centre_dir);
+        if w_k <= 1.0e-5 {
+            return empty;
+        }
+        v[k] = vec2<f32>(dot(raw_k, basis[0]), dot(raw_k, basis[1])) / (w_k * tan_r);
+    }
+
+    var quad_area = 0.0;
+    var moments = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let a = v[k];
+        let b = v[(k + 1u) & 3u];
+        quad_area = quad_area + 0.5 * (a.x * b.y - a.y * b.x);
+        moments = moments + unit_circle_edge_moments(a, b);
+    }
+    if abs(quad_area) <= 1.0e-20 {
+        return empty;
+    }
+    let h_px = 0.5 * sqrt(max(abs(quad_area), 1.0e-12));
+
+    // Paired failing control (`DiscControl::RasterisedNoSplat`): pixel-centre point sampling.
+    if sky.disc_controls.y >= 0.5 {
+        if dot(q_c, q_c) <= 1.0 {
+            return DiscPixelSample(1.0, q_c, h_px);
+        }
+        return empty;
+    }
+
+    let cov = clamp(moments.x / quad_area, 0.0, 1.0);
+    if cov <= 0.0 || abs(moments.x) <= 1.0e-20 {
+        return empty;
+    }
+    let q_ov = clamp(moments.yz / moments.x, vec2<f32>(-1.0), vec2<f32>(1.0));
+    return DiscPixelSample(cov, q_ov, h_px);
+}
+
+fn sample_limb_table(r2: f32) -> vec3<f32> {
+    if sky.sun_disc_params.w < 0.5 {
+        return vec3<f32>(0.5);
+    }
+    let u = clamp(r2, 0.0, 1.0);
+    let pos = u * f32(LIMB_N - 1u);
+    let i0 = min(u32(floor(pos)), LIMB_N - 2u);
+    let frac = clamp(pos - f32(i0), 0.0, 1.0);
+    return mix(sky.limb_table[i0].xyz, sky.limb_table[i0 + 1u].xyz, frac);
+}
+
+fn limb_seg_in(p: vec2<f32>, q: vec2<f32>) -> vec3<f32> {
+    let cr = p.x * q.y - p.y * q.x;
+    if abs(cr) <= 1.0e-20 {
+        return vec3<f32>(0.0);
+    }
+    let nodes = array<f32, 3>(0.11270167, 0.5, 0.88729833);
+    let weights = array<f32, 3>(0.27777778, 0.44444444, 0.27777778);
+    var acc = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let pt = mix(p, q, nodes[k]);
+        acc = acc + sample_limb_table(dot(pt, pt)) * weights[k];
+    }
+    return acc * cr;
+}
+
+fn limb_edge_flux_rgb(a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
+    let d = b - a;
+    let qa = dot(d, d);
+    if qa <= 1.0e-20 {
+        return vec3<f32>(0.0);
+    }
+    let inv_qa = 1.0 / qa;
+    let t_mid = -dot(a, d) * inv_qa;
+    let m = a + d * t_mid;
+    let h2 = 1.0 - dot(m, m);
+    if h2 <= 0.0 {
+        return vec3<f32>(0.5 * atan2(a.x * b.y - a.y * b.x, dot(a, b)));
+    }
+    let t_half = sqrt(h2 * inv_qa);
+    let t_lo = t_mid - t_half;
+    let t_hi = t_mid + t_half;
+    if t_hi <= 0.0 || t_lo >= 1.0 {
+        return vec3<f32>(0.5 * atan2(a.x * b.y - a.y * b.x, dot(a, b)));
+    }
+    if t_lo <= 0.0 && t_hi >= 1.0 {
+        return limb_seg_in(a, b);
+    }
+    let u0 = max(t_lo, 0.0);
+    let u1 = min(t_hi, 1.0);
+    let p0 = a + d * u0;
+    let p1 = a + d * u1;
+    var tot = vec3<f32>(0.0);
+    if u0 > 0.0 {
+        tot = tot + vec3<f32>(0.5 * atan2(a.x * p0.y - a.y * p0.x, dot(a, p0)));
+    }
+    if u1 > u0 {
+        tot = tot + limb_seg_in(p0, p1);
+    }
+    if u1 < 1.0 {
+        tot = tot + vec3<f32>(0.5 * atan2(p1.x * b.y - p1.y * b.x, dot(p1, b)));
+    }
+    return tot;
+}
+
+fn eval_limb_point_from_h(r2: f32) -> vec3<f32> {
+    if sky.sun_disc_params.w < 0.5 {
+        return vec3<f32>(1.0);
+    }
+    let eps = 0.5 / f32(LIMB_N - 1u);
+    let u_lo = max(r2 - eps, 0.0);
+    let u_hi = min(r2 + eps, 1.0);
+    let f_lo = sample_limb_table(u_lo) * u_lo;
+    let f_hi = sample_limb_table(u_hi) * u_hi;
+    return max(2.0 * (f_hi - f_lo) / max(u_hi - u_lo, 1.0e-5), vec3<f32>(0.0));
+}
+
+fn eval_sun_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
+    if sky.sun_disc_params.z < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let sun_dir = sky.sun_scale.xyz;
+    let tan_r = sky.sun_disc_params.x;
+    if !(tan_r > 0.0) || dot(ray_c, sun_dir) <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let is_persp = (dot(sky.cam_right.xyz, sky.cam_right.xyz) > 0.0)
+        && (dot(sky.cam_up.xyz, sky.cam_up.xyz) > 0.0);
+    let basis = disc_tangent_basis(sun_dir);
+    let w_c = max(dot(ray_c, sun_dir), 1.0e-5);
+    let q_c = vec2<f32>(dot(ray_c, basis[0]), dot(ray_c, basis[1])) / (w_c * tan_r);
+
+    if !is_persp {
+        let ang = acos(clamp(dot(ray_c, sun_dir), -1.0, 1.0));
+        if ang <= sky.disc_splat_params.w {
+            let t_rgb = sample_transmittance_lut(ray_c.z);
+            let limb = eval_limb_point_from_h(min(dot(q_c, q_c), 1.0));
+            return vec4<f32>(t_rgb * limb * sky.sun_disc_params.y, 1.0);
+        }
+        return vec4<f32>(0.0);
+    }
+
+    let px_step_bound = length(sky.cam_right.xyz) * (2.0 * sky.cam_forward.w)
+        + length(sky.cam_up.xyz) * (2.0 * sky.cam_right.w);
+    let bound = 2.0 * tan_r + px_step_bound;
+    let chord_d = ray_c - sun_dir;
+    if dot(chord_d, chord_d) > bound * bound {
+        return vec4<f32>(0.0);
+    }
+
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    var v: array<vec2<f32>, 4>;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let raw_k = sky_raw_ray(px_int + offsets[k]);
+        let w_k = dot(raw_k, sun_dir);
+        if w_k <= 1.0e-5 {
+            return vec4<f32>(0.0);
+        }
+        v[k] = vec2<f32>(dot(raw_k, basis[0]), dot(raw_k, basis[1])) / (w_k * tan_r);
+    }
+
+    if sky.disc_controls.y >= 0.5 {
+        let r2_c = dot(q_c, q_c);
+        if r2_c <= 1.0 {
+            let t_rgb = sample_transmittance_lut(ray_c.z);
+            let limb = eval_limb_point_from_h(r2_c);
+            return vec4<f32>(t_rgb * limb * sky.sun_disc_params.y, 1.0);
+        }
+        return vec4<f32>(0.0);
+    }
+
+    var quad_area = 0.0;
+    var cov_num = 0.0;
+    var flux_num = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let a = v[k];
+        let b = v[(k + 1u) & 3u];
+        quad_area = quad_area + 0.5 * (a.x * b.y - a.y * b.x);
+        cov_num = cov_num + unit_circle_edge_moments(a, b).x;
+        flux_num = flux_num + limb_edge_flux_rgb(a, b);
+    }
+    if abs(quad_area) <= 1.0e-20 {
+        return vec4<f32>(0.0);
+    }
+    let cov = clamp(cov_num / quad_area, 0.0, 1.0);
+    if cov <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let limb_cov = max(flux_num / quad_area, vec3<f32>(0.0));
+    let t_rgb = sample_transmittance_lut(ray_c.z);
+    return vec4<f32>(t_rgb * limb_cov * sky.sun_disc_params.y, cov);
+}
+
+fn eval_moon_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
+    if sky.moon_phase.x < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let moon_dir = sky.moon_dir_tan.xyz;
+    let res = disc_pixel_coverage_and_local(
+        px_int,
+        ray_c,
+        moon_dir,
+        sky.moon_dir_tan.w,
+        sky.disc_splat_extra.x,
+    );
+    if res.cov <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let t_rgb = sample_transmittance_lut(ray_c.z);
+    let basis = disc_tangent_basis(moon_dir);
+    var xy = res.q_ov;
+    let r2 = dot(xy, xy);
+    if r2 > 1.0 {
+        xy = xy / sqrt(r2);
+    }
+    let z_sph = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    let normal = normalize(xy.x * basis[0] + xy.y * basis[1] - z_sph * moon_dir);
+    let cos_i = dot(normal, sky.sun_scale.xyz);
+    let cos_r = z_sph;
+    var sun_term = 0.0;
+    if cos_i > 0.0 && cos_r > 0.0 {
+        sun_term = sky.moon_phase.y * (cos_i / (cos_i + cos_r));
+    }
+    let local_factor = sun_term + sky.moon_phase.z;
+    let w_sub = clamp((res.h_px - 0.5) / 0.5, 0.0, 1.0);
+    let factor = mix(local_factor, sky.moon_phase.w, w_sub);
+    return vec4<f32>(sky.moon_full_toa.xyz * t_rgb * (factor * res.cov), res.cov);
+}
+
+fn eval_sun_and_moon_at_pixel(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec3<f32> {
+    let sun = eval_sun_disc_with_cov(px_int, ray_c);
+    let moon = eval_moon_disc_with_cov(px_int, ray_c);
+    return sun.rgb + moon.rgb * (1.0 - sun.w);
+}
+
+@fragment
+fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px_int = floor(frag_pos.xy);
+    let dir = sky_raw_dir_norm(frag_pos.xy);
+    var linear = sample_sky_only(dir);
+    if sky.disc_controls.x < 0.5 {
+        linear = linear + eval_sun_and_moon_at_pixel(px_int, dir);
     }
     if sky.analytic_glow.w >= 1.5 {
         // HDR route (`TASK-S21-17`): store hue-capped linear sky radiance (`alpha = 0.0` marks

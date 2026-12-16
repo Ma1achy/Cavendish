@@ -51,6 +51,10 @@ struct AtmosphereUniform {
     cam_right: vec4<f32>,
     // [cam_up_scaled.x, cam_up_scaled.y, cam_up_scaled.z, 0.0]
     cam_up: vec4<f32>,
+    // [moon_dir.x, moon_dir.y, moon_dir.z, 0.0]
+    moon_dir: vec4<f32>,
+    // [E_moon / E_sun (R, G, B), 0.0]
+    moon_irradiance: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: AtmosphereUniform;
@@ -177,10 +181,14 @@ fn lookup_multiscatter(tex: texture_2d<f32>, height_m: f32, sun_zenith_cos: f32)
         // Control fault 1: omit multiple scattering in downstream LUTs.
         return vec3<f32>(0.0);
     }
+    let fade = clamp((sun_zenith_cos + 0.31) / 0.11, 0.0, 1.0);
+    if fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
     let h_atm = params.radii.z;
     let x_s = clamp((sun_zenith_cos + 0.2) / 1.2, 0.0, 1.0);
     let x_h = sqrt(clamp(max(height_m, 0.0) / max(h_atm, 1.0e-6), 0.0, 1.0));
-    return sample_2d_rgb(tex, MS_SIDE, MS_SIDE, x_s, x_h);
+    return sample_2d_rgb(tex, MS_SIDE, MS_SIDE, x_s, x_h) * fade;
 }
 
 // ===============================================================================================
@@ -364,9 +372,20 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
         ray_len = ray_top_distance(ground_r, top_r, h0, dir.z);
     }
 
+    let moon = normalize(params.moon_dir.xyz);
+    let moon_irr = params.moon_irradiance.xyz;
+    let has_moon = max(moon_irr.x, max(moon_irr.y, moon_irr.z)) > 0.0;
+
     let cos_theta = dot(dir, sun);
     let pr = phase_rayleigh(cos_theta);
     let pm = phase_cornette_shanks(cos_theta, mie_g);
+    var pr_m = 0.0;
+    var pm_m = 0.0;
+    if has_moon {
+        let cm = dot(dir, moon);
+        pr_m = phase_rayleigh(cm);
+        pm_m = phase_cornette_shanks(cm, mie_g);
+    }
 
     var t_prefix = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
@@ -390,7 +409,14 @@ fn cs_sky_view(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let tr = exp(-med.ext * dt);
         let sint = select(vec3<f32>(dt), (vec3<f32>(1.0) - tr) / max(med.ext, vec3<f32>(1.0e-12)), med.ext > vec3<f32>(1.0e-12));
-        let source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
+        var source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
+        if has_moon {
+            let mu_m_t = clamp(dot(p, moon) / rt, -1.0, 1.0);
+            let t_moon = lookup_transmittance(tex_trans, h, mu_m_t);
+            let psi_moon = lookup_multiscatter(tex_ms, h, mu_m_t);
+            let moon_src = (med.sr * pr_m + med.sm * pm_m) * t_moon + (med.sr + med.sm) * psi_moon;
+            source = source + moon_irr * moon_src;
+        }
         radiance = radiance + t_prefix * source * sint;
         t_prefix = t_prefix * tr;
     }
@@ -429,9 +455,20 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
     // scenes and valleys instead of truncating at the nominal smooth `R_g` sphere).
     let ray_cap = ray_top_distance(ground_r, top_r, h0, dir.z);
 
+    let moon = normalize(params.moon_dir.xyz);
+    let moon_irr = params.moon_irradiance.xyz;
+    let has_moon = max(moon_irr.x, max(moon_irr.y, moon_irr.z)) > 0.0;
+
     let cos_theta = dot(dir, sun);
     let pr = phase_rayleigh(cos_theta);
     let pm = phase_cornette_shanks(cos_theta, mie_g);
+    var pr_m = 0.0;
+    var pm_m = 0.0;
+    if has_moon {
+        let cm = dot(dir, moon);
+        pr_m = phase_rayleigh(cm);
+        pm_m = phase_cornette_shanks(cm, mie_g);
+    }
 
     var t_prefix = vec3<f32>(1.0);
     var inscatter = vec3<f32>(0.0);
@@ -456,7 +493,14 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 let tr = exp(-med.ext * dt);
                 let sint = select(vec3<f32>(dt), (vec3<f32>(1.0) - tr) / max(med.ext, vec3<f32>(1.0e-12)), med.ext > vec3<f32>(1.0e-12));
-                let source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
+                var source = (med.sr * pr + med.sm * pm) * t_sun + (med.sr + med.sm) * psi;
+                if has_moon {
+                    let mu_m_t = clamp(dot(p, moon) / rt, -1.0, 1.0);
+                    let t_moon = lookup_transmittance(tex_trans, h, mu_m_t);
+                    let psi_moon = lookup_multiscatter(tex_ms, h, mu_m_t);
+                    let moon_src = (med.sr * pr_m + med.sm * pm_m) * t_moon + (med.sr + med.sm) * psi_moon;
+                    source = source + moon_irr * moon_src;
+                }
                 inscatter = inscatter + t_prefix * source * sint;
                 t_prefix = t_prefix * tr;
             }
