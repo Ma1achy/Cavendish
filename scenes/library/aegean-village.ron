@@ -1,0 +1,1731 @@
+// Built-in showcase scene `aegean-village`.
+// Frame: metres, x east, y north, z up; seconds; angles in degrees.
+(
+    version: 1,
+    name: "aegean-village",
+    description: "Seamless 360-degree sun-drenched Cycladic island village in the turquoise Aegean Sea: stepped limestone cliffs, whitewashed terraced houses with cobalt-blue domes and bougainvillea, ochre-roofed hillside windmill, harbour breakwater lighthouse, colourful moored boats, and Mediterranean cypress and olive groves.",
+    duration: 12.0,
+    array: (
+        instrument: (
+            tower_height: 14.0,
+            ifo_separation: 5.0,
+            half_sequence: 0.73,
+            launch_velocity: 3.86,
+            cycle: 2.0,
+            atom_mass: 1.4431558652473234e-25,
+            gravity: 9.81,
+            kicks: 1000,
+            launch_floor: true,
+            sign: LowerMinusUpper,
+        ),
+        towers: [
+            (
+                label: "station 1",
+                position: (-7.5, -40.0, 6.45),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 2",
+                position: (-40.0, -8.0, 20.930278),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 3",
+                position: (44.0, -6.0, 16.299983),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 4",
+                position: (10.0, 36.0, 32.587173),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 5",
+                position: (-8.0, 44.0, 40.102803),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+        ],
+        schedule: (
+            jitter: None,
+            alternate: None,
+            gaps: None,
+            window: None,
+            loss: 0.0,
+            seed: 0,
+        ),
+    ),
+    room: None,
+    floor: None,
+    bodies: [],
+    world: Some((
+        pitch: 0.7,
+        supersample: 1,
+        origin: (0.0, 0.0, 0.0),
+        materials: [
+            (
+                label: "aegean-sea",
+                density: 1025.0,
+                colour: "#146e94",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "shallow-sea",
+                density: 1025.0,
+                colour: "#24a8b8",
+                colour_rule: Some((jitter: 0.09)),
+            ),
+            (
+                label: "limestone",
+                density: 2500.0,
+                colour: "#e6dac3",
+                colour_rule: Some((jitter: 0.1, blend: Some((to: "maquis-scrub", height: Some((7.0, 27.0)), faces: Flat)))),
+            ),
+            (
+                label: "maquis-scrub",
+                density: 1800.0,
+                colour: "#718a47",
+                colour_rule: Some((jitter: 0.14)),
+            ),
+            (
+                label: "whitewash",
+                density: 1900.0,
+                colour: "#f7f4ed",
+                colour_rule: Some((jitter: 0.04)),
+            ),
+            (
+                label: "cobalt-dome",
+                density: 1950.0,
+                colour: "#1850ba",
+                colour_rule: Some((jitter: 0.06)),
+            ),
+            (
+                label: "terracotta",
+                density: 1900.0,
+                colour: "#c47039",
+                colour_rule: Some((jitter: 0.09)),
+            ),
+            (
+                label: "bougainvillea",
+                density: 20.0,
+                colour: "#db336e",
+                colour_rule: Some((jitter: 0.14)),
+                sway: Some((kind: Foliage, amplitude_m: 0.07, frequency_hz: 0.45, stiffness: 1.1, wavenumber_rad_per_m: 0.06, flutter_amplitude_m: 0.025, flutter_frequency_hz: 1.9, fade_distance_m: 200.0, height_scale_m: 12.0)),
+            ),
+            (
+                label: "pier-stone",
+                density: 2450.0,
+                colour: "#ccc2ab",
+                colour_rule: Some((jitter: 0.1)),
+            ),
+            (
+                label: "cypress-foliage",
+                density: 12.0,
+                colour: "#234a28",
+                colour_rule: Some((jitter: 0.15)),
+                sway: Some((kind: Foliage, amplitude_m: 0.07, frequency_hz: 0.45, stiffness: 1.1, wavenumber_rad_per_m: 0.06, flutter_amplitude_m: 0.025, flutter_frequency_hz: 1.9, fade_distance_m: 200.0, height_scale_m: 12.0)),
+            ),
+            (
+                label: "olive-foliage",
+                density: 10.0,
+                colour: "#6b8252",
+                colour_rule: Some((jitter: 0.16)),
+                sway: Some((kind: Foliage, amplitude_m: 0.07, frequency_hz: 0.45, stiffness: 1.1, wavenumber_rad_per_m: 0.06, flutter_amplitude_m: 0.025, flutter_frequency_hz: 1.9, fade_distance_m: 200.0, height_scale_m: 12.0)),
+            ),
+            (
+                label: "med-bark",
+                density: 650.0,
+                colour: "#544334",
+                colour_rule: Some((jitter: 0.12)),
+            ),
+            (
+                label: "sail-white",
+                density: 300.0,
+                colour: "#f8f4ea",
+                colour_rule: Some((jitter: 0.04)),
+                sway: Some((kind: ClothSail, amplitude_m: 0.24, frequency_hz: 1.2, stiffness: 1.3, wavenumber_rad_per_m: 1.3, flutter_amplitude_m: 0.05, flutter_frequency_hz: 4.0, fade_distance_m: 240.0, height_scale_m: 4.0)),
+            ),
+            (
+                label: "boat-red",
+                density: 750.0,
+                colour: "#b8382c",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "boat-yellow",
+                density: 750.0,
+                colour: "#d9a234",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "lighthouse-beacon",
+                density: 2200.0,
+                colour: "#fff0b3",
+                glow: Some((colour: "#ffd875", radiance: 28.0, mode: Surface)),
+            ),
+        ],
+        pieces: [
+            (
+                label: "ridge church plinth",
+                material: 8,
+                kind: Box(
+                    centre: (10.0, 36.0, 31.087173),
+                    size: (9.5, 8.5, 4.5),
+                ),
+            ),
+            (
+                label: "ridge church nave",
+                material: 4,
+                kind: Box(
+                    centre: (10.0, 36.0, 35.087173),
+                    size: (8.0, 7.0, 5.2),
+                ),
+            ),
+            (
+                label: "ridge church bell",
+                material: 4,
+                kind: Box(
+                    centre: (14.5, 36.0, 37.387173),
+                    size: (1.4, 2.6, 5.5),
+                ),
+            ),
+            (
+                label: "ridge church door",
+                material: 5,
+                kind: Box(
+                    centre: (10.0, 32.4, 34.187173),
+                    size: (1.6, 0.6, 2.4),
+                ),
+            ),
+            (
+                label: "village church plinth",
+                material: 8,
+                kind: Box(
+                    centre: (-10.0, 8.0, 24.79681),
+                    size: (8.5, 7.5, 4.5),
+                ),
+            ),
+            (
+                label: "village church nave",
+                material: 4,
+                kind: Box(
+                    centre: (-10.0, 8.0, 28.59681),
+                    size: (7.0, 6.2, 4.8),
+                ),
+            ),
+            (
+                label: "village church door",
+                material: 5,
+                kind: Box(
+                    centre: (-10.0, 4.8, 27.69681),
+                    size: (1.4, 0.6, 2.2),
+                ),
+            ),
+            (
+                label: "aegean wm plinth",
+                material: 8,
+                kind: Box(
+                    centre: (-32.0, 16.0, 18.863564),
+                    size: (6.2, 6.2, 5.0),
+                ),
+            ),
+            (
+                label: "aegean wm body",
+                material: 4,
+                kind: Box(
+                    centre: (-32.0, 16.0, 25.163564),
+                    size: (5.4, 5.4, 9.6),
+                ),
+            ),
+            (
+                label: "aegean wm hub",
+                material: 6,
+                kind: Box(
+                    centre: (-32.0, 12.7, 27.563564),
+                    size: (1.0, 1.4, 1.0),
+                ),
+            ),
+            (
+                label: "aegean wm spar v",
+                material: 11,
+                kind: Box(
+                    centre: (-32.0, 12.1, 27.563564),
+                    size: (0.7, 0.7, 10.6),
+                ),
+            ),
+            (
+                label: "aegean wm spar h",
+                material: 11,
+                kind: Box(
+                    centre: (-32.0, 12.1, 27.563564),
+                    size: (10.6, 0.7, 0.7),
+                ),
+            ),
+            (
+                label: "aegean wm sail t",
+                material: 12,
+                kind: Box(
+                    centre: (-31.1, 12.0, 30.563564),
+                    size: (1.8, 0.7, 4.2),
+                ),
+            ),
+            (
+                label: "aegean wm sail b",
+                material: 12,
+                kind: Box(
+                    centre: (-32.9, 12.0, 24.563564),
+                    size: (1.8, 0.7, 4.2),
+                ),
+            ),
+            (
+                label: "aegean wm sail e",
+                material: 12,
+                kind: Box(
+                    centre: (-29.0, 12.0, 28.463564),
+                    size: (4.2, 0.7, 1.8),
+                ),
+            ),
+            (
+                label: "aegean wm sail w",
+                material: 12,
+                kind: Box(
+                    centre: (-35.0, 12.0, 26.663564),
+                    size: (4.2, 0.7, 1.8),
+                ),
+            ),
+            (
+                label: "house 1 base",
+                material: 4,
+                kind: Box(
+                    centre: (-22.0, -6.0, 13.102188),
+                    size: (6.8, 5.8, 5.0),
+                ),
+            ),
+            (
+                label: "house 1 body",
+                material: 4,
+                kind: Box(
+                    centre: (-22.0, -6.0, 17.202188),
+                    size: (6.5, 5.5, 4.2),
+                ),
+            ),
+            (
+                label: "house 1 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-22.0, -6.0, 19.652188),
+                    size: (6.7, 5.7, 0.7),
+                ),
+            ),
+            (
+                label: "house 1 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-22.0, -8.85, 17.412188),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 1 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-19.725, -9.15, 16.782188),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 2 base",
+                material: 4,
+                kind: Box(
+                    centre: (-12.0, -8.0, 12.498379),
+                    size: (7.3, 6.3, 5.0),
+                ),
+            ),
+            (
+                label: "house 2 body",
+                material: 4,
+                kind: Box(
+                    centre: (-12.0, -8.0, 16.698379),
+                    size: (7.0, 6.0, 4.4),
+                ),
+            ),
+            (
+                label: "house 2 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (-12.0, -8.0, 19.248379),
+                    size: (7.2, 6.2, 0.7),
+                ),
+            ),
+            (
+                label: "house 2 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-12.0, -11.1, 16.918379),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 2 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-9.55, -11.4, 16.258379),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 3 base",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, -6.0, 15.107566),
+                    size: (6.5, 5.7, 5.0),
+                ),
+            ),
+            (
+                label: "house 3 body",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, -6.0, 19.107566),
+                    size: (6.2, 5.4, 4.0),
+                ),
+            ),
+            (
+                label: "house 3 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-2.0, -6.0, 21.457566),
+                    size: (6.4, 5.6, 0.7),
+                ),
+            ),
+            (
+                label: "house 3 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-2.0, -8.8, 19.307566),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 4 base",
+                material: 4,
+                kind: Box(
+                    centre: (10.0, -8.0, 11.506696),
+                    size: (7.5, 6.1, 5.0),
+                ),
+            ),
+            (
+                label: "house 4 body",
+                material: 4,
+                kind: Box(
+                    centre: (10.0, -8.0, 15.756696),
+                    size: (7.2, 5.8, 4.5),
+                ),
+            ),
+            (
+                label: "house 4 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (10.0, -8.0, 18.356696),
+                    size: (7.4, 6.0, 0.7),
+                ),
+            ),
+            (
+                label: "house 4 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (10.0, -11.0, 15.981696),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 4 boug",
+                material: 7,
+                kind: Box(
+                    centre: (12.52, -11.3, 15.306696),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 5 base",
+                material: 4,
+                kind: Box(
+                    centre: (22.0, -6.0, 12.219727),
+                    size: (6.9, 5.9, 5.0),
+                ),
+            ),
+            (
+                label: "house 5 body",
+                material: 4,
+                kind: Box(
+                    centre: (22.0, -6.0, 16.319727),
+                    size: (6.6, 5.6, 4.2),
+                ),
+            ),
+            (
+                label: "house 5 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (22.0, -6.0, 18.769727),
+                    size: (6.8, 5.8, 0.7),
+                ),
+            ),
+            (
+                label: "house 5 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (22.0, -8.9, 16.529727),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 5 boug",
+                material: 7,
+                kind: Box(
+                    centre: (24.31, -9.2, 15.899727),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 6 base",
+                material: 4,
+                kind: Box(
+                    centre: (32.0, -2.0, 12.585049),
+                    size: (7.1, 5.8, 5.0),
+                ),
+            ),
+            (
+                label: "house 6 body",
+                material: 4,
+                kind: Box(
+                    centre: (32.0, -2.0, 16.785049),
+                    size: (6.8, 5.5, 4.4),
+                ),
+            ),
+            (
+                label: "house 6 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (32.0, -2.0, 19.335049),
+                    size: (7.0, 5.7, 0.7),
+                ),
+            ),
+            (
+                label: "house 6 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (32.0, -4.85, 17.005049),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 7 base",
+                material: 4,
+                kind: Box(
+                    centre: (-20.0, 16.0, 24.192491),
+                    size: (7.1, 6.1, 5.0),
+                ),
+            ),
+            (
+                label: "house 7 body",
+                material: 4,
+                kind: Box(
+                    centre: (-20.0, 16.0, 28.392491),
+                    size: (6.8, 5.8, 4.4),
+                ),
+            ),
+            (
+                label: "house 7 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (-20.0, 16.0, 30.942491),
+                    size: (7.0, 6.0, 0.7),
+                ),
+            ),
+            (
+                label: "house 7 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-20.0, 13.0, 28.612491),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 7 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-17.62, 12.7, 27.952491),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 8 base",
+                material: 4,
+                kind: Box(
+                    centre: (2.0, 12.0, 27.198302),
+                    size: (7.7, 6.5, 5.0),
+                ),
+            ),
+            (
+                label: "house 8 body",
+                material: 4,
+                kind: Box(
+                    centre: (2.0, 12.0, 31.598302),
+                    size: (7.4, 6.2, 4.8),
+                ),
+            ),
+            (
+                label: "house 8 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (2.0, 12.0, 34.348302),
+                    size: (7.6, 6.4, 0.7),
+                ),
+            ),
+            (
+                label: "house 8 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (2.0, 8.8, 31.838302),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 8 boug",
+                material: 7,
+                kind: Box(
+                    centre: (4.59, 8.5, 31.118302),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 9 base",
+                material: 4,
+                kind: Box(
+                    centre: (14.0, 8.0, 24.461711),
+                    size: (7.1, 5.9, 5.0),
+                ),
+            ),
+            (
+                label: "house 9 body",
+                material: 4,
+                kind: Box(
+                    centre: (14.0, 8.0, 28.661711),
+                    size: (6.8, 5.6, 4.4),
+                ),
+            ),
+            (
+                label: "house 9 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (14.0, 8.0, 31.211711),
+                    size: (7.0, 5.8, 0.7),
+                ),
+            ),
+            (
+                label: "house 9 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (14.0, 5.1, 28.881711),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 9 boug",
+                material: 7,
+                kind: Box(
+                    centre: (16.38, 4.8, 28.221711),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 10 base",
+                material: 4,
+                kind: Box(
+                    centre: (26.0, 10.0, 20.991403),
+                    size: (7.3, 6.1, 5.0),
+                ),
+            ),
+            (
+                label: "house 10 body",
+                material: 4,
+                kind: Box(
+                    centre: (26.0, 10.0, 25.241403),
+                    size: (7.0, 5.8, 4.5),
+                ),
+            ),
+            (
+                label: "house 10 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (26.0, 10.0, 27.841403),
+                    size: (7.2, 6.0, 0.7),
+                ),
+            ),
+            (
+                label: "house 10 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (26.0, 7.0, 25.466403),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 11 base",
+                material: 4,
+                kind: Box(
+                    centre: (-12.0, 26.0, 27.313535),
+                    size: (6.9, 5.8, 5.0),
+                ),
+            ),
+            (
+                label: "house 11 body",
+                material: 4,
+                kind: Box(
+                    centre: (-12.0, 26.0, 31.463535),
+                    size: (6.6, 5.5, 4.3),
+                ),
+            ),
+            (
+                label: "house 11 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-12.0, 26.0, 33.963535),
+                    size: (6.8, 5.7, 0.7),
+                ),
+            ),
+            (
+                label: "house 11 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-12.0, 23.15, 31.678535),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 11 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-9.69, 22.85, 31.033535),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 12 base",
+                material: 4,
+                kind: Box(
+                    centre: (22.0, 22.0, 25.659846),
+                    size: (7.1, 6.1, 5.0),
+                ),
+            ),
+            (
+                label: "house 12 body",
+                material: 4,
+                kind: Box(
+                    centre: (22.0, 22.0, 29.859846),
+                    size: (6.8, 5.8, 4.4),
+                ),
+            ),
+            (
+                label: "house 12 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (22.0, 22.0, 32.409846),
+                    size: (7.0, 6.0, 0.7),
+                ),
+            ),
+            (
+                label: "house 12 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (22.0, 19.0, 30.079846),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 12 boug",
+                material: 7,
+                kind: Box(
+                    centre: (24.38, 18.7, 29.419846),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 13 base",
+                material: 4,
+                kind: Box(
+                    centre: (38.0, 12.0, 16.777059),
+                    size: (6.7, 5.7, 5.0),
+                ),
+            ),
+            (
+                label: "house 13 body",
+                material: 4,
+                kind: Box(
+                    centre: (38.0, 12.0, 20.777059),
+                    size: (6.4, 5.4, 4.0),
+                ),
+            ),
+            (
+                label: "house 13 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (38.0, 12.0, 23.127059),
+                    size: (6.6, 5.6, 0.7),
+                ),
+            ),
+            (
+                label: "house 13 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (38.0, 9.2, 20.977059),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 13 boug",
+                material: 7,
+                kind: Box(
+                    centre: (40.24, 8.9, 20.377059),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 14 base",
+                material: 4,
+                kind: Box(
+                    centre: (-36.0, -6.0, 15.615879),
+                    size: (6.3, 5.5, 5.0),
+                ),
+            ),
+            (
+                label: "house 14 body",
+                material: 4,
+                kind: Box(
+                    centre: (-36.0, -6.0, 19.615879),
+                    size: (6.0, 5.2, 4.0),
+                ),
+            ),
+            (
+                label: "house 14 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (-36.0, -6.0, 21.965879),
+                    size: (6.2, 5.4, 0.7),
+                ),
+            ),
+            (
+                label: "house 14 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-36.0, -8.7, 19.815879),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 14 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-33.9, -9.0, 19.215879),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 15 base",
+                material: 4,
+                kind: Box(
+                    centre: (4.0, 48.0, 37.534627),
+                    size: (6.9, 5.7, 5.0),
+                ),
+            ),
+            (
+                label: "house 15 body",
+                material: 4,
+                kind: Box(
+                    centre: (4.0, 48.0, 41.634627),
+                    size: (6.6, 5.4, 4.2),
+                ),
+            ),
+            (
+                label: "house 15 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (4.0, 48.0, 44.084627),
+                    size: (6.8, 5.6, 0.7),
+                ),
+            ),
+            (
+                label: "house 15 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (4.0, 45.2, 41.844627),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 15 boug",
+                material: 7,
+                kind: Box(
+                    centre: (6.31, 44.9, 41.214627),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 16 base",
+                material: 4,
+                kind: Box(
+                    centre: (-14.0, 52.0, 38.71143),
+                    size: (7.1, 5.9, 5.0),
+                ),
+            ),
+            (
+                label: "house 16 body",
+                material: 4,
+                kind: Box(
+                    centre: (-14.0, 52.0, 42.91143),
+                    size: (6.8, 5.6, 4.4),
+                ),
+            ),
+            (
+                label: "house 16 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 52.0, 45.46143),
+                    size: (7.0, 5.8, 0.7),
+                ),
+            ),
+            (
+                label: "house 16 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 54.9, 43.13143),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 16 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-11.62, 55.2, 42.47143),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 17 base",
+                material: 4,
+                kind: Box(
+                    centre: (16.0, 46.0, 32.49293),
+                    size: (6.7, 5.5, 5.0),
+                ),
+            ),
+            (
+                label: "house 17 body",
+                material: 4,
+                kind: Box(
+                    centre: (16.0, 46.0, 36.49293),
+                    size: (6.4, 5.2, 4.0),
+                ),
+            ),
+            (
+                label: "house 17 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (16.0, 46.0, 38.84293),
+                    size: (6.6, 5.4, 0.7),
+                ),
+            ),
+            (
+                label: "house 17 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (16.0, 48.7, 36.69293),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 17 boug",
+                material: 7,
+                kind: Box(
+                    centre: (18.24, 49.0, 36.09293),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 18 base",
+                material: 4,
+                kind: Box(
+                    centre: (-28.0, 38.0, 30.313674),
+                    size: (6.5, 5.5, 5.0),
+                ),
+            ),
+            (
+                label: "house 18 body",
+                material: 4,
+                kind: Box(
+                    centre: (-28.0, 38.0, 34.313674),
+                    size: (6.2, 5.2, 4.0),
+                ),
+            ),
+            (
+                label: "house 18 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-28.0, 38.0, 36.663674),
+                    size: (6.4, 5.4, 0.7),
+                ),
+            ),
+            (
+                label: "house 18 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-28.0, 40.7, 34.513674),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 19 base",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, 66.0, 35.11334),
+                    size: (6.3, 5.3, 5.0),
+                ),
+            ),
+            (
+                label: "house 19 body",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, 66.0, 39.11334),
+                    size: (6.0, 5.0, 4.0),
+                ),
+            ),
+            (
+                label: "house 19 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (-2.0, 66.0, 41.46334),
+                    size: (6.2, 5.2, 0.7),
+                ),
+            ),
+            (
+                label: "house 19 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-2.0, 68.6, 39.31334),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 19 boug",
+                material: 7,
+                kind: Box(
+                    centre: (0.1, 68.9, 38.71334),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 20 base",
+                material: 4,
+                kind: Box(
+                    centre: (-16.0, 74.0, 29.657221),
+                    size: (6.7, 5.7, 5.0),
+                ),
+            ),
+            (
+                label: "house 20 body",
+                material: 4,
+                kind: Box(
+                    centre: (-16.0, 74.0, 33.757221),
+                    size: (6.4, 5.4, 4.2),
+                ),
+            ),
+            (
+                label: "house 20 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-16.0, 74.0, 36.207221),
+                    size: (6.6, 5.6, 0.7),
+                ),
+            ),
+            (
+                label: "house 20 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-16.0, 76.8, 33.967221),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 20 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-13.76, 77.1, 33.337221),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 21 base",
+                material: 4,
+                kind: Box(
+                    centre: (10.0, 72.0, 28.502819),
+                    size: (7.1, 5.9, 5.0),
+                ),
+            ),
+            (
+                label: "house 21 body",
+                material: 4,
+                kind: Box(
+                    centre: (10.0, 72.0, 32.652819),
+                    size: (6.8, 5.6, 4.3),
+                ),
+            ),
+            (
+                label: "house 21 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (10.0, 72.0, 35.152819),
+                    size: (7.0, 5.8, 0.7),
+                ),
+            ),
+            (
+                label: "house 21 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (10.0, 74.9, 32.867819),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 21 boug",
+                material: 7,
+                kind: Box(
+                    centre: (12.38, 75.2, 32.222819),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 22 base",
+                material: 4,
+                kind: Box(
+                    centre: (24.0, 62.0, 25.738178),
+                    size: (6.5, 5.5, 5.0),
+                ),
+            ),
+            (
+                label: "house 22 body",
+                material: 4,
+                kind: Box(
+                    centre: (24.0, 62.0, 29.738178),
+                    size: (6.2, 5.2, 4.0),
+                ),
+            ),
+            (
+                label: "house 22 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (24.0, 62.0, 32.088178),
+                    size: (6.4, 5.4, 0.7),
+                ),
+            ),
+            (
+                label: "house 22 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (24.0, 64.7, 29.938178),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 23 base",
+                material: 4,
+                kind: Box(
+                    centre: (-28.0, 58.0, 32.776175),
+                    size: (6.3, 5.3, 5.0),
+                ),
+            ),
+            (
+                label: "house 23 body",
+                material: 4,
+                kind: Box(
+                    centre: (-28.0, 58.0, 36.776175),
+                    size: (6.0, 5.0, 4.0),
+                ),
+            ),
+            (
+                label: "house 23 parapet",
+                material: 5,
+                kind: Box(
+                    centre: (-28.0, 58.0, 39.126175),
+                    size: (6.2, 5.2, 0.7),
+                ),
+            ),
+            (
+                label: "house 23 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-28.0, 60.6, 36.976175),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 23 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-25.9, 60.9, 36.376175),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "house 24 base",
+                material: 4,
+                kind: Box(
+                    centre: (-4.0, 82.0, 22.100327),
+                    size: (6.3, 5.3, 5.0),
+                ),
+            ),
+            (
+                label: "house 24 body",
+                material: 4,
+                kind: Box(
+                    centre: (-4.0, 82.0, 26.000327),
+                    size: (6.0, 5.0, 3.8),
+                ),
+            ),
+            (
+                label: "house 24 parapet",
+                material: 6,
+                kind: Box(
+                    centre: (-4.0, 82.0, 28.250327),
+                    size: (6.2, 5.2, 0.7),
+                ),
+            ),
+            (
+                label: "house 24 shutter",
+                material: 5,
+                kind: Box(
+                    centre: (-4.0, 84.6, 26.190327),
+                    size: (1.3, 0.7, 1.3),
+                ),
+            ),
+            (
+                label: "house 24 boug",
+                material: 7,
+                kind: Box(
+                    centre: (-1.9, 84.9, 25.620327),
+                    size: (1.8, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "pier west",
+                material: 8,
+                kind: Box(
+                    centre: (-28.0, -35.0, 4.35),
+                    size: (18.0, 5.0, 4.2),
+                ),
+            ),
+            (
+                label: "pier bend",
+                material: 8,
+                kind: Box(
+                    centre: (-14.0, -40.0, 4.35),
+                    size: (16.0, 5.0, 4.2),
+                ),
+            ),
+            (
+                label: "pier quay",
+                material: 8,
+                kind: Box(
+                    centre: (8.0, -16.0, 4.55),
+                    size: (34.0, 4.5, 4.0),
+                ),
+            ),
+            (
+                label: "lighthouse base",
+                material: 8,
+                kind: Box(
+                    centre: (-7.5, -40.0, 7.35),
+                    size: (4.0, 4.0, 2.8),
+                ),
+            ),
+            (
+                label: "lighthouse shaft",
+                material: 4,
+                kind: Box(
+                    centre: (-7.5, -40.0, 11.75),
+                    size: (2.8, 2.8, 6.4),
+                ),
+            ),
+            (
+                label: "lighthouse ring",
+                material: 5,
+                kind: Box(
+                    centre: (-7.5, -40.0, 15.25),
+                    size: (3.4, 3.4, 0.8),
+                ),
+            ),
+            (
+                label: "lighthouse beacon",
+                material: 15,
+                kind: Box(
+                    centre: (-7.5, -40.0, 16.35),
+                    size: (1.8, 1.8, 1.6),
+                ),
+            ),
+            (
+                label: "lighthouse cap",
+                material: 5,
+                kind: Box(
+                    centre: (-7.5, -40.0, 17.65),
+                    size: (2.6, 2.6, 1.0),
+                ),
+            ),
+            (
+                label: "boat 1 hull",
+                material: 13,
+                kind: Box(
+                    centre: (4.0, -32.0, 4.5),
+                    size: (2.4, 6.5, 1.2),
+                ),
+            ),
+            (
+                label: "boat 1 cabin",
+                material: 4,
+                kind: Box(
+                    centre: (4.0, -31.025, 5.35),
+                    size: (1.56, 2.275, 1.0),
+                ),
+            ),
+            (
+                label: "boat 1 mast",
+                material: 11,
+                kind: Box(
+                    centre: (4.0, -32.65, 7.35),
+                    size: (0.7, 0.7, 5.0),
+                ),
+            ),
+            (
+                label: "boat 1 sail",
+                material: 12,
+                kind: Box(
+                    centre: (4.0, -31.35, 7.55),
+                    size: (0.7, 2.8, 3.8),
+                ),
+            ),
+            (
+                label: "boat 2 hull",
+                material: 5,
+                kind: Box(
+                    centre: (16.0, -36.0, 4.5),
+                    size: (2.6, 7.0, 1.2),
+                ),
+            ),
+            (
+                label: "boat 2 cabin",
+                material: 4,
+                kind: Box(
+                    centre: (16.0, -34.95, 5.35),
+                    size: (1.69, 2.45, 1.0),
+                ),
+            ),
+            (
+                label: "boat 2 mast",
+                material: 11,
+                kind: Box(
+                    centre: (16.0, -36.7, 7.35),
+                    size: (0.7, 0.7, 5.0),
+                ),
+            ),
+            (
+                label: "boat 2 sail",
+                material: 12,
+                kind: Box(
+                    centre: (16.0, -35.3, 7.55),
+                    size: (0.7, 2.8, 3.8),
+                ),
+            ),
+            (
+                label: "boat 3 hull",
+                material: 14,
+                kind: Box(
+                    centre: (25.0, -26.0, 4.5),
+                    size: (2.2, 5.8, 1.2),
+                ),
+            ),
+            (
+                label: "boat 3 cabin",
+                material: 4,
+                kind: Box(
+                    centre: (25.0, -25.13, 5.35),
+                    size: (1.43, 2.03, 1.0),
+                ),
+            ),
+            (
+                label: "boat 4 hull",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, -24.0, 4.5),
+                    size: (2.3, 6.2, 1.2),
+                ),
+            ),
+            (
+                label: "boat 4 cabin",
+                material: 4,
+                kind: Box(
+                    centre: (-2.0, -23.07, 5.35),
+                    size: (1.495, 2.17, 1.0),
+                ),
+            ),
+            (
+                label: "boat 4 mast",
+                material: 11,
+                kind: Box(
+                    centre: (-2.0, -24.62, 7.35),
+                    size: (0.7, 0.7, 5.0),
+                ),
+            ),
+            (
+                label: "boat 4 sail",
+                material: 12,
+                kind: Box(
+                    centre: (-2.0, -23.38, 7.55),
+                    size: (0.7, 2.8, 3.8),
+                ),
+            ),
+            (
+                label: "boat 5 hull",
+                material: 13,
+                kind: Box(
+                    centre: (13.0, -24.0, 4.5),
+                    size: (2.1, 5.4, 1.2),
+                ),
+            ),
+            (
+                label: "boat 5 cabin",
+                material: 4,
+                kind: Box(
+                    centre: (13.0, -23.19, 5.35),
+                    size: (1.365, 1.89, 1.0),
+                ),
+            ),
+        ],
+        stream: (
+            tower_radius: 8.0,
+        ),
+        read: (
+            radius: 2.0,
+            tolerance: 0.01,
+        ),
+        lod: (
+            error_px: 4.0,
+        ),
+        recipe: Some((
+            version: 1,
+            seed: 20262,
+            layers: [
+                HeightField(
+                    material: 5,
+                    lo: (6.2, 32.2),
+                    hi: (13.8, 39.8),
+                    bottom: 37.087173,
+                    height: Clamp(lo: 37.387173, hi: 41.187173, x: Add(
+                        Const(41.187173),
+                        Mul(
+                            Const(-4.2),
+                            Radial(cx: 10.0, cy: 36.0, rx: 3.2, ry: 3.2),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 5,
+                    lo: (-13.4, 4.6),
+                    hi: (-6.6, 11.4),
+                    bottom: 30.29681,
+                    height: Clamp(lo: 30.69681, hi: 34.09681, x: Add(
+                        Const(34.09681),
+                        Mul(
+                            Const(-3.8),
+                            Radial(cx: -10.0, cy: 8.0, rx: 2.8, ry: 2.8),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 6,
+                    lo: (-35.8, 12.2),
+                    hi: (-28.2, 19.8),
+                    bottom: 29.163564,
+                    height: Clamp(lo: 29.563564, hi: 34.163564, x: Add(
+                        Const(34.163564),
+                        Mul(
+                            Const(-5.0),
+                            Radial(cx: -32.0, cy: 16.0, rx: 3.3, ry: 3.3),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 1,
+                    lo: (-112.0, -98.0),
+                    hi: (112.0, 106.0),
+                    bottom: 0.2,
+                    height: Clamp(lo: 0.25, hi: 4.15, x: Add(
+                        Const(4.15),
+                        Mul(
+                            Const(-4.2),
+                            Smoothstep(edge0: 0.75, edge1: 0.96, x: Radial(cx: 0.0, cy: 4.0, rx: 108.0, ry: 98.0)),
+                        ),
+                    )),
+                ),
+                Slab(
+                    material: 0,
+                    lo: (-356.0, -356.0, 0.2),
+                    hi: (356.0, 356.0, 4.15),
+                ),
+                HeightField(
+                    material: 2,
+                    lo: (-126.0, -112.0),
+                    hi: (126.0, 126.0),
+                    bottom: 0.2,
+                    height: Clamp(lo: 0.3, hi: 66.0, x: Add(
+                        Add(
+                            Const(0.55),
+                            Max(
+                                Max(
+                                    Mul(
+                                        Const(18.0),
+                                        Gaussian(cx: 0.0, cy: 12.0, sx: 62.0, sy: 56.0),
+                                    ),
+                                    Mul(
+                                        Const(32.0),
+                                        Gaussian(cx: 2.0, cy: 24.0, sx: 38.0, sy: 34.0),
+                                    ),
+                                ),
+                                Max(
+                                    Mul(
+                                        Const(42.0),
+                                        Gaussian(cx: -6.0, cy: 52.0, sx: 34.0, sy: 30.0),
+                                    ),
+                                    Max(
+                                        Mul(
+                                            Const(24.0),
+                                            Gaussian(cx: -50.0, cy: -14.0, sx: 24.0, sy: 20.0),
+                                        ),
+                                        Mul(
+                                            Const(21.0),
+                                            Gaussian(cx: 54.0, cy: -8.0, sx: 22.0, sy: 19.0),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        Add(
+                            Mul(
+                                Const(-18.0),
+                                Gaussian(cx: 10.0, cy: -34.0, sx: 24.0, sy: 20.0),
+                            ),
+                            Add(
+                                Mul(
+                                    Const(-12.0),
+                                    Smoothstep(edge0: 0.62, edge1: 0.9, x: Radial(cx: 0.0, cy: 8.0, rx: 112.0, ry: 105.0)),
+                                ),
+                                Value(spacing_log2: 4, amplitude: 1.6, salt: 19),
+                            ),
+                        ),
+                    )),
+                ),
+                Forest(
+                    bark_material: 11,
+                    foliage_material: 9,
+                    lo: (-105.0, -55.0),
+                    hi: (105.0, 95.0),
+                    surface: Add(
+                        Clamp(lo: 0.3, hi: 66.0, x: Add(
+                            Add(
+                                Const(0.55),
+                                Max(
+                                    Max(
+                                        Mul(
+                                            Const(18.0),
+                                            Gaussian(cx: 0.0, cy: 12.0, sx: 62.0, sy: 56.0),
+                                        ),
+                                        Mul(
+                                            Const(32.0),
+                                            Gaussian(cx: 2.0, cy: 24.0, sx: 38.0, sy: 34.0),
+                                        ),
+                                    ),
+                                    Max(
+                                        Mul(
+                                            Const(42.0),
+                                            Gaussian(cx: -6.0, cy: 52.0, sx: 34.0, sy: 30.0),
+                                        ),
+                                        Max(
+                                            Mul(
+                                                Const(24.0),
+                                                Gaussian(cx: -50.0, cy: -14.0, sx: 24.0, sy: 20.0),
+                                            ),
+                                            Mul(
+                                                Const(21.0),
+                                                Gaussian(cx: 54.0, cy: -8.0, sx: 22.0, sy: 19.0),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            Add(
+                                Mul(
+                                    Const(-18.0),
+                                    Gaussian(cx: 10.0, cy: -34.0, sx: 24.0, sy: 20.0),
+                                ),
+                                Mul(
+                                    Const(-12.0),
+                                    Smoothstep(edge0: 0.62, edge1: 0.9, x: Radial(cx: 0.0, cy: 8.0, rx: 112.0, ry: 105.0)),
+                                ),
+                            ),
+                        )),
+                        Mul(
+                            Const(100.0),
+                            Smoothstep(edge0: 0.2, edge1: 0.42, x: Max(
+                                Max(
+                                    Gaussian(cx: 6.0, cy: 10.0, sx: 34.0, sy: 26.0),
+                                    Gaussian(cx: -32.0, cy: 16.0, sx: 11.0, sy: 11.0),
+                                ),
+                                Max(
+                                    Gaussian(cx: 10.0, cy: 36.0, sx: 11.0, sy: 11.0),
+                                    Gaussian(cx: 10.0, cy: -34.0, sx: 30.0, sy: 26.0),
+                                ),
+                            )),
+                        ),
+                    ),
+                    density_per_ha: 62.0,
+                    min_elevation: 9.65,
+                    max_elevation: 45.0,
+                    max_slope: 0.95,
+                    size_weights: (0.2, 0.55, 0.25),
+                    species: [
+                        (species: MediterraneanCypress, size: None, weight: 1.0),
+                    ],
+                    salt: 501,
+                ),
+                Forest(
+                    bark_material: 11,
+                    foliage_material: 10,
+                    lo: (-105.0, -55.0),
+                    hi: (105.0, 95.0),
+                    surface: Add(
+                        Clamp(lo: 0.3, hi: 66.0, x: Add(
+                            Add(
+                                Const(0.55),
+                                Max(
+                                    Max(
+                                        Mul(
+                                            Const(18.0),
+                                            Gaussian(cx: 0.0, cy: 12.0, sx: 62.0, sy: 56.0),
+                                        ),
+                                        Mul(
+                                            Const(32.0),
+                                            Gaussian(cx: 2.0, cy: 24.0, sx: 38.0, sy: 34.0),
+                                        ),
+                                    ),
+                                    Max(
+                                        Mul(
+                                            Const(42.0),
+                                            Gaussian(cx: -6.0, cy: 52.0, sx: 34.0, sy: 30.0),
+                                        ),
+                                        Max(
+                                            Mul(
+                                                Const(24.0),
+                                                Gaussian(cx: -50.0, cy: -14.0, sx: 24.0, sy: 20.0),
+                                            ),
+                                            Mul(
+                                                Const(21.0),
+                                                Gaussian(cx: 54.0, cy: -8.0, sx: 22.0, sy: 19.0),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            Add(
+                                Mul(
+                                    Const(-18.0),
+                                    Gaussian(cx: 10.0, cy: -34.0, sx: 24.0, sy: 20.0),
+                                ),
+                                Mul(
+                                    Const(-12.0),
+                                    Smoothstep(edge0: 0.62, edge1: 0.9, x: Radial(cx: 0.0, cy: 8.0, rx: 112.0, ry: 105.0)),
+                                ),
+                            ),
+                        )),
+                        Mul(
+                            Const(100.0),
+                            Smoothstep(edge0: 0.2, edge1: 0.42, x: Max(
+                                Max(
+                                    Gaussian(cx: 6.0, cy: 10.0, sx: 34.0, sy: 26.0),
+                                    Gaussian(cx: -32.0, cy: 16.0, sx: 11.0, sy: 11.0),
+                                ),
+                                Max(
+                                    Gaussian(cx: 10.0, cy: 36.0, sx: 11.0, sy: 11.0),
+                                    Gaussian(cx: 10.0, cy: -34.0, sx: 30.0, sy: 26.0),
+                                ),
+                            )),
+                        ),
+                    ),
+                    density_per_ha: 52.0,
+                    min_elevation: 8.65,
+                    max_elevation: 38.0,
+                    max_slope: 0.9,
+                    size_weights: (0.2, 0.55, 0.25),
+                    species: [
+                        (species: Olive, size: None, weight: 1.0),
+                    ],
+                    salt: 602,
+                ),
+            ],
+        )),
+    )),
+    look: (
+        emitter_light: true,
+        ambient_occlusion: true,
+        daylight: true,
+        voxel_colour: true,
+        sky: true,
+        aerial_perspective: true,
+        sun_shadows: true,
+        clouds: true,
+        haze: true,
+        post: Some((
+            exposure_ev: 0.65,
+            bloom: (
+                strength: 0.04,
+                psf: PowerLaw(
+                    r0_frac: 0.0027777778,
+                    cutoff_frac: 0.05925926,
+                ),
+                levels: 6,
+            ),
+            quality: Standard,
+        )),
+        visual_sway: true,
+        weather: Some((
+            preset: FairWeatherCumulus,
+            visibility_m: 65000.0,
+            ground_fog: None,
+            clouds: (
+                cloud_type: Cumulus,
+                coverage: 0.36,
+                layer_base_m: 1400.0,
+                layer_top_m: 2800.0,
+                wind_scale: 1.0,
+            ),
+            wind: Some((
+                direction: (0.9, -0.44),
+                speed_m_s: 5.2,
+            )),
+            precipitation_mm_h: 0.0,
+            ground_wetness: 0.0,
+        )),
+    ),
+    wind: Some((
+        direction: (0.9, -0.44),
+        u_star: 0.65,
+    )),
+)

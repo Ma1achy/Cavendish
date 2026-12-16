@@ -56,6 +56,8 @@ pub const LIBRARY: &[LibraryScene] = &[
     scene!("cut-cells", "scenes/dev/cut-cells.ron"),
     scene!("thin3d", "scenes/dev/thin3d.ron"),
     scene!("town-colour", "scenes/dev/town-colour.ron"),
+    scene!("alpine-valley", "scenes/library/alpine-valley.ron"),
+    scene!("aegean-village", "scenes/library/aegean-village.ron"),
 ];
 
 /// Loads a scene by library name, or else from a `.ron` file at that path.
