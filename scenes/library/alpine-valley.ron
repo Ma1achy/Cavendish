@@ -1,0 +1,2191 @@
+// Built-in showcase scene `alpine-valley`.
+// Frame: metres, x east, y north, z up; seconds; angles in degrees.
+(
+    version: 1,
+    name: "alpine-valley",
+    description: "Seamless 360-degree alpine valley: snow-capped peaks surrounding a lush green meadow, winding ochre road, arched stone bridge, hillside village and windmill, dense spruce-pine forests, and a fairy-tale castle perched on a rocky crag under sunlit cumulus clouds.",
+    duration: 12.0,
+    array: (
+        instrument: (
+            tower_height: 14.0,
+            ifo_separation: 5.0,
+            half_sequence: 0.73,
+            launch_velocity: 3.86,
+            cycle: 2.0,
+            atom_mass: 1.4431558652473234e-25,
+            gravity: 9.81,
+            kicks: 1000,
+            launch_floor: true,
+            sign: LowerMinusUpper,
+        ),
+        towers: [
+            (
+                label: "station 1",
+                position: (-12.0, -52.0, 6.435167),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 2",
+                position: (-42.0, -14.0, 11.156455),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 3",
+                position: (46.0, -8.0, 7.887814),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 4",
+                position: (-14.0, 28.0, 27.787709),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+            (
+                label: "station 5",
+                position: (28.0, 40.0, 14.596495),
+                timing: (offset: 0.0),
+                instrument: None,
+            ),
+        ],
+        schedule: (
+            jitter: None,
+            alternate: None,
+            gaps: None,
+            window: None,
+            loss: 0.0,
+            seed: 0,
+        ),
+    ),
+    room: None,
+    floor: None,
+    bodies: [],
+    world: Some((
+        pitch: 0.7,
+        supersample: 1,
+        origin: (0.0, 0.0, 0.0),
+        materials: [
+            (
+                label: "meadow",
+                density: 1800.0,
+                colour: "#528a34",
+                colour_rule: Some((jitter: 0.14)),
+            ),
+            (
+                label: "alpine-rock",
+                density: 2650.0,
+                colour: "#4e5568",
+                colour_rule: Some((jitter: 0.14, blend: Some((to: "snow", height: Some((40.0, 58.0)))))),
+            ),
+            (
+                label: "snow",
+                density: 450.0,
+                colour: "#eef4fa",
+                colour_rule: Some((jitter: 0.05)),
+            ),
+            (
+                label: "ochre-road",
+                density: 2000.0,
+                colour: "#c8a35a",
+                colour_rule: Some((jitter: 0.14)),
+            ),
+            (
+                label: "stream-water",
+                density: 998.0,
+                colour: "#286e96",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "castle-stone",
+                density: 2550.0,
+                colour: "#646d85",
+                colour_rule: Some((jitter: 0.1)),
+            ),
+            (
+                label: "castle-spire",
+                density: 2400.0,
+                colour: "#293859",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "castle-window",
+                density: 2200.0,
+                colour: "#ffd685",
+                glow: Some((colour: "#ffba4d", radiance: 18.0, mode: Surface)),
+            ),
+            (
+                label: "banner-cloth",
+                density: 350.0,
+                colour: "#bf3028",
+                colour_rule: Some((jitter: 0.06)),
+                sway: Some((kind: ClothSail, amplitude_m: 0.25, frequency_hz: 1.3, stiffness: 1.2, wavenumber_rad_per_m: 1.4, flutter_amplitude_m: 0.05, flutter_frequency_hz: 4.2, fade_distance_m: 260.0, height_scale_m: 4.0)),
+            ),
+            (
+                label: "spruce-bark",
+                density: 620.0,
+                colour: "#3b2a1d",
+                colour_rule: Some((jitter: 0.12)),
+            ),
+            (
+                label: "spruce-foliage",
+                density: 12.0,
+                colour: "#1e4b27",
+                colour_rule: Some((jitter: 0.16)),
+                sway: Some((kind: Foliage, amplitude_m: 0.09, frequency_hz: 0.42, stiffness: 1.0, wavenumber_rad_per_m: 0.055, flutter_amplitude_m: 0.03, flutter_frequency_hz: 1.8, fade_distance_m: 220.0, height_scale_m: 18.0)),
+            ),
+            (
+                label: "broadleaf-foliage",
+                density: 8.0,
+                colour: "#3d7a32",
+                colour_rule: Some((jitter: 0.16)),
+                sway: Some((kind: Foliage, amplitude_m: 0.09, frequency_hz: 0.42, stiffness: 1.0, wavenumber_rad_per_m: 0.055, flutter_amplitude_m: 0.03, flutter_frequency_hz: 1.8, fade_distance_m: 220.0, height_scale_m: 18.0)),
+            ),
+            (
+                label: "cottage-plaster",
+                density: 1850.0,
+                colour: "#ebe0c7",
+                colour_rule: Some((jitter: 0.06)),
+            ),
+            (
+                label: "cottage-timber",
+                density: 750.0,
+                colour: "#4c3322",
+                colour_rule: Some((jitter: 0.08)),
+            ),
+            (
+                label: "cottage-roof",
+                density: 1900.0,
+                colour: "#a34530",
+                colour_rule: Some((jitter: 0.1)),
+            ),
+            (
+                label: "windmill-sail",
+                density: 350.0,
+                colour: "#f2ece0",
+                colour_rule: Some((jitter: 0.04)),
+                sway: Some((kind: ClothSail, amplitude_m: 0.25, frequency_hz: 1.3, stiffness: 1.2, wavenumber_rad_per_m: 1.4, flutter_amplitude_m: 0.05, flutter_frequency_hz: 4.2, fade_distance_m: 260.0, height_scale_m: 4.0)),
+            ),
+            (
+                label: "lamp-glow",
+                density: 2200.0,
+                colour: "#ffe394",
+                glow: Some((colour: "#ffc259", radiance: 24.0, mode: Surface)),
+            ),
+            (
+                label: "bridge-stone",
+                density: 2500.0,
+                colour: "#837c70",
+                colour_rule: Some((jitter: 0.1)),
+            ),
+        ],
+        pieces: [
+            (
+                label: "road s 1",
+                material: 3,
+                kind: Box(
+                    centre: (0.841211, -124.0, 5.565781),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 2",
+                material: 3,
+                kind: Box(
+                    centre: (1.682324, -118.0, 5.962362),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 3",
+                material: 3,
+                kind: Box(
+                    centre: (2.707571, -112.0, 6.479749),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 4",
+                material: 3,
+                kind: Box(
+                    centre: (3.629182, -106.0, 6.964453),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 5",
+                material: 3,
+                kind: Box(
+                    centre: (4.160391, -100.0, 7.332673),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 6",
+                material: 3,
+                kind: Box(
+                    centre: (4.11157, -94.0, 7.481657),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 7",
+                material: 3,
+                kind: Box(
+                    centre: (3.457805, -88.0, 7.247408),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 8",
+                material: 3,
+                kind: Box(
+                    centre: (2.346145, -82.0, 6.753575),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 9",
+                material: 3,
+                kind: Box(
+                    centre: (1.043181, -76.0, 6.210941),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 10",
+                material: 3,
+                kind: Box(
+                    centre: (-0.147175, -70.0, 5.629567),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 11",
+                material: 3,
+                kind: Box(
+                    centre: (-0.961214, -64.0, 5.202712),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 12",
+                material: 3,
+                kind: Box(
+                    centre: (-1.230937, -58.0, 4.843874),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 13",
+                material: 3,
+                kind: Box(
+                    centre: (-0.917818, -52.0, 4.848074),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 14",
+                material: 3,
+                kind: Box(
+                    centre: (-0.126035, -46.0, 4.855193),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 15",
+                material: 3,
+                kind: Box(
+                    centre: (0.914058, -40.0, 4.481731),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 16",
+                material: 3,
+                kind: Box(
+                    centre: (1.903298, -34.0, 4.097452),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 17",
+                material: 3,
+                kind: Box(
+                    centre: (2.564958, -28.0, 4.040215),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 18",
+                material: 3,
+                kind: Box(
+                    centre: (2.737049, -22.0, 3.986913),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road s 19",
+                material: 3,
+                kind: Box(
+                    centre: (2.423584, -16.0, 3.918135),
+                    size: (4.6, 7.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 1",
+                material: 3,
+                kind: Box(
+                    centre: (2.0, -1.0, 5.644914),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 2",
+                material: 3,
+                kind: Box(
+                    centre: (5.5, 3.5, 6.307482),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 3",
+                material: 3,
+                kind: Box(
+                    centre: (10.5, 7.0, 7.008957),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 4",
+                material: 3,
+                kind: Box(
+                    centre: (16.0, 10.5, 8.304025),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 5",
+                material: 3,
+                kind: Box(
+                    centre: (21.5, 13.5, 9.828466),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "road n 6",
+                material: 3,
+                kind: Box(
+                    centre: (26.5, 16.0, 11.155124),
+                    size: (6.2, 5.2, 2.2),
+                ),
+            ),
+            (
+                label: "castle win 0",
+                material: 7,
+                kind: Box(
+                    centre: (-14.0, 24.5, 39.287709),
+                    size: (1.4, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "castle win 1",
+                material: 7,
+                kind: Box(
+                    centre: (-14.0, 33.5, 39.287709),
+                    size: (1.4, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "castle win 2",
+                material: 7,
+                kind: Box(
+                    centre: (-14.0, 25.9, 49.287709),
+                    size: (1.2, 0.9, 2.0),
+                ),
+            ),
+            (
+                label: "castle win 3",
+                material: 7,
+                kind: Box(
+                    centre: (-14.0, 32.1, 49.287709),
+                    size: (1.2, 0.9, 2.0),
+                ),
+            ),
+            (
+                label: "castle win 4",
+                material: 7,
+                kind: Box(
+                    centre: (-10.9, 29.0, 49.287709),
+                    size: (0.9, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "castle win 5",
+                material: 7,
+                kind: Box(
+                    centre: (-17.1, 29.0, 49.287709),
+                    size: (0.9, 1.2, 2.0),
+                ),
+            ),
+            (
+                label: "castle win 6",
+                material: 7,
+                kind: Box(
+                    centre: (-14.0, 18.2, 31.587709),
+                    size: (1.8, 1.0, 3.0),
+                ),
+            ),
+            (
+                label: "castle win 7",
+                material: 7,
+                kind: Box(
+                    centre: (-15.9, 18.2, 35.287709),
+                    size: (1.0, 0.9, 1.6),
+                ),
+            ),
+            (
+                label: "castle win 8",
+                material: 7,
+                kind: Box(
+                    centre: (-12.1, 18.2, 35.287709),
+                    size: (1.0, 0.9, 1.6),
+                ),
+            ),
+            (
+                label: "castle plinth",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 28.5, 24.287709),
+                    size: (20.0, 18.0, 10.0),
+                ),
+            ),
+            (
+                label: "castle keep",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 29.0, 36.287709),
+                    size: (10.5, 8.5, 17.0),
+                ),
+            ),
+            (
+                label: "great tower",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 29.0, 45.787709),
+                    size: (5.8, 5.8, 17.0),
+                ),
+            ),
+            (
+                label: "wall south",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 21.5, 32.287709),
+                    size: (15.0, 2.0, 9.5),
+                ),
+            ),
+            (
+                label: "wall north",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 35.5, 32.287709),
+                    size: (15.0, 2.0, 9.5),
+                ),
+            ),
+            (
+                label: "wall west",
+                material: 5,
+                kind: Box(
+                    centre: (-21.0, 28.5, 32.287709),
+                    size: (2.0, 14.0, 9.5),
+                ),
+            ),
+            (
+                label: "wall east",
+                material: 5,
+                kind: Box(
+                    centre: (-7.0, 28.5, 32.287709),
+                    size: (2.0, 14.0, 9.5),
+                ),
+            ),
+            (
+                label: "gatehouse",
+                material: 5,
+                kind: Box(
+                    centre: (-14.0, 20.0, 33.287709),
+                    size: (5.2, 3.0, 11.5),
+                ),
+            ),
+            (
+                label: "turret 1",
+                material: 5,
+                kind: Box(
+                    centre: (-21.0, 22.0, 34.287709),
+                    size: (3.8, 3.8, 21.0),
+                ),
+            ),
+            (
+                label: "turret 2",
+                material: 5,
+                kind: Box(
+                    centre: (-7.0, 22.0, 34.287709),
+                    size: (3.8, 3.8, 21.0),
+                ),
+            ),
+            (
+                label: "turret 3",
+                material: 5,
+                kind: Box(
+                    centre: (-21.0, 35.0, 35.287709),
+                    size: (3.8, 3.8, 23.0),
+                ),
+            ),
+            (
+                label: "turret 4",
+                material: 5,
+                kind: Box(
+                    centre: (-7.0, 35.0, 35.287709),
+                    size: (3.8, 3.8, 23.0),
+                ),
+            ),
+            (
+                label: "merlon s -19.5",
+                material: 5,
+                kind: Box(
+                    centre: (-19.5, 21.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon n -19.5",
+                material: 5,
+                kind: Box(
+                    centre: (-19.5, 35.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon s -16.5",
+                material: 5,
+                kind: Box(
+                    centre: (-16.5, 21.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon n -16.5",
+                material: 5,
+                kind: Box(
+                    centre: (-16.5, 35.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon s -11.5",
+                material: 5,
+                kind: Box(
+                    centre: (-11.5, 21.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon n -11.5",
+                material: 5,
+                kind: Box(
+                    centre: (-11.5, 35.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon s -8.5",
+                material: 5,
+                kind: Box(
+                    centre: (-8.5, 21.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "merlon n -8.5",
+                material: 5,
+                kind: Box(
+                    centre: (-8.5, 35.5, 37.787709),
+                    size: (1.2, 1.4, 1.5),
+                ),
+            ),
+            (
+                label: "great banner pole",
+                material: 13,
+                kind: Box(
+                    centre: (-14.0, 29.0, 71.587709),
+                    size: (0.8, 0.8, 5.2),
+                ),
+            ),
+            (
+                label: "great banner",
+                material: 8,
+                kind: Box(
+                    centre: (-12.1, 29.0, 72.987709),
+                    size: (3.4, 0.7, 1.6),
+                ),
+            ),
+            (
+                label: "gate banner",
+                material: 8,
+                kind: Box(
+                    centre: (-12.6, 20.0, 40.387709),
+                    size: (2.4, 0.6, 1.3),
+                ),
+            ),
+            (
+                label: "bridge pier s",
+                material: 17,
+                kind: Box(
+                    centre: (2.0, -13.5, 3.8),
+                    size: (5.4, 2.4, 4.8),
+                ),
+            ),
+            (
+                label: "bridge pier n",
+                material: 17,
+                kind: Box(
+                    centre: (2.0, -2.5, 3.8),
+                    size: (5.4, 2.4, 4.8),
+                ),
+            ),
+            (
+                label: "bridge arch s",
+                material: 17,
+                kind: Box(
+                    centre: (2.0, -11.2, 6.0),
+                    size: (5.4, 2.4, 1.4),
+                ),
+            ),
+            (
+                label: "bridge arch n",
+                material: 17,
+                kind: Box(
+                    centre: (2.0, -4.8, 6.0),
+                    size: (5.4, 2.4, 1.4),
+                ),
+            ),
+            (
+                label: "bridge deck",
+                material: 17,
+                kind: Box(
+                    centre: (2.0, -8.0, 6.8),
+                    size: (5.4, 13.0, 1.0),
+                ),
+            ),
+            (
+                label: "bridge parapet w",
+                material: 17,
+                kind: Box(
+                    centre: (-0.4, -8.0, 7.7),
+                    size: (0.7, 13.0, 0.9),
+                ),
+            ),
+            (
+                label: "bridge parapet e",
+                material: 17,
+                kind: Box(
+                    centre: (4.4, -8.0, 7.7),
+                    size: (0.7, 13.0, 0.9),
+                ),
+            ),
+            (
+                label: "windmill base",
+                material: 5,
+                kind: Box(
+                    centre: (32.0, 18.0, 13.792722),
+                    size: (5.6, 5.6, 6.8),
+                ),
+            ),
+            (
+                label: "windmill body",
+                material: 12,
+                kind: Box(
+                    centre: (32.0, 18.0, 19.792722),
+                    size: (4.5, 4.5, 6.8),
+                ),
+            ),
+            (
+                label: "windmill hub",
+                material: 13,
+                kind: Box(
+                    centre: (32.0, 15.2, 21.392722),
+                    size: (0.9, 1.2, 0.9),
+                ),
+            ),
+            (
+                label: "wm spar v",
+                material: 13,
+                kind: Box(
+                    centre: (32.0, 14.7, 21.392722),
+                    size: (0.7, 0.7, 10.6),
+                ),
+            ),
+            (
+                label: "wm spar h",
+                material: 13,
+                kind: Box(
+                    centre: (32.0, 14.7, 21.392722),
+                    size: (10.6, 0.7, 0.7),
+                ),
+            ),
+            (
+                label: "wm sail top",
+                material: 15,
+                kind: Box(
+                    centre: (32.9, 14.6, 24.292722),
+                    size: (1.6, 0.65, 4.2),
+                ),
+            ),
+            (
+                label: "wm sail bot",
+                material: 15,
+                kind: Box(
+                    centre: (31.1, 14.6, 18.492722),
+                    size: (1.6, 0.65, 4.2),
+                ),
+            ),
+            (
+                label: "wm sail east",
+                material: 15,
+                kind: Box(
+                    centre: (34.9, 14.6, 22.292722),
+                    size: (4.2, 0.65, 1.6),
+                ),
+            ),
+            (
+                label: "wm sail west",
+                material: 15,
+                kind: Box(
+                    centre: (29.1, 14.6, 20.492722),
+                    size: (4.2, 0.65, 1.6),
+                ),
+            ),
+            (
+                label: "wm door",
+                material: 16,
+                kind: Box(
+                    centre: (32.0, 15.0, 14.192722),
+                    size: (1.2, 0.6, 2.0),
+                ),
+            ),
+            (
+                label: "cottage 1 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (-20.0, -24.0, 5.503958),
+                    size: (7.6, 6.2, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 1 walls",
+                material: 12,
+                kind: Box(
+                    centre: (-20.0, -24.0, 8.903958),
+                    size: (7.2, 5.8, 3.8),
+                ),
+            ),
+            (
+                label: "cottage 1 beam",
+                material: 13,
+                kind: Box(
+                    centre: (-20.0, -24.0, 10.503958),
+                    size: (7.5, 6.1, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 1 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (-20.0, -24.0, 11.303958),
+                    size: (8.0, 6.6, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 1 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (-20.0, -24.0, 12.203958),
+                    size: (6.4, 4.6, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 1 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (-20.0, -24.0, 13.003958),
+                    size: (5.0, 3.2, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 1 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (-18.2, -23.13, 13.303958),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 1 win s",
+                material: 16,
+                kind: Box(
+                    centre: (-20.0, -27.0, 9.093958),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 1 win n",
+                material: 16,
+                kind: Box(
+                    centre: (-20.0, -21.0, 9.093958),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 2 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (18.0, -22.0, 5.212432),
+                    size: (8.0, 6.6, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 2 walls",
+                material: 12,
+                kind: Box(
+                    centre: (18.0, -22.0, 8.712432),
+                    size: (7.6, 6.2, 4.0),
+                ),
+            ),
+            (
+                label: "cottage 2 beam",
+                material: 13,
+                kind: Box(
+                    centre: (18.0, -22.0, 10.412432),
+                    size: (7.9, 6.5, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 2 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (18.0, -22.0, 11.212432),
+                    size: (8.4, 7.0, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 2 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (18.0, -22.0, 12.112432),
+                    size: (6.8, 5.0, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 2 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (18.0, -22.0, 12.912432),
+                    size: (5.4, 3.6, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 2 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (19.9, -21.07, 13.212432),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 2 win s",
+                material: 16,
+                kind: Box(
+                    centre: (18.0, -25.2, 8.912432),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 2 win n",
+                material: 16,
+                kind: Box(
+                    centre: (18.0, -18.8, 8.912432),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 3 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (26.0, -2.0, 5.432153),
+                    size: (7.2, 6.2, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 3 walls",
+                material: 12,
+                kind: Box(
+                    centre: (26.0, -2.0, 8.832153),
+                    size: (6.8, 5.8, 3.8),
+                ),
+            ),
+            (
+                label: "cottage 3 beam",
+                material: 13,
+                kind: Box(
+                    centre: (26.0, -2.0, 10.432153),
+                    size: (7.1, 6.1, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 3 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (26.0, -2.0, 11.232153),
+                    size: (7.6, 6.6, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 3 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (26.0, -2.0, 12.132153),
+                    size: (6.0, 4.6, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 3 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (26.0, -2.0, 12.932153),
+                    size: (4.6, 3.2, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 3 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (27.7, -1.13, 13.232153),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 3 win s",
+                material: 16,
+                kind: Box(
+                    centre: (26.0, -5.0, 9.022153),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 3 win n",
+                material: 16,
+                kind: Box(
+                    centre: (26.0, 1.0, 9.022153),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 4 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (40.0, 5.0, 7.750481),
+                    size: (8.2, 6.6, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 4 walls",
+                material: 12,
+                kind: Box(
+                    centre: (40.0, 5.0, 11.250481),
+                    size: (7.8, 6.2, 4.0),
+                ),
+            ),
+            (
+                label: "cottage 4 beam",
+                material: 13,
+                kind: Box(
+                    centre: (40.0, 5.0, 12.950481),
+                    size: (8.1, 6.5, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 4 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (40.0, 5.0, 13.750481),
+                    size: (8.6, 7.0, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 4 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (40.0, 5.0, 14.650481),
+                    size: (7.0, 5.0, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 4 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (40.0, 5.0, 15.450481),
+                    size: (5.6, 3.6, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 4 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (41.95, 5.93, 15.750481),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 4 win s",
+                material: 16,
+                kind: Box(
+                    centre: (40.0, 1.8, 11.450481),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 4 win n",
+                material: 16,
+                kind: Box(
+                    centre: (40.0, 8.2, 11.450481),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 5 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (15.0, 14.0, 8.520479),
+                    size: (7.4, 6.0, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 5 walls",
+                material: 12,
+                kind: Box(
+                    centre: (15.0, 14.0, 11.920479),
+                    size: (7.0, 5.6, 3.8),
+                ),
+            ),
+            (
+                label: "cottage 5 beam",
+                material: 13,
+                kind: Box(
+                    centre: (15.0, 14.0, 13.520479),
+                    size: (7.3, 5.9, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 5 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (15.0, 14.0, 14.320479),
+                    size: (7.8, 6.4, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 5 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (15.0, 14.0, 15.220479),
+                    size: (6.2, 4.4, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 5 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (15.0, 14.0, 16.020479),
+                    size: (4.8, 3.0, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 5 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (16.75, 14.84, 16.320479),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 5 win s",
+                material: 16,
+                kind: Box(
+                    centre: (15.0, 11.1, 12.110479),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 5 win n",
+                material: 16,
+                kind: Box(
+                    centre: (15.0, 16.9, 12.110479),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 6 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (-28.0, 6.0, 10.584656),
+                    size: (7.2, 6.2, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 6 walls",
+                material: 12,
+                kind: Box(
+                    centre: (-28.0, 6.0, 13.984656),
+                    size: (6.8, 5.8, 3.8),
+                ),
+            ),
+            (
+                label: "cottage 6 beam",
+                material: 13,
+                kind: Box(
+                    centre: (-28.0, 6.0, 15.584656),
+                    size: (7.1, 6.1, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 6 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (-28.0, 6.0, 16.384656),
+                    size: (7.6, 6.6, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 6 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (-28.0, 6.0, 17.284656),
+                    size: (6.0, 4.6, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 6 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (-28.0, 6.0, 18.084656),
+                    size: (4.6, 3.2, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 6 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (-26.3, 6.87, 18.384656),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 6 win s",
+                material: 16,
+                kind: Box(
+                    centre: (-28.0, 3.0, 14.174656),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 6 win n",
+                material: 16,
+                kind: Box(
+                    centre: (-28.0, 9.0, 14.174656),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 7 plinth",
+                material: 5,
+                kind: Box(
+                    centre: (11.0, -40.0, 4.774919),
+                    size: (7.4, 5.8, 5.0),
+                ),
+            ),
+            (
+                label: "cottage 7 walls",
+                material: 12,
+                kind: Box(
+                    centre: (11.0, -40.0, 8.174919),
+                    size: (7.0, 5.4, 3.8),
+                ),
+            ),
+            (
+                label: "cottage 7 beam",
+                material: 13,
+                kind: Box(
+                    centre: (11.0, -40.0, 9.774919),
+                    size: (7.3, 5.7, 0.5),
+                ),
+            ),
+            (
+                label: "cottage 7 roof 1",
+                material: 14,
+                kind: Box(
+                    centre: (11.0, -40.0, 10.574919),
+                    size: (7.8, 6.2, 1.0),
+                ),
+            ),
+            (
+                label: "cottage 7 roof 2",
+                material: 14,
+                kind: Box(
+                    centre: (11.0, -40.0, 11.474919),
+                    size: (6.2, 4.2, 0.9),
+                ),
+            ),
+            (
+                label: "cottage 7 roof 3",
+                material: 14,
+                kind: Box(
+                    centre: (11.0, -40.0, 12.274919),
+                    size: (4.8, 2.8, 0.8),
+                ),
+            ),
+            (
+                label: "cottage 7 chimney",
+                material: 5,
+                kind: Box(
+                    centre: (12.75, -39.19, 12.574919),
+                    size: (0.9, 0.9, 2.2),
+                ),
+            ),
+            (
+                label: "cottage 7 win s",
+                material: 16,
+                kind: Box(
+                    centre: (11.0, -42.8, 8.364919),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "cottage 7 win n",
+                material: 16,
+                kind: Box(
+                    centre: (11.0, -37.2, 8.364919),
+                    size: (1.3, 0.6, 1.2),
+                ),
+            ),
+            (
+                label: "lamp post 1",
+                material: 13,
+                kind: Box(
+                    centre: (0.797589, -96.0, 8.988566),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 1",
+                material: 16,
+                kind: Box(
+                    centre: (0.797589, -96.0, 11.488566),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 2",
+                material: 13,
+                kind: Box(
+                    centre: (4.443181, -76.0, 9.257282),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 2",
+                material: 16,
+                kind: Box(
+                    centre: (4.443181, -76.0, 11.757282),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 3",
+                material: 13,
+                kind: Box(
+                    centre: (-4.589114, -56.0, 7.371847),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 3",
+                material: 16,
+                kind: Box(
+                    centre: (-4.589114, -56.0, 9.871847),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 4",
+                material: 13,
+                kind: Box(
+                    centre: (4.997853, -36.0, 6.841904),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 4",
+                material: 16,
+                kind: Box(
+                    centre: (4.997853, -36.0, 9.341904),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 5",
+                material: 13,
+                kind: Box(
+                    centre: (-0.718568, -20.0, 6.075869),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 5",
+                material: 16,
+                kind: Box(
+                    centre: (-0.718568, -20.0, 8.575869),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 6",
+                material: 13,
+                kind: Box(
+                    centre: (20.0, 2.0, 8.32839),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 6",
+                material: 16,
+                kind: Box(
+                    centre: (20.0, 2.0, 10.82839),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+            (
+                label: "lamp post 7",
+                material: 13,
+                kind: Box(
+                    centre: (22.2, 12.0, 11.755629),
+                    size: (0.7, 0.7, 4.4),
+                ),
+            ),
+            (
+                label: "lamp glow 7",
+                material: 16,
+                kind: Box(
+                    centre: (22.2, 12.0, 14.255629),
+                    size: (1.0, 1.0, 1.0),
+                ),
+            ),
+        ],
+        stream: (
+            tower_radius: 8.0,
+        ),
+        read: (
+            radius: 2.0,
+            tolerance: 0.01,
+        ),
+        lod: (
+            error_px: 4.0,
+        ),
+        recipe: Some((
+            version: 1,
+            seed: 20261,
+            layers: [
+                HeightField(
+                    material: 6,
+                    lo: (-18.5, 24.5),
+                    hi: (-9.5, 33.5),
+                    bottom: 53.287709,
+                    height: Clamp(lo: 53.787709, hi: 71.787709, x: Add(
+                        Const(71.787709),
+                        Mul(
+                            Const(-20.0),
+                            Radial(cx: -14.0, cy: 29.0, rx: 4.0, ry: 4.0),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 6,
+                    lo: (-23.8, 19.2),
+                    hi: (-18.2, 24.8),
+                    bottom: 44.187709,
+                    height: Clamp(lo: 44.487709, hi: 53.787709, x: Add(
+                        Const(53.787709),
+                        Mul(
+                            Const(-9.5),
+                            Radial(cx: -21.0, cy: 22.0, rx: 2.4, ry: 2.4),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 6,
+                    lo: (-9.8, 19.2),
+                    hi: (-4.2, 24.8),
+                    bottom: 44.187709,
+                    height: Clamp(lo: 44.487709, hi: 53.787709, x: Add(
+                        Const(53.787709),
+                        Mul(
+                            Const(-9.5),
+                            Radial(cx: -7.0, cy: 22.0, rx: 2.4, ry: 2.4),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 6,
+                    lo: (-23.9, 32.1),
+                    hi: (-18.1, 37.9),
+                    bottom: 46.187709,
+                    height: Clamp(lo: 46.487709, hi: 56.287709, x: Add(
+                        Const(56.287709),
+                        Mul(
+                            Const(-10.0),
+                            Radial(cx: -21.0, cy: 35.0, rx: 2.5, ry: 2.5),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 6,
+                    lo: (-9.9, 32.1),
+                    hi: (-4.1, 37.9),
+                    bottom: 46.187709,
+                    height: Clamp(lo: 46.487709, hi: 56.287709, x: Add(
+                        Const(56.287709),
+                        Mul(
+                            Const(-10.0),
+                            Radial(cx: -7.0, cy: 35.0, rx: 2.5, ry: 2.5),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 14,
+                    lo: (28.4, 14.4),
+                    hi: (35.6, 21.6),
+                    bottom: 22.292722,
+                    height: Clamp(lo: 22.792722, hi: 27.792722, x: Add(
+                        Const(27.792722),
+                        Mul(
+                            Const(-5.5),
+                            Radial(cx: 32.0, cy: 18.0, rx: 3.3, ry: 3.3),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 1,
+                    lo: (-176.0, -176.0),
+                    hi: (176.0, 176.0),
+                    bottom: 0.2,
+                    height: Clamp(lo: 0.4, hi: 118.0, x: Add(
+                        Const(0.4),
+                        Max(
+                            Clamp(lo: 0.0, hi: 114.0, x: Add(
+                                Add(
+                                    Max(
+                                        Max(
+                                            Max(
+                                                Mul(
+                                                    Const(98.0),
+                                                    Gaussian(cx: -60.0, cy: 94.0, sx: 38.0, sy: 34.0),
+                                                ),
+                                                Mul(
+                                                    Const(90.0),
+                                                    Gaussian(cx: 68.0, cy: 90.0, sx: 36.0, sy: 34.0),
+                                                ),
+                                            ),
+                                            Max(
+                                                Mul(
+                                                    Const(80.0),
+                                                    Gaussian(cx: -104.0, cy: 26.0, sx: 36.0, sy: 44.0),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(76.0),
+                                                        Gaussian(cx: 94.0, cy: -58.0, sx: 36.0, sy: 34.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(72.0),
+                                                        Gaussian(cx: -98.0, cy: -54.0, sx: 36.0, sy: 36.0),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        Max(
+                                            Max(
+                                                Mul(
+                                                    Const(68.0),
+                                                    Gaussian(cx: 98.0, cy: 52.0, sx: 34.0, sy: 32.0),
+                                                ),
+                                                Mul(
+                                                    Const(58.0),
+                                                    Gaussian(cx: -70.0, cy: -94.0, sx: 32.0, sy: 28.0),
+                                                ),
+                                            ),
+                                            Max(
+                                                Mul(
+                                                    Const(58.0),
+                                                    Gaussian(cx: 70.0, cy: -92.0, sx: 32.0, sy: 28.0),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(44.0),
+                                                        Gaussian(cx: -88.0, cy: 68.0, sx: 32.0, sy: 30.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(40.0),
+                                                        Gaussian(cx: -96.0, cy: -14.0, sx: 30.0, sy: 32.0),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    Mul(
+                                        Const(-28.0),
+                                        Smoothstep(edge0: 0.78, edge1: 0.98, x: Radial(cx: 0.0, cy: 0.0, rx: 175.0, ry: 175.0)),
+                                    ),
+                                ),
+                                Add(
+                                    Add(
+                                        Abs(Value(spacing_log2: 4, amplitude: 7.5, salt: 11)),
+                                        Value(spacing_log2: 3, amplitude: 2.8, salt: 22),
+                                    ),
+                                    Const(-12.0),
+                                ),
+                            )),
+                            Mul(
+                                Const(1.05),
+                                Max(
+                                    Mul(
+                                        Const(25.0),
+                                        Gaussian(cx: -14.0, cy: 28.0, sx: 15.0, sy: 13.5),
+                                    ),
+                                    Mul(
+                                        Const(16.0),
+                                        Gaussian(cx: -25.0, cy: 34.0, sx: 10.0, sy: 9.0),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 0,
+                    lo: (-178.0, -178.0),
+                    hi: (178.0, 178.0),
+                    bottom: 0.2,
+                    height: Clamp(lo: 1.4, hi: 28.0, x: Add(
+                        Add(
+                            Const(3.8),
+                            Add(
+                                Mul(
+                                    Const(0.5),
+                                    Sines(wavelength: 140.0, salt: 3),
+                                ),
+                                Value(spacing_log2: 4, amplitude: 0.5, salt: 7),
+                            ),
+                        ),
+                        Add(
+                            Add(
+                                Mul(
+                                    Const(0.58),
+                                    Clamp(lo: 0.0, hi: 110.0, x: Add(
+                                        Max(
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(98.0),
+                                                        Gaussian(cx: -60.0, cy: 94.0, sx: 38.0, sy: 34.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(90.0),
+                                                        Gaussian(cx: 68.0, cy: 90.0, sx: 36.0, sy: 34.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(80.0),
+                                                        Gaussian(cx: -104.0, cy: 26.0, sx: 36.0, sy: 44.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(76.0),
+                                                            Gaussian(cx: 94.0, cy: -58.0, sx: 36.0, sy: 34.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(72.0),
+                                                            Gaussian(cx: -98.0, cy: -54.0, sx: 36.0, sy: 36.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(68.0),
+                                                        Gaussian(cx: 98.0, cy: 52.0, sx: 34.0, sy: 32.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: -70.0, cy: -94.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: 70.0, cy: -92.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(44.0),
+                                                            Gaussian(cx: -88.0, cy: 68.0, sx: 32.0, sy: 30.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(40.0),
+                                                            Gaussian(cx: -96.0, cy: -14.0, sx: 30.0, sy: 32.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        Add(
+                                            Clamp(lo: 0.0, hi: 16.0, x: Add(
+                                                Mul(
+                                                    Const(14.0),
+                                                    Smoothstep(edge0: 0.35, edge1: 0.74, x: Radial(cx: 0.0, cy: 0.0, rx: 118.0, ry: 118.0)),
+                                                ),
+                                                Mul(
+                                                    Const(-18.0),
+                                                    Max(
+                                                        Gaussian(cx: 0.0, cy: -92.0, sx: 34.0, sy: 44.0),
+                                                        Max(
+                                                            Gaussian(cx: 6.0, cy: 96.0, sx: 28.0, sy: 42.0),
+                                                            Gaussian(cx: 96.0, cy: -4.0, sx: 42.0, sy: 28.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            )),
+                                            Mul(
+                                                Const(-28.0),
+                                                Smoothstep(edge0: 0.78, edge1: 0.98, x: Radial(cx: 0.0, cy: 0.0, rx: 175.0, ry: 175.0)),
+                                            ),
+                                        ),
+                                    )),
+                                ),
+                                Mul(
+                                    Const(0.8),
+                                    Max(
+                                        Mul(
+                                            Const(25.0),
+                                            Gaussian(cx: -14.0, cy: 28.0, sx: 15.0, sy: 13.5),
+                                        ),
+                                        Mul(
+                                            Const(16.0),
+                                            Gaussian(cx: -25.0, cy: 34.0, sx: 10.0, sy: 9.0),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            Add(
+                                Mul(
+                                    Const(5.5),
+                                    Gaussian(cx: 32.0, cy: 18.0, sx: 14.0, sy: 12.0),
+                                ),
+                                Mul(
+                                    Const(-2.2),
+                                    Min(
+                                        Smoothstep(edge0: 6.5, edge1: 2.0, x: Abs(Add(
+                                            Mul(
+                                                Const(360.0),
+                                                Add(
+                                                    Ramp(x0: 0.0, y0: -180.0, x1: 0.0, y1: 180.0),
+                                                    Const(-0.5),
+                                                ),
+                                            ),
+                                            Add(
+                                                Const(8.0),
+                                                Mul(
+                                                    Const(-6.0),
+                                                    Sines(wavelength: 110.0, salt: 41),
+                                                ),
+                                            ),
+                                        ))),
+                                        Smoothstep(edge0: 0.95, edge1: 0.72, x: Radial(cx: 12.0, cy: -8.0, rx: 115.0, ry: 28.0)),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )),
+                ),
+                HeightField(
+                    material: 4,
+                    lo: (-78.0, -28.0),
+                    hi: (110.0, 18.0),
+                    bottom: 0.2,
+                    height: Const(3.25),
+                ),
+                Forest(
+                    bark_material: 9,
+                    foliage_material: 10,
+                    lo: (-112.0, -112.0),
+                    hi: (112.0, 112.0),
+                    surface: Add(
+                        Clamp(lo: 2.5, hi: 95.0, x: Add(
+                            Const(3.8),
+                            Max(
+                                Mul(
+                                    Const(0.6),
+                                    Clamp(lo: 0.0, hi: 110.0, x: Add(
+                                        Max(
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(98.0),
+                                                        Gaussian(cx: -60.0, cy: 94.0, sx: 38.0, sy: 34.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(90.0),
+                                                        Gaussian(cx: 68.0, cy: 90.0, sx: 36.0, sy: 34.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(80.0),
+                                                        Gaussian(cx: -104.0, cy: 26.0, sx: 36.0, sy: 44.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(76.0),
+                                                            Gaussian(cx: 94.0, cy: -58.0, sx: 36.0, sy: 34.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(72.0),
+                                                            Gaussian(cx: -98.0, cy: -54.0, sx: 36.0, sy: 36.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(68.0),
+                                                        Gaussian(cx: 98.0, cy: 52.0, sx: 34.0, sy: 32.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: -70.0, cy: -94.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: 70.0, cy: -92.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(44.0),
+                                                            Gaussian(cx: -88.0, cy: 68.0, sx: 32.0, sy: 30.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(40.0),
+                                                            Gaussian(cx: -96.0, cy: -14.0, sx: 30.0, sy: 32.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        Add(
+                                            Clamp(lo: 0.0, hi: 16.0, x: Add(
+                                                Mul(
+                                                    Const(14.0),
+                                                    Smoothstep(edge0: 0.35, edge1: 0.74, x: Radial(cx: 0.0, cy: 0.0, rx: 118.0, ry: 118.0)),
+                                                ),
+                                                Mul(
+                                                    Const(-18.0),
+                                                    Max(
+                                                        Gaussian(cx: 0.0, cy: -92.0, sx: 34.0, sy: 44.0),
+                                                        Max(
+                                                            Gaussian(cx: 6.0, cy: 96.0, sx: 28.0, sy: 42.0),
+                                                            Gaussian(cx: 96.0, cy: -4.0, sx: 42.0, sy: 28.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            )),
+                                            Mul(
+                                                Const(-28.0),
+                                                Smoothstep(edge0: 0.78, edge1: 0.98, x: Radial(cx: 0.0, cy: 0.0, rx: 175.0, ry: 175.0)),
+                                            ),
+                                        ),
+                                    )),
+                                ),
+                                Max(
+                                    Mul(
+                                        Const(25.0),
+                                        Gaussian(cx: -14.0, cy: 28.0, sx: 15.0, sy: 13.5),
+                                    ),
+                                    Mul(
+                                        Const(16.0),
+                                        Gaussian(cx: -25.0, cy: 34.0, sx: 10.0, sy: 9.0),
+                                    ),
+                                ),
+                            ),
+                        )),
+                        Mul(
+                            Const(100.0),
+                            Smoothstep(edge0: 0.2, edge1: 0.42, x: Max(
+                                Max(
+                                    Gaussian(cx: -14.0, cy: 28.0, sx: 18.0, sy: 16.0),
+                                    Gaussian(cx: 32.0, cy: 18.0, sx: 12.0, sy: 11.0),
+                                ),
+                                Max(
+                                    Gaussian(cx: 2.0, cy: -8.0, sx: 14.0, sy: 12.0),
+                                    Max(
+                                        Gaussian(cx: 0.0, cy: -56.0, sx: 12.0, sy: 62.0),
+                                        Gaussian(cx: 20.0, cy: -4.0, sx: 22.0, sy: 24.0),
+                                    ),
+                                ),
+                            )),
+                        ),
+                    ),
+                    density_per_ha: 58.0,
+                    min_elevation: 5.2,
+                    max_elevation: 26.0,
+                    max_slope: 1.05,
+                    size_weights: (0.2, 0.55, 0.25),
+                    species: [
+                        (species: NorwaySpruce, size: None, weight: 0.78),
+                        (species: ScotsPine, size: None, weight: 0.1),
+                        (species: Oak, size: None, weight: 0.12),
+                    ],
+                    salt: 101,
+                ),
+                Forest(
+                    bark_material: 9,
+                    foliage_material: 10,
+                    lo: (-56.0, -96.0),
+                    hi: (-15.0, -44.0),
+                    surface: Add(
+                        Clamp(lo: 2.5, hi: 95.0, x: Add(
+                            Const(3.8),
+                            Max(
+                                Mul(
+                                    Const(0.6),
+                                    Clamp(lo: 0.0, hi: 110.0, x: Add(
+                                        Max(
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(98.0),
+                                                        Gaussian(cx: -60.0, cy: 94.0, sx: 38.0, sy: 34.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(90.0),
+                                                        Gaussian(cx: 68.0, cy: 90.0, sx: 36.0, sy: 34.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(80.0),
+                                                        Gaussian(cx: -104.0, cy: 26.0, sx: 36.0, sy: 44.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(76.0),
+                                                            Gaussian(cx: 94.0, cy: -58.0, sx: 36.0, sy: 34.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(72.0),
+                                                            Gaussian(cx: -98.0, cy: -54.0, sx: 36.0, sy: 36.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(68.0),
+                                                        Gaussian(cx: 98.0, cy: 52.0, sx: 34.0, sy: 32.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: -70.0, cy: -94.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: 70.0, cy: -92.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(44.0),
+                                                            Gaussian(cx: -88.0, cy: 68.0, sx: 32.0, sy: 30.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(40.0),
+                                                            Gaussian(cx: -96.0, cy: -14.0, sx: 30.0, sy: 32.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        Add(
+                                            Clamp(lo: 0.0, hi: 16.0, x: Add(
+                                                Mul(
+                                                    Const(14.0),
+                                                    Smoothstep(edge0: 0.35, edge1: 0.74, x: Radial(cx: 0.0, cy: 0.0, rx: 118.0, ry: 118.0)),
+                                                ),
+                                                Mul(
+                                                    Const(-18.0),
+                                                    Max(
+                                                        Gaussian(cx: 0.0, cy: -92.0, sx: 34.0, sy: 44.0),
+                                                        Max(
+                                                            Gaussian(cx: 6.0, cy: 96.0, sx: 28.0, sy: 42.0),
+                                                            Gaussian(cx: 96.0, cy: -4.0, sx: 42.0, sy: 28.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            )),
+                                            Mul(
+                                                Const(-28.0),
+                                                Smoothstep(edge0: 0.78, edge1: 0.98, x: Radial(cx: 0.0, cy: 0.0, rx: 175.0, ry: 175.0)),
+                                            ),
+                                        ),
+                                    )),
+                                ),
+                                Max(
+                                    Mul(
+                                        Const(25.0),
+                                        Gaussian(cx: -14.0, cy: 28.0, sx: 15.0, sy: 13.5),
+                                    ),
+                                    Mul(
+                                        Const(16.0),
+                                        Gaussian(cx: -25.0, cy: 34.0, sx: 10.0, sy: 9.0),
+                                    ),
+                                ),
+                            ),
+                        )),
+                        Mul(
+                            Const(100.0),
+                            Smoothstep(edge0: 0.2, edge1: 0.42, x: Max(
+                                Max(
+                                    Gaussian(cx: -14.0, cy: 28.0, sx: 18.0, sy: 16.0),
+                                    Gaussian(cx: 32.0, cy: 18.0, sx: 12.0, sy: 11.0),
+                                ),
+                                Max(
+                                    Gaussian(cx: 2.0, cy: -8.0, sx: 14.0, sy: 12.0),
+                                    Max(
+                                        Gaussian(cx: 0.0, cy: -56.0, sx: 12.0, sy: 62.0),
+                                        Gaussian(cx: 20.0, cy: -4.0, sx: 22.0, sy: 24.0),
+                                    ),
+                                ),
+                            )),
+                        ),
+                    ),
+                    density_per_ha: 68.0,
+                    min_elevation: 3.2,
+                    max_elevation: 22.0,
+                    max_slope: 0.85,
+                    size_weights: (0.15, 0.45, 0.4),
+                    species: [
+                        (species: NorwaySpruce, size: Some(OldGrowth), weight: 0.58),
+                        (species: NorwaySpruce, size: Some(Medium), weight: 0.34),
+                        (species: NorwaySpruce, size: Some(Sapling), weight: 0.08),
+                    ],
+                    salt: 202,
+                ),
+                Forest(
+                    bark_material: 9,
+                    foliage_material: 10,
+                    lo: (15.0, -96.0),
+                    hi: (56.0, -44.0),
+                    surface: Add(
+                        Clamp(lo: 2.5, hi: 95.0, x: Add(
+                            Const(3.8),
+                            Max(
+                                Mul(
+                                    Const(0.6),
+                                    Clamp(lo: 0.0, hi: 110.0, x: Add(
+                                        Max(
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(98.0),
+                                                        Gaussian(cx: -60.0, cy: 94.0, sx: 38.0, sy: 34.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(90.0),
+                                                        Gaussian(cx: 68.0, cy: 90.0, sx: 36.0, sy: 34.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(80.0),
+                                                        Gaussian(cx: -104.0, cy: 26.0, sx: 36.0, sy: 44.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(76.0),
+                                                            Gaussian(cx: 94.0, cy: -58.0, sx: 36.0, sy: 34.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(72.0),
+                                                            Gaussian(cx: -98.0, cy: -54.0, sx: 36.0, sy: 36.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            Max(
+                                                Max(
+                                                    Mul(
+                                                        Const(68.0),
+                                                        Gaussian(cx: 98.0, cy: 52.0, sx: 34.0, sy: 32.0),
+                                                    ),
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: -70.0, cy: -94.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                ),
+                                                Max(
+                                                    Mul(
+                                                        Const(58.0),
+                                                        Gaussian(cx: 70.0, cy: -92.0, sx: 32.0, sy: 28.0),
+                                                    ),
+                                                    Max(
+                                                        Mul(
+                                                            Const(44.0),
+                                                            Gaussian(cx: -88.0, cy: 68.0, sx: 32.0, sy: 30.0),
+                                                        ),
+                                                        Mul(
+                                                            Const(40.0),
+                                                            Gaussian(cx: -96.0, cy: -14.0, sx: 30.0, sy: 32.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        Add(
+                                            Clamp(lo: 0.0, hi: 16.0, x: Add(
+                                                Mul(
+                                                    Const(14.0),
+                                                    Smoothstep(edge0: 0.35, edge1: 0.74, x: Radial(cx: 0.0, cy: 0.0, rx: 118.0, ry: 118.0)),
+                                                ),
+                                                Mul(
+                                                    Const(-18.0),
+                                                    Max(
+                                                        Gaussian(cx: 0.0, cy: -92.0, sx: 34.0, sy: 44.0),
+                                                        Max(
+                                                            Gaussian(cx: 6.0, cy: 96.0, sx: 28.0, sy: 42.0),
+                                                            Gaussian(cx: 96.0, cy: -4.0, sx: 42.0, sy: 28.0),
+                                                        ),
+                                                    ),
+                                                ),
+                                            )),
+                                            Mul(
+                                                Const(-28.0),
+                                                Smoothstep(edge0: 0.78, edge1: 0.98, x: Radial(cx: 0.0, cy: 0.0, rx: 175.0, ry: 175.0)),
+                                            ),
+                                        ),
+                                    )),
+                                ),
+                                Max(
+                                    Mul(
+                                        Const(25.0),
+                                        Gaussian(cx: -14.0, cy: 28.0, sx: 15.0, sy: 13.5),
+                                    ),
+                                    Mul(
+                                        Const(16.0),
+                                        Gaussian(cx: -25.0, cy: 34.0, sx: 10.0, sy: 9.0),
+                                    ),
+                                ),
+                            ),
+                        )),
+                        Mul(
+                            Const(100.0),
+                            Smoothstep(edge0: 0.2, edge1: 0.42, x: Max(
+                                Max(
+                                    Gaussian(cx: -14.0, cy: 28.0, sx: 18.0, sy: 16.0),
+                                    Gaussian(cx: 32.0, cy: 18.0, sx: 12.0, sy: 11.0),
+                                ),
+                                Max(
+                                    Gaussian(cx: 2.0, cy: -8.0, sx: 14.0, sy: 12.0),
+                                    Max(
+                                        Gaussian(cx: 0.0, cy: -56.0, sx: 12.0, sy: 62.0),
+                                        Gaussian(cx: 20.0, cy: -4.0, sx: 22.0, sy: 24.0),
+                                    ),
+                                ),
+                            )),
+                        ),
+                    ),
+                    density_per_ha: 68.0,
+                    min_elevation: 3.2,
+                    max_elevation: 22.0,
+                    max_slope: 0.85,
+                    size_weights: (0.15, 0.45, 0.4),
+                    species: [
+                        (species: NorwaySpruce, size: Some(OldGrowth), weight: 0.58),
+                        (species: NorwaySpruce, size: Some(Medium), weight: 0.34),
+                        (species: NorwaySpruce, size: Some(Sapling), weight: 0.08),
+                    ],
+                    salt: 303,
+                ),
+            ],
+        )),
+    )),
+    look: (
+        emitter_light: true,
+        ambient_occlusion: true,
+        daylight: true,
+        voxel_colour: true,
+        sky: true,
+        aerial_perspective: true,
+        sun_shadows: true,
+        clouds: true,
+        haze: true,
+        post: Some((
+            exposure_ev: 0.5,
+            bloom: (
+                strength: 0.04,
+                psf: PowerLaw(
+                    r0_frac: 0.0027777778,
+                    cutoff_frac: 0.05925926,
+                ),
+                levels: 6,
+            ),
+            quality: Standard,
+        )),
+        visual_sway: true,
+        weather: Some((
+            preset: FairWeatherCumulus,
+            visibility_m: 65000.0,
+            ground_fog: None,
+            clouds: (
+                cloud_type: Cumulus,
+                coverage: 0.38,
+                layer_base_m: 1400.0,
+                layer_top_m: 2800.0,
+                wind_scale: 1.0,
+            ),
+            wind: Some((
+                direction: (0.85, 0.52),
+                speed_m_s: 5.2,
+            )),
+            precipitation_mm_h: 0.0,
+            ground_wetness: 0.0,
+        )),
+    ),
+    wind: Some((
+        direction: (0.85, 0.52),
+        u_star: 0.65,
+    )),
+)
