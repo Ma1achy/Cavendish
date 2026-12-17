@@ -950,6 +950,7 @@ impl Streaming {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make(
         &mut self,
         hash: u64,
