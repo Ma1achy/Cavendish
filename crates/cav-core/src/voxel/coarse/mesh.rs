@@ -2992,7 +2992,7 @@ impl Mesher {
                         pn[edge_axes[idx]] = f64::from(w_dir);
                     } else {
                         for (a, pn_a) in pn.iter_mut().enumerate() {
-                            if (wall_mask >> a) & 1 != 0 {
+                            if ((wall_mask >> a) & 1 != 0) || ((axes_mask >> a) & 1 == 0) {
                                 *pn_a = 0.0;
                             }
                         }
@@ -3006,11 +3006,15 @@ impl Mesher {
                     qef_points[idx] = (pos, pn);
                 }
                 let x = minimise(&qef_points[..count], mass_point);
-                if x.iter().all(|c| (0.45..=1.55).contains(c)) {
-                    const FEATURE_INSET: f64 = 2.0e-2;
-                    local_pos = x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET));
-                    flags |= FLAG_FEATURE;
-                }
+                const FEATURE_INSET: f64 = 2.0e-2;
+                local_pos = [0, 1, 2].map(|a| {
+                    if (0.45..=1.55).contains(&x[a]) {
+                        x[a].clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET)
+                    } else {
+                        mass_point[a].clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET)
+                    }
+                });
+                flags |= FLAG_FEATURE;
             }
             // When `axes_mask.count_ones() == 1`, all crossings lie on a single flat cliff wall, so
             // `mass_point` sits on the wall plane without top/bottom Sobel tilt forming an outward beak.

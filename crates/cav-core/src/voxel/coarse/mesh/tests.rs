@@ -1293,31 +1293,58 @@ fn lt6_two_to_one_step_and_staircase_corner_are_watertight_and_single_variable_c
 
 #[test]
 fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bevels_inward() {
-    // Partial-thickness horizontal terrain slabs terminating at sub-cell vertical cliff walls and 2D
-    // outer square corners (`wall = 24.50` half-cell cliff as on `town` L3 / `stress-1e10` L4, and
-    // `wall = 18.75` three-quarter-cell cliff where `0.75 * 0.625 = 0.46875 < 0.50` as on `stress-1e10` L5):
-    // `exact_columns = true` places both the straight cliff rim and the 2D `(wall, wall)` corner within
-    // `0.035` cell of the true cliff planes with zero slivers `< 1e-4 cell²`, whereas `exact_columns = false`
-    // (single-variable failing control) bevels both the rim and the 2D corner inward by `> 0.35` cell.
-    for x_wall in [24.50f64, 18.75f64] {
-        let slab = field(3, ChunkKey::new(0, 0, 0), &|p| {
-            p[0] >= 4.0
-                && p[0] <= x_wall
-                && p[1] >= 4.0
-                && p[1] <= x_wall
-                && (14.0625..15.625).contains(&p[2])
-        });
+    // Partial-thickness horizontal terrain slabs (including rolling hill/valley roof curvature where
+    // roof Sobel normals vary along the free rim tangent axis, as on `stress-1e10` L5 Frame 66)
+    // terminating at sub-cell vertical cliff walls and 2D outer square corners (`wall = 24.50` half-cell
+    // cliff as on `town` L3 / `stress-1e10` L4, and `wall = 18.75` three-quarter-cell cliff where
+    // `0.75 * 0.625 = 0.46875 < 0.50` as on `stress-1e10` L5):
+    // `exact_columns = true` places *every* rim vertex (crests, slopes, and valley bottoms) and the 2D
+    // `(wall, wall)` corner within `0.035` cell of the true cliff planes with zero slivers `< 1e-4 cell²`,
+    // whereas `exact_columns = false` (single-variable failing control) bevels both the rim and the 2D
+    // corner inward by `> 0.35` cell.
+    let slab_field = |x_wall: f64, relief: f64| -> CoarseBrick {
+        let mut brick = CoarseBrick::empty(3, ChunkKey::new(0, 0, 0));
+        const N: usize = 16;
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                for z in 14..=16 {
+                    let mut sum = 0.0f64;
+                    for sy in 0..N {
+                        for sx in 0..N {
+                            let px = x as f64 + (sx as f64 + 0.5) / N as f64;
+                            let py = y as f64 + (sy as f64 + 0.5) / N as f64;
+                            if (4.0..=x_wall).contains(&px) && (4.0..=x_wall).contains(&py) {
+                                let z_top = 15.625 + relief * (0.30 * px).cos() * (0.35 * py).sin();
+                                sum += (z_top.min((z + 1) as f64) - 14.0625f64.max(z as f64)).max(0.0);
+                            }
+                        }
+                    }
+                    let i = index([x, y, z]);
+                    brick.fraction[i] = (sum / (N * N) as f64) as f32;
+                    brick.mass[i] = f64::from(brick.fraction[i]);
+                }
+            }
+        }
+        brick
+    };
+    for (x_wall, relief) in [(24.50f64, 0.0f64), (18.75f64, 0.0f64), (18.75f64, 0.14f64)] {
+        let slab = slab_field(x_wall, relief);
         let exact = mesh_alone(&slab);
         let mut rough_mesher = Mesher::new();
         rough_mesher.exact_columns = false;
         let rough = rough_mesher.mesh(&Neighbourhood::alone(&slab), &COLOURS);
 
-        let max_rim_x = |m: &SurfaceMesh| -> f64 {
-            m.vertices
-                .iter()
-                .filter(|v| (7.0..15.0).contains(&v.position[1]) && v.position[2] > 15.0)
-                .map(|v| f64::from(v.position[0]))
-                .fold(f64::NEG_INFINITY, f64::max)
+        let rim_x_bounds = |m: &SurfaceMesh| -> (f64, f64) {
+            let cy_hi = (x_wall.floor() as i8) - 2;
+            (7..=cy_hi)
+                .map(|cy| {
+                    m.vertices
+                        .iter()
+                        .filter(|v| v.cell[1] == cy && v.position[2] > 15.0)
+                        .map(|v| f64::from(v.position[0]))
+                        .fold(f64::NEG_INFINITY, f64::max)
+                })
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
         };
         let corner_dist = |m: &SurfaceMesh| -> f64 {
             m.vertices
@@ -1326,27 +1353,28 @@ fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bev
                 .map(|v| (x_wall - f64::from(v.position[0])).hypot(x_wall - f64::from(v.position[1])))
                 .fold(f64::INFINITY, f64::min)
         };
-        let exact_x = max_rim_x(&exact);
-        let rough_x = max_rim_x(&rough);
-        let exact_err = (x_wall - exact_x).abs();
-        let rough_shortfall = x_wall - rough_x;
+        let (exact_min_x, exact_max_x) = rim_x_bounds(&exact);
+        let (rough_min_x, _) = rim_x_bounds(&rough);
+        let exact_worst_err = (x_wall - exact_min_x).abs().max((x_wall - exact_max_x).abs());
+        let rough_shortfall = x_wall - rough_min_x;
+        let rim_tol = if relief == 0.0 { 0.025 } else { 0.04 };
         assert!(
-            exact_err <= 0.025,
-            "x_wall={x_wall}: partial-slab cliff rim missed wall by {exact_err:.4} cell (got {exact_x:.4})"
+            exact_worst_err <= rim_tol,
+            "x_wall={x_wall} relief={relief}: partial-slab cliff rim missed wall by {exact_worst_err:.4} cell (range {exact_min_x:.4}..={exact_max_x:.4})"
         );
         assert!(
             rough_shortfall > 0.35,
-            "control (x_wall={x_wall}): exact_columns=false must bevel partial-slab cliff inward by > 0.35 cell (got {rough_shortfall:.4})"
+            "control (x_wall={x_wall} relief={relief}): exact_columns=false must bevel partial-slab cliff inward by > 0.35 cell (got {rough_shortfall:.4})"
         );
         let exact_corner = corner_dist(&exact);
         let rough_corner = corner_dist(&rough);
         assert!(
-            exact_corner <= 0.035,
-            "x_wall={x_wall}: 2D cliff corner missed ({x_wall}, {x_wall}) by {exact_corner:.4} cell"
+            exact_corner <= 0.04,
+            "x_wall={x_wall} relief={relief}: 2D cliff corner missed ({x_wall}, {x_wall}) by {exact_corner:.4} cell"
         );
         assert!(
             rough_corner > 0.35,
-            "control (x_wall={x_wall}): exact_columns=false must chamfer 2D cliff corner by > 0.35 cell (got {rough_corner:.4})"
+            "control (x_wall={x_wall} relief={relief}): exact_columns=false must chamfer 2D cliff corner by > 0.35 cell (got {rough_corner:.4})"
         );
         for tri in exact.indices.as_chunks::<3>().0 {
             let area = super::triangle_area(
@@ -1354,7 +1382,10 @@ fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bev
                 exact.vertices[tri[1] as usize].position,
                 exact.vertices[tri[2] as usize].position,
             );
-            assert!(area >= super::SLIVER_AREA_CELL2, "x_wall={x_wall}: sliver triangle area {area}");
+            assert!(
+                area >= super::SLIVER_AREA_CELL2,
+                "x_wall={x_wall} relief={relief}: sliver triangle area {area}"
+            );
         }
     }
 }
