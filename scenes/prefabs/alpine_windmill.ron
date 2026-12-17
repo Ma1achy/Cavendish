@@ -1,0 +1,319 @@
+(
+    description: "Iconic 15.5 m alpine hilltop stone-and-plaster windmill with cantilevered timber gallery, domed shingle cap, 4 lattice sail arms with billowing linen panels, warm tower windows, and hanging doorway lantern.",
+    parts: [
+        // Deep masonry foundation skirt and stone plinth (z = -4.0..1.8)
+        Cylinder(
+            p0: (0.0, 0.0, -4.0),
+            p1: (0.0, 0.0, 1.8),
+            r0: 4.35,
+            r1: 4.0,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 1.55),
+            p1: (0.0, 0.0, 1.95),
+            r0: 4.18,
+            r1: 3.96,
+            material: "dark-stone",
+        ),
+        // Main tapered whitewashed tower (z = 1.8..11.5)
+        Cylinder(
+            p0: (0.0, 0.0, 1.8),
+            p1: (0.0, 0.0, 11.5),
+            r0: 3.92,
+            r1: 2.6,
+            material: "plaster",
+        ),
+        // Stone eaves cornice ring below the cap
+        Cylinder(
+            p0: (0.0, 0.0, 11.15),
+            p1: (0.0, 0.0, 11.6),
+            r0: 2.65,
+            r1: 2.88,
+            material: "dark-stone",
+        ),
+
+        // Recessed front (+Y) doorway cutout and framed oak door
+        Cuboid(
+            min: (-0.65, 3.45, 0.15),
+            max: (0.65, 4.45, 2.35),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.68, 3.15, 0.15),
+            max: (0.68, 3.55, 2.4),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.05, 3.4, 0.0),
+            max: (-0.62, 4.28, 2.45),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (0.62, 3.4, 0.0),
+            max: (1.05, 4.28, 2.45),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-1.12, 3.4, 2.35),
+            max: (1.12, 4.35, 2.75),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-1.1, 3.65, -0.35),
+            max: (1.1, 4.85, 0.18),
+            material: "stone",
+        ),
+
+        // Hanging doorway chain lantern on +Y facade
+        Cuboid(
+            min: (-0.2, 3.55, 2.75),
+            max: (0.2, 4.65, 3.1),
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 4.45, 2.75),
+            p1: (0.0, 4.45, 2.25),
+            r0: 0.11,
+            r1: 0.11,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 2.75,
+                length_m: 0.9,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (0.0, 4.45, 2.18),
+            p1: (0.0, 4.45, 2.38),
+            r0: 0.24,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 2.75,
+                length_m: 0.9,
+                rigid_bob: true,
+            )),
+        ),
+        Cuboid(
+            min: (-0.2, 4.25, 1.85),
+            max: (0.2, 4.65, 2.22),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 2.75,
+                length_m: 0.9,
+                rigid_bob: true,
+            )),
+        ),
+
+        // Cantilevered timber service gallery deck at z = 4.5 m
+        Cylinder(
+            p0: (0.0, 0.0, 4.35),
+            p1: (0.0, 0.0, 4.75),
+            r0: 4.55,
+            r1: 4.65,
+            material: "timber",
+        ),
+        // 8 radial cantilevered support braces
+        RotatedBox(
+            centre: (3.85, 0.0, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (2.72, 2.72, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 45.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (0.0, 3.85, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 90.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.72, 2.72, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 135.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-3.85, 0.0, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 180.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.72, -2.72, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 225.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (0.0, -3.85, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 270.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (2.72, -2.72, 4.02),
+            size: (1.25, 0.38, 0.52),
+            rot_deg: (0.0, -28.0, 315.0),
+            material: "dark-timber",
+        ),
+        // 8 gallery railing corner posts
+        Cylinder(p0: (4.42, 0.0, 4.7), p1: (4.42, 0.0, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (3.13, 3.13, 4.7), p1: (3.13, 3.13, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (0.0, 4.42, 4.7), p1: (0.0, 4.42, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (-3.13, 3.13, 4.7), p1: (-3.13, 3.13, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (-4.42, 0.0, 4.7), p1: (-4.42, 0.0, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (-3.13, -3.13, 4.7), p1: (-3.13, -3.13, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (0.0, -4.42, 4.7), p1: (0.0, -4.42, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        Cylinder(p0: (3.13, -3.13, 4.7), p1: (3.13, -3.13, 5.75), r0: 0.2, r1: 0.2, material: "dark-timber"),
+        // 8 gallery handrail segments
+        RotatedBox(centre: (3.77, 1.56, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 22.5), material: "timber"),
+        RotatedBox(centre: (1.56, 3.77, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 67.5), material: "timber"),
+        RotatedBox(centre: (-1.56, 3.77, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 112.5), material: "timber"),
+        RotatedBox(centre: (-3.77, 1.56, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 157.5), material: "timber"),
+        RotatedBox(centre: (-3.77, -1.56, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 202.5), material: "timber"),
+        RotatedBox(centre: (-1.56, -3.77, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 247.5), material: "timber"),
+        RotatedBox(centre: (1.56, -3.77, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 292.5), material: "timber"),
+        RotatedBox(centre: (3.77, -1.56, 5.56), size: (0.38, 3.45, 0.36), rot_deg: (0.0, 0.0, 337.5), material: "timber"),
+
+        // 4 warm small tower windows with dark-timber frames
+        Cuboid(min: (2.85, -0.52, 6.0), max: (3.45, 0.52, 7.25), material: "dark-timber"),
+        Cuboid(min: (3.1, -0.32, 6.2), max: (3.52, 0.32, 7.05), material: "window-glow"),
+        Cuboid(min: (-3.45, -0.52, 6.0), max: (-2.85, 0.52, 7.25), material: "dark-timber"),
+        Cuboid(min: (-3.52, -0.32, 6.2), max: (-3.1, 0.32, 7.05), material: "window-glow"),
+        Cuboid(min: (-0.52, -3.45, 6.0), max: (0.52, -2.85, 7.25), material: "dark-timber"),
+        Cuboid(min: (-0.32, -3.52, 6.2), max: (0.32, -3.1, 7.05), material: "window-glow"),
+        Cuboid(min: (-0.52, 2.6, 7.9), max: (0.52, 3.22, 9.1), material: "dark-timber"),
+        Cuboid(min: (-0.32, 2.85, 8.1), max: (0.32, 3.28, 8.9), material: "window-glow"),
+
+        // Domed/conical timber-shingle cap (z = 11.5..14.8) + finial to 15.5 m
+        Cylinder(
+            p0: (0.0, 0.0, 11.45),
+            p1: (0.0, 0.0, 12.75),
+            r0: 3.18,
+            r1: 2.32,
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 12.7),
+            p1: (0.0, 0.0, 14.85),
+            r0: 2.36,
+            r1: 0.24,
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 14.8),
+            p1: (0.0, 0.0, 15.5),
+            r0: 0.26,
+            r1: 0.12,
+            material: "iron",
+        ),
+
+        // Projecting timber windshaft hub on +Y face at z = 11.2 m
+        Cuboid(
+            min: (-0.68, 2.0, 10.55),
+            max: (0.68, 3.3, 11.9),
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 2.5, 11.2),
+            p1: (0.0, 4.1, 11.2),
+            r0: 0.44,
+            r1: 0.36,
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 4.05, 11.2),
+            p1: (0.0, 4.35, 11.2),
+            r0: 0.38,
+            r1: 0.2,
+            material: "iron",
+        ),
+
+        // 2 crossing 14.0 m main spars (4 x 7.0 m sail arms angled 45 deg X-cross)
+        RotatedBox(
+            centre: (0.0, 3.7, 11.2),
+            size: (14.0, 0.42, 0.42),
+            rot_deg: (0.0, -45.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (0.0, 3.7, 11.2),
+            size: (14.0, 0.42, 0.42),
+            rot_deg: (0.0, 45.0, 0.0),
+            material: "dark-timber",
+        ),
+
+        // 4 outer sail lattice border rails
+        RotatedBox(centre: (4.19, 3.7, 12.88), size: (5.5, 0.36, 0.36), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (1.68, 3.7, 7.01), size: (5.5, 0.36, 0.36), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-4.19, 3.7, 9.52), size: (5.5, 0.36, 0.36), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-1.68, 3.7, 15.39), size: (5.5, 0.36, 0.36), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+
+        // 12 timber lattice cross-rungs (3 per sail arm)
+        RotatedBox(centre: (2.26, 3.7, 12.12), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (3.61, 3.7, 13.46), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (4.95, 3.7, 14.81), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+
+        RotatedBox(centre: (0.92, 3.7, 8.94), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (2.26, 3.7, 7.59), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (3.61, 3.7, 6.25), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+
+        RotatedBox(centre: (-2.26, 3.7, 10.28), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-3.61, 3.7, 8.94), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-4.95, 3.7, 7.59), size: (0.36, 0.38, 1.85), rot_deg: (0.0, -45.0, 0.0), material: "timber"),
+
+        RotatedBox(centre: (-0.92, 3.7, 13.46), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-2.26, 3.7, 14.81), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-3.61, 3.7, 16.15), size: (0.36, 0.38, 1.85), rot_deg: (0.0, 45.0, 0.0), material: "timber"),
+
+        // 4 billowing cloth-sail linen panels
+        RotatedBox(
+            centre: (3.61, 3.52, 13.46),
+            size: (5.45, 0.36, 1.65),
+            rot_deg: (0.0, -45.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.0, 3.6, 11.2),
+                span_m: 6.5,
+            )),
+        ),
+        RotatedBox(
+            centre: (2.26, 3.52, 7.59),
+            size: (5.45, 0.36, 1.65),
+            rot_deg: (0.0, 45.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.0, 3.6, 11.2),
+                span_m: 6.5,
+            )),
+        ),
+        RotatedBox(
+            centre: (-3.61, 3.52, 8.94),
+            size: (5.45, 0.36, 1.65),
+            rot_deg: (0.0, -45.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.0, 3.6, 11.2),
+                span_m: 6.5,
+            )),
+        ),
+        RotatedBox(
+            centre: (-2.26, 3.52, 14.81),
+            size: (5.45, 0.36, 1.65),
+            rot_deg: (0.0, 45.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.0, 3.6, 11.2),
+                span_m: 6.5,
+            )),
+        ),
+    ],
+)

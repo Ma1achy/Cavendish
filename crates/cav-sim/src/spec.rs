@@ -1293,16 +1293,33 @@ impl SceneSpec {
     /// The parse error with its line and column, or the first failed check of [`Self::validate`].
     pub fn from_ron(text: &str) -> Result<Self, SpecError> {
         let mut spec: Self = ron::from_str(text).map_err(|e| SpecError(format!("scene spec (RON): {e}")))?;
+        spec.reject_tree_with_rig()?;
         spec.expand_trees()?;
         spec.validate()?;
         Ok(spec)
+    }
+
+    /// Strips derived `rig` fields on bodies that originated from `tree` so saved RON/JSON stays
+    /// compact and round-trips cleanly back through [`Self::from_ron`] / [`Self::from_json`].
+    fn compact_for_serialisation(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.bodies.iter().any(|b| b.tree.is_some() && b.rig.is_some()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut compact = self.clone();
+        for body in &mut compact.bodies {
+            if body.tree.is_some() {
+                body.rig = None;
+            }
+        }
+        std::borrow::Cow::Owned(compact)
     }
 
     /// The spec as RON, laid out for people to read.
     #[must_use]
     pub fn to_ron(&self) -> String {
         let pretty = ron::ser::PrettyConfig::new().struct_names(false);
-        ron::ser::to_string_pretty(self, pretty).expect("a scene spec always serialises")
+        ron::ser::to_string_pretty(self.compact_for_serialisation().as_ref(), pretty)
+            .expect("a scene spec always serialises")
     }
 
     /// Writes the scene to a `.ron` file, replacing what is there. The scene is checked first, and
@@ -1329,6 +1346,7 @@ impl SceneSpec {
     pub fn from_json(text: &str) -> Result<Self, SpecError> {
         let mut spec: Self =
             serde_json::from_str(text).map_err(|e| SpecError(format!("scene spec (JSON): {e}")))?;
+        spec.reject_tree_with_rig()?;
         spec.expand_trees()?;
         spec.validate()?;
         Ok(spec)
@@ -1337,7 +1355,8 @@ impl SceneSpec {
     /// The spec as JSON.
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("a scene spec always serialises")
+        serde_json::to_string_pretty(self.compact_for_serialisation().as_ref())
+            .expect("a scene spec always serialises")
     }
 
     /// The JSON Schema of the scene spec (draft 2020-12), with every field's doc string.
@@ -1485,7 +1504,7 @@ impl SceneSpec {
             }
             within(&format!("{at}.radius"), body.radius, (0.0, limits::RADIUS))?;
             if let Some(tree) = &body.tree {
-                if body.rig.is_some() || body.shape.is_some() || body.radius != 0.0 {
+                if body.shape.is_some() || body.radius != 0.0 {
                     return fail(format!(
                         "{at}.tree: a tree spec expands into `rig`; leave `rig` and `shape` out and `radius` at 0"
                     ));
@@ -1569,23 +1588,40 @@ impl SceneSpec {
         crate::folders::validate(self)
     }
 
-    /// Expands every `body.tree` ([`crate::rig::TreeRigSpec`]) into an articulated `body.rig`
-    /// and merges any derived crown/branch materials into `self.materials`.
+    fn reject_tree_with_rig(&self) -> Result<(), SpecError> {
+        for (n, body) in self.bodies.iter().enumerate() {
+            if body.tree.is_some() && body.rig.is_some() {
+                return Err(SpecError(format!(
+                    "bodies[{n}].tree: a tree spec expands into `rig`; leave `rig` and `shape` out and `radius` at 0"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Expands every unexpanded `body.tree` ([`crate::rig::TreeRigSpec`]) into an articulated
+    /// `body.rig` and merges any derived crown/branch materials into `self.materials`.
+    ///
+    /// Retains `body.tree` so [`Self::to_ron`] and [`Self::to_json`] can serialise the compact
+    /// parametric spec rather than the expanded bone list.
     ///
     /// # Errors
-    /// Returns [`SpecError`] if a body mixes `tree` with `rig`/`shape`/`radius != 0`, or if
+    /// Returns [`SpecError`] if a body mixes `tree` with `shape`/`radius != 0`, or if
     /// [`crate::rig::TreeRigSpec::generate`] fails.
     pub fn expand_trees(&mut self) -> Result<(), SpecError> {
-        if !self.bodies.iter().any(|b| b.tree.is_some()) {
+        if !self.bodies.iter().any(|b| b.tree.is_some() && b.rig.is_none()) {
             return Ok(());
         }
         let towers: Vec<[f64; 3]> = self.array.towers.iter().map(|t| t.position).collect();
         let gravity = self.array.instrument.gravity;
         for (n, body) in self.bodies.iter_mut().enumerate() {
-            let Some(mut tree) = body.tree.take() else {
+            if body.rig.is_some() {
+                continue;
+            }
+            let Some(mut tree) = body.tree.clone() else {
                 continue;
             };
-            if body.rig.is_some() || body.shape.is_some() || body.radius != 0.0 {
+            if body.shape.is_some() || body.radius != 0.0 {
                 return Err(SpecError(format!(
                     "bodies[{n}].tree: a tree spec expands into `rig`; leave `rig` and `shape` out and `radius` at 0"
                 )));
@@ -1612,8 +1648,8 @@ impl SceneSpec {
     /// # Errors
     /// What [`crate::events::resolve`] says.
     pub fn resolved(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
-        let has_trees = self.bodies.iter().any(|b| b.tree.is_some());
-        if self.events.is_empty() && !has_trees {
+        let has_unexpanded_trees = self.bodies.iter().any(|b| b.tree.is_some() && b.rig.is_none());
+        if self.events.is_empty() && !has_unexpanded_trees {
             Ok(std::borrow::Cow::Borrowed(self))
         } else {
             let mut scene =

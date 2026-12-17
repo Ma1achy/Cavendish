@@ -376,7 +376,9 @@
 # +1 quick (cav-core::clouds::tests::cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control): quick 2210 + 1 = 2211.
 # TASK-S21-37 (Cloud shadow map and aerial-perspective coupling: volumetric transmittance & D_cloud):
 # +3 quick (cav-core::clouds::tests::cs_1_..., cs_2_..., cs_3_cs_4_...): quick 2211 + 3 = 2214.
-quick 2214
+# feat/showcase-prefabs (23 human-scale prefabs, Alpine/Aegean v2.1 worlds, 100x eval_box/2D-column/LiveCut speedup):
+# +1 quick (cav-core::recipe::tests::eval_box_encloses_eval_and_is_tight_on_warped_ridged): quick 2214 + 1 = 2215.
+quick 2215
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
