@@ -312,6 +312,51 @@ impl SoundSource {
         )
     }
 
+    /// Physical rain-impact and splash [`SoundSource`] driven by the shared
+    /// [`cav_core::rain::RainSource`] (`TASK-S21-39`, `docs/research/atmosphere.md` §7) over a
+    /// horizontal collecting area `area_m2` (`m²`).
+    ///
+    /// Returns [`Generator::Silence`] with `[0.0; EAR_BANDS]` when `rain.precipitation_mm_h <= 0.0`
+    /// or `area_m2 <= 0.0`, and scales 8-octave acoustic power monotonically with the shared
+    /// Marshall–Palmer drop-impact flux and `rain.ground_wetness`.
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidBandPower`] if `area_m2` is non-finite or produces invalid
+    /// band power.
+    pub fn from_rain_source(
+        id: SourceId,
+        attachment: SourceAttachment,
+        rain: &cav_core::rain::RainSource,
+        area_m2: f64,
+        seed: u64,
+    ) -> Result<Self, AudioError> {
+        if !area_m2.is_finite() {
+            return Err(AudioError::InvalidBandPower { band: 0, watts: area_m2 });
+        }
+        if !rain.is_raining() || area_m2 <= 0.0 {
+            return Self::try_new(
+                id,
+                attachment,
+                [0.0; EAR_BANDS],
+                [0.0; INFRA_BANDS],
+                Directivity::Monopole,
+                GainLaw::GroundPlane,
+                Generator::Silence,
+            );
+        }
+        let flux = rain.acoustic_ear_flux_w_m2();
+        let ear_power = std::array::from_fn(|b| flux[b] * area_m2);
+        Self::try_new(
+            id,
+            attachment,
+            ear_power,
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::GroundPlane,
+            Generator::WhiteNoise { seed },
+        )
+    }
+
     /// Index `0 .. EAR_BANDS` of the audible octave band containing `frequency_hz`, partitioned by
     /// the geometric midpoints [`EAR_CROSSOVERS_HZ`] (comparisons only, no `log2`).
     #[must_use]

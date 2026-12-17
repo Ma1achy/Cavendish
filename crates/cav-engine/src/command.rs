@@ -500,7 +500,7 @@ pub enum ViewCommand {
         /// The pane, from 0.
         pane: usize,
         /// The look, or `None` to follow the scene's.
-        look: Option<cav_sim::look::LookSpec>,
+        look: Option<Box<cav_sim::look::LookSpec>>,
     },
     /// Hide the body of this label from every pane, or show it again (the scene tree's eye, S19).
     /// A view's: the towers still read it, and it is never undone.

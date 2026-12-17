@@ -33,7 +33,8 @@ cav <command>
   doctor                         the GPU adapters, the device, and a render self-test
   render <scene> --out <file.png> [--view iso|top|bottom|north|south|east|west]
          [--proj persp|ortho] [--style shaded|flat|xray|wireframe|paper]
-         [--size 1280x720] [--exec \"<commands>\"]
+         [--size 1280x720] [--tod sunrise|midday|sunset|dusk|night]
+         [--sun-alt <deg>] [--sun-az <deg>] [--exec \"<commands>\"]
                                  draw a scene to a PNG, with no window
   audio render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
@@ -813,9 +814,29 @@ fn bench_read_on(scene: &str, twice: bool, edit: Option<&str>, list: &str) -> Re
 }
 
 fn render(rest: &[String]) -> Result<(), String> {
-    let mut args = Args::parse(rest, &["out", "view", "proj", "style", "size", "exec"])?;
+    let mut args =
+        Args::parse(rest, &["out", "view", "proj", "style", "size", "tod", "sun-alt", "sun-az", "exec"])?;
     let out = args.option("out").ok_or("render needs --out <file.png>")?;
     let size = args.option("size").map_or(Ok([1280, 720]), |s| parse_size(&s))?;
+    let tod = args.option("tod");
+    let sun_alt = args
+        .option("sun-alt")
+        .map(|s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("--sun-alt `{s}` is not a finite angle in degrees"))
+        })
+        .transpose()?;
+    let sun_az = args
+        .option("sun-az")
+        .map(|s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("--sun-az `{s}` is not a finite angle in degrees"))
+        })
+        .transpose()?;
     let mut script = Vec::new();
     for (option, command) in [("view", "view"), ("proj", "proj"), ("style", "style")] {
         if let Some(value) = args.option(option) {
@@ -829,7 +850,13 @@ fn render(rest: &[String]) -> Result<(), String> {
     let started = std::time::Instant::now();
     let mut session = Session::new();
     session.engine.set_forward_enabled(false);
-    session.load(&scene)?;
+    if tod.is_some() || sun_alt.is_some() || sun_az.is_some() {
+        let mut spec = cav_sim::load(&scene).map_err(|e| e.0)?;
+        apply_solar_override(&mut spec, tod.as_deref(), sun_alt, sun_az)?;
+        session.engine.apply(cav_engine::Command::load(spec))?;
+    } else {
+        session.load(&scene)?;
+    }
     session.engine.run_script(&script.join("; "))?;
     let pane = session.engine.active_pane();
     let png = session.render_png(pane, size)?;
@@ -854,6 +881,35 @@ fn render(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies CLI `--tod`, `--sun-alt`, and `--sun-az` overrides onto `spec.look` (promoting a
+/// default data look to beauty so time-of-day lighting actually takes effect) and any beauty
+/// pane looks on `spec.views`.
+fn apply_solar_override(
+    spec: &mut cav_sim::SceneSpec,
+    tod: Option<&str>,
+    sun_alt: Option<f32>,
+    sun_az: Option<f32>,
+) -> Result<(), String> {
+    let mut solar = match tod {
+        Some(name) => cav_sim::look::SolarSpec::from_tod(name).ok_or_else(|| {
+            format!("unknown --tod `{name}` (expected sunrise, midday, sunset, dusk, or night)")
+        })?,
+        None => spec.look.solar.unwrap_or_else(cav_sim::look::SolarSpec::midday),
+    };
+    if let Some(alt) = sun_alt {
+        solar.sun_altitude_deg = alt;
+    }
+    if let Some(az) = sun_az {
+        solar.sun_azimuth_deg = az;
+    }
+    solar.validate().map_err(|e| format!("solar: {e}"))?;
+    if spec.look.is_data_layers() {
+        spec.look = cav_sim::look::LookSpec::beauty();
+    }
+    spec.look.solar = Some(solar);
+    spec.validate().map_err(|e| format!("scene after solar override: {e}"))
+}
+
 /// `1280x720` → `[1280, 720]`; each side from 1 to 8192.
 fn parse_size(text: &str) -> Result<[u32; 2], String> {
     let wrong = || format!("`{text}` is not a size; write it as 1280x720 (each side 1 to 8192)");
@@ -874,5 +930,24 @@ mod tests {
             let why = parse_size(bad).unwrap_err();
             assert!(why.contains("1280x720"), "`{bad}`: {why}");
         }
+    }
+
+    #[test]
+    fn solar_override_applies_tod_presets_and_sun_angles() {
+        let mut spec = cav_sim::dev::void();
+        apply_solar_override(&mut spec, Some("night"), None, None).expect("night tod");
+        assert!(!spec.look.is_data_layers());
+        let solar = spec.look.solar.expect("solar attached");
+        assert_eq!(solar.sun_altitude_deg, -24.0);
+        assert!(solar.moon_enabled);
+        assert_eq!(solar.moon_phase_deg, 35.0);
+
+        apply_solar_override(&mut spec, Some("sunset"), Some(5.0), Some(240.0)).expect("sun overrides");
+        let solar = spec.look.solar.unwrap();
+        assert_eq!(solar.sun_altitude_deg, 5.0);
+        assert_eq!(solar.sun_azimuth_deg, 240.0);
+
+        assert!(apply_solar_override(&mut spec, Some("noonish"), None, None).is_err());
+        assert!(apply_solar_override(&mut spec, None, Some(120.0), None).is_err());
     }
 }

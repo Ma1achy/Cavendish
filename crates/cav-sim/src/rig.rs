@@ -56,7 +56,7 @@ pub use sway::{
 pub use tree::{
     DEFAULT_BRANCH_COUNT, DEFAULT_BRANCH_MASS_KG, DEFAULT_BRANCH_PIECES, DEFAULT_FALLBACK_SWAY_DAMPING_RATIO,
     DEFAULT_FOLIAGE_MASS_KG, DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M, DEFAULT_NEAR_RADIUS_M, DEFAULT_STEM_MASS_KG,
-    DEFAULT_STEM_PIECES, GeneratedTreeRig, TreeMassBreakdown, TreeRigSpec,
+    DEFAULT_STEM_PIECES, GeneratedTreeRig, TreeCrownShape, TreeMassBreakdown, TreeRigSpec,
     single_material_library_tree_masses,
 };
 

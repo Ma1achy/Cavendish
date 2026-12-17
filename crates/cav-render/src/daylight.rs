@@ -162,6 +162,86 @@ impl Daylight {
         let l = self.light(normal);
         self.finish(true, std::array::from_fn(|i| albedo[i] * l[i]), distance)
     }
+
+    /// Physically couples direct solar radiance, ambient sky/ground bounce, and horizon colour
+    /// to [`cav_sim::look::SolarSpec`] using Hillaire (2020) direct solar transmittance through
+    /// `atm` (observer at sea level `10 m`).
+    ///
+    /// * Sun below `-3°`: direct solar radiance smoothly fades to `[0, 0, 0]` (`-3°..+1°` fade).
+    /// * Low positive solar angles (`+3.5°..+7°`): warm golden/amber direct sunlight from Rayleigh +
+    ///   Mie atmospheric extinction.
+    /// * Deep twilight / night (`<= -15°`): cool indigo ambient (`sky = [0.014, 0.020, 0.042]`,
+    ///   `ground = [0.006, 0.008, 0.018]`, `horizon = [0.018, 0.025, 0.052]`) so emissive
+    ///   lanterns, bloom, and volumetric haze dominate cleanly.
+    #[must_use]
+    pub fn from_solar(solar: &cav_sim::look::SolarSpec, atm: &cav_core::atmosphere::Atmosphere) -> Self {
+        let sun_direction = solar_direction(solar.sun_altitude_deg, solar.sun_azimuth_deg);
+        let alt = solar.sun_altitude_deg;
+        let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        };
+
+        // Direct solar beam: Hillaire optical depth along sun zenith cosine, fading smoothly to 0
+        // below -3 deg so twilight / night have zero hard sun cutoff.
+        let sun_fade = if alt <= -3.0 { 0.0 } else { smoothstep(-3.0, 1.0, alt) };
+        let sun_colour = if sun_fade <= 0.0 {
+            [0.0; 3]
+        } else {
+            let mu_eval = sun_direction[2].max(0.004);
+            let trans = cav_core::clouds::direct_sun_transmittance(atm, 10.0, mu_eval);
+            // Scale so clear midday (48 deg) matches Daylight::BEAUTY luminance (~[1.0, 0.91, 0.75]).
+            const DIRECT_GAIN: f32 = 1.15;
+            trans.map(|v| v * DIRECT_GAIN * sun_fade)
+        };
+
+        let day_sky = Self::BEAUTY.sky;
+        let day_ground = Self::BEAUTY.ground;
+        let day_horizon = Self::BEAUTY.horizon;
+
+        let twilight_sky = [0.055, 0.068, 0.125];
+        let twilight_ground = [0.022, 0.022, 0.032];
+        let twilight_horizon = [0.18, 0.12, 0.16];
+
+        let night_sky = [0.014, 0.020, 0.042];
+        let night_ground = [0.006, 0.008, 0.018];
+        let night_horizon = [0.018, 0.025, 0.052];
+
+        let twilight = smoothstep(-15.0, 2.0, alt);
+        let day = smoothstep(-2.0, 38.0, alt);
+
+        let sky = lerp3(lerp3(night_sky, twilight_sky, twilight), day_sky, day);
+        let ground = lerp3(lerp3(night_ground, twilight_ground, twilight), day_ground, day);
+        let horizon = lerp3(lerp3(night_horizon, twilight_horizon, twilight), day_horizon, day);
+
+        Self { sun_direction, sun_colour, sky, ground, horizon, fog_density: 0.0 }
+    }
+}
+
+/// Converts solar/lunar spherical coordinates `(altitude_deg, azimuth_deg)` in degrees into a
+/// unit vector in the world's ENU frame (`+x` East, `+y` North, `+z` Up, `azimuth_deg` clockwise
+/// from North), matching `cav_core::sky::SkyPosition`.
+#[must_use]
+pub fn solar_direction(altitude_deg: f32, azimuth_deg: f32) -> [f32; 3] {
+    let alt = altitude_deg.to_radians();
+    let az = azimuth_deg.to_radians();
+    let cos_alt = alt.cos();
+    let v = [cos_alt * az.sin(), cos_alt * az.cos(), alt.sin()];
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// Converts a user-facing phase angle `moon_phase_deg` (`0°` = full Moon, `180°` = new Moon) into
+/// geocentric solar elongation in radians (`[0, π]`, where `π` = full Moon, `0` = new Moon) as
+/// expected by [`crate::sky::MoonDisc::elongation_rad`].
+#[must_use]
+pub fn solar_moon_elongation_rad(moon_phase_deg: f32) -> f32 {
+    let wrapped = moon_phase_deg.rem_euclid(360.0);
+    let phase = if wrapped > 180.0 { 360.0 - wrapped } else { wrapped };
+    (180.0 - phase).clamp(0.0, 180.0).to_radians()
 }
 
 /// The Khronos PBR Neutral tone curve on a linear colour (see the module's step 2). Colours the
@@ -402,5 +482,47 @@ mod tests {
         let no_sun = Daylight { sun_colour: [0.0; 3], ..D };
         let gap = at(&no_sun, to_sun) - at(&no_sun, to_sun.map(|v| -v));
         assert!(gap < 0.5 * (at(&D, to_sun) - away), "{gap}");
+    }
+
+    #[test]
+    fn from_solar_couples_all_five_times_of_day_physically() {
+        use cav_core::atmosphere::Atmosphere;
+        use cav_sim::look::SolarSpec;
+
+        let atm = Atmosphere::clear_50km();
+        let lum = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+
+        let midday = Daylight::from_solar(&SolarSpec::midday(), &atm);
+        let sunrise = Daylight::from_solar(&SolarSpec::sunrise(), &atm);
+        let sunset = Daylight::from_solar(&SolarSpec::sunset(), &atm);
+        let dusk = Daylight::from_solar(&SolarSpec::dusk(), &atm);
+        let night = Daylight::from_solar(&SolarSpec::night(), &atm);
+
+        // Warm golden/amber low sun at sunrise & sunset (`R > G > B`), high crisp midday sun.
+        assert!(
+            sunrise.sun_colour[0] > sunrise.sun_colour[1] && sunrise.sun_colour[1] > sunrise.sun_colour[2]
+        );
+        assert!(sunset.sun_colour[0] > sunset.sun_colour[1] * 1.4);
+        assert!(midday.sun_colour[0] > 0.8);
+
+        // Smooth fade to zero below -3 deg (`dusk` at -4.5 deg, `night` at -24 deg).
+        assert_eq!(dusk.sun_colour, [0.0; 3]);
+        assert_eq!(night.sun_colour, [0.0; 3]);
+
+        // Exact cool indigo night ambient.
+        assert_eq!(night.sky, [0.014, 0.020, 0.042]);
+        assert!(night.sky[2] > night.sky[0] * 2.0);
+
+        // Strictly decreasing horizontal sky+sun radiance across midday > sunrise > sunset > dusk > night.
+        let up = [0.0, 0.0, 1.0];
+        let l_mid = lum(midday.light(up));
+        let l_sr = lum(sunrise.light(up));
+        let l_ss = lum(sunset.light(up));
+        let l_du = lum(dusk.light(up));
+        let l_ni = lum(night.light(up));
+        assert!(
+            l_mid > l_sr && l_sr > l_ss && l_ss > l_du && l_du > l_ni,
+            "expected monotonic drop: mid={l_mid} sr={l_sr} ss={l_ss} du={l_du} ni={l_ni}"
+        );
     }
 }

@@ -345,6 +345,9 @@ pub struct WeatherSpec {
     /// Dimensionless surface wetness fraction in `[0, 1]` (used by `S21-39` and acoustic ground).
     #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
     pub ground_wetness: f64,
+    /// Whether to render the optional spectral Mie/Airy rainbow when sunlight illuminates rain
+    /// (`S21-39`, default `false`).
+    pub rainbow: bool,
 }
 
 impl Default for WeatherSpec {
@@ -365,6 +368,7 @@ impl WeatherSpec {
             wind: None,
             precipitation_mm_h: 0.0,
             ground_wetness: 0.0,
+            rainbow: false,
         }
     }
 
@@ -379,6 +383,7 @@ impl WeatherSpec {
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 5.2 }),
             precipitation_mm_h: 0.0,
             ground_wetness: 0.0,
+            rainbow: false,
         }
     }
 
@@ -393,6 +398,7 @@ impl WeatherSpec {
             wind: None,
             precipitation_mm_h: 0.0,
             ground_wetness: 0.0,
+            rainbow: false,
         }
     }
 
@@ -407,6 +413,7 @@ impl WeatherSpec {
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 5.8 }),
             precipitation_mm_h: 0.0,
             ground_wetness: 0.15,
+            rainbow: false,
         }
     }
 
@@ -425,6 +432,7 @@ impl WeatherSpec {
             wind: None,
             precipitation_mm_h: 0.0,
             ground_wetness: 0.45,
+            rainbow: false,
         }
     }
 
@@ -440,6 +448,7 @@ impl WeatherSpec {
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 10.4 }),
             precipitation_mm_h: 18.0,
             ground_wetness: 0.85,
+            rainbow: false,
         }
     }
 
@@ -488,6 +497,42 @@ impl WeatherSpec {
         atm
     }
 
+    /// Builds the shared [`cav_core::rain::RainSource`] read by both rendering and spatial audio
+    /// (`TASK-S21-39`), resolving wind from `self.wind` or `scene_wind`.
+    #[must_use]
+    pub fn to_rain_source(&self, scene_wind: Option<&SwayWindSpec>) -> cav_core::rain::RainSource {
+        let wp = self.to_cloud_wind_profile(scene_wind);
+        let wind_en = [
+            wp.surface_direction[0] * wp.reference_speed_m_per_s,
+            wp.surface_direction[1] * wp.reference_speed_m_per_s,
+        ];
+        let scale_h = self.clouds.layer_base_m.max(cav_core::rain::RAIN_SCALE_HEIGHT_M);
+        cav_core::rain::RainSource::new(
+            self.precipitation_mm_h,
+            self.ground_wetness,
+            wind_en,
+            self.rainbow,
+            scale_h,
+        )
+    }
+
+    /// [`Self::to_atmosphere`] augmented with Marshall–Palmer raindrop optical extinction
+    /// `σ_ext,rain(R)` when `precipitation_mm_h > 0.0` (`TASK-S21-39`).
+    #[must_use]
+    pub fn to_atmosphere_with_rain(&self) -> Atmosphere {
+        let mut atm = self.to_atmosphere();
+        let rain_ext = self.to_rain_source(None).extinction_per_m();
+        if rain_ext > 0.0 {
+            let rain_s = rain_ext * cav_core::rain::RAIN_SINGLE_SCATTER_ALBEDO;
+            let rain_a = rain_ext * (1.0 - cav_core::rain::RAIN_SINGLE_SCATTER_ALBEDO);
+            for c in 0..3 {
+                atm.mie_scattering_per_m[c] += rain_s;
+                atm.mie_absorption_per_m[c] += rain_a;
+            }
+        }
+        atm
+    }
+
     /// Converts the cloud fields into [`CloudSpec`].
     #[must_use]
     pub const fn to_cloud_spec(&self) -> CloudSpec {
@@ -519,7 +564,7 @@ impl WeatherSpec {
         } else {
             format!("{v:.0} m")
         };
-        if self.clouds.coverage > 0.0 {
+        let mut out = if self.clouds.coverage > 0.0 {
             format!(
                 "weather: {}, {vis_str}, {} {:.0}%",
                 self.preset.name(),
@@ -528,7 +573,15 @@ impl WeatherSpec {
             )
         } else {
             format!("weather: {}, {vis_str}", self.preset.name())
+        };
+        if self.precipitation_mm_h > 0.0 {
+            use std::fmt::Write;
+            let _ = write!(out, ", rain {:.0} mm/h", self.precipitation_mm_h);
+            if self.rainbow {
+                out.push_str(", rainbow");
+            }
         }
+        out
     }
 
     /// Validates every field under path prefix `at` (e.g. `"look.weather"`).
@@ -778,5 +831,33 @@ mod tests {
             let err = mutated.validate("look.weather").expect_err("must refuse invalid weather");
             assert!(err.0.contains(expected), "expected `{expected}` in `{}`", err.0);
         }
+    }
+
+    /// `RAIN-1` & `RAIN-5`: `WeatherSpec::to_atmosphere_with_rain()` adds Marshall–Palmer rain
+    /// extinction within `15 %` of the analytic figure, `to_rain_source()` shares exact rain
+    /// parameters, and `rainbow` round-trips through RON/JSON.
+    #[test]
+    fn rain1_rain5_weather_rain_extinction_and_rainbow_round_trip() {
+        let mut storm = WeatherSpec::storm();
+        storm.rainbow = true;
+        assert!(storm.badge().contains("rain 18 mm/h"));
+        assert!(storm.badge().contains("rainbow"));
+
+        let ron_text = ron::to_string(&storm).expect("RON");
+        assert_eq!(ron::from_str::<WeatherSpec>(&ron_text).expect("RON decode"), storm);
+        let json_text = serde_json::to_string(&storm).expect("JSON");
+        assert_eq!(serde_json::from_str::<WeatherSpec>(&json_text).expect("JSON decode"), storm);
+
+        let rs = storm.to_rain_source(None);
+        assert_eq!(rs.precipitation_mm_h, storm.precipitation_mm_h);
+        assert_eq!(rs.ground_wetness, storm.ground_wetness);
+        assert!(rs.rainbow);
+
+        let dry_ext = storm.to_atmosphere().extinction_at_m(0.0)[1];
+        let wet_ext = storm.to_atmosphere_with_rain().extinction_at_m(0.0)[1];
+        let added = wet_ext - dry_ext;
+        let analytic = cav_core::rain::marshall_palmer_extinction_analytic_per_m(storm.precipitation_mm_h);
+        let rel_err = (added - analytic).abs() / analytic;
+        assert!(rel_err <= 0.15, "added rain ext {added:.6e} vs MP {analytic:.6e} ({:.2}%)", rel_err * 100.0);
     }
 }

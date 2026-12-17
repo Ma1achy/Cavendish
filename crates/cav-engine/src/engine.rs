@@ -1597,7 +1597,7 @@ impl Engine {
             ViewCommand::Draw { pane, draw } => self.views[pane].body_draw = draw,
             ViewCommand::LodView { pane, ref view } => self.views[pane].lod_view = view.clone(),
             ViewCommand::Seams { pane, seams } => self.views[pane].seams = seams,
-            ViewCommand::Lighting { pane, look } => self.views[pane].look = look,
+            ViewCommand::Lighting { pane, ref look } => self.views[pane].look = look.as_deref().copied(),
             ViewCommand::Hide { ref label, hidden } => {
                 for view in &mut self.views {
                     view.hidden.retain(|l| l != label);

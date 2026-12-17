@@ -44,6 +44,10 @@ struct World {
     // [1]: (dir_x, dir_y, origin_mod_x, origin_mod_y)
     // [2]: (origin_mod_z, pivot_z_world, default_height_m, inflate_m)
     wind: array<vec4<f32>, 3>,
+    // Ground wetness BRDF (`rain.rs`), all zero when dry or in the data look:
+    // x: ground_wetness in [0, 1]; y: wet diffuse albedo factor; z: specular Fresnel strength;
+    // w: 1.0 for the `DryAlbedo` failing control (`0.0` in production).
+    rain: vec4<f32>,
 };
 
 struct Slot {
@@ -131,25 +135,84 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return shade_shadowed(base, normal, 1.0);
 }
 
+const WET_WATER_F0: f32 = 0.020408;
+
+fn wet_schlick_fresnel(cos_theta: f32) -> f32 {
+    let om = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let om2 = om * om;
+    return WET_WATER_F0 + (1.0 - WET_WATER_F0) * (om2 * om2 * om);
+}
+
 // `shade` and, where the light volume is on (bind group 1, `light_fetch.wgsl`) and the draw is lit,
 // the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
-// added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
-// in metres from the target, `cell_m` the rendered cell pitch in metres. With the volume and sun
-// shadows off the result is `shade`'s, bit for bit.
+// added (TASK-S21-10). When ground wetness is active (`w.rain.x > 0.0` on upward faces), darkens
+// diffuse albedo by the stated factor and adds a water-film Fresnel + GGX specular layer
+// (`TASK-S21-39`). With the volume, sun shadows, and wetness off the result is `shade`'s, bit for bit.
 fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m: f32) -> vec3<f32> {
     let normal = axis_normal(face);
     var sun_vis = 1.0;
     if w.params.z > 0.5 && sun_shadow_is_on() {
         sun_vis = sun_shadow_visibility(pos, normal, cell_m);
     }
+    var cloud_vis = 1.0;
     if w.params.z > 0.5 && cloud_shadow_is_on() {
-        sun_vis = sun_vis * cloud_shadow_visibility(pos);
+        cloud_vis = cloud_shadow_visibility(pos);
+        sun_vis = sun_vis * cloud_vis;
     }
-    var colour = shade_ao_shadowed(base, normal, occlusion, sun_vis);
+    let face_wet = select(0.0, clamp(w.rain.x * max(normal.z, 0.0), 0.0, 1.0), w.params.z > 0.5 && w.rain.x > 0.0);
+    var eff_base = base;
+    var fresnel_v = 0.0;
+    var view_dir = -w.forward.xyz;
+    var ndv = 1.0;
+    if face_wet > 0.0 {
+        if w.rain.w < 0.5 {
+            eff_base = base * mix(1.0, w.rain.y, face_wet);
+        }
+        if w.eye.w <= 0.5 {
+            let to_eye = w.eye.xyz - pos;
+            let len_eye = length(to_eye);
+            if len_eye > 1.0e-5 {
+                view_dir = to_eye / len_eye;
+            }
+        }
+        ndv = max(dot(normal, view_dir), 1.0e-4);
+        fresnel_v = wet_schlick_fresnel(ndv);
+        eff_base = eff_base * (1.0 - face_wet * fresnel_v * w.rain.z);
+    }
+    var colour = shade_ao_shadowed(eff_base, normal, occlusion, sun_vis);
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
-        colour = colour + base * light_irradiance(pos, normal, lobe) * 0.3183099;
+        let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
+        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * (0.3183099 * lamp_scale);
+    }
+    if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
+        let refl_dir = reflect(-view_dir, normal);
+        let sky_refl = mix(w.daylight[5].xyz, w.daylight[3].xyz, clamp(refl_dir.z, 0.0, 1.0));
+        let refl_ao = select(1.0, ao_factor(clamp(occlusion, 0.0, 3.0)), w.look.x > 0.0);
+        var spec = fresnel_v * sky_refl * refl_ao;
+        let sun_dir = w.daylight[1].xyz;
+        let ndl = max(dot(normal, sun_dir), 0.0);
+        if ndl > 0.0 && sun_vis > 0.0 {
+            let half_raw = sun_dir + view_dir;
+            let half_len = length(half_raw);
+            if half_len > 1.0e-6 {
+                let half_v = half_raw / half_len;
+                let ndh = max(dot(normal, half_v), 0.0);
+                let vdh = max(dot(view_dir, half_v), 0.0);
+                let f_sun = wet_schlick_fresnel(vdh);
+                let alpha = mix(0.30, 0.06, face_wet);
+                let a2 = alpha * alpha;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (3.14159265 * max(denom * denom, 1.0e-6));
+                let vis = 1.0 / max(
+                    (ndl + sqrt(a2 + (1.0 - a2) * ndl * ndl)) * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)),
+                    1.0e-6
+                );
+                spec = spec + sun_vis * w.daylight[2].xyz * (f_sun * ndf * vis * ndl);
+            }
+        }
+        colour = colour + face_wet * w.rain.z * spec;
     }
     return colour;
 }
