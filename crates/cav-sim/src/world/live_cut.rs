@@ -290,15 +290,11 @@ impl LiveCut {
         max_duration: Option<std::time::Duration>,
     ) -> LiveRun {
         if allowance > 1 && self.bound.get() >= MAX_BRICKS_IN_A_BATCH {
-            #[cfg(not(target_arch = "wasm32"))]
-            let deadline = max_duration.map(|d| std::time::Instant::now() + d);
-            #[cfg(target_arch = "wasm32")]
-            let _ = max_duration;
+            let deadline = max_duration.map(|d| web_time::Instant::now() + d);
             let mut left = allowance;
             let mut total_built = 0u64;
             while left > 0 {
-                #[cfg(not(target_arch = "wasm32"))]
-                if total_built > 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                if total_built > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
                     break;
                 }
                 self.allowance.set(0);
