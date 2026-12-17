@@ -553,7 +553,7 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
                             let sun_face = 0.85 + 0.30 * max(dot(n_world, c2.sun_albedo.xyz), -0.5);
 
                             var bevel_ao = 1.0;
-                            if !fast_slice && alpha_face > 0.25 && c2.counts.x != 0u {
+                            if !fast_slice && alpha_face > 0.25 && c2.counts.x != 2u {
                                 var bevel = 1.0;
                                 if !prev_solid {
                                     let hit_p = vec3<f32>(
