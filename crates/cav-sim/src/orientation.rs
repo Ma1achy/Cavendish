@@ -200,9 +200,23 @@ impl Orientation {
         tip_speed_ratio * v_along / radius
     }
 
+    fn wind_spin_omega_rad_per_s(radius: f64, tip_speed_ratio: f64, wind_speed: Option<f64>) -> f64 {
+        let v = wind_speed.unwrap_or(0.0);
+        if radius.is_finite()
+            && radius > 0.0
+            && tip_speed_ratio.is_finite()
+            && tip_speed_ratio >= 0.0
+            && v.is_finite()
+            && v > 0.0
+        {
+            tip_speed_ratio * v / radius
+        } else {
+            0.0
+        }
+    }
+
     fn wind_spin_rate_hz(radius: f64, tip_speed_ratio: f64, wind_speed: Option<f64>) -> f64 {
-        let v = wind_speed.unwrap_or(0.0).max(0.0);
-        if radius > 0.0 { (tip_speed_ratio * v / radius) / std::f64::consts::TAU } else { 0.0 }
+        Self::wind_spin_omega_rad_per_s(radius, tip_speed_ratio, wind_speed) / std::f64::consts::TAU
     }
 
     /// Couples a [`Self::WindSpin`] with `wind_speed: None` to `wind` at `position` and `t`.
@@ -364,11 +378,7 @@ impl Orientation {
             Self::Fixed { .. } => Vec3::ZERO,
             Self::Spin { axis, frequency, .. } => Vec3::from_array(axis).normalised() * (tau * frequency),
             Self::WindSpin { axis, radius, tip_speed_ratio, wind_speed, .. } => {
-                let omega = if radius > 0.0 {
-                    tip_speed_ratio * wind_speed.unwrap_or(0.0).max(0.0) / radius
-                } else {
-                    0.0
-                };
+                let omega = Self::wind_spin_omega_rad_per_s(radius, tip_speed_ratio, wind_speed);
                 Vec3::from_array(axis).normalised() * omega
             }
             Self::Precession {

@@ -601,6 +601,13 @@ impl Poses {
         self.post_order(n).into_iter().filter(|&u| tracks.is_stepped(u)).collect()
     }
 
+    /// Body `n`'s resolved orientation (with [`Orientation::WindSpin`] already coupled to
+    /// `scene.wind`), or `None` when body `n` has no orientation or `n` is out of range.
+    #[must_use]
+    pub fn orientation(&self, n: usize) -> Option<&Orientation> {
+        self.orientations.get(n).and_then(Option::as_ref)
+    }
+
     /// Whether body `n` can be turned: it has an orientation, or it is in the frame of a body that
     /// can be.
     ///
