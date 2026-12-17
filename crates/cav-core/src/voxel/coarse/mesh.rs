@@ -2705,7 +2705,14 @@ impl Mesher {
                     })
                 })
             };
-            let promoted_slab_frac = |s: &Self, cell_q: [usize; 3]| -> Option<f64> {
+            let promoted_slab_frac = |s: &Self, cell_q: [usize; 3], other_z: Option<usize>| -> Option<f64> {
+                let f_cell = at(s, cell_q);
+                let z_cap_empty = |s: &Self, mut c: [usize; 3]| -> bool {
+                    other_z.is_none_or(|oz| {
+                        c[2] = oz;
+                        at(s, c) <= EDGE
+                    })
+                };
                 let mut best = None::<f64>;
                 for h_axis in 0..3 {
                     if h_axis == axis || !(1..WINDOW - 1).contains(&cell_q[h_axis]) {
@@ -2715,9 +2722,19 @@ impl Mesher {
                     q_lo[h_axis] -= 1;
                     q_hi[h_axis] += 1;
                     let (flo, fhi) = (at(s, q_lo), at(s, q_hi));
-                    if flo <= EDGE && fhi >= iso {
+                    if flo <= EDGE
+                        && fhi >= iso
+                        && fhi > f_cell + EDGE
+                        && z_cap_empty(s, q_lo)
+                        && z_cap_empty(s, q_hi)
+                    {
                         best = Some(best.map_or(fhi, |cur| cur.max(fhi)));
-                    } else if fhi <= EDGE && flo >= iso {
+                    } else if fhi <= EDGE
+                        && flo >= iso
+                        && flo > f_cell + EDGE
+                        && z_cap_empty(s, q_hi)
+                        && z_cap_empty(s, q_lo)
+                    {
                         best = Some(best.map_or(flo, |cur| cur.max(flo)));
                     }
                 }
@@ -2736,7 +2753,14 @@ impl Mesher {
                                 cell_q[2],
                             ];
                             let f_xy = at(s, in_xy);
-                            if at(s, ox) <= EDGE && at(s, oy) <= EDGE && f_xy >= iso {
+                            if at(s, ox) <= EDGE
+                                && at(s, oy) <= EDGE
+                                && f_xy >= iso
+                                && f_xy > f_cell + EDGE
+                                && z_cap_empty(s, ox)
+                                && z_cap_empty(s, oy)
+                                && z_cap_empty(s, in_xy)
+                            {
                                 best = Some(best.map_or(f_xy, |cur| cur.max(f_xy)));
                             }
                         }
@@ -2831,13 +2855,14 @@ impl Mesher {
                 // Promoted partial-thickness cliff or 2D corner cell `q1` (`f1 >= 0.5 * b`, `q` outside).
                 t = clamp_t(1.5 - (f0 + f1) / b);
                 wall_dir = -2;
-            } else if in0 && f0 < iso {
-                if let Some(f_slab) = promoted_slab_frac(self, q) {
-                    t = clamp_t((iso - f_slab) / (f1 - f_slab));
-                }
+            } else if in0
+                && (f0 < iso || (axis == 2 && f0 < 1.0 - EDGE && a <= EDGE && f1 <= EDGE))
+                && let Some(f_slab) = promoted_slab_frac(self, q, (f0 >= iso).then_some(q1[2]))
+            {
+                t = clamp_t((iso - f_slab) / (f1 - f_slab));
             } else if in1
-                && f1 < iso
-                && let Some(f_slab) = promoted_slab_frac(self, q1)
+                && (f1 < iso || (axis == 2 && f1 < 1.0 - EDGE && b <= EDGE && f0 <= EDGE))
+                && let Some(f_slab) = promoted_slab_frac(self, q1, (f1 >= iso).then_some(q[2]))
             {
                 t = clamp_t((iso - f0) / (f_slab - f0));
             }

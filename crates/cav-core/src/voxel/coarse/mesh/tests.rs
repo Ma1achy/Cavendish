@@ -1388,4 +1388,33 @@ fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bev
             );
         }
     }
+
+    // Single-cell-thick slab (`z ∈ [15.03, 15.73]`, `z_fill = 0.70`, `x_wall = 18.75` -> `f0 = 0.525 >= 0.50`,
+    // matching `stress-1e10` L5 under 65° oblique `DIVE_TURN` Frame 73): `axis == 2` cliff-rim roof crossing
+    // uses inland slab thickness `f_slab = 0.70` so the rim roof does not droop below the inland roof, while
+    // `exact_columns = false` droops the rim roof by `> 0.20` cell.
+    let mut one_cell = CoarseBrick::empty(3, ChunkKey::new(0, 0, 0));
+    for y in 4..=18 {
+        let yf = if y == 18 { 0.75 } else { 1.0 };
+        for x in 4..=18 {
+            let xf = if x == 18 { 0.75 } else { 1.0 };
+            let i = index([x, y, 15]);
+            one_cell.fraction[i] = (xf * yf * 0.70) as f32;
+            one_cell.mass[i] = f64::from(one_cell.fraction[i]);
+        }
+    }
+    let exact_1c = mesh_alone(&one_cell);
+    let mut rough_m = Mesher::new();
+    rough_m.exact_columns = false;
+    let rough_1c = rough_m.mesh(&Neighbourhood::alone(&one_cell), &COLOURS);
+    let roof_z_at = |m: &SurfaceMesh, cx: i8| -> f64 {
+        f64::from(m.vertices.iter().find(|v| v.cell == [cx, 10, 15]).expect("roof vertex").position[2])
+    };
+    let exact_droop = (roof_z_at(&exact_1c, 12) - roof_z_at(&exact_1c, 18)).abs();
+    let rough_droop = roof_z_at(&rough_1c, 12) - roof_z_at(&rough_1c, 18);
+    assert!(exact_droop <= 0.02, "1-cell slab cliff rim drooped in z by {exact_droop:.4} cell");
+    assert!(
+        rough_droop > 0.20,
+        "control: exact_columns=false must droop 1-cell slab cliff rim in z by > 0.20 cell (got {rough_droop:.4})"
+    );
 }
