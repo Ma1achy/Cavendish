@@ -29,7 +29,7 @@ use cav_render::daylight::{Daylight, tone};
 use cav_render::light_volume::LightVolume;
 use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, SkyCamera};
 use cav_render::{Camera, Frame, PaneTarget, Renderer};
-use cav_sim::look::LookSpec;
+use cav_sim::look::{BloomSpec, LookSpec, PostSpec};
 use cav_sim::weather::WeatherSpec;
 use cav_sim::world::World;
 use cav_sim::world::clipmap::{WorldFrame, ring};
@@ -944,6 +944,16 @@ fn gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap() {
     let atm_clear = cav_core::atmosphere::Atmosphere::clear_50km();
     let wind = CloudWindProfile::calm();
 
+    let mut top_view = ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+    top_view.target = [8.0, 8.0, 0.25]; // Dead-centre of [0, 16) texel (0, 0) away from 0.0 floor seam
+    top_view.distance = 70.0; // Covers [-14, +30] Y so all ix,iy in -1..=1 fall inside viewport & ground
+    top_view.look = Some(look_ground_clouds);
+
+    let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
+    let cam = Camera::for_scene(&top_view, aspect, &scene, true);
+    let cam_xy = [cam.origin.x + cam.eye.x, cam.origin.y + cam.eye.y];
+    let cam_target = cam.origin.to_array();
+
     let mut chosen: Option<(CloudSpec, CloudShadowMapCpu, [f32; 3], f32)> = None;
     'seed_search: for seed in 1..=32u64 {
         let mut try_spec = spec;
@@ -953,20 +963,20 @@ fn gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap() {
             &wind,
             &atm_clear,
             Time::ZERO,
-            [0.0, 0.0],
+            cam_xy,
             1.6,
             sun_45,
             1.0,
             CloudControl::None,
         );
-        let map_try =
-            CloudShadowMapCpu::build(&try_spec, &c2_try, [0.0, 0.0], [0.0, 0.0, 0.25], CloudControl::None);
-        for iy in -2..=1 {
-            for ix in -2..=1 {
+        let map_try = CloudShadowMapCpu::build(&try_spec, &c2_try, cam_xy, cam_target, CloudControl::None);
+        for iy in -1..=1 {
+            for ix in -1..=1 {
                 let wx = ix as f32 * 16.0 + 8.0;
                 let wy = iy as f32 * 16.0 + 8.0;
-                let tau_256 = map_try.trace_sun_tau(&c2_try, [wx, wy, 0.25], 256);
-                let tau_map = map_try.trace_sun_tau(&c2_try, [wx, wy, 0.25], CLOUD_SHADOW_MAP_STEPS);
+                let p_rel = [wx - cam_target[0] as f32, wy - cam_target[1] as f32, 0.0];
+                let tau_256 = map_try.trace_sun_tau(&c2_try, p_rel, 256);
+                let tau_map = map_try.trace_sun_tau(&c2_try, p_rel, CLOUD_SHADOW_MAP_STEPS);
                 if (0.25..=2.2).contains(&tau_256) && (tau_256 - tau_map).abs() <= 0.01 {
                     chosen = Some((try_spec, map_try, [wx, wy, 0.25], tau_256));
                     break 'seed_search;
@@ -976,11 +986,6 @@ fn gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap() {
     }
     let (spec, map_ref, pt, tau_pt) =
         chosen.expect("must find smooth mid-tau cumulus point over ground patch");
-
-    let mut top_view = ViewSpec::framing(&scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
-    top_view.target = [0.0, 0.0, 0.25];
-    top_view.distance = 40.0;
-    top_view.look = Some(look_ground_clouds);
 
     let renderer = Renderer::new(&gpu);
     renderer.world_parts().1.lock().unwrap().daylight = dl;
@@ -1006,9 +1011,9 @@ fn gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap() {
     }
     assert!(max_tex_diff <= 0.01, "GPU vs CPU shadow map texel diff {max_tex_diff:.5} > 0.01");
 
-    // Sub-texel camera movement (< texel_m = 8 m) keeps the world-snapped shadow map identical.
+    // Sub-texel camera movement (< texel_m = 16 m, within [0, 16) cell) keeps the world-snapped shadow map identical.
     let mut sub_view = top_view.clone();
-    sub_view.target = [3.0, 2.5, 0.25];
+    sub_view.target = [11.0, 10.5, 0.25];
     let _ = render_at_time(&gpu, &renderer, &scene, Some(&wf), &sub_view, Time::ZERO);
     let gpu_map_sub = renderer
         .clouds_gpu()
@@ -1020,8 +1025,6 @@ fn gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap() {
     assert_eq!(gpu_map, gpu_map_sub, "sub-texel camera movement must cause zero texel crawl");
 
     // Ground pixel at `pt` receives exp(-tau_pt) of direct sun within 2 sRGB codes.
-    let aspect = f64::from(SIZE[0]) / f64::from(SIZE[1]);
-    let cam = Camera::for_scene(&top_view, aspect, &scene, true);
     let p_rel = cav_core::Vec3::new(f64::from(pt[0]), f64::from(pt[1]), f64::from(pt[2])) - cam.origin;
     let clip = cam.view_proj.transform(p_rel);
     let px = (((clip[0] / clip[3]) * 0.5 + 0.5) * f64::from(SIZE[0])).round() as u32;
@@ -1122,7 +1125,7 @@ fn gpu_cs_3_no_double_darkening_lamp_invariance_and_flicker_control() {
     top_view.distance = 24.0;
     top_view.look = Some(look_both);
 
-    let lamp_vol = build_test_lamp_volume(&gpu, 0.25, [0, 16, 12], [18.0, 16.0, 12.0]);
+    let lamp_vol = build_test_lamp_volume(&gpu, 0.25, [0, 16, 5], [240.0, 180.0, 80.0]);
     let wind_spec =
         WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 14.0, 10.0, 0.10).expect("valid wind");
     let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
@@ -1227,28 +1230,41 @@ fn gpu_cs_3_no_double_darkening_lamp_invariance_and_flicker_control() {
 fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     let gpu = Gpu::new().expect("GPU adapter");
     let sky_scene = empty_sky_scene();
-    let sun_30 = sun_at(30.0, 210.0);
 
-    // 1. CS-4: Horizon cloud behind dense foreground fog (`fog_density = 0.0020`, V ~ 2 km).
-    //    With aerial coupling ON, cloud brightness stays <= fog/sky brightness + 2 %.
-    //    With DisableAerialPerspective, the cloud is brighter than the fog in front of it!
+    // 1. CS-4: Sunward low-elevation cirrus/thin clouds behind dense foreground fog
+    //    (`fog_density = 0.0020`, V ~ 2 km). Looking North (`NamedView::South`, `yaw = -90`,
+    //    `pitch = -3`, toward sun azimuth `az = 0°, elev = 28°`) puts sunlit forward-scattering
+    //    clouds at `altitude = 600 m` across `D_cloud ≈ 6..35 km` (`py = 75..105`, `+5.9°..+0.1°`)
+    //    in HDR linear Eq. 22 compositing (`bloom = 0.0`). With aerial coupling ON, cloud luminance
+    //    attenuates cleanly into foreground fog (`<= fog_luminance + 2 %`). With
+    //    `DisableAerialPerspective`, the unattenuated sunlit cloud shines `> 15 %` brighter than fog!
+    let sun_low = sun_at(28.0, 0.0);
     let mut view_horiz =
         ViewSpec::framing(&sky_scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    view_horiz.yaw = 210.0;
-    view_horiz.pitch = -5.0;
-    view_horiz.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    view_horiz.yaw = -90.0;
+    view_horiz.pitch = -3.0;
+    view_horiz.look = Some(LookSpec {
+        post: Some(PostSpec {
+            exposure_ev: 0.001,
+            bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
+            ..PostSpec::beauty()
+        }),
+        ..LookSpec::beauty()
+    });
 
     let view_fog_only =
         ViewSpec { look: Some(LookSpec { clouds: false, ..view_horiz.look.unwrap() }), ..view_horiz.clone() };
     let renderer_fog = Renderer::new(&gpu);
     renderer_fog.world_parts().1.lock().unwrap().daylight =
-        Daylight { sun_direction: sun_30, fog_density: 0.0020, ..Daylight::BEAUTY };
+        Daylight { sun_direction: sun_low, fog_density: 0.0020, ..Daylight::BEAUTY };
     let rgba_fog_only = render_at_time(&gpu, &renderer_fog, &sky_scene, None, &view_fog_only, Time::ZERO);
 
+    let cirrus_low =
+        CloudSpec { altitude_m: 600.0, thickness_m: 500.0, coverage: 0.85, ..CloudSpec::breezy_cirrus() };
     {
         let mut cg = renderer_fog.clouds_gpu().lock().unwrap();
         cg.rung = CloudRung::VolumetricC2;
-        cg.spec = CloudSpec::overcast_stratus();
+        cg.spec = cirrus_low;
     }
     let rgba_coupled = render_at_time(&gpu, &renderer_fog, &sky_scene, None, &view_horiz, Time::ZERO);
 
@@ -1264,10 +1280,9 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     };
     let mut max_coupled_excess = 0.0_f32;
     let mut max_uncoupled_excess = 0.0_f32;
-    for gy in 1..4u32 {
+    for py in (75..=105u32).step_by(5) {
         for gx in 1..15u32 {
             let px = gx * 20;
-            let py = gy * 15; // upper sky band where horizon clouds sit behind > 5 km of fog
             let lf = luma(pixel_rgb(&rgba_fog_only, SIZE[0], px, py));
             let lc = luma(pixel_rgb(&rgba_coupled, SIZE[0], px, py));
             let lu = luma(pixel_rgb(&rgba_uncoupled, SIZE[0], px, py));

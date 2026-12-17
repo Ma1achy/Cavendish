@@ -3224,8 +3224,8 @@ mod tests {
             max_rel_err * 100.0
         );
 
-        // Verify a 4096 m domain fair-weather cumulus point exists where 64-step & 256-step agree
-        // within 0.01 (used by `gpu_cs_1_cs_2`).
+        // Verify a 4096 m domain fair-weather cumulus point exists in [-8, +24] m where 64-step &
+        // 256-step agree within 0.01 (used by `gpu_cs_1_cs_2`).
         let mut gpu_probe_spec = CloudSpec::fair_weather_cumulus();
         gpu_probe_spec.domain_size_m = 4_096.0;
         gpu_probe_spec.thickness_m = 280.0;
@@ -3238,7 +3238,7 @@ mod tests {
                 &wind,
                 &atm,
                 Time::ZERO,
-                [0.0, 0.0],
+                [8.0, 8.0],
                 1.6,
                 sun,
                 1.0,
@@ -3247,12 +3247,12 @@ mod tests {
             let map_p = CloudShadowMapCpu::build(
                 &gpu_probe_spec,
                 &c2_p,
-                [0.0, 0.0],
-                [0.0, 0.0, 0.25],
+                [8.0, 8.0],
+                [8.0, 8.0, 0.25],
                 CloudControl::None,
             );
-            for iy in -2..=1 {
-                for ix in -2..=1 {
+            for iy in -1..=1 {
+                for ix in -1..=1 {
                     let wx = ix as f32 * 16.0 + 8.0;
                     let wy = iy as f32 * 16.0 + 8.0;
                     let t256 = map_p.trace_sun_tau(&c2_p, [wx, wy, 0.25], 256);
@@ -3264,7 +3264,7 @@ mod tests {
                 }
             }
         }
-        assert!(found_probe, "expected a smooth mid-tau cumulus point in [-24, +24] m for GPU test");
+        assert!(found_probe, "expected a smooth mid-tau cumulus point in [-8, +24] m for GPU test");
 
         // Paired failing control: IgnoreSunElevation drops shadow straight down instead of along sun_dir.
         let map_bad = CloudShadowMapCpu::build(
