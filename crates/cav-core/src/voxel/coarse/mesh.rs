@@ -2515,6 +2515,44 @@ impl Mesher {
                                 }
                             }
                         }
+                        if !hit {
+                            // 2D horizontal cliff corner (`x_fill >= 0.5` and `y_fill >= 0.5` meeting at
+                            // an outer vertical corner): `f = x_fill * y_fill * z_fill` can drop to
+                            // `[0.125, 0.5)` even when both adjacent cliff edges are `>= 50 %` inside.
+                            // Reads only immutable `±1` window offsets, so 0 cascading and face-invariant.
+                            let (stx, sty, stz) = (stride[0] as isize, stride[1] as isize, stride[2]);
+                            let col_empty = |c: usize| -> bool {
+                                f64::from(self.fraction[c]) <= EDGE
+                                    && f64::from(self.fraction[c - stz]) <= EDGE
+                                    && f64::from(self.fraction[c + stz]) <= EDGE
+                            };
+                            'corners: for sx in [-1_isize, 1] {
+                                for sy in [-1_isize, 1] {
+                                    let base = idx as isize;
+                                    let in_x = (base - sx * stx) as usize;
+                                    let out_x = (base + sx * stx) as usize;
+                                    let in_y = (base - sy * sty) as usize;
+                                    let out_y = (base + sy * sty) as usize;
+                                    let in_xy = (base - sx * stx - sy * sty) as usize;
+                                    let out_xy = (base + sx * stx + sy * sty) as usize;
+                                    if !col_empty(out_x) || !col_empty(out_y) || !col_empty(out_xy) {
+                                        continue;
+                                    }
+                                    let f_xy = f64::from(self.fraction[in_xy]);
+                                    let f_x = f64::from(self.fraction[in_x]);
+                                    let f_y = f64::from(self.fraction[in_y]);
+                                    if f_xy >= iso
+                                        && f_x >= iso * f_xy
+                                        && f_y >= iso * f_xy
+                                        && f >= iso * f_x
+                                        && f >= iso * f_y
+                                    {
+                                        hit = true;
+                                        break 'corners;
+                                    }
+                                }
+                            }
+                        }
                         if hit {
                             promote.push(idx);
                         }
@@ -2683,20 +2721,47 @@ impl Mesher {
                         best = Some(best.map_or(flo, |cur| cur.max(flo)));
                     }
                 }
+                if best.is_none()
+                    && axis == 2
+                    && (1..WINDOW - 1).contains(&cell_q[0])
+                    && (1..WINDOW - 1).contains(&cell_q[1])
+                {
+                    for sx in [-1_isize, 1] {
+                        for sy in [-1_isize, 1] {
+                            let ox = [(cell_q[0] as isize + sx) as usize, cell_q[1], cell_q[2]];
+                            let oy = [cell_q[0], (cell_q[1] as isize + sy) as usize, cell_q[2]];
+                            let in_xy = [
+                                (cell_q[0] as isize - sx) as usize,
+                                (cell_q[1] as isize - sy) as usize,
+                                cell_q[2],
+                            ];
+                            let f_xy = at(s, in_xy);
+                            if at(s, ox) <= EDGE && at(s, oy) <= EDGE && f_xy >= iso {
+                                best = Some(best.map_or(f_xy, |cur| cur.max(f_xy)));
+                            }
+                        }
+                    }
+                }
                 best
             };
             let sum = a + f0 + f1 + b;
             if in0 && f0 >= iso && a >= 1.0 - EDGE && b <= EDGE {
                 // Matter below: its surface is `sum` above the start of cell `q − 1`; `t` from `q`'s centre.
                 t = clamp_t(sum - 1.5);
-                if axis != 2 && (a - f0).abs() <= 0.05 && is_cliff_out(self, 0, 2) {
-                    wall_dir = 1;
+                if axis != 2
+                    && (((a - f0).abs() <= 0.05 && is_cliff_out(self, 0, 2))
+                        || (f1 <= EDGE && is_cliff_out(self, -1, 1)))
+                {
+                    wall_dir = 2;
                 }
             } else if in1 && f1 >= iso && a <= EDGE && b >= 1.0 - EDGE {
                 // Matter above: the surface is `sum` below the end of cell `q + 2`.
                 t = clamp_t(2.5 - sum);
-                if axis != 2 && (b - f1).abs() <= 0.05 && is_cliff_out(self, 1, -1) {
-                    wall_dir = -1;
+                if axis != 2
+                    && (((b - f1).abs() <= 0.05 && is_cliff_out(self, 1, -1))
+                        || (f0 <= EDGE && is_cliff_out(self, 2, 0)))
+                {
+                    wall_dir = -2;
                 }
             } else if in0
                 && f0 >= iso
@@ -2748,20 +2813,22 @@ impl Mesher {
                 wall_dir = -2;
             } else if in0
                 && f0 < iso
-                && (iso..1.0 - EDGE).contains(&a)
+                && (0.25 * iso..1.0 - EDGE).contains(&a)
+                && f0 >= 0.95 * iso * a
                 && f1 <= EDGE
                 && is_cliff_out(self, -1, 1)
             {
-                // Promoted partial-thickness cliff cell `q` (`f0 >= 0.5 * a`, `q1` outside the cliff).
+                // Promoted partial-thickness cliff or 2D corner cell `q` (`f0 >= 0.5 * a`, `q1` outside).
                 t = clamp_t((f0 + f1) / a - 0.5);
                 wall_dir = 2;
             } else if in1
                 && f1 < iso
-                && (iso..1.0 - EDGE).contains(&b)
+                && (0.25 * iso..1.0 - EDGE).contains(&b)
+                && f1 >= 0.95 * iso * b
                 && f0 <= EDGE
                 && is_cliff_out(self, 2, 0)
             {
-                // Promoted partial-thickness cliff cell `q1` (`f1 >= 0.5 * b`, `q` outside the cliff).
+                // Promoted partial-thickness cliff or 2D corner cell `q1` (`f1 >= 0.5 * b`, `q` outside).
                 t = clamp_t(1.5 - (f0 + f1) / b);
                 wall_dir = -2;
             } else if in0 && f0 < iso {

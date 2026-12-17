@@ -127,20 +127,24 @@ pub const MAX_WORLD_QUADS: usize = MAX_WORLD_VERTICES / 2;
 /// demand up to [`MAX_SURFACE_VERTICES`].
 pub const INITIAL_SURFACE_VERTICES: usize = 65_536;
 /// Maximum smooth coarse surface vertex capacity (`3,047,424 * 44 B = 127.875 MiB <= 128 MiB`
-/// WebGPU storage binding limit; `744` `4,096`-vertex buddy blocks).
+/// WebGPU storage binding limit).
 pub const MAX_SURFACE_VERTICES: usize = 744 * 4096;
 /// Initial smooth coarse surface index capacity (`393,216 * 4 B = 1.5 MiB`), grown by `2×` on
 /// demand up to [`MAX_SURFACE_INDICES`].
 pub const INITIAL_SURFACE_INDICES: usize = 393_216;
-/// Maximum smooth coarse surface index capacity (`12,582,912 * 4 B = 48 MiB <= 128 MiB` WebGPU
+/// Maximum smooth coarse surface index capacity (`33,554,432 * 4 B = 128 MiB <= 128 MiB` WebGPU
 /// storage binding limit).
-pub const MAX_SURFACE_INDICES: usize = 12 << 20;
+pub const MAX_SURFACE_INDICES: usize = 32 << 20;
 /// Bytes per GPU-packed smooth surface vertex (`11 * u32 = 44 B`).
 const SURFACE_VERTEX_BYTES: usize = cav_core::voxel::coarse::mesh::GPU_PACKED_WORDS * 4;
 const _: () = assert!(SURFACE_VERTEX_BYTES == 44, "GPU_PACKED_WORDS is 11 u32 words (44 B)");
 const _: () = assert!(
     MAX_SURFACE_VERTICES * SURFACE_VERTEX_BYTES <= (128 << 20),
     "MAX_SURFACE_VERTICES fits in WebGPU 128 MiB max_storage_buffer_binding_size"
+);
+const _: () = assert!(
+    MAX_SURFACE_INDICES * size_of::<u32>() <= (128 << 20),
+    "MAX_SURFACE_INDICES fits in WebGPU 128 MiB max_storage_buffer_binding_size"
 );
 /// The most chunk meshes made in one frame of a window (a picture taken once makes them all).
 pub const MAX_MESHES_PER_DRAW: usize = 96;
@@ -408,6 +412,61 @@ impl QuadArena {
         } else {
             self.class_list(class).insert(at);
         }
+    }
+}
+
+/// Coalescing `64`-element-aligned interval allocator for `SurfaceArena` vertex and index storage
+/// buffers (`TASK-S25-59`), avoiding power-of-two `2,178 -> 4,096` buddy rounding waste so full
+/// `885+`-surface `town` cuts fit comfortably inside WebGPU's `128 MiB` storage binding limit.
+#[derive(Clone, Debug, Default)]
+struct RangeArena {
+    top: u32,
+    free: std::collections::BTreeMap<u32, u32>,
+}
+
+impl RangeArena {
+    const ALIGN: u32 = 64;
+
+    fn take(&mut self, count: u32, capacity: u32) -> Option<(u32, u32)> {
+        let need = count.max(1).div_ceil(Self::ALIGN).checked_mul(Self::ALIGN)?;
+        if let Some((&at, &len)) = self.free.iter().find(|&(_, &len)| len >= need) {
+            self.free.remove(&at);
+            if len > need {
+                self.free.insert(at + need, len - need);
+            }
+            return Some((at, need));
+        }
+        if self.top.checked_add(need)? > capacity {
+            return None;
+        }
+        let at = self.top;
+        self.top += need;
+        Some((at, need))
+    }
+
+    fn give(&mut self, (mut at, mut len): (u32, u32)) {
+        if len == 0 {
+            return;
+        }
+        if let Some((&prev_at, &prev_len)) = self.free.range(..=at).next_back()
+            && prev_at + prev_len == at
+        {
+            self.free.remove(&prev_at);
+            at = prev_at;
+            len += prev_len;
+        }
+        if let Some(next_len) = self.free.remove(&(at + len)) {
+            len += next_len;
+        }
+        if at + len == self.top {
+            self.top = at;
+        } else {
+            self.free.insert(at, len);
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        cav_prof::memory::btreemap_heap_bytes::<u32, u32>(self.free.len())
     }
 }
 
@@ -1923,10 +1982,10 @@ struct GpuSurface {
     /// Per-item vertex (`48 B/vert`: 11 packed words + `slot`) and index (`u32`) buffers for
     /// [`WorldGpu::per_chunk_draw`].
     buffers: Option<(crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer)>,
-    /// Buddy block `(vert_base, class)` in `surface_verts_buf` (`44 B/vert`).
-    vert_block: Option<(u32, u8)>,
-    /// Buddy block `(idx_base, class)` in `surface_indices_buf` (`4 B/index`).
-    idx_block: Option<(u32, u8)>,
+    /// Allocated range `(vert_base, len)` in `surface_verts_buf` (`44 B/vert`).
+    vert_block: Option<(u32, u32)>,
+    /// Allocated range `(idx_base, len)` in `surface_indices_buf` (`4 B/index`).
+    idx_block: Option<(u32, u32)>,
     /// Active index count (`0` when empty, `u32::MAX` before first upload).
     count: u32,
     source: Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>,
@@ -2468,14 +2527,14 @@ pub struct WorldGpu {
     /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
     arena: Option<crate::tracked::TrackedBuffer>,
     quads: QuadArena,
-    /// Grow-on-demand smooth coarse surface vertex storage buffer (`36 B/vert`, `@binding(7)`).
+    /// Grow-on-demand smooth coarse surface vertex storage buffer (`44 B/vert`, `@binding(7)`).
     surface_verts_buf: Option<crate::tracked::TrackedBuffer>,
     surface_verts_cap: u32,
-    surface_vert_arena: QuadArena,
+    surface_vert_arena: RangeArena,
     /// Grow-on-demand smooth coarse surface index storage buffer (`4 B/index`, `@binding(8)`).
     surface_indices_buf: Option<crate::tracked::TrackedBuffer>,
     surface_indices_cap: u32,
-    surface_idx_arena: QuadArena,
+    surface_idx_arena: RangeArena,
     /// The buffers written each frame and their bind groups.
     persistent: Option<Persistent>,
     /// What the frame looked like when it last had nothing to mesh (a fingerprint of its resident
@@ -2850,8 +2909,8 @@ impl WorldGpu {
                 + a.free.iter().map(|s| btreemap_heap_bytes::<u32, ()>(s.len())).sum::<usize>()
         };
         let quad_arena_bytes = arena_bytes(&self.quads)
-            + arena_bytes(&self.surface_vert_arena)
-            + arena_bytes(&self.surface_idx_arena);
+            + self.surface_vert_arena.heap_bytes()
+            + self.surface_idx_arena.heap_bytes();
         let full_bytes = self.full.as_ref().map_or(0, |(_, notes)| {
             notes.capacity() * size_of::<String>() + notes.iter().map(String::capacity).sum::<usize>()
         });
@@ -8834,5 +8893,52 @@ mod tests {
             !visible(&planes, lo, side),
             "control: unexpanded L0 box at [-35.6, -3.6] must be culled by x >= 0"
         );
+    }
+
+    #[test]
+    fn range_arena_packs_without_power_of_two_waste_and_coalesces_freed_blocks() {
+        // `town` settled at 150 m holds 885 resident dual-faced `SurfaceMesh`es (~2,200 verts each):
+        // `RangeArena` (64-element granularity) fits all 885 inside `MAX_SURFACE_VERTICES` (`3,047,424`,
+        // `127.875 MiB <= 128 MiB` WebGPU storage binding limit) with > 1,000,000 vertices to spare,
+        // whereas power-of-two `QuadArena` (single-variable failing control) rounds `2,200 -> 4,096`
+        // (`885 * 4,096 = 3,624,960 > MAX_SURFACE_VERTICES`) and overflows around surface #745.
+        let cap = MAX_SURFACE_VERTICES as u32;
+        let mut range = RangeArena::default();
+        let mut buddy = QuadArena::default();
+        let mut blocks = Vec::with_capacity(885);
+        let mut buddy_succeeded = 0usize;
+        for _ in 0..885 {
+            blocks.push(range.take(2_200, cap).expect("RangeArena must fit all 885 dual-faced surfaces"));
+            if buddy.take(2_200, cap).is_some() {
+                buddy_succeeded += 1;
+            }
+        }
+        assert!(range.top <= 2_100_000, "885 * 2240 = 1,982,400 <= 2.1M (got {})", range.top);
+        assert!(
+            buddy_succeeded < 885,
+            "control: power-of-two QuadArena rounding 2,200 -> 4,096 must overflow MAX_SURFACE_VERTICES before 885"
+        );
+
+        // Freeing every even block, reusing gaps for 1,100-vert surfaces, and freeing all must coalesce
+        // back to `top == 0` and `free.is_empty()` without fragmentation.
+        let mut odd_blocks = Vec::new();
+        for (i, blk) in blocks.into_iter().enumerate() {
+            if i % 2 == 0 {
+                range.give(blk);
+            } else {
+                odd_blocks.push(blk);
+            }
+        }
+        let prev_top = range.top;
+        let mut reused = Vec::new();
+        for _ in 0..400 {
+            reused.push(range.take(1_100, cap).expect("must reuse freed intervals without growing top"));
+        }
+        assert_eq!(range.top, prev_top, "first-fit interval reuse must not bump top");
+        for blk in odd_blocks.into_iter().chain(reused) {
+            range.give(blk);
+        }
+        assert_eq!(range.top, 0, "coalescing all freed intervals must lower top back to 0");
+        assert!(range.free.is_empty(), "empty RangeArena must hold 0 free-list entries");
     }
 }
