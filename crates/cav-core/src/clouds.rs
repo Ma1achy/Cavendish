@@ -3152,10 +3152,10 @@ mod tests {
             let mut sum_t_ref = 0.0_f64;
             let mut sq_err = 0.0_f64;
             let mut sq_ref = 0.0_f64;
-            for iy in 0..8u32 {
-                let elev = (8.0 + f64::from(iy) * 8.0).to_radians();
-                for ix in 0..16u32 {
-                    let az = (f64::from(ix) * 22.5 + 7.0).to_radians();
+            for iy in 0..24u32 {
+                let elev = (6.0 + f64::from(iy) * 3.0).to_radians();
+                for ix in 0..48u32 {
+                    let az = (f64::from(ix) * 7.5 + 3.5).to_radians();
                     let rd =
                         [(elev.cos() * az.sin()) as f32, (elev.cos() * az.cos()) as f32, elev.sin() as f32];
                     let s_dome = dome_16.sample_dir(rd);
@@ -3175,7 +3175,7 @@ mod tests {
                 }
             }
             let mean_lum_err = ((sum_dome - sum_ref) / sum_ref.max(1.0e-6)).abs();
-            let n_rays = (8 * 16) as f64;
+            let n_rays = (24 * 48) as f64;
             let mean_t_dome = sum_t_dome / n_rays;
             let mean_t_ref = sum_t_ref / n_rays;
             let abs_t_err = (mean_t_dome - mean_t_ref).abs();
@@ -3208,8 +3208,9 @@ mod tests {
 
         // CD-3: 5 m pan with quantized anchor threshold vs DisableDomeRemarch frozen anchor.
         let mut low_cu = CloudSpec::fair_weather_cumulus();
-        low_cu.altitude_m = 150.0;
-        low_cu.thickness_m = 250.0;
+        low_cu.altitude_m = 120.0;
+        low_cu.thickness_m = 200.0;
+        low_cu.domain_size_m = 400.0;
         low_cu.coverage = 0.70;
         let threshold = cloud_dome_remarch_threshold_m(low_cu.altitude_m);
         let (anchor_5m, _) = cloud_dome_quantize_anchor([5.0, 0.0], 1.6, low_cu.altitude_m);
