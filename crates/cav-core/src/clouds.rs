@@ -3380,5 +3380,32 @@ mod tests {
             uncoupled[0],
             fog_col[0]
         );
+
+        // Cross-check the GPU CS-4 configuration (`V ~ 2.2 km` fog, sunward 2 km altitude cirrus):
+        // Verify that sunlight penetrating to cloud altitude (2.25 km) gives strong uncoupled cloud
+        // brightness while observer-to-cloud fog path transmittance t_air(D_cloud) drops to < 1e-3.
+        let atm_fog = atm.with_fog_density(0.0018);
+        let sun_30 = sun_at(30.0, 0.0);
+        let t_sun_cloud = direct_sun_transmittance(&atm_fog, 2_250.0, sun_30[2]);
+        assert!(
+            t_sun_cloud[1] > 0.40,
+            "sun at 30 deg must strongly illuminate 2.25 km cloud above ground fog (T_sun={:.3})",
+            t_sun_cloud[1]
+        );
+        let mut tau_fog_path = 0.0_f64;
+        let sin_el = 7.0_f64.to_radians().sin();
+        let d_cloud_7deg = 2_000.0 / sin_el;
+        let steps = 64u32;
+        let ds = d_cloud_7deg / f64::from(steps);
+        for s in 0..steps {
+            let d = (f64::from(s) + 0.5) * ds;
+            let h = d * sin_el;
+            tau_fog_path += atm_fog.extinction_at_m(h)[1] * ds;
+        }
+        let t_air_7deg = (-tau_fog_path).exp();
+        assert!(
+            t_air_7deg < 1.0e-3,
+            "observer-to-cloud fog transmittance at 7 deg must be < 1e-3 (got {t_air_7deg:.3e})"
+        );
     }
 }

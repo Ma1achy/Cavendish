@@ -1231,18 +1231,19 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     let gpu = Gpu::new().expect("GPU adapter");
     let sky_scene = empty_sky_scene();
 
-    // 1. CS-4: Sunward low-elevation cirrus/thin clouds behind dense foreground fog
-    //    (`fog_density = 0.0020`, V ~ 2 km). Looking North (`NamedView::South`, `yaw = -90`,
-    //    `pitch = -3`, toward sun azimuth `az = 0°, elev = 28°`) puts sunlit forward-scattering
-    //    clouds at `altitude = 600 m` across `D_cloud ≈ 6..35 km` (`py = 75..105`, `+5.9°..+0.1°`)
-    //    in HDR linear Eq. 22 compositing (`bloom = 0.0`). With aerial coupling ON, cloud luminance
-    //    attenuates cleanly into foreground fog (`<= fog_luminance + 2 %`). With
-    //    `DisableAerialPerspective`, the unattenuated sunlit cloud shines `> 15 %` brighter than fog!
-    let sun_low = sun_at(28.0, 0.0);
+    // 1. CS-4: Sunward low-elevation cirrus clouds (`altitude = 2 000 m`) behind dense ground fog
+    //    (`fog_density = 0.0018`, V ~ 2.2 km set on `SkyGpu`'s `Atmosphere`). Looking North
+    //    (`NamedView::South`, `yaw = -90`, `pitch = -7`, toward sun `az = 0°, elev = 30°`) puts
+    //    sunlit forward-scattering clouds across `D_cloud ≈ 10..28 km` (`py = 70..105`, `+10.9°..+4.1°`)
+    //    in HDR linear Eq. 22 compositing (`bloom = 0.0`). Because `fog` hugs the `H_mie = 1.2 km`
+    //    boundary layer, sunlight reaches the `2 km` cloud strongly while camera-to-cloud fog
+    //    reduces `t_air` to `< 1e-3`: coupled cloud matches fog (`<= fog + 2 %`), while
+    //    `DisableAerialPerspective` shines `> 15 %` brighter than foreground fog!
+    let sun_low = sun_at(30.0, 0.0);
     let mut view_horiz =
         ViewSpec::framing(&sky_scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
     view_horiz.yaw = -90.0;
-    view_horiz.pitch = -3.0;
+    view_horiz.pitch = -7.0;
     view_horiz.look = Some(LookSpec {
         post: Some(PostSpec {
             exposure_ev: 0.001,
@@ -1255,12 +1256,14 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     let view_fog_only =
         ViewSpec { look: Some(LookSpec { clouds: false, ..view_horiz.look.unwrap() }), ..view_horiz.clone() };
     let renderer_fog = Renderer::new(&gpu);
+    renderer_fog.sky_gpu().lock().unwrap().sky.atmosphere =
+        cav_core::atmosphere::Atmosphere::clear_50km().with_fog_density(0.0018);
     renderer_fog.world_parts().1.lock().unwrap().daylight =
-        Daylight { sun_direction: sun_low, fog_density: 0.0020, ..Daylight::BEAUTY };
+        Daylight { sun_direction: sun_low, fog_density: 0.0018, ..Daylight::BEAUTY };
     let rgba_fog_only = render_at_time(&gpu, &renderer_fog, &sky_scene, None, &view_fog_only, Time::ZERO);
 
     let cirrus_low =
-        CloudSpec { altitude_m: 600.0, thickness_m: 500.0, coverage: 0.85, ..CloudSpec::breezy_cirrus() };
+        CloudSpec { altitude_m: 2_000.0, thickness_m: 500.0, coverage: 0.90, ..CloudSpec::breezy_cirrus() };
     {
         let mut cg = renderer_fog.clouds_gpu().lock().unwrap();
         cg.rung = CloudRung::VolumetricC2;
@@ -1280,7 +1283,7 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     };
     let mut max_coupled_excess = 0.0_f32;
     let mut max_uncoupled_excess = 0.0_f32;
-    for py in (75..=105u32).step_by(5) {
+    for py in (70..=105u32).step_by(5) {
         for gx in 1..15u32 {
             let px = gx * 20;
             let lf = luma(pixel_rgb(&rgba_fog_only, SIZE[0], px, py));
