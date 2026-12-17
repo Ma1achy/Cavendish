@@ -559,3 +559,96 @@ fn the_trees_faces_on_a_real_world_are_the_exposed_faces_of_the_glowing_material
         assert_eq!(tree.level_flux(level).unwrap(), have);
     }
 }
+
+#[test]
+fn prefab_instance_emissive_lantern_populates_world_emitters_at_world_position() {
+    use crate::materials::{GlowMode, GlowSpec};
+    use crate::world::{PrefabPart, PrefabSpec, WorldInstanceSpec};
+
+    let make_world = |emissive: bool| {
+        let mut lamp_mat = MaterialSpec::plain("lamp-glow", 100.0, "#ffcf70");
+        if emissive {
+            lamp_mat.glow =
+                Some(GlowSpec { colour: "#ffbf55".into(), radiance: 18.0, mode: GlowMode::Surface });
+        }
+        let mut prefabs = BTreeMap::new();
+        prefabs.insert(
+            "test-lantern".into(),
+            PrefabSpec {
+                description: "Test lantern prefab".into(),
+                palette: BTreeMap::new(),
+                parts: vec![
+                    PrefabPart::Cuboid {
+                        min: [-0.25, -0.25, 0.0],
+                        max: [0.25, 0.25, 2.0],
+                        material: "stone".into(),
+                        cutout: false,
+                        sway: None,
+                    },
+                    PrefabPart::Cuboid {
+                        min: [-0.25, -0.25, 2.0],
+                        max: [0.25, 0.25, 2.75],
+                        material: "lamp-glow".into(),
+                        cutout: false,
+                        sway: None,
+                    },
+                ],
+            },
+        );
+        let world_spec = WorldSpec {
+            pitch: 0.25,
+            supersample: 1,
+            origin: [0.0; 3],
+            materials: vec![MaterialSpec::plain("stone", 2400.0, "#808080"), lamp_mat],
+            pieces: Vec::new(),
+            stream: StreamSpec::default(),
+            read: WorldReadSpec::default(),
+            lod: LodSpec::default(),
+            base: crate::world::BaseSpec::Patch,
+            recipe: None,
+            hills_frame: [0.0; 2],
+            prefabs,
+            instances: vec![WorldInstanceSpec {
+                label: "lantern-0".into(),
+                prefab: "test-lantern".into(),
+                position: [20.0, 12.0, 1.0],
+                ground_offset_m: None,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                palette: BTreeMap::new(),
+            }],
+        };
+        World::new(&world_spec)
+    };
+
+    let lit_world = make_world(true);
+    let tree = lit_world.emitters().expect("emitters build succeeds");
+    assert!(!tree.is_empty(), "emissive prefab lantern must produce > 0 emitters");
+    let leaf_nodes: Vec<(NodeKey, &EmitterSummary)> = tree.level(0).collect();
+    assert!(!leaf_nodes.is_empty(), "expected populated chunk nodes in EmitterTree");
+
+    // Verify centroid in world space aligns with the lantern bulb at [20.0, 12.0, 3.0..3.75].
+    let (node, summary) = leaf_nodes[0];
+    let local_c = summary.centroid(0).expect("centroid in red channel");
+    let corner_half = EmitterTree::corner(node);
+    let pitch = lit_world.grid.pitch;
+    let world_c = [
+        (corner_half[0] as f64 + local_c[0]) * 0.5 * pitch,
+        (corner_half[1] as f64 + local_c[1]) * 0.5 * pitch,
+        (corner_half[2] as f64 + local_c[2]) * 0.5 * pitch,
+    ];
+    assert!(
+        (world_c[0] - 20.0).abs() < 0.5
+            && (world_c[1] - 12.0).abs() < 0.5
+            && (3.0..=3.8).contains(&world_c[2]),
+        "expected world-space emitter centroid near lantern [20, 12, 3.375], got {world_c:?}"
+    );
+    let total_pos_x: u128 = tree.level_flux(0).unwrap()[Lobe::PosX.index()].iter().sum();
+    assert!(total_pos_x > 0);
+
+    // Control: non-emissive lantern material produces 0 emitters.
+    let unlit_world = make_world(false);
+    let empty_tree = unlit_world.emitters().expect("empty emitters build succeeds");
+    assert!(empty_tree.is_empty(), "non-emissive control must produce 0 emitters");
+    assert_eq!(empty_tree.len(), 0);
+}

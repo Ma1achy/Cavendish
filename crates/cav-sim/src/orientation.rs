@@ -10,6 +10,8 @@
 //! - [`Orientation::Spin`]: turning about an axis at a steady rate: a rotor, a fan, a centrifuge.
 //!   With a `pivot` the body turns about a point other than its centre, which moves the centre
 //!   (an offset rotor).
+//! - [`Orientation::WindSpin`]: a rotor or windmill turning about `axis` at
+//!   `ω = tip_speed_ratio · v_wind / radius` coupled to the scene wind field.
 //! - [`Orientation::Precession`]: z–x–z Euler angles, the first (`φ`) and last (`ψ`) steady and the
 //!   middle (`θ`) a tilt that may nod: a gyroscope, a wobbling top.
 //! - [`Orientation::FreeTop`]: the torque-free symmetric top, whose regular precession is exact in
@@ -62,6 +64,39 @@ pub enum Orientation {
         /// The point the body turns about, in the body's frame, metres from its centre: zero (the
         /// default) turns it about its centre. The body's motion is then where this point is, and
         /// the centre goes round it.
+        #[serde(default)]
+        #[schemars(extend("x-unit" = "m"))]
+        pivot: [f64; 3],
+    },
+    /// Wind-driven rotor turning about `axis` at angular speed
+    /// `ω = tip_speed_ratio · |v_wind · axis| / radius` (`rad/s`), with `frequency = ω / (2π)`:
+    /// a windmill or turbine rotor coupled to the scene's wind field (or an explicit `wind_speed`
+    /// in `m/s` when given).
+    WindSpin {
+        /// The rotor axis: a unit vector in the world's frame.
+        #[schemars(extend("x-unit" = "1"))]
+        axis: [f64; 3],
+        /// Rotor radius `R`, metres (above 0, at most 1000).
+        #[schemars(range(max = 1.0e3), extend("exclusiveMinimum" = 0.0))]
+        #[schemars(extend("x-unit" = "m"))]
+        radius: f64,
+        /// Tip-speed ratio `λ = ω R / v_wind`, dimensionless (`0` to `100`).
+        #[schemars(range(min = 0.0, max = 100.0))]
+        #[schemars(extend("x-unit" = "1"))]
+        tip_speed_ratio: f64,
+        /// Effective wind speed `v_wind` along `axis`, metres per second (`0` to `200`). When
+        /// absent (`None`), coupled automatically from [`crate::SceneSpec::wind`] at the body's
+        /// anchor; zero if the scene has no wind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0, max = 200.0))]
+        #[schemars(extend("x-unit" = "m/s"))]
+        wind_speed: Option<f64>,
+        /// The turn at `t = 0`, degrees.
+        #[schemars(range(min = -3.6e5, max = 3.6e5))]
+        #[schemars(extend("x-unit" = "°"))]
+        phase: f64,
+        /// The point the rotor turns about, in the body's frame, metres from its centre: zero (the
+        /// default) turns it about its centre.
         #[serde(default)]
         #[schemars(extend("x-unit" = "m"))]
         pivot: [f64; 3],
@@ -141,7 +176,54 @@ fn in_turns(degrees: f64) -> f64 {
 
 impl Orientation {
     /// The names of the kinds of orientation, as the spec writes them.
-    pub const KINDS: [&'static str; 4] = ["Fixed", "Spin", "Precession", "FreeTop"];
+    pub const KINDS: [&'static str; 5] = ["Fixed", "Spin", "WindSpin", "Precession", "FreeTop"];
+
+    /// Computes rotor angular speed `ω = λ · |v_wind · â| / R` (`rad/s`) in `wind` at
+    /// `position` and instant `t` along `axis`.
+    #[must_use]
+    pub fn wind_omega(
+        wind: &dyn cav_core::wind::WindField,
+        axis: [f64; 3],
+        position: Vec3,
+        radius: f64,
+        tip_speed_ratio: f64,
+        t: impl Into<Time>,
+    ) -> f64 {
+        if !(radius.is_finite() && radius > 0.0 && tip_speed_ratio.is_finite() && tip_speed_ratio >= 0.0) {
+            return 0.0;
+        }
+        let unit = Vec3::from_array(axis).normalised();
+        if unit == Vec3::ZERO {
+            return 0.0;
+        }
+        let v_along = wind.velocity(position, t.into()).dot(unit).abs();
+        tip_speed_ratio * v_along / radius
+    }
+
+    fn wind_spin_rate_hz(radius: f64, tip_speed_ratio: f64, wind_speed: Option<f64>) -> f64 {
+        let v = wind_speed.unwrap_or(0.0).max(0.0);
+        if radius > 0.0 { (tip_speed_ratio * v / radius) / std::f64::consts::TAU } else { 0.0 }
+    }
+
+    /// Couples a [`Self::WindSpin`] with `wind_speed: None` to `wind` at `position` and `t`.
+    /// Non-wind variants or already-specified `wind_speed` are returned unchanged.
+    #[must_use]
+    pub fn coupled_to_wind(
+        &self,
+        wind: &dyn cav_core::wind::WindField,
+        position: Vec3,
+        t: impl Into<Time>,
+    ) -> Self {
+        match *self {
+            Self::WindSpin { axis, radius, tip_speed_ratio, wind_speed: None, phase, pivot } => {
+                let unit = Vec3::from_array(axis).normalised();
+                let v_along =
+                    if unit == Vec3::ZERO { 0.0 } else { wind.velocity(position, t.into()).dot(unit).abs() };
+                Self::WindSpin { axis, radius, tip_speed_ratio, wind_speed: Some(v_along), phase, pivot }
+            }
+            _ => self.clone(),
+        }
+    }
 
     /// An orientation of the named kind that is valid as it stands: what a body is given when it
     /// is first turned, to be edited from there. `None` for a name that is not a kind.
@@ -151,6 +233,14 @@ impl Orientation {
         Some(match kind {
             "Fixed" => Self::Fixed { axis: z, angle: 0.0 },
             "Spin" => Self::Spin { axis: z, frequency: 0.05, phase: 0.0, pivot: [0.0; 3] },
+            "WindSpin" => Self::WindSpin {
+                axis: [1.0, 0.0, 0.0],
+                radius: 4.0,
+                tip_speed_ratio: 5.0,
+                wind_speed: Some(8.0),
+                phase: 0.0,
+                pivot: [0.0; 3],
+            },
             "Precession" => Self::Precession {
                 axis: z,
                 tilt: 20.0,
@@ -176,6 +266,7 @@ impl Orientation {
         match self {
             Self::Fixed { .. } => "Fixed",
             Self::Spin { .. } => "Spin",
+            Self::WindSpin { .. } => "WindSpin",
             Self::Precession { .. } => "Precession",
             Self::FreeTop { .. } => "FreeTop",
         }
@@ -190,6 +281,10 @@ impl Orientation {
         match *self {
             Self::Fixed { axis, angle } => Quat::from_axis_turns(Vec3::from_array(axis), in_turns(angle)),
             Self::Spin { axis, frequency, phase, .. } => {
+                Quat::from_axis_turns(Vec3::from_array(axis), turns(frequency, t) + in_turns(phase))
+            }
+            Self::WindSpin { axis, radius, tip_speed_ratio, wind_speed, phase, .. } => {
+                let frequency = Self::wind_spin_rate_hz(radius, tip_speed_ratio, wind_speed);
                 Quat::from_axis_turns(Vec3::from_array(axis), turns(frequency, t) + in_turns(phase))
             }
             Self::Precession {
@@ -228,7 +323,7 @@ impl Orientation {
     #[must_use]
     pub fn pivot(&self) -> Vec3 {
         match self {
-            Self::Spin { pivot, .. } => Vec3::from_array(*pivot),
+            Self::Spin { pivot, .. } | Self::WindSpin { pivot, .. } => Vec3::from_array(*pivot),
             _ => Vec3::ZERO,
         }
     }
@@ -246,6 +341,9 @@ impl Orientation {
         match *self {
             Self::Fixed { .. } => None,
             Self::Spin { frequency, .. } => Some(frequency),
+            Self::WindSpin { radius, tip_speed_ratio, wind_speed, .. } => {
+                Some(Self::wind_spin_rate_hz(radius, tip_speed_ratio, wind_speed))
+            }
             Self::Precession { precession_frequency, spin_frequency, .. } => {
                 Some(precession_frequency.max(spin_frequency))
             }
@@ -265,6 +363,14 @@ impl Orientation {
         match *self {
             Self::Fixed { .. } => Vec3::ZERO,
             Self::Spin { axis, frequency, .. } => Vec3::from_array(axis).normalised() * (tau * frequency),
+            Self::WindSpin { axis, radius, tip_speed_ratio, wind_speed, .. } => {
+                let omega = if radius > 0.0 {
+                    tip_speed_ratio * wind_speed.unwrap_or(0.0).max(0.0) / radius
+                } else {
+                    0.0
+                };
+                Vec3::from_array(axis).normalised() * omega
+            }
             Self::Precession {
                 axis,
                 tilt,
@@ -349,6 +455,22 @@ impl Orientation {
                 if !pivot.iter().all(|c| c.is_finite() && c.abs() <= limits::ROOM_SIZE) {
                     return Err(format!(
                         "{at}.Spin.pivot: {pivot:?} must be within ±{} m of the body's centre",
+                        limits::ROOM_SIZE
+                    ));
+                }
+                Ok(())
+            }
+            Self::WindSpin { axis: a, radius, tip_speed_ratio, wind_speed, phase, pivot } => {
+                axis("axis", a)?;
+                number("radius", radius, 0.0, 1.0e3, true)?;
+                number("tip_speed_ratio", tip_speed_ratio, 0.0, 100.0, false)?;
+                if let Some(ws) = wind_speed {
+                    number("wind_speed", ws, 0.0, 200.0, false)?;
+                }
+                number("phase", phase, -limits::ANGLE, limits::ANGLE, false)?;
+                if !pivot.iter().all(|c| c.is_finite() && c.abs() <= limits::ROOM_SIZE) {
+                    return Err(format!(
+                        "{at}.WindSpin.pivot: {pivot:?} must be within ±{} m of the body's centre",
                         limits::ROOM_SIZE
                     ));
                 }
@@ -562,5 +684,54 @@ mod tests {
             spin_frequency: 0.0,
         };
         assert!(nod.validate("x").unwrap_err().contains("Precession.nutation"));
+    }
+
+    #[test]
+    fn wind_spin_couples_omega_to_wind_speed_calm_and_breeze() {
+        use cav_core::wind::{AnalyticWind, CalmWind, MeanProfile, WindSpec};
+
+        let axis = [1.0, 0.0, 0.0];
+        let pos = Vec3::new(0.0, 0.0, 10.0);
+        let radius = 4.0;
+        let lambda = 5.0;
+
+        // Calm wind -> ω = 0 rad/s and no rotation across time.
+        let calm_omega = Orientation::wind_omega(&CalmWind, axis, pos, radius, lambda, 2.0);
+        assert_eq!(calm_omega, 0.0);
+        let uncoupled = Orientation::WindSpin {
+            axis,
+            radius,
+            tip_speed_ratio: lambda,
+            wind_speed: None,
+            phase: 0.0,
+            pivot: [0.0; 3],
+        };
+        let calm_rot = uncoupled.coupled_to_wind(&CalmWind, pos, 0.0);
+        assert_eq!(calm_rot.angular_velocity(0.0), Vec3::ZERO);
+        assert!(calm_rot.rotation(5.0).is_identity());
+
+        // Steady 8 m/s breeze along the rotor axis -> ω = λ * v / R = 5 * 8 / 4 = 10 rad/s.
+        let wind_spec = WindSpec {
+            direction: [1.0, 0.0],
+            ground_z_m: 0.0,
+            reference_height_m: 10.0,
+            u_star_m_per_s: 0.0,
+            profile: MeanProfile::PowerLaw {
+                reference_speed_m_per_s: 8.0,
+                exponent: 0.0,
+                displacement_m: 0.0,
+            },
+            ..WindSpec::default()
+        };
+        let wind = AnalyticWind::new(wind_spec).unwrap();
+        let omega = Orientation::wind_omega(&wind, axis, pos, radius, lambda, 0.0);
+        assert!((omega - 10.0).abs() < 1e-12, "expected 10 rad/s, got {omega}");
+
+        let breeze_rot = uncoupled.coupled_to_wind(&wind, pos, 0.0);
+        let w_vec = breeze_rot.angular_velocity(1.0);
+        assert!(close(w_vec, Vec3::new(10.0, 0.0, 0.0), 1e-12));
+        // Over dt = pi / 20 s, turns = ω * dt / (2π) = 0.25 -> 90° rotation takes +Y to +Z.
+        let q = breeze_rot.rotation(std::f64::consts::FRAC_PI_2 / 10.0);
+        assert!(close(q.rotate(Vec3::Y), Vec3::Z, 1e-12));
     }
 }

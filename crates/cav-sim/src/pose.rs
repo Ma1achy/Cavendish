@@ -243,7 +243,7 @@ impl Poses {
         } else {
             (None, vec![0.0; count])
         };
-        let poses = Self {
+        let mut poses = Self {
             labels: bodies.iter().map(|b| b.label.clone()).collect(),
             orientations: bodies.iter().map(|b| b.orientation.clone()).collect(),
             nodes,
@@ -253,6 +253,26 @@ impl Poses {
             live_fastest,
             memo: Mutex::new(Memo::default()),
         };
+        let needs_wind = bodies
+            .iter()
+            .any(|b| matches!(b.orientation, Some(Orientation::WindSpin { wind_speed: None, .. })));
+        if needs_wind {
+            let analytic =
+                scene.wind.as_ref().and_then(|w| cav_core::wind::AnalyticWind::new(w.to_core_spec()).ok());
+            let wind: &dyn cav_core::wind::WindField = match &analytic {
+                Some(w) => w,
+                None => &cav_core::wind::CalmWind,
+            };
+            for n in (0..count).filter(|&i| done[i]) {
+                if let Some(o @ Orientation::WindSpin { wind_speed: None, .. }) = &poses.orientations[n] {
+                    let anchor = poses.pose(n, Time::ZERO).position;
+                    poses.orientations[n] = Some(o.coupled_to_wind(wind, anchor, Time::ZERO));
+                }
+            }
+            let mut memo = poses.lock();
+            memo.cycle.clear();
+            memo.fastest.clear();
+        }
         Assembled { poses, problems }
     }
 
@@ -1008,5 +1028,39 @@ mod tests {
         assert!((pose.apply(Vec3::new(0.5, 0.0, 0.0)) - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-15);
         assert!(poses.is_turned(1) && !pose.rotation.is_identity());
         assert_eq!(poses.len(), 2);
+    }
+
+    #[test]
+    fn poses_couple_wind_spin_rotor_to_scene_wind() {
+        use crate::rig::sway::{SwayWindProfile, SwayWindSpec};
+
+        let mut s = scene();
+        s.bodies.clear();
+        let mut rotor = BodySpec::moving("rotor", 1.0, Motion::Static { position: [0.0, 0.0, 12.0] });
+        rotor.orientation = Some(Orientation::WindSpin {
+            axis: [1.0, 0.0, 0.0],
+            radius: 4.0,
+            tip_speed_ratio: 5.0,
+            wind_speed: None,
+            phase: 0.0,
+            pivot: [0.0; 3],
+        });
+        s.bodies.push(rotor);
+
+        // Without scene wind: calm (ω = 0 rad/s), stays at rest.
+        s.wind = None;
+        let calm_poses = Poses::new(&s);
+        assert!(calm_poses.pose(0, 3.0).rotation.is_identity());
+
+        // With 8 m/s scene wind along +X: ω = λ * v / R = 10 rad/s.
+        s.wind = Some(SwayWindSpec {
+            direction: [1.0, 0.0],
+            u_star: 0.0,
+            profile: SwayWindProfile::PowerLaw { reference_speed: 8.0, exponent: 0.0, displacement: 0.0 },
+            ..SwayWindSpec::default()
+        });
+        let wind_poses = Poses::new(&s);
+        let q = wind_poses.pose(0, std::f64::consts::FRAC_PI_2 / 10.0).rotation;
+        assert!((q.rotate(Vec3::Y) - Vec3::Z).length() < 1e-12);
     }
 }

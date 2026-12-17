@@ -3492,6 +3492,19 @@ impl WorldPipelines {
     }
 }
 
+type ChunkMap = std::collections::BTreeMap<ChunkKey, Arc<ChunkCells>>;
+type ChunkMapLock = Arc<std::sync::RwLock<Arc<ChunkMap>>>;
+
+struct AutoLightVolume {
+    volume: crate::light_volume::LightVolume,
+    chunks: ChunkMapLock,
+}
+
+enum AutoLightState {
+    Empty,
+    Active(Box<AutoLightVolume>),
+}
+
 /// The world's GPU copies: level-0 chunk meshes and coarse LOD brick meshes (`levels 1..11`),
 /// unified into one [`QuadArena`] (`TASK-S25-48`, `WL-M2`, `WL-M3`).
 ///
@@ -3501,6 +3514,11 @@ impl WorldPipelines {
 pub struct WorldGpu {
     /// The light volume's fetch group, when the frame has one ([`Self::set_light`]).
     light: Option<wgpu::BindGroup>,
+    /// True when a caller attached `light` manually via [`Self::set_light`] /
+    /// [`Self::set_light_volume`]; skips scene auto-light derivation.
+    manual_light: bool,
+    /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
+    auto_light: Option<(u64, AutoLightState)>,
     /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
     /// World grid origin in metres for [`Self::haze_cores`] (`TASK-S21-23`).
@@ -3756,6 +3774,85 @@ struct Run {
     quads: std::ops::Range<u32>,
 }
 
+/// Checks whether Morton finest cell `key` inside `cells` is occupied (`O(log N)`).
+fn chunk_cells_contains(cells: &ChunkCells, key: u32) -> bool {
+    let at = cells.leaves.partition_point(|leaf| leaf.end() <= u64::from(key));
+    cells.leaves.get(at).is_some_and(|leaf| leaf.key <= key)
+}
+
+/// Enumerates occupied finest-voxel coordinates in half-open box `lo..hi` for shadow windows.
+fn collect_solid_voxels_in_box(
+    chunks_lock: &std::sync::RwLock<Arc<ChunkMap>>,
+    world: &cav_sim::world::World,
+    cache: &std::sync::Mutex<HashMap<ChunkKey, Option<Arc<ChunkCells>>>>,
+    lo: [i64; 3],
+    hi: [i64; 3],
+) -> Vec<[i64; 3]> {
+    let mut out = Vec::new();
+    if (0..3).any(|a| hi[a] <= lo[a]) {
+        return out;
+    }
+    let snapshot = Arc::clone(&chunks_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let k_lo = lo.map(|c| c.div_euclid(32));
+    let k_hi = hi.map(|c| (c - 1).div_euclid(32));
+    for kz in k_lo[2]..=k_hi[2] {
+        for ky in k_lo[1]..=k_hi[1] {
+            for kx in k_lo[0]..=k_hi[0] {
+                let key = ChunkKey::new(kx, ky, kz);
+                let cells_opt = if let Some(c) = snapshot.get(&key) {
+                    Some(Arc::clone(c))
+                } else if let Some(hit) =
+                    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key)
+                {
+                    hit.clone()
+                } else {
+                    let made = if world.reaches(&world.grid.chunk_box(key)) {
+                        world.chunk(key).ok().flatten().map(|ch| Arc::new(ChunkCells::of(&ch)))
+                    } else {
+                        None
+                    };
+                    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, made.clone());
+                    made
+                };
+                let Some(cells) = cells_opt else { continue };
+                let base = [kx * 32, ky * 32, kz * 32];
+                let l_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).clamp(0, 32));
+                let l_hi = [0, 1, 2].map(|a| (hi[a] - base[a]).clamp(0, 32));
+                for leaf in &cells.leaves {
+                    if leaf.count == 0 {
+                        continue;
+                    }
+                    let [lx, ly, lz] = cav_core::voxel::morton::decode(leaf.key);
+                    let s = 1i64 << leaf.level;
+                    let x0 = i64::from(lx).max(l_lo[0]);
+                    let x1 = (i64::from(lx) + s).min(l_hi[0]);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let y0 = i64::from(ly).max(l_lo[1]);
+                    let y1 = (i64::from(ly) + s).min(l_hi[1]);
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    let z0 = i64::from(lz).max(l_lo[2]);
+                    let z1 = (i64::from(lz) + s).min(l_hi[2]);
+                    if z0 >= z1 {
+                        continue;
+                    }
+                    for z in z0..z1 {
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                out.push([base[0] + x, base[1] + y, base[2] + z]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Groups coarse brick `BandMode` metadata into Pass-1 `brick_runs` and Pass-2 `band_runs`.
 fn build_brick_runs(
     metas: impl IntoIterator<Item = BandMode>,
@@ -3832,6 +3929,8 @@ impl WorldGpu {
     /// Sets the light volume's fetch group the world's draws read (`None`: no light, the
     /// picture is what it was without the volume). From [`crate::light_volume::LightVolume::fetch_group`].
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
+        self.manual_light = group.is_some();
+        self.auto_light = None;
         self.light = group;
         if self.light.is_none() {
             self.haze_cores.clear();
@@ -4150,14 +4249,17 @@ impl WorldGpu {
     /// A field left out of this list is reset to its default, which for a knob set before the
     /// first frame means the knob never took effect (`TASK-S25-55`'s `swap_log` was lost this way).
     fn reset_for_world(&mut self, world: u64) {
+        let keep_manual = self.manual_light;
         *self = Self {
             world,
             id: self.id,
             handover_options: self.handover_options,
-            light: self.light.take(),
-            haze_cores: std::mem::take(&mut self.haze_cores),
-            haze_grid_origin: self.haze_grid_origin,
-            haze_cell0_m: self.haze_cell0_m,
+            manual_light: keep_manual,
+            light: if keep_manual { self.light.take() } else { None },
+            haze_cores: if keep_manual { std::mem::take(&mut self.haze_cores) } else { Vec::new() },
+            haze_grid_origin: if keep_manual { self.haze_grid_origin } else { cav_core::Vec3::ZERO },
+            haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
+            auto_light: None,
             arena: self.arena.take(),
             persistent: self.persistent.take(),
             slots_buf: std::mem::take(&mut self.slots_buf),
@@ -4217,6 +4319,124 @@ impl WorldGpu {
     #[must_use]
     pub fn sun_shadow_windows(&self) -> Option<&crate::sun_shadow::SunShadowWindows> {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
+    }
+
+    /// Lazily builds and updates a shadowed [`crate::light_volume::LightVolume`] from
+    /// [`cav_sim::world::World::emitters`] when `resolved_look.emitter_light` is active and no
+    /// manual light volume was attached.
+    pub(crate) fn prepare_auto_light(
+        &mut self,
+        gpu: &Gpu,
+        scene: &cav_sim::SceneSpec,
+        frame: &WorldFrame,
+        camera: &Camera,
+        complete: bool,
+    ) {
+        if self.manual_light || frame.glow.is_empty() {
+            return;
+        }
+        let Some(grid) = frame.grid else { return };
+        let Some(world_spec) = scene.world.as_ref() else { return };
+        if self.world != frame.world {
+            self.reset_for_world(frame.world);
+        }
+        if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
+            let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
+            let Ok(tree) = sim_world.emitters() else {
+                self.auto_light = Some((frame.world, AutoLightState::Empty));
+                return;
+            };
+            if tree.is_empty() {
+                self.auto_light = Some((frame.world, AutoLightState::Empty));
+                return;
+            }
+            let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
+            let params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
+            let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
+                self.auto_light = Some((frame.world, AutoLightState::Empty));
+                return;
+            };
+            let flat = light_scene.flatten();
+            let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
+            if vol.set_scene(gpu, &flat).is_err() {
+                self.auto_light = Some((frame.world, AutoLightState::Empty));
+                return;
+            }
+            let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
+            let occ_cache: Arc<std::sync::Mutex<HashMap<ChunkKey, Option<Arc<ChunkCells>>>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::default()));
+            let source_chunks = Arc::clone(&chunks);
+            let source_world = Arc::clone(&sim_world);
+            let source_cache = Arc::clone(&occ_cache);
+            let voxel_source: crate::light_shadow::VoxelSource = Box::new(move |lo, hi| {
+                collect_solid_voxels_in_box(&source_chunks, &source_world, &source_cache, lo, hi)
+            });
+            vol.set_shadows(Some(voxel_source));
+            self.auto_light = Some((
+                frame.world,
+                AutoLightState::Active(Box::new(AutoLightVolume { volume: vol, chunks })),
+            ));
+        }
+        let Some((_, AutoLightState::Active(active))) = &mut self.auto_light else {
+            return;
+        };
+        let snapshot = Arc::new(frame.chunks.clone());
+        if let Ok(mut guard) = active.chunks.write() {
+            *guard = Arc::clone(&snapshot);
+        }
+        let target_rel = (camera.origin - grid.origin).to_array();
+        let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
+            std::cell::RefCell::new(None);
+        let solid = |level: usize, cell: [i64; 3]| -> bool {
+            let step = crate::light_volume::cell_voxels(level);
+            let v = cell.map(|c| c * step + step / 2);
+            let key = ChunkKey::new(v[0].div_euclid(32), v[1].div_euclid(32), v[2].div_euclid(32));
+            let local = v.map(|c| c.rem_euclid(32) as u32);
+            let morton_key = cav_core::voxel::morton::encode(local);
+            if let Some((cached_key, cached_cells)) = &*last_chunk.borrow()
+                && *cached_key == key
+            {
+                return chunk_cells_contains(cached_cells, morton_key);
+            }
+            if let Some(cells) = snapshot.get(&key) {
+                *last_chunk.borrow_mut() = Some((key, Arc::clone(cells)));
+                return chunk_cells_contains(cells, morton_key);
+            }
+            false
+        };
+        if complete {
+            let _ = gpu.checked(|| {
+                for _ in 0..512 {
+                    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("auto light volume"),
+                    });
+                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 1 << 20, &solid);
+                    if fills.is_empty() {
+                        break;
+                    }
+                    gpu.queue.submit([encoder.finish()]);
+                    active.volume.submitted();
+                    let _ = gpu.wait_idle();
+                }
+                let _ = active.volume.drain_stats(gpu);
+            });
+        } else {
+            let _ = gpu.checked(|| {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("auto light volume frame"),
+                });
+                let fills = active.volume.update(gpu, &mut encoder, target_rel, 16_384, &solid);
+                if !fills.is_empty() {
+                    gpu.queue.submit([encoder.finish()]);
+                    active.volume.submitted();
+                }
+            });
+        }
+        active.volume.set_fetch(gpu, &active.volume.fetch_for(target_rel));
+        self.light = Some(active.volume.fetch_group().clone());
+        self.haze_cores = active.volume.haze_cores().to_vec();
+        self.haze_grid_origin = grid.origin;
+        self.haze_cell0_m = Some(crate::light_volume::cell_metres(grid.pitch, 0) as f32);
     }
 
     /// Prepares the `@group(3)` bind group combining sun shadows and optional C1/C2 cloud shadows.

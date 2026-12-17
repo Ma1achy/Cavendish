@@ -116,6 +116,9 @@ pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
         {
             Some(*frequency)
         }
+        Some(o @ cav_sim::Orientation::WindSpin { pivot, .. }) if *pivot != [0.0; 3] => {
+            o.frequency().filter(|&f| f > 0.0)
+        }
         _ => None,
     }
 }
