@@ -396,6 +396,139 @@ impl PostSpec {
     }
 }
 
+/// Named time-of-day solar & lunar configuration (`solar` layer on [`LookSpec`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SolarSpec {
+    /// Solar altitude above the geometric horizon, degrees (`-90..=+90`).
+    #[schemars(range(min = -90.0, max = 90.0), extend("x-unit" = "deg"))]
+    pub sun_altitude_deg: f32,
+    /// Solar azimuth clockwise from north (`+y`), degrees (`0..=360`).
+    #[schemars(range(min = 0.0, max = 360.0), extend("x-unit" = "deg"))]
+    pub sun_azimuth_deg: f32,
+    /// Whether the lunar disc and moonlight contribution are enabled (`true` / `false`).
+    pub moon_enabled: bool,
+    /// Lunar altitude above the geometric horizon, degrees (`-90..=+90`).
+    #[schemars(range(min = -90.0, max = 90.0), extend("x-unit" = "deg"))]
+    pub moon_altitude_deg: f32,
+    /// Lunar azimuth clockwise from north (`+y`), degrees (`0..=360`).
+    #[schemars(range(min = 0.0, max = 360.0), extend("x-unit" = "deg"))]
+    pub moon_azimuth_deg: f32,
+    /// Lunar phase angle in degrees (`0` = full Moon, `180` = new Moon; `0..=360`).
+    #[schemars(range(min = 0.0, max = 360.0), extend("x-unit" = "deg"))]
+    pub moon_phase_deg: f32,
+}
+
+impl Default for SolarSpec {
+    fn default() -> Self {
+        Self::midday()
+    }
+}
+
+impl SolarSpec {
+    /// Golden early-morning sunrise (`sun +7° alt, 105° az`, moon `-5° alt`).
+    #[must_use]
+    pub const fn sunrise() -> Self {
+        Self {
+            sun_altitude_deg: 7.0,
+            sun_azimuth_deg: 105.0,
+            moon_enabled: true,
+            moon_altitude_deg: -5.0,
+            moon_azimuth_deg: 285.0,
+            moon_phase_deg: 35.0,
+        }
+    }
+
+    /// Clear high midday (`sun +48° alt, 210° az`, moon off).
+    #[must_use]
+    pub const fn midday() -> Self {
+        Self {
+            sun_altitude_deg: 48.0,
+            sun_azimuth_deg: 210.0,
+            moon_enabled: false,
+            moon_altitude_deg: -30.0,
+            moon_azimuth_deg: 30.0,
+            moon_phase_deg: 0.0,
+        }
+    }
+
+    /// Warm low-angle sunset (`sun +3.5° alt, 258° az`, rising gibbous moon `+12° alt, 78° az`).
+    #[must_use]
+    pub const fn sunset() -> Self {
+        Self {
+            sun_altitude_deg: 3.5,
+            sun_azimuth_deg: 258.0,
+            moon_enabled: true,
+            moon_altitude_deg: 12.0,
+            moon_azimuth_deg: 78.0,
+            moon_phase_deg: 35.0,
+        }
+    }
+
+    /// Civil/nautical dusk (`sun -4.5° alt, 268° az`, moon `+22° alt, 95° az`).
+    #[must_use]
+    pub const fn dusk() -> Self {
+        Self {
+            sun_altitude_deg: -4.5,
+            sun_azimuth_deg: 268.0,
+            moon_enabled: true,
+            moon_altitude_deg: 22.0,
+            moon_azimuth_deg: 95.0,
+            moon_phase_deg: 35.0,
+        }
+    }
+
+    /// Moonlit night (`sun -24° alt, 295° az`, moon `+38° alt, 140° az, 35° phase`).
+    #[must_use]
+    pub const fn night() -> Self {
+        Self {
+            sun_altitude_deg: -24.0,
+            sun_azimuth_deg: 295.0,
+            moon_enabled: true,
+            moon_altitude_deg: 38.0,
+            moon_azimuth_deg: 140.0,
+            moon_phase_deg: 35.0,
+        }
+    }
+
+    /// Parses one of the five named time-of-day presets (`sunrise`, `midday`, `sunset`, `dusk`,
+    /// `night`).
+    #[must_use]
+    pub fn from_tod(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "sunrise" => Some(Self::sunrise()),
+            "midday" => Some(Self::midday()),
+            "sunset" => Some(Self::sunset()),
+            "dusk" => Some(Self::dusk()),
+            "night" => Some(Self::night()),
+            _ => None,
+        }
+    }
+
+    /// Validates all fields of `self`.
+    ///
+    /// # Errors
+    /// Returns [`LookError::InvalidSolar`] naming the first out-of-range or non-finite field.
+    pub fn validate(&self) -> Result<(), LookError> {
+        self.validate_with_prefix("solar").map_err(LookError::InvalidSolar)
+    }
+
+    fn validate_with_prefix(&self, at: &str) -> Result<(), String> {
+        for (name, val, lo, hi, unit) in [
+            ("sun_altitude_deg", self.sun_altitude_deg, -90.0_f32, 90.0_f32, "deg"),
+            ("sun_azimuth_deg", self.sun_azimuth_deg, 0.0_f32, 360.0_f32, "deg"),
+            ("moon_altitude_deg", self.moon_altitude_deg, -90.0_f32, 90.0_f32, "deg"),
+            ("moon_azimuth_deg", self.moon_azimuth_deg, 0.0_f32, 360.0_f32, "deg"),
+            ("moon_phase_deg", self.moon_phase_deg, 0.0_f32, 360.0_f32, "deg"),
+        ] {
+            if !val.is_finite() || !(lo..=hi).contains(&val) {
+                return Err(format!("{at}.{name}: {val} {unit} must be finite and in {lo}..={hi}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Named errors returned when validating a [`LookSpec`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum LookError {
@@ -422,6 +555,10 @@ pub enum LookError {
     WeatherOnDataLook,
     /// `weather` failed range or invariant validation.
     InvalidWeather(String),
+    /// Refused because the data look must never carry any `solar` configuration.
+    SolarOnDataLook,
+    /// `solar` failed range or invariant validation.
+    InvalidSolar(String),
 }
 
 impl fmt::Display for LookError {
@@ -455,6 +592,13 @@ impl fmt::Display for LookError {
                 )
             }
             Self::InvalidWeather(msg) => write!(f, "{msg}"),
+            Self::SolarOnDataLook => {
+                write!(
+                    f,
+                    "data look refuses any `solar` configuration; enable a beauty layer or set `solar: None`"
+                )
+            }
+            Self::InvalidSolar(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -464,13 +608,15 @@ impl std::error::Error for LookError {}
 /// Test-only control switch for `T-LOOK1b` (the build without data-look refusal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LookControl {
-    /// Production validation: refuses any `post` or `weather` field on the data look.
+    /// Production validation: refuses any `post`, `weather`, or `solar` field on the data look.
     #[default]
     None,
     /// Paired failing control (`T-LOOK1b`): accepts `post` on a data look without error.
     AcceptPostOnDataLook,
     /// Paired failing control (`WTH-5`): accepts `weather` on a data look without error.
     AcceptWeatherOnDataLook,
+    /// Paired failing control: accepts `solar` on a data look without error.
+    AcceptSolarOnDataLook,
 }
 
 /// One layer of a look: its name as the badge and the console say it, whether it is on, and
@@ -574,6 +720,11 @@ pub struct LookSpec {
     /// [`LookError::WeatherOnDataLook`] if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather: Option<crate::weather::WeatherSpec>,
+    /// Time-of-day solar & lunar angles (`SolarSpec`): physically couples `Daylight`, `Sky`,
+    /// `MoonDisc`, `RigGpu`, and `Clouds`. Always absent (`None`) in the data look and refused with
+    /// [`LookError::SolarOnDataLook`] if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solar: Option<SolarSpec>,
 }
 
 impl LookSpec {
@@ -594,6 +745,7 @@ impl LookSpec {
             post: None,
             visual_sway: false,
             weather: None,
+            solar: None,
         }
     }
 
@@ -613,11 +765,12 @@ impl LookSpec {
             post: Some(PostSpec::beauty()),
             visual_sway: true,
             weather: Some(crate::weather::WeatherSpec::clear()),
+            solar: None,
         }
     }
 
-    /// Whether every non-post, non-weather layer is off (the data look's layers, regardless of
-    /// `post` or `weather`).
+    /// Whether every non-post, non-weather, non-solar layer is off (the data look's layers,
+    /// regardless of `post`, `weather`, or `solar`).
     #[must_use]
     pub const fn is_data_layers(&self) -> bool {
         !self.emitter_light
@@ -634,9 +787,10 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 12] {
+    pub fn layers(&self) -> [Layer; 13] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         let weather_active = !self.is_data_layers() && self.weather.is_some();
+        let solar_active = !self.is_data_layers() && self.solar.is_some();
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
@@ -650,6 +804,7 @@ impl LookSpec {
             Layer { name: "post", on: post_active, shifts_colours: post_active },
             Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
             Layer { name: "weather", on: weather_active, shifts_colours: weather_active },
+            Layer { name: "solar", on: solar_active, shifts_colours: solar_active },
         ]
     }
 
@@ -694,6 +849,12 @@ impl LookSpec {
             }
             weather.validate("weather").map_err(|e| LookError::InvalidWeather(e.0))?;
         }
+        if let Some(solar) = &self.solar {
+            if self.is_data_layers() && control != LookControl::AcceptSolarOnDataLook {
+                return Err(LookError::SolarOnDataLook);
+            }
+            solar.validate()?;
+        }
         Ok(())
     }
 
@@ -713,6 +874,12 @@ impl LookSpec {
                 return Err(format!("{at}.weather: {}", LookError::WeatherOnDataLook));
             }
             weather.validate(&format!("{at}.weather")).map_err(|e| e.0)?;
+        }
+        if let Some(solar) = &self.solar {
+            if self.is_data_layers() {
+                return Err(format!("{at}.solar: {}", LookError::SolarOnDataLook));
+            }
+            solar.validate_with_prefix(&format!("{at}.solar"))?;
         }
         Ok(())
     }
@@ -1144,5 +1311,55 @@ mod tests {
             // Paired failing control: `AcceptWeatherOnDataLook` accepts it without error.
             assert_eq!(bad.validate_with_control(LookControl::AcceptWeatherOnDataLook), Ok(()));
         }
+    }
+
+    #[test]
+    fn solar_spec_presets_units_round_trip_and_data_look_refusal() {
+        for (name, alt, az, moon, moon_alt, moon_az, phase) in [
+            ("sunrise", 7.0, 105.0, true, -5.0, 285.0, 35.0),
+            ("midday", 48.0, 210.0, false, -30.0, 30.0, 0.0),
+            ("sunset", 3.5, 258.0, true, 12.0, 78.0, 35.0),
+            ("dusk", -4.5, 268.0, true, 22.0, 95.0, 35.0),
+            ("night", -24.0, 295.0, true, 38.0, 140.0, 35.0),
+        ] {
+            let s = SolarSpec::from_tod(name).expect("valid tod preset");
+            assert_eq!(s.sun_altitude_deg, alt);
+            assert_eq!(s.sun_azimuth_deg, az);
+            assert_eq!(s.moon_enabled, moon);
+            assert_eq!(s.moon_altitude_deg, moon_alt);
+            assert_eq!(s.moon_azimuth_deg, moon_az);
+            assert_eq!(s.moon_phase_deg, phase);
+            s.validate().expect("preset validates");
+
+            let look = LookSpec { solar: Some(s), ..LookSpec::beauty() };
+            look.validate().expect("valid beauty look with solar");
+            let ron_text = ron::to_string(&look).expect("serialize solar RON");
+            assert_eq!(ron::from_str::<LookSpec>(&ron_text).unwrap(), look);
+            let json_text = serde_json::to_string(&look).expect("serialize solar JSON");
+            assert_eq!(serde_json::from_str::<LookSpec>(&json_text).unwrap(), look);
+        }
+
+        assert!(SolarSpec::from_tod("unknown-tod").is_none());
+
+        // Every numeric field on SolarSpec carries x-unit.
+        let root = crate::SceneSpec::schema();
+        assert_eq!(crate::paths::fields_without_a_unit(&root), Vec::<String>::new());
+        for field in
+            ["sun_altitude_deg", "sun_azimuth_deg", "moon_altitude_deg", "moon_azimuth_deg", "moon_phase_deg"]
+        {
+            assert_eq!(root["$defs"]["SolarSpec"]["properties"][field]["x-unit"], "deg");
+        }
+
+        // Data look refuses `solar` unless AcceptSolarOnDataLook control is active.
+        let bad = LookSpec { solar: Some(SolarSpec::night()), ..LookSpec::data() };
+        assert_eq!(bad.validate(), Err(LookError::SolarOnDataLook));
+        assert!(bad.validate_at("look").unwrap_err().contains("look.solar"));
+        assert_eq!(bad.validate_with_control(LookControl::AcceptSolarOnDataLook), Ok(()));
+
+        // Out-of-range altitudes/angles fail validation.
+        assert!(SolarSpec { sun_altitude_deg: 95.0, ..SolarSpec::midday() }.validate().is_err());
+        assert!(SolarSpec { moon_phase_deg: 400.0, ..SolarSpec::night() }.validate().is_err());
+        assert!(SolarSpec { moon_phase_deg: -10.0, ..SolarSpec::night() }.validate().is_err());
+        assert!(SolarSpec { sun_azimuth_deg: f32::NAN, ..SolarSpec::midday() }.validate().is_err());
     }
 }

@@ -40,7 +40,7 @@ fn the_session_keeps_the_look_and_a_replay_restores_it() {
     else {
         panic!("the journal's last command is the lighting")
     };
-    assert_eq!(look, LookSpec::beauty());
+    assert_eq!(*look, LookSpec::beauty());
     let line = cav_engine::describe(engine.journal().last().unwrap(), 0);
     assert!(line.starts_with("lighting beauty"), "{line}");
     let replayed = Engine::replay(engine.journal()).unwrap();

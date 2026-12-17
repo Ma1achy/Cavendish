@@ -47,7 +47,10 @@ pub const MAX_RIG_CPU_CACHE_BYTES: usize = 32 << 20;
 const FLAG_SELECTED: u32 = 0x8000_0000;
 const FLAG_PAPER: u32 = 0x4000_0000;
 const FLAG_TEST_UNFLIPPED: u32 = 0x2000_0000;
-const MESH_ID_MASK: u32 = 0x1FFF_FFFF;
+const ROOT_H_SHIFT: u32 = 16;
+const ROOT_H_QUANT_MAX: u32 = 0x1FFF;
+const ROOT_H_MAX_M: f64 = 128.0;
+const MESH_ID_MASK: u32 = 0x0000_FFFF;
 
 /// One greedy-meshed quad of a bone's local [`VoxTree`] lattice (`32 B`), matching `RigQuad` in
 /// `rig.wgsl`.
@@ -72,8 +75,8 @@ pub struct GpuRigMesh {
     pub quads: [u32; 4],
 }
 
-/// GPU uniform payload for visual-only sway and leaf flutter on instanced rigs (`80 B`),
-/// matching `RigWind` in `rig.wgsl`.
+/// GPU uniform payload for visual-only sway, leaf flutter, daylight, and camera view vector
+/// on instanced rigs (`192 B`), matching `RigWind` in `rig.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuRigWind {
@@ -87,6 +90,11 @@ pub struct GpuRigWind {
     pub rule0: [f32; 4],
     /// `[wavenumber_rad_per_m, flutter_amplitude_m, flutter_frequency_hz, fade_distance_m]`.
     pub rule1: [f32; 4],
+    /// Beauty-look daylight uniform rows (`[enabled, fog_density, hdr_linear, 0]`, sun_dir,
+    /// sun_colour, sky_ambient, ground_ambient, horizon_colour).
+    pub daylight: [[f32; 4]; 6],
+    /// `[forward.x, forward.y, forward.z, ortho (1.0 | 0.0)]` for aerial perspective & fog distance.
+    pub forward_ortho: [f32; 4],
 }
 
 /// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
@@ -181,6 +189,8 @@ pub(crate) struct RigViewParams<'a> {
     pub(crate) hidden: &'a [String],
     pub(crate) wind: crate::sway::WindFrameState,
     pub(crate) sway_rule: crate::sway::SwayRule,
+    pub(crate) daylight: [[f32; 4]; 6],
+    pub(crate) forward_ortho: [f32; 4],
 }
 
 /// Compiled render pipelines and `@group(1)` layout for instanced rig bone meshes.
@@ -199,6 +209,7 @@ impl RigPipelines {
     pub(crate) fn new(
         gpu: &Gpu,
         globals_layout: &wgpu::BindGroupLayout,
+        aerial_layout: &wgpu::BindGroupLayout,
         target_format: wgpu::TextureFormat,
         samples: u32,
         depth: wgpu::TextureFormat,
@@ -233,7 +244,7 @@ impl RigPipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -245,7 +256,7 @@ impl RigPipelines {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rig"),
-            bind_group_layouts: &[Some(globals_layout), Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(globals_layout), Some(&bind_group_layout), Some(aerial_layout)],
             immediate_size: 0,
         });
         let opaque = make_rig_pipeline(
@@ -1350,10 +1361,13 @@ impl RigGpu {
                 }
                 // Subtract `origin` (camera target) in `f64` before casting to `f32` (`REBUILD §3.4`).
                 let pos = (world_pos - origin).to_f32();
+                let bone_h_above_root = (world_pos.z - body_pose.position.z).clamp(0.0, ROOT_H_MAX_M);
+                let h_q = ((bone_h_above_root / ROOT_H_MAX_M) * f64::from(ROOT_H_QUANT_MAX)).round() as u32;
+                let root_bits = (h_q & ROOT_H_QUANT_MAX) << ROOT_H_SHIFT;
                 self.scratch_counts[mesh_id as usize] += 1;
                 self.scratch_raw.push(RigInstance {
                     pos,
-                    mesh_and_flags: (mesh_id & MESH_ID_MASK) | base_flags,
+                    mesh_and_flags: (mesh_id & MESH_ID_MASK) | root_bits | base_flags,
                     rot: [world_rot.x as f32, world_rot.y as f32, world_rot.z as f32, world_rot.w as f32],
                 });
             }
@@ -1585,6 +1599,8 @@ impl RigGpu {
             wind2: view.wind.wind2,
             rule0: view.sway_rule.row0,
             rule1: view.sway_rule.row1,
+            daylight: view.daylight,
+            forward_ortho: view.forward_ortho,
         };
         let wind_bytes = bytemuck::bytes_of(&rig_wind);
         tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
@@ -1622,6 +1638,7 @@ pub(crate) fn pack_mesh_quads(mesh: &BodyLocalMesh, out: &mut Vec<GpuRigQuad>) {
 pub(crate) fn draw_rig_batches<'a>(
     pipelines: &'a RigPipelines,
     hdr_rig: Option<&'a wgpu::RenderPipeline>,
+    aerial_group: &'a wgpu::BindGroup,
     pass: &mut wgpu::RenderPass<'a>,
     rig: &'a RigDraw<'a>,
     xray: bool,
@@ -1637,6 +1654,7 @@ pub(crate) fn draw_rig_batches<'a>(
     };
     pass.set_pipeline(pipe);
     pass.set_bind_group(1, rig.bind_group, &[]);
+    pass.set_bind_group(2, aerial_group, &[]);
     let stride = size_of::<RigInstance>() as u64;
     for batch in rig.batches {
         let byte_start = u64::from(batch.first_instance) * stride;
