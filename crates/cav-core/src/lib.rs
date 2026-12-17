@@ -64,6 +64,7 @@ pub mod photometry;
 pub mod polyhedral;
 pub mod portable;
 pub mod prefab;
+pub mod rain;
 pub mod rayleigh;
 pub mod recipe;
 pub mod sky;
