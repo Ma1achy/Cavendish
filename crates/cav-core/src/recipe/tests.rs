@@ -71,7 +71,7 @@ fn a_recipe_is_bounded() {
     let message = chain(MAX_EXPRESSION_DEPTH + 1).validate("e").unwrap_err().0;
     assert!(message.contains(&MAX_EXPRESSION_DEPTH.to_string()), "{message}");
 
-    // A balanced tree of 255 nodes passes (depth 8); 259 nodes do not.
+    // A balanced tree of 1023 nodes passes (depth 10); 1027 nodes do not.
     let tree = |levels: usize| {
         let mut e = Expr::Const(1.0);
         for _ in 1..levels {
@@ -79,10 +79,10 @@ fn a_recipe_is_bounded() {
         }
         e
     };
-    assert_eq!(tree(8).size().0, 255);
-    assert!(tree(8).validate("e").is_ok());
-    let wide = Expr::Add(boxed(tree(8)), boxed(Expr::Add(boxed(Expr::Const(0.0)), boxed(Expr::Const(0.0)))));
-    assert_eq!(wide.size().0, 255 + 3 + 1);
+    assert_eq!(tree(10).size().0, 1023);
+    assert!(tree(10).validate("e").is_ok());
+    let wide = Expr::Add(boxed(tree(10)), boxed(Expr::Add(boxed(Expr::Const(0.0)), boxed(Expr::Const(0.0)))));
+    assert_eq!(wide.size().0, 1023 + 3 + 1);
     let message = wide.validate("e").unwrap_err().0;
     assert!(message.contains(&MAX_EXPRESSION_NODES.to_string()), "{message}");
     assert!(Expr::Const(f64::NAN).validate("e").is_err());
@@ -571,6 +571,7 @@ fn generators_call_no_transcendentals() {
         ("recipe.rs", include_str!("../recipe.rs")),
         ("recipe/forest.rs", include_str!("forest.rs")),
         ("recipe/structures.rs", include_str!("structures.rs")),
+        ("prefab.rs", include_str!("../prefab.rs")),
         ("voxel/world.rs (production)", world_prod),
         ("voxel/mod.rs", include_str!("../voxel/mod.rs")),
         ("density.rs (noise and hash part)", noise_part(include_str!("../density.rs"))),
@@ -1038,6 +1039,8 @@ fn forest_layer_matches_raster_oracle_and_round_trips_bytes() {
             Layer::Forest {
                 bark_material: 1,
                 foliage_material: 2,
+                foliage_shade_material: None,
+                foliage_tip_material: None,
                 lo: [-12.0, -12.0],
                 hi: [12.0, 12.0],
                 surface: Expr::Const(0.0),
@@ -1082,4 +1085,300 @@ fn forest_layer_matches_raster_oracle_and_round_trips_bytes() {
         }
     }
     assert!(bark_cells > 10 && foliage_cells > 50, "bark={bark_cells}, foliage={foliage_cells}");
+}
+
+#[test]
+fn multi_noise_fbm_ridged_warp_spline_range_slope_roundtrip_and_raster_parity() {
+    let fbm = Expr::Fbm { spacing_log2: 4, octaves: 4, gain: 0.5, amplitude: 6.0, salt: 11 };
+    let ridged = Expr::Ridged { spacing_log2: 5, octaves: 4, gain: 0.55, amplitude: 12.0, salt: 22 };
+    let warp = Expr::Warp {
+        spacing_log2: 5,
+        octaves: 3,
+        displacement_m: 14.0,
+        salt: 33,
+        inner: boxed(ridged.clone()),
+    };
+    let spline = Expr::Spline {
+        x: boxed(fbm.clone()),
+        points: vec![(-12.0, -4.0), (-2.0, 0.5), (3.0, 14.0), (12.0, 42.0)],
+    };
+    let combined =
+        Expr::Add(boxed(spline.clone()), boxed(Expr::Mul(boxed(Expr::Const(0.5)), boxed(warp.clone()))));
+
+    for (idx, expr) in [&fbm, &ridged, &warp, &spline, &combined].into_iter().enumerate() {
+        expr.validate("multi").unwrap_or_else(|e| panic!("expr {idx}: {e}"));
+        let (lo, hi) = expr.range();
+        let slope = expr.slope();
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi && slope.is_finite());
+        for (i, (x, y)) in points(5_000, 120.0).enumerate() {
+            let v = expr.eval(x, y, 77);
+            assert!(v >= lo - 1e-10 && v <= hi + 1e-10, "expr {idx}: {v} not in [{lo}, {hi}]");
+            let step = exp2i(-5 - (i % 6) as i32);
+            let w = expr.eval(x + step, y, 77);
+            assert!(
+                (w - v).abs() <= slope * step + 1e-10,
+                "expr {idx}: step jump {} > {}",
+                (w - v).abs(),
+                slope * step
+            );
+        }
+    }
+
+    // Rigorous bounds checks: Ridged stays in [0, max_sum]; Warp check_coordinates adds displacement_m.
+    let (r_lo, r_hi) = ridged.range();
+    assert_eq!(r_lo, 0.0);
+    assert!(r_hi > 12.0);
+    assert!(
+        Expr::Fbm { spacing_log2: 3, octaves: 0, gain: 0.5, amplitude: 1.0, salt: 0 }.validate("e").is_err()
+    );
+    assert!(
+        Expr::Fbm { spacing_log2: 3, octaves: 9, gain: 0.5, amplitude: 1.0, salt: 0 }.validate("e").is_err()
+    );
+    assert!(
+        Expr::Ridged { spacing_log2: 3, octaves: 3, gain: 0.95, amplitude: 1.0, salt: 0 }
+            .validate("e")
+            .is_err()
+    );
+    assert!(
+        Expr::Spline { x: boxed(Expr::Const(0.0)), points: vec![(0.0, 1.0), (0.0, 2.0)] }
+            .validate("e")
+            .is_err()
+    );
+    assert!(Expr::Spline { x: boxed(Expr::Const(0.0)), points: vec![(0.0, 1.0)] }.validate("e").is_err());
+
+    // Binary write/read round-trip + raster oracle parity.
+    let r = Recipe {
+        seed: 555,
+        layers: vec![Layer::HeightField {
+            material: 0,
+            lo: [-24.0, -24.0],
+            hi: [24.0, 24.0],
+            bottom: -15.0,
+            height: combined,
+        }],
+    };
+    r.validate().unwrap();
+    let bytes = r.to_bytes();
+    assert_eq!(Recipe::from_bytes(&bytes).unwrap(), r);
+
+    let g = Generator::new(&r).unwrap();
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 };
+    let empty = || (vec![0u8; CHUNK_CELLS], vec![0u8; CHUNK_CELLS]);
+    for z in -1..=2 {
+        let key = ChunkKey::new(0, 0, z);
+        let got = g.chunk(&grid, key).unwrap().as_ref().map_or_else(empty, Chunk::expand);
+        let expected = g.raster_chunk(&grid, key).unwrap();
+        assert_eq!(got, expected, "multi-noise raster mismatch at {key:?}");
+    }
+}
+
+#[test]
+fn forest_foliage_connects_to_wood_with_zero_detached_dust() {
+    use std::collections::VecDeque;
+
+    let pitch = 0.35;
+    for species in ALL_TREE_SPECIES {
+        let r = Recipe {
+            seed: 4242,
+            layers: vec![Layer::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                foliage_shade_material: Some(3),
+                foliage_tip_material: Some(4),
+                lo: [-1.0, -1.0],
+                hi: [1.0, 1.0],
+                surface: Expr::Const(0.0),
+                density_per_ha: 2500.0,
+                min_elevation: -5.0,
+                max_elevation: 5.0,
+                max_slope: 1.0,
+                size_weights: [0.0, 1.0, 0.0],
+                species: vec![ForestSpecies { species, size: Some(TreeSize::Medium), weight: 1.0 }],
+                salt: 7,
+            }],
+        };
+        let eval = match &r.layers[0] {
+            Layer::Forest {
+                lo,
+                hi,
+                surface,
+                density_per_ha,
+                min_elevation,
+                max_elevation,
+                max_slope,
+                size_weights,
+                species,
+                salt,
+                foliage_shade_material,
+                foliage_tip_material,
+                ..
+            } => ForestEvaluator::new(
+                *lo,
+                *hi,
+                surface.clone(),
+                *density_per_ha,
+                *min_elevation,
+                *max_elevation,
+                *max_slope,
+                *size_weights,
+                species.clone(),
+                r.seed,
+                keyed(r.seed, *salt),
+                *foliage_shade_material,
+                *foliage_tip_material,
+            ),
+            _ => unreachable!(),
+        };
+        let b = eval.bounds();
+        let nx = (((b.hi.x - b.lo.x) / pitch).ceil() as usize + 2).min(96);
+        let ny = (((b.hi.y - b.lo.y) / pitch).ceil() as usize + 2).min(96);
+        let nz = (((b.hi.z - b.lo.z) / pitch).ceil() as usize + 2).min(128);
+        let idx = |ix: usize, iy: usize, iz: usize| (iz * ny + iy) * nx + ix;
+        let mut kind = vec![0u8; nx * ny * nz];
+        let mut queue = VecDeque::new();
+        let mut visited = vec![false; nx * ny * nz];
+        let mut wood_count = 0usize;
+        let mut foliage_count = 0usize;
+        let mut shade_count = 0usize;
+        let mut mid_count = 0usize;
+        let mut tip_count = 0usize;
+
+        for iz in 0..nz {
+            let z = b.lo.z + (iz as f64 + 0.5) * pitch;
+            for iy in 0..ny {
+                let y = b.lo.y + (iy as f64 + 0.5) * pitch;
+                for ix in 0..nx {
+                    let x = b.lo.x + (ix as f64 + 0.5) * pitch;
+                    let p = Vec3::new(x, y, z);
+                    let id = idx(ix, iy, iz);
+                    // Sub-sample 3x3x3 inside the 0.35 m cell for wood so slender branches/leaders
+                    // (radius >= 0.08 m) that pass inside the cell register as connected wood.
+                    let mut has_wood = eval.contains_wood(p);
+                    if !has_wood {
+                        let step = pitch / 3.0;
+                        'sub: for sz in -1..=1 {
+                            for sy in -1..=1 {
+                                for sx in -1..=1 {
+                                    let sp = Vec3::new(
+                                        x + f64::from(sx) * step,
+                                        y + f64::from(sy) * step,
+                                        z + f64::from(sz) * step,
+                                    );
+                                    if eval.contains_wood(sp) {
+                                        has_wood = true;
+                                        break 'sub;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_wood {
+                        kind[id] = 1;
+                        wood_count += 1;
+                        visited[id] = true;
+                        queue.push_back((ix, iy, iz));
+                    } else if let Some(tone) = eval.foliage_tone_at(p) {
+                        kind[id] = 2;
+                        foliage_count += 1;
+                        match tone {
+                            forest::FoliageTone::Shade => shade_count += 1,
+                            forest::FoliageTone::Mid => mid_count += 1,
+                            forest::FoliageTone::Tip => tip_count += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wood_count > 10 && foliage_count > 40 && shade_count > 0 && mid_count > 0 && tip_count > 0,
+            "{species:?}: wood={wood_count}, foliage={foliage_count}, shade={shade_count}, mid={mid_count}, tip={tip_count}"
+        );
+
+        // 26-connected flood-fill from wood skeleton through foliage voxels.
+        let mut reached_foliage = 0usize;
+        while let Some((ix, iy, iz)) = queue.pop_front() {
+            for dz in -1isize..=1 {
+                let nz_i = iz as isize + dz;
+                if nz_i < 0 || nz_i >= nz as isize {
+                    continue;
+                }
+                for dy in -1isize..=1 {
+                    let ny_i = iy as isize + dy;
+                    if ny_i < 0 || ny_i >= ny as isize {
+                        continue;
+                    }
+                    for dx in -1isize..=1 {
+                        let nx_i = ix as isize + dx;
+                        if nx_i < 0 || nx_i >= nx as isize {
+                            continue;
+                        }
+                        let nid = idx(nx_i as usize, ny_i as usize, nz_i as usize);
+                        if !visited[nid] && kind[nid] == 2 {
+                            visited[nid] = true;
+                            reached_foliage += 1;
+                            queue.push_back((nx_i as usize, ny_i as usize, nz_i as usize));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            reached_foliage,
+            foliage_count,
+            "{species:?}: {} detached foliage voxels out of {foliage_count}!",
+            foliage_count - reached_foliage
+        );
+    }
+}
+
+#[test]
+fn prefab_core_primitives_cutouts_boathull_and_spatial_grid() {
+    use crate::prefab::{
+        CompiledPartKind, CompiledPrefab, CompiledPrefabPart, PrefabInstanceSolid, PrefabMaterialSolid,
+        PrefabSpatialIndex, SwayKind,
+    };
+
+    let sail_sway = SwayKind::ClothSail { pin: [0.0, 0.0, 2.0], span_m: 3.0 };
+    let parts = vec![
+        CompiledPrefabPart::cuboid([-2.0, -2.0, 0.0], [2.0, 2.0, 2.0], 1, false, None),
+        CompiledPrefabPart::cuboid([-1.0, -1.0, 0.5], [1.0, 2.5, 1.8], 1, true, None),
+        CompiledPrefabPart::rotated_box(
+            [0.0, 0.0, 2.5],
+            [2.0, 0.2, 2.0],
+            [0.0, 0.0, 45.0],
+            2,
+            false,
+            Some(sail_sway),
+        ),
+        CompiledPrefabPart::cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 3.0], 0.2, 0.1, 3, false, None),
+        CompiledPrefabPart::ellipsoid([0.0, 0.0, 3.2], [0.5, 0.5, 0.3], 4, false, None),
+    ];
+    let compiled = Arc::new(CompiledPrefab::new(parts));
+    assert_eq!(compiled.eval_local(Vec3::new(0.0, 0.05, 1.0)), Some((3, 3)));
+    assert_eq!(compiled.eval_local(Vec3::new(0.5, 0.5, 1.0)), None); // Carved by cutout
+    assert_eq!(compiled.eval_local(Vec3::new(-1.5, -1.5, 1.0)), Some((1, 0)));
+
+    // BoatHull test: pointed bow, hollow cockpit, trim & deck.
+    let boat = Arc::new(CompiledPrefab::new(vec![CompiledPrefabPart::boat_hull(
+        8.0, 2.6, 1.1, 0.35, 0.25, 1, 2, 3, false, None,
+    )]));
+    assert!(matches!(boat.parts[0].kind, CompiledPartKind::BoatHull { .. }));
+    assert_eq!(boat.eval_local(Vec3::new(0.0, 0.0, 0.85)), None); // Hollow cockpit
+    assert_eq!(boat.eval_local(Vec3::new(0.0, 0.0, 0.55)), Some((3, 0))); // Cockpit deck
+    assert_eq!(boat.eval_local(Vec3::new(0.0, 0.0, 0.12)), Some((1, 0))); // Keel fin
+    assert_eq!(boat.eval_local(Vec3::new(0.0, 3.85, 0.90)), Some((1, 0))); // Pointed bow
+
+    // Instance yaw rotation + spatial index + seam voxelisation.
+    let inst = Arc::new(PrefabInstanceSolid::new(Arc::clone(&boat), [0.0, 0.0, 0.0], 90.0, 1.0));
+    // +90 deg CCW moves +Y bow to -X!
+    assert_eq!(inst.material_at(Vec3::new(-3.85, 0.0, 0.90)), Some(1));
+    assert_eq!(inst.material_at(Vec3::new(0.0, 3.85, 0.90)), None);
+
+    let index = Arc::new(PrefabSpatialIndex::new(vec![inst]));
+    let slices = PrefabMaterialSolid::slices(&index);
+    let pieces: Vec<Piece<'_>> = slices.iter().map(|(s, m)| Piece { solid: s, material: *m }).collect();
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
+    let left = Generator::voxelise_pieces(&pieces, &grid, ChunkKey::new(-1, 0, 0)).unwrap().unwrap();
+    let right = Generator::voxelise_pieces(&pieces, &grid, ChunkKey::new(0, 0, 0)).unwrap().unwrap();
+    assert!(!left.tree.leaves.is_empty() && !right.tree.leaves.is_empty());
 }

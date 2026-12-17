@@ -7379,6 +7379,8 @@ mod tests {
             lod: LodSpec::default(),
             base: BaseSpec::Patch,
             recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
         };
         let plain = cav_sim::world::World::new(&spec);
         spec.materials[0].glow = Some(cav_sim::GlowSpec {

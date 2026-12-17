@@ -146,6 +146,23 @@ impl WorldKeys {
                 (solid.bounds(), hash.0)
             })
             .collect();
+        if let Some(prefab_index) = &world.prefab_index {
+            for (idx, (inst_spec, inst_solid)) in
+                spec.instances.iter().zip(prefab_index.instances()).enumerate()
+            {
+                let mut hash = Fnv::new();
+                hash.bytes(b"prefab-instance").word(idx as u64);
+                if let Ok(prefab_spec) = crate::world::prefab::load_prefab(&inst_spec.prefab, &spec.prefabs) {
+                    hash.bytes(serde_json::to_string(&prefab_spec).unwrap_or_default().as_bytes());
+                }
+                hash.bytes(serde_json::to_string(inst_spec).unwrap_or_default().as_bytes());
+                for &mat in inst_solid.materials() {
+                    let density = spec.materials.get(usize::from(mat)).map_or(0.0, |m| m.density);
+                    hash.word(u64::from(mat)).float(density);
+                }
+                pieces.push((inst_solid.bounds(), hash.0));
+            }
+        }
         if let (Some(recipe_spec), Some(generator)) = (&spec.recipe, &world.generator) {
             let core_recipe = recipe_spec.recipe();
             for ((idx, layer), solid) in core_recipe.layers.iter().enumerate().zip(generator.solids()) {
@@ -160,10 +177,21 @@ impl WorldKeys {
                     .word(mat as u64)
                     .float(density)
                     .bytes(&one_layer.to_bytes());
-                if let cav_core::recipe::Layer::Forest { foliage_material, .. } = layer {
+                if let cav_core::recipe::Layer::Forest {
+                    foliage_material,
+                    foliage_shade_material,
+                    foliage_tip_material,
+                    ..
+                } = layer
+                {
                     let fol = usize::from(*foliage_material);
                     let fol_density = spec.materials.get(fol).map_or(0.0, |m| m.density);
                     hash.word(fol as u64).float(fol_density);
+                    for opt_m in [*foliage_shade_material, *foliage_tip_material].into_iter().flatten() {
+                        let m = usize::from(opt_m);
+                        let d = spec.materials.get(m).map_or(0.0, |mat| mat.density);
+                        hash.word(m as u64).float(d);
+                    }
                 }
                 pieces.push((solid.bounds(), hash.0));
             }

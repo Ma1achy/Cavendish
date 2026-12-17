@@ -1389,6 +1389,8 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     std::fs::write(&walled_scene, walled_spec.to_ron()).unwrap();
 
@@ -1504,6 +1506,8 @@ fn cli_audio_render_r3_room_reverb_determinism_and_contrast() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let room_scene = scratch("audio-room-r3.ron");
     std::fs::write(&room_scene, room_spec.to_ron()).unwrap();
@@ -1602,6 +1606,8 @@ fn cli_audio_render_r3_r4_echo_and_r4_diffraction_flag() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let scene_path = scratch("audio-echo-r4.ron");
     std::fs::write(&scene_path, spec.to_ron()).unwrap();
@@ -1695,6 +1701,8 @@ fn cli_audio_render_r3_r4_echo_and_r4_diffraction_flag() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let wall_scene = scratch("audio-echo-40m.ron");
     std::fs::write(&wall_scene, wall_spec.to_ron()).unwrap();
