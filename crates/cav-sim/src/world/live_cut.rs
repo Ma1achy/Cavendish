@@ -383,66 +383,70 @@ impl LiveCut {
         .max(1);
         let seed_cache = self.cache.borrow().clone();
         let bound = self.bound.get();
-        let lane_caches: std::sync::Mutex<Vec<(CoarseCache, usize)>> =
-            std::sync::Mutex::new(Vec::with_capacity(threads));
+        type BrickEntry = (NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>);
         type BrickBuildResult = Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>;
-        let results: Vec<std::sync::Mutex<Option<BrickBuildResult>>> =
+        type TaskOutput = (BrickBuildResult, Vec<BrickEntry>, usize);
+        let results: Vec<std::sync::Mutex<Option<TaskOutput>>> =
             (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
         let world = &self.world;
         crate::pool::run(threads, pending.len(), &|idx| {
-            let (mut local_cache, mut local_held) = lane_caches
-                .lock()
-                .expect("lane cache lock")
-                .pop()
-                .unwrap_or_else(|| (seed_cache.clone(), seed_cache.len()));
+            // Each task runs against the immutable wave snapshot `seed_cache` so the built
+            // brick and its budget exhaustion never depend on thread count or completion order.
+            let mut local_cache = seed_cache.clone();
             let (level, key) = pending[idx];
             let made = world.coarse_brick(level, key, &mut local_cache);
-            if bound >= MAX_BRICKS_IN_A_BATCH {
-                local_cache.retain(|&(lvl, _), _| lvl >= 1);
-            }
-            while local_cache.len() > bound {
-                local_cache.pop_first();
-            }
-            local_held = local_held.max(local_cache.len());
-            *results[idx].lock().expect("result lock") = Some(made);
-            lane_caches.lock().expect("lane cache lock").push((local_cache, local_held));
+            let local_held = local_cache.len();
+            let keep_fine = bound < MAX_BRICKS_IN_A_BATCH;
+            let delta: Vec<BrickEntry> = local_cache
+                .into_iter()
+                .filter(|(k, _)| (keep_fine || k.0 >= 1) && !seed_cache.contains_key(k))
+                .collect();
+            *results[idx].lock().expect("result lock") = Some((made, delta, local_held));
         });
+        let mut built = 0u64;
+        let mut peak = self.held_most.get();
         {
             let mut cache = self.cache.borrow_mut();
-            let mut peak = self.held_most.get();
-            for (wcache, wheld) in lane_caches.into_inner().expect("lane cache lock") {
-                peak = peak.max(wheld);
-                for (k, v) in wcache {
-                    cache.entry(k).or_insert(v);
+            for (i, &(level, key)) in pending.iter().enumerate() {
+                let Some((made, delta, local_held)) = results[i].lock().expect("result").take() else {
+                    continue;
+                };
+                peak = peak.max(local_held);
+                for (k, v) in delta {
+                    match cache.get(&k) {
+                        None => {
+                            cache.insert(k, v);
+                        }
+                        Some(Some(existing)) if !existing.exact => {
+                            if v.as_ref().is_some_and(|b| b.exact) {
+                                cache.insert(k, v);
+                            }
+                        }
+                        Some(_) => {}
+                    }
                 }
+                built += 1;
+                let info = match made {
+                    Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
+                    Ok(Some(brick)) => NodeInfo {
+                        empty: false,
+                        error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                        cost: 1,
+                    },
+                    Err(_) => {
+                        self.failed.set(self.failed.get() + 1);
+                        NodeInfo { empty: false, error: 0, cost: 1 }
+                    }
+                };
+                if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
+                    *self.empty_snapshot.borrow_mut() = None;
+                }
+                self.memo.borrow_mut().insert((level, key), info);
             }
             while cache.len() > bound {
                 cache.pop_first();
             }
             self.held_most.set(peak.max(cache.len()));
-        }
-        let mut built = 0u64;
-        for (i, &(level, key)) in pending.iter().enumerate() {
-            let Some(made) = results[i].lock().expect("result").take() else {
-                continue;
-            };
-            built += 1;
-            let info = match made {
-                Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
-                Ok(Some(brick)) => NodeInfo {
-                    empty: false,
-                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                    cost: 1,
-                },
-                Err(_) => {
-                    self.failed.set(self.failed.get() + 1);
-                    NodeInfo { empty: false, error: 0, cost: 1 }
-                }
-            };
-            if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
-                *self.empty_snapshot.borrow_mut() = None;
-            }
-            self.memo.borrow_mut().insert((level, key), info);
         }
         built
     }
