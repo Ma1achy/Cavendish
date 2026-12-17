@@ -25,7 +25,7 @@ struct CloudDomeCompUniform {
     ortho_right: vec4<f32>,
     // [ortho_up.xyz, tone_in_comp (1.0 or 0.0)]
     ortho_up: vec4<f32>,
-    // [dome_w, dome_h, step_size (1, 2, or 4), flags (bit 0 = disable_aerial, bit 1 = is_ortho)]
+    // [dome_w, dome_h, step_size (1, 2, or 4), flags (bit 0 = disable_aerial)]
     grid: vec4<u32>,
 };
 
@@ -44,13 +44,53 @@ fn dc_wrap_idx(i: i32, n: i32) -> i32 {
     return ((i % n) + n) % n;
 }
 
+fn dc_fast_aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
+    let d = max(distance_m, 0.0);
+    if d <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let ground_r = aerial.depth.w;
+    let h0 = max(aerial.depth.z, 0.0);
+    let r = ground_r + h0;
+    let dg0 = h0 * (2.0 * ground_r + h0);
+    let t = 0.5 * d;
+    let dg = max(0.0, dg0 + t * (2.0 * r * dir_z + t));
+    let h = dg / (sqrt(ground_r * ground_r + dg) + ground_r);
+    let dr = exp(-h * aerial.rayleigh.w);
+    let dm = exp(-h * aerial.mie_ext.w);
+    let doz = max(0.0, 1.0 - abs(h - aerial.ozone.w) * aerial.extra.x);
+    let ext = aerial.rayleigh.xyz * dr + aerial.mie_ext.xyz * dm + aerial.ozone.xyz * doz;
+    return exp(-ext * d);
+}
+
+fn dc_fast_aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
+    let d = max(distance_m, 0.0);
+    if d <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let side_f = f32(AERIAL_LUT_SIDE);
+    let max_idx = f32(AERIAL_LUT_SIDE - 1u);
+    let px = clamp(clamp(u, 0.0, 1.0) * side_f - 0.5, 0.0, max_idx);
+    let py = clamp(clamp(v, 0.0, 1.0) * side_f - 0.5, 0.0, max_idx);
+    let i0 = min(u32(floor(px)), AERIAL_LUT_SIDE - 2u);
+    let j0 = min(u32(floor(py)), AERIAL_LUT_SIDE - 2u);
+    let fx = clamp(px - f32(i0), 0.0, 1.0);
+    let fy = clamp(py - f32(j0), 0.0, 1.0);
+    let min_d = max(aerial.depth.x, 1.0e-6);
+    var raw = vec3<f32>(0.0);
+    if d <= min_d {
+        let fz = clamp(d / min_d, 0.0, 1.0);
+        raw = aerial_bilerp_slice(i0, j0, fx, fy, 0u) * fz;
+    } else {
+        let pz = clamp(log(d / min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
+        let iz = min(u32(round(pz)), AERIAL_LUT_SIDE - 1u);
+        raw = aerial_bilerp_slice(i0, j0, fx, fy, iz);
+    }
+    return max(raw, vec3<f32>(0.0)) * aerial.viewport.w;
+}
+
 @fragment
 fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
-    let full_dims = vec2<i32>(textureDimensions(dome_resolved_depth));
-    let full_max = full_dims - vec2<i32>(1);
-    let full_coord = clamp(vec2<i32>(clip.xy), vec2<i32>(0), full_max);
-    let d_full = textureLoad(dome_resolved_depth, full_coord, 0).r;
-
     let u_px = clip.x * dc.cam_forward.w;
     let v_px = clip.y * dc.cam_right.w;
     let sx = 2.0 * u_px - 1.0;
@@ -60,6 +100,11 @@ fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<
     var rd = dc.cam_forward.xyz;
     var t_scene = DC_MAX_DIST_M;
     var has_scene = false;
+
+    let full_dims = vec2<i32>(textureDimensions(dome_resolved_depth));
+    let full_max = full_dims - vec2<i32>(1);
+    let full_coord = clamp(vec2<i32>(clip.xy), vec2<i32>(0), full_max);
+    let d_full = textureLoad(dome_resolved_depth, full_coord, 0).r;
 
     if near > 0.0 {
         let raw_dir = dc.cam_forward.xyz + sx * dc.cam_right.xyz + sy * dc.cam_up.xyz;
@@ -76,7 +121,7 @@ fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<
         t_scene = clamp(dc.ortho_lat.x * (1.0 - 2.0 * d_full), 0.0, DC_MAX_DIST_M);
     }
 
-    if has_scene && t_scene < dc.ortho_lat.w * 0.0 + dc.ortho_right.w {
+    if has_scene && t_scene < dc.ortho_right.w {
         discard;
     }
 
@@ -146,29 +191,29 @@ fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<
     }
 
     let disable_aerial = (dc.grid.w & 1u) != 0u;
-    let need_depth = has_scene || (aerial_is_on() && !disable_aerial);
-    if need_depth {
-        let d00 = textureLoad(dome_depth_tex, vec2<i32>(tx0, ty0), 0).r;
-        let d10 = textureLoad(dome_depth_tex, vec2<i32>(tx1, ty0), 0).r;
-        let d01 = textureLoad(dome_depth_tex, vec2<i32>(tx0, ty1), 0).r;
-        let d11 = textureLoad(dome_depth_tex, vec2<i32>(tx1, ty1), 0).r;
-        let op00 = w00 * max(1.0 - c00.w, 0.0);
-        let op10 = w10 * max(1.0 - c10.w, 0.0);
-        let op01 = w01 * max(1.0 - c01.w, 0.0);
-        let op11 = w11 * max(1.0 - c11.w, 0.0);
-        let op_sum = max(op00 + op10 + op01 + op11, 1.0e-5);
-        let d_cloud = (d00 * op00 + d10 * op10 + d01 * op01 + d11 * op11) / op_sum;
+    let need_aerial = aerial_is_on() && !disable_aerial;
+    if has_scene || need_aerial {
+        let near_tx = dc_wrap_idx(select(gx0, gx0 + 1, fx >= 0.5), grid_w) * step;
+        let near_ty = clamp(select(gy0, gy1, fy >= 0.5), y_min, y_max) * step;
+        let d_cloud = textureLoad(dome_depth_tex, vec2<i32>(near_tx, near_ty), 0).r;
 
         if has_scene && t_scene < d_cloud {
             discard;
         }
-        if aerial_is_on() && !disable_aerial {
-            let t_air = aerial_transmittance(rd.z, d_cloud);
+        if need_aerial {
             var u_air = u_px;
             if aerial.extra.y >= 0.5 {
                 u_air = 1.0 - u_air;
             }
-            let l_air = aerial_inscatter(u_air, v_px, d_cloud);
+            var t_air = vec3<f32>(1.0);
+            var l_air = vec3<f32>(0.0);
+            if step >= 4 {
+                t_air = dc_fast_aerial_transmittance(rd.z, d_cloud);
+                l_air = dc_fast_aerial_inscatter(u_air, v_px, d_cloud);
+            } else {
+                t_air = aerial_transmittance(rd.z, d_cloud);
+                l_air = aerial_inscatter(u_air, v_px, d_cloud);
+            }
             l_cloud = l_cloud * t_air + l_air * (1.0 - t_cloud);
         }
     }

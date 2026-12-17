@@ -151,6 +151,26 @@ fn c2_sample_shape_128(uvw: vec3<f32>) -> vec4<f32> {
     return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
 
+fn c2_sample_shape_128_nearest(uvw: vec3<f32>) -> vec4<f32> {
+    let sf = f32(C2_SHAPE_SIDE);
+    let p = (uvw - floor(uvw)) * sf;
+    let i0 = vec3<i32>(floor(p));
+    let x0 = c2_wrap_idx(i0.x, C2_SHAPE_SIDE);
+    let y0 = c2_wrap_idx(i0.y, C2_SHAPE_SIDE);
+    let z0 = c2_wrap_idx(i0.z, C2_SHAPE_SIDE);
+    return textureLoad(cloud_shape_tex, vec3<i32>(x0, y0, z0), 0);
+}
+
+fn c2_sample_erosion_32_nearest(uvw: vec3<f32>) -> vec3<f32> {
+    let sf = f32(C2_EROSION_SIDE);
+    let p = (uvw - floor(uvw)) * sf;
+    let i0 = vec3<i32>(floor(p));
+    let x0 = c2_wrap_idx(i0.x, C2_EROSION_SIDE);
+    let y0 = c2_wrap_idx(i0.y, C2_EROSION_SIDE);
+    let z0 = c2_wrap_idx(i0.z, C2_EROSION_SIDE);
+    return textureLoad(cloud_erosion_tex, vec3<i32>(x0, y0, z0), 0).xyz;
+}
+
 fn c2_sample_erosion_32(uvw: vec3<f32>) -> vec3<f32> {
     let sf = f32(C2_EROSION_SIDE);
     let p = (uvw - floor(uvw)) * sf - vec3<f32>(0.5);
@@ -186,7 +206,7 @@ fn c2_sample_weather_256(u_m: f32, v_m: f32) -> vec4<f32> {
     return textureLoad(cloud_weather_tex, vec2<i32>(ix, iy), 0);
 }
 
-fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
+fn c2_sample_cheap_mode(pos_uvz: vec3<f32>, y_norm: f32, nearest: bool) -> f32 {
     if y_norm <= 0.0 || y_norm >= 1.0 {
         return 0.0;
     }
@@ -217,12 +237,21 @@ fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
         v_s * shape_scale * 2.0,
         y_scaled * 0.5 + c2.boil.w * 0.0005,
     );
-    let s = c2_sample_shape_128(uvw);
+    var s = vec4<f32>(0.0);
+    if nearest {
+        s = c2_sample_shape_128_nearest(uvw);
+    } else {
+        s = c2_sample_shape_128(uvw);
+    }
     let low_fbm = 0.625 * s.y + 0.25 * s.z + 0.125 * s.w;
     let base_shape = clamp(c2_remap(s.x, -(1.0 - low_fbm), 1.0, 0.0, 1.0), 0.0, 1.0);
     let shaped = base_shape * h_prof;
     let threshold = 1.0 - cov * 0.85;
     return clamp(c2_remap(shaped, threshold, 1.0, 0.0, 1.0), 0.0, 1.0);
+}
+
+fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
+    return c2_sample_cheap_mode(pos_uvz, y_norm, false);
 }
 
 fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
@@ -236,7 +265,12 @@ fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
     let z_shift = (pos_uvz.z - c2.boil.w) * inv_erode;
     let uvw_a = vec3<f32>(u_s * inv_erode + c2.boil.x, v_s * inv_erode, z_shift + c2.boil.x);
     let uvw_b = vec3<f32>(u_s * inv_erode + c2.boil.y, v_s * inv_erode, z_shift + c2.boil.y);
-    let e = mix(c2_sample_erosion_32(uvw_a), c2_sample_erosion_32(uvw_b), c2.boil.z);
+    var e = vec3<f32>(0.0);
+    if (c2.counts.y & 8u) != 0u {
+        e = mix(c2_sample_erosion_32_nearest(uvw_a), c2_sample_erosion_32_nearest(uvw_b), c2.boil.z);
+    } else {
+        e = mix(c2_sample_erosion_32(uvw_a), c2_sample_erosion_32(uvw_b), c2.boil.z);
+    }
     let erod_fbm = 0.625 * e.x + 0.25 * e.y + 0.125 * e.z;
     let erod_mod = (1.0 - erod_fbm) * (0.35 + 0.65 * y_norm);
     let eroded = clamp(c2_remap(cheap, erod_mod * 0.45, 1.0, 0.0, 1.0), 0.0, 1.0);
@@ -251,7 +285,7 @@ fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
     return c2.shear_ext.w * anvil_scale * density_frac;
 }
 
-fn c2_cone_light_optical_depth(pos_uvz: vec3<f32>) -> f32 {
+fn c2_cone_light_optical_depth_mode(pos_uvz: vec3<f32>, nearest: bool) -> f32 {
     let sun_u = c2.sun_albedo.x * c2.basis_orig.x + c2.sun_albedo.y * c2.basis_orig.y;
     let sun_v = -c2.sun_albedo.x * c2.basis_orig.y + c2.sun_albedo.y * c2.basis_orig.x;
     let sun_uvz = vec3<f32>(sun_u, sun_v, c2.sun_albedo.z);
@@ -269,13 +303,29 @@ fn c2_cone_light_optical_depth(pos_uvz: vec3<f32>) -> f32 {
     let ds_mults = array<f32, 6>(0.8, 0.7, 0.9, 1.1, 1.3, 3.0);
 
     var tau = 0.0;
+    if nearest {
+        let f_idxs = array<u32, 3>(0u, 2u, 5u);
+        let f_ds = array<f32, 3>(1.5, 2.5, 4.0);
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            let m = f_idxs[k];
+            let dist = mults[m] * step_base;
+            let cone_r = select(0.10, 0.28, m < 5u) * dist;
+            let p = pos_uvz + sun_uvz * dist + offsets[m] * cone_r;
+            let y_norm = (p.z - c2.shell.x) / c2.shell.y;
+            if y_norm > 0.0 && y_norm < 1.0 {
+                let d_cheap = c2_sample_cheap_mode(p, y_norm, true);
+                tau = tau + d_cheap * c2.shear_ext.w * 0.75 * (step_base * f_ds[k]);
+            }
+        }
+        return tau;
+    }
     for (var m = 0u; m < 6u; m = m + 1u) {
         let dist = mults[m] * step_base;
         let cone_r = select(0.10, 0.28, m < 5u) * dist;
         let p = pos_uvz + sun_uvz * dist + offsets[m] * cone_r;
         let y_norm = (p.z - c2.shell.x) / c2.shell.y;
         if y_norm > 0.0 && y_norm < 1.0 {
-            let d_cheap = c2_sample_cheap(p, y_norm);
+            let d_cheap = c2_sample_cheap_mode(p, y_norm, false);
             tau = tau + d_cheap * c2.shear_ext.w * 0.75 * (step_base * ds_mults[m]);
         }
     }
@@ -426,8 +476,12 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
     let ground_r = c2.shell.z;
     let omega_0 = c2.sun_albedo.w;
     let ext_ref = max(c2.shear_ext.w, 1.0e-4);
+    let fast_slice = (c2.counts.y & 8u) != 0u;
+    let t_stop = select(0.005, 0.02, fast_slice);
 
-    while t_curr < t_exit && t_beam > 0.005 && fine_steps < max_fine && macro_steps < 64u {
+    let max_macro = select(64u, 48u, fast_slice);
+
+    while t_curr < t_exit && t_beam > t_stop && fine_steps < max_fine && macro_steps < max_macro {
         macro_steps = macro_steps + 1u;
         let t_macro_next = min(min(m_tmax_u, m_tmax_v), min(m_tmax_z, t_exit));
         let mc_u = (f32(mu) + 0.5) * m_du;
@@ -436,13 +490,16 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
         let drop = (t_curr * t_curr) / (2.0 * ground_r);
         let y_mid = ((mc_z - drop) - c2.shell.x) / c2.shell.y;
 
-        let w0 = c2_sample_weather_256(mc_u, mc_v).x;
-        let w1 = c2_sample_weather_256(mc_u - 0.4 * m_du, mc_v).x;
-        let w2 = c2_sample_weather_256(mc_u + 0.4 * m_du, mc_v).x;
-        let w3 = c2_sample_weather_256(mc_u, mc_v - 0.4 * m_dv).x;
-        let w4 = c2_sample_weather_256(mc_u, mc_v + 0.4 * m_dv).x;
-        let cov_macro = max(max(w0, max(w1, w2)), max(w3, w4));
-        let anvil_maybe = c2.counts.x == 5u && y_mid > 0.65;
+        var cov_macro = 0.0;
+        if y_mid >= -0.35 && y_mid <= 1.35 {
+            let w0 = c2_sample_weather_256(mc_u, mc_v).x;
+            let w1 = c2_sample_weather_256(mc_u - 0.4 * m_du, mc_v).x;
+            let w2 = c2_sample_weather_256(mc_u + 0.4 * m_du, mc_v).x;
+            let w3 = c2_sample_weather_256(mc_u, mc_v - 0.4 * m_dv).x;
+            let w4 = c2_sample_weather_256(mc_u, mc_v + 0.4 * m_dv).x;
+            cov_macro = max(max(w0, max(w1, w2)), max(w3, w4));
+        }
+        let anvil_maybe = c2.counts.x == 5u && y_mid > 0.65 && y_mid <= 1.35;
 
         if (cov_macro > 0.0 || anvil_maybe) && t_macro_next > t_curr {
             let fp = vec3<f32>(
@@ -462,10 +519,12 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
 
             var ft = t_curr;
             var last_face = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd_z >= 0.0));
-            while ft < t_macro_next && t_beam > 0.005 && fine_steps < max_fine {
+            var prev_solid = false;
+            while ft < t_macro_next && t_beam > t_stop && fine_steps < max_fine {
                 fine_steps = fine_steps + 1u;
                 let ft_next = min(min(f_tmax_u, f_tmax_v), min(f_tmax_z, t_macro_next));
                 let ds = max(ft_next - ft, 0.0);
+                var step_solid = false;
                 if ds > 1.0e-4 {
                     let cu = (f32(iu) + 0.5) * du;
                     let cv = (f32(iv) + 0.5) * dv;
@@ -474,11 +533,12 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
                     let h_drop = (t_mid * t_mid) / (2.0 * ground_r);
                     let cell_pos = vec3<f32>(cu, cv, cz - h_drop);
                     let y_norm = (cell_pos.z - c2.shell.x) / c2.shell.y;
-                    let cheap = c2_sample_cheap(cell_pos, y_norm);
+                    let cheap = c2_sample_cheap_mode(cell_pos, y_norm, fast_slice);
                     if cheap > 0.0 {
                         let sigma_t = c2_sample_full(cell_pos, y_norm, cheap);
                         if sigma_t > 1.0e-5 {
-                            let tau_sun = c2_cone_light_optical_depth(cell_pos);
+                            step_solid = true;
+                            let tau_sun = c2_cone_light_optical_depth_mode(cell_pos, fast_slice);
                             let powder = c2_beer_powder(tau_sun, cos_theta, c2.sun_irrad.w);
                             let tr_beam = exp(-sigma_t * ds);
                             let w_step = t_beam * (1.0 - tr_beam);
@@ -493,27 +553,34 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
                             let sun_face = 0.85 + 0.30 * max(dot(n_world, c2.sun_albedo.xyz), -0.5);
 
                             var bevel_ao = 1.0;
-                            if alpha_face > 0.25 {
-                                let hit_p = vec3<f32>(
-                                    ro_u + ft * rd_u,
-                                    ro_v + ft * rd_v,
-                                    ro_z + ft * rd_z,
-                                );
-                                let fuv = vec3<f32>(
-                                    fract(hit_p.x / du),
-                                    fract(hit_p.y / dv),
-                                    fract(hit_p.z / dz),
-                                );
-                                var edge = 0.5;
-                                if abs(last_face.x) > 0.5 {
-                                    edge = min(min(fuv.y, 1.0 - fuv.y), min(fuv.z, 1.0 - fuv.z));
-                                } else if abs(last_face.y) > 0.5 {
-                                    edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.z, 1.0 - fuv.z));
-                                } else {
-                                    edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y));
+                            if !fast_slice && alpha_face > 0.25 && c2.counts.x != 0u {
+                                var bevel = 1.0;
+                                if !prev_solid {
+                                    let hit_p = vec3<f32>(
+                                        ro_u + ft * rd_u,
+                                        ro_v + ft * rd_v,
+                                        ro_z + ft * rd_z,
+                                    );
+                                    let fuv = vec3<f32>(
+                                        fract(hit_p.x / du),
+                                        fract(hit_p.y / dv),
+                                        fract(hit_p.z / dz),
+                                    );
+                                    var edge = 0.5;
+                                    if abs(last_face.x) > 0.5 {
+                                        edge = min(min(fuv.y, 1.0 - fuv.y), min(fuv.z, 1.0 - fuv.z));
+                                    } else if abs(last_face.y) > 0.5 {
+                                        edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.z, 1.0 - fuv.z));
+                                    } else {
+                                        edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y));
+                                    }
+                                    bevel = 0.90 + 0.10 * smoothstep(0.0, 0.08, edge);
                                 }
-                                let bevel = 0.90 + 0.10 * smoothstep(0.0, 0.08, edge);
-                                let up_n = c2_sample_cheap(cell_pos + vec3<f32>(0.0, 0.0, dz), y_norm + dz / c2.shell.y);
+                                let up_n = c2_sample_cheap_mode(
+                                    cell_pos + vec3<f32>(0.0, 0.0, dz),
+                                    y_norm + dz / c2.shell.y,
+                                    fast_slice,
+                                );
                                 let occ = clamp(1.0 - 0.18 * up_n, 0.78, 1.0);
                                 bevel_ao = mix(1.0, bevel * occ, alpha_face);
                             }
@@ -545,6 +612,7 @@ fn c2_march_volume(ro_rel: vec3<f32>, rd: vec3<f32>, t_scene: f32) -> C2MarchHit
                 }
 
                 ft = ft_next;
+                prev_solid = step_solid;
                 if f_tmax_u <= f_tmax_v && f_tmax_u <= f_tmax_z {
                     iu = iu + step_u;
                     f_tmax_u = f_tmax_u + f_tdelta_u;

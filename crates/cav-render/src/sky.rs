@@ -950,11 +950,11 @@ impl SkyGpu {
     /// Draws the fullscreen sky triangle at Reversed-Z `depth == 0.0` (`CompareFunction::Equal`)
     /// into `pass` with an optional C1 clouds `@group(1)` bind group (`pipelines.clouds_dummy`
     /// when `None`). Must be called after [`Self::prepare`].
-    pub(crate) fn draw_with_clouds<'a>(
-        &'a self,
-        pipelines: &'a SkyPipelines,
-        pass: &mut wgpu::RenderPass<'a>,
-        clouds_sky: Option<&'a wgpu::BindGroup>,
+    pub(crate) fn draw_with_clouds(
+        &self,
+        pipelines: &SkyPipelines,
+        pass: &mut wgpu::RenderPass<'_>,
+        clouds_sky: Option<&wgpu::BindGroup>,
     ) {
         let Some(u_state) = &self.uniform_state else { return };
         let bind_group = match (self.sky.mode, &self.atmosphere_state) {

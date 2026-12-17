@@ -414,10 +414,17 @@ pub struct CloudC2Uniform {
 }
 
 impl CloudC2Uniform {
-    /// Lowers `(cpu, camera, pane_size, control)` into the exact `CloudC2Uniform` layout read by
-    /// `clouds_march.wgsl`.
+    /// Lowers `(cpu, camera, pane_size, control, fast_dome_slice, max_fine_steps)` into the exact
+    /// `CloudC2Uniform` layout read by `clouds_march.wgsl` and `clouds_dome_march.wgsl`.
     #[must_use]
-    pub fn of(cpu: &CloudC2Cpu, camera: &Camera, pane_size: [u32; 2], control: CloudControl) -> Self {
+    pub fn of(
+        cpu: &CloudC2Cpu,
+        camera: &Camera,
+        pane_size: [u32; 2],
+        control: CloudControl,
+        fast_dome_slice: bool,
+        max_fine_steps: u32,
+    ) -> Self {
         let full_w = pane_size[0].max(1);
         let full_h = pane_size[1].max(1);
         let half_w = full_w.div_ceil(2);
@@ -435,6 +442,9 @@ impl CloudC2Uniform {
         }
         if control == CloudControl::DisableAerialPerspective {
             flags |= 4;
+        }
+        if fast_dome_slice {
+            flags |= 8;
         }
 
         Self {
@@ -480,7 +490,7 @@ impl CloudC2Uniform {
             ],
             phase_wren: [cpu.dual_phase[0], cpu.dual_phase[1], cpu.dual_phase[2], cpu.wrenninge.c],
             dims: [full_w, full_h, half_w, half_h],
-            counts: [cpu.cloud_type.code(), flags, CLOUD_MAX_FINE_STEPS, cpu.wrenninge.octaves],
+            counts: [cpu.cloud_type.code(), flags, max_fine_steps.max(1), cpu.wrenninge.octaves],
         }
     }
 }
@@ -523,7 +533,7 @@ impl CloudDomeCompositeUniform {
         camera: &Camera,
         pane_size: [u32; 2],
         observer_height_m: f32,
-        ground_radius_m: f32,
+        lat_horiz: f32,
         base_altitude_m: f32,
         slices: u32,
         tone_in_comp: bool,
@@ -536,7 +546,6 @@ impl CloudDomeCompositeUniform {
         let up = camera.up.to_f32();
         let aspect = (f64::from(full_w) / f64::from(full_h)) as f32;
         let half_height = camera.half_height as f32;
-        let lat_horiz = cloud_dome_horizon_lat(ground_radius_m, observer_height_m);
         let min_shell_dist_m = if observer_height_m < base_altitude_m {
             (base_altitude_m - observer_height_m).max(0.0)
         } else {
@@ -1060,7 +1069,6 @@ struct CloudsC2Resources {
     pending_lat_horiz: f32,
     pending_base_altitude_m: f32,
     pending_observer_height_m: f32,
-    pending_ground_radius_m: f32,
 }
 
 impl CloudsC2Resources {
@@ -1379,7 +1387,6 @@ impl CloudsC2Resources {
             pending_lat_horiz: 0.0,
             pending_base_altitude_m: 1_200.0,
             pending_observer_height_m: 1.6,
-            pending_ground_radius_m: 6_360_000.0,
         }
     }
 
@@ -1531,11 +1538,10 @@ impl std::fmt::Debug for CloudsGpu {
     }
 }
 
-/// Per-frame GPU handles returned by [`CloudsGpu::prepare`] when clouds are active.
-pub(crate) struct CloudsPrepared<'a> {
-    pub(crate) sky_bind_group: Option<&'a wgpu::BindGroup>,
-    pub(crate) coverage_view: &'a wgpu::TextureView,
-    pub(crate) shadow_uniform: &'a TrackedBuffer,
+/// Per-frame active state returned by [`CloudsGpu::prepare`] (`Copy`, zero lifetime borrow).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloudsPrepared {
+    pub(crate) c1_active: bool,
     pub(crate) c2_active: bool,
 }
 
@@ -1606,11 +1612,30 @@ impl CloudsGpu {
         crate::hdr::read_rgba16float_rgb(gpu, raw_tex).map(Some)
     }
 
+    /// Returns the C1 sky bind group when C1 is active for the current frame.
+    pub(crate) fn sky_bind_group(&self, prepared: CloudsPrepared) -> Option<&wgpu::BindGroup> {
+        if prepared.c1_active { self.resources.as_ref().map(|r| &r.sky_bind_group) } else { None }
+    }
+
+    /// Returns `(coverage_view, shadow_uniform)` when C1 or C2 clouds are active for world shadows.
+    pub(crate) fn shadow_resources(
+        &self,
+        prepared: CloudsPrepared,
+    ) -> Option<(&wgpu::TextureView, &TrackedBuffer)> {
+        if prepared.c2_active {
+            self.c2_resources.as_ref().map(|c2| (&c2.weather_view, &c2.shadow_uniform))
+        } else if prepared.c1_active {
+            self.resources.as_ref().map(|r| (&r.coverage_view, &r.shadow_uniform))
+        } else {
+            None
+        }
+    }
+
     /// Prepares GPU coverage/weather/noise textures and uniforms for the current frame, returning
     /// `None` (`0 B` allocated if not yet created) when clouds are off or `coverage == 0.0`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare<'a>(
-        &'a mut self,
+    pub(crate) fn prepare(
+        &mut self,
         gpu: &Gpu,
         sky_layout: &wgpu::BindGroupLayout,
         aerial_layout: &wgpu::BindGroupLayout,
@@ -1623,7 +1648,7 @@ impl CloudsGpu {
         observer_height_m: f32,
         sun_direction: [f32; 3],
         exposure_scale: f32,
-    ) -> (Option<CloudsPrepared<'a>>, u64) {
+    ) -> (Option<CloudsPrepared>, u64) {
         let (spec, wind) = match weather_override {
             Some((s, w)) => (s, w),
             None => (&self.spec, &self.wind),
@@ -1719,7 +1744,17 @@ impl CloudsGpu {
                 uploaded += bytes.len() as u64;
             }
 
-            let march_u = CloudC2Uniform::of(&cpu_c2, camera, pane_size, self.control);
+            let (fast_dome_slice, max_fine_steps) = match self.dispatch_mode {
+                CloudDispatchMode::CloudDome { slices } => {
+                    let s = slices.max(1);
+                    if s < 4 { (true, 14) } else { (false, CLOUD_MAX_FINE_STEPS) }
+                }
+                CloudDispatchMode::HalfResScreen | CloudDispatchMode::QuarterResReproject => {
+                    (false, CLOUD_MAX_FINE_STEPS)
+                }
+            };
+            let march_u =
+                CloudC2Uniform::of(&cpu_c2, camera, pane_size, self.control, fast_dome_slice, max_fine_steps);
             if c2.last_march_uniform != Some(march_u) {
                 tracked::write_buffer(gpu, &c2.march_uniform, 0, bytemuck::bytes_of(&march_u));
                 c2.last_march_uniform = Some(march_u);
@@ -1730,7 +1765,6 @@ impl CloudsGpu {
             c2.pending_lat_horiz = lat_horiz;
             c2.pending_base_altitude_m = cpu_c2.base_altitude_m;
             c2.pending_observer_height_m = observer_height_m;
-            c2.pending_ground_radius_m = cpu_c2.ground_radius_m;
             if let CloudDispatchMode::CloudDome { slices } = self.dispatch_mode {
                 let slices_norm = slices.max(1);
                 c2.pending_dome_slices = slices_norm;
@@ -1751,15 +1785,7 @@ impl CloudsGpu {
                 uploaded += size_of::<CloudShadowUniform>() as u64;
             }
 
-            return (
-                Some(CloudsPrepared {
-                    sky_bind_group: None,
-                    coverage_view: &c2.weather_view,
-                    shadow_uniform: &c2.shadow_uniform,
-                    c2_active: true,
-                }),
-                uploaded,
-            );
+            return (Some(CloudsPrepared { c1_active: false, c2_active: true }), uploaded);
         }
 
         if self.resources.is_none() {
@@ -1867,15 +1893,75 @@ impl CloudsGpu {
             uploaded += size_of::<CloudShadowUniform>() as u64;
         }
 
-        (
-            Some(CloudsPrepared {
-                sky_bind_group: Some(&res.sky_bind_group),
-                coverage_view: &res.coverage_view,
-                shadow_uniform: &res.shadow_uniform,
-                c2_active: false,
-            }),
-            uploaded,
-        )
+        (Some(CloudsPrepared { c1_active: true, c2_active: false }), uploaded)
+    }
+
+    /// Encodes the Cloud Dome compute march (`"clouds dome march"`) before `"scene"`, returning
+    /// `(passes, dispatches, bytes_uploaded)`.
+    pub(crate) fn encode_dome_march(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        aerial_layout: &wgpu::BindGroupLayout,
+        timing: &mut FrameTiming<'_>,
+    ) -> (u64, u64, u64) {
+        let Some(c2) = self.c2_resources.as_mut() else {
+            return (0, 0, 0);
+        };
+        c2.scratch = None;
+        c2.reproj = None;
+        if c2.dome.is_none() {
+            c2.dome =
+                Some(CloudsDomeState::new(gpu, &c2.march_layout_0, &c2.march_depth_layout, aerial_layout));
+        }
+        let dome = c2.dome.as_mut().expect("allocated above");
+        let slices = c2.pending_dome_slices.max(1);
+        let active_slices = slices.min(CLOUD_DOME_SLICES_MAX);
+        let sub_samples =
+            if slices >= CLOUD_DOME_SLICES_MAX { slices.div_ceil(CLOUD_DOME_SLICES_MAX).max(4) } else { 1 };
+        let mut uploaded = 0u64;
+        let mut passes = 0u64;
+        let mut draws = 0u64;
+
+        let need_march = dome.last_dome_key.as_ref() != c2.pending_dome_key.as_ref();
+        if need_march {
+            let params_key = (sub_samples, c2.pending_lat_horiz.to_bits());
+            if dome.last_march_params != Some(params_key) {
+                for s in 0..CLOUD_DOME_SLICES_MAX {
+                    let u = CloudDomeMarchUniform {
+                        params: [s, sub_samples, CLOUD_DOME_WIDTH, CLOUD_DOME_HEIGHT],
+                        horizon: [c2.pending_lat_horiz, 0.0, 0.0, 0.0],
+                    };
+                    tracked::write_buffer(
+                        gpu,
+                        &dome.march_uniform,
+                        u64::from(s) * DOME_UNIFORM_STRIDE,
+                        bytemuck::bytes_of(&u),
+                    );
+                }
+                dome.last_march_params = Some(params_key);
+                uploaded += u64::from(CLOUD_DOME_SLICES_MAX) * size_of::<CloudDomeMarchUniform>() as u64;
+            }
+
+            let wg_x = (CLOUD_DOME_WIDTH / 4).div_ceil(8);
+            let wg_y = (CLOUD_DOME_HEIGHT / 4).div_ceil(8);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("clouds dome march"),
+                    timestamp_writes: timing.compute_writes("gpu.clouds.march"),
+                });
+                cpass.set_pipeline(&dome.march_pipeline);
+                cpass.set_bind_group(0, &c2.march_bg_0, &[]);
+                for s in 0..active_slices {
+                    cpass.set_bind_group(1, &dome.march_bg_1, &[(u64::from(s) * DOME_UNIFORM_STRIDE) as u32]);
+                    cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+            }
+            dome.last_dome_key = c2.pending_dome_key.clone();
+            passes += 1;
+            draws += u64::from(active_slices);
+        }
+        (passes, draws, uploaded)
     }
 
     /// Encodes the C2 volumetric march + composite according to [`Self::dispatch_mode`]
@@ -1904,73 +1990,19 @@ impl CloudsGpu {
 
         match self.dispatch_mode {
             CloudDispatchMode::CloudDome { .. } => {
-                c2.scratch = None;
-                c2.reproj = None;
-                if c2.dome.is_none() {
-                    c2.dome = Some(CloudsDomeState::new(
-                        gpu,
-                        &c2.march_layout_0,
-                        &c2.march_depth_layout,
-                        aerial_layout,
-                    ));
-                }
+                let (passes_m, draws_m, up_m) = self.encode_dome_march(gpu, encoder, aerial_layout, timing);
+                let c2 = self.c2_resources.as_mut().expect("allocated above");
                 let dome = c2.dome.as_mut().expect("allocated above");
                 let slices = c2.pending_dome_slices.max(1);
-                let active_slices = slices.min(CLOUD_DOME_SLICES_MAX);
-                let sub_samples = slices.div_ceil(CLOUD_DOME_SLICES_MAX).max(1);
-                let mut uploaded = 0u64;
-                let mut passes = 0u64;
-                let mut draws = 0u64;
-
-                let need_march = dome.last_dome_key.as_ref() != c2.pending_dome_key.as_ref();
-                if need_march {
-                    let params_key = (sub_samples, c2.pending_lat_horiz.to_bits());
-                    if dome.last_march_params != Some(params_key) {
-                        for s in 0..CLOUD_DOME_SLICES_MAX {
-                            let u = CloudDomeMarchUniform {
-                                params: [s, sub_samples, CLOUD_DOME_WIDTH, CLOUD_DOME_HEIGHT],
-                                horizon: [c2.pending_lat_horiz, 0.0, 0.0, 0.0],
-                            };
-                            tracked::write_buffer(
-                                gpu,
-                                &dome.march_uniform,
-                                u64::from(s) * DOME_UNIFORM_STRIDE,
-                                bytemuck::bytes_of(&u),
-                            );
-                        }
-                        dome.last_march_params = Some(params_key);
-                        uploaded +=
-                            u64::from(CLOUD_DOME_SLICES_MAX) * size_of::<CloudDomeMarchUniform>() as u64;
-                    }
-
-                    let wg_x = (CLOUD_DOME_WIDTH / 4).div_ceil(8);
-                    let wg_y = (CLOUD_DOME_HEIGHT / 4).div_ceil(8);
-                    {
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("clouds dome march"),
-                            timestamp_writes: timing.compute_writes("gpu.clouds.march"),
-                        });
-                        cpass.set_pipeline(&dome.march_pipeline);
-                        cpass.set_bind_group(0, &c2.march_bg_0, &[]);
-                        for s in 0..active_slices {
-                            cpass.set_bind_group(
-                                1,
-                                &dome.march_bg_1,
-                                &[(u64::from(s) * DOME_UNIFORM_STRIDE) as u32],
-                            );
-                            cpass.dispatch_workgroups(wg_x, wg_y, 1);
-                        }
-                    }
-                    dome.last_dome_key = c2.pending_dome_key.clone();
-                    passes += 1;
-                    draws += u64::from(active_slices);
-                }
+                let mut uploaded = up_m;
+                let mut passes = passes_m;
+                let mut draws = draws_m;
 
                 let dc_u = CloudDomeCompositeUniform::of(
                     camera,
                     pane_size,
                     c2.pending_observer_height_m,
-                    c2.pending_ground_radius_m,
+                    c2.pending_lat_horiz,
                     c2.pending_base_altitude_m,
                     slices,
                     tone_in_comp,
