@@ -543,10 +543,7 @@ pub fn builtin_prefab_names() -> &'static [&'static str] {
 }
 
 fn builtin_prefab_ron(name: &str) -> Option<&'static str> {
-    match name {
-        "test_cottage" => Some(TEST_COTTAGE_RON),
-        _ => None,
-    }
+    BUILTIN_PREFABS.iter().find(|&&(n, _, _)| n == name).map(|&(_, _, ron)| ron)
 }
 
 fn is_safe_prefab_name(name: &str) -> bool {
