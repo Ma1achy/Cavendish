@@ -44,11 +44,11 @@ mod forest;
 mod structures;
 use std::sync::Arc;
 
-use forest::ForestEvaluator;
 pub use forest::{
     ALL_TREE_SIZES, ALL_TREE_SPECIES, ForestSpecies, MAX_FOREST_DENSITY_PER_HA, MAX_FOREST_SPECIES, TreeSize,
     TreeSpecies,
 };
+use forest::{FoliageTone, ForestEvaluator};
 pub use structures::{ALL_STRUCTURES, Structure, TreePart};
 
 use crate::Vec3;
@@ -65,9 +65,19 @@ use crate::voxel::{Aabb, Budget, Leaf, MAX_SUPERSAMPLE, VoxTree, VoxelError};
 /// The most layers a recipe may have (row X7).
 pub const MAX_RECIPE_LAYERS: usize = 64;
 /// The deepest an expression may nest, its root at depth 1 (row X7).
-pub const MAX_EXPRESSION_DEPTH: usize = 16;
+pub const MAX_EXPRESSION_DEPTH: usize = 24;
 /// The most nodes one expression may have (a bound on its evaluation time, row X7).
-pub const MAX_EXPRESSION_NODES: usize = 256;
+pub const MAX_EXPRESSION_NODES: usize = 1024;
+/// The most octaves for [`Expr::Fbm`], [`Expr::Ridged`], and [`Expr::Warp`].
+pub const MAX_FBM_OCTAVES: u8 = 8;
+/// The smallest persistence gain for [`Expr::Fbm`] and [`Expr::Ridged`].
+pub const MIN_FBM_GAIN: f64 = 0.1;
+/// The largest persistence gain for [`Expr::Fbm`] and [`Expr::Ridged`].
+pub const MAX_FBM_GAIN: f64 = 0.9;
+/// The fewest knots in [`Expr::Spline`].
+pub const MIN_SPLINE_POINTS: usize = 2;
+/// The most knots in [`Expr::Spline`].
+pub const MAX_SPLINE_POINTS: usize = 32;
 /// The version of the recipe format and of how it is made into chunks. Part of [`Recipe::hash`]:
 /// **bump it with any change that makes a recipe produce different chunks**, so a cache keyed by
 /// the hash never serves the old ones.
@@ -193,6 +203,56 @@ pub enum Expr {
         /// End northing (`1`), metres.
         y1: f64,
     },
+    /// Multi-octave fractional Brownian motion over 2-D value noise (lacunarity 2x), in
+    /// `[−max_sum, max_sum]` where `max_sum = amplitude · Σ_{k=0..octaves} gain^k`.
+    Fbm {
+        /// Base-2 logarithm of the coarsest lattice spacing, metres: [`MIN_SPACING_LOG2`] to [`MAX_SPACING_LOG2`].
+        spacing_log2: i32,
+        /// Number of octaves (`1` to [`MAX_FBM_OCTAVES`]).
+        octaves: u8,
+        /// Amplitude persistence per octave (`0.1` to `0.9`).
+        gain: f64,
+        /// Base octave amplitude, metres (`0` to [`MAX_EXPRESSION_MAGNITUDE`]).
+        amplitude: f64,
+        /// Keys the octave lattices, with the recipe's seed. 0 uses the seed itself.
+        salt: u32,
+    },
+    /// Multi-octave ridged noise over 2-D value noise: per-octave `r = 1 − min(1, 2·|v|)`
+    /// (`v ∈ [−0.5, 0.5]`), squared and weighted by `gain^k`, in `[0, max_sum]`.
+    Ridged {
+        /// Base-2 logarithm of the coarsest lattice spacing, metres: [`MIN_SPACING_LOG2`] to [`MAX_SPACING_LOG2`].
+        spacing_log2: i32,
+        /// Number of octaves (`1` to [`MAX_FBM_OCTAVES`]).
+        octaves: u8,
+        /// Amplitude persistence per octave (`0.1` to `0.9`).
+        gain: f64,
+        /// Base octave amplitude, metres (`0` to [`MAX_EXPRESSION_MAGNITUDE`]).
+        amplitude: f64,
+        /// Keys the octave lattices, with the recipe's seed. 0 uses the seed itself.
+        salt: u32,
+    },
+    /// Domain-warped expression: samples 2 independent deterministic FBM offsets `(dx, dy)` in
+    /// `[−displacement_m, +displacement_m]` and evaluates `inner(x + dx, y + dy)`.
+    Warp {
+        /// Base-2 logarithm of the warp's coarsest lattice spacing, metres.
+        spacing_log2: i32,
+        /// Number of FBM warp octaves (`1` to [`MAX_FBM_OCTAVES`]).
+        octaves: u8,
+        /// Maximum warp displacement along each horizontal axis, metres (`>= 0`).
+        displacement_m: f64,
+        /// Keys the warp's two FBM fields, with the recipe's seed.
+        salt: u32,
+        /// Expression evaluated at the warped horizontal position.
+        inner: Box<Expr>,
+    },
+    /// Piecewise-linear spline remapping `x` across `2..=32` strictly increasing knots
+    /// `(in_x, out_y)`, clamped outside the endpoint knots.
+    Spline {
+        /// Input expression.
+        x: Box<Expr>,
+        /// Strictly increasing `(x, y)` knots (`2` to `32`).
+        points: Vec<(f64, f64)>,
+    },
 }
 
 /// One layer of a recipe: matter of one material. Earlier layers take precedence where they
@@ -240,8 +300,12 @@ pub enum Layer {
     Forest {
         /// World material for trunks and branches, below [`MAX_MATERIALS`].
         bark_material: u8,
-        /// World material for foliage canopy, below [`MAX_MATERIALS`].
+        /// World material for foliage canopy (mid-tone), below [`MAX_MATERIALS`].
         foliage_material: u8,
+        /// Optional world material for shaded core/underside foliage, below [`MAX_MATERIALS`].
+        foliage_shade_material: Option<u8>,
+        /// Optional world material for sunlit outer/upper tip foliage, below [`MAX_MATERIALS`].
+        foliage_tip_material: Option<u8>,
         /// South-west corner `[x, y]`, metres.
         lo: [f64; 2],
         /// North-east corner `[x, y]`, metres.
@@ -377,6 +441,112 @@ fn smoothstep_scalar(edge0: f64, edge1: f64, v: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn fbm_weight_sum(octaves: u8, gain: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut w = 1.0;
+    for _ in 0..octaves {
+        sum += w;
+        w *= gain;
+    }
+    sum
+}
+
+fn fbm_slope_sum(octaves: u8, gain: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut w = 1.0;
+    for _ in 0..octaves {
+        sum += w;
+        w *= 2.0 * gain;
+    }
+    sum
+}
+
+fn eval_fbm(x: f64, y: f64, spacing_log2: i32, octaves: u8, gain: f64, seed: u64) -> f64 {
+    let mut sum = 0.0;
+    let mut w = 1.0;
+    let mut inv_spacing = exp2i(-spacing_log2);
+    for k in 0..octaves {
+        let oct_seed = keyed(seed, 0x4642_4D00u32.wrapping_add(u32::from(k)));
+        sum += w * value_noise_2d(x * inv_spacing, y * inv_spacing, oct_seed);
+        w *= gain;
+        inv_spacing *= 2.0;
+    }
+    sum
+}
+
+fn eval_ridged(x: f64, y: f64, spacing_log2: i32, octaves: u8, gain: f64, seed: u64) -> f64 {
+    let mut sum = 0.0;
+    let mut w = 1.0;
+    let mut inv_spacing = exp2i(-spacing_log2);
+    for k in 0..octaves {
+        let oct_seed = keyed(seed, 0x5249_4400u32.wrapping_add(u32::from(k)));
+        let v = 0.5 * value_noise_2d(x * inv_spacing, y * inv_spacing, oct_seed);
+        let r = 1.0 - (2.0 * v.abs()).min(1.0);
+        sum += w * r * r;
+        w *= gain;
+        inv_spacing *= 2.0;
+    }
+    sum
+}
+
+fn eval_spline(t: f64, points: &[(f64, f64)]) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if t <= points[0].0 {
+        return points[0].1;
+    }
+    let last = points.len() - 1;
+    if t >= points[last].0 {
+        return points[last].1;
+    }
+    for win in points.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        if t <= x1 {
+            let u = (t - x0) / (x1 - x0);
+            return y0 * (1.0 - u) + y1 * u;
+        }
+    }
+    points[last].1
+}
+
+fn spline_range(xl: f64, xh: f64, points: &[(f64, f64)]) -> (f64, f64) {
+    if points.is_empty()
+        || xl.is_nan()
+        || xh.is_nan()
+        || points.iter().any(|(kx, ky)| kx.is_nan() || ky.is_nan())
+    {
+        return (f64::NAN, f64::NAN);
+    }
+    let a = eval_spline(xl, points);
+    let b = eval_spline(xh, points);
+    let mut lo = a.min(b);
+    let mut hi = a.max(b);
+    for &(kx, ky) in points {
+        if kx > xl && kx < xh {
+            lo = lo.min(ky);
+            hi = hi.max(ky);
+        }
+    }
+    (lo, hi)
+}
+
+fn spline_slope_factor(xl: f64, xh: f64, points: &[(f64, f64)]) -> f64 {
+    if points.len() < 2 || xh <= points[0].0 || xl >= points[points.len() - 1].0 {
+        return 0.0;
+    }
+    let mut max_s = 0.0_f64;
+    for win in points.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        if x1 > xl && x0 < xh {
+            max_s = max_s.max(((y1 - y0) / (x1 - x0)).abs());
+        }
+    }
+    max_s
+}
+
 impl Expr {
     /// The expression at `(x, y)`, metres, with the recipe's `seed`.
     #[must_use]
@@ -417,6 +587,22 @@ impl Expr {
                 let len2 = dx * dx + dy * dy;
                 (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0)
             }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, salt } => {
+                amplitude * eval_fbm(x, y, *spacing_log2, *octaves, *gain, keyed(seed, *salt))
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, salt } => {
+                amplitude * eval_ridged(x, y, *spacing_log2, *octaves, *gain, keyed(seed, *salt))
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, salt, inner } => {
+                let base_seed = keyed(seed, *salt);
+                let sx = keyed(base_seed, 0x5741_5200);
+                let sy = keyed(base_seed, 0x5741_5280);
+                let scale = displacement_m / fbm_weight_sum(*octaves, 0.5);
+                let dx = scale * eval_fbm(x, y, *spacing_log2, *octaves, 0.5, sx);
+                let dy = scale * eval_fbm(x, y, *spacing_log2, *octaves, 0.5, sy);
+                inner.eval(x + dx, y + dy, seed)
+            }
+            Self::Spline { x: inner, points } => eval_spline(inner.eval(x, y, seed), points),
         }
     }
 
@@ -528,6 +714,33 @@ impl Expr {
                     (0.0, 1.0)
                 }
             }
+            Self::Fbm { octaves, gain, amplitude, .. } => {
+                if gain.is_nan() || amplitude.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let max_sum = amplitude.abs() * fbm_weight_sum(*octaves, *gain);
+                    (-max_sum, max_sum)
+                }
+            }
+            Self::Ridged { octaves, gain, amplitude, .. } => {
+                if gain.is_nan() || amplitude.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let max_sum = amplitude.abs() * fbm_weight_sum(*octaves, *gain);
+                    (0.0, max_sum)
+                }
+            }
+            Self::Warp { displacement_m, inner, .. } => {
+                if displacement_m.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    inner.range()
+                }
+            }
+            Self::Spline { x, points } => {
+                let (xl, xh) = x.range();
+                spline_range(xl, xh, points)
+            }
         }
     }
 
@@ -574,6 +787,32 @@ impl Expr {
             Self::Ramp { x0, y0, x1, y1 } => {
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 1.0 / (dx * dx + dy * dy).sqrt()
+            }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, .. } => {
+                std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * amplitude.abs()
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, *gain)
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, .. } => {
+                2.0 * std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * amplitude.abs()
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, *gain)
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, inner, .. } => {
+                let warp_slope_axis = std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * (displacement_m.abs() / fbm_weight_sum(*octaves, 0.5))
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, 0.5);
+                inner.slope() * (1.0 + warp_slope_axis + warp_slope_axis)
+            }
+            Self::Spline { x, points } => {
+                let (xl, xh) = x.range();
+                spline_slope_factor(xl, xh, points) * x.slope()
             }
         }
     }
@@ -766,6 +1005,64 @@ impl Expr {
                     rounding: 16.0 * f64::EPSILON * (1.0 + (x0.abs() + y0.abs()) / len),
                 }
             }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, .. } => {
+                let max_sum = amplitude.abs() * fbm_weight_sum(*octaves, *gain);
+                let slope = std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * amplitude.abs()
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, *gain);
+                CheckedExpr {
+                    lo: -max_sum,
+                    hi: max_sum,
+                    slope,
+                    max_mag: max_sum,
+                    rounding: 16.0 * f64::EPSILON * max_sum * f64::from(*octaves),
+                }
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, .. } => {
+                let max_sum = amplitude.abs() * fbm_weight_sum(*octaves, *gain);
+                let slope = 2.0
+                    * std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * amplitude.abs()
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, *gain);
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: max_sum,
+                    slope,
+                    max_mag: max_sum,
+                    rounding: 24.0 * f64::EPSILON * max_sum * f64::from(*octaves),
+                }
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, inner, .. } => {
+                let ci = inner.summary();
+                let warp_slope_axis = std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * (displacement_m.abs() / fbm_weight_sum(*octaves, 0.5))
+                    * exp2i((-spacing_log2).clamp(-1022, 1023))
+                    * fbm_slope_sum(*octaves, 0.5);
+                let warp_rounding =
+                    ci.slope * (16.0 * f64::EPSILON * displacement_m.abs() * f64::from(*octaves));
+                CheckedExpr {
+                    lo: ci.lo,
+                    hi: ci.hi,
+                    slope: ci.slope * (1.0 + warp_slope_axis + warp_slope_axis),
+                    max_mag: ci.max_mag,
+                    rounding: ci.rounding + warp_rounding,
+                }
+            }
+            Self::Spline { x, points } => {
+                let cx = x.summary();
+                let (lo, hi) = spline_range(cx.lo, cx.hi, points);
+                let factor = spline_slope_factor(cx.lo, cx.hi, points);
+                let own_mag = lo.abs().max(hi.abs());
+                let x_mag = cx.lo.abs().max(cx.hi.abs());
+                let rounding =
+                    factor * (cx.rounding + f64::EPSILON * (x_mag + 1.0)) + 8.0 * f64::EPSILON * own_mag;
+                CheckedExpr { lo, hi, slope: factor * cx.slope, max_mag: cx.max_mag.max(own_mag), rounding }
+            }
         }
     }
 
@@ -778,8 +1075,14 @@ impl Expr {
             | Self::Sines { .. }
             | Self::Radial { .. }
             | Self::Gaussian { .. }
-            | Self::Ramp { .. } => (1, 1),
-            Self::Abs(a) | Self::Clamp { x: a, .. } | Self::Smoothstep { x: a, .. } => {
+            | Self::Ramp { .. }
+            | Self::Fbm { .. }
+            | Self::Ridged { .. } => (1, 1),
+            Self::Abs(a)
+            | Self::Clamp { x: a, .. }
+            | Self::Smoothstep { x: a, .. }
+            | Self::Warp { inner: a, .. }
+            | Self::Spline { x: a, .. } => {
                 let (n, d) = a.size();
                 (n + 1, d + 1)
             }
@@ -1067,6 +1370,148 @@ impl Expr {
                     rounding: 16.0 * f64::EPSILON * (1.0 + (x0.abs() + y0.abs()) / len),
                 }
             }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, .. } => {
+                if !(MIN_SPACING_LOG2..=MAX_SPACING_LOG2).contains(spacing_log2) {
+                    return Err(VoxelError(format!(
+                        "{at}: spacing_log2 {spacing_log2} must be from {MIN_SPACING_LOG2} to {MAX_SPACING_LOG2}"
+                    )));
+                }
+                if !(1..=MAX_FBM_OCTAVES).contains(octaves) {
+                    return Err(VoxelError(format!(
+                        "{at}: octaves {octaves} must be from 1 to {MAX_FBM_OCTAVES}"
+                    )));
+                }
+                if !(gain.is_finite() && (MIN_FBM_GAIN..=MAX_FBM_GAIN).contains(gain)) {
+                    return Err(VoxelError(format!(
+                        "{at}: gain {gain} must be finite and in {MIN_FBM_GAIN}..={MAX_FBM_GAIN}"
+                    )));
+                }
+                if !(amplitude.is_finite() && *amplitude >= 0.0 && *amplitude <= MAX_EXPRESSION_MAGNITUDE) {
+                    return Err(VoxelError(format!(
+                        "{at}: amplitude {amplitude} m must be finite and in 0..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                let max_sum = *amplitude * fbm_weight_sum(*octaves, *gain);
+                let slope = std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * *amplitude
+                    * exp2i(-spacing_log2)
+                    * fbm_slope_sum(*octaves, *gain);
+                CheckedExpr {
+                    lo: -max_sum,
+                    hi: max_sum,
+                    slope,
+                    max_mag: max_sum,
+                    rounding: 16.0 * f64::EPSILON * max_sum * f64::from(*octaves),
+                }
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, .. } => {
+                if !(MIN_SPACING_LOG2..=MAX_SPACING_LOG2).contains(spacing_log2) {
+                    return Err(VoxelError(format!(
+                        "{at}: spacing_log2 {spacing_log2} must be from {MIN_SPACING_LOG2} to {MAX_SPACING_LOG2}"
+                    )));
+                }
+                if !(1..=MAX_FBM_OCTAVES).contains(octaves) {
+                    return Err(VoxelError(format!(
+                        "{at}: octaves {octaves} must be from 1 to {MAX_FBM_OCTAVES}"
+                    )));
+                }
+                if !(gain.is_finite() && (MIN_FBM_GAIN..=MAX_FBM_GAIN).contains(gain)) {
+                    return Err(VoxelError(format!(
+                        "{at}: gain {gain} must be finite and in {MIN_FBM_GAIN}..={MAX_FBM_GAIN}"
+                    )));
+                }
+                if !(amplitude.is_finite() && *amplitude >= 0.0 && *amplitude <= MAX_EXPRESSION_MAGNITUDE) {
+                    return Err(VoxelError(format!(
+                        "{at}: amplitude {amplitude} m must be finite and in 0..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                let max_sum = *amplitude * fbm_weight_sum(*octaves, *gain);
+                let slope = 2.0
+                    * std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * *amplitude
+                    * exp2i(-spacing_log2)
+                    * fbm_slope_sum(*octaves, *gain);
+                CheckedExpr {
+                    lo: 0.0,
+                    hi: max_sum,
+                    slope,
+                    max_mag: max_sum,
+                    rounding: 24.0 * f64::EPSILON * max_sum * f64::from(*octaves),
+                }
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, inner, .. } => {
+                if !(MIN_SPACING_LOG2..=MAX_SPACING_LOG2).contains(spacing_log2) {
+                    return Err(VoxelError(format!(
+                        "{at}: spacing_log2 {spacing_log2} must be from {MIN_SPACING_LOG2} to {MAX_SPACING_LOG2}"
+                    )));
+                }
+                if !(1..=MAX_FBM_OCTAVES).contains(octaves) {
+                    return Err(VoxelError(format!(
+                        "{at}: octaves {octaves} must be from 1 to {MAX_FBM_OCTAVES}"
+                    )));
+                }
+                if !(displacement_m.is_finite()
+                    && *displacement_m >= 0.0
+                    && *displacement_m <= MAX_EXPRESSION_MAGNITUDE)
+                {
+                    return Err(VoxelError(format!(
+                        "{at}: displacement_m {displacement_m} m must be finite and in 0..={MAX_EXPRESSION_MAGNITUDE}"
+                    )));
+                }
+                let ci = inner.check_tree(at, depth + 1, nodes)?;
+                let warp_slope_axis = std::f64::consts::SQRT_2
+                    * VALUE_SLOPE
+                    * (*displacement_m / fbm_weight_sum(*octaves, 0.5))
+                    * exp2i(-spacing_log2)
+                    * fbm_slope_sum(*octaves, 0.5);
+                let warp_rounding = ci.slope * (16.0 * f64::EPSILON * *displacement_m * f64::from(*octaves));
+                CheckedExpr {
+                    lo: ci.lo,
+                    hi: ci.hi,
+                    slope: ci.slope * (1.0 + warp_slope_axis + warp_slope_axis),
+                    max_mag: ci.max_mag,
+                    rounding: ci.rounding + warp_rounding,
+                }
+            }
+            Self::Spline { x, points } => {
+                if !(MIN_SPLINE_POINTS..=MAX_SPLINE_POINTS).contains(&points.len()) {
+                    return Err(VoxelError(format!(
+                        "{at}: spline has {} points; must be {MIN_SPLINE_POINTS}..={MAX_SPLINE_POINTS}",
+                        points.len()
+                    )));
+                }
+                for (k, &(kx, ky)) in points.iter().enumerate() {
+                    if !(kx.is_finite()
+                        && ky.is_finite()
+                        && kx.abs() <= MAX_EXPRESSION_MAGNITUDE
+                        && ky.abs() <= MAX_EXPRESSION_MAGNITUDE)
+                    {
+                        return Err(VoxelError(format!(
+                            "{at}: spline point[{k}] ({kx}, {ky}) must be finite and within ±{MAX_EXPRESSION_MAGNITUDE}"
+                        )));
+                    }
+                    if k > 0 {
+                        let prev = points[k - 1];
+                        let dx = kx - prev.0;
+                        if !(dx >= MIN_WAVELENGTH && ((ky - prev.1) / dx).is_finite()) {
+                            return Err(VoxelError(format!(
+                                "{at}: spline x knots must strictly increase by at least {MIN_WAVELENGTH} (at index {k}: {} -> {kx})",
+                                prev.0
+                            )));
+                        }
+                    }
+                }
+                let cx = x.check_tree(at, depth + 1, nodes)?;
+                let (lo, hi) = spline_range(cx.lo, cx.hi, points);
+                let factor = spline_slope_factor(cx.lo, cx.hi, points);
+                let own_mag = lo.abs().max(hi.abs());
+                let x_mag = cx.lo.abs().max(cx.hi.abs());
+                let rounding =
+                    factor * (cx.rounding + f64::EPSILON * (x_mag + 1.0)) + 8.0 * f64::EPSILON * own_mag;
+                CheckedExpr { lo, hi, slope: factor * cx.slope, max_mag: cx.max_mag.max(own_mag), rounding }
+            }
         };
         let own_mag = checked.lo.abs().max(checked.hi.abs());
         checked.max_mag = checked.max_mag.max(own_mag);
@@ -1156,6 +1601,25 @@ impl Expr {
                 }
                 Ok(())
             }
+            Self::Fbm { spacing_log2, octaves, .. } | Self::Ridged { spacing_log2, octaves, .. } => {
+                let lattice_coord = reach_coord * exp2i(i32::from(*octaves - 1) - *spacing_log2);
+                if !(lattice_coord.is_finite() && lattice_coord < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at spacing 2^{spacing_log2} m ({octaves} octaves) exceeds lattice precision"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, inner, .. } => {
+                let lattice_coord = reach_coord * exp2i(i32::from(*octaves - 1) - *spacing_log2);
+                if !(lattice_coord.is_finite() && lattice_coord < MAX_PHASE_COORD) {
+                    return Err(VoxelError(format!(
+                        "{at}: coordinate {reach_coord:e} m at warp spacing 2^{spacing_log2} m ({octaves} octaves) exceeds lattice precision"
+                    )));
+                }
+                inner.check_coordinates(at, reach_coord + *displacement_m)
+            }
+            Self::Spline { x, .. } => x.check_coordinates(at, reach_coord),
         }
     }
 
@@ -1227,6 +1691,39 @@ impl Expr {
                     out.extend(v.to_bits().to_le_bytes());
                 }
             }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, salt } => {
+                out.push(14);
+                out.extend(spacing_log2.to_le_bytes());
+                out.push(*octaves);
+                out.extend(gain.to_bits().to_le_bytes());
+                out.extend(amplitude.to_bits().to_le_bytes());
+                out.extend(salt.to_le_bytes());
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, salt } => {
+                out.push(15);
+                out.extend(spacing_log2.to_le_bytes());
+                out.push(*octaves);
+                out.extend(gain.to_bits().to_le_bytes());
+                out.extend(amplitude.to_bits().to_le_bytes());
+                out.extend(salt.to_le_bytes());
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, salt, inner } => {
+                out.push(16);
+                out.extend(spacing_log2.to_le_bytes());
+                out.push(*octaves);
+                out.extend(displacement_m.to_bits().to_le_bytes());
+                out.extend(salt.to_le_bytes());
+                inner.write(out);
+            }
+            Self::Spline { x, points } => {
+                out.push(17);
+                out.extend((points.len() as u32).to_le_bytes());
+                for (kx, ky) in points {
+                    out.extend(kx.to_bits().to_le_bytes());
+                    out.extend(ky.to_bits().to_le_bytes());
+                }
+                x.write(out);
+            }
         }
     }
 
@@ -1273,7 +1770,45 @@ impl Expr {
             11 => Ok(Self::Radial { cx: cur.f64()?, cy: cur.f64()?, rx: cur.f64()?, ry: cur.f64()? }),
             12 => Ok(Self::Gaussian { cx: cur.f64()?, cy: cur.f64()?, sx: cur.f64()?, sy: cur.f64()? }),
             13 => Ok(Self::Ramp { x0: cur.f64()?, y0: cur.f64()?, x1: cur.f64()?, y1: cur.f64()? }),
-            tag => Err(format!("expression node tag {tag} is not 0..=13")),
+            14 => Ok(Self::Fbm {
+                spacing_log2: cur.i32()?,
+                octaves: cur.byte()?,
+                gain: cur.f64()?,
+                amplitude: cur.f64()?,
+                salt: cur.u32()?,
+            }),
+            15 => Ok(Self::Ridged {
+                spacing_log2: cur.i32()?,
+                octaves: cur.byte()?,
+                gain: cur.f64()?,
+                amplitude: cur.f64()?,
+                salt: cur.u32()?,
+            }),
+            16 => Ok(Self::Warp {
+                spacing_log2: cur.i32()?,
+                octaves: cur.byte()?,
+                displacement_m: cur.f64()?,
+                salt: cur.u32()?,
+                inner: Box::new(Self::read(cur, depth + 1, nodes)?),
+            }),
+            17 => {
+                let len = cur.u32()? as usize;
+                if !(MIN_SPLINE_POINTS..=MAX_SPLINE_POINTS).contains(&len) {
+                    return Err(format!(
+                        "spline point count {len} must be {MIN_SPLINE_POINTS}..={MAX_SPLINE_POINTS}"
+                    ));
+                }
+                if len.saturating_mul(16) > cur.bytes.len() {
+                    return Err("the recipe bytes are cut short".into());
+                }
+                let mut points = Vec::with_capacity(len);
+                for _ in 0..len {
+                    points.push((cur.f64()?, cur.f64()?));
+                }
+                let x = Box::new(Self::read(cur, depth + 1, nodes)?);
+                Ok(Self::Spline { x, points })
+            }
+            tag => Err(format!("expression node tag {tag} is not 0..=17")),
         }
     }
 }
@@ -1328,6 +1863,8 @@ impl Recipe {
                 Layer::Forest {
                     bark_material,
                     foliage_material,
+                    foliage_shade_material,
+                    foliage_tip_material,
                     lo,
                     hi,
                     surface,
@@ -1341,6 +1878,12 @@ impl Recipe {
                 } => {
                     check_material(&format!("{at}.bark_material"), *bark_material)?;
                     check_material(&format!("{at}.foliage_material"), *foliage_material)?;
+                    if let Some(m) = foliage_shade_material {
+                        check_material(&format!("{at}.foliage_shade_material"), *m)?;
+                    }
+                    if let Some(m) = foliage_tip_material {
+                        check_material(&format!("{at}.foliage_tip_material"), *m)?;
+                    }
                     check_box(&at, lo.iter().chain(hi.iter()))?;
                     if !(lo[0] < hi[0] && lo[1] < hi[1]) {
                         return Err(VoxelError(format!("{at}: lo {lo:?} must be south-west of hi {hi:?}")));
@@ -1442,6 +1985,8 @@ impl Recipe {
                 Layer::Forest {
                     bark_material,
                     foliage_material,
+                    foliage_shade_material,
+                    foliage_tip_material,
                     lo,
                     hi,
                     surface,
@@ -1453,9 +1998,14 @@ impl Recipe {
                     species,
                     salt,
                 } => {
-                    out.push(3);
+                    let has_tones = foliage_shade_material.is_some() || foliage_tip_material.is_some();
+                    out.push(if has_tones { 4 } else { 3 });
                     out.push(*bark_material);
                     out.push(*foliage_material);
+                    if has_tones {
+                        out.push(foliage_shade_material.unwrap_or(255));
+                        out.push(foliage_tip_material.unwrap_or(255));
+                    }
                     for v in lo
                         .iter()
                         .chain(hi)
@@ -1537,9 +2087,16 @@ impl Recipe {
                         let at = [cur.f64()?, cur.f64()?, cur.f64()?];
                         layers.push(Layer::Structure { material, kind, at });
                     }
-                    3 => {
+                    tag @ (3 | 4) => {
                         let bark_material = cur.byte()?;
                         let foliage_material = cur.byte()?;
+                        let (foliage_shade_material, foliage_tip_material) = if tag == 4 {
+                            let s = cur.byte()?;
+                            let t = cur.byte()?;
+                            ((s != 255).then_some(s), (t != 255).then_some(t))
+                        } else {
+                            (None, None)
+                        };
                         let lo = [cur.f64()?, cur.f64()?];
                         let hi = [cur.f64()?, cur.f64()?];
                         let density_per_ha = cur.f64()?;
@@ -1579,6 +2136,8 @@ impl Recipe {
                         layers.push(Layer::Forest {
                             bark_material,
                             foliage_material,
+                            foliage_shade_material,
+                            foliage_tip_material,
                             lo,
                             hi,
                             surface,
@@ -1591,7 +2150,7 @@ impl Recipe {
                             salt,
                         });
                     }
-                    tag => return Err(format!("layer tag {tag} is not 0..=3")),
+                    tag => return Err(format!("layer tag {tag} is not 0..=4")),
                 }
             }
             if !cur.bytes.is_empty() {
@@ -1698,7 +2257,9 @@ fn structure_box(kind: Structure, at: [f64; 3]) -> Aabb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForestPartKind {
     Wood,
-    Foliage,
+    FoliageMid,
+    FoliageShade,
+    FoliageTip,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1715,7 +2276,9 @@ impl Solid for ForestPartSolid {
     fn contains(&self, p: Vec3) -> bool {
         match self.kind {
             ForestPartKind::Wood => self.eval.contains_wood(p),
-            ForestPartKind::Foliage => self.eval.contains_foliage(p),
+            ForestPartKind::FoliageMid => self.eval.contains_foliage_for_slot(p, FoliageTone::Mid),
+            ForestPartKind::FoliageShade => self.eval.contains_foliage_for_slot(p, FoliageTone::Shade),
+            ForestPartKind::FoliageTip => self.eval.contains_foliage_for_slot(p, FoliageTone::Tip),
         }
     }
 
@@ -1728,8 +2291,12 @@ impl Solid for ForestPartSolid {
 struct ForestPartSolids {
     bark_material: u8,
     foliage_material: u8,
+    foliage_shade_material: Option<u8>,
+    foliage_tip_material: Option<u8>,
     wood: ForestPartSolid,
     foliage: ForestPartSolid,
+    foliage_shade: Option<ForestPartSolid>,
+    foliage_tip: Option<ForestPartSolid>,
 }
 
 impl Layer {
@@ -1748,6 +2315,8 @@ impl Layer {
             size_weights,
             species,
             salt,
+            foliage_shade_material,
+            foliage_tip_material,
             ..
         } = self
         else {
@@ -1765,6 +2334,8 @@ impl Layer {
             species.clone(),
             seed,
             keyed(seed, *salt),
+            *foliage_shade_material,
+            *foliage_tip_material,
         );
         eval.trunk_boxes_in(min, max)
     }
@@ -1795,6 +2366,8 @@ impl LayerSolid {
             Layer::Forest {
                 bark_material,
                 foliage_material,
+                foliage_shade_material,
+                foliage_tip_material,
                 lo,
                 hi,
                 surface,
@@ -1806,6 +2379,8 @@ impl LayerSolid {
                 species,
                 salt,
             } => {
+                let shade = foliage_shade_material.filter(|&m| m != *foliage_material);
+                let tip = foliage_tip_material.filter(|&m| m != *foliage_material);
                 let eval = Arc::new(ForestEvaluator::new(
                     *lo,
                     *hi,
@@ -1818,12 +2393,21 @@ impl LayerSolid {
                     species.clone(),
                     seed,
                     keyed(seed, *salt),
+                    shade,
+                    tip,
                 ));
                 let parts = Box::new(ForestPartSolids {
                     bark_material: *bark_material,
                     foliage_material: *foliage_material,
+                    foliage_shade_material: shade,
+                    foliage_tip_material: tip,
                     wood: ForestPartSolid { eval: Arc::clone(&eval), kind: ForestPartKind::Wood },
-                    foliage: ForestPartSolid { eval, kind: ForestPartKind::Foliage },
+                    foliage: ForestPartSolid { eval: Arc::clone(&eval), kind: ForestPartKind::FoliageMid },
+                    foliage_shade: shade.map(|_| ForestPartSolid {
+                        eval: Arc::clone(&eval),
+                        kind: ForestPartKind::FoliageShade,
+                    }),
+                    foliage_tip: tip.map(|_| ForestPartSolid { eval, kind: ForestPartKind::FoliageTip }),
                 });
                 ((0.0, 0.0), 0.0, 0.0, 0.0, Some(parts))
             }
@@ -1972,6 +2556,12 @@ impl Generator {
             if let Some(parts) = &s.forest {
                 out.push(Piece { solid: &parts.wood, material: parts.bark_material });
                 out.push(Piece { solid: &parts.foliage, material: parts.foliage_material });
+                if let (Some(solid), Some(mat)) = (&parts.foliage_shade, parts.foliage_shade_material) {
+                    out.push(Piece { solid, material: mat });
+                }
+                if let (Some(solid), Some(mat)) = (&parts.foliage_tip, parts.foliage_tip_material) {
+                    out.push(Piece { solid, material: mat });
+                }
             } else {
                 out.push(Piece { solid: s, material: s.material() });
             }

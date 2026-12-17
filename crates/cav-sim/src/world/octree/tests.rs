@@ -45,6 +45,8 @@ fn terrain_world() -> WorldSpec {
         base: crate::world::BaseSpec::Patch,
         hills_frame: [0.0; 2],
         recipe: None,
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     }
 }
 

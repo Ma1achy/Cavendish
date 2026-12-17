@@ -115,6 +115,8 @@ fn one_material_world() -> WorldSpec {
         lod: LodSpec::default(),
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec { version: 1, seed: 1, layers: Vec::new() }),
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     }
 }
 

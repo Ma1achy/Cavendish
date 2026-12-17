@@ -45,6 +45,8 @@ fn spec(glow: bool, colour: &str) -> WorldSpec {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     }
 }
 

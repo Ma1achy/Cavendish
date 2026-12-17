@@ -1156,9 +1156,12 @@ fn every_schema_field_has_a_widget() {
         layers: vec![cav_sim::world::RecipeLayerSpec::Forest {
             bark_material: 1,
             foliage_material: 2,
+            foliage_shade_material: None,
+            foliage_tip_material: None,
             lo: [-20.0, -20.0],
             hi: [20.0, 20.0],
             surface,
+            surface_layer: None,
             density_per_ha: 200.0,
             min_elevation: -5.0,
             max_elevation: 20.0,
