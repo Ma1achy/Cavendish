@@ -374,8 +374,18 @@ impl PreExposure {
     /// the key, held to `[0, PRE_EXPOSURE_MAX_EV]`. A pure function of its two arguments.
     #[must_use]
     pub fn of(light: SkyLight, photometry: Photometry) -> Self {
+        Self::from_illuminance_lux(light.illuminance_lux(photometry), photometry)
+    }
+
+    /// The pre-exposure bringing any calibrated horizontal illuminance `illuminance_lux` (lux,
+    /// e.g. from [`crate::atmosphere::AtmosphereLuts::horizontal_illuminance_lux`]) to the key
+    /// `KEY_FRACTION · unit_white_lux`, held to `[0, PRE_EXPOSURE_MAX_EV]`.
+    #[must_use]
+    pub fn from_illuminance_lux(illuminance_lux: f64, photometry: Photometry) -> Self {
         let key = KEY_FRACTION * photometry.unit_white_lux;
-        let ev = ln(key / light.illuminance_lux(photometry)) * std::f64::consts::LOG2_E;
+        let min_lux = key / pow2(PRE_EXPOSURE_MAX_EV);
+        let safe_lux = if illuminance_lux.is_finite() { illuminance_lux.max(min_lux) } else { key };
+        let ev = ln(key / safe_lux) * std::f64::consts::LOG2_E;
         Self { ev: ev.clamp(0.0, PRE_EXPOSURE_MAX_EV) }
     }
 

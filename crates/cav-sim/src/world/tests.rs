@@ -144,6 +144,8 @@ pub(crate) fn world_of(pitch: f64, pieces: Vec<PieceSpec>) -> WorldSpec {
         base: crate::world::BaseSpec::Patch,
         hills_frame: [0.0; 2],
         recipe: None,
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     }
 }
 
@@ -1153,6 +1155,8 @@ fn world_cast_and_piece_at_name_distant_and_overlapping_pieces() {
         base: BaseSpec::Patch,
         hills_frame: [0.0; 2],
         recipe: None,
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     };
     spec.validate().unwrap();
     let world = World::new(&spec);
@@ -1616,6 +1620,8 @@ fn recipe_terrain_world_spec() -> WorldSpec {
         base: BaseSpec::Patch,
         recipe: Some(super::RecipeSpec::from(&core)),
         hills_frame: [0.0; 2],
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     }
 }
 
@@ -1918,6 +1924,8 @@ fn non_dyadic_store_keys_distinguish_recipe_presence_bit_for_bit() {
         base: BaseSpec::Patch,
         recipe: None,
         hills_frame: [0.0; 2],
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     };
     spec_none.validate().unwrap();
 
@@ -1979,6 +1987,8 @@ fn world_brick_and_cast_respect_air_carvings_repaints_and_max_key() {
         base: BaseSpec::Patch,
         recipe: Some(super::RecipeSpec::from(&recipe)),
         hills_frame: [0.0; 2],
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     };
 
     // Unedited: chunk `(0, 0, 0)` and coarse bricks at levels `1..=6` hold matter, and `World::cast`
@@ -2075,6 +2085,8 @@ fn voxelise_for_occupancy_builds_static_ray_world_and_enforces_chunk_cap() {
         lod: LodSpec::default(),
         base: BaseSpec::default(),
         recipe: None,
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     };
     let w = World::new(&spec);
     let (occ, chunks) = w.voxelise_for_occupancy(None, MAX_ACOUSTIC_CHUNKS).unwrap();

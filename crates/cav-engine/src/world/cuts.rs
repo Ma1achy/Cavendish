@@ -479,6 +479,8 @@ pub(super) mod tests {
             base: cav_sim::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
             recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
         }
     }
 

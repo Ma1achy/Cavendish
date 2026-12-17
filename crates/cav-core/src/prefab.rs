@@ -1,0 +1,853 @@
+//! Modular 3-D voxel prefabs and spatially indexed instancing (`cav-core::prefab`).
+//!
+//! All coordinates in a compiled prefab are in the prefab's local frame: origin `(0, 0, 0)` at
+//! the ground plinth centre, facing `+Y` North, `+X` East, `+Z` Up, metres.
+//!
+//! Determinism & portability: zero platform transcendentals and zero `mul_add` (`banned_calls`
+//! clean). Yaw and Euler rotations use [`crate::trig::sin_cos_turns`] and IEEE-754 arithmetic
+//! (`+ - * / sqrt floor ceil abs min max clamp`) so native and wasm32 produce identical bits.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::Vec3;
+use crate::trig::sin_cos_turns;
+use crate::voxel::world::{MAX_MATERIALS, Solid};
+use crate::voxel::{Aabb, Cover};
+
+/// Maximum parts allowed in one compiled prefab.
+pub const MAX_PREFAB_PARTS: usize = 512;
+
+/// Side length of one 2-D spatial index tile for prefab instances, metres.
+pub const PREFAB_TILE_SIZE_M: f64 = 16.0;
+
+/// Maximum number of tiles probed directly before falling back to scanning the instance list.
+const MAX_DIRECT_TILE_PROBES: i64 = 64;
+
+fn aabb_contains(b: &Aabb, p: Vec3) -> bool {
+    p.x >= b.lo.x && p.x <= b.hi.x && p.y >= b.lo.y && p.y <= b.hi.y && p.z >= b.lo.z && p.z <= b.hi.z
+}
+
+/// Sway weight specification attached to a prefab part for PR B2 wind-sway packing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SwayKind {
+    /// Cloth sail pinned at `pin` with full billow at `span_m` distance.
+    ClothSail {
+        /// Anchor pin point in prefab-local coordinates, metres.
+        pin: [f64; 3],
+        /// Distance from `pin` at which sway weight reaches `1.0`, metres.
+        span_m: f64,
+    },
+    /// Catenary rope or cable anchored at both `p0` and `p1`.
+    RopeCable {
+        /// First anchor point in prefab-local coordinates, metres.
+        p0: [f64; 3],
+        /// Second anchor point in prefab-local coordinates, metres.
+        p1: [f64; 3],
+    },
+    /// Hanging rope or pendant anchored at `top_z` hanging down `length_m`.
+    RopeHanging {
+        /// Top anchor elevation in prefab-local coordinates, metres.
+        top_z: f64,
+        /// Hanging length below `top_z`, metres.
+        length_m: f64,
+        /// When `true`, clamps the bottom bob section to uniform rigid sway.
+        rigid_bob: bool,
+    },
+    /// Cantilever grass / reed blade rooted at `base_z` of height `height_m`.
+    Grass {
+        /// Root elevation in prefab-local coordinates, metres.
+        base_z: f64,
+        /// Blade height above `base_z`, metres.
+        height_m: f64,
+    },
+}
+
+impl SwayKind {
+    /// Dimensionless sway weight in `[0.0, 1.0]` at prefab-local point `local_p`.
+    #[must_use]
+    pub fn weight(&self, local_p: Vec3) -> f32 {
+        match *self {
+            Self::ClothSail { pin, span_m } => {
+                if span_m <= 1.0e-9 {
+                    return 0.0;
+                }
+                let dx = local_p.x - pin[0];
+                let dy = local_p.y - pin[1];
+                let dz = local_p.z - pin[2];
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                (d / span_m).clamp(0.0, 1.0) as f32
+            }
+            Self::RopeCable { p0, p1 } => {
+                let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+                if len2 <= 1.0e-12 {
+                    return 0.0;
+                }
+                let ap = [local_p.x - p0[0], local_p.y - p0[1], local_p.z - p0[2]];
+                let t = ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2).clamp(0.0, 1.0);
+                (4.0 * t * (1.0 - t)).clamp(0.0, 1.0) as f32
+            }
+            Self::RopeHanging { top_z, length_m, rigid_bob } => {
+                if length_m <= 1.0e-9 {
+                    return 0.0;
+                }
+                let t = ((top_z - local_p.z) / length_m).clamp(0.0, 1.0);
+                let w = if rigid_bob && t > 0.85 { 0.85 } else { t };
+                w as f32
+            }
+            Self::Grass { base_z, height_m } => {
+                if height_m <= 1.0e-9 {
+                    return 0.0;
+                }
+                let t = ((local_p.z - base_z) / height_m).clamp(0.0, 1.0);
+                (t * t) as f32
+            }
+        }
+    }
+}
+
+/// Compiled geometric primitive of one prefab part in prefab-local space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CompiledPartKind {
+    /// Axis-aligned box `[min, max]`.
+    Cuboid {
+        /// Minimum corner, metres.
+        min: [f64; 3],
+        /// Maximum corner, metres.
+        max: [f64; 3],
+        /// Resolved world material index.
+        material: u8,
+    },
+    /// Oriented box with precomputed orthonormal columns from Euler XYZ angles.
+    RotatedBox {
+        /// Box centre, metres.
+        centre: [f64; 3],
+        /// Half-extents along local axes, metres.
+        half: [f64; 3],
+        /// Local unit X, Y, Z basis vectors in prefab-local frame.
+        rot_cols: [[f64; 3]; 3],
+        /// Resolved world material index.
+        material: u8,
+    },
+    /// Flat-capped tapered cylinder (frustum) from `p0` (radius `r0`) to `p1` (radius `r1`).
+    Cylinder {
+        /// Start cap centre, metres.
+        p0: [f64; 3],
+        /// Vector `p1 - p0`, metres.
+        ab: [f64; 3],
+        /// Squared length of `ab`.
+        len2: f64,
+        /// Reciprocal of `len2`.
+        inv_len2: f64,
+        /// Radius at `p0`, metres.
+        r0: f64,
+        /// Radius at `p1`, metres.
+        r1: f64,
+        /// Resolved world material index.
+        material: u8,
+    },
+    /// Axis-aligned ellipsoid.
+    Ellipsoid {
+        /// Ellipsoid centre, metres.
+        centre: [f64; 3],
+        /// Reciprocal semi-axes `[1/rx, 1/ry, 1/rz]`, 1/m.
+        inv_radii: [f64; 3],
+        /// Semi-axes `[rx, ry, rz]`, metres.
+        radii: [f64; 3],
+        /// Resolved world material index.
+        material: u8,
+    },
+    /// Analytic lofted chine/sheer boat hull facing `+Y` bow with hollow cockpit, keel & gunwales.
+    BoatHull {
+        /// Half-length along `Y`, metres.
+        half_len: f64,
+        /// Half-beam along `X`, metres.
+        half_beam: f64,
+        /// Midships hull depth above keel, metres.
+        depth_m: f64,
+        /// Sheerline rise toward bow/stern, metres.
+        sheer_m: f64,
+        /// Keel depth below chine bottom, metres.
+        keel_m: f64,
+        /// Material index for outer hull planking.
+        hull_material: u8,
+        /// Material index for gunwales and trim.
+        trim_material: u8,
+        /// Material index for decks and cockpit floorboards.
+        deck_material: u8,
+    },
+}
+
+/// One compiled part inside a [`CompiledPrefab`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompiledPrefabPart {
+    /// Compiled shape and resolved material(s).
+    pub kind: CompiledPartKind,
+    /// When `true`, carves out solid parts evaluated earlier in the prefab.
+    pub cutout: bool,
+    /// Optional sway weight field for dynamic vegetation, sails, and ropes.
+    pub sway: Option<SwayKind>,
+    local_bounds: Aabb,
+}
+
+impl CompiledPrefabPart {
+    /// Builds a compiled cuboid part.
+    #[must_use]
+    pub fn cuboid(min: [f64; 3], max: [f64; 3], material: u8, cutout: bool, sway: Option<SwayKind>) -> Self {
+        let local_bounds = Aabb::new(Vec3::from_array(min), Vec3::from_array(max));
+        Self { kind: CompiledPartKind::Cuboid { min, max, material }, cutout, sway, local_bounds }
+    }
+
+    /// Builds a compiled oriented box from `centre`, full `size`, and Euler XYZ `rot_deg`.
+    #[must_use]
+    pub fn rotated_box(
+        centre: [f64; 3],
+        size: [f64; 3],
+        rot_deg: [f64; 3],
+        material: u8,
+        cutout: bool,
+        sway: Option<SwayKind>,
+    ) -> Self {
+        let (sx, cx) = sin_cos_turns(rot_deg[0] / 360.0);
+        let (sy, cy) = sin_cos_turns(rot_deg[1] / 360.0);
+        let (sz, cz) = sin_cos_turns(rot_deg[2] / 360.0);
+        let rot_cols = [
+            [cz * cy, sz * cy, -sy],
+            [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx],
+            [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx],
+        ];
+        let half = [0.5 * size[0], 0.5 * size[1], 0.5 * size[2]];
+        let mut ext = [0.0; 3];
+        for axis in 0..3 {
+            ext[axis] = rot_cols[0][axis].abs() * half[0]
+                + rot_cols[1][axis].abs() * half[1]
+                + rot_cols[2][axis].abs() * half[2];
+        }
+        let c = Vec3::from_array(centre);
+        let e = Vec3::from_array(ext);
+        let local_bounds = Aabb::new(c - e, c + e);
+        Self {
+            kind: CompiledPartKind::RotatedBox { centre, half, rot_cols, material },
+            cutout,
+            sway,
+            local_bounds,
+        }
+    }
+
+    /// Builds a compiled flat-capped tapered cylinder between `p0` and `p1`.
+    #[must_use]
+    pub fn cylinder(
+        p0: [f64; 3],
+        p1: [f64; 3],
+        r0: f64,
+        r1: f64,
+        material: u8,
+        cutout: bool,
+        sway: Option<SwayKind>,
+    ) -> Self {
+        let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let inv_len2 = if len2 > 1.0e-18 { 1.0 / len2 } else { 0.0 };
+        let r_max = r0.max(r1);
+        let lo = Vec3::new(p0[0].min(p1[0]) - r_max, p0[1].min(p1[1]) - r_max, p0[2].min(p1[2]) - r_max);
+        let hi = Vec3::new(p0[0].max(p1[0]) + r_max, p0[1].max(p1[1]) + r_max, p0[2].max(p1[2]) + r_max);
+        Self {
+            kind: CompiledPartKind::Cylinder { p0, ab, len2, inv_len2, r0, r1, material },
+            cutout,
+            sway,
+            local_bounds: Aabb::new(lo, hi),
+        }
+    }
+
+    /// Builds a compiled ellipsoid part.
+    #[must_use]
+    pub fn ellipsoid(
+        centre: [f64; 3],
+        radii: [f64; 3],
+        material: u8,
+        cutout: bool,
+        sway: Option<SwayKind>,
+    ) -> Self {
+        let inv_radii = [1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]];
+        let c = Vec3::from_array(centre);
+        let r = Vec3::from_array(radii);
+        Self {
+            kind: CompiledPartKind::Ellipsoid { centre, inv_radii, radii, material },
+            cutout,
+            sway,
+            local_bounds: Aabb::new(c - r, c + r),
+        }
+    }
+
+    /// Builds a compiled analytic lofted [`CompiledPartKind::BoatHull`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn boat_hull(
+        length_m: f64,
+        beam_m: f64,
+        depth_m: f64,
+        sheer_m: f64,
+        keel_m: f64,
+        hull_material: u8,
+        trim_material: u8,
+        deck_material: u8,
+        cutout: bool,
+        sway: Option<SwayKind>,
+    ) -> Self {
+        let half_len = 0.5 * length_m;
+        let half_beam = 0.5 * beam_m;
+        let trim_pad = 0.06;
+        let local_bounds = Aabb::new(
+            Vec3::new(-(half_beam + trim_pad), -half_len, 0.0),
+            Vec3::new(half_beam + trim_pad, half_len, keel_m + depth_m + sheer_m + trim_pad),
+        );
+        Self {
+            kind: CompiledPartKind::BoatHull {
+                half_len,
+                half_beam,
+                depth_m,
+                sheer_m,
+                keel_m,
+                hull_material,
+                trim_material,
+                deck_material,
+            },
+            cutout,
+            sway,
+            local_bounds,
+        }
+    }
+
+    /// Local bounding box of this part.
+    #[must_use]
+    pub const fn bounds(&self) -> &Aabb {
+        &self.local_bounds
+    }
+
+    /// Returns the resolved material index if `local_p` lies inside this part.
+    #[must_use]
+    pub fn contains(&self, local_p: Vec3) -> Option<u8> {
+        let p = local_p.to_array();
+        match self.kind {
+            CompiledPartKind::Cuboid { min, max, material } => {
+                if p[0] >= min[0]
+                    && p[0] <= max[0]
+                    && p[1] >= min[1]
+                    && p[1] <= max[1]
+                    && p[2] >= min[2]
+                    && p[2] <= max[2]
+                {
+                    Some(material)
+                } else {
+                    None
+                }
+            }
+            CompiledPartKind::RotatedBox { centre, half, rot_cols, material } => {
+                let q = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+                let lx = rot_cols[0][0] * q[0] + rot_cols[0][1] * q[1] + rot_cols[0][2] * q[2];
+                let ly = rot_cols[1][0] * q[0] + rot_cols[1][1] * q[1] + rot_cols[1][2] * q[2];
+                let lz = rot_cols[2][0] * q[0] + rot_cols[2][1] * q[1] + rot_cols[2][2] * q[2];
+                if lx.abs() <= half[0] && ly.abs() <= half[1] && lz.abs() <= half[2] {
+                    Some(material)
+                } else {
+                    None
+                }
+            }
+            CompiledPartKind::Cylinder { p0, ab, len2, inv_len2, r0, r1, material } => {
+                let ap = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
+                if inv_len2 == 0.0 {
+                    let r = r0.max(r1);
+                    return (ap[0] * ap[0] + ap[1] * ap[1] + ap[2] * ap[2] <= r * r).then_some(material);
+                }
+                let t = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) * inv_len2;
+                if !(0.0..=1.0).contains(&t) {
+                    return None;
+                }
+                let ap2 = ap[0] * ap[0] + ap[1] * ap[1] + ap[2] * ap[2];
+                let d2 = (ap2 - t * t * len2).max(0.0);
+                let r = r0 + t * (r1 - r0);
+                (d2 <= r * r).then_some(material)
+            }
+            CompiledPartKind::Ellipsoid { centre, inv_radii, material, .. } => {
+                let dx = (p[0] - centre[0]) * inv_radii[0];
+                let dy = (p[1] - centre[1]) * inv_radii[1];
+                let dz = (p[2] - centre[2]) * inv_radii[2];
+                (dx * dx + dy * dy + dz * dz <= 1.0).then_some(material)
+            }
+            CompiledPartKind::BoatHull {
+                half_len,
+                half_beam,
+                depth_m,
+                sheer_m,
+                keel_m,
+                hull_material,
+                trim_material,
+                deck_material,
+            } => boat_hull_material(
+                p,
+                half_len,
+                half_beam,
+                depth_m,
+                sheer_m,
+                keel_m,
+                hull_material,
+                trim_material,
+                deck_material,
+            ),
+        }
+    }
+
+    /// Returns the sway weight in `[0.0, 1.0]` at `local_p` if this part carries sway metadata.
+    #[must_use]
+    pub fn sway_weight(&self, local_p: Vec3) -> Option<f32> {
+        self.sway.map(|s| s.weight(local_p))
+    }
+
+    fn collect_solid_materials(&self, out: &mut Vec<u8>) {
+        if self.cutout {
+            return;
+        }
+        match self.kind {
+            CompiledPartKind::Cuboid { material, .. }
+            | CompiledPartKind::RotatedBox { material, .. }
+            | CompiledPartKind::Cylinder { material, .. }
+            | CompiledPartKind::Ellipsoid { material, .. } => out.push(material),
+            CompiledPartKind::BoatHull { hull_material, trim_material, deck_material, .. } => {
+                out.push(hull_material);
+                out.push(trim_material);
+                out.push(deck_material);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boat_hull_material(
+    p: [f64; 3],
+    half_len: f64,
+    half_beam: f64,
+    depth_m: f64,
+    sheer_m: f64,
+    keel_m: f64,
+    hull_material: u8,
+    trim_material: u8,
+    deck_material: u8,
+) -> Option<u8> {
+    let u = p[1] / half_len;
+    if !(-1.0..=1.0).contains(&u) {
+        return None;
+    }
+    let ax = p[0].abs();
+    let z = p[2];
+    if z < 0.0 {
+        return None;
+    }
+
+    // Half-beam planform: pointed bow at u = +1, tapered transom stern at u = -1.
+    let planform = if u >= 0.0 {
+        ((1.0 - u) * (1.0 + 0.6 * u)).max(0.0).sqrt()
+    } else {
+        let s = -u;
+        (1.0 - 0.62 * s * s).max(0.0)
+    };
+    let half_b = half_beam * planform;
+
+    // Sheerline & rocker curve.
+    let z_bottom = keel_m + 0.28 * depth_m * u * u;
+    let sheer_curve = 0.65 * u * u + 0.35 * u.max(0.0);
+    let z_sheer = keel_m + depth_m + sheer_m * sheer_curve;
+    if z > z_sheer + 0.06 {
+        return None;
+    }
+
+    // Keel fin along centreline below hull bottom.
+    if z < z_bottom {
+        let keel_half_t = (0.06 * half_beam).max(0.08);
+        if ax <= keel_half_t && (-0.90..=0.92).contains(&u) {
+            return Some(hull_material);
+        }
+        return None;
+    }
+
+    let h_span = (z_sheer - z_bottom).max(1.0e-3);
+    let v = ((z - z_bottom) / h_span).clamp(0.0, 1.0);
+    // Flared V-bottom / chine cross-section.
+    let half_w = half_b * (0.28 + 0.72 * v.sqrt());
+    let t_wall = (0.18 * half_beam).clamp(0.14, 0.32);
+
+    // Gunwale / rubbing-strake trim along the sheer rim.
+    if z >= z_sheer - 0.16 && ax >= (half_w - t_wall * 1.05).max(0.0) && ax <= half_w + 0.05 {
+        return Some(trim_material);
+    }
+
+    if ax > half_w || z > z_sheer {
+        return None;
+    }
+
+    let z_deck = z_bottom + 0.38 * h_span;
+    let in_cockpit_u = u > -0.68 && u < 0.55;
+
+    // Foredeck & stern deck planks.
+    if !in_cockpit_u && z >= z_sheer - t_wall {
+        return Some(deck_material);
+    }
+
+    // Hollow cockpit above floorboards (`z > z_deck`) inside inner hull wall.
+    let inner_w = (half_w - t_wall).max(0.0);
+    if in_cockpit_u && ax < inner_w {
+        if z > z_deck {
+            return None;
+        }
+        if z >= z_deck - 0.14 {
+            return Some(deck_material);
+        }
+    }
+
+    Some(hull_material)
+}
+
+/// A compiled multi-part prefab in its local ground-plinth frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompiledPrefab {
+    /// Parts in evaluation order (`cutout` carves out parts before it).
+    pub parts: Vec<CompiledPrefabPart>,
+    local_bounds: Aabb,
+    materials: Vec<u8>,
+}
+
+impl CompiledPrefab {
+    /// Compiles `parts` into a bounding-volume-accelerated local prefab.
+    #[must_use]
+    pub fn new(parts: Vec<CompiledPrefabPart>) -> Self {
+        let local_bounds = parts
+            .iter()
+            .filter(|p| !p.cutout)
+            .map(|p| *p.bounds())
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or_else(|| Aabb::new(Vec3::ZERO, Vec3::ZERO));
+        let mut materials = Vec::new();
+        for part in &parts {
+            part.collect_solid_materials(&mut materials);
+        }
+        materials.sort_unstable();
+        materials.dedup();
+        Self { parts, local_bounds, materials }
+    }
+
+    /// Conservative local AABB of all solid parts.
+    #[must_use]
+    pub const fn local_bounds(&self) -> Aabb {
+        self.local_bounds
+    }
+
+    /// Distinct resolved solid world material indices referenced by this prefab.
+    #[must_use]
+    pub fn materials(&self) -> &[u8] {
+        &self.materials
+    }
+
+    /// Evaluates `local_p`, returning the winning `(world_material, part_index)` after applying
+    /// sequential `cutout` carvings.
+    #[must_use]
+    pub fn eval_local(&self, local_p: Vec3) -> Option<(u8, usize)> {
+        if !aabb_contains(&self.local_bounds, local_p) {
+            return None;
+        }
+        let mut hit: Option<(u8, usize)> = None;
+        for (idx, part) in self.parts.iter().enumerate() {
+            if !aabb_contains(&part.local_bounds, local_p) {
+                continue;
+            }
+            if let Some(mat) = part.contains(local_p) {
+                if part.cutout {
+                    hit = None;
+                } else {
+                    hit = Some((mat, idx));
+                }
+            }
+        }
+        hit
+    }
+}
+
+/// Placed prefab instance compiled into world space, implementing [`Solid`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefabInstanceSolid {
+    prefab: Arc<CompiledPrefab>,
+    position: Vec3,
+    sin_yaw: f64,
+    cos_yaw: f64,
+    scale: f64,
+    inv_scale: f64,
+    world_bounds: Aabb,
+}
+
+impl PrefabInstanceSolid {
+    /// Compiles an instance placed at `position`, rotated by `yaw_deg` around `+Z` (counter-clockwise
+    /// from `+Y` North), and uniformly scaled by `scale`.
+    #[must_use]
+    pub fn new(prefab: Arc<CompiledPrefab>, position: [f64; 3], yaw_deg: f64, scale: f64) -> Self {
+        let (sin_yaw, cos_yaw) = sin_cos_turns(yaw_deg / 360.0);
+        let lb = prefab.local_bounds();
+        let lc = lb.centre();
+        let lh = lb.size() * 0.5;
+        let pos = Vec3::from_array(position);
+        let wc = Vec3::new(
+            pos.x + (cos_yaw * lc.x - sin_yaw * lc.y) * scale,
+            pos.y + (sin_yaw * lc.x + cos_yaw * lc.y) * scale,
+            pos.z + lc.z * scale,
+        );
+        let wh = Vec3::new(
+            (cos_yaw.abs() * lh.x + sin_yaw.abs() * lh.y) * scale,
+            (sin_yaw.abs() * lh.x + cos_yaw.abs() * lh.y) * scale,
+            lh.z * scale,
+        );
+        let world_bounds = Aabb::new(wc - wh, wc + wh);
+        let inv_scale = 1.0 / scale;
+        Self { prefab, position: pos, sin_yaw, cos_yaw, scale, inv_scale, world_bounds }
+    }
+
+    /// Transforms a world point `p` into this instance's local prefab frame.
+    #[must_use]
+    pub fn world_to_local(&self, p: Vec3) -> Vec3 {
+        let dx = p.x - self.position.x;
+        let dy = p.y - self.position.y;
+        let dz = p.z - self.position.z;
+        Vec3::new(
+            (self.cos_yaw * dx + self.sin_yaw * dy) * self.inv_scale,
+            (-self.sin_yaw * dx + self.cos_yaw * dy) * self.inv_scale,
+            dz * self.inv_scale,
+        )
+    }
+
+    /// Evaluates `(world_material, sway_weight)` at world point `p`.
+    #[must_use]
+    pub fn eval_world(&self, p: Vec3) -> Option<(u8, Option<f32>)> {
+        if !aabb_contains(&self.world_bounds, p) {
+            return None;
+        }
+        let lp = self.world_to_local(p);
+        let (mat, idx) = self.prefab.eval_local(lp)?;
+        Some((mat, self.prefab.parts[idx].sway_weight(lp)))
+    }
+
+    /// Resolved world material index at world point `p`, if occupied.
+    #[must_use]
+    pub fn material_at(&self, p: Vec3) -> Option<u8> {
+        self.eval_world(p).map(|(m, _)| m)
+    }
+
+    /// Sway weight in `[0.0, 1.0]` at world point `p`, if `p` falls inside a swaying part.
+    #[must_use]
+    pub fn sway_weight_at(&self, p: Vec3) -> Option<f32> {
+        self.eval_world(p).and_then(|(_, w)| w)
+    }
+
+    /// Distinct solid material indices used by this instance.
+    #[must_use]
+    pub fn materials(&self) -> &[u8] {
+        self.prefab.materials()
+    }
+
+    /// Uniform placement scale.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl Solid for PrefabInstanceSolid {
+    fn bounds(&self) -> Aabb {
+        self.world_bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        self.eval_world(p).is_some()
+    }
+
+    fn cover(&self, b: &Aabb) -> Cover {
+        if self.world_bounds.overlaps(b) { Cover::Mixed } else { Cover::Outside }
+    }
+}
+
+fn tile_coord(x: f64, tile_size: f64) -> i32 {
+    let t = (x / tile_size).floor();
+    if t >= f64::from(i32::MAX) {
+        i32::MAX
+    } else if t <= f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        t as i32
+    }
+}
+
+/// 2-D spatial tile index over all [`PrefabInstanceSolid`]s in a world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefabSpatialIndex {
+    instances: Vec<Arc<PrefabInstanceSolid>>,
+    tile_size: f64,
+    tiles: BTreeMap<(i32, i32), Vec<usize>>,
+    material_bounds: Vec<(u8, Aabb)>,
+    extent: Option<Aabb>,
+}
+
+impl PrefabSpatialIndex {
+    /// Indexes `instances` into a `PREFAB_TILE_SIZE_M` 2-D tile grid.
+    #[must_use]
+    pub fn new(instances: Vec<Arc<PrefabInstanceSolid>>) -> Self {
+        let tile_size = PREFAB_TILE_SIZE_M;
+        let mut tiles: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        let mut mat_boxes: [Option<Aabb>; MAX_MATERIALS] = [None; MAX_MATERIALS];
+        let mut extent: Option<Aabb> = None;
+
+        for (idx, inst) in instances.iter().enumerate() {
+            let b = inst.bounds();
+            extent = Some(match extent {
+                None => b,
+                Some(e) => e.union(&b),
+            });
+            for &m in inst.materials() {
+                let slot = &mut mat_boxes[usize::from(m)];
+                *slot = Some(match *slot {
+                    None => b,
+                    Some(prev) => prev.union(&b),
+                });
+            }
+            let tx0 = tile_coord(b.lo.x, tile_size);
+            let tx1 = tile_coord(b.hi.x, tile_size);
+            let ty0 = tile_coord(b.lo.y, tile_size);
+            let ty1 = tile_coord(b.hi.y, tile_size);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    tiles.entry((tx, ty)).or_default().push(idx);
+                }
+            }
+        }
+        let mut material_bounds = Vec::new();
+        for (m, boxed) in mat_boxes.into_iter().enumerate() {
+            if let Some(b) = boxed {
+                material_bounds.push((m as u8, b));
+            }
+        }
+        Self { instances, tile_size, tiles, material_bounds, extent }
+    }
+
+    /// Whether there are zero prefab instances.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    /// Union bounding box of all prefab instances, or `None` when empty.
+    #[must_use]
+    pub const fn extent(&self) -> Option<Aabb> {
+        self.extent
+    }
+
+    /// All indexed prefab instances in precedence order.
+    #[must_use]
+    pub fn instances(&self) -> &[Arc<PrefabInstanceSolid>] {
+        &self.instances
+    }
+
+    /// Distinct `(material, bounds)` pairs across all indexed prefab instances.
+    #[must_use]
+    pub fn material_bounds(&self) -> &[(u8, Aabb)] {
+        &self.material_bounds
+    }
+
+    /// Evaluates the highest-precedence instance at world point `p`, returning
+    /// `(world_material, sway_weight)`.
+    #[must_use]
+    pub fn eval_at(&self, p: Vec3) -> Option<(u8, Option<f32>)> {
+        let tx = tile_coord(p.x, self.tile_size);
+        let ty = tile_coord(p.y, self.tile_size);
+        let list = self.tiles.get(&(tx, ty))?;
+        for &idx in list {
+            if let Some(hit) = self.instances[idx].eval_world(p) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Whether any instance (optionally restricted to using `material`) overlaps `boxed`.
+    #[must_use]
+    pub fn any_overlapping(&self, boxed: &Aabb, material: Option<u8>) -> bool {
+        let Some(ext) = self.extent else { return false };
+        if !ext.overlaps(boxed) {
+            return false;
+        }
+        let tx0 = tile_coord(boxed.lo.x, self.tile_size);
+        let tx1 = tile_coord(boxed.hi.x, self.tile_size);
+        let ty0 = tile_coord(boxed.lo.y, self.tile_size);
+        let ty1 = tile_coord(boxed.hi.y, self.tile_size);
+        let nx = i64::from(tx1) - i64::from(tx0) + 1;
+        let ny = i64::from(ty1) - i64::from(ty0) + 1;
+        let matches_inst = |inst: &PrefabInstanceSolid| {
+            inst.bounds().overlaps(boxed) && material.is_none_or(|m| inst.materials().contains(&m))
+        };
+        if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if let Some(list) = self.tiles.get(&(tx, ty))
+                        && list.iter().any(|&idx| matches_inst(&self.instances[idx]))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            self.instances.iter().any(|inst| matches_inst(inst))
+        }
+    }
+}
+
+/// [`Solid`] slice of [`PrefabSpatialIndex`] for a single world `material`.
+///
+/// Slices for distinct materials are mutually disjoint because [`PrefabSpatialIndex::eval_at`]
+/// returns at most one winning material at any world point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefabMaterialSolid {
+    index: Arc<PrefabSpatialIndex>,
+    material: u8,
+    bounds: Aabb,
+}
+
+impl PrefabMaterialSolid {
+    /// Builds per-material disjoint [`Solid`] wrappers for every material in `index`.
+    #[must_use]
+    pub fn slices(index: &Arc<PrefabSpatialIndex>) -> Vec<(Self, u8)> {
+        index
+            .material_bounds()
+            .iter()
+            .map(|&(material, bounds)| (Self { index: Arc::clone(index), material, bounds }, material))
+            .collect()
+    }
+
+    /// The world material index this slice represents.
+    #[must_use]
+    pub const fn material(&self) -> u8 {
+        self.material
+    }
+}
+
+impl Solid for PrefabMaterialSolid {
+    fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        aabb_contains(&self.bounds, p) && self.index.eval_at(p).is_some_and(|(m, _)| m == self.material)
+    }
+
+    fn cover(&self, b: &Aabb) -> Cover {
+        if self.bounds.overlaps(b) && self.index.any_overlapping(b, Some(self.material)) {
+            Cover::Mixed
+        } else {
+            Cover::Outside
+        }
+    }
+}

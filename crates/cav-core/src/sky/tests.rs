@@ -362,3 +362,249 @@ fn figures() {
         day_peak(52.76, midnight) - day_peak(51.76, midnight)
     );
 }
+
+#[test]
+fn sd1_circle_quad_coverage_integrated_flux_and_pan_invariance() {
+    use crate::photometry::Photometry;
+    use crate::sky::disc::{circle_quad_coverage, disc_solid_angle_rad, sun_uniform_radiance};
+
+    let omega = disc_solid_angle_rad(SUN_ANGULAR_RADIUS_RAD);
+    let uniform_rad = sun_uniform_radiance(Photometry::DEFAULT, SUN_ANGULAR_RADIUS_RAD);
+    // Physical `(π / Ω) × Ω = π` identity holds to f64 precision.
+    assert!((uniform_rad * omega - std::f64::consts::PI).abs() < 1.0e-12);
+
+    // Analytic circle-quad coverage sums to `π * r²` across arbitrary sub-pixel and resolved radii
+    // `(0.05..16 px)` and has ~0 % flicker across a 128-step diagonal sub-pixel pan, whereas
+    // point-sampled rasterisation at `0.62 px` diameter (`r = 0.31 px`) flickers ~331 %!
+    for diameter_px in [0.05_f32, 0.2, 0.62, 1.3, 3.3, 5.85, 8.44, 15.84] {
+        let radius = 0.5 * diameter_px;
+        let want_area = std::f32::consts::PI * radius * radius;
+        let mut sums = Vec::with_capacity(128);
+        for step in 0..128 {
+            let t = 2.0 * (step as f32) / 128.0;
+            let cx = 20.3 + t;
+            let cy = 20.423 + 0.6 * t;
+            let mut sum = 0.0_f32;
+            for py in 0..40_u32 {
+                for px in 0..40_u32 {
+                    let corners = [
+                        [px as f32 - cx, py as f32 - cy],
+                        [(px + 1) as f32 - cx, py as f32 - cy],
+                        [(px + 1) as f32 - cx, (py + 1) as f32 - cy],
+                        [px as f32 - cx, (py + 1) as f32 - cy],
+                    ];
+                    sum += circle_quad_coverage(corners, radius);
+                }
+            }
+            let rel_err = (sum - want_area).abs() / want_area;
+            assert!(
+                rel_err < 1.0e-3,
+                "diameter={diameter_px} step={step}: sum={sum} != {want_area} (err={rel_err})"
+            );
+            sums.push(sum);
+        }
+        let min_s = sums.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_s = sums.iter().copied().fold(0.0_f32, f32::max);
+        let mean_s = sums.iter().sum::<f32>() / sums.len() as f32;
+        let var_pct = 100.0 * (max_s - min_s) / mean_s;
+        assert!(var_pct < 0.05, "diameter={diameter_px}: pan var {var_pct:.4}% >= 0.05%");
+    }
+
+    // Paired failing control (`DiscControl::RasterisedNoSplat`): 0.62 px point-sampled disc flickers >= 300 %.
+    let radius = 0.31_f32;
+    let mut raster_sums = Vec::with_capacity(128);
+    for step in 0..128 {
+        let t = 2.0 * (step as f32) / 128.0;
+        let cx = 20.3 + t;
+        let cy = 20.423 + 0.6 * t;
+        let mut hit = 0.0_f32;
+        for py in 18..26_u32 {
+            for px in 18..26_u32 {
+                let dx = (px as f32 + 0.5) - cx;
+                let dy = (py as f32 + 0.5) - cy;
+                if dx * dx + dy * dy <= radius * radius {
+                    hit += 1.0;
+                }
+            }
+        }
+        raster_sums.push(hit);
+    }
+    let r_min = raster_sums.iter().copied().fold(f32::INFINITY, f32::min);
+    let r_max = raster_sums.iter().copied().fold(0.0_f32, f32::max);
+    let r_mean = raster_sums.iter().sum::<f32>() / raster_sums.len() as f32;
+    let r_var_pct = 100.0 * (r_max - r_min) / r_mean;
+    eprintln!(
+        "SD-1 CPU pan raster control (0.62 px): min={r_min}, max={r_max}, mean={r_mean:.3}, var={r_var_pct:.1}%"
+    );
+    assert!(r_var_pct >= 300.0, "control must flicker >= 300 %, got {r_var_pct:.1} %");
+}
+
+#[test]
+fn sd2_limb_darkening_p5_integral_centre_to_mean_and_cap_headroom() {
+    use crate::photometry::{F16_MAX, FRAMEBUFFER_CAP, Photometry};
+    use crate::sky::disc::{LimbDarkeningTable, neckel_1996_u1_centre_to_mean, sun_centre_radiance};
+
+    let p5 = LimbDarkeningTable::neckel_labs_p5();
+    let mean = p5.disc_mean();
+    for (c, &m) in mean.iter().enumerate() {
+        assert!((m - 1.0).abs() < 1.0e-5, "channel {c} disc integral must equal 1.0, got {m}");
+    }
+    let c2m = p5.centre_to_mean();
+    let e2m = p5.edge_to_mean();
+    let u1_g = neckel_1996_u1_centre_to_mean(0.503);
+    // P5 centre/mean for (R=680, G=550, B=440) nm: G is ~1.2498 (very close to Neckel u=1 1.2515,
+    // while R ~1.1962 and B ~1.3165 capture chromatic limb reddening and keep nonzero edge radiance).
+    assert!((c2m[0] - 1.196).abs() < 0.01 && (c2m[1] - 1.250).abs() < 0.01 && (c2m[2] - 1.316).abs() < 0.01);
+    assert!(e2m[0] > 0.3 && e2m[1] > 0.25 && e2m[2] > 0.15, "nonzero Neckel-Labs P5 limb edge: {e2m:?}");
+
+    let centre_rad = sun_centre_radiance(Photometry::DEFAULT, SUN_ANGULAR_RADIUS_RAD, &p5);
+    eprintln!(
+        "SD-2 P5 measured: centre/mean={c2m:?}, edge/mean={e2m:?}, Neckel96_u1_G={u1_g:.4}, \
+         TOA_centre_rad={centre_rad:?}, cap={FRAMEBUFFER_CAP}, f16_max={F16_MAX}"
+    );
+    const {
+        assert!(FRAMEBUFFER_CAP < F16_MAX && (F16_MAX - FRAMEBUFFER_CAP) / F16_MAX > 0.05);
+    }
+
+    // Paired failing control (`LimbDarkeningTable::UNIFORM`): centre/mean == 1.0 in all 3 channels.
+    assert_eq!(LimbDarkeningTable::UNIFORM.centre_to_mean(), [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn sd3_moon_rolo_scale_hapke_brdf_and_jensen_earthshine() {
+    use crate::atmosphere::{Atmosphere, TransmittanceLut};
+    use crate::photometry::{FULL_MOON_LUX, Photometry};
+    use crate::sky::disc::{
+        EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2, JENSEN_EARTHSHINE_MAX_W_M2, MOON_MEAN_ANGULAR_RADIUS_RAD,
+        disc_solid_angle_rad, full_moon_toa_radiance, jensen_earthshine_w_m2, lommel_seeliger_phase_integral,
+        moon_surface_radiance,
+    };
+
+    // 1. Two-route Full-Moon gap: ROLO A_550 = 0.12 (with 50 km zenith transmittance) vs Hillaire
+    //    `0.26 lx / Omega_M` agrees to well under 10 %, whereas Hillaire's erroneous `7.11e-5 sr`
+    //    Sun solid angle creates a ~33 % gap!
+    let omega_m = disc_solid_angle_rad(MOON_MEAN_ANGULAR_RADIUS_RAD);
+    let hillaire_wrong_omega = 7.11e-5_f64;
+    let atm_50km = Atmosphere::clear_50km();
+    let t_zenith = TransmittanceLut::build(&atm_50km).sample(&atm_50km, 1.6, 1.0);
+    let rolo_toa_g = f64::from(full_moon_toa_radiance(Photometry::DEFAULT)[1]);
+    let rolo_ground_g = rolo_toa_g * f64::from(t_zenith[1]);
+    let hillaire_fixed_g =
+        (FULL_MOON_LUX / Photometry::DEFAULT.unit_white_lux) * std::f64::consts::PI / omega_m;
+    let hillaire_unfixed_g =
+        (FULL_MOON_LUX / Photometry::DEFAULT.unit_white_lux) * std::f64::consts::PI / hillaire_wrong_omega;
+    let gap_fixed_pct = 100.0 * (rolo_toa_g - hillaire_fixed_g).abs() / rolo_toa_g;
+    let gap_ground_pct = 100.0 * (rolo_ground_g - hillaire_fixed_g).abs() / rolo_ground_g;
+    let gap_unfixed_pct = 100.0 * (rolo_toa_g - hillaire_unfixed_g).abs() / hillaire_unfixed_g;
+    eprintln!(
+        "SD-3 Moon ROLO: toa_G={rolo_toa_g:.4}, zenith_T_G={:.4}, ground_G={rolo_ground_g:.4}, \
+         hillaire_fixed={hillaire_fixed_g:.4} (ground gap {gap_ground_pct:.2}%, toa gap {gap_fixed_pct:.2}%), \
+         control unfixed={hillaire_unfixed_g:.4} (gap {gap_unfixed_pct:.2}%)",
+        t_zenith[1]
+    );
+    assert!(gap_ground_pct <= 10.0, "ROLO vs corrected ground Hillaire gap {gap_ground_pct:.2}% > 10%");
+    assert!(gap_unfixed_pct > 20.0, "unfixed 7.11e-5 sr control must differ by > 20 %");
+
+    // 2. Full-Moon Hapke-Lommel-Seeliger has zero limb darkening (`cos_i == cos_r` -> factor flat across disc).
+    let fm_centre = moon_surface_radiance(Photometry::DEFAULT, 0.0, 1.0, 1.0, false);
+    let fm_limb = moon_surface_radiance(Photometry::DEFAULT, 0.0, 0.1, 0.1, false);
+    for c in 0..3 {
+        assert!((fm_limb[c] / fm_centre[c] - 1.0).abs() < 1.0e-5, "Full Moon must be flat");
+    }
+
+    // 3. Crescent earthshine matches Jensen Eq. 1 to well within 20 % across [120, 165] deg phase,
+    //    and disabling earthshine leaves 0 dark-side radiance (100 % error control).
+    for phase_deg in [120.0_f64, 135.0, 150.0, 165.0] {
+        let phase_rad = phase_deg.to_radians();
+        let earth_phase = std::f64::consts::PI - phase_rad;
+        let want_w_m2 = JENSEN_EARTHSHINE_MAX_W_M2 * 0.5 * lommel_seeliger_phase_integral(earth_phase);
+        let got_w_m2 = jensen_earthshine_w_m2(phase_rad);
+        assert!((got_w_m2 - want_w_m2).abs() / want_w_m2 < 1.0e-6);
+        let dark_lit = moon_surface_radiance(Photometry::DEFAULT, phase_rad, -0.5, 0.8, true);
+        let dark_ratio_g = f64::from(dark_lit[1]) / rolo_toa_g;
+        let jensen_ratio = want_w_m2 / EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2;
+        let rel = (dark_ratio_g - jensen_ratio).abs() / jensen_ratio;
+        assert!(rel < 0.20, "phase={phase_deg} deg earthshine error {rel} >= 20 %");
+        let dark_off = moon_surface_radiance(Photometry::DEFAULT, phase_rad, -0.5, 0.8, false);
+        assert_eq!(dark_off, [0.0; 3], "control: no earthshine must leave 0 dark-side radiance");
+    }
+}
+
+#[test]
+fn tw3_night_sky_components_conversion_and_moonless_zenith_within_2x_of_jensen() {
+    use crate::atmosphere::{Atmosphere, TransmittanceLut};
+    use crate::photometry::Photometry;
+    use crate::sky::{JENSEN_ZODIACAL_W_M2_SR, NightSky};
+
+    let jensen = NightSky::JENSEN_2001;
+    let photometry = Photometry::DEFAULT;
+    let toa_cd_m2 = jensen.toa_zenith_cd_m2();
+    // 5.1e-8 * 500 + (1.2e-7 + 3.0e-8 + 1.0e-8) * 234 = 2.55e-5 + 3.744e-5 = 6.294e-5 cd/m^2.
+    assert!((toa_cd_m2 - 6.294e-5).abs() < 1.0e-8, "TOA Jensen sum={toa_cd_m2:.4e}");
+
+    let atm = Atmosphere::clear_50km();
+    let trans = TransmittanceLut::build(&atm);
+    let t_zen = trans.sample(&atm, 1.6, 1.0);
+    let zen_rgb = jensen.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    let zen_cd_m2 = NightSky::rgb_unit_whites_to_cd_m2(zen_rgb, photometry);
+    let ratio = zen_cd_m2 / toa_cd_m2;
+    assert!(
+        (0.5..=2.0).contains(&ratio),
+        "TW-3: moonless zenith {zen_cd_m2:.3e} cd/m^2 vs Jensen sum {toa_cd_m2:.3e} (ratio={ratio:.3})"
+    );
+
+    // Turning airglow down independently keeps zodiacal + starlight + galactic active (~60 % left).
+    let no_airglow = NightSky { airglow_w_m2_sr: 0.0, ..jensen };
+    assert_eq!(no_airglow.zodiacal_w_m2_sr, JENSEN_ZODIACAL_W_M2_SR);
+    let no_ag_rgb = no_airglow.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    let no_ag_cd_m2 = NightSky::rgb_unit_whites_to_cd_m2(no_ag_rgb, photometry);
+    assert!(no_ag_cd_m2 > 0.4 * zen_cd_m2 && no_ag_cd_m2 < 0.7 * zen_cd_m2);
+
+    // Paired failing control (`NightSky::OFF`): zenith luminance collapses to 0.0 cd/m^2.
+    let off_rgb = NightSky::OFF.sample_atmo_exit(atm.ground_radius_m as f32, 1.6, 1.0, t_zen, photometry);
+    assert_eq!(NightSky::rgb_unit_whites_to_cd_m2(off_rgb, photometry), 0.0);
+
+    eprintln!(
+        "TW-3 moonless zenith: TOA_sum={toa_cd_m2:.3e} cd/m^2, ground_zenith={zen_cd_m2:.3e} cd/m^2 \
+         (ratio={ratio:.3}x), no_airglow={no_ag_cd_m2:.3e} cd/m^2"
+    );
+}
+
+#[test]
+fn tw4_61_days_from_22_may_without_astronomical_night_show_no_stars() {
+    let mut min_sun_alt_in_61_days = f64::INFINITY;
+    for day in 141..=201_u32 {
+        let midnight = start().plus_seconds(f64::from(day) * DAY_SECONDS);
+        let tm = twilight_minutes(Site::BEECROFT, midnight);
+        assert_eq!(tm.night, 0, "TW-4: day {day} must have zero astronomical night");
+        for minute in 0..1440_u32 {
+            let clock = SkyClock::new(Site::BEECROFT, midnight.plus_seconds(f64::from(minute) * 60.0));
+            let sun_alt = clock.sun().altitude_deg;
+            min_sun_alt_in_61_days = min_sun_alt_in_61_days.min(sun_alt);
+            assert!(
+                !clock.is_astronomical_night(),
+                "TW-4: day {day} minute {minute} must not be astronomical night (alt={sun_alt:.3})"
+            );
+            assert_eq!(
+                astronomical_star_visibility(sun_alt),
+                0.0,
+                "TW-4: no stars during summer white nights (day {day} alt={sun_alt:.3})"
+            );
+        }
+    }
+    assert!(min_sun_alt_in_61_days > -18.0 && min_sun_alt_in_61_days < -14.0);
+
+    // Bracketing days: 21 May (day 140) and 22 July (day 202) both reach astronomical night.
+    assert!(twilight_minutes(Site::BEECROFT, start().plus_seconds(140.0 * DAY_SECONDS)).night > 0);
+    assert!(twilight_minutes(Site::BEECROFT, start().plus_seconds(202.0 * DAY_SECONDS)).night > 0);
+
+    // Controls: lower latitude (39.76 deg N) on 21 June and winter solstice (21 Dec) at Beecroft reach <= -18 deg.
+    let lower_lat = Site { latitude_deg: 39.76, ..Site::BEECROFT };
+    let june_21 = JulianDate::from_utc(2026, 6, 21, 0, 0, 0.0);
+    let dec_21 = JulianDate::from_utc(2026, 12, 21, 0, 0, 0.0);
+    assert!(twilight_minutes(lower_lat, june_21).night > 0);
+    assert!(twilight_minutes(Site::BEECROFT, dec_21).night > 0);
+    let dec_midnight = SkyClock::new(Site::BEECROFT, dec_21);
+    assert!(dec_midnight.is_astronomical_night());
+    assert!(astronomical_star_visibility(dec_midnight.sun().altitude_deg) > 0.9);
+}

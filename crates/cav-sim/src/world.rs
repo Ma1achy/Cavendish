@@ -57,7 +57,11 @@ use serde::{Deserialize, Serialize};
 use crate::spec::{SpecError, limits};
 pub use base::{BaseSpec, LayerSpec};
 use octree::Octree;
-pub use recipe::RecipeSpec;
+pub use prefab::{MAX_INSTANCES, PrefabPart, PrefabSpec, PrefabSwaySpec, WorldInstanceSpec};
+pub use recipe::{
+    ExprSpec, ForestSpeciesSpec, LayerSpec as RecipeLayerSpec, RecipeSpec, StructureSpec, TreeSize,
+    TreeSpecies,
+};
 pub use saved::{
     DecodeControl, EncodeControl, MAX_DELTA_CHUNKS, MAX_WORLD_FILE_BYTES, MAX_WORLD_SPEC_BYTES, SavedWorld,
     WORLD_FILE_MAGIC, WORLD_FILE_VERSION,
@@ -132,6 +136,13 @@ pub struct WorldSpec {
     /// default, not written to a file) for a world of `pieces` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<RecipeSpec>,
+    /// Named reusable modular prefabs local to this world, keyed by prefab id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefabs: BTreeMap<String, PrefabSpec>,
+    /// Placed modular prefab instances (0 to [`MAX_INSTANCES`]), in precedence order after
+    /// `pieces` and ahead of `recipe`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<WorldInstanceSpec>,
 }
 
 /// Whether a hills frame is the default (so that a file that does not say it is unchanged).
@@ -378,6 +389,7 @@ impl WorldSpec {
         if let Some(recipe) = &self.recipe {
             recipe.validate_in_world(self.materials.len())?;
         }
+        prefab::validate_world_prefabs(&self.prefabs, &self.instances, &self.materials)?;
         if !self.base.is_patch() {
             let world = World::new(self);
             let mut boxes: Vec<(String, Aabb)> = self
@@ -387,6 +399,9 @@ impl WorldSpec {
                 .enumerate()
                 .map(|(n, (p, (s, _)))| (format!("world.pieces[{n}] (`{}`)", p.label), s.bounds()))
                 .collect();
+            for (n, (s, _)) in world.prefab_solids.iter().enumerate() {
+                boxes.push((format!("world.instances.material[{n}]"), s.bounds()));
+            }
             if let Some(generator) = &world.generator {
                 for (n, solid) in generator.solids().iter().enumerate() {
                     boxes.push((format!("world.recipe.layers[{n}]"), solid.bounds()));
@@ -418,12 +433,39 @@ impl WorldSpec {
         // A zero frame hashes as it did before `hills_frame` existed; a moved one is another world.
         let frame = (self.hills_frame != [0.0; 2]).then_some(self.hills_frame);
         let (p, k, o, d, pcs) = (self.pitch, self.supersample, self.origin, densities, &self.pieces);
-        // Flat tuples, so that a world without a frame hashes as main's (and S5's) did.
-        match (&self.recipe, frame) {
-            (None, None) => serde_json::to_string(&(p, k, o, d, pcs)),
-            (Some(r), None) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes())),
-            (None, Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, f)),
-            (Some(r), Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes(), f)),
+        // Flat tuples, so that a world without a frame or prefabs hashes as main's (and S5's) did.
+        if self.prefabs.is_empty() && self.instances.is_empty() {
+            match (&self.recipe, frame) {
+                (None, None) => serde_json::to_string(&(p, k, o, d, pcs)),
+                (Some(r), None) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes())),
+                (None, Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, f)),
+                (Some(r), Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes(), f)),
+            }
+        } else {
+            let mat_labels: Vec<&str> = self.materials.iter().map(|m| m.label.as_str()).collect();
+            let resolved_prefabs: BTreeMap<&str, PrefabSpec> = self
+                .instances
+                .iter()
+                .filter_map(|inst| {
+                    prefab::load_prefab(&inst.prefab, &self.prefabs)
+                        .ok()
+                        .map(|spec| (inst.prefab.as_str(), spec))
+                })
+                .collect();
+            let recipe_bytes = self.recipe.as_ref().map(|r| r.recipe().to_bytes());
+            serde_json::to_string(&(
+                p,
+                k,
+                o,
+                d,
+                mat_labels,
+                pcs,
+                recipe_bytes,
+                frame,
+                &self.prefabs,
+                resolved_prefabs,
+                &self.instances,
+            ))
         }
         .unwrap_or_default()
     }
@@ -458,6 +500,8 @@ pub struct World {
     /// The base under the pieces, `None` for a patch ([`base`]).
     pub base: Option<base::Base>,
     solids: Vec<(Box<dyn Solid>, u8)>,
+    prefab_index: Option<Arc<cav_core::prefab::PrefabSpatialIndex>>,
+    prefab_solids: Vec<(cav_core::prefab::PrefabMaterialSolid, u8)>,
     generator: Option<Generator>,
     /// Sparse chunk overrides applied on top of generated chunks (from [`SavedWorld`], `K6`).
     overrides: Arc<BTreeMap<ChunkKey, Option<ChunkCells>>>,
@@ -502,6 +546,50 @@ impl World {
             })
             .collect();
         let generator = spec.recipe.as_ref().and_then(|r| r.generator().ok());
+        let recipe_layers = spec.recipe.as_ref().map(|r| r.recipe().layers);
+        let base_plane_z = match spec.base {
+            BaseSpec::Plane { surface, .. } => Some(surface),
+            _ => None,
+        };
+        let prefab_index =
+            prefab::build_world_prefab_index(&spec.prefabs, &spec.instances, &spec.materials, |x, y| {
+                if let (Some(gen_ref), Some(layers)) = (&generator, &recipe_layers) {
+                    for (layer, solid) in layers.iter().zip(gen_ref.solids()) {
+                        if let CoreLayer::HeightField { lo, hi, .. } = layer
+                            && x >= lo[0]
+                            && x <= hi[0]
+                            && y >= lo[1]
+                            && y <= hi[1]
+                            && let Some(h) = solid.height(x, y)
+                        {
+                            return Some(h);
+                        }
+                    }
+                }
+                for p in &spec.pieces {
+                    if let PieceKind::Terrain { lo, hi, bottom, level, relief, wavelength, seed } = &p.kind
+                        && x >= lo[0]
+                        && x <= hi[0]
+                        && y >= lo[1]
+                        && y <= hi[1]
+                    {
+                        let t = Terrain {
+                            lo: *lo,
+                            hi: *hi,
+                            bottom: *bottom,
+                            level: *level,
+                            relief: *relief,
+                            wavelength: *wavelength,
+                            seed: u64::from(*seed),
+                            frame: spec.hills_frame,
+                        };
+                        return Some(t.height(x, y));
+                    }
+                }
+                base_plane_z
+            });
+        let prefab_solids =
+            prefab_index.as_ref().map_or_else(Vec::new, cav_core::prefab::PrefabMaterialSolid::slices);
         Self {
             grid: spec.grid(),
             densities: spec.materials.iter().map(|m| m.density).collect(),
@@ -510,6 +598,8 @@ impl World {
             colour_rules: crate::materials::colour_rules(&spec.materials),
             base: base::Base::of(&spec.base),
             solids,
+            prefab_index,
+            prefab_solids,
             generator,
             overrides: Arc::new(BTreeMap::new()),
             made: None,
@@ -536,6 +626,19 @@ impl World {
     #[must_use]
     pub const fn generator(&self) -> Option<&Generator> {
         self.generator.as_ref()
+    }
+
+    /// Spatial index of compiled prefab instances when the world places prefabs.
+    #[must_use]
+    pub fn prefab_index(&self) -> Option<&cav_core::prefab::PrefabSpatialIndex> {
+        self.prefab_index.as_deref()
+    }
+
+    /// Returns the prefab sway weight in `[0.0, 1.0]` at world position `(x, y, z)`, if inside
+    /// a swaying prefab part (for PR B2 wind-sway packing).
+    #[must_use]
+    pub fn sway_weight_at(&self, x: f64, y: f64, z: f64) -> Option<f32> {
+        self.prefab_index.as_ref()?.eval_at(Vec3::new(x, y, z)).and_then(|(_, w)| w)
     }
 
     /// The same world, counting every chunk [`Self::read_leaves`] makes ([`Self::made`]) and every
@@ -616,6 +719,7 @@ impl World {
         }
         let Some(chunk) = chunk_opt else { return Ok(None) };
         let mut all_solids: Vec<&dyn Solid> = self.solids.iter().map(|(s, _)| s.as_ref()).collect();
+        all_solids.extend(self.prefab_solids.iter().map(|(s, _)| s as &dyn Solid));
         if let Some(generator) = &self.generator {
             all_solids.extend(generator.solids().iter().map(|s| s as &dyn Solid));
         }
@@ -643,10 +747,18 @@ impl World {
             .collect()
     }
 
-    /// All pieces in precedence order: explicit `pieces` first, then any `recipe` layers.
+    /// Explicit `pieces` followed by compiled prefab instances (ahead of `recipe` layers).
+    fn foreground_pieces(&self) -> Vec<Piece<'_>> {
+        let mut out = self.pieces();
+        out.extend(self.prefab_solids.iter().map(|(s, m)| Piece { solid: s, material: *m }));
+        out
+    }
+
+    /// All pieces in precedence order: explicit `pieces`, compiled prefab `instances`, then any
+    /// `recipe` layers.
     #[must_use]
     pub fn all_pieces(&self) -> Vec<Piece<'_>> {
-        let mut out = self.pieces();
+        let mut out = self.foreground_pieces();
         if let Some(generator) = &self.generator {
             out.extend(generator.pieces());
         }
@@ -757,10 +869,11 @@ impl World {
     /// # Errors
     /// When voxelising or generating passes its caps ([`cav_core::voxel::world::MAX_CHUNK_WORK`]).
     pub fn generated_chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
+        let fg = self.foreground_pieces();
         if let Some(generator) = &self.generator {
-            generator.chunk_with_pieces(&self.pieces(), &self.grid, key).map_err(|e| e.0)
+            generator.chunk_with_pieces(&fg, &self.grid, key).map_err(|e| e.0)
         } else {
-            voxelise_chunk(&self.pieces(), &self.grid, key).map_err(|e| e.0)
+            voxelise_chunk(&fg, &self.grid, key).map_err(|e| e.0)
         }
     }
 
@@ -822,6 +935,11 @@ impl World {
         {
             return true;
         }
+        if let Some(prefab_index) = &self.prefab_index
+            && prefab_index.any_overlapping(boxed, None)
+        {
+            return true;
+        }
         if let Some(generator) = &self.generator
             && generator
                 .solids()
@@ -855,10 +973,11 @@ impl World {
     #[must_use]
     pub fn extent(&self) -> Option<Aabb> {
         let piece_boxes = self.solids.iter().map(|(s, _)| s.bounds());
+        let prefab_boxes = self.prefab_index.iter().filter_map(|idx| idx.extent());
         let recipe_boxes = self.generator.iter().flat_map(|g| g.solids().iter().map(Solid::bounds));
         let override_boxes =
             self.overrides.iter().filter_map(|(&k, entry)| entry.as_ref().map(|_| self.grid.chunk_box(k)));
-        piece_boxes.chain(recipe_boxes).chain(override_boxes).reduce(|a, b| a.union(&b))
+        piece_boxes.chain(prefab_boxes).chain(recipe_boxes).chain(override_boxes).reduce(|a, b| a.union(&b))
     }
 
     /// Voxelises static chunks overlapping `focus` (or [`Self::extent`] when `None`) into a
@@ -963,11 +1082,28 @@ impl World {
                             let mean_h = 0.5 * (r_lo + r_hi);
                             (hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0) * (mean_h - bottom).max(0.0)
                         }
+                        CoreLayer::Forest { lo, hi, density_per_ha, .. } => {
+                            let ha = ((hi[0] - lo[0]).max(0.0) * (hi[1] - lo[1]).max(0.0)) / 10_000.0;
+                            ha * density_per_ha * 10.0
+                        }
                     })
                     .sum()
             })
             .unwrap_or(0.0);
-        (piece_vol + recipe_vol) / spec.pitch.powi(3)
+        let prefab_vol: f64 = self
+            .prefab_index
+            .as_ref()
+            .map(|idx| {
+                idx.instances()
+                    .iter()
+                    .map(|inst| {
+                        let sz = inst.bounds().size();
+                        sz.x * sz.y * sz.z
+                    })
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        (piece_vol + prefab_vol + recipe_vol) / spec.pitch.powi(3)
     }
 }
 
@@ -2520,6 +2656,7 @@ pub mod local;
 pub mod lod_audit;
 pub mod lod_view;
 pub mod octree;
+pub mod prefab;
 pub mod recipe;
 pub mod rings;
 pub mod saved;

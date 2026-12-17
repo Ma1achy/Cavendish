@@ -310,6 +310,7 @@ fn gpu_t_look1c_same_look_at_720p_and_1440p_preserves_pane_height_bloom_radii() 
                 strength: 0.03,
                 psf: BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1080.0 },
                 levels: 6,
+                ..BloomSpec::beauty()
             },
             quality: PostQuality::Standard,
         }),

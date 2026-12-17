@@ -33,7 +33,9 @@ fn cli_lists_the_dev_scenes() {
     let names: Vec<&str> = text.lines().filter_map(|l| l.split_whitespace().next()).collect();
     assert_eq!(names[..5], ["room", "void", "infinite-floor", "point", "pass"]);
     // Every line is a name, a gap and a path: the longest name (17 letters) once ran into its path.
-    assert_eq!(names.len(), 34);
+    assert_eq!(names.len(), 36);
+    assert!(names.contains(&"alpine-valley") && text.contains("scenes/library/alpine-valley.ron"));
+    assert!(names.contains(&"aegean-village") && text.contains("scenes/library/aegean-village.ron"));
     assert!(names.contains(&"through-the-tower") && text.contains("through-the-tower  scenes/dev/"));
     assert!(text.contains("scenes/dev/void.ron") && text.contains("scenes/dev/infinite-floor.ron"));
 }
@@ -1387,6 +1389,8 @@ fn cli_audio_render_writes_bit_identical_wav_responds_to_physics_and_refuses_bad
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     std::fs::write(&walled_scene, walled_spec.to_ron()).unwrap();
 
@@ -1502,6 +1506,8 @@ fn cli_audio_render_r3_room_reverb_determinism_and_contrast() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let room_scene = scratch("audio-room-r3.ron");
     std::fs::write(&room_scene, room_spec.to_ron()).unwrap();
@@ -1600,6 +1606,8 @@ fn cli_audio_render_r3_r4_echo_and_r4_diffraction_flag() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let scene_path = scratch("audio-echo-r4.ron");
     std::fs::write(&scene_path, spec.to_ron()).unwrap();
@@ -1693,6 +1701,8 @@ fn cli_audio_render_r3_r4_echo_and_r4_diffraction_flag() {
         lod: cav_sim::world::LodSpec::default(),
         base: cav_sim::world::BaseSpec::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     });
     let wall_scene = scratch("audio-echo-40m.ron");
     std::fs::write(&wall_scene, wall_spec.to_ron()).unwrap();

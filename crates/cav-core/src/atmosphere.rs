@@ -90,6 +90,15 @@ pub const MULTI_SCATTER_SIDE: u32 = 32;
 pub const MULTI_SCATTER_DIRS: u32 = 64;
 /// Ray-march steps per direction in the multiple-scattering LUT (Hillaire 2020 §5.3).
 pub const MULTI_SCATTER_STEPS: u32 = 20;
+/// Multiple-scattering LUT minimum solar zenith cosine `μ_s` (`-0.45`, `≈ -26.74°` solar
+/// elevation, extending past the `-20.5°` top-of-atmosphere geometric terminator so `Ψ_ms` reaches
+/// exact `0` naturally by `-25°` without an artificial `-11.5°..-18°` ramp).
+pub const MULTI_SCATTER_MU_S_MIN: f32 = -0.45;
+/// Span of the multiple-scattering LUT solar zenith cosine axis `μ_s ∈ [-0.45, 1.0]`.
+pub const MULTI_SCATTER_MU_S_SPAN: f32 = 1.45;
+/// Half-width of the Sun's angular disc in radians (`SUN_ANGULAR_RADIUS_RAD`, `≈ 0.266°`),
+/// giving the smooth twilight penumbra at the Earth's shadow terminator inside the scattering LUTs.
+pub const SUN_PENUMBRA_HALF_WIDTH_RAD: f32 = 0.004_650_47;
 
 /// Width of the sky-view LUT (azimuth `0..2π`), texels.
 pub const SKY_VIEW_WIDTH: u32 = 200;
@@ -616,7 +625,7 @@ impl MediumF32 {
                 let py = t * dir[1];
                 let pz = r0 + t * dz;
                 let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
-                transmittance.sample_with(self, h, mu_s_t)
+                transmittance.sample_sun_penumbra_with(self, h, mu_s_t)
             } else {
                 [0.0; 3]
             };
@@ -873,6 +882,16 @@ impl TransmittanceLut {
         self.sample_with(&m, height_m, mu)
     }
 
+    /// Transmittance to the finite solar disc across the Earth's geometric shadow horizon,
+    /// matching [`Self::sample`] identically above `mu_horiz + SUN_PENUMBRA_HALF_WIDTH_RAD` while
+    /// tapering smoothly across the `0.53°` solar disc diameter instead of stepping sharply at a
+    /// point-sun terminator (`TASK-S21-31`).
+    #[must_use]
+    pub fn sample_sun_penumbra(&self, atm: &Atmosphere, height_m: f32, mu_s: f32) -> [f32; 3] {
+        let m = MediumF32::of(atm);
+        self.sample_sun_penumbra_with(&m, height_m, mu_s)
+    }
+
     pub(crate) fn sample_with(&self, m: &MediumF32, height_m: f32, mu: f32) -> [f32; 3] {
         let hc = height_m.clamp(0.0, m.h_atm);
         let rho = (hc * (2.0 * m.ground_r + hc)).max(0.0).sqrt();
@@ -887,6 +906,37 @@ impl TransmittanceLut {
         let x_mu = ((d - d_min) / (d_max - d_min).max(1.0e-6)).clamp(0.0, 1.0);
         sample_2d_rgb(&self.texels, TRANSMITTANCE_WIDTH, TRANSMITTANCE_HEIGHT, x_mu, x_r)
     }
+
+    pub(crate) fn sample_sun_penumbra_with(&self, m: &MediumF32, height_m: f32, mu_s: f32) -> [f32; 3] {
+        let hc = height_m.clamp(0.0, m.h_atm);
+        let rho = (hc * (2.0 * m.ground_r + hc)).max(0.0).sqrt();
+        let mu_horiz = -rho / (m.ground_r + hc);
+        let u = ((mu_s - (mu_horiz - SUN_PENUMBRA_HALF_WIDTH_RAD)) / (2.0 * SUN_PENUMBRA_HALF_WIDTH_RAD))
+            .clamp(0.0, 1.0);
+        if u <= 0.0 {
+            return [0.0; 3];
+        }
+        let penumbra = u * u * (3.0 - 2.0 * u);
+        let base = self.sample_with(m, hc, mu_s.max(mu_horiz));
+        [base[0] * penumbra, base[1] * penumbra, base[2] * penumbra]
+    }
+}
+
+/// Horizon-resolving `8`-point polar quadrature node `dz` and normalised weight (`Σ w_a = 1.0`)
+/// for [`MultiScatteringLut`] and [`reference::white_furnace_radiance`], concentrating samples near
+/// the horizon (`dz = 0`) so ground-level twilight sky scatter stays smooth below `-11°`.
+#[inline]
+pub(crate) fn multiscatter_polar_node_weight(a: u32) -> (f32, f32) {
+    let mut sum_w = 0.0_f32;
+    for k in 0..8_u32 {
+        let vk = 1.0 - 2.0 * ((k as f32 + 0.5) / 8.0);
+        sum_w += 0.15 + 2.55 * vk * vk;
+    }
+    let v = 1.0 - 2.0 * ((a as f32 + 0.5) / 8.0);
+    let v2 = v * v;
+    let dz = v * (0.15 + 0.85 * v2);
+    let w = (0.15 + 2.55 * v2) / sum_w;
+    (dz, w)
 }
 
 // ===============================================================================================
@@ -912,31 +962,29 @@ impl MultiScatteringLut {
             let h0 = (m.h_atm * x_h * x_h).max(0.5);
             for i in 0..MULTI_SCATTER_SIDE {
                 let x_s = i as f32 / (MULTI_SCATTER_SIDE - 1) as f32;
-                let mu_s = -0.2 + 1.2 * x_s;
+                let mu_s = MULTI_SCATTER_MU_S_MIN + MULTI_SCATTER_MU_S_SPAN * x_s;
                 let sun = [0.0_f32, (1.0 - mu_s * mu_s).max(0.0).sqrt(), mu_s];
-                let mut l2_sum = [0.0_f32; 3];
+                let mut l2 = [0.0_f32; 3];
                 let mut fms_sum = [0.0_f32; 3];
 
                 for a in 0..8_u32 {
-                    let u = (a as f32 + 0.5) / 8.0;
-                    let dz = 1.0 - 2.0 * u;
+                    let (dz, w_a) = multiscatter_polar_node_weight(a);
+                    let w = w_a * 0.125;
                     let sin_th = (1.0 - dz * dz).max(0.0).sqrt();
                     for b in 0..8_u32 {
                         let phi = std::f32::consts::TAU * ((b as f32 + 0.5) / 8.0);
                         let dir = [sin_th * phi.cos(), sin_th * phi.sin(), dz];
                         let (l0, lf, _, _) = m.march_multiscatter_ray(h0, dir, Some((transmittance, sun)));
                         for c in 0..3 {
-                            l2_sum[c] += l0[c];
-                            fms_sum[c] += lf[c];
+                            l2[c] += l0[c] * w;
+                            fms_sum[c] += lf[c] * w;
                         }
                     }
                 }
 
-                let inv_dirs = 1.0 / MULTI_SCATTER_DIRS as f32;
                 let psi: [f32; 3] = std::array::from_fn(|c| {
-                    let l2 = l2_sum[c] * inv_dirs;
-                    let fms = (fms_sum[c] * inv_dirs).min(0.999_99);
-                    l2 / (1.0 - fms)
+                    let fms = fms_sum[c].min(0.999_99);
+                    l2[c] / (1.0 - fms)
                 });
                 texels[(j * MULTI_SCATTER_SIDE + i) as usize] = [psi[0], psi[1], psi[2], 1.0];
             }
@@ -952,9 +1000,29 @@ impl MultiScatteringLut {
     }
 
     fn sample_raw(&self, h_atm: f32, height_m: f32, sun_zenith_cos: f32) -> [f32; 3] {
-        let x_s = ((sun_zenith_cos + 0.2) / 1.2).clamp(0.0, 1.0);
+        let x_s = ((sun_zenith_cos - MULTI_SCATTER_MU_S_MIN) / MULTI_SCATTER_MU_S_SPAN).clamp(0.0, 1.0);
         let x_h = (height_m.max(0.0) / h_atm.max(1.0e-6)).clamp(0.0, 1.0).sqrt();
-        sample_2d_rgb(&self.texels, MULTI_SCATTER_SIDE, MULTI_SCATTER_SIDE, x_s, x_h)
+        let px = x_s * (MULTI_SCATTER_SIDE - 1) as f32;
+        let py = x_h * (MULTI_SCATTER_SIDE - 1) as f32;
+        let i0 = (px.floor() as u32).min(MULTI_SCATTER_SIDE - 2);
+        let j0 = (py.floor() as u32).min(MULTI_SCATTER_SIDE - 2);
+        let fx = (px - i0 as f32).clamp(0.0, 1.0);
+        let fy = (py - j0 as f32).clamp(0.0, 1.0);
+        let at = |i: u32, j: u32| self.texels[(j * MULTI_SCATTER_SIDE + i) as usize];
+        let c00 = at(i0, j0);
+        let c10 = at(i0 + 1, j0);
+        let c01 = at(i0, j0 + 1);
+        let c11 = at(i0 + 1, j0 + 1);
+        std::array::from_fn(|k| {
+            let v0 = c00[k] * (1.0 - fy) + c01[k] * fy;
+            let v1 = c10[k] * (1.0 - fy) + c11[k] * fy;
+            if v0 > 1.0e-20 && v1 > 1.0e-20 {
+                let log_ratio = (v1 / v0).ln().clamp(-35.0, 35.0);
+                v0 * (fx * log_ratio).exp()
+            } else {
+                v0 * (1.0 - fx) + v1 * fx
+            }
+        })
     }
 }
 
@@ -981,8 +1049,35 @@ impl SkyViewLut {
         observer_height_m: f32,
         sun_direction: [f32; 3],
     ) -> Self {
+        Self::build_with_lights(
+            atm,
+            transmittance,
+            multi_scatter,
+            observer_height_m,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+        )
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2),
+    /// adding `moon_irradiance_over_sun` times the atmosphere's response along `moon_direction`.
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        transmittance: &TransmittanceLut,
+        multi_scatter: &MultiScatteringLut,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let m = MediumF32::of(atm);
         let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let has_moon =
+            moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0;
         let h0 = observer_height_m.clamp(0.5, m.h_atm - 0.5);
         let r0 = m.ground_r + h0;
         let sin_horiz = horizon_cos_f32(m.ground_r, h0).clamp(-1.0, 0.0);
@@ -1023,6 +1118,12 @@ impl SkyViewLut {
                 let cos_theta = dot3_f32(dir, sun);
                 let pr = phase_rayleigh_f32(cos_theta);
                 let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
+                let (pr_m, pm_m) = if has_moon {
+                    let cm = dot3_f32(dir, moon);
+                    (phase_rayleigh_f32(cm), phase_cornette_shanks_f32(cm, m.mie_g))
+                } else {
+                    (0.0, 0.0)
+                };
 
                 let mut t_prefix = [1.0_f32; 3];
                 let mut radiance = [0.0_f32; 3];
@@ -1042,14 +1143,29 @@ impl SkyViewLut {
                     let pz = r0 + t * dir[2];
                     let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
 
-                    let t_sun = transmittance.sample_with(&m, h, mu_s_t);
+                    let t_sun = transmittance.sample_sun_penumbra_with(&m, h, mu_s_t);
                     let psi = multi_scatter.sample_raw(m.h_atm, h, mu_s_t);
                     let (sr, sm, ext) = m.sample_medium(h);
+
+                    let (t_moon, psi_moon) = if has_moon {
+                        let mu_m_t = ((px * moon[0] + py * moon[1] + pz * moon[2]) / rt).clamp(-1.0, 1.0);
+                        (
+                            transmittance.sample_sun_penumbra_with(&m, h, mu_m_t),
+                            multi_scatter.sample_raw(m.h_atm, h, mu_m_t),
+                        )
+                    } else {
+                        ([0.0; 3], [0.0; 3])
+                    };
 
                     for c in 0..3 {
                         let tr = (-ext[c] * dt).exp();
                         let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                        let source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                        let mut source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                        if has_moon {
+                            let moon_src =
+                                (sr[c] * pr_m + sm[c] * pm_m) * t_moon[c] + (sr[c] + sm[c]) * psi_moon[c];
+                            source += moon_irradiance_over_sun[c] * moon_src;
+                        }
                         radiance[c] += t_prefix[c] * source * sint;
                         t_prefix[c] *= tr;
                     }
@@ -1103,6 +1219,88 @@ impl SkyViewLut {
             top * (1.0 - fy) + bot * fy
         })
     }
+
+    /// Total horizontal photopic illuminance (lux) at `observer_height_m` combining direct beams
+    /// (`TransmittanceLut` with solar-disc penumbra), the upper-hemisphere diffuse sky dome
+    /// (`self`, scaled by `sun_normal_lux`), and the transmitted [`crate::sky::NightSky`] emission
+    /// dome (`TASK-S21-31`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn horizontal_illuminance_lux(
+        &self,
+        transmittance: &TransmittanceLut,
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        night_sky: &crate::sky::NightSky,
+        photometry: crate::photometry::Photometry,
+    ) -> f64 {
+        use crate::photometry::LUMA;
+
+        const N_MU: usize = 32;
+        const N_AZ: usize = 48;
+
+        let luma_rgb = |c: [f32; 3]| -> f64 {
+            f64::from(c[0]) * f64::from(LUMA[0])
+                + f64::from(c[1]) * f64::from(LUMA[1])
+                + f64::from(c[2]) * f64::from(LUMA[2])
+        };
+
+        let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let ground_r = atm.ground_radius_m as f32;
+        let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+        let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+
+        // 1. Direct horizontal illuminance from Sun + optional Moon.
+        let mut e_direct = 0.0_f64;
+        if sun[2] > 0.0 {
+            let t_sun = transmittance.sample_sun_penumbra(atm, h0, sun[2]);
+            e_direct += photometry.sun_normal_lux * f64::from(sun[2]) * luma_rgb(t_sun);
+        }
+        if moon[2] > 0.0
+            && moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0
+        {
+            let t_moon = transmittance.sample_sun_penumbra(atm, h0, moon[2]);
+            let moon_rgb = [
+                t_moon[0] * moon_irradiance_over_sun[0],
+                t_moon[1] * moon_irradiance_over_sun[1],
+                t_moon[2] * moon_irradiance_over_sun[2],
+            ];
+            e_direct += photometry.sun_normal_lux * f64::from(moon[2]) * luma_rgb(moon_rgb);
+        }
+
+        // 2. Cosine-weighted upper-hemisphere diffuse sky + night-sky emission integral.
+        let mut sky_luma_mean = 0.0_f64;
+        let mut night_luma_mean = 0.0_f64;
+        for imu in 0..N_MU {
+            let mu = (imu as f32 + 0.5) / N_MU as f32;
+            let cos_w = 2.0 * f64::from(mu) / N_MU as f64;
+            let st = (1.0 - mu * mu).max(0.0).sqrt();
+            let t_dir = transmittance.sample(atm, h0, mu);
+            let night_rgb = night_sky.sample_atmo_exit(ground_r, h0, mu, t_dir, photometry);
+            night_luma_mean += cos_w * luma_rgb(night_rgb);
+
+            let mut az_sum = 0.0_f64;
+            for iaz in 0..N_AZ {
+                let az = std::f32::consts::TAU * ((iaz as f32 + 0.5) / N_AZ as f32);
+                let dir = [st * az.sin(), st * az.cos(), mu];
+                let rad_sr = self.sample(atm, h0, dir);
+                let rad_uw = [
+                    rad_sr[0] * std::f32::consts::PI,
+                    rad_sr[1] * std::f32::consts::PI,
+                    rad_sr[2] * std::f32::consts::PI,
+                ];
+                az_sum += luma_rgb(rad_uw);
+            }
+            sky_luma_mean += cos_w * (az_sum / N_AZ as f64);
+        }
+
+        e_direct + photometry.sun_normal_lux * sky_luma_mean + photometry.unit_white_lux * night_luma_mean
+    }
 }
 
 // ===============================================================================================
@@ -1146,8 +1344,34 @@ impl AerialPerspectiveLut {
         camera: &AerialCamera,
         sun_direction: [f32; 3],
     ) -> Self {
+        Self::build_with_lights(
+            atm,
+            transmittance,
+            multi_scatter,
+            camera,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+        )
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        transmittance: &TransmittanceLut,
+        multi_scatter: &MultiScatteringLut,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let m = MediumF32::of(atm);
         let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let has_moon =
+            moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0;
         let h0 = camera.observer_height_m.clamp(0.5, m.h_atm - 0.5);
         let r0 = m.ground_r + h0;
         let max_d = camera.max_distance_m.max(1.0);
@@ -1170,6 +1394,12 @@ impl AerialPerspectiveLut {
                 let cos_theta = dot3_f32(dir, sun);
                 let pr = phase_rayleigh_f32(cos_theta);
                 let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
+                let (pr_m, pm_m) = if has_moon {
+                    let cm = dot3_f32(dir, moon);
+                    (phase_rayleigh_f32(cm), phase_cornette_shanks_f32(cm, m.mie_g))
+                } else {
+                    (0.0, 0.0)
+                };
 
                 let mut t_prefix = [1.0_f32; 3];
                 let mut inscatter = [0.0_f32; 3];
@@ -1189,14 +1419,31 @@ impl AerialPerspectiveLut {
                             let py = t * dir[1];
                             let pz = r0 + t * dir[2];
                             let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
-                            let t_sun = transmittance.sample_with(&m, h, mu_s_t);
+                            let t_sun = transmittance.sample_sun_penumbra_with(&m, h, mu_s_t);
                             let psi = multi_scatter.sample_raw(m.h_atm, h, mu_s_t);
                             let (sr, sm, ext) = m.sample_medium(h);
+
+                            let (t_moon, psi_moon) = if has_moon {
+                                let mu_m_t =
+                                    ((px * moon[0] + py * moon[1] + pz * moon[2]) / rt).clamp(-1.0, 1.0);
+                                (
+                                    transmittance.sample_sun_penumbra_with(&m, h, mu_m_t),
+                                    multi_scatter.sample_raw(m.h_atm, h, mu_m_t),
+                                )
+                            } else {
+                                ([0.0; 3], [0.0; 3])
+                            };
 
                             for c in 0..3 {
                                 let tr = (-ext[c] * dt).exp();
                                 let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
-                                let source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                                let mut source =
+                                    (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                                if has_moon {
+                                    let moon_src = (sr[c] * pr_m + sm[c] * pm_m) * t_moon[c]
+                                        + (sr[c] + sm[c]) * psi_moon[c];
+                                    source += moon_irradiance_over_sun[c] * moon_src;
+                                }
                                 inscatter[c] += t_prefix[c] * source * sint;
                                 t_prefix[c] *= tr;
                             }
@@ -1276,13 +1523,67 @@ impl AtmosphereLuts {
     /// sky-view and aerial perspective.
     #[must_use]
     pub fn build(atm: &Atmosphere, camera: &AerialCamera, sun_direction: [f32; 3]) -> Self {
+        Self::build_with_lights(atm, camera, sun_direction, [0.0, 0.0, -1.0], [0.0; 3])
+    }
+
+    /// [`Self::build`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[must_use]
+    pub fn build_with_lights(
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+    ) -> Self {
         let transmittance = TransmittanceLut::build(atm);
         let multi_scatter = MultiScatteringLut::build(atm, &transmittance);
-        let sky_view =
-            SkyViewLut::build(atm, &transmittance, &multi_scatter, camera.observer_height_m, sun_direction);
-        let aerial_perspective =
-            AerialPerspectiveLut::build(atm, &transmittance, &multi_scatter, camera, sun_direction);
+        let sky_view = SkyViewLut::build_with_lights(
+            atm,
+            &transmittance,
+            &multi_scatter,
+            camera.observer_height_m,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+        );
+        let aerial_perspective = AerialPerspectiveLut::build_with_lights(
+            atm,
+            &transmittance,
+            &multi_scatter,
+            camera,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+        );
         Self { transmittance, multi_scatter, sky_view, aerial_perspective }
+    }
+
+    /// Total horizontal photopic illuminance (lux) at `observer_height_m`: direct solar and lunar
+    /// beams through [`TransmittanceLut`] (with solar-disc penumbra), the upper-hemisphere diffuse
+    /// integral of [`SkyViewLut`] (`sun_normal_lux`), and the transmitted [`crate::sky::NightSky`]
+    /// emission dome (`unit_white_lux`, `TASK-S21-31`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn horizontal_illuminance_lux(
+        &self,
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        night_sky: &crate::sky::NightSky,
+        photometry: crate::photometry::Photometry,
+    ) -> f64 {
+        self.sky_view.horizontal_illuminance_lux(
+            &self.transmittance,
+            atm,
+            observer_height_m,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+            night_sky,
+            photometry,
+        )
     }
 }
 

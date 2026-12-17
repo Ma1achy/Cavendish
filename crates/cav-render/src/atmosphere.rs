@@ -7,7 +7,7 @@
 //! 4. **Aerial perspective** (`32 × 32 × 32`, 3-D `rgba32float`, `512 KiB`)
 //!
 //! Total GPU texture footprint is `1 096.5 KiB` (`1.07 MiB`), tracked in `cav-gpu`'s
-//! [`crate::tracked::GpuLedger`] under [`GpuMemoryKind::Other`] (`176 B` uniform buffer under
+//! [`crate::tracked::GpuLedger`] under [`GpuMemoryKind::Other`] (`208 B` uniform buffer under
 //! [`GpuMemoryKind::Globals`]). Every buffer and texture is allocated once in
 //! [`AtmosphereGpu::new`]; [`AtmosphereGpu::rebuild`] only updates the uniform buffer and records
 //! the four compute dispatches (`cs_transmittance`, `cs_multiscatter`, `cs_sky_view`, `cs_aerial`
@@ -68,27 +68,41 @@ pub struct AtmosphereUniform {
     pub cam_right: [f32; 4],
     /// `[cam_up_scaled.x, cam_up_scaled.y, cam_up_scaled.z, 0.0]`.
     pub cam_up: [f32; 4],
+    /// `[moon_dir.x, moon_dir.y, moon_dir.z, 0.0]` (second directional light, `atmosphere.md` §5.2).
+    pub moon_dir: [f32; 4],
+    /// `[E_moon / E_sun (R, G, B), 0.0]` (extraterrestrial irradiance ratio).
+    pub moon_irradiance: [f32; 4],
 }
 
 impl AtmosphereUniform {
     /// Lowers `(atm, camera, sun_direction, fault)` into the exact `f32` uniform layout read by
-    /// `atmosphere.wgsl`.
+    /// `atmosphere.wgsl` with no Moon directional light (`[0.0; 3]`).
     #[must_use]
     pub fn of(atm: &Atmosphere, camera: &AerialCamera, sun_direction: [f32; 3], fault: u32) -> Self {
+        Self::of_with_lights(atm, camera, sun_direction, [0.0, 0.0, -1.0], [0.0; 3], fault)
+    }
+
+    /// [`Self::of`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[must_use]
+    pub fn of_with_lights(
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        fault: u32,
+    ) -> Self {
         let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
         let h_max = ((atm.top_radius_m - atm.ground_radius_m) * (atm.top_radius_m + atm.ground_radius_m))
             .max(0.0)
             .sqrt() as f32;
         let s_up = atm.ground_up_scatter_prob();
-        let len_sun = (sun_direction[0] * sun_direction[0]
-            + sun_direction[1] * sun_direction[1]
-            + sun_direction[2] * sun_direction[2])
-            .sqrt();
-        let sun = if len_sun > 1.0e-12 {
-            [sun_direction[0] / len_sun, sun_direction[1] / len_sun, sun_direction[2] / len_sun]
-        } else {
-            [0.0, 0.0, 1.0]
+        let norm3 = |v: [f32; 3]| {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l > 1.0e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
         };
+        let sun = norm3(sun_direction);
+        let moon = norm3(moon_direction);
 
         Self {
             radii: [atm.ground_radius_m as f32, atm.top_radius_m as f32, h_atm, h_max],
@@ -127,6 +141,13 @@ impl AtmosphereUniform {
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], camera.max_distance_m],
             cam_right: [camera.right_scaled[0], camera.right_scaled[1], camera.right_scaled[2], 0.0],
             cam_up: [camera.up_scaled[0], camera.up_scaled[1], camera.up_scaled[2], 0.0],
+            moon_dir: [moon[0], moon[1], moon[2], 0.0],
+            moon_irradiance: [
+                moon_irradiance_over_sun[0].max(0.0),
+                moon_irradiance_over_sun[1].max(0.0),
+                moon_irradiance_over_sun[2].max(0.0),
+                0.0,
+            ],
         }
     }
 }
@@ -422,9 +443,41 @@ impl AtmosphereGpu {
         atm: &Atmosphere,
         camera: &AerialCamera,
         sun_direction: [f32; 3],
+        timing: Option<&mut FrameTiming<'_>>,
+    ) {
+        self.rebuild_timed_with_lights(
+            gpu,
+            encoder,
+            atm,
+            camera,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+            timing,
+        );
+    }
+
+    /// [`Self::rebuild_timed`] with an optional second directional light (the Moon, `atmosphere.md` §5.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_timed_with_lights(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
         mut timing: Option<&mut FrameTiming<'_>>,
     ) {
-        let u = AtmosphereUniform::of(atm, camera, sun_direction, self.fault);
+        let u = AtmosphereUniform::of_with_lights(
+            atm,
+            camera,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+            self.fault,
+        );
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
         cav_prof::count!(work, "atmosphere.lut_rebuilds", 1);
 
@@ -491,7 +544,39 @@ impl AtmosphereGpu {
         sun_direction: [f32; 3],
         timing: Option<&mut FrameTiming<'_>>,
     ) {
-        let u = AtmosphereUniform::of(atm, camera, sun_direction, self.fault);
+        self.rebuild_aerial_only_timed_with_lights(
+            gpu,
+            encoder,
+            atm,
+            camera,
+            sun_direction,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+            timing,
+        );
+    }
+
+    /// [`Self::rebuild_aerial_only_timed`] with an optional second directional light (the Moon).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_aerial_only_timed_with_lights(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        atm: &Atmosphere,
+        camera: &AerialCamera,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        timing: Option<&mut FrameTiming<'_>>,
+    ) {
+        let u = AtmosphereUniform::of_with_lights(
+            atm,
+            camera,
+            sun_direction,
+            moon_direction,
+            moon_irradiance_over_sun,
+            self.fault,
+        );
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("atmosphere aerial"),
@@ -637,7 +722,7 @@ mod tests {
 
     #[test]
     fn uniform_lowering_packs_radii_medium_and_camera_consistently() {
-        assert_eq!(size_of::<AtmosphereUniform>(), 11 * 16);
+        assert_eq!(size_of::<AtmosphereUniform>(), 13 * 16);
         let atm = Atmosphere::clear_50km();
         let cam = AerialCamera::default();
         let u0 = AtmosphereUniform::of(&atm, &cam, [0.0, 3.0, 4.0], 0);
