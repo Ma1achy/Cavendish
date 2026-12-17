@@ -366,7 +366,9 @@
 # +6 quick (2 in cav-core::atmosphere, 2 in cav-core::sky, 1 in cav-sim::night_sky, 1 in cav-render::sky): quick 2186 + 6 = 2192.
 # feat/cloud-sculpt (sculpted billowing 3D voxel cloud undersides + softer underside shading):
 # +1 quick (cav-core::clouds::tests::c2_sculpted_cumulus_base_has_multi_level_relief): quick 2192 + 1 = 2193.
-quick 2193
+# feat/terrain-prefabs (Minecraft-style Fbm/Ridged/Warp/Spline Expr, botanical connected pipe-model forest.rs, modular PrefabSpec & WorldInstanceSpec):
+# +5 quick (3 in cav-core + 2 in cav-sim): quick 2193 + 5 = 2198.
+quick 2198
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

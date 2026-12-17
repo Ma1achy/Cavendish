@@ -144,10 +144,13 @@ mod tests {
         ron_files(&root.join("scenes"), &root, &mut on_disk);
         on_disk.sort();
         let mut built_in: Vec<String> = LIBRARY.iter().map(|s| s.path.to_owned()).collect();
-        // The files under scenes/ that are not scenes: the starters `add` puts into one, and the
-        // material library bodies are made of (S19).
+        // The files under scenes/ that are not scenes: the starters `add` puts into one, the
+        // material library bodies are made of (S19), and modular prefabs (`scenes/prefabs/`).
         built_in.push(crate::starters::STARTERS_PATH.to_owned());
         built_in.push(crate::materials::MATERIALS_PATH.to_owned());
+        for &(_, path, _) in crate::world::prefab::BUILTIN_PREFABS {
+            built_in.push(path.to_owned());
+        }
         built_in.sort();
         // A file added to scenes/ but not to LIBRARY (or the reverse) fails here.
         assert_eq!(on_disk, built_in);

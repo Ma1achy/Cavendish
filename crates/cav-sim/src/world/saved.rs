@@ -729,6 +729,8 @@ impl SavedWorld {
             base,
             recipe: Some(recipe_spec),
             hills_frame: [0.0; 2],
+            prefabs: BTreeMap::new(),
+            instances: Vec::new(),
         };
         let mut out = Self::with_cap(spec, cap)?;
 

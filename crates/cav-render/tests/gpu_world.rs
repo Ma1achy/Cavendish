@@ -289,6 +289,8 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let world = World::new(&spec);
     let grid = world.grid;
@@ -683,6 +685,8 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             lod: cav_sim::world::LodSpec { error_px: 32.0 },
             base: Default::default(),
             recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
         };
         World::new(&spec)
     };
@@ -777,6 +781,8 @@ fn seam_world() -> (World, u64) {
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     (World::new(&spec), spec.hash())
 }
@@ -996,6 +1002,8 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let world = World::new(&spec);
     let mut wframe = WorldFrame {
@@ -1206,6 +1214,8 @@ fn smear_wall_spec() -> WorldSpec {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     }
 }
 
@@ -1372,6 +1382,8 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let world = World::new(&spec);
     let mut mixed_lod_frame = WorldFrame {
@@ -1502,6 +1514,8 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         lod: cav_sim::world::LodSpec { error_px: 32.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let step_world = World::new(&step_spec);
     let mut step_frame = WorldFrame {
