@@ -7018,3 +7018,58 @@ fn sa20_libm_sin_control_diverges_from_portable_trig() {
     assert!(diffs > 100, "libm sin must differ in bits from portable sin_turns ({diffs} diffs)");
     assert_ne!(portable_bytes, libm_bytes);
 }
+
+#[test]
+fn rain5_shared_rain_source_drives_deterministic_audio() {
+    use cav_core::rain::RainSource;
+
+    let dry = SoundSource::from_rain_source(
+        SourceId(901),
+        SourceAttachment::World(Pose::at(Vec3::ZERO)),
+        &RainSource::DRY,
+        100.0,
+        42,
+    )
+    .expect("dry rain source");
+    assert_eq!(dry.total_ear_power_watts(), 0.0);
+    assert_eq!(dry.sample_at(128, SAMPLE_RATE_HZ), 0.0);
+
+    let light_rain = RainSource::new(2.0, 0.3, [2.0, 0.0], false, 1_500.0);
+    let heavy_rain = RainSource::new(25.0, 0.9, [8.0, 0.0], true, 1_500.0);
+    let s_light = SoundSource::from_rain_source(
+        SourceId(902),
+        SourceAttachment::World(Pose::at(Vec3::ZERO)),
+        &light_rain,
+        100.0,
+        42,
+    )
+    .expect("light rain source");
+    let s_heavy = SoundSource::from_rain_source(
+        SourceId(903),
+        SourceAttachment::World(Pose::at(Vec3::ZERO)),
+        &heavy_rain,
+        100.0,
+        42,
+    )
+    .expect("heavy rain source");
+
+    assert!(s_light.total_ear_power_watts() > 0.0);
+    assert!(s_heavy.total_ear_power_watts() > s_light.total_ear_power_watts() * 5.0);
+    // Bit-exact across repeated evaluations at any sample index.
+    for idx in [0_i64, 17, 48_000] {
+        assert_eq!(
+            s_heavy.sample_at(idx, SAMPLE_RATE_HZ).to_bits(),
+            s_heavy.sample_at(idx, SAMPLE_RATE_HZ).to_bits()
+        );
+    }
+    // Control: zero area or dry rate yields exact silence.
+    let zero_area = SoundSource::from_rain_source(
+        SourceId(904),
+        SourceAttachment::World(Pose::at(Vec3::ZERO)),
+        &heavy_rain,
+        0.0,
+        42,
+    )
+    .expect("zero area");
+    assert_eq!(zero_area.total_ear_power_watts(), 0.0);
+}

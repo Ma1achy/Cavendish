@@ -368,9 +368,11 @@
 # +1 quick (cav-core::clouds::tests::c2_sculpted_cumulus_base_has_multi_level_relief): quick 2192 + 1 = 2193.
 # feat/terrain-prefabs (Minecraft-style Fbm/Ridged/Warp/Spline Expr, botanical connected pipe-model forest.rs, modular PrefabSpec & WorldInstanceSpec):
 # +5 quick (3 in cav-core + 2 in cav-sim): quick 2193 + 5 = 2198.
+# TASK-S21-39 (Rain and wetness: Marshall-Palmer extinction, wetness BRDF, stateless streaks, Airy-Mie rainbow, shared RainSource audio):
+# +7 quick (2 in cav-core + 1 in cav-audio + 1 in cav-sim + 3 in cav-render): quick 2198 + 7 = 2205.
 # TASK-S21-36 (Cloud cost and the history-free rule: Cloud Dome K-slice CPU twin):
-# +1 quick (cav-core::clouds::tests::cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control): quick 2198 + 1 = 2199.
-quick 2199
+# +1 quick (cav-core::clouds::tests::cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control): quick 2205 + 1 = 2206.
+quick 2206
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -437,9 +439,11 @@ quick 2199
 # gpu 200 + 3 = 203.
 # TASK-S21-31 (2 GPU twilight/night-sky tests in cav-render/tests/gpu_twilight_and_night_sky.rs):
 # gpu 203 + 2 = 205.
+# TASK-S21-39 (5 GPU rain/wetness/streak/rainbow/ledger tests in cav-render/tests/gpu_rain.rs):
+# gpu 205 + 5 = 210.
 # TASK-S21-36 (2 GPU Cloud Dome tests in cav-render/tests/gpu_clouds.rs: CD-1..CD-5 & 3-way 1080p benchmark):
-# gpu 205 + 2 = 207.
-gpu 207
+# gpu 210 + 2 = 212.
+gpu 212
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

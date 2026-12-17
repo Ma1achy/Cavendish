@@ -1552,6 +1552,7 @@
   title: "Haze and weather presets (atmosphere.md section 7): a WeatherSpec (visibility, ground fog scale height, cloud coverage and type, layer heights, wind, precipitation, wetness) with clear, hazy, overcast and fog presets, read by the sky and clouds; one source of truth with S14-03 when it exists. Pass: each preset's visibility reproduces Koschmieder (3.912 / V) at 550 nm within 5 %, the fog preset is grey-white and not the sky colour, the badge reads the preset, round-trip through RON and the JSON schema, the data look refuses weather fields (controls: PR 437's flat fog fails the colour test; a preset that keeps the clear Mie scale fails the visibility test). After S21-29 and S21-34"
 - id: TASK-S21-39
   milestone: S21
+  status: done
   title: "Rain and wetness (later, atmosphere.md section 7): extinction from a drop-size distribution, screen-space streaks, ground wetness darkening albedo and adding a specular layer, a rainbow as an option from the Mie phase spectrum, the rain source shared with the sound slice. Pass: the extinction of a stated rain rate within 15 % of the Marshall-Palmer figure (papers wanted), wet albedo darker by the stated factor, streaks deterministic in a fixed frame, no history (controls: dry albedo fails; a per-frame random streak fails the identical-frames test). After S21-38"
 - id: TASK-S21-40
   milestone: S21
