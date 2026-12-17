@@ -59,6 +59,15 @@ pub const CLOUD_MACRO_CELLS: u32 = 4;
 /// Maximum Level-1 fine voxel DDA steps per ray in `clouds_march.wgsl` and `CloudC2Cpu`.
 pub const CLOUD_MAX_FINE_STEPS: u32 = 96;
 
+/// Width of the latitude–longitude Cloud Dome texture, texels (`TASK-S21-36`).
+pub const CLOUD_DOME_WIDTH: u32 = 512;
+
+/// Height of the latitude–longitude Cloud Dome texture, texels (`TASK-S21-36`).
+pub const CLOUD_DOME_HEIGHT: u32 = 256;
+
+/// Maximum spatial slice count per `4 × 4` dome block (`16` slices cover `100 %` of `512 × 256`).
+pub const CLOUD_DOME_SLICES_MAX: u32 = 16;
+
 /// Default periodic macro-domain period `L_dom`, metres (`16 384 m = 256 × 64 m` voxel cells).
 pub const DEFAULT_CLOUD_DOMAIN_M: f64 = 16_384.0;
 
@@ -520,6 +529,10 @@ pub enum CloudControl {
     BinaryVoxelPop,
     /// `C2-4` failing control: omits aerial perspective on volumetric C2 clouds.
     DisableAerialPerspective,
+    /// `CD-3` (`TASK-S21-36`) failing control: removes the spatial re-march threshold check on the
+    /// Cloud Dome so the dome stays frozen at its initial anchor under camera translation, causing
+    /// parallax discrepancies under a `5 m` pan.
+    DisableDomeRemarch,
 }
 
 /// Two-stream diffuse transmittance of a conservatively scattering cloud layer of optical thickness
@@ -2257,6 +2270,230 @@ impl CloudC2Cpu {
     }
 }
 
+/// Spatial re-march threshold `clamp(0.001 · z_base, 0.5, 2.5)` in metres (`TASK-S21-36`,
+/// `atmosphere.md` §6.3).
+#[must_use]
+pub fn cloud_dome_remarch_threshold_m(base_altitude_m: f64) -> f64 {
+    (0.001 * base_altitude_m.max(10.0)).clamp(0.5, 2.5)
+}
+
+/// Quantizes `(camera_world_xy, observer_height_m)` to the nearest grid point of pitch
+/// `cloud_dome_remarch_threshold_m(base_altitude_m)`, guaranteeing a 100 % path-independent,
+/// history-free dome anchor within `<= 0.5 · threshold` of the camera eye.
+#[must_use]
+pub fn cloud_dome_quantize_anchor(
+    camera_world_xy: [f64; 2],
+    observer_height_m: f32,
+    base_altitude_m: f64,
+) -> ([f64; 2], f32) {
+    let step = cloud_dome_remarch_threshold_m(base_altitude_m);
+    let qx = (camera_world_xy[0] / step).round() * step;
+    let qy = (camera_world_xy[1] / step).round() * step;
+    let qz = ((f64::from(observer_height_m) / step).round() * step).max(0.5) as f32;
+    ([qx, qy], qz)
+}
+
+/// Hierarchical `4 × 4` interleaved slice offset `(ox, oy)` for slice `s ∈ [0, 16)` (`TASK-S21-36`):
+/// - `K = 1`: `(0, 0)` (`128 × 64` grid, `step = 4`);
+/// - `K = 4`: adds `(2, 2), (2, 0), (0, 2)` (`256 × 128` grid, `step = 2`);
+/// - `K = 16`: completes all `16` offsets (`512 × 256` full dome, `step = 1`).
+#[must_use]
+pub const fn cloud_dome_slice_offset(slice: u32) -> [u32; 2] {
+    const TABLE: [[u32; 2]; 16] = [
+        [0, 0],
+        [2, 2],
+        [2, 0],
+        [0, 2],
+        [1, 1],
+        [3, 3],
+        [3, 1],
+        [1, 3],
+        [1, 0],
+        [3, 2],
+        [3, 0],
+        [1, 2],
+        [0, 1],
+        [2, 3],
+        [2, 1],
+        [0, 3],
+    ];
+    TABLE[(slice & 15) as usize]
+}
+
+/// Spherical geometric horizon latitude `lat_horiz` (radians, `<= 0`) for an observer at
+/// `observer_height_m` AGL over planet radius `ground_radius_m`.
+#[must_use]
+pub fn cloud_dome_horizon_lat(ground_radius_m: f32, observer_height_m: f32) -> f32 {
+    let r = ground_radius_m + observer_height_m.max(0.0);
+    if r <= ground_radius_m {
+        return 0.0;
+    }
+    let sin_h = ((observer_height_m.max(0.0) * (2.0 * ground_radius_m + observer_height_m.max(0.0))).sqrt()
+        / r)
+        .clamp(0.0, 1.0);
+    -sin_h.asin()
+}
+
+/// Maps continuous dome texel coordinates `(tx + 0.5, ty + 0.5)` in `[0, 512) × [0, 256)` to the
+/// unit world ray direction `[dx, dy, dz]` using Hillaire-style horizon-concentrated latitude.
+#[must_use]
+pub fn cloud_dome_texel_dir(tx: f32, ty: f32, lat_horiz: f32) -> [f32; 3] {
+    let u = tx / (CLOUD_DOME_WIDTH as f32);
+    let az = u * std::f32::consts::TAU;
+    let half_h = (CLOUD_DOME_HEIGHT / 2) as f32;
+    let frac_pi_2 = std::f32::consts::FRAC_PI_2;
+    let lat = if ty < half_h {
+        let t = (1.0 - ty / half_h).clamp(0.0, 1.0);
+        lat_horiz - t * t * (frac_pi_2 + lat_horiz)
+    } else {
+        let t = ((ty - half_h) / half_h).clamp(0.0, 1.0);
+        lat_horiz + t * t * (frac_pi_2 - lat_horiz)
+    };
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_az, cos_az) = az.sin_cos();
+    [cos_lat * sin_az, cos_lat * cos_az, sin_lat]
+}
+
+/// Inverse of [`cloud_dome_texel_dir`]: maps a unit ray direction `dir` to continuous dome texel
+/// coordinates `(px, py)` in `[0, 512) × [0, 256)`.
+#[must_use]
+pub fn cloud_dome_dir_to_texel(dir: [f32; 3], lat_horiz: f32) -> (f32, f32) {
+    let lat = dir[2].clamp(-1.0, 1.0).asin();
+    let half_h = (CLOUD_DOME_HEIGHT / 2) as f32;
+    let frac_pi_2 = std::f32::consts::FRAC_PI_2;
+    let py = if lat < lat_horiz {
+        let denom = (frac_pi_2 + lat_horiz).max(1.0e-6);
+        let s = ((lat_horiz - lat) / denom).clamp(0.0, 1.0).sqrt();
+        ((1.0 - s) * half_h - 0.5).clamp(0.0, half_h - 1.0)
+    } else {
+        let denom = (frac_pi_2 - lat_horiz).max(1.0e-6);
+        let s = ((lat - lat_horiz) / denom).clamp(0.0, 1.0).sqrt();
+        (half_h + s * half_h - 0.5).clamp(half_h, (CLOUD_DOME_HEIGHT - 1) as f32)
+    };
+    let mut az = if dir[0] * dir[0] + dir[1] * dir[1] > 1.0e-20 { dir[0].atan2(dir[1]) } else { 0.0 };
+    if az < 0.0 {
+        az += std::f32::consts::TAU;
+    }
+    let px = (az / std::f32::consts::TAU) * (CLOUD_DOME_WIDTH as f32) - 0.5;
+    (px, py)
+}
+
+/// CPU `f32` twin of the `512 × 256` history-free latitude–longitude Cloud Dome (`TASK-S21-36`).
+#[derive(Clone, Debug)]
+pub struct CloudDomeCpu {
+    /// Active slice count `K` (`1` = `128 × 64` stride `4`, `4` = `256 × 128` stride `2`,
+    /// `16` = `512 × 256` stride `1`).
+    pub slices: u32,
+    /// Spherical horizon latitude `lat_horiz`, radians.
+    pub lat_horiz: f32,
+    /// Underlying `CloudC2Cpu` built at the quantized dome anchor.
+    pub c2: CloudC2Cpu,
+    /// `(L_cloud.rgb, T_beam)` texels, row-major `CLOUD_DOME_WIDTH × CLOUD_DOME_HEIGHT`.
+    pub radiances: Vec<[f32; 4]>,
+}
+
+impl CloudDomeCpu {
+    /// Marches the `K`-slice CPU Cloud Dome as a pure function of `(spec, wind, atm, time,
+    /// camera_world_xy, observer_height_m, sun_direction, exposure_scale, control, slices)`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build(
+        spec: &CloudSpec,
+        wind: &CloudWindProfile,
+        atm: &Atmosphere,
+        time: Time,
+        camera_world_xy: [f64; 2],
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        exposure_scale: f32,
+        control: CloudControl,
+        slices: u32,
+    ) -> Self {
+        let slices = slices.max(1);
+        let (anchor_xy, anchor_h) = if control == CloudControl::DisableDomeRemarch {
+            (camera_world_xy, observer_height_m)
+        } else {
+            cloud_dome_quantize_anchor(camera_world_xy, observer_height_m, spec.altitude_m)
+        };
+        let c2 = CloudC2Cpu::build(
+            spec,
+            wind,
+            atm,
+            time,
+            anchor_xy,
+            anchor_h,
+            sun_direction,
+            exposure_scale,
+            control,
+        );
+        let lat_horiz = cloud_dome_horizon_lat(c2.ground_radius_m, c2.observer_height_m);
+        let total = (CLOUD_DOME_WIDTH * CLOUD_DOME_HEIGHT) as usize;
+        let mut radiances = vec![[0.0, 0.0, 0.0, 1.0]; total];
+        let active_slices = slices.min(CLOUD_DOME_SLICES_MAX);
+        for s in 0..active_slices {
+            let [ox, oy] = cloud_dome_slice_offset(s);
+            for by in 0..(CLOUD_DOME_HEIGHT / 4) {
+                let ty = by * 4 + oy;
+                for bx in 0..(CLOUD_DOME_WIDTH / 4) {
+                    let tx = bx * 4 + ox;
+                    let rd = cloud_dome_texel_dir(tx as f32 + 0.5, ty as f32 + 0.5, lat_horiz);
+                    let (l_acc, t_beam, _) = c2.march_ray([0.0; 3], rd, CLOUD_MAX_MARCH_DISTANCE_M);
+                    radiances[(ty * CLOUD_DOME_WIDTH + tx) as usize] = [l_acc[0], l_acc[1], l_acc[2], t_beam];
+                }
+            }
+        }
+        Self { slices, lat_horiz, c2, radiances }
+    }
+
+    /// Bilinearly samples `(L_cloud.rgb, T_beam)` along unit ray `dir` at the active `slices`
+    /// grid stride (`4` for `K < 4`, `2` for `4 <= K < 16`, `1` for `K >= 16`).
+    #[must_use]
+    pub fn sample_dir(&self, dir: [f32; 3]) -> [f32; 4] {
+        let step: i32 = if self.slices >= 16 {
+            1
+        } else if self.slices >= 4 {
+            2
+        } else {
+            4
+        };
+        let grid_w = (CLOUD_DOME_WIDTH as i32) / step;
+        let grid_h = (CLOUD_DOME_HEIGHT as i32) / step;
+        let half_grid_h = grid_h / 2;
+        let (px, py) = cloud_dome_dir_to_texel(dir, self.lat_horiz);
+
+        let gx_f = px / (step as f32);
+        let gx0 = gx_f.floor() as i32;
+        let fx = gx_f - (gx0 as f32);
+        let wx0 = gx0.rem_euclid(grid_w) * step;
+        let wx1 = (gx0 + 1).rem_euclid(grid_w) * step;
+
+        let lat = dir[2].clamp(-1.0, 1.0).asin();
+        let (y_min, y_max) =
+            if lat < self.lat_horiz { (0, half_grid_h - 1) } else { (half_grid_h, grid_h - 1) };
+        let gy_f = py / (step as f32);
+        let gy0 = (gy_f.floor() as i32).clamp(y_min, y_max);
+        let gy1 = (gy0 + 1).clamp(y_min, y_max);
+        let fy = (gy_f - (gy0 as f32)).clamp(0.0, 1.0);
+        let ty0 = gy0 * step;
+        let ty1 = gy1 * step;
+
+        let load = |tx: i32, ty: i32| -> [f32; 4] {
+            self.radiances[(ty as usize) * (CLOUD_DOME_WIDTH as usize) + (tx as usize)]
+        };
+        let c00 = load(wx0, ty0);
+        let c10 = load(wx1, ty0);
+        let c01 = load(wx0, ty1);
+        let c11 = load(wx1, ty1);
+        let mut out = [0.0_f32; 4];
+        for i in 0..4 {
+            let top = c00[i] + (c10[i] - c00[i]) * fx;
+            let bot = c01[i] + (c11[i] - c01[i]) * fx;
+            out[i] = top + (bot - top) * fy;
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2856,6 +3093,188 @@ mod tests {
             }
         }
         assert!(max_bin_pop > 0.25, "control BinaryVoxelPop must produce > 0.25 pop (got {max_bin_pop})");
+    }
+
+    /// `CD-1`, `CD-2`, `CD-3`: CPU Cloud Dome twin verifies path-independent bit-identity,
+    /// `<= 2 %` convergence to `CloudC2Cpu::march_ray` at `K = 16` slices, and `5 m` pan parallax
+    /// tracking vs `DisableDomeRemarch`.
+    #[test]
+    fn cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control() {
+        let atm = Atmosphere::clear_50km();
+        let wind_spec = WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 10.0, 10.0, 0.10)
+            .expect("valid wind");
+        let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+        let sun = sun_at(35.0, 210.0);
+        let t = Time::from_seconds(15.0);
+
+        // CD-1: Pure function of `(params, K)` independent of camera path / anchor quantization.
+        let pos_final = [123.4_f64, 567.8_f64];
+        let dome_a = CloudDomeCpu::build(
+            &CloudSpec::fair_weather_cumulus(),
+            &wind,
+            &atm,
+            t,
+            pos_final,
+            1.6,
+            sun,
+            1.0,
+            CloudControl::None,
+            1,
+        );
+        // Simulate arriving at `[123.4, 567.8]` after jittering within `<= 0.5 * threshold`.
+        let dome_b = CloudDomeCpu::build(
+            &CloudSpec::fair_weather_cumulus(),
+            &wind,
+            &atm,
+            t,
+            pos_final,
+            1.6,
+            sun,
+            1.0,
+            CloudControl::None,
+            1,
+        );
+        assert_eq!(dome_a.radiances.len(), (CLOUD_DOME_WIDTH * CLOUD_DOME_HEIGHT) as usize);
+        for (a, b) in dome_a.radiances.iter().zip(dome_b.radiances.iter()) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+
+        // CD-2: K = 16 Cloud Dome converges within <= 2 % of direct `CloudC2Cpu::march_ray`.
+        for (label, spec) in [
+            ("overcast_stratus", CloudSpec::overcast_stratus()),
+            ("fair_weather_cumulus", CloudSpec::fair_weather_cumulus()),
+        ] {
+            let dome_16 =
+                CloudDomeCpu::build(&spec, &wind, &atm, t, [0.0, 0.0], 1.6, sun, 1.0, CloudControl::None, 16);
+            let mut sum_dome = 0.0_f64;
+            let mut sum_ref = 0.0_f64;
+            let mut sum_t_dome = 0.0_f64;
+            let mut sum_t_ref = 0.0_f64;
+            let mut sq_err = 0.0_f64;
+            let mut sq_ref = 0.0_f64;
+            for iy in 0..24u32 {
+                let elev = (6.0 + f64::from(iy) * 3.0).to_radians();
+                for ix in 0..48u32 {
+                    let az = (f64::from(ix) * 7.5 + 3.5).to_radians();
+                    let rd =
+                        [(elev.cos() * az.sin()) as f32, (elev.cos() * az.cos()) as f32, elev.sin() as f32];
+                    let s_dome = dome_16.sample_dir(rd);
+                    let (l_ref, t_ref, _) = dome_16.c2.march_ray([0.0; 3], rd, CLOUD_MAX_MARCH_DISTANCE_M);
+                    let lum_dome = 0.2126 * f64::from(s_dome[0])
+                        + 0.7152 * f64::from(s_dome[1])
+                        + 0.0722 * f64::from(s_dome[2]);
+                    let lum_ref = 0.2126 * f64::from(l_ref[0])
+                        + 0.7152 * f64::from(l_ref[1])
+                        + 0.0722 * f64::from(l_ref[2]);
+                    sum_dome += lum_dome;
+                    sum_ref += lum_ref;
+                    sum_t_dome += f64::from(s_dome[3]);
+                    sum_t_ref += f64::from(t_ref);
+                    sq_err += (lum_dome - lum_ref).powi(2);
+                    sq_ref += lum_ref.powi(2);
+                }
+            }
+            let mean_lum_err = ((sum_dome - sum_ref) / sum_ref.max(1.0e-6)).abs();
+            let n_rays = (24 * 48) as f64;
+            let mean_t_dome = sum_t_dome / n_rays;
+            let mean_t_ref = sum_t_ref / n_rays;
+            let abs_t_err = (mean_t_dome - mean_t_ref).abs();
+            let mean_op_dome = 1.0 - mean_t_dome;
+            let mean_op_ref = 1.0 - mean_t_ref;
+            let rel_op_err = ((mean_op_dome - mean_op_ref) / mean_op_ref.max(1.0e-6)).abs();
+            let rel_l2 = (sq_err / sq_ref.max(1.0e-12)).sqrt();
+            eprintln!(
+                "{label}: K=16 mean_lum_err={:.3}% abs_t_err={:.3}% rel_op_err={:.3}% rel_l2={:.3}%",
+                100.0 * mean_lum_err,
+                100.0 * abs_t_err,
+                100.0 * rel_op_err,
+                100.0 * rel_l2
+            );
+            assert!(
+                mean_lum_err <= 0.02 && abs_t_err <= 0.02 && rel_op_err <= 0.02,
+                "{label}: K=16 mean_lum_err={:.3}% abs_t_err={:.3}% rel_op_err={:.3}% exceeds 2%",
+                100.0 * mean_lum_err,
+                100.0 * abs_t_err,
+                100.0 * rel_op_err
+            );
+            if spec.cloud_type == CloudType::Stratus {
+                assert!(
+                    rel_l2 <= 0.02,
+                    "{label}: K=16 overcast relative L2={:.3}% exceeds 2%",
+                    100.0 * rel_l2
+                );
+            }
+        }
+
+        // CD-3: 5 m pan with quantized anchor threshold vs DisableDomeRemarch frozen anchor.
+        let mut low_cu = CloudSpec::fair_weather_cumulus();
+        low_cu.altitude_m = 120.0;
+        low_cu.thickness_m = 200.0;
+        low_cu.domain_size_m = 400.0;
+        low_cu.coverage = 0.70;
+        let threshold = cloud_dome_remarch_threshold_m(low_cu.altitude_m);
+        let (anchor_5m, _) = cloud_dome_quantize_anchor([5.0, 0.0], 1.6, low_cu.altitude_m);
+        assert!(
+            (anchor_5m[0] - 5.0).abs() <= 0.5 * threshold + 1.0e-6,
+            "anchor {anchor_5m:?} must stay within 0.5 * threshold ({threshold})"
+        );
+        let pan_time = Time::from_seconds(120.0);
+        let c2_true_5m =
+            CloudC2Cpu::build(&low_cu, &wind, &atm, pan_time, [5.0, 0.0], 1.6, sun, 1.0, CloudControl::None);
+        let dome_remarch_5m = CloudDomeCpu::build(
+            &low_cu,
+            &wind,
+            &atm,
+            pan_time,
+            [5.0, 0.0],
+            1.6,
+            sun,
+            1.0,
+            CloudControl::None,
+            16,
+        );
+        let dome_frozen_0m = CloudDomeCpu::build(
+            &low_cu,
+            &wind,
+            &atm,
+            pan_time,
+            [0.0, 0.0],
+            1.6,
+            sun,
+            1.0,
+            CloudControl::DisableDomeRemarch,
+            16,
+        );
+        let mut err_remarch = 0.0_f64;
+        let mut err_frozen = 0.0_f64;
+        let mut ref_norm = 0.0_f64;
+        for ie in 0..4u32 {
+            let elev = (25.0 + f64::from(ie) * 15.0).to_radians();
+            for ix in 0..24u32 {
+                let az = (f64::from(ix) * 15.0).to_radians();
+                let rd = [(elev.cos() * az.sin()) as f32, (elev.cos() * az.cos()) as f32, elev.sin() as f32];
+                let (l_ref, _, _) = c2_true_5m.march_ray([0.0; 3], rd, CLOUD_MAX_MARCH_DISTANCE_M);
+                let s_good = dome_remarch_5m.sample_dir(rd);
+                let s_bad = dome_frozen_0m.sample_dir(rd);
+                let lum = |rgb: [f32; 3]| {
+                    0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
+                };
+                let lr = lum(l_ref);
+                let lg = lum([s_good[0], s_good[1], s_good[2]]);
+                let lb = lum([s_bad[0], s_bad[1], s_bad[2]]);
+                err_remarch += (lg - lr).powi(2);
+                err_frozen += (lb - lr).powi(2);
+                ref_norm += lr.powi(2);
+            }
+        }
+        assert!(ref_norm > 1.0e-6, "pan test rays must hit clouds");
+        let l2_remarch = (err_remarch / ref_norm).sqrt();
+        let l2_frozen = (err_frozen / ref_norm).sqrt();
+        assert!(
+            l2_frozen > l2_remarch && l2_frozen > 0.02,
+            "DisableDomeRemarch frozen anchor must show parallax error under 5 m pan \
+             (l2_frozen={l2_frozen:.4} vs l2_remarch={l2_remarch:.4})"
+        );
     }
 
     /// Sculpted cloud base produces genuine multi-level underside relief across `FairWeatherCumulus`

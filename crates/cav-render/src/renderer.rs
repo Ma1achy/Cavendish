@@ -1787,8 +1787,7 @@ impl Renderer {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
             if let Some(draw) = world_draw {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
-                let cloud_shadow_res =
-                    clouds_prepared.as_ref().map(|cp| (cp.coverage_view, cp.shadow_uniform));
+                let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
                 world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
             }
             let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
@@ -1886,11 +1885,8 @@ impl Renderer {
             let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
             if draw_sky && let Some(sg) = sky_lock.as_ref() {
                 let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
-                sg.draw_with_clouds(
-                    sky_pipes,
-                    &mut pass,
-                    clouds_prepared.as_ref().and_then(|cp| cp.sky_bind_group),
-                );
+                let sky_cloud_bg = clouds_prepared.and_then(|cp| clouds_lock.sky_bind_group(cp));
+                sg.draw_with_clouds(sky_pipes, &mut pass, sky_cloud_bg);
             }
             timing.statistics_end(&mut pass);
             let edges = timing.pass_edges("gpu.scene");
@@ -1952,9 +1948,11 @@ impl Renderer {
             clouds_lock.encode_c2(
                 gpu,
                 &mut encoder,
+                camera,
                 target.size,
                 &target.resolved_depth_view,
                 aerial_bg,
+                self.world.aerial_layout(),
                 scene_comp_view,
                 hdr_samples,
                 active_hdr.is_none() && look.daylight,
