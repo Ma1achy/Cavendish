@@ -583,22 +583,19 @@ fn gpu_rain5_data_look_invariance_zero_vram_and_ledger() {
     let mut samples = Vec::with_capacity(8);
     let mut last_gpu_live_bytes = 0u64;
     for cycle in 1..=8 {
-        let mut w = WeatherPreset::ALL[(cycle - 1) % WeatherPreset::ALL.len()].spec();
-        if cycle % 2 == 0 {
-            w.precipitation_mm_h = 20.0;
-            w.rainbow = true;
-        }
-        let v_cycle = ViewSpec {
-            look: Some(LookSpec { post: None, weather: Some(w), ..LookSpec::beauty() }),
-            ..sky_view.clone()
-        };
-        {
+        let preset = WeatherPreset::ALL[(cycle - 1) % WeatherPreset::ALL.len()].spec();
+        let rainy = WeatherSpec { precipitation_mm_h: 20.0, rainbow: true, ..preset };
+        for (sub, w) in [preset, rainy].into_iter().enumerate() {
+            let v_cycle = ViewSpec {
+                look: Some(LookSpec { post: None, weather: Some(w), ..LookSpec::beauty() }),
+                ..sky_view.clone()
+            };
             let target = PaneTarget::new(&gpu, [640, 360]);
             let frame = Frame {
                 scene: &sky_scene,
                 view: &v_cycle,
                 highlight: None,
-                time: Time::from_seconds(cycle as f64 * 0.25),
+                time: Time::from_seconds(cycle as f64 * 0.25 + sub as f64 * 0.1),
                 content: PaneContent::Scene,
                 span: None,
                 voxels: None,
