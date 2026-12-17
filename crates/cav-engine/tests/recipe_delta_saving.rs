@@ -99,6 +99,8 @@ fn terrain_recipe_world_spec() -> WorldSpec {
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec::from(&core)),
         hills_frame: [0.0; 2],
+        prefabs: Default::default(),
+        instances: Vec::new(),
     }
 }
 

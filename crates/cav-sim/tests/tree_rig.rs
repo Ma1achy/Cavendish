@@ -1245,6 +1245,8 @@ fn trg5_portable_source_scan_schema_units_deny_unknown_fields_and_serde_round_tr
         base: Default::default(),
         recipe: Some(base_recipe),
         hills_frame: [0.0; 2],
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     };
     let plain_bytes = SavedWorld::new(plain_world.clone()).unwrap().to_bytes().unwrap();
     let plain_decoded = SavedWorld::from_bytes(&plain_bytes).unwrap();

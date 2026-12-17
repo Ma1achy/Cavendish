@@ -902,6 +902,8 @@ mod tests {
             base: BaseSpec::Patch,
             recipe: Some(RecipeSpec::from(&recipe)),
             hills_frame: [0.0; 2],
+            prefabs: Default::default(),
+            instances: Vec::new(),
         });
         let mut engine = Engine::new();
         engine.apply(cav_engine::Command::load(scene)).unwrap();
@@ -950,6 +952,8 @@ mod tests {
                 lod: LodSpec::default(),
                 base: BaseSpec::Patch,
                 recipe: Some(RecipeSpec::from(&Recipe { seed: 1, layers })),
+                prefabs: Default::default(),
+                instances: Vec::new(),
             });
             let mut engine = Engine::new();
             engine.apply(cav_engine::Command::load(scene)).unwrap();

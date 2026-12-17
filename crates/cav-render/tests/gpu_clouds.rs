@@ -24,7 +24,7 @@ use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, WorldGrid};
 use cav_core::wind::WindSpec;
 use cav_gpu::Gpu;
 use cav_prof::memory::{LeakCycleSample, MemoryLedger, check_gpu_ledger_vs_backend, evaluate_leak_cycles};
-use cav_render::clouds::CloudRung;
+use cav_render::clouds::{CloudDispatchMode, CloudRung};
 use cav_render::daylight::{Daylight, tone};
 use cav_render::light_volume::LightVolume;
 use cav_render::sky::{DEFAULT_OBSERVER_HEIGHT_M, SkyCamera};
@@ -618,6 +618,7 @@ fn gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective() {
         ("cumulonimbus", CloudSpec::storm_cumulonimbus()),
     ] {
         let renderer = Renderer::new(&gpu);
+        renderer.set_post_caps(cav_render::hdr::PostCaps { frame_time_cap_ms: None, ..renderer.post_caps() });
         renderer.world_parts().1.lock().unwrap().daylight =
             Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
         {
@@ -654,6 +655,8 @@ fn gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective() {
 
     // Wind advection and arbitrary seek determinism (0 -> 20 -> 10^6 -> 20 s).
     let renderer_seek = Renderer::new(&gpu);
+    renderer_seek
+        .set_post_caps(cav_render::hdr::PostCaps { frame_time_cap_ms: None, ..renderer_seek.post_caps() });
     renderer_seek.world_parts().1.lock().unwrap().daylight =
         Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
     {
@@ -674,6 +677,8 @@ fn gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective() {
     let mut view_horiz = view_up.clone();
     view_horiz.pitch = -6.0;
     let renderer_ap = Renderer::new(&gpu);
+    renderer_ap
+        .set_post_caps(cav_render::hdr::PostCaps { frame_time_cap_ms: None, ..renderer_ap.post_caps() });
     renderer_ap.world_parts().1.lock().unwrap().daylight =
         Daylight { sun_direction: sun_30, fog_density: 0.0012, ..Daylight::BEAUTY };
     {
@@ -1267,6 +1272,7 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     {
         let mut cg = renderer_fog.clouds_gpu().lock().unwrap();
         cg.rung = CloudRung::VolumetricC2;
+        cg.dispatch_mode = CloudDispatchMode::HalfResScreen;
         cg.spec = cirrus_low;
     }
     let rgba_coupled = render_at_time(&gpu, &renderer_fog, &sky_scene, None, &view_horiz, Time::ZERO);
@@ -1327,6 +1333,8 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
         render_png_at_time(&gpu, &renderer_active, &town_scene, Some(&wf), &view_data, Time::ZERO);
     assert_eq!(png_clean, png_data_before);
     assert_eq!(renderer_active.clouds_bytes(), 0);
+    renderer_active
+        .set_post_caps(cav_render::hdr::PostCaps { frame_time_cap_ms: None, ..renderer_active.post_caps() });
 
     let mut samples = Vec::with_capacity(8);
     let mut last_gpu_live_bytes = 0u64;
@@ -1365,4 +1373,477 @@ fn gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger() {
     let png_data_after =
         render_png_at_time(&gpu, &renderer_active, &town_scene, Some(&wf), &view_data, Time::ZERO);
     assert_eq!(png_clean, png_data_after);
+}
+
+fn decode_srgb8_lum(px: [u8; 3]) -> f64 {
+    let dec = |b: u8| -> f64 {
+        let v = f64::from(b) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * dec(px[0]) + 0.7152 * dec(px[1]) + 0.0722 * dec(px[2])
+}
+
+/// `CD-1`, `CD-3`: History-free `CloudDome` produces bit-identical bytes independent of camera path
+/// (vs `QuarterResReproject` failing control whose history depends on camera path) and tracks a
+/// `5 m` horizontal pan via its spatial re-march threshold (vs `DisableDomeRemarch` failing control).
+#[test]
+fn gpu_cd1_cd3_dome_path_identity_reprojection_control_and_5m_pan() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let scene = empty_sky_scene();
+    let sun_30 = sun_at(30.0, 210.0);
+    let wind_spec =
+        WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 14.0, 10.0, 0.10).expect("valid wind");
+    let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+
+    let mut final_view =
+        ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    final_view.yaw = 210.0;
+    final_view.pitch = -22.0;
+    final_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    let t = Time::from_seconds(12.0);
+
+    // CD-1: CloudDome at K = 1 and K = 16 gives bit-identical PNGs across distinct camera paths.
+    for slices in [1u32, 16u32] {
+        let render_path = |yaws: &[f64]| -> Vec<u8> {
+            let r = Renderer::new(&gpu);
+            r.world_parts().1.lock().unwrap().daylight =
+                Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+            {
+                let mut cg = r.clouds_gpu().lock().unwrap();
+                cg.rung = CloudRung::VolumetricC2;
+                cg.dispatch_mode = CloudDispatchMode::CloudDome { slices };
+                cg.spec = CloudSpec::fair_weather_cumulus();
+                cg.wind = wind;
+            }
+            for &y in yaws {
+                let v = ViewSpec { yaw: y, ..final_view.clone() };
+                let _ = render_png_at_time(&gpu, &r, &scene, None, &v, t);
+            }
+            render_png_at_time(&gpu, &r, &scene, None, &final_view, t)
+        };
+        let png_east = render_path(&[180.0, 190.0, 200.0]);
+        let png_west = render_path(&[240.0, 230.0, 220.0]);
+        assert_eq!(
+            png_east, png_west,
+            "CD-1 CloudDome(K={slices}) must yield bit-identical PNG bytes regardless of camera path"
+        );
+    }
+
+    // CD-1 paired failing control: QuarterResReproject depends on camera path history.
+    let render_reproj_path = |yaws: &[f64]| -> Vec<u8> {
+        let r = Renderer::new(&gpu);
+        r.world_parts().1.lock().unwrap().daylight = Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+        {
+            let mut cg = r.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.dispatch_mode = CloudDispatchMode::QuarterResReproject;
+            cg.spec = CloudSpec::fair_weather_cumulus();
+            cg.wind = wind;
+        }
+        for &y in yaws {
+            let v = ViewSpec { yaw: y, ..final_view.clone() };
+            let _ = render_at_time(&gpu, &r, &scene, None, &v, t);
+        }
+        render_at_time(&gpu, &r, &scene, None, &final_view, t)
+    };
+    let reproj_east = render_reproj_path(&[180.0, 190.0, 200.0]);
+    let reproj_west = render_reproj_path(&[240.0, 230.0, 220.0]);
+    let reproj_diff = reproj_east
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reproj_west.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| max_channel_diff([a[0], a[1], a[2]], [b[0], b[1], b[2]]) > 1)
+        .count();
+    assert!(
+        reproj_diff >= 50,
+        "CD-1 control QuarterResReproject must depend on camera path (diff={reproj_diff})"
+    );
+
+    // CD-3: 5 m horizontal pan with spatial re-march threshold vs DisableDomeRemarch control.
+    let mut low_cu = CloudSpec::fair_weather_cumulus();
+    low_cu.altitude_m = 200.0;
+    low_cu.thickness_m = 300.0;
+    low_cu.coverage = 0.70;
+    let pan_time = Time::from_seconds(120.0);
+    let mut pan_view =
+        ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    pan_view.yaw = 210.0;
+    pan_view.pitch = -55.0;
+    pan_view.distance = 10.0;
+    pan_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+
+    let r_ref = Renderer::new(&gpu);
+    r_ref.world_parts().1.lock().unwrap().daylight = Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+    {
+        let mut cg = r_ref.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.dispatch_mode = CloudDispatchMode::HalfResScreen;
+        cg.spec = low_cu;
+        cg.wind = wind;
+    }
+    let view_5m = ViewSpec { target: [5.0, 0.0, 2.0], ..pan_view.clone() };
+    let rgba_ref_5m = render_at_time(&gpu, &r_ref, &scene, None, &view_5m, pan_time);
+
+    let run_pan = |ctrl: CloudControl| -> Vec<u8> {
+        let r = Renderer::new(&gpu);
+        r.world_parts().1.lock().unwrap().daylight = Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+        {
+            let mut cg = r.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.dispatch_mode = CloudDispatchMode::CloudDome { slices: 16 };
+            cg.spec = low_cu;
+            cg.wind = wind;
+            cg.control = ctrl;
+        }
+        for step in 0..=5u32 {
+            let v = ViewSpec { target: [f64::from(step), 0.0, 2.0], ..pan_view.clone() };
+            let out = render_at_time(&gpu, &r, &scene, None, &v, pan_time);
+            if step == 5 {
+                return out;
+            }
+        }
+        unreachable!()
+    };
+    let rgba_dome_5m = run_pan(CloudControl::None);
+    let rgba_frozen_5m = run_pan(CloudControl::DisableDomeRemarch);
+
+    let mean_lum = |rgba: &[u8]| -> f64 {
+        let px = rgba.as_chunks::<4>().0;
+        px.iter().map(|p| decode_srgb8_lum([p[0], p[1], p[2]])).sum::<f64>() / (px.len() as f64)
+    };
+    let lum_ref = mean_lum(&rgba_ref_5m);
+    let lum_dome = mean_lum(&rgba_dome_5m);
+    let dome_pan_err = ((lum_dome - lum_ref) / lum_ref.max(1.0e-6)).abs();
+    assert!(
+        dome_pan_err <= 0.02,
+        "CD-3 CloudDome 5 m pan must match HalfResScreen mean luminance within 2% (err={:.2}%)",
+        100.0 * dome_pan_err
+    );
+    let frozen_diff = rgba_frozen_5m
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_ref_5m.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| max_channel_diff([a[0], a[1], a[2]], [b[0], b[1], b[2]]) > 5)
+        .count();
+    assert!(
+        frozen_diff >= 50,
+        "CD-3 control DisableDomeRemarch must show parallax discrepancy under 5 m pan (diff={frozen_diff})"
+    );
+}
+
+/// `CD-2`, `CD-4`, `CD-5`: Cloud Dome `K`-slice convergence (`<= 2 %` vs `HalfResScreen`), data-look
+/// `0 B` VRAM & 8-cycle ledger exactness, and 3-way `1920 × 1080` GTX 1660 SUPER timing (`CloudDome`
+/// `K = 1, 4, 16` vs `QuarterResReproject` vs `HalfResScreen`).
+#[test]
+fn gpu_cd2_cd4_k_slice_convergence_and_1080p_three_way_benchmark() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let scene = empty_sky_scene();
+    let sun_30 = sun_at(30.0, 210.0);
+    let wind_spec =
+        WindSpec::neutral_log_from_reference_speed(2026, [1.0, 0.0], 14.0, 10.0, 0.10).expect("valid wind");
+    let wind = CloudWindProfile::from_wind_spec(&wind_spec).expect("wind profile");
+
+    let mut view_sky =
+        ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    view_sky.yaw = 210.0;
+    view_sky.pitch = -22.0;
+    view_sky.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    let t = Time::from_seconds(12.0);
+
+    // CD-2: Convergence across K = 1, 4, 16 vs HalfResScreen.
+    for (label, spec) in [
+        ("overcast_stratus", CloudSpec::overcast_stratus()),
+        ("fair_weather_cumulus", CloudSpec::fair_weather_cumulus()),
+    ] {
+        let render_mode = |mode: CloudDispatchMode| -> Vec<u8> {
+            let r = Renderer::new(&gpu);
+            r.world_parts().1.lock().unwrap().daylight =
+                Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+            {
+                let mut cg = r.clouds_gpu().lock().unwrap();
+                cg.rung = CloudRung::VolumetricC2;
+                cg.dispatch_mode = mode;
+                cg.spec = spec;
+                cg.wind = wind;
+            }
+            render_at_time(&gpu, &r, &scene, None, &view_sky, t)
+        };
+        let rgba_ref = render_mode(CloudDispatchMode::HalfResScreen);
+        let px_ref = rgba_ref.as_chunks::<4>().0;
+        let mean_ref =
+            px_ref.iter().map(|p| decode_srgb8_lum([p[0], p[1], p[2]])).sum::<f64>() / (px_ref.len() as f64);
+        let ref_sq = px_ref.iter().map(|p| decode_srgb8_lum([p[0], p[1], p[2]]).powi(2)).sum::<f64>();
+
+        let mut last_err = (0.0_f64, 0.0_f64);
+        for slices in [1u32, 4u32, 16u32] {
+            let rgba_d = render_mode(CloudDispatchMode::CloudDome { slices });
+            let px_d = rgba_d.as_chunks::<4>().0;
+            let mean_d =
+                px_d.iter().map(|p| decode_srgb8_lum([p[0], p[1], p[2]])).sum::<f64>() / (px_d.len() as f64);
+            let sq_err = px_d
+                .iter()
+                .zip(px_ref.iter())
+                .map(|(a, b)| {
+                    (decode_srgb8_lum([a[0], a[1], a[2]]) - decode_srgb8_lum([b[0], b[1], b[2]])).powi(2)
+                })
+                .sum::<f64>();
+            let mean_err = ((mean_d - mean_ref) / mean_ref.max(1.0e-6)).abs();
+            let srgb_rel_l2 = (sq_err / ref_sq.max(1.0e-12)).sqrt();
+            eprintln!(
+                "CD-2 {label} K={slices}: mean_lum_err={:.3}%, srgb_rel_l2={:.3}%",
+                100.0 * mean_err,
+                100.0 * srgb_rel_l2
+            );
+            last_err = (mean_err, srgb_rel_l2);
+        }
+        assert!(last_err.0 <= 0.02, "CD-2 {label} K=16 mean_lum_err={:.3}% exceeds 2%", 100.0 * last_err.0);
+
+        // Verify linear sky radiance convergence (before `neutral_tone` quadratic dark toe `6.25 x^2`)
+        // matching `CD-2` (`512 × 256` Hillaire-latitude dome at `K = 16` vs `HalfResScreen`).
+        let render_raw = |mode: CloudDispatchMode| -> Vec<[f32; 3]> {
+            let r = Renderer::new(&gpu);
+            r.world_parts().1.lock().unwrap().daylight =
+                Daylight { sun_direction: sun_30, ..Daylight::BEAUTY };
+            {
+                let mut cg = r.clouds_gpu().lock().unwrap();
+                cg.rung = CloudRung::VolumetricC2;
+                cg.dispatch_mode = mode;
+                cg.control = CloudControl::DisableAerialPerspective;
+                cg.spec = spec;
+                cg.wind = wind;
+            }
+            let _ = render_at_time(&gpu, &r, &scene, None, &view_sky, t);
+            r.clouds_gpu().lock().unwrap().read_c2_half_res_rgb(&gpu).unwrap().unwrap()
+        };
+        let half_raw = render_raw(CloudDispatchMode::HalfResScreen);
+        let dome_raw = render_raw(CloudDispatchMode::CloudDome { slices: 16 });
+        let cam = Camera::for_scene(&view_sky, (SIZE[0] as f64) / (SIZE[1] as f64), &scene, false);
+        let sky_cam = SkyCamera::of(&cam, SIZE, DEFAULT_OBSERVER_HEIGHT_M);
+        let (_, anchor_h) = cav_core::clouds::cloud_dome_quantize_anchor(
+            [cam.origin.x + cam.eye.x, cam.origin.y + cam.eye.y],
+            DEFAULT_OBSERVER_HEIGHT_M,
+            spec.altitude_m,
+        );
+        let lat_horiz = cav_core::clouds::cloud_dome_horizon_lat(6_360_000.0, anchor_h);
+        let (fw, fh, hw, hh) =
+            (SIZE[0] as usize, SIZE[1] as usize, (SIZE[0] / 2) as usize, (SIZE[1] / 2) as usize);
+        let (mut sq_lin, mut sr_lin, mut sum_d_lin, mut sum_h_lin) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for y in 0..fh {
+            for x in 0..fw {
+                let sx = 2.0 * ((x as f32 + 0.5) / fw as f32) - 1.0;
+                let sy = 1.0 - 2.0 * ((y as f32 + 0.5) / fh as f32);
+                let raw = [
+                    sky_cam.forward[0] + sx * sky_cam.right_scaled[0] + sy * sky_cam.up_scaled[0],
+                    sky_cam.forward[1] + sx * sky_cam.right_scaled[1] + sy * sky_cam.up_scaled[1],
+                    sky_cam.forward[2] + sx * sky_cam.right_scaled[2] + sy * sky_cam.up_scaled[2],
+                ];
+                let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+                let rd = [raw[0] / len, raw[1] / len, raw[2] / len];
+                let (px, py) = cav_core::clouds::cloud_dome_dir_to_texel(rd, lat_horiz);
+                let gx0 = px.floor() as i32;
+                let fx = px - gx0 as f32;
+                let wx0 = gx0.rem_euclid(512) as usize;
+                let wx1 = (gx0 + 1).rem_euclid(512) as usize;
+                let lat = rd[2].clamp(-1.0, 1.0).asin();
+                let (ymin, ymax) = if lat < lat_horiz { (0, 127) } else { (128, 255) };
+                let gy0 = (py.floor() as i32).clamp(ymin, ymax);
+                let gy1 = (gy0 + 1).clamp(ymin, ymax);
+                let fy = (py - gy0 as f32).clamp(0.0, 1.0);
+                let ld = |tx: usize, ty: i32| dome_raw[(ty as usize) * 512 + tx];
+                let (c00, c10, c01, c11) = (ld(wx0, gy0), ld(wx1, gy0), ld(wx0, gy1), ld(wx1, gy1));
+                let mut d_lin = [0.0_f32; 3];
+                for c in 0..3 {
+                    let t0 = c00[c] + (c10[c] - c00[c]) * fx;
+                    let t1 = c01[c] + (c11[c] - c01[c]) * fx;
+                    d_lin[c] = t0 + (t1 - t0) * fy;
+                }
+                let px_h = (x as f32 + 0.5) * 0.5 - 0.5;
+                let py_h = (y as f32 + 0.5) * 0.5 - 0.5;
+                let x0 = (px_h.floor() as i32).clamp(0, hw as i32 - 1) as usize;
+                let x1 = (px_h.floor() as i32 + 1).clamp(0, hw as i32 - 1) as usize;
+                let y0 = (py_h.floor() as i32).clamp(0, hh as i32 - 1) as usize;
+                let y1 = (py_h.floor() as i32 + 1).clamp(0, hh as i32 - 1) as usize;
+                let wx = px_h - px_h.floor();
+                let wy = py_h - py_h.floor();
+                let mut h_lin = [0.0_f32; 3];
+                for c in 0..3 {
+                    let t0 = half_raw[y0 * hw + x0][c] * (1.0 - wx) + half_raw[y0 * hw + x1][c] * wx;
+                    let t1 = half_raw[y1 * hw + x0][c] * (1.0 - wx) + half_raw[y1 * hw + x1][c] * wx;
+                    h_lin[c] = t0 * (1.0 - wy) + t1 * wy;
+                }
+                let lum = |v: [f32; 3]| {
+                    0.2126 * f64::from(v[0]) + 0.7152 * f64::from(v[1]) + 0.0722 * f64::from(v[2])
+                };
+                let l_d = lum(d_lin);
+                let l_h = lum(h_lin);
+                sum_d_lin += l_d;
+                sum_h_lin += l_h;
+                sq_lin += (l_d - l_h).powi(2);
+                sr_lin += l_h.powi(2);
+            }
+        }
+        let lin_mean_err = ((sum_d_lin - sum_h_lin) / sum_h_lin.max(1.0e-6)).abs();
+        let lin_rel_l2 = (sq_lin / sr_lin.max(1.0e-12)).sqrt();
+        eprintln!(
+            "CD-2 {label} K=16 linear_sky_radiance: mean_err={:.3}%, rel_l2={:.3}%",
+            100.0 * lin_mean_err,
+            100.0 * lin_rel_l2
+        );
+        assert!(
+            lin_mean_err <= 0.02,
+            "CD-2 {label} K=16 linear mean_err={:.3}% exceeds 2%",
+            100.0 * lin_mean_err
+        );
+        if label == "overcast_stratus" {
+            assert!(
+                lin_rel_l2 <= 0.02,
+                "CD-2 {label} K=16 linear rel_l2={:.3}% exceeds 2%",
+                100.0 * lin_rel_l2
+            );
+        }
+    }
+
+    // CD-5 & CD-4 on `town` with `CloudSpec::storm_cumulonimbus()`:
+    let mut town = dev::town();
+    town.array.towers.clear();
+    let wf = small_world_frame(&town);
+    let mut base_view = ViewSpec::framing(&town, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    base_view.target = [0.0, 0.0, 2.0];
+    base_view.pitch = -12.0;
+    base_view.distance = 24.0;
+
+    let renderer_clean = Renderer::new(&gpu);
+    let view_data = ViewSpec { look: Some(LookSpec::data()), ..base_view.clone() };
+    let png_clean = render_png_at_time(&gpu, &renderer_clean, &town, Some(&wf), &view_data, Time::ZERO);
+
+    let renderer_dome = Renderer::new(&gpu);
+    {
+        let mut cg = renderer_dome.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.dispatch_mode = CloudDispatchMode::CloudDome { slices: 1 };
+        cg.spec = CloudSpec::storm_cumulonimbus();
+    }
+    let png_data_dome = render_png_at_time(&gpu, &renderer_dome, &town, Some(&wf), &view_data, Time::ZERO);
+    assert_eq!(png_clean, png_data_dome, "CD-5: CloudDome data look must be bit-identical");
+    assert_eq!(renderer_dome.clouds_bytes(), 0, "CD-5: CloudDome data look must allocate 0 B");
+
+    let view_beauty = ViewSpec { look: Some(LookSpec::beauty()), ..base_view };
+    renderer_dome
+        .set_post_caps(cav_render::hdr::PostCaps { frame_time_cap_ms: None, ..renderer_dome.post_caps() });
+    let mut samples = Vec::with_capacity(8);
+    let mut last_gpu_live_bytes = 0u64;
+    for cycle in 1..=8 {
+        {
+            let target = PaneTarget::new(&gpu, [640, 360]);
+            let frame = Frame {
+                scene: &town,
+                view: &view_beauty,
+                highlight: None,
+                time: Time::from_seconds(cycle as f64 * 0.5),
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&wf),
+                lod: None,
+            };
+            renderer_dome.draw_complete(&gpu, &target, frame).expect("draw_complete");
+            let _ = gpu.read_rgba8(target.texture()).expect("readback");
+        }
+        let _ = gpu.backend_memory();
+        let mut ledger = MemoryLedger::empty();
+        renderer_dome.memory(&gpu, &mut ledger);
+        last_gpu_live_bytes = ledger.gpu_live_bytes();
+        samples.push(LeakCycleSample::from_ledger(cycle, 64 << 20, &ledger));
+    }
+    let report = evaluate_leak_cycles(&samples, 64 << 20);
+    assert!(report.gpu_exact_passed && report.passed, "CD-5 PR-M2a leak check failed: {report:?}");
+    let backend = gpu.backend_memory();
+    if backend.total_bytes() > 0 {
+        let check = check_gpu_ledger_vs_backend(last_gpu_live_bytes, backend.total_bytes());
+        assert!(check.passed, "CD-5 PR-M3 ledger mismatch: {check:?}");
+    }
+
+    // CD-4: 3-way 1920 x 1080 GTX 1660 SUPER timing comparison (`CloudDome` K=1,4,16 vs
+    // `QuarterResReproject` vs `HalfResScreen`).
+    let target_1080p = PaneTarget::new(&gpu, [1920, 1080]);
+    for mode_label in [
+        ("CloudDome_K1", CloudDispatchMode::CloudDome { slices: 1 }),
+        ("CloudDome_K4", CloudDispatchMode::CloudDome { slices: 4 }),
+        ("CloudDome_K16", CloudDispatchMode::CloudDome { slices: 16 }),
+        ("QuarterResReproject", CloudDispatchMode::QuarterResReproject),
+        ("HalfResScreen", CloudDispatchMode::HalfResScreen),
+    ] {
+        let (mode_label, mode) = mode_label;
+        let r_bench = Renderer::new(&gpu);
+        {
+            let mut cg = r_bench.clouds_gpu().lock().unwrap();
+            cg.rung = CloudRung::VolumetricC2;
+            cg.dispatch_mode = mode;
+            cg.spec = CloudSpec::storm_cumulonimbus();
+        }
+        // Ramp GPU out of idle P8/P5 clock before sampling steady-state timestamps.
+        for f in 0..8u32 {
+            let warm = Frame {
+                scene: &town,
+                view: &view_beauty,
+                highlight: None,
+                time: Time::from_seconds(f64::from(f) * 0.05),
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&wf),
+                lod: None,
+            };
+            r_bench.draw_complete(&gpu, &target_1080p, warm).expect("warmup 1080p");
+        }
+        let mut steady_totals = Vec::new();
+        for f in 0..10u32 {
+            let frame = Frame {
+                scene: &town,
+                view: &view_beauty,
+                highlight: None,
+                time: Time::from_seconds(0.5 + f64::from(f) * 0.1),
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&wf),
+                lod: None,
+            };
+            r_bench.draw_complete(&gpu, &target_1080p, frame).expect("draw_complete 1080p");
+            let _ = gpu.read_rgba8(target_1080p.texture()).expect("readback 1080p");
+            if let Some(times) = r_bench.gpu_timing() {
+                let march_ms = times.scope_ms("gpu.clouds.march");
+                let comp_ms = times.scope_ms("gpu.clouds.composite");
+                if let (Some(m), Some(c)) = (march_ms, comp_ms) {
+                    let tot = m + c;
+                    eprintln!(
+                        "CD-4 1080p {mode_label} frame {}: march={m:.3} ms, composite={c:.3} ms, total={tot:.3} ms",
+                        times.frame
+                    );
+                    if f >= 3 {
+                        steady_totals.push(tot);
+                    }
+                }
+            }
+        }
+        if !steady_totals.is_empty() {
+            steady_totals.sort_by(f64::total_cmp);
+            let median = steady_totals[steady_totals.len() / 2];
+            eprintln!("CD-4 1080p {mode_label} median_steady_total={median:.3} ms");
+            if matches!(mode, CloudDispatchMode::CloudDome { slices: 1 }) {
+                assert!(
+                    median <= 1.50,
+                    "CD-4 interactive CloudDome(K=1) 1080p median {median:.3} ms exceeds 1.50 ms budget"
+                );
+            }
+            if matches!(mode, CloudDispatchMode::HalfResScreen) {
+                assert!(
+                    median > 1.50,
+                    "CD-4 control HalfResScreen 1080p median {median:.3} ms must exceed 1.50 ms"
+                );
+            }
+        }
+    }
 }

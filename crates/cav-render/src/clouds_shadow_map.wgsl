@@ -1,5 +1,5 @@
 // Cavendish S21 / TASK-S21-37: world-snapped 256 x 256 R32Float volumetric cloud transmittance
-// map (`atmosphere.md` §§6.1, 6.4). Concatenated after `clouds_density.wgsl`.
+// map (`atmosphere.md` §§6.1, 6.4). Concatenated after `clouds_common.wgsl`.
 //
 // Core WebGPU compatible: `out_cloud_shadow` uses `texture_storage_2d<r32float, write>` and is
 // sampled in `clouds_shadow.wgsl` (`@group(3)`) via `textureLoad` (`Float { filterable: false }`).
@@ -57,9 +57,9 @@ fn cs_cloud_shadow_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         let z_agl = base_z + y_norm * thick;
         let u = u0 + z_agl * du_dz;
         let v = v0 + z_agl * dv_dz;
-        let cheap = c2_sample_cheap(vec3<f32>(u, v, z_agl), y_norm);
+        let cheap = c2_sample_cheap_mode(vec3<f32>(u, v, z_agl), y_norm, false);
         if cheap > 0.0 {
-            let sigma_t = c2_sample_full(vec3<f32>(u, v, z_agl), y_norm, cheap);
+            let sigma_t = c2_sample_full_mode(vec3<f32>(u, v, z_agl), y_norm, cheap, false);
             tau = tau + sigma_t * ds;
         }
     }

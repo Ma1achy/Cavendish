@@ -175,7 +175,7 @@ fn chosen(shell: &Shell, pane: usize, line: &str) -> Option<bool> {
             ViewCommand::Draw { draw, .. } => Some(view.body_draw == draw),
             ViewCommand::LodView { view: ref lod, .. } => Some(view.lod_view == *lod),
             ViewCommand::Seams { seams, .. } => Some(view.seams == seams),
-            ViewCommand::Lighting { look, .. } => Some(view.look == look),
+            ViewCommand::Lighting { ref look, .. } => Some(view.look == look.as_deref().copied()),
             ViewCommand::Section { section, .. } => {
                 Some(view.section.map(|s| s.axis) == section.map(|s| s.axis))
             }

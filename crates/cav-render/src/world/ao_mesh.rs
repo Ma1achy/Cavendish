@@ -72,7 +72,7 @@ impl Padded {
         Self { cells: padded }
     }
 
-    fn at(x: i32, y: i32, z: i32) -> usize {
+    pub(crate) fn at(x: i32, y: i32, z: i32) -> usize {
         debug_assert!((-1..=32).contains(&x) && (-1..=32).contains(&y) && (-1..=32).contains(&z));
         (x + 1) as usize + PAD * ((y + 1) as usize + PAD * (z + 1) as usize)
     }
@@ -124,14 +124,29 @@ impl Padded {
 /// The mesh says so ([`Mesh::ao`]).
 #[must_use]
 pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6], slot: u16) -> Mesh {
+    greedy_mesh_chunk_ao_with_sway(cells, neighbours, slot, None).0
+}
+
+/// [`greedy_mesh_chunk_ao`] that also includes an optional per-cell `sway_byte` (`32³` slice
+/// indexed by `cell_index([x, y, z])`) in the greedy merge key for swaying materials, returning
+/// `(mesh, sway_bytes)` where `sway_bytes` holds one byte per quad (empty when `sway_grid` is
+/// `None`).
+#[must_use]
+pub fn greedy_mesh_chunk_ao_with_sway(
+    cells: &ChunkCells,
+    neighbours: [Option<&ChunkCells>; 6],
+    slot: u16,
+    sway_grid: Option<&[u8]>,
+) -> (Mesh, Vec<u8>) {
     let mut out = Mesh { ao: true, ..Mesh::default() };
+    let mut sway_out = Vec::new();
     if cells.leaves.is_empty() {
-        return out;
+        return (out, sway_out);
     }
     let padded = Padded::new(cells, neighbours);
-    // Every exposed face of every cell, by face and slice: `(material + 1, AO byte)`, material 0
-    // for none. One pass over the cells; each solid cell tests its six sides once.
-    let mut grids = vec![[[(0u8, 0u8); 32]; 32]; 6 * 32];
+    // Every exposed face of every cell, by face and slice: `(material + 1, AO byte, sway byte)`,
+    // material 0 for none. One pass over the cells; each solid cell tests its six sides once.
+    let mut grids = vec![[[(0u8, 0u8, 0u8); 32]; 32]; 6 * 32];
     let mut any = [0u32; 6];
     for z in 0..32i32 {
         for y in 0..32i32 {
@@ -141,6 +156,7 @@ pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>
                 if m == 0 {
                     continue;
                 }
+                let sway_byte = sway_grid.map_or(0, |s| s[cell_index([x as u32, y as u32, z as u32])]);
                 for face in 0..6usize {
                     let axis = face / 2;
                     let mut beyond = p;
@@ -150,7 +166,7 @@ pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>
                     }
                     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                     grids[face * 32 + p[axis] as usize][p[v] as usize][p[u] as usize] =
-                        (m, padded.face_ao(p, face));
+                        (m, padded.face_ao(p, face), sway_byte);
                     any[face] |= 1 << p[axis];
                 }
             }
@@ -169,7 +185,7 @@ pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>
             let mut used = [[false; 32]; 32];
             for b in 0..32usize {
                 for a in 0..32usize {
-                    let key @ (m, byte) = grid[b][a];
+                    let key @ (m, byte, sway_byte) = grid[b][a];
                     if m == 0 || used[b][a] {
                         continue;
                     }
@@ -208,11 +224,14 @@ pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>
                     for vertex in &mut out.vertices[first..] {
                         vertex.attributes[3] = byte;
                     }
+                    if sway_grid.is_some() {
+                        sway_out.push(sway_byte);
+                    }
                 }
             }
         }
     }
-    out
+    (out, sway_out)
 }
 
 /// The AO byte `cell`'s face `face` has, read from a whole world of cells: the oracle the tests

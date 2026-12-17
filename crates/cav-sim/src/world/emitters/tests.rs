@@ -502,6 +502,8 @@ fn two_boxes() -> WorldSpec {
         base: crate::world::BaseSpec::Patch,
         recipe: None,
         hills_frame: [0.0; 2],
+        prefabs: std::collections::BTreeMap::new(),
+        instances: Vec::new(),
     }
 }
 

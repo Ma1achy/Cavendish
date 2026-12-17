@@ -1101,6 +1101,8 @@ mod tests {
             lod: cav_sim::world::LodSpec::default(),
             base: cav_sim::world::BaseSpec::default(),
             recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
         });
         let aworld = scene_acoustic_world(&walled, None).unwrap();
         assert!(aworld.static_occupancy().is_some());

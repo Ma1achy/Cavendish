@@ -19,10 +19,10 @@ weakened after measurement.
 
 ## 2. What was built
 
-- **World-snapped `256 × 256` C2 volumetric cloud transmittance map & CPU twin** ([`crates/cav-core/src/clouds.rs`](crates/cav-core/src/clouds.rs), [`crates/cav-render/src/clouds_density.wgsl`](crates/cav-render/src/clouds_density.wgsl), [`crates/cav-render/src/clouds_shadow_map.wgsl`](crates/cav-render/src/clouds_shadow_map.wgsl), [`crates/cav-render/src/clouds.rs`](crates/cav-render/src/clouds.rs)):
-  - Extracted the C2 `CloudC2Uniform` header and shared 3-D density sampling routines (`c2_sample_weather_256`, `c2_sample_shape_128`, `c2_sample_erosion_32`, `c2_sample_cheap`, `c2_sample_full`) into `clouds_density.wgsl` so `clouds_march.wgsl` and `clouds_shadow_map.wgsl` share one canonical density implementation.
-  - Added compute kernel `cs_cloud_shadow_map` (`@workgroup_size(8, 8, 1)`, `32 × 32` dispatch) writing a core WebGPU `texture_storage_2d<r32float, write>` `256 × 256` transmittance map (`CLOUD_SHADOW_MAP_BYTES = 256 KiB`) around the camera by snapping the world origin to integer texel multiples (`texel_m = domain_size_m / 256`) and aligning `shadow_origin_wrapped_uv` to `clouds_march.wgsl` phase, marching `CLOUD_SHADOW_MAP_STEPS = 64` midpoint steps along `sun_dir` from cloud base to top and storing `exp(-τ)`.
-  - Added `CloudShadowMapCpu` (`build`, `trace_sun_tau`, `eval_ground_shadow`) and `CloudC2Cpu::eval_sky_aerial` in `cav_core::clouds`, plus `CloudControl::ShadowOnLampLight` for paired `CS-3` failing-control testing.
+- **World-snapped `256 × 256` C2 volumetric cloud transmittance map & CPU twin** ([`crates/cav-core/src/clouds.rs`](crates/cav-core/src/clouds.rs), [`crates/cav-render/src/clouds_common.wgsl`](crates/cav-render/src/clouds_common.wgsl), [`crates/cav-render/src/clouds_shadow_map.wgsl`](crates/cav-render/src/clouds_shadow_map.wgsl), [`crates/cav-render/src/clouds.rs`](crates/cav-render/src/clouds.rs)):
+  - Reused the shared `clouds_common.wgsl` (`CloudC2Uniform`, `@group(0)` bindings `0..3`, `c2_sample_cheap_mode(..., false)`, `c2_sample_full_mode(..., false)`) so `clouds_march.wgsl`, `clouds_dome_march.wgsl`, and `clouds_shadow_map.wgsl` share one canonical 3-D density implementation (with sculpted cumulus undersides and trilinear noise lookup in the shadow pass regardless of the `fast_dome_slice` toggle).
+  - Added compute kernel `cs_cloud_shadow_map` (`@workgroup_size(8, 8, 1)`, `32 × 32` dispatch) writing a core WebGPU `texture_storage_2d<r32float, write>` `256 × 256` transmittance map (`CLOUD_SHADOW_MAP_BYTES = 256 KiB`) around the camera by snapping the world origin to integer texel multiples (`texel_m = domain_size_m / 256`) and aligning `shadow_origin_wrapped_uv` in `f64` to `clouds_common.wgsl` phase, marching `CLOUD_SHADOW_MAP_STEPS = 64` midpoint steps along `sun_dir` from cloud base to top and storing `exp(-τ)`.
+  - Added `CloudShadowMapCpu` (`build`, `build_with_anchor`, `trace_sun_tau`, `eval_ground_shadow`) and `CloudC2Cpu::eval_sky_aerial` in `cav_core::clouds`, plus `CloudControl::ShadowOnLampLight` for paired `CS-3` failing-control testing.
   - Added `ShadowMapCacheKey` dirty-tracking and `resource_gen` monotonic generation tracking to `CloudsGpu` (plus `read_c2_shadow_map` test helper) so static overcast/calm frames skip redundant compute dispatches while returning **`0 B`** cloud VRAM on `LookSpec::data()`, `None`, or non-`Shaded` draw styles.
 - **`@group(3)` product shadow coupling without double darkening or lamp flicker** ([`crates/cav-render/src/clouds_shadow.wgsl`](crates/cav-render/src/clouds_shadow.wgsl), [`crates/cav-render/src/world_render.wgsl`](crates/cav-render/src/world_render.wgsl), [`crates/cav-render/src/world.rs`](crates/cav-render/src/world.rs), [`crates/cav-render/src/renderer.rs`](crates/cav-render/src/renderer.rs)):
   - Extended `clouds_shadow.wgsl` (bound in `@group(3) @binding(2..3)` alongside S21-03 occupancy shadows, preserving WebGPU's 4-bind-group limit and keeping `C1-3` single-`textureLoad` static count) with mode `1u` for `R32Float` bilinear `textureLoad` cloud transmittance lookup with 16-texel edge fade and in-layer height scaling.
@@ -31,29 +31,32 @@ weakened after measurement.
 - **Aerial perspective at `D_cloud` & in-scatter replacement** ([`crates/cav-render/src/clouds_march.wgsl`](crates/cav-render/src/clouds_march.wgsl), [`crates/cav-render/src/clouds_composite.wgsl`](crates/cav-render/src/clouds_composite.wgsl)):
   - Verified Hillaire (2016) Eq. 21 transmittance-weighted mean depth `D_cloud` attenuation/in-scatter application in `clouds_march.wgsl` and Eq. 22 background sky/aerial transmittance modulation `L_AP · T_cloud + L_cloud_aerial` in `clouds_composite.wgsl`.
 - **Web build registration & GPU test coverage** ([`xtask/src/web.rs`](xtask/src/web.rs), [`crates/cav-render/tests/gpu_clouds.rs`](crates/cav-render/tests/gpu_clouds.rs)):
-  - Registered `clouds_shadow_map` (`["clouds_density.wgsl", "clouds_shadow_map.wgsl"]`) and prepended `clouds_density.wgsl` to `clouds_march` in `WGSL_MODULES` (`18 -> 19` modules).
+  - Registered `clouds_shadow_map` (`["clouds_common.wgsl", "clouds_shadow_map.wgsl"]`) in `WGSL_MODULES` (`22 -> 23` modules).
   - Added 3 GPU tests (`gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap`, `gpu_cs_3_no_double_darkening_lamp_invariance_and_flicker_control`, `gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger`).
 
-## 3. CPU checks (`xtask quick` & `gpu_clouds --no-run`)
+## 3. Post-merge CPU & GPU checks (`origin/main` `a33531ff`)
 
 - `cargo fmt --all`: clean.
-- `cargo test -p cav-core clouds::tests`: `10 / 10` passed (including `cs_1_volumetric_shadow_map_matches_exp_minus_tau_and_snap_stability`, `cs_2_overcast_removes_sun_term_and_c2_shadow_map_matches_reference`, and `cs_3_cs_4_product_no_double_darkening_and_aerial_d_cloud_coupling`).
-- `cargo test -p cav-render --lib clouds::tests`: `2 / 2` passed (`c1_3_shaders_cost_at_most_one_texture_fetch_and_validate`, `c2_wgsl_validates_in_naga_and_matches_rust_constants`).
-- `cargo test -p cav-render --test wgsl_grammar`: `3 / 3` passed across all WGSL modules (including `clouds_density.wgsl`, `clouds_shadow_map.wgsl`, `clouds_march.wgsl`, `clouds_shadow.wgsl`, and `world_render.wgsl`).
-- `cargo clippy --workspace --all-targets -- -D warnings`: `0` errors, `0` warnings.
-- `cargo test --no-run -p cav-render --test gpu_clouds`: compiled cleanly with `0` errors.
-- `cargo xtask quick` (`CAV_JOBS=3`, `NEXTEST_TEST_THREADS=3`): **`2195` tests run, `2195` passed (`0` failures; `11` slow; Python style & pyright clean)**.
+- `cargo nextest run -p cav-core -p cav-render --lib -- clouds`: `15 / 15` passed (`12` `cav-core::clouds::tests` + `2` `cav-render::clouds::tests` + `1` `cav-render::look::tests`), including `cs_1_volumetric_shadow_map_matches_exp_minus_tau_and_snap_stability`, `cs_2_overcast_removes_sun_term_and_c2_shadow_map_matches_reference`, `cs_3_cs_4_product_no_double_darkening_and_aerial_d_cloud_coupling`, `cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control`, and `c2_sculpted_cumulus_base_has_multi_level_relief`.
+- `cargo test -p cav-render --test wgsl_grammar`: `3 / 3` passed across all 23 `WGSL_MODULES` (including `clouds_common.wgsl`, `clouds_shadow_map.wgsl`, `clouds_march.wgsl`, `clouds_shadow.wgsl`, and `world_render.wgsl`).
+- `cargo test -p xtask`: `73 / 73` passed (`floors.txt`, `WGSL_MODULES`, tier filters).
+- `cargo nextest run --no-fail-fast --no-capture -j 1 -p cav-render --test gpu_clouds`: **`10 / 10` passed** (`0` failed, `0` skipped, `51.428 s`), covering `gpu_c1_*` (`3`), `gpu_c2_*` (`2`), `gpu_cd*` (`2`), and `gpu_cs_*` (`3`).
 
-## 4. Test floor delta (`xtask/floors.txt`)
+## 4. Test floor delta (`xtask/floors.txt`) & `plan/tasks.yaml`
 
-`xtask/floors.txt` was left untouched on this branch (`quick 2192`, `gpu 205` on `origin/main` `acb14faa`) per workflow rules:
-- **Quick tier delta:** **`+3`** (`2192 -> 2195`: 3 new tests in `cav_core::clouds::tests`).
-- **GPU tier delta:** **`+3`** (3 new `gpu_cs_*` tests in `crates/cav-render/tests/gpu_clouds.rs`).
+Updated `xtask/floors.txt` on merge with `origin/main` (`a33531ff`) and marked `TASK-S21-37` `status: done` in `plan/tasks.yaml`:
+- **Quick tier floor:** **`2211 -> 2214`** (`+3`: `cs_1`, `cs_2`, `cs_3_cs_4` in `cav_core::clouds::tests`).
+- **GPU tier floor:** **`212 -> 215`** (`+3`: `gpu_cs_1_cs_2`, `gpu_cs_3`, `gpu_cs_4_cs_5` in `crates/cav-render/tests/gpu_clouds.rs`).
 
-## 5. Coordinator GPU test command (`GTX 1660 SUPER`)
+## 5. GTX 1660 SUPER GPU results (`gpu_clouds`, `10 / 10` passed in `51.428 s`)
 
-Pending GPU execution by the coordinator:
-
-```powershell
-powershell -NoProfile -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-37 -Cmd '$env:CAV_JOBS = "3"; $env:NEXTEST_TEST_THREADS = "3"; $env:CAV_GPU_TIMING = "1"; cargo test -p cav-render --test gpu_clouds --test gpu_sky --test gpu_sun_shadows --test gpu_daylight --test gpu_aerial --test gpu_look --test gpu_memory_ledger --test gpu_weather -- --nocapture'
-```
+- `gpu_c1_1_projected_ground_shadow_geometry_no_double_darkening_and_control`: PASS (`0.919 s`)
+- `gpu_c1_2_c1_4_sky_shell_twin_parity_advection_and_ledger`: PASS (`3.824 s`)
+- `gpu_c1_5_data_look_zero_bytes_and_zero_coverage_clear_sky_identity`: PASS (`4.432 s`)
+- `gpu_c2_4_volumetric_multi_type_wind_seek_and_aerial_perspective`: PASS (`6.395 s`)
+- `gpu_c2_5_data_look_zero_bytes_eight_cycle_ledger_and_1080p_cost`: PASS (`6.803 s`)
+- `gpu_cd1_cd3_dome_path_identity_reprojection_control_and_5m_pan`: PASS (`6.435 s`)
+- `gpu_cd2_cd4_k_slice_convergence_and_1080p_three_way_benchmark`: PASS (`15.196 s`)
+- `gpu_cs_1_cs_2_volumetric_shadow_map_exp_tau_overcast_and_snap`: PASS (`2.681 s`)
+- `gpu_cs_3_no_double_darkening_lamp_invariance_and_flicker_control`: PASS (`1.577 s`)
+- `gpu_cs_4_cs_5_aerial_d_cloud_fog_coupling_data_invariance_and_ledger`: PASS (`3.164 s`)

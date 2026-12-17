@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 
-use super::Mesh;
+use super::{Mesh, SwayKind};
 
 /// Whether chunks can be meshed on threads of their own here.
 pub const AVAILABLE: bool = false;
@@ -16,7 +16,7 @@ pub const AVAILABLE: bool = false;
 pub const IN_FLIGHT_PER_THREAD: usize = 16;
 
 /// One chunk meshed.
-type Done = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh);
+type Done = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh, Vec<u8>);
 
 /// Never made in a page.
 pub(super) struct Mesher {
@@ -31,6 +31,7 @@ impl Mesher {
     }
 
     /// Does nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn send(
         &mut self,
         _key: ChunkKey,
@@ -38,6 +39,7 @@ impl Mesher {
         _neighbours: [Option<Arc<ChunkCells>>; 6],
         _around: [bool; 6],
         _ao: bool,
+        _sway_kinds: Arc<[SwayKind]>,
         _prof_ctx: cav_prof::Context,
     ) {
     }

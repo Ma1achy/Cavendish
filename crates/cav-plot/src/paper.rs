@@ -1233,6 +1233,8 @@ mod tests {
             base: BaseSpec::Patch,
             recipe: Some(RecipeSpec::from(&recipe)),
             hills_frame: [0.0; 2],
+            prefabs: Default::default(),
+            instances: Vec::new(),
         };
         struct FixedMeasure;
         impl Measure for FixedMeasure {
