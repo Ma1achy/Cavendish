@@ -706,6 +706,15 @@ impl Renderer {
         let line = pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false);
         let line_xray = pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true);
         let ground = pipeline("ground", "vs_ground", "fs_ground", None, false);
+        let world = crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth);
+        let rig = crate::rig::RigPipelines::new(
+            gpu,
+            &globals_layout,
+            world.aerial_layout(),
+            COLOUR_FORMAT,
+            samples,
+            depth,
+        );
         Self {
             scene_shader: shader,
             scene_layout: layout,
@@ -717,8 +726,8 @@ impl Renderer {
             depth_resolve_layout,
             depth_resolve,
             depth_format: depth,
-            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
-            rig: crate::rig::RigPipelines::new(gpu, &globals_layout, COLOUR_FORMAT, samples, depth),
+            world,
+            rig,
             sky: crate::sky::SkyPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
@@ -1161,6 +1170,36 @@ impl Renderer {
         let splat_active = use_hdr_route && post.bloom_strength > 0.0;
         world.splat_threshold_px = if splat_active { splat_ctrl.threshold_px() } else { 0.0 };
         world.splat_control_code = if splat_active { splat_ctrl.shader_code() } else { 0.0 };
+        if let Some(solar) = resolved_look.solar {
+            let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let default_weather = cav_sim::weather::WeatherSpec::clear();
+            let solar_atm = resolved_look
+                .weather
+                .and_then(|w| {
+                    if w == default_weather
+                        && sg.sky.atmosphere != cav_core::atmosphere::Atmosphere::clear_50km()
+                    {
+                        None
+                    } else {
+                        Some(w.to_atmosphere())
+                    }
+                })
+                .unwrap_or(sg.sky.atmosphere);
+            world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
+            if solar.moon_enabled {
+                sg.sky.moon = crate::sky::MoonDisc {
+                    enabled: true,
+                    direction: crate::daylight::solar_direction(
+                        solar.moon_altitude_deg,
+                        solar.moon_azimuth_deg,
+                    ),
+                    elongation_rad: crate::daylight::solar_moon_elongation_rad(solar.moon_phase_deg),
+                    ..sg.sky.moon
+                };
+            } else {
+                sg.sky.moon.enabled = false;
+            }
+        }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (camera, things, draw, rig_draw) = {
             cav_prof::span!(L1, "render.prepare");
@@ -1228,6 +1267,17 @@ impl Renderer {
                 max_world_inflate,
             );
             world.set_visual_sway(wind_state, sway_rules);
+            let rig_daylight = world.daylight.uniform_with_hdr(
+                resolved_look.daylight && frame.view.style == DrawStyle::Shaded,
+                use_hdr_route,
+            );
+            let cam_fwd = camera.forward.to_f32();
+            let forward_ortho = [
+                cam_fwd[0],
+                cam_fwd[1],
+                cam_fwd[2],
+                if frame.view.projection == cav_sim::Projection::Orthographic { 1.0 } else { 0.0 },
+            ];
             let rig_draw = rig
                 .prepare(
                     gpu,
@@ -1241,6 +1291,8 @@ impl Renderer {
                         hidden: &frame.view.hidden,
                         wind: wind_state,
                         sway_rule: rig_sway_rule,
+                        daylight: rig_daylight,
+                        forward_ortho,
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;
@@ -1520,7 +1572,8 @@ impl Renderer {
             });
             clouds_guard.will_run_c2_with(look.clouds, weather_cloud_spec.as_ref())
         };
-        let want_aerial = look.aerial_perspective && (world_draw.is_some() || clouds_c2_will_run);
+        let want_aerial =
+            look.aerial_perspective && (world_draw.is_some() || rig_draw.is_some() || clouds_c2_will_run);
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
@@ -1758,7 +1811,14 @@ impl Renderer {
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
             if let Some(rig) = rig_draw {
-                crate::rig::draw_rig_batches(&self.rig, hdr_state.map(|h| &h.rig), &mut pass, rig, xray);
+                crate::rig::draw_rig_batches(
+                    &self.rig,
+                    hdr_state.map(|h| &h.rig),
+                    aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group()),
+                    &mut pass,
+                    rig,
+                    xray,
+                );
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             // Inner marks (native only; absent on the page, where the pass scope stands): the

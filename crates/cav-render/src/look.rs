@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use cav_sim::look::{PostQuality, PostSpec};
+use cav_sim::look::{PostQuality, PostSpec, SolarSpec};
 use cav_sim::weather::WeatherSpec;
 use cav_sim::{DrawStyle, SceneSpec, ViewSpec};
 
@@ -63,6 +63,9 @@ pub struct ResolvedLook {
     /// Active weather specification (`TASK-S21-38`, [`WeatherSpec`]): only in a lit (`Shaded`)
     /// draw and never in the data look (`is_data_layers()`).
     pub weather: Option<WeatherSpec>,
+    /// Active solar & lunar time-of-day specification ([`SolarSpec`]): only in a lit (`Shaded`)
+    /// draw and never in the data look (`is_data_layers()`).
+    pub solar: Option<SolarSpec>,
 }
 
 impl ResolvedLook {
@@ -77,6 +80,7 @@ impl ResolvedLook {
             None
         };
         let weather = if key_light && !look.is_data_layers() { look.weather } else { None };
+        let solar = if key_light && !look.is_data_layers() { look.solar } else { None };
         Self {
             key_light,
             emitter_light: key_light && look.emitter_light,
@@ -91,6 +95,7 @@ impl ResolvedLook {
             post,
             visual_sway: look.visual_sway,
             weather,
+            solar,
         }
     }
 }
@@ -132,7 +137,8 @@ pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<St
             || r.clouds
             || r.haze
             || post_on
-            || r.weather.is_some())
+            || r.weather.is_some()
+            || r.solar.is_some())
     {
         return None;
     }
@@ -194,6 +200,7 @@ mod tests {
             assert!(!r.visual_sway, "{style:?}");
             assert_eq!(r.post, None, "{style:?}");
             assert_eq!(r.weather, None, "{style:?}");
+            assert_eq!(r.solar, None, "{style:?}");
         }
     }
 

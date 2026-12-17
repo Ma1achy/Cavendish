@@ -27,7 +27,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::materials::{DensityFieldSpec, MaterialSpec, PolynomialTerm, find as find_material};
-use crate::shape::{Representation, ShapeKind, ShapeSpec, Vertex};
+use crate::shape::{Axis, PartKind, PartMode, PartSpec, Representation, ShapeKind, ShapeSpec, Vertex};
 
 use super::sway::{
     DEFAULT_AIR_DENSITY_KG_PER_M3, DEFAULT_BASE_STIFFNESS_FACTOR, MAX_SECTION_RADIUS_M, MAX_SEGMENT_LENGTH_M,
@@ -166,11 +166,32 @@ fn default_wind() -> Option<SwayWindSpec> {
     Some(SwayWindSpec::default())
 }
 
-/// Parametric specification of an articulated broadleaf tree rig (`TASK-S6-31`,
+/// Crown silhouette preset for [`TreeRigSpec`] (`OakBroad` default is 100% bit-identical to
+/// `TASK-S6-31`, while `AlpinePine`, `NorwaySpruce`, `CypressFlame`, and `OliveGnarled` shape
+/// distinct botanical branch whorls and foliage distributions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TreeCrownShape {
+    /// Canonical spreading broadleaf oak crown (default).
+    #[default]
+    OakBroad,
+    /// Conical high-altitude alpine pine with tiered golden-angle whorls.
+    AlpinePine,
+    /// Dense conical Norway spruce with sweeping lower boughs and narrow apex.
+    NorwaySpruce,
+    /// Slender columnar Mediterranean flame cypress with steeply ascending limbs.
+    CypressFlame,
+    /// Broad irregular gnarled Mediterranean olive crown.
+    OliveGnarled,
+}
+
+/// Parametric specification of an articulated tree rig (`TASK-S6-31`,
 /// `docs/research/sway.md` §§2.1, 2.3, 9).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TreeRigSpec {
+    /// Crown silhouette preset (`OakBroad` by default).
+    #[serde(default)]
+    pub crown_shape: TreeCrownShape,
     /// Number of rigid segments `n` subdividing the trunk (`1` to [`MAX_BONES`]).
     #[serde(default = "default_stem_pieces")]
     #[schemars(range(min = 1, max = 64))]
@@ -416,6 +437,7 @@ impl TreeRigSpec {
     #[must_use]
     pub fn sway_oak() -> Self {
         Self {
+            crown_shape: TreeCrownShape::OakBroad,
             stem_pieces: DEFAULT_STEM_PIECES,
             stem_height_m: default_stem_height(),
             stem_base_radius_m: default_stem_base_radius(),
@@ -472,6 +494,106 @@ impl TreeRigSpec {
         spec.branch_tip_radius_m = 0.10;
         spec.branch_attachment_z_m = Some(crown_lo[2].clamp(0.05, trunk_h));
         spec
+    }
+
+    /// Tall sinuous Scots/alpine pine (`13.5 m` stem, bare lower 55–60%, crooked upper boughs
+    /// holding asymmetric layered umbrella foliage pads, with ground-gripping root buttresses).
+    #[must_use]
+    pub fn alpine_pine() -> Self {
+        Self {
+            crown_shape: TreeCrownShape::AlpinePine,
+            stem_pieces: 9,
+            stem_height_m: 13.5,
+            stem_base_radius_m: 0.30,
+            stem_top_radius_m: 0.09,
+            branch_count: 11,
+            branch_pieces: 3,
+            branch_out_m: 3.1,
+            branch_rise_m: 1.5,
+            stem_mass_kg: 1_250.0,
+            branch_mass_kg: 270.0,
+            foliage_mass_kg: 52.0,
+            foliage_cluster_height_m: 0.90,
+            near_radius_m: 1.0e5,
+            pitch_m: 0.22,
+            foliage_pitch_m: 0.30,
+            ..Self::sway_oak()
+        }
+    }
+
+    /// Layered Norway spruce (`13 m` stem, `16` sweeping downward-arched bough whorls with shadowed
+    /// vertical gaps, slender pointed leader spire, multi-tone inner/sunlit needles & buttresses).
+    #[must_use]
+    pub fn norway_spruce() -> Self {
+        Self {
+            crown_shape: TreeCrownShape::NorwaySpruce,
+            stem_pieces: 9,
+            stem_height_m: 13.0,
+            stem_base_radius_m: 0.32,
+            stem_top_radius_m: 0.07,
+            branch_count: 16,
+            branch_pieces: 2,
+            branch_out_m: 2.9,
+            branch_rise_m: 0.25,
+            stem_mass_kg: 1_280.0,
+            branch_mass_kg: 310.0,
+            foliage_mass_kg: 68.0,
+            foliage_cluster_height_m: 0.85,
+            near_radius_m: 1.0e5,
+            pitch_m: 0.22,
+            foliage_pitch_m: 0.30,
+            ..Self::sway_oak()
+        }
+    }
+
+    /// Slender columnar Mediterranean flame cypress (`11.5 m` stem, ruffled staggered foliage
+    /// clusters tapering to a flame apex, with ground-gripping root buttresses).
+    #[must_use]
+    pub fn cypress_flame() -> Self {
+        Self {
+            crown_shape: TreeCrownShape::CypressFlame,
+            stem_pieces: 8,
+            stem_height_m: 11.5,
+            stem_base_radius_m: 0.22,
+            stem_top_radius_m: 0.06,
+            branch_count: 14,
+            branch_pieces: 2,
+            branch_out_m: 1.8,
+            branch_rise_m: 2.0,
+            stem_mass_kg: 720.0,
+            branch_mass_kg: 140.0,
+            foliage_mass_kg: 44.0,
+            foliage_cluster_height_m: 1.45,
+            near_radius_m: 1.0e5,
+            pitch_m: 0.20,
+            foliage_pitch_m: 0.28,
+            ..Self::sway_oak()
+        }
+    }
+
+    /// Low-boled gnarled Mediterranean olive (`4.2 m` twisted silvery-bark trunk splitting low
+    /// into crooked spreading limbs topped by airy multi-lobed silvery-sage foliage clouds).
+    #[must_use]
+    pub fn olive_gnarled() -> Self {
+        Self {
+            crown_shape: TreeCrownShape::OliveGnarled,
+            stem_pieces: 6,
+            stem_height_m: 4.2,
+            stem_base_radius_m: 0.34,
+            stem_top_radius_m: 0.19,
+            branch_count: 10,
+            branch_pieces: 3,
+            branch_out_m: 2.8,
+            branch_rise_m: 1.3,
+            stem_mass_kg: 820.0,
+            branch_mass_kg: 280.0,
+            foliage_mass_kg: 46.0,
+            foliage_cluster_height_m: 0.85,
+            near_radius_m: 1.0e5,
+            pitch_m: 0.20,
+            foliage_pitch_m: 0.28,
+            ..Self::sway_oak()
+        }
     }
 
     /// Validates every numeric and label field of `self`, naming the offending field in words.
@@ -704,7 +826,8 @@ impl TreeRigSpec {
             Ok((mat, mat.density, young, zeta))
         };
 
-        let (_, rho_stem, e_stem, zeta_stem) = resolve_part_material("stem_material", &self.stem_material)?;
+        let (stem_mat, rho_stem, e_stem, zeta_stem) =
+            resolve_part_material("stem_material", &self.stem_material)?;
         let (branch_mat, rho_branch, e_branch, zeta_branch) =
             resolve_part_material("branch_material", &self.branch_material)?;
         let (foliage_mat, rho_foliage, e_foliage, zeta_foliage) =
@@ -724,7 +847,7 @@ impl TreeRigSpec {
         let m_bp = if b_count > 0 { self.branch_pieces } else { 0 };
         let whorl_levels = (n_stem / 3).clamp(1, 3).min(n_stem);
         let len_b = (self.branch_out_m * self.branch_out_m + self.branch_rise_m * self.branch_rise_m).sqrt();
-        if b_count > 0 {
+        if b_count > 0 && self.crown_shape == TreeCrownShape::OakBroad {
             let ell_b = len_b / (m_bp as f64);
             if !(MIN_SEGMENT_LENGTH_M..=MAX_SEGMENT_LENGTH_M).contains(&ell_b) {
                 return Err(format!(
@@ -734,27 +857,163 @@ impl TreeRigSpec {
         }
 
         let tree_origin = Vec3::from_array(self.tree_position);
+        let az_turns = self.azimuth_offset_deg / 360.0;
         let has_foliage = b_count > 0 && self.foliage_mass_kg > 0.0;
         let mut branch_dirs = Vec::with_capacity(b_count);
+        let mut branch_lens = Vec::with_capacity(b_count);
+        let mut branch_waypoints = Vec::with_capacity(b_count);
         let mut attach_stem_idx = Vec::with_capacity(b_count);
         let mut cluster_centres = Vec::with_capacity(b_count);
         let mut cluster_is_near = Vec::with_capacity(b_count);
         let mut explicit_foliage_count = 0usize;
 
         for b in 0..b_count {
-            let turns = self.azimuth_offset_deg / 360.0 + (b as f64) / (b_count as f64);
-            let (sin_a, cos_a) = sin_cos_turns(turns);
-            let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
-                let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
-                raw.clamp(0, (n_stem - 1) as isize) as usize
-            } else {
-                n_stem - 1 - (b % whorl_levels)
+            let tier_t = if b_count <= 1 { 1.0 } else { (b as f64) / ((b_count - 1) as f64) };
+            let (turns, par_stem, out_b, rise_b) = match self.crown_shape {
+                TreeCrownShape::OakBroad => {
+                    let turns = self.azimuth_offset_deg / 360.0 + (b as f64) / (b_count as f64);
+                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                        let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                    } else {
+                        n_stem - 1 - (b % whorl_levels)
+                    };
+                    (turns, par_stem, self.branch_out_m, self.branch_rise_m)
+                }
+                TreeCrownShape::AlpinePine => {
+                    // Scots pine: bare lower 55-60% trunk, crooked upper umbrella limbs.
+                    let turns = az_turns + (b as f64) * 0.381_966_011_25;
+                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                        let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                    } else {
+                        let min_stem = ((n_stem * 56) / 100).min(n_stem.saturating_sub(1));
+                        let span = n_stem - min_stem;
+                        (min_stem + (b * span) / b_count.max(1)).min(n_stem - 1)
+                    };
+                    let (sway_jit, _) = sin_cos_turns((b as f64) * 0.27);
+                    let out_b = (self.branch_out_m * (0.95 - 0.38 * tier_t + 0.16 * sway_jit)).max(0.45);
+                    let rise_b = self.branch_rise_m * (0.55 + 0.55 * tier_t);
+                    (turns, par_stem, out_b, rise_b)
+                }
+                TreeCrownShape::NorwaySpruce => {
+                    // Layered discrete whorls with vertical air gaps & staggered azimuths between tiers.
+                    let tier_count = 5usize.min(n_stem.max(1));
+                    let tier_idx = (b * tier_count) / b_count.max(1);
+                    let in_tier = b - (tier_idx * b_count) / tier_count;
+                    let tier_size =
+                        ((tier_idx + 1) * b_count) / tier_count - (tier_idx * b_count) / tier_count;
+                    let tier_frac =
+                        if tier_count <= 1 { 1.0 } else { (tier_idx as f64) / ((tier_count - 1) as f64) };
+                    let turns =
+                        az_turns + (in_tier as f64) / (tier_size.max(1) as f64) + (tier_idx as f64) * 0.14;
+                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                        let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                    } else {
+                        let min_stem = (n_stem / 4).min(n_stem - 1);
+                        let span = n_stem - min_stem;
+                        (min_stem + (tier_idx * span) / tier_count.max(1)).min(n_stem - 1)
+                    };
+                    let out_b = (self.branch_out_m * (1.12 - 0.78 * tier_frac)).max(0.38);
+                    let rise_b = -0.34 * self.branch_out_m * (1.0 - tier_frac)
+                        + self.branch_rise_m * (0.3 + 0.9 * tier_frac);
+                    (turns, par_stem, out_b, rise_b)
+                }
+                TreeCrownShape::CypressFlame => {
+                    let turns = az_turns + (b as f64) * 0.381_966_011_25;
+                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                        let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                    } else {
+                        let min_stem = (n_stem / 5).min(n_stem - 1);
+                        let span = n_stem - min_stem;
+                        (min_stem + (b * span) / b_count.max(1)).min(n_stem - 1)
+                    };
+                    let (jit, _) = sin_cos_turns((b as f64) * 0.33);
+                    let d_bulge = 2.0 * tier_t - 0.78;
+                    let bulge = (1.0 - d_bulge * d_bulge).max(0.15);
+                    let out_b = (self.branch_out_m * (0.28 + 0.26 * bulge + 0.08 * jit)).max(0.28);
+                    let rise_b = self.branch_rise_m.abs().max(1.2) * (1.05 + 0.45 * tier_t);
+                    (turns, par_stem, out_b, rise_b)
+                }
+                TreeCrownShape::OliveGnarled => {
+                    let (s_g, c_g) = sin_cos_turns((b as f64) * 0.29 + 0.13);
+                    let turns = az_turns + (b as f64) / (b_count as f64) + 0.07 * s_g;
+                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                        let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
+                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                    } else {
+                        // Splits low into crooked limbs across upper ~60% of short trunk.
+                        let min_stem = (n_stem / 3).min(n_stem - 1);
+                        let span = n_stem - min_stem;
+                        min_stem + (b % span.max(1))
+                    };
+                    let out_b = (self.branch_out_m * (0.92 + 0.28 * c_g)).max(0.35);
+                    let rise_b = self.branch_rise_m * (0.55 + 0.45 * s_g);
+                    (turns, par_stem, out_b, rise_b)
+                }
             };
+            let (sin_a, cos_a) = sin_cos_turns(turns);
             let z_attach = ((par_stem + 1) as f64) * ell_s;
-            let delta = Vec3::new(self.branch_out_m * cos_a, self.branch_out_m * sin_a, self.branch_rise_m);
-            let u_axis = delta * (1.0 / len_b);
-            let tip = Vec3::new(0.0, 0.0, z_attach) + delta;
-            let cf = tip + u_axis * 0.35 + Vec3::new(0.0, 0.0, 0.35 * self.foliage_cluster_height_m);
+            let stem_xy = stem_centreline_xy(self.crown_shape, z_attach / self.stem_height_m, az_turns);
+            let attach_pt = Vec3::new(stem_xy[0], stem_xy[1], z_attach);
+            let mut delta = Vec3::new(out_b * cos_a, out_b * sin_a, rise_b);
+            let mut len_b_this = delta.length();
+            if self.crown_shape != TreeCrownShape::OakBroad {
+                let min_len = (m_bp as f64) * MIN_SEGMENT_LENGTH_M;
+                if len_b_this < min_len {
+                    let scale = min_len / len_b_this.max(1.0e-9);
+                    delta = delta * scale;
+                    len_b_this = delta.length();
+                }
+                let ell_b_this = len_b_this / (m_bp as f64);
+                if !(MIN_SEGMENT_LENGTH_M..=MAX_SEGMENT_LENGTH_M).contains(&ell_b_this) {
+                    return Err(format!(
+                        "tree_rig: branch {b} segment length {ell_b_this} m lies outside {MIN_SEGMENT_LENGTH_M}..={MAX_SEGMENT_LENGTH_M} m"
+                    ));
+                }
+            } else {
+                len_b_this = len_b;
+            }
+            let u_axis = delta * (1.0 / len_b_this);
+            let e1_lat = Vec3::new(-sin_a, cos_a, 0.0);
+            let mut wps = Vec::with_capacity(m_bp + 1);
+            wps.push(attach_pt);
+            for p in 1..m_bp {
+                let frac = (p as f64) / (m_bp as f64);
+                let base_pt = attach_pt + delta * frac;
+                let off = match self.crown_shape {
+                    TreeCrownShape::OakBroad => Vec3::ZERO,
+                    TreeCrownShape::NorwaySpruce => {
+                        // Sweeping downward belly mid-bough, lifting smoothly toward outer tips.
+                        let sag = -(0.28 * out_b + 0.18) * (1.0 - tier_t * 0.65);
+                        Vec3::new(0.0, 0.0, sag)
+                    }
+                    TreeCrownShape::AlpinePine => {
+                        // Crooked asymmetric Scots pine kinks along each upper bough.
+                        let (sk, ck) = sin_cos_turns((b as f64) * 0.37 + (p as f64) * 0.41);
+                        e1_lat * (0.24 * len_b_this * sk) + Vec3::new(0.0, 0.0, 0.16 * len_b_this * ck)
+                    }
+                    TreeCrownShape::CypressFlame => {
+                        // Gently tucked mid-joint so fastigiate limbs stay tight within column.
+                        -Vec3::new(delta.x, delta.y, 0.0) * 0.16
+                    }
+                    TreeCrownShape::OliveGnarled => {
+                        let (sk, ck) = sin_cos_turns((b as f64) * 0.31 + (p as f64) * 0.47);
+                        e1_lat * (0.30 * len_b_this * sk) + Vec3::new(0.0, 0.0, 0.22 * len_b_this * ck)
+                    }
+                };
+                wps.push(base_pt + off);
+            }
+            let tip = attach_pt + delta;
+            wps.push(tip);
+            let cf = if self.crown_shape == TreeCrownShape::OakBroad {
+                tip + u_axis * 0.35 + Vec3::new(0.0, 0.0, 0.35 * self.foliage_cluster_height_m)
+            } else {
+                // Anchor foliage clouds directly over the outer branch end so nothing ever floats.
+                tip + u_axis * 0.12 + Vec3::new(0.0, 0.0, 0.06 * self.foliage_cluster_height_m)
+            };
             if cf.length() + self.foliage_cluster_height_m > MAX_REACH {
                 return Err(format!(
                     "tree_rig: crown reach ({:.2} m) exceeds MAX_REACH ({MAX_REACH} m)",
@@ -763,13 +1022,16 @@ impl TreeRigSpec {
             }
             let near = has_foliage
                 && self.near_radius_m > 0.0
-                && towers
-                    .iter()
-                    .any(|&tw| (tree_origin + cf - Vec3::from_array(tw)).length() <= self.near_radius_m);
+                && ((towers.is_empty() && self.crown_shape != TreeCrownShape::OakBroad)
+                    || towers
+                        .iter()
+                        .any(|&tw| (tree_origin + cf - Vec3::from_array(tw)).length() <= self.near_radius_m));
             if near {
                 explicit_foliage_count += 1;
             }
             branch_dirs.push((sin_a, cos_a, delta, u_axis));
+            branch_lens.push(len_b_this);
+            branch_waypoints.push(wps);
             attach_stem_idx.push(par_stem);
             cluster_centres.push((tip, cf));
             cluster_is_near.push(near);
@@ -812,29 +1074,163 @@ impl TreeRigSpec {
             .collect();
         let stem_masses = exact_partition(self.stem_mass_kg, &stem_weights);
 
+        // Derive botanical bark & multi-tone foliage materials before emitting bones for non-Oak species.
+        let mut derived_materials = Vec::new();
+        let art_mats = build_species_art_materials(
+            self.crown_shape,
+            stem_mat,
+            branch_mat,
+            foliage_mat,
+            &self.stem_material,
+            &self.branch_material,
+            &self.foliage_material,
+            &mut derived_materials,
+        );
+
         let mut bones = Vec::with_capacity(total_bones);
         let mut joints = Vec::with_capacity(total_bones);
 
         for (i, &m_seg) in stem_masses.iter().enumerate() {
             let z0 = (i as f64) * ell_s;
+            let z1 = z0 + ell_s;
             let z_mid = z0 + 0.5 * ell_s;
             let r_joint = r_stem_at(z0);
             let vol = m_seg / rho_stem;
             let width = (vol / ell_s).sqrt();
-            let part = ShapeSpec {
-                kind: ShapeKind::Cuboid { size: [width, width, ell_s] },
-                pitch: self.pitch_m,
-                supersample: 2,
-                material: Some(self.stem_material.clone()),
-                parts: Vec::new(),
-                representation: Representation::Pieces,
+            let (head, centre, part) = if self.crown_shape == TreeCrownShape::OakBroad {
+                let part = ShapeSpec {
+                    kind: ShapeKind::Cuboid { size: [width, width, ell_s] },
+                    pitch: self.pitch_m,
+                    supersample: 2,
+                    material: Some(self.stem_material.clone()),
+                    parts: Vec::new(),
+                    representation: Representation::Pieces,
+                };
+                ([0.0, 0.0, z0], [0.0, 0.0, z_mid], part)
+            } else {
+                let xy0 = stem_centreline_xy(self.crown_shape, z0 / self.stem_height_m, az_turns);
+                let xy1 = stem_centreline_xy(self.crown_shape, z1 / self.stem_height_m, az_turns);
+                let p0 = Vec3::new(xy0[0], xy0[1], z0);
+                let p1 = Vec3::new(xy1[0], xy1[1], z1);
+                let mid = (p0 + p1) * 0.5;
+                let r_vox = (vol / (PI * ell_s)).sqrt().max(0.62 * self.pitch_m);
+                let seg_mat =
+                    if i >= (n_stem / 2) { art_mats.stem_upper.clone() } else { art_mats.stem_lower.clone() };
+                let mut parts = Vec::new();
+                // Sinuous trunks (`AlpinePine`, `OliveGnarled`) use a swept capsule along the tilted centerline.
+                if (xy1[0] - xy0[0]).abs() > 1e-4 || (xy1[1] - xy0[1]).abs() > 1e-4 {
+                    parts.push(PartSpec {
+                        mode: PartMode::Add,
+                        material: Some(seg_mat.clone()),
+                        at: [0.0; 3],
+                        kind: PartKind::Stroke {
+                            radius: r_vox,
+                            points: vec![Vertex((p0 - mid).to_array()), Vertex((p1 - mid).to_array())],
+                        },
+                    });
+                }
+                // Visible radiating root buttress flares on stem-0 gripping hilly terrain.
+                if i == 0 {
+                    let (n_flares, reach_mult) = match self.crown_shape {
+                        TreeCrownShape::OliveGnarled => (5usize, 2.55),
+                        TreeCrownShape::NorwaySpruce => (5usize, 2.20),
+                        TreeCrownShape::AlpinePine => (4usize, 2.05),
+                        TreeCrownShape::CypressFlame => (4usize, 1.85),
+                        TreeCrownShape::OakBroad => (0usize, 1.0),
+                    };
+                    let r_flare = (r_vox * 0.56).max(0.72 * self.pitch_m);
+                    for f in 0..n_flares {
+                        let a_turns = az_turns + (f as f64) / (n_flares as f64) + 0.04 * ((f % 2) as f64);
+                        let (sf, cf_a) = sin_cos_turns(a_turns);
+                        let r_top = r_vox * 0.55;
+                        let r_mid = r_vox * (0.65 * reach_mult);
+                        let r_foot = r_vox * reach_mult;
+                        let z_bot = -0.5 * ell_s - 0.12 * self.pitch_m;
+                        parts.push(PartSpec {
+                            mode: PartMode::Add,
+                            material: Some(art_mats.stem_lower.clone()),
+                            at: [0.0; 3],
+                            kind: PartKind::Stroke {
+                                radius: r_flare,
+                                points: vec![
+                                    Vertex([r_top * cf_a, r_top * sf, 0.22 * ell_s]),
+                                    Vertex([r_mid * cf_a, r_mid * sf, -0.26 * ell_s]),
+                                    Vertex([r_foot * cf_a, r_foot * sf, z_bot]),
+                                ],
+                            },
+                        });
+                    }
+                }
+                // Slender pointed apical spire / flame finial on the top stem segment.
+                if i + 1 == n_stem && explicit_foliage_count > 0 {
+                    match self.crown_shape {
+                        TreeCrownShape::NorwaySpruce => {
+                            let spire_h = (1.55 * ell_s).clamp(0.9, 2.6);
+                            let z_top_local = 0.5 * ell_s;
+                            parts.push(PartSpec {
+                                mode: PartMode::Add,
+                                material: Some(art_mats.fol_shade.clone()),
+                                at: [0.0, 0.0, z_top_local + 0.25 * spire_h],
+                                kind: PartKind::Solid {
+                                    shape: ShapeKind::Cone {
+                                        radius: (r_vox * 2.4).max(0.42),
+                                        height: 0.70 * spire_h,
+                                        axis: Axis::Z,
+                                    },
+                                },
+                            });
+                            parts.push(PartSpec {
+                                mode: PartMode::Add,
+                                material: Some(art_mats.fol_sun.clone()),
+                                at: [0.0, 0.0, z_top_local + 0.65 * spire_h],
+                                kind: PartKind::Solid {
+                                    shape: ShapeKind::Cone {
+                                        radius: (r_vox * 1.5).max(0.28),
+                                        height: 0.55 * spire_h,
+                                        axis: Axis::Z,
+                                    },
+                                },
+                            });
+                        }
+                        TreeCrownShape::CypressFlame => {
+                            let tip_h = (1.45 * ell_s).clamp(0.8, 2.4);
+                            let z_top_local = 0.5 * ell_s;
+                            parts.push(PartSpec {
+                                mode: PartMode::Add,
+                                material: Some(art_mats.fol_mid.clone()),
+                                at: [0.0, 0.0, z_top_local + 0.25 * tip_h],
+                                kind: PartKind::Solid {
+                                    shape: ShapeKind::Ellipsoid { radii: [0.46, 0.44, 0.42 * tip_h] },
+                                },
+                            });
+                            parts.push(PartSpec {
+                                mode: PartMode::Add,
+                                material: Some(art_mats.fol_sun.clone()),
+                                at: [0.04, -0.03, z_top_local + 0.62 * tip_h],
+                                kind: PartKind::Solid {
+                                    shape: ShapeKind::Ellipsoid { radii: [0.28, 0.28, 0.36 * tip_h] },
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                let part = ShapeSpec {
+                    kind: ShapeKind::Cylinder { radius: r_vox, length: ell_s, axis: Axis::Z },
+                    pitch: self.pitch_m,
+                    supersample: 2,
+                    material: Some(seg_mat),
+                    parts,
+                    representation: Representation::Sampled,
+                };
+                (p0.to_array(), mid.to_array(), part)
             };
             let name = format!("stem-{i}");
             bones.push(BoneSpec {
                 name: name.clone(),
                 parent: (i > 0).then(|| format!("stem-{}", i - 1)),
-                head: [0.0, 0.0, z0],
-                centre: [0.0, 0.0, z_mid],
+                head,
+                centre,
                 part,
                 mass: m_seg,
             });
@@ -851,13 +1247,17 @@ impl TreeRigSpec {
         }
 
         // 2. Derived materials for graded near-field foliage and crown-loaded far-field branch tips.
-        let mut derived_materials = Vec::new();
         let mut explicit_foliage_mass_kg = 0.0;
         let mut folded_foliage_mass_kg = 0.0;
         let mut folded_foliage_clusters = 0usize;
 
-        let branch_masses_per_limb =
-            if b_count > 0 { exact_partition(self.branch_mass_kg, &vec![1.0; b_count]) } else { Vec::new() };
+        let branch_masses_per_limb = if b_count == 0 {
+            Vec::new()
+        } else if self.crown_shape == TreeCrownShape::OakBroad {
+            exact_partition(self.branch_mass_kg, &vec![1.0; b_count])
+        } else {
+            exact_partition(self.branch_mass_kg, &branch_lens)
+        };
         let foliage_masses_per_limb = if has_foliage {
             exact_partition(self.foliage_mass_kg, &vec![1.0; b_count])
         } else {
@@ -865,11 +1265,16 @@ impl TreeRigSpec {
         };
 
         // Within each branch, derive mass-consistent circular taper `r_branch_at(frac)` so
-        // `b_count · ∫_0^{len_b} ρ_branch π r_branch_at(s/len_b)² ds == self.branch_mass_kg`.
+        // `sum_b ∫_0^{len_b} ρ_branch π r_branch_at(s/len_b)² ds == self.branch_mass_kg`.
+        let total_len_b: f64 = if self.crown_shape == TreeCrownShape::OakBroad {
+            (b_count as f64) * len_b
+        } else {
+            branch_lens.iter().sum()
+        };
         let (r_branch_eff_base, r_branch_eff_tip) = if b_count > 0 && self.branch_mass_kg > 0.0 {
             let (rb0, rb1) = (self.branch_base_radius_m, self.branch_tip_radius_m);
-            let v_b_shape = (PI * len_b / 3.0) * (rb0 * rb0 + rb0 * rb1 + rb1 * rb1);
-            let alpha_b = (((self.branch_mass_kg / (b_count as f64)) / rho_branch) / v_b_shape).sqrt();
+            let v_b_shape = (PI * total_len_b / 3.0) * (rb0 * rb0 + rb0 * rb1 + rb1 * rb1);
+            let alpha_b = ((self.branch_mass_kg / rho_branch) / v_b_shape).sqrt();
             let eff0 = rb0 * alpha_b;
             let eff1 = rb1 * alpha_b;
             for (name, r_eff) in
@@ -926,7 +1331,7 @@ impl TreeRigSpec {
         }
 
         // Prepare shared crown-loaded branch-tip material when at least one cluster is folded.
-        let ell_b = if b_count > 0 { len_b / (m_bp as f64) } else { 0.0 };
+        let ell_b_0 = if b_count > 0 { branch_lens[0] / (m_bp as f64) } else { 0.0 };
         let cluster_drag_each = if b_count > 0 { self.foliage_drag_area_m2 / (b_count as f64) } else { 0.0 };
         let any_folded = has_foliage && explicit_foliage_count < b_count;
         let loaded_branch_label = format!("{} (crown-loaded)", self.branch_material);
@@ -947,7 +1352,7 @@ impl TreeRigSpec {
             let env_0 = crown_loaded_envelope(
                 m_tip_wood,
                 rho_branch,
-                ell_b,
+                ell_b_0,
                 wood_c_0,
                 m_fol_0,
                 rho_foliage,
@@ -970,9 +1375,10 @@ impl TreeRigSpec {
 
         for b in 0..b_count {
             let (sin_a, cos_a, delta, u_axis) = branch_dirs[b];
+            let wps = &branch_waypoints[b];
+            let ell_b = branch_lens[b] / (m_bp as f64);
             let par_stem = attach_stem_idx[b];
-            let z_attach = ((par_stem + 1) as f64) * ell_s;
-            let attach = Vec3::new(0.0, 0.0, z_attach);
+            let attach = wps[0];
             let e1_raw = Vec3::new(-sin_a, cos_a, 0.0);
             let e1 = e1_raw * (1.0 / e1_raw.length());
             let e2_raw = u_axis.cross(e1);
@@ -987,90 +1393,120 @@ impl TreeRigSpec {
 
             for (p, &m_wood) in seg_masses.iter().enumerate() {
                 let f0 = (p as f64) / (m_bp as f64);
-                let f_mid = (p as f64 + 0.5) / (m_bp as f64);
-                let head = attach + delta * f0;
-                let wood_centre = attach + delta * f_mid;
+                let p0 = wps[p];
+                let p1 = wps[p + 1];
+                let seg_vec = p1 - p0;
+                let seg_len = seg_vec.length().max(1.0e-6);
+                let seg_u = seg_vec * (1.0 / seg_len);
+                let head = p0;
+                let wood_centre = (p0 + p1) * 0.5;
                 let r_joint = r_branch_at(f0);
                 let parent_name =
                     if p == 0 { format!("stem-{par_stem}") } else { format!("branch-{b}-{}", p - 1) };
                 let name = format!("branch-{b}-{p}");
 
                 let fold_here = has_foliage && !is_near && p == m_bp - 1;
-                let (bone_mass, bone_centre, part_mat, vertices, inertia, drag_area, drag_centre, joint_zeta) =
-                    if fold_here {
-                        folded_foliage_mass_kg += m_fol;
-                        folded_foliage_clusters += 1;
-                        let m_tot = m_wood + m_fol;
-                        let env = crown_loaded_envelope(
-                            m_wood,
-                            rho_branch,
-                            ell_b,
-                            wood_centre,
-                            m_fol,
-                            rho_foliage,
-                            h_f,
-                            cf_cm,
-                            self.foliage_radial_drop,
-                            self.foliage_vertical_grade,
-                            u_axis,
-                            e1,
-                            e2,
-                        );
-                        let a_wood = self.drag_coefficient * 2.0 * r_joint * ell_b;
-                        let d_area = a_wood + cluster_drag_each;
-                        let c_aero = if d_area > 0.0 {
-                            ((wood_centre * a_wood + cf * cluster_drag_each) * (1.0 / d_area)).to_array()
-                        } else {
-                            env.barycentre.to_array()
-                        };
-                        // Scale `half_1` by the (≈ 1.0 ± 1 ulp) mass-partition ratio so
-                        // `loaded_branch_density * volume == m_tot` to machine precision while
-                        // preserving all six second central moments (quadrupole) of wood + graded foliage.
-                        let vol_target = m_tot / loaded_branch_density;
-                        let half_1_adj = env.half_1 * (vol_target / env.volume_m3);
-                        let verts = oriented_box_vertices_aniso(
-                            env.u_principal,
-                            e1,
-                            env.e2_principal,
-                            env.half_u,
-                            half_1_adj,
-                            env.half_2,
-                        );
-                        (
-                            m_tot,
-                            env.barycentre,
-                            loaded_branch_label.clone(),
-                            verts,
-                            env.meridian_inertia,
-                            Some(d_area),
-                            Some(c_aero),
-                            zeta_branch,
-                        )
+                let (bone_mass, bone_centre, part, inertia, drag_area, drag_centre, joint_zeta) = if fold_here
+                {
+                    folded_foliage_mass_kg += m_fol;
+                    folded_foliage_clusters += 1;
+                    let m_tot = m_wood + m_fol;
+                    let env = crown_loaded_envelope(
+                        m_wood,
+                        rho_branch,
+                        seg_len,
+                        wood_centre,
+                        m_fol,
+                        rho_foliage,
+                        h_f,
+                        cf_cm,
+                        self.foliage_radial_drop,
+                        self.foliage_vertical_grade,
+                        seg_u,
+                        e1,
+                        e2,
+                    );
+                    let a_wood = self.drag_coefficient * 2.0 * r_joint * seg_len;
+                    let d_area = a_wood + cluster_drag_each;
+                    let c_aero = if d_area > 0.0 {
+                        ((wood_centre * a_wood + cf * cluster_drag_each) * (1.0 / d_area)).to_array()
                     } else {
-                        let vol = m_wood / rho_branch;
-                        let width = (vol / ell_b).sqrt();
-                        let i_wood = m_wood * ell_b * ell_b / 12.0;
-                        let verts = oriented_box_vertices(u_axis, e1, e2, 0.5 * ell_b, 0.5 * width);
-                        (
-                            m_wood,
-                            wood_centre,
-                            self.branch_material.clone(),
-                            verts,
-                            i_wood,
-                            None,
-                            None,
-                            zeta_branch,
-                        )
+                        env.barycentre.to_array()
                     };
-
-                let part = ShapeSpec {
-                    kind: ShapeKind::Polyhedron { vertices },
-                    pitch: self.pitch_m,
-                    supersample: 2,
-                    material: Some(part_mat),
-                    parts: Vec::new(),
-                    representation: Representation::Pieces,
+                    let vol_target = m_tot / loaded_branch_density;
+                    let half_1_adj = env.half_1 * (vol_target / env.volume_m3);
+                    let verts = oriented_box_vertices_aniso(
+                        env.u_principal,
+                        e1,
+                        env.e2_principal,
+                        env.half_u,
+                        half_1_adj,
+                        env.half_2,
+                    );
+                    let part = ShapeSpec {
+                        kind: ShapeKind::Polyhedron { vertices: verts },
+                        pitch: self.pitch_m,
+                        supersample: 2,
+                        material: Some(loaded_branch_label.clone()),
+                        parts: Vec::new(),
+                        representation: Representation::Pieces,
+                    };
+                    (
+                        m_tot,
+                        env.barycentre,
+                        part,
+                        env.meridian_inertia,
+                        Some(d_area),
+                        Some(c_aero),
+                        zeta_branch,
+                    )
+                } else if self.crown_shape == TreeCrownShape::OakBroad {
+                    let vol = m_wood / rho_branch;
+                    let width = (vol / ell_b).sqrt();
+                    let i_wood = m_wood * ell_b * ell_b / 12.0;
+                    let verts = oriented_box_vertices(u_axis, e1, e2, 0.5 * ell_b, 0.5 * width);
+                    let part = ShapeSpec {
+                        kind: ShapeKind::Polyhedron { vertices: verts },
+                        pitch: self.pitch_m,
+                        supersample: 2,
+                        material: Some(self.branch_material.clone()),
+                        parts: Vec::new(),
+                        representation: Representation::Pieces,
+                    };
+                    (
+                        m_wood,
+                        attach + delta * ((p as f64 + 0.5) / (m_bp as f64)),
+                        part,
+                        i_wood,
+                        None,
+                        None,
+                        zeta_branch,
+                    )
+                } else {
+                    let vol = m_wood / rho_branch;
+                    let r_limb = (vol / (PI * seg_len)).sqrt().max(0.58 * self.pitch_m);
+                    let i_wood = m_wood * seg_len * seg_len / 12.0;
+                    let local_0 = (p0 - wood_centre).to_array();
+                    let local_1 = (p1 - wood_centre).to_array();
+                    let part = ShapeSpec {
+                        kind: ShapeKind::Sphere { radius: r_limb * 0.65 },
+                        pitch: self.pitch_m,
+                        supersample: 2,
+                        material: Some(art_mats.branch.clone()),
+                        parts: vec![PartSpec {
+                            mode: PartMode::Add,
+                            material: Some(art_mats.branch.clone()),
+                            at: [0.0; 3],
+                            kind: PartKind::Stroke {
+                                radius: r_limb,
+                                points: vec![Vertex(local_0), Vertex(local_1)],
+                            },
+                        }],
+                        representation: Representation::Sampled,
+                    };
+                    (m_wood, wood_centre, part, i_wood, None, None, zeta_branch)
                 };
+
                 bones.push(BoneSpec {
                     name: name.clone(),
                     parent: Some(parent_name),
@@ -1081,7 +1517,7 @@ impl TreeRigSpec {
                 });
                 joints.push(SwayJointSpec {
                     bone: name,
-                    length: Some(ell_b),
+                    length: Some(seg_len),
                     radius: Some(r_joint),
                     youngs_modulus: Some(e_branch),
                     drag_area,
@@ -1096,8 +1532,6 @@ impl TreeRigSpec {
                 let vol_f = m_fol / rho_foliage;
                 let w_f = (vol_f / h_f).sqrt();
                 let ell_f = (2.0 * (cf - tip).length()).clamp(MIN_SEGMENT_LENGTH_M, MAX_SEGMENT_LENGTH_M);
-                // Effective twig-and-branchlet scaffold radius keeping local cluster rocking well
-                // above the `0.05 .. 3 Hz` wind sway band (`k_f = E_fol * π r_f⁴ / (4 ℓ_f)`).
                 let r_fol_joint =
                     DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M.clamp(MIN_SECTION_RADIUS_M, MAX_SECTION_RADIUS_M);
                 let a_f = 0.5 * w_f;
@@ -1107,13 +1541,28 @@ impl TreeRigSpec {
                 let i_z = m_fol * b_z * b_z * (1.0 / 3.0 - (4.0 / 45.0) * c_r - (c_z / 3.0) * (c_z / 3.0));
                 let i_fol = i_x + i_z;
                 let name = format!("foliage-{b}");
-                let part = ShapeSpec {
-                    kind: ShapeKind::Cuboid { size: [w_f, w_f, h_f] },
-                    pitch: self.foliage_pitch_m,
-                    supersample: 2,
-                    material: Some(graded_foliage_label.clone()),
-                    parts: Vec::new(),
-                    representation: Representation::Pieces,
+                let part = if self.crown_shape == TreeCrownShape::OakBroad {
+                    ShapeSpec {
+                        kind: ShapeKind::Cuboid { size: [w_f, w_f, h_f] },
+                        pitch: self.foliage_pitch_m,
+                        supersample: 2,
+                        material: Some(graded_foliage_label.clone()),
+                        parts: Vec::new(),
+                        representation: Representation::Pieces,
+                    }
+                } else {
+                    species_foliage_part(
+                        self.crown_shape,
+                        b,
+                        b_count,
+                        w_f,
+                        h_f,
+                        self.foliage_pitch_m,
+                        u_axis,
+                        e1,
+                        tip - cf,
+                        &art_mats,
+                    )
                 };
                 bones.push(BoneSpec {
                     name: name.clone(),
@@ -1480,4 +1929,376 @@ pub fn single_material_library_tree_masses(
         (branch_cells as f64) * cell_mass,
         (canopy_cells as f64) * cell_mass,
     ))
+}
+
+struct SpeciesArtMaterials {
+    stem_lower: String,
+    stem_upper: String,
+    branch: String,
+    fol_shade: String,
+    fol_mid: String,
+    fol_sun: String,
+}
+
+fn stem_centreline_xy(crown_shape: TreeCrownShape, z_frac: f64, az_turns: f64) -> [f64; 2] {
+    let f = z_frac.clamp(0.0, 1.0);
+    match crown_shape {
+        TreeCrownShape::AlpinePine => {
+            // Bare lower trunk with gentle S-sinuosity (anchored cleanly at [0, 0] for f=0).
+            let (s, c) = sin_cos_turns(0.60 * f + az_turns);
+            let (s0, c0) = sin_cos_turns(az_turns);
+            [0.24 * (s - s0) * f, 0.18 * (c0 - c) * f]
+        }
+        TreeCrownShape::OliveGnarled => {
+            // Twisted gnarly short Mediterranean olive trunk.
+            let (s, c) = sin_cos_turns(0.45 * f + az_turns);
+            let (s0, c0) = sin_cos_turns(az_turns);
+            [0.32 * (s - s0) * f, -0.24 * (c0 - c) * f]
+        }
+        TreeCrownShape::OakBroad | TreeCrownShape::NorwaySpruce | TreeCrownShape::CypressFlame => [0.0, 0.0],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_species_art_materials(
+    crown_shape: TreeCrownShape,
+    stem_mat: &MaterialSpec,
+    branch_mat: &MaterialSpec,
+    foliage_mat: &MaterialSpec,
+    stem_label: &str,
+    branch_label: &str,
+    foliage_label: &str,
+    derived_materials: &mut Vec<MaterialSpec>,
+) -> SpeciesArtMaterials {
+    if crown_shape == TreeCrownShape::OakBroad {
+        return SpeciesArtMaterials {
+            stem_lower: stem_label.to_owned(),
+            stem_upper: stem_label.to_owned(),
+            branch: branch_label.to_owned(),
+            fol_shade: foliage_label.to_owned(),
+            fol_mid: foliage_label.to_owned(),
+            fol_sun: foliage_label.to_owned(),
+        };
+    }
+
+    let (tag, bark_lo, bark_hi, br_col, fol_lo, fol_mid_col, fol_hi) = match crown_shape {
+        TreeCrownShape::NorwaySpruce => {
+            ("spruce", "#4b3629", "#563e30", "#594235", "#153620", "#224f2d", "#356d39")
+        }
+        TreeCrownShape::AlpinePine => (
+            "pine", "#4e3a30", "#9b5a38", // Classic warm Scots pine orange-terracotta upper bark
+            "#965636", "#1c4026", "#2d5c33", "#487a42",
+        ),
+        TreeCrownShape::CypressFlame => {
+            ("cypress", "#56483e", "#5e5045", "#605246", "#14331d", "#204a29", "#326434")
+        }
+        TreeCrownShape::OliveGnarled => (
+            "olive", "#7d7569", // Silvery weathered olive trunk
+            "#867e72", "#8a8276", "#556b4e", // Deep under-sage
+            "#6f8665", // Silvery-olive canopy
+            "#97ab89", // Sunlit silvery leaf sheen
+        ),
+        TreeCrownShape::OakBroad => unreachable!(),
+    };
+
+    let push_tinted = |base: &MaterialSpec, label: String, colour: &str, out: &mut Vec<MaterialSpec>| {
+        if !out.iter().any(|m| m.label == label) {
+            let mut m = base.clone();
+            m.label = label.clone();
+            m.colour = colour.to_owned();
+            m.field = None;
+            out.push(m);
+        }
+        label
+    };
+
+    let stem_lower = if stem_label == DEFAULT_STEM_MATERIAL {
+        push_tinted(stem_mat, format!("{stem_label} ({tag} bark)"), bark_lo, derived_materials)
+    } else {
+        stem_label.to_owned()
+    };
+    let stem_upper = if stem_label == DEFAULT_STEM_MATERIAL {
+        push_tinted(stem_mat, format!("{stem_label} ({tag} upper bark)"), bark_hi, derived_materials)
+    } else {
+        stem_label.to_owned()
+    };
+    let branch = if branch_label == DEFAULT_BRANCH_MATERIAL {
+        push_tinted(branch_mat, format!("{branch_label} ({tag} limb)"), br_col, derived_materials)
+    } else {
+        branch_label.to_owned()
+    };
+
+    let fol_shade =
+        push_tinted(foliage_mat, format!("{foliage_label} ({tag} shade)"), fol_lo, derived_materials);
+    let fol_mid =
+        push_tinted(foliage_mat, format!("{foliage_label} ({tag} mid)"), fol_mid_col, derived_materials);
+    let fol_sun =
+        push_tinted(foliage_mat, format!("{foliage_label} ({tag} sunlit)"), fol_hi, derived_materials);
+    // Also ensure the base foliage label is present if expanded standalone into a void scene.
+    if !derived_materials.iter().any(|m| m.label == foliage_label) {
+        let mut base = foliage_mat.clone();
+        base.label = foliage_label.to_owned();
+        base.colour = fol_mid_col.to_owned();
+        derived_materials.push(base);
+    }
+
+    SpeciesArtMaterials { stem_lower, stem_upper, branch, fol_shade, fol_mid, fol_sun }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn species_foliage_part(
+    crown_shape: TreeCrownShape,
+    b: usize,
+    b_count: usize,
+    w_f: f64,
+    h_f: f64,
+    pitch: f64,
+    u_axis: Vec3,
+    e1: Vec3,
+    tip_local: Vec3,
+    mats: &SpeciesArtMaterials,
+) -> ShapeSpec {
+    let tier_t = if b_count <= 1 { 1.0 } else { (b as f64) / ((b_count - 1) as f64) };
+    let u_horiz = {
+        let h = Vec3::new(u_axis.x, u_axis.y, 0.0);
+        let len = h.length();
+        if len > 1e-6 { h * (1.0 / len) } else { Vec3::X }
+    };
+    let (s_b, c_b) = sin_cos_turns((b as f64) * 0.31 + 0.17);
+    let mut parts = Vec::new();
+    let min_r = (0.85 * pitch).max(0.24);
+
+    let (base_radii, primary_mat) = match crown_shape {
+        TreeCrownShape::NorwaySpruce => {
+            // Flat sweeping feathered bough pad: deep inner shade anchored on branch tip + outer sunlit tips.
+            let rx = (0.72 * w_f * (1.15 - 0.35 * tier_t)).max(min_r * 1.6);
+            let ry = (0.58 * w_f * (1.10 - 0.30 * tier_t)).max(min_r * 1.4);
+            let rz = (0.38 * h_f).max(min_r);
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: (tip_local + Vec3::new(0.0, 0.0, -0.10 * rz)).to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.78 * rx, 0.72 * ry, 0.88 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (u_horiz * (0.45 * rx) + e1 * (0.28 * ry * s_b) + Vec3::new(0.0, 0.0, 0.32 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.58 * rx, 0.48 * ry, 0.65 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (u_horiz * (0.35 * rx) - e1 * (0.32 * ry * c_b) + Vec3::new(0.0, 0.0, 0.22 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.50 * rx, 0.44 * ry, 0.60 * rz] },
+                },
+            });
+            ([rx, ry, rz], mats.fol_mid.clone())
+        }
+        TreeCrownShape::AlpinePine => {
+            // Scots pine: broad, flat, asymmetric layered umbrella foliage pads.
+            let rx = (0.95 * w_f).max(min_r * 2.0);
+            let ry = (0.82 * w_f).max(min_r * 1.8);
+            let rz = (0.36 * h_f).max(min_r);
+            // Underside shaded belly directly engulfing branch tip (`zero floating`).
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: (tip_local - Vec3::new(0.0, 0.0, 0.08 * rz)).to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.75 * rx, 0.72 * ry, 0.85 * rz] },
+                },
+            });
+            // Asymmetric sunlit upper umbrella plate & offset secondary crown pad.
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (u_horiz * (0.22 * rx) + e1 * (0.18 * ry * s_b) + Vec3::new(0.0, 0.0, 0.55 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.85 * rx, 0.74 * ry, 0.70 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (e1 * (-0.42 * ry * c_b) + u_horiz * (-0.12 * rx) + Vec3::new(0.0, 0.0, 0.35 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.62 * rx, 0.55 * ry, 0.62 * rz] },
+                },
+            });
+            ([rx, ry, rz], mats.fol_mid.clone())
+        }
+        TreeCrownShape::CypressFlame => {
+            // Ruffled, staggered flame clusters (never a geometric cone).
+            let rx = (0.44 * w_f * (1.12 - 0.35 * tier_t)).max(min_r * 1.3);
+            let ry = (0.42 * w_f * (1.12 - 0.35 * tier_t)).max(min_r * 1.3);
+            let rz = (0.68 * h_f).max(min_r * 1.8);
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: tip_local.to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.88 * rx, 0.88 * ry, 0.90 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_mid.clone()),
+                at: (u_horiz * (0.34 * rx) + e1 * (0.28 * ry * s_b) + Vec3::new(0.0, 0.0, 0.25 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.68 * rx, 0.64 * ry, 0.72 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (u_horiz * (0.46 * rx) - e1 * (0.25 * ry * c_b) + Vec3::new(0.0, 0.0, 0.45 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.55 * rx, 0.52 * ry, 0.62 * rz] },
+                },
+            });
+            ([rx, ry, rz], mats.fol_mid.clone())
+        }
+        TreeCrownShape::OliveGnarled => {
+            // Airy, multi-lobed silvery-sage foliage cloud with light pockets between sub-clouds.
+            let rx = (0.76 * w_f).max(min_r * 1.6);
+            let ry = (0.70 * w_f).max(min_r * 1.5);
+            let rz = (0.46 * h_f).max(min_r * 1.2);
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: tip_local.to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.65 * rx, 0.65 * ry, 0.78 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_mid.clone()),
+                at: (u_horiz * (0.48 * rx) + e1 * (0.42 * ry * s_b) + Vec3::new(0.0, 0.0, 0.26 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.58 * rx, 0.54 * ry, 0.70 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_sun.clone()),
+                at: (u_horiz * (0.20 * rx) - e1 * (0.50 * ry * c_b) + Vec3::new(0.0, 0.0, 0.50 * rz))
+                    .to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.52 * rx, 0.50 * ry, 0.62 * rz] },
+                },
+            });
+            ([0.74 * rx, 0.70 * ry, 0.85 * rz], mats.fol_mid.clone())
+        }
+        TreeCrownShape::OakBroad => unreachable!(),
+    };
+
+    ShapeSpec {
+        kind: ShapeKind::Ellipsoid { radii: base_radii },
+        pitch,
+        supersample: 2,
+        material: Some(primary_mat),
+        parts,
+        representation: Representation::Sampled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodySpec, SceneSpec};
+
+    #[test]
+    fn tree_crown_shapes_generate_valid_rigs_and_expand_from_bodyspec() {
+        let oak_default = TreeRigSpec::sway_oak();
+        assert_eq!(oak_default.crown_shape, TreeCrownShape::OakBroad);
+
+        for (label, spec) in [
+            ("oak", TreeRigSpec::sway_oak()),
+            ("pine", TreeRigSpec::alpine_pine()),
+            ("spruce", TreeRigSpec::norway_spruce()),
+            ("cypress", TreeRigSpec::cypress_flame()),
+            ("olive", TreeRigSpec::olive_gnarled()),
+        ] {
+            let built = spec.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(!built.rig.bones.is_empty(), "{label} should emit bones");
+            assert!(!built.materials.is_empty(), "{label} should emit materials");
+
+            if spec.crown_shape != TreeCrownShape::OakBroad {
+                // Visible root buttress flares on stem-0.
+                let stem0 = built.rig.bones.iter().find(|b| b.name == "stem-0").expect("stem-0");
+                assert!(
+                    stem0.part.parts.len() >= 4,
+                    "{label}: expected >= 4 root buttress flare parts on stem-0, got {}",
+                    stem0.part.parts.len()
+                );
+
+                // Multi-tone foliage + zero floating foliage: every foliage bone contains its attach `head` (tip).
+                let fol_bones: Vec<&BoneSpec> =
+                    built.rig.bones.iter().filter(|b| b.name.starts_with("foliage-")).collect();
+                assert!(!fol_bones.is_empty(), "{label}: expected explicit foliage bones");
+                for fb in &fol_bones {
+                    let palette = fb.part.palette();
+                    assert!(
+                        palette.len() >= 3,
+                        "{label} `{}`: expected multi-tone foliage palette (>=3 tones), got {palette:?}",
+                        fb.name
+                    );
+                    let local_bounds = fb.part.validate(&fb.name).map(|()| fb.part.kind.clone());
+                    assert!(local_bounds.is_ok());
+                    let tip_rel = Vec3::from_array(fb.head) - Vec3::from_array(fb.centre);
+                    assert!(
+                        tip_rel.length() < 0.85,
+                        "{label} `{}`: foliage detached from branch tip (|tip-cf| = {:.3} m)",
+                        fb.name,
+                        tip_rel.length()
+                    );
+                    // Voxelise to prove bone + multi-tone parts succeed under `ShapeSpec::tree`.
+                    let vox = fb.part.tree(fb.mass, &built.materials).expect("voxelise art foliage");
+                    assert!(!vox.leaves.is_empty(), "{label} `{}` produced empty VoxTree", fb.name);
+                }
+                let stem0_vox =
+                    stem0.part.tree(stem0.mass, &built.materials).expect("voxelise buttressed stem-0");
+                assert!(!stem0_vox.leaves.is_empty());
+            }
+
+            let body = BodySpec::tree(label, spec.clone(), [5.0, 4.0, 0.0]);
+            let mut scene = crate::dev::void();
+            scene.bodies.push(body);
+            // Expanding via SceneSpec::from_ron (towerless showcase scene) populates rig + materials.
+            let ron_text = scene.to_ron();
+            let parsed = SceneSpec::from_ron(&ron_text).expect("parse and expand tree scene RON");
+            assert!(parsed.bodies[0].rig.is_some(), "{label}: tree did not expand into rig");
+            assert!(
+                crate::materials::find(&parsed.materials, &spec.foliage_material).is_some(),
+                "{label}: expanded materials missing {}",
+                spec.foliage_material
+            );
+            parsed.validate().unwrap_or_else(|e| panic!("{label} scene invalid: {e}"));
+        }
+
+        // Schema unit check across the entire SceneSpec including BodySpec::tree & TreeRigSpec.
+        let schema = SceneSpec::schema();
+        assert_eq!(crate::paths::fields_without_a_unit(&schema), Vec::<String>::new());
+
+        let direct_body = BodySpec::tree("pine-direct", TreeRigSpec::alpine_pine(), [0.0; 3]);
+        let mut s = crate::dev::void();
+        s.bodies.push(direct_body);
+        assert!(s.bodies[0].rig.is_none());
+        let resolved = s.resolved().expect("resolved expands tree");
+        assert!(resolved.bodies[0].rig.is_some());
+    }
 }
