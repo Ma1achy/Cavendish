@@ -13,7 +13,7 @@ use cav_engine::world::{CutMemory, Streaming};
 use cav_gpu::Gpu;
 use cav_render::{PaneTarget, Renderer};
 use cav_sim::world::clipmap::Seams;
-use cav_sim::world::lod_view::{LodFrame, WorldOverlay};
+use cav_sim::world::lod_view::LodFrame;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
 fn settle_streaming(streaming: &mut Streaming, spec: &SceneSpec, view: &ViewSpec) {
@@ -38,18 +38,6 @@ fn streamed(spec: &SceneSpec, view: &ViewSpec) -> Streaming {
     let mut streaming = Streaming::default();
     settle_streaming(&mut streaming, spec, view);
     streaming
-}
-
-/// The view: over the near field's edge, looking down at 40°, the world tinted by level.
-fn view_at(spec: &SceneSpec, x: f64, seams: Seams) -> ViewSpec {
-    let mut v = ViewSpec::framing(spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
-    v.target = [x, 0.0, 0.0];
-    v.yaw = 200.0;
-    v.pitch = 40.0;
-    v.distance = 70.0;
-    v.seams = seams;
-    v.overlay.world = WorldOverlay::Level;
-    v
 }
 
 /// The pictures of `n` frames at `views(f)` using `use_cut = true`, drawn as a window draws them,
@@ -172,12 +160,19 @@ fn gpu_a_still_camera_draws_the_same_frame() {
     // Z-fighting & temporal stability (`M7`, `I2`): with the camera still, every frame is the exact
     // same picture for both `Seams::Off` and `Seams::Dither`. Single-variable failing control:
     // `plant_temporal_morph_jitter = true` on `Seams::Dither` causes consecutive still frames to
-    // differ. Settle `Streaming` once at the still camera and reuse its resident cut across all
-    // three arms so debug runtime stays well under 60 s.
+    // differ. Settle `Streaming` once at an isometric `150 m` view (where `L1`/`L2` buildings sit
+    // inside the active CDLOD morph band) and reuse its resident cut across all three arms so debug
+    // runtime stays well under 60 s.
     let gpu = Gpu::new().expect("a GPU");
     let mut spec = cav_sim::load("town").expect("town");
     spec.array.towers.clear();
-    let base_view = view_at(&spec, 10.0, Seams::Dither);
+    let still_view = |seams: Seams| {
+        let mut v = ViewSpec::framing(&spec, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        v.distance = 150.0;
+        v.seams = seams;
+        v
+    };
+    let base_view = still_view(Seams::Dither);
     let mut streaming = Streaming::default();
     streaming.use_cut = true;
     settle_streaming(&mut streaming, &spec, &base_view);
@@ -186,13 +181,13 @@ fn gpu_a_still_camera_draws_the_same_frame() {
     let render_arm = |seams: Seams, jitter: bool| -> Vec<Vec<u8>> {
         let renderer = Renderer::new(&gpu);
         renderer.world_parts().1.lock().unwrap().plant_temporal_morph_jitter = jitter;
-        let v = view_at(&spec, 10.0, seams);
+        let v = still_view(seams);
         let lod = LodFrame {
             cut: streaming.cut_list(0).map(<[_]>::to_vec),
             handover: streaming.cut_handover(0),
             ..Default::default()
         };
-        let draw_once = || {
+        let draw_once = |complete: bool| {
             let frame = cav_render::Frame {
                 scene: &spec,
                 view: &v,
@@ -204,11 +199,15 @@ fn gpu_a_still_camera_draws_the_same_frame() {
                 world: streaming.frame(),
                 lod: Some(&lod),
             };
-            renderer.draw_complete(&gpu, &target, frame).unwrap();
+            if complete {
+                renderer.draw_complete(&gpu, &target, frame).unwrap();
+            } else {
+                renderer.draw(&gpu, &target, frame).unwrap();
+            }
             gpu.read_rgba8(target.texture()).unwrap()
         };
-        let _ = draw_once();
-        (0..6).map(|_| draw_once()).collect()
+        let _ = draw_once(true);
+        (0..6).map(|_| draw_once(false)).collect()
     };
     for seams in [Seams::Off, Seams::Dither] {
         let pictures = render_arm(seams, false);
@@ -547,7 +546,11 @@ fn gpu_no_lines_at_the_bricks_edges_grazing() {
         for c in pic.chunks(4) {
             *counts.entry([c[0], c[1], c[2]]).or_insert(0usize) += 1;
         }
-        let (top, _) = counts.into_iter().filter(|(c, _)| *c != sky).max_by_key(|(_, n)| *n).unwrap();
+        let (top, _) = counts
+            .into_iter()
+            .filter(|(c, _)| *c != sky)
+            .max_by_key(|(_, n)| *n)
+            .expect("SurfaceArena must draw non-sky ground pixels on z=-0.3 flat ground");
         let (w, h) = (480usize, 270usize);
         let is_sky = |i: usize| [pic[4 * i], pic[4 * i + 1], pic[4 * i + 2]] == sky;
         let beside_sky = |i: usize| {

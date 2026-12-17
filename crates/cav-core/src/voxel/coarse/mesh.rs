@@ -2308,12 +2308,13 @@ fn piece_table() -> &'static [Pieces; 256] {
     })
 }
 
-/// One crossing of the surface with a grid edge: its parameter `t ∈ [0, 1]` along the edge and unit
-/// outward normal.
+/// One crossing of the surface with a grid edge: its parameter `t ∈ [0, 1]` along the edge, unit
+/// outward shading normal, and sharp plateau-to-air wall sign (`-1`, `0`, or `+1`).
 #[derive(Clone, Copy)]
 struct Crossing {
     t: f64,
     normal: [f64; 3],
+    wall_dir: i8,
 }
 
 /// What one dual cell holds: where its first vertex is and its sign pattern.
@@ -2465,6 +2466,65 @@ impl Mesher {
         for (s, &f) in self.inside.iter_mut().zip(&self.fraction) {
             *s = u8::from(f >= DRAW_FRACTION);
         }
+        if self.exact_columns {
+            // Promote partial-thickness slab cliff cells (`wx, wy, wz ∈ 1..WINDOW - 1`) whose raw
+            // product fraction `x_fill * z_fill` fell below `0.5` only because the transverse slab
+            // thickness `f_in ∈ [0.5, 1)` scaled `x_fill >= 0.5` down (`f >= 0.5 * f_in`), verified by
+            // an empty outside column across `perp ± 1`. Reads only immutable `self.fraction` within
+            // `±1` offsets (`0..WINDOW`), so it never cascades and is bit-identical across brick faces.
+            let iso = f64::from(DRAW_FRACTION);
+            const EDGE: f64 = 1e-3;
+            let stride = [1usize, WINDOW, WINDOW * WINDOW];
+            let mut promote = Vec::new();
+            for wz in 1..WINDOW - 1 {
+                for wy in 1..WINDOW - 1 {
+                    let row_base = WINDOW * (wy + WINDOW * wz);
+                    for wx in 1..WINDOW - 1 {
+                        let idx = row_base + wx;
+                        if self.inside[idx] != 0 {
+                            continue;
+                        }
+                        let f = f64::from(self.fraction[idx]);
+                        if f <= EDGE {
+                            continue;
+                        }
+                        let mut hit = false;
+                        'axes: for axis in 0..3 {
+                            let st = stride[axis];
+                            let (b_ax, c_ax) = ((axis + 1) % 3, (axis + 2) % 3);
+                            let (bst, cst) = (stride[b_ax], stride[c_ax]);
+                            for (in_idx, out_idx) in [(idx - st, idx + st), (idx + st, idx - st)] {
+                                let f_in = f64::from(self.fraction[in_idx]);
+                                let f_out = f64::from(self.fraction[out_idx]);
+                                if !(iso..1.0 - EDGE).contains(&f_in) || f_out > EDGE || f < iso * f_in {
+                                    continue;
+                                }
+                                // All 4 perpendicular neighbours of `out_idx` must be empty air (`2D` cliff
+                                // plane), and `in_idx` must itself face air on at least one perpendicular side.
+                                let out_plane_empty = f64::from(self.fraction[out_idx - bst]) <= EDGE
+                                    && f64::from(self.fraction[out_idx + bst]) <= EDGE
+                                    && f64::from(self.fraction[out_idx - cst]) <= EDGE
+                                    && f64::from(self.fraction[out_idx + cst]) <= EDGE;
+                                let in_slab_surface = f64::from(self.fraction[in_idx - bst]) <= EDGE
+                                    || f64::from(self.fraction[in_idx + bst]) <= EDGE
+                                    || f64::from(self.fraction[in_idx - cst]) <= EDGE
+                                    || f64::from(self.fraction[in_idx + cst]) <= EDGE;
+                                if out_plane_empty && in_slab_surface {
+                                    hit = true;
+                                    break 'axes;
+                                }
+                            }
+                        }
+                        if hit {
+                            promote.push(idx);
+                        }
+                    }
+                }
+            }
+            for idx in promote {
+                self.inside[idx] = 1;
+            }
+        }
         for (r, state) in self.row_state.iter_mut().enumerate() {
             let row = &self.inside[r * WINDOW..(r + 1) * WINDOW];
             let n: usize = row.iter().map(|&v| usize::from(v)).sum();
@@ -2543,7 +2603,10 @@ impl Mesher {
         }
         let mut q1 = q;
         q1[axis] += 1;
-        let at = |s: &Self, q: [usize; 3]| f64::from(s.fraction[q[0] + WINDOW * (q[1] + WINDOW * q[2])]);
+        let idx0 = q[0] + WINDOW * (q[1] + WINDOW * q[2]);
+        let idx1 = q1[0] + WINDOW * (q1[1] + WINDOW * q1[2]);
+        let (in0, in1) = (self.inside[idx0] != 0, self.inside[idx1] != 0);
+        let at = |s: &Self, p: [usize; 3]| f64::from(s.fraction[p[0] + WINDOW * (p[1] + WINDOW * p[2])]);
         let (f0, f1) = (at(self, q), at(self, q1));
         let iso = f64::from(DRAW_FRACTION);
         const CROSSING_EPS: f64 = 3.0e-3;
@@ -2553,6 +2616,7 @@ impl Mesher {
         // matter in it says where the surface is (exact for a plane at any tilt: a cell's fraction is
         // its footprint's mean height); otherwise the linear crossing of the fraction (off by up to
         // 0.086 cell for a plane) stands.
+        let mut wall_dir = 0i8;
         if self.exact_columns {
             let step = |k: i32| {
                 let mut r = q;
@@ -2561,13 +2625,154 @@ impl Mesher {
             };
             let (a, b) = (step(-1), step(2));
             const EDGE: f64 = 1e-3;
+            let is_cliff_out = |s: &Self, in_k: i32, out_k: i32| -> bool {
+                let in_c = q[axis] as i32 + in_k;
+                let out_c = q[axis] as i32 + out_k;
+                if !(0..WINDOW as i32).contains(&in_c) || !(0..WINDOW as i32).contains(&out_c) {
+                    return false;
+                }
+                let (b_ax, c_ax) = ((axis + 1) % 3, (axis + 2) % 3);
+                if !(1..WINDOW - 1).contains(&q[b_ax]) || !(1..WINDOW - 1).contains(&q[c_ax]) {
+                    return false;
+                }
+                let (mut r_in, mut r_out) = (q, q);
+                r_in[axis] = in_c as usize;
+                r_out[axis] = out_c as usize;
+                if at(s, r_out) > EDGE {
+                    return false;
+                }
+                for p_ax in [b_ax, c_ax] {
+                    let (mut r_lo, mut r_hi) = (r_out, r_out);
+                    r_lo[p_ax] -= 1;
+                    r_hi[p_ax] += 1;
+                    if at(s, r_lo) > EDGE || at(s, r_hi) > EDGE {
+                        return false;
+                    }
+                }
+                let back_c = in_c - (out_k - in_k).signum();
+                [b_ax, c_ax].into_iter().any(|p_ax| {
+                    [-1_i32, 1].into_iter().any(|dp| {
+                        let mut p_in = r_in;
+                        p_in[p_ax] = (p_in[p_ax] as i32 + dp) as usize;
+                        if at(s, p_in) > EDGE {
+                            return false;
+                        }
+                        if (0..WINDOW as i32).contains(&back_c) {
+                            let mut p_back = p_in;
+                            p_back[axis] = back_c as usize;
+                            at(s, p_back) <= EDGE
+                        } else {
+                            true
+                        }
+                    })
+                })
+            };
+            let promoted_slab_frac = |s: &Self, cell_q: [usize; 3]| -> Option<f64> {
+                let mut best = None::<f64>;
+                for h_axis in 0..3 {
+                    if h_axis == axis || !(1..WINDOW - 1).contains(&cell_q[h_axis]) {
+                        continue;
+                    }
+                    let (mut q_lo, mut q_hi) = (cell_q, cell_q);
+                    q_lo[h_axis] -= 1;
+                    q_hi[h_axis] += 1;
+                    let (flo, fhi) = (at(s, q_lo), at(s, q_hi));
+                    if flo <= EDGE && fhi >= iso {
+                        best = Some(best.map_or(fhi, |cur| cur.max(fhi)));
+                    } else if fhi <= EDGE && flo >= iso {
+                        best = Some(best.map_or(flo, |cur| cur.max(flo)));
+                    }
+                }
+                best
+            };
             let sum = a + f0 + f1 + b;
-            if f0 >= iso && a >= 1.0 - EDGE && b <= EDGE {
+            if in0 && f0 >= iso && a >= 1.0 - EDGE && b <= EDGE {
                 // Matter below: its surface is `sum` above the start of cell `q − 1`; `t` from `q`'s centre.
                 t = clamp_t(sum - 1.5);
-            } else if f0 < iso && a <= EDGE && b >= 1.0 - EDGE {
+                if axis != 2 && (a - f0).abs() <= 0.05 && is_cliff_out(self, 0, 2) {
+                    wall_dir = 1;
+                }
+            } else if in1 && f1 >= iso && a <= EDGE && b >= 1.0 - EDGE {
                 // Matter above: the surface is `sum` below the end of cell `q + 2`.
                 t = clamp_t(2.5 - sum);
+                if axis != 2 && (b - f1).abs() <= 0.05 && is_cliff_out(self, 1, -1) {
+                    wall_dir = -1;
+                }
+            } else if in0
+                && f0 >= iso
+                && f0 < 1.0 - EDGE
+                && (iso..1.0 - EDGE).contains(&a)
+                && b <= EDGE
+                && is_cliff_out(self, 0, 2)
+            {
+                // Partial-thickness slab (`a, f0 ∈ [0.5, 1)`) ending at a cliff wall (`q + 2` empty
+                // across the perpendicular 2D plane): conservation of matter across `(q, q1)` normalised
+                // by slab thickness `a` places the wall whether `q` or `q1` holds the cut face.
+                t = if (a - f0).abs() <= 0.25 * a || f1 <= EDGE {
+                    clamp_t((f0 + f1 + b) / a - 0.5)
+                } else {
+                    clamp_t(0.5 + (f1 + b) / f0)
+                };
+                wall_dir = 2;
+            } else if in1
+                && f1 >= iso
+                && f1 < 1.0 - EDGE
+                && (iso..1.0 - EDGE).contains(&b)
+                && a <= EDGE
+                && is_cliff_out(self, 1, -1)
+            {
+                t = if (b - f1).abs() <= 0.25 * b || f0 <= EDGE {
+                    clamp_t(1.5 - (a + f0 + f1) / b)
+                } else {
+                    clamp_t(0.5 - (a + f0) / f1)
+                };
+                wall_dir = -2;
+            } else if in0
+                && f0 >= iso
+                && f0 < 1.0 - EDGE
+                && f1 > EDGE
+                && b <= EDGE
+                && is_cliff_out(self, 0, 2)
+            {
+                // Step-down from a thick structure (`a >= 1`) onto a 1-cell partial terrace `q` (`f1 > 0`).
+                t = clamp_t(0.5 + (f1 + b) / f0);
+                wall_dir = 2;
+            } else if in1
+                && f1 >= iso
+                && f1 < 1.0 - EDGE
+                && f0 > EDGE
+                && a <= EDGE
+                && is_cliff_out(self, 1, -1)
+            {
+                t = clamp_t(0.5 - (a + f0) / f1);
+                wall_dir = -2;
+            } else if in0
+                && f0 < iso
+                && (iso..1.0 - EDGE).contains(&a)
+                && f1 <= EDGE
+                && is_cliff_out(self, -1, 1)
+            {
+                // Promoted partial-thickness cliff cell `q` (`f0 >= 0.5 * a`, `q1` outside the cliff).
+                t = clamp_t((f0 + f1) / a - 0.5);
+                wall_dir = 2;
+            } else if in1
+                && f1 < iso
+                && (iso..1.0 - EDGE).contains(&b)
+                && f0 <= EDGE
+                && is_cliff_out(self, 2, 0)
+            {
+                // Promoted partial-thickness cliff cell `q1` (`f1 >= 0.5 * b`, `q` outside the cliff).
+                t = clamp_t(1.5 - (f0 + f1) / b);
+                wall_dir = -2;
+            } else if in0 && f0 < iso {
+                if let Some(f_slab) = promoted_slab_frac(self, q) {
+                    t = clamp_t((iso - f_slab) / (f1 - f_slab));
+                }
+            } else if in1
+                && f1 < iso
+                && let Some(f_slab) = promoted_slab_frac(self, q1)
+            {
+                t = clamp_t((iso - f0) / (f_slab - f0));
             }
         }
         let (g0, g1) = (self.gradient(q), self.gradient(q1));
@@ -2579,10 +2784,10 @@ impl Mesher {
         } else {
             // A flat neighbourhood (a one-cell sheet): across the edge, from the inside end.
             let mut n = [0.0; 3];
-            n[axis] = if f0 >= f64::from(DRAW_FRACTION) { 1.0 } else { -1.0 };
+            n[axis] = if in0 { 1.0 } else { -1.0 };
             n
         };
-        let c = Crossing { t, normal };
+        let c = Crossing { t, normal, wall_dir };
         self.edge_slot[i] = self.crossings.len() as u32;
         self.edge_keys.push(i as u32);
         self.crossings.push(c);
@@ -2650,7 +2855,12 @@ impl Mesher {
         colours: &[[u8; 3]],
     ) -> SurfaceVertex {
         let mut points = [([0.0f64; 3], [0.0f64; 3]); 12];
+        let mut edge_axes = [0usize; 12];
+        let mut edge_walls = [0i8; 12];
+        let mut axes_mask = 0u8;
+        let mut wall_mask = 0u8;
         let mut count = 0;
+        let mut partial_wall = false;
         #[allow(clippy::needless_range_loop)]
         for e in 0..12 {
             if pieces.of_edge[e] != piece {
@@ -2663,6 +2873,15 @@ impl Mesher {
             let mut local = [0, 1, 2].map(|a| 0.5 + o[a] as f64);
             local[axis] += c.t;
             points[count] = (local, c.normal);
+            edge_axes[count] = axis;
+            edge_walls[count] = c.wall_dir.signum();
+            axes_mask |= 1u8 << axis;
+            if c.wall_dir != 0 {
+                wall_mask |= 1u8 << axis;
+                if c.wall_dir.abs() == 2 {
+                    partial_wall = true;
+                }
+            }
             count += 1;
         }
         let points = &points[..count];
@@ -2682,19 +2901,68 @@ impl Mesher {
         let mut local_pos = mass_point;
         let mut flags = 0;
         let inside_cell = |x: [f64; 3]| (0..3).all(|a| (0.5..=1.5).contains(&x[a]));
-        // A feature: the crossings' normals disagree by more than `FEATURE_COS`.
-        let feature =
-            points.iter().any(|(_, pn)| pn[0] * mean[0] + pn[1] * mean[1] + pn[2] * mean[2] < FEATURE_COS);
-        if feature {
-            let x = minimise(points, mass_point);
-            // A solution outside the dual cell means the planes disagree too much to name one point (a
-            // thin, strongly curved piece): keep the mass point, which is always inside. Inset accepted
-            // feature points by `2e-2` cell from the dual cell walls so adjacent dual cells across a
-            // grid-aligned sharp edge never collapse onto a zero-area duplicate boundary triangle.
-            if inside_cell(x) {
-                const FEATURE_INSET: f64 = 2.0e-2;
-                local_pos = x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET));
-                flags |= FLAG_FEATURE;
+        let mut min_pair_dot = 1.0f64;
+        for i in 0..count {
+            for j in (i + 1)..count {
+                let (_, ni) = points[i];
+                let (_, nj) = points[j];
+                min_pair_dot = min_pair_dot.min(ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2]);
+            }
+        }
+        // Partial-slab cliff crossings (`partial_wall`, `|wall_dir| == 2`) cannot occur on any single
+        // tilted half-space plane; full-column cliffs (`|wall_dir| == 1`) additionally require
+        // `min_pair_dot < 0.92` (`> 23°` normal disagreement) so steep smooth planes stay untouched.
+        if wall_mask != 0 && (partial_wall || min_pair_dot < 0.92) {
+            if axes_mask.count_ones() >= 2 {
+                // Sharp multi-axis slab/box edge or corner: solve the QEF with uncontaminated wall planes
+                // so 3×3×3 Sobel corner blur cannot bevel 90° slab rims inward by half a cell.
+                let mut qef_points = [([0.0f64; 3], [0.0f64; 3]); 12];
+                for idx in 0..count {
+                    let (pos, mut pn) = points[idx];
+                    let w_dir = edge_walls[idx];
+                    if w_dir != 0 {
+                        pn = [0.0; 3];
+                        pn[edge_axes[idx]] = f64::from(w_dir);
+                    } else {
+                        for (a, pn_a) in pn.iter_mut().enumerate() {
+                            if (wall_mask >> a) & 1 != 0 {
+                                *pn_a = 0.0;
+                            }
+                        }
+                        let plen = (pn[0] * pn[0] + pn[1] * pn[1] + pn[2] * pn[2]).sqrt();
+                        if plen > 1e-9 {
+                            pn = pn.map(|v| v / plen);
+                        } else {
+                            pn = points[idx].1;
+                        }
+                    }
+                    qef_points[idx] = (pos, pn);
+                }
+                let x = minimise(&qef_points[..count], mass_point);
+                if x.iter().all(|c| (0.45..=1.55).contains(c)) {
+                    const FEATURE_INSET: f64 = 2.0e-2;
+                    local_pos = x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET));
+                    flags |= FLAG_FEATURE;
+                }
+            }
+            // When `axes_mask.count_ones() == 1`, all crossings lie on a single flat cliff wall, so
+            // `mass_point` sits on the wall plane without top/bottom Sobel tilt forming an outward beak.
+        } else {
+            // A feature: the crossings' normals disagree by more than `FEATURE_COS`.
+            let feature = points
+                .iter()
+                .any(|(_, pn)| pn[0] * mean[0] + pn[1] * mean[1] + pn[2] * mean[2] < FEATURE_COS);
+            if feature {
+                let x = minimise(points, mass_point);
+                // A solution outside the dual cell means the planes disagree too much to name one point (a
+                // thin, strongly curved piece): keep the mass point, which is always inside. Inset accepted
+                // feature points by `2e-2` cell from the dual cell walls so adjacent dual cells across a
+                // grid-aligned sharp edge never collapse onto a zero-area duplicate boundary triangle.
+                if inside_cell(x) {
+                    const FEATURE_INSET: f64 = 2.0e-2;
+                    local_pos = x.map(|c| c.clamp(0.5 + FEATURE_INSET, 1.5 - FEATURE_INSET));
+                    flags |= FLAG_FEATURE;
+                }
             }
         }
         // The mass-majority material of the inside corners.

@@ -1290,3 +1290,50 @@ fn lt6_two_to_one_step_and_staircase_corner_are_watertight_and_single_variable_c
         assert!(nz > 0.4, "ear-clipped stitch triangle folded (nz = {nz}): {tri:?}");
     }
 }
+
+#[test]
+fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bevels_inward() {
+    // Partial-thickness horizontal terrain slabs terminating at a sub-cell vertical cliff wall
+    // (`x_wall = 24.50` half-cell cliff as on `town` L3 / `stress-1e10` L4, and `x_wall = 18.75`
+    // three-quarter-cell cliff where `0.75 * 0.625 = 0.46875 < 0.50` as on `stress-1e10` L5):
+    // `exact_columns = true` places the top-rim vertices within `0.025` cell of `x_wall` with zero
+    // slivers `< 1e-4 cell²`, whereas `exact_columns = false` (single-variable failing control)
+    // bevels the rim inward by `> 0.35` cell.
+    for x_wall in [24.50f64, 18.75f64] {
+        let slab = field(3, ChunkKey::new(0, 0, 0), &|p| {
+            p[0] <= x_wall && (4.0..28.0).contains(&p[1]) && (14.0625..15.625).contains(&p[2])
+        });
+        let exact = mesh_alone(&slab);
+        let mut rough_mesher = Mesher::new();
+        rough_mesher.exact_columns = false;
+        let rough = rough_mesher.mesh(&Neighbourhood::alone(&slab), &COLOURS);
+
+        let max_rim_x = |m: &SurfaceMesh| -> f64 {
+            m.vertices
+                .iter()
+                .filter(|v| (8.0..24.0).contains(&v.position[1]) && v.position[2] > 15.0)
+                .map(|v| f64::from(v.position[0]))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let exact_x = max_rim_x(&exact);
+        let rough_x = max_rim_x(&rough);
+        let exact_err = (x_wall - exact_x).abs();
+        let rough_shortfall = x_wall - rough_x;
+        assert!(
+            exact_err <= 0.025,
+            "x_wall={x_wall}: partial-slab cliff rim missed wall by {exact_err:.4} cell (got {exact_x:.4})"
+        );
+        assert!(
+            rough_shortfall > 0.35,
+            "control (x_wall={x_wall}): exact_columns=false must bevel partial-slab cliff inward by > 0.35 cell (got {rough_shortfall:.4})"
+        );
+        for tri in exact.indices.as_chunks::<3>().0 {
+            let area = super::triangle_area(
+                exact.vertices[tri[0] as usize].position,
+                exact.vertices[tri[1] as usize].position,
+                exact.vertices[tri[2] as usize].position,
+            );
+            assert!(area >= super::SLIVER_AREA_CELL2, "x_wall={x_wall}: sliver triangle area {area}");
+        }
+    }
+}

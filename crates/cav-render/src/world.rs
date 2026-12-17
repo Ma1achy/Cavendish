@@ -126,9 +126,9 @@ pub const MAX_WORLD_QUADS: usize = MAX_WORLD_VERTICES / 2;
 /// Initial smooth coarse surface vertex capacity (`65,536 * 44 B = 2.75 MiB`), grown by `2×` on
 /// demand up to [`MAX_SURFACE_VERTICES`].
 pub const INITIAL_SURFACE_VERTICES: usize = 65_536;
-/// Maximum smooth coarse surface vertex capacity (`2,097,152 * 44 B = 88 MiB <= 128 MiB` WebGPU
-/// storage binding limit).
-pub const MAX_SURFACE_VERTICES: usize = 2 << 20;
+/// Maximum smooth coarse surface vertex capacity (`3,047,424 * 44 B = 127.875 MiB <= 128 MiB`
+/// WebGPU storage binding limit; `744` `4,096`-vertex buddy blocks).
+pub const MAX_SURFACE_VERTICES: usize = 744 * 4096;
 /// Initial smooth coarse surface index capacity (`393,216 * 4 B = 1.5 MiB`), grown by `2×` on
 /// demand up to [`MAX_SURFACE_INDICES`].
 pub const INITIAL_SURFACE_INDICES: usize = 393_216;
@@ -138,6 +138,10 @@ pub const MAX_SURFACE_INDICES: usize = 12 << 20;
 /// Bytes per GPU-packed smooth surface vertex (`11 * u32 = 44 B`).
 const SURFACE_VERTEX_BYTES: usize = cav_core::voxel::coarse::mesh::GPU_PACKED_WORDS * 4;
 const _: () = assert!(SURFACE_VERTEX_BYTES == 44, "GPU_PACKED_WORDS is 11 u32 words (44 B)");
+const _: () = assert!(
+    MAX_SURFACE_VERTICES * SURFACE_VERTEX_BYTES <= (128 << 20),
+    "MAX_SURFACE_VERTICES fits in WebGPU 128 MiB max_storage_buffer_binding_size"
+);
 /// The most chunk meshes made in one frame of a window (a picture taken once makes them all).
 pub const MAX_MESHES_PER_DRAW: usize = 96;
 /// The longest a frame of a window spends making chunk meshes, milliseconds: it makes no new
@@ -3270,6 +3274,16 @@ impl WorldGpu {
                 }
             }
             let Some(vb) = got else {
+                if let Some(ib) = old_ib {
+                    self.surface_idx_arena.give(ib);
+                }
+                if let Some(gs) = self.surfaces.get_mut(&key) {
+                    gs.buffers = None;
+                    gs.vert_block = None;
+                    gs.idx_block = None;
+                    gs.count = u32::MAX;
+                    gs.verts_uploaded = false;
+                }
                 let note = format!(
                     "far field surfaces: vertex buffer is full ({MAX_SURFACE_VERTICES} vertices); surfaces past it are not drawn"
                 );
