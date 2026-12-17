@@ -35,6 +35,7 @@ pub mod light_shadow;
 pub mod light_volume;
 pub mod look;
 pub mod path;
+pub mod rain;
 pub mod renderer;
 pub mod rig;
 pub mod scene;
