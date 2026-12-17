@@ -3688,7 +3688,7 @@ pub struct WorldGpu {
     rain_dry_control: bool,
 }
 
-type CloudShadowGroupCache = ((usize, usize, usize, usize, usize), wgpu::BindGroup);
+type CloudShadowGroupCache = ((usize, usize, usize, usize, usize, u64), wgpu::BindGroup);
 
 impl WorldDraw {
     /// The colour the pane is cleared to, linear light, when its look has the daylight layer: the
@@ -4219,15 +4219,15 @@ impl WorldGpu {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
     }
 
-    /// Prepares the `@group(3)` bind group combining sun shadows and optional C1 cloud shadows.
+    /// Prepares the `@group(3)` bind group combining sun shadows and optional C1/C2 cloud shadows.
     pub(crate) fn prepare_cloud_shadow_group(
         &mut self,
         device: &wgpu::Device,
         pipelines: &WorldPipelines,
         draw: &WorldDraw,
-        clouds_shadow: Option<(&wgpu::TextureView, &crate::tracked::TrackedBuffer)>,
+        clouds_shadow: Option<(&wgpu::TextureView, &crate::tracked::TrackedBuffer, u64)>,
     ) {
-        let Some((cloud_view, cloud_uniform)) = clouds_shadow else {
+        let Some((cloud_view, cloud_uniform, resource_gen)) = clouds_shadow else {
             self.active_cloud_shadow_group = false;
             return;
         };
@@ -4241,6 +4241,7 @@ impl WorldGpu {
             std::ptr::from_ref(sun_occ).addr(),
             std::ptr::from_ref(cloud_view).addr(),
             std::ptr::from_ref(cloud_uniform).addr(),
+            resource_gen,
         );
         let hit = self.cloud_shadow_group_cache.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {

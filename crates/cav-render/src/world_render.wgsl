@@ -154,8 +154,10 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     if w.params.z > 0.5 && sun_shadow_is_on() {
         sun_vis = sun_shadow_visibility(pos, normal, cell_m);
     }
+    var cloud_vis = 1.0;
     if w.params.z > 0.5 && cloud_shadow_is_on() {
-        sun_vis = sun_vis * cloud_shadow_visibility(pos);
+        cloud_vis = cloud_shadow_visibility(pos);
+        sun_vis = sun_vis * cloud_vis;
     }
     let face_wet = select(0.0, clamp(w.rain.x * max(normal.z, 0.0), 0.0, 1.0), w.params.z > 0.5 && w.rain.x > 0.0);
     var eff_base = base;
@@ -181,7 +183,8 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
-        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * 0.3183099;
+        let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
+        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * (0.3183099 * lamp_scale);
     }
     if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
         let refl_dir = reflect(-view_dir, normal);

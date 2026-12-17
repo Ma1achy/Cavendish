@@ -374,7 +374,9 @@
 # +5 quick (cav-sim + cav-render + cav): quick 2205 + 5 = 2210.
 # TASK-S21-36 (Cloud cost and the history-free rule: Cloud Dome K-slice CPU twin):
 # +1 quick (cav-core::clouds::tests::cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control): quick 2210 + 1 = 2211.
-quick 2211
+# TASK-S21-37 (Cloud shadow map and aerial-perspective coupling: volumetric transmittance & D_cloud):
+# +3 quick (cav-core::clouds::tests::cs_1_..., cs_2_..., cs_3_cs_4_...): quick 2211 + 3 = 2214.
+quick 2214
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -445,7 +447,9 @@ quick 2211
 # gpu 205 + 5 = 210.
 # TASK-S21-36 (2 GPU Cloud Dome tests in cav-render/tests/gpu_clouds.rs: CD-1..CD-5 & 3-way 1080p benchmark):
 # gpu 210 + 2 = 212.
-gpu 212
+# TASK-S21-37 (3 GPU cloud shadow map & aerial coupling tests in cav-render/tests/gpu_clouds.rs):
+# gpu 212 + 3 = 215.
+gpu 215
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

@@ -1,5 +1,6 @@
-// Cavendish S21 / TASK-S21-35 & TASK-S21-36: Shared 2-level hierarchical voxel DDA volumetric
-// cloud physics (`clouds_march.wgsl`, `clouds_dome_march.wgsl`, and `clouds_reproject.wgsl`).
+// Cavendish S21 / TASK-S21-35, TASK-S21-36 & TASK-S21-37: Shared 2-level hierarchical voxel DDA
+// volumetric cloud physics (`clouds_march.wgsl`, `clouds_shadow_map.wgsl`,
+// `clouds_dome_march.wgsl`, and `clouds_reproject.wgsl`).
 //
 // Assumes `@group(0)` binds `CloudC2Uniform` and the Schneider-Vos `128^3` / `32^3` / `256^2`
 // cloud noise & weather textures.
@@ -276,7 +277,7 @@ fn c2_sample_cheap(pos_uvz: vec3<f32>, y_norm: f32) -> f32 {
     return c2_sample_cheap_mode(pos_uvz, y_norm, false);
 }
 
-fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
+fn c2_sample_full_mode(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32, nearest: bool) -> f32 {
     if cheap <= 0.0 {
         return 0.0;
     }
@@ -288,7 +289,7 @@ fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
     let uvw_a = vec3<f32>(u_s * inv_erode + c2.boil.x, v_s * inv_erode, z_shift + c2.boil.x);
     let uvw_b = vec3<f32>(u_s * inv_erode + c2.boil.y, v_s * inv_erode, z_shift + c2.boil.y);
     var e = vec3<f32>(0.0);
-    if (c2.counts.y & 8u) != 0u {
+    if nearest {
         e = mix(c2_sample_erosion_32_nearest(uvw_a), c2_sample_erosion_32_nearest(uvw_b), c2.boil.z);
     } else {
         e = mix(c2_sample_erosion_32(uvw_a), c2_sample_erosion_32(uvw_b), c2.boil.z);
@@ -305,6 +306,10 @@ fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
         anvil_scale = 0.35;
     }
     return c2.shear_ext.w * anvil_scale * density_frac;
+}
+
+fn c2_sample_full(pos_uvz: vec3<f32>, y_norm: f32, cheap: f32) -> f32 {
+    return c2_sample_full_mode(pos_uvz, y_norm, cheap, (c2.counts.y & 8u) != 0u);
 }
 
 fn c2_cone_light_optical_depth_mode(pos_uvz: vec3<f32>, nearest: bool) -> f32 {
