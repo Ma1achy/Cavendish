@@ -51,6 +51,7 @@ pub mod materials;
 pub mod mosaic;
 pub mod motion;
 pub mod motion_tree;
+pub mod night_sky;
 pub mod noise;
 pub mod orientation;
 pub mod paths;
@@ -73,6 +74,7 @@ pub mod timing;
 pub mod vehicle;
 pub mod view;
 pub mod voxel_view;
+pub mod weather;
 pub mod world;
 
 pub use atmosphere::AtmosphereSpec;
@@ -83,17 +85,22 @@ pub use library::{LIBRARY, LibraryScene, inline, load};
 pub use live::Live;
 pub use materials::{
     AcousticMaterialError, BlendFaces, BlendSpec, ColourRuleSpec, ElasticSlab, GlowMode, GlowSpec,
-    MaterialSpec,
+    MaterialSpec, SwayKind, SwayRuleSpec,
 };
 pub use motion::{ModeSpec, Motion};
 pub use motion_tree::{Between, CurveKind, Cycle, Ease, Key, Piece, Point, Stop, TimeMap};
+pub use night_sky::NightSkySpec;
 pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
 pub use rig::{
-    BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, Gait, RigSpec, Rigged, Skin, SwayJointSpec, SwaySpec,
-    SwayWindProfile, SwayWindSpec, Swing, chain_modes, chain_modes_with,
+    BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, DEFAULT_BRANCH_COUNT, DEFAULT_BRANCH_MASS_KG,
+    DEFAULT_BRANCH_PIECES, DEFAULT_FALLBACK_SWAY_DAMPING_RATIO, DEFAULT_FOLIAGE_MASS_KG,
+    DEFAULT_FOLIAGE_SCAFFOLD_RADIUS_M, DEFAULT_NEAR_RADIUS_M, DEFAULT_STEM_MASS_KG, DEFAULT_STEM_PIECES,
+    Gait, GeneratedTreeRig, MAX_BONES, RigSpec, Rigged, RiggedGradedLedger, Skin, SwayJointSpec, SwaySpec,
+    SwayWindProfile, SwayWindSpec, Swing, TreeCrownShape, TreeMassBreakdown, TreeRigSpec, chain_modes,
+    chain_modes_with, single_material_library_tree_masses,
 };
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
 pub use spec::{
@@ -105,3 +112,4 @@ pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,
     ViewSpec,
 };
+pub use weather::{CloudKind, CloudWeatherSpec, GroundFogSpec, WeatherPreset, WeatherSpec, WeatherWindSpec};

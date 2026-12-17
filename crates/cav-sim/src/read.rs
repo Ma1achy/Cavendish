@@ -1543,7 +1543,17 @@ impl VoxelBody<'_> {
                 audited
             }
             Shaped::Rigged(source) => {
-                reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes)
+                let mut audited =
+                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
+                if let Some(ledger) = source.graded_ledger() {
+                    let bound = reader.read(tower, &ledger, readout);
+                    let bound = bound.lower.abs() + bound.upper.abs();
+                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+                    if bound > 0.0 {
+                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    }
+                }
+                audited
             }
             Shaped::Exact(source) => {
                 let mut audited =
@@ -1662,12 +1672,11 @@ fn voxel_body<'a>(
     } else {
         let tree = shape.tree(body.mass, &spec.materials)?;
         if !tree.graded.is_empty() && turned {
-            // The turned read (TASK-S6-09) has no graded leaves yet: refused, not read uniform,
-            // whether the turn is the body's own orientation, a live law's, or a frame body's
-            // (`Motion::In`).
+            // Standalone turned graded `BodySpec`s are not audited here yet (graded bones on a
+            // `RigSpec` are read and bounded through `Rigged::graded_ledger`, `TASK-S6-31`).
             return Err(
-                "a turned body whose material has a density field is not read yet (read it Exact with a \
-                 linear field, or leave it unturned)"
+                "a turned body whose material has a density field is not audited on a standalone body yet \
+                 (read it Exact with a linear field, put it on a rig, or leave it unturned)"
                     .into(),
             );
         }

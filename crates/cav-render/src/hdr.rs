@@ -27,14 +27,22 @@
 //!   caller hands a data pane directly to the HDR final pass.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::photometry::chain::{f16_from_bits, f16_round, srgb_encode, to_code};
-use cav_core::photometry::{NightTone, cap_rgb, luminance, night_tone};
+use cav_core::photometry::{
+    EXPOSURE_EV_RANGE, ExposureError, NightTone, PRE_EXPOSURE_MAX_EV, Photometry, PreExposure, cap_rgb,
+    luminance, night_tone, scale_for_ev, validate_ev,
+};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
-use cav_sim::look::LookSpec;
+use cav_sim::look::{DEFAULT_SUN_GLARE, LookSpec, PostQuality, PostSpec};
 
+use crate::bloom::{
+    BloomControl, BloomError, BloomFilter, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
+    DEFAULT_REFERENCE_HEIGHT_PX, next_bloom_source_id, pyramid_with_prefilter_byte_size, resolve_psf_weights,
+};
 use crate::daylight;
 use crate::exposure::ExposureUniform;
 use crate::renderer::COLOUR_FORMAT;
@@ -84,7 +92,7 @@ pub fn adapter_supports_hdr(adapter: &wgpu::Adapter, samples: u32) -> bool {
 }
 
 /// Named errors returned when a pane or configuration is refused by the HDR route / final pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HdrRouteError {
     /// Refused because the pane is in the data look (`LookSpec::data()`), which must remain an
     /// unshifted identity on colour maps and legends.
@@ -94,6 +102,11 @@ pub enum HdrRouteError {
     UnshadedStyleRefused(DrawStyle),
     /// Refused because `bloom_strength` is NaN, infinite, or outside `[0.0, 1.0]`.
     InvalidBloomStrength,
+    /// Refused because `exposure_ev` (or its uniform scale) is NaN, infinite, or outside
+    /// [`EXPOSURE_EV_RANGE`] (`-24.0..=24.0` stops, `TASK-S21-18`).
+    InvalidExposure(ExposureError),
+    /// Refused because `bloom_levels` or `bloom_psf` failed validation (`TASK-S21-19`).
+    Bloom(BloomError),
     /// Refused because the target's sample count does not match the renderer's.
     SampleCountMismatch {
         /// Sample count of the [`crate::PaneTarget`].
@@ -123,6 +136,10 @@ impl fmt::Display for HdrRouteError {
             Self::InvalidBloomStrength => {
                 write!(f, "HDR post route refused: bloom_strength must be finite and in 0.0..=1.0")
             }
+            Self::InvalidExposure(err) => {
+                write!(f, "HDR post route refused: {err}")
+            }
+            Self::Bloom(err) => write!(f, "HDR post route refused: {err}"),
             Self::SampleCountMismatch { target, renderer } => {
                 write!(f, "a target of {target} samples a pixel given to a renderer of {renderer}")
             }
@@ -134,7 +151,8 @@ impl fmt::Display for HdrRouteError {
 
 impl std::error::Error for HdrRouteError {}
 
-/// Test-only fault and control modes for `T-HDR1`, `T-HDR2`, and `HDR-3` paired failing controls.
+/// Test-only fault and control modes for `T-HDR1`, `T-HDR2`, `HDR-3`, and `T-EXP1` paired failing
+/// controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HdrControl {
     /// Physical per-sample `Rgba16Float` HDR route (production behaviour).
@@ -150,22 +168,180 @@ pub enum HdrControl {
     /// `T-HDR1` failing control: applies `neutral_tone` twice, shifting mid-tones by a second
     /// `-0.04` dielectric offset.
     DoubleTone,
+    /// `T-EXP1` bit-for-bit identity reference: skips `expo_final` completely on the forced HDR
+    /// route so `EV = 0` (`HdrPost::FORCED_IDENTITY`) can be checked against no multiply bit for bit.
+    SkipExposureMultiply,
+    /// `T-EXP1` failing control: applies `expo_final` *after* `neutral_tone` instead of before,
+    /// failing the linear doubling test and clipping highlights.
+    ExposureAfterCurve,
     /// `HDR-3` failing control: simulates an adapter that lacks `Rgba16Float` multisampled support
     /// so [`crate::Renderer`] exercises the graceful display-route fallback and warning badge.
     ForceUnavailable,
     /// `HDR-3` failing control: bypasses the data-look refusal gate in [`validate_hdr_pane`].
     BypassDataRefusal,
+    /// `T-EXP1` failing control: bypasses the [`EXPOSURE_EV_RANGE`] check in
+    /// [`validate_exposure_ev`] and [`validate_hdr_pane`], accepting `1e30` without error.
+    BypassExposureRange,
+    /// `T-BLM6` failing control: allocates an unshared `1x Rgba16Float` resolve texture and
+    /// `BloomPyramid` per pane instead of sharing one scratch chain across equal-sized panes,
+    /// exceeding the `200 MiB` 4×1080p delta cap (`~232 MiB > 200 MiB`).
+    ChainPerPane,
 }
 
 impl HdrControl {
     const fn shader_code(self) -> f32 {
         match self {
-            Self::None | Self::ForceUnavailable | Self::BypassDataRefusal => 0.0,
+            Self::None
+            | Self::ForceUnavailable
+            | Self::BypassDataRefusal
+            | Self::BypassExposureRange
+            | Self::ChainPerPane => 0.0,
             Self::AverageBeforeTone => 1.0,
             Self::QuantiseRg11b10 => 2.0,
             Self::DoubleTone => 3.0,
+            Self::SkipExposureMultiply => 4.0,
+            Self::ExposureAfterCurve => 5.0,
         }
     }
+}
+
+/// Validated exposure-as-data setting for the HDR final pass (`TASK-S21-18`, `T-EXP1`).
+///
+/// Stores `exposure_ev` in stops within [`EXPOSURE_EV_RANGE`] (`-24.0..=24.0`), paired with the
+/// sky-derived [`PreExposure`], [`Photometry`], and [`NightTone`]. `EV = 0.0` is the identity
+/// (`scale = 1.0`, preserving `emissive-light.md` glow figures) and `EV = +1.0` doubles linear
+/// light before `neutral_tone`. `TASK-S21-21` embeds `exposure_ev` inside `LookSpec::post`
+/// (`PostSpec`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostExposure {
+    /// Final-pass manual/trim exposure in stops, validated to [`EXPOSURE_EV_RANGE`] (`-24..=+24`).
+    pub exposure_ev: f32,
+    /// Sky-state pre-exposure (`PreExposure::IDENTITY` for day / un-pre-exposed scenes).
+    pub pre_exposure: PreExposure,
+    /// Photometric unit scale (`Photometry::DEFAULT` = `1e5 lx`).
+    pub photometry: Photometry,
+    /// Optional scotopic Purkinje blue-shift (`NightTone::Off` by default).
+    pub night_tone: NightTone,
+}
+
+impl Default for PostExposure {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl PostExposure {
+    /// Zero-EV identity: `exposure_ev = 0.0`, `PreExposure::IDENTITY`, `Photometry::DEFAULT`,
+    /// `NightTone::Off`.
+    pub const IDENTITY: Self = Self {
+        exposure_ev: 0.0,
+        pre_exposure: PreExposure::IDENTITY,
+        photometry: Photometry::DEFAULT,
+        night_tone: NightTone::Off,
+    };
+
+    /// Validates `exposure_ev` (stops in [`EXPOSURE_EV_RANGE`]) with [`PreExposure::IDENTITY`],
+    /// [`Photometry::DEFAULT`], and [`NightTone::Off`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is NaN, infinite, or outside
+    /// `-24.0..=24.0` stops.
+    pub fn from_ev(exposure_ev: f32) -> Result<Self, HdrRouteError> {
+        Self::new(exposure_ev, PreExposure::IDENTITY, Photometry::DEFAULT, NightTone::Off)
+    }
+
+    /// Validates and constructs a [`PostExposure`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is outside [`EXPOSURE_EV_RANGE`] or
+    /// non-finite, `pre_exposure.ev` is non-finite or outside `0..=PRE_EXPOSURE_MAX_EV`, or
+    /// `photometry` illuminances are not positive and finite.
+    pub fn new(
+        exposure_ev: f32,
+        pre_exposure: PreExposure,
+        photometry: Photometry,
+        night_tone: NightTone,
+    ) -> Result<Self, HdrRouteError> {
+        let exposure_ev = validate_ev(exposure_ev).map_err(HdrRouteError::InvalidExposure)?;
+        let candidate = Self { exposure_ev, pre_exposure, photometry, night_tone };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    /// Validates all fields of `self`, returning the validated `exposure_ev` in stops.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] if any field is out of range or non-finite.
+    pub fn validate(&self) -> Result<f32, HdrRouteError> {
+        let ev = validate_ev(self.exposure_ev).map_err(HdrRouteError::InvalidExposure)?;
+        if !self.pre_exposure.ev.is_finite()
+            || self.pre_exposure.ev < 0.0
+            || self.pre_exposure.ev > PRE_EXPOSURE_MAX_EV
+        {
+            return Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite));
+        }
+        Photometry::new(self.photometry.unit_white_lux, self.photometry.sun_normal_lux)
+            .map_err(HdrRouteError::InvalidExposure)?;
+        Ok(ev)
+    }
+
+    /// Linear multiplier `2^exposure_ev` (`1.0` bit for bit when `exposure_ev == 0.0`).
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        scale_for_ev(self.exposure_ev)
+    }
+
+    /// Validates `self` and lowers it into the 16-byte [`ExposureUniform`] read by `hdr.wgsl`.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when any field fails validation.
+    pub fn to_uniform(&self) -> Result<ExposureUniform, HdrRouteError> {
+        let ev = self.validate()?;
+        ExposureUniform::new(self.pre_exposure, ev, self.photometry, self.night_tone)
+            .map_err(HdrRouteError::InvalidExposure)
+    }
+}
+
+/// Validates an exposure value in stops against [`EXPOSURE_EV_RANGE`], unless `control` is
+/// [`HdrControl::BypassExposureRange`] (`T-EXP1` failing control).
+///
+/// # Errors
+/// [`HdrRouteError::InvalidExposure`] when `ev` is NaN, infinite, or outside `-24.0..=24.0`.
+pub fn validate_exposure_ev(ev: f32, control: HdrControl) -> Result<f32, HdrRouteError> {
+    if control == HdrControl::BypassExposureRange {
+        Ok(ev)
+    } else {
+        validate_ev(ev).map_err(HdrRouteError::InvalidExposure)
+    }
+}
+
+/// Validates an already-built [`ExposureUniform`] against [`EXPOSURE_EV_RANGE`] and positivity /
+/// finiteness invariants so direct struct literals cannot smuggle NaN or `1e30` into the HDR pass.
+///
+/// # Errors
+/// [`ExposureError`] when `expo.ev`, `expo.pre`, `expo.cd_per_stored`, or `expo.night` is invalid.
+pub fn validate_exposure_uniform(expo: &ExposureUniform) -> Result<(), ExposureError> {
+    if !expo.ev.is_finite() || expo.ev <= 0.0 {
+        return Err(ExposureError::NotFinite);
+    }
+    let min_scale = scale_for_ev(*EXPOSURE_EV_RANGE.start());
+    let max_scale = scale_for_ev(*EXPOSURE_EV_RANGE.end());
+    if expo.ev < min_scale {
+        return Err(ExposureError::TooLow { ev: expo.ev.log2(), min: *EXPOSURE_EV_RANGE.start() });
+    }
+    if expo.ev > max_scale {
+        return Err(ExposureError::TooHigh { ev: expo.ev.log2(), max: *EXPOSURE_EV_RANGE.end() });
+    }
+    if !expo.pre.is_finite() || expo.pre <= 0.0 {
+        return Err(ExposureError::NotPositive("pre_exposure", f64::from(expo.pre)));
+    }
+    if !expo.cd_per_stored.is_finite() || expo.cd_per_stored <= 0.0 {
+        return Err(ExposureError::NotPositive("cd_per_stored", f64::from(expo.cd_per_stored)));
+    }
+    if !expo.night.is_finite() {
+        return Err(ExposureError::NotFinite);
+    }
+    Ok(())
 }
 
 /// Per-draw post-processing configuration for the HDR route (`TASK-S21-17`, extended by
@@ -182,6 +358,21 @@ pub struct HdrPost {
     pub exposure: ExposureUniform,
     /// Energy-conserving linear bloom mix factor `k ∈ [0, 1]` (`mix(scene, bloom, k)`, `0.0` off).
     pub bloom_strength: f32,
+    /// Separate linear bloom mix factor for the Sun disc (`0.003` default, a tenth of
+    /// `0.03` lamp bloom, `docs/research/atmosphere.md` §§5.1, 8.2).
+    pub sun_glare: f32,
+    /// Radial point spread function for the bloom pyramid (`TASK-S21-19`,
+    /// [`BloomPsf::DEFAULT_POWER_LAW`] default).
+    pub bloom_psf: BloomPsf,
+    /// Number of `Rgba16Float` bloom pyramid levels (`4..=7`, default [`DEFAULT_BLOOM_LEVELS`] = `6`).
+    pub bloom_levels: u8,
+    /// Bloom filter family (`DualKawase` for `Low`, `Cod13` for `Standard` / `High`, `TASK-S21-22`).
+    pub bloom_filter: BloomFilter,
+    /// Whether the full-resolution separable binomial-5 prefilter runs before downsampling (`High`
+    /// quality tier, `TASK-S21-22`).
+    pub bloom_prefilter: bool,
+    /// Test-only bloom fault control ([`BloomControl::None`] in production).
+    pub bloom_control: BloomControl,
     /// Forces `neutral_tone` across every sample even when `sample.a >= 0.5`.
     pub force_tone_all: bool,
     /// Test control switch (`HdrControl::None` in production).
@@ -200,16 +391,28 @@ impl HdrPost {
         forced: false,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        sun_glare: DEFAULT_SUN_GLARE,
+        bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
+        bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_filter: BloomFilter::Cod13,
+        bloom_prefilter: false,
+        bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
     };
 
     /// Forced HDR route with `bloom_strength = 0.0` and `EV = 0.0` (`ExposureUniform::IDENTITY`),
-    /// used by `T-HDR1` and `T-HDR2` parity tests against the display route.
+    /// used by `T-HDR1`, `T-HDR2`, and `T-BLM4` parity tests against the display route.
     pub const FORCED_IDENTITY: Self = Self {
         forced: true,
         exposure: ExposureUniform::IDENTITY,
         bloom_strength: 0.0,
+        sun_glare: DEFAULT_SUN_GLARE,
+        bloom_psf: BloomPsf::DEFAULT_POWER_LAW,
+        bloom_levels: DEFAULT_BLOOM_LEVELS,
+        bloom_filter: BloomFilter::Cod13,
+        bloom_prefilter: false,
+        bloom_control: BloomControl::None,
         force_tone_all: false,
         control: HdrControl::None,
     };
@@ -222,6 +425,353 @@ impl HdrPost {
             || self.bloom_strength != 0.0
             || self.exposure != ExposureUniform::IDENTITY
             || self.control != HdrControl::None
+            || self.bloom_control != BloomControl::None
+    }
+
+    /// Returns a copy of `self` with `exposure_ev` (stops in [`EXPOSURE_EV_RANGE`]) validated and
+    /// lowered into [`ExposureUniform`], keeping `PreExposure::IDENTITY` and `NightTone::Off`.
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure_ev` is NaN, infinite, or outside
+    /// `-24.0..=24.0` stops.
+    pub fn with_exposure_ev(self, exposure_ev: f32) -> Result<Self, HdrRouteError> {
+        self.with_post_exposure(PostExposure::from_ev(exposure_ev)?)
+    }
+
+    /// Returns a copy of `self` with `exposure` validated and lowered into [`ExposureUniform`].
+    ///
+    /// # Errors
+    /// [`HdrRouteError::InvalidExposure`] when `exposure` fails validation.
+    pub fn with_post_exposure(self, exposure: PostExposure) -> Result<Self, HdrRouteError> {
+        let uniform = exposure.to_uniform()?;
+        Ok(Self { exposure: uniform, ..self })
+    }
+
+    /// Effective final-pass exposure value in stops (`log2(exposure.ev)`).
+    #[must_use]
+    pub fn exposure_ev(&self) -> f32 {
+        self.exposure.ev.log2()
+    }
+
+    /// Lowers a validated scene-data [`cav_sim::look::PostSpec`] into [`HdrPost`] (`TASK-S21-21`).
+    ///
+    /// Returns [`Self::OFF`] when `spec.quality == PostQuality::Off`.
+    ///
+    /// # Errors
+    /// - [`HdrRouteError::InvalidExposure`] when `spec.exposure_ev` is out of range or non-finite.
+    /// - [`HdrRouteError::InvalidBloomStrength`] when `spec.bloom.strength` is outside `0.0..=0.25`.
+    /// - [`HdrRouteError::Bloom`] when `spec.bloom.levels` or `spec.bloom.psf` is invalid.
+    pub fn from_spec(spec: cav_sim::look::PostSpec) -> Result<Self, HdrRouteError> {
+        use cav_sim::look::{BloomPsfSpec, LookError, PostQuality};
+        if let Err(err) = spec.validate() {
+            return Err(match err {
+                LookError::PostOnDataLook => HdrRouteError::DataLookRefused,
+                LookError::InvalidExposureEv { ev } => {
+                    HdrRouteError::InvalidExposure(validate_ev(ev).unwrap_err())
+                }
+                LookError::InvalidBloomStrength { .. } => HdrRouteError::InvalidBloomStrength,
+                LookError::InvalidBloomLevels { levels } => {
+                    HdrRouteError::Bloom(BloomError::InvalidLevels(usize::from(levels)))
+                }
+                LookError::InvalidBloomPsf(_) => match spec.bloom.psf {
+                    BloomPsfSpec::Levels { len, .. } if !(4..=7).contains(&len) => {
+                        HdrRouteError::Bloom(BloomError::InvalidLevels(usize::from(len)))
+                    }
+                    BloomPsfSpec::Levels { .. } => HdrRouteError::Bloom(BloomError::InvalidExplicitWeights),
+                    _ => HdrRouteError::Bloom(BloomError::InvalidPsfRadius),
+                },
+                LookError::WeatherOnDataLook => HdrRouteError::DataLookRefused,
+                LookError::InvalidWeather(msg) => HdrRouteError::Gpu(msg),
+                LookError::SolarOnDataLook => HdrRouteError::DataLookRefused,
+                LookError::InvalidSolar(msg) => HdrRouteError::Gpu(msg),
+            });
+        }
+        if spec.quality == PostQuality::Off {
+            return Ok(Self::OFF);
+        }
+        let exposure = PostExposure::from_ev(spec.exposure_ev)?.to_uniform()?;
+        let (bloom_filter, bloom_prefilter, target_levels) = match spec.quality {
+            PostQuality::Off => unreachable!(),
+            PostQuality::Low => (BloomFilter::DualKawase, false, 4u8),
+            PostQuality::Standard => (BloomFilter::Cod13, false, spec.bloom.levels.min(6)),
+            PostQuality::High => (BloomFilter::Cod13, true, spec.bloom.levels.max(7)),
+        };
+        let (bloom_levels, bloom_psf) = match spec.bloom.psf {
+            BloomPsfSpec::Levels { weights, len } => {
+                if usize::from(target_levels) < usize::from(len) {
+                    let sliced = &weights[..usize::from(target_levels)];
+                    let psf = BloomPsf::explicit(sliced)
+                        .or_else(|_| BloomPsf::uniform(usize::from(target_levels)))
+                        .map_err(HdrRouteError::Bloom)?;
+                    (target_levels, psf)
+                } else {
+                    (len, BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?)
+                }
+            }
+            _ => (target_levels, BloomPsf::from_spec(spec.bloom.psf).map_err(HdrRouteError::Bloom)?),
+        };
+        Ok(Self {
+            forced: false,
+            exposure,
+            bloom_strength: spec.bloom.strength,
+            sun_glare: spec.bloom.sun_glare,
+            bloom_psf,
+            bloom_levels,
+            bloom_filter,
+            bloom_prefilter,
+            bloom_control: BloomControl::None,
+            force_tone_all: false,
+            control: HdrControl::None,
+        })
+    }
+}
+
+/// Default per-frame GPU time budget for post-processing quality caps (`60 fps` budget, `16.0 ms`,
+/// `TASK-S21-22`).
+pub const DEFAULT_FRAME_TIME_CAP_MS: f64 = 16.0;
+
+/// Default per-pane HDR colour + shared-chain memory cap (`256 MiB`, allowing `1080p` and `1440p`
+/// while stepping down `4K` and oversized panes, `TASK-S21-22`).
+pub const DEFAULT_PANE_MEMORY_CAP_BYTES: u64 = 256 << 20;
+
+/// Maximum pixel count (`width * height`) allowed at [`PostQuality::High`] before stepping down
+/// (`1440p` = `3 686 400 px`, `TASK-S21-22`).
+pub const DEFAULT_MAX_HIGH_PIXELS: u64 = 3_700_000;
+
+/// Maximum pixel count (`width * height`) allowed at [`PostQuality::Standard`] before stepping down
+/// (`4K` `3840 × 2160 = 8 294 400 px` steps down, `TASK-S21-22`).
+pub const DEFAULT_MAX_STANDARD_PIXELS: u64 = 6_000_000;
+
+/// Reason a post-processing quality tier was stepped down by [`PostCaps`] (`TASK-S21-22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapReason {
+    /// Pane pixel count exceeded [`PostCaps::max_high_pixels`] or [`PostCaps::max_standard_pixels`].
+    PaneSize,
+    /// Estimated per-pane HDR colour + post-chain memory exceeded [`PostCaps::pane_memory_cap_bytes`].
+    PaneMemory,
+    /// Measured GPU frame time exceeded [`PostCaps::frame_time_cap_ms`].
+    FrameTime,
+}
+
+impl CapReason {
+    /// Short badge label formatted after `"post: capped (...)"` (merged into the `post:` header
+    /// warning by `cav_app::header::warnings`).
+    #[must_use]
+    pub const fn badge_phrase(self) -> &'static str {
+        match self {
+            Self::PaneSize => "capped (pane size)",
+            Self::PaneMemory => "capped (pane memory)",
+            Self::FrameTime => "capped (frame time)",
+        }
+    }
+}
+
+/// Runtime caps and platform defaults for the bloom quality ladder (`TASK-S21-22`,
+/// `docs/research/bloom-and-post.md` §§4.1, 4.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostCaps {
+    /// Optional per-frame GPU time ceiling in milliseconds (`None` disables the time cap).
+    pub frame_time_cap_ms: Option<f64>,
+    /// Optional per-pane HDR colour-target + post-chain memory ceiling in bytes (`None` disables).
+    pub pane_memory_cap_bytes: Option<u64>,
+    /// Maximum pane pixels (`width * height`) permitted for [`PostQuality::High`].
+    pub max_high_pixels: u64,
+    /// Maximum pane pixels (`width * height`) permitted for [`PostQuality::Standard`].
+    pub max_standard_pixels: u64,
+    /// When `true` (web browser or phone viewport), the uncustomised beauty default
+    /// ([`PostSpec::beauty`]) defaults to [`PostQuality::Off`].
+    pub default_off: bool,
+}
+
+impl Default for PostCaps {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+impl PostCaps {
+    /// Desktop default caps (`16.0 ms` frame time cap, `256 MiB` per-pane memory cap, `1440p`
+    /// max `High`, `default_off = false`).
+    #[must_use]
+    pub const fn desktop() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(DEFAULT_PANE_MEMORY_CAP_BYTES),
+            max_high_pixels: DEFAULT_MAX_HIGH_PIXELS,
+            max_standard_pixels: DEFAULT_MAX_STANDARD_PIXELS,
+            default_off: false,
+        }
+    }
+
+    /// Web browser default caps (`default_off = true`, `192 MiB` per-pane memory cap, `1080p` max
+    /// `High`, `1440p` max `Standard`).
+    #[must_use]
+    pub const fn web() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(192 << 20),
+            max_high_pixels: 2_200_000,
+            max_standard_pixels: DEFAULT_MAX_HIGH_PIXELS,
+            default_off: true,
+        }
+    }
+
+    /// Phone / compact touch viewport caps (`default_off = true`, `128 MiB` per-pane memory cap,
+    /// stepping `1170 × 2532` panes down).
+    #[must_use]
+    pub const fn phone() -> Self {
+        Self {
+            frame_time_cap_ms: Some(DEFAULT_FRAME_TIME_CAP_MS),
+            pane_memory_cap_bytes: Some(128 << 20),
+            max_high_pixels: 1_500_000,
+            max_standard_pixels: 2_500_000,
+            default_off: true,
+        }
+    }
+
+    /// Disables all caps and platform `Off` defaults (used for `PostCaps` failing controls).
+    #[must_use]
+    pub const fn uncapped() -> Self {
+        Self {
+            frame_time_cap_ms: None,
+            pane_memory_cap_bytes: None,
+            max_high_pixels: u64::MAX,
+            max_standard_pixels: u64::MAX,
+            default_off: false,
+        }
+    }
+}
+
+/// Estimates the `Rgba16Float` + `Rgba8UnormSrgb` colour-target and post-chain VRAM footprint in
+/// bytes of one pane of `size = [width, height]` at `quality` and `levels` (`0` for `Off`).
+#[must_use]
+pub fn estimated_pane_hdr_bytes(size: [u32; 2], quality: PostQuality, levels: u8) -> u64 {
+    if quality == PostQuality::Off {
+        return 0;
+    }
+    let px = u64::from(size[0].max(1)) * u64::from(size[1].max(1));
+    // 4x Rgba16Float (32 B/px) + 1x Rgba16Float resolve (8 B/px) + 1x Rgba8UnormSrgb (4 B/px) = 44 B/px.
+    let colour_bytes = 44 * px;
+    let tier_levels = match quality {
+        PostQuality::Off => 0,
+        PostQuality::Low => 4,
+        PostQuality::Standard => usize::from(levels.clamp(4, 6)),
+        PostQuality::High => usize::from(levels.clamp(7, 7)),
+    };
+    colour_bytes + pyramid_with_prefilter_byte_size(size, tier_levels, quality == PostQuality::High)
+}
+
+/// Outcome of applying [`PostCaps`] and any active frame-time step-down to a pane's [`PostSpec`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CappedPost {
+    /// Effective [`PostSpec`] after platform defaults, pane-size, memory, and frame-time caps.
+    pub effective: PostSpec,
+    /// Active cap reasons in order of application.
+    pub reasons: Vec<CapReason>,
+    /// Formatted `"post: capped (...)"` badge note when any cap stepped the tier down, else `None`.
+    pub note: Option<String>,
+}
+
+/// Applies [`PostCaps`] and an optional `time_cap_tier` ceiling to `spec` for a pane of `size`
+/// pixels (`TASK-S21-22`).
+#[must_use]
+pub fn resolve_capped_post(
+    spec: PostSpec,
+    size: [u32; 2],
+    caps: &PostCaps,
+    time_cap_tier: Option<PostQuality>,
+) -> CappedPost {
+    let mut quality = spec.quality;
+    let mut reasons = Vec::new();
+    if caps.default_off && spec == PostSpec::beauty() {
+        quality = PostQuality::Off;
+    }
+    if quality != PostQuality::Off {
+        let px = u64::from(size[0].max(1)) * u64::from(size[1].max(1));
+        if px > caps.max_standard_pixels && quality.rank() > PostQuality::Low.rank() {
+            quality = PostQuality::Low;
+            reasons.push(CapReason::PaneSize);
+        } else if px > caps.max_high_pixels && quality.rank() > PostQuality::Standard.rank() {
+            quality = PostQuality::Standard;
+            reasons.push(CapReason::PaneSize);
+        }
+        if let Some(mem_cap) = caps.pane_memory_cap_bytes {
+            let mut stepped = false;
+            while quality != PostQuality::Off
+                && estimated_pane_hdr_bytes(size, quality, spec.bloom.levels) > mem_cap
+            {
+                quality = quality.step_down();
+                stepped = true;
+            }
+            if stepped {
+                reasons.push(CapReason::PaneMemory);
+            }
+        }
+        if let Some(cap_tier) = time_cap_tier
+            && quality.rank() > cap_tier.rank()
+        {
+            quality = cap_tier;
+            reasons.push(CapReason::FrameTime);
+        }
+    }
+    let effective = PostSpec { quality, ..spec };
+    let note = (!reasons.is_empty()).then(|| {
+        let phrases: Vec<&str> = reasons.iter().map(|r| r.badge_phrase()).collect();
+        format!("post: {}", phrases.join("; "))
+    });
+    CappedPost { effective, reasons, note }
+}
+
+/// Stateful per-frame GPU time cap tracker for [`crate::Renderer`] (`TASK-S21-22`), ignoring
+/// stale in-flight [`crate::gpu_time::GpuFrameTimes`] submitted before the previous step-down.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PostCapState {
+    requested_quality: Option<PostQuality>,
+    time_cap_tier: Option<PostQuality>,
+    last_decision_frame: u64,
+    last_seen_frame: Option<u64>,
+}
+
+impl PostCapState {
+    pub(crate) fn reset(&mut self) {
+        self.requested_quality = None;
+        self.time_cap_tier = None;
+        self.last_decision_frame = 0;
+        self.last_seen_frame = None;
+    }
+
+    /// Updates `time_cap_tier` from `latest_times` (non-blocking) if a newer post-decision GPU
+    /// frame exceeded `caps.frame_time_cap_ms`.
+    pub(crate) fn update(
+        &mut self,
+        requested: PostQuality,
+        caps: &PostCaps,
+        latest_times: Option<&crate::gpu_time::GpuFrameTimes>,
+        submitted_count: u64,
+    ) -> Option<PostQuality> {
+        if self.requested_quality != Some(requested) {
+            self.requested_quality = Some(requested);
+            self.time_cap_tier = None;
+            self.last_decision_frame = submitted_count;
+        }
+        let Some(cap_ms) = caps.frame_time_cap_ms else {
+            self.time_cap_tier = None;
+            return None;
+        };
+        if let Some(times) = latest_times
+            && self.last_seen_frame != Some(times.frame)
+        {
+            self.last_seen_frame = Some(times.frame);
+            if times.frame >= self.last_decision_frame && times.frame_ms > cap_ms {
+                let current = self.time_cap_tier.map_or(requested, |t| t.min_tier(requested));
+                let next = current.step_down();
+                if next != current || self.time_cap_tier.is_none() {
+                    self.time_cap_tier = Some(next);
+                    self.last_decision_frame = submitted_count;
+                }
+            }
+        }
+        self.time_cap_tier
     }
 }
 
@@ -231,7 +781,10 @@ impl HdrPost {
 /// # Errors
 /// - [`HdrRouteError::InvalidBloomStrength`] if `post.bloom_strength` is non-finite or outside
 ///   `[0.0, 1.0]`.
-/// - [`HdrRouteError::DataLookRefused`] if `look.is_data()` (unless
+/// - [`HdrRouteError::InvalidExposure`] if `post.exposure` is non-finite or outside
+///   [`EXPOSURE_EV_RANGE`] (unless `post.control == HdrControl::BypassExposureRange`).
+/// - [`HdrRouteError::Bloom`] if `post.bloom_levels` or `post.bloom_psf` is invalid.
+/// - [`HdrRouteError::DataLookRefused`] if `look.is_data_layers()` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
 /// - [`HdrRouteError::UnshadedStyleRefused`] if `style != DrawStyle::Shaded` (unless
 ///   `post.control == HdrControl::BypassDataRefusal`).
@@ -239,8 +792,16 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
     if !post.bloom_strength.is_finite() || !(0.0..=1.0).contains(&post.bloom_strength) {
         return Err(HdrRouteError::InvalidBloomStrength);
     }
+    if !post.sun_glare.is_finite() || !(0.0..=1.0).contains(&post.sun_glare) {
+        return Err(HdrRouteError::InvalidBloomStrength);
+    }
+    if post.control != HdrControl::BypassExposureRange {
+        validate_exposure_uniform(&post.exposure).map_err(HdrRouteError::InvalidExposure)?;
+    }
+    resolve_psf_weights(post.bloom_psf, DEFAULT_REFERENCE_HEIGHT_PX, usize::from(post.bloom_levels))
+        .map_err(HdrRouteError::Bloom)?;
     if post.control != HdrControl::BypassDataRefusal {
-        if look.is_data() {
+        if look.is_data_layers() {
             return Err(HdrRouteError::DataLookRefused);
         }
         if style != DrawStyle::Shaded {
@@ -256,7 +817,7 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
 pub struct HdrFinalUniform {
     /// Photometric exposure uniform (`16` bytes).
     pub expo: ExposureUniform,
-    /// `[bloom_strength, force_tone_all, control_code, 0.0]`.
+    /// `[bloom_strength, force_tone_all, control_code, bloom_clamp_edge]`.
     pub params: [f32; 4],
 }
 
@@ -264,13 +825,20 @@ impl HdrFinalUniform {
     /// Lowers `post` into the GPU uniform layout read by `hdr.wgsl`.
     #[must_use]
     pub const fn of(post: &HdrPost) -> Self {
+        let bloom_mode = if matches!(post.bloom_control, BloomControl::ClampToEdge) {
+            1.0
+        } else if matches!(post.bloom_filter, BloomFilter::DualKawase) {
+            2.0
+        } else {
+            0.0
+        };
         Self {
             expo: post.exposure,
             params: [
                 post.bloom_strength,
                 if post.force_tone_all { 1.0 } else { 0.0 },
                 post.control.shader_code(),
-                0.0,
+                bloom_mode,
             ],
         }
     }
@@ -339,13 +907,14 @@ pub fn resolve_bloom_plain_average(samples: &[[f32; 3]]) -> [f32; 3] {
 
 /// CPU `f32` twin of the `Rgba16Float` HDR route + `fs_hdr_final_msaa` on pre-tone linear MSAA
 /// `samples` and resolved `bloom` under `post` (supporting `HdrControl::None`,
-/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, and `HdrControl::DoubleTone`).
+/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, `HdrControl::DoubleTone`,
+/// `HdrControl::SkipExposureMultiply`, and `HdrControl::ExposureAfterCurve`).
 #[must_use]
 pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) -> [u8; 3] {
     assert!(!samples.is_empty(), "at least 1 MSAA sample");
     let stored: Vec<[f32; 3]> =
         samples.iter().map(|&s| cap_rgb(s.map(|v| v.max(0.0))).map(f16_round)).collect();
-    let bloom_stored = bloom.map(|v| f16_round(v.max(0.0)));
+    let bloom_stored = bloom.map(|v| v.max(0.0));
     let k = post.bloom_strength.clamp(0.0, 1.0);
     let night = if post.exposure.night >= 0.5 { NightTone::BlueShift } else { NightTone::Off };
 
@@ -354,8 +923,17 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
             scene_rgb = quantise_rg11b10(scene_rgb, true);
         }
         let mixed: [f32; 3] = std::array::from_fn(|c| scene_rgb[c] + (bloom_stored[c] - scene_rgb[c]) * k);
-        let cd = luminance(mixed) * post.exposure.cd_per_stored;
-        let exp_rgb = night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0));
+        if post.control == HdrControl::ExposureAfterCurve {
+            let toned = daylight::tone(mixed).map(|v| v.max(0.0));
+            let cd = luminance(toned) * post.exposure.cd_per_stored;
+            return night_tone(night, toned.map(|v| v * post.exposure.ev), cd).map(|v| v.clamp(0.0, 1.0));
+        }
+        let exp_rgb = if post.control == HdrControl::SkipExposureMultiply {
+            mixed
+        } else {
+            let cd = luminance(mixed) * post.exposure.cd_per_stored;
+            night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0))
+        };
         let mut toned = daylight::tone(exp_rgb);
         if post.control == HdrControl::DoubleTone {
             toned = daylight::tone(toned.map(|v| v.max(0.0)));
@@ -398,6 +976,7 @@ pub struct HdrPipelines {
     resolve_pipeline: wgpu::RenderPipeline,
     final_layout: wgpu::BindGroupLayout,
     final_pipeline: wgpu::RenderPipeline,
+    bloom: BloomPipelines,
     uniform: TrackedBuffer,
     _zero_bloom: TrackedTexture,
     zero_bloom_view: wgpu::TextureView,
@@ -543,90 +1122,336 @@ impl HdrPipelines {
         );
         let zero_bloom_view = zero_bloom.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let bloom = BloomPipelines::new(gpu);
+
         Self {
             samples,
             resolve_layout,
             resolve_pipeline,
             final_layout,
             final_pipeline,
+            bloom,
             uniform,
             _zero_bloom: zero_bloom,
             zero_bloom_view,
         }
     }
 
-    /// Uploads `HdrFinalUniform::of(post)` and encodes both the `"hdr resolve"` (`1x Rgba16Float`
-    /// plain linear average) and `"hdr final"` (per-sample exposure + `neutral_tone` -> linear
-    /// average -> `colour_view` `Rgba8UnormSrgb`) render passes.
+    /// Accessor to the compiled bloom pyramid pipelines (`TASK-S21-19`).
+    #[must_use]
+    pub const fn bloom(&self) -> &BloomPipelines {
+        &self.bloom
+    }
+
+    /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
+    /// linear average), optional `< 6 px` emitter splat passes (`cs_emitter_splat`,
+    /// `"emitter bloom splat"`, `"emitter scene readd"`), optional Sun/Moon disc splat passes
+    /// (`cs_sky_disc_splat`, `"sky disc bloom splat"`, `"sky disc scene readd"`), optional bloom
+    /// pyramid passes when `post.bloom_strength > 0.0`, and `"hdr final"`.
     ///
-    /// Returns `(render_passes_encoded, draw_calls_encoded, bytes_uploaded)` = `(2, 2, 32)`.
+    /// Returns `(passes_encoded, draw_calls_encoded, compute_dispatches, indirect_draws, bytes_uploaded)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         targets: &HdrPaneTargets,
+        pane_size: [u32; 2],
+        resolve_scratch: &mut HdrResolveScratch,
+        pyramid: &mut BloomPyramid,
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
+        mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
+        mut sky_splat: Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
-    ) -> (u64, u64, u64) {
+    ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
-        {
-            let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr resolve"),
-                timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.resolved_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            resolve_pass.set_pipeline(&self.resolve_pipeline);
-            resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
-            resolve_pass.draw(0..3, 0..1);
+
+        let mut encode_chain =
+            |resolved_view: &wgpu::TextureView,
+             source_id: u64,
+             active_pyramid: &mut BloomPyramid,
+             splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
+             sky_splat_opt: &mut Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
+             timing: &mut crate::gpu_time::FrameTiming<'_>| {
+                {
+                    let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hdr resolve"),
+                        timestamp_writes: timing.render_writes("gpu.hdr_resolve"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: resolved_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    resolve_pass.set_pipeline(&self.resolve_pipeline);
+                    resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
+                    resolve_pass.draw(0..3, 0..1);
+                }
+
+                let (splat_passes, splat_draws, splat_dispatches, splat_indirect, splat_bytes) =
+                    if post.bloom_strength > 0.0
+                        && let Some(ctx) = splat_opt.as_mut()
+                    {
+                        let input = crate::emitter_splat::EmitterSplatInput {
+                            emitter_quads: ctx.emitter_quads,
+                            uniform: ctx.uniform,
+                            glow_palette: ctx.buffers.glow_palette,
+                            colour_palette: ctx.buffers.colour_palette,
+                            slots: ctx.buffers.slots,
+                            draws: ctx.buffers.draws,
+                            culled: ctx.buffers.culled,
+                            resolved_depth_view: ctx.resolved_depth_view,
+                            resolve_scratch_view: resolved_view,
+                            hdr_scene_view: &targets.scene_view,
+                            hdr_depth_view: ctx.hdr_depth_view,
+                        };
+                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, timing)
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
+
+                let (sky_passes, sky_draws, sky_dispatches, sky_indirect, sky_bytes) = if post.bloom_strength
+                    > 0.0
+                    && let Some(ctx) = sky_splat_opt.as_mut()
+                {
+                    ctx.pipelines.encode(
+                        gpu,
+                        encoder,
+                        ctx.state,
+                        ctx.sky_bind_group,
+                        ctx.resolved_depth_view,
+                        resolved_view,
+                        &targets.scene_view,
+                        ctx.hdr_depth_view,
+                        timing,
+                    )
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+
+                let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
+                    let weights = resolve_psf_weights(
+                        post.bloom_psf,
+                        pane_size[1].max(1),
+                        usize::from(post.bloom_levels),
+                    )
+                    .expect("validated before draw");
+                    let (bp, bd, bb) = self.bloom.encode_filtered(
+                        gpu,
+                        encoder,
+                        active_pyramid,
+                        source_id,
+                        resolved_view,
+                        pane_size,
+                        &weights,
+                        post.bloom_filter,
+                        post.bloom_prefilter,
+                        post.bloom_control,
+                        None,
+                        timing,
+                    );
+                    targets.ensure_final_bloom_bind_group(gpu, self, active_pyramid);
+                    (bp, bd, bb, true)
+                } else {
+                    (0, 0, 0, false)
+                };
+
+                {
+                    let bloom_bg_guard = use_bloom_view.then(|| {
+                        targets
+                            .final_bloom_bind_group
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    });
+                    let final_bg = match bloom_bg_guard.as_ref() {
+                        Some(guard) => &guard.as_ref().expect("created above").1,
+                        None => &targets.final_zero_bind_group,
+                    };
+                    let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hdr final"),
+                        timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: colour_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    final_pass.set_pipeline(&self.final_pipeline);
+                    final_pass.set_bind_group(0, final_bg, &[]);
+                    final_pass.draw(0..3, 0..1);
+                }
+                (
+                    2 + splat_passes + sky_passes + bloom_passes,
+                    2 + splat_draws + sky_draws + bloom_draws,
+                    splat_dispatches + sky_dispatches,
+                    splat_indirect + sky_indirect,
+                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + sky_bytes + bloom_bytes,
+                )
+            };
+
+        if post.control == HdrControl::ChainPerPane {
+            let mut per_pane_guard =
+                targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let chain = per_pane_guard.get_or_insert_with(|| Box::new(PerPaneChain::new(gpu, pane_size)));
+            if chain.size != pane_size {
+                **chain = PerPaneChain::new(gpu, pane_size);
+            }
+            *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::downgrade(&chain.resolved_tex));
+            let chain_mut = &mut **chain;
+            return encode_chain(
+                &chain_mut.resolved_view,
+                chain_mut.source_id,
+                &mut chain_mut.pyramid,
+                &mut splat,
+                &mut sky_splat,
+                timing,
+            );
         }
-        {
-            let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr final"),
-                timestamp_writes: timing.render_writes("gpu.hdr_final"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: colour_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            final_pass.set_pipeline(&self.final_pipeline);
-            final_pass.set_bind_group(0, &targets.final_bind_group, &[]);
-            final_pass.draw(0..3, 0..1);
-        }
-        (2, 2, size_of::<HdrFinalUniform>() as u64)
+
+        // Release any leftover per-pane chain if this pane previously ran the `ChainPerPane` control.
+        *targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
+        *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::downgrade(resolved_arc));
+        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, &mut sky_splat, timing)
     }
 }
 
-/// Per-pane `Rgba16Float` targets (`samples`× multisampled linear HDR scene target + `1x`
-/// plain-average bloom-resolve target) and cached bind groups, allocated lazily only on beauty
-/// panes with an active post route.
+/// Shared `1x Rgba16Float` plain-average bloom-resolve scratch texture owned by [`HdrGpuState`]
+/// and reused sequentially across equal-sized HDR panes (`TASK-S21-22`, saving `8 B/px` = `15.82 MiB`
+/// per additional 1080p pane).
+#[derive(Debug, Default)]
+pub(crate) struct HdrResolveScratch {
+    size: [u32; 2],
+    source_id: u64,
+    tex: Option<Arc<TrackedTexture>>,
+    view: Option<wgpu::TextureView>,
+}
+
+impl HdrResolveScratch {
+    pub(crate) const fn new() -> Self {
+        Self { size: [0, 0], source_id: 0, tex: None, view: None }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.view = None;
+        self.tex = None;
+        self.size = [0, 0];
+        self.source_id = 0;
+    }
+
+    pub(crate) fn ensure(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+    ) -> (&Arc<TrackedTexture>, &wgpu::TextureView, u64) {
+        let size = [size[0].max(1), size[1].max(1)];
+        if self.size != size || self.tex.is_none() {
+            self.clear();
+            let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC;
+            let tex = Arc::new(tracked::texture(
+                gpu,
+                K::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some("hdr resolve scratch"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage,
+                    view_formats: &[],
+                },
+            ));
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.size = size;
+            self.source_id = next_bloom_source_id();
+            self.tex = Some(tex);
+            self.view = Some(view);
+        }
+        (
+            self.tex.as_ref().expect("allocated above"),
+            self.view.as_ref().expect("allocated above"),
+            self.source_id,
+        )
+    }
+}
+
+/// Unshared per-pane `1x Rgba16Float` resolve + `BloomPyramid` allocated ONLY under
+/// [`HdrControl::ChainPerPane`] (`T-BLM6b` paired failing control).
+#[derive(Debug)]
+pub(crate) struct PerPaneChain {
+    pub(crate) size: [u32; 2],
+    pub(crate) source_id: u64,
+    pub(crate) resolved_tex: Arc<TrackedTexture>,
+    pub(crate) resolved_view: wgpu::TextureView,
+    pub(crate) pyramid: BloomPyramid,
+}
+
+impl PerPaneChain {
+    fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+        let size = [size[0].max(1), size[1].max(1)];
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let resolved_tex = Arc::new(tracked::texture(
+            gpu,
+            K::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("pane, unshared hdr resolved"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage,
+                view_formats: &[],
+            },
+        ));
+        let resolved_view = resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            size,
+            source_id: next_bloom_source_id(),
+            resolved_tex,
+            resolved_view,
+            pyramid: BloomPyramid::new(),
+        }
+    }
+}
+
+/// Per-pane `Rgba16Float` scene target (`samples`× multisampled linear HDR scene target) and
+/// cached bind groups, allocated lazily only on beauty panes with an active post route. The `1x`
+/// resolve scratch and bloom pyramid are shared across equal-sized panes in `HdrGpuState`.
 #[derive(Debug)]
 pub(crate) struct HdrPaneTargets {
     pub(crate) pipelines_id: usize,
+    pub(crate) samples: u32,
     pub(crate) _scene_tex: TrackedTexture,
     pub(crate) scene_view: wgpu::TextureView,
-    pub(crate) resolved_tex: TrackedTexture,
-    pub(crate) resolved_view: wgpu::TextureView,
     pub(crate) resolve_bind_group: wgpu::BindGroup,
-    pub(crate) final_bind_group: wgpu::BindGroup,
+    pub(crate) final_zero_bind_group: wgpu::BindGroup,
+    pub(crate) final_bloom_bind_group: Mutex<Option<(u64, wgpu::BindGroup)>>,
+    pub(crate) last_resolved: Mutex<Option<Weak<TrackedTexture>>>,
+    pub(crate) per_pane_chain: Mutex<Option<Box<PerPaneChain>>>,
 }
 
 impl HdrPaneTargets {
@@ -651,23 +1476,8 @@ impl HdrPaneTargets {
                 view_formats: &[],
             },
         );
-        let resolved_tex = tracked::texture(
-            gpu,
-            K::Targets,
-            &wgpu::TextureDescriptor {
-                label: Some("pane, hdr resolved"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HDR_FORMAT,
-                usage,
-                view_formats: &[],
-            },
-        );
         let view_desc = wgpu::TextureViewDescriptor::default();
         let scene_view = scene_tex.create_view(&view_desc);
-        let resolved_view = resolved_tex.create_view(&view_desc);
         let scene_binding = u32::from(samples <= 1);
         let resolve_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hdr resolve"),
@@ -677,8 +1487,8 @@ impl HdrPaneTargets {
                 resource: wgpu::BindingResource::TextureView(&scene_view),
             }],
         });
-        let final_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hdr final"),
+        let final_zero_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr final zero bloom"),
             layout: &pipelines.final_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -694,13 +1504,38 @@ impl HdrPaneTargets {
         });
         Self {
             pipelines_id: std::ptr::from_ref(pipelines).addr(),
+            samples,
             _scene_tex: scene_tex,
             scene_view,
-            resolved_tex,
-            resolved_view,
             resolve_bind_group,
-            final_bind_group,
+            final_zero_bind_group,
+            final_bloom_bind_group: Mutex::new(None),
+            last_resolved: Mutex::new(None),
+            per_pane_chain: Mutex::new(None),
         }
+    }
+
+    fn ensure_final_bloom_bind_group(&self, gpu: &Gpu, pipelines: &HdrPipelines, pyramid: &BloomPyramid) {
+        let gen_id = pyramid.generation();
+        let mut guard = self.final_bloom_bind_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(id, _)| *id == gen_id) {
+            return;
+        }
+        let top_view = pyramid.top_view().expect("bloom pyramid populated");
+        let scene_binding = u32::from(self.samples <= 1);
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr final bloom"),
+            layout: &pipelines.final_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: scene_binding,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(top_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: pipelines.uniform.as_entire_binding() },
+            ],
+        });
+        *guard = Some((gen_id, bg));
     }
 }
 
@@ -1076,6 +1911,435 @@ mod tests {
             (four_panes_delta_mib - 189.84).abs() < 0.1,
             "4 panes without chain = +189.84 MiB (+5.27 MiB shared chain = +195.1 MiB <= 200 MiB): \
              got {four_panes_delta_mib:.2} MiB"
+        );
+    }
+
+    /// `T-EXP1a`: `EV = 0` is the bit-for-bit identity on the forced HDR route (`SkipExposureMultiply`
+    /// comparison) and preserves `emissive-light.md` glow figures.
+    #[test]
+    fn t_exp1a_ev_zero_identity_matches_without_multiply_bit_for_bit_and_keeps_glow() {
+        assert_eq!(PostExposure::default(), PostExposure::IDENTITY);
+        assert_eq!(PostExposure::IDENTITY.exposure_ev, 0.0);
+        assert_eq!(PostExposure::IDENTITY.scale().to_bits(), 1.0_f32.to_bits());
+        assert_eq!(PostExposure::IDENTITY.to_uniform(), Ok(ExposureUniform::IDENTITY));
+
+        let off_ev0 = HdrPost::OFF.with_exposure_ev(0.0).unwrap();
+        assert_eq!(off_ev0, HdrPost::OFF);
+        assert!(!off_ev0.is_active());
+
+        let forced_ev0 = HdrPost::FORCED_IDENTITY.with_exposure_ev(0.0).unwrap();
+        assert_eq!(forced_ev0, HdrPost::FORCED_IDENTITY);
+        assert_eq!(forced_ev0.exposure_ev(), 0.0);
+        assert!(forced_ev0.is_active());
+
+        let skip_mult = HdrPost { control: HdrControl::SkipExposureMultiply, ..HdrPost::FORCED_IDENTITY };
+        let values = [
+            0.0_f32,
+            -0.0,
+            1.0e-20,
+            6.103_515_6e-5,
+            0.02,
+            0.2,
+            0.3, // emissive-light.md §2.1 screen
+            0.5,
+            1.0,  // emissive-light.md §2.1 unit white / screen
+            20.0, // emissive-light.md §2.1 lava
+            40.0, // emissive-light.md §2.1 lamp
+            200.0,
+            60_000.0,
+        ];
+        for v in values {
+            let exp_bits = cav_core::photometry::exposed(
+                [v; 3],
+                PostExposure::IDENTITY.scale(),
+                PreExposure::IDENTITY,
+                Photometry::DEFAULT,
+                NightTone::Off,
+            )
+            .map(f32::to_bits);
+            assert_eq!(exp_bits, [v.to_bits(); 3], "exposed(EV=0) must keep exact f32 bits for {v}");
+
+            let with_ev0 = final_pass_msaa(&[[v; 3]], [0.0; 3], &forced_ev0);
+            let without_mult = final_pass_msaa(&[[v; 3]], [0.0; 3], &skip_mult);
+            assert_eq!(with_ev0, without_mult, "EV=0 must match no-multiply bit for bit at {v}");
+        }
+
+        // Mixed 4x MSAA glow edge (`40.0` over `0.2`, 1 of 4 samples): EV=0 == no-multiply bit for bit.
+        let glow_edge = [[40.0; 3], [0.2; 3], [0.2; 3], [0.2; 3]];
+        assert_eq!(
+            final_pass_msaa(&glow_edge, [0.0; 3], &forced_ev0),
+            final_pass_msaa(&glow_edge, [0.0; 3], &skip_mult)
+        );
+
+        // Paired control: non-zero exposure (`EV = +1.0`) shifts mid-tones away from no-multiply.
+        let ev_plus_one = HdrPost::FORCED_IDENTITY.with_exposure_ev(1.0).unwrap();
+        let shifted = final_pass_msaa(&[[0.2; 3]], [0.0; 3], &ev_plus_one);
+        let unshifted = final_pass_msaa(&[[0.2; 3]], [0.0; 3], &skip_mult);
+        assert!(shifted[0].abs_diff(unshifted[0]) >= 50, "EV=+1 {shifted:?} vs no-mult {unshifted:?}");
+    }
+
+    /// `T-EXP1b`: `EV = +1` doubles linear light before `neutral_tone` to `f16` rounding; applying
+    /// exposure *after* `neutral_tone` (`HdrControl::ExposureAfterCurve`) fails the doubling test.
+    #[test]
+    fn t_exp1b_ev_plus_one_doubles_linear_to_f16_before_curve_and_after_curve_fails() {
+        let ev_plus_one = HdrPost::FORCED_IDENTITY.with_exposure_ev(1.0).unwrap();
+        assert_eq!(ev_plus_one.exposure.ev, 2.0_f32);
+        assert!((ev_plus_one.exposure_ev() - 1.0).abs() < 1e-6);
+
+        let radiances = [0.01_f32, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 10.0, 40.0, 200.0];
+        for l in radiances {
+            let exposed_ev1 = cav_core::photometry::exposed(
+                [f16_round(l); 3],
+                ev_plus_one.exposure.ev,
+                PreExposure::IDENTITY,
+                Photometry::DEFAULT,
+                NightTone::Off,
+            );
+            let rel_err = (exposed_ev1[1] - 2.0 * l).abs() / (2.0 * l);
+            assert!(
+                rel_err <= 1.0e-3,
+                "L={l}: exposed_ev1={} vs 2*L={} (rel={rel_err})",
+                exposed_ev1[1],
+                2.0 * l
+            );
+
+            let at_ev1 = final_pass_msaa(&[[l; 3]], [0.0; 3], &ev_plus_one);
+            let doubled_f16 =
+                final_pass_msaa(&[[2.0 * f16_round(l); 3]], [0.0; 3], &HdrPost::FORCED_IDENTITY);
+            let doubled_exact = final_pass_msaa(&[[2.0 * l; 3]], [0.0; 3], &HdrPost::FORCED_IDENTITY);
+            assert_eq!(at_ev1, doubled_f16, "L={l}: EV=+1 must equal 2*f16_round(L) at EV=0");
+            let code_diff = (0..3).map(|c| at_ev1[c].abs_diff(doubled_exact[c])).max().unwrap();
+            assert!(code_diff <= 1, "L={l}: EV=+1 {at_ev1:?} vs 2*L at EV=0 {doubled_exact:?}");
+        }
+
+        // Straight-segment inversion test: for L in [0.10, 0.35], 2*L is in [0.20, 0.70] where
+        // `neutral_tone(x) = x - 0.04`, so inverting sRGB + 0.04 recovers 2*L within <= 3e-3.
+        for l in [0.10_f32, 0.15, 0.20, 0.25, 0.35] {
+            let code = final_pass_msaa(&[[l; 3]], [0.0; 3], &ev_plus_one);
+            let recovered_linear = srgb_decode_u8(code[1]) + 0.04;
+            let err = (recovered_linear - 2.0 * l).abs();
+            assert!(
+                err <= 3.0e-3,
+                "L={l}: recovered pre-curve {recovered_linear} vs 2*L={} (err={err})",
+                2.0 * l
+            );
+        }
+
+        // Paired failing control (`HdrControl::ExposureAfterCurve`):
+        let after_curve = HdrPost { control: HdrControl::ExposureAfterCurve, ..ev_plus_one };
+        // At L = 0.20, before-curve = 162 (`0.36` linear -> `0.40` pre-curve), after-curve = 153 (`0.32` -> `0.36`!).
+        let good_020 = final_pass_msaa(&[[0.20; 3]], [0.0; 3], &ev_plus_one);
+        let bad_020 = final_pass_msaa(&[[0.20; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_020[1], 162);
+        assert_eq!(bad_020[1], 153);
+        assert_eq!(good_020[1] - bad_020[1], 9);
+        let bad_recovered = srgb_decode_u8(bad_020[1]) + 0.04;
+        assert!((bad_recovered - 0.40).abs() > 0.035, "after-curve must fail doubling: {bad_recovered}");
+
+        // At L = 0.50, before-curve = 240, after-curve = 246 (6 codes off).
+        let good_050 = final_pass_msaa(&[[0.50; 3]], [0.0; 3], &ev_plus_one);
+        let bad_050 = final_pass_msaa(&[[0.50; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_050[1], 240);
+        assert_eq!(bad_050[1], 246);
+        assert_eq!(bad_050[1] - good_050[1], 6);
+
+        // At L = 1.00, before-curve = 250, after-curve clips to 255.
+        let good_100 = final_pass_msaa(&[[1.00; 3]], [0.0; 3], &ev_plus_one);
+        let bad_100 = final_pass_msaa(&[[1.00; 3]], [0.0; 3], &after_curve);
+        assert_eq!(good_100[1], 250);
+        assert_eq!(bad_100[1], 255);
+    }
+
+    /// `T-EXP1c`: `exposure_ev` in `EXPOSURE_EV_RANGE` (`-24..=+24` stops) is validated with named
+    /// errors (`HdrRouteError::InvalidExposure`), data/unshaded panes remain refused, and
+    /// `HdrControl::BypassExposureRange` accepts `1e30` and `NaN` as the paired failing control.
+    #[test]
+    fn t_exp1c_exposure_ev_range_validation_named_errors_and_control() {
+        assert_eq!((*EXPOSURE_EV_RANGE.start(), *EXPOSURE_EV_RANGE.end()), (-24.0, 24.0));
+        for ev in [-24.0_f32, -18.6, -1.0, -0.0, 0.0, 1.0, 18.6, 24.0] {
+            let pe = PostExposure::from_ev(ev).expect("in-range EV accepted");
+            assert_eq!(pe.scale(), scale_for_ev(ev));
+            let post = HdrPost::OFF.with_post_exposure(pe).expect("lowered to HdrPost");
+            assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &post), Ok(()));
+        }
+        assert_eq!(PostExposure::from_ev(-0.0).unwrap().scale().to_bits(), 1.0_f32.to_bits());
+
+        // Out-of-range and non-finite values refused with named errors:
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                PostExposure::from_ev(bad),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+            assert_eq!(
+                HdrPost::OFF.with_exposure_ev(bad),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+            assert_eq!(
+                validate_exposure_ev(bad, HdrControl::None),
+                Err(HdrRouteError::InvalidExposure(ExposureError::NotFinite))
+            );
+        }
+        for bad_hi in [24.01_f32, 1.0e30] {
+            assert_eq!(
+                PostExposure::from_ev(bad_hi),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooHigh { ev: bad_hi, max: 24.0 }))
+            );
+            assert_eq!(
+                HdrPost::OFF.with_exposure_ev(bad_hi),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooHigh { ev: bad_hi, max: 24.0 }))
+            );
+        }
+        for bad_lo in [-24.01_f32, -1.0e30] {
+            assert_eq!(
+                PostExposure::from_ev(bad_lo),
+                Err(HdrRouteError::InvalidExposure(ExposureError::TooLow { ev: bad_lo, min: -24.0 }))
+            );
+        }
+
+        // Direct `ExposureUniform` smuggling is also caught by `validate_hdr_pane`:
+        for (bad_scale, expected) in [
+            (f32::NAN, ExposureError::NotFinite),
+            (f32::INFINITY, ExposureError::NotFinite),
+            (0.0, ExposureError::NotFinite),
+            (-1.0, ExposureError::NotFinite),
+            (2.0_f32.powi(25), ExposureError::TooHigh { ev: 25.0, max: 24.0 }),
+            (2.0_f32.powi(-25), ExposureError::TooLow { ev: -25.0, min: -24.0 }),
+        ] {
+            let smuggled = HdrPost {
+                forced: true,
+                exposure: ExposureUniform { ev: bad_scale, ..ExposureUniform::IDENTITY },
+                ..HdrPost::OFF
+            };
+            assert_eq!(
+                validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &smuggled),
+                Err(HdrRouteError::InvalidExposure(expected))
+            );
+        }
+
+        // Data look and non-Shaded styles are still refused even with valid exposure:
+        let valid_ev2 = HdrPost::OFF.with_exposure_ev(2.0).unwrap();
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, LookSpec::data(), &valid_ev2),
+            Err(HdrRouteError::DataLookRefused)
+        );
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Flat, LookSpec::beauty(), &valid_ev2),
+            Err(HdrRouteError::UnshadedStyleRefused(DrawStyle::Flat))
+        );
+
+        // Paired failing control (`HdrControl::BypassExposureRange`): accepts 1e30 and NaN.
+        assert_eq!(validate_exposure_ev(1.0e30, HdrControl::BypassExposureRange), Ok(1.0e30));
+        assert!(validate_exposure_ev(f32::NAN, HdrControl::BypassExposureRange).unwrap().is_nan());
+        let bypassed = HdrPost {
+            forced: true,
+            exposure: ExposureUniform { ev: 2.0_f32.powi(30), ..ExposureUniform::IDENTITY },
+            control: HdrControl::BypassExposureRange,
+            ..HdrPost::OFF
+        };
+        assert_eq!(validate_hdr_pane(DrawStyle::Shaded, LookSpec::beauty(), &bypassed), Ok(()));
+    }
+
+    /// `T-LOOK1`: `HdrPost::from_spec` lowers `PostSpec` cleanly, `validate_hdr_pane` refuses an
+    /// unvalidated data-layers look carrying `post`, and the same `LookSpec` PSF at `720p` and
+    /// `1440p` keeps `R50` and `R90` equal in pane-height units within `<= 15 %` while a fixed pixel
+    /// radius differs by `~2x`.
+    #[test]
+    fn t_look1_hdr_post_from_spec_and_scale_invariance_720p_1440p() {
+        use crate::bloom::{
+            bloom_pyramid_f32, encircled_energy_radius, image_encircled_energy_profile,
+            target_encircled_energy,
+        };
+        use cav_sim::look::{BloomPsfSpec, PostQuality, PostSpec};
+
+        let beauty_hdr = HdrPost::from_spec(PostSpec::beauty()).expect("valid beauty post");
+        assert!(beauty_hdr.is_active());
+        assert_eq!(beauty_hdr.bloom_strength, 0.03);
+        assert_eq!(beauty_hdr.bloom_levels, 6);
+        assert_eq!(beauty_hdr.exposure_ev(), 0.0);
+
+        let off_hdr = HdrPost::from_spec(PostSpec { quality: PostQuality::Off, ..PostSpec::beauty() })
+            .expect("off post");
+        assert_eq!(off_hdr, HdrPost::OFF);
+        assert!(!off_hdr.is_active());
+
+        // Unvalidated data-layers look carrying `post` is still refused with `DataLookRefused`.
+        let unvalidated_data = LookSpec { post: Some(PostSpec::beauty()), ..LookSpec::data() };
+        assert_eq!(
+            validate_hdr_pane(DrawStyle::Shaded, unvalidated_data, &beauty_hdr),
+            Err(HdrRouteError::DataLookRefused)
+        );
+
+        // `T-LOOK1c` CPU reference: same `LookSpec` at 720p and 1440p gives bloom radii equal in
+        // pane-height units within `<= 15 %`, while raw pixel radii scale by `~2.0x`.
+        let side = 512u32;
+        let centre = [256u32, 256u32];
+        let mut impulse = vec![[0.0_f32; 3]; (side * side) as usize];
+        impulse[(centre[1] * side + centre[0]) as usize] = [64.0, 64.0, 64.0];
+
+        for psf_spec in [BloomPsfSpec::DEFAULT_POWER_LAW, BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1080.0 }]
+        {
+            let psf = BloomPsf::from_spec(psf_spec).unwrap();
+            let w720 = resolve_psf_weights(psf, 720, 6).unwrap();
+            let w1440 = resolve_psf_weights(psf, 1440, 6).unwrap();
+
+            let b720 = bloom_pyramid_f32(&impulse, [side, side], &w720, BloomControl::None);
+            let b1440 = bloom_pyramid_f32(&impulse, [side, side], &w1440, BloomControl::None);
+
+            let t720 = target_encircled_energy(psf, 720).unwrap();
+            let t1440 = target_encircled_energy(psf, 1440).unwrap();
+            let p720 = image_encircled_energy_profile(&b720, [side, side], centre, t720.len());
+            let p1440 = image_encircled_energy_profile(&b1440, [side, side], centre, t1440.len());
+
+            for (label, frac) in [("R50", 0.5), ("R90", 0.9)] {
+                let r_720_px = encircled_energy_radius(&p720, frac);
+                let r_1440_px = encircled_energy_radius(&p1440, frac);
+                let h720 = r_720_px / 720.0;
+                let h1440 = r_1440_px / 1440.0;
+                let rel_between = (h1440 - h720).abs() / (0.5 * (h1440 + h720));
+                let target_720 = encircled_energy_radius(&t720, frac);
+                let target_1440 = encircled_energy_radius(&t1440, frac);
+                println!(
+                    "T-LOOK1c {psf_spec:?} {label}: 720p={r_720_px:.2}/{target_720:.2} px (h={h720:.6}), \
+                     1440p={r_1440_px:.2}/{target_1440:.2} px (h={h1440:.6}), rel_between={rel_between:.3}"
+                );
+                assert!(
+                    rel_between <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label}: 720p={h720:.6} vs 1440p={h1440:.6} (rel={rel_between:.3})"
+                );
+                assert!(
+                    (r_720_px - target_720).abs() / target_720 <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label} 720p: got {r_720_px:.2} vs target {target_720:.2}"
+                );
+                assert!(
+                    (r_1440_px - target_1440).abs() / target_1440 <= 0.15,
+                    "T-LOOK1c {psf_spec:?} {label} 1440p: got {r_1440_px:.2} vs target {target_1440:.2}"
+                );
+
+                // Paired failing control (pixel ratio ~2.0x between 720p and 1440p).
+                let px_ratio = r_1440_px / r_720_px;
+                assert!(
+                    (1.75..=2.25).contains(&px_ratio),
+                    "T-LOOK1c pixel control {psf_spec:?} {label}: expected ~2x pixel ratio, got {px_ratio:.3}"
+                );
+            }
+        }
+
+        // Paired failing control: a fixed pixel radius (6.0 px at both 720p and 1440p) differs by
+        // ~2x in pane-height units (> 60 %, failing <= 15 %).
+        let fixed_720 = BloomPsf::from_spec(BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 720.0 }).unwrap();
+        let fixed_1440 = BloomPsf::from_spec(BloomPsfSpec::Gaussian { sigma_frac: 6.0 / 1440.0 }).unwrap();
+        let b_fixed_720 = bloom_pyramid_f32(
+            &impulse,
+            [side, side],
+            &resolve_psf_weights(fixed_720, 720, 6).unwrap(),
+            BloomControl::None,
+        );
+        let b_fixed_1440 = bloom_pyramid_f32(
+            &impulse,
+            [side, side],
+            &resolve_psf_weights(fixed_1440, 1440, 6).unwrap(),
+            BloomControl::None,
+        );
+        let r90_fixed_720_h = encircled_energy_radius(
+            &image_encircled_energy_profile(&b_fixed_720, [side, side], centre, 96),
+            0.9,
+        ) / 720.0;
+        let r90_fixed_1440_h = encircled_energy_radius(
+            &image_encircled_energy_profile(&b_fixed_1440, [side, side], centre, 96),
+            0.9,
+        ) / 1440.0;
+        let fixed_ratio = r90_fixed_720_h / r90_fixed_1440_h;
+        assert!(
+            (1.75..=2.25).contains(&fixed_ratio),
+            "T-LOOK1c fixed-pixel control must differ by ~2x in pane-height units, got {fixed_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn t_blm6_ladder_lowering_memory_estimate_and_post_caps() {
+        use cav_sim::look::{BloomPsfSpec, BloomSpec, PostQuality, PostSpec};
+
+        // 1. Quality ladder lowering (`Off`, `Low`, `Standard`, `High`):
+        let spec_for = |quality: PostQuality| PostSpec {
+            quality,
+            bloom: BloomSpec { levels: 6, ..PostSpec::beauty().bloom },
+            ..PostSpec::beauty()
+        };
+        let low = HdrPost::from_spec(spec_for(PostQuality::Low)).unwrap();
+        assert_eq!(low.bloom_filter, BloomFilter::DualKawase);
+        assert!(!low.bloom_prefilter);
+        assert_eq!(low.bloom_levels, 4);
+
+        let std_post = HdrPost::from_spec(spec_for(PostQuality::Standard)).unwrap();
+        assert_eq!(std_post.bloom_filter, BloomFilter::Cod13);
+        assert!(!std_post.bloom_prefilter);
+        assert_eq!(std_post.bloom_levels, 6);
+
+        let high = HdrPost::from_spec(spec_for(PostQuality::High)).unwrap();
+        assert_eq!(high.bloom_filter, BloomFilter::Cod13);
+        assert!(high.bloom_prefilter);
+        assert_eq!(high.bloom_levels, 7);
+
+        let explicit6 = PostSpec {
+            quality: PostQuality::Low,
+            bloom: BloomSpec {
+                psf: BloomPsfSpec::Levels { weights: [0.4, 0.3, 0.15, 0.1, 0.03, 0.02, 0.0], len: 6 },
+                ..PostSpec::beauty().bloom
+            },
+            ..PostSpec::beauty()
+        };
+        let low_sliced = HdrPost::from_spec(explicit6).unwrap();
+        assert_eq!(low_sliced.bloom_levels, 4);
+
+        // 2. Web & phone `default_off`: uncustomised `PostSpec::beauty()` becomes `Off` while
+        //    an explicitly requested bloom keeps its requested tier (subject to pane-size/memory caps):
+        let res_web_default = resolve_capped_post(PostSpec::beauty(), [1280, 720], &PostCaps::web(), None);
+        assert_eq!(res_web_default.effective.quality, PostQuality::Off);
+        assert!(res_web_default.reasons.is_empty());
+        assert_eq!(res_web_default.note, None);
+
+        let custom_high = PostSpec { quality: PostQuality::High, ..PostSpec::beauty() };
+        let res_phone_size = resolve_capped_post(custom_high, [1920, 1080], &PostCaps::phone(), None);
+        assert_eq!(res_phone_size.effective.quality, PostQuality::Standard);
+        assert!(res_phone_size.reasons.contains(&CapReason::PaneSize));
+        assert!(res_phone_size.note.as_deref().unwrap().contains("capped (pane size)"));
+
+        // 3. Per-pane memory cap steps `High` down to `Standard` with badge, while `uncapped()` keeps `High`:
+        let est_1080p_high = estimated_pane_hdr_bytes([1920, 1080], PostQuality::High, 7);
+        let est_1080p_std = estimated_pane_hdr_bytes([1920, 1080], PostQuality::Standard, 6);
+        assert!(est_1080p_high > 110 << 20);
+        assert!(est_1080p_std <= 110 << 20);
+        let mem_caps = PostCaps { pane_memory_cap_bytes: Some(110 << 20), ..PostCaps::desktop() };
+        let res_mem = resolve_capped_post(custom_high, [1920, 1080], &mem_caps, None);
+        assert_eq!(res_mem.effective.quality, PostQuality::Standard);
+        assert_eq!(res_mem.reasons, vec![CapReason::PaneMemory]);
+        assert_eq!(res_mem.note.as_deref(), Some("post: capped (pane memory)"));
+
+        let res_uncapped = resolve_capped_post(custom_high, [1920, 1080], &PostCaps::uncapped(), None);
+        assert_eq!(res_uncapped.effective.quality, PostQuality::High);
+        assert!(res_uncapped.reasons.is_empty());
+
+        // 4. `PostCapState` ignores stale pre-decision GPU timestamps and steps down cleanly:
+        let mut cap_state = PostCapState::default();
+        let time_caps = PostCaps { frame_time_cap_ms: Some(10.0), ..PostCaps::desktop() };
+        assert_eq!(cap_state.update(PostQuality::High, &time_caps, None, 1), None);
+        // Stale frame `0` from before `requested_quality` decision at frame `1` is ignored:
+        let frame_times = |frame: u64, frame_ms: f64| crate::gpu_time::GpuFrameTimes {
+            frame,
+            scopes: Vec::new(),
+            frame_ms,
+            frame_source: crate::gpu_time::FrameSource::Passes,
+            alignment: None,
+            vertex_invocations: None,
+            fragment_invocations: None,
+        };
+        let stale = frame_times(0, 40.0);
+        assert_eq!(cap_state.update(PostQuality::High, &time_caps, Some(&stale), 2), None);
+        // Post-decision frame `2` exceeding `10.0 ms` steps `High -> Standard`:
+        let slow = frame_times(2, 15.0);
+        assert_eq!(
+            cap_state.update(PostQuality::High, &time_caps, Some(&slow), 3),
+            Some(PostQuality::Standard)
         );
     }
 }

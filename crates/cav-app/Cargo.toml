@@ -42,8 +42,11 @@ js-sys = "0.3.107"
 log = "0.4.35"
 wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = [
-  "Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "EventTarget", "File",
-  "HtmlAnchorElement", "HtmlElement", "MessageEvent", "MouseEvent", "Url", "Window", "Worker", "WorkerOptions", "WorkerType",
+  "AudioContext", "AudioContextOptions", "AudioContextState", "AudioDestinationNode", "AudioNode",
+  "AudioWorklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "Blob", "BlobPropertyBag",
+  "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "EventTarget", "File",
+  "HtmlAnchorElement", "HtmlElement", "MessageEvent", "MessagePort", "MouseEvent", "Url",
+  "Window", "Worker", "WorkerOptions", "WorkerType",
 ] }
 
 [lints]

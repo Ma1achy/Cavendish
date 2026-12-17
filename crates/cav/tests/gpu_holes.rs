@@ -1105,6 +1105,8 @@ fn lt6_smooth_two_to_one_fixture() -> (cav_sim::world::clipmap::WorldFrame, LodF
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let hash = world_spec.hash();
     let world = World::new(&world_spec);
@@ -1295,6 +1297,8 @@ fn gpu_lt6_unbalanced_two_level_smooth_cut_control_cracks() {
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let hash = world_spec.hash();
     let world = World::new(&world_spec);
@@ -1419,6 +1423,8 @@ fn lt6_l1_to_l0_fixture() -> (cav_sim::world::clipmap::WorldFrame, LodFrame) {
         lod: cav_sim::world::LodSpec { error_px: 4.0 },
         base: Default::default(),
         recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let hash = world_spec.hash();
     let world = World::new(&world_spec);

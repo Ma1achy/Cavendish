@@ -61,8 +61,9 @@ pub fn tier(root: &Path) -> Result<(), String> {
 
 /// The renderer's WGSL modules as the page makes them: a module of several files is the files
 /// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
-const WGSL_MODULES: [(&str, &[&str]); 10] = [
+const WGSL_MODULES: [(&str, &[&str]); 23] = [
     ("shaders", &["shaders.wgsl"]),
+    ("rig", &["rig.wgsl"]),
     ("depth_resolve", &["depth_resolve.wgsl"]),
     (
         "world_render",
@@ -74,6 +75,10 @@ const WGSL_MODULES: [(&str, &[&str]); 10] = [
             "light_fetch.wgsl",
             "voxel_colour.wgsl",
             "aerial.wgsl",
+            "sun_shadow.wgsl",
+            "clouds_shadow.wgsl",
+            "emitter_world.wgsl",
+            "sway.wgsl",
         ],
     ),
     ("world_march", &["world_march.wgsl", "world_common.wgsl"]),
@@ -81,8 +86,20 @@ const WGSL_MODULES: [(&str, &[&str]); 10] = [
     ("light_volume", &["light_volume.wgsl"]),
     ("exposure", &["exposure.wgsl"]),
     ("atmosphere", &["atmosphere.wgsl"]),
-    ("sky", &["tone.wgsl", "sky.wgsl"]),
+    ("sky", &["tone.wgsl", "clouds_c1.wgsl", "sky.wgsl"]),
+    ("sky_disc_splat", &["tone.wgsl", "clouds_c1.wgsl", "sky.wgsl", "sky_disc_splat.wgsl"]),
+    ("clouds_march", &["tone.wgsl", "aerial.wgsl", "clouds_common.wgsl", "clouds_march.wgsl"]),
+    ("clouds_shadow_map", &["clouds_common.wgsl", "clouds_shadow_map.wgsl"]),
+    ("clouds_composite", &["tone.wgsl", "clouds_composite.wgsl"]),
+    ("clouds_dome_march", &["tone.wgsl", "clouds_common.wgsl", "clouds_dome_march.wgsl"]),
+    ("clouds_dome_composite", &["tone.wgsl", "aerial.wgsl", "clouds_dome_composite.wgsl"]),
+    ("clouds_reproject", &["tone.wgsl", "aerial.wgsl", "clouds_common.wgsl", "clouds_reproject.wgsl"]),
+    ("bloom", &["bloom.wgsl"]),
     ("hdr", &["tone.wgsl", "exposure.wgsl", "hdr.wgsl"]),
+    ("emitter_splat", &["tone.wgsl", "exposure.wgsl", "emitter_splat.wgsl"]),
+    ("haze", &["tone.wgsl", "light_fetch.wgsl", "haze.wgsl"]),
+    ("haze_composite", &["haze_composite.wgsl"]),
+    ("rain", &["rain.wgsl"]),
 ];
 
 /// Every WGSL module compiled in headless Chrome (Tint), with a planted module as its control
@@ -230,7 +247,58 @@ fn equivalence(root: &Path) -> Result<(), String> {
     );
     wasm.env("CAV_WEB_EQUIVALENCE", &numbers)
         .env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "wasm-bindgen-test-runner");
-    step("equivalence: wasm against native (Node.js)", wasm)
+    step("equivalence: wasm against native (Node.js)", wasm)?;
+    audio_equivalence(root)
+}
+
+/// Offline audio bytes (`SA-7` & `SA-20`) in wasm under wasm-bindgen's runner in Node.js, held to
+/// the native bytes bit for bit (`0` differing bytes).
+fn audio_equivalence(root: &Path) -> Result<(), String> {
+    let bytes_path = root.join("target/web/audio-equivalence-native.bin");
+    let bytes_path = bytes_path.to_string_lossy().replace('\\', "/");
+    let mut native =
+        cargo(root, &["test", "-p", "cav-audio", "--test", "web_equivalence", "--", "--ignored"]);
+    native.env("CAV_AUDIO_WEB_EQUIVALENCE", &bytes_path);
+    step("audio equivalence: native bytes", native)?;
+
+    let mut lint = cargo(
+        root,
+        &[
+            "clippy",
+            "--target",
+            TARGET,
+            "-p",
+            "cav-audio",
+            "--test",
+            "web_equivalence",
+            "--quiet",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    );
+    lint.env("CAV_AUDIO_WEB_EQUIVALENCE", &bytes_path);
+    step("clippy (wasm32, audio equivalence test)", lint)?;
+
+    let mut wasm = cargo(
+        root,
+        &[
+            "test",
+            "--profile",
+            "web",
+            "--target",
+            TARGET,
+            "-p",
+            "cav-audio",
+            "--test",
+            "web_equivalence",
+            "--",
+            "--nocapture",
+        ],
+    );
+    wasm.env("CAV_AUDIO_WEB_EQUIVALENCE", &bytes_path)
+        .env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "wasm-bindgen-test-runner");
+    step("audio equivalence: wasm against native (SA-7 & SA-20, Node.js)", wasm)
 }
 
 /// The wasm-bindgen version `Cargo.lock` holds.
@@ -270,10 +338,11 @@ fn size(path: &Path) -> Result<u64, String> {
 /// Text files under `crates/cav-app/web` into which `{{revision}}` (and in `index.html`,
 /// `{{wasm_bytes}}`) is stamped so every asset address carries `?v=…` across CDN redeployments and
 /// the progress bar knows the uncompressed `.wasm` size even under `Content-Encoding: gzip`.
-const STAMPED_FILES: [&str; 3] = ["index.html", "start.js", "worker.js"];
+const STAMPED_FILES: [&str; 4] = ["index.html", "start.js", "worker.js", "audio-worklet.js"];
 
 /// Static assets under `crates/cav-app/web` copied unchanged into `target/web/dist`.
-const STATIC_FILES: [&str; 7] = [
+const STATIC_FILES: [&str; 8] = [
+    "audio-worklet-env.js",
     "favicon.svg",
     "favicon.ico",
     "apple-touch-icon.png",
@@ -771,6 +840,23 @@ mod tests {
     }
 
     #[test]
+    fn audio_worklet_js_runs_wire_protocol_without_shared_array_buffer() {
+        let root = crate::root();
+        let output = crate::gentle("node")
+            .current_dir(&root)
+            .arg(root.join("scripts/web_audio_worklet_test.mjs"))
+            .output()
+            .expect("node runs scripts/web_audio_worklet_test.mjs");
+        assert!(
+            output.status.success(),
+            "scripts/web_audio_worklet_test.mjs failed ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn web_build_stamps_the_revision_across_the_page_and_its_scripts() {
         let root = crate::root();
         let web_dir = root.join("crates/cav-app/web");
@@ -784,6 +870,7 @@ mod tests {
         let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
         let start_js = std::fs::read_to_string(dist.join("start.js")).unwrap();
         let worker_js = std::fs::read_to_string(dist.join("worker.js")).unwrap();
+        let worklet_js = std::fs::read_to_string(dist.join("audio-worklet.js")).unwrap();
         assert!(index.contains(&format!("<meta name=\"revision\" content=\"{rev}\">")));
         assert!(index.contains(&format!("<meta name=\"wasm-bytes\" content=\"{wasm_bytes}\">")));
         assert!(index.contains(&format!("srcset=\"logo-anim-light.gif?v={rev}\"")));
@@ -791,7 +878,14 @@ mod tests {
         assert!(index.contains(&format!("src=\"start.js?v={rev}\"")));
         assert!(start_js.contains(&format!("\"?v={rev}\"")));
         assert!(worker_js.contains(&format!("\"./cavendish.js?v={rev}\"")));
-        for (name, text) in [("index.html", &index), ("start.js", &start_js), ("worker.js", &worker_js)] {
+        assert!(worklet_js.contains(&format!("\"./audio-worklet-env.js?v={rev}\"")));
+        assert!(worklet_js.contains(&format!("\"./cavendish.js?v={rev}\"")));
+        for (name, text) in [
+            ("index.html", &index),
+            ("start.js", &start_js),
+            ("worker.js", &worker_js),
+            ("audio-worklet.js", &worklet_js),
+        ] {
             assert!(!text.contains("{{"), "{name} kept an unreplaced placeholder");
         }
         // CSP invariants: same-origin scripts + wasm compilation only, explicit worker/connect/img

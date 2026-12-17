@@ -2,10 +2,10 @@
 // distance fog (`docs/research/atmosphere.md` §§1, 4.5, 8.5, 10; Hillaire 2020 §5.4).
 //
 // Appended to `world_render.wgsl` by `world::render_source` (`crates/cav-render/src/aerial.rs` is
-// its exact `f32` CPU twin). Bound at `@group(2)` across all world render pipelines (`vs_chunk`,
-// `vs_quad`, `vs_surface`, `vs_surface_chunk`, `fs_chunk` and `fs_surface`, so near L0 meshes and
-// far smooth coarse LOD surfaces evaluate the exact same camera-to-surface distance and froxel lookup
-// with zero seam).
+// its exact `f32` CPU twin) and bound at `@group(2)` across all world render pipelines (`vs_chunk`,
+// `vs_quad`, `vs_surface`, `vs_surface_chunk`, `fs_chunk` and `fs_surface`) as well as volumetric
+// cloud marching (`clouds_march.wgsl`), providing `aerial_is_on`, `aerial_transmittance`, and
+// `aerial_inscatter` (`world_render.wgsl` defines `aerial_apply` using `w.eye` and `w.forward`).
 //
 // In the data look (or when `aerial_perspective` is off), `aerial.viewport.z` is `0.0` (`aerial_dummy`
 // bound at `@group(2)`), `aerial_apply` returns `colour` untouched, and `daylight_finish` falls back
@@ -106,28 +106,4 @@ fn aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
         raw = a * (1.0 - fz) + b * fz;
     }
     return max(raw, vec3<f32>(0.0)) * aerial.viewport.w;
-}
-
-// Applies `colour = colour * T_rgb + L_inscatter` in linear unit-white light before tone mapping
-// (`pos` in target-relative metres, `frag_xy` in fragment pixel coordinates `@builtin(position).xy`).
-fn aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
-    if !aerial_is_on() {
-        return colour;
-    }
-    let from_eye = pos - w.eye.xyz;
-    let ortho = w.eye.w > 0.5;
-    let raw_dist = select(length(from_eye), dot(from_eye, w.forward.xyz), ortho);
-    let distance = max(raw_dist, 0.0);
-    var dir_z = clamp(w.forward.z, -1.0, 1.0);
-    if !ortho && raw_dist > 1.0e-6 {
-        dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
-    }
-    var u = frag_xy.x * aerial.viewport.x;
-    if aerial.extra.y >= 0.5 {
-        u = 1.0 - u;
-    }
-    let v = frag_xy.y * aerial.viewport.y;
-    let t_rgb = aerial_transmittance(dir_z, distance);
-    let l_in = aerial_inscatter(u, v, distance);
-    return colour * t_rgb + l_in;
 }

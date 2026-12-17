@@ -21,19 +21,27 @@
 pub mod aerial;
 pub mod ao;
 pub mod atmosphere;
+pub mod bloom;
 pub mod camera;
+pub mod clouds;
 pub mod colour;
 pub mod daylight;
+pub mod emitter_splat;
 pub mod exposure;
 pub mod gpu_time;
+pub mod haze;
 pub mod hdr;
 pub mod light_shadow;
 pub mod light_volume;
 pub mod look;
 pub mod path;
+pub mod rain;
 pub mod renderer;
+pub mod rig;
 pub mod scene;
 pub mod sky;
+pub mod sun_shadow;
+pub mod sway;
 pub mod tracked;
 pub mod voxel_colour;
 pub mod world;
@@ -43,6 +51,7 @@ pub use renderer::{
     COLOUR_FORMAT, Frame, PaneTarget, Renderer, SceneBufferStats, decode_png, encode_png, is_float_depth,
     reversed_z_depth_bias,
 };
+pub use rig::{RigDrawBatch, RigGpuStats, RigInstance};
 pub use scene::{
     BACKGROUND_SRGB, BODY_RADIUS, BODY_SRGB, Drawables, MAX_MARKS, PAPER_SRGB, Part, decimation, drawables,
     drawables_at, mark_step, tower_srgb,

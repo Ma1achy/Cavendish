@@ -22,7 +22,7 @@ struct World {
     band: vec4<f32>,
     // x: quad draw end (`0..x` are quad draws); y: total draw count (`x..y` are surface draws);
     // z: 1 to expose buried brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control);
-    // w: first surface draw index (`== x`).
+    // w: packed emitter-splat viewport `width | (height << 16)` (`emitter_is_splatted`).
     draws: vec4<u32>,
     // x: 1 to force `m = 0` on 2:1 boundary faces (`LT-6` seam-crack control);
     // y: 1 to leave negative-axis quad faces CW (`WL-M2` control);
@@ -39,6 +39,15 @@ struct World {
     // x: 1 to vary each cell's colour by its material's rule (the beauty look's `voxel_colour`
     // layer, `voxel_colour.wgsl`); y: the target's height above the world's origin plane, metres.
     colour: vec4<f32>,
+    // Visual-only wind sway (`sway.wgsl`), all zero in the data look:
+    // [0]: (enabled, time_wrapped_s, wind_speed_mps, gust_strength)
+    // [1]: (dir_x, dir_y, origin_mod_x, origin_mod_y)
+    // [2]: (origin_mod_z, pivot_z_world, default_height_m, inflate_m)
+    wind: array<vec4<f32>, 3>,
+    // Ground wetness BRDF (`rain.rs`), all zero when dry or in the data look:
+    // x: ground_wetness in [0, 1]; y: wet diffuse albedo factor; z: specular Fresnel strength;
+    // w: 1.0 for the `DryAlbedo` failing control (`0.0` in production).
+    rain: vec4<f32>,
 };
 
 struct Slot {
@@ -65,8 +74,8 @@ struct Draw {
 @group(0) @binding(3) var<storage, read> quads: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> draws: array<Draw>;
 @group(0) @binding(5) var<storage, read> culled: array<u32>;
-@group(0) @binding(7) var<storage, read> surface_verts: array<u32>;
-@group(0) @binding(8) var<storage, read> surface_indices: array<u32>;
+@group(0) @binding(9) var<storage, read> surface_verts: array<u32>;
+@group(0) @binding(10) var<storage, read> surface_indices: array<u32>;
 
 // The world's face normal: 0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z.
 fn axis_normal(face: u32) -> vec3<f32> {
@@ -97,36 +106,137 @@ fn key_light(normal: vec3<f32>) -> f32 {
     return max(dot(normal, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
 }
 
-fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+fn shade_shadowed(base: vec3<f32>, normal: vec3<f32>, sun_vis: f32) -> vec3<f32> {
     if w.params.z < 0.5 {
         return base;
     }
     if w.daylight[0].x > 0.5 {
-        return base * daylight_light(normal, 1.0);
+        return base * daylight_light_shadowed(normal, 1.0, sun_vis);
     }
-    let key = key_light(normal);
+    let key = key_light(normal) * sun_vis;
     return base * (0.38 + 0.62 * key);
+}
+
+fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    return shade_shadowed(base, normal, 1.0);
+}
+
+const WET_WATER_F0: f32 = 0.020408;
+
+fn wet_schlick_fresnel(cos_theta: f32) -> f32 {
+    let om = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let om2 = om * om;
+    return WET_WATER_F0 + (1.0 - WET_WATER_F0) * (om2 * om2 * om);
 }
 
 // `shade` and, where the light volume is on (bind group 1, `light_fetch.wgsl`) and the draw is lit,
 // the light of the world's emitters on the face: the albedo times the face's irradiance over pi,
-// added (TASK-S21-10). `face` is the world's (0 −x, 1 +x, 2 −y, 3 +y, 4 −z, 5 +z), `pos` the point
-// in metres from the target. With the volume off the result is `shade`'s, bit for bit.
-fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
+// added (TASK-S21-10). When ground wetness is active (`w.rain.x > 0.0` on upward faces), darkens
+// diffuse albedo by the stated factor and adds a water-film Fresnel + GGX specular layer
+// (`TASK-S21-39`). With the volume, sun shadows, and wetness off the result is `shade`'s, bit for bit.
+fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m: f32) -> vec3<f32> {
     let normal = axis_normal(face);
-    var colour = shade_ao(base, normal, occlusion);
-    if (w.params.z > 0.5) && (light.on.x == 1u) {
+    var sun_vis = 1.0;
+    if w.params.z > 0.5 && sun_shadow_is_on() {
+        sun_vis = sun_shadow_visibility(pos, normal, cell_m);
+    }
+    var cloud_vis = 1.0;
+    if w.params.z > 0.5 && cloud_shadow_is_on() {
+        cloud_vis = cloud_shadow_visibility(pos);
+        sun_vis = sun_vis * cloud_vis;
+    }
+    let face_wet = select(0.0, clamp(w.rain.x * max(normal.z, 0.0), 0.0, 1.0), w.params.z > 0.5 && w.rain.x > 0.0);
+    var eff_base = base;
+    var fresnel_v = 0.0;
+    var view_dir = -w.forward.xyz;
+    var ndv = 1.0;
+    if face_wet > 0.0 {
+        if w.rain.w < 0.5 {
+            eff_base = base * mix(1.0, w.rain.y, face_wet);
+        }
+        if w.eye.w <= 0.5 {
+            let to_eye = w.eye.xyz - pos;
+            let len_eye = length(to_eye);
+            if len_eye > 1.0e-5 {
+                view_dir = to_eye / len_eye;
+            }
+        }
+        ndv = max(dot(normal, view_dir), 1.0e-4);
+        fresnel_v = wet_schlick_fresnel(ndv);
+        eff_base = eff_base * (1.0 - face_wet * fresnel_v * w.rain.z);
+    }
+    var colour = shade_ao_shadowed(eff_base, normal, occlusion, sun_vis);
+    if w.params.z > 0.5 && light.on.x == 1u {
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
-        colour = colour + base * light_irradiance(pos, normal, lobe) * 0.3183099;
+        let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
+        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * (0.3183099 * lamp_scale);
+    }
+    if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
+        let refl_dir = reflect(-view_dir, normal);
+        let sky_refl = mix(w.daylight[5].xyz, w.daylight[3].xyz, clamp(refl_dir.z, 0.0, 1.0));
+        let refl_ao = select(1.0, ao_factor(clamp(occlusion, 0.0, 3.0)), w.look.x > 0.0);
+        var spec = fresnel_v * sky_refl * refl_ao;
+        let sun_dir = w.daylight[1].xyz;
+        let ndl = max(dot(normal, sun_dir), 0.0);
+        if ndl > 0.0 && sun_vis > 0.0 {
+            let half_raw = sun_dir + view_dir;
+            let half_len = length(half_raw);
+            if half_len > 1.0e-6 {
+                let half_v = half_raw / half_len;
+                let ndh = max(dot(normal, half_v), 0.0);
+                let vdh = max(dot(view_dir, half_v), 0.0);
+                let f_sun = wet_schlick_fresnel(vdh);
+                let alpha = mix(0.30, 0.06, face_wet);
+                let a2 = alpha * alpha;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (3.14159265 * max(denom * denom, 1.0e-6));
+                let vis = 1.0 / max(
+                    (ndl + sqrt(a2 + (1.0 - a2) * ndl * ndl)) * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)),
+                    1.0e-6
+                );
+                spec = spec + sun_vis * w.daylight[2].xyz * (f_sun * ndf * vis * ndl);
+            }
+        }
+        colour = colour + face_wet * w.rain.z * spec;
     }
     return colour;
 }
 
 // Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`):
-// applies morphed dual-cell ambient occlusion (`I3`) and weights the 6 ambient-cube emitter lobes by `n_a^2`.
-fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusion: f32) -> vec3<f32> {
-    var colour = shade_ao(base, normal, occlusion);
+// applies morphed dual-cell ambient occlusion (`I3`), sun & cloud shadows, rain wetness BRDF, and
+// weights the 6 ambient-cube emitter lobes by `n_a^2` (reducing bit-for-bit to `shade_ao` when off).
+fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusion: f32, cell_m: f32) -> vec3<f32> {
+    var sun_vis = 1.0;
+    if w.params.z > 0.5 && sun_shadow_is_on() {
+        sun_vis = sun_shadow_visibility(pos, normal, cell_m);
+    }
+    var cloud_vis = 1.0;
+    if w.params.z > 0.5 && cloud_shadow_is_on() {
+        cloud_vis = cloud_shadow_visibility(pos);
+        sun_vis = sun_vis * cloud_vis;
+    }
+    let face_wet = select(0.0, clamp(w.rain.x * max(normal.z, 0.0), 0.0, 1.0), w.params.z > 0.5 && w.rain.x > 0.0);
+    var eff_base = base;
+    var fresnel_v = 0.0;
+    var view_dir = -w.forward.xyz;
+    var ndv = 1.0;
+    if face_wet > 0.0 {
+        if w.rain.w < 0.5 {
+            eff_base = base * mix(1.0, w.rain.y, face_wet);
+        }
+        if w.eye.w <= 0.5 {
+            let to_eye = w.eye.xyz - pos;
+            let len_eye = length(to_eye);
+            if len_eye > 1.0e-5 {
+                view_dir = to_eye / len_eye;
+            }
+        }
+        ndv = max(dot(normal, view_dir), 1.0e-4);
+        fresnel_v = wet_schlick_fresnel(ndv);
+        eff_base = eff_base * (1.0 - face_wet * fresnel_v * w.rain.z);
+    }
+    var colour = shade_ao_shadowed(eff_base, normal, occlusion, sun_vis);
     if (w.params.z > 0.5) && (light.on.x == 1u) {
         var irr = vec3<f32>(0.0);
         let wx = normal.x * normal.x;
@@ -144,7 +254,36 @@ fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusi
             let lz = select(5u, 4u, normal.z >= 0.0);
             irr = irr + wz * light_irradiance(pos, normal, lz);
         }
-        colour = colour + base * irr * 0.3183099;
+        let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
+        colour = colour + eff_base * irr * (0.3183099 * lamp_scale);
+    }
+    if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
+        let refl_dir = reflect(-view_dir, normal);
+        let sky_refl = mix(w.daylight[5].xyz, w.daylight[3].xyz, clamp(refl_dir.z, 0.0, 1.0));
+        let refl_ao = select(1.0, ao_factor(clamp(occlusion, 0.0, 3.0)), w.look.x > 0.0);
+        var spec = fresnel_v * sky_refl * refl_ao;
+        let sun_dir = w.daylight[1].xyz;
+        let ndl = max(dot(normal, sun_dir), 0.0);
+        if ndl > 0.0 && sun_vis > 0.0 {
+            let half_raw = sun_dir + view_dir;
+            let half_len = length(half_raw);
+            if half_len > 1.0e-6 {
+                let half_v = half_raw / half_len;
+                let ndh = max(dot(normal, half_v), 0.0);
+                let vdh = max(dot(view_dir, half_v), 0.0);
+                let f_sun = wet_schlick_fresnel(vdh);
+                let alpha = mix(0.30, 0.06, face_wet);
+                let a2 = alpha * alpha;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (3.14159265 * max(denom * denom, 1.0e-6));
+                let vis = 1.0 / max(
+                    (ndl + sqrt(a2 + (1.0 - a2) * ndl * ndl)) * (ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv)),
+                    1.0e-6
+                );
+                spec = spec + sun_vis * w.daylight[2].xyz * (f_sun * ndf * vis * ndl);
+            }
+        }
+        colour = colour + face_wet * w.rain.z * spec;
     }
     return colour;
 }
@@ -195,14 +334,26 @@ const THIN_TARGET: f32 = 1.05;
 const THIN_LONG_MIN: f32 = 1.5;
 const THIN_PUSH: f32 = 5.0e-5;
 
-// The corner `c` of a quad in clip space, padded as `vs_quad` pads it.
-fn quad_corner_clip(slot: Slot, axis: u32, plane: u32, a: u32, b: u32, width: u32, height: u32, c: vec2<u32>) -> vec4<f32> {
+// The corner `c` of a quad in clip space, displaced by visual sway and padded as `vs_quad` pads it.
+fn quad_corner_clip(
+    slot: Slot,
+    axis: u32,
+    plane: u32,
+    a: u32,
+    b: u32,
+    width: u32,
+    height: u32,
+    c: vec2<u32>,
+    material: u32,
+    word_y: u32,
+) -> vec4<f32> {
     var cell = vec3<u32>(0u);
     cell[axis] = plane;
     cell[(axis + 1u) % 3u] = a + c.x * width;
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let position = slot_position(slot, cell);
-    return w.view_proj * vec4<f32>(pad_quad_tangent(position, slot, axis, c), 1.0);
+    let displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c), 1.0);
 }
 
 // The screen offset, pixels, of corner `c` (`c.x + 2 c.y` in `px`) that widens a thin quad; zero
@@ -257,7 +408,8 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let plane = cell[axis];
     let position = slot_position(slot, cell.xyz);
     let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
-    let clip_pos = pad_quad_tangent(position, slot, axis, corner_uv);
+    let displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let f0 = face | (attributes.y << 8u);
@@ -321,17 +473,18 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let slot = slots[d.slot];
     let position = slot_position(slot, cell);
-    let clip_pos = pad_quad_tangent(position, slot, axis, c);
     let material = word.y & 255u;
+    let displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, c);
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
     if viewport.x > 0.0 {
         var clips = array<vec4<f32>, 4>(
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u)),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u)));
-        let ahead = (clips[0].w > 1.0e-6) && (clips[1].w > 1.0e-6) && (clips[2].w > 1.0e-6) && (clips[3].w > 1.0e-6);
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
+            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
+        let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
         if ahead {
             var px: array<vec2<f32>, 4>;
             for (var k = 0u; k < 4u; k = k + 1u) {
@@ -349,24 +502,59 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     if ao_on {
         out.ao = ao_corner(ao_bits, c);
     }
-    let f0 = face | (material << 8u);
+    let scale_byte = (word.y >> 24u) & 255u;
+    let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
+    let splat_flag = select(0u, 1u, emitter_is_splatted(slot, word, em_vp));
     out.local = position;
-    out.info = vec4<u32>(f0 | (slot.info.x << 16u), 0u, d.slot, 0u);
+    out.info = vec4<u32>(
+        face | (material << 8u) | (slot.info.x << 16u),
+        scale_byte,
+        d.slot,
+        splat_flag);
     out.brick = slot.info.z;
     return out;
 }
 
+// Applies `colour = colour * T_rgb + L_inscatter` in linear unit-white light before tone mapping
+// (`pos` in target-relative metres, `frag_xy` in fragment pixel coordinates `@builtin(position).xy`),
+// using `aerial_transmittance` and `aerial_inscatter` from `aerial.wgsl`.
+fn aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+    if !aerial_is_on() {
+        return colour;
+    }
+    let from_eye = pos - w.eye.xyz;
+    let ortho = w.eye.w > 0.5;
+    let raw_dist = select(length(from_eye), dot(from_eye, w.forward.xyz), ortho);
+    let distance = max(raw_dist, 0.0);
+    var dir_z = clamp(w.forward.z, -1.0, 1.0);
+    if !ortho && raw_dist > 1.0e-6 {
+        dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
+    }
+    var u = frag_xy.x * aerial.viewport.x;
+    if aerial.extra.y >= 0.5 {
+        u = 1.0 - u;
+    }
+    let v = frag_xy.y * aerial.viewport.y;
+    let t_rgb = aerial_transmittance(dir_z, distance);
+    let l_in = aerial_inscatter(u, v, distance);
+    return colour * t_rgb + l_in;
+}
 fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;
     let material = (in.info.x >> 8u) & 255u;
     let level = (in.info.x >> 16u) & 255u;
+    if emitter_is_splat_excluded(in.info.w) {
+        return vec4<f32>(0.0);
+    }
     var base = palette[material].rgb;
     if w.params.y > 0.5 {
         base = band(level);
     } else if w.colour.x > 0.5 {
         base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
     }
-    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao), in.local, in.clip.xy);
+    let cell_m = slots[in.info.z].lo_cell.w;
+    let emission = emitter_radiance(material, in.info.y);
+    let lit = aerial_apply(shade_lit(base, face, in.local, in.ao, cell_m) + emission, in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }
 
@@ -544,7 +732,7 @@ fn eval_surface_vertex(
 // Single-draw smooth coarse surface vertex puller (`SurfaceArena`, 11 `u32` words = 44 B/vertex).
 @vertex
 fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
-    var lo = w.draws.w;
+    var lo = w.draws.x;
     var hi = w.draws.y;
     while (hi - lo) > 1u {
         let mid = (lo + hi) / 2u;
@@ -663,6 +851,8 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
     } else if w.colour.x > 0.5 {
         base = surface_voxel_colour(base, material, normal, level, slot_idx, brick, in.local);
     }
-    let lit = aerial_apply(shade_surface_lit(base, normal, in.local, in.ao), in.local, in.clip.xy);
+    let cell_m = slots[slot_idx].lo_cell.w;
+    let emission = emitter_radiance(material, 0u);
+    let lit = aerial_apply(shade_surface_lit(base, normal, in.local, in.ao, cell_m) + emission, in.local, in.clip.xy);
     return daylight_finish_rgba(lit, in.local);
 }

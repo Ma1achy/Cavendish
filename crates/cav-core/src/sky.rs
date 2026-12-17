@@ -303,6 +303,13 @@ impl SkyClock {
     pub fn state(self) -> SkyState {
         SkyState { sun: self.sun(), moon: self.moon() }
     }
+
+    /// True during astronomical night (`sun().altitude_deg <= ASTRONOMICAL_NIGHT_SUN_ALTITUDE_DEG`,
+    /// `-18°`), when astronomical twilight has ended (`atmosphere.md` §3.3).
+    #[must_use]
+    pub fn is_astronomical_night(self) -> bool {
+        self.sun().altitude_deg <= ASTRONOMICAL_NIGHT_SUN_ALTITUDE_DEG
+    }
 }
 
 /// Greenwich mean sidereal time at `D` days from J2000.0, in turns in `[0, 1)`.
@@ -497,5 +504,22 @@ fn twilight_with(site: Site, midnight: JulianDate, terms: Terms) -> TwilightMinu
     out
 }
 
+pub mod disc;
+pub mod night;
 #[cfg(test)]
 mod tests;
+
+pub use disc::{
+    EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2, HAPKE_G, HAPKE_T, JENSEN_EARTHSHINE_MAX_W_M2,
+    JENSEN_LUNAR_ALBEDO_AVG, LIMB_TABLE_LEN, LUNAR_SPECTRAL_RAMP, LimbDarkeningTable, NECKEL_LABS_P5_COEFFS,
+    ROLO_FULL_MOON_ALBEDO_550, SOLAR_LUMINOUS_EFFICACY_LM_W, circle_quad_coverage, disc_solid_angle_rad,
+    full_moon_toa_radiance, hapke_opposition_b, hapke_scattering_s, jensen_earthshine_w_m2,
+    lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, moon_surface_radiance,
+    neckel_1996_u1_centre_to_mean, sun_centre_radiance, sun_uniform_radiance,
+};
+pub use night::{
+    AIRGLOW_LUMINOUS_EFFICACY_LM_W, ASTRONOMICAL_NIGHT_SUN_ALTITUDE_DEG,
+    BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W, HARD_SWITCH_MINUS_18_SIN, HandoverControl,
+    JENSEN_AIRGLOW_LAYER_HEIGHT_M, JENSEN_AIRGLOW_W_M2_SR, JENSEN_GALACTIC_LIGHT_W_M2_SR,
+    JENSEN_INTEGRATED_STARLIGHT_W_M2_SR, JENSEN_ZODIACAL_W_M2_SR, NightSky, astronomical_star_visibility,
+};

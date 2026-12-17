@@ -1,0 +1,1860 @@
+//! Instanced drawing of articulated voxel rigs (`TASK-S6-32`, `docs/research/sway.md` §9):
+//! every distinct `(bone part geometry, mass, material palette)` is voxelised once, greedy-meshed
+//! through [`crate::scene`] (`BODY_MESH_CACHE`), uploaded once into a buddy [`QuadArena`], and drawn
+//! per unique bone mesh by submitting `32 B` world-space [`RigInstance`] transforms (`f64` camera
+//! subtraction first, quaternion rotation + cell unpack in `rig.wgsl`).
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use cav_core::Vec3;
+use cav_core::time::Time;
+use cav_core::voxel::VoxTree;
+use cav_gpu::{Gpu, wgpu};
+use cav_sim::rig::{BoneSpec, CompiledRig, Gait, RigSpec};
+use cav_sim::{DrawStyle, MaterialSpec, Poses, SceneSpec, Target};
+
+use crate::scene::{BodyLocalMesh, get_or_build_rig_bone_mesh, rig_fallback_rgb};
+use crate::tracked::{self, GpuMemoryKind, TrackedBuffer};
+use crate::world::QuadArena;
+
+/// Initial quad capacity allocated lazily for rig meshes (`131,072` quads × `32 B` = `4 MiB`).
+pub const INITIAL_RIG_QUADS: u32 = 131_072;
+
+/// Hard ceiling on quad capacity inside the rig quad arena (`1,048,576` quads × `32 B` = `32 MiB`).
+pub const MAX_RIG_QUADS: u32 = 1_048_576;
+
+/// Initial number of distinct bone mesh descriptors in the rig mesh table (`1,024` × `32 B` = `32 KiB`).
+pub const INITIAL_RIG_MESHES: u32 = 1_024;
+
+/// Maximum number of distinct bone mesh descriptors retained simultaneously in the rig mesh table.
+pub const MAX_RIG_MESHES: u32 = 65_536;
+
+/// Initial instance capacity allocated for per-frame bone transforms (`256` × `32 B` = `8 KiB`).
+pub const INITIAL_RIG_INSTANCES: u32 = 256;
+
+/// Maximum number of cached compiled rig modal solvers retained by [`RigGpu`].
+pub const MAX_COMPILED_RIG_CACHE_ENTRIES: usize = 1_024;
+
+/// Maximum number of cached per-bone rest [`VoxTree`]s retained by [`RigGpu`].
+pub const MAX_RIG_TREE_CACHE_ENTRIES: usize = 1_024;
+
+/// Maximum resident CPU bytes retained by [`RigGpu`] for its cached bone [`VoxTree`]s (`32 MiB`).
+pub const MAX_RIG_CPU_CACHE_BYTES: usize = 32 << 20;
+
+const FLAG_SELECTED: u32 = 0x8000_0000;
+const FLAG_PAPER: u32 = 0x4000_0000;
+const FLAG_TEST_UNFLIPPED: u32 = 0x2000_0000;
+const ROOT_H_SHIFT: u32 = 16;
+const ROOT_H_QUANT_MAX: u32 = 0x1FFF;
+const ROOT_H_MAX_M: f64 = 128.0;
+const MESH_ID_MASK: u32 = 0x0000_FFFF;
+
+/// One greedy-meshed quad of a bone's local [`VoxTree`] lattice (`32 B`), matching `RigQuad` in
+/// `rig.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuRigQuad {
+    /// Packed bone-local lattice coordinates:
+    /// `[plane | (u0 << 16), u1 | (v0 << 16), v1 | (face << 16), 0]`.
+    pub coords: [u32; 4],
+    /// Linear-space RGBA colour of this greedy quad.
+    pub colour: [f32; 4],
+}
+
+/// GPU descriptor of one cached bone mesh in the rig quad arena (`32 B`), matching `RigMesh` in
+/// `rig.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuRigMesh {
+    /// Bone-local lattice origin in the bone's frame (`xyz`, metres) and cell step (`w`, metres).
+    pub origin_pitch: [f32; 4],
+    /// `[quad_offset, quad_count, 0, 0]` into `rig_quads`.
+    pub quads: [u32; 4],
+}
+
+/// GPU uniform payload for visual-only sway, leaf flutter, daylight, and camera view vector
+/// on instanced rigs (`192 B`), matching `RigWind` in `rig.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuRigWind {
+    /// `[enabled (0.0 | 1.0), time_wrapped_s, wind_speed_mps, gust_strength]`.
+    pub wind0: [f32; 4],
+    /// `[dir_x, dir_y, origin_mod_x, origin_mod_y]`.
+    pub wind1: [f32; 4],
+    /// `[origin_mod_z, pivot_z_world, default_height_m, inflate_m]`.
+    pub wind2: [f32; 4],
+    /// `[kind_tag, amplitude_m, frequency_hz, height_or_stiffness]`.
+    pub rule0: [f32; 4],
+    /// `[wavenumber_rad_per_m, flutter_amplitude_m, flutter_frequency_hz, fade_distance_m]`.
+    pub rule1: [f32; 4],
+    /// Beauty-look daylight uniform rows (`[enabled, fog_density, hdr_linear, 0]`, sun_dir,
+    /// sun_colour, sky_ambient, ground_ambient, horizon_colour).
+    pub daylight: [[f32; 4]; 6],
+    /// `[forward.x, forward.y, forward.z, ortho (1.0 | 0.0)]` for aerial perspective & fog distance.
+    pub forward_ortho: [f32; 4],
+}
+
+/// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
+/// `VertexStepMode::Instance`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct RigInstance {
+    /// Bone origin relative to the camera's target (`world_bone_origin - camera.origin`, metres,
+    /// subtracted in `f64` first).
+    pub pos: [f32; 3],
+    /// Low `29` bits = `mesh_id` into `rig_meshes`; upper bits = selection, paper & test flags.
+    pub mesh_and_flags: u32,
+    /// World orientation quaternion `[x, y, z, w]` matching `cav_core::Quat`.
+    pub rot: [f32; 4],
+}
+
+/// One contiguous range of [`RigInstance`] records sharing the same `mesh_id`, issued as a single
+/// `draw(0..vertex_count, 0..instance_count)` call (`first_instance == 0` for WebGPU core).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RigDrawBatch {
+    /// First instance index inside the uploaded [`RigInstance`] slice for the current frame.
+    pub first_instance: u32,
+    /// Number of bone instances sharing `mesh_id` in this batch.
+    pub instance_count: u32,
+    /// Vertex count (`6 * quad_count`) for this batch's shared bone mesh.
+    pub vertex_count: u32,
+}
+
+/// Diagnostic cache, sharing, and allocation statistics for [`RigGpu`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RigGpuStats {
+    /// Number of unique bone meshes built and inserted into the quad arena cleanly on miss.
+    pub mesh_builds: u64,
+    /// Number of bone mesh lookups satisfied directly from the resident GPU slot table.
+    pub mesh_hits: u64,
+    /// Number of distinct bone meshes currently resident in the rig quad arena.
+    pub unique_meshes: usize,
+    /// Number of bone instances prepared in the most recent rigged frame (`0` for non-rig scenes).
+    pub last_frame_instances: usize,
+    /// Number of instanced draw batches in the most recent rigged frame.
+    pub last_frame_batches: usize,
+    /// Total instanced quads drawn across all batches in the most recent rigged frame.
+    pub last_frame_quads_drawn: u64,
+    /// Compiled-rig solver cache hits across frames and species instances.
+    pub compiled_rig_hits: u64,
+    /// Compiled-rig solver cache misses (`RigSpec::compiled()` invocations).
+    pub compiled_rig_misses: u64,
+    /// Cached bone [`VoxTree`] lookups satisfied without re-voxelising.
+    pub vox_tree_hits: u64,
+    /// Cached bone [`VoxTree`] misses (`ShapeSpec::tree()` invocations).
+    pub vox_tree_misses: u64,
+    /// Number of allocations / capacity growths of the GPU rig quad buffer.
+    pub quad_allocs: u64,
+    /// Number of allocations / capacity growths of the GPU rig mesh metadata buffer.
+    pub mesh_allocs: u64,
+    /// Number of allocations / capacity growths of the GPU rig instance buffer.
+    pub instance_allocs: u64,
+    /// Current capacity of the rig quad arena buffer, in quads.
+    pub quad_capacity: u32,
+    /// Current buddy allocator high-water mark (`QuadArena::top`), in quads.
+    pub arena_top: u32,
+    /// Instance payload bytes prepared on the most recent rigged frame.
+    pub last_instance_bytes: u64,
+}
+
+/// CPU-prepared instanced rig draw state (inspectable directly in CPU-only quick tests).
+#[derive(Clone, Debug, Default)]
+pub struct CpuPreparedRigFrame {
+    /// Sorted per-bone instances for the current frame.
+    pub instances: Vec<RigInstance>,
+    /// Contiguous per-`mesh_id` instanced draw batches.
+    pub batches: Vec<RigDrawBatch>,
+    /// Total quads referenced by `instances`.
+    pub total_quads_drawn: u64,
+}
+
+/// GPU-ready rig draw state produced by [`RigGpu::prepare`] for the current scene pass.
+pub(crate) struct RigDraw<'a> {
+    pub(crate) bind_group: &'a wgpu::BindGroup,
+    pub(crate) instance_buffer: &'a wgpu::Buffer,
+    pub(crate) batches: &'a [RigDrawBatch],
+    pub(crate) unculled: bool,
+    pub(crate) bytes_uploaded: u64,
+}
+
+/// View parameters passed to [`RigGpu::prepare`].
+pub(crate) struct RigViewParams<'a> {
+    pub(crate) time: Time,
+    pub(crate) origin: Vec3,
+    pub(crate) highlight: Option<Target>,
+    pub(crate) style: DrawStyle,
+    pub(crate) hidden: &'a [String],
+    pub(crate) wind: crate::sway::WindFrameState,
+    pub(crate) sway_rule: crate::sway::SwayRule,
+    pub(crate) daylight: [[f32; 4]; 6],
+    pub(crate) forward_ortho: [f32; 4],
+}
+
+/// Compiled render pipelines and `@group(1)` layout for instanced rig bone meshes.
+#[derive(Debug)]
+pub(crate) struct RigPipelines {
+    shader: wgpu::ShaderModule,
+    pub(crate) bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) opaque: wgpu::RenderPipeline,
+    pub(crate) xray: wgpu::RenderPipeline,
+    pub(crate) unculled: wgpu::RenderPipeline,
+}
+
+impl RigPipelines {
+    /// Builds the rig quad/mesh bind-group layout and display/x-ray/control pipelines.
+    pub(crate) fn new(
+        gpu: &Gpu,
+        globals_layout: &wgpu::BindGroupLayout,
+        aerial_layout: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+    ) -> Self {
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rig"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("rig.wgsl").into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rig"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rig"),
+            bind_group_layouts: &[Some(globals_layout), Some(&bind_group_layout), Some(aerial_layout)],
+            immediate_size: 0,
+        });
+        let opaque = make_rig_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            samples,
+            depth,
+            "rig, opaque",
+            Some(wgpu::Face::Back),
+            wgpu::CompareFunction::Greater,
+            false,
+        );
+        let xray = make_rig_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            samples,
+            depth,
+            "rig, x-ray",
+            Some(wgpu::Face::Back),
+            wgpu::CompareFunction::Always,
+            true,
+        );
+        let unculled = make_rig_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            samples,
+            depth,
+            "rig, unculled control",
+            None,
+            wgpu::CompareFunction::GreaterEqual,
+            false,
+        );
+        Self { shader, bind_group_layout, pipeline_layout, opaque, xray, unculled }
+    }
+
+    /// Builds the `Rgba16Float` HDR-route opaque rig pipeline on demand inside `HdrGpuState`.
+    pub(crate) fn make_hdr_pipeline(
+        &self,
+        gpu: &Gpu,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        make_rig_pipeline(
+            &gpu.device,
+            &self.pipeline_layout,
+            &self.shader,
+            target_format,
+            samples,
+            depth,
+            "rig, hdr",
+            Some(wgpu::Face::Back),
+            wgpu::CompareFunction::Greater,
+            false,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_rig_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    samples: u32,
+    depth: wgpu::TextureFormat,
+    label: &str,
+    cull_mode: Option<wgpu::Face>,
+    depth_compare: wgpu::CompareFunction,
+    xray: bool,
+) -> wgpu::RenderPipeline {
+    let instance_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<RigInstance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Float32x4],
+    };
+    let additive = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent::OVER,
+    };
+    let stencil = if xray {
+        wgpu::StencilState::default()
+    } else {
+        let f = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_rig"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(instance_layout)],
+        },
+        primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth,
+            depth_write_enabled: Some(!xray),
+            depth_compare: Some(depth_compare),
+            stencil,
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_rig"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(if xray { additive } else { wgpu::BlendState::REPLACE }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Zero-allocation 128-bit binary digest builder (FNV-1a + SplitMix64) for hashing specs.
+struct Digest128 {
+    a: u64,
+    b: u64,
+}
+
+impl Digest128 {
+    const fn new() -> Self {
+        Self { a: 0xcbf2_9ce4_8422_2325, b: 0x9e37_79b9_7f4a_7c15 }
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.a = (self.a ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        let mut z = self.b.wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        z = (z ^ (z >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.b = z ^ (z >> 31);
+    }
+
+    fn f64(&mut self, v: f64) {
+        // Canonicalise `-0.0` to `+0.0` so signed zero matches cleanly across specs.
+        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        self.u64(bits);
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.u64(data.len() as u64);
+        let (chunks, rem) = data.as_chunks::<8>();
+        for &chunk in chunks {
+            self.u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(text) => {
+                self.u64(1);
+                self.str(text);
+            }
+            None => self.u64(0),
+        }
+    }
+
+    fn f64s(&mut self, slice: &[f64]) {
+        self.u64(slice.len() as u64);
+        for &v in slice {
+            self.f64(v);
+        }
+    }
+
+    const fn finish(self) -> u128 {
+        ((self.a as u128) << 64) | (self.b as u128)
+    }
+}
+
+fn feed_axis(h: &mut Digest128, axis: cav_sim::shape::Axis) {
+    let tag = match axis {
+        cav_sim::shape::Axis::X => 0,
+        cav_sim::shape::Axis::Y => 1,
+        cav_sim::shape::Axis::Z => 2,
+    };
+    h.u64(tag);
+}
+
+fn feed_outline(h: &mut Digest128, outline: &cav_sim::profile::OutlineSpec) {
+    match outline {
+        cav_sim::profile::OutlineSpec::Polygon { points } => {
+            h.u64(1);
+            h.u64(points.len() as u64);
+            for p in points {
+                h.f64s(&p.0);
+            }
+        }
+        cav_sim::profile::OutlineSpec::Circle { centre, radius } => {
+            h.u64(2);
+            h.f64s(&centre.0);
+            h.f64(*radius);
+        }
+        cav_sim::profile::OutlineSpec::RoundedRect { centre, size, corner } => {
+            h.u64(3);
+            h.f64s(&centre.0);
+            h.f64s(size);
+            h.f64(*corner);
+        }
+        cav_sim::profile::OutlineSpec::CatmullRom { points, per_span } => {
+            h.u64(4);
+            h.u64(points.len() as u64);
+            for p in points {
+                h.f64s(&p.0);
+            }
+            h.u64(u64::from(*per_span));
+        }
+    }
+}
+
+fn feed_profile(h: &mut Digest128, profile: &cav_sim::profile::ProfileSpec) {
+    feed_outline(h, &profile.outline);
+    h.u64(profile.holes.len() as u64);
+    for hole in &profile.holes {
+        feed_outline(h, hole);
+    }
+}
+
+fn feed_shape_kind(h: &mut Digest128, kind: &cav_sim::ShapeKind) {
+    match kind {
+        cav_sim::ShapeKind::Sphere { radius } => {
+            h.u64(1);
+            h.f64(*radius);
+        }
+        cav_sim::ShapeKind::Shell { outer, inner } => {
+            h.u64(2);
+            h.f64(*outer);
+            h.f64(*inner);
+        }
+        cav_sim::ShapeKind::Cuboid { size } => {
+            h.u64(3);
+            h.f64s(size);
+        }
+        cav_sim::ShapeKind::Cylinder { radius, length, axis } => {
+            h.u64(4);
+            h.f64(*radius);
+            h.f64(*length);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Ellipsoid { radii } => {
+            h.u64(5);
+            h.f64s(radii);
+        }
+        cav_sim::ShapeKind::Cone { radius, height, axis } => {
+            h.u64(6);
+            h.f64(*radius);
+            h.f64(*height);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Torus { major, minor, axis } => {
+            h.u64(7);
+            h.f64(*major);
+            h.f64(*minor);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Ring { radius, axis } => {
+            h.u64(8);
+            h.f64(*radius);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Rod { from, to } => {
+            h.u64(9);
+            h.f64s(&from.0);
+            h.f64s(&to.0);
+        }
+        cav_sim::ShapeKind::Sheet { corners } => {
+            h.u64(10);
+            h.u64(corners.len() as u64);
+            for v in corners {
+                h.f64s(&v.0);
+            }
+        }
+        cav_sim::ShapeKind::Disc { outer, inner, axis } => {
+            h.u64(11);
+            h.f64(*outer);
+            h.f64(*inner);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Platonic { solid, edge } => {
+            h.u64(12);
+            let s_tag = match solid {
+                cav_sim::shape::PlatonicSolid::Tetrahedron => 0,
+                cav_sim::shape::PlatonicSolid::Cube => 1,
+                cav_sim::shape::PlatonicSolid::Octahedron => 2,
+                cav_sim::shape::PlatonicSolid::Dodecahedron => 3,
+                cav_sim::shape::PlatonicSolid::Icosahedron => 4,
+            };
+            h.u64(s_tag);
+            h.f64(*edge);
+        }
+        cav_sim::ShapeKind::Polyhedron { vertices } => {
+            h.u64(13);
+            h.u64(vertices.len() as u64);
+            for v in vertices {
+                h.f64s(&v.0);
+            }
+        }
+        cav_sim::ShapeKind::Mesh { file, scale, hash } => {
+            h.u64(14);
+            h.str(file);
+            h.f64(*scale);
+            h.opt_str(hash.as_deref());
+        }
+        cav_sim::ShapeKind::Triangles { vertices, triangles } => {
+            h.u64(15);
+            h.u64(vertices.len() as u64);
+            for v in vertices {
+                h.f64s(&v.0);
+            }
+            h.u64(triangles.len() as u64);
+            for c in triangles {
+                for &idx in &c.0 {
+                    h.u64(u64::from(idx));
+                }
+            }
+        }
+        cav_sim::ShapeKind::Extrude { profile, height, axis } => {
+            h.u64(16);
+            feed_profile(h, profile);
+            h.f64(*height);
+            feed_axis(h, *axis);
+        }
+        cav_sim::ShapeKind::Revolve { profile, axis, angle } => {
+            h.u64(17);
+            feed_profile(h, profile);
+            feed_axis(h, *axis);
+            h.f64(*angle);
+        }
+        cav_sim::ShapeKind::Sweep { profile, path } => {
+            h.u64(18);
+            feed_profile(h, profile);
+            h.u64(path.points.len() as u64);
+            for v in &path.points {
+                h.f64s(&v.0);
+            }
+            let c_tag = match path.curve {
+                cav_sim::profile::PathCurve::Polyline => 0,
+                cav_sim::profile::PathCurve::CatmullRom => 1,
+            };
+            h.u64(c_tag);
+            h.u64(u64::from(path.per_span));
+        }
+    }
+}
+
+fn feed_shape_spec(h: &mut Digest128, shape: &cav_sim::ShapeSpec) {
+    feed_shape_kind(h, &shape.kind);
+    h.f64(shape.pitch);
+    h.u64(u64::from(shape.supersample));
+    h.opt_str(shape.material.as_deref());
+    h.u64(shape.parts.len() as u64);
+    for part in &shape.parts {
+        let mode = match part.mode {
+            cav_sim::shape::PartMode::Add => 0,
+            cav_sim::shape::PartMode::Paint => 1,
+            cav_sim::shape::PartMode::Erase => 2,
+        };
+        h.u64(mode);
+        h.opt_str(part.material.as_deref());
+        h.f64s(&part.at);
+        match &part.kind {
+            cav_sim::shape::PartKind::Solid { shape } => {
+                h.u64(1);
+                feed_shape_kind(h, shape);
+            }
+            cav_sim::shape::PartKind::Stroke { radius, points } => {
+                h.u64(2);
+                h.f64(*radius);
+                h.u64(points.len() as u64);
+                for v in points {
+                    h.f64s(&v.0);
+                }
+            }
+        }
+    }
+    let rep = match shape.representation {
+        cav_sim::Representation::Sampled => 0,
+        cav_sim::Representation::Fill => 1,
+        cav_sim::Representation::Centroid => 2,
+        cav_sim::Representation::Second => 3,
+        cav_sim::Representation::Pieces => 4,
+        cav_sim::Representation::Exact => 5,
+    };
+    h.u64(rep);
+}
+
+fn feed_bone(h: &mut Digest128, bone: &BoneSpec) {
+    h.str(&bone.name);
+    h.opt_str(bone.parent.as_deref());
+    h.f64s(&bone.head);
+    h.f64s(&bone.centre);
+    feed_shape_spec(h, &bone.part);
+    h.f64(bone.mass);
+}
+
+fn feed_gait(h: &mut Digest128, gait: &Gait) {
+    match gait {
+        Gait::Still => h.u64(0),
+        Gait::Clip { name } => {
+            h.u64(1);
+            h.str(name);
+        }
+        Gait::Walk { step_frequency, stride, swing } => {
+            h.u64(2);
+            h.f64(*step_frequency);
+            h.f64(*stride);
+            h.u64(swing.len() as u64);
+            for s in swing {
+                h.str(&s.bone);
+                h.f64s(&s.axis);
+                h.f64(s.amplitude);
+                h.f64(s.phase);
+                h.u64(u64::from(s.harmonic));
+            }
+        }
+        Gait::Sway(sway) => {
+            h.u64(3);
+            h.u64(sway.wind.seed);
+            h.f64s(&sway.wind.direction);
+            h.f64(sway.wind.ground_z);
+            h.f64(sway.wind.reference_height);
+            h.f64(sway.wind.u_star);
+            match sway.wind.profile {
+                cav_sim::rig::SwayWindProfile::LogLaw { roughness_length, displacement } => {
+                    h.u64(1);
+                    h.f64(roughness_length);
+                    h.f64(displacement);
+                }
+                cav_sim::rig::SwayWindProfile::PowerLaw { reference_speed, exponent, displacement } => {
+                    h.u64(2);
+                    h.f64(reference_speed);
+                    h.f64(exponent);
+                    h.f64(displacement);
+                }
+            }
+            h.u64(sway.wind.gust_harmonics as u64);
+            h.f64(sway.wind.min_frequency);
+            h.f64(sway.wind.max_frequency);
+            h.f64(sway.wind.lateral_scale);
+            h.f64(sway.wind.lateral_spread);
+            h.f64(sway.youngs_modulus);
+            h.f64(sway.section_radius);
+            h.f64(sway.damping_ratio);
+            h.f64(sway.drag_coefficient);
+            h.f64(sway.air_density);
+            h.f64(sway.base_stiffness_factor);
+            h.u64(sway.max_modes as u64);
+            h.f64(sway.scale);
+            h.f64(sway.vogel_exponent);
+            h.u64(u64::from(sway.include_mean_lean));
+            h.f64s(&sway.anchor);
+            h.u64(sway.joints.len() as u64);
+            for j in &sway.joints {
+                h.str(&j.bone);
+                for opt in [j.length, j.radius, j.youngs_modulus, j.drag_area, j.inertia, j.damping_ratio] {
+                    match opt {
+                        Some(v) => {
+                            h.u64(1);
+                            h.f64(v);
+                        }
+                        None => h.u64(0),
+                    }
+                }
+                match j.drag_centre {
+                    Some(c) => {
+                        h.u64(1);
+                        h.f64s(&c);
+                    }
+                    None => h.u64(0),
+                }
+            }
+        }
+    }
+}
+
+fn feed_density_field(h: &mut Digest128, field: &cav_sim::materials::DensityFieldSpec) {
+    use cav_sim::materials::{DensityFieldSpec, NoiseKindSpec};
+    match field {
+        DensityFieldSpec::Polynomial { terms } => {
+            h.u64(1);
+            h.u64(terms.len() as u64);
+            for t in terms {
+                for &p in &t.powers {
+                    h.u64(u64::from(p));
+                }
+                h.f64(t.coefficient);
+            }
+        }
+        DensityFieldSpec::Noise { kind, wavelength, amplitude, seed } => {
+            h.u64(2);
+            let k = match kind {
+                NoiseKindSpec::Perlin => 0,
+                NoiseKindSpec::Value => 1,
+            };
+            h.u64(k);
+            h.f64(*wavelength);
+            h.f64(*amplitude);
+            h.u64(*seed);
+        }
+        DensityFieldSpec::Hash { cell, amplitude, seed } => {
+            h.u64(3);
+            h.f64(*cell);
+            h.f64(*amplitude);
+            h.u64(*seed);
+        }
+        DensityFieldSpec::Piecewise { axis, breaks, values } => {
+            h.u64(4);
+            feed_axis(h, *axis);
+            h.f64s(breaks);
+            h.f64s(values);
+        }
+        DensityFieldSpec::Sampled { origin, pitch, dims, values } => {
+            h.u64(5);
+            h.f64s(origin);
+            h.f64(*pitch);
+            for &d in dims {
+                h.u64(u64::from(d));
+            }
+            h.f64s(values);
+        }
+        DensityFieldSpec::Sum(items) => {
+            h.u64(6);
+            h.u64(items.len() as u64);
+            for item in items {
+                feed_density_field(h, item);
+            }
+        }
+        DensityFieldSpec::Product(items) => {
+            h.u64(7);
+            h.u64(items.len() as u64);
+            for item in items {
+                feed_density_field(h, item);
+            }
+        }
+    }
+}
+
+fn hash_materials(materials: &[MaterialSpec]) -> u128 {
+    let mut h = Digest128::new();
+    h.u64(materials.len() as u64);
+    for m in materials {
+        h.str(&m.label);
+        h.f64(m.density);
+        h.str(&m.colour);
+        if let Some(field) = &m.field {
+            h.u64(1);
+            feed_density_field(&mut h, field);
+        } else {
+            h.u64(0);
+        }
+        if let Some(sway) = &m.sway {
+            h.u64(1);
+            h.u64(u64::from(sway.kind.as_u8()));
+            h.f64(sway.amplitude_m);
+            h.f64(sway.flutter_amplitude_m);
+        } else {
+            h.u64(0);
+        }
+    }
+    h.finish()
+}
+
+fn hash_bone_mesh_key(
+    bone: &BoneSpec,
+    palette: &[[u8; 3]],
+    sway_palette: &[u8],
+    fallback_rgb: [u8; 3],
+    key_salt: u8,
+) -> u128 {
+    let mut h = Digest128::new();
+    feed_shape_spec(&mut h, &bone.part);
+    h.f64(bone.mass);
+    h.u64(palette.len() as u64);
+    for (idx, &rgb) in palette.iter().enumerate() {
+        let sway = sway_palette.get(idx).copied().unwrap_or(0);
+        h.u64(
+            (u64::from(sway) << 24)
+                | (u64::from(rgb[0]) << 16)
+                | (u64::from(rgb[1]) << 8)
+                | u64::from(rgb[2]),
+        );
+    }
+    h.u64(
+        (u64::from(fallback_rgb[0]) << 16) | (u64::from(fallback_rgb[1]) << 8) | u64::from(fallback_rgb[2]),
+    );
+    h.u64(u64::from(key_salt));
+    h.finish()
+}
+
+fn hash_rig_bones_and_gait(rig: &RigSpec) -> (u128, u128) {
+    let mut h = Digest128::new();
+    h.u64(rig.bones.len() as u64);
+    for bone in &rig.bones {
+        feed_bone(&mut h, bone);
+    }
+    let bones = h.a;
+    let bones_b = h.b;
+    let bones_digest = ((bones as u128) << 64) | (bones_b as u128);
+    feed_gait(&mut h, &rig.gait);
+    (bones_digest, h.finish())
+}
+
+#[derive(Debug)]
+struct RigMeshSlot {
+    key: u128,
+    block: (u32, u8),
+    quad_count: u32,
+    mesh: Arc<BodyLocalMesh>,
+    gpu_desc: GpuRigMesh,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct CachedSpeciesMeshes {
+    generation: u64,
+    bone_mesh_ids: Vec<u32>,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct RigGpuBuffers {
+    quads: TrackedBuffer,
+    quads_capacity: u32,
+    meshes: TrackedBuffer,
+    meshes_capacity: u32,
+    instances: TrackedBuffer,
+    instances_capacity: u32,
+    wind: TrackedBuffer,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Persistent GPU + CPU cache state for instanced articulated voxel rigs (`TASK-S6-32`).
+///
+/// Allocated lazily on the first frame containing a filled rigged body so non-rig scenes pay zero
+/// GPU allocations or ledger bytes.
+#[derive(Debug)]
+pub(crate) struct RigGpu {
+    arena: QuadArena,
+    quad_capacity: u32,
+    slots: Vec<Option<RigMeshSlot>>,
+    free_slots: Vec<u32>,
+    slots_by_key: HashMap<u128, u32>,
+    slot_generation: u64,
+
+    // Cache `(bones_digest, materials_digest, paper)` -> list of resident `mesh_id`s per bone.
+    species_cache: HashMap<(u128, u128, bool), CachedSpeciesMeshes>,
+
+    // Bounded LRU cache of `Arc<VoxTree>` per `(bone_part, mass, palette)` digest.
+    tree_cache: HashMap<u128, (u64, Arc<VoxTree>)>,
+    tree_bytes: usize,
+
+    // Bounded LRU cache of precompiled `Arc<CompiledRig>` per full `RigSpec` digest.
+    compiled_cache: HashMap<u128, (u64, Arc<CompiledRig>)>,
+
+    // Incremental GPU upload bookkeeping.
+    dirty_mesh_ids: Vec<u32>,
+    dirty_all_quads: bool,
+    meshes_dirty: bool,
+    frame_seq: u64,
+
+    // Reusable per-frame staging scratch (grouped by `mesh_id` via O(N) bucket scatter).
+    scratch_raw: Vec<RigInstance>,
+    scratch_instances: Vec<RigInstance>,
+    scratch_batches: Vec<RigDrawBatch>,
+    scratch_counts: Vec<u32>,
+    scratch_offsets: Vec<u32>,
+    frame_poses_cache: HashMap<u128, Vec<cav_core::Pose>>,
+
+    buffers: Option<RigGpuBuffers>,
+    stats: RigGpuStats,
+
+    // Test-only controls (`#[doc(hidden)]` on `Renderer` / `rig`).
+    pub(crate) test_stale_transform: bool,
+    pub(crate) test_unculled_coplanar: bool,
+}
+
+impl Default for RigGpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RigGpu {
+    pub(crate) fn new() -> Self {
+        Self {
+            arena: QuadArena::default(),
+            quad_capacity: INITIAL_RIG_QUADS,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            slots_by_key: HashMap::new(),
+            slot_generation: 0,
+            species_cache: HashMap::new(),
+            tree_cache: HashMap::new(),
+            tree_bytes: 0,
+            compiled_cache: HashMap::new(),
+            dirty_mesh_ids: Vec::new(),
+            dirty_all_quads: false,
+            meshes_dirty: false,
+            frame_seq: 0,
+            scratch_raw: Vec::new(),
+            scratch_instances: Vec::new(),
+            scratch_batches: Vec::new(),
+            scratch_counts: Vec::new(),
+            scratch_offsets: Vec::new(),
+            frame_poses_cache: HashMap::new(),
+            buffers: None,
+            stats: RigGpuStats { quad_capacity: INITIAL_RIG_QUADS, ..RigGpuStats::default() },
+            test_stale_transform: false,
+            test_unculled_coplanar: false,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> RigGpuStats {
+        let mut s = self.stats;
+        s.unique_meshes = self.slots_by_key.len();
+        s.quad_capacity = self.quad_capacity;
+        s.arena_top = self.arena.top;
+        s
+    }
+
+    /// Resident CPU bytes held by cached bone trees, slot metadata, compiled rigs and scratch.
+    pub(crate) fn cpu_resident_bytes(&self) -> usize {
+        let slot_meta = self.slots.capacity() * size_of::<Option<RigMeshSlot>>()
+            + self.free_slots.capacity() * size_of::<u32>()
+            + self
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| s.mesh.quads.capacity() * size_of::<crate::scene::BodyQuad>())
+                .sum::<usize>();
+        let species =
+            self.species_cache.values().map(|c| c.bone_mesh_ids.capacity() * size_of::<u32>()).sum::<usize>();
+        let scratch = (self.scratch_raw.capacity() + self.scratch_instances.capacity())
+            * size_of::<RigInstance>()
+            + self.scratch_batches.capacity() * size_of::<RigDrawBatch>()
+            + (self.scratch_counts.capacity() + self.scratch_offsets.capacity()) * size_of::<u32>();
+        self.tree_bytes + slot_meta + species + scratch
+    }
+
+    pub(crate) fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
+        ledger.record(
+            "mesh_cache.rig",
+            self.cpu_resident_bytes() as u64,
+            Some(MAX_RIG_CPU_CACHE_BYTES as u64),
+        );
+    }
+
+    fn get_or_compile_rig(&mut self, rig: &RigSpec, full_hash: u128) -> Result<Arc<CompiledRig>, String> {
+        let key = full_hash;
+        let seq = self.frame_seq;
+        if let Some((last, compiled)) = self.compiled_cache.get_mut(&key) {
+            *last = seq;
+            self.stats.compiled_rig_hits += 1;
+            return Ok(Arc::clone(compiled));
+        }
+        let compiled = Arc::new(rig.compiled()?);
+        self.stats.compiled_rig_misses += 1;
+        if self.compiled_cache.len() >= MAX_COMPILED_RIG_CACHE_ENTRIES
+            && let Some((&oldest_key, _)) = self.compiled_cache.iter().min_by_key(|(_, (t, _))| *t)
+        {
+            self.compiled_cache.remove(&oldest_key);
+        }
+        self.compiled_cache.insert(key, (seq, Arc::clone(&compiled)));
+        Ok(compiled)
+    }
+
+    fn get_or_build_bone_tree(
+        &mut self,
+        bone: &BoneSpec,
+        materials: &[MaterialSpec],
+        bone_key: u128,
+    ) -> Result<Arc<VoxTree>, String> {
+        let seq = self.frame_seq;
+        if let Some((last, tree)) = self.tree_cache.get_mut(&bone_key) {
+            *last = seq;
+            self.stats.vox_tree_hits += 1;
+            return Ok(Arc::clone(tree));
+        }
+        let built = Arc::new(
+            bone.part.tree(bone.mass, materials).map_err(|why| format!("bone `{}`: {why}", bone.name))?,
+        );
+        self.stats.vox_tree_misses += 1;
+        let bytes = built.bytes();
+        if bytes <= MAX_RIG_CPU_CACHE_BYTES {
+            while !self.tree_cache.is_empty()
+                && (self.tree_cache.len() >= MAX_RIG_TREE_CACHE_ENTRIES
+                    || self.tree_bytes + bytes > MAX_RIG_CPU_CACHE_BYTES)
+            {
+                let Some((&evict_key, _)) = self.tree_cache.iter().min_by_key(|(_, (t, _))| *t) else {
+                    break;
+                };
+                if let Some((_, removed)) = self.tree_cache.remove(&evict_key) {
+                    self.tree_bytes = self.tree_bytes.saturating_sub(removed.bytes());
+                }
+            }
+            self.tree_bytes += bytes;
+            self.tree_cache.insert(bone_key, (seq, Arc::clone(&built)));
+        }
+        Ok(built)
+    }
+
+    fn alloc_arena_block(&mut self, quads_needed: u32) -> Result<(u32, u8), String> {
+        if quads_needed == 0 {
+            return Ok((0, 0));
+        }
+        if let Some(block) = self.arena.take(quads_needed, self.quad_capacity) {
+            return Ok(block);
+        }
+        // Evict least-recently-used bone slots not touched on the current frame.
+        let cur_seq = self.frame_seq;
+        while let Some(evict_id) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| {
+                slot.as_ref().filter(|s| s.last_used < cur_seq).map(|s| (id, s.last_used))
+            })
+            .min_by_key(|&(_, last)| last)
+            .map(|(id, _)| id)
+        {
+            if let Some(removed) = self.slots[evict_id].take() {
+                if removed.quad_count > 0 {
+                    self.arena.give(removed.block);
+                }
+                self.slots_by_key.remove(&removed.key);
+                self.free_slots.push(evict_id as u32);
+                self.slot_generation += 1;
+                if let Some(block) = self.arena.take(quads_needed, self.quad_capacity) {
+                    return Ok(block);
+                }
+            }
+        }
+        // Current frame alone exceeds current quad capacity: grow up to `MAX_RIG_QUADS`.
+        while self.quad_capacity < MAX_RIG_QUADS {
+            self.quad_capacity = (self.quad_capacity.saturating_mul(2)).min(MAX_RIG_QUADS);
+            self.dirty_all_quads = true;
+            if let Some(block) = self.arena.take(quads_needed, self.quad_capacity) {
+                return Ok(block);
+            }
+        }
+        Err(format!("rig quad arena exhausted: single-frame rigs exceed MAX_RIG_QUADS ({MAX_RIG_QUADS})"))
+    }
+
+    fn ensure_bone_mesh(
+        &mut self,
+        bone: &BoneSpec,
+        materials: &[MaterialSpec],
+        fallback_rgb: [u8; 3],
+        key_salt: u8,
+    ) -> Result<u32, String> {
+        let resolved =
+            bone.part.materials(materials, "").map_err(|why| format!("bone `{}`: {why}", bone.name))?;
+        let palette: Vec<[u8; 3]> = resolved.iter().copied().map(MaterialSpec::rgb).collect();
+        let sway_palette: Vec<u8> = resolved
+            .iter()
+            .map(|m| m.sway.as_ref().map_or(0, |s| crate::sway::pack_sway_byte(s.kind, 1.0)))
+            .collect();
+        let key = hash_bone_mesh_key(bone, &palette, &sway_palette, fallback_rgb, key_salt);
+        let seq = self.frame_seq;
+        if let Some(&mesh_id) = self.slots_by_key.get(&key) {
+            if let Some(slot) = self.slots[mesh_id as usize].as_mut() {
+                slot.last_used = seq;
+            }
+            self.stats.mesh_hits += 1;
+            return Ok(mesh_id);
+        }
+
+        let tree = self.get_or_build_bone_tree(bone, materials, key)?;
+        let local_mesh = get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, fallback_rgb, key_salt);
+        let quad_count = u32::try_from(local_mesh.quads.len())
+            .map_err(|_| format!("bone `{}`: too many quads ({})", bone.name, local_mesh.quads.len()))?;
+        let block = self.alloc_arena_block(quad_count)?;
+
+        let mesh_id = if let Some(id) = self.free_slots.pop() {
+            id
+        } else {
+            let next = self.slots.len();
+            if next >= MAX_RIG_MESHES as usize {
+                return Err(format!("rig mesh table full: more than {MAX_RIG_MESHES} unique bone meshes"));
+            }
+            self.slots.push(None);
+            next as u32
+        };
+
+        let gpu_desc = GpuRigMesh {
+            origin_pitch: [
+                local_mesh.origin.x as f32,
+                local_mesh.origin.y as f32,
+                local_mesh.origin.z as f32,
+                local_mesh.pitch as f32,
+            ],
+            quads: [block.0, quad_count, 0, 0],
+        };
+        self.slots[mesh_id as usize] =
+            Some(RigMeshSlot { key, block, quad_count, mesh: local_mesh, gpu_desc, last_used: seq });
+        self.slots_by_key.insert(key, mesh_id);
+        self.dirty_mesh_ids.push(mesh_id);
+        self.meshes_dirty = true;
+        self.stats.mesh_builds += 1;
+        Ok(mesh_id)
+    }
+
+    fn resolve_rig_meshes_into(
+        &mut self,
+        rig: &RigSpec,
+        rig_bones_hash: u128,
+        materials: &[MaterialSpec],
+        materials_hash: u128,
+        paper: bool,
+        out: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        out.clear();
+        let cache_key = (rig_bones_hash, materials_hash, paper);
+        let cur_gen = self.slot_generation;
+        let seq = self.frame_seq;
+        if let Some(cached) = self.species_cache.get_mut(&cache_key)
+            && cached.generation == cur_gen
+            && cached.bone_mesh_ids.len() == rig.bones.len()
+        {
+            cached.last_used = seq;
+            for &id in &cached.bone_mesh_ids {
+                if let Some(slot) = self.slots[id as usize].as_mut() {
+                    slot.last_used = seq;
+                }
+                self.stats.mesh_hits += 1;
+            }
+            out.extend_from_slice(&cached.bone_mesh_ids);
+            return Ok(());
+        }
+
+        let fallback_rgb = rig_fallback_rgb(paper);
+        let key_salt = if paper { 0xfe } else { 0xff };
+        for bone in &rig.bones {
+            out.push(self.ensure_bone_mesh(bone, materials, fallback_rgb, key_salt)?);
+        }
+        // Only record the species cache entry after building all bones without triggering
+        // evictions mid-rig (if eviction bumped `slot_generation`, next lookup heals cleanly).
+        if self.species_cache.len() >= MAX_COMPILED_RIG_CACHE_ENTRIES
+            && let Some((&old_k, _)) = self.species_cache.iter().min_by_key(|(_, v)| v.last_used)
+        {
+            self.species_cache.remove(&old_k);
+        }
+        self.species_cache.insert(
+            cache_key,
+            CachedSpeciesMeshes {
+                generation: self.slot_generation,
+                bone_mesh_ids: out.clone(),
+                last_used: seq,
+            },
+        );
+        Ok(())
+    }
+
+    /// Prepares instanced rig transforms and grouped draw batches purely on the CPU, updating
+    /// `BODY_MESH_CACHE`, `VoxTree` cache, `CompiledRig` cache and buddy `QuadArena` state.
+    pub(crate) fn prepare_cpu(
+        &mut self,
+        scene: &SceneSpec,
+        time: Time,
+        origin: Vec3,
+        highlight: Option<Target>,
+        style: DrawStyle,
+        hidden: &[String],
+    ) -> Result<Option<CpuPreparedRigFrame>, String> {
+        if !self.prepare_frame_buffers(scene, time, origin, highlight, style, hidden)? {
+            return Ok(None);
+        }
+        Ok(Some(CpuPreparedRigFrame {
+            instances: self.scratch_instances.clone(),
+            batches: self.scratch_batches.clone(),
+            total_quads_drawn: self.stats.last_frame_quads_drawn,
+        }))
+    }
+
+    fn prepare_frame_buffers(
+        &mut self,
+        scene: &SceneSpec,
+        time: Time,
+        origin: Vec3,
+        highlight: Option<Target>,
+        style: DrawStyle,
+        hidden: &[String],
+    ) -> Result<bool, String> {
+        let filled = !matches!(style, DrawStyle::Wireframe);
+        if !filled || !scene.bodies.iter().any(|b| b.rig.is_some()) {
+            self.stats.last_frame_instances = 0;
+            self.stats.last_frame_batches = 0;
+            self.stats.last_frame_quads_drawn = 0;
+            self.stats.last_instance_bytes = 0;
+            return Ok(false);
+        }
+
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+        let paper = style == DrawStyle::Paper;
+        let materials_hash = hash_materials(&scene.materials);
+        let poses = Poses::new(scene);
+        self.scratch_raw.clear();
+        self.scratch_counts.clear();
+        self.frame_poses_cache.clear();
+
+        let eval_time = if self.test_stale_transform { Time::ZERO } else { time };
+        let mut bone_mesh_ids = Vec::with_capacity(64);
+
+        for (n, body) in scene.bodies.iter().enumerate() {
+            if hidden.contains(&body.label) {
+                continue;
+            }
+            let Some(rig) = &body.rig else {
+                continue;
+            };
+            let (from, until) = body.exists();
+            if !(time >= from && time < until) {
+                continue;
+            }
+            let (bones_hash, full_hash) = hash_rig_bones_and_gait(rig);
+            self.resolve_rig_meshes_into(
+                rig,
+                bones_hash,
+                &scene.materials,
+                materials_hash,
+                paper,
+                &mut bone_mesh_ids,
+            )?;
+            if !self.frame_poses_cache.contains_key(&full_hash) {
+                let compiled = self.get_or_compile_rig(rig, full_hash)?;
+                let evaluated = compiled.transforms(eval_time);
+                self.frame_poses_cache.insert(full_hash, evaluated);
+            }
+            let bone_poses = &self.frame_poses_cache[&full_hash];
+            let body_pose = poses.pose(n, eval_time);
+            let selected = highlight == Some(Target::Body(n + 1));
+
+            let mut base_flags = if selected { FLAG_SELECTED } else { 0 };
+            if paper {
+                base_flags |= FLAG_PAPER;
+            }
+            if self.test_unculled_coplanar {
+                base_flags |= FLAG_TEST_UNFLIPPED;
+            }
+
+            if self.scratch_counts.len() < self.slots.len() {
+                self.scratch_counts.resize(self.slots.len(), 0);
+            }
+
+            for ((bone, bone_pose), &mesh_id) in rig.bones.iter().zip(bone_poses).zip(&bone_mesh_ids) {
+                let Some(slot) = &self.slots[mesh_id as usize] else {
+                    continue;
+                };
+                if slot.quad_count == 0 {
+                    continue;
+                }
+                let rest_centre = Vec3::from_array(bone.centre);
+                let local = if bone_pose.rotation.is_identity() {
+                    bone_pose.position + rest_centre
+                } else {
+                    bone_pose.position + bone_pose.rotation.rotate(rest_centre)
+                };
+                let world_pos = if body_pose.rotation.is_identity() {
+                    body_pose.position + local
+                } else {
+                    body_pose.position + body_pose.rotation.rotate(local)
+                };
+                let mut world_rot = if bone_pose.rotation.is_identity() {
+                    body_pose.rotation
+                } else if body_pose.rotation.is_identity() {
+                    bone_pose.rotation
+                } else {
+                    body_pose.rotation.mul(bone_pose.rotation)
+                };
+                if self.test_stale_transform {
+                    // Planted failing control (`RIG-1`): stale evaluation (`Time::ZERO`) plus a
+                    // deterministic bone tilt so stale transforms visibly diverge across the
+                    // viewport even when bodies are otherwise at rest.
+                    world_rot = world_rot.mul(cav_core::Quat::from_axis_turns(Vec3::Y, 0.05));
+                }
+                // Subtract `origin` (camera target) in `f64` before casting to `f32` (`REBUILD §3.4`).
+                let pos = (world_pos - origin).to_f32();
+                let bone_h_above_root = (world_pos.z - body_pose.position.z).clamp(0.0, ROOT_H_MAX_M);
+                let h_q = ((bone_h_above_root / ROOT_H_MAX_M) * f64::from(ROOT_H_QUANT_MAX)).round() as u32;
+                let root_bits = (h_q & ROOT_H_QUANT_MAX) << ROOT_H_SHIFT;
+                self.scratch_counts[mesh_id as usize] += 1;
+                self.scratch_raw.push(RigInstance {
+                    pos,
+                    mesh_and_flags: (mesh_id & MESH_ID_MASK) | root_bits | base_flags,
+                    rot: [world_rot.x as f32, world_rot.y as f32, world_rot.z as f32, world_rot.w as f32],
+                });
+            }
+        }
+
+        if self.scratch_raw.is_empty() {
+            self.stats.last_frame_instances = 0;
+            self.stats.last_frame_batches = 0;
+            self.stats.last_frame_quads_drawn = 0;
+            self.stats.last_instance_bytes = 0;
+            return Ok(false);
+        }
+
+        // Group instances by `mesh_id` in O(N) using bucket counts + prefix offsets, preserving
+        // deterministic `(body, bone)` submission order within each batch.
+        let slot_count = self.scratch_counts.len();
+        self.scratch_offsets.clear();
+        self.scratch_offsets.resize(slot_count, 0);
+        self.scratch_batches.clear();
+        let mut cursor = 0u32;
+        let mut total_quads = 0u64;
+        for (mesh_id, &count) in self.scratch_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            self.scratch_offsets[mesh_id] = cursor;
+            let quad_count = self.slots[mesh_id].as_ref().map_or(0, |s| s.quad_count);
+            total_quads += u64::from(quad_count) * u64::from(count);
+            self.scratch_batches.push(RigDrawBatch {
+                first_instance: cursor,
+                instance_count: count,
+                vertex_count: quad_count * 6,
+            });
+            cursor += count;
+        }
+
+        let total_insts = self.scratch_raw.len();
+        self.scratch_instances.resize(total_insts, RigInstance::zeroed());
+        for &inst in &self.scratch_raw {
+            let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
+            let dst = self.scratch_offsets[m] as usize;
+            self.scratch_offsets[m] += 1;
+            self.scratch_instances[dst] = inst;
+        }
+
+        let instance_bytes = (total_insts * size_of::<RigInstance>()) as u64;
+        self.stats.last_frame_instances = total_insts;
+        self.stats.last_frame_batches = self.scratch_batches.len();
+        self.stats.last_frame_quads_drawn = total_quads;
+        self.stats.last_instance_bytes = instance_bytes;
+
+        Ok(true)
+    }
+
+    /// Ensures GPU buffers are allocated/sized and uploads dirty bone meshes and this frame's
+    /// sorted [`RigInstance`] payload. Returns `None` without allocating if there are no visible
+    /// filled rigged bodies.
+    pub(crate) fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &RigPipelines,
+        scene: &SceneSpec,
+        view: RigViewParams<'_>,
+    ) -> Result<Option<RigDraw<'_>>, String> {
+        if !self.prepare_frame_buffers(
+            scene,
+            view.time,
+            view.origin,
+            view.highlight,
+            view.style,
+            view.hidden,
+        )? {
+            return Ok(None);
+        }
+
+        let mut bytes_uploaded = 0u64;
+        let needed_instances = (self.scratch_instances.len() as u32).max(INITIAL_RIG_INSTANCES);
+        let needed_meshes = (self.slots.len() as u32).max(INITIAL_RIG_MESHES);
+
+        if self.buffers.is_none() {
+            let quads_cap = self.quad_capacity;
+            let meshes_cap = needed_meshes.next_power_of_two();
+            let instances_cap = needed_instances.next_power_of_two();
+            let quads = tracked::buffer(
+                gpu,
+                GpuMemoryKind::ChunkMeshes,
+                "rig quads",
+                u64::from(quads_cap) * size_of::<GpuRigQuad>() as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let meshes = tracked::buffer(
+                gpu,
+                GpuMemoryKind::ChunkMeshes,
+                "rig meshes",
+                u64::from(meshes_cap) * size_of::<GpuRigMesh>() as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let instances = tracked::buffer(
+                gpu,
+                GpuMemoryKind::Other,
+                "rig instances",
+                u64::from(instances_cap) * size_of::<RigInstance>() as u64,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            );
+            let wind = tracked::buffer(
+                gpu,
+                GpuMemoryKind::Globals,
+                "rig wind",
+                size_of::<GpuRigWind>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let bind_group = create_rig_bind_group(gpu, &pipelines.bind_group_layout, &quads, &meshes, &wind);
+            self.stats.quad_allocs += 1;
+            self.stats.mesh_allocs += 1;
+            self.stats.instance_allocs += 1;
+            self.dirty_all_quads = true;
+            self.meshes_dirty = true;
+            self.buffers = Some(RigGpuBuffers {
+                quads,
+                quads_capacity: quads_cap,
+                meshes,
+                meshes_capacity: meshes_cap,
+                instances,
+                instances_capacity: instances_cap,
+                wind,
+                bind_group,
+            });
+        }
+
+        let bufs = self.buffers.as_mut().expect("allocated above");
+        let mut bind_group_dirty = false;
+        if bufs.quads_capacity < self.quad_capacity {
+            bufs.quads = tracked::buffer(
+                gpu,
+                GpuMemoryKind::ChunkMeshes,
+                "rig quads",
+                u64::from(self.quad_capacity) * size_of::<GpuRigQuad>() as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            bufs.quads_capacity = self.quad_capacity;
+            self.stats.quad_allocs += 1;
+            self.dirty_all_quads = true;
+            bind_group_dirty = true;
+        }
+        if bufs.meshes_capacity < needed_meshes {
+            let new_cap = needed_meshes.next_power_of_two();
+            bufs.meshes = tracked::buffer(
+                gpu,
+                GpuMemoryKind::ChunkMeshes,
+                "rig meshes",
+                u64::from(new_cap) * size_of::<GpuRigMesh>() as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            bufs.meshes_capacity = new_cap;
+            self.stats.mesh_allocs += 1;
+            self.meshes_dirty = true;
+            bind_group_dirty = true;
+        }
+        if bufs.instances_capacity < needed_instances {
+            let new_cap = needed_instances.next_power_of_two();
+            bufs.instances = tracked::buffer(
+                gpu,
+                GpuMemoryKind::Other,
+                "rig instances",
+                u64::from(new_cap) * size_of::<RigInstance>() as u64,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            );
+            bufs.instances_capacity = new_cap;
+            self.stats.instance_allocs += 1;
+        }
+        if bind_group_dirty {
+            bufs.bind_group = create_rig_bind_group(
+                gpu,
+                &pipelines.bind_group_layout,
+                &bufs.quads,
+                &bufs.meshes,
+                &bufs.wind,
+            );
+        }
+
+        // Upload dirty quads into the quad arena buffer.
+        let mut staging_quads = Vec::<GpuRigQuad>::new();
+        if self.dirty_all_quads {
+            for slot in self.slots.iter().flatten() {
+                if slot.quad_count == 0 {
+                    continue;
+                }
+                pack_mesh_quads(&slot.mesh, &mut staging_quads);
+                let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
+                let data = bytemuck::cast_slice(&staging_quads);
+                tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
+                bytes_uploaded += data.len() as u64;
+            }
+            self.dirty_all_quads = false;
+            self.dirty_mesh_ids.clear();
+        } else if !self.dirty_mesh_ids.is_empty() {
+            for id in self.dirty_mesh_ids.drain(..) {
+                let Some(slot) = self.slots.get(id as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if slot.quad_count == 0 {
+                    continue;
+                }
+                pack_mesh_quads(&slot.mesh, &mut staging_quads);
+                let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
+                let data = bytemuck::cast_slice(&staging_quads);
+                tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
+                bytes_uploaded += data.len() as u64;
+            }
+        }
+
+        if self.meshes_dirty && !self.slots.is_empty() {
+            let zeroed = GpuRigMesh::zeroed();
+            let table: Vec<GpuRigMesh> =
+                self.slots.iter().map(|s| s.as_ref().map_or(zeroed, |slot| slot.gpu_desc)).collect();
+            let data = bytemuck::cast_slice(&table);
+            tracked::write_buffer(gpu, &bufs.meshes, 0, data);
+            bytes_uploaded += data.len() as u64;
+            self.meshes_dirty = false;
+        }
+
+        let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
+        tracked::write_buffer(gpu, &bufs.instances, 0, inst_bytes);
+        bytes_uploaded += inst_bytes.len() as u64;
+
+        let rig_wind = GpuRigWind {
+            wind0: view.wind.wind0,
+            wind1: view.wind.wind1,
+            wind2: view.wind.wind2,
+            rule0: view.sway_rule.row0,
+            rule1: view.sway_rule.row1,
+            daylight: view.daylight,
+            forward_ortho: view.forward_ortho,
+        };
+        let wind_bytes = bytemuck::bytes_of(&rig_wind);
+        tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
+        bytes_uploaded += wind_bytes.len() as u64;
+
+        let bufs = self.buffers.as_ref().expect("present");
+        Ok(Some(RigDraw {
+            bind_group: &bufs.bind_group,
+            instance_buffer: bufs.instances.raw(),
+            batches: &self.scratch_batches,
+            unculled: self.test_unculled_coplanar,
+            bytes_uploaded,
+        }))
+    }
+}
+
+/// Converts a [`BodyLocalMesh`] into packed [`GpuRigQuad`] records for the shader & CPU tests.
+pub(crate) fn pack_mesh_quads(mesh: &BodyLocalMesh, out: &mut Vec<GpuRigQuad>) {
+    out.clear();
+    out.reserve(mesh.quads.len());
+    for q in &mesh.quads {
+        out.push(GpuRigQuad {
+            coords: [
+                u32::from(q.plane) | (u32::from(q.u0) << 16),
+                u32::from(q.u1) | (u32::from(q.v0) << 16),
+                u32::from(q.v1) | (u32::from(q.face) << 16),
+                u32::from(q.sway),
+            ],
+            colour: q.colour,
+        });
+    }
+}
+
+/// Issues the instanced draw calls for every grouped bone mesh batch cleanly into `pass`.
+pub(crate) fn draw_rig_batches<'a>(
+    pipelines: &'a RigPipelines,
+    hdr_rig: Option<&'a wgpu::RenderPipeline>,
+    aerial_group: &'a wgpu::BindGroup,
+    pass: &mut wgpu::RenderPass<'a>,
+    rig: &'a RigDraw<'a>,
+    xray: bool,
+) {
+    let pipe = if rig.unculled {
+        &pipelines.unculled
+    } else if let Some(h) = hdr_rig {
+        h
+    } else if xray {
+        &pipelines.xray
+    } else {
+        &pipelines.opaque
+    };
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(1, rig.bind_group, &[]);
+    pass.set_bind_group(2, aerial_group, &[]);
+    let stride = size_of::<RigInstance>() as u64;
+    for batch in rig.batches {
+        let byte_start = u64::from(batch.first_instance) * stride;
+        let byte_end = byte_start + u64::from(batch.instance_count) * stride;
+        pass.set_vertex_buffer(0, rig.instance_buffer.slice(byte_start..byte_end));
+        pass.draw(0..batch.vertex_count, 0..batch.instance_count);
+    }
+}
+
+fn create_rig_bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    quads: &TrackedBuffer,
+    meshes: &TrackedBuffer,
+    wind: &TrackedBuffer,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rig"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: quads.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: meshes.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wind.as_entire_binding() },
+        ],
+    })
+}
+
+/// Helper for CPU unit & integration tests (constructing a 200-tree 4-species scene and
+/// inspecting [`RigGpu::prepare_cpu`] without requiring a GPU adapter).
+#[doc(hidden)]
+pub mod test_support {
+    use super::{CpuPreparedRigFrame, RigGpu, RigGpuStats};
+    use cav_core::Vec3;
+    use cav_core::time::Time;
+    use cav_sim::rig::TreeRigSpec;
+    use cav_sim::{BodySpec, DrawStyle, Motion, Orientation, SceneSpec, Target};
+
+    /// Wraps [`RigGpu`] for headless CPU tests of cache sharing, buddy arena reclamation, and
+    /// bit-identical `RigInstance` transform generation.
+    #[derive(Default)]
+    pub struct CpuRigHarness(RigGpu);
+
+    impl CpuRigHarness {
+        /// Creates a fresh harness.
+        #[must_use]
+        pub fn new() -> Self {
+            Self(RigGpu::new())
+        }
+
+        /// Prepares a frame on the CPU using the exact same mesh-cache, buddy `QuadArena`, and
+        /// transform pipeline as [`crate::Renderer`].
+        ///
+        /// # Errors
+        /// Propagates any invalid bone shape/material errors from `RigSpec`.
+        pub fn prepare(
+            &mut self,
+            scene: &SceneSpec,
+            time: Time,
+            origin: Vec3,
+            highlight: Option<Target>,
+            style: DrawStyle,
+        ) -> Result<Option<CpuPreparedRigFrame>, String> {
+            self.0.prepare_cpu(scene, time, origin, highlight, style, &[])
+        }
+
+        /// Returns current [`RigGpuStats`].
+        #[must_use]
+        pub fn stats(&self) -> RigGpuStats {
+            self.0.stats()
+        }
+
+        /// Toggles the planted stale-transform fault control.
+        pub fn set_stale_transform(&mut self, stale: bool) {
+            self.0.test_stale_transform = stale;
+        }
+
+        /// Verifies that every active bone mesh quad has linear colours matching at least one of
+        /// the resolved material sRGB colours (`scenes/materials.ron`).
+        #[must_use]
+        pub fn all_resident_quad_colours(&self) -> Vec<[f32; 4]> {
+            let mut out = Vec::new();
+            for slot in self.0.slots.iter().flatten() {
+                for q in &slot.mesh.quads {
+                    if !out.contains(&q.colour) {
+                        out.push(q.colour);
+                    }
+                }
+            }
+            out
+        }
+
+        /// Exercises buddy reclamation by inserting `count` synthetic quad allocations into the
+        /// internal `QuadArena` and giving them all back, returning `(peak_top, restored_top)`.
+        #[must_use]
+        pub fn churn_quad_arena_roundtrip(&mut self, count: u32, quads_each: u32) -> (u32, u32) {
+            let mut blocks = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                if let Some(b) = self.0.arena.take(quads_each, super::MAX_RIG_QUADS) {
+                    blocks.push(b);
+                }
+            }
+            let peak = self.0.arena.top;
+            for b in blocks {
+                self.0.arena.give(b);
+            }
+            (peak, self.0.arena.top)
+        }
+    }
+
+    /// Builds a `200`-tree town scene (`dev::town()` + `200` multi-part broadleaf oaks over `4`
+    /// distinct species), attaching all per-part materials (`scenes/materials.ron` + derived trees)
+    /// and optionally disabling `Gait::Sway` (`scale = 0.0` or `Gait::Still`).
+    ///
+    /// # Errors
+    /// Propagates any generator error from [`TreeRigSpec::generate`].
+    pub fn build_tree_town(
+        tree_count: usize,
+        sway_scale: Option<f64>,
+        yaw_step_deg: f64,
+    ) -> Result<(SceneSpec, usize), String> {
+        let mut scene = cav_sim::dev::town();
+        let specs = [
+            {
+                let mut s = TreeRigSpec::from_library_tree();
+                s.pitch_m = 0.20;
+                s.near_radius_m = 30.0;
+                s
+            },
+            {
+                let mut s = TreeRigSpec::sway_oak();
+                s.pitch_m = 0.25;
+                s.stem_height_m = 6.5;
+                s.branch_out_m = 2.6;
+                s.near_radius_m = 0.0;
+                s
+            },
+            {
+                let mut s = TreeRigSpec::sway_oak();
+                s.pitch_m = 0.25;
+                s.stem_height_m = 8.0;
+                s.branch_count = 8;
+                s.foliage_mass_kg = 44.0;
+                s.near_radius_m = 30.0;
+                s
+            },
+            {
+                let mut s = TreeRigSpec::from_library_tree();
+                s.pitch_m = 0.25;
+                s.stem_height_m = 7.5;
+                s.branch_rise_m = 2.2;
+                s.near_radius_m = 30.0;
+                s
+            },
+        ];
+
+        let mut generated = Vec::with_capacity(specs.len());
+        let mut expected_species_bones = 0usize;
+        let near_ref = [[0.0, 0.0, 0.0]];
+        for (sp_idx, mut sp) in specs.into_iter().enumerate() {
+            if let Some(scale) = sway_scale {
+                if let Some(wind) = sp.wind.as_mut() {
+                    wind.u_star = if scale == 0.0 { 0.0 } else { 1.15 };
+                    wind.seed = 2026 + sp_idx as u64;
+                }
+            } else {
+                sp.wind = None;
+            }
+            let mut built = sp.generate(&scene.materials, &near_ref)?;
+            if let Some(scale) = sway_scale
+                && let cav_sim::Gait::Sway(sway) = &mut built.rig.gait
+            {
+                sway.scale = scale;
+            }
+            for mat in &built.materials {
+                if !scene.materials.iter().any(|m| m.label == mat.label) {
+                    scene.materials.push(mat.clone());
+                }
+            }
+            expected_species_bones += built.rig.bones.len();
+            let mass = built.rig.mass(&scene.materials)?;
+            generated.push((built.rig, mass));
+        }
+
+        let cols = 20usize;
+        for i in 0..tree_count {
+            let sp = i % generated.len();
+            let (rig, mass) = &generated[sp];
+            let row = i / cols;
+            let col = i % cols;
+            let x = -76.0 + (col as f64) * 8.0;
+            let y = 18.0 + (row as f64) * 8.0;
+            let mut body =
+                BodySpec::moving(&format!("oak-{i:03}"), *mass, Motion::Static { position: [x, y, 0.0] });
+            body.rig = Some(Box::new(rig.clone()));
+            if yaw_step_deg != 0.0 {
+                let angle = ((i as f64) * yaw_step_deg) % 360.0;
+                body.orientation = Some(Orientation::Fixed { axis: [0.0, 0.0, 1.0], angle });
+            }
+            scene.bodies.push(body);
+        }
+        Ok((scene, expected_species_bones))
+    }
+}

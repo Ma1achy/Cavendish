@@ -9,13 +9,14 @@
 //! `128`-frame `BlockRing`. Headless machines without a sound card degrade cleanly to
 //! [`AudioHostState::Unavailable`] without panicking.
 
+use cav_audio::QualityRung;
 use cav_core::time::Time;
 use cav_sim::{SceneSpec, ViewSpec};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::audio_scene::{
-    AudioCallbackWorker, AudioHostState, LiveAudioFeed, new_live_audio_pair, write_frames_f32,
+    AudioCallbackWorker, AudioHostState, LiveAudioFeed, new_live_audio_pair_with_rung, write_frames_f32,
     write_frames_f64, write_frames_i16, write_frames_u16,
 };
 
@@ -26,6 +27,12 @@ use crate::audio_scene::{
 struct LiveStream {
     _stream: cpal::Stream,
     feed: LiveAudioFeed,
+}
+
+/// Returns `false` natively (`true` only inside a browser `AudioWorkletGlobalScope` on `wasm32`).
+#[must_use]
+pub const fn serve_if_worklet() -> bool {
+    false
 }
 
 /// Live audio output controller owned by [`crate::Shell`].
@@ -70,13 +77,27 @@ impl AudioHost {
     /// Opens the default `cpal` output stream and transitions to `R1` ([`AudioHostState::Active`]),
     /// or records [`AudioHostState::Unavailable`] if the machine has no usable output device.
     pub fn start(&mut self) -> &AudioHostState {
-        if self.is_active() {
+        self.start_rung(QualityRung::R1)
+    }
+
+    /// Opens (or switches) the default `cpal` output stream at `rung` (`R1` or `R2`), or transitions
+    /// to `R0` when `rung == QualityRung::R0`.
+    pub fn start_rung(&mut self, rung: QualityRung) -> &AudioHostState {
+        if rung == QualityRung::R0 {
+            self.stop();
             return &self.state;
         }
-        match open_cpal_stream() {
+        if let Some(live) = self.live.as_mut() {
+            live.feed.set_rung(rung);
+            if let AudioHostState::Active { rung: active_rung, .. } = &mut self.state {
+                *active_rung = rung;
+            }
+            return &self.state;
+        }
+        match open_cpal_stream(rung) {
             Ok((live, sample_rate_hz, channels)) => {
                 self.live = Some(live);
-                self.state = AudioHostState::Active { sample_rate_hz, channels };
+                self.state = AudioHostState::Active { sample_rate_hz, channels, rung };
             }
             Err(reason) => {
                 self.live = None;
@@ -109,7 +130,7 @@ impl AudioHost {
     }
 }
 
-fn open_cpal_stream() -> Result<(LiveStream, u32, u16), String> {
+fn open_cpal_stream(rung: QualityRung) -> Result<(LiveStream, u32, u16), String> {
     let host = cpal::default_host();
     let device =
         host.default_output_device().ok_or_else(|| "no default audio output device found".to_owned())?;
@@ -120,7 +141,7 @@ fn open_cpal_stream() -> Result<(LiveStream, u32, u16), String> {
     let channels = stream_config.channels;
     let sample_rate_hz = stream_config.sample_rate;
 
-    let (feed, worker) = new_live_audio_pair(sample_rate_hz, channels)?;
+    let (feed, worker) = new_live_audio_pair_with_rung(sample_rate_hz, channels, rung)?;
     let stream = build_typed_stream(&device, stream_config, sample_format, worker)?;
     stream.play().map_err(|e| format!("starting audio stream failed: {e}"))?;
 

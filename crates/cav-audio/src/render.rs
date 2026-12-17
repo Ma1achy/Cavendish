@@ -2,19 +2,46 @@
 //! encoding and the `SA-7` byte-identity harness (`docs/research/audio.md` §3.4, §6.1, §6.2, §9.1).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, CONTROL_TICK_SAMPLES, ControlTick,
-    DEFAULT_RAMP_SAMPLES, DelayKind, DelayLine, EAR_BANDS, EarBands, MAX_DELAY_SAMPLES, MAX_OFFLINE_FRAMES,
-    MAX_SOURCES, OctaveShelfBank, Ramp, SAMPLE_RATE_HZ, SoundSource, SourceId, StereoFrame, fnv1a_64,
-    min_ramp_samples_for_rate,
+    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind,
+    CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine,
+    EAR_BANDS, EarBands, FDN_LINES, FdnConfig, FdnReverb, HrirConvolver, HrtfInterpolation, HrtfSet,
+    MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MAX_HRIR_TAPS, MAX_OFFLINE_FRAMES, MAX_SOURCES, OctaveShelfBank, Ramp,
+    ReverbParams, SAMPLE_RATE_HZ, SoundSource, SourceId, StereoFrame, default_ambisonic_decoders,
+    default_hrtf_set, fdn_ambisonic_direction, fnv1a_64, min_ramp_samples_for_rate,
     panning::{CENTRE_EAR_GAIN, HeadShadowShelf},
     portable_rint_i64,
     ring::BlockRing,
 };
+
+/// Binaural spectral spatialiser applied after per-ear fractional delay lines (`R1`–`R4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BinauralSpatialiser {
+    /// `R1` 3-band complementary [`HeadShadowShelf`] (`left_shelf_gains`, `right_shelf_gains`).
+    #[default]
+    HeadShadowShelf,
+    /// Direct time-domain `48 000 Hz` HRIR FIR convolution in listener-frame direction
+    /// `dir_listener` (`Nearest` or Kistler & Wightman `TimeAligned`; `TASK-S31-04`, `SA-5`).
+    Hrtf {
+        /// Unit direction from listener toward source in listener local frame `(right, fwd, up)`.
+        dir_listener: Vec3,
+        /// Nearest or time-aligned minimum-phase HRIR lookup.
+        interpolation: HrtfInterpolation,
+    },
+    /// Spherical-harmonic ambisonic encode -> binaural decode of `order` at `dir_listener`
+    /// (`SA-5b` direct-path control arm).
+    AmbisonicDirect {
+        /// Unit direction from listener toward source in listener local frame `(right, fwd, up)`.
+        dir_listener: Vec3,
+        /// Spherical-harmonic order (`Order1`, `Order2`, `Order3`).
+        order: AmbisonicOrder,
+    },
+}
 
 /// Sub-tick retarded-delay, distance-gain and 3-band head-shadow shelf targets for one
 /// [`SoundSource`] during a `1 024`-sample [`ControlTick`] (`R1`, `TASK-S31-03`).
@@ -38,10 +65,75 @@ pub struct BinauralParams {
     /// Right-ear 3-band head-shadow shelf linear amplitude targets `[dc, mid, high]` (smoothed by
     /// `>= 30 ms` [`Ramp`]s).
     pub right_shelf_gains: [f64; 3],
+    /// Active binaural spectral spatialiser (`HeadShadowShelf`, `Hrtf`, or `AmbisonicDirect`).
+    pub spatialiser: BinauralSpatialiser,
+    /// Linear diffuse-field send gain (`>= 0.0`, `0.0` default) fed into [`AudioRenderer`]'s
+    /// listener-wide [`AmbisonicBus`] when configured (`R3` / `SA-7`).
+    pub diffuse_send: f64,
+}
+
+/// Sub-tick retarded-delay, band-loss and spatialisation targets for one [`SoundSource`]'s
+/// nearest-edge Fresnel diffraction path during a `1 024`-sample [`ControlTick`] (`R2`,
+/// `TASK-S31-05`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffractionParams {
+    /// Broadband linear diffraction amplitude gain (`occ_frac * dist_gain`, `>= 0`; smoothed by a
+    /// `>= 30 ms` [`Ramp`]).
+    pub gain: f64,
+    /// Per-octave-band linear gains (`air(L_diff) * fresnel_gain(v_b)`, `63 Hz … 8 kHz`; smoothed
+    /// per band).
+    pub band_gains: [f64; EAR_BANDS],
+    /// Left-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick
+    /// (`tau_direct + delta / c + 0.5 * itd_edge`).
+    pub left_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Right-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick
+    /// (`tau_direct + delta / c - 0.5 * itd_edge`).
+    pub right_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Left-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the diffraction edge.
+    pub left_shelf_gains: [f64; 3],
+    /// Right-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the diffraction edge.
+    pub right_shelf_gains: [f64; 3],
+    /// Active binaural spectral spatialiser toward the diffraction edge (`HeadShadowShelf`, `Hrtf`,
+    /// or `AmbisonicDirect`).
+    pub spatialiser: BinauralSpatialiser,
+}
+
+/// Sub-tick retarded-delay, image-source spreading, band reflection/air/Fresnel loss, and
+/// per-tap binaural spatialisation targets for one early-reflection / echo tap during a
+/// `1 024`-sample [`ControlTick`] (`R3`–`R4`, `TASK-S31-07`, `SA-11`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EchoTapParams {
+    /// Deterministic reflector plane key for cross-tick slot stability (`SA-6`).
+    pub tap_key: u64,
+    /// Broadband linear distance/directivity amplitude scale (`>= 0`; smoothed by `>= 30 ms`
+    /// [`Ramp`]).
+    pub gain: f64,
+    /// Per-octave-band reflection * air (* Fresnel when `is_diffracted`) linear amplitude gains
+    /// (`63 Hz … 8 kHz`).
+    pub band_gains: [f64; EAR_BANDS],
+    /// Left-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick.
+    pub left_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Right-ear `(delay_samples, delay_rate_per_sample)` at the `9` block boundaries of a tick.
+    pub right_delay_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Sub-tick `(amplitude_gain, gain_rate_per_sample)` Hermite knots at the `9` block
+    /// boundaries.
+    pub distance_gain_knots: [(f64, f64); BLOCKS_PER_TICK + 1],
+    /// Left-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the tap.
+    pub left_shelf_gains: [f64; 3],
+    /// Right-ear 3-band head-shadow shelf targets `[dc, mid, high]` toward the tap.
+    pub right_shelf_gains: [f64; 3],
+    /// Active per-tap binaural spatialiser (`Hrtf`, `HeadShadowShelf`, or `AmbisonicDirect`).
+    pub spatialiser: BinauralSpatialiser,
+    /// World-frame unit direction from the listener toward the tap arrival direction.
+    pub dir_world: Vec3,
+    /// Nominal centre-of-tick propagation delay, seconds.
+    pub delay_s: f64,
+    /// Whether this tap arrived via a flagged `R4` edge-diffraction path.
+    pub is_diffracted: bool,
 }
 
 /// Target DSP parameters for one [`SoundSource`] during a `1 024`-sample [`ControlTick`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceParams {
     /// Identifier of the target [`SoundSource`].
     pub id: SourceId,
@@ -61,6 +153,12 @@ pub struct SourceParams {
     /// Optional `R1` binaural Woodworth-ITD + head-shadow shelf + sub-tick Doppler knots (`None`
     /// selects scalar `delay_samples` and equal-power `pan`).
     pub binaural: Option<BinauralParams>,
+    /// Optional `R2` nearest-edge Fresnel diffraction path delayed by `delta / c` (`None` when
+    /// unoccluded or when in `R1`).
+    pub diffraction: Option<DiffractionParams>,
+    /// Optional `R3`–`R4` discrete early-reflection / echo taps from the 256-ray fan (`<=
+    /// MAX_ECHO_TAPS`).
+    pub echo_taps: Vec<EchoTapParams>,
 }
 
 impl SourceParams {
@@ -75,6 +173,8 @@ impl SourceParams {
             pan: 0.0,
             delay_kind: DelayKind::Cubic,
             binaural: None,
+            diffraction: None,
+            echo_taps: Vec::new(),
         }
     }
 }
@@ -133,13 +233,21 @@ pub struct TickSnapshot {
     pub sources: Vec<SourceParams>,
     /// Sample-accurate events falling within `[tick.sample_start(), (tick + 1).sample_start())`.
     pub events: Vec<AudioEvent>,
+    /// Optional `R3` listener-position late reverberation targets (`None` in `R0`–`R2`).
+    pub reverb: Option<ReverbParams>,
 }
 
 impl TickSnapshot {
     /// Empty snapshot at `tick` with listener at the world origin.
     #[must_use]
     pub const fn empty(tick: ControlTick) -> Self {
-        Self { tick, listener_pose: Pose::at(Vec3::ZERO), sources: Vec::new(), events: Vec::new() }
+        Self {
+            tick,
+            listener_pose: Pose::at(Vec3::ZERO),
+            sources: Vec::new(),
+            events: Vec::new(),
+            reverb: None,
+        }
     }
 }
 
@@ -176,6 +284,9 @@ pub struct RenderConfig {
     /// `-(max_delay_samples + 24) .. 0` from [`SoundSource::sample_at`] so sources already active
     /// before `t = 0` have wave energy in flight at sample `0`.
     pub pre_roll_sources: bool,
+    /// Pre-allocated per-voice pool size for `R3`–`R4` early-reflection / echo taps (`0` in
+    /// `R0`–`R2`, `8` default in `R3`, up to [`MAX_ECHO_TAPS`] = `16`).
+    pub max_echo_taps: usize,
 }
 
 impl Default for RenderConfig {
@@ -188,16 +299,17 @@ impl Default for RenderConfig {
             track_late_ticks: false,
             band_filter: BandFilterKind::OnePole,
             pre_roll_sources: false,
+            max_echo_taps: 0,
         }
     }
 }
 
 impl RenderConfig {
-    /// Validates all fields against sample-rate, ramp (`>= 30 ms`) and delay bounds.
+    /// Validates all fields against sample-rate, ramp (`>= 30 ms`), delay and echo-tap bounds.
     ///
     /// # Errors
-    /// Returns [`AudioError`] when `sample_rate_hz == 0`, `ramp_samples < 30 ms`, or
-    /// `max_delay_samples > MAX_DELAY_SAMPLES`.
+    /// Returns [`AudioError`] when `sample_rate_hz == 0`, `ramp_samples < 30 ms`,
+    /// `max_delay_samples > MAX_DELAY_SAMPLES`, or `max_echo_taps > MAX_ECHO_TAPS`.
     pub fn validate(&self) -> Result<(), AudioError> {
         if self.sample_rate_hz == 0 {
             return Err(AudioError::InvalidSampleRate { sample_rate_hz: self.sample_rate_hz });
@@ -210,6 +322,12 @@ impl RenderConfig {
             return Err(AudioError::DelayTooLong {
                 requested_samples: self.max_delay_samples,
                 max_samples: MAX_DELAY_SAMPLES,
+            });
+        }
+        if self.max_echo_taps > MAX_ECHO_TAPS {
+            return Err(AudioError::InvalidAirMedium {
+                field: "max_echo_taps",
+                value: self.max_echo_taps as f64,
             });
         }
         Ok(())
@@ -299,6 +417,325 @@ impl RenderedAudio {
     }
 }
 
+/// Updates `convolver`'s FIR taps to match `spatialiser` (`Hrtf` or `AmbisonicDirect`).
+fn apply_spatialiser_taps(
+    convolver: &mut HrirConvolver,
+    spatialiser: BinauralSpatialiser,
+    snap: bool,
+    hrtf_ctx: &HrtfRenderContext,
+) {
+    match spatialiser {
+        BinauralSpatialiser::HeadShadowShelf => {}
+        BinauralSpatialiser::Hrtf { dir_listener, interpolation } => {
+            let hrtf = &hrtf_ctx.hrtf;
+            let tap_len = hrtf.tap_count();
+            let mut left_taps = [0.0; MAX_HRIR_TAPS];
+            let mut right_taps = [0.0; MAX_HRIR_TAPS];
+            hrtf.lookup_voice_taps(
+                dir_listener,
+                interpolation,
+                &mut left_taps[..tap_len],
+                &mut right_taps[..tap_len],
+            );
+            if snap {
+                convolver.snap_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+            } else {
+                convolver.set_target_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+            }
+        }
+        BinauralSpatialiser::AmbisonicDirect { dir_listener, order } => {
+            let mut left_taps = [0.0; MAX_HRIR_TAPS];
+            let mut right_taps = [0.0; MAX_HRIR_TAPS];
+            let tap_len = if let Some(dec) = hrtf_ctx.decoder(order) {
+                let n = dec.tap_count();
+                dec.reconstruct_hrir_into(dir_listener, &mut left_taps[..n], &mut right_taps[..n]);
+                n
+            } else {
+                let n = hrtf_ctx.hrtf.tap_count();
+                hrtf_ctx.hrtf.lookup_voice_taps(
+                    dir_listener,
+                    HrtfInterpolation::Nearest,
+                    &mut left_taps[..n],
+                    &mut right_taps[..n],
+                );
+                n
+            };
+            if snap {
+                convolver.snap_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+            } else {
+                convolver.set_target_taps(&left_taps[..tap_len], &right_taps[..tap_len]);
+            }
+        }
+    }
+}
+
+/// Shared stateful DSP pipeline for secondary spatialised paths (`R2` diffraction and `R3`–`R4`
+/// early-reflection / echo taps) owned by [`VoiceState`].
+#[derive(Clone, Debug)]
+struct SpatialTapDsp {
+    bands_left: EarBands,
+    bands_right: EarBands,
+    octave_shelf_left: OctaveShelfBank,
+    octave_shelf_right: OctaveShelfBank,
+    head_shadow: HeadShadowShelf,
+    gain_ramp: Ramp,
+    band_ramps: [Ramp; EAR_BANDS],
+    left_shelf_ramps: [Ramp; 3],
+    right_shelf_ramps: [Ramp; 3],
+    hrir_convolver: Box<HrirConvolver>,
+}
+
+impl SpatialTapDsp {
+    fn try_new(config: &RenderConfig, hrtf_tap_len: usize) -> Result<Self, AudioError> {
+        let sr = config.sample_rate_hz;
+        let sr_f = f64::from(sr);
+        let ramp = config.ramp_samples;
+        let gain_ramp = Ramp::try_new(0.0, ramp, sr)?;
+        let unit_band = Ramp::try_new(1.0, ramp, sr)?;
+        let shelf_ramp = Ramp::try_new(CENTRE_EAR_GAIN, ramp, sr)?;
+        let hrir_convolver = Box::new(HrirConvolver::try_new(hrtf_tap_len, ramp, sr)?);
+        Ok(Self {
+            bands_left: EarBands::new_octave(sr_f),
+            bands_right: EarBands::new_octave(sr_f),
+            octave_shelf_left: OctaveShelfBank::new(sr_f),
+            octave_shelf_right: OctaveShelfBank::new(sr_f),
+            head_shadow: HeadShadowShelf::new(sr_f),
+            gain_ramp,
+            band_ramps: [unit_band; EAR_BANDS],
+            left_shelf_ramps: [shelf_ramp; 3],
+            right_shelf_ramps: [shelf_ramp; 3],
+            hrir_convolver,
+        })
+    }
+
+    #[inline]
+    fn is_silent(&self) -> bool {
+        self.gain_ramp.is_settled() && self.gain_ramp.current() == 0.0
+    }
+
+    fn fade_out(&mut self, snap_initial: bool) -> bool {
+        if snap_initial {
+            self.gain_ramp.snap(0.0);
+            true
+        } else {
+            self.gain_ramp.set_target(0.0);
+            self.is_silent()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_targets(
+        &mut self,
+        gain: f64,
+        band_gains: &[f64; EAR_BANDS],
+        left_shelf_gains: &[f64; 3],
+        right_shelf_gains: &[f64; 3],
+        spatialiser: BinauralSpatialiser,
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
+        let clamped_gain = if gain.is_finite() && gain >= 0.0 { gain } else { 0.0 };
+        let snap_spectral = snap_initial || self.is_silent();
+
+        if snap_initial {
+            self.gain_ramp.snap(clamped_gain);
+        } else {
+            self.gain_ramp.set_target(clamped_gain);
+        }
+
+        if snap_spectral {
+            for (r, &g) in self.band_ramps.iter_mut().zip(band_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.left_shelf_ramps.iter_mut().zip(left_shelf_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.right_shelf_ramps.iter_mut().zip(right_shelf_gains.iter()) {
+                r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+        } else {
+            for (r, &g) in self.band_ramps.iter_mut().zip(band_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.left_shelf_ramps.iter_mut().zip(left_shelf_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+            for (r, &g) in self.right_shelf_ramps.iter_mut().zip(right_shelf_gains.iter()) {
+                r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
+            }
+        }
+
+        apply_spatialiser_taps(&mut self.hrir_convolver, spatialiser, snap_spectral, hrtf_ctx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn process_sample(
+        &mut self,
+        block_in_tick: usize,
+        q: usize,
+        current_tick: ControlTick,
+        active_tick: ControlTick,
+        left_knots: &[(f64, f64); BLOCKS_PER_TICK + 1],
+        right_knots: &[(f64, f64); BLOCKS_PER_TICK + 1],
+        dist_knots: Option<&[(f64, f64); BLOCKS_PER_TICK + 1]>,
+        spatialiser: BinauralSpatialiser,
+        band_filter: BandFilterKind,
+        delay_line: &DelayLine,
+        delay_kind: DelayKind,
+    ) -> StereoFrame {
+        let max_delay = delay_line.max_delay_samples() as f64;
+        let t_gain = self.gain_ramp.next_sample();
+        let mut t_bands = [1.0; EAR_BANDS];
+        for (dst, ramp) in t_bands.iter_mut().zip(self.band_ramps.iter_mut()) {
+            *dst = ramp.next_sample();
+        }
+        let (tau_l, tau_r, dist_g) = if current_tick == active_tick {
+            let u = (q as f64) / (BLOCK_LEN as f64);
+            let tl = hermite_block(left_knots[block_in_tick], left_knots[block_in_tick + 1], u)
+                .clamp(0.0, max_delay);
+            let tr = hermite_block(right_knots[block_in_tick], right_knots[block_in_tick + 1], u)
+                .clamp(0.0, max_delay);
+            let dg = dist_knots
+                .map_or(1.0, |dk| hermite_block(dk[block_in_tick], dk[block_in_tick + 1], u).max(0.0));
+            (tl, tr, dg)
+        } else {
+            (
+                left_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                right_knots[BLOCKS_PER_TICK].0.clamp(0.0, max_delay),
+                dist_knots.map_or(1.0, |dk| dk[BLOCKS_PER_TICK].0.max(0.0)),
+            )
+        };
+        let (in_l, in_r) = if tau_l == tau_r {
+            let d = delay_line.read(tau_l, delay_kind);
+            (d, d)
+        } else {
+            (delay_line.read(tau_l, delay_kind), delay_line.read(tau_r, delay_kind))
+        };
+        let scale = t_gain * dist_g;
+        let (mono_l, mono_r) = match band_filter {
+            BandFilterKind::OnePole => (
+                self.bands_left.process(in_l, &t_bands) * scale,
+                self.bands_right.process(in_r, &t_bands) * scale,
+            ),
+            BandFilterKind::OctaveShelf => (
+                self.octave_shelf_left.process(in_l, &t_bands) * scale,
+                self.octave_shelf_right.process(in_r, &t_bands) * scale,
+            ),
+        };
+        let l_shelf = [
+            self.left_shelf_ramps[0].next_sample(),
+            self.left_shelf_ramps[1].next_sample(),
+            self.left_shelf_ramps[2].next_sample(),
+        ];
+        let r_shelf = [
+            self.right_shelf_ramps[0].next_sample(),
+            self.right_shelf_ramps[1].next_sample(),
+            self.right_shelf_ramps[2].next_sample(),
+        ];
+        let uses_convolver = matches!(
+            spatialiser,
+            BinauralSpatialiser::Hrtf { .. } | BinauralSpatialiser::AmbisonicDirect { .. }
+        );
+        let (out_l, out_r) = if uses_convolver {
+            self.hrir_convolver.process_sample(mono_l, mono_r)
+        } else {
+            self.head_shadow.process(mono_l, mono_r, &l_shelf, &r_shelf)
+        };
+        StereoFrame::new(out_l, out_r)
+    }
+
+    #[cfg(test)]
+    fn unclamp_ramps(&mut self, unclamped_ramp_samples: usize, tap_len: usize) {
+        self.gain_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
+        self.band_ramps = [Ramp::unclamped(1.0, unclamped_ramp_samples); EAR_BANDS];
+        self.left_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+        self.right_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+        if unclamped_ramp_samples < crate::MIN_RAMP_SAMPLES {
+            *self.hrir_convolver = HrirConvolver::unclamped(tap_len, unclamped_ramp_samples);
+        }
+    }
+}
+
+/// Per-source stateful `R2` diffraction branch owned by [`VoiceState`].
+#[derive(Clone, Debug)]
+struct DiffractionVoiceState {
+    dsp: SpatialTapDsp,
+    active_params: Option<(ControlTick, DiffractionParams)>,
+}
+
+impl DiffractionVoiceState {
+    fn try_new(config: &RenderConfig, hrtf_tap_len: usize) -> Result<Self, AudioError> {
+        Ok(Self { dsp: SpatialTapDsp::try_new(config, hrtf_tap_len)?, active_params: None })
+    }
+
+    fn apply_tick_params(
+        &mut self,
+        tick: ControlTick,
+        diffraction: Option<DiffractionParams>,
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
+        let Some(dp) = diffraction else {
+            if self.dsp.fade_out(snap_initial) {
+                self.active_params = None;
+            }
+            return;
+        };
+        self.active_params = Some((tick, dp));
+        self.dsp.apply_targets(
+            dp.gain,
+            &dp.band_gains,
+            &dp.left_shelf_gains,
+            &dp.right_shelf_gains,
+            dp.spatialiser,
+            snap_initial,
+            hrtf_ctx,
+        );
+    }
+}
+
+/// Per-source stateful `R3`–`R4` early-reflection / echo tap slot owned by [`VoiceState`].
+#[derive(Clone, Debug)]
+struct EchoTapVoiceState {
+    dsp: SpatialTapDsp,
+    tap_key: Option<u64>,
+    active_params: Option<(ControlTick, EchoTapParams)>,
+}
+
+impl EchoTapVoiceState {
+    fn try_new(config: &RenderConfig, hrtf_tap_len: usize) -> Result<Self, AudioError> {
+        Ok(Self { dsp: SpatialTapDsp::try_new(config, hrtf_tap_len)?, tap_key: None, active_params: None })
+    }
+
+    fn apply_tap(
+        &mut self,
+        tick: ControlTick,
+        tap: EchoTapParams,
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
+        self.tap_key = Some(tap.tap_key);
+        self.active_params = Some((tick, tap));
+        self.dsp.apply_targets(
+            tap.gain,
+            &tap.band_gains,
+            &tap.left_shelf_gains,
+            &tap.right_shelf_gains,
+            tap.spatialiser,
+            snap_initial,
+            hrtf_ctx,
+        );
+    }
+
+    fn fade_out(&mut self, snap_initial: bool) {
+        if self.dsp.fade_out(snap_initial) {
+            self.tap_key = None;
+            self.active_params = None;
+        }
+    }
+}
+
 /// Per-source stateful DSP voice owned by [`AudioRenderer`].
 #[derive(Clone, Debug)]
 struct VoiceState {
@@ -320,13 +757,19 @@ struct VoiceState {
     pan_ramp: Ramp,
     left_shelf_ramps: [Ramp; 3],
     right_shelf_ramps: [Ramp; 3],
+    hrir_convolver: Box<HrirConvolver>,
     active_binaural: Option<(ControlTick, BinauralParams)>,
+    diff: DiffractionVoiceState,
+    echo_taps: Vec<EchoTapVoiceState>,
     pending_events: Vec<AudioEvent>,
     scratch_block: [StereoFrame; BLOCK_LEN],
+    diffuse_block: [f64; BLOCK_LEN],
+    diffuse_dir: Vec3,
+    diffuse_gain: f64,
 }
 
 impl VoiceState {
-    fn try_new(source: SoundSource, config: &RenderConfig) -> Result<Self, AudioError> {
+    fn try_new(source: SoundSource, config: &RenderConfig, hrtf_tap_len: usize) -> Result<Self, AudioError> {
         let sr = config.sample_rate_hz;
         let sr_f = f64::from(sr);
         let ramp = config.ramp_samples;
@@ -334,6 +777,7 @@ impl VoiceState {
         let unit_band = Ramp::try_new(1.0, ramp, sr)?;
         let pan_ramp = Ramp::try_new(0.0, ramp, sr)?;
         let shelf_ramp = Ramp::try_new(CENTRE_EAR_GAIN, ramp, sr)?;
+        let hrir_convolver = Box::new(HrirConvolver::try_new(hrtf_tap_len, ramp, sr)?);
         let mut delay_line = DelayLine::try_new(config.max_delay_samples)?;
         if config.pre_roll_sources {
             let pre_roll_start = -((config.max_delay_samples as i64) + 24);
@@ -341,6 +785,10 @@ impl VoiceState {
             for i in pre_roll_start..0 {
                 delay_line.push(source.sample_at(i, sr));
             }
+        }
+        let mut echo_taps = Vec::with_capacity(config.max_echo_taps);
+        for _ in 0..config.max_echo_taps {
+            echo_taps.push(EchoTapVoiceState::try_new(config, hrtf_tap_len)?);
         }
         Ok(Self {
             source,
@@ -361,13 +809,25 @@ impl VoiceState {
             pan_ramp,
             left_shelf_ramps: [shelf_ramp; 3],
             right_shelf_ramps: [shelf_ramp; 3],
+            hrir_convolver,
             active_binaural: None,
+            diff: DiffractionVoiceState::try_new(config, hrtf_tap_len)?,
+            echo_taps,
             pending_events: Vec::new(),
             scratch_block: [StereoFrame::ZERO; BLOCK_LEN],
+            diffuse_block: [0.0; BLOCK_LEN],
+            diffuse_dir: Vec3::Y,
+            diffuse_gain: 0.0,
         })
     }
 
-    fn apply_tick_params(&mut self, tick: ControlTick, params: &SourceParams, snap_initial: bool) {
+    fn apply_tick_params(
+        &mut self,
+        tick: ControlTick,
+        params: &SourceParams,
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
         self.delay_kind = params.delay_kind;
         let clamped_delay = params.delay_samples.clamp(0.0, self.delay_line.max_delay_samples() as f64);
         let clamped_pan = params.pan.clamp(-1.0, 1.0);
@@ -401,6 +861,8 @@ impl VoiceState {
 
         if let Some(bin) = params.binaural {
             self.active_binaural = Some((tick, bin));
+            self.diffuse_gain =
+                if bin.diffuse_send.is_finite() && bin.diffuse_send > 0.0 { bin.diffuse_send } else { 0.0 };
             if snap_initial {
                 for (r, &g) in self.left_shelf_ramps.iter_mut().zip(bin.left_shelf_gains.iter()) {
                     r.snap(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
@@ -416,8 +878,84 @@ impl VoiceState {
                     r.set_target(if g.is_finite() && g >= 0.0 { g } else { 0.0 });
                 }
             }
+
+            match bin.spatialiser {
+                BinauralSpatialiser::HeadShadowShelf => {
+                    self.diffuse_dir = Vec3::new(params.pan.clamp(-1.0, 1.0), 1.0, 0.0).normalised();
+                }
+                BinauralSpatialiser::Hrtf { dir_listener, .. }
+                | BinauralSpatialiser::AmbisonicDirect { dir_listener, .. } => {
+                    self.diffuse_dir = dir_listener;
+                    apply_spatialiser_taps(&mut self.hrir_convolver, bin.spatialiser, snap_initial, hrtf_ctx);
+                }
+            }
         } else {
             self.active_binaural = None;
+            self.diffuse_gain = 0.0;
+        }
+        self.diff.apply_tick_params(tick, params.diffraction, snap_initial, hrtf_ctx);
+        self.apply_echo_tap_params(tick, &params.echo_taps, snap_initial, hrtf_ctx);
+    }
+
+    fn apply_echo_tap_params(
+        &mut self,
+        tick: ControlTick,
+        incoming: &[EchoTapParams],
+        snap_initial: bool,
+        hrtf_ctx: &HrtfRenderContext,
+    ) {
+        let slot_count = self.echo_taps.len();
+        if slot_count == 0 {
+            return;
+        }
+        let in_count = incoming.len().min(slot_count).min(MAX_ECHO_TAPS);
+        let mut matched_slot = [false; MAX_ECHO_TAPS];
+        let mut matched_in = [false; MAX_ECHO_TAPS];
+
+        // 1. Preserve existing slots by `tap_key` for click-free continuity across ticks (`SA-6`).
+        for (i, tap) in incoming.iter().take(in_count).enumerate() {
+            for (s, slot) in self.echo_taps.iter_mut().enumerate() {
+                if !matched_slot[s] && slot.tap_key == Some(tap.tap_key) {
+                    matched_slot[s] = true;
+                    matched_in[i] = true;
+                    slot.apply_tap(tick, *tap, snap_initial, hrtf_ctx);
+                    break;
+                }
+            }
+        }
+
+        // 2. Fade out departing slots smoothly over >= 30 ms.
+        for (s, slot) in self.echo_taps.iter_mut().enumerate() {
+            if !matched_slot[s] && slot.active_params.is_some() {
+                slot.fade_out(snap_initial);
+            }
+        }
+
+        // 3. Assign newly appearing taps into idle / quietest unmatched slots with zero allocation.
+        for (i, tap) in incoming.iter().take(in_count).enumerate() {
+            if matched_in[i] {
+                continue;
+            }
+            let mut chosen = None;
+            for (s, slot) in self.echo_taps.iter().enumerate() {
+                if !matched_slot[s] && slot.active_params.is_none() {
+                    chosen = Some(s);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                let mut best_gain = f64::INFINITY;
+                for (s, slot) in self.echo_taps.iter().enumerate() {
+                    if !matched_slot[s] && slot.dsp.gain_ramp.current() < best_gain {
+                        best_gain = slot.dsp.gain_ramp.current();
+                        chosen = Some(s);
+                    }
+                }
+            }
+            if let Some(s) = chosen {
+                matched_slot[s] = true;
+                self.echo_taps[s].apply_tap(tick, *tap, snap_initial, hrtf_ctx);
+            }
         }
     }
 
@@ -440,6 +978,12 @@ impl VoiceState {
         let block_in_tick = ((block_start % CONTROL_TICK_SAMPLES) / (BLOCK_LEN as u64)) as usize;
         let max_delay = self.delay_line.max_delay_samples() as f64;
         let active_bin = self.active_binaural;
+        let uses_convolver = active_bin.is_some_and(|(_, b)| {
+            matches!(
+                b.spatialiser,
+                BinauralSpatialiser::Hrtf { .. } | BinauralSpatialiser::AmbisonicDirect { .. }
+            )
+        });
 
         for q in 0..BLOCK_LEN {
             let sample_u64 = block_start + (q as u64);
@@ -514,6 +1058,7 @@ impl VoiceState {
                 let scale = gain * dist_g;
                 let mono_l = self.filter_ear_left(delayed_l, &band_gains) * scale;
                 let mono_r = self.filter_ear_right(delayed_r, &band_gains) * scale;
+                self.diffuse_block[q] = 0.5 * (mono_l + mono_r);
 
                 let l_shelf = [
                     self.left_shelf_ramps[0].next_sample(),
@@ -525,7 +1070,11 @@ impl VoiceState {
                     self.right_shelf_ramps[1].next_sample(),
                     self.right_shelf_ramps[2].next_sample(),
                 ];
-                let (left_out, right_out) = self.head_shadow.process(mono_l, mono_r, &l_shelf, &r_shelf);
+                let (left_out, right_out) = if uses_convolver {
+                    self.hrir_convolver.process_sample(mono_l, mono_r)
+                } else {
+                    self.head_shadow.process(mono_l, mono_r, &l_shelf, &r_shelf)
+                };
                 self.scratch_block[q] = StereoFrame::new(left_out, right_out);
             } else {
                 let delay_now = if self.delay_steps_left > 0 {
@@ -543,12 +1092,51 @@ impl VoiceState {
                 let delayed = self.delay_line.read(delay_now, self.delay_kind);
                 let filtered = self.filter_ear_left(delayed, &band_gains);
                 let mono = filtered * gain;
+                self.diffuse_block[q] = mono;
 
                 // Equal-power stereo pan via portable sin_cos_turns: angle in [0, 1/4] turn.
                 let pan = self.pan_ramp.next_sample();
                 let pan_turns = (pan + 1.0) * 0.125;
                 let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
                 self.scratch_block[q] = StereoFrame::new(mono * left_w, mono * right_w);
+            }
+
+            if let Some((diff_tick, ref dp)) = self.diff.active_params
+                && !self.diff.dsp.is_silent()
+            {
+                self.scratch_block[q] += self.diff.dsp.process_sample(
+                    block_in_tick,
+                    q,
+                    current_tick,
+                    diff_tick,
+                    &dp.left_delay_knots,
+                    &dp.right_delay_knots,
+                    None,
+                    dp.spatialiser,
+                    self.band_filter,
+                    &self.delay_line,
+                    self.delay_kind,
+                );
+            }
+
+            for slot in &mut self.echo_taps {
+                if let Some((tap_tick, ref tp)) = slot.active_params
+                    && !slot.dsp.is_silent()
+                {
+                    self.scratch_block[q] += slot.dsp.process_sample(
+                        block_in_tick,
+                        q,
+                        current_tick,
+                        tap_tick,
+                        &tp.left_delay_knots,
+                        &tp.right_delay_knots,
+                        Some(&tp.distance_gain_knots),
+                        tp.spatialiser,
+                        self.band_filter,
+                        &self.delay_line,
+                        self.delay_kind,
+                    );
+                }
             }
         }
         if !self.pending_events.is_empty() {
@@ -582,6 +1170,38 @@ fn hermite_block(k0: (f64, f64), k1: (f64, f64), u: f64) -> f64 {
 /// [`AudioRenderer::late_tick_count`] continues counting every late tick without bound.
 pub const MAX_LATE_TICK_EVENTS: usize = 256;
 
+/// Eagerly initialised, allocation-free HRTF and spherical-harmonic decoder table owned by
+/// [`AudioRenderer`].
+#[derive(Debug)]
+struct HrtfRenderContext {
+    hrtf: Arc<HrtfSet>,
+    decoders: [Option<AmbisonicDecoder>; 3],
+}
+
+impl HrtfRenderContext {
+    fn eager(sample_rate_hz: u32, custom_hrtf: Option<Arc<HrtfSet>>) -> Self {
+        let is_default = custom_hrtf.is_none();
+        let hrtf = custom_hrtf.unwrap_or_else(default_hrtf_set);
+        let decoders = if sample_rate_hz != SAMPLE_RATE_HZ {
+            [None, None, None]
+        } else if is_default {
+            let defs = default_ambisonic_decoders();
+            [Some(defs[0].clone()), Some(defs[1].clone()), Some(defs[2].clone())]
+        } else {
+            [
+                AmbisonicDecoder::fit_from_hrtf(&hrtf, AmbisonicOrder::Order1, DEFAULT_SH_RIDGE_LAMBDA).ok(),
+                AmbisonicDecoder::fit_from_hrtf(&hrtf, AmbisonicOrder::Order2, DEFAULT_SH_RIDGE_LAMBDA).ok(),
+                AmbisonicDecoder::fit_from_hrtf(&hrtf, AmbisonicOrder::Order3, DEFAULT_SH_RIDGE_LAMBDA).ok(),
+            ]
+        };
+        Self { hrtf, decoders }
+    }
+
+    fn decoder(&self, order: AmbisonicOrder) -> Option<&AmbisonicDecoder> {
+        self.decoders[order.degree() - 1].as_ref()
+    }
+}
+
 /// Deterministic fixed-block audio renderer bridging [`ControlTick`] snapshots and [`SoundSource`]
 /// voices to arbitrary host callback sizes via [`BlockRing`].
 #[derive(Debug)]
@@ -593,6 +1213,10 @@ pub struct AudioRenderer {
     late_ticks: Vec<LateTickEvent>,
     late_tick_count: u64,
     ring: BlockRing,
+    hrtf_ctx: HrtfRenderContext,
+    ambisonic_bus: Option<AmbisonicBus>,
+    fdn_reverb: Box<FdnReverb>,
+    reverb_wet_ramp: Ramp,
 }
 
 impl AudioRenderer {
@@ -601,22 +1225,66 @@ impl AudioRenderer {
     /// # Errors
     /// Returns [`AudioError`] if `config` fails validation or `sources.len() > MAX_SOURCES`.
     pub fn try_new(sources: Vec<SoundSource>, config: RenderConfig) -> Result<Self, AudioError> {
+        Self::try_with_hrtf_and_ambisonics(sources, config, None, None)
+    }
+
+    /// Creates a validated renderer bound to an optional custom `48 000 Hz` [`HrtfSet`] and an
+    /// optional listener-wide diffuse [`AmbisonicBus`] of `diffuse_order` (`Order 1` or `Order 2`).
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `config` fails validation, `sources.len() > MAX_SOURCES`, or
+    /// `custom_hrtf` sample rate disagrees with `config.sample_rate_hz`.
+    pub fn try_with_hrtf_and_ambisonics(
+        sources: Vec<SoundSource>,
+        config: RenderConfig,
+        custom_hrtf: Option<Arc<HrtfSet>>,
+        diffuse_order: Option<AmbisonicOrder>,
+    ) -> Result<Self, AudioError> {
         config.validate()?;
         if sources.len() > MAX_SOURCES {
             return Err(AudioError::TooManySources { count: sources.len(), max: MAX_SOURCES });
         }
+        if let Some(ref set) = custom_hrtf
+            && set.sample_rate_hz() != config.sample_rate_hz
+        {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "HrtfSet sample rate does not match RenderConfig sample_rate_hz",
+            });
+        }
+        let hrtf_ctx = HrtfRenderContext::eager(config.sample_rate_hz, custom_hrtf);
+        let ambisonic_bus = match diffuse_order {
+            Some(order) => {
+                if config.sample_rate_hz != SAMPLE_RATE_HZ {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "AmbisonicBus requires 48 000 Hz sample rate",
+                    });
+                }
+                let dec = hrtf_ctx.decoder(order).cloned().ok_or(AudioError::InvalidHrtfDataset {
+                    reason: "ambisonic fit subset has fewer directions than SH channels",
+                })?;
+                Some(AmbisonicBus::from_decoder(dec))
+            }
+            None => None,
+        };
+
         let mut sorted = sources;
         sorted.sort_by_key(SoundSource::id);
-        // Deduplicate by SourceId (keeping the last definition if a caller passed duplicates) so
-        // SourceId order is strictly ascending.
         sorted.dedup_by_key(|s| s.id());
 
+        let tap_len = hrtf_ctx.hrtf.tap_count();
         let mut voices = Vec::with_capacity(sorted.len());
         for src in sorted {
-            voices.push(VoiceState::try_new(src, &config)?);
+            voices.push(VoiceState::try_new(src, &config, tap_len)?);
         }
         let late_ticks =
             if config.track_late_ticks { Vec::with_capacity(MAX_LATE_TICK_EVENTS) } else { Vec::new() };
+        let fdn_cfg = FdnConfig {
+            sample_rate_hz: config.sample_rate_hz,
+            ramp_samples: config.ramp_samples,
+            ..FdnConfig::default()
+        };
+        let fdn_reverb = Box::new(FdnReverb::try_new(fdn_cfg)?);
+        let reverb_wet_ramp = Ramp::try_new(0.0, config.ramp_samples, config.sample_rate_hz)?;
         Ok(Self {
             config,
             voices,
@@ -625,7 +1293,68 @@ impl AudioRenderer {
             late_ticks,
             late_tick_count: 0,
             ring: BlockRing::new(),
+            hrtf_ctx,
+            ambisonic_bus,
+            fdn_reverb,
+            reverb_wet_ramp,
         })
+    }
+
+    /// Validates `snapshot` against this renderer's sample rate and supported spherical-harmonic
+    /// decoder orders before queueing it for rendering.
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidHrtfDataset`] if `snapshot` requests HRTF or ambisonic
+    /// spatialisation at a non-`48 000 Hz` sample rate, or requests an
+    /// [`BinauralSpatialiser::AmbisonicDirect`] order that the active [`HrtfSet`] has too few
+    /// distinct directions to support.
+    pub fn try_submit_snapshot(&mut self, snapshot: TickSnapshot) -> Result<(), AudioError> {
+        for params in &snapshot.sources {
+            if params.echo_taps.len() > MAX_ECHO_TAPS {
+                return Err(AudioError::InvalidAirMedium {
+                    field: "max_echo_taps",
+                    value: params.echo_taps.len() as f64,
+                });
+            }
+            if let Some(bin) = params.binaural {
+                self.validate_spatialiser(bin.spatialiser)?;
+            }
+            if let Some(dp) = params.diffraction {
+                self.validate_spatialiser(dp.spatialiser)?;
+            }
+            for tap in &params.echo_taps {
+                self.validate_spatialiser(tap.spatialiser)?;
+            }
+        }
+        self.submit_snapshot(snapshot);
+        Ok(())
+    }
+
+    fn validate_spatialiser(&self, spatialiser: BinauralSpatialiser) -> Result<(), AudioError> {
+        match spatialiser {
+            BinauralSpatialiser::HeadShadowShelf => Ok(()),
+            BinauralSpatialiser::Hrtf { .. } => {
+                if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "HRTF spatialisation requires 48 000 Hz sample rate",
+                    });
+                }
+                Ok(())
+            }
+            BinauralSpatialiser::AmbisonicDirect { order, .. } => {
+                if self.config.sample_rate_hz != SAMPLE_RATE_HZ {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "AmbisonicDirect requires 48 000 Hz sample rate",
+                    });
+                }
+                if self.hrtf_ctx.decoder(order).is_none() {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "ambisonic fit subset has fewer directions than SH channels",
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Queues a control-plane [`TickSnapshot`] keyed by its [`ControlTick`].
@@ -686,6 +1415,10 @@ impl AudioRenderer {
         let listener_pose = &mut self.listener_pose;
         let late_ticks = &mut self.late_ticks;
         let late_tick_count = &mut self.late_tick_count;
+        let hrtf_ctx = &self.hrtf_ctx;
+        let ambisonic_bus = &mut self.ambisonic_bus;
+        let fdn_reverb = &mut self.fdn_reverb;
+        let reverb_wet_ramp = &mut self.reverb_wet_ramp;
 
         self.ring.pull_callback(output, |block_start, out_block| {
             if block_start % CONTROL_TICK_SAMPLES == 0 {
@@ -702,13 +1435,27 @@ impl AudioRenderer {
                     *listener_pose = snapshot.listener_pose;
                     for params in &snapshot.sources {
                         if let Ok(idx) = voices.binary_search_by_key(&params.id, |v| v.source.id()) {
-                            voices[idx].apply_tick_params(tick, params, snap_initial);
+                            voices[idx].apply_tick_params(tick, params, snap_initial, hrtf_ctx);
                         }
                     }
                     for ev in snapshot.events {
                         if let Ok(idx) = voices.binary_search_by_key(&ev.source_id(), |v| v.source.id()) {
                             voices[idx].pending_events.push(ev);
                         }
+                    }
+                    if let Some(rev) = snapshot.reverb {
+                        fdn_reverb.set_target_t60(&rev.t60_s, snap_initial);
+                        let target_wet =
+                            if rev.wet_gain.is_finite() && rev.wet_gain >= 0.0 { rev.wet_gain } else { 0.0 };
+                        if snap_initial {
+                            reverb_wet_ramp.snap(target_wet);
+                        } else {
+                            reverb_wet_ramp.set_target(target_wet);
+                        }
+                    } else if snap_initial {
+                        reverb_wet_ramp.snap(0.0);
+                    } else {
+                        reverb_wet_ramp.set_target(0.0);
                     }
                 } else if config.track_late_ticks {
                     *late_tick_count = late_tick_count.saturating_add(1);
@@ -727,13 +1474,9 @@ impl AudioRenderer {
             } else {
                 let workers = threads.min(voices.len());
                 let chunk_len = voices.len().div_ceil(workers);
-                std::thread::scope(|scope| {
-                    for chunk in voices.chunks_mut(chunk_len) {
-                        scope.spawn(move || {
-                            for voice in chunk {
-                                voice.render_block(block_start, sr);
-                            }
-                        });
+                crate::parallel::for_each_mut_chunk(voices, workers, chunk_len, |chunk| {
+                    for voice in chunk {
+                        voice.render_block(block_start, sr);
                     }
                 });
             }
@@ -742,6 +1485,59 @@ impl AudioRenderer {
             for voice in voices.iter() {
                 for (dst, &src) in out_block.iter_mut().zip(voice.scratch_block.iter()) {
                     *dst += src;
+                }
+            }
+
+            let fdn_active =
+                fdn_reverb.is_active() && !(reverb_wet_ramp.is_settled() && reverb_wet_ramp.current() == 0.0);
+
+            if let Some(bus) = ambisonic_bus.as_mut() {
+                bus.clear_block();
+                if fdn_active {
+                    let mut fdn_in = [0.0; BLOCK_LEN];
+                    for voice in voices.iter() {
+                        if voice.diffuse_gain > 0.0 {
+                            for (dst, &s) in fdn_in.iter_mut().zip(voice.diffuse_block.iter()) {
+                                *dst += voice.diffuse_gain * s;
+                            }
+                        }
+                    }
+                    let mut line_blocks = [[0.0; BLOCK_LEN]; FDN_LINES];
+                    for (q, &inp) in fdn_in.iter().enumerate() {
+                        let wet = reverb_wet_ramp.next_sample();
+                        let lines = fdn_reverb.process_sample_lines(inp);
+                        for (i, &lv) in lines.iter().enumerate() {
+                            line_blocks[i][q] = lv * wet;
+                        }
+                    }
+                    const INV_SQRT_8: f64 = 0.353_553_390_593_273_8;
+                    for (i, block) in line_blocks.iter().enumerate() {
+                        bus.encode_mono_block(fdn_ambisonic_direction(i), INV_SQRT_8, block);
+                    }
+                } else {
+                    for voice in voices.iter() {
+                        if voice.diffuse_gain > 0.0 {
+                            bus.encode_mono_block(
+                                voice.diffuse_dir,
+                                voice.diffuse_gain,
+                                &voice.diffuse_block,
+                            );
+                        }
+                    }
+                }
+                bus.decode_and_add_block(out_block);
+            } else if fdn_active {
+                let mut fdn_in = [0.0; BLOCK_LEN];
+                for voice in voices.iter() {
+                    if voice.diffuse_gain > 0.0 {
+                        for (dst, &s) in fdn_in.iter_mut().zip(voice.diffuse_block.iter()) {
+                            *dst += voice.diffuse_gain * s;
+                        }
+                    }
+                }
+                for (q, dst) in out_block.iter_mut().enumerate() {
+                    let wet = reverb_wet_ramp.next_sample();
+                    *dst += fdn_reverb.process_sample_stereo(fdn_in[q]) * wet;
                 }
             }
         });
@@ -760,6 +1556,30 @@ impl AudioRenderer {
         Self::render_with_callbacks(sources, snapshots, total_frames, &[BLOCK_LEN], config)
     }
 
+    /// Renders `total_frames` stereo frames offline using an optional custom [`HrtfSet`] and
+    /// optional listener-wide diffuse [`AmbisonicBus`].
+    ///
+    /// # Errors
+    /// Propagates any [`AudioError`] from [`Self::render_with_callbacks_and_hrtf`].
+    pub fn render_offline_with_hrtf(
+        sources: Vec<SoundSource>,
+        snapshots: Vec<TickSnapshot>,
+        total_frames: usize,
+        config: RenderConfig,
+        custom_hrtf: Option<Arc<HrtfSet>>,
+        diffuse_order: Option<AmbisonicOrder>,
+    ) -> Result<RenderedAudio, AudioError> {
+        Self::render_with_callbacks_and_hrtf(
+            sources,
+            snapshots,
+            total_frames,
+            &[BLOCK_LEN],
+            config,
+            custom_hrtf,
+            diffuse_order,
+        )
+    }
+
     /// Renders `total_frames` stereo frames by driving [`Self::render_callback`] with the cycling
     /// sequence `callback_sizes` (for example `&[1]`, `&[64]`, `&[480]`, `&[1500]` or a random
     /// sequence in `1 ..= 1 500`).
@@ -774,6 +1594,32 @@ impl AudioRenderer {
         callback_sizes: &[usize],
         config: RenderConfig,
     ) -> Result<RenderedAudio, AudioError> {
+        Self::render_with_callbacks_and_hrtf(
+            sources,
+            snapshots,
+            total_frames,
+            callback_sizes,
+            config,
+            None,
+            None,
+        )
+    }
+
+    /// Renders `total_frames` stereo frames across `callback_sizes` with an optional custom
+    /// [`HrtfSet`] and diffuse [`AmbisonicBus`].
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `total_frames > MAX_OFFLINE_FRAMES`, `callback_sizes` is empty or
+    /// contains `0`, `sources.len() > MAX_SOURCES`, or `config` / `custom_hrtf` fails validation.
+    pub fn render_with_callbacks_and_hrtf(
+        sources: Vec<SoundSource>,
+        snapshots: Vec<TickSnapshot>,
+        total_frames: usize,
+        callback_sizes: &[usize],
+        config: RenderConfig,
+        custom_hrtf: Option<Arc<HrtfSet>>,
+        diffuse_order: Option<AmbisonicOrder>,
+    ) -> Result<RenderedAudio, AudioError> {
         if total_frames > MAX_OFFLINE_FRAMES {
             return Err(AudioError::TooManyFrames {
                 requested_frames: total_frames,
@@ -783,9 +1629,9 @@ impl AudioRenderer {
         if callback_sizes.is_empty() || callback_sizes.contains(&0) {
             return Err(AudioError::InvalidCallbackSizes);
         }
-        let mut renderer = Self::try_new(sources, config)?;
+        let mut renderer = Self::try_with_hrtf_and_ambisonics(sources, config, custom_hrtf, diffuse_order)?;
         for snap in snapshots {
-            renderer.submit_snapshot(snap);
+            renderer.try_submit_snapshot(snap)?;
         }
 
         let mut frames = vec![StereoFrame::ZERO; total_frames];
@@ -831,9 +1677,18 @@ impl AudioRenderer {
             voice.pan_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
             voice.left_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
             voice.right_shelf_ramps = [Ramp::unclamped(CENTRE_EAR_GAIN, unclamped_ramp_samples); 3];
+            let tap_len = renderer.hrtf_ctx.hrtf.tap_count();
+            voice.diff.dsp.unclamp_ramps(unclamped_ramp_samples, tap_len);
+            for slot in &mut voice.echo_taps {
+                slot.dsp.unclamp_ramps(unclamped_ramp_samples, tap_len);
+            }
+            if unclamped_ramp_samples < crate::MIN_RAMP_SAMPLES {
+                *voice.hrir_convolver = HrirConvolver::unclamped(tap_len, unclamped_ramp_samples);
+            }
         }
+        renderer.reverb_wet_ramp = Ramp::unclamped(0.0, unclamped_ramp_samples);
         for snap in snapshots {
-            renderer.submit_snapshot(snap);
+            renderer.try_submit_snapshot(snap)?;
         }
         let mut frames = vec![StereoFrame::ZERO; total_frames];
         renderer.render_callback(&mut frames);
@@ -884,9 +1739,33 @@ pub fn verify_byte_identity(
     total_frames: usize,
     base_config: RenderConfig,
 ) -> Result<ByteIdentityReport, AudioError> {
+    verify_byte_identity_with_hrtf(sources, snapshots, total_frames, base_config, None, None)
+}
+
+/// Runs the `SA-7` byte-identity matrix (`10` runs across callback sizes `1 ..= 1 500` and
+/// `1, 2, 6` worker threads) with an optional custom [`HrtfSet`] and listener-wide diffuse
+/// [`AmbisonicBus`].
+///
+/// # Errors
+/// Propagates any [`AudioError`] from [`AudioRenderer::render_with_callbacks_and_hrtf`].
+pub fn verify_byte_identity_with_hrtf(
+    sources: &[SoundSource],
+    snapshots: &[TickSnapshot],
+    total_frames: usize,
+    base_config: RenderConfig,
+    custom_hrtf: Option<Arc<HrtfSet>>,
+    diffuse_order: Option<AmbisonicOrder>,
+) -> Result<ByteIdentityReport, AudioError> {
     let mut cfg_1 = base_config;
     cfg_1.threads = 1;
-    let reference = AudioRenderer::render_offline(sources.to_vec(), snapshots.to_vec(), total_frames, cfg_1)?;
+    let reference = AudioRenderer::render_offline_with_hrtf(
+        sources.to_vec(),
+        snapshots.to_vec(),
+        total_frames,
+        cfg_1,
+        custom_hrtf.clone(),
+        diffuse_order,
+    )?;
     let ref_f64 = reference.to_f64_le_bytes();
     let ref_wav = reference.to_wav_pcm24_bytes();
 
@@ -912,12 +1791,14 @@ pub fn verify_byte_identity(
     let mut differing_wav_bytes = 0usize;
 
     for cbs in fixed_schedules {
-        let run = AudioRenderer::render_with_callbacks(
+        let run = AudioRenderer::render_with_callbacks_and_hrtf(
             sources.to_vec(),
             snapshots.to_vec(),
             total_frames,
             cbs,
             cfg_1,
+            custom_hrtf.clone(),
+            diffuse_order,
         )?;
         differing_f64_bytes += count_diff_bytes(&ref_f64, &run.to_f64_le_bytes());
         differing_wav_bytes += count_diff_bytes(&ref_wav, &run.to_wav_pcm24_bytes());
@@ -927,12 +1808,14 @@ pub fn verify_byte_identity(
     for threads in [2usize, 6usize] {
         let mut cfg_t = base_config;
         cfg_t.threads = threads;
-        let run = AudioRenderer::render_with_callbacks(
+        let run = AudioRenderer::render_with_callbacks_and_hrtf(
             sources.to_vec(),
             snapshots.to_vec(),
             total_frames,
             &random_cbs,
             cfg_t,
+            custom_hrtf.clone(),
+            diffuse_order,
         )?;
         differing_f64_bytes += count_diff_bytes(&ref_f64, &run.to_f64_le_bytes());
         differing_wav_bytes += count_diff_bytes(&ref_wav, &run.to_wav_pcm24_bytes());

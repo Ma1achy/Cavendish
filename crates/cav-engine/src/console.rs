@@ -580,8 +580,8 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
             }
             ViewCommand::Draw { pane, draw } => format!("draw {}{}", draw.name(), at(pane)),
             ViewCommand::Seams { pane, seams } => format!("seams {}{}", seams.name(), at(pane)),
-            ViewCommand::Lighting { pane, look } => {
-                format!("lighting {}{}", look.map_or("scene", |l| l.name()), at(pane))
+            ViewCommand::Lighting { pane, ref look } => {
+                format!("lighting {}{}", look.as_deref().map_or("scene", |l| l.name()), at(pane))
             }
             ViewCommand::LodView { pane, ref view } => {
                 use cav_sim::world::lod_view::LodView;
@@ -1397,7 +1397,7 @@ impl Engine {
             },
             ("lighting", ["scene"]) => view(ViewCommand::Lighting { pane, look: None }),
             ("lighting", [word]) => match cav_sim::look::LookSpec::parse(word) {
-                Some(look) => view(ViewCommand::Lighting { pane, look: Some(look) }),
+                Some(look) => view(ViewCommand::Lighting { pane, look: Some(Box::new(look)) }),
                 None => Err(format!("`{word}` is not a look (data, beauty or scene); {}", usage(name))),
             },
             ("draw", [word]) => match cav_sim::body_draw::BodyDraw::parse(word) {

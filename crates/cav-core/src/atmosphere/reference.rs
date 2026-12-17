@@ -540,8 +540,7 @@ pub fn lut_sky_irradiance(
 #[must_use]
 pub fn white_furnace_radiance(atm: &Atmosphere, view_elevation_deg: f64) -> [f64; 3] {
     use super::{
-        MULTI_SCATTER_DIRS, MULTI_SCATTER_SIDE, MediumF32, SKY_VIEW_STEPS, altitude_along_ray_f32,
-        ray_top_distance_f32,
+        MULTI_SCATTER_SIDE, MediumF32, SKY_VIEW_STEPS, altitude_along_ray_f32, ray_top_distance_f32,
     };
 
     let trans = TransmittanceLut::build(atm);
@@ -561,15 +560,14 @@ pub fn white_furnace_radiance(atm: &Atmosphere, view_elevation_deg: f64) -> [f64
     // Solve `J_all(h) = J_0(h) / (1 - f_ms(h))` across the 32 `MultiScatteringLut` altitudes
     // through the exact production `MediumF32::march_multiscatter_ray` kernel.
     let mut j_all = [[0.0_f32; 3]; MULTI_SCATTER_SIDE as usize];
-    let inv_dirs = 1.0 / MULTI_SCATTER_DIRS as f32;
     for (j, j_slot) in j_all.iter_mut().enumerate() {
         let x_h = j as f32 / (MULTI_SCATTER_SIDE - 1) as f32;
         let h0 = (m.h_atm * x_h * x_h).max(0.5);
         let mut j0_sum = [0.0_f32; 3];
         let mut fms_sum = [0.0_f32; 3];
         for a in 0..8_u32 {
-            let u = (a as f32 + 0.5) / 8.0;
-            let dz = 1.0 - 2.0 * u;
+            let (dz, w_a) = super::multiscatter_polar_node_weight(a);
+            let w = w_a * 0.125;
             let sin_th = (1.0 - dz * dz).max(0.0).sqrt();
             for b in 0..8_u32 {
                 let phi = std::f32::consts::TAU * ((b as f32 + 0.5) / 8.0);
@@ -578,14 +576,14 @@ pub fn white_furnace_radiance(atm: &Atmosphere, view_elevation_deg: f64) -> [f64
                 for c in 0..3 {
                     let boundary =
                         if hit_ground { t_end[c] * m.ground_albedo[c] * e_gnd0_over_pi[c] } else { t_end[c] };
-                    j0_sum[c] += boundary;
-                    fms_sum[c] += lf[c];
+                    j0_sum[c] += boundary * w;
+                    fms_sum[c] += lf[c] * w;
                 }
             }
         }
         *j_slot = std::array::from_fn(|c| {
-            let j0 = j0_sum[c] * inv_dirs;
-            let fms = (fms_sum[c] * inv_dirs).min(0.999_99);
+            let j0 = j0_sum[c];
+            let fms = fms_sum[c].min(0.999_99);
             j0 / (1.0 - fms)
         });
     }

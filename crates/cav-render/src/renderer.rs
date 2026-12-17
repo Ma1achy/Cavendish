@@ -13,6 +13,8 @@ use crate::scene::{Drawables, Line, Vertex};
 pub const COLOUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// The same bytes without the sRGB decoding on read; see [`PaneTarget::encoded_view`].
 const ENCODED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Top half-resolution bloom image size `[width, height]` and linear RGB texels (`U_1`).
+pub type HdrBloomTop = ([u32; 2], Vec<[f32; 3]>);
 /// The depth and stencil format of every pane on `device`: 32-bit float depth (S4's, so that no
 /// picture's depth changes) with an 8-bit stencil, where the device has
 /// [`wgpu::Features::DEPTH32FLOAT_STENCIL8`] (asked for natively and in the page wherever the
@@ -71,7 +73,7 @@ enum PaneRouteTargets {
         _multisampled_tex: Option<crate::tracked::TrackedTexture>,
     },
     /// HDR route (`TASK-S21-17`): `samples`× `Rgba16Float` + `1x Rgba16Float` bloom resolve.
-    Hdr(crate::hdr::HdrPaneTargets),
+    Hdr(Box<crate::hdr::HdrPaneTargets>),
 }
 
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
@@ -216,8 +218,12 @@ impl PaneTarget {
         }
         // Release the `4x Rgba8UnormSrgb` target first so peak VRAM never holds both `4x` targets.
         *guard = PaneRouteTargets::Display { multisampled: None, _multisampled_tex: None };
-        *guard =
-            PaneRouteTargets::Hdr(crate::hdr::HdrPaneTargets::new(gpu, self.size, self.samples, pipelines));
+        *guard = PaneRouteTargets::Hdr(Box::new(crate::hdr::HdrPaneTargets::new(
+            gpu,
+            self.size,
+            self.samples,
+            pipelines,
+        )));
     }
 
     /// Returns `true` when this pane currently holds `Rgba16Float` HDR targets (`false` for data
@@ -240,7 +246,12 @@ impl PaneTarget {
         let resolved_tex = {
             let guard = self.route_targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &*guard {
-                PaneRouteTargets::Hdr(h) => Some(h.resolved_tex.clone()),
+                PaneRouteTargets::Hdr(h) => h
+                    .last_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade),
                 PaneRouteTargets::Display { .. } => None,
             }
         };
@@ -422,9 +433,16 @@ struct HdrGpuState {
     mesh: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
+    rig: wgpu::RenderPipeline,
     world: crate::world::WorldPipelines,
     sky: crate::sky::SkyPipelines,
     hdr: crate::hdr::HdrPipelines,
+    resolve_scratch: crate::hdr::HdrResolveScratch,
+    bloom_pyramid: crate::bloom::BloomPyramid,
+    emitter_splat: crate::emitter_splat::EmitterSplatPipelines,
+    emitter_splat_state: crate::emitter_splat::EmitterSplatState,
+    sky_disc_splat: crate::sky::SkyDiscSplatPipelines,
+    sky_disc_splat_state: crate::sky::SkyDiscSplatState,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,19 +519,49 @@ pub struct Renderer {
     depth_resolve: wgpu::RenderPipeline,
     depth_format: wgpu::TextureFormat,
     world: crate::world::WorldPipelines,
+    rig: crate::rig::RigPipelines,
     sky: crate::sky::SkyPipelines,
     /// Persistent grow-only uniform and vertex buffers for scene geometry (`TASK-S25-46`).
     scene_buffers: std::sync::Mutex<SceneBuffers>,
     /// The world's GPU copies (chunk meshes, the brick store), kept between frames.
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
+    /// Persistent instanced voxel-rig cache and GPU quad arena (`TASK-S6-32`).
+    rig_gpu: std::sync::Mutex<crate::rig::RigGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
-    /// Post-effect configuration for the beauty look's `Rgba16Float` HDR route (`TASK-S21-17`).
-    hdr_post: std::sync::Mutex<crate::hdr::HdrPost>,
+    /// C1 clouds configuration and lazily allocated `256 × 256` coverage tile (`TASK-S21-34`).
+    clouds_gpu: std::sync::Mutex<crate::clouds::CloudsGpu>,
+    /// Optional explicit post-effect override for the beauty look's `Rgba16Float` HDR route
+    /// (`TASK-S21-17`). When `None` (the default), [`Self::draw`] resolves [`crate::hdr::HdrPost`]
+    /// from the pane's [`crate::look::ResolvedLook::post`].
+    hdr_post: std::sync::Mutex<Option<crate::hdr::HdrPost>>,
+    /// Runtime post-processing quality caps (frame time, per-pane memory, pane size, web/phone
+    /// default `Off`; `TASK-S21-22`).
+    post_caps: std::sync::Mutex<crate::hdr::PostCaps>,
+    /// Stateful frame-time cap tier tracker for `post_caps` (`TASK-S21-22`).
+    post_cap_state: std::sync::Mutex<crate::hdr::PostCapState>,
     /// Lazily compiled `Rgba16Float` pipelines (`None` until a pane enters the HDR route).
     hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
+    /// Test-only fault and control knob for the `< 6 px` emitter splat rule (`TASK-S21-20`).
+    splat_control: std::sync::Mutex<crate::emitter_splat::SplatControl>,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
     post_note: std::sync::Mutex<Option<String>>,
+    /// Volumetric haze medium parameters (`TASK-S21-23`).
+    haze_params: std::sync::Mutex<crate::haze::HazeParams>,
+    /// Runtime volumetric haze caps (`TASK-S21-23`).
+    haze_caps: std::sync::Mutex<crate::haze::HazeCaps>,
+    /// Stateful frame-time cap tracker for `haze_caps` (`TASK-S21-23`).
+    haze_cap_state: std::sync::Mutex<crate::haze::HazeCapState>,
+    /// Lazily compiled pipelines and half-resolution scratch texture for volumetric haze (`None`
+    /// until haze draws with an attached light volume).
+    haze_gpu: std::sync::Mutex<Option<crate::haze::HazeGpu>>,
+    /// Warning badge note from the last draw when volumetric haze stepped down under a cap.
+    haze_note: std::sync::Mutex<Option<String>>,
+    /// Lazily compiled pipeline and uniform buffer for screen-space rain streaks and rainbow
+    /// (`None` until a shaded pane draws with `precipitation_mm_h > 0.0`; `TASK-S21-39`).
+    rain_gpu: std::sync::Mutex<Option<crate::rain::RainGpu>>,
+    /// Test-only failing-control switch for rain wetness and streaks (`TASK-S21-39`).
+    rain_control: std::sync::Mutex<crate::rain::RainControl>,
     /// Optional explicit linear-RGB background clear override for invariance tests (`TASK-S21-04`).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
@@ -650,6 +698,15 @@ impl Renderer {
         let line = pipeline("line", "vs_line", "fs_line", Some(&line_buffer), false);
         let line_xray = pipeline("line, x-ray", "vs_line", "fs_line", Some(&line_buffer), true);
         let ground = pipeline("ground", "vs_ground", "fs_ground", None, false);
+        let world = crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth);
+        let rig = crate::rig::RigPipelines::new(
+            gpu,
+            &globals_layout,
+            world.aerial_layout(),
+            COLOUR_FORMAT,
+            samples,
+            depth,
+        );
         Self {
             scene_shader: shader,
             scene_layout: layout,
@@ -661,14 +718,27 @@ impl Renderer {
             depth_resolve_layout,
             depth_resolve,
             depth_format: depth,
-            world: crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
+            world,
+            rig,
             sky: crate::sky::SkyPipelines::new(gpu, COLOUR_FORMAT, samples, depth),
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
+            rig_gpu: std::sync::Mutex::new(crate::rig::RigGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
-            hdr_post: std::sync::Mutex::new(crate::hdr::HdrPost::OFF),
+            clouds_gpu: std::sync::Mutex::new(crate::clouds::CloudsGpu::default()),
+            hdr_post: std::sync::Mutex::new(None),
+            post_caps: std::sync::Mutex::new(crate::hdr::PostCaps::desktop()),
+            post_cap_state: std::sync::Mutex::new(crate::hdr::PostCapState::default()),
             hdr_gpu: std::sync::Mutex::new(None),
+            splat_control: std::sync::Mutex::new(crate::emitter_splat::SplatControl::None),
             post_note: std::sync::Mutex::new(None),
+            haze_params: std::sync::Mutex::new(crate::haze::HazeParams::default()),
+            haze_caps: std::sync::Mutex::new(crate::haze::HazeCaps::desktop()),
+            haze_cap_state: std::sync::Mutex::new(crate::haze::HazeCapState::default()),
+            haze_gpu: std::sync::Mutex::new(None),
+            haze_note: std::sync::Mutex::new(None),
+            rain_gpu: std::sync::Mutex::new(None),
+            rain_control: std::sync::Mutex::new(crate::rain::RainControl::None),
             background_colour: std::sync::Mutex::new(None),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
@@ -707,6 +777,7 @@ impl Renderer {
             mesh: make("mesh, hdr", "vs_mesh", "fs_mesh", Some(&mesh_buffer)),
             line: make("line, hdr", "vs_line", "fs_line", Some(&line_buffer)),
             ground: make("ground, hdr", "vs_ground", "fs_ground", None),
+            rig: self.rig.make_hdr_pipeline(gpu, self.samples, self.depth_format, crate::hdr::HDR_FORMAT),
             world: crate::world::WorldPipelines::new(
                 gpu,
                 crate::hdr::HDR_FORMAT,
@@ -715,6 +786,21 @@ impl Renderer {
             ),
             sky: crate::sky::SkyPipelines::new(gpu, crate::hdr::HDR_FORMAT, self.samples, self.depth_format),
             hdr: crate::hdr::HdrPipelines::new(gpu, self.samples),
+            resolve_scratch: crate::hdr::HdrResolveScratch::new(),
+            bloom_pyramid: crate::bloom::BloomPyramid::new(),
+            emitter_splat: crate::emitter_splat::EmitterSplatPipelines::new(
+                gpu,
+                self.samples,
+                self.depth_format,
+            ),
+            emitter_splat_state: crate::emitter_splat::EmitterSplatState::new(),
+            sky_disc_splat: crate::sky::SkyDiscSplatPipelines::new(
+                gpu,
+                self.sky.layout(),
+                self.samples,
+                self.depth_format,
+            ),
+            sky_disc_splat_state: crate::sky::SkyDiscSplatState::new(),
         }
     }
 
@@ -737,16 +823,224 @@ impl Renderer {
         self.draw_with_world(gpu, target, &frame, true)
     }
 
-    /// Sets the beauty look's post-effect configuration (`TASK-S21-17`, [`crate::hdr::HdrPost`]).
-    /// Defaults to [`crate::hdr::HdrPost::OFF`], where every pane skips the HDR route.
+    /// Sets an explicit post-effect override for the beauty look's `Rgba16Float` HDR route
+    /// (`TASK-S21-17`, [`crate::hdr::HdrPost`]), overriding `LookSpec::post` until
+    /// [`Self::clear_hdr_post`] is called.
     pub fn set_hdr_post(&self, post: crate::hdr::HdrPost) {
-        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = post;
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(post);
     }
 
-    /// Current post-effect configuration ([`crate::hdr::HdrPost`]).
+    /// Clears any explicit [`Self::set_hdr_post`] override so each pane uses its own `LookSpec::post`.
+    pub fn clear_hdr_post(&self) {
+        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Current explicit post-effect override (or [`crate::hdr::HdrPost::OFF`] when driven by `LookSpec::post`).
     #[must_use]
     pub fn hdr_post(&self) -> crate::hdr::HdrPost {
-        *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.hdr_post
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(crate::hdr::HdrPost::OFF)
+    }
+
+    /// Returns `Some((size, levels))` when this renderer currently holds an allocated shared
+    /// `Rgba16Float` [`crate::bloom::BloomPyramid`], or `None` when no bloom chain is allocated.
+    #[must_use]
+    pub fn bloom_pyramid_info(&self) -> Option<([u32; 2], usize)> {
+        let guard = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_ref()?;
+        (state.bloom_pyramid.levels() > 0)
+            .then_some((state.bloom_pyramid.size(), state.bloom_pyramid.levels()))
+    }
+
+    /// Sets runtime post-processing caps (`TASK-S21-22`, [`crate::hdr::PostCaps`]) and resets any
+    /// prior frame-time step-down state.
+    pub fn set_post_caps(&self, caps: crate::hdr::PostCaps) {
+        *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        self.post_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Current runtime post-processing caps (`TASK-S21-22`).
+    #[must_use]
+    pub fn post_caps(&self) -> crate::hdr::PostCaps {
+        *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears any sticky frame-time step-down override in `post_cap_state`.
+    pub fn reset_post_caps(&self) {
+        self.post_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Releases the shared `Rgba16Float` [`crate::bloom::BloomPyramid`], resolve scratch, and
+    /// emitter splat buffers back to `GpuLedger` (`0` post scratch bytes retained until the next
+    /// HDR draw).
+    pub fn clear_bloom_pyramid(&self) {
+        if let Some(state) = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            state.bloom_pyramid.clear();
+            state.resolve_scratch.clear();
+            state.emitter_splat_state.clear();
+            state.sky_disc_splat_state.clear();
+        }
+    }
+
+    /// Sets the `< 6 px` emitter splat rule control mode (`TASK-S21-20`, `T-BLM5` / `T-BLM5b`).
+    pub fn set_splat_control(&self, control: crate::emitter_splat::SplatControl) {
+        *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Restores the physical `< 6 px` emitter splat rule (`SplatControl::None`).
+    pub fn clear_splat_control(&self) {
+        self.set_splat_control(crate::emitter_splat::SplatControl::None);
+    }
+
+    /// Active `< 6 px` emitter splat rule control mode.
+    #[must_use]
+    pub fn splat_control(&self) -> crate::emitter_splat::SplatControl {
+        *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reads back the top half-resolution `U_1` `Rgba16Float` bloom texture from the most recent HDR
+    /// draw, returning `(top_size, linear_rgb_texels)` (or `None` if no bloom pyramid is active).
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    pub fn read_hdr_bloom_top_rgb(&self, gpu: &Gpu) -> Result<Option<HdrBloomTop>, String> {
+        let guard = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_ref() else { return Ok(None) };
+        let Some(tex) = state.bloom_pyramid.top_texture() else { return Ok(None) };
+        let top_size = [tex.width(), tex.height()];
+        let data = crate::hdr::read_rgba16float_rgb(gpu, tex)?;
+        Ok(Some((top_size, data)))
+    }
+
+    /// Reads back the full-resolution linear bloom contribution (`pane_size[0] × pane_size[1]`
+    /// RGB triples, rows top to bottom) matching `hdr_bloom_tent_up` on `Cod13` in `hdr.wgsl`, or
+    /// `None` if no bloom pyramid is currently populated.
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    pub fn read_hdr_bloom_rgb(
+        &self,
+        gpu: &Gpu,
+        pane_size: [u32; 2],
+    ) -> Result<Option<Vec<[f32; 3]>>, String> {
+        let Some((top_size, top_rgb)) = self.read_hdr_bloom_top_rgb(gpu)? else {
+            return Ok(None);
+        };
+        let (w, h) = (pane_size[0], pane_size[1]);
+        let mut out = Vec::with_capacity((w as usize) * (h as usize));
+        for y in 0..h {
+            for x in 0..w {
+                out.push(crate::bloom::tent_upsample_pixel_f32(
+                    &top_rgb,
+                    top_size,
+                    [x as i32, y as i32],
+                    false,
+                ));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Sets volumetric haze medium parameters (`TASK-S21-23`, [`crate::haze::HazeParams`]).
+    pub fn set_haze_params(&self, params: crate::haze::HazeParams) {
+        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = params;
+    }
+
+    /// Current volumetric haze medium parameters (`TASK-S21-23`).
+    #[must_use]
+    pub fn haze_params(&self) -> crate::haze::HazeParams {
+        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets runtime volumetric haze caps (`TASK-S21-23`, [`crate::haze::HazeCaps`]) and resets
+    /// any sticky frame-time step-down state.
+    pub fn set_haze_caps(&self, caps: crate::haze::HazeCaps) {
+        *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        self.haze_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Current runtime volumetric haze caps (`TASK-S21-23`).
+    #[must_use]
+    pub fn haze_caps(&self) -> crate::haze::HazeCaps {
+        *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears any sticky frame-time step-down override in `haze_cap_state`.
+    pub fn reset_haze_caps(&self) {
+        self.haze_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Drops the shared half-resolution haze scratch texture (`0` scratch bytes retained until the
+    /// next haze draw), while keeping compiled pipelines and uniforms.
+    pub fn clear_haze_scratch(&self) {
+        if let Some(hg) = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            hg.clear_scratch();
+        }
+    }
+
+    /// Releases the entire lazily allocated volumetric haze GPU state (`0` bytes retained).
+    pub fn clear_haze_gpu(&self) {
+        *self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Total GPU bytes currently held by volumetric haze buffers and half-res scratch (`0` when
+    /// haze has never run on a light volume or after [`Self::clear_haze_gpu`]).
+    #[must_use]
+    pub fn haze_bytes(&self) -> u64 {
+        self.haze_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::haze::HazeGpu::bytes_live)
+    }
+
+    /// Half-resolution `[width, height]` of the current haze scratch texture, if allocated.
+    #[must_use]
+    pub fn haze_half_res_size(&self) -> Option<[u32; 2]> {
+        self.haze_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(crate::haze::HazeGpu::half_res_size)
+    }
+
+    /// Reads back the half-resolution `Rgba16Float` volumetric haze march output (`[r, g, b]` in
+    /// linear unit-white radiance, rows top to bottom) when allocated (waits for the GPU: tests
+    /// only).
+    ///
+    /// # Errors
+    /// When the GPU read-back or buffer mapping fails.
+    pub fn read_haze_half_res_rgb(&self, gpu: &Gpu) -> Result<Option<Vec<[f32; 3]>>, String> {
+        let guard = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|hg| hg.read_half_res_rgb(gpu)).transpose().map(Option::flatten)
+    }
+
+    /// Sets the test-only failing-control mode for rain streaks and wetness (`TASK-S21-39`).
+    pub fn set_rain_control(&self, control: crate::rain::RainControl) {
+        *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Restores physical rain and wetness behaviour (`RainControl::None`).
+    pub fn clear_rain_control(&self) {
+        self.set_rain_control(crate::rain::RainControl::None);
+    }
+
+    /// Releases the lazily allocated rain GPU state (`0 B` retained).
+    pub fn clear_rain_gpu(&self) {
+        *self.rain_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Total GPU bytes currently held by [`crate::rain::RainGpu`] (`0 B` when rain has never run
+    /// with `precipitation_mm_h > 0.0` or after [`Self::clear_rain_gpu`]).
+    #[must_use]
+    pub fn rain_bytes(&self) -> u64 {
+        self.rain_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::rain::RainGpu::bytes_live)
     }
 
     /// Draws `frame` into `target` explicitly demanding the `Rgba16Float` HDR route and per-sample
@@ -757,6 +1051,8 @@ impl Renderer {
     /// - [`crate::hdr::HdrRouteError::DataLookRefused`] when `frame` resolves to the data look.
     /// - [`crate::hdr::HdrRouteError::UnshadedStyleRefused`] when `frame.view.style` is not
     ///   `DrawStyle::Shaded`.
+    /// - [`crate::hdr::HdrRouteError::InvalidExposure`] or
+    ///   [`crate::hdr::HdrRouteError::InvalidBloomStrength`] when `hdr_post` carries invalid data.
     /// - [`crate::hdr::HdrRouteError::AdapterUnsupported`] when the adapter lacks `Rgba16Float`
     ///   support at this renderer's sample count.
     /// - [`crate::hdr::HdrRouteError::SampleCountMismatch`] or [`crate::hdr::HdrRouteError::Gpu`]
@@ -767,7 +1063,17 @@ impl Renderer {
         target: &PaneTarget,
         frame: Frame<'_>,
     ) -> Result<(), crate::hdr::HdrRouteError> {
-        let mut post = self.hdr_post();
+        let mut post = if let Some(override_post) =
+            *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            override_post
+        } else {
+            let world_view = crate::look::with_scene_look(frame.view, frame.scene);
+            match crate::look::ResolvedLook::of(&world_view).post {
+                Some(spec) => crate::hdr::HdrPost::from_spec(spec)?,
+                None => crate::hdr::HdrPost::OFF,
+            }
+        };
         if !post.is_active() {
             post.forced = true;
         }
@@ -817,12 +1123,37 @@ impl Renderer {
             });
         }
         *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The pane's look: its own, else the scene's (written into the view the world prepares by).
         let world_view = crate::look::with_scene_look(frame.view, frame.scene);
         let effective_look = world_view.look.unwrap_or_default();
         let resolved_look = crate::look::ResolvedLook::of(&world_view);
 
-        let post = explicit_hdr.unwrap_or_else(|| self.hdr_post());
+        let mut cap_note: Option<String> = None;
+        let post = if let Some(demanded) = explicit_hdr {
+            demanded
+        } else if let Some(override_post) =
+            *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            override_post
+        } else if let Some(spec) = resolved_look.post {
+            let caps = *self.post_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest_times = self.timer.latest();
+            let next_frame = self.timer.next_frame();
+            let time_cap_tier = self
+                .post_cap_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update(spec.quality, &caps, latest_times.as_ref(), next_frame);
+            let capped = crate::hdr::resolve_capped_post(spec, target.size, &caps, time_cap_tier);
+            cap_note = capped.note;
+            crate::hdr::HdrPost::from_spec(capped.effective)?
+        } else {
+            crate::hdr::HdrPost::OFF
+        };
+        if cap_note.is_some() && !effective_look.is_data_layers() && frame.view.style == DrawStyle::Shaded {
+            *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cap_note;
+        }
         let use_hdr_route = if let Some(demanded) = explicit_hdr {
             crate::hdr::validate_hdr_pane(frame.view.style, effective_look, &demanded)?;
             let supported = demanded.control != HdrControl::ForceUnavailable
@@ -835,7 +1166,7 @@ impl Renderer {
             true
         } else if !post.is_active() {
             false
-        } else if (effective_look.is_data() || frame.view.style != DrawStyle::Shaded)
+        } else if (effective_look.is_data_layers() || frame.view.style != DrawStyle::Shaded)
             && post.control != HdrControl::BypassDataRefusal
         {
             // Every data pane and non-`Shaded` draw style skips the HDR route (`TASK-S21-17`).
@@ -853,9 +1184,44 @@ impl Renderer {
             }
         };
 
+        let splat_ctrl = *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         world.hdr_linear = use_hdr_route;
-        let (camera, things, draw) = {
+        let splat_active = use_hdr_route && post.bloom_strength > 0.0;
+        world.splat_threshold_px = if splat_active { splat_ctrl.threshold_px() } else { 0.0 };
+        world.splat_control_code = if splat_active { splat_ctrl.shader_code() } else { 0.0 };
+        if let Some(solar) = resolved_look.solar {
+            let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let default_weather = cav_sim::weather::WeatherSpec::clear();
+            let solar_atm = resolved_look
+                .weather
+                .and_then(|w| {
+                    if w == default_weather
+                        && sg.sky.atmosphere != cav_core::atmosphere::Atmosphere::clear_50km()
+                    {
+                        None
+                    } else {
+                        Some(w.to_atmosphere())
+                    }
+                })
+                .unwrap_or(sg.sky.atmosphere);
+            world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
+            if solar.moon_enabled {
+                sg.sky.moon = crate::sky::MoonDisc {
+                    enabled: true,
+                    direction: crate::daylight::solar_direction(
+                        solar.moon_altitude_deg,
+                        solar.moon_azimuth_deg,
+                    ),
+                    elongation_rad: crate::daylight::solar_moon_elongation_rad(solar.moon_phase_deg),
+                    ..sg.sky.moon
+                };
+            } else {
+                sg.sky.moon.enabled = false;
+            }
+        }
+        let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (camera, things, draw, rig_draw) = {
             cav_prof::span!(L1, "render.prepare");
             let [width, height] = target.size;
             let camera = Camera::for_scene(
@@ -866,31 +1232,93 @@ impl Renderer {
             );
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
-            let things = if has_scene_geom {
-                cav_prof::span!(L2, "render.scene");
-                let t = crate::scene::drawables_hiding(
-                    frame.scene,
-                    frame.view.style,
-                    frame.highlight,
-                    camera.origin,
-                    frame.time,
-                    frame.voxels,
-                    &frame.view.hidden,
-                );
-                crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
-            } else {
-                let t = crate::scene::drawables_hiding(
-                    frame.scene,
-                    frame.view.style,
-                    frame.highlight,
-                    camera.origin,
-                    frame.time,
-                    frame.voxels,
-                    &frame.view.hidden,
-                );
-                crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+            let things = {
+                if has_scene_geom {
+                    cav_prof::span!(L2, "render.scene");
+                    let t = crate::scene::drawables_hiding_scene(
+                        frame.scene,
+                        frame.view.style,
+                        frame.highlight,
+                        camera.origin,
+                        frame.time,
+                        frame.voxels,
+                        &frame.view.hidden,
+                        true,
+                    );
+                    crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+                } else {
+                    let t = crate::scene::drawables_hiding_scene(
+                        frame.scene,
+                        frame.view.style,
+                        frame.highlight,
+                        camera.origin,
+                        frame.time,
+                        frame.voxels,
+                        &frame.view.hidden,
+                        true,
+                    );
+                    crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+                }
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
+            let sway_rules = frame
+                .scene
+                .world
+                .as_ref()
+                .map(|w| cav_sim::materials::sway_rules(&w.materials))
+                .unwrap_or_default();
+            let rig_sway_rule = frame
+                .scene
+                .materials
+                .iter()
+                .find_map(|m| m.sway.as_ref())
+                .map(crate::sway::SwayRule::from_spec)
+                .unwrap_or_else(|| {
+                    crate::sway::SwayRule::from_spec(&cav_sim::materials::SwayRuleSpec::oak_foliage())
+                });
+            let max_world_inflate = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
+                m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_amplitude_m())
+            });
+            let wind_state = crate::sway::WindFrameState::resolve(
+                frame.scene,
+                frame.time,
+                camera.origin,
+                resolved_look.visual_sway,
+                max_world_inflate,
+            );
+            world.set_visual_sway(wind_state, sway_rules);
+            let rain_ctrl = *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wetness = resolved_look.weather.map_or(0.0, |w| w.ground_wetness as f32);
+            world.set_rain(wetness, rain_ctrl == crate::rain::RainControl::DryAlbedo);
+            let rig_daylight = world.daylight.uniform_with_hdr(
+                resolved_look.daylight && frame.view.style == DrawStyle::Shaded,
+                use_hdr_route,
+            );
+            let cam_fwd = camera.forward.to_f32();
+            let forward_ortho = [
+                cam_fwd[0],
+                cam_fwd[1],
+                cam_fwd[2],
+                if frame.view.projection == cav_sim::Projection::Orthographic { 1.0 } else { 0.0 },
+            ];
+            let rig_draw = rig
+                .prepare(
+                    gpu,
+                    &self.rig,
+                    frame.scene,
+                    crate::rig::RigViewParams {
+                        time: frame.time,
+                        origin: camera.origin,
+                        highlight: frame.highlight,
+                        style: frame.view.style,
+                        hidden: &frame.view.hidden,
+                        wind: wind_state,
+                        sway_rule: rig_sway_rule,
+                        daylight: rig_daylight,
+                        forward_ortho,
+                    },
+                )
+                .map_err(HdrRouteError::Gpu)?;
             let draw = match frame.world {
                 Some(w) => gpu
                     .checked(|| {
@@ -936,12 +1364,41 @@ impl Renderer {
                     .map_err(HdrRouteError::Gpu)?,
                 None => None,
             };
-            (camera, things, draw)
+            (camera, things, draw, rig_draw)
         };
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         {
             cav_prof::span!(L1, "render.encode");
             let sun_direction = world.daylight.sun_direction;
+            let haze_params = *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let haze_active = world.light_group().is_some()
+                && (resolved_look.haze || haze_params.control == crate::haze::HazeControl::ForceOnDataLook);
+            let haze_plan = if haze_active {
+                let caps = *self.haze_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let latest_times = self.timer.latest();
+                let next_frame = self.timer.next_frame();
+                let time_cap_steps = self
+                    .haze_cap_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .update(haze_params.steps, &caps, latest_times.as_ref(), next_frame);
+                let plan = caps.plan(
+                    target.size,
+                    haze_params.steps,
+                    world.haze_cores().len() as u32,
+                    time_cap_steps,
+                );
+                if plan.note.is_some()
+                    && ((!effective_look.is_data_layers() && frame.view.style == DrawStyle::Shaded)
+                        || haze_params.control == crate::haze::HazeControl::ForceOnDataLook)
+                {
+                    *self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        plan.note.clone();
+                }
+                Some(plan)
+            } else {
+                None
+            };
             gpu.checked(|| {
                 self.draw_things(
                     gpu,
@@ -952,8 +1409,12 @@ impl Renderer {
                     frame.view.style,
                     resolved_look,
                     sun_direction,
-                    draw.as_ref().map(|d| (&*world, d)),
+                    frame.time,
+                    &mut world,
+                    draw.as_ref(),
+                    rig_draw.as_ref(),
                     use_hdr_route.then_some(post),
+                    haze_plan.as_ref().map(|p| (&haze_params, p)),
                 );
             })
             .map_err(HdrRouteError::Gpu)
@@ -975,6 +1436,9 @@ impl Renderer {
         let world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut notes = world.notes.clone();
         if let Some(note) = self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            notes.push(note);
+        }
+        if let Some(note) = self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             notes.push(note);
         }
         (world.counts(), notes)
@@ -1021,9 +1485,37 @@ impl Renderer {
         self.scene_buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
     }
 
+    /// Cache sharing, batch, and quad-arena diagnostics for articulated voxel rigs (`TASK-S6-32`).
+    #[must_use]
+    pub fn rig_stats(&self) -> crate::rig::RigGpuStats {
+        self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
+    }
+
+    /// Test-only failing-control toggle: injects a stale rig transform (`Time::ZERO` + slight
+    /// perturbation) to verify frame hash divergence (`RIG-1`).
+    #[doc(hidden)]
+    pub fn set_rig_stale_transform_for_test(&self, stale: bool) {
+        self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test_stale_transform = stale;
+    }
+
+    /// Test-only failing-control toggle: renders coplanar rig bone faces unculled and unflipped
+    /// with `CompareFunction::GreaterEqual` (`RIG-2`).
+    #[doc(hidden)]
+    pub fn set_rig_coplanar_control_for_test(&self, unculled: bool) {
+        self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test_unculled_coplanar =
+            unculled;
+    }
+
     /// The world's pipelines and GPU copies, for tests of the culling against its CPU twin.
     pub fn world_parts(&self) -> (&crate::world::WorldPipelines, &std::sync::Mutex<crate::world::WorldGpu>) {
         (&self.world, &self.world_gpu)
+    }
+
+    /// Bytes currently allocated for the sun-shadow occupancy volume (`0` until a shaded pane
+    /// enables `sun_shadows`).
+    #[must_use]
+    pub fn sun_shadow_bytes(&self) -> u64 {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes()
     }
 
     /// The beauty look's sky-dome configuration and GPU state ([`crate::sky::SkyGpu`]), for
@@ -1034,10 +1526,26 @@ impl Renderer {
         &self.sky_gpu
     }
 
-    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) into `ledger`.
+    /// C1 clouds configuration and GPU state ([`crate::clouds::CloudsGpu`]), for setting cloud
+    /// presets, wind coupling, or planting test controls (`TASK-S21-34`).
+    #[must_use]
+    pub fn clouds_gpu(&self) -> &std::sync::Mutex<crate::clouds::CloudsGpu> {
+        &self.clouds_gpu
+    }
+
+    /// Bytes currently allocated by [`crate::clouds::CloudsGpu`] (`0` until a shaded pane
+    /// enables `clouds` with `coverage > 0.0`).
+    #[must_use]
+    pub fn clouds_bytes(&self) -> u64 {
+        self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allocated_bytes()
+    }
+
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`, `"mesh_cache.rig"`)
+    /// into `ledger`.
     pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
         crate::scene::body_mesh_cache_memory(ledger);
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
+        self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
     }
 
     /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) and `gpu`'s per-kind
@@ -1058,8 +1566,12 @@ impl Renderer {
         style: DrawStyle,
         look: crate::look::ResolvedLook,
         sun_direction: [f32; 3],
-        world: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw)>,
+        time: cav_core::time::Time,
+        world_gpu: &mut crate::world::WorldGpu,
+        world_draw: Option<&crate::world::WorldDraw>,
+        rig_draw: Option<&crate::rig::RigDraw<'_>>,
         active_hdr: Option<crate::hdr::HdrPost>,
+        active_haze: Option<(&crate::haze::HazeParams, &crate::haze::HazePlan)>,
     ) {
         let [width, height] = target.size;
         let xray = style == DrawStyle::XRay;
@@ -1069,7 +1581,22 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let want_aerial = look.aerial_perspective && world.is_some();
+        let clouds_c2_will_run = {
+            let clouds_guard = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let weather_cloud_spec = look.weather.and_then(|w| {
+                if w == cav_sim::weather::WeatherSpec::clear()
+                    && (clouds_guard.spec != cav_core::clouds::CloudSpec::clear()
+                        || clouds_guard.test_tile_override.is_some())
+                {
+                    None
+                } else {
+                    Some(w.to_cloud_spec())
+                }
+            });
+            clouds_guard.will_run_c2_with(look.clouds, weather_cloud_spec.as_ref())
+        };
+        let want_aerial =
+            look.aerial_perspective && (world_draw.is_some() || rig_draw.is_some() || clouds_c2_will_run);
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
@@ -1082,7 +1609,7 @@ impl Renderer {
                     )
                 })
             })
-            .or_else(|| world.and_then(|(gpu_world, draw)| draw.sky(&gpu_world.daylight)))
+            .or_else(|| world_draw.and_then(|draw| draw.sky(&world_gpu.daylight)))
             .unwrap_or(things.background);
         let eye = camera.eye.to_f32();
         let globals = Globals {
@@ -1149,13 +1676,48 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
-            world.map_or(0.0, |(gw, _)| gw.daylight.fog_density.max(0.0))
+            if world_draw.is_some() { world_gpu.daylight.fog_density.max(0.0) } else { 0.0 }
         } else {
             0.0
         };
-        let (sky_compute_passes, sky_bytes_uploaded) = if let Some(sg) = sky_lock.as_mut() {
+        let default_weather = cav_sim::weather::WeatherSpec::clear();
+        let weather_atm_for_sky = |sky_atm: &cav_core::atmosphere::Atmosphere| {
+            look.weather.and_then(|w| {
+                if w == default_weather && *sky_atm != cav_core::atmosphere::Atmosphere::clear_50km() {
+                    None
+                } else {
+                    Some(w.to_atmosphere_with_rain())
+                }
+            })
+        };
+        let (clouds_atm, clouds_obs_h, clouds_exposure) = if let Some(sg) = sky_lock.as_ref() {
+            let base_atm = weather_atm_for_sky(&sg.sky.atmosphere).unwrap_or(sg.sky.atmosphere);
+            (
+                base_atm.with_fog_density(f64::from(extra_fog_density)),
+                sg.sky.observer_height_m(scene, camera),
+                sg.sky.exposure_scale,
+            )
+        } else {
+            (
+                look.weather
+                    .map_or_else(cav_core::atmosphere::Atmosphere::clear_50km, |w| {
+                        w.to_atmosphere_with_rain()
+                    })
+                    .with_fog_density(f64::from(extra_fog_density)),
+                crate::sky::observer_height_for_scene(scene, camera),
+                1.0,
+            )
+        };
+        let sky_frame_opt = sky_lock.as_ref().map(|sg| {
             let obs_h = sg.sky.observer_height_m(scene, camera);
-            let sky_frame = crate::sky::SkyFrame {
+            let disc_splat_params = active_hdr.and_then(|post| {
+                (post.bloom_strength > 0.0).then_some([
+                    crate::emitter_splat::DEFAULT_EMITTER_SPLAT_THRESHOLD_PX,
+                    post.sun_glare / post.bloom_strength,
+                ])
+            });
+            let atmosphere_override = weather_atm_for_sky(&sg.sky.atmosphere);
+            crate::sky::SkyFrame {
                 camera: crate::sky::SkyCamera::of(camera, target.size, obs_h),
                 sun_direction,
                 tone_map: look.daylight,
@@ -1163,22 +1725,61 @@ impl Renderer {
                 extra_fog_density,
                 draw_sky,
                 want_aerial,
+                disc_splat_params,
+                atmosphere_override,
+            }
+        });
+        let (sky_compute_passes, sky_bytes_uploaded) =
+            if let (Some(sg), Some(sky_frame)) = (sky_lock.as_mut(), sky_frame_opt.as_ref()) {
+                sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, sky_frame, &mut timing)
+            } else {
+                (0, 0)
             };
-            sg.prepare(gpu, &self.sky, self.world.aerial_layout(), &mut encoder, &sky_frame, &mut timing)
-        } else {
-            (0, 0)
-        };
+        let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weather_clouds = look.weather.and_then(|w| {
+            if w == default_weather
+                && (clouds_lock.spec != cav_core::clouds::CloudSpec::clear()
+                    || clouds_lock.test_tile_override.is_some())
+            {
+                None
+            } else {
+                Some((w.to_cloud_spec(), w.to_cloud_wind_profile(scene.wind.as_ref())))
+            }
+        });
+        let (clouds_prepared, clouds_prep_bytes, clouds_prep_passes, clouds_prep_dispatches) = clouds_lock
+            .prepare(
+                gpu,
+                self.sky.clouds_layout(),
+                self.world.aerial_layout(),
+                &mut encoder,
+                look.clouds,
+                weather_clouds.as_ref().map(|(s, w)| (s, w)),
+                &clouds_atm,
+                time,
+                camera,
+                target.size,
+                clouds_obs_h,
+                sun_direction,
+                clouds_exposure,
+                &mut timing,
+            );
+        let c2_active = clouds_prepared.as_ref().is_some_and(|cp| cp.c2_active);
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
-        if let Some((gpu_world, draw)) = world {
+        if let Some(draw) = world_draw {
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
-            gpu_world.cull(&self.world, &mut encoder, draw, writes);
+            world_gpu.cull(&self.world, &mut encoder, draw, writes);
         }
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
+            if let Some(draw) = world_draw {
+                let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
+                let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
+                world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
+            }
             let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
                 PaneRouteTargets::Display { multisampled, .. } => (
                     multisampled.as_ref().unwrap_or(&target.colour_view),
@@ -1235,15 +1836,26 @@ impl Renderer {
                 pass.set_vertex_buffer(0, triangles.slice(..bytes));
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
+            if let Some(rig) = rig_draw {
+                crate::rig::draw_rig_batches(
+                    &self.rig,
+                    hdr_state.map(|h| &h.rig),
+                    aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group()),
+                    &mut pass,
+                    rig,
+                    xray,
+                );
+                pass.set_bind_group(0, &sb.bind_group, &[]);
+            }
             // Inner marks (native only; absent on the page, where the pass scope stands): the
             // ground and bodies end here, the chunks end inside the world's draw, the bricks
             // at the world's end and the lines at the pass's.
             let chunks_start = timing.mark(&mut pass);
             let mut chunks_end = None;
-            if let Some((gpu_world, draw)) = world {
+            if let Some(draw) = world_draw {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 chunks_end =
-                    gpu_world.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
+                    world_gpu.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             let lines_start = timing.mark(&mut pass);
@@ -1262,7 +1874,8 @@ impl Renderer {
             let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
             if draw_sky && let Some(sg) = sky_lock.as_ref() {
                 let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
-                sg.draw(sky_pipes, &mut pass);
+                let sky_cloud_bg = clouds_prepared.and_then(|cp| clouds_lock.sky_bind_group(cp));
+                sg.draw_with_clouds(sky_pipes, &mut pass, sky_cloud_bg);
             }
             timing.statistics_end(&mut pass);
             let edges = timing.pass_edges("gpu.scene");
@@ -1315,15 +1928,175 @@ impl Renderer {
             resolve_pass.set_bind_group(0, bg, &[]);
             resolve_pass.draw(0..3, 0..1);
         }
-        let (hdr_passes, hdr_draws, hdr_bytes_uploaded) = match (active_hdr, &*route_guard, hdr_lock.as_ref())
-        {
-            (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => hg
-                .as_ref()
-                .expect("built above")
-                .hdr
-                .encode(gpu, &mut encoder, hdr_targets, &target.colour_view, &post, &mut timing),
-            _ => (0, 0, 0),
+        let (clouds_passes, clouds_draws, clouds_enc_bytes) = if c2_active {
+            let (scene_comp_view, hdr_samples) = match &*route_guard {
+                PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+            };
+            let aerial_bg = aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group());
+            clouds_lock.encode_c2(
+                gpu,
+                &mut encoder,
+                camera,
+                target.size,
+                &target.resolved_depth_view,
+                aerial_bg,
+                self.world.aerial_layout(),
+                scene_comp_view,
+                hdr_samples,
+                active_hdr.is_none() && look.daylight,
+                &mut timing,
+            )
+        } else {
+            (0, 0, 0)
         };
+        let clouds_bytes_uploaded = clouds_prep_bytes + clouds_enc_bytes;
+        let (haze_passes, haze_draws, haze_bytes_uploaded) =
+            if let (Some((haze_params, haze_plan)), Some(light_group)) =
+                (active_haze, world_gpu.light_group())
+                && haze_plan.steps > 0
+                && haze_params.sigma_s > 0.0
+            {
+                let mut haze_guard = self.haze_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hg = haze_guard
+                    .get_or_insert_with(|| crate::haze::HazeGpu::new(gpu, self.world.light_layout()));
+                let cores = crate::haze::select_nearest_cores(
+                    world_gpu.haze_cores(),
+                    world_gpu.haze_grid_origin(),
+                    camera,
+                    haze_plan.max_cores as usize,
+                );
+                let core_radius_m = haze_params.core_radius_cells.max(0.0) * world_gpu.haze_cell0_m();
+                let uniform = crate::haze::HazeUniform::of(
+                    camera,
+                    target.size,
+                    haze_params,
+                    core_radius_m,
+                    haze_plan.steps,
+                    cores.len() as u32,
+                    0,
+                );
+                let (scene_comp_view, hdr_samples) = match &*route_guard {
+                    PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                    PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+                };
+                hg.encode(
+                    gpu,
+                    &mut encoder,
+                    target.size,
+                    &target.resolved_depth_view,
+                    light_group,
+                    scene_comp_view,
+                    hdr_samples,
+                    &uniform,
+                    &cores,
+                    &mut timing,
+                )
+            } else {
+                (0, 0, 0)
+            };
+        let rain_ctrl = *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rain_source =
+            look.weather.map(|w| w.to_rain_source(scene.wind.as_ref())).filter(|r| r.is_raining());
+        let (rain_passes, rain_draws, rain_bytes_uploaded) = if let Some(rain_src) = rain_source {
+            let mut rain_guard = self.rain_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rg = rain_guard.get_or_insert_with(|| crate::rain::RainGpu::new(gpu));
+            let (scene_comp_view, hdr_samples) = match &*route_guard {
+                PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+            };
+            let (sun_col, sky_amb) = if look.daylight {
+                (world_gpu.daylight.sun_colour, world_gpu.daylight.sky)
+            } else {
+                ([0.85, 0.85, 0.85], [0.22, 0.28, 0.36])
+            };
+            rg.encode(
+                gpu,
+                &mut encoder,
+                camera,
+                target.size,
+                &target.resolved_depth_view,
+                scene_comp_view,
+                hdr_samples,
+                &rain_src,
+                time,
+                sun_direction,
+                sun_col,
+                sky_amb,
+                clouds_exposure,
+                rain_ctrl,
+                &mut timing,
+            )
+        } else {
+            self.clear_rain_gpu();
+            (0, 0, 0)
+        };
+        let (hdr_passes, hdr_draws, hdr_dispatches, hdr_indirect_draws, hdr_bytes_uploaded) =
+            match (active_hdr, &*route_guard, hdr_lock.as_mut()) {
+                (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => {
+                    let state = hg.as_mut().expect("built above");
+                    let splat_ctrl =
+                        *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let aerial_u = sky_lock
+                        .as_ref()
+                        .and_then(|sg| sg.aerial_uniform())
+                        .unwrap_or_else(crate::aerial::AerialUniform::off);
+                    let splat = if post.bloom_strength > 0.0 && splat_ctrl.threshold_px() > 0.0 {
+                        world_draw.and_then(|draw| {
+                            if draw.emitter_quads.is_empty() {
+                                return None;
+                            }
+                            let bufs = world_gpu.emitter_buffers()?;
+                            let mut su = draw.splat_uniform;
+                            su.counts[1] =
+                                u32::from(splat_ctrl == crate::emitter_splat::SplatControl::IgnoreDepth);
+                            su.splat_params[1] = post.bloom_strength;
+                            // PreExposure is already applied to uploaded palettes on the CPU.
+                            su.splat_params[2] = 1.0;
+                            su.aerial = aerial_u;
+                            Some(crate::emitter_splat::HdrSplatContext {
+                                pipelines: &state.emitter_splat,
+                                state: &mut state.emitter_splat_state,
+                                emitter_quads: draw.emitter_quads.as_slice(),
+                                uniform: su,
+                                buffers: bufs,
+                                resolved_depth_view: &target.resolved_depth_view,
+                                hdr_depth_view: &target.depth,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let sky_splat = sky_frame_opt.as_ref().and_then(|sf| {
+                        let sg = sky_lock.as_ref()?;
+                        if !sg.wants_disc_splat(sf) {
+                            return None;
+                        }
+                        let sky_bg = sg.active_bind_group()?;
+                        Some(crate::sky::HdrSkyDiscSplatContext {
+                            pipelines: &state.sky_disc_splat,
+                            state: &mut state.sky_disc_splat_state,
+                            sky_bind_group: sky_bg,
+                            resolved_depth_view: &target.resolved_depth_view,
+                            hdr_depth_view: &target.depth,
+                        })
+                    });
+                    state.hdr.encode(
+                        gpu,
+                        &mut encoder,
+                        hdr_targets,
+                        target.size,
+                        &mut state.resolve_scratch,
+                        &mut state.bloom_pyramid,
+                        &target.colour_view,
+                        &post,
+                        splat,
+                        sky_splat,
+                        &mut timing,
+                    )
+                }
+                _ => (0, 0, 0, 0, 0),
+            };
         timing.frame_end(&mut encoder);
         timing.resolve(&mut encoder);
         gpu.queue.submit([encoder.finish()]);
@@ -1331,6 +2104,7 @@ impl Renderer {
         timing.submitted(gpu);
         drop(route_guard);
         drop(hdr_lock);
+        drop(clouds_lock);
         drop(sky_lock);
         drop(scene_buffers);
         // Blocking waits made since the last frame (the picture-taking read-backs make them; a
@@ -1343,28 +2117,45 @@ impl Renderer {
         let scene_bytes = (size_of::<Globals>() as u64)
             + triangle_bytes.unwrap_or(0)
             + line_bytes.unwrap_or(0)
+            + rig_draw.map_or(0, |r| r.bytes_uploaded)
             + sky_bytes_uploaded
+            + clouds_bytes_uploaded
+            + haze_bytes_uploaded
+            + rain_bytes_uploaded
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
-        let has_cull = world.is_some_and(|(_, d)| d.has_items());
-        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional hdr (resolve + final)
-        let passes = sky_compute_passes + u64::from(has_cull) + 2 + hdr_passes;
+        let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
+        // optional atmosphere LUT compute + optional cull compute + scene + depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
+        let passes = sky_compute_passes
+            + clouds_prep_passes
+            + u64::from(has_cull)
+            + 2
+            + clouds_passes
+            + haze_passes
+            + rain_passes
+            + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
-        if has_cull {
-            cav_prof::count!(work, "gpu.dispatches", 1);
+        let dispatches = clouds_prep_dispatches + u64::from(has_cull) + hdr_dispatches;
+        if dispatches > 0 {
+            cav_prof::count!(work, "gpu.dispatches", dispatches);
         }
-        let (world_draws, indirect_draws) = world.map_or((0, 0), |(gw, d)| gw.draw_counts(d));
+        let (world_draws, indirect_draws) = world_draw.map_or((0, 0), |d| world_gpu.draw_counts(d));
+        let total_indirect = indirect_draws + hdr_indirect_draws;
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
+            + rig_draw.map_or(0, |r| r.batches.len() as u64)
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
             + 1 // +1 for depth_resolve fullscreen triangle
+            + clouds_draws
+            + haze_draws
+            + rain_draws
             + hdr_draws;
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
-        if indirect_draws > 0 {
-            cav_prof::count!(work, "gpu.indirect_draws", indirect_draws);
+        if total_indirect > 0 {
+            cav_prof::count!(work, "gpu.indirect_draws", total_indirect);
         }
-        if let Some((_, d)) = world {
+        if let Some(d) = world_draw {
             let (chunks_drawn, bricks_marched) = crate::world::WorldGpu::item_counts(d);
             cav_prof::count!(work, "gpu.chunks_drawn", chunks_drawn);
             cav_prof::count!(work, "gpu.bricks_marched", bricks_marched);

@@ -160,6 +160,11 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "crate::look::LookSpec::is_data")]
     #[schemars(extend("x-stage" = "nothing"))]
     pub look: crate::look::LookSpec,
+    /// Optional scene-wide analytic wind field (`TASK-S6-34`, `TASK-S6-33`) driving visual-only
+    /// vertex sway and leaf flutter on world materials in the beauty look when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-stage" = "forward"))]
+    pub wind: Option<crate::rig::SwayWindSpec>,
 }
 
 /// The array of gradiometer towers.
@@ -664,6 +669,11 @@ pub struct BodySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub contact: Option<crate::dynamics::ContactRef>,
+    /// Parametric articulated tree specification (`TreeRigSpec`), expanded into `rig` during
+    /// scene loading and compilation so `.ron` scenes can spawn swaying multi-species trees
+    /// concisely without writing 48 explicit bones. Mutually exclusive with `rig` and `shape`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<crate::rig::TreeRigSpec>,
     /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
     /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
     /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
@@ -1037,12 +1047,21 @@ impl BodySpec {
             shape: None,
             motion,
             orientation: None,
+            tree: None,
             rig: None,
             appears: None,
             vanishes: None,
             folder: None,
             channel: crate::channels::Channel::Target,
         }
+    }
+
+    /// A parametric tree body placed at `position` (`[x, y, z]`, metres) that expands into an
+    /// articulated swaying [`RigSpec`].
+    #[must_use]
+    pub fn tree(label: &str, tree: crate::rig::TreeRigSpec, position: [f64; 3]) -> Self {
+        let mass = tree.stem_mass_kg + tree.branch_mass_kg + tree.foliage_mass_kg;
+        Self { tree: Some(tree), ..Self::moving(label, mass, Motion::Static { position }) }
     }
 
     /// Where the body is and how it is turned at `t` seconds on the scene's clock: its motion's
@@ -1162,7 +1181,7 @@ impl BodySpec {
     /// `mass` field.
     #[must_use]
     pub fn weighs_its_materials(&self) -> bool {
-        self.rig.is_some() || self.shape.as_ref().is_some_and(|s| s.material.is_some())
+        self.rig.is_some() || self.tree.is_some() || self.shape.as_ref().is_some_and(|s| s.material.is_some())
     }
 
     /// What the body weighs in `scene`, kilograms: the one rule every consumer of a body's mass
@@ -1190,6 +1209,9 @@ impl BodySpec {
         if let Some(rig) = &self.rig {
             // A walker weighs its parts, summed in bone order: the same in every pose.
             return rig.mass(materials);
+        }
+        if let Some(tree) = &self.tree {
+            return Ok(tree.stem_mass_kg + tree.branch_mass_kg + tree.foliage_mass_kg);
         }
         match &self.shape {
             // An `Exact` body of a material weighs its density times the solid's exact volume.
@@ -1261,6 +1283,7 @@ impl SceneSpec {
             events: Vec::new(),
             dynamics: None,
             look: crate::look::LookSpec::data(),
+            wind: None,
         }
     }
 
@@ -1269,7 +1292,8 @@ impl SceneSpec {
     /// # Errors
     /// The parse error with its line and column, or the first failed check of [`Self::validate`].
     pub fn from_ron(text: &str) -> Result<Self, SpecError> {
-        let spec: Self = ron::from_str(text).map_err(|e| SpecError(format!("scene spec (RON): {e}")))?;
+        let mut spec: Self = ron::from_str(text).map_err(|e| SpecError(format!("scene spec (RON): {e}")))?;
+        spec.expand_trees()?;
         spec.validate()?;
         Ok(spec)
     }
@@ -1303,8 +1327,9 @@ impl SceneSpec {
     /// # Errors
     /// The parse error, or the first failed check of [`Self::validate`].
     pub fn from_json(text: &str) -> Result<Self, SpecError> {
-        let spec: Self =
+        let mut spec: Self =
             serde_json::from_str(text).map_err(|e| SpecError(format!("scene spec (JSON): {e}")))?;
+        spec.expand_trees()?;
         spec.validate()?;
         Ok(spec)
     }
@@ -1459,6 +1484,14 @@ impl SceneSpec {
                 positive(&format!("{at}.mass"), body.mass, limits::MASS)?;
             }
             within(&format!("{at}.radius"), body.radius, (0.0, limits::RADIUS))?;
+            if let Some(tree) = &body.tree {
+                if body.rig.is_some() || body.shape.is_some() || body.radius != 0.0 {
+                    return fail(format!(
+                        "{at}.tree: a tree spec expands into `rig`; leave `rig` and `shape` out and `radius` at 0"
+                    ));
+                }
+                tree.validate().map_err(SpecError)?;
+            }
             if let Some(rig) = &body.rig {
                 if body.shape.is_some() || body.radius != 0.0 {
                     return fail(format!(
@@ -1529,7 +1562,48 @@ impl SceneSpec {
             let poses = crate::Poses::try_new(self).map_err(SpecError)?;
             poses.check(self.duration).map_err(SpecError)?;
         }
+        self.look.validate_at("look").map_err(SpecError)?;
+        if let Some(wind) = &self.wind {
+            wind.validate("wind").map_err(SpecError)?;
+        }
         crate::folders::validate(self)
+    }
+
+    /// Expands every `body.tree` ([`crate::rig::TreeRigSpec`]) into an articulated `body.rig`
+    /// and merges any derived crown/branch materials into `self.materials`.
+    ///
+    /// # Errors
+    /// Returns [`SpecError`] if a body mixes `tree` with `rig`/`shape`/`radius != 0`, or if
+    /// [`crate::rig::TreeRigSpec::generate`] fails.
+    pub fn expand_trees(&mut self) -> Result<(), SpecError> {
+        if !self.bodies.iter().any(|b| b.tree.is_some()) {
+            return Ok(());
+        }
+        let towers: Vec<[f64; 3]> = self.array.towers.iter().map(|t| t.position).collect();
+        let gravity = self.array.instrument.gravity;
+        for (n, body) in self.bodies.iter_mut().enumerate() {
+            let Some(mut tree) = body.tree.take() else {
+                continue;
+            };
+            if body.rig.is_some() || body.shape.is_some() || body.radius != 0.0 {
+                return Err(SpecError(format!(
+                    "bodies[{n}].tree: a tree spec expands into `rig`; leave `rig` and `shape` out and `radius` at 0"
+                )));
+            }
+            if tree.tree_position == [0.0, 0.0, 0.0] {
+                tree.tree_position = body.motion.position(cav_core::time::Time::ZERO, gravity);
+            }
+            let built = tree
+                .generate(&self.materials, &towers)
+                .map_err(|why| SpecError(format!("bodies[{n}].tree: {why}")))?;
+            for mat in built.materials {
+                if !self.materials.iter().any(|m| m.label == mat.label) {
+                    self.materials.push(mat);
+                }
+            }
+            body.rig = Some(Box::new(built.rig));
+        }
+        Ok(())
     }
 
     /// The scene with its rules written out ([`crate::events::resolve`]): this scene itself, with
@@ -1538,10 +1612,14 @@ impl SceneSpec {
     /// # Errors
     /// What [`crate::events::resolve`] says.
     pub fn resolved(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
-        if self.events.is_empty() {
+        let has_trees = self.bodies.iter().any(|b| b.tree.is_some());
+        if self.events.is_empty() && !has_trees {
             Ok(std::borrow::Cow::Borrowed(self))
         } else {
-            crate::events::resolve(self).map(|r| std::borrow::Cow::Owned(r.scene))
+            let mut scene =
+                if self.events.is_empty() { self.clone() } else { crate::events::resolve(self)?.scene };
+            scene.expand_trees().map_err(|e| e.0)?;
+            Ok(std::borrow::Cow::Owned(scene))
         }
     }
 
@@ -1853,8 +1931,16 @@ mod tests {
     /// `town-colour` (TASK-S21-05) is one, as is `thin3d` (TASK-S25-62): a new scene has no pre-folders bytes, so a value for it cannot
     /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
     /// "writes no folder" by the loop, rather than given a value taken from the code under test.
-    const ADDED_SINCE_THE_ANCHOR: [&str; 6] =
-        ["exact-solids", "cut-cells", "plane", "planet", "thin3d", "town-colour"];
+    const ADDED_SINCE_THE_ANCHOR: [&str; 8] = [
+        "exact-solids",
+        "cut-cells",
+        "plane",
+        "planet",
+        "thin3d",
+        "town-colour",
+        "alpine-valley",
+        "aegean-village",
+    ];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
     /// [`ADDED_SINCE_THE_ANCHOR`].

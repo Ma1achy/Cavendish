@@ -1,19 +1,25 @@
-//! `cav audio`: headless offline audio rendering (`TASK-S31-03`, `docs/research/audio.md` §§2.1,
-//! 2.6, 3.4, 8, 9.1).
+//! `cav audio`: headless offline audio rendering (`TASK-S31-03`, `TASK-S31-05`,
+//! `docs/research/audio.md` §§2.1–2.3, 2.6, 3.4, 8, 9.1–9.2).
 //!
-//! Translates a [`cav_sim::SceneSpec`] and its active viewport camera into `R1` direct-sound
-//! [`cav_audio::TickSnapshot`]s on [`cav_audio::SampleClock`]'s `1 024`-sample control ticks and
-//! writes deterministic 24-bit stereo RIFF/WAVE PCM bytes (`48 000 Hz`) with zero GPU and zero
-//! hardware audio dependencies.
+//! Translates a [`cav_sim::SceneSpec`] and its active viewport camera into `R1` direct-sound or
+//! `R2` occluded/diffracted [`cav_audio::TickSnapshot`]s on [`cav_audio::SampleClock`]'s
+//! `1 024`-sample control ticks and writes deterministic 24-bit stereo RIFF/WAVE PCM bytes
+//! (`48 000 Hz`) with zero GPU and zero hardware audio dependencies.
+
+use std::io::Read as _;
+use std::sync::Arc;
 
 use cav_audio::{
-    AirMedium, AudioRenderer, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, DirectConfig,
-    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, INFRA_BANDS, MAX_OFFLINE_FRAMES, MAX_SOURCES,
-    SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode,
-    TonePartial, listener_pose_from_camera_basis,
+    AcousticMaterial, AcousticWorld, AirMedium, AudioRenderer, BodyOccluder, DEFAULT_AIR_TEMPERATURE_C,
+    DEFAULT_RELATIVE_HUMIDITY_PCT, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
+    HrtfInterpolation, HrtfSet, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_HRTF_FILE_BYTES,
+    MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung, SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock,
+    SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial, listener_pose_from_camera_basis,
+    material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
+use cav_core::voxel::Aabb;
 use cav_sim::{Poses, SceneSpec};
 
 use crate::args::Args;
@@ -24,10 +30,12 @@ cav audio <command>
 
   render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
-         [--panning woodworth|equal-power] [--threads <n>] [--exec \"<commands>\"]
-                                 render R1 direct sound (1/r distance, ISO 9613-1 air absorption,
-                                 retarded-time trajectory Doppler, Woodworth ITD + head-shadow
-                                 shelf) to a deterministic 24-bit 48 kHz stereo WAV, headless
+         [--rung r1|r2|r3|r4] [--r4-diffraction]
+         [--panning woodworth|equal-power|hrtf|hrtf-nearest]
+         [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
+                                 render R1 direct sound, R2 occluded + diffracted sound, R3
+                                 reverberation + 256-ray echoes, or R4 full traced propagation to
+                                 a deterministic 24-bit stereo WAV, headless
   help                           this text
 ";
 
@@ -48,9 +56,22 @@ pub fn run(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Resu
 }
 
 fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> Result<(), String> {
-    let mut args = Args::parse(
+    let mut args = Args::parse_with_flags(
         raw,
-        &["out", "duration", "from", "temperature", "humidity", "pressure", "panning", "threads", "exec"],
+        &[
+            "out",
+            "duration",
+            "from",
+            "temperature",
+            "humidity",
+            "pressure",
+            "rung",
+            "panning",
+            "hrtf",
+            "threads",
+            "exec",
+        ],
+        &["r4-diffraction"],
     )?;
     let out = args.option("out").ok_or("`cav audio render` needs --out <file.wav>")?;
     if !out.to_ascii_lowercase().ends_with(".wav") {
@@ -85,12 +106,37 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let air = AirMedium::try_new(temperature_c, humidity_pct, pressure_kpa)
         .map_err(|e| format!("invalid air medium: {e}"))?;
 
+    let rung = match args.option("rung").as_deref() {
+        None | Some("r1" | "R1") => QualityRung::R1,
+        Some("r2" | "R2") => QualityRung::R2,
+        Some("r3" | "R3") => QualityRung::R3,
+        Some("r4" | "R4") => QualityRung::R4,
+        Some(other) => return Err(format!("--rung {other}: expected `r1`, `r2`, `r3` or `r4`")),
+    };
+    let enable_r4_diffraction_paths = args.flag("r4-diffraction");
+
     let spatial_mode = match args.option("panning").as_deref() {
         None | Some("woodworth") => SpatialMode::WoodworthHeadShadow,
         Some("equal-power") => SpatialMode::EqualPower,
+        Some("hrtf") => SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        Some("hrtf-nearest") => SpatialMode::Hrtf(HrtfInterpolation::Nearest),
         Some(other) => {
-            return Err(format!("--panning {other}: expected `woodworth` or `equal-power`"));
+            return Err(format!(
+                "--panning {other}: expected `woodworth`, `equal-power`, `hrtf` or `hrtf-nearest`"
+            ));
         }
+    };
+
+    let custom_hrtf = match args.option("hrtf") {
+        Some(hrtf_path) => {
+            let file = std::fs::File::open(&hrtf_path).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            let cap = MAX_HRTF_FILE_BYTES + 1;
+            let mut buf = Vec::new();
+            file.take(cap as u64).read_to_end(&mut buf).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            let set = HrtfSet::from_cavhrtf_bytes(&buf).map_err(|e| format!("--hrtf `{hrtf_path}`: {e}"))?;
+            Some(Arc::new(set))
+        }
+        None => None,
     };
 
     let threads = match args.option("threads") {
@@ -140,34 +186,62 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let listener_pose = listener_pose_from_camera_basis(eye, to_eye, right, up);
 
     let (sources, poses) = compile_scene_sources(spec)?;
-    let dcfg = DirectConfig { air, spatial_mode, ..DirectConfig::default() };
-    let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
+    let dcfg =
+        DirectConfig { rung, air, spatial_mode, enable_r4_diffraction_paths, ..DirectConfig::default() };
+    let mut model = match custom_hrtf {
+        Some(ref set) => DirectModel::try_with_hrtf(dcfg, Arc::clone(set)).map_err(|e| e.to_string())?,
+        None => DirectModel::try_new(dcfg).map_err(|e| e.to_string())?,
+    };
+    if matches!(rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+        let mut acoustic_world = compile_acoustic_world(spec, listener_pose.position, &poses, from_time)?;
+        if matches!(rung, QualityRung::R3 | QualityRung::R4) {
+            acoustic_world = Arc::new((*acoustic_world).clone().with_built_coarse_normals());
+        }
+        model.set_world(Some(acoustic_world));
+        if matches!(rung, QualityRung::R3 | QualityRung::R4) {
+            model
+                .build_probe_field(&Aabb::new(listener_pose.position, listener_pose.position), threads)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let clock = SampleClock::try_new(SAMPLE_RATE_HZ, from_time).map_err(|e| e.to_string())?;
 
-    let snapshots = model.build_snapshots_for_frames(
+    let pose_at = |id: u64, t_audio: f64| -> Pose {
+        let idx = id as usize;
+        if idx < poses.len() {
+            poses.pose(idx, from_time.plus(Time::from_seconds(t_audio)))
+        } else {
+            Pose::at(Vec3::ZERO)
+        }
+    };
+    let (snapshots, occ_stats) = model.build_snapshots_for_frames_with_bodies(
         &clock,
         total_frames,
         &sources,
         |_| listener_pose,
         |src, t_audio| match src.attachment() {
             SourceAttachment::World(p) => p,
-            SourceAttachment::Body(id) => {
-                let idx = id as usize;
-                if idx < poses.len() {
-                    poses.pose(idx, from_time.plus(Time::from_seconds(t_audio)))
-                } else {
-                    Pose::at(Vec3::ZERO)
-                }
-            }
+            SourceAttachment::Body(id) => pose_at(id, t_audio),
             SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
         },
+        pose_at,
     );
 
+    let first_reverb = snapshots.first().and_then(|s| s.reverb);
     let source_count = sources.len();
     let mut rcfg = dcfg.render_config();
     rcfg.threads = threads;
-    let rendered =
-        AudioRenderer::render_offline(sources, snapshots, total_frames, rcfg).map_err(|e| e.to_string())?;
+    let diffuse_order =
+        if matches!(spatial_mode, SpatialMode::Hrtf(_)) { rung.recommended_diffuse_order() } else { None };
+    let rendered = AudioRenderer::render_offline_with_hrtf(
+        sources,
+        snapshots,
+        total_frames,
+        rcfg,
+        custom_hrtf,
+        diffuse_order,
+    )
+    .map_err(|e| e.to_string())?;
     let wav_bytes = rendered.to_wav_pcm24_bytes();
     if let Some(parent) = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -175,8 +249,38 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     std::fs::write(&out, &wav_bytes).map_err(|e| format!("writing {out}: {e}"))?;
 
     let digest = rendered.digest_f64_fnv1a();
+    let rung_tag = match rung {
+        QualityRung::R4 => {
+            let (t60_1k, wet) = first_reverb.map_or((0.0, 0.0), |r| (r.t60_s[4], r.wet_gain));
+            format!(
+                "R4 (rays={}/{}, diff_edges={}, echo_taps={}, r4_diff={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
+                occ_stats.blocked_rays,
+                occ_stats.occlusion_rays,
+                occ_stats.diffraction_paths,
+                occ_stats.echo_taps,
+                occ_stats.r4_diffraction_paths,
+                model.probe_field().map_or(0, |pf| pf.probes().len()),
+            )
+        }
+        QualityRung::R3 => {
+            let (t60_1k, wet) = first_reverb.map_or((0.0, 0.0), |r| (r.t60_s[4], r.wet_gain));
+            format!(
+                "R3 (rays={}/{}, diff_edges={}, echo_taps={}, probes={}, t60_1k={t60_1k:.2}s, wet={wet:.2})",
+                occ_stats.blocked_rays,
+                occ_stats.occlusion_rays,
+                occ_stats.diffraction_paths,
+                occ_stats.echo_taps,
+                model.probe_field().map_or(0, |pf| pf.probes().len()),
+            )
+        }
+        QualityRung::R2 => format!(
+            "R2 (rays={}/{}, diff_edges={})",
+            occ_stats.blocked_rays, occ_stats.occlusion_rays, occ_stats.diffraction_paths
+        ),
+        QualityRung::R0 | QualityRung::R1 => "R1".to_owned(),
+    };
     println!(
-        "{out}: {} frames ({:.3} s @ {} Hz, 24-bit stereo), {} bytes, {} source(s), \
+        "{out}: {} frames ({:.3} s @ {} Hz, 24-bit stereo), {} bytes, {} source(s), {rung_tag}, \
          scene `{}`, {:.1} C / {:.0} % RH, fnv1a={digest:016x}, {:.2} s",
         rendered.frames(),
         (rendered.frames() as f64) / f64::from(SAMPLE_RATE_HZ),
@@ -189,6 +293,81 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn material_spec_to_acoustic(mat: &cav_sim::materials::MaterialSpec) -> AcousticMaterial {
+    AcousticMaterial::try_new(
+        mat.density.clamp(0.0, MAX_SLAB_DENSITY_KG_M3),
+        mat.young,
+        mat.poisson,
+        mat.effective_absorption(),
+        mat.effective_scattering(),
+        mat.effective_loss_factor(),
+        mat.effective_max_tl_db(),
+    )
+    .unwrap_or_else(|_| AcousticWorld::default_concrete_material())
+}
+
+fn compile_acoustic_world(
+    spec: &SceneSpec,
+    listener_pos: Vec3,
+    poses: &Poses,
+    from_time: Time,
+) -> Result<Arc<AcousticWorld>, String> {
+    let resolved = spec.resolved()?;
+    let mut acoustic = if let Some(world_spec) = &resolved.world {
+        let world = cav_sim::world::World::new(world_spec);
+        let (occ, chunks) = match world.voxelise_for_occupancy(None, cav_sim::world::MAX_ACOUSTIC_CHUNKS) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let mut lo = listener_pos;
+                let mut hi = listener_pos;
+                for i in 0..poses.len() {
+                    let p = poses.pose(i, from_time).position;
+                    lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                    hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                }
+                let pad = Vec3::new(32.0, 32.0, 32.0);
+                let focus = Aabb::new(lo - pad, hi + pad);
+                world.voxelise_for_occupancy(Some(&focus), cav_sim::world::MAX_ACOUSTIC_CHUNKS)?
+            }
+        };
+        let mats: Vec<AcousticMaterial> =
+            world_spec.materials.iter().map(material_spec_to_acoustic).collect();
+        AcousticWorld::try_from_static(
+            Some(Arc::new(occ)),
+            mats,
+            chunks,
+            AcousticWorld::default_concrete_material(),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        AcousticWorld::empty()
+    };
+
+    let mut body_occluders = Vec::new();
+    for (idx, body) in resolved.bodies.iter().enumerate() {
+        if body_occluders.len() >= MAX_DYNAMIC_BODY_OCCLUDERS {
+            break;
+        }
+        let Some(shape) = &body.shape else {
+            continue;
+        };
+        let Ok(tree) = shape.tree(body.mass, &resolved.materials) else {
+            continue;
+        };
+        let mat = shape
+            .palette()
+            .first()
+            .and_then(|label| cav_sim::materials::find(&resolved.materials, label))
+            .map_or_else(AcousticWorld::default_concrete_material, material_spec_to_acoustic);
+        let occ = Arc::new(cav_core::voxel::ray::Occupancy::of_tree(&tree));
+        body_occluders.push(BodyOccluder::new(idx as u64, occ, mat));
+    }
+    if !body_occluders.is_empty() {
+        acoustic = acoustic.with_bodies(body_occluders);
+    }
+    Ok(Arc::new(acoustic))
 }
 
 fn parse_f64_option(given: Option<String>, default: f64, flag: &str) -> Result<f64, String> {

@@ -34,7 +34,8 @@ use crate::Vec3;
 use crate::polyhedral::Faceted;
 
 use super::kernel::{
-    SERIES_EPSILON, cube_difference, moments_bound, octupole_difference, quadrupole_difference,
+    SERIES_EPSILON, cube_difference, cube_difference_along, moments_bound, moments_bound_along,
+    octupole_difference, octupole_difference_along, quadrupole_difference, quadrupole_difference_along,
 };
 use super::shape::Cuboid;
 use super::tree::{Moments, THIRD, second_index, third_index};
@@ -183,6 +184,45 @@ impl GradedCube {
         };
         uniform + linear + residual
     }
+
+    /// [`Self::residual_bound`] along an arbitrary unit line `direction` in the leaf's frame:
+    /// upper arm point at `d` (metres from `self.centre`), lower arm point at
+    /// `d + gap · direction` (`TASK-S6-31`, for graded foliage bones on a turning rig).
+    #[must_use]
+    pub fn residual_bound_along(&self, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+        if self.residual_mass == 0.0 {
+            return 0.0;
+        }
+        let reach = 0.5 * self.side * 3f64.sqrt();
+        let lower = d + direction * gap;
+        let nearer = d.length().min(lower.length());
+        if nearer >= RESIDUAL_WITHIN * reach {
+            return moments_bound_along(self.residual_mass, reach, 4, d, direction, gap);
+        }
+        whole_residual_bound_along(self.residual_mass, self.side, d, direction, gap)
+    }
+
+    /// [`Self::difference`] along an arbitrary unit line `direction` in the leaf's frame:
+    /// upper arm point at `d` (metres from `self.centre`), lower arm point at
+    /// `d + gap · direction`, `gap = lower − upper` (`TASK-S6-31`).
+    #[must_use]
+    pub fn difference_along(&self, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+        if gap == 0.0 {
+            return 0.0;
+        }
+        let uniform = cube_difference_along(self.mass, self.side, d, direction, gap);
+        let lower = d + direction * gap;
+        let nearer = d.length().min(lower.length());
+        let linear = gradient_difference_along(self.side, self.gradient, self.mass, d, direction, gap);
+        let reach = 0.5 * self.side * 3f64.sqrt();
+        let residual = if nearer < RESIDUAL_WITHIN * reach {
+            0.0
+        } else {
+            quadrupole_difference_along(0.0, &self.second, d, direction, gap)
+                + octupole_difference_along(&self.third, d, direction, gap)
+        };
+        uniform + linear + residual
+    }
 }
 
 /// The most that leaving out all of a density of absolute mass `mass` kg (never negative) inside a
@@ -201,6 +241,64 @@ pub fn whole_residual_bound(mass: f64, side: f64, across: [f64; 2], below: f64, 
     let least = (ex * ex + ey * ey + along * along).sqrt();
     let ends = mass / from(below) + mass / from(above);
     let path = (above - below).abs() * mass / (least * least);
+    let bound = ends.min(path);
+    if bound.is_nan() { f64::INFINITY } else { bound }
+}
+
+/// [`whole_residual_bound`] along an arbitrary unit line `direction` in the cube's frame:
+/// upper arm point at `d` (metres from the cube's centre), lower arm point at `d + gap · direction`.
+/// Computes the exact minimum Euclidean distance from the segment `[d, d + gap · direction]` to the
+/// axis-aligned cube `[−side/2, side/2]³` over the ≤ 7 slab intervals between its six face planes.
+#[must_use]
+pub fn whole_residual_bound_along(mass: f64, side: f64, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    let h = 0.5 * side;
+    let outside = |x: f64| (x.abs() - h).max(0.0);
+    let box_dist = |p: Vec3| {
+        let (ex, ey, ez) = (outside(p.x), outside(p.y), outside(p.z));
+        (ex * ex + ey * ey + ez * ez).sqrt()
+    };
+    let lower = d + direction * gap;
+    let (t_lo, t_hi) = (gap.min(0.0), gap.max(0.0));
+    let mut cuts = [t_lo, t_hi, t_lo, t_lo, t_lo, t_lo, t_lo, t_lo];
+    let mut count = 2usize;
+    let d_arr = d.to_array();
+    let dir_arr = direction.to_array();
+    for a in 0..3 {
+        let v = dir_arr[a];
+        if v.abs() > 1.0e-30 {
+            for edge in [-h, h] {
+                let t = ((edge - d_arr[a]) / v).clamp(t_lo, t_hi);
+                if t.is_finite() {
+                    cuts[count] = t;
+                    count += 1;
+                }
+            }
+        }
+    }
+    cuts[..count].sort_by(f64::total_cmp);
+    let mut least = box_dist(d).min(box_dist(lower));
+    for w in cuts[..count].windows(2) {
+        let (u, v) = (w[0], w[1]);
+        if v <= u {
+            continue;
+        }
+        let mid = d + direction * (0.5 * (u + v));
+        let mid_arr = mid.to_array();
+        let (mut quad_a, mut quad_b) = (0.0, 0.0);
+        for a in 0..3 {
+            if mid_arr[a] > h {
+                quad_a += dir_arr[a] * dir_arr[a];
+                quad_b += (d_arr[a] - h) * dir_arr[a];
+            } else if mid_arr[a] < -h {
+                quad_a += dir_arr[a] * dir_arr[a];
+                quad_b += (d_arr[a] + h) * dir_arr[a];
+            }
+        }
+        let t_star = if quad_a > 0.0 { (-quad_b / quad_a).clamp(u, v) } else { u };
+        least = least.min(box_dist(d + direction * t_star));
+    }
+    let ends = mass / box_dist(d) + mass / box_dist(lower);
+    let path = gap.abs() * mass / (least * least);
     let bound = ends.min(path);
     if bound.is_nan() { f64::INFINITY } else { bound }
 }
@@ -347,6 +445,52 @@ fn gradient_difference(
             let at = *u * side;
             let mass = g.dot(at) * w * volume;
             point_difference(mass, [across[0] - at.x, across[1] - at.y], below - at.z, above - at.z, gap)
+        })
+        .sum()
+}
+
+/// `(V(upper) − V(lower))/G` of a point of `mass` at the origin, with upper arm point at `d` and
+/// lower arm point at `d + gap · direction`, differenced without cancellation.
+fn point_difference_along(mass: f64, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    let lower = d + direction * gap;
+    let (a, b) = (d.length(), lower.length());
+    -mass * gap * direction.dot(d + lower) / (a * b * (a + b))
+}
+
+/// [`gradient_difference`] along an arbitrary unit line `direction` in the cube's frame.
+fn gradient_difference_along(side: f64, g: Vec3, mass: f64, d: Vec3, direction: Vec3, gap: f64) -> f64 {
+    if g == Vec3::ZERO {
+        return 0.0;
+    }
+    let lower = d + direction * gap;
+    let (a2, b2) = (d.dot(d), lower.dot(lower));
+    let nearer = a2.min(b2).sqrt();
+    if nearer < LINEAR_CUBE_WITHIN * side {
+        let upper_pot = linear_cube_potential(side, g, d);
+        let lower_pot = linear_cube_potential(side, g, lower);
+        return upper_pot - lower_pot;
+    }
+    let volume = side * side * side;
+    let absolute = (g.x.abs() + g.y.abs() + g.z.abs()) * 0.25 * side * volume;
+    let reach = 0.5 * side * 3f64.sqrt();
+    let allowed = SERIES_EPSILON * mass.abs() / nearer;
+    if moments_bound_along(absolute, reach, 5, d, direction, gap) <= allowed {
+        let p = g * (volume * side * side / 12.0);
+        let dipole = |pt: Vec3, r2: f64| -p.dot(pt) / (r2 * r2.sqrt());
+        let third = linear_third(g, side, volume);
+        return dipole(d, a2) - dipole(lower, b2) + octupole_difference_along(&third, d, direction, gap);
+    }
+    let points = if 2.0 * moments_bound_along(absolute, reach, 7, d, direction, gap) <= allowed {
+        small_rule()
+    } else {
+        unit_rule()
+    };
+    points
+        .iter()
+        .map(|(u, w)| {
+            let at = *u * side;
+            let pt_mass = g.dot(at) * w * volume;
+            point_difference_along(pt_mass, d - at, direction, gap)
         })
         .sum()
 }
@@ -518,5 +662,147 @@ mod tests {
         }
         assert!(worst <= 1e-11, "{worst:e}");
         assert!(control >= 1e-4, "{control:e}");
+    }
+
+    #[test]
+    fn residual_bound_along_holds_near_and_far_and_near_omission_control_fails() {
+        // I2(a): `GradedCube::residual_bound_along` and `whole_residual_bound_along` against a
+        // dense independent `4³` sub-box × `7³` Gauss–Legendre quadrature (`21 952` nodes, exact to
+        // degree 13 on `s/4` sub-boxes; independent of the kernel's `4³`/`5³` rules) on a curved
+        // quadratic leaf `ρ(x) = 2000 + 180 x − 90 y + 240 z + 3500 z²`. Checks both regimes:
+        // - near (`nearer < RESIDUAL_WITHIN * reach`), including face, edge and multi-slab crossings;
+        // - far (`nearer ≥ RESIDUAL_WITHIN * reach`), where orders ≥ 4 are bounded by `moments_bound_along`.
+        // Asserts `bound ≥ err > 0` and `bound ≤ 1000 × err` on every segment, `INFINITY` inside the
+        // cube, and that two plausible wrong `whole_residual_bound_along` formulas fail:
+        // (1) measuring distance to the cube's centre (`|p|`) instead of its `[−h, h]³` boundary
+        //     underestimates the residual difference of an admissible corner-concentrated residual
+        //     mass (`wrong_centre < true_corner_diff ≤ whole_residual_bound_along`) and stays finite
+        //     at an interior arm point; and
+        // (2) evaluating `least` at the segment endpoints only (`box_dist(d).min(box_dist(lower))`),
+        //     omitting the 7-slab interior minimum, underestimates `whole_residual_bound_along` on a
+        //     corner-grazing oblique segment.
+        use crate::density::{DensityField, box_moments, residual_mass};
+        use crate::voxel::Aabb;
+
+        let (s, rho0) = (0.4, 2000.0);
+        let h = 0.5 * s;
+        let reach = h * 3.0_f64.sqrt();
+        let field = DensityField::Polynomial(vec![
+            ([1, 0, 0], 180.0),
+            ([0, 1, 0], -90.0),
+            ([0, 0, 1], 240.0),
+            ([0, 0, 2], 3500.0),
+        ]);
+        let half = Vec3::new(h, h, h);
+        let block = Aabb::new(-half, half);
+        let (m, _) = box_moments(rho0, &field, &block).unwrap();
+        let res_m = residual_mass(&field, &block, None);
+        let leaf = GradedCube::of(&m, Vec3::ZERO, s, true, res_m);
+        assert!(leaf.residual_mass > 0.0 && leaf.residual_mass <= res_m);
+
+        // Dense independent `4³ × 7³` quadrature of `ρ(x)` along `(d, dir, gap)`.
+        let gl7 = crate::forward::gauss_legendre(7);
+        let dense_exact = |d: Vec3, dir: Vec3, gap: f64| -> f64 {
+            let bot = d + dir * gap;
+            let sub = 4usize;
+            let ds = s / (sub as f64);
+            let jac = 0.125 * ds * ds * ds;
+            let mut sum = 0.0;
+            for ix in 0..sub {
+                let cx = -h + (ix as f64 + 0.5) * ds;
+                for iy in 0..sub {
+                    let cy = -h + (iy as f64 + 0.5) * ds;
+                    for iz in 0..sub {
+                        let cz = -h + (iz as f64 + 0.5) * ds;
+                        for &(gx, wx) in &gl7 {
+                            let x = cx + 0.5 * ds * gx;
+                            for &(gy, wy) in &gl7 {
+                                let y = cy + 0.5 * ds * gy;
+                                for &(gz, wz) in &gl7 {
+                                    let z = cz + 0.5 * ds * gz;
+                                    let rho = rho0 + 180.0 * x - 90.0 * y + 240.0 * z + 3500.0 * z * z;
+                                    let dm = rho * (jac * wx * wy * wz);
+                                    let p = Vec3::new(x, y, z);
+                                    let (du, dl) = (d - p, bot - p);
+                                    let (a, b) = (du.length(), dl.length());
+                                    sum += -dm * gap * dir.dot(du + dl) / (a * b * (a + b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sum
+        };
+
+        let cases = [
+            ("near_face", Vec3::new(0.04, -0.03, 0.30), Vec3::new(0.48, -0.64, 0.60), 0.18, true),
+            ("near_slab_cross", Vec3::new(-0.21, 0.02, 0.29), Vec3::new(0.80, 0.0, 0.60), 0.54, true),
+            ("near_edge", Vec3::new(0.23, 0.03, 0.25), Vec3::new(0.36, -0.48, 0.80), 0.18, true),
+            ("far_2.2x", Vec3::new(0.08, -0.06, 2.2 * reach), Vec3::new(0.48, -0.64, 0.60), 0.30, false),
+            ("far_3.5x", Vec3::new(0.10, 0.08, 3.5 * reach), Vec3::new(-0.36, 0.48, 0.80), 0.40, false),
+        ];
+
+        for (label, d, dir, gap, expect_near) in cases {
+            let bot = d + dir * gap;
+            let nearer = d.length().min(bot.length());
+            assert_eq!(nearer < RESIDUAL_WITHIN * reach, expect_near, "{label}");
+            let got = leaf.difference_along(d, dir, gap);
+            let want = dense_exact(d, dir, gap);
+            let err = (got - want).abs();
+            let bnd = leaf.residual_bound_along(d, dir, gap);
+            assert!(err > 0.0, "{label}: expected non-zero curvature error");
+            assert!(bnd >= err, "{label}: bound {bnd:e} < error {err:e}");
+            assert!(bnd <= 1_000.0 * err, "{label}: bound/err = {:.1} > 1000", bnd / err);
+        }
+
+        // Plausible wrong bound control 1: replacing `box_dist(p)` with cube-centre distance `|p|`
+        // fails (`wrong_centre < true_corner_diff <= bnd_corner`) for an admissible residual mass `m0`
+        // concentrated near corner `(h, h, h)` inside `[−h, h]³`, and fails to return `INFINITY` inside.
+        let m0 = 1.0;
+        let p_corner = Vec3::new(h - 1.0e-4, h - 1.0e-4, h - 1.0e-4);
+        let d_corner = Vec3::new(h + 0.004, h + 0.004, h + 0.004);
+        let dir_corner = Vec3::new(1.0, 1.0, 1.0).normalised();
+        let gap_corner = 0.25;
+        let lo_corner = d_corner + dir_corner * gap_corner;
+        let true_corner_diff =
+            (m0 / (d_corner - p_corner).length() - m0 / (lo_corner - p_corner).length()).abs();
+        let bnd_corner = whole_residual_bound_along(m0, s, d_corner, dir_corner, gap_corner);
+        let centre_ends = m0 / d_corner.length() + m0 / lo_corner.length();
+        let foot_c = (-d_corner.dot(dir_corner)).clamp(0.0, gap_corner);
+        let least_c = (d_corner + dir_corner * foot_c).length();
+        let wrong_centre = centre_ends.min(gap_corner * m0 / (least_c * least_c));
+        assert!(
+            bnd_corner >= true_corner_diff && wrong_centre < true_corner_diff,
+            "cube-centre control must underestimate corner residual ({wrong_centre:e} < {true_corner_diff:e} <= {bnd_corner:e})"
+        );
+
+        // Plausible wrong bound control 2: endpoint-only `least = box_dist(d).min(box_dist(lower))`
+        // (omitting the 7-slab interior minimum) underestimates `whole_residual_bound_along` on a
+        // short oblique segment grazing past corner `(h, h, 0)`.
+        let d_graze = Vec3::new(0.19, 0.30, 0.0);
+        let lo_graze = Vec3::new(0.30, 0.19, 0.0);
+        let delta_g = lo_graze - d_graze;
+        let gap_g = delta_g.length();
+        let dir_g = delta_g * (1.0 / gap_g);
+        let bnd_graze = whole_residual_bound_along(m0, s, d_graze, dir_g, gap_g);
+        let box_dist = |p: Vec3| {
+            let ex = (p.x.abs() - h).max(0.0);
+            let ey = (p.y.abs() - h).max(0.0);
+            let ez = (p.z.abs() - h).max(0.0);
+            (ex * ex + ey * ey + ez * ez).sqrt()
+        };
+        let ends_g = m0 / box_dist(d_graze) + m0 / box_dist(lo_graze);
+        let least_ends_only = box_dist(d_graze).min(box_dist(lo_graze));
+        let wrong_endpoint_only = ends_g.min(gap_g * m0 / (least_ends_only * least_ends_only));
+        assert!(
+            wrong_endpoint_only < bnd_graze,
+            "endpoint-only `least` control ({wrong_endpoint_only:e}) must underestimate true slab-minimum bound ({bnd_graze:e})"
+        );
+
+        // An arm endpoint inside the cube must return `INFINITY` (whereas cube-centre distance is finite).
+        let d_inside = Vec3::new(0.05, -0.02, 0.01);
+        assert!(whole_residual_bound_along(leaf.residual_mass, s, d_inside, Vec3::Z, 0.30).is_infinite());
+        assert!((leaf.residual_mass / d_inside.length()).is_finite());
     }
 }

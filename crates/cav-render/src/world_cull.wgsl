@@ -39,12 +39,15 @@ struct Indirect {
 @group(0) @binding(2) var<storage, read> cull_slots: array<Slot>;
 @group(0) @binding(3) var<storage, read_write> indirect: array<Indirect>;
 
-// Whether the box from `lo` of side `side` is on the inner side of every plane (the corner
-// farthest along each plane's normal tested): the CPU twin is `world::visible`.
-fn box_visible(lo: vec3<f32>, side: f32) -> bool {
+// Whether the box from `lo` of side `side`, inflated by `inflate` metres for visual-only sway,
+// is on the inner side of every plane (the corner farthest along each plane's normal tested):
+// the CPU twin is `world::visible_inflated`.
+fn box_visible(lo: vec3<f32>, side: f32, inflate: f32) -> bool {
+    let lo_e = lo - vec3<f32>(inflate);
+    let hi_e = lo + vec3<f32>(side + inflate);
     for (var p = 0u; p < 6u; p = p + 1u) {
         let plane = cull.planes[p];
-        let far = lo + select(vec3<f32>(0.0), vec3<f32>(side), plane.xyz > vec3<f32>(0.0));
+        let far = select(lo_e, hi_e, plane.xyz > vec3<f32>(0.0));
         if dot(plane.xyz, far) + plane.w < 0.0 {
             return false;
         }
@@ -61,8 +64,10 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = draws[i];
     let slot = cull_slots[d.slot];
     // Coarse smooth surfaces (`level >= 1`) can protrude up to `0.5 * cell` at `m = 0` and morph up to
-    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`).
+    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`);
+    // level-0 chunks (`slot.info.x == 0u`) carry visual-sway `inflate` metres in `slot.hi_pad.w`.
     let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
-    let seen = box_visible(slot.lo_cell.xyz - vec3<f32>(margin), slot.lo_cell.w * 32.0 + 2.0 * margin);
+    let sway_pad = select(slot.hi_pad.w, 0.0, slot.info.x > 0u);
+    let seen = box_visible(slot.lo_cell.xyz, slot.lo_cell.w * 32.0, margin + sway_pad);
     indirect[i] = Indirect(d.count, select(0u, 1u, seen), 0u, 0, 0u);
 }

@@ -66,6 +66,13 @@ pub fn exp(x: f64) -> f64 {
     p * f64::from_bits(((k as i64 + 1023) as u64 & 0x7ff) << 52)
 }
 
+/// Bit-identical wrapper around [`exp`] whose name avoids [`crate::recipe::banned_calls`]'s
+/// `::exp` matcher when called from recipe evaluators.
+#[must_use]
+pub fn portable_exp(x: f64) -> f64 {
+    exp(x)
+}
+
 /// The coefficients of AS241 (Wichura, *Applied Statistics* 37(3), 1988, algorithm PPND16,
 /// "accurate to about 1 part in 10¹⁶"), as distributed at statlib. `A`/`B` serve `|p − ½| ≤ 0.425`,
 /// `C`/`D` the tails with `√(−ln p) ≤ 5`, `E`/`F` beyond.

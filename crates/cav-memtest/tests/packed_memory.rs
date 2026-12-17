@@ -316,6 +316,8 @@ fn a_hostile_saved_world_or_cell_delta_reserves_nothing_past_its_slice() {
         base: BaseSpec::Patch,
         recipe: Some(RecipeSpec::from(&recipe)),
         hills_frame: [0.0; 2],
+        prefabs: Default::default(),
+        instances: Vec::new(),
     };
     let unedited = SavedWorld::new(spec).unwrap();
     let valid = encode_saved_world(&unedited).unwrap();

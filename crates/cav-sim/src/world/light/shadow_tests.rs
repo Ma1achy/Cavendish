@@ -290,3 +290,36 @@ fn the_window_is_a_toroid() {
     }
     assert_ne!(grid.words(), off.words());
 }
+
+#[test]
+fn set_box_and_clear_box_match_per_block_set_across_toroidal_wrap() {
+    let mut boxed = BlockGrid::new(0);
+    let mut naive = BlockGrid::new(0);
+    let boxes = [
+        ([245i64, -10, 127], [268i64, 15, 134]), // wraps across x = 256, negative y, and byte/word boundaries
+        ([0, 31, 0], [33, 33, 2]),
+        ([-5, 250, -3], [5, 260, 4]),
+    ];
+    for &(lo, hi) in &boxes {
+        boxed.set_box(lo, hi);
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    naive.set([x, y, z], true);
+                }
+            }
+        }
+    }
+    assert_eq!(boxed.words(), naive.words());
+
+    let clear = ([250i64, -4, 128], [260i64, 6, 132]);
+    boxed.clear_box(clear.0, clear.1);
+    for z in clear.0[2]..clear.1[2] {
+        for y in clear.0[1]..clear.1[1] {
+            for x in clear.0[0]..clear.1[0] {
+                naive.set([x, y, z], false);
+            }
+        }
+    }
+    assert_eq!(boxed.words(), naive.words());
+}

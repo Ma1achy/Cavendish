@@ -67,7 +67,8 @@ pub fn missing(interpreter: &str) -> Option<String> {
 }
 
 /// The quick tier's Python steps, ready to run beside clippy: the style check, the checker held to
-/// its planted violations (its control arm), and pyright, strict, over `python/`.
+/// its planted violations (its control arm), pyright strict (covering `python/` and
+/// `scripts/hrtf_convert.py`), and `scripts/hrtf_convert.py --self-test`.
 ///
 /// Fails, naming what is missing, when there is no interpreter or no module to run them.
 pub fn quick_steps(root: &Path) -> Result<Vec<(&'static str, Command)>, String> {
@@ -82,7 +83,17 @@ pub fn quick_steps(root: &Path) -> Result<Vec<(&'static str, Command)>, String> 
     control.current_dir(root).arg(&checker).arg("--self-test");
     let mut pyright = crate::gentle(&interpreter);
     pyright.current_dir(root.join("python")).args(["-m", "pyright"]);
-    Ok(vec![("python style", style), ("python style (control)", control), ("pyright", pyright)])
+    let mut pyright_scripts = crate::gentle(&interpreter);
+    pyright_scripts.current_dir(root).args(["-m", "pyright", "scripts/hrtf_convert.py"]);
+    let mut hrtf = crate::gentle(&interpreter);
+    hrtf.current_dir(root).args(["scripts/hrtf_convert.py", "--self-test"]);
+    Ok(vec![
+        ("python style", style),
+        ("python style (control)", control),
+        ("pyright", pyright),
+        ("pyright (scripts)", pyright_scripts),
+        ("hrtf converter", hrtf),
+    ])
 }
 
 /// Runs pyright over `python/` and then the package's tests, with real figures to read.
@@ -108,6 +119,12 @@ pub fn run(root: &Path) -> Result<(), String> {
     let mut pyright = crate::gentle(&interpreter);
     pyright.current_dir(&python).args(["-m", "pyright"]);
     step(&format!("{STEP}: pyright"), pyright)?;
+    let mut pyright_scripts = crate::gentle(&interpreter);
+    pyright_scripts.current_dir(root).args(["-m", "pyright", "scripts/hrtf_convert.py"]);
+    step(&format!("{STEP}: pyright (scripts)"), pyright_scripts)?;
+    let mut hrtf = crate::gentle(&interpreter);
+    hrtf.current_dir(root).args(["scripts/hrtf_convert.py", "--self-test"]);
+    step(&format!("{STEP}: hrtf_convert"), hrtf)?;
     let mut tests = crate::gentle(&interpreter);
     tests.current_dir(&python).arg("tests/test_figures.py").env("CAVENDISH_FIGURES", &figures);
     step(&format!("{STEP}: tests"), tests)
@@ -154,7 +171,10 @@ mod tests {
         if missing(&here).is_none() {
             let steps = quick_steps(root).expect("an interpreter with everything has the steps");
             let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
-            assert_eq!(names, ["python style", "python style (control)", "pyright"]);
+            assert_eq!(
+                names,
+                ["python style", "python style (control)", "pyright", "pyright (scripts)", "hrtf converter",]
+            );
         }
     }
 }

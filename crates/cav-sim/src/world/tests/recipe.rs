@@ -643,3 +643,832 @@ fn town_s_terrain_moves_by_rounding_only() {
     }
     assert!(moved > 32, "the 1 mm control moved only {moved} cells");
 }
+
+#[test]
+fn seamless_360_radial_and_coastal_heightfields_have_no_cliff_walls() {
+    use crate::world::recipe::{ExprSpec, LayerSpec};
+
+    // 1. Alpine valley: meadow in centre -> rolling foothills -> towering peaks -> smooth outer fade.
+    let meadow = ExprSpec::Add(
+        Box::new(ExprSpec::Const(2.0)),
+        Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 0.6, salt: 1 }),
+    );
+    let foothills = ExprSpec::Add(
+        Box::new(ExprSpec::Const(18.0)),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(8.0)),
+            Box::new(ExprSpec::Sines { wavelength: 80.0, salt: 2 }),
+        )),
+    );
+    let ridged_peaks = ExprSpec::Add(
+        Box::new(ExprSpec::Const(95.0)),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(35.0)),
+            Box::new(ExprSpec::Add(
+                Box::new(ExprSpec::Const(1.0)),
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(-1.0)),
+                    Box::new(ExprSpec::Abs(Box::new(ExprSpec::Value {
+                        spacing_log2: 5,
+                        amplitude: 1.0,
+                        salt: 3,
+                    }))),
+                )),
+            )),
+        )),
+    );
+    let r_domain = ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 500.0, ry: 500.0 };
+    let foothill_blend = ExprSpec::Smoothstep { edge0: 0.20, edge1: 0.45, x: Box::new(r_domain.clone()) };
+    let peak_blend = ExprSpec::Smoothstep { edge0: 0.48, edge1: 0.72, x: Box::new(r_domain.clone()) };
+    let outer_fade = ExprSpec::Smoothstep { edge0: 0.96, edge1: 0.76, x: Box::new(r_domain) };
+
+    let valley_to_foothills =
+        ExprSpec::Mix { a: Box::new(meadow), b: Box::new(foothills), t: Box::new(foothill_blend) };
+    let with_peaks = ExprSpec::Mix {
+        a: Box::new(valley_to_foothills),
+        b: Box::new(ridged_peaks),
+        t: Box::new(peak_blend),
+    };
+    let alpine = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(0.0)),
+        b: Box::new(ExprSpec::Clamp { lo: 0.0, hi: 160.0, x: Box::new(with_peaks) }),
+        t: Box::new(outer_fade),
+    };
+
+    let alpine_spec = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 777,
+        layers: vec![LayerSpec::HeightField {
+            material: 0,
+            lo: [-500.0, -500.0],
+            hi: [500.0, 500.0],
+            bottom: -10.0,
+            height: alpine.clone(),
+        }],
+    };
+    alpine_spec.validate().expect("valid alpine recipe");
+    let core_expr: Expr = (&alpine).into();
+    let slope_bound = core_expr.slope();
+
+    // Sample 360 degrees at multiple radii: smooth azimuthal continuity, zero rectangular cliff walls.
+    let mut saw_meadow = false;
+    let mut saw_peak = false;
+    for r in [40.0, 140.0, 260.0, 360.0, 440.0, 490.0] {
+        let mut prev_h: Option<f64> = None;
+        let arc_step = 2.0 * std::f64::consts::PI * r / 360.0;
+        for deg in 0..=360 {
+            let rad = (deg as f64).to_radians();
+            let (x, y) = (r * rad.cos(), r * rad.sin());
+            let h = core_expr.eval(x, y, alpine_spec.seed);
+            if r < 60.0 && h < 4.0 {
+                saw_meadow = true;
+            }
+            if r > 320.0 && r < 400.0 && h > 50.0 {
+                saw_peak = true;
+            }
+            if r >= 488.0 {
+                assert!(
+                    h.abs() < 1e-9,
+                    "outer perimeter at r={r}, deg={deg} must fade smoothly to 0, got {h}"
+                );
+            }
+            if let Some(ph) = prev_h {
+                assert!(
+                    (h - ph).abs() <= slope_bound * arc_step + 1e-6,
+                    "azimuthal cliff jump at r={r}, deg={deg}: {} vs bound {}",
+                    (h - ph).abs(),
+                    slope_bound * arc_step
+                );
+            }
+            prev_h = Some(h);
+        }
+    }
+    assert!(saw_meadow && saw_peak, "alpine valley must span meadow and peaks");
+
+    // 2. Greek seaside coastal terrain: sea -> harbour -> terraced hillside -> rocky headland -> outer fade.
+    let sea_to_hill = ExprSpec::Smoothstep {
+        edge0: 0.15,
+        edge1: 0.85,
+        x: Box::new(ExprSpec::Ramp { x0: -250.0, y0: -250.0, x1: 250.0, y1: 250.0 }),
+    };
+    let headland = ExprSpec::Gaussian { cx: 140.0, cy: 110.0, sx: 65.0, sy: 55.0 };
+    let island_fade = ExprSpec::Smoothstep {
+        edge0: 0.98,
+        edge1: 0.72,
+        x: Box::new(ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 350.0, ry: 350.0 }),
+    };
+    let coastal = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(-4.0)),
+        b: Box::new(ExprSpec::Add(
+            Box::new(ExprSpec::Mul(Box::new(ExprSpec::Const(45.0)), Box::new(sea_to_hill))),
+            Box::new(ExprSpec::Mul(Box::new(ExprSpec::Const(28.0)), Box::new(headland))),
+        )),
+        t: Box::new(island_fade),
+    };
+    let coastal_spec = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 888,
+        layers: vec![LayerSpec::HeightField {
+            material: 0,
+            lo: [-350.0, -350.0],
+            hi: [350.0, 350.0],
+            bottom: -12.0,
+            height: coastal.clone(),
+        }],
+    };
+    coastal_spec.validate().expect("valid coastal recipe");
+    let coastal_core: Expr = (&coastal).into();
+    assert!(coastal_core.eval(-200.0, -200.0, 888) < 0.0, "harbour/sea stays below 0 m");
+    assert!(coastal_core.eval(140.0, 110.0, 888) > 25.0, "headland rises above hillside");
+    for deg in 0..360 {
+        let rad = (deg as f64).to_radians();
+        let h = coastal_core.eval(348.0 * rad.cos(), 348.0 * rad.sin(), 888);
+        assert!(
+            (h - (-4.0)).abs() < 1e-9,
+            "coastal perimeter at deg={deg} must fade to seabed (-4 m), got {h}"
+        );
+    }
+}
+
+#[test]
+fn forest_generates_deterministically_across_all_species_and_sizes_respecting_bounds() {
+    use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, TreeSize, TreeSpecies};
+    use cav_core::recipe::{ALL_TREE_SIZES, ALL_TREE_SPECIES};
+    use cav_core::voxel::world::Solid;
+
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 };
+    let all_species = [
+        TreeSpecies::Oak,
+        TreeSpecies::NorwaySpruce,
+        TreeSpecies::MediterraneanCypress,
+        TreeSpecies::Olive,
+        TreeSpecies::WeepingWillow,
+        TreeSpecies::Birch,
+        TreeSpecies::ScotsPine,
+    ];
+    let all_sizes = [TreeSize::Sapling, TreeSize::Medium, TreeSize::OldGrowth];
+    assert_eq!(all_species.len(), ALL_TREE_SPECIES.len());
+    assert_eq!(all_sizes.len(), ALL_TREE_SIZES.len());
+
+    // 1. Every species x size generates both bark and foliage materials cleanly.
+    for sp in all_species {
+        for sz in all_sizes {
+            let spec = RecipeSpec {
+                version: cav_core::recipe::RECIPE_VERSION,
+                seed: 4242,
+                layers: vec![
+                    LayerSpec::Forest {
+                        bark_material: 1,
+                        foliage_material: 2,
+                        foliage_shade_material: None,
+                        foliage_tip_material: None,
+                        lo: [-16.0, -16.0],
+                        hi: [16.0, 16.0],
+                        surface: ExprSpec::Const(0.0),
+                        surface_layer: None,
+                        density_per_ha: 900.0,
+                        min_elevation: -5.0,
+                        max_elevation: 10.0,
+                        max_slope: 1.0,
+                        size_weights: [1.0, 1.0, 1.0],
+                        species: vec![ForestSpeciesSpec { species: sp, size: Some(sz), weight: 1.0 }],
+                        salt: 3,
+                    },
+                    LayerSpec::Slab { material: 0, lo: [-20.0, -20.0, -2.0], hi: [20.0, 20.0, 0.0] },
+                ],
+            };
+            let generator = spec.generator().unwrap_or_else(|e| panic!("{sp:?}/{sz:?}: {e}"));
+            let (mut bark, mut foliage) = (0usize, 0usize);
+            for z in 0..=1 {
+                if let Some(chunk) = generator.chunk(&grid, ChunkKey::new(0, 0, z)).unwrap() {
+                    let (c, m) = chunk.expand();
+                    for (&cnt, &mat) in c.iter().zip(&m) {
+                        if cnt > 0 {
+                            if mat == 1 {
+                                bark += 1;
+                            } else if mat == 2 {
+                                foliage += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(bark > 0 && foliage > 0, "{sp:?}/{sz:?}: bark={bark}, foliage={foliage}");
+        }
+    }
+
+    // 2. Multi-species mixed forest on rolling terrain (with salt != 0): thread/order determinism
+    // AND surface seed parity with the underlying HeightField (no floating/sunken trunks).
+    let surface = ExprSpec::Add(
+        Box::new(ExprSpec::Const(2.0)),
+        Box::new(ExprSpec::Add(
+            Box::new(ExprSpec::Value { spacing_log2: 4, amplitude: 2.5, salt: 9 }),
+            Box::new(ExprSpec::Mul(
+                Box::new(ExprSpec::Const(1.2)),
+                Box::new(ExprSpec::Sines { wavelength: 24.0, salt: 3 }),
+            )),
+        )),
+    );
+    let mixed = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 9001,
+        layers: vec![
+            LayerSpec::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                foliage_shade_material: None,
+                foliage_tip_material: None,
+                lo: [-32.0, -32.0],
+                hi: [32.0, 32.0],
+                surface: surface.clone(),
+                surface_layer: None,
+                density_per_ha: 500.0,
+                min_elevation: -2.0,
+                max_elevation: 20.0,
+                max_slope: 0.8,
+                size_weights: [0.25, 0.55, 0.20],
+                species: all_species
+                    .into_iter()
+                    .map(|species| ForestSpeciesSpec { species, size: None, weight: 1.0 })
+                    .collect(),
+                salt: 11,
+            },
+            LayerSpec::HeightField {
+                material: 0,
+                lo: [-32.0, -32.0],
+                hi: [32.0, 32.0],
+                bottom: -10.0,
+                height: surface,
+            },
+        ],
+    };
+    let generator = mixed.generator().unwrap();
+    // Forest and HeightField must evaluate the exact same terrain surface even when Forest has salt != 0.
+    for sample in [-12.3, -1.5, 4.2, 15.7] {
+        let h_forest = generator.solids()[0].height(sample, -sample * 0.5).unwrap();
+        let h_ground = generator.solids()[1].height(sample, -sample * 0.5).unwrap();
+        assert_eq!(h_forest.to_bits(), h_ground.to_bits(), "forest surface diverged from HeightField");
+    }
+    let trunk_boxes =
+        mixed.recipe().layers[0].forest_trunk_boxes([-16.0, -16.0, -10.0], [16.0, 16.0, 40.0], mixed.seed);
+    assert!(!trunk_boxes.is_empty(), "expected placed trunks inside [-16, 16]^2");
+    for (lo, hi) in &trunk_boxes {
+        let (tx, ty) = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+        let z_hf = generator.solids()[1].height(tx, ty).unwrap();
+        assert!(
+            ((lo[2] + 0.35) - z_hf).abs() < 1e-12,
+            "trunk base {} diverged from HeightField surface {z_hf}",
+            lo[2] + 0.35
+        );
+        assert!(generator.solids()[0].contains(Vec3::new(tx, ty, z_hf + 0.2)));
+        assert!(!generator.solids()[0].contains(Vec3::new(tx, ty, z_hf - 0.5)));
+    }
+    let mut region: Vec<ChunkKey> = (-1..=0)
+        .flat_map(|y| (-1..=0).flat_map(move |x| (0..=1).map(move |z| ChunkKey::new(x, y, z))))
+        .collect();
+    region.sort();
+    let reference: Vec<(ChunkKey, Option<ChunkCells>)> =
+        region.iter().map(|k| (*k, cells(generator.chunk(&grid, *k).unwrap()))).collect();
+    for (n, threads) in [1usize, 2, 6].into_iter().enumerate() {
+        let order = shuffled(&region, 500 + n as u64);
+        let made = on_threads(threads, &order, &|k, _| cells(generator.chunk(&grid, k).unwrap()));
+        assert_eq!(made, reference, "forest must be bit-identical on {threads} threads");
+    }
+
+    // 3. Respects elevation and slope bounds:
+    //    - x in [-48, -30]: flat at z = -5.0 m (below min_elevation = -1.0 m) -> 0 voxels
+    //    - x in [-26, -12]: flat at z = 0.0 m (valid) -> trees present
+    //    - x in [-10, 10]:  steep ramp z = 0 -> 30 m (slope = 1.5 > max_slope = 0.5) -> 0 voxels
+    //    - x in [10, 48]:   flat at z = 30.0 m (above max_elevation = 12.0 m) -> 0 voxels
+    let low_to_mid = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(-5.0)),
+        b: Box::new(ExprSpec::Const(0.0)),
+        t: Box::new(ExprSpec::Ramp { x0: -30.0, y0: 0.0, x1: -28.0, y1: 0.0 }),
+    };
+    let cliff_surface = ExprSpec::Add(
+        Box::new(low_to_mid),
+        Box::new(ExprSpec::Mul(
+            Box::new(ExprSpec::Const(30.0)),
+            Box::new(ExprSpec::Ramp { x0: -10.0, y0: 0.0, x1: 10.0, y1: 0.0 }),
+        )),
+    );
+    let core_cliff: Expr = (&cliff_surface).into();
+    let bounded_forest = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 31415,
+        layers: vec![LayerSpec::Forest {
+            bark_material: 1,
+            foliage_material: 2,
+            foliage_shade_material: None,
+            foliage_tip_material: None,
+            lo: [-48.0, -24.0],
+            hi: [48.0, 24.0],
+            surface: cliff_surface,
+            surface_layer: None,
+            density_per_ha: 2000.0,
+            min_elevation: -1.0,
+            max_elevation: 12.0,
+            max_slope: 0.5,
+            size_weights: [1.0, 0.0, 0.0],
+            species: vec![ForestSpeciesSpec {
+                species: TreeSpecies::Oak,
+                size: Some(TreeSize::Sapling),
+                weight: 1.0,
+            }],
+            salt: 0,
+        }],
+    };
+    let bgen = bounded_forest.generator().unwrap();
+    // Valid flat zone x in [-26, -14] (chunk x = -2, [-32, -16]) must have trees.
+    let mut flat_voxels = 0usize;
+    for y in -1..=0 {
+        for z in 0..=1 {
+            if let Some(chunk) = bgen.chunk(&grid, ChunkKey::new(-2, y, z)).unwrap() {
+                flat_voxels += chunk.expand().0.iter().filter(|&&c| c > 0).count();
+            }
+        }
+    }
+    assert!(flat_voxels > 50, "valid flat elevation zone must contain trees");
+    // Below min_elevation (chunk x = -3, x in [-48, -32], z = -5 < -1) must have ZERO tree voxels.
+    for y in -1..=0 {
+        for z in -1..=1 {
+            assert!(
+                bgen.chunk(&grid, ChunkKey::new(-3, y, z)).unwrap().is_none(),
+                "basin below min_elevation at chunk (-3,{y},{z}) must have no trees"
+            );
+        }
+    }
+    // Steep ramp (x in [0, 10], slope = 1.5 > 0.5) and high plateau (x >= 10, z = 30 > 12) in chunk x = 0..=2 must have ZERO tree voxels.
+    for x in 0..=2 {
+        for y in -1..=0 {
+            for z in 0..=3 {
+                assert!(
+                    bgen.chunk(&grid, ChunkKey::new(x, y, z)).unwrap().is_none(),
+                    "steep cliff / high plateau at chunk ({x},{y},{z}) must have no trees"
+                );
+            }
+        }
+    }
+    // Also confirm every placed trunk across [-48, 48] respects elevation and slope bounds.
+    let all_trunks = bounded_forest.recipe().layers[0].forest_trunk_boxes(
+        [-48.0, -24.0, -20.0],
+        [48.0, 24.0, 50.0],
+        31415,
+    );
+    assert!(!all_trunks.is_empty());
+    for (lo, hi) in &all_trunks {
+        let (tx, ty) = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+        let z = core_cliff.eval(tx, ty, 31415);
+        let dz = core_cliff.eval(tx + 0.5, ty, 31415) - core_cliff.eval(tx - 0.5, ty, 31415);
+        assert!(
+            (-1.0..=12.0).contains(&z) && dz.abs() <= 0.5,
+            "illegal trunk at ({tx}, {ty}, {z}), slope {dz}"
+        );
+    }
+
+    // 4. Chunk-boundary straddling tree parity: trees crossing x = 0.0 voxelise identically on both sides.
+    let seam_grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 2 };
+    let seam_forest = RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 777,
+        layers: vec![LayerSpec::Forest {
+            bark_material: 1,
+            foliage_material: 2,
+            foliage_shade_material: None,
+            foliage_tip_material: None,
+            lo: [-12.0, -12.0],
+            hi: [12.0, 12.0],
+            surface: ExprSpec::Const(0.0),
+            surface_layer: None,
+            density_per_ha: 1500.0,
+            min_elevation: -5.0,
+            max_elevation: 10.0,
+            max_slope: 1.0,
+            size_weights: [0.0, 1.0, 0.0],
+            species: vec![ForestSpeciesSpec {
+                species: TreeSpecies::Oak,
+                size: Some(TreeSize::Medium),
+                weight: 1.0,
+            }],
+            salt: 2,
+        }],
+    };
+    let sgen = seam_forest.generator().unwrap();
+    let mut seam_matter_cells = 0usize;
+    for y in -1..=0 {
+        for z in 0..=2 {
+            let left_key = ChunkKey::new(-1, y, z);
+            let right_key = ChunkKey::new(0, y, z);
+            let upper = sgen.shared_face(&seam_grid, left_key, 0).unwrap();
+            let right_chunk = sgen.chunk(&seam_grid, right_key).unwrap();
+            let lower = low_face_of_chunk(right_chunk.as_ref(), 0);
+            assert_eq!(upper, lower, "straddling tree face mismatch at ({y}, {z})");
+            seam_matter_cells += upper.iter().filter(|&&(c, _)| c > 0).count();
+        }
+    }
+    assert!(
+        seam_matter_cells > 20,
+        "expected straddling tree cells on x=0 chunk seam, got {seam_matter_cells}"
+    );
+}
+
+#[test]
+fn recipe_spec_with_blending_and_forest_round_trips_ron_json_and_schema() {
+    use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, TreeSize, TreeSpecies};
+    use crate::{MaterialSpec, SceneSpec};
+
+    let mut scene = crate::dev::world_box();
+    let mut world = scene.world.clone().unwrap();
+    world.materials.push(MaterialSpec::plain("oak bark", 620.0, "#2a2018"));
+    world.materials.push(MaterialSpec::plain("oak foliage", 180.0, "#26943b"));
+
+    let blended_surface = ExprSpec::Mix {
+        a: Box::new(ExprSpec::Const(0.5)),
+        b: Box::new(ExprSpec::Clamp {
+            lo: 0.0,
+            hi: 30.0,
+            x: Box::new(ExprSpec::Add(
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(12.0)),
+                    Box::new(ExprSpec::Gaussian { cx: 0.0, cy: 0.0, sx: 40.0, sy: 40.0 }),
+                )),
+                Box::new(ExprSpec::Mul(
+                    Box::new(ExprSpec::Const(8.0)),
+                    Box::new(ExprSpec::Smoothstep {
+                        edge0: 0.1,
+                        edge1: 0.9,
+                        x: Box::new(ExprSpec::Ramp { x0: -40.0, y0: 0.0, x1: 40.0, y1: 0.0 }),
+                    }),
+                )),
+            )),
+        }),
+        t: Box::new(ExprSpec::Smoothstep {
+            edge0: 0.95,
+            edge1: 0.65,
+            x: Box::new(ExprSpec::Radial { cx: 0.0, cy: 0.0, rx: 60.0, ry: 60.0 }),
+        }),
+    };
+
+    world.recipe = Some(RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 20261215,
+        layers: vec![
+            LayerSpec::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                foliage_shade_material: None,
+                foliage_tip_material: None,
+                lo: [-40.0, -40.0],
+                hi: [40.0, 40.0],
+                surface: blended_surface.clone(),
+                surface_layer: None,
+                density_per_ha: 300.0,
+                min_elevation: 0.0,
+                max_elevation: 25.0,
+                max_slope: 0.75,
+                size_weights: [0.25, 0.55, 0.20],
+                species: vec![
+                    ForestSpeciesSpec {
+                        species: TreeSpecies::Oak,
+                        size: Some(TreeSize::Medium),
+                        weight: 0.6,
+                    },
+                    ForestSpeciesSpec { species: TreeSpecies::Birch, size: None, weight: 0.4 },
+                ],
+                salt: 4,
+            },
+            LayerSpec::HeightField {
+                material: 0,
+                lo: [-60.0, -60.0],
+                hi: [60.0, 60.0],
+                bottom: -8.0,
+                height: blended_surface,
+            },
+        ],
+    });
+    scene.world = Some(world);
+    scene.validate().expect("scene with blending + forest validates");
+
+    // RON round-trip
+    let ron_text = scene.to_ron();
+    let ron_back = SceneSpec::from_ron(&ron_text).expect("RON round-trip");
+    assert_eq!(ron_back, scene);
+
+    // JSON round-trip
+    let rec = scene.world.as_ref().unwrap().recipe.as_ref().unwrap();
+    let json_text = rec.to_json();
+    let json_back = RecipeSpec::from_json(&json_text).expect("JSON round-trip");
+    assert_eq!(&json_back, rec);
+    assert_eq!(json_back.recipe().hash(), rec.recipe().hash());
+
+    // Schema units & paths
+    assert_eq!(crate::paths::fields_without_a_unit(&SceneSpec::schema()), Vec::<String>::new());
+    let forest_ls = crate::paths::ls(&scene, "world.recipe.layers[0].Forest").expect("ls Forest");
+    assert!(forest_ls.iter().any(|e| e.name == "density_per_ha"));
+    assert!(forest_ls.iter().any(|e| e.name == "species"));
+    assert!(crate::paths::schema_at("world.recipe.layers[0].Forest.species[0].species").is_ok());
+    assert!(crate::paths::schema_at("world.recipe.layers[1].HeightField.height.Mix.t").is_ok());
+
+    // Material bounds checks on bark_material & foliage_material
+    let mut bad_bark = scene.clone();
+    if let LayerSpec::Forest { bark_material, .. } =
+        &mut bad_bark.world.as_mut().unwrap().recipe.as_mut().unwrap().layers[0]
+    {
+        *bark_material = 99;
+    }
+    assert!(bad_bark.validate().unwrap_err().0.contains("bark_material"));
+
+    let mut bad_fol = scene.clone();
+    if let LayerSpec::Forest { foliage_material, .. } =
+        &mut bad_fol.world.as_mut().unwrap().recipe.as_mut().unwrap().layers[0]
+    {
+        *foliage_material = 99;
+    }
+    assert!(bad_fol.validate().unwrap_err().0.contains("foliage_material"));
+
+    // deny_unknown_fields check on Forest
+    assert!(RecipeSpec::from_json(&json_text.replace("\"density_per_ha\"", "\"density_bogus\"")).is_err());
+}
+
+#[test]
+fn expr_spec_multi_noise_and_forest_surface_layer_round_trip() {
+    use crate::world::recipe::{ExprSpec, ForestSpeciesSpec, LayerSpec, SplineKnot, TreeSize, TreeSpecies};
+    use crate::{MaterialSpec, SceneSpec};
+
+    let terrain_expr = ExprSpec::Add(
+        Box::new(ExprSpec::Spline {
+            x: Box::new(ExprSpec::Fbm { spacing_log2: 5, octaves: 4, gain: 0.5, amplitude: 1.0, salt: 1 }),
+            points: vec![SplineKnot(-2.0, -2.0), SplineKnot(0.0, 4.0), SplineKnot(2.0, 28.0)],
+        }),
+        Box::new(ExprSpec::Warp {
+            spacing_log2: 4,
+            octaves: 3,
+            displacement_m: 8.0,
+            salt: 2,
+            inner: Box::new(ExprSpec::Ridged {
+                spacing_log2: 4,
+                octaves: 3,
+                gain: 0.55,
+                amplitude: 5.0,
+                salt: 3,
+            }),
+        }),
+    );
+
+    let mut scene = crate::dev::world_box();
+    let mut world = scene.world.clone().unwrap();
+    world.materials.push(MaterialSpec::plain("bark", 620.0, "#3a2818"));
+    world.materials.push(MaterialSpec::plain("foliage", 180.0, "#2b7a3d"));
+    world.recipe = Some(RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 202612,
+        layers: vec![
+            LayerSpec::HeightField {
+                material: 0,
+                lo: [-40.0, -40.0],
+                hi: [40.0, 40.0],
+                bottom: -10.0,
+                height: terrain_expr.clone(),
+            },
+            LayerSpec::Forest {
+                bark_material: 1,
+                foliage_material: 2,
+                foliage_shade_material: None,
+                foliage_tip_material: None,
+                lo: [-24.0, -24.0],
+                hi: [24.0, 24.0],
+                surface: ExprSpec::Const(0.0),
+                surface_layer: Some(0),
+                density_per_ha: 400.0,
+                min_elevation: -5.0,
+                max_elevation: 60.0,
+                max_slope: 3.0,
+                size_weights: [0.2, 0.6, 0.2],
+                species: vec![ForestSpeciesSpec {
+                    species: TreeSpecies::NorwaySpruce,
+                    size: Some(TreeSize::Medium),
+                    weight: 1.0,
+                }],
+                salt: 9,
+            },
+        ],
+    });
+    scene.world = Some(world);
+    scene.validate().expect("multi-noise + surface_layer validates");
+
+    // Verify RON round-trip, JSON round-trip, and omitted `surface` RON parsing when `surface_layer` is set.
+    let ron_text = scene.to_ron();
+    let ron_back = SceneSpec::from_ron(&ron_text).expect("RON round-trip");
+    assert_eq!(ron_back, scene);
+
+    let rec = scene.world.as_ref().unwrap().recipe.as_ref().unwrap();
+    let json_back = RecipeSpec::from_json(&rec.to_json()).expect("JSON round-trip");
+    assert_eq!(&json_back, rec);
+
+    // Schema units check across all new ExprSpec & SplineKnot fields.
+    assert_eq!(crate::paths::fields_without_a_unit(&SceneSpec::schema()), Vec::<String>::new());
+
+    // `surface_layer: Some(0)` resolves to identical recipe bytes and chunks as explicit surface.
+    let mut explicit_rec = rec.clone();
+    if let LayerSpec::Forest { surface, surface_layer, .. } = &mut explicit_rec.layers[1] {
+        *surface = terrain_expr;
+        *surface_layer = None;
+    }
+    assert_eq!(rec.recipe().to_bytes(), explicit_rec.recipe().to_bytes());
+
+    // Invalid `surface_layer` references are refused.
+    let mut bad_self = rec.clone();
+    if let LayerSpec::Forest { surface_layer, .. } = &mut bad_self.layers[1] {
+        *surface_layer = Some(1);
+    }
+    assert!(bad_self.validate().is_err());
+
+    let mut bad_oob = rec.clone();
+    if let LayerSpec::Forest { surface_layer, .. } = &mut bad_oob.layers[1] {
+        *surface_layer = Some(99);
+    }
+    assert!(bad_oob.validate().is_err());
+}
+
+#[test]
+fn prefabs_smoke_cottage_boathull_cutout_palette_ground_offset_and_chunk_seams() {
+    use crate::world::prefab::{
+        PrefabPart, PrefabSpec, PrefabSwaySpec, WorldInstanceSpec, builtin_prefab_names, load_prefab,
+    };
+    use crate::world::recipe::{ExprSpec, LayerSpec};
+    use crate::{MaterialSpec, SceneSpec};
+    use std::collections::BTreeMap;
+
+    assert!(builtin_prefab_names().contains(&"test_cottage"));
+    let loaded_cottage = load_prefab("test_cottage", &BTreeMap::new()).expect("load test_cottage.ron");
+    let cottage_ron = loaded_cottage.to_ron();
+    assert_eq!(PrefabSpec::from_ron(&cottage_ron).unwrap(), loaded_cottage);
+
+    let boat_prefab = PrefabSpec {
+        description: "Test sloop hull with sail".into(),
+        palette: BTreeMap::new(),
+        parts: vec![
+            PrefabPart::BoatHull {
+                length_m: 8.0,
+                beam_m: 2.6,
+                depth_m: 1.1,
+                sheer_m: 0.35,
+                keel_m: 0.25,
+                hull_material: "hull".into(),
+                trim_material: "trim".into(),
+                deck_material: "deck".into(),
+                cutout: false,
+                sway: None,
+            },
+            PrefabPart::Cylinder {
+                p0: [0.0, 0.2, 0.6],
+                p1: [0.0, 0.2, 4.6],
+                r0: 0.12,
+                r1: 0.09,
+                material: "timber".into(),
+                cutout: false,
+                sway: None,
+            },
+            PrefabPart::RotatedBox {
+                centre: [0.0, -0.8, 2.8],
+                size: [0.16, 2.0, 2.4],
+                rot_deg: [0.0, 0.0, 0.0],
+                material: "sail".into(),
+                cutout: false,
+                sway: Some(PrefabSwaySpec::ClothSail { pin: [0.0, 0.2, 4.0], span_m: 2.6 }),
+            },
+        ],
+    };
+
+    let mut scene = crate::dev::world_box();
+    let mut world = scene.world.clone().unwrap();
+    // Materials: 0=concrete (terrain), 1=stone, 2=wall_white, 3=roof_slate, 4=timber, 5=hull_red, 6=trim, 7=deck, 8=sail
+    world.materials = vec![
+        MaterialSpec::plain("concrete", 2400.0, "#888888"),
+        MaterialSpec::plain("stone", 2500.0, "#7a7a78"),
+        MaterialSpec::plain("wall_white", 1900.0, "#e8e4dc"),
+        MaterialSpec::plain("roof_slate", 2200.0, "#4a525e"),
+        MaterialSpec::plain("timber", 650.0, "#6d4c33"),
+        MaterialSpec::plain("hull_red", 720.0, "#8c2d2d"),
+        MaterialSpec::plain("trim", 680.0, "#a87e4b"),
+        MaterialSpec::plain("deck", 640.0, "#b89b6a"),
+        MaterialSpec::plain("sail", 240.0, "#f2efe9"),
+    ];
+    world.pieces.clear();
+    world.pitch = 0.25;
+    world.supersample = 1;
+    // Terrain slope: z = 5.0 at (0, 0) (via Const(5.0)) so `ground_offset_m` snaps deterministically.
+    world.recipe = Some(RecipeSpec {
+        version: cav_core::recipe::RECIPE_VERSION,
+        seed: 101,
+        layers: vec![LayerSpec::HeightField {
+            material: 0,
+            lo: [-32.0, -32.0],
+            hi: [32.0, 32.0],
+            bottom: -4.0,
+            height: ExprSpec::Const(5.0),
+        }],
+    });
+    world.prefabs.insert("sloop".into(), boat_prefab);
+    world.instances = vec![
+        WorldInstanceSpec {
+            label: "cottage_on_seam".into(),
+            prefab: "test_cottage".into(),
+            position: [0.0, 0.0, 0.0], // Straddles x = 0 chunk boundary!
+            ground_offset_m: Some(0.0),
+            yaw_deg: 90.0,
+            scale: 1.0,
+            palette: BTreeMap::from([
+                ("wall".into(), "wall_white".into()),
+                ("roof".into(), "roof_slate".into()),
+            ]),
+        },
+        WorldInstanceSpec {
+            label: "moored_sloop".into(),
+            prefab: "sloop".into(),
+            position: [12.0, 4.0, 4.8],
+            ground_offset_m: None,
+            yaw_deg: 45.0,
+            scale: 1.0,
+            palette: BTreeMap::from([("hull".into(), "hull_red".into())]),
+        },
+    ];
+    scene.world = Some(world.clone());
+    scene.validate().expect("scene with prefabs validates");
+
+    // Round-trip SceneSpec RON + schema unit audit.
+    let ron_text = scene.to_ron();
+    let ron_back = SceneSpec::from_ron(&ron_text).expect("scene RON round-trip");
+    assert_eq!(ron_back, scene);
+    assert_eq!(crate::paths::fields_without_a_unit(&SceneSpec::schema()), Vec::<String>::new());
+    assert_eq!(
+        crate::paths::fields_without_a_unit(
+            &serde_json::to_value(schemars::schema_for!(PrefabSpec)).unwrap()
+        ),
+        Vec::<String>::new()
+    );
+
+    let compiled_world = crate::world::World::new(&world);
+    let idx = compiled_world.prefab_index().expect("prefab index built");
+    assert_eq!(idx.instances().len(), 2);
+
+    // Cottage snapped to terrain height z = 5.0 m + 0.0 m; yaw = 90 deg CCW moves +Y doorway to -X!
+    assert_eq!(idx.eval_at(Vec3::new(0.0, 0.0, 6.0)), None, "cutout interior must be hollow");
+    assert_eq!(idx.eval_at(Vec3::new(-2.2, 0.0, 6.0)), None, "yaw-rotated doorway cutout on -X must be open");
+    assert_eq!(
+        idx.eval_at(Vec3::new(2.25, 0.0, 6.0)).map(|(m, _)| m),
+        Some(2),
+        "back wall uses palette override wall_white (material 2)"
+    );
+    // Hanging porch rope sway weight at yaw = 90 deg: local (0, 2.75, z) -> world (-2.75, 0.0, 5.0 + z).
+    let rope_sway =
+        compiled_world.sway_weight_at(-2.75, 0.0, 7.3).expect("hanging porch rope exposes sway weight");
+    assert!(rope_sway > 0.5 && rope_sway <= 1.0, "unexpected rope sway {rope_sway}");
+
+    // Boat sail sway weight at (12, 4, 4.8 + 2.8) rotated 45 deg.
+    let sail_sway = compiled_world
+        .sway_weight_at(
+            12.0 + 0.8 * std::f64::consts::FRAC_1_SQRT_2,
+            4.0 - 0.8 * std::f64::consts::FRAC_1_SQRT_2,
+            7.6,
+        )
+        .expect("sail exposes sway weight");
+    assert!(sail_sway > 0.1 && sail_sway <= 1.0, "unexpected sail sway {sail_sway}");
+
+    // Chunk-boundary determinism on straddling cottage (`x = 0` seam between chunk `(-1, 0, 0)` and `(0, 0, 0)`).
+    let left = compiled_world.chunk(ChunkKey::new(-1, 0, 0)).unwrap().expect("left seam chunk");
+    let right = compiled_world.chunk(ChunkKey::new(0, 0, 0)).unwrap().expect("right seam chunk");
+    let (lc, lm) = left.expand();
+    let (rc, rm) = right.expand();
+    let mut wall_voxels = 0usize;
+    let mut roof_voxels = 0usize;
+    for (&cnt, &mat) in lc.iter().zip(&lm).chain(rc.iter().zip(&rm)) {
+        if cnt > 0 {
+            if mat == 2 {
+                wall_voxels += 1;
+            } else if mat == 3 {
+                roof_voxels += 1;
+            }
+        }
+    }
+    assert!(wall_voxels > 20 && roof_voxels > 20, "wall={wall_voxels}, roof={roof_voxels}");
+    // Verify high face of chunk (-1,0,0) and low face of chunk (0,0,0) both contain wall/roof matter seamlessly.
+    let high_x = (0..32)
+        .flat_map(|z| (0..32).map(move |y| (31u32, y, z)))
+        .filter(|&(x, y, z)| {
+            let i = cav_core::voxel::world::cell_index([x, y, z]);
+            lc[i] > 0 && (lm[i] == 2 || lm[i] == 3)
+        })
+        .count();
+    let low_x = (0..32)
+        .flat_map(|z| (0..32).map(move |y| (0u32, y, z)))
+        .filter(|&(x, y, z)| {
+            let i = cav_core::voxel::world::cell_index([x, y, z]);
+            rc[i] > 0 && (rm[i] == 2 || rm[i] == 3)
+        })
+        .count();
+    assert!(
+        high_x > 10 && low_x > 10,
+        "expected straddling cottage across x=0 seam: high_x={high_x}, low_x={low_x}"
+    );
+}

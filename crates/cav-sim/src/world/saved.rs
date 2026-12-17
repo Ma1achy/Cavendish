@@ -14,6 +14,12 @@
 //! delta_count u32 · delta_count × (key i64×3 · record_len u32 · record)
 //! ```
 //!
+//! `extras_bytes` is empty (`extras_len == 0`) when `stream`, `read`, `lod`, `base` and `pieces`
+//! take their defaults and no material sets [`MaterialSpec::damping`]; otherwise it holds the
+//! fixed `stream`/`read`/`lod`/`base`/`pieces` block followed, when any material carries
+//! [`MaterialSpec::damping`], by the tagged tail `EXTRAS_TAG_DAMPING (1u8) · count u8 · count ×
+//! (material_idx u8 · damping f64)` in strictly ascending `material_idx` order (`TASK-S6-31`).
+//!
 //! Each delta `record` is self-describing by its leading version byte:
 //! - [`cav_core::voxel::packed::CELL_DELTA_VERSION`] (`3`): compact per-cell sparse delta against
 //!   the recipe-generated chunk ([`cav_core::voxel::delta`]), chosen automatically when smaller;
@@ -691,7 +697,7 @@ impl SavedWorld {
             return Err(bad("grid origin or pitch is out of range"));
         }
 
-        let materials = decode_materials(&mut cur, materials_len).map_err(|e| bad(&e))?;
+        let mut materials = decode_materials(&mut cur, materials_len).map_err(|e| bad(&e))?;
         let recipe_len = cur.u32().map_err(|e| bad(&e))? as usize;
         if recipe_len > MAX_WORLD_SPEC_BYTES {
             return Err(bad(&format!("recipe length {recipe_len} exceeds {MAX_WORLD_SPEC_BYTES}")));
@@ -708,7 +714,8 @@ impl SavedWorld {
             return Err(bad(&format!("extras length {extras_len} exceeds {MAX_WORLD_SPEC_BYTES}")));
         }
         let extras_slice = cur.take(extras_len).map_err(|e| bad(&e))?;
-        let (pieces, stream, read, lod, base) = decode_extras(extras_slice).map_err(|e| bad(&e))?;
+        let (pieces, stream, read, lod, base) =
+            decode_extras(extras_slice, &mut materials).map_err(|e| bad(&e))?;
 
         let spec = WorldSpec {
             pitch,
@@ -722,6 +729,8 @@ impl SavedWorld {
             base,
             recipe: Some(recipe_spec),
             hills_frame: [0.0; 2],
+            prefabs: BTreeMap::new(),
+            instances: Vec::new(),
         };
         let mut out = Self::with_cap(spec, cap)?;
 
@@ -1025,17 +1034,24 @@ fn decode_materials(cur: &mut SliceCursor<'_>, count: usize) -> Result<Vec<Mater
             scattering: None,
             loss_factor: None,
             max_tl: None,
+            damping: None,
+            sway: None,
         });
     }
     Ok(out)
 }
 
+const EXTRAS_TAG_DAMPING: u8 = 1;
+
 fn encode_extras(spec: &WorldSpec) -> Vec<u8> {
+    let damp_entries: Vec<(u8, f64)> =
+        spec.materials.iter().enumerate().filter_map(|(i, m)| m.damping.map(|d| (i as u8, d))).collect();
     if spec.pieces.is_empty()
         && spec.stream == StreamSpec::default()
         && spec.read == WorldReadSpec::default()
         && spec.lod == LodSpec::default()
         && spec.base.is_patch()
+        && damp_entries.is_empty()
     {
         return Vec::new();
     }
@@ -1086,12 +1102,21 @@ fn encode_extras(spec: &WorldSpec) -> Vec<u8> {
             }
         }
     }
+    if !damp_entries.is_empty() {
+        out.push(EXTRAS_TAG_DAMPING);
+        out.push(damp_entries.len() as u8);
+        for (idx, d) in damp_entries {
+            out.push(idx);
+            out.extend(d.to_bits().to_le_bytes());
+        }
+    }
     out
 }
 
 #[allow(clippy::type_complexity)]
 fn decode_extras(
     bytes: &[u8],
+    materials: &mut [MaterialSpec],
 ) -> Result<(Vec<PieceSpec>, StreamSpec, WorldReadSpec, LodSpec, BaseSpec), String> {
     if bytes.is_empty() {
         return Ok((
@@ -1154,6 +1179,25 @@ fn decode_extras(
             k => return Err(format!("unknown piece kind tag {k}")),
         };
         pieces.push(PieceSpec { label, material, kind });
+    }
+    if !cur.bytes.is_empty() {
+        let tag = cur.byte()?;
+        if tag != EXTRAS_TAG_DAMPING {
+            return Err("trailing bytes in extras section".into());
+        }
+        let n_damp = usize::from(cur.byte()?);
+        if n_damp == 0 || n_damp > materials.len() || n_damp.saturating_mul(9) > cur.bytes.len() {
+            return Err("invalid material damping table in extras section".into());
+        }
+        let mut prev_idx: Option<usize> = None;
+        for _ in 0..n_damp {
+            let idx = usize::from(cur.byte()?);
+            if idx >= materials.len() || prev_idx.is_some_and(|p| idx <= p) {
+                return Err("material damping index out of order or out of range".into());
+            }
+            materials[idx].damping = Some(cur.f64()?);
+            prev_idx = Some(idx);
+        }
     }
     if !cur.bytes.is_empty() {
         return Err("trailing bytes in extras section".into());

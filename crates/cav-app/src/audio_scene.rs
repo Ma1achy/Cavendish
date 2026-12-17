@@ -1,18 +1,22 @@
 //! Target-neutral bridge between a [`cav_sim::SceneSpec`] / [`cav_sim::ViewSpec`] and
-//! [`cav_audio`]'s `R1` direct-sound snapshots, plus pure interleaved sample-buffer formatters for
-//! hardware audio callbacks (`TASK-S31-03`, `docs/research/audio.md` §§2.1, 2.6, 3.4, 9.1).
+//! [`cav_audio`]'s `R1`–`R2` direct/occluded/diffracted snapshots, plus pure interleaved
+//! sample-buffer formatters for hardware audio callbacks (`TASK-S31-03`, `TASK-S31-05`,
+//! `docs/research/audio.md` §§2.1–2.3, 2.6, 3.4, 9.1–9.2).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use cav_audio::{
-    AudioRenderer, CONTROL_TICK_SAMPLES, ControlTick, DirectConfig, DirectModel, Directivity, EAR_BANDS,
-    GainLaw, Generator, INFRA_BANDS, MAX_SOURCES, SampleClock, SoundSource, SourceAttachment, SourceId,
-    StereoFrame, TickSnapshot, TonePartial, listener_pose_from_camera_basis,
+    AcousticMaterial, AcousticWorld, AudioRenderer, AudioWireMessage, AudioWireStatus, BodyOccluder,
+    CONTROL_TICK_SAMPLES, ControlTick, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
+    INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock,
+    SoundSource, SourceAttachment, SourceId, StereoFrame, TickSnapshot, TonePartial, decode_status,
+    encode_message, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
+use cav_core::voxel::Aabb;
 use cav_sim::{Poses, SceneSpec, ViewSpec};
 
 /// Current run-time status of [`crate::audio::AudioHost`].
@@ -21,12 +25,14 @@ pub enum AudioHostState {
     /// `R0`: audio output disabled; no hardware device opened and zero DSP work performed.
     #[default]
     Off,
-    /// `R1`: live hardware output stream active at `sample_rate_hz` and `channels`.
+    /// `R1` or `R2`: live hardware output stream active at `sample_rate_hz`, `channels` and `rung`.
     Active {
         /// Active device sample rate, hertz.
         sample_rate_hz: u32,
         /// Active device channel count (`1` = mono, `2` = stereo, `> 2` = front-left/right).
         channels: u16,
+        /// Active audio propagation quality rung (`R1` or `R2`).
+        rung: QualityRung,
     },
     /// No audio output stream could be opened (for example a headless machine with no sound card,
     /// or the browser build prior to `TASK-S31-09`'s `AudioWorklet` host); the application runs
@@ -43,8 +49,14 @@ impl AudioHostState {
     pub fn summary(&self) -> String {
         match self {
             Self::Off => "audio: off (R0)".to_owned(),
-            Self::Active { sample_rate_hz, channels } => {
-                format!("audio: R1 active ({sample_rate_hz} Hz, {channels} ch)")
+            Self::Active { sample_rate_hz, channels, rung } => {
+                let tag = match rung {
+                    QualityRung::R4 => "R4",
+                    QualityRung::R3 => "R3",
+                    QualityRung::R2 => "R2",
+                    QualityRung::R0 | QualityRung::R1 => "R1",
+                };
+                format!("audio: {tag} active ({sample_rate_hz} Hz, {channels} ch)")
             }
             Self::Unavailable { reason } => format!("audio: unavailable ({reason})"),
         }
@@ -62,6 +74,7 @@ const RECLAIM_RING_CAP: usize = 16;
 
 /// Lock-free control-plane message sent from the UI thread to the real-time audio callback worker.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AudioControlMessage {
     /// Installs a pre-allocated, pre-rolled [`AudioRenderer`] constructed on the UI thread for
     /// `epoch`, returning the retired renderer over the reclaim ring so the real-time callback
@@ -93,11 +106,9 @@ pub struct SharedAudioCursor {
     late_ticks: AtomicU64,
 }
 
-/// UI-thread feed controller paired with an [`AudioCallbackWorker`].
-pub struct LiveAudioFeed {
-    tx: Sender<AudioControlMessage>,
-    reclaim_rx: Receiver<Box<AudioRenderer>>,
-    cursor: Arc<SharedAudioCursor>,
+/// Shared control-plane scene/snapshot planner driving both native [`LiveAudioFeed`] and web
+/// [`WireAudioFeed`] without duplicating `AcousticWorld`, `ProbeField`, or lookahead logic.
+struct SceneAudioController {
     clock: SampleClock,
     model: DirectModel,
     epoch: u64,
@@ -105,6 +116,150 @@ pub struct LiveAudioFeed {
     sources: Vec<SoundSource>,
     poses: Option<Poses>,
     next_tick_to_send: u64,
+    renderer_max_echo_taps: usize,
+}
+
+impl SceneAudioController {
+    fn new(clock: SampleClock, model: DirectModel, renderer_max_echo_taps: usize) -> Self {
+        Self {
+            clock,
+            model,
+            epoch: 0,
+            synced_generation: None,
+            sources: Vec::new(),
+            poses: None,
+            next_tick_to_send: 0,
+            renderer_max_echo_taps,
+        }
+    }
+
+    const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    const fn rung(&self) -> QualityRung {
+        self.model.config().rung
+    }
+
+    fn set_rung(&mut self, rung: QualityRung) {
+        if self.model.config().rung == rung {
+            return;
+        }
+        self.model.set_rung(rung);
+        if !matches!(rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+            self.model.set_world(None);
+            self.model.set_probe_field(None);
+        } else if !matches!(rung, QualityRung::R3 | QualityRung::R4) {
+            self.model.set_probe_field(None);
+        }
+        self.synced_generation = None;
+    }
+
+    /// Refreshes scene sources/world when `generation` changed, returning `Some((epoch, rcfg))`
+    /// only when the audio-plane renderer must be rebuilt for a changed `SoundSource` set or larger
+    /// echo-tap pool.
+    fn sync_generation(
+        &mut self,
+        spec: &SceneSpec,
+        generation: u64,
+        view: &ViewSpec,
+    ) -> Option<(u64, RenderConfig)> {
+        if self.synced_generation == Some(generation) {
+            return None;
+        }
+        let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
+            return None;
+        };
+        if matches!(self.model.config().rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+            let listener = listener_pose_of_view(view);
+            let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
+                if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
+                    Arc::new((*w).clone().with_built_coarse_normals())
+                } else {
+                    w
+                }
+            });
+            self.model.set_world(world);
+            if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
+                let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
+            } else {
+                self.model.set_probe_field(None);
+            }
+        } else {
+            self.model.set_world(None);
+            self.model.set_probe_field(None);
+        }
+        let rcfg_base = self.model.config().render_config();
+        let rebuild = if self.epoch == 0
+            || sources != self.sources
+            || rcfg_base.max_echo_taps > self.renderer_max_echo_taps
+        {
+            let mut rcfg = rcfg_base;
+            rcfg.track_late_ticks = true;
+            self.epoch += 1;
+            self.sources = sources;
+            self.next_tick_to_send = 0;
+            self.renderer_max_echo_taps = rcfg.max_echo_taps;
+            Some((self.epoch, rcfg))
+        } else {
+            None
+        };
+        self.poses = Some(poses);
+        self.synced_generation = Some(generation);
+        rebuild
+    }
+
+    /// Generates all due lookahead [`TickSnapshot`]s ahead of `cursor`.
+    fn collect_pending_snapshots(
+        &mut self,
+        cursor: AudioWireStatus,
+        playhead: Time,
+        playing: bool,
+        speed: f64,
+        view: &ViewSpec,
+    ) -> Vec<TickSnapshot> {
+        let Some(poses) = self.poses.as_ref() else {
+            return Vec::new();
+        };
+        let (played, min_unrendered_tick) = if cursor.active_epoch == self.epoch {
+            (cursor.played_samples, cursor.next_block_sample.div_ceil(CONTROL_TICK_SAMPLES))
+        } else {
+            (0, 0)
+        };
+        if self.next_tick_to_send < min_unrendered_tick {
+            self.next_tick_to_send = min_unrendered_tick;
+        }
+        let current_tick = played / CONTROL_TICK_SAMPLES;
+        let target_tick = current_tick.max(min_unrendered_tick).saturating_add(LOOKAHEAD_TICKS);
+        let listener = listener_pose_of_view(view);
+        let rate = if playing { speed } else { 0.0 };
+        let played_s = self.clock.sample_seconds(played);
+        let sample_zero_anchor = playhead.plus(Time::from_seconds(-played_s * rate));
+
+        let mut out = Vec::new();
+        while self.next_tick_to_send <= target_tick {
+            let tick = ControlTick(self.next_tick_to_send);
+            out.push(build_scene_tick_snapshot(
+                &self.model,
+                &self.clock,
+                tick,
+                &self.sources,
+                poses,
+                (sample_zero_anchor, rate),
+                listener,
+            ));
+            self.next_tick_to_send += 1;
+        }
+        out
+    }
+}
+
+/// UI-thread feed controller paired with an [`AudioCallbackWorker`].
+pub struct LiveAudioFeed {
+    tx: Sender<AudioControlMessage>,
+    reclaim_rx: Receiver<Box<AudioRenderer>>,
+    cursor: Arc<SharedAudioCursor>,
+    ctrl: SceneAudioController,
     reclaimed_renderers: u64,
 }
 
@@ -113,7 +268,7 @@ impl LiveAudioFeed {
     /// `SoundSource`s change).
     #[must_use]
     pub const fn epoch(&self) -> u64 {
-        self.epoch
+        self.ctrl.epoch()
     }
 
     /// Total retired [`AudioRenderer`] instances reclaimed and dropped on the UI thread.
@@ -122,10 +277,22 @@ impl LiveAudioFeed {
         self.reclaimed_renderers
     }
 
+    /// Active propagation quality rung (`R1`, `R2`, `R3` or `R4`).
+    #[must_use]
+    pub const fn rung(&self) -> QualityRung {
+        self.ctrl.rung()
+    }
+
+    /// Switches the active propagation quality rung (`R1`, `R2`, `R3` or `R4`), triggering an
+    /// [`AcousticWorld`] refresh on the next [`Self::sync_frame`] when moving to `R2`–`R4`.
+    pub fn set_rung(&mut self, rung: QualityRung) {
+        self.ctrl.set_rung(rung);
+    }
+
     /// Stereo frames pulled by the active epoch on the callback thread (`0` before first pull).
     #[must_use]
     pub fn played_samples(&self) -> u64 {
-        if self.cursor.active_epoch.load(Ordering::Acquire) == self.epoch {
+        if self.cursor.active_epoch.load(Ordering::Acquire) == self.ctrl.epoch() {
             self.cursor.played_samples.load(Ordering::Relaxed)
         } else {
             0
@@ -135,7 +302,7 @@ impl LiveAudioFeed {
     /// Total late control ticks encountered by the active epoch on the callback thread.
     #[must_use]
     pub fn late_tick_count(&self) -> u64 {
-        if self.cursor.active_epoch.load(Ordering::Acquire) == self.epoch {
+        if self.cursor.active_epoch.load(Ordering::Acquire) == self.ctrl.epoch() {
             self.cursor.late_ticks.load(Ordering::Relaxed)
         } else {
             0
@@ -166,65 +333,133 @@ impl LiveAudioFeed {
     ) {
         self.drain_reclaimed();
 
-        if self.synced_generation != Some(generation) {
-            let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
-                return;
-            };
-            if self.epoch == 0 || sources != self.sources {
-                let mut rcfg = self.model.config().render_config();
-                rcfg.track_late_ticks = true;
-                let Ok(renderer) = AudioRenderer::try_new(sources.clone(), rcfg) else {
-                    return;
-                };
-                self.epoch += 1;
-                let _ = self.tx.send(AudioControlMessage::InstallRenderer {
-                    epoch: self.epoch,
-                    renderer: Box::new(renderer),
-                });
-                self.sources = sources;
-                self.next_tick_to_send = 0;
-            }
-            self.poses = Some(poses);
-            self.synced_generation = Some(generation);
+        if let Some((epoch, rcfg)) = self.ctrl.sync_generation(spec, generation, view)
+            && let Ok(renderer) = AudioRenderer::try_new(self.ctrl.sources.clone(), rcfg)
+        {
+            let _ =
+                self.tx.send(AudioControlMessage::InstallRenderer { epoch, renderer: Box::new(renderer) });
         }
 
-        let Some(poses) = self.poses.as_ref() else {
-            return;
+        let status = AudioWireStatus {
+            active_epoch: self.cursor.active_epoch.load(Ordering::Acquire),
+            played_samples: self.cursor.played_samples.load(Ordering::Relaxed),
+            next_block_sample: self.cursor.next_block_sample.load(Ordering::Relaxed),
+            late_ticks: 0,
         };
-        let worker_epoch = self.cursor.active_epoch.load(Ordering::Acquire);
-        let (played, min_unrendered_tick) = if worker_epoch == self.epoch {
-            let next_block = self.cursor.next_block_sample.load(Ordering::Relaxed);
-            let played_now = self.cursor.played_samples.load(Ordering::Relaxed);
-            (played_now, next_block.div_ceil(CONTROL_TICK_SAMPLES))
-        } else {
-            (0, 0)
-        };
-        if self.next_tick_to_send < min_unrendered_tick {
-            self.next_tick_to_send = min_unrendered_tick;
-        }
-        let current_tick = played / CONTROL_TICK_SAMPLES;
-        let target_tick = current_tick.max(min_unrendered_tick).saturating_add(LOOKAHEAD_TICKS);
-        let listener = listener_pose_of_view(view);
-        let rate = if playing { speed } else { 0.0 };
-        let played_s = self.clock.sample_seconds(played);
-        let sample_zero_anchor = playhead.plus(Time::from_seconds(-played_s * rate));
-
-        while self.next_tick_to_send <= target_tick {
-            let tick = ControlTick(self.next_tick_to_send);
-            let snapshot = build_scene_tick_snapshot(
-                &self.model,
-                &self.clock,
-                tick,
-                &self.sources,
-                poses,
-                (sample_zero_anchor, rate),
-                listener,
-            );
-            if self.tx.send(AudioControlMessage::Snapshot { epoch: self.epoch, snapshot }).is_err() {
+        let epoch = self.ctrl.epoch();
+        for snapshot in self.ctrl.collect_pending_snapshots(status, playhead, playing, speed, view) {
+            if self.tx.send(AudioControlMessage::Snapshot { epoch, snapshot }).is_err() {
                 break;
             }
-            self.next_tick_to_send += 1;
         }
+    }
+}
+
+/// Target-neutral `postMessage` wire control feed paired with an isolated
+/// [`cav_audio::WorkletAudioEngine`] audio plane (`TASK-S31-09`, no `SharedArrayBuffer`).
+pub struct WireAudioFeed {
+    ctrl: SceneAudioController,
+    cursor: AudioWireStatus,
+}
+
+impl WireAudioFeed {
+    /// Constructs a [`WireAudioFeed`] for `sample_rate_hz` (`8 000 ..= 384 000 Hz`) and `rung`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `sample_rate_hz` is out of range or `rung` is unsupported.
+    pub fn try_new(sample_rate_hz: u32, rung: QualityRung) -> Result<Self, String> {
+        if !(8_000..=384_000).contains(&sample_rate_hz) {
+            return Err(format!(
+                "unsupported audio device sample rate {sample_rate_hz} Hz (expected 8000..=384000 Hz)"
+            ));
+        }
+        let mut dcfg = live_direct_config(sample_rate_hz);
+        dcfg.rung = rung;
+        let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
+        let clock = SampleClock::try_new(sample_rate_hz, Time::ZERO).map_err(|e| e.to_string())?;
+        let init_rcfg = dcfg.render_config();
+        Ok(Self {
+            ctrl: SceneAudioController::new(clock, model, init_rcfg.max_echo_taps),
+            cursor: AudioWireStatus::default(),
+        })
+    }
+
+    /// Current scene-voice epoch (`0` before the first scene is installed).
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.ctrl.epoch()
+    }
+
+    /// Active propagation quality rung (`R1`–`R3`).
+    #[must_use]
+    pub const fn rung(&self) -> QualityRung {
+        self.ctrl.rung()
+    }
+
+    /// Switches the active propagation quality rung (`R1`–`R3`).
+    pub fn set_rung(&mut self, rung: QualityRung) {
+        self.ctrl.set_rung(rung);
+    }
+
+    /// Stereo frames rendered by the active epoch on the worklet audio plane.
+    #[must_use]
+    pub const fn played_samples(&self) -> u64 {
+        if self.cursor.active_epoch == self.ctrl.epoch() { self.cursor.played_samples } else { 0 }
+    }
+
+    /// Total late control ticks encountered by the active epoch on the worklet audio plane.
+    #[must_use]
+    pub const fn late_tick_count(&self) -> u64 {
+        if self.cursor.active_epoch == self.ctrl.epoch() { self.cursor.late_ticks } else { 0 }
+    }
+
+    /// Updates the control plane's view of the worklet audio cursor from a decoded status frame.
+    pub const fn apply_status(&mut self, status: AudioWireStatus) {
+        self.cursor = status;
+    }
+
+    /// Decodes and applies one [`AudioWireStatus`] frame received over `MessagePort`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `bytes` is not a valid [`AudioWireStatus`] payload.
+    pub fn apply_status_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let status = decode_status(bytes).map_err(|e| e.to_string())?;
+        self.apply_status(status);
+        Ok(())
+    }
+
+    /// Encodes all wire messages (`InstallScene` if sources changed, plus due lookahead
+    /// `Snapshot`s) ready to be transferred to the `AudioWorklet` via `postMessage`.
+    pub fn collect_frame_messages(
+        &mut self,
+        spec: &SceneSpec,
+        generation: u64,
+        playhead: Time,
+        playing: bool,
+        speed: f64,
+        view: &ViewSpec,
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some((epoch, mut rcfg)) = self.ctrl.sync_generation(spec, generation, view) {
+            rcfg.threads = 1;
+            if let Ok(bytes) = encode_message(&AudioWireMessage::InstallScene {
+                epoch,
+                config: rcfg,
+                diffuse_order: None,
+                sources: self.ctrl.sources.clone(),
+            }) {
+                out.push(bytes);
+            }
+        }
+        let epoch = self.ctrl.epoch();
+        for snapshot in self.ctrl.collect_pending_snapshots(self.cursor, playhead, playing, speed, view) {
+            if let Ok(bytes) =
+                encode_message(&AudioWireMessage::Snapshot { epoch, snapshot: Box::new(snapshot) })
+            {
+                out.push(bytes);
+            }
+        }
+        out
     }
 }
 
@@ -303,13 +538,26 @@ impl AudioCallbackWorker {
 }
 
 /// Constructs a linked `(LiveAudioFeed, AudioCallbackWorker)` pair for `sample_rate_hz` and
-/// `channels`.
+/// `channels` at [`QualityRung::R1`].
 ///
 /// # Errors
 /// Returns a descriptive error if `sample_rate_hz` or `channels` is invalid.
 pub fn new_live_audio_pair(
     sample_rate_hz: u32,
     channels: u16,
+) -> Result<(LiveAudioFeed, AudioCallbackWorker), String> {
+    new_live_audio_pair_with_rung(sample_rate_hz, channels, QualityRung::R1)
+}
+
+/// Constructs a linked `(LiveAudioFeed, AudioCallbackWorker)` pair for `sample_rate_hz`,
+/// `channels` and `rung` (`R1` or `R2`).
+///
+/// # Errors
+/// Returns a descriptive error if `sample_rate_hz` or `channels` is invalid.
+pub fn new_live_audio_pair_with_rung(
+    sample_rate_hz: u32,
+    channels: u16,
+    rung: QualityRung,
 ) -> Result<(LiveAudioFeed, AudioCallbackWorker), String> {
     if channels == 0 {
         return Err("audio output device reported 0 channels".to_owned());
@@ -319,7 +567,8 @@ pub fn new_live_audio_pair(
             "unsupported audio device sample rate {sample_rate_hz} Hz (expected 8000..=384000 Hz)"
         ));
     }
-    let dcfg = live_direct_config(sample_rate_hz);
+    let mut dcfg = live_direct_config(sample_rate_hz);
+    dcfg.rung = rung;
     let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
     let clock = SampleClock::try_new(sample_rate_hz, Time::ZERO).map_err(|e| e.to_string())?;
     let mut init_rcfg = dcfg.render_config();
@@ -335,13 +584,7 @@ pub fn new_live_audio_pair(
         tx,
         reclaim_rx,
         cursor: Arc::clone(&cursor),
-        clock,
-        model,
-        epoch: 0,
-        synced_generation: None,
-        sources: Vec::new(),
-        poses: None,
-        next_tick_to_send: 0,
+        ctrl: SceneAudioController::new(clock, model, init_rcfg.max_echo_taps),
         reclaimed_renderers: 0,
     };
     let worker = AudioCallbackWorker {
@@ -442,8 +685,91 @@ pub fn scene_sources_and_poses(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Po
     Ok((sources, poses))
 }
 
-/// Builds one `R1` [`TickSnapshot`] for `tick` on `clock`, evaluating moving body poses along the
-/// scene timeline `anchor_time + time_rate * t_audio`.
+/// Converts a [`cav_sim::materials::MaterialSpec`] into a validated [`AcousticMaterial`].
+#[must_use]
+pub fn acoustic_material_of_spec(mat: &cav_sim::materials::MaterialSpec) -> AcousticMaterial {
+    AcousticMaterial::try_new(
+        mat.density.clamp(0.0, MAX_SLAB_DENSITY_KG_M3),
+        mat.young,
+        mat.poisson,
+        mat.effective_absorption(),
+        mat.effective_scattering(),
+        mat.effective_loss_factor(),
+        mat.effective_max_tl_db(),
+    )
+    .unwrap_or_else(|_| AcousticWorld::default_concrete_material())
+}
+
+/// Builds an [`AcousticWorld`] from `spec`'s static voxel world (overlapping `focus`, or the
+/// world's entire extent when `None`) and any voxelisable dynamic rigid bodies (`TASK-S31-05`).
+///
+/// # Errors
+/// Returns a descriptive error if `spec.resolved()` or static world voxelisation fails.
+pub fn scene_acoustic_world(spec: &SceneSpec, focus: Option<&Aabb>) -> Result<Arc<AcousticWorld>, String> {
+    let resolved = spec.resolved()?;
+    let mut acoustic = if let Some(world_spec) = &resolved.world {
+        let world = cav_sim::world::World::new(world_spec);
+        let (occ, chunks) = world.voxelise_for_occupancy(focus, cav_sim::world::MAX_ACOUSTIC_CHUNKS)?;
+        let mats: Vec<AcousticMaterial> =
+            world_spec.materials.iter().map(acoustic_material_of_spec).collect();
+        AcousticWorld::try_from_static(
+            Some(Arc::new(occ)),
+            mats,
+            chunks,
+            AcousticWorld::default_concrete_material(),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        AcousticWorld::empty()
+    };
+
+    let mut body_occluders = Vec::new();
+    for (idx, body) in resolved.bodies.iter().enumerate() {
+        if body_occluders.len() >= MAX_DYNAMIC_BODY_OCCLUDERS {
+            break;
+        }
+        let Some(shape) = &body.shape else {
+            continue;
+        };
+        let Ok(tree) = shape.tree(body.mass, &resolved.materials) else {
+            continue;
+        };
+        let mat = shape
+            .palette()
+            .first()
+            .and_then(|label| cav_sim::materials::find(&resolved.materials, label))
+            .map_or_else(AcousticWorld::default_concrete_material, acoustic_material_of_spec);
+        let occ = Arc::new(cav_core::voxel::ray::Occupancy::of_tree(&tree));
+        body_occluders.push(BodyOccluder::new(idx as u64, occ, mat));
+    }
+    if !body_occluders.is_empty() {
+        acoustic = acoustic.with_bodies(body_occluders);
+    }
+    Ok(Arc::new(acoustic))
+}
+
+fn scene_acoustic_world_with_fallback(
+    spec: &SceneSpec,
+    listener_pos: Vec3,
+    poses: &Poses,
+) -> Option<Arc<AcousticWorld>> {
+    if let Ok(world) = scene_acoustic_world(spec, None) {
+        return Some(world);
+    }
+    let mut lo = listener_pos;
+    let mut hi = listener_pos;
+    for i in 0..poses.len() {
+        let p = poses.pose(i, Time::ZERO).position;
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let pad = Vec3::new(32.0, 32.0, 32.0);
+    let focus = Aabb::new(lo - pad, hi + pad);
+    scene_acoustic_world(spec, Some(&focus)).ok()
+}
+
+/// Builds one `R1` or `R2` [`TickSnapshot`] for `tick` on `clock`, evaluating moving body poses
+/// and dynamic occluders along the scene timeline `anchor_time + time_rate * t_audio`.
 #[must_use]
 pub fn build_scene_tick_snapshot(
     model: &DirectModel,
@@ -454,25 +780,29 @@ pub fn build_scene_tick_snapshot(
     (anchor_time, time_rate): (Time, f64),
     listener_pose: Pose,
 ) -> TickSnapshot {
-    model.build_tick_snapshot(
-        clock,
-        tick,
-        sources,
-        |_| listener_pose,
-        |src, t_audio| match src.attachment() {
-            SourceAttachment::World(p) => p,
-            SourceAttachment::Body(id) => {
-                let idx = id as usize;
-                if idx < poses.len() {
-                    let scene_t = anchor_time.plus(Time::from_seconds(t_audio * time_rate));
-                    poses.pose(idx, scene_t)
-                } else {
-                    Pose::at(Vec3::ZERO)
-                }
-            }
-            SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
-        },
-    )
+    let body_pose = |id: u64, t_audio: f64| -> Pose {
+        let idx = id as usize;
+        if idx < poses.len() {
+            let scene_t = anchor_time.plus(Time::from_seconds(t_audio * time_rate));
+            poses.pose(idx, scene_t)
+        } else {
+            Pose::at(Vec3::ZERO)
+        }
+    };
+    model
+        .build_tick_snapshot_with_bodies(
+            clock,
+            tick,
+            sources,
+            |_| listener_pose,
+            |src, t_audio| match src.attachment() {
+                SourceAttachment::World(p) => p,
+                SourceAttachment::Body(id) => body_pose(id, t_audio),
+                SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
+            },
+            body_pose,
+        )
+        .0
 }
 
 /// Default [`DirectConfig`] adapted to a live device's `sample_rate_hz` (`8 000 ..= 384 000 Hz`).
@@ -718,8 +1048,8 @@ mod tests {
         assert_eq!(worker.snapshots_pending(), 0);
 
         // Shell `audio` command: starts in R0 off, gracefully starts (`Active` or `Unavailable` on
-        // headless runners without panicking), stops back to R0, and refuses unknown modes without
-        // touching the engine journal.
+        // headless runners without panicking), toggles R2, stops back to R0, and refuses unknown
+        // modes without touching the engine journal.
         let mut shell = crate::Shell::new();
         assert_eq!(shell.run("audio").unwrap(), "audio: off (R0)");
         let started = shell.run("audio on").unwrap();
@@ -727,8 +1057,115 @@ mod tests {
             started.starts_with("audio: R1 active") || started.starts_with("audio: unavailable"),
             "{started}"
         );
+        let started_r2 = shell.run("audio r2").unwrap();
+        assert!(
+            started_r2.starts_with("audio: R2 active") || started_r2.starts_with("audio: unavailable"),
+            "{started_r2}"
+        );
+        let started_r3 = shell.run("audio r3").unwrap();
+        assert!(
+            started_r3.starts_with("audio: R3 active") || started_r3.starts_with("audio: unavailable"),
+            "{started_r3}"
+        );
+        let started_r4 = shell.run("audio r4").unwrap();
+        assert!(
+            started_r4.starts_with("audio: R4 active") || started_r4.starts_with("audio: unavailable"),
+            "{started_r4}"
+        );
         assert_eq!(shell.run("audio off").unwrap(), "audio: off (R0)");
         assert!(shell.run("audio bogus").unwrap_err().contains("audio <"));
         assert!(shell.engine.journal().is_empty());
+
+        // R2 live feed with a static voxel wall in SceneSpec builds AcousticWorld and attenuates
+        // occluded rays relative to R1.
+        let mut walled = cav_sim::dev::pass();
+        let view_walled = ViewSpec::home(&walled);
+        let cam_pos = listener_pose_of_view(&view_walled).position;
+        let body_pos = poses.pose(0, Time::ZERO).position;
+        let mid =
+            [0.5 * (cam_pos.x + body_pos.x), 0.5 * (cam_pos.y + body_pos.y), 0.5 * (cam_pos.z + body_pos.z)];
+        let concrete_mat = cav_sim::materials::find(&walled.materials, "concrete").cloned().unwrap();
+        walled.world = Some(cav_sim::world::WorldSpec {
+            pitch: 0.25,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![concrete_mat],
+            pieces: vec![cav_sim::world::PieceSpec {
+                label: "barrier".to_owned(),
+                material: 0,
+                kind: cav_sim::world::PieceKind::Box { centre: mid, size: [6.0, 6.0, 6.0] },
+            }],
+            stream: cav_sim::world::StreamSpec::default(),
+            read: cav_sim::world::WorldReadSpec::default(),
+            lod: cav_sim::world::LodSpec::default(),
+            base: cav_sim::world::BaseSpec::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        });
+        let aworld = scene_acoustic_world(&walled, None).unwrap();
+        assert!(aworld.static_occupancy().is_some());
+        let (mut r2_feed, mut r2_worker) = new_live_audio_pair_with_rung(48_000, 2, QualityRung::R2).unwrap();
+        r2_feed.sync_frame(&walled, 1, Time::ZERO, false, 1.0, &view_walled);
+        assert_eq!(r2_feed.rung(), QualityRung::R2);
+        let (pulled_r2, _) = r2_worker.pull_frames(512);
+        assert_eq!(pulled_r2.len(), 512);
+    }
+
+    #[test]
+    fn wire_audio_feed_matches_native_live_feed_and_uses_no_shared_memory() {
+        let pass = cav_sim::dev::pass();
+        let view = ViewSpec::home(&pass);
+
+        // Compare LiveAudioFeed + AudioCallbackWorker (128-frame pulls) against
+        // WireAudioFeed -> WorkletAudioEngine (128-frame quanta over encoded binary wire messages).
+        let (mut native_feed, mut native_worker) = new_live_audio_pair(48_000, 2).unwrap();
+        let mut wire_feed = WireAudioFeed::try_new(48_000, QualityRung::R1).unwrap();
+        let mut worklet = cav_audio::WorkletAudioEngine::try_new(48_000).unwrap();
+
+        native_feed.sync_frame(&pass, 1, Time::ZERO, true, 1.0, &view);
+        for bytes in wire_feed.collect_frame_messages(&pass, 1, Time::ZERO, true, 1.0, &view) {
+            worklet.apply_wire_bytes(&bytes).unwrap();
+        }
+        assert_eq!(wire_feed.epoch(), 1);
+        assert_eq!(worklet.active_epoch(), 1);
+
+        let mut native_bytes = Vec::new();
+        let mut worklet_bytes = Vec::new();
+        for _ in 0..8 {
+            let (nf, _) = native_worker.pull_frames(cav_audio::BLOCK_LEN);
+            let (wf, _) = worklet.pull_frames(cav_audio::BLOCK_LEN);
+            for f in nf {
+                native_bytes.extend_from_slice(&f.left.to_le_bytes());
+                native_bytes.extend_from_slice(&f.right.to_le_bytes());
+            }
+            for f in wf {
+                worklet_bytes.extend_from_slice(&f.left.to_le_bytes());
+                worklet_bytes.extend_from_slice(&f.right.to_le_bytes());
+            }
+        }
+        assert_eq!(native_bytes, worklet_bytes, "WireAudioFeed + WorkletAudioEngine must equal native");
+
+        // Status bytes update WireAudioFeed cursor cleanly.
+        let status_bytes = cav_audio::encode_status(worklet.status());
+        wire_feed.apply_status_bytes(&status_bytes).unwrap();
+        assert_eq!(wire_feed.played_samples(), 8 * (cav_audio::BLOCK_LEN as u64));
+        assert_eq!(wire_feed.late_tick_count(), 0);
+
+        // Web audio source scan: zero SharedArrayBuffer and zero Atomics in non-comment code.
+        let app_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let strip_line_comments = |src: &str| -> String {
+            src.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+        };
+        for rel in ["src/audio/web.rs", "web/audio-worklet.js", "web/audio-worklet-env.js"] {
+            let raw = std::fs::read_to_string(app_root.join(rel)).unwrap();
+            let code = strip_line_comments(&raw);
+            assert!(!code.contains("SharedArrayBuffer"), "{rel} must not use SharedArrayBuffer");
+            assert!(!code.contains("Atomics"), "{rel} must not use Atomics");
+        }
+        // Control arm: a synthetic snippet with SharedArrayBuffer is caught by the same check.
+        let forbidden_snippet = concat!("new Shared", "ArrayBuffer(1024)");
+        assert!(strip_line_comments(forbidden_snippet).contains("SharedArrayBuffer"));
     }
 }

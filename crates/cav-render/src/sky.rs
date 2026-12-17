@@ -1,12 +1,12 @@
-//! The beauty look's sky dome on uncovered background pixels (`TASK-S21-04`,
-//! `docs/research/voxel-lighting.md` §6, `docs/research/atmosphere.md` §2.1, §4, §8.5, §10):
+//! The beauty look's sky dome and analytic Sun & Moon discs on uncovered background pixels
+//! (`TASK-S21-04`, `TASK-S21-30`, `docs/research/voxel-lighting.md` §6, `docs/research/atmosphere.md`
+//! §§2.1, 4, 5.1, 5.2, 8.5, 10):
 //!
 //! 1. **[`SkyMode::Atmosphere`] (default):** evaluates Hillaire (2020)'s spherical participating
 //!    atmosphere via [`crate::atmosphere::AtmosphereGpu`]'s `200 × 100` `rgba32float`
-//!    [`cav_core::atmosphere::SkyViewLut`], fetched in `sky.wgsl` with explicit `textureLoad`
-//!    `f32` bilinear interpolation (core WebGPU without `float32-filterable`) and multiplied by
-//!    `π` ([`UNIT_WHITE_PER_SR`]) to convert `L / E_sun` (`sr⁻¹`) into the beauty look's
-//!    photometric unit whites (`1.0 = E_sun / π`, `docs/research/atmosphere.md` §2.1).
+//!    [`cav_core::atmosphere::SkyViewLut`] plus analytic Sun and Moon discs dimmed by the
+//!    `256 × 64` `TransmittanceLut`, scaled by `π` ([`UNIT_WHITE_PER_SR`]) into photometric unit
+//!    whites (`1.0 = E_sun / π`, `docs/research/atmosphere.md` §2.1).
 //! 2. **[`SkyMode::Analytic`]:** cheap analytic Rayleigh zenith-to-horizon gradient plus warm
 //!    azimuthal and circumsolar solar glow in linear unit whites ([`AnalyticSky`]), evaluated with
 //!    elementary arithmetic only (`+`, `−`, `×`, `÷`, `sqrt`, `clamp`) so CPU and GPU agree across
@@ -16,18 +16,29 @@
 //! multisampled `"scene"` render pass as a fullscreen triangle at Reversed-Z `ndc_z = 0.0` with
 //! `CompareFunction::Equal` and `depth_write_enabled = false`. Hardware Early-Z shades only the
 //! uncovered MSAA background samples (`depth == 0.0`), keeping 4x-MSAA foreground silhouettes
-//! smooth and leaving `resolved_depth` (`0.0` = sky) untouched.
+//! smooth and leaving `resolved_depth` (`0.0` = sky) untouched. In the HDR route with bloom
+//! active, Sun and Moon discs follow `TASK-S21-20`'s splat rule with a dedicated `sun_glare`
+//! bloom weight.
 //!
 //! **Data-look invariance.** When [`crate::look::ResolvedLook::sky`] is `false` (every data-look
 //! pane, every non-`Shaded` draw style, and any custom shaded look with `sky: false`), neither the
-//! LUT compute passes nor the sky draw runs, zero `AtmosphereGpu` textures are allocated on
-//! data-only renderers, and rendered bytes remain byte-for-byte identical to pre-`TASK-S21-04`.
+//! LUT compute passes nor the sky / splat passes run, zero `AtmosphereGpu` or disc-splat resources
+//! are allocated on data-only renderers, and rendered bytes remain byte-for-byte identical to
+//! pre-`TASK-S21-04`.
 
 use bytemuck::{Pod, Zeroable};
 use cav_core::atmosphere::{
     AerialCamera, Atmosphere, DEFAULT_AERIAL_MAX_DISTANCE_M, SKY_VIEW_HEIGHT, SKY_VIEW_WIDTH, SkyViewLut,
-    altitude_along_ray_f32, horizon_cos_f32, ray_top_distance_f32,
+    TransmittanceLut, altitude_along_ray_f32, horizon_cos_f32, ray_top_distance_f32,
 };
+use cav_core::photometry::{FRAMEBUFFER_CAP, Photometry};
+use cav_core::sky::disc::{
+    EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2, HAPKE_G, HAPKE_T, LIMB_TABLE_LEN, LimbDarkeningTable,
+    MOON_MEAN_ANGULAR_RADIUS_RAD, circle_quad_coverage_and_centroid, circle_quad_limb_coverage,
+    full_moon_toa_radiance, hapke_opposition_b, hapke_scattering_s, jensen_earthshine_w_m2,
+    lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, sun_uniform_radiance,
+};
+use cav_core::sky::{HARD_SWITCH_MINUS_18_SIN, HandoverControl, MoonState, NightSky, SUN_ANGULAR_RADIUS_RAD};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
 
@@ -36,6 +47,7 @@ use crate::atmosphere::AtmosphereGpu;
 use crate::camera::{Camera, scene_camera_altitude};
 use crate::daylight;
 use crate::gpu_time::FrameTiming;
+use crate::hdr::HDR_FORMAT;
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
 /// Conversion factor from `SkyViewLut` radiance `L / E_sun` (`sr⁻¹`) to the beauty look's
@@ -54,10 +66,26 @@ const SKY_DOME_ROW_45: u32 = 85;
 /// `lat_horiz` (`SKY_HORIZ_BLEND` in `sky.wgsl`).
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
-/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` + `sky.wgsl`).
+/// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` +
+/// `clouds_c1.wgsl` + `sky.wgsl`).
 #[must_use]
 pub fn shader_source() -> &'static str {
-    concat!(include_str!("tone.wgsl"), "\n", include_str!("sky.wgsl"))
+    concat!(include_str!("tone.wgsl"), "\n", include_str!("clouds_c1.wgsl"), "\n", include_str!("sky.wgsl"))
+}
+
+/// WGSL source of the HDR Sun & Moon disc bloom-splat and scene-readd passes (`tone.wgsl` +
+/// `clouds_c1.wgsl` + `sky.wgsl` + `sky_disc_splat.wgsl`).
+#[must_use]
+pub const fn splat_shader_source() -> &'static str {
+    concat!(
+        include_str!("tone.wgsl"),
+        "\n",
+        include_str!("clouds_c1.wgsl"),
+        "\n",
+        include_str!("sky.wgsl"),
+        "\n",
+        include_str!("sky_disc_splat.wgsl")
+    )
 }
 
 /// Which sky-dome radiance model [`Sky`] evaluates when [`crate::look::ResolvedLook::sky`] is on.
@@ -145,8 +173,114 @@ impl AnalyticSky {
     }
 }
 
-/// Configuration of the beauty look's sky dome (`Atmosphere` or `Analytic`), shared between the
-/// GPU sky pass and its CPU `f32` twin.
+/// Moon disc configuration and second atmospheric light (`TASK-S21-30`, `atmosphere.md` §5.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoonDisc {
+    /// Whether the Moon disc is rendered on uncovered sky pixels (`false` by default until a
+    /// [`MoonState`] from [`cav_core::sky::SkyClock`] or manual configuration is enabled).
+    pub enabled: bool,
+    /// Unit direction vector from the observer toward the Moon in `(east, north, up)`.
+    pub direction: [f32; 3],
+    /// Apparent angular radius of the lunar disc in radians (`~0.00452` rad).
+    pub angular_radius_rad: f32,
+    /// Geocentric solar elongation in radians `[0, π]` (`0` = new Moon, `π` = full Moon).
+    pub elongation_rad: f32,
+    /// Whether Jensen (2001) Eq. 1 earthshine illuminates the night side (`true` by default; `false`
+    /// serves as a failing control).
+    pub earthshine: bool,
+    /// Whether the Moon drives a second directional light source in [`AtmosphereGpu`] (`SkyViewLut`
+    /// & `AerialPerspectiveLut`, `true` by default).
+    pub atmosphere_light: bool,
+}
+
+impl Default for MoonDisc {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl MoonDisc {
+    /// Disabled Moon disc (`enabled: false`), preserving pre-`TASK-S21-30` output bit for bit.
+    pub const OFF: Self = Self {
+        enabled: false,
+        direction: [0.0, 0.0, -1.0],
+        angular_radius_rad: MOON_MEAN_ANGULAR_RADIUS_RAD as f32,
+        elongation_rad: std::f32::consts::PI,
+        earthshine: true,
+        atmosphere_light: true,
+    };
+
+    /// Constructs an active [`MoonDisc`] directly from [`cav_core::sky::SkyClock::moon`].
+    #[must_use]
+    pub fn from_state(state: &MoonState) -> Self {
+        Self {
+            enabled: true,
+            direction: normalise3(state.position.direction.to_f32()),
+            angular_radius_rad: state.angular_radius_rad as f32,
+            elongation_rad: state.elongation_rad as f32,
+            earthshine: true,
+            atmosphere_light: true,
+        }
+    }
+
+    /// Computes `[E_moon / E_sun; 3]` for driving the Moon as a second directional light in the
+    /// atmosphere (`[0.0; 3]` when disabled or `atmosphere_light == false`).
+    #[must_use]
+    pub fn atmosphere_irradiance_over_sun(&self) -> [f32; 3] {
+        if !(self.enabled && self.atmosphere_light) {
+            return [0.0; 3];
+        }
+        let dummy_state = MoonState {
+            position: cav_core::sky::SkyPosition {
+                direction: cav_core::Vec3::from_array(self.direction.map(f64::from)),
+                altitude_deg: f64::from(self.direction[2]).clamp(-1.0, 1.0).asin().to_degrees(),
+                azimuth_deg: 0.0,
+            },
+            distance_earth_radii: 60.268,
+            angular_radius_rad: f64::from(self.angular_radius_rad),
+            elongation_rad: f64::from(self.elongation_rad),
+            illuminated_fraction: 0.5 * (1.0 - f64::from(self.elongation_rad).cos()),
+            waxing: true,
+        };
+        moon_atmosphere_irradiance_over_sun(&dummy_state, self.earthshine)
+    }
+
+    fn effective_phase_terms(&self) -> (f64, f64, f64, f64) {
+        let phase = (std::f64::consts::PI - f64::from(self.elongation_rad)).clamp(0.0, std::f64::consts::PI);
+        let b = hapke_opposition_b(phase, HAPKE_G);
+        let s = hapke_scattering_s(phase, HAPKE_T);
+        let phi_ls = lommel_seeliger_phase_integral(phase);
+        let earth_term = if self.earthshine {
+            jensen_earthshine_w_m2(phase) / EXTRATERRESTRIAL_SOLAR_IRRADIANCE_W_M2
+        } else {
+            0.0
+        };
+        let bs = b * s;
+        let sphere_mean_factor = 0.5 * bs * phi_ls + earth_term;
+        (phase, bs, earth_term, sphere_mean_factor)
+    }
+}
+
+/// Test-only failing controls for Sun and Moon discs (`TASK-S21-30`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscControl {
+    /// Physical analytic coverage, Neckel–Labs P5 limb darkening, `TransmittanceLut` dimming, and
+    /// HDR splat rule (`sun_glare`).
+    #[default]
+    None,
+    /// Paired failing control (`SD-1`): disables analytic coverage and HDR bloom splatting, using
+    /// pixel-centre raster point sampling (`~330 %` pan flicker on sub-pixel discs).
+    RasterisedNoSplat,
+    /// Paired failing control (`SD-2`): forces a flat `1.0` limb-darkening table (`centre / mean == 1.0`).
+    NoLimbDarkening,
+    /// Paired failing control (`SD-3` / `SD-1` TOA reference): bypasses `TransmittanceLut`
+    /// attenuation (`T = [1, 1, 1]`), eliminating sunset horizon reddening and returning exact
+    /// top-of-atmosphere `(π / Ω) × Ω` flux.
+    NoTransmittance,
+}
+
+/// Configuration of the beauty look's sky dome (`Atmosphere` or `Analytic`) plus Sun and Moon
+/// discs (`TASK-S21-30`), shared between the GPU sky pass and its CPU `f32` twin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sky {
     /// Active sky model (`SkyMode::Atmosphere` by default).
@@ -175,6 +309,26 @@ pub struct Sky {
     /// Shader fault control for `AP-5` (`0` = physical froxel lookup, `1` = mirror horizontal
     /// froxel coordinate `u -> 1 - u` in `aerial.wgsl`).
     pub aerial_fault: u32,
+    /// Whether to draw the analytic Sun disc (`true` by default).
+    pub sun_disc: bool,
+    /// Apparent angular radius of the Sun disc in radians (default [`SUN_ANGULAR_RADIUS_RAD`]).
+    pub sun_angular_radius_rad: f32,
+    /// Whether solar limb darkening is active (`true` by default; `false` or
+    /// [`DiscControl::NoLimbDarkening`] sets `centre / mean = 1.0`).
+    pub limb_darkening: bool,
+    /// Three-channel solar limb-darkening table (`LimbDarkeningTable::neckel_labs_p5()` by default).
+    pub limb_table: LimbDarkeningTable,
+    /// Photometric scale (`Photometry::DEFAULT`: `1.0` unit white = `1e5 lx`).
+    pub photometry: Photometry,
+    /// Moon disc configuration and second directional atmosphere light (`MoonDisc::OFF` by default).
+    pub moon: MoonDisc,
+    /// Test-only disc control (`DiscControl::None` by default).
+    pub disc_control: DiscControl,
+    /// Night-sky emission background components (`NightSky::JENSEN_2001` by default,
+    /// `atmosphere.md` §5.4).
+    pub night_sky: NightSky,
+    /// Test-only twilight-to-night handover control (`HandoverControl::None` continuous by default).
+    pub handover_control: HandoverControl,
 }
 
 impl Default for Sky {
@@ -189,6 +343,15 @@ impl Default for Sky {
             ground_bounce: true,
             fault: 0,
             aerial_fault: 0,
+            sun_disc: true,
+            sun_angular_radius_rad: SUN_ANGULAR_RADIUS_RAD as f32,
+            limb_darkening: true,
+            limb_table: LimbDarkeningTable::neckel_labs_p5(),
+            photometry: Photometry::DEFAULT,
+            moon: MoonDisc::OFF,
+            disc_control: DiscControl::None,
+            night_sky: NightSky::JENSEN_2001,
+            handover_control: HandoverControl::None,
         }
     }
 }
@@ -237,21 +400,288 @@ impl Sky {
         direction: [f32; 3],
         sun_direction: [f32; 3],
     ) -> [f32; 3] {
+        self.sample_linear_with_luts(atm, sky_view, None, observer_height_m, direction, sun_direction)
+    }
+
+    /// [`Self::sample_linear_with_atmosphere`] with an explicit [`TransmittanceLut`] for exact
+    /// Sun & Moon disc dimming (exact point-sampled twin of `sky.wgsl`).
+    #[must_use]
+    pub fn sample_linear_with_luts(
+        &self,
+        atm: &Atmosphere,
+        sky_view: Option<&SkyViewLut>,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        direction: [f32; 3],
+        sun_direction: [f32; 3],
+    ) -> [f32; 3] {
+        let sky_rgb =
+            self.sample_sky_only(atm, sky_view, transmittance, observer_height_m, direction, sun_direction);
+        let dir = normalise3(direction);
+        let sun = normalise3(sun_direction);
+        let disc_rgb = self.sample_discs_point_twin(atm, transmittance, observer_height_m, dir, sun);
+        [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
+    }
+
+    /// Evaluates the full pixel sky + analytic Sun & Moon disc radiance (`f32` CPU twin of `fs_sky`
+    /// in `sky.wgsl`) for integer pixel `(px, py)` in `camera`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_pixel_linear_with_luts(
+        &self,
+        atm: &Atmosphere,
+        sky_view: Option<&SkyViewLut>,
+        transmittance: Option<&TransmittanceLut>,
+        camera: &SkyCamera,
+        px: u32,
+        py: u32,
+        sun_direction: [f32; 3],
+    ) -> [f32; 3] {
+        let dir = camera.pixel_ray_with_fault(px, py, self.fault);
+        let sky_rgb =
+            self.sample_sky_only(atm, sky_view, transmittance, camera.observer_height_m, dir, sun_direction);
+        let sun = normalise3(sun_direction);
+        let disc_rgb = self.sample_discs_pixel_twin(atm, transmittance, camera, [px, py], dir, sun);
+        [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
+    }
+
+    fn sample_sky_only(
+        &self,
+        atm: &Atmosphere,
+        sky_view: Option<&SkyViewLut>,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        direction: [f32; 3],
+        sun_direction: [f32; 3],
+    ) -> [f32; 3] {
         match (self.mode, sky_view) {
             (SkyMode::Atmosphere, Some(lut)) => {
                 let scale = self.lut_radiance_scale();
-                let raw = sample_sky_view_lut_twin(
+                let exposure = self.exposure_scale.max(0.0);
+                sample_sky_view_lut_twin(
+                    self,
                     lut,
+                    transmittance,
                     atm,
                     observer_height_m,
                     direction,
                     sun_direction,
-                    self.ground_bounce,
-                );
-                raw.map(|v| v.max(0.0) * scale)
+                    scale,
+                    exposure,
+                )
             }
             _ => self.analytic.sample(direction, sun_direction, self.exposure_scale),
         }
+    }
+
+    fn sky_transmittance_raw(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        mu: f32,
+    ) -> [f32; 3] {
+        if self.mode != SkyMode::Atmosphere {
+            return [1.0; 3];
+        }
+        if let Some(lut) = transmittance {
+            let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+            let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+            return lut.sample(atm, h0, mu);
+        }
+        let ground_r = atm.ground_radius_m as f32;
+        let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+        let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+        if mu < horizon_cos_f32(ground_r, h0) {
+            return [0.0; 3];
+        }
+        let ray_len = ray_top_distance_f32(ground_r, atm.top_radius_m as f32, h0, mu);
+        const STEPS: u32 = 32;
+        let dt = ray_len / STEPS as f32;
+        let mut tau = [0.0_f32; 3];
+        for s in 0..STEPS {
+            let t = (s as f32 + 0.5) * dt;
+            let h = altitude_along_ray_f32(ground_r, h0, mu, t);
+            let ext = atm.extinction_at_m(f64::from(h));
+            for c in 0..3 {
+                tau[c] += (ext[c] as f32) * dt;
+            }
+        }
+        [(-tau[0]).exp(), (-tau[1]).exp(), (-tau[2]).exp()]
+    }
+
+    fn effective_transmittance(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        mu: f32,
+    ) -> [f32; 3] {
+        if self.mode != SkyMode::Atmosphere || self.disc_control == DiscControl::NoTransmittance {
+            return [1.0; 3];
+        }
+        self.sky_transmittance_raw(atm, transmittance, observer_height_m, mu)
+    }
+
+    fn effective_limb_enabled(&self) -> bool {
+        self.limb_darkening && self.disc_control != DiscControl::NoLimbDarkening
+    }
+
+    fn effective_sun_uniform_radiance(&self) -> f32 {
+        let r_rad = f64::from(self.sun_angular_radius_rad.max(1.0e-7));
+        (sun_uniform_radiance(self.photometry, r_rad) as f32) * self.exposure_scale.max(0.0)
+    }
+
+    fn sample_discs_point_twin(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        observer_height_m: f32,
+        dir: [f32; 3],
+        sun: [f32; 3],
+    ) -> [f32; 3] {
+        let mut out = [0.0_f32; 3];
+        let mut sun_cov = 0.0_f32;
+        if self.sun_disc && self.sun_angular_radius_rad > 0.0 {
+            let dot_s = dot3(dir, sun).clamp(-1.0, 1.0);
+            let ang = dot_s.acos();
+            if ang <= self.sun_angular_radius_rad {
+                sun_cov = 1.0;
+                let sin_r = self.sun_angular_radius_rad.sin().max(1.0e-7);
+                let sin_a = ang.sin();
+                let r = (sin_a / sin_r).clamp(0.0, 1.0);
+                let mu = (1.0 - r * r).max(0.0).sqrt();
+                let limb = if self.effective_limb_enabled() { self.limb_table.sample(mu) } else { [1.0; 3] };
+                let t = self.effective_transmittance(atm, transmittance, observer_height_m, dir[2]);
+                let base = self.effective_sun_uniform_radiance();
+                for c in 0..3 {
+                    out[c] += t[c] * limb[c] * base;
+                }
+            }
+        }
+        if self.moon.enabled && self.moon.angular_radius_rad > 0.0 {
+            let moon_dir = normalise3(self.moon.direction);
+            let dot_m = dot3(dir, moon_dir).clamp(-1.0, 1.0);
+            let ang = dot_m.acos();
+            if ang <= self.moon.angular_radius_rad {
+                let (u, v, m) = disc_tangent_basis(moon_dir);
+                let tan_r = self.moon.angular_radius_rad.tan().max(1.0e-7);
+                let w = dot_m.max(1.0e-5);
+                let mut x = dot3(dir, u) / (w * tan_r);
+                let mut y = dot3(dir, v) / (w * tan_r);
+                let r2 = x * x + y * y;
+                if r2 > 1.0 {
+                    let inv = 1.0 / r2.sqrt();
+                    x *= inv;
+                    y *= inv;
+                }
+                let z_sph = (1.0 - (x * x + y * y)).max(0.0).sqrt();
+                let normal = normalise3([
+                    x * u[0] + y * v[0] - z_sph * m[0],
+                    x * u[1] + y * v[1] - z_sph * m[1],
+                    x * u[2] + y * v[2] - z_sph * m[2],
+                ]);
+                let cos_i = dot3(normal, sun);
+                let cos_r = z_sph;
+                let (_, bs, earth_term, _) = self.moon.effective_phase_terms();
+                let sun_term =
+                    if cos_i > 0.0 && cos_r > 0.0 { (bs as f32) * (cos_i / (cos_i + cos_r)) } else { 0.0 };
+                let factor = sun_term + earth_term as f32;
+                let t = self.effective_transmittance(atm, transmittance, observer_height_m, dir[2]);
+                let full_toa =
+                    full_moon_toa_radiance(self.photometry).map(|c| c * self.exposure_scale.max(0.0));
+                for c in 0..3 {
+                    out[c] += full_toa[c] * t[c] * factor * (1.0 - sun_cov);
+                }
+            }
+        }
+        out
+    }
+
+    fn sample_discs_pixel_twin(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        camera: &SkyCamera,
+        [px, py]: [u32; 2],
+        ray_c: [f32; 3],
+        sun: [f32; 3],
+    ) -> [f32; 3] {
+        let mut sun_rgb = [0.0_f32; 3];
+        let mut sun_cov = 0.0_f32;
+        if self.sun_disc && self.sun_angular_radius_rad > 0.0 {
+            let (cov, limb_cov) = disc_pixel_sun_limb_twin(
+                camera,
+                px,
+                py,
+                self.fault,
+                self.disc_control == DiscControl::RasterisedNoSplat,
+                self.effective_limb_enabled(),
+                &self.limb_table,
+                ray_c,
+                sun,
+                self.sun_angular_radius_rad,
+            );
+            if cov > 0.0 {
+                sun_cov = cov;
+                let t = self.effective_transmittance(atm, transmittance, camera.observer_height_m, ray_c[2]);
+                let base = self.effective_sun_uniform_radiance();
+                for c in 0..3 {
+                    sun_rgb[c] = t[c] * limb_cov[c] * base;
+                }
+            }
+        }
+
+        let mut moon_rgb = [0.0_f32; 3];
+        if self.moon.enabled && self.moon.angular_radius_rad > 0.0 {
+            let moon_dir = normalise3(self.moon.direction);
+            let res = disc_pixel_coverage_twin(
+                camera,
+                px,
+                py,
+                self.fault,
+                self.disc_control == DiscControl::RasterisedNoSplat,
+                ray_c,
+                moon_dir,
+                self.moon.angular_radius_rad,
+            );
+            if res.cov > 0.0 {
+                let t = self.effective_transmittance(atm, transmittance, camera.observer_height_m, ray_c[2]);
+                let (u, v, m) = disc_tangent_basis(moon_dir);
+                let mut x = res.q_ov[0];
+                let mut y = res.q_ov[1];
+                let r2 = x * x + y * y;
+                if r2 > 1.0 {
+                    let inv = 1.0 / r2.sqrt();
+                    x *= inv;
+                    y *= inv;
+                }
+                let z_sph = (1.0 - (x * x + y * y)).max(0.0).sqrt();
+                let normal = normalise3([
+                    x * u[0] + y * v[0] - z_sph * m[0],
+                    x * u[1] + y * v[1] - z_sph * m[1],
+                    x * u[2] + y * v[2] - z_sph * m[2],
+                ]);
+                let cos_i = dot3(normal, sun);
+                let cos_r = z_sph;
+                let (_, bs, earth_term, sphere_mean) = self.moon.effective_phase_terms();
+                let sun_term =
+                    if cos_i > 0.0 && cos_r > 0.0 { (bs as f32) * (cos_i / (cos_i + cos_r)) } else { 0.0 };
+                let local_factor = sun_term + earth_term as f32;
+                let w_sub = ((res.h_px - 0.5) / 0.5).clamp(0.0, 1.0);
+                let factor = local_factor + (sphere_mean as f32 - local_factor) * w_sub;
+                let full_toa =
+                    full_moon_toa_radiance(self.photometry).map(|c| c * self.exposure_scale.max(0.0));
+                for c in 0..3 {
+                    moon_rgb[c] = full_toa[c] * t[c] * (factor * res.cov);
+                }
+            }
+        }
+        [
+            sun_rgb[0] + moon_rgb[0] * (1.0 - sun_cov),
+            sun_rgb[1] + moon_rgb[1] * (1.0 - sun_cov),
+            sun_rgb[2] + moon_rgb[2] * (1.0 - sun_cov),
+        ]
     }
 
     /// Evaluates finished linear RGB written to the `Rgba8UnormSrgb` framebuffer along `direction`
@@ -395,7 +825,7 @@ impl SkyCamera {
     }
 }
 
-/// 192-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 1376-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -423,7 +853,29 @@ pub struct SkyUniform {
     pub atmo_ext_ground: [f32; 4],
     /// `[r0 (m), dg0 (m²), sin_horiz, ground_bounce (1.0 or 0.0)]`.
     pub atmo_horizon: [f32; 4],
+    /// `[top_r^2 (m²), x_r, d_min (m), d_max (m)]` for `TransmittanceLut` lookup.
+    pub atmo_trans: [f32; 4],
+    /// `[sun_tan_r, sun_uniform_rad, sun_disc_on (0/1), limb_on (0/1)]`.
+    pub sun_disc_params: [f32; 4],
+    /// `[splat_mode_active (0/1), raster_only (0/1), hdr_linear (0/1), no_transmittance (0/1)]`.
+    pub disc_controls: [f32; 4],
+    /// `[moon_dir.x, moon_dir.y, moon_dir.z, moon_tan_r]`.
+    pub moon_dir_tan: [f32; 4],
+    /// `[moon_on (0/1), hapke_b_times_s, earth_term, sphere_mean_factor]`.
+    pub moon_phase: [f32; 4],
+    /// `[full_toa_r, full_toa_g, full_toa_b, 0.0]`.
+    pub moon_full_toa: [f32; 4],
+    /// `[threshold_px, glare_scale, framebuffer_cap, sun_angular_radius_rad]`.
+    pub disc_splat_params: [f32; 4],
+    /// `[moon_angular_radius_rad, moon_light_on (0/1), night_ground_mean_uw, 0.0]`.
+    pub disc_splat_extra: [f32; 4],
+    /// `[airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]`.
+    pub night_sky: [f32; 4],
+    /// `[r, g, b, 0.0]` Neckel–Labs P5 solar limb-darkening table at `μ = i / 64` across `[0, 1]`.
+    pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
 }
+
+const _: () = assert!(size_of::<SkyUniform>() == 86 * 16);
 
 impl SkyUniform {
     /// Lowers `(sky, camera, sun_direction, tone_map)` into the exact `f32` uniform layout read by
@@ -458,11 +910,34 @@ impl SkyUniform {
         tone_map: bool,
         hdr_linear: bool,
     ) -> Self {
+        Self::of_with_atmosphere_route_and_splat(sky, atm, camera, sun_direction, tone_map, hdr_linear, None)
+    }
+
+    /// [`Self::of_with_atmosphere_and_route`] with optional HDR bloom splat parameters
+    /// `Some([threshold_px, glare_scale])`.
+    #[must_use]
+    pub fn of_with_atmosphere_route_and_splat(
+        sky: &Sky,
+        atm: &Atmosphere,
+        camera: &SkyCamera,
+        sun_direction: [f32; 3],
+        tone_map: bool,
+        hdr_linear: bool,
+        splat_params: Option<[f32; 2]>,
+    ) -> Self {
         let ground_r = atm.ground_radius_m as f32;
+        let top_r = atm.top_radius_m as f32;
         let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+        let h_max = ((atm.top_radius_m - atm.ground_radius_m) * (atm.top_radius_m + atm.ground_radius_m))
+            .max(0.0)
+            .sqrt() as f32;
         let h0 = camera.observer_height_m.clamp(0.5, h_atm - 0.5);
         let r0 = ground_r + h0;
         let dg0 = h0 * (2.0 * ground_r + h0);
+        let rho = dg0.max(0.0).sqrt();
+        let x_r = (rho / h_max.max(1.0e-6)).clamp(0.0, 1.0);
+        let d_min = (h_atm - h0).max(0.0);
+        let d_max = rho + h_max;
         let sin_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0);
         let lat_horiz = sin_horiz.asin();
         let sun = normalise3(sun_direction);
@@ -474,6 +949,41 @@ impl SkyUniform {
             SkyMode::Atmosphere => 0.0,
             SkyMode::Analytic => 1.0,
         };
+
+        let sun_r_rad = sky.sun_angular_radius_rad.max(1.0e-7);
+        let sun_tan_r = sun_r_rad.tan();
+        let sun_uniform_rad = sky.effective_sun_uniform_radiance();
+        let sun_disc_on = if sky.sun_disc && sky.sun_angular_radius_rad > 0.0 { 1.0 } else { 0.0 };
+        let limb_on = if sky.effective_limb_enabled() { 1.0 } else { 0.0 };
+
+        let moon_dir = normalise3(sky.moon.direction);
+        let moon_r_rad = sky.moon.angular_radius_rad.max(1.0e-7);
+        let moon_tan_r = moon_r_rad.tan();
+        let moon_on = if sky.moon.enabled && sky.moon.angular_radius_rad > 0.0 { 1.0 } else { 0.0 };
+        let (_, bs, earth_term, sphere_mean) = sky.moon.effective_phase_terms();
+        let full_toa = full_moon_toa_radiance(sky.photometry).map(|c| c * sky.exposure_scale.max(0.0));
+
+        let (threshold_px, glare_scale, splat_active) = match splat_params {
+            Some([thr, glare])
+                if hdr_linear
+                    && sky.disc_control != DiscControl::RasterisedNoSplat
+                    && (sun_disc_on > 0.5 || moon_on > 0.5) =>
+            {
+                (thr, glare, 1.0)
+            }
+            _ => (0.0, 0.0, 0.0),
+        };
+        let raster_only = if sky.disc_control == DiscControl::RasterisedNoSplat { 1.0 } else { 0.0 };
+        let no_trans = if sky.disc_control == DiscControl::NoTransmittance { 1.0 } else { 0.0 };
+
+        let radial =
+            if limb_on > 0.5 { sky.limb_table.radial_flux_table() } else { [[0.5; 3]; LIMB_TABLE_LEN] };
+        let mut limb_table = [[0.0_f32; 4]; LIMB_TABLE_LEN];
+        for (i, dst) in limb_table.iter_mut().enumerate() {
+            let e = radial[i];
+            *dst = [e[0], e[1], e[2], 0.0];
+        }
+
         Self {
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], inv_w],
             cam_right: [camera.right_scaled[0], camera.right_scaled[1], camera.right_scaled[2], inv_h],
@@ -518,6 +1028,26 @@ impl SkyUniform {
             atmo_direct_over_pi: [direct_over_pi[0], direct_over_pi[1], direct_over_pi[2], 0.0],
             atmo_ext_ground: [ext0[0], ext0[1], ext0[2], 0.0],
             atmo_horizon: [r0, dg0, sin_horiz, if sky.ground_bounce { 1.0 } else { 0.0 }],
+            atmo_trans: [top_r * top_r, x_r, d_min, d_max],
+            sun_disc_params: [sun_tan_r, sun_uniform_rad, sun_disc_on, limb_on],
+            disc_controls: [splat_active, raster_only, if hdr_linear { 1.0 } else { 0.0 }, no_trans],
+            moon_dir_tan: [moon_dir[0], moon_dir[1], moon_dir[2], moon_tan_r],
+            moon_phase: [moon_on, bs as f32, earth_term as f32, sphere_mean as f32],
+            moon_full_toa: [full_toa[0], full_toa[1], full_toa[2], 0.0],
+            disc_splat_params: [threshold_px, glare_scale, FRAMEBUFFER_CAP, sky.sun_angular_radius_rad],
+            disc_splat_extra: [
+                sky.moon.angular_radius_rad,
+                if sky.moon.enabled && sky.moon.atmosphere_light { 1.0 } else { 0.0 },
+                sky.night_sky.hemispherical_mean_unit_whites(ground_r, h0, sky.photometry),
+                0.0,
+            ],
+            night_sky: [
+                sky.night_sky.airglow_unit_whites(sky.photometry) as f32,
+                sky.night_sky.broadband_unit_whites(sky.photometry) as f32,
+                sky.night_sky.van_rhijn_ratio_sq(ground_r, h0),
+                if sky.handover_control == HandoverControl::HardSwitchMinus18 { 1.0 } else { 0.0 },
+            ],
+            limb_table,
         }
     }
 }
@@ -526,6 +1056,8 @@ impl SkyUniform {
 #[derive(Debug)]
 pub struct SkyPipelines {
     layout: wgpu::BindGroupLayout,
+    clouds_layout: wgpu::BindGroupLayout,
+    clouds_dummy: crate::clouds::CloudsSkyDummy,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -549,7 +1081,7 @@ impl SkyPipelines {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -559,7 +1091,17 @@ impl SkyPipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -569,9 +1111,11 @@ impl SkyPipelines {
                 },
             ],
         });
+        let clouds_layout = crate::clouds::sky_layout(device);
+        let clouds_dummy = crate::clouds::CloudsSkyDummy::new(gpu, &clouds_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&clouds_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -605,7 +1149,17 @@ impl SkyPipelines {
             multiview_mask: None,
             cache: None,
         });
-        Self { layout, pipeline }
+        Self { layout, clouds_layout, clouds_dummy, pipeline }
+    }
+
+    /// `@group(1)` bind-group layout for C1 clouds (`clouds_c1.wgsl`).
+    #[must_use]
+    pub fn clouds_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.clouds_layout
+    }
+
+    pub(crate) const fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
     }
 }
 
@@ -626,12 +1180,22 @@ struct LutCacheKey {
     include_ground_in_fms: bool,
     observer_height_bits: u32,
     sun_bits: [u32; 3],
+    moon_bits: [u32; 3],
+    moon_irr_bits: [u32; 3],
     atmo_fault: u32,
 }
 
 impl LutCacheKey {
-    fn of(atm: &Atmosphere, observer_height_m: f32, sun_direction: [f32; 3], atmo_fault: u32) -> Self {
+    fn of(
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        atmo_fault: u32,
+    ) -> Self {
         let sun = normalise3(sun_direction);
+        let moon = normalise3(moon_direction);
         Self {
             ground_radius_bits: atm.ground_radius_m.to_bits(),
             top_radius_bits: atm.top_radius_m.to_bits(),
@@ -648,6 +1212,8 @@ impl LutCacheKey {
             include_ground_in_fms: atm.include_ground_in_fms,
             observer_height_bits: observer_height_m.to_bits(),
             sun_bits: sun.map(f32::to_bits),
+            moon_bits: moon.map(f32::to_bits),
+            moon_irr_bits: moon_irradiance_over_sun.map(f32::to_bits),
             atmo_fault,
         }
     }
@@ -685,6 +1251,7 @@ struct SkyAtmosphereState {
     aerial_bind_group: wgpu::BindGroup,
     last_key: Option<LutCacheKey>,
     last_aerial_cam: Option<AerialCamKey>,
+    last_aerial_uniform: Option<AerialUniform>,
     atmo_fault: u32,
 }
 
@@ -694,7 +1261,7 @@ struct SkyAtmosphereState {
 /// bytes of atmosphere lookup tables.
 #[derive(Default)]
 pub struct SkyGpu {
-    /// Sky configuration (`Atmosphere` / `Analytic`, medium, exposure scale and test controls).
+    /// Sky configuration (`Atmosphere` / `Analytic`, medium, exposure scale, discs and test controls).
     pub sky: Sky,
     uniform_state: Option<SkyUniformState>,
     atmosphere_state: Option<SkyAtmosphereState>,
@@ -710,7 +1277,7 @@ impl std::fmt::Debug for SkyGpu {
     }
 }
 
-/// Per-pane camera, solar, fog-density and layer inputs to [`SkyGpu::prepare`].
+/// Per-pane camera, solar, fog-density, splat, atmosphere-override, and layer inputs to [`SkyGpu::prepare`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SkyFrame {
     pub(crate) camera: SkyCamera,
@@ -720,6 +1287,8 @@ pub(crate) struct SkyFrame {
     pub(crate) extra_fog_density: f32,
     pub(crate) draw_sky: bool,
     pub(crate) want_aerial: bool,
+    pub(crate) disc_splat_params: Option<[f32; 2]>,
+    pub(crate) atmosphere_override: Option<Atmosphere>,
 }
 
 impl SkyGpu {
@@ -760,9 +1329,39 @@ impl SkyGpu {
         self.atmosphere_state.as_ref().map(|a| &a.aerial_bind_group)
     }
 
+    /// Most recent `AerialUniform` uploaded for surface aerial perspective when active.
+    #[must_use]
+    pub(crate) fn aerial_uniform(&self) -> Option<AerialUniform> {
+        if self.sky.mode != SkyMode::Atmosphere {
+            return None;
+        }
+        self.atmosphere_state.as_ref().and_then(|a| a.last_aerial_uniform)
+    }
+
+    /// Active `@group(0)` bind group (`sky`, `sky_view_lut`, `transmittance_lut`), if prepared.
+    #[must_use]
+    pub(crate) fn active_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        let u_state = self.uniform_state.as_ref()?;
+        Some(match (self.sky.mode, &self.atmosphere_state) {
+            (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
+            _ => &u_state.analytic_group,
+        })
+    }
+
+    /// Returns `true` if HDR disc bloom splat & re-add should run for `frame`.
+    #[must_use]
+    pub(crate) fn wants_disc_splat(&self, frame: &SkyFrame) -> bool {
+        frame.draw_sky
+            && frame.hdr_linear
+            && frame.disc_splat_params.is_some()
+            && self.sky.disc_control != DiscControl::RasterisedNoSplat
+            && ((self.sky.sun_disc && self.sky.sun_angular_radius_rad > 0.0)
+                || (self.sky.moon.enabled && self.sky.moon.angular_radius_rad > 0.0))
+    }
+
     /// Uploads [`SkyUniform`] / [`AerialUniform`] and, in [`SkyMode::Atmosphere`], encodes the LUT
-    /// compute passes into `encoder` (`4` passes when medium/observer/sun changed, `1` `cs_aerial`
-    /// pass when only the camera frustum rotated and `want_aerial` is on, `0` when cached).
+    /// compute passes into `encoder` (`4` passes when medium/observer/sun/moon changed, `1`
+    /// `cs_aerial` pass when only the camera frustum rotated and `want_aerial` is on, `0` when cached).
     ///
     /// Returns `(compute_passes_encoded, uniform_bytes_uploaded)`.
     pub(crate) fn prepare(
@@ -793,9 +1392,21 @@ impl SkyGpu {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba32Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 },
+            );
+            let ones: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: placeholder_lut.raw(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::bytes_of(&ones),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             );
             let placeholder_view = placeholder_lut.raw().create_view(&wgpu::TextureViewDescriptor::default());
             let analytic_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -807,23 +1418,29 @@ impl SkyGpu {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(&placeholder_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&placeholder_view),
+                    },
                 ],
             });
             self.uniform_state =
                 Some(SkyUniformState { uniform, _placeholder_lut: placeholder_lut, analytic_group });
         }
 
-        let effective_atm = self.sky.atmosphere.with_fog_density(f64::from(frame.extra_fog_density));
+        let base_atm = frame.atmosphere_override.as_ref().unwrap_or(&self.sky.atmosphere);
+        let effective_atm = base_atm.with_fog_density(f64::from(frame.extra_fog_density));
         let u_state = self.uniform_state.as_ref().expect("allocated above");
         let mut bytes_uploaded = 0u64;
         if frame.draw_sky {
-            let u = SkyUniform::of_with_atmosphere_and_route(
+            let u = SkyUniform::of_with_atmosphere_route_and_splat(
                 &self.sky,
                 &effective_atm,
                 &frame.camera,
                 frame.sun_direction,
                 frame.tone_map,
                 frame.hdr_linear,
+                frame.disc_splat_params,
             );
             tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
             bytes_uploaded += size_of::<SkyUniform>() as u64;
@@ -842,6 +1459,10 @@ impl SkyGpu {
                         wgpu::BindGroupEntry {
                             binding: 1,
                             resource: wgpu::BindingResource::TextureView(atmo_gpu.sky_view_view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(atmo_gpu.transmittance_view()),
                         },
                     ],
                 });
@@ -865,25 +1486,32 @@ impl SkyGpu {
                     aerial_bind_group,
                     last_key: None,
                     last_aerial_cam: None,
+                    last_aerial_uniform: None,
                     atmo_fault: 0,
                 });
             }
             let atmo = self.atmosphere_state.as_mut().expect("allocated above");
             let aerial_cam = frame.camera.to_aerial_camera();
+            let moon_dir = normalise3(self.sky.moon.direction);
+            let moon_irr = self.sky.moon.atmosphere_irradiance_over_sun();
             let key = LutCacheKey::of(
                 &effective_atm,
                 frame.camera.observer_height_m,
                 frame.sun_direction,
+                moon_dir,
+                moon_irr,
                 atmo.atmo_fault,
             );
             let cam_key = AerialCamKey::of(&aerial_cam);
             if atmo.last_key != Some(key) {
-                atmo.gpu.rebuild_timed(
+                atmo.gpu.rebuild_timed_with_lights(
                     gpu,
                     encoder,
                     &effective_atm,
                     &aerial_cam,
                     frame.sun_direction,
+                    moon_dir,
+                    moon_irr,
                     Some(timing),
                 );
                 atmo.last_key = Some(key);
@@ -891,12 +1519,14 @@ impl SkyGpu {
                 compute_passes = 4;
                 bytes_uploaded += size_of::<crate::atmosphere::AtmosphereUniform>() as u64;
             } else if frame.want_aerial && atmo.last_aerial_cam != Some(cam_key) {
-                atmo.gpu.rebuild_aerial_only_timed(
+                atmo.gpu.rebuild_aerial_only_timed_with_lights(
                     gpu,
                     encoder,
                     &effective_atm,
                     &aerial_cam,
                     frame.sun_direction,
+                    moon_dir,
+                    moon_irr,
                     Some(timing),
                 );
                 atmo.last_aerial_cam = Some(cam_key);
@@ -913,7 +1543,10 @@ impl SkyGpu {
                     self.sky.aerial_fault,
                 );
                 tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
+                atmo.last_aerial_uniform = Some(au);
                 bytes_uploaded += size_of::<AerialUniform>() as u64;
+            } else {
+                atmo.last_aerial_uniform = None;
             }
         }
 
@@ -921,8 +1554,14 @@ impl SkyGpu {
     }
 
     /// Draws the fullscreen sky triangle at Reversed-Z `depth == 0.0` (`CompareFunction::Equal`)
-    /// into `pass`. Must be called after [`Self::prepare`].
-    pub(crate) fn draw<'a>(&'a self, pipelines: &'a SkyPipelines, pass: &mut wgpu::RenderPass<'a>) {
+    /// into `pass` with an optional C1 clouds `@group(1)` bind group (`pipelines.clouds_dummy`
+    /// when `None`). Must be called after [`Self::prepare`].
+    pub(crate) fn draw_with_clouds(
+        &self,
+        pipelines: &SkyPipelines,
+        pass: &mut wgpu::RenderPass<'_>,
+        clouds_sky: Option<&wgpu::BindGroup>,
+    ) {
         let Some(u_state) = &self.uniform_state else { return };
         let bind_group = match (self.sky.mode, &self.atmosphere_state) {
             (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
@@ -930,7 +1569,348 @@ impl SkyGpu {
         };
         pass.set_pipeline(&pipelines.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        pass.set_bind_group(1, clouds_sky.unwrap_or(&pipelines.clouds_dummy.bind_group), &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+/// 64-byte indirect instance record written by `cs_sky_disc_splat` and consumed by both
+/// `"sky disc bloom splat"` and `"sky disc scene readd"`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct SkyDiscInstance {
+    /// `[i0, j0, footprint_side, fx]`, texel coords in `[0, W) × [0, H)`.
+    pub bloom_box: [f32; 4],
+    /// `[fy, splat_mode, glare_scale, disc_id]`.
+    pub bloom_extra: [f32; 4],
+    /// Uncapped `flux * glare_scale` over uncovered sky pixels.
+    pub flux_rgb: [f32; 4],
+    /// Screen pixel bounding rectangle `[x0, y0, x1_excl, y1_excl]`.
+    pub readd_rect: [f32; 4],
+}
+
+const _: () = assert!(size_of::<SkyDiscInstance>() == 64);
+
+/// Optional HDR Sun & Moon disc splat pass context passed into `HdrPipelines::encode`.
+pub(crate) struct HdrSkyDiscSplatContext<'a> {
+    pub(crate) pipelines: &'a SkyDiscSplatPipelines,
+    pub(crate) state: &'a mut SkyDiscSplatState,
+    pub(crate) sky_bind_group: &'a wgpu::BindGroup,
+    pub(crate) resolved_depth_view: &'a wgpu::TextureView,
+    pub(crate) hdr_depth_view: &'a wgpu::TextureView,
+}
+
+/// Compiled compute & render pipelines for HDR Sun & Moon disc bloom splatting (`sun_glare`) and
+/// core re-addition onto `hdr_targets.scene_view`.
+#[derive(Debug)]
+pub struct SkyDiscSplatPipelines {
+    compute_group1_layout: wgpu::BindGroupLayout,
+    draw_group1_layout: wgpu::BindGroupLayout,
+    compute_pipeline: wgpu::ComputePipeline,
+    bloom_splat_pipeline: wgpu::RenderPipeline,
+    scene_readd_pipeline: wgpu::RenderPipeline,
+}
+
+impl SkyDiscSplatPipelines {
+    /// Compiles `tone.wgsl + sky.wgsl + sky_disc_splat.wgsl` and creates the compute curation,
+    /// additive bloom-splat (`1x Rgba16Float`), and scene-readd (`samples`× `Rgba16Float`,
+    /// `CompareFunction::Equal`) pipelines sharing `sky_layout`.
+    #[must_use]
+    pub fn new(
+        gpu: &Gpu,
+        sky_layout: &wgpu::BindGroupLayout,
+        samples: u32,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sky disc splat"),
+            source: wgpu::ShaderSource::Wgsl(splat_shader_source().into()),
+        });
+
+        let depth_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let storage_rw = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage_ro = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        let compute_group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky disc splat compute"),
+            entries: &[depth_entry(0, wgpu::ShaderStages::COMPUTE), storage_rw(1), storage_rw(2)],
+        });
+        let draw_group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky disc splat draw"),
+            entries: &[
+                depth_entry(0, wgpu::ShaderStages::FRAGMENT),
+                storage_ro(3, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            ],
+        });
+
+        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky disc splat compute"),
+            bind_group_layouts: &[Some(sky_layout), Some(&compute_group1_layout)],
+            immediate_size: 0,
+        });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sky disc splat compute"),
+            layout: Some(&compute_layout),
+            module: &module,
+            entry_point: Some("cs_sky_disc_splat"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky disc splat draw"),
+            bind_group_layouts: &[Some(sky_layout), Some(&draw_group1_layout)],
+            immediate_size: 0,
+        });
+        let additive_keep_alpha = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let bloom_splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky disc bloom splat"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_sky_disc_bloom"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_sky_disc_bloom"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_keep_alpha),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let scene_readd_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky disc scene readd"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_sky_disc_readd"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Equal),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_sky_disc_readd"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            compute_group1_layout,
+            draw_group1_layout,
+            compute_pipeline,
+            bloom_splat_pipeline,
+            scene_readd_pipeline,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        state: &mut SkyDiscSplatState,
+        sky_bind_group: &wgpu::BindGroup,
+        resolved_depth_view: &wgpu::TextureView,
+        resolve_scratch_view: &wgpu::TextureView,
+        hdr_scene_view: &wgpu::TextureView,
+        hdr_depth_view: &wgpu::TextureView,
+        timing: &mut FrameTiming<'_>,
+    ) -> (u64, u64, u64, u64, u64) {
+        state.ensure_allocated(gpu);
+        let instances_buf = state.instances.as_ref().expect("allocated above");
+        let indirect_buf = state.indirect.as_ref().expect("allocated above");
+        let indirect_init: [u32; 4] = [6, 0, 0, 0];
+        tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
+
+        let compute_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky disc splat compute"),
+            layout: &self.compute_group1_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: instances_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
+            ],
+        });
+        let draw_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky disc splat draw"),
+            layout: &self.draw_group1_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
+            ],
+        });
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sky disc splat cull"),
+                timestamp_writes: timing.compute_writes("gpu.sky_disc_splat_cull"),
+            });
+            cpass.set_pipeline(&self.compute_pipeline);
+            cpass.set_bind_group(0, sky_bind_group, &[]);
+            cpass.set_bind_group(1, &compute_bg1, &[]);
+            cpass.dispatch_workgroups(1, 1, 1);
+        }
+
+        {
+            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky disc bloom splat"),
+                timestamp_writes: timing.render_writes("gpu.sky_disc_bloom_splat"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolve_scratch_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            bpass.set_pipeline(&self.bloom_splat_pipeline);
+            bpass.set_bind_group(0, sky_bind_group, &[]);
+            bpass.set_bind_group(1, &draw_bg1, &[]);
+            bpass.draw_indirect(indirect_buf.raw(), 0);
+        }
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky disc scene readd"),
+                timestamp_writes: timing.render_writes("gpu.sky_disc_scene_readd"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: hdr_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                }),
+                ..Default::default()
+            });
+            rpass.set_pipeline(&self.scene_readd_pipeline);
+            rpass.set_bind_group(0, sky_bind_group, &[]);
+            rpass.set_bind_group(1, &draw_bg1, &[]);
+            rpass.draw_indirect(indirect_buf.raw(), 0);
+        }
+
+        (3, 2, 1, 2, 16)
+    }
+}
+
+/// Lazily allocated indirect and instance buffers for [`SkyDiscSplatPipelines`] (`0 B` until an
+/// HDR frame with bloom draws the Sun or Moon disc).
+#[derive(Debug, Default)]
+pub(crate) struct SkyDiscSplatState {
+    instances: Option<TrackedBuffer>,
+    indirect: Option<TrackedBuffer>,
+}
+
+impl SkyDiscSplatState {
+    pub(crate) const fn new() -> Self {
+        Self { instances: None, indirect: None }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.indirect = None;
+        self.instances = None;
+    }
+
+    fn ensure_allocated(&mut self, gpu: &Gpu) {
+        if self.instances.is_some() {
+            return;
+        }
+        cav_prof::count!(work, "gpu.buffers_created", 2);
+        self.instances = Some(tracked::buffer(
+            gpu,
+            K::Other,
+            "sky disc splat instances",
+            (2 * size_of::<SkyDiscInstance>()) as u64,
+            wgpu::BufferUsages::STORAGE,
+        ));
+        self.indirect = Some(tracked::buffer(
+            gpu,
+            K::Indirect,
+            "sky disc splat indirect",
+            16,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+        ));
     }
 }
 
@@ -962,14 +1942,18 @@ fn direct_sun_ground_over_pi(atm: &Atmosphere, sun_direction: [f32; 3]) -> [f32;
 }
 
 /// Exact `f32` CPU twin of `sample_sky_view_lut` in `sky.wgsl` (including the `dir.xy == 0` pole
-/// guard and the below-horizon sunlit/skylit ground bounce + horizon haze blend).
+/// guard, night-sky emission on atmosphere-exiting rays, and the below-horizon ground bounce).
+#[allow(clippy::too_many_arguments)]
 fn sample_sky_view_lut_twin(
+    sky: &Sky,
     lut: &SkyViewLut,
+    transmittance: Option<&TransmittanceLut>,
     atm: &Atmosphere,
     observer_height_m: f32,
     direction: [f32; 3],
     sun_direction: [f32; 3],
-    ground_bounce: bool,
+    lut_scale: f32,
+    exposure_scale: f32,
 ) -> [f32; 3] {
     let d_raw = normalise3(direction);
     let d = if d_raw[0] * d_raw[0] + d_raw[1] * d_raw[1] <= 1.0e-20 {
@@ -977,7 +1961,8 @@ fn sample_sky_view_lut_twin(
     } else {
         d_raw
     };
-    let mut raw_sr = lut.sample(atm, observer_height_m, d);
+    let sun = normalise3(sun_direction);
+    let raw_sr = lut.sample(atm, observer_height_m, d);
 
     let ground_r = atm.ground_radius_m as f32;
     let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
@@ -986,7 +1971,31 @@ fn sample_sky_view_lut_twin(
     let lat_horiz = sin_horiz.asin();
     let lat = d[2].clamp(-1.0, 1.0).asin();
 
-    if lat < lat_horiz && ground_bounce {
+    let (scatter_scale, night_on) = match sky.handover_control {
+        HandoverControl::None => (lut_scale, 1.0_f32),
+        HandoverControl::HardSwitchMinus18 => {
+            if sun[2] > HARD_SWITCH_MINUS_18_SIN {
+                (lut_scale, 0.0)
+            } else {
+                (0.0, 1.0)
+            }
+        }
+    };
+
+    let eval_night = |mu: f32| -> [f32; 3] {
+        if night_on < 0.5 {
+            return [0.0; 3];
+        }
+        let t_atm = sky.sky_transmittance_raw(atm, transmittance, h0, mu);
+        let uw = sky.night_sky.sample_atmo_exit(ground_r, h0, mu, t_atm, sky.photometry);
+        [uw[0] * exposure_scale, uw[1] * exposure_scale, uw[2] * exposure_scale]
+    };
+
+    let mut sky_uw: [f32; 3] = raw_sr.map(|v| v.max(0.0) * scatter_scale);
+    if lat >= lat_horiz {
+        let night_uw = eval_night(d[2].max(sin_horiz));
+        sky_uw = [sky_uw[0] + night_uw[0], sky_uw[1] + night_uw[1], sky_uw[2] + night_uw[2]];
+    } else if sky.ground_bounce {
         let mut az = 0.0_f32;
         if d[0] * d[0] + d[1] * d[1] > 1.0e-20 {
             az = d[0].atan2(d[1]);
@@ -1003,18 +2012,25 @@ fn sample_sky_view_lut_twin(
 
         let h0_tex = at(i0, half_h);
         let h1_tex = at(i0 + 1, half_h);
-        let horiz_sr: [f32; 3] = std::array::from_fn(|c| h0_tex[c] * (1.0 - fx) + h1_tex[c] * fx);
+        let horiz_sr: [f32; 3] = std::array::from_fn(|c| (h0_tex[c] * (1.0 - fx) + h1_tex[c] * fx).max(0.0));
+        let horiz_night = eval_night(sin_horiz);
+        let horiz_uw: [f32; 3] = std::array::from_fn(|c| horiz_sr[c] * scatter_scale + horiz_night[c]);
 
         let d0 = at(0, SKY_DOME_ROW_45);
         let d1 = at(50, SKY_DOME_ROW_45);
         let d2 = at(100, SKY_DOME_ROW_45);
         let d3 = at(150, SKY_DOME_ROW_45);
-        let mean_sky_sr: [f32; 3] = std::array::from_fn(|c| (d0[c] + d1[c] + d2[c] + d3[c]) * 0.25);
+        let mean_sky_sr: [f32; 3] =
+            std::array::from_fn(|c| ((d0[c] + d1[c] + d2[c] + d3[c]) * 0.25).max(0.0));
 
-        let direct_over_pi = direct_sun_ground_over_pi(atm, sun_direction);
+        let direct_over_pi = direct_sun_ground_over_pi(atm, sun);
         let albedo = atm.ground_albedo.map(|v| v as f32);
-        let ground_lit_sr: [f32; 3] =
-            std::array::from_fn(|c| albedo[c] * (direct_over_pi[c] + mean_sky_sr[c]));
+        let night_gnd_uw = sky.night_sky.hemispherical_mean_unit_whites(ground_r, h0, sky.photometry)
+            * exposure_scale
+            * night_on;
+        let ground_lit_uw: [f32; 3] = std::array::from_fn(|c| {
+            albedo[c] * ((direct_over_pi[c] + mean_sky_sr[c]) * scatter_scale + night_gnd_uw)
+        });
 
         let r0 = ground_r + h0;
         let dg0 = h0 * (2.0 * ground_r + h0);
@@ -1023,15 +2039,247 @@ fn sample_sky_view_lut_twin(
         let d_chord = dg0 / (-rmu + disc.sqrt()).max(1.0e-6);
         let ext0 = atm.extinction_at_m(0.0).map(|v| v as f32);
         let t_chord = ext0.map(|e| (-e * d_chord).exp());
-        let chord_sr: [f32; 3] = std::array::from_fn(|c| raw_sr[c] + t_chord[c] * ground_lit_sr[c]);
+        let chord_uw: [f32; 3] = std::array::from_fn(|c| sky_uw[c] + t_chord[c] * ground_lit_uw[c]);
 
         let down = (sin_horiz - d[2]).max(0.0);
         let d2_down = down * down;
         let w_ground = d2_down / (d2_down + SKY_HORIZ_BLEND * SKY_HORIZ_BLEND);
-        raw_sr = std::array::from_fn(|c| horiz_sr[c] * (1.0 - w_ground) + chord_sr[c] * w_ground);
+        sky_uw = std::array::from_fn(|c| horiz_uw[c] * (1.0 - w_ground) + chord_uw[c] * w_ground);
     }
 
-    raw_sr
+    sky_uw.map(|v| v.max(0.0))
+}
+
+fn disc_tangent_basis(centre_dir: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let hint = if centre_dir[2].abs() > 0.99 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let u = normalise3([
+        hint[1] * centre_dir[2] - hint[2] * centre_dir[1],
+        hint[2] * centre_dir[0] - hint[0] * centre_dir[2],
+        hint[0] * centre_dir[1] - hint[1] * centre_dir[0],
+    ]);
+    let v = [
+        centre_dir[1] * u[2] - centre_dir[2] * u[1],
+        centre_dir[2] * u[0] - centre_dir[0] * u[2],
+        centre_dir[0] * u[1] - centre_dir[1] * u[0],
+    ];
+    (u, v, centre_dir)
+}
+
+#[derive(Clone, Copy)]
+struct DiscPixelSample {
+    cov: f32,
+    q_ov: [f32; 2],
+    h_px: f32,
+}
+
+impl DiscPixelSample {
+    const EMPTY: Self = Self { cov: 0.0, q_ov: [0.0, 0.0], h_px: 0.0 };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn disc_pixel_coverage_twin(
+    camera: &SkyCamera,
+    px: u32,
+    py: u32,
+    fault: u32,
+    raster_only: bool,
+    ray_c: [f32; 3],
+    centre_dir: [f32; 3],
+    angular_radius_rad: f32,
+) -> DiscPixelSample {
+    let tan_r = angular_radius_rad.tan();
+    if !tan_r.is_finite() || tan_r <= 0.0 || dot3(ray_c, centre_dir) <= 0.0 {
+        return DiscPixelSample::EMPTY;
+    }
+    let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
+        && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
+
+    if !is_persp {
+        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        if ang <= angular_radius_rad {
+            return DiscPixelSample { cov: 1.0, q_ov: [q_cx, q_cy], h_px: 0.0 };
+        }
+        return DiscPixelSample::EMPTY;
+    }
+
+    let inv_w = 1.0 / (camera.size[0].max(1) as f32);
+    let inv_h = 1.0 / (camera.size[1].max(1) as f32);
+    let r_len = dot3(camera.right_scaled, camera.right_scaled).sqrt();
+    let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
+    let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
+    let bound = 2.0 * tan_r + px_step_bound;
+    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    if dot3(cd, cd) > bound * bound {
+        return DiscPixelSample::EMPTY;
+    }
+
+    let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut corners = [[0.0_f32; 2]; 4];
+    for k in 0..4 {
+        let u = (px as f32 + offsets[k][0]) * inv_w;
+        let v = (py as f32 + offsets[k][1]) * inv_h;
+        let mut sx = 2.0 * u - 1.0;
+        if fault >= 1 {
+            sx = -sx;
+        }
+        let sy = 1.0 - 2.0 * v;
+        let raw_k = [
+            camera.forward[0] + sx * camera.right_scaled[0] + sy * camera.up_scaled[0],
+            camera.forward[1] + sx * camera.right_scaled[1] + sy * camera.up_scaled[1],
+            camera.forward[2] + sx * camera.right_scaled[2] + sy * camera.up_scaled[2],
+        ];
+        let w_k = dot3(raw_k, d_ax);
+        if w_k <= 1.0e-5 {
+            return DiscPixelSample::EMPTY;
+        }
+        corners[k] = [dot3(raw_k, u_ax) / (w_k * tan_r), dot3(raw_k, v_ax) / (w_k * tan_r)];
+    }
+
+    let mut quad_area = 0.0_f32;
+    for k in 0..4 {
+        let a = corners[k];
+        let b = corners[(k + 1) & 3];
+        quad_area += 0.5 * (a[0] * b[1] - a[1] * b[0]);
+    }
+    if quad_area.abs() <= 1.0e-20 {
+        return DiscPixelSample::EMPTY;
+    }
+    let h_px = 0.5 * quad_area.abs().max(1.0e-12).sqrt();
+    if raster_only {
+        return if q_cx * q_cx + q_cy * q_cy <= 1.0 {
+            DiscPixelSample { cov: 1.0, q_ov: [q_cx, q_cy], h_px }
+        } else {
+            DiscPixelSample::EMPTY
+        };
+    }
+    let (cov, q_ov) = circle_quad_coverage_and_centroid(corners, 1.0);
+    if cov <= 0.0 {
+        return DiscPixelSample::EMPTY;
+    }
+    DiscPixelSample { cov, q_ov, h_px }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn disc_pixel_sun_limb_twin(
+    camera: &SkyCamera,
+    px: u32,
+    py: u32,
+    fault: u32,
+    raster_only: bool,
+    limb_on: bool,
+    table: &LimbDarkeningTable,
+    ray_c: [f32; 3],
+    sun_dir: [f32; 3],
+    angular_radius_rad: f32,
+) -> (f32, [f32; 3]) {
+    let tan_r = angular_radius_rad.tan();
+    if !tan_r.is_finite() || tan_r <= 0.0 || dot3(ray_c, sun_dir) <= 0.0 {
+        return (0.0, [0.0; 3]);
+    }
+    let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
+        && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
+
+    if !is_persp {
+        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        if ang <= angular_radius_rad {
+            let r_c = (q_cx * q_cx + q_cy * q_cy).sqrt().clamp(0.0, 1.0);
+            let mu = (1.0 - r_c * r_c).max(0.0).sqrt();
+            let limb = if limb_on { table.sample(mu) } else { [1.0; 3] };
+            return (1.0, limb);
+        }
+        return (0.0, [0.0; 3]);
+    }
+
+    let inv_w = 1.0 / (camera.size[0].max(1) as f32);
+    let inv_h = 1.0 / (camera.size[1].max(1) as f32);
+    let r_len = dot3(camera.right_scaled, camera.right_scaled).sqrt();
+    let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
+    let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
+    let bound = 2.0 * tan_r + px_step_bound;
+    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    if dot3(cd, cd) > bound * bound {
+        return (0.0, [0.0; 3]);
+    }
+
+    let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut corners = [[0.0_f32; 2]; 4];
+    for k in 0..4 {
+        let u = (px as f32 + offsets[k][0]) * inv_w;
+        let v = (py as f32 + offsets[k][1]) * inv_h;
+        let mut sx = 2.0 * u - 1.0;
+        if fault >= 1 {
+            sx = -sx;
+        }
+        let sy = 1.0 - 2.0 * v;
+        let raw_k = [
+            camera.forward[0] + sx * camera.right_scaled[0] + sy * camera.up_scaled[0],
+            camera.forward[1] + sx * camera.right_scaled[1] + sy * camera.up_scaled[1],
+            camera.forward[2] + sx * camera.right_scaled[2] + sy * camera.up_scaled[2],
+        ];
+        let w_k = dot3(raw_k, d_ax);
+        if w_k <= 1.0e-5 {
+            return (0.0, [0.0; 3]);
+        }
+        corners[k] = [dot3(raw_k, u_ax) / (w_k * tan_r), dot3(raw_k, v_ax) / (w_k * tan_r)];
+    }
+
+    if raster_only {
+        let r2_c = q_cx * q_cx + q_cy * q_cy;
+        return if r2_c <= 1.0 {
+            let mu = (1.0 - r2_c).max(0.0).sqrt();
+            let limb = if limb_on { table.sample(mu) } else { [1.0; 3] };
+            (1.0, limb)
+        } else {
+            (0.0, [0.0; 3])
+        };
+    }
+
+    let cov = circle_quad_coverage_and_centroid(corners, 1.0).0;
+    if cov <= 0.0 {
+        return (0.0, [0.0; 3]);
+    }
+    let radial = if limb_on { table.radial_flux_table() } else { [[0.5; 3]; LIMB_TABLE_LEN] };
+    let limb_cov = circle_quad_limb_coverage(corners, 1.0, &radial);
+    (cov, limb_cov)
+}
+
+/// Solid angle (steradians) subtended by perspective pixel `(px, py)` of `camera`.
+#[must_use]
+pub fn pixel_solid_angle_sr(camera: &SkyCamera, px: u32, py: u32) -> f32 {
+    if dot3(camera.right_scaled, camera.right_scaled) <= 0.0 {
+        return 0.0;
+    }
+    let inv_w = 1.0 / (camera.size[0].max(1) as f32);
+    let inv_h = 1.0 / (camera.size[1].max(1) as f32);
+    let ray_at = |dx: f32, dy: f32| {
+        let sx = 2.0 * (px as f32 + dx) * inv_w - 1.0;
+        let sy = 1.0 - 2.0 * (py as f32 + dy) * inv_h;
+        normalise3([
+            camera.forward[0] + sx * camera.right_scaled[0] + sy * camera.up_scaled[0],
+            camera.forward[1] + sx * camera.right_scaled[1] + sy * camera.up_scaled[1],
+            camera.forward[2] + sx * camera.right_scaled[2] + sy * camera.up_scaled[2],
+        ])
+    };
+    let d00 = ray_at(0.0, 0.0);
+    let d10 = ray_at(1.0, 0.0);
+    let d11 = ray_at(1.0, 1.0);
+    let d01 = ray_at(0.0, 1.0);
+    let tri_area = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cr =
+            [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+        0.5 * dot3(cr, cr).sqrt()
+    };
+    tri_area(d00, d10, d11) + tri_area(d00, d11, d01)
 }
 
 #[inline]
@@ -1054,7 +2302,9 @@ fn normalise3(v: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
     use cav_core::Vec3;
-    use cav_core::atmosphere::{AtmosphereLuts, SKY_VIEW_HEIGHT, SKY_VIEW_WIDTH};
+    use cav_core::atmosphere::{
+        AtmosphereLuts, SKY_VIEW_HEIGHT, SKY_VIEW_WIDTH, TRANSMITTANCE_HEIGHT, TRANSMITTANCE_WIDTH,
+    };
     use cav_sim::{DrawStyle, NamedView, Projection, ViewSpec};
 
     fn sun_dir(elev_deg: f32, az_deg: f32) -> [f32; 3] {
@@ -1094,26 +2344,31 @@ mod tests {
                 .and_then(|v| v.trim().trim_end_matches(';').parse::<f32>().ok())
                 .is_some_and(|got| (got - want).abs() < 1.0e-6)
         });
-        let uint_ok =
-            [("SKY_W", SKY_VIEW_WIDTH), ("SKY_H", SKY_VIEW_HEIGHT), ("SKY_DOME_ROW_45", SKY_DOME_ROW_45)]
-                .iter()
-                .all(|(name, want)| {
-                    wgsl.lines()
-                        .find(|l| l.starts_with(&format!("const {name}:")))
-                        .and_then(|l| l.split('=').nth(1))
-                        .and_then(|v| {
-                            v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok()
-                        })
-                        .is_some_and(|got| got == *want)
-                });
+        let uint_ok = [
+            ("SKY_W", SKY_VIEW_WIDTH),
+            ("SKY_H", SKY_VIEW_HEIGHT),
+            ("SKY_DOME_ROW_45", SKY_DOME_ROW_45),
+            ("TRANS_W", TRANSMITTANCE_WIDTH),
+            ("TRANS_H", TRANSMITTANCE_HEIGHT),
+            ("LIMB_N", LIMB_TABLE_LEN as u32),
+        ]
+        .iter()
+        .all(|(name, want)| {
+            wgsl.lines()
+                .find(|l| l.starts_with(&format!("const {name}:")))
+                .and_then(|l| l.split('=').nth(1))
+                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
+                .is_some_and(|got| got == *want)
+        });
         float_ok && uint_ok && wgsl.contains("6.25 * darkest * darkest")
     }
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 12 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 86 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
+        assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));
         assert!(wgsl_constants_agree(wgsl));
 
         // Controls: omitting `tone.wgsl` fails naga, and an edited constant fails the constant check.
@@ -1286,12 +2541,12 @@ mod tests {
         );
 
         // Control (ii): zeroing Rayleigh and Mie scattering collapses `SkyViewLut` to `[0, 0, 0]`,
-        // failing `[0.02, 0.60]`.
+        // failing `[0.02, 0.60]` (when night-sky emission is also turned off).
         let mut vacuum = sky_atmo.atmosphere;
         vacuum.rayleigh_scattering_per_m = [0.0; 3];
         vacuum.mie_scattering_per_m = [0.0; 3];
         let vacuum_luts = AtmosphereLuts::build(&vacuum, &cam, sun);
-        let vacuum_sky = Sky { atmosphere: vacuum, ..sky_atmo };
+        let vacuum_sky = Sky { atmosphere: vacuum, night_sky: NightSky::OFF, ..sky_atmo };
         assert_eq!(
             vacuum_sky.sample_linear(Some(&vacuum_luts.sky_view), h0, [0.0, 0.0, 1.0], sun),
             [0.0, 0.0, 0.0]
@@ -1467,5 +2722,187 @@ mod tests {
         );
         assert!(luma(void_15) < 0.002, "control must collapse to near-black void, got {void_15:?}");
         assert!(cliff > 0.08, "control must step across horizon by > 0.08 unit whites, got {cliff}");
+    }
+
+    #[test]
+    fn sd_cpu_twin_disc_flux_limb_transmittance_and_moon() {
+        // 1. Integrated Sun flux across a perspective frame equals `(pi / Omega) * Omega = pi`
+        //    within 1 % across both sub-pixel (`0.2 px`) and resolved (`8 px`) angular radii,
+        //    both with Neckel-Labs P5 limb darkening ON and OFF (`NoTransmittance` TOA test).
+        let scene = SceneSpec::room();
+        let mut view =
+            ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+        view.yaw = 0.0;
+        view.pitch = -30.0; // looking 30 deg above North horizon (+Y/+Z)
+        let size = [128_u32, 128];
+        let cam = Camera::new(&view, 1.0);
+        let sky_cam = SkyCamera::of(&cam, size, DEFAULT_OBSERVER_HEIGHT_M);
+        let sun = normalise3(sky_cam.forward);
+
+        let fov_px_rad = 2.0 * dot3(sky_cam.up_scaled, sky_cam.up_scaled).sqrt() / size[1] as f32;
+        for diam_px in [0.2_f32, 1.3, 4.0, 8.0, 14.0] {
+            let r_rad = 0.5 * diam_px * fov_px_rad;
+            for limb_on in [true, false] {
+                let sky_cfg = Sky {
+                    mode: SkyMode::Analytic,
+                    analytic: AnalyticSky {
+                        zenith: [0.0; 3],
+                        horizon: [0.0; 3],
+                        solar_glow: [0.0; 3],
+                        ground: [0.0; 3],
+                    },
+                    sun_angular_radius_rad: r_rad,
+                    limb_darkening: limb_on,
+                    disc_control: DiscControl::NoTransmittance,
+                    ..Sky::default()
+                };
+                let mut sum_flux = [0.0_f64; 3];
+                for py in 48..80_u32 {
+                    for px in 48..80_u32 {
+                        let px_rgb = sky_cfg.sample_pixel_linear_with_luts(
+                            &sky_cfg.atmosphere,
+                            None,
+                            None,
+                            &sky_cam,
+                            px,
+                            py,
+                            sun,
+                        );
+                        let omega_px = f64::from(pixel_solid_angle_sr(&sky_cam, px, py));
+                        for c in 0..3 {
+                            sum_flux[c] += f64::from(px_rgb[c]) * omega_px;
+                        }
+                    }
+                }
+                for (c, &f) in sum_flux.iter().enumerate() {
+                    let rel_err = (f - std::f64::consts::PI).abs() / std::f64::consts::PI;
+                    assert!(
+                        rel_err <= 0.01,
+                        "diam={diam_px} px, limb={limb_on}, ch={c}: flux={f:.6} != pi (err={:.3}% > 1%)",
+                        rel_err * 100.0
+                    );
+                }
+            }
+        }
+
+        // 2. Low-elevation sunset disc (`2 deg`): `TransmittanceLut` dims and reddens (`B/R < 0.05`),
+        //    whereas `DiscControl::NoTransmittance` leaves `B/R > 0.5`. Below geometric horizon
+        //    (`-2 deg`) returns `0.0` RGB from disc.
+        let atm = Atmosphere::clear_50km();
+        let luts = AtmosphereLuts::build(&atm, &sky_cam.to_aerial_camera(), sun_dir(2.0, 0.0));
+        let sky_sunset = Sky::default();
+        let disc_sunset = sky_sunset.sample_discs_point_twin(
+            &atm,
+            Some(&luts.transmittance),
+            DEFAULT_OBSERVER_HEIGHT_M,
+            sun_dir(2.0, 0.0),
+            sun_dir(2.0, 0.0),
+        );
+        let br_sunset = disc_sunset[2] / disc_sunset[0];
+        assert!(br_sunset < 0.05, "2 deg sunset disc must be red (B/R={br_sunset:.4} >= 0.05)");
+
+        let sky_no_t = Sky { disc_control: DiscControl::NoTransmittance, ..sky_sunset };
+        let disc_no_t = sky_no_t.sample_discs_point_twin(
+            &atm,
+            Some(&luts.transmittance),
+            DEFAULT_OBSERVER_HEIGHT_M,
+            sun_dir(2.0, 0.0),
+            sun_dir(2.0, 0.0),
+        );
+        assert!(disc_no_t[2] / disc_no_t[0] > 0.5, "control: NoTransmittance must leave B/R > 0.5");
+
+        let disc_below = sky_sunset.sample_discs_point_twin(
+            &atm,
+            Some(&luts.transmittance),
+            DEFAULT_OBSERVER_HEIGHT_M,
+            dir_from_angles(-2.0, 0.0),
+            dir_from_angles(-2.0, 0.0),
+        );
+        assert_eq!(disc_below, [0.0; 3], "below-horizon Sun disc must vanish");
+    }
+
+    #[test]
+    fn tw1_sky_dome_continuous_plus10_to_minus20_and_hard_switch_control() {
+        use cav_core::atmosphere::{MultiScatteringLut, SkyViewLut, TransmittanceLut};
+        use cav_core::photometry::{LUMA, PreExposure};
+
+        let atm = Atmosphere::clear_50km();
+        let trans = TransmittanceLut::build(&atm);
+        let ms = MultiScatteringLut::build(&atm, &trans);
+        let h0 = DEFAULT_OBSERVER_HEIGHT_M;
+        let photometry = Photometry::DEFAULT;
+        let night_sky = NightSky::JENSEN_2001;
+        let no_moon = [0.0, 0.0, -1.0];
+        let luma = |rgb: [f32; 3]| -> f64 {
+            f64::from(rgb[0]) * f64::from(LUMA[0])
+                + f64::from(rgb[1]) * f64::from(LUMA[1])
+                + f64::from(rgb[2]) * f64::from(LUMA[2])
+        };
+
+        // Full 301-step 0.1 deg sweep from +10.0 deg down to -20.0 deg through `Sky`.
+        let mut prev_zen = None::<f64>;
+        let mut worst_step_pct = 0.0_f64;
+        for k in 0..=300_u32 {
+            let elev_deg = 10.0_f32 - 0.1 * k as f32;
+            let sun = sun_dir(elev_deg, 220.0);
+            let sv = SkyViewLut::build_with_lights(&atm, &trans, &ms, h0, sun, no_moon, [0.0; 3]);
+            let e_lux = sv
+                .horizontal_illuminance_lux(&trans, &atm, h0, sun, no_moon, [0.0; 3], &night_sky, photometry);
+            let pre = PreExposure::from_illuminance_lux(e_lux, photometry);
+            let sky = Sky { exposure_scale: pre.scale(), night_sky, ..Sky::default() };
+            let zen_y =
+                luma(sky.sample_linear_with_luts(&atm, Some(&sv), Some(&trans), h0, [0.0, 0.0, 1.0], sun));
+            if let Some(py) = prev_zen {
+                let step_pct = 100.0 * (zen_y - py).abs() / zen_y.max(py);
+                worst_step_pct = worst_step_pct.max(step_pct);
+                assert!(step_pct <= 2.0, "Sky tw1 step at {elev_deg:.1} deg = {step_pct:.3}% > 2%");
+            }
+            prev_zen = Some(zen_y);
+        }
+
+        // Control (`HandoverControl::HardSwitchMinus18`): step across -18.0 deg exceeds 2.0 %.
+        let sun_before = sun_dir(-17.9, 220.0);
+        let sun_after = sun_dir(-18.1, 220.0);
+        let sv_before = SkyViewLut::build(&atm, &trans, &ms, h0, sun_before);
+        let sv_after = SkyViewLut::build(&atm, &trans, &ms, h0, sun_after);
+        let e_before = sv_before.horizontal_illuminance_lux(
+            &trans, &atm, h0, sun_before, no_moon, [0.0; 3], &night_sky, photometry,
+        );
+        let e_after = sv_after.horizontal_illuminance_lux(
+            &trans, &atm, h0, sun_after, no_moon, [0.0; 3], &night_sky, photometry,
+        );
+        let pre_before = PreExposure::from_illuminance_lux(e_before, photometry);
+        let pre_after = PreExposure::from_illuminance_lux(e_after, photometry);
+        let ctrl_before = Sky {
+            exposure_scale: pre_before.scale(),
+            handover_control: HandoverControl::HardSwitchMinus18,
+            ..Sky::default()
+        };
+        let ctrl_after = Sky {
+            exposure_scale: pre_after.scale(),
+            handover_control: HandoverControl::HardSwitchMinus18,
+            ..Sky::default()
+        };
+        let y_b = luma(ctrl_before.sample_linear_with_luts(
+            &atm,
+            Some(&sv_before),
+            Some(&trans),
+            h0,
+            [0.0, 0.0, 1.0],
+            sun_before,
+        ));
+        let y_a = luma(ctrl_after.sample_linear_with_luts(
+            &atm,
+            Some(&sv_after),
+            Some(&trans),
+            h0,
+            [0.0, 0.0, 1.0],
+            sun_after,
+        ));
+        let ctrl_step = 100.0 * (y_a - y_b).abs() / y_a.max(y_b);
+        assert!(ctrl_step > 20.0, "HardSwitchMinus18 must step > 20 %, got {ctrl_step:.2}%");
+        eprintln!(
+            "Sky TW-1 0.1-deg twilight step max={worst_step_pct:.3}%, HardSwitchMinus18={ctrl_step:.2}%"
+        );
     }
 }

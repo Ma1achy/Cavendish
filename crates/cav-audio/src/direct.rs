@@ -11,13 +11,24 @@
 //! - **Portable bit-exact arithmetic**: uses only `+`, `-`, `*`, `/` and `sqrt` of `f64` together
 //!   with [`crate::air::AirMedium`] and [`crate::panning`].
 
+use std::sync::Arc;
+
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AudioError, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, ControlTick,
-    DEFAULT_RAMP_SAMPLES, DelayKind, GainLaw, MAX_DELAY_SAMPLES, MIN_DISTANCE_M, RenderConfig,
-    SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceParams, TickSnapshot,
+    AIR_DENSITY_KG_M3, AcousticWorld, AudibilityConfig, AudibilityItemInput, AudioError, BLOCK_LEN,
+    BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser, ControlTick,
+    DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS, DEFAULT_OCCLUSION_RING_RADIUS_M,
+    DEFAULT_PROBE_SPACING_M, DEFAULT_RAMP_SAMPLES, DelayKind, DiffractionParams, EAR_BANDS, ECHO_FAN_RAYS,
+    EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation, HrtfSet, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS,
+    MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig, ProbeTraceConfig, QualityRung,
+    RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceCutConfig, SourceCutResult,
+    SourceParams, SourceTree, SourceTreeError, TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
+    cull_audibility, default_hrtf_set,
+    echo::{trace_echo_fan, trace_echo_taps_for_source},
+    listener_local_direction,
+    occlusion::trace_occlusion_and_diffraction,
     panning::{
         CENTRE_EAR_GAIN, SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains,
         head_shadow_itd_bias_seconds, lateral_coordinate, woodworth_itd_seconds,
@@ -227,9 +238,12 @@ impl Default for DistanceGainLaw {
     }
 }
 
-/// Configuration for the `R1` direct-sound propagation model ([`DirectModel`]).
+/// Configuration for `R1`–`R2` direct-sound, occlusion and diffraction propagation ([`DirectModel`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectConfig {
+    /// Active audio propagation quality rung (`R0` off, `R1` free-field direct sound, `R2`
+    /// 9-ray occlusion + slab transmission + nearest-edge Fresnel diffraction).
+    pub rung: QualityRung,
     /// Atmospheric medium (temperature, relative humidity, pressure, sound speed).
     pub air: AirMedium,
     /// Binaural Woodworth + head-shadow shelf or stereo equal-power speaker panning.
@@ -244,23 +258,69 @@ pub struct DirectConfig {
     /// Whether to apply ISO 9613-1 per-band air absorption (`true` in production; `false` only for
     /// air-free Doppler or `SA-1` control checks).
     pub enable_air_absorption: bool,
+    /// Perpendicular ring radius for the 8 outer rays of the `R2` 9-ray occlusion bundle, metres
+    /// (`0.15 m` default).
+    pub occlusion_ring_radius_m: f64,
+    /// Whether `R2` evaluates nearest-edge Fresnel diffraction (`true` in production; `false` is
+    /// the `SA-4` geometric-shadow no-diffraction control arm).
+    pub enable_diffraction: bool,
+    /// Control-arm switch (`SA-4`): replaces `v = sqrt(2 N)` with the erroneous `v = sqrt(N)`
+    /// (`false` in production; `true` reproduces the 3 dB deep-shadow error).
+    pub use_sqrt_n_diffraction_control: bool,
     /// Maximum propagation delay supported per voice, samples (`<= MAX_DELAY_SAMPLES`).
     pub max_delay_samples: usize,
     /// Audio sample rate, hertz (`48 000 Hz` default).
     pub sample_rate_hz: u32,
+    /// World-snapped reverberation probe grid spacing in metres (`2.0 m` default, `R3`–`R4`).
+    pub probe_spacing_m: f64,
+    /// Late-reverb wet send multiplier (`1.0` default, `R3`–`R4`).
+    pub reverb_wet_scale: f64,
+    /// Whether `R3`–`R4` casts the 256-ray Fibonacci echo & early-reflection fan (`true` default;
+    /// `false` is the `SA-11` no-fan control arm).
+    pub enable_echo_fan: bool,
+    /// Maximum early-reflection / echo taps emitted per source (`8` default in `R3`, `<=
+    /// MAX_ECHO_TAPS` = `16`).
+    pub max_echo_taps: usize,
+    /// Maximum ray distance for the 256-ray echo fan, metres (`200.0 m` default).
+    pub echo_max_dist_m: f64,
+    /// Minimum reflection tap delay, seconds (`0.0 s` default).
+    pub min_echo_delay_s: f64,
+    /// Flag gating `R4` diffracted early-reflection paths around foreground barriers (`false`
+    /// default; active only when `rung == QualityRung::R4 && enable_r4_diffraction_paths`).
+    pub enable_r4_diffraction_paths: bool,
+    /// Whether fixed-point integer audibility culling (`TASK-S31-08`, `docs/research/audio.md` §7)
+    /// silences sources below threshold / masking floor before `R2`–`R4` ray tracing (`false`
+    /// default).
+    pub enable_audibility_culling: bool,
+    /// Threshold and integer masking-floor configuration used when `enable_audibility_culling` is
+    /// `true`.
+    pub audibility: AudibilityConfig,
 }
 
 impl Default for DirectConfig {
     fn default() -> Self {
         Self {
+            rung: QualityRung::R1,
             air: AirMedium::standard_20c_70rh(),
             spatial_mode: SpatialMode::WoodworthHeadShadow,
             head_radius_m: WOODWORTH_HEAD_RADIUS_M,
             delay_kind: DelayKind::Sinc16,
             distance_law: DistanceGainLaw::default(),
             enable_air_absorption: true,
+            occlusion_ring_radius_m: DEFAULT_OCCLUSION_RING_RADIUS_M,
+            enable_diffraction: true,
+            use_sqrt_n_diffraction_control: false,
             max_delay_samples: 48_000, // 1.0 s (~343 m) default; configurable up to 96 000 (2.0 s)
             sample_rate_hz: SAMPLE_RATE_HZ,
+            probe_spacing_m: DEFAULT_PROBE_SPACING_M,
+            reverb_wet_scale: 1.0,
+            enable_echo_fan: true,
+            max_echo_taps: DEFAULT_ECHO_TAPS,
+            echo_max_dist_m: DEFAULT_ECHO_MAX_DIST_M,
+            min_echo_delay_s: 0.0,
+            enable_r4_diffraction_paths: false,
+            enable_audibility_culling: false,
+            audibility: AudibilityConfig::default(),
         }
     }
 }
@@ -270,11 +330,18 @@ impl DirectConfig {
     ///
     /// # Errors
     /// Returns [`AudioError`] if `sample_rate_hz == 0`, `max_delay_samples > MAX_DELAY_SAMPLES`,
-    /// `head_radius_m` is negative/non-finite, or `distance_law` carries a non-positive/non-finite
-    /// reference scale.
+    /// `head_radius_m` or `occlusion_ring_radius_m` is negative/non-finite, or `distance_law`
+    /// carries a non-positive/non-finite reference scale.
     pub fn validate(&self) -> Result<(), AudioError> {
         if self.sample_rate_hz == 0 {
             return Err(AudioError::InvalidSampleRate { sample_rate_hz: self.sample_rate_hz });
+        }
+        if matches!(self.spatial_mode, SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_))
+            && self.sample_rate_hz != SAMPLE_RATE_HZ
+        {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "HRTF and ambisonic spatialisation require 48 000 Hz sample rate",
+            });
         }
         if self.max_delay_samples > MAX_DELAY_SAMPLES {
             return Err(AudioError::DelayTooLong {
@@ -284,6 +351,51 @@ impl DirectConfig {
         }
         if !(self.head_radius_m.is_finite() && (0.0..=1.0).contains(&self.head_radius_m)) {
             return Err(AudioError::InvalidAirMedium { field: "head_radius_m", value: self.head_radius_m });
+        }
+        if !(self.occlusion_ring_radius_m.is_finite() && (0.0..=10.0).contains(&self.occlusion_ring_radius_m))
+        {
+            return Err(AudioError::InvalidAirMedium {
+                field: "occlusion_ring_radius_m",
+                value: self.occlusion_ring_radius_m,
+            });
+        }
+        if !(self.probe_spacing_m.is_finite() && (0.5..=32.0).contains(&self.probe_spacing_m)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "probe_spacing_m",
+                value: self.probe_spacing_m,
+            });
+        }
+        if !(self.reverb_wet_scale.is_finite() && (0.0..=10.0).contains(&self.reverb_wet_scale)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "reverb_wet_scale",
+                value: self.reverb_wet_scale,
+            });
+        }
+        if self.max_echo_taps > MAX_ECHO_TAPS {
+            return Err(AudioError::InvalidAirMedium {
+                field: "max_echo_taps",
+                value: self.max_echo_taps as f64,
+            });
+        }
+        if !(self.echo_max_dist_m.is_finite() && (0.5..=2_000.0).contains(&self.echo_max_dist_m)) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "echo_max_dist_m",
+                value: self.echo_max_dist_m,
+            });
+        }
+        if !(self.min_echo_delay_s.is_finite() && self.min_echo_delay_s >= 0.0) {
+            return Err(AudioError::InvalidAirMedium {
+                field: "min_echo_delay_s",
+                value: self.min_echo_delay_s,
+            });
+        }
+        if let Err(err) = self.audibility.validate() {
+            return match err {
+                SourceTreeError::InvalidCutConfig { field, value } => {
+                    Err(AudioError::InvalidAirMedium { field, value })
+                }
+                _ => Err(AudioError::InvalidAirMedium { field: "audibility", value: 0.0 }),
+            };
         }
         match self.distance_law {
             DistanceGainLaw::PhysicalPressurePa { full_scale_pa } => {
@@ -311,6 +423,10 @@ impl DirectConfig {
     /// filter and negative-time source pre-rolling enabled).
     #[must_use]
     pub const fn render_config(&self) -> RenderConfig {
+        let max_echo_taps = match self.rung {
+            QualityRung::R3 | QualityRung::R4 => self.max_echo_taps,
+            QualityRung::R0 | QualityRung::R1 | QualityRung::R2 => 0,
+        };
         RenderConfig {
             sample_rate_hz: self.sample_rate_hz,
             ramp_samples: DEFAULT_RAMP_SAMPLES,
@@ -319,25 +435,206 @@ impl DirectConfig {
             track_late_ticks: false,
             band_filter: BandFilterKind::OctaveShelf,
             pre_roll_sources: true,
+            max_echo_taps,
         }
     }
 }
 
-/// Stateless `R1` control-plane evaluator turning world trajectories into per-tick
-/// [`TickSnapshot`]s for [`crate::AudioRenderer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Stateless `R1`–`R4` control-plane evaluator turning world trajectories and voxel occlusion into
+/// per-tick [`TickSnapshot`]s for [`crate::AudioRenderer`].
+#[derive(Clone, Debug)]
 pub struct DirectModel {
     config: DirectConfig,
+    hrtf: Option<Arc<HrtfSet>>,
+    world: Option<Arc<AcousticWorld>>,
+    probe_field: Option<Arc<ProbeField>>,
+    source_tree: Option<Arc<SourceTree>>,
+    diffuse_send: f64,
+}
+
+impl PartialEq for DirectModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.hrtf == other.hrtf
+            && self.diffuse_send == other.diffuse_send
+            && self.world.as_ref().map(Arc::as_ptr) == other.world.as_ref().map(Arc::as_ptr)
+            && self.probe_field.as_ref().map(Arc::as_ptr) == other.probe_field.as_ref().map(Arc::as_ptr)
+            && self.source_tree.as_ref().map(Arc::as_ptr) == other.source_tree.as_ref().map(Arc::as_ptr)
+    }
 }
 
 impl DirectModel {
-    /// Validates `config` and constructs a [`DirectModel`].
+    /// Validates `config` and constructs a [`DirectModel`] (attaching [`default_hrtf_set`] when
+    /// `config.spatial_mode` uses HRTF or ambisonic spatialisation).
     ///
     /// # Errors
     /// Propagates any [`AudioError`] from [`DirectConfig::validate`].
     pub fn try_new(config: DirectConfig) -> Result<Self, AudioError> {
         config.validate()?;
-        Ok(Self { config })
+        let hrtf = match config.spatial_mode {
+            SpatialMode::Hrtf(_) => Some(default_hrtf_set()),
+            SpatialMode::AmbisonicDirect(_) => {
+                let _ = crate::default_ambisonic_decoders();
+                Some(default_hrtf_set())
+            }
+            SpatialMode::WoodworthHeadShadow | SpatialMode::EqualPower | SpatialMode::WoodworthNoShelf => {
+                None
+            }
+        };
+        Ok(Self { config, hrtf, world: None, probe_field: None, source_tree: None, diffuse_send: 0.0 })
+    }
+
+    /// Validates `config` and constructs a [`DirectModel`] bound to an [`AcousticWorld`] for `R2`
+    /// occlusion, transmission and diffraction tracing.
+    ///
+    /// # Errors
+    /// Propagates any [`AudioError`] from [`Self::try_new`].
+    pub fn try_with_world(config: DirectConfig, world: Arc<AcousticWorld>) -> Result<Self, AudioError> {
+        Ok(Self::try_new(config)?.with_world(world))
+    }
+
+    /// Validates `config` and constructs a [`DirectModel`] bound to a caller-supplied `48 000 Hz`
+    /// [`HrtfSet`] (`SA-5` custom / resampled KEMAR or planted-control datasets).
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `config` fails validation, `hrtf.sample_rate_hz() !=
+    /// config.sample_rate_hz`, or `config.spatial_mode` requests an [`crate::AmbisonicOrder`] that
+    /// `hrtf` has too few distinct directions to support.
+    pub fn try_with_hrtf(config: DirectConfig, hrtf: Arc<HrtfSet>) -> Result<Self, AudioError> {
+        config.validate()?;
+        if hrtf.sample_rate_hz() != config.sample_rate_hz {
+            return Err(AudioError::InvalidHrtfDataset {
+                reason: "HrtfSet sample rate does not match DirectConfig sample_rate_hz",
+            });
+        }
+        if let SpatialMode::AmbisonicDirect(order) = config.spatial_mode {
+            crate::AmbisonicDecoder::fit_from_hrtf(&hrtf, order, crate::DEFAULT_SH_RIDGE_LAMBDA)?;
+        }
+        Ok(Self {
+            config,
+            hrtf: Some(hrtf),
+            world: None,
+            probe_field: None,
+            source_tree: None,
+            diffuse_send: 0.0,
+        })
+    }
+
+    /// Attaches or replaces the [`AcousticWorld`] used in [`QualityRung::R2`] and
+    /// [`QualityRung::R3`].
+    #[must_use]
+    pub fn with_world(mut self, world: Arc<AcousticWorld>) -> Self {
+        self.world = Some(world);
+        self
+    }
+
+    /// Replaces or clears the [`AcousticWorld`] in place.
+    pub fn set_world(&mut self, world: Option<Arc<AcousticWorld>>) {
+        self.world = world;
+    }
+
+    /// Attaches or replaces the world-snapped [`ProbeField`] used in [`QualityRung::R3`].
+    #[must_use]
+    pub fn with_probe_field(mut self, field: Arc<ProbeField>) -> Self {
+        self.probe_field = Some(field);
+        self
+    }
+
+    /// Replaces or clears the [`ProbeField`] in place.
+    pub fn set_probe_field(&mut self, field: Option<Arc<ProbeField>>) {
+        self.probe_field = field;
+    }
+
+    /// Attached [`ProbeField`], if any.
+    #[must_use]
+    pub fn probe_field(&self) -> Option<&Arc<ProbeField>> {
+        self.probe_field.as_ref()
+    }
+
+    /// Attaches or replaces the world-snapped [`SourceTree`].
+    #[must_use]
+    pub fn with_source_tree(mut self, tree: Arc<SourceTree>) -> Self {
+        self.source_tree = Some(tree);
+        self
+    }
+
+    /// Replaces or clears the attached [`SourceTree`] in place.
+    pub fn set_source_tree(&mut self, tree: Option<Arc<SourceTree>>) {
+        self.source_tree = tree;
+    }
+
+    /// Attached [`SourceTree`], if any.
+    #[must_use]
+    pub fn source_tree(&self) -> Option<&Arc<SourceTree>> {
+        self.source_tree.as_ref()
+    }
+
+    /// Evaluates the attached [`SourceTree`]'s world-snapped unshadowed cut at `listener_pos`.
+    ///
+    /// # Errors
+    /// Propagates [`SourceTreeError`] if `cut_config` is invalid.
+    pub fn evaluate_source_tree_cut(
+        &self,
+        listener_pos: Vec3,
+        cut_config: &SourceCutConfig,
+    ) -> Result<Option<SourceCutResult>, SourceTreeError> {
+        let Some(tree) = self.source_tree.as_deref() else {
+            return Ok(None);
+        };
+        let air = if self.config.enable_air_absorption { Some(&self.config.air) } else { None };
+        tree.evaluate_cut(listener_pos, cut_config, air, self.config.air.sound_speed_m_s()).map(Some)
+    }
+
+    /// Builds and attaches a [`ProbeField`] over `bounds` from the attached [`AcousticWorld`].
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if the grid spans more than [`crate::MAX_PROBE_GRID_PROBES`].
+    pub fn build_probe_field(
+        &mut self,
+        bounds: &cav_core::voxel::Aabb,
+        threads: usize,
+    ) -> Result<(), AudioError> {
+        let Some(world) = self.world.as_deref() else {
+            self.probe_field = None;
+            return Ok(());
+        };
+        let cfg = ProbeFieldConfig {
+            spacing_m: self.config.probe_spacing_m,
+            origin: Vec3::ZERO,
+            trace: ProbeTraceConfig {
+                threads: threads.max(1),
+                enable_air_absorption: self.config.enable_air_absorption,
+                ..ProbeTraceConfig::default()
+            },
+        };
+        let field = ProbeField::build(world, &self.config.air, cfg, bounds)?;
+        self.probe_field = Some(Arc::new(field));
+        Ok(())
+    }
+
+    /// Switches the active [`QualityRung`] in place.
+    pub const fn set_rung(&mut self, rung: QualityRung) {
+        self.config.rung = rung;
+    }
+
+    /// Sets the linear diffuse-field ambisonic send gain (`>= 0.0`, `0.0` default) stamped onto
+    /// emitted [`BinauralParams`] for `R3` / `SA-7` diffuse-bus rendering.
+    #[must_use]
+    pub fn with_diffuse_send(mut self, diffuse_send: f64) -> Self {
+        self.diffuse_send = if diffuse_send.is_finite() && diffuse_send > 0.0 { diffuse_send } else { 0.0 };
+        self
+    }
+
+    /// Attached [`HrtfSet`], if any.
+    #[must_use]
+    pub fn hrtf(&self) -> Option<&Arc<HrtfSet>> {
+        self.hrtf.as_ref()
+    }
+
+    /// Attached [`AcousticWorld`], if any.
+    #[must_use]
+    pub fn world(&self) -> Option<&Arc<AcousticWorld>> {
+        self.world.as_ref()
     }
 
     /// Active [`DirectConfig`].
@@ -365,7 +662,8 @@ impl DirectModel {
 
     /// Computes one `1 024`-sample [`TickSnapshot`] at `tick` on `clock` for `sources`, evaluating
     /// retarded emission times, Doppler delay derivatives, Woodworth ITDs, `1 / r` distance gains,
-    /// directivity, ISO 9613-1 band absorption, and head-shadow shelf targets.
+    /// directivity, ISO 9613-1 band absorption, head-shadow shelf targets, and (in `R2`) 9-ray
+    /// occlusion, slab transmission and nearest-edge Fresnel diffraction.
     #[must_use]
     pub fn build_tick_snapshot(
         &self,
@@ -375,6 +673,30 @@ impl DirectModel {
         listener_pose_at: impl Fn(f64) -> Pose,
         source_pose_at: impl Fn(&SoundSource, f64) -> Pose,
     ) -> TickSnapshot {
+        self.build_tick_snapshot_with_bodies(
+            clock,
+            tick,
+            sources,
+            listener_pose_at,
+            source_pose_at,
+            |_, _| Pose::at(Vec3::ZERO),
+        )
+        .0
+    }
+
+    /// Like [`Self::build_tick_snapshot`], additionally supplying dynamic [`crate::BodyOccluder`]
+    /// poses `(body_id, t_audio) -> Pose` and returning [`OcclusionStats`] (`SA-3`, `SA-4`,
+    /// measured CPU ray cost).
+    #[must_use]
+    pub fn build_tick_snapshot_with_bodies(
+        &self,
+        clock: &SampleClock,
+        tick: ControlTick,
+        sources: &[SoundSource],
+        listener_pose_at: impl Fn(f64) -> Pose,
+        source_pose_at: impl Fn(&SoundSource, f64) -> Pose,
+        body_pose_at: impl Fn(u64, f64) -> Pose,
+    ) -> (TickSnapshot, OcclusionStats) {
         let sr = f64::from(self.config.sample_rate_hz);
         let c = self.config.air.sound_speed_m_s();
         let max_delay_f = self.config.max_delay_samples as f64;
@@ -397,8 +719,115 @@ impl DirectModel {
             listener_vels[k] = (p_plus - p_minus) * (0.5 / VELOCITY_FD_STEP_S);
         }
 
+        let mut total_stats = OcclusionStats::default();
         let mut source_params = Vec::with_capacity(sources.len());
-        for src in sources {
+
+        if self.config.rung == QualityRung::R0 {
+            for src in sources {
+                let mut p = SourceParams::unity(src.id());
+                p.gain = 0.0;
+                source_params.push(p);
+            }
+            return (
+                TickSnapshot {
+                    tick,
+                    listener_pose,
+                    sources: source_params,
+                    events: Vec::new(),
+                    reverb: None,
+                },
+                total_stats,
+            );
+        }
+
+        let tick_reverb = if matches!(self.config.rung, QualityRung::R3 | QualityRung::R4) {
+            let mut rev = self.probe_field.as_deref().map_or_else(ReverbParams::dry, |pf| {
+                pf.sample_trilinear(listener_poses[BLOCKS_PER_TICK / 2].position)
+            });
+            rev.wet_gain *= self.config.reverb_wet_scale;
+            Some(rev)
+        } else {
+            None
+        };
+        let effective_diffuse_send = if self.diffuse_send > 0.0 {
+            self.diffuse_send
+        } else if tick_reverb.is_some_and(|r| r.wet_gain > 0.0) {
+            1.0
+        } else {
+            0.0
+        };
+
+        let echo_cfg = EchoFanConfig {
+            rays: ECHO_FAN_RAYS,
+            max_dist_m: self.config.echo_max_dist_m,
+            hist_bin_m: DEFAULT_ECHO_HIST_BIN_M,
+            min_delay_s: self.config.min_echo_delay_s,
+            min_cluster_rays: 1,
+            max_taps_per_source: self.config.max_echo_taps,
+            use_coarse_normals: true,
+            enable_r4_diffraction_paths: self.config.rung == QualityRung::R4
+                && self.config.enable_r4_diffraction_paths,
+        };
+        let mid_pose_tick = listener_poses[BLOCKS_PER_TICK / 2];
+        let mid_time_tick = knot_times[BLOCKS_PER_TICK / 2];
+
+        let kept_sources: Option<Vec<bool>> = if self.config.enable_audibility_culling {
+            let mut items = Vec::with_capacity(sources.len());
+            for src in sources {
+                let sp = source_pose_at(src, mid_time_tick);
+                let d = (sp.position - mid_pose_tick.position).length();
+                let factor = match src.gain_law() {
+                    GainLaw::FreeField => 1.0,
+                    GainLaw::GroundPlane => 4.0,
+                };
+                let ear = src.ear_power_watts();
+                let band_power_watts = std::array::from_fn(|b| ear[b] * factor);
+                items.push(AudibilityItemInput {
+                    band_power_watts,
+                    distance_m: d,
+                    tl_lower_bound_db: [0.0; EAR_BANDS],
+                });
+            }
+            cull_audibility(
+                &items,
+                &self.config.air,
+                self.config.enable_air_absorption,
+                &self.config.audibility,
+            )
+            .ok()
+            .map(|r| r.kept)
+        } else {
+            None
+        };
+        let any_audible = kept_sources.as_ref().is_none_or(|k| k.iter().any(|&v| v));
+
+        let echo_fan = if any_audible
+            && matches!(self.config.rung, QualityRung::R3 | QualityRung::R4)
+            && self.config.enable_echo_fan
+            && self.config.max_echo_taps > 0
+            && let Some(world) = self.world.as_deref()
+        {
+            trace_echo_fan(
+                world,
+                &self.config.air,
+                mid_pose_tick.position,
+                &echo_cfg,
+                &|body_id| body_pose_at(body_id, mid_time_tick),
+                &mut total_stats,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        for (src_idx, src) in sources.iter().enumerate() {
+            if kept_sources.as_ref().is_some_and(|k| !k[src_idx]) {
+                total_stats.culled_sources += 1;
+                let mut culled_params = SourceParams::unity(src.id());
+                culled_params.gain = 0.0;
+                source_params.push(culled_params);
+                continue;
+            }
             let mut centre_delays = [0.0; BLOCKS_PER_TICK + 1];
             let mut centre_rates = [0.0; BLOCKS_PER_TICK + 1];
             let mut itd_samples = [0.0; BLOCKS_PER_TICK + 1];
@@ -443,17 +872,7 @@ impl DirectModel {
                 dist_rates[k] = dg_per_sample;
 
                 let u_k = lateral_coordinate(listener_poses[k], sol.direction_to_source);
-                itd_samples[k] = match self.config.spatial_mode {
-                    SpatialMode::WoodworthHeadShadow => {
-                        let raw_s = woodworth_itd_seconds(u_k, self.config.head_radius_m, c);
-                        let shelf_bias_s = head_shadow_itd_bias_seconds(u_k, sr);
-                        (raw_s - shelf_bias_s) * sr
-                    }
-                    SpatialMode::WoodworthNoShelf => {
-                        woodworth_itd_seconds(u_k, self.config.head_radius_m, c) * sr
-                    }
-                    SpatialMode::EqualPower => 0.0,
-                };
+                itd_samples[k] = self.itd_samples_for(listener_poses[k], sol.direction_to_source, u_k, c, sr);
             }
 
             let itd_rates = knot_derivatives_per_sample(&itd_samples);
@@ -470,23 +889,203 @@ impl DirectModel {
 
             let rep = mid_sol.expect("BLOCKS_PER_TICK / 2 visited");
             let mid_pose = listener_poses[BLOCKS_PER_TICK / 2];
+            let mid_time = knot_times[BLOCKS_PER_TICK / 2];
             let u_mid = lateral_coordinate(mid_pose, rep.direction_to_source);
 
-            let band_gains = if self.config.enable_air_absorption {
+            let mut band_gains = if self.config.enable_air_absorption {
                 self.config.air.band_air_absorption_gains(rep.clamped_distance_m)
             } else {
-                [1.0; crate::EAR_BANDS]
+                [1.0; EAR_BANDS]
             };
 
-            let (left_shelf_gains, right_shelf_gains) = match self.config.spatial_mode {
-                SpatialMode::WoodworthHeadShadow => head_shadow_ear_gains(u_mid),
-                SpatialMode::WoodworthNoShelf => ([CENTRE_EAR_GAIN; 3], [CENTRE_EAR_GAIN; 3]),
-                SpatialMode::EqualPower => {
-                    let pan_turns = (u_mid + 1.0) * 0.125;
-                    let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
-                    ([left_w; 3], [right_w; 3])
+            let (left_shelf_gains, right_shelf_gains, spatialiser) =
+                self.spatial_terms_for(mid_pose, rep.direction_to_source, u_mid);
+
+            let mut diffraction_params = None;
+            if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
+                && let Some(world) = self.world.as_deref()
+            {
+                let occ_res = trace_occlusion_and_diffraction(
+                    world,
+                    rep.source_pose.position,
+                    mid_pose.position,
+                    self.config.occlusion_ring_radius_m,
+                    c,
+                    self.config.enable_diffraction,
+                    self.config.use_sqrt_n_diffraction_control,
+                    &|body_id| body_pose_at(body_id, mid_time),
+                );
+                total_stats.add_assign(&occ_res.stats);
+                for b in 0..EAR_BANDS {
+                    band_gains[b] *= occ_res.transmission_gains[b];
                 }
-            };
+
+                if let Some(diff) = occ_res.diffraction {
+                    let diff_dist_m = rep.clamped_distance_m + diff.path_diff_m;
+                    let diff_air = if self.config.enable_air_absorption {
+                        self.config.air.band_air_absorption_gains(diff_dist_m)
+                    } else {
+                        [1.0; EAR_BANDS]
+                    };
+                    let mut diff_bands = [0.0; EAR_BANDS];
+                    for b in 0..EAR_BANDS {
+                        diff_bands[b] = diff_air[b] * diff.band_gains[b];
+                    }
+
+                    let r_edge_mid = (diff.edge_point - mid_pose.position).length();
+                    let prefix_len_m = diff.path_length_m - r_edge_mid;
+                    let u_edge = lateral_coordinate(mid_pose, diff.dir_to_edge);
+                    let edge_itd_samples = self.itd_samples_for(mid_pose, diff.dir_to_edge, u_edge, c, sr);
+                    let (dl_shelf, dr_shelf, diff_spatialiser) =
+                        self.spatial_terms_for(mid_pose, diff.dir_to_edge, u_edge);
+
+                    let mut diff_left_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    let mut diff_right_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    for k in 0..=BLOCKS_PER_TICK {
+                        let to_edge = diff.edge_point - listener_poses[k].position;
+                        let r_edge_k = to_edge.length();
+                        let len_k = prefix_len_m + r_edge_k;
+                        let base_d = ((len_k / c) * sr).clamp(0.0, max_delay_f);
+                        let edge_rate_k = if r_edge_k > 1.0e-12 {
+                            -to_edge.dot(listener_vels[k]) / (r_edge_k * c)
+                        } else {
+                            0.0
+                        };
+                        let itd_k = if r_edge_k > 1.0e-12 {
+                            let dir_k = to_edge * (1.0 / r_edge_k);
+                            let u_k = lateral_coordinate(listener_poses[k], dir_k);
+                            self.itd_samples_for(listener_poses[k], dir_k, u_k, c, sr)
+                        } else {
+                            edge_itd_samples
+                        };
+                        diff_left_knots[k] = ((base_d + 0.5 * itd_k).clamp(0.0, max_delay_f), edge_rate_k);
+                        diff_right_knots[k] = ((base_d - 0.5 * itd_k).clamp(0.0, max_delay_f), edge_rate_k);
+                    }
+
+                    diffraction_params = Some(DiffractionParams {
+                        gain: occ_res.occlusion_fraction * dist_gains[BLOCKS_PER_TICK / 2],
+                        band_gains: diff_bands,
+                        left_delay_knots: diff_left_knots,
+                        right_delay_knots: diff_right_knots,
+                        left_shelf_gains: dl_shelf,
+                        right_shelf_gains: dr_shelf,
+                        spatialiser: diff_spatialiser,
+                    });
+                }
+            }
+
+            let mut echo_taps = Vec::new();
+            if let Some(fan) = echo_fan.as_ref()
+                && let Some(world) = self.world.as_deref()
+            {
+                let tap_candidates = trace_echo_taps_for_source(
+                    world,
+                    &self.config.air,
+                    fan,
+                    rep.source_pose.position,
+                    mid_pose.position,
+                    max_delay_s * c,
+                    self.config.enable_air_absorption,
+                    &echo_cfg,
+                    &|body_id| body_pose_at(body_id, mid_time),
+                    &mut total_stats,
+                );
+                let tap_spatial_mode = match self.config.spatial_mode {
+                    SpatialMode::Hrtf(_) => SpatialMode::Hrtf(if self.config.rung == QualityRung::R4 {
+                        HrtfInterpolation::TimeAligned
+                    } else {
+                        HrtfInterpolation::Nearest
+                    }),
+                    other => other,
+                };
+                for cand in tap_candidates {
+                    let extra_delay_s = cand.diffraction_delta_m / c;
+                    let mut tap_centre_delays = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_centre_rates = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_itd_samples = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_gains = [0.0; BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+
+                    for k in 0..=BLOCKS_PER_TICK {
+                        let sol_k = solve_retarded_time_from_poses(
+                            knot_times[k],
+                            listener_poses[k].position,
+                            listener_vels[k],
+                            c,
+                            max_delay_s,
+                            |te| {
+                                let sp = source_pose_at(src, te);
+                                let d = (sp.position - cand.plane_point).dot(cand.plane_normal);
+                                Pose {
+                                    position: sp.position - cand.plane_normal * (2.0 * d),
+                                    rotation: sp.rotation,
+                                }
+                            },
+                        );
+                        let tau_k = (sol_k.delay_s + extra_delay_s).clamp(0.0, max_delay_s);
+                        tap_centre_delays[k] = (tau_k * sr).clamp(0.0, max_delay_f);
+                        tap_centre_rates[k] = sol_k.delay_rate;
+
+                        let eff_dist_k =
+                            (sol_k.clamped_distance_m + cand.diffraction_delta_m).max(MIN_DISTANCE_M);
+                        let raw_from_src = cand.reflection_point - sol_k.source_pose.position;
+                        let dir_from_src = raw_from_src.normalised();
+                        let local_from_src = sol_k.source_pose.rotation.conjugate().rotate(dir_from_src);
+                        let directivity = src.directivity().amplitude_factor(local_from_src);
+
+                        let (g_dist, dg_per_sample) = self.evaluate_distance_gain_and_rate(
+                            base_scale * directivity,
+                            eff_dist_k,
+                            eff_dist_k,
+                            sol_k.delay_rate,
+                            c,
+                            sr,
+                        );
+                        tap_dist_gains[k] = g_dist;
+                        tap_dist_rates[k] = dg_per_sample;
+
+                        let dir_k = if cand.is_diffracted || sol_k.direction_to_source == Vec3::ZERO {
+                            cand.dir_to_tap
+                        } else {
+                            sol_k.direction_to_source
+                        };
+                        let u_k = lateral_coordinate(listener_poses[k], dir_k);
+                        tap_itd_samples[k] =
+                            self.itd_samples_for_mode(tap_spatial_mode, listener_poses[k], dir_k, u_k, c, sr);
+                    }
+
+                    let tap_itd_rates = knot_derivatives_per_sample(&tap_itd_samples);
+                    let mut tap_left_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    let mut tap_right_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    let mut tap_dist_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
+                    for k in 0..=BLOCKS_PER_TICK {
+                        let tl = (tap_centre_delays[k] + 0.5 * tap_itd_samples[k]).clamp(0.0, max_delay_f);
+                        let tr = (tap_centre_delays[k] - 0.5 * tap_itd_samples[k]).clamp(0.0, max_delay_f);
+                        tap_left_knots[k] = (tl, tap_centre_rates[k] + 0.5 * tap_itd_rates[k]);
+                        tap_right_knots[k] = (tr, tap_centre_rates[k] - 0.5 * tap_itd_rates[k]);
+                        tap_dist_knots[k] = (tap_dist_gains[k], tap_dist_rates[k]);
+                    }
+
+                    let u_tap = lateral_coordinate(mid_pose, cand.dir_to_tap);
+                    let (tl_shelf, tr_shelf, tap_spatialiser) =
+                        self.spatial_terms_for_mode(tap_spatial_mode, mid_pose, cand.dir_to_tap, u_tap);
+
+                    echo_taps.push(EchoTapParams {
+                        tap_key: cand.tap_key,
+                        gain: 1.0,
+                        band_gains: cand.band_gains,
+                        left_delay_knots: tap_left_knots,
+                        right_delay_knots: tap_right_knots,
+                        distance_gain_knots: tap_dist_knots,
+                        left_shelf_gains: tl_shelf,
+                        right_shelf_gains: tr_shelf,
+                        spatialiser: tap_spatialiser,
+                        dir_world: cand.dir_to_tap,
+                        delay_s: cand.delay_s,
+                        is_diffracted: cand.is_diffracted,
+                    });
+                }
+            }
 
             source_params.push(SourceParams {
                 id: src.id(),
@@ -501,11 +1100,24 @@ impl DirectModel {
                     distance_gain_knots,
                     left_shelf_gains,
                     right_shelf_gains,
+                    spatialiser,
+                    diffuse_send: effective_diffuse_send,
                 }),
+                diffraction: diffraction_params,
+                echo_taps,
             });
         }
 
-        TickSnapshot { tick, listener_pose, sources: source_params, events: Vec::new() }
+        (
+            TickSnapshot {
+                tick,
+                listener_pose,
+                sources: source_params,
+                events: Vec::new(),
+                reverb: tick_reverb,
+            },
+            total_stats,
+        )
     }
 
     /// Builds the full sequence of [`TickSnapshot`]s needed to render `total_frames` stereo frames
@@ -519,19 +1131,135 @@ impl DirectModel {
         listener_pose_at: impl Fn(f64) -> Pose,
         source_pose_at: impl Fn(&SoundSource, f64) -> Pose,
     ) -> Vec<TickSnapshot> {
+        self.build_snapshots_for_frames_with_bodies(
+            clock,
+            total_frames,
+            sources,
+            listener_pose_at,
+            source_pose_at,
+            |_, _| Pose::at(Vec3::ZERO),
+        )
+        .0
+    }
+
+    /// Like [`Self::build_snapshots_for_frames`], additionally supplying dynamic body occluder
+    /// poses and returning accumulated [`OcclusionStats`].
+    #[must_use]
+    pub fn build_snapshots_for_frames_with_bodies(
+        &self,
+        clock: &SampleClock,
+        total_frames: usize,
+        sources: &[SoundSource],
+        listener_pose_at: impl Fn(f64) -> Pose,
+        source_pose_at: impl Fn(&SoundSource, f64) -> Pose,
+        body_pose_at: impl Fn(u64, f64) -> Pose,
+    ) -> (Vec<TickSnapshot>, OcclusionStats) {
         let needed_ticks =
             ((total_frames as u64) + crate::CONTROL_TICK_SAMPLES).div_ceil(crate::CONTROL_TICK_SAMPLES) + 1;
         let mut snapshots = Vec::with_capacity(needed_ticks as usize);
+        let mut total_stats = OcclusionStats::default();
         for t in 0..needed_ticks {
-            snapshots.push(self.build_tick_snapshot(
+            let (snap, stats) = self.build_tick_snapshot_with_bodies(
                 clock,
                 ControlTick(t),
                 sources,
                 &listener_pose_at,
                 &source_pose_at,
-            ));
+                &body_pose_at,
+            );
+            total_stats.add_assign(&stats);
+            snapshots.push(snap);
         }
-        snapshots
+        (snapshots, total_stats)
+    }
+
+    #[inline]
+    fn itd_samples_for(
+        &self,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+        sound_speed_m_s: f64,
+        sr: f64,
+    ) -> f64 {
+        self.itd_samples_for_mode(
+            self.config.spatial_mode,
+            listener_pose,
+            direction_to_source,
+            lateral_u,
+            sound_speed_m_s,
+            sr,
+        )
+    }
+
+    #[inline]
+    fn itd_samples_for_mode(
+        &self,
+        spatial_mode: SpatialMode,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+        sound_speed_m_s: f64,
+        sr: f64,
+    ) -> f64 {
+        match spatial_mode {
+            SpatialMode::WoodworthHeadShadow => {
+                let raw_s = woodworth_itd_seconds(lateral_u, self.config.head_radius_m, sound_speed_m_s);
+                let shelf_bias_s = head_shadow_itd_bias_seconds(lateral_u, sr);
+                (raw_s - shelf_bias_s) * sr
+            }
+            SpatialMode::WoodworthNoShelf => {
+                woodworth_itd_seconds(lateral_u, self.config.head_radius_m, sound_speed_m_s) * sr
+            }
+            SpatialMode::Hrtf(HrtfInterpolation::TimeAligned) => {
+                let local_dir = listener_local_direction(listener_pose, direction_to_source);
+                self.hrtf.as_deref().map_or(0.0, |set| set.interpolated_excess_itd_samples(local_dir))
+            }
+            SpatialMode::EqualPower
+            | SpatialMode::Hrtf(HrtfInterpolation::Nearest)
+            | SpatialMode::AmbisonicDirect(_) => 0.0,
+        }
+    }
+
+    #[inline]
+    fn spatial_terms_for(
+        &self,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+    ) -> ([f64; 3], [f64; 3], BinauralSpatialiser) {
+        self.spatial_terms_for_mode(self.config.spatial_mode, listener_pose, direction_to_source, lateral_u)
+    }
+
+    #[inline]
+    fn spatial_terms_for_mode(
+        &self,
+        spatial_mode: SpatialMode,
+        listener_pose: Pose,
+        direction_to_source: Vec3,
+        lateral_u: f64,
+    ) -> ([f64; 3], [f64; 3], BinauralSpatialiser) {
+        let dir_listener = listener_local_direction(listener_pose, direction_to_source);
+        let (left_shelf_gains, right_shelf_gains) = match spatial_mode {
+            SpatialMode::WoodworthHeadShadow => head_shadow_ear_gains(lateral_u),
+            SpatialMode::WoodworthNoShelf => ([CENTRE_EAR_GAIN; 3], [CENTRE_EAR_GAIN; 3]),
+            SpatialMode::EqualPower => {
+                let pan_turns = (lateral_u + 1.0) * 0.125;
+                let (right_w, left_w) = cav_core::trig::sin_cos_turns(pan_turns);
+                ([left_w; 3], [right_w; 3])
+            }
+            SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_) => ([1.0; 3], [1.0; 3]),
+        };
+        let spatialiser = match spatial_mode {
+            SpatialMode::WoodworthHeadShadow | SpatialMode::WoodworthNoShelf | SpatialMode::EqualPower => {
+                BinauralSpatialiser::HeadShadowShelf
+            }
+            SpatialMode::Hrtf(interpolation) => BinauralSpatialiser::Hrtf { dir_listener, interpolation },
+            SpatialMode::AmbisonicDirect(order) => {
+                BinauralSpatialiser::AmbisonicDirect { dir_listener, order }
+            }
+        };
+        (left_shelf_gains, right_shelf_gains, spatialiser)
     }
 
     #[inline]

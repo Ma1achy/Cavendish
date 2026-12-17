@@ -71,6 +71,19 @@ fn nonzero(v: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(-1.0), vec3<f32>(1.0), v >= vec3<f32>(0.0)) * max(abs(v), vec3<f32>(MIN_DIR));
 }
 
+// Brick bounds inflated by visual-sway amplitude `amplitude` metres (`sway.md` §4.2, `TASK-S6-34`):
+// returns `(lo - amplitude, hi + amplitude)` so rays grazing swaying coarse bricks enter cleanly.
+// CPU twin: `world::inflate_brick_bounds`.
+struct BrickBounds {
+    lo: vec3<f32>,
+    hi: vec3<f32>,
+};
+
+fn inflate_brick_bounds(lo: vec3<f32>, hi: vec3<f32>, amplitude: f32) -> BrickBounds {
+    let pad = max(amplitude, 0.0);
+    return BrickBounds(lo - vec3<f32>(pad), hi + vec3<f32>(pad));
+}
+
 // Marches the brick at `base` from `start` (cells, inside [0, 32]³) along `toward` (cells per
 // unit t; a zero component is taken as `MIN_DIR`, see `nonzero`), entering through `entry_face`:
 // sub-block by sub-block over the 4³ mask, cell by cell inside an occupied sub-block. The CPU

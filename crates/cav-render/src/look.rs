@@ -8,10 +8,12 @@
 
 use std::borrow::Cow;
 
+use cav_sim::look::{PostQuality, PostSpec, SolarSpec};
+use cav_sim::weather::WeatherSpec;
 use cav_sim::{DrawStyle, SceneSpec, ViewSpec};
 
 /// What a pane's draw does with the look, decided once a frame on the CPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedLook {
     /// Whether surfaces take the key light (`base * (0.38 + 0.62 n·l)`); the draw style `Shaded`
     /// today, in every look.
@@ -41,6 +43,29 @@ pub struct ResolvedLook {
     /// `32 × 32 × 32` froxel volume and per-channel transmittance (`TASK-S21-29`,
     /// [`crate::aerial`]): only in a lit (`Shaded`) draw and a look with `aerial_perspective` on.
     pub aerial_perspective: bool,
+    /// Whether sunlit shaded world surfaces cast direct sun shadows through the camera-centred
+    /// 3-level coarse occupancy volume (`TASK-S21-03`, [`crate::sun_shadow`]): only in a lit
+    /// (`Shaded`) draw and a look with `sun_shadows` on.
+    pub sun_shadows: bool,
+    /// Whether the cloud layer (`TASK-S21-34`, [`crate::clouds`]) renders on the sky dome and
+    /// casts projected ground shadows onto shaded world surfaces: only in a lit (`Shaded`) draw
+    /// and a look with `clouds` on.
+    pub clouds: bool,
+    /// Whether volumetric haze around glowing emitters from the S21-10 light volume is active
+    /// (`TASK-S21-23`, [`crate::haze`]): only in a lit (`Shaded`) draw and a look with `haze` on.
+    pub haze: bool,
+    /// Post-processing settings (`TASK-S21-21`, [`PostSpec`]): only in a lit (`Shaded`) draw,
+    /// never in the data look (`is_data_layers()`), and `None` when `quality == PostQuality::Off`.
+    pub post: Option<PostSpec>,
+    /// Whether visual-only vertex-shader wind sway and leaf flutter are active (`TASK-S6-34`,
+    /// `sway.wgsl`): `false` in the data look (`0.0` displacement bit-for-bit).
+    pub visual_sway: bool,
+    /// Active weather specification (`TASK-S21-38`, [`WeatherSpec`]): only in a lit (`Shaded`)
+    /// draw and never in the data look (`is_data_layers()`).
+    pub weather: Option<WeatherSpec>,
+    /// Active solar & lunar time-of-day specification ([`SolarSpec`]): only in a lit (`Shaded`)
+    /// draw and never in the data look (`is_data_layers()`).
+    pub solar: Option<SolarSpec>,
 }
 
 impl ResolvedLook {
@@ -49,6 +74,13 @@ impl ResolvedLook {
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
         let look = view.look.unwrap_or_default();
+        let post = if key_light && !look.is_data_layers() {
+            look.post.filter(|p| p.quality != PostQuality::Off)
+        } else {
+            None
+        };
+        let weather = if key_light && !look.is_data_layers() { look.weather } else { None };
+        let solar = if key_light && !look.is_data_layers() { look.solar } else { None };
         Self {
             key_light,
             emitter_light: key_light && look.emitter_light,
@@ -57,6 +89,13 @@ impl ResolvedLook {
             voxel_colour: look.voxel_colour,
             sky: key_light && look.sky,
             aerial_perspective: key_light && look.aerial_perspective,
+            sun_shadows: key_light && look.sun_shadows,
+            clouds: key_light && look.clouds,
+            haze: key_light && look.haze,
+            post,
+            visual_sway: look.visual_sway,
+            weather,
+            solar,
         }
     }
 }
@@ -88,16 +127,52 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
     let resolved = with_scene_look(view, scene);
     let r = ResolvedLook::of(&resolved);
-    if !world_drawn || !(r.emitter_light || r.ambient_occlusion || r.daylight || r.aerial_perspective) {
+    let post_on = r.post.is_some_and(|p| p.is_active());
+    if !world_drawn
+        || !(r.emitter_light
+            || r.ambient_occlusion
+            || r.daylight
+            || r.aerial_perspective
+            || r.sun_shadows
+            || r.clouds
+            || r.haze
+            || post_on
+            || r.weather.is_some()
+            || r.solar.is_some())
+    {
         return None;
     }
     resolved.look.unwrap_or_default().badge(world_colour_map(view))
 }
 
+/// The `weather:` badge for a pane (`"weather: fog, 500 m"`), shown on shaded beauty panes when
+/// weather is configured (`TASK-S21-38`), and `None` in the data look or non-`Shaded` styles.
+#[must_use]
+pub fn weather_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    ResolvedLook::of(&resolved).weather.map(|w| w.badge())
+}
+
+/// The `post:` badge for a pane (`"post: bloom 0.03, exposure +0.0 EV, quality standard"`),
+/// shown whenever the HDR/post route is active on a shaded beauty pane (`TASK-S21-21`,
+/// `docs/research/bloom-and-post.md` §4.1), regardless of whether a colour map is shown.
+#[must_use]
+pub fn post_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    ResolvedLook::of(&resolved).post.and_then(|p| p.badge())
+}
+
+/// [`post_badge`] with reached cap notes (`"post: ...; capped (frame time)"`).
+#[must_use]
+pub fn post_badge_with_caps(view: &ViewSpec, scene: &SceneSpec, caps: &[&str]) -> Option<String> {
+    let resolved = with_scene_look(view, scene);
+    ResolvedLook::of(&resolved).post.and_then(|p| p.badge_with_caps(caps))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cav_sim::look::LookSpec;
+    use cav_sim::look::{BloomSpec, LookSpec, PostQuality, PostSpec};
     use cav_sim::{NamedView, Projection, SceneSpec};
 
     fn view(style: DrawStyle, look: LookSpec) -> ViewSpec {
@@ -119,6 +194,13 @@ mod tests {
             assert!(!r.voxel_colour, "{style:?}");
             assert!(!r.sky, "{style:?}");
             assert!(!r.aerial_perspective, "{style:?}");
+            assert!(!r.sun_shadows, "{style:?}");
+            assert!(!r.clouds, "{style:?}");
+            assert!(!r.haze, "{style:?}");
+            assert!(!r.visual_sway, "{style:?}");
+            assert_eq!(r.post, None, "{style:?}");
+            assert_eq!(r.weather, None, "{style:?}");
+            assert_eq!(r.solar, None, "{style:?}");
         }
     }
 
@@ -141,6 +223,19 @@ mod tests {
         let mut aerial_only = v.clone();
         aerial_only.look = Some(LookSpec { aerial_perspective: true, ..LookSpec::data() });
         assert!(badge(&aerial_only, &scene, true).is_some(), "aerial perspective shifts surface colours");
+        let mut shadows_only = v.clone();
+        shadows_only.look = Some(LookSpec { sun_shadows: true, ..LookSpec::data() });
+        assert!(badge(&shadows_only, &scene, true).is_some(), "sun shadows shift surface colours");
+        let mut clouds_only = v.clone();
+        clouds_only.look = Some(LookSpec { clouds: true, ..LookSpec::data() });
+        assert!(badge(&clouds_only, &scene, true).is_some(), "clouds shift surface colours");
+        let mut haze_only = v.clone();
+        haze_only.look = Some(LookSpec { haze: true, ..LookSpec::data() });
+        assert!(badge(&haze_only, &scene, true).is_some(), "volumetric haze shifts colours");
+        let mut sky_plus_post = v.clone();
+        sky_plus_post.look = Some(LookSpec { sky: true, post: Some(PostSpec::beauty()), ..LookSpec::data() });
+        let post_lit_badge = badge(&sky_plus_post, &scene, true).expect("active post shifts colours");
+        assert!(post_lit_badge.contains("post"), "{post_lit_badge}");
         // Control arms: each condition alone removes it.
         assert_eq!(badge(&v, &scene, false), None, "no world drawn: voxel bodies are not lit by emitters");
         let mut plain = v.clone();
@@ -161,6 +256,58 @@ mod tests {
         assert_eq!(badge(&follows, &scene, true), None);
         scene.look = LookSpec::beauty();
         assert!(badge(&follows, &scene, true).is_some());
+    }
+
+    /// `T-LOOK1d`: `post_badge` emits the golden `post: ...` string on shaded beauty panes even
+    /// with no colour map shown, follows `scene.look` when `view.look` is `None`, and is refused
+    /// on data layers, non-`Shaded` styles, `PostQuality::Off`, and inactive post.
+    #[test]
+    fn t_look1d_post_badge_golden_and_controls() {
+        let mut scene = SceneSpec::room();
+        let beauty_plain = view(DrawStyle::Shaded, LookSpec::beauty());
+        assert_eq!(
+            post_badge(&beauty_plain, &scene).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard")
+        );
+        assert_eq!(
+            post_badge_with_caps(&beauty_plain, &scene, &["capped (frame time)"]).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard; capped (frame time)")
+        );
+
+        // Controls: data look, unvalidated data+post, non-Shaded styles, Off quality, and
+        // zero-strength/zero-EV all emit `None`.
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, LookSpec::data()), &scene), None);
+        let unvalidated_data_post =
+            view(DrawStyle::Shaded, LookSpec { post: Some(PostSpec::beauty()), ..LookSpec::data() });
+        assert_eq!(ResolvedLook::of(&unvalidated_data_post).post, None);
+        assert_eq!(post_badge(&unvalidated_data_post, &scene), None);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert_eq!(post_badge(&view(style, LookSpec::beauty()), &scene), None, "{style:?}");
+        }
+        let off_quality = LookSpec {
+            post: Some(PostSpec { quality: PostQuality::Off, ..PostSpec::beauty() }),
+            ..LookSpec::beauty()
+        };
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, off_quality), &scene), None);
+        let inert = LookSpec {
+            post: Some(PostSpec {
+                exposure_ev: 0.0,
+                bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
+                quality: PostQuality::Standard,
+            }),
+            ..LookSpec::beauty()
+        };
+        assert_eq!(post_badge(&view(DrawStyle::Shaded, inert), &scene), None);
+
+        // Scene look inheritance:
+        let mut inherits = beauty_plain.clone();
+        inherits.look = None;
+        assert_eq!(post_badge(&inherits, &scene), None);
+        scene.look = LookSpec::beauty();
+        assert_eq!(
+            post_badge(&inherits, &scene).as_deref(),
+            Some("post: bloom 0.03, exposure +0.0 EV, quality standard")
+        );
     }
 
     /// A pane with no look of its own takes the scene's; its own wins; the data scene copies
@@ -250,5 +397,91 @@ mod tests {
         let only_aerial = LookSpec { aerial_perspective: true, ..LookSpec::data() };
         let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_aerial));
         assert!(r.aerial_perspective && !r.sky && !r.daylight && !r.emitter_light);
+    }
+
+    /// TASK-S21-03: sun shadows resolve on in the beauty look's shaded style only, behind their
+    /// own `sun_shadows` field. Control: the data look, non-shaded styles, and a look with only
+    /// `daylight` on resolve `sun_shadows` to `false`.
+    #[test]
+    fn sun_shadows_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).sun_shadows);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).sun_shadows);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).sun_shadows, "{style:?}");
+        }
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight)).sun_shadows);
+        let only_shadows = LookSpec { sun_shadows: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_shadows));
+        assert!(r.sun_shadows && !r.daylight && !r.sky && !r.aerial_perspective && !r.emitter_light);
+    }
+
+    /// TASK-S21-34: clouds resolve on in the beauty look's shaded style only, behind their own
+    /// `clouds` field. Control: the data look, non-shaded styles, and a look with only `sky` on
+    /// resolve `clouds` to `false`.
+    #[test]
+    fn clouds_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).clouds);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).clouds);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).clouds, "{style:?}");
+        }
+        let only_sky = LookSpec { sky: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_sky)).clouds);
+        let only_clouds = LookSpec { clouds: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_clouds));
+        assert!(r.clouds && !r.daylight && !r.sky && !r.sun_shadows && !r.emitter_light);
+    }
+
+    /// TASK-S21-23: volumetric haze resolves on in the beauty look's shaded style only, behind its
+    /// own `haze` field. Control: the data look, non-shaded styles, and a look with only `daylight`
+    /// on resolve `haze` to `false`.
+    #[test]
+    fn haze_is_the_beauty_looks_in_a_shaded_draw_behind_its_own_field() {
+        assert!(ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::beauty())).haze);
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, LookSpec::data())).haze);
+        for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+            assert!(!ResolvedLook::of(&view(style, LookSpec::beauty())).haze, "{style:?}");
+        }
+        let only_daylight = LookSpec { daylight: true, ..LookSpec::data() };
+        assert!(!ResolvedLook::of(&view(DrawStyle::Shaded, only_daylight)).haze);
+        let only_haze = LookSpec { haze: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, only_haze));
+        assert!(r.haze && !r.daylight && !r.sky && !r.aerial_perspective && !r.emitter_light);
+    }
+
+    /// `WTH-4` & `WTH-5`: `weather_badge` reads the active weather preset on shaded beauty panes,
+    /// follows `scene.look` when `view.look` is `None`, and returns `None` on data-layer looks and
+    /// non-`Shaded` draw styles.
+    #[test]
+    fn weather_badge_reads_preset_and_refuses_data_and_unshaded() {
+        use cav_sim::weather::{WeatherPreset, WeatherSpec};
+
+        let mut scene = SceneSpec::room();
+        assert_eq!(weather_badge(&view(DrawStyle::Shaded, LookSpec::data()), &scene), None);
+
+        let unvalidated_data_weather =
+            view(DrawStyle::Shaded, LookSpec { weather: Some(WeatherSpec::fog()), ..LookSpec::data() });
+        assert_eq!(ResolvedLook::of(&unvalidated_data_weather).weather, None);
+        assert_eq!(weather_badge(&unvalidated_data_weather, &scene), None);
+
+        for preset in WeatherPreset::ALL {
+            let look = LookSpec { weather: Some(preset.spec()), ..LookSpec::beauty() };
+            let shaded = view(DrawStyle::Shaded, look);
+            let b = weather_badge(&shaded, &scene).expect("shaded beauty emits weather badge");
+            assert!(b.contains(preset.name()), "badge `{b}` missing `{}`", preset.name());
+            for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+                assert_eq!(weather_badge(&view(style, look), &scene), None, "{style:?}");
+            }
+        }
+
+        let mut inherits = view(DrawStyle::Shaded, LookSpec::beauty());
+        inherits.look = None;
+        scene.look = LookSpec { weather: Some(WeatherSpec::hazy()), ..LookSpec::beauty() };
+        assert!(
+            weather_badge(&inherits, &scene)
+                .expect("inherits scene weather")
+                .contains(WeatherPreset::Hazy.name())
+        );
     }
 }

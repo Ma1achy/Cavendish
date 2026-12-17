@@ -28,6 +28,13 @@
 //! - [`direct`]: `R1` [`DirectModel`] solving exact retarded emission time
 //!   `t_e + |p_s(t_e) - p_l(t)| / c = t`, `1 / r` distance attenuation, directivity and sub-tick
 //!   Doppler + Woodworth-ITD Hermite knots (`SA-1`, `SA-6`, `SA-8`);
+//! - [`hrtf`]: compact `48 000 Hz` `.cavhrtf` (`CAVH` v1) loader ([`HrtfSet`]), open licence
+//!   enforcement (`SADIE II` Apache-2.0 default, `MIT Media Lab KEMAR` fallback; `CIPIC`, `HUTUBS`
+//!   and `SteamAudio` refused), Kistler & Wightman time-aligned minimum-phase HRIR interpolation
+//!   and direct time-domain [`HrirConvolver`] (`SA-5`, `SA-6`, `SA-7`);
+//! - [`ambisonics`]: real spherical-harmonic (ACN/N3D, `+ - * / sqrt` polynomial basis)
+//!   ridge-regularised [`AmbisonicDecoder`] and block-rate diffuse [`AmbisonicBus`] (`Order 1..3`,
+//!   `SA-5b`);
 //! - [`material`]: validated [`AcousticMaterial`] descriptors, single-leaf mass-law and Sharp
 //!   coincidence-damped transmission loss, critical frequency and flanking caps (`SA-3`);
 //! - [`clock`]: the `1 024`-sample [`ControlTick`] (`21.333 ms` at `48 kHz`) on its own sample
@@ -36,11 +43,18 @@
 //! - [`source`]: [`SoundSource`] with an 8-band audible power spectrum (`63 Hz … 8 kHz`, watts)
 //!   and a 9-band infrasound power spectrum (`0.125 Hz … 32 Hz`, watts), free-field and
 //!   ground-plane RMS pressure laws, directivity and pure sample-indexed generators;
+//! - [`source_tree`]: world-snapped acoustic [`SourceTree`] with integer fixed-point octree
+//!   summaries (`POWER_ONE = 2^40`, `CELL_POS_UNITS = 4 096`, `u128`/`i128`/`U256`), rigorous
+//!   `10°` + second-order cut (`SA-12`), and fixed-point integer audibility culling;
 //! - [`ramp`]: raised-cosine parameter [`Ramp`]s of at least `30 ms` (`1 440` samples at `48 kHz`,
 //!   `SA-6` `<= -60 dB` spectral splatter);
 //! - [`delay`]: circular-buffer fractional [`DelayLine`]s with 4-point cubic Lagrange and 16-tap
 //!   Kaiser-windowed sinc interpolation (`SA-8`);
-//! - [`bands`]: exact-cutoff [`OnePole`] low-pass filters, unity-reconstructing complementary
+//! - [`reverb`]: world-snapped `ProbeField` (`4 096 × 24`, fixed-point `u64` histograms,
+//!   trilinear mix) and 8-line Jot/Walsh–Hadamard [`FdnReverb`] (`SA-2`, `SA-9`, `SA-10`);
+//! - [`echo`]: deterministic `256`-ray Fibonacci sphere fan, first-hit distance histogram and
+//!   planar reflector clustering, image-source delay taps (`2d / c`, `(1 - alpha)^(1/2) / (2d)`),
+//!   per-tap HRIR, and flagged `R4` diffracted early-reflection paths (`SA-11`);
 //!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
@@ -57,16 +71,30 @@
 #![warn(missing_docs)]
 
 pub mod air;
+pub mod ambisonics;
 pub mod bands;
 pub mod clock;
 pub mod delay;
 pub mod direct;
+pub mod echo;
+pub mod hrtf;
 pub mod material;
+pub mod occlusion;
 pub mod panning;
 pub mod ramp;
 pub mod render;
+pub mod reverb;
 pub mod ring;
 pub mod source;
+pub mod source_tree;
+pub mod wire;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "parallel/native.rs"]
+pub(crate) mod parallel;
+#[cfg(target_arch = "wasm32")]
+#[path = "parallel/web.rs"]
+pub(crate) mod parallel;
 
 use std::fmt;
 
@@ -75,6 +103,10 @@ pub use air::{
     MAX_AIR_TEMPERATURE_C, MIN_AIR_PRESSURE_KPA, MIN_AIR_TEMPERATURE_C, REFERENCE_DISTANCE_M,
     STANDARD_PRESSURE_KPA, sound_speed_from_temperature_c,
 };
+pub use ambisonics::{
+    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, DEFAULT_SH_RIDGE_LAMBDA, MAX_AMBISONIC_CHANNELS,
+    MAX_AMBISONIC_ORDER, default_ambisonic_decoders, sh_basis_n3d, sn3d_to_n3d_factor,
+};
 pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};
@@ -82,10 +114,32 @@ pub use direct::{
     DirectConfig, DirectModel, DistanceGainLaw, RetardedSolution, solve_retarded_time,
     solve_retarded_time_from_poses,
 };
+pub use echo::{
+    DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS, ECHO_FAN_RAYS, EchoFanConfig,
+    EchoFanResult, EchoTapCandidate, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS,
+    MAX_REFLECTOR_CANDIDATES, ReflectorPlane, fibonacci_sphere_direction, trace_echo_fan,
+    trace_echo_taps_for_source,
+};
+pub use hrtf::{
+    CAVHRTF_HEADER_BYTES, CAVHRTF_MAGIC, CAVHRTF_VERSION, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
+    DEFAULT_HRTF_LICENCE_TEXT, FLAG_SYMMETRIC_MIRROR, HrirConvolver, HrirPair, HrtfDirectionEntry,
+    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, MAX_HRIR_ABS_TAP, MAX_HRIR_TAPS,
+    MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_HRTF_META_BYTES, MIN_HRIR_TAPS, default_hrtf_set,
+    encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, listener_local_direction,
+    spherical_direction,
+};
 pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
     DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING, ElasticSlab, MAX_TL_LIMIT_DB, db_to_amplitude_gain,
     db_to_power_gain, limp_mass_law_tl_db,
+};
+pub use occlusion::{
+    AcousticWorld, BodyOccluder, DEFAULT_OCCLUSION_RING_RADIUS_M, DiffractionPath, MAX_COARSE_NORMAL_BRICKS,
+    MAX_CORNER_ASTAR_EXPANSIONS, MAX_CORNER_GRAPH_NODES, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_EDGE_SPAN_CELLS,
+    MAX_FACE_WALK_CELLS, MAX_SLAB_MARCH_CELLS, MAX_WORLD_MATERIALS, OCCLUSION_RAYS, OcclusionResult,
+    OcclusionStats, QualityRung, band_fresnel_diffraction_gains, fresnel_diffraction_f,
+    fresnel_knife_edge_gain, fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter,
+    fresnel_parameter_sqrt_n_control, trace_occlusion_and_diffraction,
 };
 pub use panning::{
     CENTRE_EAR_GAIN, HEAD_SHADOW_HIGH_CUTOFF_HZ, HEAD_SHADOW_LOW_CUTOFF_HZ, HeadShadowShelf,
@@ -96,13 +150,38 @@ pub use panning::{
 };
 pub use ramp::Ramp;
 pub use render::{
-    AudioEvent, AudioRenderer, BinauralParams, ByteIdentityReport, LateTickEvent, MAX_LATE_TICK_EVENTS,
-    RenderConfig, RenderedAudio, SourceParams, TickSnapshot, verify_byte_identity,
+    AudioEvent, AudioRenderer, BinauralParams, BinauralSpatialiser, ByteIdentityReport, DiffractionParams,
+    EchoTapParams, LateTickEvent, MAX_LATE_TICK_EVENTS, RenderConfig, RenderedAudio, SourceParams,
+    TickSnapshot, verify_byte_identity, verify_byte_identity_with_hrtf,
+};
+pub use reverb::{
+    BounceLaw, DEFAULT_PROBE_SPACING_M, FDN_AMBISONIC_DIRECTIONS, FDN_DELAY_SAMPLES, FDN_LINES, FdnConfig,
+    FdnReverb, MAX_FDN_DELAY_SAMPLES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_HIST_BINS,
+    MAX_PROBE_RAYS, MAX_PROBE_T60_S, PROBE_DT_BIN_S, PROBE_FIXED_SCALE, PROBE_HIST_BINS, PROBE_MAX_BOUNCES,
+    PROBE_MAX_TIME_S, PROBE_RAYS, ProbeData, ProbeField, ProbeFieldConfig, ProbeTraceConfig, ReverbParams,
+    RoomDecayReport, fdn_ambisonic_direction, probe_cell_seed, schroeder_t20_x3, solve_renewal_t60_s,
+    trace_probe, trace_room_decay, trace_surface_reflection_bundle,
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{
     Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS,
     SoundSource, SourceAttachment, SourceId, TonePartial,
+};
+pub use source_tree::{
+    AudibilityConfig, AudibilityItemInput, AudibilityReport, BandCutResult, CELL_POS_BITS, CELL_POS_UNITS,
+    CHUNK_POS_UNITS, DEFAULT_ABS_THRESHOLD_DB_SPL, DEFAULT_CUT_EPSILON, DEFAULT_CUT_MAX_ANGULAR_DEG,
+    DEFAULT_CUT_MAX_NODES, DEFAULT_MASKING_SHIFT_BITS, FloatAveragedSummaryControl, MAX_BAND_POWER_WATTS,
+    MAX_CUT_NODES, MAX_MASKING_SHIFT_BITS, MAX_SOURCE_TREE_CHUNKS, MAX_SOURCE_TREE_KEY,
+    MAX_SOURCE_TREE_LEVEL, MAX_SOURCE_TREE_NODES, MAX_SOURCE_TREE_SOURCES, POWER_ONE, POWER_UNIT_BITS,
+    SourceCutConfig, SourceCutItem, SourceCutResult, SourceCutRule, SourceEntry, SourceLeaf, SourceNodeKey,
+    SourceSummary, SourceTree, SourceTreeError, chunk_of_pos_units, corner_pos_units, cull_audibility,
+    fit_audio_gate_passes, intensity_to_db_spl, power_to_fixed_flux, rigorous_audio_gate_passes,
+    unshadowed_intensity,
+};
+pub use wire::{
+    AUDIO_STATUS_BYTES, AUDIO_WIRE_MAGIC, AUDIO_WIRE_VERSION, AudioWireMessage, AudioWireStatus,
+    MAX_WIRE_BYTES, MAX_WIRE_EVENTS, MAX_WIRE_PARTIALS, WorkletAudioEngine, decode_message, decode_status,
+    encode_message, encode_status, is_web_supported_rung, worklet_render_config,
 };
 
 /// Default engine audio sample rate, hertz (`48 000 Hz`).
@@ -220,6 +299,18 @@ pub enum AudioError {
         /// Rejected value.
         value: f64,
     },
+    /// An HRTF dataset carried a flagged, non-open, or unverified licence tag (`CIPIC`, `HUTUBS`,
+    /// `SteamAudio` default HRTF, or `Unverified`; `docs/research/audio.md` §8).
+    FlaggedHrtfLicence {
+        /// Rejected licence tag name.
+        tag: String,
+    },
+    /// A `.cavhrtf` dataset or ambisonic configuration violated structural, sample-rate, or
+    /// numerical bounds.
+    InvalidHrtfDataset {
+        /// Diagnostic description of the fault.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for AudioError {
@@ -255,6 +346,14 @@ impl fmt::Display for AudioError {
             }
             Self::InvalidAirMedium { field, value } => {
                 write!(f, "air/direct parameter `{field}` is out of physical domain: {value}")
+            }
+            Self::FlaggedHrtfLicence { tag } => write!(
+                f,
+                "HRTF dataset licence `{tag}` is flagged or unverified; allowed open datasets are \
+                 SADIE II (Apache-2.0) and MIT Media Lab KEMAR (citation)"
+            ),
+            Self::InvalidHrtfDataset { reason } => {
+                write!(f, "invalid HRTF or ambisonic dataset: {reason}")
             }
         }
     }

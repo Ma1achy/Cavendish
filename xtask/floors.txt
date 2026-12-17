@@ -320,7 +320,70 @@
 # 1 in cav-app, 1 in cav): quick 2065 + 6 = 2071.
 # TASK-S21-17 (Rgba16Float HDR route, shared tone.wgsl include, plain-average bloom resolve, and
 # per-sample final pass): +4 quick tests in cav-render::hdr::tests: quick 2071 + 4 = 2075.
-quick 2075
+# TASK-S31-04 (HRTF: SADIE II 48 kHz set, FIR convolver, time-aligned interpolation, ambisonic bus):
+# +4 quick tests in cav-audio: quick 2075 + 4 = 2079.
+# TASK-S21-19 (Rgba16Float bloom pyramid, NNLS PSF solver, in-shader RNE upsample combine):
+# +5 quick tests in cav-render::bloom::tests: quick 2079 + 5 = 2084.
+# TASK-S6-31 (tree-rig generator, per-part broadleaf materials, turned graded-density reads):
+# +8 quick tests in cav-sim::tree_rig + 3 in cav-core (graded/kernel): quick 2084 + 11 = 2095.
+# TASK-S21-18 (exposure as data, PostExposure -24..+24 EV, T-EXP1):
+# +3 quick tests in cav-render::hdr::tests: quick 2095 + 3 = 2098.
+# TASK-S21-21 (PostSpec in LookSpec, schema, badge, data-look refusal, T-LOOK1):
+# +3 quick in cav-sim + 2 in cav-render + 1 in cav-app: quick 2098 + 6 = 2104.
+# TASK-S31-05 (R2 occlusion, slab transmission, Fresnel diffraction, SA-3/SA-4):
+# +4 quick in cav-audio + 1 in cav-sim::world: quick 2104 + 5 = 2109.
+# TASK-S21-22 (bloom quality ladder Off/Low/Standard/High, shared resolve scratch, runtime caps, T-BLM6):
+# +3 quick in cav-render + 1 in cav-app: quick 2109 + 4 = 2113.
+# TASK-S31-06 (R3 late reverberation: world-snapped probe field, coarse stair-step normals, FDN reverb, SA-2/SA-2b/SA-9/SA-10):
+# +6 quick in cav-audio + 1 in cav::cli: quick 2113 + 7 = 2120.
+# TASK-S21-03 (direct sun cast shadows: clipmap occupancy volume, DDA traversal, edge fade, frame cap):
+# +7 quick in cav-render: quick 2120 + 7 = 2127.
+# TASK-S6-32 (instanced 200-tree rig drawing through body-local mesh cache and QuadArena, per-bone materials):
+# +4 quick in cav-render::instanced_rigs: quick 2127 + 4 = 2131.
+# TASK-S31-07 (echoes and early reflections: 256-ray fan, image-source taps, per-tap HRIR, R4 diffraction, SA-11):
+# +4 quick in cav-audio + 1 in cav::cli: quick 2131 + 5 = 2136.
+# TASK-S21-23 (volumetric lamp haze from S21-10 light volume + analytic atan cores, T-HAZE1):
+# +5 quick in cav-render: quick 2136 + 5 = 2141.
+# TASK-S31-08 (acoustic source tree: integer fixed-point octree summaries, cut, audibility culling, SA-12):
+# +4 quick in cav-audio: quick 2141 + 4 = 2145.
+# TASK-S6-34 (visual-only sway rung: GPU vertex-shader modal bend + foliage/grass/cloth/rope rustle, VSW-1..5):
+# +5 quick in cav-render::sway: quick 2145 + 5 = 2150.
+# TASK-S21-20 (the emitter splat rule: compute-culled bilinear splat for < 6 px emitters, T-BLM5):
+# +4 quick in cav-render::emitter_splat::tests: quick 2150 + 4 = 2154.
+# TASK-S21-34 (Clouds C1: 2-D quantized voxel-cell cloud shell, wind advection, lighting, silver lining, ground shadows):
+# +5 quick in cav-core::clouds::tests: quick 2154 + 5 = 2159.
+# TASK-S31-09 (web audio: AudioWorklet host, postMessage wire codec, native == wasm32 bit identity, SA-7/SA-20):
+# +4 quick in cav-audio + 1 in cav-app + 1 in xtask: quick 2159 + 6 = 2165.
+# TASK-S21-35 (Clouds C2: 3D hierarchical voxel DDA multi-type volumetric clouds, Schneider-Vos noise, Wrenninge scattering):
+# +4 quick in cav-core::clouds + 1 in cav-render::clouds: quick 2165 + 5 = 2170.
+# TASK-S21-38 (Haze and weather presets: WeatherSpec, presets, Koschmieder visibility, grey-white fog, clouds/wind coupling):
+# +6 quick (3 in cav-sim::weather, 1 in cav-sim::look, 1 in cav-render::look, 1 in cav-app::shell): quick 2170 + 6 = 2176.
+# feat/terrain-masks-and-forest (seamless 360-degree Expr terrain masks + procedural multi-species Layer::Forest):
+# +2 quick in cav-core::recipe + 3 in cav-sim::world::tests::recipe: quick 2176 + 5 = 2181.
+# TASK-S21-30 (Sun and Moon discs: analytic coverage, limb darkening, transmittance dimming, Moon BRDF/earthshine/atmosphere light, sun_glare splat):
+# +5 quick (1 in cav-core::sky::disc, 1 in cav-sim::look, 3 in cav-render::sky): quick 2181 + 5 = 2186.
+# TASK-S21-31 (Twilight and the night sky: continuous +10..-20 deg handover, Earth shadow, Jensen night-sky components, 61 summer white nights):
+# +6 quick (2 in cav-core::atmosphere, 2 in cav-core::sky, 1 in cav-sim::night_sky, 1 in cav-render::sky): quick 2186 + 6 = 2192.
+# feat/cloud-sculpt (sculpted billowing 3D voxel cloud undersides + softer underside shading):
+# +1 quick (cav-core::clouds::tests::c2_sculpted_cumulus_base_has_multi_level_relief): quick 2192 + 1 = 2193.
+# feat/terrain-prefabs (Minecraft-style Fbm/Ridged/Warp/Spline Expr, botanical connected pipe-model forest.rs, modular PrefabSpec & WorldInstanceSpec):
+# +5 quick (3 in cav-core + 2 in cav-sim): quick 2193 + 5 = 2198.
+# TASK-S21-39 (Rain and wetness: Marshall-Palmer extinction, wetness BRDF, stateless streaks, Airy-Mie rainbow, shared RainSource audio):
+# +7 quick (2 in cav-core + 1 in cav-audio + 1 in cav-sim + 3 in cav-render): quick 2198 + 7 = 2205.
+# feat/sway-rig-tod (world pack_quads_with_sway, RopeHanging pendulum, multi-species BodySpec::tree + rig.wgsl Daylight/HDR/aerial, SolarSpec & --tod):
+# +5 quick (cav-sim + cav-render + cav): quick 2205 + 5 = 2210.
+# TASK-S21-36 (Cloud cost and the history-free rule: Cloud Dome K-slice CPU twin):
+# +1 quick (cav-core::clouds::tests::cd_1_2_3_cloud_dome_path_independence_k_slice_convergence_and_5m_pan_control): quick 2210 + 1 = 2211.
+# TASK-S21-37 (Cloud shadow map and aerial-perspective coupling: volumetric transmittance & D_cloud):
+# +3 quick (cav-core::clouds::tests::cs_1_..., cs_2_..., cs_3_cs_4_...): quick 2211 + 3 = 2214.
+# TASK-S25-59 (Geomorph and watertight seams: CDLOD per-vertex morph, 2:1 staircase corner pinning &
+# Newell ear-clipped stitches, L1->L0 matter-clamped skirts, RangeArena, world discard & band/stencil
+# retirement; LT-6, LT-8, GM-1, GM-2):
+# +13 quick (+5 in cav-core::voxel::coarse::mesh::tests, +3 in cav-sim::world::coarse::tests, +1 in
+# cav-sim::world::live_cut::tests, +1 net in cav-render::world::tests [6 new replacing 5 retired
+# band/dither tests], +2 in cav-engine::world::tests, +1 in cav-engine::world::cuts::tests):
+# quick 2214 + 13 = 2227.
+quick 2227
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -359,7 +422,43 @@ quick 2075
 # gpu 154 + 3 = 157.
 # TASK-S21-17 (4 GPU HDR-route tests in cav-render/tests/gpu_hdr.rs):
 # gpu 157 + 4 = 161.
-gpu 161
+# TASK-S21-19 (4 GPU bloom-pyramid tests in cav-render/tests/gpu_bloom.rs):
+# gpu 161 + 4 = 165.
+# TASK-S21-18 (3 GPU exposure tests in cav-render/tests/gpu_exp.rs):
+# gpu 165 + 3 = 168.
+# TASK-S21-21 (2 GPU PostSpec look tests in cav-render/tests/gpu_post_look.rs):
+# gpu 168 + 2 = 170.
+# TASK-S21-22 (4 GPU bloom-ladder tests in cav-render/tests/gpu_bloom_ladder.rs):
+# gpu 170 + 4 = 174.
+# TASK-S21-03 (3 GPU sun-shadow tests in cav-render/tests/gpu_sun_shadows.rs):
+# gpu 174 + 3 = 177.
+# TASK-S6-32 (4 GPU instanced-rig tests in cav-render/tests/gpu_instanced_rigs.rs):
+# gpu 177 + 4 = 181.
+# TASK-S21-23 (4 GPU lamp-haze tests in cav-render/tests/gpu_haze.rs):
+# gpu 181 + 4 = 185.
+# TASK-S6-34 (3 GPU visual-sway tests in cav-render/tests/gpu_sway.rs):
+# gpu 185 + 3 = 188.
+# TASK-S21-20 (3 GPU emitter-splat tests in cav-render/tests/gpu_emitter_splat.rs):
+# gpu 188 + 3 = 191.
+# TASK-S21-34 (3 GPU C1 cloud tests in cav-render/tests/gpu_clouds.rs):
+# gpu 191 + 3 = 194.
+# TASK-S21-35 (2 GPU C2 volumetric voxel-cloud tests in cav-render/tests/gpu_clouds.rs):
+# gpu 194 + 2 = 196.
+# TASK-S21-38 (4 GPU weather-preset tests in cav-render/tests/gpu_weather.rs):
+# gpu 196 + 4 = 200.
+# TASK-S21-30 (3 GPU Sun and Moon disc tests in cav-render/tests/gpu_sky_discs.rs):
+# gpu 200 + 3 = 203.
+# TASK-S21-31 (2 GPU twilight/night-sky tests in cav-render/tests/gpu_twilight_and_night_sky.rs):
+# gpu 203 + 2 = 205.
+# TASK-S21-39 (5 GPU rain/wetness/streak/rainbow/ledger tests in cav-render/tests/gpu_rain.rs):
+# gpu 205 + 5 = 210.
+# TASK-S21-36 (2 GPU Cloud Dome tests in cav-render/tests/gpu_clouds.rs: CD-1..CD-5 & 3-way 1080p benchmark):
+# gpu 210 + 2 = 212.
+# TASK-S21-37 (3 GPU cloud shadow map & aerial coupling tests in cav-render/tests/gpu_clouds.rs):
+# gpu 212 + 3 = 215.
+# TASK-S25-59 (7 retired gpu_the_band_* tests replaced 1-for-1 by 7 gpu_lt6_* tests in gpu_holes.rs,
+# plus +1 un-ignored gpu_a_still_camera_draws_the_same_frame in gpu_flicker.rs): gpu 215 + 1 = 216.
+gpu 216
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
