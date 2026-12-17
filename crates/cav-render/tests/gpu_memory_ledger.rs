@@ -168,10 +168,12 @@ fn gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer() {
         Arc::new(sm)
     };
     let mut wf_grown = wf.clone();
-    let k_left = (1, ChunkKey::new(-3, 0, 0));
-    let k_right = (1, ChunkKey::new(3, 0, 0));
-    // Place two `40,000`-vertex / `240,000`-index surfaces on an explicit `LodFrame::list` so
-    // buddy allocations (`2 × 65,536 > 65,536` verts and `2 × 262,144 > 393,216` indices) grow both!
+    // Place two `40,000`-vertex / `240,000`-index `L1` surfaces right at the origin inside
+    // `ViewSpec::home`'s frustum (`seen(&key) == true` in `prepare_list`) on an explicit
+    // `LodFrame::list` so buddy allocations (`2 × 65,536 > 65,536` verts and `2 × 262,144 > 393,216`
+    // indices) upload both and grow both `SurfaceArena` buffers `2×`!
+    let k_left = (1, ChunkKey::new(-1, 0, 0));
+    let k_right = (1, ChunkKey::new(0, 0, 0));
     wf_grown.surfaces.insert(k_left, Arc::clone(&big_surface));
     wf_grown.surfaces.insert(k_right, Arc::clone(&big_surface));
     let grown_lod =

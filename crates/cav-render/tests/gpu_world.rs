@@ -796,8 +796,12 @@ fn seam_partition_keys(v: &ViewSpec) -> (Vec<ChunkKey>, Vec<ChunkKey>) {
             }
         }
     }
+    // Keep the outer `L2` frustum cone (`D <= 448 m > 15 m / tan(2.5°) = 343.5 m`, `|y| <= 256 m >
+    // 192.5 m`) anchored to `(centre.x / 64).round()` so 100 % of the `320 × 180` viewport stays
+    // covered by terrain and the far `L2` boundary never jumps across the `x = 64 * j` swap.
+    let l2_eye_x = (centre.x / 64.0).round() as i64;
     let l2_lo_x = (snapped_l1_x - 1).div_euclid(2) - 1;
-    let l2_hi_x = (snapped_l1_x + 4).div_euclid(2) + 2;
+    let l2_hi_x = l2_eye_x + 7;
     let l1_covered = |l2_k: ChunkKey| {
         let x0 = l2_k.x * 2;
         let y0 = l2_k.y * 2;
@@ -808,7 +812,14 @@ fn seam_partition_keys(v: &ViewSpec) -> (Vec<ChunkKey>, Vec<ChunkKey>) {
     };
     let mut l2 = Vec::new();
     for kx in l2_lo_x..l2_hi_x {
-        for ky in -2..2 {
+        let y_rad = if kx - l2_eye_x >= 5 {
+            4
+        } else if kx - l2_eye_x >= 3 {
+            3
+        } else {
+            2
+        };
+        for ky in -y_rad..y_rad {
             for kz in -1..1 {
                 let key = ChunkKey::new(kx, ky, kz);
                 if !l1_covered(key) {
@@ -937,79 +948,176 @@ fn gpu_ring_seams_are_hidden() {
                 l2_set.extend(l2);
             }
         }
-        let l1_all: Vec<ChunkKey> = l1_set.into_iter().collect();
+        let mut l2_mesh_set = l2_set.clone();
+        for &k1 in &l1_set {
+            l2_mesh_set.extend(World::adjacent_parent_keys(k1));
+        }
+        let mut l1_brick_set = std::collections::BTreeSet::new();
+        for &k1 in &l1_set {
+            for dz in -1..=1i64 {
+                for dy in -1..=1i64 {
+                    for dx in -1..=1i64 {
+                        l1_brick_set.insert(ChunkKey::new(k1.x + dx, k1.y + dy, k1.z + dz));
+                    }
+                }
+            }
+        }
+        let mut l2_brick_set = std::collections::BTreeSet::new();
+        for &k2 in &l2_mesh_set {
+            for dz in -1..=1i64 {
+                for dy in -1..=1i64 {
+                    for dx in -1..=1i64 {
+                        l2_brick_set.insert(ChunkKey::new(k2.x + dx, k2.y + dy, k2.z + dz));
+                    }
+                }
+            }
+        }
+
+        type BuiltBrick = Option<Arc<cav_core::voxel::coarse::CoarseBrick>>;
+        type BuiltParent = Option<(f32, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>)>;
+
         let n_threads = cav_sim::read::threads().clamp(1, 6);
-        let chunk_len = l1_all.len().div_ceil(n_threads).max(1);
-        let worker_results: Vec<_> = std::thread::scope(|s| {
-            let handles: Vec<_> = l1_all
-                .chunks(chunk_len)
+        let l1_brick_vec: Vec<ChunkKey> = l1_brick_set.into_iter().collect();
+        let l1_b_chunk = l1_brick_vec.len().div_ceil(n_threads).max(1);
+        let mut brick_map: std::collections::HashMap<(u8, ChunkKey), BuiltBrick> =
+            std::collections::HashMap::with_capacity(l1_brick_vec.len() + l2_brick_set.len());
+        let l1_bricks_built: Vec<Vec<(ChunkKey, BuiltBrick)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = l1_brick_vec
+                .chunks(l1_b_chunk)
                 .map(|slice| {
                     let world_ref = &world;
                     s.spawn(move || {
-                        let mut memo = cav_sim::world::coarse::CoarseSurfaceMemo::default();
-                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
-                        let mut out: Vec<((u8, ChunkKey), Made)> = Vec::with_capacity(slice.len());
-                        for &key in slice {
-                            let built = world_ref
-                                .coarse_surface_linked_cached(
-                                    1,
-                                    key,
-                                    &mut memo.bricks,
-                                    &mut memo.parent_surfaces,
-                                    &mut mesher,
-                                )
-                                .unwrap()
-                                .map(|(_, sm)| Arc::new(sm));
-                            out.push(((1u8, key), built));
-                        }
-                        (out, memo.parent_surfaces)
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let mut local = cav_core::voxel::coarse::CoarseCache::new();
+                                (k, world_ref.coarse_brick(1, k, &mut local).unwrap())
+                            })
+                            .collect()
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (l1_entries, parents) in worker_results {
-            for (k, v) in l1_entries {
-                made.insert(k, v);
-            }
-            for (pk, pv) in parents {
-                if pk.0 == 2 {
-                    made.entry(pk).or_insert_with(|| pv.map(|(_, sm)| sm));
-                }
+        for batch in l1_bricks_built {
+            for (k, b) in batch {
+                brick_map.insert((1, k), b);
             }
         }
-        let missing_l2: Vec<ChunkKey> = l2_set.into_iter().filter(|&k| !made.contains_key(&(2, k))).collect();
-        if !missing_l2.is_empty() {
-            let l2_chunk = missing_l2.len().div_ceil(n_threads).max(1);
-            let l2_built: Vec<Vec<((u8, ChunkKey), Made)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = missing_l2
-                    .chunks(l2_chunk)
-                    .map(|slice| {
-                        let world_ref = &world;
-                        s.spawn(move || {
-                            let mut bricks = cav_core::voxel::coarse::CoarseCache::default();
-                            let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
-                            slice
-                                .iter()
-                                .map(|&key| {
-                                    (
-                                        (2, key),
-                                        world_ref
-                                            .coarse_surface(2, key, &mut bricks, &mut mesher)
-                                            .unwrap()
-                                            .map(Arc::new),
-                                    )
-                                })
-                                .collect()
-                        })
+
+        let l2_brick_vec: Vec<ChunkKey> = l2_brick_set.into_iter().collect();
+        let l2_b_chunk = l2_brick_vec.len().div_ceil(n_threads).max(1);
+        let l2_bricks_built: Vec<Vec<(ChunkKey, BuiltBrick)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let handles: Vec<_> = l2_brick_vec
+                .chunks(l2_b_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let mut local = cav_core::voxel::coarse::CoarseCache::new();
+                                for oct in 0..8i64 {
+                                    let ck = ChunkKey::new(
+                                        2 * k.x + (oct & 1),
+                                        2 * k.y + ((oct >> 1) & 1),
+                                        2 * k.z + ((oct >> 2) & 1),
+                                    );
+                                    if let Some(cb) = brick_map_ref.get(&(1, ck)) {
+                                        local.insert((1, ck), cb.clone());
+                                    }
+                                }
+                                (k, world_ref.coarse_brick(2, k, &mut local).unwrap())
+                            })
+                            .collect()
                     })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for batch in l2_built {
-                for (k, v) in batch {
-                    made.insert(k, v);
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in l2_bricks_built {
+            for (k, b) in batch {
+                brick_map.insert((2, k), b);
+            }
+        }
+
+        let l2_mesh_vec: Vec<ChunkKey> = l2_mesh_set.into_iter().collect();
+        let l2_m_chunk = l2_mesh_vec.len().div_ceil(n_threads).max(1);
+        let l2_meshes_built: Vec<Vec<(ChunkKey, BuiltParent)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let handles: Vec<_> = l2_mesh_vec
+                .chunks(l2_m_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let built = world_ref
+                                    .build_unlinked_surface_with(2, k, &mut mesher, &mut |lvl, bk| {
+                                        Ok(brick_map_ref.get(&(lvl, bk)).cloned().flatten())
+                                    })
+                                    .unwrap()
+                                    .map(|(pb, sm)| (world_ref.parent_error_cells(1, &pb), Arc::new(sm)));
+                                (k, built)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut l2_surface_map: std::collections::HashMap<ChunkKey, BuiltParent> =
+            std::collections::HashMap::with_capacity(l2_mesh_vec.len());
+        for batch in l2_meshes_built {
+            for (k, entry) in batch {
+                if l2_set.contains(&k) {
+                    made.insert((2, k), entry.as_ref().map(|(_, sm)| Arc::clone(sm)));
                 }
+                l2_surface_map.insert(k, entry);
+            }
+        }
+
+        let l1_all: Vec<ChunkKey> = l1_set.into_iter().collect();
+        let l1_m_chunk = l1_all.len().div_ceil(n_threads).max(1);
+        let top_level = cav_sim::world::cut::WorldCut::new(&world)
+            .map_or(0, |w| cav_sim::world::cut::CutSource::top_level(&w));
+        let l1_meshes_built: Vec<Vec<((u8, ChunkKey), Made)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let l2_map_ref = &l2_surface_map;
+            let handles: Vec<_> = l1_all
+                .chunks(l1_m_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                        slice
+                            .iter()
+                            .map(|&key| {
+                                let built = world_ref
+                                    .build_linked_surface_with(
+                                        1,
+                                        key,
+                                        top_level,
+                                        &mut mesher,
+                                        &mut |lvl, bk| Ok(brick_map_ref.get(&(lvl, bk)).cloned().flatten()),
+                                        &mut |_pl, pk, _m, _fb| Ok(l2_map_ref.get(&pk).cloned().flatten()),
+                                    )
+                                    .unwrap()
+                                    .map(|(_, sm)| Arc::new(sm));
+                                ((1u8, key), built)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in l1_meshes_built {
+            for (k, v) in batch {
+                made.insert(k, v);
             }
         }
     }
