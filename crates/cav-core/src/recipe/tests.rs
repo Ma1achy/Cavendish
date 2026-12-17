@@ -1461,7 +1461,11 @@ fn eval_box_encloses_eval_and_is_tight_on_warped_ridged() {
         for &(x0, x1, y0, y1) in &boxes {
             let (lo, hi) = expr.eval_box(x0, x1, y0, y1, seed);
             let (c_lo, c_hi) = compiled.eval_box(x0, x1, y0, y1, seed);
-            assert_eq!((c_lo.to_bits(), c_hi.to_bits()), (lo.to_bits(), hi.to_bits()), "{name}: compiled eval_box parity");
+            assert_eq!(
+                (c_lo.to_bits(), c_hi.to_bits()),
+                (lo.to_bits(), hi.to_bits()),
+                "{name}: compiled eval_box parity"
+            );
             assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "{name}: bad box [{lo}, {hi}]");
             for iy in 0..=8 {
                 let fy = f64::from(iy) / 8.0;

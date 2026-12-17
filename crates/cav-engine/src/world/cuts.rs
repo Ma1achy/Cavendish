@@ -212,13 +212,7 @@ impl PaneCuts {
     /// (one `select` over thousands of nodes costs far more than a build of one of them, so a build a
     /// pass made a settle of N nodes N passes: 87 s over the town, measured, TASK-S25-63), until
     /// `most` are made or, after the first, `milliseconds` or `deadline` have passed.
-    fn run(
-        &mut self,
-        milliseconds: f64,
-        batch: u64,
-        most: u64,
-        deadline: Option<web_time::Instant>,
-    ) -> bool {
+    fn run(&mut self, milliseconds: f64, batch: u64, most: u64, deadline: Option<web_time::Instant>) -> bool {
         if self.provisional() == 0 {
             return false;
         }

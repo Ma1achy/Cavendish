@@ -1083,7 +1083,8 @@ impl BrickWalk<'_> {
     fn fill(&mut self, active_indices: &[usize], morton_key: u32, depth: u8) {
         let corner = decode(morton_key);
         let side = 1u32 << depth;
-        let at = self.lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * self.cell;
+        let at =
+            self.lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * self.cell;
         let s = f64::from(side) * self.cell;
         let block = Aabb::new(at, at + Vec3::new(s, s, s));
         let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
@@ -1120,7 +1121,8 @@ impl BrickWalk<'_> {
                     self.fill(&active, morton::child(morton_key, depth, octant), depth - 1);
                 }
                 let new = &self.leaves[before..];
-                if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material) {
+                if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material)
+                {
                     let merged = Leaf { key: morton_key, level: depth, count: 1, material: new[0].material };
                     self.leaves.truncate(before);
                     self.leaves.push(merged);

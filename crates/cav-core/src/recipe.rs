@@ -60,8 +60,7 @@ use crate::voxel::morton::{self, decode, span};
 use crate::voxel::shape::Cover;
 use crate::voxel::world::{
     CHUNK_CELLS, CHUNK_DEPTH, CHUNK_SIDE, Chunk, ChunkKey, HeightGroupKey, MAX_CHUNK_WORK, MAX_KEY,
-    MAX_MATERIALS,
-    Piece, Solid, WorldGrid, cell_index,
+    MAX_MATERIALS, Piece, Solid, WorldGrid, cell_index,
 };
 use crate::voxel::{Aabb, Budget, Leaf, MAX_SUPERSAMPLE, VoxTree, VoxelError};
 
@@ -624,10 +623,7 @@ fn mul_intervals((al, ah): (f64, f64), (bl, bh): (f64, f64)) -> (f64, f64) {
     if p.iter().any(|v| v.is_nan()) {
         (f64::NAN, f64::NAN)
     } else {
-        (
-            p.iter().copied().fold(f64::INFINITY, f64::min),
-            p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        )
+        (p.iter().copied().fold(f64::INFINITY, f64::min), p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
     }
 }
 
@@ -1055,14 +1051,7 @@ impl CompiledExpr {
         *regs.last().unwrap_or(&0.0)
     }
 
-    pub(crate) fn eval_box(
-        &self,
-        x_lo: f64,
-        x_hi: f64,
-        y_lo: f64,
-        y_hi: f64,
-        seed: u64,
-    ) -> (f64, f64) {
+    pub(crate) fn eval_box(&self, x_lo: f64, x_hi: f64, y_lo: f64, y_hi: f64, seed: u64) -> (f64, f64) {
         if x_lo.is_nan() || x_hi.is_nan() || y_lo.is_nan() || y_hi.is_nan() {
             return (f64::NAN, f64::NAN);
         }
@@ -1193,12 +1182,7 @@ impl CompiledExpr {
                     let (al, ah) = regs[a as usize];
                     let (bl, bh) = regs[b as usize];
                     let (tl, th) = regs[t as usize];
-                    if al.is_nan()
-                        || ah.is_nan()
-                        || bl.is_nan()
-                        || bh.is_nan()
-                        || tl.is_nan()
-                        || th.is_nan()
+                    if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() || tl.is_nan() || th.is_nan()
                     {
                         (f64::NAN, f64::NAN)
                     } else {
@@ -1301,8 +1285,16 @@ impl CompiledExpr {
                     if amplitude.is_nan() || gain.is_nan() {
                         (f64::NAN, f64::NAN)
                     } else {
-                        let (s_lo, s_hi) =
-                            ridged_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, gain, keyed(seed, salt));
+                        let (s_lo, s_hi) = ridged_box(
+                            x_lo,
+                            x_hi,
+                            y_lo,
+                            y_hi,
+                            spacing_log2,
+                            octaves,
+                            gain,
+                            keyed(seed, salt),
+                        );
                         let (lo, hi) = if amplitude >= 0.0 {
                             (amplitude * s_lo, amplitude * s_hi)
                         } else {
@@ -1319,10 +1311,8 @@ impl CompiledExpr {
                         let base_seed = keyed(seed, salt);
                         let sx = keyed(base_seed, 0x5741_5200);
                         let sy = keyed(base_seed, 0x5741_5280);
-                        let (fx_lo, fx_hi) =
-                            fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sx);
-                        let (fy_lo, fy_hi) =
-                            fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sy);
+                        let (fx_lo, fx_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sx);
+                        let (fy_lo, fy_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sy);
                         let disp = displacement_m.abs();
                         let disp_pad = disp * (1.0 + 32.0 * f64::EPSILON);
                         let (dx_lo, dx_hi) = if scale >= 0.0 {
@@ -1547,17 +1537,11 @@ impl Expr {
                 if cx.is_nan() || cy.is_nan() || rx.is_nan() || ry.is_nan() {
                     return (f64::NAN, f64::NAN);
                 }
-                let dx_min = if x_lo <= *cx && *cx <= x_hi {
-                    0.0
-                } else {
-                    (x_lo - cx).abs().min((x_hi - cx).abs())
-                };
+                let dx_min =
+                    if x_lo <= *cx && *cx <= x_hi { 0.0 } else { (x_lo - cx).abs().min((x_hi - cx).abs()) };
                 let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
-                let dy_min = if y_lo <= *cy && *cy <= y_hi {
-                    0.0
-                } else {
-                    (y_lo - cy).abs().min((y_hi - cy).abs())
-                };
+                let dy_min =
+                    if y_lo <= *cy && *cy <= y_hi { 0.0 } else { (y_lo - cy).abs().min((y_hi - cy).abs()) };
                 let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
                 let (u_min, u_max) = (dx_min / rx.abs(), dx_max / rx.abs());
                 let (v_min, v_max) = (dy_min / ry.abs(), dy_max / ry.abs());
@@ -1570,33 +1554,21 @@ impl Expr {
                 if cx.is_nan() || cy.is_nan() || sx.is_nan() || sy.is_nan() {
                     return (f64::NAN, f64::NAN);
                 }
-                let dx_min = if x_lo <= *cx && *cx <= x_hi {
-                    0.0
-                } else {
-                    (x_lo - cx).abs().min((x_hi - cx).abs())
-                };
+                let dx_min =
+                    if x_lo <= *cx && *cx <= x_hi { 0.0 } else { (x_lo - cx).abs().min((x_hi - cx).abs()) };
                 let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
-                let dy_min = if y_lo <= *cy && *cy <= y_hi {
-                    0.0
-                } else {
-                    (y_lo - cy).abs().min((y_hi - cy).abs())
-                };
+                let dy_min =
+                    if y_lo <= *cy && *cy <= y_hi { 0.0 } else { (y_lo - cy).abs().min((y_hi - cy).abs()) };
                 let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
                 let (u_min, u_max) = (dx_min / sx.abs(), dx_max / sx.abs());
                 let (v_min, v_max) = (dy_min / sy.abs(), dy_max / sy.abs());
                 let q_min = 0.5 * (u_min * u_min + v_min * v_min);
                 let q_max = 0.5 * (u_max * u_max + v_max * v_max);
                 let eps = 8.0 * f64::EPSILON;
-                let lo = if q_max >= 700.0 {
-                    0.0
-                } else {
-                    (crate::portable::portable_exp(-q_max) - eps).max(0.0)
-                };
-                let hi = if q_min >= 700.0 {
-                    0.0
-                } else {
-                    (crate::portable::portable_exp(-q_min) + eps).min(1.0)
-                };
+                let lo =
+                    if q_max >= 700.0 { 0.0 } else { (crate::portable::portable_exp(-q_max) - eps).max(0.0) };
+                let hi =
+                    if q_min >= 700.0 { 0.0 } else { (crate::portable::portable_exp(-q_min) + eps).min(1.0) };
                 (lo, hi)
             }
             Self::Ramp { x0, y0, x1, y1 } => {
@@ -3479,13 +3451,8 @@ impl HeightTileGrid {
             for tx in 0..n {
                 let x0 = lo[0] + tx as f64 * tile_w;
                 let x1 = if tx + 1 == n { hi[0] } else { lo[0] + (tx + 1) as f64 * tile_w };
-                let (h_lo, h_hi) = height.eval_box(
-                    x0 - edge_slack,
-                    x1 + edge_slack,
-                    y0 - edge_slack,
-                    y1 + edge_slack,
-                    seed,
-                );
+                let (h_lo, h_hi) =
+                    height.eval_box(x0 - edge_slack, x1 + edge_slack, y0 - edge_slack, y1 + edge_slack, seed);
                 tiles.push((h_lo, h_hi));
                 let c_idx = (ty / 8) * 8 + (tx / 8);
                 coarse[c_idx].0 = coarse[c_idx].0.min(h_lo);
@@ -4509,10 +4476,7 @@ impl HeightBlock8 {
                 );
             }
         }
-        let m3 = HeightCellMip::merge(
-            HeightCellMip::merge(m2[0], m2[1]),
-            HeightCellMip::merge(m2[2], m2[3]),
-        );
+        let m3 = HeightCellMip::merge(HeightCellMip::merge(m2[0], m2[1]), HeightCellMip::merge(m2[2], m2[3]));
         Self { cols, cols_data, m0, m1, m2, m3 }
     }
 
@@ -4679,10 +4643,7 @@ fn build_height_block8(
     let g_idx = if let Some(pos) = shared_groups.iter().position(|g| g.group == gk.group) {
         pos
     } else {
-        shared_groups.push(SharedChunkGrid {
-            group: gk.group,
-            blocks: (0..16).map(|_| None).collect(),
-        });
+        shared_groups.push(SharedChunkGrid { group: gk.group, blocks: (0..16).map(|_| None).collect() });
         shared_groups.len() - 1
     };
     let slot = &mut shared_groups[g_idx].blocks[b_idx];
@@ -4690,8 +4651,7 @@ fn build_height_block8(
         let k = usize::from(supersample);
         let cols = 8 * k;
         let n_cols = cols * cols;
-        let mut by_member: Vec<Vec<(f64, f64)>> =
-            (0..gk.count).map(|_| Vec::with_capacity(n_cols)).collect();
+        let mut by_member: Vec<Vec<(f64, f64)>> = (0..gk.count).map(|_| Vec::with_capacity(n_cols)).collect();
         let mut row_out = Vec::with_capacity(gk.count);
         let x0 = (bx * 8) as u32;
         let y0 = (by * 8) as u32;
@@ -4710,10 +4670,7 @@ fn build_height_block8(
                 }
             }
         }
-        *slot = Some(SharedChunkCols {
-            cols,
-            by_member: by_member.into_iter().map(Some).collect(),
-        });
+        *slot = Some(SharedChunkCols { cols, by_member: by_member.into_iter().map(Some).collect() });
     }
     let shared = slot.as_mut()?;
     if let Some(cols_data) = shared.by_member.get_mut(gk.member).and_then(Option::take) {

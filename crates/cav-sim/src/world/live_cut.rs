@@ -385,7 +385,8 @@ impl LiveCut {
         let bound = self.bound.get();
         let lane_caches: std::sync::Mutex<Vec<(CoarseCache, usize)>> =
             std::sync::Mutex::new(Vec::with_capacity(threads));
-        let results: Vec<std::sync::Mutex<Option<Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>>>> =
+        type BrickBuildResult = Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>;
+        let results: Vec<std::sync::Mutex<Option<BrickBuildResult>>> =
             (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
         let world = &self.world;
         crate::pool::run(threads, pending.len(), &|idx| {

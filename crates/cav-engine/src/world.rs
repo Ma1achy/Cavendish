@@ -724,7 +724,9 @@ impl Streaming {
             let refining_parents: HashSet<Want> = drawn
                 .iter()
                 .copied()
-                .filter(|w| w.0 > 0 && cut_strict_ancestors.contains(w) && needed_strict_ancestors.contains(w))
+                .filter(|w| {
+                    w.0 > 0 && cut_strict_ancestors.contains(w) && needed_strict_ancestors.contains(w)
+                })
                 .collect();
             for &k in self.frame.chunks.keys() {
                 if keep.len() < most && refining_parents.contains(&(1, k.parent())) {
@@ -735,7 +737,8 @@ impl Streaming {
             if max_brick_level > 0 {
                 for &(dl, dk) in &drawn {
                     for anc_l in (dl + 1)..=max_brick_level {
-                        drawn_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(dl, dk, anc_l)));
+                        drawn_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(dl, dk, anc_l)));
                     }
                 }
             }
@@ -813,12 +816,7 @@ impl Streaming {
         self.step_inner(most, f64::INFINITY, Some(deadline))
     }
 
-    fn step_inner(
-        &mut self,
-        most: usize,
-        milliseconds: f64,
-        deadline: Option<web_time::Instant>,
-    ) -> bool {
+    fn step_inner(&mut self, most: usize, milliseconds: f64, deadline: Option<web_time::Instant>) -> bool {
         let infinite = milliseconds.is_infinite();
         let settle = infinite && most >= MAX_BUILDS_PER_POLL;
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.

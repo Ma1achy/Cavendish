@@ -647,16 +647,7 @@ impl PrefabInstanceSolid {
             .map(|&(m, lb)| (m, transform_aabb(&lb, pos, sin_yaw, cos_yaw, scale)))
             .collect();
         let inv_scale = 1.0 / scale;
-        Self {
-            prefab,
-            position: pos,
-            sin_yaw,
-            cos_yaw,
-            scale,
-            inv_scale,
-            world_bounds,
-            material_bounds,
-        }
+        Self { prefab, position: pos, sin_yaw, cos_yaw, scale, inv_scale, world_bounds, material_bounds }
     }
 
     /// Transforms a world point `p` into this instance's local prefab frame.

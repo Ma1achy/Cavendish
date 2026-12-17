@@ -316,10 +316,7 @@ impl SampleBlock4 {
                 );
             }
         }
-        let m2 = SampleMip::merge(
-            SampleMip::merge(m1[0], m1[1]),
-            SampleMip::merge(m1[2], m1[3]),
-        );
+        let m2 = SampleMip::merge(SampleMip::merge(m1[0], m1[1]), SampleMip::merge(m1[2], m1[3]));
         Self { cols, cols_data, m0, m1, m2 }
     }
 
@@ -422,10 +419,7 @@ fn build_sample_block4(
     let g_idx = if let Some(pos) = shared_groups.iter().position(|g| g.group == gk.group) {
         pos
     } else {
-        shared_groups.push(SharedSampleGrid {
-            group: gk.group,
-            blocks: (0..64).map(|_| None).collect(),
-        });
+        shared_groups.push(SharedSampleGrid { group: gk.group, blocks: (0..64).map(|_| None).collect() });
         shared_groups.len() - 1
     };
     let slot = &mut shared_groups[g_idx].blocks[b_idx];
@@ -435,8 +429,7 @@ fn build_sample_block4(
         let y0 = by * 4;
         let cols = 4 * k;
         let n_cols = cols * cols;
-        let mut by_member: Vec<Vec<(f64, f64)>> =
-            (0..gk.count).map(|_| Vec::with_capacity(n_cols)).collect();
+        let mut by_member: Vec<Vec<(f64, f64)>> = (0..gk.count).map(|_| Vec::with_capacity(n_cols)).collect();
         let mut row_out = Vec::with_capacity(gk.count);
         for ly in 0..4usize {
             let cy_lo = brick_lo.y + (y0 + ly) as f64 * cell;
@@ -454,10 +447,7 @@ fn build_sample_block4(
                 }
             }
         }
-        *slot = Some(SharedSampleCols {
-            cols,
-            by_member: by_member.into_iter().map(Some).collect(),
-        });
+        *slot = Some(SharedSampleCols { cols, by_member: by_member.into_iter().map(Some).collect() });
     }
     let shared = slot.as_mut()?;
     if let Some(cols_data) = shared.by_member.get_mut(gk.member).and_then(Option::take) {
@@ -470,15 +460,13 @@ fn build_sample_block4(
 impl SampleWalk<'_> {
     fn visit(&mut self, active_indices: &[usize], corner: [usize; 3], lvl: u8) {
         let side = 1usize << lvl;
-        let lo = self.brick_lo
-            + Vec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * self.cell;
+        let lo = self.brick_lo + Vec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * self.cell;
         let s = side as f64 * self.cell;
         let node_box = Aabb::new(lo, lo + Vec3::new(s, s, s));
         let step = self.cell / self.k as f64;
         let z_sample_lo = lo.z + 0.5 * step;
-        let z_sample_hi = self.brick_lo.z
-            + (corner[2] + side - 1) as f64 * self.cell
-            + ((self.k - 1) as f64 + 0.5) * step;
+        let z_sample_hi =
+            self.brick_lo.z + (corner[2] + side - 1) as f64 * self.cell + ((self.k - 1) as f64 + 0.5) * step;
         let z_pad = 4.0 * f64::EPSILON * (z_sample_lo.abs().max(z_sample_hi.abs()) + 1.0);
         let (sz_lo, sz_hi) = (z_sample_lo - z_pad, z_sample_hi + z_pad);
         let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
