@@ -48,7 +48,7 @@ pub const MAX_CUT_NODES: u64 = 8192;
 /// pyramid of one batch of builds is shared, then let go.
 const MAX_KEPT_BRICKS: usize = 48;
 /// The most the pyramid holds **during** a call (a settle makes hundreds of builds in one).
-const MAX_BRICKS_IN_A_BATCH: usize = 128;
+const MAX_BRICKS_IN_A_BATCH: usize = 4096;
 
 /// What one [`LiveCut::cut`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,20 +274,176 @@ impl LiveCut {
         state: &CutState,
         allowance: u64,
     ) -> LiveRun {
+        self.cut_until(view, budget, options, state, allowance, None)
+    }
+
+    /// As [`Self::cut`], stopping between build waves if `max_duration` elapses (after building at
+    /// least one wave).
+    #[must_use]
+    pub fn cut_until(
+        &self,
+        view: &View,
+        budget: Option<Budget>,
+        options: CutOptions,
+        state: &CutState,
+        allowance: u64,
+        max_duration: Option<std::time::Duration>,
+    ) -> LiveRun {
+        if allowance > 1 && self.bound.get() >= MAX_BRICKS_IN_A_BATCH {
+            #[cfg(not(target_arch = "wasm32"))]
+            let deadline = max_duration.map(|d| std::time::Instant::now() + d);
+            #[cfg(target_arch = "wasm32")]
+            let _ = max_duration;
+            let mut left = allowance;
+            let mut total_built = 0u64;
+            while left > 0 {
+                #[cfg(not(target_arch = "wasm32"))]
+                if total_built > 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                self.allowance.set(0);
+                self.built.set(0);
+                let probe = super::cut::select(self, view, budget, options, state);
+                let pending: Vec<NodeKey> = {
+                    let memo = self.memo.borrow();
+                    probe
+                        .drawn
+                        .iter()
+                        .copied()
+                        .filter(|&(level, key)| level > 0 && !memo.contains_key(&(level, key)))
+                        .filter(|&(level, key)| self.world.reaches_brick(level, key))
+                        .take(left as usize)
+                        .collect()
+                };
+                if pending.is_empty() {
+                    let provisional = self.count_provisional(&probe);
+                    self.trim_cache();
+                    return LiveRun { cut: probe, provisional, built: total_built };
+                }
+                if pending.len() == 1 {
+                    self.allowance.set(left);
+                    self.built.set(0);
+                    let cut = super::cut::select(self, view, budget, options, state);
+                    self.allowance.set(0);
+                    let built = self.built.get();
+                    total_built += built;
+                    left = left.saturating_sub(built);
+                    if built == 0 || left == 0 {
+                        let provisional = self.count_provisional(&cut);
+                        self.trim_cache();
+                        return LiveRun { cut, provisional, built: total_built };
+                    }
+                    continue;
+                }
+                let built = self.build_batch_parallel(&pending);
+                total_built += built;
+                left = left.saturating_sub(built);
+                if built == 0 {
+                    break;
+                }
+            }
+            self.allowance.set(0);
+            self.built.set(0);
+            let cut = super::cut::select(self, view, budget, options, state);
+            let provisional = self.count_provisional(&cut);
+            self.trim_cache();
+            return LiveRun { cut, provisional, built: total_built };
+        }
         self.allowance.set(allowance);
         self.built.set(0);
         let cut = super::cut::select(self, view, budget, options, state);
         self.allowance.set(0);
-        let provisional = cut
-            .drawn
+        let provisional = self.count_provisional(&cut);
+        self.trim_cache();
+        LiveRun { cut, provisional, built: self.built.get() }
+    }
+
+    fn count_provisional(&self, cut: &Cut) -> u64 {
+        let memo = self.memo.borrow();
+        cut.drawn
             .iter()
-            .filter(|&&(level, key)| level > 0 && !self.memo.borrow().contains_key(&(level, key)))
+            .filter(|&&(level, key)| level > 0 && !memo.contains_key(&(level, key)))
             .filter(|&&(level, key)| self.world.reaches_brick(level, key))
-            .count() as u64;
+            .count() as u64
+    }
+
+    fn trim_cache(&self) {
         if self.cache.borrow().len() > MAX_KEPT_BRICKS {
             self.cache.borrow_mut().clear();
         }
-        LiveRun { cut, provisional, built: self.built.get() }
+    }
+
+    fn build_batch_parallel(&self, pending: &[NodeKey]) -> u64 {
+        let threads = if crate::pool::asked().is_some() {
+            crate::read::threads()
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get()).min(12)
+        }
+        .min(pending.len())
+        .max(1);
+        let seed_cache = self.cache.borrow().clone();
+        let bound = self.bound.get();
+        let lane_caches: std::sync::Mutex<Vec<(CoarseCache, usize)>> =
+            std::sync::Mutex::new(Vec::with_capacity(threads));
+        let results: Vec<std::sync::Mutex<Option<Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>>>> =
+            (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let world = &self.world;
+        crate::pool::run(threads, pending.len(), &|idx| {
+            let (mut local_cache, mut local_held) = lane_caches
+                .lock()
+                .expect("lane cache lock")
+                .pop()
+                .unwrap_or_else(|| (seed_cache.clone(), seed_cache.len()));
+            let (level, key) = pending[idx];
+            let made = world.coarse_brick(level, key, &mut local_cache);
+            if bound >= MAX_BRICKS_IN_A_BATCH {
+                local_cache.retain(|&(lvl, _), _| lvl >= 1);
+            }
+            while local_cache.len() > bound {
+                local_cache.pop_first();
+            }
+            local_held = local_held.max(local_cache.len());
+            *results[idx].lock().expect("result lock") = Some(made);
+            lane_caches.lock().expect("lane cache lock").push((local_cache, local_held));
+        });
+        {
+            let mut cache = self.cache.borrow_mut();
+            let mut peak = self.held_most.get();
+            for (wcache, wheld) in lane_caches.into_inner().expect("lane cache lock") {
+                peak = peak.max(wheld);
+                for (k, v) in wcache {
+                    cache.entry(k).or_insert(v);
+                }
+            }
+            while cache.len() > bound {
+                cache.pop_first();
+            }
+            self.held_most.set(peak.max(cache.len()));
+        }
+        let mut built = 0u64;
+        for (i, &(level, key)) in pending.iter().enumerate() {
+            let Some(made) = results[i].lock().expect("result").take() else {
+                continue;
+            };
+            built += 1;
+            let info = match made {
+                Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
+                Ok(Some(brick)) => NodeInfo {
+                    empty: false,
+                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                    cost: 1,
+                },
+                Err(_) => {
+                    self.failed.set(self.failed.get() + 1);
+                    NodeInfo { empty: false, error: 0, cost: 1 }
+                }
+            };
+            if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
+                *self.empty_snapshot.borrow_mut() = None;
+            }
+            self.memo.borrow_mut().insert((level, key), info);
+        }
+        built
     }
 }
 
@@ -329,6 +485,9 @@ impl CutSource for LiveCut {
         {
             // Finest first (the map is ordered by level): the coarse bricks are what the next builds share.
             let mut cache = self.cache.borrow_mut();
+            if self.bound.get() >= MAX_BRICKS_IN_A_BATCH {
+                cache.retain(|&(lvl, _), _| lvl >= 1);
+            }
             while cache.len() > self.bound.get() {
                 cache.pop_first();
             }

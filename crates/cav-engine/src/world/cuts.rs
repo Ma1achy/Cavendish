@@ -205,14 +205,20 @@ impl PaneCuts {
     /// Makes unknown nodes' `E`, a few at a time: at least one when any is unknown, then more while
     /// `milliseconds` last (and under [`MOST_BUILDS_A_STEP`]). True when a pane's list changed.
     pub fn step(&mut self, milliseconds: f64) -> bool {
-        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP)
+        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP, None)
     }
 
     /// The steps' loop: each pass is one `select` per pane that makes up to `batch` unknown nodes
     /// (one `select` over thousands of nodes costs far more than a build of one of them, so a build a
     /// pass made a settle of N nodes N passes: 87 s over the town, measured, TASK-S25-63), until
-    /// `most` are made or, after the first, `milliseconds` have passed.
-    fn run(&mut self, milliseconds: f64, batch: u64, most: u64) -> bool {
+    /// `most` are made or, after the first, `milliseconds` or `deadline` have passed.
+    fn run(
+        &mut self,
+        milliseconds: f64,
+        batch: u64,
+        most: u64,
+        deadline: Option<web_time::Instant>,
+    ) -> bool {
         if self.provisional() == 0 {
             return false;
         }
@@ -221,7 +227,10 @@ impl PaneCuts {
         let mut changed = false;
         let mut made = 0u64;
         while self.provisional() > 0 && made < most {
-            if made > 0 && started.elapsed().as_secs_f64() * 1e3 > milliseconds {
+            if made > 0
+                && (started.elapsed().as_secs_f64() * 1e3 > milliseconds
+                    || deadline.is_some_and(|d| web_time::Instant::now() >= d))
+            {
                 break;
             }
             let Some(live) = &self.live else { break };
@@ -231,12 +240,14 @@ impl PaneCuts {
                 if self.panes[pane].provisional == 0 {
                     continue;
                 }
-                let run = live.cut(
+                let remaining = deadline.map(|d| d.saturating_duration_since(web_time::Instant::now()));
+                let run = live.cut_until(
                     &view,
                     Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
                     self.options,
                     &self.panes[pane].state,
                     batch.min(most - made).max(1),
+                    remaining,
                 );
                 made += run.built;
                 progressed |= run.built > 0;
@@ -273,7 +284,12 @@ impl PaneCuts {
     /// Makes every unknown node's `E` and settles the lists (for a client that takes one picture).
     /// True when a pane's list changed.
     pub fn complete(&mut self) -> bool {
-        self.run(f64::INFINITY, COMPLETE_BATCH, u64::MAX)
+        self.run(f64::INFINITY, COMPLETE_BATCH, u64::MAX, None)
+    }
+
+    /// As [`Self::complete`], stopping once `deadline` has passed (after at least one batch).
+    pub fn complete_until(&mut self, deadline: Option<web_time::Instant>) -> bool {
+        self.run(f64::INFINITY, 4096, u64::MAX, deadline)
     }
 
     /// How many drawn nodes, over the panes, are drawn only because their `E` is not made yet.
@@ -628,7 +644,7 @@ pub(super) mod tests {
             }
             let unsettled = many.list(0).unwrap().to_vec();
             while one.provisional() > 0 {
-                one.run(f64::INFINITY, 1, 1);
+                one.run(f64::INFINITY, 1, 1, None);
                 passes.0 += 1;
             }
             many.complete();

@@ -25,8 +25,130 @@ pub const MAX_INSTANCES: usize = 4_096;
 pub const TEST_COTTAGE_RON: &str = include_str!("../../../../scenes/prefabs/test_cottage.ron");
 
 /// Built-in prefabs `(name, repo_relative_path, ron_text)` bundled from `scenes/prefabs/`.
-pub const BUILTIN_PREFABS: &[(&str, &str, &str)] =
-    &[("test_cottage", "scenes/prefabs/test_cottage.ron", TEST_COTTAGE_RON)];
+pub const BUILTIN_PREFABS: &[(&str, &str, &str)] = &[
+    ("test_cottage", "scenes/prefabs/test_cottage.ron", TEST_COTTAGE_RON),
+    // Alpine Houses
+    (
+        "alpine_chalet_gable",
+        "scenes/prefabs/alpine_chalet_gable.ron",
+        include_str!("../../../../scenes/prefabs/alpine_chalet_gable.ron"),
+    ),
+    (
+        "alpine_tavern_inn",
+        "scenes/prefabs/alpine_tavern_inn.ron",
+        include_str!("../../../../scenes/prefabs/alpine_tavern_inn.ron"),
+    ),
+    (
+        "alpine_farmhouse",
+        "scenes/prefabs/alpine_farmhouse.ron",
+        include_str!("../../../../scenes/prefabs/alpine_farmhouse.ron"),
+    ),
+    // Alpine Castle Kit
+    (
+        "alpine_castle_keep",
+        "scenes/prefabs/alpine_castle_keep.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_keep.ron"),
+    ),
+    (
+        "alpine_castle_gatehouse",
+        "scenes/prefabs/alpine_castle_gatehouse.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_gatehouse.ron"),
+    ),
+    (
+        "alpine_castle_turret",
+        "scenes/prefabs/alpine_castle_turret.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_turret.ron"),
+    ),
+    (
+        "alpine_castle_wall",
+        "scenes/prefabs/alpine_castle_wall.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_wall.ron"),
+    ),
+    // Alpine Landmarks & Bridge
+    (
+        "alpine_windmill",
+        "scenes/prefabs/alpine_windmill.ron",
+        include_str!("../../../../scenes/prefabs/alpine_windmill.ron"),
+    ),
+    (
+        "arched_stone_bridge",
+        "scenes/prefabs/arched_stone_bridge.ron",
+        include_str!("../../../../scenes/prefabs/arched_stone_bridge.ron"),
+    ),
+    (
+        "market_stall_a",
+        "scenes/prefabs/market_stall_a.ron",
+        include_str!("../../../../scenes/prefabs/market_stall_a.ron"),
+    ),
+    // Aegean Cycladic Buildings
+    (
+        "aegean_house_stepped",
+        "scenes/prefabs/aegean_house_stepped.ron",
+        include_str!("../../../../scenes/prefabs/aegean_house_stepped.ron"),
+    ),
+    (
+        "aegean_villa_terrace",
+        "scenes/prefabs/aegean_villa_terrace.ron",
+        include_str!("../../../../scenes/prefabs/aegean_villa_terrace.ron"),
+    ),
+    (
+        "aegean_taverna_pergola",
+        "scenes/prefabs/aegean_taverna_pergola.ron",
+        include_str!("../../../../scenes/prefabs/aegean_taverna_pergola.ron"),
+    ),
+    (
+        "aegean_blue_dome_chapel",
+        "scenes/prefabs/aegean_blue_dome_chapel.ron",
+        include_str!("../../../../scenes/prefabs/aegean_blue_dome_chapel.ron"),
+    ),
+    // Aegean Boats & Harbour
+    (
+        "aegean_caique_large",
+        "scenes/prefabs/aegean_caique_large.ron",
+        include_str!("../../../../scenes/prefabs/aegean_caique_large.ron"),
+    ),
+    (
+        "aegean_sailboat_small",
+        "scenes/prefabs/aegean_sailboat_small.ron",
+        include_str!("../../../../scenes/prefabs/aegean_sailboat_small.ron"),
+    ),
+    (
+        "aegean_skiff",
+        "scenes/prefabs/aegean_skiff.ron",
+        include_str!("../../../../scenes/prefabs/aegean_skiff.ron"),
+    ),
+    (
+        "aegean_lighthouse",
+        "scenes/prefabs/aegean_lighthouse.ron",
+        include_str!("../../../../scenes/prefabs/aegean_lighthouse.ron"),
+    ),
+    (
+        "harbour_quay_bollard",
+        "scenes/prefabs/harbour_quay_bollard.ron",
+        include_str!("../../../../scenes/prefabs/harbour_quay_bollard.ron"),
+    ),
+    // Street Lanterns, Festoons & Props
+    (
+        "street_post_lantern",
+        "scenes/prefabs/street_post_lantern.ron",
+        include_str!("../../../../scenes/prefabs/street_post_lantern.ron"),
+    ),
+    (
+        "festoon_lantern_line",
+        "scenes/prefabs/festoon_lantern_line.ron",
+        include_str!("../../../../scenes/prefabs/festoon_lantern_line.ron"),
+    ),
+    (
+        "harbour_pier_lamp",
+        "scenes/prefabs/harbour_pier_lamp.ron",
+        include_str!("../../../../scenes/prefabs/harbour_pier_lamp.ron"),
+    ),
+    (
+        "timber_cart_barrels",
+        "scenes/prefabs/timber_cart_barrels.ron",
+        include_str!("../../../../scenes/prefabs/timber_cart_barrels.ron"),
+    ),
+];
 
 const fn default_instance_scale() -> f64 {
     1.0

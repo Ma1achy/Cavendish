@@ -84,6 +84,7 @@ impl Session {
         }
         let frame = self.engine.frame(pane)?;
         if frame.content != cav_engine::PaneContent::Scene {
+            self.engine.set_forward_enabled(true);
             // A plot is drawn by the code the application draws it with, once the signal it
             // shows is the scene's (or as it stands, saying so, if that takes longer than the wait).
             self.engine.settle(PLOT_PATIENCE);
@@ -95,8 +96,12 @@ impl Session {
         // The world's chunks and bricks this pane and the towers want, made before the picture.
         // The world's read, when an overlay draws its octree or a tower's cut; then its streaming
         // for what the cut names.
+        if self.engine.needs_world_read() {
+            self.engine.set_forward_enabled(true);
+        }
         self.engine.settle_overlays(PLOT_PATIENCE);
-        self.engine.settle_world(WORLD_PATIENCE);
+        self.engine.set_background_streaming(false);
+        let _ = self.engine.settle_world(WORLD_PATIENCE);
         self.gpu()?;
         let (gpu, renderer) = self.gpu.as_ref().expect("just created");
         let size = [size[0].max(1), size[1].max(1)];

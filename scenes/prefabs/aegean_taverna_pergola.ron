@@ -1,0 +1,450 @@
+(
+    description: "Waterfront Greek taverna (12.5 x 10.5 x 5.2 m) with deep 4.5 m shaded dining pergola, limestone foundation to -3.5 m, arched stone front openings, glowing windows, Aegean-blue double doors, swaying canvas shade strips, bougainvillea, and 3 hanging dining lanterns.",
+    parts: [
+        // --- Limestone foundation & waterfront dining terrace (z = -3.5..0.45 m) ---
+        Cuboid(
+            min: (-6.25, -3.0, -3.5),
+            max: (6.25, 3.0, 0.45),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-6.25, 3.0, -3.5),
+            max: (6.25, 7.5, 0.35),
+            material: "limestone",
+        ),
+
+        // --- Ground-floor whitewashed taverna building (12.5 x 6.0 x 4.4 m) ---
+        Cuboid(
+            min: (-6.25, -3.0, 0.45),
+            max: (6.25, 3.0, 4.40),
+            material: "whitewash",
+        ),
+        // Rooftop parapet coping
+        Cuboid(
+            min: (-6.25, -3.0, 4.40),
+            max: (6.25, -2.6, 4.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-6.25, 2.6, 4.40),
+            max: (6.25, 3.0, 4.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-6.25, -2.6, 4.40),
+            max: (-5.85, 2.6, 4.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (5.85, -2.6, 4.40),
+            max: (6.25, 2.6, 4.85),
+            material: "whitewash",
+        ),
+        // Kitchen terracotta chimney pot (up to z = 5.20 m)
+        Cylinder(
+            p0: (-4.5, -1.8, 4.35),
+            p1: (-4.5, -1.8, 5.20),
+            r0: 0.34,
+            r1: 0.28,
+            material: "terracotta",
+        ),
+
+        // Hollow taverna interior
+        Cuboid(
+            min: (-5.75, -2.5, 0.45),
+            max: (5.75, 2.5, 3.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Limestone arch surrounds on front facade (placed BEFORE cutouts) ---
+        // Centre entrance arch surround
+        Cuboid(
+            min: (-1.45, 2.50, 0.45),
+            max: (1.45, 3.12, 2.35),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (0.0, 2.50, 2.35),
+            p1: (0.0, 3.12, 2.35),
+            r0: 1.45,
+            r1: 1.45,
+            material: "limestone",
+        ),
+        // Left dining window arch surround
+        Cuboid(
+            min: (-4.95, 2.50, 1.00),
+            max: (-2.25, 3.12, 2.25),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (-3.60, 2.50, 2.25),
+            p1: (-3.60, 3.12, 2.25),
+            r0: 1.35,
+            r1: 1.35,
+            material: "limestone",
+        ),
+        // Right dining window arch surround
+        Cuboid(
+            min: (2.25, 2.50, 1.00),
+            max: (4.95, 3.12, 2.25),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (3.60, 2.50, 2.25),
+            p1: (3.60, 3.12, 2.25),
+            r0: 1.35,
+            r1: 1.35,
+            material: "limestone",
+        ),
+
+        // --- Arched stone front cutouts ---
+        // Centre doorway cutout
+        Cuboid(
+            min: (-1.10, 2.35, 0.45),
+            max: (1.10, 3.22, 2.35),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, 2.35, 2.35),
+            p1: (0.0, 3.22, 2.35),
+            r0: 1.10,
+            r1: 1.10,
+            material: "limestone",
+            cutout: true,
+        ),
+        // Left window cutout
+        Cuboid(
+            min: (-4.60, 2.35, 1.15),
+            max: (-2.60, 3.22, 2.25),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-3.60, 2.35, 2.25),
+            p1: (-3.60, 3.22, 2.25),
+            r0: 1.00,
+            r1: 1.00,
+            material: "limestone",
+            cutout: true,
+        ),
+        // Right window cutout
+        Cuboid(
+            min: (2.60, 2.35, 1.15),
+            max: (4.60, 3.22, 2.25),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (3.60, 2.35, 2.25),
+            p1: (3.60, 3.22, 2.25),
+            r0: 1.00,
+            r1: 1.00,
+            material: "limestone",
+            cutout: true,
+        ),
+
+        // --- Recessed Aegean-blue wooden double doors + glowing arched fanlight ---
+        Cuboid(
+            min: (-1.05, 2.45, 0.45),
+            max: (-0.06, 2.80, 2.40),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (0.06, 2.45, 0.45),
+            max: (1.05, 2.80, 2.40),
+            material: "aegean-blue",
+        ),
+        Cylinder(
+            p0: (0.0, 2.45, 2.40),
+            p1: (0.0, 2.80, 2.40),
+            r0: 0.95,
+            r1: 0.95,
+            material: "window-glow",
+        ),
+
+        // --- Recessed glowing dining windows + Aegean-blue shutters ---
+        Cuboid(
+            min: (-4.55, 2.45, 1.20),
+            max: (-2.65, 2.80, 2.30),
+            material: "window-glow",
+        ),
+        Cylinder(
+            p0: (-3.60, 2.45, 2.25),
+            p1: (-3.60, 2.80, 2.25),
+            r0: 0.92,
+            r1: 0.92,
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-5.30, 2.90, 1.10),
+            max: (-4.90, 3.25, 2.40),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-2.30, 2.90, 1.10),
+            max: (-1.90, 3.25, 2.40),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (2.65, 2.45, 1.20),
+            max: (4.55, 2.80, 2.30),
+            material: "window-glow",
+        ),
+        Cylinder(
+            p0: (3.60, 2.45, 2.25),
+            p1: (3.60, 2.80, 2.25),
+            r0: 0.92,
+            r1: 0.92,
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (1.90, 2.90, 1.10),
+            max: (2.30, 3.25, 2.40),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (4.90, 2.90, 1.10),
+            max: (5.30, 3.25, 2.40),
+            material: "aegean-blue",
+        ),
+
+        // --- West & East side windows ---
+        Cuboid(
+            min: (-6.40, -0.80, 1.25),
+            max: (-5.65, 0.80, 2.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-6.05, -0.75, 1.30),
+            max: (-5.70, 0.75, 2.50),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (5.65, -0.80, 1.25),
+            max: (6.40, 0.80, 2.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (5.70, -0.75, 1.30),
+            max: (6.05, 0.75, 2.50),
+            material: "window-glow",
+        ),
+
+        // --- Deep 4.5 m front dining pergola (y = 3.0..7.5 m) ---
+        // 4 limestone column plinths & whitewashed masonry columns
+        Cuboid(
+            min: (-6.10, 6.75, 0.35),
+            max: (-5.35, 7.50, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-6.00, 6.85, 0.85),
+            max: (-5.45, 7.40, 3.70),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-2.25, 6.75, 0.35),
+            max: (-1.50, 7.50, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-2.15, 6.85, 0.85),
+            max: (-1.60, 7.40, 3.70),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (1.50, 6.75, 0.35),
+            max: (2.25, 7.50, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (1.60, 6.85, 0.85),
+            max: (2.15, 7.40, 3.70),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (5.35, 6.75, 0.35),
+            max: (6.10, 7.50, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (5.45, 6.85, 0.85),
+            max: (6.00, 7.40, 3.70),
+            material: "whitewash",
+        ),
+
+        // Longitudinal front & wall ledger timber beams
+        Cuboid(
+            min: (-6.20, 6.90, 3.70),
+            max: (6.20, 7.35, 4.08),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-6.20, 3.00, 3.70),
+            max: (6.20, 3.40, 4.08),
+            material: "dark-timber",
+        ),
+        // 4 main cross-tie beams & 5 intermediate pergola rafters (all >= 0.35 m)
+        Cuboid(
+            min: (-5.92, 3.00, 3.70),
+            max: (-5.54, 7.50, 4.08),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-2.06, 3.00, 3.70),
+            max: (-1.68, 7.50, 4.08),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (1.68, 3.00, 3.70),
+            max: (2.06, 7.50, 4.08),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (5.54, 3.00, 3.70),
+            max: (5.92, 7.50, 4.08),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.00, 3.00, 4.05),
+            max: (-3.65, 7.50, 4.40),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-0.18, 3.00, 4.05),
+            max: (0.18, 7.50, 4.40),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (3.65, 3.00, 4.05),
+            max: (4.00, 7.50, 4.40),
+            material: "timber",
+        ),
+
+        // --- Swaying canvas shade strips (ClothSail) ---
+        RotatedBox(
+            centre: (-3.80, 5.20, 4.30),
+            size: (3.20, 3.80, 0.35),
+            rot_deg: (-3.0, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (-3.80, 3.30, 4.35),
+                span_m: 3.80,
+            )),
+        ),
+        RotatedBox(
+            centre: (0.00, 5.20, 4.30),
+            size: (3.10, 3.80, 0.35),
+            rot_deg: (-3.0, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.00, 3.30, 4.35),
+                span_m: 3.80,
+            )),
+        ),
+        RotatedBox(
+            centre: (3.80, 5.20, 4.30),
+            size: (3.20, 3.80, 0.35),
+            rot_deg: (-3.0, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (3.80, 3.30, 4.35),
+                span_m: 3.80,
+            )),
+        ),
+
+        // --- Bougainvillea climbing outer pergola columns ---
+        Ellipsoid(
+            centre: (-5.80, 7.10, 3.45),
+            radii: (0.85, 0.80, 1.05),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-4.85, 7.15, 4.05),
+            radii: (1.10, 0.65, 0.55),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (5.80, 7.10, 3.45),
+            radii: (0.85, 0.80, 1.05),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (4.85, 7.15, 4.05),
+            radii: (1.10, 0.65, 0.55),
+            material: "bougainvillea",
+        ),
+
+        // --- 3 warm hanging dining lanterns (lamp-glow + RopeHanging) ---
+        Cylinder(
+            p0: (-3.82, 5.25, 4.05),
+            p1: (-3.82, 5.25, 3.05),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-3.82, 5.25, 2.85),
+            radii: (0.26, 0.26, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (0.00, 5.25, 4.05),
+            p1: (0.00, 5.25, 3.05),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (0.00, 5.25, 2.85),
+            radii: (0.26, 0.26, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (3.82, 5.25, 4.05),
+            p1: (3.82, 5.25, 3.05),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (3.82, 5.25, 2.85),
+            radii: (0.26, 0.26, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.05,
+                length_m: 1.25,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)
