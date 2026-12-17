@@ -410,14 +410,22 @@ pub fn sway_displace(
                 0.25 * lat * weight,
             ]
         }
-        4 | 5 => {
-            let env = if mode == 5 { weight * weight } else { (PI * weight).sin() };
+        4 => {
+            let env = (PI * weight).sin();
             let sway = smooth_wave(t * r0[2] + along * 0.05 + cross_p * 0.07);
             let flutter = (2.0 * PI * weight + t * r1[2] + along * 0.2).sin() * r1[1];
             let lat = (sway * r0[1] + flutter) * u_norm * gust;
             let hx = e_v[0] * lat + d_hat[0] * (r0[3] * u_norm * u_norm);
             let hy = e_v[1] * lat + d_hat[1] * (r0[3] * u_norm * u_norm);
             [hx * env, hy * env, -0.15 * sway.abs() * r0[1] * u_norm * env]
+        }
+        5 => {
+            let sway = smooth_wave(t * r0[2] + along * 0.05 + cross_p * 0.07);
+            let flutter = (t * r1[2] + along * 0.2 + cross_p * 0.13).sin() * r1[1];
+            let lat = (sway * r0[1] + flutter) * u_norm * gust;
+            let hx = e_v[0] * lat + d_hat[0] * (r0[3] * u_norm * u_norm);
+            let hy = e_v[1] * lat + d_hat[1] * (r0[3] * u_norm * u_norm);
+            [hx * weight, hy * weight, -0.15 * sway.abs() * r0[1] * u_norm * weight]
         }
         _ => [0.0; 3],
     }

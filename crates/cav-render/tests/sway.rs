@@ -20,8 +20,9 @@ use cav_render::sway::{
     random_phase_flutter_control, sway_displace, sway_rules_table, unpack_sway_byte,
 };
 use cav_render::world::{
-    ChunkVertex, Mesh, frustum_planes, inflate_brick_bounds, pack_quads_with_sway, render_source,
-    unpack_quad_sway, visible, visible_inflated,
+    ChunkVertex, Mesh, compute_chunk_sway_bytes, frustum_planes, greedy_mesh_chunk,
+    greedy_mesh_chunk_with_sway, inflate_brick_bounds, pack_quads, pack_quads_with_sway, render_source,
+    sway_kinds_from_rules, unpack_quad_sway, visible, visible_inflated,
 };
 use cav_sim::look::LookSpec;
 use cav_sim::materials::{MaterialSpec, SwayRuleSpec, sway_rules};
@@ -415,4 +416,161 @@ fn vsw_5_wgsl_parses_cleanly_in_naga_and_wgsl_modules() {
 
     // Failing control: invalid WGSL fails parse.
     assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
+}
+
+#[test]
+fn vsw_6_world_chunk_sway_weight_packing_and_rope_pendulum() {
+    use cav_core::voxel::morton::encode;
+    let cell_idx = |x: u32, y: u32, z: u32| -> usize { ((z * 32 + y) * 32 + x) as usize };
+
+    // Material palette:
+    // 0: stone (rigid)
+    // 1: grass
+    // 2: foliage
+    // 3: cloth sail
+    // 4: rope cable
+    // 5: hanging rope
+    let mats = vec![
+        MaterialSpec::plain("stone", 2600.0, "#707070"),
+        MaterialSpec {
+            sway: Some(SwayRuleSpec { kind: SwayKind::Grass, ..SwayRuleSpec::oak_foliage() }),
+            ..MaterialSpec::plain("grass", 400.0, "#4b7f32")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec::oak_foliage()),
+            ..MaterialSpec::plain("oak foliage", 500.0, "#3a5a28")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec { kind: SwayKind::ClothSail, ..SwayRuleSpec::oak_foliage() }),
+            ..MaterialSpec::plain("cloth", 300.0, "#d8d0c0")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec { kind: SwayKind::RopeCable, ..SwayRuleSpec::oak_foliage() }),
+            ..MaterialSpec::plain("rope cable", 900.0, "#8a6d48")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec { kind: SwayKind::RopeHanging, ..SwayRuleSpec::oak_foliage() }),
+            ..MaterialSpec::plain("hanging chain", 7800.0, "#3a3a3a")
+        },
+    ];
+    let kinds = sway_kinds_from_rules(&sway_rules(&mats));
+
+    // Rigid chunk returns None and identical greedy-merged quads.
+    let rigid = ChunkCells {
+        key: ChunkKey::new(0, 0, 0),
+        leaves: vec![
+            Leaf { key: encode([4, 4, 4]), level: 0, count: 1, material: 0 },
+            Leaf { key: encode([5, 4, 4]), level: 0, count: 1, material: 0 },
+        ],
+        palette: vec![0],
+    };
+    assert!(compute_chunk_sway_bytes(&rigid, [None; 6], &kinds).is_none());
+    let (m_sway, sb_sway) = greedy_mesh_chunk_with_sway(&rigid, [None; 6], 0, None);
+    let m_plain = greedy_mesh_chunk(&rigid, [None; 6], 0);
+    assert_eq!(pack_quads(&m_plain), pack_quads_with_sway(&m_sway, &sb_sway));
+
+    // Build combined showcase chunk testing all 5 sway kinds + anchoring rules.
+    let mut leaves = Vec::new();
+    // 1) ClothSail: mast along z=2..=5 at (2, 10), flag flying +x for x=3..=8 at z=4, y=10.
+    for z in 2..=5u32 {
+        leaves.push(Leaf { key: encode([2, 10, z]), level: 0, count: 1, material: 0 });
+    }
+    for x in 3..=8u32 {
+        leaves.push(Leaf { key: encode([x, 10, 4]), level: 0, count: 1, material: 3 });
+    }
+    // 2) RopeCable: anchors at (2, 16, 6) and (10, 16, 6), span x=3..=9.
+    leaves.push(Leaf { key: encode([2, 16, 6]), level: 0, count: 1, material: 0 });
+    leaves.push(Leaf { key: encode([10, 16, 6]), level: 0, count: 1, material: 0 });
+    for x in 3..=9u32 {
+        leaves.push(Leaf { key: encode([x, 16, 6]), level: 0, count: 1, material: 4 });
+    }
+    // 3) RopeHanging: upper bracket at (14, 16, 12), chain z=11..=7, solid lantern bob at z=6.
+    leaves.push(Leaf { key: encode([14, 16, 12]), level: 0, count: 1, material: 0 });
+    for z in 7..=11u32 {
+        leaves.push(Leaf { key: encode([14, 16, z]), level: 0, count: 1, material: 5 });
+    }
+    leaves.push(Leaf { key: encode([14, 16, 6]), level: 0, count: 1, material: 0 });
+    // 4) Grass: stone ground at (20, 4, 1), blade z=2..=4.
+    leaves.push(Leaf { key: encode([20, 4, 1]), level: 0, count: 1, material: 0 });
+    for z in 2..=4u32 {
+        leaves.push(Leaf { key: encode([20, 4, z]), level: 0, count: 1, material: 1 });
+    }
+    // 5) Foliage: trunk at (24, 24, 5), leaves stretching x=25..=29.
+    leaves.push(Leaf { key: encode([24, 24, 5]), level: 0, count: 1, material: 0 });
+    for x in 25..=29u32 {
+        leaves.push(Leaf { key: encode([x, 24, 5]), level: 0, count: 1, material: 2 });
+    }
+
+    let chunk = ChunkCells { key: ChunkKey::new(0, 0, 0), leaves, palette: vec![0, 1, 2, 3, 4, 5] };
+    let grid = compute_chunk_sway_bytes(&chunk, [None; 6], &kinds).expect("sway bytes");
+
+    // Verify ClothSail weights (0 at mast x=3, ~1.0 at tip x=8).
+    let (k_cloth_pin, w_cloth_pin) = unpack_sway_byte(grid[cell_idx(3, 10, 4)]);
+    let (k_cloth_tip, w_cloth_tip) = unpack_sway_byte(grid[cell_idx(8, 10, 4)]);
+    assert_eq!(k_cloth_pin, SwayKind::ClothSail);
+    assert_eq!(k_cloth_tip, SwayKind::ClothSail);
+    assert!(w_cloth_pin < 0.05, "mast contact must stay pinned, got {w_cloth_pin}");
+    assert!(w_cloth_tip > 0.9, "free cloth tip must reach full weight, got {w_cloth_tip}");
+
+    // Verify RopeCable weights (0 at x=3, ~0.5 at midspan x=6, 1 at x=9).
+    let (k_r0, w_r0) = unpack_sway_byte(grid[cell_idx(3, 16, 6)]);
+    let (k_rmid, w_rmid) = unpack_sway_byte(grid[cell_idx(6, 16, 6)]);
+    let (k_r1, w_r1) = unpack_sway_byte(grid[cell_idx(9, 16, 6)]);
+    assert_eq!((k_r0, k_rmid, k_r1), (SwayKind::RopeCable, SwayKind::RopeCable, SwayKind::RopeCable));
+    assert!(w_r0 < 0.05 && w_r1 > 0.95, "endpoints must encode span edges: w0={w_r0} w1={w_r1}");
+    assert!((w_rmid - 0.5).abs() < 0.1, "midspan should be near 0.5, got {w_rmid}");
+
+    // Verify RopeHanging weights (0 at top z=11 touching bracket, ~1.0 at bottom z=7 above lantern bob).
+    let (k_htop, w_htop) = unpack_sway_byte(grid[cell_idx(14, 16, 11)]);
+    let (k_hmid, w_hmid) = unpack_sway_byte(grid[cell_idx(14, 16, 9)]);
+    let (k_hbot, w_hbot) = unpack_sway_byte(grid[cell_idx(14, 16, 7)]);
+    assert_eq!(
+        (k_htop, k_hmid, k_hbot),
+        (SwayKind::RopeHanging, SwayKind::RopeHanging, SwayKind::RopeHanging)
+    );
+    assert!(w_htop < 0.05, "upper bracket pin must stay anchored, got {w_htop}");
+    assert!(
+        w_hmid > w_htop && w_hbot > w_hmid && w_hbot > 0.9,
+        "monotone hang: {w_htop} < {w_hmid} < {w_hbot}"
+    );
+
+    // Verify Grass (0 at z=2 -> 1 at z=4) and Foliage (0.35 near wood -> 1.0 outer).
+    assert!(unpack_sway_byte(grid[cell_idx(20, 4, 2)]).1 < 0.05);
+    assert!(unpack_sway_byte(grid[cell_idx(20, 4, 4)]).1 > 0.95);
+    let w_fol_near = unpack_sway_byte(grid[cell_idx(25, 24, 5)]).1;
+    let w_fol_outer = unpack_sway_byte(grid[cell_idx(29, 24, 5)]).1;
+    assert!((w_fol_near - 0.35).abs() < 0.06, "foliage joint weight={w_fol_near}");
+    assert!(w_fol_outer > 0.9, "foliage tip weight={w_fol_outer}");
+
+    // Greedy meshing with sway preserves multiple distinct quantized weights in QuadArena packed output!
+    let (mesh, quad_sway) = greedy_mesh_chunk_with_sway(&chunk, [None; 6], 0, Some(&grid));
+    assert_eq!(quad_sway.len(), mesh.vertices.len() / 4);
+    let packed = pack_quads_with_sway(&mesh, &quad_sway);
+    let mut distinct_cloth_weights = std::collections::BTreeSet::new();
+    for p in packed {
+        let sb = unpack_quad_sway(p);
+        let (k, w) = unpack_sway_byte(sb);
+        if k == SwayKind::ClothSail {
+            distinct_cloth_weights.insert((w * 31.0).round() as u8);
+        }
+    }
+    assert!(
+        distinct_cloth_weights.len() >= 4,
+        "sway-split greedy meshing must emit multiple cloth weights, got {distinct_cloth_weights:?}"
+    );
+
+    // Coherent pendulum test for RopeHanging: vertical chain segments share sway direction (positive dot product).
+    let hang_rule = SwayRule::from_spec(&SwayRuleSpec {
+        kind: SwayKind::RopeHanging,
+        amplitude_m: 0.25,
+        ..SwayRuleSpec::oak_foliage()
+    });
+    let wind = active_wind(1.8);
+    let eye = [0.0, 0.0, 1.5];
+    let d_mid = sway_displace([14.0, 16.0, 9.0], 0, grid[cell_idx(14, 16, 9)], hang_rule, &wind, eye);
+    let d_bot = sway_displace([14.0, 16.0, 7.0], 0, grid[cell_idx(14, 16, 7)], hang_rule, &wind, eye);
+    let dot_xy = d_mid[0] * d_bot[0] + d_mid[1] * d_bot[1];
+    let mag_mid = (d_mid[0] * d_mid[0] + d_mid[1] * d_mid[1]).sqrt();
+    let mag_bot = (d_bot[0] * d_bot[0] + d_bot[1] * d_bot[1]).sqrt();
+    assert!(mag_bot > mag_mid && dot_xy > 0.0, "pendulum must swing coherently: mid={d_mid:?} bot={d_bot:?}");
 }

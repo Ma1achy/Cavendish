@@ -126,13 +126,21 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
         );
     }
 
-    if (mode == 4u) || (mode == 5u) {
-        // ---- 4/5. Ropes / cables (`sin(pi * w)`) and hanging fronds (`w^2`) ----
-        let env = select(sin(SWAY_PI * weight), weight * weight, mode == 5u);
+    if mode == 4u {
+        // ---- 4. Ropes / cables (`sin(pi * w)`) ----
+        let env = sin(SWAY_PI * weight);
         let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
         let flutter = sin(2.0 * SWAY_PI * weight + t * r1.z + along * 0.2) * r1.y;
         let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * u_norm * u_norm);
         return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * env;
+    }
+
+    if mode == 5u {
+        // ---- 5. Hanging ropes / chains / lanterns: coherent pendulum (`env = weight`) ----
+        let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
+        let flutter = sin(t * r1.z + along * 0.2 + cross_p * 0.13) * r1.y;
+        let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * u_norm * u_norm);
+        return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * weight;
     }
 
     return vec3<f32>(0.0);

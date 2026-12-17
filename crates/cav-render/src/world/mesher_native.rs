@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 
-use super::{Mesh, greedy_mesh_chunk};
+use super::{Mesh, SwayKind, mesh_chunk_for_world};
 
 /// Whether chunks can be meshed on threads of their own here.
 pub const AVAILABLE: bool = true;
@@ -17,11 +17,19 @@ pub const AVAILABLE: bool = true;
 /// How many chunks a thread may have handed to it and not yet taken back.
 pub const IN_FLIGHT_PER_THREAD: usize = 16;
 
-/// One chunk to mesh: its key, cells, its six neighbours (face order), which were resident, and
-/// its caller's profiler context.
-type Job = (ChunkKey, Arc<ChunkCells>, [Option<Arc<ChunkCells>>; 6], [bool; 6], bool, cav_prof::Context);
-/// One chunk meshed.
-type Done = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh);
+/// One chunk to mesh: its key, cells, its six neighbours (face order), which were resident,
+/// whether AO is enabled, active per-material sway kinds, and its caller's profiler context.
+type Job = (
+    ChunkKey,
+    Arc<ChunkCells>,
+    [Option<Arc<ChunkCells>>; 6],
+    [bool; 6],
+    bool,
+    Arc<[SwayKind]>,
+    cav_prof::Context,
+);
+/// One chunk meshed, with optional per-quad sway bytes.
+type Done = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh, Vec<u8>);
 
 /// The threads, and what has been handed to them and not yet taken back.
 pub(super) struct Mesher {
@@ -45,18 +53,16 @@ impl Mesher {
                 loop {
                     // The lock is held only while waiting for the next job.
                     let next = wanted.lock().map(|w| w.recv());
-                    let Ok(Ok((key, cells, neighbours, around, ao, prof_ctx))) = next else { return };
-                    let mesh = {
+                    let Ok(Ok((key, cells, neighbours, around, ao, sway_kinds, prof_ctx))) = next else {
+                        return;
+                    };
+                    let (mesh, sway_bytes) = {
                         let _adopted = cav_prof::adopt(prof_ctx);
                         cav_prof::span!(L2, "chunk.mesh");
                         let around = neighbours.each_ref().map(Option::as_deref);
-                        if ao {
-                            super::ao_mesh::greedy_mesh_chunk_ao(&cells, around, 0)
-                        } else {
-                            greedy_mesh_chunk(&cells, around, 0)
-                        }
+                        mesh_chunk_for_world(&cells, around, ao, false, &sway_kinds)
                     };
-                    if sent.send((key, cells, around, mesh)).is_err() {
+                    if sent.send((key, cells, around, mesh, sway_bytes)).is_err() {
                         return;
                     }
                 }
@@ -66,6 +72,7 @@ impl Mesher {
     }
 
     /// Hands a chunk to the threads.
+    #[allow(clippy::too_many_arguments)]
     pub fn send(
         &mut self,
         key: ChunkKey,
@@ -73,9 +80,10 @@ impl Mesher {
         neighbours: [Option<Arc<ChunkCells>>; 6],
         around: [bool; 6],
         ao: bool,
+        sway_kinds: Arc<[SwayKind]>,
         prof_ctx: cav_prof::Context,
     ) {
-        if self.jobs.send((key, cells, neighbours, around, ao, prof_ctx)).is_ok() {
+        if self.jobs.send((key, cells, neighbours, around, ao, sway_kinds, prof_ctx)).is_ok() {
             self.in_flight.insert(key);
         }
     }

@@ -370,7 +370,9 @@
 # +5 quick (3 in cav-core + 2 in cav-sim): quick 2193 + 5 = 2198.
 # TASK-S21-39 (Rain and wetness: Marshall-Palmer extinction, wetness BRDF, stateless streaks, Airy-Mie rainbow, shared RainSource audio):
 # +7 quick (2 in cav-core + 1 in cav-audio + 1 in cav-sim + 3 in cav-render): quick 2198 + 7 = 2205.
-quick 2205
+# feat/sway-rig-tod (world pack_quads_with_sway, RopeHanging pendulum, multi-species BodySpec::tree + rig.wgsl Daylight/HDR/aerial, SolarSpec & --tod):
+# +5 quick (cav-sim + cav-render + cav): quick 2205 + 5 = 2210.
+quick 2210
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
