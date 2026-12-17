@@ -246,8 +246,8 @@ impl CloudType {
             t * t * (3.0 - 2.0 * t)
         };
         match self {
-            Self::Cumulus => ss(0.0, 0.12, yn) * (1.0 - ss(0.45, 1.0, yn)),
-            Self::Stratocumulus => ss(0.0, 0.18, yn) * (1.0 - ss(0.70, 1.0, yn)),
+            Self::Cumulus => ss(0.0, 0.26, yn) * (1.0 - ss(0.45, 1.0, yn)),
+            Self::Stratocumulus => ss(0.0, 0.24, yn) * (1.0 - ss(0.70, 1.0, yn)),
             Self::Stratus => ss(0.0, 0.16, yn) * (1.0 - ss(0.74, 1.0, yn)),
             Self::Altocumulus => ss(0.0, 0.25, yn) * (1.0 - ss(0.65, 1.0, yn)),
             Self::Cirrus => (std::f32::consts::PI * yn).sin().max(0.0).powf(0.8),
@@ -1764,9 +1764,9 @@ impl CloudC2Cpu {
             (0.28 * day_factor * t_sun[2] + 0.006 + moon_floor * 1.4) * scale,
         ];
         let sky_ambient_bottom = [
-            (0.05 * day_factor * t_sun[0] + 0.001) * scale,
-            (0.05 * day_factor * t_sun[1] + 0.001) * scale,
-            (0.06 * day_factor * t_sun[2] + 0.002) * scale,
+            (0.095 * day_factor * t_sun[0] + 0.0015) * scale,
+            (0.090 * day_factor * t_sun[1] + 0.0015) * scale,
+            (0.080 * day_factor * t_sun[2] + 0.0020) * scale,
         ];
 
         let dual_phase = if control == CloudControl::IsotropicPhase {
@@ -1915,8 +1915,20 @@ impl CloudC2Cpu {
             return 0.0;
         }
         let top_mod = w[3].max(0.25);
-        let y_scaled = (y_norm / top_mod).clamp(0.0, 1.0);
-        if y_scaled >= 1.0 {
+        let shape_scale = 1.0 / self.domain_size_m.max(1.0);
+        let base_uvw =
+            [u_s * shape_scale * 1.5, v_s * shape_scale * 1.5, 0.18 + self.boil_params[3] * 0.0002];
+        let sb = self.sample_shape_128(base_uvw);
+        let base_var = sb[0] + (sb[1] - sb[0]) * 0.55;
+        let lift_amp = match self.cloud_type {
+            CloudType::Stratocumulus | CloudType::Altocumulus => 0.16,
+            CloudType::Stratus | CloudType::Cirrus => 0.06,
+            CloudType::Cumulus | CloudType::Cumulonimbus => 0.22,
+        };
+        let base_lift = lift_amp * (1.0 - 0.35 * cov) * smoothstep_f32(0.15, 0.85, base_var);
+        let span = (top_mod - base_lift).max(0.22);
+        let y_scaled = ((y_norm - base_lift) / span).clamp(0.0, 1.0);
+        if y_norm <= base_lift || y_scaled >= 1.0 {
             return 0.0;
         }
         let h_prof = self.cloud_type.vertical_profile(y_scaled);
@@ -1924,14 +1936,14 @@ impl CloudC2Cpu {
             return 0.0;
         }
 
-        let shape_scale = 1.0 / self.domain_size_m.max(1.0);
         let uvw =
             [u_s * shape_scale * 2.0, v_s * shape_scale * 2.0, y_scaled * 0.5 + self.boil_params[3] * 0.0005];
         let s = self.sample_shape_128(uvw);
         let low_fbm = 0.625 * s[1] + 0.25 * s[2] + 0.125 * s[3];
         let base_shape = remap_f32(s[0], -(1.0 - low_fbm), 1.0, 0.0, 1.0).clamp(0.0, 1.0);
         let shaped = base_shape * h_prof;
-        let threshold = 1.0 - cov * 0.85;
+        let edge_soft = smoothstep_f32(0.0, 0.30, y_scaled);
+        let threshold = (1.0 - cov * (0.68 + (0.88 - 0.68) * edge_soft)).clamp(0.10, 0.96);
         remap_f32(shaped, threshold, 1.0, 0.0, 1.0).clamp(0.0, 1.0)
     }
 
@@ -2165,13 +2177,13 @@ impl CloudC2Cpu {
                                 ];
                                 let alpha_face =
                                     (sigma_t / self.extinction_per_m.max(1.0e-4)).clamp(0.0, 1.0);
-                                let sun_face = 0.85
-                                    + 0.30
-                                        * (n_world[0] * self.sun_dir[0]
-                                            + n_world[1] * self.sun_dir[1]
-                                            + n_world[2] * self.sun_dir[2])
-                                            .max(-0.5);
-                                let face_mod = 1.0 + (sun_face - 1.0) * 0.45 * alpha_face;
+                                let face_weight = smoothstep_f32(0.05, 0.65, alpha_face);
+                                let bottom_damp = 0.50 + (1.0 - 0.50) * smoothstep_f32(-0.8, 0.0, n_world[2]);
+                                let n_dot_s = n_world[0] * self.sun_dir[0]
+                                    + n_world[1] * self.sun_dir[1]
+                                    + n_world[2] * self.sun_dir[2];
+                                let sun_face = 0.92 + 0.18 * n_dot_s * bottom_damp;
+                                let face_mod = 1.0 + (sun_face - 1.0) * 0.45 * face_weight;
 
                                 for oct in 0..3 {
                                     let sigma_n = sigma_t * b_pow[oct];
@@ -2196,7 +2208,9 @@ impl CloudC2Cpu {
                                     sigma_t,
                                     ds,
                                 );
-                                let up_mix = (0.35 + 0.65 * y_norm) * (0.85 + 0.15 * n_world[2]);
+                                let up_mix = ((0.35 + 0.65 * y_norm)
+                                    * (0.92 + 0.08 * n_world[2] * face_weight))
+                                    .clamp(0.0, 1.0);
                                 for c_idx in 0..3 {
                                     let amb = self.sky_ambient_bottom[c_idx]
                                         + (self.sky_ambient_top[c_idx] - self.sky_ambient_bottom[c_idx])
@@ -2842,5 +2856,61 @@ mod tests {
             }
         }
         assert!(max_bin_pop > 0.25, "control BinaryVoxelPop must produce > 0.25 pop (got {max_bin_pop})");
+    }
+
+    /// Sculpted cloud base produces genuine multi-level underside relief across `FairWeatherCumulus`
+    /// columns rather than a flat horizontal slab.
+    #[test]
+    fn c2_sculpted_cumulus_base_has_multi_level_relief() {
+        let spec = CloudSpec::fair_weather_cumulus();
+        let wind = CloudWindProfile::calm();
+        let atm = Atmosphere::clear_50km();
+        let cpu = CloudC2Cpu::build(
+            &spec,
+            &wind,
+            &atm,
+            Time::ZERO,
+            [0.0, 0.0],
+            1.6,
+            sun_at(45.0, 180.0),
+            1.0,
+            CloudControl::None,
+        );
+
+        let du = cpu.voxel_pitch_m[0];
+        let dv = cpu.voxel_pitch_m[1];
+        let dz = cpu.voxel_pitch_m[2];
+        let n_z = (cpu.thickness_m / dz).ceil() as i32;
+        let mut lowest_altitudes = std::collections::BTreeSet::new();
+        let mut occupied_cols = 0_u32;
+
+        for iu in 0..64_i32 {
+            let u = (iu as f32 + 0.5) * du;
+            for iv in 0..64_i32 {
+                let v = (iv as f32 + 0.5) * dv;
+                for iz in 0..n_z {
+                    let z = cpu.base_altitude_m + (iz as f32 + 0.5) * dz;
+                    let y_norm = (z - cpu.base_altitude_m) / cpu.thickness_m;
+                    let cheap = cpu.sample_cheap([u, v, z], y_norm);
+                    if cheap > 0.0 && cpu.sample_full([u, v, z], y_norm, cheap) > 1.0e-5 {
+                        lowest_altitudes.insert(iz);
+                        occupied_cols += 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(occupied_cols >= 32, "expected substantial cumulus column coverage, got {occupied_cols}");
+        assert!(
+            lowest_altitudes.len() >= 3,
+            "cumulus underside must span at least 3 distinct voxel altitudes, got {lowest_altitudes:?}"
+        );
+        let min_iz = *lowest_altitudes.iter().next().expect("non-empty");
+        let max_iz = *lowest_altitudes.iter().next_back().expect("non-empty");
+        assert!(
+            max_iz - min_iz >= 2,
+            "cumulus base vertical relief must span >= 2 voxel layers (min={min_iz}, max={max_iz})"
+        );
     }
 }
