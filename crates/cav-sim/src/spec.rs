@@ -672,8 +672,9 @@ pub struct BodySpec {
     /// Parametric articulated tree specification (`TreeRigSpec`), expanded into `rig` during
     /// scene loading and compilation so `.ron` scenes can spawn swaying multi-species trees
     /// concisely without writing 48 explicit bones. Mutually exclusive with `rig` and `shape`.
+    /// Boxed like `rig` so point/shape bodies pay one pointer rather than an inline tree spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tree: Option<crate::rig::TreeRigSpec>,
+    pub tree: Option<Box<crate::rig::TreeRigSpec>>,
     /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
     /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
     /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
@@ -1061,7 +1062,7 @@ impl BodySpec {
     #[must_use]
     pub fn tree(label: &str, tree: crate::rig::TreeRigSpec, position: [f64; 3]) -> Self {
         let mass = tree.stem_mass_kg + tree.branch_mass_kg + tree.foliage_mass_kg;
-        Self { tree: Some(tree), ..Self::moving(label, mass, Motion::Static { position }) }
+        Self { tree: Some(Box::new(tree)), ..Self::moving(label, mass, Motion::Static { position }) }
     }
 
     /// Where the body is and how it is turned at `t` seconds on the scene's clock: its motion's

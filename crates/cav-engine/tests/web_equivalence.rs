@@ -309,6 +309,49 @@ fn saved_world() -> Vec<(String, Vec<f64>)> {
     }
     let world = reloaded.to_world();
     let sample_chunk = world.chunk(ChunkKey::new(0, 0, 0)).expect("chunk").expect("matter");
+    let geomorph_bits: Vec<f64> = {
+        use cav_core::voxel::coarse::mesh::{
+            GPU_PACKED_WORDS, evaluate_packed_vertex, morph_factor_for_end_cells,
+        };
+        let eye = [-12.5f32, 7.25f32, 3.75f32];
+        let scale = 1318.0f32;
+        let mut vals = Vec::with_capacity(16);
+        for step in [0u32, 300, 325, 350, 375, 400] {
+            let dist = (step as f32 / 400.0f32) * 660.0f32;
+            let pos = [eye[0] + 0.6f32 * dist, eye[1] - 0.48f32 * dist, eye[2] + 0.64f32 * dist];
+            let m = morph_factor_for_end_cells(pos, eye, 0.4f32, scale, 1.25f32);
+            vals.push(f64::from(m.to_bits()));
+        }
+        let words: [u32; GPU_PACKED_WORDS] = [
+            0.25f32.to_bits(),
+            (-0.125f32).to_bits(),
+            14.5f32.to_bits(),
+            0x8080_8080,
+            0x10c8_c8c8, // anchor_hi bit 0 set
+            (-0.375f32).to_bits(),
+            0.5f32.to_bits(),
+            15.25f32.to_bits(),
+            0x02b4_b4b4, // face_mask +X
+            170u32 | (85u32 << 8) | (1u32 << 16),
+            1.25f32.to_bits(),
+        ];
+        let (p_eval, m_eval) = evaluate_packed_vertex(
+            &words,
+            [-6.4f32, -7.13, -3.41, 0.4],
+            [6.4f32, 5.67, 9.39],
+            [-220.0f32, 7.25, 3.75],
+            scale,
+            0,
+            0,
+            None,
+            false,
+        );
+        for c in p_eval {
+            vals.push(f64::from(c.to_bits()));
+        }
+        vals.push(f64::from(m_eval.to_bits()));
+        vals
+    };
     vec![
         ("saved_world/bytes.digest".to_owned(), halves(digest)),
         ("saved_world/content.hash".to_owned(), halves(reloaded.content_hash())),
@@ -316,6 +359,7 @@ fn saved_world() -> Vec<(String, Vec<f64>)> {
             "saved_world/chunk_0_0_0.leaves".to_owned(),
             vec![bytes.len() as f64, sample_chunk.tree.leaves.len() as f64],
         ),
+        ("geomorph/morph_and_vertex_bits".to_owned(), geomorph_bits),
     ]
 }
 

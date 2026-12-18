@@ -44,8 +44,30 @@ The cut says *which* bricks; the mesher says *how* a coarse one is drawn
    has a control arm: cubic faces for terraces, the cells' draw for box volume, a height field or a
    deleted feature for `LT-11` (`cav-sim/src/world/structures/surface.rs` rasterises the mesh back to
    the fixtures' finest cells).
-4. **A mesh is not yet drawn.** `SurfaceMesh::pack` gives the arena's words; the arena, its WGSL and
-   the GPU tests wait for `TASK-S25-48`'s quad arena.
+4. **Geomorph and watertight seams (`TASK-S25-59`).** `World::build_linked_surface_with`
+   (`crates/cav-sim/src/world/coarse.rs`, shared by `CoarseSurfaceMemo` and `cav-engine`'s
+   `SharedCoarseMemo`) links every coarse vertex across all `2³` overlapping parent bricks
+   (`SurfaceMesh::link_parents_with_errors`, recording per-vertex `morph_end_cells = 1.25 * min E_cut(P) / cell_k`
+   so `[0.75 b(v), b(v)]` reaches `m == 1` at both approach and coarsen swaps), builds 2D-projected
+   Newell ear-clipped `2:1` boundary `coarse_stitches` (`SurfaceMesh::build_coarse_stitches`, plus
+   staircase corner-bridge triangles in `SurfaceMesh::active_indices_with_pins` where finer-first
+   pinning holds vertices shared with a finer neighbour at `m = 0`) and matter-clamped inward
+   `L1 -> L0` `finer_skirts` (`SurfaceMesh::build_finer_skirts`), removes `< 1e-4 cell²` slivers,
+   and packs `11` `u32` words (`44 B`) per vertex in `SurfaceArena` (`SurfaceMesh::pack_gpu`; `12`
+   words / `48 B` on `per_chunk_draw`; `9` words in `SurfaceMesh::pack`) with exact upper-face
+   `hi_pad` anchoring (`0` ULP across shared `1:1` brick faces). `Seams::Dither` (`seams dither`,
+   default) enables CDLOD geomorph; `Seams::Off` (`seams off`) sets `morph_scale = 0`. On the GPU
+   (`crates/cav-render/src/world.rs`, `crates/cav-render/src/world_render.wgsl`), `WorldGpu`
+   buddy-allocates `surface_verts` and `surface_indices` storage buffers, computes 27-neighbour
+   coarser/finer pinning bitmasks (`surface_neighbour_masks`), expands `world_cull.wgsl` coarse
+   bounds by `4 · cell`, and draws smooth surfaces opaque via `vs_surface` / `vs_surface_chunk` and
+   `fs_surface` using exclusively `+ - * / sqrt min max` (`morph_range_for_end_cells`,
+   `morph_factor_for_end_cells`, `morph_factor_pinned`, `View::morph_scale_f32`), morphed octahedral
+   normals, morphed linear colours, morphed dual-cell fractional `shade_ao`, `surface_voxel_colour`,
+   `@group(1)` emitter light, and `@group(2)` aerial perspective. All world `discard` statements,
+   the seams' band pass, and stencil level-selection logic are retired (`LT-8`:
+   `WorldPipelines::world_noop_stencil`, `WorldPipelines::is_noop_stencil`, `0` `set_stencil_reference`
+   calls).
 5. Update `docs/ARCHITECTURE.md`'s row and the slice notes.
 
 ## Making the application draw the cut (`TASK-S25-63`)
