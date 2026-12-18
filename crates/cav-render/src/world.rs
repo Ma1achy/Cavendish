@@ -4427,6 +4427,7 @@ impl WorldGpu {
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
+            vol.set_fast_partial_vis(true);
             vol.set_ray_cap(Some(200_000));
             vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {

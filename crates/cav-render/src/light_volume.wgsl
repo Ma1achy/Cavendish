@@ -481,8 +481,8 @@ fn usable(g: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> bool {
     return 3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap);
 }
 
-// The node's analytic light at p (its lobes at their centroids), added to `acc`.
-fn add_node(g: u32, p: vec3<f32>) {
+// The node's analytic light at p (its lobes at their centroids), scaled by `vis`, added to `acc`.
+fn add_node(g: u32, p: vec3<f32>, vis: f32) {
     for (var i = 0u; i < 6u; i++) {
         let n = receiver(i);
         var e = 0.0;
@@ -496,7 +496,7 @@ fn add_node(g: u32, p: vec3<f32>) {
         if w6 != 0.0 {
             e = e + isotropic_point(p, n, vec3_at(g, 4u + 4u * 6u), w6);
         }
-        acc[i] = acc[i] + e;
+        acc[i] = acc[i] + e * vis;
     }
 }
 
@@ -557,7 +557,7 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         }
         if !shadows_on {
             used = used + 1u;
-            add_node(g, p);
+            add_node(g, p, 1.0);
             continue;
         }
         if facing <= DIRECT {
@@ -599,12 +599,17 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         }
         if lit == asked {
             used = used + 1u;
-            add_node(g, p);
+            add_node(g, p, 1.0);
         } else if lit > 0u {
-            for (var k = 0u; k < child_count; k++) {
-                if sp < STACK {
-                    stack[sp] = first_child + k;
-                    sp = sp + 1u;
+            if fill.shadow.z == 1u {
+                used = used + 1u;
+                add_node(g, p, f32(lit) / f32(asked));
+            } else {
+                for (var k = 0u; k < child_count; k++) {
+                    if sp < STACK {
+                        stack[sp] = first_child + k;
+                        sp = sp + 1u;
+                    }
                 }
             }
         }
