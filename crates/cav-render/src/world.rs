@@ -4368,6 +4368,9 @@ impl WorldGpu {
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
+            vol.set_extent(32);
+            vol.set_ray_cap(Some(200_000));
+            vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 return;
@@ -4441,8 +4444,8 @@ impl WorldGpu {
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
                         let _ = gpu.wait_idle();
+                        let _ = active.volume.drain_stats(gpu);
                     }
-                    let _ = active.volume.drain_stats(gpu);
                 });
             } else {
                 let _ = gpu.checked(|| {
