@@ -859,10 +859,38 @@ impl PrefabSpatialIndex {
         if !ext.overlaps(boxed) {
             return false;
         }
-        let tx0 = tile_coord(boxed.lo.x, self.tile_size);
-        let tx1 = tile_coord(boxed.hi.x, self.tile_size);
-        let ty0 = tile_coord(boxed.lo.y, self.tile_size);
-        let ty1 = tile_coord(boxed.hi.y, self.tile_size);
+        let query = if let Some(m) = material {
+            let Some(&(_, mb)) = self.material_bounds.iter().find(|&&(mat, _)| mat == m) else {
+                return false;
+            };
+            if !mb.overlaps(boxed) {
+                return false;
+            }
+            Aabb::new(
+                Vec3::new(
+                    boxed.lo.x.max(ext.lo.x).max(mb.lo.x),
+                    boxed.lo.y.max(ext.lo.y).max(mb.lo.y),
+                    boxed.lo.z.max(ext.lo.z).max(mb.lo.z),
+                ),
+                Vec3::new(
+                    boxed.hi.x.min(ext.hi.x).min(mb.hi.x),
+                    boxed.hi.y.min(ext.hi.y).min(mb.hi.y),
+                    boxed.hi.z.min(ext.hi.z).min(mb.hi.z),
+                ),
+            )
+        } else {
+            Aabb::new(
+                Vec3::new(boxed.lo.x.max(ext.lo.x), boxed.lo.y.max(ext.lo.y), boxed.lo.z.max(ext.lo.z)),
+                Vec3::new(boxed.hi.x.min(ext.hi.x), boxed.hi.y.min(ext.hi.y), boxed.hi.z.min(ext.hi.z)),
+            )
+        };
+        let tx0 = tile_coord(query.lo.x, self.tile_size);
+        let tx1 = tile_coord(query.hi.x, self.tile_size);
+        let ty0 = tile_coord(query.lo.y, self.tile_size);
+        let ty1 = tile_coord(query.hi.y, self.tile_size);
+        if tx0 > tx1 || ty0 > ty1 {
+            return false;
+        }
         let nx = i64::from(tx1) - i64::from(tx0) + 1;
         let ny = i64::from(ty1) - i64::from(ty0) + 1;
         let matches_inst = |inst: &PrefabInstanceSolid| match material {

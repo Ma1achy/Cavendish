@@ -88,7 +88,7 @@ pub fn has_path(scene: &SceneSpec, n: usize) -> bool {
 #[must_use]
 pub fn has_path_with(scene: &SceneSpec, poses: &Poses, n: usize) -> bool {
     let body = &scene.bodies[n];
-    if body.motion.as_live().is_some() || orbit_rate(body).is_some() {
+    if body.motion.as_live().is_some() || resolved_orbit_rate(poses, n, body).is_some() {
         return true;
     }
     if body.motion.is_plain() && !is_in_a_frame(poses, n) {
@@ -105,19 +105,31 @@ fn is_in_a_frame(poses: &Poses, n: usize) -> bool {
     poses.frames_of(n) > 0
 }
 
-/// How often a body's centre goes round the pivot it turns about, hertz: `Some` for a body on a
-/// `Spin` with a pivot (an offset rotor, whose centre moves though its motion may not), else
-/// `None`. Its path is the centre's, not the motion's alone (TASK-S6-09).
-#[must_use]
-pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
-    match &body.orientation {
+fn orientation_orbit_rate(orientation: Option<&cav_sim::Orientation>) -> Option<f64> {
+    match orientation {
         Some(cav_sim::Orientation::Spin { frequency, pivot, .. })
             if *frequency > 0.0 && *pivot != [0.0; 3] =>
         {
             Some(*frequency)
         }
+        Some(o @ cav_sim::Orientation::WindSpin { pivot, .. }) if *pivot != [0.0; 3] => {
+            o.frequency().filter(|&f| f > 0.0)
+        }
         _ => None,
     }
+}
+
+/// How often a body's centre goes round the pivot it turns about, hertz: `Some` for a body on a
+/// `Spin` (or explicit-`wind_speed` `WindSpin`) with a pivot (an offset rotor, whose centre moves
+/// though its motion may not), else `None`. Its path is the centre's, not the motion's alone
+/// (TASK-S6-09).
+#[must_use]
+pub fn orbit_rate(body: &BodySpec) -> Option<f64> {
+    orientation_orbit_rate(body.orientation.as_ref())
+}
+
+fn resolved_orbit_rate(poses: &Poses, n: usize, body: &BodySpec) -> Option<f64> {
+    orientation_orbit_rate(poses.orientation(n).or(body.orientation.as_ref()))
 }
 
 /// How many pieces each body's path may have in `scene`: [`PATH_PIECES`], or an even share of
@@ -147,7 +159,7 @@ pub fn span(scene: &SceneSpec, poses: &Poses, n: usize) -> Option<(f64, f64)> {
     let mut to = vanishes.min(duration).min(from + PATH_SPAN);
     // A body going round a pivot repeats as its motion does; one at rest does so as its turn
     // does; a moving one about a pivot has no one period to say (it is drawn over its life).
-    let period = match (orbit_rate(body), &body.motion) {
+    let period = match (resolved_orbit_rate(poses, n, body), &body.motion) {
         (Some(rate), Motion::Static { .. }) => Some(1.0 / rate),
         (Some(_), _) => None,
         (None, _) => poses.period(n),
@@ -345,7 +357,7 @@ fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), al
         return path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), 0.0, span, allowance);
     }
     let place = |t: f64| poses.position(n, t);
-    let rate = orbit_rate(&scene.bodies[n]).unwrap_or(0.0);
+    let rate = resolved_orbit_rate(poses, n, &scene.bodies[n]).unwrap_or(0.0);
     let fastest = poses.fastest(n).max(rate);
     path_through(&place, &seconds(&poses.breaks(n, span.0, span.1)), fastest, span, allowance)
 }
@@ -361,7 +373,7 @@ pub fn capped(scene: &SceneSpec) -> Vec<String> {
     for (n, body) in scene.bodies.iter().enumerate().filter(|(n, _)| has_path_with(scene, &poses, *n)) {
         let Some((from, to)) = span(scene, &poses, n) else { continue };
         let stretches = 1.0 + poses.breaks(n, from, to).len() as f64;
-        let fastest = poses.fastest(n).max(orbit_rate(body).unwrap_or(0.0));
+        let fastest = poses.fastest(n).max(resolved_orbit_rate(&poses, n, body).unwrap_or(0.0));
         let seeds = (to - from) * fastest.max(0.0) * SEEDS_PER_PERIOD + stretches;
         if seeds * f64::from(1_u32 << MAX_DEPTH) <= allowance as f64 {
             continue;
@@ -768,5 +780,38 @@ mod tests {
         // Control: drawing with the placeholder mass 1.0 gives a different path.
         let wrong = BodySpec::moving("wrong", 1.0, Motion::Live(live));
         assert_ne!(path(&scene_for(wrong), 0, 4096), expected);
+    }
+
+    #[test]
+    fn offset_wind_spin_rotor_draws_circular_orbit_when_scene_wind_is_present() {
+        use cav_sim::Orientation;
+        use cav_sim::rig::sway::{SwayWindProfile, SwayWindSpec};
+
+        let mut s = cav_sim::dev::void();
+        s.duration = 20.0;
+        let mut rotor = BodySpec::moving("wind-rotor", 1.0, Motion::Static { position: [0.0, 0.0, 10.0] });
+        rotor.orientation = Some(Orientation::WindSpin {
+            axis: [1.0, 0.0, 0.0],
+            radius: 4.0,
+            tip_speed_ratio: 5.0,
+            wind_speed: None,
+            phase: 0.0,
+            pivot: [0.0, 0.5, 0.0],
+        });
+        s.bodies = vec![rotor];
+
+        // With calm/absent scene wind, an offset WindSpin rotor stays at rest (no orbit path).
+        assert!(!has_path(&s, 0));
+
+        // With 8 m/s wind, Posess resolves wind_speed = 8 m/s -> nonzero orbit rate and closed circle path.
+        s.wind = Some(SwayWindSpec {
+            direction: [1.0, 0.0],
+            u_star: 0.0,
+            profile: SwayWindProfile::PowerLaw { reference_speed: 8.0, exponent: 0.0, displacement: 0.0 },
+            ..SwayWindSpec::default()
+        });
+        assert!(has_path(&s, 0));
+        let p = path(&s, 0, 4096);
+        assert!(p.pieces() > 8, "expected curved circular orbit, got {} pieces", p.pieces());
     }
 }

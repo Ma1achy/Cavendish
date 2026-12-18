@@ -384,12 +384,16 @@ impl Octree {
                 let (summary, leaves) = if let Some(old) = was {
                     (old.summary, old.leaves)
                 } else {
-                    let parts: Vec<Summary> =
-                        order[at..end].iter().map(|o| nodes[o.2 as usize].summary).collect();
+                    let mut parts = [Summary::empty(cav_core::Vec3::ZERO); 8];
+                    let count = end - at;
+                    assert!(count <= 8);
+                    for (slot, o) in parts[..count].iter_mut().zip(&order[at..end]) {
+                        *slot = nodes[o.2 as usize].summary;
+                    }
                     let centre = grid.brick_box(key.level, key.key).centre();
                     summed += 1;
                     (
-                        Summary::sum(centre, &parts),
+                        Summary::sum(centre, &parts[..count]),
                         order[at..end].iter().map(|o| nodes[o.2 as usize].leaves).sum(),
                     )
                 };

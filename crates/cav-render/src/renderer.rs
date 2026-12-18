@@ -549,20 +549,7 @@ fn make_scene_pipeline(
             } else {
                 wgpu::CompareFunction::GreaterEqual
             }),
-            // What writes depth marks the stencil as drawn (`world::READY_STENCIL`, the
-            // reference set at the pass's start): the world's seams' band pass tells the
-            // samples nothing drew by a stencil of 0 (TASK-S25-27).
-            stencil: if xray {
-                wgpu::StencilState::default()
-            } else {
-                let f = wgpu::StencilFaceState {
-                    compare: wgpu::CompareFunction::Always,
-                    fail_op: wgpu::StencilOperation::Keep,
-                    depth_fail_op: wgpu::StencilOperation::Keep,
-                    pass_op: wgpu::StencilOperation::Replace,
-                };
-                wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
-            },
+            stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -1408,8 +1395,11 @@ impl Renderer {
                 )
                 .map_err(HdrRouteError::Gpu)?;
             let draw = match frame.world {
-                Some(w) => gpu
-                    .checked(|| {
+                Some(w) => {
+                    if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
+                        world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    }
+                    gpu.checked(|| {
                         // A tower's LOD view names an explicit list; a camera pane on the cut steps the
                         // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
                         // the camera's clipmap (the control).
@@ -1449,7 +1439,8 @@ impl Renderer {
                             )
                         }
                     })
-                    .map_err(HdrRouteError::Gpu)?,
+                    .map_err(HdrRouteError::Gpu)?
+                }
                 None => None,
             };
             (camera, things, draw, rig_draw)
@@ -1993,7 +1984,6 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &sb.bind_group, &[]);
-            pass.set_stencil_reference(crate::world::READY_STENCIL);
             timing.statistics_begin(&mut pass);
             if ground.is_some() {
                 pass.set_pipeline(hdr_state.map_or(&self.ground, |h| &h.ground));

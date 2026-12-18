@@ -378,7 +378,14 @@
 # +3 quick (cav-core::clouds::tests::cs_1_..., cs_2_..., cs_3_cs_4_...): quick 2211 + 3 = 2214.
 # feat/showcase-prefabs (23 human-scale prefabs, Alpine/Aegean v2.1 worlds, 100x eval_box/2D-column/LiveCut speedup):
 # +1 quick (cav-core::recipe::tests::eval_box_encloses_eval_and_is_tight_on_warped_ridged): quick 2214 + 1 = 2215.
-quick 2215
+# TASK-S25-59 (Geomorph and watertight seams: CDLOD per-vertex morph, 2:1 staircase corner pinning &
+# Newell ear-clipped stitches, L1->L0 matter-clamped skirts, RangeArena, world discard & band/stencil
+# retirement; LT-6, LT-8, GM-1, GM-2):
+# +13 quick (+5 in cav-core::voxel::coarse::mesh::tests, +3 in cav-sim::world::coarse::tests, +1 in
+# cav-sim::world::live_cut::tests, +1 net in cav-render::world::tests [6 new replacing 5 retired
+# band/dither tests], +2 in cav-engine::world::tests, +1 in cav-engine::world::cuts::tests):
+# quick 2215 + 13 = 2228.
+quick 2228
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -451,7 +458,9 @@ quick 2215
 # gpu 210 + 2 = 212.
 # TASK-S21-37 (3 GPU cloud shadow map & aerial coupling tests in cav-render/tests/gpu_clouds.rs):
 # gpu 212 + 3 = 215.
-gpu 215
+# TASK-S25-59 (7 retired gpu_the_band_* tests replaced 1-for-1 by 7 gpu_lt6_* tests in gpu_holes.rs,
+# plus +1 un-ignored gpu_a_still_camera_draws_the_same_frame in gpu_flicker.rs): gpu 215 + 1 = 216.
+gpu 216
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
