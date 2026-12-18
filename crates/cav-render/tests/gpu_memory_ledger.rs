@@ -54,6 +54,7 @@ fn build_world_frame(spec: &SceneSpec) -> WorldFrame {
         pending: 0,
         waiting: HashSet::new(),
         empty: HashSet::new(),
+        ..WorldFrame::default()
     }
 }
 
@@ -141,6 +142,61 @@ fn gpu_pr_m3_ledger_matches_wgpu_counters_and_catches_unledgered_buffer() {
     let backend_restored = gpu.backend_memory();
     let restored_check = check_gpu_ledger_vs_backend(ledger.gpu_live_bytes(), backend_restored.total_bytes());
     assert!(restored_check.passed, "post-drop PR-M3 must pass again: {restored_check:?}");
+
+    // `I6`: Exercise `SurfaceArena` `2×` buffer growth (`grow_surface_verts` past
+    // `INITIAL_SURFACE_VERTICES = 65,536` and `grow_surface_indices` past
+    // `INITIAL_SURFACE_INDICES = 393,216`), verifying old buffers subtract on drop, `ChunkMeshes`
+    // increases by the exact `2×` `SurfaceArena` delta, and `PR-M3` vs `wgpu` backend holds!
+    let chunk_meshes_before = ledger.gpu_kind(GpuMemoryKind::ChunkMeshes).live_bytes;
+    let big_surface = {
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, ChunkKey::new(0, 0, 0));
+        for z in 0..16 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    cb.fraction[x + 32 * (y + 32 * z)] = 1.0;
+                }
+            }
+        }
+        let mut sm = cav_core::voxel::coarse::mesh::surface_mesh(
+            &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&cb),
+            &wf.colours,
+        );
+        assert!(!sm.vertices.is_empty(), "half-filled L1 brick must produce a non-empty SurfaceMesh");
+        let v0 = sm.vertices[0];
+        sm.vertices.resize(40_000, v0);
+        sm.indices = (0..240_000u32).map(|i| i % 3).collect();
+        Arc::new(sm)
+    };
+    let mut wf_grown = wf.clone();
+    // Place two `40,000`-vertex / `240,000`-index `L1` surfaces right at the origin inside
+    // `ViewSpec::home`'s frustum (`seen(&key) == true` in `prepare_list`) on an explicit
+    // `LodFrame::list` so buddy allocations (`2 × 65,536 > 65,536` verts and `2 × 262,144 > 393,216`
+    // indices) upload both and grow both `SurfaceArena` buffers `2×`!
+    let k_left = (1, ChunkKey::new(-1, 0, 0));
+    let k_right = (1, ChunkKey::new(0, 0, 0));
+    wf_grown.surfaces.insert(k_left, Arc::clone(&big_surface));
+    wf_grown.surfaces.insert(k_right, Arc::clone(&big_surface));
+    let grown_lod =
+        cav_sim::world::lod_view::LodFrame { list: Some(vec![k_left, k_right]), ..Default::default() };
+    let grown_frame = Frame { world: Some(&wf_grown), lod: Some(&grown_lod), ..frame };
+    renderer.draw_complete(&gpu, &target, grown_frame).expect("draw_complete with SurfaceArena growth");
+    let _ = gpu.read_rgba8(target.texture()).expect("read_rgba8 after growth");
+
+    let grown_backend = gpu.backend_memory();
+    let mut grown_ledger = MemoryLedger::empty();
+    renderer.memory(&gpu, &mut grown_ledger);
+    let chunk_meshes_after = grown_ledger.gpu_kind(GpuMemoryKind::ChunkMeshes).live_bytes;
+    let expected_growth = (cav_render::world::INITIAL_SURFACE_VERTICES as u64 * 44)
+        + (cav_render::world::INITIAL_SURFACE_INDICES as u64 * 4);
+    assert!(
+        chunk_meshes_after >= chunk_meshes_before + expected_growth,
+        "SurfaceArena 2x growth must add >= {expected_growth} B to ChunkMeshes (before={chunk_meshes_before}, after={chunk_meshes_after})"
+    );
+    let grown_check = check_gpu_ledger_vs_backend(grown_ledger.gpu_live_bytes(), grown_backend.total_bytes());
+    assert!(
+        grown_check.passed,
+        "PR-M3 after SurfaceArena growth failed: {grown_check:?} (backend={grown_backend:?})"
+    );
 }
 
 #[test]

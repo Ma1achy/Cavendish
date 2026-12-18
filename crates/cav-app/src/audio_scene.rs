@@ -9,15 +9,19 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use cav_audio::{
     AcousticMaterial, AcousticWorld, AudioRenderer, AudioWireMessage, AudioWireStatus, BodyOccluder,
-    CONTROL_TICK_SAMPLES, ControlTick, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
-    INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock,
-    SoundSource, SourceAttachment, SourceId, StereoFrame, TickSnapshot, TonePartial, decode_status,
+    CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity,
+    EAR_BANDS, GainLaw, Generator, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung,
+    RenderConfig, SampleClock, SampleRegistry, SoundSource, SourceAttachment, SourceId, StereoFrame,
+    TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, decode_status,
     encode_message, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
 use cav_core::voxel::Aabb;
-use cav_sim::{Poses, SceneSpec, ViewSpec};
+use cav_sim::{
+    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, Poses, SceneSpec, SoundEmitterKind,
+    SoundEmitterSpec, ViewSpec,
+};
 
 /// Current run-time status of [`crate::audio::AudioHost`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -682,7 +686,161 @@ pub fn scene_sources_and_poses(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Po
         }
     }
 
+    let emitter_base_id = (resolved.bodies.len() as u64)
+        .saturating_add(resolved.world.as_ref().map_or(0, |w| w.pieces.len() as u64));
+    for (e_idx, emitter) in resolved.emitters.iter().enumerate() {
+        if sources.len() >= MAX_SOURCES {
+            break;
+        }
+        let src_id = SourceId(emitter_base_id.saturating_add(e_idx as u64));
+        if let Ok(src) = compile_emitter_source(src_id, emitter, &resolved.bodies, None) {
+            sources.push(src);
+        }
+    }
+
     Ok((sources, poses))
+}
+
+/// Compiles a scene [`SoundEmitterSpec`] into a physical [`SoundSource`].
+///
+/// # Errors
+/// Returns a descriptive error string if the emitter references an unknown body or invalid audio
+/// parameters.
+pub fn compile_emitter_source(
+    id: SourceId,
+    emitter: &SoundEmitterSpec,
+    bodies: &[cav_sim::BodySpec],
+    registry: Option<&SampleRegistry>,
+) -> Result<SoundSource, String> {
+    let attachment = match &emitter.placement {
+        EmitterPlacement::World { position } => {
+            SourceAttachment::World(Pose::at(Vec3::from_array(*position)))
+        }
+        EmitterPlacement::Body { body } => {
+            let b_idx = bodies
+                .iter()
+                .position(|b| b.label == *body)
+                .ok_or_else(|| format!("emitter `{}`: unknown body `{body}`", emitter.label))?;
+            SourceAttachment::Body(b_idx as u64)
+        }
+    };
+    let directivity = match emitter.directivity {
+        EmitterDirectivity::Monopole => Directivity::Monopole,
+        EmitterDirectivity::Dipole { weight, axis } => {
+            Directivity::Dipole { weight, axis: Vec3::from_array(axis) }
+        }
+        EmitterDirectivity::Cardioid { axis } => Directivity::Cardioid { axis: Vec3::from_array(axis) },
+    };
+    let gain_law = match emitter.gain_law {
+        EmitterGainLaw::FreeField => GainLaw::FreeField,
+        EmitterGainLaw::GroundPlane => GainLaw::GroundPlane,
+    };
+
+    let src = match &emitter.kind {
+        SoundEmitterKind::Tone { frequency_hz, phase_turns } => {
+            let ear_bands = emitter.band_power_w.unwrap_or_else(|| {
+                let mut bands = [0.0; EAR_BANDS];
+                bands[SoundSource::octave_band_for_hz(*frequency_hz)] = emitter.power_w;
+                bands
+            });
+            SoundSource::try_new(
+                id,
+                attachment,
+                ear_bands,
+                [0.0; INFRA_BANDS],
+                directivity,
+                gain_law,
+                Generator::Tone { frequency_hz: *frequency_hz, phase_turns: *phase_turns },
+            )
+            .map_err(|e| e.to_string())?
+        }
+        SoundEmitterKind::BandNoise { seed } => {
+            let ear_bands = emitter.band_power_w.unwrap_or([emitter.power_w / (EAR_BANDS as f64); EAR_BANDS]);
+            SoundSource::try_new(
+                id,
+                attachment,
+                ear_bands,
+                [0.0; INFRA_BANDS],
+                directivity,
+                gain_law,
+                Generator::BandNoise { seed: *seed },
+            )
+            .map_err(|e| e.to_string())?
+        }
+        SoundEmitterKind::Engine { rpm, cylinders, four_stroke, load, is_electric, phase_turns } => {
+            SoundSource::from_vehicle_engine(
+                id,
+                attachment,
+                &VehicleEngineSpec {
+                    rpm: *rpm,
+                    cylinders: *cylinders,
+                    four_stroke: *four_stroke,
+                    load: *load,
+                    rated_acoustic_power_w: emitter.power_w,
+                    is_electric: *is_electric,
+                    phase_turns: *phase_turns,
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law)
+        }
+        SoundEmitterKind::Tyre { speed_m_s, scrub_speed_m_s, wheel_count, road_texture, seed } => {
+            SoundSource::from_vehicle_tyres(
+                id,
+                attachment,
+                &VehicleTyreSpec {
+                    speed_m_s: *speed_m_s,
+                    scrub_speed_m_s: *scrub_speed_m_s,
+                    wheel_count: *wheel_count,
+                    reference_power_w: emitter.power_w,
+                    road_texture: *road_texture,
+                    speed_exponent: DEFAULT_TYRE_SPEED_EXPONENT,
+                    seed: *seed,
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law)
+        }
+        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => SoundSource::from_wind_speed(
+            id,
+            attachment,
+            &WindNoiseSpec {
+                mean_speed_m_s: *mean_speed_m_s,
+                u_star_m_s: *u_star_m_s,
+                reference_power_at_10m_s_w: emitter.power_w,
+                seed: *seed,
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .with_radiation(directivity, gain_law),
+        SoundEmitterKind::Sample { id: sample_id, start_sample, looping } => {
+            if let Some(reg) = registry {
+                reg.build_sound_source(
+                    sample_id,
+                    id,
+                    attachment,
+                    emitter.band_power_w,
+                    directivity,
+                    gain_law,
+                    *start_sample,
+                    *looping,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                SoundSource::try_new(
+                    id,
+                    attachment,
+                    [0.0; EAR_BANDS],
+                    [0.0; INFRA_BANDS],
+                    directivity,
+                    gain_law,
+                    Generator::Silence,
+                )
+                .map_err(|e| e.to_string())?
+            }
+        }
+    };
+    Ok(src)
 }
 
 /// Converts a [`cav_sim::materials::MaterialSpec`] into a validated [`AcousticMaterial`].
@@ -1167,5 +1325,100 @@ mod tests {
         // Control arm: a synthetic snippet with SharedArrayBuffer is caught by the same check.
         let forbidden_snippet = concat!("new Shared", "ArrayBuffer(1024)");
         assert!(strip_line_comments(forbidden_snippet).contains("SharedArrayBuffer"));
+    }
+
+    #[test]
+    fn scene_emitters_and_sim_physics_compile_to_physical_sound_sources() {
+        let mut spec = SceneSpec::room();
+        spec.bodies.push(cav_sim::BodySpec::moving(
+            "mover",
+            50.0,
+            cav_sim::Motion::Pass { from: [2.0, 0.0, 1.0], to: [10.0, 0.0, 1.0], start: 0.0, speed: 4.0 },
+        ));
+        spec.emitters = vec![
+            SoundEmitterSpec {
+                label: "beacon".into(),
+                placement: EmitterPlacement::World { position: [-2.0, 1.0, 1.2] },
+                kind: SoundEmitterKind::Tone { frequency_hz: 520.0, phase_turns: 0.0 },
+                power_w: 0.01,
+                band_power_w: None,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "mover-engine".into(),
+                placement: EmitterPlacement::Body { body: "mover".into() },
+                kind: SoundEmitterKind::Engine {
+                    rpm: 2_100.0,
+                    cylinders: 4,
+                    four_stroke: true,
+                    load: 0.6,
+                    is_electric: false,
+                    phase_turns: 0.0,
+                },
+                power_w: 0.04,
+                band_power_w: None,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "wind".into(),
+                placement: EmitterPlacement::World { position: [0.0, 0.0, 2.0] },
+                kind: SoundEmitterKind::Wind { mean_speed_m_s: 9.0, u_star_m_s: 0.5, seed: 19 },
+                power_w: 2.0e-4,
+                band_power_w: None,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+        ];
+        assert_eq!(spec.validate(), Ok(()));
+        let (sources, poses) = scene_sources_and_poses(&spec).unwrap();
+        // 1 body source + 3 user emitters = 4 sources.
+        assert_eq!(sources.len(), 4);
+        assert_eq!(sources[2].attachment(), SourceAttachment::Body(0));
+
+        // Verify S7 Impact -> ContactImpactSpec, S6 Gait::Walk -> FootstepSpec, S6 Vehicle -> Tyre/Engine.
+        let mut dyn_world = cav_sim::dynamics::World::new(cav_sim::dynamics::Params::from_tier(
+            cav_sim::Tier::default(),
+            [0.0, 0.0, -9.81],
+        ));
+        let floor = dyn_world.add(cav_sim::dynamics::RigidBody::plane(Vec3::Z, 0.0));
+        let mut ball = cav_sim::dynamics::RigidBody::sphere(2.0, 0.2, Vec3::new(0.0, 0.0, 0.4));
+        ball.restitution = 0.5;
+        let ball_id = dyn_world.add(ball);
+        for _ in 0..128 {
+            dyn_world.step_frame();
+        }
+        let imp = dyn_world
+            .impacts()
+            .iter()
+            .find(|i| (i.a == floor && i.b == ball_id) || (i.a == ball_id && i.b == floor))
+            .unwrap();
+        let impact_src = SoundSource::from_contact_impact(
+            SourceId(99),
+            SourceAttachment::World(Pose::at(Vec3::ZERO)),
+            &cav_audio::ContactImpactSpec {
+                impulse_ns: imp.impulse,
+                approach_speed_m_s: imp.speed_in,
+                separation_speed_m_s: imp.speed_out,
+                effective_mass_kg: 2.0,
+                ..cav_audio::ContactImpactSpec::default()
+            },
+        )
+        .unwrap();
+        assert!(impact_src.total_ear_power_watts() > 0.0);
+
+        let clock = SampleClock::default_48k();
+        let model = DirectModel::try_new(live_direct_config(48_000)).unwrap();
+        let snap = build_scene_tick_snapshot(
+            &model,
+            &clock,
+            ControlTick(0),
+            &sources,
+            &poses,
+            (Time::ZERO, 1.0),
+            Pose::at(Vec3::new(0.0, 5.0, 1.6)),
+        );
+        assert_eq!(snap.sources.len(), 4);
     }
 }

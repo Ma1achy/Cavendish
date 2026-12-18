@@ -231,3 +231,103 @@ fn a_cut_covers_the_world_in_z_as_well_as_in_x_and_y() {
         assert!(f < c, "{eye:?}: the nearest chunk {f:.1} m, the nearest coarse node {c:.1} m");
     }
 }
+
+#[test]
+fn cut_tree_propagates_ancestor_emptiness_to_handover_and_direct_only_control_stalls() {
+    use crate::world::handover::Handover;
+
+    // Terrain with conservative AABB top `level + relief = -3.45 + 3.50 = +0.05 > 0.0` (`reaches_brick ==
+    // true` on all `z = 0` roots and their `dz = 0` children) while every `z >= 0` cell centre sits at
+    // `z >= +0.25 > +0.05`, so every `z = 0` root brick builds empty (`Ok(None)`) at `top_level` without
+    // `LiveCut` ever visiting its descendants (`I4`).
+    let mut wspec = world_of(
+        0.5,
+        vec![PieceSpec {
+            label: "low-hills".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-250.0, -250.0],
+                hi: [250.0, 250.0],
+                bottom: -6.0,
+                level: -3.45,
+                relief: 3.50,
+                wavelength: 50.0,
+                seed: 3,
+            },
+        }],
+    );
+    wspec.materials = vec![MaterialSpec::plain("soil", 1800.0, "#78b45a")];
+    let w = Arc::new(World::new(&wspec));
+    let live = LiveCut::new(Arc::clone(&w)).expect("matter");
+    let v = View::perspective(&w.grid, Vec3::new(4.0, 4.0, 1.5), 1080.0, 55.0, 16.0 / 9.0, 24.0);
+    let run = live.cut(&v, None, CutOptions::default(), &CutState::default(), PLENTY);
+    assert_eq!(run.provisional, 0);
+    assert!(run.cut.drawn.iter().any(|&(l, _)| l == 0), "close view must refine z < 0 matter to L0");
+    assert!(run.cut.drawn.iter().any(|&(l, _)| l >= 2), "far corners must stay at level >= 2");
+
+    let tree = live.tree();
+    let top = tree.top_level();
+    assert!(top >= 2);
+    // Find an empty z >= 0 root whose conservative `reaches_brick` is true on a child below it.
+    let phantom_child = tree
+        .roots()
+        .into_iter()
+        .filter(|&rk| tree.info(top, rk).empty)
+        .flat_map(|rk| (0..2).map(move |dz| ChunkKey::new(2 * rk.x, 2 * rk.y, 2 * rk.z + dz)))
+        .find(|&ck| w.reaches_brick(top - 1, ck))
+        .expect("conservative Terrain AABB must reach at least one descendant of an empty z >= 0 root");
+    assert!(
+        tree.info(top - 1, phantom_child).empty,
+        "CutTree::info must propagate ancestor emptiness to unvisited descendant ({}, {phantom_child:?})",
+        top - 1
+    );
+
+    let ready = |_: NodeKey| true;
+
+    assert_eq!(
+        crate::world::handover::unbalanced(&tree, &run.cut.drawn),
+        0,
+        "settled cut must be 2:1 balanced over ancestor-propagating CutTree"
+    );
+    let mut adopted = Handover::new();
+    assert!(
+        adopted.adopt(&tree, &run.cut.drawn, &ready),
+        "Handover::adopt must accept the settled cut over ancestor-propagating CutTree"
+    );
+
+    let mut handover = Handover::new();
+    for _ in 0..=usize::from(top) + 2 {
+        handover.step(&tree, &run.cut.drawn, &run.cut.needed, &ready);
+    }
+    assert_eq!(
+        handover.drawn(),
+        run.cut.drawn.as_slice(),
+        "Handover over ancestor-propagating CutTree must converge to the settled cut"
+    );
+
+    // Paired single-variable failing control (`I4`): checking `empty.contains(&(level, key))` alone
+    // without `(level..=top).any(...)` treats `phantom_child` as non-empty, breaking `2:1` `crowded`
+    // and rejecting `Handover::adopt`!
+    struct DirectOnlyTree<'a>(&'a CutTree);
+    impl CutSource for DirectOnlyTree<'_> {
+        fn top_level(&self) -> u8 {
+            self.0.top_level()
+        }
+        fn roots(&self) -> Vec<ChunkKey> {
+            self.0.roots()
+        }
+        fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+            let is_empty = self.0.empty.contains(&(level, key)) || !self.0.world.reaches_brick(level, key);
+            NodeInfo { empty: is_empty, error: 0, cost: u64::from(!is_empty) }
+        }
+    }
+    let ctrl_tree = DirectOnlyTree(&tree);
+    assert!(!ctrl_tree.info(top - 1, phantom_child).empty);
+    let ctrl_unbalanced = crate::world::handover::unbalanced(&ctrl_tree, &run.cut.drawn);
+    let mut handover_ctrl = Handover::new();
+    let ctrl_adopted = handover_ctrl.adopt(&ctrl_tree, &run.cut.drawn, &ready);
+    assert!(
+        ctrl_unbalanced > 0 && !ctrl_adopted,
+        "control: direct-key-only CutTree must fail 2:1 crowded/adopt against phantom upper bricks (unbalanced={ctrl_unbalanced}, adopted={ctrl_adopted})"
+    );
+}

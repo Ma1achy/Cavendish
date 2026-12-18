@@ -4105,12 +4105,13 @@ impl Generator {
         }
         let k3 = u32::from(grid.supersample);
         let full = (k3 * k3 * k3) as u8;
-        let active_indices: Vec<usize> = (0..near.len()).collect();
+        let active_buf: Vec<usize> = (0..near.len()).collect();
         let col_caches = (0..near.len()).map(|_| ColCache::Unknown).collect();
         let mut walk = GlobalChunkWalk {
             near: &near,
             col_caches,
             shared_groups: Vec::new(),
+            active_buf,
             supersample: grid.supersample,
             full,
             sample_at,
@@ -4118,7 +4119,7 @@ impl Generator {
             work: 0,
             max_work: MAX_CHUNK_WORK,
         };
-        walk.visit(&active_indices, 0, CHUNK_DEPTH)?;
+        walk.visit(0, near.len(), 0, CHUNK_DEPTH)?;
         if walk.leaves.is_empty() {
             return Ok(None);
         }
@@ -4620,6 +4621,7 @@ struct GlobalChunkWalk<'a, F> {
     near: &'a [Piece<'a>],
     col_caches: Vec<ColCache>,
     shared_groups: Vec<SharedChunkGrid>,
+    active_buf: Vec<usize>,
     supersample: u8,
     full: u8,
     sample_at: &'a F,
@@ -4692,12 +4694,19 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
         Ok(())
     }
 
-    fn visit(&mut self, active_indices: &[usize], key: u32, level: u8) -> Result<(), VoxelError> {
+    fn visit(
+        &mut self,
+        active_start: usize,
+        active_len: usize,
+        key: u32,
+        level: u8,
+    ) -> Result<(), VoxelError> {
         let corner = decode(key);
         let side = 1u32 << level;
         let boxed = sample_box_by(self.supersample, corner, side, self.sample_at);
-        let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
-        for &idx in active_indices {
+        let out_start = self.active_buf.len();
+        for pos in active_start..active_start + active_len {
+            let idx = self.active_buf[pos];
             self.work += 1;
             let piece = &self.near[idx];
             let cover = if level <= 3 {
@@ -4750,31 +4759,36 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
             match cover {
                 Cover::Outside => {}
                 Cover::Inside => {
-                    if active.is_empty() {
+                    if self.active_buf.len() == out_start {
                         self.spend()?;
                         self.leaves.push(Leaf { key, level, count: self.full, material: piece.material });
                         return Ok(());
                     }
-                    active.push(idx);
+                    self.active_buf.push(idx);
                     break;
                 }
-                Cover::Mixed => active.push(idx),
+                Cover::Mixed => self.active_buf.push(idx),
             }
         }
-        self.spend()?;
-        if active.is_empty() {
+        if let Err(e) = self.spend() {
+            self.active_buf.truncate(out_start);
+            return Err(e);
+        }
+        let out_len = self.active_buf.len() - out_start;
+        if out_len == 0 {
             return Ok(());
         }
         if level == 0 {
             let found = classify_cell_cached(
                 self.near,
                 &mut self.col_caches,
-                &active,
+                &self.active_buf[out_start..out_start + out_len],
                 self.supersample,
                 corner,
                 self.sample_at,
                 &mut self.work,
             );
+            self.active_buf.truncate(out_start);
             self.spend()?;
             if let Some((count, material)) = found {
                 self.leaves.push(Leaf { key, level, count, material });
@@ -4783,8 +4797,12 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
         }
         let before = self.leaves.len();
         for octant in 0..8 {
-            self.visit(&active, morton::child(key, level, octant), level - 1)?;
+            if let Err(e) = self.visit(out_start, out_len, morton::child(key, level, octant), level - 1) {
+                self.active_buf.truncate(out_start);
+                return Err(e);
+            }
         }
+        self.active_buf.truncate(out_start);
         let new = &self.leaves[before..];
         if new.len() == 8
             && new

@@ -180,10 +180,7 @@ impl PaneSurface for GpuPanes {
             } else {
                 self.renderer.draw(&self.gpu, &slot.target, frame).err()
             };
-            let mut levels: Vec<u8> = self.renderer.world_drawn().iter().map(|d| d.0).collect();
-            levels.sort_unstable();
-            levels.dedup();
-            slot.levels = levels;
+            slot.levels = self.renderer.world_levels();
             // Meshes left for later frames: draw this pane again next frame.
             if self.renderer.world_incomplete() {
                 slot.generation = generation.wrapping_sub(1);

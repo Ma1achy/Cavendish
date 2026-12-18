@@ -790,6 +790,7 @@ fn gpu_wl_r1_reversed_z_precision_and_zero_z_fighting() {
             lod: None,
         };
         renderer_1x.draw_complete(&gpu, &target_1x, f).unwrap();
+        renderer_1x.resolve_depth(&gpu, &target_1x);
         let rgba = gpu.read_rgba8(target_1x.texture()).unwrap();
         let depth = gpu.read_r32float(target_1x.resolved_depth()).unwrap();
         (rgba, depth)
@@ -918,6 +919,7 @@ fn gpu_wl_r1_reversed_z_precision_and_zero_z_fighting() {
             },
         )
         .unwrap();
+    renderer_4x.resolve_depth(&gpu, &target_4x);
     let rgba_4x = gpu.read_rgba8(target_4x.texture()).unwrap();
     let depth_4x = gpu.read_r32float(target_4x.resolved_depth()).unwrap();
     let (mut interior_px, mut silhouette_px) = (0usize, 0usize);

@@ -670,8 +670,9 @@ pub fn voxelise_chunk_within(
     if near.is_empty() {
         return Ok(None);
     }
-    let mut walk = ChunkWalk { grid: &tree_grid, leaves: Vec::new(), work: 0, max_work };
-    walk.visit(&near, 0, CHUNK_DEPTH)?;
+    let root_len = near.len();
+    let mut walk = ChunkWalk { grid: &tree_grid, active_buf: near, leaves: Vec::new(), work: 0, max_work };
+    walk.visit(0, root_len, 0, CHUNK_DEPTH)?;
     if walk.leaves.is_empty() {
         return Ok(None);
     }
@@ -690,6 +691,7 @@ pub fn voxelise_chunk_within(
 
 struct ChunkWalk<'a> {
     grid: &'a Grid,
+    active_buf: Vec<Piece<'a>>,
     leaves: Vec<Leaf>,
     work: u64,
     max_work: u64,
@@ -707,31 +709,44 @@ impl ChunkWalk<'_> {
         Ok(())
     }
 
-    fn visit(&mut self, pieces: &[Piece<'_>], key: u32, level: u8) -> Result<(), VoxelError> {
+    fn visit(
+        &mut self,
+        active_start: usize,
+        active_len: usize,
+        key: u32,
+        level: u8,
+    ) -> Result<(), VoxelError> {
         let corner = decode(key);
         let side = 1u32 << level;
         let boxed = self.grid.sample_box(corner, side);
         // The pieces that may reach this block, in order; the first that covers it wholly owns it.
-        let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
+        let out_start = self.active_buf.len();
         let full = self.grid.samples_per_cell() as u8;
-        for piece in pieces {
+        for pos in active_start..active_start + active_len {
+            let piece = self.active_buf[pos];
             self.work += 1;
             match piece.solid.cover(&boxed) {
                 Cover::Outside => {}
-                Cover::Inside if active.is_empty() => {
+                Cover::Inside if self.active_buf.len() == out_start => {
                     self.spend()?;
                     self.leaves.push(Leaf { key, level, count: full, material: piece.material });
                     return Ok(());
                 }
-                _ => active.push(*piece),
+                _ => self.active_buf.push(piece),
             }
         }
-        self.spend()?;
-        if active.is_empty() {
+        if let Err(e) = self.spend() {
+            self.active_buf.truncate(out_start);
+            return Err(e);
+        }
+        let out_len = self.active_buf.len() - out_start;
+        if out_len == 0 {
             return Ok(());
         }
         if level == 0 {
-            let found = classify(&active, self.grid, corner, &mut self.work);
+            let found =
+                classify(&self.active_buf[out_start..out_start + out_len], self.grid, corner, &mut self.work);
+            self.active_buf.truncate(out_start);
             self.spend()?;
             if let Some((count, material)) = found {
                 self.leaves.push(Leaf { key, level, count, material });
@@ -740,8 +755,12 @@ impl ChunkWalk<'_> {
         }
         let before = self.leaves.len();
         for octant in 0..8 {
-            self.visit(&active, morton::child(key, level, octant), level - 1)?;
+            if let Err(e) = self.visit(out_start, out_len, morton::child(key, level, octant), level - 1) {
+                self.active_buf.truncate(out_start);
+                return Err(e);
+            }
         }
+        self.active_buf.truncate(out_start);
         let new = &self.leaves[before..];
         if new.len() == 8
             && new
@@ -966,14 +985,14 @@ pub fn brick_of_pieces(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: C
         near: &near,
         col_boxes,
         group_buf: Vec::new(),
+        active_buf: (0..near.len()).collect(),
         lo: boxed.lo,
         cell,
         brick: &mut brick,
         tally: &mut tally,
         leaves: &mut leaves,
     };
-    let active: Vec<usize> = (0..near.len()).collect();
-    walk.fill(&active, 0, CHUNK_DEPTH);
+    walk.fill(0, near.len(), 0, CHUNK_DEPTH);
     if brick.mask == 0 {
         return None;
     }
@@ -1012,6 +1031,7 @@ struct BrickWalk<'a> {
     near: &'a [Piece<'a>],
     col_boxes: Vec<BrickColState>,
     group_buf: Vec<Option<(f64, f64)>>,
+    active_buf: Vec<usize>,
     lo: Vec3,
     cell: f64,
     brick: &'a mut Brick,
@@ -1080,33 +1100,36 @@ impl BrickWalk<'_> {
         piece.solid.cover_with_height_box(block, raw.0, raw.1)
     }
 
-    fn fill(&mut self, active_indices: &[usize], morton_key: u32, depth: u8) {
+    fn fill(&mut self, active_start: usize, active_len: usize, morton_key: u32, depth: u8) {
         let corner = decode(morton_key);
         let side = 1u32 << depth;
         let at =
             self.lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * self.cell;
         let s = f64::from(side) * self.cell;
         let block = Aabb::new(at, at + Vec3::new(s, s, s));
-        let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
+        let out_start = self.active_buf.len();
         let mut whole = None;
-        for &idx in active_indices {
+        for pos in active_start..active_start + active_len {
+            let idx = self.active_buf[pos];
             let cover = self.cover_piece(idx, &block, depth, corner);
             match cover {
                 Cover::Outside => {}
-                Cover::Inside if active.is_empty() => {
+                Cover::Inside if self.active_buf.len() == out_start => {
                     whole = Some(self.near[idx].material);
                     break;
                 }
-                _ => active.push(idx),
+                _ => self.active_buf.push(idx),
             }
         }
-        let material = match (whole, active.first().copied()) {
+        let out_len = self.active_buf.len() - out_start;
+        let first_idx = (out_len > 0).then(|| self.active_buf[out_start]);
+        let material = match (whole, first_idx) {
             (Some(m), _) => m,
             (None, Some(first_idx)) if depth == 0 => {
                 let first = self.near[first_idx];
                 let mut m = first.material;
                 if let Some((fid, true)) = first.solid.coarse_forest_role()
-                    && let Some(fol_idx) = active[1..]
+                    && let Some(fol_idx) = self.active_buf[out_start + 1..out_start + out_len]
                         .iter()
                         .copied()
                         .find(|&j| self.near[j].solid.coarse_forest_role() == Some((fid, false)))
@@ -1118,8 +1141,9 @@ impl BrickWalk<'_> {
             (None, Some(_)) => {
                 let before = self.leaves.len();
                 for octant in 0..8u32 {
-                    self.fill(&active, morton::child(morton_key, depth, octant), depth - 1);
+                    self.fill(out_start, out_len, morton::child(morton_key, depth, octant), depth - 1);
                 }
+                self.active_buf.truncate(out_start);
                 let new = &self.leaves[before..];
                 if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material)
                 {
@@ -1129,8 +1153,12 @@ impl BrickWalk<'_> {
                 }
                 return;
             }
-            (None, None) => return,
+            (None, None) => {
+                self.active_buf.truncate(out_start);
+                return;
+            }
         };
+        self.active_buf.truncate(out_start);
         self.leaves.push(Leaf { key: morton_key, level: depth, count: 1, material });
         for z in corner[2]..corner[2] + side {
             for y in corner[1]..corner[1] + side {

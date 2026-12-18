@@ -165,6 +165,12 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub wind: Option<crate::rig::SwayWindSpec>,
+    /// User-placed acoustic emitters (`TASK-S31-10`, `docs/research/audio.md` §§4.1, 8). Not
+    /// written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 256))]
+    #[schemars(extend("x-stage" = "nothing"))]
+    pub emitters: Vec<crate::audio::SoundEmitterSpec>,
 }
 
 /// The array of gradiometer towers.
@@ -672,8 +678,9 @@ pub struct BodySpec {
     /// Parametric articulated tree specification (`TreeRigSpec`), expanded into `rig` during
     /// scene loading and compilation so `.ron` scenes can spawn swaying multi-species trees
     /// concisely without writing 48 explicit bones. Mutually exclusive with `rig` and `shape`.
+    /// Boxed like `rig` so point/shape bodies pay one pointer rather than an inline tree spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tree: Option<crate::rig::TreeRigSpec>,
+    pub tree: Option<Box<crate::rig::TreeRigSpec>>,
     /// A skeleton of bones, each carrying a voxel part, moved by a gait (TASK-S6-02): none (the
     /// default) for a body that is not articulated. A walker has no `shape` (its bones carry the
     /// parts) and weighs its parts, so `mass` is not read ([`BodySpec::weighs_its_materials`]);
@@ -1061,7 +1068,7 @@ impl BodySpec {
     #[must_use]
     pub fn tree(label: &str, tree: crate::rig::TreeRigSpec, position: [f64; 3]) -> Self {
         let mass = tree.stem_mass_kg + tree.branch_mass_kg + tree.foliage_mass_kg;
-        Self { tree: Some(tree), ..Self::moving(label, mass, Motion::Static { position }) }
+        Self { tree: Some(Box::new(tree)), ..Self::moving(label, mass, Motion::Static { position }) }
     }
 
     /// Where the body is and how it is turned at `t` seconds on the scene's clock: its motion's
@@ -1284,6 +1291,7 @@ impl SceneSpec {
             dynamics: None,
             look: crate::look::LookSpec::data(),
             wind: None,
+            emitters: Vec::new(),
         }
     }
 
@@ -1585,6 +1593,7 @@ impl SceneSpec {
         if let Some(wind) = &self.wind {
             wind.validate("wind").map_err(SpecError)?;
         }
+        crate::audio::validate_scene_emitters(&self.emitters, &self.bodies)?;
         crate::folders::validate(self)
     }
 
@@ -1967,7 +1976,7 @@ mod tests {
     /// `town-colour` (TASK-S21-05) is one, as is `thin3d` (TASK-S25-62): a new scene has no pre-folders bytes, so a value for it cannot
     /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
     /// "writes no folder" by the loop, rather than given a value taken from the code under test.
-    const ADDED_SINCE_THE_ANCHOR: [&str; 8] = [
+    const ADDED_SINCE_THE_ANCHOR: [&str; 15] = [
         "exact-solids",
         "cut-cells",
         "plane",
@@ -1976,6 +1985,13 @@ mod tests {
         "town-colour",
         "alpine-valley",
         "aegean-village",
+        "tree-arboretum",
+        "sway-garden",
+        "lighting-plaza",
+        "weather-observatory",
+        "lod-canyon",
+        "acoustics-courtyard",
+        "physics-sandbox",
     ];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
@@ -2618,6 +2634,79 @@ mod tests {
             body.radius = 0.1;
             spec.bodies.push(body);
         }
+        spec.emitters = vec![
+            crate::audio::SoundEmitterSpec {
+                label: "tone-emitter".into(),
+                placement: crate::audio::EmitterPlacement::World { position: [1.0, 2.0, 1.5] },
+                kind: crate::audio::SoundEmitterKind::Tone { frequency_hz: 440.0, phase_turns: 0.0 },
+                power_w: 0.01,
+                band_power_w: None,
+                directivity: crate::audio::EmitterDirectivity::Monopole,
+                gain_law: crate::audio::EmitterGainLaw::FreeField,
+            },
+            crate::audio::SoundEmitterSpec {
+                label: "engine-emitter".into(),
+                placement: crate::audio::EmitterPlacement::Body { body: "b0".into() },
+                kind: crate::audio::SoundEmitterKind::Engine {
+                    rpm: 2_400.0,
+                    cylinders: 4,
+                    four_stroke: true,
+                    load: 0.5,
+                    is_electric: false,
+                    phase_turns: 0.0,
+                },
+                power_w: 0.05,
+                band_power_w: Some([0.005; 8]),
+                directivity: crate::audio::EmitterDirectivity::Dipole { weight: 0.5, axis: [1.0, 0.0, 0.0] },
+                gain_law: crate::audio::EmitterGainLaw::GroundPlane,
+            },
+            crate::audio::SoundEmitterSpec {
+                label: "tyre-emitter".into(),
+                placement: crate::audio::EmitterPlacement::World { position: [0.0, 0.0, 0.3] },
+                kind: crate::audio::SoundEmitterKind::Tyre {
+                    speed_m_s: 20.0,
+                    scrub_speed_m_s: 0.5,
+                    wheel_count: 4,
+                    road_texture: 1.0,
+                    seed: 7,
+                },
+                power_w: 0.04,
+                band_power_w: None,
+                directivity: crate::audio::EmitterDirectivity::Cardioid { axis: [0.0, 1.0, 0.0] },
+                gain_law: crate::audio::EmitterGainLaw::GroundPlane,
+            },
+            crate::audio::SoundEmitterSpec {
+                label: "wind-emitter".into(),
+                placement: crate::audio::EmitterPlacement::World { position: [0.0, 0.0, 2.0] },
+                kind: crate::audio::SoundEmitterKind::Wind { mean_speed_m_s: 8.0, u_star_m_s: 0.5, seed: 9 },
+                power_w: 2.0e-4,
+                band_power_w: None,
+                directivity: crate::audio::EmitterDirectivity::Monopole,
+                gain_law: crate::audio::EmitterGainLaw::FreeField,
+            },
+            crate::audio::SoundEmitterSpec {
+                label: "noise-emitter".into(),
+                placement: crate::audio::EmitterPlacement::World { position: [-1.0, 0.0, 1.0] },
+                kind: crate::audio::SoundEmitterKind::BandNoise { seed: 11 },
+                power_w: 0.01,
+                band_power_w: None,
+                directivity: crate::audio::EmitterDirectivity::Monopole,
+                gain_law: crate::audio::EmitterGainLaw::FreeField,
+            },
+            crate::audio::SoundEmitterSpec {
+                label: "sample-emitter".into(),
+                placement: crate::audio::EmitterPlacement::World { position: [2.0, 0.0, 1.0] },
+                kind: crate::audio::SoundEmitterKind::Sample {
+                    id: "horn".into(),
+                    start_sample: 0,
+                    looping: false,
+                },
+                power_w: 0.02,
+                band_power_w: None,
+                directivity: crate::audio::EmitterDirectivity::Monopole,
+                gain_law: crate::audio::EmitterGainLaw::FreeField,
+            },
+        ];
         assert_eq!(spec.validate(), Ok(()));
         spec
     }

@@ -407,10 +407,8 @@ fn the_grammar_check_finds_what_tint_refuses() {
     for source in planted {
         assert!(!violations(source).is_empty(), "not found: {source}");
     }
-    let world = include_str!("../src/world_render.wgsl").replace(
-        "in.brick ^ ((c.x + 32u * c.y) * 2654435761u)",
-        "in.brick ^ (c.x + 32u * c.y) * 2654435761u",
-    );
+    let world = include_str!("../src/world_render.wgsl")
+        .replace("let f0 = face | (attributes.y << 8u);", "let f0 = face | attributes.y << 8u;");
     assert_ne!(
         world,
         include_str!("../src/world_render.wgsl"),

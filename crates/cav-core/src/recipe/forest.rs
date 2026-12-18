@@ -1065,7 +1065,7 @@ impl TreeCache {
     }
 
     #[inline]
-    fn tile_at(&self, x: f64, y: f64) -> Option<&[usize]> {
+    fn tile_at(&self, x: f64, y: f64, z: f64) -> Option<&[usize]> {
         if self.trees.is_empty() {
             return None;
         }
@@ -1074,7 +1074,12 @@ impl TreeCache {
         if tx < 0 || ty < 0 || tx >= self.nx as isize || ty >= self.ny as isize {
             return None;
         }
-        Some(&self.tiles[ty as usize * self.nx + tx as usize])
+        let slot = ty as usize * self.nx + tx as usize;
+        let (z_lo, z_hi) = self.tile_z[slot];
+        if z < z_lo || z > z_hi {
+            return None;
+        }
+        Some(&self.tiles[slot])
     }
 }
 
@@ -1281,12 +1286,20 @@ impl ForestEvaluator {
             return false;
         }
         if let Some(cache) = self.cached() {
-            let Some(tile) = cache.tile_at(p.x, p.y) else {
+            let Some(tile) = cache.tile_at(p.x, p.y, p.z) else {
                 return false;
             };
             for &idx in tile {
                 let t = &cache.trees[idx];
-                if t.contains_wood(p.x - t.tx, p.y - t.ty, p.z - t.z_ground) {
+                let (dx, dy) = (p.x - t.tx, p.y - t.ty);
+                if dx * dx + dy * dy > t.max_r * t.max_r {
+                    continue;
+                }
+                let lz = p.z - t.z_ground;
+                if lz < t.wood_min[2] || lz > t.wood_max[2] {
+                    continue;
+                }
+                if t.contains_wood(dx, dy, lz) {
                     return true;
                 }
             }
@@ -1335,11 +1348,19 @@ impl ForestEvaluator {
 
     fn foliage_tone_at_uncached(&self, p: Vec3) -> Option<FoliageTone> {
         if let Some(cache) = self.cached() {
-            let tile = cache.tile_at(p.x, p.y)?;
+            let tile = cache.tile_at(p.x, p.y, p.z)?;
             let mut best: Option<FoliageTone> = None;
             for &idx in tile {
                 let t = &cache.trees[idx];
-                if let Some(tone) = t.foliage_tone(p.x - t.tx, p.y - t.ty, p.z - t.z_ground) {
+                let (dx, dy) = (p.x - t.tx, p.y - t.ty);
+                if dx * dx + dy * dy > t.max_r * t.max_r {
+                    continue;
+                }
+                let lz = p.z - t.z_ground;
+                if lz < t.foliage_min[2] || lz > t.foliage_max[2] {
+                    continue;
+                }
+                if let Some(tone) = t.foliage_tone(dx, dy, lz) {
                     best = merge_tone(best, Some(tone));
                     if best == Some(FoliageTone::Tip) {
                         return best;
@@ -1385,12 +1406,20 @@ impl ForestEvaluator {
             return false;
         }
         if let Some(cache) = self.cached() {
-            let Some(tile) = cache.tile_at(p.x, p.y) else {
+            let Some(tile) = cache.tile_at(p.x, p.y, p.z) else {
                 return false;
             };
             for &idx in tile {
                 let t = &cache.trees[idx];
-                if t.contains_foliage_hit(p.x - t.tx, p.y - t.ty, p.z - t.z_ground) {
+                let (dx, dy) = (p.x - t.tx, p.y - t.ty);
+                if dx * dx + dy * dy > t.max_r * t.max_r {
+                    continue;
+                }
+                let lz = p.z - t.z_ground;
+                if lz < t.foliage_min[2] || lz > t.foliage_max[2] {
+                    continue;
+                }
+                if t.contains_foliage_hit(dx, dy, lz) {
                     return true;
                 }
             }
