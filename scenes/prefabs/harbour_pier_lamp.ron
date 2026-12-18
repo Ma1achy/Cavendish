@@ -2,7 +2,7 @@
     description: "4.4 m tall stout harbour quay timber/iron beacon post with heavy stone bollard base, swaying wind pennant, and swinging chain glow lantern.",
     parts: [
         Cuboid(
-            min: (-0.60, -0.60, -2.0),
+            min: (-0.60, -0.60, -4.0),
             max: (0.60, 0.60, 0.15),
             material: "stone",
         ),

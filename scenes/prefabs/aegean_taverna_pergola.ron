@@ -1,14 +1,14 @@
 (
     description: "Waterfront Greek taverna (12.5 x 10.5 x 5.2 m) with deep 4.5 m shaded dining pergola, limestone foundation to -3.5 m, arched stone front openings, glowing windows, Aegean-blue double doors, swaying canvas shade strips, bougainvillea, and 3 hanging dining lanterns.",
     parts: [
-        // --- Limestone foundation & waterfront dining terrace (z = -3.5..0.45 m) ---
+        // --- Limestone foundation & waterfront dining terrace (z = -8.0..0.45 m) ---
         Cuboid(
-            min: (-6.25, -3.0, -3.5),
+            min: (-6.25, -3.0, -8.0),
             max: (6.25, 3.0, 0.45),
             material: "limestone",
         ),
         Cuboid(
-            min: (-6.25, 3.0, -3.5),
+            min: (-6.25, 3.0, -8.0),
             max: (6.25, 7.5, 0.35),
             material: "limestone",
         ),

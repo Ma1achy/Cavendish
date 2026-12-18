@@ -1,14 +1,14 @@
 (
-    description: "Alpine two-storey half-timbered gable chalet (10.5 x 12.0 x 10.2 m) with battered rubble-stone plinth down to z = -3.0, cantilevered upper storey, 40-deg terracotta roof, front balcony with flower boxes, recessed windows and doorway, stone chimney, and hanging porch lantern.",
+    description: "Alpine two-storey half-timbered gable chalet (10.5 x 12.0 x 10.2 m) with battered rubble-stone plinth down to z = -8.0, cantilevered upper storey, 40-deg terracotta roof, front balcony with flower boxes, recessed windows and doorway, stone chimney, and hanging porch lantern.",
     parts: [
-        // --- Ground storey: battered rubble-stone plinth (z = -3.0..3.2 m) ---
+        // --- Ground storey: battered rubble-stone plinth (z = -8.0..3.2 m) ---
         Cuboid(
-            min: (-3.8, -4.3, -3.0),
+            min: (-3.8, -4.3, -8.0),
             max: (3.8, 4.3, 3.2),
             material: "stone",
         ),
         Cuboid(
-            min: (-4.2, -4.7, -3.0),
+            min: (-4.2, -4.7, -8.0),
             max: (4.2, 4.7, 0.35),
             material: "dark-stone",
         ),
@@ -17,14 +17,14 @@
             max: (4.0, 4.5, 1.25),
             material: "dark-stone",
         ),
-        // Front stone steps (+Y North facade)
+        // Front stone steps (+Y North facade) with deep foundation skirt
         Cuboid(
-            min: (-1.2, 4.7, -0.5),
+            min: (-1.2, 4.7, -8.0),
             max: (1.2, 5.45, 0.0),
             material: "dark-stone",
         ),
         Cuboid(
-            min: (-1.05, 4.2, -0.1),
+            min: (-1.05, 4.2, -8.0),
             max: (1.05, 4.95, 0.35),
             material: "dark-stone",
         ),

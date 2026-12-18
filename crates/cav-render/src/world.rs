@@ -4334,23 +4334,35 @@ impl WorldGpu {
                 return;
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
-            let params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
+            let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
+            params.epsilon = 0.25;
+            params.max_nodes = 256;
+            params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 return;
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
+            vol.set_extent(32);
+            vol.set_strata(1);
+            vol.set_ray_cap(Some(200_000));
+            vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 return;
             }
             let chunks_print = chunks_fingerprint(&frame.chunks);
             let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
-            let source_chunks = Arc::clone(&chunks);
-            let voxel_source: crate::light_shadow::VoxelSource =
-                Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
-            vol.set_shadows(Some(voxel_source));
+            // Enable per-cluster 3D DDA shadows in LightVolume only for small emitter sets
+            // (<= 256 faces); large towns with thousands of glowing window/lantern faces use
+            // fast unshadowed LightVolume + volumetric haze (< 5 ms, zero GPU TDR risk).
+            if flat.faces.len() <= 256 {
+                let source_chunks = Arc::clone(&chunks);
+                let voxel_source: crate::light_shadow::VoxelSource =
+                    Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
+                vol.set_shadows(Some(voxel_source));
+            }
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
@@ -4405,22 +4417,24 @@ impl WorldGpu {
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1 << 20, &solid);
+                        // Keep each GPU compute submit small (<= 2,048 cells) so emitter-rich
+                        // worlds never trigger Windows' 2 s GPU TDR timeout.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 2_048, &solid);
                         if fills.is_empty() {
                             break;
                         }
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
                         let _ = gpu.wait_idle();
+                        let _ = active.volume.drain_stats(gpu);
                     }
-                    let _ = active.volume.drain_stats(gpu);
                 });
             } else {
                 let _ = gpu.checked(|| {
                     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("auto light volume frame"),
                     });
-                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 16_384, &solid);
+                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 4_096, &solid);
                     if !fills.is_empty() {
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
