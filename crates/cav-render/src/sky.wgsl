@@ -75,6 +75,12 @@ struct SkyUniform {
     disc_splat_extra: vec4<f32>,
     // [airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]
     night_sky: vec4<f32>,
+    // Precomputed Sun disc tangent basis u/v axes (xyz, 0.0).
+    sun_u: vec4<f32>,
+    sun_v: vec4<f32>,
+    // Precomputed Moon disc tangent basis u/v axes (xyz, 0.0).
+    moon_u: vec4<f32>,
+    moon_v: vec4<f32>,
     // 65 Neckel-Labs P5 limb-darkening knots at mu = i / 64 across [0, 1] ([R, G, B, 0]).
     limb_table: array<vec4<f32>, 65>,
 };
@@ -363,6 +369,8 @@ fn disc_pixel_coverage_and_local(
     px_int: vec2<f32>,
     ray_c: vec3<f32>,
     centre_dir: vec3<f32>,
+    u_ax: vec3<f32>,
+    v_ax: vec3<f32>,
     tan_r: f32,
     angular_radius_rad: f32,
 ) -> DiscPixelSample {
@@ -372,13 +380,11 @@ fn disc_pixel_coverage_and_local(
     }
     let is_persp = (dot(sky.cam_right.xyz, sky.cam_right.xyz) > 0.0)
         && (dot(sky.cam_up.xyz, sky.cam_up.xyz) > 0.0);
-    let basis = disc_tangent_basis(centre_dir);
-    let w_c = max(dot(ray_c, centre_dir), 1.0e-5);
-    let q_c = vec2<f32>(dot(ray_c, basis[0]), dot(ray_c, basis[1])) / (w_c * tan_r);
-
     if !is_persp {
         let ang = acos(clamp(dot(ray_c, centre_dir), -1.0, 1.0));
         if ang <= angular_radius_rad {
+            let w_c = max(dot(ray_c, centre_dir), 1.0e-5);
+            let q_c = vec2<f32>(dot(ray_c, u_ax), dot(ray_c, v_ax)) / (w_c * tan_r);
             return DiscPixelSample(1.0, q_c, 0.0);
         }
         return empty;
@@ -405,7 +411,7 @@ fn disc_pixel_coverage_and_local(
         if w_k <= 1.0e-5 {
             return empty;
         }
-        v[k] = vec2<f32>(dot(raw_k, basis[0]), dot(raw_k, basis[1])) / (w_k * tan_r);
+        v[k] = vec2<f32>(dot(raw_k, u_ax), dot(raw_k, v_ax)) / (w_k * tan_r);
     }
 
     var quad_area = 0.0;
@@ -423,6 +429,8 @@ fn disc_pixel_coverage_and_local(
 
     // Paired failing control (`DiscControl::RasterisedNoSplat`): pixel-centre point sampling.
     if sky.disc_controls.y >= 0.5 {
+        let w_c = max(dot(ray_c, centre_dir), 1.0e-5);
+        let q_c = vec2<f32>(dot(ray_c, u_ax), dot(ray_c, v_ax)) / (w_c * tan_r);
         if dot(q_c, q_c) <= 1.0 {
             return DiscPixelSample(1.0, q_c, h_px);
         }
@@ -523,15 +531,15 @@ fn eval_sun_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
     if !(tan_r > 0.0) || dot(ray_c, sun_dir) <= 0.0 {
         return vec4<f32>(0.0);
     }
+    let u_ax = sky.sun_u.xyz;
+    let v_ax = sky.sun_v.xyz;
     let is_persp = (dot(sky.cam_right.xyz, sky.cam_right.xyz) > 0.0)
         && (dot(sky.cam_up.xyz, sky.cam_up.xyz) > 0.0);
-    let basis = disc_tangent_basis(sun_dir);
-    let w_c = max(dot(ray_c, sun_dir), 1.0e-5);
-    let q_c = vec2<f32>(dot(ray_c, basis[0]), dot(ray_c, basis[1])) / (w_c * tan_r);
-
     if !is_persp {
         let ang = acos(clamp(dot(ray_c, sun_dir), -1.0, 1.0));
         if ang <= sky.disc_splat_params.w {
+            let w_c = max(dot(ray_c, sun_dir), 1.0e-5);
+            let q_c = vec2<f32>(dot(ray_c, u_ax), dot(ray_c, v_ax)) / (w_c * tan_r);
             let t_rgb = sample_transmittance_lut(ray_c.z);
             let limb = eval_limb_point_from_h(min(dot(q_c, q_c), 1.0));
             return vec4<f32>(t_rgb * limb * sky.sun_disc_params.y, 1.0);
@@ -544,6 +552,18 @@ fn eval_sun_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
     let bound = 2.0 * tan_r + px_step_bound;
     let chord_d = ray_c - sun_dir;
     if dot(chord_d, chord_d) > bound * bound {
+        return vec4<f32>(0.0);
+    }
+
+    if sky.disc_controls.y >= 0.5 {
+        let w_c = max(dot(ray_c, sun_dir), 1.0e-5);
+        let q_c = vec2<f32>(dot(ray_c, u_ax), dot(ray_c, v_ax)) / (w_c * tan_r);
+        let r2_c = dot(q_c, q_c);
+        if r2_c <= 1.0 {
+            let t_rgb = sample_transmittance_lut(ray_c.z);
+            let limb = eval_limb_point_from_h(r2_c);
+            return vec4<f32>(t_rgb * limb * sky.sun_disc_params.y, 1.0);
+        }
         return vec4<f32>(0.0);
     }
 
@@ -560,17 +580,7 @@ fn eval_sun_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
         if w_k <= 1.0e-5 {
             return vec4<f32>(0.0);
         }
-        v[k] = vec2<f32>(dot(raw_k, basis[0]), dot(raw_k, basis[1])) / (w_k * tan_r);
-    }
-
-    if sky.disc_controls.y >= 0.5 {
-        let r2_c = dot(q_c, q_c);
-        if r2_c <= 1.0 {
-            let t_rgb = sample_transmittance_lut(ray_c.z);
-            let limb = eval_limb_point_from_h(r2_c);
-            return vec4<f32>(t_rgb * limb * sky.sun_disc_params.y, 1.0);
-        }
-        return vec4<f32>(0.0);
+        v[k] = vec2<f32>(dot(raw_k, u_ax), dot(raw_k, v_ax)) / (w_k * tan_r);
     }
 
     var quad_area = 0.0;
@@ -600,10 +610,14 @@ fn eval_moon_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let moon_dir = sky.moon_dir_tan.xyz;
+    let u_ax = sky.moon_u.xyz;
+    let v_ax = sky.moon_v.xyz;
     let res = disc_pixel_coverage_and_local(
         px_int,
         ray_c,
         moon_dir,
+        u_ax,
+        v_ax,
         sky.moon_dir_tan.w,
         sky.disc_splat_extra.x,
     );
@@ -611,14 +625,13 @@ fn eval_moon_disc_with_cov(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let t_rgb = sample_transmittance_lut(ray_c.z);
-    let basis = disc_tangent_basis(moon_dir);
     var xy = res.q_ov;
     let r2 = dot(xy, xy);
     if r2 > 1.0 {
         xy = xy / sqrt(r2);
     }
     let z_sph = sqrt(max(1.0 - dot(xy, xy), 0.0));
-    let normal = normalize(xy.x * basis[0] + xy.y * basis[1] - z_sph * moon_dir);
+    let normal = normalize(xy.x * u_ax + xy.y * v_ax - z_sph * moon_dir);
     let cos_i = dot(normal, sky.sun_scale.xyz);
     let cos_r = z_sph;
     var sun_term = 0.0;
