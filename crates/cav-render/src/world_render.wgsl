@@ -48,6 +48,9 @@ struct World {
     // x: ground_wetness in [0, 1]; y: wet diffuse albedo factor; z: specular Fresnel strength;
     // w: 1.0 for the `DryAlbedo` failing control (`0.0` in production).
     rain: vec4<f32>,
+    // Wrapped camera origin `(origin.x % 256, origin.y % 256, origin.z, 0)` for world-locked
+    // per-vertex colour gradients (`voxel_colour.wgsl`).
+    origin_mod: vec4<f32>,
 };
 
 struct Slot {
@@ -170,7 +173,7 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
-        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * (0.3183099 * lamp_scale);
+        colour = colour + eff_base * world_light_irradiance(pos, normal, lobe, cell_m) * (0.3183099 * lamp_scale);
     }
     if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
         let refl_dir = reflect(-view_dir, normal);
@@ -201,6 +204,29 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         colour = colour + face_wet * w.rain.z * spec;
     }
     return colour;
+}
+
+// Outward normal-biased `LightVolume` fetch shared by `fs_chunk` (`shade_lit`) and `fs_surface`
+// (`shade_surface_lit`), clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
+fn world_light_irradiance(raw_pos: vec3<f32>, normal: vec3<f32>, lobe: u32, cell_m: f32) -> vec3<f32> {
+    let cell2 = light.frac[2].w;
+    let lod_push = select(0.5 * cell_m, min(0.5 * cell_m, 0.5 * cell2), cell2 > 0.0);
+    let pos = raw_pos + normal * lod_push;
+    var edge_fade = 1.0;
+    if cell2 > 0.0 {
+        let p2 = pos + normal * (0.5 * cell2);
+        let centre2 = light.lo[2].xyz + vec3<i32>(32);
+        let rel2 = vec3<f32>(light.base[2].xyz - centre2) + light.frac[2].xyz + p2 / cell2;
+        let q2 = max(abs(rel2.x), max(abs(rel2.y), abs(rel2.z)));
+        let r2 = length(rel2);
+        let box_fade = 1.0 - smoothstep(25.0, 30.0, q2);
+        let rad_fade = 1.0 - smoothstep(28.0, 36.0, r2);
+        edge_fade = box_fade * rad_fade;
+    }
+    if edge_fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return light_irradiance(pos, normal, lobe) * edge_fade;
 }
 
 // Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`):
@@ -244,15 +270,15 @@ fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusi
         let wz = normal.z * normal.z;
         if wx > 1.0e-4 {
             let lx = select(1u, 0u, normal.x >= 0.0);
-            irr = irr + wx * light_irradiance(pos, normal, lx);
+            irr = irr + wx * world_light_irradiance(pos, normal, lx, cell_m);
         }
         if wy > 1.0e-4 {
             let ly = select(3u, 2u, normal.y >= 0.0);
-            irr = irr + wy * light_irradiance(pos, normal, ly);
+            irr = irr + wy * world_light_irradiance(pos, normal, ly, cell_m);
         }
         if wz > 1.0e-4 {
             let lz = select(5u, 4u, normal.z >= 0.0);
-            irr = irr + wz * light_irradiance(pos, normal, lz);
+            irr = irr + wz * world_light_irradiance(pos, normal, lz, cell_m);
         }
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
         colour = colour + eff_base * irr * (0.3183099 * lamp_scale);
@@ -298,7 +324,23 @@ struct MeshOut {
     // over its two triangles (`ao.wgsl`, centroid-sampled under 4x MSAA so pixel centres outside a
     // covered edge never extrapolate negative occlusion); 0 where there is none.
     @location(3) @interpolate(perspective, centroid) ao: f32,
+    // Smooth per-vertex Cube World-style colour gradient tint, bilinearly interpolated across each
+    // quad (identity `vec3(1.0)` when beauty/material colouring is inactive or unlit).
+    @location(4) @interpolate(perspective, centroid) vertex_tint: vec3<f32>,
 };
+
+fn vertex_tint_from_normal_z(pos_rel: vec3<f32>, normal_z: f32, level: u32) -> vec3<f32> {
+    if (w.colour.x < 0.5) || (w.params.z < 0.5) || (w.params.y >= 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let world_pos = pos_rel + w.origin_mod.xyz;
+    let detail_weight = 1.0 / (1.0 + 0.5 * f32(level));
+    return vc_gradient_tint(world_pos, normal_z, detail_weight, 0.0);
+}
+
+fn voxel_vertex_tint(pos_rel: vec3<f32>, face: u32, level: u32) -> vec3<f32> {
+    return vertex_tint_from_normal_z(pos_rel, axis_normal(face).z, level);
+}
 
 struct SurfaceOut {
     @builtin(position) clip: vec4<f32>,
@@ -307,6 +349,9 @@ struct SurfaceOut {
     @location(2) colour: vec3<f32>,
     @location(3) @interpolate(flat) level_slot_mat_brick: vec4<u32>,
     @location(4) @interpolate(perspective, centroid) ao: f32,
+    // Smooth per-vertex Cube World-style colour gradient tint matching `MeshOut` so `L1+`
+    // coarse terrain blends into `L0` quads with zero colour pop.
+    @location(5) @interpolate(perspective, centroid) vertex_tint: vec3<f32>,
 };
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
@@ -352,7 +397,10 @@ fn quad_corner_clip(
     cell[(axis + 1u) % 3u] = a + c.x * width;
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let position = slot_position(slot, cell);
-    let displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    var displaced = position;
+    if (w.wind[0].x >= 0.5) && ((((word_y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5)) {
+        displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    }
     return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c), 1.0);
 }
 
@@ -408,7 +456,10 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let plane = cell[axis];
     let position = slot_position(slot, cell.xyz);
     let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
-    let displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    var displaced = position;
+    if w.wind[0].x >= 0.5 {
+        displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    }
     let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
@@ -417,6 +468,7 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     out.info = vec4<u32>(f0 | (slot.info.x << 16u), 0u, slot_idx, 0u);
     out.brick = slot.info.z;
     out.ao = 0.0;
+    out.vertex_tint = voxel_vertex_tint(position, face, slot.info.x);
     return out;
 }
 
@@ -442,6 +494,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.info = vec4<u32>(0u);
     out.brick = 0u;
     out.ao = 0.0;
+    out.vertex_tint = vec3<f32>(1.0);
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
@@ -474,28 +527,52 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     let slot = slots[d.slot];
     let position = slot_position(slot, cell);
     let material = word.y & 255u;
-    let displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    let sway_active =
+        (w.wind[0].x >= 0.5) && ((((word.y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5));
+    var displaced = position;
+    if sway_active {
+        displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    }
     let clip_pos = pad_quad_tangent(displaced, slot, axis, c);
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
-    if viewport.x > 0.0 {
-        var clips = array<vec4<f32>, 4>(
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
-        let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
-        if ahead {
-            var px: array<vec2<f32>, 4>;
-            for (var k = 0u; k < 4u; k = k + 1u) {
-                px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
-            }
-            let off = thin_face_offset(px, c);
-            if (off.x != 0.0) || (off.y != 0.0) {
-                out.clip = vec4<f32>(
-                    out.clip.xy + off / (0.5 * viewport) * out.clip.w,
-                    out.clip.z * (1.0 - THIN_PUSH),
-                    out.clip.w);
+    if viewport.x > 0.0 && out.clip.w > 1.0e-6 {
+        let u_m = f32(width) * slot.lo_cell.w;
+        let v_m = f32(height) * slot.lo_cell.w;
+        let min_span = min(u_m, v_m);
+        let diag_m = length(vec2<f32>(u_m, v_m));
+        let face_n = axis_normal(face);
+        var min_ndv = abs(dot(w.forward.xyz, face_n));
+        if w.eye.w <= 0.5 {
+            let to_pos = position - w.eye.xyz;
+            let max_dist = length(to_pos) + diag_m;
+            min_ndv = abs(dot(to_pos, face_n)) / max(max_dist, 1.0e-6);
+        }
+        let proj_x = length(vec3<f32>(w.view_proj[0].x, w.view_proj[1].x, w.view_proj[2].x));
+        let proj_y = length(vec3<f32>(w.view_proj[0].y, w.view_proj[1].y, w.view_proj[2].y));
+        let px_scale = min(0.5 * viewport.x * proj_x, 0.5 * viewport.y * proj_y);
+        let max_w = select(out.clip.w + diag_m, out.clip.w, w.eye.w > 0.5);
+        let ppm_lo = px_scale / max_w;
+        let fast_non_thin = !sway_active && (min_ndv >= 0.25) && (min_span * ppm_lo >= 6.0);
+        if !fast_non_thin {
+            var clips = array<vec4<f32>, 4>(
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
+            let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
+            if ahead {
+                var px: array<vec2<f32>, 4>;
+                for (var k = 0u; k < 4u; k = k + 1u) {
+                    px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
+                }
+                let off = thin_face_offset(px, c);
+                if (off.x != 0.0) || (off.y != 0.0) {
+                    out.clip = vec4<f32>(
+                        out.clip.xy + off / (0.5 * viewport) * out.clip.w,
+                        out.clip.z * (1.0 - THIN_PUSH),
+                        out.clip.w);
+                }
             }
         }
     }
@@ -503,8 +580,13 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         out.ao = ao_corner(ao_bits, c);
     }
     let scale_byte = (word.y >> 24u) & 255u;
-    let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
-    let splat_flag = select(0u, 1u, emitter_is_splatted(slot, word, em_vp));
+    var splat_flag = 0u;
+    if w.look.z >= 0.5 && w.look.w > 0.0 && (w.colour.w < 0.5 || scale_byte > 0u) {
+        let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
+        if emitter_is_splatted(slot, word, em_vp) {
+            splat_flag = 1u;
+        }
+    }
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u),
@@ -512,6 +594,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         d.slot,
         splat_flag);
     out.brick = slot.info.z;
+    out.vertex_tint = voxel_vertex_tint(position, face, slot.info.x);
     return out;
 }
 
@@ -550,7 +633,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     if w.params.y > 0.5 {
         base = band(level);
     } else if w.colour.x > 0.5 {
-        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
+        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local) * in.vertex_tint;
     }
     let cell_m = slots[in.info.z].lo_cell.w;
     let emission = emitter_radiance(material, in.info.y);
@@ -726,6 +809,7 @@ fn eval_surface_vertex(
     out.colour = col_m;
     out.level_slot_mat_brick = vec4<u32>(slot.info.x, slot_idx, material, slot.info.z);
     out.ao = ao_m;
+    out.vertex_tint = vertex_tint_from_normal_z(pos_m, norm_m.z, slot.info.x);
     return out;
 }
 
@@ -749,6 +833,7 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     out.colour = vec3<f32>(0.0);
     out.level_slot_mat_brick = vec4<u32>(0u);
     out.ao = 0.0;
+    out.vertex_tint = vec3<f32>(1.0);
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
@@ -849,7 +934,7 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
     if w.params.y > 0.5 {
         base = band(level);
     } else if w.colour.x > 0.5 {
-        base = surface_voxel_colour(base, material, normal, level, slot_idx, brick, in.local);
+        base = surface_voxel_colour(base, material, normal, level, slot_idx, brick, in.local) * in.vertex_tint;
     }
     let cell_m = slots[slot_idx].lo_cell.w;
     let emission = emitter_radiance(material, 0u);

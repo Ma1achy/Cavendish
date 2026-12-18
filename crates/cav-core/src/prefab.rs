@@ -633,6 +633,181 @@ pub struct PrefabInstanceSolid {
     material_bounds: Vec<(u8, Aabb)>,
 }
 
+fn aabb_contains_aabb(outer: &Aabb, inner: &Aabb) -> bool {
+    outer.lo.x <= inner.lo.x
+        && outer.hi.x >= inner.hi.x
+        && outer.lo.y <= inner.lo.y
+        && outer.hi.y >= inner.hi.y
+        && outer.lo.z <= inner.lo.z
+        && outer.hi.z >= inner.hi.z
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dist2_point_to_obb(p: [f64; 3], lc: Vec3, hs: [f64; 3], u0: [f64; 3], u1: [f64; 3]) -> f64 {
+    let d = [p[0] - lc.x, p[1] - lc.y, p[2] - lc.z];
+    let px = d[0] * u0[0] + d[1] * u0[1];
+    let py = d[0] * u1[0] + d[1] * u1[1];
+    let qx = (px.abs() - hs[0]).max(0.0);
+    let qy = (py.abs() - hs[1]).max(0.0);
+    let qz = (d[2].abs() - hs[2]).max(0.0);
+    qx * qx + qy * qy + qz * qz
+}
+
+fn obb_overlaps_rotated_box(
+    lc: Vec3,
+    hs: [f64; 3],
+    a_axes: [[f64; 3]; 3],
+    centre: [f64; 3],
+    half: [f64; 3],
+    b_axes: [[f64; 3]; 3],
+) -> bool {
+    let t = [centre[0] - lc.x, centre[1] - lc.y, centre[2] - lc.z];
+    let mut r_mat = [[0.0; 3]; 3];
+    let mut abs_r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let v = dot3(a_axes[i], b_axes[j]);
+            r_mat[i][j] = v;
+            abs_r[i][j] = v.abs() + 1.0e-12;
+        }
+    }
+    let ta = [dot3(t, a_axes[0]), dot3(t, a_axes[1]), dot3(t, a_axes[2])];
+    for i in 0..3 {
+        let ra = hs[i];
+        let rb = half[0] * abs_r[i][0] + half[1] * abs_r[i][1] + half[2] * abs_r[i][2];
+        if ta[i].abs() > ra + rb {
+            return false;
+        }
+    }
+    for j in 0..3 {
+        let ra = hs[0] * abs_r[0][j] + hs[1] * abs_r[1][j] + hs[2] * abs_r[2][j];
+        let rb = half[j];
+        if dot3(t, b_axes[j]).abs() > ra + rb {
+            return false;
+        }
+    }
+    for j in 0..3 {
+        let j1 = (j + 1) % 3;
+        let j2 = (j + 2) % 3;
+        let ra0 = hs[1] * abs_r[2][j] + hs[2] * abs_r[1][j];
+        let rb0 = half[j1] * abs_r[0][j2] + half[j2] * abs_r[0][j1];
+        if (ta[2] * r_mat[1][j] - ta[1] * r_mat[2][j]).abs() > ra0 + rb0 {
+            return false;
+        }
+        let ra1 = hs[0] * abs_r[2][j] + hs[2] * abs_r[0][j];
+        let rb1 = half[j1] * abs_r[1][j2] + half[j2] * abs_r[1][j1];
+        if (ta[0] * r_mat[2][j] - ta[2] * r_mat[0][j]).abs() > ra1 + rb1 {
+            return false;
+        }
+        let ra2 = hs[0] * abs_r[1][j] + hs[1] * abs_r[0][j];
+        let rb2 = half[j1] * abs_r[2][j2] + half[j2] * abs_r[2][j1];
+        if (ta[1] * r_mat[0][j] - ta[0] * r_mat[1][j]).abs() > ra2 + rb2 {
+            return false;
+        }
+    }
+    true
+}
+
+fn obb_overlaps_part(
+    lc: Vec3,
+    hs: [f64; 3],
+    u0: [f64; 3],
+    u1: [f64; 3],
+    local_box: &Aabb,
+    part: &CompiledPrefabPart,
+) -> bool {
+    if !part.bounds().overlaps(local_box) {
+        return false;
+    }
+    match part.kind {
+        CompiledPartKind::Cuboid { min, max, .. } => {
+            let cc = [0.5 * (min[0] + max[0]) - lc.x, 0.5 * (min[1] + max[1]) - lc.y];
+            let ch = [0.5 * (max[0] - min[0]), 0.5 * (max[1] - min[1])];
+            let d0 = (cc[0] * u0[0] + cc[1] * u0[1]).abs();
+            let d1 = (cc[0] * u1[0] + cc[1] * u1[1]).abs();
+            d0 <= hs[0] + ch[0] * u0[0].abs() + ch[1] * u0[1].abs()
+                && d1 <= hs[1] + ch[0] * u1[0].abs() + ch[1] * u1[1].abs()
+        }
+        CompiledPartKind::RotatedBox { centre, half, rot_cols, .. } => {
+            obb_overlaps_rotated_box(lc, hs, [u0, u1, [0.0, 0.0, 1.0]], centre, half, rot_cols)
+        }
+        CompiledPartKind::Cylinder { p0, ab, len2, inv_len2, r0, r1, .. } => {
+            if inv_len2 == 0.0 {
+                let r = r0.max(r1);
+                return dist2_point_to_obb(p0, lc, hs, u0, u1) <= r * r;
+            }
+            if ab[0] == 0.0 && ab[1] == 0.0 {
+                let z0 = p0[2];
+                let z1 = z0 + ab[2];
+                let za = z0.min(z1).max(local_box.lo.z);
+                let zb = z0.max(z1).min(local_box.hi.z);
+                if za > zb {
+                    return false;
+                }
+                let ta = ((za - z0) / ab[2]).clamp(0.0, 1.0);
+                let tb = ((zb - z0) / ab[2]).clamp(0.0, 1.0);
+                let r_max = (r0 + ta * (r1 - r0)).max(r0 + tb * (r1 - r0));
+                let dx = p0[0] - lc.x;
+                let dy = p0[1] - lc.y;
+                let px = dx * u0[0] + dy * u0[1];
+                let py = dx * u1[0] + dy * u1[1];
+                let qx = (px.abs() - hs[0]).max(0.0);
+                let qy = (py.abs() - hs[1]).max(0.0);
+                return qx * qx + qy * qy <= r_max * r_max;
+            }
+            let d_c = (lc.x - p0[0]) * ab[0] + (lc.y - p0[1]) * ab[1] + (lc.z - p0[2]) * ab[2];
+            let d_ext = hs[0] * (u0[0] * ab[0] + u0[1] * ab[1]).abs()
+                + hs[1] * (u1[0] * ab[0] + u1[1] * ab[1]).abs()
+                + hs[2] * ab[2].abs();
+            let mut a = ((d_c - d_ext) * inv_len2).clamp(0.0, 1.0);
+            let mut b = ((d_c + d_ext) * inv_len2).clamp(0.0, 1.0);
+            if a > b {
+                return false;
+            }
+            let r_max = (r0 + a * (r1 - r0)).max(r0 + b * (r1 - r0));
+            let eval = |t: f64| {
+                let q = [p0[0] + t * ab[0], p0[1] + t * ab[1], p0[2] + t * ab[2]];
+                dist2_point_to_obb(q, lc, hs, u0, u1)
+            };
+            const PHI: f64 = 0.618_033_988_749_894_9;
+            let mut x1 = b - PHI * (b - a);
+            let mut x2 = a + PHI * (b - a);
+            let mut f1 = eval(x1);
+            let mut f2 = eval(x2);
+            for _ in 0..16 {
+                if f1 <= f2 {
+                    b = x2;
+                    x2 = x1;
+                    f2 = f1;
+                    x1 = b - PHI * (b - a);
+                    f1 = eval(x1);
+                } else {
+                    a = x1;
+                    x1 = x2;
+                    f1 = f2;
+                    x2 = a + PHI * (b - a);
+                    f2 = eval(x2);
+                }
+            }
+            let mid = 0.5 * (a + b);
+            let d_min = eval(mid).min(f1).min(f2).sqrt();
+            let slack = 0.5 * (b - a) * len2.sqrt();
+            d_min <= r_max + slack
+        }
+        CompiledPartKind::Ellipsoid { centre, inv_radii, .. } => {
+            let dx = ((centre[0] - local_box.hi.x).max(local_box.lo.x - centre[0])).max(0.0) * inv_radii[0];
+            let dy = ((centre[1] - local_box.hi.y).max(local_box.lo.y - centre[1])).max(0.0) * inv_radii[1];
+            let dz = ((centre[2] - local_box.hi.z).max(local_box.lo.z - centre[2])).max(0.0) * inv_radii[2];
+            dx * dx + dy * dy + dz * dz <= 1.0
+        }
+        CompiledPartKind::BoatHull { .. } => true,
+    }
+}
+
 impl PrefabInstanceSolid {
     /// Compiles an instance placed at `position`, rotated by `yaw_deg` around `+Z` (counter-clockwise
     /// from `+Y` North), and uniformly scaled by `scale`.
@@ -704,7 +879,8 @@ impl PrefabInstanceSolid {
         &self.material_bounds
     }
 
-    /// Whether any non-cutout part of `material` has local bounds overlapping `b` in local space.
+    /// Whether any non-cutout part of `material` intersects `b` without being wholly occluded or
+    /// carved away by a later part in the prefab.
     #[must_use]
     pub fn overlaps_material(&self, b: &Aabb, material: u8) -> bool {
         if !self.material_bounds(material).is_some_and(|mb| mb.overlaps(b)) {
@@ -718,16 +894,47 @@ impl PrefabInstanceSolid {
             c.z * self.inv_scale,
         );
         let pad = 1.0e-11 * (lc.length() + h.length() * self.inv_scale + 1.0);
+        let hs = [h.x * self.inv_scale + pad, h.y * self.inv_scale + pad, h.z * self.inv_scale + pad];
+        let u0 = [self.cos_yaw, -self.sin_yaw, 0.0];
+        let u1 = [self.sin_yaw, self.cos_yaw, 0.0];
         let lh = Vec3::new(
-            (self.cos_yaw.abs() * h.x + self.sin_yaw.abs() * h.y) * self.inv_scale + pad,
-            (self.sin_yaw.abs() * h.x + self.cos_yaw.abs() * h.y) * self.inv_scale + pad,
+            self.cos_yaw.abs() * h.x * self.inv_scale + self.sin_yaw.abs() * h.y * self.inv_scale + pad,
+            self.sin_yaw.abs() * h.x * self.inv_scale + self.cos_yaw.abs() * h.y * self.inv_scale + pad,
             h.z * self.inv_scale + pad,
         );
         let local_box = Aabb::new(lc - lh, lc + lh);
-        self.prefab
-            .parts
-            .iter()
-            .any(|part| !part.cutout && part.uses_material(material) && part.bounds().overlaps(&local_box))
+        let ux = Vec3::from_array(u0) * hs[0];
+        let uy = Vec3::from_array(u1) * hs[1];
+        let uz = Vec3::new(0.0, 0.0, hs[2]);
+        let corners = [
+            lc - ux - uy - uz,
+            lc + ux - uy - uz,
+            lc - ux + uy - uz,
+            lc + ux + uy - uz,
+            lc - ux - uy + uz,
+            lc + ux - uy + uz,
+            lc - ux + uy + uz,
+            lc + ux + uy + uz,
+        ];
+        let parts = &self.prefab.parts;
+        for (idx, part) in parts.iter().enumerate() {
+            if part.cutout || !part.uses_material(material) {
+                continue;
+            }
+            if !obb_overlaps_part(lc, hs, u0, u1, &local_box, part) {
+                continue;
+            }
+            let occluded = parts[idx + 1..].iter().any(|later| {
+                (later.cutout || !later.uses_material(material))
+                    && !matches!(later.kind, CompiledPartKind::BoatHull { .. })
+                    && aabb_contains_aabb(later.bounds(), &local_box)
+                    && corners.iter().all(|&pt| later.contains(pt).is_some())
+            });
+            if !occluded {
+                return true;
+            }
+        }
+        false
     }
 
     /// Uniform placement scale.

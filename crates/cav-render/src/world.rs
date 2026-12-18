@@ -179,6 +179,21 @@ impl Default for GpuCaps {
     }
 }
 
+fn hash_pod_slice<T: bytemuck::Pod>(slice: &[T]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = KeyHasher::default();
+    h.write_u64(slice.len() as u64);
+    let bytes: &[u8] = bytemuck::cast_slice(slice);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        h.write_u64(u64::from_le_bytes(*c));
+    }
+    for &b in rem {
+        h.write_u8(b);
+    }
+    h.finish()
+}
+
 /// The colour palette as the GPU's buffer holds it: 256 rows of linear RGB and 1, by world material,
 /// black past `colours`. The data look's whole colour input; it is a function of `colours` alone,
 /// so a world's glow cannot reach it (TASK-S21-07).
@@ -2502,6 +2517,9 @@ struct WorldUniform {
     wind: [[f32; 4]; 3],
     /// Ground wetness BRDF (`rain.rs`, `TASK-S21-39`), all zero when dry or in the data look.
     rain: [f32; 4],
+    /// Wrapped camera origin `(origin.x % 256, origin.y % 256, origin.z, 0)` for world-locked
+    /// per-vertex colour gradients (`voxel_colour.wgsl`), preserving `f32` precision at any world scale.
+    origin_mod: [f32; 4],
 }
 
 /// One brick or chunk of a frame's dump (`WorldGpu::dump_frame`): where it is (`lo`, `side`: the
@@ -3400,6 +3418,14 @@ pub struct WorldGpu {
     /// True while the glow palette buffer holds a frame's glow (TASK-S21-07): a frame with none
     /// then clears it once; a scene that never glows never writes it.
     glow_uploaded: bool,
+    /// Hash of the colour palette currently uploaded to `Persistent::palette`.
+    uploaded_palette_hash: Option<u64>,
+    /// Hash of the glow palette currently uploaded to `Persistent::glow_palette`.
+    uploaded_glow_hash: Option<u64>,
+    /// Hash of the colour rules currently uploaded to `Persistent::colour_rules`.
+    uploaded_colour_rules_hash: Option<u64>,
+    /// Hash of the sway rules currently uploaded to `Persistent::sway_rules`.
+    uploaded_sway_rules_hash: Option<u64>,
     free_bricks: Vec<u32>,
     /// The world's one buffer of quads ([`pack_quads`], [`MAX_WORLD_QUADS`]) and its blocks.
     arena: Option<crate::tracked::TrackedBuffer>,
@@ -3538,6 +3564,10 @@ pub struct WorldGpu {
     wind_state: crate::sway::WindFrameState,
     /// Per-material visual sway rules (`cav_sim::materials::sway_rules`), uploaded when active.
     sway_rules: Vec<[f32; 4]>,
+    /// Content hash of [`Self::sway_rules`].
+    sway_rules_hash: u64,
+    /// Cached per-material [`SwayKind`] tags derived from [`Self::sway_rules`].
+    sway_kinds: Arc<[SwayKind]>,
     /// Whether `Persistent::sway_rules` currently holds non-zero rows on the GPU.
     sway_rules_uploaded: bool,
     /// Ground wetness fraction in `[0, 1]` (`TASK-S21-39`), zero in `LookSpec::data()`.
@@ -3701,6 +3731,48 @@ fn collect_solid_voxels_in_box(
     out
 }
 
+/// Returns whether a `LightVolume` cell (`2 << level` voxels per side) should be marked solid
+/// (`alpha == 1`) by checking the 8 central voxels surrounding the cell's sample centre (`>= 4`
+/// solid). Checking all 8 octants around the centre avoids even/odd voxel asymmetry on walls and
+/// terraced hillsides so half-buried boundary cells are excluded from trilinear dilation.
+fn light_cell_is_solid(
+    snapshot: &ChunkMap,
+    cached: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
+    level: usize,
+    cell: [i64; 3],
+) -> bool {
+    let step = crate::light_volume::cell_voxels(level);
+    let base = cell.map(|c| c * step + step / 2 - 1);
+    let key = ChunkKey::new(base[0].div_euclid(32), base[1].div_euclid(32), base[2].div_euclid(32));
+    let cells = if let Some((cached_key, cached_cells)) = cached.as_ref()
+        && *cached_key == key
+    {
+        Arc::clone(cached_cells)
+    } else if let Some(found) = snapshot.get(&key) {
+        let arc = Arc::clone(found);
+        *cached = Some((key, Arc::clone(&arc)));
+        arc
+    } else {
+        return false;
+    };
+    let lo = base.map(|c| c.rem_euclid(32) as u32);
+    let mut solid_count = 0u32;
+    for dz in 0..2u32 {
+        for dy in 0..2u32 {
+            for dx in 0..2u32 {
+                let morton_key = cav_core::voxel::morton::encode([lo[0] + dx, lo[1] + dy, lo[2] + dz]);
+                if chunk_cells_contains(&cells, morton_key) {
+                    solid_count += 1;
+                    if solid_count >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// sRGB to linear light, for the palette.
 fn linear(c: u8) -> f32 {
     let v = f32::from(c) / 255.0;
@@ -3780,7 +3852,11 @@ impl WorldGpu {
     /// next prepared frame.
     pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
         self.wind_state = wind;
-        self.sway_rules = rules;
+        if self.sway_rules != rules {
+            self.sway_rules_hash = hash_pod_slice(&rules);
+            self.sway_kinds = sway_kinds_from_rules(&rules);
+            self.sway_rules = rules;
+        }
     }
 
     /// Sets surface wetness fraction and `DryAlbedo` failing-control flag (`TASK-S21-39`).
@@ -4015,7 +4091,6 @@ impl WorldGpu {
         frame: &WorldFrame,
         eye: cav_core::Vec3,
     ) -> Vec<(bool, f64, ChunkKey, &'f Arc<ChunkCells>)> {
-        let kinds = sway_kinds_from_rules(&self.sway_rules);
         to_mesh_with_sway(
             &self.meshes,
             &self.empty,
@@ -4026,7 +4101,7 @@ impl WorldGpu {
             self.buried_faces_drawn,
             self.cull_against_undrawn_resident,
             self.bake_ao && !self.cell_mesher_reference,
-            &kinds,
+            &self.sway_kinds,
         )
     }
 
@@ -4132,7 +4207,14 @@ impl WorldGpu {
             sun_shadow: self.sun_shadow.take(),
             sun_shadow_budget: self.sun_shadow_budget,
             wind_state: self.wind_state,
+            glow_uploaded: self.glow_uploaded,
+            uploaded_palette_hash: self.uploaded_palette_hash,
+            uploaded_glow_hash: self.uploaded_glow_hash,
+            uploaded_colour_rules_hash: self.uploaded_colour_rules_hash,
+            uploaded_sway_rules_hash: self.uploaded_sway_rules_hash,
             sway_rules: std::mem::take(&mut self.sway_rules),
+            sway_rules_hash: self.sway_rules_hash,
+            sway_kinds: Arc::clone(&self.sway_kinds),
             sway_rules_uploaded: self.sway_rules_uploaded,
             ground_wetness: self.ground_wetness,
             rain_dry_control: self.rain_dry_control,
@@ -4345,7 +4427,6 @@ impl WorldGpu {
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
-            vol.set_extent(32);
             vol.set_strata(1);
             vol.set_ray_cap(Some(200_000));
             vol.set_time_cap(Some(40.0));
@@ -4355,15 +4436,10 @@ impl WorldGpu {
             }
             let chunks_print = chunks_fingerprint(&frame.chunks);
             let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
-            // Enable per-cluster 3D DDA shadows in LightVolume only for small emitter sets
-            // (<= 256 faces); large towns with thousands of glowing window/lantern faces use
-            // fast unshadowed LightVolume + volumetric haze (< 5 ms, zero GPU TDR risk).
-            if flat.faces.len() <= 256 {
-                let source_chunks = Arc::clone(&chunks);
-                let voxel_source: crate::light_shadow::VoxelSource =
-                    Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
-                vol.set_shadows(Some(voxel_source));
-            }
+            let source_chunks = Arc::clone(&chunks);
+            let voxel_source: crate::light_shadow::VoxelSource =
+                Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
+            vol.set_shadows(Some(voxel_source));
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
@@ -4395,32 +4471,23 @@ impl WorldGpu {
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
             let solid = |level: usize, cell: [i64; 3]| -> bool {
-                let step = crate::light_volume::cell_voxels(level);
-                let v = cell.map(|c| c * step + step / 2);
-                let key = ChunkKey::new(v[0].div_euclid(32), v[1].div_euclid(32), v[2].div_euclid(32));
-                let local = v.map(|c| c.rem_euclid(32) as u32);
-                let morton_key = cav_core::voxel::morton::encode(local);
-                if let Some((cached_key, cached_cells)) = &*last_chunk.borrow()
-                    && *cached_key == key
-                {
-                    return chunk_cells_contains(cached_cells, morton_key);
-                }
-                if let Some(cells) = snapshot.get(&key) {
-                    *last_chunk.borrow_mut() = Some((key, Arc::clone(cells)));
-                    return chunk_cells_contains(cells, morton_key);
-                }
-                false
+                light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
             };
             if complete {
+                // Temporarily lift interactive ray/time caps during blocking `complete` fills so
+                // slow/software GPUs or emitter-rich towns do not collapse to 4 cells/submit;
+                // `MAX_SUBMISSION_WORK` and the 1,024 cells/submit budget still prevent TDR.
+                active.volume.set_ray_cap(None);
+                active.volume.set_time_cap(None);
                 let _ = gpu.checked(|| {
-                    for _ in 0..512 {
+                    for _ in 0..200_000 {
                         let mut encoder =
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit small (<= 2,048 cells) so emitter-rich
-                        // worlds never trigger Windows' 2 s GPU TDR timeout.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 2_048, &solid);
+                        // Keep each GPU compute submit small (<= 1,024 cells) so shadowed
+                        // emitter-rich worlds never trigger Windows' 2 s GPU TDR timeout.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1_024, &solid);
                         if fills.is_empty() {
                             break;
                         }
@@ -4430,6 +4497,8 @@ impl WorldGpu {
                         let _ = active.volume.drain_stats(gpu);
                     }
                 });
+                active.volume.set_ray_cap(Some(200_000));
+                active.volume.set_time_cap(Some(40.0));
             } else {
                 let _ = gpu.checked(|| {
                     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4879,7 +4948,7 @@ impl WorldGpu {
                 frame.chunks.get(&nb).cloned()
             })
         };
-        let sway_kinds = sway_kinds_from_rules(&self.sway_rules);
+        let sway_kinds = Arc::clone(&self.sway_kinds);
         let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
             cav_prof::span!(L2, "chunk.mesh");
             let around = neighbours_of_with(occluders, key);
@@ -5173,11 +5242,15 @@ impl WorldGpu {
             .filter(|k| self.handovers.get(&stream_id).is_some_and(|p| p.handover.contains(*k)))
             .collect();
         let mut coarse_mesh_buf = Mesh::default();
+        let mut coarse_sway_buf = Vec::new();
+        let deadline =
+            (!effective_complete && self.meshes_a_frame.is_none()).then_some((meshing, MESH_MILLISECONDS));
+        let mut deferred = false;
         for &key in &far_keys {
             if self.surfaces.contains_key(&key) {
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
             } else if self.bricks.contains_key(&key) {
-                uploaded_bytes += self.ensure_coarse_brick(
+                let (bytes, was_deferred) = self.ensure_coarse_brick(
                     gpu,
                     arena,
                     arena_room,
@@ -5185,9 +5258,15 @@ impl WorldGpu {
                     &drawn_coarse_before,
                     &make_buffers,
                     &mut coarse_mesh_buf,
+                    &mut coarse_sway_buf,
+                    &sway_kinds,
                     key,
                     want_ao,
+                    deadline,
+                    true,
                 );
+                uploaded_bytes += bytes;
+                deferred |= was_deferred;
             }
         }
 
@@ -5259,6 +5338,19 @@ impl WorldGpu {
                 }
             }
             for (key, cells, desired) in to_seal {
+                let safe_to_defer = match (self.meshes.get(&key), self.empty.get(&key)) {
+                    (Some(m), _) => {
+                        Arc::ptr_eq(&m.source, &cells) && (0..6).all(|f| !m.around[f] || desired[f])
+                    }
+                    (None, Some((c, a))) => Arc::ptr_eq(c, &cells) && (0..6).all(|f| !a[f] || desired[f]),
+                    (None, None) => false,
+                };
+                if deadline.is_some_and(|(start, limit)| {
+                    safe_to_defer && start.elapsed().as_secs_f64() * 1e3 > limit
+                }) {
+                    deferred = true;
+                    continue;
+                }
                 self.sent_near.remove(&key);
                 self.staged.remove(&key);
                 let nbs: [Option<Arc<ChunkCells>>; 6] = std::array::from_fn(|face| {
@@ -5312,7 +5404,7 @@ impl WorldGpu {
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
             } else {
-                uploaded_bytes += self.ensure_coarse_brick(
+                let (bytes, was_deferred) = self.ensure_coarse_brick(
                     gpu,
                     arena,
                     arena_room,
@@ -5320,9 +5412,15 @@ impl WorldGpu {
                     &drawn_coarse,
                     &make_buffers,
                     &mut coarse_mesh_buf,
+                    &mut coarse_sway_buf,
+                    &sway_kinds,
                     key,
                     want_ao,
+                    deadline,
+                    false,
                 );
+                uploaded_bytes += bytes;
+                deferred |= was_deferred;
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
@@ -5334,7 +5432,7 @@ impl WorldGpu {
                 *then = at;
             }
         }
-        self.incomplete = (skipped > 0 || !step.waiting.is_empty()) && self.full.is_none();
+        self.incomplete = (deferred || skipped > 0 || !step.waiting.is_empty()) && self.full.is_none();
 
         let post_evict_meshes: Vec<ChunkKey> = self
             .meshes
@@ -5421,8 +5519,9 @@ impl WorldGpu {
         // Emit draw tables for the handover's drawn partition: L0 chunks, fallback cubic bricks,
         // then smooth coarse surfaces (`SurfaceArena`).
         let origin = camera.origin;
-        self.slots_buf.clear();
-        self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
+        if self.slots_buf.len() < MAX_WORLD_SLOTS {
+            self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
+        }
         let mut draws: Vec<[u32; 4]> = Vec::new();
         let mut draw_items: Vec<(u8, ChunkKey)> = Vec::new();
         let mut total_quads = 0u32;
@@ -5820,9 +5919,13 @@ impl WorldGpu {
         drawn_coarse: &HashSet<(u8, ChunkKey)>,
         make_buffers: &F,
         coarse_mesh_buf: &mut Mesh,
+        coarse_sway_bytes: &mut Vec<u8>,
+        sway_kinds: &[SwayKind],
         key: (u8, ChunkKey),
         want_ao: bool,
-    ) -> u64
+        deadline: Option<(web_time::Instant, f64)>,
+        allow_defer_unmeshed: bool,
+    ) -> (u64, bool)
     where
         F: Fn(&mut Mesh, u32) -> (crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer),
     {
@@ -5830,7 +5933,7 @@ impl WorldGpu {
             |bricks: &HashMap<(u8, ChunkKey), GpuBrick>, k: &(u8, ChunkKey)| -> Option<Arc<Brick>> {
                 frame.bricks.get(k).cloned().or_else(|| bricks.get(k).map(|gb| Arc::clone(&gb.source)))
             };
-        let Some(src_brick) = brick_source(&self.bricks, &key) else { return 0 };
+        let Some(src_brick) = brick_source(&self.bricks, &key) else { return (0, false) };
         let buried_drawn = self.buried_faces_drawn;
         let cull_undrawn = self.cull_against_undrawn_resident;
         let smear = self.smear_coarse_subblock_materials;
@@ -5854,8 +5957,7 @@ impl WorldGpu {
             }
             cull_undrawn || drawn_coarse.contains(&nb)
         });
-        let sway_kinds = sway_kinds_from_rules(&self.sway_rules);
-        let want_sway = sway_hash_for_palette(&src_brick.cells.palette, &sway_kinds);
+        let want_sway = sway_hash_for_palette(&src_brick.cells.palette, sway_kinds);
         let up_to_date = self.bricks.get(&key).is_some_and(|gb| {
             gb.count != u32::MAX
                 && Arc::ptr_eq(&gb.source, &src_brick)
@@ -5867,7 +5969,17 @@ impl WorldGpu {
                 && gb.sway_hash == want_sway
         });
         if up_to_date {
-            return 0;
+            return (0, false);
+        }
+        let safe_to_defer = self.bricks.get(&key).is_some_and(|gb| {
+            (allow_defer_unmeshed && gb.count == u32::MAX)
+                || (gb.count != u32::MAX
+                    && Arc::ptr_eq(&gb.source, &src_brick)
+                    && (0..6).all(|f| !gb.around[f] || around_now[f]))
+        });
+        if deadline.is_some_and(|(start, limit)| safe_to_defer && start.elapsed().as_secs_f64() * 1e3 > limit)
+        {
+            return (0, true);
         }
         let nb_bricks: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
             if !around_now[face] {
@@ -5895,7 +6007,7 @@ impl WorldGpu {
             })
         });
         let nb_refs: [Option<&ChunkCells>; 6] = nb_cells.each_ref().map(|c| c.as_deref());
-        let mut coarse_sway_bytes = Vec::new();
+        coarse_sway_bytes.clear();
         if use_cell_ref {
             let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
                 nb_refs[face].map(|nb| nb.materials_layer(face / 2, facing_layer(face)))
@@ -5903,12 +6015,16 @@ impl WorldGpu {
             *coarse_mesh_buf =
                 greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
         } else {
-            let sway_grid = compute_chunk_sway_bytes(&own_cells, nb_refs, &sway_kinds);
+            let sway_grid = compute_chunk_sway_bytes(&own_cells, nb_refs, sway_kinds);
             if want_ao {
-                let (m, sb) =
-                    ao_mesh::greedy_mesh_chunk_ao_with_sway(&own_cells, nb_refs, 0, sway_grid.as_deref());
-                *coarse_mesh_buf = m;
-                coarse_sway_bytes = sb;
+                ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
+                    &own_cells,
+                    nb_refs,
+                    0,
+                    sway_grid.as_deref(),
+                    coarse_mesh_buf,
+                    coarse_sway_bytes,
+                );
             } else {
                 greedy_mesh_chunk_with_sway_into(
                     &own_cells,
@@ -5916,14 +6032,14 @@ impl WorldGpu {
                     0,
                     sway_grid.as_deref(),
                     coarse_mesh_buf,
-                    &mut coarse_sway_bytes,
+                    coarse_sway_bytes,
                 );
                 coarse_mesh_buf.ao = false;
             }
         }
 
         let Some((slot, old_block)) = self.bricks.get(&key).map(|gb| (gb.slot, gb.block)) else {
-            return 0;
+            return (0, false);
         };
         let quads = (coarse_mesh_buf.indices.len() / 6) as u32;
         if quads == 0 {
@@ -5943,7 +6059,7 @@ impl WorldGpu {
                 gb.ao = want_ao;
                 gb.sway_hash = want_sway;
             }
-            return 0;
+            return (0, false);
         }
         let block = if per_chunk {
             if let Some(old_b) = old_block {
@@ -5979,7 +6095,7 @@ impl WorldGpu {
                     if !self.notes.contains(&note) {
                         self.notes.push(note);
                     }
-                    return 0;
+                    return (0, false);
                 }
             }
         };
@@ -5987,7 +6103,7 @@ impl WorldGpu {
         let brick_glow_mask = glow_mask_of(&frame.glow);
         let mut packed_cache =
             if block.is_some() || palette_has_glow(&src_brick.cells.palette, &brick_glow_mask) {
-                Some(pack_quads_with_sway(coarse_mesh_buf, &coarse_sway_bytes))
+                Some(pack_quads_with_sway(coarse_mesh_buf, coarse_sway_bytes))
             } else {
                 None
             };
@@ -5998,7 +6114,7 @@ impl WorldGpu {
         }
         if let Some((at, _)) = block {
             let packed =
-                packed_cache.get_or_insert_with(|| pack_quads_with_sway(coarse_mesh_buf, &coarse_sway_bytes));
+                packed_cache.get_or_insert_with(|| pack_quads_with_sway(coarse_mesh_buf, coarse_sway_bytes));
             let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
             uploaded_bytes += quad_bytes.len() as u64;
             crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
@@ -6022,7 +6138,7 @@ impl WorldGpu {
             gb.glow_mask = brick_glow_mask;
             gb.glow_quads = glow_quads;
         }
-        uploaded_bytes
+        (uploaded_bytes, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6038,49 +6154,89 @@ impl WorldGpu {
         rules_on: bool,
         mut uploaded_bytes: u64,
     ) {
-        let palette = colour_palette(&frame.colours);
-        let p = self.persistent.as_ref().expect("made above");
-        let slots_buf = &self.slots_buf;
-        crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(uniform));
-        crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(&palette));
-        uploaded_bytes += (size_of::<WorldUniform>() + size_of_val(&palette)) as u64;
-        if !frame.glow.is_empty() || self.glow_uploaded {
-            let glow = glow_palette(&frame.glow);
-            crate::tracked::write_buffer(gpu, &p.glow_palette, 0, bytemuck::cast_slice(&glow));
-            uploaded_bytes += size_of_val(&glow) as u64;
-            self.glow_uploaded = !frame.glow.is_empty();
-        }
-        if rules_on {
-            let rules = colour_rules_table(&frame.colour_rules);
-            crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(&rules));
-            uploaded_bytes += size_of_val(&rules) as u64;
-        }
+        let palette_hash = hash_pod_slice(&frame.colours);
+        let glow_hash = (!frame.glow.is_empty()).then(|| hash_pod_slice(&frame.glow));
+        let colour_rules_hash = rules_on.then(|| hash_pod_slice(&frame.colour_rules));
         let sway_on = !self.sway_rules.is_empty() && uniform.wind[0][0] > 0.5;
-        if sway_on || self.sway_rules_uploaded {
-            let sway_table =
-                if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] };
-            crate::tracked::write_buffer(gpu, &p.sway_rules, 0, bytemuck::cast_slice(&sway_table));
-            uploaded_bytes += size_of_val(&sway_table) as u64;
-            self.sway_rules_uploaded = sway_on;
+        let sway_hash = sway_on.then_some(self.sway_rules_hash);
+
+        let palette_dirty = self.uploaded_palette_hash != Some(palette_hash);
+        let glow_dirty = match glow_hash {
+            Some(h) => !self.glow_uploaded || self.uploaded_glow_hash != Some(h),
+            None => self.glow_uploaded,
+        };
+        let rules_dirty = colour_rules_hash.is_some_and(|h| self.uploaded_colour_rules_hash != Some(h));
+        let sway_dirty = match sway_hash {
+            Some(h) => !self.sway_rules_uploaded || self.uploaded_sway_rules_hash != Some(h),
+            None => self.sway_rules_uploaded,
+        };
+
+        let palette_data = palette_dirty.then(|| colour_palette(&frame.colours));
+        let glow_data = glow_dirty.then(|| glow_palette(&frame.glow));
+        let rules_data = rules_dirty.then(|| colour_rules_table(&frame.colour_rules));
+        let sway_data = sway_dirty.then(|| {
+            if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] }
+        });
+
+        {
+            let p = self.persistent.as_ref().expect("made above");
+            let slots_buf = &self.slots_buf;
+            crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(uniform));
+            uploaded_bytes += size_of::<WorldUniform>() as u64;
+            if let Some(palette) = &palette_data {
+                crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(palette));
+                uploaded_bytes += size_of_val(palette) as u64;
+            }
+            if let Some(glow) = &glow_data {
+                crate::tracked::write_buffer(gpu, &p.glow_palette, 0, bytemuck::cast_slice(glow));
+                uploaded_bytes += size_of_val(glow) as u64;
+            }
+            if let Some(rules) = &rules_data {
+                crate::tracked::write_buffer(gpu, &p.colour_rules, 0, bytemuck::cast_slice(rules));
+                uploaded_bytes += size_of_val(rules) as u64;
+            }
+            if let Some(sway_table) = &sway_data {
+                crate::tracked::write_buffer(gpu, &p.sway_rules, 0, bytemuck::cast_slice(sway_table));
+                uploaded_bytes += size_of_val(sway_table) as u64;
+            }
+            if max_mesh_slot > 0 {
+                crate::tracked::write_buffer(
+                    gpu,
+                    &p.slots,
+                    0,
+                    bytemuck::cast_slice(&slots_buf[..max_mesh_slot]),
+                );
+                uploaded_bytes += (max_mesh_slot * size_of::<GpuSlot>()) as u64;
+            }
+            if max_brick_slot > MAX_CHUNK_SLOTS {
+                crate::tracked::write_buffer(
+                    gpu,
+                    &p.slots,
+                    (MAX_CHUNK_SLOTS * size_of::<GpuSlot>()) as u64,
+                    bytemuck::cast_slice(&slots_buf[MAX_CHUNK_SLOTS..max_brick_slot]),
+                );
+                uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
+            }
+            if !draws.is_empty() {
+                let cull = CullUniform { planes: *planes, counts: [draws.len() as u32, 0, 0, 0] };
+                crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
+                crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(draws));
+                uploaded_bytes += (size_of::<CullUniform>() + std::mem::size_of_val(draws)) as u64;
+            }
         }
-        if max_mesh_slot > 0 {
-            crate::tracked::write_buffer(gpu, &p.slots, 0, bytemuck::cast_slice(&slots_buf[..max_mesh_slot]));
-            uploaded_bytes += (max_mesh_slot * size_of::<GpuSlot>()) as u64;
+        if palette_dirty {
+            self.uploaded_palette_hash = Some(palette_hash);
         }
-        if max_brick_slot > MAX_CHUNK_SLOTS {
-            crate::tracked::write_buffer(
-                gpu,
-                &p.slots,
-                (MAX_CHUNK_SLOTS * size_of::<GpuSlot>()) as u64,
-                bytemuck::cast_slice(&slots_buf[MAX_CHUNK_SLOTS..max_brick_slot]),
-            );
-            uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
+        if glow_dirty {
+            self.glow_uploaded = glow_hash.is_some();
+            self.uploaded_glow_hash = glow_hash;
         }
-        if !draws.is_empty() {
-            let cull = CullUniform { planes: *planes, counts: [draws.len() as u32, 0, 0, 0] };
-            crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
-            crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(draws));
-            uploaded_bytes += (size_of::<CullUniform>() + std::mem::size_of_val(draws)) as u64;
+        if rules_dirty {
+            self.uploaded_colour_rules_hash = colour_rules_hash;
+        }
+        if sway_dirty {
+            self.sway_rules_uploaded = sway_hash.is_some();
+            self.uploaded_sway_rules_hash = sway_hash;
         }
         cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
     }
@@ -6252,7 +6408,7 @@ impl WorldGpu {
                 frame.chunks.get(&nb).cloned()
             })
         };
-        let sway_kinds = sway_kinds_from_rules(&self.sway_rules);
+        let sway_kinds = Arc::clone(&self.sway_kinds);
         let mesh_of_with =
             |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| -> (Mesh, Vec<u8>) {
                 cav_prof::span!(L2, "chunk.mesh");
@@ -6806,8 +6962,9 @@ impl WorldGpu {
             .collect();
 
         let origin = camera.origin;
-        self.slots_buf.clear();
-        self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
+        if self.slots_buf.len() < MAX_WORLD_SLOTS {
+            self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
+        }
         let mut draws: Vec<[u32; 4]> = Vec::new();
         let mut draw_items: Vec<(u8, ChunkKey)> = Vec::new();
         let mut total_quads = 0u32;
@@ -6959,10 +7116,14 @@ impl WorldGpu {
             } else {
                 let sway_grid = compute_chunk_sway_bytes(&own_cells, nb_refs, &sway_kinds);
                 if want_ao {
-                    let (m, sb) =
-                        ao_mesh::greedy_mesh_chunk_ao_with_sway(&own_cells, nb_refs, 0, sway_grid.as_deref());
-                    coarse_mesh_buf = m;
-                    coarse_sway_bytes = sb;
+                    ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
+                        &own_cells,
+                        nb_refs,
+                        0,
+                        sway_grid.as_deref(),
+                        &mut coarse_mesh_buf,
+                        &mut coarse_sway_bytes,
+                    );
                 } else {
                     greedy_mesh_chunk_with_sway_into(
                         &own_cells,
@@ -7330,6 +7491,12 @@ impl WorldGpu {
             ],
             wind: [wind.wind0, wind.wind1, wind.wind2],
             rain,
+            origin_mod: [
+                camera.origin.x.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                camera.origin.y.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                camera.origin.z as f32,
+                0.0,
+            ],
         }
     }
 
@@ -10737,5 +10904,147 @@ mod tests {
             blocks.insert(v.map(|c| c >> 2));
         }
         assert_eq!(blocks.len(), 512, "every 4^3 block of the chunk must be represented once");
+    }
+
+    #[test]
+    fn light_cell_is_solid_marks_surface_straddling_cells_symmetrically() {
+        let key = ChunkKey::new(0, 0, 0);
+        // Wall at x = 0 (even voxel) and x = 3 (odd voxel) spanning y,z in 0..4.
+        let mut leaves = Vec::new();
+        for z in 0..4u32 {
+            for y in 0..4u32 {
+                for x in [0u32, 3u32] {
+                    leaves.push(cav_core::voxel::tree::Leaf {
+                        key: cav_core::voxel::morton::encode([x, y, z]),
+                        level: 0,
+                        count: 1,
+                        material: 0,
+                    });
+                }
+            }
+        }
+        leaves.sort_by_key(|l| l.key);
+        let mut map = ChunkMap::new();
+        map.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+        let mut cache = None;
+
+        // Level 0 cell [0,0,0] spans [0..2)^3 with wall at x=0 (4/8 center voxels solid -> solid).
+        assert!(light_cell_is_solid(&map, &mut cache, 0, [0, 0, 0]));
+        // Level 0 cell [1,0,0] spans [2..4)^3 with wall at x=3 (4/8 center voxels solid -> solid).
+        assert!(light_cell_is_solid(&map, &mut cache, 0, [1, 0, 0]));
+        // Level 0 cell [2,0,0] spans [4..6)^3 (pure air -> not solid).
+        assert!(!light_cell_is_solid(&map, &mut cache, 0, [2, 0, 0]));
+    }
+
+    #[test]
+    fn gpu_auto_light_enables_shadows_and_full_extent_for_large_emitter_sets() {
+        let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow = Some(cav_sim::GlowSpec {
+            colour: "#ffb84d".into(),
+            radiance: 20.0,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let mut pieces = vec![cav_sim::world::PieceSpec {
+            label: "wall".into(),
+            material: 0,
+            kind: cav_sim::world::PieceKind::Box { centre: [2.0, 0.0, 2.0], size: [1.0, 12.0, 6.0] },
+        }];
+        // > 256 emitter faces: 10 x 10 grid of separated 0.5 m lamp voxels = 600 exposed faces.
+        for iy in 0..10 {
+            for ix in 0..10 {
+                pieces.push(cav_sim::world::PieceSpec {
+                    label: "lamp".into(),
+                    material: 1,
+                    kind: cav_sim::world::PieceKind::Box {
+                        centre: [-8.0 + f64::from(ix) * 1.0, -4.5 + f64::from(iy) * 1.0, 1.25],
+                        size: [0.5, 0.5, 0.5],
+                    },
+                });
+            }
+        }
+        let world_spec = cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces,
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let sim_world = cav_sim::world::World::new(&world_spec);
+        let tree = sim_world.emitters().expect("emitters");
+        let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
+        let light_scene = cav_sim::world::light::LightScene::new(
+            &field,
+            &tree,
+            None,
+            cav_sim::world::light::LightParams::new(0.5, [0.0; 3]),
+        )
+        .expect("light scene");
+        assert!(light_scene.flatten().faces.len() > 256, "test must exceed the old 256-face shadow gate");
+
+        let mut scene = cav_sim::SceneSpec::room();
+        scene.room = None;
+        scene.floor = None;
+        scene.array.towers.clear();
+        scene.world = Some(world_spec);
+
+        let view = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let camera = crate::Camera::new(&view, 1.6);
+
+        let mut frame = cav_sim::world::clipmap::WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: 1,
+            ..Default::default()
+        };
+        for cx in -1..=1 {
+            for cy in -1..=1 {
+                for cz in -1..=1 {
+                    let key = ChunkKey::new(cx, cy, cz);
+                    if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
+                        frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                    }
+                }
+            }
+        }
+
+        let mut world_gpu = WorldGpu::default();
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        assert!(world_gpu.light.is_some());
+        let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
+            panic!("expected active auto_light volume");
+        };
+        assert!(active.volume.shadows_on(), "3D DDA shadows must be enabled for > 256 emitter faces");
+        for k in 0..crate::light_volume::LEVELS {
+            let box3 = active.volume.clipmap().resident(k).expect("resident level");
+            for a in 0..3 {
+                assert_eq!(
+                    box3.hi[a] - box3.lo[a],
+                    crate::light_volume::SIDE,
+                    "level {k} axis {a} must have full 64-cell extent"
+                );
+            }
+            assert_eq!(
+                active.volume.clipmap().pending(k),
+                0,
+                "level {k} must finish draining in complete mode"
+            );
+        }
     }
 }

@@ -1,159 +1,150 @@
 (
-    description: "Fortified Gothic castle drawbridge barbican (18.6x16.5x26.2 m) with deep -8 m foundations, flanking stone moat abutment walls, twin 26 m crenellated cylindrical drum towers with steep dark-slate conical roofs and swaying pennants, hollow vaulted arched gateway tunnel, iron portcullis teeth, lowered heavy timber drawbridge (y = -8.5..-2.0 m) suspended by twin angled iron chains (RopeCable), warm glowing entrance braziers and hanging lanterns, and crimson gate banner.",
+    description: "Fortified Alpine medieval drawbridge barbican (16.2x15.5x25.0 m) with deep -10 m foundations, stone moat abutment walls, twin warm-limestone crenellated drum towers topped with steep pointed conical blue-slate roofs and swaying pennants, hollow vaulted arched gateway tunnel, iron portcullis grille, lowered heavy timber drawbridge with catenary iron chains (RopeCable), glowing entrance braziers and hanging lanterns, and crimson gate banner.",
     parts: [
-        // --- 1. Deep gatehouse foundation & stone moat abutment walls (z = -8.0 .. 2.35 m) ---
-        Cuboid(min: (-5.6, -5.0, -8.0), max: (5.6, 5.0, 0.05), material: "dark-stone"),
-        // Stone moat pit floor & forward landing sill
-        Cuboid(min: (-4.0, -10.8, -8.0), max: (4.0, -4.5, -1.6), material: "dark-stone"),
-        Cuboid(min: (-4.2, -10.8, -8.0), max: (4.2, -8.4, 0.05), material: "dark-stone"),
-        // Flanking stone moat abutment walls (z = -8.0 .. 2.35 m)
-        Cuboid(min: (-6.8, -10.8, -8.0), max: (-3.8, -4.5, 2.0), material: "dark-stone"),
-        Cuboid(min: (-7.0, -11.0, 1.85), max: (-3.6, -4.5, 2.35), material: "stone"),
-        Cuboid(min: (3.8, -10.8, -8.0), max: (6.8, -4.5, 2.0), material: "dark-stone"),
-        Cuboid(min: (3.6, -11.0, 1.85), max: (7.0, -4.5, 2.35), material: "stone"),
+        // --- 1. Deep -10 m gatehouse foundation & moat abutment walls (z = -10.0 .. 2.25 m) ---
+        Cuboid(min: (-5.2, -4.8, -10.0), max: (5.2, 4.8, 0.05), material: "dark-stone"),
+        Cuboid(min: (-3.8, -10.4, -10.0), max: (3.8, -4.4, -1.6), material: "dark-stone"),
+        Cuboid(min: (-4.0, -10.4, -10.0), max: (4.0, -8.2, 0.05), material: "dark-stone"),
+        Cuboid(min: (-6.3, -10.4, -10.0), max: (-3.6, -4.4, 1.9), material: "dark-stone"),
+        Cuboid(min: (-6.5, -10.6, 1.75), max: (-3.5, -4.4, 2.25), material: "stone"),
+        Cuboid(min: (3.6, -10.4, -10.0), max: (6.3, -4.4, 1.9), material: "dark-stone"),
+        Cuboid(min: (3.5, -10.6, 1.75), max: (6.5, -4.4, 2.25), material: "stone"),
 
-        // --- 2. Central fortified gatehouse bridge block & arch piers (z = 0.0 .. 16.2 m) ---
-        Cuboid(min: (-4.6, -4.8, 0.0), max: (4.6, 4.8, 14.2), material: "stone"),
-        // Decorative South (-Y) & North (+Y) arch piers + arch hood
-        Cuboid(min: (-3.4, -5.3, 0.0), max: (-2.3, -4.5, 6.8), material: "dark-stone"),
-        Cuboid(min: (2.3, -5.3, 0.0), max: (3.4, -4.5, 6.8), material: "dark-stone"),
-        Cylinder(p0: (0.0, -5.35, 3.2), p1: (0.0, -4.5, 3.2), r0: 3.1, r1: 3.1, material: "dark-stone"),
-        Cuboid(min: (-3.4, 4.5, 0.0), max: (-2.3, 5.3, 6.8), material: "dark-stone"),
-        Cuboid(min: (2.3, 4.5, 0.0), max: (3.4, 5.3, 6.8), material: "dark-stone"),
-        Cylinder(p0: (0.0, 4.5, 3.2), p1: (0.0, 5.35, 3.2), r0: 3.1, r1: 3.1, material: "dark-stone"),
-        // Central bridge machicolation cornice & battlements (z = 13.8 .. 16.2 m)
-        Cuboid(min: (-3.0, -5.15, 13.8), max: (3.0, 5.15, 14.5), material: "dark-stone"),
-        Cuboid(min: (-3.0, -5.15, 14.5), max: (3.0, -4.3, 15.25), material: "stone"),
-        Cuboid(min: (-3.0, 4.3, 14.5), max: (3.0, 5.15, 15.25), material: "stone"),
-        Cuboid(min: (-2.2, -5.15, 15.25), max: (-0.6, -4.3, 16.15), material: "dark-stone"),
-        Cuboid(min: (0.6, -5.15, 15.25), max: (2.2, -4.3, 16.15), material: "dark-stone"),
-        Cuboid(min: (-2.2, 4.3, 15.25), max: (-0.6, 5.15, 16.15), material: "dark-stone"),
-        Cuboid(min: (0.6, 4.3, 15.25), max: (2.2, 5.15, 16.15), material: "dark-stone"),
+        // --- 2. Central fortified limestone gatehouse bridge & crenellated parapet (z = 0.0 .. 15.2 m) ---
+        Cuboid(min: (-4.3, -4.5, 0.0), max: (4.3, 4.5, 13.4), material: "stone"),
+        // South & North arch piers + hood mouldings
+        Cuboid(min: (-3.2, -4.95, 0.0), max: (-2.2, -4.3, 6.2), material: "dark-stone"),
+        Cuboid(min: (2.2, -4.95, 0.0), max: (3.2, -4.3, 6.2), material: "dark-stone"),
+        Cylinder(p0: (0.0, -4.98, 3.0), p1: (0.0, -4.3, 3.0), r0: 2.85, r1: 2.85, material: "dark-stone"),
+        Cuboid(min: (-3.2, 4.3, 0.0), max: (-2.2, 4.95, 6.2), material: "dark-stone"),
+        Cuboid(min: (2.2, 4.3, 0.0), max: (3.2, 4.95, 6.2), material: "dark-stone"),
+        Cylinder(p0: (0.0, 4.3, 3.0), p1: (0.0, 4.98, 3.0), r0: 2.85, r1: 2.85, material: "dark-stone"),
 
-        // --- 3. West flanking 26 m crenellated drum tower (x = -5.2, y = 0.0) ---
-        Cylinder(p0: (-5.2, 0.0, -8.0), p1: (-5.2, 0.0, 3.5), r0: 4.15, r1: 3.65, material: "dark-stone"),
-        Cylinder(p0: (-5.2, 0.0, 3.5), p1: (-5.2, 0.0, 15.8), r0: 3.65, r1: 3.45, material: "stone"),
-        Cylinder(p0: (-5.2, 0.0, 9.4), p1: (-5.2, 0.0, 9.95), r0: 3.72, r1: 3.72, material: "dark-stone"),
-        Cylinder(p0: (-5.2, 0.0, 15.6), p1: (-5.2, 0.0, 16.5), r0: 3.45, r1: 3.92, material: "dark-stone"),
-        Cylinder(p0: (-5.2, 0.0, 16.5), p1: (-5.2, 0.0, 17.4), r0: 3.92, r1: 3.92, material: "stone"),
-        // 8 West tower crenellation merlons
-        RotatedBox(centre: (-5.2, 3.55, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
-        RotatedBox(centre: (-2.69, 2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
-        RotatedBox(centre: (-1.65, 0.0, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
-        RotatedBox(centre: (-2.69, -2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        RotatedBox(centre: (-5.2, -3.55, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
-        RotatedBox(centre: (-7.71, -2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
-        RotatedBox(centre: (-8.75, 0.0, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
-        RotatedBox(centre: (-7.71, 2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        // West steep dark-slate conical roof + iron finial (z = 17.1 .. 26.2 m)
-        Cylinder(p0: (-5.2, 0.0, 17.1), p1: (-5.2, 0.0, 23.6), r0: 3.55, r1: 0.24, material: "roof-slate"),
-        Cylinder(p0: (-5.2, 0.0, 23.4), p1: (-5.2, 0.0, 26.2), r0: 0.22, r1: 0.18, material: "iron"),
+        // Central bridge machicolation cornice & crenellated merlons (z = 13.0 .. 15.2 m)
+        Cuboid(min: (-2.8, -4.85, 13.0), max: (2.8, 4.85, 13.65), material: "dark-stone"),
+        Cuboid(min: (-2.8, -4.85, 13.65), max: (2.8, -4.05, 14.35), material: "stone"),
+        Cuboid(min: (-2.8, 4.05, 13.65), max: (2.8, 4.85, 14.35), material: "stone"),
+        Cuboid(min: (-2.05, -4.85, 14.35), max: (-0.55, -4.05, 15.2), material: "stone"),
+        Cuboid(min: (0.55, -4.85, 14.35), max: (2.05, -4.05, 15.2), material: "stone"),
+        Cuboid(min: (-2.05, 4.05, 14.35), max: (-0.55, 4.85, 15.2), material: "stone"),
+        Cuboid(min: (0.55, 4.05, 14.35), max: (2.05, 4.85, 15.2), material: "stone"),
 
-        // --- 4. East flanking 26 m crenellated drum tower (x = +5.2, y = 0.0) ---
-        Cylinder(p0: (5.2, 0.0, -8.0), p1: (5.2, 0.0, 3.5), r0: 4.15, r1: 3.65, material: "dark-stone"),
-        Cylinder(p0: (5.2, 0.0, 3.5), p1: (5.2, 0.0, 15.8), r0: 3.65, r1: 3.45, material: "stone"),
-        Cylinder(p0: (5.2, 0.0, 9.4), p1: (5.2, 0.0, 9.95), r0: 3.72, r1: 3.72, material: "dark-stone"),
-        Cylinder(p0: (5.2, 0.0, 15.6), p1: (5.2, 0.0, 16.5), r0: 3.45, r1: 3.92, material: "dark-stone"),
-        Cylinder(p0: (5.2, 0.0, 16.5), p1: (5.2, 0.0, 17.4), r0: 3.92, r1: 3.92, material: "stone"),
-        // 8 East tower crenellation merlons
-        RotatedBox(centre: (5.2, 3.55, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
-        RotatedBox(centre: (7.71, 2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
-        RotatedBox(centre: (8.75, 0.0, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
-        RotatedBox(centre: (7.71, -2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        RotatedBox(centre: (5.2, -3.55, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
-        RotatedBox(centre: (2.69, -2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
-        RotatedBox(centre: (1.65, 0.0, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
-        RotatedBox(centre: (2.69, 2.51, 17.92), size: (1.25, 0.72, 1.05), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        // East steep dark-slate conical roof + iron finial (z = 17.1 .. 26.2 m)
-        Cylinder(p0: (5.2, 0.0, 17.1), p1: (5.2, 0.0, 23.6), r0: 3.55, r1: 0.24, material: "roof-slate"),
-        Cylinder(p0: (5.2, 0.0, 23.4), p1: (5.2, 0.0, 26.2), r0: 0.22, r1: 0.18, material: "iron"),
+        // --- 3. West flanking limestone drum tower & steep conical blue-slate roof (x = -4.8, y = 0.0) ---
+        Cylinder(p0: (-4.8, 0.0, -10.0), p1: (-4.8, 0.0, 3.2), r0: 3.65, r1: 3.15, material: "dark-stone"),
+        Cylinder(p0: (-4.8, 0.0, 3.2), p1: (-4.8, 0.0, 14.8), r0: 3.15, r1: 3.00, material: "stone"),
+        Cylinder(p0: (-4.8, 0.0, 8.8), p1: (-4.8, 0.0, 9.25), r0: 3.25, r1: 3.25, material: "dark-stone"),
+        Cylinder(p0: (-4.8, 0.0, 14.6), p1: (-4.8, 0.0, 15.4), r0: 3.05, r1: 3.42, material: "dark-stone"),
+        Cylinder(p0: (-4.8, 0.0, 15.4), p1: (-4.8, 0.0, 16.2), r0: 3.42, r1: 3.42, material: "stone"),
+        // 8 crisp West tower crenellation merlons
+        RotatedBox(centre: (-4.8, 3.10, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.61, 2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (-1.70, 0.0, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (-2.61, -2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        RotatedBox(centre: (-4.8, -3.10, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-6.99, -2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (-7.90, 0.0, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (-6.99, 2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        // Steep pointed conical blue-slate roof + iron finial (z = 16.0 .. 25.0 m)
+        Cylinder(p0: (-4.8, 0.0, 16.0), p1: (-4.8, 0.0, 22.6), r0: 3.18, r1: 0.20, material: "roof-slate"),
+        Cylinder(p0: (-4.8, 0.0, 22.4), p1: (-4.8, 0.0, 25.0), r0: 0.20, r1: 0.16, material: "iron"),
 
-        // --- 5. Hollow vaulted arched gateway tunnel & arrow-slit cutouts (cutout: true) ---
-        Cuboid(min: (-2.4, -5.5, 0.0), max: (2.4, 5.5, 3.2), material: "stone", cutout: true),
-        Cylinder(p0: (0.0, -5.5, 3.2), p1: (0.0, 5.5, 3.2), r0: 2.4, r1: 2.4, material: "stone", cutout: true),
+        // --- 4. East flanking limestone drum tower & steep conical blue-slate roof (x = +4.8, y = 0.0) ---
+        Cylinder(p0: (4.8, 0.0, -10.0), p1: (4.8, 0.0, 3.2), r0: 3.65, r1: 3.15, material: "dark-stone"),
+        Cylinder(p0: (4.8, 0.0, 3.2), p1: (4.8, 0.0, 14.8), r0: 3.15, r1: 3.00, material: "stone"),
+        Cylinder(p0: (4.8, 0.0, 8.8), p1: (4.8, 0.0, 9.25), r0: 3.25, r1: 3.25, material: "dark-stone"),
+        Cylinder(p0: (4.8, 0.0, 14.6), p1: (4.8, 0.0, 15.4), r0: 3.05, r1: 3.42, material: "dark-stone"),
+        Cylinder(p0: (4.8, 0.0, 15.4), p1: (4.8, 0.0, 16.2), r0: 3.42, r1: 3.42, material: "stone"),
+        // 8 crisp East tower crenellation merlons
+        RotatedBox(centre: (4.8, 3.10, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (6.99, 2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (7.90, 0.0, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (6.99, -2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        RotatedBox(centre: (4.8, -3.10, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.61, -2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (1.70, 0.0, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (2.61, 2.19, 16.7), size: (1.10, 0.65, 0.98), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        // Steep pointed conical blue-slate roof + iron finial (z = 16.0 .. 25.0 m)
+        Cylinder(p0: (4.8, 0.0, 16.0), p1: (4.8, 0.0, 22.6), r0: 3.18, r1: 0.20, material: "roof-slate"),
+        Cylinder(p0: (4.8, 0.0, 22.4), p1: (4.8, 0.0, 25.0), r0: 0.20, r1: 0.16, material: "iron"),
 
-        // Drum tower arrow-slit cutouts (South & North & outer flanks)
-        Cuboid(min: (-6.0, -3.9, 6.2), max: (-5.4, -2.5, 8.8), material: "stone", cutout: true),
-        Cuboid(min: (-6.0, -3.9, 11.2), max: (-5.4, -2.5, 13.8), material: "stone", cutout: true),
-        Cuboid(min: (5.4, -3.9, 6.2), max: (6.0, -2.5, 8.8), material: "stone", cutout: true),
-        Cuboid(min: (5.4, -3.9, 11.2), max: (6.0, -2.5, 13.8), material: "stone", cutout: true),
-        Cuboid(min: (-6.0, 2.5, 7.6), max: (-5.4, 3.9, 10.4), material: "stone", cutout: true),
-        Cuboid(min: (5.4, 2.5, 7.6), max: (6.0, 3.9, 10.4), material: "stone", cutout: true),
-        Cuboid(min: (-9.1, -0.30, 8.2), max: (-7.8, 0.30, 11.0), material: "stone", cutout: true),
-        Cuboid(min: (7.8, -0.30, 8.2), max: (9.1, 0.30, 11.0), material: "stone", cutout: true),
+        // --- 5. Hollow vaulted arched gateway tunnel & arrow-slit cutouts ---
+        Cuboid(min: (-2.2, -5.2, 0.0), max: (2.2, 5.2, 3.0), material: "stone", cutout: true),
+        Cylinder(p0: (0.0, -5.2, 3.0), p1: (0.0, 5.2, 3.0), r0: 2.2, r1: 2.2, material: "stone", cutout: true),
 
-        // --- 6. Warm recessed window-glow inside tower arrow-slits ---
-        Cuboid(min: (-5.98, -3.25, 6.3), max: (-5.42, -2.55, 8.7), material: "window-glow"),
-        Cuboid(min: (-5.98, -3.25, 11.3), max: (-5.42, -2.55, 13.7), material: "window-glow"),
-        Cuboid(min: (5.42, -3.25, 6.3), max: (5.98, -2.55, 8.7), material: "window-glow"),
-        Cuboid(min: (5.42, -3.25, 11.3), max: (5.98, -2.55, 13.7), material: "window-glow"),
-        Cuboid(min: (-5.98, 2.55, 7.7), max: (-5.42, 3.25, 10.3), material: "window-glow"),
-        Cuboid(min: (5.42, 2.55, 7.7), max: (5.98, 3.25, 10.3), material: "window-glow"),
-        Cuboid(min: (-8.35, -0.28, 8.3), max: (-7.85, 0.28, 10.9), material: "window-glow"),
-        Cuboid(min: (7.85, -0.28, 8.3), max: (8.35, 0.28, 10.9), material: "window-glow"),
+        Cuboid(min: (-5.35, -3.4, 5.8), max: (-4.85, -2.2, 8.2), material: "stone", cutout: true),
+        Cuboid(min: (-5.35, -3.4, 10.6), max: (-4.85, -2.2, 13.0), material: "stone", cutout: true),
+        Cuboid(min: (4.85, -3.4, 5.8), max: (5.35, -2.2, 8.2), material: "stone", cutout: true),
+        Cuboid(min: (4.85, -3.4, 10.6), max: (5.35, -2.2, 13.0), material: "stone", cutout: true),
+        Cuboid(min: (-5.35, 2.2, 7.2), max: (-4.85, 3.4, 9.8), material: "stone", cutout: true),
+        Cuboid(min: (4.85, 2.2, 7.2), max: (5.35, 3.4, 9.8), material: "stone", cutout: true),
+        Cuboid(min: (-8.2, -0.26, 7.8), max: (-7.0, 0.26, 10.4), material: "stone", cutout: true),
+        Cuboid(min: (7.0, -0.26, 7.8), max: (8.2, 0.26, 10.4), material: "stone", cutout: true),
+
+        // --- 6. Warm recessed window-glow inside arrow-slits ---
+        Cuboid(min: (-5.32, -2.85, 5.9), max: (-4.88, -2.25, 8.1), material: "window-glow"),
+        Cuboid(min: (-5.32, -2.85, 10.7), max: (-4.88, -2.25, 12.9), material: "window-glow"),
+        Cuboid(min: (4.88, -2.85, 5.9), max: (5.32, -2.25, 8.1), material: "window-glow"),
+        Cuboid(min: (4.88, -2.85, 10.7), max: (5.32, -2.25, 12.9), material: "window-glow"),
+        Cuboid(min: (-5.32, 2.25, 7.3), max: (-4.88, 2.85, 9.7), material: "window-glow"),
+        Cuboid(min: (4.88, 2.25, 7.3), max: (5.32, 2.85, 9.7), material: "window-glow"),
+        Cuboid(min: (-7.55, -0.24, 7.9), max: (-7.05, 0.24, 10.3), material: "window-glow"),
+        Cuboid(min: (7.05, -0.24, 7.9), max: (7.55, 0.24, 10.3), material: "window-glow"),
 
         // --- 7. Iron portcullis grille & pointed iron teeth in South arch opening ---
-        Cuboid(min: (-2.3, -4.45, 4.45), max: (2.3, -4.05, 4.85), material: "iron"),
-        Cuboid(min: (-1.95, -4.45, 3.35), max: (-1.55, -4.05, 5.25), material: "iron"),
-        Cuboid(min: (-1.15, -4.45, 3.35), max: (-0.75, -4.05, 5.45), material: "iron"),
-        Cuboid(min: (-0.20, -4.45, 3.35), max: (0.20, -4.05, 5.55), material: "iron"),
-        Cuboid(min: (0.75, -4.45, 3.35), max: (1.15, -4.05, 5.45), material: "iron"),
-        Cuboid(min: (1.55, -4.45, 3.35), max: (1.95, -4.05, 5.25), material: "iron"),
+        Cuboid(min: (-2.1, -4.15, 4.15), max: (2.1, -3.75, 4.55), material: "iron"),
+        Cuboid(min: (-1.75, -4.15, 3.15), max: (-1.38, -3.75, 4.95), material: "iron"),
+        Cuboid(min: (-1.02, -4.15, 3.15), max: (-0.65, -3.75, 5.10), material: "iron"),
+        Cuboid(min: (-0.18, -4.15, 3.15), max: (0.18, -3.75, 5.18), material: "iron"),
+        Cuboid(min: (0.65, -4.15, 3.15), max: (1.02, -3.75, 5.10), material: "iron"),
+        Cuboid(min: (1.38, -4.15, 3.15), max: (1.75, -3.75, 4.95), material: "iron"),
 
-        // --- 8. Lowered heavy timber drawbridge (y = -8.5 .. -2.0 m) & twin angled iron chains (RopeCable) ---
-        Cuboid(min: (-2.35, -8.5, -0.18), max: (2.35, -2.0, 0.30), material: "timber"),
-        // Heavy dark-timber edge wheel-guards & cross-timbers
-        Cuboid(min: (-2.42, -8.55, 0.05), max: (-2.02, -2.0, 0.50), material: "dark-timber"),
-        Cuboid(min: (2.02, -8.55, 0.05), max: (2.42, -2.0, 0.50), material: "dark-timber"),
-        Cuboid(min: (-2.35, -8.5, 0.15), max: (2.35, -8.05, 0.42), material: "dark-timber"),
-        Cuboid(min: (-2.35, -6.5, 0.15), max: (2.35, -6.08, 0.38), material: "dark-timber"),
-        Cuboid(min: (-2.35, -4.4, 0.15), max: (2.35, -3.98, 0.38), material: "dark-timber"),
-        // Iron chain anchor brackets on bridge & upper wall ports
-        Cuboid(min: (-2.45, -8.45, 0.30), max: (-2.00, -8.00, 0.72), material: "iron"),
-        Cuboid(min: (2.00, -8.45, 0.30), max: (2.45, -8.00, 0.72), material: "iron"),
-        Cuboid(min: (-2.50, -5.20, 7.35), max: (-2.00, -4.65, 7.85), material: "iron"),
-        Cuboid(min: (2.00, -5.20, 7.35), max: (2.50, -4.65, 7.85), material: "iron"),
+        // --- 8. Lowered heavy timber drawbridge & twin angled iron chains (RopeCable) ---
+        Cuboid(min: (-2.15, -8.2, -0.18), max: (2.15, -2.0, 0.28), material: "timber"),
+        Cuboid(min: (-2.22, -8.25, 0.05), max: (-1.85, -2.0, 0.46), material: "dark-timber"),
+        Cuboid(min: (1.85, -8.25, 0.05), max: (2.22, -2.0, 0.46), material: "dark-timber"),
+        Cuboid(min: (-2.15, -8.2, 0.14), max: (2.15, -7.78, 0.40), material: "dark-timber"),
+        Cuboid(min: (-2.15, -6.2, 0.14), max: (2.15, -5.80, 0.36), material: "dark-timber"),
+        Cuboid(min: (-2.15, -4.2, 0.14), max: (2.15, -3.80, 0.36), material: "dark-timber"),
+        Cuboid(min: (-2.25, -8.15, 0.28), max: (-1.82, -7.72, 0.68), material: "iron"),
+        Cuboid(min: (1.82, -8.15, 0.28), max: (2.25, -7.72, 0.68), material: "iron"),
+        Cuboid(min: (-2.30, -4.85, 6.95), max: (-1.82, -4.35, 7.45), material: "iron"),
+        Cuboid(min: (1.82, -4.85, 6.95), max: (2.30, -4.35, 7.45), material: "iron"),
 
-        // West angled iron drawbridge chain (3-segment catenary RopeCable)
-        Cylinder(p0: (-2.25, -4.90, 7.60), p1: (-2.25, -6.02, 5.10), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (-2.25, -4.90, 7.60), p1: (-2.25, -8.22, 0.45)))),
-        Cylinder(p0: (-2.25, -6.02, 5.10), p1: (-2.25, -7.12, 2.72), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (-2.25, -4.90, 7.60), p1: (-2.25, -8.22, 0.45)))),
-        Cylinder(p0: (-2.25, -7.12, 2.72), p1: (-2.25, -8.22, 0.45), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (-2.25, -4.90, 7.60), p1: (-2.25, -8.22, 0.45)))),
+        Cylinder(p0: (-2.05, -4.60, 7.20), p1: (-2.05, -5.75, 4.85), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (-2.05, -4.60, 7.20), p1: (-2.05, -7.95, 0.42)))),
+        Cylinder(p0: (-2.05, -5.75, 4.85), p1: (-2.05, -6.85, 2.55), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (-2.05, -4.60, 7.20), p1: (-2.05, -7.95, 0.42)))),
+        Cylinder(p0: (-2.05, -6.85, 2.55), p1: (-2.05, -7.95, 0.42), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (-2.05, -4.60, 7.20), p1: (-2.05, -7.95, 0.42)))),
 
-        // East angled iron drawbridge chain (3-segment catenary RopeCable)
-        Cylinder(p0: (2.25, -4.90, 7.60), p1: (2.25, -6.02, 5.10), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (2.25, -4.90, 7.60), p1: (2.25, -8.22, 0.45)))),
-        Cylinder(p0: (2.25, -6.02, 5.10), p1: (2.25, -7.12, 2.72), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (2.25, -4.90, 7.60), p1: (2.25, -8.22, 0.45)))),
-        Cylinder(p0: (2.25, -7.12, 2.72), p1: (2.25, -8.22, 0.45), r0: 0.18, r1: 0.18, material: "iron-chain", sway: Some(RopeCable(p0: (2.25, -4.90, 7.60), p1: (2.25, -8.22, 0.45)))),
+        Cylinder(p0: (2.05, -4.60, 7.20), p1: (2.05, -5.75, 4.85), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (2.05, -4.60, 7.20), p1: (2.05, -7.95, 0.42)))),
+        Cylinder(p0: (2.05, -5.75, 4.85), p1: (2.05, -6.85, 2.55), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (2.05, -4.60, 7.20), p1: (2.05, -7.95, 0.42)))),
+        Cylinder(p0: (2.05, -6.85, 2.55), p1: (2.05, -7.95, 0.42), r0: 0.16, r1: 0.16, material: "iron-chain", sway: Some(RopeCable(p0: (2.05, -4.60, 7.20), p1: (2.05, -7.95, 0.42)))),
 
-        // --- 9. Warm glowing entrance braziers on moat abutment piers & hanging portal lanterns ---
-        // West abutment brazier
-        Cuboid(min: (-5.8, -10.4, 2.35), max: (-4.4, -9.0, 2.95), material: "dark-stone"),
-        Cylinder(p0: (-5.1, -9.7, 2.95), p1: (-5.1, -9.7, 3.60), r0: 0.30, r1: 0.24, material: "iron"),
-        Cylinder(p0: (-5.1, -9.7, 3.55), p1: (-5.1, -9.7, 4.18), r0: 0.32, r1: 0.74, material: "iron"),
-        Ellipsoid(centre: (-5.1, -9.7, 4.42), radii: (0.48, 0.48, 0.68), material: "lamp-glow", sway: Some(Grass(base_z: 4.0, height_m: 1.1))),
+        // --- 9. Entrance braziers & hanging iron portal lanterns ---
+        Cuboid(min: (-5.4, -10.0, 2.25), max: (-4.1, -8.7, 2.80), material: "dark-stone"),
+        Cylinder(p0: (-4.75, -9.35, 2.80), p1: (-4.75, -9.35, 3.40), r0: 0.26, r1: 0.20, material: "iron"),
+        Cylinder(p0: (-4.75, -9.35, 3.35), p1: (-4.75, -9.35, 3.92), r0: 0.28, r1: 0.64, material: "iron"),
+        Ellipsoid(centre: (-4.75, -9.35, 4.15), radii: (0.42, 0.42, 0.58), material: "lamp-glow", sway: Some(Grass(base_z: 3.7, height_m: 1.0))),
 
-        // East abutment brazier
-        Cuboid(min: (4.4, -10.4, 2.35), max: (5.8, -9.0, 2.95), material: "dark-stone"),
-        Cylinder(p0: (5.1, -9.7, 2.95), p1: (5.1, -9.7, 3.60), r0: 0.30, r1: 0.24, material: "iron"),
-        Cylinder(p0: (5.1, -9.7, 3.55), p1: (5.1, -9.7, 4.18), r0: 0.32, r1: 0.74, material: "iron"),
-        Ellipsoid(centre: (5.1, -9.7, 4.42), radii: (0.48, 0.48, 0.68), material: "lamp-glow", sway: Some(Grass(base_z: 4.0, height_m: 1.1))),
+        Cuboid(min: (4.1, -10.0, 2.25), max: (5.4, -8.7, 2.80), material: "dark-stone"),
+        Cylinder(p0: (4.75, -9.35, 2.80), p1: (4.75, -9.35, 3.40), r0: 0.26, r1: 0.20, material: "iron"),
+        Cylinder(p0: (4.75, -9.35, 3.35), p1: (4.75, -9.35, 3.92), r0: 0.28, r1: 0.64, material: "iron"),
+        Ellipsoid(centre: (4.75, -9.35, 4.15), radii: (0.42, 0.42, 0.58), material: "lamp-glow", sway: Some(Grass(base_z: 3.7, height_m: 1.0))),
 
-        // Flanking hanging iron wall-bracket lanterns on South (-Y) portal piers
-        Cuboid(min: (-3.15, -5.95, 4.15), max: (-2.75, -4.85, 4.55), material: "iron"),
-        Cylinder(p0: (-2.95, -5.75, 4.15), p1: (-2.95, -5.75, 3.45), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
-        Cuboid(min: (-3.25, -6.05, 3.18), max: (-2.65, -5.45, 3.55), material: "iron", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
-        Cuboid(min: (-3.20, -6.00, 2.72), max: (-2.70, -5.50, 3.20), material: "lamp-glow", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
+        Cuboid(min: (-2.95, -5.55, 3.95), max: (-2.55, -4.55, 4.35), material: "iron"),
+        Cylinder(p0: (-2.75, -5.35, 3.95), p1: (-2.75, -5.35, 3.30), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
+        Cuboid(min: (-3.02, -5.62, 3.05), max: (-2.48, -5.08, 3.40), material: "iron", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
+        Cuboid(min: (-2.98, -5.58, 2.62), max: (-2.52, -5.12, 3.08), material: "lamp-glow", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
 
-        Cuboid(min: (2.75, -5.95, 4.15), max: (3.15, -4.85, 4.55), material: "iron"),
-        Cylinder(p0: (2.95, -5.75, 4.15), p1: (2.95, -5.75, 3.45), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
-        Cuboid(min: (2.65, -6.05, 3.18), max: (3.25, -5.45, 3.55), material: "iron", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
-        Cuboid(min: (2.70, -6.00, 2.72), max: (3.20, -5.50, 3.20), material: "lamp-glow", sway: Some(RopeHanging(top_z: 4.15, length_m: 1.65, rigid_bob: true))),
+        Cuboid(min: (2.55, -5.55, 3.95), max: (2.95, -4.55, 4.35), material: "iron"),
+        Cylinder(p0: (2.75, -5.35, 3.95), p1: (2.75, -5.35, 3.30), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
+        Cuboid(min: (2.48, -5.62, 3.05), max: (3.02, -5.08, 3.40), material: "iron", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
+        Cuboid(min: (2.52, -5.58, 2.62), max: (2.98, -5.12, 3.08), material: "lamp-glow", sway: Some(RopeHanging(top_z: 3.95, length_m: 1.5, rigid_bob: true))),
 
-        // --- 10. Swaying crimson tower pennants & central South gate banner ---
-        Cuboid(min: (-5.02, -0.18, 24.9), max: (-1.8, 0.18, 26.0), material: "cloth-banner", sway: Some(ClothSail(pin: (-5.02, 0.0, 25.4), span_m: 3.2))),
-        Cuboid(min: (5.38, -0.18, 24.9), max: (8.6, 0.18, 26.0), material: "cloth-banner", sway: Some(ClothSail(pin: (5.38, 0.0, 25.4), span_m: 3.2))),
+        // --- 10. Swaying crimson tower pennants & South gate banner ---
+        Cuboid(min: (-4.64, -0.18, 23.7), max: (-1.7, 0.18, 24.7), material: "cloth-banner", sway: Some(ClothSail(pin: (-4.64, 0.0, 24.2), span_m: 3.0))),
+        Cuboid(min: (4.96, -0.18, 23.7), max: (7.9, 0.18, 24.7), material: "cloth-banner", sway: Some(ClothSail(pin: (4.96, 0.0, 24.2), span_m: 3.0))),
 
-        Cuboid(min: (-0.22, -5.65, 12.8), max: (0.22, -4.75, 13.2), material: "iron"),
-        Cylinder(p0: (-1.25, -5.50, 13.0), p1: (1.25, -5.50, 13.0), r0: 0.20, r1: 0.20, material: "iron"),
-        Cuboid(min: (-1.10, -5.70, 8.0), max: (1.10, -5.30, 13.0), material: "cloth-banner", sway: Some(ClothSail(pin: (0.0, -5.50, 13.0), span_m: 5.0))),
+        Cuboid(min: (-0.20, -5.25, 12.1), max: (0.20, -4.45, 12.5), material: "iron"),
+        Cylinder(p0: (-1.15, -5.12, 12.3), p1: (1.15, -5.12, 12.3), r0: 0.18, r1: 0.18, material: "iron"),
+        Cuboid(min: (-1.00, -5.30, 7.6), max: (1.00, -4.94, 12.3), material: "cloth-banner", sway: Some(ClothSail(pin: (0.0, -5.12, 12.3), span_m: 4.7))),
     ],
 )
