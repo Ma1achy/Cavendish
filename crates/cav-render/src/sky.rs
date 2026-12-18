@@ -825,7 +825,7 @@ impl SkyCamera {
     }
 }
 
-/// 1376-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 1440-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -871,11 +871,19 @@ pub struct SkyUniform {
     pub disc_splat_extra: [f32; 4],
     /// `[airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]`.
     pub night_sky: [f32; 4],
+    /// Precomputed Sun disc tangent basis `u` axis (`[u.x, u.y, u.z, 0.0]`).
+    pub sun_u: [f32; 4],
+    /// Precomputed Sun disc tangent basis `v` axis (`[v.x, v.y, v.z, 0.0]`).
+    pub sun_v: [f32; 4],
+    /// Precomputed Moon disc tangent basis `u` axis (`[u.x, u.y, u.z, 0.0]`).
+    pub moon_u: [f32; 4],
+    /// Precomputed Moon disc tangent basis `v` axis (`[v.x, v.y, v.z, 0.0]`).
+    pub moon_v: [f32; 4],
     /// `[r, g, b, 0.0]` Neckel–Labs P5 solar limb-darkening table at `μ = i / 64` across `[0, 1]`.
     pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
 }
 
-const _: () = assert!(size_of::<SkyUniform>() == 86 * 16);
+const _: () = assert!(size_of::<SkyUniform>() == 90 * 16);
 
 impl SkyUniform {
     /// Lowers `(sky, camera, sun_direction, tone_map)` into the exact `f32` uniform layout read by
@@ -983,6 +991,8 @@ impl SkyUniform {
             let e = radial[i];
             *dst = [e[0], e[1], e[2], 0.0];
         }
+        let (sun_u, sun_v, _) = disc_tangent_basis(sun);
+        let (moon_u, moon_v, _) = disc_tangent_basis(moon_dir);
 
         Self {
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], inv_w],
@@ -1047,6 +1057,10 @@ impl SkyUniform {
                 sky.night_sky.van_rhijn_ratio_sq(ground_r, h0),
                 if sky.handover_control == HandoverControl::HardSwitchMinus18 { 1.0 } else { 0.0 },
             ],
+            sun_u: [sun_u[0], sun_u[1], sun_u[2], 0.0],
+            sun_v: [sun_v[0], sun_v[1], sun_v[2], 0.0],
+            moon_u: [moon_u[0], moon_u[1], moon_u[2], 0.0],
+            moon_v: [moon_v[0], moon_v[1], moon_v[2], 0.0],
             limb_table,
         }
     }
@@ -2093,14 +2107,13 @@ fn disc_pixel_coverage_twin(
     }
     let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
         && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
-    let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
-    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
-    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
-    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
-
     if !is_persp {
-        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        let ang = dot3(ray_c, centre_dir).clamp(-1.0, 1.0).acos();
         if ang <= angular_radius_rad {
+            let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
+            let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+            let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+            let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
             return DiscPixelSample { cov: 1.0, q_ov: [q_cx, q_cy], h_px: 0.0 };
         }
         return DiscPixelSample::EMPTY;
@@ -2112,10 +2125,14 @@ fn disc_pixel_coverage_twin(
     let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
     let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
     let bound = 2.0 * tan_r + px_step_bound;
-    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    let cd = [ray_c[0] - centre_dir[0], ray_c[1] - centre_dir[1], ray_c[2] - centre_dir[2]];
     if dot3(cd, cd) > bound * bound {
         return DiscPixelSample::EMPTY;
     }
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
 
     let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut corners = [[0.0_f32; 2]; 4];
@@ -2182,14 +2199,13 @@ fn disc_pixel_sun_limb_twin(
     }
     let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
         && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
-    let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
-    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
-    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
-    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
-
     if !is_persp {
-        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        let ang = dot3(ray_c, sun_dir).clamp(-1.0, 1.0).acos();
         if ang <= angular_radius_rad {
+            let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
+            let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+            let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+            let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
             let r_c = (q_cx * q_cx + q_cy * q_cy).sqrt().clamp(0.0, 1.0);
             let mu = (1.0 - r_c * r_c).max(0.0).sqrt();
             let limb = if limb_on { table.sample(mu) } else { [1.0; 3] };
@@ -2204,10 +2220,14 @@ fn disc_pixel_sun_limb_twin(
     let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
     let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
     let bound = 2.0 * tan_r + px_step_bound;
-    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    let cd = [ray_c[0] - sun_dir[0], ray_c[1] - sun_dir[1], ray_c[2] - sun_dir[2]];
     if dot3(cd, cd) > bound * bound {
         return (0.0, [0.0; 3]);
     }
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
 
     let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut corners = [[0.0_f32; 2]; 4];
@@ -2365,7 +2385,7 @@ mod tests {
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 86 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 90 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));

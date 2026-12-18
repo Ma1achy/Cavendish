@@ -90,11 +90,12 @@ fn cs_sky_disc_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let centre_px = sky_disc_project_px(disc_dir, vp);
-    let basis = disc_tangent_basis(disc_dir);
-    let u_plus = normalize(disc_dir + basis[0] * tan_r);
-    let u_minus = normalize(disc_dir - basis[0] * tan_r);
-    let v_plus = normalize(disc_dir + basis[1] * tan_r);
-    let v_minus = normalize(disc_dir - basis[1] * tan_r);
+    let u_ax = select(sky.moon_u.xyz, sky.sun_u.xyz, disc_id == 0u);
+    let v_ax = select(sky.moon_v.xyz, sky.sun_v.xyz, disc_id == 0u);
+    let u_plus = normalize(disc_dir + u_ax * tan_r);
+    let u_minus = normalize(disc_dir - u_ax * tan_r);
+    let v_plus = normalize(disc_dir + v_ax * tan_r);
+    let v_minus = normalize(disc_dir - v_ax * tan_r);
 
     var diam_x = 0.0;
     if dot(u_plus, sky.cam_forward.xyz) > 0.05 && dot(u_minus, sky.cam_forward.xyz) > 0.05 {
