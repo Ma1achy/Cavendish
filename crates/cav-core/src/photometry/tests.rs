@@ -602,3 +602,88 @@ fn d1_the_identity_changes_no_bit() {
     assert_eq!(to_code(srgb_encode(0.5)), 188);
     assert_eq!(to_code(srgb_encode(0.0)), 0);
 }
+
+#[test]
+fn s21_40_white_balance_sends_zenith_neutral_and_preserves_luma() {
+    let illum = [1.06_f32, 1.01, 0.94];
+    let wb = sun_zenith_white_balance(illum);
+    let balanced = [illum[0] * wb[0], illum[1] * wb[1], illum[2] * wb[2]];
+    let spread =
+        balanced[0].max(balanced[1]).max(balanced[2]) - balanced[0].min(balanced[1]).min(balanced[2]);
+    assert!(spread < 1.0e-5, "balanced illuminant must be neutral: {balanced:?}");
+    assert!((luminance(balanced) - luminance(illum)).abs() < 1.0e-5);
+    assert_eq!(sun_zenith_white_balance([0.0, 0.0, 0.0]), [1.0, 1.0, 1.0]);
+    assert_eq!(sun_zenith_white_balance([f32::NAN, 1.0, 1.0]), [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn s21_40_histogram_50_to_95_rejects_under_5_percent_emitters_and_geometric_control_fails() {
+    let total = 4096usize;
+    let emitter_px = 41usize; // ~1.0 % of frame (< 5 %)
+    let mut bins_base = [0u32; HISTOGRAM_BINS];
+    let mut bins_lamp = [0u32; HISTOGRAM_BINS];
+
+    for i in 0..total {
+        // Realistic dark sky (lower 50%) + uniform mid-tone road (upper 50%): emitter replaces 1% at
+        // the top of the frame while leaving the 50%..95% metering road band invariant.
+        let road = if i < total / 2 { 0.005_f32 } else { 0.045_f32 };
+        bins_base[histogram_bin(road) as usize] += 1;
+        let luma = if i >= total - emitter_px { 2000.0_f32 } else { road };
+        bins_lamp[histogram_bin(luma) as usize] += 1;
+    }
+
+    let ev_base = reduce_luminance_histogram(&bins_base, AutoExposureControl::Percentile50To95);
+    let ev_lamp = reduce_luminance_histogram(&bins_lamp, AutoExposureControl::Percentile50To95);
+    let shift = (ev_lamp - ev_base).abs();
+    assert!(shift < 0.01, "50%..95% window must reject <5% emitter within 0.01 EV (got {shift:.4})");
+
+    // Paired failing control (`GeometricMeanNoRejection`): full-frame geometric mean shifts >= 0.10 EV.
+    let ctrl_base = reduce_luminance_histogram(&bins_base, AutoExposureControl::GeometricMeanNoRejection);
+    let ctrl_lamp = reduce_luminance_histogram(&bins_lamp, AutoExposureControl::GeometricMeanNoRejection);
+    let ctrl_shift = (ctrl_lamp - ctrl_base).abs();
+    assert!(ctrl_shift >= 0.10, "GeometricMeanNoRejection control shift={ctrl_shift:.4} must >= 0.10 EV");
+
+    // Adaptive smoothing step is deterministic, monotonic toward target, and clamped.
+    let step1 = adaptive_ev_step(0.0, 2.0, AUTO_EXPOSURE_VIRTUAL_DT_S, AUTO_EXPOSURE_TAU_S);
+    assert!(step1 > 0.0 && step1 < 2.0);
+    assert_eq!(
+        step1.to_bits(),
+        adaptive_ev_step(0.0, 2.0, AUTO_EXPOSURE_VIRTUAL_DT_S, AUTO_EXPOSURE_TAU_S).to_bits()
+    );
+}
+
+#[test]
+fn s21_40_fixed_spatial_dither_64_codes_deterministic_and_temporal_fails() {
+    let mut grad_f0 = Vec::with_capacity(1024);
+    let mut grad_f1 = Vec::with_capacity(1024);
+    let mut grad_temp0 = Vec::with_capacity(1024);
+    let mut grad_temp1 = Vec::with_capacity(1024);
+    let mut undithered = Vec::with_capacity(1024);
+    for i in 0..1024u32 {
+        let lin = 0.06 + 0.50 * (i as f32 / 1023.0);
+        let px = i % 64;
+        let py = i / 64;
+        let rgb = chain::neutral_curve([lin; 3]);
+        grad_f0.push(chain::to_code_dithered(rgb, px, py, 0, DitherControl::FixedSpatial));
+        grad_f1.push(chain::to_code_dithered(rgb, px, py, 1, DitherControl::FixedSpatial));
+        grad_temp0.push(chain::to_code_dithered(rgb, px, py, 0, DitherControl::Temporal));
+        grad_temp1.push(chain::to_code_dithered(rgb, px, py, 1, DitherControl::Temporal));
+        undithered.push(rgb.map(|c| chain::to_code(chain::srgb_encode(c))));
+    }
+
+    assert_eq!(grad_f0, grad_f1, "fixed spatial dither must produce bit-identical repeated frames");
+    let codes = distinct(&grad_f0, 1);
+    assert!(codes >= 64, "dithered sky gradient must keep >= 64 distinct codes (got {codes})");
+
+    let worst_diff = grad_f0.iter().zip(&undithered).map(|(a, b)| a[1].abs_diff(b[1])).max().unwrap();
+    assert!(worst_diff <= 1, "±0.5 LSB dither stays within 1 code of undithered curve (got {worst_diff})");
+
+    // Grey pixels remain neutral because scalar offset is shared across RGB.
+    assert!(grad_f0.iter().all(|c| c[0] == c[1] && c[1] == c[2]));
+    // Black & white endpoints stay exact.
+    assert_eq!(chain::to_code_dithered([0.0; 3], 5, 7, 0, DitherControl::FixedSpatial), [0; 3]);
+    assert_eq!(chain::to_code_dithered([1.0; 3], 5, 7, 0, DitherControl::FixedSpatial), [255; 3]);
+
+    // Paired failing control: temporal dither changes bytes between frame 0 and frame 1.
+    assert_ne!(grad_temp0, grad_temp1, "temporal dither control must change bytes across frames");
+}

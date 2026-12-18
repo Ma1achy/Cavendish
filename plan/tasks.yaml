@@ -1560,6 +1560,7 @@
   title: "Rain and wetness (later, atmosphere.md section 7): extinction from a drop-size distribution, screen-space streaks, ground wetness darkening albedo and adding a specular layer, a rainbow as an option from the Mie phase spectrum, the rain source shared with the sound slice. Pass: the extinction of a stated rain rate within 15 % of the Marshall-Palmer figure (papers wanted), wet albedo darker by the stated factor, streaks deterministic in a fixed frame, no history (controls: dry albedo fails; a per-frame random streak fails the identical-frames test). After S21-38"
 - id: TASK-S21-40
   milestone: S21
+  status: done
   title: "The day against the tone curve, bloom and the lamps (atmosphere.md section 8): a 24 hour sweep at four weathers, the night exposure and the moon-only night with no lamps in the metering window, lamps against moonlight, the fixed (not temporal) dither at the 8-bit encode, the white balance as data (none or sun_zenith), the scotopic option. Pass: every frame of the sweep is finite, the day-night exposure is continuous within 0.1 EV per 5 simulated minutes, a sky gradient has at least 64 codes and the same bytes on every frame, lamps at night meter the lit road (the meter rejects them as emitters when under 5 % of the frame), the white balance sends noon to neutral within 2 codes (controls: a temporal dither changes the bytes; no pre-exposure flushes the night sky). After S21-31, S21-27 and S21-24"
 - id: TASK-S21-41
   milestone: S21
