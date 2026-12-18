@@ -27,10 +27,21 @@ pub const MAX_FOREST_SPECIES: usize = 32;
 /// slopes stay anchored into the terrain without floating.
 const ROOT_EMBED_M: f64 = 0.35;
 
-/// Minimum solid radius (metres) for trunk, leader, root buttresses, and branch wood capsules so
-/// single-sample voxelisation (`supersample = 1`) at `0.25–0.50 m` cell pitch never drops skeletal
-/// cells (`0.50 * √3 / 2 ≈ 0.433 m < 0.44 m`).
-const MIN_VOXEL_SAFE_RADIUS_M: f64 = 0.44;
+/// Minimum trunk/leader radius (metres) for saplings so axis-aligned single-sample voxelisation at
+/// `0.35 m` pitch stays continuous (`0.35 * √2 / 2 ≈ 0.248 m < 0.27 m`) without bloating saplings.
+const SAPLING_TRUNK_MIN_RADIUS_M: f64 = 0.27;
+
+/// Minimum trunk/leader radius (metres) for mature/old-growth trees so axis-aligned single-sample
+/// voxelisation stays continuous up to `0.50 m` pitch (`0.50 * √2 / 2 ≈ 0.354 m < 0.36 m`).
+const MATURE_TRUNK_MIN_RADIUS_M: f64 = 0.36;
+
+#[inline]
+const fn trunk_min_radius(size: TreeSize) -> f64 {
+    match size {
+        TreeSize::Sapling => SAPLING_TRUNK_MIN_RADIUS_M,
+        TreeSize::Medium | TreeSize::OldGrowth => MATURE_TRUNK_MIN_RADIUS_M,
+    }
+}
 
 /// Golden angle in turns (`137.507764° / 360°`), used for phyllotactic branch placement.
 const GOLDEN_ANGLE_TURNS: f64 = 0.381_966_011_250_105_15;
@@ -725,7 +736,7 @@ impl CachedTree {
 
         for k in 0..inst.allom.branch_count {
             let bf = inst.branch_frame(k);
-            let (br_collar, br_r0, br_r1, br_r2) = branch_wood_radii(bf.stem_r);
+            let (br_collar, br_r0, br_r1, br_r2) = branch_wood_radii(bf.stem_r, inst.size);
             let collar_p = lerp3(bf.base_p, bf.mid_p, 0.25);
 
             for cap in [
@@ -737,12 +748,8 @@ impl CachedTree {
                 branch_wood.push(cap);
             }
             if let Some(fork_tip) = bf.fork_tip {
-                let cap = WoodCapsule::new(
-                    bf.mid_p,
-                    (br_r1 * 0.90).max(MIN_VOXEL_SAFE_RADIUS_M),
-                    fork_tip,
-                    (br_r2 * 0.95).max(MIN_VOXEL_SAFE_RADIUS_M),
-                );
+                let cap =
+                    WoodCapsule::new(bf.mid_p, (br_r1 * 0.88).max(0.18), fork_tip, (br_r2 * 0.90).max(0.18));
                 union_box(&mut wood_min, &mut wood_max, cap.min, cap.max);
                 branch_wood.push(cap);
             }
@@ -780,8 +787,8 @@ impl CachedTree {
                 boughs.push(CachedBough { c: fork_tip, r: [r[0] * 0.90, r[1] * 0.90, r[2] * 0.90] });
             }
             if matches!(inst.allom.crown_shape, CrownShape::WeepingCurtain) {
-                let crz = (r[2] * 1.15).max(0.68);
-                let cr = [(r[0] * 0.62).max(0.56), (r[1] * 0.62).max(0.56), crz];
+                let crz = (r[2] * 1.15).max(0.65);
+                let cr = [(r[0] * 0.60).max(0.46), (r[1] * 0.60).max(0.46), crz];
                 let z_bot = (0.22 * h + crz * 1.26).max(0.35 + crz * 1.26);
                 for anchor in [bf.tip_p, bf.fork_tip.unwrap_or(bf.tip_p)] {
                     if anchor[2] > z_bot {
@@ -1076,6 +1083,7 @@ struct TreeInstance {
     tx: f64,
     ty: f64,
     z_ground: f64,
+    size: TreeSize,
     allom: SpeciesAllometry,
     height_scale: f64,
     yaw_turns: f64,
@@ -1088,8 +1096,8 @@ struct TreeInstance {
 const fn max_bough_pad(allom: SpeciesAllometry, height_scale: f64) -> f64 {
     let r_c = allom.crown_radius_m * height_scale;
     let raw = 0.36 * r_c + 0.50 * height_scale;
-    let clamped = if raw < 0.85 {
-        0.85
+    let clamped = if raw < 0.58 {
+        0.58
     } else if raw > 2.35 {
         2.35
     } else {
@@ -1238,6 +1246,7 @@ impl ForestEvaluator {
             tx,
             ty,
             z_ground: 0.0,
+            size: sz,
             allom,
             height_scale,
             yaw_turns,
@@ -1633,9 +1642,7 @@ impl ForestEvaluator {
         for j in j0..=j1 {
             for i in i0..=i1 {
                 let Some(mut tree) = self.candidate_head(i, j) else { continue };
-                let r = tree.allom.trunk_base_r * tree.height_scale
-                    + tree.allom.trunk_meander_frac * tree.height
-                    + 0.1;
+                let r = tree.stem_base_radius() + tree.allom.trunk_meander_frac * tree.height + 0.1;
                 if max[0] < tree.tx - r
                     || min[0] > tree.tx + r
                     || max[1] < tree.ty - r
@@ -1880,15 +1887,24 @@ struct BranchFrame {
     len: f64,
 }
 
-fn branch_wood_radii(stem_r: f64) -> (f64, f64, f64, f64) {
-    let br_r0 = (stem_r * 0.62).max(MIN_VOXEL_SAFE_RADIUS_M);
-    let br_r1 = (br_r0 * 0.82).max(MIN_VOXEL_SAFE_RADIUS_M);
-    let br_r2 = (br_r0 * 0.65).max(MIN_VOXEL_SAFE_RADIUS_M);
-    let br_collar = (br_r0 * 1.25).max(MIN_VOXEL_SAFE_RADIUS_M);
+fn branch_wood_radii(stem_r: f64, size: TreeSize) -> (f64, f64, f64, f64) {
+    let (collar_min, r0_min, r1_min, r2_min) = match size {
+        TreeSize::Sapling => (0.24, 0.25, 0.21, 0.18),
+        TreeSize::Medium | TreeSize::OldGrowth => (0.32, 0.28, 0.25, 0.18),
+    };
+    let br_r0 = (stem_r * 0.62).max(r0_min);
+    let br_r1 = (br_r0 * 0.82).max(r1_min);
+    let br_r2 = (br_r0 * 0.62).max(r2_min);
+    let br_collar = (br_r0 * 1.22).max(collar_min);
     (br_collar, br_r0, br_r1, br_r2)
 }
 
 impl TreeInstance {
+    #[inline]
+    fn stem_base_radius(&self) -> f64 {
+        (self.allom.trunk_base_r * self.height_scale).max(trunk_min_radius(self.size))
+    }
+
     fn buttress_capsules(&self) -> (usize, [WoodCapsule; 4]) {
         let h = self.height;
         let leader = h * self.allom.leader_frac;
@@ -1897,8 +1913,12 @@ impl TreeInstance {
         let stem_frac = ((z_top + ROOT_EMBED_M) / (leader + ROOT_EMBED_M)).clamp(0.0, 1.0);
         let (top_p, stem_r) = self.stem_point(stem_frac);
         let (base_c, base_r) = self.stem_point(0.0);
-        let r_top = (stem_r * 0.72).max(MIN_VOXEL_SAFE_RADIUS_M);
-        let r_foot = (base_r * 0.62).max(MIN_VOXEL_SAFE_RADIUS_M);
+        let (r_top_min, r_foot_min) = match self.size {
+            TreeSize::Sapling => (0.22, 0.20),
+            TreeSize::Medium | TreeSize::OldGrowth => (0.30, 0.26),
+        };
+        let r_top = (stem_r * 0.68).max(r_top_min);
+        let r_foot = (base_r * 0.56).max(r_foot_min);
         let dummy = WoodCapsule::new([0.0; 3], 0.0, [0.0; 3], 0.0);
         let mut buttresses = [dummy; 4];
         for (b, slot) in buttresses.iter_mut().enumerate().take(buttress_count) {
@@ -1918,20 +1938,20 @@ impl TreeInstance {
         let (top_p, _) = self.stem_point(1.0);
         let apex_r = match self.allom.crown_shape {
             CrownShape::Conical => {
-                let r = (0.30 * r_c + 0.50 * self.height_scale).clamp(0.62, 1.45);
+                let r = (0.30 * r_c + 0.45 * self.height_scale).clamp(0.48, 1.45);
                 [r, r, r * 1.45]
             }
             CrownShape::ColumnarFlame => {
-                let r = (0.52 * r_c + 0.45 * self.height_scale).clamp(0.75, 1.20);
-                [r * 0.88, r * 0.88, r * 1.60]
+                let r = (0.52 * r_c + 0.40 * self.height_scale).clamp(0.50, 1.15);
+                [r * 0.85, r * 0.85, r * 1.60]
             }
             CrownShape::Umbrella => {
-                let r = (0.48 * r_c + 0.48 * self.height_scale).clamp(0.65, 2.15);
-                [r * 1.25, r * 1.25, (r * 0.64).max(0.58)]
+                let r = (0.48 * r_c + 0.45 * self.height_scale).clamp(0.55, 2.15);
+                [r * 1.25, r * 1.25, (r * 0.54).max(0.48)]
             }
             _ => {
-                let r = (0.38 * r_c + 0.52 * self.height_scale).clamp(0.62, 2.25);
-                [r, r, r * 0.92]
+                let r = (0.38 * r_c + 0.50 * self.height_scale).clamp(0.50, 2.25);
+                [r, r, r * 0.90]
             }
         };
         let dummy_bough = CachedBough { c: [0.0; 3], r: [1.0; 3] };
@@ -1941,7 +1961,7 @@ impl TreeInstance {
         if matches!(self.allom.crown_shape, CrownShape::Conical | CrownShape::ColumnarFlame) {
             let upper_p = [top_p[0], top_p[1], (top_p[2] + 0.58 * apex_r[2]).min(h)];
             let upper_r =
-                [(apex_r[0] * 0.66).max(0.56), (apex_r[1] * 0.66).max(0.56), (apex_r[2] * 0.82).max(0.64)];
+                [(apex_r[0] * 0.64).max(0.46), (apex_r[1] * 0.64).max(0.46), (apex_r[2] * 0.82).max(0.56)];
             apex_boughs[1] = CachedBough { c: upper_p, r: upper_r };
             apex_count = 2;
         }
@@ -1980,8 +2000,9 @@ impl TreeInstance {
         } else {
             (0.0, 0.0)
         };
-        let r0 = (self.allom.trunk_base_r * self.height_scale).max(MIN_VOXEL_SAFE_RADIUS_M);
-        let r1 = (self.allom.trunk_top_r * self.height_scale).max(MIN_VOXEL_SAFE_RADIUS_M);
+        let min_r = trunk_min_radius(self.size);
+        let r0 = self.stem_base_radius();
+        let r1 = (self.allom.trunk_top_r * self.height_scale).max(min_r);
         let flare = if frac < 0.15
             && matches!(
                 self.allom.crown_shape,
@@ -2106,29 +2127,29 @@ impl TreeInstance {
         match self.allom.crown_shape {
             CrownShape::Conical => {
                 // Lush tiered conifer whorl shelves overlapping continuously up into the spire.
-                let r = (0.36 * len + 0.52 * self.height_scale * (1.0 - 0.25 * u)).clamp(0.62, 1.95);
-                [(r * 1.18).max(0.68), (r * 1.18).max(0.68), (r * 0.68).max(0.58)]
+                let r = (0.36 * len + 0.46 * self.height_scale * (1.0 - 0.25 * u)).clamp(0.48, 1.95);
+                [r * 1.18, r * 1.18, (r * 0.64).max(0.46)]
             }
             CrownShape::Umbrella => {
                 // Distinct flat-topped upper umbrella pads with voxel-safe vertical thickness.
-                let r = (0.36 * len + 0.48 * self.height_scale).clamp(0.62, 2.05);
-                [(r * 1.32).max(0.72), (r * 1.32).max(0.72), (r * 0.54).max(0.56)]
+                let r = (0.36 * len + 0.45 * self.height_scale).clamp(0.50, 2.05);
+                [r * 1.32, r * 1.32, (r * 0.50).max(0.46)]
             }
             CrownShape::ColumnarFlame => {
-                let r = (0.48 * len + 0.48 * self.height_scale).clamp(0.72, 1.25);
-                [(r * 0.85).max(0.64), (r * 0.85).max(0.64), r * 1.50]
+                let r = (0.48 * len + 0.42 * self.height_scale).clamp(0.50, 1.20);
+                [r * 0.82, r * 0.82, r * 1.50]
             }
             CrownShape::GnarledSpreading => {
-                let r = (0.34 * len + 0.50 * self.height_scale).clamp(0.62, 2.15);
-                [(r * 1.18).max(0.68), (r * 1.18).max(0.68), (r * 0.72).max(0.58)]
+                let r = (0.34 * len + 0.46 * self.height_scale).clamp(0.48, 2.15);
+                [r * 1.18, r * 1.18, (r * 0.70).max(0.46)]
             }
             CrownShape::OvalOpen => {
-                let r = (0.34 * len + 0.50 * self.height_scale).clamp(0.62, 2.05);
-                [(r * 0.96).max(0.62), (r * 0.96).max(0.62), r * 1.15]
+                let r = (0.34 * len + 0.46 * self.height_scale).clamp(0.48, 2.05);
+                [r * 0.95, r * 0.95, r * 1.15]
             }
             CrownShape::BroadDome | CrownShape::WeepingCurtain => {
-                let r = (0.36 * len + 0.50 * self.height_scale).clamp(0.62, 2.35);
-                [(r * 1.12).max(0.66), (r * 1.12).max(0.66), (r * 0.88).max(0.58)]
+                let r = (0.36 * len + 0.48 * self.height_scale).clamp(0.48, 2.35);
+                [r * 1.12, r * 1.12, (r * 0.85).max(0.46)]
             }
         }
     }
@@ -2167,7 +2188,7 @@ impl TreeInstance {
         }
         for k in 0..self.allom.branch_count {
             let bf = self.branch_frame(k);
-            let (br_collar, br_r0, br_r1, br_r2) = branch_wood_radii(bf.stem_r);
+            let (br_collar, br_r0, br_r1, br_r2) = branch_wood_radii(bf.stem_r, self.size);
             let collar_p = lerp3(bf.base_p, bf.mid_p, 0.25);
 
             if in_tapered_capsule(p, bf.base_p, br_collar, collar_p, br_r0)
@@ -2180,9 +2201,9 @@ impl TreeInstance {
                 && in_tapered_capsule(
                     p,
                     bf.mid_p,
-                    (br_r1 * 0.90).max(MIN_VOXEL_SAFE_RADIUS_M),
+                    (br_r1 * 0.88).max(0.18),
                     fork_tip,
-                    (br_r2 * 0.95).max(MIN_VOXEL_SAFE_RADIUS_M),
+                    (br_r2 * 0.90).max(0.18),
                 )
             {
                 return true;
@@ -2279,8 +2300,8 @@ impl TreeInstance {
                 );
             }
             if matches!(self.allom.crown_shape, CrownShape::WeepingCurtain) {
-                let crz = (r[2] * 1.15).max(0.68);
-                let cr = [(r[0] * 0.62).max(0.56), (r[1] * 0.62).max(0.56), crz];
+                let crz = (r[2] * 1.15).max(0.65);
+                let cr = [(r[0] * 0.60).max(0.46), (r[1] * 0.60).max(0.46), crz];
                 let z_bot = (0.22 * h + crz * 1.26).max(0.35 + crz * 1.26);
                 for anchor in [bf.tip_p, bf.fork_tip.unwrap_or(bf.tip_p)] {
                     if anchor[2] > z_bot {
@@ -2381,8 +2402,8 @@ impl TreeInstance {
                 return true;
             }
             if matches!(self.allom.crown_shape, CrownShape::WeepingCurtain) {
-                let crz = (r[2] * 1.15).max(0.68);
-                let cr = [(r[0] * 0.62).max(0.56), (r[1] * 0.62).max(0.56), crz];
+                let crz = (r[2] * 1.15).max(0.65);
+                let cr = [(r[0] * 0.60).max(0.46), (r[1] * 0.60).max(0.46), crz];
                 let z_bot = (0.22 * h + crz * 1.26).max(0.35 + crz * 1.26);
                 for anchor in [bf.tip_p, bf.fork_tip.unwrap_or(bf.tip_p)] {
                     if anchor[2] > z_bot {
@@ -2421,9 +2442,13 @@ mod tests {
 
     #[test]
     fn forest_all_species_single_sample_26_connected_to_trunk_at_35cm_and_50cm() {
-        for cell in [0.35_f64, 0.50_f64] {
-            for species in ALL_TREE_SPECIES {
-                for size in ALL_TREE_SIZES {
+        for species in ALL_TREE_SPECIES {
+            for size in ALL_TREE_SIZES {
+                let cells: &[f64] = match size {
+                    TreeSize::Sapling => &[0.35],
+                    TreeSize::Medium | TreeSize::OldGrowth => &[0.35, 0.50],
+                };
+                for &cell in cells {
                     let eval = ForestEvaluator::new(
                         [-1.8, -1.8],
                         [-0.2, -0.2],

@@ -898,7 +898,7 @@ impl TreeRigSpec {
                             (par, t, 0.112 + 0.008 * cj)
                         };
                         let (sin_el, cos_el) = sin_cos_turns(el_turns);
-                        (turns, par_stem, (len_b * cos_el).max(0.25), len_b * sin_el)
+                        (turns, par_stem, len_b * cos_el, len_b * sin_el)
                     }
                 }
                 TreeCrownShape::AlpinePine => {
@@ -994,8 +994,6 @@ impl TreeRigSpec {
                         "tree_rig: branch {b} segment length {ell_b_this} m lies outside {MIN_SEGMENT_LENGTH_M}..={MAX_SEGMENT_LENGTH_M} m"
                     ));
                 }
-            } else {
-                len_b_this = len_b;
             }
             let u_axis = delta * (1.0 / len_b_this);
             let e1_lat = Vec3::new(-sin_a, cos_a, 0.0);
@@ -2108,7 +2106,7 @@ fn species_foliage_part(
             let rx = (0.78 * w_f * (1.16 - 0.34 * tier_t)).max(min_r * 1.7);
             let ry = (0.64 * w_f * (1.12 - 0.28 * tier_t)).max(min_r * 1.5);
             let rz = (0.54 * h_f).max(min_r * 1.35);
-            let inner_span = (0.78 * branch_len).clamp(0.45 * rx, 2.35);
+            let inner_span = (0.78 * branch_len).clamp((0.45 * rx).min(2.35), 2.35);
             // Inner shaded collar & mid-limb drooping needle cushion bridging solidly to trunk.
             parts.push(PartSpec {
                 mode: PartMode::Add,
