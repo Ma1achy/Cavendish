@@ -4433,6 +4433,11 @@ impl WorldGpu {
                 light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
             };
             if complete {
+                // Temporarily lift interactive ray/time caps during blocking `complete` fills so
+                // slow/software GPUs or emitter-rich towns do not collapse to 4 cells/submit;
+                // `MAX_SUBMISSION_WORK` and the 1,024 cells/submit budget still prevent TDR.
+                active.volume.set_ray_cap(None);
+                active.volume.set_time_cap(None);
                 let _ = gpu.checked(|| {
                     for _ in 0..200_000 {
                         let mut encoder =
@@ -4451,6 +4456,8 @@ impl WorldGpu {
                         let _ = active.volume.drain_stats(gpu);
                     }
                 });
+                active.volume.set_ray_cap(Some(200_000));
+                active.volume.set_time_cap(Some(40.0));
             } else {
                 let _ = gpu.checked(|| {
                     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
