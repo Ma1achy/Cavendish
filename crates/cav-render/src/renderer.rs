@@ -443,6 +443,8 @@ struct HdrGpuState {
     emitter_splat_state: crate::emitter_splat::EmitterSplatState,
     sky_disc_splat: crate::sky::SkyDiscSplatPipelines,
     sky_disc_splat_state: crate::sky::SkyDiscSplatState,
+    sky_stars: crate::sky::SkyStarsPipelines,
+    sky_stars_state: crate::sky::SkyStarsState,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,20 +488,7 @@ fn make_scene_pipeline(
             } else {
                 wgpu::CompareFunction::GreaterEqual
             }),
-            // What writes depth marks the stencil as drawn (`world::READY_STENCIL`, the
-            // reference set at the pass's start): the world's seams' band pass tells the
-            // samples nothing drew by a stencil of 0 (TASK-S25-27).
-            stencil: if xray {
-                wgpu::StencilState::default()
-            } else {
-                let f = wgpu::StencilFaceState {
-                    compare: wgpu::CompareFunction::Always,
-                    fail_op: wgpu::StencilOperation::Keep,
-                    depth_fail_op: wgpu::StencilOperation::Keep,
-                    pass_op: wgpu::StencilOperation::Replace,
-                };
-                wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
-            },
+            stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -814,6 +803,13 @@ impl Renderer {
                 self.depth_format,
             ),
             sky_disc_splat_state: crate::sky::SkyDiscSplatState::new(),
+            sky_stars: crate::sky::SkyStarsPipelines::new(
+                gpu,
+                self.sky.layout(),
+                self.samples,
+                self.depth_format,
+            ),
+            sky_stars_state: crate::sky::SkyStarsState::new(),
         }
     }
 
@@ -894,6 +890,7 @@ impl Renderer {
             state.resolve_scratch.clear();
             state.emitter_splat_state.clear();
             state.sky_disc_splat_state.clear();
+            state.sky_stars_state.clear();
         }
     }
 
@@ -1232,6 +1229,21 @@ impl Renderer {
             } else {
                 sg.sky.moon.enabled = false;
             }
+            sg.sky.stars.enabled = true;
+            let moon_sin = if solar.moon_enabled { sg.sky.moon.direction[2] } else { -1.0 };
+            let moon_phase = if solar.moon_enabled {
+                let wrapped = solar.moon_phase_deg.rem_euclid(360.0);
+                f64::from(if wrapped > 180.0 { 360.0 - wrapped } else { wrapped })
+            } else {
+                180.0
+            };
+            let sky_light = cav_core::photometry::SkyLight {
+                sun_sin_altitude: f64::from(world.daylight.sun_direction[2]),
+                moon_sin_altitude: f64::from(moon_sin),
+                moon_phase_angle_deg: moon_phase,
+            };
+            sg.sky.exposure_scale =
+                cav_core::photometry::PreExposure::of(sky_light, sg.sky.photometry).scale();
         }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (camera, things, draw, rig_draw) = {
@@ -1710,10 +1722,11 @@ impl Renderer {
         };
         let (clouds_atm, clouds_obs_h, clouds_exposure) = if let Some(sg) = sky_lock.as_ref() {
             let base_atm = weather_atm_for_sky(&sg.sky.atmosphere).unwrap_or(sg.sky.atmosphere);
+            let c_exp = if look.solar.is_some() { 1.0 } else { sg.sky.exposure_scale };
             (
                 base_atm.with_fog_density(f64::from(extra_fog_density)),
                 sg.sky.observer_height_m(scene, camera),
-                sg.sky.exposure_scale,
+                c_exp,
             )
         } else {
             (
@@ -1837,7 +1850,6 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &sb.bind_group, &[]);
-            pass.set_stencil_reference(crate::world::READY_STENCIL);
             timing.statistics_begin(&mut pass);
             if ground.is_some() {
                 pass.set_pipeline(hdr_state.map_or(&self.ground, |h| &h.ground));
@@ -2100,6 +2112,23 @@ impl Renderer {
                             hdr_depth_view: &target.depth,
                         })
                     });
+                    let sky_stars = sky_frame_opt.as_ref().and_then(|sf| {
+                        let sg = sky_lock.as_ref()?;
+                        if !sg.wants_stars_splat(sf) {
+                            return None;
+                        }
+                        let sky_bg = sg.active_bind_group()?;
+                        Some(crate::sky::HdrSkyStarsContext {
+                            pipelines: &state.sky_stars,
+                            state: &mut state.sky_stars_state,
+                            sky_bind_group: sky_bg,
+                            resolved_depth_view: &target.resolved_depth_view,
+                            hdr_depth_view: &target.depth,
+                            stars: sg.sky.stars,
+                            photometry: sg.sky.photometry,
+                            bloom_active: post.bloom_strength > 0.0,
+                        })
+                    });
                     state.hdr.encode(
                         gpu,
                         &mut encoder,
@@ -2111,6 +2140,7 @@ impl Renderer {
                         &post,
                         splat,
                         sky_splat,
+                        sky_stars,
                         &mut timing,
                     )
                 }
