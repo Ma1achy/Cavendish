@@ -171,10 +171,47 @@ fn plateau_seam_frame(albedo: [u8; 3]) -> WorldFrame {
         }
     }
     let mut bricks = BTreeMap::new();
+    let mut surfaces = BTreeMap::new();
+    let make_half_z_cb = |z_top: usize, level: u8, key: ChunkKey| {
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(level, key);
+        for z in 0..z_top {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = x + 32 * (y + 32 * z);
+                    cb.fraction[i] = 1.0;
+                    cb.material[i] = 0;
+                }
+            }
+        }
+        cb
+    };
+    let mut cbs_l1 = BTreeMap::new();
+    for y in -3..=13 {
+        for x in -5..=4 {
+            let k1 = ChunkKey::new(x, y, 0);
+            cbs_l1.insert(k1, make_half_z_cb(16, 1, k1));
+        }
+    }
     for y in -2..=12 {
         for x in -4..=3 {
             let k1 = ChunkKey::new(x, y, 0);
             bricks.insert((1, k1), half_z_brick(16, k1));
+            let cb = &cbs_l1[&k1];
+            let mut nb = cav_core::voxel::coarse::mesh::Neighbourhood::alone(cb);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if (dx, dy) == (0, 0) {
+                        continue;
+                    }
+                    let nk = ChunkKey::new(k1.x + i64::from(dx), k1.y + i64::from(dy), 0);
+                    if let Some(ncb) = cbs_l1.get(&nk) {
+                        nb = nb.with([dx, dy, 0], ncb);
+                    }
+                }
+            }
+            let mut sm = cav_core::voxel::coarse::mesh::surface_mesh(&nb, &[albedo]);
+            sm.build_finer_skirts(cb);
+            surfaces.insert((1, k1), Arc::new(sm));
         }
     }
     for y in -1..=6 {
@@ -191,6 +228,7 @@ fn plateau_seam_frame(albedo: [u8; 3]) -> WorldFrame {
         levels: 3,
         chunks,
         bricks,
+        surfaces,
         world: 212_903,
         ..WorldFrame::default()
     }
@@ -405,7 +443,6 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
     {
         let (_, world) = renderer.world_parts();
         let mut w = world.lock().unwrap();
-        w.at_rest = true;
         w.daylight = Daylight { sun_direction: sun_vec(28.0, 20.0), ..Daylight::BEAUTY };
     }
 
@@ -452,7 +489,6 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
         {
             let (_, world) = mode_renderer.world_parts();
             let mut w = world.lock().unwrap();
-            w.at_rest = true;
             w.per_chunk_draw = per_chunk_draw;
         }
         for fog_density in [0.0_f32, 0.003_f32] {
@@ -504,6 +540,86 @@ fn gpu_ap3_near_l0_mesh_to_far_coarse_brick_join_has_no_seam() {
              across L0/L1 join, got L0={c0:?} vs L1={c1:?} (diff={ctrl_diff})"
         );
     }
+
+    // `I3`: Beauty-look (`ambient_occlusion: true`, `voxel_colour: true`) L0 -> L1 shading parity on a
+    // vertical wall (`BlendFaces::Steep` blending material 0 green `[60, 170, 60]` to material 1 rock
+    // `[150, 140, 125]`) meeting the horizontal floor (90° concave AO crease): `fs_surface` on `L1`
+    // `SurfaceArena` must apply BOTH `surface_voxel_colour` (steep rock blend) and `shade_ao` (concave
+    // crease darkening), matching `L0` `QuadArena`!
+    let mut beauty_wf = wf.clone();
+    beauty_wf.world = 212_904;
+    beauty_wf.colours = vec![[60, 170, 60], [150, 140, 125]];
+    // Material 0 blends to material 1 (`target + 1 = 2.0`) on steep faces (`flags = 1 << 1 = 2.0`).
+    beauty_wf.colour_rules = vec![[0.0, 2.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]];
+    // Build an L-shaped wall+floor in `L1` `(0, 4, 0)` (drawn in `L1` right beyond the `L0` ring) so
+    // vertical steep wall (`x < 16, z >= 16`) blends to rock and crease (`x == 16, z == 16`) has AO = 2.0.
+    let k1_wall = ChunkKey::new(0, 4, 0);
+    {
+        let mut cb = cav_core::voxel::coarse::CoarseBrick::empty(1, k1_wall);
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    if z < 16 || x < 8 {
+                        cb.fraction[x + 32 * (y + 32 * z)] = 1.0;
+                    }
+                }
+            }
+        }
+        let sm = cav_core::voxel::coarse::mesh::surface_mesh(
+            &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&cb),
+            &beauty_wf.colours,
+        );
+        assert!(
+            sm.vertices.iter().any(|v| v.ao >= 160),
+            "I3: L1 wall-floor crease must carry concave dual-cell AO >= 1.9 (ao_u8 >= 160)"
+        );
+        beauty_wf.surfaces.insert((1, k1_wall), Arc::new(sm));
+    }
+    let beauty_renderer = Renderer::new(&gpu);
+    set_daylight(
+        &beauty_renderer,
+        Daylight { sun_direction: sun_vec(45.0, 90.0), fog_density: 0.0, ..Daylight::BEAUTY },
+    );
+    let mut wall_view =
+        ViewSpec::framing(&scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
+    // At `pitch = 0.5 m`, `L1` brick `(0, 4, 0)` spans `x ∈ [0, 32], y ∈ [128, 160], z ∈ [0, 32]`,
+    // with its `+X`-facing vertical cliff wall at `x = 8 m, y ∈ [128, 160], z ∈ [16, 32]`.
+    wall_view.target = [8.0, 144.0, 24.0];
+    wall_view.pitch = 0.0;
+    wall_view.distance = 16.0;
+    wall_view.look = Some(LookSpec::beauty());
+    let wall_lod =
+        cav_sim::world::lod_view::LodFrame { list: Some(vec![(1, k1_wall)]), ..Default::default() };
+    let render_wall = |wf_arg: &WorldFrame| {
+        beauty_renderer
+            .render_rgba(
+                &gpu,
+                Frame {
+                    scene: &scene,
+                    view: &wall_view,
+                    highlight: None,
+                    time: Time::ZERO,
+                    content: PaneContent::Scene,
+                    span: None,
+                    voxels: None,
+                    world: Some(wf_arg),
+                    lod: Some(&wall_lod),
+                },
+                SIZE,
+            )
+            .expect("render_rgba wall")
+    };
+    let with_rules = render_wall(&beauty_wf);
+    let mut no_rules_wf = beauty_wf.clone();
+    no_rules_wf.world = 212_905;
+    no_rules_wf.colour_rules.clear();
+    let without_rules = render_wall(&no_rules_wf);
+    let p_with = pixel_rgb(&with_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+    let p_without = pixel_rgb(&without_rules, SIZE[0], SIZE[0] / 2, SIZE[1] / 2);
+    assert!(
+        max_channel_diff(p_with, p_without) > 15,
+        "I3: fs_surface must apply voxel_colour steep rock blend on L1 smooth wall ({p_with:?} vs unblended green {p_without:?})"
+    );
 }
 
 /// Target-relative hit position on the wall passing through `view.target` perpendicular to

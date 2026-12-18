@@ -345,6 +345,7 @@ struct GpuReadyInner {
     owner: u64,
     ready: BTreeSet<Entry>,
     drawn: Vec<Entry>,
+    generation: u64,
 }
 
 impl Default for GpuReady {
@@ -363,6 +364,7 @@ impl GpuReady {
             owner: 0,
             ready: BTreeSet::new(),
             drawn: Vec::new(),
+            generation: 0,
         })))
     }
 
@@ -399,6 +401,13 @@ impl GpuReady {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).drawn.clone()
     }
 
+    /// Monotonic counter bumped whenever the attached renderer's `owner`, `ready`, or `drawn`
+    /// changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).generation
+    }
+
     /// Records the nodes currently meshed and uploaded (`ready`) and currently drawn (`drawn`) on
     /// renderer `renderer_id` (`!= 0`). The first renderer to report claims ownership so auxiliary
     /// diagnostic renderers inspecting the same [`LodFrame`] do not overwrite the primary
@@ -408,12 +417,15 @@ impl GpuReady {
             return;
         }
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut owner_changed = false;
         if guard.owner == 0 {
             guard.owner = renderer_id;
+            owner_changed = true;
         }
-        if guard.owner == renderer_id {
+        if guard.owner == renderer_id && (owner_changed || guard.ready != ready || guard.drawn != drawn) {
             guard.ready = ready;
             guard.drawn = drawn;
+            guard.generation = guard.generation.wrapping_add(1);
         }
     }
 
@@ -442,6 +454,8 @@ pub struct CutHandover {
     pub needed: Vec<Entry>,
     /// The engine's current handover drawn partition, ascending.
     pub initial: Vec<Entry>,
+    /// CDLOD per-vertex morph view scale `κ · s / τ_eff` (`0.0` in orthographic views).
+    pub morph_scale: f32,
     /// Shared readiness feedback from the primary renderer to the engine's streaming handover.
     pub gpu_ready: GpuReady,
 }
@@ -452,6 +466,7 @@ impl PartialEq for CutHandover {
             && self.wanted == other.wanted
             && self.needed == other.needed
             && self.initial == other.initial
+            && self.morph_scale.to_bits() == other.morph_scale.to_bits()
     }
 }
 

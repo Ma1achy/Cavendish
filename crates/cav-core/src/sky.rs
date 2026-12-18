@@ -506,6 +506,7 @@ fn twilight_with(site: Site, midnight: JulianDate, terms: Terms) -> TwilightMinu
 
 pub mod disc;
 pub mod night;
+pub mod stars;
 #[cfg(test)]
 mod tests;
 
@@ -522,4 +523,11 @@ pub use night::{
     BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W, HARD_SWITCH_MINUS_18_SIN, HandoverControl,
     JENSEN_AIRGLOW_LAYER_HEIGHT_M, JENSEN_AIRGLOW_W_M2_SR, JENSEN_GALACTIC_LIGHT_W_M2_SR,
     JENSEN_INTEGRATED_STARLIGHT_W_M2_SR, JENSEN_ZODIACAL_W_M2_SR, NightSky, astronomical_star_visibility,
+};
+pub use stars::{
+    BRIGHT_STAR_MAGNITUDE_LIMIT, HR_SIRIUS, NAMED_STARS, StarCatalogueEntry, bright_star_catalogue,
+    bv_to_temperature_k, find_star_by_hr, icrs_unit_vector, j2000_to_mean_of_date, star_flux_uw_sr,
+    star_icrs_at_epoch, star_icrs_to_local_matrix, star_irradiance_no_discount_w_m2, star_irradiance_w_m2,
+    star_local_position, star_local_position_no_precession, star_toa_flux_rgb_uw_sr,
+    temperature_k_to_linear_srgb,
 };

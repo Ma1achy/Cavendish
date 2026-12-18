@@ -489,12 +489,34 @@ pub struct WorldEmitters<'a> {
 /// How many chunks' occupancy [`WorldEmitters`] keeps (32 KiB each).
 const CACHED_CHUNKS: usize = 256;
 
+/// Converts [`World::glow`](super::World::glow) rows (`[r, g, b, kind]`, where `kind` is `0` for
+/// none, `1` for surface and `2` for volume) into an [`Emission`] table indexed by world material.
+#[must_use]
+pub fn emission_palette(glow: &[[f32; 4]]) -> Vec<Option<Emission>> {
+    glow.iter()
+        .map(|g| {
+            if g[3] < 0.5 || (g[0] <= 0.0 && g[1] <= 0.0 && g[2] <= 0.0) {
+                return None;
+            }
+            let volume = g[3] >= 1.5;
+            let rgb = [f64::from(g[0].max(0.0)), f64::from(g[1].max(0.0)), f64::from(g[2].max(0.0))];
+            Emission::from_linear_rgb(rgb, volume).ok().filter(|e| !e.is_dark())
+        })
+        .collect()
+}
+
 impl<'a> WorldEmitters<'a> {
     /// The emitters of `world`, `by_material[i]` the emission of world material `i` (`None`: does
     /// not glow; a material past the end does not glow).
     #[must_use]
     pub fn new(world: &'a World, by_material: Vec<Option<Emission>>) -> Self {
         Self { world, by_material, cache: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// Builds an [`EmitterField`] directly from `world.glow` (`MaterialSpec::glow`).
+    #[must_use]
+    pub fn from_world(world: &'a World) -> Self {
+        Self::new(world, emission_palette(&world.glow))
     }
 
     /// Chunk `key`'s occupancy: 0 empty, else the world material plus one.

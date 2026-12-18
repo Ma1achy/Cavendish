@@ -57,8 +57,9 @@ pass, costlier, never on by default) at `Gpu::new`, or `Gpu::with_options(GpuOpt
 test. The page has timing wherever the browser offers `timestamp-query`.
 
 ## Notes
-- `gpu.scene.bricks` runs from the end of the chunks to the lines, so it includes the seams' band and
-  the stand-in runs, as the bench's bricks column always did.
+- `gpu.scene.bricks` runs from the end of the level-0 chunk draws to the lines, covering the far
+  coarse-surface (`SurfaceArena`) and coarse-brick (`QuadArena`) draws, as the bench's bricks column
+  always did.
 - Read every frame's numbers with `GpuTimer::drain_results` (the newest alone: `Renderer::gpu_timing`).
 - A scope is allocated only for a pass that will run; a scope whose timestamps were never written is
   dropped by `derive`, so an absent pass is absent, not a zero-length one.

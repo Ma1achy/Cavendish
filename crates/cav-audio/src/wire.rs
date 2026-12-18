@@ -723,6 +723,10 @@ fn encode_source(out: &mut Vec<u8>, src: &SoundSource) -> Result<(), AudioError>
             out.push(4);
             push_u64(out, *seed);
         }
+        Generator::BandNoise { seed } => {
+            out.push(6);
+            push_u64(out, *seed);
+        }
         Generator::Sample { samples, start_sample, looping } => {
             if samples.len() > MAX_SAMPLE_TABLE_LEN {
                 return Err(AudioError::SampleTableTooLong {
@@ -789,6 +793,7 @@ fn decode_source(r: &mut Reader<'_>) -> Result<SoundSource, AudioError> {
             Generator::MultiTone { partials }
         }
         4 => Generator::WhiteNoise { seed: r.read_u64()? },
+        6 => Generator::BandNoise { seed: r.read_u64()? },
         5 => {
             let start_sample = r.read_i64()?;
             let looping = r.read_bool()?;
