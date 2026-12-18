@@ -1322,6 +1322,7 @@ impl Renderer {
             } else {
                 world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
                 world.set_pre_exposure(1.0);
+                sg.sky.exposure_scale = 1.0;
             }
             if solar.moon_enabled {
                 sg.sky.moon = crate::sky::MoonDisc {
@@ -1338,6 +1339,7 @@ impl Renderer {
             }
         } else {
             world.set_pre_exposure(1.0);
+            self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sky.exposure_scale = 1.0;
         }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (camera, things, draw, rig_draw) = {

@@ -353,7 +353,8 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
         moon_enabled: false,
         ..SolarSpec::midday()
     };
-    let view_lamp = road_sky_view(&scene, -12.0, 0.0, midday, WeatherPreset::Clear, post_instant, true);
+    let mut view_lamp = road_sky_view(&scene, 8.0, -90.0, midday, WeatherPreset::Clear, post_instant, true);
+    view_lamp.target = [16.5, 18.5, 2.0];
 
     renderer.set_auto_exposure_workgroups(Some(1));
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_lamp, Some(&lamp_world))).unwrap();
@@ -373,7 +374,8 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
 
     // < 5% emitter rejection vs GeometricMeanNoRejection control:
     let no_lamp_world = road_world(false, 140, 0.0);
-    let view_base = road_sky_view(&scene, -12.0, 0.0, midday, WeatherPreset::Clear, post_instant, false);
+    let mut view_base = road_sky_view(&scene, 8.0, -90.0, midday, WeatherPreset::Clear, post_instant, false);
+    view_base.target = [16.5, 18.5, 2.0];
     renderer.set_auto_exposure_workgroups(None);
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_base, Some(&no_lamp_world))).unwrap();
     let ev_base = renderer.read_auto_exposure(&gpu).unwrap().unwrap().metered_ev;
@@ -418,8 +420,10 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
         ..PostSpec::beauty()
     };
     let moon_world = road_world(false, 128, 0.0);
-    let view_moon =
-        road_sky_view(&scene, -18.0, 0.0, night_moon, WeatherPreset::Clear, post_moon_lamp, false);
+    let mut view_moon =
+        road_sky_view(&scene, -28.0, -90.0, night_moon, WeatherPreset::Clear, post_moon_lamp, false);
+    view_moon.target = [16.5, 18.5, 10.0];
+    view_moon.distance = 12.0;
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_moon, Some(&moon_world))).unwrap();
     let ev_moon = renderer.read_auto_exposure(&gpu).unwrap().unwrap().effective_ev;
     let rgba_moon = gpu.read_rgba8(target.texture()).unwrap();
@@ -440,8 +444,10 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
     let lamp_night_world = road_world(true, 128, 40.0);
     let volume = build_street_lamp_volume(&gpu, [0.08, 0.072, 0.056]);
     renderer.world_parts().1.lock().unwrap().set_light_volume(Some(&volume), Vec3::ZERO);
-    let view_street =
-        road_sky_view(&scene, -18.0, 0.0, night_moon, WeatherPreset::Clear, post_moon_lamp, true);
+    let mut view_street =
+        road_sky_view(&scene, 10.0, -90.0, night_moon, WeatherPreset::Clear, post_moon_lamp, true);
+    view_street.target = [16.5, 18.5, 1.0];
+    view_street.distance = 14.0;
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_street, Some(&lamp_night_world))).unwrap();
     let ev_street = renderer.read_auto_exposure(&gpu).unwrap().unwrap().effective_ev;
     let rgba_street = gpu.read_rgba8(target.texture()).unwrap();
@@ -455,7 +461,7 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
         "Moonlit sky under street lamp must darken to <= 15 codes: {sky_under_lamp:?}"
     );
     let cam = Camera::for_scene(&view_street, 1.0, &scene, true);
-    let road_px = cam.pixel(Vec3::new(16.0, 18.0, 0.0), SIZE_STD).expect("road in view");
+    let road_px = cam.pixel(Vec3::new(16.5, 18.5, 1.0), SIZE_STD).expect("road in view");
     let road_rgb = pixel_at(
         &rgba_street,
         SIZE_STD,
@@ -598,11 +604,11 @@ fn gpu_day4_white_balance_sun_zenith_neutral_and_sunset_warm() {
         quality: PostQuality::Standard,
         ..PostSpec::beauty()
     };
-    let view_wb = road_sky_view(&scene, 20.0, 0.0, noon, WeatherPreset::Clear, post_wb, false);
+    let view_wb = road_sky_view(&scene, 20.0, 180.0, noon, WeatherPreset::Clear, post_wb, false);
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_wb, Some(&world))).unwrap();
     let rgba_wb = gpu.read_rgba8(target.texture()).unwrap();
     let cam = Camera::for_scene(&view_wb, 1.0, &scene, true);
-    let px = cam.pixel(Vec3::new(14.0, 18.0, 0.0), SIZE_STD).expect("road in view");
+    let px = cam.pixel(Vec3::new(14.0, 18.0, 1.0), SIZE_STD).expect("road in view");
     let sx = (px[0].round() as u32).min(SIZE_STD[0] - 1);
     let sy = (px[1].round() as u32).min(SIZE_STD[1] - 1);
     let rgb_wb = pixel_at(&rgba_wb, SIZE_STD, sx, sy);
@@ -611,13 +617,13 @@ fn gpu_day4_white_balance_sun_zenith_neutral_and_sunset_warm() {
 
     // Sunset (+3.5 deg, 258 deg azimuth West) on a West-facing (`-X`) neutral surface remains warm.
     let sunset = SolarSpec::sunset();
-    let mut view_ss = road_sky_view(&scene, 0.0, 90.0, sunset, WeatherPreset::Clear, post_wb, false);
-    view_ss.target = [20.0, 18.0, 3.0];
+    let mut view_ss = road_sky_view(&scene, 0.0, 180.0, sunset, WeatherPreset::Clear, post_wb, false);
+    view_ss.target = [20.0, 18.5, 3.5];
     view_ss.distance = 8.0;
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_ss, Some(&world))).unwrap();
     let rgba_ss = gpu.read_rgba8(target.texture()).unwrap();
     let cam_ss = Camera::for_scene(&view_ss, 1.0, &scene, true);
-    let px_ss = cam_ss.pixel(Vec3::new(20.0, 18.0, 3.0), SIZE_STD).expect("wall in view");
+    let px_ss = cam_ss.pixel(Vec3::new(20.0, 18.5, 3.5), SIZE_STD).expect("wall in view");
     let rgb_ss = pixel_at(
         &rgba_ss,
         SIZE_STD,
@@ -631,7 +637,7 @@ fn gpu_day4_white_balance_sun_zenith_neutral_and_sunset_warm() {
 
     // Paired failing control: WhiteBalanceSpec::None leaves noon grey surface tinted >= 4 codes.
     let post_none = PostSpec { white_balance: WhiteBalanceSpec::None, ..post_wb };
-    let view_none = road_sky_view(&scene, 20.0, 0.0, noon, WeatherPreset::Clear, post_none, false);
+    let view_none = road_sky_view(&scene, 20.0, 180.0, noon, WeatherPreset::Clear, post_none, false);
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_none, Some(&world))).unwrap();
     let rgba_none = gpu.read_rgba8(target.texture()).unwrap();
     let rgb_none = pixel_at(&rgba_none, SIZE_STD, sx, sy);
@@ -665,7 +671,7 @@ fn gpu_day5_scotopic_purkinje_and_data_look_zero_vram_invariance() {
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &v_night_scot, Some(&world))).unwrap();
     let rgba_night_scot = gpu.read_rgba8(target.texture()).unwrap();
     let cam = Camera::for_scene(&v_night_scot, 1.0, &scene, true);
-    let px = cam.pixel(Vec3::new(16.0, 18.0, 0.0), SIZE_STD).expect("road in view");
+    let px = cam.pixel(Vec3::new(16.5, 18.5, 1.0), SIZE_STD).expect("road in view");
     let sx = (px[0].round() as u32).min(SIZE_STD[0] - 1);
     let sy = (px[1].round() as u32).min(SIZE_STD[1] - 1);
     let night_rgb = pixel_at(&rgba_night_scot, SIZE_STD, sx, sy);
