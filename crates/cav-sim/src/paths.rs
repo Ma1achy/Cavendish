@@ -1078,7 +1078,7 @@ mod tests {
         // Every kind of orientation (TASK-S6-09), on bodies that already have a place in the
         // scene, so that no index the other tests use moves.
         for (n, kind) in crate::Orientation::KINDS.into_iter().enumerate() {
-            let at = [0, 1, spec.bodies.len() - 2, spec.bodies.len() - 1][n];
+            let at = [0, 1, 2, spec.bodies.len() - 2, spec.bodies.len() - 1][n];
             spec.bodies[at].orientation = crate::Orientation::starter(kind);
         }
         // Every primitive and combinator of the motion trees (TASK-S6-10), each as the whole
@@ -1517,7 +1517,7 @@ mod tests {
             }
         }
         assert!(refused.len() <= 4, "refused: {refused:?}");
-        assert_eq!(axes, 12, "every component of the four orientations' axes is refused alone");
+        assert_eq!(axes, 15, "every component of the five orientations' axes is refused alone");
         assert!(jumps >= 4, "the sequence and the repeat guard their joints: {jumps} refusals");
         assert_eq!(powers, 1, "the live body's step guards its power-of-two constraint");
         assert_eq!(rigs, 1, "the rigged body guards its zero-radius constraint");
