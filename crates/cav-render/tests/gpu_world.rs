@@ -1588,6 +1588,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
                 lod: Some(lod),
             };
             r.draw_complete(&gpu, &target, f).unwrap();
+            r.resolve_depth(&gpu, &target);
             gpu.read_r32float(target.resolved_depth()).unwrap()
         };
     let count_holes = |v: &ViewSpec, cull_undrawn: bool| -> usize {

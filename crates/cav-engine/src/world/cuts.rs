@@ -332,6 +332,15 @@ impl PaneCuts {
         self.panes.iter().any(|p| p.view.is_some() && p.gpu_ready.is_attached())
     }
 
+    /// Monotonic readiness stamp across all active panes' [`GpuReady`] handles.
+    #[must_use]
+    pub fn gpu_readiness_stamp(&self) -> u64 {
+        self.panes
+            .iter()
+            .filter(|p| p.view.is_some())
+            .fold(0u64, |acc, p| acc.wrapping_add(p.gpu_ready.generation()))
+    }
+
     /// Total drawn nodes held across active panes while their replacements wait (`Step::held`).
     #[must_use]
     pub fn held(&self) -> usize {
@@ -352,14 +361,13 @@ impl PaneCuts {
                 continue;
             }
             pane.handover.set_options(self.handover_options);
-            let before_drawn = pane.handover.drawn();
             let gpu_ready = &pane.gpu_ready;
-            let step = pane.handover.step(&tree, &pane.list, &pane.needed, &|node| {
-                cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
-            });
+            let (step, drawn_changed) =
+                pane.handover.step_checking_change(&tree, &pane.list, &pane.needed, &|node| {
+                    cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
+                });
             moves += step.moves.len() as u64;
-            let after_drawn = pane.handover.drawn();
-            if after_drawn != before_drawn || step.waiting != pane.waiting {
+            if drawn_changed || step.waiting != pane.waiting {
                 changed = true;
             }
             pane.waiting = step.waiting;
