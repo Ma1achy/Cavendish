@@ -1169,6 +1169,32 @@ impl HdrPipelines {
         let u = HdrFinalUniform::of(post);
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
 
+        if post.bloom_strength <= 0.0 {
+            if post.control != HdrControl::ChainPerPane {
+                *targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr final"),
+                timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: colour_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            final_pass.set_pipeline(&self.final_pipeline);
+            final_pass.set_bind_group(0, &targets.final_zero_bind_group, &[]);
+            final_pass.draw(0..3, 0..1);
+            return (1, 1, 0, 0, size_of::<HdrFinalUniform>() as u64);
+        }
+
         let mut encode_chain =
             |resolved_view: &wgpu::TextureView,
              source_id: u64,
@@ -1482,6 +1508,7 @@ pub(crate) struct HdrPaneTargets {
     pub(crate) samples: u32,
     pub(crate) _scene_tex: TrackedTexture,
     pub(crate) scene_view: wgpu::TextureView,
+    pub(crate) resolve_pipeline: wgpu::RenderPipeline,
     pub(crate) resolve_bind_group: wgpu::BindGroup,
     pub(crate) final_zero_bind_group: wgpu::BindGroup,
     pub(crate) final_bloom_bind_group: Mutex<Option<(u64, wgpu::BindGroup)>>,
@@ -1542,6 +1569,7 @@ impl HdrPaneTargets {
             samples,
             _scene_tex: scene_tex,
             scene_view,
+            resolve_pipeline: pipelines.resolve_pipeline.clone(),
             resolve_bind_group,
             final_zero_bind_group,
             final_bloom_bind_group: Mutex::new(None),

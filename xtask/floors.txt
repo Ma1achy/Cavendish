@@ -386,7 +386,8 @@
 # band/dither tests], +2 in cav-engine::world::tests, +1 in cav-engine::world::cuts::tests):
 # quick 2215 + 13 = 2228.
 # TASK-S21-32 (Stars from a catalogue): +5 quick tests (cav-core st1..st3, cav-render sky_stars WGSL + CPU twin); quick 2228 + 5 = 2233.
-quick 2233
+# TASK-S31-10 (Physical acoustic sources): +6 quick tests (cav-audio +3, cav-sim +2, cav-app +1); quick 2233 + 6 = 2239.
+quick 2239
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
