@@ -1320,8 +1320,11 @@ impl Renderer {
                 )
                 .map_err(HdrRouteError::Gpu)?;
             let draw = match frame.world {
-                Some(w) => gpu
-                    .checked(|| {
+                Some(w) => {
+                    if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
+                        world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    }
+                    gpu.checked(|| {
                         // A tower's LOD view names an explicit list; a camera pane on the cut steps the
                         // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
                         // the camera's clipmap (the control).
@@ -1361,7 +1364,8 @@ impl Renderer {
                             )
                         }
                     })
-                    .map_err(HdrRouteError::Gpu)?,
+                    .map_err(HdrRouteError::Gpu)?
+                }
                 None => None,
             };
             (camera, things, draw, rig_draw)
