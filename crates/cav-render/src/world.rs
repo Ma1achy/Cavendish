@@ -4417,7 +4417,7 @@ impl WorldGpu {
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
-            params.epsilon = 0.25;
+            params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
@@ -4484,9 +4484,10 @@ impl WorldGpu {
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit small (<= 1,024 cells) so shadowed
-                        // emitter-rich worlds never trigger Windows' 2 s GPU TDR timeout.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1_024, &solid);
+                        // Keep each GPU compute submit bounded (<= 8,192 cells; RayCap's
+                        // MAX_SUBMISSION_WORK + ramp further caps dense shadowed batches) so
+                        // shadowed emitter-rich worlds stay TDR-safe without excessive syncs.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 8_192, &solid);
                         if fills.is_empty() {
                             break;
                         }

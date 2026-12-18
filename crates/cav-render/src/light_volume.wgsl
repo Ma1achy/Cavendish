@@ -659,11 +659,20 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     cur_level = level;
     shadows_on = fill.shadow.x == 1u;
     strata = max(fill.shadow.y, 1u);
+    let t = cell & vec3<i32>(SIDE - 1);
+    let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
+    let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
+    if shadows_on && is_solid == 1u {
+        for (var f = 0u; f < 6u; f++) {
+            textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
     var rgb: array<vec3<f32>, 6>;
     for (var c = 0u; c < 3u; c++) {
         var eps = fill.scene.y;
         var used = cut(c, p, ph, pitch, eps);
-        for (var t = 0u; t < 64u && used > fill.caps.x && used > fill.roots[c].y; t++) {
+        for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
             eps = eps * 2.0;
             used = cut(c, p, ph, pitch, eps);
         }
@@ -677,9 +686,6 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         atomicAdd(&stats[2], n_clipped);
         atomicAdd(&stats[3], 1u);
     }
-    let t = cell & vec3<i32>(SIDE - 1);
-    let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
-    let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
     for (var f = 0u; f < 6u; f++) {
         textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(rgb[f], f32(is_solid)));
     }
