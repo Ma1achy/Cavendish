@@ -1,0 +1,108 @@
+(
+    description: "3.8 m tall medieval/harbour street lamp-post with deep stone socket, iron scroll bracket, hanging chain, and rigid-bob swinging hooded glow lantern.",
+    parts: [
+        Cuboid(
+            min: (-0.45, -0.45, -1.5),
+            max: (0.45, 0.45, 0.2),
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 0.15),
+            p1: (0.0, 0.0, 0.55),
+            r0: 0.42,
+            r1: 0.30,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 0.45),
+            p1: (0.0, 0.0, 3.70),
+            r0: 0.24,
+            r1: 0.20,
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 0.50),
+            p1: (0.0, 0.0, 0.85),
+            r0: 0.27,
+            r1: 0.26,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 3.55),
+            p1: (0.0, 0.0, 3.85),
+            r0: 0.26,
+            r1: 0.08,
+            material: "iron",
+        ),
+        Cuboid(
+            min: (-0.18, -0.18, 3.42),
+            max: (0.18, 1.15, 3.78),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 1.0, 3.38),
+            p1: (0.0, 1.0, 3.82),
+            r0: 0.20,
+            r1: 0.20,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 0.05, 2.55),
+            p1: (0.0, 0.90, 3.55),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Ellipsoid(
+            centre: (0.0, 0.45, 3.15),
+            radii: (0.18, 0.24, 0.24),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 1.0, 3.50),
+            p1: (0.0, 1.0, 2.70),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.6,
+                length_m: 1.5,
+                rigid_bob: false,
+            )),
+        ),
+        Cylinder(
+            p0: (0.0, 1.0, 2.72),
+            p1: (0.0, 1.0, 3.08),
+            r0: 0.42,
+            r1: 0.16,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.6,
+                length_m: 1.5,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (0.0, 1.0, 2.12),
+            p1: (0.0, 1.0, 1.77),
+            r0: 0.36,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.6,
+                length_m: 1.5,
+                rigid_bob: true,
+            )),
+        ),
+        Cuboid(
+            min: (-0.275, 0.725, 2.10),
+            max: (0.275, 1.275, 2.75),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.6,
+                length_m: 1.5,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

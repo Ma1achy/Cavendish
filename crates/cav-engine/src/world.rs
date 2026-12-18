@@ -172,6 +172,8 @@ pub struct Streaming {
     /// What the last refresh or handover step kept resident or queued: something made after the
     /// camera moved on is let go when it arrives.
     keep: HashSet<Want>,
+    /// Memoized `world.reaches` per node for the active world, cleared on world rebuild.
+    reaches_cache: std::collections::HashMap<Want, bool>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -1035,16 +1037,20 @@ impl Streaming {
         for &(w, d) in &self.non_cut_wants {
             want(w, d);
         }
+        let reaches_cache = &mut self.reaches_cache;
+        let mut reaches_node = |w: Want, boxed: &cav_core::voxel::Aabb| -> bool {
+            *reaches_cache.entry(w).or_insert_with(|| world.reaches(boxed))
+        };
         let mut pane = 0;
         while let Some(drawn) = self.cuts.handover_drawn(pane) {
             for w in drawn {
-                if world.reaches(&grid.brick_box(w.0, w.1)) {
+                if reaches_node(w, &grid.brick_box(w.0, w.1)) {
                     want(w, -1.0);
                 }
             }
             if let Some(on_gpu) = self.cuts.gpu_drawn(pane) {
                 for w in on_gpu {
-                    if world.reaches(&grid.brick_box(w.0, w.1)) {
+                    if reaches_node(w, &grid.brick_box(w.0, w.1)) {
                         want(w, -1.0);
                     }
                 }
@@ -1052,7 +1058,7 @@ impl Streaming {
             if let Some((waiting, centre)) = self.cuts.handover_waiting(pane) {
                 for &w in waiting {
                     let boxed = grid.brick_box(w.0, w.1);
-                    if world.reaches(&boxed) {
+                    if reaches_node(w, &boxed) {
                         want(w, (boxed.centre() - centre).length() / grid.brick_side(w.0));
                     }
                 }
@@ -1080,6 +1086,7 @@ impl Streaming {
         // the transition completes (`drawn` reaches `cut_list`), no extra ancestors or siblings
         // match and only the cut's drawn partition remains resident.
         let mut pane = 0;
+        let max_brick_level = self.frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
         while let Some(drawn) = self.cuts.handover_drawn(pane) {
             if drawn.is_empty() && keep.len() < most && wanted.len() <= most {
                 pane += 1;
@@ -1087,16 +1094,29 @@ impl Streaming {
             }
             let cut_list = self.cuts.list(pane).unwrap_or(&[]);
             let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
-            let cut_set: HashSet<Want> = cut_list.iter().copied().collect();
-            let needed_set: HashSet<Want> = needed_list.iter().copied().collect();
-            let drawn_set: HashSet<Want> = drawn.iter().copied().collect();
-            let cut_ancestors = cav_sim::world::coarse::build_has_finer_set(&cut_set);
-            let needed_ancestors = cav_sim::world::coarse::build_has_finer_set(&needed_set);
-            let drawn_ancestors = cav_sim::world::coarse::build_has_finer_set(&drawn_set);
+            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let mut cut_strict_ancestors: HashSet<Want> = HashSet::new();
+            let mut cut_set: HashSet<Want> = HashSet::with_capacity(cut_list.len());
+            let mut max_cut_level = 0u8;
+            for &(cl, ck) in cut_list {
+                cut_set.insert((cl, ck));
+                max_cut_level = max_cut_level.max(cl);
+                for anc_l in (cl + 1)..=max_drawn_level {
+                    cut_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(cl, ck, anc_l)));
+                }
+            }
+            let mut needed_strict_ancestors: HashSet<Want> = HashSet::new();
+            for &(nl, nk) in needed_list {
+                for anc_l in (nl + 1)..=max_drawn_level {
+                    needed_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(nl, nk, anc_l)));
+                }
+            }
             let refining_parents: HashSet<Want> = drawn
                 .iter()
                 .copied()
-                .filter(|&w| w.0 > 0 && cut_ancestors.contains(&w) && needed_ancestors.contains(&w))
+                .filter(|w| {
+                    w.0 > 0 && cut_strict_ancestors.contains(w) && needed_strict_ancestors.contains(w)
+                })
                 .collect();
             for &k in self.frame.chunks.keys() {
                 if keep.len() < most
@@ -1105,16 +1125,23 @@ impl Streaming {
                     keep.insert((0, k));
                 }
             }
+            let mut drawn_strict_ancestors: HashSet<Want> = HashSet::new();
+            if max_brick_level > 0 {
+                for &(dl, dk) in &drawn {
+                    for anc_l in (dl + 1)..=max_brick_level {
+                        drawn_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(dl, dk, anc_l)));
+                    }
+                }
+            }
             for &w in self.frame.bricks.keys() {
                 if keep.len() >= most {
                     break;
                 }
                 let child_of_refining = refining_parents.contains(&(w.0 + 1, w.1.parent()));
-                let coarsening_target = drawn_ancestors.contains(&w)
-                    && (cut_set.contains(&w)
-                        || (w.0 + 1..cav_sim::world::clipmap::MAX_LEVELS).any(|to| {
-                            cut_set.contains(&(to, cav_sim::world::clipmap::ancestor(w.0, w.1, to)))
-                        }));
+                let coarsening_target = drawn_strict_ancestors.contains(&w)
+                    && (w.0..=max_cut_level)
+                        .any(|cl| cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl))));
                 if cut_set.contains(&w) || child_of_refining || coarsening_target {
                     keep.insert(w);
                 }
@@ -1173,6 +1200,15 @@ impl Streaming {
     /// within `milliseconds` (reading the region cache on this thread); with `milliseconds`
     /// infinite and something in flight, it waits for one to arrive (a load made whole).
     pub fn step(&mut self, most: usize, milliseconds: f64) -> bool {
+        self.step_inner(most, milliseconds, None)
+    }
+
+    /// As [`Self::step`] for [`crate::Engine::settle_world`], bounded by `deadline`.
+    pub fn settle_step(&mut self, most: usize, deadline: web_time::Instant) -> bool {
+        self.step_inner(most, f64::INFINITY, Some(deadline))
+    }
+
+    fn step_inner(&mut self, most: usize, milliseconds: f64, deadline: Option<web_time::Instant>) -> bool {
         let infinite = milliseconds.is_infinite();
         let settle = infinite && most >= MAX_BUILDS_PER_POLL;
         self.update_memo_budget();
@@ -1180,8 +1216,11 @@ impl Streaming {
             self.attach_cut_sink();
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
-        self.cut_dirty |=
-            if infinite { self.cuts.complete() } else { self.cuts.step(milliseconds.min(STEP_MILLISECONDS)) };
+        self.cut_dirty |= if infinite {
+            self.cuts.complete_until(deadline)
+        } else {
+            self.cuts.step(milliseconds.min(STEP_MILLISECONDS))
+        };
         self.cuts.set_unattached_fast_forward(settle);
         // Taken out while it is used, so that the rest of `self` can change; put back below.
         let Some((hash, world)) = self.world.take() else { return false };
@@ -1197,7 +1236,7 @@ impl Streaming {
         let changed = if self.background {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
-            self.make(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
+            self.make(hash, &world, most, milliseconds, deadline, check_gpu, keep_ancestors)
         };
         self.update_memo_budget();
         self.world = Some((hash, world));
@@ -1345,12 +1384,14 @@ impl Streaming {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make(
         &mut self,
         hash: u64,
         world: &World,
         most: usize,
         milliseconds: f64,
+        deadline: Option<web_time::Instant>,
         check_gpu: bool,
         keep_ancestors: bool,
     ) -> bool {
@@ -1361,16 +1402,25 @@ impl Streaming {
         // a batch, and the batch is put in the queue's order, so what is resident does not depend
         // on the thread count.
         let threads = cav_sim::read::threads();
+        let infinite = milliseconds.is_infinite();
+        let batch_threads = if infinite {
+            std::thread::available_parallelism().map_or(threads, |n| n.get().min(12)).max(threads)
+        } else {
+            threads
+        };
         // The longest batch so far this step: a batch that would likely pass the step's time is
         // not started (TASK-S4-27: the step had run a whole batch, 3 to 6 ms natively, past it).
         let mut longest = 0.0f64;
         while left > 0 && !self.queue.is_empty() {
             let spent = started.elapsed().as_secs_f64() * 1e3;
-            if spent > milliseconds || (longest > 0.0 && spent + longest > milliseconds) {
+            if spent > milliseconds
+                || (longest > 0.0 && spent + longest > milliseconds)
+                || (longest > 0.0 && deadline.is_some_and(|d| web_time::Instant::now() >= d))
+            {
                 break;
             }
             let batch_started = web_time::Instant::now();
-            let width = threads.min(left);
+            let width = if infinite { (batch_threads * 4).min(left) } else { threads.min(left) };
             let batch: Vec<Want> = (0..width).map_while(|_| self.queue.pop_front()).collect();
             for want in &batch {
                 self.frame.waiting.remove(want);
@@ -1394,22 +1444,32 @@ impl Streaming {
             let missing: Vec<usize> = (0..batch.len()).filter(|&i| found[i].is_none()).collect();
             if missing.len() > 1 {
                 let prof_ctx = cav_prof::context();
-                let results: Vec<(usize, Made)> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = missing
-                        .iter()
-                        .map(|&i| {
-                            let want = batch[i];
-                            let make_one = &make_one;
-                            scope.spawn(move || {
-                                let _adopted = cav_prof::adopt(prof_ctx);
-                                (i, make_one(&want))
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let workers = batch_threads.min(missing.len());
+                let results: Vec<std::sync::Mutex<Option<Made>>> =
+                    (0..missing.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_ref = &next;
+                        let res_ref = &results;
+                        let missing_ref = &missing;
+                        let batch_ref = &batch;
+                        let make_one = &make_one;
+                        scope.spawn(move || {
+                            let _adopted = cav_prof::adopt(prof_ctx);
+                            loop {
+                                let k = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if k >= missing_ref.len() {
+                                    break;
+                                }
+                                let made = make_one(&batch_ref[missing_ref[k]]);
+                                *res_ref[k].lock().expect("streaming result lock") = Some(made);
+                            }
+                        });
+                    }
                 });
-                for (i, made) in results {
-                    found[i] = Some(made);
+                for (k, &orig_idx) in missing.iter().enumerate() {
+                    found[orig_idx] = results[k].lock().expect("streaming result lock").take();
                 }
             } else if let Some(&i) = missing.first() {
                 found[i] = Some(make_one(&batch[i]));

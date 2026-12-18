@@ -296,6 +296,17 @@ impl CoarseSource for CoarseWorld<'_> {
         Ok(Some(CoarseBrick::of_chunk_with_masses(&chunk, &world.grid, &masses)))
     }
 
+    fn chunks_batch(&self, keys: &[ChunkKey]) -> Result<Vec<Option<CoarseBrick>>, String> {
+        if keys.len() <= 1 {
+            return keys.iter().map(|&k| self.chunk(k)).collect();
+        }
+        let threads = crate::read::threads().min(keys.len());
+        if threads <= 1 {
+            return keys.iter().map(|&k| self.chunk(k)).collect();
+        }
+        crate::pool::map(threads, keys.len(), &|i| self.chunk(keys[i])).into_iter().collect()
+    }
+
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
         let world = self.world;
         let sampled = sample_pieces(&world.all_pieces(), &world.grid, &world.densities, level, key);

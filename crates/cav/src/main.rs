@@ -849,6 +849,7 @@ fn render(rest: &[String]) -> Result<(), String> {
     let [scene] = args.finish(1)?.try_into().map_err(|_| "render takes one scene")?;
     let started = std::time::Instant::now();
     let mut session = Session::new();
+    session.engine.set_forward_enabled(false);
     if tod.is_some() || sun_alt.is_some() || sun_az.is_some() {
         let mut spec = cav_sim::load(&scene).map_err(|e| e.0)?;
         apply_solar_override(&mut spec, tod.as_deref(), sun_alt, sun_az)?;

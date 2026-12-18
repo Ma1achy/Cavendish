@@ -48,7 +48,7 @@ weakened after measurement.
 
 - **`quick` tier delta:** **`+13`** vs `origin/main` (`+5` in `cav-core::voxel::coarse::mesh::tests`, `+3` in `cav-sim::world::coarse::tests`, `+1` in `cav-sim::world::live_cut::tests`, `+1` net in `cav-render::world::tests` [`6` `LT-6`/`LT-8`/`GM-1`/`RangeArena` unit tests replacing `5` retired band/dither unit tests], `+2` in `cav-engine::world::tests`, `+1` in `cav-engine::world::cuts::tests`).
 - **`gpu` tier delta:** **`+1`** vs `origin/main` (`7` retired `gpu_the_band_*` / rest-fringe GPU tests in `crates/cav/tests/gpu_holes.rs` replaced 1-for-1 by `7` `gpu_lt6_*` GPU tests, plus **`+1`** from un-ignoring `gpu_a_still_camera_draws_the_same_frame` in `crates/cav/tests/gpu_flicker.rs`, `M7`).
-- Both **`TASK-S25-59`** and replaced **`TASK-S25-49`** are marked `status: done` in `plan/tasks.yaml`, and `xtask/floors.txt` is bumped to `quick 2227` (`+13`) and `gpu 216` (`+1`) in the merge commit with `origin/main`.
+- Both **`TASK-S25-59`** and replaced **`TASK-S25-49`** are marked `status: done` in `plan/tasks.yaml`, and `xtask/floors.txt` is bumped by `+13` `quick` (`2215 -> 2228`) and `+1` `gpu` (`215 -> 216`) in the merge with `origin/main`.
 
 ## 5. Coordinator GPU test & verification commands (GTX 1660 SUPER)
 

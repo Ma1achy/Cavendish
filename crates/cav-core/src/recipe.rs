@@ -42,7 +42,9 @@
 
 mod forest;
 mod structures;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub use forest::{
     ALL_TREE_SIZES, ALL_TREE_SPECIES, ForestSpecies, MAX_FOREST_DENSITY_PER_HA, MAX_FOREST_SPECIES, TreeSize,
@@ -57,8 +59,8 @@ use crate::trig::sin_turns;
 use crate::voxel::morton::{self, decode, span};
 use crate::voxel::shape::Cover;
 use crate::voxel::world::{
-    CHUNK_CELLS, CHUNK_DEPTH, CHUNK_SIDE, Chunk, ChunkKey, HeightField, MAX_CHUNK_WORK, MAX_KEY,
-    MAX_MATERIALS, Piece, Solid, WorldGrid, cell_index, height_field_cover,
+    CHUNK_CELLS, CHUNK_DEPTH, CHUNK_SIDE, Chunk, ChunkKey, HeightGroupKey, MAX_CHUNK_WORK, MAX_KEY,
+    MAX_MATERIALS, Piece, Solid, WorldGrid, cell_index,
 };
 use crate::voxel::{Aabb, Budget, Leaf, MAX_SUPERSAMPLE, VoxTree, VoxelError};
 
@@ -423,6 +425,208 @@ pub fn value_noise_2d(u: f64, v: f64, seed: u64) -> f64 {
     bottom * (1.0 - fv) + top * fv
 }
 
+/// Conservative `[min, max]` interval of [`value_noise_2d`] over `[u_lo, u_hi] × [v_lo, v_hi]`.
+fn value_noise_box(u_lo: f64, u_hi: f64, v_lo: f64, v_hi: f64, seed: u64) -> (f64, f64) {
+    if u_lo.is_nan() || u_hi.is_nan() || v_lo.is_nan() || v_hi.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let (ix_lo, ix_hi) = (lattice(u_lo), lattice(u_hi));
+    let (iy_lo, iy_hi) = (lattice(v_lo), lattice(v_hi));
+    let nx = i128::from(ix_hi) - i128::from(ix_lo) + 2;
+    let ny = i128::from(iy_hi) - i128::from(iy_lo) + 2;
+    let eps = 32.0 * f64::EPSILON;
+    if nx == 2 && ny == 2 {
+        let (i, j) = (ix_lo, iy_lo);
+        let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
+        let l00 = lattice_value(i, j, seed);
+        let l10 = lattice_value(i1, j, seed);
+        let l01 = lattice_value(i, j1, seed);
+        let l11 = lattice_value(i1, j1, seed);
+        let mut lo = l00.min(l10).min(l01).min(l11);
+        let mut hi = l00.max(l10).max(l01).max(l11);
+        let u_pad = 4.0 * f64::EPSILON * (u_lo.abs().max(u_hi.abs()) + 1.0);
+        let v_pad = 4.0 * f64::EPSILON * (v_lo.abs().max(v_hi.abs()) + 1.0);
+        let half_u = 0.5 * (u_hi - u_lo) + u_pad;
+        let half_v = 0.5 * (v_hi - v_lo) + v_pad;
+        let du_max = (l10 - l00).abs().max((l11 - l01).abs());
+        let dv_max = (l01 - l00).abs().max((l11 - l10).abs());
+        let dev = 1.875 * (du_max * half_u + dv_max * half_v);
+        if dev < 2.0 {
+            let val_mid = value_noise_2d(0.5 * (u_lo + u_hi), 0.5 * (v_lo + v_hi), seed);
+            lo = lo.max(val_mid - dev);
+            hi = hi.min(val_mid + dev);
+        }
+        let lo_out = (lo - eps).max(-1.0 - eps);
+        let hi_out = (hi + eps).min(1.0 + eps).max(lo_out);
+        return (lo_out, hi_out);
+    }
+    if nx > 0 && ny > 0 && nx <= 64 && ny <= 64 && nx * ny <= 64 {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let i_end = ix_hi.saturating_add(1);
+        let j_end = iy_hi.saturating_add(1);
+        let mut j = iy_lo;
+        loop {
+            let mut i = ix_lo;
+            loop {
+                let val = lattice_value(i, j, seed);
+                lo = lo.min(val);
+                hi = hi.max(val);
+                if i == i_end {
+                    break;
+                }
+                i += 1;
+            }
+            if j == j_end {
+                break;
+            }
+            j += 1;
+        }
+        let u_pad = 4.0 * f64::EPSILON * (u_lo.abs().max(u_hi.abs()) + 1.0);
+        let v_pad = 4.0 * f64::EPSILON * (v_lo.abs().max(v_hi.abs()) + 1.0);
+        let half_u = 0.5 * (u_hi - u_lo) + u_pad;
+        let half_v = 0.5 * (v_hi - v_lo) + v_pad;
+        if half_u + half_v < 0.5 {
+            let val_mid = value_noise_2d(0.5 * (u_lo + u_hi), 0.5 * (v_lo + v_hi), seed);
+            let dev = VALUE_SLOPE * (half_u + half_v);
+            lo = lo.max(val_mid - dev);
+            hi = hi.min(val_mid + dev);
+        }
+        let lo_out = (lo - eps).max(-1.0 - eps);
+        let hi_out = (hi + eps).min(1.0 + eps).max(lo_out);
+        return (lo_out, hi_out);
+    }
+    (-1.0 - eps, 1.0 + eps)
+}
+
+/// Conservative `[min, max]` interval of [`sin_turns`] over `[t_lo, t_hi]`.
+fn sin_turns_box(t_lo: f64, t_hi: f64) -> (f64, f64) {
+    if t_lo.is_nan() || t_hi.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let eps = 8.0 * f64::EPSILON;
+    let span = t_hi - t_lo;
+    if !span.is_finite() || span >= 1.0 {
+        return (-1.0, 1.0);
+    }
+    let a = sin_turns(t_lo);
+    let b = sin_turns(t_hi);
+    let mut lo = a.min(b);
+    let mut hi = a.max(b);
+    let pad = 4.0 * f64::EPSILON * (t_lo.abs().max(t_hi.abs()) + 1.0);
+    let p_lo = t_lo - pad;
+    let p_hi = t_hi + pad;
+    if (p_lo - 0.25).ceil() <= (p_hi - 0.25).floor() {
+        hi = 1.0;
+    }
+    if (p_lo - 0.75).ceil() <= (p_hi - 0.75).floor() {
+        lo = -1.0;
+    }
+    ((lo - eps).max(-1.0), (hi + eps).min(1.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fbm_box(
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+    spacing_log2: i32,
+    octaves: u8,
+    gain: f64,
+    base_seed: u64,
+) -> (f64, f64) {
+    if gain.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let mut sum_lo = 0.0;
+    let mut sum_hi = 0.0;
+    let mut w = 1.0;
+    let mut inv_spacing = exp2i((-spacing_log2).clamp(-1022, 1023));
+    for k in 0..octaves {
+        let oct_seed = keyed(base_seed, 0x4642_4D00u32.wrapping_add(u32::from(k)));
+        let (v_lo, v_hi) = value_noise_box(
+            x_lo * inv_spacing,
+            x_hi * inv_spacing,
+            y_lo * inv_spacing,
+            y_hi * inv_spacing,
+            oct_seed,
+        );
+        if w >= 0.0 {
+            sum_lo += w * v_lo;
+            sum_hi += w * v_hi;
+        } else {
+            sum_lo += w * v_hi;
+            sum_hi += w * v_lo;
+        }
+        w *= gain;
+        inv_spacing *= 2.0;
+    }
+    let eps = 16.0 * f64::EPSILON * sum_lo.abs().max(sum_hi.abs()).max(1.0) * f64::from(octaves.max(1));
+    (sum_lo - eps, sum_hi + eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ridged_box(
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+    spacing_log2: i32,
+    octaves: u8,
+    gain: f64,
+    base_seed: u64,
+) -> (f64, f64) {
+    if gain.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let mut sum_lo = 0.0;
+    let mut sum_hi = 0.0;
+    let mut w = 1.0;
+    let mut inv_spacing = exp2i((-spacing_log2).clamp(-1022, 1023));
+    for k in 0..octaves {
+        let oct_seed = keyed(base_seed, 0x5249_4400u32.wrapping_add(u32::from(k)));
+        let (vn_lo, vn_hi) = value_noise_box(
+            x_lo * inv_spacing,
+            x_hi * inv_spacing,
+            y_lo * inv_spacing,
+            y_hi * inv_spacing,
+            oct_seed,
+        );
+        let (abs_lo, abs_hi) = if vn_lo >= 0.0 {
+            (vn_lo, vn_hi)
+        } else if vn_hi <= 0.0 {
+            (-vn_hi, -vn_lo)
+        } else {
+            (0.0, (-vn_lo).max(vn_hi))
+        };
+        let r_lo = (1.0 - abs_hi).clamp(0.0, 1.0);
+        let r_hi = (1.0 - abs_lo).clamp(0.0, 1.0);
+        let (r2_lo, r2_hi) = (r_lo * r_lo, r_hi * r_hi);
+        if w >= 0.0 {
+            sum_lo += w * r2_lo;
+            sum_hi += w * r2_hi;
+        } else {
+            sum_lo += w * r2_hi;
+            sum_hi += w * r2_lo;
+        }
+        w *= gain;
+        inv_spacing *= 2.0;
+    }
+    let eps = 16.0 * f64::EPSILON * sum_hi.abs().max(1.0) * f64::from(octaves.max(1));
+    let lo = if gain >= 0.0 { (sum_lo - eps).max(0.0) } else { sum_lo - eps };
+    (lo, sum_hi + eps)
+}
+
+fn mul_intervals((al, ah): (f64, f64), (bl, bh): (f64, f64)) -> (f64, f64) {
+    let p = [al * bl, al * bh, ah * bl, ah * bh];
+    if p.iter().any(|v| v.is_nan()) {
+        (f64::NAN, f64::NAN)
+    } else {
+        (p.iter().copied().fold(f64::INFINITY, f64::min), p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    }
+}
+
 /// The most the gradient of value noise in lattice units can be along one axis: the fade's
 /// steepest slope `15/8` times the largest difference of two lattice values, 2.
 const VALUE_SLOPE: f64 = 3.75;
@@ -547,6 +751,607 @@ fn spline_slope_factor(xl: f64, xh: f64, points: &[(f64, f64)]) -> f64 {
     max_s
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum CompiledKey {
+    Const(u64),
+    Value(i32, u64, u32),
+    Sines(u64, u32),
+    Add(u32, u32),
+    Mul(u32, u32),
+    Min(u32, u32),
+    Max(u32, u32),
+    Abs(u32),
+    Clamp(u64, u64, u32),
+    Smoothstep(u64, u64, u32),
+    Mix(u32, u32, u32),
+    Radial(u64, u64, u64, u64),
+    Gaussian(u64, u64, u64, u64),
+    Ramp(u64, u64, u64, u64),
+    Fbm(i32, u8, u64, u64, u32),
+    Ridged(i32, u8, u64, u64, u32),
+    Warp(i32, u8, u64, u32, u32),
+    Spline(u32, u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CompiledOp {
+    Const(f64),
+    Value { inv: f64, amplitude: f64, salt: u32 },
+    Sines { wavelength: f64, salt: u32 },
+    Add(u32, u32),
+    Mul(u32, u32),
+    Min(u32, u32),
+    Max(u32, u32),
+    Abs(u32),
+    Clamp { lo: f64, hi: f64, x: u32 },
+    Smoothstep { edge0: f64, edge1: f64, x: u32 },
+    Mix { a: u32, b: u32, t: u32 },
+    Radial { cx: f64, cy: f64, rx: f64, ry: f64 },
+    Gaussian { cx: f64, cy: f64, sx: f64, sy: f64 },
+    Ramp { x0: f64, y0: f64, dx: f64, dy: f64, len2: f64 },
+    Fbm { spacing_log2: i32, octaves: u8, gain: f64, amplitude: f64, salt: u32 },
+    Ridged { spacing_log2: i32, octaves: u8, gain: f64, amplitude: f64, salt: u32 },
+    Warp { spacing_log2: i32, octaves: u8, displacement_m: f64, scale: f64, salt: u32, inner_idx: u32 },
+    Spline { x: u32, spline_idx: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledExpr {
+    ops: Vec<CompiledOp>,
+    inners: Vec<CompiledExpr>,
+    splines: Vec<Vec<(f64, f64)>>,
+}
+
+struct CompileCtx {
+    ops: Vec<CompiledOp>,
+    inners: Vec<CompiledExpr>,
+    inner_map: HashMap<Vec<u8>, u32>,
+    splines: Vec<Vec<(f64, f64)>>,
+    spline_map: HashMap<Vec<(u64, u64)>, u32>,
+    dedup: HashMap<CompiledKey, u32>,
+}
+
+impl CompileCtx {
+    fn emit(&mut self, expr: &Expr) -> u32 {
+        let (key, op) = match expr {
+            Expr::Const(v) => (CompiledKey::Const(v.to_bits()), CompiledOp::Const(*v)),
+            Expr::Value { spacing_log2, amplitude, salt } => (
+                CompiledKey::Value(*spacing_log2, amplitude.to_bits(), *salt),
+                CompiledOp::Value {
+                    inv: exp2i((-spacing_log2).clamp(-1022, 1023)),
+                    amplitude: *amplitude,
+                    salt: *salt,
+                },
+            ),
+            Expr::Sines { wavelength, salt } => (
+                CompiledKey::Sines(wavelength.to_bits(), *salt),
+                CompiledOp::Sines { wavelength: *wavelength, salt: *salt },
+            ),
+            Expr::Add(a, b) => {
+                let ia = self.emit(a);
+                let ib = self.emit(b);
+                (CompiledKey::Add(ia, ib), CompiledOp::Add(ia, ib))
+            }
+            Expr::Mul(a, b) => {
+                let ia = self.emit(a);
+                let ib = self.emit(b);
+                (CompiledKey::Mul(ia, ib), CompiledOp::Mul(ia, ib))
+            }
+            Expr::Min(a, b) => {
+                let ia = self.emit(a);
+                let ib = self.emit(b);
+                (CompiledKey::Min(ia, ib), CompiledOp::Min(ia, ib))
+            }
+            Expr::Max(a, b) => {
+                let ia = self.emit(a);
+                let ib = self.emit(b);
+                (CompiledKey::Max(ia, ib), CompiledOp::Max(ia, ib))
+            }
+            Expr::Abs(a) => {
+                let ia = self.emit(a);
+                (CompiledKey::Abs(ia), CompiledOp::Abs(ia))
+            }
+            Expr::Clamp { lo, hi, x } => {
+                let ix = self.emit(x);
+                (
+                    CompiledKey::Clamp(lo.to_bits(), hi.to_bits(), ix),
+                    CompiledOp::Clamp { lo: *lo, hi: *hi, x: ix },
+                )
+            }
+            Expr::Smoothstep { edge0, edge1, x } => {
+                let ix = self.emit(x);
+                (
+                    CompiledKey::Smoothstep(edge0.to_bits(), edge1.to_bits(), ix),
+                    CompiledOp::Smoothstep { edge0: *edge0, edge1: *edge1, x: ix },
+                )
+            }
+            Expr::Mix { a, b, t } => {
+                let ia = self.emit(a);
+                let ib = self.emit(b);
+                let it = self.emit(t);
+                (CompiledKey::Mix(ia, ib, it), CompiledOp::Mix { a: ia, b: ib, t: it })
+            }
+            Expr::Radial { cx, cy, rx, ry } => (
+                CompiledKey::Radial(cx.to_bits(), cy.to_bits(), rx.to_bits(), ry.to_bits()),
+                CompiledOp::Radial { cx: *cx, cy: *cy, rx: *rx, ry: *ry },
+            ),
+            Expr::Gaussian { cx, cy, sx, sy } => (
+                CompiledKey::Gaussian(cx.to_bits(), cy.to_bits(), sx.to_bits(), sy.to_bits()),
+                CompiledOp::Gaussian { cx: *cx, cy: *cy, sx: *sx, sy: *sy },
+            ),
+            Expr::Ramp { x0, y0, x1, y1 } => {
+                let (dx, dy) = (*x1 - *x0, *y1 - *y0);
+                let len2 = dx * dx + dy * dy;
+                (
+                    CompiledKey::Ramp(x0.to_bits(), y0.to_bits(), x1.to_bits(), y1.to_bits()),
+                    CompiledOp::Ramp { x0: *x0, y0: *y0, dx, dy, len2 },
+                )
+            }
+            Expr::Fbm { spacing_log2, octaves, gain, amplitude, salt } => (
+                CompiledKey::Fbm(*spacing_log2, *octaves, gain.to_bits(), amplitude.to_bits(), *salt),
+                CompiledOp::Fbm {
+                    spacing_log2: *spacing_log2,
+                    octaves: *octaves,
+                    gain: *gain,
+                    amplitude: *amplitude,
+                    salt: *salt,
+                },
+            ),
+            Expr::Ridged { spacing_log2, octaves, gain, amplitude, salt } => (
+                CompiledKey::Ridged(*spacing_log2, *octaves, gain.to_bits(), amplitude.to_bits(), *salt),
+                CompiledOp::Ridged {
+                    spacing_log2: *spacing_log2,
+                    octaves: *octaves,
+                    gain: *gain,
+                    amplitude: *amplitude,
+                    salt: *salt,
+                },
+            ),
+            Expr::Warp { spacing_log2, octaves, displacement_m, salt, inner } => {
+                let mut raw = Vec::new();
+                inner.write(&mut raw);
+                let inner_idx = if let Some(&idx) = self.inner_map.get(&raw) {
+                    idx
+                } else {
+                    let compiled = CompiledExpr::compile(inner);
+                    let idx = self.inners.len() as u32;
+                    self.inners.push(compiled);
+                    self.inner_map.insert(raw, idx);
+                    idx
+                };
+                (
+                    CompiledKey::Warp(*spacing_log2, *octaves, displacement_m.to_bits(), *salt, inner_idx),
+                    CompiledOp::Warp {
+                        spacing_log2: *spacing_log2,
+                        octaves: *octaves,
+                        displacement_m: *displacement_m,
+                        scale: *displacement_m / fbm_weight_sum(*octaves, 0.5),
+                        salt: *salt,
+                        inner_idx,
+                    },
+                )
+            }
+            Expr::Spline { x, points } => {
+                let ix = self.emit(x);
+                let pts_key: Vec<(u64, u64)> =
+                    points.iter().map(|&(kx, ky)| (kx.to_bits(), ky.to_bits())).collect();
+                let spline_idx = if let Some(&idx) = self.spline_map.get(&pts_key) {
+                    idx
+                } else {
+                    let idx = self.splines.len() as u32;
+                    self.splines.push(points.clone());
+                    self.spline_map.insert(pts_key, idx);
+                    idx
+                };
+                (CompiledKey::Spline(ix, spline_idx), CompiledOp::Spline { x: ix, spline_idx })
+            }
+        };
+        if let Some(&idx) = self.dedup.get(&key) {
+            return idx;
+        }
+        let idx = self.ops.len() as u32;
+        self.ops.push(op);
+        self.dedup.insert(key, idx);
+        idx
+    }
+}
+
+impl CompiledExpr {
+    pub(crate) fn compile(expr: &Expr) -> Self {
+        let mut ctx = CompileCtx {
+            ops: Vec::new(),
+            inners: Vec::new(),
+            inner_map: HashMap::new(),
+            splines: Vec::new(),
+            spline_map: HashMap::new(),
+            dedup: HashMap::new(),
+        };
+        ctx.emit(expr);
+        Self { ops: ctx.ops, inners: ctx.inners, splines: ctx.splines }
+    }
+
+    pub(crate) fn compile_many(exprs: &[&Expr]) -> (Self, Vec<u32>) {
+        let mut ctx = CompileCtx {
+            ops: Vec::new(),
+            inners: Vec::new(),
+            inner_map: HashMap::new(),
+            splines: Vec::new(),
+            spline_map: HashMap::new(),
+            dedup: HashMap::new(),
+        };
+        let roots = exprs.iter().map(|e| ctx.emit(e)).collect();
+        (Self { ops: ctx.ops, inners: ctx.inners, splines: ctx.splines }, roots)
+    }
+
+    pub(crate) fn eval(&self, x: f64, y: f64, seed: u64) -> f64 {
+        let n = self.ops.len();
+        if n <= 512 {
+            let mut regs = [0.0_f64; 512];
+            self.eval_into(x, y, seed, &mut regs[..n])
+        } else {
+            let mut regs = vec![0.0_f64; n];
+            self.eval_into(x, y, seed, &mut regs)
+        }
+    }
+
+    fn eval_into(&self, x: f64, y: f64, seed: u64, regs: &mut [f64]) -> f64 {
+        for (pc, op) in self.ops.iter().copied().enumerate() {
+            regs[pc] = match op {
+                CompiledOp::Const(v) => v,
+                CompiledOp::Value { inv, amplitude, salt } => {
+                    amplitude * value_noise_2d(x * inv, y * inv, keyed(seed, salt))
+                }
+                CompiledOp::Sines { wavelength, salt } => sines(x, y, wavelength, keyed(seed, salt)),
+                CompiledOp::Add(a, b) => regs[a as usize] + regs[b as usize],
+                CompiledOp::Mul(a, b) => regs[a as usize] * regs[b as usize],
+                CompiledOp::Min(a, b) => regs[a as usize].min(regs[b as usize]),
+                CompiledOp::Max(a, b) => regs[a as usize].max(regs[b as usize]),
+                CompiledOp::Abs(a) => regs[a as usize].abs(),
+                CompiledOp::Clamp { lo, hi, x: ix } => regs[ix as usize].clamp(lo, hi),
+                CompiledOp::Smoothstep { edge0, edge1, x: ix } => {
+                    smoothstep_scalar(edge0, edge1, regs[ix as usize])
+                }
+                CompiledOp::Mix { a, b, t } => {
+                    let u = regs[t as usize].clamp(0.0, 1.0);
+                    regs[a as usize] * (1.0 - u) + regs[b as usize] * u
+                }
+                CompiledOp::Radial { cx, cy, rx, ry } => {
+                    let u = (x - cx) / rx;
+                    let v = (y - cy) / ry;
+                    (u * u + v * v).sqrt().min(1.0)
+                }
+                CompiledOp::Gaussian { cx, cy, sx, sy } => {
+                    let u = (x - cx) / sx;
+                    let v = (y - cy) / sy;
+                    let q = 0.5 * (u * u + v * v);
+                    if q >= 700.0 { 0.0 } else { crate::portable::portable_exp(-q) }
+                }
+                CompiledOp::Ramp { x0, y0, dx, dy, len2 } => {
+                    (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0)
+                }
+                CompiledOp::Fbm { spacing_log2, octaves, gain, amplitude, salt } => {
+                    amplitude * eval_fbm(x, y, spacing_log2, octaves, gain, keyed(seed, salt))
+                }
+                CompiledOp::Ridged { spacing_log2, octaves, gain, amplitude, salt } => {
+                    amplitude * eval_ridged(x, y, spacing_log2, octaves, gain, keyed(seed, salt))
+                }
+                CompiledOp::Warp { spacing_log2, octaves, scale, salt, inner_idx, .. } => {
+                    let base_seed = keyed(seed, salt);
+                    let sx = keyed(base_seed, 0x5741_5200);
+                    let sy = keyed(base_seed, 0x5741_5280);
+                    let dx = scale * eval_fbm(x, y, spacing_log2, octaves, 0.5, sx);
+                    let dy = scale * eval_fbm(x, y, spacing_log2, octaves, 0.5, sy);
+                    self.inners[inner_idx as usize].eval(x + dx, y + dy, seed)
+                }
+                CompiledOp::Spline { x: ix, spline_idx } => {
+                    eval_spline(regs[ix as usize], &self.splines[spline_idx as usize])
+                }
+            };
+        }
+        *regs.last().unwrap_or(&0.0)
+    }
+
+    pub(crate) fn eval_box(&self, x_lo: f64, x_hi: f64, y_lo: f64, y_hi: f64, seed: u64) -> (f64, f64) {
+        if x_lo.is_nan() || x_hi.is_nan() || y_lo.is_nan() || y_hi.is_nan() {
+            return (f64::NAN, f64::NAN);
+        }
+        let (x_lo, x_hi) = (x_lo.min(x_hi), x_lo.max(x_hi));
+        let (y_lo, y_hi) = (y_lo.min(y_hi), y_lo.max(y_hi));
+        let n = self.ops.len();
+        if n <= 512 {
+            let mut regs = [(0.0_f64, 0.0_f64); 512];
+            self.eval_box_into(x_lo, x_hi, y_lo, y_hi, seed, &mut regs[..n])
+        } else {
+            let mut regs = vec![(0.0_f64, 0.0_f64); n];
+            self.eval_box_into(x_lo, x_hi, y_lo, y_hi, seed, &mut regs)
+        }
+    }
+
+    fn eval_box_into(
+        &self,
+        x_lo: f64,
+        x_hi: f64,
+        y_lo: f64,
+        y_hi: f64,
+        seed: u64,
+        regs: &mut [(f64, f64)],
+    ) -> (f64, f64) {
+        for (pc, op) in self.ops.iter().copied().enumerate() {
+            regs[pc] = match op {
+                CompiledOp::Const(v) => (v, v),
+                CompiledOp::Value { inv, amplitude, salt } => {
+                    if amplitude.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let (n_lo, n_hi) = value_noise_box(
+                            x_lo * inv,
+                            x_hi * inv,
+                            y_lo * inv,
+                            y_hi * inv,
+                            keyed(seed, salt),
+                        );
+                        let (lo, hi) = if amplitude >= 0.0 {
+                            (amplitude * n_lo, amplitude * n_hi)
+                        } else {
+                            (amplitude * n_hi, amplitude * n_lo)
+                        };
+                        let eps = 8.0 * f64::EPSILON * amplitude.abs();
+                        (lo - eps, hi + eps)
+                    }
+                }
+                CompiledOp::Sines { wavelength, salt } => {
+                    if wavelength.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let s = keyed(seed, salt);
+                        let mut sum_lo = 0.0;
+                        let mut sum_hi = 0.0;
+                        for (o, &weight) in OCTAVES.iter().enumerate() {
+                            let scale = f64::from(1u32 << o);
+                            let (px, py) = (unit_from(s, 2 * o as u64), unit_from(s, 2 * o as u64 + 1));
+                            let tx_lo = x_lo * scale / wavelength + px;
+                            let tx_hi = x_hi * scale / wavelength + px;
+                            let ty_lo = y_lo * scale / wavelength + py;
+                            let ty_hi = y_hi * scale / wavelength + py;
+                            let sx = sin_turns_box(tx_lo.min(tx_hi), tx_lo.max(tx_hi));
+                            let sy = sin_turns_box(ty_lo.min(ty_hi), ty_lo.max(ty_hi));
+                            let (p_lo, p_hi) = mul_intervals(sx, sy);
+                            sum_lo += weight * p_lo;
+                            sum_hi += weight * p_hi;
+                        }
+                        let eps = 16.0 * f64::EPSILON;
+                        ((sum_lo - eps).max(-1.0), (sum_hi + eps).min(1.0))
+                    }
+                }
+                CompiledOp::Add(a, b) => {
+                    let (al, ah) = regs[a as usize];
+                    let (bl, bh) = regs[b as usize];
+                    (al + bl, ah + bh)
+                }
+                CompiledOp::Mul(a, b) => mul_intervals(regs[a as usize], regs[b as usize]),
+                CompiledOp::Min(a, b) => {
+                    let (al, ah) = regs[a as usize];
+                    let (bl, bh) = regs[b as usize];
+                    if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        (al.min(bl), ah.min(bh))
+                    }
+                }
+                CompiledOp::Max(a, b) => {
+                    let (al, ah) = regs[a as usize];
+                    let (bl, bh) = regs[b as usize];
+                    if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        (al.max(bl), ah.max(bh))
+                    }
+                }
+                CompiledOp::Abs(a) => {
+                    let (l, h) = regs[a as usize];
+                    if l.is_nan() || h.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else if l >= 0.0 {
+                        (l, h)
+                    } else if h <= 0.0 {
+                        (-h, -l)
+                    } else {
+                        (0.0, (-l).max(h))
+                    }
+                }
+                CompiledOp::Clamp { lo, hi, x: ix } => {
+                    let (xl, xh) = regs[ix as usize];
+                    if lo.is_nan() || hi.is_nan() || xl.is_nan() || xh.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        (xl.clamp(lo, hi), xh.clamp(lo, hi))
+                    }
+                }
+                CompiledOp::Smoothstep { edge0, edge1, x: ix } => {
+                    let (xl, xh) = regs[ix as usize];
+                    if edge0.is_nan() || edge1.is_nan() || xl.is_nan() || xh.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let a = smoothstep_scalar(edge0, edge1, xl);
+                        let b = smoothstep_scalar(edge0, edge1, xh);
+                        let eps = 8.0 * f64::EPSILON;
+                        ((a.min(b) - eps).max(0.0), (a.max(b) + eps).min(1.0))
+                    }
+                }
+                CompiledOp::Mix { a, b, t } => {
+                    let (al, ah) = regs[a as usize];
+                    let (bl, bh) = regs[b as usize];
+                    let (tl, th) = regs[t as usize];
+                    if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() || tl.is_nan() || th.is_nan()
+                    {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let (ul, uh) = (tl.clamp(0.0, 1.0), th.clamp(0.0, 1.0));
+                        let lo = (al * (1.0 - ul) + bl * ul).min(al * (1.0 - uh) + bl * uh);
+                        let hi = (ah * (1.0 - ul) + bh * ul).max(ah * (1.0 - uh) + bh * uh);
+                        let mag = al.abs().max(ah.abs()).max(bl.abs()).max(bh.abs());
+                        let eps = 8.0 * f64::EPSILON * mag.max(1.0);
+                        (lo - eps, hi + eps)
+                    }
+                }
+                CompiledOp::Radial { cx, cy, rx, ry } => {
+                    if cx.is_nan() || cy.is_nan() || rx.is_nan() || ry.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let dx_min = if x_lo <= cx && cx <= x_hi {
+                            0.0
+                        } else {
+                            (x_lo - cx).abs().min((x_hi - cx).abs())
+                        };
+                        let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
+                        let dy_min = if y_lo <= cy && cy <= y_hi {
+                            0.0
+                        } else {
+                            (y_lo - cy).abs().min((y_hi - cy).abs())
+                        };
+                        let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
+                        let (u_min, u_max) = (dx_min / rx.abs(), dx_max / rx.abs());
+                        let (v_min, v_max) = (dy_min / ry.abs(), dy_max / ry.abs());
+                        let eps = 8.0 * f64::EPSILON;
+                        let lo = ((u_min * u_min + v_min * v_min).sqrt().min(1.0) - eps).max(0.0);
+                        let hi = ((u_max * u_max + v_max * v_max).sqrt().min(1.0) + eps).min(1.0);
+                        (lo, hi)
+                    }
+                }
+                CompiledOp::Gaussian { cx, cy, sx, sy } => {
+                    if cx.is_nan() || cy.is_nan() || sx.is_nan() || sy.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let dx_min = if x_lo <= cx && cx <= x_hi {
+                            0.0
+                        } else {
+                            (x_lo - cx).abs().min((x_hi - cx).abs())
+                        };
+                        let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
+                        let dy_min = if y_lo <= cy && cy <= y_hi {
+                            0.0
+                        } else {
+                            (y_lo - cy).abs().min((y_hi - cy).abs())
+                        };
+                        let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
+                        let (u_min, u_max) = (dx_min / sx.abs(), dx_max / sx.abs());
+                        let (v_min, v_max) = (dy_min / sy.abs(), dy_max / sy.abs());
+                        let q_min = 0.5 * (u_min * u_min + v_min * v_min);
+                        let q_max = 0.5 * (u_max * u_max + v_max * v_max);
+                        let eps = 8.0 * f64::EPSILON;
+                        let lo = if q_max >= 700.0 {
+                            0.0
+                        } else {
+                            (crate::portable::portable_exp(-q_max) - eps).max(0.0)
+                        };
+                        let hi = if q_min >= 700.0 {
+                            0.0
+                        } else {
+                            (crate::portable::portable_exp(-q_min) + eps).min(1.0)
+                        };
+                        (lo, hi)
+                    }
+                }
+                CompiledOp::Ramp { x0, y0, dx, dy, len2 } => {
+                    if x0.is_nan() || y0.is_nan() || dx.is_nan() || dy.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let (tx0, tx1) = ((x_lo - x0) * dx, (x_hi - x0) * dx);
+                        let (ty0, ty1) = ((y_lo - y0) * dy, (y_hi - y0) * dy);
+                        let (tx_lo, tx_hi) = (tx0.min(tx1), tx0.max(tx1));
+                        let (ty_lo, ty_hi) = (ty0.min(ty1), ty0.max(ty1));
+                        let eps = 8.0 * f64::EPSILON;
+                        let lo = (((tx_lo + ty_lo) / len2).clamp(0.0, 1.0) - eps).max(0.0);
+                        let hi = (((tx_hi + ty_hi) / len2).clamp(0.0, 1.0) + eps).min(1.0);
+                        (lo, hi)
+                    }
+                }
+                CompiledOp::Fbm { spacing_log2, octaves, gain, amplitude, salt } => {
+                    if amplitude.is_nan() || gain.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let (s_lo, s_hi) =
+                            fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, gain, keyed(seed, salt));
+                        let (lo, hi) = if amplitude >= 0.0 {
+                            (amplitude * s_lo, amplitude * s_hi)
+                        } else {
+                            (amplitude * s_hi, amplitude * s_lo)
+                        };
+                        let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                        (lo - eps, hi + eps)
+                    }
+                }
+                CompiledOp::Ridged { spacing_log2, octaves, gain, amplitude, salt } => {
+                    if amplitude.is_nan() || gain.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let (s_lo, s_hi) = ridged_box(
+                            x_lo,
+                            x_hi,
+                            y_lo,
+                            y_hi,
+                            spacing_log2,
+                            octaves,
+                            gain,
+                            keyed(seed, salt),
+                        );
+                        let (lo, hi) = if amplitude >= 0.0 {
+                            (amplitude * s_lo, amplitude * s_hi)
+                        } else {
+                            (amplitude * s_hi, amplitude * s_lo)
+                        };
+                        let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                        (lo - eps, hi + eps)
+                    }
+                }
+                CompiledOp::Warp { spacing_log2, octaves, displacement_m, scale, salt, inner_idx } => {
+                    if displacement_m.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let base_seed = keyed(seed, salt);
+                        let sx = keyed(base_seed, 0x5741_5200);
+                        let sy = keyed(base_seed, 0x5741_5280);
+                        let (fx_lo, fx_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sx);
+                        let (fy_lo, fy_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, spacing_log2, octaves, 0.5, sy);
+                        let disp = displacement_m.abs();
+                        let disp_pad = disp * (1.0 + 32.0 * f64::EPSILON);
+                        let (dx_lo, dx_hi) = if scale >= 0.0 {
+                            ((scale * fx_lo).max(-disp_pad), (scale * fx_hi).min(disp_pad))
+                        } else {
+                            ((scale * fx_hi).max(-disp_pad), (scale * fx_lo).min(disp_pad))
+                        };
+                        let (dy_lo, dy_hi) = if scale >= 0.0 {
+                            ((scale * fy_lo).max(-disp_pad), (scale * fy_hi).min(disp_pad))
+                        } else {
+                            ((scale * fy_hi).max(-disp_pad), (scale * fy_lo).min(disp_pad))
+                        };
+                        let x_pad = 4.0 * f64::EPSILON * (x_lo.abs().max(x_hi.abs()) + disp);
+                        let y_pad = 4.0 * f64::EPSILON * (y_lo.abs().max(y_hi.abs()) + disp);
+                        self.inners[inner_idx as usize].eval_box(
+                            x_lo + dx_lo - x_pad,
+                            x_hi + dx_hi + x_pad,
+                            y_lo + dy_lo - y_pad,
+                            y_hi + dy_hi + y_pad,
+                            seed,
+                        )
+                    }
+                }
+                CompiledOp::Spline { x: ix, spline_idx } => {
+                    let (xl, xh) = regs[ix as usize];
+                    let (lo, hi) = spline_range(xl, xh, &self.splines[spline_idx as usize]);
+                    if lo.is_nan() || hi.is_nan() {
+                        (f64::NAN, f64::NAN)
+                    } else {
+                        let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                        (lo - eps, hi + eps)
+                    }
+                }
+            };
+        }
+        *regs.last().unwrap_or(&(0.0, 0.0))
+    }
+}
+
 impl Expr {
     /// The expression at `(x, y)`, metres, with the recipe's `seed`.
     #[must_use]
@@ -604,6 +1409,259 @@ impl Expr {
             }
             Self::Spline { x: inner, points } => eval_spline(inner.eval(x, y, seed), points),
         }
+    }
+
+    /// Guaranteed conservative `[min, max]` interval over `[x_lo, x_hi] × [y_lo, y_hi]` for `seed`.
+    #[must_use]
+    pub fn eval_box(&self, x_lo: f64, x_hi: f64, y_lo: f64, y_hi: f64, seed: u64) -> (f64, f64) {
+        if x_lo.is_nan() || x_hi.is_nan() || y_lo.is_nan() || y_hi.is_nan() {
+            return (f64::NAN, f64::NAN);
+        }
+        let (x_lo, x_hi) = (x_lo.min(x_hi), x_lo.max(x_hi));
+        let (y_lo, y_hi) = (y_lo.min(y_hi), y_lo.max(y_hi));
+        match self {
+            Self::Const(v) => (*v, *v),
+            Self::Value { spacing_log2, amplitude, salt } => {
+                if amplitude.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let inv = exp2i((-spacing_log2).clamp(-1022, 1023));
+                let (n_lo, n_hi) =
+                    value_noise_box(x_lo * inv, x_hi * inv, y_lo * inv, y_hi * inv, keyed(seed, *salt));
+                let (lo, hi) = if *amplitude >= 0.0 {
+                    (*amplitude * n_lo, *amplitude * n_hi)
+                } else {
+                    (*amplitude * n_hi, *amplitude * n_lo)
+                };
+                let eps = 8.0 * f64::EPSILON * amplitude.abs();
+                (lo - eps, hi + eps)
+            }
+            Self::Sines { wavelength, salt } => {
+                if wavelength.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let s = keyed(seed, *salt);
+                let mut sum_lo = 0.0;
+                let mut sum_hi = 0.0;
+                for (o, &weight) in OCTAVES.iter().enumerate() {
+                    let scale = f64::from(1u32 << o);
+                    let (px, py) = (unit_from(s, 2 * o as u64), unit_from(s, 2 * o as u64 + 1));
+                    let tx_lo = x_lo * scale / wavelength + px;
+                    let tx_hi = x_hi * scale / wavelength + px;
+                    let ty_lo = y_lo * scale / wavelength + py;
+                    let ty_hi = y_hi * scale / wavelength + py;
+                    let sx = sin_turns_box(tx_lo.min(tx_hi), tx_lo.max(tx_hi));
+                    let sy = sin_turns_box(ty_lo.min(ty_hi), ty_lo.max(ty_hi));
+                    let (p_lo, p_hi) = mul_intervals(sx, sy);
+                    sum_lo += weight * p_lo;
+                    sum_hi += weight * p_hi;
+                }
+                let eps = 16.0 * f64::EPSILON;
+                ((sum_lo - eps).max(-1.0), (sum_hi + eps).min(1.0))
+            }
+            Self::Add(a, b) => {
+                let (al, ah) = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (bl, bh) = b.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                (al + bl, ah + bh)
+            }
+            Self::Mul(a, b) => {
+                let va = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let vb = b.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                mul_intervals(va, vb)
+            }
+            Self::Min(a, b) => {
+                let (al, ah) = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (bl, bh) = b.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (al.min(bl), ah.min(bh))
+                }
+            }
+            Self::Max(a, b) => {
+                let (al, ah) = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (bl, bh) = b.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (al.max(bl), ah.max(bh))
+                }
+            }
+            Self::Abs(a) => {
+                let (l, h) = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if l.is_nan() || h.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else if l >= 0.0 {
+                    (l, h)
+                } else if h <= 0.0 {
+                    (-h, -l)
+                } else {
+                    (0.0, (-l).max(h))
+                }
+            }
+            Self::Clamp { lo, hi, x: inner } => {
+                let (xl, xh) = inner.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if lo.is_nan() || hi.is_nan() || xl.is_nan() || xh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (xl.clamp(*lo, *hi), xh.clamp(*lo, *hi))
+                }
+            }
+            Self::Smoothstep { edge0, edge1, x: inner } => {
+                let (xl, xh) = inner.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if edge0.is_nan() || edge1.is_nan() || xl.is_nan() || xh.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let a = smoothstep_scalar(*edge0, *edge1, xl);
+                    let b = smoothstep_scalar(*edge0, *edge1, xh);
+                    let eps = 8.0 * f64::EPSILON;
+                    ((a.min(b) - eps).max(0.0), (a.max(b) + eps).min(1.0))
+                }
+            }
+            Self::Mix { a, b, t } => {
+                let (al, ah) = a.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (bl, bh) = b.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (tl, th) = t.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                if al.is_nan() || ah.is_nan() || bl.is_nan() || bh.is_nan() || tl.is_nan() || th.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let (ul, uh) = (tl.clamp(0.0, 1.0), th.clamp(0.0, 1.0));
+                    let lo = (al * (1.0 - ul) + bl * ul).min(al * (1.0 - uh) + bl * uh);
+                    let hi = (ah * (1.0 - ul) + bh * ul).max(ah * (1.0 - uh) + bh * uh);
+                    let mag = al.abs().max(ah.abs()).max(bl.abs()).max(bh.abs());
+                    let eps = 8.0 * f64::EPSILON * mag.max(1.0);
+                    (lo - eps, hi + eps)
+                }
+            }
+            Self::Radial { cx, cy, rx, ry } => {
+                if cx.is_nan() || cy.is_nan() || rx.is_nan() || ry.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let dx_min =
+                    if x_lo <= *cx && *cx <= x_hi { 0.0 } else { (x_lo - cx).abs().min((x_hi - cx).abs()) };
+                let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
+                let dy_min =
+                    if y_lo <= *cy && *cy <= y_hi { 0.0 } else { (y_lo - cy).abs().min((y_hi - cy).abs()) };
+                let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
+                let (u_min, u_max) = (dx_min / rx.abs(), dx_max / rx.abs());
+                let (v_min, v_max) = (dy_min / ry.abs(), dy_max / ry.abs());
+                let eps = 8.0 * f64::EPSILON;
+                let lo = ((u_min * u_min + v_min * v_min).sqrt().min(1.0) - eps).max(0.0);
+                let hi = ((u_max * u_max + v_max * v_max).sqrt().min(1.0) + eps).min(1.0);
+                (lo, hi)
+            }
+            Self::Gaussian { cx, cy, sx, sy } => {
+                if cx.is_nan() || cy.is_nan() || sx.is_nan() || sy.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let dx_min =
+                    if x_lo <= *cx && *cx <= x_hi { 0.0 } else { (x_lo - cx).abs().min((x_hi - cx).abs()) };
+                let dx_max = (x_lo - cx).abs().max((x_hi - cx).abs());
+                let dy_min =
+                    if y_lo <= *cy && *cy <= y_hi { 0.0 } else { (y_lo - cy).abs().min((y_hi - cy).abs()) };
+                let dy_max = (y_lo - cy).abs().max((y_hi - cy).abs());
+                let (u_min, u_max) = (dx_min / sx.abs(), dx_max / sx.abs());
+                let (v_min, v_max) = (dy_min / sy.abs(), dy_max / sy.abs());
+                let q_min = 0.5 * (u_min * u_min + v_min * v_min);
+                let q_max = 0.5 * (u_max * u_max + v_max * v_max);
+                let eps = 8.0 * f64::EPSILON;
+                let lo =
+                    if q_max >= 700.0 { 0.0 } else { (crate::portable::portable_exp(-q_max) - eps).max(0.0) };
+                let hi =
+                    if q_min >= 700.0 { 0.0 } else { (crate::portable::portable_exp(-q_min) + eps).min(1.0) };
+                (lo, hi)
+            }
+            Self::Ramp { x0, y0, x1, y1 } => {
+                if x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len2 = dx * dx + dy * dy;
+                let (tx0, tx1) = ((x_lo - x0) * dx, (x_hi - x0) * dx);
+                let (ty0, ty1) = ((y_lo - y0) * dy, (y_hi - y0) * dy);
+                let (tx_lo, tx_hi) = (tx0.min(tx1), tx0.max(tx1));
+                let (ty_lo, ty_hi) = (ty0.min(ty1), ty0.max(ty1));
+                let eps = 8.0 * f64::EPSILON;
+                let lo = (((tx_lo + ty_lo) / len2).clamp(0.0, 1.0) - eps).max(0.0);
+                let hi = (((tx_hi + ty_hi) / len2).clamp(0.0, 1.0) + eps).min(1.0);
+                (lo, hi)
+            }
+            Self::Fbm { spacing_log2, octaves, gain, amplitude, salt } => {
+                if amplitude.is_nan() || gain.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let (s_lo, s_hi) =
+                    fbm_box(x_lo, x_hi, y_lo, y_hi, *spacing_log2, *octaves, *gain, keyed(seed, *salt));
+                let (lo, hi) = if *amplitude >= 0.0 {
+                    (*amplitude * s_lo, *amplitude * s_hi)
+                } else {
+                    (*amplitude * s_hi, *amplitude * s_lo)
+                };
+                let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                (lo - eps, hi + eps)
+            }
+            Self::Ridged { spacing_log2, octaves, gain, amplitude, salt } => {
+                if amplitude.is_nan() || gain.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let (s_lo, s_hi) =
+                    ridged_box(x_lo, x_hi, y_lo, y_hi, *spacing_log2, *octaves, *gain, keyed(seed, *salt));
+                let (lo, hi) = if *amplitude >= 0.0 {
+                    (*amplitude * s_lo, *amplitude * s_hi)
+                } else {
+                    (*amplitude * s_hi, *amplitude * s_lo)
+                };
+                let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                (lo - eps, hi + eps)
+            }
+            Self::Warp { spacing_log2, octaves, displacement_m, salt, inner } => {
+                if displacement_m.is_nan() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let base_seed = keyed(seed, *salt);
+                let sx = keyed(base_seed, 0x5741_5200);
+                let sy = keyed(base_seed, 0x5741_5280);
+                let scale = displacement_m / fbm_weight_sum(*octaves, 0.5);
+                let (fx_lo, fx_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, *spacing_log2, *octaves, 0.5, sx);
+                let (fy_lo, fy_hi) = fbm_box(x_lo, x_hi, y_lo, y_hi, *spacing_log2, *octaves, 0.5, sy);
+                let disp = displacement_m.abs();
+                let disp_pad = disp * (1.0 + 32.0 * f64::EPSILON);
+                let (dx_lo, dx_hi) = if scale >= 0.0 {
+                    ((scale * fx_lo).max(-disp_pad), (scale * fx_hi).min(disp_pad))
+                } else {
+                    ((scale * fx_hi).max(-disp_pad), (scale * fx_lo).min(disp_pad))
+                };
+                let (dy_lo, dy_hi) = if scale >= 0.0 {
+                    ((scale * fy_lo).max(-disp_pad), (scale * fy_hi).min(disp_pad))
+                } else {
+                    ((scale * fy_hi).max(-disp_pad), (scale * fy_lo).min(disp_pad))
+                };
+                let x_pad = 4.0 * f64::EPSILON * (x_lo.abs().max(x_hi.abs()) + disp);
+                let y_pad = 4.0 * f64::EPSILON * (y_lo.abs().max(y_hi.abs()) + disp);
+                inner.eval_box(
+                    x_lo + dx_lo - x_pad,
+                    x_hi + dx_hi + x_pad,
+                    y_lo + dy_lo - y_pad,
+                    y_hi + dy_hi + y_pad,
+                    seed,
+                )
+            }
+            Self::Spline { x: inner, points } => {
+                let (xl, xh) = inner.eval_box(x_lo, x_hi, y_lo, y_hi, seed);
+                let (lo, hi) = spline_range(xl, xh, points);
+                if lo.is_nan() || hi.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    let eps = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+                    (lo - eps, hi + eps)
+                }
+            }
+        }
+    }
+
+    /// Compiles this expression into a hash-consed flat register program for fast evaluation.
+    pub(crate) fn compile(&self) -> CompiledExpr {
+        CompiledExpr::compile(self)
     }
 
     /// `(least, greatest)` the expression can be, for any `(x, y)` and seed: interval arithmetic.
@@ -2283,7 +3341,16 @@ impl Solid for ForestPartSolid {
     }
 
     fn cover(&self, b: &Aabb) -> Cover {
-        self.eval.cover(b)
+        match self.kind {
+            ForestPartKind::Wood => self.eval.cover_wood(b),
+            ForestPartKind::FoliageMid | ForestPartKind::FoliageShade | ForestPartKind::FoliageTip => {
+                self.eval.cover_foliage(b)
+            }
+        }
+    }
+
+    fn coarse_forest_role(&self) -> Option<(u64, bool)> {
+        Some((self.eval.forest_id(), matches!(self.kind, ForestPartKind::Wood)))
     }
 }
 
@@ -2341,27 +3408,213 @@ impl Layer {
     }
 }
 
+const HEIGHT_TILE_GRID_SIDE: usize = 64;
+
+#[derive(Clone, Debug)]
+struct HeightTileGrid {
+    origin_x: f64,
+    origin_y: f64,
+    tile_w: f64,
+    tile_h: f64,
+    inv_w: f64,
+    inv_h: f64,
+    tiles: Vec<(f64, f64)>,
+    coarse: [(f64, f64); 64],
+}
+
+impl HeightTileGrid {
+    fn build(lo: [f64; 2], hi: [f64; 2], height: &CompiledExpr, seed: u64) -> Option<Self> {
+        let span_x = hi[0] - lo[0];
+        let span_y = hi[1] - lo[1];
+        if !(lo[0].is_finite()
+            && hi[0].is_finite()
+            && lo[1].is_finite()
+            && hi[1].is_finite()
+            && span_x > 0.0
+            && span_y > 0.0)
+        {
+            return None;
+        }
+        let n = HEIGHT_TILE_GRID_SIDE;
+        let tile_w = span_x / n as f64;
+        let tile_h = span_y / n as f64;
+        if !(tile_w > 0.0 && tile_h > 0.0 && tile_w.is_finite() && tile_h.is_finite()) {
+            return None;
+        }
+        let max_coord = lo[0].abs().max(hi[0].abs()).max(lo[1].abs()).max(hi[1].abs()).max(1.0);
+        let edge_slack = 1.0e-11 * max_coord;
+        let mut tiles = Vec::with_capacity(n * n);
+        let mut coarse = [(f64::INFINITY, f64::NEG_INFINITY); 64];
+        for ty in 0..n {
+            let y0 = lo[1] + ty as f64 * tile_h;
+            let y1 = if ty + 1 == n { hi[1] } else { lo[1] + (ty + 1) as f64 * tile_h };
+            for tx in 0..n {
+                let x0 = lo[0] + tx as f64 * tile_w;
+                let x1 = if tx + 1 == n { hi[0] } else { lo[0] + (tx + 1) as f64 * tile_w };
+                let (h_lo, h_hi) =
+                    height.eval_box(x0 - edge_slack, x1 + edge_slack, y0 - edge_slack, y1 + edge_slack, seed);
+                tiles.push((h_lo, h_hi));
+                let c_idx = (ty / 8) * 8 + (tx / 8);
+                coarse[c_idx].0 = coarse[c_idx].0.min(h_lo);
+                coarse[c_idx].1 = coarse[c_idx].1.max(h_hi);
+            }
+        }
+        Some(Self {
+            origin_x: lo[0],
+            origin_y: lo[1],
+            tile_w,
+            tile_h,
+            inv_w: 1.0 / tile_w,
+            inv_h: 1.0 / tile_h,
+            tiles,
+            coarse,
+        })
+    }
+
+    fn query(&self, qx_lo: f64, qx_hi: f64, qy_lo: f64, qy_hi: f64) -> (f64, f64) {
+        let max_idx = (HEIGHT_TILE_GRID_SIDE - 1) as isize;
+        let tx0 = (((qx_lo - self.origin_x) * self.inv_w).floor() as isize).clamp(0, max_idx) as usize;
+        let tx1 = (((qx_hi - self.origin_x) * self.inv_w).floor() as isize).clamp(0, max_idx) as usize;
+        let ty0 = (((qy_lo - self.origin_y) * self.inv_h).floor() as isize).clamp(0, max_idx) as usize;
+        let ty1 = (((qy_hi - self.origin_y) * self.inv_h).floor() as isize).clamp(0, max_idx) as usize;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 16 {
+            for ty in ty0..=ty1 {
+                let row = ty * HEIGHT_TILE_GRID_SIDE;
+                for tx in tx0..=tx1 {
+                    let (t_lo, t_hi) = self.tiles[row + tx];
+                    lo = lo.min(t_lo);
+                    hi = hi.max(t_hi);
+                }
+            }
+        } else {
+            let (cx0, cx1) = (tx0 / 8, tx1 / 8);
+            let (cy0, cy1) = (ty0 / 8, ty1 / 8);
+            for cy in cy0..=cy1 {
+                let row = cy * 8;
+                for cx in cx0..=cx1 {
+                    let (c_lo, c_hi) = self.coarse[row + cx];
+                    lo = lo.min(c_lo);
+                    hi = hi.max(c_hi);
+                }
+            }
+        }
+        (lo, hi)
+    }
+}
+
+static NEXT_HEIGHT_GROUP: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct SharedHeightMember {
+    lo: [f64; 2],
+    hi: [f64; 2],
+    bottom: f64,
+    root_reg: u32,
+}
+
+#[derive(Debug)]
+struct SharedHeightProgram {
+    group_id: u64,
+    seed: u64,
+    prog: CompiledExpr,
+    members: Vec<SharedHeightMember>,
+}
+
+impl SharedHeightProgram {
+    fn eval_all(&self, x: f64, y: f64, out: &mut Vec<(f64, f64)>) {
+        out.clear();
+        let n = self.prog.ops.len();
+        let emit_members = |regs: &[f64], out: &mut Vec<(f64, f64)>| {
+            for m in &self.members {
+                if x >= m.lo[0] && x <= m.hi[0] && y >= m.lo[1] && y <= m.hi[1] {
+                    out.push((m.bottom, regs[m.root_reg as usize]));
+                } else {
+                    out.push((f64::INFINITY, f64::NEG_INFINITY));
+                }
+            }
+        };
+        if n <= 512 {
+            let mut regs = [0.0_f64; 512];
+            self.prog.eval_into(x, y, self.seed, &mut regs[..n]);
+            emit_members(&regs[..n], out);
+        } else {
+            let mut regs = vec![0.0_f64; n];
+            self.prog.eval_into(x, y, self.seed, &mut regs);
+            emit_members(&regs, out);
+        }
+    }
+
+    fn eval_box_all(
+        &self,
+        b_lo_x: f64,
+        b_hi_x: f64,
+        b_lo_y: f64,
+        b_hi_y: f64,
+        out: &mut Vec<Option<(f64, f64)>>,
+    ) {
+        out.clear();
+        let (x_lo, x_hi) = (b_lo_x.min(b_hi_x), b_lo_x.max(b_hi_x));
+        let (y_lo, y_hi) = (b_lo_y.min(b_hi_y), b_lo_y.max(b_hi_y));
+        if x_lo.is_nan() || x_hi.is_nan() || y_lo.is_nan() || y_hi.is_nan() {
+            out.resize(self.members.len(), None);
+            return;
+        }
+        let n = self.prog.ops.len();
+        let emit_members = |regs: &[(f64, f64)], out: &mut Vec<Option<(f64, f64)>>| {
+            for m in &self.members {
+                if x_lo >= m.lo[0] && x_hi <= m.hi[0] && y_lo >= m.lo[1] && y_hi <= m.hi[1] {
+                    out.push(Some(regs[m.root_reg as usize]));
+                } else {
+                    out.push(None);
+                }
+            }
+        };
+        if n <= 512 {
+            let mut regs = [(0.0_f64, 0.0_f64); 512];
+            self.prog.eval_box_into(x_lo, x_hi, y_lo, y_hi, self.seed, &mut regs[..n]);
+            emit_members(&regs[..n], out);
+        } else {
+            let mut regs = vec![(0.0_f64, 0.0_f64); n];
+            self.prog.eval_box_into(x_lo, x_hi, y_lo, y_hi, self.seed, &mut regs);
+            emit_members(&regs, out);
+        }
+    }
+}
+
 /// One layer made into a [`Solid`], with the recipe's seed.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LayerSolid {
     layer: Layer,
     seed: u64,
     range: (f64, f64),
-    slope: f64,
-    max_mag: f64,
     rounding: f64,
+    compiled: Option<Arc<CompiledExpr>>,
+    shared_group: Option<(Arc<SharedHeightProgram>, usize)>,
     forest: Option<Box<ForestPartSolids>>,
+    tile_grid: Arc<OnceLock<Option<HeightTileGrid>>>,
+}
+
+impl PartialEq for LayerSolid {
+    fn eq(&self, other: &Self) -> bool {
+        self.layer == other.layer
+            && self.seed == other.seed
+            && self.range == other.range
+            && self.rounding == other.rounding
+            && self.forest == other.forest
+    }
 }
 
 impl LayerSolid {
     /// The layer `layer` of a recipe with seed `seed`.
     #[must_use]
     pub fn new(layer: Layer, seed: u64) -> Self {
-        let (range, slope, max_mag, rounding, forest) = match &layer {
-            Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, 0.0, 0.0, None),
+        let (range, rounding, compiled, forest) = match &layer {
+            Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, None, None),
             Layer::HeightField { height, .. } => {
                 let c = height.summary();
-                ((c.lo, c.hi), c.slope, c.max_mag, c.rounding, None)
+                ((c.lo, c.hi), c.rounding, Some(Arc::new(height.compile())), None)
             }
             Layer::Forest {
                 bark_material,
@@ -2409,10 +3662,26 @@ impl LayerSolid {
                     }),
                     foliage_tip: tip.map(|_| ForestPartSolid { eval, kind: ForestPartKind::FoliageTip }),
                 });
-                ((0.0, 0.0), 0.0, 0.0, 0.0, Some(parts))
+                ((0.0, 0.0), 0.0, None, Some(parts))
             }
         };
-        Self { layer, seed, range, slope, max_mag, rounding, forest }
+        Self {
+            layer,
+            seed,
+            range,
+            rounding,
+            compiled,
+            shared_group: None,
+            forest,
+            tile_grid: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn tile_grid(&self) -> Option<&HeightTileGrid> {
+        let (Layer::HeightField { lo, hi, .. }, Some(compiled)) = (&self.layer, &self.compiled) else {
+            return None;
+        };
+        self.tile_grid.get_or_init(|| HeightTileGrid::build(*lo, *hi, compiled, self.seed)).as_ref()
     }
 
     /// The layer's surface height at `(x, y)`, metres; `None` for a slab.
@@ -2420,7 +3689,11 @@ impl LayerSolid {
     pub fn height(&self, x: f64, y: f64) -> Option<f64> {
         match &self.layer {
             Layer::Slab { .. } | Layer::Structure { .. } => None,
-            Layer::HeightField { height, .. } => Some(height.eval(x, y, self.seed)),
+            Layer::HeightField { height, .. } => Some(
+                self.compiled
+                    .as_deref()
+                    .map_or_else(|| height.eval(x, y, self.seed), |c| c.eval(x, y, self.seed)),
+            ),
             Layer::Forest { surface, .. } => Some(surface.eval(x, y, self.seed)),
         }
     }
@@ -2464,7 +3737,11 @@ impl Solid for LayerSolid {
                     && p.y >= lo[1]
                     && p.y <= hi[1]
                     && p.z >= *bottom
-                    && p.z <= height.eval(p.x, p.y, self.seed)
+                    && p.z
+                        <= self
+                            .compiled
+                            .as_deref()
+                            .map_or_else(|| height.eval(p.x, p.y, self.seed), |c| c.eval(p.x, p.y, self.seed))
             }
             Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.eval.contains_any(p),
         }
@@ -2492,23 +3769,165 @@ impl Solid for LayerSolid {
                 }
             }
             Layer::HeightField { lo, hi, bottom, height, .. } => {
-                let amplitude = self.max_mag.max(2.0e9 * self.rounding);
-                height_field_cover(
-                    b,
-                    &HeightField {
-                        lo: *lo,
-                        hi: *hi,
-                        bottom: *bottom,
-                        top: self.range.1 + 2.0 * self.rounding,
-                        slope: self.slope,
-                        amplitude,
-                        frame: [0.0; 2],
-                    },
-                    |x, y| height.eval(x, y, self.seed),
-                )
+                let whole = Aabb::new(
+                    Vec3::new(lo[0], lo[1], *bottom),
+                    Vec3::new(hi[0], hi[1], self.range.1 + 2.0 * self.rounding),
+                );
+                let scale = whole.lo.length().max(whole.hi.length()).max(b.lo.length()).max(b.hi.length());
+                let slack = 1.0e-12 * scale;
+                if !b.grown(slack).overlaps(&whole) {
+                    return Cover::Outside;
+                }
+                let qx_lo = b.lo.x.max(lo[0]);
+                let qx_hi = b.hi.x.min(hi[0]);
+                let qy_lo = b.lo.y.max(lo[1]);
+                let qy_hi = b.hi.y.min(hi[1]);
+                let (qx_lo, qx_hi) = if qx_lo <= qx_hi { (qx_lo, qx_hi) } else { (b.lo.x, b.hi.x) };
+                let (qy_lo, qy_hi) = if qy_lo <= qy_hi { (qy_lo, qy_hi) } else { (b.lo.y, b.hi.y) };
+                let pad = 2.0 * self.rounding + slack;
+                let within = b.lo.x > lo[0] + slack
+                    && b.hi.x < hi[0] - slack
+                    && b.lo.y > lo[1] + slack
+                    && b.hi.y < hi[1] - slack
+                    && b.lo.z > *bottom + slack;
+                if let Some(grid) = self.tile_grid() {
+                    let (t_lo, t_hi) = grid.query(qx_lo, qx_hi, qy_lo, qy_hi);
+                    let th_lo = (t_lo - pad).max(self.range.0 - 2.0 * self.rounding);
+                    let th_hi = (t_hi + pad).min(self.range.1 + 2.0 * self.rounding);
+                    if th_lo.is_finite() && th_hi.is_finite() {
+                        if b.lo.z > th_hi {
+                            return Cover::Outside;
+                        }
+                        if within && b.hi.z < th_lo {
+                            return Cover::Inside;
+                        }
+                        if (qx_hi - qx_lo) >= 0.70 * grid.tile_w && (qy_hi - qy_lo) >= 0.70 * grid.tile_h {
+                            return Cover::Mixed;
+                        }
+                    }
+                }
+                let (raw_lo, raw_hi) = self.compiled.as_deref().map_or_else(
+                    || height.eval_box(qx_lo, qx_hi, qy_lo, qy_hi, self.seed),
+                    |c| c.eval_box(qx_lo, qx_hi, qy_lo, qy_hi, self.seed),
+                );
+                let h_lo = (raw_lo - pad).max(self.range.0 - 2.0 * self.rounding);
+                let h_hi = (raw_hi + pad).min(self.range.1 + 2.0 * self.rounding);
+                if !h_lo.is_finite() || !h_hi.is_finite() {
+                    return Cover::Mixed;
+                }
+                if b.lo.z > h_hi {
+                    return Cover::Outside;
+                }
+                if within && b.hi.z < h_lo { Cover::Inside } else { Cover::Mixed }
             }
             Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.cover(b),
         }
+    }
+
+    fn height_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        match &self.layer {
+            Layer::HeightField { lo, hi, bottom, height, .. } => {
+                if x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] {
+                    let h = self
+                        .compiled
+                        .as_deref()
+                        .map_or_else(|| height.eval(x, y, self.seed), |c| c.eval(x, y, self.seed));
+                    Some((*bottom, h))
+                } else {
+                    Some((f64::INFINITY, f64::NEG_INFINITY))
+                }
+            }
+            Layer::Slab { .. } | Layer::Structure { .. } | Layer::Forest { .. } => None,
+        }
+    }
+
+    fn height_group(&self) -> Option<HeightGroupKey> {
+        self.shared_group.as_ref().map(|(g, m)| HeightGroupKey {
+            group: g.group_id,
+            member: *m,
+            count: g.members.len(),
+        })
+    }
+
+    fn eval_height_group(&self, x: f64, y: f64, out: &mut Vec<(f64, f64)>) -> bool {
+        let Some((g, _)) = &self.shared_group else {
+            return false;
+        };
+        g.eval_all(x, y, out);
+        true
+    }
+
+    fn height_box_raw(&self, b_lo_x: f64, b_hi_x: f64, b_lo_y: f64, b_hi_y: f64) -> Option<(f64, f64)> {
+        let Layer::HeightField { lo, hi, height, .. } = &self.layer else {
+            return None;
+        };
+        let qx_lo = b_lo_x.max(lo[0]);
+        let qx_hi = b_hi_x.min(hi[0]);
+        let qy_lo = b_lo_y.max(lo[1]);
+        let qy_hi = b_hi_y.min(hi[1]);
+        let (qx_lo, qx_hi) = if qx_lo <= qx_hi { (qx_lo, qx_hi) } else { (b_lo_x, b_hi_x) };
+        let (qy_lo, qy_hi) = if qy_lo <= qy_hi { (qy_lo, qy_hi) } else { (b_lo_y, b_hi_y) };
+        if let Some(grid) = self.tile_grid()
+            && (qx_hi - qx_lo) >= 0.70 * grid.tile_w
+            && (qy_hi - qy_lo) >= 0.70 * grid.tile_h
+        {
+            return Some(grid.query(qx_lo, qx_hi, qy_lo, qy_hi));
+        }
+        Some(self.compiled.as_deref().map_or_else(
+            || height.eval_box(qx_lo, qx_hi, qy_lo, qy_hi, self.seed),
+            |c| c.eval_box(qx_lo, qx_hi, qy_lo, qy_hi, self.seed),
+        ))
+    }
+
+    fn cover_with_height_box(&self, b: &Aabb, raw_lo: f64, raw_hi: f64) -> Cover {
+        let Layer::HeightField { lo, hi, bottom, .. } = &self.layer else {
+            return self.cover(b);
+        };
+        let whole = Aabb::new(
+            Vec3::new(lo[0], lo[1], *bottom),
+            Vec3::new(hi[0], hi[1], self.range.1 + 2.0 * self.rounding),
+        );
+        let scale = whole.lo.length().max(whole.hi.length()).max(b.lo.length()).max(b.hi.length());
+        let slack = 1.0e-12 * scale;
+        if !b.grown(slack).overlaps(&whole) {
+            return Cover::Outside;
+        }
+        let pad = 2.0 * self.rounding + slack;
+        let within = b.lo.x > lo[0] + slack
+            && b.hi.x < hi[0] - slack
+            && b.lo.y > lo[1] + slack
+            && b.hi.y < hi[1] - slack
+            && b.lo.z > *bottom + slack;
+        let h_lo = (raw_lo - pad).max(self.range.0 - 2.0 * self.rounding);
+        let h_hi = (raw_hi + pad).min(self.range.1 + 2.0 * self.rounding);
+        if !h_lo.is_finite() || !h_hi.is_finite() {
+            return Cover::Mixed;
+        }
+        if b.lo.z > h_hi {
+            return Cover::Outside;
+        }
+        if within && b.hi.z < h_lo { Cover::Inside } else { Cover::Mixed }
+    }
+
+    fn eval_height_group_box(
+        &self,
+        b_lo_x: f64,
+        b_hi_x: f64,
+        b_lo_y: f64,
+        b_hi_y: f64,
+        out: &mut Vec<Option<(f64, f64)>>,
+    ) -> bool {
+        let Some((g, _)) = &self.shared_group else {
+            return false;
+        };
+        if let Some(grid) = self.tile_grid()
+            && (b_hi_x - b_lo_x) >= 0.70 * grid.tile_w
+            && (b_hi_y - b_lo_y) >= 0.70 * grid.tile_h
+        {
+            return false;
+        }
+        g.eval_box_all(b_lo_x, b_hi_x, b_lo_y, b_hi_y, out);
+        true
     }
 }
 
@@ -2530,10 +3949,43 @@ impl Generator {
     /// When the recipe is out of bounds ([`Recipe::validate`]).
     pub fn new(recipe: &Recipe) -> Result<Self, VoxelError> {
         recipe.validate()?;
-        Ok(Self {
-            recipe_hash: recipe.hash(),
-            solids: recipe.layers.iter().map(|l| LayerSolid::new(l.clone(), recipe.seed)).collect(),
-        })
+        let mut solids: Vec<LayerSolid> =
+            recipe.layers.iter().map(|l| LayerSolid::new(l.clone(), recipe.seed)).collect();
+        let hf_indices: Vec<usize> = solids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s.layer, Layer::HeightField { .. }).then_some(i))
+            .collect();
+        if hf_indices.len() >= 2 {
+            let exprs: Vec<&Expr> = hf_indices
+                .iter()
+                .map(|&i| match &solids[i].layer {
+                    Layer::HeightField { height, .. } => height,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let (prog, roots) = CompiledExpr::compile_many(&exprs);
+            let members: Vec<SharedHeightMember> = hf_indices
+                .iter()
+                .zip(roots)
+                .map(|(&i, root_reg)| match &solids[i].layer {
+                    Layer::HeightField { lo, hi, bottom, .. } => {
+                        SharedHeightMember { lo: *lo, hi: *hi, bottom: *bottom, root_reg }
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+            let group = Arc::new(SharedHeightProgram {
+                group_id: NEXT_HEIGHT_GROUP.fetch_add(1, Ordering::Relaxed),
+                seed: recipe.seed,
+                prog,
+                members,
+            });
+            for (member_idx, &solid_idx) in hf_indices.iter().enumerate() {
+                solids[solid_idx].shared_group = Some((Arc::clone(&group), member_idx));
+            }
+        }
+        Ok(Self { recipe_hash: recipe.hash(), solids })
     }
 
     /// The recipe's hash.
@@ -2653,7 +4105,12 @@ impl Generator {
         }
         let k3 = u32::from(grid.supersample);
         let full = (k3 * k3 * k3) as u8;
+        let active_indices: Vec<usize> = (0..near.len()).collect();
+        let col_caches = (0..near.len()).map(|_| ColCache::Unknown).collect();
         let mut walk = GlobalChunkWalk {
+            near: &near,
+            col_caches,
+            shared_groups: Vec::new(),
             supersample: grid.supersample,
             full,
             sample_at,
@@ -2661,7 +4118,7 @@ impl Generator {
             work: 0,
             max_work: MAX_CHUNK_WORK,
         };
-        walk.visit(&near, 0, CHUNK_DEPTH)?;
+        walk.visit(&active_indices, 0, CHUNK_DEPTH)?;
         if walk.leaves.is_empty() {
             return Ok(None);
         }
@@ -2922,13 +4379,305 @@ fn classify_cell(
     Some((inside, best as u8))
 }
 
+#[derive(Clone, Copy)]
+struct HeightCellMip {
+    bot_min: f64,
+    bot_max: f64,
+    top_min: f64,
+    top_max: f64,
+    any_in: bool,
+    all_in: bool,
+}
+
+impl HeightCellMip {
+    const EMPTY: Self = Self {
+        bot_min: f64::INFINITY,
+        bot_max: f64::NEG_INFINITY,
+        top_min: f64::INFINITY,
+        top_max: f64::NEG_INFINITY,
+        any_in: false,
+        all_in: true,
+    };
+
+    fn merge(a: Self, b: Self) -> Self {
+        Self {
+            bot_min: a.bot_min.min(b.bot_min),
+            bot_max: a.bot_max.max(b.bot_max),
+            top_min: a.top_min.min(b.top_min),
+            top_max: a.top_max.max(b.top_max),
+            any_in: a.any_in || b.any_in,
+            all_in: a.all_in && b.all_in,
+        }
+    }
+
+    fn cover(&self, z_lo: f64, z_hi: f64) -> Cover {
+        if !self.any_in || z_lo > self.top_max || z_hi < self.bot_min {
+            Cover::Outside
+        } else if self.all_in && z_lo >= self.bot_max && z_hi <= self.top_min {
+            Cover::Inside
+        } else {
+            Cover::Mixed
+        }
+    }
+}
+
+struct HeightBlock8 {
+    cols: usize,
+    cols_data: Vec<(f64, f64)>,
+    m0: [HeightCellMip; 64],
+    m1: [HeightCellMip; 16],
+    m2: [HeightCellMip; 4],
+    m3: HeightCellMip,
+}
+
+impl HeightBlock8 {
+    fn from_cols(k: usize, cols: usize, cols_data: Vec<(f64, f64)>) -> Self {
+        let mut m0 = [HeightCellMip::EMPTY; 64];
+        for ly in 0..8usize {
+            for lx in 0..8usize {
+                let mut cell = HeightCellMip::EMPTY;
+                for b in 0..k {
+                    let row = (ly * k + b) * cols;
+                    for a in 0..k {
+                        let (bot, top) = cols_data[row + lx * k + a];
+                        if bot <= top {
+                            cell.any_in = true;
+                            cell.bot_min = cell.bot_min.min(bot);
+                            cell.bot_max = cell.bot_max.max(bot);
+                            cell.top_min = cell.top_min.min(top);
+                            cell.top_max = cell.top_max.max(top);
+                        } else {
+                            cell.all_in = false;
+                        }
+                    }
+                }
+                m0[ly * 8 + lx] = cell;
+            }
+        }
+        let mut m1 = [HeightCellMip::EMPTY; 16];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let r0 = (2 * y) * 8 + 2 * x;
+                let r1 = (2 * y + 1) * 8 + 2 * x;
+                m1[y * 4 + x] = HeightCellMip::merge(
+                    HeightCellMip::merge(m0[r0], m0[r0 + 1]),
+                    HeightCellMip::merge(m0[r1], m0[r1 + 1]),
+                );
+            }
+        }
+        let mut m2 = [HeightCellMip::EMPTY; 4];
+        for y in 0..2usize {
+            for x in 0..2usize {
+                let r0 = (2 * y) * 4 + 2 * x;
+                let r1 = (2 * y + 1) * 4 + 2 * x;
+                m2[y * 2 + x] = HeightCellMip::merge(
+                    HeightCellMip::merge(m1[r0], m1[r0 + 1]),
+                    HeightCellMip::merge(m1[r1], m1[r1 + 1]),
+                );
+            }
+        }
+        let m3 = HeightCellMip::merge(HeightCellMip::merge(m2[0], m2[1]), HeightCellMip::merge(m2[2], m2[3]));
+        Self { cols, cols_data, m0, m1, m2, m3 }
+    }
+
+    fn try_build(
+        solid: &dyn Solid,
+        supersample: u8,
+        bx: usize,
+        by: usize,
+        sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    ) -> Option<Self> {
+        let x0 = (bx * 8) as u32;
+        let y0 = (by * 8) as u32;
+        let p0 = sample_at([x0, y0, 0], [0, 0, 0]);
+        let first = solid.height_at(p0.x, p0.y)?;
+        let k = usize::from(supersample);
+        let cols = 8 * k;
+        let mut cols_data = Vec::with_capacity(cols * cols);
+        for ly in 0..8usize {
+            let cy = y0 + ly as u32;
+            for b in 0..k {
+                for lx in 0..8usize {
+                    let cx = x0 + lx as u32;
+                    for a in 0..k {
+                        if ly == 0 && b == 0 && lx == 0 && a == 0 {
+                            cols_data.push(first);
+                        } else {
+                            let p = sample_at([cx, cy, 0], [a as u32, b as u32, 0]);
+                            cols_data.push(solid.height_at(p.x, p.y).expect("height_at consistent"));
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self::from_cols(k, cols, cols_data))
+    }
+
+    #[inline]
+    fn cover(&self, level: u8, corner: [u32; 3], z_lo: f64, z_hi: f64) -> Cover {
+        match level {
+            3 => self.m3.cover(z_lo, z_hi),
+            2 => {
+                let lx = ((corner[0] & 7) >> 2) as usize;
+                let ly = ((corner[1] & 7) >> 2) as usize;
+                self.m2[ly * 2 + lx].cover(z_lo, z_hi)
+            }
+            1 => {
+                let lx = ((corner[0] & 7) >> 1) as usize;
+                let ly = ((corner[1] & 7) >> 1) as usize;
+                self.m1[ly * 4 + lx].cover(z_lo, z_hi)
+            }
+            _ => {
+                let lx = (corner[0] & 7) as usize;
+                let ly = (corner[1] & 7) as usize;
+                self.m0[ly * 8 + lx].cover(z_lo, z_hi)
+            }
+        }
+    }
+}
+
+struct HeightChunkGrid {
+    blocks: Vec<Option<HeightBlock8>>,
+}
+
+impl HeightChunkGrid {
+    fn new() -> Self {
+        Self { blocks: (0..16).map(|_| None).collect() }
+    }
+}
+
+enum ColCache {
+    Unknown,
+    None,
+    Grid(HeightChunkGrid),
+}
+
+fn classify_cell_cached(
+    near: &[Piece<'_>],
+    col_caches: &mut [ColCache],
+    active: &[usize],
+    supersample: u8,
+    cell: [u32; 3],
+    sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    work: &mut u64,
+) -> Option<(u8, u8)> {
+    let k = usize::from(supersample);
+    let b_idx = ((cell[1] >> 3) as usize) * 4 + ((cell[0] >> 3) as usize);
+    let lx = (cell[0] & 7) as usize;
+    let ly = (cell[1] & 7) as usize;
+    let mut per = [0u16; MAX_MATERIALS + 1];
+    let mut inside = 0u8;
+    for c in 0..k {
+        for b in 0..k {
+            let row_in_block = ly * k + b;
+            for a in 0..k {
+                let point = sample_at(cell, [a as u32, b as u32, c as u32]);
+                for &idx in active {
+                    *work += 1;
+                    let piece = &near[idx];
+                    let hit = match &col_caches[idx] {
+                        ColCache::None | ColCache::Unknown => piece.solid.contains(point),
+                        ColCache::Grid(grid) => match &grid.blocks[b_idx] {
+                            Some(block) => {
+                                let (bot, top) = block.cols_data[row_in_block * block.cols + lx * k + a];
+                                point.z >= bot && point.z <= top
+                            }
+                            None => piece.solid.contains(point),
+                        },
+                    };
+                    if hit {
+                        per[usize::from(piece.material)] += 1;
+                        inside += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if inside == 0 {
+        return None;
+    }
+    let mut best = 0usize;
+    for m in 1..per.len() {
+        if per[m] > per[best] {
+            best = m;
+        }
+    }
+    Some((inside, best as u8))
+}
+
+struct SharedChunkCols {
+    cols: usize,
+    by_member: Vec<Option<Vec<(f64, f64)>>>,
+}
+
+struct SharedChunkGrid {
+    group: u64,
+    blocks: Vec<Option<SharedChunkCols>>,
+}
+
 struct GlobalChunkWalk<'a, F> {
+    near: &'a [Piece<'a>],
+    col_caches: Vec<ColCache>,
+    shared_groups: Vec<SharedChunkGrid>,
     supersample: u8,
     full: u8,
     sample_at: &'a F,
     leaves: Vec<Leaf>,
     work: u64,
     max_work: u64,
+}
+
+fn build_height_block8(
+    solid: &dyn Solid,
+    shared_groups: &mut Vec<SharedChunkGrid>,
+    supersample: u8,
+    bx: usize,
+    by: usize,
+    sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+) -> Option<HeightBlock8> {
+    let Some(gk) = solid.height_group() else {
+        return HeightBlock8::try_build(solid, supersample, bx, by, sample_at);
+    };
+    let b_idx = by * 4 + bx;
+    let g_idx = if let Some(pos) = shared_groups.iter().position(|g| g.group == gk.group) {
+        pos
+    } else {
+        shared_groups.push(SharedChunkGrid { group: gk.group, blocks: (0..16).map(|_| None).collect() });
+        shared_groups.len() - 1
+    };
+    let slot = &mut shared_groups[g_idx].blocks[b_idx];
+    if slot.is_none() {
+        let k = usize::from(supersample);
+        let cols = 8 * k;
+        let n_cols = cols * cols;
+        let mut by_member: Vec<Vec<(f64, f64)>> = (0..gk.count).map(|_| Vec::with_capacity(n_cols)).collect();
+        let mut row_out = Vec::with_capacity(gk.count);
+        let x0 = (bx * 8) as u32;
+        let y0 = (by * 8) as u32;
+        for ly in 0..8usize {
+            let cy = y0 + ly as u32;
+            for b in 0..k {
+                for lx in 0..8usize {
+                    let cx = x0 + lx as u32;
+                    for a in 0..k {
+                        let p = sample_at([cx, cy, 0], [a as u32, b as u32, 0]);
+                        solid.eval_height_group(p.x, p.y, &mut row_out);
+                        for (dst, &val) in by_member.iter_mut().zip(&row_out) {
+                            dst.push(val);
+                        }
+                    }
+                }
+            }
+        }
+        *slot = Some(SharedChunkCols { cols, by_member: by_member.into_iter().map(Some).collect() });
+    }
+    let shared = slot.as_mut()?;
+    if let Some(cols_data) = shared.by_member.get_mut(gk.member).and_then(Option::take) {
+        Some(HeightBlock8::from_cols(usize::from(supersample), shared.cols, cols_data))
+    } else {
+        HeightBlock8::try_build(solid, supersample, bx, by, sample_at)
+    }
 }
 
 impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
@@ -2943,21 +4692,73 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
         Ok(())
     }
 
-    fn visit(&mut self, pieces: &[Piece<'_>], key: u32, level: u8) -> Result<(), VoxelError> {
+    fn visit(&mut self, active_indices: &[usize], key: u32, level: u8) -> Result<(), VoxelError> {
         let corner = decode(key);
         let side = 1u32 << level;
         let boxed = sample_box_by(self.supersample, corner, side, self.sample_at);
-        let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
+        let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
+        for &idx in active_indices {
             self.work += 1;
-            match piece.solid.cover(&boxed) {
-                Cover::Outside => {}
-                Cover::Inside if active.is_empty() => {
-                    self.spend()?;
-                    self.leaves.push(Leaf { key, level, count: self.full, material: piece.material });
-                    return Ok(());
+            let piece = &self.near[idx];
+            let cover = if level <= 3 {
+                let bx = (corner[0] >> 3) as usize;
+                let by = (corner[1] >> 3) as usize;
+                let b_idx = by * 4 + bx;
+                match &mut self.col_caches[idx] {
+                    ColCache::None => piece.solid.cover(&boxed),
+                    ColCache::Grid(grid) => {
+                        if let Some(block) = &grid.blocks[b_idx] {
+                            block.cover(level, corner, boxed.lo.z, boxed.hi.z)
+                        } else {
+                            let block = build_height_block8(
+                                piece.solid,
+                                &mut self.shared_groups,
+                                self.supersample,
+                                bx,
+                                by,
+                                self.sample_at,
+                            )
+                            .expect("height_at consistent");
+                            let c = block.cover(level, corner, boxed.lo.z, boxed.hi.z);
+                            grid.blocks[b_idx] = Some(block);
+                            c
+                        }
+                    }
+                    ColCache::Unknown => {
+                        if let Some(block) = build_height_block8(
+                            piece.solid,
+                            &mut self.shared_groups,
+                            self.supersample,
+                            bx,
+                            by,
+                            self.sample_at,
+                        ) {
+                            let c = block.cover(level, corner, boxed.lo.z, boxed.hi.z);
+                            let mut grid = HeightChunkGrid::new();
+                            grid.blocks[b_idx] = Some(block);
+                            self.col_caches[idx] = ColCache::Grid(grid);
+                            c
+                        } else {
+                            self.col_caches[idx] = ColCache::None;
+                            piece.solid.cover(&boxed)
+                        }
+                    }
                 }
-                _ => active.push(*piece),
+            } else {
+                piece.solid.cover(&boxed)
+            };
+            match cover {
+                Cover::Outside => {}
+                Cover::Inside => {
+                    if active.is_empty() {
+                        self.spend()?;
+                        self.leaves.push(Leaf { key, level, count: self.full, material: piece.material });
+                        return Ok(());
+                    }
+                    active.push(idx);
+                    break;
+                }
+                Cover::Mixed => active.push(idx),
             }
         }
         self.spend()?;
@@ -2965,7 +4766,15 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
             return Ok(());
         }
         if level == 0 {
-            let found = classify_cell(&active, self.supersample, corner, self.sample_at, &mut self.work);
+            let found = classify_cell_cached(
+                self.near,
+                &mut self.col_caches,
+                &active,
+                self.supersample,
+                corner,
+                self.sample_at,
+                &mut self.work,
+            );
             self.spend()?;
             if let Some((count, material)) = found {
                 self.leaves.push(Leaf { key, level, count, material });

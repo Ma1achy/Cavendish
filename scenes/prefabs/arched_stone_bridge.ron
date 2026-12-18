@@ -1,0 +1,317 @@
+(
+    description: "24 m arched stone river bridge with deep foundation piers, main semicircular cut-stone river arch, 2 flanking flood-arches, triangular cutwaters, cambered cobbled roadway, masonry parapets, and 4 bracket lamp-posts with swaying lanterns.",
+    parts: [
+        // Deep solid masonry foundation mass (z = -4.5..2.8)
+        Cuboid(
+            min: (-2.9, -12.0, -4.5),
+            max: (2.9, 12.0, 2.8),
+            material: "stone",
+        ),
+        // Cambered stone spandrel upper mass (z_top = 3.8 crest tapering to 2.8 abutments)
+        Cuboid(
+            min: (-2.9, -2.8, 2.5),
+            max: (2.9, 2.8, 3.8),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (0.0, -4.9, 2.98),
+            size: (5.8, 5.2, 1.3),
+            rot_deg: (3.85, 0.0, 0.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (0.0, -9.55, 2.57),
+            size: (5.8, 5.1, 1.2),
+            rot_deg: (7.7, 0.0, 0.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (0.0, 4.9, 2.98),
+            size: (5.8, 5.2, 1.3),
+            rot_deg: (-3.85, 0.0, 0.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (0.0, 9.55, 2.57),
+            size: (5.8, 5.1, 1.2),
+            rot_deg: (-7.7, 0.0, 0.0),
+            material: "stone",
+        ),
+
+        // Triangular stone cutwater piers on upstream/downstream flanks (y = +-5.85)
+        RotatedBox(
+            centre: (-3.0, -5.85, -1.1),
+            size: (1.15, 1.15, 6.8),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (3.0, -5.85, -1.1),
+            size: (1.15, 1.15, 6.8),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (-3.0, 5.85, -1.1),
+            size: (1.15, 1.15, 6.8),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "stone",
+        ),
+        RotatedBox(
+            centre: (3.0, 5.85, -1.1),
+            size: (1.15, 1.15, 6.8),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "stone",
+        ),
+        // Cutwater sloped dark-stone caps
+        RotatedBox(
+            centre: (-3.0, -5.85, 2.48),
+            size: (1.28, 1.28, 0.44),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (3.0, -5.85, 2.48),
+            size: (1.28, 1.28, 0.44),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (-3.0, 5.85, 2.48),
+            size: (1.28, 1.28, 0.44),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (3.0, 5.85, 2.48),
+            size: (1.28, 1.28, 0.44),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "dark-stone",
+        ),
+
+        // Cut-stone voussoir arch rings (carved from within by the arch cutouts below)
+        Cylinder(
+            p0: (-2.96, 0.0, -2.15),
+            p1: (2.96, 0.0, -2.15),
+            r0: 5.95,
+            r1: 5.95,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (-2.95, -8.7, 0.15),
+            p1: (2.95, -8.7, 0.15),
+            r0: 2.85,
+            r1: 2.85,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (-2.95, 8.7, 0.15),
+            p1: (2.95, 8.7, 0.15),
+            r0: 2.85,
+            r1: 2.85,
+            material: "dark-stone",
+        ),
+
+        // Main hollow semicircular river arch (r = 5.4 m) and vertical riverbed channel
+        Cylinder(
+            p0: (-3.15, 0.0, -2.15),
+            p1: (3.15, 0.0, -2.15),
+            r0: 5.4,
+            r1: 5.4,
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.15, -5.4, -4.6),
+            max: (3.15, 5.4, -2.15),
+            material: "stone",
+            cutout: true,
+        ),
+        // 2 smaller side flood-arches (r = 2.4 m) with vertical floodplain sills
+        Cylinder(
+            p0: (-3.15, -8.7, 0.15),
+            p1: (3.15, -8.7, 0.15),
+            r0: 2.4,
+            r1: 2.4,
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.15, -11.1, -1.5),
+            max: (3.15, -6.3, 0.15),
+            material: "stone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-3.15, 8.7, 0.15),
+            p1: (3.15, 8.7, 0.15),
+            r0: 2.4,
+            r1: 2.4,
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.15, 6.3, -1.5),
+            max: (3.15, 11.1, 0.15),
+            material: "stone",
+            cutout: true,
+        ),
+
+        // Cambered cobbled road surface (dark-stone)
+        Cuboid(
+            min: (-2.38, -2.8, 3.4),
+            max: (2.38, 2.8, 3.86),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (0.0, -4.9, 3.46),
+            size: (4.76, 5.2, 0.46),
+            rot_deg: (3.85, 0.0, 0.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (0.0, -9.55, 3.0),
+            size: (4.76, 5.1, 0.46),
+            rot_deg: (7.7, 0.0, 0.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (0.0, 4.9, 3.46),
+            size: (4.76, 5.2, 0.46),
+            rot_deg: (-3.85, 0.0, 0.0),
+            material: "dark-stone",
+        ),
+        RotatedBox(
+            centre: (0.0, 9.55, 3.0),
+            size: (4.76, 5.1, 0.46),
+            rot_deg: (-7.7, 0.0, 0.0),
+            material: "dark-stone",
+        ),
+
+        // Low masonry side parapets (0.5 m thick x 1.05 m high)
+        Cuboid(min: (-2.9, -2.8, 3.75), max: (-2.4, 2.8, 4.85), material: "stone"),
+        RotatedBox(centre: (-2.65, -4.9, 4.13), size: (0.5, 5.2, 1.1), rot_deg: (3.85, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.65, -9.55, 3.67), size: (0.5, 5.1, 1.1), rot_deg: (7.7, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.65, 4.9, 4.13), size: (0.5, 5.2, 1.1), rot_deg: (-3.85, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.65, 9.55, 3.67), size: (0.5, 5.1, 1.1), rot_deg: (-7.7, 0.0, 0.0), material: "stone"),
+
+        Cuboid(min: (2.4, -2.8, 3.75), max: (2.9, 2.8, 4.85), material: "stone"),
+        RotatedBox(centre: (2.65, -4.9, 4.13), size: (0.5, 5.2, 1.1), rot_deg: (3.85, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.65, -9.55, 3.67), size: (0.5, 5.1, 1.1), rot_deg: (7.7, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.65, 4.9, 4.13), size: (0.5, 5.2, 1.1), rot_deg: (-3.85, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.65, 9.55, 3.67), size: (0.5, 5.1, 1.1), rot_deg: (-7.7, 0.0, 0.0), material: "stone"),
+
+        // Parapet abutment and midspan stone coping piers
+        Cuboid(min: (-3.0, -12.0, 2.7), max: (-2.35, -11.35, 4.15), material: "dark-stone"),
+        Cuboid(min: (2.35, -12.0, 2.7), max: (3.0, -11.35, 4.15), material: "dark-stone"),
+        Cuboid(min: (-3.0, -0.35, 3.75), max: (-2.35, 0.35, 5.05), material: "dark-stone"),
+        Cuboid(min: (2.35, -0.35, 3.75), max: (3.0, 0.35, 5.05), material: "dark-stone"),
+        Cuboid(min: (-3.0, 11.35, 2.7), max: (-2.35, 12.0, 4.15), material: "dark-stone"),
+        Cuboid(min: (2.35, 11.35, 2.7), max: (3.0, 12.0, 4.15), material: "dark-stone"),
+
+        // 4 timber bracket lamp-posts on parapets with hanging chain lanterns
+        // 1. South-West (-2.65, -4.2)
+        Cuboid(min: (-2.84, -4.39, 4.6), max: (-2.46, -4.01, 7.05), material: "dark-timber"),
+        Cuboid(min: (-2.65, -4.38, 6.7), max: (-1.7, -4.02, 7.05), material: "timber"),
+        Cylinder(
+            p0: (-1.85, -4.2, 6.72),
+            p1: (-1.85, -4.2, 6.2),
+            r0: 0.1,
+            r1: 0.1,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-1.85, -4.2, 6.14),
+            p1: (-1.85, -4.2, 6.32),
+            r0: 0.24,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-2.05, -4.4, 5.74),
+            max: (-1.65, -4.0, 6.16),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+
+        // 2. South-East (+2.65, -4.2)
+        Cuboid(min: (2.46, -4.39, 4.6), max: (2.84, -4.01, 7.05), material: "dark-timber"),
+        Cuboid(min: (1.7, -4.38, 6.7), max: (2.65, -4.02, 7.05), material: "timber"),
+        Cylinder(
+            p0: (1.85, -4.2, 6.72),
+            p1: (1.85, -4.2, 6.2),
+            r0: 0.1,
+            r1: 0.1,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (1.85, -4.2, 6.14),
+            p1: (1.85, -4.2, 6.32),
+            r0: 0.24,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (1.65, -4.4, 5.74),
+            max: (2.05, -4.0, 6.16),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+
+        // 3. North-West (-2.65, +4.2)
+        Cuboid(min: (-2.84, 4.01, 4.6), max: (-2.46, 4.39, 7.05), material: "dark-timber"),
+        Cuboid(min: (-2.65, 4.02, 6.7), max: (-1.7, 4.38, 7.05), material: "timber"),
+        Cylinder(
+            p0: (-1.85, 4.2, 6.72),
+            p1: (-1.85, 4.2, 6.2),
+            r0: 0.1,
+            r1: 0.1,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-1.85, 4.2, 6.14),
+            p1: (-1.85, 4.2, 6.32),
+            r0: 0.24,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-2.05, 4.0, 5.74),
+            max: (-1.65, 4.4, 6.16),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+
+        // 4. North-East (+2.65, +4.2)
+        Cuboid(min: (2.46, 4.01, 4.6), max: (2.84, 4.39, 7.05), material: "dark-timber"),
+        Cuboid(min: (1.7, 4.02, 6.7), max: (2.65, 4.38, 7.05), material: "timber"),
+        Cylinder(
+            p0: (1.85, 4.2, 6.72),
+            p1: (1.85, 4.2, 6.2),
+            r0: 0.1,
+            r1: 0.1,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (1.85, 4.2, 6.14),
+            p1: (1.85, 4.2, 6.32),
+            r0: 0.24,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (1.65, 4.0, 5.74),
+            max: (2.05, 4.4, 6.16),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 6.72, length_m: 1.0, rigid_bob: true)),
+        ),
+    ],
+)

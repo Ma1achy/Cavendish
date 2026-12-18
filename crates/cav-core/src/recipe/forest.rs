@@ -5,12 +5,14 @@
 //! and zero platform transcendentals (only IEEE-754 `+ − × ÷ √ floor ceil abs min max clamp`,
 //! [`crate::trig::sin_cos_turns`], [`crate::cadence::keyed`], and [`crate::density::hash3`]).
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::Vec3;
 use crate::cadence::{STREAM_FOREST, keyed, unit};
 use crate::density::{fade, hash3};
-use crate::recipe::Expr;
+use crate::recipe::{CompiledExpr, Expr};
 use crate::trig::sin_cos_turns;
 use crate::voxel::Aabb;
 use crate::voxel::shape::Cover;
@@ -511,12 +513,16 @@ pub(crate) enum FoliageTone {
     Tip,
 }
 
+static NEXT_FOREST_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Precomputed forest evaluator stored inside [`super::LayerSolid`] (for bounds/cover/contains).
 #[derive(Clone, Debug)]
 pub(crate) struct ForestEvaluator {
+    forest_id: u64,
     lo: [f64; 2],
     hi: [f64; 2],
     surface: Expr,
+    surface_compiled: Arc<CompiledExpr>,
     density_per_ha: f64,
     min_elevation: f64,
     max_elevation: f64,
@@ -641,6 +647,7 @@ struct TreeCache {
     nx: usize,
     ny: usize,
     tiles: Vec<Vec<usize>>,
+    tile_z: Vec<(f64, f64)>,
 }
 
 fn union_box(min: &mut [f64; 3], max: &mut [f64; 3], lo: [f64; 3], hi: [f64; 3]) {
@@ -1073,6 +1080,7 @@ impl TreeCache {
                 nx: 0,
                 ny: 0,
                 tiles: Vec::new(),
+                tile_z: Vec::new(),
             });
         }
 
@@ -1082,12 +1090,15 @@ impl TreeCache {
         let nx = (((world_max_x - world_min_x) * inv_tile).floor() as usize + 1).max(1);
         let ny = (((world_max_y - world_min_y) * inv_tile).floor() as usize + 1).max(1);
         let mut tiles = vec![Vec::new(); nx * ny];
+        let mut tile_z = vec![(f64::INFINITY, f64::NEG_INFINITY); nx * ny];
 
         for (idx, t) in trees.iter().enumerate() {
             let min_x = t.tx + t.wood_min[0].min(t.foliage_min[0]);
             let min_y = t.ty + t.wood_min[1].min(t.foliage_min[1]);
             let max_x = t.tx + t.wood_max[0].max(t.foliage_max[0]);
             let max_y = t.ty + t.wood_max[1].max(t.foliage_max[1]);
+            let min_z = t.z_ground + t.wood_min[2].min(t.foliage_min[2]);
+            let max_z = t.z_ground + t.wood_max[2].max(t.foliage_max[2]);
             let tx0 =
                 (((min_x - world_min_x) * inv_tile).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let tx1 =
@@ -1098,12 +1109,15 @@ impl TreeCache {
                 (((max_y - world_min_y) * inv_tile).floor() as isize).clamp(0, ny as isize - 1) as usize;
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    tiles[ty * nx + tx].push(idx);
+                    let slot = ty * nx + tx;
+                    tiles[slot].push(idx);
+                    tile_z[slot].0 = tile_z[slot].0.min(min_z);
+                    tile_z[slot].1 = tile_z[slot].1.max(max_z);
                 }
             }
         }
 
-        Some(Self { trees, origin_x: world_min_x, origin_y: world_min_y, inv_tile, nx, ny, tiles })
+        Some(Self { trees, origin_x: world_min_x, origin_y: world_min_y, inv_tile, nx, ny, tiles, tile_z })
     }
 
     #[inline]
@@ -1195,10 +1209,13 @@ impl ForestEvaluator {
                 max_h = max_h.max(h + pad);
             }
         }
+        let surface_compiled = Arc::new(surface.compile());
         Self {
+            forest_id: NEXT_FOREST_ID.fetch_add(1, Ordering::Relaxed),
             lo,
             hi,
             surface,
+            surface_compiled,
             density_per_ha,
             min_elevation,
             max_elevation,
@@ -1217,6 +1234,11 @@ impl ForestEvaluator {
             has_valid_z,
             cache: Arc::new(OnceLock::new()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn forest_id(&self) -> u64 {
+        self.forest_id
     }
 
     #[inline]
@@ -1291,15 +1313,15 @@ impl ForestEvaluator {
 
     /// Evaluates ground elevation and slope for a candidate that passed horizontal proximity.
     fn place_on_surface(&self, cand: &mut TreeInstance) -> bool {
-        let z = self.surface.eval(cand.tx, cand.ty, self.surface_seed);
+        let z = self.surface_compiled.eval(cand.tx, cand.ty, self.surface_seed);
         if z < self.min_elevation || z > self.max_elevation {
             return false;
         }
         let h = 0.5;
-        let dz_dx = self.surface.eval(cand.tx + h, cand.ty, self.surface_seed)
-            - self.surface.eval(cand.tx - h, cand.ty, self.surface_seed);
-        let dz_dy = self.surface.eval(cand.tx, cand.ty + h, self.surface_seed)
-            - self.surface.eval(cand.tx, cand.ty - h, self.surface_seed);
+        let dz_dx = self.surface_compiled.eval(cand.tx + h, cand.ty, self.surface_seed)
+            - self.surface_compiled.eval(cand.tx - h, cand.ty, self.surface_seed);
+        let dz_dy = self.surface_compiled.eval(cand.tx, cand.ty + h, self.surface_seed)
+            - self.surface_compiled.eval(cand.tx, cand.ty - h, self.surface_seed);
         let slope = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt();
         if slope > self.max_slope {
             return false;
@@ -1349,6 +1371,23 @@ impl ForestEvaluator {
         if !self.has_valid_z || p.z < self.z_base_lo - ROOT_EMBED_M || p.z > self.z_base_hi + self.max_h {
             return None;
         }
+        thread_local! {
+            static TONE_CACHE: Cell<(u64, [u64; 3], Option<FoliageTone>)> =
+                const { Cell::new((0, [0; 3], None)) };
+        }
+        let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        if let Some(hit) = TONE_CACHE.with(|c| {
+            let (id, kbits, val) = c.get();
+            (id == self.forest_id && kbits == bits).then_some(val)
+        }) {
+            return hit;
+        }
+        let res = self.foliage_tone_at_uncached(p);
+        TONE_CACHE.with(|c| c.set((self.forest_id, bits, res)));
+        res
+    }
+
+    fn foliage_tone_at_uncached(&self, p: Vec3) -> Option<FoliageTone> {
         if let Some(cache) = self.cached() {
             let tile = cache.tile_at(p.x, p.y)?;
             let mut best: Option<FoliageTone> = None;
@@ -1452,15 +1491,52 @@ impl ForestEvaluator {
         self.contains_wood(p) || self.contains_foliage(p)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn cover(&self, b: &Aabb) -> Cover {
+        self.cover_part(b, None)
+    }
+
+    pub(crate) fn cover_wood(&self, b: &Aabb) -> Cover {
+        self.cover_part(b, Some(true))
+    }
+
+    pub(crate) fn cover_foliage(&self, b: &Aabb) -> Cover {
+        thread_local! {
+            static FOLIAGE_COVER_CACHE: Cell<(u64, [u64; 6], Cover)> =
+                const { Cell::new((0, [0; 6], Cover::Outside)) };
+        }
+        let bits = [
+            b.lo.x.to_bits(),
+            b.lo.y.to_bits(),
+            b.lo.z.to_bits(),
+            b.hi.x.to_bits(),
+            b.hi.y.to_bits(),
+            b.hi.z.to_bits(),
+        ];
+        if let Some(hit) = FOLIAGE_COVER_CACHE.with(|c| {
+            let (id, kbits, val) = c.get();
+            (id == self.forest_id && kbits == bits).then_some(val)
+        }) {
+            return hit;
+        }
+        let res = self.cover_part(b, Some(false));
+        FOLIAGE_COVER_CACHE.with(|c| c.set((self.forest_id, bits, res)));
+        res
+    }
+
+    fn cover_part(&self, b: &Aabb, wood_only: Option<bool>) -> Cover {
         if !self.has_valid_z || !b.overlaps(&self.bounds()) {
             return Cover::Outside;
         }
-        if b.hi.x - b.lo.x > 64.0 || b.hi.y - b.lo.y > 64.0 {
-            return Cover::Mixed;
-        }
         if let Some(cache) = self.cached() {
             if cache.trees.is_empty() {
+                return Cover::Outside;
+            }
+            if b.hi.x < cache.origin_x
+                || b.hi.y < cache.origin_y
+                || b.lo.x > cache.origin_x + cache.nx as f64 / cache.inv_tile
+                || b.lo.y > cache.origin_y + cache.ny as f64 / cache.inv_tile
+            {
                 return Cover::Outside;
             }
             let tx0 = (((b.lo.x - cache.origin_x) * cache.inv_tile).floor() as isize)
@@ -1471,36 +1547,114 @@ impl ForestEvaluator {
                 .clamp(0, cache.ny as isize - 1) as usize;
             let ty1 = (((b.hi.y - cache.origin_y) * cache.inv_tile).floor() as isize)
                 .clamp(0, cache.ny as isize - 1) as usize;
-            if b.hi.x < cache.origin_x
-                || b.hi.y < cache.origin_y
-                || b.lo.x > cache.origin_x + cache.nx as f64 / cache.inv_tile
-                || b.lo.y > cache.origin_y + cache.ny as f64 / cache.inv_tile
-            {
-                return Cover::Outside;
-            }
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    for &idx in &cache.tiles[ty * cache.nx + tx] {
+                    let slot = ty * cache.nx + tx;
+                    let (tz_lo, tz_hi) = cache.tile_z[slot];
+                    if b.hi.z < tz_lo || b.lo.z > tz_hi {
+                        continue;
+                    }
+                    for &idx in &cache.tiles[slot] {
                         let t = &cache.trees[idx];
-                        let min_x = t.tx + t.wood_min[0].min(t.foliage_min[0]);
-                        let min_y = t.ty + t.wood_min[1].min(t.foliage_min[1]);
-                        let max_x = t.tx + t.wood_max[0].max(t.foliage_max[0]);
-                        let max_y = t.ty + t.wood_max[1].max(t.foliage_max[1]);
-                        let min_z = t.z_ground + t.wood_min[2].min(t.foliage_min[2]);
-                        let max_z = t.z_ground + t.wood_max[2].max(t.foliage_max[2]);
-                        if b.hi.x >= min_x
+                        let (pmin, pmax) = match wood_only {
+                            Some(true) => (t.wood_min, t.wood_max),
+                            Some(false) => (t.foliage_min, t.foliage_max),
+                            None => (
+                                [
+                                    t.wood_min[0].min(t.foliage_min[0]),
+                                    t.wood_min[1].min(t.foliage_min[1]),
+                                    t.wood_min[2].min(t.foliage_min[2]),
+                                ],
+                                [
+                                    t.wood_max[0].max(t.foliage_max[0]),
+                                    t.wood_max[1].max(t.foliage_max[1]),
+                                    t.wood_max[2].max(t.foliage_max[2]),
+                                ],
+                            ),
+                        };
+                        let min_x = t.tx + pmin[0];
+                        let min_y = t.ty + pmin[1];
+                        let min_z = t.z_ground + pmin[2];
+                        let max_x = t.tx + pmax[0];
+                        let max_y = t.ty + pmax[1];
+                        let max_z = t.z_ground + pmax[2];
+                        if !(min_x <= max_x
+                            && min_y <= max_y
+                            && min_z <= max_z
+                            && b.hi.x >= min_x
                             && b.lo.x <= max_x
                             && b.hi.y >= min_y
                             && b.lo.y <= max_y
                             && b.hi.z >= min_z
-                            && b.lo.z <= max_z
+                            && b.lo.z <= max_z)
                         {
-                            return Cover::Mixed;
+                            continue;
+                        }
+                        let lmin = [b.lo.x - t.tx, b.lo.y - t.ty, b.lo.z - t.z_ground];
+                        let lmax = [b.hi.x - t.tx, b.hi.y - t.ty, b.hi.z - t.z_ground];
+                        if wood_only != Some(false) {
+                            let wmin = [lmin[0] - 1.0e-11, lmin[1] - 1.0e-11, lmin[2] - 1.0e-11];
+                            let wmax = [lmax[0] + 1.0e-11, lmax[1] + 1.0e-11, lmax[2] + 1.0e-11];
+                            if lmax[2] >= -ROOT_EMBED_M && lmin[2] <= 1.35 {
+                                for cap in &t.buttresses[..t.buttress_count] {
+                                    if box_overlaps(wmin, wmax, cap.min, cap.max) {
+                                        return Cover::Mixed;
+                                    }
+                                }
+                            }
+                            for cap in &t.stem {
+                                if box_overlaps(wmin, wmax, cap.min, cap.max) {
+                                    return Cover::Mixed;
+                                }
+                            }
+                            if lmax[2] >= 0.0 && lmin[2] <= t.height + 0.5 {
+                                for cap in &t.branch_wood {
+                                    if box_overlaps(wmin, wmax, cap.min, cap.max) {
+                                        return Cover::Mixed;
+                                    }
+                                }
+                            }
+                        }
+                        if wood_only != Some(true) {
+                            let cx = if lmin[0] > 0.0 {
+                                lmin[0]
+                            } else if lmax[0] < 0.0 {
+                                -lmax[0]
+                            } else {
+                                0.0
+                            };
+                            let cy = if lmin[1] > 0.0 {
+                                lmin[1]
+                            } else if lmax[1] < 0.0 {
+                                -lmax[1]
+                            } else {
+                                0.0
+                            };
+                            if cx * cx + cy * cy <= t.max_r * t.max_r + 1.0e-9 {
+                                let max_lim2 = (1.0 + t.amp) * (1.0 + t.amp) + 1.0e-6;
+                                for bough in &t.apex_boughs[..t.apex_count] {
+                                    if bough_overlaps_box(lmin, lmax, bough.c, bough.r, max_lim2) {
+                                        return Cover::Mixed;
+                                    }
+                                }
+                                for br in &t.branch_boughs {
+                                    if box_overlaps(lmin, lmax, br.min, br.max) {
+                                        for bough in &t.boughs[br.start..br.start + br.len] {
+                                            if bough_overlaps_box(lmin, lmax, bough.c, bough.r, max_lim2) {
+                                                return Cover::Mixed;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             return Cover::Outside;
+        }
+        if b.hi.x - b.lo.x > 64.0 || b.hi.y - b.lo.y > 64.0 {
+            return Cover::Mixed;
         }
         let (i0, i1) = self.cell_range(b.lo.x, b.hi.x, self.lo[0], self.hi[0]);
         let (j0, j1) = self.cell_range(b.lo.y, b.hi.y, self.lo[1], self.hi[1]);
@@ -1564,6 +1718,42 @@ impl ForestEvaluator {
         }
         out
     }
+}
+
+#[inline]
+fn box_overlaps(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
+    a_max[0] >= b_min[0]
+        && a_min[0] <= b_max[0]
+        && a_max[1] >= b_min[1]
+        && a_min[1] <= b_max[1]
+        && a_max[2] >= b_min[2]
+        && a_min[2] <= b_max[2]
+}
+
+#[inline]
+fn bough_overlaps_box(lmin: [f64; 3], lmax: [f64; 3], c: [f64; 3], r: [f64; 3], max_lim2: f64) -> bool {
+    let dx = if lmin[0] > c[0] {
+        (lmin[0] - c[0]) / r[0]
+    } else if lmax[0] < c[0] {
+        (c[0] - lmax[0]) / r[0]
+    } else {
+        0.0
+    };
+    let dy = if lmin[1] > c[1] {
+        (lmin[1] - c[1]) / r[1]
+    } else if lmax[1] < c[1] {
+        (c[1] - lmax[1]) / r[1]
+    } else {
+        0.0
+    };
+    let dz = if lmin[2] > c[2] {
+        (lmin[2] - c[2]) / r[2]
+    } else if lmax[2] < c[2] {
+        (c[2] - lmax[2]) / r[2]
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz <= max_lim2
 }
 
 fn pick_species(species: &[ForestSpecies], u: f64) -> Option<ForestSpecies> {
