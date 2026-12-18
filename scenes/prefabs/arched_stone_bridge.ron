@@ -1,9 +1,9 @@
 (
     description: "24 m arched stone river bridge with deep foundation piers, main semicircular cut-stone river arch, 2 flanking flood-arches, triangular cutwaters, cambered cobbled roadway, masonry parapets, and 4 bracket lamp-posts with swaying lanterns.",
     parts: [
-        // Deep solid masonry foundation mass (z = -4.5..2.8)
+        // Deep solid masonry foundation mass (z = -8.0..2.8)
         Cuboid(
-            min: (-2.9, -12.0, -4.5),
+            min: (-2.9, -12.0, -8.0),
             max: (2.9, 12.0, 2.8),
             material: "stone",
         ),
@@ -40,26 +40,26 @@
 
         // Triangular stone cutwater piers on upstream/downstream flanks (y = +-5.85)
         RotatedBox(
-            centre: (-3.0, -5.85, -1.1),
-            size: (1.15, 1.15, 6.8),
+            centre: (-3.0, -5.85, -2.85),
+            size: (1.15, 1.15, 10.3),
             rot_deg: (0.0, 0.0, 45.0),
             material: "stone",
         ),
         RotatedBox(
-            centre: (3.0, -5.85, -1.1),
-            size: (1.15, 1.15, 6.8),
+            centre: (3.0, -5.85, -2.85),
+            size: (1.15, 1.15, 10.3),
             rot_deg: (0.0, 0.0, 45.0),
             material: "stone",
         ),
         RotatedBox(
-            centre: (-3.0, 5.85, -1.1),
-            size: (1.15, 1.15, 6.8),
+            centre: (-3.0, 5.85, -2.85),
+            size: (1.15, 1.15, 10.3),
             rot_deg: (0.0, 0.0, 45.0),
             material: "stone",
         ),
         RotatedBox(
-            centre: (3.0, 5.85, -1.1),
-            size: (1.15, 1.15, 6.8),
+            centre: (3.0, 5.85, -2.85),
+            size: (1.15, 1.15, 10.3),
             rot_deg: (0.0, 0.0, 45.0),
             material: "stone",
         ),
@@ -122,7 +122,7 @@
             cutout: true,
         ),
         Cuboid(
-            min: (-3.15, -5.4, -4.6),
+            min: (-3.15, -5.4, -8.2),
             max: (3.15, 5.4, -2.15),
             material: "stone",
             cutout: true,

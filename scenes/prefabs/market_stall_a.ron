@@ -3,7 +3,7 @@
     parts: [
         // Flagstone base pad for clean slope seating
         Cuboid(
-            min: (-2.25, -1.6, -0.8),
+            min: (-2.25, -1.6, -4.0),
             max: (2.25, 1.6, 0.05),
             material: "dark-stone",
         ),

@@ -1,19 +1,19 @@
 (
     description: "Iconic Cycladic blue-dome church (10.5 x 14.0 x 11.5 m) with limestone terraced podium, wide front steps, cruciform barrel-vaulted nave and apse, cylindrical drum with clerestory windows, ribbed Cobalt Blue dome with whitewashed finial cross, side bell-cote with hanging iron bell, and candlelight entrance porch.",
     parts: [
-        // --- Limestone terraced podium & wide front stone steps (z = -4.0..0.7 m) ---
+        // --- Limestone terraced podium & wide front stone steps (z = -8.0..0.7 m) ---
         Cuboid(
-            min: (-5.25, -7.0, -4.0),
+            min: (-5.25, -7.0, -8.0),
             max: (5.25, 5.2, 0.70),
             material: "limestone",
         ),
         Cuboid(
-            min: (-2.80, 5.2, -4.0),
+            min: (-2.80, 5.2, -8.0),
             max: (2.80, 6.1, 0.70),
             material: "limestone",
         ),
         Cuboid(
-            min: (-2.80, 6.1, -4.0),
+            min: (-2.80, 6.1, -8.0),
             max: (2.80, 7.0, 0.35),
             material: "limestone",
         ),

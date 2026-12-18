@@ -148,6 +148,99 @@ pub const BUILTIN_PREFABS: &[(&str, &str, &str)] = &[
         "scenes/prefabs/timber_cart_barrels.ron",
         include_str!("../../../../scenes/prefabs/timber_cart_barrels.ron"),
     ),
+    // Lived-In Swaying Detail Prefabs
+    (
+        "clothesline_laundry",
+        "scenes/prefabs/clothesline_laundry.ron",
+        include_str!("../../../../scenes/prefabs/clothesline_laundry.ron"),
+    ),
+    (
+        "castle_banner_pole",
+        "scenes/prefabs/castle_banner_pole.ron",
+        include_str!("../../../../scenes/prefabs/castle_banner_pole.ron"),
+    ),
+    (
+        "overhead_lantern_string",
+        "scenes/prefabs/overhead_lantern_string.ron",
+        include_str!("../../../../scenes/prefabs/overhead_lantern_string.ron"),
+    ),
+    (
+        "wildflower_meadow_patch",
+        "scenes/prefabs/wildflower_meadow_patch.ron",
+        include_str!("../../../../scenes/prefabs/wildflower_meadow_patch.ron"),
+    ),
+    // v2.3 Grand Medieval Citadel, Church, Crafts & Farmlands
+    (
+        "medieval_citadel_donjon",
+        "scenes/prefabs/medieval_citadel_donjon.ron",
+        include_str!("../../../../scenes/prefabs/medieval_citadel_donjon.ron"),
+    ),
+    (
+        "medieval_drawbridge_barbican",
+        "scenes/prefabs/medieval_drawbridge_barbican.ron",
+        include_str!("../../../../scenes/prefabs/medieval_drawbridge_barbican.ron"),
+    ),
+    (
+        "medieval_bastion_tower",
+        "scenes/prefabs/medieval_bastion_tower.ron",
+        include_str!("../../../../scenes/prefabs/medieval_bastion_tower.ron"),
+    ),
+    (
+        "medieval_stone_church",
+        "scenes/prefabs/medieval_stone_church.ron",
+        include_str!("../../../../scenes/prefabs/medieval_stone_church.ron"),
+    ),
+    (
+        "medieval_blacksmith",
+        "scenes/prefabs/medieval_blacksmith.ron",
+        include_str!("../../../../scenes/prefabs/medieval_blacksmith.ron"),
+    ),
+    (
+        "medieval_pub_inn",
+        "scenes/prefabs/medieval_pub_inn.ron",
+        include_str!("../../../../scenes/prefabs/medieval_pub_inn.ron"),
+    ),
+    (
+        "medieval_shop_row",
+        "scenes/prefabs/medieval_shop_row.ron",
+        include_str!("../../../../scenes/prefabs/medieval_shop_row.ron"),
+    ),
+    (
+        "medieval_wagon",
+        "scenes/prefabs/medieval_wagon.ron",
+        include_str!("../../../../scenes/prefabs/medieval_wagon.ron"),
+    ),
+    (
+        "medieval_barn_farmland",
+        "scenes/prefabs/medieval_barn_farmland.ron",
+        include_str!("../../../../scenes/prefabs/medieval_barn_farmland.ron"),
+    ),
+    // v2.3 Grand Greek Cycladic Town & Schooner
+    (
+        "aegean_clifftop_monastery",
+        "scenes/prefabs/aegean_clifftop_monastery.ron",
+        include_str!("../../../../scenes/prefabs/aegean_clifftop_monastery.ron"),
+    ),
+    (
+        "aegean_venetian_fort",
+        "scenes/prefabs/aegean_venetian_fort.ron",
+        include_str!("../../../../scenes/prefabs/aegean_venetian_fort.ron"),
+    ),
+    (
+        "aegean_alley_archway",
+        "scenes/prefabs/aegean_alley_archway.ron",
+        include_str!("../../../../scenes/prefabs/aegean_alley_archway.ron"),
+    ),
+    (
+        "aegean_waterfront_taverna",
+        "scenes/prefabs/aegean_waterfront_taverna.ron",
+        include_str!("../../../../scenes/prefabs/aegean_waterfront_taverna.ron"),
+    ),
+    (
+        "aegean_grand_schooner",
+        "scenes/prefabs/aegean_grand_schooner.ron",
+        include_str!("../../../../scenes/prefabs/aegean_grand_schooner.ron"),
+    ),
 ];
 
 const fn default_instance_scale() -> f64 {

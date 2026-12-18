@@ -1,0 +1,997 @@
+(
+    description: "Grand Santorini clifftop monastery complex (22.0 x 20.0 x 20.0 m) with deep cliff-hugging limestone bastion walls, arched courtyard cloister colonnade, exterior curved stone stairs, twin cobalt-blue ribbed domes with stone crosses, classic 3-arch Cycladic bell-gable (campanile) with hanging bronze-toned bells, glowing sanctuary windows, bougainvillea, lanterns, and tall swaying Aegean banner.",
+    parts: [
+        // --- Cliff-hugging limestone bastion foundation skirt (z = -8.0..2.0 m) ---
+        Cuboid(
+            min: (-10.8, -9.5, -8.0),
+            max: (10.8, 9.2, 0.40),
+            material: "limestone",
+        ),
+        // Upper stepped bastion podium under cloister & sanctuary
+        Cuboid(
+            min: (-10.4, -9.2, 0.40),
+            max: (10.4, 8.8, 1.80),
+            material: "limestone",
+        ),
+        // Battered karst-rock & limestone cliff buttresses along North seaward face
+        RotatedBox(
+            centre: (-8.5, 9.1, -2.5),
+            size: (2.6, 1.8, 11.2),
+            rot_deg: (-8.0, 0.0, 0.0),
+            material: "karst-cliff",
+        ),
+        RotatedBox(
+            centre: (0.0, 9.1, -2.5),
+            size: (3.2, 1.8, 11.2),
+            rot_deg: (-8.0, 0.0, 0.0),
+            material: "limestone",
+        ),
+        RotatedBox(
+            centre: (8.5, 9.1, -2.5),
+            size: (2.6, 1.8, 11.2),
+            rot_deg: (-8.0, 0.0, 0.0),
+            material: "karst-cliff",
+        ),
+        // Whitewashed bastion apron walls around courtyard edge (z = 1.80..3.10 m)
+        Cuboid(
+            min: (-10.4, 8.2, 1.80),
+            max: (10.4, 8.8, 3.05),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-10.4, -9.2, 1.80),
+            max: (-9.8, 8.2, 3.05),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (9.8, -9.2, 1.80),
+            max: (10.4, 8.2, 3.05),
+            material: "whitewash",
+        ),
+
+        // --- Exterior curved/stepped Cycladic stone stairway (front-east approach, z = 0.0..2.6 m) ---
+        Cuboid(
+            min: (4.2, 8.8, -8.0),
+            max: (8.8, 10.6, 0.40),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (7.4, 8.8, 0.40),
+            max: (8.8, 10.6, 0.75),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (6.7, 8.8, 0.40),
+            max: (7.5, 10.6, 1.10),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (6.0, 8.8, 0.40),
+            max: (6.8, 10.6, 1.45),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (5.3, 8.8, 0.40),
+            max: (6.1, 10.6, 1.80),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (4.2, 8.8, 0.40),
+            max: (5.4, 10.6, 1.85),
+            material: "cobble-street",
+        ),
+        // Curved outer stair balustrade & rounded newel post
+        RotatedBox(
+            centre: (6.4, 10.45, 1.65),
+            size: (4.2, 0.42, 0.90),
+            rot_deg: (0.0, 22.0, -6.0),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (8.4, 10.4, 0.40),
+            p1: (8.4, 10.4, 1.80),
+            r0: 0.36,
+            r1: 0.32,
+            material: "whitewash",
+        ),
+        // Cutout through front bastion wall for stair arrival landing
+        Cuboid(
+            min: (3.8, 7.8, 1.80),
+            max: (5.8, 9.1, 3.20),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Courtyard flagstone floor & central cistern wellhead ---
+        Cuboid(
+            min: (-9.8, 0.5, 1.75),
+            max: (9.8, 8.2, 1.95),
+            material: "cobble-street",
+        ),
+        Cylinder(
+            p0: (0.0, 4.6, 1.90),
+            p1: (0.0, 4.6, 2.85),
+            r0: 1.05,
+            r1: 1.00,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (0.0, 4.6, 2.25),
+            p1: (0.0, 4.6, 2.95),
+            r0: 0.65,
+            r1: 0.65,
+            material: "limestone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-0.85, 4.6, 2.80),
+            p1: (-0.85, 4.6, 4.10),
+            r0: 0.16,
+            r1: 0.16,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.85, 4.6, 2.80),
+            p1: (0.85, 4.6, 4.10),
+            r0: 0.16,
+            r1: 0.16,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-0.95, 4.6, 4.05),
+            p1: (0.95, 4.6, 4.05),
+            r0: 0.16,
+            r1: 0.16,
+            material: "iron",
+        ),
+
+        // --- Arched Courtyard Cloister Colonnade (West, East & Front-North galleries) ---
+        // West cloister wing & upper walkway (x = -9.8..-6.2, y = -0.5..8.2, z = 1.8..5.8)
+        Cuboid(
+            min: (-9.8, -0.5, 1.80),
+            max: (-6.2, 8.2, 5.65),
+            material: "whitewash",
+        ),
+        // Hollow interior gallery behind West arches
+        Cuboid(
+            min: (-9.2, 0.2, 1.90),
+            max: (-6.8, 7.6, 4.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // 3 West cloister arch cutouts
+        Cuboid(
+            min: (-7.0, 0.8, 1.90),
+            max: (-5.9, 2.5, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-7.0, 1.65, 3.85),
+            p1: (-5.9, 1.65, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-7.0, 3.2, 1.90),
+            max: (-5.9, 4.9, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-7.0, 4.05, 3.85),
+            p1: (-5.9, 4.05, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-7.0, 5.6, 1.90),
+            max: (-5.9, 7.3, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-7.0, 6.45, 3.85),
+            p1: (-5.9, 6.45, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // West cloister terrace parapet
+        Cuboid(
+            min: (-9.8, -0.5, 5.65),
+            max: (-6.2, 8.2, 6.35),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-9.3, 0.0, 5.65),
+            max: (-6.7, 7.7, 6.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // East cloister wing & upper walkway (x = 6.2..9.8, y = -0.5..8.2, z = 1.8..5.8)
+        Cuboid(
+            min: (6.2, -0.5, 1.80),
+            max: (9.8, 8.2, 5.65),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (6.8, 0.2, 1.90),
+            max: (9.2, 7.6, 4.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // 3 East cloister arch cutouts
+        Cuboid(
+            min: (5.9, 0.8, 1.90),
+            max: (7.0, 2.5, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (5.9, 1.65, 3.85),
+            p1: (7.0, 1.65, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (5.9, 3.2, 1.90),
+            max: (7.0, 4.9, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (5.9, 4.05, 3.85),
+            p1: (7.0, 4.05, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (5.9, 5.6, 1.90),
+            max: (7.0, 7.3, 3.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (5.9, 6.45, 3.85),
+            p1: (7.0, 6.45, 3.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // East cloister terrace parapet
+        Cuboid(
+            min: (6.2, -0.5, 5.65),
+            max: (9.8, 8.2, 6.35),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (6.7, 0.0, 5.65),
+            max: (9.3, 7.7, 6.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // Colonnade limestone columns & capitals along courtyard inner edge
+        Cylinder(
+            p0: (-6.45, 0.45, 1.90),
+            p1: (-6.45, 0.45, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (-6.45, 2.85, 1.90),
+            p1: (-6.45, 2.85, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (-6.45, 5.25, 1.90),
+            p1: (-6.45, 5.25, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (-6.45, 7.65, 1.90),
+            p1: (-6.45, 7.65, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.45, 0.45, 1.90),
+            p1: (6.45, 0.45, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.45, 2.85, 1.90),
+            p1: (6.45, 2.85, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.45, 5.25, 1.90),
+            p1: (6.45, 5.25, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.45, 7.65, 1.90),
+            p1: (6.45, 7.65, 3.85),
+            r0: 0.34,
+            r1: 0.30,
+            material: "limestone",
+        ),
+
+        // Glowing monastery cell windows along outer cloister flanks
+        Cuboid(
+            min: (-10.0, 2.2, 2.90),
+            max: (-9.1, 3.4, 4.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-9.65, 2.25, 2.95),
+            max: (-9.25, 3.35, 4.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-10.0, 5.2, 2.90),
+            max: (-9.1, 6.4, 4.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-9.65, 5.25, 2.95),
+            max: (-9.25, 6.35, 4.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (9.1, 2.2, 2.90),
+            max: (10.0, 3.4, 4.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (9.25, 2.25, 2.95),
+            max: (9.65, 3.35, 4.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (9.1, 5.2, 2.90),
+            max: (10.0, 6.4, 4.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (9.25, 5.25, 2.95),
+            max: (9.65, 6.35, 4.40),
+            material: "window-glow",
+        ),
+
+        // --- Elevated Main Sanctuary & Twin-Vaulted Nave (y = -8.8..0.8, z = 1.80..9.20 m) ---
+        Cuboid(
+            min: (-8.4, -8.4, 1.80),
+            max: (8.4, 0.8, 6.80),
+            material: "whitewash",
+        ),
+        // Twin parallel barrel vaults over West & East sanctuary bays
+        Cylinder(
+            p0: (-3.6, -8.4, 6.40),
+            p1: (-3.6, 0.8, 6.40),
+            r0: 3.60,
+            r1: 3.60,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (3.6, -8.4, 6.40),
+            p1: (3.6, 0.8, 6.40),
+            r0: 3.60,
+            r1: 3.60,
+            material: "whitewash",
+        ),
+        // Twin South semi-circular apses + half-domes
+        Cylinder(
+            p0: (-3.6, -8.4, 1.80),
+            p1: (-3.6, -8.4, 5.80),
+            r0: 2.35,
+            r1: 2.35,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (-3.6, -8.4, 5.80),
+            radii: (2.35, 1.45, 1.55),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (3.6, -8.4, 1.80),
+            p1: (3.6, -8.4, 5.80),
+            r0: 2.35,
+            r1: 2.35,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (3.6, -8.4, 5.80),
+            radii: (2.35, 1.45, 1.55),
+            material: "whitewash",
+        ),
+        // Hollow sanctuary interior
+        Cuboid(
+            min: (-7.6, -7.6, 1.90),
+            max: (7.6, 0.0, 6.10),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Sanctuary arched front entrance portal + recessed warm candlelight glow
+        Cuboid(
+            min: (-1.45, -0.2, 1.90),
+            max: (1.45, 1.1, 4.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -0.2, 4.35),
+            p1: (0.0, 1.1, 4.35),
+            r0: 1.45,
+            r1: 1.45,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-1.15, -0.15, 1.95),
+            max: (1.15, 0.25, 4.35),
+            material: "window-glow",
+        ),
+        Cylinder(
+            p0: (0.0, -0.15, 4.35),
+            p1: (0.0, 0.25, 4.35),
+            r0: 1.15,
+            r1: 1.15,
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-1.42, 0.30, 1.90),
+            max: (-0.75, 0.72, 4.30),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (0.75, 0.30, 1.90),
+            max: (1.42, 0.72, 4.30),
+            material: "aegean-blue",
+        ),
+        // Recessed glowing sanctuary side lancet windows
+        Cuboid(
+            min: (-8.6, -4.8, 3.20),
+            max: (-7.5, -3.5, 5.20),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-8.15, -4.75, 3.25),
+            max: (-7.65, -3.55, 5.15),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (7.5, -4.8, 3.20),
+            max: (8.6, -3.5, 5.20),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (7.65, -4.75, 3.25),
+            max: (8.15, -3.55, 5.15),
+            material: "window-glow",
+        ),
+
+        // --- Twin Cylindrical Whitewashed Drums & Clerestory Windows (z = 8.6..12.2 m) ---
+        // West Drum (centre: -3.6, -4.2)
+        Cylinder(
+            p0: (-3.6, -4.2, 8.60),
+            p1: (-3.6, -4.2, 12.10),
+            r0: 2.95,
+            r1: 2.95,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-3.6, -4.2, 11.70),
+            p1: (-3.6, -4.2, 12.15),
+            r0: 3.12,
+            r1: 3.12,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-3.6, -4.2, 7.60),
+            p1: (-3.6, -4.2, 11.95),
+            r0: 2.35,
+            r1: 2.35,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // West drum clerestory windows (N, S, W)
+        Cuboid(
+            min: (-4.0, -1.95, 9.75),
+            max: (-3.2, -1.05, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.95, -1.75, 9.80),
+            max: (-3.25, -1.35, 11.00),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.0, -7.35, 9.75),
+            max: (-3.2, -6.45, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.95, -7.05, 9.80),
+            max: (-3.25, -6.65, 11.00),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-6.75, -4.60, 9.75),
+            max: (-5.85, -3.80, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-6.45, -4.55, 9.80),
+            max: (-6.05, -3.85, 11.00),
+            material: "window-glow",
+        ),
+
+        // East Drum (centre: 3.6, -4.2)
+        Cylinder(
+            p0: (3.6, -4.2, 8.60),
+            p1: (3.6, -4.2, 12.10),
+            r0: 2.95,
+            r1: 2.95,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (3.6, -4.2, 11.70),
+            p1: (3.6, -4.2, 12.15),
+            r0: 3.12,
+            r1: 3.12,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (3.6, -4.2, 7.60),
+            p1: (3.6, -4.2, 11.95),
+            r0: 2.35,
+            r1: 2.35,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // East drum clerestory windows (N, S, E)
+        Cuboid(
+            min: (3.2, -1.95, 9.75),
+            max: (4.0, -1.05, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.25, -1.75, 9.80),
+            max: (3.95, -1.35, 11.00),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (3.2, -7.35, 9.75),
+            max: (4.0, -6.45, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.25, -7.05, 9.80),
+            max: (3.95, -6.65, 11.00),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (5.85, -4.60, 9.75),
+            max: (6.75, -3.80, 11.05),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (6.05, -4.55, 9.80),
+            max: (6.45, -3.85, 11.00),
+            material: "window-glow",
+        ),
+
+        // --- Twin Cobalt-Blue Ribbed Domes + Finial Lanterns & Stone Crosses (z = 12.1..17.6 m) ---
+        // West Cobalt-Blue Dome + ribs + cupola + cross
+        Ellipsoid(
+            centre: (-3.6, -4.2, 12.10),
+            radii: (3.08, 3.08, 2.75),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (-3.6, -4.2, 12.10),
+            radii: (3.26, 0.36, 2.88),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (-3.6, -4.2, 12.10),
+            radii: (0.36, 3.26, 2.88),
+            material: "aegean-blue",
+        ),
+        Cylinder(
+            p0: (-3.6, -4.2, 14.65),
+            p1: (-3.6, -4.2, 15.35),
+            r0: 0.58,
+            r1: 0.48,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (-3.6, -4.2, 15.35),
+            radii: (0.54, 0.54, 0.38),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-3.78, -4.38, 15.60),
+            max: (-3.42, -4.02, 17.20),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-4.28, -4.38, 16.35),
+            max: (-2.92, -4.02, 16.72),
+            material: "limestone",
+        ),
+
+        // East Cobalt-Blue Dome + ribs + cupola + cross
+        Ellipsoid(
+            centre: (3.6, -4.2, 12.10),
+            radii: (3.08, 3.08, 2.75),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (3.6, -4.2, 12.10),
+            radii: (3.26, 0.36, 2.88),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (3.6, -4.2, 12.10),
+            radii: (0.36, 3.26, 2.88),
+            material: "aegean-blue",
+        ),
+        Cylinder(
+            p0: (3.6, -4.2, 14.65),
+            p1: (3.6, -4.2, 15.35),
+            r0: 0.58,
+            r1: 0.48,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (3.6, -4.2, 15.35),
+            radii: (0.54, 0.54, 0.38),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.42, -4.38, 15.60),
+            max: (3.78, -4.02, 17.20),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (2.92, -4.38, 16.35),
+            max: (4.28, -4.02, 16.72),
+            material: "limestone",
+        ),
+
+        // --- Classic 3-Arch Cycladic Bell-Gable (Campanile) (y = 0.0..0.95, z = 8.8..20.0 m) ---
+        // Lower twin-arch tier wall
+        Cuboid(
+            min: (-4.10, -0.05, 8.80),
+            max: (4.10, 0.85, 13.60),
+            material: "whitewash",
+        ),
+        // Rounded Cycladic arch crowns over West & East bell bays
+        Cylinder(
+            p0: (-2.55, -0.05, 13.60),
+            p1: (-2.55, 0.85, 13.60),
+            r0: 1.55,
+            r1: 1.55,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (2.55, -0.05, 13.60),
+            p1: (2.55, 0.85, 13.60),
+            r0: 1.55,
+            r1: 1.55,
+            material: "whitewash",
+        ),
+        // Tall central arch tier rising to z = 18.4 m
+        Cuboid(
+            min: (-1.55, -0.05, 13.60),
+            max: (1.55, 0.85, 16.85),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (0.0, -0.05, 16.85),
+            p1: (0.0, 0.85, 16.85),
+            r0: 1.55,
+            r1: 1.55,
+            material: "whitewash",
+        ),
+        // Stone cross crowning the campanile peak up to z = 20.0 m
+        Cuboid(
+            min: (-0.18, 0.22, 18.30),
+            max: (0.18, 0.58, 20.00),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-0.72, 0.22, 19.10),
+            max: (0.72, 0.58, 19.46),
+            material: "limestone",
+        ),
+
+        // 3 Arched Bell Cutouts
+        // Left bell bay
+        Cuboid(
+            min: (-3.25, -0.20, 10.10),
+            max: (-1.85, 1.00, 12.60),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-2.55, -0.20, 12.60),
+            p1: (-2.55, 1.00, 12.60),
+            r0: 0.70,
+            r1: 0.70,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Right bell bay
+        Cuboid(
+            min: (1.85, -0.20, 10.10),
+            max: (3.25, 1.00, 12.60),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (2.55, -0.20, 12.60),
+            p1: (2.55, 1.00, 12.60),
+            r0: 0.70,
+            r1: 0.70,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Centre tall bell bay
+        Cuboid(
+            min: (-0.85, -0.20, 12.80),
+            max: (0.85, 1.00, 15.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -0.20, 15.85),
+            p1: (0.0, 1.00, 15.85),
+            r0: 0.85,
+            r1: 0.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // 3 Hanging Bronze-toned Bells (RopeHanging sway)
+        // West bell
+        Cylinder(
+            p0: (-2.55, 0.40, 13.25),
+            p1: (-2.55, 0.40, 12.55),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 13.25,
+                length_m: 1.50,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (-2.55, 0.40, 12.55),
+            p1: (-2.55, 0.40, 11.75),
+            r0: 0.22,
+            r1: 0.42,
+            material: "terracotta",
+            sway: Some(RopeHanging(
+                top_z: 13.25,
+                length_m: 1.50,
+                rigid_bob: true,
+            )),
+        ),
+        // East bell
+        Cylinder(
+            p0: (2.55, 0.40, 13.25),
+            p1: (2.55, 0.40, 12.55),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 13.25,
+                length_m: 1.50,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (2.55, 0.40, 12.55),
+            p1: (2.55, 0.40, 11.75),
+            r0: 0.22,
+            r1: 0.42,
+            material: "terracotta",
+            sway: Some(RopeHanging(
+                top_z: 13.25,
+                length_m: 1.50,
+                rigid_bob: true,
+            )),
+        ),
+        // Centre grand bell
+        Cylinder(
+            p0: (0.0, 0.40, 16.65),
+            p1: (0.0, 0.40, 15.80),
+            r0: 0.16,
+            r1: 0.16,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 16.65,
+                length_m: 1.85,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (0.0, 0.40, 15.80),
+            p1: (0.0, 0.40, 14.80),
+            r0: 0.28,
+            r1: 0.52,
+            material: "terracotta",
+            sway: Some(RopeHanging(
+                top_z: 16.65,
+                length_m: 1.85,
+                rigid_bob: true,
+            )),
+        ),
+
+        // --- Tall Flagpole & Swaying Aegean Banner (ClothSail) on West Cloister Terrace ---
+        Cylinder(
+            p0: (-8.2, 7.2, 5.65),
+            p1: (-8.2, 7.2, 16.80),
+            r0: 0.22,
+            r1: 0.16,
+            material: "timber",
+        ),
+        Ellipsoid(
+            centre: (-8.2, 7.2, 16.90),
+            radii: (0.26, 0.26, 0.26),
+            material: "limestone",
+        ),
+        RotatedBox(
+            centre: (-6.35, 7.2, 15.10),
+            size: (3.60, 0.36, 2.15),
+            rot_deg: (0.0, 0.0, 6.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (-8.2, 7.2, 15.10),
+                span_m: 3.60,
+            )),
+        ),
+        RotatedBox(
+            centre: (-6.35, 7.2, 15.10),
+            size: (3.55, 0.42, 0.50),
+            rot_deg: (0.0, 0.0, 6.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (-8.2, 7.2, 15.10),
+                span_m: 3.60,
+            )),
+        ),
+
+        // --- Glowing Sanctuary Portal & Cloister Lanterns (RopeHanging) ---
+        Cuboid(
+            min: (-2.25, 0.85, 4.45),
+            max: (-1.90, 1.55, 4.80),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-2.08, 1.45, 4.55),
+            p1: (-2.08, 1.45, 3.80),
+            r0: 0.10,
+            r1: 0.10,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.55,
+                length_m: 1.00,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-2.08, 1.45, 3.60),
+            radii: (0.26, 0.26, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.55,
+                length_m: 1.00,
+                rigid_bob: true,
+            )),
+        ),
+        Cuboid(
+            min: (1.90, 0.85, 4.45),
+            max: (2.25, 1.55, 4.80),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (2.08, 1.45, 4.55),
+            p1: (2.08, 1.45, 3.80),
+            r0: 0.10,
+            r1: 0.10,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.55,
+                length_m: 1.00,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (2.08, 1.45, 3.60),
+            radii: (0.26, 0.26, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.55,
+                length_m: 1.00,
+                rigid_bob: true,
+            )),
+        ),
+
+        // --- Terracotta amphorae & cascading courtyard bougainvillea ---
+        Cylinder(
+            p0: (-5.5, 7.3, 1.90),
+            p1: (-5.5, 7.3, 2.95),
+            r0: 0.42,
+            r1: 0.32,
+            material: "terracotta",
+        ),
+        Cylinder(
+            p0: (5.5, 7.3, 1.90),
+            p1: (5.5, 7.3, 2.95),
+            r0: 0.42,
+            r1: 0.32,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (-6.1, 7.5, 4.80),
+            radii: (1.15, 0.95, 1.15),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-6.0, 5.8, 5.65),
+            radii: (1.05, 1.25, 0.85),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (6.1, 7.5, 4.80),
+            radii: (1.15, 0.95, 1.15),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (6.0, 5.8, 5.65),
+            radii: (1.05, 1.25, 0.85),
+            material: "olive-mid",
+        ),
+    ],
+)
