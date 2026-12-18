@@ -663,7 +663,7 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     for (var c = 0u; c < 3u; c++) {
         var eps = fill.scene.y;
         var used = cut(c, p, ph, pitch, eps);
-        for (var t = 0u; t < 64u && used > fill.caps.x; t++) {
+        for (var t = 0u; t < 64u && used > fill.caps.x && used > fill.roots[c].y; t++) {
             eps = eps * 2.0;
             used = cut(c, p, ph, pitch, eps);
         }

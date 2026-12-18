@@ -4363,7 +4363,7 @@ impl WorldGpu {
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
             params.epsilon = 0.25;
-            params.max_nodes = 64;
+            params.max_nodes = 256;
             params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
@@ -4444,9 +4444,9 @@ impl WorldGpu {
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit small (<= 8,192 cells) so emitter-rich
+                        // Keep each GPU compute submit small (<= 2,048 cells) so emitter-rich
                         // worlds never trigger Windows' 2 s GPU TDR timeout.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 8_192, &solid);
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 2_048, &solid);
                         if fills.is_empty() {
                             break;
                         }
