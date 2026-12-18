@@ -22,31 +22,34 @@ use crate::source_tree::*;
 use crate::{
     AIR_DENSITY_KG_M3, AUDIO_STATUS_BYTES, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium,
     AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, AudioWireMessage,
-    AudioWireStatus, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
-    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS,
-    DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB,
-    DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine, DiffractionParams, DirectConfig,
-    DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands,
-    EchoFanConfig, EchoTapParams, FDN_LINES, FdnConfig, FdnReverb, GainLaw, Generator, HrirConvolver,
-    HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
+    AudioWireStatus, BAND_NOISE_TABLE_LEN, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
+    BinauralSpatialiser, BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES,
+    ContactImpactSpec, ControlTick, DEFAULT_ECHO_TAPS, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
+    DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind,
+    DelayLine, DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, FDN_LINES,
+    FdnConfig, FdnReverb, FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation,
+    HrtfLicence, HrtfSet, HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
     KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent,
     MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS,
     MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS,
     MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN,
     MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
-    PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
-    QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE,
-    SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock,
+    PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, PowerNormControl, ProbeField, ProbeFieldConfig,
+    ProbeTraceConfig, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams,
+    SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA,
+    SampleClock, SampleLicence, SampleManifest, SampleManifestEntry, SampleManifestError, SampleRegistry,
     SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot,
-    TonePartial, WOODWORTH_HEAD_RADIUS_M, WorkletAudioEngine, band_fresnel_diffraction_gains, decode_message,
-    decode_status, default_hrtf_set, encode_cavhrtf_bytes, encode_message, encode_status,
-    estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, fibonacci_sphere_direction, fresnel_diffraction_f,
-    fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db,
-    listener_basis, listener_pose_from_camera_basis, portable_asin, schroeder_t20_x3, sh_basis_n3d,
-    sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c, spherical_direction,
-    trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction, trace_probe,
-    trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity, verify_byte_identity_with_hrtf,
-    woodworth_itd_seconds,
+    TonePartial, VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M, WindNoiseSpec,
+    WorkletAudioEngine, band_fresnel_diffraction_gains, decode_message, decode_status, default_hrtf_set,
+    encode_cavhrtf_bytes, encode_message, encode_status, estimate_hrir_pair_ild_db,
+    estimate_hrir_pair_itd_us, fibonacci_sphere_direction, fresnel_diffraction_f, fresnel_knife_edge_loss_db,
+    fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db, listener_basis,
+    listener_pose_from_camera_basis, measure_octave_band_powers, portable_asin, schroeder_t20_x3,
+    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
+    spherical_direction, trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction,
+    trace_probe, trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity,
+    verify_byte_identity_with_hrtf, woodworth_itd_seconds,
 };
 
 /// Symmetric Hann-windowed spectral splatter (dB re carrier): energy at `|f - f0_hz| > guard_hz`
@@ -6753,6 +6756,13 @@ fn wire_codec_round_trips_r1_to_r3_and_refuses_corrupt_or_oversized_messages() {
     .unwrap();
     let noise =
         SoundSource::white_noise(SourceId(4), SourceAttachment::default(), [0.002; EAR_BANDS], 42).unwrap();
+    let band_noise = SoundSource::band_noise(
+        SourceId(40),
+        SourceAttachment::default(),
+        [0.01, 0.02, 0.03, 0.04, 0.05, 0.03, 0.02, 0.01],
+        4242,
+    )
+    .unwrap();
     let impulse = SoundSource::impulse(SourceId(5), SourceAttachment::default(), 100, 1.0).unwrap();
     let silence = SoundSource::try_new(
         SourceId(6),
@@ -6779,7 +6789,7 @@ fn wire_codec_round_trips_r1_to_r3_and_refuses_corrupt_or_oversized_messages() {
         epoch: 3,
         config: cfg,
         diffuse_order: Some(AmbisonicOrder::Order1),
-        sources: vec![tone, multi, sample_src, noise, impulse, silence],
+        sources: vec![tone, multi, sample_src, noise, band_noise, impulse, silence],
     };
     let encoded_install = encode_message(&install).unwrap();
     assert_eq!(decode_message(&encoded_install).unwrap(), install);
@@ -7072,4 +7082,416 @@ fn rain5_shared_rain_source_drives_deterministic_audio() {
     )
     .expect("zero area");
     assert_eq!(zero_area.total_ear_power_watts(), 0.0);
+}
+
+fn assert_sa15a_band_powers_match(label: &str, src: &SoundSource, start: i64, window_len: usize, hann: bool) {
+    let target = src.ear_power_watts();
+    let total_w = src.total_ear_power_watts();
+    let samples: Vec<f64> =
+        (0..window_len).map(|k| src.sample_at(start + (k as i64), SAMPLE_RATE_HZ)).collect();
+    let meas = measure_octave_band_powers(&samples, SAMPLE_RATE_HZ, hann);
+    let mut meas_total = 0.0;
+    for &m in &meas {
+        meas_total += m;
+    }
+    let rel_total = (meas_total - total_w).abs() / total_w;
+    assert!(
+        rel_total <= 0.01,
+        "SA-15a `{label}` total power mismatch: meas={meas_total:.6e} target={total_w:.6e} ({:.3}%)",
+        rel_total * 100.0
+    );
+    for b in 0..EAR_BANDS {
+        let w = target[b];
+        if w > 1.0e-9 * total_w {
+            let rel = (meas[b] - w).abs() / w;
+            assert!(
+                rel <= 0.01,
+                "SA-15a `{label}` band {b} ({} Hz) mismatch: meas={:.6e} target={w:.6e} ({:.3}%)",
+                EAR_BAND_CENTRES_HZ[b],
+                meas[b],
+                rel * 100.0
+            );
+        } else {
+            assert!(
+                meas[b] <= 0.01 * total_w,
+                "SA-15a `{label}` inactive band {b} leakage too high: meas={:.6e} total={total_w:.6e}",
+                meas[b]
+            );
+        }
+    }
+
+    // Paired failing control: peak amplitude treated as RMS produces 2x energy (+100% > 1%).
+    let ctrl_samples: Vec<f64> = (0..window_len)
+        .map(|k| {
+            src.sample_at_with_control(start + (k as i64), SAMPLE_RATE_HZ, PowerNormControl::PeakInsteadOfRms)
+        })
+        .collect();
+    let ctrl_meas = measure_octave_band_powers(&ctrl_samples, SAMPLE_RATE_HZ, hann);
+    let ctrl_total: f64 = ctrl_meas.iter().sum();
+    let ratio = ctrl_total / total_w;
+    assert!(
+        (ratio - 2.0).abs() <= 0.02,
+        "SA-15a `{label}` peak-vs-rms control must give 2x energy, got {ratio:.4}x"
+    );
+    let max_band_rel = (0..EAR_BANDS)
+        .filter(|&b| target[b] > 1.0e-9 * total_w)
+        .map(|b| (ctrl_meas[b] - target[b]).abs() / target[b])
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_band_rel > 0.50,
+        "SA-15a `{label}` peak-vs-rms control must fail 1% gate (got {max_band_rel:.4})"
+    );
+}
+
+#[test]
+fn sa15a_generator_band_powers_match_stated_power_within_one_percent_and_peak_control_fails() {
+    let tone = SoundSource::tone(SourceId(1001), SourceAttachment::default(), 440.0, 0.025).unwrap();
+    assert_sa15a_band_powers_match("tone_440", &tone, 0, 32_768, true);
+
+    let band_noise = SoundSource::band_noise(
+        SourceId(1002),
+        SourceAttachment::default(),
+        [0.012, 0.008, 0.015, 0.022, 0.019, 0.011, 0.006, 0.003],
+        777,
+    )
+    .unwrap();
+    assert_sa15a_band_powers_match("band_noise", &band_noise, 0, BAND_NOISE_TABLE_LEN, false);
+
+    let impact = SoundSource::from_contact_impact(
+        SourceId(1003),
+        SourceAttachment::default(),
+        &ContactImpactSpec::default(),
+    )
+    .unwrap();
+    assert_sa15a_band_powers_match("contact_impact", &impact, 0, IMPACT_WINDOW_SAMPLES, false);
+
+    let foot_spec = FootstepSpec::default();
+    let foot = SoundSource::from_footstep(SourceId(1004), SourceAttachment::default(), &foot_spec).unwrap();
+    assert_sa15a_band_powers_match("footstep", &foot, 0, foot_spec.step_period_samples(), false);
+
+    let engine = SoundSource::from_vehicle_engine(
+        SourceId(1005),
+        SourceAttachment::default(),
+        &VehicleEngineSpec { rpm: 2_400.0, cylinders: 4, four_stroke: true, ..VehicleEngineSpec::default() },
+    )
+    .unwrap();
+    assert_sa15a_band_powers_match("vehicle_engine", &engine, 0, 32_768, true);
+
+    let tyres = SoundSource::from_vehicle_tyres(
+        SourceId(1006),
+        SourceAttachment::default(),
+        &VehicleTyreSpec { speed_m_s: 25.0, scrub_speed_m_s: 0.8, ..VehicleTyreSpec::default() },
+    )
+    .unwrap();
+    assert_sa15a_band_powers_match("vehicle_tyres", &tyres, 0, BAND_NOISE_TABLE_LEN, false);
+
+    let wind =
+        SoundSource::from_wind_speed(SourceId(1007), SourceAttachment::default(), &WindNoiseSpec::default())
+            .unwrap();
+    assert_sa15a_band_powers_match("wind_noise", &wind, 0, BAND_NOISE_TABLE_LEN, false);
+
+    // Sample generator built from a band-limited grain also preserves per-band power.
+    let grain: Vec<f64> = (0..16_384)
+        .map(|k| {
+            let t = (k as f64) / SAMPLE_RATE;
+            0.8 * sin_turns(250.0 * t) + 0.6 * sin_turns(1_000.0 * t)
+        })
+        .collect();
+    let e250 = 0.5 * 0.8 * 0.8;
+    let e1k = 0.5 * 0.6 * 0.6;
+    let scale = 0.04 / (e250 + e1k);
+    let mut sample_bands = [0.0; EAR_BANDS];
+    sample_bands[2] = e250 * scale;
+    sample_bands[4] = e1k * scale;
+    let sample_src = SoundSource::try_new(
+        SourceId(1008),
+        SourceAttachment::default(),
+        sample_bands,
+        [0.0; INFRA_BANDS],
+        Directivity::Monopole,
+        GainLaw::FreeField,
+        Generator::Sample { samples: grain, start_sample: 0, looping: true },
+    )
+    .unwrap();
+    assert_sa15a_band_powers_match("sample_table", &sample_src, 0, 16_384, true);
+}
+
+#[test]
+fn physical_source_builders_obey_physics_and_controls() {
+    // 1. Contact impacts (S7): E_rad <= E_mech <= 0.5 J^2 / m_eff; steel vs lead; zero -> silence.
+    let steel = ContactImpactSpec {
+        impulse_ns: 4.0,
+        approach_speed_m_s: 3.0,
+        separation_speed_m_s: 1.5,
+        effective_mass_kg: 2.0,
+        dimensions_m: [0.6, 0.3, 0.02],
+        density_kg_m3: 7_850.0,
+        young_pa: 200.0e9,
+        loss_factor: 2.0e-4,
+        radiation_efficiency: 2.0e-3,
+        start_sample: 100,
+        seed: 11,
+    };
+    let lead = ContactImpactSpec { density_kg_m3: 11_340.0, young_pa: 16.0e9, loss_factor: 0.015, ..steel };
+    assert!(steel.mechanical_energy_j() <= 0.5 * 4.0 * 4.0 / 2.0 + 1e-12);
+    assert!(steel.radiated_acoustic_energy_j() <= steel.mechanical_energy_j());
+    let f_modes_steel = steel.modal_frequencies_hz();
+    let f1_expected = (4.730_040_744_862_704_f64.powi(2) / (2.0 * std::f64::consts::PI))
+        * (200.0e9_f64 / 7_850.0).sqrt()
+        * (0.02 / 12.0_f64.sqrt())
+        / (0.6 * 0.6);
+    assert!((f_modes_steel[0] - f1_expected).abs() / f1_expected < 1.0e-12);
+
+    let s_steel =
+        SoundSource::from_contact_impact(SourceId(2001), SourceAttachment::default(), &steel).unwrap();
+    let s_lead =
+        SoundSource::from_contact_impact(SourceId(2002), SourceAttachment::default(), &lead).unwrap();
+    let s_zero_imp = SoundSource::from_contact_impact(
+        SourceId(2003),
+        SourceAttachment::default(),
+        &ContactImpactSpec { impulse_ns: 0.0, ..steel },
+    )
+    .unwrap();
+    assert_eq!(s_zero_imp.total_ear_power_watts(), 0.0);
+    assert_eq!(s_zero_imp.sample_at(100, SAMPLE_RATE_HZ), 0.0);
+    // Steel has higher-frequency energy above 1 kHz than soft lead of same geometry.
+    let steel_hi: f64 = s_steel.ear_power_watts()[4..].iter().sum();
+    let lead_hi: f64 = s_lead.ear_power_watts()[4..].iter().sum();
+    assert!(steel_hi > lead_hi);
+
+    // 2. Footsteps: cadence period, concrete > dry soil, still -> silence.
+    let concrete = AcousticMaterial::try_new(
+        2_400.0,
+        Some(30.0e9),
+        Some(0.20),
+        [0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03],
+        0.05,
+        0.015,
+        60.0,
+    )
+    .unwrap();
+    let soil = AcousticMaterial::try_new(
+        1_600.0,
+        None,
+        None,
+        [0.15, 0.25, 0.40, 0.55, 0.65, 0.70, 0.75, 0.80],
+        0.60,
+        0.10,
+        60.0,
+    )
+    .unwrap();
+    let step_conc = SoundSource::from_footstep(
+        SourceId(2004),
+        SourceAttachment::default(),
+        &FootstepSpec { surface: concrete, ..FootstepSpec::default() },
+    )
+    .unwrap();
+    let step_soil = SoundSource::from_footstep(
+        SourceId(2005),
+        SourceAttachment::default(),
+        &FootstepSpec { surface: soil, ..FootstepSpec::default() },
+    )
+    .unwrap();
+    assert!(step_conc.total_ear_power_watts() > 2.0 * step_soil.total_ear_power_watts());
+    // Loops at exact step period (2.0 Hz -> 24 000 samples).
+    assert_eq!(
+        step_conc.sample_at(17, SAMPLE_RATE_HZ).to_bits(),
+        step_conc.sample_at(24_017, SAMPLE_RATE_HZ).to_bits()
+    );
+    let step_still = SoundSource::from_footstep(
+        SourceId(2006),
+        SourceAttachment::default(),
+        &FootstepSpec { step_frequency_hz: 0.0, ..FootstepSpec::default() },
+    )
+    .unwrap();
+    assert_eq!(step_still.total_ear_power_watts(), 0.0);
+
+    // 3. Vehicles: engine firing orders + tyre rolling speed law (35 lg v) + scrub.
+    let eng_spec =
+        VehicleEngineSpec { rpm: 1_800.0, cylinders: 4, four_stroke: true, ..VehicleEngineSpec::default() };
+    assert!((eng_spec.firing_frequency_hz() - 60.0).abs() < 1e-12);
+    // Failing control: forgetting / 2 for four-stroke gives 2x fundamental.
+    assert!((eng_spec.firing_frequency_missing_half_control_hz() - 120.0).abs() < 1e-12);
+    let eng_off = SoundSource::from_vehicle_engine(
+        SourceId(2007),
+        SourceAttachment::default(),
+        &VehicleEngineSpec { rpm: 0.0, ..eng_spec },
+    )
+    .unwrap();
+    assert_eq!(eng_off.total_ear_power_watts(), 0.0);
+    // Low idle (800 rpm, 4-cyl -> 26.67 Hz) routes sub-44.5 Hz firing fundamental to infra_power_watts.
+    let eng_idle = SoundSource::from_vehicle_engine(
+        SourceId(2008),
+        SourceAttachment::default(),
+        &VehicleEngineSpec { rpm: 800.0, ..eng_spec },
+    )
+    .unwrap();
+    assert!(eng_idle.has_physical_infrasound());
+
+    // Tyre speed law: doubling speed 10 -> 20 m/s raises power by 2^3.5 = 11.3137 (+10.54 dB).
+    let tyre_10 = VehicleTyreSpec { speed_m_s: 10.0, scrub_speed_m_s: 0.0, ..VehicleTyreSpec::default() };
+    let tyre_20 = VehicleTyreSpec { speed_m_s: 20.0, scrub_speed_m_s: 0.0, ..VehicleTyreSpec::default() };
+    let s_tyre_10 =
+        SoundSource::from_vehicle_tyres(SourceId(2009), SourceAttachment::default(), &tyre_10).unwrap();
+    let s_tyre_20 =
+        SoundSource::from_vehicle_tyres(SourceId(2010), SourceAttachment::default(), &tyre_20).unwrap();
+    let ratio = s_tyre_20.total_ear_power_watts() / s_tyre_10.total_ear_power_watts();
+    let expected_ratio = 2.0_f64.powf(3.5);
+    assert!((ratio - expected_ratio).abs() / expected_ratio < 1.0e-6);
+    // Failing control: 0 lg v speed exponent gives flat 1.0x ratio instead of 30..40 lg v.
+    let tyre_flat_10 = VehicleTyreSpec { speed_exponent: 0.0, ..tyre_10 };
+    let tyre_flat_20 = VehicleTyreSpec { speed_exponent: 0.0, ..tyre_20 };
+    assert!((tyre_flat_20.total_power_watts() / tyre_flat_10.total_power_watts() - 1.0).abs() < 1e-12);
+    // Scrubbing tyre (`psi_dot * d`) adds acoustic power monotonically.
+    let s_tyre_scrub = SoundSource::from_vehicle_tyres(
+        SourceId(2011),
+        SourceAttachment::default(),
+        &VehicleTyreSpec { scrub_speed_m_s: 1.5, ..tyre_20 },
+    )
+    .unwrap();
+    assert!(s_tyre_scrub.total_ear_power_watts() > s_tyre_20.total_ear_power_watts());
+    let s_tyre_stopped = SoundSource::from_vehicle_tyres(
+        SourceId(2012),
+        SourceAttachment::default(),
+        &VehicleTyreSpec { speed_m_s: 0.0, scrub_speed_m_s: 0.0, ..tyre_20 },
+    )
+    .unwrap();
+    assert_eq!(s_tyre_stopped.total_ear_power_watts(), 0.0);
+
+    // 4. Wind noise driven by cav-core WindField / AnalyticWind; CalmWind gives exact silence.
+    let calm = cav_core::wind::CalmWind;
+    let s_calm = SoundSource::from_wind_field(
+        SourceId(2013),
+        SourceAttachment::default(),
+        &calm,
+        Vec3::new(0.0, 0.0, 2.0),
+        Time::ZERO,
+        None,
+        5,
+    )
+    .unwrap();
+    assert_eq!(s_calm.total_ear_power_watts(), 0.0);
+    assert_eq!(s_calm.total_infra_power_watts(), 0.0);
+    assert_eq!(s_calm.sample_at(42, SAMPLE_RATE_HZ), 0.0);
+
+    let gentle_wind = cav_core::wind::AnalyticWind::new(cav_core::wind::WindSpec {
+        u_star_m_per_s: 0.35,
+        ..cav_core::wind::WindSpec::default()
+    })
+    .unwrap();
+    let strong_wind = cav_core::wind::AnalyticWind::new(cav_core::wind::WindSpec {
+        u_star_m_per_s: 0.90,
+        ..cav_core::wind::WindSpec::default()
+    })
+    .unwrap();
+    let s_gentle = SoundSource::from_analytic_wind(
+        SourceId(2014),
+        SourceAttachment::default(),
+        &gentle_wind,
+        Vec3::new(0.0, 0.0, 5.0),
+        Time::from_seconds(2.0),
+        5,
+    )
+    .unwrap();
+    let s_strong = SoundSource::from_analytic_wind(
+        SourceId(2015),
+        SourceAttachment::default(),
+        &strong_wind,
+        Vec3::new(0.0, 0.0, 5.0),
+        Time::from_seconds(2.0),
+        5,
+    )
+    .unwrap();
+    assert!(s_strong.total_ear_power_watts() > 5.0 * s_gentle.total_ear_power_watts());
+    assert!(s_strong.has_physical_infrasound());
+
+    // 5. SA-7 byte-identity across all 5 source categories combined in one scene.
+    let sa7_sources = vec![s_steel, step_conc, eng_idle, s_tyre_scrub, s_strong];
+    let clock = SampleClock::default_48k();
+    let dmodel = DirectModel::try_new(DirectConfig::default()).unwrap();
+    let snaps = dmodel.build_snapshots_for_frames(
+        &clock,
+        4_096,
+        &sa7_sources,
+        |_| Pose::at(Vec3::new(0.0, 5.0, 1.6)),
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    let rep = verify_byte_identity(&sa7_sources, &snaps, 4_096, dmodel.config().render_config()).unwrap();
+    assert_eq!(rep.differing_f64_bytes, 0);
+    assert_eq!(rep.differing_wav_bytes, 0);
+}
+
+#[test]
+fn cc0_sample_manifest_and_registry_enforce_licence_and_determinism() {
+    assert!(SampleManifest::empty().is_empty());
+
+    let e_horn = SampleManifestEntry {
+        id: "vehicle/horn".into(),
+        path: "samples/horn.wav".into(),
+        source: "Freesound CC0 #12345 (public domain)".into(),
+        licence: SampleLicence::parse("CC0-1.0").unwrap(),
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        channels: 1,
+        frame_count: 16_384,
+        nominal_ear_power_w: [0.0, 0.0, 0.01, 0.02, 0.01, 0.0, 0.0, 0.0],
+    };
+    let e_bell = SampleManifestEntry {
+        id: "alerts/bell".into(),
+        path: "samples/bell.wav".into(),
+        source: "Open Acoustic Archive (CC0)".into(),
+        licence: SampleLicence::parse("cc0").unwrap(),
+        sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+        sample_rate_hz: SAMPLE_RATE_HZ,
+        channels: 1,
+        frame_count: 1_024,
+        nominal_ear_power_w: [0.0, 0.0, 0.0, 0.005, 0.01, 0.005, 0.0, 0.0],
+    };
+
+    let m_ab = SampleManifest::try_new(vec![e_horn.clone(), e_bell.clone()]).unwrap();
+    let m_ba = SampleManifest::try_new(vec![e_bell, e_horn.clone()]).unwrap();
+    assert_eq!(m_ab.deterministic_digest(), m_ba.deterministic_digest());
+
+    let mut reg = SampleRegistry::new(m_ab);
+    let buf: Vec<f64> = (0..16_384).map(|k| sin_turns(440.0 * (k as f64) / SAMPLE_RATE)).collect();
+    reg.register_mono_buffer("vehicle/horn", buf).unwrap();
+    let mut override_pow = [0.0; EAR_BANDS];
+    override_pow[3] = 0.03;
+    let built = reg
+        .build_sound_source(
+            "vehicle/horn",
+            SourceId(3001),
+            SourceAttachment::default(),
+            Some(override_pow),
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            0,
+            false,
+        )
+        .unwrap();
+    assert_sa15a_band_powers_match("cc0_manifest_sample", &built, 0, 16_384, true);
+
+    // Paired failing controls: non-CC0 licences, traversal, duplicate id, bad hash, wrong length.
+    for bad_lic in ["Sonniss GDC", "Royalty-Free", "CC-BY-4.0", "CC-BY-SA", "Proprietary", ""] {
+        assert!(
+            matches!(SampleLicence::parse(bad_lic), Err(SampleManifestError::RefusedLicence { .. })),
+            "non-CC0 licence `{bad_lic}` must be refused"
+        );
+    }
+    assert!(matches!(
+        SampleManifest::try_new(vec![e_horn.clone(), e_horn.clone()]),
+        Err(SampleManifestError::DuplicateId { .. })
+    ));
+    assert!(matches!(
+        SampleManifest::try_new(vec![SampleManifestEntry { path: "../secret.wav".into(), ..e_horn.clone() }]),
+        Err(SampleManifestError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        SampleManifest::try_new(vec![SampleManifestEntry { sha256: "not-a-sha".into(), ..e_horn.clone() }]),
+        Err(SampleManifestError::InvalidSha256 { .. })
+    ));
+    assert!(matches!(
+        reg.register_mono_buffer("vehicle/horn", vec![0.0; 10]),
+        Err(SampleManifestError::InvalidAudioFormat { .. })
+    ));
 }
