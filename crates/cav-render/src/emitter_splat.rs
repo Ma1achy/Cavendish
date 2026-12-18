@@ -151,6 +151,7 @@ pub(crate) struct EmitterWorldBuffers<'a> {
     pub(crate) slots: &'a wgpu::Buffer,
     pub(crate) draws: &'a wgpu::Buffer,
     pub(crate) culled: &'a wgpu::Buffer,
+    pub(crate) stamp: &'a crate::renderer::ResourceStamp,
 }
 
 /// Optional `< 6 px` emitter splat pass context passed from `Renderer` into `HdrPipelines::encode`.
@@ -180,6 +181,8 @@ pub struct EmitterSplatInput<'a> {
     pub draws: &'a wgpu::Buffer,
     /// `WorldGpu::Persistent::indirect` buffer (`culled` status).
     pub culled: &'a wgpu::Buffer,
+    /// Resource stamp for `WorldGpu::Persistent`.
+    pub(crate) world_stamp: Option<&'a crate::renderer::ResourceStamp>,
     /// Conservative resolved depth (`1x R32Float`).
     pub resolved_depth_view: &'a wgpu::TextureView,
     /// `1x Rgba16Float` bloom resolve scratch target (`resolve_scratch`).
@@ -193,6 +196,7 @@ pub struct EmitterSplatInput<'a> {
 /// Compiled compute and render pipelines for the `< 6 px` emitter splat rule.
 #[derive(Debug)]
 pub struct EmitterSplatPipelines {
+    id: u64,
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
     draw_layout: wgpu::BindGroupLayout,
@@ -397,6 +401,7 @@ impl EmitterSplatPipelines {
         );
 
         Self {
+            id: crate::renderer::next_gpu_resource_id(),
             compute_layout,
             compute_pipeline,
             draw_layout,
@@ -417,6 +422,7 @@ impl EmitterSplatPipelines {
         encoder: &mut wgpu::CommandEncoder,
         state: &mut EmitterSplatState,
         input: &EmitterSplatInput<'_>,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         let count = input.emitter_quads.len();
@@ -439,27 +445,39 @@ impl EmitterSplatPipelines {
         tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
         let uploaded = (size_of::<SplatUniform>() as u64) + emitter_bytes + 16;
 
-        // Construct the compute bind group locally so `input.resolved_depth_view` is never cached
-        // by raw pointer address or retained beyond this command submission.
-        let compute_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("emitter splat compute"),
-            layout: &self.compute_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: input.glow_palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: input.colour_palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: quads_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: input.slots.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: input.draws.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: input.culled.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(input.resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 8, resource: instances_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: indirect_buf.as_entire_binding() },
-            ],
-        });
+        // Cached per-PaneTarget via resource generation stamps + Weak<()> lifetime tokens so
+        // `input.resolved_depth_view` is never keyed by raw pointer address or leaked.
+        let compute_bg = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::EmitterSplatCompute,
+            state.stamp.as_ref(),
+            input.world_stamp,
+            self.id,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("emitter splat compute"),
+                    layout: &self.compute_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: input.glow_palette.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: input.colour_palette.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: quads_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: input.slots.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: input.draws.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: input.culled.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(input.resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 8, resource: instances_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 9, resource: indirect_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
         let draw_bg = state.draw_bg.as_ref().expect("created with instances");
 
         {
@@ -468,7 +486,7 @@ impl EmitterSplatPipelines {
                 timestamp_writes: timing.compute_writes("gpu.emitter_splat_cull"),
             });
             cpass.set_pipeline(&self.compute_pipeline);
-            cpass.set_bind_group(0, &compute_bg, &[]);
+            cpass.set_bind_group(0, compute_bg.as_ref(), &[]);
             cpass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         }
 
@@ -531,14 +549,16 @@ pub(crate) struct EmitterSplatState {
     instances: Option<TrackedBuffer>,
     indirect: Option<TrackedBuffer>,
     draw_bg: Option<wgpu::BindGroup>,
+    stamp: Option<crate::renderer::ResourceStamp>,
 }
 
 impl EmitterSplatState {
     pub(crate) const fn new() -> Self {
-        Self { capacity: 0, emitter_quads: None, instances: None, indirect: None, draw_bg: None }
+        Self { capacity: 0, emitter_quads: None, instances: None, indirect: None, draw_bg: None, stamp: None }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.stamp = None;
         self.draw_bg = None;
         self.indirect = None;
         self.instances = None;
@@ -586,6 +606,7 @@ impl EmitterSplatState {
         self.instances = Some(instances_buf);
         self.indirect = Some(indirect_buf);
         self.draw_bg = Some(draw_bg);
+        self.stamp = Some(crate::renderer::ResourceStamp::new());
         self.capacity = new_cap;
     }
 }

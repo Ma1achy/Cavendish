@@ -120,6 +120,18 @@ impl ChunkKey {
     }
 }
 
+/// Identifier for a shared height-field evaluation group across layers of one recipe.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeightGroupKey {
+    /// Unique group identifier.
+    pub group: u64,
+    /// This solid's index inside the group (`0..count`).
+    pub member: usize,
+    /// Number of height-field members in the group.
+    pub count: usize,
+}
+
 /// What can be put in the world: anything with a box, a test of a point and a conservative
 /// `cover` (the [`Shape`] contract without the closed-form moments, which terrain has not).
 pub trait Solid: Sync + Send {
@@ -129,6 +141,57 @@ pub trait Solid: Sync + Send {
     fn contains(&self, point: Vec3) -> bool;
     /// What the solid says about every point of `boxed`: conservative, as [`Shape::cover`].
     fn cover(&self, boxed: &Aabb) -> Cover;
+    /// If this solid is a 2-D height field over an XY rectangle (`z` in `[bottom, top]`),
+    /// returns `Some((bottom, top))` at `(x, y)` (or `Some((f64::INFINITY, f64::NEG_INFINITY))`
+    /// when `(x, y)` is outside the XY rectangle); `None` when not a height field.
+    fn height_at(&self, _x: f64, _y: f64) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Returns this solid's shared height-field evaluation group, when it shares a compiled DAG with siblings.
+    #[doc(hidden)]
+    fn height_group(&self) -> Option<HeightGroupKey> {
+        None
+    }
+
+    /// Evaluates all members of this solid's shared height-field group at `(x, y)`, pushing `(bottom, top)` per member into `out`.
+    #[doc(hidden)]
+    fn eval_height_group(&self, _x: f64, _y: f64, _out: &mut Vec<(f64, f64)>) -> bool {
+        false
+    }
+
+    /// Optional forest role `(forest_id, is_wood)` so coarse `AnyCover` cells overlapping both thin
+    /// canopy wood and foliage of the same forest pick the foliage material.
+    #[doc(hidden)]
+    fn coarse_forest_role(&self) -> Option<(u64, bool)> {
+        None
+    }
+
+    /// Raw height interval `(raw_lo, raw_hi)` over `[b_lo_x..=b_hi_x] × [b_lo_y..=b_hi_y]` for a
+    /// height-field solid, independent of `z`.
+    #[doc(hidden)]
+    fn height_box_raw(&self, _b_lo_x: f64, _b_hi_x: f64, _b_lo_y: f64, _b_hi_y: f64) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Completes `cover(b)` for a height-field solid given its precomputed `(raw_lo, raw_hi)`.
+    #[doc(hidden)]
+    fn cover_with_height_box(&self, b: &Aabb, _raw_lo: f64, _raw_hi: f64) -> Cover {
+        self.cover(b)
+    }
+
+    /// Evaluates raw height intervals for all members of this solid's shared height group at once.
+    #[doc(hidden)]
+    fn eval_height_group_box(
+        &self,
+        _b_lo_x: f64,
+        _b_hi_x: f64,
+        _b_lo_y: f64,
+        _b_hi_y: f64,
+        _out: &mut Vec<Option<(f64, f64)>>,
+    ) -> bool {
+        false
+    }
 }
 
 impl<S: Shape + ?Sized> Solid for S {
@@ -607,8 +670,9 @@ pub fn voxelise_chunk_within(
     if near.is_empty() {
         return Ok(None);
     }
-    let mut walk = ChunkWalk { grid: &tree_grid, leaves: Vec::new(), work: 0, max_work };
-    walk.visit(&near, 0, CHUNK_DEPTH)?;
+    let root_len = near.len();
+    let mut walk = ChunkWalk { grid: &tree_grid, active_buf: near, leaves: Vec::new(), work: 0, max_work };
+    walk.visit(0, root_len, 0, CHUNK_DEPTH)?;
     if walk.leaves.is_empty() {
         return Ok(None);
     }
@@ -627,6 +691,7 @@ pub fn voxelise_chunk_within(
 
 struct ChunkWalk<'a> {
     grid: &'a Grid,
+    active_buf: Vec<Piece<'a>>,
     leaves: Vec<Leaf>,
     work: u64,
     max_work: u64,
@@ -644,31 +709,44 @@ impl ChunkWalk<'_> {
         Ok(())
     }
 
-    fn visit(&mut self, pieces: &[Piece<'_>], key: u32, level: u8) -> Result<(), VoxelError> {
+    fn visit(
+        &mut self,
+        active_start: usize,
+        active_len: usize,
+        key: u32,
+        level: u8,
+    ) -> Result<(), VoxelError> {
         let corner = decode(key);
         let side = 1u32 << level;
         let boxed = self.grid.sample_box(corner, side);
         // The pieces that may reach this block, in order; the first that covers it wholly owns it.
-        let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
+        let out_start = self.active_buf.len();
         let full = self.grid.samples_per_cell() as u8;
-        for piece in pieces {
+        for pos in active_start..active_start + active_len {
+            let piece = self.active_buf[pos];
             self.work += 1;
             match piece.solid.cover(&boxed) {
                 Cover::Outside => {}
-                Cover::Inside if active.is_empty() => {
+                Cover::Inside if self.active_buf.len() == out_start => {
                     self.spend()?;
                     self.leaves.push(Leaf { key, level, count: full, material: piece.material });
                     return Ok(());
                 }
-                _ => active.push(*piece),
+                _ => self.active_buf.push(piece),
             }
         }
-        self.spend()?;
-        if active.is_empty() {
+        if let Err(e) = self.spend() {
+            self.active_buf.truncate(out_start);
+            return Err(e);
+        }
+        let out_len = self.active_buf.len() - out_start;
+        if out_len == 0 {
             return Ok(());
         }
         if level == 0 {
-            let found = classify(&active, self.grid, corner, &mut self.work);
+            let found =
+                classify(&self.active_buf[out_start..out_start + out_len], self.grid, corner, &mut self.work);
+            self.active_buf.truncate(out_start);
             self.spend()?;
             if let Some((count, material)) = found {
                 self.leaves.push(Leaf { key, level, count, material });
@@ -677,8 +755,12 @@ impl ChunkWalk<'_> {
         }
         let before = self.leaves.len();
         for octant in 0..8 {
-            self.visit(&active, morton::child(key, level, octant), level - 1)?;
+            if let Err(e) = self.visit(out_start, out_len, morton::child(key, level, octant), level - 1) {
+                self.active_buf.truncate(out_start);
+                return Err(e);
+            }
         }
+        self.active_buf.truncate(out_start);
         let new = &self.leaves[before..];
         if new.len() == 8
             && new
@@ -898,7 +980,19 @@ pub fn brick_of_pieces(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: C
     let mut brick = Brick::empty(level, key);
     let mut tally = vec![[0u32; MAX_MATERIALS + 1]; 64];
     let mut leaves = Vec::new();
-    fill(&near, boxed.lo, cell, 0, CHUNK_DEPTH, &mut brick, &mut tally, &mut leaves);
+    let col_boxes = (0..near.len()).map(|_| BrickColState::Unknown).collect();
+    let mut walk = BrickWalk {
+        near: &near,
+        col_boxes,
+        group_buf: Vec::new(),
+        active_buf: (0..near.len()).collect(),
+        lo: boxed.lo,
+        cell,
+        brick: &mut brick,
+        tally: &mut tally,
+        leaves: &mut leaves,
+    };
+    walk.fill(0, near.len(), 0, CHUNK_DEPTH);
     if brick.mask == 0 {
         return None;
     }
@@ -915,70 +1009,163 @@ pub fn brick_of_pieces(pieces: &[Piece<'_>], grid: &WorldGrid, level: u8, key: C
     Some(brick)
 }
 
-/// Fills the block of `1 << depth` cells at `morton_key` of a brick whose first cell's corner is
-/// `lo` and whose cells are `cell` metres, from the pieces that may reach it (in their order),
-/// merging eight equal child leaves in Morton order (`WL-M3`).
-#[allow(clippy::too_many_arguments)]
-fn fill(
-    pieces: &[Piece<'_>],
+const BRICK_COL_SLOTS: usize = 16 + 64 + 256 + 1024;
+
+#[inline]
+fn brick_col_slot(depth: u8, cx: u32, cy: u32) -> usize {
+    match depth {
+        3 => ((cy >> 3) * 4 + (cx >> 3)) as usize,
+        2 => 16 + ((cy >> 2) * 8 + (cx >> 2)) as usize,
+        1 => 80 + ((cy >> 1) * 16 + (cx >> 1)) as usize,
+        _ => 336 + (cy * 32 + cx) as usize,
+    }
+}
+
+enum BrickColState {
+    Unknown,
+    None,
+    Slots(Vec<Option<(f64, f64)>>),
+}
+
+struct BrickWalk<'a> {
+    near: &'a [Piece<'a>],
+    col_boxes: Vec<BrickColState>,
+    group_buf: Vec<Option<(f64, f64)>>,
+    active_buf: Vec<usize>,
     lo: Vec3,
     cell: f64,
-    morton_key: u32,
-    depth: u8,
-    brick: &mut Brick,
-    tally: &mut [[u32; MAX_MATERIALS + 1]],
-    leaves: &mut Vec<Leaf>,
-) {
-    let corner = decode(morton_key);
-    let side = 1u32 << depth;
-    let at = lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * cell;
-    let s = f64::from(side) * cell;
-    let block = Aabb::new(at, at + Vec3::new(s, s, s));
-    let mut active: Vec<Piece<'_>> = Vec::with_capacity(pieces.len());
-    let mut whole = None;
-    for piece in pieces {
-        match piece.solid.cover(&block) {
-            Cover::Outside => {}
-            Cover::Inside if active.is_empty() => {
-                whole = Some(piece.material);
-                break;
-            }
-            _ => active.push(*piece),
+    brick: &'a mut Brick,
+    tally: &'a mut [[u32; MAX_MATERIALS + 1]],
+    leaves: &'a mut Vec<Leaf>,
+}
+
+impl BrickWalk<'_> {
+    fn cover_piece(&mut self, idx: usize, block: &Aabb, depth: u8, corner: [u32; 3]) -> Cover {
+        let piece = &self.near[idx];
+        if depth > 3 {
+            return piece.solid.cover(block);
         }
+        let slot = brick_col_slot(depth, corner[0], corner[1]);
+        match &self.col_boxes[idx] {
+            BrickColState::None => return piece.solid.cover(block),
+            BrickColState::Slots(slots) => {
+                if let Some((raw_lo, raw_hi)) = slots[slot] {
+                    return piece.solid.cover_with_height_box(block, raw_lo, raw_hi);
+                }
+            }
+            BrickColState::Unknown => {
+                if piece.solid.height_box_raw(block.lo.x, block.hi.x, block.lo.y, block.hi.y).is_some() {
+                    self.col_boxes[idx] = BrickColState::Slots(vec![None; BRICK_COL_SLOTS]);
+                } else {
+                    self.col_boxes[idx] = BrickColState::None;
+                    return piece.solid.cover(block);
+                }
+            }
+        }
+        if let Some(gk) = piece.solid.height_group()
+            && piece.solid.eval_height_group_box(
+                block.lo.x,
+                block.hi.x,
+                block.lo.y,
+                block.hi.y,
+                &mut self.group_buf,
+            )
+        {
+            for (other_idx, other) in self.near.iter().enumerate() {
+                if let Some(ogk) = other.solid.height_group()
+                    && ogk.group == gk.group
+                    && let Some(Some(raw)) = self.group_buf.get(ogk.member).copied()
+                {
+                    if matches!(self.col_boxes[other_idx], BrickColState::Unknown) {
+                        self.col_boxes[other_idx] = BrickColState::Slots(vec![None; BRICK_COL_SLOTS]);
+                    }
+                    if let BrickColState::Slots(slots) = &mut self.col_boxes[other_idx] {
+                        slots[slot] = Some(raw);
+                    }
+                }
+            }
+            if let BrickColState::Slots(slots) = &self.col_boxes[idx]
+                && let Some((raw_lo, raw_hi)) = slots[slot]
+            {
+                return piece.solid.cover_with_height_box(block, raw_lo, raw_hi);
+            }
+        }
+        let raw = piece
+            .solid
+            .height_box_raw(block.lo.x, block.hi.x, block.lo.y, block.hi.y)
+            .expect("height_box_raw consistent");
+        if let BrickColState::Slots(slots) = &mut self.col_boxes[idx] {
+            slots[slot] = Some(raw);
+        }
+        piece.solid.cover_with_height_box(block, raw.0, raw.1)
     }
-    let material = match (whole, active.first()) {
-        (Some(m), _) => m,
-        (None, Some(first)) if depth == 0 => first.material,
-        (None, Some(_)) => {
-            let before = leaves.len();
-            for octant in 0..8u32 {
-                fill(
-                    &active,
-                    lo,
-                    cell,
-                    morton::child(morton_key, depth, octant),
-                    depth - 1,
-                    brick,
-                    tally,
-                    leaves,
-                );
+
+    fn fill(&mut self, active_start: usize, active_len: usize, morton_key: u32, depth: u8) {
+        let corner = decode(morton_key);
+        let side = 1u32 << depth;
+        let at =
+            self.lo + Vec3::new(f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])) * self.cell;
+        let s = f64::from(side) * self.cell;
+        let block = Aabb::new(at, at + Vec3::new(s, s, s));
+        let out_start = self.active_buf.len();
+        let mut whole = None;
+        for pos in active_start..active_start + active_len {
+            let idx = self.active_buf[pos];
+            let cover = self.cover_piece(idx, &block, depth, corner);
+            match cover {
+                Cover::Outside => {}
+                Cover::Inside if self.active_buf.len() == out_start => {
+                    whole = Some(self.near[idx].material);
+                    break;
+                }
+                _ => self.active_buf.push(idx),
             }
-            let new = &leaves[before..];
-            if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material) {
-                let merged = Leaf { key: morton_key, level: depth, count: 1, material: new[0].material };
-                leaves.truncate(before);
-                leaves.push(merged);
-            }
-            return;
         }
-        (None, None) => return,
-    };
-    leaves.push(Leaf { key: morton_key, level: depth, count: 1, material });
-    for z in corner[2]..corner[2] + side {
-        for y in corner[1]..corner[1] + side {
-            for x in corner[0]..corner[0] + side {
-                brick.set([x, y, z]);
-                tally[sub_index([x, y, z])][usize::from(material)] += 1;
+        let out_len = self.active_buf.len() - out_start;
+        let first_idx = (out_len > 0).then(|| self.active_buf[out_start]);
+        let material = match (whole, first_idx) {
+            (Some(m), _) => m,
+            (None, Some(first_idx)) if depth == 0 => {
+                let first = self.near[first_idx];
+                let mut m = first.material;
+                if let Some((fid, true)) = first.solid.coarse_forest_role()
+                    && let Some(fol_idx) = self.active_buf[out_start + 1..out_start + out_len]
+                        .iter()
+                        .copied()
+                        .find(|&j| self.near[j].solid.coarse_forest_role() == Some((fid, false)))
+                {
+                    m = self.near[fol_idx].material;
+                }
+                m
+            }
+            (None, Some(_)) => {
+                let before = self.leaves.len();
+                for octant in 0..8u32 {
+                    self.fill(out_start, out_len, morton::child(morton_key, depth, octant), depth - 1);
+                }
+                self.active_buf.truncate(out_start);
+                let new = &self.leaves[before..];
+                if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material)
+                {
+                    let merged = Leaf { key: morton_key, level: depth, count: 1, material: new[0].material };
+                    self.leaves.truncate(before);
+                    self.leaves.push(merged);
+                }
+                return;
+            }
+            (None, None) => {
+                self.active_buf.truncate(out_start);
+                return;
+            }
+        };
+        self.active_buf.truncate(out_start);
+        self.leaves.push(Leaf { key: morton_key, level: depth, count: 1, material });
+        for z in corner[2]..corner[2] + side {
+            for y in corner[1]..corner[1] + side {
+                for x in corner[0]..corner[0] + side {
+                    self.brick.set([x, y, z]);
+                    self.tally[sub_index([x, y, z])][usize::from(material)] += 1;
+                }
             }
         }
     }
@@ -1064,6 +1251,14 @@ impl Solid for Terrain {
             },
             |x, y| self.height(x, y),
         )
+    }
+
+    fn height_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if x >= self.lo[0] && x <= self.hi[0] && y >= self.lo[1] && y <= self.hi[1] {
+            Some((self.bottom, self.height(x, y)))
+        } else {
+            Some((f64::INFINITY, f64::NEG_INFINITY))
+        }
     }
 }
 

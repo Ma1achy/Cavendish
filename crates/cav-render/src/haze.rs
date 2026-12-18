@@ -871,6 +871,7 @@ pub(crate) struct HazeGpu {
     cores: TrackedBuffer,
     scratch: Option<HazeScratch>,
     frame_index: u32,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 impl HazeGpu {
@@ -997,6 +998,7 @@ impl HazeGpu {
             cores,
             scratch: None,
             frame_index: 0,
+            stamp: crate::renderer::ResourceStamp::new(),
         }
     }
 
@@ -1026,6 +1028,7 @@ impl HazeGpu {
         encoder: &mut wgpu::CommandEncoder,
         pane_size: [u32; 2],
         resolved_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         light_group: &wgpu::BindGroup,
         scene_target_view: &wgpu::TextureView,
         hdr_samples: Option<u32>,
@@ -1054,18 +1057,27 @@ impl HazeGpu {
             self.scratch = Some(HazeScratch::new(gpu, &self.comp_layout, pane_size));
         }
 
-        let march_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("haze march"),
-            layout: &self.march_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: self.cores.as_entire_binding() },
-            ],
-        });
+        let march_bg = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::HazeMarch,
+            Some(&self.stamp),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("haze march"),
+                    layout: &self.march_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 2, resource: self.cores.as_entire_binding() },
+                    ],
+                })
+            },
+        );
         let scratch = self.scratch.as_ref().expect("allocated above");
 
         {
@@ -1085,7 +1097,7 @@ impl HazeGpu {
                 ..Default::default()
             });
             pass.set_pipeline(&self.march_pipeline);
-            pass.set_bind_group(0, &march_bg, &[]);
+            pass.set_bind_group(0, march_bg.as_ref(), &[]);
             pass.set_bind_group(1, light_group, &[]);
             pass.draw(0..3, 0..1);
         }

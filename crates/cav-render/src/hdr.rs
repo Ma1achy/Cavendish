@@ -1278,13 +1278,41 @@ impl HdrPipelines {
         auto_exposure: &mut Option<AutoExposureGpu>,
         workgroups_override: Option<u32>,
         colour_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         post: &HdrPost,
         mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
         mut sky_splat: Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
+        mut sky_stars: Option<crate::sky::HdrSkyStarsContext<'_>>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+
+        if post.bloom_strength <= 0.0 && post.auto_exposure == AutoExposureSpec::Off && sky_stars.is_none() {
+            if post.control != HdrControl::ChainPerPane {
+                *targets.per_pane_chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let mut final_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr final"),
+                timestamp_writes: timing.render_writes("gpu.hdr_final"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: colour_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            final_pass.set_pipeline(&self.final_pipeline);
+            final_pass.set_bind_group(0, &targets.final_zero_bind_group, &[]);
+            final_pass.draw(0..3, 0..1);
+            return (1, 1, 0, 0, size_of::<HdrFinalUniform>() as u64);
+        }
 
         let mut encode_chain =
             |resolved_view: &wgpu::TextureView,
@@ -1293,6 +1321,7 @@ impl HdrPipelines {
              auto_expo_opt: &mut Option<AutoExposureGpu>,
              splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
              sky_splat_opt: &mut Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
+             sky_stars_opt: &mut Option<crate::sky::HdrSkyStarsContext<'_>>,
              timing: &mut crate::gpu_time::FrameTiming<'_>| {
                 {
                     let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1347,12 +1376,13 @@ impl HdrPipelines {
                             slots: ctx.buffers.slots,
                             draws: ctx.buffers.draws,
                             culled: ctx.buffers.culled,
+                            world_stamp: Some(ctx.buffers.stamp),
                             resolved_depth_view: ctx.resolved_depth_view,
                             resolve_scratch_view: resolved_view,
                             hdr_scene_view: &targets.scene_view,
                             hdr_depth_view: ctx.hdr_depth_view,
                         };
-                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, timing)
+                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, bg_cache, timing)
                     } else {
                         (0, 0, 0, 0, 0)
                     };
@@ -1370,11 +1400,33 @@ impl HdrPipelines {
                         resolved_view,
                         &targets.scene_view,
                         ctx.hdr_depth_view,
+                        bg_cache,
                         timing,
                     )
                 } else {
                     (0, 0, 0, 0, 0)
                 };
+
+                let (star_passes, star_draws, star_dispatches, star_indirect, star_bytes) =
+                    if let Some(ctx) = sky_stars_opt.as_mut() {
+                        ctx.pipelines.encode(
+                            gpu,
+                            encoder,
+                            ctx.state,
+                            ctx.sky_bind_group,
+                            ctx.resolved_depth_view,
+                            resolved_view,
+                            &targets.scene_view,
+                            ctx.hdr_depth_view,
+                            bg_cache,
+                            ctx.stars,
+                            ctx.photometry,
+                            ctx.bloom_active && post.bloom_strength > 0.0,
+                            timing,
+                        )
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
 
                 let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
                     let weights = resolve_psf_weights(
@@ -1434,11 +1486,16 @@ impl HdrPipelines {
                     final_pass.draw(0..3, 0..1);
                 }
                 (
-                    2 + ae_passes + splat_passes + sky_passes + bloom_passes,
-                    2 + splat_draws + sky_draws + bloom_draws,
-                    ae_dispatches + splat_dispatches + sky_dispatches,
-                    splat_indirect + sky_indirect,
-                    (size_of::<HdrFinalUniform>() as u64) + ae_bytes + splat_bytes + sky_bytes + bloom_bytes,
+                    2 + ae_passes + splat_passes + sky_passes + star_passes + bloom_passes,
+                    2 + splat_draws + sky_draws + star_draws + bloom_draws,
+                    ae_dispatches + splat_dispatches + sky_dispatches + star_dispatches,
+                    splat_indirect + sky_indirect + star_indirect,
+                    (size_of::<HdrFinalUniform>() as u64)
+                        + ae_bytes
+                        + splat_bytes
+                        + sky_bytes
+                        + star_bytes
+                        + bloom_bytes,
                 )
             };
 
@@ -1459,6 +1516,7 @@ impl HdrPipelines {
                 auto_exposure,
                 &mut splat,
                 &mut sky_splat,
+                &mut sky_stars,
                 timing,
             );
         }
@@ -1475,6 +1533,7 @@ impl HdrPipelines {
             auto_exposure,
             &mut splat,
             &mut sky_splat,
+            &mut sky_stars,
             timing,
         )
     }
@@ -1595,6 +1654,7 @@ pub(crate) struct HdrPaneTargets {
     pub(crate) samples: u32,
     pub(crate) _scene_tex: TrackedTexture,
     pub(crate) scene_view: wgpu::TextureView,
+    pub(crate) resolve_pipeline: wgpu::RenderPipeline,
     pub(crate) resolve_bind_group: wgpu::BindGroup,
     pub(crate) final_zero_bind_group: wgpu::BindGroup,
     pub(crate) final_bloom_bind_group: Mutex<Option<(u64, wgpu::BindGroup)>>,
@@ -1659,6 +1719,7 @@ impl HdrPaneTargets {
             samples,
             _scene_tex: scene_tex,
             scene_view,
+            resolve_pipeline: pipelines.resolve_pipeline.clone(),
             resolve_bind_group,
             final_zero_bind_group,
             final_bloom_bind_group: Mutex::new(None),

@@ -73,11 +73,13 @@
 pub mod air;
 pub mod ambisonics;
 pub mod bands;
+pub mod builders;
 pub mod clock;
 pub mod delay;
 pub mod direct;
 pub mod echo;
 pub mod hrtf;
+pub mod manifest;
 pub mod material;
 pub mod occlusion;
 pub mod panning;
@@ -108,6 +110,11 @@ pub use ambisonics::{
     MAX_AMBISONIC_ORDER, default_ambisonic_decoders, sh_basis_n3d, sn3d_to_n3d_factor,
 };
 pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
+pub use builders::{
+    ContactImpactSpec, DEFAULT_TYRE_REF_POWER_W, DEFAULT_TYRE_REF_SPEED_M_S, DEFAULT_TYRE_SPEED_EXPONENT,
+    DEFAULT_WIND_REF_POWER_W, FootstepSpec, IMPACT_WINDOW_SAMPLES, VehicleEngineSpec, VehicleTyreSpec,
+    WindNoiseSpec,
+};
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};
 pub use direct::{
@@ -127,6 +134,11 @@ pub use hrtf::{
     MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_HRTF_META_BYTES, MIN_HRIR_TAPS, default_hrtf_set,
     encode_cavhrtf_bytes, estimate_hrir_pair_ild_db, estimate_hrir_pair_itd_us, listener_local_direction,
     spherical_direction,
+};
+pub use manifest::{
+    CC0_CANONICAL_LICENCE, MAX_SAMPLE_ID_LEN, MAX_SAMPLE_MANIFEST_ENTRIES, MAX_SAMPLE_PATH_LEN,
+    MAX_SAMPLE_SOURCE_LEN, SampleLicence, SampleManifest, SampleManifestEntry, SampleManifestError,
+    SampleRegistry,
 };
 pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
@@ -164,8 +176,9 @@ pub use reverb::{
 };
 pub use ring::{BlockRing, StereoFrame};
 pub use source::{
-    Directivity, EAR_BAND_CENTRES_HZ, EAR_BANDS, GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS,
-    SoundSource, SourceAttachment, SourceId, TonePartial,
+    BAND_NOISE_TABLE_LEN, Directivity, EAR_BAND_CENTRES_HZ, EAR_BAND_MAX_HZ, EAR_BAND_MIN_HZ, EAR_BANDS,
+    GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS, PowerNormControl, SoundSource, SourceAttachment,
+    SourceId, TonePartial, measure_octave_band_powers,
 };
 pub use source_tree::{
     AudibilityConfig, AudibilityItemInput, AudibilityReport, BandCutResult, CELL_POS_BITS, CELL_POS_UNITS,

@@ -1,0 +1,431 @@
+(
+    description: "Iconic Cycladic blue-dome church (10.5 x 14.0 x 11.5 m) with limestone terraced podium, wide front steps, cruciform barrel-vaulted nave and apse, cylindrical drum with clerestory windows, ribbed Cobalt Blue dome with whitewashed finial cross, side bell-cote with hanging iron bell, and candlelight entrance porch.",
+    parts: [
+        // --- Limestone terraced podium & wide front stone steps (z = -8.0..0.7 m) ---
+        Cuboid(
+            min: (-5.25, -7.0, -8.0),
+            max: (5.25, 5.2, 0.70),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-2.80, 5.2, -8.0),
+            max: (2.80, 6.1, 0.70),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-2.80, 6.1, -8.0),
+            max: (2.80, 7.0, 0.35),
+            material: "limestone",
+        ),
+        // Flanking low whitewashed step cheek walls
+        Cuboid(
+            min: (-3.25, 5.2, 0.0),
+            max: (-2.80, 6.8, 1.15),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (2.80, 5.2, 0.0),
+            max: (3.25, 6.8, 1.15),
+            material: "whitewash",
+        ),
+
+        // --- Cruciform barrel-vaulted whitewashed nave, transepts & apse ---
+        Cuboid(
+            min: (-3.40, -5.8, 0.70),
+            max: (3.40, 4.4, 3.30),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (0.0, -5.8, 2.70),
+            p1: (0.0, 4.4, 2.70),
+            r0: 3.40,
+            r1: 3.40,
+            material: "whitewash",
+        ),
+        // Transept wings
+        Cuboid(
+            min: (-5.10, -3.1, 0.70),
+            max: (5.10, 2.1, 3.10),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-5.10, -0.5, 2.40),
+            p1: (5.10, -0.5, 2.40),
+            r0: 2.60,
+            r1: 2.60,
+            material: "whitewash",
+        ),
+        // Semi-circular South sanctuary apse + half-dome
+        Cylinder(
+            p0: (0.0, -5.7, 0.70),
+            p1: (0.0, -5.7, 3.40),
+            r0: 2.30,
+            r1: 2.30,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (0.0, -5.7, 3.40),
+            radii: (2.30, 1.30, 1.40),
+            material: "whitewash",
+        ),
+        // Projecting front entrance porch narthex
+        Cuboid(
+            min: (-2.10, 4.2, 0.70),
+            max: (2.10, 5.3, 2.80),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (0.0, 4.2, 2.30),
+            p1: (0.0, 5.3, 2.30),
+            r0: 2.10,
+            r1: 2.10,
+            material: "whitewash",
+        ),
+
+        // Hollow cruciform interior
+        Cuboid(
+            min: (-2.85, -5.25, 0.75),
+            max: (2.85, 3.85, 2.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -5.25, 2.70),
+            p1: (0.0, 3.85, 2.70),
+            r0: 2.85,
+            r1: 2.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.55, -2.55, 0.75),
+            max: (4.55, 1.55, 2.65),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Cylindrical whitewashed drum (r = 3.1 m, z = 5.4..7.2 m) ---
+        Cylinder(
+            p0: (0.0, -0.5, 5.10),
+            p1: (0.0, -0.5, 7.20),
+            r0: 3.10,
+            r1: 3.10,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (0.0, -0.5, 6.85),
+            p1: (0.0, -0.5, 7.25),
+            r0: 3.25,
+            r1: 3.25,
+            material: "whitewash",
+        ),
+        // Hollow inside drum
+        Cylinder(
+            p0: (0.0, -0.5, 4.00),
+            p1: (0.0, -0.5, 7.05),
+            r0: 2.55,
+            r1: 2.55,
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Clerestory arched windows around drum (cutout + window-glow) ---
+        // North clerestory
+        Cuboid(
+            min: (-0.38, 1.85, 5.75),
+            max: (0.38, 2.85, 6.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, 1.85, 6.35),
+            p1: (0.0, 2.85, 6.35),
+            r0: 0.38,
+            r1: 0.38,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.35, 2.05, 5.80),
+            max: (0.35, 2.40, 6.55),
+            material: "window-glow",
+        ),
+        // South clerestory
+        Cuboid(
+            min: (-0.38, -3.85, 5.75),
+            max: (0.38, -2.85, 6.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -3.85, 6.35),
+            p1: (0.0, -2.85, 6.35),
+            r0: 0.38,
+            r1: 0.38,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.35, -3.40, 5.80),
+            max: (0.35, -3.05, 6.55),
+            material: "window-glow",
+        ),
+        // East clerestory
+        Cuboid(
+            min: (2.35, -0.88, 5.75),
+            max: (3.35, -0.12, 6.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (2.35, -0.50, 6.35),
+            p1: (3.35, -0.50, 6.35),
+            r0: 0.38,
+            r1: 0.38,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (2.55, -0.85, 5.80),
+            max: (2.90, -0.15, 6.55),
+            material: "window-glow",
+        ),
+        // West clerestory
+        Cuboid(
+            min: (-3.35, -0.88, 5.75),
+            max: (-2.35, -0.12, 6.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-3.35, -0.50, 6.35),
+            p1: (-2.35, -0.50, 6.35),
+            r0: 0.38,
+            r1: 0.38,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.90, -0.85, 5.80),
+            max: (-2.55, -0.15, 6.55),
+            material: "window-glow",
+        ),
+
+        // --- Iconic ribbed Cobalt Blue Dome (radii: 3.2, 3.2, 2.6) + finial & cross ---
+        Ellipsoid(
+            centre: (0.0, -0.5, 7.20),
+            radii: (3.20, 3.20, 2.60),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (0.0, -0.5, 7.20),
+            radii: (3.42, 0.32, 2.72),
+            material: "aegean-blue",
+        ),
+        Ellipsoid(
+            centre: (0.0, -0.5, 7.20),
+            radii: (0.32, 3.42, 2.72),
+            material: "aegean-blue",
+        ),
+        // Whitewashed lantern finial & cross (up to z = 11.50 m)
+        Cylinder(
+            p0: (0.0, -0.5, 9.55),
+            p1: (0.0, -0.5, 10.15),
+            r0: 0.56,
+            r1: 0.48,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (0.0, -0.5, 10.15),
+            radii: (0.52, 0.52, 0.36),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-0.18, -0.68, 10.35),
+            max: (0.18, -0.32, 11.50),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-0.58, -0.68, 10.88),
+            max: (0.58, -0.32, 11.24),
+            material: "whitewash",
+        ),
+
+        // --- Whitewashed bell-cote (kampanario) on East transept gable + hanging bell ---
+        Cuboid(
+            min: (4.35, -1.65, 3.40),
+            max: (5.10, 0.65, 6.10),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (4.35, -0.50, 6.10),
+            p1: (5.10, -0.50, 6.10),
+            r0: 1.15,
+            r1: 1.15,
+            material: "whitewash",
+        ),
+        Ellipsoid(
+            centre: (4.72, -0.50, 7.35),
+            radii: (0.28, 0.28, 0.32),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (4.20, -1.15, 4.10),
+            max: (5.25, 0.15, 5.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (4.20, -0.50, 5.45),
+            p1: (5.25, -0.50, 5.45),
+            r0: 0.65,
+            r1: 0.65,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Hanging iron bell inside kampanario arch
+        Cylinder(
+            p0: (4.72, -0.50, 6.05),
+            p1: (4.72, -0.50, 5.55),
+            r0: 0.10,
+            r1: 0.10,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 6.05,
+                length_m: 1.10,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (4.72, -0.50, 5.55),
+            p1: (4.72, -0.50, 4.95),
+            r0: 0.18,
+            r1: 0.36,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 6.05,
+                length_m: 1.10,
+                rigid_bob: true,
+            )),
+        ),
+
+        // --- Recessed arched entrance porch with warm candlelight glow ---
+        Cuboid(
+            min: (-1.05, 3.60, 0.70),
+            max: (1.05, 5.45, 2.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, 3.60, 2.35),
+            p1: (0.0, 5.45, 2.35),
+            r0: 1.05,
+            r1: 1.05,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Candlelight glow recessed inside sanctuary portal + ajar Aegean-blue doors
+        Cuboid(
+            min: (-0.85, 3.65, 0.75),
+            max: (0.85, 4.02, 2.35),
+            material: "window-glow",
+        ),
+        Cylinder(
+            p0: (0.0, 3.65, 2.35),
+            p1: (0.0, 4.02, 2.35),
+            r0: 0.85,
+            r1: 0.85,
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-1.05, 4.15, 0.70),
+            max: (-0.50, 4.65, 2.45),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (0.50, 4.15, 0.70),
+            max: (1.05, 4.65, 2.45),
+            material: "aegean-blue",
+        ),
+
+        // --- Transept side windows (cutout + window-glow) ---
+        Cuboid(
+            min: (-5.25, -1.00, 1.55),
+            max: (-4.40, 0.00, 2.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.80, -0.95, 1.60),
+            max: (-4.45, -0.05, 2.70),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (4.40, -1.00, 1.55),
+            max: (5.25, 0.00, 2.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (4.45, -0.95, 1.60),
+            max: (4.80, -0.05, 2.70),
+            material: "window-glow",
+        ),
+
+        // --- Flanking hanging porch lanterns (RopeHanging) ---
+        Cuboid(
+            min: (-1.85, 5.15, 3.00),
+            max: (-1.50, 5.75, 3.35),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-1.68, 5.65, 3.10),
+            p1: (-1.68, 5.65, 2.45),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.10,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-1.68, 5.65, 2.25),
+            radii: (0.24, 0.24, 0.28),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.10,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+        Cuboid(
+            min: (1.50, 5.15, 3.00),
+            max: (1.85, 5.75, 3.35),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (1.68, 5.65, 3.10),
+            p1: (1.68, 5.65, 2.45),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.10,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (1.68, 5.65, 2.25),
+            radii: (0.24, 0.24, 0.28),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.10,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

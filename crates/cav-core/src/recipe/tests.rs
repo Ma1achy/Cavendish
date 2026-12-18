@@ -2,7 +2,7 @@
 //! number it is held to, and has a control arm that fails when the property is broken.
 
 use super::*;
-use crate::voxel::world::Terrain;
+use crate::voxel::world::{HeightField, Terrain, height_field_cover};
 
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
@@ -1381,4 +1381,203 @@ fn prefab_core_primitives_cutouts_boathull_and_spatial_grid() {
     let left = Generator::voxelise_pieces(&pieces, &grid, ChunkKey::new(-1, 0, 0)).unwrap().unwrap();
     let right = Generator::voxelise_pieces(&pieces, &grid, ChunkKey::new(0, 0, 0)).unwrap().unwrap();
     assert!(!left.tree.leaves.is_empty() && !right.tree.leaves.is_empty());
+
+    // Per-material AABB tightness: material 4 (tiny ellipsoid at z = 3.2) has bounds strictly
+    // smaller than the full prefab bounds, so a box near z = 0..1 is Cover::Outside for mat 4.
+    let small_parts_prefab = Arc::new(CompiledPrefab::new(vec![
+        CompiledPrefabPart::cuboid([-10.0, -10.0, 0.0], [10.0, 10.0, 2.0], 1, false, None),
+        CompiledPrefabPart::ellipsoid([8.0, 8.0, 12.0], [0.5, 0.5, 0.5], 4, false, None),
+    ]));
+    let big_inst = Arc::new(PrefabInstanceSolid::new(small_parts_prefab, [0.0, 0.0, 0.0], 0.0, 1.0));
+    let big_index = Arc::new(PrefabSpatialIndex::new(vec![big_inst]));
+    let big_slices = PrefabMaterialSolid::slices(&big_index);
+    let mat4_solid = &big_slices.iter().find(|(_, m)| *m == 4).unwrap().0;
+    assert_eq!(
+        mat4_solid.cover(&Aabb::new(Vec3::new(-9.0, -9.0, 0.0), Vec3::new(0.0, 0.0, 2.0))),
+        Cover::Outside
+    );
+    assert_eq!(
+        mat4_solid.cover(&Aabb::new(Vec3::new(7.0, 7.0, 11.0), Vec3::new(9.0, 9.0, 13.0))),
+        Cover::Mixed
+    );
+
+    // Exact coarse-LOD geometry tightening: a tall cone (`Cylinder` tapering r0=6 -> r1=0.2)
+    // must report `Cover::Outside` in upper-corner boxes outside the cone, a 45 deg rotated
+    // roof must report `Cover::Outside` in off-plane corners, and a box completely inside a
+    // cutout must report `Cover::Outside`.
+    let cone_and_roof = Arc::new(CompiledPrefab::new(vec![
+        CompiledPrefabPart::cuboid([-4.0, -4.0, 0.0], [4.0, 4.0, 6.0], 1, false, None),
+        CompiledPrefabPart::cuboid([-2.0, -2.0, 1.0], [2.0, 2.0, 5.0], 1, true, None),
+        CompiledPrefabPart::cylinder([0.0, 0.0, 6.0], [0.0, 0.0, 20.0], 6.0, 0.2, 2, false, None),
+        CompiledPrefabPart::rotated_box([10.0, 0.0, 4.0], [8.0, 4.0, 0.5], [0.0, 45.0, 0.0], 3, false, None),
+    ]));
+    let cr_inst = Arc::new(PrefabInstanceSolid::new(cone_and_roof, [0.0, 0.0, 0.0], 30.0, 1.0));
+    let cr_idx = Arc::new(PrefabSpatialIndex::new(vec![cr_inst]));
+    let cr_slices = PrefabMaterialSolid::slices(&cr_idx);
+    let mat1 = &cr_slices.iter().find(|(_, m)| *m == 1).unwrap().0;
+    let mat2 = &cr_slices.iter().find(|(_, m)| *m == 2).unwrap().0;
+    let mat3 = &cr_slices.iter().find(|(_, m)| *m == 3).unwrap().0;
+    assert_eq!(
+        mat1.cover(&Aabb::new(Vec3::new(-0.8, -0.8, 2.0), Vec3::new(0.8, 0.8, 4.0))),
+        Cover::Outside,
+        "box wholly inside cuboid cutout must be Outside"
+    );
+    assert_eq!(
+        mat2.cover(&Aabb::new(Vec3::new(3.5, 3.5, 17.0), Vec3::new(5.5, 5.5, 19.5))),
+        Cover::Outside,
+        "upper corner outside tapered cone radius must be Outside"
+    );
+    assert_eq!(
+        mat2.cover(&Aabb::new(Vec3::new(-0.5, -0.5, 17.0), Vec3::new(0.5, 0.5, 19.5))),
+        Cover::Mixed,
+        "apex region inside tapered cone must remain Mixed"
+    );
+    assert_eq!(
+        mat3.cover(&Aabb::new(Vec3::new(5.5, -1.0, 6.0), Vec3::new(7.0, 1.0, 7.5))),
+        Cover::Outside,
+        "off-plane corner of 45 deg RotatedBox roof must be Outside"
+    );
+}
+
+#[test]
+fn eval_box_encloses_eval_and_is_tight_on_warped_ridged() {
+    let seed = 0x5EED_BEEFu64;
+    let fbm = Expr::Fbm { spacing_log2: 5, octaves: 5, gain: 0.5, amplitude: 18.0, salt: 1 };
+    let ridged = Expr::Ridged { spacing_log2: 6, octaves: 5, gain: 0.55, amplitude: 45.0, salt: 2 };
+    let warped_ridged = Expr::Warp {
+        spacing_log2: 6,
+        octaves: 4,
+        displacement_m: 24.0,
+        salt: 3,
+        inner: boxed(ridged.clone()),
+    };
+    let smooth = Expr::Smoothstep { edge0: 10.0, edge1: 60.0, x: boxed(warped_ridged.clone()) };
+    let spline = Expr::Spline {
+        x: boxed(fbm.clone()),
+        points: vec![(-25.0, -5.0), (0.0, 12.0), (15.0, 48.0), (30.0, 95.0)],
+    };
+    let mixed = Expr::Mix {
+        a: boxed(spline.clone()),
+        b: boxed(Expr::Mul(boxed(Expr::Const(80.0)), boxed(smooth.clone()))),
+        t: boxed(Expr::Radial { cx: 10.0, cy: -15.0, rx: 120.0, ry: 90.0 }),
+    };
+    let gauss_ramp = Expr::Add(
+        boxed(Expr::Mul(
+            boxed(Expr::Const(12.0)),
+            boxed(Expr::Gaussian { cx: -20.0, cy: 30.0, sx: 18.0, sy: 25.0 }),
+        )),
+        boxed(Expr::Mul(
+            boxed(Expr::Const(7.5)),
+            boxed(Expr::Ramp { x0: -40.0, y0: -20.0, x1: 60.0, y1: 50.0 }),
+        )),
+    );
+    let sines_expr = Expr::Sines { wavelength: 37.0, salt: 9 };
+
+    let exprs = [
+        ("fbm", &fbm),
+        ("ridged", &ridged),
+        ("warped_ridged", &warped_ridged),
+        ("smooth", &smooth),
+        ("spline", &spline),
+        ("mixed", &mixed),
+        ("gauss_ramp", &gauss_ramp),
+        ("sines", &sines_expr),
+    ];
+
+    let boxes = [
+        (-12.0, -0.8, -15.0, -3.8), // 11.2m chunk-scale box
+        (24.0, 26.8, -42.0, -39.2), // 2.8m sub-tile box
+        (-110.0, -20.4, 5.0, 94.6), // 89.6m coarse-brick box
+        (0.0, 0.35, 0.0, 0.35),     // 0.35m voxel box
+        (48.0, 48.0, -64.0, -64.0), // degenerate point box
+    ];
+
+    for (name, expr) in exprs {
+        expr.validate(name).unwrap();
+        let compiled = expr.compile();
+        for &(x0, x1, y0, y1) in &boxes {
+            let (lo, hi) = expr.eval_box(x0, x1, y0, y1, seed);
+            let (c_lo, c_hi) = compiled.eval_box(x0, x1, y0, y1, seed);
+            assert_eq!(
+                (c_lo.to_bits(), c_hi.to_bits()),
+                (lo.to_bits(), hi.to_bits()),
+                "{name}: compiled eval_box parity"
+            );
+            assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "{name}: bad box [{lo}, {hi}]");
+            for iy in 0..=8 {
+                let fy = f64::from(iy) / 8.0;
+                let y = y0 + (y1 - y0) * fy;
+                for ix in 0..=8 {
+                    let fx = f64::from(ix) / 8.0;
+                    let x = x0 + (x1 - x0) * fx;
+                    let v = expr.eval(x, y, seed);
+                    let cv = compiled.eval(x, y, seed);
+                    assert_eq!(cv.to_bits(), v.to_bits(), "{name}: compiled eval parity at ({x}, {y})");
+                    assert!(
+                        v >= lo && v <= hi,
+                        "{name} at ({x}, {y}) in [{x0}, {x1}]x[{y0}, {y1}]: eval={v} outside eval_box=[{lo}, {hi}]"
+                    );
+                }
+            }
+            for (px, py) in points(40, 0.5) {
+                let x = x0 + (x1 - x0) * (px + 0.5).clamp(0.0, 1.0);
+                let y = y0 + (y1 - y0) * (py + 0.5).clamp(0.0, 1.0);
+                let v = expr.eval(x, y, seed);
+                assert!(v >= lo && v <= hi, "{name} pseudo-random ({x}, {y}): {v} not in [{lo}, {hi}]");
+            }
+        }
+    }
+
+    // Tightness check: on an 11.2 m chunk, global slope * reach blows up by orders of magnitude,
+    // whereas eval_box stays within a tight fraction of the global range!
+    let (bx_lo, bx_hi) = mixed.eval_box(16.0, 27.2, 8.0, 19.2, seed);
+    let spread = 0.5 * (bx_hi - bx_lo);
+    let reach = 0.5 * (11.2_f64 * 11.2 + 11.2 * 11.2).sqrt();
+    let global_spread = mixed.slope() * reach;
+    assert!(
+        spread * 10.0 < global_spread,
+        "eval_box spread {spread} should be << global_slope*reach {global_spread}"
+    );
+
+    // LayerSolid::cover via eval_box + tile grid prunes high air to Outside and deep rock to Inside.
+    let layer = Layer::HeightField {
+        material: 0,
+        lo: [-128.0, -128.0],
+        hi: [128.0, 128.0],
+        bottom: -50.0,
+        height: mixed.clone(),
+    };
+    let solid = LayerSolid::new(layer, seed);
+    let (_, g_hi) = mixed.range();
+    assert_eq!(
+        solid.cover(&Aabb::new(Vec3::new(16.0, 8.0, g_hi + 1.0), Vec3::new(27.2, 19.2, g_hi + 12.2))),
+        Cover::Outside
+    );
+    assert_eq!(
+        solid.cover(&Aabb::new(Vec3::new(16.0, 8.0, -45.0), Vec3::new(27.2, 19.2, -33.8))),
+        Cover::Inside
+    );
+
+    // Forest TreeCache > 64m cover check: box outside planted trees returns Outside even for >64m.
+    let forest_layer = Layer::Forest {
+        bark_material: 1,
+        foliage_material: 2,
+        foliage_shade_material: None,
+        foliage_tip_material: None,
+        lo: [-20.0, -20.0],
+        hi: [20.0, 20.0],
+        surface: Expr::Const(0.0),
+        density_per_ha: 500.0,
+        min_elevation: -5.0,
+        max_elevation: 5.0,
+        max_slope: 1.0,
+        size_weights: [0.0, 1.0, 0.0],
+        species: vec![ForestSpecies { species: TreeSpecies::NorwaySpruce, size: None, weight: 1.0 }],
+        salt: 12,
+    };
+    let forest_solid = LayerSolid::new(forest_layer, seed);
+    assert_eq!(
+        forest_solid.cover(&Aabb::new(Vec3::new(-100.0, -100.0, 35.0), Vec3::new(100.0, 100.0, 135.0))),
+        Cover::Outside
+    );
 }

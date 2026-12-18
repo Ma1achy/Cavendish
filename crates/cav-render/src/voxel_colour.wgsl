@@ -64,3 +64,66 @@ fn voxel_colour(base: vec3<f32>, material: u32, face: u32, level: u32, slot_inde
     let h = vc_cell_unit(brick, vec3<u32>(cell_f));
     return colour * (1.0 + r0.x * (h - 0.5) / (1.0 + f32(level)));
 }
+
+// Smooth Cube World-style per-vertex gradient helpers (`vs_quad` / `vs_chunk` -> `fs_quad`),
+// evaluated strictly per-vertex in world space (zero fragment cost, 0 extra VRAM) and bilinearly
+// interpolated by the GPU rasteriser across greedy-merged quads.
+
+// Deterministic lattice hash in `[0, 1)` reusing `vc_pcg`.
+fn vc_lattice_hash(c: vec3<u32>, seed: u32) -> f32 {
+    let h = vc_pcg(c.x ^ vc_pcg(c.y ^ vc_pcg(c.z ^ seed)));
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// Periodic smooth 3D value noise with cubic Hermite interpolation (`C1` continuous across lattice
+// faces). `cell_m * f32(period)` should divide `256.0 m` (`WIND_WRAP_M`) so wrapping `origin.xy`
+// modulo `256.0` produces zero seams or camera-panning swim.
+fn vc_smooth_noise3(world_pos: vec3<f32>, cell_m: f32, period: u32, seed: u32) -> f32 {
+    let q = world_pos / cell_m;
+    let q_floor = floor(q);
+    let f = clamp(q - q_floor, vec3<f32>(0.0), vec3<f32>(1.0));
+    let u = f * f * (3.0 - 2.0 * f);
+    let p_i = i32(period);
+    let m = vec3<i32>(q_floor) % vec3<i32>(p_i);
+    let i0 = vec3<u32>(select(m, m + vec3<i32>(p_i), m < vec3<i32>(0)));
+    let i1 = (i0 + vec3<u32>(1u)) % vec3<u32>(period);
+
+    let c000 = vc_lattice_hash(vec3<u32>(i0.x, i0.y, i0.z), seed);
+    let c100 = vc_lattice_hash(vec3<u32>(i1.x, i0.y, i0.z), seed);
+    let c010 = vc_lattice_hash(vec3<u32>(i0.x, i1.y, i0.z), seed);
+    let c110 = vc_lattice_hash(vec3<u32>(i1.x, i1.y, i0.z), seed);
+    let c001 = vc_lattice_hash(vec3<u32>(i0.x, i0.y, i1.z), seed);
+    let c101 = vc_lattice_hash(vec3<u32>(i1.x, i0.y, i1.z), seed);
+    let c011 = vc_lattice_hash(vec3<u32>(i0.x, i1.y, i1.z), seed);
+    let c111 = vc_lattice_hash(vec3<u32>(i1.x, i1.y, i1.z), seed);
+
+    let x00 = mix(c000, c100, u.x);
+    let x10 = mix(c010, c110, u.x);
+    let x01 = mix(c001, c101, u.x);
+    let x11 = mix(c011, c111, u.x);
+    let y0 = mix(x00, x10, u.y);
+    let y1 = mix(x01, x11, u.y);
+    return mix(y0, y1, u.z);
+}
+
+// Painterly Cube World-style linear-RGB vertex tint around `vec3(1.0)`, clamped to `[0.76, 1.24]`:
+// combines broad `32 m` biome warmth/emerald drift, `8 m` quad-scale weathering/foliage clusters,
+// smooth elevation warmth, top-vs-underside sunlight bounce, and optional local tree-crown rise.
+fn vc_gradient_tint(world_pos: vec3<f32>, normal_z: f32, detail_weight: f32, crown_xi: f32) -> vec3<f32> {
+    let n_warm = vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
+    let n_hue = vc_smooth_noise3(world_pos, 32.0, 8u, 0x327B23C6u) * 2.0 - 1.0;
+    let n_detail = (vc_smooth_noise3(world_pos, 8.0, 32u, 0x5E2D8A19u) * 2.0 - 1.0) * detail_weight;
+    let elev = world_pos.z / (18.0 + abs(world_pos.z));
+    let top_sun = max(normal_z, 0.0);
+    let under_cool = max(-normal_z, 0.0);
+
+    let tint = vec3<f32>(1.0)
+        + n_warm * vec3<f32>(0.095, 0.055, -0.075)
+        + n_hue * vec3<f32>(-0.040, 0.045, 0.030)
+        + n_detail * vec3<f32>(0.055, 0.060, 0.040)
+        + elev * vec3<f32>(0.045, 0.025, -0.020)
+        + top_sun * vec3<f32>(0.035, 0.030, -0.015)
+        + under_cool * vec3<f32>(-0.045, -0.020, 0.030)
+        + crown_xi * vec3<f32>(0.055, 0.065, -0.015);
+    return clamp(tint, vec3<f32>(0.76), vec3<f32>(1.24));
+}

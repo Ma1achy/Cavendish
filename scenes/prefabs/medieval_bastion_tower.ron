@@ -1,0 +1,79 @@
+(
+    description: "Alpine medieval defensive corner bastion tower (radius 4.4 m base, z = -10.0..28.6 m) with deep -10 m battered ashlar plinth, tall cylindrical weathered-limestone shaft, radial stone machicolation corbels, crisp 8-merlon crenellated stone battlements, steep pointed conical blue-slate roof (z = 17.8..25.8 m), iron finial, glowing arrow-slits, hanging watch-lanterns, and fluttering crimson-and-gold pennant.",
+    parts: [
+        // --- 1. Deep -10 m battered dark-stone crag foundation skirt (z = -10.0 .. 3.8 m) ---
+        Cylinder(p0: (0.0, 0.0, -10.0), p1: (0.0, 0.0, 3.2), r0: 4.45, r1: 3.85, material: "dark-stone"),
+        Cylinder(p0: (0.0, 0.0, 3.0), p1: (0.0, 0.0, 3.75), r0: 4.05, r1: 4.05, material: "dark-stone"),
+
+        // --- 2. Tall tapered warm-limestone bastion drum & string course (z = 3.5 .. 15.8 m) ---
+        Cylinder(p0: (0.0, 0.0, 3.5), p1: (0.0, 0.0, 15.8), r0: 3.82, r1: 3.55, material: "stone"),
+        Cylinder(p0: (0.0, 0.0, 9.2), p1: (0.0, 0.0, 9.7), r0: 3.84, r1: 3.84, material: "dark-stone"),
+
+        // --- 3. Radial stone machicolation corbels & crenellated parapet (z = 15.1 .. 18.4 m) ---
+        RotatedBox(centre: (0.0, 3.62, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (2.56, 2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (3.62, 0.0, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (2.56, -2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+        RotatedBox(centre: (0.0, -3.62, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.56, -2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (-3.62, 0.0, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.56, 2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+
+        Cylinder(p0: (0.0, 0.0, 15.7), p1: (0.0, 0.0, 16.45), r0: 3.55, r1: 4.05, material: "dark-stone"),
+        Cylinder(p0: (0.0, 0.0, 16.45), p1: (0.0, 0.0, 17.25), r0: 4.05, r1: 4.05, material: "stone"),
+        // 8 crisp crenellated stone merlons (z = 17.25 .. 18.35 m)
+        RotatedBox(centre: (0.0, 3.68, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.60, 2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (3.68, 0.0, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (2.60, -2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        RotatedBox(centre: (0.0, -3.68, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.60, -2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (-3.68, 0.0, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (-2.60, 2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+
+        // --- 4. Steep pointed conical blue-slate spire & 28.6 m flagpole (z = 17.8 .. 28.6 m) ---
+        Cylinder(p0: (0.0, 0.0, 17.0), p1: (0.0, 0.0, 18.0), r0: 3.35, r1: 3.35, material: "stone"),
+        Cylinder(p0: (0.0, 0.0, 17.8), p1: (0.0, 0.0, 25.8), r0: 3.92, r1: 0.22, material: "roof-slate"),
+        Cylinder(p0: (0.0, 0.0, 25.6), p1: (0.0, 0.0, 26.2), r0: 0.36, r1: 0.24, material: "iron"),
+        Cylinder(p0: (0.0, 0.0, 26.0), p1: (0.0, 0.0, 28.6), r0: 0.20, r1: 0.16, material: "iron"),
+
+        // --- 5. Recessed arrow-slit cutouts & warm interior glow ---
+        Cuboid(min: (-0.28, -3.95, 5.4), max: (0.28, -3.15, 7.8), material: "stone", cutout: true),
+        Cuboid(min: (-0.28, 3.15, 5.4), max: (0.28, 3.95, 7.8), material: "stone", cutout: true),
+        Cuboid(min: (3.15, -0.28, 6.2), max: (3.95, 0.28, 8.6), material: "stone", cutout: true),
+        Cuboid(min: (-3.95, -0.28, 6.2), max: (-3.15, 0.28, 8.6), material: "stone", cutout: true),
+
+        Cuboid(min: (-0.28, -3.85, 11.2), max: (0.28, -3.05, 13.6), material: "stone", cutout: true),
+        Cuboid(min: (-0.28, 3.05, 11.2), max: (0.28, 3.85, 13.6), material: "stone", cutout: true),
+        Cuboid(min: (3.05, -0.28, 11.6), max: (3.85, 0.28, 14.0), material: "stone", cutout: true),
+        Cuboid(min: (-3.85, -0.28, 11.6), max: (-3.05, 0.28, 14.0), material: "stone", cutout: true),
+
+        Cuboid(min: (-0.26, -3.45, 5.5), max: (0.26, -3.18, 7.7), material: "window-glow"),
+        Cuboid(min: (-0.26, 3.18, 5.5), max: (0.26, 3.45, 7.7), material: "window-glow"),
+        Cuboid(min: (3.18, -0.26, 6.3), max: (3.45, 0.26, 8.5), material: "window-glow"),
+        Cuboid(min: (-3.45, -0.26, 6.3), max: (-3.18, 0.26, 8.5), material: "window-glow"),
+
+        Cuboid(min: (-0.26, -3.35, 11.3), max: (0.26, -3.08, 13.5), material: "window-glow"),
+        Cuboid(min: (-0.26, 3.08, 11.3), max: (0.26, 3.35, 13.5), material: "window-glow"),
+        Cuboid(min: (3.08, -0.26, 11.7), max: (3.35, 0.26, 13.9), material: "window-glow"),
+        Cuboid(min: (-3.35, -0.26, 11.7), max: (-3.08, 0.26, 13.9), material: "window-glow"),
+
+        // --- 6. Hanging iron watch-lanterns under South & West machicolations ---
+        Cylinder(p0: (0.0, -4.02, 15.8), p1: (0.0, -4.02, 15.1), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-0.26, -4.28, 14.82), max: (0.26, -3.76, 15.15), material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-0.22, -4.24, 14.40), max: (0.22, -3.80, 14.85), material: "lamp-glow", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+
+        Cylinder(p0: (-4.02, 0.0, 15.8), p1: (-4.02, 0.0, 15.1), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-4.28, -0.26, 14.82), max: (-3.76, 0.26, 15.15), material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-4.24, -0.22, 14.40), max: (-3.80, 0.22, 14.85), material: "lamp-glow", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+
+        // --- 7. Swaying crimson & gold summit pennant & South wall banner ---
+        Cuboid(min: (0.16, -0.18, 27.1), max: (4.4, 0.18, 28.3), material: "cloth-banner", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
+        Cuboid(min: (0.16, -0.18, 26.4), max: (3.2, 0.18, 27.15), material: "cloth-banner", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
+        Cuboid(min: (0.16, -0.20, 26.95), max: (3.9, 0.20, 27.3), material: "cloth-gold", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
+
+        Cuboid(min: (-0.22, -4.15, 14.5), max: (0.22, -3.55, 14.9), material: "iron"),
+        Cylinder(p0: (-1.0, -4.05, 14.7), p1: (1.0, -4.05, 14.7), r0: 0.18, r1: 0.18, material: "iron"),
+        Cuboid(min: (-0.88, -4.22, 10.2), max: (0.88, -3.88, 14.7), material: "cloth-banner", sway: Some(ClothSail(pin: (0.0, -4.05, 14.7), span_m: 4.5))),
+    ],
+)

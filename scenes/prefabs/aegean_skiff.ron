@@ -1,0 +1,81 @@
+(
+    description: "Moored 5.2 m wooden Aegean harbour skiff rowboat with thwart benches, resting oars, and coiled mooring rope.",
+    parts: [
+        BoatHull(
+            length_m: 5.2,
+            beam_m: 1.9,
+            depth_m: 0.95,
+            sheer_m: 0.32,
+            keel_m: 0.22,
+            hull_material: "hull-wood",
+            trim_material: "hull-trim",
+            deck_material: "deck-wood",
+        ),
+        Cuboid(
+            min: (-0.70, -1.45, 0.76),
+            max: (0.70, -1.05, 1.14),
+            material: "deck-wood",
+        ),
+        Cuboid(
+            min: (-0.78, -0.22, 0.76),
+            max: (0.78, 0.18, 1.14),
+            material: "deck-wood",
+        ),
+        Cuboid(
+            min: (-0.68, 0.85, 0.76),
+            max: (0.68, 1.25, 1.14),
+            material: "deck-wood",
+        ),
+        Cylinder(
+            p0: (-0.42, -1.55, 1.16),
+            p1: (-0.52, 1.15, 1.18),
+            r0: 0.18,
+            r1: 0.18,
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-0.54, 1.25, 1.18),
+            size: (0.36, 0.80, 0.36),
+            rot_deg: (0.0, 0.0, 2.0),
+            material: "hull-trim",
+        ),
+        Cylinder(
+            p0: (0.42, -1.55, 1.16),
+            p1: (0.52, 1.15, 1.18),
+            r0: 0.18,
+            r1: 0.18,
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (0.54, 1.25, 1.18),
+            size: (0.36, 0.80, 0.36),
+            rot_deg: (0.0, 0.0, -2.0),
+            material: "hull-trim",
+        ),
+        Cylinder(
+            p0: (0.0, 2.25, 1.20),
+            p1: (0.0, 2.25, 1.65),
+            r0: 0.18,
+            r1: 0.18,
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (0.0, 1.80, 1.18),
+            p1: (0.0, 1.80, 1.54),
+            r0: 0.38,
+            r1: 0.35,
+            material: "rope",
+        ),
+        Cylinder(
+            p0: (0.0, 2.25, 1.48),
+            p1: (0.0, 3.25, 1.05),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(
+                p0: (0.0, 2.25, 1.48),
+                p1: (0.0, 3.25, 1.05),
+            )),
+        ),
+    ],
+)

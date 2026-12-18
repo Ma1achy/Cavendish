@@ -10,10 +10,13 @@
 use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::{Time, turns};
+use cav_core::trig::sin_cos_turns;
 
 use crate::{
-    AIR_DENSITY_KG_M3, AudioError, MAX_SAMPLE_TABLE_LEN, MIN_DISTANCE_M, SOUND_SPEED_M_S,
+    AIR_DENSITY_KG_M3, AudioError, MAX_SAMPLE_TABLE_LEN, MIN_DISTANCE_M, SAMPLE_RATE, SAMPLE_RATE_HZ,
+    SOUND_SPEED_M_S,
     bands::EAR_CROSSOVERS_HZ,
+    hrtf::{PortableComplex, portable_radix2_fft},
 };
 
 /// Number of audible octave power bands (`63 Hz … 8 000 Hz`).
@@ -34,8 +37,33 @@ pub const INFRA_BAND_CENTRES_HZ: [f64; INFRA_BANDS] = [0.125, 0.25, 0.5, 1.0, 2.
 /// Keyed SplitMix64 stream identifier reserved for [`Generator::WhiteNoise`] (`cav_core::cadence`).
 pub const AUDIO_NOISE_STREAM: u64 = 31;
 
+/// Keyed SplitMix64 stream identifier reserved for [`Generator::BandNoise`] (`cav_core::cadence`).
+pub const BAND_NOISE_STREAM: u64 = 310;
+
+/// Periodic wavetable length (power of two, `16 384` samples = `0.341333 s` at `48 kHz`) used by
+/// [`Generator::BandNoise`] so every octave band's Parseval power matches [`SoundSource::ear_power_watts`]
+/// while evaluating in O(1) per sample.
+pub const BAND_NOISE_TABLE_LEN: usize = 16_384;
+
+/// Lower edge of the lowest audible octave band (`63 Hz / sqrt(2)`), hertz.
+pub const EAR_BAND_MIN_HZ: f64 = 44.547_727_214_752_49;
+
+/// Upper edge of the highest audible octave band (`8 000 Hz * sqrt(2)`), hertz.
+pub const EAR_BAND_MAX_HZ: f64 = 11_313.708_498_984_76;
+
 /// Four-pi constant `4 * pi` for spherical radiation area `4 * pi * r^2`.
 const FOUR_PI: f64 = 4.0 * std::f64::consts::PI;
+
+/// Control arm switch for [`SoundSource::sample_at_with_control`] (`SA-15a`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerNormControl {
+    /// Physical RMS normalisation: `E[x^2]` per band equals `ear_power_watts[b]`.
+    #[default]
+    Rms,
+    /// Paired failing control for `SA-15a`: treats peak sinusoid amplitude `sqrt(2) * rms` as RMS,
+    /// producing `2x` acoustic energy (`+100 % > 1 %`).
+    PeakInsteadOfRms,
+}
 
 /// Stable identifier of a [`SoundSource`]. Voices are always accumulated in strictly ascending
 /// `SourceId` order so multi-threaded rendering is bit-for-bit deterministic (`SA-7`).
@@ -157,6 +185,12 @@ pub enum Generator {
         /// Deterministic scene/source seed.
         seed: u64,
     },
+    /// Deterministic 8-octave-band-shaped broadband noise (`63 Hz … 8 kHz`) synthesised via
+    /// [`portable_radix2_fft`] so every octave band's power matches `ear_power_watts` (`SA-15a`).
+    BandNoise {
+        /// Deterministic scene/source seed.
+        seed: u64,
+    },
     /// In-memory sample table (for CC0 sample hooks or pre-synthesised grains), normalised to
     /// mean-square power `total_ear_power_watts` over its active samples.
     Sample {
@@ -181,6 +215,7 @@ pub struct SoundSource {
     gain_law: GainLaw,
     generator: Generator,
     sample_rms_norm: f64,
+    band_noise_table: Vec<f64>,
 }
 
 impl SoundSource {
@@ -231,6 +266,10 @@ impl SoundSource {
             }
             _ => 1.0,
         };
+        let band_noise_table = match &generator {
+            Generator::BandNoise { seed } => build_band_noise_table(id, &ear_power_watts, *seed),
+            _ => Vec::new(),
+        };
         Ok(Self {
             id,
             attachment,
@@ -240,6 +279,7 @@ impl SoundSource {
             gain_law,
             generator,
             sample_rms_norm,
+            band_noise_table,
         })
     }
 
@@ -286,6 +326,28 @@ impl SoundSource {
             Directivity::Monopole,
             GainLaw::FreeField,
             Generator::WhiteNoise { seed },
+        )
+    }
+
+    /// Convenience constructor for an 8-octave-band-shaped broadband noise source whose per-band
+    /// generated power equals `ear_power_watts` (`SA-15a`).
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidBandPower`] if any band entry is negative or non-finite.
+    pub fn band_noise(
+        id: SourceId,
+        attachment: SourceAttachment,
+        ear_power_watts: [f64; EAR_BANDS],
+        seed: u64,
+    ) -> Result<Self, AudioError> {
+        Self::try_new(
+            id,
+            attachment,
+            ear_power_watts,
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::BandNoise { seed },
         )
     }
 
@@ -353,8 +415,29 @@ impl SoundSource {
             [0.0; INFRA_BANDS],
             Directivity::Monopole,
             GainLaw::GroundPlane,
-            Generator::WhiteNoise { seed },
+            Generator::BandNoise { seed },
         )
+    }
+
+    /// Lower and upper frequency boundaries `(f_lo, f_hi)` (hertz) of audible octave band
+    /// `band in 0 .. EAR_BANDS`.
+    #[must_use]
+    pub fn octave_band_bounds(band: usize) -> (f64, f64) {
+        let f_lo = if band == 0 { EAR_BAND_MIN_HZ } else { EAR_CROSSOVERS_HZ[band - 1] };
+        let f_hi = if band + 1 >= EAR_BANDS { EAR_BAND_MAX_HZ } else { EAR_CROSSOVERS_HZ[band] };
+        (f_lo, f_hi)
+    }
+
+    /// Index `0 .. INFRA_BANDS` of the infrasound octave band (`0.125 Hz … 32 Hz`) containing
+    /// `frequency_hz`.
+    #[must_use]
+    pub fn infra_band_for_hz(frequency_hz: f64) -> usize {
+        for (idx, &center) in INFRA_BAND_CENTRES_HZ.iter().enumerate() {
+            if idx + 1 == INFRA_BANDS || frequency_hz < center * std::f64::consts::SQRT_2 {
+                return idx;
+            }
+        }
+        INFRA_BANDS - 1
     }
 
     /// Index `0 .. EAR_BANDS` of the audible octave band containing `frequency_hz`, partitioned by
@@ -403,6 +486,14 @@ impl SoundSource {
     #[must_use]
     pub const fn gain_law(&self) -> GainLaw {
         self.gain_law
+    }
+
+    /// Returns a copy of this source with updated [`Directivity`] and [`GainLaw`].
+    #[must_use]
+    pub const fn with_radiation(mut self, directivity: Directivity, gain_law: GainLaw) -> Self {
+        self.directivity = directivity;
+        self.gain_law = gain_law;
+        self
     }
 
     /// Underlying pure sample-indexed generator.
@@ -517,6 +608,17 @@ impl SoundSource {
                 let signed = 2.0 * unit - 1.0;
                 (3.0 * w).sqrt() * signed
             }
+            Generator::BandNoise { .. } => {
+                if self.band_noise_table.is_empty() {
+                    return 0.0;
+                }
+                if sample_rate_hz == SAMPLE_RATE_HZ {
+                    let idx = sample_index.rem_euclid(self.band_noise_table.len() as i64) as usize;
+                    self.band_noise_table[idx]
+                } else {
+                    sample_periodic_cubic(&self.band_noise_table, sample_index, sample_rate_hz)
+                }
+            }
             Generator::Sample { samples, start_sample, looping } => {
                 if samples.is_empty() || self.sample_rms_norm == 0.0 {
                     return 0.0;
@@ -540,6 +642,163 @@ impl SoundSource {
             }
         }
     }
+
+    /// Evaluates the dry waveform at `sample_index` under `control` (`PowerNormControl::Rms`
+    /// equals [`Self::sample_at`]; `PeakInsteadOfRms` scales by `sqrt(2)` as a `2x`-energy
+    /// `SA-15a` failing control).
+    #[must_use]
+    pub fn sample_at_with_control(
+        &self,
+        sample_index: i64,
+        sample_rate_hz: u32,
+        control: PowerNormControl,
+    ) -> f64 {
+        let s = self.sample_at(sample_index, sample_rate_hz);
+        match control {
+            PowerNormControl::Rms => s,
+            PowerNormControl::PeakInsteadOfRms => std::f64::consts::SQRT_2 * s,
+        }
+    }
+}
+
+/// Evaluates a periodic `48 000 Hz` wavetable at arbitrary `sample_rate_hz` using 4-point cubic
+/// Lagrange interpolation and `+ - * /` only.
+#[inline]
+fn sample_periodic_cubic(table: &[f64], sample_index: i64, sample_rate_hz: u32) -> f64 {
+    let n = table.len() as i64;
+    let sr = i64::from(sample_rate_hz);
+    let whole_seconds = sample_index.div_euclid(sr);
+    let rem_samples = sample_index.rem_euclid(sr);
+    let base = ((whole_seconds.rem_euclid(n) * i64::from(SAMPLE_RATE_HZ)).rem_euclid(n)) as f64;
+    let rem = ((rem_samples as f64) * SAMPLE_RATE) / (sample_rate_hz as f64);
+    let pos = base + rem;
+    let i1_raw = pos.floor() as i64;
+    let t = pos - (i1_raw as f64);
+    let wrap = |idx: i64| -> f64 { table[idx.rem_euclid(n) as usize] };
+    let y0 = wrap(i1_raw - 1);
+    let y1 = wrap(i1_raw);
+    let y2 = wrap(i1_raw + 1);
+    let y3 = wrap(i1_raw + 2);
+    let c0 = y1;
+    let c1 = (-y0 / 3.0) - 0.5 * y1 + y2 - y3 / 6.0;
+    let c2 = 0.5 * (y0 + y2) - y1;
+    let c3 = (y3 - y0) / 6.0 + 0.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Synthesises a deterministic `BAND_NOISE_TABLE_LEN`-sample `48 000 Hz` periodic wavetable whose
+/// Parseval octave-band powers equal `ear_power_watts` across all `8` audible bands (`63 Hz … 8 kHz`).
+fn build_band_noise_table(id: SourceId, ear_power_watts: &[f64; EAR_BANDS], seed: u64) -> Vec<f64> {
+    let mut total = 0.0;
+    for &w in ear_power_watts {
+        total += w;
+    }
+    if !(total > 0.0 && total.is_finite()) {
+        return Vec::new();
+    }
+    let n = BAND_NOISE_TABLE_LEN;
+    let nf = n as f64;
+    let df = SAMPLE_RATE / nf;
+    let mut spectrum = vec![PortableComplex::default(); n];
+
+    for (band, &w_b) in ear_power_watts.iter().enumerate() {
+        if w_b <= 0.0 {
+            continue;
+        }
+        let (f_lo, f_hi) = SoundSource::octave_band_bounds(band);
+        let mut k_start = None;
+        let mut k_end = 0usize;
+        for k in 1..(n / 2) {
+            let f = (k as f64) * df;
+            if f >= f_lo && f < f_hi {
+                if k_start.is_none() {
+                    k_start = Some(k);
+                }
+                k_end = k;
+            }
+        }
+        let Some(k0) = k_start else {
+            continue;
+        };
+        let mut raw_sum_sq = 0.0;
+        for (k, slot) in spectrum.iter_mut().enumerate().take(k_end + 1).skip(k0) {
+            let word_phase = keyed(seed, BAND_NOISE_STREAM, (id.0 << 8) | (band as u64), k as u64);
+            let word_amp =
+                keyed(seed ^ 0x9E37_79B9_7F4A_7C15, BAND_NOISE_STREAM, (id.0 << 8) | (band as u64), k as u64);
+            let phase_turns = ((word_phase >> 11) as f64) / ((1u64 << 53) as f64);
+            let amp_u = 0.5 + (((word_amp >> 11) as f64) / ((1u64 << 53) as f64));
+            let (s, c) = sin_cos_turns(phase_turns);
+            let re = amp_u * c;
+            let im = amp_u * s;
+            *slot = PortableComplex::new(re, im);
+            raw_sum_sq += re * re + im * im;
+        }
+        if raw_sum_sq > 0.0 {
+            let scale = (0.5 * w_b * nf * nf / raw_sum_sq).sqrt();
+            for k in k0..=k_end {
+                let scaled = PortableComplex::new(spectrum[k].re * scale, spectrum[k].im * scale);
+                spectrum[k] = scaled;
+                spectrum[n - k] = PortableComplex::new(scaled.re, -scaled.im);
+            }
+        }
+    }
+
+    portable_radix2_fft(&mut spectrum, true);
+    spectrum.into_iter().map(|c| c.re).collect()
+}
+
+/// Measures the 8 audible octave-band powers (`63 Hz … 8 000 Hz`, watts / mean-square) of a
+/// real waveform `samples` sampled at `sample_rate_hz` via [`portable_radix2_fft`] (`SA-15a`).
+///
+/// When `hann_window` is `true`, applies an energy-normalised raised-cosine Hann window across
+/// `samples` before zero-padding to a power-of-two FFT length (`N_fft >= 32 768` for `>= 1.5 Hz`
+/// bin resolution), suppressing out-of-band spectral leakage for steady non-integer-cycle tones.
+/// When `hann_window` is `false`, uses unwindowed Parseval energy over `samples.len()` (exact for
+/// periodic wavetables and finite-length transients).
+#[must_use]
+pub fn measure_octave_band_powers(
+    samples: &[f64],
+    sample_rate_hz: u32,
+    hann_window: bool,
+) -> [f64; EAR_BANDS] {
+    if samples.is_empty() || sample_rate_hz == 0 {
+        return [0.0; EAR_BANDS];
+    }
+    let len = samples.len();
+    let fft_len = if hann_window { len.next_power_of_two().max(32_768) } else { len.next_power_of_two() };
+    let mut buf = vec![PortableComplex::default(); fft_len];
+    let norm_denom = if hann_window {
+        let mut w_sq_sum = 0.0;
+        let inv_len = 1.0 / (len as f64);
+        for (i, &x) in samples.iter().enumerate() {
+            let (_, cos_v) = sin_cos_turns((i as f64) * inv_len);
+            let w = 0.5 * (1.0 - cos_v);
+            w_sq_sum += w * w;
+            buf[i] = PortableComplex::new(x * w, 0.0);
+        }
+        if w_sq_sum > 0.0 { w_sq_sum * (fft_len as f64) } else { 1.0 }
+    } else {
+        for (i, &x) in samples.iter().enumerate() {
+            buf[i] = PortableComplex::new(x, 0.0);
+        }
+        (len as f64) * (fft_len as f64)
+    };
+
+    portable_radix2_fft(&mut buf, false);
+    let df = f64::from(sample_rate_hz) / (fft_len as f64);
+    let mut band_powers = [0.0; EAR_BANDS];
+    let half = fft_len / 2;
+    for (k, c) in buf.iter().enumerate().take(half).skip(1) {
+        let freq = (k as f64) * df;
+        if freq < EAR_BAND_MIN_HZ || freq >= EAR_BAND_MAX_HZ {
+            continue;
+        }
+        let mag_sq = c.re * c.re + c.im * c.im;
+        let power_k = (2.0 * mag_sq) / norm_denom;
+        let band = SoundSource::octave_band_for_hz(freq);
+        band_powers[band] += power_k;
+    }
+    band_powers
 }
 
 /// Phase `(frequency_hz * sample_index / sample_rate_hz)` reduced modulo whole turns without loss

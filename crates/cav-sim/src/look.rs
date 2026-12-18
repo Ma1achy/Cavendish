@@ -539,12 +539,12 @@ impl SolarSpec {
         }
     }
 
-    /// Clear high midday (`sun +48° alt, 210° az`, moon off).
+    /// Clear high midday (`sun +48° alt, 135° az`, moon off).
     #[must_use]
     pub const fn midday() -> Self {
         Self {
             sun_altitude_deg: 48.0,
-            sun_azimuth_deg: 210.0,
+            sun_azimuth_deg: 135.0,
             moon_enabled: false,
             moon_altitude_deg: -30.0,
             moon_azimuth_deg: 30.0,
@@ -565,28 +565,28 @@ impl SolarSpec {
         }
     }
 
-    /// Civil/nautical dusk (`sun -4.5° alt, 268° az`, moon `+22° alt, 95° az`).
+    /// Civil/nautical dusk (`sun -4.5° alt, 268° az`, moon `+24° alt, 20° az`).
     #[must_use]
     pub const fn dusk() -> Self {
         Self {
             sun_altitude_deg: -4.5,
             sun_azimuth_deg: 268.0,
             moon_enabled: true,
-            moon_altitude_deg: 22.0,
-            moon_azimuth_deg: 95.0,
+            moon_altitude_deg: 24.0,
+            moon_azimuth_deg: 20.0,
             moon_phase_deg: 35.0,
         }
     }
 
-    /// Moonlit night (`sun -24° alt, 295° az`, moon `+38° alt, 140° az, 35° phase`).
+    /// Moonlit night (`sun -24° alt, 295° az`, moon `+28° alt, 20° az, 35° phase`).
     #[must_use]
     pub const fn night() -> Self {
         Self {
             sun_altitude_deg: -24.0,
             sun_azimuth_deg: 295.0,
             moon_enabled: true,
-            moon_altitude_deg: 38.0,
-            moon_azimuth_deg: 140.0,
+            moon_altitude_deg: 28.0,
+            moon_azimuth_deg: 20.0,
             moon_phase_deg: 35.0,
         }
     }
@@ -1431,10 +1431,10 @@ mod tests {
     fn solar_spec_presets_units_round_trip_and_data_look_refusal() {
         for (name, alt, az, moon, moon_alt, moon_az, phase) in [
             ("sunrise", 7.0, 105.0, true, -5.0, 285.0, 35.0),
-            ("midday", 48.0, 210.0, false, -30.0, 30.0, 0.0),
+            ("midday", 48.0, 135.0, false, -30.0, 30.0, 0.0),
             ("sunset", 3.5, 258.0, true, 12.0, 78.0, 35.0),
-            ("dusk", -4.5, 268.0, true, 22.0, 95.0, 35.0),
-            ("night", -24.0, 295.0, true, 38.0, 140.0, 35.0),
+            ("dusk", -4.5, 268.0, true, 24.0, 20.0, 35.0),
+            ("night", -24.0, 295.0, true, 28.0, 20.0, 35.0),
         ] {
             let s = SolarSpec::from_tod(name).expect("valid tod preset");
             assert_eq!(s.sun_altitude_deg, alt);

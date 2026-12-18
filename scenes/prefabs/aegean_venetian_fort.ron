@@ -1,0 +1,516 @@
+(
+    description: "Venetian coastal sea fortress (20.0 x 20.0 x 18.5 m) in honey limestone with deep coastal karst-stone foundation, battered rampart bastions, crenellated sea-wall parapet, arched harbour sea-gate, inner fortified keep, circular corner watch-turret crowned with a glowing iron beacon brazier, and tall swaying harbour standard.",
+    parts: [
+        // --- Deep coastal foundation & battered sea-rampart plinth (z = -8.0..0.4 m) ---
+        Cuboid(
+            min: (-9.2, -9.2, -8.0),
+            max: (9.2, 9.2, 0.40),
+            material: "limestone",
+        ),
+        // Projecting seaward prow / cutwater spur at North (+y) bastion
+        RotatedBox(
+            centre: (0.0, 9.1, -3.5),
+            size: (6.2, 6.2, 9.0),
+            rot_deg: (0.0, 0.0, 45.0),
+            material: "karst-cliff",
+        ),
+        // Battered corner & flank limestone scarp skirts
+        RotatedBox(
+            centre: (-9.1, 0.0, -3.5),
+            size: (2.2, 16.5, 9.2),
+            rot_deg: (0.0, -8.0, 0.0),
+            material: "limestone",
+        ),
+        RotatedBox(
+            centre: (9.1, 0.0, -3.5),
+            size: (2.2, 16.5, 9.2),
+            rot_deg: (0.0, 8.0, 0.0),
+            material: "limestone",
+        ),
+        RotatedBox(
+            centre: (0.0, -9.1, -3.5),
+            size: (16.5, 2.2, 9.2),
+            rot_deg: (8.0, 0.0, 0.0),
+            material: "limestone",
+        ),
+
+        // --- Battered Stone Rampart Bastion Walls (z = 0.40..7.20 m) ---
+        // Lower thick rampart course (z = 0.40..3.80 m)
+        Cuboid(
+            min: (-9.2, -9.2, 0.40),
+            max: (9.2, 9.2, 3.80),
+            material: "limestone",
+        ),
+        // Upper slightly inset rampart course (z = 3.80..6.90 m)
+        Cuboid(
+            min: (-8.8, -8.8, 3.80),
+            max: (8.8, 8.8, 6.90),
+            material: "limestone",
+        ),
+        // Heavy Venetian stone cordon / torus moulding ledge (z = 6.75..7.25 m)
+        Cuboid(
+            min: (-9.15, -9.15, 6.75),
+            max: (9.15, 9.15, 7.25),
+            material: "limestone",
+        ),
+        // Hollow fortress interior courtyard (z = 1.00..7.35 m)
+        Cuboid(
+            min: (-6.9, -6.9, 1.00),
+            max: (6.9, 6.9, 7.35),
+            material: "limestone",
+            cutout: true,
+        ),
+        // Inner courtyard flagstone paving & steps up to rampart walk
+        Cuboid(
+            min: (-6.9, -6.9, 0.85),
+            max: (6.9, 6.9, 1.25),
+            material: "cobble-street",
+        ),
+        Cuboid(
+            min: (-6.9, -6.9, 1.25),
+            max: (-5.1, -5.0, 2.60),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-6.9, -5.0, 1.25),
+            max: (-5.1, -3.2, 4.10),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-6.9, -3.2, 1.25),
+            max: (-5.1, -1.4, 5.60),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-6.9, -1.4, 1.25),
+            max: (-5.1, 0.5, 7.05),
+            material: "limestone",
+        ),
+
+        // --- Crenellated Sea-Wall Parapet & Merlons (z = 7.25..9.15 m) ---
+        // Continuous parapet breastwork (z = 7.25..8.15 m)
+        Cuboid(
+            min: (-9.0, 8.1, 7.25),
+            max: (9.0, 9.0, 8.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-9.0, -9.0, 7.25),
+            max: (9.0, -8.1, 8.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-9.0, -8.1, 7.25),
+            max: (-8.1, 8.1, 8.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (8.1, -8.1, 7.25),
+            max: (9.0, 8.1, 8.15),
+            material: "limestone",
+        ),
+        // North sea-wall merlons
+        Cuboid(
+            min: (-8.8, 8.1, 8.15),
+            max: (-7.1, 9.0, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-5.3, 8.1, 8.15),
+            max: (-3.6, 9.0, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-1.8, 8.1, 8.15),
+            max: (-0.1, 9.0, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (1.7, 8.1, 8.15),
+            max: (3.4, 9.0, 9.15),
+            material: "limestone",
+        ),
+        // South wall merlons
+        Cuboid(
+            min: (-8.8, -9.0, 8.15),
+            max: (-7.1, -8.1, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-5.3, -9.0, 8.15),
+            max: (-3.6, -8.1, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-1.8, -9.0, 8.15),
+            max: (-0.1, -8.1, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (1.7, -9.0, 8.15),
+            max: (3.4, -8.1, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (5.2, -9.0, 8.15),
+            max: (7.0, -8.1, 9.15),
+            material: "limestone",
+        ),
+        // West wall merlons
+        Cuboid(
+            min: (-9.0, -6.5, 8.15),
+            max: (-8.1, -4.8, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-9.0, -3.0, 8.15),
+            max: (-8.1, -1.3, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-9.0, 0.5, 8.15),
+            max: (-8.1, 2.2, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-9.0, 4.0, 8.15),
+            max: (-8.1, 5.7, 9.15),
+            material: "limestone",
+        ),
+        // East wall merlons
+        Cuboid(
+            min: (8.1, -6.5, 8.15),
+            max: (9.0, -4.8, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (8.1, -3.0, 8.15),
+            max: (9.0, -1.3, 9.15),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (8.1, 0.5, 8.15),
+            max: (9.0, 2.2, 9.15),
+            material: "limestone",
+        ),
+
+        // --- Arched Sea-Gate Portal (North sea wall, x = -2.8..1.2, y = 6.8..9.5) ---
+        Cuboid(
+            min: (-3.15, 8.6, 0.40),
+            max: (-2.15, 9.65, 5.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (0.55, 8.6, 0.40),
+            max: (1.55, 9.65, 5.85),
+            material: "limestone",
+        ),
+        // Carved Venetian heraldic terracotta crest above sea-gate arch
+        Cuboid(
+            min: (-1.45, 8.95, 5.10),
+            max: (-0.15, 9.50, 6.20),
+            material: "terracotta",
+        ),
+        // Cutout arched sea-gate opening
+        Cuboid(
+            min: (-2.25, 6.75, 0.85),
+            max: (0.65, 9.75, 3.65),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-0.80, 6.75, 3.65),
+            p1: (-0.80, 9.75, 3.65),
+            r0: 1.45,
+            r1: 1.45,
+            material: "limestone",
+            cutout: true,
+        ),
+        // Heavy studded dark-timber double sea-gates (slightly ajar) + iron portcullis teeth
+        Cuboid(
+            min: (-2.20, 7.65, 0.85),
+            max: (-1.15, 8.20, 4.15),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.45, 7.65, 0.85),
+            max: (0.60, 8.20, 4.15),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.95, 8.55, 4.25),
+            max: (-1.55, 8.95, 5.05),
+            material: "iron",
+        ),
+        Cuboid(
+            min: (-1.00, 8.55, 4.25),
+            max: (-0.60, 8.95, 5.05),
+            material: "iron",
+        ),
+        Cuboid(
+            min: (-0.05, 8.55, 4.25),
+            max: (0.35, 8.95, 5.05),
+            material: "iron",
+        ),
+        // Flanking sea-gate iron torches / wall lanterns
+        Cuboid(
+            min: (-3.00, 9.45, 3.40),
+            max: (-2.55, 10.05, 3.85),
+            material: "iron",
+        ),
+        Ellipsoid(
+            centre: (-2.78, 9.95, 4.10),
+            radii: (0.28, 0.28, 0.34),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (0.95, 9.45, 3.40),
+            max: (1.40, 10.05, 3.85),
+            material: "iron",
+        ),
+        Ellipsoid(
+            centre: (1.18, 9.95, 4.10),
+            radii: (0.28, 0.28, 0.34),
+            material: "lamp-glow",
+        ),
+
+        // --- Inner Fortified Keep (z = 1.25..13.8 m) ---
+        Cuboid(
+            min: (-5.2, -5.8, 1.25),
+            max: (2.8, 2.4, 11.40),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-4.4, -5.0, 1.40),
+            max: (2.0, 1.6, 10.80),
+            material: "limestone",
+            cutout: true,
+        ),
+        // Keep doorway to courtyard + glowing keep windows
+        Cuboid(
+            min: (-1.9, 1.5, 1.30),
+            max: (-0.5, 2.6, 3.80),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-1.85, 1.65, 1.30),
+            max: (-0.55, 2.15, 3.75),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-2.2, 1.5, 8.20),
+            max: (-0.8, 2.6, 9.90),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.15, 1.65, 8.25),
+            max: (-0.85, 2.10, 9.85),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-5.4, -2.5, 8.20),
+            max: (-4.3, -1.2, 9.90),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-5.05, -2.45, 8.25),
+            max: (-4.55, -1.25, 9.85),
+            material: "window-glow",
+        ),
+        // Keep hipped terracotta roof (z = 11.4..13.8 m)
+        RotatedBox(
+            centre: (-1.2, -1.7, 12.15),
+            size: (8.4, 8.6, 1.50),
+            rot_deg: (0.0, 0.0, 0.0),
+            material: "terracotta",
+        ),
+        RotatedBox(
+            centre: (-1.2, -1.7, 13.05),
+            size: (5.6, 5.8, 1.10),
+            rot_deg: (0.0, 0.0, 0.0),
+            material: "terracotta",
+        ),
+
+        // --- Circular Corner Watch-Turret & Glowing Beacon Brazier (NE seaward corner, z = -8.0..18.5 m) ---
+        Cylinder(
+            p0: (6.4, 6.4, -8.0),
+            p1: (6.4, 6.4, 7.25),
+            r0: 3.35,
+            r1: 3.05,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.4, 6.4, 7.25),
+            p1: (6.4, 6.4, 14.35),
+            r0: 2.95,
+            r1: 2.65,
+            material: "limestone",
+        ),
+        // Hollow watch-turret shaft
+        Cylinder(
+            p0: (6.4, 6.4, 7.35),
+            p1: (6.4, 6.4, 13.95),
+            r0: 2.05,
+            r1: 1.85,
+            material: "limestone",
+            cutout: true,
+        ),
+        // Glowing turret watch-slits
+        Cuboid(
+            min: (6.05, 8.35, 10.60),
+            max: (6.75, 9.45, 12.30),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (6.10, 8.55, 10.65),
+            max: (6.70, 9.05, 12.25),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (8.35, 6.05, 10.60),
+            max: (9.45, 6.75, 12.30),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (8.55, 6.10, 10.65),
+            max: (9.05, 6.70, 12.25),
+            material: "window-glow",
+        ),
+        // Corbelled stone ring & crenellated watch-turret deck (z = 14.15..15.75 m)
+        Cylinder(
+            p0: (6.4, 6.4, 14.00),
+            p1: (6.4, 6.4, 14.70),
+            r0: 2.68,
+            r1: 3.10,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.4, 6.4, 14.70),
+            p1: (6.4, 6.4, 15.55),
+            r0: 3.10,
+            r1: 3.10,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (6.4, 6.4, 14.75),
+            p1: (6.4, 6.4, 15.65),
+            r0: 2.45,
+            r1: 2.45,
+            material: "limestone",
+            cutout: true,
+        ),
+        // Turret crenellation cutouts around parapet
+        Cuboid(
+            min: (5.55, 8.65, 15.05),
+            max: (7.25, 9.65, 15.70),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (5.55, 3.15, 15.05),
+            max: (7.25, 4.15, 15.70),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (8.65, 5.55, 15.05),
+            max: (9.65, 7.25, 15.70),
+            material: "limestone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.15, 5.55, 15.05),
+            max: (4.15, 7.25, 15.70),
+            material: "limestone",
+            cutout: true,
+        ),
+
+        // Glowing Iron Beacon Brazier crowning the corner watch-turret (z = 14.70..17.65 m)
+        Cylinder(
+            p0: (6.4, 6.4, 14.70),
+            p1: (6.4, 6.4, 15.40),
+            r0: 1.05,
+            r1: 0.90,
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (5.75, 6.4, 15.40),
+            p1: (6.15, 6.4, 16.30),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (7.05, 6.4, 15.40),
+            p1: (6.65, 6.4, 16.30),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (6.4, 5.75, 15.40),
+            p1: (6.4, 6.15, 16.30),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (6.4, 7.05, 15.40),
+            p1: (6.4, 6.65, 16.30),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (6.4, 6.4, 16.10),
+            p1: (6.4, 6.4, 16.65),
+            r0: 0.72,
+            r1: 1.05,
+            material: "iron",
+        ),
+        Ellipsoid(
+            centre: (6.4, 6.4, 16.95),
+            radii: (0.76, 0.76, 0.88),
+            material: "lamp-glow",
+        ),
+
+        // --- Tall Swaying Harbour Standard on Inner Keep (z = 13.0..18.5 m, ClothSail) ---
+        Cylinder(
+            p0: (-1.2, -1.7, 13.00),
+            p1: (-1.2, -1.7, 18.45),
+            r0: 0.22,
+            r1: 0.16,
+            material: "dark-timber",
+        ),
+        Ellipsoid(
+            centre: (-1.2, -1.7, 18.50),
+            radii: (0.24, 0.24, 0.24),
+            material: "iron",
+        ),
+        RotatedBox(
+            centre: (0.85, -1.7, 16.85),
+            size: (4.00, 0.36, 2.20),
+            rot_deg: (0.0, 0.0, -5.0),
+            material: "cloth-terracotta",
+            sway: Some(ClothSail(
+                pin: (-1.2, -1.7, 16.85),
+                span_m: 4.00,
+            )),
+        ),
+        RotatedBox(
+            centre: (0.85, -1.7, 16.85),
+            size: (3.90, 0.42, 0.52),
+            rot_deg: (0.0, 0.0, -5.0),
+            material: "cloth-gold",
+            sway: Some(ClothSail(
+                pin: (-1.2, -1.7, 16.85),
+                span_m: 4.00,
+            )),
+        ),
+    ],
+)

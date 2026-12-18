@@ -25,6 +25,20 @@ pub const TREE_CACHE_BYTES: usize = cav_sim::shape::MAX_SCENE_TREE_BYTES;
 /// The most bytes of body ray occupancies kept for picking (`docs/slices/S25.md` §3.1, X8).
 pub const OCCUPANCY_CACHE_BYTES: usize = 64 << 20;
 
+/// Cached per-pane refresh inputs so unchanged camera views skip `voxel_frame_drawn`.
+#[derive(Debug, PartialEq)]
+struct PaneRefreshKey {
+    rev: u64,
+    time: Option<Time>,
+    any: bool,
+    colour: cav_sim::voxel_view::Colouring,
+    overlay: cav_sim::voxel_view::Overlay,
+    section: Option<(cav_sim::shape::Axis, u64)>,
+    angles: [u64; 2],
+    body_draw: BodyDraw,
+    hidden: Vec<String>,
+}
+
 /// The voxel bodies' trees and the panes' frames of them.
 #[derive(Debug)]
 pub struct Voxels {
@@ -57,6 +71,12 @@ pub struct Voxels {
     /// Surfaces made, by the shape's kind as JSON, at most [`KEPT_SURFACES`], oldest first (None
     /// for one that could not be made: not tried again).
     kept_surfaces: Vec<(String, Option<Arc<Surface>>)>,
+    /// Revision of `SceneSpec` used to build the current `trees` vector (`None` if not yet built).
+    trees_spec_rev: Option<u64>,
+    /// `(spec_rev, body_draw_bits)` for `extras` / `clipped`.
+    extras_key: Option<(u64, Vec<BodyDraw>)>,
+    /// Cached per-pane refresh inputs so unchanged camera views skip `voxel_frame_drawn`.
+    pane_keys: Vec<Option<PaneRefreshKey>>,
 }
 
 /// A tree's cut cells' pieces, as drawn.
@@ -95,6 +115,9 @@ impl Voxels {
             kept_pieces: Vec::new(),
             clipped: Vec::new(),
             kept_surfaces: Vec::new(),
+            trees_spec_rev: None,
+            extras_key: None,
+            pane_keys: Vec::new(),
         }
     }
 
@@ -112,123 +135,197 @@ impl Voxels {
     /// it is not drawn as voxels and is named with the numbers. Trees no longer in use are then
     /// dropped, oldest first, until all those kept are within the budget too.
     pub fn refresh(&mut self, spec: &SceneSpec, time: impl Into<Time>, views: &[ViewSpec]) -> Vec<String> {
+        self.refresh_with_rev(spec, None, time, views)
+    }
+
+    /// [`Self::refresh`], skipping tree/extra/frame rebuilds when `spec_rev` and relevant pane look
+    /// parameters are unchanged since the previous call.
+    pub(crate) fn refresh_with_rev(
+        &mut self,
+        spec: &SceneSpec,
+        spec_rev: Option<u64>,
+        time: impl Into<Time>,
+        views: &[ViewSpec],
+    ) -> Vec<String> {
         let time = time.into();
+        if let Some(rev) = spec_rev
+            && self.trees_spec_rev == Some(rev)
+            && spec.bodies.is_empty()
+            && self.frames.iter().all(Option::is_none)
+        {
+            return Vec::new();
+        }
         let mut notes = Vec::new();
-        self.trees.clear();
-        let mut in_use = 0usize;
-        for body in &spec.bodies {
-            let Some(shape) = &body.shape else {
-                self.trees.push(None);
-                continue;
-            };
-            // A body of materials is also what its materials are: a scene's own lead may change.
-            let materials = shape.materials(&spec.materials, "").unwrap_or_default();
-            let key = format!(
-                "{}|{}|{}",
-                serde_json::to_string(shape).unwrap_or_default(),
-                body.mass.to_bits(),
-                serde_json::to_string(&materials).unwrap_or_default()
-            );
-            let left = self.budget - in_use;
-            let refuse = |why: String, notes: &mut Vec<String>, said: &mut Vec<String>| {
-                if !said.contains(&key) {
-                    notes.push(format!("`{}` is not drawn as voxels: {why}", body.label));
-                    said.push(key.clone());
+        let rebuild_trees = match (spec_rev, self.trees_spec_rev) {
+            (Some(rev), Some(prev)) => rev != prev,
+            _ => true,
+        };
+        if rebuild_trees {
+            self.trees.clear();
+            let mut in_use = 0usize;
+            for body in &spec.bodies {
+                let Some(shape) = &body.shape else {
+                    self.trees.push(None);
+                    continue;
+                };
+                // A body of materials is also what its materials are: a scene's own lead may change.
+                let materials = shape.materials(&spec.materials, "").unwrap_or_default();
+                let key = format!(
+                    "{}|{}|{}",
+                    serde_json::to_string(shape).unwrap_or_default(),
+                    body.mass.to_bits(),
+                    serde_json::to_string(&materials).unwrap_or_default()
+                );
+                let left = self.budget - in_use;
+                let refuse = |why: String, notes: &mut Vec<String>, said: &mut Vec<String>| {
+                    if !said.contains(&key) {
+                        notes.push(format!("`{}` is not drawn as voxels: {why}", body.label));
+                        said.push(key.clone());
+                    }
+                };
+                if let Some(at) = self.cache.iter().position(|(k, _)| *k == key) {
+                    let bytes = self.cache[at].1.bytes();
+                    if bytes > left {
+                        refuse(self.over(bytes, in_use), &mut notes, &mut self.said);
+                        self.trees.push(None);
+                        continue;
+                    }
+                    // Used again: it is the newest now.
+                    let kept = self.cache.remove(at);
+                    in_use += bytes;
+                    self.trees.push(Some(Arc::clone(&kept.1)));
+                    self.cache.push(kept);
+                    continue;
                 }
-            };
-            if let Some(at) = self.cache.iter().position(|(k, _)| *k == key) {
-                let bytes = self.cache[at].1.bytes();
-                if bytes > left {
-                    refuse(self.over(bytes, in_use), &mut notes, &mut self.said);
+                // A tree refused for want of room is not tried again until there is more room.
+                if self.refused.iter().any(|(k, room)| *k == key && left <= *room) {
                     self.trees.push(None);
                     continue;
                 }
-                // Used again: it is the newest now.
-                let kept = self.cache.remove(at);
-                in_use += bytes;
-                self.trees.push(Some(Arc::clone(&kept.1)));
-                self.cache.push(kept);
-                continue;
-            }
-            // A tree refused for want of room is not tried again until there is more room.
-            if self.refused.iter().any(|(k, room)| *k == key && left <= *room) {
-                self.trees.push(None);
-                continue;
-            }
-            match shape.tree_within(body.mass, &spec.materials, left) {
-                Ok(tree) => {
-                    in_use += tree.bytes();
-                    let tree = Arc::new(tree);
-                    self.cache.push((key, Arc::clone(&tree)));
-                    self.trees.push(Some(tree));
-                }
-                Err(why) => {
-                    let why = if left < self.budget {
-                        format!(
-                            "{why} (the scene's trees may weigh {} bytes together, and {in_use} are in use)",
-                            self.budget
-                        )
-                    } else {
-                        why
-                    };
-                    self.refused.retain(|(k, _)| *k != key);
-                    self.refused.push((key.clone(), left));
-                    refuse(why, &mut notes, &mut self.said);
-                    self.trees.push(None);
+                match shape.tree_within(body.mass, &spec.materials, left) {
+                    Ok(tree) => {
+                        in_use += tree.bytes();
+                        let tree = Arc::new(tree);
+                        self.cache.push((key, Arc::clone(&tree)));
+                        self.trees.push(Some(tree));
+                    }
+                    Err(why) => {
+                        let why = if left < self.budget {
+                            format!(
+                                "{why} (the scene's trees may weigh {} bytes together, and {in_use} are in use)",
+                                self.budget
+                            )
+                        } else {
+                            why
+                        };
+                        self.refused.retain(|(k, _)| *k != key);
+                        self.refused.push((key.clone(), left));
+                        refuse(why, &mut notes, &mut self.said);
+                        self.trees.push(None);
+                    }
                 }
             }
+            self.trees_spec_rev = spec_rev;
+            self.extras_key = None;
+            self.pane_keys.clear();
         }
         // What the draw modes ask for beyond the trees: the shapes' surfaces, and trees clipped
         // exactly for a body whose own has no pieces (made once, kept as the trees are).
-        let wants = |test: fn(BodyDraw) -> bool| views.iter().any(|v| test(v.body_draw));
-        self.extras.clear();
-        self.clipped.clear();
-        let trees = self.trees.clone();
-        for (body, tree) in spec.bodies.iter().zip(&trees) {
-            let shape = body.shape.as_ref().filter(|_| tree.is_some());
-            let surface = match shape {
-                Some(shape) if wants(BodyDraw::draws_surface) => self.surface(&body.label, shape, &mut notes),
-                _ => None,
-            };
-            let clipped = match (shape, tree) {
-                (Some(shape), Some(tree)) if wants(BodyDraw::wants_cuts) && tree.cuts.is_empty() => {
-                    self.clipped_tree(spec, body, shape, &mut notes)
-                }
-                _ => None,
-            };
-            // The pieces of the tree a pieces mode draws (the clipped one, or the body's own when
-            // it has pieces).
-            let drawn = clipped.clone().or_else(|| tree.clone().filter(|t| !t.cuts.is_empty()));
-            let pieces = match (shape, drawn) {
-                (Some(shape), Some(drawn)) if wants(BodyDraw::draws_pieces) => {
-                    self.pieces(&body.label, shape, &drawn, &mut notes)
-                }
-                _ => None,
-            };
-            self.clipped.push(clipped);
-            self.extras.push(Extras { surface, pieces, glow: None });
+        let draws_vec: Vec<BodyDraw> = views.iter().map(|v| v.body_draw).collect();
+        let rebuild_extras = match (spec_rev, &self.extras_key) {
+            (Some(rev), Some((prev_rev, prev_draws))) => *prev_rev != rev || *prev_draws != draws_vec,
+            _ => true,
+        };
+        if rebuild_extras {
+            let wants = |test: fn(BodyDraw) -> bool| views.iter().any(|v| test(v.body_draw));
+            self.extras.clear();
+            self.clipped.clear();
+            let trees = self.trees.clone();
+            for (body, tree) in spec.bodies.iter().zip(&trees) {
+                let shape = body.shape.as_ref().filter(|_| tree.is_some());
+                let surface = match shape {
+                    Some(shape) if wants(BodyDraw::draws_surface) => {
+                        self.surface(&body.label, shape, &mut notes)
+                    }
+                    _ => None,
+                };
+                let clipped = match (shape, tree) {
+                    (Some(shape), Some(tree)) if wants(BodyDraw::wants_cuts) && tree.cuts.is_empty() => {
+                        self.clipped_tree(spec, body, shape, &mut notes)
+                    }
+                    _ => None,
+                };
+                // The pieces of the tree a pieces mode draws (the clipped one, or the body's own when
+                // it has pieces).
+                let drawn = clipped.clone().or_else(|| tree.clone().filter(|t| !t.cuts.is_empty()));
+                let pieces = match (shape, drawn) {
+                    (Some(shape), Some(drawn)) if wants(BodyDraw::draws_pieces) => {
+                        self.pieces(&body.label, shape, &drawn, &mut notes)
+                    }
+                    _ => None,
+                };
+                self.clipped.push(clipped);
+                self.extras.push(Extras { surface, pieces, glow: None });
+            }
+            self.extras_key = spec_rev.map(|rev| (rev, draws_vec));
+            self.pane_keys.clear();
         }
         // The cache's budget: the oldest trees go first, never one in use now (a body's, or one
         // clipped for a draw mode). The bodies' own are within the budget by construction; a
         // clipped one is made within what they leave, so this ends within it.
-        let mut bytes: usize = self.cache.iter().map(|(_, t)| t.bytes()).sum();
-        while bytes > self.budget {
-            let used = |t: &Arc<VoxTree>| {
-                self.trees.iter().chain(&self.clipped).flatten().any(|u| Arc::ptr_eq(t, u))
-            };
-            let Some(at) = self.cache.iter().position(|(_, t)| !used(t)) else {
-                break;
-            };
-            bytes -= self.cache.remove(at).1.bytes();
+        if rebuild_trees || rebuild_extras {
+            let mut bytes: usize = self.cache.iter().map(|(_, t)| t.bytes()).sum();
+            while bytes > self.budget {
+                let used = |t: &Arc<VoxTree>| {
+                    self.trees.iter().chain(&self.clipped).flatten().any(|u| Arc::ptr_eq(t, u))
+                };
+                let Some(at) = self.cache.iter().position(|(_, t)| !used(t)) else {
+                    break;
+                };
+                bytes -= self.cache.remove(at).1.bytes();
+            }
+            // Prune ray occupancies of bodies removed, changed to point masses, or replaced by a load
+            // or shape edit, so stale occupancies never linger after the scene moves on.
+            self.occupancies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(w, _)| self.trees.iter().flatten().any(|t| Weak::ptr_eq(w, &Arc::downgrade(t))));
         }
-        // Prune ray occupancies of bodies removed, changed to point masses, or replaced by a load
-        // or shape edit, so stale occupancies never linger after the scene moves on.
-        self.occupancies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(w, _)| self.trees.iter().flatten().any(|t| Weak::ptr_eq(w, &Arc::downgrade(t))));
         let any = self.trees.iter().any(Option::is_some);
+        let any_moving = spec.bodies.iter().any(|b| {
+            !matches!(b.motion, cav_sim::Motion::Static { .. })
+                || b.appears.is_some()
+                || b.vanishes.is_some()
+                || b.orientation.is_some()
+        });
+        if self.pane_keys.len() < self.frames.len() {
+            self.pane_keys.resize_with(self.frames.len(), || None);
+        }
+        let t_key = any_moving.then_some(time);
         for (pane, slot) in self.frames.iter_mut().enumerate() {
+            let cached_key = views.get(pane).and_then(|view| {
+                spec_rev.map(|rev| {
+                    let angles = if view.section.is_some() {
+                        [view.yaw.to_bits(), view.pitch.to_bits()]
+                    } else {
+                        [0, 0]
+                    };
+                    PaneRefreshKey {
+                        rev,
+                        time: t_key,
+                        any,
+                        colour: view.colour,
+                        overlay: view.overlay,
+                        section: view.section.map(|s| (s.axis, s.offset.to_bits())),
+                        angles,
+                        body_draw: view.body_draw,
+                        hidden: view.hidden.clone(),
+                    }
+                })
+            });
+            if cached_key.is_some() && self.pane_keys[pane] == cached_key {
+                continue;
+            }
             *slot = match views.get(pane) {
                 Some(view) if any => {
                     let cutting = view.section.map(|section| cav_sim::voxel_view::Cutting {
@@ -270,6 +367,7 @@ impl Voxels {
                 }
                 _ => None,
             };
+            self.pane_keys[pane] = cached_key;
         }
         notes
     }

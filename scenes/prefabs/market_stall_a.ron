@@ -1,0 +1,140 @@
+(
+    description: "4.5 x 3.2 x 3.4 m village square timber market stall with cobble base, counter table, wooden crates and iron-hooped barrels, sloped striped cloth awning, and hanging warm stall lantern.",
+    parts: [
+        // Flagstone base pad for clean slope seating
+        Cuboid(
+            min: (-2.25, -1.6, -4.0),
+            max: (2.25, 1.6, 0.05),
+            material: "dark-stone",
+        ),
+
+        // 4 corner timber posts (0.36 x 0.36 m)
+        Cuboid(min: (-2.15, -1.55, -0.2), max: (-1.79, -1.19, 3.32), material: "dark-timber"),
+        Cuboid(min: (1.79, -1.55, -0.2), max: (2.15, -1.19, 3.32), material: "dark-timber"),
+        Cuboid(min: (-2.15, 1.19, -0.2), max: (-1.79, 1.55, 2.74), material: "dark-timber"),
+        Cuboid(min: (1.79, 1.19, -0.2), max: (2.15, 1.55, 2.74), material: "dark-timber"),
+
+        // Rear and front eave crossbars + sloped side rafters
+        Cuboid(min: (-2.25, -1.55, 2.98), max: (2.25, -1.19, 3.34), material: "timber"),
+        Cuboid(min: (-2.25, 1.19, 2.38), max: (2.25, 1.55, 2.74), material: "timber"),
+        RotatedBox(
+            centre: (-1.97, 0.0, 2.86),
+            size: (0.36, 3.1, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (1.97, 0.0, 2.86),
+            size: (0.36, 3.1, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "timber",
+        ),
+        // Rear timber wainscot backdrop
+        Cuboid(min: (-1.85, -1.54, 0.05), max: (1.85, -1.18, 1.1), material: "timber"),
+
+        // Front counter table and apron
+        Cuboid(min: (-1.85, 0.42, 0.9), max: (1.85, 1.42, 1.26), material: "timber"),
+        Cuboid(min: (-1.85, 0.98, 0.05), max: (1.85, 1.36, 0.92), material: "dark-timber"),
+
+        // Wooden barrels with iron hoops behind counter
+        Cylinder(p0: (-1.35, -0.52, 0.05), p1: (-1.35, -0.52, 1.08), r0: 0.42, r1: 0.42, material: "timber"),
+        Cylinder(p0: (-1.35, -0.52, 0.28), p1: (-1.35, -0.52, 0.46), r0: 0.44, r1: 0.44, material: "iron"),
+        Cylinder(p0: (-1.35, -0.52, 0.72), p1: (-1.35, -0.52, 0.9), r0: 0.44, r1: 0.44, material: "iron"),
+
+        Cylinder(p0: (-0.42, -0.62, 0.05), p1: (-0.42, -0.62, 0.96), r0: 0.38, r1: 0.38, material: "timber"),
+        Cylinder(p0: (-0.42, -0.62, 0.26), p1: (-0.42, -0.62, 0.44), r0: 0.4, r1: 0.4, material: "iron"),
+        Cylinder(p0: (-0.42, -0.62, 0.66), p1: (-0.42, -0.62, 0.84), r0: 0.4, r1: 0.4, material: "iron"),
+
+        // Stacked wooden crates behind counter
+        Cuboid(min: (0.45, -0.95, 0.05), max: (1.48, -0.12, 0.85), material: "timber"),
+        RotatedBox(
+            centre: (0.96, -0.52, 1.12),
+            size: (0.72, 0.65, 0.54),
+            rot_deg: (0.0, 0.0, 22.0),
+            material: "dark-timber",
+        ),
+
+        // Countertop display crates and cloth goods bundle
+        RotatedBox(
+            centre: (-1.05, 0.92, 1.48),
+            size: (0.76, 0.66, 0.44),
+            rot_deg: (0.0, 0.0, -8.0),
+            material: "dark-timber",
+        ),
+        Ellipsoid(
+            centre: (0.08, 0.9, 1.46),
+            radii: (0.44, 0.38, 0.28),
+            material: "cloth-sail",
+        ),
+        Cuboid(min: (0.75, 0.58, 1.26), max: (1.55, 1.24, 1.72), material: "timber"),
+
+        // Sloped striped cloth awning (5 alternating banner/sail strips, pinned along rear crossbar)
+        RotatedBox(
+            centre: (-1.8, 0.05, 3.12),
+            size: (0.9, 3.35, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (-1.8, -1.35, 3.32), span_m: 3.4)),
+        ),
+        RotatedBox(
+            centre: (-0.9, 0.05, 3.12),
+            size: (0.9, 3.35, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (-0.9, -1.35, 3.32), span_m: 3.4)),
+        ),
+        RotatedBox(
+            centre: (0.0, 0.05, 3.12),
+            size: (0.9, 3.35, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (0.0, -1.35, 3.32), span_m: 3.4)),
+        ),
+        RotatedBox(
+            centre: (0.9, 0.05, 3.12),
+            size: (0.9, 3.35, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.9, -1.35, 3.32), span_m: 3.4)),
+        ),
+        RotatedBox(
+            centre: (1.8, 0.05, 3.12),
+            size: (0.9, 3.35, 0.36),
+            rot_deg: (-11.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (1.8, -1.35, 3.32), span_m: 3.4)),
+        ),
+        // Front awning valance flap pinned along front crossbar
+        Cuboid(
+            min: (-2.25, 1.46, 2.38),
+            max: (2.25, 1.82, 2.86),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (0.0, 1.46, 2.86), span_m: 0.65)),
+        ),
+
+        // Hanging warm stall lantern on front-east eave
+        Cuboid(min: (1.27, 1.25, 2.4), max: (1.63, 1.98, 2.75), material: "dark-timber"),
+        Cylinder(
+            p0: (1.45, 1.85, 2.45),
+            p1: (1.45, 1.85, 2.1),
+            r0: 0.1,
+            r1: 0.1,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 2.45, length_m: 0.85, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (1.45, 1.85, 2.04),
+            p1: (1.45, 1.85, 2.2),
+            r0: 0.22,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 2.45, length_m: 0.85, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (1.27, 1.67, 1.68),
+            max: (1.63, 2.03, 2.06),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 2.45, length_m: 0.85, rigid_bob: true)),
+        ),
+    ],
+)

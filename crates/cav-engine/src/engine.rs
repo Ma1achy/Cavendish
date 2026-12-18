@@ -198,6 +198,10 @@ const DISTANCE_RANGE: (f64, f64) = (0.05, 1.0e5);
 #[derive(Debug)]
 pub struct Engine {
     spec: SceneSpec,
+    /// Monotonic revision bumped whenever `self.spec` changes.
+    spec_rev: u64,
+    /// `spec_rev` last refreshed into `self.dynamics`.
+    dynamics_spec_rev: Option<u64>,
     time: Time,
     selection: Option<Target>,
     /// How the figure is divided into viewports. A pane's number is its label's rank in it.
@@ -272,6 +276,8 @@ pub struct Engine {
     /// The scene with its rules written out, and what fired: `None` for a scene with no rules,
     /// which costs nothing (a box, so that the spec's history holds no copy of it).
     rules: Option<Box<Rules>>,
+    /// Whether edits and loads schedule background gravity forward/octree work.
+    forward_enabled: bool,
 }
 
 /// A scene with rules, resolved (TASK-S6-14): what the read, the drawing and the bundle see.
@@ -333,6 +339,8 @@ impl Engine {
         forward.request_reading(&spec, 0.0);
         Self {
             spec,
+            spec_rev: 0,
+            dynamics_spec_rev: None,
             time: Time::ZERO,
             selection: None,
             mosaic: Mosaic::single(),
@@ -378,6 +386,7 @@ impl Engine {
             dropped: Vec::new(),
             loads: 0,
             rules: None,
+            forward_enabled: true,
         }
     }
 
@@ -685,16 +694,24 @@ impl Engine {
         self.generation += 1;
         // What the panes draw of voxel bodies follows the scene, the playhead and the views. What
         // it could not draw is said once, for the scene that has it (a refusal of a tree).
-        let voxel_notes = self.voxels.refresh(&self.spec, self.time, &self.views[..self.panes]);
+        let voxel_notes = self.voxels.refresh_with_rev(
+            &self.spec,
+            Some(self.spec_rev),
+            self.time,
+            &self.views[..self.panes],
+        );
         // The dynamics are up to date with the scene, by their key: an edit that cannot move a
         // body with `contact` leaves them be. Their line goes before the command's own, which
         // stays the newest entry (a client finds what a command did by it).
-        if let Some(line) = self.dynamics.refresh(&self.spec) {
-            self.log.push(Level::Info, Subsystem::Dynamics, line);
+        if self.dynamics_spec_rev != Some(self.spec_rev) {
+            self.dynamics_spec_rev = Some(self.spec_rev);
+            if let Some(line) = self.dynamics.refresh(&self.spec) {
+                self.log.push(Level::Info, Subsystem::Dynamics, line);
+            }
         }
         self.refresh_lods();
         // Whatever changed the scene or moved the playhead changes what the towers read under it.
-        if !matches!(command, Command::Select(_) | Command::View(_)) {
+        if self.forward_enabled && !matches!(command, Command::Select(_) | Command::View(_)) {
             self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
         }
         if overwrites && self.log.total() == self.log_mark {
@@ -1196,6 +1213,7 @@ impl Engine {
         match (command, prepared) {
             (Command::Load(_), Prepared::Edit(spec, step)) => {
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.baseline = self.spec.clone();
                 self.loads += 1;
                 // A new scene's bodies are all shown: a name hidden in the last scene is not
@@ -1218,6 +1236,7 @@ impl Engine {
             }
             (_, Prepared::Edit(spec, step)) => {
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 if continues {
                     self.history.continued(step.redo);
@@ -1236,6 +1255,7 @@ impl Engine {
                     self.views[pane] = *view;
                 }
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.undone();
                 self.settle_after_history();
@@ -1248,6 +1268,7 @@ impl Engine {
                     self.views[pane] = *view;
                 }
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.redone();
                 self.settle_after_history();
@@ -1293,6 +1314,9 @@ impl Engine {
     /// comparison's if there is one, work out what they need.
     fn schedule(&mut self, fresh: bool) {
         self.refresh_rules();
+        if !self.forward_enabled {
+            return;
+        }
         let scene = self.rules.as_ref().map_or(&self.spec, |r| &r.scene);
         self.forward.schedule(scene, fresh);
         if let Some((instrument, _)) = &self.compare {
@@ -1917,16 +1941,33 @@ impl Engine {
             && self.forward.reading().0 != SignalState::Stale
     }
 
+    /// Whether any visible scene pane needs the gravity read / octree overlay.
+    #[must_use]
+    pub fn needs_world_read(&self) -> bool {
+        self.spec.world.is_some()
+            && (0..self.panes).any(|pane| {
+                self.contents.get(pane) == Some(&PaneContent::Scene)
+                    && self.views.get(pane).is_some_and(crate::lod::needs_read)
+            })
+    }
+
+    /// Enables or disables background forward/gravity-octree scheduling on loads and edits.
+    /// Enabling from a disabled state immediately schedules the current scene and playhead reading.
+    pub fn set_forward_enabled(&mut self, enabled: bool) {
+        let was = self.forward_enabled;
+        self.forward_enabled = enabled;
+        if enabled && !was {
+            self.schedule(false);
+            self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
+        }
+    }
+
     /// Waits, at most `patience`, for the world's read (a part of the signal's first contribution) to arrive when a scene pane draws something
     /// of it (the octree's nodes, a tower's cut), for clients that take one picture (`cav render`,
     /// MCP `render_view`): the application's `poll` does the same by the frame. True when nothing
     /// is waited for or the read is here.
     pub fn settle_overlays(&mut self, patience: std::time::Duration) -> bool {
-        let wanted = self.spec.world.is_some()
-            && (0..self.panes).any(|pane| {
-                self.contents.get(pane) == Some(&PaneContent::Scene)
-                    && self.views.get(pane).is_some_and(crate::lod::needs_read)
-            });
+        let wanted = self.needs_world_read();
         if !wanted {
             return true;
         }
@@ -1946,10 +1987,11 @@ impl Engine {
     /// than poll. True when the whole of what the cameras and towers want is resident.
     pub fn settle_world(&mut self, patience: std::time::Duration) -> bool {
         let started = web_time::Instant::now();
+        let deadline = started + patience;
         let mut first_cut_step = self.world.use_cut;
         while (first_cut_step || self.world.pending() > 0) && started.elapsed() < patience {
             first_cut_step = false;
-            if self.world.step(crate::world::MAX_BUILDS_PER_POLL, f64::INFINITY) {
+            if self.world.settle_step(crate::world::MAX_BUILDS_PER_POLL, deadline) {
                 self.generation += 1;
             }
             // The cut was completed by the step: the cameras want what it draws.
@@ -2056,7 +2098,13 @@ impl Engine {
     fn refresh_world_cuts(&mut self) {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
-        self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
+        self.world.refresh_with_rev(
+            &self.spec,
+            Some(self.spec_rev),
+            &self.views[..self.panes],
+            &self.contents[..self.panes],
+            &lists,
+        );
         // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
         self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));

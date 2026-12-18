@@ -845,7 +845,6 @@ impl TreeRigSpec {
         // the exact bone count against `MAX_BONES` before allocating or building shapes.
         let b_count = self.branch_count;
         let m_bp = if b_count > 0 { self.branch_pieces } else { 0 };
-        let whorl_levels = (n_stem / 3).clamp(1, 3).min(n_stem);
         let len_b = (self.branch_out_m * self.branch_out_m + self.branch_rise_m * self.branch_rise_m).sqrt();
         if b_count > 0 && self.crown_shape == TreeCrownShape::OakBroad {
             let ell_b = len_b / (m_bp as f64);
@@ -871,14 +870,36 @@ impl TreeRigSpec {
             let tier_t = if b_count <= 1 { 1.0 } else { (b as f64) / ((b_count - 1) as f64) };
             let (turns, par_stem, out_b, rise_b) = match self.crown_shape {
                 TreeCrownShape::OakBroad => {
-                    let turns = self.azimuth_offset_deg / 360.0 + (b as f64) / (b_count as f64);
-                    let par_stem = if let Some(z_att) = self.branch_attachment_z_m {
+                    if let Some(z_att) = self.branch_attachment_z_m {
+                        let turns = az_turns + (b as f64) / (b_count as f64);
                         let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
-                        raw.clamp(0, (n_stem - 1) as isize) as usize
+                        let par_stem = raw.clamp(0, (n_stem - 1) as isize) as usize;
+                        (turns, par_stem, self.branch_out_m, self.branch_rise_m)
                     } else {
-                        n_stem - 1 - (b % whorl_levels)
-                    };
-                    (turns, par_stem, self.branch_out_m, self.branch_rise_m)
+                        // Lush 3-tier rounded dome: lower wide skirt, mid-crown, and stepped upper
+                        // peak boughs balanced around 360°, preserving `len_b` for beam-section parity.
+                        let (sj, cj) = sin_cos_turns((b as f64) * 0.37 + 0.11);
+                        let n_lower = ((b_count * 4) / 10).max(1);
+                        let n_upper = ((b_count * 3) / 10).max(1);
+                        let n_mid = b_count.saturating_sub(n_lower + n_upper).max(1);
+                        let (par_stem, turns, el_turns) = if b < n_lower {
+                            let par = n_stem.saturating_sub(2).min(n_stem - 1);
+                            let t = az_turns + (b as f64) / (n_lower as f64) + 0.015 * sj;
+                            (par, t, 0.025 + 0.008 * cj)
+                        } else if b < n_lower + n_mid {
+                            let idx = b - n_lower;
+                            let par = n_stem - 1;
+                            let t = az_turns + 0.08 + (idx as f64) / (n_mid as f64) + 0.015 * sj;
+                            (par, t, 0.066 + 0.008 * cj)
+                        } else {
+                            let idx = b - n_lower - n_mid;
+                            let par = n_stem - 1;
+                            let t = az_turns + 0.24 + (idx as f64) / (n_upper.max(1) as f64) + 0.015 * sj;
+                            (par, t, 0.112 + 0.008 * cj)
+                        };
+                        let (sin_el, cos_el) = sin_cos_turns(el_turns);
+                        (turns, par_stem, len_b * cos_el, len_b * sin_el)
+                    }
                 }
                 TreeCrownShape::AlpinePine => {
                     // Scots pine: bare lower 55-60% trunk, crooked upper umbrella limbs.
@@ -897,8 +918,8 @@ impl TreeRigSpec {
                     (turns, par_stem, out_b, rise_b)
                 }
                 TreeCrownShape::NorwaySpruce => {
-                    // Layered discrete whorls with vertical air gaps & staggered azimuths between tiers.
-                    let tier_count = 5usize.min(n_stem.max(1));
+                    // Dense overlapping drooping whorls wrapping solidly up to the apical spire.
+                    let tier_count = (b_count / 3).clamp(4, 6).min(n_stem.max(1));
                     let tier_idx = (b * tier_count) / b_count.max(1);
                     let in_tier = b - (tier_idx * b_count) / tier_count;
                     let tier_size =
@@ -911,13 +932,13 @@ impl TreeRigSpec {
                         let raw = ((z_att / ell_s) - 1.0 + 0.5).floor() as isize;
                         raw.clamp(0, (n_stem - 1) as isize) as usize
                     } else {
-                        let min_stem = (n_stem / 4).min(n_stem - 1);
+                        let min_stem = (n_stem / 5).min(n_stem - 1);
                         let span = n_stem - min_stem;
                         (min_stem + (tier_idx * span) / tier_count.max(1)).min(n_stem - 1)
                     };
-                    let out_b = (self.branch_out_m * (1.12 - 0.78 * tier_frac)).max(0.38);
-                    let rise_b = -0.34 * self.branch_out_m * (1.0 - tier_frac)
-                        + self.branch_rise_m * (0.3 + 0.9 * tier_frac);
+                    let out_b = (self.branch_out_m * (1.14 - 0.80 * tier_frac)).max(0.42);
+                    let rise_b = -0.28 * self.branch_out_m * (1.0 - tier_frac)
+                        + self.branch_rise_m * (0.30 + 0.90 * tier_frac);
                     (turns, par_stem, out_b, rise_b)
                 }
                 TreeCrownShape::CypressFlame => {
@@ -973,8 +994,6 @@ impl TreeRigSpec {
                         "tree_rig: branch {b} segment length {ell_b_this} m lies outside {MIN_SEGMENT_LENGTH_M}..={MAX_SEGMENT_LENGTH_M} m"
                     ));
                 }
-            } else {
-                len_b_this = len_b;
             }
             let u_axis = delta * (1.0 / len_b_this);
             let e1_lat = Vec3::new(-sin_a, cos_a, 0.0);
@@ -1165,16 +1184,27 @@ impl TreeRigSpec {
                 if i + 1 == n_stem && explicit_foliage_count > 0 {
                     match self.crown_shape {
                         TreeCrownShape::NorwaySpruce => {
-                            let spire_h = (1.55 * ell_s).clamp(0.9, 2.6);
+                            let spire_h = (1.65 * ell_s).clamp(1.0, 2.8);
                             let z_top_local = 0.5 * ell_s;
+                            let base_r = (r_vox * 3.1).max(0.72);
                             parts.push(PartSpec {
                                 mode: PartMode::Add,
                                 material: Some(art_mats.fol_shade.clone()),
-                                at: [0.0, 0.0, z_top_local + 0.25 * spire_h],
+                                at: [0.0, 0.0, 0.0],
+                                kind: PartKind::Solid {
+                                    shape: ShapeKind::Ellipsoid {
+                                        radii: [base_r * 1.15, base_r * 1.15, (0.55 * ell_s).max(0.45)],
+                                    },
+                                },
+                            });
+                            parts.push(PartSpec {
+                                mode: PartMode::Add,
+                                material: Some(art_mats.fol_mid.clone()),
+                                at: [0.0, 0.0, z_top_local + 0.18 * spire_h],
                                 kind: PartKind::Solid {
                                     shape: ShapeKind::Cone {
-                                        radius: (r_vox * 2.4).max(0.42),
-                                        height: 0.70 * spire_h,
+                                        radius: base_r,
+                                        height: 0.72 * spire_h,
                                         axis: Axis::Z,
                                     },
                                 },
@@ -1182,11 +1212,11 @@ impl TreeRigSpec {
                             parts.push(PartSpec {
                                 mode: PartMode::Add,
                                 material: Some(art_mats.fol_sun.clone()),
-                                at: [0.0, 0.0, z_top_local + 0.65 * spire_h],
+                                at: [0.0, 0.0, z_top_local + 0.58 * spire_h],
                                 kind: PartKind::Solid {
                                     shape: ShapeKind::Cone {
-                                        radius: (r_vox * 1.5).max(0.28),
-                                        height: 0.55 * spire_h,
+                                        radius: (r_vox * 1.9).max(0.44),
+                                        height: 0.58 * spire_h,
                                         axis: Axis::Z,
                                     },
                                 },
@@ -1555,6 +1585,7 @@ impl TreeRigSpec {
                         self.crown_shape,
                         b,
                         b_count,
+                        branch_lens[b],
                         w_f,
                         h_f,
                         self.foliage_pitch_m,
@@ -2050,6 +2081,7 @@ fn species_foliage_part(
     crown_shape: TreeCrownShape,
     b: usize,
     b_count: usize,
+    branch_len: f64,
     w_f: f64,
     h_f: f64,
     pitch: f64,
@@ -2070,69 +2102,96 @@ fn species_foliage_part(
 
     let (base_radii, primary_mat) = match crown_shape {
         TreeCrownShape::NorwaySpruce => {
-            // Flat sweeping feathered bough pad: deep inner shade anchored on branch tip + outer sunlit tips.
-            let rx = (0.72 * w_f * (1.15 - 0.35 * tier_t)).max(min_r * 1.6);
-            let ry = (0.58 * w_f * (1.10 - 0.30 * tier_t)).max(min_r * 1.4);
-            let rz = (0.38 * h_f).max(min_r);
+            // Lush overlapping drooping bough needles wrapping along the limb back toward the trunk.
+            let rx = (0.78 * w_f * (1.16 - 0.34 * tier_t)).max(min_r * 1.7);
+            let ry = (0.64 * w_f * (1.12 - 0.28 * tier_t)).max(min_r * 1.5);
+            let rz = (0.54 * h_f).max(min_r * 1.35);
+            let inner_span = (0.78 * branch_len).clamp((0.45 * rx).min(2.35), 2.35);
+            // Inner shaded collar & mid-limb drooping needle cushion bridging solidly to trunk.
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: (tip_local - u_horiz * (0.48 * inner_span) + Vec3::new(0.0, 0.0, 0.18 * rz)).to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.85 * rx, 0.78 * ry, 0.95 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_shade.clone()),
+                at: (tip_local - u_horiz * (0.88 * inner_span) + Vec3::new(0.0, 0.0, 0.44 * rz)).to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.74 * rx, 0.70 * ry, 0.92 * rz] },
+                },
+            });
+            // Tip-anchored belly + outer sunlit drooping needle tips.
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_shade.clone()),
                 at: (tip_local + Vec3::new(0.0, 0.0, -0.10 * rz)).to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.78 * rx, 0.72 * ry, 0.88 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.82 * rx, 0.76 * ry, 0.92 * rz] },
                 },
             });
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_sun.clone()),
-                at: (u_horiz * (0.45 * rx) + e1 * (0.28 * ry * s_b) + Vec3::new(0.0, 0.0, 0.32 * rz))
+                at: (u_horiz * (0.40 * rx) + e1 * (0.28 * ry * s_b) + Vec3::new(0.0, 0.0, 0.16 * rz))
                     .to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.58 * rx, 0.48 * ry, 0.65 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.64 * rx, 0.56 * ry, 0.78 * rz] },
                 },
             });
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_sun.clone()),
-                at: (u_horiz * (0.35 * rx) - e1 * (0.32 * ry * c_b) + Vec3::new(0.0, 0.0, 0.22 * rz))
+                at: (u_horiz * (0.32 * rx) - e1 * (0.30 * ry * c_b) + Vec3::new(0.0, 0.0, 0.08 * rz))
                     .to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.50 * rx, 0.44 * ry, 0.60 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.58 * rx, 0.52 * ry, 0.74 * rz] },
                 },
             });
             ([rx, ry, rz], mats.fol_mid.clone())
         }
         TreeCrownShape::AlpinePine => {
-            // Scots pine: broad, flat, asymmetric layered umbrella foliage pads.
-            let rx = (0.95 * w_f).max(min_r * 2.0);
-            let ry = (0.82 * w_f).max(min_r * 1.8);
-            let rz = (0.36 * h_f).max(min_r);
-            // Underside shaded belly directly engulfing branch tip (`zero floating`).
+            // Scots pine: thick, lush, asymmetric layered umbrella needle clouds wrapping the crooked tips.
+            let rx = (0.98 * w_f).max(min_r * 2.1);
+            let ry = (0.86 * w_f).max(min_r * 1.9);
+            let rz = (0.48 * h_f).max(min_r * 1.35);
+            // Underside shaded belly engulfing branch tip and inner fork (`zero floating`).
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_shade.clone()),
-                at: (tip_local - Vec3::new(0.0, 0.0, 0.08 * rz)).to_array(),
+                at: (tip_local - u_horiz * (0.18 * rx) - Vec3::new(0.0, 0.0, 0.06 * rz)).to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.75 * rx, 0.72 * ry, 0.85 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.82 * rx, 0.78 * ry, 0.90 * rz] },
                 },
             });
-            // Asymmetric sunlit upper umbrella plate & offset secondary crown pad.
+            // Asymmetric layered mid/sunlit upper umbrella plates.
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_sun.clone()),
-                at: (u_horiz * (0.22 * rx) + e1 * (0.18 * ry * s_b) + Vec3::new(0.0, 0.0, 0.55 * rz))
+                at: (u_horiz * (0.20 * rx) + e1 * (0.18 * ry * s_b) + Vec3::new(0.0, 0.0, 0.42 * rz))
                     .to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.85 * rx, 0.74 * ry, 0.70 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.88 * rx, 0.78 * ry, 0.78 * rz] },
                 },
             });
             parts.push(PartSpec {
                 mode: PartMode::Add,
                 material: Some(mats.fol_sun.clone()),
-                at: (e1 * (-0.42 * ry * c_b) + u_horiz * (-0.12 * rx) + Vec3::new(0.0, 0.0, 0.35 * rz))
+                at: (e1 * (-0.36 * ry * c_b) - u_horiz * (0.10 * rx) + Vec3::new(0.0, 0.0, 0.28 * rz))
                     .to_array(),
                 kind: PartKind::Solid {
-                    shape: ShapeKind::Ellipsoid { radii: [0.62 * rx, 0.55 * ry, 0.62 * rz] },
+                    shape: ShapeKind::Ellipsoid { radii: [0.68 * rx, 0.62 * ry, 0.74 * rz] },
+                },
+            });
+            parts.push(PartSpec {
+                mode: PartMode::Add,
+                material: Some(mats.fol_mid.clone()),
+                at: (tip_local - u_horiz * (0.42 * rx) + Vec3::new(0.0, 0.0, 0.14 * rz)).to_array(),
+                kind: PartKind::Solid {
+                    shape: ShapeKind::Ellipsoid { radii: [0.62 * rx, 0.58 * ry, 0.76 * rz] },
                 },
             });
             ([rx, ry, rz], mats.fol_mid.clone())
@@ -2289,6 +2348,17 @@ mod tests {
             );
             parsed.validate().unwrap_or_else(|e| panic!("{label} scene invalid: {e}"));
         }
+
+        // OakBroad crown dome check: multi-tiered height span (eliminating flat umbrella slab).
+        let oak = TreeRigSpec::sway_oak().generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
+        let oak_z: Vec<f64> =
+            oak.rig.bones.iter().filter(|b| b.name.starts_with("foliage-")).map(|b| b.centre[2]).collect();
+        let z_min = oak_z.iter().copied().fold(f64::INFINITY, f64::min);
+        let z_max = oak_z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            z_max - z_min >= 2.5,
+            "OakBroad dome must span >= 2.5 m vertically, got {z_min:.2}..{z_max:.2}"
+        );
 
         // Schema unit check across the entire SceneSpec including BodySpec::tree & TreeRigSpec.
         let schema = SceneSpec::schema();

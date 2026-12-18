@@ -1472,3 +1472,180 @@ fn prefabs_smoke_cottage_boathull_cutout_palette_ground_offset_and_chunk_seams()
         "expected straddling cottage across x=0 seam: high_x={high_x}, low_x={low_x}"
     );
 }
+
+#[test]
+fn prefabs_v22_castle_foundations_and_lived_in_sway() {
+    use crate::world::prefab::{compile_prefab, load_prefab};
+    use std::collections::BTreeMap;
+
+    let eval_sway = |cp: &cav_core::prefab::CompiledPrefab, p: Vec3| -> Option<f32> {
+        let (_, idx) = cp.eval_local(p)?;
+        cp.parts[idx].sway.as_ref().map(|s| s.weight(p))
+    };
+
+    let alpine = crate::load("alpine-valley").expect("alpine-valley loads");
+    alpine.validate().expect("alpine-valley validates");
+    let alpine_ron = crate::LIBRARY.iter().find(|s| s.name == "alpine-valley").unwrap().ron;
+    assert!(alpine_ron.len() < 350_000, "alpine-valley.ron too large: {} bytes", alpine_ron.len());
+    let alpine_world_spec = alpine.world.as_ref().unwrap();
+
+    let aegean = crate::load("aegean-village").expect("aegean-village loads");
+    aegean.validate().expect("aegean-village validates");
+    let aegean_ron = crate::LIBRARY.iter().find(|s| s.name == "aegean-village").unwrap().ron;
+    assert!(aegean_ron.len() < 350_000, "aegean-village.ron too large: {} bytes", aegean_ron.len());
+    let aegean_world_spec = aegean.world.as_ref().unwrap();
+
+    let no_prefabs = BTreeMap::new();
+    let no_palette = BTreeMap::new();
+    let keep = compile_prefab(
+        &load_prefab("alpine_castle_keep", &no_prefabs).unwrap(),
+        &no_palette,
+        &alpine_world_spec.materials,
+        "keep",
+    )
+    .unwrap();
+    let kb = keep.local_bounds();
+    assert!(kb.lo.z <= -8.0 && kb.hi.z >= 50.0, "keep bounds {kb:?} must span -8..>=50 m");
+    assert!(keep.eval_local(Vec3::new(0.0, 0.0, -7.5)).is_some(), "keep foundation at -7.5 m");
+    let summit_flag_sway = eval_sway(&keep, Vec3::new(3.0, 0.0, 52.5));
+    assert!(summit_flag_sway.is_some_and(|w| w > 0.2), "summit flag sway: {summit_flag_sway:?}");
+
+    for name in [
+        "alpine_castle_turret",
+        "alpine_castle_gatehouse",
+        "alpine_castle_wall",
+        "alpine_chalet_gable",
+        "alpine_farmhouse",
+        "alpine_tavern_inn",
+        "alpine_windmill",
+        "arched_stone_bridge",
+    ] {
+        let cp = compile_prefab(
+            &load_prefab(name, &no_prefabs).unwrap(),
+            &no_palette,
+            &alpine_world_spec.materials,
+            name,
+        )
+        .unwrap();
+        assert!(cp.local_bounds().lo.z <= -8.0, "{name} lo.z = {}", cp.local_bounds().lo.z);
+    }
+
+    let aegean_pal = BTreeMap::from([("stone".into(), "limestone".into())]);
+    for name in [
+        "aegean_blue_dome_chapel",
+        "aegean_house_stepped",
+        "aegean_taverna_pergola",
+        "aegean_villa_terrace",
+        "aegean_lighthouse",
+    ] {
+        let cp = compile_prefab(
+            &load_prefab(name, &no_prefabs).unwrap(),
+            &aegean_pal,
+            &aegean_world_spec.materials,
+            name,
+        )
+        .unwrap();
+        assert!(cp.local_bounds().lo.z <= -8.0, "{name} lo.z = {}", cp.local_bounds().lo.z);
+    }
+
+    // Verify all 4 new lived-in swaying detail prefabs expose sway weights.
+    let laundry = compile_prefab(
+        &load_prefab("clothesline_laundry", &no_prefabs).unwrap(),
+        &no_palette,
+        &alpine_world_spec.materials,
+        "clothesline_laundry",
+    )
+    .unwrap();
+    assert!(eval_sway(&laundry, Vec3::new(-1.10, 0.0, 2.35)).is_some_and(|w| w > 0.5));
+    assert!(eval_sway(&laundry, Vec3::new(-0.48, 0.0, 1.3)).is_some_and(|w| w > 0.5));
+
+    let banner_pole = compile_prefab(
+        &load_prefab("castle_banner_pole", &no_prefabs).unwrap(),
+        &no_palette,
+        &alpine_world_spec.materials,
+        "castle_banner_pole",
+    )
+    .unwrap();
+    assert!(eval_sway(&banner_pole, Vec3::new(2.8, 0.0, 11.2)).is_some_and(|w| w > 0.3));
+
+    let lantern_str = compile_prefab(
+        &load_prefab("overhead_lantern_string", &no_prefabs).unwrap(),
+        &no_palette,
+        &alpine_world_spec.materials,
+        "overhead_lantern_string",
+    )
+    .unwrap();
+    assert!(eval_sway(&lantern_str, Vec3::new(-1.2, 0.0, 4.625)).is_some_and(|w| w > 0.5));
+    assert!(eval_sway(&lantern_str, Vec3::new(0.0, 0.0, 3.50)).is_some_and(|w| w > 0.4));
+
+    let wildflower = compile_prefab(
+        &load_prefab("wildflower_meadow_patch", &no_prefabs).unwrap(),
+        &no_palette,
+        &alpine_world_spec.materials,
+        "wildflower_meadow_patch",
+    )
+    .unwrap();
+    assert!(eval_sway(&wildflower, Vec3::new(0.55, 0.22, 1.18)).is_some_and(|w| w > 0.5));
+
+    // Verify both showcase worlds build their prefab index cleanly.
+    let alpine_world = crate::world::World::new(alpine_world_spec);
+    assert_eq!(alpine_world.prefab_index().unwrap().instances().len(), alpine_world_spec.instances.len());
+    let aegean_world = crate::world::World::new(aegean_world_spec);
+    assert_eq!(aegean_world.prefab_index().unwrap().instances().len(), aegean_world_spec.instances.len());
+}
+
+#[test]
+fn prefabs_v23_medieval_castle_and_church_coarse_spires() {
+    use crate::world::prefab::{compile_prefab, load_prefab};
+    use cav_core::voxel::world::Solid;
+    use std::collections::BTreeMap;
+
+    let alpine = crate::load("alpine-valley").expect("alpine-valley loads");
+    let world_spec = alpine.world.as_ref().unwrap();
+    let no_prefabs = BTreeMap::new();
+    let no_palette = BTreeMap::new();
+
+    for name in [
+        "medieval_citadel_donjon",
+        "medieval_drawbridge_barbican",
+        "medieval_bastion_tower",
+        "medieval_stone_church",
+    ] {
+        let cp = compile_prefab(
+            &load_prefab(name, &no_prefabs).unwrap(),
+            &no_palette,
+            &world_spec.materials,
+            name,
+        )
+        .unwrap();
+        assert!(cp.local_bounds().lo.z <= -8.0, "{name} lo.z = {}", cp.local_bounds().lo.z);
+        assert!(cp.eval_local(Vec3::new(0.0, 0.0, -7.5)).is_some(), "{name} foundation at -7.5 m");
+    }
+
+    // Verify coarse level-1 brick over `medieval_bastion_tower` (`castle_bastion_south` at
+    // (-28.5, 32.5)) preserves the conical spire taper instead of expanding into a full-width
+    // rectangular block.
+    let alpine_world = crate::world::World::new(world_spec);
+    let idx = alpine_world.prefab_index().expect("prefab index built");
+    let bastion_inst = idx
+        .instances()
+        .iter()
+        .zip(&world_spec.instances)
+        .find(|(_, spec)| spec.label == "castle_bastion_south")
+        .map(|(inst, _)| inst)
+        .expect("castle_bastion_south placed");
+    let bb = bastion_inst.bounds();
+    // Near the upper spire (90% of height, ~24 m above base), an outer corner cell of the
+    // tower's base footprint must be outside the conical roof in coarse LOD too.
+    let upper_z = bb.lo.z + (bb.hi.z - bb.lo.z) * 0.85;
+    let corner_box = cav_core::voxel::Aabb::new(
+        Vec3::new(bb.hi.x - 1.2, bb.hi.y - 1.2, upper_z),
+        Vec3::new(bb.hi.x - 0.1, bb.hi.y - 0.1, upper_z + 1.0),
+    );
+    let roof_slate_mat =
+        world_spec.materials.iter().position(|m| m.label == "roof-slate").expect("roof-slate material") as u8;
+    assert!(
+        !bastion_inst.overlaps_material(&corner_box, roof_slate_mat),
+        "upper spire corner must not expand into full AABB slab in coarse LOD"
+    );
+}

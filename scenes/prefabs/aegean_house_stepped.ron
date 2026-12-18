@@ -1,0 +1,346 @@
+(
+    description: "Stepped two-storey Cycladic townhouse (9.0 x 10.0 x 7.8 m) with hillside limestone skirt, exterior side staircase, sunny rooftop terrace, recessed Aegean-blue openings, terracotta chimney, bougainvillea cascade, and hanging entrance lantern.",
+    parts: [
+        // --- Hillside limestone foundation skirt (z = -8.0..0.4 m) ---
+        Cuboid(
+            min: (-4.5, -5.0, -8.0),
+            max: (3.5, 4.5, 0.4),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (3.5, -2.0, -8.0),
+            max: (4.5, 2.0, 0.0),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (3.5, 2.0, -8.0),
+            max: (4.5, 4.5, 0.4),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-1.7, 4.5, -8.0),
+            max: (1.1, 5.0, 0.4),
+            material: "limestone",
+        ),
+
+        // --- Lower whitewashed volume (z = 0.4..3.6 m) ---
+        Cuboid(
+            min: (-4.5, -5.0, 0.4),
+            max: (3.5, 4.5, 3.6),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 2.0, 0.4),
+            max: (4.5, 4.5, 3.6),
+            material: "whitewash",
+        ),
+        // Rounded Cycladic corner pilasters on front facade
+        Cylinder(
+            p0: (-4.3, 4.3, 0.4),
+            p1: (-4.3, 4.3, 3.6),
+            r0: 0.35,
+            r1: 0.32,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (4.3, 4.3, 0.4),
+            p1: (4.3, 4.3, 3.6),
+            r0: 0.35,
+            r1: 0.32,
+            material: "whitewash",
+        ),
+
+        // Hollow lower interior (0.45 m outer walls, 0.45 m terrace slab)
+        Cuboid(
+            min: (-4.0, -4.5, 0.45),
+            max: (3.0, 4.0, 3.15),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Exterior whitewashed stone staircase (z = 0.0..3.6 m along East wall) ---
+        Cuboid(
+            min: (3.5, -2.0, 0.0),
+            max: (4.5, -1.55, 0.36),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, -1.6, 0.0),
+            max: (4.5, -1.15, 0.72),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, -1.2, 0.0),
+            max: (4.5, -0.75, 1.08),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, -0.8, 0.0),
+            max: (4.5, -0.35, 1.44),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, -0.4, 0.0),
+            max: (4.5, 0.05, 1.80),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 0.0, 0.0),
+            max: (4.5, 0.45, 2.16),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 0.4, 0.0),
+            max: (4.5, 0.85, 2.52),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 0.8, 0.0),
+            max: (4.5, 1.25, 2.88),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 1.2, 0.0),
+            max: (4.5, 1.65, 3.24),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.5, 1.6, 0.0),
+            max: (4.5, 2.15, 3.60),
+            material: "whitewash",
+        ),
+        // Stepped outer stair balustrade wall
+        RotatedBox(
+            centre: (4.32, 0.0, 2.35),
+            size: (0.36, 4.6, 0.85),
+            rot_deg: (42.0, 0.0, 0.0),
+            material: "whitewash",
+        ),
+
+        // --- Front rooftop terrace parapet walls (z = 3.6..4.55 m) ---
+        Cuboid(
+            min: (-4.5, 4.1, 3.6),
+            max: (4.5, 4.5, 4.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-4.5, 1.5, 3.6),
+            max: (-4.1, 4.1, 4.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (4.1, 2.4, 3.6),
+            max: (4.5, 4.1, 4.55),
+            material: "whitewash",
+        ),
+
+        // --- Setback upper whitewashed volume (6.5 x 6.5 x 3.6 m, z = 3.6..7.2 m) ---
+        Cuboid(
+            min: (-4.3, -5.0, 3.6),
+            max: (2.2, 1.5, 7.2),
+            material: "whitewash",
+        ),
+        // Upper roof parapet coping & subtle Cycladic barrel-vault crown
+        Cuboid(
+            min: (-4.3, -5.0, 7.2),
+            max: (2.2, -4.6, 7.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-4.3, 1.1, 7.2),
+            max: (2.2, 1.5, 7.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-4.3, -4.6, 7.2),
+            max: (-3.9, 1.1, 7.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (1.8, -4.6, 7.2),
+            max: (2.2, 1.1, 7.55),
+            material: "whitewash",
+        ),
+        // Hollow upper interior
+        Cuboid(
+            min: (-3.85, -4.55, 3.6),
+            max: (1.75, 1.05, 6.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Cylindrical terracotta chimney pot (z = 7.0..7.8 m) ---
+        Cylinder(
+            p0: (-3.1, -3.7, 7.0),
+            p1: (-3.1, -3.7, 7.75),
+            r0: 0.30,
+            r1: 0.25,
+            material: "terracotta",
+        ),
+        Cylinder(
+            p0: (-3.1, -3.7, 7.55),
+            p1: (-3.1, -3.7, 7.80),
+            r0: 0.34,
+            r1: 0.32,
+            material: "terracotta",
+        ),
+
+        // --- Ground floor front entrance doorway (cutout + recessed Aegean-blue door) ---
+        Cuboid(
+            min: (-1.1, 3.9, 0.4),
+            max: (0.3, 4.65, 2.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-1.05, 3.95, 0.4),
+            max: (0.25, 4.30, 2.50),
+            material: "aegean-blue",
+        ),
+        // Blue doorframe trim / lintel
+        Cuboid(
+            min: (-1.25, 4.25, 2.50),
+            max: (0.45, 4.65, 2.85),
+            material: "aegean-blue",
+        ),
+
+        // --- Ground floor front window (cutout + window-glow + blue shutters) ---
+        Cuboid(
+            min: (1.4, 3.9, 1.25),
+            max: (2.7, 4.65, 2.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (1.45, 3.95, 1.30),
+            max: (2.65, 4.30, 2.50),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (1.05, 4.30, 1.25),
+            max: (1.45, 4.68, 2.55),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (2.65, 4.30, 1.25),
+            max: (3.05, 4.68, 2.55),
+            material: "aegean-blue",
+        ),
+
+        // --- Ground floor West facade window ---
+        Cuboid(
+            min: (-4.65, -1.3, 1.25),
+            max: (-3.9, 0.0, 2.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.30, -1.25, 1.30),
+            max: (-3.95, -0.05, 2.50),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.68, -1.65, 1.25),
+            max: (-4.30, -1.25, 2.55),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-4.68, -0.05, 1.25),
+            max: (-4.30, 0.35, 2.55),
+            material: "aegean-blue",
+        ),
+
+        // --- Upper floor terrace doorway + window ---
+        Cuboid(
+            min: (-2.5, 0.9, 3.6),
+            max: (-1.2, 1.65, 5.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.45, 0.95, 3.6),
+            max: (-1.25, 1.30, 5.70),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (0.0, 0.9, 4.55),
+            max: (1.2, 1.65, 5.80),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.05, 0.95, 4.60),
+            max: (1.15, 1.30, 5.75),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-0.35, 1.30, 4.55),
+            max: (0.05, 1.68, 5.80),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (1.15, 1.30, 4.55),
+            max: (1.55, 1.68, 5.80),
+            material: "aegean-blue",
+        ),
+
+        // --- Upper floor West facade window ---
+        Cuboid(
+            min: (-4.45, -2.8, 4.55),
+            max: (-3.7, -1.5, 5.80),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.10, -2.75, 4.60),
+            max: (-3.75, -1.55, 5.75),
+            material: "window-glow",
+        ),
+
+        // --- Bougainvillea cascade draping over front terrace parapet ---
+        Ellipsoid(
+            centre: (-3.1, 4.45, 4.45),
+            radii: (1.15, 0.65, 0.55),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-3.7, 4.60, 3.85),
+            radii: (0.75, 0.55, 0.70),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-2.3, 4.55, 4.10),
+            radii: (0.70, 0.50, 0.60),
+            material: "bougainvillea",
+        ),
+
+        // --- Hanging entrance lantern ---
+        Cuboid(
+            min: (0.50, 4.45, 2.85),
+            max: (0.85, 5.00, 3.20),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.72, 4.88, 2.90),
+            p1: (0.72, 4.88, 2.45),
+            r0: 0.08,
+            r1: 0.08,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 2.90,
+                length_m: 0.75,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (0.72, 4.88, 2.25),
+            radii: (0.24, 0.24, 0.28),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 2.90,
+                length_m: 0.75,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

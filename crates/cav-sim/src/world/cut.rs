@@ -184,6 +184,20 @@ impl View {
         self
     }
 
+    /// Pure integer-ratio CDLOD morph view scale `κ · s / τ_eff` (`0.0` in orthographic views),
+    /// matching the cut's exact integer `focal_16`, `kappa_milli`, and `tau_eff_milli` so every
+    /// coarsening parent `P` at `level = k + 1` (`E(P) >= cell_k`) reaches `m_k == 1.0` before swap.
+    #[must_use]
+    pub fn morph_scale_f32(&self, tau_eff_milli: u64) -> f32 {
+        match self.projection {
+            Projection::Perspective { focal_16, kappa_milli } => {
+                let tau_m = tau_eff_milli.max(self.tau_milli).max(1);
+                (((kappa_milli as f64) * (focal_16 as f64)) / (16.0 * (tau_m as f64))) as f32
+            }
+            Projection::Orthographic { .. } => 0.0,
+        }
+    }
+
     /// Squared distance (units²) from the eye to the nearest point of the box of `(level, key)`.
     fn distance_squared(&self, level: u8, key: ChunkKey) -> u128 {
         let side = SIDE * Q * (1i64 << level);
@@ -364,8 +378,9 @@ fn rule_cut(
     tau_milli: u64,
     options: CutOptions,
     refined: &BTreeSet<NodeKey>,
-) -> BTreeSet<NodeKey> {
+) -> (BTreeSet<NodeKey>, u64) {
     let mut drawn = BTreeSet::new();
+    let mut cost = 0u64;
     let top = source.top_level();
     let mut stack: Vec<NodeKey> = source.roots().into_iter().map(|k| (top, k)).collect();
     while let Some((level, key)) = stack.pop() {
@@ -382,11 +397,11 @@ fn rule_cut(
         };
         if refine {
             stack.extend(children(level, key));
-        } else {
-            drawn.insert((level, key));
+        } else if drawn.insert((level, key)) {
+            cost += info.cost;
         }
     }
-    drawn
+    (drawn, cost)
 }
 
 /// The face neighbours of `(level, key)`.
@@ -411,7 +426,7 @@ pub(crate) fn holder(
 }
 
 /// Refine every node that has a face neighbour two or more levels finer, until none has.
-fn balance(source: &dyn CutSource, drawn: &mut BTreeSet<NodeKey>) {
+fn balance(source: &dyn CutSource, drawn: &mut BTreeSet<NodeKey>, cost: &mut u64) {
     let top = source.top_level();
     loop {
         let mut split = BTreeSet::new();
@@ -426,18 +441,17 @@ fn balance(source: &dyn CutSource, drawn: &mut BTreeSet<NodeKey>) {
             break;
         }
         for node in split {
-            drawn.remove(&node);
+            if drawn.remove(&node) {
+                *cost -= source.info(node.0, node.1).cost;
+            }
             for child in children(node.0, node.1) {
-                if !source.info(child.0, child.1).empty {
-                    drawn.insert(child);
+                let info = source.info(child.0, child.1);
+                if !info.empty && drawn.insert(child) {
+                    *cost += info.cost;
                 }
             }
         }
     }
-}
-
-fn cost_of(source: &dyn CutSource, drawn: &BTreeSet<NodeKey>) -> u64 {
-    drawn.iter().map(|&(l, k)| source.info(l, k).cost).sum()
 }
 
 /// A leaf waiting in the budget's queue, ordered by `ε` (largest first), then by node.
@@ -492,7 +506,7 @@ fn closure(source: &dyn CutSource, leaves: &BTreeSet<NodeKey>, node: NodeKey, ou
 }
 
 /// The budgeted cut: refine largest `ε` first from the roots while the cost fits and `ε > floor`.
-fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget) -> BTreeSet<NodeKey> {
+fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget) -> (BTreeSet<NodeKey>, u64) {
     let top = source.top_level();
     let mut leaves = BTreeSet::new();
     let mut heap = BinaryHeap::new();
@@ -544,7 +558,7 @@ fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget)
             }
         }
     }
-    leaves
+    (leaves, cost)
 }
 
 /// The largest `ε` of a drawn node that could still be refined, thousandths of a pixel.
@@ -576,40 +590,39 @@ pub fn select(
     let base = view.tau_milli;
     let floor = base.max(prev.tau_eff_milli * FALL_NUM / FALL_DEN);
     let run = |tau: u64| {
-        let mut drawn = rule_cut(source, view, tau, options, &refined);
+        let (mut drawn, mut cost) = rule_cut(source, view, tau, options, &refined);
         if options.balance {
-            balance(source, &mut drawn);
+            balance(source, &mut drawn, &mut cost);
         }
-        drawn
+        (drawn, cost)
     };
-    let mut drawn = run(floor);
-    let mut cost = cost_of(source, &drawn);
+    let (mut drawn, mut cost) = run(floor);
     let mut tau_eff = floor;
     let mut limited = false;
     if let Some(budget) = budget.filter(|b| cost > b.cost) {
         limited = true;
-        let mut best = greedy(source, view, base, budget);
+        let (mut best, mut best_cost) = greedy(source, view, base, budget);
         if options.balance {
-            balance(source, &mut best);
+            balance(source, &mut best, &mut best_cost);
         }
         let need = largest_epsilon(source, view, &best).max(floor);
         tau_eff =
             if need > prev.tau_eff_milli { need.max(prev.tau_eff_milli * RISE_NUM / RISE_DEN) } else { need };
-        let smoothed = run(tau_eff);
-        let smoothed_cost = cost_of(source, &smoothed);
+        let (smoothed, smoothed_cost) = run(tau_eff);
         if smoothed_cost <= budget.cost {
             drawn = smoothed;
             cost = smoothed_cost;
         } else {
             tau_eff = need;
-            cost = cost_of(source, &best);
+            cost = best_cost;
             drawn = best;
         }
     }
     let needed = if options.hysteresis {
-        let mut raw = rule_cut(source, view, tau_eff, CutOptions { hysteresis: false, ..options }, &refined);
+        let (mut raw, mut raw_cost) =
+            rule_cut(source, view, tau_eff, CutOptions { hysteresis: false, ..options }, &refined);
         if options.balance {
-            balance(source, &mut raw);
+            balance(source, &mut raw, &mut raw_cost);
         }
         raw
     } else {

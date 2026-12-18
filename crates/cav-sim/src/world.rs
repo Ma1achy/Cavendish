@@ -869,7 +869,14 @@ impl World {
     /// # Errors
     /// When voxelising or generating passes its caps ([`cav_core::voxel::world::MAX_CHUNK_WORK`]).
     pub fn generated_chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
-        let fg = self.foreground_pieces();
+        let query = self.grid.chunk_box(key).grown(self.grid.pitch * 2.0);
+        let local_prefabs =
+            self.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
+        let mut fg = Vec::with_capacity(self.solids.len() + local_prefabs.len());
+        fg.extend(
+            self.solids.iter().map(|(solid, material)| Piece { solid: solid.as_ref(), material: *material }),
+        );
+        fg.extend(local_prefabs.iter().map(|(s, m)| Piece { solid: s, material: *m }));
         if let Some(generator) = &self.generator {
             generator.chunk_with_pieces(&fg, &self.grid, key).map_err(|e| e.0)
         } else {
@@ -1104,6 +1111,90 @@ impl World {
             })
             .unwrap_or(0.0);
         (piece_vol + prefab_vol + recipe_vol) / spec.pitch.powi(3)
+    }
+
+    /// Candidate chunk keys that overlap any emissive material across explicit `pieces`, compiled
+    /// prefab `instances`, `recipe` layers, and sparse `overrides`.
+    #[must_use]
+    pub fn emitter_chunks(&self) -> Vec<ChunkKey> {
+        let emissions = emitters::emission_palette(&self.glow);
+        if emissions.iter().all(Option::is_none) {
+            return Vec::new();
+        }
+        let is_emissive = |mat: u8| emissions.get(usize::from(mat)).is_some_and(Option::is_some);
+        let mut keys = Vec::new();
+        let mut push_box = |boxed: Aabb, filter: &dyn Fn(&Aabb) -> bool| {
+            let (lo, hi) = self.grid.bricks_of(0, &boxed);
+            for kz in lo.z..=hi.z {
+                for ky in lo.y..=hi.y {
+                    for kx in lo.x..=hi.x {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if filter(&self.grid.chunk_box(key)) {
+                            keys.push(key);
+                        }
+                    }
+                }
+            }
+        };
+        for (solid, mat) in &self.solids {
+            if is_emissive(*mat) {
+                push_box(solid.bounds(), &|chunk_box| solid.cover(chunk_box) != Cover::Outside);
+            }
+        }
+        if let Some(index) = &self.prefab_index {
+            for inst in index.instances() {
+                for &(mat, bounds) in inst.all_material_bounds() {
+                    if is_emissive(mat) {
+                        push_box(bounds, &|chunk_box| inst.overlaps_material(chunk_box, mat));
+                    }
+                }
+            }
+        }
+        if let Some(generator) = &self.generator {
+            for piece in generator.pieces() {
+                if is_emissive(piece.material) {
+                    push_box(piece.solid.bounds(), &|chunk_box| {
+                        piece.solid.cover(chunk_box) != Cover::Outside
+                    });
+                }
+            }
+        }
+        for (&key, entry) in self.overrides.iter() {
+            if let Some(cells) = entry
+                && cells.palette.iter().any(|&mat| is_emissive(mat))
+            {
+                keys.push(key);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Collects all exposed/volume emissive voxels from explicit `pieces`, compiled prefab
+    /// `instances` (`PrefabInstanceSolid`), `recipe` layers, and `overrides` into an
+    /// [`emitters::EmitterTree`].
+    ///
+    /// Returns an empty [`emitters::EmitterTree`] when no material glows or no emissive chunk
+    /// holds exposed light.
+    ///
+    /// # Errors
+    /// Propagates chunk voxelisation, chunk-cap, or integer flux-overflow [`emitters::EmitterTreeError`].
+    pub fn emitters(&self) -> Result<emitters::EmitterTree, emitters::EmitterTreeError> {
+        let chunks = self.emitter_chunks();
+        if chunks.is_empty() {
+            return Ok(emitters::EmitterTree::default());
+        }
+        let mut level_keys = chunks.clone();
+        let mut top = 0u8;
+        while level_keys.len() > octree::MAX_ROOTS && top < octree::MAX_LEVEL {
+            level_keys = level_keys.into_iter().map(|k| k.parent()).collect();
+            level_keys.sort_unstable();
+            level_keys.dedup();
+            top += 1;
+        }
+        let field = emitters::WorldEmitters::from_world(self);
+        emitters::EmitterTree::build(&field, &chunks, top, crate::read::threads())
     }
 }
 

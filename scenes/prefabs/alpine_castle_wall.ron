@@ -1,0 +1,116 @@
+(
+    description: "Alpine castle curtain wall segment (14 m long x 3.2 m thick x 13 m high along X) with -8 m deep battered dark-stone foundation, front & rear buttress piers, recessed wall-walk ledge, crenellated front merlons, timber hoarding brackets, glowing arrow-slits, hanging chain lantern, and swaying crimson rampart banner.",
+    parts: [
+        // --- Deep battered stone wall (z = -8.0 .. 11.2 m) ---
+        Cuboid(
+            min: (-7.0, -1.9, -8.0),
+            max: (7.0, 1.9, 2.8),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-7.0, -1.65, 2.8),
+            max: (7.0, 1.65, 5.2),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-7.0, -1.45, 5.2),
+            max: (7.0, 1.45, 11.2),
+            material: "stone",
+        ),
+        // Front (+Y) and rear (-Y) vertical buttress piers down to -8 m
+        Cuboid(min: (-4.8, 1.2, -8.0), max: (-3.6, 2.05, 10.6), material: "dark-stone"),
+        Cuboid(min: (3.6, 1.2, -8.0), max: (4.8, 2.05, 10.6), material: "dark-stone"),
+        Cuboid(min: (-4.8, -2.05, -8.0), max: (-3.6, -1.2, 10.6), material: "dark-stone"),
+        Cuboid(min: (3.6, -2.05, -8.0), max: (4.8, -1.2, 10.6), material: "dark-stone"),
+
+        // --- Recessed wall-walk ledge (carving rear upper bay at z = 10.4 m) ---
+        Cuboid(
+            min: (-7.05, -1.50, 10.4),
+            max: (7.05, 0.5, 11.25),
+            material: "stone",
+            cutout: true,
+        ),
+        // Dark-stone paved wall-walk flagstone bed
+        Cuboid(
+            min: (-7.0, -1.45, 10.0),
+            max: (7.0, 0.5, 10.4),
+            material: "dark-stone",
+        ),
+
+        // --- Arrow-slit loopholes through upper wall ---
+        Cuboid(min: (-2.28, -1.55, 6.4), max: (-1.72, 1.55, 8.8), material: "stone", cutout: true),
+        Cuboid(min: (1.72, -1.55, 6.4), max: (2.28, 1.55, 8.8), material: "stone", cutout: true),
+        Cuboid(min: (-2.28, -0.25, 6.5), max: (-1.72, 0.25, 8.7), material: "window-glow"),
+        Cuboid(min: (1.72, -0.25, 6.5), max: (2.28, 0.25, 8.7), material: "window-glow"),
+
+        // --- Crenellated front merlons & caps (z = 11.2 .. 12.9 m, tiling seamlessly at +/-7.0 m) ---
+        Cuboid(min: (-6.4, 0.5, 11.2), max: (-4.8, 1.45, 12.45), material: "stone"),
+        Cuboid(min: (-6.5, 0.4, 12.45), max: (-4.7, 1.55, 12.9), material: "dark-stone"),
+
+        Cuboid(min: (-3.6, 0.5, 11.2), max: (-2.0, 1.45, 12.45), material: "stone"),
+        Cuboid(min: (-3.7, 0.4, 12.45), max: (-1.9, 1.55, 12.9), material: "dark-stone"),
+
+        Cuboid(min: (-0.8, 0.5, 11.2), max: (0.8, 1.45, 12.45), material: "stone"),
+        Cuboid(min: (-0.9, 0.4, 12.45), max: (0.9, 1.55, 12.9), material: "dark-stone"),
+
+        Cuboid(min: (2.0, 0.5, 11.2), max: (3.6, 1.45, 12.45), material: "stone"),
+        Cuboid(min: (1.9, 0.4, 12.45), max: (3.7, 1.55, 12.9), material: "dark-stone"),
+
+        Cuboid(min: (4.8, 0.5, 11.2), max: (6.4, 1.45, 12.45), material: "stone"),
+        Cuboid(min: (4.7, 0.4, 12.45), max: (6.5, 1.55, 12.9), material: "dark-stone"),
+
+        // --- Timber hoarding brackets along front (+Y) wall top ---
+        Cuboid(min: (-6.8, 1.40, 10.05), max: (6.8, 2.15, 10.5), material: "dark-timber"),
+        Cuboid(min: (-5.85, 1.35, 9.6), max: (-5.35, 2.25, 10.08), material: "dark-timber"),
+        Cuboid(min: (-3.05, 1.35, 9.6), max: (-2.55, 2.25, 10.08), material: "dark-timber"),
+        Cuboid(min: (-0.25, 1.35, 9.6), max: (0.25, 2.25, 10.08), material: "dark-timber"),
+        Cuboid(min: (2.55, 1.35, 9.6), max: (3.05, 2.25, 10.08), material: "dark-timber"),
+        Cuboid(min: (5.35, 1.35, 9.6), max: (5.85, 2.25, 10.08), material: "dark-timber"),
+
+        RotatedBox(centre: (-5.6, 1.75, 9.35), size: (0.42, 0.42, 1.15), rot_deg: (35.0, 0.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-2.8, 1.75, 9.35), size: (0.42, 0.42, 1.15), rot_deg: (35.0, 0.0, 0.0), material: "timber"),
+        RotatedBox(centre: (0.0, 1.75, 9.35), size: (0.42, 0.42, 1.15), rot_deg: (35.0, 0.0, 0.0), material: "timber"),
+        RotatedBox(centre: (2.8, 1.75, 9.35), size: (0.42, 0.42, 1.15), rot_deg: (35.0, 0.0, 0.0), material: "timber"),
+        RotatedBox(centre: (5.6, 1.75, 9.35), size: (0.42, 0.42, 1.15), rot_deg: (35.0, 0.0, 0.0), material: "timber"),
+
+        // --- Swaying crimson rampart banner on front (+Y) face ---
+        Cuboid(min: (-0.22, 1.4, 9.7), max: (0.22, 2.25, 10.1), material: "iron"),
+        Cylinder(p0: (-0.95, 2.1, 9.9), p1: (0.95, 2.1, 9.9), r0: 0.20, r1: 0.20, material: "iron"),
+        Cuboid(
+            min: (-0.85, 1.91, 5.5),
+            max: (0.85, 2.29, 9.9),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (0.0, 2.1, 9.9), span_m: 4.4)),
+        ),
+
+        // --- Hanging wall-walk iron chain lantern on rear (-Y) parapet walk ---
+        Cuboid(min: (-0.22, -1.40, 10.4), max: (0.22, -1.0, 12.95), material: "dark-timber"),
+        Cuboid(min: (-0.20, -1.35, 12.6), max: (0.20, -0.20, 13.0), material: "iron"),
+        Cylinder(
+            p0: (0.0, -0.40, 12.6),
+            p1: (0.0, -0.40, 11.95),
+            r0: 0.20,
+            r1: 0.20,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 12.6, length_m: 1.60, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-0.28, -0.68, 11.75),
+            max: (0.28, -0.12, 12.12),
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 12.6, length_m: 1.60, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-0.24, -0.64, 11.32),
+            max: (0.24, -0.16, 11.78),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 12.6, length_m: 1.60, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-0.26, -0.66, 10.98),
+            max: (0.26, -0.14, 11.35),
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 12.6, length_m: 1.60, rigid_bob: true)),
+        ),
+    ],
+)

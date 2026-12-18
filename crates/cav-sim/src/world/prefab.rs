@@ -25,8 +25,223 @@ pub const MAX_INSTANCES: usize = 4_096;
 pub const TEST_COTTAGE_RON: &str = include_str!("../../../../scenes/prefabs/test_cottage.ron");
 
 /// Built-in prefabs `(name, repo_relative_path, ron_text)` bundled from `scenes/prefabs/`.
-pub const BUILTIN_PREFABS: &[(&str, &str, &str)] =
-    &[("test_cottage", "scenes/prefabs/test_cottage.ron", TEST_COTTAGE_RON)];
+pub const BUILTIN_PREFABS: &[(&str, &str, &str)] = &[
+    ("test_cottage", "scenes/prefabs/test_cottage.ron", TEST_COTTAGE_RON),
+    // Alpine Houses
+    (
+        "alpine_chalet_gable",
+        "scenes/prefabs/alpine_chalet_gable.ron",
+        include_str!("../../../../scenes/prefabs/alpine_chalet_gable.ron"),
+    ),
+    (
+        "alpine_tavern_inn",
+        "scenes/prefabs/alpine_tavern_inn.ron",
+        include_str!("../../../../scenes/prefabs/alpine_tavern_inn.ron"),
+    ),
+    (
+        "alpine_farmhouse",
+        "scenes/prefabs/alpine_farmhouse.ron",
+        include_str!("../../../../scenes/prefabs/alpine_farmhouse.ron"),
+    ),
+    // Alpine Castle Kit
+    (
+        "alpine_castle_keep",
+        "scenes/prefabs/alpine_castle_keep.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_keep.ron"),
+    ),
+    (
+        "alpine_castle_gatehouse",
+        "scenes/prefabs/alpine_castle_gatehouse.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_gatehouse.ron"),
+    ),
+    (
+        "alpine_castle_turret",
+        "scenes/prefabs/alpine_castle_turret.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_turret.ron"),
+    ),
+    (
+        "alpine_castle_wall",
+        "scenes/prefabs/alpine_castle_wall.ron",
+        include_str!("../../../../scenes/prefabs/alpine_castle_wall.ron"),
+    ),
+    // Alpine Landmarks & Bridge
+    (
+        "alpine_windmill",
+        "scenes/prefabs/alpine_windmill.ron",
+        include_str!("../../../../scenes/prefabs/alpine_windmill.ron"),
+    ),
+    (
+        "arched_stone_bridge",
+        "scenes/prefabs/arched_stone_bridge.ron",
+        include_str!("../../../../scenes/prefabs/arched_stone_bridge.ron"),
+    ),
+    (
+        "market_stall_a",
+        "scenes/prefabs/market_stall_a.ron",
+        include_str!("../../../../scenes/prefabs/market_stall_a.ron"),
+    ),
+    // Aegean Cycladic Buildings
+    (
+        "aegean_house_stepped",
+        "scenes/prefabs/aegean_house_stepped.ron",
+        include_str!("../../../../scenes/prefabs/aegean_house_stepped.ron"),
+    ),
+    (
+        "aegean_villa_terrace",
+        "scenes/prefabs/aegean_villa_terrace.ron",
+        include_str!("../../../../scenes/prefabs/aegean_villa_terrace.ron"),
+    ),
+    (
+        "aegean_taverna_pergola",
+        "scenes/prefabs/aegean_taverna_pergola.ron",
+        include_str!("../../../../scenes/prefabs/aegean_taverna_pergola.ron"),
+    ),
+    (
+        "aegean_blue_dome_chapel",
+        "scenes/prefabs/aegean_blue_dome_chapel.ron",
+        include_str!("../../../../scenes/prefabs/aegean_blue_dome_chapel.ron"),
+    ),
+    // Aegean Boats & Harbour
+    (
+        "aegean_caique_large",
+        "scenes/prefabs/aegean_caique_large.ron",
+        include_str!("../../../../scenes/prefabs/aegean_caique_large.ron"),
+    ),
+    (
+        "aegean_sailboat_small",
+        "scenes/prefabs/aegean_sailboat_small.ron",
+        include_str!("../../../../scenes/prefabs/aegean_sailboat_small.ron"),
+    ),
+    (
+        "aegean_skiff",
+        "scenes/prefabs/aegean_skiff.ron",
+        include_str!("../../../../scenes/prefabs/aegean_skiff.ron"),
+    ),
+    (
+        "aegean_lighthouse",
+        "scenes/prefabs/aegean_lighthouse.ron",
+        include_str!("../../../../scenes/prefabs/aegean_lighthouse.ron"),
+    ),
+    (
+        "harbour_quay_bollard",
+        "scenes/prefabs/harbour_quay_bollard.ron",
+        include_str!("../../../../scenes/prefabs/harbour_quay_bollard.ron"),
+    ),
+    // Street Lanterns, Festoons & Props
+    (
+        "street_post_lantern",
+        "scenes/prefabs/street_post_lantern.ron",
+        include_str!("../../../../scenes/prefabs/street_post_lantern.ron"),
+    ),
+    (
+        "festoon_lantern_line",
+        "scenes/prefabs/festoon_lantern_line.ron",
+        include_str!("../../../../scenes/prefabs/festoon_lantern_line.ron"),
+    ),
+    (
+        "harbour_pier_lamp",
+        "scenes/prefabs/harbour_pier_lamp.ron",
+        include_str!("../../../../scenes/prefabs/harbour_pier_lamp.ron"),
+    ),
+    (
+        "timber_cart_barrels",
+        "scenes/prefabs/timber_cart_barrels.ron",
+        include_str!("../../../../scenes/prefabs/timber_cart_barrels.ron"),
+    ),
+    // Lived-In Swaying Detail Prefabs
+    (
+        "clothesline_laundry",
+        "scenes/prefabs/clothesline_laundry.ron",
+        include_str!("../../../../scenes/prefabs/clothesline_laundry.ron"),
+    ),
+    (
+        "castle_banner_pole",
+        "scenes/prefabs/castle_banner_pole.ron",
+        include_str!("../../../../scenes/prefabs/castle_banner_pole.ron"),
+    ),
+    (
+        "overhead_lantern_string",
+        "scenes/prefabs/overhead_lantern_string.ron",
+        include_str!("../../../../scenes/prefabs/overhead_lantern_string.ron"),
+    ),
+    (
+        "wildflower_meadow_patch",
+        "scenes/prefabs/wildflower_meadow_patch.ron",
+        include_str!("../../../../scenes/prefabs/wildflower_meadow_patch.ron"),
+    ),
+    // v2.3 Grand Medieval Citadel, Church, Crafts & Farmlands
+    (
+        "medieval_citadel_donjon",
+        "scenes/prefabs/medieval_citadel_donjon.ron",
+        include_str!("../../../../scenes/prefabs/medieval_citadel_donjon.ron"),
+    ),
+    (
+        "medieval_drawbridge_barbican",
+        "scenes/prefabs/medieval_drawbridge_barbican.ron",
+        include_str!("../../../../scenes/prefabs/medieval_drawbridge_barbican.ron"),
+    ),
+    (
+        "medieval_bastion_tower",
+        "scenes/prefabs/medieval_bastion_tower.ron",
+        include_str!("../../../../scenes/prefabs/medieval_bastion_tower.ron"),
+    ),
+    (
+        "medieval_stone_church",
+        "scenes/prefabs/medieval_stone_church.ron",
+        include_str!("../../../../scenes/prefabs/medieval_stone_church.ron"),
+    ),
+    (
+        "medieval_blacksmith",
+        "scenes/prefabs/medieval_blacksmith.ron",
+        include_str!("../../../../scenes/prefabs/medieval_blacksmith.ron"),
+    ),
+    (
+        "medieval_pub_inn",
+        "scenes/prefabs/medieval_pub_inn.ron",
+        include_str!("../../../../scenes/prefabs/medieval_pub_inn.ron"),
+    ),
+    (
+        "medieval_shop_row",
+        "scenes/prefabs/medieval_shop_row.ron",
+        include_str!("../../../../scenes/prefabs/medieval_shop_row.ron"),
+    ),
+    (
+        "medieval_wagon",
+        "scenes/prefabs/medieval_wagon.ron",
+        include_str!("../../../../scenes/prefabs/medieval_wagon.ron"),
+    ),
+    (
+        "medieval_barn_farmland",
+        "scenes/prefabs/medieval_barn_farmland.ron",
+        include_str!("../../../../scenes/prefabs/medieval_barn_farmland.ron"),
+    ),
+    // v2.3 Grand Greek Cycladic Town & Schooner
+    (
+        "aegean_clifftop_monastery",
+        "scenes/prefabs/aegean_clifftop_monastery.ron",
+        include_str!("../../../../scenes/prefabs/aegean_clifftop_monastery.ron"),
+    ),
+    (
+        "aegean_venetian_fort",
+        "scenes/prefabs/aegean_venetian_fort.ron",
+        include_str!("../../../../scenes/prefabs/aegean_venetian_fort.ron"),
+    ),
+    (
+        "aegean_alley_archway",
+        "scenes/prefabs/aegean_alley_archway.ron",
+        include_str!("../../../../scenes/prefabs/aegean_alley_archway.ron"),
+    ),
+    (
+        "aegean_waterfront_taverna",
+        "scenes/prefabs/aegean_waterfront_taverna.ron",
+        include_str!("../../../../scenes/prefabs/aegean_waterfront_taverna.ron"),
+    ),
+    (
+        "aegean_grand_schooner",
+        "scenes/prefabs/aegean_grand_schooner.ron",
+        include_str!("../../../../scenes/prefabs/aegean_grand_schooner.ron"),
+    ),
+];
 
 const fn default_instance_scale() -> f64 {
     1.0
@@ -415,16 +630,14 @@ fn validate_part(at: &str, part: &PrefabPart) -> Result<(), SpecError> {
 }
 
 /// Built-in prefab names bundled directly into the binary from `scenes/prefabs/`.
+/// Names of all prefabs embedded in the binary (available on native and `wasm32`).
 #[must_use]
-pub fn builtin_prefab_names() -> &'static [&'static str] {
-    &["test_cottage"]
+pub fn builtin_prefab_names() -> Vec<&'static str> {
+    BUILTIN_PREFABS.iter().map(|&(name, _, _)| name).collect()
 }
 
 fn builtin_prefab_ron(name: &str) -> Option<&'static str> {
-    match name {
-        "test_cottage" => Some(TEST_COTTAGE_RON),
-        _ => None,
-    }
+    BUILTIN_PREFABS.iter().find(|&&(n, _, _)| n == name).map(|&(_, _, ron)| ron)
 }
 
 fn is_safe_prefab_name(name: &str) -> bool {
@@ -633,4 +846,32 @@ pub fn build_world_prefab_index(
         compiled.push(Arc::new(PrefabInstanceSolid::new(Arc::new(cp), pos, inst.yaw_deg, inst.scale)));
     }
     if compiled.is_empty() { None } else { Some(Arc::new(PrefabSpatialIndex::new(compiled))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_library_prefabs_resolve_from_embedded_builtins_without_filesystem() {
+        for &(name, _, _) in BUILTIN_PREFABS {
+            let ron = builtin_prefab_ron(name).unwrap_or_else(|| panic!("missing builtin prefab `{name}`"));
+            PrefabSpec::from_ron(ron).unwrap_or_else(|e| panic!("invalid builtin prefab `{name}`: {e}"));
+        }
+        for scene in crate::LIBRARY {
+            let spec = crate::SceneSpec::from_ron(scene.ron).unwrap();
+            if let Some(world) = &spec.world {
+                for inst in &world.instances {
+                    if !world.prefabs.contains_key(&inst.prefab) {
+                        assert!(
+                            builtin_prefab_ron(&inst.prefab).is_some(),
+                            "library scene `{}` references prefab `{}` which is not embedded in BUILTIN_PREFABS (breaks wasm32)",
+                            scene.name,
+                            inst.prefab
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

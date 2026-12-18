@@ -32,11 +32,23 @@ fn cli_lists_the_dev_scenes() {
     let text = stdout(&out);
     let names: Vec<&str> = text.lines().filter_map(|l| l.split_whitespace().next()).collect();
     assert_eq!(names[..5], ["room", "void", "infinite-floor", "point", "pass"]);
-    // Every line is a name, a gap and a path: the longest name (17 letters) once ran into its path.
-    assert_eq!(names.len(), 36);
+    // Every line is a name, a gap and a path: the longest name (19 letters) once ran into its path.
+    assert_eq!(names.len(), 43);
     assert!(names.contains(&"alpine-valley") && text.contains("scenes/library/alpine-valley.ron"));
     assert!(names.contains(&"aegean-village") && text.contains("scenes/library/aegean-village.ron"));
-    assert!(names.contains(&"through-the-tower") && text.contains("through-the-tower  scenes/dev/"));
+    assert!(names.contains(&"tree-arboretum") && text.contains("scenes/library/tree-arboretum.ron"));
+    assert!(names.contains(&"sway-garden") && text.contains("scenes/library/sway-garden.ron"));
+    assert!(names.contains(&"lighting-plaza") && text.contains("scenes/library/lighting-plaza.ron"));
+    assert!(
+        names.contains(&"weather-observatory") && text.contains("scenes/library/weather-observatory.ron")
+    );
+    assert!(names.contains(&"lod-canyon") && text.contains("scenes/library/lod-canyon.ron"));
+    assert!(
+        names.contains(&"acoustics-courtyard") && text.contains("scenes/library/acoustics-courtyard.ron")
+    );
+    assert!(names.contains(&"physics-sandbox") && text.contains("scenes/library/physics-sandbox.ron"));
+    assert!(names.contains(&"through-the-tower") && text.contains("through-the-tower    scenes/dev/"));
+    assert!(text.contains("weather-observatory  scenes/library/"));
     assert!(text.contains("scenes/dev/void.ron") && text.contains("scenes/dev/infinite-floor.ron"));
 }
 

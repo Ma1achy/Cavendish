@@ -1,0 +1,417 @@
+(
+    description: "Vaulted courtyard Cycladic villa (11.5 x 12.0 x 8.4 m) with hillside limestone plinth, barrel-vaulted upper room, arched courtyard gateway, curved whitewashed garden walls, timber pergola draped in bougainvillea, exterior stairs, turquoise shutters, and hanging courtyard lanterns.",
+    parts: [
+        // --- Hillside limestone foundation skirt & courtyard plinth (z = -8.0..0.45 m) ---
+        Cuboid(
+            min: (-5.75, -6.0, -8.0),
+            max: (0.75, 5.0, 0.45),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (0.75, -5.5, -8.0),
+            max: (5.75, 5.65, 0.45),
+            material: "limestone",
+        ),
+        // Front entry stone step at courtyard gate
+        Cuboid(
+            min: (2.1, 5.55, -8.0),
+            max: (4.1, 6.0, 0.38),
+            material: "limestone",
+        ),
+
+        // --- West Wing: Ground-floor whitewashed house (z = 0.45..4.0 m) ---
+        Cuboid(
+            min: (-5.75, -6.0, 0.45),
+            max: (0.75, 5.0, 4.0),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-5.55, 4.8, 0.45),
+            p1: (-5.55, 4.8, 4.0),
+            r0: 0.36,
+            r1: 0.32,
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-5.25, -5.5, 0.50),
+            max: (0.25, 4.5, 3.55),
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Upper setback room + Cycladic barrel-vaulted roof (z = 4.0..8.4 m) ---
+        Cuboid(
+            min: (-5.5, -6.0, 4.0),
+            max: (0.5, 0.6, 5.6),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-2.5, -6.0, 5.4),
+            p1: (-2.5, 0.6, 5.4),
+            r0: 3.0,
+            r1: 3.0,
+            material: "whitewash",
+        ),
+        // Hollow barrel-vaulted upper room
+        Cuboid(
+            min: (-5.0, -5.5, 4.0),
+            max: (0.0, 0.1, 5.4),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (-2.5, -5.5, 5.4),
+            p1: (-2.5, 0.1, 5.4),
+            r0: 2.50,
+            r1: 2.50,
+            material: "whitewash",
+            cutout: true,
+        ),
+
+        // --- Upper front terrace parapet walls (z = 4.0..4.95 m) ---
+        Cuboid(
+            min: (-5.75, 4.6, 4.0),
+            max: (0.75, 5.0, 4.95),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-5.75, 0.6, 4.0),
+            max: (-5.35, 4.6, 4.95),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.35, 2.5, 4.0),
+            max: (0.75, 4.6, 4.95),
+            material: "whitewash",
+        ),
+
+        // --- Exterior stone stairs from courtyard to upper terrace (z = 0.45..4.0 m) ---
+        Cuboid(
+            min: (0.75, -2.0, 0.45),
+            max: (1.75, -1.5, 0.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, -1.55, 0.45),
+            max: (1.75, -1.05, 1.25),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, -1.1, 0.45),
+            max: (1.75, -0.6, 1.65),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, -0.65, 0.45),
+            max: (1.75, -0.15, 2.05),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, -0.2, 0.45),
+            max: (1.75, 0.3, 2.45),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, 0.25, 0.45),
+            max: (1.75, 0.75, 2.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, 0.7, 0.45),
+            max: (1.75, 1.2, 3.25),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, 1.15, 0.45),
+            max: (1.75, 1.65, 3.65),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, 1.6, 0.45),
+            max: (1.75, 2.5, 4.00),
+            material: "whitewash",
+        ),
+
+        // --- East Wing: Enclosed courtyard walls with rounded Cycladic coping ---
+        Cuboid(
+            min: (5.30, -5.5, 0.45),
+            max: (5.75, 5.55, 2.35),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (5.52, -5.5, 2.35),
+            p1: (5.52, 5.55, 2.35),
+            r0: 0.26,
+            r1: 0.26,
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (0.75, -5.5, 0.45),
+            max: (5.35, -5.05, 2.55),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (0.75, -5.27, 2.55),
+            p1: (5.52, -5.27, 2.55),
+            r0: 0.26,
+            r1: 0.26,
+            material: "whitewash",
+        ),
+        // Front courtyard wall & arched gateway gable
+        Cuboid(
+            min: (0.75, 5.05, 0.45),
+            max: (5.75, 5.60, 2.35),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (2.05, 5.00, 2.15),
+            max: (4.15, 5.65, 3.25),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (3.10, 5.00, 3.25),
+            p1: (3.10, 5.65, 3.25),
+            r0: 1.05,
+            r1: 1.05,
+            material: "whitewash",
+        ),
+        // Arched courtyard gateway cutout + turquoise gate doors
+        Cuboid(
+            min: (2.40, 4.90, 0.45),
+            max: (3.80, 5.75, 2.40),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (3.10, 4.90, 2.40),
+            p1: (3.10, 5.75, 2.40),
+            r0: 0.70,
+            r1: 0.70,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (2.45, 5.10, 0.45),
+            max: (3.00, 5.45, 2.15),
+            material: "turquoise",
+        ),
+        Cuboid(
+            min: (3.20, 5.10, 0.45),
+            max: (3.75, 5.45, 2.15),
+            material: "turquoise",
+        ),
+
+        // --- Courtyard timber-beam pergola (z = 3.15..3.90 m) ---
+        Cuboid(
+            min: (4.95, 4.15, 0.45),
+            max: (5.55, 4.75, 3.25),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (4.95, -1.65, 0.45),
+            max: (5.55, -1.05, 3.25),
+            material: "whitewash",
+        ),
+        // Main longitudinal timber girder & wall ledger
+        Cuboid(
+            min: (5.05, -1.65, 3.20),
+            max: (5.45, 4.75, 3.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (0.75, -1.65, 3.20),
+            max: (1.15, 4.75, 3.55),
+            material: "dark-timber",
+        ),
+        // Transverse timber pergola rafters (0.35 m thick)
+        Cuboid(
+            min: (0.75, -1.50, 3.52),
+            max: (5.65, -1.15, 3.88),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.75, -0.30, 3.52),
+            max: (5.65, 0.05, 3.88),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.75, 0.90, 3.52),
+            max: (5.65, 1.25, 3.88),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.75, 2.10, 3.52),
+            max: (5.65, 2.45, 3.88),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.75, 3.30, 3.52),
+            max: (5.65, 3.65, 3.88),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.75, 4.35, 3.52),
+            max: (5.65, 4.70, 3.88),
+            material: "timber",
+        ),
+
+        // --- Courtyard-facing house doorway & windows (cutout + turquoise doors/shutters) ---
+        Cuboid(
+            min: (0.15, 2.65, 0.45),
+            max: (0.90, 3.95, 2.65),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.20, 2.70, 0.45),
+            max: (0.55, 3.90, 2.60),
+            material: "turquoise",
+        ),
+        // Front ground window
+        Cuboid(
+            min: (-4.1, 4.4, 1.35),
+            max: (-2.7, 5.15, 2.65),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.05, 4.45, 1.40),
+            max: (-2.75, 4.80, 2.60),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.45, 4.80, 1.35),
+            max: (-4.05, 5.18, 2.65),
+            material: "turquoise",
+        ),
+        Cuboid(
+            min: (-2.75, 4.80, 1.35),
+            max: (-2.35, 5.18, 2.65),
+            material: "turquoise",
+        ),
+        // Front upper vaulted room doorway & arched window
+        Cuboid(
+            min: (-1.4, 0.0, 4.0),
+            max: (-0.2, 0.75, 5.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-1.35, 0.05, 4.0),
+            max: (-0.25, 0.40, 5.90),
+            material: "turquoise",
+        ),
+        Cuboid(
+            min: (-4.1, 0.0, 4.85),
+            max: (-2.9, 0.75, 6.15),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.05, 0.05, 4.90),
+            max: (-2.95, 0.40, 6.10),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.45, 0.40, 4.85),
+            max: (-4.05, 0.78, 6.15),
+            material: "turquoise",
+        ),
+        Cuboid(
+            min: (-2.95, 0.40, 4.85),
+            max: (-2.55, 0.78, 6.15),
+            material: "turquoise",
+        ),
+
+        // --- West facade window ---
+        Cuboid(
+            min: (-5.9, -2.5, 1.35),
+            max: (-5.15, -1.1, 2.65),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-5.55, -2.45, 1.40),
+            max: (-5.20, -1.15, 2.60),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-5.92, -2.85, 1.35),
+            max: (-5.55, -2.45, 2.65),
+            material: "turquoise",
+        ),
+        Cuboid(
+            min: (-5.92, -1.15, 1.35),
+            max: (-5.55, -0.75, 2.65),
+            material: "turquoise",
+        ),
+
+        // --- Bougainvillea cascading over courtyard pergola & wall ---
+        Ellipsoid(
+            centre: (4.85, 3.8, 3.95),
+            radii: (1.25, 1.35, 0.65),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (5.25, 4.6, 2.95),
+            radii: (0.75, 0.85, 1.05),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (3.2, 1.8, 3.90),
+            radii: (1.30, 1.15, 0.55),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (1.55, 5.25, 2.55),
+            radii: (0.95, 0.65, 0.65),
+            material: "bougainvillea",
+        ),
+
+        // --- Hanging courtyard lanterns (swaying RopeHanging) ---
+        Cylinder(
+            p0: (3.1, 3.48, 3.55),
+            p1: (3.1, 3.48, 2.75),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (3.1, 3.48, 2.55),
+            radii: (0.25, 0.25, 0.28),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (3.1, 1.08, 3.55),
+            p1: (3.1, 1.08, 2.75),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (3.1, 1.08, 2.55),
+            radii: (0.25, 0.25, 0.28),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

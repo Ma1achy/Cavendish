@@ -608,3 +608,146 @@ fn tw4_61_days_from_22_may_without_astronomical_night_show_no_stars() {
     assert!(dec_midnight.is_astronomical_night());
     assert!(astronomical_star_visibility(dec_midnight.sun().altitude_deg) > 0.9);
 }
+
+#[test]
+fn st1_bright_star_catalogue_and_irradiance_law() {
+    use crate::photometry::Photometry;
+    use crate::sky::{
+        BRIGHT_STAR_MAGNITUDE_LIMIT, HR_SIRIUS, NAMED_STARS, bright_star_catalogue, find_star_by_hr,
+        star_flux_uw_sr, star_irradiance_no_discount_w_m2, star_irradiance_w_m2,
+    };
+
+    let cat = bright_star_catalogue();
+    assert_eq!(cat.len(), 5080, "expected 5080 BSC5 stars with V <= 6.0");
+    assert_eq!(cat[0].hr, HR_SIRIUS, "Sirius (HR 2491) must be the brightest star");
+    assert!((cat[0].v_mag - (-1.46)).abs() < 1e-3);
+    let max_mag = cat.iter().map(|s| s.v_mag).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (5.99..=BRIGHT_STAR_MAGNITUDE_LIMIT + 1e-6).contains(&max_mag),
+        "catalogue must reach V = 6.0, max_mag={max_mag}"
+    );
+    for (hr, name) in NAMED_STARS {
+        assert!(find_star_by_hr(hr).is_some(), "missing named star {name} (HR {hr})");
+    }
+
+    // Irradiance formula E' = 10^(0.4 * (-m - 19 + 0.4)) W/m^2 within < 1e-12 relative.
+    for m in [-1.6_f64, -1.46, 0.0, 3.0, 6.0] {
+        let got = star_irradiance_w_m2(m);
+        let want = 10.0_f64.powf(0.4 * (-m - 19.0 + 0.4));
+        assert!((got - want).abs() / want < 1e-12, "m={m}: got={got}, want={want}");
+        let flux_uw_sr = star_flux_uw_sr(m, Photometry::DEFAULT);
+        assert!(flux_uw_sr.is_finite() && flux_uw_sr > 0.0);
+
+        // Control 1: dropping +0.4 atmospheric discount under-predicts by ~30.8 %.
+        let no_disc = star_irradiance_no_discount_w_m2(m);
+        let rel_err = (want - no_disc).abs() / want;
+        assert!(rel_err > 0.25, "Control 1 (no +0.4 discount) rel_err={rel_err}");
+    }
+}
+
+#[test]
+fn st2_bv_colour_temperature_and_planck_srgb() {
+    use crate::photometry::LUMA;
+    use crate::sky::{bv_to_temperature_k, find_star_by_hr, temperature_k_to_linear_srgb};
+
+    let rigel = find_star_by_hr(1713).expect("Rigel");
+    let sirius = find_star_by_hr(2491).expect("Sirius");
+    let polaris = find_star_by_hr(424).expect("Polaris");
+    let aldebaran = find_star_by_hr(1457).expect("Aldebaran");
+    let betelgeuse = find_star_by_hr(2061).expect("Betelgeuse");
+    let spica = find_star_by_hr(5056).expect("Spica");
+
+    for star in [spica, rigel, sirius, polaris, aldebaran, betelgeuse] {
+        let t_k = bv_to_temperature_k(f64::from(star.b_v));
+        let rgb = temperature_k_to_linear_srgb(t_k);
+        let y = rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2];
+        assert!((y - 1.0).abs() <= 1e-5, "HR {}: LUMA*rgb={y}", star.hr);
+    }
+
+    let c_spica = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(spica.b_v)));
+    let c_rigel = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(rigel.b_v)));
+    let c_sirius = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(sirius.b_v)));
+    let c_polaris = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(polaris.b_v)));
+    let c_aldebaran = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(aldebaran.b_v)));
+    let c_betel = temperature_k_to_linear_srgb(bv_to_temperature_k(f64::from(betelgeuse.b_v)));
+
+    assert!(c_spica[2] > c_spica[0] * 1.2, "Spica must be blue-white: {c_spica:?}");
+    assert!(c_rigel[2] > c_rigel[0] * 1.2, "Rigel must be blue-white: {c_rigel:?}");
+    assert!(c_sirius[2] > c_sirius[0], "Sirius must have B > R: {c_sirius:?}");
+    assert!((c_polaris[0] / c_polaris[2] - 1.0).abs() < 0.35, "Polaris near-neutral: {c_polaris:?}");
+    assert!(c_aldebaran[0] > c_aldebaran[2] * 1.5, "Aldebaran must be warm: {c_aldebaran:?}");
+    assert!(c_betel[0] > c_betel[2] * 1.8, "Betelgeuse must be red-orange: {c_betel:?}");
+}
+
+#[test]
+fn st3_ten_named_stars_j2000_to_horizontal_within_0_05_deg() {
+    use crate::sky::{
+        find_star_by_hr, star_icrs_to_local_matrix, star_local_position, star_local_position_no_precession,
+    };
+
+    let csv = include_str!("../../tests/fixtures/sky/stars_iau_ref.csv");
+    let epochs = [
+        ("2026-01-15T23:00:00Z", JulianDate::from_utc(2026, 1, 15, 23, 0, 0.0)),
+        ("2026-04-15T22:00:00Z", JulianDate::from_utc(2026, 4, 15, 22, 0, 0.0)),
+        ("2026-07-15T23:00:00Z", JulianDate::from_utc(2026, 7, 15, 23, 0, 0.0)),
+        ("2026-10-15T21:00:00Z", JulianDate::from_utc(2026, 10, 15, 21, 0, 0.0)),
+    ];
+
+    let mut worst_sep_deg = 0.0_f64;
+    let mut worst_noprec_deg = 0.0_f64;
+    let mut checked = 0_usize;
+
+    for line in csv.lines().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').collect();
+        assert_eq!(parts.len(), 5, "bad csv row: {line}");
+        let epoch_str = parts[0];
+        let hr: u16 = parts[1].parse().expect("hr");
+        let name = parts[2];
+        let ref_alt: f64 = parts[3].parse().expect("alt");
+        let ref_az: f64 = parts[4].parse().expect("az");
+        let when = epochs.iter().find(|(lbl, _)| *lbl == epoch_str).expect("epoch").1;
+        let clock = SkyClock::new(Site::BEECROFT, when);
+        let entry = find_star_by_hr(hr).expect("named star");
+        let pos = star_local_position(entry, clock);
+
+        let d_alt = (pos.altitude_deg - ref_alt).abs();
+        let d_az_raw = (pos.azimuth_deg - ref_az).rem_euclid(360.0);
+        let d_az = d_az_raw.min(360.0 - d_az_raw) * ref_alt.to_radians().cos().abs();
+        let (sa, ca) = ref_alt.to_radians().sin_cos();
+        let (sz, cz) = ref_az.to_radians().sin_cos();
+        let ref_vec = crate::Vec3::new(ca * sz, ca * cz, sa);
+        let sep_deg = pos.direction.dot(ref_vec).clamp(-1.0, 1.0).acos().to_degrees();
+        worst_sep_deg = worst_sep_deg.max(sep_deg);
+        assert!(
+            d_alt <= 0.05 && d_az <= 0.05 && sep_deg <= 0.05,
+            "{name} @ {epoch_str}: d_alt={d_alt:.4} d_az*cos={d_az:.4} sep={sep_deg:.4} deg"
+        );
+
+        // Also verify GPU `star_icrs_to_local_matrix` matches `star_local_position` (within PM < 0.02 deg).
+        let mat = star_icrs_to_local_matrix(clock);
+        let eq0 = crate::sky::icrs_unit_vector(f64::from(entry.ra_deg), f64::from(entry.dec_deg));
+        let gpu_vec = crate::Vec3::new(
+            f64::from(mat[0][0]) * eq0.x + f64::from(mat[0][1]) * eq0.y + f64::from(mat[0][2]) * eq0.z,
+            f64::from(mat[1][0]) * eq0.x + f64::from(mat[1][1]) * eq0.y + f64::from(mat[1][2]) * eq0.z,
+            f64::from(mat[2][0]) * eq0.x + f64::from(mat[2][1]) * eq0.y + f64::from(mat[2][2]) * eq0.z,
+        )
+        .normalised();
+        let gpu_sep = gpu_vec.dot(ref_vec).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(gpu_sep <= 0.05, "{name} @ {epoch_str} GPU matrix sep={gpu_sep:.4} deg");
+
+        // Control 3: omitting J2000 precession exceeds 0.05 deg (actually > 0.30 deg).
+        let no_prec = star_local_position_no_precession(entry, clock);
+        let sep_noprec = no_prec.direction.dot(ref_vec).clamp(-1.0, 1.0).acos().to_degrees();
+        worst_noprec_deg = worst_noprec_deg.max(sep_noprec);
+        checked += 1;
+    }
+
+    assert_eq!(checked, 40);
+    assert!(worst_noprec_deg > 0.30, "Control 3 (no precession) worst={worst_noprec_deg:.4} <= 0.30");
+    eprintln!(
+        "ST-3: worst sep={worst_sep_deg:.5} deg (<= 0.05), no-precession control={worst_noprec_deg:.4} deg"
+    );
+}

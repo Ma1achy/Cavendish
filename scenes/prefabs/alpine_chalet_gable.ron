@@ -1,0 +1,514 @@
+(
+    description: "Alpine two-storey half-timbered gable chalet (10.5 x 12.0 x 10.2 m) with battered rubble-stone plinth down to z = -8.0, cantilevered upper storey, 40-deg terracotta roof, front balcony with flower boxes, recessed windows and doorway, stone chimney, and hanging porch lantern.",
+    parts: [
+        // --- Ground storey: battered rubble-stone plinth (z = -8.0..3.2 m) ---
+        Cuboid(
+            min: (-3.8, -4.3, -8.0),
+            max: (3.8, 4.3, 3.2),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (-4.2, -4.7, -8.0),
+            max: (4.2, 4.7, 0.35),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-4.0, -4.5, 0.35),
+            max: (4.0, 4.5, 1.25),
+            material: "dark-stone",
+        ),
+        // Front stone steps (+Y North facade) with deep foundation skirt
+        Cuboid(
+            min: (-1.2, 4.7, -8.0),
+            max: (1.2, 5.45, 0.0),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-1.05, 4.2, -8.0),
+            max: (1.05, 4.95, 0.35),
+            material: "dark-stone",
+        ),
+        // Ground-floor recessed doorway & window cutouts
+        Cuboid(
+            min: (-0.6, 3.65, 0.35),
+            max: (0.6, 4.75, 2.55),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.0, 3.75, 1.25),
+            max: (-1.7, 4.5, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (1.7, 3.75, 1.25),
+            max: (3.0, 4.5, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.0, -0.65, 1.25),
+            max: (-3.25, 0.65, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.25, -0.65, 1.25),
+            max: (4.0, 0.65, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        // Recessed timber front door & lintel
+        Cuboid(
+            min: (-0.6, 3.45, 0.35),
+            max: (0.6, 3.85, 2.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.9, 4.05, 2.55),
+            max: (0.9, 4.50, 2.95),
+            material: "dark-timber",
+        ),
+        // Ground-floor warm inset window panes & timber mullions
+        Cuboid(
+            min: (-3.0, 3.55, 1.25),
+            max: (-1.7, 3.95, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-2.53, 3.90, 1.25),
+            max: (-2.17, 4.30, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (1.7, 3.55, 1.25),
+            max: (3.0, 3.95, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (2.17, 3.90, 1.25),
+            max: (2.53, 4.30, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.45, -0.65, 1.25),
+            max: (-3.05, 0.65, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-3.80, -0.18, 1.25),
+            max: (-3.40, 0.18, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (3.05, -0.65, 1.25),
+            max: (3.45, 0.65, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (3.40, -0.18, 1.25),
+            max: (3.80, 0.18, 2.45),
+            material: "dark-timber",
+        ),
+        // --- Cantilevered upper half-timbered storey (+0.6 m overhang, z = 3.2..6.6 m + gable) ---
+        Cuboid(
+            min: (-4.4, -4.9, 3.2),
+            max: (4.4, 4.9, 10.3),
+            material: "plaster",
+        ),
+        // Horizontal belt beams & gable collar beam
+        Cuboid(
+            min: (-4.55, -5.05, 3.15),
+            max: (4.55, 5.05, 3.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.55, -5.05, 6.20),
+            max: (4.55, 5.05, 6.60),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.5, -5.02, 7.65),
+            max: (3.5, 5.02, 8.05),
+            material: "dark-timber",
+        ),
+        // Corner posts
+        Cuboid(
+            min: (-4.50, 4.60, 3.2),
+            max: (-4.10, 5.00, 6.6),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.10, 4.60, 3.2),
+            max: (4.50, 5.00, 6.6),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.50, -5.00, 3.2),
+            max: (-4.10, -4.60, 6.6),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.10, -5.00, 3.2),
+            max: (4.50, -4.60, 6.6),
+            material: "dark-timber",
+        ),
+        // Front bay posts
+        Cuboid(
+            min: (-1.55, 4.62, 3.2),
+            max: (-1.15, 5.04, 6.6),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (1.15, 4.62, 3.2),
+            max: (1.55, 5.04, 6.6),
+            material: "dark-timber",
+        ),
+        // Front X-bracing (left & right bays)
+        RotatedBox(
+            centre: (-2.80, 4.84, 4.90),
+            size: (0.36, 0.42, 3.4),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-2.80, 4.84, 4.90),
+            size: (0.36, 0.42, 3.4),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (2.80, 4.84, 4.90),
+            size: (0.36, 0.42, 3.4),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (2.80, 4.84, 4.90),
+            size: (0.36, 0.42, 3.4),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "timber",
+        ),
+        // Back X-bracing
+        RotatedBox(
+            centre: (-2.20, -4.84, 4.90),
+            size: (0.36, 0.42, 3.8),
+            rot_deg: (0.0, 45.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-2.20, -4.84, 4.90),
+            size: (0.36, 0.42, 3.8),
+            rot_deg: (0.0, -45.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (2.20, -4.84, 4.90),
+            size: (0.36, 0.42, 3.8),
+            rot_deg: (0.0, 45.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (2.20, -4.84, 4.90),
+            size: (0.36, 0.42, 3.8),
+            rot_deg: (0.0, -45.0, 0.0),
+            material: "timber",
+        ),
+        // Side center posts & chevron braces
+        Cuboid(
+            min: (-4.52, -0.20, 3.2),
+            max: (-4.10, 0.20, 6.6),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.10, -0.20, 3.2),
+            max: (4.52, 0.20, 6.6),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-4.32, 2.35, 4.90),
+            size: (0.42, 0.36, 3.8),
+            rot_deg: (42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-4.32, -2.35, 4.90),
+            size: (0.42, 0.36, 3.8),
+            rot_deg: (-42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (4.32, 2.35, 4.90),
+            size: (0.42, 0.36, 3.8),
+            rot_deg: (42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (4.32, -2.35, 4.90),
+            size: (0.42, 0.36, 3.8),
+            rot_deg: (-42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        // Trim attic block cleanly to 40-deg gable triangle
+        RotatedBox(
+            centre: (-3.164, 0.0, 9.495),
+            size: (8.0, 10.6, 3.0),
+            rot_deg: (0.0, -40.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (3.164, 0.0, 9.495),
+            size: (8.0, 10.6, 3.0),
+            rot_deg: (0.0, 40.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        // Upper balcony doorway & attic gable window
+        Cuboid(
+            min: (-0.6, 4.35, 3.55),
+            max: (0.6, 5.10, 5.75),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.6, 4.15, 3.55),
+            max: (0.6, 4.55, 4.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.6, 4.15, 4.55),
+            max: (0.6, 4.55, 5.75),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-0.65, 4.35, 6.75),
+            max: (0.65, 5.10, 7.80),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.65, 4.15, 6.75),
+            max: (0.65, 4.55, 7.80),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-0.18, 4.50, 6.75),
+            max: (0.18, 4.90, 7.80),
+            material: "dark-timber",
+        ),
+        // Upper side & back recessed windows
+        Cuboid(
+            min: (-4.60, -0.65, 4.35),
+            max: (-3.85, 0.65, 5.55),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.05, -0.65, 4.35),
+            max: (-3.65, 0.65, 5.55),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.40, -0.18, 4.35),
+            max: (-4.00, 0.18, 5.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (3.85, -0.65, 4.35),
+            max: (4.60, 0.65, 5.55),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.65, -0.65, 4.35),
+            max: (4.05, 0.65, 5.55),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (4.00, -0.18, 4.35),
+            max: (4.40, 0.18, 5.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.65, -5.10, 4.35),
+            max: (0.65, -4.35, 5.55),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.65, -4.55, 4.35),
+            max: (0.65, -4.15, 5.55),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-0.18, -4.90, 4.35),
+            max: (0.18, -4.50, 5.55),
+            material: "dark-timber",
+        ),
+        // --- Front wooden balcony (z = 3.2 m) with railing & flower boxes ---
+        Cuboid(
+            min: (-3.8, 4.9, 3.10),
+            max: (3.8, 6.3, 3.50),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-3.1, 4.3, 2.75),
+            max: (-2.7, 6.2, 3.15),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.2, 4.3, 2.75),
+            max: (0.2, 6.2, 3.15),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.7, 4.3, 2.75),
+            max: (3.1, 6.2, 3.15),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.80, 5.92, 3.50),
+            max: (-3.42, 6.30, 4.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.35, 5.92, 3.50),
+            max: (-0.97, 6.30, 4.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (0.97, 5.92, 3.50),
+            max: (1.35, 6.30, 4.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (3.42, 5.92, 3.50),
+            max: (3.80, 6.30, 4.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.8, 5.92, 4.25),
+            max: (3.8, 6.30, 4.62),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.8, 4.9, 4.25),
+            max: (-3.42, 6.30, 4.62),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (3.42, 4.9, 4.25),
+            max: (3.8, 6.30, 4.62),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.8, 5.94, 3.68),
+            max: (3.8, 6.30, 4.04),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-3.2, 5.90, 4.45),
+            max: (-1.5, 6.45, 4.90),
+            material: "flower",
+        ),
+        Cuboid(
+            min: (1.5, 5.90, 4.45),
+            max: (3.2, 6.45, 4.90),
+            material: "flower",
+        ),
+        // --- Steep 40-deg overhanging pitched gable roof + exposed rafters + chimney ---
+        RotatedBox(
+            centre: (-2.55, 0.0, 7.95),
+            size: (7.10, 12.0, 0.42),
+            rot_deg: (0.0, -40.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        RotatedBox(
+            centre: (2.55, 0.0, 7.95),
+            size: (7.10, 12.0, 0.42),
+            rot_deg: (0.0, 40.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        Cuboid(
+            min: (-0.22, -6.15, 10.00),
+            max: (0.22, 6.15, 10.42),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.15, -6.10, 5.55),
+            max: (-4.75, 6.10, 5.95),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.75, -6.10, 5.55),
+            max: (5.15, 6.10, 5.95),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.55, 5.75, 7.75),
+            size: (7.10, 0.40, 0.38),
+            rot_deg: (0.0, -40.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (2.55, 5.75, 7.75),
+            size: (7.10, 0.40, 0.38),
+            rot_deg: (0.0, 40.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.55, -5.75, 7.75),
+            size: (7.10, 0.40, 0.38),
+            rot_deg: (0.0, -40.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (2.55, -5.75, 7.75),
+            size: (7.10, 0.40, 0.38),
+            rot_deg: (0.0, 40.0, 0.0),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (1.6, -2.2, 6.5),
+            max: (2.6, -1.2, 11.2),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (1.45, -2.35, 11.1),
+            max: (2.75, -1.05, 11.5),
+            material: "dark-stone",
+        ),
+        // --- Cantilevered timber porch bracket & hanging chain lantern ---
+        Cuboid(
+            min: (0.85, 4.25, 2.85),
+            max: (1.25, 5.45, 3.25),
+            material: "dark-timber",
+        ),
+        Cylinder(
+            p0: (1.05, 5.20, 3.10),
+            p1: (1.05, 5.20, 2.45),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 3.1,
+                length_m: 1.0,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (1.05, 5.20, 2.48),
+            p1: (1.05, 5.20, 2.08),
+            r0: 0.24,
+            r1: 0.20,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.1,
+                length_m: 1.0,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)
