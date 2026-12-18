@@ -47,7 +47,8 @@ fn cli_lists_the_dev_scenes() {
         names.contains(&"acoustics-courtyard") && text.contains("scenes/library/acoustics-courtyard.ron")
     );
     assert!(names.contains(&"physics-sandbox") && text.contains("scenes/library/physics-sandbox.ron"));
-    assert!(names.contains(&"through-the-tower") && text.contains("through-the-tower  scenes/dev/"));
+    assert!(names.contains(&"through-the-tower") && text.contains("through-the-tower    scenes/dev/"));
+    assert!(text.contains("weather-observatory  scenes/library/"));
     assert!(text.contains("scenes/dev/void.ron") && text.contains("scenes/dev/infinite-floor.ron"));
 }
 
