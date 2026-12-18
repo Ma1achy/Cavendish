@@ -26,8 +26,49 @@
 //! Allowed dependencies: `std`, `cav-core`, the world module.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+type NodeMap = HashMap<NodeKey, NodeInfo, FxBuildHasher>;
 
 use cav_core::voxel::coarse::CoarseCache;
 use cav_core::voxel::world::ChunkKey;
@@ -157,7 +198,7 @@ pub struct LiveCut {
     top: u8,
     roots: Vec<ChunkKey>,
     /// What is known of each node: `E` and emptiness, a few bytes each.
-    memo: RefCell<BTreeMap<NodeKey, NodeInfo>>,
+    memo: RefCell<NodeMap>,
     /// Nodes where `reaches_brick` was true yet building found no matter, and their shared snapshot.
     empty_nodes: RefCell<BTreeSet<NodeKey>>,
     empty_snapshot: RefCell<Option<Arc<BTreeSet<NodeKey>>>>,
@@ -178,7 +219,7 @@ impl LiveCut {
     /// What this cut has learnt so far (a copy).
     #[must_use]
     pub fn remember(&self) -> CutMemory {
-        CutMemory(self.memo.borrow().clone())
+        CutMemory(self.memo.borrow().iter().map(|(&k, &v)| (k, v)).collect())
     }
 
     /// Adopts what `memory` knows of nodes this cut does not know yet. `memory` must be of the same
@@ -271,7 +312,7 @@ impl LiveCut {
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
         use cav_core::voxel::coarse::CoarseBrick;
-        use cav_prof::memory::btreemap_heap_bytes;
+        use cav_prof::memory::{btreemap_heap_bytes, hashmap_heap_bytes};
         let cache = self.cache.borrow();
         let unique_bricks: usize = cache
             .values()
@@ -279,7 +320,7 @@ impl LiveCut {
             .filter(|b| Arc::strong_count(b) == 1)
             .map(|b| 16 + size_of::<CoarseBrick>() + b.resident_bytes())
             .sum();
-        btreemap_heap_bytes::<NodeKey, NodeInfo>(self.memo.borrow().len())
+        hashmap_heap_bytes::<NodeKey, NodeInfo>(self.memo.borrow().capacity())
             + btreemap_heap_bytes::<NodeKey, ()>(self.empty_nodes.borrow().len())
             + self.empty_snapshot.borrow().as_ref().map_or(0, |arc| {
                 16 + size_of::<BTreeSet<NodeKey>>() + btreemap_heap_bytes::<NodeKey, ()>(arc.len())
@@ -477,27 +518,30 @@ impl LiveCut {
             }
             return built;
         }
-        let seed_cache = self.cache.borrow().clone();
         type BrickEntry = (NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>);
         type BrickBuildResult = Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>;
         type TaskOutput = (BrickBuildResult, Vec<BrickEntry>, usize);
         let results: Vec<std::sync::Mutex<Option<TaskOutput>>> =
             (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
         let world = &self.world;
-        crate::pool::run(threads, pending.len(), &|idx| {
-            // Each task runs against the immutable wave snapshot `seed_cache` so the built
-            // brick and its budget exhaustion never depend on thread count or completion order.
-            let mut local_cache = seed_cache.clone();
-            let (level, key) = pending[idx];
-            let made = world.coarse_brick(level, key, &mut local_cache);
-            let local_held = local_cache.len();
-            let keep_fine = bound < MAX_BRICKS_IN_A_BATCH;
-            let delta: Vec<BrickEntry> = local_cache
-                .into_iter()
-                .filter(|(k, _)| (keep_fine || k.0 >= 1) && !seed_cache.contains_key(k))
-                .collect();
-            *results[idx].lock().expect("result lock") = Some((made, delta, local_held));
-        });
+        {
+            let seed_guard = self.cache.borrow();
+            let seed_cache: &CoarseCache = &seed_guard;
+            let seed_len = seed_cache.len();
+            crate::pool::run(threads, pending.len(), &|idx| {
+                // Each task reads the immutable wave snapshot `seed_cache` without cloning it and
+                // records only newly built entries in `local_delta`, keeping build results invariant
+                // across thread count and completion order.
+                let mut local_delta = CoarseCache::new();
+                let (level, key) = pending[idx];
+                let made = world.coarse_brick_with_seed(level, key, seed_cache, &mut local_delta);
+                let local_held = seed_len + local_delta.len();
+                let keep_fine = bound < MAX_BRICKS_IN_A_BATCH;
+                let delta: Vec<BrickEntry> =
+                    local_delta.into_iter().filter(|(k, _)| keep_fine || k.0 >= 1).collect();
+                *results[idx].lock().expect("result lock") = Some((made, delta, local_held));
+            });
+        }
         let mut built = 0u64;
         let mut peak = self.held_most.get();
         {

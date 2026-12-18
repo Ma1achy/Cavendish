@@ -198,6 +198,10 @@ const DISTANCE_RANGE: (f64, f64) = (0.05, 1.0e5);
 #[derive(Debug)]
 pub struct Engine {
     spec: SceneSpec,
+    /// Monotonic revision bumped whenever `self.spec` changes.
+    spec_rev: u64,
+    /// `spec_rev` last refreshed into `self.dynamics`.
+    dynamics_spec_rev: Option<u64>,
     time: Time,
     selection: Option<Target>,
     /// How the figure is divided into viewports. A pane's number is its label's rank in it.
@@ -335,6 +339,8 @@ impl Engine {
         forward.request_reading(&spec, 0.0);
         Self {
             spec,
+            spec_rev: 0,
+            dynamics_spec_rev: None,
             time: Time::ZERO,
             selection: None,
             mosaic: Mosaic::single(),
@@ -688,12 +694,20 @@ impl Engine {
         self.generation += 1;
         // What the panes draw of voxel bodies follows the scene, the playhead and the views. What
         // it could not draw is said once, for the scene that has it (a refusal of a tree).
-        let voxel_notes = self.voxels.refresh(&self.spec, self.time, &self.views[..self.panes]);
+        let voxel_notes = self.voxels.refresh_with_rev(
+            &self.spec,
+            Some(self.spec_rev),
+            self.time,
+            &self.views[..self.panes],
+        );
         // The dynamics are up to date with the scene, by their key: an edit that cannot move a
         // body with `contact` leaves them be. Their line goes before the command's own, which
         // stays the newest entry (a client finds what a command did by it).
-        if let Some(line) = self.dynamics.refresh(&self.spec) {
-            self.log.push(Level::Info, Subsystem::Dynamics, line);
+        if self.dynamics_spec_rev != Some(self.spec_rev) {
+            self.dynamics_spec_rev = Some(self.spec_rev);
+            if let Some(line) = self.dynamics.refresh(&self.spec) {
+                self.log.push(Level::Info, Subsystem::Dynamics, line);
+            }
         }
         self.refresh_lods();
         // Whatever changed the scene or moved the playhead changes what the towers read under it.
@@ -1199,6 +1213,7 @@ impl Engine {
         match (command, prepared) {
             (Command::Load(_), Prepared::Edit(spec, step)) => {
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.baseline = self.spec.clone();
                 self.loads += 1;
                 // A new scene's bodies are all shown: a name hidden in the last scene is not
@@ -1221,6 +1236,7 @@ impl Engine {
             }
             (_, Prepared::Edit(spec, step)) => {
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 if continues {
                     self.history.continued(step.redo);
@@ -1239,6 +1255,7 @@ impl Engine {
                     self.views[pane] = *view;
                 }
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.undone();
                 self.settle_after_history();
@@ -1251,6 +1268,7 @@ impl Engine {
                     self.views[pane] = *view;
                 }
                 self.spec = *spec;
+                self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.redone();
                 self.settle_after_history();
@@ -2080,7 +2098,13 @@ impl Engine {
     fn refresh_world_cuts(&mut self) {
         let lists: Vec<Option<&[(u8, cav_core::voxel::world::ChunkKey)]>> =
             (0..self.panes).map(|pane| self.lods.frame(pane).and_then(|f| f.list.as_deref())).collect();
-        self.world.refresh_with(&self.spec, &self.views[..self.panes], &self.contents[..self.panes], &lists);
+        self.world.refresh_with_rev(
+            &self.spec,
+            Some(self.spec_rev),
+            &self.views[..self.panes],
+            &self.contents[..self.panes],
+            &lists,
+        );
         // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
         self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));
