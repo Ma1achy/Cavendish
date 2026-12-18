@@ -43,10 +43,13 @@ const TIMED_BATCH: u64 = 4;
 /// How many nodes one `select` pass of [`PaneCuts::complete`] makes.
 const COMPLETE_BATCH: u64 = 256;
 
-/// The rows of the nominal pane the cut is measured on.
+/// Rows of the nominal pane the cut is measured on.
 pub const NOMINAL_ROWS: f64 = 1080.0;
 /// Its aspect (width over height).
 pub const NOMINAL_ASPECT: f64 = 16.0 / 9.0;
+/// Active world resident byte budget (`LT-9`, §10.7: `60 MiB`): above this ceiling, [`PaneCuts`]
+/// tightens its per-pane [`Budget`] so `τ_app` (`1 -> 2 px`) degrades before geometry `τ_eff` rises.
+pub const WORLD_RESIDENT_BUDGET_BYTES: usize = 60 * 1024 * 1024;
 
 /// The nominal pane for `view` at `tau_px` pixels (perspective: the eye; orthographic: the target,
 /// `distance` of picture's half height at the engine's field of view, as the camera has it).
@@ -74,6 +77,7 @@ struct PaneCut {
     tau_app_eff_milli: u64,
     list: Vec<Entry>,
     needed: Vec<Entry>,
+    cost: u64,
     handover: Handover,
     waiting: Vec<Entry>,
     held: usize,
@@ -94,6 +98,7 @@ impl Default for PaneCut {
             tau_app_eff_milli: 0,
             list: Vec::new(),
             needed: Vec::new(),
+            cost: 0,
             handover: Handover::new(),
             waiting: Vec::new(),
             held: 0,
@@ -122,6 +127,10 @@ pub struct PaneCuts {
     /// The most nodes a pane's cut may draw (the node [`Budget`]): [`MAX_CUT_NODES`], the renderer's
     /// slots, unless a test asks for less. Never raised past it.
     pub budget: u64,
+    /// Soft world resident byte budget ([`WORLD_RESIDENT_BUDGET_BYTES`] = `60 MiB`).
+    pub byte_budget: usize,
+    resident_bytes: usize,
+    byte_node_cap: Option<u64>,
     brick_sink: Option<cav_sim::world::live_cut::BrickSink>,
 }
 
@@ -135,6 +144,9 @@ impl Default for PaneCuts {
             options: CutOptions::default(),
             handover_options: HandoverOptions::default(),
             budget: MAX_CUT_NODES,
+            byte_budget: WORLD_RESIDENT_BUDGET_BYTES,
+            resident_bytes: 0,
+            byte_node_cap: None,
             brick_sink: None,
         }
     }
@@ -175,6 +187,37 @@ impl PaneCuts {
         self.panes.get(pane).is_some_and(|p| p.fast_forward_unattached)
     }
 
+    /// Records the latest active world resident byte total for `60 MiB` [`Budget`] feedback.
+    pub fn set_resident_bytes(&mut self, bytes: usize) {
+        self.resident_bytes = bytes;
+    }
+
+    fn pane_budget(&mut self, pane: usize) -> Budget {
+        let base = self.budget.min(MAX_CUT_NODES);
+        let total_nodes: usize = self.panes.iter().map(|p| p.list.len()).sum();
+        let held = self.resident_bytes.max(self.resident_bytes());
+        if self.byte_budget == 0 || total_nodes == 0 || self.panes[pane].provisional > 0 {
+            return Budget { cost: base };
+        }
+        if held > self.byte_budget {
+            let pane_cost = self.panes[pane].cost.max(1);
+            let scaled = ((pane_cost as u128 * self.byte_budget as u128) / held as u128).max(1) as u64;
+            let prev = self.byte_node_cap.unwrap_or(base).min(base);
+            let tightened = prev.min(scaled).max(1);
+            self.byte_node_cap = Some(tightened);
+            Budget { cost: tightened }
+        } else if let Some(cap) = self.byte_node_cap {
+            if held <= self.byte_budget.saturating_mul(7) / 8 {
+                self.byte_node_cap = None;
+                Budget { cost: base }
+            } else {
+                Budget { cost: base.min(cap) }
+            }
+        } else {
+            Budget { cost: base }
+        }
+    }
+
     /// Makes each eligible pane's cut again for `world` (which the cuts are kept for: another world
     /// forgets what was known). `eligible(pane)` says whether the pane takes a cut. No coarse brick is
     /// made here. True when a pane's list changed.
@@ -194,16 +237,19 @@ impl PaneCuts {
             self.live = live;
             self.world = Some(Arc::clone(world));
             self.panes.clear();
+            self.byte_node_cap = None;
         }
         self.panes.resize_with(views.len(), PaneCut::default);
         let mut changed = false;
         for pane in 0..views.len() {
             let take = contents.get(pane) == Some(&PaneContent::Scene) && eligible(pane);
-            let (Some(live), true) = (&self.live, take) else {
+            if !take || self.live.is_none() {
                 changed |= !self.panes[pane].list.is_empty();
                 self.panes[pane] = PaneCut::default();
                 continue;
-            };
+            }
+            let budget = self.pane_budget(pane);
+            let Some(live) = &self.live else { continue };
             // A cut over thousands of nodes takes far more than a span's grain (5 µs): only a pane
             // that takes one is timed, not the refresh that finds none.
             cav_prof::span!(L2, "world.cut");
@@ -219,7 +265,7 @@ impl PaneCuts {
                 &view,
                 app_cap_milli,
                 self.panes[pane].tau_app_eff_milli,
-                Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                Some(budget),
                 self.options,
                 &self.panes[pane].state,
                 0,
@@ -244,6 +290,7 @@ impl PaneCuts {
         }
         slot.state = state;
         slot.tau_app_eff_milli = run.tau_app_eff_milli;
+        slot.cost = run.cut.cost;
         slot.list = list;
         slot.needed = needed;
         slot.provisional = run.provisional;
@@ -279,6 +326,7 @@ impl PaneCuts {
             {
                 break;
             }
+            let budgets: Vec<Budget> = (0..self.panes.len()).map(|p| self.pane_budget(p)).collect();
             let Some(live) = &self.live else { break };
             let mut progressed = false;
             for pane in 0..self.panes.len() {
@@ -292,7 +340,7 @@ impl PaneCuts {
                     &view,
                     self.panes[pane].app_cap_milli,
                     self.panes[pane].tau_app_eff_milli,
-                    Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
+                    Some(budgets[pane]),
                     self.options,
                     &self.panes[pane].state,
                     batch.min(most - made).max(1),
@@ -949,9 +997,22 @@ pub(super) mod tests {
         assert!(tau_eff <= 1000, "town geometry tau_eff {tau_eff} exceeds 1000 mpx");
         assert!(tau_app_eff <= 2000, "town appearance tau_app_eff {tau_app_eff} exceeds 2000 mpx");
         assert!(
-            cuts.resident_bytes() <= 60 * 1024 * 1024,
+            cuts.resident_bytes() <= WORLD_RESIDENT_BUDGET_BYTES,
             "cuts held {} bytes > 60 MiB",
             cuts.resident_bytes()
+        );
+
+        // Exceeding the 60 MiB resident budget tightens `PaneCuts`'s Budget automatically, raising
+        // `tau_app_eff` before geometry `tau_eff` rises.
+        let full_nodes = cuts.list(0).expect("cut list").len();
+        cuts.set_resident_bytes(WORLD_RESIDENT_BUDGET_BYTES * 2);
+        cuts.refresh(&world, lod.cut_tau_px(), &views, &[PaneContent::Scene], |_| true);
+        let (_, _, _, byte_limited) = cuts.tau_detail();
+        assert!(byte_limited, "exceeding 60 MiB resident budget must trigger limited budget cut");
+        assert!(
+            cuts.list(0).expect("limited cut").len() < full_nodes,
+            "byte budget feedback must shed nodes (had {full_nodes}, got {})",
+            cuts.list(0).unwrap().len()
         );
 
         // Paired control: overriding cut threshold to 4.0 px fails the 1.0 px ceiling.

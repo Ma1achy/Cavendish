@@ -788,6 +788,7 @@ impl Streaming {
             c.options = self.cuts.options;
             c.handover_options = self.cuts.handover_options;
             c.budget = self.cuts.budget;
+            c.byte_budget = self.cuts.byte_budget;
             c
         };
         let Some(world_spec) = &spec.world else {
@@ -838,10 +839,12 @@ impl Streaming {
             c.options = self.cuts.options;
             c.handover_options = self.cuts.handover_options;
             c.budget = self.cuts.budget;
+            c.byte_budget = self.cuts.byte_budget;
             self.cuts = c;
             false
         } else {
             self.attach_cut_sink();
+            self.cuts.set_resident_bytes(self.bytes());
             self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
@@ -1227,6 +1230,7 @@ impl Streaming {
             self.attach_cut_sink();
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
+        self.cuts.set_resident_bytes(self.bytes());
         self.cut_dirty |= if infinite {
             self.cuts.complete_until(deadline)
         } else {

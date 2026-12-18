@@ -832,21 +832,27 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
     let grid = world.grid;
 
     let mut cache = cav_core::voxel::coarse::CoarseCache::new();
-    let mut p_key = ChunkKey::new(0, 0, 0);
-    let mut p_err_m = 0.2f64;
-    'find_brick: for x in -1i64..=1 {
-        for y in -1i64..=1 {
-            if let Ok(Some(b)) = world.coarse_brick(2, ChunkKey::new(x, y, 0), &mut cache)
-                && f64::from(b.error.total()) > world.grid.pitch
-            {
-                p_key = ChunkKey::new(x, y, 0);
-                p_err_m = f64::from(b.error.total());
-                break 'find_brick;
+    let mut candidates = Vec::new();
+    for x in -2i64..=2 {
+        for y in -2i64..=2 {
+            for z in -1i64..=1 {
+                let k = ChunkKey::new(x, y, z);
+                if let Ok(Some(b)) = world.coarse_brick(2, k, &mut cache) {
+                    let q2 = cav_sim::world::cut::to_error_units(&grid, f64::from(b.error.total()));
+                    let pk3 = ChunkKey::new(x.div_euclid(2), y.div_euclid(2), z.div_euclid(2));
+                    let q3 = world.coarse_brick(3, pk3, &mut cache).ok().flatten().map_or(0, |p| {
+                        cav_sim::world::cut::to_error_units(&grid, f64::from(p.error.total()))
+                    });
+                    if q2 > cav_sim::world::cut::Q as u64 {
+                        candidates.push((q3 > q2, q2, k));
+                    }
+                }
             }
         }
     }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    assert!(!candidates.is_empty(), "town must hold an L2 switch brick");
 
-    let box_center = grid.brick_box(2, p_key).centre();
     let nominal_view = cav_sim::world::cut::View::perspective(
         &grid,
         Vec3::ZERO,
@@ -861,7 +867,89 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
         }
         _ => unreachable!(),
     };
-    let d_star = kappa * p_err_m * s / 1.0;
+    let eye_at_box_distance = |k: ChunkKey, dir: Vec3, target_d: f64| -> Vec3 {
+        let boxed = grid.brick_box(2, k);
+        let u = dir.normalised();
+        let center = boxed.centre();
+        let box_distance = |p: Vec3| -> f64 {
+            let g = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+            Vec3::new(
+                g(p.x, boxed.lo.x, boxed.hi.x),
+                g(p.y, boxed.lo.y, boxed.hi.y),
+                g(p.z, boxed.lo.z, boxed.hi.z),
+            )
+            .length()
+        };
+        let (mut lo, mut hi) = (0.0f64, target_d + grid.brick_side(2) * 2.0);
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if box_distance(center + u * mid) < target_d {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        center + u * (0.5 * (lo + hi))
+    };
+
+    let dirs = [
+        Vec3::new(0.8, 0.2, 0.5),
+        Vec3::new(-0.7, 0.5, 0.45),
+        Vec3::new(0.4, -0.8, 0.4),
+        Vec3::new(-0.5, -0.6, 0.6),
+    ];
+    let live_probe = cav_sim::world::live_cut::LiveCut::new(std::sync::Arc::new(world)).expect("live cut");
+    let opts = cav_sim::world::cut::CutOptions { hysteresis: false, balance: true };
+    let (p_key, p_err_m, d_star) = candidates
+        .into_iter()
+        .find_map(|(_, q2, k)| {
+            let e_m = (q2 as f64 / cav_sim::world::cut::Q as f64) * grid.pitch;
+            let d = kappa * e_m * s / 1.0;
+            let switches_all = dirs.iter().all(|&dir| {
+                let eye = eye_at_box_distance(k, dir, d);
+                let va = cav_sim::world::cut::View::perspective(
+                    &grid,
+                    eye,
+                    1080.0,
+                    cav_sim::FOV_Y_DEGREES,
+                    16.0 / 9.0,
+                    1.005,
+                );
+                let vb = cav_sim::world::cut::View::perspective(
+                    &grid,
+                    eye,
+                    1080.0,
+                    cav_sim::FOV_Y_DEGREES,
+                    16.0 / 9.0,
+                    0.995,
+                );
+                let ca = live_probe.cut_with_app_until(
+                    &va,
+                    2000,
+                    0,
+                    Some(cav_sim::world::cut::Budget { cost: cav_sim::world::live_cut::MAX_CUT_NODES }),
+                    opts,
+                    &cav_sim::world::cut::CutState::default(),
+                    u64::MAX,
+                    None,
+                );
+                let cb = live_probe.cut_with_app_until(
+                    &vb,
+                    2000,
+                    0,
+                    Some(cav_sim::world::cut::Budget { cost: cav_sim::world::live_cut::MAX_CUT_NODES }),
+                    opts,
+                    &cav_sim::world::cut::CutState::default(),
+                    u64::MAX,
+                    None,
+                );
+                ca.cut.drawn.contains(&(2, k)) && !cb.cut.drawn.contains(&(2, k))
+            });
+            switches_all.then_some((k, e_m, d))
+        })
+        .expect("town must have an L2 brick that switches between 1.005 px and 0.995 px at d*");
+    assert!(p_err_m > grid.pitch);
+    let box_center = grid.brick_box(2, p_key).centre();
 
     let count_interior_diffs = |rgba_a: &[u8], depth_a: &[f32], rgba_b: &[u8], depth_b: &[f32]| -> usize {
         let edge_mask = |depth: &[f32]| -> Vec<bool> {
@@ -914,60 +1002,77 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
         interior
     };
 
-    let render_cut = |eye: Vec3, refine_target: bool, morph_on: bool| -> (Vec<u8>, Vec<f32>) {
-        let mut streaming = Streaming::default();
-        streaming.use_cut = true;
-        streaming.cut_options_mut().hysteresis = false;
-        let mut mod_spec = spec.clone();
-        // Nudge threshold by +/-0.5 % about 1 px so the one target node sits cleanly on either side
-        // of its switch without moving the camera eye.
-        mod_spec.world.as_mut().unwrap().lod.cut_error_px = Some(if refine_target { 0.995 } else { 1.005 });
-        let mut view =
-            ViewSpec::framing(&mod_spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
-        let to_eye = (eye - box_center).normalised();
-        view.target = box_center.to_array();
-        view.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
-        view.pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
-        view.distance = (box_center - eye).length();
-        if !morph_on {
-            view.seams = cav_sim::world::clipmap::Seams::Off;
-        }
-        streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
-        while streaming.pending() > 0 {
-            streaming.step(usize::MAX, f64::INFINITY);
-            if streaming.take_cut_dirty() {
-                streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+    let render_cut =
+        |eye: Vec3, refine_target: bool, morph_on: bool| -> (Vec<u8>, Vec<f32>, Vec<(u8, ChunkKey)>) {
+            let mut streaming = Streaming::default();
+            streaming.use_cut = true;
+            streaming.cut_options_mut().hysteresis = false;
+            let mut mod_spec = spec.clone();
+            // Nudge threshold by +/-0.5 % about 1 px so the one target node sits cleanly on either side
+            // of its switch without moving the camera eye.
+            mod_spec.world.as_mut().unwrap().lod.cut_error_px =
+                Some(if refine_target { 0.995 } else { 1.005 });
+            let mut view =
+                ViewSpec::framing(&mod_spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+            let to_eye = (eye - box_center).normalised();
+            view.target = box_center.to_array();
+            view.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
+            view.pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
+            view.distance = (box_center - eye).length();
+            if !morph_on {
+                view.seams = cav_sim::world::clipmap::Seams::Off;
             }
-        }
-        let lod = LodFrame {
-            cut: streaming.cut_list(0).map(<[_]>::to_vec),
-            handover: streaming.cut_handover(0),
-            ..Default::default()
+            streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+            while streaming.pending() > 0 {
+                streaming.step(usize::MAX, f64::INFINITY);
+                if streaming.take_cut_dirty() {
+                    streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+                }
+            }
+            let cut_list = streaming.cut_list(0).expect("cut list").to_vec();
+            let lod = LodFrame {
+                cut: Some(cut_list.clone()),
+                handover: streaming.cut_handover(0),
+                ..Default::default()
+            };
+            let frame = cav_render::Frame {
+                scene: &mod_spec,
+                view: &view,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: streaming.frame(),
+                lod: Some(&lod),
+            };
+            renderer.draw_complete(&gpu, &target, frame).unwrap();
+            (
+                gpu.read_rgba8(target.texture()).unwrap(),
+                gpu.read_r32float(target.resolved_depth()).unwrap(),
+                cut_list,
+            )
         };
-        let frame = cav_render::Frame {
-            scene: &mod_spec,
-            view: &view,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: streaming.frame(),
-            lod: Some(&lod),
-        };
-        renderer.draw_complete(&gpu, &target, frame).unwrap();
-        (gpu.read_rgba8(target.texture()).unwrap(), gpu.read_r32float(target.resolved_depth()).unwrap())
-    };
 
-    for dir in [
-        Vec3::new(0.8, 0.2, 0.5),
-        Vec3::new(-0.7, 0.5, 0.45),
-        Vec3::new(0.4, -0.8, 0.4),
-        Vec3::new(-0.5, -0.6, 0.6),
-    ] {
-        let eye = box_center + dir.normalised() * d_star;
-        let (rgb_a, d_a) = render_cut(eye, false, true);
-        let (rgb_b, d_b) = render_cut(eye, true, true);
+    for dir in dirs {
+        let eye = eye_at_box_distance(p_key, dir, d_star);
+        let (rgb_a, d_a, cut_a) = render_cut(eye, false, true);
+        let (rgb_b, d_b, cut_b) = render_cut(eye, true, true);
+        assert_ne!(cut_a, cut_b, "LT-10 switch must differ between 1.005 px and 0.995 px");
+        assert!(
+            cut_a.contains(&(2, p_key)),
+            "LT-10 pre-switch cut (1.005 px) must keep parent (2, {p_key:?}) unsplit"
+        );
+        assert!(
+            !cut_b.contains(&(2, p_key))
+                && cut_b.iter().any(|&(lvl, ck)| {
+                    lvl == 1
+                        && ck.x.div_euclid(2) == p_key.x
+                        && ck.y.div_euclid(2) == p_key.y
+                        && ck.z.div_euclid(2) == p_key.z
+                }),
+            "LT-10 post-switch cut (0.995 px) must split (2, {p_key:?}) into L1 children"
+        );
         let interior = count_interior_diffs(&rgb_a, &d_a, &rgb_b, &d_b);
         assert_eq!(
             interior, 0,
