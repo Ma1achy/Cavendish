@@ -1,0 +1,308 @@
+(
+    description: "Pair of narrow stepped half-timbered medieval merchant shops (11.3 x 10.5 x 9.2 m) with deep stone foundation skirt down to z = -8.0, jettied upper storeys on timber brackets, colourful swaying striped cloth shop awnings, open display counters with barrels, crates and cloth goods, recessed glowing upper-floor windows, overhanging timber gables, stone chimney, and hanging shop lantern.",
+    parts: [
+        // --- Deep stone foundation skirts (z = -8.0..0.40 m) & front cobblestone pavement ---
+        Cuboid(
+            min: (-5.65, -4.35, -8.0),
+            max: (0.02, 4.35, 0.40),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (0.0, -4.35, -8.0),
+            max: (5.65, 4.70, 0.40),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-5.65, 4.10, -8.0),
+            max: (5.65, 6.45, 0.36),
+            material: "dark-stone",
+        ),
+
+        // --- WEST SHOP (Apothecary & Cloth Merchant): ground storey (x = -5.4..0.0) ---
+        Cuboid(
+            min: (-5.40, -4.10, 0.40),
+            max: (-0.02, 4.10, 3.15),
+            material: "stone",
+        ),
+        // Shop window recess, glowing interior, open display counter & doorway
+        Cuboid(
+            min: (-4.85, 3.30, 1.08),
+            max: (-1.95, 4.30, 2.55),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.85, 3.05, 1.08),
+            max: (-1.95, 3.45, 2.55),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.95, 3.90, 0.36),
+            max: (-1.85, 4.88, 1.12),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-4.85, 4.25, 0.36),
+            max: (-1.95, 4.75, 0.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.45, 3.55, 0.36),
+            max: (-0.45, 4.30, 2.48),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-1.45, 3.35, 0.36),
+            max: (-0.45, 3.75, 2.48),
+            material: "dark-timber",
+        ),
+        // Goods on West shop counter (cloth bolts & supply crate)
+        Ellipsoid(
+            centre: (-4.15, 4.42, 1.34),
+            radii: (0.42, 0.30, 0.24),
+            material: "cloth-gold",
+        ),
+        Ellipsoid(
+            centre: (-3.25, 4.42, 1.34),
+            radii: (0.42, 0.30, 0.24),
+            material: "cloth-sky",
+        ),
+        Cuboid(
+            min: (-2.70, 4.10, 1.12),
+            max: (-2.05, 4.72, 1.62),
+            material: "dark-timber",
+        ),
+        // Swaying red & cream striped awning over West shopfront (ClothSail)
+        RotatedBox(
+            centre: (-4.68, 5.00, 2.75),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (-4.68, 4.10, 2.98), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (-3.83, 5.00, 2.75),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (-3.83, 4.10, 2.98), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (-2.98, 5.00, 2.75),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(pin: (-2.98, 4.10, 2.98), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (-2.13, 5.00, 2.75),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (-2.13, 4.10, 2.98), span_m: 2.1)),
+        ),
+
+        // --- WEST SHOP: jettied half-timbered upper storey & overhanging gable (z = 3.15..8.8 m) ---
+        Cuboid(
+            min: (-5.55, -4.25, 3.15),
+            max: (0.02, 4.60, 8.75),
+            material: "plaster",
+        ),
+        RotatedBox(
+            centre: (-5.162, 0.175, 8.369),
+            size: (7.0, 10.0, 3.0),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (-0.368, 0.175, 8.369),
+            size: (7.0, 10.0, 3.0),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        // Jetty brackets, half-timber beams & diagonal braces
+        RotatedBox(centre: (-4.90, 4.25, 2.82), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-2.75, 4.25, 2.82), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-0.65, 4.25, 2.82), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-5.65, -4.35, 3.10), max: (0.08, 4.72, 3.46), material: "dark-timber"),
+        Cuboid(min: (-5.65, -4.35, 5.75), max: (0.08, 4.72, 6.08), material: "dark-timber"),
+        Cuboid(min: (-5.60, 4.35, 3.15), max: (-5.24, 4.68, 6.08), material: "dark-timber"),
+        Cuboid(min: (-0.30, 4.35, 3.15), max: (0.06, 4.68, 6.08), material: "dark-timber"),
+        RotatedBox(centre: (-4.65, 4.52, 4.60), size: (0.32, 0.34, 2.80), rot_deg: (0.0, 34.0, 0.0), material: "timber"),
+        RotatedBox(centre: (-0.90, 4.52, 4.60), size: (0.32, 0.34, 2.80), rot_deg: (0.0, -34.0, 0.0), material: "timber"),
+        // Recessed glowing upper & gable windows (West shop)
+        Cuboid(min: (-3.75, 4.10, 3.92), max: (-1.80, 4.80, 5.20), material: "plaster", cutout: true),
+        Cuboid(min: (-3.75, 3.90, 3.92), max: (-1.80, 4.28, 5.20), material: "window-glow"),
+        Cuboid(min: (-2.94, 4.22, 3.92), max: (-2.60, 4.60, 5.20), material: "dark-timber"),
+        Cuboid(min: (-3.30, 4.10, 6.42), max: (-2.25, 4.80, 7.45), material: "plaster", cutout: true),
+        Cuboid(min: (-3.30, 3.90, 6.42), max: (-2.25, 4.28, 7.45), material: "window-glow"),
+        // Terracotta roof & overhanging timber gable bargeboards (West shop)
+        RotatedBox(
+            centre: (-4.14, 0.18, 7.44),
+            size: (4.35, 10.05, 0.38),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        RotatedBox(
+            centre: (-1.39, 0.18, 7.44),
+            size: (4.35, 10.05, 0.38),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        Cuboid(min: (-2.95, -4.90, 8.50), max: (-2.58, 5.25, 8.85), material: "dark-timber"),
+        RotatedBox(centre: (-4.14, 5.02, 7.22), size: (4.20, 0.34, 0.34), rot_deg: (0.0, -42.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-1.39, 5.02, 7.22), size: (4.20, 0.34, 0.34), rot_deg: (0.0, 42.0, 0.0), material: "dark-timber"),
+
+        // --- EAST SHOP (Baker & Provisioner, stepped forward & taller): ground storey (x = 0.0..5.4) ---
+        Cuboid(
+            min: (0.0, -4.10, 0.40),
+            max: (5.40, 4.45, 3.35),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (0.45, 3.90, 0.36),
+            max: (1.50, 4.65, 2.52),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.45, 3.70, 0.36),
+            max: (1.50, 4.10, 2.52),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (1.95, 3.65, 1.10),
+            max: (4.85, 4.65, 2.60),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (1.95, 3.40, 1.10),
+            max: (4.85, 3.80, 2.60),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (1.85, 4.25, 0.36),
+            max: (4.95, 5.22, 1.12),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (1.95, 4.60, 0.36),
+            max: (4.85, 5.10, 0.92),
+            material: "dark-timber",
+        ),
+        // Goods in front of East shop (crates & iron-hooped barrel)
+        Cuboid(min: (2.10, 4.45, 1.12), max: (2.82, 5.05, 1.56), material: "dark-timber"),
+        Cuboid(min: (3.02, 4.45, 1.12), max: (3.75, 5.05, 1.66), material: "timber"),
+        Cylinder(p0: (4.45, 5.65, 0.36), p1: (4.45, 5.65, 1.28), r0: 0.38, r1: 0.38, material: "timber"),
+        Cylinder(p0: (4.45, 5.65, 0.56), p1: (4.45, 5.65, 0.72), r0: 0.40, r1: 0.40, material: "iron"),
+        Cylinder(p0: (4.45, 5.65, 0.96), p1: (4.45, 5.65, 1.12), r0: 0.40, r1: 0.40, material: "iron"),
+        // Swaying blue & gold striped awning over East shopfront (ClothSail)
+        RotatedBox(
+            centre: (2.13, 5.35, 2.95),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-sky",
+            sway: Some(ClothSail(pin: (2.13, 4.45, 3.18), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (2.98, 5.35, 2.95),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-gold",
+            sway: Some(ClothSail(pin: (2.98, 4.45, 3.18), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (3.83, 5.35, 2.95),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-sky",
+            sway: Some(ClothSail(pin: (3.83, 4.45, 3.18), span_m: 2.1)),
+        ),
+        RotatedBox(
+            centre: (4.68, 5.35, 2.95),
+            size: (0.85, 2.05, 0.32),
+            rot_deg: (-14.0, 0.0, 0.0),
+            material: "cloth-gold",
+            sway: Some(ClothSail(pin: (4.68, 4.45, 3.18), span_m: 2.1)),
+        ),
+
+        // --- EAST SHOP: jettied half-timbered upper storey & taller overhanging gable (z = 3.35..9.2 m) ---
+        Cuboid(
+            min: (-0.02, -4.25, 3.35),
+            max: (5.55, 4.95, 9.10),
+            material: "plaster",
+        ),
+        RotatedBox(
+            centre: (0.368, 0.35, 8.719),
+            size: (7.0, 10.0, 3.0),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (5.162, 0.35, 8.719),
+            size: (7.0, 10.0, 3.0),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        // Jetty brackets, half-timber beams & diagonal braces (East shop)
+        RotatedBox(centre: (0.65, 4.60, 3.02), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (2.75, 4.60, 3.02), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (4.90, 4.60, 3.02), size: (0.34, 0.38, 1.05), rot_deg: (-38.0, 0.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-0.08, -4.35, 3.30), max: (5.65, 5.06, 3.66), material: "dark-timber"),
+        Cuboid(min: (-0.08, -4.35, 6.08), max: (5.65, 5.06, 6.42), material: "dark-timber"),
+        Cuboid(min: (-0.04, 4.70, 3.35), max: (0.32, 5.04, 6.42), material: "dark-timber"),
+        Cuboid(min: (5.22, 4.70, 3.35), max: (5.58, 5.04, 6.42), material: "dark-timber"),
+        RotatedBox(centre: (0.90, 4.86, 4.85), size: (0.32, 0.34, 2.85), rot_deg: (0.0, 34.0, 0.0), material: "timber"),
+        RotatedBox(centre: (4.65, 4.86, 4.85), size: (0.32, 0.34, 2.85), rot_deg: (0.0, -34.0, 0.0), material: "timber"),
+        // Recessed glowing upper & gable windows (East shop)
+        Cuboid(min: (1.80, 4.45, 4.15), max: (3.75, 5.15, 5.45), material: "plaster", cutout: true),
+        Cuboid(min: (1.80, 4.25, 4.15), max: (3.75, 4.62, 5.45), material: "window-glow"),
+        Cuboid(min: (2.60, 4.56, 4.15), max: (2.94, 4.94, 5.45), material: "dark-timber"),
+        Cuboid(min: (2.25, 4.45, 6.72), max: (3.30, 5.15, 7.75), material: "plaster", cutout: true),
+        Cuboid(min: (2.25, 4.25, 6.72), max: (3.30, 4.62, 7.75), material: "window-glow"),
+        // Slate roof & overhanging timber gable bargeboards (East shop)
+        RotatedBox(
+            centre: (1.39, 0.35, 7.79),
+            size: (4.35, 10.40, 0.38),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "roof-slate",
+        ),
+        RotatedBox(
+            centre: (4.14, 0.35, 7.79),
+            size: (4.35, 10.40, 0.38),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "roof-slate",
+        ),
+        Cuboid(min: (2.58, -4.90, 8.85), max: (2.95, 5.60, 9.20), material: "dark-timber"),
+        RotatedBox(centre: (1.39, 5.36, 7.56), size: (4.20, 0.34, 0.34), rot_deg: (0.0, -42.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (4.14, 5.36, 7.56), size: (4.20, 0.34, 0.34), rot_deg: (0.0, 42.0, 0.0), material: "dark-timber"),
+        // Stone chimney on East shop
+        Cuboid(min: (3.75, -2.10, 6.40), max: (4.75, -1.10, 9.65), material: "stone"),
+        Cuboid(min: (3.62, -2.22, 9.45), max: (4.88, -0.98, 9.80), material: "dark-stone"),
+
+        // --- Hanging shopfront lantern between the two merchant doorways (RopeHanging) ---
+        Cuboid(min: (-0.22, 4.10, 2.75), max: (0.14, 5.15, 3.08), material: "iron"),
+        Cylinder(
+            p0: (-0.04, 4.98, 2.78),
+            p1: (-0.04, 4.98, 2.30),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 2.78, length_m: 0.85, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-0.04, 4.98, 2.32),
+            p1: (-0.04, 4.98, 1.94),
+            r0: 0.22,
+            r1: 0.18,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 2.78, length_m: 0.85, rigid_bob: true)),
+        ),
+    ],
+)

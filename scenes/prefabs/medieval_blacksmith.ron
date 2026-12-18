@@ -1,0 +1,492 @@
+(
+    description: "Medieval blacksmith forge and half-timbered smithy (11.0 x 8.8 x 8.6 m) with deep stone foundation skirt down to z = -8.0, open timber-framed forge lean-to porch, massive glowing stone hearth and furnace, tall tapered stone chimney stack, heavy iron anvil on an oak stump, quench water trough, stacked firewood, tool rack, and hanging forge lantern.",
+    parts: [
+        // --- Deep stone foundation skirts (z = -8.0..0.45 m) & smithy stone ground storey ---
+        Cuboid(
+            min: (-4.50, -4.10, -8.0),
+            max: (2.50, 3.70, 0.45),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (2.20, -3.70, -8.0),
+            max: (6.40, 3.60, 0.42),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-4.20, -3.80, 0.45),
+            max: (2.20, 3.40, 2.85),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (-4.35, -3.95, 0.45),
+            max: (2.35, 3.55, 1.05),
+            material: "dark-stone",
+        ),
+        // Front doorway steps & threshold (+Y North facade)
+        Cuboid(
+            min: (-2.50, 3.40, -8.0),
+            max: (-0.10, 4.35, 0.42),
+            material: "dark-stone",
+        ),
+        // Recessed workshop double doors & ground windows (+Y & -X)
+        Cuboid(
+            min: (-2.20, 2.85, 0.45),
+            max: (-0.40, 3.65, 2.55),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.20, 2.65, 0.45),
+            max: (-0.40, 3.05, 2.55),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-2.35, 3.15, 2.48),
+            max: (-0.25, 3.60, 2.82),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (0.35, 2.90, 1.20),
+            max: (1.55, 3.60, 2.30),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.35, 2.70, 1.20),
+            max: (1.55, 3.08, 2.30),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (0.78, 3.02, 1.20),
+            max: (1.12, 3.42, 2.30),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.40, -0.80, 1.20),
+            max: (-3.65, 0.60, 2.30),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.85, -0.80, 1.20),
+            max: (-3.45, 0.60, 2.30),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.20, -0.26, 1.20),
+            max: (-3.80, 0.08, 2.30),
+            material: "dark-timber",
+        ),
+
+        // --- Half-timbered upper storey & 35-deg gabled loft (z = 2.85..7.5 m) ---
+        Cuboid(
+            min: (-4.45, -4.05, 2.85),
+            max: (2.45, 3.65, 7.25),
+            material: "plaster",
+        ),
+        // Gable bevel cutouts (ridge along Y at x = -1.0)
+        RotatedBox(
+            centre: (-3.585, -0.20, 7.089),
+            size: (9.0, 9.0, 3.0),
+            rot_deg: (0.0, -35.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (1.585, -0.20, 7.089),
+            size: (9.0, 9.0, 3.0),
+            rot_deg: (0.0, 35.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        // Timber belt beams, corner posts, and gable framing
+        Cuboid(
+            min: (-4.58, -4.18, 2.80),
+            max: (2.58, 3.78, 3.16),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.58, -4.18, 4.42),
+            max: (2.58, 3.78, 4.74),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.54, 3.38, 2.85),
+            max: (-4.18, 3.74, 4.74),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.18, 3.38, 2.85),
+            max: (2.54, 3.74, 4.74),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.54, -4.14, 2.85),
+            max: (-4.18, -3.78, 4.74),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.18, -4.14, 2.85),
+            max: (2.54, -3.78, 4.74),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.18, 3.40, 2.85),
+            max: (-0.82, 3.74, 7.12),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.72, 3.56, 3.80),
+            size: (0.34, 0.36, 2.55),
+            rot_deg: (0.0, 46.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (0.72, 3.56, 3.80),
+            size: (0.34, 0.36, 2.55),
+            rot_deg: (0.0, -46.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-4.36, -1.80, 3.80),
+            size: (0.36, 0.34, 2.55),
+            rot_deg: (-46.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-4.36, 1.40, 3.80),
+            size: (0.36, 0.34, 2.55),
+            rot_deg: (46.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        // Upper recessed glowing windows (+Y & -Y)
+        Cuboid(
+            min: (-3.30, 3.15, 3.30),
+            max: (-2.10, 3.80, 4.25),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.30, 2.95, 3.30),
+            max: (-2.10, 3.32, 4.25),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-2.87, 3.26, 3.30),
+            max: (-2.53, 3.64, 4.25),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (0.10, 3.15, 3.30),
+            max: (1.30, 3.80, 4.25),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.10, 2.95, 3.30),
+            max: (1.30, 3.32, 4.25),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (0.53, 3.26, 3.30),
+            max: (0.87, 3.64, 4.25),
+            material: "dark-timber",
+        ),
+        // Steep overhanging slate gable roof
+        RotatedBox(
+            centre: (-2.72, -0.20, 6.05),
+            size: (5.20, 9.00, 0.40),
+            rot_deg: (0.0, -35.0, 0.0),
+            material: "roof-slate",
+        ),
+        RotatedBox(
+            centre: (0.72, -0.20, 6.05),
+            size: (5.20, 9.00, 0.40),
+            rot_deg: (0.0, 35.0, 0.0),
+            material: "roof-slate",
+        ),
+        Cuboid(
+            min: (-1.20, -4.75, 7.12),
+            max: (-0.80, 4.35, 7.50),
+            material: "dark-timber",
+        ),
+
+        // --- Open timber-framed forge lean-to porch on East (+X) side ---
+        Cuboid(
+            min: (5.72, -3.45, 0.40),
+            max: (6.10, -3.07, 3.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (5.72, -0.25, 0.40),
+            max: (6.10, 0.13, 3.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (5.72, 2.95, 0.40),
+            max: (6.10, 3.33, 3.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (5.70, -3.55, 2.92),
+            max: (6.12, 3.45, 3.28),
+            material: "timber",
+        ),
+        // Diagonal timber knee braces on outer porch posts
+        RotatedBox(
+            centre: (5.91, -2.65, 2.55),
+            size: (0.32, 0.32, 1.20),
+            rot_deg: (45.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (5.91, 2.55, 2.55),
+            size: (0.32, 0.32, 1.20),
+            rot_deg: (-45.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        // Sloped lean-to rafters and slate roof
+        RotatedBox(
+            centre: (4.20, -3.26, 3.55),
+            size: (4.45, 0.34, 0.34),
+            rot_deg: (0.0, 20.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (4.20, -0.06, 3.55),
+            size: (4.45, 0.34, 0.34),
+            rot_deg: (0.0, 20.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (4.20, 3.14, 3.55),
+            size: (4.45, 0.34, 0.34),
+            rot_deg: (0.0, 20.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (4.35, -0.10, 3.72),
+            size: (4.85, 7.50, 0.36),
+            rot_deg: (0.0, 20.0, 0.0),
+            material: "roof-slate",
+        ),
+
+        // --- Massive glowing stone forge hearth, embers, bellows & tall tapered chimney ---
+        Cuboid(
+            min: (2.20, -2.55, 0.42),
+            max: (4.10, -0.15, 1.32),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (2.20, -2.55, 1.32),
+            max: (2.78, -0.15, 2.55),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (2.20, -2.55, 1.32),
+            max: (3.95, -1.98, 2.45),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (2.20, -0.72, 1.32),
+            max: (3.95, -0.15, 2.45),
+            material: "stone",
+        ),
+        // Glowing coal bed & blazing forge embers
+        Cuboid(
+            min: (2.74, -2.02, 1.28),
+            max: (3.65, -0.68, 1.62),
+            material: "window-glow",
+        ),
+        Ellipsoid(
+            centre: (3.18, -1.35, 1.64),
+            radii: (0.48, 0.56, 0.30),
+            material: "lamp-glow",
+        ),
+        Ellipsoid(
+            centre: (3.08, -1.35, 1.88),
+            radii: (0.28, 0.32, 0.24),
+            material: "lamp-glow",
+        ),
+        // Corbelled stone hood & tall tapered stone chimney stack (reaches z = 8.6 m)
+        Cylinder(
+            p0: (3.05, -1.35, 2.25),
+            p1: (3.05, -1.35, 3.95),
+            r0: 1.08,
+            r1: 0.68,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (3.05, -1.35, 3.95),
+            p1: (3.05, -1.35, 7.95),
+            r0: 0.68,
+            r1: 0.48,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (3.05, -1.35, 7.85),
+            p1: (3.05, -1.35, 8.20),
+            r0: 0.56,
+            r1: 0.58,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (3.05, -1.35, 8.20),
+            p1: (3.05, -1.35, 8.58),
+            r0: 0.34,
+            r1: 0.30,
+            material: "dark-stone",
+        ),
+        // Blacksmith bellows beside the hearth
+        Cuboid(
+            min: (2.55, 0.15, 0.42),
+            max: (3.55, 1.05, 1.15),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (3.10, 0.60, 1.38),
+            size: (0.95, 0.78, 0.36),
+            rot_deg: (16.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        Cylinder(
+            p0: (3.05, 0.15, 1.25),
+            p1: (3.05, -0.35, 1.38),
+            r0: 0.18,
+            r1: 0.14,
+            material: "iron",
+        ),
+
+        // --- Heavy dark iron anvil on an oak stump (x = 4.6, y = 1.0) ---
+        Cylinder(
+            p0: (4.60, 1.05, 0.40),
+            p1: (4.60, 1.05, 1.08),
+            r0: 0.44,
+            r1: 0.40,
+            material: "timber",
+        ),
+        Cuboid(
+            min: (4.26, 0.70, 1.06),
+            max: (4.94, 1.40, 1.28),
+            material: "iron",
+        ),
+        Cuboid(
+            min: (4.36, 0.80, 1.28),
+            max: (4.84, 1.30, 1.48),
+            material: "iron",
+        ),
+        Cuboid(
+            min: (4.32, 0.58, 1.46),
+            max: (4.88, 1.46, 1.72),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (4.60, 1.44, 1.60),
+            p1: (4.60, 1.98, 1.64),
+            r0: 0.20,
+            r1: 0.06,
+            material: "iron",
+        ),
+
+        // --- Wooden quench water trough ---
+        Cuboid(
+            min: (4.35, -2.55, 0.40),
+            max: (5.35, -0.95, 1.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.55, -2.35, 0.75),
+            max: (5.15, -1.15, 1.20),
+            material: "dark-timber",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (4.55, -2.35, 0.72),
+            max: (5.15, -1.15, 1.04),
+            material: "river-water",
+        ),
+
+        // --- Stacked firewood & blacksmith tool rack ---
+        Cylinder(
+            p0: (-4.95, -2.80, 0.62),
+            p1: (-4.95, -1.45, 0.62),
+            r0: 0.22,
+            r1: 0.22,
+            material: "trunk-pine",
+        ),
+        Cylinder(
+            p0: (-4.55, -2.80, 0.62),
+            p1: (-4.55, -1.45, 0.62),
+            r0: 0.22,
+            r1: 0.22,
+            material: "timber",
+        ),
+        Cylinder(
+            p0: (-4.75, -2.80, 0.96),
+            p1: (-4.75, -1.45, 0.96),
+            r0: 0.22,
+            r1: 0.22,
+            material: "trunk-pine",
+        ),
+        // Tool rack against east stone wall (tongs & hammer)
+        Cuboid(
+            min: (2.22, 1.45, 1.65),
+            max: (2.60, 2.85, 2.02),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.48, 1.65, 1.15),
+            max: (2.78, 1.98, 2.15),
+            material: "iron",
+        ),
+        Cuboid(
+            min: (2.48, 2.22, 1.25),
+            max: (2.78, 2.58, 2.10),
+            material: "iron",
+        ),
+        // Iron ingot stack & grinding wheel on front porch corner
+        Cylinder(
+            p0: (4.95, 2.55, 0.92),
+            p1: (5.30, 2.55, 0.92),
+            r0: 0.48,
+            r1: 0.48,
+            material: "stone",
+        ),
+        Cuboid(
+            min: (4.85, 2.38, 0.40),
+            max: (5.40, 2.72, 0.96),
+            material: "dark-timber",
+        ),
+
+        // --- Hanging wrought-iron porch lantern (RopeHanging) ---
+        Cuboid(
+            min: (5.68, 2.95, 2.58),
+            max: (6.45, 3.30, 2.92),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (6.25, 3.12, 2.60),
+            p1: (6.25, 3.12, 2.12),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 2.60,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (6.25, 3.12, 2.12),
+            p1: (6.25, 3.12, 1.75),
+            r0: 0.22,
+            r1: 0.18,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 2.60,
+                length_m: 0.85,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

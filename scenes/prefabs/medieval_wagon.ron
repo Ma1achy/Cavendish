@@ -1,0 +1,173 @@
+(
+    description: "Human-scale covered four-wheeled medieval merchant wagon (4.6 x 2.3 x 3.2 m, z = -0.25..2.9 m) with four iron-rimmed spoked wooden wheels and axle hubs, timber flatbed and slatted side rails, driver's bench with footboard, twin pulling shafts, curved wooden hoops supporting a billowing canvas canopy (ClothSail), stacked barrels and crates, and a hanging front lantern.",
+    parts: [
+        // --- Rear spoked wheels (x = +-1.00, y = -1.05, z = 0.46, r = 0.68 -> bottom z = -0.22) ---
+        // Rear-West wheel
+        Cylinder(p0: (-1.12, -1.05, 0.46), p1: (-0.88, -1.05, 0.46), r0: 0.68, r1: 0.68, material: "iron"),
+        Cylinder(p0: (-1.13, -1.05, 0.46), p1: (-0.87, -1.05, 0.46), r0: 0.56, r1: 0.56, material: "timber"),
+        Cylinder(p0: (-1.16, -1.05, 0.46), p1: (-0.84, -1.05, 0.46), r0: 0.38, r1: 0.38, material: "timber", cutout: true),
+        Cuboid(min: (-1.13, -1.16, -0.10), max: (-0.87, -0.94, 1.02), material: "dark-timber"),
+        Cuboid(min: (-1.13, -1.61, 0.35), max: (-0.87, -0.49, 0.57), material: "dark-timber"),
+        RotatedBox(centre: (-1.00, -1.05, 0.46), size: (0.26, 0.20, 1.10), rot_deg: (45.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-1.00, -1.05, 0.46), size: (0.26, 0.20, 1.10), rot_deg: (-45.0, 0.0, 0.0), material: "dark-timber"),
+        Cylinder(p0: (-1.18, -1.05, 0.46), p1: (-0.84, -1.05, 0.46), r0: 0.22, r1: 0.22, material: "iron"),
+
+        // Rear-East wheel
+        Cylinder(p0: (0.88, -1.05, 0.46), p1: (1.12, -1.05, 0.46), r0: 0.68, r1: 0.68, material: "iron"),
+        Cylinder(p0: (0.87, -1.05, 0.46), p1: (1.13, -1.05, 0.46), r0: 0.56, r1: 0.56, material: "timber"),
+        Cylinder(p0: (0.84, -1.05, 0.46), p1: (1.16, -1.05, 0.46), r0: 0.38, r1: 0.38, material: "timber", cutout: true),
+        Cuboid(min: (0.87, -1.16, -0.10), max: (1.13, -0.94, 1.02), material: "dark-timber"),
+        Cuboid(min: (0.87, -1.61, 0.35), max: (1.13, -0.49, 0.57), material: "dark-timber"),
+        RotatedBox(centre: (1.00, -1.05, 0.46), size: (0.26, 0.20, 1.10), rot_deg: (45.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (1.00, -1.05, 0.46), size: (0.26, 0.20, 1.10), rot_deg: (-45.0, 0.0, 0.0), material: "dark-timber"),
+        Cylinder(p0: (0.84, -1.05, 0.46), p1: (1.18, -1.05, 0.46), r0: 0.22, r1: 0.22, material: "iron"),
+
+        // --- Front spoked wheels (x = +-1.00, y = 0.90, z = 0.32, r = 0.54 -> bottom z = -0.22) ---
+        // Front-West wheel
+        Cylinder(p0: (-1.12, 0.90, 0.32), p1: (-0.88, 0.90, 0.32), r0: 0.54, r1: 0.54, material: "iron"),
+        Cylinder(p0: (-1.13, 0.90, 0.32), p1: (-0.87, 0.90, 0.32), r0: 0.44, r1: 0.44, material: "timber"),
+        Cylinder(p0: (-1.16, 0.90, 0.32), p1: (-0.84, 0.90, 0.32), r0: 0.28, r1: 0.28, material: "timber", cutout: true),
+        Cuboid(min: (-1.13, 0.80, -0.10), max: (-0.87, 1.00, 0.74), material: "dark-timber"),
+        Cuboid(min: (-1.13, 0.48, 0.22), max: (-0.87, 1.32, 0.42), material: "dark-timber"),
+        RotatedBox(centre: (-1.00, 0.90, 0.32), size: (0.26, 0.18, 0.84), rot_deg: (45.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-1.00, 0.90, 0.32), size: (0.26, 0.18, 0.84), rot_deg: (-45.0, 0.0, 0.0), material: "dark-timber"),
+        Cylinder(p0: (-1.18, 0.90, 0.32), p1: (-0.84, 0.90, 0.32), r0: 0.20, r1: 0.20, material: "iron"),
+
+        // Front-East wheel
+        Cylinder(p0: (0.88, 0.90, 0.32), p1: (1.12, 0.90, 0.32), r0: 0.54, r1: 0.54, material: "iron"),
+        Cylinder(p0: (0.87, 0.90, 0.32), p1: (1.13, 0.90, 0.32), r0: 0.44, r1: 0.44, material: "timber"),
+        Cylinder(p0: (0.84, 0.90, 0.32), p1: (1.16, 0.90, 0.32), r0: 0.28, r1: 0.28, material: "timber", cutout: true),
+        Cuboid(min: (0.87, 0.80, -0.10), max: (1.13, 1.00, 0.74), material: "dark-timber"),
+        Cuboid(min: (0.87, 0.48, 0.22), max: (1.13, 1.32, 0.42), material: "dark-timber"),
+        RotatedBox(centre: (1.00, 0.90, 0.32), size: (0.26, 0.18, 0.84), rot_deg: (45.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (1.00, 0.90, 0.32), size: (0.26, 0.18, 0.84), rot_deg: (-45.0, 0.0, 0.0), material: "dark-timber"),
+        Cylinder(p0: (0.84, 0.90, 0.32), p1: (1.18, 0.90, 0.32), r0: 0.20, r1: 0.20, material: "iron"),
+
+        // --- Axles, bolster undercarriage & timber flatbed (placed AFTER wheel cutouts) ---
+        Cylinder(p0: (-1.14, -1.05, 0.46), p1: (1.14, -1.05, 0.46), r0: 0.16, r1: 0.16, material: "dark-timber"),
+        Cylinder(p0: (-1.14, 0.90, 0.32), p1: (1.14, 0.90, 0.32), r0: 0.16, r1: 0.16, material: "dark-timber"),
+        Cuboid(min: (-0.68, -1.18, 0.46), max: (0.68, -0.92, 0.76), material: "dark-timber"),
+        Cuboid(min: (-0.68, 0.76, 0.32), max: (0.68, 1.04, 0.76), material: "dark-timber"),
+        Cuboid(min: (-0.20, -1.45, 0.48), max: (0.20, 1.25, 0.74), material: "dark-timber"),
+        // Main flatbed deck (y = -1.75..1.45)
+        Cuboid(min: (-0.84, -1.75, 0.72), max: (0.84, 1.45, 1.02), material: "timber"),
+
+        // --- Slatted wooden side rails, stakes, tailgate & headboard ---
+        // Left & right longitudinal side rails (mid + top)
+        Cuboid(min: (-0.86, -1.75, 1.18), max: (-0.64, 1.45, 1.38), material: "timber"),
+        Cuboid(min: (-0.86, -1.75, 1.50), max: (-0.64, 1.45, 1.72), material: "dark-timber"),
+        Cuboid(min: (0.64, -1.75, 1.18), max: (0.86, 1.45, 1.38), material: "timber"),
+        Cuboid(min: (0.64, -1.75, 1.50), max: (0.86, 1.45, 1.72), material: "dark-timber"),
+        // Vertical side stakes (4 pairs)
+        Cuboid(min: (-0.88, -1.75, 0.96), max: (-0.62, -1.48, 1.76), material: "dark-timber"),
+        Cuboid(min: (-0.88, -0.82, 0.96), max: (-0.62, -0.56, 1.76), material: "dark-timber"),
+        Cuboid(min: (-0.88, 0.08, 0.96), max: (-0.62, 0.34, 1.76), material: "dark-timber"),
+        Cuboid(min: (-0.88, 1.12, 0.96), max: (-0.62, 1.40, 1.76), material: "dark-timber"),
+        Cuboid(min: (0.62, -1.75, 0.96), max: (0.88, -1.48, 1.76), material: "dark-timber"),
+        Cuboid(min: (0.62, -0.82, 0.96), max: (0.88, -0.56, 1.76), material: "dark-timber"),
+        Cuboid(min: (0.62, 0.08, 0.96), max: (0.88, 0.34, 1.76), material: "dark-timber"),
+        Cuboid(min: (0.62, 1.12, 0.96), max: (0.88, 1.40, 1.76), material: "dark-timber"),
+        // Rear tailgate & front headboard
+        Cuboid(min: (-0.72, -1.75, 1.00), max: (0.72, -1.50, 1.58), material: "dark-timber"),
+        Cuboid(min: (-0.72, 0.85, 1.00), max: (0.72, 1.08, 1.68), material: "timber"),
+
+        // --- Driver's bench, footboard & twin pulling shafts (out to y = 2.85 m -> 4.6 m total) ---
+        Cuboid(min: (-0.76, 1.02, 1.24), max: (0.76, 1.42, 1.54), material: "dark-timber"),
+        Cuboid(min: (-0.76, 0.96, 1.52), max: (0.76, 1.16, 1.84), material: "timber"),
+        Cuboid(min: (-0.68, 1.42, 0.84), max: (0.68, 1.75, 1.04), material: "timber"),
+        Cylinder(p0: (-0.48, 1.35, 0.78), p1: (-0.42, 2.85, 0.40), r0: 0.16, r1: 0.14, material: "timber"),
+        Cylinder(p0: (0.48, 1.35, 0.78), p1: (0.42, 2.85, 0.40), r0: 0.16, r1: 0.14, material: "timber"),
+        Cylinder(p0: (-0.56, 1.85, 0.65), p1: (0.56, 1.85, 0.65), r0: 0.15, r1: 0.15, material: "dark-timber"),
+
+        // --- Curved wooden canopy hoops (4 arches from y = -1.55 to y = 0.75) ---
+        // Hoop 1 (y = -1.55)
+        Cuboid(min: (-0.86, -1.66, 1.68), max: (-0.66, -1.44, 2.26), material: "dark-timber"),
+        Cuboid(min: (0.66, -1.66, 1.68), max: (0.86, -1.44, 2.26), material: "dark-timber"),
+        RotatedBox(centre: (-0.46, -1.55, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, -34.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.46, -1.55, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, 34.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-0.26, -1.66, 2.58), max: (0.26, -1.44, 2.80), material: "dark-timber"),
+        // Hoop 2 (y = -0.78)
+        Cuboid(min: (-0.86, -0.89, 1.68), max: (-0.66, -0.67, 2.26), material: "dark-timber"),
+        Cuboid(min: (0.66, -0.89, 1.68), max: (0.86, -0.67, 2.26), material: "dark-timber"),
+        RotatedBox(centre: (-0.46, -0.78, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, -34.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.46, -0.78, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, 34.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-0.26, -0.89, 2.58), max: (0.26, -0.67, 2.80), material: "dark-timber"),
+        // Hoop 3 (y = -0.02)
+        Cuboid(min: (-0.86, -0.13, 1.68), max: (-0.66, 0.09, 2.26), material: "dark-timber"),
+        Cuboid(min: (0.66, -0.13, 1.68), max: (0.86, 0.09, 2.26), material: "dark-timber"),
+        RotatedBox(centre: (-0.46, -0.02, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, -34.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.46, -0.02, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, 34.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-0.26, -0.13, 2.58), max: (0.26, 0.09, 2.80), material: "dark-timber"),
+        // Hoop 4 (y = 0.75)
+        Cuboid(min: (-0.86, 0.64, 1.68), max: (-0.66, 0.86, 2.26), material: "dark-timber"),
+        Cuboid(min: (0.66, 0.64, 1.68), max: (0.86, 0.86, 2.26), material: "dark-timber"),
+        RotatedBox(centre: (-0.46, 0.75, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, -34.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.46, 0.75, 2.48), size: (0.78, 0.22, 0.22), rot_deg: (0.0, 34.0, 0.0), material: "dark-timber"),
+        Cuboid(min: (-0.26, 0.64, 2.58), max: (0.26, 0.86, 2.80), material: "dark-timber"),
+
+        // --- Billowing canvas wagon canopy (ClothSail) ---
+        Cuboid(
+            min: (-0.34, -1.72, 2.66),
+            max: (0.34, 0.90, 2.90),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.0, -0.40, 2.86), span_m: 1.85)),
+        ),
+        RotatedBox(
+            centre: (-0.54, -0.40, 2.54),
+            size: (0.84, 2.64, 0.26),
+            rot_deg: (0.0, -34.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.0, -0.40, 2.86), span_m: 1.85)),
+        ),
+        RotatedBox(
+            centre: (0.54, -0.40, 2.54),
+            size: (0.84, 2.64, 0.26),
+            rot_deg: (0.0, 34.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.0, -0.40, 2.86), span_m: 1.85)),
+        ),
+        RotatedBox(
+            centre: (-0.84, -0.40, 1.98),
+            size: (0.26, 2.64, 0.80),
+            rot_deg: (0.0, 6.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.0, -0.40, 2.86), span_m: 1.85)),
+        ),
+        RotatedBox(
+            centre: (0.84, -0.40, 1.98),
+            size: (0.26, 2.64, 0.80),
+            rot_deg: (0.0, -6.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(pin: (0.0, -0.40, 2.86), span_m: 1.85)),
+        ),
+
+        // --- Stacked merchant cargo (barrels, crates & rope coil) inside wagon bed ---
+        Cylinder(p0: (-0.34, -1.18, 1.00), p1: (-0.34, -1.18, 1.72), r0: 0.30, r1: 0.30, material: "timber"),
+        Cylinder(p0: (-0.34, -1.18, 1.16), p1: (-0.34, -1.18, 1.28), r0: 0.32, r1: 0.32, material: "iron"),
+        Cylinder(p0: (-0.34, -1.18, 1.48), p1: (-0.34, -1.18, 1.60), r0: 0.32, r1: 0.32, material: "iron"),
+        Cylinder(p0: (0.02, -0.52, 1.30), p1: (0.62, -0.52, 1.30), r0: 0.28, r1: 0.28, material: "dark-timber"),
+        Cuboid(min: (0.02, -1.48, 1.00), max: (0.62, -0.88, 1.56), material: "timber"),
+        Cuboid(min: (-0.60, -0.52, 1.00), max: (-0.02, 0.18, 1.52), material: "dark-timber"),
+        Cuboid(min: (-0.54, 0.24, 1.00), max: (0.52, 0.78, 1.44), material: "timber"),
+        Cylinder(p0: (0.28, 0.48, 1.44), p1: (0.28, 0.48, 1.74), r0: 0.24, r1: 0.24, material: "rope"),
+
+        // --- Hanging wagon lantern on front-right bracket (RopeHanging) ---
+        Cuboid(min: (0.68, 1.22, 1.70), max: (1.08, 1.52, 1.94), material: "iron"),
+        Cylinder(
+            p0: (0.98, 1.38, 1.72),
+            p1: (0.98, 1.38, 1.32),
+            r0: 0.12,
+            r1: 0.12,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 1.72, length_m: 0.75, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (0.98, 1.38, 1.34),
+            p1: (0.98, 1.38, 1.02),
+            r0: 0.18,
+            r1: 0.15,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 1.72, length_m: 0.75, rigid_bob: true)),
+        ),
+    ],
+)

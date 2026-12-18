@@ -1,0 +1,450 @@
+(
+    description: "Santorini vaulted street archway and bougainvillea bridge (9.5 x 6.0 x 7.5 m) with deep limestone pier skirt, flagstone alley floor, walkable cutout barrel-vaulted passage, dressed limestone voussoirs and keystone, upper terrace parapet, cascading bougainvillea vine and blossoms, terracotta amphorae, and a glowing wrought-iron lantern hanging from the arch keystone.",
+    parts: [
+        // --- Deep limestone pier & alley floor foundation skirt (z = -8.0..0.40 m) ---
+        Cuboid(
+            min: (-4.75, -2.85, -8.0),
+            max: (-1.85, 2.85, 0.40),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (1.85, -2.85, -8.0),
+            max: (4.75, 2.85, 0.40),
+            material: "limestone",
+        ),
+        // Continuous central alley flagstone slab (zero floating corners)
+        Cuboid(
+            min: (-1.85, -3.15, -8.0),
+            max: (1.85, 3.15, 0.18),
+            material: "cobble-street",
+        ),
+        // Entry flagstone step aprons
+        Cuboid(
+            min: (-4.75, 2.85, -8.0),
+            max: (4.75, 3.30, 0.18),
+            material: "cobble-street",
+        ),
+        Cuboid(
+            min: (-4.75, -3.30, -8.0),
+            max: (4.75, -2.85, 0.18),
+            material: "cobble-street",
+        ),
+
+        // --- Whitewashed Bridge-Arch Body & Flanking Rounded Piers (z = 0.18..5.65 m) ---
+        Cuboid(
+            min: (-4.75, -2.85, 0.18),
+            max: (4.75, 2.85, 5.65),
+            material: "whitewash",
+        ),
+        // Rounded Cycladic corner buttresses
+        Cylinder(
+            p0: (-4.55, 2.65, 0.18),
+            p1: (-4.55, 2.65, 5.65),
+            r0: 0.42,
+            r1: 0.36,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (4.55, 2.65, 0.18),
+            p1: (4.55, 2.65, 5.65),
+            r0: 0.42,
+            r1: 0.36,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-4.55, -2.65, 0.18),
+            p1: (-4.55, -2.65, 5.65),
+            r0: 0.42,
+            r1: 0.36,
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (4.55, -2.65, 0.18),
+            p1: (4.55, -2.65, 5.65),
+            r0: 0.42,
+            r1: 0.36,
+            material: "whitewash",
+        ),
+
+        // --- Dressed Limestone Arch Surrounds (Front & Rear, placed BEFORE tunnel cutouts) ---
+        Cuboid(
+            min: (-2.28, 2.40, 0.18),
+            max: (2.28, 3.00, 2.85),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (0.0, 2.40, 2.85),
+            p1: (0.0, 3.00, 2.85),
+            r0: 2.28,
+            r1: 2.28,
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-2.28, -3.00, 0.18),
+            max: (2.28, -2.40, 2.85),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (0.0, -3.00, 2.85),
+            p1: (0.0, -2.40, 2.85),
+            r0: 2.28,
+            r1: 2.28,
+            material: "limestone",
+        ),
+
+        // --- Walkable Barrel-Vaulted Alley Passage Cutout (x = -1.85..1.85, z = 0.18..4.70 m) ---
+        Cuboid(
+            min: (-1.85, -3.20, 0.18),
+            max: (1.85, 3.20, 2.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -3.20, 2.85),
+            p1: (0.0, 3.20, 2.85),
+            r0: 1.85,
+            r1: 1.85,
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Inside-alley wall candle niches (cutout + lamp-glow)
+        Cuboid(
+            min: (-2.35, -0.45, 1.45),
+            max: (-1.65, 0.45, 2.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Ellipsoid(
+            centre: (-2.05, 0.0, 1.75),
+            radii: (0.20, 0.20, 0.26),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (1.65, -0.45, 1.45),
+            max: (2.35, 0.45, 2.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Ellipsoid(
+            centre: (2.05, 0.0, 1.75),
+            radii: (0.20, 0.20, 0.26),
+            material: "lamp-glow",
+        ),
+
+        // --- Protruding Dressed Limestone Keystones (Front & Back Arch Crowns) ---
+        Cuboid(
+            min: (-0.36, 2.45, 4.55),
+            max: (0.36, 3.12, 5.30),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-0.36, -3.12, 4.55),
+            max: (0.36, -2.45, 5.30),
+            material: "limestone",
+        ),
+
+        // --- Upper Terrace Parapet & Asymmetric Cycladic Bridge Room (z = 5.65..7.50 m) ---
+        // Terrace paving slab
+        Cuboid(
+            min: (-4.60, -2.75, 5.50),
+            max: (4.60, 2.75, 5.75),
+            material: "cobble-street",
+        ),
+        // Front & back curved Cycladic parapet walls
+        Cuboid(
+            min: (-4.75, 2.45, 5.65),
+            max: (4.75, 2.85, 6.65),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-4.75, -2.85, 5.65),
+            max: (4.75, -2.45, 6.65),
+            material: "whitewash",
+        ),
+        // Arched coping cap on upper terrace parapet
+        Cuboid(
+            min: (-4.80, 2.40, 6.55),
+            max: (4.80, 2.90, 6.82),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-4.80, -2.90, 6.55),
+            max: (4.80, -2.40, 6.82),
+            material: "limestone",
+        ),
+        // West pier upper Cycladic turret room + glowing window + terracotta chimney (up to z = 7.50 m)
+        Cuboid(
+            min: (-4.75, -2.85, 5.65),
+            max: (-2.15, 1.45, 7.20),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-4.25, -2.35, 5.75),
+            max: (-2.65, 0.95, 6.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // East-facing terrace window/door from upper room
+        Cuboid(
+            min: (-2.30, -1.25, 5.75),
+            max: (-1.95, -0.15, 6.85),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.45, -1.20, 5.75),
+            max: (-2.10, -0.20, 6.80),
+            material: "aegean-blue",
+        ),
+        // Front glowing window on West turret
+        Cuboid(
+            min: (-3.95, 1.05, 5.95),
+            max: (-2.95, 1.60, 6.80),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.90, 1.15, 6.00),
+            max: (-3.00, 1.48, 6.75),
+            material: "window-glow",
+        ),
+        // Terracotta chimney pot crowning at z = 7.50 m
+        Cylinder(
+            p0: (-3.75, -1.85, 6.95),
+            p1: (-3.75, -1.85, 7.50),
+            r0: 0.34,
+            r1: 0.28,
+            material: "terracotta",
+        ),
+        // East terrace low side parapet
+        Cuboid(
+            min: (4.35, -2.45, 5.65),
+            max: (4.75, 2.45, 6.65),
+            material: "whitewash",
+        ),
+
+        // --- Ground-Level Pier Windows (glowing recessed casements) ---
+        Cuboid(
+            min: (-3.85, 2.35, 1.65),
+            max: (-2.85, 3.00, 2.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.80, 2.45, 1.70),
+            max: (-2.90, 2.80, 2.90),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.15, 2.75, 1.65),
+            max: (-3.80, 3.05, 2.95),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (2.85, 2.35, 1.65),
+            max: (3.85, 3.00, 2.95),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (2.90, 2.45, 1.70),
+            max: (3.80, 2.80, 2.90),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (3.80, 2.75, 1.65),
+            max: (4.15, 3.05, 2.95),
+            material: "aegean-blue",
+        ),
+
+        // --- Glowing Wrought-Iron Lantern Hanging from Front Arch Keystone (RopeHanging) ---
+        Cylinder(
+            p0: (0.0, 2.75, 4.70),
+            p1: (0.0, 2.75, 4.40),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 2.75, 4.45),
+            p1: (0.0, 2.75, 3.85),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.45,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Cylinder(
+            p0: (0.0, 2.75, 3.85),
+            p1: (0.0, 2.75, 4.02),
+            r0: 0.28,
+            r1: 0.16,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.45,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (0.0, 2.75, 3.60),
+            radii: (0.25, 0.25, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.45,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        // Rear keystone hanging lantern
+        Cylinder(
+            p0: (0.0, -2.75, 4.70),
+            p1: (0.0, -2.75, 4.40),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, -2.75, 4.45),
+            p1: (0.0, -2.75, 3.85),
+            r0: 0.09,
+            r1: 0.09,
+            material: "iron",
+            sway: Some(RopeHanging(
+                top_z: 4.45,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (0.0, -2.75, 3.60),
+            radii: (0.25, 0.25, 0.30),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 4.45,
+                length_m: 1.05,
+                rigid_bob: true,
+            )),
+        ),
+
+        // --- Vibrant Blooming Bougainvillea Vine & Cascading Flowers ---
+        // Woody climbing trunk along East pier
+        Cylinder(
+            p0: (2.25, 2.95, 0.18),
+            p1: (2.65, 2.95, 3.60),
+            r0: 0.22,
+            r1: 0.16,
+            material: "trunk-olive",
+        ),
+        Cylinder(
+            p0: (2.65, 2.95, 3.60),
+            p1: (1.15, 2.95, 5.85),
+            r0: 0.16,
+            r1: 0.14,
+            material: "trunk-olive",
+        ),
+        // Lush cascading bougainvillea foliage & blossom clouds draping over the arch
+        Ellipsoid(
+            centre: (2.75, 3.05, 3.35),
+            radii: (0.95, 0.70, 1.05),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (2.45, 3.00, 4.65),
+            radii: (1.15, 0.75, 1.00),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (1.55, 2.95, 5.55),
+            radii: (1.35, 0.80, 0.90),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (0.45, 2.95, 6.25),
+            radii: (1.35, 0.75, 0.85),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-0.95, 2.95, 6.15),
+            radii: (1.15, 0.70, 0.78),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (3.35, 2.95, 6.05),
+            radii: (1.10, 0.75, 0.85),
+            material: "wildflower-purple",
+        ),
+        Ellipsoid(
+            centre: (2.05, 3.00, 5.10),
+            radii: (0.85, 0.65, 0.75),
+            material: "olive-mid",
+        ),
+        Ellipsoid(
+            centre: (3.10, -2.95, 5.75),
+            radii: (1.15, 0.75, 0.95),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (1.85, -2.95, 6.25),
+            radii: (1.10, 0.70, 0.80),
+            material: "bougainvillea",
+        ),
+
+        // --- Sculpted Terracotta Amphorae flanking the alley piers & terrace ---
+        // Front-West amphora
+        Ellipsoid(
+            centre: (-2.55, 3.15, 0.72),
+            radii: (0.42, 0.42, 0.54),
+            material: "terracotta",
+        ),
+        Cylinder(
+            p0: (-2.55, 3.15, 1.05),
+            p1: (-2.55, 3.15, 1.50),
+            r0: 0.20,
+            r1: 0.26,
+            material: "terracotta",
+        ),
+        // Front-East smaller amphora
+        Ellipsoid(
+            centre: (3.35, 3.15, 0.58),
+            radii: (0.34, 0.34, 0.42),
+            material: "terracotta",
+        ),
+        Cylinder(
+            p0: (3.35, 3.15, 0.85),
+            p1: (3.35, 3.15, 1.22),
+            r0: 0.16,
+            r1: 0.22,
+            material: "terracotta",
+        ),
+        // Rear-East amphora + olive planter
+        Ellipsoid(
+            centre: (2.55, -3.15, 0.72),
+            radii: (0.42, 0.42, 0.54),
+            material: "terracotta",
+        ),
+        Cylinder(
+            p0: (2.55, -3.15, 1.05),
+            p1: (2.55, -3.15, 1.50),
+            r0: 0.20,
+            r1: 0.26,
+            material: "terracotta",
+        ),
+        // Upper terrace terracotta planter with blossoms
+        Cylinder(
+            p0: (2.95, 1.95, 5.75),
+            p1: (2.95, 1.95, 6.45),
+            r0: 0.36,
+            r1: 0.44,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (2.95, 1.95, 6.70),
+            radii: (0.55, 0.55, 0.45),
+            material: "flower",
+        ),
+    ],
+)
