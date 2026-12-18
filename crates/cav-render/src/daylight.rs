@@ -193,8 +193,8 @@ impl Daylight {
         } else {
             let mu_eval = sun_direction[2].max(0.004);
             let trans = cav_core::clouds::direct_sun_transmittance(atm, 10.0, mu_eval);
-            // Scale so clear midday (48 deg) matches Daylight::BEAUTY luminance (~[1.0, 0.91, 0.75]).
-            const DIRECT_GAIN: f32 = 1.15;
+            // Scale direct solar beam for dramatic ~6:1-8:1 sunlit-vs-shadow contrast at midday.
+            const DIRECT_GAIN: f32 = 2.5;
             trans.map(|v| v * DIRECT_GAIN * sun_fade)
         };
 
@@ -504,6 +504,13 @@ mod tests {
         );
         assert!(sunset.sun_colour[0] > sunset.sun_colour[1] * 1.4);
         assert!(midday.sun_colour[0] > 0.8);
+        let midday_lit = lum(midday.light(midday.sun_direction));
+        let midday_fill = lum(midday.ambient(midday.sun_direction));
+        let midday_contrast = midday_lit / midday_fill;
+        assert!(
+            (6.0..=8.0).contains(&midday_contrast),
+            "expected realistic 6:1-8:1 midday sunlit-vs-shadow contrast, got {midday_contrast:.2}"
+        );
 
         // Smooth fade to zero below -3 deg (`dusk` at -4.5 deg, `night` at -24 deg).
         assert_eq!(dusk.sun_colour, [0.0; 3]);

@@ -160,50 +160,47 @@ impl Faceted {
 
     /// [`Self::linear_parts`] with each edge's `L_e` by `log` (a test's control: the vertex form).
     fn linear_parts_by(&self, gradient: Vec3, point: Vec3, log: super::EdgeLog) -> Parts {
-        let terms = self.point_terms_by(point, log);
-        let lines: Vec<(f64, Vec3)> = self
-            .edges
-            .iter()
-            .zip(&terms.logs)
-            .map(|(e, &log)| {
+        self.with_point_terms_by(point, log, |terms, lines| {
+            lines.clear();
+            lines.extend(self.edges.iter().zip(terms.logs).map(|(e, &log)| {
                 let (ra, a) = terms.r[e.ends[0] as usize];
                 let (rb, b) = terms.r[e.ends[1] as usize];
                 edge_line(ra, rb, a, b, e.direction, e.length, log)
-            })
-            .collect();
-        let mut p = Parts {
-            i: 0.0,
-            a0: Vec3::ZERO,
-            t0: [[0.0; 3]; 3],
-            w: Vec3::ZERO,
-            gw: Vec3::ZERO,
-            hw: [[0.0; 3]; 3],
-            omega: 0.0,
-        };
-        for f in &self.faces {
-            let (h, w, s) = self.face_terms(f, &terms);
-            let big_f = s - h * w;
-            p.i += 0.5 * h * big_f;
-            p.a0 = p.a0 - f.normal * big_f;
-            p.omega += w;
-            let (mut m, mut s_j, mut n_j) = (f.normal * -w, 0.0, Vec3::ZERO);
-            for k in 0..3 {
-                let e = f.edges[k] as usize;
-                let ne = f.edge_normals[k];
-                m = m + ne * terms.logs[e];
-                s_j += ne.dot(terms.r[f.corners[k] as usize].0) * lines[e].0;
-                n_j = n_j + ne * lines[e].0;
+            }));
+            let mut p = Parts {
+                i: 0.0,
+                a0: Vec3::ZERO,
+                t0: [[0.0; 3]; 3],
+                w: Vec3::ZERO,
+                gw: Vec3::ZERO,
+                hw: [[0.0; 3]; 3],
+                omega: 0.0,
+            };
+            for f in &self.faces {
+                let (h, w, s) = self.face_terms(f, terms);
+                let big_f = s - h * w;
+                p.i += 0.5 * h * big_f;
+                p.a0 = p.a0 - f.normal * big_f;
+                p.omega += w;
+                let (mut m, mut s_j, mut n_j) = (f.normal * -w, 0.0, Vec3::ZERO);
+                for k in 0..3 {
+                    let e = f.edges[k] as usize;
+                    let ne = f.edge_normals[k];
+                    m = m + ne * terms.logs[e];
+                    s_j += ne.dot(terms.r[f.corners[k] as usize].0) * lines[e].0;
+                    n_j = n_j + ne * lines[e].0;
+                }
+                add_outer(&mut p.t0, m, f.normal, 1.0);
+                p.w = p.w + f.normal * ((s_j + h * h * big_f) / 3.0);
+                let gn = gradient.dot(f.normal);
+                p.gw = p.gw - (f.normal * (h * big_f) + n_j) * gn;
+                add_outer(&mut p.hw, f.normal * big_f + m * h, f.normal, gn);
+                for k in 0..3 {
+                    add_outer(&mut p.hw, lines[f.edges[k] as usize].1, f.edge_normals[k], gn);
+                }
             }
-            add_outer(&mut p.t0, m, f.normal, 1.0);
-            p.w = p.w + f.normal * ((s_j + h * h * big_f) / 3.0);
-            let gn = gradient.dot(f.normal);
-            p.gw = p.gw - (f.normal * (h * big_f) + n_j) * gn;
-            add_outer(&mut p.hw, f.normal * big_f + m * h, f.normal, gn);
-            for k in 0..3 {
-                add_outer(&mut p.hw, lines[f.edges[k] as usize].1, f.edge_normals[k], gn);
-            }
-        }
-        p
+            p
+        })
     }
 
     /// The potential, attraction, gradient tensor and solid-angle sum at `point` (metres, the

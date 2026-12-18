@@ -184,6 +184,20 @@ impl View {
         self
     }
 
+    /// Pure integer-ratio CDLOD morph view scale `κ · s / τ_eff` (`0.0` in orthographic views),
+    /// matching the cut's exact integer `focal_16`, `kappa_milli`, and `tau_eff_milli` so every
+    /// coarsening parent `P` at `level = k + 1` (`E(P) >= cell_k`) reaches `m_k == 1.0` before swap.
+    #[must_use]
+    pub fn morph_scale_f32(&self, tau_eff_milli: u64) -> f32 {
+        match self.projection {
+            Projection::Perspective { focal_16, kappa_milli } => {
+                let tau_m = tau_eff_milli.max(self.tau_milli).max(1);
+                (((kappa_milli as f64) * (focal_16 as f64)) / (16.0 * (tau_m as f64))) as f32
+            }
+            Projection::Orthographic { .. } => 0.0,
+        }
+    }
+
     /// Squared distance (units²) from the eye to the nearest point of the box of `(level, key)`.
     fn distance_squared(&self, level: u8, key: ChunkKey) -> u128 {
         let side = SIDE * Q * (1i64 << level);
