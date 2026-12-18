@@ -904,6 +904,86 @@ struct CachedSpeciesMeshes {
 }
 
 #[derive(Debug)]
+struct LiveBodyPoseExtra {
+    mass_bits: u64,
+    radius_bits: u64,
+    shape: Option<cav_sim::ShapeSpec>,
+    contact: Option<cav_sim::ContactRef>,
+    tree: Option<Box<cav_sim::TreeRigSpec>>,
+    rig: Option<Box<RigSpec>>,
+}
+
+#[derive(Debug)]
+struct CachedBodyPoseKey {
+    label: String,
+    motion: cav_sim::Motion,
+    orientation: Option<cav_sim::Orientation>,
+    live_extra: Option<LiveBodyPoseExtra>,
+}
+
+impl CachedBodyPoseKey {
+    fn from_body(body: &cav_sim::BodySpec, any_live: bool) -> Self {
+        Self {
+            label: body.label.clone(),
+            motion: body.motion.clone(),
+            orientation: body.orientation.clone(),
+            live_extra: any_live.then(|| LiveBodyPoseExtra {
+                mass_bits: body.mass.to_bits(),
+                radius_bits: body.radius.to_bits(),
+                shape: body.shape.clone(),
+                contact: body.contact,
+                tree: body.tree.clone(),
+                rig: body.rig.clone(),
+            }),
+        }
+    }
+
+    fn matches(&self, body: &cav_sim::BodySpec, any_live: bool) -> bool {
+        if self.label != body.label || self.motion != body.motion || self.orientation != body.orientation {
+            return false;
+        }
+        if !any_live {
+            return self.live_extra.is_none();
+        }
+        let Some(extra) = &self.live_extra else {
+            return false;
+        };
+        extra.mass_bits == body.mass.to_bits()
+            && extra.radius_bits == body.radius.to_bits()
+            && extra.shape == body.shape
+            && extra.contact == body.contact
+            && extra.tree == body.tree
+            && extra.rig == body.rig
+    }
+}
+
+#[derive(Debug)]
+struct CachedPoses {
+    gravity_bits: u64,
+    materials_hash: u128,
+    bodies: Vec<CachedBodyPoseKey>,
+    poses: Poses,
+}
+
+impl CachedPoses {
+    fn from_scene(scene: &SceneSpec, materials_hash: u128, any_live: bool) -> Self {
+        Self {
+            gravity_bits: scene.array.instrument.gravity.to_bits(),
+            materials_hash,
+            bodies: scene.bodies.iter().map(|b| CachedBodyPoseKey::from_body(b, any_live)).collect(),
+            poses: Poses::new(scene),
+        }
+    }
+
+    fn matches(&self, scene: &SceneSpec, materials_hash: u128, any_live: bool) -> bool {
+        self.gravity_bits == scene.array.instrument.gravity.to_bits()
+            && (!any_live || self.materials_hash == materials_hash)
+            && self.bodies.len() == scene.bodies.len()
+            && self.bodies.iter().zip(&scene.bodies).all(|(c, b)| c.matches(b, any_live))
+    }
+}
+
+#[derive(Debug)]
 struct RigGpuBuffers {
     quads: TrackedBuffer,
     quads_capacity: u32,
@@ -950,7 +1030,11 @@ pub(crate) struct RigGpu {
     scratch_batches: Vec<RigDrawBatch>,
     scratch_counts: Vec<u32>,
     scratch_offsets: Vec<u32>,
+    scratch_bone_mesh_ids: Vec<u32>,
+    scratch_staging_quads: Vec<GpuRigQuad>,
+    scratch_mesh_table: Vec<GpuRigMesh>,
     frame_poses_cache: HashMap<u128, Vec<cav_core::Pose>>,
+    cached_poses: Option<CachedPoses>,
 
     buffers: Option<RigGpuBuffers>,
     stats: RigGpuStats,
@@ -988,7 +1072,11 @@ impl RigGpu {
             scratch_batches: Vec::new(),
             scratch_counts: Vec::new(),
             scratch_offsets: Vec::new(),
+            scratch_bone_mesh_ids: Vec::with_capacity(64),
+            scratch_staging_quads: Vec::new(),
+            scratch_mesh_table: Vec::new(),
             frame_poses_cache: HashMap::new(),
+            cached_poses: None,
             buffers: None,
             stats: RigGpuStats { quad_capacity: INITIAL_RIG_QUADS, ..RigGpuStats::default() },
             test_stale_transform: false,
@@ -1019,7 +1107,12 @@ impl RigGpu {
         let scratch = (self.scratch_raw.capacity() + self.scratch_instances.capacity())
             * size_of::<RigInstance>()
             + self.scratch_batches.capacity() * size_of::<RigDrawBatch>()
-            + (self.scratch_counts.capacity() + self.scratch_offsets.capacity()) * size_of::<u32>();
+            + (self.scratch_counts.capacity()
+                + self.scratch_offsets.capacity()
+                + self.scratch_bone_mesh_ids.capacity())
+                * size_of::<u32>()
+            + self.scratch_staging_quads.capacity() * size_of::<GpuRigQuad>()
+            + self.scratch_mesh_table.capacity() * size_of::<GpuRigMesh>();
         self.tree_bytes + slot_meta + species + scratch
     }
 
@@ -1258,35 +1351,20 @@ impl RigGpu {
         }))
     }
 
-    fn prepare_frame_buffers(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_rig_instances(
         &mut self,
         scene: &SceneSpec,
+        eval_time: Time,
         time: Time,
         origin: Vec3,
         highlight: Option<Target>,
-        style: DrawStyle,
+        paper: bool,
         hidden: &[String],
-    ) -> Result<bool, String> {
-        let filled = !matches!(style, DrawStyle::Wireframe);
-        if !filled || !scene.bodies.iter().any(|b| b.rig.is_some()) {
-            self.stats.last_frame_instances = 0;
-            self.stats.last_frame_batches = 0;
-            self.stats.last_frame_quads_drawn = 0;
-            self.stats.last_instance_bytes = 0;
-            return Ok(false);
-        }
-
-        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
-        let paper = style == DrawStyle::Paper;
-        let materials_hash = hash_materials(&scene.materials);
-        let poses = Poses::new(scene);
-        self.scratch_raw.clear();
-        self.scratch_counts.clear();
-        self.frame_poses_cache.clear();
-
-        let eval_time = if self.test_stale_transform { Time::ZERO } else { time };
-        let mut bone_mesh_ids = Vec::with_capacity(64);
-
+        materials_hash: u128,
+        poses: &Poses,
+        bone_mesh_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
         for (n, body) in scene.bodies.iter().enumerate() {
             if hidden.contains(&body.label) {
                 continue;
@@ -1305,7 +1383,7 @@ impl RigGpu {
                 &scene.materials,
                 materials_hash,
                 paper,
-                &mut bone_mesh_ids,
+                bone_mesh_ids,
             )?;
             if !self.frame_poses_cache.contains_key(&full_hash) {
                 let compiled = self.get_or_compile_rig(rig, full_hash)?;
@@ -1328,7 +1406,7 @@ impl RigGpu {
                 self.scratch_counts.resize(self.slots.len(), 0);
             }
 
-            for ((bone, bone_pose), &mesh_id) in rig.bones.iter().zip(bone_poses).zip(&bone_mesh_ids) {
+            for ((bone, bone_pose), &mesh_id) in rig.bones.iter().zip(bone_poses).zip(bone_mesh_ids.iter()) {
                 let Some(slot) = &self.slots[mesh_id as usize] else {
                     continue;
                 };
@@ -1372,6 +1450,56 @@ impl RigGpu {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn prepare_frame_buffers(
+        &mut self,
+        scene: &SceneSpec,
+        time: Time,
+        origin: Vec3,
+        highlight: Option<Target>,
+        style: DrawStyle,
+        hidden: &[String],
+    ) -> Result<bool, String> {
+        let filled = !matches!(style, DrawStyle::Wireframe);
+        if !filled || !scene.bodies.iter().any(|b| b.rig.is_some()) {
+            self.stats.last_frame_instances = 0;
+            self.stats.last_frame_batches = 0;
+            self.stats.last_frame_quads_drawn = 0;
+            self.stats.last_instance_bytes = 0;
+            return Ok(false);
+        }
+
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+        let paper = style == DrawStyle::Paper;
+        let materials_hash = hash_materials(&scene.materials);
+        let any_live = scene.bodies.iter().any(|b| b.motion.as_live().is_some());
+        let cached_poses = match self.cached_poses.take() {
+            Some(c) if c.matches(scene, materials_hash, any_live) => c,
+            _ => CachedPoses::from_scene(scene, materials_hash, any_live),
+        };
+        self.scratch_raw.clear();
+        self.scratch_counts.clear();
+        self.frame_poses_cache.clear();
+
+        let eval_time = if self.test_stale_transform { Time::ZERO } else { time };
+        let mut bone_mesh_ids = std::mem::take(&mut self.scratch_bone_mesh_ids);
+        let loop_res = self.collect_rig_instances(
+            scene,
+            eval_time,
+            time,
+            origin,
+            highlight,
+            paper,
+            hidden,
+            materials_hash,
+            &cached_poses.poses,
+            &mut bone_mesh_ids,
+        );
+        self.scratch_bone_mesh_ids = bone_mesh_ids;
+        self.cached_poses = Some(cached_poses);
+        loop_res?;
 
         if self.scratch_raw.is_empty() {
             self.stats.last_frame_instances = 0;
@@ -1549,15 +1677,15 @@ impl RigGpu {
         }
 
         // Upload dirty quads into the quad arena buffer.
-        let mut staging_quads = Vec::<GpuRigQuad>::new();
+        self.scratch_staging_quads.clear();
         if self.dirty_all_quads {
             for slot in self.slots.iter().flatten() {
                 if slot.quad_count == 0 {
                     continue;
                 }
-                pack_mesh_quads(&slot.mesh, &mut staging_quads);
+                pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
                 let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
-                let data = bytemuck::cast_slice(&staging_quads);
+                let data = bytemuck::cast_slice(&self.scratch_staging_quads);
                 tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
                 bytes_uploaded += data.len() as u64;
             }
@@ -1571,9 +1699,9 @@ impl RigGpu {
                 if slot.quad_count == 0 {
                     continue;
                 }
-                pack_mesh_quads(&slot.mesh, &mut staging_quads);
+                pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
                 let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
-                let data = bytemuck::cast_slice(&staging_quads);
+                let data = bytemuck::cast_slice(&self.scratch_staging_quads);
                 tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
                 bytes_uploaded += data.len() as u64;
             }
@@ -1581,9 +1709,10 @@ impl RigGpu {
 
         if self.meshes_dirty && !self.slots.is_empty() {
             let zeroed = GpuRigMesh::zeroed();
-            let table: Vec<GpuRigMesh> =
-                self.slots.iter().map(|s| s.as_ref().map_or(zeroed, |slot| slot.gpu_desc)).collect();
-            let data = bytemuck::cast_slice(&table);
+            self.scratch_mesh_table.clear();
+            self.scratch_mesh_table
+                .extend(self.slots.iter().map(|s| s.as_ref().map_or(zeroed, |slot| slot.gpu_desc)));
+            let data = bytemuck::cast_slice(&self.scratch_mesh_table);
             tracked::write_buffer(gpu, &bufs.meshes, 0, data);
             bytes_uploaded += data.len() as u64;
             self.meshes_dirty = false;
