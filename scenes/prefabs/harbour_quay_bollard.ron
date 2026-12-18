@@ -1,0 +1,83 @@
+(
+    description: "Harbour quay mooring bollard with coiled and draped mooring rope beside stacked wooden fish crates.",
+    parts: [
+        Cuboid(
+            min: (-1.1, -0.6, -0.15),
+            max: (1.1, 0.6, 0.18),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (-0.65, 0.0, 0.15),
+            p1: (-0.65, 0.0, 0.35),
+            r0: 0.42,
+            r1: 0.38,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-0.65, 0.0, 0.30),
+            p1: (-0.65, 0.0, 1.08),
+            r0: 0.24,
+            r1: 0.28,
+            material: "iron",
+        ),
+        Ellipsoid(
+            centre: (-0.65, 0.0, 1.15),
+            radii: (0.36, 0.36, 0.22),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-0.65, -0.42, 0.92),
+            p1: (-0.65, 0.42, 0.92),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (-0.65, 0.0, 0.32),
+            p1: (-0.65, 0.0, 0.68),
+            r0: 0.40,
+            r1: 0.36,
+            material: "rope",
+        ),
+        Cylinder(
+            p0: (-0.05, -0.22, 0.18),
+            p1: (-0.05, -0.22, 0.56),
+            r0: 0.38,
+            r1: 0.35,
+            material: "rope",
+        ),
+        Cylinder(
+            p0: (-0.65, 0.25, 0.72),
+            p1: (-0.65, 0.95, -0.25),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(
+                p0: (-0.65, 0.25, 0.72),
+                p1: (-0.65, 0.95, -0.25),
+            )),
+        ),
+        Cuboid(
+            min: (0.18, -0.48, 0.18),
+            max: (1.02, 0.36, 0.78),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (0.15, -0.51, 0.44),
+            max: (1.05, 0.39, 0.80),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (0.58, -0.04, 1.08),
+            size: (0.72, 0.68, 0.56),
+            rot_deg: (0.0, 0.0, 18.0),
+            material: "deck-wood",
+        ),
+        RotatedBox(
+            centre: (0.58, -0.04, 1.22),
+            size: (0.76, 0.72, 0.36),
+            rot_deg: (0.0, 0.0, 18.0),
+            material: "hull-trim",
+        ),
+    ],
+)

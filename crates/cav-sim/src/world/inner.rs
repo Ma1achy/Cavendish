@@ -134,6 +134,20 @@ pub struct InnerNode {
     parts: Range<u32>,
 }
 
+struct SplitCtx<'a> {
+    chunk: &'a Cells,
+    leaves: &'a [(u32, u8)],
+    tight: Tightness,
+    buf: Vec<Part>,
+}
+
+/// Packs `(level, key)` of an [`InnerKey`] within a single chunk (`level` in `1..CHUNK_DEPTH`,
+/// `key < 32768`) into a unique sortable `u32`.
+#[inline]
+const fn pack_inner_key(key: InnerKey) -> u32 {
+    (key.level as u32) << 16 | key.key
+}
+
 /// A chunk's leaves and the nodes of its tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkTree {
@@ -142,6 +156,8 @@ pub struct ChunkTree {
     /// Its leaves as uniform cubes, in Morton order.
     pub cubes: Vec<Cube>,
     nodes: Vec<InnerNode>,
+    /// `(pack_inner_key(key), node_index)` sorted by packed key for O(log M) lookup.
+    index: Vec<(u32, u32)>,
     /// Every node's parts in runs, and last the chunk's own.
     parts: Vec<Part>,
     /// The chunk's own parts: a run of `parts`.
@@ -169,16 +185,17 @@ impl ChunkTree {
     #[must_use]
     pub fn of_leaves(grid: &WorldGrid, read: ReadLeaves, tight: Tightness) -> Self {
         let ReadLeaves { key, leaves, cubes } = read;
-        let mut out = Self { key, cubes, nodes: Vec::new(), parts: Vec::new(), top: 0..0 };
+        let mut out = Self { key, cubes, nodes: Vec::new(), index: Vec::new(), parts: Vec::new(), top: 0..0 };
         let all = 0..out.cubes.len() as u32;
         let cells = Cells { origin: grid.chunk_box(key).lo, pitch: grid.pitch };
-        let top = out.split(&cells, &leaves, 0, CHUNK_DEPTH, all, tight);
-        let start = out.parts.len() as u32;
-        out.parts.extend(top);
-        out.top = start..out.parts.len() as u32;
+        let mut ctx = SplitCtx { chunk: &cells, leaves: &leaves, tight, buf: Vec::new() };
+        out.top = out.split(&mut ctx, 0, CHUNK_DEPTH, all);
+        out.index = out.nodes.iter().enumerate().map(|(i, n)| (pack_inner_key(n.key), i as u32)).collect();
+        out.index.sort_unstable_by_key(|&(k, _)| k);
         // Kept for long by the world store: no room held past what it holds.
         out.cubes.shrink_to_fit();
         out.nodes.shrink_to_fit();
+        out.index.shrink_to_fit();
         out.parts.shrink_to_fit();
         out
     }
@@ -186,27 +203,21 @@ impl ChunkTree {
     /// An empty chunk's tree (no leaves).
     #[must_use]
     pub const fn empty(key: ChunkKey) -> Self {
-        Self { key, cubes: Vec::new(), nodes: Vec::new(), parts: Vec::new(), top: 0..0 }
+        Self { key, cubes: Vec::new(), nodes: Vec::new(), index: Vec::new(), parts: Vec::new(), top: 0..0 }
     }
 
     /// The parts of the block of level `level` whose first cell is `first`, holding the leaves
     /// `run`: each of its eight octants with leaves, as a node, or as its leaves.
-    fn split(
-        &mut self,
-        chunk: &Cells,
-        leaves: &[(u32, u8)],
-        first: u32,
-        level: u8,
-        run: Range<u32>,
-        tight: Tightness,
-    ) -> Vec<Part> {
-        let slice = &leaves[run.start as usize..run.end as usize];
+    fn split(&mut self, ctx: &mut SplitCtx<'_>, first: u32, level: u8, run: Range<u32>) -> Range<u32> {
+        let slice = &ctx.leaves[run.start as usize..run.end as usize];
         // One leaf covering the block: it is read as itself.
         if slice.len() == 1 && slice[0].1 >= level {
-            return vec![Part::Leaves(run)];
+            let start = self.parts.len() as u32;
+            self.parts.push(Part::Leaves(run));
+            return start..self.parts.len() as u32;
         }
         let span = 1u32 << (3 * (u32::from(level) - 1));
-        let mut out = Vec::new();
+        let buf_start = ctx.buf.len();
         let mut at = run.start;
         for octant in 0..8u32 {
             let lo = first + octant * span;
@@ -216,30 +227,30 @@ impl ChunkTree {
                 let count = (end - at) as usize;
                 let level = level - 1;
                 if level == 0 || count < MIN_INNER_LEAVES {
-                    out.push(Part::Leaves(child));
+                    ctx.buf.push(Part::Leaves(child));
                 } else {
-                    let parts = self.split(chunk, leaves, lo, level, child.clone(), tight);
-                    let start = self.parts.len() as u32;
-                    self.parts.extend(parts);
-                    let centre = chunk.block_centre(lo, level);
-                    let half = 0.5 * chunk.side(level);
+                    let parts = self.split(ctx, lo, level, child.clone());
+                    let centre = ctx.chunk.block_centre(lo, level);
+                    let half = 0.5 * ctx.chunk.side(level);
                     let corner = cav_core::Vec3::new(half, half, half);
                     let boxed = Aabb::new(centre - corner, centre + corner);
                     let cubes = &self.cubes[child.start as usize..child.end as usize];
-                    let summary = tight.summary(centre, cubes);
+                    let summary = ctx.tight.summary(centre, cubes);
                     self.nodes.push(InnerNode {
                         key: InnerKey { chunk: self.key, level, key: lo },
                         summary,
                         boxed,
                         leaves: child,
-                        parts: start..self.parts.len() as u32,
+                        parts,
                     });
-                    out.push(Part::Node(self.nodes.len() as u32 - 1));
+                    ctx.buf.push(Part::Node(self.nodes.len() as u32 - 1));
                 }
             }
             at = end;
         }
-        out
+        let start = self.parts.len() as u32;
+        self.parts.extend(ctx.buf.drain(buf_start..));
+        start..self.parts.len() as u32
     }
 
     /// What lies under the chunk itself.
@@ -282,14 +293,19 @@ impl ChunkTree {
     /// The index of the node `key`, if it is one.
     #[must_use]
     pub fn find(&self, key: InnerKey) -> Option<u32> {
-        self.nodes.iter().position(|n| n.key == key).map(|i| i as u32)
+        if key.chunk != self.key || key.level == 0 || key.level >= CHUNK_DEPTH || key.key >= (1 << 15) {
+            return None;
+        }
+        let target = pack_inner_key(key);
+        self.index.binary_search_by_key(&target, |&(k, _)| k).ok().map(|pos| self.index[pos].1)
     }
 
-    /// The bytes it holds: its cubes, nodes and parts (as allocated).
+    /// The bytes it holds: its cubes, nodes, lookup index and parts (as allocated).
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.cubes.capacity() * size_of::<Cube>()
             + self.nodes.capacity() * size_of::<InnerNode>()
+            + self.index.capacity() * size_of::<(u32, u32)>()
             + self.parts.capacity() * size_of::<Part>()
             + size_of::<Self>()
     }

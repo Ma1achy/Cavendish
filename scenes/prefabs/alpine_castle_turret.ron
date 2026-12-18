@@ -1,0 +1,135 @@
+(
+    description: "Tall alpine castle corner watch-turret (r=3.4 m, z=-6..21.5 m) with battered dark-stone base, tapered shaft, radial stone corbels, upper gallery, 8 m conical slate spire, glowing arrow-slits, and swaying rooftop pennant.",
+    parts: [
+        // --- Deep foundation skirt & battered stone tower (z = -6.0 .. 12.5 m) ---
+        Cylinder(
+            p0: (0.0, 0.0, -6.0),
+            p1: (0.0, 0.0, 2.0),
+            r0: 3.6,
+            r1: 3.45,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 1.8),
+            p1: (0.0, 0.0, 2.3),
+            r0: 3.65,
+            r1: 3.65,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 2.0),
+            p1: (0.0, 0.0, 12.5),
+            r0: 3.45,
+            r1: 3.1,
+            material: "stone",
+        ),
+
+        // --- Radial stone corbels & corbelled upper gallery ring (r = 3.6 m, z = 12.5 .. 14.0 m) ---
+        RotatedBox(centre: (0.0, 3.25, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (2.30, 2.30, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (3.25, 0.0, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (2.30, -2.30, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+        RotatedBox(centre: (0.0, -3.25, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.30, -2.30, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (-3.25, 0.0, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.30, 2.30, 12.05), size: (0.55, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+
+        Cylinder(
+            p0: (0.0, 0.0, 12.0),
+            p1: (0.0, 0.0, 12.7),
+            r0: 3.1,
+            r1: 3.6,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 12.6),
+            p1: (0.0, 0.0, 14.0),
+            r0: 3.6,
+            r1: 3.6,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 13.7),
+            p1: (0.0, 0.0, 14.15),
+            r0: 3.78,
+            r1: 3.78,
+            material: "dark-stone",
+        ),
+
+        // --- Steep 8 m conical slate spire (z = 14.0 .. 21.8 m) ---
+        Cylinder(
+            p0: (0.0, 0.0, 14.0),
+            p1: (0.0, 0.0, 21.8),
+            r0: 4.0,
+            r1: 0.3,
+            material: "roof-slate",
+        ),
+
+        // --- Arrow-slit cutouts on shaft & upper gallery ---
+        Cuboid(min: (-0.25, 2.4, 5.2), max: (0.25, 3.55, 7.2), material: "stone", cutout: true),
+        Cuboid(min: (-0.25, 2.4, 8.8), max: (0.25, 3.55, 10.8), material: "stone", cutout: true),
+        Cuboid(min: (-0.25, -3.55, 6.8), max: (0.25, -2.4, 9.0), material: "stone", cutout: true),
+        Cuboid(min: (2.4, -0.25, 7.6), max: (3.55, 0.25, 9.8), material: "stone", cutout: true),
+        Cuboid(min: (-3.55, -0.25, 7.6), max: (-2.4, 0.25, 9.8), material: "stone", cutout: true),
+
+        Cuboid(min: (-0.28, 2.8, 12.85), max: (0.28, 3.75, 13.65), material: "stone", cutout: true),
+        Cuboid(min: (-0.28, -3.75, 12.85), max: (0.28, -2.8, 13.65), material: "stone", cutout: true),
+        Cuboid(min: (2.8, -0.28, 12.85), max: (3.75, 0.28, 13.65), material: "stone", cutout: true),
+        Cuboid(min: (-3.75, -0.28, 12.85), max: (-2.8, 0.28, 13.65), material: "stone", cutout: true),
+
+        // --- Warm recessed window-glow slits ---
+        Cuboid(min: (-0.25, 2.45, 5.3), max: (0.25, 2.9, 7.1), material: "window-glow"),
+        Cuboid(min: (-0.25, 2.45, 8.9), max: (0.25, 2.9, 10.7), material: "window-glow"),
+        Cuboid(min: (-0.25, -2.9, 6.9), max: (0.25, -2.45, 8.9), material: "window-glow"),
+        Cuboid(min: (2.45, -0.25, 7.7), max: (2.9, 0.25, 9.7), material: "window-glow"),
+        Cuboid(min: (-2.9, -0.25, 7.7), max: (-2.45, 0.25, 9.7), material: "window-glow"),
+
+        Cuboid(min: (-0.28, 2.85, 12.9), max: (0.28, 3.25, 13.6), material: "window-glow"),
+        Cuboid(min: (-0.28, -3.25, 12.9), max: (0.28, -2.85, 13.6), material: "window-glow"),
+        Cuboid(min: (2.85, -0.28, 12.9), max: (3.25, 0.28, 13.6), material: "window-glow"),
+        Cuboid(min: (-3.25, -0.28, 12.9), max: (-2.85, 0.28, 13.6), material: "window-glow"),
+
+        // --- Tall rooftop iron flagpole & swaying triangular crimson pennant ---
+        Cylinder(
+            p0: (0.0, 0.0, 21.5),
+            p1: (0.0, 0.0, 22.1),
+            r0: 0.42,
+            r1: 0.28,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 21.8),
+            p1: (0.0, 0.0, 25.4),
+            r0: 0.22,
+            r1: 0.20,
+            material: "iron",
+        ),
+        Cuboid(
+            min: (0.15, -0.19, 24.75),
+            max: (3.35, 0.19, 25.25),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (0.15, 0.0, 24.6),
+                span_m: 3.2,
+            )),
+        ),
+        Cuboid(
+            min: (0.15, -0.19, 24.3),
+            max: (2.35, 0.19, 24.78),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (0.15, 0.0, 24.6),
+                span_m: 3.2,
+            )),
+        ),
+        Cuboid(
+            min: (0.15, -0.19, 23.85),
+            max: (1.35, 0.19, 24.33),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (0.15, 0.0, 24.6),
+                span_m: 3.2,
+            )),
+        ),
+    ],
+)

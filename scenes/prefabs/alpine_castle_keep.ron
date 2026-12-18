@@ -1,0 +1,297 @@
+(
+    description: "Gothic alpine castle keep (14x14x29 m) with deep battered dark-stone plinth, corner buttresses, corbelled machicolations, bartizan watch-turrets, steep slate spire, glowing lancet windows, and swaying crimson banners.",
+    parts: [
+        // --- Deep battered dark-stone foundation plinth (z = -6.0 .. 6.0 m) ---
+        Cuboid(
+            min: (-7.0, -7.0, -6.0),
+            max: (7.0, 7.0, 1.5),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-6.5, -6.5, 1.5),
+            max: (6.5, 6.5, 3.8),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-6.0, -6.0, 3.8),
+            max: (6.0, 6.0, 5.6),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-6.2, -6.2, 5.6),
+            max: (6.2, 6.2, 6.2),
+            material: "dark-stone",
+        ),
+
+        // --- Main stone keep shaft (11.0 x 11.0 m, z = 6.0 .. 18.5 m) ---
+        Cuboid(
+            min: (-5.5, -5.5, 6.0),
+            max: (5.5, 5.5, 18.5),
+            material: "stone",
+        ),
+        // Mid-elevation dark-stone string course
+        Cuboid(
+            min: (-5.75, -5.75, 12.1),
+            max: (5.75, 5.75, 12.6),
+            material: "dark-stone",
+        ),
+
+        // --- Four corner buttress pilasters ---
+        Cuboid(
+            min: (-6.1, -6.1, 3.5),
+            max: (-4.5, -4.5, 18.5),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (4.5, -6.1, 3.5),
+            max: (6.1, -4.5, 18.5),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-6.1, 4.5, 3.5),
+            max: (-4.5, 6.1, 18.5),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (4.5, 4.5, 3.5),
+            max: (6.1, 6.1, 18.5),
+            material: "dark-stone",
+        ),
+
+        // --- North (+Y) grand portal surround & steps ---
+        Cuboid(
+            min: (-2.0, 5.4, 0.0),
+            max: (2.0, 6.6, 5.2),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-2.3, 6.5, -6.0),
+            max: (2.3, 8.0, 0.2),
+            material: "dark-stone",
+        ),
+
+        // --- Corbelled machicolations (3 brackets per face, z = 17.7 .. 18.5 m) ---
+        Cuboid(min: (-2.8, 5.4, 17.7), max: (-2.0, 6.25, 18.5), material: "dark-stone"),
+        Cuboid(min: (-0.4, 5.4, 17.7), max: (0.4, 6.25, 18.5), material: "dark-stone"),
+        Cuboid(min: (2.0, 5.4, 17.7), max: (2.8, 6.25, 18.5), material: "dark-stone"),
+
+        Cuboid(min: (-2.8, -6.25, 17.7), max: (-2.0, -5.4, 18.5), material: "dark-stone"),
+        Cuboid(min: (-0.4, -6.25, 17.7), max: (0.4, -5.4, 18.5), material: "dark-stone"),
+        Cuboid(min: (2.0, -6.25, 17.7), max: (2.8, -5.4, 18.5), material: "dark-stone"),
+
+        Cuboid(min: (5.4, -2.8, 17.7), max: (6.25, -2.0, 18.5), material: "dark-stone"),
+        Cuboid(min: (5.4, -0.4, 17.7), max: (6.25, 0.4, 18.5), material: "dark-stone"),
+        Cuboid(min: (5.4, 2.0, 17.7), max: (6.25, 2.8, 18.5), material: "dark-stone"),
+
+        Cuboid(min: (-6.25, -2.8, 17.7), max: (-5.4, -2.0, 18.5), material: "dark-stone"),
+        Cuboid(min: (-6.25, -0.4, 17.7), max: (-5.4, 0.4, 18.5), material: "dark-stone"),
+        Cuboid(min: (-6.25, 2.0, 17.7), max: (-5.4, 2.8, 18.5), material: "dark-stone"),
+
+        // --- Parapet overhang deck & breastwork (z = 18.5 .. 19.9 m) ---
+        Cuboid(
+            min: (-6.35, -6.35, 18.5),
+            max: (6.35, 6.35, 19.2),
+            material: "dark-stone",
+        ),
+        Cuboid(min: (-6.35, 5.55, 19.2), max: (6.35, 6.35, 19.85), material: "stone"),
+        Cuboid(min: (-6.35, -6.35, 19.2), max: (6.35, -5.55, 19.85), material: "stone"),
+        Cuboid(min: (5.55, -5.55, 19.2), max: (6.35, 5.55, 19.85), material: "stone"),
+        Cuboid(min: (-6.35, -5.55, 19.2), max: (-5.55, 5.55, 19.85), material: "stone"),
+
+        // --- Crenellated parapet merlons (z = 19.85 .. 20.6 m) ---
+        Cuboid(min: (-3.6, 5.55, 19.85), max: (-2.0, 6.35, 20.6), material: "dark-stone"),
+        Cuboid(min: (-0.8, 5.55, 19.85), max: (0.8, 6.35, 20.6), material: "dark-stone"),
+        Cuboid(min: (2.0, 5.55, 19.85), max: (3.6, 6.35, 20.6), material: "dark-stone"),
+
+        Cuboid(min: (-3.6, -6.35, 19.85), max: (-2.0, -5.55, 20.6), material: "dark-stone"),
+        Cuboid(min: (-0.8, -6.35, 19.85), max: (0.8, -5.55, 20.6), material: "dark-stone"),
+        Cuboid(min: (2.0, -6.35, 19.85), max: (3.6, -5.55, 20.6), material: "dark-stone"),
+
+        Cuboid(min: (5.55, -3.6, 19.85), max: (6.35, -2.0, 20.6), material: "dark-stone"),
+        Cuboid(min: (5.55, -0.8, 19.85), max: (6.35, 0.8, 20.6), material: "dark-stone"),
+        Cuboid(min: (5.55, 2.0, 19.85), max: (6.35, 3.6, 20.6), material: "dark-stone"),
+
+        Cuboid(min: (-6.35, -3.6, 19.85), max: (-5.55, -2.0, 20.6), material: "dark-stone"),
+        Cuboid(min: (-6.35, -0.8, 19.85), max: (-5.55, 0.8, 20.6), material: "dark-stone"),
+        Cuboid(min: (-6.35, 2.0, 19.85), max: (-5.55, 3.6, 20.6), material: "dark-stone"),
+
+        // --- Steep 10 m dark-slate central spire & iron finial ---
+        Cuboid(
+            min: (-4.8, -4.8, 19.0),
+            max: (4.8, 4.8, 19.5),
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 19.2),
+            p1: (0.0, 0.0, 29.0),
+            r0: 5.8,
+            r1: 0.35,
+            material: "roof-slate",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 28.7),
+            p1: (0.0, 0.0, 29.2),
+            r0: 0.42,
+            r1: 0.28,
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 29.0),
+            p1: (0.0, 0.0, 30.6),
+            r0: 0.22,
+            r1: 0.20,
+            material: "iron",
+        ),
+
+        // --- West-North bartizan watch-turret (-5.9, 5.9) ---
+        Cylinder(
+            p0: (-5.9, 5.9, 16.0),
+            p1: (-5.9, 5.9, 18.3),
+            r0: 0.45,
+            r1: 1.55,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (-5.9, 5.9, 18.3),
+            p1: (-5.9, 5.9, 21.6),
+            r0: 1.55,
+            r1: 1.55,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (-5.9, 5.9, 21.4),
+            p1: (-5.9, 5.9, 21.9),
+            r0: 1.75,
+            r1: 1.75,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (-5.9, 5.9, 21.9),
+            p1: (-5.9, 5.9, 24.9),
+            r0: 1.85,
+            r1: 0.25,
+            material: "roof-slate",
+        ),
+        Cylinder(
+            p0: (-5.9, 5.9, 24.7),
+            p1: (-5.9, 5.9, 25.7),
+            r0: 0.22,
+            r1: 0.20,
+            material: "iron",
+        ),
+
+        // --- East-North bartizan watch-turret (5.9, 5.9) ---
+        Cylinder(
+            p0: (5.9, 5.9, 16.0),
+            p1: (5.9, 5.9, 18.3),
+            r0: 0.45,
+            r1: 1.55,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (5.9, 5.9, 18.3),
+            p1: (5.9, 5.9, 21.6),
+            r0: 1.55,
+            r1: 1.55,
+            material: "stone",
+        ),
+        Cylinder(
+            p0: (5.9, 5.9, 21.4),
+            p1: (5.9, 5.9, 21.9),
+            r0: 1.75,
+            r1: 1.75,
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (5.9, 5.9, 21.9),
+            p1: (5.9, 5.9, 24.9),
+            r0: 1.85,
+            r1: 0.25,
+            material: "roof-slate",
+        ),
+        Cylinder(
+            p0: (5.9, 5.9, 24.7),
+            p1: (5.9, 5.9, 25.7),
+            r0: 0.22,
+            r1: 0.20,
+            material: "iron",
+        ),
+
+        // --- Recessed doorway & lancet window cutouts (carving masonry before placing panes) ---
+        Cuboid(
+            min: (-1.1, 5.6, 0.2),
+            max: (1.1, 6.7, 3.6),
+            material: "dark-stone",
+            cutout: true,
+        ),
+        // North central lancet windows (0.5 x 2.4 m)
+        Cuboid(min: (-0.25, 4.6, 8.2), max: (0.25, 5.7, 10.6), material: "stone", cutout: true),
+        Cuboid(min: (-0.25, 4.6, 13.8), max: (0.25, 5.7, 16.2), material: "stone", cutout: true),
+        // South lancet windows
+        Cuboid(min: (-2.75, -5.7, 8.2), max: (-2.25, -4.6, 10.6), material: "stone", cutout: true),
+        Cuboid(min: (2.25, -5.7, 8.2), max: (2.75, -4.6, 10.6), material: "stone", cutout: true),
+        Cuboid(min: (-2.75, -5.7, 13.8), max: (-2.25, -4.6, 16.2), material: "stone", cutout: true),
+        Cuboid(min: (2.25, -5.7, 13.8), max: (2.75, -4.6, 16.2), material: "stone", cutout: true),
+        // East & West lancet windows
+        Cuboid(min: (4.6, -0.25, 8.2), max: (5.7, 0.25, 10.6), material: "stone", cutout: true),
+        Cuboid(min: (4.6, -0.25, 13.8), max: (5.7, 0.25, 16.2), material: "stone", cutout: true),
+        Cuboid(min: (-5.7, -0.25, 8.2), max: (-4.6, 0.25, 10.6), material: "stone", cutout: true),
+        Cuboid(min: (-5.7, -0.25, 13.8), max: (-4.6, 0.25, 16.2), material: "stone", cutout: true),
+
+        // --- Heavy oak keep door & warm recessed window-glow lancet panes ---
+        Cuboid(
+            min: (-1.1, 5.55, 0.2),
+            max: (1.1, 6.05, 3.6),
+            material: "dark-timber",
+        ),
+        Cuboid(min: (-0.25, 4.65, 8.3), max: (0.25, 5.10, 10.5), material: "window-glow"),
+        Cuboid(min: (-0.25, 4.65, 13.9), max: (0.25, 5.10, 16.1), material: "window-glow"),
+
+        Cuboid(min: (-2.75, -5.10, 8.3), max: (-2.25, -4.65, 10.5), material: "window-glow"),
+        Cuboid(min: (2.25, -5.10, 8.3), max: (2.75, -4.65, 10.5), material: "window-glow"),
+        Cuboid(min: (-2.75, -5.10, 13.9), max: (-2.25, -4.65, 16.1), material: "window-glow"),
+        Cuboid(min: (2.25, -5.10, 13.9), max: (2.75, -4.65, 16.1), material: "window-glow"),
+
+        Cuboid(min: (4.65, -0.25, 8.3), max: (5.10, 0.25, 10.5), material: "window-glow"),
+        Cuboid(min: (4.65, -0.25, 13.9), max: (5.10, 0.25, 16.1), material: "window-glow"),
+        Cuboid(min: (-5.10, -0.25, 8.3), max: (-4.65, 0.25, 10.5), material: "window-glow"),
+        Cuboid(min: (-5.10, -0.25, 13.9), max: (-4.65, 0.25, 16.1), material: "window-glow"),
+
+        // --- Two 4.8 m crimson vertical castle banners on North (+Y) facade ---
+        Cuboid(min: (-3.25, 5.4, 17.45), max: (-2.85, 6.4, 17.85), material: "iron"),
+        Cylinder(
+            p0: (-4.0, 6.25, 17.65),
+            p1: (-2.1, 6.25, 17.65),
+            r0: 0.20,
+            r1: 0.20,
+            material: "iron",
+        ),
+        Cuboid(
+            min: (-3.9, 6.06, 12.85),
+            max: (-2.2, 6.44, 17.65),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (-3.05, 6.25, 17.65),
+                span_m: 4.8,
+            )),
+        ),
+
+        Cuboid(min: (2.85, 5.4, 17.45), max: (3.25, 6.4, 17.85), material: "iron"),
+        Cylinder(
+            p0: (2.1, 6.25, 17.65),
+            p1: (4.0, 6.25, 17.65),
+            r0: 0.20,
+            r1: 0.20,
+            material: "iron",
+        ),
+        Cuboid(
+            min: (2.2, 6.06, 12.85),
+            max: (3.9, 6.44, 17.65),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (3.05, 6.25, 17.65),
+                span_m: 4.8,
+            )),
+        ),
+    ],
+)

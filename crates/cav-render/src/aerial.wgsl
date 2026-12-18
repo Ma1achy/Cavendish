@@ -1,9 +1,11 @@
 // Cavendish S21 / TASK-S21-29: physically based aerial perspective replacing the flat-horizon
 // distance fog (`docs/research/atmosphere.md` §§1, 4.5, 8.5, 10; Hillaire 2020 §5.4).
 //
-// Bound at `@group(2)` across world render pipelines (`world_render.wgsl`) and volumetric cloud
-// marching (`clouds_march.wgsl`), providing `aerial_is_on`, `aerial_transmittance`, and
-// `aerial_inscatter`. (`world_render.wgsl` defines `aerial_apply` using `w.eye` and `w.forward`.)
+// Appended to `world_render.wgsl` by `world::render_source` (`crates/cav-render/src/aerial.rs` is
+// its exact `f32` CPU twin) and bound at `@group(2)` across all world render pipelines (`vs_chunk`,
+// `vs_quad`, `vs_surface`, `vs_surface_chunk`, `fs_chunk` and `fs_surface`) as well as volumetric
+// cloud marching (`clouds_march.wgsl`), providing `aerial_is_on`, `aerial_transmittance`, and
+// `aerial_inscatter` (`world_render.wgsl` defines `aerial_apply` using `w.eye` and `w.forward`).
 //
 // In the data look (or when `aerial_perspective` is off), `aerial.viewport.z` is `0.0` (`aerial_dummy`
 // bound at `@group(2)`), `aerial_apply` returns `colour` untouched, and `daylight_finish` falls back

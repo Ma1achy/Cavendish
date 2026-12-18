@@ -1163,6 +1163,7 @@ impl HdrPipelines {
         post: &HdrPost,
         mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
         mut sky_splat: Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
+        mut sky_stars: Option<crate::sky::HdrSkyStarsContext<'_>>,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
@@ -1174,6 +1175,7 @@ impl HdrPipelines {
              active_pyramid: &mut BloomPyramid,
              splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
              sky_splat_opt: &mut Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
+             sky_stars_opt: &mut Option<crate::sky::HdrSkyStarsContext<'_>>,
              timing: &mut crate::gpu_time::FrameTiming<'_>| {
                 {
                     let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1237,6 +1239,26 @@ impl HdrPipelines {
                     (0, 0, 0, 0, 0)
                 };
 
+                let (star_passes, star_draws, star_dispatches, star_indirect, star_bytes) =
+                    if let Some(ctx) = sky_stars_opt.as_mut() {
+                        ctx.pipelines.encode(
+                            gpu,
+                            encoder,
+                            ctx.state,
+                            ctx.sky_bind_group,
+                            ctx.resolved_depth_view,
+                            resolved_view,
+                            &targets.scene_view,
+                            ctx.hdr_depth_view,
+                            ctx.stars,
+                            ctx.photometry,
+                            ctx.bloom_active && post.bloom_strength > 0.0,
+                            timing,
+                        )
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
+
                 let (bloom_passes, bloom_draws, bloom_bytes, use_bloom_view) = if post.bloom_strength > 0.0 {
                     let weights = resolve_psf_weights(
                         post.bloom_psf,
@@ -1295,11 +1317,15 @@ impl HdrPipelines {
                     final_pass.draw(0..3, 0..1);
                 }
                 (
-                    2 + splat_passes + sky_passes + bloom_passes,
-                    2 + splat_draws + sky_draws + bloom_draws,
-                    splat_dispatches + sky_dispatches,
-                    splat_indirect + sky_indirect,
-                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + sky_bytes + bloom_bytes,
+                    2 + splat_passes + sky_passes + star_passes + bloom_passes,
+                    2 + splat_draws + sky_draws + star_draws + bloom_draws,
+                    splat_dispatches + sky_dispatches + star_dispatches,
+                    splat_indirect + sky_indirect + star_indirect,
+                    (size_of::<HdrFinalUniform>() as u64)
+                        + splat_bytes
+                        + sky_bytes
+                        + star_bytes
+                        + bloom_bytes,
                 )
             };
 
@@ -1319,6 +1345,7 @@ impl HdrPipelines {
                 &mut chain_mut.pyramid,
                 &mut splat,
                 &mut sky_splat,
+                &mut sky_stars,
                 timing,
             );
         }
@@ -1328,7 +1355,15 @@ impl HdrPipelines {
         let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
         *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Arc::downgrade(resolved_arc));
-        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, &mut sky_splat, timing)
+        encode_chain(
+            resolved_view,
+            resolve_source_id,
+            pyramid,
+            &mut splat,
+            &mut sky_splat,
+            &mut sky_stars,
+            timing,
+        )
     }
 }
 
