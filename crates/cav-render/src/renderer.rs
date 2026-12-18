@@ -1271,6 +1271,13 @@ impl Renderer {
         if use_hdr_route {
             post.frame_index = self.hdr_frame_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let [width, height] = target.size;
+        let camera = Camera::for_scene(
+            frame.view,
+            f64::from(width) / f64::from(height),
+            frame.scene,
+            is_float_depth(self.depth_format),
+        );
         let splat_ctrl = *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         world.hdr_linear = use_hdr_route;
@@ -1279,6 +1286,7 @@ impl Renderer {
         world.splat_control_code = if splat_active { splat_ctrl.shader_code() } else { 0.0 };
         if let Some(solar) = resolved_look.solar {
             let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let obs_h = sg.sky.observer_height_m(frame.scene, &camera);
             let default_weather = cav_sim::weather::WeatherSpec::clear();
             let solar_atm = resolved_look
                 .weather
@@ -1296,7 +1304,7 @@ impl Renderer {
                 let (daylight, pre) = crate::daylight::Daylight::from_solar_photometric(
                     &solar,
                     &solar_atm,
-                    10.0,
+                    obs_h,
                     resolved_look.weather.as_ref(),
                     &sg.sky.night_sky,
                     sg.sky.photometry,
@@ -1304,7 +1312,10 @@ impl Renderer {
                 );
                 world.daylight = daylight;
                 world.set_pre_exposure(pre.scale());
-                sg.sky.exposure_scale = pre.scale();
+                let sky_cloud =
+                    crate::daylight::weather_sky_cloud_transmittance(resolved_look.weather.as_ref()) as f32;
+                sg.sky.exposure_scale = pre.scale() * sky_cloud;
+                sg.solar_pre_exposed = true;
                 let ev_stops = post.exposure.ev.log2().clamp(
                     *cav_core::photometry::EXPOSURE_EV_RANGE.start(),
                     *cav_core::photometry::EXPOSURE_EV_RANGE.end(),
@@ -1322,7 +1333,10 @@ impl Renderer {
             } else {
                 world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
                 world.set_pre_exposure(1.0);
-                sg.sky.exposure_scale = 1.0;
+                if sg.solar_pre_exposed {
+                    sg.sky.exposure_scale = 1.0;
+                    sg.solar_pre_exposed = false;
+                }
             }
             if solar.moon_enabled {
                 sg.sky.moon = crate::sky::MoonDisc {
@@ -1339,18 +1353,15 @@ impl Renderer {
             }
         } else {
             world.set_pre_exposure(1.0);
-            self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sky.exposure_scale = 1.0;
+            let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sg.solar_pre_exposed {
+                sg.sky.exposure_scale = 1.0;
+                sg.solar_pre_exposed = false;
+            }
         }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (camera, things, draw, rig_draw) = {
             cav_prof::span!(L1, "render.prepare");
-            let [width, height] = target.size;
-            let camera = Camera::for_scene(
-                frame.view,
-                f64::from(width) / f64::from(height),
-                frame.scene,
-                is_float_depth(self.depth_format),
-            );
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
             let things = {
@@ -1490,7 +1501,9 @@ impl Renderer {
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         {
             cav_prof::span!(L1, "render.encode");
-            let sun_direction = world.daylight.sun_direction;
+            let sun_direction = resolved_look.solar.map_or(world.daylight.sun_direction, |s| {
+                crate::daylight::solar_direction(s.sun_altitude_deg, s.sun_azimuth_deg)
+            });
             let haze_params = *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let haze_active = world.light_group().is_some()
                 && (resolved_look.haze || haze_params.control == crate::haze::HazeControl::ForceOnDataLook);
@@ -1813,10 +1826,15 @@ impl Renderer {
         };
         let (clouds_atm, clouds_obs_h, clouds_exposure) = if let Some(sg) = sky_lock.as_ref() {
             let base_atm = weather_atm_for_sky(&sg.sky.atmosphere).unwrap_or(sg.sky.atmosphere);
+            let cloud_exp = if active_hdr.is_some() && look.solar.is_some() {
+                world_gpu.effective_pre_exposure()
+            } else {
+                sg.sky.exposure_scale
+            };
             (
                 base_atm.with_fog_density(f64::from(extra_fog_density)),
                 sg.sky.observer_height_m(scene, camera),
-                sg.sky.exposure_scale,
+                cloud_exp,
             )
         } else {
             (

@@ -165,6 +165,9 @@ pub fn dither_srgb_to_linear(
     }
     let d_lsb = dither_offset_lsb(px, py, frame_index, control) / 255.0;
     linear_rgb.map(|v| {
+        if v <= 0.0 {
+            return 0.0;
+        }
         let s = (srgb_encode(v) + d_lsb).clamp(0.0, 1.0);
         srgb_decode(s)
     })
@@ -180,5 +183,5 @@ pub fn to_code_dithered(
     control: super::DitherControl,
 ) -> [u8; 3] {
     let d_lsb = dither_offset_lsb(px, py, frame_index, control) / 255.0;
-    linear_rgb.map(|v| to_code((srgb_encode(v) + d_lsb).clamp(0.0, 1.0)))
+    linear_rgb.map(|v| if v <= 0.0 { 0 } else { to_code((srgb_encode(v) + d_lsb).clamp(0.0, 1.0)) })
 }

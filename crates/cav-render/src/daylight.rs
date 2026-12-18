@@ -317,22 +317,47 @@ fn moon_irr_from_solar(solar: &cav_sim::look::SolarSpec) -> ([f32; 3], [f32; 3])
     (dir, disc.atmosphere_irradiance_over_sun())
 }
 
-/// Computes `(sky_cloud_transmittance, direct_cloud_transmittance)` from optional `WeatherSpec`.
-fn weather_cloud_factors(weather: Option<&cav_sim::weather::WeatherSpec>) -> (f64, f64) {
+/// Diffuse sky-dome transmittance through optional `WeatherSpec` clouds (`1.0` when clear).
+pub(crate) fn weather_sky_cloud_transmittance(weather: Option<&cav_sim::weather::WeatherSpec>) -> f64 {
     let Some(w) = weather else {
-        return (1.0, 1.0);
+        return 1.0;
     };
     let cloud = w.to_cloud_spec();
     let cov = cloud.coverage.clamp(0.0, 1.0);
     if cov <= 0.0 {
-        return (1.0, 1.0);
+        return 1.0;
     }
     let p = cloud.cloud_type.params();
     let g_eff = ((1.0 - p.dual_phase[2]) * p.dual_phase[0] + p.dual_phase[2] * p.dual_phase[1]) as f32;
     let t_thin = f64::from(cav_core::clouds::thin_layer_transmittance(cloud.optical_depth_max as f32, g_eff));
-    let sky_trans = (1.0 - cov) + cov * t_thin;
-    let direct_trans = (1.0 - cov) + cov * (-cloud.optical_depth_max).exp();
-    (sky_trans, direct_trans)
+    (1.0 - cov) + cov * t_thin
+}
+
+/// Computes `(sky_cloud_transmittance, sun_direct_transmittance, moon_direct_transmittance)`
+/// from optional `WeatherSpec` and solar/lunar `sin(altitude)`.
+fn weather_cloud_factors(
+    weather: Option<&cav_sim::weather::WeatherSpec>,
+    sun_z: f32,
+    moon_z: f32,
+) -> (f64, f64, f64) {
+    let sky_trans = weather_sky_cloud_transmittance(weather);
+    let Some(w) = weather else {
+        return (1.0, 1.0, 1.0);
+    };
+    let cloud = w.to_cloud_spec();
+    let cov = cloud.coverage.clamp(0.0, 1.0);
+    if cov <= 0.0 {
+        return (1.0, 1.0, 1.0);
+    }
+    let exp_neg_tau = (-cloud.optical_depth_max).exp();
+    let slant_trans = |z: f32| -> f64 {
+        // Grazing low-elevation rays travel through multiple finite cumulus cells, smoothly raising
+        // effective shadow coverage below ~23° (`smoothstep(0.03, 0.40, z)`).
+        let slant = 1.0 + 1.5 * f64::from(1.0 - smoothstep_f32(0.03, 0.40, z));
+        let cov_eff = 1.0 - (1.0 - cov).powf(slant);
+        (1.0 - cov_eff) + cov_eff * exp_neg_tau
+    };
+    (sky_trans, slant_trans(sun_z), slant_trans(moon_z))
 }
 
 /// Smoothstep helper on `[edge0, edge1]`.
@@ -386,7 +411,7 @@ fn photometric_daylight_raw(
         night_sky,
         photometry,
     );
-    let (sky_cloud, direct_cloud) = weather_cloud_factors(weather);
+    let (sky_cloud, sun_cloud, moon_cloud) = weather_cloud_factors(weather, sun_dir[2], moon_dir[2]);
     let direct_sun_lux = if sun_dir[2] > 0.0 {
         photometry.unit_white_lux
             * f64::from(cav_core::photometry::luminance(illum.direct_sun_uw))
@@ -403,9 +428,15 @@ fn photometric_daylight_raw(
     };
     let direct_lux = (direct_sun_lux + direct_moon_lux).min(illum.horizontal_lux);
     let diffuse_lux = (illum.horizontal_lux - direct_lux).max(0.0);
-    // Modulate direct beam by `direct_cloud` and diffuse sky dome by `sky_cloud` consistently
-    // between PreExposure horizontal lux and Daylight uniforms across all four weathers.
-    let horizontal_lux = (direct_lux * direct_cloud + diffuse_lux * sky_cloud).max(1.0e-6);
+    let direct_sum = direct_sun_lux + direct_moon_lux;
+    let weighted_direct = if direct_sum > 0.0 {
+        direct_lux * (direct_sun_lux * sun_cloud + direct_moon_lux * moon_cloud) / direct_sum
+    } else {
+        0.0
+    };
+    // Modulate direct beam by `(sun_cloud, moon_cloud)` and diffuse sky dome by `sky_cloud`
+    // consistently between PreExposure horizontal lux and Daylight uniforms across all 4 weathers.
+    let horizontal_lux = (weighted_direct + diffuse_lux * sky_cloud).max(1.0e-6);
 
     let alt = solar.sun_altitude_deg;
     let sun_fade = if alt <= -3.0 { 0.0 } else { smoothstep_f32(-3.0, 1.0, alt) };
@@ -419,8 +450,8 @@ fn photometric_daylight_raw(
     let eff_dir = [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len];
 
     const DIRECT_GAIN: f32 = 1.15;
-    let sun_direct_scale = direct_cloud as f32;
-    let moon_direct_scale = direct_cloud as f32;
+    let sun_direct_scale = sun_cloud as f32;
+    let moon_direct_scale = moon_cloud as f32;
     let unpre_sun = [0, 1, 2].map(|c| {
         illum.direct_sun_uw[c] * DIRECT_GAIN * sun_fade * sun_direct_scale
             + illum.direct_moon_uw[c] * moon_fade * moon_direct_scale

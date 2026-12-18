@@ -3899,7 +3899,7 @@ impl WorldGpu {
         self.pre_exposure = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     }
 
-    fn effective_pre_exposure(&self) -> f32 {
+    pub(crate) fn effective_pre_exposure(&self) -> f32 {
         if self.pre_exposure > 0.0 && self.pre_exposure.is_finite() { self.pre_exposure } else { 1.0 }
     }
 
@@ -4203,6 +4203,7 @@ impl WorldGpu {
             swap_log: self.swap_log.take(),
             seams_on_the_snapped_edge: self.seams_on_the_snapped_edge,
             daylight: self.daylight,
+            pre_exposure: self.pre_exposure,
             hdr_linear: self.hdr_linear,
             splat_threshold_px: self.splat_threshold_px,
             splat_control_code: self.splat_control_code,

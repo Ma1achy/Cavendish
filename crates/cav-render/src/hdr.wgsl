@@ -172,15 +172,22 @@ fn hdr_srgb_decode_ch(s: f32) -> f32 {
     return pow((c + 0.055) / 1.055, 2.4);
 }
 
+fn hdr_dither_channel(v: f32, d: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    return hdr_srgb_decode_ch(hdr_srgb_encode_ch(v) + d);
+}
+
 fn hdr_dither_to_linear(linear_rgb: vec3<f32>, px: u32, py: u32) -> vec3<f32> {
     if hdr_post.dither.x >= 1.5 {
         return clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let d = hdr_dither_lsb(px, py) / 255.0;
     return vec3<f32>(
-        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.r) + d),
-        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.g) + d),
-        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.b) + d),
+        hdr_dither_channel(linear_rgb.r, d),
+        hdr_dither_channel(linear_rgb.g, d),
+        hdr_dither_channel(linear_rgb.b, d),
     );
 }
 
