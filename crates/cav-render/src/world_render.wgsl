@@ -48,6 +48,9 @@ struct World {
     // x: ground_wetness in [0, 1]; y: wet diffuse albedo factor; z: specular Fresnel strength;
     // w: 1.0 for the `DryAlbedo` failing control (`0.0` in production).
     rain: vec4<f32>,
+    // Wrapped camera origin `(origin.x % 256, origin.y % 256, origin.z, 0)` for world-locked
+    // per-vertex colour gradients (`voxel_colour.wgsl`).
+    origin_mod: vec4<f32>,
 };
 
 struct Slot {
@@ -227,7 +230,19 @@ struct MeshOut {
     // over its two triangles (`ao.wgsl`, centroid-sampled under 4x MSAA so pixel centres outside a
     // covered edge never extrapolate negative occlusion); 0 where there is none.
     @location(3) @interpolate(perspective, centroid) ao: f32,
+    // Smooth per-vertex Cube World-style colour gradient tint, bilinearly interpolated across each
+    // quad (identity `vec3(1.0)` when beauty/material colouring is inactive or unlit).
+    @location(4) @interpolate(perspective, centroid) vertex_tint: vec3<f32>,
 };
+
+fn voxel_vertex_tint(pos_rel: vec3<f32>, face: u32, level: u32) -> vec3<f32> {
+    if (w.colour.x < 0.5) || (w.params.z < 0.5) || (w.params.y >= 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let world_pos = pos_rel + w.origin_mod.xyz;
+    let detail_weight = 1.0 / (1.0 + 0.5 * f32(level));
+    return vc_gradient_tint(world_pos, axis_normal(face).z, detail_weight, 0.0);
+}
 
 fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
     let raw = slot.lo_cell.xyz + vec3<f32>(cell) * slot.lo_cell.w;
@@ -346,6 +361,7 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
         0u);
     out.brick = slot.info.z;
     out.ao = 0.0;
+    out.vertex_tint = voxel_vertex_tint(position, face, slot.info.x);
     return out;
 }
 
@@ -371,6 +387,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     out.info = vec4<u32>(0u);
     out.brick = 0u;
     out.ao = 0.0;
+    out.vertex_tint = vec3<f32>(1.0);
     if culled[lo * 5u + 1u] == 0u {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
@@ -443,6 +460,7 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         d.slot,
         splat_flag);
     out.brick = slot.info.z;
+    out.vertex_tint = voxel_vertex_tint(position, face, slot.info.x);
     return out;
 }
 
@@ -491,7 +509,7 @@ fn shade_quad(in: MeshOut) -> vec4<f32> {
     if w.params.y > 0.5 {
         base = band(level);
     } else if w.colour.x > 0.5 {
-        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local);
+        base = voxel_colour(base, material, face, level, in.info.z, in.brick, in.local) * in.vertex_tint;
     }
     let cell_m = slots[in.info.z].lo_cell.w;
     let emission = emitter_radiance(material, in.info.y);

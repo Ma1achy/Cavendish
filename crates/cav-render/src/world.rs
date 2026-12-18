@@ -2438,6 +2438,9 @@ struct WorldUniform {
     wind: [[f32; 4]; 3],
     /// Ground wetness BRDF (`rain.rs`, `TASK-S21-39`), all zero when dry or in the data look.
     rain: [f32; 4],
+    /// Wrapped camera origin `(origin.x % 256, origin.y % 256, origin.z, 0)` for world-locked
+    /// per-vertex colour gradients (`voxel_colour.wgsl`), preserving `f32` precision at any world scale.
+    origin_mod: [f32; 4],
 }
 
 /// How the seam band's shaders skip fragments outside the band (`TASK-S25-29` / `TASK-S25-48`,
@@ -7042,6 +7045,12 @@ impl WorldGpu {
             ],
             wind: [wind.wind0, wind.wind1, wind.wind2],
             rain,
+            origin_mod: [
+                camera.origin.x.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                camera.origin.y.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                camera.origin.z as f32,
+                0.0,
+            ],
         }
     }
 
