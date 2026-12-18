@@ -513,6 +513,8 @@ pub struct Shell {
     /// The engine's count of loads and the bodies' names when the locks were last kept
     /// ([`Self::keep_locks`]).
     lock_labels: (u64, Vec<String>),
+    /// The engine's generation when [`Self::keep_locks`] last ran.
+    lock_gen: Option<u64>,
     /// The selection at the last frame: a new one shows the Inspector tab.
     seen_selection: Option<Target>,
     /// What the scene tree's filter keeps: rows whose names hold it.
@@ -723,6 +725,7 @@ impl Shell {
             probe_at: None,
             locked: std::collections::BTreeSet::new(),
             lock_labels: (0, Vec::new()),
+            lock_gen: None,
             seen_selection: None,
             tree_filter: String::new(),
             tree_folded: std::collections::BTreeSet::new(),
@@ -2494,6 +2497,11 @@ impl Shell {
     /// scene's body of the same name. Run at the start of every frame, against the bodies' names
     /// at the last.
     pub fn keep_locks(&mut self) {
+        let generation = self.engine.generation();
+        if self.lock_gen == Some(generation) {
+            return;
+        }
+        self.lock_gen = Some(generation);
         let loads = self.engine.loads();
         let labels: Vec<String> = self.engine.spec().bodies.iter().map(|b| b.label.clone()).collect();
         let (seen_loads, seen) = std::mem::take(&mut self.lock_labels);

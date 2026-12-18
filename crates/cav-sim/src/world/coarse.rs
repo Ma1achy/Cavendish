@@ -15,6 +15,7 @@
 //! the pieces and the edits (patched in chunk by chunk), **not a base** (a known limit, as the old
 //! any-cover brick had it too).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cav_core::voxel::Aabb;
@@ -25,6 +26,195 @@ use cav_core::voxel::coarse::{
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 
 use super::World;
+
+/// Set of ancestor nodes `(to, ancestor)` above every drawn node in `drawn_set`, used by
+/// [`surface_neighbour_masks`] to detect refined finer neighbours in `O(1)`.
+#[must_use]
+pub fn build_has_finer_set(
+    drawn_set: &std::collections::HashSet<(u8, ChunkKey)>,
+) -> std::collections::HashSet<(u8, ChunkKey)> {
+    let mut has_finer: std::collections::HashSet<(u8, ChunkKey)> = std::collections::HashSet::default();
+    for &(level, key) in drawn_set {
+        for to in level + 1..super::clipmap::MAX_LEVELS {
+            if !has_finer.insert((to, super::clipmap::ancestor(level, key, to))) {
+                break;
+            }
+        }
+    }
+    has_finer
+}
+
+/// Computes `(coarser_27_mask, finer_27_mask, coarse_face_mask, finer_face_mask)` for a drawn smooth
+/// coarse surface brick `(level, key)` against `drawn_set` (`TASK-S25-59`, `LT-6`, `B1`).
+/// Shared by `WorldGpu` in `cav-render` and the CPU partition topology tests.
+#[must_use]
+pub fn surface_neighbour_masks<S: std::hash::BuildHasher>(
+    drawn_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    has_finer_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    level: u8,
+    key: ChunkKey,
+) -> (u32, u32, u8, u8) {
+    use cav_core::voxel::coarse::mesh::neighbour_27_bit;
+    const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+    let holder_rel = |nk: ChunkKey| -> i8 {
+        for to in level + 1..super::clipmap::MAX_LEVELS {
+            if drawn_set.contains(&(to, super::clipmap::ancestor(level, nk, to))) {
+                return 1;
+            }
+        }
+        if drawn_set.contains(&(level, nk)) {
+            return 0;
+        }
+        if has_finer_set.contains(&(level, nk)) {
+            return -1;
+        }
+        0
+    };
+    let mut coarser_27 = 0u32;
+    let mut finer_27 = 0u32;
+    for dz in -1..=1i32 {
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if (dx, dy, dz) == (0, 0, 0) {
+                    continue;
+                }
+                let nk = ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
+                match holder_rel(nk) {
+                    1 => coarser_27 |= neighbour_27_bit([dx, dy, dz]),
+                    -1 => finer_27 |= neighbour_27_bit([dx, dy, dz]),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut coarse_face = 0u8;
+    let mut finer_face = 0u8;
+    for (f, d) in AROUND.iter().enumerate() {
+        let nk = ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
+        match holder_rel(nk) {
+            1 => coarse_face |= 1u8 << f,
+            -1 if level == 1 => finer_face |= 1u8 << f,
+            _ => {}
+        }
+    }
+    (coarser_27, finer_27, coarse_face, finer_face)
+}
+
+/// Computes the 27-neighbour `L0` finer mask for a drawn `level == 1` smooth surface brick so
+/// [`SurfaceMesh::active_indices_with_pins`] emits `L1 -> L0` inward skirts across edge-diagonal
+/// `L0` boundaries as well as direct face boundaries (`0` when `level != 1`).
+#[must_use]
+pub fn l1_finer_27_mask<S: std::hash::BuildHasher>(
+    drawn_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    has_finer_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    level: u8,
+    key: ChunkKey,
+) -> u32 {
+    if level != 1 {
+        return 0;
+    }
+    use cav_core::voxel::coarse::mesh::neighbour_27_bit;
+    let mut mask = 0u32;
+    for dz in -1..=1i32 {
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if (dx, dy, dz) == (0, 0, 0) {
+                    continue;
+                }
+                let nk = ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
+                if !drawn_set.contains(&(1, nk)) && has_finer_set.contains(&(1, nk)) {
+                    mask |= neighbour_27_bit([dx, dy, dz]);
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Cached `(parent_error_cells, unlinked SurfaceMesh)` map keyed by `(level, key)`.
+pub type ParentSurfaceCache = BTreeMap<(u8, ChunkKey), Option<(f32, Arc<SurfaceMesh>)>>;
+
+/// Bounded shared memo of `level >= 1` [`CoarseBrick`]s and unlinked parent [`SurfaceMesh`]es used
+/// across worker builds of one world (`TASK-S25-59`), trimmed finest-first after each batch so peak
+/// memory stays bounded.
+#[derive(Default)]
+pub struct CoarseSurfaceMemo {
+    /// Cached `level >= 1` coarse bricks (`None` when probed/built empty).
+    pub bricks: CoarseCache,
+    /// Cached `(parent_error_cells, unlinked SurfaceMesh)` entries for parent bricks (`level >= 2`).
+    pub parent_surfaces: ParentSurfaceCache,
+}
+
+impl CoarseSurfaceMemo {
+    /// Copies cached `level >= min_level` brick `Arc`s into a worker's thread-local `CoarseCache`.
+    pub fn seed_local(&self, min_level: u8, local_bricks: &mut CoarseCache) {
+        for (&k, v) in self.bricks.range((min_level, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+            local_bricks.entry(k).or_insert_with(|| v.clone());
+        }
+    }
+
+    /// Clones cached parent `(error_cells, SurfaceMesh)` entries for `keys` into `out`.
+    pub fn seed_parents(&self, level: u8, keys: &[ChunkKey], out: &mut ParentSurfaceCache) {
+        for &pk in keys {
+            if let Some(v) = self.parent_surfaces.get(&(level, pk)) {
+                out.insert((level, pk), v.clone());
+            }
+        }
+    }
+
+    /// Merges newly built `level >= 1` coarse bricks and parent surface meshes back into the shared
+    /// memo, evicting finest-first down to `max_bricks` and `max_parents`.
+    pub fn absorb(
+        &mut self,
+        local_bricks: &CoarseCache,
+        local_parents: ParentSurfaceCache,
+        max_bricks: usize,
+        max_parents: usize,
+    ) {
+        if max_bricks == 0 {
+            self.bricks.clear();
+        } else {
+            for (&k, v) in local_bricks.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                if v.as_ref().is_none_or(|b| b.exact) {
+                    self.bricks.entry(k).or_insert_with(|| v.clone());
+                }
+            }
+            while self.bricks.len() > max_bricks {
+                self.bricks.pop_first();
+            }
+        }
+        if max_parents == 0 {
+            self.parent_surfaces.clear();
+        } else {
+            for (k, v) in local_parents {
+                self.parent_surfaces.entry(k).or_insert(v);
+            }
+            while self.parent_surfaces.len() > max_parents {
+                self.parent_surfaces.pop_first();
+            }
+        }
+    }
+
+    /// Exact heap bytes held by this memo (`PR-M2b` / `PR-M4` ledger accounting).
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        use cav_prof::memory::btreemap_heap_bytes;
+        let brick_payload: usize =
+            self.bricks.values().flatten().map(|b| 16 + size_of::<CoarseBrick>() + b.resident_bytes()).sum();
+        let parent_payload: usize = self
+            .parent_surfaces
+            .values()
+            .flatten()
+            .map(|(_, m)| 16 + size_of::<SurfaceMesh>() + m.heap_bytes())
+            .sum();
+        btreemap_heap_bytes::<(u8, ChunkKey), Option<Arc<CoarseBrick>>>(self.bricks.len())
+            + brick_payload
+            + btreemap_heap_bytes::<(u8, ChunkKey), Option<(f32, Arc<SurfaceMesh>)>>(
+                self.parent_surfaces.len(),
+            )
+            + parent_payload
+    }
+}
 
 /// How many chunks one brick's exact build may make before the rest is estimated by sampling.
 /// A level-3 brick over rolling terrain needs about 64, a level-4 one about 256 (the surface's
@@ -209,9 +399,37 @@ impl World {
         cache: &mut CoarseCache,
         mesher: &mut Mesher,
     ) -> Result<Option<SurfaceMesh>, String> {
+        Ok(self.coarse_surface_with_brick(level, key, cache, mesher)?.map(|(_, m)| m))
+    }
+
+    /// Parent brick's quantized cut error `E_cut(P)` expressed in units of `cell_k` (`child_level`'s cell
+    /// pitch): exact power-of-two ratio `to_error_units(grid, E(P)) / (Q * 2^child_level)` (`I1`).
+    #[must_use]
+    pub fn parent_error_cells(&self, child_level: u8, parent_brick: &CoarseBrick) -> f32 {
+        let err_units = super::cut::to_error_units(&self.grid, f64::from(parent_brick.error.total()));
+        let denom = (super::cut::Q as f64) * f64::from(1u32 << child_level);
+        (err_units as f64 / denom) as f32
+    }
+
+    /// Builds the unlinked smooth [`SurfaceMesh`] and centre [`CoarseBrick`] of `(level, key)` using
+    /// `fetch_brick` to retrieve the 27-brick neighbourhood (`TASK-S25-59`, `M4`).
+    ///
+    /// # Errors
+    /// Propagates any chunk/brick build error from `fetch_brick`.
+    pub fn build_unlinked_surface_with<F>(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        mesher: &mut Mesher,
+        fetch_brick: &mut F,
+    ) -> Result<Option<(Arc<CoarseBrick>, SurfaceMesh)>, String>
+    where
+        F: FnMut(u8, ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String>,
+    {
         cav_prof::span!(L2, "world.coarse_surface", u32::from(level));
-        let Some(centre) = self.coarse_brick(level, key, cache)? else { return Ok(None) };
+        let Some(centre) = fetch_brick(level, key)? else { return Ok(None) };
         let mut around: Vec<([i32; 3], Arc<CoarseBrick>)> = Vec::with_capacity(26);
+        let mut empty_neg = [false; 3];
         for dz in -1..=1i32 {
             for dy in -1..=1i32 {
                 for dx in -1..=1i32 {
@@ -220,22 +438,220 @@ impl World {
                     }
                     let k =
                         ChunkKey::new(key.x + i64::from(dx), key.y + i64::from(dy), key.z + i64::from(dz));
-                    if let Some(b) = self.coarse_brick(level, k, cache)? {
-                        around.push(([dx, dy, dz], b));
+                    match fetch_brick(level, k)? {
+                        Some(b) => around.push(([dx, dy, dz], b)),
+                        None => {
+                            if (dx, dy, dz) == (-1, 0, 0) {
+                                empty_neg[0] = true;
+                            } else if (dx, dy, dz) == (0, -1, 0) {
+                                empty_neg[1] = true;
+                            } else if (dx, dy, dz) == (0, 0, -1) {
+                                empty_neg[2] = true;
+                            }
+                        }
                     }
                 }
             }
         }
-        let mut hood = Neighbourhood::alone(&centre);
+        let mut hood = Neighbourhood::alone(&centre).with_empty_neg(empty_neg);
         for (d, b) in &around {
             hood = hood.with(*d, b);
         }
-        Ok(Some(mesher.mesh(&hood, &self.colours)))
+        let mesh = mesher.mesh(&hood, &self.colours);
+        Ok(Some((centre, mesh)))
     }
 
-    /// As [`Self::coarse_surface`] with every vertex linked to its parent's: the brick one level up that
-    /// holds this one is meshed too ([`SurfaceMesh::link_parent`]). A vertex whose parent cell holds no
-    /// surface is flagged [`cav_core::voxel::coarse::mesh::FLAG_NO_PARENT`].
+    /// Single shared implementation of parent-linked smooth coarse surface construction (`M4`), used by
+    /// both [`Self::coarse_surface_linked_cached`] and `cav-engine`'s `SharedCoarseMemo`:
+    /// links vertices across overlapping parent bricks with exact `E_cut(P) / cell_k` morph ranges (`I1`),
+    /// always fetches all 3 outer face-adjacent parent bricks so coarse open edges are stitched even when
+    /// `self` has no vertices near that face (`M6`), records staircase-corner pairs (`B1`), and builds
+    /// `L1 -> L0` matter-clamped skirts when `level == 1` (`LT-11`).
+    ///
+    /// # Errors
+    /// Propagates any chunk/brick build error from `fetch_brick` or `fetch_parent`.
+    pub fn build_linked_surface_with<FB, FP>(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        top_level: u8,
+        mesher: &mut Mesher,
+        fetch_brick: &mut FB,
+        fetch_parent: &mut FP,
+    ) -> Result<Option<(Arc<CoarseBrick>, SurfaceMesh)>, String>
+    where
+        FB: FnMut(u8, ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String>,
+        FP: FnMut(u8, ChunkKey, &mut Mesher, &mut FB) -> Result<Option<(f32, Arc<SurfaceMesh>)>, String>,
+    {
+        let (centre, mut mesh) = if level >= 2 {
+            let Some((_, unlinked)) = fetch_parent(level, key, mesher, fetch_brick)? else {
+                return Ok(None);
+            };
+            let Some(centre) = fetch_brick(level, key)? else {
+                return Ok(None);
+            };
+            (centre, (*unlinked).clone())
+        } else {
+            let Some(pair) = self.build_unlinked_surface_with(level, key, mesher, fetch_brick)? else {
+                return Ok(None);
+            };
+            pair
+        };
+        if level < top_level {
+            let c = [key.x, key.y, key.z];
+            let p_own = c.map(|v| v.div_euclid(2));
+            let rem = c.map(|v| v.rem_euclid(2));
+            let reach_shift: [bool; 3] = std::array::from_fn(|a| {
+                mesh.vertices
+                    .iter()
+                    .chain(&mesh.extra_vertices)
+                    .any(|v| if rem[a] == 0 { v.cell[a] <= 2 } else { v.cell[a] >= 29 })
+            });
+            let step = rem.map(|r| if r == 0 { -1 } else { 1 });
+            let mut pkey_set = std::collections::BTreeSet::new();
+            pkey_set.insert(ChunkKey::new(p_own[0], p_own[1], p_own[2]));
+            // Always include the 3 outer face-adjacent parent keys so `build_coarse_stitches` closes
+            // coarse open edges even when `self` has no fine vertices near that face (`M6`).
+            for axis in 0..3 {
+                let mut pk = p_own;
+                pk[axis] += step[axis];
+                pkey_set.insert(ChunkKey::new(pk[0], pk[1], pk[2]));
+            }
+            for dz in 0..=i64::from(reach_shift[2]) {
+                for dy in 0..=i64::from(reach_shift[1]) {
+                    for dx in 0..=i64::from(reach_shift[0]) {
+                        pkey_set.insert(ChunkKey::new(
+                            p_own[0] + dx * step[0],
+                            p_own[1] + dy * step[1],
+                            p_own[2] + dz * step[2],
+                        ));
+                    }
+                }
+            }
+            let p_level = level + 1;
+            let mut local_parents: BTreeMap<ChunkKey, (f32, Arc<SurfaceMesh>)> = BTreeMap::new();
+            for &pk in &pkey_set {
+                if self.reaches_brick(p_level, pk)
+                    && let Some(entry) = fetch_parent(p_level, pk, mesher, fetch_brick)?
+                {
+                    local_parents.insert(pk, entry);
+                }
+            }
+            for axis in 0..3 {
+                let side_bit = rem[axis] as usize;
+                let face_opp = 2 * axis + (1 - side_bit);
+                let (b, c_ax) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut pk = p_own;
+                pk[axis] += step[axis];
+                let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
+                let (mut near_b, mut near_c) = (reach_shift[b], reach_shift[c_ax]);
+                if let Some((_, pm)) = local_parents.get(&nbr_key) {
+                    for (j0, j1) in pm.open_face_edges(face_opp) {
+                        for j in [j0, j1] {
+                            let cv = pm.vertex_at(j);
+                            if if rem[b] == 0 { cv.cell[b] <= 1 } else { cv.cell[b] >= 30 } {
+                                near_b = true;
+                            }
+                            if if rem[c_ax] == 0 { cv.cell[c_ax] <= 1 } else { cv.cell[c_ax] >= 30 } {
+                                near_c = true;
+                            }
+                        }
+                    }
+                }
+                for db in 0..=i64::from(near_b) {
+                    for dc in 0..=i64::from(near_c) {
+                        if (db, dc) == (0, 0) {
+                            continue;
+                        }
+                        let mut epk = pk;
+                        epk[b] += db * step[b];
+                        epk[c_ax] += dc * step[c_ax];
+                        let ek = ChunkKey::new(epk[0], epk[1], epk[2]);
+                        if !local_parents.contains_key(&ek)
+                            && self.reaches_brick(p_level, ek)
+                            && let Some(entry) = fetch_parent(p_level, ek, mesher, fetch_brick)?
+                        {
+                            local_parents.insert(ek, entry);
+                        }
+                    }
+                }
+            }
+            if !local_parents.is_empty() {
+                let parent_refs: Vec<(ChunkKey, f32, Option<&SurfaceMesh>)> = local_parents
+                    .iter()
+                    .map(|(&pk, (err_cells, pm))| (pk, *err_cells, Some(pm.as_ref())))
+                    .collect();
+                mesh.link_parents_with_errors(&parent_refs);
+            }
+            for axis in 0..3 {
+                let side_bit = rem[axis] as usize;
+                let face = 2 * axis + side_bit;
+                let (b, c_ax) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut pk = p_own;
+                pk[axis] += step[axis];
+                let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
+                let coarse_nbr = local_parents.get(&nbr_key).map(|(_, pm)| pm.as_ref());
+                let mut extra_coarse: Vec<&SurfaceMesh> = Vec::with_capacity(3);
+                for db in 0..=1i64 {
+                    for dc in 0..=1i64 {
+                        if (db, dc) == (0, 0) {
+                            continue;
+                        }
+                        let mut epk = pk;
+                        epk[b] += db * step[b];
+                        epk[c_ax] += dc * step[c_ax];
+                        let ek = ChunkKey::new(epk[0], epk[1], epk[2]);
+                        if let Some((_, pm)) = local_parents.get(&ek) {
+                            extra_coarse.push(pm.as_ref());
+                        }
+                    }
+                }
+                mesh.build_coarse_stitches_with_neighbours(face, coarse_nbr, &extra_coarse);
+            }
+        }
+        if level == 1 {
+            mesh.build_finer_skirts(&centre);
+        }
+        Ok(Some((centre, mesh)))
+    }
+
+    /// As [`Self::coarse_surface`], also returning the centre [`CoarseBrick`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_surface_with_brick(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+        mesher: &mut Mesher,
+    ) -> Result<Option<(Arc<CoarseBrick>, SurfaceMesh)>, String> {
+        self.build_unlinked_surface_with(level, key, mesher, &mut |lvl, k| self.coarse_brick(lvl, k, cache))
+    }
+
+    /// The `<= 8` parent brick keys at `level + 1` covering the 26-neighbourhood of `home` and all
+    /// 3 outer octant faces of `(level, key)`.
+    #[must_use]
+    pub fn adjacent_parent_keys(key: ChunkKey) -> [ChunkKey; 8] {
+        let c = [key.x, key.y, key.z];
+        let p_own = c.map(|v| v.div_euclid(2));
+        let p_adj = [0, 1, 2].map(|a| if c[a].rem_euclid(2) == 0 { p_own[a] - 1 } else { p_own[a] + 1 });
+        let mut out = [ChunkKey::new(0, 0, 0); 8];
+        let mut i = 0;
+        for &pz in &[p_own[2], p_adj[2]] {
+            for &py in &[p_own[1], p_adj[1]] {
+                for &px in &[p_own[0], p_adj[0]] {
+                    out[i] = ChunkKey::new(px, py, pz);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// As [`Self::coarse_surface`] with every vertex linked to its parent's across the `2³` parent
+    /// neighbourhood (`TASK-S25-57`, `TASK-S25-59`), conditional `2:1` transition stitches built on
+    /// outer octant faces, and `L1 -> L0` matter-clamped inward face skirts built when `level == 1`.
     ///
     /// # Errors
     /// When a chunk cannot be made (its caps).
@@ -246,12 +662,73 @@ impl World {
         cache: &mut CoarseCache,
         mesher: &mut Mesher,
     ) -> Result<Option<SurfaceMesh>, String> {
-        let Some(mut mesh) = self.coarse_surface(level, key, cache, mesher)? else { return Ok(None) };
-        let parent_key = ChunkKey::new(key.x.div_euclid(2), key.y.div_euclid(2), key.z.div_euclid(2));
-        if let Some(parent) = self.coarse_surface(level + 1, parent_key, cache, mesher)? {
-            mesh.link_parent(&parent);
-        }
-        Ok(Some(mesh))
+        let mut parents = BTreeMap::new();
+        Ok(self.coarse_surface_linked_cached(level, key, cache, &mut parents, mesher)?.map(|(_, m)| m))
+    }
+
+    /// Cached worker entry point for [`Self::coarse_surface_linked`], delegating to
+    /// [`Self::build_linked_surface_with`] (`M4`).
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_surface_linked_cached(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+        parent_surfaces: &mut ParentSurfaceCache,
+        mesher: &mut Mesher,
+    ) -> Result<Option<(Arc<CoarseBrick>, SurfaceMesh)>, String> {
+        let top_level = super::cut::WorldCut::new(self).map_or(0, |w| super::cut::CutSource::top_level(&w));
+        let mut fetch_brick = |lvl: u8, k: ChunkKey| -> Result<Option<Arc<CoarseBrick>>, String> {
+            if let Some(hit) = cache.get(&(lvl, k)) {
+                return Ok(hit.clone());
+            }
+            let mut local_cache = CoarseCache::new();
+            if lvl == 2 {
+                for octant in 0..8i64 {
+                    let ck = ChunkKey::new(
+                        2 * k.x + (octant & 1),
+                        2 * k.y + ((octant >> 1) & 1),
+                        2 * k.z + ((octant >> 2) & 1),
+                    );
+                    if let Some(child) = cache.get(&(1, ck)) {
+                        local_cache.insert((1, ck), child.clone());
+                    }
+                }
+            }
+            let built = self.coarse_brick(lvl, k, &mut local_cache)?;
+            for (&ck, cv) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                if ck != (lvl, k) && cv.as_ref().is_none_or(|b| b.exact) {
+                    cache.entry(ck).or_insert_with(|| cv.clone());
+                }
+            }
+            cache.insert((lvl, k), built.clone());
+            Ok(built)
+        };
+        let mut fetch_parent =
+            |p_level: u8,
+             pk: ChunkKey,
+             m: &mut Mesher,
+             fb: &mut dyn FnMut(u8, ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String>|
+             -> Result<Option<(f32, Arc<SurfaceMesh>)>, String> {
+                if let Some(hit) = parent_surfaces.get(&(p_level, pk)) {
+                    return Ok(hit.clone());
+                }
+                let built = self
+                    .build_unlinked_surface_with(p_level, pk, m, &mut |l, k| fb(l, k))?
+                    .map(|(pb, sm)| (self.parent_error_cells(p_level - 1, &pb), Arc::new(sm)));
+                parent_surfaces.insert((p_level, pk), built.clone());
+                Ok(built)
+            };
+        self.build_linked_surface_with(
+            level,
+            key,
+            top_level,
+            mesher,
+            &mut fetch_brick,
+            &mut |p_level, pk, m, fb| fetch_parent(p_level, pk, m, fb),
+        )
     }
 
     /// Whether any piece, layer or edit may have matter in `boxed` (as [`Self::reaches`]) — the

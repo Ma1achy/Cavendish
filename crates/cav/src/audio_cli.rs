@@ -11,16 +11,19 @@ use std::sync::Arc;
 
 use cav_audio::{
     AcousticMaterial, AcousticWorld, AirMedium, AudioRenderer, BodyOccluder, DEFAULT_AIR_TEMPERATURE_C,
-    DEFAULT_RELATIVE_HUMIDITY_PCT, DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator,
-    HrtfInterpolation, HrtfSet, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_HRTF_FILE_BYTES,
-    MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung, SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock,
-    SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial, listener_pose_from_camera_basis,
-    material::MAX_SLAB_DENSITY_KG_M3,
+    DEFAULT_RELATIVE_HUMIDITY_PCT, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity,
+    EAR_BANDS, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS,
+    MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung, SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA,
+    SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial, VehicleEngineSpec,
+    VehicleTyreSpec, WindNoiseSpec, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
 use cav_core::voxel::Aabb;
-use cav_sim::{Poses, SceneSpec};
+use cav_sim::{
+    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, Poses, SceneSpec, SoundEmitterKind,
+    SoundEmitterSpec,
+};
 
 use crate::args::Args;
 use crate::session::Session;
@@ -442,5 +445,135 @@ fn compile_scene_sources(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Poses), 
         }
     }
 
+    let emitter_base_id = (resolved.bodies.len() as u64)
+        .saturating_add(resolved.world.as_ref().map_or(0, |w| w.pieces.len() as u64));
+    for (e_idx, emitter) in resolved.emitters.iter().enumerate() {
+        if sources.len() >= MAX_SOURCES {
+            break;
+        }
+        let src_id = SourceId(emitter_base_id.saturating_add(e_idx as u64));
+        if let Ok(src) = compile_emitter_source(src_id, emitter, &resolved.bodies) {
+            sources.push(src);
+        }
+    }
+
     Ok((sources, poses))
+}
+
+fn compile_emitter_source(
+    id: SourceId,
+    emitter: &SoundEmitterSpec,
+    bodies: &[cav_sim::BodySpec],
+) -> Result<SoundSource, String> {
+    let attachment = match &emitter.placement {
+        EmitterPlacement::World { position } => {
+            SourceAttachment::World(Pose::at(Vec3::from_array(*position)))
+        }
+        EmitterPlacement::Body { body } => {
+            let b_idx = bodies
+                .iter()
+                .position(|b| b.label == *body)
+                .ok_or_else(|| format!("emitter `{}`: unknown body `{body}`", emitter.label))?;
+            SourceAttachment::Body(b_idx as u64)
+        }
+    };
+    let directivity = match emitter.directivity {
+        EmitterDirectivity::Monopole => Directivity::Monopole,
+        EmitterDirectivity::Dipole { weight, axis } => {
+            Directivity::Dipole { weight, axis: Vec3::from_array(axis) }
+        }
+        EmitterDirectivity::Cardioid { axis } => Directivity::Cardioid { axis: Vec3::from_array(axis) },
+    };
+    let gain_law = match emitter.gain_law {
+        EmitterGainLaw::FreeField => GainLaw::FreeField,
+        EmitterGainLaw::GroundPlane => GainLaw::GroundPlane,
+    };
+    match &emitter.kind {
+        SoundEmitterKind::Tone { frequency_hz, phase_turns } => {
+            let ear_bands = emitter.band_power_w.unwrap_or_else(|| {
+                let mut bands = [0.0; EAR_BANDS];
+                bands[SoundSource::octave_band_for_hz(*frequency_hz)] = emitter.power_w;
+                bands
+            });
+            SoundSource::try_new(
+                id,
+                attachment,
+                ear_bands,
+                [0.0; INFRA_BANDS],
+                directivity,
+                gain_law,
+                Generator::Tone { frequency_hz: *frequency_hz, phase_turns: *phase_turns },
+            )
+            .map_err(|e| e.to_string())
+        }
+        SoundEmitterKind::BandNoise { seed } => {
+            let ear_bands = emitter.band_power_w.unwrap_or([emitter.power_w / (EAR_BANDS as f64); EAR_BANDS]);
+            SoundSource::try_new(
+                id,
+                attachment,
+                ear_bands,
+                [0.0; INFRA_BANDS],
+                directivity,
+                gain_law,
+                Generator::BandNoise { seed: *seed },
+            )
+            .map_err(|e| e.to_string())
+        }
+        SoundEmitterKind::Engine { rpm, cylinders, four_stroke, load, is_electric, phase_turns } => {
+            SoundSource::from_vehicle_engine(
+                id,
+                attachment,
+                &VehicleEngineSpec {
+                    rpm: *rpm,
+                    cylinders: *cylinders,
+                    four_stroke: *four_stroke,
+                    load: *load,
+                    rated_acoustic_power_w: emitter.power_w,
+                    is_electric: *is_electric,
+                    phase_turns: *phase_turns,
+                },
+            )
+            .map_err(|e| e.to_string())
+            .map(|s| s.with_radiation(directivity, gain_law))
+        }
+        SoundEmitterKind::Tyre { speed_m_s, scrub_speed_m_s, wheel_count, road_texture, seed } => {
+            SoundSource::from_vehicle_tyres(
+                id,
+                attachment,
+                &VehicleTyreSpec {
+                    speed_m_s: *speed_m_s,
+                    scrub_speed_m_s: *scrub_speed_m_s,
+                    wheel_count: *wheel_count,
+                    reference_power_w: emitter.power_w,
+                    road_texture: *road_texture,
+                    speed_exponent: DEFAULT_TYRE_SPEED_EXPONENT,
+                    seed: *seed,
+                },
+            )
+            .map_err(|e| e.to_string())
+            .map(|s| s.with_radiation(directivity, gain_law))
+        }
+        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => SoundSource::from_wind_speed(
+            id,
+            attachment,
+            &WindNoiseSpec {
+                mean_speed_m_s: *mean_speed_m_s,
+                u_star_m_s: *u_star_m_s,
+                reference_power_at_10m_s_w: emitter.power_w,
+                seed: *seed,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .map(|s| s.with_radiation(directivity, gain_law)),
+        SoundEmitterKind::Sample { .. } => SoundSource::try_new(
+            id,
+            attachment,
+            [0.0; EAR_BANDS],
+            [0.0; INFRA_BANDS],
+            directivity,
+            gain_law,
+            Generator::Silence,
+        )
+        .map_err(|e| e.to_string()),
+    }
 }

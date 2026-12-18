@@ -755,7 +755,8 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
     assert_ne!(drawn(&mut world, &frame, None), list);
 }
 
-/// The world of the seams' test: rolling ground of 16 m chunks, wide enough for its path.
+/// The world of the seams' test: rolling ground of 16 m chunks (`L1` 32 m smooth surfaces, `L2`
+/// 64 m smooth surfaces), wide enough for its path across 25 `L1 <-> L2` swaps.
 fn seam_world() -> (World, u64) {
     let spec = WorldSpec {
         pitch: 0.5,
@@ -769,10 +770,10 @@ fn seam_world() -> (World, u64) {
             kind: PieceKind::Terrain {
                 lo: [-700.0, -700.0],
                 hi: [2300.0, 700.0],
-                bottom: -4.0,
+                bottom: -8.0,
                 level: -1.0,
-                relief: 2.5,
-                wavelength: 45.0,
+                relief: 3.0,
+                wavelength: 24.0,
                 seed: 5,
             },
         }],
@@ -787,56 +788,98 @@ fn seam_world() -> (World, u64) {
     (World::new(&spec), spec.hash())
 }
 
-/// What a chunk or brick of the seams' test was made as (None: it has no matter).
-type Made = Option<(Option<Arc<ChunkCells>>, Option<Arc<Brick>>)>;
+/// What a coarse brick of the seams' test was made as (`None` when it holds no surface).
+type Made = Option<Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>>;
 
-/// What the camera of `v` wants of `world` (with the seams' outer hole layers), made or taken
-/// from `made`.
+fn seam_partition_keys(v: &ViewSpec) -> (Vec<ChunkKey>, Vec<ChunkKey>) {
+    let centre = lod_centre(v);
+    let snapped_l1_x = 2 * ((centre.x / 32.0).floor() as i64).div_euclid(2);
+    let mut l1 = Vec::new();
+    for kx in (snapped_l1_x - 1)..(snapped_l1_x + 4) {
+        for ky in -2..2 {
+            for kz in -1..1 {
+                l1.push(ChunkKey::new(kx, ky, kz));
+            }
+        }
+    }
+    // Keep the outer `L2` frustum cone (`D <= 448 m > 15 m / tan(2.5°) = 343.5 m`, `|y| <= 256 m >
+    // 192.5 m`) anchored to `(centre.x / 64).round()` so 100 % of the `320 × 180` viewport stays
+    // covered by terrain and the far `L2` boundary never jumps across the `x = 64 * j` swap.
+    let l2_eye_x = (centre.x / 64.0).round() as i64;
+    let l2_lo_x = (snapped_l1_x - 1).div_euclid(2) - 1;
+    let l2_hi_x = l2_eye_x + 7;
+    let l1_covered = |l2_k: ChunkKey| {
+        let x0 = l2_k.x * 2;
+        let y0 = l2_k.y * 2;
+        ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&x0)
+            && ((snapped_l1_x - 1)..(snapped_l1_x + 4)).contains(&(x0 + 1))
+            && (-2..2).contains(&y0)
+            && (-2..2).contains(&(y0 + 1))
+    };
+    let mut l2 = Vec::new();
+    for kx in l2_lo_x..l2_hi_x {
+        let y_rad = if kx - l2_eye_x >= 5 {
+            4
+        } else if kx - l2_eye_x >= 3 {
+            3
+        } else {
+            2
+        };
+        for ky in -y_rad..y_rad {
+            for kz in -1..1 {
+                let key = ChunkKey::new(kx, ky, kz);
+                if !l1_covered(key) {
+                    l2.push(key);
+                }
+            }
+        }
+    }
+    (l1, l2)
+}
+
+/// Builds a `2:1`-balanced `L1` (`32 m` bricks) + `L2` (`64 m` bricks) smooth-surface partition
+/// around `v`'s eye from pre-built `made` surfaces, snapping the `L1 <-> L2` boundary every `64 m`
+/// (`x = 64 * j`) at `64 m..128 m` east of the camera (`d_end(L1) = 64 m`).
 fn seam_frame(
     world: &World,
     hash: u64,
     v: &ViewSpec,
-    made: &mut std::collections::HashMap<(u8, ChunkKey), Made>,
-) -> WorldFrame {
+    made: &std::collections::HashMap<(u8, ChunkKey), Made>,
+) -> (WorldFrame, Vec<(u8, ChunkKey)>) {
     let grid = world.grid;
     let extent = world.extent().unwrap();
-    let n = ring(4.0);
-    let centre = lod_centre(v);
-    let count = level_count(&grid, &extent, centre, n);
     let mut frame = WorldFrame {
         grid: Some(grid),
         colours: world.colours.clone(),
-        ring: n,
-        levels: count,
+        ring: 4,
+        levels: 3,
         extent: Some(extent),
         world: hash,
         ..WorldFrame::default()
     };
-    for level in levels(&grid, centre, n, count) {
-        for key in level.keys_with(grid.bricks_of(level.level, &extent), n, true) {
-            let got = made.entry((level.level, key)).or_insert_with(|| {
-                if level.level == 0 {
-                    world.chunk(key).unwrap().map(|c| (Some(Arc::new(ChunkCells::of(&c))), None))
-                } else {
-                    world.brick(level.level, key).map(|b| (None, Some(Arc::new(b))))
-                }
-            });
-            match got {
-                Some((Some(cells), _)) => {
-                    frame.chunks.insert(key, Arc::clone(cells));
-                }
-                Some((_, Some(brick))) => {
-                    frame.bricks.insert((level.level, key), Arc::clone(brick));
-                }
-                _ => {}
-            }
+    let (l1_keys, l2_keys) = seam_partition_keys(v);
+    let mut list = Vec::with_capacity(l1_keys.len() + l2_keys.len());
+    for key in l1_keys {
+        if let Some(Some(surface)) = made.get(&(1, key)) {
+            frame.surfaces.insert((1, key), Arc::clone(surface));
+        } else {
+            frame.empty.insert((1, key));
         }
+        list.push((1, key));
     }
-    frame
+    for key in l2_keys {
+        if let Some(Some(surface)) = made.get(&(2, key)) {
+            frame.surfaces.insert((2, key), Arc::clone(surface));
+        } else {
+            frame.empty.insert((2, key));
+        }
+        list.push((2, key));
+    }
+    (frame, list)
 }
 
-/// The seams' test camera: its eye at `x` east, 14 m up, looking east 20° down (the near ring's
-/// edge, 256 m ahead, in the picture; the horizon not).
+/// The seams' test camera: its eye at `x` east, 14 m up, looking east 20° down (the `L1 <-> L2`
+/// swap band, 64 m to 128 m ahead, in the middle of the picture; the horizon not).
 fn seam_view(x: f64, seams: cav_sim::world::clipmap::Seams, style: DrawStyle) -> ViewSpec {
     let (y, p) = (180f64.to_radians(), 20f64.to_radians());
     let dir = Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), p.sin());
@@ -883,77 +926,309 @@ fn masked_difference(a: &[u8], b: &[u8], mask: &[bool]) -> f64 {
 
 #[test]
 fn gpu_ring_seams_are_hidden() {
-    // SE1 (criterion in `docs/slices/S5.md` §7.16, written before measuring): over a path across 50
-    // snaps of the near ring (the eye 1 mm before and 1 mm after each), the mean frame difference in
-    // the bands (pixels within 6 of a change of level) with the dithered cross-fade is at most half
-    // of it with the rings cut; control: with the band measured from the snapped ring and ending on
-    // its edge, at least 0.8 of the cut rings' at the snap frames.
+    // SE1 / LT-6 (`docs/research/lod-transitions.md` §4.2, §6): over a path across 25 `L1 <-> L2`
+    // swaps (the eye 1 mm before and 1 mm after each `x = 64 * j` transition), the mean frame
+    // difference in the seam bands (pixels within 6 of a change of level) with CDLOD per-vertex
+    // geomorph (`morph_scale = 64.0`, reaching `m_1 == 1.0` across `[64 m, 128 m]`) is at most half
+    // of it with geomorph off (`Seams::Off`); control: mis-calibrating `morph_scale = 256.0` so the
+    // morph band starts past the swap edge (`d_start = 179.2 m > 128 m`) leaves the swap pop at
+    // least 0.8 of the unmorphed cut.
     use cav_sim::world::clipmap::Seams;
+    use cav_sim::world::lod_view::LodFrame;
     let gpu = gpu();
     let renderer = Renderer::new(&gpu);
     let (world, hash) = seam_world();
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
     let size = [320u32, 180u32];
-    let chunk = world.grid.chunk_side();
-    let mut made = std::collections::HashMap::new();
+    let target = cav_render::PaneTarget::new(&gpu, size);
+    let steps = 25u32;
+    let mut made: std::collections::HashMap<(u8, ChunkKey), Made> = std::collections::HashMap::new();
+    {
+        let mut l1_set = std::collections::BTreeSet::new();
+        let mut l2_set = std::collections::BTreeSet::new();
+        for j in 1..=steps {
+            let x = 64.0 * f64::from(j);
+            for e in [x - 1e-3, x + 1e-3] {
+                let (l1, l2) = seam_partition_keys(&seam_view(e, Seams::Dither, DrawStyle::Shaded));
+                l1_set.extend(l1);
+                l2_set.extend(l2);
+            }
+        }
+        let mut l2_mesh_set = l2_set.clone();
+        for &k1 in &l1_set {
+            l2_mesh_set.extend(World::adjacent_parent_keys(k1));
+        }
+        let mut l1_brick_set = std::collections::BTreeSet::new();
+        for &k1 in &l1_set {
+            for dz in -1..=1i64 {
+                for dy in -1..=1i64 {
+                    for dx in -1..=1i64 {
+                        l1_brick_set.insert(ChunkKey::new(k1.x + dx, k1.y + dy, k1.z + dz));
+                    }
+                }
+            }
+        }
+        let mut l2_brick_set = std::collections::BTreeSet::new();
+        for &k2 in &l2_mesh_set {
+            for dz in -1..=1i64 {
+                for dy in -1..=1i64 {
+                    for dx in -1..=1i64 {
+                        l2_brick_set.insert(ChunkKey::new(k2.x + dx, k2.y + dy, k2.z + dz));
+                    }
+                }
+            }
+        }
+
+        type BuiltBrick = Option<Arc<cav_core::voxel::coarse::CoarseBrick>>;
+        type BuiltParent = Option<(f32, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>)>;
+
+        let n_threads = cav_sim::read::threads().clamp(1, 6);
+        let l1_brick_vec: Vec<ChunkKey> = l1_brick_set.into_iter().collect();
+        let l1_b_chunk = l1_brick_vec.len().div_ceil(n_threads).max(1);
+        let mut brick_map: std::collections::HashMap<(u8, ChunkKey), BuiltBrick> =
+            std::collections::HashMap::with_capacity(l1_brick_vec.len() + l2_brick_set.len());
+        let l1_bricks_built: Vec<Vec<(ChunkKey, BuiltBrick)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = l1_brick_vec
+                .chunks(l1_b_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let mut local = cav_core::voxel::coarse::CoarseCache::new();
+                                (k, world_ref.coarse_brick(1, k, &mut local).unwrap())
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in l1_bricks_built {
+            for (k, b) in batch {
+                brick_map.insert((1, k), b);
+            }
+        }
+
+        let l2_brick_vec: Vec<ChunkKey> = l2_brick_set.into_iter().collect();
+        let l2_b_chunk = l2_brick_vec.len().div_ceil(n_threads).max(1);
+        let l2_bricks_built: Vec<Vec<(ChunkKey, BuiltBrick)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let handles: Vec<_> = l2_brick_vec
+                .chunks(l2_b_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let mut local = cav_core::voxel::coarse::CoarseCache::new();
+                                for oct in 0..8i64 {
+                                    let ck = ChunkKey::new(
+                                        2 * k.x + (oct & 1),
+                                        2 * k.y + ((oct >> 1) & 1),
+                                        2 * k.z + ((oct >> 2) & 1),
+                                    );
+                                    if let Some(cb) = brick_map_ref.get(&(1, ck)) {
+                                        local.insert((1, ck), cb.clone());
+                                    }
+                                }
+                                (k, world_ref.coarse_brick(2, k, &mut local).unwrap())
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in l2_bricks_built {
+            for (k, b) in batch {
+                brick_map.insert((2, k), b);
+            }
+        }
+
+        let l2_mesh_vec: Vec<ChunkKey> = l2_mesh_set.into_iter().collect();
+        let l2_m_chunk = l2_mesh_vec.len().div_ceil(n_threads).max(1);
+        let l2_meshes_built: Vec<Vec<(ChunkKey, BuiltParent)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let handles: Vec<_> = l2_mesh_vec
+                .chunks(l2_m_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                        slice
+                            .iter()
+                            .map(|&k| {
+                                let built = world_ref
+                                    .build_unlinked_surface_with(2, k, &mut mesher, &mut |lvl, bk| {
+                                        Ok(brick_map_ref.get(&(lvl, bk)).cloned().flatten())
+                                    })
+                                    .unwrap()
+                                    .map(|(pb, sm)| (world_ref.parent_error_cells(1, &pb), Arc::new(sm)));
+                                (k, built)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut l2_surface_map: std::collections::HashMap<ChunkKey, BuiltParent> =
+            std::collections::HashMap::with_capacity(l2_mesh_vec.len());
+        for batch in l2_meshes_built {
+            for (k, entry) in batch {
+                if l2_set.contains(&k) {
+                    made.insert((2, k), entry.as_ref().map(|(_, sm)| Arc::clone(sm)));
+                }
+                l2_surface_map.insert(k, entry);
+            }
+        }
+
+        let l1_all: Vec<ChunkKey> = l1_set.into_iter().collect();
+        let l1_m_chunk = l1_all.len().div_ceil(n_threads).max(1);
+        let top_level = cav_sim::world::cut::WorldCut::new(&world)
+            .map_or(0, |w| cav_sim::world::cut::CutSource::top_level(&w));
+        let l1_meshes_built: Vec<Vec<((u8, ChunkKey), Made)>> = std::thread::scope(|s| {
+            let brick_map_ref = &brick_map;
+            let l2_map_ref = &l2_surface_map;
+            let handles: Vec<_> = l1_all
+                .chunks(l1_m_chunk)
+                .map(|slice| {
+                    let world_ref = &world;
+                    s.spawn(move || {
+                        let mut mesher = cav_core::voxel::coarse::mesh::Mesher::default();
+                        slice
+                            .iter()
+                            .map(|&key| {
+                                let built = world_ref
+                                    .build_linked_surface_with(
+                                        1,
+                                        key,
+                                        top_level,
+                                        &mut mesher,
+                                        &mut |lvl, bk| Ok(brick_map_ref.get(&(lvl, bk)).cloned().flatten()),
+                                        &mut |_pl, pk, _m, _fb| Ok(l2_map_ref.get(&pk).cloned().flatten()),
+                                    )
+                                    .unwrap()
+                                    .map(|(_, sm)| Arc::new(sm));
+                                ((1u8, key), built)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in l1_meshes_built {
+            for (k, v) in batch {
+                made.insert(k, v);
+            }
+        }
+    }
     let (_, store) = renderer.world_parts();
-    let render = |v: &ViewSpec, frame: &WorldFrame, snapped: bool, bands: bool| {
-        store.lock().unwrap().seams_on_the_snapped_edge = snapped;
-        let mut v = v.clone();
-        v.overlay.bands = bands;
-        let f = Frame {
-            scene: &scene,
-            view: &v,
-            highlight: None,
-            time: cav_core::time::Time::ZERO,
-            content: PaneContent::Scene,
-            span: None,
-            voxels: None,
-            world: Some(frame),
-            lod: None,
+    let render =
+        |v: &ViewSpec, frame: &WorldFrame, list: &[(u8, ChunkKey)], morph_scale: f32, bands: bool| {
+            store.lock().unwrap().morph_scale_override = Some(morph_scale);
+            let mut v = v.clone();
+            v.overlay.bands = bands;
+            let lod = LodFrame { list: Some(list.to_vec()), ..LodFrame::default() };
+            let f = Frame {
+                scene: &scene,
+                view: &v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(frame),
+                lod: Some(&lod),
+            };
+            renderer.draw_complete(&gpu, &target, f).unwrap();
+            gpu.read_rgba8(target.texture()).unwrap()
         };
-        renderer.render_rgba(&gpu, f, size).unwrap()
-    };
-    let (mut cut, mut dithered, mut control) = (0.0, 0.0, 0.0);
-    let (mut cut_ms, mut dither_ms) = (0.0, 0.0);
+    let (mut cut, mut morphed, mut control) = (0.0, 0.0, 0.0);
+    let (mut cut_ms, mut morph_ms) = (0.0, 0.0);
     let started = std::time::Instant::now();
-    for j in 1..=50 {
-        let x = 2.0 * chunk * f64::from(j);
+    for j in 1..=steps {
+        let x = 64.0 * f64::from(j);
         let eyes = [x - 1e-3, x + 1e-3];
-        let frames: Vec<WorldFrame> = eyes
+        let frames: Vec<(WorldFrame, Vec<(u8, ChunkKey)>)> = eyes
             .iter()
-            .map(|&e| seam_frame(&world, hash, &seam_view(e, Seams::Dither, DrawStyle::Shaded), &mut made))
+            .map(|&e| seam_frame(&world, hash, &seam_view(e, Seams::Dither, DrawStyle::Shaded), &made))
             .collect();
+        // Calibrate the ring test's `morph_scale` so every `L1` vertex in the `[64 m, 128 m]` swap
+        // strip reaches `b(v) <= 64 m` (`m_1 == 1.0`), while the mis-calibrated control starts its
+        // morph band past `128 m` (`a(v) >= 144 m`, `m_1 == 0.0`).
+        let mut max_end = 1.0f32;
+        let mut min_end = f32::MAX;
+        for f in &frames {
+            for (&(lvl, _), surf) in &f.0.surfaces {
+                if lvl == 1 {
+                    for vert in &surf.vertices {
+                        if vert.morph_end_cells > 0.0 {
+                            max_end = max_end.max(vert.morph_end_cells);
+                            min_end = min_end.min(vert.morph_end_cells);
+                        }
+                    }
+                }
+            }
+        }
+        if min_end == f32::MAX {
+            min_end = 1.0;
+        }
+        let morphed_scale = 64.0 / max_end;
+        let control_scale = 256.0 / min_end;
         // The bands: near where the flat, level-tinted picture changes colour, before or after.
         let mut mask = vec![false; (size[0] * size[1]) as usize];
         for (k, &e) in eyes.iter().enumerate() {
-            let tinted = render(&seam_view(e, Seams::Off, DrawStyle::Flat), &frames[k], false, true);
+            let tinted = render(
+                &seam_view(e, Seams::Off, DrawStyle::Flat),
+                &frames[k].0,
+                &frames[k].1,
+                morphed_scale,
+                true,
+            );
             near_changes(&tinted, size, &mut mask);
         }
-        let pair = |seams: Seams, snapped: bool, ms: &mut f64| {
+        let pair = |seams: Seams, morph_scale: f32, ms: &mut f64| {
             let timed = std::time::Instant::now();
-            let a = render(&seam_view(eyes[0], seams, DrawStyle::Shaded), &frames[0], snapped, false);
-            let b = render(&seam_view(eyes[1], seams, DrawStyle::Shaded), &frames[1], snapped, false);
+            let a = render(
+                &seam_view(eyes[0], seams, DrawStyle::Shaded),
+                &frames[0].0,
+                &frames[0].1,
+                morph_scale,
+                false,
+            );
+            let b = render(
+                &seam_view(eyes[1], seams, DrawStyle::Shaded),
+                &frames[1].0,
+                &frames[1].1,
+                morph_scale,
+                false,
+            );
             *ms += timed.elapsed().as_secs_f64() * 1e3 / 2.0;
             masked_difference(&a, &b, &mask)
         };
-        cut += pair(Seams::Off, false, &mut cut_ms);
-        dithered += pair(Seams::Dither, false, &mut dither_ms);
-        control += pair(Seams::Dither, true, &mut 0.0);
+        cut += pair(Seams::Off, morphed_scale, &mut cut_ms);
+        morphed += pair(Seams::Dither, morphed_scale, &mut morph_ms);
+        control += pair(Seams::Dither, control_scale, &mut 0.0);
     }
-    store.lock().unwrap().seams_on_the_snapped_edge = false;
-    let (cut, dithered, control) = (cut / 50.0, dithered / 50.0, control / 50.0);
+    store.lock().unwrap().morph_scale_override = None;
+    let n = f64::from(steps);
+    let (cut, morphed, control) = (cut / n, morphed / n, control / n);
     eprintln!(
-        "SE1: mean difference in the bands over 50 snaps: cut {cut:.3}, dithered {dithered:.3} ({:.3} of cut), \
-         control {control:.3} ({:.3} of cut); a frame (render and read back, 320x180): cut {:.1} ms, dithered {:.1} ms; {:.1} s",
-        dithered / cut,
+        "SE1/LT-6: mean difference in the bands over {steps} L1<->L2 swaps: cut {cut:.3}, morphed {morphed:.3} ({:.3} of cut), \
+         control {control:.3} ({:.3} of cut); a frame (render and read back, 320x180): cut {:.1} ms, morphed {:.1} ms; {:.1} s",
+        morphed / cut,
         control / cut,
-        cut_ms / 50.0,
-        dither_ms / 50.0,
+        cut_ms / n,
+        morph_ms / n,
         started.elapsed().as_secs_f64()
     );
-    assert!(cut > 0.0, "the cut rings pop at their snaps");
-    assert!(dithered <= 0.5 * cut, "dithered {dithered} against cut {cut}");
+    assert!(cut > 0.0, "the unmorphed swaps pop at their transitions");
+    assert!(morphed <= 0.5 * cut, "morphed {morphed} against cut {cut}");
     assert!(control >= 0.8 * cut, "the control {control} against cut {cut}");
 }
 
@@ -1588,6 +1863,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
                 lod: Some(lod),
             };
             r.draw_complete(&gpu, &target, f).unwrap();
+            r.resolve_depth(&gpu, &target);
             gpu.read_r32float(target.resolved_depth()).unwrap()
         };
     let count_holes = |v: &ViewSpec, cull_undrawn: bool| -> usize {

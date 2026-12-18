@@ -578,7 +578,11 @@ fn gpu_lt7_stress_flights_with_the_streaming_finished() {
 /// wobbled dive re-coarsens / re-enters as snapped clipmap boxes shift under the 4 m lateral sway.
 #[test]
 fn gpu_lt7_current_clipmap_build_control() {
-    let spec = cut_scene("town");
+    // `Level 0`'s snapped clipmap ring at `error_px = 4.0` (`22 * 3.2 m = ±70.4 m`) needs terrain
+    // extending past `70.4 m` (`75 m` half-width) so the ±4 m lateral sway shifts the snapped
+    // 2-brick (`6.4 m`) ring boundary back and forth across resident ground chunks.
+    let whole = cav_sim::load("town").expect("a dev scene");
+    let spec = cav_sim::dev::cut_down(&whole, 75.0);
     let gpu = Gpu::new().expect("a GPU");
     let mut cfg = Config::handover(Streamed::AtPageRate);
     cfg.use_cut = false;

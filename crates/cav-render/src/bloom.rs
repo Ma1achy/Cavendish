@@ -1846,6 +1846,55 @@ pub(crate) fn next_bloom_source_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Debug, Default)]
+struct BloomUniformKey {
+    weights_bits: Vec<u32>,
+    filter: Option<BloomFilter>,
+    prefilter: bool,
+    control: Option<BloomControl>,
+    full_res_output: bool,
+}
+
+impl BloomUniformKey {
+    fn matches(
+        &self,
+        weights: &[f32],
+        filter: BloomFilter,
+        prefilter: bool,
+        control: BloomControl,
+        full_res_output: bool,
+    ) -> bool {
+        self.filter == Some(filter)
+            && self.prefilter == prefilter
+            && self.control == Some(control)
+            && self.full_res_output == full_res_output
+            && self.weights_bits.len() == weights.len()
+            && self.weights_bits.iter().zip(weights).all(|(&a, &b)| a == b.to_bits())
+    }
+
+    fn update(
+        &mut self,
+        weights: &[f32],
+        filter: BloomFilter,
+        prefilter: bool,
+        control: BloomControl,
+        full_res_output: bool,
+    ) {
+        self.weights_bits.clear();
+        self.weights_bits.extend(weights.iter().map(|w| w.to_bits()));
+        self.filter = Some(filter);
+        self.prefilter = prefilter;
+        self.control = Some(control);
+        self.full_res_output = full_res_output;
+    }
+}
+
+#[derive(Debug, Default)]
+struct BloomUniformCache {
+    staged: Vec<u8>,
+    last_key: BloomUniformKey,
+}
+
 /// Compiled `Rgba16Float` downsample and RNE shader-combined `3×3` tent-upsample pipelines plus a
 /// persistent dynamic-offset uniform buffer (`16` aligned slots, `0` per-frame buffer allocations).
 #[derive(Debug)]
@@ -1862,6 +1911,7 @@ pub struct BloomPipelines {
     dualk_up_full_pipeline: wgpu::RenderPipeline,
     uniform: TrackedBuffer,
     uniform_stride: u32,
+    uniform_cache: Mutex<BloomUniformCache>,
 }
 
 impl BloomPipelines {
@@ -1994,6 +2044,7 @@ impl BloomPipelines {
             dualk_up_full_pipeline,
             uniform,
             uniform_stride,
+            uniform_cache: Mutex::new(BloomUniformCache::default()),
         }
     }
 
@@ -2081,32 +2132,51 @@ impl BloomPipelines {
 
         let stride = self.uniform_stride as usize;
         let upload_len = (total_passes - 1) * stride + size_of::<BloomPassUniform>();
-        let mut staged = vec![0u8; upload_len];
-        let ctrl_code = control.shader_code();
-        let thr = if prefilter { 0.0 } else { control.threshold_value() };
+        let has_full_res = full_res_output.is_some();
+        let bytes_uploaded = {
+            let mut cache = self.uniform_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.last_key.matches(weights, filter, prefilter, control, has_full_res) {
+                0
+            } else {
+                cache.staged.resize(upload_len, 0);
+                cache.staged[..upload_len].fill(0);
+                let ctrl_code = control.shader_code();
+                let thr = if prefilter { 0.0 } else { control.threshold_value() };
 
-        let mut write_slot = |slot: usize, params: [f32; 4]| {
-            let u = BloomPassUniform { params };
-            let off = slot * stride;
-            staged[off..off + size_of::<BloomPassUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+                let write_slot = |staged: &mut [u8], slot: usize, params: [f32; 4]| {
+                    let u = BloomPassUniform { params };
+                    let off = slot * stride;
+                    staged[off..off + size_of::<BloomPassUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+                };
+
+                if prefilter {
+                    write_slot(&mut cache.staged, 0, [1.0, 0.0, ctrl_code, 0.0]);
+                    write_slot(&mut cache.staged, 1, [1.0, 0.0, ctrl_code, 0.0]);
+                }
+                for k in 0..levels {
+                    write_slot(
+                        &mut cache.staged,
+                        pre_passes + k,
+                        [1.0, if k == 0 { 1.0 } else { 0.0 }, ctrl_code, thr],
+                    );
+                }
+                for (step, k) in (0..(levels - 1)).rev().enumerate() {
+                    let src_scale = if step == 0 { eff_w(levels - 1) } else { 1.0 };
+                    let dst_weight = eff_w(k);
+                    write_slot(
+                        &mut cache.staged,
+                        pre_passes + levels + step,
+                        [src_scale, dst_weight, ctrl_code, 1.0],
+                    );
+                }
+                if has_full_res {
+                    write_slot(&mut cache.staged, pre_passes + 2 * levels - 1, [1.0, 0.0, ctrl_code, 0.0]);
+                }
+                tracked::write_buffer(gpu, &self.uniform, 0, &cache.staged[..upload_len]);
+                cache.last_key.update(weights, filter, prefilter, control, has_full_res);
+                upload_len as u64
+            }
         };
-
-        if prefilter {
-            write_slot(0, [1.0, 0.0, ctrl_code, 0.0]);
-            write_slot(1, [1.0, 0.0, ctrl_code, 0.0]);
-        }
-        for k in 0..levels {
-            write_slot(pre_passes + k, [1.0, if k == 0 { 1.0 } else { 0.0 }, ctrl_code, thr]);
-        }
-        for (step, k) in (0..(levels - 1)).rev().enumerate() {
-            let src_scale = if step == 0 { eff_w(levels - 1) } else { 1.0 };
-            let dst_weight = eff_w(k);
-            write_slot(pre_passes + levels + step, [src_scale, dst_weight, ctrl_code, 1.0]);
-        }
-        if full_res_output.is_some() {
-            write_slot(pre_passes + 2 * levels - 1, [1.0, 0.0, ctrl_code, 0.0]);
-        }
-        tracked::write_buffer(gpu, &self.uniform, 0, &staged);
 
         let input_bg = &pyramid.input_bind_group.as_ref().expect("bound above").1;
         if prefilter {
@@ -2223,7 +2293,7 @@ impl BloomPipelines {
         }
 
         let count = total_passes as u64;
-        (count, count, upload_len as u64)
+        (count, count, bytes_uploaded)
     }
 
     /// Uploads a linear RGB `input` image (`size = [width, height]`) to a temporary tracked
