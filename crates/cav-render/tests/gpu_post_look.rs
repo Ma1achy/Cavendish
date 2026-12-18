@@ -313,6 +313,7 @@ fn gpu_t_look1c_same_look_at_720p_and_1440p_preserves_pane_height_bloom_radii() 
                 ..BloomSpec::beauty()
             },
             quality: PostQuality::Standard,
+            ..PostSpec::default()
         }),
         ..LookSpec::data()
     });

@@ -443,6 +443,7 @@ struct HdrGpuState {
     emitter_splat_state: crate::emitter_splat::EmitterSplatState,
     sky_disc_splat: crate::sky::SkyDiscSplatPipelines,
     sky_disc_splat_state: crate::sky::SkyDiscSplatState,
+    auto_exposure: Option<crate::auto_exposure::AutoExposureGpu>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +558,16 @@ pub struct Renderer {
     hdr_gpu: std::sync::Mutex<Option<HdrGpuState>>,
     /// Test-only fault and control knob for the `< 6 px` emitter splat rule (`TASK-S21-20`).
     splat_control: std::sync::Mutex<crate::emitter_splat::SplatControl>,
+    /// Test-only control for deterministic vs temporal 8-bit sRGB dither (`TASK-S21-40`, `DAY-3`).
+    dither_control: std::sync::Mutex<cav_core::photometry::DitherControl>,
+    /// Test-only control for auto-exposure percentile rejection vs geometric mean (`TASK-S21-40`, `DAY-2`).
+    auto_exposure_control: std::sync::Mutex<cav_core::photometry::AutoExposureControl>,
+    /// Optional workgroup-count override for `cs_luminance_histogram` invariance tests (`1` vs `6`).
+    auto_exposure_workgroups: std::sync::Mutex<Option<u32>>,
+    /// Test-only control for sky-state pre-exposure (`TASK-S21-40`, `DAY-1`).
+    pre_exposure_control: std::sync::Mutex<cav_core::photometry::PreExposureControl>,
+    /// Monotonic frame index fed solely to `DitherControl::Temporal` (`DAY-3` failing control).
+    hdr_frame_counter: std::sync::atomic::AtomicU32,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
     post_note: std::sync::Mutex<Option<String>>,
     /// Volumetric haze medium parameters (`TASK-S21-23`).
@@ -744,6 +755,13 @@ impl Renderer {
             post_cap_state: std::sync::Mutex::new(crate::hdr::PostCapState::default()),
             hdr_gpu: std::sync::Mutex::new(None),
             splat_control: std::sync::Mutex::new(crate::emitter_splat::SplatControl::None),
+            dither_control: std::sync::Mutex::new(cav_core::photometry::DitherControl::FixedSpatial),
+            auto_exposure_control: std::sync::Mutex::new(
+                cav_core::photometry::AutoExposureControl::Percentile50To95,
+            ),
+            auto_exposure_workgroups: std::sync::Mutex::new(None),
+            pre_exposure_control: std::sync::Mutex::new(cav_core::photometry::PreExposureControl::Enabled),
+            hdr_frame_counter: std::sync::atomic::AtomicU32::new(0),
             post_note: std::sync::Mutex::new(None),
             haze_params: std::sync::Mutex::new(crate::haze::HazeParams::default()),
             haze_caps: std::sync::Mutex::new(crate::haze::HazeCaps::desktop()),
@@ -814,6 +832,7 @@ impl Renderer {
                 self.depth_format,
             ),
             sky_disc_splat_state: crate::sky::SkyDiscSplatState::new(),
+            auto_exposure: None,
         }
     }
 
@@ -900,6 +919,54 @@ impl Renderer {
     /// Sets the `< 6 px` emitter splat rule control mode (`TASK-S21-20`, `T-BLM5` / `T-BLM5b`).
     pub fn set_splat_control(&self, control: crate::emitter_splat::SplatControl) {
         *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Sets the 8-bit sRGB dither mode (`TASK-S21-40`, `DAY-3`).
+    pub fn set_dither_control(&self, control: cav_core::photometry::DitherControl) {
+        *self.dither_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Active 8-bit sRGB dither mode.
+    #[must_use]
+    pub fn dither_control(&self) -> cav_core::photometry::DitherControl {
+        *self.dither_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the auto-exposure luminance histogram reduction mode (`TASK-S21-40`, `DAY-2`).
+    pub fn set_auto_exposure_control(&self, control: cav_core::photometry::AutoExposureControl) {
+        *self.auto_exposure_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Overrides the histogram pass workgroup count (`Some(1)` vs `Some(6)` for determinism tests).
+    pub fn set_auto_exposure_workgroups(&self, workgroups: Option<u32>) {
+        *self.auto_exposure_workgroups.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = workgroups;
+    }
+
+    /// Sets the sky-state pre-exposure toggle (`TASK-S21-40`, `DAY-1`).
+    pub fn set_pre_exposure_control(&self, control: cav_core::photometry::PreExposureControl) {
+        *self.pre_exposure_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Drops lazily allocated auto-exposure GPU buffers and resets temporal history (`0 B` live).
+    pub fn reset_auto_exposure(&self) {
+        if let Some(state) = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            state.auto_exposure = None;
+        }
+    }
+
+    /// Reads back the latest GPU auto-exposure histogram and metered `EV_auto` (`TASK-S21-40`,
+    /// tests only; waits for the GPU).
+    ///
+    /// # Errors
+    /// When GPU read-back or buffer mapping fails.
+    pub fn read_auto_exposure(
+        &self,
+        gpu: &Gpu,
+    ) -> Result<Option<crate::auto_exposure::AutoExposureReadback>, String> {
+        let guard = self.hdr_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_ref() else { return Ok(None) };
+        let Some(ae) = state.auto_exposure.as_ref() else { return Ok(None) };
+        ae.readback(gpu, state.hdr.auto_exposure_out()).map(Some)
     }
 
     /// Restores the physical `< 6 px` emitter splat rule (`SplatControl::None`).
@@ -1143,7 +1210,7 @@ impl Renderer {
         let resolved_look = crate::look::ResolvedLook::of(&world_view);
 
         let mut cap_note: Option<String> = None;
-        let post = if let Some(demanded) = explicit_hdr {
+        let mut post = if let Some(demanded) = explicit_hdr {
             demanded
         } else if let Some(override_post) =
             *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1164,6 +1231,9 @@ impl Renderer {
         } else {
             crate::hdr::HdrPost::OFF
         };
+        post.dither_control = *self.dither_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        post.auto_exposure_control =
+            *self.auto_exposure_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if cap_note.is_some() && !effective_look.is_data_layers() && frame.view.style == DrawStyle::Shaded {
             *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cap_note;
         }
@@ -1197,6 +1267,10 @@ impl Renderer {
             }
         };
 
+        let pre_ctrl = *self.pre_exposure_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if use_hdr_route {
+            post.frame_index = self.hdr_frame_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let splat_ctrl = *self.splat_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         world.hdr_linear = use_hdr_route;
@@ -1218,7 +1292,37 @@ impl Renderer {
                     }
                 })
                 .unwrap_or(sg.sky.atmosphere);
-            world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
+            if use_hdr_route {
+                let (daylight, pre) = crate::daylight::Daylight::from_solar_photometric(
+                    &solar,
+                    &solar_atm,
+                    10.0,
+                    resolved_look.weather.as_ref(),
+                    &sg.sky.night_sky,
+                    sg.sky.photometry,
+                    pre_ctrl,
+                );
+                world.daylight = daylight;
+                world.set_pre_exposure(pre.scale());
+                sg.sky.exposure_scale = pre.scale();
+                let ev_stops = post.exposure.ev.log2().clamp(
+                    *cav_core::photometry::EXPOSURE_EV_RANGE.start(),
+                    *cav_core::photometry::EXPOSURE_EV_RANGE.end(),
+                );
+                let night_tone = if post.exposure.night >= 0.5 {
+                    cav_core::photometry::NightTone::BlueShift
+                } else {
+                    cav_core::photometry::NightTone::Off
+                };
+                if let Ok(expo_u) =
+                    crate::exposure::ExposureUniform::new(pre, ev_stops, sg.sky.photometry, night_tone)
+                {
+                    post.exposure = expo_u;
+                }
+            } else {
+                world.daylight = crate::daylight::Daylight::from_solar(&solar, &solar_atm);
+                world.set_pre_exposure(1.0);
+            }
             if solar.moon_enabled {
                 sg.sky.moon = crate::sky::MoonDisc {
                     enabled: true,
@@ -1232,6 +1336,8 @@ impl Renderer {
             } else {
                 sg.sky.moon.enabled = false;
             }
+        } else {
+            world.set_pre_exposure(1.0);
         }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (camera, things, draw, rig_draw) = {
@@ -1981,10 +2087,12 @@ impl Renderer {
                     haze_plan.max_cores as usize,
                 );
                 let core_radius_m = haze_params.core_radius_cells.max(0.0) * world_gpu.haze_cell0_m();
+                let mut scaled_params = *haze_params;
+                scaled_params.sigma_s *= clouds_exposure;
                 let uniform = crate::haze::HazeUniform::of(
                     camera,
                     target.size,
-                    haze_params,
+                    &scaled_params,
                     core_radius_m,
                     haze_plan.steps,
                     cores.len() as u32,
@@ -2095,6 +2203,10 @@ impl Renderer {
                             hdr_depth_view: &target.depth,
                         })
                     });
+                    let wg_override = *self
+                        .auto_exposure_workgroups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.hdr.encode(
                         gpu,
                         &mut encoder,
@@ -2102,6 +2214,8 @@ impl Renderer {
                         target.size,
                         &mut state.resolve_scratch,
                         &mut state.bloom_pyramid,
+                        &mut state.auto_exposure,
+                        wg_override,
                         &target.colour_view,
                         &post,
                         splat,

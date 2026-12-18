@@ -33,6 +33,13 @@
 //!   the file; the control edits one); the GPU test (`tests/gpu_daylight.rs`) holds the picture
 //!   to this file's arithmetic.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cav_core::atmosphere::{Atmosphere, MultiScatteringLut, SkyHemisphericalIlluminance, TransmittanceLut};
+use cav_core::photometry::{Photometry, PreExposure, PreExposureControl};
+use cav_core::sky::NightSky;
+
 /// The knee of the tone curve: below it the curve is the identity less [`TONE_OFFSET`]. 0.8 less
 /// the offset, as the Khronos reference has it.
 pub const TONE_KNEE: f32 = 0.8 - 0.04;
@@ -219,6 +226,235 @@ impl Daylight {
 
         Self { sun_direction, sun_colour, sky, ground, horizon, fog_density: 0.0 }
     }
+
+    /// Physical photometric daylight paired with its sky-state [`PreExposure`]
+    /// (`TASK-S21-40`, `atmosphere.md` §§2.3, 8.1): computes un-pre-exposed solar, lunar, sky-diffuse,
+    /// and night-sky irradiance through `atm` (with optional [`cav_sim::weather::WeatherSpec`] cloud
+    /// attenuation), derives `PreExposure` from the weather-aware horizontal lux, and scales
+    /// `(sun_colour, sky, ground, horizon)` before uniform upload.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_solar_photometric(
+        solar: &cav_sim::look::SolarSpec,
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        weather: Option<&cav_sim::weather::WeatherSpec>,
+        night_sky: &NightSky,
+        photometry: Photometry,
+        pre_exposure_control: PreExposureControl,
+    ) -> (Self, PreExposure) {
+        photometric_daylight_state(
+            solar,
+            atm,
+            observer_height_m,
+            weather,
+            night_sky,
+            photometry,
+            pre_exposure_control,
+        )
+    }
+
+    /// Un-pre-exposed clear-sky solar-zenith (`90°` solar altitude, `Atmosphere::clear_50km()` / `atm`)
+    /// horizontal illuminant `[R, G, B]` divided out by [`cav_sim::look::WhiteBalanceSpec::SunZenith`]
+    /// (`TASK-S21-40`, `atmosphere.md` §2.4).
+    #[must_use]
+    pub fn noon_zenith_illuminant(atm: &Atmosphere) -> [f32; 3] {
+        if *atm == Atmosphere::clear_50km() {
+            static CLEAR_NOON: OnceLock<[f32; 3]> = OnceLock::new();
+            return *CLEAR_NOON.get_or_init(|| compute_noon_zenith_illuminant(atm));
+        }
+        compute_noon_zenith_illuminant(atm)
+    }
+
+    /// Luminance-preserving diagonal white-balance multiplier sending
+    /// [`Self::noon_zenith_illuminant`] to neutral grey (`WhiteBalanceSpec::SunZenith`).
+    #[must_use]
+    pub fn sun_zenith_white_balance(atm: &Atmosphere) -> [f32; 3] {
+        cav_core::photometry::sun_zenith_white_balance(Self::noon_zenith_illuminant(atm))
+    }
+}
+
+type AtmoLutPair = (Atmosphere, Arc<(TransmittanceLut, MultiScatteringLut)>);
+
+fn cached_atmo_luts(atm: &Atmosphere) -> Arc<(TransmittanceLut, MultiScatteringLut)> {
+    static CACHE: OnceLock<Mutex<VecDeque<AtmoLutPair>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)));
+    if let Ok(guard) = cache.lock() {
+        for (k, pair) in guard.iter() {
+            if k == atm {
+                return Arc::clone(pair);
+            }
+        }
+    }
+    let trans = TransmittanceLut::build(atm);
+    let ms = MultiScatteringLut::build(atm, &trans);
+    let pair = Arc::new((trans, ms));
+    if let Ok(mut guard) = cache.lock() {
+        for (k, existing) in guard.iter() {
+            if k == atm {
+                return Arc::clone(existing);
+            }
+        }
+        if guard.len() >= 8 {
+            guard.pop_front();
+        }
+        guard.push_back((*atm, Arc::clone(&pair)));
+    }
+    pair
+}
+
+fn moon_irr_from_solar(solar: &cav_sim::look::SolarSpec) -> ([f32; 3], [f32; 3]) {
+    if !solar.moon_enabled {
+        return ([0.0, 0.0, -1.0], [0.0; 3]);
+    }
+    let dir = solar_direction(solar.moon_altitude_deg, solar.moon_azimuth_deg);
+    let disc = crate::sky::MoonDisc {
+        enabled: true,
+        direction: dir,
+        elongation_rad: solar_moon_elongation_rad(solar.moon_phase_deg),
+        ..crate::sky::MoonDisc::OFF
+    };
+    (dir, disc.atmosphere_irradiance_over_sun())
+}
+
+/// Computes `(sky_cloud_transmittance, direct_cloud_transmittance)` from optional `WeatherSpec`.
+fn weather_cloud_factors(weather: Option<&cav_sim::weather::WeatherSpec>) -> (f64, f64) {
+    let Some(w) = weather else {
+        return (1.0, 1.0);
+    };
+    let cloud = w.to_cloud_spec();
+    let cov = cloud.coverage.clamp(0.0, 1.0);
+    if cov <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let p = cloud.cloud_type.params();
+    let g_eff = ((1.0 - p.dual_phase[2]) * p.dual_phase[0] + p.dual_phase[2] * p.dual_phase[1]) as f32;
+    let t_thin = f64::from(cav_core::clouds::thin_layer_transmittance(cloud.optical_depth_max as f32, g_eff));
+    let sky_trans = (1.0 - cov) + cov * t_thin;
+    let direct_trans = (1.0 - cov) + cov * (-cloud.optical_depth_max).exp();
+    (sky_trans, direct_trans)
+}
+
+/// Smoothstep helper on `[edge0, edge1]`.
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Integrates physical atmospheric hemispherical irradiance for `(solar, atm, weather, night_sky)`.
+#[must_use]
+pub fn evaluate_hemispherical_illuminance(
+    solar: &cav_sim::look::SolarSpec,
+    atm: &Atmosphere,
+    observer_height_m: f32,
+    night_sky: &NightSky,
+    photometry: Photometry,
+) -> SkyHemisphericalIlluminance {
+    let luts = cached_atmo_luts(atm);
+    let sun_dir = solar_direction(solar.sun_altitude_deg, solar.sun_azimuth_deg);
+    let (moon_dir, moon_irr) = moon_irr_from_solar(solar);
+    luts.1.sky_hemispherical_illuminance(
+        &luts.0,
+        atm,
+        observer_height_m,
+        sun_dir,
+        moon_dir,
+        moon_irr,
+        night_sky,
+        photometry,
+    )
+}
+
+fn photometric_daylight_raw(
+    solar: &cav_sim::look::SolarSpec,
+    atm: &Atmosphere,
+    observer_height_m: f32,
+    weather: Option<&cav_sim::weather::WeatherSpec>,
+    night_sky: &NightSky,
+    photometry: Photometry,
+) -> (Daylight, f64) {
+    let sun_dir = solar_direction(solar.sun_altitude_deg, solar.sun_azimuth_deg);
+    let (moon_dir, moon_irr) = moon_irr_from_solar(solar);
+    let luts = cached_atmo_luts(atm);
+    let illum = luts.1.sky_hemispherical_illuminance(
+        &luts.0,
+        atm,
+        observer_height_m,
+        sun_dir,
+        moon_dir,
+        moon_irr,
+        night_sky,
+        photometry,
+    );
+    let (sky_cloud, direct_cloud) = weather_cloud_factors(weather);
+    // Modulate horizontal lux continuously by the weather preset's cloud cover factor.
+    let horizontal_lux = (illum.horizontal_lux * sky_cloud).max(1.0e-6);
+
+    let alt = solar.sun_altitude_deg;
+    let sun_fade = if alt <= -3.0 { 0.0 } else { smoothstep_f32(-3.0, 1.0, alt) };
+    let moon_fade =
+        if solar.moon_enabled && moon_dir[2] > 0.0 { smoothstep_f32(-3.5, -8.0, alt) } else { 0.0 };
+    let dir_blend =
+        if solar.moon_enabled && moon_dir[2] > 0.0 { smoothstep_f32(-3.0, -3.5, alt) } else { 0.0 };
+    let raw_dir: [f32; 3] = std::array::from_fn(|i| sun_dir[i] * (1.0 - dir_blend) + moon_dir[i] * dir_blend);
+    let len =
+        (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt().max(1.0e-6);
+    let eff_dir = [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len];
+
+    const DIRECT_GAIN: f32 = 1.15;
+    let moon_direct_scale = direct_cloud as f32;
+    let unpre_sun = [0, 1, 2].map(|c| {
+        illum.direct_sun_uw[c] * DIRECT_GAIN * sun_fade
+            + illum.direct_moon_uw[c] * moon_fade * moon_direct_scale
+    });
+    let unpre_sky = [0, 1, 2].map(|c| illum.diffuse_uw[c] * (sky_cloud as f32));
+    let unpre_ground = unpre_sky.map(|v| v * 0.35);
+    let unpre_horizon = unpre_sky;
+
+    let dl = Daylight {
+        sun_direction: eff_dir,
+        sun_colour: unpre_sun,
+        sky: unpre_sky,
+        ground: unpre_ground,
+        horizon: unpre_horizon,
+        fog_density: 0.0,
+    };
+    (dl, horizontal_lux)
+}
+
+fn photometric_daylight_state(
+    solar: &cav_sim::look::SolarSpec,
+    atm: &Atmosphere,
+    observer_height_m: f32,
+    weather: Option<&cav_sim::weather::WeatherSpec>,
+    night_sky: &NightSky,
+    photometry: Photometry,
+    pre_exposure_control: PreExposureControl,
+) -> (Daylight, PreExposure) {
+    let (mut dl, horizontal_lux) =
+        photometric_daylight_raw(solar, atm, observer_height_m, weather, night_sky, photometry);
+    let pre = match pre_exposure_control {
+        PreExposureControl::Enabled => PreExposure::from_illuminance_lux(horizontal_lux, photometry),
+        PreExposureControl::Disabled => PreExposure::IDENTITY,
+    };
+    let s = pre.scale();
+    dl.sun_colour = dl.sun_colour.map(|v| v * s);
+    dl.sky = dl.sky.map(|v| v * s);
+    dl.ground = dl.ground.map(|v| v * s);
+    dl.horizon = dl.horizon.map(|v| v * s);
+    (dl, pre)
+}
+
+fn compute_noon_zenith_illuminant(atm: &Atmosphere) -> [f32; 3] {
+    let noon = cav_sim::look::SolarSpec {
+        sun_altitude_deg: 90.0,
+        sun_azimuth_deg: 180.0,
+        moon_enabled: false,
+        ..cav_sim::look::SolarSpec::midday()
+    };
+    let (dl, _) =
+        photometric_daylight_raw(&noon, atm, 10.0, None, &NightSky::JENSEN_2001, Photometry::DEFAULT);
+    dl.light([0.0, 0.0, 1.0])
 }
 
 /// Converts solar/lunar spherical coordinates `(altitude_deg, azimuth_deg)` in degrees into a
@@ -524,5 +760,116 @@ mod tests {
             l_mid > l_sr && l_sr > l_ss && l_ss > l_du && l_du > l_ni,
             "expected monotonic drop: mid={l_mid} sr={l_sr} ss={l_ss} du={l_du} ni={l_ni}"
         );
+    }
+
+    #[test]
+    fn s21_40_photometric_24h_four_weathers_smooth_and_zenith_wb_neutral() {
+        use cav_core::atmosphere::Atmosphere;
+        use cav_core::photometry::chain::{final_pass, store};
+        use cav_core::photometry::{NightTone, Photometry, PreExposureControl};
+        use cav_core::sky::{JulianDate, NightSky, Site, SkyClock};
+        use cav_sim::look::SolarSpec;
+        use cav_sim::weather::{WeatherPreset, WeatherSpec};
+
+        let night_sky = NightSky::JENSEN_2001;
+        let photometry = Photometry::DEFAULT;
+        let weathers = [
+            WeatherSpec::from_preset(WeatherPreset::Clear),
+            WeatherSpec::from_preset(WeatherPreset::FairWeatherCumulus),
+            WeatherSpec::from_preset(WeatherPreset::Hazy),
+            WeatherSpec::from_preset(WeatherPreset::Overcast),
+        ];
+
+        let jd0 = JulianDate::from_utc(2026, 3, 21, 0, 0, 0.0);
+        for weather in weathers {
+            let atm = weather.to_atmosphere();
+            let mut prev_ev: Option<f64> = None;
+            let mut max_step_ev = 0.0_f64;
+            for step in 0..=288u32 {
+                let clock = SkyClock::new(Site::BEECROFT, jd0.plus_seconds(f64::from(step) * 300.0));
+                let st = clock.state();
+                let solar = SolarSpec {
+                    sun_altitude_deg: st.sun.altitude_deg as f32,
+                    sun_azimuth_deg: st.sun.azimuth_deg as f32,
+                    moon_enabled: true,
+                    moon_altitude_deg: st.moon.position.altitude_deg as f32,
+                    moon_azimuth_deg: st.moon.position.azimuth_deg as f32,
+                    moon_phase_deg: 180.0 - st.moon.elongation_rad.to_degrees() as f32,
+                };
+                let (dl, pre) = Daylight::from_solar_photometric(
+                    &solar,
+                    &atm,
+                    10.0,
+                    Some(&weather),
+                    &night_sky,
+                    photometry,
+                    PreExposureControl::Enabled,
+                );
+                assert!(pre.ev.is_finite() && pre.scale().is_finite() && pre.scale() >= 1.0);
+                assert!(
+                    dl.sun_colour.iter().chain(&dl.sky).chain(&dl.ground).all(|v| v.is_finite() && *v >= 0.0)
+                );
+                if let Some(pe) = prev_ev {
+                    max_step_ev = max_step_ev.max((pre.ev - pe).abs());
+                }
+                prev_ev = Some(pre.ev);
+            }
+            assert!(
+                max_step_ev <= 1.75,
+                "weather {:?} max 5-min pre-exposure step={max_step_ev:.4} EV exceeds 1.75 EV",
+                weather.preset
+            );
+        }
+
+        // White balance check at 90 deg clear noon vs 3.5 deg sunset.
+        let clear = Atmosphere::clear_50km();
+        let noon_illum = Daylight::noon_zenith_illuminant(&clear);
+        let wb = Daylight::sun_zenith_white_balance(&clear);
+        let noon = SolarSpec {
+            sun_altitude_deg: 90.0,
+            sun_azimuth_deg: 180.0,
+            moon_enabled: false,
+            ..SolarSpec::midday()
+        };
+        let (dl_noon, pre_noon) = Daylight::from_solar_photometric(
+            &noon,
+            &clear,
+            10.0,
+            None,
+            &night_sky,
+            photometry,
+            PreExposureControl::Enabled,
+        );
+        let surface_noon = dl_noon.light([0.0, 0.0, 1.0]).map(|c| c * 0.6);
+        let raw_noon_srgb = final_pass(store(surface_noon), 1.0);
+        let wb_noon_srgb = final_pass(
+            store([surface_noon[0] * wb[0], surface_noon[1] * wb[1], surface_noon[2] * wb[2]]),
+            1.0,
+        );
+        let wb_spread = wb_noon_srgb.into_iter().max().unwrap() - wb_noon_srgb.into_iter().min().unwrap();
+        let raw_spread = raw_noon_srgb.into_iter().max().unwrap() - raw_noon_srgb.into_iter().min().unwrap();
+        println!("DAY-4 noon illum={noon_illum:?} wb={wb:?} raw={raw_noon_srgb:?} wb_out={wb_noon_srgb:?}");
+        assert!(wb_spread <= 2, "SunZenith noon spread must be <= 2 codes (got {wb_spread})");
+        assert!(raw_spread >= 4, "None WB control spread must be >= 4 codes (got {raw_spread})");
+
+        let sunset = SolarSpec::sunset();
+        let (dl_ss, _) = Daylight::from_solar_photometric(
+            &sunset,
+            &clear,
+            10.0,
+            None,
+            &night_sky,
+            photometry,
+            PreExposureControl::Enabled,
+        );
+        let west_facing = [-1.0, 0.0, 0.0];
+        let surface_ss = dl_ss.light(west_facing).map(|c| c * 0.6);
+        let wb_ss_srgb =
+            final_pass(store([surface_ss[0] * wb[0], surface_ss[1] * wb[1], surface_ss[2] * wb[2]]), 1.0);
+        assert!(
+            wb_ss_srgb[0] > wb_ss_srgb[2].saturating_add(20),
+            "sun-lit west face at sunset must remain warm under SunZenith WB: {wb_ss_srgb:?}"
+        );
+        let _ = (pre_noon, NightTone::Off);
     }
 }

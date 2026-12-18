@@ -213,6 +213,76 @@ impl BloomSpec {
     }
 }
 
+/// White-balance illuminant reference as data (`docs/research/atmosphere.md` §2.4, `TASK-S21-40`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum WhiteBalanceSpec {
+    /// No white balance applied (identity multiplier `[1.0, 1.0, 1.0]`).
+    #[default]
+    None,
+    /// Divides out the clear-sky solar-zenith noon illuminant so solar noon renders neutral
+    /// while preserving sunset warmth and twilight coolness.
+    SunZenith,
+}
+
+impl WhiteBalanceSpec {
+    /// Lowercase name used in badges and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SunZenith => "sun_zenith",
+        }
+    }
+}
+
+/// Scotopic Purkinje / rod-vision tone option (`docs/research/atmosphere.md` §5.5, `TASK-S21-40`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum ScotopicSpec {
+    /// Disabled: photopic colour is returned unchanged (identity, and required on data looks).
+    #[default]
+    Off,
+    /// Below `3.0 cd/m²` scene luminance, shifts colour toward luminance-preserving bluish rod
+    /// vision (`cav_core::photometry::NightTone::BlueShift`).
+    BlueShift,
+}
+
+impl ScotopicSpec {
+    /// Lowercase name used in badges and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BlueShift => "blue_shift",
+        }
+    }
+}
+
+/// Automatic exposure metering mode from the 256-bin `log2` luminance histogram
+/// (`docs/research/bloom-and-post.md` §1.4, `TASK-S21-24`, `TASK-S21-40`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum AutoExposureSpec {
+    /// Manual/pre-exposure only: uses `post.exposure_ev` directly without pixel histogram metering.
+    #[default]
+    Off,
+    /// Instantaneous pure-function target from the current frame's `[50%, 95%]` percentile
+    /// luminance window (deterministic for screenshots and tests; zero temporal history).
+    Instant,
+    /// Interactive EV-space low-pass filter on a fixed `1/60 s` virtual step toward the frame target.
+    Adaptive,
+}
+
+impl AutoExposureSpec {
+    /// Lowercase name used in badges and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Instant => "instant",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
 /// Post-processing settings carried by a beauty [`LookSpec`] (`TASK-S21-21`,
 /// `docs/research/bloom-and-post.md` §4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +296,15 @@ pub struct PostSpec {
     pub bloom: BloomSpec,
     /// Quality tier (`Off`, `Low`, `Standard`, `High`).
     pub quality: PostQuality,
+    /// White-balance illuminant reference (`None` or `SunZenith`, `atmosphere.md` §2.4).
+    #[serde(default)]
+    pub white_balance: WhiteBalanceSpec,
+    /// Scotopic Purkinje / rod-vision tone option (`Off` or `BlueShift`, `atmosphere.md` §5.5).
+    #[serde(default)]
+    pub scotopic: ScotopicSpec,
+    /// Automatic exposure histogram metering mode (`Off`, `Instant`, or `Adaptive`).
+    #[serde(default)]
+    pub auto_exposure: AutoExposureSpec,
 }
 
 impl Default for PostSpec {
@@ -243,13 +322,25 @@ impl PostSpec {
     /// Default beauty post settings (`exposure_ev = 0.0`, `bloom = 0.03`, `quality = Standard`).
     #[must_use]
     pub const fn beauty() -> Self {
-        Self { exposure_ev: 0.0, bloom: BloomSpec::beauty(), quality: PostQuality::Standard }
+        Self {
+            exposure_ev: 0.0,
+            bloom: BloomSpec::beauty(),
+            quality: PostQuality::Standard,
+            white_balance: WhiteBalanceSpec::None,
+            scotopic: ScotopicSpec::Off,
+            auto_exposure: AutoExposureSpec::Off,
+        }
     }
 
-    /// Whether any post effect is active (`quality != Off` and either bloom or non-zero exposure).
+    /// Whether any post effect is active (`quality != Off` and at least one post feature enabled).
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.quality != PostQuality::Off && (self.bloom.strength > 0.0 || self.exposure_ev != 0.0)
+        self.quality != PostQuality::Off
+            && (self.bloom.strength > 0.0
+                || self.exposure_ev != 0.0
+                || self.white_balance != WhiteBalanceSpec::None
+                || self.scotopic != ScotopicSpec::Off
+                || self.auto_exposure != AutoExposureSpec::Off)
     }
 
     /// Whether this post configuration shifts colours relative to the display route.
@@ -271,13 +362,22 @@ impl PostSpec {
         if !self.is_active() {
             return None;
         }
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(6);
         if self.bloom.strength > 0.0 {
             parts.push(format!("bloom {}", format_strength(self.bloom.strength)));
         }
         let ev = if self.exposure_ev == 0.0 { 0.0 } else { self.exposure_ev };
         if self.bloom.strength > 0.0 || ev != 0.0 {
             parts.push(format!("exposure {ev:+.1} EV"));
+        }
+        if self.white_balance != WhiteBalanceSpec::None {
+            parts.push(format!("wb {}", self.white_balance.name()));
+        }
+        if self.scotopic != ScotopicSpec::Off {
+            parts.push(format!("scotopic {}", self.scotopic.name()));
+        }
+        if self.auto_exposure != AutoExposureSpec::Off {
+            parts.push(format!("auto-exposure {}", self.auto_exposure.name()));
         }
         parts.push(format!("quality {}", self.quality.name()));
         if caps.is_empty() {
@@ -995,6 +1095,7 @@ mod tests {
                         levels: 5,
                     },
                     quality: PostQuality::High,
+                    ..PostSpec::beauty()
                 }),
                 ..LookSpec::data()
             },
@@ -1009,6 +1110,7 @@ mod tests {
                         ..BloomSpec::beauty()
                     },
                     quality: PostQuality::Low,
+                    ..PostSpec::beauty()
                 }),
                 ..LookSpec::data()
             },
@@ -1058,6 +1160,9 @@ mod tests {
             ("look.post.bloom.sun_glare", serde_json::json!(0.012)),
             ("look.post.bloom.levels", serde_json::json!(5)),
             ("look.post.quality", serde_json::json!("High")),
+            ("look.post.white_balance", serde_json::json!("SunZenith")),
+            ("look.post.scotopic", serde_json::json!("BlueShift")),
+            ("look.post.auto_exposure", serde_json::json!("Instant")),
         ] {
             let (edited, prev) = scene.edited(path, &val).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_ne!(edited, scene, "{path} must mutate scene");
@@ -1127,8 +1232,15 @@ mod tests {
                 exposure_ev: 0.0,
                 bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
                 quality: PostQuality::Off,
+                ..PostSpec::beauty()
             },
             PostSpec { exposure_ev: 1.0, ..PostSpec::beauty() },
+            PostSpec {
+                white_balance: WhiteBalanceSpec::SunZenith,
+                scotopic: ScotopicSpec::BlueShift,
+                auto_exposure: AutoExposureSpec::Instant,
+                ..PostSpec::beauty()
+            },
         ] {
             let bad = LookSpec { post: Some(post), ..LookSpec::data() };
             assert_eq!(bad.validate(), Err(LookError::PostOnDataLook));
@@ -1160,6 +1272,7 @@ mod tests {
                 exposure_ev: 1.5,
                 bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
                 quality: PostQuality::Standard,
+                ..PostSpec::beauty()
             }
             .badge()
             .as_deref(),
@@ -1176,6 +1289,7 @@ mod tests {
                 exposure_ev: 0.0,
                 bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
                 quality: PostQuality::Standard,
+                ..PostSpec::beauty()
             }
             .badge(),
             None

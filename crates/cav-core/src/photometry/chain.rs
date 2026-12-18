@@ -109,3 +109,76 @@ pub fn final_pass(stored: [f32; 3], ev_scale: f32) -> [u8; 3] {
 pub fn store(rgb: [f32; 3]) -> [f32; 3] {
     rgb.map(f16_round)
 }
+
+/// The inverse sRGB transfer function (sRGB-encoded in `[0, 1]` -> linear in `[0, 1]`).
+#[must_use]
+pub fn srgb_decode(encoded: f32) -> f32 {
+    let v = encoded.clamp(0.0, 1.0);
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Deterministic 32-bit PCG output step in `[0.0, 1.0)` (bit-exact twin of WGSL `hdr_pcg_unit`).
+#[must_use]
+pub fn pcg_unit(v: u32) -> f32 {
+    let mut x = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let sh = (x >> 28).wrapping_add(4);
+    x = ((x >> sh) ^ x).wrapping_mul(277_803_737);
+    x = (x >> 22) ^ x;
+    ((x >> 8) as f32) / 16_777_216.0
+}
+
+/// Triangular-PDF `±0.5` LSB dither offset in `[-0.5, +0.5)` LSB for pixel `(px, py)` and
+/// `frame_index` (`0` for fixed spatial dither; exact twin of `hdr.wgsl`'s `hdr_dither_lsb`).
+#[must_use]
+pub fn dither_offset_lsb(px: u32, py: u32, frame_index: u32, control: super::DitherControl) -> f32 {
+    match control {
+        super::DitherControl::Off => 0.0,
+        super::DitherControl::FixedSpatial => {
+            let base = px.wrapping_add(py.wrapping_mul(65_537));
+            let u1 = pcg_unit(base);
+            let u2 = pcg_unit(base.wrapping_add(1_013_904_223));
+            ((u1 + u2) - 1.0) * 0.45
+        }
+        super::DitherControl::Temporal => {
+            let base = px
+                .wrapping_add(py.wrapping_mul(65_537))
+                .wrapping_add(frame_index.wrapping_mul(1_597_334_677));
+            let u1 = pcg_unit(base);
+            let u2 = pcg_unit(base.wrapping_add(1_013_904_223));
+            ((u1 + u2) - 1.0) * 0.45
+        }
+    }
+}
+
+/// Applies `±0.5` LSB sRGB-space dither and encodes back to linear light for `Rgba8UnormSrgb`
+/// hardware encoding (exact twin of `hdr.wgsl`'s `hdr_dither_to_linear`).
+#[must_use]
+pub fn dither_srgb_to_linear(
+    linear_rgb: [f32; 3],
+    px: u32,
+    py: u32,
+    frame_index: u32,
+    control: super::DitherControl,
+) -> [f32; 3] {
+    if control == super::DitherControl::Off {
+        return linear_rgb.map(|v| v.clamp(0.0, 1.0));
+    }
+    let d_lsb = dither_offset_lsb(px, py, frame_index, control) / 255.0;
+    linear_rgb.map(|v| {
+        let s = (srgb_encode(v) + d_lsb).clamp(0.0, 1.0);
+        srgb_decode(s)
+    })
+}
+
+/// Encodes a post-tone linear RGB pixel to 8-bit sRGB codes with `dither_offset_lsb` applied.
+#[must_use]
+pub fn to_code_dithered(
+    linear_rgb: [f32; 3],
+    px: u32,
+    py: u32,
+    frame_index: u32,
+    control: super::DitherControl,
+) -> [u8; 3] {
+    let d_lsb = dither_offset_lsb(px, py, frame_index, control) / 255.0;
+    linear_rgb.map(|v| to_code((srgb_encode(v) + d_lsb).clamp(0.0, 1.0)))
+}

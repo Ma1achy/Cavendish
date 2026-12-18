@@ -35,12 +35,22 @@ struct HdrFinalUniform {
     //      1.0 = 3x3 tent clamp-to-edge (BloomControl::ClampToEdge),
     //      2.0 = dual Kawase 8-tap upsample zero-outside (production Low tier).
     params: vec4<f32>,
+    // [wb_r, wb_g, wb_b, use_auto_exposure (0.0 = fixed expo.ev, 1.0 = auto_expo.values.y)]
+    wb: vec4<f32>,
+    // [dither_mode (0.0 = fixed spatial, 1.0 = temporal, 2.0 = off), frame_index_f32, 0.0, 0.0]
+    dither: vec4<f32>,
+};
+
+struct HdrAutoExposureOut {
+    values: vec4<f32>,
+    state: vec4<f32>,
 };
 
 @group(0) @binding(0) var hdr_msaa: texture_multisampled_2d<f32>;
 @group(0) @binding(1) var hdr_single: texture_2d<f32>;
 @group(0) @binding(2) var hdr_bloom: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> hdr_post: HdrFinalUniform;
+@group(0) @binding(4) var<storage, read> auto_expo: HdrAutoExposureOut;
 
 @vertex
 fn vs_hdr(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
@@ -93,6 +103,10 @@ fn shade_hdr_sample(sample: vec4<f32>, bloom_rgb: vec3<f32>) -> vec3<f32> {
     let k = clamp(hdr_post.params.x, 0.0, 1.0);
     let mixed = mix(scene_rgb, bloom_rgb, k);
     let needs_tone = (sample.a < 0.5) || (hdr_post.params.y >= 0.5);
+    var eff_expo = hdr_post.expo;
+    if hdr_post.wb.w >= 0.5 {
+        eff_expo.ev = auto_expo.values.y;
+    }
     if control > 4.5 && control < 5.5 {
         // Paired failing control (`HdrControl::ExposureAfterCurve`, `T-EXP1`): tone-map first,
         // then multiply by `2^EV`, failing the linear doubling test and clipping highlights.
@@ -100,12 +114,14 @@ fn shade_hdr_sample(sample: vec4<f32>, bloom_rgb: vec3<f32>) -> vec3<f32> {
         if needs_tone {
             toned = neutral_tone(mixed);
         }
-        let after = max(expo_final(toned, hdr_post.expo), vec3<f32>(0.0));
+        let after = max(expo_final(toned, eff_expo), vec3<f32>(0.0)) * hdr_post.wb.xyz;
         return clamp(after, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     var exposed = mixed;
     if !(control > 3.5 && control < 4.5) {
-        exposed = max(expo_final(mixed, hdr_post.expo), vec3<f32>(0.0));
+        exposed = max(expo_final(mixed, eff_expo), vec3<f32>(0.0)) * hdr_post.wb.xyz;
+    } else {
+        exposed = exposed * hdr_post.wb.xyz;
     }
     var out = exposed;
     if needs_tone {
@@ -115,6 +131,57 @@ fn shade_hdr_sample(sample: vec4<f32>, bloom_rgb: vec3<f32>) -> vec3<f32> {
         out = neutral_tone(max(out, vec3<f32>(0.0)));
     }
     return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hdr_pcg_unit(v: u32) -> f32 {
+    var x = (v * 747796405u) + 2891336453u;
+    let sh = (x >> 28u) + 4u;
+    x = ((x >> sh) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    return f32(x >> 8u) / 16777216.0;
+}
+
+fn hdr_dither_lsb(px: u32, py: u32) -> f32 {
+    let mode = hdr_post.dither.x;
+    if mode >= 1.5 {
+        return 0.0;
+    }
+    var base = px + (py * 65537u);
+    if mode >= 0.5 {
+        let frame_idx = u32(max(hdr_post.dither.y, 0.0));
+        base = base + (frame_idx * 1597334677u);
+    }
+    let u1 = hdr_pcg_unit(base);
+    let u2 = hdr_pcg_unit(base + 1013904223u);
+    return ((u1 + u2) - 1.0) * 0.45;
+}
+
+fn hdr_srgb_encode_ch(v: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if c <= 0.0031308 {
+        return 12.92 * c;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn hdr_srgb_decode_ch(s: f32) -> f32 {
+    let c = clamp(s, 0.0, 1.0);
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn hdr_dither_to_linear(linear_rgb: vec3<f32>, px: u32, py: u32) -> vec3<f32> {
+    if hdr_post.dither.x >= 1.5 {
+        return clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = hdr_dither_lsb(px, py) / 255.0;
+    return vec3<f32>(
+        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.r) + d),
+        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.g) + d),
+        hdr_srgb_decode_ch(hdr_srgb_encode_ch(linear_rgb.b) + d),
+    );
 }
 
 fn hdr_bloom_load(x: i32, y: i32, dims: vec2<i32>, clamp_edge: bool) -> vec3<f32> {
@@ -285,6 +352,8 @@ fn hdr_sample_bloom(coord: vec2<i32>) -> vec3<f32> {
 @fragment
 fn fs_hdr_final_msaa(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(clip.xy);
+    let px = u32(max(coord.x, 0));
+    let py = u32(max(coord.y, 0));
     let bloom_rgb = hdr_sample_bloom(coord);
     let samples = textureNumSamples(hdr_msaa);
     if hdr_post.params.z > 0.5 && hdr_post.params.z < 1.5 {
@@ -298,20 +367,25 @@ fn fs_hdr_final_msaa(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f3
             any_pre_tone = any_pre_tone || (samp.a < 0.5);
         }
         let mean_sample = vec4<f32>(sum_hdr / f32(samples), select(1.0, 0.0, any_pre_tone));
-        return vec4<f32>(shade_hdr_sample(mean_sample, bloom_rgb), 1.0);
+        let dithered = hdr_dither_to_linear(shade_hdr_sample(mean_sample, bloom_rgb), px, py);
+        return vec4<f32>(dithered, 1.0);
     }
     var sum_linear = vec3<f32>(0.0);
     for (var s = 0u; s < samples; s = s + 1u) {
         let samp = textureLoad(hdr_msaa, coord, i32(s));
         sum_linear = sum_linear + shade_hdr_sample(samp, bloom_rgb);
     }
-    return vec4<f32>(sum_linear / f32(samples), 1.0);
+    let dithered = hdr_dither_to_linear(sum_linear / f32(samples), px, py);
+    return vec4<f32>(dithered, 1.0);
 }
 
 @fragment
 fn fs_hdr_final_single(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(clip.xy);
+    let px = u32(max(coord.x, 0));
+    let py = u32(max(coord.y, 0));
     let bloom_rgb = hdr_sample_bloom(coord);
     let samp = textureLoad(hdr_single, coord, 0);
-    return vec4<f32>(shade_hdr_sample(samp, bloom_rgb), 1.0);
+    let dithered = hdr_dither_to_linear(shade_hdr_sample(samp, bloom_rgb), px, py);
+    return vec4<f32>(dithered, 1.0);
 }

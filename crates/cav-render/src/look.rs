@@ -294,6 +294,7 @@ mod tests {
                 exposure_ev: 0.0,
                 bloom: BloomSpec { strength: 0.0, ..BloomSpec::beauty() },
                 quality: PostQuality::Standard,
+                ..PostSpec::beauty()
             }),
             ..LookSpec::beauty()
         };

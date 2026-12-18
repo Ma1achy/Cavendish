@@ -30,14 +30,20 @@ use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
-use cav_core::photometry::chain::{f16_from_bits, f16_round, srgb_encode, to_code};
+use cav_core::photometry::chain::{
+    dither_offset_lsb, f16_from_bits, f16_round, srgb_encode, to_code, to_code_dithered,
+};
 use cav_core::photometry::{
-    EXPOSURE_EV_RANGE, ExposureError, NightTone, PRE_EXPOSURE_MAX_EV, Photometry, PreExposure, cap_rgb,
-    luminance, night_tone, scale_for_ev, validate_ev,
+    AutoExposureControl, DitherControl, EXPOSURE_EV_RANGE, ExposureError, NightTone, PRE_EXPOSURE_MAX_EV,
+    Photometry, PreExposure, cap_rgb, luminance, night_tone, scale_for_ev, validate_ev,
 };
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::DrawStyle;
-use cav_sim::look::{DEFAULT_SUN_GLARE, LookSpec, PostQuality, PostSpec};
+use cav_sim::look::{
+    AutoExposureSpec, DEFAULT_SUN_GLARE, LookSpec, PostQuality, PostSpec, ScotopicSpec, WhiteBalanceSpec,
+};
+
+use crate::auto_exposure::{AutoExposureGpu, AutoExposureOutput};
 
 use crate::bloom::{
     BloomControl, BloomError, BloomFilter, BloomPipelines, BloomPsf, BloomPyramid, DEFAULT_BLOOM_LEVELS,
@@ -375,6 +381,16 @@ pub struct HdrPost {
     pub bloom_control: BloomControl,
     /// Forces `neutral_tone` across every sample even when `sample.a >= 0.5`.
     pub force_tone_all: bool,
+    /// Luminance-preserving diagonal white-balance gain (`[1.0, 1.0, 1.0]` for `None`).
+    pub white_balance: [f32; 3],
+    /// Automatic exposure histogram metering mode (`Off`, `Instant`, or `Adaptive`).
+    pub auto_exposure: AutoExposureSpec,
+    /// Test-only auto-exposure histogram control (`Percentile50To95` in production).
+    pub auto_exposure_control: AutoExposureControl,
+    /// Test-only 8-bit sRGB dither control (`FixedSpatial` in production).
+    pub dither_control: DitherControl,
+    /// Frame counter passed only to `DitherControl::Temporal`.
+    pub frame_index: u32,
     /// Test control switch (`HdrControl::None` in production).
     pub control: HdrControl,
 }
@@ -398,6 +414,11 @@ impl HdrPost {
         bloom_prefilter: false,
         bloom_control: BloomControl::None,
         force_tone_all: false,
+        white_balance: [1.0, 1.0, 1.0],
+        auto_exposure: AutoExposureSpec::Off,
+        auto_exposure_control: AutoExposureControl::Percentile50To95,
+        dither_control: DitherControl::FixedSpatial,
+        frame_index: 0,
         control: HdrControl::None,
     };
 
@@ -414,6 +435,11 @@ impl HdrPost {
         bloom_prefilter: false,
         bloom_control: BloomControl::None,
         force_tone_all: false,
+        white_balance: [1.0, 1.0, 1.0],
+        auto_exposure: AutoExposureSpec::Off,
+        auto_exposure_control: AutoExposureControl::Percentile50To95,
+        dither_control: DitherControl::FixedSpatial,
+        frame_index: 0,
         control: HdrControl::None,
     };
 
@@ -424,8 +450,12 @@ impl HdrPost {
         self.forced
             || self.bloom_strength != 0.0
             || self.exposure != ExposureUniform::IDENTITY
+            || self.white_balance != [1.0, 1.0, 1.0]
+            || self.auto_exposure != AutoExposureSpec::Off
             || self.control != HdrControl::None
             || self.bloom_control != BloomControl::None
+            || self.dither_control != DitherControl::FixedSpatial
+            || self.auto_exposure_control != AutoExposureControl::Percentile50To95
     }
 
     /// Returns a copy of `self` with `exposure_ev` (stops in [`EXPOSURE_EV_RANGE`]) validated and
@@ -489,7 +519,19 @@ impl HdrPost {
         if spec.quality == PostQuality::Off {
             return Ok(Self::OFF);
         }
-        let exposure = PostExposure::from_ev(spec.exposure_ev)?.to_uniform()?;
+        let night = match spec.scotopic {
+            ScotopicSpec::Off => NightTone::Off,
+            ScotopicSpec::BlueShift => NightTone::BlueShift,
+        };
+        let exposure =
+            PostExposure::new(spec.exposure_ev, PreExposure::IDENTITY, Photometry::DEFAULT, night)?
+                .to_uniform()?;
+        let white_balance = match spec.white_balance {
+            WhiteBalanceSpec::None => [1.0, 1.0, 1.0],
+            WhiteBalanceSpec::SunZenith => {
+                daylight::Daylight::sun_zenith_white_balance(&cav_core::atmosphere::Atmosphere::clear_50km())
+            }
+        };
         let (bloom_filter, bloom_prefilter, target_levels) = match spec.quality {
             PostQuality::Off => unreachable!(),
             PostQuality::Low => (BloomFilter::DualKawase, false, 4u8),
@@ -521,6 +563,11 @@ impl HdrPost {
             bloom_prefilter,
             bloom_control: BloomControl::None,
             force_tone_all: false,
+            white_balance,
+            auto_exposure: spec.auto_exposure,
+            auto_exposure_control: AutoExposureControl::Percentile50To95,
+            dither_control: DitherControl::FixedSpatial,
+            frame_index: 0,
             control: HdrControl::None,
         })
     }
@@ -795,6 +842,12 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
     if !post.sun_glare.is_finite() || !(0.0..=1.0).contains(&post.sun_glare) {
         return Err(HdrRouteError::InvalidBloomStrength);
     }
+    if post.white_balance.iter().any(|&c| !c.is_finite() || c <= 0.0) {
+        return Err(HdrRouteError::InvalidExposure(ExposureError::NotPositive(
+            "white_balance",
+            f64::from(post.white_balance[0]),
+        )));
+    }
     if post.control != HdrControl::BypassExposureRange {
         validate_exposure_uniform(&post.exposure).map_err(HdrRouteError::InvalidExposure)?;
     }
@@ -811,7 +864,7 @@ pub fn validate_hdr_pane(style: DrawStyle, look: LookSpec, post: &HdrPost) -> Re
     Ok(())
 }
 
-/// 32-byte uniform block uploaded to `@group(0) @binding(3)` of `hdr.wgsl`.
+/// 64-byte uniform block uploaded to `@group(0) @binding(3)` of `hdr.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct HdrFinalUniform {
@@ -819,6 +872,10 @@ pub struct HdrFinalUniform {
     pub expo: ExposureUniform,
     /// `[bloom_strength, force_tone_all, control_code, bloom_clamp_edge]`.
     pub params: [f32; 4],
+    /// `[wb_r, wb_g, wb_b, use_auto_exposure (0.0 or 1.0)]`.
+    pub wb: [f32; 4],
+    /// `[dither_mode (0=fixed, 1=temporal, 2=off), frame_index, 0.0, 0.0]`.
+    pub dither: [f32; 4],
 }
 
 impl HdrFinalUniform {
@@ -832,6 +889,15 @@ impl HdrFinalUniform {
         } else {
             0.0
         };
+        let dither_mode = match post.dither_control {
+            DitherControl::FixedSpatial => 0.0,
+            DitherControl::Temporal => 1.0,
+            DitherControl::Off => 2.0,
+        };
+        let auto_on = match post.auto_exposure {
+            AutoExposureSpec::Off => 0.0,
+            AutoExposureSpec::Instant | AutoExposureSpec::Adaptive => 1.0,
+        };
         Self {
             expo: post.exposure,
             params: [
@@ -840,6 +906,8 @@ impl HdrFinalUniform {
                 post.control.shader_code(),
                 bloom_mode,
             ],
+            wb: [post.white_balance[0], post.white_balance[1], post.white_balance[2], auto_on],
+            dither: [dither_mode, post.frame_index as f32, 0.0, 0.0],
         }
     }
 }
@@ -906,17 +974,30 @@ pub fn resolve_bloom_plain_average(samples: &[[f32; 3]]) -> [f32; 3] {
 }
 
 /// CPU `f32` twin of the `Rgba16Float` HDR route + `fs_hdr_final_msaa` on pre-tone linear MSAA
-/// `samples` and resolved `bloom` under `post` (supporting `HdrControl::None`,
-/// `HdrControl::AverageBeforeTone`, `HdrControl::QuantiseRg11b10`, `HdrControl::DoubleTone`,
-/// `HdrControl::SkipExposureMultiply`, and `HdrControl::ExposureAfterCurve`).
+/// `samples` and resolved `bloom` under `post` at pixel `(0, 0)` without dither (use
+/// [`final_pass_msaa_at`] when evaluating spatial/temporal dither across `(px, py)` coordinates).
 #[must_use]
 pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) -> [u8; 3] {
+    let no_dither = HdrPost { dither_control: DitherControl::Off, ..*post };
+    final_pass_msaa_at(samples, bloom, &no_dither, 0, 0)
+}
+
+/// CPU `f32` twin of `fs_hdr_final_msaa` at explicit integer screen pixel `(px, py)`.
+#[must_use]
+pub fn final_pass_msaa_at(
+    samples: &[[f32; 3]],
+    bloom: [f32; 3],
+    post: &HdrPost,
+    px: u32,
+    py: u32,
+) -> [u8; 3] {
     assert!(!samples.is_empty(), "at least 1 MSAA sample");
     let stored: Vec<[f32; 3]> =
         samples.iter().map(|&s| cap_rgb(s.map(|v| v.max(0.0))).map(f16_round)).collect();
     let bloom_stored = bloom.map(|v| v.max(0.0));
     let k = post.bloom_strength.clamp(0.0, 1.0);
     let night = if post.exposure.night >= 0.5 { NightTone::BlueShift } else { NightTone::Off };
+    let wb = post.white_balance;
 
     let shade_one = |mut scene_rgb: [f32; 3]| -> [f32; 3] {
         if post.control == HdrControl::QuantiseRg11b10 {
@@ -926,19 +1007,30 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
         if post.control == HdrControl::ExposureAfterCurve {
             let toned = daylight::tone(mixed).map(|v| v.max(0.0));
             let cd = luminance(toned) * post.exposure.cd_per_stored;
-            return night_tone(night, toned.map(|v| v * post.exposure.ev), cd).map(|v| v.clamp(0.0, 1.0));
+            let after = night_tone(night, toned.map(|v| v * post.exposure.ev), cd);
+            return std::array::from_fn(|c| (after[c].max(0.0) * wb[c]).clamp(0.0, 1.0));
         }
         let exp_rgb = if post.control == HdrControl::SkipExposureMultiply {
-            mixed
+            std::array::from_fn(|c| (mixed[c] * wb[c]).max(0.0))
         } else {
             let cd = luminance(mixed) * post.exposure.cd_per_stored;
-            night_tone(night, mixed.map(|v| v * post.exposure.ev), cd).map(|v| v.max(0.0))
+            let exposed = night_tone(night, mixed.map(|v| v * post.exposure.ev), cd);
+            std::array::from_fn(|c| (exposed[c].max(0.0) * wb[c]).max(0.0))
         };
         let mut toned = daylight::tone(exp_rgb);
         if post.control == HdrControl::DoubleTone {
             toned = daylight::tone(toned.map(|v| v.max(0.0)));
         }
         toned.map(|v| v.clamp(0.0, 1.0))
+    };
+
+    let encode = |lin: [f32; 3]| -> [u8; 3] {
+        if post.dither_control == DitherControl::Off {
+            lin.map(|v| to_code(srgb_encode(v)))
+        } else {
+            let _ = dither_offset_lsb(px, py, post.frame_index, post.dither_control);
+            to_code_dithered(lin, px, py, post.frame_index, post.dither_control)
+        }
     };
 
     if post.control == HdrControl::AverageBeforeTone {
@@ -949,7 +1041,7 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
                 mean[c] += s[c] * inv;
             }
         }
-        return shade_one(mean).map(|v| to_code(srgb_encode(v)));
+        return encode(shade_one(mean));
     }
 
     let inv = 1.0 / (stored.len() as f32);
@@ -960,7 +1052,7 @@ pub fn final_pass_msaa(samples: &[[f32; 3]], bloom: [f32; 3], post: &HdrPost) ->
             sum[c] += t[c];
         }
     }
-    sum.map(|v| to_code(srgb_encode(v * inv)))
+    encode(sum.map(|v| v * inv))
 }
 
 // ---------------------------------------------------------------------------
@@ -978,6 +1070,7 @@ pub struct HdrPipelines {
     final_pipeline: wgpu::RenderPipeline,
     bloom: BloomPipelines,
     uniform: TrackedBuffer,
+    auto_exposure_out: TrackedBuffer,
     _zero_bloom: TrackedTexture,
     zero_bloom_view: wgpu::TextureView,
 }
@@ -1065,6 +1158,16 @@ impl HdrPipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<AutoExposureOutput>() as u64),
+                    },
+                    count: None,
+                },
             ],
         });
         let final_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1098,13 +1201,20 @@ impl HdrPipelines {
             cache: None,
         });
 
-        cav_prof::count!(work, "gpu.buffers_created", 1);
+        cav_prof::count!(work, "gpu.buffers_created", 2);
         let uniform = tracked::buffer(
             gpu,
             K::Globals,
             "hdr final uniform",
             size_of::<HdrFinalUniform>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let auto_exposure_out = tracked::buffer_init(
+            gpu,
+            K::Other,
+            "hdr auto exposure out",
+            bytemuck::bytes_of(&AutoExposureOutput::default()),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
         let zero_bloom = tracked::texture(
             gpu,
@@ -1132,6 +1242,7 @@ impl HdrPipelines {
             final_pipeline,
             bloom,
             uniform,
+            auto_exposure_out,
             _zero_bloom: zero_bloom,
             zero_bloom_view,
         }
@@ -1143,8 +1254,13 @@ impl HdrPipelines {
         &self.bloom
     }
 
+    pub(crate) const fn auto_exposure_out(&self) -> &TrackedBuffer {
+        &self.auto_exposure_out
+    }
+
     /// Uploads `HdrFinalUniform::of(post)` and encodes `"hdr resolve"` (`1x Rgba16Float` plain
-    /// linear average), optional `< 6 px` emitter splat passes (`cs_emitter_splat`,
+    /// linear average), optional auto-exposure histogram & reduction (`cs_luminance_histogram`,
+    /// `cs_luminance_reduce`), optional `< 6 px` emitter splat passes (`cs_emitter_splat`,
     /// `"emitter bloom splat"`, `"emitter scene readd"`), optional Sun/Moon disc splat passes
     /// (`cs_sky_disc_splat`, `"sky disc bloom splat"`, `"sky disc scene readd"`), optional bloom
     /// pyramid passes when `post.bloom_strength > 0.0`, and `"hdr final"`.
@@ -1159,6 +1275,8 @@ impl HdrPipelines {
         pane_size: [u32; 2],
         resolve_scratch: &mut HdrResolveScratch,
         pyramid: &mut BloomPyramid,
+        auto_exposure: &mut Option<AutoExposureGpu>,
+        workgroups_override: Option<u32>,
         colour_view: &wgpu::TextureView,
         post: &HdrPost,
         mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
@@ -1172,6 +1290,7 @@ impl HdrPipelines {
             |resolved_view: &wgpu::TextureView,
              source_id: u64,
              active_pyramid: &mut BloomPyramid,
+             auto_expo_opt: &mut Option<AutoExposureGpu>,
              splat_opt: &mut Option<crate::emitter_splat::HdrSplatContext<'_>>,
              sky_splat_opt: &mut Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
              timing: &mut crate::gpu_time::FrameTiming<'_>| {
@@ -1195,6 +1314,26 @@ impl HdrPipelines {
                     resolve_pass.set_bind_group(0, &targets.resolve_bind_group, &[]);
                     resolve_pass.draw(0..3, 0..1);
                 }
+
+                let (ae_passes, ae_dispatches, ae_bytes) = if post.auto_exposure != AutoExposureSpec::Off {
+                    let ae = auto_expo_opt.get_or_insert_with(|| AutoExposureGpu::new(gpu));
+                    let manual_ev = post.exposure.ev.log2();
+                    ae.encode(
+                        gpu,
+                        encoder,
+                        source_id,
+                        resolved_view,
+                        &self.auto_exposure_out,
+                        pane_size,
+                        post.auto_exposure,
+                        manual_ev,
+                        post.auto_exposure_control,
+                        workgroups_override,
+                        timing,
+                    )
+                } else {
+                    (0, 0, 0)
+                };
 
                 let (splat_passes, splat_draws, splat_dispatches, splat_indirect, splat_bytes) =
                     if post.bloom_strength > 0.0
@@ -1295,11 +1434,11 @@ impl HdrPipelines {
                     final_pass.draw(0..3, 0..1);
                 }
                 (
-                    2 + splat_passes + sky_passes + bloom_passes,
+                    2 + ae_passes + splat_passes + sky_passes + bloom_passes,
                     2 + splat_draws + sky_draws + bloom_draws,
-                    splat_dispatches + sky_dispatches,
+                    ae_dispatches + splat_dispatches + sky_dispatches,
                     splat_indirect + sky_indirect,
-                    (size_of::<HdrFinalUniform>() as u64) + splat_bytes + sky_bytes + bloom_bytes,
+                    (size_of::<HdrFinalUniform>() as u64) + ae_bytes + splat_bytes + sky_bytes + bloom_bytes,
                 )
             };
 
@@ -1317,6 +1456,7 @@ impl HdrPipelines {
                 &chain_mut.resolved_view,
                 chain_mut.source_id,
                 &mut chain_mut.pyramid,
+                auto_exposure,
                 &mut splat,
                 &mut sky_splat,
                 timing,
@@ -1328,7 +1468,15 @@ impl HdrPipelines {
         let (resolved_arc, resolved_view, resolve_source_id) = resolve_scratch.ensure(gpu, pane_size);
         *targets.last_resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Arc::downgrade(resolved_arc));
-        encode_chain(resolved_view, resolve_source_id, pyramid, &mut splat, &mut sky_splat, timing)
+        encode_chain(
+            resolved_view,
+            resolve_source_id,
+            pyramid,
+            auto_exposure,
+            &mut splat,
+            &mut sky_splat,
+            timing,
+        )
     }
 }
 
@@ -1500,6 +1648,10 @@ impl HdrPaneTargets {
                     resource: wgpu::BindingResource::TextureView(&pipelines.zero_bloom_view),
                 },
                 wgpu::BindGroupEntry { binding: 3, resource: pipelines.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pipelines.auto_exposure_out.as_entire_binding(),
+                },
             ],
         });
         Self {
@@ -1533,6 +1685,10 @@ impl HdrPaneTargets {
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(top_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: pipelines.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pipelines.auto_exposure_out.as_entire_binding(),
+                },
             ],
         });
         *guard = Some((gen_id, bg));
@@ -1641,7 +1797,7 @@ mod tests {
     /// `HdrPost::OFF` is inactive by default.
     #[test]
     fn hdr0_shared_tone_wgsl_and_hdr_shader_validate_in_naga() {
-        assert_eq!(size_of::<HdrFinalUniform>(), 32);
+        assert_eq!(size_of::<HdrFinalUniform>(), 64);
         assert_eq!(HdrPost::default(), HdrPost::OFF);
         assert!(!HdrPost::OFF.is_active());
         assert!(HdrPost::FORCED_IDENTITY.is_active());
@@ -2341,5 +2497,71 @@ mod tests {
             cap_state.update(PostQuality::High, &time_caps, Some(&slow), 3),
             Some(PostQuality::Standard)
         );
+    }
+
+    #[test]
+    fn s21_40_final_pass_white_balance_scotopic_and_dither() {
+        use cav_core::atmosphere::Atmosphere;
+        use cav_core::photometry::{DitherControl, NightTone, Photometry, PreExposure};
+        use cav_sim::look::{AutoExposureSpec, PostSpec, ScotopicSpec, WhiteBalanceSpec};
+
+        let spec = PostSpec {
+            white_balance: WhiteBalanceSpec::SunZenith,
+            scotopic: ScotopicSpec::BlueShift,
+            auto_exposure: AutoExposureSpec::Instant,
+            ..PostSpec::beauty()
+        };
+        let hdr = HdrPost::from_spec(spec).expect("valid S21-40 post spec");
+        assert!(hdr.is_active());
+        assert_eq!(hdr.auto_exposure, AutoExposureSpec::Instant);
+        assert_eq!(hdr.exposure.night, 1.0);
+        assert_ne!(hdr.white_balance, [1.0, 1.0, 1.0]);
+
+        let clear_wb = crate::daylight::Daylight::sun_zenith_white_balance(&Atmosphere::clear_50km());
+        assert_eq!(hdr.white_balance, clear_wb);
+
+        // Scotopic BlueShift leaves bright day grey unchanged and shifts dark night grey toward blue.
+        let mut dark_off = HdrPost { dither_control: DitherControl::Off, ..HdrPost::FORCED_IDENTITY };
+        let dark_pre = PreExposure { ev: 18.6 };
+        dark_off.exposure = ExposureUniform::new(dark_pre, 0.0, Photometry::DEFAULT, NightTone::Off).unwrap();
+        let mut dark_blue = dark_off;
+        dark_blue.exposure =
+            ExposureUniform::new(dark_pre, 0.0, Photometry::DEFAULT, NightTone::BlueShift).unwrap();
+        let out_off = final_pass_msaa_at(&[[0.5, 0.5, 0.5]], [0.0; 3], &dark_off, 0, 0);
+        let out_blue = final_pass_msaa_at(&[[0.5, 0.5, 0.5]], [0.0; 3], &dark_blue, 0, 0);
+        assert!(out_blue[2] > out_blue[0], "scotopic night must blue-shift grey: {out_blue:?}");
+        assert_eq!(out_off[0], out_off[2]);
+
+        let mut day_blue = dark_off;
+        day_blue.exposure =
+            ExposureUniform::new(PreExposure::IDENTITY, 0.0, Photometry::DEFAULT, NightTone::BlueShift)
+                .unwrap();
+        let day_out = final_pass_msaa_at(&[[0.5, 0.5, 0.5]], [0.0; 3], &day_blue, 0, 0);
+        assert_eq!(day_out[0], day_out[2], "daytime scotopic must not blue-shift: {day_out:?}");
+
+        // Fixed spatial vs temporal dither in final_pass_msaa_at:
+        let post_fixed0 = HdrPost::FORCED_IDENTITY;
+        let post_fixed1 = HdrPost { frame_index: 1, ..HdrPost::FORCED_IDENTITY };
+        let post_temp0 =
+            HdrPost { dither_control: DitherControl::Temporal, frame_index: 0, ..HdrPost::FORCED_IDENTITY };
+        let post_temp1 =
+            HdrPost { dither_control: DitherControl::Temporal, frame_index: 1, ..HdrPost::FORCED_IDENTITY };
+        let mut same_fixed = true;
+        let mut diff_temp = false;
+        for px in 0..64u32 {
+            let s = [[0.25, 0.25, 0.25]];
+            let f0 = final_pass_msaa_at(&s, [0.0; 3], &post_fixed0, px, 3);
+            let f1 = final_pass_msaa_at(&s, [0.0; 3], &post_fixed1, px, 3);
+            let t0 = final_pass_msaa_at(&s, [0.0; 3], &post_temp0, px, 3);
+            let t1 = final_pass_msaa_at(&s, [0.0; 3], &post_temp1, px, 3);
+            if f0 != f1 {
+                same_fixed = false;
+            }
+            if t0 != t1 {
+                diff_temp = true;
+            }
+        }
+        assert!(same_fixed, "fixed spatial dither must ignore frame_index");
+        assert!(diff_temp, "temporal dither control must change pixels between frames 0 and 1");
     }
 }

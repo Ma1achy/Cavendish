@@ -3580,6 +3580,9 @@ pub struct WorldGpu {
     /// True while [`crate::renderer::Renderer`] prepares a pane drawn through the `Rgba16Float`
     /// HDR route (`TASK-S21-17`), deferring `neutral_tone` from `daylight.wgsl` to the final pass.
     pub(crate) hdr_linear: bool,
+    /// Linear pre-exposure scale (`P = 2^e_p`, `0.0` defaults to `1.0`) applied to uploaded glow
+    /// palettes and `light_irradiance` (`TASK-S21-40`).
+    pub(crate) pre_exposure: f32,
     /// Active `< 6 px` emitter splat threshold in pixels (`0.0` disables splat exclusion, e.g. under
     /// `SplatControl::NoRule` or on the display route; `TASK-S21-20`).
     pub(crate) splat_threshold_px: f32,
@@ -3888,6 +3891,16 @@ impl WorldGpu {
     pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
         self.wind_state = wind;
         self.sway_rules = rules;
+    }
+
+    /// Sets the photometric pre-exposure linear scale (`P = 2^e_p`, `TASK-S21-40`) applied to
+    /// emitter glow palettes and light-volume irradiance on GPU upload/shading.
+    pub fn set_pre_exposure(&mut self, scale: f32) {
+        self.pre_exposure = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    }
+
+    fn effective_pre_exposure(&self) -> f32 {
+        if self.pre_exposure > 0.0 && self.pre_exposure.is_finite() { self.pre_exposure } else { 1.0 }
     }
 
     /// Sets surface wetness fraction and `DryAlbedo` failing-control flag (`TASK-S21-39`).
@@ -5496,7 +5509,17 @@ impl WorldGpu {
         crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(&palette));
         uploaded_bytes += (size_of::<WorldUniform>() + size_of_val(&palette)) as u64;
         if !frame.glow.is_empty() || self.glow_uploaded {
-            let glow = glow_palette(&frame.glow);
+            let mut glow = glow_palette(&frame.glow);
+            let pre = self.effective_pre_exposure();
+            if (pre - 1.0).abs() > 0.0 {
+                for row in &mut glow {
+                    if row[3] > 0.5 {
+                        row[0] *= pre;
+                        row[1] *= pre;
+                        row[2] *= pre;
+                    }
+                }
+            }
             crate::tracked::write_buffer(gpu, &p.glow_palette, 0, bytemuck::cast_slice(&glow));
             uploaded_bytes += size_of_val(&glow) as u64;
             self.glow_uploaded = !frame.glow.is_empty();
@@ -6764,7 +6787,7 @@ impl WorldGpu {
         WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
-            forward: [forward[0], forward[1], forward[2], 0.0],
+            forward: [forward[0], forward[1], forward[2], self.effective_pre_exposure()],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], seams_mode],
             band: [band_pair[0], band_pair[1], ring_n as f32, f32::from(u8::from(split))],
