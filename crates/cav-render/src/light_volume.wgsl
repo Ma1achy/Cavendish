@@ -668,6 +668,7 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
     let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
     if shadows_on && is_solid == 1u {
+        atomicAdd(&stats[3], 1u);
         for (var f = 0u; f < 6u; f++) {
             textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         }
