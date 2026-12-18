@@ -1,0 +1,227 @@
+(
+    description: "Timber-and-stone medieval barn, thatched haystack, stacked hay bales, rustic split-rail fences, and swaying golden wheat farmland (15.6 x 12.2 x 8.6 m) with deep stone foundation skirt down to z = -8.0, wide double barn doors, upper hayloft with hoist beam, glowing windows, hanging lantern, and tall swaying golden wheat rows (Grass).",
+    parts: [
+        // --- Deep stone foundation skirts (z = -8.0..0.40 m) & barn lower stone walls ---
+        Cuboid(
+            min: (-6.85, -4.55, -8.0),
+            max: (1.85, 4.55, 0.40),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-4.40, 4.20, -8.0),
+            max: (-0.60, 5.25, 0.36),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-6.50, -4.20, 0.40),
+            max: (1.50, 4.20, 2.95),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (-6.70, -4.40, 0.40),
+            max: (1.70, 4.40, 1.05),
+            material: "dark-stone",
+        ),
+        // Wide double barn doors & heavy timber lintel (+Y North facade)
+        Cuboid(
+            min: (-4.00, 3.60, 0.36),
+            max: (-1.00, 4.45, 2.80),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.00, 3.35, 0.36),
+            max: (-2.54, 3.76, 2.80),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-2.46, 3.35, 0.36),
+            max: (-1.00, 3.76, 2.80),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-3.27, 3.62, 1.58),
+            size: (0.28, 0.28, 2.15),
+            rot_deg: (0.0, 36.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-1.73, 3.62, 1.58),
+            size: (0.28, 0.28, 2.15),
+            rot_deg: (0.0, -36.0, 0.0),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-4.25, 3.85, 2.74),
+            max: (-0.75, 4.45, 3.12),
+            material: "dark-timber",
+        ),
+        // Ground-floor glowing barn windows (+Y & -X)
+        Cuboid(min: (-5.85, 3.65, 1.30), max: (-4.65, 4.40, 2.35), material: "stone", cutout: true),
+        Cuboid(min: (-5.85, 3.45, 1.30), max: (-4.65, 3.85, 2.35), material: "window-glow"),
+        Cuboid(min: (-5.42, 3.78, 1.30), max: (-5.08, 4.18, 2.35), material: "dark-timber"),
+        Cuboid(min: (-0.35, 3.65, 1.30), max: (0.85, 4.40, 2.35), material: "stone", cutout: true),
+        Cuboid(min: (-0.35, 3.45, 1.30), max: (0.85, 3.85, 2.35), material: "window-glow"),
+        Cuboid(min: (0.08, 3.78, 1.30), max: (0.42, 4.18, 2.35), material: "dark-timber"),
+        Cuboid(min: (-6.70, -0.75, 1.30), max: (-5.95, 0.75, 2.35), material: "stone", cutout: true),
+        Cuboid(min: (-6.15, -0.75, 1.30), max: (-5.75, 0.75, 2.35), material: "window-glow"),
+
+        // --- Upper timber barn loft & 36-deg terracotta gable roof (z = 2.95..8.55 m) ---
+        Cuboid(
+            min: (-6.70, -4.35, 2.95),
+            max: (1.70, 4.35, 8.45),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-5.629, 0.0, 8.191),
+            size: (10.5, 10.0, 3.5),
+            rot_deg: (0.0, -36.0, 0.0),
+            material: "timber",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (0.629, 0.0, 8.191),
+            size: (10.5, 10.0, 3.5),
+            rot_deg: (0.0, 36.0, 0.0),
+            material: "timber",
+            cutout: true,
+        ),
+        // Barn framing beams, corner posts, and diagonal braces
+        Cuboid(min: (-6.85, -4.50, 2.90), max: (1.85, 4.50, 3.28), material: "dark-timber"),
+        Cuboid(min: (-6.85, -4.50, 4.95), max: (1.85, 4.50, 5.30), material: "dark-timber"),
+        Cuboid(min: (-6.80, 4.10, 2.95), max: (-6.42, 4.46, 5.30), material: "dark-timber"),
+        Cuboid(min: (1.42, 4.10, 2.95), max: (1.80, 4.46, 5.30), material: "dark-timber"),
+        Cuboid(min: (-6.80, -4.46, 2.95), max: (-6.42, -4.10, 5.30), material: "dark-timber"),
+        Cuboid(min: (1.42, -4.46, 2.95), max: (1.80, -4.10, 5.30), material: "dark-timber"),
+        RotatedBox(centre: (-5.15, 4.28, 4.12), size: (0.32, 0.34, 2.45), rot_deg: (0.0, 46.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.15, 4.28, 4.12), size: (0.32, 0.34, 2.45), rot_deg: (0.0, -46.0, 0.0), material: "dark-timber"),
+        // Hayloft double doors, glowing slit & protruding hoist beam + rope
+        Cuboid(min: (-3.35, 3.80, 4.95), max: (-1.65, 4.55, 6.85), material: "timber", cutout: true),
+        Cuboid(min: (-3.35, 3.55, 4.95), max: (-2.55, 3.95, 6.85), material: "dark-timber"),
+        Cuboid(min: (-2.45, 3.55, 4.95), max: (-1.65, 3.95, 6.85), material: "dark-timber"),
+        Cuboid(min: (-2.85, 3.60, 5.55), max: (-2.15, 4.02, 6.45), material: "window-glow"),
+        Cuboid(min: (-2.68, 4.15, 7.00), max: (-2.32, 5.55, 7.36), material: "dark-timber"),
+        Cylinder(
+            p0: (-2.50, 5.35, 7.02),
+            p1: (-2.50, 5.35, 5.45),
+            r0: 0.12,
+            r1: 0.12,
+            material: "rope",
+            sway: Some(RopeHanging(top_z: 7.02, length_m: 1.57, rigid_bob: false)),
+        ),
+        // Steep terracotta barn gable roof & ridge beam
+        RotatedBox(
+            centre: (-4.56, 0.0, 6.87),
+            size: (6.30, 10.10, 0.42),
+            rot_deg: (0.0, -36.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        RotatedBox(
+            centre: (-0.44, 0.0, 6.87),
+            size: (6.30, 10.10, 0.42),
+            rot_deg: (0.0, 36.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        Cuboid(min: (-2.72, -5.10, 8.18), max: (-2.28, 5.10, 8.55), material: "dark-timber"),
+        // Hanging barn doorway lantern (RopeHanging)
+        Cuboid(min: (-0.75, 4.10, 2.75), max: (-0.38, 5.12, 3.08), material: "iron"),
+        Cylinder(
+            p0: (-0.56, 4.95, 2.78),
+            p1: (-0.56, 4.95, 2.30),
+            r0: 0.12,
+            r1: 0.12,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 2.78, length_m: 0.85, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-0.56, 4.95, 2.32),
+            p1: (-0.56, 4.95, 1.94),
+            r0: 0.20,
+            r1: 0.16,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 2.78, length_m: 0.85, rigid_bob: true)),
+        ),
+
+        // --- Golden stacked hay bales & thatched haystack (East barn yard) ---
+        Cuboid(min: (2.35, 1.15, -1.0), max: (3.25, 2.45, 0.72), material: "ochre-road"),
+        Cuboid(min: (3.32, 1.15, -1.0), max: (4.22, 2.45, 0.72), material: "ochre-road"),
+        Cuboid(min: (2.35, 2.52, -1.0), max: (3.25, 3.82, 0.72), material: "ochre-road"),
+        RotatedBox(centre: (3.28, 1.85, 1.05), size: (0.95, 1.32, 0.70), rot_deg: (0.0, 0.0, 14.0), material: "ochre-road"),
+        RotatedBox(centre: (2.82, 3.05, 1.05), size: (0.92, 1.28, 0.70), rot_deg: (0.0, 0.0, -10.0), material: "ochre-road"),
+        // Conical thatched haystack with central wooden pole
+        Cylinder(p0: (5.60, 2.70, -1.0), p1: (5.60, 2.70, 1.35), r0: 1.52, r1: 1.28, material: "ochre-road"),
+        Cylinder(p0: (5.60, 2.70, 1.30), p1: (5.60, 2.70, 2.85), r0: 1.34, r1: 0.24, material: "ochre-road"),
+        Cylinder(p0: (5.60, 2.70, 0.0), p1: (5.60, 2.70, 3.40), r0: 0.14, r1: 0.12, material: "dark-timber"),
+
+        // --- Rustic split-rail timber fences around the wheat field (x = 1.9..8.4, y = -6.7..-0.4) ---
+        // Fence posts (rooted down to z = -1.2)
+        Cylinder(p0: (2.00, -0.40, -1.2), p1: (2.00, -0.40, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (4.10, -0.40, -1.2), p1: (4.10, -0.40, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (6.20, -0.40, -1.2), p1: (6.20, -0.40, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (8.30, -0.40, -1.2), p1: (8.30, -0.40, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (8.30, -2.50, -1.2), p1: (8.30, -2.50, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (8.30, -4.60, -1.2), p1: (8.30, -4.60, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (8.30, -6.70, -1.2), p1: (8.30, -6.70, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (6.20, -6.70, -1.2), p1: (6.20, -6.70, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (4.10, -6.70, -1.2), p1: (4.10, -6.70, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        Cylinder(p0: (2.00, -6.70, -1.2), p1: (2.00, -6.70, 1.15), r0: 0.16, r1: 0.14, material: "dark-timber"),
+        // Split timber fence rails (double height)
+        Cuboid(min: (1.95, -0.52, 0.36), max: (8.35, -0.28, 0.56), material: "timber"),
+        Cuboid(min: (1.95, -0.52, 0.80), max: (8.35, -0.28, 1.00), material: "timber"),
+        Cuboid(min: (8.18, -6.75, 0.36), max: (8.42, -0.35, 0.56), material: "timber"),
+        Cuboid(min: (8.18, -6.75, 0.80), max: (8.42, -0.35, 1.00), material: "timber"),
+        Cuboid(min: (1.95, -6.82, 0.36), max: (8.35, -6.58, 0.56), material: "timber"),
+        Cuboid(min: (1.95, -6.82, 0.80), max: (8.35, -6.58, 1.00), material: "timber"),
+
+        // --- Lush rows of tall swaying golden wheat & crops (Grass, 5 rows x 3 clumps) ---
+        // Row 1 (y = -5.75)
+        RotatedBox(centre: (3.10, -5.75, 0.35), size: (0.48, 0.42, 1.65), rot_deg: (5.0, -6.0, 12.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (3.02, -5.70, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (5.10, -5.75, 0.38), size: (0.50, 0.42, 1.72), rot_deg: (-4.0, 6.0, -18.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        Ellipsoid(centre: (5.18, -5.78, 1.30), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.45))),
+        RotatedBox(centre: (7.05, -5.75, 0.34), size: (0.48, 0.42, 1.62), rot_deg: (6.0, 5.0, 25.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (7.12, -5.68, 1.22), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (4.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -4.0, 8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 6.0, -14.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+
+        // Row 2 (y = -4.65)
+        RotatedBox(centre: (3.15, -4.65, 0.38), size: (0.50, 0.42, 1.70), rot_deg: (-5.0, 5.0, -10.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        Ellipsoid(centre: (3.22, -4.68, 1.28), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.45))),
+        RotatedBox(centre: (5.15, -4.65, 0.35), size: (0.48, 0.42, 1.66), rot_deg: (6.0, -5.0, 18.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (5.08, -4.60, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (7.00, -4.65, 0.36), size: (0.48, 0.42, 1.68), rot_deg: (-4.0, -6.0, -22.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.38))),
+        Ellipsoid(centre: (6.92, -4.68, 1.26), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
+        RotatedBox(centre: (4.15, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -5.0, 16.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.10, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-6.0, 4.0, -8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+
+        // Row 3 (y = -3.55)
+        RotatedBox(centre: (3.08, -3.55, 0.36), size: (0.48, 0.42, 1.68), rot_deg: (4.0, 6.0, 20.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.38))),
+        Ellipsoid(centre: (3.16, -3.50, 1.26), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
+        RotatedBox(centre: (5.05, -3.55, 0.40), size: (0.50, 0.44, 1.75), rot_deg: (-5.0, -5.0, -14.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
+        Ellipsoid(centre: (4.98, -3.60, 1.32), radii: (0.44, 0.38, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.46))),
+        RotatedBox(centre: (7.05, -3.55, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (5.0, -6.0, 12.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (6.98, -3.50, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (4.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-4.0, 5.0, -12.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (6.0, -4.0, 14.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+
+        // Row 4 (y = -2.45)
+        RotatedBox(centre: (3.12, -2.45, 0.36), size: (0.48, 0.42, 1.66), rot_deg: (-6.0, -4.0, -16.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.36))),
+        Ellipsoid(centre: (3.05, -2.50, 1.25), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (5.12, -2.45, 0.38), size: (0.50, 0.42, 1.72), rot_deg: (5.0, 5.0, 10.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        Ellipsoid(centre: (5.18, -2.40, 1.30), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.45))),
+        RotatedBox(centre: (7.02, -2.45, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (-5.0, 6.0, -24.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (7.10, -2.50, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (4.12, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 4.0, 6.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.08, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -5.0, -10.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+
+        // Row 5 (y = -1.35)
+        RotatedBox(centre: (3.10, -1.35, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (5.0, -5.0, 14.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
+        Ellipsoid(centre: (3.04, -1.30, 1.22), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (5.10, -1.35, 0.38), size: (0.50, 0.42, 1.70), rot_deg: (-4.0, 6.0, -12.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.38))),
+        Ellipsoid(centre: (5.16, -1.40, 1.28), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
+        RotatedBox(centre: (7.00, -1.35, 0.36), size: (0.48, 0.42, 1.66), rot_deg: (6.0, 4.0, 22.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.36))),
+        Ellipsoid(centre: (7.06, -1.28, 1.25), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
+        RotatedBox(centre: (4.10, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, 5.0, -8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.05, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -4.0, 12.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+    ],
+)

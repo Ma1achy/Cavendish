@@ -1,0 +1,214 @@
+(
+    description: "Gothic medieval stone village church (11.2x23.6x36.6 m) with deep -8 m battered dark-stone foundation, buttressed 16x9 m stone nave, vaulted chancel apse, steep pitched dark-slate roof, arched stone portal with wide approach steps and hanging lanterns, glowing front rose window and stained-glass lancets, and a soaring 36.6 m square bell-tower steeple with louvered belfry, hanging iron bell, corner pinnacles, and needle spire.",
+    parts: [
+        // --- 1. Deep -8.0 m battered dark-stone foundation & front stone steps ---
+        Cuboid(min: (-5.2, -10.8, -8.0), max: (5.2, 10.6, 0.7), material: "dark-stone"),
+        Cylinder(p0: (0.0, 10.0, -8.0), p1: (0.0, 10.0, 0.7), r0: 4.15, r1: 3.80, material: "dark-stone"),
+        // Wide front (-Y) stepped stone entrance terrace down to z = -8.0 m
+        Cuboid(min: (-3.2, -12.4, -8.0), max: (3.2, -10.6, 0.7), material: "dark-stone"),
+        Cuboid(min: (-3.4, -13.5, -8.0), max: (3.4, -12.2, 0.35), material: "dark-stone"),
+        // Low flanking entrance cheek walls
+        Cuboid(min: (-3.4, -13.3, 0.35), max: (-2.85, -11.4, 1.35), material: "stone"),
+        Cuboid(min: (2.85, -13.3, 0.35), max: (3.4, -11.4, 1.35), material: "stone"),
+
+        // --- 2. Buttressed 16x9 m stone nave & polygonal chancel apse (z = 0.7 .. 14.8 m) ---
+        Cuboid(min: (-4.5, -6.0, 0.7), max: (4.5, 10.0, 14.6), material: "stone"),
+        // Decorative stone eave cornice along nave sides
+        Cuboid(min: (-4.75, -6.0, 8.95), max: (4.75, 10.2, 9.45), material: "dark-stone"),
+        // Semi-circular chancel apse at +Y (y = 10.0, r = 3.55 m, z = 0.7 .. 8.8 m)
+        Cylinder(p0: (0.0, 10.0, 0.7), p1: (0.0, 10.0, 8.8), r0: 3.55, r1: 3.55, material: "stone"),
+        Cylinder(p0: (0.0, 10.0, 8.4), p1: (0.0, 10.0, 8.9), r0: 3.78, r1: 3.78, material: "dark-stone"),
+        // Conical dark-slate apse roof + iron apse finial
+        Cylinder(p0: (0.0, 10.0, 8.75), p1: (0.0, 10.0, 13.0), r0: 3.95, r1: 0.22, material: "roof-slate"),
+        Cylinder(p0: (0.0, 10.0, 12.85), p1: (0.0, 10.0, 14.1), r0: 0.18, r1: 0.16, material: "iron"),
+
+        // 4 pairs of stepped exterior Gothic nave buttresses (West & East)
+        Cuboid(min: (-5.55, -3.55, 0.5), max: (-4.4, -2.45, 9.2), material: "dark-stone"),
+        Cylinder(p0: (-4.98, -3.0, 9.2), p1: (-4.98, -3.0, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (-5.55, -0.05, 0.5), max: (-4.4, 1.05, 9.2), material: "dark-stone"),
+        Cylinder(p0: (-4.98, 0.5, 9.2), p1: (-4.98, 0.5, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (-5.55, 3.45, 0.5), max: (-4.4, 4.55, 9.2), material: "dark-stone"),
+        Cylinder(p0: (-4.98, 4.0, 9.2), p1: (-4.98, 4.0, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (-5.55, 6.95, 0.5), max: (-4.4, 8.05, 9.2), material: "dark-stone"),
+        Cylinder(p0: (-4.98, 7.5, 9.2), p1: (-4.98, 7.5, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+
+        Cuboid(min: (4.4, -3.55, 0.5), max: (5.55, -2.45, 9.2), material: "dark-stone"),
+        Cylinder(p0: (4.98, -3.0, 9.2), p1: (4.98, -3.0, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (4.4, -0.05, 0.5), max: (5.55, 1.05, 9.2), material: "dark-stone"),
+        Cylinder(p0: (4.98, 0.5, 9.2), p1: (4.98, 0.5, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (4.4, 3.45, 0.5), max: (5.55, 4.55, 9.2), material: "dark-stone"),
+        Cylinder(p0: (4.98, 4.0, 9.2), p1: (4.98, 4.0, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+        Cuboid(min: (4.4, 6.95, 0.5), max: (5.55, 8.05, 9.2), material: "dark-stone"),
+        Cylinder(p0: (4.98, 7.5, 9.2), p1: (4.98, 7.5, 10.9), r0: 0.58, r1: 0.16, material: "dark-stone"),
+
+        // Trim nave attic block cleanly to 50.2 deg Gothic gable before placing roof panels
+        RotatedBox(centre: (-3.79, 2.0, 13.38), size: (12.0, 16.4, 4.0), rot_deg: (0.0, -50.2, 0.0), material: "stone", cutout: true),
+        RotatedBox(centre: (3.79, 2.0, 13.38), size: (12.0, 16.4, 4.0), rot_deg: (0.0, 50.2, 0.0), material: "stone", cutout: true),
+
+        // Steep pitched dark-slate nave roof + ridge beam
+        RotatedBox(centre: (-2.75, 2.0, 11.95), size: (8.2, 17.6, 0.52), rot_deg: (0.0, -50.2, 0.0), material: "roof-slate"),
+        RotatedBox(centre: (2.75, 2.0, 11.95), size: (8.2, 17.6, 0.52), rot_deg: (0.0, 50.2, 0.0), material: "roof-slate"),
+        Cuboid(min: (-0.24, -6.6, 14.55), max: (0.24, 10.7, 15.12), material: "dark-stone"),
+
+        // --- 3. Soaring 36.6 m square bell tower & needle spire (x = -3.2..3.2, y = -10.4..-4.0) ---
+        Cuboid(min: (-3.65, -10.85, -8.0), max: (3.65, -3.55, 0.8), material: "dark-stone"),
+        Cuboid(min: (-3.2, -10.4, 0.8), max: (3.2, -4.0, 21.5), material: "stone"),
+        // Tower corner buttress pilasters
+        Cuboid(min: (-3.55, -10.75, 0.8), max: (-2.55, -9.75, 21.5), material: "dark-stone"),
+        Cuboid(min: (2.55, -10.75, 0.8), max: (3.55, -9.75, 21.5), material: "dark-stone"),
+        Cuboid(min: (-3.55, -4.65, 0.8), max: (-2.55, -3.65, 21.5), material: "dark-stone"),
+        Cuboid(min: (2.55, -4.65, 0.8), max: (3.55, -3.65, 21.5), material: "dark-stone"),
+        // Tower horizontal string courses & belfry cornice
+        Cuboid(min: (-3.5, -10.7, 10.4), max: (3.5, -3.7, 10.95), material: "dark-stone"),
+        Cuboid(min: (-3.5, -10.7, 15.6), max: (3.5, -3.7, 16.15), material: "dark-stone"),
+        Cuboid(min: (-3.65, -10.85, 21.1), max: (3.65, -3.55, 21.85), material: "dark-stone"),
+
+        // 4 corner spire pinnacles (z = 21.6 .. 25.8 m)
+        Cuboid(min: (-3.45, -10.65, 21.6), max: (-2.35, -9.55, 23.6), material: "dark-stone"),
+        Cylinder(p0: (-2.9, -10.1, 23.5), p1: (-2.9, -10.1, 25.8), r0: 0.72, r1: 0.14, material: "roof-slate"),
+        Cuboid(min: (2.35, -10.65, 21.6), max: (3.45, -9.55, 23.6), material: "dark-stone"),
+        Cylinder(p0: (2.9, -10.1, 23.5), p1: (2.9, -10.1, 25.8), r0: 0.72, r1: 0.14, material: "roof-slate"),
+        Cuboid(min: (-3.45, -4.85, 21.6), max: (-2.35, -3.75, 23.6), material: "dark-stone"),
+        Cylinder(p0: (-2.9, -4.3, 23.5), p1: (-2.9, -4.3, 25.8), r0: 0.72, r1: 0.14, material: "roof-slate"),
+        Cuboid(min: (2.35, -4.85, 21.6), max: (3.45, -3.75, 23.6), material: "dark-stone"),
+        Cylinder(p0: (2.9, -4.3, 23.5), p1: (2.9, -4.3, 25.8), r0: 0.72, r1: 0.14, material: "roof-slate"),
+
+        // Steep dark-slate needle spire & summit iron cross (z = 21.5 .. 36.6 m)
+        Cuboid(min: (-2.65, -9.85, 21.5), max: (2.65, -4.55, 22.7), material: "dark-stone"),
+        Cylinder(p0: (0.0, -7.2, 22.2), p1: (0.0, -7.2, 35.0), r0: 3.45, r1: 0.22, material: "roof-slate"),
+        Cylinder(p0: (0.0, -7.2, 34.8), p1: (0.0, -7.2, 36.6), r0: 0.20, r1: 0.18, material: "iron"),
+        Cuboid(min: (-0.75, -7.38, 35.7), max: (0.75, -7.02, 36.06), material: "iron"),
+
+        // Projecting front (-Y) gabled stone portal surround
+        Cuboid(min: (-2.35, -11.45, 0.7), max: (2.35, -10.2, 5.2), material: "dark-stone"),
+        RotatedBox(centre: (-1.3, -10.85, 5.4), size: (2.8, 1.5, 0.50), rot_deg: (0.0, -35.0, 0.0), material: "roof-slate"),
+        RotatedBox(centre: (1.3, -10.85, 5.4), size: (2.8, 1.5, 0.50), rot_deg: (0.0, 35.0, 0.0), material: "roof-slate"),
+
+        // --- 4. All cutouts (portal, front rose window, nave/apse lancets, hollow belfry) ---
+        // Arched front (-Y) portal cutout
+        Cuboid(min: (-1.25, -11.6, 0.7), max: (1.25, -9.7, 3.2), material: "dark-stone", cutout: true),
+        Cylinder(p0: (0.0, -11.6, 3.2), p1: (0.0, -9.7, 3.2), r0: 1.25, r1: 1.25, material: "dark-stone", cutout: true),
+
+        // Front (-Y) Rose Window circular cutout (z = 7.8 m, r = 1.65 m)
+        Cylinder(p0: (0.0, -10.6, 7.8), p1: (0.0, -9.3, 7.8), r0: 1.65, r1: 1.65, material: "stone", cutout: true),
+
+        // Hollow belfry chamber & 4 arched belfry openings (z = 16.5 .. 20.6 m)
+        Cuboid(min: (-2.25, -9.45, 16.5), max: (2.25, -4.95, 20.6), material: "stone", cutout: true),
+        Cuboid(min: (-1.1, -10.6, 16.5), max: (1.1, -3.8, 19.3), material: "stone", cutout: true),
+        Cylinder(p0: (0.0, -10.6, 19.3), p1: (0.0, -3.8, 19.3), r0: 1.1, r1: 1.1, material: "stone", cutout: true),
+        Cuboid(min: (-3.4, -8.3, 16.5), max: (3.4, -6.1, 19.3), material: "stone", cutout: true),
+        Cylinder(p0: (-3.4, -7.2, 19.3), p1: (3.4, -7.2, 19.3), r0: 1.1, r1: 1.1, material: "stone", cutout: true),
+
+        // Mid-tower narrow lancet cutouts (-Y, -X, +X at z = 12.0 .. 14.6 m)
+        Cuboid(min: (-0.42, -10.6, 12.0), max: (0.42, -9.4, 14.4), material: "stone", cutout: true),
+        Cuboid(min: (-3.4, -7.62, 12.0), max: (-2.3, -6.78, 14.4), material: "stone", cutout: true),
+        Cuboid(min: (2.3, -7.62, 12.0), max: (3.4, -6.78, 14.4), material: "stone", cutout: true),
+
+        // Nave West (-X) 3 bays of tall Gothic arched lancet cutouts (y = -1.25, 2.25, 5.75)
+        Cuboid(min: (-4.7, -1.9, 3.0), max: (-3.6, -0.6, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (-4.7, -1.25, 6.6), p1: (-3.6, -1.25, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+        Cuboid(min: (-4.7, 1.6, 3.0), max: (-3.6, 2.9, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (-4.7, 2.25, 6.6), p1: (-3.6, 2.25, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+        Cuboid(min: (-4.7, 5.1, 3.0), max: (-3.6, 6.4, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (-4.7, 5.75, 6.6), p1: (-3.6, 5.75, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+
+        // Nave East (+X) 3 bays of tall Gothic arched lancet cutouts
+        Cuboid(min: (3.6, -1.9, 3.0), max: (4.7, -0.6, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (3.6, -1.25, 6.6), p1: (4.7, -1.25, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+        Cuboid(min: (3.6, 1.6, 3.0), max: (4.7, 2.9, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (3.6, 2.25, 6.6), p1: (4.7, 2.25, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+        Cuboid(min: (3.6, 5.1, 3.0), max: (4.7, 6.4, 6.6), material: "stone", cutout: true),
+        Cylinder(p0: (3.6, 5.75, 6.6), p1: (4.7, 5.75, 6.6), r0: 0.65, r1: 0.65, material: "stone", cutout: true),
+
+        // Chancel Apse (+Y & flanks) tall lancet cutouts
+        Cuboid(min: (-0.50, 12.6, 2.8), max: (0.50, 13.8, 6.4), material: "stone", cutout: true),
+        Cylinder(p0: (0.0, 12.6, 6.4), p1: (0.0, 13.8, 6.4), r0: 0.50, r1: 0.50, material: "stone", cutout: true),
+        RotatedBox(centre: (-2.5, 12.0, 4.7), size: (0.95, 1.3, 3.8), rot_deg: (0.0, 0.0, 40.0), material: "stone", cutout: true),
+        RotatedBox(centre: (2.5, 12.0, 4.7), size: (0.95, 1.3, 3.8), rot_deg: (0.0, 0.0, -40.0), material: "stone", cutout: true),
+
+        // --- 5. Oak double doors, glowing stained-glass windows, front rose window & louvers ---
+        // Recessed heavy oak double doors + warm transom glow + iron straps
+        Cuboid(min: (-1.15, -10.25, 0.7), max: (1.15, -9.75, 3.35), material: "dark-timber"),
+        Cylinder(p0: (0.0, -10.20, 3.25), p1: (0.0, -9.75, 3.25), r0: 1.05, r1: 1.05, material: "window-glow"),
+        Cuboid(min: (-1.15, -10.35, 1.45), max: (1.15, -10.0, 1.82), material: "iron"),
+        Cuboid(min: (-1.15, -10.35, 2.45), max: (1.15, -10.0, 2.82), material: "iron"),
+
+        // Front (-Y) Rose Window glow + dark-stone/iron tracery
+        Cylinder(p0: (0.0, -9.85, 7.8), p1: (0.0, -9.35, 7.8), r0: 1.58, r1: 1.58, material: "window-glow"),
+        Cuboid(min: (-0.20, -10.05, 6.2), max: (0.20, -9.65, 9.4), material: "dark-stone"),
+        Cuboid(min: (-1.60, -10.05, 7.60), max: (1.60, -9.65, 8.00), material: "dark-stone"),
+        RotatedBox(centre: (0.0, -9.85, 7.8), size: (0.36, 0.40, 3.15), rot_deg: (0.0, 45.0, 0.0), material: "iron"),
+        RotatedBox(centre: (0.0, -9.85, 7.8), size: (0.36, 0.40, 3.15), rot_deg: (0.0, -45.0, 0.0), material: "iron"),
+        Cylinder(p0: (0.0, -10.10, 7.8), p1: (0.0, -9.60, 7.8), r0: 0.44, r1: 0.44, material: "dark-stone"),
+
+        // Mid-tower glowing slits
+        Cuboid(min: (-0.38, -9.85, 12.1), max: (0.38, -9.45, 14.3), material: "window-glow"),
+        Cuboid(min: (-2.85, -7.58, 12.1), max: (-2.45, -6.82, 14.3), material: "window-glow"),
+        Cuboid(min: (2.45, -7.58, 12.1), max: (2.85, -6.82, 14.3), material: "window-glow"),
+
+        // Nave stained-glass lancets + dark-stone central mullions (West & East)
+        Cuboid(min: (-4.10, -1.85, 3.1), max: (-3.65, -0.65, 6.7), material: "window-glow"),
+        Cylinder(p0: (-4.10, -1.25, 6.6), p1: (-3.65, -1.25, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (-4.22, -1.43, 3.0), max: (-3.82, -1.07, 7.1), material: "dark-stone"),
+
+        Cuboid(min: (-4.10, 1.65, 3.1), max: (-3.65, 2.85, 6.7), material: "window-glow"),
+        Cylinder(p0: (-4.10, 2.25, 6.6), p1: (-3.65, 2.25, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (-4.22, 2.07, 3.0), max: (-3.82, 2.43, 7.1), material: "dark-stone"),
+
+        Cuboid(min: (-4.10, 5.15, 3.1), max: (-3.65, 6.35, 6.7), material: "window-glow"),
+        Cylinder(p0: (-4.10, 5.75, 6.6), p1: (-3.65, 5.75, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (-4.22, 5.57, 3.0), max: (-3.82, 5.93, 7.1), material: "dark-stone"),
+
+        Cuboid(min: (3.65, -1.85, 3.1), max: (4.10, -0.65, 6.7), material: "window-glow"),
+        Cylinder(p0: (3.65, -1.25, 6.6), p1: (4.10, -1.25, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (3.82, -1.43, 3.0), max: (4.22, -1.07, 7.1), material: "dark-stone"),
+
+        Cuboid(min: (3.65, 1.65, 3.1), max: (4.10, 2.85, 6.7), material: "window-glow"),
+        Cylinder(p0: (3.65, 2.25, 6.6), p1: (4.10, 2.25, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (3.82, 2.07, 3.0), max: (4.22, 2.43, 7.1), material: "dark-stone"),
+
+        Cuboid(min: (3.65, 5.15, 3.1), max: (4.10, 6.35, 6.7), material: "window-glow"),
+        Cylinder(p0: (3.65, 5.75, 6.6), p1: (4.10, 5.75, 6.6), r0: 0.60, r1: 0.60, material: "window-glow"),
+        Cuboid(min: (3.82, 5.57, 3.0), max: (4.22, 5.93, 7.1), material: "dark-stone"),
+
+        // Chancel apse stained-glass lancets
+        Cuboid(min: (-0.45, 12.65, 2.9), max: (0.45, 13.20, 6.5), material: "window-glow"),
+        Cylinder(p0: (0.0, 12.65, 6.4), p1: (0.0, 13.20, 6.4), r0: 0.45, r1: 0.45, material: "window-glow"),
+        RotatedBox(centre: (-2.15, 11.7, 4.7), size: (0.85, 0.55, 3.6), rot_deg: (0.0, 0.0, 40.0), material: "window-glow"),
+        RotatedBox(centre: (2.15, 11.7, 4.7), size: (0.85, 0.55, 3.6), rot_deg: (0.0, 0.0, -40.0), material: "window-glow"),
+
+        // --- 6. Louvered belfry openings & hanging iron church bell ---
+        // South (-Y) belfry louvers
+        RotatedBox(centre: (0.0, -10.0, 17.0), size: (2.1, 0.65, 0.36), rot_deg: (35.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.0, -10.0, 17.8), size: (2.1, 0.65, 0.36), rot_deg: (35.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.0, -10.0, 18.6), size: (2.1, 0.65, 0.36), rot_deg: (35.0, 0.0, 0.0), material: "dark-timber"),
+        // North (+Y) belfry louvers
+        RotatedBox(centre: (0.0, -4.4, 17.0), size: (2.1, 0.65, 0.36), rot_deg: (-35.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.0, -4.4, 17.8), size: (2.1, 0.65, 0.36), rot_deg: (-35.0, 0.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (0.0, -4.4, 18.6), size: (2.1, 0.65, 0.36), rot_deg: (-35.0, 0.0, 0.0), material: "dark-timber"),
+        // West (-X) belfry louvers
+        RotatedBox(centre: (-2.8, -7.2, 17.0), size: (0.65, 2.1, 0.36), rot_deg: (0.0, -35.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-2.8, -7.2, 17.8), size: (0.65, 2.1, 0.36), rot_deg: (0.0, -35.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (-2.8, -7.2, 18.6), size: (0.65, 2.1, 0.36), rot_deg: (0.0, -35.0, 0.0), material: "dark-timber"),
+        // East (+X) belfry louvers
+        RotatedBox(centre: (2.8, -7.2, 17.0), size: (0.65, 2.1, 0.36), rot_deg: (0.0, 35.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (2.8, -7.2, 17.8), size: (0.65, 2.1, 0.36), rot_deg: (0.0, 35.0, 0.0), material: "dark-timber"),
+        RotatedBox(centre: (2.8, -7.2, 18.6), size: (0.65, 2.1, 0.36), rot_deg: (0.0, 35.0, 0.0), material: "dark-timber"),
+
+        // Warm belfry interior lantern glow + swinging iron church bell (RopeHanging)
+        Cuboid(min: (-0.8, -8.0, 19.3), max: (0.8, -6.4, 20.1), material: "window-glow"),
+        Cylinder(p0: (0.0, -7.2, 20.5), p1: (0.0, -7.2, 19.2), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 20.5, length_m: 2.8, rigid_bob: true))),
+        Cylinder(p0: (0.0, -7.2, 19.2), p1: (0.0, -7.2, 17.7), r0: 0.36, r1: 0.78, material: "iron", sway: Some(RopeHanging(top_z: 20.5, length_m: 2.8, rigid_bob: true))),
+
+        // --- 7. Flanking hanging iron porch lanterns at South (-Y) portal ---
+        Cuboid(min: (-2.15, -12.15, 3.65), max: (-1.75, -11.2, 4.05), material: "iron"),
+        Cylinder(p0: (-1.95, -11.95, 3.65), p1: (-1.95, -11.95, 3.00), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+        Cuboid(min: (-2.22, -12.22, 2.75), max: (-1.68, -11.68, 3.08), material: "iron", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+        Cuboid(min: (-2.18, -12.18, 2.30), max: (-1.72, -11.72, 2.78), material: "lamp-glow", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+
+        Cuboid(min: (1.75, -12.15, 3.65), max: (2.15, -11.2, 4.05), material: "iron"),
+        Cylinder(p0: (1.95, -11.95, 3.65), p1: (1.95, -11.95, 3.00), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+        Cuboid(min: (1.68, -12.22, 2.75), max: (2.22, -11.68, 3.08), material: "iron", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+        Cuboid(min: (1.72, -12.18, 2.30), max: (2.18, -11.72, 2.78), material: "lamp-glow", sway: Some(RopeHanging(top_z: 3.65, length_m: 1.35, rigid_bob: true))),
+    ],
+)

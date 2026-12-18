@@ -20,9 +20,11 @@
 //! Frames and units: cells of the chunk, `0..32` along each axis, as [`super::ChunkVertex`].
 //! Allowed dependencies: `cav-core`'s chunk cells and the parent module's mesh types.
 
-use cav_core::voxel::world::{ChunkCells, cell_index};
+use std::cell::RefCell;
 
-use super::{Mesh, emit_quad, facing_layer};
+use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, ChunkCells, cell_index};
+
+use super::{Mesh, emit_quad, facing_layer, is_solid_chunk, transpose32};
 use crate::ao;
 
 /// The padded side: the chunk's 32 cells and one layer of its face neighbours on each side.
@@ -119,12 +121,455 @@ impl Padded {
     }
 }
 
+/// Reusable per-thread scratch buffers for zero-allocation bitwise AO meshing.
+struct AoScratch {
+    /// Padded own-chunk materials (`material + 1`, 0 empty) indexed via [`Padded::at`].
+    padded: Box<[u8; PAD * PAD * PAD]>,
+    /// Padded occupancy columns: `occ[z + 1][y + 1]` holds bit `x + 1` (`0..=33`).
+    occ: Box<[[u64; PAD]; PAD]>,
+    /// Exposed cells for the active face (`exposed[z][y]` has bit `x` set).
+    exposed: Box<[[u32; 32]; 32]>,
+    /// Transposed exposed cells per `z`-layer for `±x` faces (`exposed_t[z][x]` has bit `y` set).
+    exposed_t: Box<[[u32; 32]; 32]>,
+    /// Per-slice `(material + 1, AO byte, sway byte)` merge keys for exposed faces.
+    grids: Box<[[(u8, u8, u8); 32]; 32]>,
+}
+
+impl AoScratch {
+    fn new() -> Self {
+        Self {
+            padded: vec![0u8; PAD * PAD * PAD].into_boxed_slice().try_into().expect("PAD^3"),
+            occ: vec![[0u64; PAD]; PAD].into_boxed_slice().try_into().expect("PAD rows"),
+            exposed: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+            exposed_t: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+            grids: vec![[(0u8, 0u8, 0u8); 32]; 32].into_boxed_slice().try_into().expect("32 slice rows"),
+        }
+    }
+}
+
+thread_local! {
+    static AO_SCRATCH: RefCell<AoScratch> = RefCell::new(AoScratch::new());
+}
+
+/// Computes the packed AO byte from 3-bit neighbour windows `m0` (`v - 1`), `m1` (`v`), and `m2`
+/// (`v + 1`) aligned so bit `0` is `u - 1`, bit `1` is `u`, and bit `2` is `u + 1`.
+#[inline]
+fn ao_byte_from_windows(m0: u8, m1: u8, m2: u8) -> u8 {
+    if (m0 | m1 | m2) == 0 {
+        return 0;
+    }
+    let u_neg = (m1 & 1) != 0;
+    let u_pos = (m1 & 4) != 0;
+    let v_neg = (m0 & 2) != 0;
+    let v_pos = (m2 & 2) != 0;
+    let c00 = ao::vertex_occlusion(u_neg, v_neg, (m0 & 1) != 0);
+    let c10 = ao::vertex_occlusion(u_pos, v_neg, (m0 & 4) != 0);
+    let c01 = ao::vertex_occlusion(u_neg, v_pos, (m2 & 1) != 0);
+    let c11 = ao::vertex_occlusion(u_pos, v_pos, (m2 & 4) != 0);
+    c00 | (c10 << 2) | (c01 << 4) | (c11 << 6)
+}
+
+/// [`super::greedy_mesh_chunk_into`] with ambient occlusion baked in, reusing `out`'s allocations.
+pub fn greedy_mesh_chunk_ao_into(
+    cells: &ChunkCells,
+    neighbours: [Option<&ChunkCells>; 6],
+    slot: u16,
+    out: &mut Mesh,
+) {
+    let mut sway_unused = Vec::new();
+    greedy_mesh_chunk_ao_with_sway_into(cells, neighbours, slot, None, out, &mut sway_unused);
+}
+
 /// [`super::greedy_mesh_chunk`] with ambient occlusion baked in: the same exposed faces, merged
 /// as the module's rule says, each quad's four vertices carrying its AO byte in `attributes[3]`.
 /// The mesh says so ([`Mesh::ao`]).
 #[must_use]
 pub fn greedy_mesh_chunk_ao(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6], slot: u16) -> Mesh {
-    greedy_mesh_chunk_ao_with_sway(cells, neighbours, slot, None).0
+    let mut out = Mesh::default();
+    greedy_mesh_chunk_ao_into(cells, neighbours, slot, &mut out);
+    out
+}
+
+/// [`greedy_mesh_chunk_ao_into`] that also includes an optional per-cell `sway_byte` (`32³` slice
+/// indexed by `cell_index([x, y, z])`) in the greedy merge key for swaying materials, filling
+/// `sway_out` with one byte per quad (empty when `sway_grid` is `None`).
+pub fn greedy_mesh_chunk_ao_with_sway_into(
+    cells: &ChunkCells,
+    neighbours: [Option<&ChunkCells>; 6],
+    slot: u16,
+    sway_grid: Option<&[u8]>,
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
+    out.vertices.clear();
+    out.indices.clear();
+    out.ao = true;
+    sway_out.clear();
+    if let Some(sway) = sway_grid {
+        assert!(sway.len() >= CHUNK_CELLS, "sway_grid must hold CHUNK_CELLS bytes");
+    }
+    if cells.leaves.is_empty() {
+        return;
+    }
+    let mut face_skip = 0u8;
+    if is_solid_chunk(cells) {
+        for (face, nb) in neighbours.iter().enumerate() {
+            if nb.is_some_and(is_solid_chunk) {
+                face_skip |= 1u8 << face;
+            }
+        }
+        if face_skip == 0b0011_1111 {
+            return;
+        }
+    }
+    AO_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let AoScratch { padded, occ, exposed, exposed_t, grids } = &mut *scratch;
+        let uniform_mat = (cells.palette.len() == 1).then(|| cells.palette[0].saturating_add(1));
+        occ.fill([0u64; PAD]);
+        let mut occ_z_mask = 0u32;
+        let mut touch_rim = [false; 6];
+        if uniform_mat.is_some() {
+            for leaf in &cells.leaves {
+                let [cx, cy, cz] = cav_core::voxel::morton::decode(leaf.key);
+                let side = (1u32 << leaf.level).min(CHUNK_SIDE - cx.max(cy).max(cz));
+                if side == 0 {
+                    continue;
+                }
+                touch_rim[0] |= cx == 0;
+                touch_rim[1] |= cx + side == CHUNK_SIDE;
+                touch_rim[2] |= cy == 0;
+                touch_rim[3] |= cy + side == CHUNK_SIDE;
+                touch_rim[4] |= cz == 0;
+                touch_rim[5] |= cz + side == CHUNK_SIDE;
+                occ_z_mask |= (u32::MAX >> (32 - side)) << cz;
+                let x_bits = (u64::MAX >> (64 - side)) << (cx + 1);
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        occ[(z + 1) as usize][(y + 1) as usize] |= x_bits;
+                    }
+                }
+            }
+        } else {
+            for leaf in &cells.leaves {
+                let [cx, cy, cz] = cav_core::voxel::morton::decode(leaf.key);
+                let side = (1u32 << leaf.level).min(CHUNK_SIDE - cx.max(cy).max(cz));
+                if side == 0 {
+                    continue;
+                }
+                touch_rim[0] |= cx == 0;
+                touch_rim[1] |= cx + side == CHUNK_SIDE;
+                touch_rim[2] |= cy == 0;
+                touch_rim[3] |= cy + side == CHUNK_SIDE;
+                touch_rim[4] |= cz == 0;
+                touch_rim[5] |= cz + side == CHUNK_SIDE;
+                occ_z_mask |= (u32::MAX >> (32 - side)) << cz;
+                let m = cells.palette[usize::from(leaf.material)].saturating_add(1);
+                let x_bits = (u64::MAX >> (64 - side)) << (cx + 1);
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        occ[(z + 1) as usize][(y + 1) as usize] |= x_bits;
+                        let base = Padded::at(cx as i32, y as i32, z as i32);
+                        padded[base..base + side as usize].fill(m);
+                    }
+                }
+            }
+        }
+        if occ_z_mask == 0 {
+            return;
+        }
+        // Populate all touched face-neighbour layers even when `face_skip` hides that face,
+        // because orthogonal faces along the chunk rim still sample neighbour solidity for AO.
+        for (face, nb) in neighbours.iter().enumerate() {
+            if !touch_rim[face] {
+                continue;
+            }
+            let Some(nb) = nb else { continue };
+            let axis = face / 2;
+            let layer = facing_layer(face);
+            for leaf in &nb.leaves {
+                let lo = cav_core::voxel::morton::decode(leaf.key);
+                let side = 1u32 << leaf.level;
+                if layer < lo[axis] || layer >= lo[axis] + side {
+                    continue;
+                }
+                match axis {
+                    0 => {
+                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                                occ[(z + 1) as usize][(y + 1) as usize] |= bit;
+                            }
+                        }
+                    }
+                    1 => {
+                        let rim_y = if face == 2 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            occ[(z + 1) as usize][rim_y] |= x_bits;
+                        }
+                    }
+                    _ => {
+                        let rim_z = if face == 4 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                            occ[rim_z][(y + 1) as usize] |= x_bits;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut open_buf = [0u64; PAD];
+        for face in 0..6usize {
+            if (face_skip >> face) & 1 != 0 {
+                continue;
+            }
+            let axis = face / 2;
+            let positive = face % 2 == 1;
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut any = 0u32;
+            let mut z_mask = 0u32;
+            let mut oz = occ_z_mask;
+            while oz != 0 {
+                let z = oz.trailing_zeros() as usize;
+                oz &= oz - 1;
+                let mut z_any = 0u32;
+                let row_here = &occ[z + 1];
+                let exp_z = &mut exposed[z];
+                match (axis, positive) {
+                    (0, true) => {
+                        for y in 0..32usize {
+                            let h = row_here[y + 1];
+                            let bits = ((h & !(h >> 1)) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                    (0, false) => {
+                        for y in 0..32usize {
+                            let h = row_here[y + 1];
+                            let bits = ((h & !(h << 1)) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                    (1, true) => {
+                        for y in 0..32usize {
+                            let bits = ((row_here[y + 1] & !row_here[y + 2]) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                    (1, false) => {
+                        for y in 0..32usize {
+                            let bits = ((row_here[y + 1] & !row_here[y]) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                    (_, true) => {
+                        let row_beyond = &occ[z + 2];
+                        for y in 0..32usize {
+                            let bits = ((row_here[y + 1] & !row_beyond[y + 1]) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                    (_, false) => {
+                        let row_beyond = &occ[z];
+                        for y in 0..32usize {
+                            let bits = ((row_here[y + 1] & !row_beyond[y + 1]) >> 1) as u32;
+                            exp_z[y] = bits;
+                            z_any |= bits;
+                        }
+                    }
+                }
+                any |= z_any;
+                z_mask |= u32::from(z_any != 0) << z;
+            }
+            if any == 0 {
+                continue;
+            }
+            if axis == 0 {
+                let mut zm = z_mask;
+                while zm != 0 {
+                    let z = zm.trailing_zeros() as usize;
+                    zm &= zm - 1;
+                    exposed_t[z] = transpose32(exposed[z]);
+                }
+            }
+            let (pad_u, pad_v) = match axis {
+                0 => (PAD, PAD * PAD),
+                1 => (PAD * PAD, 1),
+                _ => (1, PAD),
+            };
+            let (sway_u, sway_v) = match axis {
+                0 => (32usize, 1024usize),
+                1 => (1024usize, 1usize),
+                _ => (1usize, 32usize),
+            };
+            for slice in 0..32usize {
+                let rows_b: [u32; 32] = match axis {
+                    0 => {
+                        if (any >> slice) & 1 == 0 {
+                            continue;
+                        }
+                        let mut rows = [0u32; 32];
+                        let mut zm = z_mask;
+                        while zm != 0 {
+                            let b = zm.trailing_zeros() as usize;
+                            zm &= zm - 1;
+                            rows[b] = exposed_t[b][slice];
+                        }
+                        rows
+                    }
+                    1 => {
+                        let mut col = [0u32; 32];
+                        let mut slice_any = 0u32;
+                        let mut zm = z_mask;
+                        while zm != 0 {
+                            let a = zm.trailing_zeros() as usize;
+                            zm &= zm - 1;
+                            let w = exposed[a][slice];
+                            col[a] = w;
+                            slice_any |= w;
+                        }
+                        if slice_any == 0 {
+                            continue;
+                        }
+                        transpose32(col)
+                    }
+                    _ => {
+                        if (z_mask >> slice) & 1 == 0 {
+                            continue;
+                        }
+                        exposed[slice]
+                    }
+                };
+
+                let open_coord = slice + if positive { 2 } else { 0 };
+                let open_rows: &[u64; PAD] = match axis {
+                    0 => {
+                        for oz_i in 0..PAD {
+                            let row_arr = &occ[oz_i];
+                            let mut bits = 0u64;
+                            for (oy_i, &val) in row_arr.iter().enumerate() {
+                                bits |= ((val >> open_coord) & 1) << oy_i;
+                            }
+                            open_buf[oz_i] = bits;
+                        }
+                        &open_buf
+                    }
+                    1 => {
+                        open_buf.fill(0);
+                        for (oz_i, occ_z) in occ.iter().enumerate() {
+                            let mut w = occ_z[open_coord];
+                            while w != 0 {
+                                let ox = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                open_buf[ox] |= 1u64 << oz_i;
+                            }
+                        }
+                        &open_buf
+                    }
+                    _ => &occ[open_coord],
+                };
+
+                let pad_base = match axis {
+                    0 => Padded::at(slice as i32, 0, 0),
+                    1 => Padded::at(0, slice as i32, 0),
+                    _ => Padded::at(0, 0, slice as i32),
+                };
+                let sway_base = match axis {
+                    0 => cell_index([slice as u32, 0, 0]),
+                    1 => cell_index([0, slice as u32, 0]),
+                    _ => cell_index([0, 0, slice as u32]),
+                };
+
+                for (b, &row_bits) in rows_b.iter().enumerate() {
+                    let mut bits = row_bits;
+                    if bits == 0 {
+                        continue;
+                    }
+                    let r0 = open_rows[b];
+                    let r1 = open_rows[b + 1];
+                    let r2 = open_rows[b + 2];
+                    let row_open_any = (r0 | r1 | r2) != 0;
+                    let pad_row = pad_base + b * pad_v;
+                    let sway_row = sway_base + b * sway_v;
+                    while bits != 0 {
+                        let a = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let m = uniform_mat.unwrap_or_else(|| padded[pad_row + a * pad_u]);
+                        let byte = if row_open_any {
+                            let m0 = (r0 >> a) as u8 & 7;
+                            let m1 = (r1 >> a) as u8 & 7;
+                            let m2 = (r2 >> a) as u8 & 7;
+                            ao_byte_from_windows(m0, m1, m2)
+                        } else {
+                            0
+                        };
+                        let sway_byte = sway_grid.map_or(0, |s| s[sway_row + a * sway_u]);
+                        grids[b][a] = (m, byte, sway_byte);
+                    }
+                }
+
+                let mut active_rows = rows_b;
+                let plane = (slice + usize::from(positive)) as u16;
+                for b in 0..32usize {
+                    while active_rows[b] != 0 {
+                        let a = active_rows[b].trailing_zeros() as usize;
+                        let key @ (m, byte, sway_byte) = grids[b][a];
+                        let mut width = 1usize;
+                        if ao::constant_along_u(byte) {
+                            while a + width < 32
+                                && ((active_rows[b] >> (a + width)) & 1) != 0
+                                && grids[b][a + width] == key
+                            {
+                                width += 1;
+                            }
+                        }
+                        let w_mask = (u32::MAX >> (32 - width)) << a;
+                        active_rows[b] &= !w_mask;
+                        let mut height = 1usize;
+                        if ao::constant_along_v(byte) {
+                            while b + height < 32
+                                && (active_rows[b + height] & w_mask) == w_mask
+                                && (a..a + width).all(|x| grids[b + height][x] == key)
+                            {
+                                active_rows[b + height] &= !w_mask;
+                                height += 1;
+                            }
+                        }
+                        let first = out.vertices.len();
+                        emit_quad(
+                            out,
+                            face,
+                            axis,
+                            u,
+                            v,
+                            plane,
+                            a as u16,
+                            b as u16,
+                            width as u16,
+                            height as u16,
+                            m - 1,
+                            slot,
+                        );
+                        for vertex in &mut out.vertices[first..] {
+                            vertex.attributes[3] = byte;
+                        }
+                        if sway_grid.is_some() {
+                            sway_out.push(sway_byte);
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// [`greedy_mesh_chunk_ao`] that also includes an optional per-cell `sway_byte` (`32³` slice
@@ -138,99 +583,9 @@ pub fn greedy_mesh_chunk_ao_with_sway(
     slot: u16,
     sway_grid: Option<&[u8]>,
 ) -> (Mesh, Vec<u8>) {
-    let mut out = Mesh { ao: true, ..Mesh::default() };
+    let mut out = Mesh::default();
     let mut sway_out = Vec::new();
-    if cells.leaves.is_empty() {
-        return (out, sway_out);
-    }
-    let padded = Padded::new(cells, neighbours);
-    // Every exposed face of every cell, by face and slice: `(material + 1, AO byte, sway byte)`,
-    // material 0 for none. One pass over the cells; each solid cell tests its six sides once.
-    let mut grids = vec![[[(0u8, 0u8, 0u8); 32]; 32]; 6 * 32];
-    let mut any = [0u32; 6];
-    for z in 0..32i32 {
-        for y in 0..32i32 {
-            for x in 0..32i32 {
-                let p = [x, y, z];
-                let m = padded.material(p);
-                if m == 0 {
-                    continue;
-                }
-                let sway_byte = sway_grid.map_or(0, |s| s[cell_index([x as u32, y as u32, z as u32])]);
-                for face in 0..6usize {
-                    let axis = face / 2;
-                    let mut beyond = p;
-                    beyond[axis] += if face % 2 == 1 { 1 } else { -1 };
-                    if padded.solid(beyond) {
-                        continue;
-                    }
-                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                    grids[face * 32 + p[axis] as usize][p[v] as usize][p[u] as usize] =
-                        (m, padded.face_ao(p, face), sway_byte);
-                    any[face] |= 1 << p[axis];
-                }
-            }
-        }
-    }
-    for face in 0..6usize {
-        let axis = face / 2;
-        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-        let positive = face % 2 == 1;
-        for slice in 0..32usize {
-            if (any[face] >> slice) & 1 == 0 {
-                continue;
-            }
-            let grid = &grids[face * 32 + slice];
-            let plane = (slice + usize::from(positive)) as u16;
-            let mut used = [[false; 32]; 32];
-            for b in 0..32usize {
-                for a in 0..32usize {
-                    let key @ (m, byte, sway_byte) = grid[b][a];
-                    if m == 0 || used[b][a] {
-                        continue;
-                    }
-                    let mut width = 1usize;
-                    if ao::constant_along_u(byte) {
-                        while a + width < 32 && !used[b][a + width] && grid[b][a + width] == key {
-                            width += 1;
-                        }
-                    }
-                    let mut height = 1usize;
-                    if ao::constant_along_v(byte) {
-                        while b + height < 32
-                            && (a..a + width).all(|x| !used[b + height][x] && grid[b + height][x] == key)
-                        {
-                            height += 1;
-                        }
-                    }
-                    for row in used.iter_mut().skip(b).take(height) {
-                        row[a..a + width].fill(true);
-                    }
-                    let first = out.vertices.len();
-                    emit_quad(
-                        &mut out,
-                        face,
-                        axis,
-                        u,
-                        v,
-                        plane,
-                        a as u16,
-                        b as u16,
-                        width as u16,
-                        height as u16,
-                        m - 1,
-                        slot,
-                    );
-                    for vertex in &mut out.vertices[first..] {
-                        vertex.attributes[3] = byte;
-                    }
-                    if sway_grid.is_some() {
-                        sway_out.push(sway_byte);
-                    }
-                }
-            }
-        }
-    }
+    greedy_mesh_chunk_ao_with_sway_into(cells, neighbours, slot, sway_grid, &mut out, &mut sway_out);
     (out, sway_out)
 }
 

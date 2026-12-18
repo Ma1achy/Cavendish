@@ -1,0 +1,149 @@
+(
+    description: "9.0 m overhead street lantern string with iron wall-mount brackets, catenary rope (RopeCable), and 3 hanging swaying emissive warm lanterns (RopeHanging).",
+    parts: [
+        // --- Iron wall-mount anchor brackets at X = +/-4.5 m ---
+        Cuboid(min: (-4.72, -0.22, 4.95), max: (-4.34, 0.22, 5.75), material: "iron"),
+        Cylinder(p0: (-4.55, 0.0, 5.35), p1: (-4.20, 0.0, 5.35), r0: 0.20, r1: 0.18, material: "iron"),
+        Cuboid(min: (4.34, -0.22, 4.95), max: (4.72, 0.22, 5.75), material: "iron"),
+        Cylinder(p0: (4.55, 0.0, 5.35), p1: (4.20, 0.0, 5.35), r0: 0.20, r1: 0.18, material: "iron"),
+
+        // --- Spanning catenary rope (RopeCable) ---
+        Cylinder(
+            p0: (-4.50, 0.0, 5.35),
+            p1: (-2.70, 0.0, 4.85),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(p0: (-4.5, 0.0, 5.35), p1: (4.5, 0.0, 5.35))),
+        ),
+        Cylinder(
+            p0: (-2.70, 0.0, 4.85),
+            p1: (-0.90, 0.0, 4.58),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(p0: (-4.5, 0.0, 5.35), p1: (4.5, 0.0, 5.35))),
+        ),
+        Cylinder(
+            p0: (-0.90, 0.0, 4.58),
+            p1: (0.90, 0.0, 4.58),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(p0: (-4.5, 0.0, 5.35), p1: (4.5, 0.0, 5.35))),
+        ),
+        Cylinder(
+            p0: (0.90, 0.0, 4.58),
+            p1: (2.70, 0.0, 4.85),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(p0: (-4.5, 0.0, 5.35), p1: (4.5, 0.0, 5.35))),
+        ),
+        Cylinder(
+            p0: (2.70, 0.0, 4.85),
+            p1: (4.50, 0.0, 5.35),
+            r0: 0.18,
+            r1: 0.18,
+            material: "rope",
+            sway: Some(RopeCable(p0: (-4.5, 0.0, 5.35), p1: (4.5, 0.0, 5.35))),
+        ),
+
+        // --- 3 hanging swaying emissive warm lanterns (RopeHanging) ---
+        // 1. West lantern (-2.4, 0.0)
+        Cylinder(
+            p0: (-2.40, 0.0, 4.82),
+            p1: (-2.40, 0.0, 4.18),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-2.40, 0.0, 4.02),
+            p1: (-2.40, 0.0, 4.35),
+            r0: 0.38,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-2.66, -0.26, 3.48),
+            max: (-2.14, 0.26, 4.05),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (-2.40, 0.0, 3.50),
+            p1: (-2.40, 0.0, 3.22),
+            r0: 0.32,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+
+        // 2. Centre lantern (0.0, 0.0)
+        Cylinder(
+            p0: (0.0, 0.0, 4.58),
+            p1: (0.0, 0.0, 3.92),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.58, length_m: 1.58, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 3.76),
+            p1: (0.0, 0.0, 4.10),
+            r0: 0.40,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.58, length_m: 1.58, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (-0.28, -0.28, 3.20),
+            max: (0.28, 0.28, 3.79),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 4.58, length_m: 1.58, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (0.0, 0.0, 3.22),
+            p1: (0.0, 0.0, 2.94),
+            r0: 0.34,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.58, length_m: 1.58, rigid_bob: true)),
+        ),
+
+        // 3. East lantern (2.4, 0.0)
+        Cylinder(
+            p0: (2.40, 0.0, 4.82),
+            p1: (2.40, 0.0, 4.18),
+            r0: 0.18,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (2.40, 0.0, 4.02),
+            p1: (2.40, 0.0, 4.35),
+            r0: 0.38,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (2.14, -0.26, 3.48),
+            max: (2.66, 0.26, 4.05),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (2.40, 0.0, 3.50),
+            p1: (2.40, 0.0, 3.22),
+            r0: 0.32,
+            r1: 0.18,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.82, length_m: 1.55, rigid_bob: true)),
+        ),
+    ],
+)

@@ -374,7 +374,10 @@ fn quad_corner_clip(
     cell[(axis + 1u) % 3u] = a + c.x * width;
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let position = slot_position(slot, cell);
-    let displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    var displaced = position;
+    if (w.wind[0].x >= 0.5) && ((((word_y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5)) {
+        displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    }
     return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c), 1.0);
 }
 
@@ -430,7 +433,10 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let plane = cell[axis];
     let position = slot_position(slot, cell.xyz);
     let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
-    let displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    var displaced = position;
+    if w.wind[0].x >= 0.5 {
+        displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    }
     let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
@@ -498,28 +504,52 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     let slot = slots[d.slot];
     let position = slot_position(slot, cell);
     let material = word.y & 255u;
-    let displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    let sway_active =
+        (w.wind[0].x >= 0.5) && ((((word.y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5));
+    var displaced = position;
+    if sway_active {
+        displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+    }
     let clip_pos = pad_quad_tangent(displaced, slot, axis, c);
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
-    if viewport.x > 0.0 {
-        var clips = array<vec4<f32>, 4>(
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
-            quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
-        let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
-        if ahead {
-            var px: array<vec2<f32>, 4>;
-            for (var k = 0u; k < 4u; k = k + 1u) {
-                px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
-            }
-            let off = thin_face_offset(px, c);
-            if (off.x != 0.0) || (off.y != 0.0) {
-                out.clip = vec4<f32>(
-                    out.clip.xy + off / (0.5 * viewport) * out.clip.w,
-                    out.clip.z * (1.0 - THIN_PUSH),
-                    out.clip.w);
+    if viewport.x > 0.0 && out.clip.w > 1.0e-6 {
+        let u_m = f32(width) * slot.lo_cell.w;
+        let v_m = f32(height) * slot.lo_cell.w;
+        let min_span = min(u_m, v_m);
+        let diag_m = length(vec2<f32>(u_m, v_m));
+        let face_n = axis_normal(face);
+        var min_ndv = abs(dot(w.forward.xyz, face_n));
+        if w.eye.w <= 0.5 {
+            let to_pos = position - w.eye.xyz;
+            let max_dist = length(to_pos) + diag_m;
+            min_ndv = abs(dot(to_pos, face_n)) / max(max_dist, 1.0e-6);
+        }
+        let proj_x = length(vec3<f32>(w.view_proj[0].x, w.view_proj[1].x, w.view_proj[2].x));
+        let proj_y = length(vec3<f32>(w.view_proj[0].y, w.view_proj[1].y, w.view_proj[2].y));
+        let px_scale = min(0.5 * viewport.x * proj_x, 0.5 * viewport.y * proj_y);
+        let max_w = select(out.clip.w + diag_m, out.clip.w, w.eye.w > 0.5);
+        let ppm_lo = px_scale / max_w;
+        let fast_non_thin = !sway_active && (min_ndv >= 0.25) && (min_span * ppm_lo >= 6.0);
+        if !fast_non_thin {
+            var clips = array<vec4<f32>, 4>(
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
+                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
+            let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
+            if ahead {
+                var px: array<vec2<f32>, 4>;
+                for (var k = 0u; k < 4u; k = k + 1u) {
+                    px[k] = clips[k].xy / clips[k].w * 0.5 * viewport;
+                }
+                let off = thin_face_offset(px, c);
+                if (off.x != 0.0) || (off.y != 0.0) {
+                    out.clip = vec4<f32>(
+                        out.clip.xy + off / (0.5 * viewport) * out.clip.w,
+                        out.clip.z * (1.0 - THIN_PUSH),
+                        out.clip.w);
+                }
             }
         }
     }
@@ -527,8 +557,13 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         out.ao = ao_corner(ao_bits, c);
     }
     let scale_byte = (word.y >> 24u) & 255u;
-    let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
-    let splat_flag = select(0u, 1u, emitter_is_splatted(slot, word, em_vp));
+    var splat_flag = 0u;
+    if w.look.z >= 0.5 && w.look.w > 0.0 && (w.colour.w < 0.5 || scale_byte > 0u) {
+        let em_vp = vec2<f32>(f32(w.draws.w & 65535u), f32((w.draws.w >> 16u) & 65535u));
+        if emitter_is_splatted(slot, word, em_vp) {
+            splat_flag = 1u;
+        }
+    }
     out.local = position;
     out.info = vec4<u32>(
         face | (material << 8u) | (slot.info.x << 16u),

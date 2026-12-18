@@ -1,0 +1,458 @@
+(
+    description: "Cozy two-storey jettied half-timbered medieval pub and tavern (11.8 x 12.6 x 11.4 m) with deep stone foundation skirt down to z = -8.0, overhanging upper storey on timber brackets, steep terracotta gabled roof with front dormer window, warm glowing leaded windows, stone chimney, wrought-iron bracket with swaying hanging wooden pub sign, doorway lantern, outdoor oak drinking benches, and ale kegs.",
+    parts: [
+        // --- Deep stone foundation skirt (z = -8.0..0.40 m) & front flagged terrace ---
+        Cuboid(
+            min: (-5.00, -4.80, -8.0),
+            max: (5.00, 4.80, 0.40),
+            material: "dark-stone",
+        ),
+        Cuboid(
+            min: (-5.00, 4.40, -8.0),
+            max: (5.00, 7.60, 0.38),
+            material: "dark-stone",
+        ),
+        // Ground-floor stone tavern walls & battered plinth (z = 0.40..3.30 m)
+        Cuboid(
+            min: (-4.60, -4.40, 0.40),
+            max: (4.60, 4.40, 3.30),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (-4.80, -4.60, 0.40),
+            max: (4.80, 4.60, 1.15),
+            material: "dark-stone",
+        ),
+        // Recessed heavy oak tavern doorway (+Y North street facade)
+        Cuboid(
+            min: (-0.85, 3.85, 0.38),
+            max: (0.85, 4.65, 2.60),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.85, 3.65, 0.38),
+            max: (0.85, 4.05, 2.60),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-1.10, 4.10, 2.52),
+            max: (1.10, 4.65, 2.92),
+            material: "dark-timber",
+        ),
+        // Ground-floor warm glowing leaded windows (front left, front right, west, east)
+        Cuboid(
+            min: (-3.85, 3.85, 1.25),
+            max: (-2.15, 4.60, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-3.85, 3.65, 1.25),
+            max: (-2.15, 4.05, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-3.18, 3.98, 1.25),
+            max: (-2.82, 4.38, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.85, 3.98, 1.72),
+            max: (-2.15, 4.38, 2.02),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.15, 3.85, 1.25),
+            max: (3.85, 4.60, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (2.15, 3.65, 1.25),
+            max: (3.85, 4.05, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (2.82, 3.98, 1.25),
+            max: (3.18, 4.38, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.15, 3.98, 1.72),
+            max: (3.85, 4.38, 2.02),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.80, -0.80, 1.25),
+            max: (-4.05, 0.80, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.25, -0.80, 1.25),
+            max: (-3.85, 0.80, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-4.60, -0.18, 1.25),
+            max: (-4.20, 0.18, 2.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.05, -0.80, 1.25),
+            max: (4.80, 0.80, 2.45),
+            material: "stone",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.85, -0.80, 1.25),
+            max: (4.25, 0.80, 2.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (4.20, -0.18, 1.25),
+            max: (4.60, 0.18, 2.45),
+            material: "dark-timber",
+        ),
+
+        // --- Jettied half-timbered upper storey & 38-deg East-West gable (z = 3.30..10.45 m) ---
+        Cuboid(
+            min: (-5.15, -4.90, 3.30),
+            max: (5.15, 5.20, 10.45),
+            material: "plaster",
+        ),
+        // Trim attic block to 38-deg gable (ridge along X at y = 0.15)
+        RotatedBox(
+            centre: (0.0, 3.752, 9.804),
+            size: (11.8, 10.0, 3.5),
+            rot_deg: (-38.0, 0.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        RotatedBox(
+            centre: (0.0, -3.452, 9.804),
+            size: (11.8, 10.0, 3.5),
+            rot_deg: (38.0, 0.0, 0.0),
+            material: "plaster",
+            cutout: true,
+        ),
+        // Carved timber jetty brackets supporting the +Y upper overhang
+        RotatedBox(
+            centre: (-4.20, 4.65, 2.88),
+            size: (0.36, 0.42, 1.25),
+            rot_deg: (-40.0, 0.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-2.10, 4.65, 2.88),
+            size: (0.36, 0.42, 1.25),
+            rot_deg: (-40.0, 0.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (0.0, 4.65, 2.88),
+            size: (0.36, 0.42, 1.25),
+            rot_deg: (-40.0, 0.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (2.10, 4.65, 2.88),
+            size: (0.36, 0.42, 1.25),
+            rot_deg: (-40.0, 0.0, 0.0),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (4.20, 4.65, 2.88),
+            size: (0.36, 0.42, 1.25),
+            rot_deg: (-40.0, 0.0, 0.0),
+            material: "dark-timber",
+        ),
+        // Half-timbered jetty sill, eave beams, corner posts, and diagonal braces
+        Cuboid(
+            min: (-5.30, -5.05, 3.25),
+            max: (5.30, 5.35, 3.65),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.30, -5.05, 6.12),
+            max: (5.30, 5.35, 6.50),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.26, 4.92, 3.30),
+            max: (-4.88, 5.32, 6.50),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.88, 4.92, 3.30),
+            max: (5.26, 5.32, 6.50),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.26, -5.02, 3.30),
+            max: (-4.88, -4.62, 6.50),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.88, -5.02, 3.30),
+            max: (5.26, -4.62, 6.50),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.20, 4.94, 3.30),
+            max: (0.20, 5.30, 6.50),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-1.30, 5.12, 4.88),
+            size: (0.34, 0.38, 3.20),
+            rot_deg: (0.0, 42.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (1.30, 5.12, 4.88),
+            size: (0.34, 0.38, 3.20),
+            rot_deg: (0.0, -42.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-5.06, 2.65, 4.88),
+            size: (0.38, 0.34, 3.20),
+            rot_deg: (42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (-5.06, -2.35, 4.88),
+            size: (0.38, 0.34, 3.20),
+            rot_deg: (-42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (5.06, 2.65, 4.88),
+            size: (0.38, 0.34, 3.20),
+            rot_deg: (42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        RotatedBox(
+            centre: (5.06, -2.35, 4.88),
+            size: (0.38, 0.34, 3.20),
+            rot_deg: (-42.0, 0.0, 0.0),
+            material: "timber",
+        ),
+        // Upper-floor warm glowing leaded windows (front & side gables)
+        Cuboid(
+            min: (-4.10, 4.68, 4.10),
+            max: (-2.50, 5.40, 5.45),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.10, 4.48, 4.10),
+            max: (-2.50, 4.86, 5.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-3.48, 4.82, 4.10),
+            max: (-3.12, 5.20, 5.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-4.10, 4.82, 4.64),
+            max: (-2.50, 5.20, 4.94),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.50, 4.68, 4.10),
+            max: (4.10, 5.40, 5.45),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (2.50, 4.48, 4.10),
+            max: (4.10, 4.86, 5.45),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (3.12, 4.82, 4.10),
+            max: (3.48, 5.20, 5.45),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (2.50, 4.82, 4.64),
+            max: (4.10, 5.20, 4.94),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.35, -0.55, 7.05),
+            max: (-4.60, 0.85, 8.30),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-4.80, -0.55, 7.05),
+            max: (-4.42, 0.85, 8.30),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (4.60, -0.55, 7.05),
+            max: (5.35, 0.85, 8.30),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (4.42, -0.55, 7.05),
+            max: (4.80, 0.85, 8.30),
+            material: "window-glow",
+        ),
+
+        // --- Steep terracotta gabled roof, front dormer window & stone chimney ---
+        RotatedBox(
+            centre: (0.0, 2.62, 8.48),
+            size: (11.80, 7.60, 0.42),
+            rot_deg: (-38.0, 0.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        RotatedBox(
+            centre: (0.0, -2.32, 8.48),
+            size: (11.80, 7.60, 0.42),
+            rot_deg: (38.0, 0.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        Cuboid(
+            min: (-5.95, -0.05, 10.22),
+            max: (5.95, 0.35, 10.64),
+            material: "dark-timber",
+        ),
+        // Featured front-facing gabled dormer window
+        Cuboid(
+            min: (-1.15, 1.55, 6.95),
+            max: (1.15, 4.15, 8.70),
+            material: "plaster",
+        ),
+        Cuboid(
+            min: (-0.68, 3.60, 7.25),
+            max: (0.68, 4.30, 8.35),
+            material: "plaster",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-0.68, 3.40, 7.25),
+            max: (0.68, 3.80, 8.35),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-0.16, 3.74, 7.25),
+            max: (0.16, 4.12, 8.35),
+            material: "dark-timber",
+        ),
+        RotatedBox(
+            centre: (-0.75, 2.95, 8.92),
+            size: (1.75, 3.05, 0.36),
+            rot_deg: (0.0, -32.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        RotatedBox(
+            centre: (0.75, 2.95, 8.92),
+            size: (1.75, 3.05, 0.36),
+            rot_deg: (0.0, 32.0, 0.0),
+            material: "roof-terracotta",
+        ),
+        // Tall stone tavern chimney stack
+        Cuboid(
+            min: (-3.75, -1.65, 6.50),
+            max: (-2.45, -0.35, 11.20),
+            material: "stone",
+        ),
+        Cuboid(
+            min: (-3.92, -1.82, 10.95),
+            max: (-2.28, -0.18, 11.38),
+            material: "dark-stone",
+        ),
+        Cylinder(
+            p0: (-3.10, -1.00, 11.35),
+            p1: (-3.10, -1.00, 11.78),
+            r0: 0.34,
+            r1: 0.30,
+            material: "dark-stone",
+        ),
+
+        // --- Wrought-iron bracket with swaying hanging wooden pub sign (RopeHanging) ---
+        Cuboid(
+            min: (1.42, 5.10, 4.45),
+            max: (1.78, 6.75, 4.82),
+            material: "iron",
+        ),
+        RotatedBox(
+            centre: (1.60, 5.65, 4.15),
+            size: (0.30, 0.30, 1.15),
+            rot_deg: (-45.0, 0.0, 0.0),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (1.60, 5.75, 4.55),
+            p1: (1.60, 5.75, 4.00),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.55, length_m: 1.35, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (1.60, 6.45, 4.55),
+            p1: (1.60, 6.45, 4.00),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 4.55, length_m: 1.35, rigid_bob: true)),
+        ),
+        Cuboid(
+            min: (1.44, 5.45, 3.22),
+            max: (1.76, 6.70, 4.04),
+            material: "timber",
+            sway: Some(RopeHanging(top_z: 4.55, length_m: 1.35, rigid_bob: true)),
+        ),
+        // Hanging warm doorway lantern
+        Cuboid(
+            min: (-0.18, 4.40, 2.85),
+            max: (0.18, 5.45, 3.18),
+            material: "iron",
+        ),
+        Cylinder(
+            p0: (0.0, 5.25, 2.88),
+            p1: (0.0, 5.25, 2.40),
+            r0: 0.14,
+            r1: 0.14,
+            material: "iron",
+            sway: Some(RopeHanging(top_z: 2.88, length_m: 0.88, rigid_bob: true)),
+        ),
+        Cylinder(
+            p0: (0.0, 5.25, 2.42),
+            p1: (0.0, 5.25, 2.02),
+            r0: 0.22,
+            r1: 0.18,
+            material: "lamp-glow",
+            sway: Some(RopeHanging(top_z: 2.88, length_m: 0.88, rigid_bob: true)),
+        ),
+
+        // --- Outdoor oak drinking benches, tables & iron-hooped ale kegs ---
+        // Left oak table & benches
+        Cuboid(min: (-3.65, 5.75, 0.92), max: (-1.75, 6.65, 1.24), material: "timber"),
+        Cuboid(min: (-3.45, 5.88, 0.38), max: (-3.08, 6.52, 0.94), material: "dark-timber"),
+        Cuboid(min: (-2.32, 5.88, 0.38), max: (-1.95, 6.52, 0.94), material: "dark-timber"),
+        Cuboid(min: (-3.65, 5.22, 0.62), max: (-1.75, 5.62, 0.86), material: "timber"),
+        Cuboid(min: (-3.65, 6.78, 0.62), max: (-1.75, 7.18, 0.86), material: "timber"),
+        // Right oak table & benches
+        Cuboid(min: (1.75, 5.75, 0.92), max: (3.65, 6.65, 1.24), material: "timber"),
+        Cuboid(min: (1.95, 5.88, 0.38), max: (2.32, 6.52, 0.94), material: "dark-timber"),
+        Cuboid(min: (3.08, 5.88, 0.38), max: (3.45, 6.52, 0.94), material: "dark-timber"),
+        Cuboid(min: (1.75, 5.22, 0.62), max: (3.65, 5.62, 0.86), material: "timber"),
+        Cuboid(min: (1.75, 6.78, 0.62), max: (3.65, 7.18, 0.86), material: "timber"),
+        // Upright & racked oak ale kegs by the entrance
+        Cylinder(p0: (-1.35, 4.95, 0.38), p1: (-1.35, 4.95, 1.32), r0: 0.38, r1: 0.38, material: "timber"),
+        Cylinder(p0: (-1.35, 4.95, 0.56), p1: (-1.35, 4.95, 0.72), r0: 0.40, r1: 0.40, material: "iron"),
+        Cylinder(p0: (-1.35, 4.95, 0.98), p1: (-1.35, 4.95, 1.14), r0: 0.40, r1: 0.40, material: "iron"),
+        Cylinder(p0: (4.25, 5.10, 0.38), p1: (4.25, 5.10, 1.32), r0: 0.38, r1: 0.38, material: "timber"),
+        Cylinder(p0: (4.25, 5.10, 0.56), p1: (4.25, 5.10, 0.72), r0: 0.40, r1: 0.40, material: "iron"),
+        Cylinder(p0: (4.25, 5.10, 0.98), p1: (4.25, 5.10, 1.14), r0: 0.40, r1: 0.40, material: "iron"),
+    ],
+)
