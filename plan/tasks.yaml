@@ -1647,6 +1647,7 @@
   title: "Web audio (docs/research/audio.md sections 3.4 and 6.1): the AudioWorklet host with the control plane and audio plane split, tick-keyed parameter snapshots by postMessage (no SharedArrayBuffer), the Wasm instance in the worklet, cpal and the worklet host checked; SA-7 as in -02 on both targets, SA-20 the offline render's bytes equal between a native and a Wasm build (control: libm sin in the sound path, which differs by platform). After -02 and S17"
 - id: TASK-S31-10
   milestone: S31
+  status: done
   title: "Sources (docs/research/audio.md section 8): contact impacts from the physics, footsteps, vehicles (engine orders, tyre rolling), wind noise, user emitters, each a SoundSource with a physical power spectrum, the CC0 sample manifest with licence per file; SA-15a the generator's band powers equal power to 1 % (control: peak instead of rms gives 2x energy). After -03, S6, S7"
 - id: TASK-S31-11
   milestone: S31
