@@ -385,7 +385,8 @@
 # cav-sim::world::live_cut::tests, +1 net in cav-render::world::tests [6 new replacing 5 retired
 # band/dither tests], +2 in cav-engine::world::tests, +1 in cav-engine::world::cuts::tests):
 # quick 2215 + 13 = 2228.
-quick 2228
+# TASK-S21-32 (Stars from a catalogue): +5 quick tests (cav-core st1..st3, cav-render sky_stars WGSL + CPU twin); quick 2228 + 5 = 2233.
+quick 2233
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -460,7 +461,8 @@ quick 2228
 # gpu 212 + 3 = 215.
 # TASK-S25-59 (7 retired gpu_the_band_* tests replaced 1-for-1 by 7 gpu_lt6_* tests in gpu_holes.rs,
 # plus +1 un-ignored gpu_a_still_camera_draws_the_same_frame in gpu_flicker.rs): gpu 215 + 1 = 216.
-gpu 216
+# TASK-S21-32 (Stars from a catalogue): +2 gpu tests (cav-render gpu_stars st4..st6); gpu 216 + 2 = 218.
+gpu 218
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
