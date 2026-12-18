@@ -1160,6 +1160,7 @@ impl HdrPipelines {
         resolve_scratch: &mut HdrResolveScratch,
         pyramid: &mut BloomPyramid,
         colour_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         post: &HdrPost,
         mut splat: Option<crate::emitter_splat::HdrSplatContext<'_>>,
         mut sky_splat: Option<crate::sky::HdrSkyDiscSplatContext<'_>>,
@@ -1236,12 +1237,13 @@ impl HdrPipelines {
                             slots: ctx.buffers.slots,
                             draws: ctx.buffers.draws,
                             culled: ctx.buffers.culled,
+                            world_stamp: Some(ctx.buffers.stamp),
                             resolved_depth_view: ctx.resolved_depth_view,
                             resolve_scratch_view: resolved_view,
                             hdr_scene_view: &targets.scene_view,
                             hdr_depth_view: ctx.hdr_depth_view,
                         };
-                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, timing)
+                        ctx.pipelines.encode(gpu, encoder, ctx.state, &input, bg_cache, timing)
                     } else {
                         (0, 0, 0, 0, 0)
                     };
@@ -1259,6 +1261,7 @@ impl HdrPipelines {
                         resolved_view,
                         &targets.scene_view,
                         ctx.hdr_depth_view,
+                        bg_cache,
                         timing,
                     )
                 } else {
@@ -1276,6 +1279,7 @@ impl HdrPipelines {
                             resolved_view,
                             &targets.scene_view,
                             ctx.hdr_depth_view,
+                            bg_cache,
                             ctx.stars,
                             ctx.photometry,
                             ctx.bloom_active && post.bloom_strength > 0.0,

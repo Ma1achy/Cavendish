@@ -2028,6 +2028,7 @@ impl SkyDiscSplatPipelines {
         resolve_scratch_view: &wgpu::TextureView,
         hdr_scene_view: &wgpu::TextureView,
         hdr_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         timing: &mut FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         state.ensure_allocated(gpu);
@@ -2036,29 +2037,47 @@ impl SkyDiscSplatPipelines {
         let indirect_init: [u32; 4] = [6, 0, 0, 0];
         tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
 
-        let compute_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky disc splat compute"),
-            layout: &self.compute_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 1, resource: instances_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
-            ],
-        });
-        let draw_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky disc splat draw"),
-            layout: &self.draw_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
-            ],
-        });
+        let compute_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyDiscSplatCompute,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky disc splat compute"),
+                    layout: &self.compute_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 1, resource: instances_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
+        let draw_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyDiscSplatDraw,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky disc splat draw"),
+                    layout: &self.draw_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2067,7 +2086,7 @@ impl SkyDiscSplatPipelines {
             });
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, sky_bind_group, &[]);
-            cpass.set_bind_group(1, &compute_bg1, &[]);
+            cpass.set_bind_group(1, compute_bg1.as_ref(), &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
 
@@ -2086,7 +2105,7 @@ impl SkyDiscSplatPipelines {
             });
             bpass.set_pipeline(&self.bloom_splat_pipeline);
             bpass.set_bind_group(0, sky_bind_group, &[]);
-            bpass.set_bind_group(1, &draw_bg1, &[]);
+            bpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             bpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
@@ -2115,7 +2134,7 @@ impl SkyDiscSplatPipelines {
             });
             rpass.set_pipeline(&self.scene_readd_pipeline);
             rpass.set_bind_group(0, sky_bind_group, &[]);
-            rpass.set_bind_group(1, &draw_bg1, &[]);
+            rpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             rpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
@@ -2129,14 +2148,16 @@ impl SkyDiscSplatPipelines {
 pub(crate) struct SkyDiscSplatState {
     instances: Option<TrackedBuffer>,
     indirect: Option<TrackedBuffer>,
+    stamp: Option<crate::renderer::ResourceStamp>,
 }
 
 impl SkyDiscSplatState {
     pub(crate) const fn new() -> Self {
-        Self { instances: None, indirect: None }
+        Self { instances: None, indirect: None, stamp: None }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.stamp = None;
         self.indirect = None;
         self.instances = None;
     }
@@ -2160,6 +2181,7 @@ impl SkyDiscSplatState {
             16,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         ));
+        self.stamp = Some(crate::renderer::ResourceStamp::new());
     }
 }
 
@@ -2443,6 +2465,7 @@ impl SkyStarsPipelines {
         resolve_scratch_view: &wgpu::TextureView,
         hdr_scene_view: &wgpu::TextureView,
         hdr_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         stars: StarField,
         photometry: Photometry,
         bloom_active: bool,
@@ -2475,31 +2498,49 @@ impl SkyStarsPipelines {
         tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
         bytes_uploaded += (size_of::<StarUniform>() + 16) as u64;
 
-        let compute_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky stars compute"),
-            layout: &self.compute_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: records_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: indirect_buf.as_entire_binding() },
-            ],
-        });
-        let draw_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky stars draw"),
-            layout: &self.draw_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 5, resource: instances_buf.as_entire_binding() },
-            ],
-        });
+        let compute_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyStarsCompute,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky stars compute"),
+                    layout: &self.compute_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 2, resource: records_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: indirect_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
+        let draw_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyStarsDraw,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky stars draw"),
+                    layout: &self.draw_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 5, resource: instances_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
 
         let workgroups = (star_count as u32).div_ceil(64);
         {
@@ -2509,7 +2550,7 @@ impl SkyStarsPipelines {
             });
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, sky_bind_group, &[]);
-            cpass.set_bind_group(1, &compute_bg1, &[]);
+            cpass.set_bind_group(1, compute_bg1.as_ref(), &[]);
             cpass.dispatch_workgroups(workgroups, 1, 1);
         }
 
@@ -2532,7 +2573,7 @@ impl SkyStarsPipelines {
             });
             bpass.set_pipeline(&self.bloom_splat_pipeline);
             bpass.set_bind_group(0, sky_bind_group, &[]);
-            bpass.set_bind_group(1, &draw_bg1, &[]);
+            bpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             bpass.draw_indirect(indirect_buf.raw(), 0);
             passes += 1;
             draws += 1;
@@ -2564,7 +2605,7 @@ impl SkyStarsPipelines {
             });
             rpass.set_pipeline(&self.scene_readd_pipeline);
             rpass.set_bind_group(0, sky_bind_group, &[]);
-            rpass.set_bind_group(1, &draw_bg1, &[]);
+            rpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             rpass.draw_indirect(indirect_buf.raw(), 0);
             passes += 1;
             draws += 1;
@@ -2586,6 +2627,7 @@ pub(crate) struct SkyStarsState {
     capacity: usize,
     active_count: usize,
     uploaded_key: Option<StarUploadKey>,
+    stamp: Option<crate::renderer::ResourceStamp>,
 }
 
 impl SkyStarsState {
@@ -2598,10 +2640,12 @@ impl SkyStarsState {
             capacity: 0,
             active_count: 0,
             uploaded_key: None,
+            stamp: None,
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.stamp = None;
         self.uploaded_key = None;
         self.active_count = 0;
         self.capacity = 0;
@@ -2680,6 +2724,7 @@ impl SkyStarsState {
                 16,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             ));
+            self.stamp = Some(crate::renderer::ResourceStamp::new());
             self.capacity = max_cap;
         }
 

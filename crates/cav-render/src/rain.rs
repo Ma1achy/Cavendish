@@ -458,6 +458,7 @@ pub(crate) struct RainGpu {
     uniform: TrackedBuffer,
     lut_cache: BTreeMap<u32, RainbowPhaseLut>,
     random_draw_counter: u64,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 impl RainGpu {
@@ -514,6 +515,7 @@ impl RainGpu {
             uniform,
             lut_cache: BTreeMap::new(),
             random_draw_counter: 0,
+            stamp: crate::renderer::ResourceStamp::new(),
         }
     }
 
@@ -536,6 +538,7 @@ impl RainGpu {
         camera: &Camera,
         pane_size: [u32; 2],
         resolved_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         scene_target_view: &wgpu::TextureView,
         hdr_samples: Option<u32>,
         rain: &RainSource,
@@ -579,17 +582,26 @@ impl RainGpu {
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
         let uploaded = size_of::<RainUniform>() as u64;
 
-        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rain"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-            ],
-        });
+        let bg = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::Rain,
+            Some(&self.stamp),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rain"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                    ],
+                })
+            },
+        );
         let pipe = if let Some(samples) = hdr_samples {
             if self.hdr_pipeline.as_ref().is_none_or(|(s, _)| *s != samples) {
                 self.hdr_pipeline = Some((
@@ -615,7 +627,7 @@ impl RainGpu {
                 ..Default::default()
             });
             pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg.as_ref(), &[]);
             pass.draw(0..3, 0..1);
         }
         (1, 1, uploaded)

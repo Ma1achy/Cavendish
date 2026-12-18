@@ -762,22 +762,47 @@ fn tile_coord(x: f64, tile_size: f64) -> i32 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum TileStorage {
+    Dense { ox: i32, oy: i32, nx: usize, ny: usize, ranges: Vec<(u32, u32)>, pool: Vec<usize> },
+    Sparse(BTreeMap<(i32, i32), Vec<usize>>),
+}
+
+impl TileStorage {
+    fn get(&self, tx: i32, ty: i32) -> &[usize] {
+        match self {
+            Self::Dense { ox, oy, nx, ny, ranges, pool } => {
+                let dx = i64::from(tx) - i64::from(*ox);
+                let dy = i64::from(ty) - i64::from(*oy);
+                if dx < 0 || dy < 0 || dx >= *nx as i64 || dy >= *ny as i64 {
+                    return &[];
+                }
+                let (start, len) = ranges[dy as usize * *nx + dx as usize];
+                &pool[start as usize..(start + len) as usize]
+            }
+            Self::Sparse(map) => map.get(&(tx, ty)).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
 /// 2-D spatial tile index over all [`PrefabInstanceSolid`]s in a world.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrefabSpatialIndex {
     instances: Vec<Arc<PrefabInstanceSolid>>,
     tile_size: f64,
-    tiles: BTreeMap<(i32, i32), Vec<usize>>,
+    tiles: TileStorage,
     material_bounds: Vec<(u8, Aabb)>,
     extent: Option<Aabb>,
 }
+
+const MAX_DENSE_TILES: i64 = 65_536;
 
 impl PrefabSpatialIndex {
     /// Indexes `instances` into a `PREFAB_TILE_SIZE_M` 2-D tile grid.
     #[must_use]
     pub fn new(instances: Vec<Arc<PrefabInstanceSolid>>) -> Self {
         let tile_size = PREFAB_TILE_SIZE_M;
-        let mut tiles: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        let mut tiles_map: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
         let mut mat_boxes: [Option<Aabb>; MAX_MATERIALS] = [None; MAX_MATERIALS];
         let mut extent: Option<Aabb> = None;
 
@@ -800,7 +825,7 @@ impl PrefabSpatialIndex {
             let ty1 = tile_coord(b.hi.y, tile_size);
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    tiles.entry((tx, ty)).or_default().push(idx);
+                    tiles_map.entry((tx, ty)).or_default().push(idx);
                 }
             }
         }
@@ -810,6 +835,33 @@ impl PrefabSpatialIndex {
                 material_bounds.push((m as u8, b));
             }
         }
+        let tiles = if let Some(ext) = extent {
+            let ox = tile_coord(ext.lo.x, tile_size);
+            let tx1 = tile_coord(ext.hi.x, tile_size);
+            let oy = tile_coord(ext.lo.y, tile_size);
+            let ty1 = tile_coord(ext.hi.y, tile_size);
+            let nx_i = (i64::from(tx1) - i64::from(ox) + 1).max(0);
+            let ny_i = (i64::from(ty1) - i64::from(oy) + 1).max(0);
+            if nx_i > 0 && ny_i > 0 && nx_i.saturating_mul(ny_i) <= MAX_DENSE_TILES {
+                let (nx, ny) = (nx_i as usize, ny_i as usize);
+                let mut ranges = vec![(0u32, 0u32); nx * ny];
+                let total: usize = tiles_map.values().map(Vec::len).sum();
+                let mut pool = Vec::with_capacity(total);
+                for ((tx, ty), list) in tiles_map {
+                    let dx = (i64::from(tx) - i64::from(ox)) as usize;
+                    let dy = (i64::from(ty) - i64::from(oy)) as usize;
+                    let start = pool.len() as u32;
+                    let len = list.len() as u32;
+                    pool.extend_from_slice(&list);
+                    ranges[dy * nx + dx] = (start, len);
+                }
+                TileStorage::Dense { ox, oy, nx, ny, ranges, pool }
+            } else {
+                TileStorage::Sparse(tiles_map)
+            }
+        } else {
+            TileStorage::Sparse(tiles_map)
+        };
         Self { instances, tile_size, tiles, material_bounds, extent }
     }
 
@@ -843,7 +895,7 @@ impl PrefabSpatialIndex {
     pub fn eval_at(&self, p: Vec3) -> Option<(u8, Option<f32>)> {
         let tx = tile_coord(p.x, self.tile_size);
         let ty = tile_coord(p.y, self.tile_size);
-        let list = self.tiles.get(&(tx, ty))?;
+        let list = self.tiles.get(tx, ty);
         for &idx in list {
             if let Some(hit) = self.instances[idx].eval_world(p) {
                 return Some(hit);
@@ -900,9 +952,8 @@ impl PrefabSpatialIndex {
         if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    if let Some(list) = self.tiles.get(&(tx, ty))
-                        && list.iter().any(|&idx| matches_inst(&self.instances[idx]))
-                    {
+                    let list = self.tiles.get(tx, ty);
+                    if !list.is_empty() && list.iter().any(|&idx| matches_inst(&self.instances[idx])) {
                         return true;
                     }
                 }
@@ -910,6 +961,120 @@ impl PrefabSpatialIndex {
             false
         } else {
             self.instances.iter().any(|inst| matches_inst(inst))
+        }
+    }
+
+    /// Builds per-material disjoint [`Solid`] slices restricted to instances overlapping `boxed`.
+    /// Every point `p` and sub-box `b` inside `boxed` evaluates identically to the global index,
+    /// without scanning distant instances or unrelated world materials.
+    #[must_use]
+    pub fn local_slices(&self, boxed: &Aabb) -> Vec<(PrefabLocalMaterialSolid, u8)> {
+        let Some(ext) = self.extent else { return Vec::new() };
+        if !ext.overlaps(boxed) {
+            return Vec::new();
+        }
+        let query = Aabb::new(
+            Vec3::new(boxed.lo.x.max(ext.lo.x), boxed.lo.y.max(ext.lo.y), boxed.lo.z.max(ext.lo.z)),
+            Vec3::new(boxed.hi.x.min(ext.hi.x), boxed.hi.y.min(ext.hi.y), boxed.hi.z.min(ext.hi.z)),
+        );
+        let tx0 = tile_coord(query.lo.x, self.tile_size);
+        let tx1 = tile_coord(query.hi.x, self.tile_size);
+        let ty0 = tile_coord(query.lo.y, self.tile_size);
+        let ty1 = tile_coord(query.hi.y, self.tile_size);
+        if tx0 > tx1 || ty0 > ty1 {
+            return Vec::new();
+        }
+        let nx = i64::from(tx1) - i64::from(tx0) + 1;
+        let ny = i64::from(ty1) - i64::from(ty0) + 1;
+        let mut local_instances: Vec<Arc<PrefabInstanceSolid>> = Vec::new();
+        if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
+            let mut candidate_ids: Vec<usize> = Vec::new();
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    candidate_ids.extend_from_slice(self.tiles.get(tx, ty));
+                }
+            }
+            if candidate_ids.is_empty() {
+                return Vec::new();
+            }
+            candidate_ids.sort_unstable();
+            candidate_ids.dedup();
+            for idx in candidate_ids {
+                let inst = &self.instances[idx];
+                if inst.bounds().overlaps(boxed) {
+                    local_instances.push(Arc::clone(inst));
+                }
+            }
+        } else {
+            for inst in &self.instances {
+                if inst.bounds().overlaps(boxed) {
+                    local_instances.push(Arc::clone(inst));
+                }
+            }
+        }
+        if local_instances.is_empty() {
+            return Vec::new();
+        }
+        let mut mat_boxes: [Option<Aabb>; MAX_MATERIALS] = [None; MAX_MATERIALS];
+        for inst in &local_instances {
+            for &(m, mb) in inst.all_material_bounds() {
+                if mb.overlaps(boxed) {
+                    let slot = &mut mat_boxes[usize::from(m)];
+                    *slot = Some(match *slot {
+                        None => mb,
+                        Some(prev) => prev.union(&mb),
+                    });
+                }
+            }
+        }
+        let shared: Arc<[Arc<PrefabInstanceSolid>]> = Arc::from(local_instances);
+        let mut out = Vec::new();
+        for (m, b_opt) in mat_boxes.into_iter().enumerate() {
+            if let Some(bounds) = b_opt {
+                let material = m as u8;
+                out.push((
+                    PrefabLocalMaterialSolid { instances: Arc::clone(&shared), material, bounds },
+                    material,
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Chunk- or brick-local [`Solid`] slice restricting [`PrefabSpatialIndex`] to only instances
+/// overlapping that region in precedence order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefabLocalMaterialSolid {
+    instances: Arc<[Arc<PrefabInstanceSolid>]>,
+    material: u8,
+    bounds: Aabb,
+}
+
+impl Solid for PrefabLocalMaterialSolid {
+    fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        if !aabb_contains(&self.bounds, p) {
+            return false;
+        }
+        for inst in self.instances.iter() {
+            if let Some((m, _)) = inst.eval_world(p) {
+                return m == self.material;
+            }
+        }
+        false
+    }
+
+    fn cover(&self, b: &Aabb) -> Cover {
+        if self.bounds.overlaps(b)
+            && self.instances.iter().any(|inst| inst.overlaps_material(b, self.material))
+        {
+            Cover::Mixed
+        } else {
+            Cover::Outside
         }
     }
 }

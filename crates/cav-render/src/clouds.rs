@@ -681,6 +681,7 @@ struct CloudsC2Scratch {
     size: [u32; 2],
     tex: TrackedTexture,
     view: wgpu::TextureView,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 impl CloudsC2Scratch {
@@ -703,7 +704,7 @@ impl CloudsC2Scratch {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        Self { size: half, tex, view }
+        Self { size: half, tex, view, stamp: crate::renderer::ResourceStamp::new() }
     }
 }
 
@@ -775,14 +776,12 @@ impl DomeCacheKey {
 
 struct CloudsDomeState {
     tex: TrackedTexture,
-    view: wgpu::TextureView,
     depth_tex: TrackedTexture,
-    depth_view: wgpu::TextureView,
     march_uniform: TrackedBuffer,
     comp_uniform: TrackedBuffer,
     march_bg_1: wgpu::BindGroup,
     march_pipeline: wgpu::ComputePipeline,
-    comp_layout: wgpu::BindGroupLayout,
+    comp_bg_0: wgpu::BindGroup,
     comp_pipeline_layout: wgpu::PipelineLayout,
     comp_module: wgpu::ShaderModule,
     comp_display: wgpu::RenderPipeline,
@@ -971,19 +970,29 @@ impl CloudsDomeState {
             bind_group_layouts: &[Some(&comp_layout), Some(march_depth_layout), Some(aerial_layout)],
             immediate_size: 0,
         });
+        let comp_bg_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds dome comp 0"),
+            layout: &comp_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: comp_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+            ],
+        });
         let comp_display =
             make_dome_comp_pipeline(device, &comp_pipeline_layout, &comp_module, COLOUR_FORMAT, 1);
 
         Self {
             tex,
-            view,
             depth_tex,
-            depth_view,
             march_uniform,
             comp_uniform,
             march_bg_1,
             march_pipeline,
-            comp_layout,
+            comp_bg_0,
             comp_pipeline_layout,
             comp_module,
             comp_display,
@@ -1009,10 +1018,11 @@ struct CloudsReprojectState {
     curr_tex: TrackedTexture,
     curr_view: wgpu::TextureView,
     uniform: TrackedBuffer,
-    layout_3: wgpu::BindGroupLayout,
+    reproj_bg_3: [wgpu::BindGroup; 2],
     pipeline: wgpu::RenderPipeline,
     prev_view_proj: Option<([[f32; 4]; 4], [f64; 3])>,
     frame_idx: u32,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 impl CloudsReprojectState {
@@ -1118,6 +1128,30 @@ impl CloudsReprojectState {
             multiview_mask: None,
             cache: None,
         });
+        let reproj_bg_3 = [
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds reproj 3 (phase 0)"),
+                layout: &layout_3,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&prev_view),
+                    },
+                ],
+            }),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds reproj 3 (phase 1)"),
+                layout: &layout_3,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&curr_view),
+                    },
+                ],
+            }),
+        ];
         Self {
             size: half,
             prev_tex,
@@ -1125,10 +1159,11 @@ impl CloudsReprojectState {
             curr_tex,
             curr_view,
             uniform,
-            layout_3,
+            reproj_bg_3,
             pipeline,
             prev_view_proj: None,
             frame_idx: 0,
+            stamp: crate::renderer::ResourceStamp::new(),
         }
     }
 
@@ -1172,6 +1207,7 @@ struct CloudsC2Resources {
     pending_lat_horiz: f32,
     pending_base_altitude_m: f32,
     pending_observer_height_m: f32,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 impl CloudsC2Resources {
@@ -1347,7 +1383,7 @@ impl CloudsC2Resources {
                     binding: 1,
                     visibility: march_vis,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
@@ -1357,7 +1393,7 @@ impl CloudsC2Resources {
                     binding: 2,
                     visibility: march_vis,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
@@ -1373,7 +1409,23 @@ impl CloudsC2Resources {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: march_vis,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
+        });
+        let trilinear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clouds c2 trilinear"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
         });
         let march_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clouds c2 march depth"),
@@ -1405,6 +1457,10 @@ impl CloudsC2Resources {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&weather_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&trilinear_sampler),
                 },
             ],
         });
@@ -1580,6 +1636,7 @@ impl CloudsC2Resources {
             pending_lat_horiz: 0.0,
             pending_base_altitude_m: 1_200.0,
             pending_observer_height_m: 1.6,
+            stamp: crate::renderer::ResourceStamp::new(),
         }
     }
 
@@ -2233,6 +2290,7 @@ impl CloudsGpu {
         camera: &Camera,
         pane_size: [u32; 2],
         resolved_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         aerial_group: &wgpu::BindGroup,
         aerial_layout: &wgpu::BindGroupLayout,
         scene_target_view: &wgpu::TextureView,
@@ -2272,29 +2330,23 @@ impl CloudsGpu {
                     uploaded += size_of::<CloudDomeCompositeUniform>() as u64;
                 }
 
-                let comp_bg_0 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds dome comp 0"),
-                    layout: &dome.comp_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: dome.comp_uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&dome.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&dome.depth_view),
-                        },
-                    ],
-                });
-                let comp_bg_1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds dome comp depth"),
-                    layout: &c2.march_depth_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                    }],
-                });
+                let comp_bg_1 = crate::renderer::resolve_pane_bg(
+                    bg_cache,
+                    crate::renderer::PaneBgKind::CloudsC2MarchDepth,
+                    Some(&c2.stamp),
+                    None,
+                    0,
+                    || {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("clouds dome comp depth"),
+                            layout: &c2.march_depth_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                            }],
+                        })
+                    },
+                );
                 let comp_pipe = if let Some(samples) = hdr_samples {
                     if dome.comp_hdr.as_ref().is_none_or(|(s, _)| *s != samples) {
                         dome.comp_hdr = Some((
@@ -2326,8 +2378,8 @@ impl CloudsGpu {
                         ..Default::default()
                     });
                     pass.set_pipeline(comp_pipe);
-                    pass.set_bind_group(0, &comp_bg_0, &[]);
-                    pass.set_bind_group(1, &comp_bg_1, &[]);
+                    pass.set_bind_group(0, &dome.comp_bg_0, &[]);
+                    pass.set_bind_group(1, comp_bg_1.as_ref(), &[]);
                     pass.set_bind_group(2, aerial_group, &[]);
                     pass.draw(0..3, 0..1);
                 }
@@ -2358,16 +2410,26 @@ impl CloudsGpu {
                     uploaded += size_of::<CloudCompositeUniform>() as u64;
                 }
 
-                let march_bg_1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds c2 march depth"),
-                    layout: &c2.march_depth_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                    }],
-                });
+                let march_bg_1 = crate::renderer::resolve_pane_bg(
+                    bg_cache,
+                    crate::renderer::PaneBgKind::CloudsC2MarchDepth,
+                    Some(&c2.stamp),
+                    None,
+                    0,
+                    || {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("clouds c2 march depth"),
+                            layout: &c2.march_depth_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                            }],
+                        })
+                    },
+                );
 
-                let scratch_view = &c2.scratch.as_ref().expect("allocated above").view;
+                let scratch = c2.scratch.as_ref().expect("allocated above");
+                let scratch_view = &scratch.view;
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("clouds march"),
@@ -2386,26 +2448,38 @@ impl CloudsGpu {
                     });
                     pass.set_pipeline(&c2.march_pipeline);
                     pass.set_bind_group(0, &c2.march_bg_0, &[]);
-                    pass.set_bind_group(1, &march_bg_1, &[]);
+                    pass.set_bind_group(1, march_bg_1.as_ref(), &[]);
                     pass.set_bind_group(2, aerial_group, &[]);
                     pass.draw(0..3, 0..1);
                 }
 
-                let comp_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds c2 composite"),
-                    layout: &c2.comp_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: c2.comp_uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(scratch_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                        },
-                    ],
-                });
+                let comp_bg = crate::renderer::resolve_pane_bg(
+                    bg_cache,
+                    crate::renderer::PaneBgKind::CloudsC2Composite,
+                    Some(&c2.stamp),
+                    Some(&scratch.stamp),
+                    0,
+                    || {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("clouds c2 composite"),
+                            layout: &c2.comp_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: c2.comp_uniform.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(scratch_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                                },
+                            ],
+                        })
+                    },
+                );
                 let comp_pipe = if let Some(samples) = hdr_samples {
                     if c2.comp_hdr.as_ref().is_none_or(|(s, _)| *s != samples) {
                         c2.comp_hdr = Some((
@@ -2438,7 +2512,7 @@ impl CloudsGpu {
                         ..Default::default()
                     });
                     pass.set_pipeline(comp_pipe);
-                    pass.set_bind_group(0, &comp_bg, &[]);
+                    pass.set_bind_group(0, comp_bg.as_ref(), &[]);
                     pass.draw(0..3, 0..1);
                 }
                 (2, 2, uploaded)
@@ -2495,25 +2569,25 @@ impl CloudsGpu {
                 tracked::write_buffer(gpu, &reproj.uniform, 0, bytemuck::bytes_of(&reproj_u));
                 uploaded += size_of::<CloudReprojectUniform>() as u64;
 
-                let march_bg_1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds reproj depth"),
-                    layout: &c2.march_depth_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                    }],
-                });
-                let reproj_bg_3 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds reproj 3"),
-                    layout: &reproj.layout_3,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: reproj.uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&reproj.prev_view),
-                        },
-                    ],
-                });
+                let phase = (reproj.frame_idx & 1) as usize;
+                let march_bg_1 = crate::renderer::resolve_pane_bg(
+                    bg_cache,
+                    crate::renderer::PaneBgKind::CloudsC2MarchDepth,
+                    Some(&c2.stamp),
+                    None,
+                    0,
+                    || {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("clouds reproj depth"),
+                            layout: &c2.march_depth_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                            }],
+                        })
+                    },
+                );
+                let reproj_bg_3 = &reproj.reproj_bg_3[phase];
 
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2533,27 +2607,39 @@ impl CloudsGpu {
                     });
                     pass.set_pipeline(&reproj.pipeline);
                     pass.set_bind_group(0, &c2.march_bg_0, &[]);
-                    pass.set_bind_group(1, &march_bg_1, &[]);
+                    pass.set_bind_group(1, march_bg_1.as_ref(), &[]);
                     pass.set_bind_group(2, aerial_group, &[]);
-                    pass.set_bind_group(3, &reproj_bg_3, &[]);
+                    pass.set_bind_group(3, reproj_bg_3, &[]);
                     pass.draw(0..3, 0..1);
                 }
 
-                let comp_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("clouds reproj composite"),
-                    layout: &c2.comp_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: c2.comp_uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&reproj.curr_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                        },
-                    ],
-                });
+                let comp_bg = crate::renderer::resolve_pane_bg(
+                    bg_cache,
+                    crate::renderer::PaneBgKind::CloudsReprojComposite,
+                    Some(&c2.stamp),
+                    Some(&reproj.stamp),
+                    phase as u64,
+                    || {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("clouds reproj composite"),
+                            layout: &c2.comp_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: c2.comp_uniform.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&reproj.curr_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                                },
+                            ],
+                        })
+                    },
+                );
                 let comp_pipe = if let Some(samples) = hdr_samples {
                     if c2.comp_hdr.as_ref().is_none_or(|(s, _)| *s != samples) {
                         c2.comp_hdr = Some((
@@ -2586,7 +2672,7 @@ impl CloudsGpu {
                         ..Default::default()
                     });
                     pass.set_pipeline(comp_pipe);
-                    pass.set_bind_group(0, &comp_bg, &[]);
+                    pass.set_bind_group(0, comp_bg.as_ref(), &[]);
                     pass.draw(0..3, 0..1);
                 }
 
@@ -2660,12 +2746,24 @@ mod tests {
         assert_eq!(validate_wgsl(dome_march_src), Ok(()));
         assert_eq!(validate_wgsl(dome_comp_src), Ok(()));
         assert_eq!(validate_wgsl(reproj_src), Ok(()));
-        assert_eq!(march_src.matches("textureSample").count(), 0, "core WebGPU only");
+        assert_eq!(march_src.matches("textureSample(").count(), 0, "core WebGPU only");
         assert_eq!(comp_src.matches("textureSample").count(), 0, "core WebGPU only");
-        assert_eq!(shadow_map_src.matches("textureSample").count(), 0, "core WebGPU only");
-        assert_eq!(dome_march_src.matches("textureSample").count(), 0, "core WebGPU only");
+        assert_eq!(shadow_map_src.matches("textureSample(").count(), 0, "core WebGPU only");
+        assert_eq!(dome_march_src.matches("textureSample(").count(), 0, "core WebGPU only");
         assert_eq!(dome_comp_src.matches("textureSample").count(), 0, "core WebGPU only");
-        assert_eq!(reproj_src.matches("textureSample").count(), 0, "core WebGPU only");
+        assert_eq!(reproj_src.matches("textureSample(").count(), 0, "core WebGPU only");
+        assert_eq!(march_src.matches("textureSampleLevel(").count(), 2, "hardware trilinear shape+erosion");
+        assert_eq!(
+            shadow_map_src.matches("textureSampleLevel(").count(),
+            2,
+            "hardware trilinear shape+erosion"
+        );
+        assert_eq!(
+            dome_march_src.matches("textureSampleLevel(").count(),
+            2,
+            "hardware trilinear shape+erosion"
+        );
+        assert_eq!(reproj_src.matches("textureSampleLevel(").count(), 2, "hardware trilinear shape+erosion");
         assert_eq!(size_of::<CloudDomeMarchUniform>(), 32);
         assert_eq!(size_of::<CloudDomeCompositeUniform>(), 112);
         assert_eq!(size_of::<CloudReprojectUniform>(), 96);

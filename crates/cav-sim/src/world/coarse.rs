@@ -19,11 +19,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cav_core::voxel::Aabb;
+use cav_core::voxel::Cover;
 use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
-use cav_core::voxel::coarse::{
-    CoarseBrick, CoarseCache, CoarseSource, Probe, build, probe_pieces, sample_pieces,
-};
-use cav_core::voxel::world::{ChunkKey, WorldGrid};
+use cav_core::voxel::coarse::{CoarseBrick, CoarseCache, CoarseSource, Probe, build, sample_pieces};
+use cav_core::voxel::world::{ChunkKey, Piece, WorldGrid};
 
 use super::World;
 
@@ -276,7 +275,32 @@ impl CoarseSource for CoarseWorld<'_> {
         if self.world.base.is_some() || self.overlaps_override(level, key) {
             return Probe::Mixed;
         }
-        probe_pieces(&self.world.all_pieces(), &boxed)
+        let mut any = false;
+        for (solid, material) in &self.world.solids {
+            match solid.cover(&boxed) {
+                Cover::Outside => {}
+                Cover::Inside if !any => return Probe::Full(*material),
+                _ => any = true,
+            }
+        }
+        if any {
+            return Probe::Mixed;
+        }
+        if let Some(prefab_index) = &self.world.prefab_index
+            && prefab_index.any_overlapping(&boxed, None)
+        {
+            return Probe::Mixed;
+        }
+        if let Some(generator) = &self.world.generator {
+            for piece in generator.pieces() {
+                match piece.solid.cover(&boxed) {
+                    Cover::Outside => {}
+                    Cover::Inside if !any => return Probe::Full(piece.material),
+                    _ => any = true,
+                }
+            }
+        }
+        if any { Probe::Mixed } else { Probe::Empty }
     }
 
     fn chunk(&self, key: ChunkKey) -> Result<Option<CoarseBrick>, String> {
@@ -309,7 +333,21 @@ impl CoarseSource for CoarseWorld<'_> {
 
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
         let world = self.world;
-        let sampled = sample_pieces(&world.all_pieces(), &world.grid, &world.densities, level, key);
+        let cell = world.grid.pitch * f64::from(1u32 << level);
+        let query = world.grid.brick_box(level, key).grown(cell * 2.0);
+        let local_prefabs =
+            world.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
+        let mut pieces: Vec<Piece<'_>> = Vec::with_capacity(
+            world.solids.len()
+                + local_prefabs.len()
+                + world.generator.as_ref().map_or(0, |g| g.solids().len()),
+        );
+        pieces.extend(world.solids.iter().map(|(s, m)| Piece { solid: s.as_ref(), material: *m }));
+        pieces.extend(local_prefabs.iter().map(|(s, m)| Piece { solid: s, material: *m }));
+        if let Some(generator) = &world.generator {
+            pieces.extend(generator.pieces());
+        }
+        let sampled = sample_pieces(&pieces, &world.grid, &world.densities, level, key);
         let edits = self.override_chunks(level, key);
         if edits.is_empty() {
             return sampled;
@@ -383,6 +421,29 @@ impl World {
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
         let mut budget = COARSE_CHUNK_BUDGET;
         build(&CoarseWorld::new(self), level, key, cache, &mut budget)
+    }
+
+    /// Variant of [`Self::coarse_brick`] that consults a read-only `seed` cache without cloning it
+    /// and writes newly built entries only into `delta`.
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_seed(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        seed: &CoarseCache,
+        delta: &mut CoarseCache,
+    ) -> Result<Option<Arc<CoarseBrick>>, String> {
+        let mut budget = COARSE_CHUNK_BUDGET;
+        cav_core::voxel::coarse::build_with_seed(
+            &CoarseWorld::new(self),
+            level,
+            key,
+            seed,
+            delta,
+            &mut budget,
+        )
     }
 
     /// The smooth surface of the coarse brick of `level` and `key` ([`SurfaceMesh`], `TASK-S25-57`): its

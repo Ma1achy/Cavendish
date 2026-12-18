@@ -76,6 +76,125 @@ enum PaneRouteTargets {
     Hdr(Box<crate::hdr::HdrPaneTargets>),
 }
 
+static GPU_RESOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic per-process identifier for GPU resource sets (never a raw pointer address).
+pub(crate) fn next_gpu_resource_id() -> u64 {
+    GPU_RESOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Generation id + lifetime token (`Arc<()>`) for safely caching per-pane [`wgpu::BindGroup`]s
+/// referencing a subsystem's textures or buffers without retaining dropped views or leaking VRAM.
+#[derive(Clone, Debug)]
+pub(crate) struct ResourceStamp {
+    pub(crate) id: u64,
+    pub(crate) token: std::sync::Arc<()>,
+}
+
+impl ResourceStamp {
+    pub(crate) fn new() -> Self {
+        Self { id: next_gpu_resource_id(), token: std::sync::Arc::new(()) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneBgKind {
+    CloudsC2MarchDepth,
+    CloudsC2Composite,
+    CloudsReprojComposite,
+    HazeMarch,
+    Rain,
+    SkyDiscSplatCompute,
+    SkyDiscSplatDraw,
+    SkyStarsCompute,
+    SkyStarsDraw,
+    EmitterSplatCompute,
+}
+
+#[derive(Debug)]
+struct PaneBindGroupEntry {
+    kind: PaneBgKind,
+    gen_a: u64,
+    gen_b: u64,
+    extra: u64,
+    token_a: std::sync::Weak<()>,
+    token_b: Option<std::sync::Weak<()>>,
+    group: std::sync::Arc<wgpu::BindGroup>,
+}
+
+/// Per-[`PaneTarget`] bind-group cache for passes binding `target.resolved_depth_view`, keyed by
+/// subsystem [`ResourceStamp`] ids and automatically evicted whenever a subsystem drops or reallocates
+/// its buffers/textures.
+#[derive(Debug, Default)]
+pub(crate) struct PaneBindGroupCache {
+    entries: std::sync::Mutex<Vec<PaneBindGroupEntry>>,
+}
+
+impl PaneBindGroupCache {
+    pub(crate) fn sweep(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|e| {
+            e.token_a.strong_count() > 0 && e.token_b.as_ref().is_none_or(|t| t.strong_count() > 0)
+        });
+    }
+
+    pub(crate) fn get_or_create(
+        &self,
+        kind: PaneBgKind,
+        stamp_a: &ResourceStamp,
+        stamp_b: Option<&ResourceStamp>,
+        extra: u64,
+        make: impl FnOnce() -> wgpu::BindGroup,
+    ) -> std::sync::Arc<wgpu::BindGroup> {
+        let gen_a = stamp_a.id;
+        let gen_b = stamp_b.map_or(0, |b| b.id);
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|e| {
+                e.token_a.strong_count() > 0 && e.token_b.as_ref().is_none_or(|t| t.strong_count() > 0)
+            });
+            if let Some(found) = guard
+                .iter()
+                .find(|e| e.kind == kind && e.gen_a == gen_a && e.gen_b == gen_b && e.extra == extra)
+            {
+                return std::sync::Arc::clone(&found.group);
+            }
+        }
+        let group = std::sync::Arc::new(make());
+        let mut guard = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) =
+            guard.iter().find(|e| e.kind == kind && e.gen_a == gen_a && e.gen_b == gen_b && e.extra == extra)
+        {
+            return std::sync::Arc::clone(&found.group);
+        }
+        guard.push(PaneBindGroupEntry {
+            kind,
+            gen_a,
+            gen_b,
+            extra,
+            token_a: std::sync::Arc::downgrade(&stamp_a.token),
+            token_b: stamp_b.map(|b| std::sync::Arc::downgrade(&b.token)),
+            group: std::sync::Arc::clone(&group),
+        });
+        group
+    }
+}
+
+pub(crate) fn resolve_pane_bg(
+    cache: Option<&PaneBindGroupCache>,
+    kind: PaneBgKind,
+    stamp_a: Option<&ResourceStamp>,
+    stamp_b: Option<&ResourceStamp>,
+    extra: u64,
+    make: impl FnOnce() -> wgpu::BindGroup,
+) -> std::sync::Arc<wgpu::BindGroup> {
+    if let (Some(c), Some(a)) = (cache, stamp_a) {
+        c.get_or_create(kind, a, stamp_b, extra, make)
+    } else {
+        std::sync::Arc::new(make())
+    }
+}
+
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
 /// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth. Make
 /// one per pane and remake it when the pane's size changes.
@@ -96,6 +215,7 @@ pub struct PaneTarget {
     resolved_depth: crate::tracked::TrackedTexture,
     resolved_depth_view: wgpu::TextureView,
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
+    bind_groups: PaneBindGroupCache,
 }
 
 impl PaneTarget {
@@ -172,6 +292,7 @@ impl PaneTarget {
             resolved_depth_view: resolved_depth.create_view(&view),
             resolved_depth,
             depth_resolve_bind_group: std::sync::Mutex::new(None),
+            bind_groups: PaneBindGroupCache::default(),
             colour,
         }
     }
@@ -2103,6 +2224,7 @@ impl Renderer {
                 camera,
                 target.size,
                 &target.resolved_depth_view,
+                Some(&target.bind_groups),
                 aerial_bg,
                 self.world.aerial_layout(),
                 scene_comp_view,
@@ -2148,6 +2270,7 @@ impl Renderer {
                     &mut encoder,
                     target.size,
                     &target.resolved_depth_view,
+                    Some(&target.bind_groups),
                     light_group,
                     scene_comp_view,
                     hdr_samples,
@@ -2177,6 +2300,7 @@ impl Renderer {
                 camera,
                 target.size,
                 &target.resolved_depth_view,
+                Some(&target.bind_groups),
                 scene_comp_view,
                 hdr_samples,
                 &rain_src,
@@ -2267,6 +2391,7 @@ impl Renderer {
                         &mut state.resolve_scratch,
                         &mut state.bloom_pyramid,
                         &target.colour_view,
+                        Some(&target.bind_groups),
                         &post,
                         splat,
                         sky_splat,
@@ -2276,6 +2401,7 @@ impl Renderer {
                 }
                 _ => (0, 0, 0, 0, 0),
             };
+        target.bind_groups.sweep();
         timing.frame_end(&mut encoder);
         timing.resolve(&mut encoder);
         gpu.queue.submit([encoder.finish()]);

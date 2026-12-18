@@ -63,6 +63,7 @@ struct C2MarchHit {
 @group(0) @binding(1) var cloud_shape_tex: texture_3d<f32>;
 @group(0) @binding(2) var cloud_erosion_tex: texture_3d<f32>;
 @group(0) @binding(3) var cloud_weather_tex: texture_2d<f32>;
+@group(0) @binding(4) var cloud_trilinear_sampler: sampler;
 
 fn c2_remap(val: f32, old_min: f32, old_max: f32, new_min: f32, new_max: f32) -> f32 {
     let denom = max(old_max - old_min, 1.0e-5);
@@ -125,31 +126,7 @@ fn c2_wrap_idx(i: i32, side: i32) -> i32 {
 }
 
 fn c2_sample_shape_128(uvw: vec3<f32>) -> vec4<f32> {
-    let sf = f32(C2_SHAPE_SIDE);
-    let p = (uvw - floor(uvw)) * sf - vec3<f32>(0.5);
-    let i0 = vec3<i32>(floor(p));
-    let f = p - vec3<f32>(i0);
-    let x0 = c2_wrap_idx(i0.x, C2_SHAPE_SIDE);
-    let x1 = c2_wrap_idx(i0.x + 1, C2_SHAPE_SIDE);
-    let y0 = c2_wrap_idx(i0.y, C2_SHAPE_SIDE);
-    let y1 = c2_wrap_idx(i0.y + 1, C2_SHAPE_SIDE);
-    let z0 = c2_wrap_idx(i0.z, C2_SHAPE_SIDE);
-    let z1 = c2_wrap_idx(i0.z + 1, C2_SHAPE_SIDE);
-
-    let c000 = textureLoad(cloud_shape_tex, vec3<i32>(x0, y0, z0), 0);
-    let c100 = textureLoad(cloud_shape_tex, vec3<i32>(x1, y0, z0), 0);
-    let c010 = textureLoad(cloud_shape_tex, vec3<i32>(x0, y1, z0), 0);
-    let c110 = textureLoad(cloud_shape_tex, vec3<i32>(x1, y1, z0), 0);
-    let c001 = textureLoad(cloud_shape_tex, vec3<i32>(x0, y0, z1), 0);
-    let c101 = textureLoad(cloud_shape_tex, vec3<i32>(x1, y0, z1), 0);
-    let c011 = textureLoad(cloud_shape_tex, vec3<i32>(x0, y1, z1), 0);
-    let c111 = textureLoad(cloud_shape_tex, vec3<i32>(x1, y1, z1), 0);
-
-    let x00 = mix(c000, c100, f.x);
-    let x10 = mix(c010, c110, f.x);
-    let x01 = mix(c001, c101, f.x);
-    let x11 = mix(c011, c111, f.x);
-    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+    return textureSampleLevel(cloud_shape_tex, cloud_trilinear_sampler, uvw, 0.0);
 }
 
 fn c2_sample_shape_128_nearest(uvw: vec3<f32>) -> vec4<f32> {
@@ -173,31 +150,7 @@ fn c2_sample_erosion_32_nearest(uvw: vec3<f32>) -> vec3<f32> {
 }
 
 fn c2_sample_erosion_32(uvw: vec3<f32>) -> vec3<f32> {
-    let sf = f32(C2_EROSION_SIDE);
-    let p = (uvw - floor(uvw)) * sf - vec3<f32>(0.5);
-    let i0 = vec3<i32>(floor(p));
-    let f = p - vec3<f32>(i0);
-    let x0 = c2_wrap_idx(i0.x, C2_EROSION_SIDE);
-    let x1 = c2_wrap_idx(i0.x + 1, C2_EROSION_SIDE);
-    let y0 = c2_wrap_idx(i0.y, C2_EROSION_SIDE);
-    let y1 = c2_wrap_idx(i0.y + 1, C2_EROSION_SIDE);
-    let z0 = c2_wrap_idx(i0.z, C2_EROSION_SIDE);
-    let z1 = c2_wrap_idx(i0.z + 1, C2_EROSION_SIDE);
-
-    let c000 = textureLoad(cloud_erosion_tex, vec3<i32>(x0, y0, z0), 0).xyz;
-    let c100 = textureLoad(cloud_erosion_tex, vec3<i32>(x1, y0, z0), 0).xyz;
-    let c010 = textureLoad(cloud_erosion_tex, vec3<i32>(x0, y1, z0), 0).xyz;
-    let c110 = textureLoad(cloud_erosion_tex, vec3<i32>(x1, y1, z0), 0).xyz;
-    let c001 = textureLoad(cloud_erosion_tex, vec3<i32>(x0, y0, z1), 0).xyz;
-    let c101 = textureLoad(cloud_erosion_tex, vec3<i32>(x1, y0, z1), 0).xyz;
-    let c011 = textureLoad(cloud_erosion_tex, vec3<i32>(x0, y1, z1), 0).xyz;
-    let c111 = textureLoad(cloud_erosion_tex, vec3<i32>(x1, y1, z1), 0).xyz;
-
-    let x00 = mix(c000, c100, f.x);
-    let x10 = mix(c010, c110, f.x);
-    let x01 = mix(c001, c101, f.x);
-    let x11 = mix(c011, c111, f.x);
-    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+    return textureSampleLevel(cloud_erosion_tex, cloud_trilinear_sampler, uvw, 0.0).xyz;
 }
 
 fn c2_sample_weather_256(u_m: f32, v_m: f32) -> vec4<f32> {
