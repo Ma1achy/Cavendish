@@ -558,9 +558,10 @@ fn validate_part(at: &str, part: &PrefabPart) -> Result<(), SpecError> {
 }
 
 /// Built-in prefab names bundled directly into the binary from `scenes/prefabs/`.
+/// Names of all prefabs embedded in the binary (available on native and `wasm32`).
 #[must_use]
-pub fn builtin_prefab_names() -> &'static [&'static str] {
-    &["test_cottage"]
+pub fn builtin_prefab_names() -> Vec<&'static str> {
+    BUILTIN_PREFABS.iter().map(|&(name, _, _)| name).collect()
 }
 
 fn builtin_prefab_ron(name: &str) -> Option<&'static str> {
@@ -773,4 +774,32 @@ pub fn build_world_prefab_index(
         compiled.push(Arc::new(PrefabInstanceSolid::new(Arc::new(cp), pos, inst.yaw_deg, inst.scale)));
     }
     if compiled.is_empty() { None } else { Some(Arc::new(PrefabSpatialIndex::new(compiled))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_library_prefabs_resolve_from_embedded_builtins_without_filesystem() {
+        for &(name, _, _) in BUILTIN_PREFABS {
+            let ron = builtin_prefab_ron(name).unwrap_or_else(|| panic!("missing builtin prefab `{name}`"));
+            PrefabSpec::from_ron(ron).unwrap_or_else(|e| panic!("invalid builtin prefab `{name}`: {e}"));
+        }
+        for scene in crate::LIBRARY {
+            let spec = crate::SceneSpec::from_ron(scene.ron).unwrap();
+            if let Some(world) = &spec.world {
+                for inst in &world.instances {
+                    if !world.prefabs.contains_key(&inst.prefab) {
+                        assert!(
+                            builtin_prefab_ron(&inst.prefab).is_some(),
+                            "library scene `{}` references prefab `{}` which is not embedded in BUILTIN_PREFABS (breaks wasm32)",
+                            scene.name,
+                            inst.prefab
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
