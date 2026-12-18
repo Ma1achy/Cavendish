@@ -387,8 +387,25 @@ fn photometric_daylight_raw(
         photometry,
     );
     let (sky_cloud, direct_cloud) = weather_cloud_factors(weather);
-    // Modulate horizontal lux continuously by the weather preset's cloud cover factor.
-    let horizontal_lux = (illum.horizontal_lux * sky_cloud).max(1.0e-6);
+    let direct_sun_lux = if sun_dir[2] > 0.0 {
+        photometry.unit_white_lux
+            * f64::from(cav_core::photometry::luminance(illum.direct_sun_uw))
+            * f64::from(sun_dir[2])
+    } else {
+        0.0
+    };
+    let direct_moon_lux = if moon_dir[2] > 0.0 {
+        photometry.unit_white_lux
+            * f64::from(cav_core::photometry::luminance(illum.direct_moon_uw))
+            * f64::from(moon_dir[2])
+    } else {
+        0.0
+    };
+    let direct_lux = (direct_sun_lux + direct_moon_lux).min(illum.horizontal_lux);
+    let diffuse_lux = (illum.horizontal_lux - direct_lux).max(0.0);
+    // Modulate direct beam by `direct_cloud` and diffuse sky dome by `sky_cloud` consistently
+    // between PreExposure horizontal lux and Daylight uniforms across all four weathers.
+    let horizontal_lux = (direct_lux * direct_cloud + diffuse_lux * sky_cloud).max(1.0e-6);
 
     let alt = solar.sun_altitude_deg;
     let sun_fade = if alt <= -3.0 { 0.0 } else { smoothstep_f32(-3.0, 1.0, alt) };
@@ -402,9 +419,10 @@ fn photometric_daylight_raw(
     let eff_dir = [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len];
 
     const DIRECT_GAIN: f32 = 1.15;
+    let sun_direct_scale = direct_cloud as f32;
     let moon_direct_scale = direct_cloud as f32;
     let unpre_sun = [0, 1, 2].map(|c| {
-        illum.direct_sun_uw[c] * DIRECT_GAIN * sun_fade
+        illum.direct_sun_uw[c] * DIRECT_GAIN * sun_fade * sun_direct_scale
             + illum.direct_moon_uw[c] * moon_fade * moon_direct_scale
     });
     let unpre_sky = [0, 1, 2].map(|c| illum.diffuse_uw[c] * (sky_cloud as f32));
@@ -785,6 +803,10 @@ mod tests {
             let atm = weather.to_atmosphere();
             let mut prev_ev: Option<f64> = None;
             let mut max_step_ev = 0.0_f64;
+            let shades_lin: [f32; 6] = [104_u8, 114, 124, 134, 144, 152]
+                .map(|g| cav_core::photometry::chain::srgb_decode(f32::from(g) / 255.0));
+            let mut prev_auto_ev: Option<f32> = None;
+            let mut max_auto_step = 0.0_f32;
             for step in 0..=288u32 {
                 let clock = SkyClock::new(Site::BEECROFT, jd0.plus_seconds(f64::from(step) * 300.0));
                 let st = clock.state();
@@ -809,14 +831,51 @@ mod tests {
                 assert!(
                     dl.sun_colour.iter().chain(&dl.sky).chain(&dl.ground).all(|v| v.is_finite() && *v >= 0.0)
                 );
+                let road_unit = cav_core::photometry::luminance(dl.light([0.0, 0.0, 1.0]));
+                let sky_luma = cav_core::photometry::luminance(dl.sky);
+                let mut bins = [0u32; cav_core::photometry::HISTOGRAM_BINS];
+                // Mirror gpu_day1 framing (~19% far ground chord, ~72% 6-shade road, ~9% sky).
+                bins[cav_core::photometry::histogram_bin(road_unit * 0.08) as usize] += 190;
+                for &alb in &shades_lin {
+                    bins[cav_core::photometry::histogram_bin(road_unit * alb) as usize] += 120;
+                }
+                bins[cav_core::photometry::histogram_bin(sky_luma) as usize] += 90;
+                let auto_ev = cav_core::photometry::reduce_luminance_histogram(
+                    &bins,
+                    cav_core::photometry::AutoExposureControl::Percentile50To95,
+                );
+                if let Some(pae) = prev_auto_ev {
+                    let diff = (auto_ev - pae).abs();
+                    if diff > 0.08 {
+                        println!(
+                            "{:?} step {}->{step} (alt={:.3}°): auto_ev {:.4}->{:.4} (Δ={diff:.4}) pre_ev={:.4} road_unit={:.4} sky_luma={:.4}",
+                            weather.preset,
+                            step - 1,
+                            solar.sun_altitude_deg,
+                            pae,
+                            auto_ev,
+                            pre.ev,
+                            road_unit,
+                            sky_luma
+                        );
+                    }
+                    max_auto_step = max_auto_step.max(diff);
+                }
+                prev_auto_ev = Some(auto_ev);
                 if let Some(pe) = prev_ev {
                     max_step_ev = max_step_ev.max((pre.ev - pe).abs());
                 }
                 prev_ev = Some(pre.ev);
             }
+            println!("{:?}: max_pre_step={max_step_ev:.4}, max_auto_step={max_auto_step:.4}", weather.preset);
             assert!(
                 max_step_ev <= 1.75,
                 "weather {:?} max 5-min pre-exposure step={max_step_ev:.4} EV exceeds 1.75 EV",
+                weather.preset
+            );
+            assert!(
+                max_auto_step <= 0.1,
+                "weather {:?} max 5-min simulated EV_auto step={max_auto_step:.4} EV exceeds 0.1 EV",
                 weather.preset
             );
         }

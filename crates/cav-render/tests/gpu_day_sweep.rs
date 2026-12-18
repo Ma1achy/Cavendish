@@ -79,7 +79,7 @@ fn road_world(with_lamp: bool, road_srgb: u8, lamp_radiance: f32) -> WorldFrame 
     let key = ChunkKey::new(0, 0, 0);
     let mut colours = vec![[road_srgb, road_srgb, road_srgb]];
     let mut glow = vec![[0.0; 4]];
-    let mut palette = vec![0u8];
+    let mut palette = Vec::with_capacity(32 * 32 + 1);
     let mut leaves = Vec::with_capacity(32 * 32 + 1);
     for y in 0..32_u32 {
         for x in 0..32_u32 {
@@ -89,10 +89,12 @@ fn road_world(with_lamp: bool, road_srgb: u8, lamp_radiance: f32) -> WorldFrame 
     if with_lamp {
         colours.push([255, 240, 200]);
         glow.push([lamp_radiance, lamp_radiance * 0.9, lamp_radiance * 0.7, 1.0]);
-        palette.push(1u8);
         leaves.push(Leaf { key: morton::encode([16, 22, 4]), level: 0, count: 1, material: 1 });
     }
     leaves.sort_by_key(|l| l.key);
+    for l in &leaves {
+        palette.push(l.material);
+    }
     let mut chunks = BTreeMap::new();
     chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette }));
     WorldFrame {
@@ -102,6 +104,46 @@ fn road_world(with_lamp: bool, road_srgb: u8, lamp_radiance: f32) -> WorldFrame 
         ring: 16,
         levels: 1,
         world: if with_lamp { 40_002 } else { 40_001 },
+        chunks,
+        ..WorldFrame::default()
+    }
+}
+
+/// Shaded beauty road with smooth multi-tone asphalt greys (`104..=152` sRGB) and a `2x2`
+/// optional bright emitter cluster (`[15..=16, 22, 3..=4]`) covering ~1.5%–2% of pixels.
+fn beauty_road_world(with_cluster_lamp: bool, lamp_radiance: f32) -> WorldFrame {
+    let key = ChunkKey::new(0, 0, 0);
+    let shades = [104_u8, 114, 124, 134, 144, 152];
+    let mut colours: Vec<[u8; 3]> = shades.iter().map(|&g| [g, g, g]).collect();
+    let mut glow = vec![[0.0; 4]; colours.len()];
+    let mut leaves = Vec::with_capacity(32 * 32 + 4);
+    for y in 0..32_u32 {
+        for x in 0..32_u32 {
+            let mat = ((x + y) % (shades.len() as u32)) as u8;
+            leaves.push(Leaf { key: morton::encode([x, y, 0]), level: 0, count: 1, material: mat });
+        }
+    }
+    if with_cluster_lamp {
+        let lamp_mat = colours.len() as u8;
+        colours.push([255, 240, 200]);
+        glow.push([lamp_radiance, lamp_radiance * 0.9, lamp_radiance * 0.7, 1.0]);
+        for z in 3..=4_u32 {
+            for x in 15..=16_u32 {
+                leaves.push(Leaf { key: morton::encode([x, 22, z]), level: 0, count: 1, material: lamp_mat });
+            }
+        }
+    }
+    leaves.sort_by_key(|l| l.key);
+    let palette: Vec<u8> = leaves.iter().map(|l| l.material).collect();
+    let mut chunks = BTreeMap::new();
+    chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette }));
+    WorldFrame {
+        grid: Some(WorldGrid { origin: Vec3::ZERO, pitch: 1.0, supersample: 1 }),
+        colours,
+        glow,
+        ring: 16,
+        levels: 1,
+        world: if with_cluster_lamp { 40_006 } else { 40_005 },
         chunks,
         ..WorldFrame::default()
     }
@@ -225,7 +267,7 @@ fn pixel_at(rgba: &[u8], size: [u32; 2], px: u32, py: u32) -> [u8; 3] {
 fn gpu_day1_24h_four_weathers_finite_continuous_and_pre_exposure_controls() {
     let gpu = gpu();
     let scene = bare_scene();
-    let world = road_world(false, 128, 0.0);
+    let world = beauty_road_world(false, 0.0);
     let post = PostSpec {
         bloom: BloomSpec { strength: 0.0, sun_glare: 0.0, ..BloomSpec::beauty() },
         auto_exposure: AutoExposureSpec::Instant,
@@ -241,42 +283,36 @@ fn gpu_day1_24h_four_weathers_finite_continuous_and_pre_exposure_controls() {
         WeatherPreset::Overcast,
     ];
 
-    // Dense 5-min brackets around sunrise, noon, sunset, twilight, moonlit, and moonless night.
-    let mut step_pairs: Vec<(u32, u32)> = Vec::new();
-    for h in 0..24_u32 {
-        let base = h * 12;
-        step_pairs.push((base, base + 1));
-    }
-    // Exhaustive 5-min twilight & transition checks around civil/nautical/astronomical boundaries.
-    for s in [66u32, 68, 70, 72, 74, 212, 214, 216, 218, 220, 222, 224] {
-        step_pairs.push((s, s + 1));
-    }
-
+    // Full 24-hour 5-min sweep (289 steps, 288 5-min transitions) across all 4 weathers,
+    // framed as a beauty street view (shaded ground + horizon sky).
     for &weather in &weathers {
         let renderer = Renderer::new(&gpu);
         renderer.set_post_caps(PostCaps::uncapped());
         let target = PaneTarget::new(&gpu, SIZE_SMALL);
-        for &(s0, s1) in &step_pairs {
-            let mut evs = [0.0_f32; 2];
-            for (idx, s) in [s0, s1].into_iter().enumerate() {
-                let clock = SkyClock::new(Site::BEECROFT, jd0.plus_seconds(f64::from(s) * 300.0));
-                let solar = solar_from_clock(&clock);
-                let view = road_sky_view(&scene, -6.0, 0.0, solar, weather, post, false);
-                renderer.draw_complete(&gpu, &target, make_frame(&scene, &view, Some(&world))).unwrap();
-                let hdr_rgb = target.read_hdr_resolved_rgb(&gpu).unwrap().expect("HDR target active");
-                assert!(
-                    hdr_rgb.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)),
-                    "DAY-1 {weather:?} step {s}: non-finite Rgba16Float sample"
-                );
-                let ae = renderer.read_auto_exposure(&gpu).unwrap().expect("auto exposure active");
-                assert!(ae.effective_ev.is_finite() && ae.effective_ev_scale.is_finite());
-                evs[idx] = ae.effective_ev;
-            }
-            let diff = (evs[1] - evs[0]).abs();
+        let mut prev_ev: Option<f32> = None;
+        for s in 0..=288_u32 {
+            let clock = SkyClock::new(Site::BEECROFT, jd0.plus_seconds(f64::from(s) * 300.0));
+            let solar = solar_from_clock(&clock);
+            let mut view = road_sky_view(&scene, 18.0, -90.0, solar, weather, post, false);
+            view.target = [16.5, 22.0, 1.0];
+            view.distance = 8.0;
+            renderer.draw_complete(&gpu, &target, make_frame(&scene, &view, Some(&world))).unwrap();
+            let hdr_rgb = target.read_hdr_resolved_rgb(&gpu).unwrap().expect("HDR target active");
             assert!(
-                diff <= 0.1,
-                "DAY-1(c) {weather:?} step {s0}->{s1} (5 min): |ΔEV_auto| = {diff:.4} > 0.1 EV"
+                hdr_rgb.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)),
+                "DAY-1 {weather:?} step {s}: non-finite Rgba16Float sample"
             );
+            let ae = renderer.read_auto_exposure(&gpu).unwrap().expect("auto exposure active");
+            assert!(ae.effective_ev.is_finite() && ae.effective_ev_scale.is_finite());
+            if let Some(prev) = prev_ev {
+                let diff = (ae.effective_ev - prev).abs();
+                assert!(
+                    diff <= 0.1,
+                    "DAY-1(c) {weather:?} step {}->{s} (5 min): |ΔEV_auto| = {diff:.4} > 0.1 EV",
+                    s - 1
+                );
+            }
+            prev_ev = Some(ae.effective_ev);
         }
     }
 
@@ -346,7 +382,7 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
     };
 
     // 1. Histogram matches CPU twin bit-for-bit across 1 and 6 workgroups & repeated runs.
-    let lamp_world = road_world(true, 140, 2000.0);
+    let lamp_world = beauty_road_world(true, 2000.0);
     let midday = SolarSpec {
         sun_altitude_deg: 45.0,
         sun_azimuth_deg: 180.0,
@@ -373,7 +409,7 @@ fn gpu_day2_histogram_determinism_emitter_rejection_moon_and_street_lamps() {
     assert_eq!(ae6.metered_ev.to_bits(), ae1.metered_ev.to_bits());
 
     // < 5% emitter rejection vs GeometricMeanNoRejection control:
-    let no_lamp_world = road_world(false, 140, 0.0);
+    let no_lamp_world = beauty_road_world(false, 0.0);
     let mut view_base = road_sky_view(&scene, 8.0, -90.0, midday, WeatherPreset::Clear, post_instant, false);
     view_base.target = [16.5, 18.5, 2.0];
     renderer.set_auto_exposure_workgroups(None);
@@ -485,6 +521,7 @@ fn gpu_day3_fixed_spatial_dither_banding_determinism_and_temporal_control() {
 
     let post_hdr = PostSpec {
         bloom: BloomSpec { strength: 0.0, sun_glare: 0.0, ..BloomSpec::beauty() },
+        auto_exposure: AutoExposureSpec::Instant,
         quality: PostQuality::Standard,
         ..PostSpec::beauty()
     };
@@ -511,7 +548,7 @@ fn gpu_day3_fixed_spatial_dither_banding_determinism_and_temporal_control() {
         ),
         ("moonless", SolarSpec { sun_altitude_deg: -24.0, moon_enabled: false, ..SolarSpec::night() }),
     ] {
-        let view = road_sky_view(&scene, -25.0, 0.0, solar, WeatherPreset::Clear, post_hdr, false);
+        let view = road_sky_view(&scene, -22.0, 0.0, solar, WeatherPreset::Clear, post_hdr, false);
         renderer.draw_complete(&gpu, &target, make_frame(&scene, &view, None)).unwrap();
         let b0 = gpu.read_rgba8(target.texture()).unwrap();
         renderer.draw_complete(&gpu, &target, make_frame(&scene, &view, None)).unwrap();
@@ -659,12 +696,7 @@ fn gpu_day5_scotopic_purkinje_and_data_look_zero_vram_invariance() {
     let target = PaneTarget::new(&gpu, SIZE_STD);
 
     // 1. ScotopicSpec::BlueShift shifts night grey toward blue (B > R) and leaves day unchanged.
-    let post_scot = PostSpec {
-        bloom: BloomSpec { strength: 0.0, sun_glare: 0.0, ..BloomSpec::beauty() },
-        scotopic: ScotopicSpec::BlueShift,
-        quality: PostQuality::Standard,
-        ..PostSpec::beauty()
-    };
+    let post_scot = PostSpec { scotopic: ScotopicSpec::BlueShift, ..PostSpec::beauty() };
     let post_off = PostSpec { scotopic: ScotopicSpec::Off, ..post_scot };
     let moonless = SolarSpec { moon_enabled: false, ..SolarSpec::night() };
     let v_night_scot = road_sky_view(&scene, 20.0, 0.0, moonless, WeatherPreset::Clear, post_scot, false);

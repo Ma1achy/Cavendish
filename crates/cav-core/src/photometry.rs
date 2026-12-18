@@ -88,8 +88,8 @@ pub const FULL_MOON_LUX: f64 = 0.26;
 pub const MOONLESS_NIGHT_LUX: f64 = 1.0e-3;
 /// The key, as a fraction of the unit white's illuminance: 0.5, a sun at 30° of altitude.
 pub const KEY_FRACTION: f64 = 0.5;
-/// The most the pre-exposure opens, stops: 28 (the moonless floor needs 25.6).
-pub const PRE_EXPOSURE_MAX_EV: f64 = 28.0;
+/// The most the pre-exposure opens, stops: 34 (clear moonless floor needs ~28, overcast moonless ~32).
+pub const PRE_EXPOSURE_MAX_EV: f64 = 34.0;
 /// The final pass's exposure value range, stops: −24 to +24. It holds the 18.6 stops from a sunlit
 /// street to a moonlit one with five to spare; S21-18's first range, ±8, did not. The pre-exposure
 /// carries the bulk of a night, so this is the trim and the manual range.
