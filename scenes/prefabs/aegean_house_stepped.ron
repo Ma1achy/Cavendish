@@ -1,24 +1,24 @@
 (
     description: "Stepped two-storey Cycladic townhouse (9.0 x 10.0 x 7.8 m) with hillside limestone skirt, exterior side staircase, sunny rooftop terrace, recessed Aegean-blue openings, terracotta chimney, bougainvillea cascade, and hanging entrance lantern.",
     parts: [
-        // --- Hillside limestone foundation skirt (z = -4.0..0.4 m) ---
+        // --- Hillside limestone foundation skirt (z = -8.0..0.4 m) ---
         Cuboid(
-            min: (-4.5, -5.0, -4.0),
+            min: (-4.5, -5.0, -8.0),
             max: (3.5, 4.5, 0.4),
             material: "limestone",
         ),
         Cuboid(
-            min: (3.5, -2.0, -4.0),
+            min: (3.5, -2.0, -8.0),
             max: (4.5, 2.0, 0.0),
             material: "limestone",
         ),
         Cuboid(
-            min: (3.5, 2.0, -4.0),
+            min: (3.5, 2.0, -8.0),
             max: (4.5, 4.5, 0.4),
             material: "limestone",
         ),
         Cuboid(
-            min: (-1.7, 4.5, -4.0),
+            min: (-1.7, 4.5, -8.0),
             max: (1.1, 5.0, 0.4),
             material: "limestone",
         ),

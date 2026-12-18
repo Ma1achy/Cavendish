@@ -1,14 +1,14 @@
 (
-    description: "Grand three-storey alpine village tavern inn (14.0 x 17.5 x 13.0 m) with heavy stone ground floor down to z = -3.0, arched timber-column entrance porch, two cantilevered half-timbered upper storeys with diagonal bracing, wrap-around balcony, 30-deg slate roof with two side dormers, twin-flue chimney, hanging iron tavern sign, and two hanging lanterns.",
+    description: "Grand three-storey alpine village tavern inn (14.0 x 17.5 x 13.0 m) with heavy stone ground floor down to z = -8.0, arched timber-column entrance porch, two cantilevered half-timbered upper storeys with diagonal bracing, wrap-around balcony, 30-deg slate roof with two side dormers, twin-flue chimney, hanging iron tavern sign, and two hanging lanterns.",
     parts: [
-        // --- Heavy stone ground floor & deep foundation skirt (z = -3.0..3.5 m) ---
+        // --- Heavy stone ground floor & deep foundation skirt (z = -8.0..3.5 m) ---
         Cuboid(
-            min: (-5.2, -6.8, -3.0),
+            min: (-5.2, -6.8, -8.0),
             max: (5.2, 6.8, 3.5),
             material: "stone",
         ),
         Cuboid(
-            min: (-5.6, -7.2, -3.0),
+            min: (-5.6, -7.2, -8.0),
             max: (5.6, 7.2, 0.4),
             material: "dark-stone",
         ),
@@ -19,7 +19,7 @@
         ),
         // Arched entrance porch on +Y North facade
         Cuboid(
-            min: (-2.4, 6.8, -0.6),
+            min: (-2.4, 6.8, -8.0),
             max: (2.4, 9.0, 0.35),
             material: "dark-stone",
         ),

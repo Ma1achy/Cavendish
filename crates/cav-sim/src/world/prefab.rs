@@ -148,6 +148,27 @@ pub const BUILTIN_PREFABS: &[(&str, &str, &str)] = &[
         "scenes/prefabs/timber_cart_barrels.ron",
         include_str!("../../../../scenes/prefabs/timber_cart_barrels.ron"),
     ),
+    // Lived-In Swaying Detail Prefabs
+    (
+        "clothesline_laundry",
+        "scenes/prefabs/clothesline_laundry.ron",
+        include_str!("../../../../scenes/prefabs/clothesline_laundry.ron"),
+    ),
+    (
+        "castle_banner_pole",
+        "scenes/prefabs/castle_banner_pole.ron",
+        include_str!("../../../../scenes/prefabs/castle_banner_pole.ron"),
+    ),
+    (
+        "overhead_lantern_string",
+        "scenes/prefabs/overhead_lantern_string.ron",
+        include_str!("../../../../scenes/prefabs/overhead_lantern_string.ron"),
+    ),
+    (
+        "wildflower_meadow_patch",
+        "scenes/prefabs/wildflower_meadow_patch.ron",
+        include_str!("../../../../scenes/prefabs/wildflower_meadow_patch.ron"),
+    ),
 ];
 
 const fn default_instance_scale() -> f64 {
@@ -543,10 +564,7 @@ pub fn builtin_prefab_names() -> &'static [&'static str] {
 }
 
 fn builtin_prefab_ron(name: &str) -> Option<&'static str> {
-    match name {
-        "test_cottage" => Some(TEST_COTTAGE_RON),
-        _ => None,
-    }
+    BUILTIN_PREFABS.iter().find(|&&(n, _, _)| n == name).map(|&(_, _, ron)| ron)
 }
 
 fn is_safe_prefab_name(name: &str) -> bool {
