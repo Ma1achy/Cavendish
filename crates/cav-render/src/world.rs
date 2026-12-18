@@ -4381,10 +4381,15 @@ impl WorldGpu {
             }
             let chunks_print = chunks_fingerprint(&frame.chunks);
             let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
-            let source_chunks = Arc::clone(&chunks);
-            let voxel_source: crate::light_shadow::VoxelSource =
-                Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
-            vol.set_shadows(Some(voxel_source));
+            // Enable per-cluster 3D DDA shadows in LightVolume only for small emitter sets
+            // (<= 256 faces); large towns with thousands of glowing window/lantern faces use
+            // fast unshadowed LightVolume + volumetric haze (< 5 ms, zero GPU TDR risk).
+            if flat.faces.len() <= 256 {
+                let source_chunks = Arc::clone(&chunks);
+                let voxel_source: crate::light_shadow::VoxelSource =
+                    Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
+                vol.set_shadows(Some(voxel_source));
+            }
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
