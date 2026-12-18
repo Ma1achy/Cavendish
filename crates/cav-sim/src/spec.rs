@@ -1976,7 +1976,7 @@ mod tests {
     /// `town-colour` (TASK-S21-05) is one, as is `thin3d` (TASK-S25-62): a new scene has no pre-folders bytes, so a value for it cannot
     /// come from the old code (2d8add9 has no such scene); it is kept out of the hash, and held to
     /// "writes no folder" by the loop, rather than given a value taken from the code under test.
-    const ADDED_SINCE_THE_ANCHOR: [&str; 8] = [
+    const ADDED_SINCE_THE_ANCHOR: [&str; 15] = [
         "exact-solids",
         "cut-cells",
         "plane",
@@ -1985,6 +1985,13 @@ mod tests {
         "town-colour",
         "alpine-valley",
         "aegean-village",
+        "tree-arboretum",
+        "sway-garden",
+        "lighting-plaza",
+        "weather-observatory",
+        "lod-canyon",
+        "acoustics-courtyard",
+        "physics-sandbox",
     ];
 
     /// FNV-1a of every library scene's RON and JSON, as this build writes them, but those in
