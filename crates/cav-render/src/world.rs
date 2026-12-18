@@ -4475,30 +4475,28 @@ impl WorldGpu {
                 light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
             };
             if complete {
-                // Temporarily lift interactive ray/time caps during blocking `complete` fills so
-                // slow/software GPUs or emitter-rich towns do not collapse to 4 cells/submit;
-                // `MAX_SUBMISSION_WORK` and the 1,024 cells/submit budget still prevent TDR.
+                // Temporarily lift interactive ray/time caps and RayCap probe/ceiling guards
+                // during blocking `complete` fills so emitter-rich towns drain in ~192 batches
+                // of 4,096 cells (~8 s) instead of 3,500+ serial wait_idle round-trips.
                 active.volume.set_ray_cap(None);
                 active.volume.set_time_cap(None);
+                active.volume.set_guards(false);
                 let _ = gpu.checked(|| {
                     for _ in 0..200_000 {
                         let mut encoder =
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit bounded (<= 8,192 cells; RayCap's
-                        // MAX_SUBMISSION_WORK + ramp further caps dense shadowed batches) so
-                        // shadowed emitter-rich worlds stay TDR-safe without excessive syncs.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 8_192, &solid);
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 4_096, &solid);
                         if fills.is_empty() {
                             break;
                         }
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
                         let _ = gpu.wait_idle();
-                        let _ = active.volume.drain_stats(gpu);
                     }
                 });
+                active.volume.set_guards(true);
                 active.volume.set_ray_cap(Some(200_000));
                 active.volume.set_time_cap(Some(40.0));
             } else {
