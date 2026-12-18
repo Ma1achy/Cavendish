@@ -29,6 +29,7 @@
 //! Masses are kilograms. This module holds no world: a brick is made from chunks and children
 //! given to it. Allowed dependencies: `std` and the rest of `cav-core`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::morton::decode;
@@ -775,6 +776,28 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     Some(out)
 }
 
+const STACK_EDT: usize = 64;
+
+struct EdtScratch {
+    d: Vec<f64>,
+    line: Vec<f64>,
+    out: Vec<f64>,
+    v: Vec<usize>,
+    z: Vec<f64>,
+}
+
+thread_local! {
+    static EDT_SCRATCH: RefCell<EdtScratch> = const {
+        RefCell::new(EdtScratch {
+            d: Vec::new(),
+            line: Vec::new(),
+            out: Vec::new(),
+            v: Vec::new(),
+            z: Vec::new(),
+        })
+    };
+}
+
 /// The thickness, in voxels, of the set `set` (a `dims` grid, index `x + nx (y + ny z)`): twice
 /// the largest distance from a member's centre to the nearest non-member's, less one voxel. A
 /// slab `t` voxels thick has thickness `t`; a set of one voxel has 1; the empty set 0. This is
@@ -788,54 +811,74 @@ pub fn thickness_voxels(set: &[bool], dims: [usize; 3]) -> f64 {
         return 0.0;
     }
     let big = 1e20f64;
-    // Squared distance to the nearest non-member; a grid with no non-member is bounded by the
-    // brick's edge (the set reaching the edge is cut there, as every measurement here is).
-    let mut d: Vec<f64> = set.iter().map(|&b| if b { big } else { 0.0 }).collect();
     let [nx, ny, nz] = dims;
-    let mut line = Vec::new();
-    for axis in 0..3 {
-        let (n, stride) = match axis {
-            0 => (nx, 1),
-            1 => (ny, nx),
-            _ => (nz, nx * ny),
-        };
-        let (outer_a, outer_b) = match axis {
-            0 => (ny, nz),
-            1 => (nx, nz),
-            _ => (nx, ny),
-        };
-        for b in 0..outer_b {
-            for a in 0..outer_a {
-                let base = match axis {
-                    0 => a * nx + b * nx * ny,
-                    1 => a + b * nx * ny,
-                    _ => a + b * nx,
-                };
-                line.clear();
-                line.extend((0..n).map(|i| d[base + i * stride]));
-                let out = edt_line(&line);
-                for (i, v) in out.iter().enumerate() {
-                    d[base + i * stride] = *v;
+    EDT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let EdtScratch { d, line: h_line, out: h_out, v: h_v, z: h_z } = &mut *scratch;
+        // Squared distance to the nearest non-member; a grid with no non-member is bounded by the
+        // brick's edge (the set reaching the edge is cut there, as every measurement here is).
+        d.clear();
+        d.extend(set.iter().map(|&b| if b { big } else { 0.0 }));
+        let mut line_stack = [0.0f64; STACK_EDT];
+        let mut out_stack = [0.0f64; STACK_EDT];
+        let mut v_stack = [0usize; STACK_EDT];
+        let mut z_stack = [0.0f64; STACK_EDT + 1];
+        for axis in 0..3 {
+            let (n, stride) = match axis {
+                0 => (nx, 1),
+                1 => (ny, nx),
+                _ => (nz, nx * ny),
+            };
+            let (outer_a, outer_b) = match axis {
+                0 => (ny, nz),
+                1 => (nx, nz),
+                _ => (nx, ny),
+            };
+            let (line, out, v, z) = if n <= STACK_EDT {
+                (&mut line_stack[..n], &mut out_stack[..n], &mut v_stack[..n], &mut z_stack[..=n])
+            } else {
+                h_line.resize(n, 0.0);
+                h_out.resize(n, 0.0);
+                h_v.resize(n, 0);
+                h_z.resize(n + 1, 0.0);
+                (&mut h_line[..], &mut h_out[..], &mut h_v[..], &mut h_z[..])
+            };
+            for b in 0..outer_b {
+                for a in 0..outer_a {
+                    let base = match axis {
+                        0 => a * nx + b * nx * ny,
+                        1 => a + b * nx * ny,
+                        _ => a + b * nx,
+                    };
+                    for (i, dst) in line.iter_mut().enumerate() {
+                        *dst = d[base + i * stride];
+                    }
+                    edt_line_into(line, out, v, z);
+                    for (i, &val) in out.iter().enumerate() {
+                        d[base + i * stride] = val;
+                    }
                 }
             }
         }
-    }
-    let m = d.iter().zip(set).filter(|(_, b)| **b).map(|(v, _)| *v).fold(0.0, f64::max);
-    if m >= big {
-        // No non-member anywhere: the set fills the grid; its thickness is the grid's.
-        return nx.min(ny).min(nz) as f64;
-    }
-    // A ball centred on a voxel: twice its distance to the nearest non-member's centre, less the
-    // voxel. Exact for an odd thickness; an even one is under-reported by one voxel (its ball is
-    // centred between two voxels), which callers allow for.
-    2.0 * m.sqrt() - 1.0
+        let m = d.iter().zip(set).filter(|(_, b)| **b).map(|(v, _)| *v).fold(0.0, f64::max);
+        if m >= big {
+            // No non-member anywhere: the set fills the grid; its thickness is the grid's.
+            return nx.min(ny).min(nz) as f64;
+        }
+        // A ball centred on a voxel: twice its distance to the nearest non-member's centre, less the
+        // voxel. Exact for an odd thickness; an even one is under-reported by one voxel (its ball is
+        // centred between two voxels), which callers allow for.
+        2.0 * m.sqrt() - 1.0
+    })
 }
 
-/// One line of the squared distance transform of `f` (lower envelope of parabolas).
-fn edt_line(f: &[f64]) -> Vec<f64> {
+/// One line of the squared distance transform of `f` (lower envelope of parabolas) written into `out`.
+fn edt_line_into(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0f64; n + 1];
+    if n == 0 {
+        return;
+    }
+    v[0] = 0;
     let mut k = 0usize;
     z[0] = f64::NEG_INFINITY;
     z[1] = f64::INFINITY;
@@ -855,7 +898,6 @@ fn edt_line(f: &[f64]) -> Vec<f64> {
         z[k] = s;
         z[k + 1] = f64::INFINITY;
     }
-    let mut out = vec![0.0; n];
     let mut k = 0;
     for (q, o) in out.iter_mut().enumerate() {
         while z[k + 1] < q as f64 {
@@ -864,7 +906,6 @@ fn edt_line(f: &[f64]) -> Vec<f64> {
         let d = q as f64 - v[k] as f64;
         *o = d * d + f[v[k]];
     }
-    out
 }
 
 pub mod mesh;

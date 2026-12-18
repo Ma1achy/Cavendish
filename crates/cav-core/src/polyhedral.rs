@@ -46,6 +46,7 @@
 //!
 //! Frames: everything is in the solid's own frame, metres.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::Vec3;
@@ -141,14 +142,26 @@ pub struct Faceted {
 /// ([`edge_log`]'s arguments).
 type EdgeLog = fn(Vec3, Vec3, f64, f64, Vec3, f64) -> f64;
 
-/// The per-point terms of the face form ([`Faceted::point_terms`]).
-struct PointTerms {
+/// The per-point terms of the face form (`Faceted::with_point_terms_by`).
+pub(super) struct PointTerms<'a> {
     /// Per vertex, `r = v − p` (metres) and `|r|`.
-    r: Vec<(Vec3, f64)>,
+    pub(super) r: &'a [(Vec3, f64)],
     /// Per edge, `L_e` ([`edge_log`]): infinite on the edge.
-    logs: Vec<f64>,
+    pub(super) logs: &'a [f64],
     /// How near a face's plane, metres, counts as on it ([`PLANE_ROUNDING`]).
-    on_plane: f64,
+    pub(super) on_plane: f64,
+}
+
+struct FacetedScratch {
+    r: Vec<(Vec3, f64)>,
+    logs: Vec<f64>,
+    lines: Vec<(f64, Vec3)>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<FacetedScratch> = const {
+        RefCell::new(FacetedScratch { r: Vec::new(), logs: Vec::new(), lines: Vec::new() })
+    };
 }
 
 /// A coordinate's bits, with −0 taken as 0, for finding vertices that are the same point.
@@ -344,54 +357,52 @@ impl Faceted {
     /// the solid at uniform `density` kg/m³. Finite everywhere, the surface included.
     #[must_use]
     pub fn field(&self, density: f64, point: Vec3) -> Field {
-        let terms = self.point_terms(point);
-        let (mut u, mut g, mut omega) = (0.0, Vec3::ZERO, 0.0);
-        for f in &self.faces {
-            let (h, w, s) = self.face_terms(f, &terms);
-            let b = s - h * w;
-            u += 0.5 * h * b;
-            g = g - f.normal * b;
-            omega += w;
-        }
-        Field { potential: -density * u, attraction: g * density, solid_angle: omega }
+        self.with_point_terms_by(point, edge_log, |terms, _| {
+            let (mut u, mut g, mut omega) = (0.0, Vec3::ZERO, 0.0);
+            for f in &self.faces {
+                let (h, w, s) = self.face_terms(f, terms);
+                let b = s - h * w;
+                u += 0.5 * h * b;
+                g = g - f.normal * b;
+                omega += w;
+            }
+            Field { potential: -density * u, attraction: g * density, solid_angle: omega }
+        })
     }
 
-    /// What the face form needs of every vertex and edge at `point` (metres, the solid's frame):
-    /// shared by [`Self::field`] and the linear-density kernel ([`linear`]), so the two read the
-    /// same edge and face terms.
-    fn point_terms(&self, point: Vec3) -> PointTerms {
-        self.point_terms_by(point, edge_log)
-    }
-
-    /// [`Self::point_terms`] with each edge's `L_e` by `log` (arguments as [`edge_log`]'s): the
-    /// kernels use [`edge_log`]; a test may put another form in its place as a control.
-    fn point_terms_by(&self, point: Vec3, log: EdgeLog) -> PointTerms {
-        // Per vertex, r = v − p and |r|; per edge, its logarithm (infinite on the edge: dropped).
-        let r: Vec<(Vec3, f64)> = self
-            .vertices
-            .iter()
-            .map(|v| {
+    /// Evaluates per-vertex and per-edge terms at `point` using reusable thread-local scratch
+    /// buffers, shared by [`Self::field`] and [`linear`].
+    fn with_point_terms_by<R>(
+        &self,
+        point: Vec3,
+        log: EdgeLog,
+        f: impl FnOnce(&PointTerms<'_>, &mut Vec<(f64, Vec3)>) -> R,
+    ) -> R {
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let FacetedScratch { r, logs, lines } = &mut *scratch;
+            // Per vertex, r = v − p and |r|; per edge, its logarithm (infinite on the edge: dropped).
+            r.clear();
+            r.extend(self.vertices.iter().map(|v| {
                 let r = *v - point;
                 (r, r.length())
-            })
-            .collect();
-        let logs: Vec<f64> = self
-            .edges
-            .iter()
-            .map(|e| {
+            }));
+            logs.clear();
+            logs.extend(self.edges.iter().map(|e| {
                 let (ra, a) = r[e.ends[0] as usize];
                 let (rb, b) = r[e.ends[1] as usize];
                 log(ra, rb, a, b, e.direction, e.length)
-            })
-            .collect();
-        let on_plane = PLANE_ROUNDING * (point.length() + self.reach);
-        PointTerms { r, logs, on_plane }
+            }));
+            let on_plane = PLANE_ROUNDING * (point.length() + self.reach);
+            let terms = PointTerms { r, logs, on_plane };
+            f(&terms, lines)
+        })
     }
 
     /// Face `f`'s `(h_f, ω_f, S_f)` at the point of `terms`: `h_f = n_f·r` (metres), its solid
     /// angle (steradians, 0 within rounding of its plane) and `S_f = Σ_e (n_e·r_e) L_e` (metres,
     /// an edge's term dropped where its logarithm is infinite).
-    fn face_terms(&self, f: &Face, terms: &PointTerms) -> (f64, f64, f64) {
+    fn face_terms(&self, f: &Face, terms: &PointTerms<'_>) -> (f64, f64, f64) {
         let r = &terms.r;
         let [(r1, l1), (r2, l2), (r3, l3)] = f.corners.map(|c| r[c as usize]);
         let h = f.normal.dot(r1);
