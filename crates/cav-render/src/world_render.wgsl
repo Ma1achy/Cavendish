@@ -170,7 +170,7 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
-        colour = colour + eff_base * light_irradiance(pos, normal, lobe) * (0.3183099 * lamp_scale);
+        colour = colour + eff_base * world_light_irradiance(pos, normal, lobe, cell_m) * (0.3183099 * lamp_scale);
     }
     if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
         let refl_dir = reflect(-view_dir, normal);
@@ -201,6 +201,29 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         colour = colour + face_wet * w.rain.z * spec;
     }
     return colour;
+}
+
+// Outward normal-biased `LightVolume` fetch shared by `fs_chunk` (`shade_lit`) and `fs_surface`
+// (`shade_surface_lit`), clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
+fn world_light_irradiance(raw_pos: vec3<f32>, normal: vec3<f32>, lobe: u32, cell_m: f32) -> vec3<f32> {
+    let cell2 = light.frac[2].w;
+    let lod_push = select(0.5 * cell_m, min(0.5 * cell_m, 0.5 * cell2), cell2 > 0.0);
+    let pos = raw_pos + normal * lod_push;
+    var edge_fade = 1.0;
+    if cell2 > 0.0 {
+        let p2 = pos + normal * (0.5 * cell2);
+        let centre2 = light.lo[2].xyz + vec3<i32>(32);
+        let rel2 = vec3<f32>(light.base[2].xyz - centre2) + light.frac[2].xyz + p2 / cell2;
+        let q2 = max(abs(rel2.x), max(abs(rel2.y), abs(rel2.z)));
+        let r2 = length(rel2);
+        let box_fade = 1.0 - smoothstep(25.0, 30.0, q2);
+        let rad_fade = 1.0 - smoothstep(28.0, 36.0, r2);
+        edge_fade = box_fade * rad_fade;
+    }
+    if edge_fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return light_irradiance(pos, normal, lobe) * edge_fade;
 }
 
 // Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`):
@@ -244,15 +267,15 @@ fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusi
         let wz = normal.z * normal.z;
         if wx > 1.0e-4 {
             let lx = select(1u, 0u, normal.x >= 0.0);
-            irr = irr + wx * light_irradiance(pos, normal, lx);
+            irr = irr + wx * world_light_irradiance(pos, normal, lx, cell_m);
         }
         if wy > 1.0e-4 {
             let ly = select(3u, 2u, normal.y >= 0.0);
-            irr = irr + wy * light_irradiance(pos, normal, ly);
+            irr = irr + wy * world_light_irradiance(pos, normal, ly, cell_m);
         }
         if wz > 1.0e-4 {
             let lz = select(5u, 4u, normal.z >= 0.0);
-            irr = irr + wz * light_irradiance(pos, normal, lz);
+            irr = irr + wz * world_light_irradiance(pos, normal, lz, cell_m);
         }
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
         colour = colour + eff_base * irr * (0.3183099 * lamp_scale);

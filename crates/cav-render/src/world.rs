@@ -3700,6 +3700,48 @@ fn collect_solid_voxels_in_box(
     out
 }
 
+/// Returns whether a `LightVolume` cell (`2 << level` voxels per side) should be marked solid
+/// (`alpha == 1`) by checking the 8 central voxels surrounding the cell's sample centre (`>= 4`
+/// solid). Checking all 8 octants around the centre avoids even/odd voxel asymmetry on walls and
+/// terraced hillsides so half-buried boundary cells are excluded from trilinear dilation.
+fn light_cell_is_solid(
+    snapshot: &ChunkMap,
+    cached: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
+    level: usize,
+    cell: [i64; 3],
+) -> bool {
+    let step = crate::light_volume::cell_voxels(level);
+    let base = cell.map(|c| c * step + step / 2 - 1);
+    let key = ChunkKey::new(base[0].div_euclid(32), base[1].div_euclid(32), base[2].div_euclid(32));
+    let cells = if let Some((cached_key, cached_cells)) = cached.as_ref()
+        && *cached_key == key
+    {
+        Arc::clone(cached_cells)
+    } else if let Some(found) = snapshot.get(&key) {
+        let arc = Arc::clone(found);
+        *cached = Some((key, Arc::clone(&arc)));
+        arc
+    } else {
+        return false;
+    };
+    let lo = base.map(|c| c.rem_euclid(32) as u32);
+    let mut solid_count = 0u32;
+    for dz in 0..2u32 {
+        for dy in 0..2u32 {
+            for dx in 0..2u32 {
+                let morton_key = cav_core::voxel::morton::encode([lo[0] + dx, lo[1] + dy, lo[2] + dz]);
+                if chunk_cells_contains(&cells, morton_key) {
+                    solid_count += 1;
+                    if solid_count >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// sRGB to linear light, for the palette.
 fn linear(c: u8) -> f32 {
     let v = f32::from(c) / 255.0;
@@ -4344,7 +4386,6 @@ impl WorldGpu {
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
-            vol.set_extent(32);
             vol.set_strata(1);
             vol.set_ray_cap(Some(200_000));
             vol.set_time_cap(Some(40.0));
@@ -4354,15 +4395,10 @@ impl WorldGpu {
             }
             let chunks_print = chunks_fingerprint(&frame.chunks);
             let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
-            // Enable per-cluster 3D DDA shadows in LightVolume only for small emitter sets
-            // (<= 256 faces); large towns with thousands of glowing window/lantern faces use
-            // fast unshadowed LightVolume + volumetric haze (< 5 ms, zero GPU TDR risk).
-            if flat.faces.len() <= 256 {
-                let source_chunks = Arc::clone(&chunks);
-                let voxel_source: crate::light_shadow::VoxelSource =
-                    Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
-                vol.set_shadows(Some(voxel_source));
-            }
+            let source_chunks = Arc::clone(&chunks);
+            let voxel_source: crate::light_shadow::VoxelSource =
+                Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
+            vol.set_shadows(Some(voxel_source));
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
@@ -4394,32 +4430,18 @@ impl WorldGpu {
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
             let solid = |level: usize, cell: [i64; 3]| -> bool {
-                let step = crate::light_volume::cell_voxels(level);
-                let v = cell.map(|c| c * step + step / 2);
-                let key = ChunkKey::new(v[0].div_euclid(32), v[1].div_euclid(32), v[2].div_euclid(32));
-                let local = v.map(|c| c.rem_euclid(32) as u32);
-                let morton_key = cav_core::voxel::morton::encode(local);
-                if let Some((cached_key, cached_cells)) = &*last_chunk.borrow()
-                    && *cached_key == key
-                {
-                    return chunk_cells_contains(cached_cells, morton_key);
-                }
-                if let Some(cells) = snapshot.get(&key) {
-                    *last_chunk.borrow_mut() = Some((key, Arc::clone(cells)));
-                    return chunk_cells_contains(cells, morton_key);
-                }
-                false
+                light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
             };
             if complete {
                 let _ = gpu.checked(|| {
-                    for _ in 0..512 {
+                    for _ in 0..200_000 {
                         let mut encoder =
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit small (<= 2,048 cells) so emitter-rich
-                        // worlds never trigger Windows' 2 s GPU TDR timeout.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 2_048, &solid);
+                        // Keep each GPU compute submit small (<= 1,024 cells) so shadowed
+                        // emitter-rich worlds never trigger Windows' 2 s GPU TDR timeout.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1_024, &solid);
                         if fills.is_empty() {
                             break;
                         }
@@ -10692,5 +10714,147 @@ mod tests {
             blocks.insert(v.map(|c| c >> 2));
         }
         assert_eq!(blocks.len(), 512, "every 4^3 block of the chunk must be represented once");
+    }
+
+    #[test]
+    fn light_cell_is_solid_marks_surface_straddling_cells_symmetrically() {
+        let key = ChunkKey::new(0, 0, 0);
+        // Wall at x = 0 (even voxel) and x = 3 (odd voxel) spanning y,z in 0..4.
+        let mut leaves = Vec::new();
+        for z in 0..4u32 {
+            for y in 0..4u32 {
+                for x in [0u32, 3u32] {
+                    leaves.push(cav_core::voxel::tree::Leaf {
+                        key: cav_core::voxel::morton::encode([x, y, z]),
+                        level: 0,
+                        count: 1,
+                        material: 0,
+                    });
+                }
+            }
+        }
+        leaves.sort_by_key(|l| l.key);
+        let mut map = ChunkMap::new();
+        map.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+        let mut cache = None;
+
+        // Level 0 cell [0,0,0] spans [0..2)^3 with wall at x=0 (4/8 center voxels solid -> solid).
+        assert!(light_cell_is_solid(&map, &mut cache, 0, [0, 0, 0]));
+        // Level 0 cell [1,0,0] spans [2..4)^3 with wall at x=3 (4/8 center voxels solid -> solid).
+        assert!(light_cell_is_solid(&map, &mut cache, 0, [1, 0, 0]));
+        // Level 0 cell [2,0,0] spans [4..6)^3 (pure air -> not solid).
+        assert!(!light_cell_is_solid(&map, &mut cache, 0, [2, 0, 0]));
+    }
+
+    #[test]
+    fn gpu_auto_light_enables_shadows_and_full_extent_for_large_emitter_sets() {
+        let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow = Some(cav_sim::GlowSpec {
+            colour: "#ffb84d".into(),
+            radiance: 20.0,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let mut pieces = vec![cav_sim::world::PieceSpec {
+            label: "wall".into(),
+            material: 0,
+            kind: cav_sim::world::PieceKind::Box { centre: [2.0, 0.0, 2.0], size: [1.0, 12.0, 6.0] },
+        }];
+        // > 256 emitter faces: 10 x 10 grid of separated 0.5 m lamp voxels = 600 exposed faces.
+        for iy in 0..10 {
+            for ix in 0..10 {
+                pieces.push(cav_sim::world::PieceSpec {
+                    label: "lamp".into(),
+                    material: 1,
+                    kind: cav_sim::world::PieceKind::Box {
+                        centre: [-8.0 + f64::from(ix) * 1.0, -4.5 + f64::from(iy) * 1.0, 1.25],
+                        size: [0.5, 0.5, 0.5],
+                    },
+                });
+            }
+        }
+        let world_spec = cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces,
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let sim_world = cav_sim::world::World::new(&world_spec);
+        let tree = sim_world.emitters().expect("emitters");
+        let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
+        let light_scene = cav_sim::world::light::LightScene::new(
+            &field,
+            &tree,
+            None,
+            cav_sim::world::light::LightParams::new(0.5, [0.0; 3]),
+        )
+        .expect("light scene");
+        assert!(light_scene.flatten().faces.len() > 256, "test must exceed the old 256-face shadow gate");
+
+        let mut scene = cav_sim::SceneSpec::room();
+        scene.room = None;
+        scene.floor = None;
+        scene.array.towers.clear();
+        scene.world = Some(world_spec);
+
+        let view = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let camera = crate::Camera::new(&view, 1.6);
+
+        let mut frame = cav_sim::world::clipmap::WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: 1,
+            ..Default::default()
+        };
+        for cx in -1..=1 {
+            for cy in -1..=1 {
+                for cz in -1..=1 {
+                    let key = ChunkKey::new(cx, cy, cz);
+                    if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
+                        frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                    }
+                }
+            }
+        }
+
+        let mut world_gpu = WorldGpu::default();
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        assert!(world_gpu.light.is_some());
+        let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
+            panic!("expected active auto_light volume");
+        };
+        assert!(active.volume.shadows_on(), "3D DDA shadows must be enabled for > 256 emitter faces");
+        for k in 0..crate::light_volume::LEVELS {
+            let box3 = active.volume.clipmap().resident(k).expect("resident level");
+            for a in 0..3 {
+                assert_eq!(
+                    box3.hi[a] - box3.lo[a],
+                    crate::light_volume::SIDE,
+                    "level {k} axis {a} must have full 64-cell extent"
+                );
+            }
+            assert_eq!(
+                active.volume.clipmap().pending(k),
+                0,
+                "level {k} must finish draining in complete mode"
+            );
+        }
     }
 }
