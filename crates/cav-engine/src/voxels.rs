@@ -292,7 +292,12 @@ impl Voxels {
                 .retain(|(w, _)| self.trees.iter().flatten().any(|t| Weak::ptr_eq(w, &Arc::downgrade(t))));
         }
         let any = self.trees.iter().any(Option::is_some);
-        let any_moving = spec.bodies.iter().any(|b| !matches!(b.motion, cav_sim::Motion::Static { .. }));
+        let any_moving = spec.bodies.iter().any(|b| {
+            !matches!(b.motion, cav_sim::Motion::Static { .. })
+                || b.appears.is_some()
+                || b.vanishes.is_some()
+                || b.orientation.is_some()
+        });
         if self.pane_keys.len() < self.frames.len() {
             self.pane_keys.resize_with(self.frames.len(), || None);
         }
