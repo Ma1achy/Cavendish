@@ -4432,7 +4432,9 @@ impl WorldGpu {
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1 << 20, &solid);
+                        // Keep each GPU compute submit small (<= 8,192 cells) so emitter-rich
+                        // worlds never trigger Windows' 2 s GPU TDR timeout.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 8_192, &solid);
                         if fills.is_empty() {
                             break;
                         }
@@ -4447,7 +4449,7 @@ impl WorldGpu {
                     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("auto light volume frame"),
                     });
-                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 16_384, &solid);
+                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 4_096, &solid);
                     if !fills.is_empty() {
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
