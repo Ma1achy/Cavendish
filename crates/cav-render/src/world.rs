@@ -4361,7 +4361,10 @@ impl WorldGpu {
                 return;
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
-            let params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
+            let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
+            params.epsilon = 0.25;
+            params.max_nodes = 64;
+            params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 return;
@@ -4369,6 +4372,7 @@ impl WorldGpu {
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_extent(32);
+            vol.set_strata(1);
             vol.set_ray_cap(Some(200_000));
             vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
