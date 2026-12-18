@@ -295,6 +295,8 @@ pub fn flythrough_with_options(
     let (mut meshed_before, mut made_before) = (0u64, made.0 + made.1);
     // What the renderer left out, by kind (the words before the colon), and in how many frames.
     let mut cuts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let (mut lod_tau_milli, mut max_tau_eff_milli, mut max_tau_app_milli, mut max_world_bytes) =
+        (0u64, 0u64, 0u64, 0usize);
     for frame in 0..frames {
         let s = frame as f64 * speed / 60.0 / loop_length(scale);
         cav_prof::begin_frame();
@@ -339,6 +341,11 @@ pub fn flythrough_with_options(
         for note in &notes {
             *cuts.entry(note.split(':').next().unwrap_or_default().to_owned()).or_default() += 1;
         }
+        let (tau_m, tau_eff_m, tau_app_m, _) = engine.streaming().cut_tau_detail();
+        lod_tau_milli = lod_tau_milli.max(tau_m);
+        max_tau_eff_milli = max_tau_eff_milli.max(tau_eff_m);
+        max_tau_app_milli = max_tau_app_milli.max(tau_app_m);
+        max_world_bytes = max_world_bytes.max(engine.streaming().bytes() + renderer.world_gpu_bytes());
         let resident_mb = engine.streaming().bytes() as f64 / 1048576.0;
         let _ = writeln!(
             out,
@@ -397,6 +404,14 @@ pub fn flythrough_with_options(
     for (kind, count) in &cuts {
         let _ = writeln!(out, "# not drawn in {count} of {} frames: {kind}", times.len());
     }
+    let _ = writeln!(
+        out,
+        "# lod: tau {:.3} px, max tau_eff {:.3} px, max tau_app_eff {:.3} px, max world bytes {}",
+        lod_tau_milli as f64 / 1000.0,
+        max_tau_eff_milli as f64 / 1000.0,
+        max_tau_app_milli as f64 / 1000.0,
+        max_world_bytes,
+    );
     let _ = writeln!(
         out,
         "# the gravity read {}; columns over the trace, p50 and p99:",

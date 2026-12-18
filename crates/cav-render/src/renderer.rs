@@ -1515,6 +1515,12 @@ impl Renderer {
         (&self.world, &self.world_gpu)
     }
 
+    /// Bytes currently allocated on the GPU for active world chunk/surface geometry arenas.
+    #[must_use]
+    pub fn world_gpu_bytes(&self) -> usize {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resident_geometry_gpu_bytes()
+    }
+
     /// Bytes currently allocated for the sun-shadow occupancy volume (`0` until a shaded pane
     /// enables `sun_shadows`).
     #[must_use]

@@ -714,6 +714,17 @@ impl Streaming {
         self.cuts.tau_eff_milli()
     }
 
+    /// `(tau_milli, tau_eff_milli, tau_app_eff_milli, limited)` across active camera panes (`§10.7`).
+    #[must_use]
+    pub fn cut_tau_detail(&self) -> (u64, u64, u64, bool) {
+        self.cuts.tau_detail()
+    }
+
+    /// Overrides the per-pane cut node budget (`<= MAX_CUT_NODES`) for budget-degrade tests.
+    pub fn set_cut_budget(&mut self, budget: u64) {
+        self.cuts.budget = budget.min(cav_sim::world::live_cut::MAX_CUT_NODES);
+    }
+
     /// Whether a step changed a cut or handover since this was last asked (taken once): the cameras
     /// want something else now, so [`Self::refresh_with`] or `refresh_lods` must be asked again.
     pub fn take_cut_dirty(&mut self) -> bool {
@@ -831,7 +842,7 @@ impl Streaming {
             false
         } else {
             self.attach_cut_sink();
-            self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |_| true)
+            self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
         // Every non-cut scene pane, and the levels enough for the farthest of them to see the whole

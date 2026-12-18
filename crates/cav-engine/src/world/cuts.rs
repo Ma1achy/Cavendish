@@ -70,6 +70,8 @@ struct PaneCut {
     view: Option<View>,
     centre: Vec3,
     state: CutState,
+    app_cap_milli: u64,
+    tau_app_eff_milli: u64,
     list: Vec<Entry>,
     needed: Vec<Entry>,
     handover: Handover,
@@ -88,6 +90,8 @@ impl Default for PaneCut {
             view: None,
             centre: Vec3::ZERO,
             state: CutState::default(),
+            app_cap_milli: 2000,
+            tau_app_eff_milli: 0,
             list: Vec::new(),
             needed: Vec::new(),
             handover: Handover::new(),
@@ -205,12 +209,21 @@ impl PaneCuts {
             cav_prof::span!(L2, "world.cut");
             let centre = lod_centre(&views[pane]);
             let view = pane_view(&world.grid, &views[pane], tau_px);
-            let run = live.cut(
+            let app_cap_milli = if tau_px <= cav_sim::world::DEFAULT_CUT_APP_MAX_PX {
+                (view.tau_milli * 2).max(2000)
+            } else {
+                view.tau_milli
+            };
+            self.panes[pane].app_cap_milli = app_cap_milli;
+            let run = live.cut_with_app_until(
                 &view,
+                app_cap_milli,
+                self.panes[pane].tau_app_eff_milli,
                 Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
                 self.options,
                 &self.panes[pane].state,
                 0,
+                None,
             );
             changed |= Self::keep(&mut self.panes[pane], view, Some(centre), run);
         }
@@ -230,6 +243,7 @@ impl PaneCuts {
             slot.centre = c;
         }
         slot.state = state;
+        slot.tau_app_eff_milli = run.tau_app_eff_milli;
         slot.list = list;
         slot.needed = needed;
         slot.provisional = run.provisional;
@@ -274,8 +288,10 @@ impl PaneCuts {
                     continue;
                 }
                 let remaining = deadline.map(|d| d.saturating_duration_since(web_time::Instant::now()));
-                let run = live.cut_until(
+                let run = live.cut_with_app_until(
                     &view,
+                    self.panes[pane].app_cap_milli,
+                    self.panes[pane].tau_app_eff_milli,
                     Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
                     self.options,
                     &self.panes[pane].state,
@@ -461,13 +477,20 @@ impl PaneCuts {
     pub fn handover_frame(&self, pane: usize) -> Option<CutHandover> {
         let live = self.live.as_ref()?;
         let p = self.panes.get(pane).filter(|p| p.view.is_some())?;
-        let morph_scale = p.view.map_or(0.0, |v| v.morph_scale_f32(p.state.tau_eff_milli));
+        let tau_milli = p.view.map_or(1000, |v| v.tau_milli);
+        let tau_eff_milli = p.state.tau_eff_milli.max(tau_milli);
+        let tau_app_eff_milli = p.tau_app_eff_milli.max(tau_eff_milli);
+        let morph_scale = p.view.map_or(0.0, |v| v.morph_scale_f32(tau_app_eff_milli));
         Some(CutHandover {
             tree: live.tree(),
             wanted: p.list.clone(),
             needed: p.needed.clone(),
             initial: p.handover.drawn(),
             morph_scale,
+            tau_milli,
+            tau_eff_milli,
+            tau_app_eff_milli,
+            limited: p.limited,
             gpu_ready: p.gpu_ready.clone(),
         })
     }
@@ -486,6 +509,24 @@ impl PaneCuts {
             self.panes.iter().map(|p| p.state.tau_eff_milli).max().unwrap_or(0),
             self.panes.iter().any(|p| p.limited),
         )
+    }
+
+    /// `(tau_milli, tau_eff_milli, tau_app_eff_milli, limited)` across active panes, in thousandths
+    /// of a pixel.
+    #[must_use]
+    pub fn tau_detail(&self) -> (u64, u64, u64, bool) {
+        let mut tau = 0u64;
+        let mut tau_eff = 0u64;
+        let mut tau_app_eff = 0u64;
+        let mut limited = false;
+        for p in self.panes.iter().filter(|p| p.view.is_some()) {
+            let t = p.view.map_or(0, |v| v.tau_milli);
+            tau = tau.max(t);
+            tau_eff = tau_eff.max(p.state.tau_eff_milli);
+            tau_app_eff = tau_app_eff.max(p.tau_app_eff_milli);
+            limited |= p.limited;
+        }
+        (tau, tau_eff, tau_app_eff, limited)
     }
 
     /// Heap bytes held (the live cut's memo and pyramid, the lists, and the handovers).
@@ -572,7 +613,7 @@ pub(super) mod tests {
             ],
             stream: cav_sim::world::StreamSpec::default(),
             read: cav_sim::world::WorldReadSpec::default(),
-            lod: cav_sim::world::LodSpec { error_px: 1.0 },
+            lod: cav_sim::world::LodSpec { error_px: 1.0, cut_error_px: None },
             base: cav_sim::world::BaseSpec::Patch,
             hills_frame: [0.0; 2],
             recipe: None,
@@ -891,5 +932,37 @@ pub(super) mod tests {
             initial_roots,
             "control (I4): attached GPU pane must preserve the GPU-readiness gate during settle/refresh"
         );
+    }
+
+    #[test]
+    fn lt9_default_one_px_cut_and_forty_px_control() {
+        let town_cut = cav_sim::dev::cut_down(&cav_sim::dev::town(), 40.0);
+        let lod = town_cut.world.as_ref().expect("world").lod;
+        let world = Arc::new(World::new(town_cut.world.as_ref().expect("world")));
+        let views = [view_at([0.0, 0.0, 0.0], 80.0)];
+        let mut cuts = PaneCuts::default();
+        cuts.refresh(&world, lod.cut_tau_px(), &views, &[PaneContent::Scene], |_| true);
+        cuts.complete();
+        cuts.refresh(&world, lod.cut_tau_px(), &views, &[PaneContent::Scene], |_| true);
+        let (tau, tau_eff, tau_app_eff, _) = cuts.tau_detail();
+        assert_eq!(tau, 1000, "default town cut threshold must be 1.0 px (1000 mpx)");
+        assert!(tau_eff <= 1000, "town geometry tau_eff {tau_eff} exceeds 1000 mpx");
+        assert!(tau_app_eff <= 2000, "town appearance tau_app_eff {tau_app_eff} exceeds 2000 mpx");
+        assert!(
+            cuts.resident_bytes() <= 60 * 1024 * 1024,
+            "cuts held {} bytes > 60 MiB",
+            cuts.resident_bytes()
+        );
+
+        // Paired control: overriding cut threshold to 4.0 px fails the 1.0 px ceiling.
+        let mut control_lod = lod;
+        control_lod.cut_error_px = Some(4.0);
+        let mut ctrl = PaneCuts::default();
+        ctrl.refresh(&world, control_lod.cut_tau_px(), &views, &[PaneContent::Scene], |_| true);
+        ctrl.complete();
+        ctrl.refresh(&world, control_lod.cut_tau_px(), &views, &[PaneContent::Scene], |_| true);
+        let (_, ctrl_eff, _, _) = ctrl.tau_detail();
+        assert_eq!(ctrl_eff, 4000, "control: 4 px override must reach tau_eff == 4000 mpx");
+        assert!(ctrl_eff > 1000, "control: 4 px fails <= 1.0 px ceiling");
     }
 }

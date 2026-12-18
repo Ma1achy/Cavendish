@@ -946,3 +946,51 @@ fn the_surface_has_no_terraces_where_the_cubic_faces_do() {
     // A brick may hold the ground within one cell's height (no step in it): the control is read over the levels.
     assert!(ramp_cubic_risers >= 20, "control: the cubic draw has {ramp_cubic_risers} risers over the ramp");
 }
+
+cav_validate::case! {
+    test: validation_lt5_box_volume,
+    name: "world.lt5_box_volume",
+    subsystem: "world",
+    slice: "S25",
+    reference: ClosedForm,
+    against: "LT-5 10x9x5 m box coarse mean drawn volume vs true box volume across levels 1-3 (control: any-cover >= 1.2x)",
+    unit: Relative,
+    tolerance: 0.05,
+    measure: {
+        let g = grid(0.1, 1);
+        let volume = 10.0 * 9.0 * 5.0;
+        let mut cache = CoarseCache::new();
+        let mut worst = 0.0f64;
+        for level in 1..=3u8 {
+            let cell = g.pitch * f64::from(1u32 << level);
+            let mut sum_ratio = 0.0;
+            for phase in 0..16 {
+                let at = [0, 1, 2].map(|a| {
+                    0.05 + cell * (f64::from(phase * 3 + a + 1) * 0.618_034).fract()
+                });
+                let box_solid = cuboid(at, [at[0] + 10.0, at[1] + 9.0, at[2] + 5.0]);
+                let pieces = [Piece { solid: &box_solid, material: 1 }];
+                let src = source(&pieces, g);
+                cache.clear();
+                let mut drawn = 0.0;
+                for key in keys_over(
+                    &g,
+                    level,
+                    [at[0] - 0.1, at[1] - 0.1, at[2] - 0.1],
+                    [at[0] + 10.1, at[1] + 9.1, at[2] + 5.1],
+                ) {
+                    if let Some(brick) = make(&src, level, key, &mut cache) {
+                        drawn += brick.fraction.iter().filter(|&&f| f >= DRAW_FRACTION).count() as f64
+                            * cell
+                            * cell
+                            * cell;
+                    }
+                }
+                sum_ratio += drawn / volume;
+            }
+            let mean = sum_ratio / 16.0;
+            worst = worst.max((mean - 1.0).abs());
+        }
+        cav_validate::Measured::Error(worst)
+    },
+}

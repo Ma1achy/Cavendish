@@ -80,3 +80,82 @@ All criteria target full compatibility with `TASK-S25-59` (`SurfaceArena`, CDLOD
 ### 1.7 Documentation updates
 
 - Update `docs/ARCHITECTURE.md`, `docs/extending/a-level-selection.md`, `docs/extending/a-lod-measurement.md`, `docs/extending/README.md` (keeping every named symbol verified against `the_recipes_name_things_that_exist`), and `docs/slices/S25.md` with §7.58 (`TASK-S25-61`), plus §2+ of this report with observed quick results, GPU & `cav profile compare` instructions for GTX 1660 SUPER, and `LT-1`..`LT-13` matrix.
+
+---
+
+## 2. Implementation summary & `LT-1`..`LT-13` completeness matrix
+
+Pre-registration commit (§1): `3380961e9fe3e48e1d5fb6f99e8cde2ce0a2ddc4` (`3380961e`), unmodified after creation.
+
+### 2.1 Key changes
+
+- **Angular-size `< 1 px` cut threshold (`τ = 1.0 px`) & legacy RON invariance (`crates/cav-sim/src/world.rs`, `saved.rs`, `crates/cav-engine/src/world/cuts.rs`):** Added `LodSpec::cut_error_px: Option<f64>` (validated finite in `0.5..=64.0`) and `LodSpec::cut_tau_px(&self) -> f64`, which returns **`1.0`** when `cut_error_px.is_none()` and legacy `error_px == 4.0`, while keeping serialized `LodSpec::default()` bit-identical for RON/`.cavw` fixtures (`short_scenes` and `library_bytes_hash` unchanged).
+- **Separated geometry vs appearance error & `τ_app` (`1 -> 2 px`) first-order degrade (`crates/cav-core/src/voxel/{coarse,coarse/source}.rs`, `crates/cav-sim/src/world/{cut,cut/source,live_cut,lod_view}.rs`):** Added `children_app: f32`, `CoarseError::geom_total()`, and `CoarseError::app_total()` (`CoarseError::total()` unchanged), defaulted `CutSource::{geom_error, app_error}`, added `AppCut` + `select_with_app` (using monotone integer `SplitSource`) and `LiveCut::cut_with_app_until` so under the `60 MiB` world resident budget `τ_app` relaxes across `(1.0, 2.0] px` before geometry `τ_eff` exceeds `1.0 px`.
+- **Handover telemetry, badge note, & profile summary (`crates/cav-render/src/{world,renderer}.rs`, `crates/cav/src/{bench,profile/run}.rs`):** Added `{ tau_milli, tau_eff_milli, tau_app_eff_milli, limited }` on `CutHandover`, `lod_budget_note` in `WorldGpu::prepare_handover` emitting `"LOD error ... px, budget (geom ..., app ...)"` into `WorldGpu::notes`, `WorldGpu::resident_geometry_gpu_bytes()` / `Renderer::world_gpu_bytes()`, and `# lod: tau ..., max tau_eff ..., max tau_app_eff ..., max world bytes ...` / `{ lod_tau_px, lod_tau_eff_px, lod_tau_app_eff_px, lod_world_resident_bytes }` in `cav bench flythrough` and `cav profile run` without altering `COUNTER_RULES` or `work.*` counters.
+- **Note on §1 identifier vs code symbol:** In §1.1 bullet 3, the pre-registration text named `lt9_default_one_px_cut_and_four_px_control`; in code the test function in `crates/cav-engine/src/world/cuts.rs` is named `lt9_default_one_px_cut_and_forty_px_control` and asserts both the `τ = 1.0 px` default ceiling and the `cut_error_px = Some(4.0)` failing control (`tau_eff_milli == 4000 > 1000`).
+
+### 2.2 `LT-1`..`LT-13` completeness matrix
+
+| Criterion | Primary verified test(s) & `cav_validate::case!` | Paired failing control(s) | Status (no-adapter host / GPU pending) |
+|---|---|---|---|
+| **`LT-1` no flicker / hover dead band** | `cav_sim`: `lt1_b_a_hover_across_a_switch_changes_nothing`, `slow_lt1_a_the_cut_does_not_re_coarsen_on_an_approach`, `validation_lt1_hover_chatter` (`world.lt1_hover_chatter`) | `CutOptions { hysteresis: false, .. }` chatters on ±10 % hover; raw cut needed != drawn | **quick passed** (`world.lt1_hover_chatter` = `0`) |
+| **`LT-2` isotropic distance & `2:1` balance** | `cav_sim`: `lt2_the_start_distance_of_a_level_varies_under_1_15_over_directions`, `lt2_neighbouring_nodes_differ_by_one_level_and_balance_is_what_does_it`, `validation_lt2_start_isotropy` (`world.lt2_start_isotropy`) | Chebyshev cube shell (`> 1.5x` spread / ~0.73–0.75 rel); `CutOptions { balance: false, .. }` violates `2:1` | **quick passed** |
+| **`LT-3` surface height accuracy (`<= 0.25 cell`, `|bias| <= 0.05`)** | `cav_core`: `coarse_surfaces_sit_within_a_quarter_cell_of_the_true_one`, `lt3_surface_mesh_height_within_quarter_cell`, `validation_lt3_surface_mesh_height` (`world.lt3_surface_height`) | Cubic `f >= 0.5` faces (`> 0.25` max & `> +0.30` mean bias); lattice corners (`cell + 1.0`) | **quick passed** |
+| **`LT-4` normal accuracy (`<= 10°`, mean `<= 4°`)** | `cav_core`: `stored_normals_follow_the_hill`, `the_surface_has_no_terraces_where_the_cubic_faces_do` | Flipped-sign normal (`> 90°` off); cubic staircase risers | **quick passed** |
+| **`LT-5` mass & box volume (`<= 1.05x` mean)** | `cav_core`: `mass_is_the_summary_and_any_cover_is_not`, `a_box_is_drawn_at_its_volume_and_any_cover_swells_it`, `the_surface_mesh_draws_a_box_at_its_volume_at_every_placement`, `validation_lt5_box_volume` (`world.lt5_box_volume`) | Any-cover voxelisation (`>= 1.2x` volume at 0.8 m, `> 10%` mass error) | **quick passed** |
+| **`LT-6` watertight `2:1` seams & `L1->L0` skirts, `0` slivers** | `cav_core`/`cav_sim`/`cav_render`/`cav`: `lt6_*` (stitches, corner pins, sliver collapse, finer skirts, real-world staircases); `gpu_lt6_*` | `force_face_morph_zero`, `with_stitches = false`, unbridged pins, 2-level step, `keep_slivers = true`, `disable_finer_skirts` | **CPU quick passed**; **GPU compiled (`--no-run`), run on GTX 1660 SUPER** |
+| **`LT-7` handover monotonicity (`<= 1` add/approach, `0` re-coarsen)** | `cav_sim`/`cav`: `lt7_*`, `the_engine_and_gpu_handover_hold_a_ready_balanced_partition_and_lt7_with_controls`; `gpu_lt7_*` | `atomic: false`, `hysteresis: false`, `use_cut: false`, snapped-box control | **CPU quick passed**; **GPU compiled (`--no-run`), run on GTX 1660 SUPER** |
+| **`LT-8` zero `discard`s, noop stencil** | `cav_render`: `lt8_world_shaders_contain_zero_discard_tokens_and_planted_control_fails`, `lt8_world_pipelines_use_noop_stencil_and_retired_ready_stencil_fails` | Planted `discard` token; retired ready stencil pipeline state | **quick passed** |
+| **`LT-9` `1 px` ceiling, `τ_app` degrade, `60 MiB` cap, badge, `cav profile`** | `cav_sim`/`cav_engine`/`cav_render`: `cut_tau_px_defaults_to_one_pixel_and_honours_controls`, `lt9_appearance_degrades_before_geometry_and_caps_world_bytes`, `lt9_default_one_px_cut_and_forty_px_control`, `lt9_world_gpu_reports_lod_error_note_when_budget_limited`; `gpu_lt9_budget_ceilings_and_notes` | `cut_error_px = Some(4.0)` (`tau_eff = 4000 > 1000`); unified `max(geom, app)` budget cut; unlimited cut emits no `"LOD error"` note | **CPU quick passed** (`lt9_world_gpu_...` also passed via `cargo test`); **GPU + 12-pair `profile compare` on GTX 1660 SUPER** |
+| **`LT-10` sound `E` + `< 1 px` rendered switch & displacement** | `cav_sim`/`cav_render`/`cav`: `lt10_i_*`, `lt10_cpu_rendered_switch_matches_within_one_pixel`; `gpu_lt10_rendered_switch_within_one_pixel`, `validation_gpu_lt10_rendered_switch` (`render.gpu_lt10_rendered_switch`) | `E = 0.1 cell` / un-swapped fine `E`; unmorphed `4 px` ring distance (`interior > 0`, `disp > 1 px`) | **CPU quick passed**; **GPU compiled (`--no-run`), run on GTX 1660 SUPER** |
+| **`LT-11` 3D structure preservation & gaps** | `cav_core`/`cav_sim`: `lt11_finer_skirts_clamp_to_matter_and_never_poke_into_bridge_air_gap`, `the_rules_do_what_the_research_says`, `slow_the_fraction_field_passes_lt11_on_every_structure` | `clamp_to_matter = false`, deleted deck, `E = 0.1 cell`, `slow_the_controls_of_lt11_fail` | **quick passed** (`slow_*` skipped on host by rule) |
+| **`LT-12` mass conservation & read bit-invariance** | `cav_core`/`cav_engine`: `a_parent_is_the_mean_and_sum_of_its_children_and_a_binary_field_is_not`, `lt12_read_is_bitwise_identical_across_cut_settings`, `validation_lt12_read_unchanged_by_cut` (`world.lt12_read_unchanged`) | Binary majority/any-cover fields; `density * 1.01` perturbation shifts tower bits | **quick passed** (`0` differing bits) |
+| **`LT-13` error-first budget degrade (`<= 5%/frame`, `0` holes)** | `cav_sim`: `lt13_the_budget_is_spent_largest_error_first_and_leaves_no_holes`, `lt13_tau_eff_falls_at_most_two_percent_a_frame_and_rises_at_once` | Cut-the-farthest / per-brick greedy holes control | **quick passed** |
+
+---
+
+## 3. Observed host verification results (no GPU adapter; `cargo-s25.ps1` with `CAV_JOBS=3`, `NEXTEST_TEST_THREADS=3`)
+
+1. **`cargo fmt --all -- --check`:** passed (exit `0`).
+2. **`cargo clippy --workspace --tests -- -D warnings`:** passed across all workspace crates (`0` warnings, `0` errors).
+3. **`cargo nextest run --workspace -E 'not test(gpu_) and not test(slow_)'`:** **`2,245` tests run: `2,245` passed (`0` failed, `406` skipped matching `gpu_`/`slow_`)** in `751.286 s`.
+   - Includes `xtask` gate checks (`the_recipes_name_things_that_exist`, `the_crates_depend_as_the_plan_says`, `every_test_is_in_one_tier_by_its_name`), `short_scenes`, `library_bytes_hash`, and all new `LT-1`/`LT-2`/`LT-3`/`LT-5`/`LT-9`/`LT-10`/`LT-12` CPU tests & validation cases.
+4. **`cargo test -p cav-render --lib lt9_world_gpu_reports_lod_error_note_when_budget_limited`:** **`1` passed, `0` failed** in `0.00 s` (pure-CPU test with `_gpu_` substring in its pre-registered name).
+5. **`cargo test --workspace --tests --no-run`:** compiled cleanly (`0` errors); `cargo nextest list --workspace -E 'test(gpu_)'` lists `239` tests (including pre-existing non-adapter tests in `gpu_*` modules and all `3` new GTX 1660 SUPER tests).
+
+---
+
+## 4. Test floor deltas (not edited in `xtask/floors.txt` or `plan/tasks.yaml`)
+
+- **`quick` floor delta:** **`+17`** vs `38526efb` (`2,228 -> 2,245`; `TASK-S25-61` adds `+11` new `quick` tests across `cav-core` `+3`, `cav-sim` `+4`, `cav-engine` `+3`, `cav-render` `+1` alongside `+6` tests already present above `quick 2,228` on `38526efb`):
+  - `cav-core`: `lt3_surface_mesh_height_within_quarter_cell`, `validation_lt3_surface_mesh_height`, `validation_lt5_box_volume` (`+3`)
+  - `cav-sim`: `cut_tau_px_defaults_to_one_pixel_and_honours_controls`, `lt9_appearance_degrades_before_geometry_and_caps_world_bytes`, `validation_lt1_hover_chatter`, `validation_lt2_start_isotropy` (`+4`)
+  - `cav-engine`: `lt9_default_one_px_cut_and_forty_px_control`, `lt12_read_is_bitwise_identical_across_cut_settings`, `validation_lt12_read_unchanged_by_cut` (`+3`)
+  - `cav-render`: `lt10_cpu_rendered_switch_matches_within_one_pixel` (`+1`)
+- **`gpu` (`test(gpu_)`) delta from `TASK-S25-61`:** **`+4`** (`cav-render::world::tests::lt9_world_gpu_reports_lod_error_note_when_budget_limited`, `cav-render::gpu_world::validation_gpu_lt10_rendered_switch`, `cav::gpu_lod_swaps::{gpu_lt9_budget_ceilings_and_notes, gpu_lt10_rendered_switch_within_one_pixel}`), giving `239` tests matching `test(gpu_)` on this branch (`216` floor at `38526efb`).
+
+---
+
+## 5. Exact GTX 1660 SUPER GPU, validation, screenshot & profile-compare commands
+
+```powershell
+# 1. New & updated LOD transition GPU tests + full GPU tier
+cargo test -p cav --test gpu_lod_swaps
+cargo test -p cav-render --test gpu_world -- validation_gpu_lt10_rendered_switch
+cargo xtask gpu
+
+# 2. Validation report (includes world.lt1..lt5, lt12 and render.gpu_lt10_rendered_switch)
+cargo xtask validate --report
+
+# 3. Before (use_cut=false, 4 px) / After (τ=1 px SurfaceArena + geomorph) / Side-by-side town renders
+$env:CAV_LOD_OUT = "docs/slices/S25/lod-transitions"
+cargo test -p cav --test gpu_lod_swaps -- gpu_the_town_tinted_and_untinted_at_three_eye_heights
+Remove-Item Env:CAV_LOD_OUT
+
+# 4. LT-9 cost: 12 alternated pairs on GTX 1660 SUPER (`origin/main` vs `task/TASK-S25-61`)
+cargo build --release -p cav
+# Point --a at the `origin/main` release `cav.exe` and --b at this branch's release `cav.exe`:
+cav profile compare --a <main-cav.exe> --b <branch-cav.exe> --pairs 12 -- --scene town --script flythrough --drain
+cav profile compare --a <main-cav.exe> --b <branch-cav.exe> --pairs 12 -- --scene stress-1e10 --script flythrough --drain
+```
+
