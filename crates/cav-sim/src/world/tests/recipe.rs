@@ -1589,13 +1589,7 @@ fn prefabs_v22_castle_foundations_and_lived_in_sway() {
 
     // Verify both showcase worlds build their prefab index cleanly.
     let alpine_world = crate::world::World::new(alpine_world_spec);
-    assert_eq!(
-        alpine_world.prefab_index().unwrap().instances().len(),
-        alpine_world_spec.instances.len()
-    );
+    assert_eq!(alpine_world.prefab_index().unwrap().instances().len(), alpine_world_spec.instances.len());
     let aegean_world = crate::world::World::new(aegean_world_spec);
-    assert_eq!(
-        aegean_world.prefab_index().unwrap().instances().len(),
-        aegean_world_spec.instances.len()
-    );
+    assert_eq!(aegean_world.prefab_index().unwrap().instances().len(), aegean_world_spec.instances.len());
 }
