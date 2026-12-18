@@ -357,7 +357,7 @@ impl LiveCut {
                     }
                     continue;
                 }
-                let built = self.build_batch_parallel(&pending);
+                let built = self.build_batch_parallel(&pending, deadline, total_built);
                 total_built += built;
                 left = left.saturating_sub(built);
                 if built == 0 {
@@ -400,7 +400,56 @@ impl LiveCut {
         }
     }
 
-    fn build_batch_parallel(&self, pending: &[NodeKey]) -> u64 {
+    fn record_brick_result(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        made: Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>,
+    ) -> NodeInfo {
+        let info = match made {
+            Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
+            Ok(Some(brick)) => NodeInfo {
+                empty: false,
+                error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                cost: 1,
+            },
+            Err(_) => {
+                // Drawn as it is, counted once and remembered: the caller must not wait for a node
+                // that cannot be made (a world over its caps does not heal).
+                self.failed.set(self.failed.get() + 1);
+                NodeInfo { empty: false, error: 0, cost: 1 }
+            }
+        };
+        if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
+            *self.empty_snapshot.borrow_mut() = None;
+        }
+        self.memo.borrow_mut().insert((level, key), info);
+        info
+    }
+
+    fn trim_cache_after_build(&self, bound: usize) {
+        // Finest first (the map is ordered by level): the coarse bricks are what the next builds share.
+        let mut cache = self.cache.borrow_mut();
+        if bound >= MAX_BRICKS_IN_A_BATCH {
+            cache.retain(|&(lvl, _), _| lvl >= 1);
+        }
+        while cache.len() > bound {
+            if let Some((k, v)) = cache.pop_first()
+                && k.0 >= 1
+                && let Some(sink) = &self.sink
+            {
+                sink(k, v);
+            }
+        }
+        self.held_most.set(self.held_most.get().max(cache.len()));
+    }
+
+    fn build_batch_parallel(
+        &self,
+        pending: &[NodeKey],
+        deadline: Option<web_time::Instant>,
+        total_built: u64,
+    ) -> u64 {
         let threads = if crate::pool::asked().is_some() {
             crate::read::threads()
         } else {
@@ -408,8 +457,27 @@ impl LiveCut {
         }
         .min(pending.len())
         .max(1);
-        let seed_cache = self.cache.borrow().clone();
         let bound = self.bound.get();
+        if threads == 1 {
+            // On a single thread (including single-threaded wasm32), build directly in-place
+            // against `self.cache` and check `deadline` between bricks to avoid cloning `seed_cache`
+            // per brick and stalling the frame mid-wave.
+            let mut built = 0u64;
+            for &(level, key) in pending {
+                if (total_built + built) > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+                    break;
+                }
+                let made = self.world.coarse_brick(level, key, &mut self.cache.borrow_mut());
+                if let (Some(sink), Ok(val)) = (&self.sink, &made) {
+                    sink((level, key), val.clone());
+                }
+                self.trim_cache_after_build(bound);
+                self.record_brick_result(level, key, made);
+                built += 1;
+            }
+            return built;
+        }
+        let seed_cache = self.cache.borrow().clone();
         type BrickEntry = (NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>);
         type BrickBuildResult = Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>;
         type TaskOutput = (BrickBuildResult, Vec<BrickEntry>, usize);
@@ -453,22 +521,7 @@ impl LiveCut {
                     }
                 }
                 built += 1;
-                let info = match made {
-                    Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
-                    Ok(Some(brick)) => NodeInfo {
-                        empty: false,
-                        error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                        cost: 1,
-                    },
-                    Err(_) => {
-                        self.failed.set(self.failed.get() + 1);
-                        NodeInfo { empty: false, error: 0, cost: 1 }
-                    }
-                };
-                if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
-                    *self.empty_snapshot.borrow_mut() = None;
-                }
-                self.memo.borrow_mut().insert((level, key), info);
+                self.record_brick_result(level, key, made);
             }
             while cache.len() > bound {
                 cache.pop_first();
@@ -517,41 +570,8 @@ impl CutSource for LiveCut {
         // settle of 256 builds in one call held about 960 MB of it (the PC ran out of memory over the
         // flights, TASK-S25-63). It is only a memo, so this changes no result; the bound is a
         // balance between the memory and the neighbours' shared children (see the module notes).
-        {
-            // Finest first (the map is ordered by level): the coarse bricks are what the next builds share.
-            let mut cache = self.cache.borrow_mut();
-            if self.bound.get() >= MAX_BRICKS_IN_A_BATCH {
-                cache.retain(|&(lvl, _), _| lvl >= 1);
-            }
-            while cache.len() > self.bound.get() {
-                if let Some((k, v)) = cache.pop_first()
-                    && k.0 >= 1
-                    && let Some(sink) = &self.sink
-                {
-                    sink(k, v);
-                }
-            }
-            self.held_most.set(self.held_most.get().max(cache.len()));
-        }
-        let info = match made {
-            Ok(None) => NodeInfo { empty: true, error: 0, cost: 0 },
-            Ok(Some(brick)) => NodeInfo {
-                empty: false,
-                error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                cost: 1,
-            },
-            Err(_) => {
-                // Drawn as it is, counted once and remembered: the caller must not wait for a node
-                // that cannot be made (a world over its caps does not heal).
-                self.failed.set(self.failed.get() + 1);
-                NodeInfo { empty: false, error: 0, cost: 1 }
-            }
-        };
-        if info.empty && self.empty_nodes.borrow_mut().insert((level, key)) {
-            *self.empty_snapshot.borrow_mut() = None;
-        }
-        self.memo.borrow_mut().insert((level, key), info);
-        info
+        self.trim_cache_after_build(self.bound.get());
+        self.record_brick_result(level, key, made)
     }
 
     fn failures(&self) -> u64 {
