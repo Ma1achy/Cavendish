@@ -75,8 +75,9 @@ pub struct GpuRigMesh {
     pub quads: [u32; 4],
 }
 
-/// GPU uniform payload for visual-only sway, leaf flutter, daylight, and camera view vector
-/// on instanced rigs (`192 B`), matching `RigWind` in `rig.wgsl`.
+/// GPU uniform payload for visual-only sway, leaf flutter, daylight, camera view vector, and
+/// world-locked per-vertex colour gradients on instanced rigs (`208 B`), matching `RigWind` in
+/// `rig.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuRigWind {
@@ -95,6 +96,9 @@ pub struct GpuRigWind {
     pub daylight: [[f32; 4]; 6],
     /// `[forward.x, forward.y, forward.z, ortho (1.0 | 0.0)]` for aerial perspective & fog distance.
     pub forward_ortho: [f32; 4],
+    /// `[origin.x % 256, origin.y % 256, origin.z, voxel_colour_active (1.0 | 0.0)]` for
+    /// world-locked Cube World-style per-vertex gradients matching `world_render.wgsl`.
+    pub origin_mod: [f32; 4],
 }
 
 /// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
@@ -191,6 +195,7 @@ pub(crate) struct RigViewParams<'a> {
     pub(crate) sway_rule: crate::sway::SwayRule,
     pub(crate) daylight: [[f32; 4]; 6],
     pub(crate) forward_ortho: [f32; 4],
+    pub(crate) voxel_colour: bool,
 }
 
 /// Compiled render pipelines and `@group(1)` layout for instanced rig bone meshes.
@@ -1730,6 +1735,12 @@ impl RigGpu {
             rule1: view.sway_rule.row1,
             daylight: view.daylight,
             forward_ortho: view.forward_ortho,
+            origin_mod: [
+                view.origin.x.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                view.origin.y.rem_euclid(crate::sway::WIND_WRAP_M) as f32,
+                view.origin.z as f32,
+                if view.voxel_colour { 1.0 } else { 0.0 },
+            ],
         };
         let wind_bytes = bytemuck::bytes_of(&rig_wind);
         tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);

@@ -1416,6 +1416,7 @@ impl Renderer {
                         sway_rule: rig_sway_rule,
                         daylight: rig_daylight,
                         forward_ortho,
+                        voxel_colour: resolved_look.voxel_colour && frame.view.style == DrawStyle::Shaded,
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;
