@@ -909,7 +909,7 @@ struct LiveBodyPoseExtra {
     radius_bits: u64,
     shape: Option<cav_sim::ShapeSpec>,
     contact: Option<cav_sim::ContactRef>,
-    tree: Option<cav_sim::TreeRigSpec>,
+    tree: Option<Box<cav_sim::TreeRigSpec>>,
     rig: Option<Box<RigSpec>>,
 }
 
