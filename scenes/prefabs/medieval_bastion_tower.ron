@@ -1,112 +1,79 @@
 (
-    description: "Massive 34.6 m medieval defensive corner bastion tower (radius 5.5 m base, z = -8.0..34.6 m) with deep -8 m battered dark-stone foundation skirt and corner spurs, pale-stone defensive drum, glowing arrow-slits, projecting cantilevered timber war-hoarding gallery (z = 17.5..20.5 m) with embrasures and hanging lanterns, steep 11 m dark-slate conical spire (z = 20.5..31.5 m), and 5 m swaying crimson banners.",
+    description: "Alpine medieval defensive corner bastion tower (radius 4.4 m base, z = -10.0..28.6 m) with deep -10 m battered ashlar plinth, tall cylindrical weathered-limestone shaft, radial stone machicolation corbels, crisp 8-merlon crenellated stone battlements, steep pointed conical blue-slate roof (z = 17.8..25.8 m), iron finial, glowing arrow-slits, hanging watch-lanterns, and fluttering crimson-and-gold pennant.",
     parts: [
-        // --- 1. Deep battered dark-stone foundation skirt & radial spur-buttresses (z = -8.0 .. 4.2 m) ---
-        Cylinder(p0: (0.0, 0.0, -8.0), p1: (0.0, 0.0, 3.6), r0: 5.55, r1: 4.88, material: "dark-stone"),
-        Cylinder(p0: (0.0, 0.0, 3.4), p1: (0.0, 0.0, 4.2), r0: 5.10, r1: 5.10, material: "dark-stone"),
-        // 4 heavy diagonal battered bastion spurs anchored to z = -8.0 m
-        RotatedBox(centre: (3.85, 3.85, -1.6), size: (1.5, 1.5, 12.8), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        RotatedBox(centre: (-3.85, 3.85, -1.6), size: (1.5, 1.5, 12.8), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        RotatedBox(centre: (-3.85, -3.85, -1.6), size: (1.5, 1.5, 12.8), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
-        RotatedBox(centre: (3.85, -3.85, -1.6), size: (1.5, 1.5, 12.8), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+        // --- 1. Deep -10 m battered dark-stone crag foundation skirt (z = -10.0 .. 3.8 m) ---
+        Cylinder(p0: (0.0, 0.0, -10.0), p1: (0.0, 0.0, 3.2), r0: 4.45, r1: 3.85, material: "dark-stone"),
+        Cylinder(p0: (0.0, 0.0, 3.0), p1: (0.0, 0.0, 3.75), r0: 4.05, r1: 4.05, material: "dark-stone"),
 
-        // --- 2. Main tapered pale-stone bastion drum & string courses (z = 4.0 .. 17.6 m) ---
-        Cylinder(p0: (0.0, 0.0, 4.0), p1: (0.0, 0.0, 17.6), r0: 4.85, r1: 4.55, material: "stone"),
-        Cylinder(p0: (0.0, 0.0, 10.2), p1: (0.0, 0.0, 10.8), r0: 4.95, r1: 4.95, material: "dark-stone"),
-        Cylinder(p0: (0.0, 0.0, 16.8), p1: (0.0, 0.0, 17.6), r0: 4.78, r1: 4.78, material: "dark-stone"),
+        // --- 2. Tall tapered warm-limestone bastion drum & string course (z = 3.5 .. 15.8 m) ---
+        Cylinder(p0: (0.0, 0.0, 3.5), p1: (0.0, 0.0, 15.8), r0: 3.82, r1: 3.55, material: "stone"),
+        Cylinder(p0: (0.0, 0.0, 9.2), p1: (0.0, 0.0, 9.7), r0: 3.84, r1: 3.84, material: "dark-stone"),
 
-        // --- 3. Projecting timber war-hoarding gallery (z = 17.5 .. 20.5 m) ---
-        // 8 radial heavy dark-timber cantilevered corbel beams
-        RotatedBox(centre: (4.95, 0.0, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 0.0), material: "dark-timber"),
-        RotatedBox(centre: (3.50, 3.50, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 45.0), material: "dark-timber"),
-        RotatedBox(centre: (0.0, 4.95, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 90.0), material: "dark-timber"),
-        RotatedBox(centre: (-3.50, 3.50, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 135.0), material: "dark-timber"),
-        RotatedBox(centre: (-4.95, 0.0, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 180.0), material: "dark-timber"),
-        RotatedBox(centre: (-3.50, -3.50, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 225.0), material: "dark-timber"),
-        RotatedBox(centre: (0.0, -4.95, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 270.0), material: "dark-timber"),
-        RotatedBox(centre: (3.50, -3.50, 17.35), size: (1.65, 0.44, 0.56), rot_deg: (0.0, 0.0, 315.0), material: "dark-timber"),
-        // 8 radial angled timber knee-braces supporting hoarding overhang (z = 15.8 .. 17.3 m)
-        RotatedBox(centre: (4.85, 0.0, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 0.0), material: "dark-timber"),
-        RotatedBox(centre: (3.43, 3.43, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 45.0), material: "dark-timber"),
-        RotatedBox(centre: (0.0, 4.85, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 90.0), material: "dark-timber"),
-        RotatedBox(centre: (-3.43, 3.43, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 135.0), material: "dark-timber"),
-        RotatedBox(centre: (-4.85, 0.0, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 180.0), material: "dark-timber"),
-        RotatedBox(centre: (-3.43, -3.43, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 225.0), material: "dark-timber"),
-        RotatedBox(centre: (0.0, -4.85, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 270.0), material: "dark-timber"),
-        RotatedBox(centre: (3.43, -3.43, 16.55), size: (1.75, 0.40, 0.44), rot_deg: (0.0, -45.0, 315.0), material: "dark-timber"),
+        // --- 3. Radial stone machicolation corbels & crenellated parapet (z = 15.1 .. 18.4 m) ---
+        RotatedBox(centre: (0.0, 3.62, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (2.56, 2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (3.62, 0.0, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (2.56, -2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
+        RotatedBox(centre: (0.0, -3.62, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 0.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.56, -2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, -45.0), material: "dark-stone"),
+        RotatedBox(centre: (-3.62, 0.0, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 90.0), material: "dark-stone"),
+        RotatedBox(centre: (-2.56, 2.56, 15.45), size: (0.62, 0.95, 0.95), rot_deg: (0.0, 0.0, 45.0), material: "dark-stone"),
 
-        // Timber hoarding gallery floor, planked defense drum & framing belts
-        Cylinder(p0: (0.0, 0.0, 17.45), p1: (0.0, 0.0, 17.95), r0: 5.55, r1: 5.65, material: "dark-timber"),
-        Cylinder(p0: (0.0, 0.0, 17.95), p1: (0.0, 0.0, 20.50), r0: 5.55, r1: 5.55, material: "timber"),
-        Cylinder(p0: (0.0, 0.0, 17.95), p1: (0.0, 0.0, 18.35), r0: 5.72, r1: 5.72, material: "dark-timber"),
-        Cylinder(p0: (0.0, 0.0, 20.15), p1: (0.0, 0.0, 20.60), r0: 5.75, r1: 5.75, material: "dark-timber"),
-        // 8 dark-timber vertical hoarding posts
-        Cylinder(p0: (5.55, 0.0, 17.95), p1: (5.55, 0.0, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (3.92, 3.92, 17.95), p1: (3.92, 3.92, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (0.0, 5.55, 17.95), p1: (0.0, 5.55, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (-3.92, 3.92, 17.95), p1: (-3.92, 3.92, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (-5.55, 0.0, 17.95), p1: (-5.55, 0.0, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (-3.92, -3.92, 17.95), p1: (-3.92, -3.92, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (0.0, -5.55, 17.95), p1: (0.0, -5.55, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
-        Cylinder(p0: (3.92, -3.92, 17.95), p1: (3.92, -3.92, 20.55), r0: 0.24, r1: 0.24, material: "dark-timber"),
+        Cylinder(p0: (0.0, 0.0, 15.7), p1: (0.0, 0.0, 16.45), r0: 3.55, r1: 4.05, material: "dark-stone"),
+        Cylinder(p0: (0.0, 0.0, 16.45), p1: (0.0, 0.0, 17.25), r0: 4.05, r1: 4.05, material: "stone"),
+        // 8 crisp crenellated stone merlons (z = 17.25 .. 18.35 m)
+        RotatedBox(centre: (0.0, 3.68, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (2.60, 2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (3.68, 0.0, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (2.60, -2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
+        RotatedBox(centre: (0.0, -3.68, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 0.0), material: "stone"),
+        RotatedBox(centre: (-2.60, -2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, -45.0), material: "stone"),
+        RotatedBox(centre: (-3.68, 0.0, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 90.0), material: "stone"),
+        RotatedBox(centre: (-2.60, 2.60, 17.8), size: (1.28, 0.72, 1.10), rot_deg: (0.0, 0.0, 45.0), material: "stone"),
 
-        // --- 4. Steep 11 m dark-slate conical spire & 34.6 m flagpole (z = 20.4 .. 34.6 m) ---
-        Cylinder(p0: (0.0, 0.0, 20.4), p1: (0.0, 0.0, 31.5), r0: 6.15, r1: 0.28, material: "roof-slate"),
-        Cylinder(p0: (0.0, 0.0, 31.2), p1: (0.0, 0.0, 31.9), r0: 0.50, r1: 0.30, material: "iron"),
-        Cylinder(p0: (0.0, 0.0, 31.6), p1: (0.0, 0.0, 34.6), r0: 0.24, r1: 0.20, material: "iron"),
+        // --- 4. Steep pointed conical blue-slate spire & 28.6 m flagpole (z = 17.8 .. 28.6 m) ---
+        Cylinder(p0: (0.0, 0.0, 17.0), p1: (0.0, 0.0, 18.0), r0: 3.35, r1: 3.35, material: "stone"),
+        Cylinder(p0: (0.0, 0.0, 17.8), p1: (0.0, 0.0, 25.8), r0: 3.92, r1: 0.22, material: "roof-slate"),
+        Cylinder(p0: (0.0, 0.0, 25.6), p1: (0.0, 0.0, 26.2), r0: 0.36, r1: 0.24, material: "iron"),
+        Cylinder(p0: (0.0, 0.0, 26.0), p1: (0.0, 0.0, 28.6), r0: 0.20, r1: 0.16, material: "iron"),
 
-        // --- 5. Arrow-slit cutouts & timber hoarding loop-hole cutouts (cutout: true) ---
-        // Lower shaft arrow-slits (z = 6.2 .. 9.0 m)
-        Cuboid(min: (-0.32, -5.0, 6.2), max: (0.32, -3.7, 9.0), material: "stone", cutout: true),
-        Cuboid(min: (-0.32, 3.7, 6.2), max: (0.32, 5.0, 9.0), material: "stone", cutout: true),
-        Cuboid(min: (3.7, -0.32, 6.2), max: (5.0, 0.32, 9.0), material: "stone", cutout: true),
-        Cuboid(min: (-5.0, -0.32, 6.2), max: (-3.7, 0.32, 9.0), material: "stone", cutout: true),
-        // Upper shaft diagonal arrow-slits (z = 12.2 .. 15.0 m)
-        RotatedBox(centre: (3.35, 3.35, 13.6), size: (0.64, 1.35, 2.8), rot_deg: (0.0, 0.0, -45.0), material: "stone", cutout: true),
-        RotatedBox(centre: (-3.35, 3.35, 13.6), size: (0.64, 1.35, 2.8), rot_deg: (0.0, 0.0, 45.0), material: "stone", cutout: true),
-        RotatedBox(centre: (-3.35, -3.35, 13.6), size: (0.64, 1.35, 2.8), rot_deg: (0.0, 0.0, -45.0), material: "stone", cutout: true),
-        RotatedBox(centre: (3.35, -3.35, 13.6), size: (0.64, 1.35, 2.8), rot_deg: (0.0, 0.0, 45.0), material: "stone", cutout: true),
-        // Timber war-hoarding gallery embrasures (z = 18.7 .. 19.9 m)
-        RotatedBox(centre: (5.10, 2.11, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 22.5), material: "timber", cutout: true),
-        RotatedBox(centre: (2.11, 5.10, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 67.5), material: "timber", cutout: true),
-        RotatedBox(centre: (-2.11, 5.10, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 112.5), material: "timber", cutout: true),
-        RotatedBox(centre: (-5.10, 2.11, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 157.5), material: "timber", cutout: true),
-        RotatedBox(centre: (-5.10, -2.11, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 202.5), material: "timber", cutout: true),
-        RotatedBox(centre: (-2.11, -5.10, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 247.5), material: "timber", cutout: true),
-        RotatedBox(centre: (2.11, -5.10, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 292.5), material: "timber", cutout: true),
-        RotatedBox(centre: (5.10, -2.11, 19.3), size: (1.25, 1.65, 1.15), rot_deg: (0.0, 0.0, 337.5), material: "timber", cutout: true),
+        // --- 5. Recessed arrow-slit cutouts & warm interior glow ---
+        Cuboid(min: (-0.28, -3.95, 5.4), max: (0.28, -3.15, 7.8), material: "stone", cutout: true),
+        Cuboid(min: (-0.28, 3.15, 5.4), max: (0.28, 3.95, 7.8), material: "stone", cutout: true),
+        Cuboid(min: (3.15, -0.28, 6.2), max: (3.95, 0.28, 8.6), material: "stone", cutout: true),
+        Cuboid(min: (-3.95, -0.28, 6.2), max: (-3.15, 0.28, 8.6), material: "stone", cutout: true),
 
-        // --- 6. Warm recessed window-glow inside arrow-slits & hoarding embrasures ---
-        Cuboid(min: (-0.30, -4.35, 6.3), max: (0.30, -3.75, 8.9), material: "window-glow"),
-        Cuboid(min: (-0.30, 3.75, 6.3), max: (0.30, 4.35, 8.9), material: "window-glow"),
-        Cuboid(min: (3.75, -0.30, 6.3), max: (4.35, 0.30, 8.9), material: "window-glow"),
-        Cuboid(min: (-4.35, -0.30, 6.3), max: (-3.75, 0.30, 8.9), material: "window-glow"),
+        Cuboid(min: (-0.28, -3.85, 11.2), max: (0.28, -3.05, 13.6), material: "stone", cutout: true),
+        Cuboid(min: (-0.28, 3.05, 11.2), max: (0.28, 3.85, 13.6), material: "stone", cutout: true),
+        Cuboid(min: (3.05, -0.28, 11.6), max: (3.85, 0.28, 14.0), material: "stone", cutout: true),
+        Cuboid(min: (-3.85, -0.28, 11.6), max: (-3.05, 0.28, 14.0), material: "stone", cutout: true),
 
-        RotatedBox(centre: (3.00, 3.00, 13.6), size: (0.60, 0.60, 2.65), rot_deg: (0.0, 0.0, -45.0), material: "window-glow"),
-        RotatedBox(centre: (-3.00, 3.00, 13.6), size: (0.60, 0.60, 2.65), rot_deg: (0.0, 0.0, 45.0), material: "window-glow"),
-        RotatedBox(centre: (-3.00, -3.00, 13.6), size: (0.60, 0.60, 2.65), rot_deg: (0.0, 0.0, -45.0), material: "window-glow"),
-        RotatedBox(centre: (3.00, -3.00, 13.6), size: (0.60, 0.60, 2.65), rot_deg: (0.0, 0.0, 45.0), material: "window-glow"),
+        Cuboid(min: (-0.26, -3.45, 5.5), max: (0.26, -3.18, 7.7), material: "window-glow"),
+        Cuboid(min: (-0.26, 3.18, 5.5), max: (0.26, 3.45, 7.7), material: "window-glow"),
+        Cuboid(min: (3.18, -0.26, 6.3), max: (3.45, 0.26, 8.5), material: "window-glow"),
+        Cuboid(min: (-3.45, -0.26, 6.3), max: (-3.18, 0.26, 8.5), material: "window-glow"),
 
-        // Warm torchlit interior ring inside hoarding embrasures
-        Cylinder(p0: (0.0, 0.0, 18.75), p1: (0.0, 0.0, 19.85), r0: 4.95, r1: 4.95, material: "window-glow"),
+        Cuboid(min: (-0.26, -3.35, 11.3), max: (0.26, -3.08, 13.5), material: "window-glow"),
+        Cuboid(min: (-0.26, 3.08, 11.3), max: (0.26, 3.35, 13.5), material: "window-glow"),
+        Cuboid(min: (3.08, -0.26, 11.7), max: (3.35, 0.26, 13.9), material: "window-glow"),
+        Cuboid(min: (-3.35, -0.26, 11.7), max: (-3.08, 0.26, 13.9), material: "window-glow"),
 
-        // --- 7. Two hanging iron watch-lanterns under South & West hoarding ---
-        Cylinder(p0: (0.0, -5.65, 17.5), p1: (0.0, -5.65, 16.75), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
-        Cuboid(min: (-0.30, -5.95, 16.45), max: (0.30, -5.35, 16.82), material: "iron", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
-        Cuboid(min: (-0.25, -5.90, 16.00), max: (0.25, -5.40, 16.48), material: "lamp-glow", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
+        // --- 6. Hanging iron watch-lanterns under South & West machicolations ---
+        Cylinder(p0: (0.0, -4.02, 15.8), p1: (0.0, -4.02, 15.1), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-0.26, -4.28, 14.82), max: (0.26, -3.76, 15.15), material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-0.22, -4.24, 14.40), max: (0.22, -3.80, 14.85), material: "lamp-glow", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
 
-        Cylinder(p0: (-5.65, 0.0, 17.5), p1: (-5.65, 0.0, 16.75), r0: 0.18, r1: 0.18, material: "iron", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
-        Cuboid(min: (-5.95, -0.30, 16.45), max: (-5.35, 0.30, 16.82), material: "iron", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
-        Cuboid(min: (-5.90, -0.25, 16.00), max: (-5.40, 0.25, 16.48), material: "lamp-glow", sway: Some(RopeHanging(top_z: 17.5, length_m: 1.45, rigid_bob: true))),
+        Cylinder(p0: (-4.02, 0.0, 15.8), p1: (-4.02, 0.0, 15.1), r0: 0.16, r1: 0.16, material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-4.28, -0.26, 14.82), max: (-3.76, 0.26, 15.15), material: "iron", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
+        Cuboid(min: (-4.24, -0.22, 14.40), max: (-3.80, 0.22, 14.85), material: "lamp-glow", sway: Some(RopeHanging(top_z: 15.8, length_m: 1.4, rigid_bob: true))),
 
-        // --- 8. 5 m swaying crimson summit banner (ClothSail) & South wall banner ---
-        Cuboid(min: (0.20, -0.22, 32.8), max: (5.20, 0.22, 34.2), material: "cloth-banner", sway: Some(ClothSail(pin: (0.20, 0.0, 33.1), span_m: 5.0))),
-        Cuboid(min: (0.20, -0.22, 31.95), max: (3.85, 0.22, 32.85), material: "cloth-banner", sway: Some(ClothSail(pin: (0.20, 0.0, 33.1), span_m: 5.0))),
-        Cuboid(min: (0.20, -0.24, 32.6), max: (4.65, 0.24, 33.0), material: "cloth-gold", sway: Some(ClothSail(pin: (0.20, 0.0, 33.1), span_m: 5.0))),
+        // --- 7. Swaying crimson & gold summit pennant & South wall banner ---
+        Cuboid(min: (0.16, -0.18, 27.1), max: (4.4, 0.18, 28.3), material: "cloth-banner", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
+        Cuboid(min: (0.16, -0.18, 26.4), max: (3.2, 0.18, 27.15), material: "cloth-banner", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
+        Cuboid(min: (0.16, -0.20, 26.95), max: (3.9, 0.20, 27.3), material: "cloth-gold", sway: Some(ClothSail(pin: (0.16, 0.0, 27.4), span_m: 4.3))),
 
-        // South (-Y) hanging crimson bastion wall banner
-        Cuboid(min: (-0.24, -5.25, 16.1), max: (0.24, -4.45, 16.5), material: "iron"),
-        Cylinder(p0: (-1.15, -5.15, 16.3), p1: (1.15, -5.15, 16.3), r0: 0.20, r1: 0.20, material: "iron"),
-        Cuboid(min: (-1.00, -5.35, 11.3), max: (1.00, -4.95, 16.3), material: "cloth-banner", sway: Some(ClothSail(pin: (0.0, -5.15, 16.3), span_m: 5.0))),
+        Cuboid(min: (-0.22, -4.15, 14.5), max: (0.22, -3.55, 14.9), material: "iron"),
+        Cylinder(p0: (-1.0, -4.05, 14.7), p1: (1.0, -4.05, 14.7), r0: 0.18, r1: 0.18, material: "iron"),
+        Cuboid(min: (-0.88, -4.22, 10.2), max: (0.88, -3.88, 14.7), material: "cloth-banner", sway: Some(ClothSail(pin: (0.0, -4.05, 14.7), span_m: 4.5))),
     ],
 )

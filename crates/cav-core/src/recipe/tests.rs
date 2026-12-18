@@ -1400,6 +1400,43 @@ fn prefab_core_primitives_cutouts_boathull_and_spatial_grid() {
         mat4_solid.cover(&Aabb::new(Vec3::new(7.0, 7.0, 11.0), Vec3::new(9.0, 9.0, 13.0))),
         Cover::Mixed
     );
+
+    // Exact coarse-LOD geometry tightening: a tall cone (`Cylinder` tapering r0=6 -> r1=0.2)
+    // must report `Cover::Outside` in upper-corner boxes outside the cone, a 45 deg rotated
+    // roof must report `Cover::Outside` in off-plane corners, and a box completely inside a
+    // cutout must report `Cover::Outside`.
+    let cone_and_roof = Arc::new(CompiledPrefab::new(vec![
+        CompiledPrefabPart::cuboid([-4.0, -4.0, 0.0], [4.0, 4.0, 6.0], 1, false, None),
+        CompiledPrefabPart::cuboid([-2.0, -2.0, 1.0], [2.0, 2.0, 5.0], 1, true, None),
+        CompiledPrefabPart::cylinder([0.0, 0.0, 6.0], [0.0, 0.0, 20.0], 6.0, 0.2, 2, false, None),
+        CompiledPrefabPart::rotated_box([10.0, 0.0, 4.0], [8.0, 4.0, 0.5], [0.0, 45.0, 0.0], 3, false, None),
+    ]));
+    let cr_inst = Arc::new(PrefabInstanceSolid::new(cone_and_roof, [0.0, 0.0, 0.0], 30.0, 1.0));
+    let cr_idx = Arc::new(PrefabSpatialIndex::new(vec![cr_inst]));
+    let cr_slices = PrefabMaterialSolid::slices(&cr_idx);
+    let mat1 = &cr_slices.iter().find(|(_, m)| *m == 1).unwrap().0;
+    let mat2 = &cr_slices.iter().find(|(_, m)| *m == 2).unwrap().0;
+    let mat3 = &cr_slices.iter().find(|(_, m)| *m == 3).unwrap().0;
+    assert_eq!(
+        mat1.cover(&Aabb::new(Vec3::new(-0.8, -0.8, 2.0), Vec3::new(0.8, 0.8, 4.0))),
+        Cover::Outside,
+        "box wholly inside cuboid cutout must be Outside"
+    );
+    assert_eq!(
+        mat2.cover(&Aabb::new(Vec3::new(3.5, 3.5, 17.0), Vec3::new(5.5, 5.5, 19.5))),
+        Cover::Outside,
+        "upper corner outside tapered cone radius must be Outside"
+    );
+    assert_eq!(
+        mat2.cover(&Aabb::new(Vec3::new(-0.5, -0.5, 17.0), Vec3::new(0.5, 0.5, 19.5))),
+        Cover::Mixed,
+        "apex region inside tapered cone must remain Mixed"
+    );
+    assert_eq!(
+        mat3.cover(&Aabb::new(Vec3::new(5.5, -1.0, 6.0), Vec3::new(7.0, 1.0, 7.5))),
+        Cover::Outside,
+        "off-plane corner of 45 deg RotatedBox roof must be Outside"
+    );
 }
 
 #[test]
