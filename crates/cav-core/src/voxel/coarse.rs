@@ -234,7 +234,7 @@ impl CoarseBrick {
         brick.fraction.fill(1.0);
         brick.mass.fill(density * cell * cell * cell);
         brick.material.fill(material);
-        brick.finish_surface(grid);
+        // Every cell is identically 1.0, so every Sobel gradient is 0 and no surface plane exists.
         brick
     }
 
@@ -351,46 +351,88 @@ impl CoarseBrick {
     /// negative gradient, as matter has the higher fraction.
     #[allow(clippy::needless_range_loop)]
     pub fn compute_normals(&mut self) {
-        let at = |x: isize, y: isize, z: isize| -> f64 {
-            let c = |v: isize| v.clamp(0, SIDE as isize - 1) as usize;
-            f64::from(self.fraction[index([c(x), c(y), c(z)])])
-        };
         const W: [f64; 3] = [1.0, 2.0, 1.0];
+        let frac = &self.fraction;
+        let stride_y = SIDE;
+        let stride_z = SIDE * SIDE;
         let mut normals = vec![NO_NORMAL; CELLS];
         for z in 0..SIDE {
+            let cz_lo = if z == 0 { 0 } else { z - 1 };
+            let cz_hi = if z + 1 == SIDE { z } else { z + 1 };
+            let inner_z = z > 0 && z + 1 < SIDE;
             for y in 0..SIDE {
+                let cy_lo = if y == 0 { 0 } else { y - 1 };
+                let cy_hi = if y + 1 == SIDE { y } else { y + 1 };
+                let inner_yz = inner_z && y > 0 && y + 1 < SIDE;
+                let row = stride_y * y + stride_z * z;
                 for x in 0..SIDE {
-                    let (xi, yi, zi) = (x as isize, y as isize, z as isize);
-                    let f = self.fraction[index([x, y, z])];
-                    // Only cells on or beside the surface can have a gradient: skip the interior
-                    // of a uniform block without the 27 reads.
-                    let near = at(xi - 1, yi, zi) != f64::from(f)
-                        || at(xi + 1, yi, zi) != f64::from(f)
-                        || at(xi, yi - 1, zi) != f64::from(f)
-                        || at(xi, yi + 1, zi) != f64::from(f)
-                        || at(xi, yi, zi - 1) != f64::from(f)
-                        || at(xi, yi, zi + 1) != f64::from(f);
+                    let idx = row + x;
+                    let f = frac[idx];
+                    if inner_yz && x > 0 && x + 1 < SIDE {
+                        let near = frac[idx - 1] != f
+                            || frac[idx + 1] != f
+                            || frac[idx - stride_y] != f
+                            || frac[idx + stride_y] != f
+                            || frac[idx - stride_z] != f
+                            || frac[idx + stride_z] != f;
+                        if !near {
+                            continue;
+                        }
+                        let mut g = [0.0f64; 3];
+                        for (ib, wb) in W.iter().enumerate() {
+                            let oy = (ib as isize - 1) * stride_y as isize;
+                            for (ic, wc) in W.iter().enumerate() {
+                                let oz = (ic as isize - 1) * stride_z as isize;
+                                let w = wb * wc;
+                                let base = (idx as isize + oy + oz) as usize;
+                                g[0] += w * (f64::from(frac[base + 1]) - f64::from(frac[base - 1]));
+                                let base1 = (idx as isize + (ib as isize - 1) + oz) as usize;
+                                g[1] += w
+                                    * (f64::from(frac[base1 + stride_y]) - f64::from(frac[base1 - stride_y]));
+                                let base2 = (idx as isize + (ib as isize - 1) + oy) as usize;
+                                g[2] += w
+                                    * (f64::from(frac[base2 + stride_z]) - f64::from(frac[base2 - stride_z]));
+                            }
+                        }
+                        let n = [-g[0], -g[1], -g[2]];
+                        if n.iter().map(|v| v * v).sum::<f64>() > 1e-12 {
+                            normals[idx] = encode_normal(n);
+                        }
+                        continue;
+                    }
+                    let cx_lo = if x == 0 { 0 } else { x - 1 };
+                    let cx_hi = if x + 1 == SIDE { x } else { x + 1 };
+                    let near = frac[row + cx_lo] != f
+                        || frac[row + cx_hi] != f
+                        || frac[stride_y * cy_lo + stride_z * z + x] != f
+                        || frac[stride_y * cy_hi + stride_z * z + x] != f
+                        || frac[stride_y * y + stride_z * cz_lo + x] != f
+                        || frac[stride_y * y + stride_z * cz_hi + x] != f;
                     if !near {
                         continue;
                     }
+                    let zs = [cz_lo, z, cz_hi];
+                    let ys = [cy_lo, y, cy_hi];
+                    let xs = [cx_lo, x, cx_hi];
                     let mut g = [0.0f64; 3];
-                    for a in 0..3 {
-                        for (ib, wb) in W.iter().enumerate() {
-                            for (ic, wc) in W.iter().enumerate() {
-                                let (b, c) = (ib as isize - 1, ic as isize - 1);
-                                let w = wb * wc;
-                                let (lo, hi) = match a {
-                                    0 => (at(xi - 1, yi + b, zi + c), at(xi + 1, yi + b, zi + c)),
-                                    1 => (at(xi + b, yi - 1, zi + c), at(xi + b, yi + 1, zi + c)),
-                                    _ => (at(xi + b, yi + c, zi - 1), at(xi + b, yi + c, zi + 1)),
-                                };
-                                g[a] += w * (hi - lo);
-                            }
+                    for (ib, wb) in W.iter().enumerate() {
+                        for (ic, wc) in W.iter().enumerate() {
+                            let w = wb * wc;
+                            let r0 = stride_y * ys[ib] + stride_z * zs[ic];
+                            g[0] += w * (f64::from(frac[r0 + cx_hi]) - f64::from(frac[r0 + cx_lo]));
+                            let r1 = xs[ib] + stride_z * zs[ic];
+                            g[1] += w
+                                * (f64::from(frac[r1 + stride_y * cy_hi])
+                                    - f64::from(frac[r1 + stride_y * cy_lo]));
+                            let r2 = xs[ib] + stride_y * ys[ic];
+                            g[2] += w
+                                * (f64::from(frac[r2 + stride_z * cz_hi])
+                                    - f64::from(frac[r2 + stride_z * cz_lo]));
                         }
                     }
                     let n = [-g[0], -g[1], -g[2]];
                     if n.iter().map(|v| v * v).sum::<f64>() > 1e-12 {
-                        normals[index([x, y, z])] = encode_normal(n);
+                        normals[idx] = encode_normal(n);
                     }
                 }
             }
@@ -466,49 +508,86 @@ impl CoarseBrick {
         let child_cell = grid.pitch * f64::from(1u32 << (self.level - 1));
         // Geometry: the symmetric difference of the drawn shapes at the children's resolution.
         let side = 2 * SIDE;
+        let half = SIDE / 2;
         let mut diff = vec![false; side * side * side];
+        let mut any_diff = false;
         for (octant, child) in children.iter().enumerate() {
-            let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
+            let [ox, oy, oz] = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
+            let child_ref = *child;
             let threshold =
-                if child.is_some_and(|c| c.level == 0) { f32::MIN_POSITIVE } else { DRAW_FRACTION };
-            for z in 0..SIDE {
-                for y in 0..SIDE {
-                    for x in 0..SIDE {
-                        let fine = child.is_some_and(|c| c.fraction[index([x, y, z])] >= threshold);
-                        let [px, py, pz] =
-                            [(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2];
-                        let drawn = self.fraction[index([px, py, pz])] >= DRAW_FRACTION;
-                        diff[(o[0] * SIDE + x) + side * ((o[1] * SIDE + y) + side * (o[2] * SIDE + z))] =
-                            fine != drawn;
+                if child_ref.is_some_and(|c| c.level == 0) { f32::MIN_POSITIVE } else { DRAW_FRACTION };
+            for pz in 0..half {
+                let fz0 = oz * SIDE + 2 * pz;
+                for py in 0..half {
+                    let fy0 = oy * SIDE + 2 * py;
+                    for px in 0..half {
+                        let p = index([ox * half + px, oy * half + py, oz * half + pz]);
+                        let drawn = self.fraction[p] >= DRAW_FRACTION;
+                        for dz in 0..2 {
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let ci = index([2 * px + dx, 2 * py + dy, 2 * pz + dz]);
+                                    let fine = child_ref.is_some_and(|c| c.fraction[ci] >= threshold);
+                                    let d = fine != drawn;
+                                    if d {
+                                        any_diff = true;
+                                        diff[(ox * SIDE + 2 * px + dx)
+                                            + side * ((fy0 + dy) + side * (fz0 + dz))] = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        let own = thickness_voxels(&diff, [side; 3]) * child_cell;
+        let own = if any_diff { thickness_voxels(&diff, [side; 3]) * child_cell } else { 0.0 };
         let geometry =
             (own + f64::from(children.iter().flatten().map(|c| c.error.geometry).fold(0.0, f32::max))) as f32;
         // Appearance: a child cell whose lit colour is not its parent cell's to within 1/255.
         let mut appearance = 0.0f64;
         for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
-            let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
-            for z in 0..SIDE {
-                for y in 0..SIDE {
-                    for x in 0..SIDE {
-                        let ci = index([x, y, z]);
-                        let p = index([(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2]);
-                        if self.fraction[p] <= 0.0 || child.fraction[ci] <= 0.0 {
+            let [ox, oy, oz] = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
+            for pz in 0..half {
+                for py in 0..half {
+                    for px in 0..half {
+                        let p = index([ox * half + px, oy * half + py, oz * half + pz]);
+                        if self.fraction[p] <= 0.0 || self.normal[p] == NO_NORMAL {
                             continue;
                         }
-                        let (Some(pn), Some(cn)) =
-                            (decode_normal(self.normal[p]), decode_normal(child.normal[ci]))
-                        else {
-                            continue;
-                        };
-                        let a = lit(colours, self.material[p], pn);
-                        let b = lit(colours, child.material[ci], cn);
-                        if a.iter().zip(b).any(|(u, v)| (u - v).abs() > 1.0) {
-                            appearance = appearance.max(child_cell);
+                        let mut parent_lit: Option<[f64; 3]> = None;
+                        for dz in 0..2 {
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let ci = index([2 * px + dx, 2 * py + dy, 2 * pz + dz]);
+                                    if child.fraction[ci] <= 0.0
+                                        || child.normal[ci] == NO_NORMAL
+                                        || (self.material[p] == child.material[ci]
+                                            && self.normal[p] == child.normal[ci])
+                                    {
+                                        continue;
+                                    }
+                                    let a = match parent_lit {
+                                        Some(v) => v,
+                                        None => {
+                                            let Some(pn) = decode_normal(self.normal[p]) else {
+                                                continue;
+                                            };
+                                            let v = lit(colours, self.material[p], pn);
+                                            parent_lit = Some(v);
+                                            v
+                                        }
+                                    };
+                                    let Some(cn) = decode_normal(child.normal[ci]) else {
+                                        continue;
+                                    };
+                                    let b = lit(colours, child.material[ci], cn);
+                                    if a.iter().zip(b).any(|(u, v)| (u - v).abs() > 1.0) {
+                                        appearance = appearance.max(child_cell);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -934,7 +1013,9 @@ fn edt_line_into(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
 
 pub mod mesh;
 mod source;
-pub use source::{CoarseCache, CoarseSource, PieceSource, Probe, build, probe_pieces, sample_pieces};
+pub use source::{
+    CoarseCache, CoarseSource, PieceSource, Probe, build, build_with_seed, probe_pieces, sample_pieces,
+};
 
 #[cfg(test)]
 mod tests;

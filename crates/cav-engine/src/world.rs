@@ -181,6 +181,10 @@ pub struct Streaming {
     keep: HashSet<Want>,
     /// Memoized `world.reaches` per node for the active world, cleared on world rebuild.
     reaches_cache: std::collections::HashMap<Want, bool>,
+    /// Memoized `(spec_rev, world_spec.hash())` so camera moves skip `WorldSpec::hash()` JSON work.
+    cached_world_hash: Option<(u64, u64)>,
+    /// Memoized `world.extent()` for the active `world`.
+    world_extent: Option<cav_core::voxel::Aabb>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -483,9 +487,14 @@ impl SharedCoarseMemo {
         if let Ok(ref val) = built {
             let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (&k, v) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
-                if k != (level, key) && v.as_ref().is_none_or(|b| b.exact) {
-                    guard.store_brick(k, v.clone(), total);
+            // Only forward `L1` children built for `level == 2` (`seed_l2_children`), preventing
+            // `L3+` requests from dumping dozens of sub-bricks (`~35 MiB` each) and evicting
+            // warm parent/neighbour bricks from the fixed byte budget.
+            if level == 2 {
+                for (&k, v) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                    if k.0 == 1 && k != (level, key) && v.as_ref().is_none_or(|b| b.exact) {
+                        guard.store_brick(k, v.clone(), total);
+                    }
                 }
             }
             guard.store_brick((level, key), val.clone(), total);
@@ -782,6 +791,18 @@ impl Streaming {
         contents: &[PaneContent],
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
+        self.refresh_with_rev(spec, None, views, contents, lists);
+    }
+
+    /// [`Self::refresh_with`], skipping `world_spec.hash()` when `spec_rev` is unchanged.
+    pub(crate) fn refresh_with_rev(
+        &mut self,
+        spec: &SceneSpec,
+        spec_rev: Option<u64>,
+        views: &[ViewSpec],
+        contents: &[PaneContent],
+        lists: &[Option<&[(u8, ChunkKey)]>],
+    ) {
         let preserved_cuts = || {
             let mut c = cuts::PaneCuts::default();
             c.options = self.cuts.options;
@@ -804,7 +825,14 @@ impl Streaming {
             };
             return;
         };
-        let hash = world_spec.hash();
+        let hash = match (spec_rev, self.cached_world_hash) {
+            (Some(rev), Some((prev_rev, h))) if rev == prev_rev => h,
+            _ => {
+                let h = world_spec.hash();
+                self.cached_world_hash = spec_rev.map(|rev| (rev, h));
+                h
+            }
+        };
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             self.maker.take();
             let cache = self.cache.take();
@@ -817,13 +845,16 @@ impl Streaming {
                 #[cfg(test)]
                 disable_cut_sink: self.disable_cut_sink,
                 cuts,
+                cached_world_hash: self.cached_world_hash,
                 ..Self::default()
             };
-            self.world = Some((hash, Arc::new(World::new(world_spec))));
+            let built = Arc::new(World::new(world_spec));
+            self.world_extent = built.extent();
+            self.world = Some((hash, built));
         }
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
-        let Some(extent) = world.extent() else {
+        let Some(extent) = self.world_extent else {
             self.frame = WorldFrame { grid: Some(world.grid), world: hash, ..WorldFrame::default() };
             return;
         };

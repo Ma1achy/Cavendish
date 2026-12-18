@@ -560,6 +560,7 @@ struct Persistent {
     bind_group_lit: wgpu::BindGroup,
     bind_group_data: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
+    stamp: crate::renderer::ResourceStamp,
 }
 
 /// The unit step along axis `axis` (0 x, 1 y, 2 z): the reference mesher's.
@@ -4924,6 +4925,14 @@ impl WorldGpu {
         let initial_occluders =
             if effective_complete || accept_stale { &near_keys } else { &drawn_l0_before };
         let mut todo = self.to_mesh(&near, initial_occluders, frame, eye);
+        let fingerprint = self.fingerprint(&todo);
+        match &self.full {
+            Some((at, notes)) if *at == fingerprint => {
+                self.notes.extend(notes.iter().cloned());
+                todo.clear();
+            }
+            _ => self.full = None,
+        }
 
         let neighbours_of_with = |occluders: &HashSet<ChunkKey>,
                                   key: ChunkKey|
@@ -4954,12 +4963,39 @@ impl WorldGpu {
             )
         };
 
+        let make_buffers = |mesh: &mut Mesh, slot: u32| {
+            for quad in mesh.vertices.as_chunks_mut::<4>().0 {
+                set_corner_bits(quad);
+                for vertex in quad {
+                    vertex.cell[3] = slot as u16;
+                }
+            }
+            let buffer = |label, contents: &[u8], usage| {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
+                crate::tracked::buffer_init(
+                    gpu,
+                    crate::tracked::GpuMemoryKind::ChunkMeshes,
+                    label,
+                    contents,
+                    usage,
+                )
+            };
+            (
+                buffer(
+                    "world slot vertices",
+                    bytemuck::cast_slice(&mesh.vertices),
+                    wgpu::BufferUsages::VERTEX,
+                ),
+                buffer("world slot indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
+            )
+        };
+        let glow_mask = glow_mask_of(&frame.glow);
+
         let meshing = web_time::Instant::now();
         let mut skipped = 0usize;
-        let mut ready: Vec<ReadyChunk> = Vec::new();
         if off_frame {
             let threads = cav_sim::read::threads().max(1);
-            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+            let mut ready: Vec<ReadyChunk> = Vec::new();
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
             let near_flags_of = |k: ChunkKey| -> [bool; 6] {
                 AROUND.map(|d| {
@@ -4971,48 +5007,76 @@ impl WorldGpu {
                 })
             };
             let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
-            for (key, cells, then, mesh, sway_bytes) in mesher.done() {
-                let was_near = self.sent_near.remove(&key);
-                if accept_stale {
-                    ready_now.insert(key);
-                    ready.push((key, cells, then, mesh, sway_bytes));
-                    continue;
-                }
-                if was_near.is_none() {
-                    continue;
-                }
-                if near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
-                    ready_now.insert(key);
-                    ready.push((key, cells, then, mesh, sway_bytes));
+            {
+                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                for (key, cells, then, mesh, sway_bytes) in mesher.done() {
+                    let was_near = self.sent_near.remove(&key);
+                    if accept_stale {
+                        ready_now.insert(key);
+                        ready.push((key, cells, then, mesh, sway_bytes));
+                        continue;
+                    }
+                    if was_near.is_none() {
+                        continue;
+                    }
+                    if near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
+                        ready_now.insert(key);
+                        ready.push((key, cells, then, mesh, sway_bytes));
+                    }
                 }
             }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
-            let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
-            let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
-            for (_, _, key, cells) in &todo {
-                if taken.contains(key) || mesher.in_flight.contains(key) {
-                    continue;
+            if !ready.is_empty() {
+                let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
+                cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
+                cav_prof::count!(work, "mesh.vertices", verts);
+                self.meshed += ready.len() as u64;
+                for (key, cells, now, mesh, sway_bytes) in ready {
+                    let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
+                    uploaded_bytes += self.upload_l0_mesh(
+                        gpu,
+                        arena,
+                        arena_room,
+                        &make_buffers,
+                        key,
+                        &cells,
+                        now,
+                        mesh,
+                        &sway_bytes,
+                        sway_hash,
+                        &glow_mask,
+                    );
                 }
-                if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
-                    break;
-                }
-                will_send.push((*key, *cells));
             }
-            let mut wave_occluders = ready_now;
-            wave_occluders.extend(will_send.iter().map(|(k, _)| *k));
-            for (key, cells) in will_send {
-                let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
-                let neighbours = neighbours_of_with(&wave_occluders, key);
-                self.sent_near.insert(key, near_flags_of(key));
-                mesher.send(
-                    key,
-                    Arc::clone(cells),
-                    neighbours,
-                    now,
-                    want_ao,
-                    Arc::clone(&sway_kinds),
-                    cav_prof::context(),
-                );
+            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+            if self.full.is_none() {
+                let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
+                let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+                for (_, _, key, cells) in &todo {
+                    if taken.contains(key) || mesher.in_flight.contains(key) {
+                        continue;
+                    }
+                    if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
+                        break;
+                    }
+                    will_send.push((*key, *cells));
+                }
+                let mut wave_occluders = ready_now;
+                wave_occluders.extend(will_send.iter().map(|(k, _)| *k));
+                for (key, cells) in will_send {
+                    let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
+                    let neighbours = neighbours_of_with(&wave_occluders, key);
+                    self.sent_near.insert(key, near_flags_of(key));
+                    mesher.send(
+                        key,
+                        Arc::clone(cells),
+                        neighbours,
+                        now,
+                        want_ao,
+                        Arc::clone(&sway_kinds),
+                        cav_prof::context(),
+                    );
+                }
             }
             skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count() + mesher.in_flight.len();
         } else {
@@ -5023,12 +5087,11 @@ impl WorldGpu {
             let threads = cav_sim::read::threads().max(1);
             let mut batch_occluders =
                 if effective_complete || accept_stale { near_keys.clone() } else { drawn_l0_before.clone() };
-            let mut done_items: Vec<ReadyChunk> = Vec::with_capacity(todo.len());
             let mut processed = 0usize;
             for part in todo.chunks(threads * 8) {
                 let late = self.meshes_a_frame.is_none()
                     && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
-                if !effective_complete && !done_items.is_empty() && late {
+                if !effective_complete && processed > 0 && late {
                     break;
                 }
                 if !effective_complete && !accept_stale {
@@ -5060,66 +5123,38 @@ impl WorldGpu {
                         })
                     }
                 };
+                let mut part_verts = 0u64;
+                let mut part_ready: Vec<ReadyChunk> = Vec::with_capacity(part.len());
                 for ((_, _, key, cells), (mesh, sway_bytes)) in part.iter().zip(part_meshes) {
+                    part_verts += mesh.vertices.len() as u64;
                     let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
-                    done_items.push((*key, Arc::clone(cells), now, mesh, sway_bytes));
+                    part_ready.push((*key, Arc::clone(cells), now, mesh, sway_bytes));
+                }
+                cav_prof::count!(work, "mesh.chunks_meshed", part_ready.len() as u64);
+                cav_prof::count!(work, "mesh.vertices", part_verts);
+                self.meshed += part_ready.len() as u64;
+                for (key, cells, now, mesh, sway_bytes) in part_ready {
+                    let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
+                    uploaded_bytes += self.upload_l0_mesh(
+                        gpu,
+                        arena,
+                        arena_room,
+                        &make_buffers,
+                        key,
+                        &cells,
+                        now,
+                        mesh,
+                        &sway_bytes,
+                        sway_hash,
+                        &glow_mask,
+                    );
                 }
                 processed += part.len();
-            }
-            skipped += todo.len() - processed;
-            ready = done_items;
-        }
-
-        if !ready.is_empty() {
-            let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
-            cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
-            cav_prof::count!(work, "mesh.vertices", verts);
-        }
-        self.meshed += ready.len() as u64;
-
-        let make_buffers = |mesh: &mut Mesh, slot: u32| {
-            for quad in mesh.vertices.as_chunks_mut::<4>().0 {
-                set_corner_bits(quad);
-                for vertex in quad {
-                    vertex.cell[3] = slot as u16;
+                if self.full.is_some() {
+                    break;
                 }
             }
-            let buffer = |label, contents: &[u8], usage| {
-                cav_prof::count!(work, "gpu.buffers_created", 1);
-                crate::tracked::buffer_init(
-                    gpu,
-                    crate::tracked::GpuMemoryKind::ChunkMeshes,
-                    label,
-                    contents,
-                    usage,
-                )
-            };
-            (
-                buffer(
-                    "world slot vertices",
-                    bytemuck::cast_slice(&mesh.vertices),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                buffer("world slot indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
-            )
-        };
-
-        let glow_mask = glow_mask_of(&frame.glow);
-        for (key, cells, now, mesh, sway_bytes) in ready {
-            let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
-            uploaded_bytes += self.upload_l0_mesh(
-                gpu,
-                arena,
-                arena_room,
-                &make_buffers,
-                key,
-                &cells,
-                now,
-                mesh,
-                &sway_bytes,
-                sway_hash,
-                &glow_mask,
-            );
+            skipped += todo.len() - processed;
         }
 
         // Reserve slots and upload all resident smooth coarse surfaces (`frame.surfaces`, `level >= 1`)
@@ -5391,6 +5426,14 @@ impl WorldGpu {
             }
         }
         self.mesh_ms = meshing.elapsed().as_secs_f64() * 1e3;
+        if self.full.is_some() {
+            let post_occ = if effective_complete || accept_stale { &near_keys } else { &drawn_l0 };
+            let left = self.to_mesh(&near, post_occ, frame, eye);
+            let at = self.fingerprint(&left);
+            if let Some((then, _)) = &mut self.full {
+                *then = at;
+            }
+        }
         self.incomplete = (deferred || skipped > 0 || !step.waiting.is_empty()) && self.full.is_none();
 
         let post_evict_meshes: Vec<ChunkKey> = self
@@ -7606,6 +7649,7 @@ impl WorldGpu {
             slots: p.slots.raw(),
             draws: p.draws.raw(),
             culled: p.indirect.raw(),
+            stamp: &p.stamp,
         })
     }
 
@@ -7994,6 +8038,7 @@ impl Persistent {
             bind_group_lit,
             bind_group_data,
             cull_group,
+            stamp: crate::renderer::ResourceStamp::new(),
         }
     }
 }

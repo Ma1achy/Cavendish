@@ -80,6 +80,8 @@ struct PaneCut {
     limited: bool,
     fast_forward_unattached: bool,
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
+    /// Cache key for skipping redundant `live.cut` when `View`, budget, options, and cut knowledge are unchanged.
+    last_refresh_key: Option<(View, u64, CutOptions, usize)>,
 }
 
 impl Default for PaneCut {
@@ -98,6 +100,7 @@ impl Default for PaneCut {
             limited: false,
             fast_forward_unattached: false,
             fast_forward_cache: None,
+            last_refresh_key: None,
         }
     }
 }
@@ -210,14 +213,16 @@ impl PaneCuts {
             cav_prof::span!(L2, "world.cut");
             let centre = lod_centre(&views[pane]);
             let view = pane_view(&world.grid, &views[pane], tau_px);
-            let run = live.cut(
-                &view,
-                Some(Budget { cost: self.budget.min(MAX_CUT_NODES) }),
-                self.options,
-                &self.panes[pane].state,
-                0,
-            );
+            let budget = self.budget.min(MAX_CUT_NODES);
+            let refresh_key = (view, budget, self.options, live.known());
+            if self.panes[pane].last_refresh_key.as_ref() == Some(&refresh_key) {
+                self.panes[pane].centre = centre;
+                continue;
+            }
+            let run =
+                live.cut(&view, Some(Budget { cost: budget }), self.options, &self.panes[pane].state, 0);
             changed |= Self::keep(&mut self.panes[pane], view, Some(centre), run);
+            self.panes[pane].last_refresh_key = Some((view, budget, self.options, live.known()));
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
         changed
@@ -239,6 +244,7 @@ impl PaneCuts {
         slot.needed = needed;
         slot.provisional = run.provisional;
         slot.limited = run.cut.limited;
+        slot.last_refresh_key = None;
         if changed || run.provisional > 0 {
             slot.fast_forward_cache = None;
         }
