@@ -1499,6 +1499,7 @@ struct SkyUniformState {
     uniform: TrackedBuffer,
     _placeholder_lut: TrackedTexture,
     analytic_group: wgpu::BindGroup,
+    last_uniform: Option<SkyUniform>,
 }
 
 struct SkyAtmosphereState {
@@ -1688,13 +1689,17 @@ impl SkyGpu {
                     },
                 ],
             });
-            self.uniform_state =
-                Some(SkyUniformState { uniform, _placeholder_lut: placeholder_lut, analytic_group });
+            self.uniform_state = Some(SkyUniformState {
+                uniform,
+                _placeholder_lut: placeholder_lut,
+                analytic_group,
+                last_uniform: None,
+            });
         }
 
         let base_atm = frame.atmosphere_override.as_ref().unwrap_or(&self.sky.atmosphere);
         let effective_atm = base_atm.with_fog_density(f64::from(frame.extra_fog_density));
-        let u_state = self.uniform_state.as_ref().expect("allocated above");
+        let u_state = self.uniform_state.as_mut().expect("allocated above");
         let mut bytes_uploaded = 0u64;
         if frame.draw_sky {
             let u = SkyUniform::of_with_atmosphere_route_and_splat(
@@ -1706,8 +1711,11 @@ impl SkyGpu {
                 frame.hdr_linear,
                 frame.disc_splat_params,
             );
-            tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
-            bytes_uploaded += size_of::<SkyUniform>() as u64;
+            if u_state.last_uniform != Some(u) {
+                tracked::write_buffer(gpu, &u_state.uniform, 0, bytemuck::bytes_of(&u));
+                u_state.last_uniform = Some(u);
+                bytes_uploaded += size_of::<SkyUniform>() as u64;
+            }
         }
         let mut compute_passes = 0u64;
 
@@ -1806,9 +1814,11 @@ impl SkyGpu {
                     self.sky.lut_radiance_scale(),
                     self.sky.aerial_fault,
                 );
-                tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
-                atmo.last_aerial_uniform = Some(au);
-                bytes_uploaded += size_of::<AerialUniform>() as u64;
+                if atmo.last_aerial_uniform != Some(au) {
+                    tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
+                    atmo.last_aerial_uniform = Some(au);
+                    bytes_uploaded += size_of::<AerialUniform>() as u64;
+                }
             } else {
                 atmo.last_aerial_uniform = None;
             }

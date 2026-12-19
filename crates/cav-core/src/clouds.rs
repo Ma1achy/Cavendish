@@ -750,10 +750,44 @@ pub struct CloudC1Cpu {
 }
 
 impl CloudC1Cpu {
-    /// Builds the `f32` CPU twin from scene/atmosphere/wind/camera parameters.
+    /// Builds the `f32` CPU twin from scene/atmosphere/wind/camera parameters, including the
+    /// `256 × 256` coverage tile.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn build(
+        spec: &CloudSpec,
+        wind: &CloudWindProfile,
+        atm: &Atmosphere,
+        time: Time,
+        camera_world_xy: [f64; 2],
+        target_world: [f64; 3],
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        exposure_scale: f32,
+        control: CloudControl,
+    ) -> Self {
+        let mut out = Self::build_params(
+            spec,
+            wind,
+            atm,
+            time,
+            camera_world_xy,
+            target_world,
+            observer_height_m,
+            sun_direction,
+            exposure_scale,
+            control,
+        );
+        let bytes = build_coverage_tile(spec);
+        out.tile = bytes.into_iter().map(|b| f32::from(b) / 255.0).collect();
+        out
+    }
+
+    /// Builds [`CloudC1Cpu`] parameters without generating the `256 × 256` CPU coverage tile
+    /// (used when the GPU texture is already cached across frames).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build_params(
         spec: &CloudSpec,
         wind: &CloudWindProfile,
         atm: &Atmosphere,
@@ -776,8 +810,7 @@ impl CloudC1Cpu {
         };
 
         let enabled = spec.is_active();
-        let bytes = build_coverage_tile(spec);
-        let tile = bytes.into_iter().map(|b| f32::from(b) / 255.0).collect();
+        let tile = Vec::new();
 
         let p = spec.cloud_type.params();
         let domain = spec.domain_size_m.max(1.0);
