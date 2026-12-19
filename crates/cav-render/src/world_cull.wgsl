@@ -109,7 +109,10 @@ fn scan_category(
     for (var base = range_start; base < range_end; base = base + 256u) {
         let idx = base + lid;
         let is_active = idx < range_end;
-        let c_cnt = select(0u, draw_clusters[idx], is_active);
+        var c_cnt = 0u;
+        if is_active {
+            c_cnt = draw_clusters[idx];
+        }
         let v_flag = select(0u, 1u, is_active && (c_cnt > 0u));
         wg_scan[lid] = c_cnt;
         wg_vis[lid] = v_flag;

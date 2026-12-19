@@ -8268,6 +8268,7 @@ impl WorldGpu {
                         pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
                     }
                 } else if !run.quads.is_empty() {
+                    debug_assert!(runs.len() <= 1, "compact_indirect covers all quad draws in one run");
                     pass.draw_indirect(&p.compact_indirect, indirect_offset);
                 }
             }
@@ -8297,6 +8298,7 @@ impl WorldGpu {
                         pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
                     }
                 } else if !run.indices.is_empty() {
+                    debug_assert!(runs.len() <= 1, "compact_indirect covers all surface draws in one run");
                     pass.draw_indirect(&p.compact_indirect, 32);
                 }
             }
