@@ -45,6 +45,84 @@ pub const MAX_MANIFEST_FRAME_COUNT: usize = 2_400_000;
 /// Maximum device sample rate permitted in [`SampleEntrySpec`], hertz.
 pub const MAX_MANIFEST_SAMPLE_RATE_HZ: u32 = 384_000;
 
+/// Maximum ray segments carried by one [`AudioOverlayFrame`].
+pub const MAX_AUDIO_OVERLAY_RAYS: usize = 2_048;
+
+/// Maximum reverberation probes carried by one [`AudioOverlayFrame`].
+pub const MAX_AUDIO_OVERLAY_PROBES: usize = 4_096;
+
+/// Classification of an acoustic ray segment drawn by `overlay.audio_rays` (`TASK-S31-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRayKind {
+    /// Unobstructed direct path from source to listener.
+    DirectClear,
+    /// Occluded / partially blocked direct path from source to listener.
+    DirectOccluded,
+    /// Nearest-edge Fresnel diffraction path (`source -> edge` or `edge -> listener`).
+    Diffraction,
+    /// Specular early-reflection image-source path (`source -> wall` or `wall -> listener`).
+    EchoReflection,
+    /// Listener-centred 256-ray echo fan hit (`listener -> wall`).
+    EchoFanHit,
+}
+
+/// Source marker rendered by the acoustic debug overlays (`TASK-S31-11`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioSourceMarker {
+    /// World-space source position, metres.
+    pub position: [f64; 3],
+    /// Whether audibility culling silenced this source.
+    pub culled: bool,
+    /// Whether the direct path is occluded.
+    pub occluded: bool,
+    /// Radiated audible acoustic power, watts.
+    pub power_watts: f64,
+}
+
+/// One ray segment rendered by `overlay.audio_rays` (`TASK-S31-11`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioRayOverlay {
+    /// World-space start point, metres.
+    pub start: [f64; 3],
+    /// World-space end point, metres.
+    pub end: [f64; 3],
+    /// Acoustic ray classification.
+    pub kind: AudioRayKind,
+}
+
+/// One reverberation probe rendered by `overlay.audio_probes` (`TASK-S31-11`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioProbeOverlay {
+    /// World-space probe centre, metres.
+    pub position: [f64; 3],
+    /// Probe grid spacing, metres.
+    pub cell_size_m: f64,
+    /// Mid-band (`500 Hz` / `1 kHz` mean) reverberation decay time `T60`, seconds.
+    pub t60_mid_s: f64,
+    /// Whether the probe centre lies inside solid matter.
+    pub in_solid: bool,
+}
+
+/// Plain-data listener, source, ray, and probe diagnostic overlay snapshot passed into
+/// `cav-render` (`TASK-S31-11`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioOverlayFrame {
+    /// Whether the listener position/axes are populated.
+    pub has_listener: bool,
+    /// Listener world-space position, metres.
+    pub listener_pos: [f64; 3],
+    /// Listener unit forward gaze vector (`+Y` in listener local frame).
+    pub listener_forward: [f64; 3],
+    /// Listener unit right-ear vector (`+X` in listener local frame).
+    pub listener_right: [f64; 3],
+    /// Source markers (`<= MAX_SCENE_EMITTERS`).
+    pub sources: Vec<AudioSourceMarker>,
+    /// Acoustic ray segments (`<= MAX_AUDIO_OVERLAY_RAYS`).
+    pub rays: Vec<AudioRayOverlay>,
+    /// World-snapped reverberation probes (`<= MAX_AUDIO_OVERLAY_PROBES`).
+    pub probes: Vec<AudioProbeOverlay>,
+}
+
 /// Where a [`SoundEmitterSpec`] is anchored in the scene (`docs/research/audio.md` §4.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum EmitterPlacement {

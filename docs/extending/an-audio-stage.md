@@ -7,8 +7,12 @@
 `AirMedium::alpha_db_per_m` in `crates/cav-audio/src/air.rs`,
 `trace_occlusion_and_diffraction` in `crates/cav-audio/src/occlusion.rs`,
 `HeadShadowShelf::process` in `crates/cav-audio/src/panning.rs`, `DelayLine::read` in
-`crates/cav-audio/src/delay.rs` and `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`;
-the tests that hold them are in `crates/cav-audio/src/tests.rs`
+`crates/cav-audio/src/delay.rs`, `Ramp::try_new` in `crates/cav-audio/src/ramp.rs`, and
+`evaluate_audio_budget` / `AudioQuality::from_rung` / `DirectModel::build_debug_overlay` in
+`crates/cav-audio/src/quality.rs` and `crates/cav-audio/src/direct.rs`;
+the tests that hold them are in `crates/cav-audio/src/tests.rs`,
+`crates/cav-engine/tests/debug_overlays.rs`, `crates/cav-render/src/scene.rs`, and
+`crates/cav-app/tests/shell.rs`
 (`sa1_iso9613_air_absorption_and_10_distances_1_to_200m_hold_with_controls`,
 `sa3_r2_voxel_transmission_coincidence_flanking_and_doorway_controls`,
 `sa4a_portable_fresnel_quadrature_and_paraxial_half_plane_within_0_2_db`,
@@ -22,10 +26,16 @@ the tests that hold them are in `crates/cav-audio/src/tests.rs`
 `sa7_bytes_are_identical_across_runs_callbacks_1_to_1500_and_threads`,
 `sa8_delay_line_doppler_passes_cubic_and_sinc16_and_fails_nearest_and_linear`,
 `sa8_r1_direct_renderer_trajectory_doppler_and_controls_hold`,
-`r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail`). The design is
+`r1_woodworth_itd_and_head_shadow_shelf_match_kemar_and_controls_fail`,
+`audio_quality_ladder_caps_over_budget_badges_and_controls`,
+`output_mode_headphones_vs_speakers_and_debug_overlay_extraction_hold`,
+`audio_rays_and_probes_debug_views_toggle_independently`,
+`audio_overlay_draws_listener_sources_rays_and_probes_and_nothing_when_off`,
+`s31_11_quality_ladder_badges_over_budget_control_output_mode_and_overlays`). The design is
 `docs/research/audio.md` §§2.1, 2.2, 2.3, 2.6, 3.4, 4.1, 6.1, 8, 9.1 and 9.2; the records are
 `docs/slices/S31/TASK-S31-02-report.md`, `docs/slices/S31/TASK-S31-03-report.md`,
-`docs/slices/S31/TASK-S31-04-report.md` and `docs/slices/S31/TASK-S31-05-report.md`.
+`docs/slices/S31/TASK-S31-04-report.md`, `docs/slices/S31/TASK-S31-05-report.md`, and
+`docs/slices/S31/TASK-S31-11-report.md`.
 
 ## The rules
 
@@ -61,11 +71,30 @@ the tests that hold them are in `crates/cav-audio/src/tests.rs`
    `SteamAudio` and `Unverified`) and run direct time-domain FIR convolution with zero FFT
    block-size dependence.
 
+7. **Quality rungs, caps, output modes and debug overlays (`TASK-S31-11`).**
+   - `AudioQuality::ALL` maps 1-to-1 to `QualityRung`; per-platform resource/timing limits live in
+     `AudioCaps::desktop` and `AudioCaps::web` (`crates/cav-audio/src/quality.rs`).
+     Every rung checks CPU tick/quantum time, `late_ticks`, GPU time (`0.0 ms` on `R0`–`R4`), and
+     source/HRTF/probe counts via `evaluate_audio_budget` so over-budget or capped rungs always raise a
+     badge in `crates/cav-app/src/header.rs` and `crates/cav-app/src/panels.rs`.
+   - `AudioOutputMode::spatial_mode_for` and `AudioOutputMode::diffuse_order_for` select either
+     headphone binaural rendering (`AudioOutputMode::Headphones`) or constant-power stereo speaker
+     panning without HRTF (`AudioOutputMode::Speakers`).
+   - Listener, source, ray, and probe overlays are bounded by `MAX_AUDIO_OVERLAY_RAYS` and
+     `MAX_AUDIO_OVERLAY_PROBES`, toggled via `ViewField::AudioRays` and `ViewField::AudioProbes` in
+     `crates/cav-engine/ui/debug.ron`, extracted with `DirectModel::build_debug_overlay` into
+     `cav_sim::audio::AudioOverlayFrame` (`crates/cav-sim/src/audio.rs`), and rendered in `cav-render`
+     through `with_audio_overlay` (`crates/cav-render/src/scene.rs`) without mutating scene undo history.
+
 ## Steps to add a generator or per-voice stage
 
 1. Pre-register the pass criterion and its failing control arm in `docs/slices/S31/` before measuring.
 2. Add the generator variant to `Generator` in `crates/cav-audio/src/source.rs` (normalised to
    `SoundSource::total_ear_power_watts`) or the per-voice stage inside `crates/cav-audio/src/render.rs`,
    smoothing any control-tick parameter with `Ramp::try_new`.
-3. Add a unit test with a paired failing control in `crates/cav-audio/src/tests.rs` and run
+3. Wire any new rung budget, cap reason, output mode, or overlay field in
+   `crates/cav-audio/src/quality.rs`, `crates/cav-engine/ui/debug.ron`, `crates/cav-app/ui/actions.ron`,
+   and `crates/cav-app/src/audio_scene.rs`.
+4. Add a unit test with a paired failing control in `crates/cav-audio/src/tests.rs` (plus
+   `crates/cav-app/tests/shell.rs` for chrome/badges/overlays) and run
    `verify_byte_identity()` across callback sizes `1 … 1 500` and `1, 2, 6` threads.

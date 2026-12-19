@@ -763,6 +763,8 @@ pub struct Renderer {
     rain_control: std::sync::Mutex<crate::rain::RainControl>,
     /// Optional explicit linear-RGB background clear override for invariance tests (`TASK-S21-04`).
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
+    /// Listener, source, ray, and probe diagnostic audio overlay (`TASK-S31-11`).
+    audio_overlay: std::sync::Mutex<Option<cav_sim::AudioOverlayFrame>>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
     /// queries (native: `CAV_GPU_TIMING`; the page: when the browser offers `timestamp-query`).
     timer: crate::gpu_time::GpuTimer,
@@ -947,6 +949,7 @@ impl Renderer {
             rain_gpu: std::sync::Mutex::new(None),
             rain_control: std::sync::Mutex::new(crate::rain::RainControl::None),
             background_colour: std::sync::Mutex::new(None),
+            audio_overlay: std::sync::Mutex::new(None),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
             samples,
@@ -1286,6 +1289,12 @@ impl Renderer {
         *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
     }
 
+    /// Sets or clears the listener, source, ray, and probe diagnostic audio overlay
+    /// (`TASK-S31-11`).
+    pub fn set_audio_overlay(&self, overlay: Option<cav_sim::AudioOverlayFrame>) {
+        *self.audio_overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = overlay;
+    }
+
     /// Restores physical rain and wetness behaviour (`RainControl::None`).
     pub fn clear_rain_control(&self) {
         self.set_rain_control(crate::rain::RainControl::None);
@@ -1564,6 +1573,8 @@ impl Renderer {
             cav_prof::span!(L1, "render.prepare");
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
+            let audio_overlay =
+                self.audio_overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             let things = {
                 if has_scene_geom {
                     cav_prof::span!(L2, "render.scene");
@@ -1578,7 +1589,15 @@ impl Renderer {
                         true,
                         use_gpu_pieces,
                     );
-                    crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+                    let t = crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style);
+                    crate::scene::with_audio_overlay(
+                        t,
+                        audio_overlay.as_ref(),
+                        camera.origin,
+                        frame.view.style,
+                        frame.view.overlay.audio_rays,
+                        frame.view.overlay.audio_probes,
+                    )
                 } else {
                     let t = crate::scene::drawables_hiding_scene(
                         frame.scene,
@@ -1591,7 +1610,15 @@ impl Renderer {
                         true,
                         use_gpu_pieces,
                     );
-                    crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
+                    let t = crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style);
+                    crate::scene::with_audio_overlay(
+                        t,
+                        audio_overlay.as_ref(),
+                        camera.origin,
+                        frame.view.style,
+                        frame.view.overlay.audio_rays,
+                        frame.view.overlay.audio_probes,
+                    )
                 }
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
