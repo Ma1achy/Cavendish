@@ -3688,12 +3688,19 @@ impl WorldPipelines {
 }
 
 type ChunkMap = std::collections::BTreeMap<ChunkKey, Arc<ChunkCells>>;
-type ChunkMapLock = Arc<std::sync::RwLock<Arc<ChunkMap>>>;
+type BrickMap = std::collections::BTreeMap<(u8, ChunkKey), Arc<cav_core::voxel::world::Brick>>;
+
+struct ShadowOccupancy {
+    chunks: Arc<ChunkMap>,
+    bricks: Arc<BrickMap>,
+}
+
+type ShadowOccupancyLock = Arc<std::sync::RwLock<Arc<ShadowOccupancy>>>;
 
 struct AutoLightVolume {
     volume: crate::light_volume::LightVolume,
-    chunks: ChunkMapLock,
-    chunks_print: u64,
+    occ: ShadowOccupancyLock,
+    occ_print: u64,
     last_target: Option<[f64; 3]>,
 }
 
@@ -3982,10 +3989,10 @@ fn chunk_cells_contains(cells: &ChunkCells, key: u32) -> bool {
 
 const MAX_SHADOW_VOXELS: usize = 2_000_000;
 
-/// Fingerprints `frame.chunks` by key + `Arc` pointer without allocating so we avoid re-cloning
-/// the chunk map on idle frames.
-fn chunks_fingerprint(chunks: &ChunkMap) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (chunks.len() as u64);
+/// Fingerprints `frame.chunks` and `frame.bricks` by key + `Arc` pointer without allocating so we
+/// avoid re-cloning on idle frames.
+fn occupancy_fingerprint(chunks: &ChunkMap, bricks: &BrickMap) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (chunks.len() as u64) ^ ((bricks.len() as u64) << 32);
     for (k, c) in chunks {
         let kh = (k.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (k.y as u64).rotate_left(21)
@@ -3993,14 +4000,68 @@ fn chunks_fingerprint(chunks: &ChunkMap) -> u64 {
         h = (h ^ kh).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
         h = (h ^ (Arc::as_ptr(c) as usize as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
     }
+    for (&(lvl, k), b) in bricks {
+        let kh = (u64::from(lvl) << 56)
+            ^ (k.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (k.y as u64).rotate_left(21)
+            ^ (k.z as u64).rotate_left(42);
+        h = (h ^ kh).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+        h = (h ^ (Arc::as_ptr(b) as usize as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+    }
     h
 }
 
+/// Checks whether any brick in `bricks` covers finest voxel `p` (`L1..=L6`, finest first).
+fn brick_cell_contains(
+    bricks: &BrickMap,
+    cached: &mut Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>,
+    p: [i64; 3],
+) -> bool {
+    if let Some((lvl, bk, brick)) = cached.as_ref() {
+        let scale = 1i64 << *lvl;
+        let span = 32 * scale;
+        if p.map(|c| c.div_euclid(span)) == [bk.x, bk.y, bk.z] {
+            let local = p.map(|c| c.div_euclid(scale).rem_euclid(32) as u32);
+            return brick.get(local);
+        }
+    }
+    for lvl in 1u8..=6 {
+        let scale = 1i64 << lvl;
+        let span = 32 * scale;
+        let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
+        if let Some(brick) = bricks.get(&(lvl, bk)) {
+            let local = p.map(|c| c.div_euclid(scale).rem_euclid(32) as u32);
+            let hit = brick.get(local);
+            *cached = Some((lvl, bk, Arc::clone(brick)));
+            return hit;
+        }
+    }
+    false
+}
+
+/// Returns whether finest voxel `p` has a finer representation (`L0` chunk or finer brick `< level`)
+/// already resident in `chunks` / `bricks`, so coarse brick fallback never duplicates finer data.
+fn has_finer_resident(chunks: &ChunkMap, bricks: &BrickMap, level: u8, p: [i64; 3]) -> bool {
+    let ck = ChunkKey::new(p[0].div_euclid(32), p[1].div_euclid(32), p[2].div_euclid(32));
+    if chunks.contains_key(&ck) {
+        return true;
+    }
+    for fl in 1..level {
+        let fspan = 32i64 << fl;
+        let fk = ChunkKey::new(p[0].div_euclid(fspan), p[1].div_euclid(fspan), p[2].div_euclid(fspan));
+        if bricks.contains_key(&(fl, fk)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Enumerates occupied representative voxel coordinates in half-open box `lo..hi` strictly from
-/// the already-resident chunk snapshot (`step` matches the `256³` block granularity `1, 2, 4`
-/// for levels `0, 1, 2` so `1024³` level-2 queries stay bounded without blocking `World::chunk`).
-fn collect_solid_voxels_in_box(
-    chunks_lock: &std::sync::RwLock<Arc<ChunkMap>>,
+/// the already-resident `L0` chunks and coarse `Brick` bitgrids (`step` matches the `256³` block
+/// granularity `1, 2, 4` for levels `0, 1, 2`).
+fn collect_solid_voxels_from_maps(
+    chunks: &ChunkMap,
+    bricks: &BrickMap,
     lo: [i64; 3],
     hi: [i64; 3],
 ) -> Vec<[i64; 3]> {
@@ -4010,12 +4071,11 @@ fn collect_solid_voxels_in_box(
     }
     let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
     let step = (span / 256).max(1);
-    let snapshot = Arc::clone(&chunks_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner));
     let k_lo = lo.map(|c| c.div_euclid(32));
     let k_hi = hi.map(|c| (c - 1).div_euclid(32));
     let start_key = ChunkKey::new(k_lo[0], k_lo[1], k_lo[2]);
     let end_key = ChunkKey::new(k_hi[0], k_hi[1], k_hi[2]);
-    'outer: for (&key, cells) in snapshot.range(start_key..=end_key) {
+    'outer: for (&key, cells) in chunks.range(start_key..=end_key) {
         if key.y < k_lo[1] || key.y > k_hi[1] || key.z < k_lo[2] || key.z > k_hi[2] {
             continue;
         }
@@ -4058,13 +4118,192 @@ fn collect_solid_voxels_in_box(
             }
         }
     }
+    if bricks.is_empty() || out.len() >= MAX_SHADOW_VOXELS {
+        return out;
+    }
+    let max_level = bricks.keys().next_back().map_or(0, |&(l, _)| l);
+    'bricks: for level in 1u8..=max_level {
+        let scale = 1i64 << level;
+        let bspan = 32 * scale;
+        let b_lo = lo.map(|c| c.div_euclid(bspan));
+        let b_hi = hi.map(|c| (c - 1).div_euclid(bspan));
+        let cell_step = (step >> level).max(1);
+        for (&(_, key), brick) in bricks.range(
+            (level, ChunkKey::new(b_lo[0], b_lo[1], b_lo[2]))
+                ..=(level, ChunkKey::new(b_hi[0], b_hi[1], b_hi[2])),
+        ) {
+            if brick.mask == 0 || key.y < b_lo[1] || key.y > b_hi[1] || key.z < b_lo[2] || key.z > b_hi[2] {
+                continue;
+            }
+            let base = [key.x * bspan, key.y * bspan, key.z * bspan];
+            let c_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).div_euclid(scale).clamp(0, 32));
+            let c_hi = [0, 1, 2].map(|a| ((hi[a] - base[a] - 1).div_euclid(scale) + 1).clamp(0, 32));
+            for sz in 0..4i64 {
+                let z0 = (sz * 8).max(c_lo[2]);
+                let z1 = ((sz + 1) * 8).min(c_hi[2]);
+                if z0 >= z1 {
+                    continue;
+                }
+                for sy in 0..4i64 {
+                    let y0 = (sy * 8).max(c_lo[1]);
+                    let y1 = ((sy + 1) * 8).min(c_hi[1]);
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    for sx in 0..4i64 {
+                        if (brick.mask >> (sx + 4 * sy + 16 * sz)) & 1 == 0 {
+                            continue;
+                        }
+                        let x0 = (sx * 8).max(c_lo[0]);
+                        let x1 = ((sx + 1) * 8).min(c_hi[0]);
+                        if x0 >= x1 {
+                            continue;
+                        }
+                        let mut cz = z0;
+                        while cz < z1 {
+                            let cz_end = (cz + cell_step).min(z1);
+                            let mut cy = y0;
+                            while cy < y1 {
+                                let cy_end = (cy + cell_step).min(y1);
+                                let mut cx = x0;
+                                while cx < x1 {
+                                    let cx_end = (cx + cell_step).min(x1);
+                                    'cell: for bz in cz..cz_end {
+                                        for by in cy..cy_end {
+                                            for bx in cx..cx_end {
+                                                if !brick.get([bx as u32, by as u32, bz as u32]) {
+                                                    continue;
+                                                }
+                                                let vx = base[0] + bx * scale;
+                                                let vy = base[1] + by * scale;
+                                                let vz = base[2] + bz * scale;
+                                                if has_finer_resident(chunks, bricks, level, [vx, vy, vz]) {
+                                                    continue;
+                                                }
+                                                if step >= scale {
+                                                    out.push([vx, vy, vz]);
+                                                    if out.len() >= MAX_SHADOW_VOXELS {
+                                                        break 'bricks;
+                                                    }
+                                                } else {
+                                                    let sz_lo = (lo[2] - vz).max(0);
+                                                    let sz_hi = (hi[2] - vz).min(scale);
+                                                    let sy_lo = (lo[1] - vy).max(0);
+                                                    let sy_hi = (hi[1] - vy).min(scale);
+                                                    let sx_lo = (lo[0] - vx).max(0);
+                                                    let sx_hi = (hi[0] - vx).min(scale);
+                                                    let mut dz = sz_lo
+                                                        + ((step - (vz + sz_lo).rem_euclid(step)) % step);
+                                                    while dz < sz_hi {
+                                                        let mut dy = sy_lo
+                                                            + ((step - (vy + sy_lo).rem_euclid(step)) % step);
+                                                        while dy < sy_hi {
+                                                            let mut dx = sx_lo
+                                                                + ((step - (vx + sx_lo).rem_euclid(step))
+                                                                    % step);
+                                                            while dx < sx_hi {
+                                                                out.push([vx + dx, vy + dy, vz + dz]);
+                                                                if out.len() >= MAX_SHADOW_VOXELS {
+                                                                    break 'bricks;
+                                                                }
+                                                                dx += step;
+                                                            }
+                                                            dy += step;
+                                                        }
+                                                        dz += step;
+                                                    }
+                                                }
+                                                break 'cell;
+                                            }
+                                        }
+                                    }
+                                    cx = cx_end;
+                                }
+                                cy = cy_end;
+                            }
+                            cz = cz_end;
+                        }
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+#[cfg(test)]
+fn collect_solid_voxels_in_box(
+    chunks_lock: &std::sync::RwLock<Arc<ChunkMap>>,
+    lo: [i64; 3],
+    hi: [i64; 3],
+) -> Vec<[i64; 3]> {
+    let chunks = Arc::clone(&chunks_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+    collect_solid_voxels_from_maps(&chunks, &BrickMap::new(), lo, hi)
 }
 
 /// Returns whether a `LightVolume` cell (`2 << level` voxels per side) should be marked solid
 /// (`alpha == 1`) by checking the 8 central voxels surrounding the cell's sample centre (`>= 4`
-/// solid). Checking all 8 octants around the centre avoids even/odd voxel asymmetry on walls and
-/// terraced hillsides so half-buried boundary cells are excluded from trilinear dilation.
+/// solid), falling back to coarse `bricks` whenever no `L0` chunk covers the cell.
+fn light_cell_is_solid_in_occupancy(
+    occ: &ShadowOccupancy,
+    cached_chunk: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
+    cached_brick: &mut Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>,
+    level: usize,
+    cell: [i64; 3],
+) -> bool {
+    let step = crate::light_volume::cell_voxels(level);
+    let base = cell.map(|c| c * step + step / 2 - 1);
+    let key = ChunkKey::new(base[0].div_euclid(32), base[1].div_euclid(32), base[2].div_euclid(32));
+    let chunk = if let Some((cached_key, cached_cells)) = cached_chunk.as_ref()
+        && *cached_key == key
+    {
+        Some(Arc::clone(cached_cells))
+    } else if let Some(found) = occ.chunks.get(&key) {
+        let arc = Arc::clone(found);
+        *cached_chunk = Some((key, Arc::clone(&arc)));
+        Some(arc)
+    } else {
+        None
+    };
+    if let Some(cells) = chunk {
+        let lo = base.map(|c| c.rem_euclid(32) as u32);
+        let mut solid_count = 0u32;
+        for dz in 0..2u32 {
+            for dy in 0..2u32 {
+                for dx in 0..2u32 {
+                    let morton_key = cav_core::voxel::morton::encode([lo[0] + dx, lo[1] + dy, lo[2] + dz]);
+                    if chunk_cells_contains(&cells, morton_key) {
+                        solid_count += 1;
+                        if solid_count >= 4 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if occ.bricks.is_empty() {
+        return false;
+    }
+    let mut solid_count = 0u32;
+    for dz in 0..2i64 {
+        for dy in 0..2i64 {
+            for dx in 0..2i64 {
+                if brick_cell_contains(&occ.bricks, cached_brick, [base[0] + dx, base[1] + dy, base[2] + dz])
+                {
+                    solid_count += 1;
+                    if solid_count >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn light_cell_is_solid(
     snapshot: &ChunkMap,
     cached: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
@@ -4798,18 +5037,23 @@ impl WorldGpu {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 return;
             }
-            let chunks_print = chunks_fingerprint(&frame.chunks);
-            let chunks = Arc::new(std::sync::RwLock::new(Arc::new(frame.chunks.clone())));
-            let source_chunks = Arc::clone(&chunks);
-            let voxel_source: crate::light_shadow::VoxelSource =
-                Box::new(move |lo, hi| collect_solid_voxels_in_box(&source_chunks, lo, hi));
+            let occ_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+            let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
+                chunks: Arc::new(frame.chunks.clone()),
+                bricks: Arc::new(frame.bricks.clone()),
+            })));
+            let source_occ = Arc::clone(&occ);
+            let voxel_source: crate::light_shadow::VoxelSource = Box::new(move |lo, hi| {
+                let snap = Arc::clone(&source_occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+                collect_solid_voxels_from_maps(&snap.chunks, &snap.bricks, lo, hi)
+            });
             vol.set_shadows(Some(voxel_source));
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
                     volume: vol,
-                    chunks,
-                    chunks_print,
+                    occ,
+                    occ_print,
                     last_target: None,
                 })),
             ));
@@ -4818,24 +5062,34 @@ impl WorldGpu {
             return;
         };
         let target_rel = (camera.origin - grid.origin).to_array();
-        let now_print = chunks_fingerprint(&frame.chunks);
+        let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
         let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         let target_moved = active.last_target != Some(target_rel);
-        let chunks_changed = active.chunks_print != now_print;
-        if chunks_changed {
-            let next_snapshot = Arc::new(frame.chunks.clone());
-            if let Ok(mut guard) = active.chunks.write() {
+        let occ_changed = active.occ_print != now_print;
+        if occ_changed {
+            let next_snapshot = Arc::new(ShadowOccupancy {
+                chunks: Arc::new(frame.chunks.clone()),
+                bricks: Arc::new(frame.bricks.clone()),
+            });
+            if let Ok(mut guard) = active.occ.write() {
                 *guard = next_snapshot;
             }
-            active.chunks_print = now_print;
+            active.occ_print = now_print;
         }
         if complete || any_pending || target_moved {
-            let snapshot =
-                Arc::clone(&active.chunks.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let snapshot = Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
+            let last_brick: std::cell::RefCell<Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>> =
+                std::cell::RefCell::new(None);
             let solid = |level: usize, cell: [i64; 3]| -> bool {
-                light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
+                light_cell_is_solid_in_occupancy(
+                    &snapshot,
+                    &mut last_chunk.borrow_mut(),
+                    &mut last_brick.borrow_mut(),
+                    level,
+                    cell,
+                )
             };
             if complete {
                 // Temporarily lift interactive ray/time caps and RayCap probe/ceiling guards
@@ -11347,6 +11601,30 @@ mod tests {
             blocks.insert(v.map(|c| c >> 2));
         }
         assert_eq!(blocks.len(), 512, "every 4^3 block of the chunk must be represented once");
+    }
+
+    #[test]
+    fn shadow_occupancy_falls_back_to_coarse_bricks_when_l0_chunks_absent() {
+        let mut brick = cav_core::voxel::world::Brick::empty(1, ChunkKey::new(0, 0, 0));
+        // Odd L1 brick cell [1, 0, 0] covers finest voxels [2..4, 0..2, 0..2).
+        brick.set([1, 0, 0]);
+        let mut bricks = BrickMap::new();
+        bricks.insert((1, ChunkKey::new(0, 0, 0)), Arc::new(brick));
+        let chunks = ChunkMap::new();
+
+        // Level-2 shadow query (step = 4) must still detect an odd L1 brick cell inside [0..4)^3.
+        let coarse = collect_solid_voxels_from_maps(&chunks, &bricks, [-512, -512, -512], [512, 512, 512]);
+        assert!(
+            coarse.iter().any(|v| (2..4).contains(&v[0]) && (0..2).contains(&v[1]) && (0..2).contains(&v[2])),
+            "coarse level-2 shadow query must not skip odd L1 brick cells: {coarse:?}"
+        );
+
+        // Level-0 LightVolume cell [1, 0, 0] covers finest [2..4)^3 -> 8/8 octants solid via L1 brick.
+        let occ = ShadowOccupancy { chunks: Arc::new(chunks), bricks: Arc::new(bricks) };
+        let mut cc = None;
+        let mut bc = None;
+        assert!(light_cell_is_solid_in_occupancy(&occ, &mut cc, &mut bc, 0, [1, 0, 0]));
+        assert!(!light_cell_is_solid_in_occupancy(&occ, &mut cc, &mut bc, 0, [0, 0, 0]));
     }
 
     #[test]
