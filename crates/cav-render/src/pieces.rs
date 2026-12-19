@@ -789,6 +789,7 @@ struct CachedPieceMesh {
     surfaces_weak: Weak<Vec<PieceSurface>>,
     surfaces_ptr: usize,
     key: FullPieceKey,
+    last_used: u64,
     vertex_buffer: Option<TrackedBuffer>,
     index_buffer: Option<TrackedBuffer>,
     index_count: u32,
@@ -799,11 +800,12 @@ struct CachedPieceMesh {
 /// Persistent GPU vertex/index cache and instance staging buffer for clipped polyhedra (`Pieces`).
 #[derive(Default)]
 pub struct PieceGpu {
-    /// Oldest-used first, most-recently-used last.
+    /// Resident cached piece meshes (append-only during `prepare` so batch indices stay stable).
     entries: Vec<CachedPieceMesh>,
     /// Uncached oversized meshes (> `MAX_PIECE_CACHE_BYTES`) kept only for the current frame.
     transient: Vec<CachedPieceMesh>,
     cached_bytes: usize,
+    tick: u64,
     instance_buffer: Option<TrackedBuffer>,
     instance_cap_bytes: u64,
     scratch_instances: Vec<PieceInstance>,
@@ -833,9 +835,26 @@ impl PieceGpu {
         self.entries.clear();
         self.transient.clear();
         self.cached_bytes = 0;
+        self.tick = 0;
         self.instance_buffer = None;
         self.instance_cap_bytes = 0;
         self.stats = PieceGpuStats::default();
+    }
+
+    /// Evicts least-recently-used cached entries before a frame begins so `self.entries` stays
+    /// append-only during `prepare()` and recorded `(false, entry_idx)` batch indices never shift.
+    fn evict_lru_before_frame(&mut self) {
+        while !self.entries.is_empty()
+            && (self.entries.len() > MAX_PIECE_CACHE_ENTRIES || self.cached_bytes > MAX_PIECE_CACHE_BYTES)
+        {
+            let Some((oldest_idx, _)) =
+                self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            let dropped = self.entries.swap_remove(oldest_idx);
+            self.cached_bytes = self.cached_bytes.saturating_sub(dropped.bytes);
+        }
     }
 
     /// Reports resident cached piece mesh bytes into `ledger` under `"mesh_cache.pieces"`.
@@ -864,21 +883,20 @@ impl PieceGpu {
                 && e.key.fast == fast
                 && e.surfaces_weak.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, &pieces.surfaces))
         }) {
-            let entry = self.entries.remove(pos);
-            self.entries.push(entry);
+            self.entries[pos].last_used = self.tick;
             self.stats.mesh_hits += 1;
-            return Some((false, self.entries.len() - 1));
+            return Some((false, pos));
         }
 
         let surfaces_hash = surfaces_content_digest(&pieces.surfaces);
         let full_key = FullPieceKey { fast, surfaces_hash };
         if let Some(pos) = self.entries.iter().position(|e| e.key == full_key) {
-            let mut entry = self.entries.remove(pos);
+            let entry = &mut self.entries[pos];
             entry.surfaces_weak = Arc::downgrade(&pieces.surfaces);
             entry.surfaces_ptr = ptr;
-            self.entries.push(entry);
+            entry.last_used = self.tick;
             self.stats.mesh_hits += 1;
-            return Some((false, self.entries.len() - 1));
+            return Some((false, pos));
         }
 
         self.stats.mesh_misses += 1;
@@ -911,6 +929,7 @@ impl PieceGpu {
             surfaces_weak: Arc::downgrade(&pieces.surfaces),
             surfaces_ptr: ptr,
             key: full_key,
+            last_used: self.tick,
             vertex_buffer,
             index_buffer,
             index_count,
@@ -924,12 +943,6 @@ impl PieceGpu {
             return Some((true, self.transient.len() - 1));
         }
 
-        while (!self.entries.is_empty() && self.entries.len() >= MAX_PIECE_CACHE_ENTRIES)
-            || (!self.entries.is_empty() && self.cached_bytes + gpu_bytes > MAX_PIECE_CACHE_BYTES)
-        {
-            let dropped = self.entries.remove(0);
-            self.cached_bytes = self.cached_bytes.saturating_sub(dropped.bytes);
-        }
         self.cached_bytes += gpu_bytes;
         self.entries.push(cached);
         self.stats.unique_meshes = self.entries.len();
@@ -952,6 +965,8 @@ impl PieceGpu {
         time: Time,
     ) -> Option<PieceDraw<'_>> {
         self.transient.clear();
+        self.evict_lru_before_frame();
+        self.tick = self.tick.wrapping_add(1);
         self.stats.last_frame_instances = 0;
         self.stats.last_frame_triangles = 0;
         self.stats.last_frame_culled_walls = 0;
