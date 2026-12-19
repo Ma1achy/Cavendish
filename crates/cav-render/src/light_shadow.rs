@@ -169,6 +169,11 @@ impl ShadowWindows {
     /// Sets the world the rays see (or `None`: shadows off) and forgets every window.
     pub fn set_source(&mut self, source: Option<VoxelSource>) {
         self.source = source;
+        self.invalidate();
+    }
+
+    /// Forgets every cached occupancy window while keeping the current [`VoxelSource`].
+    pub fn invalidate(&mut self) {
         self.resident = [None; LEVELS];
         for g in &mut self.grids {
             *g = BlockGrid::new(g.level());
@@ -338,6 +343,8 @@ pub struct RayCap {
     ceiling: u64,
     /// Whether frames start as a probe and grow by [`GROWTH`] (off only in a control).
     ramp: bool,
+    /// Fallback estimate of rays per cell before any GPU readback count has arrived.
+    prior_rays_per_cell: f64,
     /// The time a frame may take on the GPU, milliseconds (`None`: no time cap).
     time_cap: Option<f64>,
     /// The time and the cells of the last frames timed, most recent last.
@@ -360,6 +367,7 @@ impl RayCap {
             clipped_recent: Vec::new(),
             ceiling: MAX_SUBMISSION_WORK,
             ramp: true,
+            prior_rays_per_cell: PRIOR_RAYS_PER_CELL,
             time_cap: None,
             times: Vec::new(),
             floor_ms: f64::MAX,
@@ -417,14 +425,25 @@ impl RayCap {
     /// the prior before any.
     #[must_use]
     pub fn rays_per_cell(&self) -> f64 {
-        largest(&self.history).unwrap_or(PRIOR_RAYS_PER_CELL)
+        largest(&self.history).unwrap_or(self.prior_rays_per_cell)
     }
 
     /// The work a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts, or
     /// the prior before any.
     #[must_use]
     pub fn work_per_cell(&self) -> f64 {
-        largest(&self.work_history).unwrap_or(PRIOR_RAYS_PER_CELL * (WORK_PER_RAY + 64) as f64)
+        largest(&self.work_history).unwrap_or(self.prior_rays_per_cell * (WORK_PER_RAY + 64) as f64)
+    }
+
+    /// Sets the fallback rays-per-cell prior used before any GPU readback count arrives.
+    pub fn set_prior_rays_per_cell(&mut self, prior: f64) {
+        self.prior_rays_per_cell = if prior.is_finite() && prior >= 1.0 { prior } else { 1.0 };
+    }
+
+    /// Enables or disables the initial [`PROBE_CELLS`] ramp while preserving `cap`, `time_cap`,
+    /// and the [`MAX_SUBMISSION_WORK`] ceiling.
+    pub fn set_ramp(&mut self, on: bool) {
+        self.ramp = on;
     }
 
     /// The hard ceiling on the work of a submission, work units.

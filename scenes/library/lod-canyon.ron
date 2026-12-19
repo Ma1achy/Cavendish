@@ -109,7 +109,7 @@
                 label: "window-glow",
                 density: 2200.0,
                 colour: "#ffd580",
-                glow: Some((colour: "#ffb447", radiance: 12.0, mode: Surface)),
+                glow: Some((colour: "#ffb447", radiance: 0.008, mode: Surface)),
             ),
         ],
         pieces: [],
@@ -239,7 +239,7 @@
         clouds: true,
         haze: true,
         post: Some((
-            exposure_ev: 0.35,
+            exposure_ev: 0.0,
             bloom: (
                 strength: 0.04,
                 sun_glare: 0.003,
@@ -250,6 +250,7 @@
                 levels: 6,
             ),
             quality: Standard,
+            auto_exposure: Instant,
         )),
         visual_sway: true,
         weather: Some((
