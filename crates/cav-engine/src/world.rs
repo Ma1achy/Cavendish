@@ -289,29 +289,15 @@ impl CoarseMemoInner {
             self.chunk_bytes = 0;
             return;
         }
-        if self.chunk_bytes <= max_chunk_bytes {
-            return;
-        }
-        // Chunks already resident in `Streaming::frame.chunks` (`Arc::strong_count > 1`) are accounted
-        // in `Streaming::bytes`, so only count unique memo-only chunks against `max_chunk_bytes`.
-        let mut unique_bytes: usize = self
-            .chunks
-            .values()
-            .filter(|(c, _)| Arc::strong_count(c) == 1)
-            .map(|(c, _)| chunk_entry_bytes(c))
-            .sum();
-        while unique_bytes > max_chunk_bytes {
+        while self.chunk_bytes > max_chunk_bytes {
             let Some((_, old)) = self.chunk_lru.pop_first() else {
-                unique_bytes = 0;
+                self.chunk_bytes = 0;
                 break;
             };
-            if let Some((removed, _)) = self.chunks.remove(&old)
-                && Arc::strong_count(&removed) == 1
-            {
-                unique_bytes = unique_bytes.saturating_sub(chunk_entry_bytes(&removed));
+            if let Some((removed, _)) = self.chunks.remove(&old) {
+                self.chunk_bytes = self.chunk_bytes.saturating_sub(chunk_entry_bytes(&removed));
             }
         }
-        self.chunk_bytes = unique_bytes;
     }
 
     fn touch_mesh_brick(&mut self, node: Want) -> Option<Arc<cav_core::voxel::coarse::CoarseBrick>> {

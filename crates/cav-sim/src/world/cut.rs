@@ -562,7 +562,7 @@ fn closure(source: &dyn CutSource, leaves: &NodeSet, node: NodeKey, out: &mut BT
 /// The budgeted cut: refine largest `ε` first from the roots while the cost fits and `ε > floor`.
 fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget) -> (NodeSet, u64) {
     let top = source.top_level();
-    let mut leaves = NodeSet::with_capacity_and_hasher(budget.cost as usize, FxBuildHasher);
+    let mut leaves = NodeSet::with_capacity_and_hasher((budget.cost as usize).min(16_384), FxBuildHasher);
     let mut heap = BinaryHeap::new();
     let mut cost = 0u64;
     let consider = |heap: &mut BinaryHeap<Waiting>, node: NodeKey, info: &NodeInfo| {

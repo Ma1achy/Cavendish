@@ -26,7 +26,7 @@
 //! Allowed dependencies: `std`, `cav-core`, the world module.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
@@ -93,44 +93,65 @@ const MAX_KEPT_BRICKS: usize = 48;
 const MAX_BRICKS_IN_A_BATCH: usize = 4096;
 /// The most retained level-0 [`ChunkCells`] kept across build waves during one live cut.
 const MAX_LIVE_CHUNKS: usize = 12_288;
+/// Byte cap for retained level-0 [`ChunkCells`] across build waves during one live cut.
+const MAX_LIVE_CHUNK_BYTES: usize = 64 << 20;
 /// The most retained level-0 [`ChunkCells`] kept across frames while the cut is still settling.
 const MAX_KEPT_CHUNKS: usize = 2048;
+/// Byte cap for retained level-0 [`ChunkCells`] across frames while the cut is still settling.
+const MAX_KEPT_CHUNK_BYTES: usize = 32 << 20;
 
 type ChunkMap = HashMap<ChunkKey, Option<Arc<ChunkCells>>, FxBuildHasher>;
+
+fn chunk_memo_entry_bytes(val: &Option<Arc<ChunkCells>>) -> usize {
+    match val {
+        Some(c) => 16 + c.bytes(),
+        None => 0,
+    }
+}
 
 #[derive(Default)]
 struct ChunkCellMemo {
     entries: ChunkMap,
     order: VecDeque<ChunkKey>,
-    pending_flush: Vec<ChunkKey>,
+    pending_flush: HashSet<ChunkKey, FxBuildHasher>,
+    bytes: usize,
 }
 
 impl ChunkCellMemo {
-    fn insert(&mut self, key: ChunkKey, val: Option<Arc<ChunkCells>>, cap: usize) {
+    fn insert(&mut self, key: ChunkKey, val: Option<Arc<ChunkCells>>, count_cap: usize, byte_cap: usize) {
         if self.entries.contains_key(&key) {
             return;
         }
+        self.bytes += chunk_memo_entry_bytes(&val);
         self.entries.insert(key, val);
         self.order.push_back(key);
-        self.pending_flush.push(key);
-        while self.order.len() > cap {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-            }
-        }
+        self.pending_flush.insert(key);
+        self.trim_to(count_cap, byte_cap);
+    }
+
+    fn take_all(&mut self) -> (ChunkMap, HashSet<ChunkKey, FxBuildHasher>) {
+        self.order.clear();
+        self.bytes = 0;
+        (std::mem::take(&mut self.entries), std::mem::take(&mut self.pending_flush))
     }
 
     fn clear_all(&mut self) {
         self.entries.clear();
         self.order.clear();
         self.pending_flush.clear();
+        self.bytes = 0;
     }
 
-    fn trim_to(&mut self, cap: usize) {
-        while self.order.len() > cap {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+    fn trim_to(&mut self, count_cap: usize, byte_cap: usize) {
+        while self.order.len() > count_cap || self.bytes > byte_cap {
+            let Some(old) = self.order.pop_front() else {
+                self.bytes = 0;
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(chunk_memo_entry_bytes(&removed));
             }
+            self.pending_flush.remove(&old);
         }
     }
 }
@@ -161,7 +182,7 @@ impl CoarseSource for LiveSeqSource<'_> {
         let made = self.world.chunk(key)?.map(|c| Arc::new(ChunkCells::of(&c)));
         let brick =
             made.as_deref().map(|c| CoarseBrick::of_chunk_cells(c, &self.world.grid, &self.world.densities));
-        self.chunks.borrow_mut().insert(key, made, MAX_LIVE_CHUNKS);
+        self.chunks.borrow_mut().insert(key, made, MAX_LIVE_CHUNKS, MAX_LIVE_CHUNK_BYTES);
         Ok(brick)
     }
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
@@ -489,13 +510,7 @@ impl LiveCut {
             .map(|b| 16 + size_of::<CoarseBrick>() + b.resident_bytes())
             .sum();
         let chunk_cache = self.chunk_cache.borrow();
-        let unique_chunks: usize = chunk_cache
-            .entries
-            .values()
-            .flatten()
-            .filter(|c| Arc::strong_count(c) == 1)
-            .map(|c| 16 + c.bytes())
-            .sum();
+        let kept_chunks = chunk_cache.bytes;
         hashmap_heap_bytes::<NodeKey, NodeInfo>(self.memo.borrow().capacity())
             + btreemap_heap_bytes::<NodeKey, ()>(self.empty_nodes.borrow().len())
             + self.empty_snapshot.borrow().as_ref().map_or(0, |arc| {
@@ -504,7 +519,7 @@ impl LiveCut {
             + btreemap_heap_bytes::<NodeKey, Option<Arc<CoarseBrick>>>(cache.len())
             + unique_bricks
             + hashmap_heap_bytes::<ChunkKey, Option<Arc<ChunkCells>>>(chunk_cache.entries.capacity())
-            + unique_chunks
+            + kept_chunks
     }
 
     /// This frame's cut for `view` ([`super::cut::select`] over the nodes this has made and at most
@@ -614,22 +629,34 @@ impl LiveCut {
                 sink(k, v.clone());
             }
         }
-        {
+        let to_flush: Vec<(ChunkKey, Option<Arc<ChunkCells>>)> = {
             let mut chunk_cache = self.chunk_cache.borrow_mut();
-            if let Some(chunk_sink) = &self.chunk_sink {
-                let pending = std::mem::take(&mut chunk_cache.pending_flush);
-                for k in pending {
-                    if let Some(val) = chunk_cache.entries.get(&k) {
-                        chunk_sink(k, val.clone());
-                    }
+            if settled {
+                if self.chunk_sink.is_some() {
+                    let (mut entries, pending) = chunk_cache.take_all();
+                    pending.into_iter().filter_map(|k| entries.remove(&k).map(|v| (k, v))).collect()
+                } else {
+                    chunk_cache.clear_all();
+                    Vec::new()
                 }
             } else {
-                chunk_cache.pending_flush.clear();
+                let flushed = if self.chunk_sink.is_some() {
+                    let pending = std::mem::take(&mut chunk_cache.pending_flush);
+                    pending
+                        .into_iter()
+                        .filter_map(|k| chunk_cache.entries.get(&k).cloned().map(|v| (k, v)))
+                        .collect()
+                } else {
+                    chunk_cache.pending_flush.clear();
+                    Vec::new()
+                };
+                chunk_cache.trim_to(MAX_KEPT_CHUNKS, MAX_KEPT_CHUNK_BYTES);
+                flushed
             }
-            if settled {
-                chunk_cache.clear_all();
-            } else {
-                chunk_cache.trim_to(MAX_KEPT_CHUNKS);
+        };
+        if let Some(chunk_sink) = &self.chunk_sink {
+            for (k, val) in to_flush {
+                chunk_sink(k, val);
             }
         }
         if self.cache.borrow().len() > MAX_KEPT_BRICKS {
@@ -782,7 +809,7 @@ impl LiveCut {
                 };
                 peak = peak.max(local_held);
                 for (ck, cells) in local_chunks {
-                    chunk_cache.insert(ck, cells, MAX_LIVE_CHUNKS);
+                    chunk_cache.insert(ck, cells, MAX_LIVE_CHUNKS, MAX_LIVE_CHUNK_BYTES);
                 }
                 for (k, v) in delta {
                     match cache.get(&k) {
