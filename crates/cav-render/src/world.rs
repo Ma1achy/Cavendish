@@ -3235,6 +3235,8 @@ pub struct WorldPipelines {
     quads: wgpu::RenderPipeline,
     surface: wgpu::RenderPipeline,
     surface_chunk: wgpu::RenderPipeline,
+    pub(crate) piece_group0_layout: wgpu::BindGroupLayout,
+    pub(crate) piece: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
     cull_mode: Option<wgpu::Face>,
@@ -3556,6 +3558,73 @@ impl WorldPipelines {
             "fs_surface",
             Some(surface_vertices()),
         );
+        let piece_group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world pieces uniform"),
+            entries: &[entry(0, uniform)],
+        });
+        let piece_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world pieces"),
+            bind_group_layouts: &[
+                Some(&piece_group0_layout),
+                Some(&light_layout),
+                Some(&aerial_layout),
+                Some(&sun_shadow_layout),
+            ],
+            immediate_size: 0,
+        });
+        let piece_vert_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x4,
+            3 => Float32
+        ];
+        let piece_inst_attrs = wgpu::vertex_attr_array![
+            4 => Float32x3,
+            5 => Float32,
+            6 => Float32x4,
+            7 => Uint32
+        ];
+        let piece_vert_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<crate::pieces::PieceVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &piece_vert_attrs,
+        };
+        let piece_inst_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<crate::pieces::PieceInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &piece_inst_attrs,
+        };
+        let piece = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world pieces"),
+            layout: Some(&piece_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_piece"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(piece_vert_layout), Some(piece_inst_layout)],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: world_cull, ..wgpu::PrimitiveState::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: stencil_state.clone(),
+                bias: zero_bias,
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_piece"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world cull"),
@@ -3608,6 +3677,8 @@ impl WorldPipelines {
             quads,
             surface,
             surface_chunk,
+            piece_group0_layout,
+            piece,
             cull_layout,
             cull,
             cull_mode: world_cull,
@@ -3831,6 +3902,8 @@ pub struct WorldGpu {
     ground_wetness: f32,
     /// Test-only failing control (`RainControl::DryAlbedo`): keeps diffuse albedo dry (`1.0×`).
     rain_dry_control: bool,
+    /// Lightweight `@group(0)` uniform buffer + bind group for `WorldPipelines::piece`.
+    piece_uniform: Option<(crate::tracked::TrackedBuffer, wgpu::BindGroup)>,
 }
 
 type CloudShadowGroupCache = ((usize, usize, usize, usize, usize, u64), wgpu::BindGroup);
@@ -7758,6 +7831,74 @@ impl WorldGpu {
                 0.0,
             ],
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_piece_uniform(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        world_grid: Option<&WorldGrid>,
+        camera: &Camera,
+        view: &ViewSpec,
+        pixels: [u32; 2],
+        look: crate::look::ResolvedLook,
+    ) {
+        let default_grid = WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 };
+        let grid = world_grid.unwrap_or(&default_grid);
+        let u = self.build_world_uniform(
+            grid,
+            camera,
+            view,
+            pixels,
+            look,
+            0,
+            0,
+            0.0,
+            [0.0; 4],
+            look.voxel_colour,
+            false,
+        );
+        let (buf, _) = self.piece_uniform.get_or_insert_with(|| {
+            cav_prof::count!(work, "gpu.buffers_created", 1);
+            let buf = crate::tracked::buffer(
+                gpu,
+                crate::tracked::GpuMemoryKind::Globals,
+                "world pieces uniform",
+                size_of::<WorldUniform>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world pieces uniform"),
+                layout: &pipelines.piece_group0_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+            });
+            (buf, bg)
+        });
+        crate::tracked::write_buffer(gpu, buf, 0, bytemuck::bytes_of(&u));
+    }
+
+    pub(crate) fn piece_bind_groups<'a>(
+        &'a self,
+        pipelines: &'a WorldPipelines,
+        draw: Option<&WorldDraw>,
+    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
+        let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
+        let emitter_on = draw.is_some_and(|d| d.emitter_light);
+        let sun_on = draw.is_some_and(|d| d.sun_shadows);
+        let bg1 = self.light.as_ref().filter(|_| emitter_on).unwrap_or(&pipelines.light_dummy);
+        let bg3 = if sun_on
+            && self.active_cloud_shadow_group
+            && let Some((_, bg)) = &self.cloud_shadow_group_cache
+        {
+            bg
+        } else {
+            self.sun_shadow
+                .as_ref()
+                .filter(|_| sun_on)
+                .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group)
+        };
+        (bg0, bg1, bg3)
     }
 
     fn build_splat_uniform(&self, u: &WorldUniform, pixels: [u32; 2]) -> crate::emitter_splat::SplatUniform {
