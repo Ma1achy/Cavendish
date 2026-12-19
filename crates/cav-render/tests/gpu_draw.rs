@@ -359,7 +359,7 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
     );
 
     // 2. `dev::exact_solids()` clipped via `Representation::Fill` + drawn in `BodyDraw::Pieces`
-    //    must shade non-flat pixels across all 5 Platonic solids and hit cache on repeat.
+    //    must shade non-flat pixels across all 5 Platonic solids.
     let exact_scene = dev::exact_solids();
     let exact_trees: Vec<_> = exact_scene
         .bodies

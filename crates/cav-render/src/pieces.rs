@@ -213,7 +213,7 @@ pub fn compute_hemisphere_ao(
                 }
 
                 let Some(occ) = lookup(nc) else { continue };
-                if occ.fill <= 0.0 {
+                if !occ.fill.is_finite() || occ.fill <= 0.0 {
                     continue;
                 }
                 let do_v = [
@@ -235,10 +235,13 @@ pub fn compute_hemisphere_ao(
         }
     }
 
-    if w_sum <= 1.0e-6 {
+    if !w_sum.is_finite() || !occ_sum.is_finite() || w_sum <= 1.0e-6 {
         return 0.0;
     }
     let occ_frac = (occ_sum / w_sum).clamp(0.0, 1.0);
+    if !occ_frac.is_finite() {
+        return 0.0;
+    }
     (occ_frac * 4.0).clamp(0.0, 3.0)
 }
 
@@ -261,9 +264,12 @@ fn orient_ccw_2d(mut tri: [[f64; 2]; 3]) -> [[f64; 2]; 3] {
 
 /// Exact area of the 2D convex intersection of two triangles (`tri_a ∩ tri_b`) using
 /// stack-allocated Sutherland–Hodgman clipping against `tri_b`'s three edges.
-fn intersect_tri_area_2d(tri_a: &[[f64; 2]; 3], tri_b: &[[f64; 2]; 3]) -> f64 {
+/// `pitch2` (`pitch * pitch`) scales the geometric edge and denominator tolerances.
+fn intersect_tri_area_2d(tri_a: &[[f64; 2]; 3], tri_b: &[[f64; 2]; 3], pitch2: f64) -> f64 {
     let a = orient_ccw_2d(*tri_a);
     let b = orient_ccw_2d(*tri_b);
+    let edge_eps = 1.0e-12 * pitch2.max(1.0e-12);
+    let denom_eps = 1.0e-18 * pitch2.max(1.0e-12);
 
     let mut poly = [[0.0f64; 2]; 9];
     poly[0] = a[0];
@@ -287,10 +293,10 @@ fn intersect_tri_area_2d(tri_a: &[[f64; 2]; 3], tri_b: &[[f64; 2]; 3]) -> f64 {
 
         for &curr in &poly[..len] {
             let curr_d = ex * (curr[1] - p0[1]) - ey * (curr[0] - p0[0]);
-            if curr_d >= -1.0e-12 {
-                if prev_d < -1.0e-12 {
+            if curr_d >= -edge_eps {
+                if prev_d < -edge_eps {
                     let denom = prev_d - curr_d;
-                    let t = if denom.abs() > 1.0e-18 { prev_d / denom } else { 0.0 };
+                    let t = if denom.abs() > denom_eps { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
                     if next_len < next.len() {
                         next[next_len] = [prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])];
                         next_len += 1;
@@ -300,9 +306,9 @@ fn intersect_tri_area_2d(tri_a: &[[f64; 2]; 3], tri_b: &[[f64; 2]; 3]) -> f64 {
                     next[next_len] = curr;
                     next_len += 1;
                 }
-            } else if prev_d >= -1.0e-12 {
+            } else if prev_d >= -edge_eps {
                 let denom = prev_d - curr_d;
-                let t = if denom.abs() > 1.0e-18 { prev_d / denom } else { 0.0 };
+                let t = if denom.abs() > denom_eps { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
                 if next_len < next.len() {
                     next[next_len] = [prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])];
                     next_len += 1;
@@ -349,17 +355,17 @@ fn triangle_wall_face(tri: &[Vec3; 3], normal: Vec3, half: f64) -> Option<(usize
     None
 }
 
-fn wall_cap_covered(tri_2d: &[[f64; 2]; 3], opp_caps: &[[[f64; 2]; 3]]) -> bool {
+fn wall_cap_covered(tri_2d: &[[f64; 2]; 3], opp_caps: &[[[f64; 2]; 3]], pitch2: f64) -> bool {
     if opp_caps.is_empty() {
         return false;
     }
     let tri_area = area_2d(tri_2d);
-    if tri_area <= 1.0e-18 {
+    if tri_area <= 1.0e-18 * pitch2.max(1.0e-12) {
         return true;
     }
     let mut covered = 0.0f64;
     for cap in opp_caps {
-        covered += intersect_tri_area_2d(tri_2d, cap);
+        covered += intersect_tri_area_2d(tri_2d, cap, pitch2);
         if covered >= tri_area * (1.0 - 1.0e-3) {
             return true;
         }
@@ -509,12 +515,13 @@ pub fn build_piece_local_mesh(
             }
         }
 
-        let fill_from_tris = if vol6.abs() > 1.0e-18 {
+        let vol_eps = 1.0e-18 * pitch.powi(3).max(1.0e-18);
+        let fill_from_tris = if vol6.abs() > vol_eps {
             ((vol6 / 6.0).abs() / pitch.powi(3)).clamp(0.0, 1.0)
         } else {
             value.clamp(0.0, 1.0)
         };
-        let local_centroid = if vol6.abs() > 1.0e-18 { c_sum * (1.0 / (4.0 * vol6)) } else { Vec3::ZERO };
+        let local_centroid = if vol6.abs() > vol_eps { c_sum * (1.0 / (4.0 * vol6)) } else { Vec3::ZERO };
         let body_centroid = surf.centre + local_centroid;
         let cell_centroid = ((body_centroid - cubes.grid.origin) * inv_pitch).to_f32();
         cell_occ.insert(coord, CellOcc { fill: fill_from_tris as f32, centroid: cell_centroid });
@@ -576,7 +583,7 @@ pub fn build_piece_local_mesh(
                     continue;
                 }
                 if let Some(&nb_slot) = cut_cell_index.get(&nb)
-                    && wall_cap_covered(&proj, &wall_caps[nb_slot][face ^ 1])
+                    && wall_cap_covered(&proj, &wall_caps[nb_slot][face ^ 1], pitch * pitch)
                 {
                     culled_wall_triangles += 1;
                     continue;
