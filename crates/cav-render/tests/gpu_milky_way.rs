@@ -512,10 +512,17 @@ fn gpu_mw1_mw6_data_look_zero_vram_solar_and_memory_ledger() {
 
     // 3. Verify Web rung (`1024x512` = 4 MiB) allocates exact 4 194 304 B texture.
     let renderer_web = Renderer::new(&gpu);
-    let mut base_web = MemoryLedger::empty();
-    renderer_web.memory(&gpu, &mut base_web);
     let web_target = PaneTarget::new(&gpu, [128, 128]);
     let web_view = hdr_sky_view(0.0, 0.0, -30.0);
+    // Warm up lazy HDR pipeline/dummy resources before measuring the Milky Way texture delta.
+    renderer_web.sky_gpu().lock().unwrap().sky = Sky {
+        exposure_scale: 1.0e8,
+        milky_way: MilkyWayField { enabled: false, rung: MilkyWayRung::Web, control: MilkyWayControl::None },
+        ..zero_analytic_sky()
+    };
+    renderer_web.draw_complete(&gpu, &web_target, make_frame(&sky_only_scene, &web_view, None)).unwrap();
+    let mut base_web = MemoryLedger::empty();
+    renderer_web.memory(&gpu, &mut base_web);
     renderer_web.sky_gpu().lock().unwrap().sky = Sky {
         exposure_scale: 1.0e8,
         milky_way: MilkyWayField { enabled: true, rung: MilkyWayRung::Web, control: MilkyWayControl::None },
