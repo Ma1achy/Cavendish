@@ -574,3 +574,121 @@ fn vsw_6_world_chunk_sway_weight_packing_and_rope_pendulum() {
     let mag_bot = (d_bot[0] * d_bot[0] + d_bot[1] * d_bot[1]).sqrt();
     assert!(mag_bot > mag_mid && dot_xy > 0.0, "pendulum must swing coherently: mid={d_mid:?} bot={d_bot:?}");
 }
+
+#[test]
+fn vsw_7_watertight_corner_pins_canonical_rules_and_chunk_boundary() {
+    use std::collections::BTreeMap;
+
+    use cav_core::voxel::morton::encode;
+    use cav_render::world::{canonical_sway_rules, mesh_with_world_sway_into};
+
+    let mats = vec![
+        MaterialSpec::plain("stone", 2600.0, "#707070"),
+        MaterialSpec {
+            sway: Some(SwayRuleSpec {
+                kind: SwayKind::ClothSail,
+                amplitude_m: 0.28,
+                frequency_hz: 1.4,
+                ..SwayRuleSpec::oak_foliage()
+            }),
+            ..MaterialSpec::plain("cloth-red", 320.0, "#c83228")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec {
+                kind: SwayKind::ClothSail,
+                amplitude_m: 0.16,
+                frequency_hz: 0.9,
+                ..SwayRuleSpec::oak_foliage()
+            }),
+            ..MaterialSpec::plain("cloth-gold", 320.0, "#e2b238")
+        },
+    ];
+    let raw_rules = sway_rules(&mats);
+    let canon = canonical_sway_rules(&raw_rules);
+    assert_eq!(canon[2], canon[4], "same SwayKind materials must share canonical row0");
+    assert_eq!(canon[3], canon[5], "same SwayKind materials must share canonical row1");
+    let kinds = sway_kinds_from_rules(&canon);
+
+    // Build a rigid mast at x=28 in chunk (0,0,0) with a striped red/gold flag spanning across the
+    // chunk boundary (x=29..31 in chunk 0 and x=0..3 in chunk 1), y=10, z=4..7.
+    let mut leaves0 = Vec::new();
+    for z in 2..=9u32 {
+        leaves0.push(Leaf { key: encode([28, 10, z]), level: 0, count: 1, material: 0 });
+    }
+    for z in 4..=7u32 {
+        let mat = if z % 2 == 0 { 1 } else { 2 };
+        for x in 29..=31u32 {
+            leaves0.push(Leaf { key: encode([x, 10, z]), level: 0, count: 1, material: mat });
+        }
+    }
+    let mut leaves1 = Vec::new();
+    for z in 4..=7u32 {
+        let mat = if z % 2 == 0 { 1 } else { 2 };
+        for x in 0..=3u32 {
+            leaves1.push(Leaf { key: encode([x, 10, z]), level: 0, count: 1, material: mat });
+        }
+    }
+    let c0 = ChunkCells { key: ChunkKey::new(0, 0, 0), leaves: leaves0, palette: vec![0, 1, 2] };
+    let c1 = ChunkCells { key: ChunkKey::new(1, 0, 0), leaves: leaves1, palette: vec![0, 1, 2] };
+
+    for want_ao in [false, true] {
+        let (mut m0, mut s0) = (Mesh::default(), Vec::new());
+        let (mut m1, mut s1) = (Mesh::default(), Vec::new());
+        mesh_with_world_sway_into(
+            &c0,
+            [None, Some(&c1), None, None, None, None],
+            want_ao,
+            &kinds,
+            &mut m0,
+            &mut s0,
+        );
+        mesh_with_world_sway_into(
+            &c1,
+            [Some(&c0), None, None, None, None, None],
+            want_ao,
+            &kinds,
+            &mut m1,
+            &mut s1,
+        );
+
+        let mut vertex_pins: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+        for (x_off, mesh, sway) in [(0i32, &m0, &s0), (32i32, &m1, &s1)] {
+            for (quad, &sb) in mesh.vertices.as_chunks::<4>().0.iter().zip(sway) {
+                let mat = quad[0].attributes[1];
+                if mat == 0 {
+                    assert_eq!(sb, 0, "rigid mast quad must have sway_byte == 0");
+                    continue;
+                }
+                assert_ne!(sb & 0x80, 0, "swaying world quad must use per-corner pin mask");
+                assert_eq!(sb & 7, SwayKind::ClothSail.as_u8());
+                let face = usize::from(quad[0].attributes[0]);
+                let axis = face / 2;
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let plane = quad[0].cell[axis];
+                let a = quad[0].cell[u];
+                let b = quad[0].cell[v];
+                let w = quad[2].cell[u] - a;
+                let h = quad[2].cell[v] - b;
+                assert_eq!((w, h), (1, 1), "ClothSail quad must stay 1x1 to prevent bowing cracks");
+                for (ci, (du, dv)) in [(0, 0), (w, 0), (0, h), (w, h)].into_iter().enumerate() {
+                    let mut c = [0i32; 3];
+                    c[axis] = i32::from(plane);
+                    c[u] = i32::from(a + du);
+                    c[v] = i32::from(b + dv);
+                    c[0] += x_off;
+                    let pin = (sb >> (3 + ci)) & 1;
+                    // Every corner touching the mast (x=29) must be pinned (0); all further corners free (1).
+                    let expect_pin = u8::from(c[0] > 29);
+                    assert_eq!(pin, expect_pin, "wrong corner pin at global vertex {c:?} (ao={want_ao})");
+                    if let Some(&prev) = vertex_pins.get(&c) {
+                        assert_eq!(prev, pin, "shared vertex {c:?} pin mismatch across adjacent quads");
+                    } else {
+                        vertex_pins.insert(c, pin);
+                    }
+                }
+            }
+        }
+        // Verify boundary vertices at x=32 are shared seamlessly across chunk 0 and chunk 1.
+        assert!(vertex_pins.contains_key(&[32, 10, 5]));
+    }
+}

@@ -359,11 +359,12 @@ fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
     return select(raw, slot.hi_pad.xyz, cell >= vec3<u32>(32u));
 }
 
-// In-plane tangential micro-skirt (`8e-3 * cell`, keeping `pos[axis]` unchanged so triangle plane
-// equations and Reversed-Z depths never tilt) closing `16.8` fixed-point T-junction cracks across
-// greedy-merged quad edges and `L_fine | L_coarse` LOD steps when `Face::Back` culls interiors.
-fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>) -> vec3<f32> {
-    let pad = 8.0e-3 * slot.lo_cell.w;
+// In-plane tangential micro-skirt (`8e-3 * cell` rigid, `2e-2 * cell` while swaying, keeping
+// `pos[axis]` unchanged so triangle plane equations and Reversed-Z depths never tilt) closing
+// `16.8` fixed-point T-junction cracks across greedy-merged quad edges, `L_fine | L_coarse` LOD
+// steps, and bent swaying attachment seams when `Face::Back` culls interiors.
+fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>, sway_active: bool) -> vec3<f32> {
+    let pad = select(8.0e-3, 2.0e-2, sway_active) * slot.lo_cell.w;
     let du = select(-pad, pad, corner_uv.x != 0u);
     let dv = select(-pad, pad, corner_uv.y != 0u);
     var p = pos;
@@ -398,10 +399,12 @@ fn quad_corner_clip(
     cell[(axis + 2u) % 3u] = b + c.y * height;
     let position = slot_position(slot, cell);
     var displaced = position;
-    if (w.wind[0].x >= 0.5) && ((((word_y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5)) {
-        displaced = position + world_sway_displace(position, material, slot.info.x, word_y);
+    let sway_active =
+        (w.wind[0].x >= 0.5) && ((((word_y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5));
+    if sway_active {
+        displaced = position + world_sway_displace(position, material, slot.info.x, word_y, c);
     }
-    return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c), 1.0);
+    return w.view_proj * vec4<f32>(pad_quad_tangent(displaced, slot, axis, c, sway_active), 1.0);
 }
 
 // The screen offset, pixels, of corner `c` (`c.x + 2 c.y` in `px`) that widens a thin quad; zero
@@ -457,10 +460,11 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     let position = slot_position(slot, cell.xyz);
     let corner_uv = vec2<u32>(attributes.z & 1u, (attributes.z >> 1u) & 1u);
     var displaced = position;
-    if w.wind[0].x >= 0.5 {
-        displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u);
+    let sway_active = (w.wind[0].x >= 0.5) && (sway_rules[2u * attributes.y].x >= 0.5);
+    if sway_active {
+        displaced = position + world_sway_displace(position, attributes.y, slot.info.x, 0u, corner_uv);
     }
-    let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, corner_uv, sway_active);
     var out: MeshOut;
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let f0 = face | (attributes.y << 8u);
@@ -531,9 +535,9 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         (w.wind[0].x >= 0.5) && ((((word.y >> 16u) & 255u) != 0u) || (sway_rules[2u * material].x >= 0.5));
     var displaced = position;
     if sway_active {
-        displaced = position + world_sway_displace(position, material, slot.info.x, word.y);
+        displaced = position + world_sway_displace(position, material, slot.info.x, word.y, c);
     }
-    let clip_pos = pad_quad_tangent(displaced, slot, axis, c);
+    let clip_pos = pad_quad_tangent(displaced, slot, axis, c, sway_active);
     out.clip = apply_buried_edge_fault(w.view_proj * vec4<f32>(clip_pos, 1.0), face, plane);
     let viewport = vec2<f32>(f32(w.tests.z), f32(w.tests.w));
     if viewport.x > 0.0 && out.clip.w > 1.0e-6 {

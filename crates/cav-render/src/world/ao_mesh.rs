@@ -523,8 +523,9 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
                     while active_rows[b] != 0 {
                         let a = active_rows[b].trailing_zeros() as usize;
                         let key @ (m, byte, sway_byte) = grids[b][a];
+                        let allow_merge = sway_grid.is_none() || super::sway_byte_allows_merge(sway_byte);
                         let mut width = 1usize;
-                        if ao::constant_along_u(byte) {
+                        if allow_merge && ao::constant_along_u(byte) {
                             while a + width < 32
                                 && ((active_rows[b] >> (a + width)) & 1) != 0
                                 && grids[b][a + width] == key
@@ -535,7 +536,7 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
                         let w_mask = (u32::MAX >> (32 - width)) << a;
                         active_rows[b] &= !w_mask;
                         let mut height = 1usize;
-                        if ao::constant_along_v(byte) {
+                        if allow_merge && ao::constant_along_v(byte) {
                             while b + height < 32
                                 && (active_rows[b + height] & w_mask) == w_mask
                                 && (a..a + width).all(|x| grids[b + height][x] == key)
