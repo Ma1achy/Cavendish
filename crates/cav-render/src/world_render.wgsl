@@ -18,8 +18,8 @@ struct World {
     // `kappa * focal_px / tau_eff_px` (0 in orthographic views or when morph is disabled).
     seams: vec4<f32>,
     // x: fixed morph factor override when `y > 0.5` (for deterministic fixed-`m` tests); y: 1 when
-    // fixed morph override is active, else 0; z: bitcast<f32>(max_quad_clusters) (surface cluster
-    // offset in `visible_clusters`); w: unused (0).
+    // fixed morph override is active, else 0; z: bitcast<f32>(0x3F800000 | max_quad_clusters)
+    // (normalised-float-packed surface cluster offset in `visible_clusters`); w: unused (0).
     band: vec4<f32>,
     // x: quad draw end (`0..x` are quad draws); y: total draw count (`x..y` are surface draws);
     // z: 1 to expose buried brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control);
@@ -764,7 +764,7 @@ fn eval_surface_vertex(
 fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     let cluster_idx = vid / 192u;
     let in_cluster = vid % 192u;
-    let c_entry = visible_clusters[bitcast<u32>(w.band.z) + cluster_idx];
+    let c_entry = visible_clusters[(bitcast<u32>(w.band.z) & 0x007FFFFFu) + cluster_idx];
     let c_count = c_entry.x >> 24u;
     var out: SurfaceOut;
     out.local = vec3<f32>(0.0);

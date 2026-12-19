@@ -6583,7 +6583,9 @@ impl WorldGpu {
             }
         }
         let total_possible_clusters = max_quad_clusters + max_surf_clusters;
-        uniform.band[2] = f32::from_bits(max_quad_clusters);
+        // Pack into `[1.0, 2.0)` normal `f32` bits so subnormal FTZ cannot zero `band[2]`.
+        debug_assert!(max_quad_clusters < (1 << 23));
+        uniform.band[2] = f32::from_bits(0x3F80_0000 | (max_quad_clusters & 0x007F_FFFF));
 
         let pre = self.effective_pre_exposure();
         let palette_hash = hash_pod_slice(&frame.colours);

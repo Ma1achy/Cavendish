@@ -2096,6 +2096,7 @@ cav_validate::case! {
                 lod: Some(&lod),
             };
             renderer.draw_complete(&gpu, &target, f).unwrap();
+            renderer.resolve_depth(&gpu, &target);
             (gpu.read_rgba8(target.texture()).unwrap(), gpu.read_r32float(target.resolved_depth()).unwrap())
         };
 
