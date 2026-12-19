@@ -88,3 +88,26 @@ fn a_pane_with_no_overlay_does_not_wait_for_the_read() {
     show(&mut engine, "overlay.lod_cut", true);
     assert!(engine.settle_overlays(Duration::from_secs(0)));
 }
+
+#[test]
+fn audio_rays_and_probes_debug_views_toggle_independently() {
+    let mut engine = Engine::new();
+    assert!(!engine.view(0).overlay.audio_rays);
+    assert!(!engine.view(0).overlay.audio_probes);
+
+    show(&mut engine, "overlay.audio_rays", true);
+    assert!(engine.view(0).overlay.audio_rays);
+    assert!(!engine.view(0).overlay.audio_probes);
+
+    show(&mut engine, "overlay.audio_probes", true);
+    assert!(engine.view(0).overlay.audio_rays);
+    assert!(engine.view(0).overlay.audio_probes);
+
+    show(&mut engine, "overlay.audio_rays", false);
+    assert!(!engine.view(0).overlay.audio_rays);
+    assert!(engine.view(0).overlay.audio_probes);
+
+    show(&mut engine, "overlay.audio_probes", false);
+    assert!(!engine.view(0).overlay.audio_rays);
+    assert!(!engine.view(0).overlay.audio_probes);
+}

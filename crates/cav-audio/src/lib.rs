@@ -83,6 +83,7 @@ pub mod manifest;
 pub mod material;
 pub mod occlusion;
 pub mod panning;
+pub mod quality;
 pub mod ramp;
 pub mod render;
 pub mod reverb;
@@ -154,11 +155,17 @@ pub use occlusion::{
     fresnel_parameter_sqrt_n_control, trace_occlusion_and_diffraction,
 };
 pub use panning::{
-    CENTRE_EAR_GAIN, HEAD_SHADOW_HIGH_CUTOFF_HZ, HEAD_SHADOW_LOW_CUTOFF_HZ, HeadShadowShelf,
+    AudioOutputMode, CENTRE_EAR_GAIN, HEAD_SHADOW_HIGH_CUTOFF_HZ, HEAD_SHADOW_LOW_CUTOFF_HZ, HeadShadowShelf,
     KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
     SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains, head_shadow_ild_db,
     head_shadow_itd_bias_seconds, lateral_coordinate, listener_basis, listener_pose_from_camera_basis,
     portable_asin, woodworth_itd_seconds,
+};
+pub use quality::{
+    AUDIO_CONTROL_TICK_PERIOD_MS, AUDIO_QUANTUM_BUDGET_MS, AudioCapEval, AudioCapReason, AudioCaps,
+    AudioDebugProbe, AudioDebugRay, AudioDebugRayKind, AudioDebugSnapshot, AudioDebugSource,
+    AudioObservation, AudioQuality, AudioRungBudget, MAX_AUDIO_OVERLAY_PROBES, MAX_AUDIO_OVERLAY_RAYS,
+    evaluate_audio_budget,
 };
 pub use ramp::Ramp;
 pub use render::{

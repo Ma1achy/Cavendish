@@ -9,15 +9,18 @@
 //! `128`-frame `BlockRing`. Headless machines without a sound card degrade cleanly to
 //! [`AudioHostState::Unavailable`] without panicking.
 
-use cav_audio::QualityRung;
+use cav_audio::{
+    AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality, QualityRung,
+    evaluate_audio_budget,
+};
 use cav_core::time::Time;
-use cav_sim::{SceneSpec, ViewSpec};
+use cav_sim::{AudioOverlayFrame, SceneSpec, ViewSpec};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::audio_scene::{
-    AudioCallbackWorker, AudioHostState, LiveAudioFeed, new_live_audio_pair_with_rung, write_frames_f32,
-    write_frames_f64, write_frames_i16, write_frames_u16,
+    AudioCallbackWorker, AudioHostState, LiveAudioFeed, build_scene_audio_overlay,
+    new_live_audio_pair_with_mode, write_frames_f32, write_frames_f64, write_frames_i16, write_frames_u16,
 };
 
 /// Active `cpal` stream handle and UI-thread control feed.
@@ -36,10 +39,35 @@ pub const fn serve_if_worklet() -> bool {
 }
 
 /// Live audio output controller owned by [`crate::Shell`].
-#[derive(Default)]
 pub struct AudioHost {
     state: AudioHostState,
     live: Option<LiveStream>,
+    requested_quality: AudioQuality,
+    output_mode: AudioOutputMode,
+    caps: AudioCaps,
+    eval: AudioCapEval,
+    budget_override: Option<AudioObservation>,
+}
+
+impl Default for AudioHost {
+    fn default() -> Self {
+        let caps = AudioCaps::desktop();
+        let eval = evaluate_audio_budget(
+            AudioQuality::Off,
+            AudioOutputMode::Headphones,
+            &caps,
+            &AudioObservation::default(),
+        );
+        Self {
+            state: AudioHostState::Off,
+            live: None,
+            requested_quality: AudioQuality::Off,
+            output_mode: AudioOutputMode::Headphones,
+            caps,
+            eval,
+            budget_override: None,
+        }
+    }
 }
 
 impl AudioHost {
@@ -55,7 +83,72 @@ impl AudioHost {
         &self.state
     }
 
-    /// Whether a live hardware output stream is currently running (`R1`).
+    /// Effective quality rung (`Off`, `Panning`, `Occlusion`, `Reverb`, `Full`).
+    #[must_use]
+    pub const fn quality(&self) -> AudioQuality {
+        self.eval.effective
+    }
+
+    /// Quality rung requested by the user/configuration prior to platform capping.
+    #[must_use]
+    pub const fn requested_quality(&self) -> AudioQuality {
+        self.requested_quality
+    }
+
+    /// Active playback output mode (`Headphones` or `Speakers`).
+    #[must_use]
+    pub const fn output_mode(&self) -> AudioOutputMode {
+        self.output_mode
+    }
+
+    /// Latest per-rung cap and budget evaluation.
+    #[must_use]
+    pub const fn cap_eval(&self) -> &AudioCapEval {
+        &self.eval
+    }
+
+    /// Optional header/status badge text (`None` when `Off` and clean).
+    #[must_use]
+    pub fn header_badge(&self) -> Option<String> {
+        self.eval.header_badge.clone()
+    }
+
+    /// Full per-rung badge string, including `Off`.
+    #[must_use]
+    pub fn status_badge(&self) -> String {
+        self.eval.badge.clone()
+    }
+
+    /// Switches playback output mode (`Headphones` or `Speakers`) without dropping the active
+    /// audio stream.
+    pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        self.output_mode = mode;
+        if let Some(live) = self.live.as_mut() {
+            live.feed.set_output_mode(mode);
+            self.eval = live.feed.cap_eval().clone();
+        } else {
+            self.refresh_eval();
+        }
+    }
+
+    /// Overrides the measured resource/timing observation for deterministic over-budget badge
+    /// verification (`None` restores live telemetry).
+    pub fn set_budget_override(&mut self, obs: Option<AudioObservation>) {
+        self.budget_override = obs;
+        if let Some(live) = self.live.as_mut() {
+            live.feed.set_budget_override(obs);
+            self.eval = live.feed.cap_eval().clone();
+        } else {
+            self.refresh_eval();
+        }
+    }
+
+    fn refresh_eval(&mut self) {
+        let obs = self.budget_override.unwrap_or_default();
+        self.eval = evaluate_audio_budget(self.requested_quality, self.output_mode, &self.caps, &obs);
+    }
+
+    /// Whether a live hardware output stream is currently running (`R1`–`R4`).
     #[must_use]
     pub const fn is_active(&self) -> bool {
         matches!(self.state, AudioHostState::Active { .. })
@@ -80,24 +173,38 @@ impl AudioHost {
         self.start_rung(QualityRung::R1)
     }
 
-    /// Opens (or switches) the default `cpal` output stream at `rung` (`R1` or `R2`), or transitions
+    /// Switches quality by [`AudioQuality`] rung.
+    pub fn start_quality(&mut self, quality: AudioQuality) -> &AudioHostState {
+        self.start_rung(quality.rung())
+    }
+
+    /// Opens (or switches) the default `cpal` output stream at `rung` (`R1`–`R4`), or transitions
     /// to `R0` when `rung == QualityRung::R0`.
     pub fn start_rung(&mut self, rung: QualityRung) -> &AudioHostState {
         if rung == QualityRung::R0 {
             self.stop();
             return &self.state;
         }
+        self.requested_quality = AudioQuality::from_rung(rung);
+        self.refresh_eval();
+        let eff_rung = self.eval.effective.rung();
+
         if let Some(live) = self.live.as_mut() {
-            live.feed.set_rung(rung);
+            live.feed.set_rung(eff_rung);
+            live.feed.set_output_mode(self.output_mode);
+            live.feed.set_budget_override(self.budget_override);
+            self.eval = live.feed.cap_eval().clone();
             if let AudioHostState::Active { rung: active_rung, .. } = &mut self.state {
-                *active_rung = rung;
+                *active_rung = eff_rung;
             }
             return &self.state;
         }
-        match open_cpal_stream(rung) {
-            Ok((live, sample_rate_hz, channels)) => {
+        match open_cpal_stream(eff_rung, self.output_mode) {
+            Ok((mut live, sample_rate_hz, channels)) => {
+                live.feed.set_budget_override(self.budget_override);
+                self.eval = live.feed.cap_eval().clone();
                 self.live = Some(live);
-                self.state = AudioHostState::Active { sample_rate_hz, channels, rung };
+                self.state = AudioHostState::Active { sample_rate_hz, channels, rung: eff_rung };
             }
             Err(reason) => {
                 self.live = None;
@@ -111,9 +218,12 @@ impl AudioHost {
     pub fn stop(&mut self) {
         self.live = None;
         self.state = AudioHostState::Off;
+        self.requested_quality = AudioQuality::Off;
+        self.budget_override = None;
+        self.refresh_eval();
     }
 
-    /// Feeds upcoming `1 024`-sample `R1` [`cav_audio::TickSnapshot`]s from `spec` and `view` to
+    /// Feeds upcoming `1 024`-sample [`cav_audio::TickSnapshot`]s from `spec` and `view` to
     /// the real-time audio worker. No-op when in `R0` (`Off`) or `Unavailable`.
     pub fn sync_frame(
         &mut self,
@@ -126,11 +236,44 @@ impl AudioHost {
     ) {
         if let Some(live) = self.live.as_mut() {
             live.feed.sync_frame(spec, generation, playhead, playing, speed, view);
+            self.eval = live.feed.cap_eval().clone();
         }
+    }
+
+    /// Builds a diagnostic listener/source/ray/probe overlay frame for `spec` at `(playhead, view)`.
+    #[must_use]
+    pub fn build_overlay_frame(
+        &self,
+        spec: &SceneSpec,
+        playhead: Time,
+        view: &ViewSpec,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioOverlayFrame {
+        if !include_rays && !include_probes {
+            return AudioOverlayFrame::default();
+        }
+        if let Some(live) = self.live.as_ref() {
+            let live_overlay = live.feed.build_overlay_frame(playhead, view, include_rays, include_probes);
+            if live_overlay.has_listener {
+                return live_overlay;
+            }
+        }
+        build_scene_audio_overlay(
+            spec,
+            playhead,
+            view,
+            self.eval.effective.rung(),
+            include_rays,
+            include_probes,
+        )
     }
 }
 
-fn open_cpal_stream(rung: QualityRung) -> Result<(LiveStream, u32, u16), String> {
+fn open_cpal_stream(
+    rung: QualityRung,
+    output_mode: AudioOutputMode,
+) -> Result<(LiveStream, u32, u16), String> {
     let host = cpal::default_host();
     let device =
         host.default_output_device().ok_or_else(|| "no default audio output device found".to_owned())?;
@@ -141,7 +284,7 @@ fn open_cpal_stream(rung: QualityRung) -> Result<(LiveStream, u32, u16), String>
     let channels = stream_config.channels;
     let sample_rate_hz = stream_config.sample_rate;
 
-    let (feed, worker) = new_live_audio_pair_with_rung(sample_rate_hz, channels, rung)?;
+    let (feed, worker) = new_live_audio_pair_with_mode(sample_rate_hz, channels, rung, output_mode)?;
     let stream = build_typed_stream(&device, stream_config, sample_format, worker)?;
     stream.play().map_err(|e| format!("starting audio stream failed: {e}"))?;
 

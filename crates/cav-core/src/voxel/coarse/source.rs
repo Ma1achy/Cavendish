@@ -237,15 +237,14 @@ impl CoarseSource for PieceSource<'_> {
 /// that reaches it holds all of it, or something else.
 #[must_use]
 pub fn probe_pieces(pieces: &[Piece<'_>], boxed: &Aabb) -> Probe {
-    let mut first = None;
     for piece in pieces {
         match piece.solid.cover(boxed) {
             Cover::Outside => {}
-            Cover::Inside if first.is_none() => return Probe::Full(piece.material),
-            _ => first = Some(piece.material),
+            Cover::Inside => return Probe::Full(piece.material),
+            Cover::Mixed => return Probe::Mixed,
         }
     }
-    if first.is_some() { Probe::Mixed } else { Probe::Empty }
+    Probe::Empty
 }
 
 #[derive(Clone, Copy)]
@@ -412,6 +411,7 @@ struct SampleWalk<'a> {
     near: &'a [Piece<'a>],
     col_caches: Vec<SampleColCache>,
     shared_groups: Vec<SharedSampleGrid>,
+    active_buf: Vec<usize>,
     brick: CoarseBrick,
     brick_lo: Vec3,
     cell: f64,
@@ -476,7 +476,7 @@ fn build_sample_block4(
 }
 
 impl SampleWalk<'_> {
-    fn visit(&mut self, active_indices: &[usize], corner: [usize; 3], lvl: u8) {
+    fn visit(&mut self, active_start: usize, active_len: usize, corner: [usize; 3], lvl: u8) {
         let side = 1usize << lvl;
         let lo = self.brick_lo + Vec3::new(corner[0] as f64, corner[1] as f64, corner[2] as f64) * self.cell;
         let s = side as f64 * self.cell;
@@ -487,8 +487,9 @@ impl SampleWalk<'_> {
             self.brick_lo.z + (corner[2] + side - 1) as f64 * self.cell + ((self.k - 1) as f64 + 0.5) * step;
         let z_pad = 4.0 * f64::EPSILON * (z_sample_lo.abs().max(z_sample_hi.abs()) + 1.0);
         let (sz_lo, sz_hi) = (z_sample_lo - z_pad, z_sample_hi + z_pad);
-        let mut active: Vec<usize> = Vec::with_capacity(active_indices.len());
-        for &idx in active_indices {
+        let out_start = self.active_buf.len();
+        for pos in active_start..active_start + active_len {
+            let idx = self.active_buf[pos];
             let piece = &self.near[idx];
             let cover = if lvl <= 2 {
                 let bx = corner[0] >> 2;
@@ -542,29 +543,29 @@ impl SampleWalk<'_> {
             match cover {
                 Cover::Outside => {}
                 Cover::Inside => {
-                    if active.is_empty() {
+                    if self.active_buf.len() == out_start {
                         let density = self.densities.get(usize::from(piece.material)).copied().unwrap_or(0.0);
                         let mass = self.cell_vol * density;
                         self.any = true;
                         for z in corner[2]..corner[2] + side {
+                            let z_base = super::SIDE * super::SIDE * z;
                             for y in corner[1]..corner[1] + side {
-                                for x in corner[0]..corner[0] + side {
-                                    let i = super::index([x, y, z]);
-                                    self.brick.fraction[i] = 1.0;
-                                    self.brick.material[i] = piece.material;
-                                    self.brick.mass[i] = mass;
-                                }
+                                let row = z_base + super::SIDE * y + corner[0];
+                                self.brick.fraction[row..row + side].fill(1.0);
+                                self.brick.material[row..row + side].fill(piece.material);
+                                self.brick.mass[row..row + side].fill(mass);
                             }
                         }
                         return;
                     }
-                    active.push(idx);
+                    self.active_buf.push(idx);
                     break;
                 }
-                Cover::Mixed => active.push(idx),
+                Cover::Mixed => self.active_buf.push(idx),
             }
         }
-        if active.is_empty() {
+        let out_len = self.active_buf.len() - out_start;
+        if out_len == 0 {
             return;
         }
         if lvl > 0 {
@@ -575,8 +576,9 @@ impl SampleWalk<'_> {
                     corner[1] + ((octant >> 1) & 1) * half,
                     corner[2] + ((octant >> 2) & 1) * half,
                 ];
-                self.visit(&active, child, lvl - 1);
+                self.visit(out_start, out_len, child, lvl - 1);
             }
+            self.active_buf.truncate(out_start);
             return;
         }
 
@@ -585,6 +587,48 @@ impl SampleWalk<'_> {
         let lx = corner[0] & 3;
         let ly = corner[1] & 3;
         let mut inside = 0u32;
+        if out_len == 1 {
+            let idx = self.active_buf[out_start];
+            let piece = &self.near[idx];
+            for b in 0..k {
+                let py = lo.y + (b as f64 + 0.5) * step;
+                let row_in_block = ly * k + b;
+                for a in 0..k {
+                    let px = lo.x + (a as f64 + 0.5) * step;
+                    for c in 0..k {
+                        let pz = lo.z + (c as f64 + 0.5) * step;
+                        let hit = match &self.col_caches[idx] {
+                            SampleColCache::None | SampleColCache::Unknown => {
+                                piece.solid.contains(Vec3::new(px, py, pz))
+                            }
+                            SampleColCache::Blocks(blocks) => match &blocks[b_idx] {
+                                Some(block) => {
+                                    let (bot, top) = block.cols_data[row_in_block * block.cols + lx * k + a];
+                                    pz >= bot && pz <= top
+                                }
+                                None => piece.solid.contains(Vec3::new(px, py, pz)),
+                            },
+                        };
+                        if hit {
+                            inside += 1;
+                        }
+                    }
+                }
+            }
+            self.active_buf.truncate(out_start);
+            if inside == 0 {
+                return;
+            }
+            let m = piece.material;
+            let f = f64::from(inside) / (k * k * k) as f64;
+            let density = self.densities.get(usize::from(m)).copied().unwrap_or(0.0);
+            let i = super::index(corner);
+            self.any = true;
+            self.brick.fraction[i] = f as f32;
+            self.brick.material[i] = m;
+            self.brick.mass[i] = f * self.cell_vol * density;
+            return;
+        }
         let mut tally = [0u32; 256];
         for b in 0..k {
             let py = lo.y + (b as f64 + 0.5) * step;
@@ -594,7 +638,8 @@ impl SampleWalk<'_> {
                 for c in 0..k {
                     let pz = lo.z + (c as f64 + 0.5) * step;
                     let p = Vec3::new(px, py, pz);
-                    for &idx in &active {
+                    for pos in out_start..out_start + out_len {
+                        let idx = self.active_buf[pos];
                         let piece = &self.near[idx];
                         let hit = match &self.col_caches[idx] {
                             SampleColCache::None | SampleColCache::Unknown => piece.solid.contains(p),
@@ -615,6 +660,7 @@ impl SampleWalk<'_> {
                 }
             }
         }
+        self.active_buf.truncate(out_start);
         if inside == 0 {
             return;
         }
@@ -653,12 +699,13 @@ pub fn sample_pieces(
     let k = exact_k.min(cap);
     let mut brick = CoarseBrick::empty(level, key);
     brick.exact = false;
-    let active_indices: Vec<usize> = (0..near.len()).collect();
+    let active_buf: Vec<usize> = (0..near.len()).collect();
     let col_caches = (0..near.len()).map(|_| SampleColCache::Unknown).collect();
     let mut walk = SampleWalk {
         near: &near,
         col_caches,
         shared_groups: Vec::new(),
+        active_buf,
         brick,
         brick_lo: boxed.lo,
         cell,
@@ -667,12 +714,13 @@ pub fn sample_pieces(
         k,
         any: false,
     };
-    walk.visit(&active_indices, [0, 0, 0], 5);
+    let n_near = near.len();
+    walk.visit(0, n_near, [0, 0, 0], 5);
     if !walk.any {
         return None;
     }
     let mut brick = walk.brick;
-    brick.compute_normals();
+    brick.compute_normals_in_place();
     brick.own_quadrics();
     brick.error = CoarseError {
         geometry: cell as f32,

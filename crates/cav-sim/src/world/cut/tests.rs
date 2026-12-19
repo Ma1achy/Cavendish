@@ -1176,6 +1176,14 @@ cav_validate::case! {
     },
 }
 
+#[test]
+fn greedy_budget_u64_max_does_not_oom() {
+    let source = Solid { top: 2, percent: 25, wire: None };
+    let view = pane(bricks(1.0, 1.0, 1.0));
+    let (drawn, cost) = greedy(&source, &view, view.tau_milli, Budget { cost: u64::MAX });
+    assert!(cost > 0 && !drawn.is_empty());
+}
+
 cav_validate::case! {
     test: validation_lt2_start_isotropy,
     name: "world.lt2_start_isotropy",

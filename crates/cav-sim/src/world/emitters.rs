@@ -34,7 +34,7 @@
 //! fluxes in fixed-point units ([`cav_core::voxel::emitter::FLUX_ONE`]); the pitch and the
 //! `π` of `Φ = π L A` are the evaluator's (TASK-S21-09).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -42,7 +42,8 @@ use cav_core::voxel::emitter::{
     Emission, EmitterError, EmitterSummary, Lobe, cell_centre, coarse_face_radiance, coarse_volume_radiance,
     face_centre,
 };
-use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, ChunkKey};
+use cav_core::voxel::morton::decode;
+use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, Chunk, ChunkKey};
 
 use super::World;
 use super::octree::{MAX_LEVEL, NodeKey, Octree};
@@ -474,6 +475,33 @@ fn summaries(
     found.into_iter().map(|(_, r)| r).collect()
 }
 
+#[derive(Default)]
+struct EmitterCache {
+    map: HashMap<ChunkKey, Option<Arc<Vec<u8>>>>,
+    order: VecDeque<ChunkKey>,
+}
+
+impl EmitterCache {
+    fn get(&self, key: &ChunkKey) -> Option<&Option<Arc<Vec<u8>>>> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: ChunkKey, val: Option<Arc<Vec<u8>>>) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(key) {
+            e.insert(val);
+            self.order.push_back(key);
+            while self.map.len() > CACHED_CHUNKS {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                } else {
+                    self.map.clear();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The world's chunks as an [`EmitterField`]: a cell glows when its world material has an entry in
 /// `by_material`, and is solid when its chunk holds any matter in it. The materials' glow
 /// (`MaterialSpec.glow`, TASK-S21-07) is turned into [`Emission`]s by the caller, by world material
@@ -483,11 +511,11 @@ pub struct WorldEmitters<'a> {
     by_material: Vec<Option<Emission>>,
     /// Occupancy of recently read chunks (a byte a cell, 0 empty): a cache only; the answers do not
     /// depend on it.
-    cache: Mutex<BTreeMap<ChunkKey, Arc<Vec<u8>>>>,
+    cache: Mutex<EmitterCache>,
 }
 
 /// How many chunks' occupancy [`WorldEmitters`] keeps (32 KiB each).
-const CACHED_CHUNKS: usize = 256;
+const CACHED_CHUNKS: usize = 512;
 
 /// Converts [`World::glow`](super::World::glow) rows (`[r, g, b, kind]`, where `kind` is `0` for
 /// none, `1` for surface and `2` for volume) into an [`Emission`] table indexed by world material.
@@ -505,12 +533,33 @@ pub fn emission_palette(glow: &[[f32; 4]]) -> Vec<Option<Emission>> {
         .collect()
 }
 
+fn expand_chunk_occupancy(chunk: &Chunk) -> Vec<u8> {
+    let side_i = CHUNK_SIDE as usize;
+    let mut out = vec![0u8; CHUNK_CELLS];
+    for leaf in &chunk.tree.leaves {
+        if leaf.count == 0 {
+            continue;
+        }
+        let val = chunk.material(leaf).saturating_add(1);
+        let [cx, cy, cz] = decode(leaf.key).map(|v| v as usize);
+        let side = 1usize << leaf.level;
+        for z in cz..cz + side {
+            let z_base = side_i * side_i * z;
+            for y in cy..cy + side {
+                let row = z_base + side_i * y + cx;
+                out[row..row + side].fill(val);
+            }
+        }
+    }
+    out
+}
+
 impl<'a> WorldEmitters<'a> {
     /// The emitters of `world`, `by_material[i]` the emission of world material `i` (`None`: does
     /// not glow; a material past the end does not glow).
     #[must_use]
     pub fn new(world: &'a World, by_material: Vec<Option<Emission>>) -> Self {
-        Self { world, by_material, cache: Mutex::new(BTreeMap::new()) }
+        Self { world, by_material, cache: Mutex::new(EmitterCache::default()) }
     }
 
     /// Builds an [`EmitterField`] directly from `world.glow` (`MaterialSpec::glow`).
@@ -519,35 +568,23 @@ impl<'a> WorldEmitters<'a> {
         Self::new(world, emission_palette(&world.glow))
     }
 
-    /// Chunk `key`'s occupancy: 0 empty, else the world material plus one.
-    fn occupancy(&self, key: ChunkKey) -> Result<Arc<Vec<u8>>, String> {
+    /// Chunk `key`'s occupancy: `None` empty, else the world material plus one per cell.
+    fn occupancy(&self, key: ChunkKey) -> Result<Option<Arc<Vec<u8>>>, String> {
         if let Some(hit) = self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-            return Ok(Arc::clone(hit));
+            return Ok(hit.clone());
         }
-        let made = match self.world.chunk(key)? {
-            None => vec![0u8; CHUNK_CELLS],
-            Some(chunk) => {
-                let (counts, materials) = chunk.expand();
-                counts
-                    .iter()
-                    .zip(&materials)
-                    .map(|(&n, &m)| if n > 0 { m.saturating_add(1) } else { 0 })
-                    .collect()
-            }
-        };
-        let made = Arc::new(made);
+        let made = self.world.chunk(key)?.map(|chunk| Arc::new(expand_chunk_occupancy(&chunk)));
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= CACHED_CHUNKS {
-            cache.clear();
-        }
-        cache.insert(key, Arc::clone(&made));
+        cache.insert(key, made.clone());
         Ok(made)
     }
 }
 
 impl EmitterField for WorldEmitters<'_> {
     fn emitters_in(&self, key: ChunkKey) -> Result<Vec<EmittingCell>, String> {
-        let occupancy = self.occupancy(key)?;
+        let Some(occupancy) = self.occupancy(key)? else {
+            return Ok(Vec::new());
+        };
         let base = key.to_array().map(|k| k * SIDE);
         let mut out = Vec::new();
         for (i, &m) in occupancy.iter().enumerate() {
@@ -563,8 +600,10 @@ impl EmitterField for WorldEmitters<'_> {
 
     fn solid(&self, cell: [i64; 3]) -> Result<bool, String> {
         let key = chunk_of(cell);
+        let Some(occupancy) = self.occupancy(key)? else {
+            return Ok(false);
+        };
         let local = [0, 1, 2].map(|a| cell[a].rem_euclid(SIDE) as usize);
-        let occupancy = self.occupancy(key)?;
         Ok(occupancy[local[0] | local[1] << 5 | local[2] << 10] != 0)
     }
 }

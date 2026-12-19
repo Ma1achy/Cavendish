@@ -659,7 +659,9 @@ fn mcp_face(id: &str) -> Option<(&'static str, Value)> {
         | "overlay.leaf_bounds"
         | "overlay.octree_depth"
         | "overlay.bands"
-        | "overlay.cache" => ("debug_view", json!({ "id": id, "state": "on" })),
+        | "overlay.cache"
+        | "overlay.audio_rays"
+        | "overlay.audio_probes" => ("debug_view", json!({ "id": id, "state": "on" })),
         "counters.cache" | "counters.stream" | "counters.read" => ("profile_counters", json!({ "set": id })),
         "profile.start" => ("profile_start", json!({ "level": "counters" })),
         "profile.stop" => ("profile_stop", json!({})),

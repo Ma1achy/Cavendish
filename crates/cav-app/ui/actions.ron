@@ -128,6 +128,8 @@
         (id: "overlay-level", label: "read levels", menu: "View/Overlay", line: "overlay level", needs: World, about: "the world tinted by level; a tower's view outlines its blocks below the chunk"),
         (id: "overlay-tower", label: "read by tower", menu: "View/Overlay", line: "overlay tower", needs: World, about: "a tower's view's nodes outlined by the tower that set their level"),
         (id: "overlay-ledger", label: "share of ledger", menu: "View/Overlay", line: "overlay ledger", needs: World, about: "a tower's view's nodes outlined by their share of its ledger"),
+        (id: "overlay-audio-rays", label: "audio rays", menu: "View/Overlay", line: "overlay audio-rays", about: "direct, diffraction, and reflection acoustic rays between listener and active sources"),
+        (id: "overlay-audio-probes", label: "audio probes", menu: "View/Overlay", line: "overlay audio-probes", about: "reverberation probe grid cells coloured by mid-band T60"),
         (id: "lod-view-camera", label: "camera", menu: "View/World LOD", line: "lod-view camera", needs: World, about: "draw the world at the levels the camera wants"),
         (id: "lod-view-tower-1", label: "tower 1's read", menu: "View/World LOD", line: "lod-view tower 1", needs: World, about: "draw the world at the levels tower 1 reads it at (its cut)"),
         (id: "lod-view-towers", label: "all towers' reads", menu: "View/World LOD", line: "lod-view towers all", needs: World, about: "draw the world at the finest level any tower reads it at"),
@@ -181,6 +183,13 @@
         (id: "speed-5", label: "5×", menu: "Scene/Speed", line: "speed 5", about: "play at five times the clock's rate"),
         (id: "speed-10", label: "10×", menu: "Scene/Speed", line: "speed 10", about: "play at ten times the clock's rate"),
         (id: "run", label: "Compute again", menu: "Scene", line: "run", rule: true, about: "compute the signal again from nothing"),
+        (id: "audio-off", label: "off (R0)", menu: "Scene/Audio", line: "audio off", about: "stop live audio output (R0)"),
+        (id: "audio-panning", label: "panning (R1)", menu: "Scene/Audio", line: "audio panning", about: "enable R1 direct sound and panning"),
+        (id: "audio-occlusion", label: "occlusion (R2)", menu: "Scene/Audio", line: "audio occlusion", about: "enable R2 voxel occlusion and Fresnel diffraction"),
+        (id: "audio-reverb", label: "reverb (R3)", menu: "Scene/Audio", line: "audio reverb", about: "enable R3 probe-field reverberation and 256-ray echoes"),
+        (id: "audio-full", label: "full (R4, native)", menu: "Scene/Audio", line: "audio full", about: "enable R4 full traced propagation on desktop"),
+        (id: "audio-headphones", label: "Headphones", menu: "Scene/Audio", line: "audio headphones", rule: true, about: "spatialise live audio for headphones (Woodworth ITD / HRTF)"),
+        (id: "audio-speakers", label: "Speakers", menu: "Scene/Audio", line: "audio speakers", about: "spatialise live audio for stereo speakers (equal-power / FOA)"),
 
         // Array
         (id: "select-tower-1", label: "tower 1", menu: "Array/Select tower", line: "select tower 1", scope: "viewport", keys: ["1"], needs: Tower(1), about: "select tower 1"),

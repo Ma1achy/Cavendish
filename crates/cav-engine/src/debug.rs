@@ -59,6 +59,10 @@ pub enum ViewField {
     Bands,
     /// `Overlay::world = Octree`: the kept octree's nodes by level.
     WorldOctree,
+    /// `Overlay::audio_rays`: listener, sources, and acoustic propagation rays (`TASK-S31-11`).
+    AudioRays,
+    /// `Overlay::audio_probes`: world-snapped acoustic reverberation probes (`TASK-S31-11`).
+    AudioProbes,
 }
 
 impl ViewField {
@@ -71,6 +75,8 @@ impl ViewField {
             Self::Leaves => overlay.leaves,
             Self::TreeDepth => overlay.tree.is_some(),
             Self::Bands => overlay.bands,
+            Self::AudioRays => overlay.audio_rays,
+            Self::AudioProbes => overlay.audio_probes,
         }
     }
 
@@ -93,6 +99,8 @@ impl ViewField {
                 overlay.tree = if on { Some(overlay.tree.unwrap_or_default()) } else { None };
             }
             Self::Bands => overlay.bands = on,
+            Self::AudioRays => overlay.audio_rays = on,
+            Self::AudioProbes => overlay.audio_probes = on,
         }
         overlay
     }

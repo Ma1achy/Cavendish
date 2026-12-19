@@ -1795,6 +1795,113 @@ pub fn with_lod(
     b.out
 }
 
+/// Appends listener, source, ray, and reverberation-probe debug overlay lines onto `things`
+/// (`TASK-S31-11`). When both `show_rays` and `show_probes` are `false`, or `audio` is `None`,
+/// returns `things` untouched with zero added lines.
+#[must_use]
+pub fn with_audio_overlay(
+    mut things: Drawables,
+    audio: Option<&cav_sim::AudioOverlayFrame>,
+    origin: Vec3,
+    style: DrawStyle,
+    show_rays: bool,
+    show_probes: bool,
+) -> Drawables {
+    if !show_rays && !show_probes {
+        return things;
+    }
+    let Some(audio) = audio else {
+        return things;
+    };
+    let dark = style != DrawStyle::Paper;
+    let mut b = Builder { origin, out: std::mem::take(&mut things), turn: None };
+    let mut added = false;
+
+    if audio.has_listener {
+        let lp = Vec3::from_array(audio.listener_pos);
+        let fwd = Vec3::from_array(audio.listener_forward);
+        let right = Vec3::from_array(audio.listener_right);
+        let up = right.cross(fwd).normalised();
+        let head_colour = linear(if dark { 0xf5_f5f5 } else { 0x1b_1917 }, 1.0);
+        let fwd_colour = linear(0x46_d17a, 1.0);
+        let right_colour = linear(0xf0_962e, 1.0);
+        let left_colour = linear(0x3d_9bff, 1.0);
+        b.line(lp - up * 0.22, lp + up * 0.22, 2.0, head_colour);
+        b.line(lp, lp + fwd * 0.55, 2.4, fwd_colour);
+        b.line(lp, lp + right * 0.30, 2.2, right_colour);
+        b.line(lp, lp - right * 0.30, 2.2, left_colour);
+        added = true;
+    }
+
+    if show_rays {
+        for src in audio.sources.iter().take(cav_sim::MAX_SCENE_EMITTERS) {
+            let sp = Vec3::from_array(src.position);
+            let hex = if src.culled {
+                0x6a_6a6a
+            } else if src.occluded {
+                0xf0_962e
+            } else {
+                0x46_d17a
+            };
+            let colour = linear(hex, 1.0);
+            let r = 0.20;
+            let px = Vec3::new(r, 0.0, 0.0);
+            let py = Vec3::new(0.0, r, 0.0);
+            let pz = Vec3::new(0.0, 0.0, r);
+            for (a, c) in [
+                (sp + px, sp + py),
+                (sp + py, sp - px),
+                (sp - px, sp - py),
+                (sp - py, sp + px),
+                (sp + pz, sp + px),
+                (sp + pz, sp - px),
+                (sp + pz, sp + py),
+                (sp + pz, sp - py),
+                (sp - pz, sp + px),
+                (sp - pz, sp - px),
+                (sp - pz, sp + py),
+                (sp - pz, sp - py),
+            ] {
+                b.line(a, c, 1.8, colour);
+            }
+            added = true;
+        }
+
+        for ray in audio.rays.iter().take(cav_sim::MAX_AUDIO_OVERLAY_RAYS) {
+            let (hex, width) = match ray.kind {
+                cav_sim::AudioRayKind::DirectClear => (0x46_d17a, 1.8),
+                cav_sim::AudioRayKind::DirectOccluded => (0xe0_5252, 1.8),
+                cav_sim::AudioRayKind::Diffraction => (0xf5_c542, 1.8),
+                cav_sim::AudioRayKind::EchoReflection => (0x56_b4e9, 1.4),
+                cav_sim::AudioRayKind::EchoFanHit => (0x3a_8f8f, 1.0),
+            };
+            b.line(Vec3::from_array(ray.start), Vec3::from_array(ray.end), width, linear(hex, 1.0));
+            added = true;
+        }
+    }
+
+    if show_probes {
+        for probe in audio.probes.iter().take(cav_sim::MAX_AUDIO_OVERLAY_PROBES) {
+            let p = Vec3::from_array(probe.position);
+            let half = 0.12 * probe.cell_size_m.clamp(0.25, 4.0);
+            let colour = if probe.in_solid {
+                linear(0x55_5555, 0.7)
+            } else {
+                let rgb = crate::colour::of_value(probe.t60_mid_s.clamp(0.0, 4.0), (0.0, 4.0), false, dark);
+                linear((u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]), 1.0)
+            };
+            let d = Vec3::new(half, half, half);
+            b.box_edges(p - d, p + d, 1.2, colour);
+            added = true;
+        }
+    }
+
+    if added {
+        b.end_part(Part::Overlay);
+    }
+    b.out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2935,5 +3042,60 @@ mod tests {
         assert_eq!(cache.stats().entries, before.entries);
         assert_eq!(cache.stats().bytes, before.bytes);
         assert!(cache.get(&make_key(20)).is_some());
+    }
+
+    #[test]
+    fn audio_overlay_draws_listener_sources_rays_and_probes_and_nothing_when_off() {
+        let scene = SceneSpec::room();
+        let base = drawables_at(&scene, DrawStyle::Shaded, None, Vec3::ZERO, 0.0);
+        let overlay = cav_sim::AudioOverlayFrame {
+            has_listener: true,
+            listener_pos: [0.0, 0.0, 1.5],
+            listener_forward: [0.0, 1.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            sources: vec![cav_sim::AudioSourceMarker {
+                position: [2.0, 3.0, 1.5],
+                culled: false,
+                occluded: true,
+                power_watts: 0.02,
+            }],
+            rays: vec![
+                cav_sim::AudioRayOverlay {
+                    start: [2.0, 3.0, 1.5],
+                    end: [0.0, 0.0, 1.5],
+                    kind: cav_sim::AudioRayKind::DirectOccluded,
+                },
+                cav_sim::AudioRayOverlay {
+                    start: [2.0, 3.0, 1.5],
+                    end: [1.0, 1.5, 2.5],
+                    kind: cav_sim::AudioRayKind::Diffraction,
+                },
+            ],
+            probes: vec![cav_sim::AudioProbeOverlay {
+                position: [0.0, 0.0, 1.0],
+                cell_size_m: 2.0,
+                t60_mid_s: 1.2,
+                in_solid: false,
+            }],
+        };
+
+        // Control: when both audio_rays and audio_probes are off, zero lines are added.
+        let untouched =
+            with_audio_overlay(base.clone(), Some(&overlay), Vec3::ZERO, DrawStyle::Shaded, false, false);
+        assert_eq!(untouched, base);
+
+        let with_rays =
+            with_audio_overlay(base.clone(), Some(&overlay), Vec3::ZERO, DrawStyle::Shaded, true, false);
+        // 4 listener lines + 12 source diamond edges + 2 rays = 18 lines.
+        assert_eq!(with_rays.lines.len(), base.lines.len() + 18);
+
+        let with_probes =
+            with_audio_overlay(base.clone(), Some(&overlay), Vec3::ZERO, DrawStyle::Shaded, false, true);
+        // 4 listener lines + 12 probe box edges = 16 lines.
+        assert_eq!(with_probes.lines.len(), base.lines.len() + 16);
+
+        let with_both =
+            with_audio_overlay(base.clone(), Some(&overlay), Vec3::ZERO, DrawStyle::Shaded, true, true);
+        assert_eq!(with_both.lines.len(), base.lines.len() + 30);
     }
 }

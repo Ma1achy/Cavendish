@@ -47,6 +47,20 @@
             line: "debug show overlay.cache on",
         ),
         (
+            id: "overlay.audio_rays",
+            label: "audio rays",
+            about: "listener, sound sources, direct, occluded, diffracted and echo acoustic rays",
+            kind: View(AudioRays),
+            line: "debug show overlay.audio_rays on",
+        ),
+        (
+            id: "overlay.audio_probes",
+            label: "audio probes",
+            about: "world-snapped acoustic reverberation probes coloured by T60",
+            kind: View(AudioProbes),
+            line: "debug show overlay.audio_probes on",
+        ),
+        (
             id: "counters.cache",
             label: "cache hit rates",
             about: "region-cache hits and misses, bytes read and written, the world store's bytes",

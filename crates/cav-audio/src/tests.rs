@@ -21,20 +21,21 @@ use cav_core::voxel::{Aabb, Grid, voxelise};
 use crate::source_tree::*;
 use crate::{
     AIR_DENSITY_KG_M3, AUDIO_STATUS_BYTES, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium,
-    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, AudioWireMessage,
-    AudioWireStatus, BAND_NOISE_TABLE_LEN, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
-    BinauralSpatialiser, BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES,
-    ContactImpactSpec, ControlTick, DEFAULT_ECHO_TAPS, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
-    DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind,
-    DelayLine, DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
-    EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, FDN_LINES,
-    FdnConfig, FdnReverb, FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation,
-    HrtfLicence, HrtfSet, HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG,
-    KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent,
-    MAX_AMBISONIC_CHANNELS, MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS,
-    MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS,
-    MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN,
-    MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
+    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioCaps, AudioDebugRayKind, AudioError, AudioEvent,
+    AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage, AudioWireStatus,
+    BAND_NOISE_TABLE_LEN, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
+    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ContactImpactSpec, ControlTick,
+    DEFAULT_ECHO_TAPS, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT,
+    DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine,
+    DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ,
+    EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, FDN_LINES, FdnConfig, FdnReverb,
+    FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet,
+    HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB,
+    KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS,
+    MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES,
+    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
+    MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
+    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
     PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, PowerNormControl, ProbeField, ProbeFieldConfig,
     ProbeTraceConfig, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams,
     SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA,
@@ -43,10 +44,10 @@ use crate::{
     TonePartial, VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M, WindNoiseSpec,
     WorkletAudioEngine, band_fresnel_diffraction_gains, decode_message, decode_status, default_hrtf_set,
     encode_cavhrtf_bytes, encode_message, encode_status, estimate_hrir_pair_ild_db,
-    estimate_hrir_pair_itd_us, fibonacci_sphere_direction, fresnel_diffraction_f, fresnel_knife_edge_loss_db,
-    fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db, listener_basis,
-    listener_pose_from_camera_basis, measure_octave_band_powers, portable_asin, schroeder_t20_x3,
-    sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
+    estimate_hrir_pair_itd_us, evaluate_audio_budget, fibonacci_sphere_direction, fresnel_diffraction_f,
+    fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db,
+    listener_basis, listener_pose_from_camera_basis, measure_octave_band_powers, portable_asin,
+    schroeder_t20_x3, sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
     spherical_direction, trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction,
     trace_probe, trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity,
     verify_byte_identity_with_hrtf, woodworth_itd_seconds,
@@ -7494,4 +7495,262 @@ fn cc0_sample_manifest_and_registry_enforce_licence_and_determinism() {
         reg.register_mono_buffer("vehicle/horn", vec![0.0; 10]),
         Err(SampleManifestError::InvalidAudioFormat { .. })
     ));
+}
+
+#[test]
+fn audio_quality_ladder_caps_over_budget_badges_and_controls() {
+    // Every rung maps 1-to-1 with QualityRung and parses both quality names and R-codes.
+    let expected = [
+        (AudioQuality::Off, QualityRung::R0, "off", "R0"),
+        (AudioQuality::Panning, QualityRung::R1, "panning", "R1"),
+        (AudioQuality::Occlusion, QualityRung::R2, "occlusion", "R2"),
+        (AudioQuality::Reverb, QualityRung::R3, "reverb", "R3"),
+        (AudioQuality::Full, QualityRung::R4, "full", "R4"),
+    ];
+    for (i, &(q, r, name, code)) in expected.iter().enumerate() {
+        assert_eq!(AudioQuality::ALL[i], q);
+        assert_eq!(q.rung(), r);
+        assert_eq!(AudioQuality::from_rung(r), q);
+        assert_eq!(q.name(), name);
+        assert_eq!(q.rung_code(), code);
+        assert_eq!(AudioQuality::parse(name), Some(q));
+        assert_eq!(AudioQuality::parse(code), Some(q));
+    }
+    assert_eq!(AudioQuality::Full.step_down(), AudioQuality::Reverb);
+    assert_eq!(AudioQuality::Reverb.step_down(), AudioQuality::Occlusion);
+    assert_eq!(AudioQuality::Occlusion.step_down(), AudioQuality::Panning);
+    assert_eq!(AudioQuality::Panning.step_down(), AudioQuality::Off);
+    assert_eq!(AudioQuality::Off.step_down(), AudioQuality::Off);
+
+    let desktop = AudioCaps::desktop();
+    let web = AudioCaps::web();
+    assert_eq!(desktop.max_rung, AudioQuality::Full);
+    assert_eq!(web.max_rung, AudioQuality::Reverb);
+
+    // Clean within-budget runs across R0..R4 on desktop emit clean badges with no cap/overrun.
+    for q in AudioQuality::ALL {
+        let budget = desktop.for_rung(q);
+        let obs = AudioObservation {
+            source_count: budget.max_sources,
+            hrtf_path_count: budget.max_hrtf_paths,
+            probe_count: budget.max_probes,
+            tick_ms: budget.tick_budget_ms * 0.5,
+            quantum_ms: budget.quantum_budget_ms * 0.5,
+            gpu_ms: 0.0,
+            late_ticks: 0,
+        };
+        let eval = evaluate_audio_budget(q, AudioOutputMode::Headphones, &desktop, &obs);
+        assert_eq!(eval.effective, q);
+        assert!(!eval.capped, "{q:?}: {eval:?}");
+        assert!(!eval.over_budget, "{q:?}: {eval:?}");
+        assert!(eval.reasons.is_empty());
+        assert!(!eval.badge.contains("capped"));
+        assert!(!eval.badge.contains("over budget"));
+        if q == AudioQuality::Off {
+            assert_eq!(eval.header_badge, None);
+            assert_eq!(eval.badge, "audio: off (R0)");
+        } else {
+            assert_eq!(eval.header_badge.as_deref(), Some(eval.badge.as_str()));
+            assert!(eval.badge.contains(q.name()) && eval.badge.contains(q.rung_code()));
+        }
+    }
+
+    // Web caps: Occlusion -> 16 sources, Reverb -> 16 sources / 4 HRTF / 50 probes, Full -> Reverb.
+    let web_full = evaluate_audio_budget(
+        AudioQuality::Full,
+        AudioOutputMode::Headphones,
+        &web,
+        &AudioObservation {
+            source_count: 16,
+            hrtf_path_count: 4,
+            probe_count: 50,
+            tick_ms: 2.0,
+            quantum_ms: 1.0,
+            gpu_ms: 0.0,
+            late_ticks: 0,
+        },
+    );
+    assert_eq!(web_full.effective, AudioQuality::Reverb);
+    assert!(web_full.capped);
+    assert!(!web_full.over_budget);
+    assert!(web_full.badge.contains("capped (web R4 -> R3)"), "{}", web_full.badge);
+
+    // Paired failing controls: exceeding source cap, HRTF cap, probe cap, tick budget, quantum
+    // budget, late ticks, or GPU budget MUST trigger the cap / over-budget badge.
+    let over_sources = evaluate_audio_budget(
+        AudioQuality::Occlusion,
+        AudioOutputMode::Headphones,
+        &desktop,
+        &AudioObservation { source_count: 40, ..AudioObservation::default() },
+    );
+    assert!(over_sources.capped);
+    assert!(over_sources.badge.contains("capped (sources 40 -> 32)"), "{}", over_sources.badge);
+
+    let over_tick = evaluate_audio_budget(
+        AudioQuality::Reverb,
+        AudioOutputMode::Speakers,
+        &desktop,
+        &AudioObservation { tick_ms: 14.25, ..AudioObservation::default() },
+    );
+    assert!(over_tick.over_budget);
+    assert!(over_tick.badge.contains("over budget (tick 14.25 ms > 10.00 ms)"), "{}", over_tick.badge);
+
+    let over_quantum = evaluate_audio_budget(
+        AudioQuality::Reverb,
+        AudioOutputMode::Headphones,
+        &web,
+        &AudioObservation { quantum_ms: 3.10, ..AudioObservation::default() },
+    );
+    assert!(over_quantum.over_budget);
+    assert!(over_quantum.badge.contains("over budget (quantum 3.10 ms >"), "{}", over_quantum.badge);
+
+    let over_late = evaluate_audio_budget(
+        AudioQuality::Panning,
+        AudioOutputMode::Headphones,
+        &desktop,
+        &AudioObservation { late_ticks: 2, ..AudioObservation::default() },
+    );
+    assert!(over_late.over_budget);
+    assert!(over_late.badge.contains("over budget (late ticks 2)"), "{}", over_late.badge);
+
+    let over_gpu = evaluate_audio_budget(
+        AudioQuality::Off,
+        AudioOutputMode::Headphones,
+        &desktop,
+        &AudioObservation { gpu_ms: 0.5, ..AudioObservation::default() },
+    );
+    assert!(over_gpu.over_budget);
+    assert!(over_gpu.header_badge.is_some());
+    assert!(over_gpu.badge.contains("over budget (gpu 0.50 ms > 0.00 ms)"), "{}", over_gpu.badge);
+}
+
+#[test]
+fn output_mode_headphones_vs_speakers_and_debug_overlay_extraction_hold() {
+    assert_eq!(AudioOutputMode::parse("Headphones"), Some(AudioOutputMode::Headphones));
+    assert_eq!(AudioOutputMode::parse("Speakers"), Some(AudioOutputMode::Speakers));
+    assert_eq!(AudioOutputMode::parse("unknown"), None);
+
+    // Lateral source at (3.0, 4.0, 0.0) relative to listener at origin facing +Y (right = +X).
+    let src = SoundSource::tone(
+        SourceId(1),
+        SourceAttachment::World(Pose::at(Vec3::new(3.0, 4.0, 0.0))),
+        440.0,
+        0.02,
+    )
+    .unwrap();
+    let clock = SampleClock::default_48k();
+    let listener = Pose::at(Vec3::ZERO);
+
+    let cfg_hp = DirectConfig { rung: QualityRung::R1, ..DirectConfig::default() }
+        .with_output_mode(AudioOutputMode::Headphones);
+    let cfg_spk = DirectConfig { rung: QualityRung::R1, ..DirectConfig::default() }
+        .with_output_mode(AudioOutputMode::Speakers);
+    assert_eq!(cfg_hp.spatial_mode, SpatialMode::WoodworthHeadShadow);
+    assert_eq!(cfg_spk.spatial_mode, SpatialMode::EqualPower);
+    assert_eq!(
+        AudioOutputMode::Headphones.spatial_mode_for(QualityRung::R3, SAMPLE_RATE_HZ),
+        SpatialMode::Hrtf(HrtfInterpolation::Nearest)
+    );
+    assert_eq!(
+        AudioOutputMode::Headphones.spatial_mode_for(QualityRung::R4, SAMPLE_RATE_HZ),
+        SpatialMode::Hrtf(HrtfInterpolation::TimeAligned)
+    );
+    assert_eq!(AudioOutputMode::Speakers.diffuse_order_for(QualityRung::R3), None);
+    assert_eq!(AudioOutputMode::Headphones.diffuse_order_for(QualityRung::R3), Some(AmbisonicOrder::Order1));
+
+    let m_hp = DirectModel::try_new(cfg_hp).unwrap();
+    let m_spk = DirectModel::try_new(cfg_spk).unwrap();
+    let snap_hp = m_hp.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| listener,
+        |s, _| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let snap_spk = m_spk.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| listener,
+        |s, _| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+
+    let bin_hp = snap_hp.sources[0].binaural.as_ref().unwrap();
+    let bin_spk = snap_spk.sources[0].binaural.as_ref().unwrap();
+    let itd_hp = (bin_hp.left_delay_knots[0].0 - bin_hp.right_delay_knots[0].0).abs();
+    let itd_spk = (bin_spk.left_delay_knots[0].0 - bin_spk.right_delay_knots[0].0).abs();
+    assert!(itd_hp > 1.0, "Headphones lateral source must carry Woodworth ITD (> 1 sample), got {itd_hp}");
+    assert_eq!(itd_spk, 0.0, "Speakers mode must have zero ITD");
+    let l2_r2 = bin_spk.left_shelf_gains[0] * bin_spk.left_shelf_gains[0]
+        + bin_spk.right_shelf_gains[0] * bin_spk.right_shelf_gains[0];
+    assert!((l2_r2 - 1.0).abs() <= 1.0e-12, "Speakers equal-power L^2 + R^2 must be 1.0, got {l2_r2}");
+
+    let pcm_hp =
+        AudioRenderer::render_offline(vec![src.clone()], vec![snap_hp], 1_024, cfg_hp.render_config())
+            .unwrap()
+            .to_wav_pcm24_bytes();
+    let pcm_spk =
+        AudioRenderer::render_offline(vec![src.clone()], vec![snap_spk], 1_024, cfg_spk.render_config())
+            .unwrap()
+            .to_wav_pcm24_bytes();
+    assert_ne!(pcm_hp, pcm_spk, "Headphones and Speakers outputs must differ for lateral source");
+
+    // Debug overlay extraction on a walled room with a probe field: rays + probes populated when
+    // enabled, empty when disabled (control).
+    let aworld =
+        build_closed_room_world([6.0, 6.0, 4.0], 0.5, 0.2, 0.2, Some(([2.0, 2.5, 0.0], [4.0, 3.5, 3.0])));
+    let mut model = DirectModel::try_with_world(
+        DirectConfig { rung: QualityRung::R3, ..DirectConfig::default() },
+        Arc::clone(&aworld),
+    )
+    .unwrap();
+    model.build_probe_field(&Aabb::new(Vec3::new(1.0, 1.0, 0.5), Vec3::new(5.0, 5.0, 2.5)), 1).unwrap();
+
+    let occluded_src = SoundSource::tone(
+        SourceId(2),
+        SourceAttachment::World(Pose::at(Vec3::new(3.0, 1.0, 1.5))),
+        500.0,
+        0.02,
+    )
+    .unwrap();
+    let listener_in_room = Pose::at(Vec3::new(3.0, 5.0, 1.5));
+    let empty_overlay = model.build_debug_overlay(
+        std::slice::from_ref(&occluded_src),
+        listener_in_room,
+        |s| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+        |_| Pose::at(Vec3::ZERO),
+        false,
+        false,
+    );
+    assert!(empty_overlay.rays.is_empty());
+    assert!(empty_overlay.probes.is_empty());
+    assert!(empty_overlay.sources.is_empty());
+
+    let full_overlay = model.build_debug_overlay(
+        std::slice::from_ref(&occluded_src),
+        listener_in_room,
+        |s| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+        |_| Pose::at(Vec3::ZERO),
+        true,
+        true,
+    );
+    assert_eq!(full_overlay.sources.len(), 1);
+    assert!(full_overlay.sources[0].occluded);
+    assert!(full_overlay.rays.iter().any(|r| r.kind == AudioDebugRayKind::DirectOccluded));
+    assert!(full_overlay.rays.iter().any(|r| r.kind == AudioDebugRayKind::Diffraction));
+    assert!(full_overlay.rays.iter().any(|r| r.kind == AudioDebugRayKind::EchoFanHit));
+    assert!(!full_overlay.probes.is_empty());
+    assert!(full_overlay.probes.iter().all(|p| p.t60_mid_s.is_finite() && p.cell_size_m > 0.0));
 }
