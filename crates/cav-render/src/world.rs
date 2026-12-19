@@ -4687,7 +4687,7 @@ impl WorldGpu {
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
-            params.epsilon = 0.25;
+            params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
@@ -4697,6 +4697,7 @@ impl WorldGpu {
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
+            vol.set_fast_partial_vis(true);
             vol.set_ray_cap(Some(200_000));
             vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
@@ -4743,29 +4744,30 @@ impl WorldGpu {
                 light_cell_is_solid(&snapshot, &mut last_chunk.borrow_mut(), level, cell)
             };
             if complete {
-                // Temporarily lift interactive ray/time caps during blocking `complete` fills so
-                // slow/software GPUs or emitter-rich towns do not collapse to 4 cells/submit;
-                // `MAX_SUBMISSION_WORK` and the 1,024 cells/submit budget still prevent TDR.
+                // Temporarily lift interactive ray/time caps and RayCap probe/ceiling guards
+                // during blocking `complete` fills so emitter-rich towns drain in ~384 batches
+                // of 2,048 cells instead of 3,500+ serial wait_idle round-trips.
                 active.volume.set_ray_cap(None);
                 active.volume.set_time_cap(None);
+                active.volume.set_guards(false);
                 let _ = gpu.checked(|| {
                     for _ in 0..200_000 {
                         let mut encoder =
                             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("auto light volume"),
                             });
-                        // Keep each GPU compute submit small (<= 1,024 cells) so shadowed
-                        // emitter-rich worlds never trigger Windows' 2 s GPU TDR timeout.
-                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 1_024, &solid);
+                        // Keep each GPU compute submit <= 2,048 cells so even all-air batches
+                        // above dense emitter-rich towns stay well under Windows' 2 s TDR timeout.
+                        let fills = active.volume.update(gpu, &mut encoder, target_rel, 2_048, &solid);
                         if fills.is_empty() {
                             break;
                         }
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
                         let _ = gpu.wait_idle();
-                        let _ = active.volume.drain_stats(gpu);
                     }
                 });
+                active.volume.set_guards(true);
                 active.volume.set_ray_cap(Some(200_000));
                 active.volume.set_time_cap(Some(40.0));
             } else {
