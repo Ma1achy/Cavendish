@@ -366,10 +366,8 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
         .iter()
         .map(|b| {
             b.shape.as_ref().map(|s| {
-                let clipped = cav_sim::ShapeSpec {
-                    representation: cav_sim::Representation::Fill,
-                    ..s.clone()
-                };
+                let clipped =
+                    cav_sim::ShapeSpec { representation: cav_sim::Representation::Fill, ..s.clone() };
                 Arc::new(clipped.tree(b.mass, &exact_scene.materials).unwrap())
             })
         })
@@ -397,7 +395,12 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
         &exact_scene,
         &exact_trees,
         &exact_extras,
-        Look { colouring: exact_view.colour, overlay: exact_view.overlay, cutting: None, draw: BodyDraw::Pieces },
+        Look {
+            colouring: exact_view.colour,
+            overlay: exact_view.overlay,
+            cutting: None,
+            draw: BodyDraw::Pieces,
+        },
         0.0,
     );
     let exact_frame = Frame {
@@ -412,7 +415,8 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
         lod: None,
     };
     let exact_rgba = renderer.render_rgba(&gpu, exact_frame, SIZE).expect("exact_solids render");
-    let exact_flat_view = ViewSpec { style: DrawStyle::Flat, look: Some(LookSpec::data()), ..exact_view.clone() };
+    let exact_flat_view =
+        ViewSpec { style: DrawStyle::Flat, look: Some(LookSpec::data()), ..exact_view.clone() };
     let exact_flat_rgba = renderer
         .render_rgba(&gpu, Frame { view: &exact_flat_view, ..exact_frame }, SIZE)
         .expect("exact_solids flat");
@@ -477,7 +481,8 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
         draw: BodyDraw::Pieces,
         ..VoxelFrame::default()
     };
-    let mut ao_view = ViewSpec::framing(&ao_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    let mut ao_view =
+        ViewSpec::framing(&ao_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
     ao_view.target = [0.75, 0.5, 0.25];
     ao_view.distance = 2.6;
     ao_view.body_draw = BodyDraw::Pieces;

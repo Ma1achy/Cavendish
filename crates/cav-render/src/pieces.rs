@@ -38,23 +38,10 @@ pub const MAX_PIECE_CACHE_BYTES: usize = 64 << 20;
 const FLAG_SELECTED: u32 = 1;
 const FLAG_PAPER: u32 = 2;
 
-const FACE_DIRS: [[i32; 3]; 6] = [
-    [-1, 0, 0],
-    [1, 0, 0],
-    [0, -1, 0],
-    [0, 1, 0],
-    [0, 0, -1],
-    [0, 0, 1],
-];
+const FACE_DIRS: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
 
-const FACE_NORMALS_F32: [[f32; 3]; 6] = [
-    [-1.0, 0.0, 0.0],
-    [1.0, 0.0, 0.0],
-    [0.0, -1.0, 0.0],
-    [0.0, 1.0, 0.0],
-    [0.0, 0.0, -1.0],
-    [0.0, 0.0, 1.0],
-];
+const FACE_NORMALS_F32: [[f32; 3]; 6] =
+    [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
 
 /// One vertex of a cached [`PieceLocalMesh`] (`44 B`), matching `vs_piece` in `world_render.wgsl`.
 #[repr(C)]
@@ -216,11 +203,8 @@ pub fn compute_hemisphere_ao(
                 if !occ.fill.is_finite() || occ.fill <= 0.0 {
                     continue;
                 }
-                let do_v = [
-                    occ.centroid[0] - v_cell[0],
-                    occ.centroid[1] - v_cell[1],
-                    occ.centroid[2] - v_cell[2],
-                ];
+                let do_v =
+                    [occ.centroid[0] - v_cell[0], occ.centroid[1] - v_cell[1], occ.centroid[2] - v_cell[2]];
                 let do2 = do_v[0] * do_v[0] + do_v[1] * do_v[1] + do_v[2] * do_v[2];
                 if do2 > 1.0e-8 {
                     let do_len = do2.sqrt();
@@ -298,7 +282,8 @@ fn intersect_tri_area_2d(tri_a: &[[f64; 2]; 3], tri_b: &[[f64; 2]; 3], pitch2: f
                     let denom = prev_d - curr_d;
                     let t = if denom.abs() > denom_eps { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
                     if next_len < next.len() {
-                        next[next_len] = [prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])];
+                        next[next_len] =
+                            [prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])];
                         next_len += 1;
                     }
                 }
@@ -534,19 +519,18 @@ pub fn build_piece_local_mesh(
         if full_cells.contains_key(&c) {
             return true;
         }
-        coarse_boxes
-            .iter()
-            .any(|&(lo, hi)| c[0] >= lo[0] && c[0] < hi[0] && c[1] >= lo[1] && c[1] < hi[1] && c[2] >= lo[2] && c[2] < hi[2])
+        coarse_boxes.iter().any(|&(lo, hi)| {
+            c[0] >= lo[0] && c[0] < hi[0] && c[1] >= lo[1] && c[1] < hi[1] && c[2] >= lo[2] && c[2] < hi[2]
+        })
     };
 
     let occ_lookup = |c: [i32; 3]| -> Option<CellOcc> {
         if let Some(&occ) = cell_occ.get(&c) {
             return Some(occ);
         }
-        if coarse_boxes
-            .iter()
-            .any(|&(lo, hi)| c[0] >= lo[0] && c[0] < hi[0] && c[1] >= lo[1] && c[1] < hi[1] && c[2] >= lo[2] && c[2] < hi[2])
-        {
+        if coarse_boxes.iter().any(|&(lo, hi)| {
+            c[0] >= lo[0] && c[0] < hi[0] && c[1] >= lo[1] && c[1] < hi[1] && c[2] >= lo[2] && c[2] < hi[2]
+        }) {
             return Some(CellOcc {
                 fill: 1.0,
                 centroid: [c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5],
@@ -650,12 +634,7 @@ pub fn build_piece_local_mesh(
                             + Vec3::new(f64::from(vc[0]), f64::from(vc[1]), f64::from(vc[2])) * pitch)
                             .to_f32()
                     };
-                    let vc = [
-                        corner_cell(0, 0),
-                        corner_cell(1, 0),
-                        corner_cell(1, 1),
-                        corner_cell(0, 1),
-                    ];
+                    let vc = [corner_cell(0, 0), corner_cell(1, 0), corner_cell(1, 1), corner_cell(0, 1)];
                     let ao = vc.map(|pt| compute_hemisphere_ao(pt, n_f32, c, &occ_lookup));
                     let vi: [u32; 4] = std::array::from_fn(|k| {
                         welder.push_vertex(cell_to_body(vc[k]), n_f32, colour, hex, ao[k])
@@ -847,8 +826,7 @@ impl PieceGpu {
         while !self.entries.is_empty()
             && (self.entries.len() > MAX_PIECE_CACHE_ENTRIES || self.cached_bytes > MAX_PIECE_CACHE_BYTES)
         {
-            let Some((oldest_idx, _)) =
-                self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+            let Some((oldest_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
             else {
                 break;
             };
@@ -859,11 +837,7 @@ impl PieceGpu {
 
     /// Reports resident cached piece mesh bytes into `ledger` under `"mesh_cache.pieces"`.
     pub fn memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
-        ledger.record(
-            "mesh_cache.pieces",
-            self.cached_bytes as u64,
-            Some(MAX_PIECE_CACHE_BYTES as u64),
-        );
+        ledger.record("mesh_cache.pieces", self.cached_bytes as u64, Some(MAX_PIECE_CACHE_BYTES as u64));
     }
 
     fn lookup_or_build(
@@ -1020,8 +994,8 @@ impl PieceGpu {
                 pose.rotation.w as f32,
             ];
             let selected = highlight == Some(Target::Body(cubes.body + 1));
-            let flags = (u32::from(selected) * FLAG_SELECTED)
-                | (u32::from(style == DrawStyle::Paper) * FLAG_PAPER);
+            let flags =
+                (u32::from(selected) * FLAG_SELECTED) | (u32::from(style == DrawStyle::Paper) * FLAG_PAPER);
 
             let offset = (self.scratch_instances.len() * size_of::<PieceInstance>()) as u64;
             self.scratch_instances.push(PieceInstance {
@@ -1115,7 +1089,11 @@ mod tests {
 
     fn make_box_triangles(lo: [f64; 3], hi: [f64; 3]) -> Vec<[Vec3; 3]> {
         let v = |ix: usize, iy: usize, iz: usize| {
-            Vec3::new(if ix == 0 { lo[0] } else { hi[0] }, if iy == 0 { lo[1] } else { hi[1] }, if iz == 0 { lo[2] } else { hi[2] })
+            Vec3::new(
+                if ix == 0 { lo[0] } else { hi[0] },
+                if iy == 0 { lo[1] } else { hi[1] },
+                if iz == 0 { lo[2] } else { hi[2] },
+            )
         };
         vec![
             // -X
@@ -1188,10 +1166,7 @@ mod tests {
             at: Vec3::ZERO,
             grid,
             surface: None,
-            pieces: Some(DrawnPieces {
-                surfaces: Arc::new(vec![s0, s1]),
-                drawn: vec![(0, 0.5), (1, 0.5)],
-            }),
+            pieces: Some(DrawnPieces { surfaces: Arc::new(vec![s0, s1]), drawn: vec![(0, 0.5), (1, 0.5)] }),
             cubes: vec![Cube {
                 centre: Vec3::new(1.5, 0.5, 0.5),
                 side: 1.0,
@@ -1362,10 +1337,8 @@ mod tests {
         assert_ne!(h0, h1);
 
         // Changing fill value changes fast_body_digest.
-        let recoloured = BodyCubes {
-            pieces: Some(DrawnPieces { surfaces, drawn: vec![(0, 0.75)] }),
-            ..cubes
-        };
+        let recoloured =
+            BodyCubes { pieces: Some(DrawnPieces { surfaces, drawn: vec![(0, 0.75)] }), ..cubes };
         assert_ne!(fast_body_digest(&recoloured, (0.0, 1.0), false, true), k0);
     }
 }

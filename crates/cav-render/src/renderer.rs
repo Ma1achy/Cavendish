@@ -2058,10 +2058,7 @@ impl Renderer {
             clouds_guard.will_run_c2_with(look.clouds, weather_cloud_spec.as_ref())
         };
         let want_aerial = look.aerial_perspective
-            && (world_draw.is_some()
-                || rig_draw.is_some()
-                || piece_draw.is_some()
-                || clouds_c2_will_run);
+            && (world_draw.is_some() || rig_draw.is_some() || piece_draw.is_some() || clouds_c2_will_run);
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
