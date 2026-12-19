@@ -392,7 +392,8 @@
 # TASK-S25-61 (LOD transitions record): +11 quick tests (cav-core +3, cav-sim +4, cav-engine +3, cav-render +1); quick 2265 + 11 = 2276.
 # Opt Wave 2B (SoA gravity kernels & VerticalLinePoly): +2 quick tests (cav-core: soa_sum_series_paired_matches_scalar_series_difference, vertical_line_poly_matches_difference_to_across_all_orders): 2276 + 2 = 2278.
 # Opt Wave 2C (world chunk/coarse settle speedup): +1 quick test (cav-sim: greedy_budget_u64_max_does_not_oom): 2278 + 1 = 2279.
-quick 2279
+# TASK-S31-11 (Audio quality ladder, badges, output mode & debug overlays): +5 quick tests (cav-audio +3, cav-app +1, cav-render +1): 2279 + 5 = 2284.
+quick 2284
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

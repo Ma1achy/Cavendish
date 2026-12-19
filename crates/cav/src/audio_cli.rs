@@ -10,12 +10,13 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use cav_audio::{
-    AcousticMaterial, AcousticWorld, AirMedium, AudioRenderer, BodyOccluder, DEFAULT_AIR_TEMPERATURE_C,
-    DEFAULT_RELATIVE_HUMIDITY_PCT, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity,
-    EAR_BANDS, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS,
-    MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung, SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA,
-    SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial, VehicleEngineSpec,
-    VehicleTyreSpec, WindNoiseSpec, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
+    AcousticMaterial, AcousticWorld, AirMedium, AudioOutputMode, AudioRenderer, BodyOccluder,
+    DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig,
+    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS,
+    MAX_DYNAMIC_BODY_OCCLUDERS, MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung,
+    SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode,
+    TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, listener_pose_from_camera_basis,
+    material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
@@ -34,6 +35,7 @@ cav audio <command>
   render <scene> --out <file.wav> [--duration <s>] [--from <time>]
          [--temperature <C>] [--humidity <%>] [--pressure <kPa>]
          [--rung r1|r2|r3|r4] [--r4-diffraction]
+         [--output headphones|speakers]
          [--panning woodworth|equal-power|hrtf|hrtf-nearest]
          [--hrtf <file.cavhrtf>] [--threads <n>] [--exec \"<commands>\"]
                                  render R1 direct sound, R2 occluded + diffracted sound, R3
@@ -69,6 +71,7 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
             "humidity",
             "pressure",
             "rung",
+            "output",
             "panning",
             "hrtf",
             "threads",
@@ -118,8 +121,16 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     };
     let enable_r4_diffraction_paths = args.flag("r4-diffraction");
 
-    let spatial_mode = match args.option("panning").as_deref() {
-        None | Some("woodworth") => SpatialMode::WoodworthHeadShadow,
+    let output_mode = match args.option("output").as_deref() {
+        None | Some("headphones") => AudioOutputMode::Headphones,
+        Some("speakers") => AudioOutputMode::Speakers,
+        Some(other) => return Err(format!("--output {other}: expected `headphones` or `speakers`")),
+    };
+
+    let explicit_panning = args.option("panning");
+    let spatial_mode = match explicit_panning.as_deref() {
+        None => output_mode.spatial_mode_for(rung, SAMPLE_RATE_HZ),
+        Some("woodworth") => SpatialMode::WoodworthHeadShadow,
         Some("equal-power") => SpatialMode::EqualPower,
         Some("hrtf") => SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
         Some("hrtf-nearest") => SpatialMode::Hrtf(HrtfInterpolation::Nearest),
@@ -234,8 +245,11 @@ fn render_wav(raw: &[String], parse_time: fn(&str) -> Result<Time, String>) -> R
     let source_count = sources.len();
     let mut rcfg = dcfg.render_config();
     rcfg.threads = threads;
-    let diffuse_order =
-        if matches!(spatial_mode, SpatialMode::Hrtf(_)) { rung.recommended_diffuse_order() } else { None };
+    let diffuse_order = match explicit_panning.as_deref() {
+        None => output_mode.diffuse_order_for(rung),
+        Some(_) if matches!(spatial_mode, SpatialMode::Hrtf(_)) => rung.recommended_diffuse_order(),
+        Some(_) => None,
+    };
     let rendered = AudioRenderer::render_offline_with_hrtf(
         sources,
         snapshots,

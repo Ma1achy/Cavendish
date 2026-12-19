@@ -18,15 +18,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use cav_audio::{AUDIO_STATUS_BYTES, QualityRung, WorkletAudioEngine, encode_status, is_web_supported_rung};
+use cav_audio::{
+    AUDIO_STATUS_BYTES, AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality,
+    QualityRung, WorkletAudioEngine, encode_status, evaluate_audio_budget, is_web_supported_rung,
+};
 use cav_core::time::Time;
-use cav_sim::{SceneSpec, ViewSpec};
+use cav_sim::{AudioOverlayFrame, SceneSpec, ViewSpec};
 use eframe::wasm_bindgen::JsCast;
 use eframe::wasm_bindgen::JsValue;
 use eframe::wasm_bindgen::prelude::Closure;
 use eframe::web_sys;
 
-use crate::audio_scene::{AudioHostState, WireAudioFeed};
+use crate::audio_scene::{AudioHostState, WireAudioFeed, build_scene_audio_overlay};
 
 /// AudioWorkletProcessor registered by `crates/cav-app/web/audio-worklet.js`.
 const WORKLET_PROCESSOR_NAME: &str = "cavendish-audio-worklet";
@@ -205,10 +208,35 @@ struct WebWorkletSession {
 }
 
 /// Live audio output controller owned by [`crate::Shell`] (`wasm32` `AudioWorklet` seam).
-#[derive(Default)]
 pub struct AudioHost {
     state: AudioHostState,
     session: Option<WebWorkletSession>,
+    requested_quality: AudioQuality,
+    output_mode: AudioOutputMode,
+    caps: AudioCaps,
+    eval: AudioCapEval,
+    budget_override: Option<AudioObservation>,
+}
+
+impl Default for AudioHost {
+    fn default() -> Self {
+        let caps = AudioCaps::web();
+        let eval = evaluate_audio_budget(
+            AudioQuality::Off,
+            AudioOutputMode::Headphones,
+            &caps,
+            &AudioObservation::default(),
+        );
+        Self {
+            state: AudioHostState::Off,
+            session: None,
+            requested_quality: AudioQuality::Off,
+            output_mode: AudioOutputMode::Headphones,
+            caps,
+            eval,
+            budget_override: None,
+        }
+    }
 }
 
 impl AudioHost {
@@ -222,6 +250,72 @@ impl AudioHost {
     #[must_use]
     pub const fn state(&self) -> &AudioHostState {
         &self.state
+    }
+
+    /// Effective quality rung (`Off`–`Reverb`; `Full` steps down to `Reverb` on web).
+    #[must_use]
+    pub const fn quality(&self) -> AudioQuality {
+        self.eval.effective
+    }
+
+    /// Quality rung requested by the user/configuration prior to platform capping.
+    #[must_use]
+    pub const fn requested_quality(&self) -> AudioQuality {
+        self.requested_quality
+    }
+
+    /// Active playback output mode (`Headphones` or `Speakers`).
+    #[must_use]
+    pub const fn output_mode(&self) -> AudioOutputMode {
+        self.output_mode
+    }
+
+    /// Latest per-rung cap and budget evaluation.
+    #[must_use]
+    pub const fn cap_eval(&self) -> &AudioCapEval {
+        &self.eval
+    }
+
+    /// Optional header/status badge text (`None` when `Off` and clean).
+    #[must_use]
+    pub fn header_badge(&self) -> Option<String> {
+        self.eval.header_badge.clone()
+    }
+
+    /// Full per-rung badge string, including `Off`.
+    #[must_use]
+    pub fn status_badge(&self) -> String {
+        self.eval.badge.clone()
+    }
+
+    /// Switches playback output mode (`Headphones` or `Speakers`).
+    pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        self.output_mode = mode;
+        if let Some(session) = self.session.as_mut() {
+            let mut link = session.link.borrow_mut();
+            link.feed.set_output_mode(mode);
+            self.eval = link.feed.cap_eval().clone();
+        } else {
+            self.refresh_eval();
+        }
+    }
+
+    /// Overrides the measured resource/timing observation for deterministic over-budget badge
+    /// testing (`None` restores live telemetry).
+    pub fn set_budget_override(&mut self, obs: Option<AudioObservation>) {
+        self.budget_override = obs;
+        if let Some(session) = self.session.as_mut() {
+            let mut link = session.link.borrow_mut();
+            link.feed.set_budget_override(obs);
+            self.eval = link.feed.cap_eval().clone();
+        } else {
+            self.refresh_eval();
+        }
+    }
+
+    fn refresh_eval(&mut self) {
+        let obs = self.budget_override.unwrap_or_default();
+        self.eval = evaluate_audio_budget(self.requested_quality, self.output_mode, &self.caps, &obs);
     }
 
     /// Whether an `AudioWorklet` output session is currently active (`R1`–`R3`).
@@ -248,6 +342,11 @@ impl AudioHost {
         self.start_rung(QualityRung::R1)
     }
 
+    /// Switches quality by [`AudioQuality`] rung.
+    pub fn start_quality(&mut self, quality: AudioQuality) -> &AudioHostState {
+        self.start_rung(quality.rung())
+    }
+
     /// Opens (or switches) the Web Audio `AudioWorklet` output stream at `rung` (`R1`–`R3`),
     /// transitions to `R0` when `rung == QualityRung::R0`, and refuses `R4` as native-only.
     pub fn start_rung(&mut self, rung: QualityRung) -> &AudioHostState {
@@ -255,27 +354,38 @@ impl AudioHost {
             self.stop();
             return &self.state;
         }
+        self.requested_quality = AudioQuality::from_rung(rung);
+        self.refresh_eval();
+
         if !is_web_supported_rung(rung) {
-            self.stop();
+            self.stop_session_only();
             self.state = AudioHostState::Unavailable {
                 reason: "R4 full traced propagation is native-only (R0..R3 on web)".to_owned(),
             };
             return &self.state;
         }
+        let eff_rung = self.eval.effective.rung();
         if let Some(session) = self.session.as_mut() {
-            session.link.borrow_mut().feed.set_rung(rung);
+            {
+                let mut link = session.link.borrow_mut();
+                link.feed.set_rung(eff_rung);
+                link.feed.set_output_mode(self.output_mode);
+                link.feed.set_budget_override(self.budget_override);
+                self.eval = link.feed.cap_eval().clone();
+            }
             if let AudioHostState::Active { rung: active_rung, .. } = &mut self.state {
-                *active_rung = rung;
+                *active_rung = eff_rung;
             }
             if session.ctx.state() == web_sys::AudioContextState::Suspended {
                 let _ = session.ctx.resume();
             }
             return &self.state;
         }
-        match open_worklet_session(rung) {
+        match open_worklet_session(eff_rung, self.output_mode, self.budget_override) {
             Ok((session, sample_rate_hz, channels)) => {
+                self.eval = session.link.borrow().feed.cap_eval().clone();
                 self.session = Some(session);
-                self.state = AudioHostState::Active { sample_rate_hz, channels, rung };
+                self.state = AudioHostState::Active { sample_rate_hz, channels, rung: eff_rung };
             }
             Err(reason) => {
                 self.session = None;
@@ -285,9 +395,7 @@ impl AudioHost {
         &self.state
     }
 
-    /// Stops any running `AudioWorklet` stream, closes its `AudioContext`, and returns to `R0`
-    /// ([`AudioHostState::Off`]).
-    pub fn stop(&mut self) {
+    fn stop_session_only(&mut self) {
         if let Some(session) = self.session.take() {
             let mut link = session.link.borrow_mut();
             link.active = false;
@@ -300,7 +408,16 @@ impl AudioHost {
             }
             let _ = session.ctx.close();
         }
+    }
+
+    /// Stops any running `AudioWorklet` stream, closes its `AudioContext`, and returns to `R0`
+    /// ([`AudioHostState::Off`]).
+    pub fn stop(&mut self) {
+        self.stop_session_only();
         self.state = AudioHostState::Off;
+        self.requested_quality = AudioQuality::Off;
+        self.budget_override = None;
+        self.refresh_eval();
     }
 
     /// Feeds upcoming `1 024`-sample `TickSnapshot`s encoded as binary wire buffers to the
@@ -316,7 +433,7 @@ impl AudioHost {
     ) {
         let fault = self.session.as_ref().and_then(|s| s.link.borrow().fault.clone());
         if let Some(reason) = fault {
-            self.stop();
+            self.stop_session_only();
             self.state = AudioHostState::Unavailable { reason };
             return;
         }
@@ -331,10 +448,45 @@ impl AudioHost {
         for bytes in messages {
             link.queue_or_send(bytes);
         }
+        self.eval = link.feed.cap_eval().clone();
+    }
+
+    /// Builds a diagnostic listener/source/ray/probe overlay frame for `spec` at `(playhead, view)`.
+    #[must_use]
+    pub fn build_overlay_frame(
+        &self,
+        spec: &SceneSpec,
+        playhead: Time,
+        view: &ViewSpec,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioOverlayFrame {
+        if !include_rays && !include_probes {
+            return AudioOverlayFrame::default();
+        }
+        if let Some(session) = self.session.as_ref() {
+            let live_overlay =
+                session.link.borrow().feed.build_overlay_frame(playhead, view, include_rays, include_probes);
+            if live_overlay.has_listener {
+                return live_overlay;
+            }
+        }
+        build_scene_audio_overlay(
+            spec,
+            playhead,
+            view,
+            self.eval.effective.rung(),
+            include_rays,
+            include_probes,
+        )
     }
 }
 
-fn open_worklet_session(rung: QualityRung) -> Result<(WebWorkletSession, u32, u16), String> {
+fn open_worklet_session(
+    rung: QualityRung,
+    output_mode: AudioOutputMode,
+    budget_override: Option<AudioObservation>,
+) -> Result<(WebWorkletSession, u32, u16), String> {
     let window = web_sys::window().ok_or_else(|| "browser window unavailable".to_owned())?;
     let has_worklet = js_sys::Reflect::has(&window, &"AudioWorklet".into()).unwrap_or(false);
     if !has_worklet {
@@ -358,7 +510,9 @@ fn open_worklet_session(rung: QualityRung) -> Result<(WebWorkletSession, u32, u1
     let channels = destination.max_channel_count().clamp(1, 2) as u16;
     destination.set_channel_count(u32::from(channels));
 
-    let feed = WireAudioFeed::try_new(sample_rate_hz, rung)?;
+    let mut feed = WireAudioFeed::try_new(sample_rate_hz, rung)?;
+    feed.set_output_mode(output_mode);
+    feed.set_budget_override(budget_override);
     let link = Rc::new(RefCell::new(WorkletLink {
         active: true,
         feed,

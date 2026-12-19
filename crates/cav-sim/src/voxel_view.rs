@@ -170,6 +170,12 @@ pub struct Overlay {
     /// ([`crate::world::lod_view::WorldOverlay`]).
     #[serde(default, skip_serializing_if = "crate::world::lod_view::WorldOverlay::is_none")]
     pub world: crate::world::lod_view::WorldOverlay,
+    /// Listener, source, direct, occluded, diffracted and echo acoustic rays (`TASK-S31-11`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_rays: bool,
+    /// World-snapped acoustic reverberation probes coloured by `T60` (`TASK-S31-11`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_probes: bool,
 }
 
 /// How the tree overlay fades with depth: which end is drawn faint.

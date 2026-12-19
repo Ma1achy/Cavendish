@@ -8,17 +8,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use cav_audio::{
-    AcousticMaterial, AcousticWorld, AudioRenderer, AudioWireMessage, AudioWireStatus, BodyOccluder,
-    CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity,
-    EAR_BANDS, GainLaw, Generator, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung,
-    RenderConfig, SampleClock, SampleRegistry, SoundSource, SourceAttachment, SourceId, StereoFrame,
-    TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, decode_status,
-    encode_message, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
+    AcousticMaterial, AcousticWorld, AudioCapEval, AudioCaps, AudioDebugRayKind, AudioDebugSnapshot,
+    AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage, AudioWireStatus,
+    BodyOccluder, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS, DEFAULT_TYRE_SPEED_EXPONENT,
+    DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, INFRA_BANDS,
+    MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock, SampleRegistry,
+    SoundSource, SourceAttachment, SourceId, StereoFrame, TickSnapshot, TonePartial, VehicleEngineSpec,
+    VehicleTyreSpec, WindNoiseSpec, decode_status, encode_message, evaluate_audio_budget,
+    listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
 use cav_core::voxel::Aabb;
 use cav_sim::{
+    AudioOverlayFrame, AudioProbeOverlay, AudioRayKind, AudioRayOverlay, AudioSourceMarker,
     EmitterDirectivity, EmitterGainLaw, EmitterPlacement, Poses, SceneSpec, SoundEmitterKind,
     SoundEmitterSpec, ViewSpec,
 };
@@ -110,59 +113,132 @@ pub struct SharedAudioCursor {
     late_ticks: AtomicU64,
 }
 
-/// Shared control-plane scene/snapshot planner driving both native [`LiveAudioFeed`] and web
-/// [`WireAudioFeed`] without duplicating `AcousticWorld`, `ProbeField`, or lookahead logic.
-struct SceneAudioController {
+/// Shared control-plane scene/snapshot planner driving both native [`LiveAudioFeed`], web
+/// [`WireAudioFeed`], and headless overlay diagnostics without duplicating `AcousticWorld`,
+/// `ProbeField`, or cap/budget logic.
+pub(crate) struct SceneAudioController {
     clock: SampleClock,
     model: DirectModel,
+    caps: AudioCaps,
+    requested_quality: AudioQuality,
+    output_mode: AudioOutputMode,
     epoch: u64,
     synced_generation: Option<u64>,
     sources: Vec<SoundSource>,
+    raw_source_count: usize,
     poses: Option<Poses>,
     next_tick_to_send: u64,
     renderer_max_echo_taps: usize,
+    renderer_output_mode: AudioOutputMode,
+    last_tick_ms: f64,
+    last_probe_count: usize,
+    last_hrtf_paths: usize,
+    budget_override: Option<AudioObservation>,
+    last_eval: AudioCapEval,
 }
 
 impl SceneAudioController {
-    fn new(clock: SampleClock, model: DirectModel, renderer_max_echo_taps: usize) -> Self {
+    pub(crate) fn new(
+        clock: SampleClock,
+        mut model: DirectModel,
+        caps: AudioCaps,
+        requested_quality: AudioQuality,
+        output_mode: AudioOutputMode,
+        renderer_max_echo_taps: usize,
+    ) -> Self {
+        let init_eval =
+            evaluate_audio_budget(requested_quality, output_mode, &caps, &AudioObservation::default());
+        model.set_rung_and_output_mode(init_eval.effective.rung(), output_mode);
         Self {
             clock,
             model,
+            caps,
+            requested_quality,
+            output_mode,
             epoch: 0,
             synced_generation: None,
             sources: Vec::new(),
+            raw_source_count: 0,
             poses: None,
             next_tick_to_send: 0,
             renderer_max_echo_taps,
+            renderer_output_mode: output_mode,
+            last_tick_ms: 0.0,
+            last_probe_count: 0,
+            last_hrtf_paths: 0,
+            budget_override: None,
+            last_eval: init_eval,
         }
     }
 
-    const fn epoch(&self) -> u64 {
+    pub(crate) const fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    const fn rung(&self) -> QualityRung {
-        self.model.config().rung
+    pub(crate) const fn rung(&self) -> QualityRung {
+        self.last_eval.effective.rung()
     }
 
-    fn set_rung(&mut self, rung: QualityRung) {
-        if self.model.config().rung == rung {
+    pub(crate) const fn output_mode(&self) -> AudioOutputMode {
+        self.output_mode
+    }
+
+    pub(crate) const fn cap_eval(&self) -> &AudioCapEval {
+        &self.last_eval
+    }
+
+    pub(crate) fn refresh_eval(&mut self, late_ticks: u64) {
+        let obs = self.budget_override.unwrap_or(AudioObservation {
+            source_count: self.raw_source_count,
+            hrtf_path_count: self.last_hrtf_paths,
+            probe_count: self.last_probe_count,
+            tick_ms: self.last_tick_ms,
+            quantum_ms: 0.0,
+            gpu_ms: 0.0,
+            late_ticks,
+        });
+        self.last_eval = evaluate_audio_budget(self.requested_quality, self.output_mode, &self.caps, &obs);
+    }
+
+    pub(crate) fn set_budget_override(&mut self, obs: Option<AudioObservation>) {
+        self.budget_override = obs;
+        self.refresh_eval(0);
+    }
+
+    pub(crate) fn set_rung(&mut self, rung: QualityRung) {
+        let quality = AudioQuality::from_rung(rung);
+        if self.requested_quality == quality {
             return;
         }
-        self.model.set_rung(rung);
-        if !matches!(rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+        self.requested_quality = quality;
+        self.refresh_eval(0);
+        let eff_rung = self.last_eval.effective.rung();
+        self.model.set_rung_and_output_mode(eff_rung, self.output_mode);
+        if !matches!(eff_rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
             self.model.set_world(None);
             self.model.set_probe_field(None);
-        } else if !matches!(rung, QualityRung::R3 | QualityRung::R4) {
+            self.last_probe_count = 0;
+        } else if !matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
             self.model.set_probe_field(None);
+            self.last_probe_count = 0;
         }
         self.synced_generation = None;
     }
 
+    pub(crate) fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        if self.output_mode == mode {
+            return;
+        }
+        self.output_mode = mode;
+        self.refresh_eval(0);
+        self.model.set_rung_and_output_mode(self.last_eval.effective.rung(), mode);
+        self.synced_generation = None;
+    }
+
     /// Refreshes scene sources/world when `generation` changed, returning `Some((epoch, rcfg))`
-    /// only when the audio-plane renderer must be rebuilt for a changed `SoundSource` set or larger
-    /// echo-tap pool.
-    fn sync_generation(
+    /// only when the audio-plane renderer must be rebuilt for a changed `SoundSource` set, output
+    /// mode change, or larger echo-tap pool.
+    pub(crate) fn sync_generation(
         &mut self,
         spec: &SceneSpec,
         generation: u64,
@@ -171,32 +247,68 @@ impl SceneAudioController {
         if self.synced_generation == Some(generation) {
             return None;
         }
-        let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
+        let Ok((mut sources, poses)) = scene_sources_and_poses(spec) else {
             return None;
         };
-        if matches!(self.model.config().rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+        self.raw_source_count = sources.len();
+        let eff_quality = self.last_eval.effective;
+        let budget = self.caps.for_rung(eff_quality);
+        let eff_rung = eff_quality.rung();
+
+        if eff_quality == AudioQuality::Off {
+            sources.clear();
+        } else if sources.len() > budget.max_sources {
+            sources.truncate(budget.max_sources);
+        }
+
+        if matches!(eff_rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
             let listener = listener_pose_of_view(view);
             let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
-                if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
+                if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
                     Arc::new((*w).clone().with_built_coarse_normals())
                 } else {
                     w
                 }
             });
             self.model.set_world(world);
-            if matches!(self.model.config().rung, QualityRung::R3 | QualityRung::R4) {
+            if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
                 let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
+                self.last_probe_count = self.model.probe_field().map_or(0, |pf| pf.probes().len());
             } else {
                 self.model.set_probe_field(None);
+                self.last_probe_count = 0;
             }
         } else {
             self.model.set_world(None);
             self.model.set_probe_field(None);
+            self.last_probe_count = 0;
         }
-        let rcfg_base = self.model.config().render_config();
+
+        let mut rcfg_base = self.model.config().render_config();
+        if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
+            if self.output_mode == AudioOutputMode::Headphones {
+                let n = sources.len().max(1);
+                let echo_taps_cap = (budget.max_hrtf_paths / n).saturating_sub(1).min(DEFAULT_ECHO_TAPS);
+                rcfg_base.max_echo_taps = rcfg_base.max_echo_taps.min(echo_taps_cap);
+                // Minimum 1 direct HRIR path per source; echo taps already fit within budget.max_hrtf_paths
+                // when sources.len() <= budget.max_hrtf_paths.
+                self.last_hrtf_paths = if sources.len() > budget.max_hrtf_paths {
+                    sources.len()
+                } else {
+                    sources.len().saturating_mul(1 + rcfg_base.max_echo_taps)
+                };
+            } else {
+                rcfg_base.max_echo_taps = rcfg_base.max_echo_taps.min(DEFAULT_ECHO_TAPS);
+                self.last_hrtf_paths = 0;
+            }
+        } else {
+            self.last_hrtf_paths = 0;
+        }
+
         let rebuild = if self.epoch == 0
             || sources != self.sources
             || rcfg_base.max_echo_taps > self.renderer_max_echo_taps
+            || self.output_mode != self.renderer_output_mode
         {
             let mut rcfg = rcfg_base;
             rcfg.track_late_ticks = true;
@@ -204,17 +316,19 @@ impl SceneAudioController {
             self.sources = sources;
             self.next_tick_to_send = 0;
             self.renderer_max_echo_taps = rcfg.max_echo_taps;
+            self.renderer_output_mode = self.output_mode;
             Some((self.epoch, rcfg))
         } else {
             None
         };
         self.poses = Some(poses);
         self.synced_generation = Some(generation);
+        self.refresh_eval(0);
         rebuild
     }
 
     /// Generates all due lookahead [`TickSnapshot`]s ahead of `cursor`.
-    fn collect_pending_snapshots(
+    pub(crate) fn collect_pending_snapshots(
         &mut self,
         cursor: AudioWireStatus,
         playhead: Time,
@@ -241,6 +355,7 @@ impl SceneAudioController {
         let sample_zero_anchor = playhead.plus(Time::from_seconds(-played_s * rate));
 
         let mut out = Vec::new();
+        let t0 = web_time::Instant::now();
         while self.next_tick_to_send <= target_tick {
             let tick = ControlTick(self.next_tick_to_send);
             out.push(build_scene_tick_snapshot(
@@ -254,8 +369,151 @@ impl SceneAudioController {
             ));
             self.next_tick_to_send += 1;
         }
+        if !out.is_empty() {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            self.last_tick_ms = elapsed_ms / (out.len() as f64);
+        }
+        self.refresh_eval(cursor.late_ticks);
         out
     }
+
+    pub(crate) fn build_overlay_frame(
+        &self,
+        playhead: Time,
+        view: &ViewSpec,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioOverlayFrame {
+        let Some(poses) = self.poses.as_ref() else {
+            return AudioOverlayFrame::default();
+        };
+        let listener = listener_pose_of_view(view);
+        let snap = self.model.build_debug_overlay(
+            &self.sources,
+            listener,
+            |src| match src.attachment() {
+                SourceAttachment::World(p) => p,
+                SourceAttachment::Body(id) => {
+                    let idx = id as usize;
+                    if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
+                }
+                SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
+            },
+            |id| {
+                let idx = id as usize;
+                if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
+            },
+            include_rays,
+            include_probes,
+        );
+        overlay_frame_of_snapshot(&snap)
+    }
+}
+
+fn overlay_frame_of_snapshot(snap: &AudioDebugSnapshot) -> AudioOverlayFrame {
+    AudioOverlayFrame {
+        has_listener: true,
+        listener_pos: snap.listener_pos.to_array(),
+        listener_forward: snap.listener_forward.to_array(),
+        listener_right: snap.listener_right.to_array(),
+        sources: snap
+            .sources
+            .iter()
+            .map(|s| AudioSourceMarker {
+                position: s.position.to_array(),
+                culled: s.culled,
+                occluded: s.occluded,
+                power_watts: s.power_watts,
+            })
+            .collect(),
+        rays: snap
+            .rays
+            .iter()
+            .map(|r| AudioRayOverlay {
+                start: r.start.to_array(),
+                end: r.end.to_array(),
+                kind: match r.kind {
+                    AudioDebugRayKind::DirectClear => AudioRayKind::DirectClear,
+                    AudioDebugRayKind::DirectOccluded => AudioRayKind::DirectOccluded,
+                    AudioDebugRayKind::Diffraction => AudioRayKind::Diffraction,
+                    AudioDebugRayKind::EchoReflection => AudioRayKind::EchoReflection,
+                    AudioDebugRayKind::EchoFanHit => AudioRayKind::EchoFanHit,
+                },
+            })
+            .collect(),
+        probes: snap
+            .probes
+            .iter()
+            .map(|p| AudioProbeOverlay {
+                position: p.position.to_array(),
+                cell_size_m: p.cell_size_m,
+                t60_mid_s: p.t60_mid_s,
+                in_solid: p.in_solid,
+            })
+            .collect(),
+    }
+}
+
+/// Builds a deterministic [`AudioOverlayFrame`] for `spec` at `(playhead, view, rung)` for
+/// previewing listener/source rays and probes even when live audio output is off or unavailable.
+#[must_use]
+pub fn build_scene_audio_overlay(
+    spec: &SceneSpec,
+    playhead: Time,
+    view: &ViewSpec,
+    rung: QualityRung,
+    include_rays: bool,
+    include_probes: bool,
+) -> AudioOverlayFrame {
+    if !include_rays && !include_probes {
+        return AudioOverlayFrame::default();
+    }
+    let effective_rung = if rung == QualityRung::R0 {
+        if include_probes { QualityRung::R3 } else { QualityRung::R2 }
+    } else {
+        rung
+    };
+    let mut dcfg = live_direct_config(cav_audio::SAMPLE_RATE_HZ);
+    dcfg.rung = effective_rung;
+    let Ok(mut model) = DirectModel::try_new(dcfg) else {
+        return AudioOverlayFrame::default();
+    };
+    let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
+        return AudioOverlayFrame::default();
+    };
+    let listener = listener_pose_of_view(view);
+    if matches!(effective_rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
+        let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
+            if matches!(effective_rung, QualityRung::R3 | QualityRung::R4) {
+                Arc::new((*w).clone().with_built_coarse_normals())
+            } else {
+                w
+            }
+        });
+        model.set_world(world);
+        if include_probes || matches!(effective_rung, QualityRung::R3 | QualityRung::R4) {
+            let _ = model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
+        }
+    }
+    let snap = model.build_debug_overlay(
+        &sources,
+        listener,
+        |src| match src.attachment() {
+            SourceAttachment::World(p) => p,
+            SourceAttachment::Body(id) => {
+                let idx = id as usize;
+                if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
+            }
+            SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
+        },
+        |id| {
+            let idx = id as usize;
+            if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
+        },
+        include_rays,
+        include_probes,
+    );
+    overlay_frame_of_snapshot(&snap)
 }
 
 /// UI-thread feed controller paired with an [`AudioCallbackWorker`].
@@ -291,6 +549,42 @@ impl LiveAudioFeed {
     /// [`AcousticWorld`] refresh on the next [`Self::sync_frame`] when moving to `R2`–`R4`.
     pub fn set_rung(&mut self, rung: QualityRung) {
         self.ctrl.set_rung(rung);
+    }
+
+    /// Active playback output mode (`Headphones` or `Speakers`).
+    #[must_use]
+    pub const fn output_mode(&self) -> AudioOutputMode {
+        self.ctrl.output_mode()
+    }
+
+    /// Switches playback output mode (`Headphones` or `Speakers`).
+    pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        self.ctrl.set_output_mode(mode);
+    }
+
+    /// Latest per-rung cap and budget evaluation.
+    #[must_use]
+    pub const fn cap_eval(&self) -> &AudioCapEval {
+        self.ctrl.cap_eval()
+    }
+
+    /// Overrides the measured observation for over-budget badge testing (`None` restores live
+    /// measurements).
+    pub fn set_budget_override(&mut self, obs: Option<AudioObservation>) {
+        self.ctrl.set_budget_override(obs);
+    }
+
+    /// Builds a diagnostic [`AudioOverlayFrame`] from this feed's active [`DirectModel`] and
+    /// [`ProbeField`].
+    #[must_use]
+    pub fn build_overlay_frame(
+        &self,
+        playhead: Time,
+        view: &ViewSpec,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioOverlayFrame {
+        self.ctrl.build_overlay_frame(playhead, view, include_rays, include_probes)
     }
 
     /// Stereo frames pulled by the active epoch on the callback thread (`0` before first pull).
@@ -337,18 +631,25 @@ impl LiveAudioFeed {
     ) {
         self.drain_reclaimed();
 
-        if let Some((epoch, rcfg)) = self.ctrl.sync_generation(spec, generation, view)
-            && let Ok(renderer) = AudioRenderer::try_new(self.ctrl.sources.clone(), rcfg)
-        {
-            let _ =
-                self.tx.send(AudioControlMessage::InstallRenderer { epoch, renderer: Box::new(renderer) });
+        if let Some((epoch, rcfg)) = self.ctrl.sync_generation(spec, generation, view) {
+            let diffuse_order = self.ctrl.output_mode().diffuse_order_for(self.ctrl.rung());
+            if let Ok(renderer) = AudioRenderer::try_with_hrtf_and_ambisonics(
+                self.ctrl.sources.clone(),
+                rcfg,
+                None,
+                diffuse_order,
+            ) {
+                let _ = self
+                    .tx
+                    .send(AudioControlMessage::InstallRenderer { epoch, renderer: Box::new(renderer) });
+            }
         }
 
         let status = AudioWireStatus {
             active_epoch: self.cursor.active_epoch.load(Ordering::Acquire),
             played_samples: self.cursor.played_samples.load(Ordering::Relaxed),
             next_block_sample: self.cursor.next_block_sample.load(Ordering::Relaxed),
-            late_ticks: 0,
+            late_ticks: self.late_tick_count(),
         };
         let epoch = self.ctrl.epoch();
         for snapshot in self.ctrl.collect_pending_snapshots(status, playhead, playing, speed, view) {
@@ -383,7 +684,14 @@ impl WireAudioFeed {
         let clock = SampleClock::try_new(sample_rate_hz, Time::ZERO).map_err(|e| e.to_string())?;
         let init_rcfg = dcfg.render_config();
         Ok(Self {
-            ctrl: SceneAudioController::new(clock, model, init_rcfg.max_echo_taps),
+            ctrl: SceneAudioController::new(
+                clock,
+                model,
+                AudioCaps::web(),
+                AudioQuality::from_rung(rung),
+                AudioOutputMode::Headphones,
+                init_rcfg.max_echo_taps,
+            ),
             cursor: AudioWireStatus::default(),
         })
     }
@@ -403,6 +711,41 @@ impl WireAudioFeed {
     /// Switches the active propagation quality rung (`R1`–`R3`).
     pub fn set_rung(&mut self, rung: QualityRung) {
         self.ctrl.set_rung(rung);
+    }
+
+    /// Active playback output mode (`Headphones` or `Speakers`).
+    #[must_use]
+    pub const fn output_mode(&self) -> AudioOutputMode {
+        self.ctrl.output_mode()
+    }
+
+    /// Switches playback output mode (`Headphones` or `Speakers`).
+    pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        self.ctrl.set_output_mode(mode);
+    }
+
+    /// Latest per-rung cap and budget evaluation.
+    #[must_use]
+    pub const fn cap_eval(&self) -> &AudioCapEval {
+        self.ctrl.cap_eval()
+    }
+
+    /// Overrides the measured observation for over-budget badge testing.
+    pub fn set_budget_override(&mut self, obs: Option<AudioObservation>) {
+        self.ctrl.set_budget_override(obs);
+    }
+
+    /// Builds a diagnostic [`AudioOverlayFrame`] from this feed's active [`DirectModel`] and
+    /// [`ProbeField`].
+    #[must_use]
+    pub fn build_overlay_frame(
+        &self,
+        playhead: Time,
+        view: &ViewSpec,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioOverlayFrame {
+        self.ctrl.build_overlay_frame(playhead, view, include_rays, include_probes)
     }
 
     /// Stereo frames rendered by the active epoch on the worklet audio plane.
@@ -446,10 +789,11 @@ impl WireAudioFeed {
         let mut out = Vec::new();
         if let Some((epoch, mut rcfg)) = self.ctrl.sync_generation(spec, generation, view) {
             rcfg.threads = 1;
+            let diffuse_order = self.ctrl.output_mode().diffuse_order_for(self.ctrl.rung());
             if let Ok(bytes) = encode_message(&AudioWireMessage::InstallScene {
                 epoch,
                 config: rcfg,
-                diffuse_order: None,
+                diffuse_order,
                 sources: self.ctrl.sources.clone(),
             }) {
                 out.push(bytes);
@@ -563,6 +907,20 @@ pub fn new_live_audio_pair_with_rung(
     channels: u16,
     rung: QualityRung,
 ) -> Result<(LiveAudioFeed, AudioCallbackWorker), String> {
+    new_live_audio_pair_with_mode(sample_rate_hz, channels, rung, AudioOutputMode::Headphones)
+}
+
+/// Constructs a linked `(LiveAudioFeed, AudioCallbackWorker)` pair for `sample_rate_hz`,
+/// `channels`, `rung`, and `output_mode` (`Headphones` or `Speakers`).
+///
+/// # Errors
+/// Returns a descriptive error if `sample_rate_hz` or `channels` is invalid.
+pub fn new_live_audio_pair_with_mode(
+    sample_rate_hz: u32,
+    channels: u16,
+    rung: QualityRung,
+    output_mode: AudioOutputMode,
+) -> Result<(LiveAudioFeed, AudioCallbackWorker), String> {
     if channels == 0 {
         return Err("audio output device reported 0 channels".to_owned());
     }
@@ -573,6 +931,7 @@ pub fn new_live_audio_pair_with_rung(
     }
     let mut dcfg = live_direct_config(sample_rate_hz);
     dcfg.rung = rung;
+    dcfg.spatial_mode = output_mode.spatial_mode_for(rung, sample_rate_hz);
     let model = DirectModel::try_new(dcfg).map_err(|e| e.to_string())?;
     let clock = SampleClock::try_new(sample_rate_hz, Time::ZERO).map_err(|e| e.to_string())?;
     let mut init_rcfg = dcfg.render_config();
@@ -588,7 +947,14 @@ pub fn new_live_audio_pair_with_rung(
         tx,
         reclaim_rx,
         cursor: Arc::clone(&cursor),
-        ctrl: SceneAudioController::new(clock, model, init_rcfg.max_echo_taps),
+        ctrl: SceneAudioController::new(
+            clock,
+            model,
+            AudioCaps::desktop(),
+            AudioQuality::from_rung(rung),
+            output_mode,
+            init_rcfg.max_echo_taps,
+        ),
         reclaimed_renderers: 0,
     };
     let worker = AudioCallbackWorker {

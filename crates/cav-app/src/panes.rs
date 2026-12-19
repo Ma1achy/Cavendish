@@ -53,6 +53,12 @@ pub trait PaneSurface {
 
     /// Updates runtime post-processing quality caps from the window/viewport size (`TASK-S21-22`).
     fn set_post_caps(&mut self, _caps: cav_render::hdr::PostCaps) {}
+
+    /// Installs (or clears) the scene's audio diagnostic overlay (`TASK-S31-11`), returning `true`
+    /// when cached pane textures must be redrawn.
+    fn set_audio_overlay(&mut self, _overlay: Option<cav_sim::AudioOverlayFrame>) -> bool {
+        false
+    }
 }
 
 /// Logical window width threshold (points) at or below which a viewport is treated as a phone
@@ -107,6 +113,7 @@ pub struct GpuPanes {
     pub complete: bool,
     /// Why each pane's last draw failed, if it did.
     problems: [Option<String>; cav_engine::MAX_PANES],
+    last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
 }
 
 impl GpuPanes {
@@ -126,6 +133,7 @@ impl GpuPanes {
             draws: 0,
             complete: false,
             problems: [const { None }; cav_engine::MAX_PANES],
+            last_audio_overlay: None,
         }
     }
 
@@ -213,6 +221,18 @@ impl PaneSurface for GpuPanes {
         if self.renderer.post_caps() != caps {
             self.renderer.set_post_caps(caps);
         }
+    }
+
+    fn set_audio_overlay(&mut self, overlay: Option<cav_sim::AudioOverlayFrame>) -> bool {
+        if self.last_audio_overlay == overlay {
+            return false;
+        }
+        self.last_audio_overlay = overlay.clone();
+        self.renderer.set_audio_overlay(overlay);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.generation = slot.generation.wrapping_sub(1);
+        }
+        true
     }
 }
 

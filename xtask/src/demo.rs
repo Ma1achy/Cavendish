@@ -24,8 +24,9 @@ pub fn run(root: &Path, slice: &str, web: bool) -> Result<(), String> {
         "S19" | "s19" => s19(root),
         "S20" | "s20" => s20(root),
         "S5" | "s5" => s5(root),
+        "S31" | "s31" => s31(root),
         other => Err(format!(
-            "no demo for slice `{other}`: the slices with demos are: S0, S1, S2, S3, S4, S17, S18, S19"
+            "no demo for slice `{other}`: the slices with demos are: S0, S1, S2, S3, S4, S5, S17, S18, S19, S20, S31"
         )),
     }
 }
@@ -1676,6 +1677,117 @@ fn s17(root: &Path) -> Result<(), String> {
     drop(server);
     std::fs::write(out.join("web-console.txt"), &log).map_err(|e| format!("web-console.txt: {e}"))?;
     eprintln!("xtask: demo S17: {} in {}", made.join(", "), out.display());
+    Ok(())
+}
+
+/// S31, Spatial audio quality ladder, output modes, and listener/source overlays
+/// (`docs/research/audio.md` §9.2, `TASK-S31-11`): offline deterministic WAV renders across
+/// `R1`–`R4` & Headphones/Speakers plus headless viewport screenshots showing per-rung badges and
+/// rays/probes overlays.
+fn s31(root: &Path) -> Result<(), String> {
+    let out = root.join("docs").join("slices").join("S31");
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    step("build cav and cav-app", cargo(root, &["build", "--quiet", "-p", "cav", "-p", "cav-app"]))?;
+    let bin = |name: &str| {
+        if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            PathBuf::from(dir).join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        } else {
+            binary(root, name)
+        }
+    };
+    let (cav, app) = (bin("cav"), bin("cav-app"));
+    let path = |name: &str| out.join(name).to_string_lossy().into_owned();
+    let mut made: Vec<String> = Vec::new();
+    let mut transcript = String::new();
+
+    let wav_dir = root.join("target").join("demo-s31");
+    std::fs::create_dir_all(&wav_dir).map_err(|e| format!("{}: {e}", wav_dir.display()))?;
+    for (file, scene, rung, output, exec, extra) in [
+        ("demo-r1-panning-headphones.wav", "pass", "r1", "headphones", None, None),
+        ("demo-r1-panning-speakers.wav", "pass", "r1", "speakers", None, None),
+        (
+            "demo-r2-occlusion.wav",
+            "world-box",
+            "r2",
+            "headphones",
+            Some("add sphere at 2 7 1.25; pan 10 7 1.5; view east; zoom 3"),
+            None,
+        ),
+        (
+            "demo-r3-reverb.wav",
+            "world-box",
+            "r3",
+            "headphones",
+            Some("add sphere at 2 7 1.25; pan 10 7 1.5; view east; zoom 3"),
+            None,
+        ),
+        (
+            "demo-r4-full.wav",
+            "world-box",
+            "r4",
+            "headphones",
+            Some("add sphere at 2 7 1.25; pan 10 7 1.5; view east; zoom 3"),
+            Some("--r4-diffraction"),
+        ),
+    ] {
+        let wav_path = wav_dir.join(file).to_string_lossy().into_owned();
+        let mut args = vec![
+            "audio",
+            "render",
+            scene,
+            "--out",
+            &wav_path,
+            "--duration",
+            "0.25",
+            "--rung",
+            rung,
+            "--output",
+            output,
+        ];
+        if let Some(script) = exec {
+            args.extend(["--exec", script]);
+        }
+        if let Some(flag) = extra {
+            args.push(flag);
+        }
+        let summary = capture_within(&cav, &args, 180, None)?;
+        let bytes = std::fs::read(&wav_path).map_err(|e| format!("{wav_path}: {e}"))?;
+        if !bytes.starts_with(b"RIFF") || bytes.len() <= 44 {
+            return Err(format!("{file}: expected valid RIFF WAV output, got {} bytes", bytes.len()));
+        }
+        transcript.push_str(&format!("$ cav {}\n{summary}", args.join(" ")));
+        made.push(file.to_owned());
+    }
+
+    let scene_setup = "load world-box; add sphere at 2 7 1.25; panes 2; pane 2; view iso; pan 7 6.5 1.5; zoom 28; \
+         pane 1; eye 13 10.5 3.2 215 -14";
+    for (file, cmd) in [
+        ("app-audio-r2-rays.png", "audio occlusion; overlay audio-rays @1; overlay audio-rays @2"),
+        (
+            "app-audio-r3-probes.png",
+            "audio reverb; overlay audio-rays audio-probes @1; overlay audio-rays audio-probes @2",
+        ),
+        (
+            "app-audio-speakers.png",
+            "audio full; audio speakers; overlay audio-rays audio-probes @1; overlay audio-rays audio-probes @2",
+        ),
+    ] {
+        let script = format!("{scene_setup}; {cmd}");
+        capture_within(
+            &app,
+            &["--screenshot", &path(file), "--size", "1440x900", "--exec", &script],
+            180,
+            None,
+        )?;
+        expect_png(&out, file, [1440, 900], &mut made)?;
+        transcript.push_str(&format!("$ cav-app --screenshot {file} --size 1440x900 --exec \"{script}\"\n"));
+    }
+
+    write(&out, "demo-audio.txt", &transcript, &mut made)?;
+    eprintln!("xtask: demo S31 wrote {} files to {}:", made.len(), out.display());
+    for file in &made {
+        eprintln!("  {file}");
+    }
     Ok(())
 }
 
