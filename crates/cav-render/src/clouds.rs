@@ -1935,25 +1935,6 @@ impl CloudsGpu {
         let camera_world_xy = [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y];
         let target_world = camera.origin.to_array();
 
-        let mut cpu_c1 = CloudC1Cpu::build(
-            spec,
-            wind,
-            atm,
-            time,
-            camera_world_xy,
-            target_world,
-            observer_height_m,
-            sun_direction,
-            exposure_scale,
-            self.control,
-        );
-        if let Some(ov) = &self.test_tile_override
-            && ov.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize
-        {
-            cpu_c1.enabled = true;
-            cpu_c1.tile = ov.iter().map(|&b| f32::from(b) / 255.0).collect();
-        }
-
         if self.rung == CloudRung::VolumetricC2 && !has_override {
             let (c2_world_xy, c2_obs_h) = match self.dispatch_mode {
                 CloudDispatchMode::CloudDome { .. } => {
@@ -2095,6 +2076,22 @@ impl CloudsGpu {
                 compute_passes,
                 dispatches,
             );
+        }
+
+        let mut cpu_c1 = CloudC1Cpu::build_params(
+            spec,
+            wind,
+            atm,
+            time,
+            camera_world_xy,
+            target_world,
+            observer_height_m,
+            sun_direction,
+            exposure_scale,
+            self.control,
+        );
+        if has_override {
+            cpu_c1.enabled = true;
         }
 
         if self.resources.is_none() {

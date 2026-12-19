@@ -317,40 +317,26 @@ impl SunShadowWindows {
                     &mut self.stamped_bricks[k],
                 );
             } else {
-                // Check for any newly resident chunks/bricks inside `want` not yet stamped.
-                let new_chunks: Vec<(ChunkKey, &Arc<ChunkCells>)> = frame
-                    .chunks
-                    .iter()
-                    .filter(|(ck, c_arc)| {
-                        chunk_overlaps_box(**ck, shift, want)
-                            && !self.stamped_chunks[k].contains(&(**ck, Arc::as_ptr(*c_arc) as usize))
-                    })
-                    .map(|(ck, c_arc)| (*ck, c_arc))
-                    .collect();
-                let new_bricks: Vec<((u8, ChunkKey), &Arc<Brick>)> = if omit_coarse_bricks {
-                    Vec::new()
-                } else {
-                    frame
-                        .bricks
-                        .iter()
-                        .filter(|((lvl, bk), b_arc)| {
-                            *lvl > 0
-                                && brick_overlaps_box(*lvl, *bk, shift, want)
-                                && !self.stamped_bricks[k]
-                                    .contains(&((*lvl, *bk), Arc::as_ptr(*b_arc) as usize))
-                        })
-                        .map(|(k_b, b_arc)| (*k_b, b_arc))
-                        .collect()
-                };
-                if !new_chunks.is_empty() || !new_bricks.is_empty() {
-                    let block_grid = self.windows.grid_mut_dirty(k);
-                    for &(ck, cells) in &new_chunks {
-                        stamp_chunk(block_grid, want, ck, cells);
-                        self.stamped_chunks[k].insert((ck, Arc::as_ptr(cells) as usize));
+                // Check for any newly resident chunks/bricks inside `want` not yet stamped without
+                // allocating scratch lists on steady frames when nothing new arrived.
+                for (&ck, cells) in &frame.chunks {
+                    let key = (ck, Arc::as_ptr(cells) as usize);
+                    if chunk_overlaps_box(ck, shift, want) && !self.stamped_chunks[k].contains(&key) {
+                        let grid = self.windows.grid_mut_dirty(k);
+                        stamp_chunk(grid, want, ck, cells);
+                        self.stamped_chunks[k].insert(key);
                     }
-                    for &(bk, brick) in &new_bricks {
-                        stamp_brick(block_grid, want, bk.0, bk.1, brick, frame);
-                        self.stamped_bricks[k].insert((bk, Arc::as_ptr(brick) as usize));
+                }
+                if !omit_coarse_bricks {
+                    for (&(lvl, bk), brick) in &frame.bricks {
+                        if lvl > 0 && brick_overlaps_box(lvl, bk, shift, want) {
+                            let key = ((lvl, bk), Arc::as_ptr(brick) as usize);
+                            if !self.stamped_bricks[k].contains(&key) {
+                                let grid = self.windows.grid_mut_dirty(k);
+                                stamp_brick(grid, want, lvl, bk, brick, frame);
+                                self.stamped_bricks[k].insert(key);
+                            }
+                        }
                     }
                 }
             }

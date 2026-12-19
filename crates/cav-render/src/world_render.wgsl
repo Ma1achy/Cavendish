@@ -18,7 +18,8 @@ struct World {
     // `kappa * focal_px / tau_eff_px` (0 in orthographic views or when morph is disabled).
     seams: vec4<f32>,
     // x: fixed morph factor override when `y > 0.5` (for deterministic fixed-`m` tests); y: 1 when
-    // fixed morph override is active, else 0; z, w: unused (0).
+    // fixed morph override is active, else 0; z: bitcast<f32>(0x3F800000 | max_quad_clusters)
+    // (normalised-float-packed surface cluster offset in `visible_clusters`); w: unused (0).
     band: vec4<f32>,
     // x: quad draw end (`0..x` are quad draws); y: total draw count (`x..y` are surface draws);
     // z: 1 to expose buried brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control);
@@ -76,7 +77,7 @@ struct Draw {
 @group(0) @binding(2) var<storage, read> slots: array<Slot>;
 @group(0) @binding(3) var<storage, read> quads: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> draws: array<Draw>;
-@group(0) @binding(5) var<storage, read> culled: array<u32>;
+@group(0) @binding(5) var<storage, read> visible_clusters: array<vec2<u32>>;
 @group(0) @binding(9) var<storage, read> surface_verts: array<u32>;
 @group(0) @binding(10) var<storage, read> surface_indices: array<u32>;
 
@@ -427,29 +428,24 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
 // unlocking `cull_mode: Some(Face::Back)`.
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
-    let q = vertex / 6u;
-    var lo = 0u;
-    var hi = w.draws.x;
-    while (hi - lo) > 1u {
-        let mid = (lo + hi) / 2u;
-        if draws[mid].start <= q {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let d = draws[lo];
+    let cluster_idx = vertex / 384u;
+    let local_v = vertex % 384u;
+    let local_q = local_v / 6u;
+    let c_entry = visible_clusters[cluster_idx];
+    let c_count = c_entry.x >> 24u;
     var out: MeshOut;
     out.local = vec3<f32>(0.0);
     out.info = vec4<u32>(0u);
     out.brick = 0u;
     out.ao = 0.0;
     out.vertex_tint = vec3<f32>(1.0);
-    if culled[lo * 5u + 1u] == 0u {
+    if local_q >= c_count {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
     }
-    let word = quads[d.offset + q - d.start];
+    let draw_idx = c_entry.x & 0x00FFFFFFu;
+    let d = draws[draw_idx];
+    let word = quads[d.offset + c_entry.y + local_q];
     let plane = word.x & 63u;
     let a = (word.x >> 6u) & 31u;
     let b = (word.x >> 11u) & 31u;
@@ -766,17 +762,10 @@ fn eval_surface_vertex(
 // Single-draw smooth coarse surface vertex puller (`SurfaceArena`, 11 `u32` words = 44 B/vertex).
 @vertex
 fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
-    var lo = w.draws.x;
-    var hi = w.draws.y;
-    while (hi - lo) > 1u {
-        let mid = (lo + hi) / 2u;
-        if draws[mid].start <= vid {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let d = draws[lo];
+    let cluster_idx = vid / 192u;
+    let in_cluster = vid % 192u;
+    let c_entry = visible_clusters[(bitcast<u32>(w.band.z) & 0x007FFFFFu) + cluster_idx];
+    let c_count = c_entry.x >> 24u;
     var out: SurfaceOut;
     out.local = vec3<f32>(0.0);
     out.normal = vec3<f32>(0.0, 0.0, 1.0);
@@ -784,11 +773,13 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfaceOut {
     out.level_slot_mat_brick = vec4<u32>(0u);
     out.ao = 0.0;
     out.vertex_tint = vec3<f32>(1.0);
-    if culled[lo * 5u + 1u] == 0u {
+    if in_cluster >= c_count {
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);
         return out;
     }
-    let idx_at = d.offset + (vid - d.start);
+    let draw_idx = c_entry.x & 0x00FFFFFFu;
+    let d = draws[draw_idx];
+    let idx_at = d.offset + c_entry.y + in_cluster;
     let local_v = surface_indices[idx_at];
     let slot = slots[d.slot];
     let vert_base = bitcast<u32>(slot.hi_pad.w);

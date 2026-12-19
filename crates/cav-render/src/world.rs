@@ -540,6 +540,10 @@ impl RangeArena {
     }
 }
 
+/// Initial GPU visible-cluster compaction capacity (`16,384 * 8 B = 128 KiB`), grown by `2×`
+/// on demand for dense scenes.
+const INITIAL_VISIBLE_CLUSTERS: u32 = 16_384;
+
 /// The world's buffers that live as long as its renderer (`TASK-S25-11`, `TASK-S25-48`): written
 /// each frame with `queue.write_buffer`, their bind groups made once over the unified `QuadArena`
 /// (with zero GPU brick voxel `store` or `around` buffers).
@@ -556,10 +560,17 @@ struct Persistent {
     glow_palette: crate::tracked::TrackedBuffer,
     draws: crate::tracked::TrackedBuffer,
     indirect: crate::tracked::TrackedBuffer,
+    compact_indirect: crate::tracked::TrackedBuffer,
+    dispatch_indirect: crate::tracked::TrackedBuffer,
+    visible_draws: crate::tracked::TrackedBuffer,
+    draw_clusters: crate::tracked::TrackedBuffer,
+    visible_clusters: crate::tracked::TrackedBuffer,
+    visible_clusters_cap: u32,
     cull_uniform: crate::tracked::TrackedBuffer,
     bind_group_lit: wgpu::BindGroup,
     bind_group_data: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
+    dispatch_group: wgpu::BindGroup,
     stamp: crate::renderer::ResourceStamp,
 }
 
@@ -3238,7 +3249,10 @@ pub struct WorldPipelines {
     pub(crate) piece_group0_layout: wgpu::BindGroupLayout,
     pub(crate) piece: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
+    dispatch_layout: wgpu::BindGroupLayout,
     cull: wgpu::ComputePipeline,
+    scan: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
     cull_mode: Option<wgpu::Face>,
     stencil_state: wgpu::StencilState,
 }
@@ -3636,34 +3650,51 @@ impl WorldPipelines {
             ty,
             count: None,
         };
+        let storage_rw = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world cull"),
             entries: &[
                 compute(0, uniform),
                 compute(1, storage),
                 compute(2, storage),
-                compute(
-                    3,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+                compute(3, storage_rw),
+                compute(4, storage_rw),
+                compute(5, storage_rw),
+                compute(6, storage_rw),
+                compute(7, storage_rw),
             ],
         });
-        let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("world cull"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("world cull"),
-                bind_group_layouts: &[Some(&cull_layout)],
-                immediate_size: 0,
-            })),
-            module: &cull_module,
-            entry_point: Some("cs_cull"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+        let dispatch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world cull dispatch"),
+            entries: &[compute(0, storage_rw)],
         });
+        let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world cull"),
+            bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout)],
+            immediate_size: 0,
+        });
+        let scatter_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world cull scatter"),
+            bind_group_layouts: &[Some(&cull_layout)],
+            immediate_size: 0,
+        });
+        let cull_compute = |label, layout: &wgpu::PipelineLayout, entry_point| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                module: &cull_module,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let cull = cull_compute("world cull", &cull_pipeline_layout, "cs_cull");
+        let scan = cull_compute("world scan draws", &cull_pipeline_layout, "cs_scan_draws");
+        let scatter = cull_compute("world scatter clusters", &scatter_pipeline_layout, "cs_scatter_clusters");
         Self {
             layout,
             emitter_dummy,
@@ -3680,7 +3711,10 @@ impl WorldPipelines {
             piece_group0_layout,
             piece,
             cull_layout,
+            dispatch_layout,
             cull,
+            scan,
+            scatter,
             cull_mode: world_cull,
             stencil_state,
         }
@@ -5865,9 +5899,27 @@ impl WorldGpu {
         let deadline =
             (!effective_complete && self.meshes_a_frame.is_none()).then_some((meshing, MESH_MILLISECONDS));
         let mut deferred = false;
+        let stitches_on = !self.disable_coarse_stitches;
+        let skirts_off = self.disable_finer_skirts;
         for &key in &far_keys {
-            if self.surfaces.contains_key(&key) {
-                uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
+            if let Some(gs) = self.surfaces.get(&key) {
+                let skirts_on = !skirts_off && key.0 == 1;
+                let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
+                let buffers_ready = gs.count == 0
+                    || if per_chunk {
+                        gs.buffers.is_some()
+                    } else {
+                        gs.verts_uploaded && gs.vert_block.is_some() && gs.idx_block.is_some()
+                    };
+                let already_uploaded = gs.count != u32::MAX
+                    && source_matches
+                    && buffers_ready
+                    && gs.index_key.3 == stitches_on
+                    && gs.index_key.4 == skirts_on
+                    && gs.index_key.5 == per_chunk;
+                if !already_uploaded {
+                    uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
+                }
             } else if self.bricks.contains_key(&key) {
                 let (bytes, was_deferred) = self.ensure_coarse_brick(
                     gpu,
@@ -6329,7 +6381,7 @@ impl WorldGpu {
         };
         let rules_on = look.voxel_colour && !frame.colour_rules.is_empty();
         let glow_mask = glow_mask_of(&frame.glow);
-        let uniform = self.build_world_uniform(
+        let mut uniform = self.build_world_uniform(
             &grid,
             camera,
             view,
@@ -6354,10 +6406,12 @@ impl WorldGpu {
         }
         self.upload_frame_buffers(
             gpu,
+            pipelines,
             frame,
-            &uniform,
+            &mut uniform,
             &planes,
             &draws,
+            chunk_draw_end,
             max_mesh_slot,
             max_brick_slot,
             rules_on,
@@ -6756,15 +6810,37 @@ impl WorldGpu {
     fn upload_frame_buffers(
         &mut self,
         gpu: &Gpu,
+        pipelines: &WorldPipelines,
         frame: &WorldFrame,
-        uniform: &WorldUniform,
+        uniform: &mut WorldUniform,
         planes: &[[f32; 4]; 6],
         draws: &[[u32; 4]],
+        chunk_draw_end: usize,
         max_mesh_slot: usize,
         max_brick_slot: usize,
         rules_on: bool,
         mut uploaded_bytes: u64,
     ) {
+        let quad_draw_end = (uniform.draws[0] as usize).min(draws.len());
+        let mut max_quad_clusters = 0u32;
+        for d in &draws[..quad_draw_end] {
+            let q = d[1] / 6;
+            if q > 0 {
+                max_quad_clusters += q.div_ceil(64);
+            }
+        }
+        let mut max_surf_clusters = 0u32;
+        for d in &draws[quad_draw_end..] {
+            let tris = d[1] / 3;
+            if tris > 0 {
+                max_surf_clusters += tris.div_ceil(64);
+            }
+        }
+        let total_possible_clusters = max_quad_clusters + max_surf_clusters;
+        // Pack into `[1.0, 2.0)` normal `f32` bits so subnormal FTZ cannot zero `band[2]`.
+        debug_assert!(max_quad_clusters < (1 << 23));
+        uniform.band[2] = f32::from_bits(0x3F80_0000 | (max_quad_clusters & 0x007F_FFFF));
+
         let pre = self.effective_pre_exposure();
         let palette_hash = hash_pod_slice(&frame.colours);
         let glow_hash = (!frame.glow.is_empty()).then(|| {
@@ -6805,6 +6881,19 @@ impl WorldGpu {
         });
 
         {
+            if let (Some(p), Some(arena), Some(sv), Some(si)) = (
+                self.persistent.as_mut(),
+                self.arena.as_ref(),
+                self.surface_verts_buf.as_ref(),
+                self.surface_indices_buf.as_ref(),
+            ) && total_possible_clusters > p.visible_clusters_cap
+            {
+                let mut new_cap = p.visible_clusters_cap.max(INITIAL_VISIBLE_CLUSTERS);
+                while new_cap < total_possible_clusters {
+                    new_cap = new_cap.saturating_mul(2);
+                }
+                p.grow_visible_clusters(gpu, pipelines, arena, sv, si, new_cap);
+            }
             let p = self.persistent.as_ref().expect("made above");
             let slots_buf = &self.slots_buf;
             crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(uniform));
@@ -6844,7 +6933,15 @@ impl WorldGpu {
                 uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
             }
             if !draws.is_empty() {
-                let cull = CullUniform { planes: *planes, counts: [draws.len() as u32, 0, 0, 0] };
+                let cull = CullUniform {
+                    planes: *planes,
+                    counts: [
+                        draws.len() as u32,
+                        chunk_draw_end as u32,
+                        quad_draw_end as u32,
+                        max_quad_clusters,
+                    ],
+                };
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
                 crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(draws));
                 uploaded_bytes += (size_of::<CullUniform>() + std::mem::size_of_val(draws)) as u64;
@@ -7996,7 +8093,7 @@ impl WorldGpu {
         };
         let rules_on = look.voxel_colour && !frame.colour_rules.is_empty();
         let glow_mask = glow_mask_of(&frame.glow);
-        let uniform = self.build_world_uniform(
+        let mut uniform = self.build_world_uniform(
             &grid,
             camera,
             view,
@@ -8016,10 +8113,12 @@ impl WorldGpu {
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         self.upload_frame_buffers(
             gpu,
+            pipelines,
             frame,
-            &uniform,
+            &mut uniform,
             &planes,
             &draws,
+            chunk_draw_end,
             max_mesh_slot,
             max_brick_slot,
             rules_on,
@@ -8332,8 +8431,9 @@ impl WorldGpu {
         })
     }
 
-    /// The cull pass: one thread per drawn chunk or coarse brick (`draw.draw_items`), writing
-    /// whether its box is in the frustum (`indirect[i].instance_count = 0 | 1`).
+    /// The cull and cluster-compaction pass: culls every drawn chunk or coarse brick
+    /// (`draw.draw_items`), populates `indirect[i]`, scans visible draws deterministically, and
+    /// scatters compacted 64-item clusters for `draw_indirect`.
     pub fn cull(
         &self,
         pipelines: &WorldPipelines,
@@ -8349,7 +8449,12 @@ impl WorldGpu {
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world cull"), timestamp_writes });
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
+        pass.set_bind_group(1, &p.dispatch_group, &[]);
         pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
+        pass.set_pipeline(&pipelines.scan);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&pipelines.scatter);
+        pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
     }
 
     /// Draws the frame's level-0 chunks (`QuadArena`) and `level >= 1` smooth coarse surfaces
@@ -8398,7 +8503,7 @@ impl WorldGpu {
         };
         pass.set_bind_group(3, sun_shadow_group, &[]);
 
-        let emit_quad_runs = |pass: &mut wgpu::RenderPass<'a>, runs: &'a [Run]| {
+        let emit_quad_runs = |pass: &mut wgpu::RenderPass<'a>, runs: &'a [Run], indirect_offset: u64| {
             let mut active = runs.iter().filter(|r| !r.draws.is_empty()).peekable();
             if active.peek().is_none() {
                 return;
@@ -8419,7 +8524,8 @@ impl WorldGpu {
                         pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
                     }
                 } else if !run.quads.is_empty() {
-                    pass.draw(6 * run.quads.start..6 * run.quads.end, 0..1);
+                    debug_assert!(runs.len() <= 1, "compact_indirect covers all quad draws in one run");
+                    pass.draw_indirect(&p.compact_indirect, indirect_offset);
                 }
             }
         };
@@ -8448,17 +8554,18 @@ impl WorldGpu {
                         pass.draw_indexed_indirect(&p.indirect, (i * 20) as u64);
                     }
                 } else if !run.indices.is_empty() {
-                    pass.draw(run.indices.clone(), 0..1);
+                    debug_assert!(runs.len() <= 1, "compact_indirect covers all surface draws in one run");
+                    pass.draw_indirect(&p.compact_indirect, 32);
                 }
             }
         };
 
-        emit_quad_runs(pass, &draw.chunk_runs);
+        emit_quad_runs(pass, &draw.chunk_runs, 0);
         let chunks_end = timing.mark(pass);
         if self.aerial_near_only {
             pass.set_bind_group(2, &pipelines.aerial_dummy.bind_group, &[]);
         }
-        emit_quad_runs(pass, &draw.brick_runs);
+        emit_quad_runs(pass, &draw.brick_runs, 16);
         emit_surface_runs(pass, &draw.surface_runs);
         chunks_end
     }
@@ -8501,6 +8608,7 @@ impl WorldGpu {
                     }
                 } else if !run.quads.is_empty() {
                     draws += 1;
+                    indirect += 1;
                 }
             }
         }
@@ -8515,6 +8623,7 @@ impl WorldGpu {
                 }
             } else if !run.indices.is_empty() {
                 draws += 1;
+                indirect += 1;
             }
         }
         (draws, indirect)
@@ -8591,6 +8700,35 @@ impl Persistent {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn make_cull_bind_group(
+        device: &wgpu::Device,
+        pipelines: &WorldPipelines,
+        cull_uniform: &wgpu::Buffer,
+        draws: &wgpu::Buffer,
+        slots: &wgpu::Buffer,
+        indirect: &wgpu::Buffer,
+        compact_indirect: &wgpu::Buffer,
+        visible_draws: &wgpu::Buffer,
+        draw_clusters: &wgpu::Buffer,
+        visible_clusters: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world cull"),
+            layout: &pipelines.cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cull_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: compact_indirect.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: visible_draws.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: draw_clusters.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: visible_clusters.as_entire_binding() },
+            ],
+        })
+    }
+
     fn rebuild_bind_group(
         &mut self,
         device: &wgpu::Device,
@@ -8608,7 +8746,7 @@ impl Persistent {
             &self.slots,
             arena,
             &self.draws,
-            &self.indirect,
+            &self.visible_clusters,
             &self.colour_rules,
             &self.sway_rules,
             self.glow_palette.raw(),
@@ -8624,12 +8762,45 @@ impl Persistent {
             &self.slots,
             arena,
             &self.draws,
-            &self.indirect,
+            &self.visible_clusters,
             &self.colour_rules,
             &self.sway_rules,
             pipelines.emitter_dummy.raw(),
             surface_verts,
             surface_indices,
+        );
+    }
+
+    fn grow_visible_clusters(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        arena: &wgpu::Buffer,
+        surface_verts: &wgpu::Buffer,
+        surface_indices: &wgpu::Buffer,
+        new_cap: u32,
+    ) {
+        cav_prof::count!(work, "gpu.buffers_created", 1);
+        self.visible_clusters = crate::tracked::buffer(
+            gpu,
+            crate::tracked::GpuMemoryKind::Indirect,
+            "world visible clusters",
+            u64::from(new_cap) * 8,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        self.visible_clusters_cap = new_cap;
+        self.rebuild_bind_group(&gpu.device, pipelines, arena, surface_verts, surface_indices);
+        self.cull_group = Self::make_cull_bind_group(
+            &gpu.device,
+            pipelines,
+            &self.cull_uniform,
+            &self.draws,
+            &self.slots,
+            &self.indirect,
+            &self.compact_indirect,
+            &self.visible_draws,
+            &self.draw_clusters,
+            &self.visible_clusters,
         );
     }
 
@@ -8661,6 +8832,13 @@ impl Persistent {
             MAX_WORLD_SLOTS * 20,
             U::STORAGE | U::INDIRECT | U::COPY_SRC,
         );
+        let compact_indirect = buffer(K::Indirect, "world compact indirect", 128, U::STORAGE | U::INDIRECT);
+        let dispatch_indirect = buffer(K::Indirect, "world dispatch indirect", 16, U::STORAGE | U::INDIRECT);
+        let visible_draws = buffer(K::Indirect, "world visible draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
+        let draw_clusters = buffer(K::Indirect, "world draw clusters", MAX_WORLD_SLOTS * 4, U::STORAGE);
+        let visible_clusters_cap = INITIAL_VISIBLE_CLUSTERS;
+        let visible_clusters =
+            buffer(K::Indirect, "world visible clusters", visible_clusters_cap as usize * 8, U::STORAGE);
         let cull_uniform = buffer(K::Globals, "world cull", size_of::<CullUniform>(), U::UNIFORM);
         let bind_group_lit = Self::make_bind_group(
             &gpu.device,
@@ -8671,7 +8849,7 @@ impl Persistent {
             &slots,
             arena,
             &draws,
-            &indirect,
+            &visible_clusters,
             &colour_rules,
             &sway_rules,
             glow_palette.raw(),
@@ -8687,22 +8865,29 @@ impl Persistent {
             &slots,
             arena,
             &draws,
-            &indirect,
+            &visible_clusters,
             &colour_rules,
             &sway_rules,
             pipelines.emitter_dummy.raw(),
             surface_verts,
             surface_indices,
         );
-        let cull_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world cull"),
-            layout: &pipelines.cull_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: cull_uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: slots.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: indirect.as_entire_binding() },
-            ],
+        let cull_group = Self::make_cull_bind_group(
+            &gpu.device,
+            pipelines,
+            &cull_uniform,
+            &draws,
+            &slots,
+            &indirect,
+            &compact_indirect,
+            &visible_draws,
+            &draw_clusters,
+            &visible_clusters,
+        );
+        let dispatch_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world cull dispatch"),
+            layout: &pipelines.dispatch_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: dispatch_indirect.as_entire_binding() }],
         });
         Self {
             uniform,
@@ -8713,10 +8898,17 @@ impl Persistent {
             glow_palette,
             draws,
             indirect,
+            compact_indirect,
+            dispatch_indirect,
+            visible_draws,
+            draw_clusters,
+            visible_clusters,
+            visible_clusters_cap,
             cull_uniform,
             bind_group_lit,
             bind_group_data,
             cull_group,
+            dispatch_group,
             stamp: crate::renderer::ResourceStamp::new(),
         }
     }

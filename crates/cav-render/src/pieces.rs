@@ -135,12 +135,13 @@ pub struct PieceGpuStats {
     pub last_frame_culled_walls: u64,
 }
 
-/// GPU-ready batch referencing one cached body mesh and its instance offset in `instance_buffer`.
+/// GPU-ready batch referencing one cached body mesh and its contiguous instance slice in `instance_buffer`.
 pub(crate) struct PieceDrawBatch<'a> {
     pub(crate) vertex_buffer: &'a wgpu::Buffer,
     pub(crate) index_buffer: &'a wgpu::Buffer,
     pub(crate) index_count: u32,
     pub(crate) instance_offset_bytes: u64,
+    pub(crate) instance_count: u32,
 }
 
 /// GPU-ready piece draw batches for the current scene pass.
@@ -788,7 +789,8 @@ pub struct PieceGpu {
     instance_buffer: Option<TrackedBuffer>,
     instance_cap_bytes: u64,
     scratch_instances: Vec<PieceInstance>,
-    scratch_batch_indices: Vec<(bool, usize, u64)>,
+    scratch_sorted_instances: Vec<PieceInstance>,
+    scratch_batch_indices: Vec<(bool, usize, usize)>,
     stats: PieceGpuStats,
 }
 
@@ -997,7 +999,7 @@ impl PieceGpu {
             let flags =
                 (u32::from(selected) * FLAG_SELECTED) | (u32::from(style == DrawStyle::Paper) * FLAG_PAPER);
 
-            let offset = (self.scratch_instances.len() * size_of::<PieceInstance>()) as u64;
+            let inst_idx = self.scratch_instances.len();
             self.scratch_instances.push(PieceInstance {
                 pos,
                 cell_m: cubes.grid.pitch as f32,
@@ -1005,7 +1007,7 @@ impl PieceGpu {
                 flags,
                 _pad: [0; 3],
             });
-            self.scratch_batch_indices.push((is_transient, entry_idx, offset));
+            self.scratch_batch_indices.push((is_transient, entry_idx, inst_idx));
             total_tris += u64::from(entry.index_count) / 3;
         }
 
@@ -1016,7 +1018,22 @@ impl PieceGpu {
             return None;
         }
 
-        let needed_bytes = (self.scratch_instances.len() * size_of::<PieceInstance>()) as u64;
+        // Group identical cached meshes into contiguous instanced draws (preserving body order
+        // within each mesh via stable sort).
+        self.scratch_batch_indices.sort_by_key(|&(is_transient, entry_idx, _)| (is_transient, entry_idx));
+        let already_sorted =
+            self.scratch_batch_indices.iter().enumerate().all(|(i, &(_, _, src_idx))| i == src_idx);
+        let upload_slice: &[PieceInstance] = if already_sorted {
+            &self.scratch_instances
+        } else {
+            self.scratch_sorted_instances.clear();
+            self.scratch_sorted_instances.extend(
+                self.scratch_batch_indices.iter().map(|&(_, _, src_idx)| self.scratch_instances[src_idx]),
+            );
+            &self.scratch_sorted_instances
+        };
+
+        let needed_bytes = std::mem::size_of_val(upload_slice) as u64;
         if self.instance_buffer.is_none() || needed_bytes > self.instance_cap_bytes {
             let new_cap = needed_bytes.next_power_of_two().max(256);
             cav_prof::count!(work, "gpu.buffers_created", 1);
@@ -1030,23 +1047,33 @@ impl PieceGpu {
             self.instance_cap_bytes = new_cap;
         }
         let inst_buf = self.instance_buffer.as_ref().expect("allocated above");
-        tracked::write_buffer(gpu, inst_buf, 0, bytemuck::cast_slice(&self.scratch_instances));
+        tracked::write_buffer(gpu, inst_buf, 0, bytemuck::cast_slice(upload_slice));
 
-        let batches = self
-            .scratch_batch_indices
-            .iter()
-            .filter_map(|&(is_transient, entry_idx, offset)| {
-                let e = if is_transient { &self.transient[entry_idx] } else { &self.entries[entry_idx] };
-                Some(PieceDrawBatch {
-                    vertex_buffer: e.vertex_buffer.as_ref()?.raw(),
-                    index_buffer: e.index_buffer.as_ref()?.raw(),
+        let mut batches: Vec<PieceDrawBatch<'_>> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < self.scratch_batch_indices.len() {
+            let (is_transient, entry_idx, _) = self.scratch_batch_indices[cursor];
+            let mut run = 1usize;
+            while cursor + run < self.scratch_batch_indices.len()
+                && self.scratch_batch_indices[cursor + run].0 == is_transient
+                && self.scratch_batch_indices[cursor + run].1 == entry_idx
+            {
+                run += 1;
+            }
+            let e = if is_transient { &self.transient[entry_idx] } else { &self.entries[entry_idx] };
+            if let (Some(vb), Some(ib)) = (e.vertex_buffer.as_ref(), e.index_buffer.as_ref()) {
+                batches.push(PieceDrawBatch {
+                    vertex_buffer: vb.raw(),
+                    index_buffer: ib.raw(),
                     index_count: e.index_count,
-                    instance_offset_bytes: offset,
-                })
-            })
-            .collect();
+                    instance_offset_bytes: (cursor * size_of::<PieceInstance>()) as u64,
+                    instance_count: run as u32,
+                });
+            }
+            cursor += run;
+        }
 
-        self.stats.last_frame_instances = self.scratch_instances.len();
+        self.stats.last_frame_instances = upload_slice.len();
         self.stats.last_frame_triangles = total_tris;
         self.stats.last_frame_culled_walls = total_culled;
 
@@ -1073,11 +1100,12 @@ pub(crate) fn draw_piece_batches<'a>(
     pass.set_bind_group(2, bg2, &[]);
     pass.set_bind_group(3, bg3, &[]);
     for batch in draw.batches {
-        let inst_end = batch.instance_offset_bytes + size_of::<PieceInstance>() as u64;
+        let inst_end =
+            batch.instance_offset_bytes + u64::from(batch.instance_count) * size_of::<PieceInstance>() as u64;
         pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, draw.instance_buffer.slice(batch.instance_offset_bytes..inst_end));
         pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..batch.index_count, 0, 0..1);
+        pass.draw_indexed(0..batch.index_count, 0, 0..batch.instance_count);
     }
 }
 
