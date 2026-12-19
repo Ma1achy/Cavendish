@@ -33,7 +33,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::morton::decode;
-use super::world::{BRICK_SIDE, Brick, Chunk, ChunkKey, WorldGrid, sub_index};
+use super::tree::Leaf;
+use super::world::{BRICK_SIDE, Brick, Chunk, ChunkCells, ChunkKey, WorldGrid, sub_index};
 
 /// Cells along each side of a brick.
 pub const SIDE: usize = BRICK_SIDE as usize;
@@ -145,6 +146,35 @@ pub struct CoarseBrick {
     pub exact: bool,
 }
 
+/// Lightweight level-0 input for [`CoarseBrick::of_children_fields_from_l0`], avoiding full
+/// `CoarseBrick` allocation, normal computation, and quadric maps when only `fraction`,
+/// `mass`, and `material` are needed for coarse surface meshing.
+pub enum L0MeshInput<'a> {
+    /// Empty chunk (air).
+    Empty,
+    /// Wholly filled by a single world material.
+    Full {
+        /// World material index.
+        material: u8,
+        /// Material density, kg/m³.
+        density: f64,
+    },
+    /// Mixed chunk represented by its compact leaves and palette.
+    Cells(&'a ChunkCells),
+}
+
+struct L0FieldsScratch {
+    fraction: Vec<f32>,
+    mass: Vec<f64>,
+    material: Vec<u8>,
+}
+
+thread_local! {
+    static L0_FIELDS_SCRATCH: RefCell<L0FieldsScratch> = const {
+        RefCell::new(L0FieldsScratch { fraction: Vec::new(), mass: Vec::new(), material: Vec::new() })
+    };
+}
+
 impl CoarseBrick {
     /// An empty brick (every cell air).
     #[must_use]
@@ -192,14 +222,178 @@ impl CoarseBrick {
     /// the world materials' kg/m³.
     #[must_use]
     pub fn of_chunk(chunk: &Chunk, grid: &WorldGrid, densities: &[f64]) -> Self {
-        let masses: Vec<(u32, u8, f64)> = chunk
-            .tree
-            .leaves
-            .iter()
-            .zip(chunk.cubes(grid, densities))
-            .map(|(leaf, (_, mass, _))| (leaf.key, leaf.level, mass))
-            .collect();
-        Self::of_chunk_with_masses(chunk, grid, &masses)
+        Self::of_leaves(chunk.key, &chunk.tree.leaves, &chunk.palette, grid, densities)
+    }
+
+    /// As [`Self::of_chunk`], built from a chunk's retained [`ChunkCells`] (`leaves` and `palette`)
+    /// without re-voxelising the chunk.
+    #[must_use]
+    pub fn of_chunk_cells(cells: &ChunkCells, grid: &WorldGrid, densities: &[f64]) -> Self {
+        Self::of_leaves(cells.key, &cells.leaves, &cells.palette, grid, densities)
+    }
+
+    fn of_leaves(
+        key: ChunkKey,
+        leaves: &[Leaf],
+        palette: &[u8],
+        grid: &WorldGrid,
+        densities: &[f64],
+    ) -> Self {
+        let mut brick = Self::empty(0, key);
+        let full = f64::from(u32::from(grid.supersample).pow(3));
+        let sample = grid.sample_volume();
+        for leaf in leaves {
+            let [cx, cy, cz] = decode(leaf.key).map(|v| v as usize);
+            let side = 1usize << leaf.level;
+            let f = (f64::from(leaf.count) / full) as f32;
+            let m = palette[usize::from(leaf.material)];
+            let mass = leaf.samples() as f64 * sample * densities[usize::from(m)];
+            let share = mass / (side * side * side) as f64;
+            for z in cz..cz + side {
+                let z_base = SIDE * SIDE * z;
+                for y in cy..cy + side {
+                    let row = z_base + SIDE * y + cx;
+                    brick.fraction[row..row + side].fill(f);
+                    brick.material[row..row + side].fill(m);
+                    for cell_mass in &mut brick.mass[row..row + side] {
+                        *cell_mass += share;
+                    }
+                }
+            }
+        }
+        brick.finish_surface_fresh();
+        brick
+    }
+
+    /// Builds a level-1 [`CoarseBrick`] holding exact `fraction`, `mass`, `material`, and
+    /// `tally` directly from its eight level-0 [`L0MeshInput`]s, skipping `normal`, `quadric`, and
+    /// `error` (`normal` has 0 capacity) when used solely for smooth surface meshing and
+    /// [`Self::to_brick`]. Bit-identical on `fraction`, `mass`, and `material` to
+    /// [`Self::of_children`] over [`Self::of_chunk_cells`].
+    #[must_use]
+    pub fn of_children_fields_from_l0(
+        key: ChunkKey,
+        children: &[L0MeshInput<'_>; 8],
+        grid: &WorldGrid,
+        densities: &[f64],
+    ) -> Option<Self> {
+        let mut brick = Self {
+            level: 1,
+            key,
+            fraction: vec![0.0; CELLS],
+            mass: vec![0.0; CELLS],
+            material: vec![0; CELLS],
+            normal: Vec::new(),
+            tally: BTreeMap::new(),
+            quadric: BTreeMap::new(),
+            error: CoarseError::default(),
+            exact: true,
+        };
+        let mut any = false;
+        let mut seen = [0u64; CELLS / 64];
+        let half = SIDE / 2;
+        let full = f64::from(u32::from(grid.supersample).pow(3));
+        let sample = grid.sample_volume();
+        let cell_vol = grid.pitch * grid.pitch * grid.pitch;
+
+        L0_FIELDS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            for (octant, input) in children.iter().enumerate() {
+                let o = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
+                let ox_half = o[0] * half;
+                let oy_half = o[1] * half;
+                let oz_half = o[2] * half;
+                match input {
+                    L0MeshInput::Empty => continue,
+                    &L0MeshInput::Full { material, density } => {
+                        any = true;
+                        let cell_mass = density * cell_vol;
+                        let mut m8 = 0.0f64;
+                        for _ in 0..8 {
+                            m8 += cell_mass;
+                        }
+                        for pz in 0..half {
+                            let pz_base = SIDE * SIDE * (oz_half + pz);
+                            for py in 0..half {
+                                let py_base = pz_base + SIDE * (oy_half + py) + ox_half;
+                                for px in 0..half {
+                                    let p = py_base + px;
+                                    let word = p >> 6;
+                                    let bit = 1u64 << (p & 63);
+                                    if (seen[word] & bit) == 0 {
+                                        seen[word] |= bit;
+                                        brick.material[p] = material;
+                                        brick.fraction[p] += 1.0;
+                                        brick.mass[p] += m8;
+                                    } else {
+                                        for _ in 0..8 {
+                                            brick.add_part(p, &mut seen, material, cell_mass, 1.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    L0MeshInput::Cells(cells) => {
+                        if scratch.fraction.len() != CELLS {
+                            scratch.fraction.resize(CELLS, 0.0);
+                            scratch.mass.resize(CELLS, 0.0);
+                            scratch.material.resize(CELLS, 0);
+                        } else {
+                            scratch.fraction.fill(0.0);
+                            scratch.mass.fill(0.0);
+                            scratch.material.fill(0);
+                        }
+                        for leaf in &cells.leaves {
+                            let [cx, cy, cz] = decode(leaf.key).map(|v| v as usize);
+                            let side = 1usize << leaf.level;
+                            let f = (f64::from(leaf.count) / full) as f32;
+                            let m = cells.palette[usize::from(leaf.material)];
+                            let mass = leaf.samples() as f64 * sample * densities[usize::from(m)];
+                            let share = mass / (side * side * side) as f64;
+                            for z in cz..cz + side {
+                                let z_base = SIDE * SIDE * z;
+                                for y in cy..cy + side {
+                                    let row = z_base + SIDE * y + cx;
+                                    scratch.fraction[row..row + side].fill(f);
+                                    scratch.material[row..row + side].fill(m);
+                                    for cell_mass in &mut scratch.mass[row..row + side] {
+                                        *cell_mass += share;
+                                    }
+                                }
+                            }
+                        }
+                        for z in 0..SIDE {
+                            let pz_base = SIDE * SIDE * (oz_half + (z >> 1));
+                            let cz_base = SIDE * SIDE * z;
+                            for y in 0..SIDE {
+                                let py_base = pz_base + SIDE * (oy_half + (y >> 1)) + ox_half;
+                                let cy_base = cz_base + SIDE * y;
+                                for x in 0..SIDE {
+                                    let ci = cy_base + x;
+                                    let f = scratch.fraction[ci];
+                                    let m = scratch.material[ci];
+                                    let cm = scratch.mass[ci];
+                                    if f == 0.0 && cm == 0.0 {
+                                        continue;
+                                    }
+                                    any = true;
+                                    let p = py_base + (x >> 1);
+                                    brick.add_part(p, &mut seen, m, cm, f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if !any {
+            return None;
+        }
+        if !brick.tally.is_empty() {
+            brick.settle_materials();
+        }
+        Some(brick)
     }
 
     /// As [`Self::of_chunk`] with the leaves' masses given: `(Morton key, level, mass kg)` of each
@@ -216,12 +410,11 @@ impl CoarseBrick {
             let f = (f64::from(leaf.count) / full) as f32;
             let m = chunk.material(leaf);
             for z in cz..cz + side {
+                let z_base = SIDE * SIDE * z;
                 for y in cy..cy + side {
-                    for x in cx..cx + side {
-                        let i = index([x, y, z]);
-                        brick.fraction[i] = f;
-                        brick.material[i] = m;
-                    }
+                    let row = z_base + SIDE * y + cx;
+                    brick.fraction[row..row + side].fill(f);
+                    brick.material[row..row + side].fill(m);
                 }
             }
         }
@@ -230,14 +423,16 @@ impl CoarseBrick {
             let side = 1usize << level;
             let share = mass / (side * side * side) as f64;
             for z in cz..cz + side {
+                let z_base = SIDE * SIDE * z;
                 for y in cy..cy + side {
-                    for x in cx..cx + side {
-                        brick.mass[index([x, y, z])] += share;
+                    let row = z_base + SIDE * y + cx;
+                    for cell_mass in &mut brick.mass[row..row + side] {
+                        *cell_mass += share;
                     }
                 }
             }
         }
-        brick.finish_surface(grid);
+        brick.finish_surface_fresh();
         brick
     }
 
@@ -254,6 +449,18 @@ impl CoarseBrick {
         brick
     }
 
+    /// Builds a coarse brick holding exact `fraction`, `mass`, `material`, and `tally` from its
+    /// eight child bricks without computing `normal`, `quadric`, or `error` (`normal` has 0
+    /// capacity). Used for smooth surface meshing where only those fields are read.
+    #[must_use]
+    pub fn of_children_fields_only(
+        level: u8,
+        key: ChunkKey,
+        children: &[Option<&CoarseBrick>; 8],
+    ) -> Option<Self> {
+        Self::of_children_accumulate(level, key, children, false).map(|(brick, _, _)| brick)
+    }
+
     /// The brick of `level` and `key` from its eight children, `children[o]` the one at octant
     /// `o = x + 2y + 4z` (`None` for air): each cell's fraction is the mean of its eight
     /// children's, its mass their sum, its material the mass-majority of theirs, its quadric the
@@ -267,36 +474,83 @@ impl CoarseBrick {
         grid: &WorldGrid,
         colours: &[[u8; 3]],
     ) -> Option<Self> {
-        let mut brick = Self::empty(level, key);
+        let (mut brick, children_error, children_app) =
+            Self::of_children_accumulate(level, key, children, true)?;
+        brick.compute_normals_in_place();
+        brick.error = brick.measure_error(children, grid, colours, children_error, children_app);
+        brick.sum_quadrics(children);
+        Some(brick)
+    }
+
+    fn of_children_accumulate(
+        level: u8,
+        key: ChunkKey,
+        children: &[Option<&CoarseBrick>; 8],
+        with_normals: bool,
+    ) -> Option<(Self, f32, f32)> {
+        let mut brick = Self {
+            level,
+            key,
+            fraction: vec![0.0; CELLS],
+            mass: vec![0.0; CELLS],
+            material: vec![0; CELLS],
+            normal: if with_normals { vec![NO_NORMAL; CELLS] } else { Vec::new() },
+            tally: BTreeMap::new(),
+            quadric: BTreeMap::new(),
+            error: CoarseError::default(),
+            exact: true,
+        };
         let mut any = false;
-        let mut seen = vec![false; CELLS];
+        let mut seen = [0u64; CELLS / 64];
         let mut children_error = 0.0f32;
         let mut children_app = 0.0f32;
+        let half = SIDE / 2;
         for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
             debug_assert_eq!(child.level + 1, level);
             brick.exact &= child.exact;
             children_error = children_error.max(child.error.total());
             children_app = children_app.max(child.error.app_total());
-            let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
+            let o = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
+            let ox_half = o[0] * half;
+            let oy_half = o[1] * half;
+            let oz_half = o[2] * half;
+            let has_tally = !child.tally.is_empty();
             for z in 0..SIDE {
+                let pz_base = SIDE * SIDE * (oz_half + (z >> 1));
+                let cz_base = SIDE * SIDE * z;
                 for y in 0..SIDE {
-                    for x in 0..SIDE {
-                        let ci = index([x, y, z]);
-                        let f = child.fraction[ci];
-                        let m = child.mass[ci];
-                        if f == 0.0 && m == 0.0 {
-                            continue;
+                    let py_base = pz_base + SIDE * (oy_half + (y >> 1)) + ox_half;
+                    let cy_base = cz_base + SIDE * y;
+                    if !has_tally {
+                        for x in 0..SIDE {
+                            let ci = cy_base + x;
+                            let f = child.fraction[ci];
+                            let m = child.mass[ci];
+                            if f == 0.0 && m == 0.0 {
+                                continue;
+                            }
+                            any = true;
+                            let p = py_base + (x >> 1);
+                            brick.add_part(p, &mut seen, child.material[ci], m, f);
                         }
-                        any = true;
-                        let p = index([(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2]);
-                        match child.tally.get(&(ci as u32)) {
-                            Some(parts) => {
+                    } else {
+                        for x in 0..SIDE {
+                            let ci = cy_base + x;
+                            let f = child.fraction[ci];
+                            let m = child.mass[ci];
+                            if f == 0.0 && m == 0.0 {
+                                continue;
+                            }
+                            any = true;
+                            let p = py_base + (x >> 1);
+                            if let Some(parts) = child.tally.get(&(ci as u32)) {
                                 for &(pm, pmass, pf) in parts {
                                     brick.add_part(p, &mut seen, pm, pmass, pf);
                                 }
+                            } else {
+                                brick.add_part(p, &mut seen, child.material[ci], m, f);
                             }
-                            None => brick.add_part(p, &mut seen, child.material[ci], m, f),
                         }
                     }
                 }
@@ -305,29 +559,32 @@ impl CoarseBrick {
         if !any {
             return None;
         }
-        brick.settle_materials();
-        brick.compute_normals();
-        brick.error = brick.measure_error(children, grid, colours, children_error, children_app);
-        brick.sum_quadrics(children);
-        Some(brick)
+        if !brick.tally.is_empty() {
+            brick.settle_materials();
+        }
+        Some((brick, children_error, children_app))
     }
 
     /// What a finest-cell-scale surface needs after the fractions, masses and materials are set:
     /// normals and quadrics (the level-0 and uniform bricks have no children to sum from).
-    fn finish_surface(&mut self, _grid: &WorldGrid) {
-        self.compute_normals();
+    fn finish_surface_fresh(&mut self) {
+        self.compute_normals_in_place();
         self.own_quadrics();
     }
 
     /// Adds one child part (material `m`, mass `mass` kg, the child's volume fraction `f`) into
     /// cell `p` while the fractions are summed: the first material seen is held in `material`,
     /// a second turns the cell into a tally.
-    fn add_part(&mut self, p: usize, seen: &mut [bool], m: u8, mass: f64, f: f32) {
+    fn add_part(&mut self, p: usize, seen: &mut [u64; CELLS / 64], m: u8, mass: f64, f: f32) {
         let share = f / 8.0;
-        if !seen[p] {
-            seen[p] = true;
+        let word = p >> 6;
+        let bit = 1u64 << (p & 63);
+        if (seen[word] & bit) == 0 {
+            seen[word] |= bit;
             self.material[p] = m;
-        } else if let Some(entry) = self.tally.get_mut(&(p as u32)) {
+        } else if !self.tally.is_empty()
+            && let Some(entry) = self.tally.get_mut(&(p as u32))
+        {
             match entry.iter_mut().find(|e| e.0 == m) {
                 Some(e) => {
                     e.1 += mass;
@@ -369,11 +626,18 @@ impl CoarseBrick {
     /// negative gradient, as matter has the higher fraction.
     #[allow(clippy::needless_range_loop)]
     pub fn compute_normals(&mut self) {
+        self.normal.fill(NO_NORMAL);
+        self.compute_normals_in_place();
+    }
+
+    /// Computes normals assuming `self.normal` is already filled with [`NO_NORMAL`].
+    #[allow(clippy::needless_range_loop)]
+    pub(super) fn compute_normals_in_place(&mut self) {
         const W: [f64; 3] = [1.0, 2.0, 1.0];
         let frac = &self.fraction;
         let stride_y = SIDE;
         let stride_z = SIDE * SIDE;
-        let mut normals = vec![NO_NORMAL; CELLS];
+        let normals = &mut self.normal;
         for z in 0..SIDE {
             let cz_lo = if z == 0 { 0 } else { z - 1 };
             let cz_hi = if z + 1 == SIDE { z } else { z + 1 };
@@ -455,7 +719,6 @@ impl CoarseBrick {
                 }
             }
         }
-        self.normal = normals;
     }
 
     /// A level-0 (or uniform) brick's quadrics: one plane per surface cell.
@@ -501,15 +764,41 @@ impl CoarseBrick {
     /// Sums the children's quadrics into this brick's, moved to its cell units (a child cell is
     /// half a cell here), and keeps a cell's own plane when it has no child quadric.
     fn sum_quadrics(&mut self, children: &[Option<&CoarseBrick>; 8]) {
+        let max_child = children.iter().flatten().map(|c| c.quadric.len()).max().unwrap_or(0);
+        if max_child == 0 {
+            self.quadric.clear();
+            return;
+        }
         let mut sums: BTreeMap<u32, Quadric> = BTreeMap::new();
+        let mut items: Vec<(u32, Quadric)> = Vec::with_capacity(max_child);
         for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
+            if child.quadric.is_empty() {
+                continue;
+            }
             let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
+            let of = [o[0] as f64, o[1] as f64, o[2] as f64];
+            items.clear();
             for (&ci, q) in &child.quadric {
                 let [x, y, z] = cell_of(ci as usize);
                 let p = index([(o[0] * SIDE + x) / 2, (o[1] * SIDE + y) / 2, (o[2] * SIDE + z) / 2]);
-                let moved = q.to_parent([o[0] as f64, o[1] as f64, o[2] as f64]);
-                sums.entry(p as u32).and_modify(|s| s.add(&moved)).or_insert(moved);
+                items.push((p as u32, q.to_parent(of)));
+            }
+            // Stable sort within an octant preserves ascending `ci` addition order, and octants map
+            // to disjoint parent quadrants so merged runs never collide across octants.
+            items.sort_by_key(|&(p, _)| p);
+            let mut iter = items.iter();
+            if let Some(&(mut cur_p, mut cur_q)) = iter.next() {
+                for &(p, q) in iter {
+                    if p == cur_p {
+                        cur_q.add(&q);
+                    } else {
+                        sums.insert(cur_p, cur_q);
+                        cur_p = p;
+                        cur_q = q;
+                    }
+                }
+                sums.insert(cur_p, cur_q);
             }
         }
         self.quadric = sums;
@@ -526,32 +815,60 @@ impl CoarseBrick {
     ) -> CoarseError {
         let child_cell = grid.pitch * f64::from(1u32 << (self.level - 1));
         // Geometry: the symmetric difference of the drawn shapes at the children's resolution.
-        let side = 2 * SIDE;
         let half = SIDE / 2;
-        let mut diff = vec![false; side * side * side];
-        let mut any_diff = false;
-        for (octant, child) in children.iter().enumerate() {
-            let [ox, oy, oz] = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
-            let child_ref = *child;
-            let threshold =
-                if child_ref.is_some_and(|c| c.level == 0) { f32::MIN_POSITIVE } else { DRAW_FRACTION };
-            for pz in 0..half {
-                let fz0 = oz * SIDE + 2 * pz;
-                for py in 0..half {
-                    let fy0 = oy * SIDE + 2 * py;
-                    for px in 0..half {
-                        let p = index([ox * half + px, oy * half + py, oz * half + pz]);
-                        let drawn = self.fraction[p] >= DRAW_FRACTION;
-                        for dz in 0..2 {
-                            for dy in 0..2 {
-                                for dx in 0..2 {
-                                    let ci = index([2 * px + dx, 2 * py + dy, 2 * pz + dz]);
-                                    let fine = child_ref.is_some_and(|c| c.fraction[ci] >= threshold);
-                                    let d = fine != drawn;
-                                    if d {
-                                        any_diff = true;
-                                        diff[(ox * SIDE + 2 * px + dx)
-                                            + side * ((fy0 + dy) + side * (fz0 + dz))] = true;
+        let own = EDT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut bits = [0u64; 64 * 64];
+            let mut row_nz = [0u64; 64];
+            let mut any_diff = false;
+            for (octant, child) in children.iter().enumerate() {
+                let [ox, oy, oz] = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
+                let x_off = ox * SIDE;
+                if let Some(c) = *child {
+                    let threshold = if c.level == 0 { f32::MIN_POSITIVE } else { DRAW_FRACTION };
+                    for pz in 0..half {
+                        let fz0 = oz * SIDE + 2 * pz;
+                        let p_z = index([ox * half, oy * half, oz * half + pz]);
+                        for py in 0..half {
+                            let fy0 = oy * SIDE + 2 * py;
+                            let p_yz = p_z + SIDE * py;
+                            for px in 0..half {
+                                let drawn = self.fraction[p_yz + px] >= DRAW_FRACTION;
+                                for dz in 0..2 {
+                                    let fz = fz0 + dz;
+                                    for dy in 0..2 {
+                                        let fy = fy0 + dy;
+                                        let ci0 = index([2 * px, 2 * py + dy, 2 * pz + dz]);
+                                        let d0 = (c.fraction[ci0] >= threshold) != drawn;
+                                        let d1 = (c.fraction[ci0 + 1] >= threshold) != drawn;
+                                        if d0 || d1 {
+                                            any_diff = true;
+                                            let mask =
+                                                (u64::from(d0) | (u64::from(d1) << 1)) << (x_off + 2 * px);
+                                            bits[fy + 64 * fz] |= mask;
+                                            row_nz[fz] |= 1u64 << fy;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for pz in 0..half {
+                        let fz0 = oz * SIDE + 2 * pz;
+                        let p_z = index([ox * half, oy * half, oz * half + pz]);
+                        for py in 0..half {
+                            let fy0 = oy * SIDE + 2 * py;
+                            let p_yz = p_z + SIDE * py;
+                            for px in 0..half {
+                                if self.fraction[p_yz + px] >= DRAW_FRACTION {
+                                    any_diff = true;
+                                    let mask = 0b11u64 << (x_off + 2 * px);
+                                    for dz in 0..2 {
+                                        let fz = fz0 + dz;
+                                        row_nz[fz] |= 0b11u64 << fy0;
+                                        bits[fy0 + 64 * fz] |= mask;
+                                        bits[fy0 + 1 + 64 * fz] |= mask;
                                     }
                                 }
                             }
@@ -559,13 +876,17 @@ impl CoarseBrick {
                     }
                 }
             }
-        }
-        let own = if any_diff { thickness_voxels(&diff, [side; 3]) * child_cell } else { 0.0 };
+            if !any_diff {
+                return 0.0;
+            }
+            edt_bitgrid_64(&mut scratch, &bits, &row_nz) * child_cell
+        });
         let geometry =
             (own + f64::from(children.iter().flatten().map(|c| c.error.geometry).fold(0.0, f32::max))) as f32;
         // Appearance: a child cell whose lit colour is not its parent cell's to within 1/255.
+        let light_len = (LIGHT[0] * LIGHT[0] + LIGHT[1] * LIGHT[1] + LIGHT[2] * LIGHT[2]).sqrt();
         let mut appearance = 0.0f64;
-        for (octant, child) in children.iter().enumerate() {
+        'appearance: for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
             let [ox, oy, oz] = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
             for pz in 0..half {
@@ -593,7 +914,7 @@ impl CoarseBrick {
                                             let Some(pn) = decode_normal(self.normal[p]) else {
                                                 continue;
                                             };
-                                            let v = lit(colours, self.material[p], pn);
+                                            let v = lit(colours, self.material[p], pn, light_len);
                                             parent_lit = Some(v);
                                             v
                                         }
@@ -601,9 +922,10 @@ impl CoarseBrick {
                                     let Some(cn) = decode_normal(child.normal[ci]) else {
                                         continue;
                                     };
-                                    let b = lit(colours, child.material[ci], cn);
+                                    let b = lit(colours, child.material[ci], cn, light_len);
                                     if a.iter().zip(b).any(|(u, v)| (u - v).abs() > 1.0) {
-                                        appearance = appearance.max(child_cell);
+                                        appearance = child_cell;
+                                        break 'appearance;
                                     }
                                 }
                             }
@@ -720,10 +1042,9 @@ impl CoarseBrick {
 }
 
 /// `colour` of `material` lit as the world shader lights a face with `normal`, in 8-bit units.
-fn lit(colours: &[[u8; 3]], material: u8, normal: [f64; 3]) -> [f64; 3] {
+fn lit(colours: &[[u8; 3]], material: u8, normal: [f64; 3], light_len: f64) -> [f64; 3] {
     let base = colours.get(usize::from(material)).copied().unwrap_or([128; 3]);
-    let l = (LIGHT[0] * LIGHT[0] + LIGHT[1] * LIGHT[1] + LIGHT[2] * LIGHT[2]).sqrt();
-    let key = ((normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2]) / l).max(0.0);
+    let key = ((normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2]) / light_len).max(0.0);
     base.map(|c| f64::from(c) * (0.38 + 0.62 * key))
 }
 
@@ -808,19 +1129,6 @@ impl Quadric {
         m
     }
 
-    #[allow(clippy::needless_range_loop)]
-    fn of_matrix(m: &[[f64; 4]; 4]) -> Self {
-        let mut out = [0.0f32; 10];
-        let mut k = 0;
-        for a in 0..4 {
-            for b in a..4 {
-                out[k] = m[a][b] as f32;
-                k += 1;
-            }
-        }
-        Self(out)
-    }
-
     /// Adds `other` (same frame).
     pub fn add(&mut self, other: &Self) {
         for (a, b) in self.0.iter_mut().zip(other.0) {
@@ -833,27 +1141,43 @@ impl Quadric {
     /// weight (the area of the cell it stands for) quarters.
     #[must_use]
     pub fn to_parent(&self, o: [f64; 3]) -> Self {
-        let m = self.matrix();
-        // v' = A v with A = [[I, 0], [-16 oᵀ, 1/2]]: e' = e/2 − 16 (o·n).
-        let a = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [-(SIDE as f64) / 2.0 * o[0], -(SIDE as f64) / 2.0 * o[1], -(SIDE as f64) / 2.0 * o[2], 0.5],
-        ];
-        let mut tmp = [[0.0; 4]; 4];
-        for i in 0..4 {
-            for j in 0..4 {
-                tmp[i][j] = (0..4).map(|k| a[i][k] * m[k][j]).sum();
-            }
-        }
-        let mut out = [[0.0; 4]; 4];
-        for i in 0..4 {
-            for j in 0..4 {
-                out[i][j] = 0.25 * (0..4).map(|k| tmp[i][k] * a[j][k]).sum::<f64>();
-            }
-        }
-        Self::of_matrix(&out)
+        let sx = -(SIDE as f64) / 2.0 * o[0];
+        let sy = -(SIDE as f64) / 2.0 * o[1];
+        let sz = -(SIDE as f64) / 2.0 * o[2];
+        let q = &self.0;
+        let m00 = f64::from(q[0]);
+        let m01 = f64::from(q[1]);
+        let m02 = f64::from(q[2]);
+        let m03 = f64::from(q[3]);
+        let m11 = f64::from(q[4]);
+        let m12 = f64::from(q[5]);
+        let m13 = f64::from(q[6]);
+        let m22 = f64::from(q[7]);
+        let m23 = f64::from(q[8]);
+        let m33 = f64::from(q[9]);
+
+        let t30 = sx * m00 + sy * m01 + sz * m02 + 0.5 * m03;
+        let t31 = sx * m01 + sy * m11 + sz * m12 + 0.5 * m13;
+        let t32 = sx * m02 + sy * m12 + sz * m22 + 0.5 * m23;
+        let t33 = sx * m03 + sy * m13 + sz * m23 + 0.5 * m33;
+
+        let out03 = 0.25 * (m00 * sx + m01 * sy + m02 * sz + m03 * 0.5);
+        let out13 = 0.25 * (m01 * sx + m11 * sy + m12 * sz + m13 * 0.5);
+        let out23 = 0.25 * (m02 * sx + m12 * sy + m22 * sz + m23 * 0.5);
+        let out33 = 0.25 * (t30 * sx + t31 * sy + t32 * sz + t33 * 0.5);
+
+        Self([
+            (0.25 * m00) as f32,
+            (0.25 * m01) as f32,
+            (0.25 * m02) as f32,
+            out03 as f32,
+            (0.25 * m11) as f32,
+            (0.25 * m12) as f32,
+            out13 as f32,
+            (0.25 * m22) as f32,
+            out23 as f32,
+            out33 as f32,
+        ])
     }
 
     /// The point minimising the sum (pulled gently towards `toward`, the cell's centre, where the
@@ -907,6 +1231,7 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
 const STACK_EDT: usize = 64;
 
 struct EdtScratch {
+    d64: Vec<f64>,
     d: Vec<f64>,
     line: Vec<f64>,
     out: Vec<f64>,
@@ -917,6 +1242,7 @@ struct EdtScratch {
 thread_local! {
     static EDT_SCRATCH: RefCell<EdtScratch> = const {
         RefCell::new(EdtScratch {
+            d64: Vec::new(),
             d: Vec::new(),
             line: Vec::new(),
             out: Vec::new(),
@@ -924,6 +1250,148 @@ thread_local! {
             z: Vec::new(),
         })
     };
+}
+
+fn edt_bitgrid_64(scratch: &mut EdtScratch, bits: &[u64; 64 * 64], row_nz: &[u64; 64]) -> f64 {
+    const N: usize = 64;
+    const BIG: f64 = 1e20;
+    if scratch.d64.len() != N * N * N {
+        scratch.d64.resize(N * N * N, 0.0);
+    }
+    let d = &mut scratch.d64;
+    let mut line = [0.0f64; N];
+    let mut out = [0.0f64; N];
+    let mut v = [0usize; N];
+    let mut z_buf = [0.0f64; N + 1];
+    let mut xz_nz = [0u64; N];
+    let mut xy_nz = [0u64; N];
+
+    for (z, &rmask) in row_nz.iter().enumerate() {
+        let mut rm = rmask;
+        while rm != 0 {
+            let y = rm.trailing_zeros() as usize;
+            rm &= rm - 1;
+            let b = bits[y + N * z];
+            xz_nz[z] |= b;
+            xy_nz[y] |= b;
+            for (x, slot) in line.iter_mut().enumerate() {
+                *slot = if ((b >> x) & 1) != 0 { BIG } else { 0.0 };
+            }
+            edt_line_into(&line, &mut out, &mut v, &mut z_buf);
+            let base = N * (y + N * z);
+            let mut xm = b;
+            while xm != 0 {
+                let x = xm.trailing_zeros() as usize;
+                xm &= xm - 1;
+                d[base + x] = out[x];
+            }
+        }
+    }
+
+    for (z, &xmask) in xz_nz.iter().enumerate() {
+        let mut xm = xmask;
+        let z_base = N * N * z;
+        let row_base = N * z;
+        while xm != 0 {
+            let x = xm.trailing_zeros() as usize;
+            xm &= xm - 1;
+            for (y, slot) in line.iter_mut().enumerate() {
+                *slot = d[z_base + N * y + x];
+            }
+            edt_line_into(&line, &mut out, &mut v, &mut z_buf);
+            let mut ym = row_nz[z];
+            while ym != 0 {
+                let y = ym.trailing_zeros() as usize;
+                ym &= ym - 1;
+                if ((bits[row_base + y] >> x) & 1) != 0 {
+                    d[z_base + N * y + x] = out[y];
+                }
+            }
+        }
+    }
+
+    let mut m = 0.0f64;
+    for (y, &xmask) in xy_nz.iter().enumerate() {
+        let mut xm = xmask;
+        while xm != 0 {
+            let x = xm.trailing_zeros() as usize;
+            xm &= xm - 1;
+            let col_base = N * y + x;
+            for (z, slot) in line.iter_mut().enumerate() {
+                *slot = d[col_base + N * N * z];
+            }
+            edt_line_into(&line, &mut out, &mut v, &mut z_buf);
+            for z in 0..N {
+                if ((bits[y + N * z] >> x) & 1) != 0 {
+                    m = m.max(out[z]);
+                    d[col_base + N * N * z] = 0.0;
+                }
+            }
+        }
+    }
+
+    if m >= BIG { N as f64 } else { 2.0 * m.sqrt() - 1.0 }
+}
+
+fn edt_grid_and_max(scratch: &mut EdtScratch, set: &[bool], dims: [usize; 3], big: f64) -> f64 {
+    let EdtScratch { d64: _, d, line: h_line, out: h_out, v: h_v, z: h_z } = scratch;
+    let [nx, ny, nz] = dims;
+    let mut line_stack = [0.0f64; STACK_EDT];
+    let mut out_stack = [0.0f64; STACK_EDT];
+    let mut v_stack = [0usize; STACK_EDT];
+    let mut z_stack = [0.0f64; STACK_EDT + 1];
+    for axis in 0..3 {
+        let (n, stride) = match axis {
+            0 => (nx, 1),
+            1 => (ny, nx),
+            _ => (nz, nx * ny),
+        };
+        let (outer_a, outer_b) = match axis {
+            0 => (ny, nz),
+            1 => (nx, nz),
+            _ => (nx, ny),
+        };
+        let (line, out, v, z) = if n <= STACK_EDT {
+            (&mut line_stack[..n], &mut out_stack[..n], &mut v_stack[..n], &mut z_stack[..=n])
+        } else {
+            h_line.resize(n, 0.0);
+            h_out.resize(n, 0.0);
+            h_v.resize(n, 0);
+            h_z.resize(n + 1, 0.0);
+            (&mut h_line[..], &mut h_out[..], &mut h_v[..], &mut h_z[..])
+        };
+        for b in 0..outer_b {
+            for a in 0..outer_a {
+                let base = match axis {
+                    0 => a * nx + b * nx * ny,
+                    1 => a + b * nx * ny,
+                    _ => a + b * nx,
+                };
+                let mut any_nz = false;
+                for (i, dst) in line.iter_mut().enumerate() {
+                    let val = d[base + i * stride];
+                    any_nz |= val != 0.0;
+                    *dst = val;
+                }
+                if !any_nz {
+                    continue;
+                }
+                edt_line_into(line, out, v, z);
+                for (i, &val) in out.iter().enumerate() {
+                    d[base + i * stride] = val;
+                }
+            }
+        }
+    }
+    let m = d.iter().zip(set).filter(|(_, b)| **b).map(|(v, _)| *v).fold(0.0, f64::max);
+    if m >= big {
+        // No non-member anywhere: the set fills the grid; its thickness is the grid's.
+        return nx.min(ny).min(nz) as f64;
+    }
+    // A ball centred on a voxel: twice its distance to the nearest non-member's centre, less the
+    // voxel. Exact for an odd thickness; an even one is under-reported by one voxel (its ball is
+    // centred between two voxels), which callers allow for.
+    2.0 * m.sqrt() - 1.0
 }
 
 /// The thickness, in voxels, of the set `set` (a `dims` grid, index `x + nx (y + ny z)`): twice
@@ -939,64 +1407,13 @@ pub fn thickness_voxels(set: &[bool], dims: [usize; 3]) -> f64 {
         return 0.0;
     }
     let big = 1e20f64;
-    let [nx, ny, nz] = dims;
     EDT_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        let EdtScratch { d, line: h_line, out: h_out, v: h_v, z: h_z } = &mut *scratch;
         // Squared distance to the nearest non-member; a grid with no non-member is bounded by the
         // brick's edge (the set reaching the edge is cut there, as every measurement here is).
-        d.clear();
-        d.extend(set.iter().map(|&b| if b { big } else { 0.0 }));
-        let mut line_stack = [0.0f64; STACK_EDT];
-        let mut out_stack = [0.0f64; STACK_EDT];
-        let mut v_stack = [0usize; STACK_EDT];
-        let mut z_stack = [0.0f64; STACK_EDT + 1];
-        for axis in 0..3 {
-            let (n, stride) = match axis {
-                0 => (nx, 1),
-                1 => (ny, nx),
-                _ => (nz, nx * ny),
-            };
-            let (outer_a, outer_b) = match axis {
-                0 => (ny, nz),
-                1 => (nx, nz),
-                _ => (nx, ny),
-            };
-            let (line, out, v, z) = if n <= STACK_EDT {
-                (&mut line_stack[..n], &mut out_stack[..n], &mut v_stack[..n], &mut z_stack[..=n])
-            } else {
-                h_line.resize(n, 0.0);
-                h_out.resize(n, 0.0);
-                h_v.resize(n, 0);
-                h_z.resize(n + 1, 0.0);
-                (&mut h_line[..], &mut h_out[..], &mut h_v[..], &mut h_z[..])
-            };
-            for b in 0..outer_b {
-                for a in 0..outer_a {
-                    let base = match axis {
-                        0 => a * nx + b * nx * ny,
-                        1 => a + b * nx * ny,
-                        _ => a + b * nx,
-                    };
-                    for (i, dst) in line.iter_mut().enumerate() {
-                        *dst = d[base + i * stride];
-                    }
-                    edt_line_into(line, out, v, z);
-                    for (i, &val) in out.iter().enumerate() {
-                        d[base + i * stride] = val;
-                    }
-                }
-            }
-        }
-        let m = d.iter().zip(set).filter(|(_, b)| **b).map(|(v, _)| *v).fold(0.0, f64::max);
-        if m >= big {
-            // No non-member anywhere: the set fills the grid; its thickness is the grid's.
-            return nx.min(ny).min(nz) as f64;
-        }
-        // A ball centred on a voxel: twice its distance to the nearest non-member's centre, less the
-        // voxel. Exact for an odd thickness; an even one is under-reported by one voxel (its ball is
-        // centred between two voxels), which callers allow for.
-        2.0 * m.sqrt() - 1.0
+        scratch.d.clear();
+        scratch.d.extend(set.iter().map(|&b| if b { big } else { 0.0 }));
+        edt_grid_and_max(&mut scratch, set, dims, big)
     })
 }
 

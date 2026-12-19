@@ -985,7 +985,13 @@ impl CompiledExpr {
 
     pub(crate) fn eval(&self, x: f64, y: f64, seed: u64) -> f64 {
         let n = self.ops.len();
-        if n <= 512 {
+        if n <= 64 {
+            let mut regs = [0.0_f64; 64];
+            self.eval_into(x, y, seed, &mut regs[..n])
+        } else if n <= 192 {
+            let mut regs = [0.0_f64; 192];
+            self.eval_into(x, y, seed, &mut regs[..n])
+        } else if n <= 512 {
             let mut regs = [0.0_f64; 512];
             self.eval_into(x, y, seed, &mut regs[..n])
         } else {
@@ -3535,7 +3541,15 @@ impl SharedHeightProgram {
                 }
             }
         };
-        if n <= 512 {
+        if n <= 64 {
+            let mut regs = [0.0_f64; 64];
+            self.prog.eval_into(x, y, self.seed, &mut regs[..n]);
+            emit_members(&regs[..n], out);
+        } else if n <= 192 {
+            let mut regs = [0.0_f64; 192];
+            self.prog.eval_into(x, y, self.seed, &mut regs[..n]);
+            emit_members(&regs[..n], out);
+        } else if n <= 512 {
             let mut regs = [0.0_f64; 512];
             self.prog.eval_into(x, y, self.seed, &mut regs[..n]);
             emit_members(&regs[..n], out);
@@ -3695,6 +3709,16 @@ impl LayerSolid {
                     .map_or_else(|| height.eval(x, y, self.seed), |c| c.eval(x, y, self.seed)),
             ),
             Layer::Forest { surface, .. } => Some(surface.eval(x, y, self.seed)),
+        }
+    }
+
+    /// Evaluates whether any part of this layer (including all forest wood & foliage parts)
+    /// may overlap or cover `b`, avoiding duplicate per-part forest checks during coarse probes.
+    #[must_use]
+    pub fn probe_cover(&self, b: &Aabb) -> Cover {
+        match &self.layer {
+            Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.eval.cover(b),
+            _ => self.cover(b),
         }
     }
 
@@ -4000,6 +4024,28 @@ impl Generator {
         &self.solids
     }
 
+    /// Appends every layer piece whose bounding box overlaps `boxed` into `out` without building a
+    /// temporary piece list for the whole recipe.
+    pub fn push_overlapping_pieces<'a>(&'a self, boxed: &Aabb, out: &mut Vec<Piece<'a>>) {
+        for s in &self.solids {
+            if let Some(parts) = &s.forest {
+                if !parts.wood.bounds().overlaps(boxed) {
+                    continue;
+                }
+                out.push(Piece { solid: &parts.wood, material: parts.bark_material });
+                out.push(Piece { solid: &parts.foliage, material: parts.foliage_material });
+                if let (Some(solid), Some(mat)) = (&parts.foliage_shade, parts.foliage_shade_material) {
+                    out.push(Piece { solid, material: mat });
+                }
+                if let (Some(solid), Some(mat)) = (&parts.foliage_tip, parts.foliage_tip_material) {
+                    out.push(Piece { solid, material: mat });
+                }
+            } else if s.bounds().overlaps(boxed) {
+                out.push(Piece { solid: s, material: s.material() });
+            }
+        }
+    }
+
     /// The layers as the world's pieces ([`Piece`]), for a world built beside other pieces.
     #[must_use]
     pub fn pieces(&self) -> Vec<Piece<'_>> {
@@ -4046,16 +4092,23 @@ impl Generator {
         grid: &WorldGrid,
         key: ChunkKey,
     ) -> Result<Option<Chunk>, VoxelError> {
-        if before.is_empty() {
-            return Self::chunk_of_pieces(&self.pieces(), grid, key, &|local, sub| {
-                global_sample(grid, key, local, sub)
-            });
+        check_chunk_inputs(grid, key)?;
+        if let Some(p) = before.iter().find(|p| usize::from(p.material) >= MAX_MATERIALS) {
+            return Err(VoxelError(format!(
+                "material {} is past the {MAX_MATERIALS} a world holds",
+                p.material
+            )));
         }
-        let own = self.pieces();
-        let mut combined = Vec::with_capacity(before.len() + own.len());
-        combined.extend_from_slice(before);
-        combined.extend_from_slice(&own);
-        Self::voxelise_pieces(&combined, grid, key)
+        let sample_at = |local: [u32; 3], sub: [u32; 3]| global_sample(grid, key, local, sub);
+        let whole = sample_box_by(grid.supersample, [0; 3], CHUNK_SIDE, &sample_at);
+        let mut near: Vec<Piece<'_>> = Vec::with_capacity(before.len() + 8);
+        for &p in before {
+            if p.solid.bounds().overlaps(&whole) {
+                near.push(p);
+            }
+        }
+        self.push_overlapping_pieces(&whole, &mut near);
+        Self::chunk_of_near(near, grid, key, &sample_at)
     }
 
     /// Voxelises `pieces` (in order of precedence) for chunk `key` on `grid` using global `i64`
@@ -4100,6 +4153,15 @@ impl Generator {
         let whole = sample_box_by(grid.supersample, [0; 3], CHUNK_SIDE, sample_at);
         let near: Vec<Piece<'_>> =
             pieces.iter().copied().filter(|p| p.solid.bounds().overlaps(&whole)).collect();
+        Self::chunk_of_near(near, grid, key, sample_at)
+    }
+
+    fn chunk_of_near(
+        near: Vec<Piece<'_>>,
+        grid: &WorldGrid,
+        key: ChunkKey,
+        sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
+    ) -> Result<Option<Chunk>, VoxelError> {
         if near.is_empty() {
             return Ok(None);
         }
@@ -4107,10 +4169,13 @@ impl Generator {
         let full = (k3 * k3 * k3) as u8;
         let active_buf: Vec<usize> = (0..near.len()).collect();
         let col_caches = (0..near.len()).map(|_| ColCache::Unknown).collect();
+        let col_boxes = vec![GlobalColBox::Unknown; near.len()];
         let mut walk = GlobalChunkWalk {
             near: &near,
             col_caches,
+            col_boxes,
             shared_groups: Vec::new(),
+            group_box_buf: Vec::new(),
             active_buf,
             supersample: grid.supersample,
             full,
@@ -4123,11 +4188,20 @@ impl Generator {
         if walk.leaves.is_empty() {
             return Ok(None);
         }
-        let mut palette: Vec<u8> = walk.leaves.iter().map(|l| l.material).collect();
-        palette.sort_unstable();
-        palette.dedup();
+        let mut present = [false; MAX_MATERIALS];
+        for l in &walk.leaves {
+            present[usize::from(l.material)] = true;
+        }
+        let mut palette = Vec::with_capacity(8);
+        let mut remap = [0u8; MAX_MATERIALS];
+        for (m, &has) in present.iter().enumerate() {
+            if has {
+                remap[m] = palette.len() as u8;
+                palette.push(m as u8);
+            }
+        }
         for leaf in &mut walk.leaves {
-            leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+            leaf.material = remap[usize::from(leaf.material)];
         }
         let samples: u64 = walk.leaves.iter().map(Leaf::samples).sum();
         let tree = VoxTree::build_within(grid.chunk_grid(key), walk.leaves, samples as f64, Budget::DEFAULT)?;
@@ -4566,6 +4640,34 @@ fn classify_cell_cached(
     let b_idx = ((cell[1] >> 3) as usize) * 4 + ((cell[0] >> 3) as usize);
     let lx = (cell[0] & 7) as usize;
     let ly = (cell[1] & 7) as usize;
+    if active.len() == 1 {
+        let idx = active[0];
+        let piece = &near[idx];
+        let mut inside = 0u8;
+        for c in 0..k {
+            for b in 0..k {
+                let row_in_block = ly * k + b;
+                for a in 0..k {
+                    let point = sample_at(cell, [a as u32, b as u32, c as u32]);
+                    *work += 1;
+                    let hit = match &col_caches[idx] {
+                        ColCache::None | ColCache::Unknown => piece.solid.contains(point),
+                        ColCache::Grid(grid) => match &grid.blocks[b_idx] {
+                            Some(block) => {
+                                let (bot, top) = block.cols_data[row_in_block * block.cols + lx * k + a];
+                                point.z >= bot && point.z <= top
+                            }
+                            None => piece.solid.contains(point),
+                        },
+                    };
+                    if hit {
+                        inside += 1;
+                    }
+                }
+            }
+        }
+        return (inside > 0).then_some((inside, piece.material));
+    }
     let mut per = [0u16; MAX_MATERIALS + 1];
     let mut inside = 0u8;
     for c in 0..k {
@@ -4617,10 +4719,19 @@ struct SharedChunkGrid {
     blocks: Vec<Option<SharedChunkCols>>,
 }
 
+#[derive(Clone)]
+enum GlobalColBox {
+    Unknown,
+    None,
+    Slots([Option<(f64, f64)>; 5]),
+}
+
 struct GlobalChunkWalk<'a, F> {
     near: &'a [Piece<'a>],
     col_caches: Vec<ColCache>,
+    col_boxes: Vec<GlobalColBox>,
     shared_groups: Vec<SharedChunkGrid>,
+    group_box_buf: Vec<Option<(f64, f64)>>,
     active_buf: Vec<usize>,
     supersample: u8,
     full: u8,
@@ -4694,6 +4805,63 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
         Ok(())
     }
 
+    fn cover_high(&mut self, idx: usize, block: &Aabb, level: u8, corner: [u32; 3]) -> Cover {
+        let piece = &self.near[idx];
+        let slot =
+            if level >= 5 { 0 } else { 1 + ((corner[1] >> 4) as usize) * 2 + ((corner[0] >> 4) as usize) };
+        match &self.col_boxes[idx] {
+            GlobalColBox::None => return piece.solid.cover(block),
+            GlobalColBox::Slots(slots) => {
+                if let Some((raw_lo, raw_hi)) = slots[slot] {
+                    return piece.solid.cover_with_height_box(block, raw_lo, raw_hi);
+                }
+            }
+            GlobalColBox::Unknown => {
+                if piece.solid.height_box_raw(block.lo.x, block.hi.x, block.lo.y, block.hi.y).is_none() {
+                    self.col_boxes[idx] = GlobalColBox::None;
+                    return piece.solid.cover(block);
+                }
+                self.col_boxes[idx] = GlobalColBox::Slots([None; 5]);
+            }
+        }
+        if let Some(gk) = piece.solid.height_group()
+            && piece.solid.eval_height_group_box(
+                block.lo.x,
+                block.hi.x,
+                block.lo.y,
+                block.hi.y,
+                &mut self.group_box_buf,
+            )
+        {
+            for (other_idx, other) in self.near.iter().enumerate() {
+                if let Some(ogk) = other.solid.height_group()
+                    && ogk.group == gk.group
+                    && let Some(Some(raw)) = self.group_box_buf.get(ogk.member).copied()
+                {
+                    if matches!(self.col_boxes[other_idx], GlobalColBox::Unknown) {
+                        self.col_boxes[other_idx] = GlobalColBox::Slots([None; 5]);
+                    }
+                    if let GlobalColBox::Slots(slots) = &mut self.col_boxes[other_idx] {
+                        slots[slot] = Some(raw);
+                    }
+                }
+            }
+            if let GlobalColBox::Slots(slots) = &self.col_boxes[idx]
+                && let Some((raw_lo, raw_hi)) = slots[slot]
+            {
+                return piece.solid.cover_with_height_box(block, raw_lo, raw_hi);
+            }
+        }
+        let raw = piece
+            .solid
+            .height_box_raw(block.lo.x, block.hi.x, block.lo.y, block.hi.y)
+            .expect("height_box_raw consistent");
+        if let GlobalColBox::Slots(slots) = &mut self.col_boxes[idx] {
+            slots[slot] = Some(raw);
+        }
+        piece.solid.cover_with_height_box(block, raw.0, raw.1)
+    }
+
     fn visit(
         &mut self,
         active_start: usize,
@@ -4708,8 +4876,8 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
         for pos in active_start..active_start + active_len {
             let idx = self.active_buf[pos];
             self.work += 1;
-            let piece = &self.near[idx];
             let cover = if level <= 3 {
+                let piece = &self.near[idx];
                 let bx = (corner[0] >> 3) as usize;
                 let by = (corner[1] >> 3) as usize;
                 let b_idx = by * 4 + bx;
@@ -4754,8 +4922,9 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
                     }
                 }
             } else {
-                piece.solid.cover(&boxed)
+                self.cover_high(idx, &boxed, level, corner)
             };
+            let piece = &self.near[idx];
             match cover {
                 Cover::Outside => {}
                 Cover::Inside => {

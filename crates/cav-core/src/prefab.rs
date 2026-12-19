@@ -1194,7 +1194,18 @@ impl PrefabSpatialIndex {
         let nx = i64::from(tx1) - i64::from(tx0) + 1;
         let ny = i64::from(ty1) - i64::from(ty0) + 1;
         let mut local_instances: Vec<Arc<PrefabInstanceSolid>> = Vec::new();
-        if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
+        if nx == 1 && ny == 1 {
+            let list = self.tiles.get(tx0, ty0);
+            if list.is_empty() {
+                return Vec::new();
+            }
+            for &idx in list {
+                let inst = &self.instances[idx];
+                if inst.bounds().overlaps(boxed) {
+                    local_instances.push(Arc::clone(inst));
+                }
+            }
+        } else if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
             let mut candidate_ids: Vec<usize> = Vec::new();
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {

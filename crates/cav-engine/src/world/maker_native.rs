@@ -167,7 +167,7 @@ fn made(
     if let Some(bytes) = record
         && let Ok(cells) = packed::decode_cells(&bytes, world.grid.supersample, key)
     {
-        return Made::Cached(cells);
+        return Made::Cached(cells.map(Arc::new));
     }
     let strong_memo = memo.upgrade();
     match (make_one(world, want, use_cut, strong_memo.as_deref()), strong_cache) {
@@ -177,7 +177,7 @@ fn made(
                 hash,
                 &world.grid,
                 key,
-                cells.as_ref(),
+                cells.as_deref(),
             );
             Made::Stored(cells)
         }

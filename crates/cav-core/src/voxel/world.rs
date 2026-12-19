@@ -677,11 +677,20 @@ pub fn voxelise_chunk_within(
         return Ok(None);
     }
     // The palette: the world materials the leaves name, ascending; leaves renamed to it.
-    let mut palette: Vec<u8> = walk.leaves.iter().map(|l| l.material).collect();
-    palette.sort_unstable();
-    palette.dedup();
+    let mut present = [false; MAX_MATERIALS];
+    for l in &walk.leaves {
+        present[usize::from(l.material)] = true;
+    }
+    let mut palette = Vec::with_capacity(8);
+    let mut remap = [0u8; MAX_MATERIALS];
+    for (m, &has) in present.iter().enumerate() {
+        if has {
+            remap[m] = palette.len() as u8;
+            palette.push(m as u8);
+        }
+    }
     for leaf in &mut walk.leaves {
-        leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+        leaf.material = remap[usize::from(leaf.material)];
     }
     let samples: u64 = walk.leaves.iter().map(Leaf::samples).sum();
     // The tree's own unit is one sample's worth; masses come from `Chunk::cubes`.
