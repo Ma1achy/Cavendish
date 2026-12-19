@@ -4402,6 +4402,7 @@ impl WorldGpu {
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.manual_light = group.is_some();
         self.auto_light = None;
+        self.auto_light_pending = false;
         self.light = group;
         if self.light.is_none() {
             self.haze_cores.clear();

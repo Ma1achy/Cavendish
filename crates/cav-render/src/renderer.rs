@@ -1685,6 +1685,8 @@ impl Renderer {
                 Some(w) => {
                     if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
                         world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    } else {
+                        world.clear_auto_light_pending();
                     }
                     gpu.checked(|| {
                         // A tower's LOD view names an explicit list; a camera pane on the cut steps the
