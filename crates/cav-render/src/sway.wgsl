@@ -25,9 +25,10 @@ fn sway_kind_of(byte: u32) -> u32 {
     return byte & 7u;
 }
 
-// Decodes the 5-bit quantised bend/flutter weight (`0..1`) from a packed sidecar byte.
+// Decodes the 4-bit quantised bend/flutter weight (`0..1`) from a legacy packed sidecar byte
+// (bit `7` is reserved for `0x80`-tagged per-corner pin masks and is never set here).
 fn sway_weight_of(byte: u32) -> f32 {
-    return f32((byte >> 3u) & 31u) / 31.0;
+    return f32((byte >> 3u) & 15u) / 15.0;
 }
 
 // Smooth cubic-filtered triangle wave in `[-1, 1]` (`GPU Gems 3` ch. 16 style), pure function of phase turns.
@@ -47,7 +48,18 @@ fn sway_flutter_fade(dist_m: f32, level: u32, fade_dist_m: f32) -> f32 {
 }
 
 // Pure rest-position + time displacement vector in metres (`world_render` twin of `sway::sway_displace`).
-fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u32) -> vec3<f32> {
+// All displacement depends strictly on continuous unquantised rest position `pos_rel`, `mode`
+// (`SwayKind`), canonicalised `sway_rules`, and the per-corner rigid-attachment pin mask in bits
+// `3..6` of `sway_byte` (when bit `7` is set) so adjacent voxels of the same `SwayKind` — even
+// across material stripes or chunk boundaries — receive identical `(dx, dy, dz)` at shared
+// corners with zero gaps or tearing.
+fn world_sway_displace(
+    pos_rel: vec3<f32>,
+    material: u32,
+    level: u32,
+    word_y: u32,
+    corner_uv: vec2<u32>,
+) -> vec3<f32> {
     if w.wind[0].x < 0.5 {
         return vec3<f32>(0.0);
     }
@@ -56,12 +68,19 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
     let r1 = sway_rules[2u * material + 1u];
 
     var mode = u32(r0.x + 0.5);
-    var weight = 1.0;
+    var pin = 1.0;
+    var legacy_packed = false;
     if sb != 0u {
         mode = sway_kind_of(sb);
-        weight = sway_weight_of(sb);
+        if (sb & 128u) != 0u {
+            let c_idx = corner_uv.x + (2u * corner_uv.y);
+            pin = f32((sb >> (3u + c_idx)) & 1u);
+        } else {
+            legacy_packed = true;
+            pin = sway_weight_of(sb);
+        }
     }
-    if (mode == 0u) || (weight <= 0.0) {
+    if (mode == 0u) || (pin <= 0.0) {
         return vec3<f32>(0.0);
     }
 
@@ -84,7 +103,7 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
         let xi = clamp((pos_rel.z - pivot_z_rel) / h_scale, 0.0, 1.0);
         let modal_shape = 1.5 * xi * xi - 0.5 * xi * xi * xi;
         let gust_env = 0.65 + 0.35 * sin(along * r1.x - t * r0.z * SWAY_TAU);
-        let bend_xy = d_hat * (r0.y * modal_shape * weight * gust_env * (0.25 + 0.75 * u_norm) * gust);
+        let bend_xy = d_hat * (r0.y * modal_shape * pin * gust_env * (0.25 + 0.75 * u_norm) * gust);
 
         var flutter = vec3<f32>(0.0);
         let fade = sway_flutter_fade(dist_m, level, r1.w);
@@ -92,7 +111,7 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
             let px = dot(p_w, vec3<f32>(1.73, 0.91, 1.37));
             let py = dot(p_w, vec3<f32>(0.83, 1.97, 1.13));
             let pz = dot(p_w, vec3<f32>(1.41, 1.29, 2.11));
-            let f_scale = r1.y * weight * fade * (0.25 + 0.75 * u_norm) * gust;
+            let f_scale = r1.y * pin * fade * (0.25 + 0.75 * u_norm) * gust;
             flutter = vec3<f32>(
                 sway_smooth_wave(t * r1.z + px * 0.25),
                 sway_smooth_wave(t * (r1.z * 1.13) + py * 0.25),
@@ -103,44 +122,44 @@ fn world_sway_displace(pos_rel: vec3<f32>, material: u32, level: u32, word_y: u3
     }
 
     if mode == 2u {
-        // ---- 2. Grass / tall flora: base-pinned quadratic bend + meadow gust ripples ----
-        let bend = weight * weight;
-        let ripple = sway_smooth_wave((along * r1.x - t * r0.z * max(speed, 0.5)) * 0.15915494 + cross_p * 0.11);
+        // ---- 2. Grass / tall flora: continuous meadow gust ripples + root-pinned bend ----
+        let bend = select(pin, pin * pin, legacy_packed);
+        let ripple = sway_smooth_wave(((along * r1.x - t * r0.z * max(speed, 0.5)) * 0.15915494) + cross_p * 0.11 + p_w.z * 0.05);
         let lean = (0.45 + 0.55 * ripple) * r0.y * u_norm * gust * bend;
-        let horiz = d_hat * lean + e_v * (0.15 * lean * sway_smooth_wave(t * r1.z + cross_p * 0.7));
+        let horiz = d_hat * lean + e_v * (0.15 * lean * sway_smooth_wave(t * r1.z + cross_p * 0.7 + along * 0.23));
         let drop_z = -0.5 * dot(horiz, horiz) / max(r0.w, 0.5);
         return vec3<f32>(horiz.x, horiz.y, drop_z);
     }
 
     if mode == 3u {
-        // ---- 3. Cloth / sails / banners: edge-pinned travelling wave + downwind billow ----
-        let pin_sq = weight * weight;
-        let travel = sin(weight * r1.x - t * r0.z * max(speed, 1.0) + cross_p * 0.35);
-        let billow = r0.w * (u_norm * u_norm) * (1.0 - (2.0 * weight - 1.0) * (2.0 * weight - 1.0) * 0.35);
-        let edge_flutter = sin(weight * (r1.x * 3.5) - t * r1.z * max(speed, 1.0)) * r1.y * pin_sq;
-        let lat = (travel * r0.y * weight + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
+        // ---- 3. Cloth / sails / banners: continuous world-space travelling wave + downwind billow ----
+        let phase = along * r1.x + cross_p * 0.35 + p_w.z * 0.25;
+        let travel = sin(phase - t * r0.z * max(speed, 1.0));
+        let billow = r0.w * 0.45 * (u_norm * u_norm) * (0.75 + 0.25 * cos(phase * 0.5 - t * r0.z * 0.7));
+        let edge_flutter = sin(phase * 3.5 - t * r1.z * max(speed, 1.0)) * r1.y;
+        let lat = (travel * r0.y + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
         return vec3<f32>(
-            d_hat.x * billow * weight + e_v.x * lat,
-            d_hat.y * billow * weight + e_v.y * lat,
-            0.25 * lat * weight,
-        );
+            d_hat.x * billow + e_v.x * lat,
+            d_hat.y * billow + e_v.y * lat,
+            0.25 * lat,
+        ) * pin;
     }
 
     if mode == 4u {
-        // ---- 4. Ropes / cables (`sin(pi * w)`) ----
-        let env = sin(SWAY_PI * weight);
+        // ---- 4. Ropes / cables: continuous span wave pinned at rigid endpoints ----
+        let env = select(pin, sin(SWAY_PI * pin), legacy_packed);
         let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
-        let flutter = sin(2.0 * SWAY_PI * weight + t * r1.z + along * 0.2) * r1.y;
-        let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * u_norm * u_norm);
+        let flutter = sin(t * r1.z + along * 0.6 + cross_p * 0.6 + p_w.z * 0.4) * r1.y;
+        let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * 0.25 * u_norm * u_norm);
         return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * env;
     }
 
     if mode == 5u {
-        // ---- 5. Hanging ropes / chains / lanterns: coherent pendulum (`env = weight`) ----
+        // ---- 5. Hanging ropes / chains / lanterns: continuous pendulum pinned at top bracket ----
         let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
-        let flutter = sin(t * r1.z + along * 0.2 + cross_p * 0.13) * r1.y;
-        let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * u_norm * u_norm);
-        return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * weight;
+        let flutter = sin(t * r1.z + along * 0.2 + cross_p * 0.13 + p_w.z * 0.35) * r1.y;
+        let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * 0.25 * u_norm * u_norm);
+        return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * pin;
     }
 
     return vec3<f32>(0.0);

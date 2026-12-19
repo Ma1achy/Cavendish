@@ -195,38 +195,44 @@ pub fn vertex_tint(at: VertexTintAt) -> [f32; 3] {
         at.pos_rel[1] + at.origin_mod[1],
         at.pos_rel[2] + at.origin_mod[2],
     ];
+    let p_xy = [world_pos[0].rem_euclid(256.0), world_pos[1].rem_euclid(256.0)];
     let detail_weight = 1.0 / (1.0 + 0.5 * at.level as f32);
-    let n_warm = smooth_noise3(world_pos, 32.0, 8, 0x6B8B_4567) * 2.0 - 1.0;
-    let n_hue = smooth_noise3(world_pos, 32.0, 8, 0x327B_23C6) * 2.0 - 1.0;
-    let n_detail = (smooth_noise3(world_pos, 8.0, 32, 0x5E2D_8A19) * 2.0 - 1.0) * detail_weight;
-    let elev = world_pos[2] / (18.0 + world_pos[2].abs());
+    let n_macro_a = smooth_noise3(world_pos, 32.0, 8, 0x6B8B_4567) * 2.0 - 1.0;
+    let n_macro_b = smooth_noise3(world_pos, 64.0, 4, 0x327B_23C6) * 2.0 - 1.0;
+    let tau_256 = 0.024543693_f32;
+    let wave_a = ((p_xy[0] * 7.0 + p_xy[1] * 5.0) * tau_256 + world_pos[2] * 0.14 + 1.5 * n_macro_a).sin();
+    let wave_b = ((-p_xy[0] * 4.0 + p_xy[1] * 7.0) * tau_256 + world_pos[2] * 0.10 + 1.3 * n_macro_b).cos();
+    let warm_sweep = (0.68 * wave_a + 0.50 * n_macro_a).clamp(-1.0, 1.0);
+    let cool_emerald = (0.62 * wave_b + 0.45 * n_macro_b).clamp(-1.0, 1.0);
+    let elev = world_pos[2] / (16.0 + world_pos[2].abs());
     let top_sun = at.normal_z.max(0.0);
     let under_cool = (-at.normal_z).max(0.0);
+    let lod_macro = n_macro_a * detail_weight;
 
     let r = 1.0
-        + n_warm * 0.095
-        + n_hue * -0.040
-        + n_detail * 0.055
-        + elev * 0.045
-        + top_sun * 0.035
-        + under_cool * -0.045
-        + at.crown_xi * 0.055;
+        + warm_sweep * 0.115
+        + cool_emerald * -0.055
+        + lod_macro * 0.015
+        + elev * 0.075
+        + top_sun * 0.055
+        + under_cool * -0.065
+        + at.crown_xi * 0.085;
     let g = 1.0
-        + n_warm * 0.055
-        + n_hue * 0.045
-        + n_detail * 0.060
-        + elev * 0.025
-        + top_sun * 0.030
-        + under_cool * -0.020
-        + at.crown_xi * 0.065;
+        + warm_sweep * 0.075
+        + cool_emerald * 0.055
+        + lod_macro * 0.018
+        + elev * 0.040
+        + top_sun * 0.045
+        + under_cool * -0.025
+        + at.crown_xi * 0.105;
     let b = 1.0
-        + n_warm * -0.075
-        + n_hue * 0.030
-        + n_detail * 0.040
-        + elev * -0.020
-        + top_sun * -0.015
-        + under_cool * 0.030
-        + at.crown_xi * -0.015;
+        + warm_sweep * -0.095
+        + cool_emerald * 0.045
+        + lod_macro * 0.010
+        + elev * -0.035
+        + top_sun * -0.025
+        + under_cool * 0.045
+        + at.crown_xi * -0.030;
     [r.clamp(0.76, 1.24), g.clamp(0.76, 1.24), b.clamp(0.76, 1.24)]
 }
 

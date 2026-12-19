@@ -105,6 +105,7 @@ fn hdr_sky_view(bloom_strength: f32, yaw: f64, pitch: f64) -> ViewSpec {
                 ..BloomSpec::beauty()
             },
             quality: PostQuality::Standard,
+            ..PostSpec::beauty()
         }),
         ..LookSpec::data()
     });

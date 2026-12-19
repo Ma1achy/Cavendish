@@ -1460,6 +1460,40 @@ pub fn greedy_mesh_chunk(cells: &ChunkCells, neighbours: [Option<&ChunkCells>; 6
     mesh
 }
 
+/// Returns `true` when `sb` permits greedy merging across adjacent cells (`rigid` or
+/// interior all-free `Foliage`/`Grass` cells; `ClothSail`/`RopeCable`/`RopeHanging` and
+/// rigid-boundary swaying cells stay `1x1` to eliminate curved T-junction bowing gaps).
+#[inline]
+pub(crate) fn sway_byte_allows_merge(sb: u8) -> bool {
+    sb == 0 || ((sb & 7) < 3 && ((sb & 0x80) == 0 || (sb & 0xF8) == 0xF8))
+}
+
+/// Canonicalises `sway_rules` so all materials sharing the same active [`SwayKind`] (`1..=5`)
+/// evaluate identical amplitude/frequency/stiffness/wavenumber parameters on the GPU.
+/// Prevents shared-edge tearing between adjacent swaying materials (e.g. striped flags or
+/// hanging lanterns attached to chains).
+#[must_use]
+pub fn canonical_sway_rules(rules: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let mut out = rules.to_vec();
+    let mut first_by_kind: [Option<([f32; 4], [f32; 4])>; 6] = [None; 6];
+    for pair in rules.as_chunks::<2>().0 {
+        let tag = (pair[0][0] + 0.5).floor().clamp(0.0, 255.0) as usize;
+        if (1..=5).contains(&tag) && first_by_kind[tag].is_none() {
+            first_by_kind[tag] = Some((pair[0], pair[1]));
+        }
+    }
+    for pair in out.as_chunks_mut::<2>().0 {
+        let tag = (pair[0][0] + 0.5).floor().clamp(0.0, 255.0) as usize;
+        if (1..=5).contains(&tag)
+            && let Some((r0, r1)) = first_by_kind[tag]
+        {
+            pair[0] = r0;
+            pair[1] = r1;
+        }
+    }
+    out
+}
+
 /// Converts a flat `WorldGpu::sway_rules` table (`2 × vec4<f32>` per material) into per-material
 /// [`SwayKind`] tags.
 #[must_use]
@@ -2090,13 +2124,235 @@ pub fn greedy_mesh_chunk_with_sway_into(
         }
         let _ = mesh_from_occ::<true>(cells_buf, None, occ_z_mask, face_skip, state, slot, out);
         sway_out.reserve(out.vertices.len() / 4);
+        let mut needs_split = false;
         for quad in out.vertices.as_chunks_mut::<4>().0 {
             let (m, s) = keys[usize::from(quad[0].attributes[1])];
-            for v in quad {
+            for v in &mut *quad {
                 v.attributes[1] = m - 1;
             }
             let restored = if s == 0 || drop == 0 { s } else { (s & 7) | (((s >> 3) << drop) << 3) };
+            if !sway_byte_allows_merge(restored) {
+                let face = usize::from(quad[0].attributes[0]);
+                let axis = face / 2;
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                if quad[2].cell[u] - quad[0].cell[u] > 1 || quad[2].cell[w] - quad[0].cell[w] > 1 {
+                    needs_split = true;
+                }
+            }
             sway_out.push(restored);
+        }
+        if needs_split {
+            let old_verts = std::mem::take(&mut out.vertices);
+            let old_sway = std::mem::take(sway_out);
+            out.indices.clear();
+            for (quad, sb) in old_verts.as_chunks::<4>().0.iter().zip(old_sway) {
+                let face = usize::from(quad[0].attributes[0]);
+                let axis = face / 2;
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let plane = quad[0].cell[axis];
+                let a = quad[0].cell[u];
+                let b = quad[0].cell[v];
+                let width = quad[2].cell[u] - a;
+                let height = quad[2].cell[v] - b;
+                let mat = quad[0].attributes[1];
+                if sway_byte_allows_merge(sb) || (width == 1 && height == 1) {
+                    emit_quad(out, face, axis, u, v, plane, a, b, width, height, mat, slot);
+                    sway_out.push(sb);
+                } else {
+                    for dv in 0..height {
+                        for du in 0..width {
+                            emit_quad(out, face, axis, u, v, plane, a + du, b + dv, 1, 1, mat, slot);
+                            sway_out.push(sb);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct WorldSwayScratch {
+    rigid_occ: Box<[[u64; 34]; 34]>,
+    free_verts: Box<[[u64; 33]; 33]>,
+    sway_grid: Box<[u8; CHUNK_CELLS]>,
+}
+
+impl WorldSwayScratch {
+    fn new() -> Self {
+        Self {
+            rigid_occ: vec![[0u64; 34]; 34].into_boxed_slice().try_into().expect("34 rows"),
+            free_verts: vec![[0u64; 33]; 33].into_boxed_slice().try_into().expect("33 rows"),
+            sway_grid: vec![0u8; CHUNK_CELLS].into_boxed_slice().try_into().expect("CHUNK_CELLS"),
+        }
+    }
+}
+
+thread_local! {
+    static WORLD_SWAY_SCRATCH: std::cell::RefCell<WorldSwayScratch> =
+        std::cell::RefCell::new(WorldSwayScratch::new());
+}
+
+/// Meshes `cells` for [`WorldGpu`] and populates `sway_out` with per-quad watertight corner-pin
+/// sway sidecars (`kind | (free_4bits << 3) | 0x80`). Zero allocations on rigid chunks.
+pub fn mesh_with_world_sway_into(
+    cells: &ChunkCells,
+    neighbours: [Option<&ChunkCells>; 6],
+    want_ao: bool,
+    sway_kinds: &[SwayKind],
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
+    if cells.leaves.is_empty() || !palette_has_sway(&cells.palette, sway_kinds) {
+        sway_out.clear();
+        if want_ao {
+            ao_mesh::greedy_mesh_chunk_ao_into(cells, neighbours, 0, out);
+        } else {
+            greedy_mesh_chunk_into(cells, neighbours, 0, out);
+            out.ao = false;
+        }
+        return;
+    }
+    WORLD_SWAY_SCRATCH.with(|scratch_cell| {
+        let mut sc = scratch_cell.borrow_mut();
+        let WorldSwayScratch { rigid_occ, free_verts, sway_grid } = &mut *sc;
+        rigid_occ.fill([0u64; 34]);
+        sway_grid.fill(0);
+
+        for leaf in &cells.leaves {
+            let mat = cells.palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
+            let kind = sway_kinds.get(usize::from(mat)).copied().unwrap_or(SwayKind::None);
+            let [cx, cy, cz] = cav_core::voxel::morton::decode(leaf.key);
+            let side = (1u32 << leaf.level).min(CHUNK_SIDE - cx.max(cy).max(cz));
+            if side == 0 {
+                continue;
+            }
+            if kind == SwayKind::None {
+                let x_bits = (u64::MAX >> (64 - side)) << (cx + 1);
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        rigid_occ[(z + 1) as usize][(y + 1) as usize] |= x_bits;
+                    }
+                }
+            } else {
+                let k = kind.as_u8();
+                for z in cz..cz + side {
+                    for y in cy..cy + side {
+                        let base = cell_index([cx, y, z]);
+                        sway_grid[base..base + side as usize].fill(k);
+                    }
+                }
+            }
+        }
+
+        for (face, nb) in neighbours.iter().enumerate() {
+            let Some(nb) = nb else { continue };
+            let axis = face / 2;
+            let layer = facing_layer(face);
+            for leaf in &nb.leaves {
+                let mat = nb.palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
+                let kind = sway_kinds.get(usize::from(mat)).copied().unwrap_or(SwayKind::None);
+                if kind != SwayKind::None {
+                    continue;
+                }
+                let lo = cav_core::voxel::morton::decode(leaf.key);
+                let side = 1u32 << leaf.level;
+                if layer < lo[axis] || layer >= lo[axis] + side {
+                    continue;
+                }
+                match axis {
+                    0 => {
+                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                                rigid_occ[(z + 1) as usize][(y + 1) as usize] |= bit;
+                            }
+                        }
+                    }
+                    1 => {
+                        let rim_y = if face == 2 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
+                            rigid_occ[(z + 1) as usize][rim_y] |= x_bits;
+                        }
+                    }
+                    _ => {
+                        let rim_z = if face == 4 { 0usize } else { 33 };
+                        let span_x = side.min(CHUNK_SIDE - lo[0]);
+                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
+                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
+                            rigid_occ[rim_z][(y + 1) as usize] |= x_bits;
+                        }
+                    }
+                }
+            }
+        }
+
+        for vz in 0..=32usize {
+            for vy in 0..=32usize {
+                let pair = rigid_occ[vz][vy]
+                    | rigid_occ[vz][vy + 1]
+                    | rigid_occ[vz + 1][vy]
+                    | rigid_occ[vz + 1][vy + 1];
+                let pinned = pair | (pair >> 1);
+                free_verts[vz][vy] = (!pinned) & ((1u64 << 33) - 1);
+            }
+        }
+
+        for z in 0..32usize {
+            for y in 0..32usize {
+                let row_free =
+                    free_verts[z][y] & free_verts[z][y + 1] & free_verts[z + 1][y] & free_verts[z + 1][y + 1];
+                let row_base = (z * 32 + y) * 32;
+                for x in 0..32usize {
+                    let k = sway_grid[row_base + x];
+                    if k != 0 {
+                        let all_free = k < 3 && (((row_free >> x) & 3) == 3);
+                        sway_grid[row_base + x] = if all_free { k | 0xF8 } else { k | 0x80 };
+                    }
+                }
+            }
+        }
+
+        if want_ao {
+            ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
+                cells,
+                neighbours,
+                0,
+                Some(&sway_grid[..]),
+                out,
+                sway_out,
+            );
+        } else {
+            greedy_mesh_chunk_with_sway_into(cells, neighbours, 0, Some(&sway_grid[..]), out, sway_out);
+            out.ao = false;
+        }
+
+        for (qi, quad) in out.vertices.as_chunks::<4>().0.iter().enumerate() {
+            let s = sway_out[qi];
+            if s == 0 {
+                continue;
+            }
+            let face = usize::from(quad[0].attributes[0]);
+            let axis = face / 2;
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            let plane = quad[0].cell[axis];
+            let a = quad[0].cell[u];
+            let b = quad[0].cell[w];
+            let width = quad[2].cell[u] - a;
+            let height = quad[2].cell[w] - b;
+            let free_at = |du: u16, dv: u16| -> u8 {
+                let mut c = [0usize; 3];
+                c[axis] = usize::from(plane);
+                c[u] = usize::from(a + du);
+                c[w] = usize::from(b + dv);
+                ((free_verts[c[2]][c[1]] >> c[0]) & 1) as u8
+            };
+            let mask = free_at(0, 0)
+                | (free_at(width, 0) << 1)
+                | (free_at(0, height) << 2)
+                | (free_at(width, height) << 3);
+            sway_out[qi] = (s & 7) | (mask << 3) | 0x80;
         }
     });
 }
@@ -2131,12 +2387,10 @@ fn mesh_chunk_for_world(
             Vec::new(),
         );
     }
-    let sway_grid = compute_chunk_sway_bytes(cells, neighbours, sway_kinds);
-    if want_ao {
-        ao_mesh::greedy_mesh_chunk_ao_with_sway(cells, neighbours, 0, sway_grid.as_deref())
-    } else {
-        greedy_mesh_chunk_with_sway(cells, neighbours, 0, sway_grid.as_deref())
-    }
+    let mut mesh = Mesh::default();
+    let mut sway = Vec::new();
+    mesh_with_world_sway_into(cells, neighbours, want_ao, sway_kinds, &mut mesh, &mut sway);
+    (mesh, sway)
 }
 
 /// [`greedy_mesh`] as it was before TASK-S4-27, cell by cell: the reference its test holds it to.
@@ -3479,6 +3733,9 @@ pub struct WorldGpu {
     /// True while [`crate::renderer::Renderer`] prepares a pane drawn through the `Rgba16Float`
     /// HDR route (`TASK-S21-17`), deferring `neutral_tone` from `daylight.wgsl` to the final pass.
     pub(crate) hdr_linear: bool,
+    /// Linear pre-exposure scale (`P = 2^e_p`, `0.0` defaults to `1.0`) applied to uploaded glow
+    /// palettes and `light_irradiance` (`TASK-S21-40`).
+    pub(crate) pre_exposure: f32,
     /// Active `< 6 px` emitter splat threshold in pixels (`0.0` disables splat exclusion, e.g. under
     /// `SplatControl::NoRule` or on the display route; `TASK-S21-20`).
     pub(crate) splat_threshold_px: f32,
@@ -3852,11 +4109,22 @@ impl WorldGpu {
     /// next prepared frame.
     pub fn set_visual_sway(&mut self, wind: crate::sway::WindFrameState, rules: Vec<[f32; 4]>) {
         self.wind_state = wind;
-        if self.sway_rules != rules {
-            self.sway_rules_hash = hash_pod_slice(&rules);
-            self.sway_kinds = sway_kinds_from_rules(&rules);
-            self.sway_rules = rules;
+        let canonical = canonical_sway_rules(&rules);
+        if self.sway_rules != canonical {
+            self.sway_rules_hash = hash_pod_slice(&canonical);
+            self.sway_kinds = sway_kinds_from_rules(&canonical);
+            self.sway_rules = canonical;
         }
+    }
+
+    /// Sets the photometric pre-exposure linear scale (`P = 2^e_p`, `TASK-S21-40`) applied to
+    /// emitter glow palettes and light-volume irradiance on GPU upload/shading.
+    pub fn set_pre_exposure(&mut self, scale: f32) {
+        self.pre_exposure = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    }
+
+    pub(crate) fn effective_pre_exposure(&self) -> f32 {
+        if self.pre_exposure > 0.0 && self.pre_exposure.is_finite() { self.pre_exposure } else { 1.0 }
     }
 
     /// Sets surface wetness fraction and `DryAlbedo` failing-control flag (`TASK-S21-39`).
@@ -4199,6 +4467,7 @@ impl WorldGpu {
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
             daylight: self.daylight,
+            pre_exposure: self.pre_exposure,
             hdr_linear: self.hdr_linear,
             splat_threshold_px: self.splat_threshold_px,
             splat_control_code: self.splat_control_code,
@@ -6015,27 +6284,14 @@ impl WorldGpu {
             *coarse_mesh_buf =
                 greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
         } else {
-            let sway_grid = compute_chunk_sway_bytes(&own_cells, nb_refs, sway_kinds);
-            if want_ao {
-                ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
-                    &own_cells,
-                    nb_refs,
-                    0,
-                    sway_grid.as_deref(),
-                    coarse_mesh_buf,
-                    coarse_sway_bytes,
-                );
-            } else {
-                greedy_mesh_chunk_with_sway_into(
-                    &own_cells,
-                    nb_refs,
-                    0,
-                    sway_grid.as_deref(),
-                    coarse_mesh_buf,
-                    coarse_sway_bytes,
-                );
-                coarse_mesh_buf.ao = false;
-            }
+            mesh_with_world_sway_into(
+                &own_cells,
+                nb_refs,
+                want_ao,
+                sway_kinds,
+                coarse_mesh_buf,
+                coarse_sway_bytes,
+            );
         }
 
         let Some((slot, old_block)) = self.bricks.get(&key).map(|gb| (gb.slot, gb.block)) else {
@@ -6154,8 +6410,11 @@ impl WorldGpu {
         rules_on: bool,
         mut uploaded_bytes: u64,
     ) {
+        let pre = self.effective_pre_exposure();
         let palette_hash = hash_pod_slice(&frame.colours);
-        let glow_hash = (!frame.glow.is_empty()).then(|| hash_pod_slice(&frame.glow));
+        let glow_hash = (!frame.glow.is_empty()).then(|| {
+            hash_pod_slice(&frame.glow) ^ u64::from(pre.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
         let colour_rules_hash = rules_on.then(|| hash_pod_slice(&frame.colour_rules));
         let sway_on = !self.sway_rules.is_empty() && uniform.wind[0][0] > 0.5;
         let sway_hash = sway_on.then_some(self.sway_rules_hash);
@@ -6172,7 +6431,19 @@ impl WorldGpu {
         };
 
         let palette_data = palette_dirty.then(|| colour_palette(&frame.colours));
-        let glow_data = glow_dirty.then(|| glow_palette(&frame.glow));
+        let glow_data = glow_dirty.then(|| {
+            let mut glow = glow_palette(&frame.glow);
+            if (pre - 1.0).abs() > 0.0 {
+                for row in &mut glow {
+                    if row[3] > 0.5 {
+                        row[0] *= pre;
+                        row[1] *= pre;
+                        row[2] *= pre;
+                    }
+                }
+            }
+            glow
+        });
         let rules_data = rules_dirty.then(|| colour_rules_table(&frame.colour_rules));
         let sway_data = sway_dirty.then(|| {
             if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] }
@@ -7114,27 +7385,14 @@ impl WorldGpu {
                 coarse_mesh_buf =
                     greedy_mesh_by_cells(&own_cells.materials(), layers.each_ref().map(Option::as_deref), 0);
             } else {
-                let sway_grid = compute_chunk_sway_bytes(&own_cells, nb_refs, &sway_kinds);
-                if want_ao {
-                    ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
-                        &own_cells,
-                        nb_refs,
-                        0,
-                        sway_grid.as_deref(),
-                        &mut coarse_mesh_buf,
-                        &mut coarse_sway_bytes,
-                    );
-                } else {
-                    greedy_mesh_chunk_with_sway_into(
-                        &own_cells,
-                        nb_refs,
-                        0,
-                        sway_grid.as_deref(),
-                        &mut coarse_mesh_buf,
-                        &mut coarse_sway_bytes,
-                    );
-                    coarse_mesh_buf.ao = false;
-                }
+                mesh_with_world_sway_into(
+                    &own_cells,
+                    nb_refs,
+                    want_ao,
+                    &sway_kinds,
+                    &mut coarse_mesh_buf,
+                    &mut coarse_sway_bytes,
+                );
             }
 
             let slot = match self.bricks.get_mut(&key) {
@@ -7465,7 +7723,7 @@ impl WorldGpu {
         WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
-            forward: [forward[0], forward[1], forward[2], 0.0],
+            forward: [forward[0], forward[1], forward[2], self.effective_pre_exposure()],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], morph_scale],
             band: band_override,

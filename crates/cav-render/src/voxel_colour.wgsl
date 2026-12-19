@@ -106,24 +106,30 @@ fn vc_smooth_noise3(world_pos: vec3<f32>, cell_m: f32, period: u32, seed: u32) -
     return mix(y0, y1, u.z);
 }
 
+const VC_TAU_256: f32 = 0.024543693;
+
 // Painterly Cube World-style linear-RGB vertex tint around `vec3(1.0)`, clamped to `[0.76, 1.24]`:
-// combines broad `32 m` biome warmth/emerald drift, `8 m` quad-scale weathering/foliage clusters,
-// smooth elevation warmth, top-vs-underside sunlight bounce, and optional local tree-crown rise.
+// combines broad `30-64 m` macro-scale warm-crest to cool-emerald/slate sweeps, smooth elevation
+// warmth, top-vs-underside sunlight bounce, and optional tree-crown rise (zero short-range jitter).
 fn vc_gradient_tint(world_pos: vec3<f32>, normal_z: f32, detail_weight: f32, crown_xi: f32) -> vec3<f32> {
-    let n_warm = vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
-    let n_hue = vc_smooth_noise3(world_pos, 32.0, 8u, 0x327B23C6u) * 2.0 - 1.0;
-    let n_detail = (vc_smooth_noise3(world_pos, 8.0, 32u, 0x5E2D8A19u) * 2.0 - 1.0) * detail_weight;
-    let elev = world_pos.z / (18.0 + abs(world_pos.z));
+    let p_xy = world_pos.xy - 256.0 * floor(world_pos.xy / 256.0);
+    let n_macro_a = vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
+    let n_macro_b = vc_smooth_noise3(world_pos, 64.0, 4u, 0x327B23C6u) * 2.0 - 1.0;
+    let wave_a = sin((p_xy.x * 7.0 + p_xy.y * 5.0) * VC_TAU_256 + world_pos.z * 0.14 + 1.5 * n_macro_a);
+    let wave_b = cos((-p_xy.x * 4.0 + p_xy.y * 7.0) * VC_TAU_256 + world_pos.z * 0.10 + 1.3 * n_macro_b);
+    let warm_sweep = clamp(0.68 * wave_a + 0.50 * n_macro_a, -1.0, 1.0);
+    let cool_emerald = clamp(0.62 * wave_b + 0.45 * n_macro_b, -1.0, 1.0);
+    let elev = world_pos.z / (16.0 + abs(world_pos.z));
     let top_sun = max(normal_z, 0.0);
     let under_cool = max(-normal_z, 0.0);
 
     let tint = vec3<f32>(1.0)
-        + n_warm * vec3<f32>(0.095, 0.055, -0.075)
-        + n_hue * vec3<f32>(-0.040, 0.045, 0.030)
-        + n_detail * vec3<f32>(0.055, 0.060, 0.040)
-        + elev * vec3<f32>(0.045, 0.025, -0.020)
-        + top_sun * vec3<f32>(0.035, 0.030, -0.015)
-        + under_cool * vec3<f32>(-0.045, -0.020, 0.030)
-        + crown_xi * vec3<f32>(0.055, 0.065, -0.015);
+        + warm_sweep * vec3<f32>(0.115, 0.075, -0.095)
+        + cool_emerald * vec3<f32>(-0.055, 0.055, 0.045)
+        + (n_macro_a * detail_weight) * vec3<f32>(0.015, 0.018, 0.010)
+        + elev * vec3<f32>(0.075, 0.040, -0.035)
+        + top_sun * vec3<f32>(0.055, 0.045, -0.025)
+        + under_cool * vec3<f32>(-0.065, -0.025, 0.045)
+        + crown_xi * vec3<f32>(0.085, 0.105, -0.030);
     return clamp(tint, vec3<f32>(0.76), vec3<f32>(1.24));
 }

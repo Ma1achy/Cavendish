@@ -460,3 +460,116 @@ fn gpu_vsw_4_light_volume_zero_flicker_600_frames() {
     let swayed_l0 = vol.read_level(&gpu, 0).expect("read control L0");
     assert_ne!(swayed_l0, baseline[0], "VSW-4 control: swaying light volume must change texels");
 }
+
+#[test]
+fn gpu_vsw_5_striped_flag_and_rope_watertight_no_cracks() {
+    let gpu = Gpu::new().expect("GPU adapter");
+    let r = Renderer::with_samples(&gpu, 1);
+
+    // Striped red & gold flag (`ClothSail`) with intentionally mismatched material sway rules,
+    // attached to a rigid stone mast. Watertight sway must canonicalise rules per SwayKind, keep
+    // mast attachment pinned, and render zero interior background-coloured cracks.
+    let mats = vec![
+        MaterialSpec::plain("stone", 2600.0, "#606470"),
+        MaterialSpec {
+            sway: Some(SwayRuleSpec {
+                kind: cav_render::sway::SwayKind::ClothSail,
+                amplitude_m: 0.25,
+                frequency_hz: 1.4,
+                stiffness: 1.2,
+                wavenumber_rad_per_m: 1.4,
+                flutter_amplitude_m: 0.04,
+                flutter_frequency_hz: 4.0,
+                fade_distance_m: 200.0,
+                height_scale_m: 3.0,
+            }),
+            ..MaterialSpec::plain("cloth-red", 320.0, "#d83024")
+        },
+        MaterialSpec {
+            sway: Some(SwayRuleSpec {
+                kind: cav_render::sway::SwayKind::ClothSail,
+                amplitude_m: 0.14,
+                frequency_hz: 0.85,
+                stiffness: 0.6,
+                wavenumber_rad_per_m: 0.9,
+                flutter_amplitude_m: 0.02,
+                flutter_frequency_hz: 2.1,
+                fade_distance_m: 200.0,
+                height_scale_m: 3.0,
+            }),
+            ..MaterialSpec::plain("cloth-gold", 320.0, "#f0c030")
+        },
+    ];
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 };
+    let key = ChunkKey::new(0, 0, 0);
+    let mut leaves = Vec::new();
+    // Stone mast at x=6, y=16, z=4..20.
+    for z in 4..=20u32 {
+        leaves.push(Leaf {
+            key: cav_core::voxel::morton::encode([6, 16, z]),
+            level: 0,
+            count: 1,
+            material: 0,
+        });
+    }
+    // 14x8 striped banner at x=7..=20, y=16, z=10..=17.
+    for z in 10..=17u32 {
+        let mat = if (z - 10) % 2 == 0 { 1 } else { 2 };
+        for x in 7..=20u32 {
+            leaves.push(Leaf {
+                key: cav_core::voxel::morton::encode([x, 16, z]),
+                level: 0,
+                count: 1,
+                material: mat,
+            });
+        }
+    }
+    let mut frame = WorldFrame {
+        grid: Some(grid),
+        colours: mats.iter().map(MaterialSpec::rgb).collect(),
+        ring: 16,
+        levels: 1,
+        world: 77,
+        ..WorldFrame::default()
+    };
+    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1, 2] }));
+
+    let mut scene = dev::void();
+    scene.materials = mats.clone();
+    scene.wind = Some(SwayWindSpec::default());
+    scene.world = Some(empty_world_spec(mats));
+
+    let mut v = ViewSpec::framing(&scene, NamedView::South, Projection::Orthographic, DrawStyle::Flat);
+    v.target = [3.5, 4.125, 3.5];
+    v.distance = 8.0;
+    v.look = Some(LookSpec::data());
+    let px_data = render_world(&gpu, &r, &scene, &frame, &v, 2.3);
+
+    v.look = Some(only_sway_look());
+    let px_sway = render_world(&gpu, &r, &scene, &frame, &v, 2.3);
+    assert_ne!(px_data, px_sway, "striped flag must visibly sway");
+
+    // In `NamedView::South` looking straight at the flag, check that the mast-to-flag attachment
+    // seam and the red/gold striped flag interior show zero background pixels leaking between voxels.
+    let bg = [px_sway[0], px_sway[1], px_sway[2]];
+    let cam = Camera::new(&v, f64::from(SIZE[0]) / f64::from(SIZE[1]));
+    let mut interior_bg_leaks = 0usize;
+    for iz in 11..=16u32 {
+        for ix in 7..=19u32 {
+            let world_pt = Vec3::new((f64::from(ix) + 0.5) * 0.25, 4.0, (f64::from(iz) + 0.5) * 0.25);
+            if let Some(p) = cam.pixel(world_pt, SIZE) {
+                let (px, py) = (p[0].floor() as usize, p[1].floor() as usize);
+                if px < SIZE[0] as usize && py < SIZE[1] as usize {
+                    let off = 4 * (py * SIZE[0] as usize + px);
+                    if [px_sway[off], px_sway[off + 1], px_sway[off + 2]] == bg {
+                        interior_bg_leaks += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        interior_bg_leaks, 0,
+        "swaying striped flag leaked {interior_bg_leaks} background pixels through interior/seam cracks"
+    );
+}
