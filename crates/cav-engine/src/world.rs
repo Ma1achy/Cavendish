@@ -737,6 +737,31 @@ impl Streaming {
         self.bytes
     }
 
+    /// Estimated active GPU geometry bytes (`SurfaceArena` + active `L0` chunks) across current
+    /// camera cuts, without double-counting stale pre-handover `gpu_drawn` bricks.
+    #[must_use]
+    pub fn resident_cut_geometry_bytes(&self) -> usize {
+        let mut seen: HashSet<Want> = HashSet::new();
+        let mut total = 0usize;
+        let mut pane = 0;
+        while let Some(list) = self.cuts.list(pane) {
+            for &(l, k) in list {
+                if !seen.insert((l, k)) {
+                    continue;
+                }
+                if l == 0 {
+                    total += self.frame.chunks.get(&k).map_or(0, |c| c.bytes());
+                } else if let Some(s) = self.frame.surfaces.get(&(l, k)) {
+                    total += s.gpu_arena_bytes();
+                } else if let Some(b) = self.frame.bricks.get(&(l, k)) {
+                    total += b.bytes();
+                }
+            }
+            pane += 1;
+        }
+        total
+    }
+
     /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `cuts`,
     /// `queue`, `non_cut_wants`, `keep`, `notes`, `asked`).
     #[must_use]
@@ -844,7 +869,7 @@ impl Streaming {
             false
         } else {
             self.attach_cut_sink();
-            self.cuts.set_resident_bytes(self.bytes());
+            self.cuts.set_resident_bytes(self.resident_cut_geometry_bytes());
             self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
@@ -1092,13 +1117,11 @@ impl Streaming {
             wanted.truncate(most);
         }
         let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
-        if keep_settled_ancestors {
-            keep.extend(self.frame.bricks.keys().copied());
-        }
         // Keep already-resident siblings/targets of an in-progress atomic refine or coarsen so a
         // child or parent built ahead of its siblings is not evicted before the rest arrive; once
         // the transition completes (`drawn` reaches `cut_list`), no extra ancestors or siblings
-        // match and only the cut's drawn partition remains resident.
+        // match and only the cut's drawn partition remains resident (plus intermediate bridge nodes
+        // between `gpu_drawn` and `cut_list` during settled multi-level jumps).
         let mut pane = 0;
         let max_brick_level = self.frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
         while let Some(drawn) = self.cuts.handover_drawn(pane) {
@@ -1108,7 +1131,9 @@ impl Streaming {
             }
             let cut_list = self.cuts.list(pane).unwrap_or(&[]);
             let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
-            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let gpu_list = self.cuts.gpu_drawn(pane).unwrap_or_default();
+            let max_gpu_level = gpu_list.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0).max(max_gpu_level);
             let mut cut_strict_ancestors: HashSet<Want> = HashSet::new();
             let mut cut_set: HashSet<Want> = HashSet::with_capacity(cut_list.len());
             let mut max_cut_level = 0u8;
@@ -1117,6 +1142,16 @@ impl Streaming {
                 max_cut_level = max_cut_level.max(cl);
                 for anc_l in (cl + 1)..=max_drawn_level {
                     cut_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(cl, ck, anc_l)));
+                }
+            }
+            let gpu_set: HashSet<Want> = gpu_list.iter().copied().collect();
+            let mut gpu_strict_ancestors: HashSet<Want> = HashSet::new();
+            if keep_settled_ancestors && max_cut_level > 0 {
+                for &(gl, gk) in &gpu_list {
+                    for anc_l in (gl + 1)..=max_cut_level {
+                        gpu_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(gl, gk, anc_l)));
+                    }
                 }
             }
             let mut needed_strict_ancestors: HashSet<Want> = HashSet::new();
@@ -1156,7 +1191,16 @@ impl Streaming {
                 let coarsening_target = drawn_strict_ancestors.contains(&w)
                     && (w.0..=max_cut_level)
                         .any(|cl| cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl))));
-                if cut_set.contains(&w) || child_of_refining || coarsening_target {
+                let gpu_bridge = keep_settled_ancestors
+                    && ((cut_strict_ancestors.contains(&w)
+                        && (w.0 + 1..=max_gpu_level).any(|gl| {
+                            gpu_set.contains(&(gl, cav_sim::world::clipmap::ancestor(w.0, w.1, gl)))
+                        }))
+                        || (gpu_strict_ancestors.contains(&w)
+                            && (w.0 + 1..=max_cut_level).any(|cl| {
+                                cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl)))
+                            })));
+                if cut_set.contains(&w) || child_of_refining || coarsening_target || gpu_bridge {
                     keep.insert(w);
                 }
             }
@@ -1230,7 +1274,7 @@ impl Streaming {
             self.attach_cut_sink();
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
-        self.cuts.set_resident_bytes(self.bytes());
+        self.cuts.set_resident_bytes(self.resident_cut_geometry_bytes());
         self.cut_dirty |= if infinite {
             self.cuts.complete_until(deadline)
         } else {
@@ -1607,8 +1651,9 @@ fn make_one(world: &World, (level, key): Want, use_cut: bool, memo: Option<&Shar
             }
         };
         match built {
-            Ok(Some((cb, surface))) => {
+            Ok(Some((cb, mut surface))) => {
                 let brick = cb.to_brick().unwrap_or_else(|| cav_core::voxel::world::Brick::empty(level, key));
+                surface.shrink_to_fit();
                 Made::Coarse(Some((Arc::new(brick), Arc::new(surface))))
             }
             Ok(None) => Made::Coarse(None),

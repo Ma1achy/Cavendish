@@ -1991,7 +1991,7 @@ cav_validate::case! {
         let gpu = Gpu::new().expect("a GPU");
         let renderer = Renderer::with_samples(&gpu, 1);
         let size = [1280u32, 720];
-        let target = cav_render::PaneTarget::new(&gpu, size);
+        let target = cav_render::PaneTarget::with_samples(&gpu, size, 1);
         let world_spec = WorldSpec {
             pitch: 0.25,
             supersample: 1,

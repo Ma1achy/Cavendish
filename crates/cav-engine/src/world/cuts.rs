@@ -195,11 +195,12 @@ impl PaneCuts {
     fn pane_budget(&mut self, pane: usize) -> Budget {
         let base = self.budget.min(MAX_CUT_NODES);
         let total_nodes: usize = self.panes.iter().map(|p| p.list.len()).sum();
-        let held = self.resident_bytes.max(self.resident_bytes());
+        let held = self.resident_bytes;
+        let handover_idle = self.panes.iter().all(|p| p.waiting.is_empty());
         if self.byte_budget == 0 || total_nodes == 0 || self.panes[pane].provisional > 0 {
             return Budget { cost: base };
         }
-        if held > self.byte_budget {
+        if held > self.byte_budget && handover_idle {
             let pane_cost = self.panes[pane].cost.max(1);
             let scaled = ((pane_cost as u128 * self.byte_budget as u128) / held as u128).max(1) as u64;
             let prev = self.byte_node_cap.unwrap_or(base).min(base);
@@ -207,7 +208,7 @@ impl PaneCuts {
             self.byte_node_cap = Some(tightened);
             Budget { cost: tightened }
         } else if let Some(cap) = self.byte_node_cap {
-            if held <= self.byte_budget.saturating_mul(7) / 8 {
+            if held <= self.byte_budget / 4 && handover_idle {
                 self.byte_node_cap = None;
                 Budget { cost: base }
             } else {

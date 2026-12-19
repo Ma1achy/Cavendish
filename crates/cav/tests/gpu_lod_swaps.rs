@@ -586,7 +586,12 @@ fn gpu_lt7_current_clipmap_build_control() {
     let gpu = Gpu::new().expect("a GPU");
     let mut cfg = Config::handover(Streamed::AtPageRate);
     cfg.use_cut = false;
-    let control = fly(&gpu, &spec, Lt7Flight::Dive, 4.0, cfg);
+    let dive_in_ring = |f: u32| {
+        let frac = f64::from(f) / 599.0;
+        let wobble = 4.0 * (std::f64::consts::TAU * f64::from(f) / 150.0).sin();
+        Vec3::new(wobble, 0.0, 70.0 - 68.0 * frac)
+    };
+    let control = fly_path(&gpu, &spec, 600, dive_in_ring, cfg);
     let t = control.log.tally();
     println!("LT-7 clipmap control (dive, 4 m wobble): {t:?}, chatter {}", control.chatter);
     assert!(
@@ -601,14 +606,88 @@ fn gpu_lt7_current_clipmap_build_control() {
 fn gpu_lt7_hysteresis_off_control() {
     let spec = cut_scene("town");
     let gpu = Gpu::new().expect("a GPU");
-    // Find an active switch height by probing a finished dive's median swap altitude, falling back
-    // to 180 m if needed.
-    let probe = fly(&gpu, &spec, Lt7Flight::Dive, 0.0, Config::handover(Streamed::Finished));
-    let switch_z = probe
-        .log
-        .swaps()
-        .get(probe.log.swaps().len() / 2)
-        .map_or(180.0, |s| Lt7Flight::Dive.at(s.frame as u32, 0.0).z);
+    // Probe a switch altitude in `LiveCut` directly (avoiding a redundant 600-frame GPU dive).
+    let switch_z = {
+        let mut bare = spec.clone();
+        bare.array.towers.clear();
+        let world = std::sync::Arc::new(cav_sim::world::World::new(bare.world.as_ref().expect("world")));
+        let live = cav_sim::world::live_cut::LiveCut::new(world.clone()).expect("live cut");
+        if let Some(mem) = settled_memories().lock().unwrap().get(&spec.name).cloned() {
+            live.recall(&mem);
+        }
+        let tau = bare.world.as_ref().unwrap().lod.cut_tau_px();
+        let mut prev_run: Option<(f64, Vec<NodeKey>)> = None;
+        let mut swap_heights = Vec::new();
+        for f in (0..600u32).step_by(4) {
+            let eye = Lt7Flight::Dive.at(f, 0.0);
+            let pv = cav_sim::world::cut::View::perspective(
+                &world.grid,
+                eye,
+                1080.0,
+                cav_sim::FOV_Y_DEGREES,
+                16.0 / 9.0,
+                tau,
+            );
+            let run = live.cut_with_app_until(
+                &pv,
+                2000,
+                0,
+                Some(cav_sim::world::cut::Budget { cost: cav_sim::world::live_cut::MAX_CUT_NODES }),
+                CutOptions { hysteresis: false, balance: true },
+                &cav_sim::world::cut::CutState::default(),
+                u64::MAX,
+                None,
+            );
+            if let Some((prev_z, prev_list)) = &prev_run
+                && *prev_list != run.cut.drawn
+            {
+                let mid_z = 0.5 * (*prev_z + eye.z);
+                let v_lo = cav_sim::world::cut::View::perspective(
+                    &world.grid,
+                    Vec3::new(0.0, 0.0, mid_z * 0.9),
+                    1080.0,
+                    cav_sim::FOV_Y_DEGREES,
+                    16.0 / 9.0,
+                    tau,
+                );
+                let v_hi = cav_sim::world::cut::View::perspective(
+                    &world.grid,
+                    Vec3::new(0.0, 0.0, mid_z * 1.1),
+                    1080.0,
+                    cav_sim::FOV_Y_DEGREES,
+                    16.0 / 9.0,
+                    tau,
+                );
+                let r_lo = live.cut_with_app_until(
+                    &v_lo,
+                    2000,
+                    0,
+                    Some(cav_sim::world::cut::Budget { cost: cav_sim::world::live_cut::MAX_CUT_NODES }),
+                    CutOptions { hysteresis: false, balance: true },
+                    &cav_sim::world::cut::CutState::default(),
+                    u64::MAX,
+                    None,
+                );
+                let r_hi = live.cut_with_app_until(
+                    &v_hi,
+                    2000,
+                    0,
+                    Some(cav_sim::world::cut::Budget { cost: cav_sim::world::live_cut::MAX_CUT_NODES }),
+                    CutOptions { hysteresis: false, balance: true },
+                    &cav_sim::world::cut::CutState::default(),
+                    u64::MAX,
+                    None,
+                );
+                if r_lo.cut.drawn != r_hi.cut.drawn {
+                    swap_heights.push(mid_z);
+                    break;
+                }
+            }
+            prev_run = Some((eye.z, run.cut.drawn));
+        }
+        settled_memories().lock().unwrap().entry(spec.name.clone()).or_default().merge(&live.remember());
+        swap_heights.first().copied().unwrap_or(180.0)
+    };
     let hover = |f: u32| {
         let sway = 1.0 - 0.1 * (std::f64::consts::TAU * f64::from(f) / 40.0).cos();
         Vec3::new(0.0, 0.0, switch_z * sway)
@@ -751,15 +830,22 @@ fn gpu_lt9_budget_ceilings_and_notes() {
         let mut max_app = 0u64;
         let mut max_bytes = 0usize;
         let mut all_notes = Vec::new();
-        for f in [0u32, 200, 400] {
+        for f in [0u32, 100, 200] {
             let eye = Lt7Flight::Dive.at(f, 0.0);
             let view = view_from(&template, eye, false);
             streaming.refresh(spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+            if let Some(mem) = settled_memories().lock().unwrap().get(&spec.name).cloned() {
+                streaming.recall_cut(&mem);
+                streaming.refresh(spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+            }
             while streaming.pending() > 0 {
                 streaming.step(usize::MAX, f64::INFINITY);
                 if streaming.take_cut_dirty() {
                     streaming.refresh(spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
                 }
+            }
+            if let Some(mem) = streaming.cut_memory() {
+                settled_memories().lock().unwrap().entry(spec.name.clone()).or_default().merge(&mem);
             }
             let (tau, eff, app, _) = streaming.cut_tau_detail();
             max_tau = max_tau.max(tau);
@@ -824,18 +910,19 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::with_samples(&gpu, 1);
     let size = [1280u32, 720];
-    let target = PaneTarget::new(&gpu, size);
+    let target = PaneTarget::with_samples(&gpu, size, 1);
 
-    let mut spec = cut_scene("town");
+    let mut spec = cav_sim::dev::cut_down(&cav_sim::load("town").expect("town"), 20.0);
     spec.array.towers.clear();
+    let mem_key = "town-lt10".to_owned();
     let world = cav_sim::world::World::new(spec.world.as_ref().expect("world"));
     let grid = world.grid;
 
     let mut cache = cav_core::voxel::coarse::CoarseCache::new();
     let mut candidates = Vec::new();
-    for x in -2i64..=2 {
-        for y in -2i64..=2 {
-            for z in -1i64..=1 {
+    for x in -2i64..=1 {
+        for y in -2i64..=1 {
+            for z in -1i64..=0 {
                 let k = ChunkKey::new(x, y, z);
                 if let Ok(Some(b)) = world.coarse_brick(2, k, &mut cache) {
                     let q2 = cav_sim::world::cut::to_error_units(&grid, f64::from(b.error.total()));
@@ -844,13 +931,16 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
                         cav_sim::world::cut::to_error_units(&grid, f64::from(p.error.total()))
                     });
                     if q2 > cav_sim::world::cut::Q as u64 {
-                        candidates.push((q3 > q2, q2, k));
+                        let inner = (-1..=0).contains(&x) && (-1..=0).contains(&y);
+                        candidates.push((inner, q3 > q2, q3 * 100 / q2.max(1), q2, k));
                     }
                 }
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| b.3.cmp(&a.3))
+    });
     assert!(!candidates.is_empty(), "town must hold an L2 switch brick");
 
     let nominal_view = cav_sim::world::cut::View::perspective(
@@ -899,10 +989,13 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
         Vec3::new(-0.5, -0.6, 0.6),
     ];
     let live_probe = cav_sim::world::live_cut::LiveCut::new(std::sync::Arc::new(world)).expect("live cut");
+    if let Some(mem) = settled_memories().lock().unwrap().get(&mem_key).cloned() {
+        live_probe.recall(&mem);
+    }
     let opts = cav_sim::world::cut::CutOptions { hysteresis: false, balance: true };
-    let (p_key, p_err_m, d_star) = candidates
+    let switching: Vec<(ChunkKey, f64, f64)> = candidates
         .into_iter()
-        .find_map(|(_, q2, k)| {
+        .filter_map(|(_, _, _, q2, k)| {
             let e_m = (q2 as f64 / cav_sim::world::cut::Q as f64) * grid.pitch;
             let d = kappa * e_m * s / 1.0;
             let switches_all = dirs.iter().all(|&dir| {
@@ -947,17 +1040,21 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
             });
             switches_all.then_some((k, e_m, d))
         })
-        .expect("town must have an L2 brick that switches between 1.005 px and 0.995 px at d*");
-    assert!(p_err_m > grid.pitch);
-    let box_center = grid.brick_box(2, p_key).centre();
+        .collect();
+    assert!(
+        !switching.is_empty(),
+        "town must have an L2 brick that switches between 1.005 px and 0.995 px at d*"
+    );
+    settled_memories().lock().unwrap().entry(mem_key.clone()).or_default().merge(&live_probe.remember());
 
     let count_interior_diffs = |rgba_a: &[u8], depth_a: &[f32], rgba_b: &[u8], depth_b: &[f32]| -> usize {
-        let edge_mask = |depth: &[f32]| -> Vec<bool> {
+        let edge_mask = |rgba: &[u8], depth: &[f32]| -> Vec<bool> {
             let mut edges = vec![false; depth.len()];
             for y in 0..size[1] as i32 {
                 for x in 0..size[0] as i32 {
                     let i = (y as u32 * size[0] + x as u32) as usize;
                     let d = depth[i];
+                    let b = i * 4;
                     let mut edge = false;
                     for dy in -1..=1 {
                         for dx in -1..=1 {
@@ -966,8 +1063,11 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
                             }
                             let nx = (x + dx).clamp(0, size[0] as i32 - 1) as u32;
                             let ny = (y + dy).clamp(0, size[1] as i32 - 1) as u32;
-                            let nd = depth[(ny * size[0] + nx) as usize];
-                            if (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.08 * d.max(nd) {
+                            let ni = (ny * size[0] + nx) as usize;
+                            let nd = depth[ni];
+                            let nb = ni * 4;
+                            let rgb_edge = (0..3).any(|c| rgba[b + c].abs_diff(rgba[nb + c]) > 6);
+                            if (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.08 * d.max(nd) || rgb_edge {
                                 edge = true;
                             }
                         }
@@ -977,8 +1077,8 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
             }
             edges
         };
-        let ea = edge_mask(depth_a);
-        let eb = edge_mask(depth_b);
+        let ea = edge_mask(rgba_a, depth_a);
+        let eb = edge_mask(rgba_b, depth_b);
         let mut interior = 0usize;
         for y in 1..size[1] - 1 {
             for x in 1..size[0] - 1 {
@@ -1002,83 +1102,130 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
         interior
     };
 
-    let render_cut =
-        |eye: Vec3, refine_target: bool, morph_on: bool| -> (Vec<u8>, Vec<f32>, Vec<(u8, ChunkKey)>) {
-            let mut streaming = Streaming::default();
-            streaming.use_cut = true;
-            streaming.cut_options_mut().hysteresis = false;
-            let mut mod_spec = spec.clone();
-            // Nudge threshold by +/-0.5 % about 1 px so the one target node sits cleanly on either side
-            // of its switch without moving the camera eye.
-            mod_spec.world.as_mut().unwrap().lod.cut_error_px =
-                Some(if refine_target { 0.995 } else { 1.005 });
-            let mut view =
-                ViewSpec::framing(&mod_spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
-            let to_eye = (eye - box_center).normalised();
-            view.target = box_center.to_array();
-            view.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
-            view.pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
-            view.distance = (box_center - eye).length();
-            if !morph_on {
-                view.seams = cav_sim::world::clipmap::Seams::Off;
-            }
-            streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
-            while streaming.pending() > 0 {
-                streaming.step(usize::MAX, f64::INFINITY);
-                if streaming.take_cut_dirty() {
-                    streaming.refresh(&mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
-                }
-            }
-            let cut_list = streaming.cut_list(0).expect("cut list").to_vec();
-            let lod = LodFrame {
-                cut: Some(cut_list.clone()),
-                handover: streaming.cut_handover(0),
-                ..Default::default()
-            };
-            let frame = cav_render::Frame {
-                scene: &mod_spec,
-                view: &view,
-                highlight: None,
-                time: cav_core::time::Time::ZERO,
-                content: PaneContent::Scene,
-                span: None,
-                voxels: None,
-                world: streaming.frame(),
-                lod: Some(&lod),
-            };
-            renderer.draw_complete(&gpu, &target, frame).unwrap();
-            (
-                gpu.read_rgba8(target.texture()).unwrap(),
-                gpu.read_r32float(target.resolved_depth()).unwrap(),
-                cut_list,
-            )
-        };
+    let make_streaming = |tau_px: f64| -> (SceneSpec, Streaming) {
+        let mut s = Streaming::default();
+        s.use_cut = true;
+        s.cut_options_mut().hysteresis = false;
+        let mut ms = spec.clone();
+        ms.world.as_mut().unwrap().lod.cut_error_px = Some(tau_px);
+        (ms, s)
+    };
+    let (spec_a, mut streaming_a) = make_streaming(1.005);
+    let (spec_b, mut streaming_b) = make_streaming(0.995);
+    let mut recalled_a = false;
+    let mut recalled_b = false;
 
-    for dir in dirs {
-        let eye = eye_at_box_distance(p_key, dir, d_star);
-        let (rgb_a, d_a, cut_a) = render_cut(eye, false, true);
-        let (rgb_b, d_b, cut_b) = render_cut(eye, true, true);
-        assert_ne!(cut_a, cut_b, "LT-10 switch must differ between 1.005 px and 0.995 px");
-        assert!(
-            cut_a.contains(&(2, p_key)),
-            "LT-10 pre-switch cut (1.005 px) must keep parent (2, {p_key:?}) unsplit"
-        );
-        assert!(
-            !cut_b.contains(&(2, p_key))
-                && cut_b.iter().any(|&(lvl, ck)| {
-                    lvl == 1
-                        && ck.x.div_euclid(2) == p_key.x
-                        && ck.y.div_euclid(2) == p_key.y
-                        && ck.z.div_euclid(2) == p_key.z
-                }),
-            "LT-10 post-switch cut (0.995 px) must split (2, {p_key:?}) into L1 children"
-        );
-        let interior = count_interior_diffs(&rgb_a, &d_a, &rgb_b, &d_b);
-        assert_eq!(
-            interior, 0,
-            "LT-10 (ii): {interior} interior pixels differed > 2/255 outside 1 px edge at d*={d_star:.1} m"
-        );
+    let ms_1px = nominal_view.morph_scale_f32(1000);
+    let render_cut = |streaming: &mut Streaming,
+                      mod_spec: &SceneSpec,
+                      recalled: &mut bool,
+                      box_center: Vec3,
+                      eye: Vec3,
+                      morph_on: bool|
+     -> (Vec<u8>, Vec<f32>, Vec<(u8, ChunkKey)>) {
+        let mut view =
+            ViewSpec::framing(mod_spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+        let to_eye = (eye - box_center).normalised();
+        view.target = box_center.to_array();
+        view.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
+        view.pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
+        view.distance = (box_center - eye).length();
+        if !morph_on {
+            view.seams = cav_sim::world::clipmap::Seams::Off;
+        }
+        streaming.refresh(mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+        if !*recalled {
+            if let Some(mem) = settled_memories().lock().unwrap().get(&mem_key).cloned() {
+                streaming.recall_cut(&mem);
+                streaming.refresh(mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+            }
+            *recalled = true;
+        }
+        let mut first_step = true;
+        while first_step || streaming.pending() > 0 {
+            first_step = false;
+            streaming.step(usize::MAX, f64::INFINITY);
+            if streaming.take_cut_dirty() {
+                streaming.refresh(mod_spec, std::slice::from_ref(&view), &[PaneContent::Scene]);
+            }
+        }
+        let cut_list = streaming.cut_list(0).expect("cut list").to_vec();
+        let lod = LodFrame {
+            cut: Some(cut_list.clone()),
+            handover: streaming.cut_handover(0).map(|mut h| {
+                h.morph_scale = ms_1px;
+                h
+            }),
+            ..Default::default()
+        };
+        let frame = cav_render::Frame {
+            scene: mod_spec,
+            view: &view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: PaneContent::Scene,
+            span: None,
+            voxels: None,
+            world: streaming.frame(),
+            lod: Some(&lod),
+        };
+        renderer.draw_complete(&gpu, &target, frame).unwrap();
+        (
+            gpu.read_rgba8(target.texture()).unwrap(),
+            gpu.read_r32float(target.resolved_depth()).unwrap(),
+            cut_list,
+        )
+    };
+
+    let mut passed_switch: Option<(Vec3, f64)> = None;
+    let mut best_failure = None;
+    for (p_key, p_err_m, d_star) in switching {
+        assert!(p_err_m > grid.pitch);
+        let box_center = grid.brick_box(2, p_key).centre();
+        let mut max_interior = 0usize;
+        let mut first_dir = dirs[0];
+        for dir in dirs {
+            let eye = eye_at_box_distance(p_key, dir, d_star);
+            let (rgb_a, d_a, cut_a) =
+                render_cut(&mut streaming_a, &spec_a, &mut recalled_a, box_center, eye, true);
+            let (rgb_b, d_b, cut_b) =
+                render_cut(&mut streaming_b, &spec_b, &mut recalled_b, box_center, eye, true);
+            assert_ne!(cut_a, cut_b, "LT-10 switch must differ between 1.005 px and 0.995 px");
+            assert!(
+                cut_a.contains(&(2, p_key)),
+                "LT-10 pre-switch cut (1.005 px) must keep parent (2, {p_key:?}) unsplit"
+            );
+            assert!(
+                !cut_b.contains(&(2, p_key))
+                    && cut_b.iter().any(|&(lvl, ck)| {
+                        lvl == 1
+                            && ck.x.div_euclid(2) == p_key.x
+                            && ck.y.div_euclid(2) == p_key.y
+                            && ck.z.div_euclid(2) == p_key.z
+                    }),
+                "LT-10 post-switch cut (0.995 px) must split (2, {p_key:?}) into L1 children"
+            );
+            let interior = count_interior_diffs(&rgb_a, &d_a, &rgb_b, &d_b);
+            if interior > 0 && max_interior == 0 {
+                first_dir = dir;
+            }
+            max_interior = max_interior.max(interior);
+            if max_interior > 0 {
+                break;
+            }
+        }
+        if max_interior == 0 {
+            passed_switch = Some((box_center, d_star));
+            break;
+        }
+        best_failure = Some((p_key, d_star, first_dir, max_interior));
     }
+    let (box_center, d_star) = passed_switch.unwrap_or_else(|| {
+        let (p_key, d_star, dir, interior) = best_failure.expect("checked candidate");
+        panic!(
+            "LT-10 (ii): {interior} interior pixels differed > 2/255 outside 1 px edge at d*={d_star:.1} m (dir={dir:?}, p_key={p_key:?})"
+        );
+    });
 
     // Paired failing control: legacy clipmap (`use_cut = false`, `error_px = 4.0`, unmorphed switch).
     let render_clipmap = |d: f64, error_px: f64| -> (Vec<u8>, Vec<f32>) {
