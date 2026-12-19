@@ -73,8 +73,10 @@ fn scene_for_generated_oak(
 
 #[test]
 fn trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_library_control() {
-    // (a) Near tower: all 10 clusters lie within `near_radius_m = 25 m` (`48` bones).
+    // (a) Near tower: all 10 clusters lie within `near_radius_m = 25 m` (`48` bones) under the
+    // exact polyhedral `Pieces` + curved `GradedCube` foliage model (`branch_attachment_z_m: Some(6.0)`).
     let mut near_spec = TreeRigSpec::sway_oak();
+    near_spec.branch_attachment_z_m = Some(6.0);
     near_spec.tree_position = [8.0, 0.0, 0.0];
     near_spec.near_radius_m = 25.0;
     let near_gen = near_spec.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
@@ -157,6 +159,7 @@ fn trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_libr
     // (b) Straddling `near_radius_m`: tower off to one side (`[7.5, 0.0, 8.5]`, `near_radius_m = 6.0 m`)
     // so near-side clusters are explicit graded bones and far-side clusters fold into branch tips.
     let mut split_spec = TreeRigSpec::sway_oak();
+    split_spec.branch_attachment_z_m = Some(6.0);
     split_spec.tree_position = [0.0, 0.0, 0.0];
     split_spec.near_radius_m = 6.0;
     let split_gen = split_spec.generate(&[], &[[7.5, 0.0, 8.5]]).unwrap();
@@ -301,6 +304,20 @@ fn trg1_allometric_mass_split_across_explicit_graded_and_folded_foliage_and_libr
         scaled_canopy > 1_500.0 && scaled_stem < 300.0 && (scaled_stem - 1_470.0).abs() > 1_000.0,
         "control: even total-mass-normalised single-material Structure::Tree puts > 1500 kg in canopy ({scaled_canopy} kg) and < 300 kg in stem ({scaled_stem} kg)"
     );
+
+    // (d) Organic multi-tiered OakBroad dome (`branch_attachment_z_m: None`): 48 near bones / 38 folded bones.
+    let mut art_oak = TreeRigSpec::sway_oak();
+    art_oak.tree_position = [8.0, 0.0, 0.0];
+    art_oak.near_radius_m = 25.0;
+    let art_near = art_oak.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
+    assert_eq!(art_near.rig.bones.len(), 48);
+    assert_eq!(art_near.breakdown.explicit_foliage_clusters, 10);
+    assert!((art_near.breakdown.total_mass_kg() - 1_925.0).abs() <= 1.0e-9);
+    art_oak.near_radius_m = 0.0;
+    let art_far = art_oak.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
+    assert_eq!(art_far.rig.bones.len(), 38);
+    assert_eq!(art_far.breakdown.folded_foliage_clusters, 10);
+    assert!((art_far.breakdown.total_mass_kg() - 1_925.0).abs() <= 1.0e-9);
 }
 
 // =================================================================================================
@@ -599,6 +616,7 @@ fn trg3a_turned_graded_foliage_read_and_wind_controls() {
 
     // (a) Swaying 48-bone oak with explicit curved graded-density foliage at `8 m` from an AION-10 tower.
     let mut near_spec = TreeRigSpec::sway_oak();
+    near_spec.branch_attachment_z_m = Some(6.0);
     near_spec.tree_position = [8.0, 0.5, 0.0];
     near_spec.near_radius_m = 25.0;
     near_spec.wind = Some(storm_wind);
@@ -957,6 +975,7 @@ fn compare_folded_vs_explicit_at(distance_m: f64, with_drop_ctrl: bool) -> (f64,
     let shot_times: Vec<Time> = (0..8).map(|k| Time::from_seconds(2.0 + 1.25 * f64::from(k))).collect();
     let pos = [distance_m, 0.0, 0.0];
     let mut exp_spec = TreeRigSpec::sway_oak();
+    exp_spec.branch_attachment_z_m = Some(6.0);
     exp_spec.tree_position = pos;
     exp_spec.near_radius_m = 200.0; // force all 10 foliage clusters explicit
     exp_spec.wind = Some(storm_wind);
@@ -1287,4 +1306,47 @@ fn trg5_portable_source_scan_schema_units_deny_unknown_fields_and_serde_round_tr
         "TRG-5: banned_calls=0 in rig/tree.rs & rig/sway.rs (control=3), 0 unitless schema fields, \
          JSON/RON/SavedWorld round-trips & deny_unknown_fields refusals exact"
     );
+}
+
+#[test]
+fn trg6_all_art_species_sway_modal_mass_and_determinism() {
+    for (label, mut spec) in [
+        ("oak_broad", TreeRigSpec::sway_oak()),
+        ("alpine_pine", TreeRigSpec::alpine_pine()),
+        ("norway_spruce", TreeRigSpec::norway_spruce()),
+        ("cypress_flame", TreeRigSpec::cypress_flame()),
+        ("olive_gnarled", TreeRigSpec::olive_gnarled()),
+        ("weeping_willow", TreeRigSpec::weeping_willow()),
+        ("silver_birch", TreeRigSpec::silver_birch()),
+        ("autumn_maple", TreeRigSpec::autumn_maple()),
+        ("cherry_blossom", TreeRigSpec::cherry_blossom()),
+    ] {
+        spec.tree_position = [8.0, 0.0, 0.0];
+        spec.near_radius_m = 25.0;
+        let built = spec.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let expected_total = spec.stem_mass_kg + spec.branch_mass_kg + spec.foliage_mass_kg;
+        assert!(
+            (built.breakdown.total_mass_kg() - expected_total).abs() <= 1.0e-9,
+            "{label}: breakdown mass {} != {expected_total}",
+            built.breakdown.total_mass_kg()
+        );
+        let compiled = built.rig.compiled().unwrap();
+        let modes = compiled.sway_modes().unwrap();
+        assert!(
+            modes[0].frequency_hz.is_finite() && modes[0].frequency_hz > 0.05,
+            "{label}: unexpected f1 = {} Hz",
+            modes[0].frequency_hz
+        );
+        let roundtrip: TreeRigSpec = ron::from_str(&ron::to_string(&spec).unwrap()).expect("RON roundtrip");
+        assert_eq!(roundtrip, spec, "{label}: RON roundtrip mismatch");
+
+        // 16-instant pose determinism across forward & reverse evaluation.
+        let times: Vec<Time> = (0..16).map(|k| Time::from_seconds(0.4 * f64::from(k))).collect();
+        let fwd = fnv1a(times.iter().flat_map(|&t| pose_words(&compiled.transforms(t))));
+        let mut rev_words: Vec<Vec<u64>> =
+            times.iter().rev().map(|&t| pose_words(&compiled.transforms(t))).collect();
+        rev_words.reverse();
+        let rev = fnv1a(rev_words.into_iter().flatten());
+        assert_eq!(fwd, rev, "{label}: pose determinism mismatch");
+    }
 }
