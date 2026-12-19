@@ -613,7 +613,9 @@ impl SharedCoarseMemo {
             )
             + btreemap_heap_bytes::<u64, Want>(g.mesh_lru.len())
             + g.mesh_bytes
-            + hashmap_heap_bytes::<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>(g.bricks.capacity())
+            + hashmap_heap_bytes::<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>(
+                g.bricks.capacity(),
+            )
             + btreemap_heap_bytes::<u64, Want>(g.lru_top.len() + g.lru_fine.len() + g.lru_mid.len())
             + hashset_heap_bytes::<Want>(g.empty_bricks.capacity())
             + g.brick_bytes
@@ -1138,6 +1140,22 @@ impl Streaming {
         self.cuts.tau_eff_milli()
     }
 
+    /// `(tau_milli, tau_eff_milli, tau_app_eff_milli, limited)` across active camera panes (`§10.7`).
+    #[must_use]
+    pub fn cut_tau_detail(&self) -> (u64, u64, u64, bool) {
+        self.cuts.tau_detail()
+    }
+
+    /// Overrides the per-pane cut node budget (`<= MAX_CUT_NODES`) for budget-degrade tests.
+    pub fn set_cut_budget(&mut self, budget: u64) {
+        self.cuts.budget = budget.min(cav_sim::world::live_cut::MAX_CUT_NODES);
+    }
+
+    /// Overrides the soft resident world byte budget (defaults to [`cuts::WORLD_RESIDENT_BUDGET_BYTES`]).
+    pub fn set_cut_byte_budget(&mut self, bytes: usize) {
+        self.cuts.byte_budget = bytes;
+    }
+
     /// Whether a step changed a cut or handover since this was last asked (taken once): the cameras
     /// want something else now, so [`Self::refresh_with`] or `refresh_lods` must be asked again.
     pub fn take_cut_dirty(&mut self) -> bool {
@@ -1148,6 +1166,22 @@ impl Streaming {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Estimated total resident world bytes across `Streaming` CPU caches (`self.bytes()`) and
+    /// active GPU geometry arenas (`SurfaceArena` + `QuadArena`), matching `LT-9`'s `60 MiB` bound.
+    #[must_use]
+    pub fn resident_world_bytes_estimate(&self) -> usize {
+        let gpu_surf: usize = self.frame.surfaces.values().map(|s| s.gpu_arena_bytes()).sum();
+        let gpu_chunks: usize = self.frame.chunks.values().map(|c| c.bytes() / 4).sum();
+        let gpu_fallback_bricks: usize = self
+            .frame
+            .bricks
+            .iter()
+            .filter(|(k, _)| !self.frame.surfaces.contains_key(*k))
+            .map(|(_, b)| b.bytes() / 4)
+            .sum();
+        self.bytes + gpu_surf + gpu_chunks + gpu_fallback_bricks
     }
 
     /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `cuts`,
@@ -1213,6 +1247,7 @@ impl Streaming {
             c.options = self.cuts.options;
             c.handover_options = self.cuts.handover_options;
             c.budget = self.cuts.budget;
+            c.byte_budget = self.cuts.byte_budget;
             c
         };
         let Some(world_spec) = &spec.world else {
@@ -1273,11 +1308,13 @@ impl Streaming {
             c.options = self.cuts.options;
             c.handover_options = self.cuts.handover_options;
             c.budget = self.cuts.budget;
+            c.byte_budget = self.cuts.byte_budget;
             self.cuts = c;
             false
         } else {
             self.attach_cut_sink();
-            self.cuts.refresh(&world, world_spec.lod.error_px, views, contents, |_| true)
+            self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
+            self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
         self.cut_wants_dirty |= cut_changed;
@@ -1534,13 +1571,11 @@ impl Streaming {
             wanted.truncate(most);
         }
         let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
-        if keep_settled_ancestors {
-            keep.extend(self.frame.bricks.keys().copied());
-        }
         // Keep already-resident siblings/targets of an in-progress atomic refine or coarsen so a
         // child or parent built ahead of its siblings is not evicted before the rest arrive; once
         // the transition completes (`drawn` reaches `cut_list`), no extra ancestors or siblings
-        // match and only the cut's drawn partition remains resident.
+        // match and only the cut's drawn partition remains resident (plus intermediate bridge nodes
+        // between `gpu_drawn` and `cut_list` during settled multi-level jumps).
         let mut pane = 0;
         let max_brick_level = self.frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
         while let Some(drawn) = self.cuts.handover_drawn(pane) {
@@ -1550,7 +1585,9 @@ impl Streaming {
             }
             let cut_list = self.cuts.list(pane).unwrap_or(&[]);
             let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
-            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let gpu_list = self.cuts.gpu_drawn(pane).unwrap_or_default();
+            let max_gpu_level = gpu_list.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0).max(max_gpu_level);
             let mut cut_strict_ancestors: HashSet<Want> = HashSet::new();
             let mut cut_set: HashSet<Want> = HashSet::with_capacity(cut_list.len());
             let mut max_cut_level = 0u8;
@@ -1559,6 +1596,16 @@ impl Streaming {
                 max_cut_level = max_cut_level.max(cl);
                 for anc_l in (cl + 1)..=max_drawn_level {
                     cut_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(cl, ck, anc_l)));
+                }
+            }
+            let gpu_set: HashSet<Want> = gpu_list.iter().copied().collect();
+            let mut gpu_strict_ancestors: HashSet<Want> = HashSet::new();
+            if keep_settled_ancestors && max_cut_level > 0 {
+                for &(gl, gk) in &gpu_list {
+                    for anc_l in (gl + 1)..=max_cut_level {
+                        gpu_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(gl, gk, anc_l)));
+                    }
                 }
             }
             let mut needed_strict_ancestors: HashSet<Want> = HashSet::new();
@@ -1598,7 +1645,16 @@ impl Streaming {
                 let coarsening_target = drawn_strict_ancestors.contains(&w)
                     && (w.0..=max_cut_level)
                         .any(|cl| cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl))));
-                if cut_set.contains(&w) || child_of_refining || coarsening_target {
+                let gpu_bridge = keep_settled_ancestors
+                    && ((cut_strict_ancestors.contains(&w)
+                        && (w.0 + 1..=max_gpu_level).any(|gl| {
+                            gpu_set.contains(&(gl, cav_sim::world::clipmap::ancestor(w.0, w.1, gl)))
+                        }))
+                        || (gpu_strict_ancestors.contains(&w)
+                            && (w.0 + 1..=max_cut_level).any(|cl| {
+                                cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl)))
+                            })));
+                if cut_set.contains(&w) || child_of_refining || coarsening_target || gpu_bridge {
                     keep.insert(w);
                 }
             }
@@ -1672,6 +1728,7 @@ impl Streaming {
             self.attach_cut_sink();
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
+        self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
         let cut_step_changed = if infinite {
             self.cuts.complete_until(deadline)
         } else {
@@ -1694,6 +1751,14 @@ impl Streaming {
         } else {
             self.make(hash, &world, most, milliseconds, deadline, check_gpu, keep_ancestors)
         };
+        if self.use_cut {
+            self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
+            if self.cuts.enforce_byte_budget() {
+                self.cut_dirty = true;
+                self.cut_wants_dirty = true;
+                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+            }
+        }
         self.update_memo_budget();
         self.world = Some((hash, world));
         self.sample_gauges();
@@ -2067,8 +2132,9 @@ fn make_one(world: &World, (level, key): Want, use_cut: bool, memo: Option<&Shar
             }
         };
         match built {
-            Ok(Some((cb, surface))) => {
+            Ok(Some((cb, mut surface))) => {
                 let brick = cb.to_brick().unwrap_or_else(|| cav_core::voxel::world::Brick::empty(level, key));
+                surface.shrink_to_fit();
                 Made::Coarse(Some((Arc::new(brick), Arc::new(surface))))
             }
             Ok(None) => Made::Coarse(None),
@@ -2618,6 +2684,42 @@ pub(crate) mod tests {
             assert_eq!(g.brick_bytes, 0);
             assert_eq!(g.parent_surfaces.len(), 0);
             assert_eq!(g.parent_bytes, 0);
+        }
+
+        // Chunk memo accounting: `chunk_bytes` must always reflect all entries in `chunks` even
+        // when external callers (`LiveCut`, `frame.chunks`) hold clones when `trim_chunks` runs.
+        let chunk_memo = SharedCoarseMemo::default();
+        let mut ext_refs = Vec::new();
+        let mut chunk_count = 0usize;
+        let mut one_chunk_bytes = 0usize;
+        for kx in -3..=3 {
+            let k = ChunkKey::new(kx, 0, -1);
+            if let Ok(Some(c)) = chunk_memo.get_or_build_chunk(&world, k) {
+                one_chunk_bytes = one_chunk_bytes.max(chunk_entry_bytes(&c));
+                ext_refs.push(c);
+                chunk_count += 1;
+            }
+        }
+        assert!(chunk_count >= 2 && one_chunk_bytes > 0);
+        let one_cap = one_chunk_bytes * 4;
+        chunk_memo.set_max_bytes(one_cap);
+        drop(ext_refs);
+        {
+            let g = chunk_memo.inner.lock().unwrap();
+            assert!(
+                g.chunk_bytes <= one_cap / 4,
+                "chunk_bytes {} exceeded max_chunk_bytes {}",
+                g.chunk_bytes,
+                one_cap / 4
+            );
+            let actual_sum: usize = g.chunks.values().map(|(c, _)| chunk_entry_bytes(c)).sum();
+            assert_eq!(g.chunk_bytes, actual_sum);
+        }
+        chunk_memo.set_max_bytes(0);
+        {
+            let g = chunk_memo.inner.lock().unwrap();
+            assert_eq!(g.chunks.len(), 0);
+            assert_eq!(g.chunk_bytes, 0);
         }
     }
 

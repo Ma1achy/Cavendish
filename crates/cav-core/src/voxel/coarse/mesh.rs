@@ -409,6 +409,16 @@ impl SurfaceMesh {
         self.vertices.len() + self.extra_vertices.len()
     }
 
+    /// Packed GPU vertex and index bytes required for this surface in `SurfaceArena` (`44 B/vert`, `4 B/idx`).
+    #[must_use]
+    pub fn gpu_arena_bytes(&self) -> usize {
+        let idx_count = self.indices.len()
+            + self.neg_caps.iter().map(Vec::len).sum::<usize>()
+            + self.coarse_stitches.iter().map(Vec::len).sum::<usize>()
+            + self.finer_skirts.iter().map(Vec::len).sum::<usize>();
+        self.gpu_vertex_count() * 44 + idx_count * std::mem::size_of::<u32>()
+    }
+
     /// Looks up a base or extra vertex by combined index.
     #[must_use]
     pub fn vertex_at(&self, index: u32) -> &SurfaceVertex {
@@ -453,6 +463,37 @@ impl SurfaceMesh {
         bytes += self.corner_skirt_of.len()
             * (std::mem::size_of::<((u8, u32), u32)>() + 2 * std::mem::size_of::<usize>());
         bytes
+    }
+
+    /// Shrinks every internal buffer to fit its populated length before caching in `Streaming`.
+    pub fn shrink_to_fit(&mut self) {
+        self.vertices.shrink_to_fit();
+        self.indices.shrink_to_fit();
+        self.extra_vertices.shrink_to_fit();
+        for c in &mut self.neg_caps {
+            c.shrink_to_fit();
+        }
+        for s in &mut self.coarse_stitches {
+            s.shrink_to_fit();
+        }
+        for e in &mut self.fine_face_edges {
+            e.shrink_to_fit();
+        }
+        for s in &mut self.finer_skirts {
+            s.shrink_to_fit();
+        }
+        for o in &mut self.face_open_edges {
+            o.shrink_to_fit();
+        }
+        for t in &mut self.face_open_true {
+            t.shrink_to_fit();
+        }
+        for r in &mut self.raw_staircase_halo {
+            r.shrink_to_fit();
+        }
+        for h in &mut self.staircase_halo_edges {
+            h.shrink_to_fit();
+        }
     }
 
     /// Active index list for a brick given its 6-bit coarser face neighbour mask (`coarse_face_mask`),
@@ -3295,13 +3336,22 @@ impl Mesher {
                                 } else {
                                     (face_key(src, f_src), src) > (face_key(dst, f_dst), dst)
                                 };
-                                allow.then_some((1u8, 0u8, std::cmp::Reverse(f_dst.count_ones()), d, src, dst))
+                                allow.then_some((
+                                    1u8,
+                                    0u8,
+                                    std::cmp::Reverse(f_dst.count_ones()),
+                                    d,
+                                    src,
+                                    dst,
+                                ))
                             } else {
                                 None
                             };
                             if let Some(c) = cand
                                 && best.is_none_or(|cur| {
-                                    (c.0, c.1, c.2).cmp(&(cur.0, cur.1, cur.2)).then_with(|| c.3.total_cmp(&cur.3))
+                                    (c.0, c.1, c.2)
+                                        .cmp(&(cur.0, cur.1, cur.2))
+                                        .then_with(|| c.3.total_cmp(&cur.3))
                                         == std::cmp::Ordering::Less
                                 })
                             {

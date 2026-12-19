@@ -42,7 +42,7 @@ fn spec(glow: bool, colour: &str) -> WorldSpec {
         }],
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),

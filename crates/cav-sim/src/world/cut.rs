@@ -135,6 +135,16 @@ pub trait CutSource {
     fn roots(&self) -> Vec<ChunkKey>;
     /// The node `(level, key)`.
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo;
+    /// Geometry+swap error `E_geom` in units of `1/`[`Q`] finest cell (defaults to
+    /// [`NodeInfo::error`]).
+    fn geom_error(&self, level: u8, key: ChunkKey) -> u64 {
+        self.info(level, key).error
+    }
+    /// Appearance-only error `E_app` in units of `1/`[`Q`] finest cell (`0` when unified into
+    /// [`NodeInfo::error`], or returned separately by sources supporting `τ_app` degrade).
+    fn app_error(&self, _level: u8, _key: ChunkKey) -> u64 {
+        0
+    }
     /// How many nodes could not be made (a chunk over its caps, say) and were drawn as exact
     /// stand-ins with `E = 0` so far. 0 for a source that cannot fail. [`Cut::failed`] reports it,
     /// so a corrupt or over-cap node is never a silent mask.
@@ -695,6 +705,119 @@ pub fn select(
         failed: source.failures(),
         needed: needed_vec,
     }
+}
+
+/// Result of [`select_with_app`]: the [`Cut`] (whose `tau_eff_milli` holds geometry `τ_eff`) plus
+/// the reached appearance threshold `τ_app,eff` in thousandths of a pixel (`§10.7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppCut {
+    /// The selected cut (`tau_eff_milli` is the geometry+swap threshold reached).
+    pub cut: Cut,
+    /// Reached appearance threshold `τ_app,eff`, thousandths of a pixel (`>= cut.tau_eff_milli`).
+    pub tau_app_eff_milli: u64,
+}
+
+/// View over a [`CutSource`] combining geometry+swap error `g` at `tau_geom_milli` with monotone
+/// appearance error `a` weighted by `tau_geom_milli / tau_app_milli`, so `τ_app` can degrade first
+/// (`1 -> 2 px`, §10.7) while keeping [`select`]'s single-threshold integer monotonicity exact.
+struct SplitSource<'a, S: CutSource + ?Sized> {
+    inner: &'a S,
+    tau_geom_milli: u64,
+    tau_app_milli: u64,
+}
+
+impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
+    fn top_level(&self) -> u8 {
+        self.inner.top_level()
+    }
+
+    fn roots(&self) -> Vec<ChunkKey> {
+        self.inner.roots()
+    }
+
+    fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+        let base = self.inner.info(level, key);
+        if self.tau_app_milli <= self.tau_geom_milli || base.empty || base.error == 0 {
+            return base;
+        }
+        let geom = self.inner.geom_error(level, key);
+        let app = self.inner.app_error(level, key);
+        if app == 0 && geom == 0 {
+            return base;
+        }
+        let scaled_app =
+            (u128::from(app) * u128::from(self.tau_geom_milli)).div_ceil(u128::from(self.tau_app_milli));
+        NodeInfo {
+            empty: base.empty,
+            error: geom.max(scaled_app.min(u128::from(u64::MAX)) as u64),
+            cost: base.cost,
+        }
+    }
+
+    fn geom_error(&self, level: u8, key: ChunkKey) -> u64 {
+        self.inner.geom_error(level, key)
+    }
+
+    fn app_error(&self, level: u8, key: ChunkKey) -> u64 {
+        self.inner.app_error(level, key)
+    }
+
+    fn failures(&self) -> u64 {
+        self.inner.failures()
+    }
+}
+
+/// First-order `τ_app` degrade (`1 -> 2 px`, `lod-transitions.md` §10.7) atop [`select`]:
+/// tries to fit `budget` by relaxing `τ_app` from `τ` up to `app_cap_milli` while holding geometry
+/// at `τ_eff` (`floor`), falling back to [`select`] on geometry+appearance only if `app_cap_milli`
+/// still exceeds the budget.
+#[must_use]
+pub fn select_with_app<S: CutSource + ?Sized>(
+    source: &S,
+    view: &View,
+    app_cap_milli: u64,
+    prev_tau_app_milli: u64,
+    budget: Option<Budget>,
+    options: CutOptions,
+    prev: &CutState,
+) -> AppCut {
+    let base = view.tau_milli.max(1);
+    let app_cap = app_cap_milli.max(base);
+    let floor_geom = base.max(prev.tau_eff_milli * FALL_NUM / FALL_DEN);
+    let floor_app = base.max(prev_tau_app_milli * FALL_NUM / FALL_DEN).min(app_cap);
+    let initial = SplitSource { inner: source, tau_geom_milli: floor_geom, tau_app_milli: floor_app };
+    let first = select(&initial, view, None, options, prev);
+    if budget.is_none_or(|b| first.cost <= b.cost) {
+        let mut cut = first;
+        cut.limited |= floor_app > base || floor_geom > base;
+        return AppCut { cut, tau_app_eff_milli: floor_app };
+    }
+    let Some(budget) = budget else {
+        return AppCut { cut: first, tau_app_eff_milli: floor_app };
+    };
+    if app_cap > floor_app {
+        // Step τ_app upward across quarter steps up to `app_cap` while keeping geometry at `floor_geom`.
+        for step in 1..=4u64 {
+            let cand = floor_app + (app_cap - floor_app) * step / 4;
+            let smoothed = if cand > prev_tau_app_milli && prev_tau_app_milli > 0 {
+                cand.max(prev_tau_app_milli * RISE_NUM / RISE_DEN).min(app_cap)
+            } else {
+                cand
+            };
+            let split = SplitSource { inner: source, tau_geom_milli: floor_geom, tau_app_milli: smoothed };
+            let probe = select(&split, view, None, options, prev);
+            if probe.cost <= budget.cost {
+                let mut cut = probe;
+                cut.limited = true;
+                return AppCut { cut, tau_app_eff_milli: smoothed };
+            }
+        }
+    }
+    // Even `app_cap` exceeds `budget`: run greedy min-max budget cut with `app` relaxed to `app_cap`.
+    let split = SplitSource { inner: source, tau_geom_milli: floor_geom, tau_app_milli: app_cap };
+    let cut = select(&split, view, Some(budget), options, prev);
+    let tau_app_eff_milli = cut.tau_eff_milli.saturating_mul(app_cap).div_ceil(floor_geom);
+    AppCut { cut, tau_app_eff_milli: tau_app_eff_milli.max(app_cap) }
 }
 
 /// How many cells of the occupied tree below the roots are not covered by `drawn` (holes), and how

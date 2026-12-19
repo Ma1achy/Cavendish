@@ -69,7 +69,7 @@ pub(crate) fn leaf_exact(reader: &Reader, base: Vec3, leaves: &[Cube]) -> Readin
             .map(|share| {
                 scope.spawn(move || {
                     let far = Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
-                    reader.read(base, &WorldSource { cubes: share.to_vec(), far, orders: Vec::new() }, 0.0)
+                    reader.read(base, &WorldSource::new(share.to_vec(), far, Vec::new()), 0.0)
                 })
             })
             .collect();
@@ -104,8 +104,7 @@ pub(crate) fn walked(
         let t = &trees[trees.binary_search_by_key(key, |t| t.key).unwrap()];
         cubes.extend_from_slice(&t.cubes[run.start as usize..run.end as usize]);
     }
-    let source =
-        WorldSource { cubes, far: walk::far_field(tree, &trees, &cut, rule).into(), orders: Vec::new() };
+    let source = WorldSource::new(cubes, walk::far_field(tree, &trees, &cut, rule).into(), Vec::new());
     let reading = reader.read(base, &source, 0.0);
     let ledger = reader.read(base, &LedgerSource { nodes: &source.far.near.nodes, rule }, 0.0);
     (reading, [ledger.lower.abs(), ledger.upper.abs()], cut)
@@ -386,11 +385,11 @@ fn moments_against_bound() -> &'static (f64, f64) {
         // S4's chunk through its moments about its centre of mass (`s4`), as S4 measured it; the
         // walk's summaries about each chunk's centre are measured in `r7_looseness_by_q`.
         let multipole = s4::Multipole::of(&chunk, &w.grid, &w.densities);
-        let leaves = WorldSource {
-            cubes: chunk.cubes(&w.grid, &w.densities),
-            far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
-            orders: Vec::new(),
-        };
+        let leaves = WorldSource::new(
+            chunk.cubes(&w.grid, &w.densities),
+            Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
+            Vec::new(),
+        );
         let readers = read::Readers::new(&spec);
         let reader = readers.of(0);
         let (mut worst_over, mut loosest) = (0f64, 0f64);
@@ -722,11 +721,8 @@ fn r7_looseness_by_q() {
     exact.absolute = cav_core::voxel::summary::cubes_absolute(centre, cubes.iter().copied());
     let readers = read::Readers::new(&spec);
     let reader = readers.of(0);
-    let leaves = WorldSource {
-        cubes: cubes.clone(),
-        far: Far { nodes: Vec::new(), rule: Rule::Multipole }.into(),
-        orders: Vec::new(),
-    };
+    let leaves =
+        WorldSource::new(cubes.clone(), Far { nodes: Vec::new(), rule: Rule::Multipole }.into(), Vec::new());
     println!("centre {centre:?}, centre of mass {com:?}");
     // The signed error of each interferometer about the centre, finely in q around 0.05.
     for k in 0..=24 {
@@ -734,11 +730,8 @@ fn r7_looseness_by_q() {
         let s = about(centre);
         let base = Vec3::new(centre.x + s.reach / q, centre.y, 0.0);
         let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-        let far = WorldSource {
-            cubes: Vec::new(),
-            far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
-            orders: Vec::new(),
-        };
+        let far =
+            WorldSource::new(Vec::new(), Far { nodes: vec![s], rule: Rule::Multipole }.into(), Vec::new());
         let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
         let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
         println!(
@@ -757,11 +750,11 @@ fn r7_looseness_by_q() {
             let distance = about(centre).reach / q;
             let base = Vec3::new(centre.x + distance, centre.y, 0.0);
             let truth = reader.read_to(base, &leaves, 0.0, 1e-14).reading;
-            let far = WorldSource {
-                cubes: Vec::new(),
-                far: Far { nodes: vec![s], rule: Rule::Multipole }.into(),
-                orders: Vec::new(),
-            };
+            let far = WorldSource::new(
+                Vec::new(),
+                Far { nodes: vec![s], rule: Rule::Multipole }.into(),
+                Vec::new(),
+            );
             let got = reader.read_to(base, &far, 0.0, 1e-14).reading;
             let bound = reader.read(base, &LedgerSource { nodes: &[s], rule: Rule::Multipole }, 0.0);
             let (el, eu) = ((truth.lower - got.lower).abs(), (truth.upper - got.upper).abs());
@@ -808,9 +801,8 @@ fn series_within_its_ledger(below: bool) -> (f64, f64, f64) {
             budgeted += orders.iter().filter(|o| **o != EXACT_ORDER).count();
             all += cubes.len();
             let far = || Far { nodes: Vec::new(), rule: Rule::Multipole }.into();
-            let exact =
-                reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders: Vec::new() }, 0.0);
-            let got = reader.read(base, &WorldSource { cubes: cubes.clone(), far: far(), orders }, 0.0);
+            let exact = reader.read(base, &WorldSource::new(cubes.clone(), far(), Vec::new()), 0.0);
+            let got = reader.read(base, &WorldSource::new(cubes.clone(), far(), orders), 0.0);
             for (e, g) in [(exact.lower, got.lower), (exact.upper, got.upper)] {
                 worst = worst.max((g - e).abs() / (bound + 1e-13 * e.abs()));
             }
@@ -1064,7 +1056,7 @@ fn leaf_sums(threads: usize, fault: SumFault) -> Vec<u64> {
         })
         .collect();
     let rule = walk::Rule::Multipole;
-    let source = WorldSource { cubes, far: walk::Far { nodes: Vec::new(), rule }.into(), orders: Vec::new() };
+    let source = WorldSource::new(cubes, walk::Far { nodes: Vec::new(), rule }.into(), Vec::new());
     let source = &source;
     let towers = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(150.0, -20.0, 1.0), Vec3::new(-40.0, 90.0, 3.0)];
     crate::pool::with_fault(fault as u8, || {
@@ -2099,4 +2091,37 @@ fn voxelise_for_occupancy_builds_static_ray_world_and_enforces_chunk_cap() {
     assert!(empty_chunks.is_empty());
 
     assert!(w.voxelise_for_occupancy(None, 0).is_err(), "max_chunks = 0 must refuse non-empty world");
+}
+
+#[test]
+fn cut_tau_px_defaults_to_one_pixel_and_honours_controls() {
+    let default_lod = LodSpec::default();
+    assert_eq!(default_lod.error_px, 4.0, "legacy RON error_px field remains 4.0");
+    assert_eq!(default_lod.cut_error_px, None);
+    assert_eq!(default_lod.cut_tau_px(), DEFAULT_CUT_ERROR_PX);
+    assert_eq!(default_lod.cut_tau_px(), 1.0);
+
+    for scene_name in ["town", "stress-1e10", "thin3d"] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let lod = scene.world.as_ref().expect("world").lod;
+        assert_eq!(lod.cut_tau_px(), 1.0, "{scene_name}: cut_tau_px must default to 1.0 px");
+        assert!(
+            scene.to_ron().contains("error_px: 4.0") && !scene.to_ron().contains("cut_error_px"),
+            "{scene_name}: serialized RON must stay untouched when cut_error_px is None"
+        );
+    }
+
+    // Explicit `error_px` override away from 4.0 (legacy test overrides) and explicit `cut_error_px`.
+    assert_eq!(LodSpec { error_px: 16.0, cut_error_px: None }.cut_tau_px(), 16.0);
+    let four_px = LodSpec { error_px: 4.0, cut_error_px: Some(4.0) };
+    assert_eq!(four_px.cut_tau_px(), 4.0);
+    assert!(four_px.cut_tau_px() > 1.0, "control: 4 px override exceeds 1.0 px ceiling");
+
+    // Validation rejects out-of-range `cut_error_px`.
+    for bad in [0.25, 100.0, f64::NAN] {
+        let mut s = crate::dev::world_box();
+        s.world.as_mut().unwrap().lod.cut_error_px = Some(bad);
+        let err = s.validate().expect_err("out-of-range cut_error_px must fail").0;
+        assert!(err.starts_with("world.lod.cut_error_px"), "{err}");
+    }
 }

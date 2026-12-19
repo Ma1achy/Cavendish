@@ -4807,11 +4807,8 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
 
     fn cover_high(&mut self, idx: usize, block: &Aabb, level: u8, corner: [u32; 3]) -> Cover {
         let piece = &self.near[idx];
-        let slot = if level >= 5 {
-            0
-        } else {
-            1 + ((corner[1] >> 4) as usize) * 2 + ((corner[0] >> 4) as usize)
-        };
+        let slot =
+            if level >= 5 { 0 } else { 1 + ((corner[1] >> 4) as usize) * 2 + ((corner[0] >> 4) as usize) };
         match &self.col_boxes[idx] {
             GlobalColBox::None => return piece.solid.cover(block),
             GlobalColBox::Slots(slots) => {

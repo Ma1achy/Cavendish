@@ -26,13 +26,21 @@ use crate::world::clipmap::MAX_LEVELS;
 /// The most roots a [`WorldCut`] starts from.
 const MOST_ROOTS: usize = 8;
 
+/// Cached per-node geometry/swap and appearance errors (`(NodeInfo, geom_error, app_error)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemoEntry {
+    info: NodeInfo,
+    geom_error: u64,
+    app_error: u64,
+}
+
 /// A world's bricks for the cut.
 pub struct WorldCut<'a> {
     world: &'a World,
     top: u8,
     roots: Vec<ChunkKey>,
     cache: RefCell<CoarseCache>,
-    memo: RefCell<BTreeMap<(u8, ChunkKey), NodeInfo>>,
+    memo: RefCell<BTreeMap<(u8, ChunkKey), MemoEntry>>,
     failed: std::cell::Cell<u64>,
 }
 
@@ -78,19 +86,24 @@ impl CutSource for WorldCut<'_> {
     }
 
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
-        if let Some(info) = self.memo.borrow().get(&(level, key)) {
-            return *info;
+        if let Some(entry) = self.memo.borrow().get(&(level, key)) {
+            return entry.info;
         }
-        let empty = NodeInfo { empty: true, error: 0, cost: 0 };
-        let info = if !self.world.reaches_brick(level, key) {
+        let empty =
+            MemoEntry { info: NodeInfo { empty: true, error: 0, cost: 0 }, geom_error: 0, app_error: 0 };
+        let entry = if !self.world.reaches_brick(level, key) {
             empty
         } else {
             match self.world.coarse_brick(level, key, &mut self.cache.borrow_mut()) {
                 Ok(None) => empty,
-                Ok(Some(brick)) => NodeInfo {
-                    empty: false,
-                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                    cost: (brick.quadric.len() as u64).max(1),
+                Ok(Some(brick)) => MemoEntry {
+                    info: NodeInfo {
+                        empty: false,
+                        error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                        cost: (brick.quadric.len() as u64).max(1),
+                    },
+                    geom_error: to_error_units(&self.world.grid, f64::from(brick.error.geom_total())),
+                    app_error: to_error_units(&self.world.grid, f64::from(brick.error.app_total())),
                 },
                 Err(_) => {
                     self.failed.set(self.failed.get() + 1);
@@ -98,8 +111,18 @@ impl CutSource for WorldCut<'_> {
                 }
             }
         };
-        self.memo.borrow_mut().insert((level, key), info);
-        info
+        self.memo.borrow_mut().insert((level, key), entry);
+        entry.info
+    }
+
+    fn geom_error(&self, level: u8, key: ChunkKey) -> u64 {
+        let _ = self.info(level, key);
+        self.memo.borrow().get(&(level, key)).map_or(0, |e| e.geom_error)
+    }
+
+    fn app_error(&self, level: u8, key: ChunkKey) -> u64 {
+        let _ = self.info(level, key);
+        self.memo.borrow().get(&(level, key)).map_or(0, |e| e.app_error)
     }
 
     fn failures(&self) -> u64 {

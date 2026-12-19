@@ -456,6 +456,14 @@ pub struct CutHandover {
     pub initial: Vec<Entry>,
     /// CDLOD per-vertex morph view scale `κ · s / τ_eff` (`0.0` in orthographic views).
     pub morph_scale: f32,
+    /// Target geometry threshold `τ`, thousandths of a pixel.
+    pub tau_milli: u64,
+    /// Reached geometry threshold `τ_eff`, thousandths of a pixel.
+    pub tau_eff_milli: u64,
+    /// Reached appearance threshold `τ_app,eff`, thousandths of a pixel.
+    pub tau_app_eff_milli: u64,
+    /// Whether the frame's node/byte budget constrained the cut.
+    pub limited: bool,
     /// Shared readiness feedback from the primary renderer to the engine's streaming handover.
     pub gpu_ready: GpuReady,
 }
@@ -467,6 +475,10 @@ impl PartialEq for CutHandover {
             && self.needed == other.needed
             && self.initial == other.initial
             && self.morph_scale.to_bits() == other.morph_scale.to_bits()
+            && self.tau_milli == other.tau_milli
+            && self.tau_eff_milli == other.tau_eff_milli
+            && self.tau_app_eff_milli == other.tau_app_eff_milli
+            && self.limited == other.limited
     }
 }
 

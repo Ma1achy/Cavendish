@@ -90,6 +90,9 @@ pub struct CoarseError {
     pub appearance: f32,
     /// The largest `max(geometry, appearance, children)` of any child. Metres.
     pub children: f32,
+    /// The largest `max(appearance, children_app)` of any child, keeping appearance error monotone up
+    /// the octree independently of geometry (`LT-9`, §10.7 `τ_app` degrade). Metres.
+    pub children_app: f32,
 }
 
 impl CoarseError {
@@ -97,6 +100,19 @@ impl CoarseError {
     #[must_use]
     pub fn total(&self) -> f32 {
         self.geometry.max(self.swap).max(self.appearance).max(self.children)
+    }
+
+    /// Monotone geometry+swap error `E_geom`, metres (`max(geometry, swap)` — `geometry` already
+    /// includes `own + max(child.geometry)`).
+    #[must_use]
+    pub fn geom_total(&self) -> f32 {
+        self.geometry.max(self.swap)
+    }
+
+    /// Monotone appearance error `E_app`, metres (`max(appearance, children_app)`).
+    #[must_use]
+    pub fn app_total(&self) -> f32 {
+        self.appearance.max(self.children_app)
     }
 }
 
@@ -442,7 +458,7 @@ impl CoarseBrick {
         key: ChunkKey,
         children: &[Option<&CoarseBrick>; 8],
     ) -> Option<Self> {
-        Self::of_children_accumulate(level, key, children, false).map(|(brick, _)| brick)
+        Self::of_children_accumulate(level, key, children, false).map(|(brick, _, _)| brick)
     }
 
     /// The brick of `level` and `key` from its eight children, `children[o]` the one at octant
@@ -458,9 +474,10 @@ impl CoarseBrick {
         grid: &WorldGrid,
         colours: &[[u8; 3]],
     ) -> Option<Self> {
-        let (mut brick, children_error) = Self::of_children_accumulate(level, key, children, true)?;
+        let (mut brick, children_error, children_app) =
+            Self::of_children_accumulate(level, key, children, true)?;
         brick.compute_normals_in_place();
-        brick.error = brick.measure_error(children, grid, colours, children_error);
+        brick.error = brick.measure_error(children, grid, colours, children_error, children_app);
         brick.sum_quadrics(children);
         Some(brick)
     }
@@ -470,7 +487,7 @@ impl CoarseBrick {
         key: ChunkKey,
         children: &[Option<&CoarseBrick>; 8],
         with_normals: bool,
-    ) -> Option<(Self, f32)> {
+    ) -> Option<(Self, f32, f32)> {
         let mut brick = Self {
             level,
             key,
@@ -486,12 +503,14 @@ impl CoarseBrick {
         let mut any = false;
         let mut seen = [0u64; CELLS / 64];
         let mut children_error = 0.0f32;
+        let mut children_app = 0.0f32;
         let half = SIDE / 2;
         for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
             debug_assert_eq!(child.level + 1, level);
             brick.exact &= child.exact;
             children_error = children_error.max(child.error.total());
+            children_app = children_app.max(child.error.app_total());
             let o = [octant & 1, (octant >> 1) & 1, (octant >> 2) & 1];
             let ox_half = o[0] * half;
             let oy_half = o[1] * half;
@@ -543,7 +562,7 @@ impl CoarseBrick {
         if !brick.tally.is_empty() {
             brick.settle_materials();
         }
-        Some((brick, children_error))
+        Some((brick, children_error, children_app))
     }
 
     /// What a finest-cell-scale surface needs after the fractions, masses and materials are set:
@@ -792,6 +811,7 @@ impl CoarseBrick {
         grid: &WorldGrid,
         colours: &[[u8; 3]],
         children_error: f32,
+        children_app: f32,
     ) -> CoarseError {
         let child_cell = grid.pitch * f64::from(1u32 << (self.level - 1));
         // Geometry: the symmetric difference of the drawn shapes at the children's resolution.
@@ -914,7 +934,13 @@ impl CoarseBrick {
                 }
             }
         }
-        CoarseError { geometry, swap: own as f32, appearance: appearance as f32, children: children_error }
+        CoarseError {
+            geometry,
+            swap: own as f32,
+            appearance: appearance as f32,
+            children: children_error,
+            children_app,
+        }
     }
 
     /// Moves this brick by what an edit did to the finest cells under it: for every finest cell

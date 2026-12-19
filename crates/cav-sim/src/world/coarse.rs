@@ -21,7 +21,9 @@ use std::sync::Arc;
 use cav_core::voxel::Aabb;
 use cav_core::voxel::Cover;
 use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
-use cav_core::voxel::coarse::{CoarseBrick, CoarseCache, CoarseSource, Probe, build, build_with_seed, sample_pieces};
+use cav_core::voxel::coarse::{
+    CoarseBrick, CoarseCache, CoarseSource, Probe, build, build_with_seed, sample_pieces,
+};
 use cav_core::voxel::world::{ChunkKey, Piece, Solid, WorldGrid};
 
 use super::World;
@@ -639,7 +641,8 @@ impl World {
             pkeys.sort_unstable();
             pkeys.dedup();
             let p_level = level + 1;
-            let mut local_parents: Vec<(ChunkKey, f32, Arc<SurfaceMesh>)> = Vec::with_capacity(pkeys.len() + 3);
+            let mut local_parents: Vec<(ChunkKey, f32, Arc<SurfaceMesh>)> =
+                Vec::with_capacity(pkeys.len() + 3);
             for pk in pkeys {
                 if self.reaches_brick(p_level, pk)
                     && let Some((err_cells, pm)) = fetch_parent(p_level, pk, mesher, fetch_brick)?
@@ -688,8 +691,10 @@ impl World {
             }
             local_parents.sort_unstable_by_key(|(k, _, _)| *k);
             if !local_parents.is_empty() {
-                let parent_refs: Vec<(ChunkKey, f32, Option<&SurfaceMesh>)> =
-                    local_parents.iter().map(|(pk, err_cells, pm)| (*pk, *err_cells, Some(pm.as_ref()))).collect();
+                let parent_refs: Vec<(ChunkKey, f32, Option<&SurfaceMesh>)> = local_parents
+                    .iter()
+                    .map(|(pk, err_cells, pm)| (*pk, *err_cells, Some(pm.as_ref())))
+                    .collect();
                 mesh.link_parents_with_errors(&parent_refs);
             }
             for axis in 0..3 {
@@ -699,7 +704,8 @@ impl World {
                 let mut pk = p_own;
                 pk[axis] += step[axis];
                 let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
-                let coarse_nbr = local_parents.iter().find(|(k, _, _)| *k == nbr_key).map(|(_, _, pm)| pm.as_ref());
+                let coarse_nbr =
+                    local_parents.iter().find(|(k, _, _)| *k == nbr_key).map(|(_, _, pm)| pm.as_ref());
                 let mut extra_coarse: Vec<&SurfaceMesh> = Vec::with_capacity(3);
                 for db in 0..=1i64 {
                     for dc in 0..=1i64 {
