@@ -725,6 +725,11 @@ impl Streaming {
         self.cuts.budget = budget.min(cav_sim::world::live_cut::MAX_CUT_NODES);
     }
 
+    /// Overrides the soft resident world byte budget (defaults to [`cuts::WORLD_RESIDENT_BUDGET_BYTES`]).
+    pub fn set_cut_byte_budget(&mut self, bytes: usize) {
+        self.cuts.byte_budget = bytes;
+    }
+
     /// Whether a step changed a cut or handover since this was last asked (taken once): the cameras
     /// want something else now, so [`Self::refresh_with`] or `refresh_lods` must be asked again.
     pub fn take_cut_dirty(&mut self) -> bool {
@@ -737,29 +742,20 @@ impl Streaming {
         self.bytes
     }
 
-    /// Estimated active GPU geometry bytes (`SurfaceArena` + active `L0` chunks) across current
-    /// camera cuts, without double-counting stale pre-handover `gpu_drawn` bricks.
+    /// Estimated total resident world bytes across `Streaming` CPU caches (`self.bytes()`) and
+    /// active GPU geometry arenas (`SurfaceArena` + `QuadArena`), matching `LT-9`'s `60 MiB` bound.
     #[must_use]
-    pub fn resident_cut_geometry_bytes(&self) -> usize {
-        let mut seen: HashSet<Want> = HashSet::new();
-        let mut total = 0usize;
-        let mut pane = 0;
-        while let Some(list) = self.cuts.list(pane) {
-            for &(l, k) in list {
-                if !seen.insert((l, k)) {
-                    continue;
-                }
-                if l == 0 {
-                    total += self.frame.chunks.get(&k).map_or(0, |c| c.bytes());
-                } else if let Some(s) = self.frame.surfaces.get(&(l, k)) {
-                    total += s.gpu_arena_bytes();
-                } else if let Some(b) = self.frame.bricks.get(&(l, k)) {
-                    total += b.bytes();
-                }
-            }
-            pane += 1;
-        }
-        total
+    pub fn resident_world_bytes_estimate(&self) -> usize {
+        let gpu_surf: usize = self.frame.surfaces.values().map(|s| s.gpu_arena_bytes()).sum();
+        let gpu_chunks: usize = self.frame.chunks.values().map(|c| c.bytes() / 4).sum();
+        let gpu_fallback_bricks: usize = self
+            .frame
+            .bricks
+            .iter()
+            .filter(|(k, _)| !self.frame.surfaces.contains_key(*k))
+            .map(|(_, b)| b.bytes() / 4)
+            .sum();
+        self.bytes + gpu_surf + gpu_chunks + gpu_fallback_bricks
     }
 
     /// Total heap bytes currently held by this `Streaming` instance (`frame`, `world`, `cuts`,
@@ -869,7 +865,7 @@ impl Streaming {
             false
         } else {
             self.attach_cut_sink();
-            self.cuts.set_resident_bytes(self.resident_cut_geometry_bytes());
+            self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
             self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
@@ -1274,7 +1270,7 @@ impl Streaming {
             self.attach_cut_sink();
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
-        self.cuts.set_resident_bytes(self.resident_cut_geometry_bytes());
+        self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
         self.cut_dirty |= if infinite {
             self.cuts.complete_until(deadline)
         } else {
@@ -1297,6 +1293,13 @@ impl Streaming {
         } else {
             self.make(hash, &world, most, milliseconds, deadline, check_gpu, keep_ancestors)
         };
+        if self.use_cut {
+            self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
+            if self.cuts.enforce_byte_budget() {
+                self.cut_dirty = true;
+                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+            }
+        }
         self.update_memo_budget();
         self.world = Some((hash, world));
         self.sample_gauges();

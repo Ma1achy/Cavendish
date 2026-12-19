@@ -208,15 +208,57 @@ impl PaneCuts {
             self.byte_node_cap = Some(tightened);
             Budget { cost: tightened }
         } else if let Some(cap) = self.byte_node_cap {
-            if held <= self.byte_budget / 4 && handover_idle {
-                self.byte_node_cap = None;
-                Budget { cost: base }
+            if held <= self.byte_budget.saturating_mul(7) / 8 && handover_idle {
+                // Release gradually (`<= +2 %` per refresh) once cleanly below `7/8 * 60 MiB`
+                // so climbing away from a budget crunch never snaps `cap -> base` and oscillates.
+                let next = (cap.saturating_mul(102) / 100).max(cap + 1).min(base);
+                if next >= base {
+                    self.byte_node_cap = None;
+                    Budget { cost: base }
+                } else {
+                    self.byte_node_cap = Some(next);
+                    Budget { cost: next }
+                }
             } else {
                 Budget { cost: base.min(cap) }
             }
         } else {
             Budget { cost: base }
         }
+    }
+
+    /// Re-runs cut selection when resident world bytes exceed `byte_budget`, so settled steps
+    /// enforce the `60 MiB` ceiling immediately without waiting for another `refresh`.
+    pub(crate) fn enforce_byte_budget(&mut self) -> bool {
+        if self.byte_budget == 0
+            || self.resident_bytes <= self.byte_budget
+            || !self.panes.iter().all(|p| p.waiting.is_empty())
+        {
+            return false;
+        }
+        let mut changed = false;
+        for pane in 0..self.panes.len() {
+            let Some(view) = self.panes[pane].view else { continue };
+            if self.panes[pane].list.is_empty() || self.panes[pane].provisional > 0 {
+                continue;
+            }
+            let budget = self.pane_budget(pane);
+            let Some(live) = &self.live else { break };
+            let app_cap = self.panes[pane].app_cap_milli;
+            let prev_app = self.panes[pane].tau_app_eff_milli;
+            let run = live.cut_with_app_until(
+                &view,
+                app_cap,
+                prev_app,
+                Some(budget),
+                self.options,
+                &self.panes[pane].state,
+                0,
+                None,
+            );
+            changed |= Self::keep(&mut self.panes[pane], view, None, run);
+        }
+        changed
     }
 
     /// Makes each eligible pane's cut again for `world` (which the cuts are kept for: another world
