@@ -366,9 +366,10 @@ fn slot_position(slot: Slot, cell: vec3<u32>) -> vec3<f32> {
 // `16.8` fixed-point T-junction cracks across greedy-merged quad edges, `L_fine | L_coarse` LOD
 // steps, and bent swaying attachment seams when `Face::Back` culls interiors.
 fn pad_quad_tangent(pos: vec3<f32>, slot: Slot, axis: u32, corner_uv: vec2<u32>, sway_active: bool) -> vec3<f32> {
-    let pad = select(8.0e-3, 2.0e-2, sway_active) * slot.lo_cell.w;
-    let du = select(-pad, pad, corner_uv.x != 0u);
-    let dv = select(-pad, pad, corner_uv.y != 0u);
+    let pad = 8.0e-3 * slot.lo_cell.w;
+    let eff = select(pad, 2.0e-2 * slot.lo_cell.w, sway_active);
+    let du = select(-eff, eff, corner_uv.x != 0u);
+    let dv = select(-eff, eff, corner_uv.y != 0u);
     var p = pos;
     p[(axis + 1u) % 3u] = p[(axis + 1u) % 3u] + du;
     p[(axis + 2u) % 3u] = p[(axis + 2u) % 3u] + dv;
