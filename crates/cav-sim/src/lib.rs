@@ -80,10 +80,12 @@ pub mod world;
 
 pub use atmosphere::AtmosphereSpec;
 pub use audio::{
-    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, MAX_EMITTER_FREQUENCY_HZ, MAX_EMITTER_POWER_W,
-    MAX_EMITTER_RPM, MAX_EMITTER_SAMPLE_INDEX, MAX_EMITTER_SEED, MAX_EMITTER_SPEED_M_S,
-    MAX_EMITTER_U_STAR_M_S, MAX_MANIFEST_ENTRIES, MAX_MANIFEST_FRAME_COUNT, MAX_MANIFEST_SAMPLE_RATE_HZ,
-    MAX_SCENE_EMITTERS, SampleEntrySpec, SampleManifestSpec, SoundEmitterKind, SoundEmitterSpec,
+    AudioOverlayFrame, AudioProbeOverlay, AudioRayKind, AudioRayOverlay, AudioSourceMarker,
+    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, MAX_AUDIO_OVERLAY_PROBES, MAX_AUDIO_OVERLAY_RAYS,
+    MAX_EMITTER_FREQUENCY_HZ, MAX_EMITTER_POWER_W, MAX_EMITTER_RPM, MAX_EMITTER_SAMPLE_INDEX,
+    MAX_EMITTER_SEED, MAX_EMITTER_SPEED_M_S, MAX_EMITTER_U_STAR_M_S, MAX_MANIFEST_ENTRIES,
+    MAX_MANIFEST_FRAME_COUNT, MAX_MANIFEST_SAMPLE_RATE_HZ, MAX_SCENE_EMITTERS, SampleEntrySpec,
+    SampleManifestSpec, SoundEmitterKind, SoundEmitterSpec,
 };
 pub use channels::{Channel as SourceChannel, Injection, Towers};
 pub use dynamics::{Collider, ContactRef, ContactRole, ContactSpec, DynamicsSpec, SleepSpec, Tier};

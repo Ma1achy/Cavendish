@@ -1948,3 +1948,111 @@ fn wth4_weather_schema_widgets_and_header_preset_badge() {
     rig.shell.run("lighting data").unwrap();
     assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
 }
+
+#[test]
+fn s31_11_quality_ladder_badges_over_budget_control_output_mode_and_overlays() {
+    use cav_audio::{AudioObservation, AudioOutputMode, AudioQuality};
+
+    let mut rig = Rig::new([1280, 720]);
+    rig.shell.run("load point").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    let baseline_journal_len = rig.shell.engine.journal().len();
+    assert_eq!(rig.shell.audio.quality(), AudioQuality::Off);
+    assert_eq!(rig.shell.audio.output_mode(), AudioOutputMode::Headphones);
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+    assert!(rig.shell.layout().status_part("audio").is_none());
+
+    // Step through every rung via console commands: badge appears in both header warnings and status bar,
+    // without polluting the scene undo journal.
+    for (cmd, expected_q, expected_phrase) in [
+        ("audio panning", AudioQuality::Panning, "audio: panning (R1, headphones)"),
+        ("audio occlusion", AudioQuality::Occlusion, "audio: occlusion (R2, headphones)"),
+        ("audio reverb", AudioQuality::Reverb, "audio: reverb (R3, headphones)"),
+        ("audio full", AudioQuality::Full, "audio: full (R4, headphones)"),
+    ] {
+        rig.shell.run(cmd).unwrap();
+        rig.frames(vec![vec![]]);
+        assert_eq!(rig.shell.audio.quality(), expected_q);
+        assert!(
+            cav_app::header::warnings(&rig.shell, 0).iter().any(|n| n == expected_phrase),
+            "{cmd}: {:?}",
+            cav_app::header::warnings(&rig.shell, 0)
+        );
+        assert_eq!(rig.shell.layout().status_part("audio"), Some(expected_phrase));
+    }
+
+    // Output mode switching updates active badge cleanly.
+    let mode_out = rig.shell.run("audio speakers").unwrap();
+    assert!(mode_out.contains("speakers"), "{mode_out}");
+    rig.frames(vec![vec![]]);
+    assert_eq!(rig.shell.audio.output_mode(), AudioOutputMode::Speakers);
+    assert_eq!(rig.shell.layout().status_part("audio"), Some("audio: full (R4, speakers)"));
+    rig.shell.run("audio headphones").unwrap();
+    assert_eq!(rig.shell.audio.output_mode(), AudioOutputMode::Headphones);
+
+    // Paired failing control: a rung over budget must show its over-budget badge in header and status bar.
+    rig.shell.run("audio panning").unwrap();
+    rig.shell.audio.set_budget_override(Some(AudioObservation {
+        tick_ms: 15.0,
+        late_ticks: 2,
+        gpu_ms: 0.4,
+        ..AudioObservation::default()
+    }));
+    rig.frames(vec![vec![]]);
+    assert!(rig.shell.audio.cap_eval().over_budget);
+    let warn_notes = cav_app::header::warnings(&rig.shell, 0);
+    assert!(
+        warn_notes.iter().any(|n| {
+            n.contains("audio: panning (R1, headphones)")
+                && n.contains("over budget (tick 15.00 ms > 1.00 ms)")
+                && n.contains("over budget (late ticks 2)")
+                && n.contains("over budget (gpu 0.40 ms > 0.00 ms)")
+        }),
+        "{warn_notes:?}"
+    );
+    let status_audio = rig.shell.layout().status_part("audio").expect("audio status part");
+    assert!(status_audio.contains("over budget"), "{status_audio}");
+
+    // Clearing the override and turning audio off removes badges.
+    rig.shell.audio.set_budget_override(None);
+    rig.shell.run("audio off").unwrap();
+    rig.frames(vec![vec![]]);
+    assert_eq!(rig.shell.audio.quality(), AudioQuality::Off);
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+    assert!(rig.shell.layout().status_part("audio").is_none());
+    assert_eq!(
+        rig.shell.engine.journal().len(),
+        baseline_journal_len,
+        "audio toggles must not pollute the scene undo journal"
+    );
+
+    // Listener + source debug overlays (`overlay audio-rays`, `overlay audio-probes`) populate geometry
+    // cleanly even when audio output is off or unavailable on headless CI.
+    rig.shell.run("overlay audio-rays audio-probes").unwrap();
+    let view = rig.shell.engine.view(0).clone();
+    assert!(view.overlay.audio_rays && view.overlay.audio_probes);
+    let frame = rig.shell.audio.build_overlay_frame(
+        rig.shell.engine.spec(),
+        rig.shell.engine.time(),
+        &view,
+        view.overlay.audio_rays,
+        view.overlay.audio_probes,
+    );
+    assert!(frame.has_listener);
+    assert!(!frame.sources.is_empty());
+    assert!(!frame.rays.is_empty());
+    assert!(!frame.probes.is_empty());
+
+    // Paired control: turning overlays off clears all extracted debug geometry.
+    rig.shell.run("overlay none").unwrap();
+    let cleared_view = rig.shell.engine.view(0).clone();
+    assert!(!cleared_view.overlay.audio_rays && !cleared_view.overlay.audio_probes);
+    let cleared_frame = rig.shell.audio.build_overlay_frame(
+        rig.shell.engine.spec(),
+        rig.shell.engine.time(),
+        &cleared_view,
+        cleared_view.overlay.audio_rays,
+        cleared_view.overlay.audio_probes,
+    );
+    assert!(!cleared_frame.has_listener && cleared_frame.rays.is_empty() && cleared_frame.probes.is_empty());
+}

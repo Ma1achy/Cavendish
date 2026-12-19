@@ -1653,6 +1653,7 @@
   title: "Sources (docs/research/audio.md section 8): contact impacts from the physics, footsteps, vehicles (engine orders, tyre rolling), wind noise, user emitters, each a SoundSource with a physical power spectrum, the CC0 sample manifest with licence per file; SA-15a the generator's band powers equal power to 1 % (control: peak instead of rms gives 2x energy). After -03, S6, S7"
 - id: TASK-S31-11
   milestone: S31
+  status: done
   title: "The app (docs/research/audio.md section 9.2): a quality setting with per-rung badges and caps (off, panning, occlusion, reverb, full), listener and source debug overlays (rays, probes), output mode Headphones or Speakers, the demo and screenshots, ARCHITECTURE.md and a docs/extending recipe true; each rung's budget met on the GTX 1660 SUPER and in the browser or its badge says so (control: a rung over budget shows its badge). After -03 to -08"
 - id: TASK-S31-12
   milestone: S31

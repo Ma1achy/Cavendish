@@ -404,6 +404,11 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         parts.push(("world", words, colour));
     }
     parts.push(("forward", forward, theme::WEAK));
+    if let Some(audio_badge) = shell.audio.header_badge() {
+        let eval = shell.audio.cap_eval();
+        let colour = if eval.over_budget || eval.capped { theme::WARN } else { theme::TEXT };
+        parts.push(("audio", audio_badge, colour));
+    }
     if warnings > 0 {
         parts.push(("warnings", plural(warnings, "warning"), theme::WARN));
     }

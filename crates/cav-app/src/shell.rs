@@ -113,7 +113,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "audio",
-        "the live audio output (`R0` off at first): `audio` or `audio status` reports its state; `audio on` (or `audio r1`) opens `R1` direct sound, `audio r2` opens `R2` occluded and diffracted sound, `audio r3` opens `R3` late reverberation and 256-ray echoes, `audio r4` opens `R4` full traced propagation (native), `audio off` (or `audio r0`) stops it",
+        "the live audio output (`off`/`r0` at first): `audio` or `audio status` reports its state; `audio badge` reports the per-rung badge/cap status; `audio panning|r1|on`, `audio occlusion|r2`, `audio reverb|r3`, `audio full|r4` switches quality rungs; `audio headphones|speakers` switches output mode; `audio off|r0` stops it",
     ),
     ("tab", "the right-hand panel's tab: `tab inspector`, `tab readings` or `tab probe`"),
     (
@@ -1629,36 +1629,38 @@ impl Shell {
             self.window_opened("palette", "palette/query", true);
             return Ok(line.to_owned());
         }
-        // `audio [on|r1|r2|off|r0|status]`: the window's live audio host (`TASK-S31-03`, `TASK-S31-05`).
+        // `audio [off|r0|panning|r1|on|occlusion|r2|reverb|r3|full|r4|headphones|speakers|status|badge]`:
+        // the window's live audio host, quality ladder, and output mode (`TASK-S31-03..11`).
         if name == "audio" {
             let rest: Vec<&str> = words.collect();
             let outcome = match rest.as_slice() {
                 [] | ["status"] => Ok(self.audio.state().summary()),
-                ["on" | "r1"] => {
-                    self.audio.start_rung(cav_audio::QualityRung::R1);
+                ["badge"] => Ok(self.audio.status_badge()),
+                ["headphones"] | ["mode", "headphones"] => {
+                    self.audio.set_output_mode(cav_audio::AudioOutputMode::Headphones);
+                    self.sync_audio();
+                    Ok(self.audio.status_badge())
+                }
+                ["speakers"] | ["mode", "speakers"] => {
+                    self.audio.set_output_mode(cav_audio::AudioOutputMode::Speakers);
+                    self.sync_audio();
+                    Ok(self.audio.status_badge())
+                }
+                [word] if cav_audio::AudioQuality::parse(word).is_some() => {
+                    let quality = cav_audio::AudioQuality::parse(word).expect("parsed above");
+                    self.audio.start_quality(quality);
                     self.sync_audio();
                     Ok(self.audio.state().summary())
                 }
-                ["r2"] => {
-                    self.audio.start_rung(cav_audio::QualityRung::R2);
+                ["quality", word] if cav_audio::AudioQuality::parse(word).is_some() => {
+                    let quality = cav_audio::AudioQuality::parse(word).expect("parsed above");
+                    self.audio.start_quality(quality);
                     self.sync_audio();
                     Ok(self.audio.state().summary())
                 }
-                ["r3"] => {
-                    self.audio.start_rung(cav_audio::QualityRung::R3);
-                    self.sync_audio();
-                    Ok(self.audio.state().summary())
-                }
-                ["r4"] => {
-                    self.audio.start_rung(cav_audio::QualityRung::R4);
-                    self.sync_audio();
-                    Ok(self.audio.state().summary())
-                }
-                ["off" | "r0"] => {
-                    self.audio.stop();
-                    Ok(self.audio.state().summary())
-                }
-                _ => Err(format!("`{line}`: audio <on|r1|r2|r3|r4|off|r0|status>")),
+                _ => Err(format!(
+                    "`{line}`: audio <off|r0|panning|r1|occlusion|r2|reverb|r3|full|r4|headphones|speakers|status|badge>"
+                )),
             };
             match &outcome {
                 Ok(said) => self.engine.note(Level::Info, Subsystem::App, said.clone()),
@@ -2564,6 +2566,7 @@ impl Shell {
         self.fly_frame(&ctx);
         self.advance(&ctx);
         self.sync_audio();
+        self.sync_audio_overlays(surface);
         if self.audio.is_active() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -2663,5 +2666,37 @@ impl Shell {
             self.speed,
             &view,
         );
+    }
+
+    /// Updates [`PaneSurface`] with the active scene pane's listener/source/ray/probe debug overlay
+    /// whenever `overlay.audio_rays` or `overlay.audio_probes` is enabled (`TASK-S31-11`).
+    pub fn sync_audio_overlays(&mut self, surface: &mut dyn PaneSurface) {
+        let mut chosen_pane = None;
+        let active = self.engine.active_pane();
+        if self.engine.content(active) == cav_engine::PaneContent::Scene {
+            let ov = &self.engine.view(active).overlay;
+            if ov.audio_rays || ov.audio_probes {
+                chosen_pane = Some(active);
+            }
+        }
+        if chosen_pane.is_none() {
+            chosen_pane = (0..self.engine.panes()).find(|&p| {
+                self.engine.content(p) == cav_engine::PaneContent::Scene
+                    && (self.engine.view(p).overlay.audio_rays || self.engine.view(p).overlay.audio_probes)
+            });
+        }
+        let Some(pane) = chosen_pane else {
+            surface.set_audio_overlay(None);
+            return;
+        };
+        let view = self.engine.view(pane).clone();
+        let overlay = self.audio.build_overlay_frame(
+            self.engine.spec(),
+            self.engine.time(),
+            &view,
+            view.overlay.audio_rays,
+            view.overlay.audio_probes,
+        );
+        surface.set_audio_overlay(Some(overlay));
     }
 }

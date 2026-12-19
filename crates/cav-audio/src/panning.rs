@@ -24,7 +24,9 @@ use std::f64::consts::FRAC_PI_2;
 use cav_core::acoustics::{db_to_amplitude_gain, portable_log10};
 use cav_core::maths::{Pose, Quat, Vec3};
 
-use crate::{AmbisonicOrder, HrtfInterpolation, OnePole, OnePoleBands, SAMPLE_RATE};
+use crate::{
+    AmbisonicOrder, HrtfInterpolation, OnePole, OnePoleBands, QualityRung, SAMPLE_RATE, SAMPLE_RATE_HZ,
+};
 
 /// Effective spherical head radius `a` fitted to the MIT KEMAR compact horizontal HRIRs
 /// (`10.24 cm` = `0.1024 m`, `27.5 µs` RMS residual across `0° … 180°`;
@@ -70,6 +72,81 @@ pub const KEMAR_ILD_DB: [[f64; 5]; 5] = [
     [0.0, 9.8, 12.6, 9.9, 9.4],    // 4 000 Hz
     [0.0, 13.0, 21.8, 19.4, 18.3], // 8 000 Hz
 ];
+
+/// Binaural Woodworth interaural delay plus 3-band head-shadow or stereo speaker output mode
+/// (`docs/research/audio.md` §2.6, §9.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioOutputMode {
+    /// Binaural headphone playback: Woodworth ITD + head-shadow shelf at `R1`/`R2` and per-path
+    /// HRIR convolution + diffuse ambisonics at `R3`/`R4` (`48 000 Hz`).
+    #[default]
+    Headphones,
+    /// Stereo speaker playback: constant-power panning (`SpatialMode::EqualPower`, zero ITD) with
+    /// distance attenuation, occlusion, echoes, and orthonormal stereo reverb without HRTF.
+    Speakers,
+}
+
+impl AudioOutputMode {
+    /// All supported output modes in UI display order.
+    pub const ALL: [Self; 2] = [Self::Headphones, Self::Speakers];
+
+    /// Canonical lowercase CLI/console name (`"headphones"` or `"speakers"`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Headphones => "headphones",
+            Self::Speakers => "speakers",
+        }
+    }
+
+    /// Parses `"headphones"` or `"speakers"` (case-insensitive).
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        let trimmed = word.trim();
+        if trimmed.eq_ignore_ascii_case("headphones") || trimmed.eq_ignore_ascii_case("headphone") {
+            Some(Self::Headphones)
+        } else if trimmed.eq_ignore_ascii_case("speakers") || trimmed.eq_ignore_ascii_case("speaker") {
+            Some(Self::Speakers)
+        } else {
+            None
+        }
+    }
+
+    /// Selects the [`SpatialMode`] appropriate for `(self, rung, sample_rate_hz)`.
+    #[must_use]
+    pub const fn spatial_mode_for(self, rung: QualityRung, sample_rate_hz: u32) -> SpatialMode {
+        match self {
+            Self::Speakers => SpatialMode::EqualPower,
+            Self::Headphones => match rung {
+                QualityRung::R0 | QualityRung::R1 | QualityRung::R2 => SpatialMode::WoodworthHeadShadow,
+                QualityRung::R3 => {
+                    if sample_rate_hz == SAMPLE_RATE_HZ {
+                        SpatialMode::Hrtf(HrtfInterpolation::Nearest)
+                    } else {
+                        SpatialMode::WoodworthHeadShadow
+                    }
+                }
+                QualityRung::R4 => {
+                    if sample_rate_hz == SAMPLE_RATE_HZ {
+                        SpatialMode::Hrtf(HrtfInterpolation::TimeAligned)
+                    } else {
+                        SpatialMode::WoodworthHeadShadow
+                    }
+                }
+            },
+        }
+    }
+
+    /// Selects the diffuse [`AmbisonicOrder`] for `(self, rung)` (`None` for speakers so FDN
+    /// reverb stays orthonormal stereo without binaural HRIR decoding).
+    #[must_use]
+    pub const fn diffuse_order_for(self, rung: QualityRung) -> Option<AmbisonicOrder> {
+        match self {
+            Self::Speakers => None,
+            Self::Headphones => rung.recommended_diffuse_order(),
+        }
+    }
+}
 
 /// Spatialisation mode for `R1`–`R4` direct sound (`docs/research/audio.md` §2.6, §9.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

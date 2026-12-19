@@ -16,17 +16,18 @@ use std::sync::Arc;
 use cav_core::maths::{Pose, Vec3};
 
 use crate::{
-    AIR_DENSITY_KG_M3, AcousticWorld, AudibilityConfig, AudibilityItemInput, AudioError, BLOCK_LEN,
+    AIR_DENSITY_KG_M3, AcousticWorld, AudibilityConfig, AudibilityItemInput, AudioDebugProbe, AudioDebugRay,
+    AudioDebugRayKind, AudioDebugSnapshot, AudioDebugSource, AudioError, AudioOutputMode, BLOCK_LEN,
     BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser, ControlTick,
     DEFAULT_ECHO_HIST_BIN_M, DEFAULT_ECHO_MAX_DIST_M, DEFAULT_ECHO_TAPS, DEFAULT_OCCLUSION_RING_RADIUS_M,
     DEFAULT_PROBE_SPACING_M, DEFAULT_RAMP_SAMPLES, DelayKind, DiffractionParams, EAR_BANDS, ECHO_FAN_RAYS,
-    EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation, HrtfSet, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS,
-    MIN_DISTANCE_M, OcclusionStats, ProbeField, ProbeFieldConfig, ProbeTraceConfig, QualityRung,
-    RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock, SoundSource, SourceCutConfig, SourceCutResult,
-    SourceParams, SourceTree, SourceTreeError, TickSnapshot,
+    EchoFanConfig, EchoTapParams, GainLaw, HrtfInterpolation, HrtfSet, MAX_AUDIO_OVERLAY_PROBES,
+    MAX_AUDIO_OVERLAY_RAYS, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MIN_DISTANCE_M, OcclusionStats, ProbeField,
+    ProbeFieldConfig, ProbeTraceConfig, QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SampleClock,
+    SoundSource, SourceCutConfig, SourceCutResult, SourceParams, SourceTree, SourceTreeError, TickSnapshot,
     air::{AirMedium, REFERENCE_DISTANCE_M},
     cull_audibility, default_hrtf_set,
-    echo::{trace_echo_fan, trace_echo_taps_for_source},
+    echo::{fibonacci_sphere_direction, trace_echo_fan, trace_echo_taps_for_source},
     listener_local_direction,
     occlusion::trace_occlusion_and_diffraction,
     panning::{
@@ -438,6 +439,13 @@ impl DirectConfig {
             max_echo_taps,
         }
     }
+
+    /// Returns a copy of this configuration with `spatial_mode` set for `(self.rung, output_mode)`.
+    #[must_use]
+    pub const fn with_output_mode(mut self, output_mode: AudioOutputMode) -> Self {
+        self.spatial_mode = output_mode.spatial_mode_for(self.rung, self.sample_rate_hz);
+        self
+    }
 }
 
 /// Stateless `R1`–`R4` control-plane evaluator turning world trajectories and voxel occlusion into
@@ -615,6 +623,243 @@ impl DirectModel {
     /// Switches the active [`QualityRung`] in place.
     pub const fn set_rung(&mut self, rung: QualityRung) {
         self.config.rung = rung;
+    }
+
+    /// Replaces the active [`SpatialMode`], attaching [`default_hrtf_set`] if needed at `48 000 Hz`.
+    pub fn set_spatial_mode(&mut self, spatial_mode: SpatialMode) {
+        self.config.spatial_mode = spatial_mode;
+        if matches!(spatial_mode, SpatialMode::Hrtf(_) | SpatialMode::AmbisonicDirect(_))
+            && self.config.sample_rate_hz == SAMPLE_RATE_HZ
+            && self.hrtf.is_none()
+        {
+            if matches!(spatial_mode, SpatialMode::AmbisonicDirect(_)) {
+                let _ = crate::default_ambisonic_decoders();
+            }
+            self.hrtf = Some(default_hrtf_set());
+        }
+    }
+
+    /// Updates both [`QualityRung`] and [`AudioOutputMode`] together so spatialisation matches the
+    /// rung and playback device (`Headphones` vs `Speakers`).
+    pub fn set_rung_and_output_mode(&mut self, rung: QualityRung, output_mode: AudioOutputMode) {
+        self.config.rung = rung;
+        self.set_spatial_mode(output_mode.spatial_mode_for(rung, self.config.sample_rate_hz));
+    }
+
+    /// Extracts deterministic listener, source, ray, and probe markers for 3-D debug overlays
+    /// (`TASK-S31-11`).
+    #[must_use]
+    pub fn build_debug_overlay(
+        &self,
+        sources: &[SoundSource],
+        listener_pose: Pose,
+        source_pose_at: impl Fn(&SoundSource) -> Pose,
+        body_pose_at: impl Fn(u64) -> Pose,
+        include_rays: bool,
+        include_probes: bool,
+    ) -> AudioDebugSnapshot {
+        let mut snap = AudioDebugSnapshot {
+            listener_pos: listener_pose.position,
+            listener_forward: listener_pose.rotation.rotate(Vec3::Y).normalised(),
+            listener_right: listener_pose.rotation.rotate(Vec3::X).normalised(),
+            sources: Vec::new(),
+            rays: Vec::new(),
+            probes: Vec::new(),
+        };
+
+        if include_rays {
+            let kept_sources: Option<Vec<bool>> = if self.config.enable_audibility_culling {
+                let mut items = Vec::with_capacity(sources.len());
+                for src in sources {
+                    let sp = source_pose_at(src);
+                    let d = (sp.position - listener_pose.position).length();
+                    let factor = match src.gain_law() {
+                        GainLaw::FreeField => 1.0,
+                        GainLaw::GroundPlane => 4.0,
+                    };
+                    let ear = src.ear_power_watts();
+                    let band_power_watts = std::array::from_fn(|b| ear[b] * factor);
+                    items.push(AudibilityItemInput {
+                        band_power_watts,
+                        distance_m: d,
+                        tl_lower_bound_db: [0.0; EAR_BANDS],
+                    });
+                }
+                cull_audibility(
+                    &items,
+                    &self.config.air,
+                    self.config.enable_air_absorption,
+                    &self.config.audibility,
+                )
+                .ok()
+                .map(|r| r.kept)
+            } else {
+                None
+            };
+
+            let echo_cfg = EchoFanConfig {
+                rays: ECHO_FAN_RAYS,
+                max_dist_m: self.config.echo_max_dist_m,
+                hist_bin_m: DEFAULT_ECHO_HIST_BIN_M,
+                min_delay_s: self.config.min_echo_delay_s,
+                min_cluster_rays: 1,
+                max_taps_per_source: self.config.max_echo_taps,
+                use_coarse_normals: true,
+                enable_r4_diffraction_paths: self.config.rung == QualityRung::R4
+                    && self.config.enable_r4_diffraction_paths,
+            };
+            let mut stats = OcclusionStats::default();
+            let echo_fan = if matches!(self.config.rung, QualityRung::R3 | QualityRung::R4)
+                && self.config.enable_echo_fan
+                && self.config.max_echo_taps > 0
+                && let Some(world) = self.world.as_deref()
+            {
+                let step = (echo_cfg.rays / 64).max(1);
+                for idx in (0..echo_cfg.rays).step_by(step) {
+                    if snap.rays.len() >= MAX_AUDIO_OVERLAY_RAYS {
+                        break;
+                    }
+                    let dir = fibonacci_sphere_direction(idx, echo_cfg.rays);
+                    if let Some(hit) = world.cast_closest(
+                        listener_pose.position,
+                        dir,
+                        echo_cfg.max_dist_m,
+                        &body_pose_at,
+                        &mut stats,
+                    ) {
+                        let d = hit.distance();
+                        if d.is_finite() && d > 1.0e-4 {
+                            snap.rays.push(AudioDebugRay {
+                                start: listener_pose.position,
+                                end: listener_pose.position + dir * d,
+                                kind: AudioDebugRayKind::EchoFanHit,
+                            });
+                        }
+                    }
+                }
+                trace_echo_fan(
+                    world,
+                    &self.config.air,
+                    listener_pose.position,
+                    &echo_cfg,
+                    &body_pose_at,
+                    &mut stats,
+                )
+                .ok()
+            } else {
+                None
+            };
+
+            let c = self.config.air.sound_speed_m_s();
+            let max_delay_m =
+                ((self.config.max_delay_samples as f64) / f64::from(self.config.sample_rate_hz)) * c;
+            for (src_idx, src) in sources.iter().take(crate::MAX_SOURCES).enumerate() {
+                let sp = source_pose_at(src);
+                let culled = kept_sources.as_ref().is_some_and(|k| !k[src_idx]);
+                let mut occluded = false;
+
+                if !culled && self.config.rung != QualityRung::R0 {
+                    if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
+                        && let Some(world) = self.world.as_deref()
+                    {
+                        let occ_res = trace_occlusion_and_diffraction(
+                            world,
+                            sp.position,
+                            listener_pose.position,
+                            self.config.occlusion_ring_radius_m,
+                            c,
+                            self.config.enable_diffraction,
+                            self.config.use_sqrt_n_diffraction_control,
+                            &body_pose_at,
+                        );
+                        occluded = occ_res.blocked_rays > 0;
+                        if snap.rays.len() < MAX_AUDIO_OVERLAY_RAYS {
+                            snap.rays.push(AudioDebugRay {
+                                start: sp.position,
+                                end: listener_pose.position,
+                                kind: if occluded {
+                                    AudioDebugRayKind::DirectOccluded
+                                } else {
+                                    AudioDebugRayKind::DirectClear
+                                },
+                            });
+                        }
+                        if let Some(diff) = occ_res.diffraction
+                            && snap.rays.len() + 2 <= MAX_AUDIO_OVERLAY_RAYS
+                        {
+                            snap.rays.push(AudioDebugRay {
+                                start: sp.position,
+                                end: diff.edge_point,
+                                kind: AudioDebugRayKind::Diffraction,
+                            });
+                            snap.rays.push(AudioDebugRay {
+                                start: diff.edge_point,
+                                end: listener_pose.position,
+                                kind: AudioDebugRayKind::Diffraction,
+                            });
+                        }
+                        if let Some(fan) = echo_fan.as_ref() {
+                            let taps = trace_echo_taps_for_source(
+                                world,
+                                &self.config.air,
+                                fan,
+                                sp.position,
+                                listener_pose.position,
+                                max_delay_m,
+                                self.config.enable_air_absorption,
+                                &echo_cfg,
+                                &body_pose_at,
+                                &mut stats,
+                            );
+                            for tap in taps {
+                                if snap.rays.len() + 2 > MAX_AUDIO_OVERLAY_RAYS {
+                                    break;
+                                }
+                                snap.rays.push(AudioDebugRay {
+                                    start: sp.position,
+                                    end: tap.reflection_point,
+                                    kind: AudioDebugRayKind::EchoReflection,
+                                });
+                                snap.rays.push(AudioDebugRay {
+                                    start: tap.reflection_point,
+                                    end: listener_pose.position,
+                                    kind: AudioDebugRayKind::EchoReflection,
+                                });
+                            }
+                        }
+                    } else if snap.rays.len() < MAX_AUDIO_OVERLAY_RAYS {
+                        snap.rays.push(AudioDebugRay {
+                            start: sp.position,
+                            end: listener_pose.position,
+                            kind: AudioDebugRayKind::DirectClear,
+                        });
+                    }
+                }
+
+                snap.sources.push(AudioDebugSource {
+                    id: src.id().0,
+                    position: sp.position,
+                    culled,
+                    occluded,
+                    power_watts: src.total_ear_power_watts(),
+                });
+            }
+        }
+
+        if include_probes && let Some(pf) = self.probe_field.as_deref() {
+            let spacing = pf.config().spacing_m;
+            for probe in pf.probes().values().take(MAX_AUDIO_OVERLAY_PROBES) {
+                let t60_mid_s = 0.5 * (probe.t60_s[3] + probe.t60_s[4]);
+                snap.probes.push(AudioDebugProbe {
+                    position: probe.position,
+                    cell_size_m: spacing,
+                    t60_mid_s,
+                    in_solid: probe.in_solid,
+                });
+            }
+        }
+
+        snap
     }
 
     /// Sets the linear diffuse-field ambisonic send gain (`>= 0.0`, `0.0` default) stamped onto
