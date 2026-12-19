@@ -1312,6 +1312,10 @@ fn trg5_portable_source_scan_schema_units_deny_unknown_fields_and_serde_round_tr
 fn trg6_all_art_species_sway_modal_mass_and_determinism() {
     for (label, mut spec) in [
         ("oak_broad", TreeRigSpec::sway_oak()),
+        ("alpine_pine", TreeRigSpec::alpine_pine()),
+        ("norway_spruce", TreeRigSpec::norway_spruce()),
+        ("cypress_flame", TreeRigSpec::cypress_flame()),
+        ("olive_gnarled", TreeRigSpec::olive_gnarled()),
         ("weeping_willow", TreeRigSpec::weeping_willow()),
         ("silver_birch", TreeRigSpec::silver_birch()),
         ("autumn_maple", TreeRigSpec::autumn_maple()),
