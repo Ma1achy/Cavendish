@@ -1520,6 +1520,7 @@ struct SkyAtmosphereState {
 pub struct SkyGpu {
     /// Sky configuration (`Atmosphere` / `Analytic`, medium, exposure scale, discs and test controls).
     pub sky: Sky,
+    pub(crate) solar_pre_exposed: bool,
     uniform_state: Option<SkyUniformState>,
     atmosphere_state: Option<SkyAtmosphereState>,
 }

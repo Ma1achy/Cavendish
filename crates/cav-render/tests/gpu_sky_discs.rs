@@ -108,6 +108,7 @@ fn hdr_sky_view(sun_glare: f32, bloom_strength: f32, exposure_ev: f32, yaw: f64,
                 ..BloomSpec::beauty()
             },
             quality: PostQuality::Standard,
+            ..PostSpec::default()
         }),
         ..LookSpec::data()
     });

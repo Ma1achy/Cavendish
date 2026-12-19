@@ -88,8 +88,8 @@ pub const FULL_MOON_LUX: f64 = 0.26;
 pub const MOONLESS_NIGHT_LUX: f64 = 1.0e-3;
 /// The key, as a fraction of the unit white's illuminance: 0.5, a sun at 30° of altitude.
 pub const KEY_FRACTION: f64 = 0.5;
-/// The most the pre-exposure opens, stops: 28 (the moonless floor needs 25.6).
-pub const PRE_EXPOSURE_MAX_EV: f64 = 28.0;
+/// The most the pre-exposure opens, stops: 34 (clear moonless floor needs ~28, overcast moonless ~32).
+pub const PRE_EXPOSURE_MAX_EV: f64 = 34.0;
 /// The final pass's exposure value range, stops: −24 to +24. It holds the 18.6 stops from a sunlit
 /// street to a moonlit one with five to spare; S21-18's first range, ±8, did not. The pre-exposure
 /// carries the bulk of a night, so this is the trim and the manual range.
@@ -527,4 +527,146 @@ pub fn exposed(
 ) -> [f32; 3] {
     let scene = scene_luminance_cd_m2(stored, pre, photometry);
     night_tone(option, stored.map(|v| v * ev_scale), scene)
+}
+
+/// Number of integer bins in the automatic-exposure `log2` luminance histogram (`TASK-S21-24`,
+/// `TASK-S21-40`).
+pub const HISTOGRAM_BINS: usize = 256;
+/// Minimum `log2` stored luminance represented by bin `0` (`2^-20 ≈ 9.5e-7`).
+pub const HISTOGRAM_LOG2_MIN: f32 = -20.0;
+/// Maximum `log2` stored luminance represented by bin `255` (`2^16 = 65 536`).
+pub const HISTOGRAM_LOG2_MAX: f32 = 16.0;
+/// Lower percentile of the emitter-rejecting histogram metering window (`50%`, `bloom-and-post.md` §1.4).
+pub const METER_LOW_PERCENTILE: f64 = 0.50;
+/// Upper percentile of the emitter-rejecting histogram metering window (`95%`, rejecting emitters
+/// covering `< 5%` of frame pixels).
+pub const METER_HIGH_PERCENTILE: f64 = 0.95;
+/// Target stored mid-tone luminance key for automatic exposure (`0.25` unit-whites).
+pub const AUTO_EXPOSURE_KEY_TARGET: f32 = 0.25;
+/// Default Tardif adaptation time constant in seconds (`1.1 s`, `bloom-and-post.md` §1.4).
+pub const AUTO_EXPOSURE_TAU_S: f32 = 1.1;
+/// Fixed virtual frame step (`1/60 s`) used by interactive `Adaptive` auto-exposure so adaptation
+/// never depends on wall-clock `dt`.
+pub const AUTO_EXPOSURE_VIRTUAL_DT_S: f32 = 1.0 / 60.0;
+
+/// Test-only control switch for pre-exposure (`TASK-S21-40`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreExposureControl {
+    /// Production behaviour: pre-exposure opens smoothly from the sky/weather illuminance.
+    #[default]
+    Enabled,
+    /// Paired failing control (`DAY-1`/`DAY-2`): disables pre-exposure (`P = 1.0`), flushing
+    /// moonless night sky below `f16` subnormals to `0.0`.
+    Disabled,
+}
+
+/// Test-only control switch for luminance histogram metering (`TASK-S21-24`, `TASK-S21-40`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoExposureControl {
+    /// Production `50%..95%` percentile window rejecting bright emitters covering `< 5%` of pixels.
+    #[default]
+    Percentile50To95,
+    /// Paired failing control (`DAY-2`): plain geometric mean across `[0%, 100%]` without
+    /// high-end emitter rejection.
+    GeometricMeanNoRejection,
+}
+
+/// Test-only control switch for 8-bit sRGB dither (`TASK-S21-40`, `atmosphere.md` §8.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DitherControl {
+    /// Production behaviour: fixed spatial `±0.5` LSB triangular-PDF dither (zero temporal noise).
+    #[default]
+    FixedSpatial,
+    /// Paired failing control (`DAY-3`): per-frame temporal hash dither (mutates repeated frames).
+    Temporal,
+    /// Disables dither cleanly.
+    Off,
+}
+
+/// Computes a luminance-preserving diagonal white-balance multiplier `[wb_r, wb_g, wb_b]` that
+/// sends `zenith_illuminant` to neutral grey while preserving its Rec. 709 luminance.
+#[must_use]
+pub fn sun_zenith_white_balance(zenith_illuminant: [f32; 3]) -> [f32; 3] {
+    let safe = zenith_illuminant.map(|c| if c.is_finite() && c > 1.0e-6 { c } else { 1.0 });
+    let y = luminance(safe);
+    if !y.is_finite() || y <= 1.0e-6 {
+        return [1.0, 1.0, 1.0];
+    }
+    [y / safe[0], y / safe[1], y / safe[2]]
+}
+
+/// Maps a linear luminance `luma` (`dot(rgb, LUMA)`) to its integer histogram bin `0..256`
+/// (exact twin of `auto_exposure.wgsl`'s `histogram_bin`).
+#[must_use]
+pub fn histogram_bin(luma: f32) -> u32 {
+    if !luma.is_finite() || luma <= 0.0 {
+        return 0;
+    }
+    let log2_y = luma.log2();
+    let t = ((log2_y - HISTOGRAM_LOG2_MIN) / (HISTOGRAM_LOG2_MAX - HISTOGRAM_LOG2_MIN)).clamp(0.0, 1.0);
+    ((t * ((HISTOGRAM_BINS - 1) as f32)).round() as u32).min((HISTOGRAM_BINS - 1) as u32)
+}
+
+/// Returns the bin-centre `log2` luminance for bin `b ∈ 0..256`.
+#[must_use]
+pub fn histogram_bin_log2(bin: usize) -> f64 {
+    let t = (bin.min(HISTOGRAM_BINS - 1) as f64) / ((HISTOGRAM_BINS - 1) as f64);
+    f64::from(HISTOGRAM_LOG2_MIN) + t * f64::from(HISTOGRAM_LOG2_MAX - HISTOGRAM_LOG2_MIN)
+}
+
+/// Reduces a 256-bin `log2` luminance histogram to a metered target exposure value in stops
+/// (clamped to [`EXPOSURE_EV_RANGE`]), using either [`AutoExposureControl::Percentile50To95`] or
+/// [`AutoExposureControl::GeometricMeanNoRejection`].
+#[must_use]
+pub fn reduce_luminance_histogram(bins: &[u32; HISTOGRAM_BINS], control: AutoExposureControl) -> f32 {
+    let total: u64 = bins.iter().map(|&c| u64::from(c)).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let (lo_count, hi_count) = match control {
+        AutoExposureControl::Percentile50To95 => {
+            (total_f * METER_LOW_PERCENTILE, total_f * METER_HIGH_PERCENTILE)
+        }
+        AutoExposureControl::GeometricMeanNoRejection => (0.0, total_f),
+    };
+    let mut cum = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    let mut weighted_log2 = 0.0_f64;
+    for (idx, &raw_count) in bins.iter().enumerate() {
+        let count = f64::from(raw_count);
+        if count <= 0.0 {
+            continue;
+        }
+        let next = cum + count;
+        let overlap = (next.min(hi_count) - cum.max(lo_count)).max(0.0);
+        if overlap > 0.0 {
+            weight_sum += overlap;
+            weighted_log2 += overlap * histogram_bin_log2(idx);
+        }
+        cum = next;
+    }
+    if weight_sum <= 0.0 {
+        return 0.0;
+    }
+    let mean_log2 = weighted_log2 / weight_sum;
+    let target_log2 = f64::from(AUTO_EXPOSURE_KEY_TARGET).log2();
+    let ev = (target_log2 - mean_log2) as f32;
+    ev.clamp(*EXPOSURE_EV_RANGE.start(), *EXPOSURE_EV_RANGE.end())
+}
+
+/// Applies one deterministic EV-space low-pass step toward `target_ev` over `virtual_dt_s` with
+/// time constant `tau_s` (Tardif's formula on a fixed `1/60 s` virtual step).
+#[must_use]
+pub fn adaptive_ev_step(current_ev: f32, target_ev: f32, virtual_dt_s: f32, tau_s: f32) -> f32 {
+    if !current_ev.is_finite() || !target_ev.is_finite() {
+        return 0.0;
+    }
+    let alpha = if tau_s <= 0.0 || virtual_dt_s <= 0.0 {
+        1.0
+    } else {
+        1.0 - exp(-f64::from(virtual_dt_s) / f64::from(tau_s))
+    };
+    let next = f64::from(current_ev) + (f64::from(target_ev) - f64::from(current_ev)) * alpha;
+    (next as f32).clamp(*EXPOSURE_EV_RANGE.start(), *EXPOSURE_EV_RANGE.end())
 }

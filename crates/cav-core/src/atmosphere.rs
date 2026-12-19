@@ -1024,6 +1024,171 @@ impl MultiScatteringLut {
             }
         })
     }
+
+    /// Integrates direct solar, direct lunar, and cosine-weighted upper-hemisphere diffuse sky
+    /// illuminance (with `NightSky` emission) on a coarse `12 × 16 × 16` grid in un-pre-exposed
+    /// unit whites and total horizontal lux (`O(1)` fast path for real-time `PreExposure` &
+    /// `Daylight::from_solar_photometric`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn sky_hemispherical_illuminance(
+        &self,
+        transmittance: &TransmittanceLut,
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        moon_direction: [f32; 3],
+        moon_irradiance_over_sun: [f32; 3],
+        night_sky: &crate::sky::NightSky,
+        photometry: crate::photometry::Photometry,
+    ) -> SkyHemisphericalIlluminance {
+        use crate::photometry::LUMA;
+
+        const N_MU: usize = 12;
+        const N_AZ: usize = 16;
+        const STEPS: usize = 16;
+
+        let luma_rgb = |c: [f32; 3]| -> f64 {
+            f64::from(c[0]) * f64::from(LUMA[0])
+                + f64::from(c[1]) * f64::from(LUMA[1])
+                + f64::from(c[2]) * f64::from(LUMA[2])
+        };
+
+        let m = MediumF32::of(atm);
+        let h0 = observer_height_m.clamp(0.5, m.h_atm - 0.5);
+        let r0 = m.ground_r + h0;
+        let sun = normalise3_f32(sun_direction);
+        let moon = normalise3_f32(moon_direction);
+        let has_moon = moon[2] > -0.15
+            && moon_irradiance_over_sun[0].max(moon_irradiance_over_sun[1]).max(moon_irradiance_over_sun[2])
+                > 0.0;
+        let sun_uw_scale = (photometry.sun_normal_lux / photometry.unit_white_lux) as f32;
+
+        let mut direct_sun_uw = [0.0_f32; 3];
+        let mut e_direct_lux = 0.0_f64;
+        if sun[2] > -0.02 {
+            let t_sun = transmittance.sample_sun_penumbra_with(&m, h0, sun[2]);
+            direct_sun_uw = t_sun.map(|v| v * sun_uw_scale);
+            if sun[2] > 0.0 {
+                e_direct_lux += photometry.sun_normal_lux * f64::from(sun[2]) * luma_rgb(t_sun);
+            }
+        }
+
+        let mut direct_moon_uw = [0.0_f32; 3];
+        if has_moon && moon[2] > -0.02 {
+            let t_moon = transmittance.sample_sun_penumbra_with(&m, h0, moon[2]);
+            direct_moon_uw = [
+                t_moon[0] * moon_irradiance_over_sun[0] * sun_uw_scale,
+                t_moon[1] * moon_irradiance_over_sun[1] * sun_uw_scale,
+                t_moon[2] * moon_irradiance_over_sun[2] * sun_uw_scale,
+            ];
+            if moon[2] > 0.0 {
+                let moon_rel = [
+                    t_moon[0] * moon_irradiance_over_sun[0],
+                    t_moon[1] * moon_irradiance_over_sun[1],
+                    t_moon[2] * moon_irradiance_over_sun[2],
+                ];
+                e_direct_lux += photometry.sun_normal_lux * f64::from(moon[2]) * luma_rgb(moon_rel);
+            }
+        }
+
+        let mut diffuse_acc = [0.0_f64; 3];
+        for imu in 0..N_MU {
+            let mu = (imu as f32 + 0.5) / N_MU as f32;
+            let cos_w = 2.0 * f64::from(mu) / (N_MU as f64);
+            let st = (1.0 - mu * mu).max(0.0).sqrt();
+            let t_dir = transmittance.sample_with(&m, h0, mu);
+            let night_rgb = night_sky.sample_atmo_exit(m.ground_r, h0, mu, t_dir, photometry);
+            let length = ray_top_distance_f32(m.ground_r, m.top_r, h0, mu);
+
+            let mut az_sum = [0.0_f64; 3];
+            for iaz in 0..N_AZ {
+                let az = std::f32::consts::TAU * ((iaz as f32 + 0.5) / N_AZ as f32);
+                let dir = [st * az.sin(), st * az.cos(), mu];
+                let cos_theta = dot3_f32(dir, sun);
+                let pr = phase_rayleigh_f32(cos_theta);
+                let pm = phase_cornette_shanks_f32(cos_theta, m.mie_g);
+                let (pr_m, pm_m) = if has_moon {
+                    let cm = dot3_f32(dir, moon);
+                    (phase_rayleigh_f32(cm), phase_cornette_shanks_f32(cm, m.mie_g))
+                } else {
+                    (0.0, 0.0)
+                };
+
+                let mut t_prefix = [1.0_f32; 3];
+                let mut radiance = [0.0_f32; 3];
+                for s in 0..STEPS {
+                    let u0 = s as f32 / STEPS as f32;
+                    let u1 = (s + 1) as f32 / STEPS as f32;
+                    let t0 = length * u0 * u0;
+                    let t1 = length * u1 * u1;
+                    let dt = t1 - t0;
+                    let t = 0.5 * (t0 + t1);
+
+                    let h = altitude_along_ray_f32(m.ground_r, h0, dir[2], t);
+                    let rt = m.ground_r + h;
+                    let px = t * dir[0];
+                    let py = t * dir[1];
+                    let pz = r0 + t * dir[2];
+                    let mu_s_t = ((px * sun[0] + py * sun[1] + pz * sun[2]) / rt).clamp(-1.0, 1.0);
+
+                    let t_sun = transmittance.sample_sun_penumbra_with(&m, h, mu_s_t);
+                    let psi = self.sample_raw(m.h_atm, h, mu_s_t);
+                    let (sr, sm, ext) = m.sample_medium(h);
+
+                    let (t_moon, psi_moon) = if has_moon {
+                        let mu_m_t = ((px * moon[0] + py * moon[1] + pz * moon[2]) / rt).clamp(-1.0, 1.0);
+                        (
+                            transmittance.sample_sun_penumbra_with(&m, h, mu_m_t),
+                            self.sample_raw(m.h_atm, h, mu_m_t),
+                        )
+                    } else {
+                        ([0.0; 3], [0.0; 3])
+                    };
+
+                    for c in 0..3 {
+                        let tr = (-ext[c] * dt).exp();
+                        let sint = if ext[c] > 1.0e-12 { (1.0 - tr) / ext[c] } else { dt };
+                        let mut source = (sr[c] * pr + sm[c] * pm) * t_sun[c] + (sr[c] + sm[c]) * psi[c];
+                        if has_moon {
+                            let moon_src =
+                                (sr[c] * pr_m + sm[c] * pm_m) * t_moon[c] + (sr[c] + sm[c]) * psi_moon[c];
+                            source += moon_irradiance_over_sun[c] * moon_src;
+                        }
+                        radiance[c] += t_prefix[c] * source * sint;
+                        t_prefix[c] *= tr;
+                    }
+                }
+                for c in 0..3 {
+                    az_sum[c] += f64::from(radiance[c] * std::f32::consts::PI);
+                }
+            }
+
+            for c in 0..3 {
+                diffuse_acc[c] +=
+                    cos_w * (f64::from(sun_uw_scale) * (az_sum[c] / N_AZ as f64) + f64::from(night_rgb[c]));
+            }
+        }
+
+        let diffuse_uw = [diffuse_acc[0] as f32, diffuse_acc[1] as f32, diffuse_acc[2] as f32];
+        let horizontal_lux = e_direct_lux + photometry.unit_white_lux * luma_rgb(diffuse_uw);
+        SkyHemisphericalIlluminance { diffuse_uw, direct_sun_uw, direct_moon_uw, horizontal_lux }
+    }
+}
+
+/// Photometric hemispherical illuminance components at an observer, in physical lux and
+/// un-pre-exposed beauty-look unit whites (`1.0 = E_sun / π`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkyHemisphericalIlluminance {
+    /// Cosine-weighted upper-hemisphere diffuse sky + night-sky emission irradiance `[R, G, B]`
+    /// in un-pre-exposed unit whites.
+    pub diffuse_uw: [f32; 3],
+    /// Direct transmitted solar irradiance along normal incidence `[R, G, B]` (unit whites).
+    pub direct_sun_uw: [f32; 3],
+    /// Direct transmitted lunar irradiance along normal incidence `[R, G, B]` (unit whites).
+    pub direct_moon_uw: [f32; 3],
+    /// Total horizontal photopic illuminance (lux).
+    pub horizontal_lux: f64,
 }
 
 // ===============================================================================================
@@ -1300,6 +1465,48 @@ impl SkyViewLut {
         }
 
         e_direct + photometry.sun_normal_lux * sky_luma_mean + photometry.unit_white_lux * night_luma_mean
+    }
+
+    /// Cosine-weighted upper-hemisphere diffuse sky irradiance `[R, G, B]` in photometric unit
+    /// whites (`1.0 = E_sun / π`, including sky scattering plus transmitted [`crate::sky::NightSky`]
+    /// emission) at `observer_height_m`.
+    #[must_use]
+    pub fn sky_diffuse_irradiance_unit_whites(
+        &self,
+        transmittance: &TransmittanceLut,
+        atm: &Atmosphere,
+        observer_height_m: f32,
+        night_sky: &crate::sky::NightSky,
+        photometry: crate::photometry::Photometry,
+    ) -> [f32; 3] {
+        const N_MU: usize = 32;
+        const N_AZ: usize = 48;
+        let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+        let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+        let ground_r = atm.ground_radius_m as f32;
+        let scale_sun = photometry.sun_normal_lux / photometry.unit_white_lux;
+
+        let mut acc = [0.0_f64; 3];
+        for imu in 0..N_MU {
+            let mu = (imu as f32 + 0.5) / N_MU as f32;
+            let cos_w = 2.0 * f64::from(mu) / (N_MU as f64);
+            let st = (1.0 - mu * mu).max(0.0).sqrt();
+            let t_dir = transmittance.sample(atm, h0, mu);
+            let night_rgb = night_sky.sample_atmo_exit(ground_r, h0, mu, t_dir, photometry);
+            let mut az_sum = [0.0_f64; 3];
+            for iaz in 0..N_AZ {
+                let az = std::f32::consts::TAU * ((iaz as f32 + 0.5) / N_AZ as f32);
+                let dir = [st * az.sin(), st * az.cos(), mu];
+                let rad_sr = self.sample(atm, h0, dir);
+                for c in 0..3 {
+                    az_sum[c] += f64::from(rad_sr[c] * std::f32::consts::PI);
+                }
+            }
+            for c in 0..3 {
+                acc[c] += cos_w * (scale_sun * (az_sum[c] / (N_AZ as f64)) + f64::from(night_rgb[c]));
+            }
+        }
+        [acc[0] as f32, acc[1] as f32, acc[2] as f32]
     }
 }
 
