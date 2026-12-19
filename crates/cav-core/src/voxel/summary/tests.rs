@@ -819,3 +819,27 @@ fn wl_o3_constants_and_summary_are_zero_ulp_bit_identical() {
         add_cube_measured();
     }
 }
+
+#[test]
+fn vertical_line_poly_matches_difference_to_across_all_orders() {
+    let centre = Vec3::new(1.3, -2.7, 0.9);
+    let some = cubes(35, centre, 2.0, 123);
+    let summary = Summary::of_cubes(centre, some);
+    let across = [8.5, -6.2];
+    let below = 4.2;
+    let aboves = [0.5, 2.1, 7.8, -1.3];
+    for order in 0..=5 {
+        let poly = summary.vertical_line_poly(order, across, below);
+        let got = poly.eval_4(aboves);
+        for (i, &above) in aboves.iter().enumerate() {
+            let want = summary.difference_to(order, across, below, above, below - above);
+            let scale = want.abs().max(1e-30);
+            assert!(
+                (got[i] - want).abs() <= 1e-14 * scale,
+                "order {order} point {i}: got {} want {want} diff {}",
+                got[i],
+                (got[i] - want).abs()
+            );
+        }
+    }
+}

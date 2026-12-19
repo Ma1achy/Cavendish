@@ -431,68 +431,297 @@ impl Summary {
         -sum
     }
 
-    /// `−V/G`'s quadrupole, (for `order` 3) octupole, (for 4) hexadecapole and (for 5) fifth-order
-    /// terms (the last as written in the code) at offset `d`
-    /// from the centre, kg/m: `Σ S_ab (3 d_a d_b − δ_ab R²)/(2R⁵) + [5 Σ T_abc d_a d_b d_c − 3R²
-    /// Σ T_aac d_c]/(2R⁷) + [35 Σ H_abcd d_a d_b d_c d_d − 30 R² Σ H_aacd d_c d_d + 3 R⁴ Σ
-    /// H_aacc]/(8R⁹)`.
-    fn higher(&self, order: usize, d: [f64; 3]) -> f64 {
-        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        let r = r2.sqrt();
-        let (mut quad, mut cube, mut trace) = (0.0, 0.0, 0.0);
-        for a in 0..3 {
-            for b in 0..3 {
-                let delta = if a == b { r2 } else { 0.0 };
-                quad += self.second_at(a, b) * (3.0 * d[a] * d[b] - delta);
-                for c in 0..3 {
-                    cube += self.third_at(a, b, c) * d[a] * d[b] * d[c];
-                }
-                trace += self.third_at(a, a, b) * d[b];
-            }
+    /// Paired interferometer evaluation of [`Self::difference_to`], sharing `across` and
+    /// `horizontal = across[0]² + across[1]²` across both interferometers.
+    #[inline]
+    #[must_use]
+    pub fn difference_to_paired(
+        &self,
+        order: usize,
+        across: [f64; 2],
+        below: [f64; 2],
+        above: [f64; 2],
+        gap: f64,
+    ) -> [f64; 2] {
+        let order = order.min(self.kept);
+        let horizontal = across[0] * across[0] + across[1] * across[1];
+        let [b0, b1] = [(horizontal + below[0] * below[0]).sqrt(), (horizontal + below[1] * below[1]).sqrt()];
+        let [a0, a1] = [(horizontal + above[0] * above[0]).sqrt(), (horizontal + above[1] * above[1]).sqrt()];
+        let k1_0 = gap * (below[0] + above[0]) / (a0 * b0 * (a0 + b0));
+        let k1_1 = gap * (below[1] + above[1]) / (a1 * b1 * (a1 + b1));
+        let mut s0 = self.mass * k1_0;
+        let mut s1 = self.mass * k1_1;
+        if order >= 1 {
+            let f_xy = self.first[0] * across[0] + self.first[1] * across[1];
+            let k3_0 = k1_0 * (1.0 / (a0 * a0) + 1.0 / (a0 * b0) + 1.0 / (b0 * b0));
+            let k3_1 = k1_1 * (1.0 / (a1 * a1) + 1.0 / (a1 * b1) + 1.0 / (b1 * b1));
+            s0 += f_xy * k3_0 + self.first[2] * (-gap / (a0 * a0 * a0) + below[0] * k3_0);
+            s1 += f_xy * k3_1 + self.first[2] * (-gap / (a1 * a1 * a1) + below[1] * k3_1);
         }
-        let mut out = quad / (2.0 * r2 * r2 * r);
+        if order >= 2 {
+            s0 += self.higher(order, [across[0], across[1], above[0]])
+                - self.higher(order, [across[0], across[1], below[0]]);
+            s1 += self.higher(order, [across[0], across[1], above[1]])
+                - self.higher(order, [across[0], across[1], below[1]]);
+        }
+        [-s0, -s1]
+    }
+
+    /// Precomputes the vertical-line polynomial invariants of `self` for [`VerticalLinePoly::eval_4`]:
+    /// `(V(z) − V(z_m))/G` along the vertical line at `across = [dx, dy]` with fixed midpoint
+    /// `below = z_m − centre.z` evaluated at batches of 4 heights `above_4 = z_4 − centre.z`.
+    #[must_use]
+    pub fn vertical_line_poly(&self, order: usize, across: [f64; 2], below: f64) -> VerticalLinePoly {
+        let order = order.min(self.kept).min(5);
+        let dx = across[0];
+        let dy = across[1];
+        let horiz = dx * dx + dy * dy;
+        let b = (horiz + below * below).sqrt();
+        let inv_b = 1.0 / b;
+        let inv_b2 = inv_b * inv_b;
+        let f_xy = self.first[0] * dx + self.first[1] * dy;
+        let higher_mid = if order >= 2 { self.higher(order, [dx, dy, below]) } else { 0.0 };
+        let mut q = [0.0; 3];
+        let mut o = [0.0; 4];
+        let mut h = [0.0; 5];
+        let mut p = [0.0; 6];
+        if order >= 2 {
+            let s = &self.second;
+            let tr_s = s[0] + s[1] + s[2];
+            q[0] = 3.0 * (s[0] * dx * dx + s[1] * dy * dy + 2.0 * s[3] * dx * dy) - horiz * tr_s;
+            q[1] = 6.0 * (s[4] * dx + s[5] * dy);
+            q[2] = 3.0 * s[2] - tr_s;
+        }
         if order >= 3 {
-            out += (5.0 * cube - 3.0 * r2 * trace) / (2.0 * r2 * r2 * r2 * r);
+            let t = &self.third;
+            let dx2 = dx * dx;
+            let dy2 = dy * dy;
+            let tx = t[0] + t[5] + t[7];
+            let ty = t[3] + t[1] + t[8];
+            let tz = t[4] + t[6] + t[2];
+            let tr_xy = tx * dx + ty * dy;
+            let c0 = t[0] * dx2 * dx + t[1] * dy2 * dy + 3.0 * dx * dy * (t[3] * dx + t[5] * dy);
+            let c1 = 3.0 * (t[4] * dx2 + t[6] * dy2 + 2.0 * t[9] * dx * dy);
+            let c2 = 3.0 * (t[7] * dx + t[8] * dy);
+            let c3 = t[2];
+            o[0] = 5.0 * c0 - 3.0 * horiz * tr_xy;
+            o[1] = 5.0 * c1 - 3.0 * horiz * tz;
+            o[2] = 5.0 * c2 - 3.0 * tr_xy;
+            o[3] = 5.0 * c3 - 3.0 * tz;
         }
         if order >= 4 {
-            // (1/24) Σ H_abcd ∂_abcd(1/R) = (35 H·dddd − 30 R² Σ H_aacd d_c d_d + 3 R⁴ Σ H_aacc)/(8R⁹).
-            let (mut four, mut two, mut zero) = (0.0, 0.0, 0.0);
-            for (slot, &(a, b, c, e)) in FOURTH.iter().enumerate() {
-                let times =
-                    [1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 6.0, 6.0, 12.0, 12.0, 12.0][slot];
-                four += times * self.fourth[slot] * d[a] * d[b] * d[c] * d[e];
-            }
-            for a in 0..3 {
-                for c in 0..3 {
-                    for e in 0..3 {
-                        two += self.fourth_at(a, a, c, e) * d[c] * d[e];
-                    }
-                    zero += self.fourth_at(a, a, c, c);
-                }
-            }
-            let r4 = r2 * r2;
-            out += (35.0 * four - 30.0 * r2 * two + 3.0 * r4 * zero) / (8.0 * r4 * r4 * r);
+            let f = &self.fourth;
+            let dx2 = dx * dx;
+            let dy2 = dy * dy;
+            let h2_xx = f[0] + f[9] + f[10];
+            let h2_yy = f[9] + f[1] + f[11];
+            let h2_zz = f[10] + f[11] + f[2];
+            let h2_xy = f[3] + f[5] + f[14];
+            let h2_xz = f[4] + f[13] + f[7];
+            let h2_yz = f[12] + f[6] + f[8];
+            let zero = h2_xx + h2_yy + h2_zz;
+            let f0 = f[0] * dx2 * dx2
+                + f[1] * dy2 * dy2
+                + 4.0 * dx * dy * (f[3] * dx2 + f[5] * dy2)
+                + 6.0 * f[9] * dx2 * dy2;
+            let f1 = 4.0 * (f[4] * dx2 * dx + f[6] * dy2 * dy) + 12.0 * dx * dy * (f[12] * dx + f[13] * dy);
+            let f2 = 6.0 * (f[10] * dx2 + f[11] * dy2) + 12.0 * f[14] * dx * dy;
+            let f3 = 4.0 * (f[7] * dx + f[8] * dy);
+            let f4 = f[2];
+            let t0 = h2_xx * dx2 + h2_yy * dy2 + 2.0 * h2_xy * dx * dy;
+            let t1 = 2.0 * (h2_xz * dx + h2_yz * dy);
+            let t2 = h2_zz;
+            h[0] = 35.0 * f0 - 30.0 * horiz * t0 + 3.0 * horiz * horiz * zero;
+            h[1] = 35.0 * f1 - 30.0 * horiz * t1;
+            h[2] = 35.0 * f2 - 30.0 * (horiz * t2 + t0) + 6.0 * horiz * zero;
+            h[3] = 35.0 * f3 - 30.0 * t1;
+            h[4] = 35.0 * f4 - 30.0 * t2 + 3.0 * zero;
         }
         if order >= 5 {
-            // (−1/120) Σ F_abcde ∂_abcde(1/R) = (63 F·ddddd − 70 R² Σ F_aacde d_c d_d d_e + 15 R⁴
-            // Σ F_aabbe d_e)/(8R¹¹): `Σ m s⁵ P_5(cos γ)/R⁶`, P_5(x) = (63x⁵ − 70x³ + 15x)/8.
-            let (mut five, mut three, mut one) = (0.0, 0.0, 0.0);
-            for (slot, x) in FIFTH.iter().enumerate() {
-                five +=
-                    FIFTH_TIMES[slot] * self.fifth[slot] * d[x[0]] * d[x[1]] * d[x[2]] * d[x[3]] * d[x[4]];
-            }
-            for a in 0..3 {
-                for c in 0..3 {
-                    for e in 0..3 {
-                        one += self.fifth_at([a, a, c, c, e]) * d[e];
-                        for f in 0..3 {
-                            three += self.fifth_at([a, a, c, e, f]) * d[c] * d[e] * d[f];
-                        }
-                    }
-                }
-            }
+            let f = &self.fifth;
+            let dx2 = dx * dx;
+            let dy2 = dy * dy;
+            let dx3 = dx2 * dx;
+            let dy3 = dy2 * dy;
+            let dx4 = dx2 * dx2;
+            let dy4 = dy2 * dy2;
+            let t3_xxx = f[0] + f[3] + f[5];
+            let t3_yyy = f[6] + f[15] + f[17];
+            let t3_zzz = f[9] + f[18] + f[20];
+            let t3_xxy = f[1] + f[6] + f[8];
+            let t3_xxz = f[2] + f[7] + f[9];
+            let t3_xyy = f[3] + f[10] + f[12];
+            let t3_yyz = f[7] + f[16] + f[18];
+            let t3_xzz = f[5] + f[12] + f[14];
+            let t3_yzz = f[8] + f[17] + f[19];
+            let t3_xyz = f[4] + f[11] + f[13];
+            let v1_x = t3_xxx + t3_xyy + t3_xzz;
+            let v1_y = t3_xxy + t3_yyy + t3_yzz;
+            let v1_z = t3_xxz + t3_yyz + t3_zzz;
+            let p5_0 = f[0] * dx4 * dx
+                + 5.0 * f[1] * dx4 * dy
+                + 10.0 * f[3] * dx3 * dy2
+                + 10.0 * f[6] * dx2 * dy3
+                + 5.0 * f[10] * dx * dy4
+                + f[15] * dy4 * dy;
+            let p5_1 = 5.0 * f[2] * dx4
+                + 20.0 * f[4] * dx3 * dy
+                + 30.0 * f[7] * dx2 * dy2
+                + 20.0 * f[11] * dx * dy3
+                + 5.0 * f[16] * dy4;
+            let p5_2 =
+                10.0 * f[5] * dx3 + 30.0 * f[8] * dx2 * dy + 30.0 * f[12] * dx * dy2 + 10.0 * f[17] * dy3;
+            let p5_3 = 10.0 * f[9] * dx2 + 20.0 * f[13] * dx * dy + 10.0 * f[18] * dy2;
+            let p5_4 = 5.0 * (f[14] * dx + f[19] * dy);
+            let p5_5 = f[20];
+            let u0 = t3_xxx * dx3 + t3_yyy * dy3 + 3.0 * dx * dy * (t3_xxy * dx + t3_xyy * dy);
+            let u1 = 3.0 * (t3_xxz * dx2 + t3_yyz * dy2 + 2.0 * t3_xyz * dx * dy);
+            let u2 = 3.0 * (t3_xzz * dx + t3_yzz * dy);
+            let u3 = t3_zzz;
+            let w0 = v1_x * dx + v1_y * dy;
+            let w1 = v1_z;
+            p[0] = 63.0 * p5_0 - 70.0 * horiz * u0 + 15.0 * horiz * horiz * w0;
+            p[1] = 63.0 * p5_1 - 70.0 * horiz * u1 + 15.0 * horiz * horiz * w1;
+            p[2] = 63.0 * p5_2 - 70.0 * (horiz * u2 + u0) + 30.0 * horiz * w0;
+            p[3] = 63.0 * p5_3 - 70.0 * (horiz * u3 + u1) + 30.0 * horiz * w1;
+            p[4] = 63.0 * p5_4 - 70.0 * u2 + 15.0 * w0;
+            p[5] = 63.0 * p5_5 - 70.0 * u3 + 15.0 * w1;
+        }
+        VerticalLinePoly {
+            order: order as u8,
+            horiz,
+            below,
+            b,
+            inv_b2,
+            mass: self.mass,
+            f_xy,
+            fz: self.first[2],
+            higher_mid,
+            q,
+            o,
+            h,
+            p,
+        }
+    }
+
+    /// `−V/G`'s quadrupole, (for `order` 3) octupole, (for 4) hexadecapole and (for 5) fifth-order
+    /// terms at offset `d` from the centre, kg/m: unrolled symmetric contractions using a single
+    /// `1/R` instead of nested table lookups and repeated divisions.
+    #[inline]
+    fn higher(&self, order: usize, d: [f64; 3]) -> f64 {
+        let (dx, dy, dz) = (d[0], d[1], d[2]);
+        let (dx2, dy2, dz2) = (dx * dx, dy * dy, dz * dz);
+        let r2 = dx2 + dy2 + dz2;
+        let r = r2.sqrt();
+        let inv_r = 1.0 / r;
+        let inv_r2 = inv_r * inv_r;
+        let inv_r4 = inv_r2 * inv_r2;
+        let inv_r5 = inv_r4 * inv_r;
+        let s = &self.second;
+        let quad = 3.0
+            * (s[0] * dx2
+                + s[1] * dy2
+                + s[2] * dz2
+                + 2.0 * (s[3] * dx * dy + s[4] * dx * dz + s[5] * dy * dz))
+            - r2 * (s[0] + s[1] + s[2]);
+        let mut out = 0.5 * quad * inv_r5;
+        if order >= 3 {
+            let t = &self.third;
+            let cube = t[0] * dx2 * dx
+                + t[1] * dy2 * dy
+                + t[2] * dz2 * dz
+                + 3.0
+                    * (t[3] * dx2 * dy
+                        + t[4] * dx2 * dz
+                        + t[5] * dx * dy2
+                        + t[6] * dy2 * dz
+                        + t[7] * dx * dz2
+                        + t[8] * dy * dz2)
+                + 6.0 * t[9] * dx * dy * dz;
+            let trace = (t[0] + t[5] + t[7]) * dx + (t[3] + t[1] + t[8]) * dy + (t[4] + t[6] + t[2]) * dz;
+            let inv_r7 = inv_r5 * inv_r2;
+            out += 0.5 * (5.0 * cube - 3.0 * r2 * trace) * inv_r7;
+        }
+        if order >= 4 {
+            let f = &self.fourth;
+            let (dx3, dy3, dz3) = (dx2 * dx, dy2 * dy, dz2 * dz);
+            let four = f[0] * dx2 * dx2
+                + f[1] * dy2 * dy2
+                + f[2] * dz2 * dz2
+                + 4.0
+                    * (f[3] * dx3 * dy
+                        + f[4] * dx3 * dz
+                        + f[5] * dx * dy3
+                        + f[6] * dy3 * dz
+                        + f[7] * dx * dz3
+                        + f[8] * dy * dz3)
+                + 6.0 * (f[9] * dx2 * dy2 + f[10] * dx2 * dz2 + f[11] * dy2 * dz2)
+                + 12.0 * dx * dy * dz * (f[12] * dx + f[13] * dy + f[14] * dz);
+            let h2_xx = f[0] + f[9] + f[10];
+            let h2_yy = f[9] + f[1] + f[11];
+            let h2_zz = f[10] + f[11] + f[2];
+            let h2_xy = f[3] + f[5] + f[14];
+            let h2_xz = f[4] + f[13] + f[7];
+            let h2_yz = f[12] + f[6] + f[8];
+            let two = h2_xx * dx2
+                + h2_yy * dy2
+                + h2_zz * dz2
+                + 2.0 * (h2_xy * dx * dy + h2_xz * dx * dz + h2_yz * dy * dz);
+            let zero = h2_xx + h2_yy + h2_zz;
             let r4 = r2 * r2;
-            out += (63.0 * five - 70.0 * r2 * three + 15.0 * r4 * one) / (8.0 * r4 * r4 * r2 * r);
+            let inv_r9 = inv_r4 * inv_r5;
+            out += 0.125 * (35.0 * four - 30.0 * r2 * two + 3.0 * r4 * zero) * inv_r9;
+        }
+        if order >= 5 {
+            let f = &self.fifth;
+            let (dx3, dy3, dz3) = (dx2 * dx, dy2 * dy, dz2 * dz);
+            let (dx4, dy4, dz4) = (dx2 * dx2, dy2 * dy2, dz2 * dz2);
+            let five = f[0] * dx4 * dx
+                + f[15] * dy4 * dy
+                + f[20] * dz4 * dz
+                + 5.0
+                    * (f[1] * dx4 * dy
+                        + f[2] * dx4 * dz
+                        + f[10] * dx * dy4
+                        + f[16] * dy4 * dz
+                        + f[14] * dx * dz4
+                        + f[19] * dy * dz4)
+                + 10.0
+                    * (f[3] * dx3 * dy2
+                        + f[5] * dx3 * dz2
+                        + f[6] * dx2 * dy3
+                        + f[17] * dy3 * dz2
+                        + f[9] * dx2 * dz3
+                        + f[18] * dy2 * dz3)
+                + 20.0 * dx * dy * dz * (f[4] * dx2 + f[11] * dy2 + f[13] * dz2)
+                + 30.0 * dx * dy * dz * (f[7] * dx * dy + f[8] * dx * dz + f[12] * dy * dz);
+            let t3_xxx = f[0] + f[3] + f[5];
+            let t3_yyy = f[6] + f[15] + f[17];
+            let t3_zzz = f[9] + f[18] + f[20];
+            let t3_xxy = f[1] + f[6] + f[8];
+            let t3_xxz = f[2] + f[7] + f[9];
+            let t3_xyy = f[3] + f[10] + f[12];
+            let t3_yyz = f[7] + f[16] + f[18];
+            let t3_xzz = f[5] + f[12] + f[14];
+            let t3_yzz = f[8] + f[17] + f[19];
+            let t3_xyz = f[4] + f[11] + f[13];
+            let three = t3_xxx * dx3
+                + t3_yyy * dy3
+                + t3_zzz * dz3
+                + 3.0
+                    * (t3_xxy * dx2 * dy
+                        + t3_xxz * dx2 * dz
+                        + t3_xyy * dx * dy2
+                        + t3_yyz * dy2 * dz
+                        + t3_xzz * dx * dz2
+                        + t3_yzz * dy * dz2)
+                + 6.0 * t3_xyz * dx * dy * dz;
+            let one = (t3_xxx + t3_xyy + t3_xzz) * dx
+                + (t3_xxy + t3_yyy + t3_yzz) * dy
+                + (t3_xxz + t3_yyz + t3_zzz) * dz;
+            let r4 = r2 * r2;
+            let inv_r11 = inv_r4 * inv_r4 * inv_r2 * inv_r;
+            out += 0.125 * (63.0 * five - 70.0 * r2 * three + 15.0 * r4 * one) * inv_r11;
         }
         out
     }
@@ -509,10 +738,11 @@ impl Summary {
     /// which is the smaller once the separation passes `2R/(l+1)` (a node near a tall tower;
     /// TASK-S25-16, as [`crate::voxel::kernel::moments_bound`] takes it for bodies). Infinite when
     /// `e/R ≥ 1` (the series does not converge) or `R` is not positive.
+    #[inline]
     #[must_use]
     pub fn bound(&self, distance: f64, separation: f64) -> f64 {
         let value = 2.0 * distance / separation.abs();
-        self.bound_by(self.kept + 1, &|l| ((l + 1) as f64).min(value), distance, separation)
+        self.bound_by_impl(self.kept + 1, |l| ((l + 1) as f64).min(value), distance, separation)
     }
 
     /// [`Self::bound`] for the orders from `first` on, with `factor(l)` in place of the gradient's
@@ -526,21 +756,40 @@ impl Summary {
         distance: f64,
         separation: f64,
     ) -> f64 {
+        self.bound_by_impl(first, factor, distance, separation)
+    }
+
+    #[inline]
+    fn bound_by_impl(
+        &self,
+        first: usize,
+        mut factor: impl FnMut(usize) -> f64,
+        distance: f64,
+        separation: f64,
+    ) -> f64 {
         if self.is_empty() {
             return 0.0;
         }
         if distance.is_nan() || distance <= 0.0 || self.reach >= distance {
             return f64::INFINITY;
         }
-        let q = self.reach / distance;
+        let inv_d = 1.0 / distance;
+        let q = self.reach * inv_d;
+        let inv_d2 = inv_d * inv_d;
+        let inv_d4 = inv_d2 * inv_d2;
+        let mut scale = match first {
+            6 => inv_d4 * inv_d4, // d^-8
+            4 => inv_d4 * inv_d2, // d^-6
+            _ => distance.powi(-(first as i32 + 2)),
+        };
         let mut sum = 0.0;
-        let mut scale = distance.powi(-(first as i32 + 2));
-        for (l, a) in self.absolute.iter().enumerate().skip(first) {
-            sum += factor(l) * a * scale;
-            scale /= distance;
+        for (l, &abs_l) in self.absolute.iter().enumerate().skip(first) {
+            sum += factor(l) * abs_l * scale;
+            scale *= inv_d;
         }
         // The tail: (l + 1) A_16 e^{l−16} / R^{l+2} for l > 16, that is A_16/R^18 (l + 1) q^{l−16}.
-        let last = self.absolute[ABSOLUTE_ORDERS - 1] * distance.powi(-(ABSOLUTE_ORDERS as i32 + 1));
+        let inv_d18 = inv_d4 * inv_d4 * inv_d4 * inv_d4 * inv_d2;
+        let last = self.absolute[ABSOLUTE_ORDERS - 1] * inv_d18;
         let (mut power, mut l) = (q, ABSOLUTE_ORDERS);
         while power > 1e-17 && l < 4000 {
             sum += factor(l) * last * power;
@@ -548,6 +797,138 @@ impl Summary {
             l += 1;
         }
         separation.abs() * sum
+    }
+}
+
+/// Precomputed vertical-line multipole polynomial coefficients for a [`Summary`] node at fixed
+/// horizontal offset `(dx, dy)` and midpoint `below = z_m − centre.z`.
+///
+/// Allows `Local::gather` to evaluate `(V(z) − V(z_m))/G` in 4-wide `[f64; 4]` SIMD across
+/// batches of Chebyshev sample heights `above = z − centre.z`.
+#[derive(Clone, Copy, Debug)]
+pub struct VerticalLinePoly {
+    order: u8,
+    horiz: f64,
+    below: f64,
+    b: f64,
+    inv_b2: f64,
+    mass: f64,
+    f_xy: f64,
+    fz: f64,
+    higher_mid: f64,
+    q: [f64; 3],
+    o: [f64; 4],
+    h: [f64; 5],
+    p: [f64; 6],
+}
+
+impl VerticalLinePoly {
+    /// Evaluates `(V(z_m + gap_inv) − V(z_m))/G` at 4 `above` heights `[f64; 4]` simultaneously,
+    /// where `above[i] = z[i] - centre.z` and `gap[i] = below - above[i] = z_m - z[i]`.
+    #[inline]
+    #[must_use]
+    pub fn eval_4(&self, above: [f64; 4]) -> [f64; 4] {
+        let gap =
+            [self.below - above[0], self.below - above[1], self.below - above[2], self.below - above[3]];
+        let a2 = [
+            self.horiz + above[0] * above[0],
+            self.horiz + above[1] * above[1],
+            self.horiz + above[2] * above[2],
+            self.horiz + above[3] * above[3],
+        ];
+        let a = [a2[0].sqrt(), a2[1].sqrt(), a2[2].sqrt(), a2[3].sqrt()];
+        let inv_a = [1.0 / a[0], 1.0 / a[1], 1.0 / a[2], 1.0 / a[3]];
+        let inv_a2 = [inv_a[0] * inv_a[0], inv_a[1] * inv_a[1], inv_a[2] * inv_a[2], inv_a[3] * inv_a[3]];
+        let b = self.b;
+        let k1 = [
+            gap[0] * (self.below + above[0]) / (a[0] * b * (a[0] + b)),
+            gap[1] * (self.below + above[1]) / (a[1] * b * (a[1] + b)),
+            gap[2] * (self.below + above[2]) / (a[2] * b * (a[2] + b)),
+            gap[3] * (self.below + above[3]) / (a[3] * b * (a[3] + b)),
+        ];
+        let mut sum = [self.mass * k1[0], self.mass * k1[1], self.mass * k1[2], self.mass * k1[3]];
+        if self.order >= 1 {
+            let k3 = [
+                k1[0] * (inv_a2[0] + inv_a[0] / b + self.inv_b2),
+                k1[1] * (inv_a2[1] + inv_a[1] / b + self.inv_b2),
+                k1[2] * (inv_a2[2] + inv_a[2] / b + self.inv_b2),
+                k1[3] * (inv_a2[3] + inv_a[3] / b + self.inv_b2),
+            ];
+            let inv_a3 =
+                [inv_a2[0] * inv_a[0], inv_a2[1] * inv_a[1], inv_a2[2] * inv_a[2], inv_a2[3] * inv_a[3]];
+            sum[0] += self.f_xy * k3[0] + self.fz * (-gap[0] * inv_a3[0] + self.below * k3[0]);
+            sum[1] += self.f_xy * k3[1] + self.fz * (-gap[1] * inv_a3[1] + self.below * k3[1]);
+            sum[2] += self.f_xy * k3[2] + self.fz * (-gap[2] * inv_a3[2] + self.below * k3[2]);
+            sum[3] += self.f_xy * k3[3] + self.fz * (-gap[3] * inv_a3[3] + self.below * k3[3]);
+        }
+        if self.order >= 2 {
+            let inv_a4 =
+                [inv_a2[0] * inv_a2[0], inv_a2[1] * inv_a2[1], inv_a2[2] * inv_a2[2], inv_a2[3] * inv_a2[3]];
+            let inv_a5 =
+                [inv_a4[0] * inv_a[0], inv_a4[1] * inv_a[1], inv_a4[2] * inv_a[2], inv_a4[3] * inv_a[3]];
+            let mut hi = [
+                0.5 * (self.q[0] + above[0] * (self.q[1] + above[0] * self.q[2])) * inv_a5[0],
+                0.5 * (self.q[0] + above[1] * (self.q[1] + above[1] * self.q[2])) * inv_a5[1],
+                0.5 * (self.q[0] + above[2] * (self.q[1] + above[2] * self.q[2])) * inv_a5[2],
+                0.5 * (self.q[0] + above[3] * (self.q[1] + above[3] * self.q[2])) * inv_a5[3],
+            ];
+            if self.order >= 3 {
+                let inv_a7 = [
+                    inv_a5[0] * inv_a2[0],
+                    inv_a5[1] * inv_a2[1],
+                    inv_a5[2] * inv_a2[2],
+                    inv_a5[3] * inv_a2[3],
+                ];
+                for i in 0..4 {
+                    let dz = above[i];
+                    hi[i] +=
+                        0.5 * (self.o[0] + dz * (self.o[1] + dz * (self.o[2] + dz * self.o[3]))) * inv_a7[i];
+                }
+            }
+            if self.order >= 4 {
+                let inv_a9 = [
+                    inv_a5[0] * inv_a4[0],
+                    inv_a5[1] * inv_a4[1],
+                    inv_a5[2] * inv_a4[2],
+                    inv_a5[3] * inv_a4[3],
+                ];
+                for i in 0..4 {
+                    let dz = above[i];
+                    hi[i] += 0.125
+                        * (self.h[0]
+                            + dz * (self.h[1] + dz * (self.h[2] + dz * (self.h[3] + dz * self.h[4]))))
+                        * inv_a9[i];
+                }
+            }
+            if self.order >= 5 {
+                let inv_a11 = [
+                    inv_a5[0] * inv_a4[0] * inv_a2[0],
+                    inv_a5[1] * inv_a4[1] * inv_a2[1],
+                    inv_a5[2] * inv_a4[2] * inv_a2[2],
+                    inv_a5[3] * inv_a4[3] * inv_a2[3],
+                ];
+                for i in 0..4 {
+                    let dz = above[i];
+                    hi[i] += 0.125
+                        * (self.p[0]
+                            + dz * (self.p[1]
+                                + dz * (self.p[2] + dz * (self.p[3] + dz * (self.p[4] + dz * self.p[5])))))
+                        * inv_a11[i];
+                }
+            }
+            sum[0] += hi[0] - self.higher_mid;
+            sum[1] += hi[1] - self.higher_mid;
+            sum[2] += hi[2] - self.higher_mid;
+            sum[3] += hi[3] - self.higher_mid;
+        }
+        [-sum[0], -sum[1], -sum[2], -sum[3]]
+    }
+
+    /// Scalar evaluation at a single `above` height, sharing the precomputed midpoint polynomial.
+    #[inline]
+    #[must_use]
+    pub fn eval_1(&self, above: f64) -> f64 {
+        self.eval_4([above, above, above, above])[0]
     }
 }
 
@@ -618,20 +999,6 @@ pub const FIFTH: [[usize; 5]; 21] = {
             n += 1;
         }
         i += 1;
-    }
-    out
-};
-
-/// How many orderings each of [`FIFTH`]'s sets has, `5!/(n_x! n_y! n_z!)`: its weight in a full
-/// contraction.
-const FIFTH_TIMES: [f64; 21] = {
-    let factorial = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
-    let mut out = [0.0; 21];
-    let mut slot = 0;
-    while slot < 21 {
-        let counts = axis_counts(&FIFTH[slot]);
-        out[slot] = 120.0 / (factorial[counts[0]] * factorial[counts[1]] * factorial[counts[2]]);
-        slot += 1;
     }
     out
 };

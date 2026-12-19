@@ -159,28 +159,58 @@ pub const INVARIANT: [&[(u8, u8, i64, i64)]; 7] = [
     ],
 ];
 
-/// [`INVARIANT`] as `f64`, for Horner's rule: for each order, the coefficients of `σ₃^j` as a
-/// polynomial in `σ₂`, lowest power first. Each is `numerator / denominator` in `f64`, which is the
-/// rational correctly rounded (both are integers under 2⁵³, and IEEE division rounds correctly).
-fn invariant_table() -> &'static [Vec<Vec<f64>>] {
-    static TABLE: std::sync::OnceLock<Vec<Vec<Vec<f64>>>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        INVARIANT
-            .iter()
-            .map(|terms| {
-                let rows = 1 + terms.iter().map(|t| usize::from(t.1)).max().unwrap_or(0);
-                let mut out = vec![Vec::new(); rows];
-                for &(i, j, num, den) in *terms {
-                    let row = &mut out[usize::from(j)];
-                    if row.len() <= usize::from(i) {
-                        row.resize(usize::from(i) + 1, 0.0);
-                    }
-                    row[usize::from(i)] = num as f64 / den as f64;
-                }
-                out
-            })
-            .collect()
-    })
+/// [`INVARIANT`] as `const` `f64` polynomial coefficients `[order_idx][j][i]` of `σ₂^i σ₃^j`,
+/// lowest power first (`(l - 4) / 2` for `order_idx = 0..7`). Each entry is `numerator / denominator`
+/// in `f64`, which is the rational correctly rounded (both integers under 2⁵³, IEEE division).
+const INVARIANT_POLY: [[[f64; 5]; 3]; 7] = {
+    let mut out = [[[0.0; 5]; 3]; 7];
+    let mut k = 0;
+    while k < 7 {
+        let terms = INVARIANT[k];
+        let mut t = 0;
+        while t < terms.len() {
+            let (i, j, num, den) = terms[t];
+            out[k][j as usize][i as usize] = num as f64 / den as f64;
+            t += 1;
+        }
+        k += 1;
+    }
+    out
+};
+
+/// Evaluates `Q_l(n)` in scalar `f64` from `(σ₂, σ₃)` using the `const` flat Horner table.
+#[inline(always)]
+fn q_invariants(order_idx: usize, s2: f64, s3: f64) -> f64 {
+    let c = &INVARIANT_POLY[order_idx];
+    match order_idx {
+        0 => c[0][1] * s2 + c[0][0],
+        1 => c[1][0] * s3 + (c[0][1] * s2 + c[0][0]),
+        2 => c[1][0] * s3 + ((c[0][2] * s2 + c[0][1]) * s2 + c[0][0]),
+        3 => (c[1][1] * s2 + c[1][0]) * s3 + ((c[0][2] * s2 + c[0][1]) * s2 + c[0][0]),
+        4 => {
+            (c[2][0] * s3 + (c[1][1] * s2 + c[1][0])) * s3
+                + (((c[0][3] * s2 + c[0][2]) * s2 + c[0][1]) * s2 + c[0][0])
+        }
+        5 => {
+            (c[2][0] * s3 + ((c[1][2] * s2 + c[1][1]) * s2 + c[1][0])) * s3
+                + (((c[0][3] * s2 + c[0][2]) * s2 + c[0][1]) * s2 + c[0][0])
+        }
+        _ => {
+            ((c[2][1] * s2 + c[2][0]) * s3 + ((c[1][2] * s2 + c[1][1]) * s2 + c[1][0])) * s3
+                + ((((c[0][4] * s2 + c[0][3]) * s2 + c[0][2]) * s2 + c[0][1]) * s2 + c[0][0])
+        }
+    }
+}
+
+/// Evaluates `Q_l(n)` in 4-wide `[f64; 4]` SIMD-friendly lanes from `(σ₂, σ₃)`.
+#[inline(always)]
+fn q_invariants_4(order_idx: usize, s2: [f64; 4], s3: [f64; 4]) -> [f64; 4] {
+    [
+        q_invariants(order_idx, s2[0], s3[0]),
+        q_invariants(order_idx, s2[1], s3[1]),
+        q_invariants(order_idx, s2[2], s3[2]),
+        q_invariants(order_idx, s2[3], s3[3]),
+    ]
 }
 
 /// `Q_l(n)` at a unit vector `n`: the cube's Legendre term of order `l`, over `(s/2)^l`. In the
@@ -196,8 +226,7 @@ pub fn q(l: usize, n: Vec3) -> f64 {
     }
     let (x, y, z) = (n.x * n.x, n.y * n.y, n.z * n.z);
     let (s2, s3) = (x * y + y * z + z * x, x * y * z);
-    let horner = |row: &[f64], v: f64| row.iter().rev().fold(0.0, |acc, c| acc * v + c);
-    invariant_table()[(l - 4) / 2].iter().rev().fold(0.0, |acc, row| acc * s3 + horner(row, s2))
+    q_invariants((l - 4) / 2, s2, s3)
 }
 
 /// `Q_l(n)` from its monomials of `n` (S3's form, `q_terms`): the reference of [`q`].
@@ -231,11 +260,47 @@ pub fn series_bound(order: usize, side: f64, distance: f64) -> f64 {
     if q >= 1.0 { f64::INFINITY } else { q.powi(next_order(order) as i32) / (1.0 - q) }
 }
 
+/// Shared implementation of [`order_needed`] and [`order_within`], computing `q` once while
+/// preserving bit-exact agreement with `series_bound(l, side, distance) <= epsilon`.
+#[inline]
+fn order_within_impl(side: f64, distance: f64, epsilon: f64) -> Option<usize> {
+    let q = side * 3f64.sqrt() / 2.0 / distance;
+    if q >= 1.0 {
+        return None;
+    }
+    let denom = 1.0 - q;
+    if q.powi(4) / denom <= epsilon {
+        return Some(0);
+    }
+    if q.powi(6) / denom <= epsilon {
+        return Some(4);
+    }
+    if q.powi(8) / denom <= epsilon {
+        return Some(6);
+    }
+    if q.powi(10) / denom <= epsilon {
+        return Some(8);
+    }
+    if q.powi(12) / denom <= epsilon {
+        return Some(10);
+    }
+    if q.powi(14) / denom <= epsilon {
+        return Some(12);
+    }
+    if q.powi(16) / denom <= epsilon {
+        return Some(14);
+    }
+    if q.powi(18) / denom <= epsilon {
+        return Some(16);
+    }
+    None
+}
+
 /// The order the kernel takes for a cube of side `side` at `distance` (both metres): the lowest
 /// whose bound is under [`SERIES_EPSILON`], or `None` when even [`MAX_ORDER`]'s is not.
 #[must_use]
 pub fn order_needed(side: f64, distance: f64) -> Option<usize> {
-    [0, 4, 6, 8, 10, 12, 14, 16].into_iter().find(|&l| series_bound(l, side, distance) <= SERIES_EPSILON)
+    order_within_impl(side, distance, SERIES_EPSILON)
 }
 
 /// The lowest order whose bound ([`series_bound`]) is at most `epsilon` of the monopole for a cube
@@ -245,7 +310,7 @@ pub fn order_needed(side: f64, distance: f64) -> Option<usize> {
 /// [`SERIES_EPSILON`] (it would ask more than the kernel's own order gives).
 #[must_use]
 pub fn order_within(side: f64, distance: f64, epsilon: f64) -> Option<usize> {
-    [0, 4, 6, 8, 10, 12, 14, 16].into_iter().find(|&l| series_bound(l, side, distance) <= epsilon)
+    order_within_impl(side, distance, epsilon)
 }
 
 /// `(V(upper) − V(lower))/G` (kg/m) of a uniform cube by its series to `order`, the monopole
@@ -265,26 +330,648 @@ pub fn series_difference(
     let horizontal = across[0] * across[0] + across[1] * across[1];
     let (b, a) = ((horizontal + below * below).sqrt(), (horizontal + above * above).sqrt());
     let monopole = -mass * gap * (below + above) / (a * b * (a + b));
+    if order < 4 {
+        return monopole;
+    }
     let du = Vec3::new(across[0], across[1], above);
     let dl = Vec3::new(across[0], across[1], below);
     monopole - mass * (correction(order, side, du, a) - correction(order, side, dl, b))
 }
 
 /// The series' correction to order `order`: `Σ_{l=4..order} (s/2)^l Q_l(n)/R^{l+1}`, metres⁻¹
-/// (multiply by `−M` for `V/G`).
+/// (multiply by `−M` for `V/G`). Computes `(σ₂, σ₃)` once per point.
+#[inline]
 fn correction(order: usize, side: f64, d: Vec3, distance: f64) -> f64 {
     if order < 4 {
         return 0.0;
     }
-    let n = d * (1.0 / distance);
+    let inv_r = 1.0 / distance;
+    let nx = d.x * inv_r;
+    let ny = d.y * inv_r;
+    let nz = d.z * inv_r;
+    let (x, y, z) = (nx * nx, ny * ny, nz * nz);
+    let (s2, s3) = (x * y + y * z + z * x, x * y * z);
     let ratio = 0.5 * side / distance;
+    let ratio2 = ratio * ratio;
     let mut sum = 0.0;
-    let mut scale = ratio.powi(4) / distance;
-    for l in (4..=order).step_by(2) {
-        sum += scale * q(l, n);
-        scale *= ratio * ratio;
+    let mut scale = (ratio2 * ratio2) / distance;
+    let max_idx = (order.min(MAX_ORDER) - 4) / 2;
+    for idx in 0..=max_idx {
+        sum += scale * q_invariants(idx, s2, s3);
+        scale *= ratio2;
     }
     sum
+}
+
+/// `correction` for 4 points in `[f64; 4]` SIMD-friendly lanes at a fixed `order >= 4`.
+#[inline(always)]
+fn correction_4(
+    order: usize,
+    side: [f64; 4],
+    dx: [f64; 4],
+    dy: [f64; 4],
+    dz: [f64; 4],
+    dist: [f64; 4],
+) -> [f64; 4] {
+    let inv_r = [1.0 / dist[0], 1.0 / dist[1], 1.0 / dist[2], 1.0 / dist[3]];
+    let inv_r2 = [inv_r[0] * inv_r[0], inv_r[1] * inv_r[1], inv_r[2] * inv_r[2], inv_r[3] * inv_r[3]];
+    let x = [
+        dx[0] * dx[0] * inv_r2[0],
+        dx[1] * dx[1] * inv_r2[1],
+        dx[2] * dx[2] * inv_r2[2],
+        dx[3] * dx[3] * inv_r2[3],
+    ];
+    let y = [
+        dy[0] * dy[0] * inv_r2[0],
+        dy[1] * dy[1] * inv_r2[1],
+        dy[2] * dy[2] * inv_r2[2],
+        dy[3] * dy[3] * inv_r2[3],
+    ];
+    let z = [
+        dz[0] * dz[0] * inv_r2[0],
+        dz[1] * dz[1] * inv_r2[1],
+        dz[2] * dz[2] * inv_r2[2],
+        dz[3] * dz[3] * inv_r2[3],
+    ];
+    let s2 = [
+        x[0] * y[0] + y[0] * z[0] + z[0] * x[0],
+        x[1] * y[1] + y[1] * z[1] + z[1] * x[1],
+        x[2] * y[2] + y[2] * z[2] + z[2] * x[2],
+        x[3] * y[3] + y[3] * z[3] + z[3] * x[3],
+    ];
+    let s3 = [x[0] * y[0] * z[0], x[1] * y[1] * z[1], x[2] * y[2] * z[2], x[3] * y[3] * z[3]];
+    let ratio =
+        [0.5 * side[0] / dist[0], 0.5 * side[1] / dist[1], 0.5 * side[2] / dist[2], 0.5 * side[3] / dist[3]];
+    let ratio2 = [ratio[0] * ratio[0], ratio[1] * ratio[1], ratio[2] * ratio[2], ratio[3] * ratio[3]];
+    let mut scale = [
+        (ratio2[0] * ratio2[0]) / dist[0],
+        (ratio2[1] * ratio2[1]) / dist[1],
+        (ratio2[2] * ratio2[2]) / dist[2],
+        (ratio2[3] * ratio2[3]) / dist[3],
+    ];
+    let mut sum = [0.0; 4];
+    let max_idx = (order.min(MAX_ORDER) - 4) / 2;
+    for idx in 0..=max_idx {
+        let qv = q_invariants_4(idx, s2, s3);
+        sum[0] += scale[0] * qv[0];
+        sum[1] += scale[1] * qv[1];
+        sum[2] += scale[2] * qv[2];
+        sum[3] += scale[3] * qv[3];
+        scale[0] *= ratio2[0];
+        scale[1] *= ratio2[1];
+        scale[2] *= ratio2[2];
+        scale[3] *= ratio2[3];
+    }
+    sum
+}
+
+/// Structure-of-arrays storage of uniform cubes `(centre, mass, side)` for cache-friendly
+/// 4-wide `[f64; 4]` SIMD gravity kernels.
+#[derive(Clone, Debug, Default)]
+pub struct SoaCubes {
+    /// Cube centres' x coordinates, metres.
+    pub cx: Vec<f64>,
+    /// Cube centres' y coordinates, metres.
+    pub cy: Vec<f64>,
+    /// Cube centres' z coordinates, metres.
+    pub cz: Vec<f64>,
+    /// Cube masses, kg.
+    pub mass: Vec<f64>,
+    /// Cube side lengths, metres.
+    pub side: Vec<f64>,
+}
+
+impl SoaCubes {
+    /// Empty SoA buffer with pre-allocated capacity for `cap` cubes.
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            cx: Vec::with_capacity(cap),
+            cy: Vec::with_capacity(cap),
+            cz: Vec::with_capacity(cap),
+            mass: Vec::with_capacity(cap),
+            side: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Builds an `SoaCubes` from `(centre, mass, side)` cubes.
+    #[must_use]
+    pub fn from_cubes(cubes: &[(Vec3, f64, f64)]) -> Self {
+        let mut out = Self::with_capacity(cubes.len());
+        for &(c, m, s) in cubes {
+            out.push(c, m, s);
+        }
+        out
+    }
+
+    /// Appends one cube.
+    #[inline]
+    pub fn push(&mut self, centre: Vec3, mass: f64, side: f64) {
+        self.cx.push(centre.x);
+        self.cy.push(centre.y);
+        self.cz.push(centre.z);
+        self.mass.push(mass);
+        self.side.push(side);
+    }
+
+    /// Number of cubes stored.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cx.len()
+    }
+
+    /// Whether empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cx.is_empty()
+    }
+
+    /// Total mass of all cubes in order.
+    #[must_use]
+    pub fn total_mass(&self) -> f64 {
+        self.mass.iter().sum()
+    }
+
+    /// Evaluates paired interferometer differences `[lower_ifo, upper_ifo]` across all cubes in
+    /// this SoA buffer assuming every cube uses series order `order`.
+    #[inline]
+    #[must_use]
+    pub fn sum_series_paired(
+        &self,
+        origin: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        order: usize,
+    ) -> [f64; 2] {
+        let mut sums = [0.0; 2];
+        self.sum_series_range_paired_into(0..self.len(), &mut sums, origin, heights, lower, upper, order);
+        sums
+    }
+
+    /// Evaluates paired interferometer series differences for `range` into running accumulators
+    /// `sums`, preserving exact cube-order floating-point addition.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sum_series_range_paired_into(
+        &self,
+        range: std::ops::Range<usize>,
+        sums: &mut [f64; 2],
+        origin: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+        order: usize,
+    ) {
+        let gap = lower - upper;
+        let len = range.len();
+        if len == 0 {
+            return;
+        }
+        let chunks = len / 4;
+        let start = range.start;
+        let rem_start = start + chunks * 4;
+        for i in 0..chunks {
+            let b = start + i * 4;
+            let cx = [self.cx[b], self.cx[b + 1], self.cx[b + 2], self.cx[b + 3]];
+            let cy = [self.cy[b], self.cy[b + 1], self.cy[b + 2], self.cy[b + 3]];
+            let cz = [self.cz[b], self.cz[b + 1], self.cz[b + 2], self.cz[b + 3]];
+            let mass = [self.mass[b], self.mass[b + 1], self.mass[b + 2], self.mass[b + 3]];
+            let side = [self.side[b], self.side[b + 1], self.side[b + 2], self.side[b + 3]];
+            let (v0, v1) =
+                series_difference_4_paired(cx, cy, cz, mass, side, origin, heights, lower, upper, order);
+            sums[0] = (((sums[0] + v0[0]) + v0[1]) + v0[2]) + v0[3];
+            sums[1] = (((sums[1] + v1[0]) + v1[1]) + v1[2]) + v1[3];
+        }
+        let hl0 = heights[0] + lower;
+        let hu0 = heights[0] + upper;
+        let hl1 = heights[1] + lower;
+        let hu1 = heights[1] + upper;
+        for i in rem_start..range.end {
+            let at_x = self.cx[i] - origin.x;
+            let at_y = self.cy[i] - origin.y;
+            let at_z = self.cz[i] - origin.z;
+            let [v0, v1] = series_difference_paired_at(
+                self.mass[i],
+                self.side[i],
+                [-at_x, -at_y],
+                [hl0 - at_z, hl1 - at_z],
+                [hu0 - at_z, hu1 - at_z],
+                gap,
+                order,
+            );
+            sums[0] += v0;
+            sums[1] += v1;
+        }
+    }
+
+    /// Evaluates paired interferometer differences for `range` using the adaptive `cube_difference`
+    /// rule, vectorizing 4-wide chunks in SIMD whenever all 4 lanes share the same series order
+    /// per height and preserving exact cube-order addition and optional [`KernelCounts`].
+    ///
+    /// When `SUBTRACT_SHIFT` is true, cube coordinates are world-frame and displaced by `c - shift`
+    /// (`WorldSource`, `shift = tower`). When false, cube coordinates are body-frame and displaced
+    /// by `shift + c` (`TreeBody`, `shift = offset`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sum_adaptive_range_paired_into<const SUBTRACT_SHIFT: bool, const COUNT: bool>(
+        &self,
+        range: std::ops::Range<usize>,
+        sums: &mut [f64; 2],
+        counts: &mut KernelCounts,
+        shift: Vec3,
+        heights: [f64; 2],
+        lower: f64,
+        upper: f64,
+    ) {
+        let len = range.len();
+        if len == 0 {
+            return;
+        }
+        let gap = lower - upper;
+        let hl0 = heights[0] + lower;
+        let hu0 = heights[0] + upper;
+        let hl1 = heights[1] + lower;
+        let hu1 = heights[1] + upper;
+        let chunks = len / 4;
+        let rem_start = range.start + chunks * 4;
+        for c in 0..chunks {
+            let b = range.start + c * 4;
+            let (at_x, at_y, at_z) = if SUBTRACT_SHIFT {
+                (
+                    [
+                        self.cx[b] - shift.x,
+                        self.cx[b + 1] - shift.x,
+                        self.cx[b + 2] - shift.x,
+                        self.cx[b + 3] - shift.x,
+                    ],
+                    [
+                        self.cy[b] - shift.y,
+                        self.cy[b + 1] - shift.y,
+                        self.cy[b + 2] - shift.y,
+                        self.cy[b + 3] - shift.y,
+                    ],
+                    [
+                        self.cz[b] - shift.z,
+                        self.cz[b + 1] - shift.z,
+                        self.cz[b + 2] - shift.z,
+                        self.cz[b + 3] - shift.z,
+                    ],
+                )
+            } else {
+                (
+                    [
+                        shift.x + self.cx[b],
+                        shift.x + self.cx[b + 1],
+                        shift.x + self.cx[b + 2],
+                        shift.x + self.cx[b + 3],
+                    ],
+                    [
+                        shift.y + self.cy[b],
+                        shift.y + self.cy[b + 1],
+                        shift.y + self.cy[b + 2],
+                        shift.y + self.cy[b + 3],
+                    ],
+                    [
+                        shift.z + self.cz[b],
+                        shift.z + self.cz[b + 1],
+                        shift.z + self.cz[b + 2],
+                        shift.z + self.cz[b + 3],
+                    ],
+                )
+            };
+            let mass = [self.mass[b], self.mass[b + 1], self.mass[b + 2], self.mass[b + 3]];
+            let side = [self.side[b], self.side[b + 1], self.side[b + 2], self.side[b + 3]];
+            let dx = [-at_x[0], -at_x[1], -at_x[2], -at_x[3]];
+            let dy = [-at_y[0], -at_y[1], -at_y[2], -at_y[3]];
+            let horiz = [
+                dx[0] * dx[0] + dy[0] * dy[0],
+                dx[1] * dx[1] + dy[1] * dy[1],
+                dx[2] * dx[2] + dy[2] * dy[2],
+                dx[3] * dx[3] + dy[3] * dy[3],
+            ];
+            let below0 = [hl0 - at_z[0], hl0 - at_z[1], hl0 - at_z[2], hl0 - at_z[3]];
+            let above0 = [hu0 - at_z[0], hu0 - at_z[1], hu0 - at_z[2], hu0 - at_z[3]];
+            let below1 = [hl1 - at_z[0], hl1 - at_z[1], hl1 - at_z[2], hl1 - at_z[3]];
+            let above1 = [hu1 - at_z[0], hu1 - at_z[1], hu1 - at_z[2], hu1 - at_z[3]];
+            let r2_b0 = [
+                horiz[0] + below0[0] * below0[0],
+                horiz[1] + below0[1] * below0[1],
+                horiz[2] + below0[2] * below0[2],
+                horiz[3] + below0[3] * below0[3],
+            ];
+            let r2_a0 = [
+                horiz[0] + above0[0] * above0[0],
+                horiz[1] + above0[1] * above0[1],
+                horiz[2] + above0[2] * above0[2],
+                horiz[3] + above0[3] * above0[3],
+            ];
+            let r2_b1 = [
+                horiz[0] + below1[0] * below1[0],
+                horiz[1] + below1[1] * below1[1],
+                horiz[2] + below1[2] * below1[2],
+                horiz[3] + below1[3] * below1[3],
+            ];
+            let r2_a1 = [
+                horiz[0] + above1[0] * above1[0],
+                horiz[1] + above1[1] * above1[1],
+                horiz[2] + above1[2] * above1[2],
+                horiz[3] + above1[3] * above1[3],
+            ];
+            let o0 = [
+                order_needed(side[0], r2_b0[0].min(r2_a0[0]).sqrt()),
+                order_needed(side[1], r2_b0[1].min(r2_a0[1]).sqrt()),
+                order_needed(side[2], r2_b0[2].min(r2_a0[2]).sqrt()),
+                order_needed(side[3], r2_b0[3].min(r2_a0[3]).sqrt()),
+            ];
+            let o1 = [
+                order_needed(side[0], r2_b1[0].min(r2_a1[0]).sqrt()),
+                order_needed(side[1], r2_b1[1].min(r2_a1[1]).sqrt()),
+                order_needed(side[2], r2_b1[2].min(r2_a1[2]).sqrt()),
+                order_needed(side[3], r2_b1[3].min(r2_a1[3]).sqrt()),
+            ];
+            if let (Some(ord0), Some(ord1)) = (o0[0], o1[0])
+                && o0[1] == Some(ord0)
+                && o0[2] == Some(ord0)
+                && o0[3] == Some(ord0)
+                && o1[1] == Some(ord1)
+                && o1[2] == Some(ord1)
+                && o1[3] == Some(ord1)
+            {
+                let b0 = [r2_b0[0].sqrt(), r2_b0[1].sqrt(), r2_b0[2].sqrt(), r2_b0[3].sqrt()];
+                let a0 = [r2_a0[0].sqrt(), r2_a0[1].sqrt(), r2_a0[2].sqrt(), r2_a0[3].sqrt()];
+                let b1 = [r2_b1[0].sqrt(), r2_b1[1].sqrt(), r2_b1[2].sqrt(), r2_b1[3].sqrt()];
+                let a1 = [r2_a1[0].sqrt(), r2_a1[1].sqrt(), r2_a1[2].sqrt(), r2_a1[3].sqrt()];
+                let (v0, v1) = series_difference_4_paired_geom(
+                    mass, side, dx, dy, below0, above0, b0, a0, below1, above1, b1, a1, gap, ord0, ord1,
+                );
+                if COUNT {
+                    counts.series += 8;
+                    counts.series_terms += 4 * (series_terms_for_order(ord0) + series_terms_for_order(ord1));
+                }
+                sums[0] = (((sums[0] + v0[0]) + v0[1]) + v0[2]) + v0[3];
+                sums[1] = (((sums[1] + v1[0]) + v1[1]) + v1[2]) + v1[3];
+            } else if COUNT {
+                for k in 0..4 {
+                    let ([v0, v1], cnt) = cube_difference_paired_counted(
+                        mass[k],
+                        side[k],
+                        [dx[k], dy[k]],
+                        [below0[k], below1[k]],
+                        [above0[k], above1[k]],
+                        gap,
+                    );
+                    counts.add_assign(cnt);
+                    sums[0] += v0;
+                    sums[1] += v1;
+                }
+            } else {
+                for k in 0..4 {
+                    sums[0] += cube_difference(mass[k], side[k], [dx[k], dy[k]], below0[k], above0[k], gap);
+                    sums[1] += cube_difference(mass[k], side[k], [dx[k], dy[k]], below1[k], above1[k], gap);
+                }
+            }
+        }
+        for i in rem_start..range.end {
+            let (at_x, at_y, at_z) = if SUBTRACT_SHIFT {
+                (self.cx[i] - shift.x, self.cy[i] - shift.y, self.cz[i] - shift.z)
+            } else {
+                (shift.x + self.cx[i], shift.y + self.cy[i], shift.z + self.cz[i])
+            };
+            let across = [-at_x, -at_y];
+            if COUNT {
+                let ([v0, v1], cnt) = cube_difference_paired_counted(
+                    self.mass[i],
+                    self.side[i],
+                    across,
+                    [hl0 - at_z, hl1 - at_z],
+                    [hu0 - at_z, hu1 - at_z],
+                    gap,
+                );
+                counts.add_assign(cnt);
+                sums[0] += v0;
+                sums[1] += v1;
+            } else {
+                sums[0] += cube_difference(self.mass[i], self.side[i], across, hl0 - at_z, hu0 - at_z, gap);
+                sums[1] += cube_difference(self.mass[i], self.side[i], across, hl1 - at_z, hu1 - at_z, gap);
+            }
+        }
+    }
+}
+
+/// Evaluates paired interferometer series differences for 4 cubes given precomputed frame-local
+/// displacements and endpoint distances `b0, a0, b1, a1` and independent orders `(order0, order1)`.
+///
+/// The arithmetic mirrors scalar `series_difference` / `cube_difference` down to IEEE rounding
+/// order so callers can accumulate `v0[0..4]` and `v1[0..4]` sequentially for bit-exact results.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn series_difference_4_paired_geom(
+    mass: [f64; 4],
+    side: [f64; 4],
+    dx: [f64; 4],
+    dy: [f64; 4],
+    below0: [f64; 4],
+    above0: [f64; 4],
+    b0: [f64; 4],
+    a0: [f64; 4],
+    below1: [f64; 4],
+    above1: [f64; 4],
+    b1: [f64; 4],
+    a1: [f64; 4],
+    gap: f64,
+    order0: usize,
+    order1: usize,
+) -> ([f64; 4], [f64; 4]) {
+    let mut out0 = [
+        -mass[0] * gap * (below0[0] + above0[0]) / (a0[0] * b0[0] * (a0[0] + b0[0])),
+        -mass[1] * gap * (below0[1] + above0[1]) / (a0[1] * b0[1] * (a0[1] + b0[1])),
+        -mass[2] * gap * (below0[2] + above0[2]) / (a0[2] * b0[2] * (a0[2] + b0[2])),
+        -mass[3] * gap * (below0[3] + above0[3]) / (a0[3] * b0[3] * (a0[3] + b0[3])),
+    ];
+    let mut out1 = [
+        -mass[0] * gap * (below1[0] + above1[0]) / (a1[0] * b1[0] * (a1[0] + b1[0])),
+        -mass[1] * gap * (below1[1] + above1[1]) / (a1[1] * b1[1] * (a1[1] + b1[1])),
+        -mass[2] * gap * (below1[2] + above1[2]) / (a1[2] * b1[2] * (a1[2] + b1[2])),
+        -mass[3] * gap * (below1[3] + above1[3]) / (a1[3] * b1[3] * (a1[3] + b1[3])),
+    ];
+    if order0 >= 4 {
+        let ca0 = correction_4(order0, side, dx, dy, above0, a0);
+        let cb0 = correction_4(order0, side, dx, dy, below0, b0);
+        out0 = [
+            out0[0] - mass[0] * (ca0[0] - cb0[0]),
+            out0[1] - mass[1] * (ca0[1] - cb0[1]),
+            out0[2] - mass[2] * (ca0[2] - cb0[2]),
+            out0[3] - mass[3] * (ca0[3] - cb0[3]),
+        ];
+    }
+    if order1 >= 4 {
+        let ca1 = correction_4(order1, side, dx, dy, above1, a1);
+        let cb1 = correction_4(order1, side, dx, dy, below1, b1);
+        out1 = [
+            out1[0] - mass[0] * (ca1[0] - cb1[0]),
+            out1[1] - mass[1] * (ca1[1] - cb1[1]),
+            out1[2] - mass[2] * (ca1[2] - cb1[2]),
+            out1[3] - mass[3] * (ca1[3] - cb1[3]),
+        ];
+    }
+    (out0, out1)
+}
+
+/// Evaluates paired interferometer series differences for 4 cubes in `[f64; 4]` SIMD-friendly
+/// lanes, sharing horizontal offsets `(dx, dy)` and `dx² + dy²` across both interferometers.
+///
+/// `origin` is `tower` when cube centres are in the world frame (`WorldSource`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn series_difference_4_paired(
+    cx: [f64; 4],
+    cy: [f64; 4],
+    cz: [f64; 4],
+    mass: [f64; 4],
+    side: [f64; 4],
+    origin: Vec3,
+    heights: [f64; 2],
+    lower: f64,
+    upper: f64,
+    order: usize,
+) -> ([f64; 4], [f64; 4]) {
+    let gap = lower - upper;
+    let at_x = [cx[0] - origin.x, cx[1] - origin.x, cx[2] - origin.x, cx[3] - origin.x];
+    let at_y = [cy[0] - origin.y, cy[1] - origin.y, cy[2] - origin.y, cy[3] - origin.y];
+    let at_z = [cz[0] - origin.z, cz[1] - origin.z, cz[2] - origin.z, cz[3] - origin.z];
+    let dx = [-at_x[0], -at_x[1], -at_x[2], -at_x[3]];
+    let dy = [-at_y[0], -at_y[1], -at_y[2], -at_y[3]];
+    let horiz = [
+        dx[0] * dx[0] + dy[0] * dy[0],
+        dx[1] * dx[1] + dy[1] * dy[1],
+        dx[2] * dx[2] + dy[2] * dy[2],
+        dx[3] * dx[3] + dy[3] * dy[3],
+    ];
+    let hl0 = heights[0] + lower;
+    let hu0 = heights[0] + upper;
+    let hl1 = heights[1] + lower;
+    let hu1 = heights[1] + upper;
+    let below0 = [hl0 - at_z[0], hl0 - at_z[1], hl0 - at_z[2], hl0 - at_z[3]];
+    let above0 = [hu0 - at_z[0], hu0 - at_z[1], hu0 - at_z[2], hu0 - at_z[3]];
+    let below1 = [hl1 - at_z[0], hl1 - at_z[1], hl1 - at_z[2], hl1 - at_z[3]];
+    let above1 = [hu1 - at_z[0], hu1 - at_z[1], hu1 - at_z[2], hu1 - at_z[3]];
+    let b0 = [
+        (horiz[0] + below0[0] * below0[0]).sqrt(),
+        (horiz[1] + below0[1] * below0[1]).sqrt(),
+        (horiz[2] + below0[2] * below0[2]).sqrt(),
+        (horiz[3] + below0[3] * below0[3]).sqrt(),
+    ];
+    let a0 = [
+        (horiz[0] + above0[0] * above0[0]).sqrt(),
+        (horiz[1] + above0[1] * above0[1]).sqrt(),
+        (horiz[2] + above0[2] * above0[2]).sqrt(),
+        (horiz[3] + above0[3] * above0[3]).sqrt(),
+    ];
+    let b1 = [
+        (horiz[0] + below1[0] * below1[0]).sqrt(),
+        (horiz[1] + below1[1] * below1[1]).sqrt(),
+        (horiz[2] + below1[2] * below1[2]).sqrt(),
+        (horiz[3] + below1[3] * below1[3]).sqrt(),
+    ];
+    let a1 = [
+        (horiz[0] + above1[0] * above1[0]).sqrt(),
+        (horiz[1] + above1[1] * above1[1]).sqrt(),
+        (horiz[2] + above1[2] * above1[2]).sqrt(),
+        (horiz[3] + above1[3] * above1[3]).sqrt(),
+    ];
+    series_difference_4_paired_geom(
+        mass, side, dx, dy, below0, above0, b0, a0, below1, above1, b1, a1, gap, order, order,
+    )
+}
+
+/// Scalar paired interferometer series evaluation at a given `order`, sharing `across` and
+/// `horizontal = across[0]² + across[1]²`.
+#[inline]
+fn series_difference_paired_at(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: [f64; 2],
+    above: [f64; 2],
+    gap: f64,
+    order: usize,
+) -> [f64; 2] {
+    let horizontal = across[0] * across[0] + across[1] * across[1];
+    let (b0, a0) = ((horizontal + below[0] * below[0]).sqrt(), (horizontal + above[0] * above[0]).sqrt());
+    let (b1, a1) = ((horizontal + below[1] * below[1]).sqrt(), (horizontal + above[1] * above[1]).sqrt());
+    let m0 = -mass * gap * (below[0] + above[0]) / (a0 * b0 * (a0 + b0));
+    let m1 = -mass * gap * (below[1] + above[1]) / (a1 * b1 * (a1 + b1));
+    if order < 4 {
+        return [m0, m1];
+    }
+    let du0 = Vec3::new(across[0], across[1], above[0]);
+    let dl0 = Vec3::new(across[0], across[1], below[0]);
+    let du1 = Vec3::new(across[0], across[1], above[1]);
+    let dl1 = Vec3::new(across[0], across[1], below[1]);
+    [
+        m0 - mass * (correction(order, side, du0, a0) - correction(order, side, dl0, b0)),
+        m1 - mass * (correction(order, side, du1, a1) - correction(order, side, dl1, b1)),
+    ]
+}
+
+/// Paired interferometer evaluation of [`cube_difference_counted`], sharing `across` and
+/// `horizontal` across both interferometers.
+#[inline]
+#[must_use]
+pub fn cube_difference_paired_counted(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: [f64; 2],
+    above: [f64; 2],
+    gap: f64,
+) -> ([f64; 2], KernelCounts) {
+    let mut counts = KernelCounts::default();
+    let v0 = difference_within_counted(
+        mass,
+        side,
+        across,
+        below[0],
+        above[0],
+        gap,
+        DIFFERENCE_EPSILON,
+        0,
+        &mut counts,
+    );
+    let v1 = difference_within_counted(
+        mass,
+        side,
+        across,
+        below[1],
+        above[1],
+        gap,
+        DIFFERENCE_EPSILON,
+        0,
+        &mut counts,
+    );
+    ([v0, v1], counts)
+}
+
+/// Paired interferometer evaluation of [`cube_difference`].
+#[inline]
+#[must_use]
+pub fn cube_difference_paired(
+    mass: f64,
+    side: f64,
+    across: [f64; 2],
+    below: [f64; 2],
+    above: [f64; 2],
+    gap: f64,
+) -> [f64; 2] {
+    [
+        cube_difference(mass, side, across, below[0], above[0], gap),
+        cube_difference(mass, side, across, below[1], above[1], gap),
+    ]
 }
 
 #[cfg(test)]
@@ -1005,9 +1692,8 @@ pub fn moments_bound(mass: f64, reach: f64, first: usize, across: [f64; 2], belo
 /// A voxel body as the forward model sees it: every leaf of a tree a uniform cube, the tree's
 /// frame carried to where the body is.
 pub struct TreeBody<P: Fn(Time) -> Vec3 + Sync> {
-    /// The leaves as `(centre in the body's frame, metres; mass, kg; side, metres)`, in Morton
-    /// order: the order they are summed in.
-    cubes: Vec<(Vec3, f64, f64)>,
+    /// The leaves in Morton order as SoA `(cx, cy, cz, mass, side)`.
+    cubes: SoaCubes,
     /// The cut cells read as points with quadrupoles (`Second`), after the cubes; empty
     /// otherwise.
     quads: Vec<Quad>,
@@ -1082,14 +1768,17 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
             })
             .collect::<Vec<_>>();
         let cubes = if graded.is_empty() {
-            tree.leaves
-                .iter()
-                .map(|leaf| {
-                    (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level))
-                })
-                .collect()
+            let mut out = SoaCubes::with_capacity(tree.leaves.len());
+            for leaf in &tree.leaves {
+                out.push(
+                    tree.block_centre(leaf.key, leaf.level),
+                    tree.leaf_mass(leaf),
+                    tree.side(leaf.level),
+                );
+            }
+            out
         } else {
-            Vec::new()
+            SoaCubes::default()
         };
         Self {
             cubes,
@@ -1146,10 +1835,14 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
             }
             return body;
         }
-        let mut cubes = Vec::with_capacity(body.cubes.len());
-        for (leaf, cube) in tree.leaves.iter().zip(&body.cubes) {
+        let mut cubes = SoaCubes::with_capacity(body.cubes.len());
+        for (i, leaf) in tree.leaves.iter().enumerate() {
             let Some(cut) = tree.cut_of(leaf) else {
-                cubes.push(*cube);
+                cubes.push(
+                    Vec3::new(body.cubes.cx[i], body.cubes.cy[i], body.cubes.cz[i]),
+                    body.cubes.mass[i],
+                    body.cubes.side[i],
+                );
                 continue;
             };
             let mass = tree.leaf_mass(leaf);
@@ -1164,7 +1857,7 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
                     side,
                     reach: (cut.piece.centroid - cell).length() + 0.5 * side * 3f64.sqrt(),
                 }),
-                _ => cubes.push((cut.piece.centroid, mass, side)),
+                _ => cubes.push(cut.piece.centroid, mass, side),
             }
         }
         body.cubes = cubes;
@@ -1270,7 +1963,13 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
             })
             .into_iter()
             .collect::<Vec<_>>();
-        let cubes = if graded.is_empty() { vec![(centre, mass, side)] } else { Vec::new() };
+        let cubes = if graded.is_empty() {
+            let mut out = SoaCubes::with_capacity(1);
+            out.push(centre, mass, side);
+            out
+        } else {
+            SoaCubes::default()
+        };
         Self {
             cubes,
             quads: Vec::new(),
@@ -1294,10 +1993,7 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
     /// uniform or graded body this is its tree's mass up to rounding.
     #[must_use]
     pub fn leaf_mass(&self) -> f64 {
-        let mut total = 0.0;
-        for &(_, mass, _) in &self.cubes {
-            total += mass;
-        }
+        let mut total = self.cubes.total_mass();
         for q in &self.quads {
             total += q.mass;
         }
@@ -1540,12 +2236,17 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
         let offset = (self.position)(time) - tower;
         let direction = turn.rotate_inverse(Vec3::Z);
         let gap = lower - upper;
-        heights.map(|height| {
-            let top = upper_point_in_body(turn, offset, height, upper);
+        let tops = heights.map(|height| upper_point_in_body(turn, offset, height, upper));
+        let mut sums = [0.0; 2];
+        for i in 0..self.cubes.len() {
+            let centre = Vec3::new(self.cubes.cx[i], self.cubes.cy[i], self.cubes.cz[i]);
+            let mass = self.cubes.mass[i];
+            let side = self.cubes.side[i];
+            sums[0] += cube_difference_along(mass, side, tops[0] - centre, direction, gap);
+            sums[1] += cube_difference_along(mass, side, tops[1] - centre, direction, gap);
+        }
+        for (h_idx, &top) in tops.iter().enumerate() {
             let mut sum = 0.0;
-            for &(centre, mass, side) in &self.cubes {
-                sum += cube_difference_along(mass, side, top - centre, direction, gap);
-            }
             for q in &self.quads {
                 let d = top - q.centre;
                 sum += if Self::nearer_along(d, direction, gap) < PRISM_WITHIN * q.side {
@@ -1564,8 +2265,9 @@ impl<P: Fn(Time) -> Vec3 + Sync> TreeBody<P> {
             for g in &self.graded {
                 sum += g.difference_along(top - g.centre, direction, gap);
             }
-            sum
-        })
+            sums[h_idx] += sum;
+        }
+        sums
     }
 }
 
@@ -1721,18 +2423,31 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for TreeBody<P> {
         if !(time >= self.exists.0 && time < self.exists.1) {
             return [0.0; 2];
         }
+        let gap = lower - upper;
+        if gap == 0.0 {
+            return [0.0; 2];
+        }
         if let Some(turn) = self.turn_at(time) {
             return self.difference_turned(turn, tower, heights, lower, upper, time);
         }
-        // The local frame first: the body's frame relative to the tower's base, then each leaf.
+        // The local frame first: the body's frame relative to the tower's base, then each leaf
+        // evaluated in SoA [f64; 4] paired interferometer blocks while preserving bit-exact order.
         let offset = (self.position)(time) - tower;
-        heights.map(|height| {
-            let mut sum = 0.0;
-            for &(centre, mass, side) in &self.cubes {
-                let at = offset + centre;
-                let (below, above) = (height + lower - at.z, height + upper - at.z);
-                sum += cube_difference(mass, side, [-at.x, -at.y], below, above, lower - upper);
-            }
+        let mut sums = [0.0; 2];
+        if !self.cubes.is_empty() {
+            let mut unused = KernelCounts::default();
+            self.cubes.sum_adaptive_range_paired_into::<false, false>(
+                0..self.cubes.len(),
+                &mut sums,
+                &mut unused,
+                offset,
+                heights,
+                lower,
+                upper,
+            );
+        }
+        for (h_idx, &height) in heights.iter().enumerate() {
+            let mut sum = sums[h_idx];
             for q in &self.quads {
                 let at = offset + q.centre;
                 let (below, above) = (height + lower - at.z, height + upper - at.z);
@@ -1740,9 +2455,9 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for TreeBody<P> {
                 let horizontal = across[0] * across[0] + across[1] * across[1];
                 let nearer = (horizontal + below * below).min(horizontal + above * above).sqrt();
                 sum += if nearer < PRISM_WITHIN * q.side {
-                    cube_difference(q.mass, q.side, across, below, above, lower - upper)
+                    cube_difference(q.mass, q.side, across, below, above, gap)
                 } else {
-                    quadrupole_difference(q.mass, &q.second, across, below, above, lower - upper)
+                    quadrupole_difference(q.mass, &q.second, across, below, above, gap)
                 };
             }
             for (k, (solid, q)) in self.solids.iter().enumerate() {
@@ -1755,10 +2470,11 @@ impl<P: Fn(Time) -> Vec3 + Sync> Source for TreeBody<P> {
             for g in &self.graded {
                 let at = offset + g.centre;
                 let (below, above) = (height + lower - at.z, height + upper - at.z);
-                sum += g.difference([-at.x, -at.y], below, above, lower - upper);
+                sum += g.difference([-at.x, -at.y], below, above, gap);
             }
-            sum
-        })
+            sums[h_idx] = sum;
+        }
+        sums
     }
 
     fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
@@ -2782,5 +3498,43 @@ mod tests {
             "leaving out dominant near graded leaf #0 must break bound: incomplete={:e} vs err={err0:e}",
             incomplete[0]
         );
+    }
+
+    #[test]
+    fn soa_sum_series_paired_matches_scalar_series_difference() {
+        let cubes = vec![
+            (Vec3::new(12.3, -7.5, 4.1), 150.0, 0.8),
+            (Vec3::new(-9.1, 14.2, -2.3), 230.0, 0.4),
+            (Vec3::new(6.7, 8.9, 1.5), -90.0, 0.5),
+            (Vec3::new(-15.0, -11.0, 9.0), 410.0, 1.2),
+            (Vec3::new(22.0, -3.0, -5.0), 75.0, 0.6),
+        ];
+        let soa = SoaCubes::from_cubes(&cubes);
+        let tower = Vec3::new(1.1, -0.7, 0.3);
+        let heights = [0.0, 5.0];
+        let (lower, upper) = (0.4, 2.9);
+        for order in [0, 4, 6, 8, 10, 12, 14, 16] {
+            let got = soa.sum_series_paired(tower, heights, lower, upper, order);
+            for (h_idx, &h) in heights.iter().enumerate() {
+                let mut want = 0.0;
+                for &(c, mass, side) in &cubes {
+                    let at = c - tower;
+                    want += series_difference(
+                        mass,
+                        side,
+                        [-at.x, -at.y],
+                        h + lower - at.z,
+                        h + upper - at.z,
+                        lower - upper,
+                        order,
+                    );
+                }
+                assert!(
+                    (got[h_idx] - want).abs() <= 1e-13 * want.abs().max(1e-30),
+                    "order {order} h {h_idx}: got {} want {want}",
+                    got[h_idx]
+                );
+            }
+        }
     }
 }

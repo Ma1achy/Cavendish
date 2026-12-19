@@ -553,11 +553,40 @@ impl Far {
         }
         sum
     }
+
+    /// Paired interferometer evaluation of [`Self::at`] for `heights = [h0, h1]`, sharing
+    /// `across = [tower.x - centre.x, tower.y - centre.y]` and `horizontal` across both heights.
+    #[must_use]
+    pub fn at_paired(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64) -> [f64; 2] {
+        if self.nodes.is_empty() {
+            return [0.0; 2];
+        }
+        let order = match self.rule {
+            Rule::Multipole => usize::MAX,
+            Rule::Octupole => 3,
+            Rule::Broken => 2,
+        };
+        let gap = lower - upper;
+        let mut sums = [0.0; 2];
+        for node in &self.nodes {
+            let at = node.centre - tower;
+            let [d0, d1] = node.difference_to_paired(
+                order,
+                [-at.x, -at.y],
+                [heights[0] + lower - at.z, heights[1] + lower - at.z],
+                [heights[0] + upper - at.z, heights[1] + upper - at.z],
+                gap,
+            );
+            sums[0] += d0;
+            sums[1] += d1;
+        }
+        sums
+    }
 }
 
 impl Source for Far {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
-        heights.map(|height| self.at(tower, height, lower, upper))
+        self.at_paired(tower, heights, lower, upper)
     }
 }
 
