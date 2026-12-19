@@ -286,7 +286,7 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         }],
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -682,7 +682,7 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
             }],
             stream: Default::default(),
             read: Default::default(),
-            lod: cav_sim::world::LodSpec { error_px: 32.0 },
+            lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
             base: Default::default(),
             recipe: None,
             prefabs: Default::default(),
@@ -779,7 +779,7 @@ fn seam_world() -> (World, u64) {
         }],
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 4.0 },
+        lod: cav_sim::world::LodSpec { error_px: 4.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -1274,7 +1274,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
         ],
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -1486,7 +1486,7 @@ fn smear_wall_spec() -> WorldSpec {
         pieces,
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -1654,7 +1654,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         pieces,
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -1786,7 +1786,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         pieces: step_pieces,
         stream: Default::default(),
         read: Default::default(),
-        lod: cav_sim::world::LodSpec { error_px: 32.0 },
+        lod: cav_sim::world::LodSpec { error_px: 32.0, cut_error_px: None },
         base: Default::default(),
         recipe: None,
         prefabs: Default::default(),
@@ -1974,4 +1974,164 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         "WL-M3 GPU control C smeared only {:.1}% ({smeared_pixels}/{world_pixels})",
         gpu_smear_ratio * 100.0
     );
+}
+
+cav_validate::case! {
+    test: validation_gpu_lt10_rendered_switch,
+    name: "render.gpu_lt10_rendered_switch",
+    subsystem: "render",
+    slice: "S25",
+    reference: Exact,
+    against: "LT-10 (ii) interior pixels differing by > 2/255 farther than 1 px from silhouette or depth edges across an L2<->L1 SurfaceArena switch at d* (epsilon = 1 px)",
+    unit: Count,
+    tolerance: 0.0,
+    measure: {
+        use cav_core::voxel::coarse::CoarseCache;
+        use cav_core::voxel::coarse::mesh::Mesher;
+
+        let gpu = Gpu::new().expect("a GPU");
+        let renderer = Renderer::with_samples(&gpu, 1);
+        let size = [1280u32, 720];
+        let target = cav_render::PaneTarget::with_samples(&gpu, size, 1);
+        let world_spec = WorldSpec {
+            pitch: 0.25,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![MaterialSpec::plain("stone", 2400.0, "#889098")],
+            pieces: vec![
+                PieceSpec {
+                    label: "hills".into(),
+                    material: 0,
+                    kind: PieceKind::Terrain {
+                        lo: [-32.0, -32.0],
+                        hi: [32.0, 32.0],
+                        bottom: -4.0,
+                        level: 0.5,
+                        relief: 1.5,
+                        wavelength: 20.0,
+                        seed: 3,
+                    },
+                },
+            ],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: cav_sim::world::LodSpec { error_px: 4.0, cut_error_px: Some(1.0) },
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let scene = SceneSpec {
+            name: "lt10-validate".into(),
+            world: Some(world_spec.clone()),
+            ..cav_sim::dev::world_box()
+        };
+        let world = World::new(&world_spec);
+        let mut cache = CoarseCache::new();
+        let mut parents = std::collections::BTreeMap::new();
+        let mut mesher = Mesher::new();
+
+        let parent_key = ChunkKey::new(0, 0, 0);
+        let (p_brick, p_mesh) = world
+            .coarse_surface_linked_cached(2, parent_key, &mut cache, &mut parents, &mut mesher)
+            .unwrap()
+            .expect("parent surface");
+        let mut frame = WorldFrame {
+            grid: Some(world.grid),
+            colours: world.colours.clone(),
+            ring: 1,
+            levels: 3,
+            extent: world.extent(),
+            world: 910,
+            ..WorldFrame::default()
+        };
+        frame.surfaces.insert((2, parent_key), std::sync::Arc::new(p_mesh));
+        let mut children_list = Vec::new();
+        for o in 0..8i64 {
+            let ck = ChunkKey::new(o & 1, (o >> 1) & 1, (o >> 2) & 1);
+            if let Some((_, cm)) =
+                world.coarse_surface_linked_cached(1, ck, &mut cache, &mut parents, &mut mesher).unwrap()
+            {
+                frame.surfaces.insert((1, ck), std::sync::Arc::new(cm));
+                children_list.push((1u8, ck));
+            }
+        }
+        let parent_list = vec![(2u8, parent_key)];
+        let p_err_m = f64::from(p_brick.error.total()).max(world.grid.pitch);
+        let cut_view = cav_sim::world::cut::View::perspective(
+            &world.grid,
+            cav_core::Vec3::ZERO,
+            1080.0,
+            cav_sim::FOV_Y_DEGREES,
+            16.0 / 9.0,
+            1.0,
+        );
+        let (kappa, s) = match cut_view.projection {
+            cav_sim::world::cut::Projection::Perspective { focal_16, kappa_milli } => {
+                (kappa_milli as f64 / 1000.0, focal_16 as f64 / 16.0)
+            }
+            _ => unreachable!(),
+        };
+        let d_star = kappa * p_err_m * s;
+        let box_center = world.grid.brick_box(2, parent_key).centre();
+        let eye = box_center + cav_core::Vec3::new(0.7, -0.6, 0.4).normalised() * d_star;
+        let mut v = view(box_center.to_array(), 0.0, 0.0, d_star);
+        let to_eye = (eye - box_center).normalised();
+        v.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
+        v.pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
+        v.distance = (eye - box_center).length();
+
+        let draw_list = |list: Vec<(u8, ChunkKey)>| -> (Vec<u8>, Vec<f32>) {
+            let lod = cav_sim::world::lod_view::LodFrame { list: Some(list), ..Default::default() };
+            let f = Frame {
+                scene: &scene,
+                view: &v,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: PaneContent::Scene,
+                span: None,
+                voxels: None,
+                world: Some(&frame),
+                lod: Some(&lod),
+            };
+            renderer.draw_complete(&gpu, &target, f).unwrap();
+            (gpu.read_rgba8(target.texture()).unwrap(), gpu.read_r32float(target.resolved_depth()).unwrap())
+        };
+
+        let (rgba_a, depth_a) = draw_list(parent_list);
+        let (rgba_b, depth_b) = draw_list(children_list);
+        let is_edge = |depth: &[f32], x: u32, y: u32| -> bool {
+            let d = depth[(y * size[0] + x) as usize];
+            (-1i32..=1).any(|dy| {
+                (-1i32..=1).any(|dx| {
+                    let nx = (x as i32 + dx).clamp(0, size[0] as i32 - 1) as u32;
+                    let ny = (y as i32 + dy).clamp(0, size[1] as i32 - 1) as u32;
+                    let nd = depth[(ny * size[0] + nx) as usize];
+                    (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.08 * d.max(nd)
+                })
+            })
+        };
+        let mut interior = 0usize;
+        for y in 1..size[1] - 1 {
+            for x in 1..size[0] - 1 {
+                let b = ((y * size[0] + x) as usize) * 4;
+                let delta = (0..3).map(|c| rgba_a[b + c].abs_diff(rgba_b[b + c])).max().unwrap_or(0);
+                if delta <= 2 {
+                    continue;
+                }
+                let near_edge = (-1i32..=1).any(|dy| {
+                    (-1i32..=1).any(|dx| {
+                        let nx = (x as i32 + dx) as u32;
+                        let ny = (y as i32 + dy) as u32;
+                        is_edge(&depth_a, nx, ny) || is_edge(&depth_b, nx, ny)
+                    })
+                });
+                if !near_edge {
+                    interior += 1;
+                }
+            }
+        }
+        cav_validate::Measured::Error(interior as f64)
+    },
 }

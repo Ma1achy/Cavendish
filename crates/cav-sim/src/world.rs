@@ -290,7 +290,14 @@ impl Default for WorldReadSpec {
     }
 }
 
-/// How the picture coarsens with distance (the clipmap's rings).
+/// Default angular-size LOD threshold for the Euclidean cut (`τ = 1 px`, `lod-transitions.md` §10.1).
+pub const DEFAULT_CUT_ERROR_PX: f64 = 1.0;
+
+/// Default maximum appearance threshold `τ_app` during first-order budget degrade (`1 -> 2 px`,
+/// `lod-transitions.md` §10.7).
+pub const DEFAULT_CUT_APP_MAX_PX: f64 = 2.0;
+
+/// How the picture coarsens with distance (the clipmap's rings and the cut's angular threshold).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LodSpec {
@@ -299,11 +306,35 @@ pub struct LodSpec {
     #[schemars(range(min = 0.5, max = 64.0))]
     #[schemars(extend("x-unit" = "px"))]
     pub error_px: f64,
+    /// Optional angular-size threshold override `τ` for the Euclidean cut, pixels, 0.5 to 64. When
+    /// omitted and [`Self::error_px`] is at the legacy clipmap default (`4.0`), [`Self::cut_tau_px`]
+    /// returns [`DEFAULT_CUT_ERROR_PX`] (`1.0 px`). Set explicitly (e.g. `Some(4.0)`) for the
+    /// `4 px` control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.5, max = 64.0))]
+    #[schemars(extend("x-unit" = "px"))]
+    pub cut_error_px: Option<f64>,
+}
+
+impl LodSpec {
+    /// Angular-size threshold `τ` (pixels) used by the Euclidean cut (`lod-transitions.md` §10.1):
+    /// `1.0 px` by default on legacy (`error_px == 4.0`) scenes, honouring explicit
+    /// [`Self::cut_error_px`] or non-default [`Self::error_px`] overrides.
+    #[must_use]
+    pub fn cut_tau_px(&self) -> f64 {
+        if let Some(cut) = self.cut_error_px {
+            cut
+        } else if (self.error_px - 4.0).abs() > 1e-9 {
+            self.error_px
+        } else {
+            DEFAULT_CUT_ERROR_PX
+        }
+    }
 }
 
 impl Default for LodSpec {
     fn default() -> Self {
-        Self { error_px: 4.0 }
+        Self { error_px: 4.0, cut_error_px: None }
     }
 }
 
@@ -386,6 +417,9 @@ impl WorldSpec {
         crate::spec::within("world.read.radius", self.read.radius, (0.0, MAX_READ_RADIUS))?;
         crate::spec::within("world.read.tolerance", self.read.tolerance, (0.0, 1.0))?;
         crate::spec::within("world.lod.error_px", self.lod.error_px, (0.5, 64.0))?;
+        if let Some(cut) = self.lod.cut_error_px {
+            crate::spec::within("world.lod.cut_error_px", cut, (0.5, 64.0))?;
+        }
         if let Some(recipe) = &self.recipe {
             recipe.validate_in_world(self.materials.len())?;
         }

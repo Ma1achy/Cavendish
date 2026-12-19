@@ -89,6 +89,9 @@ pub struct CoarseError {
     pub appearance: f32,
     /// The largest `max(geometry, appearance, children)` of any child. Metres.
     pub children: f32,
+    /// The largest `max(appearance, children_app)` of any child, keeping appearance error monotone up
+    /// the octree independently of geometry (`LT-9`, §10.7 `τ_app` degrade). Metres.
+    pub children_app: f32,
 }
 
 impl CoarseError {
@@ -96,6 +99,19 @@ impl CoarseError {
     #[must_use]
     pub fn total(&self) -> f32 {
         self.geometry.max(self.swap).max(self.appearance).max(self.children)
+    }
+
+    /// Monotone geometry+swap error `E_geom`, metres (`max(geometry, swap)` — `geometry` already
+    /// includes `own + max(child.geometry)`).
+    #[must_use]
+    pub fn geom_total(&self) -> f32 {
+        self.geometry.max(self.swap)
+    }
+
+    /// Monotone appearance error `E_app`, metres (`max(appearance, children_app)`).
+    #[must_use]
+    pub fn app_total(&self) -> f32 {
+        self.appearance.max(self.children_app)
     }
 }
 
@@ -255,11 +271,13 @@ impl CoarseBrick {
         let mut any = false;
         let mut seen = vec![false; CELLS];
         let mut children_error = 0.0f32;
+        let mut children_app = 0.0f32;
         for (octant, child) in children.iter().enumerate() {
             let Some(child) = child else { continue };
             debug_assert_eq!(child.level + 1, level);
             brick.exact &= child.exact;
             children_error = children_error.max(child.error.total());
+            children_app = children_app.max(child.error.app_total());
             let o = [octant & 1, octant >> 1 & 1, octant >> 2 & 1];
             for z in 0..SIDE {
                 for y in 0..SIDE {
@@ -289,7 +307,7 @@ impl CoarseBrick {
         }
         brick.settle_materials();
         brick.compute_normals();
-        brick.error = brick.measure_error(children, grid, colours, children_error);
+        brick.error = brick.measure_error(children, grid, colours, children_error, children_app);
         brick.sum_quadrics(children);
         Some(brick)
     }
@@ -504,6 +522,7 @@ impl CoarseBrick {
         grid: &WorldGrid,
         colours: &[[u8; 3]],
         children_error: f32,
+        children_app: f32,
     ) -> CoarseError {
         let child_cell = grid.pitch * f64::from(1u32 << (self.level - 1));
         // Geometry: the symmetric difference of the drawn shapes at the children's resolution.
@@ -593,7 +612,13 @@ impl CoarseBrick {
                 }
             }
         }
-        CoarseError { geometry, swap: own as f32, appearance: appearance as f32, children: children_error }
+        CoarseError {
+            geometry,
+            swap: own as f32,
+            appearance: appearance as f32,
+            children: children_error,
+            children_app,
+        }
     }
 
     /// Moves this brick by what an edit did to the finest cells under it: for every finest cell

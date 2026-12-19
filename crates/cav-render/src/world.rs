@@ -4352,6 +4352,27 @@ impl WorldGpu {
         [self.meshes.len(), self.bricks.len() + self.surfaces.len(), self.vertices]
     }
 
+    /// Resident GPU geometry arena bytes held for currently uploaded level-0 chunks (`QuadArena`),
+    /// fallback bricks (`QuadArena`), and smooth coarse surfaces (`SurfaceArena`).
+    #[must_use]
+    pub fn resident_geometry_gpu_bytes(&self) -> usize {
+        let quad_bytes: usize = self
+            .meshes
+            .values()
+            .filter_map(|m| m.block.map(|(_, class)| (1usize << class) * 8))
+            .chain(self.bricks.values().filter_map(|gb| gb.block.map(|(_, class)| (1usize << class) * 8)))
+            .sum();
+        let surf_bytes: usize = self
+            .surfaces
+            .values()
+            .map(|gs| {
+                gs.vert_block.map_or(0, |(_, len)| len as usize * SURFACE_VERTEX_BYTES)
+                    + gs.idx_block.map_or(0, |(_, len)| len as usize * size_of::<u32>())
+            })
+            .sum();
+        quad_bytes + surf_bytes
+    }
+
     /// Resident CPU heap bytes held by this `WorldGpu` (hash maps, free slot lists, quad & surface
     /// buddy arenas, handover, notes, drawn list, staging slots, and any `ChunkCells`/`Brick`/
     /// `SurfaceMesh` `Arc`s uniquely retained here).
@@ -6072,6 +6093,11 @@ impl WorldGpu {
         let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
+        if let Some(note) = lod_budget_note(handover_in)
+            && !self.notes.contains(&note)
+        {
+            self.notes.push(note);
+        }
         self.upload_frame_buffers(
             gpu,
             frame,
@@ -8439,6 +8465,22 @@ impl Persistent {
             cull_group,
             stamp: crate::renderer::ResourceStamp::new(),
         }
+    }
+}
+
+/// Badge warning note emitted when budget or resolution limits raise `τ_eff` or `τ_app,eff`
+/// (`lod-transitions.md` §10.7).
+pub(crate) fn lod_budget_note(handover_in: &CutHandover) -> Option<String> {
+    if handover_in.limited
+        || handover_in.tau_eff_milli > handover_in.tau_milli
+        || handover_in.tau_app_eff_milli > handover_in.tau_milli
+    {
+        let geom_px = handover_in.tau_eff_milli as f64 / 1000.0;
+        let app_px = handover_in.tau_app_eff_milli as f64 / 1000.0;
+        let reported_px = geom_px.max(app_px);
+        Some(format!("LOD error {reported_px:.1} px, budget (geom {geom_px:.1} px, app {app_px:.1} px)"))
+    } else {
+        None
     }
 }
 
@@ -11305,6 +11347,363 @@ mod tests {
             blocks.insert(v.map(|c| c >> 2));
         }
         assert_eq!(blocks.len(), 512, "every 4^3 block of the chunk must be represented once");
+    }
+
+    #[test]
+    fn lt9_world_gpu_reports_lod_error_note_when_budget_limited() {
+        let world = Arc::new(cav_sim::world::World::new(&cav_sim::dev::world_box().world.unwrap()));
+        let live = cav_sim::world::live_cut::LiveCut::new(world).expect("live cut");
+        let base = CutHandover {
+            tree: live.tree(),
+            wanted: Vec::new(),
+            needed: Vec::new(),
+            initial: Vec::new(),
+            morph_scale: 0.0,
+            tau_milli: 1000,
+            tau_eff_milli: 1000,
+            tau_app_eff_milli: 1000,
+            limited: false,
+            gpu_ready: cav_sim::world::lod_view::GpuReady::new(),
+        };
+        assert_eq!(
+            lod_budget_note(&base),
+            None,
+            "control: unlimited cut at tau=1.0 px must emit no LOD error note"
+        );
+
+        let app_limited = CutHandover { tau_app_eff_milli: 1700, limited: true, ..base.clone() };
+        let note = lod_budget_note(&app_limited).expect("budget-limited cut emits LOD error note");
+        assert!(note.contains("LOD error") && note.contains("budget") && note.contains("1.7 px"), "{note}");
+
+        let geom_limited =
+            CutHandover { tau_eff_milli: 2300, tau_app_eff_milli: 2300, limited: true, ..base };
+        let gnote = lod_budget_note(&geom_limited).expect("geometry budget-limited cut emits note");
+        assert!(gnote.contains("LOD error 2.3 px, budget"), "{gnote}");
+    }
+
+    #[test]
+    fn lt10_cpu_rendered_switch_matches_within_one_pixel() {
+        use cav_core::voxel::coarse::CoarseCache;
+        use cav_core::voxel::coarse::mesh::{Mesher, evaluate_packed_vertex};
+        use cav_sim::world::{PieceKind, PieceSpec, WorldSpec, cut::View};
+
+        // Construct a test world with rolling terrain and a concrete corner block across L2/L1.
+        let world_spec = WorldSpec {
+            pitch: 0.2,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![cav_sim::MaterialSpec::plain("stone", 2400.0, "#889098")],
+            pieces: vec![
+                PieceSpec {
+                    label: "ground".into(),
+                    material: 0,
+                    kind: PieceKind::Terrain {
+                        lo: [-40.0, -40.0],
+                        hi: [40.0, 40.0],
+                        bottom: -4.0,
+                        level: 0.5,
+                        relief: 1.8,
+                        wavelength: 18.0,
+                        seed: 7,
+                    },
+                },
+                PieceSpec {
+                    label: "wall".into(),
+                    material: 0,
+                    kind: PieceKind::Box { centre: [3.2, 3.2, 2.0], size: [3.6, 1.2, 2.4] },
+                },
+            ],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: cav_sim::world::LodSpec { error_px: 4.0, cut_error_px: Some(1.0) },
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let world = cav_sim::world::World::new(&world_spec);
+        let mut cache = CoarseCache::new();
+        let mut parents = std::collections::BTreeMap::new();
+        let mut mesher = Mesher::new();
+
+        // Build L2 parent at (0, 0, 0) and its L1 children with parent links.
+        let parent_key = ChunkKey::new(0, 0, 0);
+        let (p_brick, p_mesh) = world
+            .coarse_surface_linked_cached(2, parent_key, &mut cache, &mut parents, &mut mesher)
+            .expect("parent surface")
+            .expect("non-empty L2 parent");
+        let p_packed = p_mesh.pack_gpu();
+        let p_verts: Vec<_> = p_mesh.vertices.iter().chain(&p_mesh.extra_vertices).cloned().collect();
+        let p_err_m = f64::from(p_brick.error.total()).max(world.grid.pitch);
+
+        let mut children_meshes = Vec::new();
+        for o in 0..8i64 {
+            let ck = ChunkKey::new(o & 1, (o >> 1) & 1, (o >> 2) & 1);
+            if let Some((_, cm)) = world
+                .coarse_surface_linked_cached(1, ck, &mut cache, &mut parents, &mut mesher)
+                .expect("child surface")
+            {
+                let cp = cm.pack_gpu();
+                let cv: Vec<_> = cm.vertices.iter().chain(&cm.extra_vertices).cloned().collect();
+                children_meshes.push((ck, cp, cv, cm.indices));
+            }
+        }
+        assert!(!children_meshes.is_empty());
+
+        let width = 1280u32;
+        let height = 720u32;
+        let pane_view = View::perspective(
+            &world.grid,
+            cav_core::Vec3::ZERO,
+            f64::from(height),
+            cav_sim::FOV_Y_DEGREES,
+            16.0 / 9.0,
+            1.0,
+        );
+        let (kappa, s) = match pane_view.projection {
+            cav_sim::world::cut::Projection::Perspective { focal_16, kappa_milli } => {
+                (kappa_milli as f64 / 1000.0, focal_16 as f64 / 16.0)
+            }
+            _ => unreachable!(),
+        };
+        let d_star = kappa * p_err_m * s / 1.0;
+        let parent_box = world.grid.brick_box(2, parent_key);
+        let box_center = parent_box.centre();
+
+        type MeshBatch<'a> = (
+            u8,
+            ChunkKey,
+            &'a [[u32; cav_core::voxel::coarse::mesh::GPU_PACKED_WORDS]],
+            &'a [cav_core::voxel::coarse::mesh::SurfaceVertex],
+            &'a [u32],
+        );
+
+        // Software barycentric triangle rasteriser for `GpuPackedVertex` batches.
+        let render_meshes = |items: &[MeshBatch<'_>],
+                             eye: cav_core::Vec3,
+                             morph_scale: f32|
+         -> (Vec<[u8; 3]>, Vec<f32>, f32) {
+            let to_eye = (eye - box_center).normalised();
+            let yaw = to_eye.y.atan2(to_eye.x).to_degrees();
+            let pitch = to_eye.z.clamp(-1.0, 1.0).asin().to_degrees();
+            let mut spec_view = ViewSpec::framing(
+                &cav_sim::dev::world_box(),
+                cav_sim::NamedView::Top,
+                cav_sim::Projection::Perspective,
+                cav_sim::DrawStyle::Shaded,
+            );
+            spec_view.target = box_center.to_array();
+            spec_view.yaw = yaw;
+            spec_view.pitch = pitch;
+            spec_view.distance = (box_center - eye).length();
+            let cam = Camera::new(&spec_view, f64::from(width) / f64::from(height));
+            let vp = cam.view_proj;
+            let eye_rel = [cam.eye.x as f32, cam.eye.y as f32, cam.eye.z as f32];
+            let mut rgb = vec![[12u8, 16, 22]; (width * height) as usize];
+            let mut depth = vec![0.0f32; (width * height) as usize];
+            let mut max_proj_disp = 0.0f32;
+            let project = |p_rel: cav_core::Vec3| -> Option<[f32; 3]> {
+                let ndc = vp.project(p_rel)?;
+                Some([
+                    (ndc.x as f32 * 0.5 + 0.5) * width as f32,
+                    (0.5 - ndc.y as f32 * 0.5) * height as f32,
+                    ndc.z as f32,
+                ])
+            };
+
+            for &(lvl, key, words, verts, idx) in items {
+                let side = world.grid.brick_side(lvl) as f32;
+                let cell = side / 32.0;
+                let lo = world.grid.brick_lo_from(lvl, key, cam.origin);
+                let hi =
+                    world.grid.brick_lo_from(lvl, ChunkKey::new(key.x + 1, key.y + 1, key.z + 1), cam.origin);
+                let lo_cell = [lo.x as f32, lo.y as f32, lo.z as f32, cell];
+                let hi_pad = [hi.x as f32, hi.y as f32, hi.z as f32];
+                let mut proj_verts: Vec<Option<[f32; 3]>> = Vec::with_capacity(verts.len());
+                let mut shades: Vec<[u8; 3]> = Vec::with_capacity(verts.len());
+                for (w, v) in words.iter().zip(verts.iter()) {
+                    let (pos_m, m) =
+                        evaluate_packed_vertex(w, lo_cell, hi_pad, eye_rel, morph_scale, 0, 0, None, false);
+                    let wp =
+                        cav_core::Vec3::new(f64::from(pos_m[0]), f64::from(pos_m[1]), f64::from(pos_m[2]));
+                    let s0 = project(wp);
+                    let (parent_pos, _) = evaluate_packed_vertex(
+                        w,
+                        lo_cell,
+                        hi_pad,
+                        eye_rel,
+                        morph_scale,
+                        0,
+                        0,
+                        Some(1.0),
+                        false,
+                    );
+                    let parent_wp = cav_core::Vec3::new(
+                        f64::from(parent_pos[0]),
+                        f64::from(parent_pos[1]),
+                        f64::from(parent_pos[2]),
+                    );
+                    if let (Some(a), Some(b)) = (s0, project(parent_wp)) {
+                        max_proj_disp = max_proj_disp.max((a[0] - b[0]).hypot(a[1] - b[1]));
+                    }
+                    proj_verts.push(s0);
+                    let nc = cav_core::voxel::coarse::decode_normal(v.normal).unwrap_or([0.0, 0.0, 1.0]);
+                    let np = cav_core::voxel::coarse::decode_normal(v.parent_normal).unwrap_or(nc);
+                    let nx = nc[0] as f32 * (1.0 - m) + np[0] as f32 * m;
+                    let ny = nc[1] as f32 * (1.0 - m) + np[1] as f32 * m;
+                    let nz = nc[2] as f32 * (1.0 - m) + np[2] as f32 * m;
+                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    let lit = (0.35 + 0.65 * ((nz / nl) * 0.7 + (nx / nl) * 0.3).max(0.0)).clamp(0.0, 1.0);
+                    let r = ((f32::from(v.colour[0]) * (1.0 - m) + f32::from(v.parent_colour[0]) * m) * lit)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let g = ((f32::from(v.colour[1]) * (1.0 - m) + f32::from(v.parent_colour[1]) * m) * lit)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = ((f32::from(v.colour[2]) * (1.0 - m) + f32::from(v.parent_colour[2]) * m) * lit)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    shades.push([r, g, b]);
+                }
+                for tri in idx.as_chunks::<3>().0 {
+                    let [Some(a), Some(b), Some(c)] = [
+                        proj_verts[tri[0] as usize],
+                        proj_verts[tri[1] as usize],
+                        proj_verts[tri[2] as usize],
+                    ] else {
+                        continue;
+                    };
+                    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    if area.abs() < 1e-4 {
+                        continue;
+                    }
+                    let x0 = (a[0].min(b[0]).min(c[0]).floor() as i32).max(0);
+                    let y0 = (a[1].min(b[1]).min(c[1]).floor() as i32).max(0);
+                    let x1 = (a[0].max(b[0]).max(c[0]).ceil() as i32).min(width as i32 - 1);
+                    let y1 = (a[1].max(b[1]).max(c[1]).ceil() as i32).min(height as i32 - 1);
+                    let ca = shades[tri[0] as usize];
+                    let cb = shades[tri[1] as usize];
+                    let cc = shades[tri[2] as usize];
+                    for py in y0..=y1 {
+                        for px in x0..=x1 {
+                            let sx = px as f32 + 0.5;
+                            let sy = py as f32 + 0.5;
+                            let w0 = ((b[0] - sx) * (c[1] - sy) - (b[1] - sy) * (c[0] - sx)) / area;
+                            let w1 = ((c[0] - sx) * (a[1] - sy) - (c[1] - sy) * (a[0] - sx)) / area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                                let pi = (py as u32 * width + px as u32) as usize;
+                                if z > depth[pi] {
+                                    depth[pi] = z;
+                                    rgb[pi] = [
+                                        (w0 * f32::from(ca[0])
+                                            + w1 * f32::from(cb[0])
+                                            + w2 * f32::from(cc[0]))
+                                        .round() as u8,
+                                        (w0 * f32::from(ca[1])
+                                            + w1 * f32::from(cb[1])
+                                            + w2 * f32::from(cc[1]))
+                                        .round() as u8,
+                                        (w0 * f32::from(ca[2])
+                                            + w1 * f32::from(cb[2])
+                                            + w2 * f32::from(cc[2]))
+                                        .round() as u8,
+                                    ];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (rgb, depth, max_proj_disp)
+        };
+
+        let edge_mask = |depth: &[f32]| -> Vec<bool> {
+            let mut edges = vec![false; depth.len()];
+            for y in 0..height as i32 {
+                for x in 0..width as i32 {
+                    let i = (y as u32 * width + x as u32) as usize;
+                    let d = depth[i];
+                    let mut is_edge = false;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = (x + dx).clamp(0, width as i32 - 1) as u32;
+                            let ny = (y + dy).clamp(0, height as i32 - 1) as u32;
+                            let nd = depth[(ny * width + nx) as usize];
+                            if (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.1 * d.max(nd) {
+                                is_edge = true;
+                            }
+                        }
+                    }
+                    edges[i] = is_edge;
+                }
+            }
+            edges
+        };
+
+        let count_interior_diffs =
+            |rgb_a: &[[u8; 3]], d_a: &[f32], rgb_b: &[[u8; 3]], d_b: &[f32]| -> usize {
+                let ea = edge_mask(d_a);
+                let eb = edge_mask(d_b);
+                let mut interior = 0usize;
+                for y in 1..height - 1 {
+                    for x in 1..width - 1 {
+                        let i = (y * width + x) as usize;
+                        let delta = (0..3).map(|c| rgb_a[i][c].abs_diff(rgb_b[i][c])).max().unwrap_or(0);
+                        if delta <= 2 {
+                            continue;
+                        }
+                        let near_edge = (-1i32..=1).any(|dy| {
+                            (-1i32..=1).any(|dx| {
+                                let ni = ((y as i32 + dy) as u32 * width + (x as i32 + dx) as u32) as usize;
+                                ea[ni] || eb[ni]
+                            })
+                        });
+                        if !near_edge {
+                            interior += 1;
+                        }
+                    }
+                }
+                interior
+            };
+
+        let eye_dir = cav_core::Vec3::new(0.7, -0.6, 0.35).normalised();
+        let half_ext = 0.5 * world.grid.brick_side(2) * (eye_dir.x.abs() + eye_dir.y.abs() + eye_dir.z.abs());
+        let eye_1px = box_center + eye_dir * (d_star + half_ext);
+        let ms_1px = pane_view.morph_scale_f32(1000);
+        let parent_items: [MeshBatch<'_>; 1] =
+            [(2u8, parent_key, p_packed.as_slice(), p_verts.as_slice(), p_mesh.indices.as_slice())];
+        let child_items: Vec<MeshBatch<'_>> = children_meshes
+            .iter()
+            .map(|(k, v, cv, idx)| (1u8, *k, v.as_slice(), cv.as_slice(), idx.as_slice()))
+            .collect();
+
+        let (rgb_p, d_p, _) = render_meshes(&parent_items, eye_1px, 0.0);
+        let (rgb_c, d_c, disp_c) = render_meshes(&child_items, eye_1px, ms_1px);
+        let interior_1px = count_interior_diffs(&rgb_p, &d_p, &rgb_c, &d_c);
+        assert_eq!(
+            interior_1px, 0,
+            "LT-10 (ii): {interior_1px} interior pixels differed by > 2/255 outside 1 px edge margin at d*"
+        );
+        assert!(
+            disp_c <= 1.0,
+            "LT-10 (iii): projected vertex displacement {disp_c:.3} px exceeded 1.0 px at d*"
+        );
+
+        // Paired control: unmorphed children (`morph_scale = 0.0`) drawn at legacy 4 px ring distance (`d* / 4`).
+        let eye_4px = box_center + eye_dir * (d_star / 4.0 + half_ext);
+        let (rgb_p4, d_p4, _) = render_meshes(&parent_items, eye_4px, 0.0);
+        let (rgb_c4, d_c4, disp_c4) = render_meshes(&child_items, eye_4px, 0.0);
+        let interior_4px = count_interior_diffs(&rgb_p4, &d_p4, &rgb_c4, &d_c4);
+        assert!(
+            interior_4px > 0 && disp_c4 > 1.0,
+            "control: unmorphed switch at 4 px distance must produce > 0 interior diffs ({interior_4px}) and > 1.0 px disp ({disp_c4:.2})"
+        );
     }
 
     #[test]

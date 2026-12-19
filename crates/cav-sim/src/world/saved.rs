@@ -1206,7 +1206,7 @@ fn decode_extras(
         pieces,
         StreamSpec { tower_radius },
         WorldReadSpec { radius, tolerance, walk },
-        LodSpec { error_px },
+        LodSpec { error_px, cut_error_px: None },
         base,
     ))
 }
