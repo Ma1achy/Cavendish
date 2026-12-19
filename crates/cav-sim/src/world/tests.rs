@@ -2092,3 +2092,36 @@ fn voxelise_for_occupancy_builds_static_ray_world_and_enforces_chunk_cap() {
 
     assert!(w.voxelise_for_occupancy(None, 0).is_err(), "max_chunks = 0 must refuse non-empty world");
 }
+
+#[test]
+fn cut_tau_px_defaults_to_one_pixel_and_honours_controls() {
+    let default_lod = LodSpec::default();
+    assert_eq!(default_lod.error_px, 4.0, "legacy RON error_px field remains 4.0");
+    assert_eq!(default_lod.cut_error_px, None);
+    assert_eq!(default_lod.cut_tau_px(), DEFAULT_CUT_ERROR_PX);
+    assert_eq!(default_lod.cut_tau_px(), 1.0);
+
+    for scene_name in ["town", "stress-1e10", "thin3d"] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let lod = scene.world.as_ref().expect("world").lod;
+        assert_eq!(lod.cut_tau_px(), 1.0, "{scene_name}: cut_tau_px must default to 1.0 px");
+        assert!(
+            scene.to_ron().contains("error_px: 4.0") && !scene.to_ron().contains("cut_error_px"),
+            "{scene_name}: serialized RON must stay untouched when cut_error_px is None"
+        );
+    }
+
+    // Explicit `error_px` override away from 4.0 (legacy test overrides) and explicit `cut_error_px`.
+    assert_eq!(LodSpec { error_px: 16.0, cut_error_px: None }.cut_tau_px(), 16.0);
+    let four_px = LodSpec { error_px: 4.0, cut_error_px: Some(4.0) };
+    assert_eq!(four_px.cut_tau_px(), 4.0);
+    assert!(four_px.cut_tau_px() > 1.0, "control: 4 px override exceeds 1.0 px ceiling");
+
+    // Validation rejects out-of-range `cut_error_px`.
+    for bad in [0.25, 100.0, f64::NAN] {
+        let mut s = crate::dev::world_box();
+        s.world.as_mut().unwrap().lod.cut_error_px = Some(bad);
+        let err = s.validate().expect_err("out-of-range cut_error_px must fail").0;
+        assert!(err.starts_with("world.lod.cut_error_px"), "{err}");
+    }
+}

@@ -278,6 +278,26 @@ fn play(a: &RunArgs) -> Result<Played, String> {
                 options,
             )?;
             std::fs::write(a.out.join("frames.csv"), &csv).map_err(|e| format!("frames.csv: {e}"))?;
+            for line in csv.lines() {
+                if let Some(rest) = line.strip_prefix("# lod:") {
+                    for part in rest.split(',') {
+                        let part = part.trim();
+                        if let Some(v) = part.strip_prefix("tau ") {
+                            played.params.insert("lod_tau_px".into(), v.trim_end_matches(" px").to_owned());
+                        } else if let Some(v) = part.strip_prefix("max tau_eff ") {
+                            played
+                                .params
+                                .insert("lod_tau_eff_px".into(), v.trim_end_matches(" px").to_owned());
+                        } else if let Some(v) = part.strip_prefix("max tau_app_eff ") {
+                            played
+                                .params
+                                .insert("lod_tau_app_eff_px".into(), v.trim_end_matches(" px").to_owned());
+                        } else if let Some(v) = part.strip_prefix("max world bytes ") {
+                            played.params.insert("lod_world_resident_bytes".into(), v.to_owned());
+                        }
+                    }
+                }
+            }
             played.printed = csv.lines().filter(|l| l.starts_with('#')).collect::<Vec<_>>().join("\n") + "\n";
         }
         Script::Read => {

@@ -389,8 +389,9 @@
 # TASK-S31-10 (Physical acoustic sources): +6 quick tests (cav-audio +3, cav-sim +2, cav-app +1); quick 2233 + 6 = 2239.
 # TASK-S21-40 (The day against the tone curve, bloom and the lamps): +19 quick tests measured; quick 2239 + 19 = 2258.
 # feat/clipped-polyhedra-beauty-lighting (Pieces Slice 1): 5 new quick tests (cav-render::pieces::tests) plus 2 from prior PRs: 2258 -> 2265.
-# Opt Wave 2B (SoA gravity kernels & VerticalLinePoly): +2 quick tests (cav-core: soa_sum_series_paired_matches_scalar_series_difference, vertical_line_poly_matches_difference_to_across_all_orders): 2265 + 2 = 2267.
-quick 2267
+# TASK-S25-61 (LOD transitions record): +11 quick tests (cav-core +3, cav-sim +4, cav-engine +3, cav-render +1); quick 2265 + 11 = 2276.
+# Opt Wave 2B (SoA gravity kernels & VerticalLinePoly): +2 quick tests (cav-core: soa_sum_series_paired_matches_scalar_series_difference, vertical_line_poly_matches_difference_to_across_all_orders): 2276 + 2 = 2278.
+quick 2278
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -468,7 +469,8 @@ quick 2267
 # TASK-S21-32 (Stars from a catalogue): +2 gpu tests (cav-render gpu_stars st4..st6); gpu 216 + 2 = 218.
 # TASK-S21-40 (The day against the tone curve, bloom and the lamps): +5 GPU tests in cav-render/tests/gpu_day_sweep.rs; gpu 218 + 5 = 223.
 # feat/clipped-polyhedra-beauty-lighting (Pieces Slice 1): 1 new GPU test (gpu_pieces_slice1_beauty_lighting_ao_and_cache): 223 -> 224.
-gpu 224
+# TASK-S25-61 (LOD transitions record): +4 test(gpu_) tests (cav-render +2, cav +2); gpu 224 + 4 = 228.
+gpu 228
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

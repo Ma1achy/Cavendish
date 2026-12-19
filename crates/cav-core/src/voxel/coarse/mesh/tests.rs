@@ -1418,3 +1418,173 @@ fn lt6_partial_thickness_slab_cliff_rim_reaches_exact_wall_plane_and_control_bev
         "control: exact_columns=false must droop 1-cell slab cliff rim in z by > 0.20 cell (got {rough_droop:.4})"
     );
 }
+
+/// Evaluates the upward-facing (`nz > 0`) triangle height `z(x, y)` in a [`SurfaceMesh`] at cell
+/// coordinates `(x, y)` using 2-D barycentric coordinates inside any overlapping triangle.
+fn surface_mesh_height(mesh: &SurfaceMesh, x: f64, y: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = mesh.vertices[tri[0] as usize].position.map(f64::from);
+        let b = mesh.vertices[tri[1] as usize].position.map(f64::from);
+        let c = mesh.vertices[tri[2] as usize].position.map(f64::from);
+        let denom = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if denom <= 1e-12 {
+            continue;
+        }
+        let u = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / denom;
+        let v = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / denom;
+        let w = 1.0 - u - v;
+        if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+            let z = u * a[2] + v * b[2] + w * c[2];
+            best = Some(best.map_or(z, |prev| prev.max(z)));
+        }
+    }
+    best
+}
+
+/// `LT-3` on `SurfaceMesh` (`TASK-S25-61`): over smooth coarse meshes built by `Mesher` at coarse
+/// levels 1–4 for town relief (`0.18 m`), a 10 m hill (`5.0 m` amplitude) and a box top across 16
+/// sub-cell phases, triangle heights sit within `<= 0.25 cell` max and `|mean bias| <= 0.05 cell`.
+/// Controls: (a) cubic `f >= 0.5` top faces sit `> +0.30 cell` too high on average, and (b) dual-cell
+/// centres (`cell + 1`) miss tilted planes by `> 0.25 cell`.
+#[test]
+fn lt3_surface_mesh_height_within_quarter_cell() {
+    let pitch0 = 0.1f64;
+    let measure_relief = |label: &str, amp_m: f64, wavelength_m: f64| {
+        for level in 1..=4u8 {
+            let cell = pitch0 * f64::from(1u32 << level);
+            let h_cells = |cx: f64, cy: f64| -> f64 {
+                let xm = cx * cell;
+                let ym = cy * cell;
+                (92.35
+                    + amp_m
+                        * ((std::f64::consts::TAU * xm / wavelength_m).sin() * 0.6
+                            + (std::f64::consts::TAU * ym / (1.3 * wavelength_m)).cos() * 0.4))
+                    / cell
+            };
+            let z_brick = (h_cells(16.0, 16.0) / SIDE as f64).floor() as i64;
+            let key = ChunkKey::new(0, 0, z_brick);
+            let z_origin = (z_brick * SIDE as i64) as f64;
+            let brick = column_field(level, key, &h_cells);
+            let mesh = mesh_alone(&brick);
+            assert!(mesh.triangle_count() > 200, "{label} level {level}: empty surface mesh");
+            let (mut worst, mut sum, mut cubic_worst, mut n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for y in 4..28usize {
+                for x in 4..28usize {
+                    let cx = x as f64 + 0.5;
+                    let cy = y as f64 + 0.5;
+                    let z_true_local = h_cells(cx, cy) - z_origin;
+                    if !(2.0..(SIDE as f64 - 2.0)).contains(&z_true_local) {
+                        continue;
+                    }
+                    let Some(z_mesh_local) = surface_mesh_height(&mesh, cx, cy) else {
+                        continue;
+                    };
+                    let top_cubic = (0..SIDE)
+                        .rev()
+                        .find(|&z| brick.fraction[index([x, y, z])] >= super::DRAW_FRACTION)
+                        .map_or(0.0, |z| z as f64 + 1.0);
+                    let err = z_mesh_local - z_true_local;
+                    worst = worst.max(err.abs());
+                    sum += err;
+                    cubic_worst = cubic_worst.max((top_cubic - z_true_local).abs());
+                    n += 1.0;
+                }
+            }
+            assert!(n >= 64.0, "{label} level {level}: only {n} interior columns measured");
+            let mean_bias = sum / n;
+            assert!(
+                worst <= 0.25,
+                "{label} level {level}: max SurfaceMesh height error {worst:.4} > 0.25 cell"
+            );
+            assert!(
+                mean_bias.abs() <= 0.05,
+                "{label} level {level}: mean SurfaceMesh height bias {mean_bias:+.4} > 0.05 cell"
+            );
+            assert!(
+                cubic_worst > 0.25,
+                "control: {label} level {level} cubic f>=0.5 max {cubic_worst:.4} should exceed 0.25 cell"
+            );
+        }
+    };
+    measure_relief("town-relief", 0.18, 24.0);
+    measure_relief("10m-hill", 5.0, 48.0);
+
+    // Flat box top across 16 sub-cell fractional heights: SurfaceMesh tracks exact top while
+    // dual-cell lattice corners (`cell + 1`) err by > 0.25 cell.
+    for level in 1..=3u8 {
+        let mut worst = 0.0f64;
+        let mut sum = 0.0f64;
+        let mut corner_worst = 0.0f64;
+        for phase in 0..16 {
+            let z_true = 15.05 + (f64::from(phase) * 0.618_034).fract();
+            let brick = column_field(level, ChunkKey::new(0, 0, 0), &|_, _| z_true);
+            let mesh = mesh_alone(&brick);
+            for y in 4..28usize {
+                for x in 4..28usize {
+                    let z_mesh = surface_mesh_height(&mesh, x as f64 + 0.5, y as f64 + 0.5)
+                        .expect("box top mesh height");
+                    worst = worst.max((z_mesh - z_true).abs());
+                    sum += z_mesh - z_true;
+                }
+            }
+            for v in &mesh.vertices {
+                if (4..28).contains(&v.cell[0]) && (4..28).contains(&v.cell[1]) {
+                    corner_worst = corner_worst.max((f64::from(v.cell[2]) + 1.0 - z_true).abs());
+                }
+            }
+        }
+        let mean_bias = sum / f64::from(16 * 24 * 24);
+        assert!(worst <= 0.25, "box top level {level}: max {worst:.4} > 0.25");
+        assert!(mean_bias.abs() <= 0.05, "box top level {level}: mean {mean_bias:+.4} > 0.05");
+        assert!(
+            corner_worst > 0.25,
+            "control: dual-cell lattice corners max {corner_worst:.4} should exceed 0.25 cell"
+        );
+    }
+}
+
+cav_validate::case! {
+    test: validation_lt3_surface_mesh_height,
+    name: "world.lt3_surface_height",
+    subsystem: "world",
+    slice: "S25",
+    reference: ClosedForm,
+    against: "LT-3 coarse SurfaceMesh height vs true relief on town relief (0.18 m), 10 m hill and box top across levels 1-4 (cell fraction of one coarse cell)",
+    unit: Relative,
+    tolerance: 0.25,
+    measure: {
+        let mut worst = 0.0f64;
+        for (amp_m, wl_m) in [(0.18f64, 24.0f64), (5.0, 48.0)] {
+            for level in 1..=4u8 {
+                let cell = 0.1 * f64::from(1u32 << level);
+                let h_cells = |cx: f64, cy: f64| -> f64 {
+                    let xm = cx * cell;
+                    let ym = cy * cell;
+                    (92.0
+                        + amp_m
+                            * ((std::f64::consts::TAU * xm / wl_m).sin() * 0.6
+                                + (std::f64::consts::TAU * ym / (1.3 * wl_m)).cos() * 0.4))
+                        / cell
+                };
+                let z_brick = (h_cells(16.0, 16.0) / SIDE as f64).floor() as i64;
+                let z_origin = (z_brick * SIDE as i64) as f64;
+                let brick = column_field(level, ChunkKey::new(0, 0, z_brick), &h_cells);
+                let mesh = mesh_alone(&brick);
+                for y in 4..28usize {
+                    for x in 4..28usize {
+                        let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let z_local = h_cells(cx, cy) - z_origin;
+                        if !(2.0..(SIDE as f64 - 2.0)).contains(&z_local) {
+                            continue;
+                        }
+                        if let Some(z_mesh) = surface_mesh_height(&mesh, cx, cy) {
+                            worst = worst.max((z_mesh - z_local).abs());
+                        }
+                    }
+                }
+            }
+        }
+        cav_validate::Measured::Error(worst)
+    },
+}

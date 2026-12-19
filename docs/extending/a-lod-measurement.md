@@ -26,4 +26,8 @@ rule that is meant to pass it. The instruments are `cav_sim::world::lod_audit` a
    Frustum culling makes items appear and disappear at the screen's edge (`from` is `None` for
    an item over a place nothing drew): keep the view's direction fixed or count only swaps with
    a `from`. Put the test in `crates/cav/tests/gpu_lod_swaps.rs`; its name has `gpu_` in it.
+   For `LT-9` budget/resident-byte ceilings and `LT-10` rendered switch verification, see
+   `gpu_lt9_budget_ceilings_and_notes`, `gpu_lt10_rendered_switch_within_one_pixel`, and
+   `gpu_the_town_tinted_and_untinted_at_three_eye_heights` in `crates/cav/tests/gpu_lod_swaps.rs`
+   plus `lt10_cpu_rendered_switch_matches_within_one_pixel` in `crates/cav-render/src/world.rs`.
 6. Record the numbers in the slice notes with the control's.

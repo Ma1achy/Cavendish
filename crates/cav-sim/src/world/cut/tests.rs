@@ -1053,3 +1053,170 @@ fn the_needed_cut_is_the_memoryless_one_and_the_dead_band_holds_drawn_finer() {
     );
     assert_eq!(raw.needed, raw.drawn, "control: with no dead band needed is the drawn cut");
 }
+
+#[test]
+fn lt9_appearance_degrades_before_geometry_and_caps_world_bytes() {
+    struct DualSource {
+        top: u8,
+    }
+    impl CutSource for DualSource {
+        fn top_level(&self) -> u8 {
+            self.top
+        }
+        fn roots(&self) -> Vec<ChunkKey> {
+            vec![ChunkKey::new(0, 0, -1)]
+        }
+        fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
+            if key.z != -1 {
+                return NodeInfo { empty: true, error: 0, cost: 0 };
+            }
+            let geom = self.geom_error(level, key);
+            let app = self.app_error(level, key);
+            NodeInfo { empty: false, error: geom.max(app), cost: 1 }
+        }
+        fn geom_error(&self, level: u8, key: ChunkKey) -> u64 {
+            if key.z != -1 {
+                return 0;
+            }
+            // Level 1 holds small geometry error (<= 0.76 px at d >= 32 m, no L0 needed for geometry);
+            // coarser levels >= 2 exceed 1 px and must split down to at least L1.
+            match level {
+                0 => 0,
+                1 => Q as u64 / 10, // 0.01 m
+                _ => (1u64 << level) * Q as u64 / 4,
+            }
+        }
+        fn app_error(&self, level: u8, key: ChunkKey) -> u64 {
+            if key.z != -1 {
+                return 0;
+            }
+            // Level 1 appearance error sits in (1 px, 2 px] at d = 32 m: needs L0 at 1 px, fits L1 at 2 px.
+            match level {
+                0 => 0,
+                1 => Q as u64 / 5, // 0.02 m -> ~1.51 px at d = 32 m
+                _ => (1u64 << level) * Q as u64 / 4,
+            }
+        }
+    }
+
+    let source = DualSource { top: 4 };
+    let eye = bricks(1.5, 1.5, 10.0); // 32.0 m above z = 0 ground slab
+    let view = pane(eye);
+    let view_2px = View { tau_milli: 2000, ..view };
+    let full = select(&source, &view, None, CutOptions::default(), &CutState::default());
+    let at_2px = select(&source, &view_2px, None, CutOptions::default(), &CutState::default());
+    assert!(full.cost > at_2px.cost, "1 px cut {} must refine beyond 2 px cut {}", full.cost, at_2px.cost);
+    let budget = Budget { cost: (full.cost + at_2px.cost) / 2 };
+
+    let app_cut = select_with_app(
+        &source,
+        &view,
+        2000,
+        1000,
+        Some(budget),
+        CutOptions::default(),
+        &CutState::default(),
+    );
+    assert!(app_cut.cut.limited, "budget must trigger first-order τ_app degrade");
+    assert!(app_cut.cut.cost <= budget.cost, "cost {} > budget {}", app_cut.cut.cost, budget.cost);
+    assert!(
+        app_cut.cut.tau_eff_milli <= 1000,
+        "geometry tau_eff {} mpx must stay <= 1000 mpx while τ_app degrades first",
+        app_cut.cut.tau_eff_milli
+    );
+    assert!(
+        app_cut.tau_app_eff_milli > 1000 && app_cut.tau_app_eff_milli <= 2000,
+        "appearance tau_app_eff {} mpx must sit in (1000, 2000] mpx",
+        app_cut.tau_app_eff_milli
+    );
+
+    // Control: unified selection (`error = max(geom, app)`) without τ_app separation raises
+    // geometry `tau_eff` above 1.0 px on the exact same budget.
+    let unified = select(&source, &view, Some(budget), CutOptions::default(), &CutState::default());
+    assert!(
+        unified.tau_eff_milli > 1000,
+        "control: unified selection must raise tau_eff above 1000 mpx (got {})",
+        unified.tau_eff_milli
+    );
+}
+
+cav_validate::case! {
+    test: validation_lt1_hover_chatter,
+    name: "world.lt1_hover_chatter",
+    subsystem: "world",
+    slice: "S25",
+    reference: Exact,
+    against: "LT-1b level changes during 400-step +/-10% hover across switch distance (control: hysteresis off chatters)",
+    unit: Count,
+    tolerance: 0.0,
+    measure: {
+        let source = Solid { top: 5, percent: 5, wire: None };
+        let probe = ChunkKey::new(15, 10, 0);
+        let switch = (0..500)
+            .map(|i| 20.0 + f64::from(i) * 2.0)
+            .find(|&h| {
+                let c = select(&source, &pane(bricks(15.5, 10.5, h)), None, CutOptions { hysteresis: false, balance: true }, &CutState::default());
+                level_of(&c.drawn.into_iter().collect(), probe, 5) != Some(0)
+            })
+            .expect("switch");
+        let mut state = CutState::default();
+        let mut last = None;
+        let mut changes = 0u64;
+        for step in 0..400u32 {
+            let h = switch * (1.0 - 0.1 * (std::f64::consts::TAU * f64::from(step) / 40.0).cos());
+            let c = select(&source, &pane(bricks(15.5, 10.5, h)), None, CutOptions::default(), &state);
+            let lvl = level_of(&c.drawn.iter().copied().collect(), probe, 5);
+            if last.is_some_and(|p| p != lvl) {
+                changes += 1;
+            }
+            last = Some(lvl);
+            state = c.state();
+        }
+        cav_validate::Measured::Error(changes as f64)
+    },
+}
+
+cav_validate::case! {
+    test: validation_lt2_start_isotropy,
+    name: "world.lt2_start_isotropy",
+    subsystem: "world",
+    slice: "S25",
+    reference: ClosedForm,
+    against: "LT-2 relative spread (max/min - 1) of Euclidean cut level start distance across 100 directions (control: cubes 0.75)",
+    unit: Relative,
+    tolerance: 0.15,
+    measure: {
+        let source = Solid { top: 9, percent: 25, wire: None };
+        let centre = 256.0;
+        let view = pane(bricks(centre, centre, centre));
+        let mut worst = 0.0f64;
+        for k in 1..=3u8 {
+            let mut rng = Rng::new(3);
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+            for _ in 0..100 {
+                let dir = rng.direction();
+                let mut t = 1.0;
+                let found = loop {
+                    let p = [centre + dir.x * t, centre + dir.y * t, centre + dir.z * t];
+                    let brick = ChunkKey::new(p[0].floor() as i64, p[1].floor() as i64, p[2].floor() as i64);
+                    let mut l = source.top;
+                    let level = loop {
+                        let key = ancestor(0, brick, l);
+                        if l == 0 || !view.exceeds(source.info(l, key).error, view.distance_squared(l, key), view.tau_milli) {
+                            break l;
+                        }
+                        l -= 1;
+                    };
+                    if level >= k {
+                        break t;
+                    }
+                    t *= 1.01;
+                };
+                lo = lo.min(found);
+                hi = hi.max(found);
+            }
+            worst = worst.max(hi / lo - 1.0);
+        }
+        cav_validate::Measured::Error(worst)
+    },
+}
