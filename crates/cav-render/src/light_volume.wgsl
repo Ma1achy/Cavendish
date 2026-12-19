@@ -36,7 +36,8 @@ struct Fill {
     caps: vec4<u32>,
     // For each colour: x the first root's node index, y how many roots.
     roots: array<vec4<u32>, 3>,
-    // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control).
+    // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control);
+    // z: 1 when `fast_partial_vis` is enabled (`AutoLightVolume` fast path).
     shadow: vec4<u32>,
     // The boxes of one level to fill, all in one dispatch (a dispatch of a box each costs a
     // dispatch's latency each, however few its cells).
@@ -710,7 +711,7 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     let t = cell & vec3<i32>(SIDE - 1);
     let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
     let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
-    if shadows_on && is_solid == 1u {
+    if fill.shadow.z == 1u && shadows_on && is_solid == 1u {
         atomicAdd(&stats[3], 1u);
         for (var f = 0u; f < 6u; f++) {
             textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(0.0, 0.0, 0.0, 1.0));

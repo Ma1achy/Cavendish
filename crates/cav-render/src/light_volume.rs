@@ -599,8 +599,9 @@ pub fn stack_depth(flat: &FlatLight) -> usize {
     (0..3)
         .map(|c| {
             let [first, count] = flat.roots[c];
-            let deepest = (first..first + count).map(|g| below(flat, g as usize)).max().unwrap_or(0);
-            (count as usize).saturating_sub(1) + deepest
+            // The shader (`cut` / `cut_root`) pushes one root at a time onto `stack`, so stack
+            // usage is bounded by the deepest single root subtree regardless of `count`.
+            (first..first + count).map(|g| below(flat, g as usize)).max().unwrap_or(0)
         })
         .max()
         .unwrap_or(0)

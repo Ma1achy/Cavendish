@@ -4745,8 +4745,8 @@ impl WorldGpu {
             };
             if complete {
                 // Temporarily lift interactive ray/time caps and RayCap probe/ceiling guards
-                // during blocking `complete` fills so emitter-rich towns drain in ~192 batches
-                // of 4,096 cells (~8 s) instead of 3,500+ serial wait_idle round-trips.
+                // during blocking `complete` fills so emitter-rich towns drain in ~384 batches
+                // of 2,048 cells instead of 3,500+ serial wait_idle round-trips.
                 active.volume.set_ray_cap(None);
                 active.volume.set_time_cap(None);
                 active.volume.set_guards(false);
