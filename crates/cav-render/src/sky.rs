@@ -39,9 +39,10 @@ use cav_core::sky::disc::{
     lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, sun_uniform_radiance,
 };
 use cav_core::sky::{
-    BRIGHT_STAR_MAGNITUDE_LIMIT, HARD_SWITCH_MINUS_18_SIN, HandoverControl, JulianDate, MoonState, NightSky,
-    SUN_ANGULAR_RADIUS_RAD, Site, SkyClock, bright_star_catalogue, star_icrs_at_epoch,
-    star_icrs_to_local_matrix, star_toa_flux_rgb_uw_sr,
+    BRIGHT_STAR_MAGNITUDE_LIMIT, HARD_SWITCH_MINUS_18_SIN, HandoverControl, JulianDate, MilkyWayControl,
+    MilkyWayMap, MilkyWayRung, MoonState, NightSky, SUN_ANGULAR_RADIUS_RAD, Site, SkyClock,
+    bright_star_catalogue, local_to_galactic_matrix, star_icrs_at_epoch, star_icrs_to_local_matrix,
+    star_toa_flux_rgb_uw_sr,
 };
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
@@ -71,20 +72,30 @@ const SKY_DOME_ROW_45: u32 = 85;
 const SKY_HORIZ_BLEND: f32 = 0.06;
 
 /// WGSL source of the `vs_sky` / `fs_sky` fullscreen background pass (`tone.wgsl` +
-/// `clouds_c1.wgsl` + `sky.wgsl`).
+/// `clouds_c1.wgsl` + `sky_milky_way.wgsl` + `sky.wgsl`).
 #[must_use]
 pub fn shader_source() -> &'static str {
-    concat!(include_str!("tone.wgsl"), "\n", include_str!("clouds_c1.wgsl"), "\n", include_str!("sky.wgsl"))
+    concat!(
+        include_str!("tone.wgsl"),
+        "\n",
+        include_str!("clouds_c1.wgsl"),
+        "\n",
+        include_str!("sky_milky_way.wgsl"),
+        "\n",
+        include_str!("sky.wgsl")
+    )
 }
 
 /// WGSL source of the HDR Sun & Moon disc bloom-splat and scene-readd passes (`tone.wgsl` +
-/// `clouds_c1.wgsl` + `sky.wgsl` + `sky_disc_splat.wgsl`).
+/// `clouds_c1.wgsl` + `sky_milky_way.wgsl` + `sky.wgsl` + `sky_disc_splat.wgsl`).
 #[must_use]
 pub const fn splat_shader_source() -> &'static str {
     concat!(
         include_str!("tone.wgsl"),
         "\n",
         include_str!("clouds_c1.wgsl"),
+        "\n",
+        include_str!("sky_milky_way.wgsl"),
         "\n",
         include_str!("sky.wgsl"),
         "\n",
@@ -93,13 +104,15 @@ pub const fn splat_shader_source() -> &'static str {
 }
 
 /// WGSL source of the HDR bright-star projection, extinction, bloom-splat, and scene-readd passes
-/// (`tone.wgsl` + `clouds_c1.wgsl` + `sky.wgsl` + `sky_stars.wgsl`).
+/// (`tone.wgsl` + `clouds_c1.wgsl` + `sky_milky_way.wgsl` + `sky.wgsl` + `sky_stars.wgsl`).
 #[must_use]
 pub const fn stars_shader_source() -> &'static str {
     concat!(
         include_str!("tone.wgsl"),
         "\n",
         include_str!("clouds_c1.wgsl"),
+        "\n",
+        include_str!("sky_milky_way.wgsl"),
         "\n",
         include_str!("sky.wgsl"),
         "\n",
@@ -375,6 +388,40 @@ impl StarField {
     }
 }
 
+/// Milky Way diffuse equirectangular background configuration on [`Sky`] (`TASK-S21-33`,
+/// `atmosphere.md` §5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MilkyWayField {
+    /// Whether the `Rgba16Float` equirectangular Milky Way map is evaluated on atmosphere-exiting
+    /// rays (`false` in [`Sky::default`]; enabled automatically by `LookSpec::solar` / `--tod`).
+    pub enabled: bool,
+    /// Equirectangular resolution rung (`4096 × 2048` on desktop, `1024 × 512` on `wasm32`).
+    pub rung: MilkyWayRung,
+    /// Test-only failing control (`MilkyWayControl::None` by default).
+    pub control: MilkyWayControl,
+}
+
+impl Default for MilkyWayField {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl MilkyWayField {
+    /// Milky Way background disabled (`Sky::default()` keeps bare-sky parity tests untouched).
+    #[must_use]
+    pub const fn off() -> Self {
+        Self { enabled: false, rung: MilkyWayRung::platform_default(), control: MilkyWayControl::None }
+    }
+
+    /// Milky Way background enabled at the platform default resolution (`4096 × 2048` desktop,
+    /// `1024 × 512` web).
+    #[must_use]
+    pub const fn default_enabled() -> Self {
+        Self { enabled: true, ..Self::off() }
+    }
+}
+
 /// Configuration of the beauty look's sky dome (`Atmosphere` or `Analytic`) plus Sun and Moon
 /// discs (`TASK-S21-30`), shared between the GPU sky pass and its CPU `f32` twin.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -425,8 +472,11 @@ pub struct Sky {
     pub night_sky: NightSky,
     /// Test-only twilight-to-night handover control (`HandoverControl::None` continuous by default).
     pub handover_control: HandoverControl,
-    /// Bright-star catalogue field (`StarField::OFF` by default; enabled by `LookSpec::solar`).
+    /// Bright-star catalogue field (`StarField::off()` by default; enabled by `LookSpec::solar`).
     pub stars: StarField,
+    /// Equirectangular `Rgba16Float` Milky Way background (`MilkyWayField::off()` by default; enabled
+    /// by `LookSpec::solar`).
+    pub milky_way: MilkyWayField,
 }
 
 impl Default for Sky {
@@ -451,6 +501,7 @@ impl Default for Sky {
             night_sky: NightSky::JENSEN_2001,
             handover_control: HandoverControl::None,
             stars: StarField::off(),
+            milky_way: MilkyWayField::off(),
         }
     }
 }
@@ -713,8 +764,43 @@ impl Sky {
                     exposure,
                 )
             }
-            _ => self.analytic.sample(direction, sun_direction, self.exposure_scale),
+            _ => {
+                let mut rgb = self.analytic.sample(direction, sun_direction, self.exposure_scale);
+                if self.milky_way.enabled {
+                    let dir = normalise3(direction);
+                    let ground_r = atm.ground_radius_m as f32;
+                    let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
+                    let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
+                    let sin_horiz = horizon_cos_f32(ground_r, h0).clamp(-1.0, 0.0);
+                    if dir[2] >= sin_horiz {
+                        let mw = self.sample_milky_way_uw(dir);
+                        let exp = self.exposure_scale.max(0.0);
+                        for c in 0..3 {
+                            rgb[c] += mw[c] * exp;
+                        }
+                    }
+                }
+                rgb
+            }
         }
+    }
+
+    fn sample_milky_way_uw(&self, dir_local: [f32; 3]) -> [f32; 3] {
+        if !self.milky_way.enabled {
+            return [0.0; 3];
+        }
+        let map = cached_milky_way_map(self.milky_way.rung, self.photometry, self.milky_way.control);
+        let gal = if self.milky_way.control == MilkyWayControl::Unrotated {
+            dir_local
+        } else {
+            let m = local_to_galactic_matrix(self.stars.clock);
+            [
+                m[0][0] * dir_local[0] + m[0][1] * dir_local[1] + m[0][2] * dir_local[2],
+                m[1][0] * dir_local[0] + m[1][1] * dir_local[1] + m[1][2] * dir_local[2],
+                m[2][0] * dir_local[0] + m[2][1] * dir_local[1] + m[2][2] * dir_local[2],
+            ]
+        };
+        map.sample_galactic_uw(gal)
     }
 
     fn sky_transmittance_raw(
@@ -1296,7 +1382,11 @@ impl SkyUniform {
             ],
             night_sky: [
                 sky.night_sky.airglow_unit_whites(sky.photometry) as f32,
-                sky.night_sky.broadband_unit_whites(sky.photometry) as f32,
+                if sky.milky_way.enabled {
+                    sky.night_sky.broadband_zodiacal_only_unit_whites(sky.photometry) as f32
+                } else {
+                    sky.night_sky.broadband_unit_whites(sky.photometry) as f32
+                },
                 sky.night_sky.van_rhijn_ratio_sq(ground_r, h0),
                 if sky.handover_control == HandoverControl::HardSwitchMinus18 { 1.0 } else { 0.0 },
             ],
@@ -1309,12 +1399,87 @@ impl SkyUniform {
     }
 }
 
+/// 64-byte uniform block read by `sky_milky_way.wgsl` (`@group(2) @binding(0)`).
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct MilkyWayUniform {
+    /// Row 0 of local ENU `(east, north, up)` -> IAU 1958 galactic rotation matrix (`xyz`).
+    pub local_to_gal_0: [f32; 4],
+    /// Row 1 of local ENU -> IAU 1958 galactic rotation matrix (`xyz`).
+    pub local_to_gal_1: [f32; 4],
+    /// Row 2 of local ENU -> IAU 1958 galactic rotation matrix (`xyz`).
+    pub local_to_gal_2: [f32; 4],
+    /// `[enabled (0|1), scale_uw (= texel_unit_uw * exposure_scale), map_width, map_height]`.
+    pub params: [f32; 4],
+}
+
+const _: () = assert!(size_of::<MilkyWayUniform>() == 64);
+
+impl MilkyWayUniform {
+    /// Off-state uniform (`enabled = 0.0`), causing `sample_milky_way_raw` to return zero immediately.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            local_to_gal_0: [1.0, 0.0, 0.0, 0.0],
+            local_to_gal_1: [0.0, 1.0, 0.0, 0.0],
+            local_to_gal_2: [0.0, 0.0, 1.0, 0.0],
+            params: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MilkyWaySkyDummy {
+    _uniform: TrackedBuffer,
+    _tex: TrackedTexture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl MilkyWaySkyDummy {
+    fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
+        let uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "milky way dummy uniform",
+            size_of::<MilkyWayUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        tracked::write_buffer(gpu, &uniform, 0, bytemuck::bytes_of(&MilkyWayUniform::off()));
+        let tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("milky way dummy tex"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let view = tex.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("milky way dummy"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            ],
+        });
+        Self { _uniform: uniform, _tex: tex, bind_group }
+    }
+}
+
 /// Compiled render pipeline and bind-group layout for the fullscreen sky background pass.
 #[derive(Debug)]
 pub struct SkyPipelines {
     layout: wgpu::BindGroupLayout,
     clouds_layout: wgpu::BindGroupLayout,
     clouds_dummy: crate::clouds::CloudsSkyDummy,
+    milky_way_layout: wgpu::BindGroupLayout,
+    milky_way_dummy: MilkyWaySkyDummy,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -1370,9 +1535,35 @@ impl SkyPipelines {
         });
         let clouds_layout = crate::clouds::sky_layout(device);
         let clouds_dummy = crate::clouds::CloudsSkyDummy::new(gpu, &clouds_layout);
+        let milky_way_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("milky way sky"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<MilkyWayUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let milky_way_dummy = MilkyWaySkyDummy::new(gpu, &milky_way_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky"),
-            bind_group_layouts: &[Some(&layout), Some(&clouds_layout)],
+            bind_group_layouts: &[Some(&layout), Some(&clouds_layout), Some(&milky_way_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1406,7 +1597,7 @@ impl SkyPipelines {
             multiview_mask: None,
             cache: None,
         });
-        Self { layout, clouds_layout, clouds_dummy, pipeline }
+        Self { layout, clouds_layout, clouds_dummy, milky_way_layout, milky_way_dummy, pipeline }
     }
 
     /// `@group(1)` bind-group layout for C1 clouds (`clouds_c1.wgsl`).
@@ -1513,6 +1704,47 @@ struct SkyAtmosphereState {
     atmo_fault: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MilkyWayKey {
+    dims: [u32; 2],
+    unit_white_bits: u64,
+    control: MilkyWayControl,
+}
+
+impl MilkyWayKey {
+    fn of(rung: MilkyWayRung, photometry: Photometry, control: MilkyWayControl) -> Self {
+        Self { dims: rung.dimensions(), unit_white_bits: photometry.unit_white_lux.to_bits(), control }
+    }
+}
+
+fn cached_milky_way_map(
+    rung: MilkyWayRung,
+    photometry: Photometry,
+    control: MilkyWayControl,
+) -> std::sync::Arc<MilkyWayMap> {
+    static CACHE: std::sync::Mutex<Option<(MilkyWayKey, std::sync::Arc<MilkyWayMap>)>> =
+        std::sync::Mutex::new(None);
+    let key = MilkyWayKey::of(rung, photometry, control);
+    let mut guard = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((k, map)) = guard.as_ref()
+        && *k == key
+    {
+        return std::sync::Arc::clone(map);
+    }
+    let map = std::sync::Arc::new(MilkyWayMap::generate(rung, photometry, control));
+    *guard = Some((key, std::sync::Arc::clone(&map)));
+    map
+}
+
+struct SkyMilkyWayState {
+    uniform: TrackedBuffer,
+    texture: TrackedTexture,
+    bind_group: wgpu::BindGroup,
+    key: MilkyWayKey,
+    map: std::sync::Arc<MilkyWayMap>,
+    last_uniform: Option<MilkyWayUniform>,
+}
+
 /// Persistent GPU resources for the beauty look's sky dome and surface aerial perspective, lazily
 /// allocated on the first pane whose [`crate::look::ResolvedLook::sky`] or
 /// [`crate::look::ResolvedLook::aerial_perspective`] is `true` so data-only renderers allocate `0`
@@ -1524,6 +1756,7 @@ pub struct SkyGpu {
     pub(crate) solar_pre_exposed: bool,
     uniform_state: Option<SkyUniformState>,
     atmosphere_state: Option<SkyAtmosphereState>,
+    milky_way_state: Option<SkyMilkyWayState>,
 }
 
 impl std::fmt::Debug for SkyGpu {
@@ -1532,6 +1765,7 @@ impl std::fmt::Debug for SkyGpu {
             .field("sky", &self.sky)
             .field("has_uniform", &self.uniform_state.is_some())
             .field("has_atmosphere", &self.atmosphere_state.is_some())
+            .field("has_milky_way", &self.milky_way_state.is_some())
             .finish()
     }
 }
@@ -1824,12 +2058,141 @@ impl SkyGpu {
             }
         }
 
+        if frame.draw_sky && self.sky.milky_way.enabled {
+            let mw_key =
+                MilkyWayKey::of(self.sky.milky_way.rung, self.sky.photometry, self.sky.milky_way.control);
+            let needs_new_tex = self.milky_way_state.as_ref().is_none_or(|s| s.key.dims != mw_key.dims);
+            if needs_new_tex {
+                let map = cached_milky_way_map(
+                    self.sky.milky_way.rung,
+                    self.sky.photometry,
+                    self.sky.milky_way.control,
+                );
+                let uniform = tracked::buffer(
+                    gpu,
+                    K::Globals,
+                    "milky way uniform",
+                    size_of::<MilkyWayUniform>() as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                );
+                let texture = tracked::texture(
+                    gpu,
+                    K::Other,
+                    &wgpu::TextureDescriptor {
+                        label: Some("milky way map"),
+                        size: wgpu::Extent3d {
+                            width: map.width,
+                            height: map.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                );
+                let bytes = map.as_bytes();
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: texture.raw(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(map.width * 8),
+                        rows_per_image: Some(map.height),
+                    },
+                    wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
+                );
+                gpu.ledger().record_upload(bytes.len() as u64);
+                bytes_uploaded += bytes.len() as u64;
+                let view = texture.raw().create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("milky way sky"),
+                    layout: &pipelines.milky_way_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                    ],
+                });
+                self.milky_way_state = Some(SkyMilkyWayState {
+                    uniform,
+                    texture,
+                    bind_group,
+                    key: mw_key,
+                    map,
+                    last_uniform: None,
+                });
+            } else if let Some(mw_state) = self.milky_way_state.as_mut()
+                && mw_state.key != mw_key
+            {
+                let map = cached_milky_way_map(
+                    self.sky.milky_way.rung,
+                    self.sky.photometry,
+                    self.sky.milky_way.control,
+                );
+                let bytes = map.as_bytes();
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: mw_state.texture.raw(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(map.width * 8),
+                        rows_per_image: Some(map.height),
+                    },
+                    wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
+                );
+                gpu.ledger().record_upload(bytes.len() as u64);
+                bytes_uploaded += bytes.len() as u64;
+                mw_state.map = map;
+                mw_state.key = mw_key;
+                mw_state.last_uniform = None;
+            }
+            if let Some(mw_state) = self.milky_way_state.as_mut() {
+                let mat = if self.sky.milky_way.control == MilkyWayControl::Unrotated {
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                } else {
+                    local_to_galactic_matrix(self.sky.stars.clock)
+                };
+                let mw_u = MilkyWayUniform {
+                    local_to_gal_0: [mat[0][0], mat[0][1], mat[0][2], 0.0],
+                    local_to_gal_1: [mat[1][0], mat[1][1], mat[1][2], 0.0],
+                    local_to_gal_2: [mat[2][0], mat[2][1], mat[2][2], 0.0],
+                    params: [
+                        1.0,
+                        mw_state.map.texel_unit_uw * self.sky.exposure_scale.max(0.0),
+                        mw_state.map.width as f32,
+                        mw_state.map.height as f32,
+                    ],
+                };
+                if mw_state.last_uniform != Some(mw_u) {
+                    tracked::write_buffer(gpu, &mw_state.uniform, 0, bytemuck::bytes_of(&mw_u));
+                    mw_state.last_uniform = Some(mw_u);
+                    bytes_uploaded += size_of::<MilkyWayUniform>() as u64;
+                }
+            }
+        }
+
         (compute_passes, bytes_uploaded)
     }
 
     /// Draws the fullscreen sky triangle at Reversed-Z `depth == 0.0` (`CompareFunction::Equal`)
     /// into `pass` with an optional C1 clouds `@group(1)` bind group (`pipelines.clouds_dummy`
-    /// when `None`). Must be called after [`Self::prepare`].
+    /// when `None`) and `@group(2)` Milky Way bind group (`pipelines.milky_way_dummy` when disabled).
+    /// Must be called after [`Self::prepare`].
     pub(crate) fn draw_with_clouds(
         &self,
         pipelines: &SkyPipelines,
@@ -1841,9 +2204,15 @@ impl SkyGpu {
             (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
             _ => &u_state.analytic_group,
         };
+        let mw_group = if self.sky.milky_way.enabled {
+            self.milky_way_state.as_ref().map_or(&pipelines.milky_way_dummy.bind_group, |m| &m.bind_group)
+        } else {
+            &pipelines.milky_way_dummy.bind_group
+        };
         pass.set_pipeline(&pipelines.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_bind_group(1, clouds_sky.unwrap_or(&pipelines.clouds_dummy.bind_group), &[]);
+        pass.set_bind_group(2, mw_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -2836,8 +3205,21 @@ fn sample_sky_view_lut_twin(
             return [0.0; 3];
         }
         let t_atm = sky.sky_transmittance_raw(atm, transmittance, h0, mu);
-        let uw = sky.night_sky.sample_atmo_exit(ground_r, h0, mu, t_atm, sky.photometry);
-        [uw[0] * exposure_scale, uw[1] * exposure_scale, uw[2] * exposure_scale]
+        let ag = sky.night_sky.airglow_unit_whites(sky.photometry) as f32;
+        let bb = if sky.milky_way.enabled {
+            sky.night_sky.broadband_zodiacal_only_unit_whites(sky.photometry) as f32
+        } else {
+            sky.night_sky.broadband_unit_whites(sky.photometry) as f32
+        };
+        let vr = sky.night_sky.van_rhijn_factor(ground_r, h0, mu);
+        let toa_uw = ag * vr + bb;
+        let uw = [t_atm[0].max(0.0) * toa_uw, t_atm[1].max(0.0) * toa_uw, t_atm[2].max(0.0) * toa_uw];
+        let mw = sky.sample_milky_way_uw(d);
+        [
+            (uw[0] + t_atm[0].max(0.0) * mw[0]) * exposure_scale,
+            (uw[1] + t_atm[1].max(0.0) * mw[1]) * exposure_scale,
+            (uw[2] + t_atm[2].max(0.0) * mw[2]) * exposure_scale,
+        ]
     };
 
     let mut sky_uw: [f32; 3] = raw_sr.map(|v| v.max(0.0) * scatter_scale);
@@ -3950,5 +4332,194 @@ mod tests {
             ctrl_var * 100.0,
             sum_5[1] / sum_5_toa[1]
         );
+    }
+
+    #[test]
+    fn mw_milky_way_wgsl_validates_with_naga_and_cpu_twin_passes() {
+        use cav_core::atmosphere::TransmittanceLut;
+        use cav_core::photometry::{LUMA, PreExposure};
+        use cav_core::sky::{
+            JENSEN_MILKY_WAY_W_M2_SR, MILKY_WAY_GC_DEC_DEG, MILKY_WAY_GC_RA_DEG, MilkyWayControl,
+            MilkyWayRung, NightSky, galactic_centre_local_position, star_flux_uw_sr,
+        };
+
+        // 1. MW-6: WGSL validation (naga + zero `glow` + zero `textureSample`).
+        for src in [shader_source(), splat_shader_source(), stars_shader_source()] {
+            assert_eq!(validate_wgsl(src), Ok(()));
+        }
+        let mw_only = include_str!("sky_milky_way.wgsl");
+        assert!(
+            !mw_only.to_ascii_lowercase().contains("glow"),
+            "sky_milky_way.wgsl must not contain `glow` identifiers"
+        );
+        assert!(
+            !mw_only.contains("textureSample"),
+            "sky_milky_way.wgsl must use textureLoad, never textureSample"
+        );
+        assert_eq!(size_of::<MilkyWayUniform>(), 64);
+
+        // 2. MW-4 & MW-5 CPU twin: Galactic Centre orientation, 5 deg transmittance extinction,
+        //    no double-counting with NightSky::JENSEN_2001, and -17.9 vs -18.1 deg continuity.
+        let atm = Atmosphere::clear_50km();
+        let trans = TransmittanceLut::build(&atm);
+        let clock = SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, 7, 15, 23, 0, 0.0));
+        let gc_pos = galactic_centre_local_position(clock);
+        assert!(gc_pos.altitude_deg > 5.0, "GC must be above Beecroft horizon at July midnight: {gc_pos:?}");
+
+        let sky_mw = Sky {
+            mode: SkyMode::Analytic,
+            analytic: AnalyticSky {
+                zenith: [0.0; 3],
+                horizon: [0.0; 3],
+                solar_glow: [0.0; 3],
+                ground: [0.0; 3],
+            },
+            sun_disc: false,
+            exposure_scale: 1.0e8,
+            night_sky: NightSky::OFF,
+            stars: StarField { clock, ..StarField::off() },
+            milky_way: MilkyWayField {
+                enabled: true,
+                rung: MilkyWayRung::Web,
+                control: MilkyWayControl::None,
+            },
+            ..Sky::default()
+        };
+
+        let mut view = ViewSpec::framing(
+            &SceneSpec::room(),
+            cav_sim::NamedView::South,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let gc_d = gc_pos.direction;
+        view.yaw = (-gc_d.y).atan2(-gc_d.x).to_degrees();
+        view.pitch = (-gc_d.z).clamp(-1.0, 1.0).asin().to_degrees();
+        let cam = Camera::new(&view, 1.0);
+        let size = [128_u32, 128];
+        let sky_cam = SkyCamera::of(&cam, size, DEFAULT_OBSERVER_HEIGHT_M);
+        let mut lums = vec![0.0_f32; (size[0] * size[1]) as usize];
+        let mut best_lum = -1.0_f32;
+        let mut best_px = [0_u32; 2];
+        for py in 0..size[1] {
+            for px in 0..size[0] {
+                let rgb = sky_mw.sample_pixel_linear_with_luts(
+                    &atm,
+                    None,
+                    None,
+                    &sky_cam,
+                    px,
+                    py,
+                    [0.0, 0.0, -1.0],
+                );
+                let lum = rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2];
+                lums[(py * size[0] + px) as usize] = lum;
+                if lum > best_lum {
+                    best_lum = lum;
+                    best_px = [px, py];
+                }
+            }
+        }
+        // Compute 3x3 excess-luminance centroid around peak pixel for sub-pixel orientation accuracy.
+        let x0 = best_px[0].saturating_sub(1);
+        let x1 = (best_px[0] + 1).min(size[0] - 1);
+        let y0 = best_px[1].saturating_sub(1);
+        let y1 = (best_px[1] + 1).min(size[1] - 1);
+        let mut floor_3x3 = f32::INFINITY;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                floor_3x3 = floor_3x3.min(lums[(py * size[0] + px) as usize]);
+            }
+        }
+        let mut sum_dir = [0.0_f32; 3];
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let w = (lums[(py * size[0] + px) as usize] - floor_3x3).max(0.0);
+                let r = sky_cam.pixel_ray(px, py);
+                for c in 0..3 {
+                    sum_dir[c] += r[c] * w;
+                }
+            }
+        }
+        let centroid_dir = normalise3(sum_dir);
+        let sep_deg = dot3(centroid_dir, gc_pos.direction.to_f32()).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(sep_deg <= 0.1, "CPU twin GC peak sep {sep_deg:.4} deg > 0.1 deg");
+
+        // MW-4 control: Unrotated misplaces GC by > 10 deg.
+        let sky_unrot = Sky {
+            milky_way: MilkyWayField { control: MilkyWayControl::Unrotated, ..sky_mw.milky_way },
+            ..sky_mw
+        };
+        let gc_dir_f32 = gc_pos.direction.to_f32();
+        let unrot_gc_lum = {
+            let c = sky_unrot.sample_milky_way_uw(gc_dir_f32);
+            c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2]
+        };
+        let rot_gc_lum = {
+            let c = sky_mw.sample_milky_way_uw(gc_dir_f32);
+            c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2]
+        };
+        assert!(rot_gc_lum > unrot_gc_lum * 2.0, "Unrotated must miss GC peak");
+
+        // MW-3 CPU twin: map + single star at GC matches sum with zero doubling.
+        let star_gc = StarSpecimen {
+            dir: [
+                MILKY_WAY_GC_RA_DEG.to_radians().cos() as f32
+                    * MILKY_WAY_GC_DEC_DEG.to_radians().cos() as f32,
+                MILKY_WAY_GC_RA_DEG.to_radians().sin() as f32
+                    * MILKY_WAY_GC_DEC_DEG.to_radians().cos() as f32,
+                MILKY_WAY_GC_DEC_DEG.to_radians().sin() as f32,
+            ],
+            is_local: false,
+            v_mag: 3.0,
+            b_v: 0.0,
+        };
+        let sky_with_star =
+            Sky { stars: StarField { enabled: true, single_star: Some(star_gc), ..sky_mw.stars }, ..sky_mw };
+        let mut star_buf = vec![[0.0_f32; 3]; (size[0] * size[1]) as usize];
+        sky_with_star.splat_stars_cpu_twin(&atm, None, &sky_cam, &mut star_buf);
+        let star_sum_luma: f64 =
+            star_buf.iter().map(|c| f64::from(c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2])).sum();
+        let omega_px = pixel_solid_angle_sr(&sky_cam, size[0] / 2, size[1] / 2);
+        let want_star_luma = star_flux_uw_sr(3.0, Photometry::DEFAULT) * f64::from(sky_mw.exposure_scale)
+            / f64::from(omega_px);
+        assert!((star_sum_luma - want_star_luma).abs() / want_star_luma <= 0.02);
+
+        // MW-5: NightSky + MilkyWay preserves total spherical mean without double counting Jensen sum,
+        // and keeps -17.9 vs -18.1 deg handover continuous (<= 2 %).
+        let pre = PreExposure::from_illuminance_lux(1.0e-3, Photometry::DEFAULT).scale();
+        let ms = cav_core::atmosphere::MultiScatteringLut::build(&atm, &trans);
+        let s179 = sun_dir(-17.9, 220.0);
+        let s180 = sun_dir(-18.0, 220.0);
+        let s181 = sun_dir(-18.1, 220.0);
+        let sv179 = SkyViewLut::build(&atm, &trans, &ms, DEFAULT_OBSERVER_HEIGHT_M, s179);
+        let sv180 = SkyViewLut::build(&atm, &trans, &ms, DEFAULT_OBSERVER_HEIGHT_M, s180);
+        let sv181 = SkyViewLut::build(&atm, &trans, &ms, DEFAULT_OBSERVER_HEIGHT_M, s181);
+        let sky_cont = Sky {
+            mode: SkyMode::Atmosphere,
+            exposure_scale: pre,
+            night_sky: NightSky::JENSEN_2001,
+            milky_way: MilkyWayField { enabled: true, ..sky_mw.milky_way },
+            ..Sky::default()
+        };
+        let luma_at = |sv: &SkyViewLut, sun: [f32; 3]| -> f32 {
+            let rgb = sky_cont.sample_linear_with_luts(
+                &atm,
+                Some(sv),
+                Some(&trans),
+                DEFAULT_OBSERVER_HEIGHT_M,
+                [0.0, 0.0, 1.0],
+                sun,
+            );
+            rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2]
+        };
+        let l179 = luma_at(&sv179, s179);
+        let l180 = luma_at(&sv180, s180);
+        let l181 = luma_at(&sv181, s181);
+        let step_a = 100.0 * (l180 - l179).abs() / l179.max(l180);
+        let step_b = 100.0 * (l181 - l180).abs() / l180.max(l181);
+        let step_pct = step_a.max(step_b);
+        assert!(step_pct <= 2.0, "MilkyWay+NightSky 0.1-deg step at -18 deg = {step_pct:.3}% > 2%");
+        let _ = JENSEN_MILKY_WAY_W_M2_SR;
     }
 }

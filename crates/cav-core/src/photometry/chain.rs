@@ -58,6 +58,31 @@ pub fn f16_from_bits(bits: u16) -> f32 {
     }
 }
 
+/// Encodes an `f32` to its IEEE-754 binary16 (`Rgba16Float`) 16-bit pattern (round-to-nearest-even
+/// via [`f16_round`]).
+#[must_use]
+pub fn f16_to_bits(x: f32) -> u16 {
+    let r = f16_round(x);
+    let sign = if r.is_sign_negative() { 0x8000_u16 } else { 0_u16 };
+    if r.is_nan() {
+        return sign | 0x7e00;
+    }
+    if r.is_infinite() {
+        return sign | 0x7c00;
+    }
+    let a = r.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if a < super::F16_SMALLEST_NORMAL {
+        return sign | ((a * 16_777_216.0).round_ties_even() as u16);
+    }
+    let bits = a.to_bits();
+    let exp16 = ((((bits >> 23) & 0xff) as i32) - 127 + 15) as u16;
+    let frac16 = ((bits >> 13) & 0x3ff) as u16;
+    sign | (exp16 << 10) | frac16
+}
+
 /// The Khronos PBR Neutral tone curve on a linear colour: identity less 0.04 above a toe, a
 /// shoulder from 0.76 that tends to 1 and desaturates. Strictly increasing in each channel's peak,
 /// hue kept. Negative input is held at 0.

@@ -46,6 +46,9 @@ pub const JENSEN_ZODIACAL_W_M2_SR: f64 = 1.2e-7;
 pub const JENSEN_INTEGRATED_STARLIGHT_W_M2_SR: f64 = 3.0e-8;
 /// Jensen (2001) §6 diffuse galactic light radiance, `W / (m² · sr)` (`1.0 × 10⁻⁸`).
 pub const JENSEN_GALACTIC_LIGHT_W_M2_SR: f64 = 1.0e-8;
+/// Jensen (2001) §6 combined unresolved integrated starlight plus diffuse galactic light radiance,
+/// `W / (m² · sr)` (`3.0 × 10⁻⁸ + 1.0 × 10⁻⁸ = 4.0 × 10⁻⁸`, `atmosphere.md` §5.3).
+pub const JENSEN_MILKY_WAY_W_M2_SR: f64 = JENSEN_INTEGRATED_STARLIGHT_W_M2_SR + JENSEN_GALACTIC_LIGHT_W_M2_SR;
 /// Nominal mesospheric airglow emission shell altitude above ground, metres (`90 km`; Jensen 2001
 /// §6 notes 80–110 km).
 pub const JENSEN_AIRGLOW_LAYER_HEIGHT_M: f64 = 90_000.0;
@@ -129,6 +132,13 @@ impl NightSky {
         sum * BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W
     }
 
+    /// Zodiacal-only broadband TOA luminance (`cd / m²`) used when the spatial Milky Way map
+    /// supplies `integrated_starlight + galactic_light` (`TASK-S21-33`).
+    #[must_use]
+    pub fn broadband_zodiacal_only_cd_m2(self) -> f64 {
+        self.zodiacal_w_m2_sr.max(0.0) * BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W
+    }
+
     /// Total top-of-atmosphere zenith luminance sum of all four Jensen components, `cd / m²`.
     #[must_use]
     pub fn toa_zenith_cd_m2(self) -> f64 {
@@ -145,6 +155,13 @@ impl NightSky {
     #[must_use]
     pub fn broadband_unit_whites(self, photometry: Photometry) -> f64 {
         photometry.from_cd_m2(self.broadband_cd_m2())
+    }
+
+    /// Zodiacal-only broadband radiance in beauty-look unit whites when the spatial Milky Way map
+    /// supplies `integrated_starlight + galactic_light`.
+    #[must_use]
+    pub fn broadband_zodiacal_only_unit_whites(self, photometry: Photometry) -> f64 {
+        photometry.from_cd_m2(self.broadband_zodiacal_only_cd_m2())
     }
 
     /// Total TOA zenith radiance in beauty-look unit whites.

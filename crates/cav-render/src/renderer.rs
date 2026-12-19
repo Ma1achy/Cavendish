@@ -1557,6 +1557,7 @@ impl Renderer {
                 sg.sky.moon.enabled = false;
             }
             sg.sky.stars.enabled = true;
+            sg.sky.milky_way.enabled = true;
         } else {
             world.set_pre_exposure(1.0);
             let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
