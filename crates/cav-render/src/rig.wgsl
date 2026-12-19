@@ -142,24 +142,41 @@ fn rig_vc_smooth_noise3(world_pos: vec3<f32>, cell_m: f32, period: u32, seed: u3
     return mix(y0, y1, u.z);
 }
 
+const RIG_VC_TAU_256: f32 = 0.024543693;
+
 // Smooth Cube World-style per-vertex gradient matching `voxel_colour.wgsl::vc_gradient_tint` so
-// articulated trees (`BodySpec::tree`) blend seamlessly with `Layer::Forest` and terrain.
-fn rig_vc_gradient_tint(world_pos: vec3<f32>, normal_z: f32, crown_xi: f32) -> vec3<f32> {
-    let n_warm = rig_vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
-    let n_hue = rig_vc_smooth_noise3(world_pos, 32.0, 8u, 0x327B23C6u) * 2.0 - 1.0;
-    let n_detail = rig_vc_smooth_noise3(world_pos, 8.0, 32u, 0x5E2D8A19u) * 2.0 - 1.0;
-    let elev = world_pos.z / (18.0 + abs(world_pos.z));
+// articulated trees (`BodySpec::tree`) blend seamlessly with `Layer::Forest` and terrain, plus
+// continuous canopy-depth / height shading (sunlit warm-green crown fading smoothly to deeper
+// cool emerald/forest green on the undersides and lower interior).
+fn rig_vc_gradient_tint(world_pos: vec3<f32>, normal_z: f32, crown_xi: f32, is_foliage: bool) -> vec3<f32> {
+    let p_xy = world_pos.xy - 256.0 * floor(world_pos.xy / 256.0);
+    let n_macro_a = rig_vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
+    let n_macro_b = rig_vc_smooth_noise3(world_pos, 64.0, 4u, 0x327B23C6u) * 2.0 - 1.0;
+    let wave_a = sin((p_xy.x * 7.0 + p_xy.y * 5.0) * RIG_VC_TAU_256 + world_pos.z * 0.14 + 1.5 * n_macro_a);
+    let wave_b = cos((-p_xy.x * 4.0 + p_xy.y * 7.0) * RIG_VC_TAU_256 + world_pos.z * 0.10 + 1.3 * n_macro_b);
+    let warm_sweep = clamp(0.68 * wave_a + 0.50 * n_macro_a, -1.0, 1.0);
+    let cool_emerald = clamp(0.62 * wave_b + 0.45 * n_macro_b, -1.0, 1.0);
+    let elev = world_pos.z / (16.0 + abs(world_pos.z));
     let top_sun = max(normal_z, 0.0);
     let under_cool = max(-normal_z, 0.0);
 
-    let tint = vec3<f32>(1.0)
-        + n_warm * vec3<f32>(0.095, 0.055, -0.075)
-        + n_hue * vec3<f32>(-0.040, 0.045, 0.030)
-        + n_detail * vec3<f32>(0.055, 0.060, 0.040)
-        + elev * vec3<f32>(0.045, 0.025, -0.020)
-        + top_sun * vec3<f32>(0.035, 0.030, -0.015)
-        + under_cool * vec3<f32>(-0.045, -0.020, 0.030)
-        + crown_xi * vec3<f32>(0.055, 0.065, -0.015);
+    var tint = vec3<f32>(1.0)
+        + warm_sweep * vec3<f32>(0.115, 0.075, -0.095)
+        + cool_emerald * vec3<f32>(-0.055, 0.055, 0.045)
+        + n_macro_a * vec3<f32>(0.015, 0.018, 0.010)
+        + elev * vec3<f32>(0.075, 0.040, -0.035)
+        + top_sun * vec3<f32>(0.055, 0.045, -0.025)
+        + under_cool * vec3<f32>(-0.065, -0.025, 0.045)
+        + crown_xi * vec3<f32>(0.085, 0.105, -0.030);
+    if is_foliage {
+        let sun_depth = clamp(crown_xi * 0.72 + (normal_z * 0.5 + 0.5) * 0.28, 0.0, 1.0);
+        let canopy_ramp = mix(
+            vec3<f32>(0.84, 0.93, 0.98),
+            vec3<f32>(1.10, 1.12, 0.92),
+            smoothstep(0.05, 0.95, sun_depth),
+        );
+        tint = tint * canopy_ramp;
+    }
     return clamp(tint, vec3<f32>(0.76), vec3<f32>(1.24));
 }
 
@@ -170,7 +187,7 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_
         return vec3<f32>(0.0);
     }
     let mode = sb & 7u;
-    let weight = f32((sb >> 3u) & 31u) / 31.0;
+    let weight = f32((sb >> 3u) & 15u) / 15.0;
     if (mode == 0u) || (weight <= 0.0) {
         return vec3<f32>(0.0);
     }
@@ -259,8 +276,9 @@ fn vs_rig(
     var vertex_tint = vec3<f32>(1.0);
     if (rig_wind.origin_mod.w >= 0.5) && (g.eye_lit.w >= 0.5) && ((inst_mesh_flags & FLAG_SELECTED) == 0u) {
         let world_pos = rest_rel + rig_wind.origin_mod.xyz;
-        let crown_xi = select(0.0, clamp((rest_rel.z - root_z_rel) / 10.0, 0.0, 1.0), bone_h > 0.0);
-        vertex_tint = rig_vc_gradient_tint(world_pos, world_n.z, crown_xi);
+        let is_foliage = (q.coords.w & 7u) == 1u;
+        let crown_xi = select(0.0, clamp((rest_rel.z - root_z_rel) / 9.0, 0.0, 1.0), bone_h > 0.0);
+        vertex_tint = rig_vc_gradient_tint(world_pos, world_n.z, crown_xi, is_foliage);
     }
 
     var out: RigOut;
