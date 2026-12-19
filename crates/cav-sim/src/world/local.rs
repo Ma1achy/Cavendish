@@ -376,6 +376,7 @@ fn build_polys(nodes: &[Summary], order: usize, line: [f64; 2], middle: f64) -> 
 /// tiling across node blocks on [`crate::read::threads`] threads and summing blocks in order.
 fn sample_polys(polys: &[(f64, VerticalLinePoly)], points: &[f64], middle: f64, half: f64) -> Vec<f64> {
     let zs: Vec<f64> = points.iter().map(|&t| middle + half * t).collect();
+    let gaps: Vec<f64> = zs.iter().map(|&z| middle - z).collect();
     let eval_block = |block: &[(f64, VerticalLinePoly)]| -> Vec<f64> {
         let mut sum = vec![0.0; zs.len()];
         let chunks = zs.len() / 4;
@@ -383,14 +384,17 @@ fn sample_polys(polys: &[(f64, VerticalLinePoly)], points: &[f64], middle: f64, 
         for &(cz, ref poly) in block {
             for c in 0..chunks {
                 let j = c * 4;
-                let v = poly.eval_4([zs[j] - cz, zs[j + 1] - cz, zs[j + 2] - cz, zs[j + 3] - cz]);
+                let v = poly.eval_4(
+                    [zs[j] - cz, zs[j + 1] - cz, zs[j + 2] - cz, zs[j + 3] - cz],
+                    [gaps[j], gaps[j + 1], gaps[j + 2], gaps[j + 3]],
+                );
                 sum[j] += v[0];
                 sum[j + 1] += v[1];
                 sum[j + 2] += v[2];
                 sum[j + 3] += v[3];
             }
             for j in rem..zs.len() {
-                sum[j] += poly.eval_1(zs[j] - cz);
+                sum[j] += poly.eval_1(zs[j] - cz, gaps[j]);
             }
         }
         sum

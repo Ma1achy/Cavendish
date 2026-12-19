@@ -2198,10 +2198,14 @@ fn ledger_read(
                         (horiz_sq[3] + dz[3] * dz[3]).sqrt(),
                     ];
                     if z1 == 0.0
-                        || dist[0] <= reach[0]
-                        || dist[1] <= reach[1]
-                        || dist[2] <= reach[2]
-                        || dist[3] <= reach[3]
+                        || !(dist[0] > reach[0])
+                        || reach[0] * (1.0 / dist[0]) >= 0.9
+                        || !(dist[1] > reach[1])
+                        || reach[1] * (1.0 / dist[1]) >= 0.9
+                        || !(dist[2] > reach[2])
+                        || reach[2] * (1.0 / dist[2]) >= 0.9
+                        || !(dist[3] > reach[3])
+                        || reach[3] * (1.0 / dist[3]) >= 0.9
                     {
                         for k in 0..4 {
                             lane[k] += w * if cap_by_value {

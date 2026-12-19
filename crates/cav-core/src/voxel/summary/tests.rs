@@ -828,9 +828,10 @@ fn vertical_line_poly_matches_difference_to_across_all_orders() {
     let across = [8.5, -6.2];
     let below = 4.2;
     let aboves = [0.5, 2.1, 7.8, -1.3];
+    let gaps = [below - aboves[0], below - aboves[1], below - aboves[2], below - aboves[3]];
     for order in 0..=5 {
         let poly = summary.vertical_line_poly(order, across, below);
-        let got = poly.eval_4(aboves);
+        let got = poly.eval_4(aboves, gaps);
         for (i, &above) in aboves.iter().enumerate() {
             let want = summary.difference_to(order, across, below, above, below - above);
             let scale = want.abs().max(1e-30);
@@ -840,6 +841,7 @@ fn vertical_line_poly_matches_difference_to_across_all_orders() {
                 got[i],
                 (got[i] - want).abs()
             );
+            assert_eq!(poly.eval_1(above, gaps[i]).to_bits(), got[i].to_bits());
         }
     }
 }

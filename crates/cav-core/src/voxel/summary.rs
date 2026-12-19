@@ -592,6 +592,7 @@ impl Summary {
             horiz,
             below,
             b,
+            inv_b,
             inv_b2,
             mass: self.mass,
             f_xy,
@@ -811,6 +812,7 @@ pub struct VerticalLinePoly {
     horiz: f64,
     below: f64,
     b: f64,
+    inv_b: f64,
     inv_b2: f64,
     mass: f64,
     f_xy: f64,
@@ -823,13 +825,12 @@ pub struct VerticalLinePoly {
 }
 
 impl VerticalLinePoly {
-    /// Evaluates `(V(z_m + gap_inv) − V(z_m))/G` at 4 `above` heights `[f64; 4]` simultaneously,
-    /// where `above[i] = z[i] - centre.z` and `gap[i] = below - above[i] = z_m - z[i]`.
+    /// Evaluates `(V(z) − V(z_m))/G` at 4 `above` heights `[f64; 4]` simultaneously, where
+    /// `above[i] = z[i] − centre.z` and `gap[i] = z_m − z[i]` (passed directly to avoid
+    /// cancellation when `|centre.z| ≫ |z[i] − z_m|`).
     #[inline]
     #[must_use]
-    pub fn eval_4(&self, above: [f64; 4]) -> [f64; 4] {
-        let gap =
-            [self.below - above[0], self.below - above[1], self.below - above[2], self.below - above[3]];
+    pub fn eval_4(&self, above: [f64; 4], gap: [f64; 4]) -> [f64; 4] {
         let a2 = [
             self.horiz + above[0] * above[0],
             self.horiz + above[1] * above[1],
@@ -841,18 +842,18 @@ impl VerticalLinePoly {
         let inv_a2 = [inv_a[0] * inv_a[0], inv_a[1] * inv_a[1], inv_a[2] * inv_a[2], inv_a[3] * inv_a[3]];
         let b = self.b;
         let k1 = [
-            gap[0] * (self.below + above[0]) / (a[0] * b * (a[0] + b)),
-            gap[1] * (self.below + above[1]) / (a[1] * b * (a[1] + b)),
-            gap[2] * (self.below + above[2]) / (a[2] * b * (a[2] + b)),
-            gap[3] * (self.below + above[3]) / (a[3] * b * (a[3] + b)),
+            gap[0] * (self.below + above[0]) * (inv_a[0] * self.inv_b) / (a[0] + b),
+            gap[1] * (self.below + above[1]) * (inv_a[1] * self.inv_b) / (a[1] + b),
+            gap[2] * (self.below + above[2]) * (inv_a[2] * self.inv_b) / (a[2] + b),
+            gap[3] * (self.below + above[3]) * (inv_a[3] * self.inv_b) / (a[3] + b),
         ];
         let mut sum = [self.mass * k1[0], self.mass * k1[1], self.mass * k1[2], self.mass * k1[3]];
         if self.order >= 1 {
             let k3 = [
-                k1[0] * (inv_a2[0] + inv_a[0] / b + self.inv_b2),
-                k1[1] * (inv_a2[1] + inv_a[1] / b + self.inv_b2),
-                k1[2] * (inv_a2[2] + inv_a[2] / b + self.inv_b2),
-                k1[3] * (inv_a2[3] + inv_a[3] / b + self.inv_b2),
+                k1[0] * (inv_a2[0] + inv_a[0] * self.inv_b + self.inv_b2),
+                k1[1] * (inv_a2[1] + inv_a[1] * self.inv_b + self.inv_b2),
+                k1[2] * (inv_a2[2] + inv_a[2] * self.inv_b + self.inv_b2),
+                k1[3] * (inv_a2[3] + inv_a[3] * self.inv_b + self.inv_b2),
             ];
             let inv_a3 =
                 [inv_a2[0] * inv_a[0], inv_a2[1] * inv_a[1], inv_a2[2] * inv_a[2], inv_a2[3] * inv_a[3]];
@@ -924,11 +925,12 @@ impl VerticalLinePoly {
         [-sum[0], -sum[1], -sum[2], -sum[3]]
     }
 
-    /// Scalar evaluation at a single `above` height, sharing the precomputed midpoint polynomial.
+    /// Scalar evaluation at a single `above` height and `gap = z_m − z`, sharing the precomputed
+    /// midpoint polynomial.
     #[inline]
     #[must_use]
-    pub fn eval_1(&self, above: f64) -> f64 {
-        self.eval_4([above, above, above, above])[0]
+    pub fn eval_1(&self, above: f64, gap: f64) -> f64 {
+        self.eval_4([above, above, above, above], [gap, gap, gap, gap])[0]
     }
 }
 
