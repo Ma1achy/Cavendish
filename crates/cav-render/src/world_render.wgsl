@@ -9,7 +9,7 @@ struct World {
     view_proj: mat4x4<f32>,
     // The camera's eye relative to the target (xyz); w: 1 for an orthographic view.
     eye: vec4<f32>,
-    // The direction the camera looks (xyz).
+    // The direction the camera looks (xyz); w: linear PreExposure scale (1.0 when <= 0).
     forward: vec4<f32>,
     // x: the finest cell, metres; y: 1 to colour by level (the LOD bands); z: 1 when lit; w: a
     // chunk's side, metres.
@@ -173,7 +173,8 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
         // The lobe order of the volume: +x, −x, +y, −y, +z, −z.
         let lobe = (face / 2u) * 2u + 1u - (face % 2u);
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
-        colour = colour + eff_base * world_light_irradiance(pos, normal, lobe, cell_m) * (0.3183099 * lamp_scale);
+        let pre_scale = select(1.0, w.forward.w, w.forward.w > 0.0);
+        colour = colour + eff_base * world_light_irradiance(pos, normal, lobe, cell_m) * (0.3183099 * lamp_scale * pre_scale);
     }
     if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
         let refl_dir = reflect(-view_dir, normal);
@@ -281,7 +282,8 @@ fn shade_surface_lit(base: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, occlusi
             irr = irr + wz * world_light_irradiance(pos, normal, lz, cell_m);
         }
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
-        colour = colour + eff_base * irr * (0.3183099 * lamp_scale);
+        let pre_scale = select(1.0, w.forward.w, w.forward.w > 0.0);
+        colour = colour + eff_base * irr * (0.3183099 * lamp_scale * pre_scale);
     }
     if face_wet > 0.0 && w.rain.z > 0.0 && w.daylight[0].x > 0.5 {
         let refl_dir = reflect(-view_dir, normal);

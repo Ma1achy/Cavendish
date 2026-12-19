@@ -21,6 +21,7 @@
 pub mod aerial;
 pub mod ao;
 pub mod atmosphere;
+pub mod auto_exposure;
 pub mod bloom;
 pub mod camera;
 pub mod clouds;

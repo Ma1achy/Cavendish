@@ -3479,6 +3479,9 @@ pub struct WorldGpu {
     /// True while [`crate::renderer::Renderer`] prepares a pane drawn through the `Rgba16Float`
     /// HDR route (`TASK-S21-17`), deferring `neutral_tone` from `daylight.wgsl` to the final pass.
     pub(crate) hdr_linear: bool,
+    /// Linear pre-exposure scale (`P = 2^e_p`, `0.0` defaults to `1.0`) applied to uploaded glow
+    /// palettes and `light_irradiance` (`TASK-S21-40`).
+    pub(crate) pre_exposure: f32,
     /// Active `< 6 px` emitter splat threshold in pixels (`0.0` disables splat exclusion, e.g. under
     /// `SplatControl::NoRule` or on the display route; `TASK-S21-20`).
     pub(crate) splat_threshold_px: f32,
@@ -3859,6 +3862,16 @@ impl WorldGpu {
         }
     }
 
+    /// Sets the photometric pre-exposure linear scale (`P = 2^e_p`, `TASK-S21-40`) applied to
+    /// emitter glow palettes and light-volume irradiance on GPU upload/shading.
+    pub fn set_pre_exposure(&mut self, scale: f32) {
+        self.pre_exposure = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    }
+
+    pub(crate) fn effective_pre_exposure(&self) -> f32 {
+        if self.pre_exposure > 0.0 && self.pre_exposure.is_finite() { self.pre_exposure } else { 1.0 }
+    }
+
     /// Sets surface wetness fraction and `DryAlbedo` failing-control flag (`TASK-S21-39`).
     pub fn set_rain(&mut self, ground_wetness: f32, dry_albedo_control: bool) {
         self.ground_wetness = ground_wetness.clamp(0.0, 1.0);
@@ -4199,6 +4212,7 @@ impl WorldGpu {
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
             daylight: self.daylight,
+            pre_exposure: self.pre_exposure,
             hdr_linear: self.hdr_linear,
             splat_threshold_px: self.splat_threshold_px,
             splat_control_code: self.splat_control_code,
@@ -6154,8 +6168,11 @@ impl WorldGpu {
         rules_on: bool,
         mut uploaded_bytes: u64,
     ) {
+        let pre = self.effective_pre_exposure();
         let palette_hash = hash_pod_slice(&frame.colours);
-        let glow_hash = (!frame.glow.is_empty()).then(|| hash_pod_slice(&frame.glow));
+        let glow_hash = (!frame.glow.is_empty()).then(|| {
+            hash_pod_slice(&frame.glow) ^ u64::from(pre.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
         let colour_rules_hash = rules_on.then(|| hash_pod_slice(&frame.colour_rules));
         let sway_on = !self.sway_rules.is_empty() && uniform.wind[0][0] > 0.5;
         let sway_hash = sway_on.then_some(self.sway_rules_hash);
@@ -6172,7 +6189,19 @@ impl WorldGpu {
         };
 
         let palette_data = palette_dirty.then(|| colour_palette(&frame.colours));
-        let glow_data = glow_dirty.then(|| glow_palette(&frame.glow));
+        let glow_data = glow_dirty.then(|| {
+            let mut glow = glow_palette(&frame.glow);
+            if (pre - 1.0).abs() > 0.0 {
+                for row in &mut glow {
+                    if row[3] > 0.5 {
+                        row[0] *= pre;
+                        row[1] *= pre;
+                        row[2] *= pre;
+                    }
+                }
+            }
+            glow
+        });
         let rules_data = rules_dirty.then(|| colour_rules_table(&frame.colour_rules));
         let sway_data = sway_dirty.then(|| {
             if sway_on { crate::sway::sway_rules_table(&self.sway_rules) } else { [[0f32; 4]; 512] }
@@ -7465,7 +7494,7 @@ impl WorldGpu {
         WorldUniform {
             view_proj: camera.view_proj.to_f32(),
             eye: [eye_f32[0], eye_f32[1], eye_f32[2], ortho],
-            forward: [forward[0], forward[1], forward[2], 0.0],
+            forward: [forward[0], forward[1], forward[2], self.effective_pre_exposure()],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], morph_scale],
             band: band_override,
