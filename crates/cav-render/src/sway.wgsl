@@ -25,9 +25,10 @@ fn sway_kind_of(byte: u32) -> u32 {
     return byte & 7u;
 }
 
-// Decodes the 5-bit quantised bend/flutter weight (`0..1`) from a packed sidecar byte.
+// Decodes the 4-bit quantised bend/flutter weight (`0..1`) from a legacy packed sidecar byte
+// (bit `7` is reserved for `0x80`-tagged per-corner pin masks and is never set here).
 fn sway_weight_of(byte: u32) -> f32 {
-    return f32((byte >> 3u) & 31u) / 31.0;
+    return f32((byte >> 3u) & 15u) / 15.0;
 }
 
 // Smooth cubic-filtered triangle wave in `[-1, 1]` (`GPU Gems 3` ch. 16 style), pure function of phase turns.

@@ -187,7 +187,7 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_
         return vec3<f32>(0.0);
     }
     let mode = sb & 7u;
-    let weight = f32((sb >> 3u) & 31u) / 31.0;
+    let weight = f32((sb >> 3u) & 15u) / 15.0;
     if (mode == 0u) || (weight <= 0.0) {
         return vec3<f32>(0.0);
     }
