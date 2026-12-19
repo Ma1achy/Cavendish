@@ -44,12 +44,53 @@
 //! Allowed dependencies: `std`, `cav-core`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use cav_core::Vec3;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 
 use super::clipmap::ancestor;
+
+#[derive(Clone, Default)]
+pub(super) struct FxBuildHasher;
+
+pub(super) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+type NodeSet = HashSet<NodeKey, FxBuildHasher>;
 
 /// A node of the cut: `(level, key)`, a brick of `2^level` chunks at `key` in that level's bricks.
 pub type NodeKey = (u8, ChunkKey);
@@ -357,8 +398,8 @@ pub(crate) fn children(level: u8, key: ChunkKey) -> impl Iterator<Item = NodeKey
 }
 
 /// Every strict ancestor of a node of `drawn`.
-fn refined_above(drawn: &BTreeSet<NodeKey>, top: u8) -> BTreeSet<NodeKey> {
-    let mut out = BTreeSet::new();
+fn refined_above(drawn: &BTreeSet<NodeKey>, top: u8) -> NodeSet {
+    let mut out = NodeSet::with_capacity_and_hasher(drawn.len(), FxBuildHasher);
     for &(mut level, mut key) in drawn {
         while level < top {
             key = key.parent();
@@ -377,9 +418,9 @@ fn rule_cut(
     view: &View,
     tau_milli: u64,
     options: CutOptions,
-    refined: &BTreeSet<NodeKey>,
-) -> (BTreeSet<NodeKey>, u64) {
-    let mut drawn = BTreeSet::new();
+    refined: &NodeSet,
+) -> (NodeSet, u64) {
+    let mut drawn = NodeSet::with_capacity_and_hasher(1024, FxBuildHasher);
     let mut cost = 0u64;
     let top = source.top_level();
     let mut stack: Vec<NodeKey> = source.roots().into_iter().map(|k| (top, k)).collect();
@@ -425,22 +466,35 @@ pub(crate) fn holder(
     })
 }
 
+fn holder_set(leaves: &NodeSet, level: u8, key: ChunkKey, min_level: u8, top: u8) -> Option<NodeKey> {
+    (min_level.max(level)..=top).find_map(|m| {
+        let a = (m, ancestor(level, key, m));
+        leaves.contains(&a).then_some(a)
+    })
+}
+
 /// Refine every node that has a face neighbour two or more levels finer, until none has.
-fn balance(source: &dyn CutSource, drawn: &mut BTreeSet<NodeKey>, cost: &mut u64) {
+fn balance(source: &dyn CutSource, drawn: &mut NodeSet, cost: &mut u64) {
     let top = source.top_level();
+    let mut split: Vec<NodeKey> = Vec::new();
+    let mut split_set = NodeSet::with_capacity_and_hasher(64, FxBuildHasher);
     loop {
-        let mut split = BTreeSet::new();
+        split.clear();
+        split_set.clear();
         for &(level, key) in drawn.iter() {
             for (l, k) in face_neighbours(level, key) {
-                if let Some(h) = holder(drawn, l, k, level + 2, top) {
-                    split.insert(h);
+                if let Some(h) = holder_set(drawn, l, k, level + 2, top)
+                    && split_set.insert(h)
+                {
+                    split.push(h);
                 }
             }
         }
         if split.is_empty() {
             break;
         }
-        for node in split {
+        split.sort_unstable();
+        for &node in &split {
             if drawn.remove(&node) {
                 *cost -= source.info(node.0, node.1).cost;
             }
@@ -492,23 +546,23 @@ impl Ord for Waiting {
 
 /// The nodes that must be refined before `node` can be (each has a face neighbour in `leaves` too
 /// coarse for `node`'s children), `node` last; recursively.
-fn closure(source: &dyn CutSource, leaves: &BTreeSet<NodeKey>, node: NodeKey, out: &mut BTreeSet<NodeKey>) {
+fn closure(source: &dyn CutSource, leaves: &NodeSet, node: NodeKey, out: &mut BTreeSet<NodeKey>) {
     if !out.insert(node) {
         return;
     }
     let top = source.top_level();
     for (l, k) in face_neighbours(node.0, node.1) {
         // A leaf of level `node.0 + 1` or more next to the node's children (level `node.0 - 1`).
-        if let Some(h) = holder(leaves, l, k, node.0 + 1, top) {
+        if let Some(h) = holder_set(leaves, l, k, node.0 + 1, top) {
             closure(source, leaves, h, out);
         }
     }
 }
 
 /// The budgeted cut: refine largest `ε` first from the roots while the cost fits and `ε > floor`.
-fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget) -> (BTreeSet<NodeKey>, u64) {
+fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget) -> (NodeSet, u64) {
     let top = source.top_level();
-    let mut leaves = BTreeSet::new();
+    let mut leaves = NodeSet::with_capacity_and_hasher(budget.cost as usize, FxBuildHasher);
     let mut heap = BinaryHeap::new();
     let mut cost = 0u64;
     let consider = |heap: &mut BinaryHeap<Waiting>, node: NodeKey, info: &NodeInfo| {
@@ -562,7 +616,7 @@ fn greedy(source: &dyn CutSource, view: &View, floor_milli: u64, budget: Budget)
 }
 
 /// The largest `ε` of a drawn node that could still be refined, thousandths of a pixel.
-fn largest_epsilon(source: &dyn CutSource, view: &View, drawn: &BTreeSet<NodeKey>) -> u64 {
+fn largest_epsilon(source: &dyn CutSource, view: &View, drawn: &NodeSet) -> u64 {
     drawn
         .iter()
         .filter(|(l, _)| *l > 0)
@@ -618,23 +672,28 @@ pub fn select(
             drawn = best;
         }
     }
-    let needed = if options.hysteresis {
+    let needed = if options.hysteresis && !prev.drawn.is_empty() {
         let (mut raw, mut raw_cost) =
             rule_cut(source, view, tau_eff, CutOptions { hysteresis: false, ..options }, &refined);
         if options.balance {
             balance(source, &mut raw, &mut raw_cost);
         }
-        raw
+        let mut out: Vec<NodeKey> = raw.into_iter().collect();
+        out.sort_unstable();
+        out
     } else {
-        drawn.clone()
+        Vec::new()
     };
+    let mut drawn_vec: Vec<NodeKey> = drawn.into_iter().collect();
+    drawn_vec.sort_unstable();
+    let needed_vec = if options.hysteresis && !prev.drawn.is_empty() { needed } else { drawn_vec.clone() };
     Cut {
-        drawn: drawn.into_iter().collect(),
+        drawn: drawn_vec,
         tau_eff_milli: tau_eff,
         cost,
         limited,
         failed: source.failures(),
-        needed: needed.into_iter().collect(),
+        needed: needed_vec,
     }
 }
 

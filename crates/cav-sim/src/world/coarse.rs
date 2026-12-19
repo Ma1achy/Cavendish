@@ -21,8 +21,8 @@ use std::sync::Arc;
 use cav_core::voxel::Aabb;
 use cav_core::voxel::Cover;
 use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
-use cav_core::voxel::coarse::{CoarseBrick, CoarseCache, CoarseSource, Probe, build, sample_pieces};
-use cav_core::voxel::world::{ChunkKey, Piece, WorldGrid};
+use cav_core::voxel::coarse::{CoarseBrick, CoarseCache, CoarseSource, Probe, build, build_with_seed, sample_pieces};
+use cav_core::voxel::world::{ChunkKey, Piece, Solid, WorldGrid};
 
 use super::World;
 
@@ -266,25 +266,24 @@ impl CoarseSource for CoarseWorld<'_> {
 
     fn probe(&self, level: u8, key: ChunkKey) -> Probe {
         let boxed = self.world.grid.brick_box(level, key);
-        if !self.world.reaches(&boxed) {
-            return Probe::Empty;
-        }
+        self.world.record_reach();
         // A base changes what any block holds. An edit changes only the blocks that hold an edited
         // chunk: elsewhere the pieces alone say (so a far block keeps its shortcut and spends no
         // chunk of the budget).
-        if self.world.base.is_some() || self.overlaps_override(level, key) {
+        let (has_override, has_occupied_override) = self.override_flags(level, key);
+        if has_occupied_override {
             return Probe::Mixed;
         }
-        let mut any = false;
+        let no_shortcut = self.world.base.is_some() || has_override;
         for (solid, material) in &self.world.solids {
+            if !solid.bounds().overlaps(&boxed) {
+                continue;
+            }
             match solid.cover(&boxed) {
                 Cover::Outside => {}
-                Cover::Inside if !any => return Probe::Full(*material),
-                _ => any = true,
+                Cover::Inside if !no_shortcut => return Probe::Full(*material),
+                _ => return Probe::Mixed,
             }
-        }
-        if any {
-            return Probe::Mixed;
         }
         if let Some(prefab_index) = &self.world.prefab_index
             && prefab_index.any_overlapping(&boxed, None)
@@ -292,15 +291,18 @@ impl CoarseSource for CoarseWorld<'_> {
             return Probe::Mixed;
         }
         if let Some(generator) = &self.world.generator {
-            for piece in generator.pieces() {
-                match piece.solid.cover(&boxed) {
+            for solid in generator.solids() {
+                if !solid.bounds().overlaps(&boxed) {
+                    continue;
+                }
+                match solid.probe_cover(&boxed) {
                     Cover::Outside => {}
-                    Cover::Inside if !any => return Probe::Full(piece.material),
-                    _ => any = true,
+                    Cover::Inside if !no_shortcut => return Probe::Full(solid.material()),
+                    _ => return Probe::Mixed,
                 }
             }
         }
-        if any { Probe::Mixed } else { Probe::Empty }
+        Probe::Empty
     }
 
     fn chunk(&self, key: ChunkKey) -> Result<Option<CoarseBrick>, String> {
@@ -345,7 +347,7 @@ impl CoarseSource for CoarseWorld<'_> {
         pieces.extend(world.solids.iter().map(|(s, m)| Piece { solid: s.as_ref(), material: *m }));
         pieces.extend(local_prefabs.iter().map(|(s, m)| Piece { solid: s, material: *m }));
         if let Some(generator) = &world.generator {
-            pieces.extend(generator.pieces());
+            generator.push_overlapping_pieces(&query, &mut pieces);
         }
         let sampled = sample_pieces(&pieces, &world.grid, &world.densities, level, key);
         let edits = self.override_chunks(level, key);
@@ -388,8 +390,29 @@ impl CoarseWorld<'_> {
             .collect()
     }
 
-    fn overlaps_override(&self, level: u8, key: ChunkKey) -> bool {
-        !self.override_chunks(level, key).is_empty()
+    fn override_flags(&self, level: u8, key: ChunkKey) -> (bool, bool) {
+        let overrides = self.world.overrides();
+        if overrides.is_empty() {
+            return (false, false);
+        }
+        let n = 1i128 << level;
+        let lo = [key.x, key.y, key.z].map(|k| i128::from(k) * n);
+        let hi_x = lo[0] + n;
+        let mut any = false;
+        for (c, v) in overrides.range(ChunkKey::new(lo[0] as i64, i64::MIN, i64::MIN)..) {
+            let cx = i128::from(c.x);
+            if cx >= hi_x {
+                break;
+            }
+            if (lo[1]..lo[1] + n).contains(&i128::from(c.y)) && (lo[2]..lo[2] + n).contains(&i128::from(c.z))
+            {
+                if v.is_some() {
+                    return (true, true);
+                }
+                any = true;
+            }
+        }
+        (any, false)
     }
 }
 
@@ -436,14 +459,38 @@ impl World {
         delta: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
         let mut budget = COARSE_CHUNK_BUDGET;
-        cav_core::voxel::coarse::build_with_seed(
-            &CoarseWorld::new(self),
-            level,
-            key,
-            seed,
-            delta,
-            &mut budget,
-        )
+        build_with_seed(&CoarseWorld::new(self), level, key, seed, delta, &mut budget)
+    }
+
+    /// As [`Self::coarse_brick`], reading through a caller-supplied [`CoarseSource`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_source(
+        &self,
+        source: &dyn CoarseSource,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+    ) -> Result<Option<Arc<CoarseBrick>>, String> {
+        let mut budget = COARSE_CHUNK_BUDGET;
+        build(source, level, key, cache, &mut budget)
+    }
+
+    /// As [`Self::coarse_brick_with_seed`], reading through a caller-supplied [`CoarseSource`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_seed_and_source(
+        &self,
+        source: &dyn CoarseSource,
+        level: u8,
+        key: ChunkKey,
+        seed: &CoarseCache,
+        delta: &mut CoarseCache,
+    ) -> Result<Option<Arc<CoarseBrick>>, String> {
+        let mut budget = COARSE_CHUNK_BUDGET;
+        build_with_seed(source, level, key, seed, delta, &mut budget)
     }
 
     /// The smooth surface of the coarse brick of `level` and `key` ([`SurfaceMesh`], `TASK-S25-57`): its
@@ -569,19 +616,19 @@ impl World {
                     .any(|v| if rem[a] == 0 { v.cell[a] <= 2 } else { v.cell[a] >= 29 })
             });
             let step = rem.map(|r| if r == 0 { -1 } else { 1 });
-            let mut pkey_set = std::collections::BTreeSet::new();
-            pkey_set.insert(ChunkKey::new(p_own[0], p_own[1], p_own[2]));
+            let mut pkeys: Vec<ChunkKey> = Vec::with_capacity(12);
+            pkeys.push(ChunkKey::new(p_own[0], p_own[1], p_own[2]));
             // Always include the 3 outer face-adjacent parent keys so `build_coarse_stitches` closes
             // coarse open edges even when `self` has no fine vertices near that face (`M6`).
             for axis in 0..3 {
                 let mut pk = p_own;
                 pk[axis] += step[axis];
-                pkey_set.insert(ChunkKey::new(pk[0], pk[1], pk[2]));
+                pkeys.push(ChunkKey::new(pk[0], pk[1], pk[2]));
             }
             for dz in 0..=i64::from(reach_shift[2]) {
                 for dy in 0..=i64::from(reach_shift[1]) {
                     for dx in 0..=i64::from(reach_shift[0]) {
-                        pkey_set.insert(ChunkKey::new(
+                        pkeys.push(ChunkKey::new(
                             p_own[0] + dx * step[0],
                             p_own[1] + dy * step[1],
                             p_own[2] + dz * step[2],
@@ -589,13 +636,15 @@ impl World {
                     }
                 }
             }
+            pkeys.sort_unstable();
+            pkeys.dedup();
             let p_level = level + 1;
-            let mut local_parents: BTreeMap<ChunkKey, (f32, Arc<SurfaceMesh>)> = BTreeMap::new();
-            for &pk in &pkey_set {
+            let mut local_parents: Vec<(ChunkKey, f32, Arc<SurfaceMesh>)> = Vec::with_capacity(pkeys.len() + 3);
+            for pk in pkeys {
                 if self.reaches_brick(p_level, pk)
-                    && let Some(entry) = fetch_parent(p_level, pk, mesher, fetch_brick)?
+                    && let Some((err_cells, pm)) = fetch_parent(p_level, pk, mesher, fetch_brick)?
                 {
-                    local_parents.insert(pk, entry);
+                    local_parents.push((pk, err_cells, pm));
                 }
             }
             for axis in 0..3 {
@@ -606,7 +655,7 @@ impl World {
                 pk[axis] += step[axis];
                 let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
                 let (mut near_b, mut near_c) = (reach_shift[b], reach_shift[c_ax]);
-                if let Some((_, pm)) = local_parents.get(&nbr_key) {
+                if let Some((_, _, pm)) = local_parents.iter().find(|(k, _, _)| *k == nbr_key) {
                     for (j0, j1) in pm.open_face_edges(face_opp) {
                         for j in [j0, j1] {
                             let cv = pm.vertex_at(j);
@@ -628,20 +677,19 @@ impl World {
                         epk[b] += db * step[b];
                         epk[c_ax] += dc * step[c_ax];
                         let ek = ChunkKey::new(epk[0], epk[1], epk[2]);
-                        if !local_parents.contains_key(&ek)
+                        if !local_parents.iter().any(|(k, _, _)| *k == ek)
                             && self.reaches_brick(p_level, ek)
-                            && let Some(entry) = fetch_parent(p_level, ek, mesher, fetch_brick)?
+                            && let Some((err_cells, pm)) = fetch_parent(p_level, ek, mesher, fetch_brick)?
                         {
-                            local_parents.insert(ek, entry);
+                            local_parents.push((ek, err_cells, pm));
                         }
                     }
                 }
             }
+            local_parents.sort_unstable_by_key(|(k, _, _)| *k);
             if !local_parents.is_empty() {
-                let parent_refs: Vec<(ChunkKey, f32, Option<&SurfaceMesh>)> = local_parents
-                    .iter()
-                    .map(|(&pk, (err_cells, pm))| (pk, *err_cells, Some(pm.as_ref())))
-                    .collect();
+                let parent_refs: Vec<(ChunkKey, f32, Option<&SurfaceMesh>)> =
+                    local_parents.iter().map(|(pk, err_cells, pm)| (*pk, *err_cells, Some(pm.as_ref()))).collect();
                 mesh.link_parents_with_errors(&parent_refs);
             }
             for axis in 0..3 {
@@ -651,7 +699,7 @@ impl World {
                 let mut pk = p_own;
                 pk[axis] += step[axis];
                 let nbr_key = ChunkKey::new(pk[0], pk[1], pk[2]);
-                let coarse_nbr = local_parents.get(&nbr_key).map(|(_, pm)| pm.as_ref());
+                let coarse_nbr = local_parents.iter().find(|(k, _, _)| *k == nbr_key).map(|(_, _, pm)| pm.as_ref());
                 let mut extra_coarse: Vec<&SurfaceMesh> = Vec::with_capacity(3);
                 for db in 0..=1i64 {
                     for dc in 0..=1i64 {
@@ -662,7 +710,7 @@ impl World {
                         epk[b] += db * step[b];
                         epk[c_ax] += dc * step[c_ax];
                         let ek = ChunkKey::new(epk[0], epk[1], epk[2]);
-                        if let Some((_, pm)) = local_parents.get(&ek) {
+                        if let Some((_, _, pm)) = local_parents.iter().find(|(k, _, _)| *k == ek) {
                             extra_coarse.push(pm.as_ref());
                         }
                     }

@@ -872,10 +872,12 @@ impl World {
         let query = self.grid.chunk_box(key).grown(self.grid.pitch * 2.0);
         let local_prefabs =
             self.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
-        let mut fg = Vec::with_capacity(self.solids.len() + local_prefabs.len());
-        fg.extend(
-            self.solids.iter().map(|(solid, material)| Piece { solid: solid.as_ref(), material: *material }),
-        );
+        let mut fg = Vec::with_capacity(local_prefabs.len() + 4);
+        for (solid, material) in &self.solids {
+            if solid.bounds().overlaps(&query) {
+                fg.push(Piece { solid: solid.as_ref(), material: *material });
+            }
+        }
         fg.extend(local_prefabs.iter().map(|(s, m)| Piece { solid: s, material: *m }));
         if let Some(generator) = &self.generator {
             generator.chunk_with_pieces(&fg, &self.grid, key).map_err(|e| e.0)
@@ -927,14 +929,18 @@ impl World {
         brick_with_overrides(&all_pieces, &self.grid, &self.overrides, level, key)
     }
 
+    pub(crate) fn record_reach(&self) {
+        if let Some(count) = &self.reaches_counted {
+            count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// Whether any piece, recipe layer, or non-empty override chunk may have matter in `boxed`:
     /// conservative (`true` may be wrong, `false` never is). What streaming and octree chunk
     /// discovery ask before queuing a chunk or brick, so empty air is never made.
     #[must_use]
     pub fn reaches(&self, boxed: &Aabb) -> bool {
-        if let Some(count) = &self.reaches_counted {
-            count.fetch_add(1, AtomicOrdering::Relaxed);
-        }
+        self.record_reach();
         if self
             .solids
             .iter()

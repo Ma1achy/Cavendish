@@ -780,12 +780,13 @@ impl SurfaceMesh {
         }
         let half = |k: i64| k.div_euclid(2);
         let side = SIDE as i64;
-        let mut error_by_key: HashMap<[i64; 3], f32> = HashMap::new();
+        let mut error_by_key: HashMap<[i64; 3], f32> = HashMap::with_capacity(parents.len());
         let mut meshes: Vec<&Self> = Vec::with_capacity(parents.len());
-        // Map global parent dual cell -> list of (piece_ordinal, parent_mesh_idx, vertex_idx),
+        // Map global parent dual cell -> singly-linked nodes of `(piece_ordinal, parent_mesh_idx, vertex_idx)`,
         // inserting a cell from its first seen parent mesh only so duplicate boundary cells across
-        // adjacent parent bricks are never entered twice.
-        let mut by_cell: HashMap<[i64; 3], Vec<(u8, usize, u32)>> = HashMap::new();
+        // adjacent parent bricks are never entered twice (without per-cell Vec allocations).
+        let mut cell_nodes: Vec<((u8, usize, u32), u32)> = Vec::new();
+        let mut by_cell: HashMap<[i64; 3], (usize, u32, u32, u8)> = HashMap::new();
         for &(pkey_ck, err_cells, p_opt) in parents {
             let pkey = [pkey_ck.x, pkey_ck.y, pkey_ck.z];
             if err_cells > 0.0 {
@@ -794,15 +795,28 @@ impl SurfaceMesh {
             let Some(parent) = p_opt else { continue };
             let pi = meshes.len();
             meshes.push(parent);
-            let mut local_cells: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+            by_cell.reserve(parent.vertices.len());
+            cell_nodes.reserve(parent.vertices.len());
             for (vi, pv) in parent.vertices.iter().enumerate() {
                 let g = [0, 1, 2].map(|a| pkey[a] * side + i64::from(pv.cell[a]));
-                local_cells.entry(g).or_default().push(vi as u32);
-            }
-            for (g, list) in local_cells {
-                by_cell.entry(g).or_insert_with(|| {
-                    list.into_iter().enumerate().map(|(ord, vi)| (ord as u8, pi, vi)).collect()
-                });
+                match by_cell.entry(g) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let node_idx = cell_nodes.len() as u32;
+                        cell_nodes.push(((0, pi, vi as u32), NONE));
+                        e.insert((pi, node_idx, node_idx, 1));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let entry = o.get_mut();
+                        if entry.0 == pi {
+                            let ord = entry.3;
+                            let node_idx = cell_nodes.len() as u32;
+                            cell_nodes.push(((ord, pi, vi as u32), NONE));
+                            cell_nodes[entry.2 as usize].1 = node_idx;
+                            entry.2 = node_idx;
+                            entry.3 = ord.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
         let ckey = [self.key.x, self.key.y, self.key.z];
@@ -839,16 +853,18 @@ impl SurfaceMesh {
             type ParentMatch = (f64, ([i64; 3], u8), usize, u32);
             let mut best: Option<ParentMatch> = None;
             let consider = |best: &mut Option<ParentMatch>, cell: [i64; 3]| {
-                if let Some(list) = by_cell.get(&cell) {
-                    for &(ord, pi, vi) in list {
+                if let Some(&(_, head, _, _)) = by_cell.get(&cell) {
+                    let mut cur = head;
+                    while cur != NONE {
+                        let ((ord, pi, vi), next) = cell_nodes[cur as usize];
                         let d = dist_sq(cell, &meshes[pi].vertices[vi as usize]);
-                        if d > MAX_PARENT_DIST_SQ {
-                            continue;
+                        if d <= MAX_PARENT_DIST_SQ {
+                            let tie = (cell, ord);
+                            if best.is_none_or(|(bd, btie, _, _)| d < bd || (d == bd && tie < btie)) {
+                                *best = Some((d, tie, pi, vi));
+                            }
                         }
-                        let tie = (cell, ord);
-                        if best.is_none_or(|(bd, btie, _, _)| d < bd || (d == bd && tie < btie)) {
-                            *best = Some((d, tie, pi, vi));
-                        }
+                        cur = next;
                     }
                 }
             };
@@ -932,9 +948,22 @@ impl SurfaceMesh {
         let mut out_halo_bridges = Vec::new();
         let axis = face / 2;
         let side_bit = face % 2;
+        let face_opp = 2 * axis + (1 - side_bit);
         let ckey = [self.key.x, self.key.y, self.key.z];
         if (ckey[axis].rem_euclid(2) as usize) != side_bit {
             // Interior octant face inside `P_own`: always borders a sibling at `<= self.level`.
+            return (out_stitches, out_fine_edges, out_halo_bridges);
+        }
+        if let Some(cm) = coarse {
+            assert_eq!(cm.level, self.level + 1);
+        }
+        for &cm in extra_coarse {
+            assert_eq!(cm.level, self.level + 1);
+        }
+        if self.face_open_edges[face].is_empty()
+            && coarse.is_none_or(|cm| cm.face_open_edges[face_opp].is_empty())
+            && extra_coarse.iter().all(|cm| cm.face_open_edges[face_opp].is_empty())
+        {
             return (out_stitches, out_fine_edges, out_halo_bridges);
         }
         let ob_all = ckey.map(|k| k.rem_euclid(2) != 0);
@@ -1143,7 +1172,6 @@ impl SurfaceMesh {
         let mut extra_open: BTreeMap<([i64; 3], [i64; 3]), u8> = BTreeMap::new();
         let mut extra_opp_counts: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
         for &cm in extra_coarse {
-            assert_eq!(cm.level, self.level + 1);
             for (&(j0, j1), &is_true) in
                 cm.face_open_edges[face_opp].iter().zip(cm.face_open_true[face_opp].iter())
             {
@@ -1164,7 +1192,6 @@ impl SurfaceMesh {
         }
 
         if let Some(coarse) = coarse {
-            assert_eq!(coarse.level, self.level + 1);
             let ob = usize::from(ob_all[b]);
             let oc = usize::from(ob_all[c]);
             let coarse_edges = &coarse.face_open_edges[face_opp];
@@ -3254,38 +3281,35 @@ impl Mesher {
                             if (fm >> (2 * a)) & 3 == 0 { mesh.vertices[idx as usize].cell[a] } else { 0 }
                         })
                     };
-                    let mut directed: Vec<(u8, u8, std::cmp::Reverse<u32>, f64, u32, u32)> =
-                        Vec::with_capacity(6);
+                    let mut best: Option<(u8, u8, std::cmp::Reverse<u32>, f64, u32, u32)> = None;
                     for &(d, a, b) in &candidates {
                         for (src, dst) in [(a, b), (b, a)] {
                             let f_src = vertex_face_mask(mesh.vertices[src as usize].cell);
                             let f_dst = vertex_face_mask(mesh.vertices[dst as usize].cell);
-                            if f_src == 0 {
+                            let cand = if f_src == 0 {
                                 let tiny_bucket = u8::from(d > 1e-4);
-                                directed.push((
-                                    0,
-                                    tiny_bucket,
-                                    std::cmp::Reverse(f_dst.count_ones()),
-                                    d,
-                                    src,
-                                    dst,
-                                ));
+                                Some((0u8, tiny_bucket, std::cmp::Reverse(f_dst.count_ones()), d, src, dst))
                             } else if d <= 1.2e-8 && (f_src & !f_dst) == 0 {
                                 let allow = if f_src != f_dst {
                                     true
                                 } else {
                                     (face_key(src, f_src), src) > (face_key(dst, f_dst), dst)
                                 };
-                                if allow {
-                                    directed.push((1, 0, std::cmp::Reverse(f_dst.count_ones()), d, src, dst));
-                                }
+                                allow.then_some((1u8, 0u8, std::cmp::Reverse(f_dst.count_ones()), d, src, dst))
+                            } else {
+                                None
+                            };
+                            if let Some(c) = cand
+                                && best.is_none_or(|cur| {
+                                    (c.0, c.1, c.2).cmp(&(cur.0, cur.1, cur.2)).then_with(|| c.3.total_cmp(&cur.3))
+                                        == std::cmp::Ordering::Less
+                                })
+                            {
+                                best = Some(c);
                             }
                         }
                     }
-                    directed.sort_by(|x, y| {
-                        (x.0, x.1, x.2).cmp(&(y.0, y.1, y.2)).then_with(|| x.3.total_cmp(&y.3))
-                    });
-                    if let Some(&(_, _, _, _, src, dst)) = directed.first() {
+                    if let Some((_, _, _, _, src, dst)) = best {
                         remap[src as usize] = dst;
                         changed = true;
                     }
@@ -3660,11 +3684,14 @@ impl Mesher {
     /// Intersects `mesh`'s net open boundary edges with `halo_edges` to assign every open edge to the
     /// exact face(s) whose neighbour brick owns its mating quad (`B1`).
     fn finalise_face_open_edges(halo_edges: &[Vec<(u32, u32)>; 6], mesh: &mut SurfaceMesh) {
+        let face_masks: Vec<u8> = mesh.vertices.iter().map(|v| vertex_face_mask(v.cell)).collect();
         let mut raw_base: BTreeMap<(u32, u32), i32> = BTreeMap::new();
         for t in mesh.indices.as_chunks::<3>().0 {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
-                *raw_base.entry((a, b)).or_insert(0) += 1;
+                if (face_masks[a as usize] & face_masks[b as usize]) != 0 {
+                    *raw_base.entry((a, b)).or_insert(0) += 1;
+                }
             }
         }
         let mut base_net: BTreeMap<(u32, u32), i32> = BTreeMap::new();
@@ -3692,8 +3719,10 @@ impl Mesher {
                     for t in cap.as_chunks::<3>().0 {
                         for k in 0..3 {
                             let (a, b) = (t[k], t[(k + 1) % 3]);
-                            *net.entry((a, b)).or_insert(0) += 1;
-                            *net.entry((b, a)).or_insert(0) -= 1;
+                            if (face_masks[a as usize] & face_masks[b as usize]) != 0 {
+                                *net.entry((a, b)).or_insert(0) += 1;
+                                *net.entry((b, a)).or_insert(0) -= 1;
+                            }
                         }
                     }
                 }
@@ -3704,8 +3733,7 @@ impl Mesher {
                 if rem <= 0 {
                     continue;
                 }
-                let common = vertex_face_mask(mesh.vertices[a as usize].cell)
-                    & vertex_face_mask(mesh.vertices[b as usize].cell);
+                let common = face_masks[a as usize] & face_masks[b as usize];
                 if (common & bit) == 0 {
                     continue;
                 }

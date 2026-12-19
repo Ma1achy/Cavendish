@@ -122,6 +122,7 @@ pub struct PaneCuts {
     /// slots, unless a test asks for less. Never raised past it.
     pub budget: u64,
     brick_sink: Option<cav_sim::world::live_cut::BrickSink>,
+    chunk_sink: Option<cav_sim::world::live_cut::ChunkSink>,
 }
 
 impl Default for PaneCuts {
@@ -135,6 +136,7 @@ impl Default for PaneCuts {
             handover_options: HandoverOptions::default(),
             budget: MAX_CUT_NODES,
             brick_sink: None,
+            chunk_sink: None,
         }
     }
 }
@@ -154,6 +156,14 @@ impl PaneCuts {
         self.brick_sink = sink;
         if let Some(live) = &mut self.live {
             live.set_brick_sink(self.brick_sink.clone());
+        }
+    }
+
+    /// Connects a one-way shared level-0 chunk deposit hook to the active [`LiveCut`] (`I5`).
+    pub fn set_chunk_sink(&mut self, sink: Option<cav_sim::world::live_cut::ChunkSink>) {
+        self.chunk_sink = sink;
+        if let Some(live) = &mut self.live {
+            live.set_chunk_sink(self.chunk_sink.clone());
         }
     }
 
@@ -194,6 +204,7 @@ impl PaneCuts {
             let mut live = LiveCut::new(Arc::clone(world));
             if let Some(l) = &mut live {
                 l.set_brick_sink(self.brick_sink.clone());
+                l.set_chunk_sink(self.chunk_sink.clone());
             }
             self.live = live;
             self.world = Some(Arc::clone(world));

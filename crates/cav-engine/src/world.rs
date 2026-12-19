@@ -94,12 +94,12 @@ type Want = (u8, ChunkKey);
 /// What making one thing gave.
 enum Made {
     /// A chunk read from the cache (`None`: made empty before).
-    Cached(Option<ChunkCells>),
+    Cached(Option<Arc<ChunkCells>>),
     /// A chunk made now.
-    Chunk(Option<ChunkCells>),
+    Chunk(Option<Arc<ChunkCells>>),
     /// A chunk made now and already written to the cache (by a background thread).
     #[allow(dead_code)] // made only by the native threads (`world/maker_native.rs`)
-    Stored(Option<ChunkCells>),
+    Stored(Option<Arc<ChunkCells>>),
     /// A brick made now (`use_cut == false`).
     Brick(Option<cav_core::voxel::world::Brick>),
     /// A coarse brick and its parent-linked smooth [`cav_core::voxel::coarse::mesh::SurfaceMesh`]
@@ -200,30 +200,220 @@ fn parent_entry_bytes(m: &cav_core::voxel::coarse::mesh::SurfaceMesh) -> usize {
     16 + size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + m.heap_bytes()
 }
 
+fn chunk_entry_bytes(c: &ChunkCells) -> usize {
+    16 + size_of::<ChunkCells>() + c.resident_bytes()
+}
+
 #[derive(Default)]
 struct CoarseMemoInner {
     tick: u64,
+    chunks: HashMap<ChunkKey, (Arc<ChunkCells>, u64)>,
+    chunk_lru: BTreeMap<u64, ChunkKey>,
+    chunk_bytes: usize,
+    empty_chunks: HashSet<ChunkKey>,
+    mesh_bricks: HashMap<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>,
+    mesh_lru: BTreeMap<u64, Want>,
+    mesh_bytes: usize,
     bricks: HashMap<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>,
-    brick_lru: BTreeMap<u64, Want>,
+    lru_top: BTreeMap<u64, Want>,
+    lru_fine: BTreeMap<u64, Want>,
+    lru_mid: BTreeMap<u64, Want>,
     brick_bytes: usize,
     empty_bricks: HashSet<Want>,
     parent_surfaces: HashMap<Want, (f32, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>, u64)>,
     parent_lru: BTreeMap<u64, Want>,
     parent_bytes: usize,
     empty_parents: HashSet<Want>,
+    in_flight_chunks: std::collections::BTreeSet<ChunkKey>,
+    in_flight_mesh: std::collections::BTreeSet<Want>,
     in_flight_bricks: std::collections::BTreeSet<Want>,
     in_flight_parents: std::collections::BTreeSet<Want>,
 }
 
 impl CoarseMemoInner {
+    fn touch_chunk(&mut self, key: ChunkKey) -> Option<Arc<ChunkCells>> {
+        let (arc, old_tick) = self.chunks.get_mut(&key)?;
+        let out = Arc::clone(arc);
+        let prev = *old_tick;
+        self.tick += 1;
+        let t = self.tick;
+        *old_tick = t;
+        self.chunk_lru.remove(&prev);
+        self.chunk_lru.insert(t, key);
+        Some(out)
+    }
+
+    fn store_chunk(&mut self, key: ChunkKey, val: Option<Arc<ChunkCells>>, max_total_bytes: usize) {
+        match val {
+            None => {
+                if self.empty_chunks.len() >= MAX_KNOWN_EMPTY {
+                    self.empty_chunks.clear();
+                }
+                self.empty_chunks.insert(key);
+            }
+            Some(arc) => {
+                let max_chunk_bytes = max_total_bytes / 4;
+                if max_chunk_bytes == 0 {
+                    return;
+                }
+                self.tick += 1;
+                let t = self.tick;
+                match self.chunks.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        self.chunk_bytes += chunk_entry_bytes(&arc);
+                        e.insert((arc, t));
+                        self.chunk_lru.insert(t, key);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let prev = o.get().1;
+                        o.get_mut().1 = t;
+                        self.chunk_lru.remove(&prev);
+                        self.chunk_lru.insert(t, key);
+                    }
+                }
+                self.trim_chunks(max_chunk_bytes);
+                self.trim_bricks(
+                    max_total_bytes
+                        .saturating_sub(self.parent_bytes)
+                        .saturating_sub(self.chunk_bytes)
+                        .saturating_sub(self.mesh_bytes),
+                );
+            }
+        }
+    }
+
+    fn trim_chunks(&mut self, max_chunk_bytes: usize) {
+        if max_chunk_bytes == 0 {
+            self.chunks.clear();
+            self.chunk_lru.clear();
+            self.chunk_bytes = 0;
+            return;
+        }
+        if self.chunk_bytes <= max_chunk_bytes {
+            return;
+        }
+        // Chunks already resident in `Streaming::frame.chunks` (`Arc::strong_count > 1`) are accounted
+        // in `Streaming::bytes`, so only count unique memo-only chunks against `max_chunk_bytes`.
+        let mut unique_bytes: usize = self
+            .chunks
+            .values()
+            .filter(|(c, _)| Arc::strong_count(c) == 1)
+            .map(|(c, _)| chunk_entry_bytes(c))
+            .sum();
+        while unique_bytes > max_chunk_bytes {
+            let Some((_, old)) = self.chunk_lru.pop_first() else {
+                unique_bytes = 0;
+                break;
+            };
+            if let Some((removed, _)) = self.chunks.remove(&old)
+                && Arc::strong_count(&removed) == 1
+            {
+                unique_bytes = unique_bytes.saturating_sub(chunk_entry_bytes(&removed));
+            }
+        }
+        self.chunk_bytes = unique_bytes;
+    }
+
+    fn touch_mesh_brick(&mut self, node: Want) -> Option<Arc<cav_core::voxel::coarse::CoarseBrick>> {
+        let (arc, old_tick) = self.mesh_bricks.get_mut(&node)?;
+        let out = Arc::clone(arc);
+        let prev = *old_tick;
+        self.tick += 1;
+        let t = self.tick;
+        *old_tick = t;
+        self.mesh_lru.remove(&prev);
+        self.mesh_lru.insert(t, node);
+        Some(out)
+    }
+
+    fn store_mesh_brick(
+        &mut self,
+        node: Want,
+        val: Option<Arc<cav_core::voxel::coarse::CoarseBrick>>,
+        max_total_bytes: usize,
+    ) {
+        match val {
+            None => {
+                if self.empty_bricks.len() >= MAX_KNOWN_EMPTY {
+                    self.empty_bricks.clear();
+                }
+                self.empty_bricks.insert(node);
+            }
+            Some(arc) => {
+                let max_mesh_bytes = (max_total_bytes * 3) / 10;
+                if max_mesh_bytes == 0 {
+                    return;
+                }
+                self.tick += 1;
+                let t = self.tick;
+                match self.mesh_bricks.entry(node) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        self.mesh_bytes += brick_entry_bytes(&arc);
+                        e.insert((arc, t));
+                        self.mesh_lru.insert(t, node);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let prev = o.get().1;
+                        o.get_mut().1 = t;
+                        self.mesh_lru.remove(&prev);
+                        self.mesh_lru.insert(t, node);
+                    }
+                }
+                self.trim_mesh_bricks(max_mesh_bytes);
+                self.trim_bricks(
+                    max_total_bytes
+                        .saturating_sub(self.parent_bytes)
+                        .saturating_sub(self.chunk_bytes)
+                        .saturating_sub(self.mesh_bytes),
+                );
+            }
+        }
+    }
+
+    fn trim_mesh_bricks(&mut self, max_mesh_bytes: usize) {
+        if max_mesh_bytes == 0 {
+            self.mesh_bricks.clear();
+            self.mesh_lru.clear();
+            self.mesh_bytes = 0;
+            return;
+        }
+        while self.mesh_bytes > max_mesh_bytes {
+            let Some((_, old)) = self.mesh_lru.pop_first() else {
+                self.mesh_bytes = 0;
+                break;
+            };
+            if let Some((removed, _)) = self.mesh_bricks.remove(&old) {
+                self.mesh_bytes = self.mesh_bytes.saturating_sub(brick_entry_bytes(&removed));
+            }
+        }
+    }
+
+    fn lru_mut(&mut self, level: u8) -> &mut BTreeMap<u64, Want> {
+        if level >= 4 {
+            &mut self.lru_top
+        } else if level == 1 {
+            &mut self.lru_fine
+        } else {
+            &mut self.lru_mid
+        }
+    }
+
     fn touch_brick(&mut self, node: Want) -> Option<Arc<cav_core::voxel::coarse::CoarseBrick>> {
         let (arc, old_tick) = self.bricks.get_mut(&node)?;
         let out = Arc::clone(arc);
         let prev = *old_tick;
         self.tick += 1;
-        *old_tick = self.tick;
-        self.brick_lru.remove(&prev);
-        self.brick_lru.insert(self.tick, node);
+        let t = self.tick;
+        *old_tick = t;
+        let lru = if node.0 >= 4 {
+            &mut self.lru_top
+        } else if node.0 == 1 {
+            &mut self.lru_fine
+        } else {
+            &mut self.lru_mid
+        };
+        lru.remove(&prev);
+        lru.insert(t, node);
         Some(out)
     }
 
@@ -270,7 +460,10 @@ impl CoarseMemoInner {
                 self.empty_bricks.insert(node);
             }
             Some(arc) => {
-                let max_brick_bytes = max_total_bytes.saturating_sub(self.parent_bytes);
+                let max_brick_bytes = max_total_bytes
+                    .saturating_sub(self.parent_bytes)
+                    .saturating_sub(self.chunk_bytes)
+                    .saturating_sub(self.mesh_bytes);
                 if max_brick_bytes == 0 {
                     return;
                 }
@@ -280,13 +473,14 @@ impl CoarseMemoInner {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         self.brick_bytes += brick_entry_bytes(&arc);
                         e.insert((arc, t));
-                        self.brick_lru.insert(t, node);
+                        self.lru_mut(node.0).insert(t, node);
                     }
                     std::collections::hash_map::Entry::Occupied(mut o) => {
                         let prev = o.get().1;
                         o.get_mut().1 = t;
-                        self.brick_lru.remove(&prev);
-                        self.brick_lru.insert(t, node);
+                        let lru = self.lru_mut(node.0);
+                        lru.remove(&prev);
+                        lru.insert(t, node);
                     }
                 }
                 self.trim_bricks(max_brick_bytes);
@@ -308,7 +502,7 @@ impl CoarseMemoInner {
                 self.empty_parents.insert(node);
             }
             Some((err_cells, arc)) => {
-                let max_parent_bytes = max_total_bytes / 4;
+                let max_parent_bytes = max_total_bytes / 5;
                 if max_parent_bytes == 0 {
                     return;
                 }
@@ -328,7 +522,12 @@ impl CoarseMemoInner {
                     }
                 }
                 self.trim_parents(max_parent_bytes);
-                self.trim_bricks(max_total_bytes.saturating_sub(self.parent_bytes));
+                self.trim_bricks(
+                    max_total_bytes
+                        .saturating_sub(self.parent_bytes)
+                        .saturating_sub(self.chunk_bytes)
+                        .saturating_sub(self.mesh_bytes),
+                );
             }
         }
     }
@@ -336,12 +535,19 @@ impl CoarseMemoInner {
     fn trim_bricks(&mut self, max_brick_bytes: usize) {
         if max_brick_bytes == 0 {
             self.bricks.clear();
-            self.brick_lru.clear();
+            self.lru_top.clear();
+            self.lru_fine.clear();
+            self.lru_mid.clear();
             self.brick_bytes = 0;
             return;
         }
         while self.brick_bytes > max_brick_bytes {
-            let Some((_, old)) = self.brick_lru.pop_first() else {
+            let pop = self
+                .lru_top
+                .pop_first()
+                .or_else(|| self.lru_fine.pop_first())
+                .or_else(|| self.lru_mid.pop_first());
+            let Some((_, old)) = pop else {
                 self.brick_bytes = 0;
                 break;
             };
@@ -396,16 +602,33 @@ impl SharedCoarseMemo {
     fn set_max_bytes(&self, max_bytes: usize) {
         self.max_bytes.store(max_bytes, std::sync::atomic::Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.trim_parents(max_bytes / 4);
-        let p_bytes = g.parent_bytes;
-        g.trim_bricks(max_bytes.saturating_sub(p_bytes));
+        g.trim_parents(max_bytes / 5);
+        g.trim_chunks(max_bytes / 4);
+        g.trim_mesh_bricks((max_bytes * 3) / 10);
+        let used = g.parent_bytes + g.chunk_bytes + g.mesh_bytes;
+        g.trim_bricks(max_bytes.saturating_sub(used));
     }
 
     fn resident_bytes(&self) -> usize {
         use cav_prof::memory::{btreemap_heap_bytes, hashmap_heap_bytes, hashset_heap_bytes};
         let Ok(g) = self.inner.lock() else { return 0 };
-        hashmap_heap_bytes::<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>(g.bricks.capacity())
-            + btreemap_heap_bytes::<u64, Want>(g.brick_lru.len())
+        let unique_chunks: usize = g
+            .chunks
+            .values()
+            .filter(|(c, _)| Arc::strong_count(c) == 1)
+            .map(|(c, _)| chunk_entry_bytes(c))
+            .sum();
+        hashmap_heap_bytes::<ChunkKey, (Arc<ChunkCells>, u64)>(g.chunks.capacity())
+            + btreemap_heap_bytes::<u64, ChunkKey>(g.chunk_lru.len())
+            + hashset_heap_bytes::<ChunkKey>(g.empty_chunks.capacity())
+            + unique_chunks
+            + hashmap_heap_bytes::<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>(
+                g.mesh_bricks.capacity(),
+            )
+            + btreemap_heap_bytes::<u64, Want>(g.mesh_lru.len())
+            + g.mesh_bytes
+            + hashmap_heap_bytes::<Want, (Arc<cav_core::voxel::coarse::CoarseBrick>, u64)>(g.bricks.capacity())
+            + btreemap_heap_bytes::<u64, Want>(g.lru_top.len() + g.lru_fine.len() + g.lru_mid.len())
             + hashset_heap_bytes::<Want>(g.empty_bricks.capacity())
             + g.brick_bytes
             + hashmap_heap_bytes::<Want, (f32, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>, u64)>(
@@ -414,6 +637,45 @@ impl SharedCoarseMemo {
             + btreemap_heap_bytes::<u64, Want>(g.parent_lru.len())
             + hashset_heap_bytes::<Want>(g.empty_parents.capacity())
             + g.parent_bytes
+    }
+
+    fn deposit_chunk(&self, key: ChunkKey, val: Option<Arc<ChunkCells>>) {
+        let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.store_chunk(key, val, total);
+    }
+
+    fn get_or_build_chunk(&self, world: &World, key: ChunkKey) -> Result<Option<Arc<ChunkCells>>, String> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.empty_chunks.contains(&key) {
+                    return Ok(None);
+                }
+                if let Some(found) = guard.touch_chunk(key) {
+                    return Ok(Some(found));
+                }
+                if !guard.in_flight_chunks.contains(&key) {
+                    guard.in_flight_chunks.insert(key);
+                    break;
+                }
+                guard = self.cvar.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        struct ChunkFlightGuard<'a>(&'a SharedCoarseMemo, ChunkKey);
+        impl Drop for ChunkFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.in_flight_chunks.remove(&self.1);
+                self.0.cvar.notify_all();
+            }
+        }
+        let _flight = ChunkFlightGuard(self, key);
+        let built = world.chunk(key)?.map(|c| Arc::new(ChunkCells::of(&c)));
+        let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.store_chunk(key, built.clone(), total);
+        Ok(built)
     }
 
     fn deposit_brick(&self, node: Want, val: Option<Arc<cav_core::voxel::coarse::CoarseBrick>>) {
@@ -483,7 +745,56 @@ impl SharedCoarseMemo {
         let _flight = FlightGuard(self, (level, key), dedupe_in_flight);
         #[cfg(test)]
         self.brick_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let built = world.coarse_brick(level, key, &mut local_cache);
+        let built = if world.base.is_none() {
+            struct MemoCoarseSource<'a> {
+                world: &'a World,
+                inner: cav_sim::world::coarse::CoarseWorld<'a>,
+                memo: &'a SharedCoarseMemo,
+            }
+            impl cav_core::voxel::coarse::CoarseSource for MemoCoarseSource<'_> {
+                fn grid(&self) -> &cav_core::voxel::world::WorldGrid {
+                    &self.world.grid
+                }
+                fn densities(&self) -> &[f64] {
+                    &self.world.densities
+                }
+                fn colours(&self) -> &[[u8; 3]] {
+                    &self.world.colours
+                }
+                fn probe(&self, level: u8, key: ChunkKey) -> cav_core::voxel::coarse::Probe {
+                    self.inner.probe(level, key)
+                }
+                fn chunk(
+                    &self,
+                    key: ChunkKey,
+                ) -> Result<Option<cav_core::voxel::coarse::CoarseBrick>, String> {
+                    Ok(self.memo.get_or_build_chunk(self.world, key)?.as_deref().map(|c| {
+                        cav_core::voxel::coarse::CoarseBrick::of_chunk_cells(
+                            c,
+                            &self.world.grid,
+                            &self.world.densities,
+                        )
+                    }))
+                }
+                fn chunks_batch(
+                    &self,
+                    keys: &[ChunkKey],
+                ) -> Result<Vec<Option<cav_core::voxel::coarse::CoarseBrick>>, String> {
+                    keys.iter().map(|&k| self.chunk(k)).collect()
+                }
+                fn sample(&self, level: u8, key: ChunkKey) -> Option<cav_core::voxel::coarse::CoarseBrick> {
+                    self.inner.sample(level, key)
+                }
+            }
+            let source = MemoCoarseSource {
+                world,
+                inner: cav_sim::world::coarse::CoarseWorld::new(world),
+                memo: self,
+            };
+            world.coarse_brick_with_source(&source, level, key, &mut local_cache)
+        } else {
+            world.coarse_brick(level, key, &mut local_cache)
+        };
         if let Ok(ref val) = built {
             let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -538,11 +849,113 @@ impl SharedCoarseMemo {
         }
         let _flight = FlightGuard(self, (p_level, pk));
         let built = world
-            .build_unlinked_surface_with(p_level, pk, mesher, &mut |lvl, k| self.get_brick(world, lvl, k))?
+            .build_unlinked_surface_with(p_level, pk, mesher, &mut |lvl, k| {
+                if world.base.is_none() && p_level == 2 && k != pk {
+                    self.get_brick_for_mesh(world, lvl, k)
+                } else {
+                    self.get_brick(world, lvl, k)
+                }
+            })?
             .map(|(pb, sm)| (world.parent_error_cells(p_level - 1, &pb), Arc::new(sm)));
         let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.store_parent((p_level, pk), built.clone(), total);
+        Ok(built)
+    }
+
+    fn get_brick_for_mesh(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+    ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+        if level > 2 || world.base.is_some() {
+            return self.get_brick(world, level, key);
+        }
+        if !world.reaches_brick(level, key) {
+            return Ok(None);
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.empty_bricks.contains(&(level, key)) {
+                    return Ok(None);
+                }
+                if let Some(found) = guard.touch_brick((level, key)) {
+                    return Ok(Some(found));
+                }
+                if let Some(found) = guard.touch_mesh_brick((level, key)) {
+                    return Ok(Some(found));
+                }
+                if !guard.in_flight_mesh.contains(&(level, key)) {
+                    guard.in_flight_mesh.insert((level, key));
+                    break;
+                }
+                guard = self.cvar.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        struct MeshFlightGuard<'a>(&'a SharedCoarseMemo, Want);
+        impl Drop for MeshFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.in_flight_mesh.remove(&self.1);
+                self.0.cvar.notify_all();
+            }
+        }
+        let _flight = MeshFlightGuard(self, (level, key));
+        use cav_core::voxel::coarse::{CoarseBrick, CoarseSource, L0MeshInput, Probe};
+        let cw = cav_sim::world::coarse::CoarseWorld::new(world);
+        let built = match cw.probe(level, key) {
+            Probe::Empty => None,
+            Probe::Full(m) => {
+                let density = world.densities.get(usize::from(m)).copied().unwrap_or(0.0);
+                Some(Arc::new(CoarseBrick::uniform(level, key, &world.grid, m, density)))
+            }
+            Probe::Mixed if level == 1 => {
+                let mut cell_arcs: [Option<Arc<ChunkCells>>; 8] = Default::default();
+                let mut full_mat: [Option<u8>; 8] = [None; 8];
+                for octant in 0..8usize {
+                    let ck = ChunkKey::new(
+                        2 * key.x + (octant as i64 & 1),
+                        2 * key.y + ((octant as i64 >> 1) & 1),
+                        2 * key.z + ((octant as i64 >> 2) & 1),
+                    );
+                    match cw.probe(0, ck) {
+                        Probe::Empty => {}
+                        Probe::Full(m) => full_mat[octant] = Some(m),
+                        Probe::Mixed => cell_arcs[octant] = self.get_or_build_chunk(world, ck)?,
+                    }
+                }
+                let inputs: [L0MeshInput<'_>; 8] = std::array::from_fn(|o| {
+                    if let Some(m) = full_mat[o] {
+                        let density = world.densities.get(usize::from(m)).copied().unwrap_or(0.0);
+                        L0MeshInput::Full { material: m, density }
+                    } else if let Some(ref arc) = cell_arcs[o] {
+                        L0MeshInput::Cells(arc.as_ref())
+                    } else {
+                        L0MeshInput::Empty
+                    }
+                });
+                CoarseBrick::of_children_fields_from_l0(key, &inputs, &world.grid, &world.densities)
+                    .map(Arc::new)
+            }
+            Probe::Mixed => {
+                let mut children: [Option<Arc<CoarseBrick>>; 8] = Default::default();
+                for (octant, child) in children.iter_mut().enumerate() {
+                    let ck = ChunkKey::new(
+                        2 * key.x + (octant as i64 & 1),
+                        2 * key.y + ((octant as i64 >> 1) & 1),
+                        2 * key.z + ((octant as i64 >> 2) & 1),
+                    );
+                    *child = self.get_brick_for_mesh(world, 1, ck)?;
+                }
+                let refs: [Option<&CoarseBrick>; 8] = std::array::from_fn(|o| children[o].as_deref());
+                CoarseBrick::of_children_fields_only(level, key, &refs).map(Arc::new)
+            }
+        };
+        let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.store_mesh_brick((level, key), built.clone(), total);
         Ok(built)
     }
 
@@ -557,7 +970,13 @@ impl SharedCoarseMemo {
     > {
         let top_level = cav_sim::world::cut::WorldCut::new(world)
             .map_or(0, |w| cav_sim::world::cut::CutSource::top_level(&w));
-        let mut fetch_brick = |lvl: u8, k: ChunkKey| self.get_brick(world, lvl, k);
+        let mut fetch_brick = |lvl: u8, k: ChunkKey| {
+            if world.base.is_none() && lvl <= 2 {
+                self.get_brick_for_mesh(world, lvl, k)
+            } else {
+                self.get_brick(world, lvl, k)
+            }
+        };
         SURFACE_MESHER.with(|mesher| {
             world.build_linked_surface_with(
                 level,
@@ -1379,7 +1798,7 @@ impl Streaming {
                     cav_prof::count!(state, "stream.cache_misses", 1);
                 }
                 if let Some(Ok(mut cache)) = self.cache.as_ref().map(|c| c.lock()) {
-                    cache.store(hash, grid, key, cells.as_ref());
+                    cache.store(hash, grid, key, cells.as_deref());
                     self.notes.extend(cache.note());
                 }
                 self.keep_chunk(want, cells)
@@ -1487,7 +1906,7 @@ impl Streaming {
                             self.cache.as_ref().and_then(|c| c.lock().ok()?.load(hash, &world.grid, key))
                         })
                         .flatten()
-                        .map(Made::Cached)
+                        .map(|opt| Made::Cached(opt.map(Arc::new)))
                 })
                 .collect();
             let use_cut = self.use_cut;
@@ -1574,12 +1993,12 @@ impl Streaming {
     }
 
     /// Keeps a chunk made or read (or remembers it empty). True when it became resident.
-    fn keep_chunk(&mut self, want: Want, cells: Option<ChunkCells>) -> bool {
+    fn keep_chunk(&mut self, want: Want, cells: Option<Arc<ChunkCells>>) -> bool {
         match cells {
             Some(cells) if !self.fits(cells.bytes()) => false,
             Some(cells) => {
                 self.bytes += cells.bytes();
-                self.frame.chunks.insert(want.1, Arc::new(cells));
+                self.frame.chunks.insert(want.1, cells);
                 true
             }
             None => {
@@ -1600,6 +2019,7 @@ impl Streaming {
         #[cfg(test)]
         if self.disable_cut_sink {
             self.cuts.set_brick_sink(None);
+            self.cuts.set_chunk_sink(None);
             return;
         }
         let weak_sink = Arc::downgrade(&self.coarse_memo);
@@ -1608,7 +2028,14 @@ impl Streaming {
                 memo.deposit_brick(node, val);
             }
         });
+        let weak_chunk_sink = Arc::downgrade(&self.coarse_memo);
+        let chunk_sink: cav_sim::world::live_cut::ChunkSink = Arc::new(move |key, val| {
+            if let Some(memo) = weak_chunk_sink.upgrade() {
+                memo.deposit_chunk(key, val);
+            }
+        });
         self.cuts.set_brick_sink(Some(sink));
+        self.cuts.set_chunk_sink(Some(chunk_sink));
     }
 
     fn update_memo_budget(&self) {
@@ -1626,8 +2053,12 @@ thread_local! {
 fn make_one(world: &World, (level, key): Want, use_cut: bool, memo: Option<&SharedCoarseMemo>) -> Made {
     cav_prof::span!(L2, "stream.make", u32::from(level));
     if level == 0 {
-        match world.chunk(key) {
-            Ok(chunk) => Made::Chunk(chunk.as_ref().map(ChunkCells::of)),
+        let res = match memo {
+            Some(shared) => shared.get_or_build_chunk(world, key),
+            None => world.chunk(key).map(|opt| opt.map(|c| Arc::new(ChunkCells::of(&c)))),
+        };
+        match res {
+            Ok(cells) => Made::Chunk(cells),
             Err(why) => Made::Refused(format!("chunk {:?} is not drawn: {why}", key.to_array())),
         }
     } else if !use_cut {
