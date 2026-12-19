@@ -118,7 +118,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     let gc_d = gc_pos.direction;
     let gc_yaw = (-gc_d.y).atan2(-gc_d.x).to_degrees();
     let gc_pitch = (-gc_d.z).clamp(-1.0, 1.0).asin().to_degrees();
-    let view_gc = hdr_sky_view(0.0, gc_yaw, gc_pitch);
+    let view_gc = hdr_sky_view(0.03, gc_yaw, gc_pitch);
     let cam_gc = Camera::new(&view_gc, 1.0);
     let sky_cam_gc = SkyCamera::of(&cam_gc, TEST_SIZE, DEFAULT_OBSERVER_HEIGHT_M);
 
@@ -219,7 +219,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
             let el_deg = sin_el.asin().to_degrees();
             for ia in 0..n_az {
                 let az_deg = (ia as f64 + 0.5) * (360.0 / n_az as f64);
-                let v = hdr_sky_view(0.0, az_deg, -el_deg);
+                let v = hdr_sky_view(0.03, az_deg, -el_deg);
                 renderer.draw_complete(&gpu, &quad_target, make_frame(&scene, &v, None)).unwrap();
                 let res = quad_target.read_hdr_resolved_rgb(&gpu).unwrap().unwrap();
                 let ctr = res[32 * 64 + 32];
@@ -259,7 +259,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     );
 
     // 3. MW-5: Atmospheric transmittance extinction at 5 deg elevation (<= 2 % vs LUT) & reddening.
-    let view_5 = hdr_sky_view(0.0, gc_yaw, -5.0);
+    let view_5 = hdr_sky_view(0.03, gc_yaw, -5.0);
     let cam_5 = Camera::new(&view_5, 1.0);
     let sky_cam_5 = SkyCamera::of(&cam_5, TEST_SIZE, DEFAULT_OBSERVER_HEIGHT_M);
     let dir_5 = sky_cam_5.pixel_ray(128, 128);
@@ -313,7 +313,7 @@ fn gpu_mw3_no_star_doubling_and_with_catalogue_stars_control() {
     let vega_pos = cav_core::sky::star_local_position(vega, clock);
     let vd = vega_pos.direction;
     let view =
-        hdr_sky_view(0.0, (-vd.y).atan2(-vd.x).to_degrees(), (-vd.z).clamp(-1.0, 1.0).asin().to_degrees());
+        hdr_sky_view(0.03, (-vd.y).atan2(-vd.x).to_degrees(), (-vd.z).clamp(-1.0, 1.0).asin().to_degrees());
     let cam = Camera::new(&view, 1.0);
     let sky_cam = SkyCamera::of(&cam, TEST_SIZE, DEFAULT_OBSERVER_HEIGHT_M);
     let omega_px = pixel_solid_angle_sr(&sky_cam, 128, 128);
@@ -410,7 +410,7 @@ fn gpu_mw3_no_star_doubling_and_with_catalogue_stars_control() {
     let _ = MILKY_WAY_GC_DEC_DEG;
     let gd = gc_pos.direction;
     let gc_view =
-        hdr_sky_view(0.0, (-gd.y).atan2(-gd.x).to_degrees(), (-gd.z).clamp(-1.0, 1.0).asin().to_degrees());
+        hdr_sky_view(0.03, (-gd.y).atan2(-gd.x).to_degrees(), (-gd.z).clamp(-1.0, 1.0).asin().to_degrees());
     renderer.sky_gpu().lock().unwrap().sky = Sky {
         exposure_scale: pre_night,
         night_sky: NightSky::OFF,
@@ -513,7 +513,7 @@ fn gpu_mw1_mw6_data_look_zero_vram_solar_and_memory_ledger() {
     // 3. Verify Web rung (`1024x512` = 4 MiB) allocates exact 4 194 304 B texture.
     let renderer_web = Renderer::new(&gpu);
     let web_target = PaneTarget::new(&gpu, [128, 128]);
-    let web_view = hdr_sky_view(0.0, 0.0, -30.0);
+    let web_view = hdr_sky_view(0.03, 0.0, -30.0);
     // Warm up lazy HDR pipeline/dummy resources before measuring the Milky Way texture delta.
     renderer_web.sky_gpu().lock().unwrap().sky = Sky {
         exposure_scale: 1.0e8,
