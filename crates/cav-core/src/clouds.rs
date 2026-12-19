@@ -796,12 +796,14 @@ impl CloudC1Cpu {
         let sun_irradiance_cloud = [t_sun[0] * pi_s, t_sun[1] * pi_s, t_sun[2] * pi_s];
 
         // Ambient sky radiance illuminating the cloud deck (proportional to transmitted solar zenith
-        // cosine plus twilight floor in unit whites).
+        // cosine plus smooth twilight/night floor in unit whites, clamped in pre-exposed space so
+        // night `PreExposure` never overflows `f16` on twilight/overcast clouds).
         let day_factor = ((sun_dir[2] + 0.08) / 0.35).clamp(0.0, 1.0);
+        let night_floor = [0.002 * scale, 0.003 * scale, 0.006 * scale].map(|v| v.min(0.06));
         let sky_ambient_cloud = [
-            (0.09 * day_factor * t_sun[0] + 0.002) * scale,
-            (0.14 * day_factor * t_sun[1] + 0.003) * scale,
-            (0.24 * day_factor * t_sun[2] + 0.006) * scale,
+            0.09 * day_factor * t_sun[0] * scale + night_floor[0],
+            0.14 * day_factor * t_sun[1] * scale + night_floor[1],
+            0.24 * day_factor * t_sun[2] * scale + night_floor[2],
         ];
 
         let dual_phase = if control == CloudControl::IsotropicPhase {
@@ -1783,17 +1785,25 @@ impl CloudC2Cpu {
         let sun_irradiance_cloud = [t_sun[0] * pi_s, t_sun[1] * pi_s, t_sun[2] * pi_s];
 
         let day_factor = ((sun_dir[2] + 0.08) / 0.35).clamp(0.0, 1.0);
-        // Moonlit night fallback when sun < -6 deg (`voxel-clouds-plan.md` §2.2).
-        let moon_floor = if sun_dir[2] < -0.10 { 0.0025_f32 } else { 0.0 };
+        // Smooth moonlit night fallback below -4.5..-8 deg (`voxel-clouds-plan.md` §2.2), capped in
+        // pre-exposed units so night `PreExposure` keeps overcast/cumulus clouds in normal `f16`
+        // range rather than saturating to white.
+        let moon_t = ((-sun_dir[2] - 0.08) / 0.06).clamp(0.0, 1.0);
+        let moon_smooth = moon_t * moon_t * (3.0 - 2.0 * moon_t);
+        let moon_floor = 0.0025_f32 * moon_smooth;
+        let top_floor =
+            [(0.002 + moon_floor) * scale, (0.003 + moon_floor) * scale, (0.006 + moon_floor * 1.4) * scale]
+                .map(|v| v.min(0.06));
+        let bot_floor = [0.0015 * scale, 0.0015 * scale, 0.0020 * scale].map(|v| v.min(0.04));
         let sky_ambient_top = [
-            (0.11 * day_factor * t_sun[0] + 0.002 + moon_floor) * scale,
-            (0.16 * day_factor * t_sun[1] + 0.003 + moon_floor) * scale,
-            (0.28 * day_factor * t_sun[2] + 0.006 + moon_floor * 1.4) * scale,
+            0.11 * day_factor * t_sun[0] * scale + top_floor[0],
+            0.16 * day_factor * t_sun[1] * scale + top_floor[1],
+            0.28 * day_factor * t_sun[2] * scale + top_floor[2],
         ];
         let sky_ambient_bottom = [
-            (0.095 * day_factor * t_sun[0] + 0.0015) * scale,
-            (0.090 * day_factor * t_sun[1] + 0.0015) * scale,
-            (0.080 * day_factor * t_sun[2] + 0.0020) * scale,
+            0.095 * day_factor * t_sun[0] * scale + bot_floor[0],
+            0.090 * day_factor * t_sun[1] * scale + bot_floor[1],
+            0.080 * day_factor * t_sun[2] * scale + bot_floor[2],
         ];
 
         let dual_phase = if control == CloudControl::IsotropicPhase {

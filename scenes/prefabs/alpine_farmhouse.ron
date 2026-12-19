@@ -1,14 +1,14 @@
 (
-    description: "Wide low-slung alpine chalet-barn farmhouse (11.5 x 14.0 x 9.5 m) with deep stone stable plinth down to z = -3.0, broad timber upper loft, side lean-to firewood shelter, 35-deg terracotta gable roof, front balcony with flower boxes, recessed double barn doors, loft hay-door with pulley beam, warm recessed windows, stone chimney, and hanging doorway lantern.",
+    description: "Wide low-slung alpine chalet-barn farmhouse (11.5 x 14.0 x 9.5 m) with deep stone stable plinth down to z = -8.0, broad timber upper loft, side lean-to firewood shelter, 35-deg terracotta gable roof, front balcony with flower boxes, recessed double barn doors, loft hay-door with pulley beam, warm recessed windows, stone chimney, and hanging doorway lantern.",
     parts: [
-        // --- Stone basement / stable plinth (z = -3.0..3.0 m) ---
+        // --- Stone basement / stable plinth (z = -8.0..3.0 m) ---
         Cuboid(
-            min: (-4.6, -5.4, -3.0),
+            min: (-4.6, -5.4, -8.0),
             max: (4.6, 5.4, 3.0),
             material: "stone",
         ),
         Cuboid(
-            min: (-5.0, -5.8, -3.0),
+            min: (-5.0, -5.8, -8.0),
             max: (5.0, 5.8, 0.4),
             material: "dark-stone",
         ),
@@ -19,7 +19,7 @@
         ),
         // Front barn threshold & double barn doors (+Y North facade)
         Cuboid(
-            min: (-1.7, 5.4, -0.4),
+            min: (-1.7, 5.4, -8.0),
             max: (1.7, 6.3, 0.4),
             material: "dark-stone",
         ),
@@ -244,6 +244,11 @@
             material: "dark-timber",
         ),
         // --- Side lean-to firewood shelter on East (+X) side ---
+        Cuboid(
+            min: (4.8, -3.2, -8.0),
+            max: (6.05, 2.8, 0.42),
+            material: "dark-stone",
+        ),
         Cuboid(
             min: (5.55, -3.1, 0.4),
             max: (5.95, -2.7, 2.45),

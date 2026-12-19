@@ -1,0 +1,811 @@
+(
+    description: "Bustling harbourfront two-storey Greek taverna (15.0 x 13.5 x 8.5 m) with deep limestone quay foundation, blue-shuttered glowing windows, upper stone balcony, side staircase, wide waterfront timber pergola with swaying white-and-blue striped shade canvas, 4 wooden dining table sets with chairs, terracotta planters with bougainvillea, and warm glowing overhead festoon lights.",
+    parts: [
+        // --- Deep limestone foundation & waterfront dining terrace (z = -8.0..0.40 m) ---
+        Cuboid(
+            min: (-7.50, -6.00, -8.0),
+            max: (7.50, 0.60, 0.40),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-7.50, 0.60, -8.0),
+            max: (7.50, 7.20, 0.35),
+            material: "limestone",
+        ),
+        // Flagstone front terrace paving & wide waterfront entry step
+        Cuboid(
+            min: (-7.30, 0.60, 0.25),
+            max: (7.30, 7.05, 0.42),
+            material: "cobble-street",
+        ),
+        Cuboid(
+            min: (-2.80, 7.05, -8.0),
+            max: (2.80, 7.65, 0.22),
+            material: "limestone",
+        ),
+
+        // --- Ground-Floor Whitewashed Taverna Building (z = 0.40..4.05 m) ---
+        Cuboid(
+            min: (-7.50, -6.00, 0.40),
+            max: (7.50, 0.60, 4.05),
+            material: "whitewash",
+        ),
+        // Hollow ground-floor interior
+        Cuboid(
+            min: (-6.95, -5.45, 0.45),
+            max: (6.95, 0.05, 3.60),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Front arched entrance & window limestone surrounds (before cutouts)
+        Cuboid(
+            min: (-1.45, 0.05, 0.40),
+            max: (1.45, 0.72, 2.35),
+            material: "limestone",
+        ),
+        Cylinder(
+            p0: (0.0, 0.05, 2.35),
+            p1: (0.0, 0.72, 2.35),
+            r0: 1.45,
+            r1: 1.45,
+            material: "limestone",
+        ),
+        // Cutouts for centre door & flanking ground dining windows
+        Cuboid(
+            min: (-1.10, -0.10, 0.40),
+            max: (1.10, 0.85, 2.35),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cylinder(
+            p0: (0.0, -0.10, 2.35),
+            p1: (0.0, 0.85, 2.35),
+            r0: 1.10,
+            r1: 1.10,
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-5.35, -0.10, 1.10),
+            max: (-3.15, 0.85, 2.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (3.15, -0.10, 1.10),
+            max: (5.35, 0.85, 2.75),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Aegean-blue double doors + glowing arched fanlight
+        Cuboid(
+            min: (-1.05, 0.00, 0.40),
+            max: (-0.06, 0.35, 2.35),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (0.06, 0.00, 0.40),
+            max: (1.05, 0.35, 2.35),
+            material: "aegean-blue",
+        ),
+        Cylinder(
+            p0: (0.0, 0.00, 2.35),
+            p1: (0.0, 0.35, 2.35),
+            r0: 0.96,
+            r1: 0.96,
+            material: "window-glow",
+        ),
+        // Ground-floor glowing windows + Aegean-blue shutters
+        Cuboid(
+            min: (-5.30, 0.00, 1.15),
+            max: (-3.20, 0.38, 2.70),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-5.95, 0.45, 1.10),
+            max: (-5.45, 0.82, 2.75),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-3.05, 0.45, 1.10),
+            max: (-2.55, 0.82, 2.75),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (3.20, 0.00, 1.15),
+            max: (5.30, 0.38, 2.70),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (2.55, 0.45, 1.10),
+            max: (3.05, 0.82, 2.75),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (5.45, 0.45, 1.10),
+            max: (5.95, 0.82, 2.75),
+            material: "aegean-blue",
+        ),
+
+        // --- Upper Second Storey & Rooftop Terrace Parapet (z = 4.05..8.50 m) ---
+        Cuboid(
+            min: (-7.35, -6.00, 4.05),
+            max: (3.85, -0.80, 7.65),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-6.85, -5.50, 4.10),
+            max: (3.35, -1.30, 7.20),
+            material: "whitewash",
+            cutout: true,
+        ),
+        // Upper roof parapet & terracotta chimney rising to z = 8.50 m
+        Cuboid(
+            min: (-7.35, -6.00, 7.65),
+            max: (3.85, -5.60, 8.10),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-7.35, -1.20, 7.65),
+            max: (3.85, -0.80, 8.10),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-7.35, -5.60, 7.65),
+            max: (-6.95, -1.20, 8.10),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.45, -5.60, 7.65),
+            max: (3.85, -1.20, 8.10),
+            material: "whitewash",
+        ),
+        Cylinder(
+            p0: (-5.80, -4.60, 7.60),
+            p1: (-5.80, -4.60, 8.50),
+            r0: 0.36,
+            r1: 0.30,
+            material: "terracotta",
+        ),
+        // Upper-storey blue-shuttered glowing windows & balcony doorway
+        Cuboid(
+            min: (-5.45, -1.40, 4.85),
+            max: (-3.95, -0.60, 6.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-5.40, -1.25, 4.90),
+            max: (-4.00, -0.85, 6.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (-6.00, -0.85, 4.85),
+            max: (-5.55, -0.50, 6.45),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-3.85, -0.85, 4.85),
+            max: (-3.40, -0.50, 6.45),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-2.35, -1.40, 4.15),
+            max: (-0.95, -0.60, 6.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (-2.30, -1.25, 4.15),
+            max: (-1.00, -0.85, 6.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (0.65, -1.40, 4.85),
+            max: (2.15, -0.60, 6.45),
+            material: "whitewash",
+            cutout: true,
+        ),
+        Cuboid(
+            min: (0.70, -1.25, 4.90),
+            max: (2.10, -0.85, 6.40),
+            material: "window-glow",
+        ),
+        Cuboid(
+            min: (0.10, -0.85, 4.85),
+            max: (0.55, -0.50, 6.45),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (2.25, -0.85, 4.85),
+            max: (2.70, -0.50, 6.45),
+            material: "aegean-blue",
+        ),
+
+        // --- Upper Stone Balcony (y = -0.80..0.95, z = 3.85..5.10 m) ---
+        Cuboid(
+            min: (-7.35, -0.80, 3.85),
+            max: (3.85, 0.95, 4.22),
+            material: "limestone",
+        ),
+        // Stone balcony corbels
+        Cuboid(
+            min: (-6.50, 0.25, 3.45),
+            max: (-6.00, 0.85, 3.90),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-2.00, 0.25, 3.45),
+            max: (-1.50, 0.85, 3.90),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (2.50, 0.25, 3.45),
+            max: (3.00, 0.85, 3.90),
+            material: "limestone",
+        ),
+        // Blue & timber balcony railing
+        Cuboid(
+            min: (-7.35, 0.65, 4.22),
+            max: (3.85, 0.95, 4.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-7.35, 0.68, 4.95),
+            max: (3.85, 0.95, 5.20),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-7.35, 0.68, 4.22),
+            max: (-7.00, 0.95, 5.15),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-3.80, 0.68, 4.22),
+            max: (-3.45, 0.95, 5.15),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-0.25, 0.68, 4.22),
+            max: (0.10, 0.95, 5.15),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (3.50, 0.68, 4.22),
+            max: (3.85, 0.95, 5.15),
+            material: "aegean-blue",
+        ),
+        // Balcony flowerbox
+        Ellipsoid(
+            centre: (-4.55, 0.85, 5.05),
+            radii: (0.95, 0.55, 0.55),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (1.55, 0.85, 5.05),
+            radii: (0.95, 0.55, 0.55),
+            material: "bougainvillea",
+        ),
+
+        // --- East Roof Terrace & Exterior Stone Staircase (x = 4.0..7.5, z = 0.4..4.5 m) ---
+        Cuboid(
+            min: (3.85, -6.00, 4.05),
+            max: (7.50, -5.60, 4.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (7.10, -5.60, 4.05),
+            max: (7.50, 0.60, 4.85),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.85, 0.20, 4.05),
+            max: (7.10, 0.60, 4.85),
+            material: "whitewash",
+        ),
+        // Exterior stone stair flights along East flank
+        Cuboid(
+            min: (7.50, -5.60, -8.0),
+            max: (8.60, -0.50, 0.40),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (7.50, -1.60, 0.40),
+            max: (8.60, -0.50, 1.30),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (7.50, -2.80, 0.40),
+            max: (8.60, -1.50, 2.20),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (7.50, -4.00, 0.40),
+            max: (8.60, -2.70, 3.10),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (7.50, -5.40, 0.40),
+            max: (8.60, -3.90, 4.05),
+            material: "whitewash",
+        ),
+
+        // --- Wide Waterfront Timber Pergola (y = 0.60..6.85, z = 0.35..3.95 m) ---
+        // 5 Stone plinths & whitewashed masonry columns
+        Cuboid(
+            min: (-7.20, 6.20, 0.35),
+            max: (-6.45, 6.95, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-7.10, 6.30, 0.85),
+            max: (-6.55, 6.85, 3.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-3.75, 6.20, 0.35),
+            max: (-3.00, 6.95, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-3.65, 6.30, 0.85),
+            max: (-3.10, 6.85, 3.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (-0.38, 6.20, 0.35),
+            max: (0.38, 6.95, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (-0.28, 6.30, 0.85),
+            max: (0.28, 6.85, 3.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (3.00, 6.20, 0.35),
+            max: (3.75, 6.95, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (3.10, 6.30, 0.85),
+            max: (3.65, 6.85, 3.55),
+            material: "whitewash",
+        ),
+        Cuboid(
+            min: (6.45, 6.20, 0.35),
+            max: (7.20, 6.95, 0.85),
+            material: "limestone",
+        ),
+        Cuboid(
+            min: (6.55, 6.30, 0.85),
+            max: (7.10, 6.85, 3.55),
+            material: "whitewash",
+        ),
+        // Dark-timber pergola ledger & outer carrier beams
+        Cuboid(
+            min: (-7.35, 6.35, 3.55),
+            max: (7.35, 6.80, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-7.35, 0.60, 3.55),
+            max: (7.35, 1.02, 3.92),
+            material: "dark-timber",
+        ),
+        // Cross-tie timber rafters (all >= 0.35 m)
+        Cuboid(
+            min: (-7.00, 0.60, 3.55),
+            max: (-6.65, 6.95, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-3.55, 0.60, 3.55),
+            max: (-3.20, 6.95, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-0.18, 0.60, 3.55),
+            max: (0.18, 6.95, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (3.20, 0.60, 3.55),
+            max: (3.55, 6.95, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (6.65, 0.60, 3.55),
+            max: (7.00, 6.95, 3.92),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.28, 0.60, 3.85),
+            max: (-4.92, 6.95, 4.18),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (-1.88, 0.60, 3.85),
+            max: (-1.52, 6.95, 4.18),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (1.52, 0.60, 3.85),
+            max: (1.88, 6.95, 4.18),
+            material: "timber",
+        ),
+        Cuboid(
+            min: (4.92, 0.60, 3.85),
+            max: (5.28, 6.95, 4.18),
+            material: "timber",
+        ),
+
+        // --- Swaying White-and-Blue Striped Shade Canvas (ClothSail) ---
+        RotatedBox(
+            centre: (-5.95, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (-5.95, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (-4.30, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (-4.30, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (-2.55, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (-2.55, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (-0.90, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (-0.90, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (0.90, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (0.90, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (2.55, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (2.55, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (4.30, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-sail",
+            sway: Some(ClothSail(
+                pin: (4.30, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+        RotatedBox(
+            centre: (5.95, 3.80, 4.15),
+            size: (1.45, 5.40, 0.35),
+            rot_deg: (-2.5, 0.0, 0.0),
+            material: "cloth-banner",
+            sway: Some(ClothSail(
+                pin: (5.95, 1.10, 4.20),
+                span_m: 5.40,
+            )),
+        ),
+
+        // --- 4 Outdoor Wooden Dining Table Sets & Chairs on Waterfront Terrace ---
+        // Table 1 (West bay, x = -5.1, y = 3.8)
+        Cuboid(
+            min: (-5.35, 3.55, 0.42),
+            max: (-4.85, 4.05, 1.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-5.85, 3.10, 1.10),
+            max: (-4.35, 4.50, 1.44),
+            material: "timber",
+        ),
+        Ellipsoid(
+            centre: (-5.10, 3.80, 1.60),
+            radii: (0.20, 0.20, 0.22),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (-6.45, 3.55, 0.42),
+            max: (-6.00, 4.05, 1.32),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-4.20, 3.55, 0.42),
+            max: (-3.75, 4.05, 1.32),
+            material: "aegean-blue",
+        ),
+
+        // Table 2 (Centre-West bay, x = -1.7, y = 4.2)
+        Cuboid(
+            min: (-1.95, 3.95, 0.42),
+            max: (-1.45, 4.45, 1.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (-2.45, 3.50, 1.10),
+            max: (-0.95, 4.90, 1.44),
+            material: "timber",
+        ),
+        Ellipsoid(
+            centre: (-1.70, 4.20, 1.60),
+            radii: (0.20, 0.20, 0.22),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (-3.05, 3.95, 0.42),
+            max: (-2.60, 4.45, 1.32),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (-0.80, 3.95, 0.42),
+            max: (-0.35, 4.45, 1.32),
+            material: "aegean-blue",
+        ),
+
+        // Table 3 (Centre-East bay, x = 1.7, y = 4.2)
+        Cuboid(
+            min: (1.45, 3.95, 0.42),
+            max: (1.95, 4.45, 1.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (0.95, 3.50, 1.10),
+            max: (2.45, 4.90, 1.44),
+            material: "timber",
+        ),
+        Ellipsoid(
+            centre: (1.70, 4.20, 1.60),
+            radii: (0.20, 0.20, 0.22),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (0.35, 3.95, 0.42),
+            max: (0.80, 4.45, 1.32),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (2.60, 3.95, 0.42),
+            max: (3.05, 4.45, 1.32),
+            material: "aegean-blue",
+        ),
+
+        // Table 4 (East bay, x = 5.1, y = 3.8)
+        Cuboid(
+            min: (4.85, 3.55, 0.42),
+            max: (5.35, 4.05, 1.12),
+            material: "dark-timber",
+        ),
+        Cuboid(
+            min: (4.35, 3.10, 1.10),
+            max: (5.85, 4.50, 1.44),
+            material: "timber",
+        ),
+        Ellipsoid(
+            centre: (5.10, 3.80, 1.60),
+            radii: (0.20, 0.20, 0.22),
+            material: "lamp-glow",
+        ),
+        Cuboid(
+            min: (3.75, 3.55, 0.42),
+            max: (4.20, 4.05, 1.32),
+            material: "aegean-blue",
+        ),
+        Cuboid(
+            min: (6.00, 3.55, 0.42),
+            max: (6.45, 4.05, 1.32),
+            material: "aegean-blue",
+        ),
+
+        // --- Terracotta Planters & Climbing Bougainvillea ---
+        Cylinder(
+            p0: (-6.85, 5.55, 0.42),
+            p1: (-6.85, 5.55, 1.25),
+            r0: 0.36,
+            r1: 0.44,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (-6.85, 5.55, 1.55),
+            radii: (0.62, 0.62, 0.55),
+            material: "olive-mid",
+        ),
+        Cylinder(
+            p0: (6.85, 5.55, 0.42),
+            p1: (6.85, 5.55, 1.25),
+            r0: 0.36,
+            r1: 0.44,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (6.85, 5.55, 1.55),
+            radii: (0.62, 0.62, 0.55),
+            material: "olive-mid",
+        ),
+        Cylinder(
+            p0: (-1.65, 1.15, 0.42),
+            p1: (-1.65, 1.15, 1.15),
+            r0: 0.34,
+            r1: 0.42,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (-1.65, 1.15, 1.45),
+            radii: (0.55, 0.55, 0.45),
+            material: "wildflower-gold",
+        ),
+        Cylinder(
+            p0: (1.65, 1.15, 0.42),
+            p1: (1.65, 1.15, 1.15),
+            r0: 0.34,
+            r1: 0.42,
+            material: "terracotta",
+        ),
+        Ellipsoid(
+            centre: (1.65, 1.15, 1.45),
+            radii: (0.55, 0.55, 0.45),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (-6.80, 6.55, 3.25),
+            radii: (0.95, 0.85, 1.10),
+            material: "bougainvillea",
+        ),
+        Ellipsoid(
+            centre: (6.80, 6.55, 3.25),
+            radii: (0.95, 0.85, 1.10),
+            material: "bougainvillea",
+        ),
+
+        // --- Warm Glowing Overhead Festoon Lights (RopeCable + RopeHanging) ---
+        // Festoon cables strung across pergola spans
+        Cylinder(
+            p0: (-6.80, 6.35, 3.55),
+            p1: (0.00, 1.00, 3.55),
+            r0: 0.16,
+            r1: 0.16,
+            material: "rope",
+            sway: Some(RopeCable(
+                p0: (-6.80, 6.35, 3.55),
+                p1: (0.00, 1.00, 3.55),
+            )),
+        ),
+        Cylinder(
+            p0: (0.00, 1.00, 3.55),
+            p1: (6.80, 6.35, 3.55),
+            r0: 0.16,
+            r1: 0.16,
+            material: "rope",
+            sway: Some(RopeCable(
+                p0: (0.00, 1.00, 3.55),
+                p1: (6.80, 6.35, 3.55),
+            )),
+        ),
+        Cylinder(
+            p0: (-6.80, 6.35, 3.55),
+            p1: (6.80, 6.35, 3.55),
+            r0: 0.16,
+            r1: 0.16,
+            material: "rope",
+            sway: Some(RopeCable(
+                p0: (-6.80, 6.35, 3.55),
+                p1: (6.80, 6.35, 3.55),
+            )),
+        ),
+        // Hanging glowing festoon bulbs (RopeHanging)
+        Ellipsoid(
+            centre: (-5.10, 5.00, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-3.40, 3.65, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-1.70, 2.35, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (1.70, 2.35, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (3.40, 3.65, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (5.10, 5.00, 3.15),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (-1.70, 6.35, 3.10),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+        Ellipsoid(
+            centre: (1.70, 6.35, 3.10),
+            radii: (0.22, 0.22, 0.24),
+            material: "lamp-glow",
+            sway: Some(RopeHanging(
+                top_z: 3.55,
+                length_m: 0.65,
+                rigid_bob: true,
+            )),
+        ),
+    ],
+)

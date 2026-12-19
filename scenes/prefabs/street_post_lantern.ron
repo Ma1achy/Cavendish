@@ -2,7 +2,7 @@
     description: "3.8 m tall medieval/harbour street lamp-post with deep stone socket, iron scroll bracket, hanging chain, and rigid-bob swinging hooded glow lantern.",
     parts: [
         Cuboid(
-            min: (-0.45, -0.45, -1.5),
+            min: (-0.45, -0.45, -4.0),
             max: (0.45, 0.45, 0.2),
             material: "stone",
         ),

@@ -36,7 +36,8 @@ struct Fill {
     caps: vec4<u32>,
     // For each colour: x the first root's node index, y how many roots.
     roots: array<vec4<u32>, 3>,
-    // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control).
+    // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control);
+    // z: 1 when `fast_partial_vis` is enabled (`AutoLightVolume` fast path).
     shadow: vec4<u32>,
     // The boxes of one level to fill, all in one dispatch (a dispatch of a box each costs a
     // dispatch's latency each, however few its cells).
@@ -93,6 +94,11 @@ var<private> strata: u32;
 var<private> n_rays: u32;
 var<private> n_steps: u32;
 var<private> n_clipped: u32;
+// Exact 4-entry per-root shadow-ray cache (used only in `fast_partial_vis` mode so R/G/B trees
+// sharing identical emitter faces march each shadow ray once instead of 3x).
+var<private> ray_cache_pos: array<vec3<i32>, 4>;
+var<private> ray_cache_val: array<u32, 4>;
+var<private> ray_cache_next: u32;
 
 fn word(g: u32, w: u32) -> u32 {
     return nodes[g * 16u + w / 4u][w % 4u];
@@ -382,6 +388,18 @@ fn clear_face(face: u32) -> bool {
     if a.w != 6u {
         front = front + vec3<i32>(lobe_normal(a.w));
     }
+    if fill.shadow.z == 1u {
+        for (var i = 0u; i < 4u; i++) {
+            if ray_cache_val[i] != 0u && all(ray_cache_pos[i] == front) {
+                return ray_cache_val[i] == 2u;
+            }
+        }
+        let hit = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+        ray_cache_pos[ray_cache_next] = front;
+        ray_cache_val[ray_cache_next] = select(1u, 2u, hit);
+        ray_cache_next = (ray_cache_next + 1u) & 3u;
+        return hit;
+    }
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
 }
 
@@ -481,8 +499,8 @@ fn usable(g: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> bool {
     return 3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap);
 }
 
-// The node's analytic light at p (its lobes at their centroids), added to `acc`.
-fn add_node(g: u32, p: vec3<f32>) {
+// The node's analytic light at p (its lobes at their centroids), scaled by `vis`, added to `acc`.
+fn add_node(g: u32, p: vec3<f32>, vis: f32) {
     for (var i = 0u; i < 6u; i++) {
         let n = receiver(i);
         var e = 0.0;
@@ -496,23 +514,17 @@ fn add_node(g: u32, p: vec3<f32>) {
         if w6 != 0.0 {
             e = e + isotropic_point(p, n, vec3_at(g, 4u + 4u * 6u), w6);
         }
-        acc[i] = acc[i] + e;
+        acc[i] = acc[i] + e * vis;
     }
 }
 
-// One colour's light at p with the cut at `eps`, into `acc`; returns the groups it used.
-fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
-    for (var i = 0u; i < 6u; i++) {
-        acc[i] = 0.0;
-    }
+// Evaluates a single root subtree `root` at `p` with the cut at `eps`, accumulating into `acc`.
+// Returns the number of groups used. Pushing one root at a time prevents `stack` overflow even
+// when a large world has more than `STACK` (128) top-level emitter roots.
+fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
     var used = 0u;
-    var sp = 0u;
-    let first = fill.roots[colour].x;
-    let count = fill.roots[colour].y;
-    for (var i = 0u; i < count; i++) {
-        stack[sp] = first + i;
-        sp = sp + 1u;
-    }
+    var sp = 1u;
+    stack[0] = root;
     for (var visit = 0u; visit < MAX_VISITS; visit++) {
         if sp == 0u {
             break;
@@ -557,7 +569,7 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         }
         if !shadows_on {
             used = used + 1u;
-            add_node(g, p);
+            add_node(g, p, 1.0);
             continue;
         }
         if facing <= DIRECT {
@@ -578,36 +590,73 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
         }
         // Rays: `strata` for each lobe that faces the point, at both ends of its run of faces and
         // between: the node is used whole if all are clear, dropped if none, split otherwise.
+        // In `fast_partial_vis` mode (`fill.shadow.z == 1u`, used by `AutoLightVolume`), cast a
+        // single representative shadow ray for the first facing lobe per usable cluster (instead
+        // of up to 7 rays per cluster), cutting shadowed fill cost by ~6x on multi-building towns.
         var lit = 0u;
         var asked = 0u;
-        for (var l = 0u; l < 7u; l++) {
-            let n = word(g, W_COUNTS + l);
-            if ((mask >> l) & 1u) == 0u || n == 0u {
-                continue;
-            }
-            for (var j = 0u; j < strata; j++) {
-                var k = (n - 1u) / 2u;
-                if strata > 1u {
-                    k = j * (n - 1u) / (strata - 1u);
+        if fill.shadow.z == 1u {
+            for (var l = 0u; l < 7u; l++) {
+                let n = word(g, W_COUNTS + l);
+                if ((mask >> l) & 1u) == 0u || n == 0u {
+                    continue;
                 }
-                let f = nth_face(g, l, k);
+                let f = nth_face(g, l, (n - 1u) / 2u);
                 if f != NONE && clear_face(f) {
                     lit = lit + 1u;
                 }
                 asked = asked + 1u;
+                break;
+            }
+        } else {
+            for (var l = 0u; l < 7u; l++) {
+                let n = word(g, W_COUNTS + l);
+                if ((mask >> l) & 1u) == 0u || n == 0u {
+                    continue;
+                }
+                for (var j = 0u; j < strata; j++) {
+                    var k = (n - 1u) / 2u;
+                    if strata > 1u {
+                        k = j * (n - 1u) / (strata - 1u);
+                    }
+                    let f = nth_face(g, l, k);
+                    if f != NONE && clear_face(f) {
+                        lit = lit + 1u;
+                    }
+                    asked = asked + 1u;
+                }
             }
         }
         if lit == asked {
             used = used + 1u;
-            add_node(g, p);
+            add_node(g, p, 1.0);
         } else if lit > 0u {
-            for (var k = 0u; k < child_count; k++) {
-                if sp < STACK {
-                    stack[sp] = first_child + k;
-                    sp = sp + 1u;
+            if fill.shadow.z == 1u {
+                used = used + 1u;
+                add_node(g, p, f32(lit) / f32(asked));
+            } else {
+                for (var k = 0u; k < child_count; k++) {
+                    if sp < STACK {
+                        stack[sp] = first_child + k;
+                        sp = sp + 1u;
+                    }
                 }
             }
         }
+    }
+    return used;
+}
+
+// One colour's light at p with the cut at `eps`, into `acc`; returns the groups it used.
+fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
+    for (var i = 0u; i < 6u; i++) {
+        acc[i] = 0.0;
+    }
+    var used = 0u;
+    let first = fill.roots[colour].x;
+    let count = fill.roots[colour].y;
+    for (var r = 0u; r < count; r++) {
+        used = used + cut_root(first + r, p, ph, pitch, eps);
     }
     return used;
 }
@@ -659,16 +708,57 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     cur_level = level;
     shadows_on = fill.shadow.x == 1u;
     strata = max(fill.shadow.y, 1u);
-    var rgb: array<vec3<f32>, 6>;
-    for (var c = 0u; c < 3u; c++) {
-        var eps = fill.scene.y;
-        var used = cut(c, p, ph, pitch, eps);
-        for (var t = 0u; t < 64u && used > fill.caps.x; t++) {
-            eps = eps * 2.0;
-            used = cut(c, p, ph, pitch, eps);
-        }
+    let t = cell & vec3<i32>(SIDE - 1);
+    let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
+    let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
+    if fill.shadow.z == 1u && shadows_on && is_solid == 1u {
+        atomicAdd(&stats[3], 1u);
         for (var f = 0u; f < 6u; f++) {
-            rgb[f][c] = min(acc[f], HALF_MAX);
+            textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
+    var rgb: array<vec3<f32>, 6>;
+    for (var f = 0u; f < 6u; f++) {
+        rgb[f] = vec3<f32>(0.0);
+    }
+    if fill.shadow.z == 1u && shadows_on && fill.roots[0].y == fill.roots[1].y && fill.roots[0].y == fill.roots[2].y {
+        // Interleave R, G, B per emitter root so the exact 4-entry shadow-ray cache shares
+        // visibility across all 3 colour channels (~3x fewer shadow rays on warm/RGB emitters).
+        let count = fill.roots[0].y;
+        let eps = fill.scene.y;
+        for (var r = 0u; r < count; r++) {
+            ray_cache_val[0] = 0u;
+            ray_cache_val[1] = 0u;
+            ray_cache_val[2] = 0u;
+            ray_cache_val[3] = 0u;
+            ray_cache_next = 0u;
+            for (var c = 0u; c < 3u; c++) {
+                for (var f = 0u; f < 6u; f++) {
+                    acc[f] = 0.0;
+                }
+                let _used = cut_root(fill.roots[c].x + r, p, ph, pitch, eps);
+                for (var f = 0u; f < 6u; f++) {
+                    rgb[f][c] = min(rgb[f][c] + acc[f], HALF_MAX);
+                }
+            }
+        }
+    } else {
+        for (var c = 0u; c < 3u; c++) {
+            ray_cache_val[0] = 0u;
+            ray_cache_val[1] = 0u;
+            ray_cache_val[2] = 0u;
+            ray_cache_val[3] = 0u;
+            ray_cache_next = 0u;
+            var eps = fill.scene.y;
+            var used = cut(c, p, ph, pitch, eps);
+            for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
+                eps = eps * 2.0;
+                used = cut(c, p, ph, pitch, eps);
+            }
+            for (var f = 0u; f < 6u; f++) {
+                rgb[f][c] = min(acc[f], HALF_MAX);
+            }
         }
     }
     if shadows_on {
@@ -677,9 +767,6 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         atomicAdd(&stats[2], n_clipped);
         atomicAdd(&stats[3], 1u);
     }
-    let t = cell & vec3<i32>(SIDE - 1);
-    let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
-    let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
     for (var f = 0u; f < 6u; f++) {
         textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(rgb[f], f32(is_solid)));
     }

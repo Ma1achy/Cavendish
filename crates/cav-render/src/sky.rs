@@ -38,7 +38,11 @@ use cav_core::sky::disc::{
     full_moon_toa_radiance, hapke_opposition_b, hapke_scattering_s, jensen_earthshine_w_m2,
     lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, sun_uniform_radiance,
 };
-use cav_core::sky::{HARD_SWITCH_MINUS_18_SIN, HandoverControl, MoonState, NightSky, SUN_ANGULAR_RADIUS_RAD};
+use cav_core::sky::{
+    BRIGHT_STAR_MAGNITUDE_LIMIT, HARD_SWITCH_MINUS_18_SIN, HandoverControl, JulianDate, MoonState, NightSky,
+    SUN_ANGULAR_RADIUS_RAD, Site, SkyClock, bright_star_catalogue, star_icrs_at_epoch,
+    star_icrs_to_local_matrix, star_toa_flux_rgb_uw_sr,
+};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
 
@@ -85,6 +89,21 @@ pub const fn splat_shader_source() -> &'static str {
         include_str!("sky.wgsl"),
         "\n",
         include_str!("sky_disc_splat.wgsl")
+    )
+}
+
+/// WGSL source of the HDR bright-star projection, extinction, bloom-splat, and scene-readd passes
+/// (`tone.wgsl` + `clouds_c1.wgsl` + `sky.wgsl` + `sky_stars.wgsl`).
+#[must_use]
+pub const fn stars_shader_source() -> &'static str {
+    concat!(
+        include_str!("tone.wgsl"),
+        "\n",
+        include_str!("clouds_c1.wgsl"),
+        "\n",
+        include_str!("sky.wgsl"),
+        "\n",
+        include_str!("sky_stars.wgsl")
     )
 }
 
@@ -279,6 +298,83 @@ pub enum DiscControl {
     NoTransmittance,
 }
 
+/// Test-only failing controls for bright-star rendering (`TASK-S21-32`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StarControl {
+    /// Physical BSC5 catalogue, `B-V` Planckian chromaticity, `TransmittanceLut` extinction, and
+    /// `TASK-S21-20` bilinear emitter splat rule.
+    #[default]
+    None,
+    /// Paired failing control (`ST-5`): naive pixel-centre rasterised point (`r = 0.31 px`)
+    /// without bilinear splatting (`~330–390 %` flux variation and flicker under sub-pixel pan).
+    RasterisedNoSplat,
+    /// Paired failing control (`ST-4`): bypasses `TransmittanceLut` extinction so low-elevation
+    /// stars stay at `100 %` TOA flux instead of dimming by the LUT's extinction.
+    NoTransmittance,
+}
+
+/// Single synthetic or catalogue star specimen used for isolated CPU/GPU tests (`TASK-S21-32`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StarSpecimen {
+    /// Unit direction (either local ENU `(east, north, up)` when `is_local` is `true`, or J2000 ICRS).
+    pub dir: [f32; 3],
+    /// When `true`, `dir` is already in local ENU `(east, north, up)`.
+    pub is_local: bool,
+    /// Apparent visual magnitude `V` (e.g. `-1.46` for Sirius).
+    pub v_mag: f32,
+    /// Johnson `B - V` colour index (e.g. `0.00` for Sirius, `1.85` for Betelgeuse).
+    pub b_v: f32,
+}
+
+/// Bright-star field configuration on [`Sky`] (`TASK-S21-32`, `atmosphere.md` §5.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StarField {
+    /// Whether catalogue stars are rendered onto the HDR sky (`false` in [`Sky::default`]; enabled
+    /// automatically by `LookSpec::solar` / `--tod`).
+    pub enabled: bool,
+    /// Astronomical clock (`site` and UTC `when`) orienting the J2000 celestial sphere.
+    pub clock: SkyClock,
+    /// Naked-eye visual magnitude cut-off (`6.0` by default).
+    pub max_magnitude: f32,
+    /// Optional single-star override for isolated flux/pan/extinction tests (`None` = full BSC5).
+    pub single_star: Option<StarSpecimen>,
+    /// Test-only control (`StarControl::None` by default).
+    pub control: StarControl,
+}
+
+impl Default for StarField {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl StarField {
+    /// Default winter-night Beecroft astronomical clock (`2026-01-15T23:00:00Z`), placing Orion,
+    /// Sirius, Capella, Aldebaran, and Polaris cleanly in the Oxford sky.
+    #[must_use]
+    pub fn default_clock() -> SkyClock {
+        SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, 1, 15, 23, 0, 0.0))
+    }
+
+    /// Stars disabled (`Sky::default()` keeps bare-sky parity tests untouched).
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            clock: Self::default_clock(),
+            max_magnitude: BRIGHT_STAR_MAGNITUDE_LIMIT,
+            single_star: None,
+            control: StarControl::None,
+        }
+    }
+
+    /// Stars enabled with the full `V <= 6.0` BSC5 catalogue at [`Self::default_clock`].
+    #[must_use]
+    pub fn default_enabled() -> Self {
+        Self { enabled: true, ..Self::off() }
+    }
+}
+
 /// Configuration of the beauty look's sky dome (`Atmosphere` or `Analytic`) plus Sun and Moon
 /// discs (`TASK-S21-30`), shared between the GPU sky pass and its CPU `f32` twin.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -329,6 +425,8 @@ pub struct Sky {
     pub night_sky: NightSky,
     /// Test-only twilight-to-night handover control (`HandoverControl::None` continuous by default).
     pub handover_control: HandoverControl,
+    /// Bright-star catalogue field (`StarField::OFF` by default; enabled by `LookSpec::solar`).
+    pub stars: StarField,
 }
 
 impl Default for Sky {
@@ -352,6 +450,7 @@ impl Default for Sky {
             disc_control: DiscControl::None,
             night_sky: NightSky::JENSEN_2001,
             handover_control: HandoverControl::None,
+            stars: StarField::off(),
         }
     }
 }
@@ -421,6 +520,150 @@ impl Sky {
         let sun = normalise3(sun_direction);
         let disc_rgb = self.sample_discs_point_twin(atm, transmittance, observer_height_m, dir, sun);
         [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
+    }
+
+    /// Exact `f32` CPU twin of `sky_stars.wgsl`: projects enabled stars onto `camera.size` and
+    /// accumulates bilinear splats (or `StarControl::RasterisedNoSplat`) into `out_buf` (`width *
+    /// height` linear RGB pixel-whites).
+    pub fn splat_stars_cpu_twin(
+        &self,
+        atm: &Atmosphere,
+        transmittance: Option<&TransmittanceLut>,
+        camera: &SkyCamera,
+        out_buf: &mut [[f32; 3]],
+    ) {
+        if !self.stars.enabled {
+            return;
+        }
+        let vp_w = camera.size[0] as i32;
+        let vp_h = camera.size[1] as i32;
+        if vp_w <= 0 || vp_h <= 0 {
+            return;
+        }
+        let r2 = dot3(camera.right_scaled, camera.right_scaled);
+        let u2 = dot3(camera.up_scaled, camera.up_scaled);
+        if !r2.is_finite() || r2 <= 0.0 || !u2.is_finite() || u2 <= 0.0 {
+            return;
+        }
+        let r_len = r2.sqrt();
+        let u_len = u2.sqrt();
+        let inv_w = 1.0 / (vp_w as f32);
+        let inv_h = 1.0 / (vp_h as f32);
+        let d_area_tan = (2.0 * r_len * inv_w) * (2.0 * u_len * inv_h);
+        let sin_horiz =
+            horizon_cos_f32(atm.ground_radius_m as f32, camera.observer_height_m).clamp(-1.0, 0.0);
+        let mat = star_icrs_to_local_matrix(self.stars.clock);
+
+        let mut push_star = |dir_raw: [f32; 3], is_local: bool, toa_flux: [f32; 3]| {
+            let d0 = if is_local {
+                dir_raw
+            } else {
+                [
+                    mat[0][0] * dir_raw[0] + mat[0][1] * dir_raw[1] + mat[0][2] * dir_raw[2],
+                    mat[1][0] * dir_raw[0] + mat[1][1] * dir_raw[1] + mat[1][2] * dir_raw[2],
+                    mat[2][0] * dir_raw[0] + mat[2][1] * dir_raw[1] + mat[2][2] * dir_raw[2],
+                ]
+            };
+            let d = normalise3(d0);
+            if d[2] < sin_horiz {
+                return;
+            }
+            let d_fwd = dot3(d, camera.forward);
+            if d_fwd <= 0.05 {
+                return;
+            }
+            let sx = dot3(d, camera.right_scaled) / (d_fwd * r2);
+            let sy = dot3(d, camera.up_scaled) / (d_fwd * u2);
+            let cx = 0.5 * (sx + 1.0) * (vp_w as f32);
+            let cy = 0.5 * (1.0 - sy) * (vp_h as f32);
+            let omega_px = (d_area_tan * d_fwd * d_fwd * d_fwd).max(1.0e-18);
+            let t_rgb = if self.stars.control == StarControl::NoTransmittance {
+                [1.0; 3]
+            } else {
+                self.effective_transmittance(atm, transmittance, camera.observer_height_m, d[2])
+            };
+            let scale = self.exposure_scale.max(0.0) / omega_px;
+            let flux_px = [
+                (toa_flux[0] * t_rgb[0] * scale).max(0.0),
+                (toa_flux[1] * t_rgb[1] * scale).max(0.0),
+                (toa_flux[2] * t_rgb[2] * scale).max(0.0),
+            ];
+            let max_flux = flux_px[0].max(flux_px[1]).max(flux_px[2]);
+            if max_flux <= 1.0e-9 {
+                return;
+            }
+            if self.stars.control == StarControl::RasterisedNoSplat {
+                let px = cx.floor() as i32;
+                let py = cy.floor() as i32;
+                if px < 0 || py < 0 || px >= vp_w || py >= vp_h {
+                    return;
+                }
+                let dx = (px as f32 + 0.5) - cx;
+                let dy = (py as f32 + 0.5) - cy;
+                if dx * dx + dy * dy > STAR_RASTER_RADIUS_PX * STAR_RASTER_RADIUS_PX {
+                    return;
+                }
+                let area_r = std::f32::consts::PI * STAR_RASTER_RADIUS_PX * STAR_RASTER_RADIUS_PX;
+                let peak = flux_px.map(|v| (v / area_r).min(FRAMEBUFFER_CAP));
+                let idx = (py as usize) * (vp_w as usize) + (px as usize);
+                out_buf[idx][0] += peak[0];
+                out_buf[idx][1] += peak[1];
+                out_buf[idx][2] += peak[2];
+                return;
+            }
+            let fp_side = cav_core::photometry::splat_footprint(max_flux).min(STAR_SPLAT_SIDE_MAX);
+            let fp_f = fp_side as f32;
+            let i0 = (cx - 0.5 * fp_f).floor() as i32;
+            let j0 = (cy - 0.5 * fp_f).floor() as i32;
+            let fx = ((cx - 0.5 * fp_f) - i0 as f32).clamp(0.0, 1.0);
+            let fy = ((cy - 0.5 * fp_f) - j0 as f32).clamp(0.0, 1.0);
+            let fp_i = fp_side as i32;
+            for dy in 0..=fp_i {
+                let py = j0 + dy;
+                if py < 0 || py >= vp_h {
+                    continue;
+                }
+                let wy = if dy == 0 {
+                    1.0 - fy
+                } else if dy == fp_i {
+                    fy
+                } else {
+                    1.0
+                } / fp_f;
+                for dx in 0..=fp_i {
+                    let px = i0 + dx;
+                    if px < 0 || px >= vp_w {
+                        continue;
+                    }
+                    let wx = if dx == 0 {
+                        1.0 - fx
+                    } else if dx == fp_i {
+                        fx
+                    } else {
+                        1.0
+                    } / fp_f;
+                    let w = wx * wy;
+                    let idx = (py as usize) * (vp_w as usize) + (px as usize);
+                    out_buf[idx][0] += (flux_px[0] * w).min(FRAMEBUFFER_CAP);
+                    out_buf[idx][1] += (flux_px[1] * w).min(FRAMEBUFFER_CAP);
+                    out_buf[idx][2] += (flux_px[2] * w).min(FRAMEBUFFER_CAP);
+                }
+            }
+        };
+
+        if let Some(s) = self.stars.single_star {
+            let flux = star_toa_flux_rgb_uw_sr(f64::from(s.v_mag), f64::from(s.b_v), self.photometry);
+            push_star(s.dir, s.is_local, flux);
+        } else {
+            for e in bright_star_catalogue() {
+                if e.v_mag > self.stars.max_magnitude {
+                    continue;
+                }
+                let eq = star_icrs_at_epoch(e, self.stars.clock.when);
+                let flux = star_toa_flux_rgb_uw_sr(f64::from(e.v_mag), f64::from(e.b_v), self.photometry);
+                push_star([eq.x as f32, eq.y as f32, eq.z as f32], false, flux);
+            }
+        }
     }
 
     /// Evaluates the full pixel sky + analytic Sun & Moon disc radiance (`f32` CPU twin of `fs_sky`
@@ -825,7 +1068,7 @@ impl SkyCamera {
     }
 }
 
-/// 1376-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 1440-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -871,11 +1114,19 @@ pub struct SkyUniform {
     pub disc_splat_extra: [f32; 4],
     /// `[airglow_uw, broadband_uw, van_rhijn_ratio_sq, handover_hard_switch_minus18 (0/1)]`.
     pub night_sky: [f32; 4],
+    /// Precomputed Sun disc tangent basis `u` axis (`[u.x, u.y, u.z, 0.0]`).
+    pub sun_u: [f32; 4],
+    /// Precomputed Sun disc tangent basis `v` axis (`[v.x, v.y, v.z, 0.0]`).
+    pub sun_v: [f32; 4],
+    /// Precomputed Moon disc tangent basis `u` axis (`[u.x, u.y, u.z, 0.0]`).
+    pub moon_u: [f32; 4],
+    /// Precomputed Moon disc tangent basis `v` axis (`[v.x, v.y, v.z, 0.0]`).
+    pub moon_v: [f32; 4],
     /// `[r, g, b, 0.0]` Neckel–Labs P5 solar limb-darkening table at `μ = i / 64` across `[0, 1]`.
     pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
 }
 
-const _: () = assert!(size_of::<SkyUniform>() == 86 * 16);
+const _: () = assert!(size_of::<SkyUniform>() == 90 * 16);
 
 impl SkyUniform {
     /// Lowers `(sky, camera, sun_direction, tone_map)` into the exact `f32` uniform layout read by
@@ -983,6 +1234,8 @@ impl SkyUniform {
             let e = radial[i];
             *dst = [e[0], e[1], e[2], 0.0];
         }
+        let (sun_u, sun_v, _) = disc_tangent_basis(sun);
+        let (moon_u, moon_v, _) = disc_tangent_basis(moon_dir);
 
         Self {
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], inv_w],
@@ -1047,6 +1300,10 @@ impl SkyUniform {
                 sky.night_sky.van_rhijn_ratio_sq(ground_r, h0),
                 if sky.handover_control == HandoverControl::HardSwitchMinus18 { 1.0 } else { 0.0 },
             ],
+            sun_u: [sun_u[0], sun_u[1], sun_u[2], 0.0],
+            sun_v: [sun_v[0], sun_v[1], sun_v[2], 0.0],
+            moon_u: [moon_u[0], moon_u[1], moon_u[2], 0.0],
+            moon_v: [moon_v[0], moon_v[1], moon_v[2], 0.0],
             limb_table,
         }
     }
@@ -1263,6 +1520,7 @@ struct SkyAtmosphereState {
 pub struct SkyGpu {
     /// Sky configuration (`Atmosphere` / `Analytic`, medium, exposure scale, discs and test controls).
     pub sky: Sky,
+    pub(crate) solar_pre_exposed: bool,
     uniform_state: Option<SkyUniformState>,
     atmosphere_state: Option<SkyAtmosphereState>,
 }
@@ -1357,6 +1615,12 @@ impl SkyGpu {
             && self.sky.disc_control != DiscControl::RasterisedNoSplat
             && ((self.sky.sun_disc && self.sky.sun_angular_radius_rad > 0.0)
                 || (self.sky.moon.enabled && self.sky.moon.angular_radius_rad > 0.0))
+    }
+
+    /// Returns `true` if HDR catalogue-star splat & scene re-add should run for `frame`.
+    #[must_use]
+    pub(crate) fn wants_stars_splat(&self, frame: &SkyFrame) -> bool {
+        frame.draw_sky && frame.hdr_linear && self.sky.stars.enabled
     }
 
     /// Uploads [`SkyUniform`] / [`AerialUniform`] and, in [`SkyMode::Atmosphere`], encodes the LUT
@@ -1779,6 +2043,7 @@ impl SkyDiscSplatPipelines {
         resolve_scratch_view: &wgpu::TextureView,
         hdr_scene_view: &wgpu::TextureView,
         hdr_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
         timing: &mut FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         state.ensure_allocated(gpu);
@@ -1787,29 +2052,47 @@ impl SkyDiscSplatPipelines {
         let indirect_init: [u32; 4] = [6, 0, 0, 0];
         tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
 
-        let compute_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky disc splat compute"),
-            layout: &self.compute_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 1, resource: instances_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
-            ],
-        });
-        let draw_bg1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky disc splat draw"),
-            layout: &self.draw_group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                },
-                wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
-            ],
-        });
+        let compute_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyDiscSplatCompute,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky disc splat compute"),
+                    layout: &self.compute_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 1, resource: instances_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
+        let draw_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyDiscSplatDraw,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky disc splat draw"),
+                    layout: &self.draw_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1818,7 +2101,7 @@ impl SkyDiscSplatPipelines {
             });
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, sky_bind_group, &[]);
-            cpass.set_bind_group(1, &compute_bg1, &[]);
+            cpass.set_bind_group(1, compute_bg1.as_ref(), &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
 
@@ -1837,7 +2120,7 @@ impl SkyDiscSplatPipelines {
             });
             bpass.set_pipeline(&self.bloom_splat_pipeline);
             bpass.set_bind_group(0, sky_bind_group, &[]);
-            bpass.set_bind_group(1, &draw_bg1, &[]);
+            bpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             bpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
@@ -1866,7 +2149,7 @@ impl SkyDiscSplatPipelines {
             });
             rpass.set_pipeline(&self.scene_readd_pipeline);
             rpass.set_bind_group(0, sky_bind_group, &[]);
-            rpass.set_bind_group(1, &draw_bg1, &[]);
+            rpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
             rpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
@@ -1880,14 +2163,16 @@ impl SkyDiscSplatPipelines {
 pub(crate) struct SkyDiscSplatState {
     instances: Option<TrackedBuffer>,
     indirect: Option<TrackedBuffer>,
+    stamp: Option<crate::renderer::ResourceStamp>,
 }
 
 impl SkyDiscSplatState {
     pub(crate) const fn new() -> Self {
-        Self { instances: None, indirect: None }
+        Self { instances: None, indirect: None, stamp: None }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.stamp = None;
         self.indirect = None;
         self.instances = None;
     }
@@ -1911,6 +2196,560 @@ impl SkyDiscSplatState {
             16,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         ));
+        self.stamp = Some(crate::renderer::ResourceStamp::new());
+    }
+}
+
+/// Radius in pixels for the `StarControl::RasterisedNoSplat` paired failing control (`sky_stars.wgsl`).
+pub const STAR_RASTER_RADIUS_PX: f32 = 0.31;
+/// Maximum power-of-two footprint side in texels for super-bright stars (`sky_stars.wgsl`).
+pub const STAR_SPLAT_SIDE_MAX: u32 = 256;
+
+/// 80-byte uniform block read by `cs_star_splat` (`@group(1) @binding(0)` of `sky_stars.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct StarUniform {
+    /// Row 0 of J2000 ICRS -> local ENU `(east, north, up)` rotation matrix (`xyz`).
+    pub icrs_to_local_0: [f32; 4],
+    /// Row 1 of J2000 ICRS -> local ENU `(east, north, up)` rotation matrix (`xyz`).
+    pub icrs_to_local_1: [f32; 4],
+    /// Row 2 of J2000 ICRS -> local ENU `(east, north, up)` rotation matrix (`xyz`).
+    pub icrs_to_local_2: [f32; 4],
+    /// `[star_count, max_instances, no_transmittance (0|1), raster_only (0|1)]`.
+    pub counts: [u32; 4],
+    /// `[framebuffer_cap, 0, 0, 0]`.
+    pub params: [f32; 4],
+}
+
+const _: () = assert!(size_of::<StarUniform>() == 80);
+
+/// 32-byte GPU input star record uploaded to `@group(1) @binding(2)` of `sky_stars.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct StarGpuRecord {
+    /// `[dir_x, dir_y, dir_z, is_local_dir (0 = ICRS J2000, 1 = local ENU)]`.
+    pub dir_mode: [f32; 4],
+    /// Un-pre-exposed TOA flux in `(unit-whites) · sr`.
+    pub toa_flux_uw_sr: [f32; 4],
+}
+
+const _: () = assert!(size_of::<StarGpuRecord>() == 32);
+
+/// 48-byte indirect splat instance written by `cs_star_splat` and consumed by `"star bloom splat"`
+/// and `"star scene readd"`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct StarSplatInstance {
+    /// `[i0, j0, footprint_side, fx]`.
+    pub bloom_box: [f32; 4],
+    /// `[fy, raster_only (0|1), 0, 0]`.
+    pub bloom_extra: [f32; 4],
+    /// Transmitted, pre-exposed flux in pixel-whites (or peak radiance when `raster_only >= 0.5`).
+    pub flux_rgb: [f32; 4],
+}
+
+const _: () = assert!(size_of::<StarSplatInstance>() == 48);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StarUploadKey {
+    single_bits: Option<([u32; 3], bool, u32, u32)>,
+    max_mag_bits: u32,
+    unit_white_bits: u64,
+    day_number: i64,
+    day_fraction_bits: u64,
+}
+
+impl StarUploadKey {
+    fn of(stars: &StarField, photometry: Photometry) -> Self {
+        Self {
+            single_bits: stars
+                .single_star
+                .map(|s| (s.dir.map(f32::to_bits), s.is_local, s.v_mag.to_bits(), s.b_v.to_bits())),
+            max_mag_bits: stars.max_magnitude.to_bits(),
+            unit_white_bits: photometry.unit_white_lux.to_bits(),
+            day_number: stars.clock.when.day_number(),
+            day_fraction_bits: stars.clock.when.day_fraction().to_bits(),
+        }
+    }
+}
+
+/// Optional HDR star splat pass context passed into `HdrPipelines::encode`.
+pub(crate) struct HdrSkyStarsContext<'a> {
+    pub(crate) pipelines: &'a SkyStarsPipelines,
+    pub(crate) state: &'a mut SkyStarsState,
+    pub(crate) sky_bind_group: &'a wgpu::BindGroup,
+    pub(crate) resolved_depth_view: &'a wgpu::TextureView,
+    pub(crate) hdr_depth_view: &'a wgpu::TextureView,
+    pub(crate) stars: StarField,
+    pub(crate) photometry: Photometry,
+    pub(crate) bloom_active: bool,
+}
+
+/// Compiled compute & render pipelines for HDR catalogue-star projection, bloom splatting, and
+/// hardware-depth-tested scene re-addition (`TASK-S21-32`).
+#[derive(Debug)]
+pub struct SkyStarsPipelines {
+    compute_group1_layout: wgpu::BindGroupLayout,
+    draw_group1_layout: wgpu::BindGroupLayout,
+    compute_pipeline: wgpu::ComputePipeline,
+    bloom_splat_pipeline: wgpu::RenderPipeline,
+    scene_readd_pipeline: wgpu::RenderPipeline,
+}
+
+impl SkyStarsPipelines {
+    /// Compiles `tone.wgsl + clouds_c1.wgsl + sky.wgsl + sky_stars.wgsl` and creates the compute
+    /// projection, additive bloom-splat (`1x Rgba16Float`), and additive scene-readd
+    /// (`samples`× `Rgba16Float`, `CompareFunction::Equal` at `ndc_z = 0.0`) pipelines.
+    #[must_use]
+    pub fn new(
+        gpu: &Gpu,
+        sky_layout: &wgpu::BindGroupLayout,
+        samples: u32,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sky stars"),
+            source: wgpu::ShaderSource::Wgsl(stars_shader_source().into()),
+        });
+
+        let depth_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(size_of::<StarUniform>() as u64),
+            },
+            count: None,
+        };
+        let storage_rw = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage_ro = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        let compute_group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky stars compute"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                depth_entry(1, wgpu::ShaderStages::COMPUTE),
+                storage_ro(2, wgpu::ShaderStages::COMPUTE),
+                storage_rw(3),
+                storage_rw(4),
+            ],
+        });
+        let draw_group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky stars draw"),
+            entries: &[
+                depth_entry(1, wgpu::ShaderStages::FRAGMENT),
+                storage_ro(5, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            ],
+        });
+
+        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky stars compute"),
+            bind_group_layouts: &[Some(sky_layout), Some(&compute_group1_layout)],
+            immediate_size: 0,
+        });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sky stars compute"),
+            layout: Some(&compute_layout),
+            module: &module,
+            entry_point: Some("cs_star_splat"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky stars draw"),
+            bind_group_layouts: &[Some(sky_layout), Some(&draw_group1_layout)],
+            immediate_size: 0,
+        });
+        let additive_keep_alpha = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let bloom_splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky stars bloom splat"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_star_splat"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_star_bloom"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_keep_alpha),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let scene_readd_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky stars scene readd"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_star_splat"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Equal),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_star_readd"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_keep_alpha),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            compute_group1_layout,
+            draw_group1_layout,
+            compute_pipeline,
+            bloom_splat_pipeline,
+            scene_readd_pipeline,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        state: &mut SkyStarsState,
+        sky_bind_group: &wgpu::BindGroup,
+        resolved_depth_view: &wgpu::TextureView,
+        resolve_scratch_view: &wgpu::TextureView,
+        hdr_scene_view: &wgpu::TextureView,
+        hdr_depth_view: &wgpu::TextureView,
+        bg_cache: Option<&crate::renderer::PaneBindGroupCache>,
+        stars: StarField,
+        photometry: Photometry,
+        bloom_active: bool,
+        timing: &mut FrameTiming<'_>,
+    ) -> (u64, u64, u64, u64, u64) {
+        let (star_count, mut bytes_uploaded) = state.prepare_records(gpu, &stars, photometry);
+        if star_count == 0 {
+            return (0, 0, 0, 0, bytes_uploaded);
+        }
+        let uniform_buf = state.uniform.as_ref().expect("allocated above");
+        let records_buf = state.records.as_ref().expect("allocated above");
+        let instances_buf = state.instances.as_ref().expect("allocated above");
+        let indirect_buf = state.indirect.as_ref().expect("allocated above");
+
+        let mat = star_icrs_to_local_matrix(stars.clock);
+        let u = StarUniform {
+            icrs_to_local_0: [mat[0][0], mat[0][1], mat[0][2], 0.0],
+            icrs_to_local_1: [mat[1][0], mat[1][1], mat[1][2], 0.0],
+            icrs_to_local_2: [mat[2][0], mat[2][1], mat[2][2], 0.0],
+            counts: [
+                star_count as u32,
+                state.capacity as u32,
+                u32::from(stars.control == StarControl::NoTransmittance),
+                u32::from(stars.control == StarControl::RasterisedNoSplat),
+            ],
+            params: [FRAMEBUFFER_CAP, 0.0, 0.0, 0.0],
+        };
+        tracked::write_buffer(gpu, uniform_buf, 0, bytemuck::bytes_of(&u));
+        let indirect_init: [u32; 4] = [6, 0, 0, 0];
+        tracked::write_buffer(gpu, indirect_buf, 0, bytemuck::cast_slice(&indirect_init));
+        bytes_uploaded += (size_of::<StarUniform>() + 16) as u64;
+
+        let compute_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyStarsCompute,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky stars compute"),
+                    layout: &self.compute_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 2, resource: records_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: indirect_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
+        let draw_bg1 = crate::renderer::resolve_pane_bg(
+            bg_cache,
+            crate::renderer::PaneBgKind::SkyStarsDraw,
+            state.stamp.as_ref(),
+            None,
+            0,
+            || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky stars draw"),
+                    layout: &self.draw_group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 5, resource: instances_buf.as_entire_binding() },
+                    ],
+                })
+            },
+        );
+
+        let workgroups = (star_count as u32).div_ceil(64);
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sky stars splat cull"),
+                timestamp_writes: timing.compute_writes("gpu.sky_stars_cull"),
+            });
+            cpass.set_pipeline(&self.compute_pipeline);
+            cpass.set_bind_group(0, sky_bind_group, &[]);
+            cpass.set_bind_group(1, compute_bg1.as_ref(), &[]);
+            cpass.dispatch_workgroups(workgroups, 1, 1);
+        }
+
+        let mut passes = 1_u64;
+        let mut draws = 0_u64;
+        let mut indirect_draws = 0_u64;
+
+        if bloom_active {
+            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky stars bloom splat"),
+                timestamp_writes: timing.render_writes("gpu.sky_stars_bloom_splat"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolve_scratch_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            bpass.set_pipeline(&self.bloom_splat_pipeline);
+            bpass.set_bind_group(0, sky_bind_group, &[]);
+            bpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
+            bpass.draw_indirect(indirect_buf.raw(), 0);
+            passes += 1;
+            draws += 1;
+            indirect_draws += 1;
+        }
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky stars scene readd"),
+                timestamp_writes: timing.render_writes("gpu.sky_stars_scene_readd"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: hdr_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                }),
+                ..Default::default()
+            });
+            rpass.set_pipeline(&self.scene_readd_pipeline);
+            rpass.set_bind_group(0, sky_bind_group, &[]);
+            rpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
+            rpass.draw_indirect(indirect_buf.raw(), 0);
+            passes += 1;
+            draws += 1;
+            indirect_draws += 1;
+        }
+
+        (passes, draws, 1, indirect_draws, bytes_uploaded)
+    }
+}
+
+/// Lazily allocated catalogue, uniform, instance, and indirect buffers for [`SkyStarsPipelines`]
+/// (`0 B` until an HDR frame draws stars).
+#[derive(Debug, Default)]
+pub(crate) struct SkyStarsState {
+    uniform: Option<TrackedBuffer>,
+    records: Option<TrackedBuffer>,
+    instances: Option<TrackedBuffer>,
+    indirect: Option<TrackedBuffer>,
+    capacity: usize,
+    active_count: usize,
+    uploaded_key: Option<StarUploadKey>,
+    stamp: Option<crate::renderer::ResourceStamp>,
+}
+
+impl SkyStarsState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            uniform: None,
+            records: None,
+            instances: None,
+            indirect: None,
+            capacity: 0,
+            active_count: 0,
+            uploaded_key: None,
+            stamp: None,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.stamp = None;
+        self.uploaded_key = None;
+        self.active_count = 0;
+        self.capacity = 0;
+        self.indirect = None;
+        self.instances = None;
+        self.records = None;
+        self.uniform = None;
+    }
+
+    fn prepare_records(&mut self, gpu: &Gpu, stars: &StarField, photometry: Photometry) -> (usize, u64) {
+        let key = StarUploadKey::of(stars, photometry);
+        if self.uploaded_key == Some(key) && self.uniform.is_some() {
+            return (self.active_count, 0);
+        }
+
+        let records_cpu: Vec<StarGpuRecord> = if let Some(s) = stars.single_star {
+            let d = normalise3(s.dir);
+            let flux = star_toa_flux_rgb_uw_sr(f64::from(s.v_mag), f64::from(s.b_v), photometry);
+            vec![StarGpuRecord {
+                dir_mode: [d[0], d[1], d[2], if s.is_local { 1.0 } else { 0.0 }],
+                toa_flux_uw_sr: [flux[0], flux[1], flux[2], 0.0],
+            }]
+        } else {
+            let cat = bright_star_catalogue();
+            let mut out = Vec::with_capacity(cat.len());
+            for e in cat {
+                if e.v_mag > stars.max_magnitude {
+                    continue;
+                }
+                let eq = star_icrs_at_epoch(e, stars.clock.when);
+                let flux = star_toa_flux_rgb_uw_sr(f64::from(e.v_mag), f64::from(e.b_v), photometry);
+                out.push(StarGpuRecord {
+                    dir_mode: [eq.x as f32, eq.y as f32, eq.z as f32, 0.0],
+                    toa_flux_uw_sr: [flux[0], flux[1], flux[2], 0.0],
+                });
+            }
+            out
+        };
+
+        let count = records_cpu.len();
+        if count == 0 {
+            self.active_count = 0;
+            self.uploaded_key = Some(key);
+            return (0, 0);
+        }
+
+        let max_cap = bright_star_catalogue().len().max(count);
+        if self.uniform.is_none() || self.capacity < count {
+            self.clear();
+            cav_prof::count!(work, "gpu.buffers_created", 4);
+            self.uniform = Some(tracked::buffer(
+                gpu,
+                K::Globals,
+                "sky stars uniform",
+                size_of::<StarUniform>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ));
+            self.records = Some(tracked::buffer(
+                gpu,
+                K::Other,
+                "sky stars records",
+                (max_cap * size_of::<StarGpuRecord>()) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ));
+            self.instances = Some(tracked::buffer(
+                gpu,
+                K::Other,
+                "sky stars instances",
+                (max_cap * size_of::<StarSplatInstance>()) as u64,
+                wgpu::BufferUsages::STORAGE,
+            ));
+            self.indirect = Some(tracked::buffer(
+                gpu,
+                K::Indirect,
+                "sky stars indirect",
+                16,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            ));
+            self.stamp = Some(crate::renderer::ResourceStamp::new());
+            self.capacity = max_cap;
+        }
+
+        let records_buf = self.records.as_ref().expect("allocated above");
+        let bytes = bytemuck::cast_slice(records_cpu.as_slice());
+        let bytes_len = bytes.len() as u64;
+        tracked::write_buffer(gpu, records_buf, 0, bytes);
+        self.active_count = count;
+        self.uploaded_key = Some(key);
+        (count, bytes_len)
     }
 }
 
@@ -2093,14 +2932,13 @@ fn disc_pixel_coverage_twin(
     }
     let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
         && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
-    let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
-    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
-    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
-    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
-
     if !is_persp {
-        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        let ang = dot3(ray_c, centre_dir).clamp(-1.0, 1.0).acos();
         if ang <= angular_radius_rad {
+            let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
+            let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+            let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+            let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
             return DiscPixelSample { cov: 1.0, q_ov: [q_cx, q_cy], h_px: 0.0 };
         }
         return DiscPixelSample::EMPTY;
@@ -2112,10 +2950,14 @@ fn disc_pixel_coverage_twin(
     let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
     let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
     let bound = 2.0 * tan_r + px_step_bound;
-    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    let cd = [ray_c[0] - centre_dir[0], ray_c[1] - centre_dir[1], ray_c[2] - centre_dir[2]];
     if dot3(cd, cd) > bound * bound {
         return DiscPixelSample::EMPTY;
     }
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(centre_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
 
     let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut corners = [[0.0_f32; 2]; 4];
@@ -2182,14 +3024,13 @@ fn disc_pixel_sun_limb_twin(
     }
     let is_persp = dot3(camera.right_scaled, camera.right_scaled) > 0.0
         && dot3(camera.up_scaled, camera.up_scaled) > 0.0;
-    let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
-    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
-    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
-    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
-
     if !is_persp {
-        let ang = dot3(ray_c, d_ax).clamp(-1.0, 1.0).acos();
+        let ang = dot3(ray_c, sun_dir).clamp(-1.0, 1.0).acos();
         if ang <= angular_radius_rad {
+            let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
+            let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+            let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+            let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
             let r_c = (q_cx * q_cx + q_cy * q_cy).sqrt().clamp(0.0, 1.0);
             let mu = (1.0 - r_c * r_c).max(0.0).sqrt();
             let limb = if limb_on { table.sample(mu) } else { [1.0; 3] };
@@ -2204,10 +3045,14 @@ fn disc_pixel_sun_limb_twin(
     let u_len = dot3(camera.up_scaled, camera.up_scaled).sqrt();
     let px_step_bound = r_len * (2.0 * inv_w) + u_len * (2.0 * inv_h);
     let bound = 2.0 * tan_r + px_step_bound;
-    let cd = [ray_c[0] - d_ax[0], ray_c[1] - d_ax[1], ray_c[2] - d_ax[2]];
+    let cd = [ray_c[0] - sun_dir[0], ray_c[1] - sun_dir[1], ray_c[2] - sun_dir[2]];
     if dot3(cd, cd) > bound * bound {
         return (0.0, [0.0; 3]);
     }
+    let (u_ax, v_ax, d_ax) = disc_tangent_basis(sun_dir);
+    let w_c = dot3(ray_c, d_ax).max(1.0e-5);
+    let q_cx = dot3(ray_c, u_ax) / (w_c * tan_r);
+    let q_cy = dot3(ray_c, v_ax) / (w_c * tan_r);
 
     let offsets = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut corners = [[0.0_f32; 2]; 4];
@@ -2365,7 +3210,7 @@ mod tests {
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 86 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 90 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));
@@ -2903,6 +3748,197 @@ mod tests {
         assert!(ctrl_step > 20.0, "HardSwitchMinus18 must step > 20 %, got {ctrl_step:.2}%");
         eprintln!(
             "Sky TW-1 0.1-deg twilight step max={worst_step_pct:.3}%, HardSwitchMinus18={ctrl_step:.2}%"
+        );
+    }
+
+    #[test]
+    fn st_stars_wgsl_validates_with_naga_and_matches_constants() {
+        let src = stars_shader_source();
+        let module = naga::front::wgsl::parse_str(src).expect("parse sky_stars WGSL");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .expect("validate sky_stars WGSL");
+
+        let stars_only = include_str!("sky_stars.wgsl");
+        assert!(
+            !stars_only.to_ascii_lowercase().contains("glow"),
+            "sky_stars.wgsl must not contain `glow` identifiers"
+        );
+        assert!(
+            !stars_only.contains("textureSample"),
+            "sky_stars.wgsl must use textureLoad, never textureSample in compute/vertex"
+        );
+        let expected_side = format!("const STAR_SPLAT_SIDE_MAX: u32 = {STAR_SPLAT_SIDE_MAX}u;");
+        assert!(stars_only.contains(&expected_side), "missing {expected_side}");
+        let expected_rad = format!("const STAR_RASTER_RADIUS_PX: f32 = {STAR_RASTER_RADIUS_PX:.2};");
+        assert!(stars_only.contains(&expected_rad), "missing {expected_rad}");
+    }
+
+    #[test]
+    fn st_cpu_twin_star_splat_flux_pan_flicker_extinction_and_controls() {
+        use crate::emitter_splat::{detrend_poly5_flicker, peak_to_peak_variation};
+        use cav_core::atmosphere::TransmittanceLut;
+        use cav_core::photometry::{LUMA, PreExposure};
+        use cav_core::sky::star_flux_uw_sr;
+
+        let size = [256_u32, 256];
+        let mut view = ViewSpec::framing(
+            &SceneSpec::room(),
+            cav_sim::NamedView::South,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        view.yaw = 0.0;
+        view.pitch = -30.0;
+        let cam = Camera::new(&view, 1.0);
+        let sky_cam = SkyCamera::of(&cam, size, DEFAULT_OBSERVER_HEIGHT_M);
+        let atm = Atmosphere::clear_50km();
+        let trans = TransmittanceLut::build(&atm);
+
+        let pixel_subray = |cx: f32, cy: f32| -> [f32; 3] {
+            let sx = 2.0 * cx / (size[0] as f32) - 1.0;
+            let sy = 1.0 - 2.0 * cy / (size[1] as f32);
+            normalise3([
+                sky_cam.forward[0] + sx * sky_cam.right_scaled[0] + sy * sky_cam.up_scaled[0],
+                sky_cam.forward[1] + sx * sky_cam.right_scaled[1] + sy * sky_cam.up_scaled[1],
+                sky_cam.forward[2] + sx * sky_cam.right_scaled[2] + sy * sky_cam.up_scaled[2],
+            ])
+        };
+
+        let r_len = dot3(sky_cam.right_scaled, sky_cam.right_scaled).sqrt();
+        let u_len = dot3(sky_cam.up_scaled, sky_cam.up_scaled).sqrt();
+        let d_area_tan = (2.0 * r_len / size[0] as f32) * (2.0 * u_len / size[1] as f32);
+
+        // 1. Flux conservation within <= 2 % at three magnitudes (m = -1.46, 1.5, 4.5).
+        let dir_ctr = pixel_subray(128.37, 128.61);
+        let omega_px = d_area_tan * dot3(dir_ctr, sky_cam.forward).powi(3);
+        let exp_scale = PreExposure::from_illuminance_lux(1.0e-3, Photometry::DEFAULT).scale();
+        for mag in [-1.46_f32, 1.5, 4.5] {
+            let sky = Sky {
+                exposure_scale: exp_scale,
+                stars: StarField {
+                    enabled: true,
+                    single_star: Some(StarSpecimen { dir: dir_ctr, is_local: true, v_mag: mag, b_v: 0.0 }),
+                    ..StarField::default_enabled()
+                },
+                ..Sky::default()
+            };
+            let mut buf = vec![[0.0_f32; 3]; (size[0] * size[1]) as usize];
+            sky.splat_stars_cpu_twin(&atm, Some(&trans), &sky_cam, &mut buf);
+            let sum_luma: f64 =
+                buf.iter().map(|c| f64::from(c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2])).sum();
+            let t_rgb = trans.sample(&atm, DEFAULT_OBSERVER_HEIGHT_M, dir_ctr[2]);
+            let t_luma = f64::from(t_rgb[0] * LUMA[0] + t_rgb[1] * LUMA[1] + t_rgb[2] * LUMA[2]);
+            let expected =
+                star_flux_uw_sr(f64::from(mag), Photometry::DEFAULT) * t_luma * f64::from(exp_scale)
+                    / f64::from(omega_px);
+            let rel_err = (sum_luma - expected).abs() / expected;
+            assert!(rel_err <= 0.02, "mag={mag}: rel_err={rel_err:.4} > 0.02");
+        }
+
+        // 2. 128-step diagonal sub-pixel pan: <= 2 % flux variation & <= 12 % probe flicker vs >= 300 % control.
+        let mut pan_flux = Vec::with_capacity(128);
+        let mut ctrl_flux = Vec::with_capacity(128);
+        let mut probes: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(128));
+        let probe_r = [3.0_f32, 6.0, 12.0, 24.0];
+        let mut buf = vec![[0.0_f32; 3]; (size[0] * size[1]) as usize];
+        for step in 0..128_u32 {
+            let t = 2.0 * (step as f32) / 128.0;
+            let cx = 128.3 + t;
+            let cy = 128.423 + 0.6 * t;
+            let d = pixel_subray(cx, cy);
+            let sky_phys = Sky {
+                exposure_scale: 1.0e4,
+                stars: StarField {
+                    enabled: true,
+                    single_star: Some(StarSpecimen { dir: d, is_local: true, v_mag: 0.0, b_v: 0.0 }),
+                    ..StarField::default_enabled()
+                },
+                ..Sky::default()
+            };
+            buf.fill([0.0; 3]);
+            sky_phys.splat_stars_cpu_twin(&atm, Some(&trans), &sky_cam, &mut buf);
+            let sum_g: f64 = buf.iter().map(|c| f64::from(c[1])).sum();
+            pan_flux.push(sum_g);
+
+            // Convolve with power-law bloom proxy at probes (129 + r, 129).
+            for (pi, &rad) in probe_r.iter().enumerate() {
+                let px_p = 129.0 + rad;
+                let py_p = 129.0;
+                let mut val = 0.0_f64;
+                for y in 125..134_usize {
+                    for x in 125..134_usize {
+                        let c = buf[y * 256 + x][1];
+                        if c > 0.0 {
+                            let dx = (x as f32 + 0.5) - px_p;
+                            let dy = (y as f32 + 0.5) - py_p;
+                            let dist2 = dx * dx + dy * dy;
+                            val += f64::from(c) / f64::from(dist2 + 9.0);
+                        }
+                    }
+                }
+                probes[pi].push(val);
+            }
+
+            let sky_ctrl = Sky {
+                stars: StarField { control: StarControl::RasterisedNoSplat, ..sky_phys.stars },
+                ..sky_phys
+            };
+            buf.fill([0.0; 3]);
+            sky_ctrl.splat_stars_cpu_twin(&atm, Some(&trans), &sky_cam, &mut buf);
+            ctrl_flux.push(buf.iter().map(|c| f64::from(c[1])).sum());
+        }
+        let pan_var = peak_to_peak_variation(&pan_flux);
+        let ctrl_var = peak_to_peak_variation(&ctrl_flux);
+        assert!(pan_var <= 0.02, "pan flux var={pan_var:.4} > 0.02");
+        for (pi, p) in probes.iter().enumerate() {
+            let fl = detrend_poly5_flicker(p);
+            assert!(fl <= 0.12, "probe {pi} flicker={fl:.4} > 0.12");
+        }
+        assert!(ctrl_var >= 3.00, "RasterisedNoSplat control var={ctrl_var:.2} < 3.00 (300 %)");
+
+        // 3. 5 deg elevation extinction via TransmittanceLut vs StarControl::NoTransmittance.
+        let mut view_low = view.clone();
+        view_low.pitch = -5.0;
+        let cam_low = Camera::new(&view_low, 1.0);
+        let sky_cam_low = SkyCamera::of(&cam_low, size, DEFAULT_OBSERVER_HEIGHT_M);
+        let d_5 = sky_cam_low.forward;
+        assert!((d_5[2] - 5.0_f32.to_radians().sin()).abs() < 1e-4, "d_5={d_5:?}");
+        let sky_5 = Sky {
+            exposure_scale: 1.0e5,
+            stars: StarField {
+                enabled: true,
+                single_star: Some(StarSpecimen { dir: d_5, is_local: true, v_mag: 0.0, b_v: 0.0 }),
+                ..StarField::default_enabled()
+            },
+            ..Sky::default()
+        };
+        buf.fill([0.0; 3]);
+        sky_5.splat_stars_cpu_twin(&atm, Some(&trans), &sky_cam_low, &mut buf);
+        let sum_5: [f64; 3] = buf
+            .iter()
+            .fold([0.0; 3], |a, c| [a[0] + f64::from(c[0]), a[1] + f64::from(c[1]), a[2] + f64::from(c[2])]);
+
+        let sky_5_no_t =
+            Sky { stars: StarField { control: StarControl::NoTransmittance, ..sky_5.stars }, ..sky_5 };
+        buf.fill([0.0; 3]);
+        sky_5_no_t.splat_stars_cpu_twin(&atm, Some(&trans), &sky_cam_low, &mut buf);
+        let sum_5_toa: [f64; 3] = buf
+            .iter()
+            .fold([0.0; 3], |a, c| [a[0] + f64::from(c[0]), a[1] + f64::from(c[1]), a[2] + f64::from(c[2])]);
+
+        let t_5 = trans.sample(&atm, DEFAULT_OBSERVER_HEIGHT_M, d_5[2]);
+        for c in 0..3 {
+            let ratio = sum_5[c] / sum_5_toa[c];
+            assert!((ratio - f64::from(t_5[c])).abs() / f64::from(t_5[c]) <= 0.02);
+        }
+        assert!(sum_5[2] / sum_5[0] < 0.25, "5 deg star must redden: {:?}", sum_5);
+        assert!(sum_5_toa[1] / sum_5[1] > 3.0, "NoTransmittance control must be >3x brighter in G");
+        eprintln!(
+            "CPU ST-4/5: pan_var={:.3}%, ctrl_raster_var={:.1}%, 5deg_T_G={:.3}",
+            pan_var * 100.0,
+            ctrl_var * 100.0,
+            sum_5[1] / sum_5_toa[1]
         );
     }
 }

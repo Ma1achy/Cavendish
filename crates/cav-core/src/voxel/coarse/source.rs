@@ -72,11 +72,28 @@ pub fn build(
     cache: &mut CoarseCache,
     budget: &mut u64,
 ) -> Result<Option<Arc<CoarseBrick>>, String> {
-    if let Some(hit) = cache.get(&(level, key)) {
+    static EMPTY: CoarseCache = CoarseCache::new();
+    build_with_seed(source, level, key, &EMPTY, cache, budget)
+}
+
+/// Variant of [`build`] that checks an immutable `seed` snapshot before inserting newly built bricks
+/// into `delta`, avoiding per-worker clones of `seed` during parallel batches.
+///
+/// # Errors
+/// When a chunk cannot be made.
+pub fn build_with_seed(
+    source: &dyn CoarseSource,
+    level: u8,
+    key: ChunkKey,
+    seed: &CoarseCache,
+    delta: &mut CoarseCache,
+    budget: &mut u64,
+) -> Result<Option<Arc<CoarseBrick>>, String> {
+    if let Some(hit) = seed.get(&(level, key)).or_else(|| delta.get(&(level, key))) {
         return Ok(hit.clone());
     }
-    let made = build_uncached(source, level, key, cache, budget)?;
-    cache.insert((level, key), made.clone());
+    let made = build_uncached(source, level, key, seed, delta, budget)?;
+    delta.insert((level, key), made.clone());
     Ok(made)
 }
 
@@ -84,7 +101,8 @@ fn build_uncached(
     source: &dyn CoarseSource,
     level: u8,
     key: ChunkKey,
-    cache: &mut CoarseCache,
+    seed: &CoarseCache,
+    delta: &mut CoarseCache,
     budget: &mut u64,
 ) -> Result<Option<Arc<CoarseBrick>>, String> {
     let grid = source.grid();
@@ -117,17 +135,17 @@ fn build_uncached(
                 2 * key.y + ((octant as i64 >> 1) & 1),
                 2 * key.z + ((octant as i64 >> 2) & 1),
             );
-            if let Some(hit) = cache.get(&(0, ck)) {
+            if let Some(hit) = seed.get(&(0, ck)).or_else(|| delta.get(&(0, ck))) {
                 *child = hit.clone();
             } else {
                 match source.probe(0, ck) {
                     Probe::Empty => {
-                        cache.insert((0, ck), None);
+                        delta.insert((0, ck), None);
                     }
                     Probe::Full(m) => {
                         let density = source.densities().get(usize::from(m)).copied().unwrap_or(0.0);
                         let b = Arc::new(CoarseBrick::uniform(0, ck, grid, m, density));
-                        cache.insert((0, ck), Some(Arc::clone(&b)));
+                        delta.insert((0, ck), Some(Arc::clone(&b)));
                         *child = Some(b);
                     }
                     Probe::Mixed => mixed_octants.push((octant, ck)),
@@ -140,7 +158,7 @@ fn build_uncached(
             *budget -= mixed_octants.len() as u64;
             for ((octant, ck), made) in mixed_octants.into_iter().zip(bricks) {
                 let arc = made.map(Arc::new);
-                cache.insert((0, ck), arc.clone());
+                delta.insert((0, ck), arc.clone());
                 children[octant] = arc;
             }
         } else {
@@ -151,7 +169,7 @@ fn build_uncached(
                     *budget -= 1;
                     source.chunk(ck)?.map(Arc::new)
                 };
-                cache.insert((0, ck), made.clone());
+                delta.insert((0, ck), made.clone());
                 children[octant] = made;
             }
         }
@@ -165,7 +183,7 @@ fn build_uncached(
             2 * key.y + (octant >> 1 & 1),
             2 * key.z + (octant >> 2 & 1),
         );
-        children.push(build(source, level - 1, ck, cache, budget)?);
+        children.push(build_with_seed(source, level - 1, ck, seed, delta, budget)?);
     }
     let refs: [Option<&CoarseBrick>; 8] = std::array::from_fn(|o| children[o].as_deref());
     Ok(CoarseBrick::of_children(level, key, &refs, grid, source.colours()).map(Arc::new))

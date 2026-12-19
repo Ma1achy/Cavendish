@@ -120,6 +120,122 @@ pub fn voxel_colour(base: [f32; 3], target: [f32; 3], rule: Rule, at: CellAt) ->
     colour.map(|c| c * factor)
 }
 
+/// Deterministic lattice hash in `[0, 1)` matching `voxel_colour.wgsl::vc_lattice_hash`.
+#[must_use]
+pub fn lattice_hash(c: [u32; 3], seed: u32) -> f32 {
+    let h = pcg(c[0] ^ pcg(c[1] ^ pcg(c[2] ^ seed)));
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Periodic smooth 3D value noise matching `voxel_colour.wgsl::vc_smooth_noise3`.
+#[must_use]
+pub fn smooth_noise3(world_pos: [f32; 3], cell_m: f32, period: u32, seed: u32) -> f32 {
+    let q = world_pos.map(|p| p / cell_m);
+    let q_floor = q.map(f32::floor);
+    let f: [f32; 3] = std::array::from_fn(|k| (q[k] - q_floor[k]).clamp(0.0, 1.0));
+    let u = f.map(|t| t * t * (3.0 - 2.0 * t));
+    let p_i = period as i32;
+    let i0 = q_floor.map(|v| (v as i32).rem_euclid(p_i) as u32);
+    let i1 = i0.map(|i| (i + 1) % period);
+
+    let c000 = lattice_hash([i0[0], i0[1], i0[2]], seed);
+    let c100 = lattice_hash([i1[0], i0[1], i0[2]], seed);
+    let c010 = lattice_hash([i0[0], i1[1], i0[2]], seed);
+    let c110 = lattice_hash([i1[0], i1[1], i0[2]], seed);
+    let c001 = lattice_hash([i0[0], i0[1], i1[2]], seed);
+    let c101 = lattice_hash([i1[0], i0[1], i1[2]], seed);
+    let c011 = lattice_hash([i0[0], i1[1], i1[2]], seed);
+    let c111 = lattice_hash([i1[0], i1[1], i1[2]], seed);
+
+    let x00 = lerp(c000, c100, u[0]);
+    let x10 = lerp(c010, c110, u[0]);
+    let x01 = lerp(c001, c101, u[0]);
+    let x11 = lerp(c011, c111, u[0]);
+    let y0 = lerp(x00, x10, u[1]);
+    let y1 = lerp(x01, x11, u[1]);
+    lerp(y0, y1, u[2])
+}
+
+/// Inputs to [`vertex_tint`] for a vertex in world/camera-relative space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VertexTintAt {
+    /// Vertex position relative to the view target (`position`, metres).
+    pub pos_rel: [f32; 3],
+    /// Wrapped camera origin `(origin.x % 256, origin.y % 256, origin.z)`.
+    pub origin_mod: [f32; 3],
+    /// World-space surface normal Z component (`[-1, 1]`).
+    pub normal_z: f32,
+    /// Clipmap LOD level (`0..11`).
+    pub level: u32,
+    /// `WorldUniform::colour[0]` (`>= 0.5` when voxel colour is active).
+    pub colour_x: f32,
+    /// `WorldUniform::params[2]` (`>= 0.5` when lit / `DrawStyle::Shaded`).
+    pub lit: f32,
+    /// `WorldUniform::params[1]` (`>= 0.5` when LOD band / level colour overlay is active).
+    pub by_level: f32,
+    /// Normalised local tree-crown height `[0, 1]` (`0.0` on world terrain/blocks).
+    pub crown_xi: f32,
+}
+
+/// CPU twin of `voxel_colour.wgsl::vc_gradient_tint` and `world_render.wgsl::voxel_vertex_tint`.
+///
+/// Returns `[1.0, 1.0, 1.0]` bit-for-bit whenever `colour_x < 0.5` (data look / `voxel_colour:
+/// false`), `lit < 0.5` (`Flat` / non-shaded draw), or `by_level >= 0.5` (LOD level overlay).
+#[must_use]
+pub fn vertex_tint(at: VertexTintAt) -> [f32; 3] {
+    if at.colour_x < 0.5 || at.lit < 0.5 || at.by_level >= 0.5 {
+        return [1.0, 1.0, 1.0];
+    }
+    let world_pos = [
+        at.pos_rel[0] + at.origin_mod[0],
+        at.pos_rel[1] + at.origin_mod[1],
+        at.pos_rel[2] + at.origin_mod[2],
+    ];
+    let p_xy = [world_pos[0].rem_euclid(256.0), world_pos[1].rem_euclid(256.0)];
+    let detail_weight = 1.0 / (1.0 + 0.5 * at.level as f32);
+    let n_macro_a = smooth_noise3(world_pos, 32.0, 8, 0x6B8B_4567) * 2.0 - 1.0;
+    let n_macro_b = smooth_noise3(world_pos, 64.0, 4, 0x327B_23C6) * 2.0 - 1.0;
+    let tau_256 = 0.024543693_f32;
+    let wave_a = ((p_xy[0] * 7.0 + p_xy[1] * 5.0) * tau_256 + world_pos[2] * 0.14 + 1.5 * n_macro_a).sin();
+    let wave_b = ((-p_xy[0] * 4.0 + p_xy[1] * 7.0) * tau_256 + world_pos[2] * 0.10 + 1.3 * n_macro_b).cos();
+    let warm_sweep = (0.68 * wave_a + 0.50 * n_macro_a).clamp(-1.0, 1.0);
+    let cool_emerald = (0.62 * wave_b + 0.45 * n_macro_b).clamp(-1.0, 1.0);
+    let elev = world_pos[2] / (16.0 + world_pos[2].abs());
+    let top_sun = at.normal_z.max(0.0);
+    let under_cool = (-at.normal_z).max(0.0);
+    let lod_macro = n_macro_a * detail_weight;
+
+    let r = 1.0
+        + warm_sweep * 0.115
+        + cool_emerald * -0.055
+        + lod_macro * 0.015
+        + elev * 0.075
+        + top_sun * 0.055
+        + under_cool * -0.065
+        + at.crown_xi * 0.085;
+    let g = 1.0
+        + warm_sweep * 0.075
+        + cool_emerald * 0.055
+        + lod_macro * 0.018
+        + elev * 0.040
+        + top_sun * 0.045
+        + under_cool * -0.025
+        + at.crown_xi * 0.105;
+    let b = 1.0
+        + warm_sweep * -0.095
+        + cool_emerald * 0.045
+        + lod_macro * 0.010
+        + elev * -0.035
+        + top_sun * -0.025
+        + under_cool * 0.045
+        + at.crown_xi * -0.030;
+    [r.clamp(0.76, 1.24), g.clamp(0.76, 1.24), b.clamp(0.76, 1.24)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +491,154 @@ mod tests {
             let planted = source.replace(line, &changed);
             assert_eq!(missing_lines(&planted), vec![line], "a change to `{line}` goes unseen");
         }
+    }
+
+    fn beauty_at(
+        pos_rel: [f32; 3],
+        origin_mod: [f32; 3],
+        normal_z: f32,
+        level: u32,
+        crown_xi: f32,
+    ) -> [f32; 3] {
+        vertex_tint(VertexTintAt {
+            pos_rel,
+            origin_mod,
+            normal_z,
+            level,
+            colour_x: 1.0,
+            lit: 1.0,
+            by_level: 0.0,
+            crown_xi,
+        })
+    }
+
+    #[test]
+    fn vertex_tint_is_exact_identity_when_data_flat_or_level_overlay() {
+        let one = [1.0_f32, 1.0, 1.0].map(f32::to_bits);
+        for pos_rel in [[0.0, 0.0, 0.0], [13.7, -42.3, 18.5], [255.9, 128.4, -7.2]] {
+            for origin_mod in [[0.0, 0.0, 0.0], [123.4, 211.8, 12.0]] {
+                for normal_z in [-1.0_f32, 0.0, 1.0] {
+                    for level in [0, 3, 10] {
+                        let base = VertexTintAt {
+                            pos_rel,
+                            origin_mod,
+                            normal_z,
+                            level,
+                            colour_x: 1.0,
+                            lit: 1.0,
+                            by_level: 0.0,
+                            crown_xi: 0.0,
+                        };
+                        // Data look / voxel_colour off (`colour.x == 0.0`): bit-identical 1.0.
+                        let data_tint = vertex_tint(VertexTintAt { colour_x: 0.0, ..base });
+                        assert_eq!(data_tint.map(f32::to_bits), one);
+                        // Flat / unlit (`lit == 0.0`, e.g. S21-05 `only_voxel_colour`): bit-identical 1.0.
+                        let flat_tint = vertex_tint(VertexTintAt { lit: 0.0, ..base });
+                        assert_eq!(flat_tint.map(f32::to_bits), one);
+                        // LOD level band overlay (`by_level == 1.0`): bit-identical 1.0.
+                        let band_tint = vertex_tint(VertexTintAt { by_level: 1.0, ..base });
+                        assert_eq!(band_tint.map(f32::to_bits), one);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beauty_vertex_tint_is_smooth_bounded_deterministic_and_world_locked() {
+        // 1. Deterministic and strictly bounded across a broad world grid.
+        let mut min_c = [f32::MAX; 3];
+        let mut max_c = [f32::MIN; 3];
+        let mut unique = std::collections::BTreeSet::new();
+        for ix in -8..=8 {
+            for iy in -8..=8 {
+                for iz in -2..=4 {
+                    let p = [ix as f32 * 5.0, iy as f32 * 5.0, iz as f32 * 4.0];
+                    let a = beauty_at(p, [0.0, 0.0, 0.0], 1.0, 0, 0.0);
+                    let b = beauty_at(p, [0.0, 0.0, 0.0], 1.0, 0, 0.0);
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "deterministic");
+                    for c in 0..3 {
+                        assert!((0.76..=1.24).contains(&a[c]), "out of bounds at {p:?}: {a:?}");
+                        min_c[c] = min_c[c].min(a[c]);
+                        max_c[c] = max_c[c].max(a[c]);
+                    }
+                    unique.insert(a.map(f32::to_bits));
+                }
+            }
+        }
+        assert!(unique.len() > 500, "expected rich spatial variation, got {} unique tints", unique.len());
+        assert!(max_c[0] - min_c[0] > 0.12 && max_c[1] - min_c[1] > 0.10, "too flat: {min_c:?}..{max_c:?}");
+
+        // 2. Greedy-merged 8 m quad corners vary smoothly across world space and step continuously.
+        let corners = [[12.0_f32, 20.0, 4.0], [20.0, 20.0, 4.0], [12.0, 28.0, 4.0], [20.0, 28.0, 4.0]]
+            .map(|p| beauty_at(p, [0.0, 0.0, 0.0], 1.0, 0, 0.0));
+        assert_ne!(corners[0], corners[1]);
+        assert_ne!(corners[0], corners[2]);
+        let p0 = beauty_at([15.98, 20.0, 4.0], [0.0, 0.0, 0.0], 1.0, 0, 0.0);
+        let p1 = beauty_at([16.02, 20.0, 4.0], [0.0, 0.0, 0.0], 1.0, 0, 0.0);
+        for c in 0..3 {
+            assert!((p1[c] - p0[c]).abs() < 0.01, "discontinuity across 16 m cell wall: {p0:?} vs {p1:?}");
+        }
+
+        // 3. Camera origin wrap across 256 m boundary stays world-locked without swimming.
+        let world_x = 264.5_f64;
+        let world_y = 519.25_f64;
+        let origin_a = [255.0_f64, 510.0, 3.0];
+        let origin_b = [257.0_f64, 513.0, 3.0];
+        let rel_a = [(world_x - origin_a[0]) as f32, (world_y - origin_a[1]) as f32, 2.0];
+        let rel_b = [(world_x - origin_b[0]) as f32, (world_y - origin_b[1]) as f32, 2.0];
+        let mod_a = [origin_a[0].rem_euclid(256.0) as f32, origin_a[1].rem_euclid(256.0) as f32, 3.0];
+        let mod_b = [origin_b[0].rem_euclid(256.0) as f32, origin_b[1].rem_euclid(256.0) as f32, 3.0];
+        let tint_a = beauty_at(rel_a, mod_a, 1.0, 0, 0.0);
+        let tint_b = beauty_at(rel_b, mod_b, 1.0, 0, 0.0);
+        for c in 0..3 {
+            assert!((tint_a[c] - tint_b[c]).abs() < 1e-5, "camera wrap seam: {tint_a:?} vs {tint_b:?}");
+        }
+
+        // 4. Top face is warmer than underside; tree crown tip is warmer/brighter than base.
+        let top = beauty_at([10.0, 10.0, 5.0], [0.0; 3], 1.0, 0, 0.0);
+        let under = beauty_at([10.0, 10.0, 5.0], [0.0; 3], -1.0, 0, 0.0);
+        assert!(top[0] > under[0], "sunlit top {top:?} should exceed underside {under:?}");
+        let crown_base = beauty_at([10.0, 10.0, 5.0], [0.0; 3], 0.0, 0, 0.0);
+        let crown_tip = beauty_at([10.0, 10.0, 5.0], [0.0; 3], 0.0, 0, 1.0);
+        assert!(
+            crown_tip[1] > crown_base[1],
+            "crown tip {crown_tip:?} should brighten over base {crown_base:?}"
+        );
+
+        // 5. Zero-crossing / negative boundary continuity (`-1e-6` vs `0.0` vs `+1e-6`).
+        let neg = beauty_at([-1.0e-5, -1.0e-5, -1.0e-5], [0.0; 3], 1.0, 0, 0.0);
+        let zero = beauty_at([0.0, 0.0, 0.0], [0.0; 3], 1.0, 0, 0.0);
+        for c in 0..3 {
+            assert!((neg[c] - zero[c]).abs() < 1e-4, "zero-crossing glitch: {neg:?} vs {zero:?}");
+        }
+
+        // 6. Coarse LOD attenuates 8 m detail octave cleanly.
+        assert!(smooth_noise3([3.0, 5.0, 7.0], 8.0, 32, 0x5E2D_8A19).is_finite());
+        let l0 = beauty_at([11.0, 13.0, 2.0], [0.0; 3], 1.0, 0, 0.0);
+        let l6 = beauty_at([11.0, 13.0, 2.0], [0.0; 3], 1.0, 6, 0.0);
+        assert_ne!(l0, l6);
+    }
+
+    #[test]
+    fn world_and_rig_shaders_validate_with_per_vertex_gradients() {
+        let world_src = crate::world::render_source();
+        assert!(world_src.contains("in.vertex_tint"));
+        assert!(world_src.contains("vc_gradient_tint"));
+        let world_mod = naga::front::wgsl::parse_str(&world_src).unwrap_or_else(|e| {
+            panic!("world render_source parse failed:\n{}", e.emit_to_string(&world_src))
+        });
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&world_mod)
+            .expect("world render_source naga validate");
+
+        let rig_src = include_str!("rig.wgsl");
+        assert!(rig_src.contains("in.vertex_tint"));
+        assert!(rig_src.contains("rig_vc_gradient_tint"));
+        let rig_mod = naga::front::wgsl::parse_str(rig_src)
+            .unwrap_or_else(|e| panic!("rig.wgsl parse failed:\n{}", e.emit_to_string(rig_src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&rig_mod)
+            .expect("rig.wgsl naga validate");
     }
 }

@@ -288,6 +288,18 @@ impl Handover {
         needed: &[NodeKey],
         ready: &dyn Fn(NodeKey) -> bool,
     ) -> Step {
+        self.step_checking_change(source, wanted, needed, ready).0
+    }
+
+    /// As [`Self::step`], also returning whether `self.drawn` changed during this step without
+    /// cloning the drawn set.
+    pub fn step_checking_change(
+        &mut self,
+        source: &dyn CutSource,
+        wanted: &[NodeKey],
+        needed: &[NodeKey],
+        ready: &dyn Fn(NodeKey) -> bool,
+    ) -> (Step, bool) {
         let top = source.top_level();
         let options = self.options;
         let mut step = Step::default();
@@ -296,7 +308,9 @@ impl Handover {
         let drawable = |node: NodeKey| !options.wait || ready(node);
 
         // Drop any previously provisional node that `source` has since proved holds no matter.
+        let before_retain_len = self.drawn.len();
         self.drawn.retain(|&(l, k)| !source.info(l, k).empty);
+        let mut drawn_changed = self.drawn.len() != before_retain_len;
 
         // The roots, as each becomes ready.
         let covered: BTreeSet<ChunkKey> = self.drawn.iter().map(|&(l, k)| ancestor(l, k, top)).collect();
@@ -306,7 +320,7 @@ impl Handover {
                 continue;
             }
             if drawable(node) {
-                self.drawn.insert(node);
+                drawn_changed |= self.drawn.insert(node);
             } else {
                 waiting.insert(node);
             }
@@ -410,7 +424,8 @@ impl Handover {
         // What is waited for and became unneeded (its parent moved on) is not waited for.
         step.waiting = waiting.into_iter().filter(|n| !self.drawn.contains(n)).collect();
         self.frame += 1;
-        step
+        drawn_changed |= !step.moves.is_empty();
+        (step, drawn_changed)
     }
 }
 

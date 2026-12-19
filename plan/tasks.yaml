@@ -1428,6 +1428,7 @@
   title: "One-way handover (docs/research/lod-transitions.md): the drawn set a partition of octree nodes changed only by atomic refine (eight children resident, meshed, uploaded, 2:1 holds) and atomic coarsen, a node holding its last picture while its children are made; stand_ins, stand_in_groups, the stencil regions and whole_set retired (replaces -50); a (node, frame) swap log; LT-7 at most one swap per node per approach and zero re-coarsenings over 600-frame climb, dive and sweep, gpu_no_holes_while_flying_* and gpu_no_stand_in_over_what_is_ready replaced by their partition forms (controls: the current build; ratchet off) [built here, CPU: world::handover (Handover, Coverage, unbalanced) and Cut::needed; LT-7 on the slab and the real town, each with its controls; the renderer and streaming on it and the retirements are TASK-S25-64: the renderer is not on the cut until -63]"
 - id: TASK-S25-61
   milestone: S25
+  status: done
   title: "LOD transitions record (docs/research/lod-transitions.md): side-by-side pictures of the town at eye heights 2, 20 and 100 m tinted and untinted (before and after), LT-1..LT-13 each with its control arm failing (the controls are listed in the note, section 6), cav profile compare (12 alternated pairs) of the world passes on the GTX 1660 SUPER against main (LT-9 <= 1.0x at a reported tau_eff within its ceiling, resident bytes <= 60 MB; control: a build that meets the time only by raising tau to 4 px), the LT-10 rendered comparison (no interior pixel differs by more than 2/255 at the switch; control: today's distance band), ARCHITECTURE and docs/extending recipes, the validation report against the last tag (control: omitting any paired control run fails)"
 - id: TASK-S25-62
   milestone: S25
@@ -1529,6 +1530,7 @@
   title: "Twilight and the night sky (atmosphere.md sections 4.4, 5.4): the Moon and Sun both as lights in the LUT atmosphere, night-sky emission terms (airglow, zodiacal, integrated starlight, galactic light) as separate data fields, the Earth's shadow, the continuous handover from the day sky to the night sky. Pass: sweeping the Sun from +10 to -20 deg in 0.1 deg steps gives no luminance step over 2 % between neighbours; the direct sun's transmittance table of the note is reproduced (B/R 0.019 at 2 deg, ozone changes G/B at 5 deg by 24 %); the moonless zenith luminance within a factor 2 of the sum of Jensen's components; the 61 days from 22 May without astronomical night show no stars (controls: no ozone gives the wrong G/B at 5 deg; a handover that switches at -18 deg steps). After S21-28 and S21-30"
 - id: TASK-S21-32
   milestone: S21
+  status: done
   title: "Stars from a catalogue (atmosphere.md section 5.3): a bright-star catalogue (licence to be confirmed by the owner; Yale BSC or Hipparcos), magnitude to irradiance E = 10^(0.4(-m-19+0.4)) W/m2, colour from B-V, extinction by the transmittance LUT, drawn as sub-pixel emitters by the splat rule. Pass: the integrated flux of a star equals its catalogue flux within 2 % at three magnitudes and does not flicker under a sub-pixel pan (control: rasterised points flicker 330 to 390 %); Sirius at m = -1.6 is the brightest and naked-eye stars to m = 6 are present; a star at 5 deg elevation is dimmer by the table's extinction; positions agree with astropy to 0.05 deg for ten named stars. After S21-31 and S21-20"
 - id: TASK-S21-33
   milestone: S21
@@ -1559,6 +1561,7 @@
   title: "Rain and wetness (later, atmosphere.md section 7): extinction from a drop-size distribution, screen-space streaks, ground wetness darkening albedo and adding a specular layer, a rainbow as an option from the Mie phase spectrum, the rain source shared with the sound slice. Pass: the extinction of a stated rain rate within 15 % of the Marshall-Palmer figure (papers wanted), wet albedo darker by the stated factor, streaks deterministic in a fixed frame, no history (controls: dry albedo fails; a per-frame random streak fails the identical-frames test). After S21-38"
 - id: TASK-S21-40
   milestone: S21
+  status: done
   title: "The day against the tone curve, bloom and the lamps (atmosphere.md section 8): a 24 hour sweep at four weathers, the night exposure and the moon-only night with no lamps in the metering window, lamps against moonlight, the fixed (not temporal) dither at the 8-bit encode, the white balance as data (none or sun_zenith), the scotopic option. Pass: every frame of the sweep is finite, the day-night exposure is continuous within 0.1 EV per 5 simulated minutes, a sky gradient has at least 64 codes and the same bytes on every frame, lamps at night meter the lit road (the meter rejects them as emitters when under 5 % of the frame), the white balance sends noon to neutral within 2 codes (controls: a temporal dither changes the bytes; no pre-exposure flushes the night sky). After S21-31, S21-27 and S21-24"
 - id: TASK-S21-41
   milestone: S21
@@ -1646,6 +1649,7 @@
   title: "Web audio (docs/research/audio.md sections 3.4 and 6.1): the AudioWorklet host with the control plane and audio plane split, tick-keyed parameter snapshots by postMessage (no SharedArrayBuffer), the Wasm instance in the worklet, cpal and the worklet host checked; SA-7 as in -02 on both targets, SA-20 the offline render's bytes equal between a native and a Wasm build (control: libm sin in the sound path, which differs by platform). After -02 and S17"
 - id: TASK-S31-10
   milestone: S31
+  status: done
   title: "Sources (docs/research/audio.md section 8): contact impacts from the physics, footsteps, vehicles (engine orders, tyre rolling), wind noise, user emitters, each a SoundSource with a physical power spectrum, the CC0 sample manifest with licence per file; SA-15a the generator's band powers equal power to 1 % (control: peak instead of rms gives 2x energy). After -03, S6, S7"
 - id: TASK-S31-11
   milestone: S31

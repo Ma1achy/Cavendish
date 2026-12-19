@@ -903,7 +903,14 @@ impl World {
     /// # Errors
     /// When voxelising or generating passes its caps ([`cav_core::voxel::world::MAX_CHUNK_WORK`]).
     pub fn generated_chunk(&self, key: ChunkKey) -> Result<Option<Chunk>, String> {
-        let fg = self.foreground_pieces();
+        let query = self.grid.chunk_box(key).grown(self.grid.pitch * 2.0);
+        let local_prefabs =
+            self.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
+        let mut fg = Vec::with_capacity(self.solids.len() + local_prefabs.len());
+        fg.extend(
+            self.solids.iter().map(|(solid, material)| Piece { solid: solid.as_ref(), material: *material }),
+        );
+        fg.extend(local_prefabs.iter().map(|(s, m)| Piece { solid: s, material: *m }));
         if let Some(generator) = &self.generator {
             generator.chunk_with_pieces(&fg, &self.grid, key).map_err(|e| e.0)
         } else {

@@ -1,20 +1,20 @@
 (
     description: "Vaulted courtyard Cycladic villa (11.5 x 12.0 x 8.4 m) with hillside limestone plinth, barrel-vaulted upper room, arched courtyard gateway, curved whitewashed garden walls, timber pergola draped in bougainvillea, exterior stairs, turquoise shutters, and hanging courtyard lanterns.",
     parts: [
-        // --- Hillside limestone foundation skirt & courtyard plinth (z = -4.0..0.45 m) ---
+        // --- Hillside limestone foundation skirt & courtyard plinth (z = -8.0..0.45 m) ---
         Cuboid(
-            min: (-5.75, -6.0, -4.0),
+            min: (-5.75, -6.0, -8.0),
             max: (0.75, 5.0, 0.45),
             material: "limestone",
         ),
         Cuboid(
-            min: (0.75, -5.5, -4.0),
+            min: (0.75, -5.5, -8.0),
             max: (5.75, 5.65, 0.45),
             material: "limestone",
         ),
         // Front entry stone step at courtyard gate
         Cuboid(
-            min: (2.1, 5.55, -4.0),
+            min: (2.1, 5.55, -8.0),
             max: (4.1, 6.0, 0.38),
             material: "limestone",
         ),

@@ -21,6 +21,7 @@
 pub mod aerial;
 pub mod ao;
 pub mod atmosphere;
+pub mod auto_exposure;
 pub mod bloom;
 pub mod camera;
 pub mod clouds;
@@ -35,6 +36,7 @@ pub mod light_shadow;
 pub mod light_volume;
 pub mod look;
 pub mod path;
+pub mod pieces;
 pub mod rain;
 pub mod renderer;
 pub mod rig;
@@ -47,6 +49,7 @@ pub mod voxel_colour;
 pub mod world;
 
 pub use camera::{Camera, PaneRect, pane_rects};
+pub use pieces::{PieceGpuStats, PieceInstance, PieceLocalMesh, PieceVertex};
 pub use renderer::{
     COLOUR_FORMAT, Frame, PaneTarget, Renderer, SceneBufferStats, decode_png, encode_png, is_float_depth,
     reversed_z_depth_bias,

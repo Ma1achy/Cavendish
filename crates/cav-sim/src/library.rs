@@ -58,6 +58,13 @@ pub const LIBRARY: &[LibraryScene] = &[
     scene!("town-colour", "scenes/dev/town-colour.ron"),
     scene!("alpine-valley", "scenes/library/alpine-valley.ron"),
     scene!("aegean-village", "scenes/library/aegean-village.ron"),
+    scene!("tree-arboretum", "scenes/library/tree-arboretum.ron"),
+    scene!("sway-garden", "scenes/library/sway-garden.ron"),
+    scene!("lighting-plaza", "scenes/library/lighting-plaza.ron"),
+    scene!("weather-observatory", "scenes/library/weather-observatory.ron"),
+    scene!("lod-canyon", "scenes/library/lod-canyon.ron"),
+    scene!("acoustics-courtyard", "scenes/library/acoustics-courtyard.ron"),
+    scene!("physics-sandbox", "scenes/library/physics-sandbox.ron"),
 ];
 
 /// Loads a scene by library name, or else from a `.ron` file at that path.

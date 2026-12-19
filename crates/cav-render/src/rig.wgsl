@@ -41,6 +41,7 @@ struct RigWind {
     rule1: vec4<f32>,
     daylight: array<vec4<f32>, 6>,
     forward_ortho: vec4<f32>,
+    origin_mod: vec4<f32>,
 };
 
 struct AerialUniform {
@@ -80,6 +81,7 @@ struct RigOut {
     @location(0) normal: vec3<f32>,
     @location(1) colour: vec4<f32>,
     @location(2) offset: vec3<f32>,
+    @location(3) @interpolate(perspective, centroid) vertex_tint: vec3<f32>,
 };
 
 fn axis_normal(face: u32) -> vec3<f32> {
@@ -100,6 +102,84 @@ fn rig_smooth_wave(turns: f32) -> f32 {
     return (tri * tri * (3.0 - 2.0 * tri)) * 2.0 - 1.0;
 }
 
+// PCG output step matching `voxel_colour.wgsl::vc_pcg`.
+fn rig_vc_pcg(v: u32) -> u32 {
+    var x = v * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    return (x >> 22u) ^ x;
+}
+
+fn rig_vc_lattice_hash(c: vec3<u32>, seed: u32) -> f32 {
+    let h = rig_vc_pcg(c.x ^ rig_vc_pcg(c.y ^ rig_vc_pcg(c.z ^ seed)));
+    return f32(h >> 8u) / 16777216.0;
+}
+
+fn rig_vc_smooth_noise3(world_pos: vec3<f32>, cell_m: f32, period: u32, seed: u32) -> f32 {
+    let q = world_pos / cell_m;
+    let q_floor = floor(q);
+    let f = clamp(q - q_floor, vec3<f32>(0.0), vec3<f32>(1.0));
+    let u = f * f * (3.0 - 2.0 * f);
+    let p_i = i32(period);
+    let m = vec3<i32>(q_floor) % vec3<i32>(p_i);
+    let i0 = vec3<u32>(select(m, m + vec3<i32>(p_i), m < vec3<i32>(0)));
+    let i1 = (i0 + vec3<u32>(1u)) % vec3<u32>(period);
+
+    let c000 = rig_vc_lattice_hash(vec3<u32>(i0.x, i0.y, i0.z), seed);
+    let c100 = rig_vc_lattice_hash(vec3<u32>(i1.x, i0.y, i0.z), seed);
+    let c010 = rig_vc_lattice_hash(vec3<u32>(i0.x, i1.y, i0.z), seed);
+    let c110 = rig_vc_lattice_hash(vec3<u32>(i1.x, i1.y, i0.z), seed);
+    let c001 = rig_vc_lattice_hash(vec3<u32>(i0.x, i0.y, i1.z), seed);
+    let c101 = rig_vc_lattice_hash(vec3<u32>(i1.x, i0.y, i1.z), seed);
+    let c011 = rig_vc_lattice_hash(vec3<u32>(i0.x, i1.y, i1.z), seed);
+    let c111 = rig_vc_lattice_hash(vec3<u32>(i1.x, i1.y, i1.z), seed);
+
+    let x00 = mix(c000, c100, u.x);
+    let x10 = mix(c010, c110, u.x);
+    let x01 = mix(c001, c101, u.x);
+    let x11 = mix(c011, c111, u.x);
+    let y0 = mix(x00, x10, u.y);
+    let y1 = mix(x01, x11, u.y);
+    return mix(y0, y1, u.z);
+}
+
+const RIG_VC_TAU_256: f32 = 0.024543693;
+
+// Smooth Cube World-style per-vertex gradient matching `voxel_colour.wgsl::vc_gradient_tint` so
+// articulated trees (`BodySpec::tree`) blend seamlessly with `Layer::Forest` and terrain, plus
+// continuous canopy-depth / height shading (sunlit warm-green crown fading smoothly to deeper
+// cool emerald/forest green on the undersides and lower interior).
+fn rig_vc_gradient_tint(world_pos: vec3<f32>, normal_z: f32, crown_xi: f32, is_foliage: bool) -> vec3<f32> {
+    let p_xy = world_pos.xy - 256.0 * floor(world_pos.xy / 256.0);
+    let n_macro_a = rig_vc_smooth_noise3(world_pos, 32.0, 8u, 0x6B8B4567u) * 2.0 - 1.0;
+    let n_macro_b = rig_vc_smooth_noise3(world_pos, 64.0, 4u, 0x327B23C6u) * 2.0 - 1.0;
+    let wave_a = sin((p_xy.x * 7.0 + p_xy.y * 5.0) * RIG_VC_TAU_256 + world_pos.z * 0.14 + 1.5 * n_macro_a);
+    let wave_b = cos((-p_xy.x * 4.0 + p_xy.y * 7.0) * RIG_VC_TAU_256 + world_pos.z * 0.10 + 1.3 * n_macro_b);
+    let warm_sweep = clamp(0.68 * wave_a + 0.50 * n_macro_a, -1.0, 1.0);
+    let cool_emerald = clamp(0.62 * wave_b + 0.45 * n_macro_b, -1.0, 1.0);
+    let elev = world_pos.z / (16.0 + abs(world_pos.z));
+    let top_sun = max(normal_z, 0.0);
+    let under_cool = max(-normal_z, 0.0);
+
+    var tint = vec3<f32>(1.0)
+        + warm_sweep * vec3<f32>(0.115, 0.075, -0.095)
+        + cool_emerald * vec3<f32>(-0.055, 0.055, 0.045)
+        + n_macro_a * vec3<f32>(0.015, 0.018, 0.010)
+        + elev * vec3<f32>(0.075, 0.040, -0.035)
+        + top_sun * vec3<f32>(0.055, 0.045, -0.025)
+        + under_cool * vec3<f32>(-0.065, -0.025, 0.045)
+        + crown_xi * vec3<f32>(0.085, 0.105, -0.030);
+    if is_foliage {
+        let sun_depth = clamp(crown_xi * 0.72 + (normal_z * 0.5 + 0.5) * 0.28, 0.0, 1.0);
+        let canopy_ramp = mix(
+            vec3<f32>(0.84, 0.93, 0.98),
+            vec3<f32>(1.10, 1.12, 0.92),
+            smoothstep(0.05, 0.95, sun_depth),
+        );
+        tint = tint * canopy_ramp;
+    }
+    return clamp(tint, vec3<f32>(0.76), vec3<f32>(1.24));
+}
+
 // Visual-only modal bend + 1 px faded leaf flutter (`TASK-S6-34`). Zero when disabled or rigid.
 fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_rel: f32) -> vec3<f32> {
     let sb = sway_byte & 255u;
@@ -107,7 +187,7 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_
         return vec3<f32>(0.0);
     }
     let mode = sb & 7u;
-    let weight = f32((sb >> 3u) & 31u) / 31.0;
+    let weight = f32((sb >> 3u) & 15u) / 15.0;
     if (mode == 0u) || (weight <= 0.0) {
         return vec3<f32>(0.0);
     }
@@ -193,11 +273,20 @@ fn vs_rig(
         col = select(sel_dark, sel_paper, (inst_mesh_flags & FLAG_PAPER) != 0u);
     }
 
+    var vertex_tint = vec3<f32>(1.0);
+    if (rig_wind.origin_mod.w >= 0.5) && (g.eye_lit.w >= 0.5) && ((inst_mesh_flags & FLAG_SELECTED) == 0u) {
+        let world_pos = rest_rel + rig_wind.origin_mod.xyz;
+        let is_foliage = (q.coords.w & 7u) == 1u;
+        let crown_xi = select(0.0, clamp((rest_rel.z - root_z_rel) / 9.0, 0.0, 1.0), bone_h > 0.0);
+        vertex_tint = rig_vc_gradient_tint(world_pos, world_n.z, crown_xi, is_foliage);
+    }
+
     var out: RigOut;
     out.clip = g.view_proj * vec4<f32>(world_rel, 1.0);
     out.normal = world_n;
     out.colour = col;
     out.offset = world_rel;
+    out.vertex_tint = vertex_tint;
     return out;
 }
 
@@ -347,10 +436,11 @@ fn fs_rig(in: RigOut) -> @location(0) vec4<f32> {
         return in.colour;
     }
     let n = normalize(in.normal);
+    let base_rgb = in.colour.rgb * in.vertex_tint;
     if rig_wind.daylight[0].x >= 0.5 {
         let cos_sun = max(dot(n, rig_wind.daylight[1].xyz), 0.0);
         let ambient = mix(rig_wind.daylight[4].xyz, rig_wind.daylight[3].xyz, 0.5 + 0.5 * n.z);
-        let direct = in.colour.rgb * (rig_wind.daylight[2].xyz * cos_sun + ambient);
+        let direct = base_rgb * (rig_wind.daylight[2].xyz * cos_sun + ambient);
         let lit = rig_aerial_apply(direct, in.offset, in.clip.xy);
         return rig_daylight_finish_rgba(lit, in.offset);
     }
@@ -358,5 +448,5 @@ fn fs_rig(in: RigOut) -> @location(0) vec4<f32> {
     let key = max(dot(n, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
     let fill = max(dot(n, normalize(g.eye_lit.xyz - in.offset)), 0.0);
     let light = 0.32 + 0.58 * key + 0.22 * fill;
-    return vec4<f32>(in.colour.rgb * light, in.colour.a);
+    return vec4<f32>(base_rgb * light, in.colour.a);
 }

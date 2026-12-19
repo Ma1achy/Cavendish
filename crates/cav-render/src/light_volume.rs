@@ -599,8 +599,9 @@ pub fn stack_depth(flat: &FlatLight) -> usize {
     (0..3)
         .map(|c| {
             let [first, count] = flat.roots[c];
-            let deepest = (first..first + count).map(|g| below(flat, g as usize)).max().unwrap_or(0);
-            (count as usize).saturating_sub(1) + deepest
+            // The shader (`cut` / `cut_root`) pushes one root at a time onto `stack`, so stack
+            // usage is bounded by the deepest single root subtree regardless of `count`.
+            (first..first + count).map(|g| below(flat, g as usize)).max().unwrap_or(0)
         })
         .max()
         .unwrap_or(0)
@@ -639,6 +640,10 @@ pub struct LightVolume {
     frame: u32,
     /// Rays a lobe in the adaptive rule: 4, the reference's (1 is a control).
     strata: u32,
+    /// When true, partially-lit usable nodes use `lit / asked` weighting instead of splitting
+    /// into child subtrees (keeps shadows and soft penumbra while avoiding leaf-ray explosion
+    /// on large multi-building towns).
+    fast_partial_vis: bool,
     /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
 }
@@ -757,6 +762,7 @@ impl LightVolume {
             shift: [0.0; 3],
             frame: 0,
             strata: 4,
+            fast_partial_vis: false,
             haze_cores: Vec::new(),
         }
     }
@@ -957,6 +963,11 @@ impl LightVolume {
     #[must_use]
     pub fn shadows_on(&self) -> bool {
         self.windows.on()
+    }
+
+    /// Enables or disables fast partial-visibility weighting for partially-shadowed usable nodes.
+    pub fn set_fast_partial_vis(&mut self, on: bool) {
+        self.fast_partial_vis = on;
     }
 
     /// Sets the cap on the shadow rays a frame's fill may cast (`None`: no cap, the control of
@@ -1162,7 +1173,7 @@ impl LightVolume {
                 shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
                 caps: [scene.max_nodes, self.fault, self.frame, 0],
                 roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
-                shadow: [u32::from(shadows), self.strata, 0, 0],
+                shadow: [u32::from(shadows), self.strata, u32::from(self.fast_partial_vis), 0],
                 boxes: [FillBoxUniform::zeroed(); FILL_SLOTS],
             };
             let mut workgroups = 0u32;

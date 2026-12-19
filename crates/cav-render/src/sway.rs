@@ -34,14 +34,16 @@ pub const DEFAULT_VISUAL_WIND_SPEED_MPS: f64 = 3.0;
 /// `packed` fits directly into bits `16..23` of `QuadArena` `word.y` (zero `QuadArena` bloat) and
 /// bits `0..7` of `GpuRigQuad.coords[3]`:
 /// - bits `0..=2`: `SwayKind` tag (`0..=5`)
-/// - bits `3..=7`: 5-bit quantised bend/flutter weight (`0..=31` mapped to `0.0..=1.0`)
+/// - bits `3..=6`: 4-bit quantised bend/flutter weight (`0..=15` mapped to `0.0..=1.0`, when bit 7 is 0),
+///   or 4-bit per-corner rigid-pin mask (`c.x + 2 * c.y`) when bit `7` (`0x80`) is set
+/// - bit `7`: `0` for legacy weight mode, `1` (`0x80`) for `WorldGpu` per-corner pin mask mode
 ///
 /// `pivot_q` stores a quantised pivot coordinate (`0..=255` mapped to `0.0..=1.0`) for CPU-side
 /// pivot lookups and rig/mesh sidecar generation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct SwaySidecarEntry {
-    /// Packed `kind` (3 bits) and quantised weight (5 bits).
+    /// Packed `kind` (3 bits) and quantised weight (4 bits, bit 7 = 0).
     pub packed: u8,
     /// Quantised relative pivot coordinate (`0..=255`).
     pub pivot_q: u8,
@@ -67,7 +69,7 @@ impl SwaySidecarEntry {
     /// Decodes the quantised bend/flutter weight in `[0.0, 1.0]`.
     #[must_use]
     pub fn weight(self) -> f32 {
-        f32::from((self.packed >> 3) & 31) / 31.0
+        f32::from((self.packed >> 3) & 15) / 15.0
     }
 
     /// Decodes the quantised pivot coordinate in `[0.0, 1.0]`.
@@ -77,12 +79,21 @@ impl SwaySidecarEntry {
     }
 }
 
-/// Packs a [`SwayKind`] (`0..=5`) and normalised `weight` (`0..=1`) into one byte for bits `16..23`
-/// of `QuadArena` `word.y` (`sway_byte_of`).
+/// Packs a [`SwayKind`] (`0..=5`) and normalised `weight` (`0..=1`) into bits `0..=6` for
+/// `QuadArena` `word.y` (`sway_byte_of`) and `GpuRigQuad.coords[3]`, leaving bit `7` (`0x80`)
+/// strictly `0` so legacy weights never collide with `0x80`-tagged per-corner pin masks.
 #[must_use]
 pub fn pack_sway_byte(kind: SwayKind, weight: f32) -> u8 {
-    let w_q = (weight.clamp(0.0, 1.0) * 31.0).round() as u8;
-    (kind.as_u8() & 7) | ((w_q & 31) << 3)
+    let w_q = (weight.clamp(0.0, 1.0) * 15.0).round() as u8;
+    (kind.as_u8() & 7) | ((w_q & 15) << 3)
+}
+
+/// Packs a [`SwayKind`] (`0..=5`) and 4-bit per-corner free-vertex pin mask (`0..=15`, bit
+/// `c.x + 2 * c.y` = `1` when free, `0` when pinned to a rigid solid voxel) with bit `7` (`0x80`)
+/// set for watertight `WorldGpu` quads.
+#[must_use]
+pub const fn pack_corner_sway_byte(kind: SwayKind, corner_free_mask: u8) -> u8 {
+    (kind.as_u8() & 7) | ((corner_free_mask & 15) << 3) | 0x80
 }
 
 /// Unpacks `(SwayKind, weight)` from an 8-bit `word.y` sway sidecar byte (`0` decodes to
@@ -90,7 +101,7 @@ pub fn pack_sway_byte(kind: SwayKind, weight: f32) -> u8 {
 #[must_use]
 pub fn unpack_sway_byte(byte: u8) -> (SwayKind, f32) {
     let kind = SwayKind::from_u8(byte & 7).unwrap_or(SwayKind::None);
-    let weight = f32::from((byte >> 3) & 31) / 31.0;
+    let weight = f32::from((byte >> 3) & 15) / 15.0;
     (kind, weight)
 }
 
@@ -323,7 +334,7 @@ fn smooth_wave(turns: f32) -> f32 {
 }
 
 /// Exact `f32` CPU twin of `world_sway_displace` in `sway.wgsl` (pure function of wrapped rest
-/// position `pos_rel` and time in `wind`).
+/// position `pos_rel`, `SwayKind`, `0x80` corner-pin mask + `corner_uv`, and time in `wind`).
 #[must_use]
 pub fn sway_displace(
     pos_rel: [f32; 3],
@@ -332,17 +343,25 @@ pub fn sway_displace(
     rule: SwayRule,
     wind: &WindFrameState,
     eye: [f32; 3],
+    corner_uv: [u32; 2],
 ) -> [f32; 3] {
     if wind.wind0[0] < 0.5 {
         return [0.0; 3];
     }
-    let (mode, weight) = if sway_byte != 0 {
-        let (k, w) = unpack_sway_byte(sway_byte);
-        (k.as_u8(), w)
-    } else {
-        (rule.kind().as_u8(), 1.0)
-    };
-    if mode == 0 || weight <= 0.0 {
+    let mut mode = rule.kind().as_u8();
+    let mut pin = 1.0_f32;
+    let mut legacy_packed = false;
+    if sway_byte != 0 {
+        mode = sway_byte & 7;
+        if (sway_byte & 0x80) != 0 {
+            let c_idx = corner_uv[0] + 2 * corner_uv[1];
+            pin = f32::from((sway_byte >> (3 + c_idx)) & 1);
+        } else {
+            legacy_packed = true;
+            pin = unpack_sway_byte(sway_byte).1;
+        }
+    }
+    if mode == 0 || pin <= 0.0 {
         return [0.0; 3];
     }
 
@@ -370,14 +389,14 @@ pub fn sway_displace(
             let xi = ((pos_rel[2] - pivot_z_rel) / h_scale).clamp(0.0, 1.0);
             let modal_shape = 1.5 * xi * xi - 0.5 * xi * xi * xi;
             let gust_env = 0.65 + 0.35 * (along * r1[0] - t * r0[2] * TAU).sin();
-            let scale = r0[1] * modal_shape * weight * gust_env * (0.25 + 0.75 * u_norm) * gust;
+            let scale = r0[1] * modal_shape * pin * gust_env * (0.25 + 0.75 * u_norm) * gust;
             let bend = [d_hat[0] * scale, d_hat[1] * scale, 0.0];
             let fade = flutter_fade(dist_m, level, r1[3]);
             if fade > 0.0 && r1[1] > 0.0 {
                 let px = p_w[0] * 1.73 + p_w[1] * 0.91 + p_w[2] * 1.37;
                 let py = p_w[0] * 0.83 + p_w[1] * 1.97 + p_w[2] * 1.13;
                 let pz = p_w[0] * 1.41 + p_w[1] * 1.29 + p_w[2] * 2.11;
-                let f_scale = r1[1] * weight * fade * (0.25 + 0.75 * u_norm) * gust;
+                let f_scale = r1[1] * pin * fade * (0.25 + 0.75 * u_norm) * gust;
                 [
                     bend[0] + smooth_wave(t * r1[2] + px * 0.25) * f_scale,
                     bend[1] + smooth_wave(t * (r1[2] * 1.13) + py * 0.25) * f_scale,
@@ -388,44 +407,48 @@ pub fn sway_displace(
             }
         }
         2 => {
-            let bend = weight * weight;
-            let ripple =
-                smooth_wave((along * r1[0] - t * r0[2] * speed.max(0.5)) * 0.159_154_94 + cross_p * 0.11);
+            let bend = if legacy_packed { pin * pin } else { pin };
+            let ripple = smooth_wave(
+                ((along * r1[0] - t * r0[2] * speed.max(0.5)) * 0.159_154_94)
+                    + cross_p * 0.11
+                    + p_w[2] * 0.05,
+            );
             let lean = (0.45 + 0.55 * ripple) * r0[1] * u_norm * gust * bend;
-            let cross_term = 0.15 * lean * smooth_wave(t * r1[2] + cross_p * 0.7);
+            let cross_term = 0.15 * lean * smooth_wave(t * r1[2] + cross_p * 0.7 + along * 0.23);
             let hx = d_hat[0] * lean + e_v[0] * cross_term;
             let hy = d_hat[1] * lean + e_v[1] * cross_term;
             let drop_z = -0.5 * (hx * hx + hy * hy) / r0[3].max(0.5);
             [hx, hy, drop_z]
         }
         3 => {
-            let pin_sq = weight * weight;
-            let travel = (weight * r1[0] - t * r0[2] * speed.max(1.0) + cross_p * 0.35).sin();
-            let billow = r0[3] * (u_norm * u_norm) * (1.0 - (2.0 * weight - 1.0).powi(2) * 0.35);
-            let edge_flutter = (weight * (r1[0] * 3.5) - t * r1[2] * speed.max(1.0)).sin() * r1[1] * pin_sq;
-            let lat = (travel * r0[1] * weight + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
+            let phase = along * r1[0] + cross_p * 0.35 + p_w[2] * 0.25;
+            let travel = (phase - t * r0[2] * speed.max(1.0)).sin();
+            let billow =
+                r0[3] * 0.45 * (u_norm * u_norm) * (0.75 + 0.25 * (phase * 0.5 - t * r0[2] * 0.7).cos());
+            let edge_flutter = (phase * 3.5 - t * r1[2] * speed.max(1.0)).sin() * r1[1];
+            let lat = (travel * r0[1] + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
             [
-                d_hat[0] * billow * weight + e_v[0] * lat,
-                d_hat[1] * billow * weight + e_v[1] * lat,
-                0.25 * lat * weight,
+                (d_hat[0] * billow + e_v[0] * lat) * pin,
+                (d_hat[1] * billow + e_v[1] * lat) * pin,
+                (0.25 * lat) * pin,
             ]
         }
         4 => {
-            let env = (PI * weight).sin();
+            let env = if legacy_packed { (PI * pin).sin() } else { pin };
             let sway = smooth_wave(t * r0[2] + along * 0.05 + cross_p * 0.07);
-            let flutter = (2.0 * PI * weight + t * r1[2] + along * 0.2).sin() * r1[1];
+            let flutter = (t * r1[2] + along * 0.6 + cross_p * 0.6 + p_w[2] * 0.4).sin() * r1[1];
             let lat = (sway * r0[1] + flutter) * u_norm * gust;
-            let hx = e_v[0] * lat + d_hat[0] * (r0[3] * u_norm * u_norm);
-            let hy = e_v[1] * lat + d_hat[1] * (r0[3] * u_norm * u_norm);
+            let hx = e_v[0] * lat + d_hat[0] * (r0[3] * 0.25 * u_norm * u_norm);
+            let hy = e_v[1] * lat + d_hat[1] * (r0[3] * 0.25 * u_norm * u_norm);
             [hx * env, hy * env, -0.15 * sway.abs() * r0[1] * u_norm * env]
         }
         5 => {
             let sway = smooth_wave(t * r0[2] + along * 0.05 + cross_p * 0.07);
-            let flutter = (t * r1[2] + along * 0.2 + cross_p * 0.13).sin() * r1[1];
+            let flutter = (t * r1[2] + along * 0.2 + cross_p * 0.13 + p_w[2] * 0.35).sin() * r1[1];
             let lat = (sway * r0[1] + flutter) * u_norm * gust;
-            let hx = e_v[0] * lat + d_hat[0] * (r0[3] * u_norm * u_norm);
-            let hy = e_v[1] * lat + d_hat[1] * (r0[3] * u_norm * u_norm);
-            [hx * weight, hy * weight, -0.15 * sway.abs() * r0[1] * u_norm * weight]
+            let hx = e_v[0] * lat + d_hat[0] * (r0[3] * 0.25 * u_norm * u_norm);
+            let hy = e_v[1] * lat + d_hat[1] * (r0[3] * 0.25 * u_norm * u_norm);
+            [hx * pin, hy * pin, -0.15 * sway.abs() * r0[1] * u_norm * pin]
         }
         _ => [0.0; 3],
     }

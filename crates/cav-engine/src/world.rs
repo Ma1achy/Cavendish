@@ -169,11 +169,22 @@ pub struct Streaming {
     non_cut_wants: Vec<(Want, f64)>,
     /// Whether a step changed a pane's cut or handover: the engine asks again ([`Self::take_cut_dirty`]).
     cut_dirty: bool,
+    /// Whether [`Self::sync_cut_wants`] must run because a cut changed, streaming items arrived,
+    /// or GPU readiness / sync flags changed.
+    cut_wants_dirty: bool,
+    /// Last [`cuts::PaneCuts::gpu_readiness_stamp`] observed by [`Self::sync_cut_wants`].
+    seen_gpu_readiness: u64,
+    /// Last `(check_gpu, keep_settled_ancestors)` flags passed to [`Self::sync_cut_wants`].
+    last_sync_flags: Option<(bool, bool)>,
     /// What the last refresh or handover step kept resident or queued: something made after the
     /// camera moved on is let go when it arrives.
     keep: HashSet<Want>,
     /// Memoized `world.reaches` per node for the active world, cleared on world rebuild.
     reaches_cache: std::collections::HashMap<Want, bool>,
+    /// Memoized `(spec_rev, world_spec.hash())` so camera moves skip `WorldSpec::hash()` JSON work.
+    cached_world_hash: Option<(u64, u64)>,
+    /// Memoized `world.extent()` for the active `world`.
+    world_extent: Option<cav_core::voxel::Aabb>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -476,9 +487,14 @@ impl SharedCoarseMemo {
         if let Ok(ref val) = built {
             let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (&k, v) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
-                if k != (level, key) && v.as_ref().is_none_or(|b| b.exact) {
-                    guard.store_brick(k, v.clone(), total);
+            // Only forward `L1` children built for `level == 2` (`seed_l2_children`), preventing
+            // `L3+` requests from dumping dozens of sub-bricks (`~35 MiB` each) and evicting
+            // warm parent/neighbour bricks from the fixed byte budget.
+            if level == 2 {
+                for (&k, v) in local_cache.range((1u8, ChunkKey::new(i64::MIN, i64::MIN, i64::MIN))..) {
+                    if k.0 == 1 && k != (level, key) && v.as_ref().is_none_or(|b| b.exact) {
+                        guard.store_brick(k, v.clone(), total);
+                    }
                 }
             }
             guard.store_brick((level, key), val.clone(), total);
@@ -653,6 +669,7 @@ impl Streaming {
     /// [`Self::refresh`] (call it after the first, which gives the cuts their world).
     pub fn recall_cut(&mut self, memory: &CutMemory) {
         self.cuts.recall(memory);
+        self.cut_wants_dirty = true;
     }
 
     /// How many are waiting to be made, and how many nodes of the cameras' cuts are drawn only
@@ -692,6 +709,7 @@ impl Streaming {
 
     /// Mutable rule switches of the cameras' cuts (for test control arms: e.g. hysteresis off).
     pub const fn cut_options_mut(&mut self) -> &mut cav_sim::world::cut::CutOptions {
+        self.cut_wants_dirty = true;
         &mut self.cuts.options
     }
 
@@ -704,6 +722,7 @@ impl Streaming {
     /// Mutable rule switches of the streaming-side [`cav_sim::world::handover::Handover`] (for test
     /// control arms: e.g. non-atomic refine or impatient handover).
     pub const fn handover_options_mut(&mut self) -> &mut cav_sim::world::handover::HandoverOptions {
+        self.cut_wants_dirty = true;
         &mut self.cuts.handover_options
     }
 
@@ -804,6 +823,18 @@ impl Streaming {
         contents: &[PaneContent],
         lists: &[Option<&[(u8, ChunkKey)]>],
     ) {
+        self.refresh_with_rev(spec, None, views, contents, lists);
+    }
+
+    /// [`Self::refresh_with`], skipping `world_spec.hash()` when `spec_rev` is unchanged.
+    pub(crate) fn refresh_with_rev(
+        &mut self,
+        spec: &SceneSpec,
+        spec_rev: Option<u64>,
+        views: &[ViewSpec],
+        contents: &[PaneContent],
+        lists: &[Option<&[(u8, ChunkKey)]>],
+    ) {
         let preserved_cuts = || {
             let mut c = cuts::PaneCuts::default();
             c.options = self.cuts.options;
@@ -827,7 +858,14 @@ impl Streaming {
             };
             return;
         };
-        let hash = world_spec.hash();
+        let hash = match (spec_rev, self.cached_world_hash) {
+            (Some(rev), Some((prev_rev, h))) if rev == prev_rev => h,
+            _ => {
+                let h = world_spec.hash();
+                self.cached_world_hash = spec_rev.map(|rev| (rev, h));
+                h
+            }
+        };
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             self.maker.take();
             let cache = self.cache.take();
@@ -840,13 +878,16 @@ impl Streaming {
                 #[cfg(test)]
                 disable_cut_sink: self.disable_cut_sink,
                 cuts,
+                cached_world_hash: self.cached_world_hash,
                 ..Self::default()
             };
-            self.world = Some((hash, Arc::new(World::new(world_spec))));
+            let built = Arc::new(World::new(world_spec));
+            self.world_extent = built.extent();
+            self.world = Some((hash, built));
         }
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
-        let Some(extent) = world.extent() else {
+        let Some(extent) = self.world_extent else {
             self.frame = WorldFrame { grid: Some(world.grid), world: hash, ..WorldFrame::default() };
             return;
         };
@@ -869,6 +910,7 @@ impl Streaming {
             self.cuts.refresh(&world, world_spec.lod.cut_tau_px(), views, contents, |_| true)
         };
         self.cut_dirty |= cut_changed;
+        self.cut_wants_dirty |= cut_changed;
         // Every non-cut scene pane, and the levels enough for the farthest of them to see the whole
         // world (kept resident even during a temporary tower `LodView` switch: `E6`).
         let centres: Vec<Vec3> = views
@@ -1042,6 +1084,12 @@ impl Streaming {
         self.bytes -= freed.min(self.bytes);
     }
 
+    fn needs_sync_cut_wants(&self, check_gpu: bool, keep_settled_ancestors: bool) -> bool {
+        self.cut_wants_dirty
+            || self.last_sync_flags != Some((check_gpu, keep_settled_ancestors))
+            || self.cuts.gpu_readiness_stamp() != self.seen_gpu_readiness
+    }
+
     /// Steps each active cut pane's [`cav_sim::world::handover::Handover`] (`TASK-S25-64`):
     /// `Handover::drawn` stays resident (`distance = -1.0`, ahead of everything else) and
     /// `Step::waiting` drives [`Self::queue`] nearest first alongside [`Self::non_cut_wants`].
@@ -1052,6 +1100,9 @@ impl Streaming {
         keep_settled_ancestors: bool,
         emit_cap_note: bool,
     ) {
+        self.cut_wants_dirty = false;
+        self.seen_gpu_readiness = self.cuts.gpu_readiness_stamp();
+        self.last_sync_flags = Some((check_gpu, keep_settled_ancestors));
         let grid = world.grid;
         let handover_changed = {
             let chunks = &self.frame.chunks;
@@ -1271,20 +1322,20 @@ impl Streaming {
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
         self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
-        self.cut_dirty |= if infinite {
+        let cut_step_changed = if infinite {
             self.cuts.complete_until(deadline)
         } else {
             self.cuts.step(milliseconds.min(STEP_MILLISECONDS))
         };
+        self.cut_dirty |= cut_step_changed;
+        self.cut_wants_dirty |= cut_step_changed;
         self.cuts.set_unattached_fast_forward(settle);
         // Taken out while it is used, so that the rest of `self` can change; put back below.
         let Some((hash, world)) = self.world.take() else { return false };
         let check_gpu = !settle;
         let keep_ancestors = settle && self.cuts.any_gpu_attached();
         if self.use_cut
-            && (!self.background
-                || self.cut_dirty
-                || (self.queue.is_empty() && self.maker.as_ref().is_none_or(|m| m.in_flight.is_empty())))
+            && (self.needs_sync_cut_wants(check_gpu, keep_ancestors) || self.cuts.any_fast_forwarding())
         {
             self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
         }
@@ -1297,6 +1348,7 @@ impl Streaming {
             self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
             if self.cuts.enforce_byte_budget() {
                 self.cut_dirty = true;
+                self.cut_wants_dirty = true;
                 self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
             }
         }
@@ -1344,7 +1396,7 @@ impl Streaming {
             took_any = true;
             changed |= self.take(hash, &world.grid, want, made);
         }
-        if self.use_cut && took_any {
+        if self.use_cut && took_any && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
             let before_bytes = self.bytes;
             self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
             changed |= self.bytes != before_bytes;
@@ -1375,6 +1427,7 @@ impl Streaming {
     /// Takes in one thing made: resident (or remembered empty, or its refusal said), the region
     /// cache written for a chunk made now. True when it became resident.
     fn take(&mut self, hash: u64, grid: &cav_core::voxel::world::WorldGrid, want: Want, made: Made) -> bool {
+        self.cut_wants_dirty = true;
         let (level, key) = want;
         match made {
             Made::Cached(cells) => {
@@ -1541,7 +1594,11 @@ impl Streaming {
                     changed |= self.take(hash, &world.grid, want, made);
                 }
             }
-            if self.use_cut && self.queue.is_empty() && left > 0 {
+            if self.use_cut
+                && self.queue.is_empty()
+                && left > 0
+                && self.needs_sync_cut_wants(check_gpu, keep_ancestors)
+            {
                 let before_bytes = self.bytes;
                 self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
                 changed |= self.bytes != before_bytes;
@@ -1549,9 +1606,11 @@ impl Streaming {
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
         }
         if self.use_cut {
-            let before_bytes = self.bytes;
-            self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
-            changed |= self.bytes != before_bytes;
+            if self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
+                let before_bytes = self.bytes;
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                changed |= self.bytes != before_bytes;
+            }
         } else {
             self.frame.pending = self.queue.len();
         }

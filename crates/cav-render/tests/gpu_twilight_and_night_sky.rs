@@ -67,6 +67,7 @@ fn hdr_sky_view(yaw: f64, pitch: f64) -> ViewSpec {
             exposure_ev: 0.0,
             bloom: BloomSpec { strength: 0.0, sun_glare: 0.0, ..BloomSpec::beauty() },
             quality: PostQuality::Standard,
+            ..PostSpec::default()
         }),
         ..LookSpec::data()
     });

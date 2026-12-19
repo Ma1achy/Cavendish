@@ -86,6 +86,8 @@ struct PaneCut {
     limited: bool,
     fast_forward_unattached: bool,
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
+    /// Cache key for skipping redundant `live.cut` when `View`, budget, options, and cut knowledge are unchanged.
+    last_refresh_key: Option<(View, u64, CutOptions, usize)>,
 }
 
 impl Default for PaneCut {
@@ -107,6 +109,7 @@ impl Default for PaneCut {
             limited: false,
             fast_forward_unattached: false,
             fast_forward_cache: None,
+            last_refresh_key: None,
         }
     }
 }
@@ -180,6 +183,11 @@ impl PaneCuts {
                 p.fast_forward_cache = None;
             }
         }
+    }
+
+    #[must_use]
+    pub(super) fn any_fast_forwarding(&self) -> bool {
+        self.panes.iter().any(|p| p.fast_forward_unattached)
     }
 
     #[cfg(test)]
@@ -304,6 +312,13 @@ impl PaneCuts {
                 view.tau_milli
             };
             self.panes[pane].app_cap_milli = app_cap_milli;
+            let decaying = self.panes[pane].state.tau_eff_milli > view.tau_milli
+                || self.panes[pane].tau_app_eff_milli > view.tau_milli;
+            let refresh_key = (view, budget.cost, self.options, live.known());
+            if !decaying && self.panes[pane].last_refresh_key.as_ref() == Some(&refresh_key) {
+                self.panes[pane].centre = centre;
+                continue;
+            }
             let run = live.cut_with_app_until(
                 &view,
                 app_cap_milli,
@@ -315,6 +330,7 @@ impl PaneCuts {
                 None,
             );
             changed |= Self::keep(&mut self.panes[pane], view, Some(centre), run);
+            self.panes[pane].last_refresh_key = Some(refresh_key);
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
         changed
@@ -338,6 +354,7 @@ impl PaneCuts {
         slot.needed = needed;
         slot.provisional = run.provisional;
         slot.limited = run.cut.limited;
+        slot.last_refresh_key = None;
         if changed || run.provisional > 0 {
             slot.fast_forward_cache = None;
         }
@@ -478,6 +495,15 @@ impl PaneCuts {
         self.panes.iter().any(|p| p.view.is_some() && p.gpu_ready.is_attached())
     }
 
+    /// Monotonic readiness stamp across all active panes' [`GpuReady`] handles.
+    #[must_use]
+    pub fn gpu_readiness_stamp(&self) -> u64 {
+        self.panes
+            .iter()
+            .filter(|p| p.view.is_some())
+            .fold(0u64, |acc, p| acc.wrapping_add(p.gpu_ready.generation()))
+    }
+
     /// Total drawn nodes held across active panes while their replacements wait (`Step::held`).
     #[must_use]
     pub fn held(&self) -> usize {
@@ -502,8 +528,8 @@ impl PaneCuts {
                 pane.fast_forward_unattached = false;
                 pane.fast_forward_cache = None;
             }
-            let before_drawn = pane.handover.drawn();
             if pane.fast_forward_unattached && !pane.gpu_ready.is_attached() && pane.provisional == 0 {
+                let before_drawn = pane.handover.drawn();
                 let recomputed = pane
                     .fast_forward_cache
                     .as_ref()
@@ -545,12 +571,12 @@ impl PaneCuts {
                 continue;
             }
             let gpu_ready = &pane.gpu_ready;
-            let step = pane.handover.step(&tree, &pane.list, &pane.needed, &|node| {
-                cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
-            });
+            let (step, drawn_changed) =
+                pane.handover.step_checking_change(&tree, &pane.list, &pane.needed, &|node| {
+                    cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
+                });
             moves += step.moves.len() as u64;
-            let after_drawn = pane.handover.drawn();
-            if after_drawn != before_drawn || step.waiting != pane.waiting {
+            if drawn_changed || step.waiting != pane.waiting {
                 changed = true;
             }
             pane.waiting = step.waiting;

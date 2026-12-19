@@ -1,11 +1,11 @@
 (
     description: "Iconic 15.5 m alpine hilltop stone-and-plaster windmill with cantilevered timber gallery, domed shingle cap, 4 lattice sail arms with billowing linen panels, warm tower windows, and hanging doorway lantern.",
     parts: [
-        // Deep masonry foundation skirt and stone plinth (z = -4.0..1.8)
+        // Deep masonry foundation skirt and stone plinth (z = -8.0..1.8)
         Cylinder(
-            p0: (0.0, 0.0, -4.0),
+            p0: (0.0, 0.0, -8.0),
             p1: (0.0, 0.0, 1.8),
-            r0: 4.35,
+            r0: 4.5,
             r1: 4.0,
             material: "stone",
         ),
@@ -61,7 +61,7 @@
             material: "dark-stone",
         ),
         Cuboid(
-            min: (-1.1, 3.65, -0.35),
+            min: (-1.1, 3.65, -8.0),
             max: (1.1, 4.85, 0.18),
             material: "stone",
         ),
