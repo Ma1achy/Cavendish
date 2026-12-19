@@ -93,6 +93,11 @@ var<private> strata: u32;
 var<private> n_rays: u32;
 var<private> n_steps: u32;
 var<private> n_clipped: u32;
+// Exact 4-entry per-root shadow-ray cache (used only in `fast_partial_vis` mode so R/G/B trees
+// sharing identical emitter faces march each shadow ray once instead of 3x).
+var<private> ray_cache_pos: array<vec3<i32>, 4>;
+var<private> ray_cache_val: array<u32, 4>;
+var<private> ray_cache_next: u32;
 
 fn word(g: u32, w: u32) -> u32 {
     return nodes[g * 16u + w / 4u][w % 4u];
@@ -382,6 +387,18 @@ fn clear_face(face: u32) -> bool {
     if a.w != 6u {
         front = front + vec3<i32>(lobe_normal(a.w));
     }
+    if fill.shadow.z == 1u {
+        for (var i = 0u; i < 4u; i++) {
+            if ray_cache_val[i] != 0u && all(ray_cache_pos[i] == front) {
+                return ray_cache_val[i] == 2u;
+            }
+        }
+        let hit = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+        ray_cache_pos[ray_cache_next] = front;
+        ray_cache_val[ray_cache_next] = select(1u, 2u, hit);
+        ray_cache_next = (ray_cache_next + 1u) & 3u;
+        return hit;
+    }
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
 }
 
@@ -500,19 +517,13 @@ fn add_node(g: u32, p: vec3<f32>, vis: f32) {
     }
 }
 
-// One colour's light at p with the cut at `eps`, into `acc`; returns the groups it used.
-fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
-    for (var i = 0u; i < 6u; i++) {
-        acc[i] = 0.0;
-    }
+// Evaluates a single root subtree `root` at `p` with the cut at `eps`, accumulating into `acc`.
+// Returns the number of groups used. Pushing one root at a time prevents `stack` overflow even
+// when a large world has more than `STACK` (128) top-level emitter roots.
+fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
     var used = 0u;
-    var sp = 0u;
-    let first = fill.roots[colour].x;
-    let count = fill.roots[colour].y;
-    for (var i = 0u; i < count; i++) {
-        stack[sp] = first + i;
-        sp = sp + 1u;
-    }
+    var sp = 1u;
+    stack[0] = root;
     for (var visit = 0u; visit < MAX_VISITS; visit++) {
         if sp == 0u {
             break;
@@ -635,6 +646,20 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
     return used;
 }
 
+// One colour's light at p with the cut at `eps`, into `acc`; returns the groups it used.
+fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
+    for (var i = 0u; i < 6u; i++) {
+        acc[i] = 0.0;
+    }
+    var used = 0u;
+    let first = fill.roots[colour].x;
+    let count = fill.roots[colour].y;
+    for (var r = 0u; r < count; r++) {
+        used = used + cut_root(first + r, p, ph, pitch, eps);
+    }
+    return used;
+}
+
 // A number in [0, 1) from v (PCG's output step), for the planted dither only.
 fn hash_unit(v: u32) -> f32 {
     var x = v * 747796405u + 2891336453u;
@@ -693,15 +718,46 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         return;
     }
     var rgb: array<vec3<f32>, 6>;
-    for (var c = 0u; c < 3u; c++) {
-        var eps = fill.scene.y;
-        var used = cut(c, p, ph, pitch, eps);
-        for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
-            eps = eps * 2.0;
-            used = cut(c, p, ph, pitch, eps);
+    for (var f = 0u; f < 6u; f++) {
+        rgb[f] = vec3<f32>(0.0);
+    }
+    if fill.shadow.z == 1u && shadows_on && fill.roots[0].y == fill.roots[1].y && fill.roots[0].y == fill.roots[2].y {
+        // Interleave R, G, B per emitter root so the exact 4-entry shadow-ray cache shares
+        // visibility across all 3 colour channels (~3x fewer shadow rays on warm/RGB emitters).
+        let count = fill.roots[0].y;
+        let eps = fill.scene.y;
+        for (var r = 0u; r < count; r++) {
+            ray_cache_val[0] = 0u;
+            ray_cache_val[1] = 0u;
+            ray_cache_val[2] = 0u;
+            ray_cache_val[3] = 0u;
+            ray_cache_next = 0u;
+            for (var c = 0u; c < 3u; c++) {
+                for (var f = 0u; f < 6u; f++) {
+                    acc[f] = 0.0;
+                }
+                let _used = cut_root(fill.roots[c].x + r, p, ph, pitch, eps);
+                for (var f = 0u; f < 6u; f++) {
+                    rgb[f][c] = min(rgb[f][c] + acc[f], HALF_MAX);
+                }
+            }
         }
-        for (var f = 0u; f < 6u; f++) {
-            rgb[f][c] = min(acc[f], HALF_MAX);
+    } else {
+        for (var c = 0u; c < 3u; c++) {
+            ray_cache_val[0] = 0u;
+            ray_cache_val[1] = 0u;
+            ray_cache_val[2] = 0u;
+            ray_cache_val[3] = 0u;
+            ray_cache_next = 0u;
+            var eps = fill.scene.y;
+            var used = cut(c, p, ph, pitch, eps);
+            for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
+                eps = eps * 2.0;
+                used = cut(c, p, ph, pitch, eps);
+            }
+            for (var f = 0u; f < 6u; f++) {
+                rgb[f][c] = min(acc[f], HALF_MAX);
+            }
         }
     }
     if shadows_on {
