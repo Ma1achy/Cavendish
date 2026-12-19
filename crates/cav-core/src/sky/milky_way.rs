@@ -29,6 +29,13 @@ use crate::sky::stars::{
 use crate::sky::{SkyClock, SkyPosition};
 use crate::trig::{sin_cos_turns, sin_turns};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "milky_way_native.rs"]
+mod platform;
+#[cfg(target_arch = "wasm32")]
+#[path = "milky_way_web.rs"]
+mod platform;
+
 /// Desktop equirectangular Milky Way width in texels (`atmosphere.md` §5.3).
 pub const MILKY_WAY_DESKTOP_WIDTH: u32 = 4096;
 /// Desktop equirectangular Milky Way height in texels (`atmosphere.md` §5.3).
@@ -77,14 +84,7 @@ impl MilkyWayRung {
     /// Default rung for the active compilation target (`Web` on `wasm32`, `Desktop` on native).
     #[must_use]
     pub const fn platform_default() -> Self {
-        #[cfg(target_arch = "wasm32")]
-        {
-            Self::Web
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            Self::Desktop
-        }
+        platform::default_rung()
     }
 
     /// Equirectangular `[width, height]` texel dimensions.

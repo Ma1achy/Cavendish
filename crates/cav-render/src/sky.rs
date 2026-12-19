@@ -1609,6 +1609,14 @@ impl SkyPipelines {
     pub(crate) const fn layout(&self) -> &wgpu::BindGroupLayout {
         &self.layout
     }
+
+    pub(crate) const fn milky_way_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.milky_way_layout
+    }
+
+    pub(crate) const fn milky_way_dummy_bind_group(&self) -> &wgpu::BindGroup {
+        &self.milky_way_dummy.bind_group
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1839,6 +1847,16 @@ impl SkyGpu {
             (SkyMode::Atmosphere, Some(atmo)) => &atmo.bind_group,
             _ => &u_state.analytic_group,
         })
+    }
+
+    /// Active `@group(2)` Milky Way bind group when `milky_way.enabled` and prepared (`None`
+    /// otherwise, falling back to `SkyPipelines::milky_way_dummy_bind_group`).
+    #[must_use]
+    pub(crate) fn milky_way_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        if !self.sky.milky_way.enabled {
+            return None;
+        }
+        self.milky_way_state.as_ref().map(|m| &m.bind_group)
     }
 
     /// Returns `true` if HDR disc bloom splat & re-add should run for `frame`.
@@ -2239,6 +2257,7 @@ pub(crate) struct HdrSkyDiscSplatContext<'a> {
     pub(crate) pipelines: &'a SkyDiscSplatPipelines,
     pub(crate) state: &'a mut SkyDiscSplatState,
     pub(crate) sky_bind_group: &'a wgpu::BindGroup,
+    pub(crate) milky_way_bind_group: &'a wgpu::BindGroup,
     pub(crate) resolved_depth_view: &'a wgpu::TextureView,
     pub(crate) hdr_depth_view: &'a wgpu::TextureView,
 }
@@ -2255,13 +2274,15 @@ pub struct SkyDiscSplatPipelines {
 }
 
 impl SkyDiscSplatPipelines {
-    /// Compiles `tone.wgsl + sky.wgsl + sky_disc_splat.wgsl` and creates the compute curation,
-    /// additive bloom-splat (`1x Rgba16Float`), and scene-readd (`samples`× `Rgba16Float`,
-    /// `CompareFunction::Equal`) pipelines sharing `sky_layout`.
+    /// Compiles `tone.wgsl + clouds_c1.wgsl + sky_milky_way.wgsl + sky.wgsl + sky_disc_splat.wgsl`
+    /// and creates the compute curation, additive bloom-splat (`1x Rgba16Float`), and scene-readd
+    /// (`samples`× `Rgba16Float`, `CompareFunction::Equal`) pipelines sharing `sky_layout` and
+    /// `milky_way_layout`.
     #[must_use]
     pub fn new(
         gpu: &Gpu,
         sky_layout: &wgpu::BindGroupLayout,
+        milky_way_layout: &wgpu::BindGroupLayout,
         samples: u32,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
@@ -2330,7 +2351,7 @@ impl SkyDiscSplatPipelines {
 
         let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky disc splat draw"),
-            bind_group_layouts: &[Some(sky_layout), Some(&draw_group1_layout)],
+            bind_group_layouts: &[Some(sky_layout), Some(&draw_group1_layout), Some(milky_way_layout)],
             immediate_size: 0,
         });
         let additive_keep_alpha = wgpu::BlendState {
@@ -2418,6 +2439,7 @@ impl SkyDiscSplatPipelines {
         encoder: &mut wgpu::CommandEncoder,
         state: &mut SkyDiscSplatState,
         sky_bind_group: &wgpu::BindGroup,
+        milky_way_bind_group: &wgpu::BindGroup,
         resolved_depth_view: &wgpu::TextureView,
         resolve_scratch_view: &wgpu::TextureView,
         hdr_scene_view: &wgpu::TextureView,
@@ -2500,6 +2522,7 @@ impl SkyDiscSplatPipelines {
             bpass.set_pipeline(&self.bloom_splat_pipeline);
             bpass.set_bind_group(0, sky_bind_group, &[]);
             bpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
+            bpass.set_bind_group(2, milky_way_bind_group, &[]);
             bpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
@@ -2529,6 +2552,7 @@ impl SkyDiscSplatPipelines {
             rpass.set_pipeline(&self.scene_readd_pipeline);
             rpass.set_bind_group(0, sky_bind_group, &[]);
             rpass.set_bind_group(1, draw_bg1.as_ref(), &[]);
+            rpass.set_bind_group(2, milky_way_bind_group, &[]);
             rpass.draw_indirect(indirect_buf.raw(), 0);
         }
 
