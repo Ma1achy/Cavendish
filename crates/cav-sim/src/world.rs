@@ -2197,15 +2197,15 @@ fn ledger_read(
                         (horiz_sq[2] + dz[2] * dz[2]).sqrt(),
                         (horiz_sq[3] + dz[3] * dz[3]).sqrt(),
                     ];
+                    let bad_lane = |d: f64, r: f64| {
+                        d.partial_cmp(&r) != Some(std::cmp::Ordering::Greater)
+                            || (r * (1.0 / d)).partial_cmp(&0.9) != Some(std::cmp::Ordering::Less)
+                    };
                     if z1 == 0.0
-                        || !(dist[0] > reach[0])
-                        || reach[0] * (1.0 / dist[0]) >= 0.9
-                        || !(dist[1] > reach[1])
-                        || reach[1] * (1.0 / dist[1]) >= 0.9
-                        || !(dist[2] > reach[2])
-                        || reach[2] * (1.0 / dist[2]) >= 0.9
-                        || !(dist[3] > reach[3])
-                        || reach[3] * (1.0 / dist[3]) >= 0.9
+                        || bad_lane(dist[0], reach[0])
+                        || bad_lane(dist[1], reach[1])
+                        || bad_lane(dist[2], reach[2])
+                        || bad_lane(dist[3], reach[3])
                     {
                         for k in 0..4 {
                             lane[k] += w * if cap_by_value {
