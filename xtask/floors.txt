@@ -390,7 +390,8 @@
 # TASK-S21-40 (The day against the tone curve, bloom and the lamps): +19 quick tests measured; quick 2239 + 19 = 2258.
 # feat/clipped-polyhedra-beauty-lighting (Pieces Slice 1): 5 new quick tests (cav-render::pieces::tests) plus 2 from prior PRs: 2258 -> 2265.
 # TASK-S25-61 (LOD transitions record): +11 quick tests (cav-core +3, cav-sim +4, cav-engine +3, cav-render +1); quick 2265 + 11 = 2276.
-quick 2276
+# Opt Wave 2B (SoA gravity kernels & VerticalLinePoly): +2 quick tests (cav-core: soa_sum_series_paired_matches_scalar_series_difference, vertical_line_poly_matches_difference_to_across_all_orders): 2276 + 2 = 2278.
+quick 2278
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

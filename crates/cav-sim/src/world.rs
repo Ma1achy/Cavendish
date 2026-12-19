@@ -1578,6 +1578,90 @@ pub struct WorldSource {
     /// order of `cubes`, [`EXACT_ORDER`] for a leaf the kernel takes its own way; empty for every
     /// leaf the kernel's own way (to the rounding of one `f64`).
     pub orders: Vec<u8>,
+    /// Lazily prepared regime-partitioned SoA blocks for fast paired interferometer evaluation.
+    prepared: std::sync::OnceLock<PreparedLeaves>,
+}
+
+impl WorldSource {
+    /// Constructs a [`WorldSource`] with lazy SoA regime-partitioned leaf preparation.
+    #[must_use]
+    pub fn new(cubes: Vec<Cube>, far: local::Local, orders: Vec<u8>) -> Self {
+        Self { cubes, far, orders, prepared: std::sync::OnceLock::new() }
+    }
+}
+
+/// Contiguous range inside a [`LeafBlock`]'s [`SoaCubes`] sharing one regime.
+enum LeafRun {
+    /// Leaves `[start..end)` all evaluated at series order `order` (even in `0..=MAX_ORDER`).
+    Series { start: usize, end: usize, order: u8 },
+    /// Leaves `[start..end)` evaluated by the kernel's own adaptive rule (`EXACT_ORDER`).
+    Exact { start: usize, end: usize },
+}
+
+/// One [`LEAF_BLOCK`] of leaves in original index order stored in [`SoaCubes`] and segmented into
+/// contiguous regime [`LeafRun`]s.
+struct LeafBlock {
+    total_cubes: usize,
+    soa: cav_core::voxel::kernel::SoaCubes,
+    runs: Vec<LeafRun>,
+}
+
+/// All [`LEAF_BLOCK`]s of a [`WorldSource`] prepared once for 4-wide paired evaluation.
+struct PreparedLeaves {
+    blocks: Vec<LeafBlock>,
+}
+
+impl PreparedLeaves {
+    #[inline]
+    fn normalize_order(ord: u8) -> Option<u8> {
+        if ord == EXACT_ORDER {
+            None
+        } else if ord < 4 {
+            Some(0)
+        } else {
+            let clamped = usize::from(ord).min(cav_core::voxel::kernel::MAX_ORDER);
+            Some(((clamped & !1) as u8).max(4))
+        }
+    }
+
+    fn build(cubes: &[Cube], orders: &[u8]) -> Self {
+        use cav_core::voxel::kernel::SoaCubes;
+        let mut blocks = Vec::with_capacity(cubes.len().div_ceil(LEAF_BLOCK));
+        for (b_idx, chunk) in cubes.chunks(LEAF_BLOCK).enumerate() {
+            let mut soa = SoaCubes::with_capacity(chunk.len());
+            for &(centre, mass, side) in chunk {
+                soa.push(centre, mass, side);
+            }
+            let ord_slice = orders.get(b_idx * LEAF_BLOCK..).unwrap_or(&[]);
+            let ord_slice = &ord_slice[..ord_slice.len().min(chunk.len())];
+            let mut runs = Vec::new();
+            if ord_slice.is_empty() {
+                if !chunk.is_empty() {
+                    runs.push(LeafRun::Exact { start: 0, end: chunk.len() });
+                }
+            } else {
+                let mut start = 0usize;
+                let mut cur = Self::normalize_order(ord_slice[0]);
+                for i in 1..chunk.len() {
+                    let next = ord_slice.get(i).copied().and_then(Self::normalize_order);
+                    if next != cur {
+                        match cur {
+                            Some(order) => runs.push(LeafRun::Series { start, end: i, order }),
+                            None => runs.push(LeafRun::Exact { start, end: i }),
+                        }
+                        start = i;
+                        cur = next;
+                    }
+                }
+                match cur {
+                    Some(order) => runs.push(LeafRun::Series { start, end: chunk.len(), order }),
+                    None => runs.push(LeafRun::Exact { start, end: chunk.len() }),
+                }
+            }
+            blocks.push(LeafBlock { total_cubes: chunk.len(), soa, runs });
+        }
+        Self { blocks }
+    }
 }
 
 /// The order a leaf is read at when the kernel chooses its own ([`cube_difference`]: the series
@@ -1832,6 +1916,7 @@ pub const LEAF_BLOCK: usize = 1 << 12;
 
 /// `(V(upper) − V(lower))/G` of `cubes` at the line through `tower`, kg/m, in order, each at its
 /// order of `orders` (the same length, or empty: every one the kernel's own way).
+#[cfg(test)]
 fn leaves_at(cubes: &[Cube], orders: &[u8], tower: Vec3, height: f64, lower: f64, upper: f64) -> f64 {
     use cav_core::voxel::kernel::{KernelCounts, cube_difference_counted, series_terms_for_order};
     let mut kc = KernelCounts::default();
@@ -1913,61 +1998,381 @@ impl SumFault {
     }
 }
 
+/// Paired interferometer evaluation of one [`LeafBlock`] across both `heights`, preserving
+/// exact bit-identical summation order, deterministic `work.*` kernel counters, and profiler
+/// poison hooks.
+fn eval_leaf_block_paired(
+    block: &LeafBlock,
+    tower: Vec3,
+    heights: [f64; 2],
+    lower: f64,
+    upper: f64,
+) -> [f64; 2] {
+    use cav_core::voxel::kernel::{KernelCounts, series_terms_for_order};
+    let mut kc = KernelCounts::default();
+    let mut sums = [0.0; 2];
+    let soa = &block.soa;
+    for run in &block.runs {
+        match *run {
+            LeafRun::Series { start, end, order } => {
+                let ord = usize::from(order);
+                let n = (end - start) as u64;
+                kc.series += 2 * n;
+                kc.series_terms += 2 * n * series_terms_for_order(ord);
+                soa.sum_series_range_paired_into(start..end, &mut sums, tower, heights, lower, upper, ord);
+            }
+            LeafRun::Exact { start, end } => {
+                soa.sum_adaptive_range_paired_into::<true, true>(
+                    start..end,
+                    &mut sums,
+                    &mut kc,
+                    tower,
+                    heights,
+                    lower,
+                    upper,
+                );
+            }
+        }
+    }
+    if block.total_cubes > 0 {
+        cav_prof::count!(work, "read.kernel_calls", 2 * block.total_cubes as u64);
+        cav_prof::count!(work, "read.kernel_series", kc.series);
+        cav_prof::count!(work, "read.kernel_split", kc.split);
+        cav_prof::count!(work, "read.kernel_prism", kc.prism);
+        cav_prof::count!(work, "read.series_terms", kc.series_terms);
+    }
+    #[cfg(any(feature = "prof-poison", test))]
+    for s in &mut sums {
+        #[cfg(feature = "prof-poison")]
+        {
+            *s = cav_prof::poison(*s);
+        }
+        #[cfg(all(test, not(feature = "prof-poison")))]
+        if SumFault::asked() == SumFault::ProfPoison
+            && cav_prof::state() != cav_prof::State::Off
+            && s.is_finite()
+        {
+            *s = s.next_up();
+        }
+    }
+    sums
+}
+
 impl Source for WorldSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
-        heights.map(|height| {
-            let leaves = if self.cubes.len() <= LEAF_BLOCK {
-                if self.cubes.len() >= 256 {
-                    cav_prof::span!(L2, "read.leaf_block", self.cubes.len() as u32);
-                    leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
-                } else {
-                    leaves_at(&self.cubes, &self.orders, tower, height, lower, upper)
-                }
+        let prepared = self.prepared.get_or_init(|| PreparedLeaves::build(&self.cubes, &self.orders));
+        let blocks = &prepared.blocks;
+        let leaves = if blocks.is_empty() {
+            [0.0; 2]
+        } else if blocks.len() == 1 {
+            let b = &blocks[0];
+            if b.total_cubes >= 256 {
+                cav_prof::span!(L2, "read.leaf_block", b.total_cubes as u32);
+                eval_leaf_block_paired(b, tower, heights, lower, upper)
             } else {
-                let blocks: Vec<&[Cube]> = self.cubes.chunks(LEAF_BLOCK).collect();
-                let next = AtomicUsize::new(0);
-                let sums: Vec<Mutex<f64>> = blocks.iter().map(|_| Mutex::new(0.0)).collect();
-                let work = || {
-                    loop {
-                        let at = next.fetch_add(1, AtomicOrdering::Relaxed);
-                        let Some(block) = blocks.get(at) else { break };
-                        let orders = self.orders.get(at * LEAF_BLOCK..).unwrap_or(&[]);
-                        let orders = &orders[..orders.len().min(block.len())];
-                        let sum = if block.len() >= 256 {
-                            cav_prof::span!(L2, "read.leaf_block", block.len() as u32);
-                            leaves_at(block, orders, tower, height, lower, upper)
-                        } else {
-                            leaves_at(block, orders, tower, height, lower, upper)
-                        };
-                        *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
-                    }
-                };
-                let workers = crate::read::threads().clamp(1, blocks.len());
-                // Each block runs the queue's loop; a block that starts late finds it empty.
-                crate::pool::run(workers, workers, &|_| work());
-                let sums: Vec<f64> = sums
-                    .into_iter()
-                    .map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner))
-                    .collect();
-                #[cfg(test)]
-                match SumFault::asked() {
-                    SumFault::None | SumFault::ProfPoison => {}
-                    SumFault::ByWorker => {
-                        let by_worker =
-                            (0..workers).map(|w| sums.iter().skip(w).step_by(workers).sum::<f64>());
-                        return by_worker.sum::<f64>() + self.far.at(tower, height, lower, upper);
-                    }
-                    SumFault::LastLost if workers > 1 => {
-                        let kept = sums[..sums.len() - 1].iter().sum::<f64>();
-                        return kept + self.far.at(tower, height, lower, upper);
-                    }
-                    SumFault::LastLost => {}
+                eval_leaf_block_paired(b, tower, heights, lower, upper)
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let sums: Vec<Mutex<[f64; 2]>> = blocks.iter().map(|_| Mutex::new([0.0; 2])).collect();
+            let work = || {
+                loop {
+                    let at = next.fetch_add(1, AtomicOrdering::Relaxed);
+                    let Some(block) = blocks.get(at) else { break };
+                    let sum = if block.total_cubes >= 256 {
+                        cav_prof::span!(L2, "read.leaf_block", block.total_cubes as u32);
+                        eval_leaf_block_paired(block, tower, heights, lower, upper)
+                    } else {
+                        eval_leaf_block_paired(block, tower, heights, lower, upper)
+                    };
+                    *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = sum;
                 }
-                sums.iter().sum()
             };
-            leaves + self.far.at(tower, height, lower, upper)
-        })
+            let workers = crate::read::threads().clamp(1, blocks.len());
+            // Each block runs the queue's loop; a block that starts late finds it empty.
+            crate::pool::run(workers, workers, &|_| work());
+            let sums: Vec<[f64; 2]> =
+                sums.into_iter().map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
+            #[cfg(test)]
+            match SumFault::asked() {
+                SumFault::None | SumFault::ProfPoison => {}
+                SumFault::ByWorker => {
+                    let s0: f64 = (0..workers)
+                        .map(|w| sums.iter().skip(w).step_by(workers).map(|s| s[0]).sum::<f64>())
+                        .sum();
+                    let s1: f64 = (0..workers)
+                        .map(|w| sums.iter().skip(w).step_by(workers).map(|s| s[1]).sum::<f64>())
+                        .sum();
+                    let far = self.far.at_paired(tower, heights, lower, upper);
+                    return [s0 + far[0], s1 + far[1]];
+                }
+                SumFault::LastLost if workers > 1 => {
+                    let k0: f64 = sums[..sums.len() - 1].iter().map(|s| s[0]).sum();
+                    let k1: f64 = sums[..sums.len() - 1].iter().map(|s| s[1]).sum();
+                    let far = self.far.at_paired(tower, heights, lower, upper);
+                    return [k0 + far[0], k1 + far[1]];
+                }
+                SumFault::LastLost => {}
+            }
+            let mut total = [0.0; 2];
+            for s in sums {
+                total[0] += s[0];
+                total[1] += s[1];
+            }
+            total
+        };
+        let far = self.far.at_paired(tower, heights, lower, upper);
+        [leaves[0] + far[0], leaves[1] + far[1]]
     }
+}
+
+/// Evaluates [`walk::LedgerSource`] across `nodes` for both interferometers in a single pass,
+/// tiling across `nodes` blocks on [`crate::read::threads`] threads with closed-form geometric
+/// tails and 4-wide `[f64; 4]` SIMD while preserving deterministic block-order reduction.
+fn ledger_read(
+    reader: &Reader,
+    tower: Vec3,
+    nodes: &[cav_core::voxel::summary::Summary],
+    rule: walk::Rule,
+    readout: f64,
+) -> cav_core::forward::Reading {
+    use cav_core::forward::Reading;
+    use cav_core::voxel::summary::{ABSOLUTE_ORDERS, Summary};
+    if nodes.is_empty() {
+        return Reading { lower: 0.0, upper: 0.0 };
+    }
+    if matches!(rule, walk::Rule::Broken) {
+        return reader.read(tower, &walk::LedgerSource { nodes, rule }, readout);
+    }
+    let heights = [0.0, reader.instrument().ifo_separation];
+    let mut segs: Vec<(f64, f64, f64, f64)> = Vec::new();
+    reader.visit(0, &[], &mut |node| {
+        let min_rise = node.lower.min(node.upper);
+        let z0_lo = tower.z + heights[0] + min_rise;
+        let z0_hi = tower.z + heights[1] + min_rise;
+        let z1 = (node.upper - node.lower).abs();
+        segs.push((node.weight, z0_lo, z0_hi, z1));
+    });
+    if segs.is_empty() {
+        return Reading { lower: 0.0, upper: 0.0 };
+    }
+    let cap_by_value = matches!(rule, walk::Rule::Multipole);
+    let eval_one_seg = |n: &Summary, horiz_sq: f64, z0: f64, z1: f64| -> f64 {
+        let dz = (z0 - n.centre.z).max(n.centre.z - z0 - z1).max(0.0);
+        let dist = (horiz_sq + dz * dz).sqrt();
+        if cap_by_value { n.bound(dist, z1) } else { rule.bound(n, dist, z1) }
+    };
+    let eval_block = |block: &[Summary]| -> [f64; 2] {
+        let mut acc = [0.0; 2];
+        let chunks = block.len() / 4;
+        let rem = chunks * 4;
+        for c in 0..chunks {
+            let b = c * 4;
+            let ns = [&block[b], &block[b + 1], &block[b + 2], &block[b + 3]];
+            let first = if cap_by_value { ns[0].kept + 1 } else { 4 };
+            let uniform = (!cap_by_value
+                || (ns[1].kept == ns[0].kept && ns[2].kept == ns[0].kept && ns[3].kept == ns[0].kept))
+                && !ns[0].is_empty()
+                && !ns[1].is_empty()
+                && !ns[2].is_empty()
+                && !ns[3].is_empty()
+                && (first == 6 || first == 4);
+            if !uniform {
+                for n in ns {
+                    let dx = n.centre.x - tower.x;
+                    let dy = n.centre.y - tower.y;
+                    let horiz_sq = dx * dx + dy * dy;
+                    for &(w, z0_lo, z0_hi, z1) in &segs {
+                        acc[0] += w * eval_one_seg(n, horiz_sq, z0_lo, z1);
+                        acc[1] += w * eval_one_seg(n, horiz_sq, z0_hi, z1);
+                    }
+                }
+                continue;
+            }
+            let dx = [
+                ns[0].centre.x - tower.x,
+                ns[1].centre.x - tower.x,
+                ns[2].centre.x - tower.x,
+                ns[3].centre.x - tower.x,
+            ];
+            let dy = [
+                ns[0].centre.y - tower.y,
+                ns[1].centre.y - tower.y,
+                ns[2].centre.y - tower.y,
+                ns[3].centre.y - tower.y,
+            ];
+            let horiz_sq = [
+                dx[0] * dx[0] + dy[0] * dy[0],
+                dx[1] * dx[1] + dy[1] * dy[1],
+                dx[2] * dx[2] + dy[2] * dy[2],
+                dx[3] * dx[3] + dy[3] * dy[3],
+            ];
+            let cz = [ns[0].centre.z, ns[1].centre.z, ns[2].centre.z, ns[3].centre.z];
+            let reach = [ns[0].reach, ns[1].reach, ns[2].reach, ns[3].reach];
+            let a16 = [
+                ns[0].absolute[ABSOLUTE_ORDERS - 1],
+                ns[1].absolute[ABSOLUTE_ORDERS - 1],
+                ns[2].absolute[ABSOLUTE_ORDERS - 1],
+                ns[3].absolute[ABSOLUTE_ORDERS - 1],
+            ];
+            let mut lane0 = [0.0; 4];
+            let mut lane1 = [0.0; 4];
+            for &(w, z0_lo, z0_hi, z1) in &segs {
+                for (lane, z0) in [(&mut lane0, z0_lo), (&mut lane1, z0_hi)] {
+                    let dz = [
+                        (z0 - cz[0]).max(cz[0] - z0 - z1).max(0.0),
+                        (z0 - cz[1]).max(cz[1] - z0 - z1).max(0.0),
+                        (z0 - cz[2]).max(cz[2] - z0 - z1).max(0.0),
+                        (z0 - cz[3]).max(cz[3] - z0 - z1).max(0.0),
+                    ];
+                    let dist = [
+                        (horiz_sq[0] + dz[0] * dz[0]).sqrt(),
+                        (horiz_sq[1] + dz[1] * dz[1]).sqrt(),
+                        (horiz_sq[2] + dz[2] * dz[2]).sqrt(),
+                        (horiz_sq[3] + dz[3] * dz[3]).sqrt(),
+                    ];
+                    let bad_lane = |d: f64, r: f64| {
+                        d.partial_cmp(&r) != Some(std::cmp::Ordering::Greater)
+                            || (r * (1.0 / d)).partial_cmp(&0.9) != Some(std::cmp::Ordering::Less)
+                    };
+                    if z1 == 0.0
+                        || bad_lane(dist[0], reach[0])
+                        || bad_lane(dist[1], reach[1])
+                        || bad_lane(dist[2], reach[2])
+                        || bad_lane(dist[3], reach[3])
+                    {
+                        for k in 0..4 {
+                            lane[k] += w * if cap_by_value {
+                                ns[k].bound(dist[k], z1)
+                            } else {
+                                rule.bound(ns[k], dist[k], z1)
+                            };
+                        }
+                        continue;
+                    }
+                    let inv_d = [1.0 / dist[0], 1.0 / dist[1], 1.0 / dist[2], 1.0 / dist[3]];
+                    let q =
+                        [reach[0] * inv_d[0], reach[1] * inv_d[1], reach[2] * inv_d[2], reach[3] * inv_d[3]];
+                    let inv_d2 =
+                        [inv_d[0] * inv_d[0], inv_d[1] * inv_d[1], inv_d[2] * inv_d[2], inv_d[3] * inv_d[3]];
+                    let inv_d4 = [
+                        inv_d2[0] * inv_d2[0],
+                        inv_d2[1] * inv_d2[1],
+                        inv_d2[2] * inv_d2[2],
+                        inv_d2[3] * inv_d2[3],
+                    ];
+                    let mut scale = if first == 6 {
+                        [
+                            inv_d4[0] * inv_d4[0],
+                            inv_d4[1] * inv_d4[1],
+                            inv_d4[2] * inv_d4[2],
+                            inv_d4[3] * inv_d4[3],
+                        ]
+                    } else {
+                        [
+                            inv_d4[0] * inv_d2[0],
+                            inv_d4[1] * inv_d2[1],
+                            inv_d4[2] * inv_d2[2],
+                            inv_d4[3] * inv_d2[3],
+                        ]
+                    };
+                    let inv_z1 = 2.0 / z1;
+                    let value = [dist[0] * inv_z1, dist[1] * inv_z1, dist[2] * inv_z1, dist[3] * inv_z1];
+                    let mut sum = [0.0; 4];
+                    for l in first..ABSOLUTE_ORDERS {
+                        let lp1 = (l + 1) as f64;
+                        let f = if cap_by_value {
+                            [lp1.min(value[0]), lp1.min(value[1]), lp1.min(value[2]), lp1.min(value[3])]
+                        } else {
+                            [lp1; 4]
+                        };
+                        sum[0] += f[0] * ns[0].absolute[l] * scale[0];
+                        sum[1] += f[1] * ns[1].absolute[l] * scale[1];
+                        sum[2] += f[2] * ns[2].absolute[l] * scale[2];
+                        sum[3] += f[3] * ns[3].absolute[l] * scale[3];
+                        scale[0] *= inv_d[0];
+                        scale[1] *= inv_d[1];
+                        scale[2] *= inv_d[2];
+                        scale[3] *= inv_d[3];
+                    }
+                    let inv_d18 = [
+                        inv_d4[0] * inv_d4[0] * inv_d4[0] * inv_d4[0] * inv_d2[0],
+                        inv_d4[1] * inv_d4[1] * inv_d4[1] * inv_d4[1] * inv_d2[1],
+                        inv_d4[2] * inv_d4[2] * inv_d4[2] * inv_d4[2] * inv_d2[2],
+                        inv_d4[3] * inv_d4[3] * inv_d4[3] * inv_d4[3] * inv_d2[3],
+                    ];
+                    for k in 0..4 {
+                        let last = a16[k] * inv_d18[k];
+                        let qk = q[k];
+                        let inv_omq = 1.0 / (1.0 - qk);
+                        let tail = if !cap_by_value {
+                            qk * inv_omq * (17.0 + inv_omq)
+                        } else if value[k] <= 18.0 {
+                            value[k] * qk * inv_omq
+                        } else {
+                            let mut tf = qk * inv_omq * (17.0 + inv_omq);
+                            let k_cap = (value[k] - 17.0).floor();
+                            if k_cap < 100.0 || (qk >= 0.5 && k_cap < 4000.0) {
+                                let qm1 = qk.powi(k_cap as i32 + 1);
+                                tf -= qm1 * inv_omq * ((18.0 + k_cap - value[k]) + qk * inv_omq);
+                            }
+                            tf
+                        };
+                        sum[k] += last * tail;
+                        lane[k] += w * z1 * sum[k];
+                    }
+                }
+            }
+            acc[0] += (lane0[0] + lane0[1]) + (lane0[2] + lane0[3]);
+            acc[1] += (lane1[0] + lane1[1]) + (lane1[2] + lane1[3]);
+        }
+        for n in &block[rem..] {
+            let dx = n.centre.x - tower.x;
+            let dy = n.centre.y - tower.y;
+            let horiz_sq = dx * dx + dy * dy;
+            for &(w, z0_lo, z0_hi, z1) in &segs {
+                acc[0] += w * eval_one_seg(n, horiz_sq, z0_lo, z1);
+                acc[1] += w * eval_one_seg(n, horiz_sq, z0_hi, z1);
+            }
+        }
+        acc
+    };
+    const LEDGER_BLOCK: usize = 512;
+    let workers = crate::read::threads();
+    let total = if nodes.len() <= LEDGER_BLOCK {
+        eval_block(nodes)
+    } else if workers <= 1 {
+        let mut out = [0.0; 2];
+        for block in nodes.chunks(LEDGER_BLOCK) {
+            let s = eval_block(block);
+            out[0] += s[0];
+            out[1] += s[1];
+        }
+        out
+    } else {
+        let blocks: Vec<&[Summary]> = nodes.chunks(LEDGER_BLOCK).collect();
+        let next = AtomicUsize::new(0);
+        let sums: Vec<Mutex<[f64; 2]>> = blocks.iter().map(|_| Mutex::new([0.0; 2])).collect();
+        let work = || {
+            loop {
+                let at = next.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(block) = blocks.get(at) else { break };
+                let s = eval_block(block);
+                *sums[at].lock().unwrap_or_else(PoisonError::into_inner) = s;
+            }
+        };
+        let workers = workers.clamp(1, blocks.len());
+        crate::pool::run(workers, workers, &|_| work());
+        let mut out = [0.0; 2];
+        for m in sums {
+            let s = m.into_inner().unwrap_or_else(PoisonError::into_inner);
+            out[0] += s[0];
+            out[1] += s[1];
+        }
+        out
+    };
+    let scale = reader.instrument().phase_scale();
+    Reading { lower: scale * total[0], upper: scale * total[1] }
 }
 
 /// A source that reads `1 kg/m` at every instant: what turns kg/m into radians for a reader.
@@ -2191,14 +2596,13 @@ pub fn read_tower<T: Borrow<inner::ChunkTree>>(
             most: local::MAX_LOCAL_DEGREE,
             forced: None,
         };
-        let mut source =
-            WorldSource { cubes, far: local::Local::gather(nodes, rule, &along), orders: Vec::new() };
+        let mut source = WorldSource::new(cubes, local::Local::gather(nodes, rule, &along), Vec::new());
         // The ledger: the accepted nodes' bounds read through the flight, the near and the far ones
         // (each reading is of positive bounds through positive weights, so the two add).
         let mut ledger = [0.0; 2];
         for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
             if !nodes.is_empty() {
-                let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule }, readout);
+                let b = ledger_read(reader, aim.base, nodes, rule, readout);
                 ledger[0] += b.lower.abs();
                 ledger[1] += b.upper.abs();
             }
@@ -2377,8 +2781,7 @@ pub fn patch_tower(
             cubes.extend_from_slice(leaves);
         }
     }
-    let source =
-        WorldSource { cubes, far: local::Local::gather(nodes, aim.rule, &along), orders: Vec::new() };
+    let source = WorldSource::new(cubes, local::Local::gather(nodes, aim.rule, &along), Vec::new());
     let per_node = 4 * (source.cubes.len() as u64 + source.far.work());
     let first = reader.instrument().node_count(&[]);
     if per_node > 0 && first * per_node > share {
@@ -2394,7 +2797,7 @@ pub fn patch_tower(
     let mut read = kept.clone();
     for nodes in [&source.far.near.nodes, &source.far.far.nodes] {
         if !nodes.is_empty() {
-            let b = reader.read(aim.base, &walk::LedgerSource { nodes, rule: aim.rule }, readout);
+            let b = ledger_read(reader, aim.base, nodes, aim.rule, readout);
             read.ledger[0] += b.lower.abs();
             read.ledger[1] += b.upper.abs();
         }

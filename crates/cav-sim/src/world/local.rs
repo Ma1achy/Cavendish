@@ -46,7 +46,7 @@ use std::sync::{Mutex, PoisonError};
 
 use cav_core::Vec3;
 use cav_core::forward::Source;
-use cav_core::voxel::summary::Summary;
+use cav_core::voxel::summary::{Summary, VerticalLinePoly};
 
 use super::walk::{Far, Rule};
 
@@ -216,29 +216,23 @@ impl Local {
         let most = along.most.clamp(1, MAX_LOCAL_DEGREE);
         let middle = 0.5 * (span[0] + span[1]);
         let half = 0.5 * along.height;
-        let nodes = &far.nodes;
-        // D(t): every far node's (V(z) − V(z_m))/G, each without cancellation.
-        let d = |t: f64| -> f64 {
-            let z = middle + half * t;
-            nodes
-                .iter()
-                .map(|n| {
-                    let across = [line[0] - n.centre.x, line[1] - n.centre.y];
-                    rule.difference(n, across, middle - n.centre.z, z - n.centre.z, middle - z)
-                })
-                .sum()
+        let order = match rule {
+            Rule::Multipole => usize::MAX,
+            Rule::Octupole => 3,
+            Rule::Broken => 2,
         };
+        let polys = build_polys(&far.nodes, order, line, middle);
         let lobatto = |n: usize| -> Vec<f64> { (0..=n).map(|j| (PI * j as f64 / n as f64).cos()).collect() };
         let between = |n: usize| -> Vec<f64> {
             (0..n).map(|j| (PI * (2 * j + 1) as f64 / (2 * n) as f64).cos()).collect()
         };
         let mut degree = along.forced.unwrap_or(FIRST_DEGREE).clamp(1, MAX_LOCAL_DEGREE);
         // f[j] at t = cos(π j / n), kept as n doubles.
-        let mut samples = sample(&lobatto(degree), &d);
+        let mut samples = sample_polys(&polys, &lobatto(degree), middle, half);
         loop {
             let coefficients = lobatto_coefficients(&samples);
             let points = between(degree);
-            let midway = sample(&points, &d);
+            let midway = sample_polys(&polys, &points, middle, half);
             let mismatch = points
                 .iter()
                 .zip(&midway)
@@ -288,6 +282,38 @@ impl Local {
         }
     }
 
+    /// Paired interferometer evaluation of [`Self::at`] for `heights = [h0, h1]`.
+    #[must_use]
+    pub fn at_paired(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64) -> [f64; 2] {
+        let near = self.near.at_paired(tower, heights, lower, upper);
+        let z0 = [tower.z + heights[0] + lower, tower.z + heights[0] + upper];
+        let z1 = [tower.z + heights[1] + lower, tower.z + heights[1] + upper];
+        match &self.series {
+            Some(series) if series.holds(tower, z0) && series.holds(tower, z1) => [
+                near[0] + (series.value(z0[1]) - series.value(z0[0])),
+                near[1] + (series.value(z1[1]) - series.value(z1[0])),
+            ],
+            Some(series) => [
+                near[0]
+                    + if series.holds(tower, z0) {
+                        series.value(z0[1]) - series.value(z0[0])
+                    } else {
+                        self.far.at(tower, heights[0], lower, upper)
+                    },
+                near[1]
+                    + if series.holds(tower, z1) {
+                        series.value(z1[1]) - series.value(z1[0])
+                    } else {
+                        self.far.at(tower, heights[1], lower, upper)
+                    },
+            ],
+            None => {
+                let far = self.far.at_paired(tower, heights, lower, upper);
+                [near[0] + far[0], near[1] + far[1]]
+            }
+        }
+    }
+
     /// How many kernel evaluations' worth one point pair costs: each node read directly four
     /// (as the read counts a node by its moments), the series one for each 16 of its terms.
     #[must_use]
@@ -308,25 +334,106 @@ impl From<Far> for Local {
 
 impl Source for Local {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
-        heights.map(|height| self.at(tower, height, lower, upper))
+        self.at_paired(tower, heights, lower, upper)
     }
 }
 
-/// `f(t)` at each of `points`, on [`crate::read::threads`] threads, in order.
-fn sample(points: &[f64], f: &(dyn Fn(f64) -> f64 + Sync)) -> Vec<f64> {
+const LOCAL_NODE_BLOCK: usize = 512;
+
+/// Precomputes compact vertical-line polynomials `(cz, VerticalLinePoly)` for `nodes` in
+/// deterministic block order on [`crate::read::threads`] threads.
+fn build_polys(nodes: &[Summary], order: usize, line: [f64; 2], middle: f64) -> Vec<(f64, VerticalLinePoly)> {
+    let make_one = |n: &Summary| {
+        let across = [line[0] - n.centre.x, line[1] - n.centre.y];
+        (n.centre.z, n.vertical_line_poly(order, across, middle - n.centre.z))
+    };
+    let workers = crate::read::threads();
+    if nodes.len() < LOCAL_NODE_BLOCK || workers <= 1 {
+        return nodes.iter().map(make_one).collect();
+    }
+    let blocks: Vec<&[Summary]> = nodes.chunks(LOCAL_NODE_BLOCK).collect();
     let next = AtomicUsize::new(0);
-    let out: Vec<Mutex<f64>> = points.iter().map(|_| Mutex::new(0.0)).collect();
+    let out: Vec<Mutex<Vec<(f64, VerticalLinePoly)>>> =
+        blocks.iter().map(|_| Mutex::new(Vec::new())).collect();
     let work = || {
         loop {
             let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&t) = points.get(at) else { break };
-            *out[at].lock().unwrap_or_else(PoisonError::into_inner) = f(t);
+            let Some(block) = blocks.get(at) else { break };
+            let built: Vec<(f64, VerticalLinePoly)> = block.iter().map(make_one).collect();
+            *out[at].lock().unwrap_or_else(PoisonError::into_inner) = built;
         }
     };
-    let workers = crate::read::threads().clamp(1, points.len().max(1));
-    // Each block runs the queue's loop; a block that starts late finds it empty.
+    let workers = workers.clamp(1, blocks.len());
     crate::pool::run(workers, workers, &|_| work());
-    out.into_iter().map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
+    let mut flat = Vec::with_capacity(nodes.len());
+    for m in out {
+        flat.extend(m.into_inner().unwrap_or_else(PoisonError::into_inner));
+    }
+    flat
+}
+
+/// Evaluates `D(t)` at each `t` in `points` over `polys` in 4-wide `[f64; 4]` height batches,
+/// tiling across node blocks on [`crate::read::threads`] threads and summing blocks in order.
+fn sample_polys(polys: &[(f64, VerticalLinePoly)], points: &[f64], middle: f64, half: f64) -> Vec<f64> {
+    let zs: Vec<f64> = points.iter().map(|&t| middle + half * t).collect();
+    let gaps: Vec<f64> = zs.iter().map(|&z| middle - z).collect();
+    let eval_block = |block: &[(f64, VerticalLinePoly)]| -> Vec<f64> {
+        let mut sum = vec![0.0; zs.len()];
+        let chunks = zs.len() / 4;
+        let rem = chunks * 4;
+        for &(cz, ref poly) in block {
+            for c in 0..chunks {
+                let j = c * 4;
+                let v = poly.eval_4(
+                    [zs[j] - cz, zs[j + 1] - cz, zs[j + 2] - cz, zs[j + 3] - cz],
+                    [gaps[j], gaps[j + 1], gaps[j + 2], gaps[j + 3]],
+                );
+                sum[j] += v[0];
+                sum[j + 1] += v[1];
+                sum[j + 2] += v[2];
+                sum[j + 3] += v[3];
+            }
+            for j in rem..zs.len() {
+                sum[j] += poly.eval_1(zs[j] - cz, gaps[j]);
+            }
+        }
+        sum
+    };
+    let workers = crate::read::threads();
+    if polys.len() <= LOCAL_NODE_BLOCK {
+        return eval_block(polys);
+    }
+    let blocks: Vec<&[(f64, VerticalLinePoly)]> = polys.chunks(LOCAL_NODE_BLOCK).collect();
+    if workers <= 1 {
+        let mut total = vec![0.0; zs.len()];
+        for block in blocks {
+            let part = eval_block(block);
+            for (dst, src) in total.iter_mut().zip(part) {
+                *dst += src;
+            }
+        }
+        return total;
+    }
+    let next = AtomicUsize::new(0);
+    let partials: Vec<Mutex<Vec<f64>>> = blocks.iter().map(|_| Mutex::new(Vec::new())).collect();
+    let work = || {
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(block) = blocks.get(at) else { break };
+            let partial = eval_block(block);
+            *partials[at].lock().unwrap_or_else(PoisonError::into_inner) = partial;
+        }
+    };
+    let workers = workers.clamp(1, blocks.len());
+    crate::pool::run(workers, workers, &|_| work());
+    let mut total = vec![0.0; zs.len()];
+    for m in partials {
+        let part = m.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (dst, src) in total.iter_mut().zip(part) {
+            *dst += src;
+        }
+    }
+    total
 }
 
 /// The coefficients of the polynomial of degree `n` through `f[j]` at `t_j = cos(π j / n)`,
