@@ -309,3 +309,230 @@ fn gpu_wl_m4_persistent_scene_buffers_and_six_axis_body_views() {
         }
     }
 }
+
+#[test]
+fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
+    use cav_core::Vec3;
+    use cav_core::voxel::{Grid, cut::PieceSurface, morton};
+    use cav_sim::look::LookSpec;
+    use cav_sim::voxel_view::{BodyCubes, Cube, DrawnPieces};
+
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::new(&gpu);
+
+    // 1. `dev::cut_cells()` in `BodyDraw::Pieces` under beauty lighting:
+    //    - Produces non-flat shaded pixels differing strongly from Flat data look.
+    //    - Culls hidden interior cell walls (`last_frame_culled_walls > 0`).
+    //    - Hits persistent GPU mesh cache on unchanged geometry even when camera moves.
+    let cut_scene = dev::cut_cells();
+    let mut beauty_view =
+        ViewSpec::framing(&cut_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    beauty_view.target = [2.0, 0.05, 2.5];
+    beauty_view.distance = 3.2;
+    beauty_view.body_draw = BodyDraw::Pieces;
+    beauty_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+
+    let (beauty_a, _) = picture(&gpu, &renderer, &cut_scene, &beauty_view);
+    let stats_cold = renderer.piece_stats();
+    assert_eq!(stats_cold.last_frame_instances, 2, "expected 2 cut-cell bodies drawn");
+    assert!(stats_cold.mesh_misses >= 2, "cold frame must miss piece cache: {stats_cold:?}");
+    assert!(stats_cold.gpu_uploads >= 2, "cold frame must upload GPU buffers: {stats_cold:?}");
+    assert!(stats_cold.last_frame_culled_walls > 0, "expected interior cell walls culled: {stats_cold:?}");
+
+    // Orbit camera (unchanged geometry revision): must hit cache with zero CPU re-meshing / GPU uploads.
+    let mut orbited = beauty_view.clone();
+    orbited.yaw += 18.0;
+    let (_beauty_b, _) = picture(&gpu, &renderer, &cut_scene, &orbited);
+    let stats_warm = renderer.piece_stats();
+    assert_eq!(stats_warm.mesh_misses, stats_cold.mesh_misses, "warm camera move must not miss cache");
+    assert_eq!(stats_warm.gpu_uploads, stats_cold.gpu_uploads, "warm camera move must not re-upload");
+    assert!(stats_warm.mesh_hits >= stats_cold.mesh_hits + 2, "warm camera move must hit cache");
+
+    // Flat control vs beauty shaded: beauty lighting + sky IBL + macro gradient must differ substantially.
+    let mut flat_view = beauty_view.clone();
+    flat_view.style = DrawStyle::Flat;
+    flat_view.look = Some(LookSpec::data());
+    let (flat_rgba, _) = picture(&gpu, &renderer, &cut_scene, &flat_view);
+    assert!(
+        differ(&beauty_a, &flat_rgba, 8) > 0.05,
+        "beauty Pieces must differ from flat data look in > 5% of pixels"
+    );
+
+    // 2. `dev::exact_solids()` clipped via `Representation::Fill` + drawn in `BodyDraw::Pieces`
+    //    must shade non-flat pixels across all 5 Platonic solids.
+    let exact_scene = dev::exact_solids();
+    let exact_trees: Vec<_> = exact_scene
+        .bodies
+        .iter()
+        .map(|b| {
+            b.shape.as_ref().map(|s| {
+                let clipped =
+                    cav_sim::ShapeSpec { representation: cav_sim::Representation::Fill, ..s.clone() };
+                Arc::new(clipped.tree(b.mass, &exact_scene.materials).unwrap())
+            })
+        })
+        .collect();
+    let exact_extras: Vec<Extras> = exact_scene
+        .bodies
+        .iter()
+        .zip(&exact_trees)
+        .map(|(b, tree)| {
+            let (Some(shape), Some(tree)) = (&b.shape, tree) else { return Extras::default() };
+            let all: Vec<usize> = (0..tree.cuts.len()).collect();
+            let solid = shape.kind.solid().unwrap();
+            Extras {
+                surface: None,
+                pieces: piece_surfaces(solid.as_ref(), tree, &all, MAX_DRAWN_TRIANGLES).ok().map(Arc::new),
+                glow: None,
+            }
+        })
+        .collect();
+    let mut exact_view =
+        ViewSpec::framing(&exact_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    exact_view.body_draw = BodyDraw::Pieces;
+    exact_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    let exact_vox = voxel_frame_drawn(
+        &exact_scene,
+        &exact_trees,
+        &exact_extras,
+        Look {
+            colouring: exact_view.colour,
+            overlay: exact_view.overlay,
+            cutting: None,
+            draw: BodyDraw::Pieces,
+        },
+        0.0,
+    );
+    let exact_frame = Frame {
+        scene: &exact_scene,
+        view: &exact_view,
+        highlight: None,
+        time: cav_core::time::Time::ZERO,
+        content: cav_sim::PaneContent::Scene,
+        span: None,
+        voxels: Some(&exact_vox),
+        world: None,
+        lod: None,
+    };
+    let exact_rgba = renderer.render_rgba(&gpu, exact_frame, SIZE).expect("exact_solids render");
+    let exact_flat_view =
+        ViewSpec { style: DrawStyle::Flat, look: Some(LookSpec::data()), ..exact_view.clone() };
+    let exact_flat_rgba = renderer
+        .render_rgba(&gpu, Frame { view: &exact_flat_view, ..exact_frame }, SIZE)
+        .expect("exact_solids flat");
+    assert!(
+        differ(&exact_rgba, &exact_flat_rgba, 8) > 0.02,
+        "exact-solids beauty Pieces must produce non-flat shaded pixels"
+    );
+
+    // 3. Crease AO darkening: a sloped wedge cut cell meeting a solid wall voxel at x = 1, z = 0
+    //    must render measurably darker in the crease with `ambient_occlusion: true` than `false`.
+    let mut ao_scene = dev::void();
+    ao_scene.floor = None;
+    ao_scene.array.towers.clear();
+    ao_scene.bodies.push(cav_sim::BodySpec::shaped(
+        "wedge_crease",
+        10.0,
+        cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Cuboid { size: [2.0, 2.0, 2.0] }, 1.0, 1),
+        cav_sim::Motion::Static { position: [0.0, 0.0, 0.0] },
+    ));
+    let h = 0.5;
+    let p00 = Vec3::new(-h, -h, -h);
+    let p10 = Vec3::new(h, -h, -h);
+    let p01 = Vec3::new(-h, -h, h);
+    let q00 = Vec3::new(-h, h, -h);
+    let q10 = Vec3::new(h, h, -h);
+    let q01 = Vec3::new(-h, h, h);
+    let wedge_tris = vec![
+        [p00, p10, p01],
+        [q00, q01, q10],
+        [p00, p01, q01],
+        [p00, q01, q00],
+        [p00, q00, q10],
+        [p00, q10, p10],
+        [p10, q10, q01],
+        [p10, q01, p01],
+    ];
+    let wedge = PieceSurface {
+        key: morton::encode([0, 0, 0]),
+        centre: Vec3::new(0.5, 0.5, 0.5),
+        triangles: wedge_tris,
+    };
+    let ao_vox = VoxelFrame {
+        bodies: vec![BodyCubes {
+            body: 0,
+            at: Vec3::ZERO,
+            grid: Grid { origin: Vec3::ZERO, pitch: 1.0, depth: 2, cells: [4, 4, 4], supersample: 1 },
+            surface: None,
+            pieces: Some(DrawnPieces { surfaces: Arc::new(vec![wedge]), drawn: vec![(0, 0.5)] }),
+            cubes: vec![Cube {
+                centre: Vec3::new(1.5, 0.5, 0.5),
+                side: 1.0,
+                value: 1.0,
+                key: morton::encode([1, 0, 0]),
+                level: 0,
+                colour: None,
+                glow: 0,
+            }],
+            cells: Vec::new(),
+            cut: 0,
+        }],
+        range: Some((0.0, 1.0)),
+        draw: BodyDraw::Pieces,
+        ..VoxelFrame::default()
+    };
+    let mut ao_view =
+        ViewSpec::framing(&ao_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    ao_view.target = [0.75, 0.5, 0.25];
+    ao_view.distance = 2.6;
+    ao_view.body_draw = BodyDraw::Pieces;
+    ao_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    let no_ao_view = ViewSpec {
+        look: Some(LookSpec { ambient_occlusion: false, post: None, ..LookSpec::beauty() }),
+        ..ao_view.clone()
+    };
+    let ao_r = Renderer::with_samples(&gpu, 1);
+    let ao_t = cav_render::PaneTarget::with_samples(&gpu, SIZE, 1);
+    ao_r.draw(
+        &gpu,
+        &ao_t,
+        Frame {
+            scene: &ao_scene,
+            view: &ao_view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: cav_sim::PaneContent::Scene,
+            span: None,
+            voxels: Some(&ao_vox),
+            world: None,
+            lod: None,
+        },
+    )
+    .unwrap();
+    let with_ao_px = gpu.read_rgba8(ao_t.texture()).unwrap();
+    ao_r.draw(
+        &gpu,
+        &ao_t,
+        Frame {
+            scene: &ao_scene,
+            view: &no_ao_view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: cav_sim::PaneContent::Scene,
+            span: None,
+            voxels: Some(&ao_vox),
+            world: None,
+            lod: None,
+        },
+    )
+    .unwrap();
+    let without_ao_px = gpu.read_rgba8(ao_t.texture()).unwrap();
+    let darker_pixels = with_ao_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(without_ao_px.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| (0..3).all(|c| a[c] <= b[c]) && (0..3).any(|c| b[c].saturating_sub(a[c]) >= 5))
+        .count();
+    assert!(darker_pixels >= 50, "expected >= 50 crease pixels darkened by AO, got {darker_pixels}");
+}
