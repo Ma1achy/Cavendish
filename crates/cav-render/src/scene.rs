@@ -1217,11 +1217,13 @@ pub fn drawables_hiding(
     voxels: Option<&cav_sim::voxel_view::VoxelFrame>,
     hidden: &[String],
 ) -> Drawables {
-    drawables_hiding_scene(scene, style, highlight, origin, time, voxels, hidden, false)
+    drawables_hiding_scene(scene, style, highlight, origin, time, voxels, hidden, false, false)
 }
 
 /// [`drawables_hiding`] with `skip_filled_rigs` suppressing the CPU fallback cuboids when the GPU
-/// instanced rig pass (`crate::rig`) draws filled per-bone voxel grids instead (`TASK-S6-32`).
+/// instanced rig pass (`crate::rig`) draws filled per-bone voxel grids instead (`TASK-S6-32`), and
+/// `skip_filled_pieces` suppressing CPU piece triangles when [`crate::pieces::PieceGpu`] draws
+/// clipped polyhedra on the GPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drawables_hiding_scene(
     scene: &SceneSpec,
@@ -1232,6 +1234,7 @@ pub(crate) fn drawables_hiding_scene(
     voxels: Option<&cav_sim::voxel_view::VoxelFrame>,
     hidden: &[String],
     skip_filled_rigs: bool,
+    skip_filled_pieces: bool,
 ) -> Drawables {
     let time: Time = time.into();
     let paper = style == DrawStyle::Paper;
@@ -1393,8 +1396,9 @@ pub(crate) fn drawables_hiding_scene(
             let range = frame.range.unwrap_or((0.0, 1.0));
             // The draw mode: the voxels solid, as outlines under the surface, or not at all.
             let draw = frame.draw;
+            let gpu_drawn_pieces = skip_filled_pieces && filled && cubes.pieces.is_some();
             let solid_cubes = filled && draw != BodyDraw::MeshOverVoxels;
-            if draw.draws_voxels() {
+            if draw.draws_voxels() && !gpu_drawn_pieces {
                 if solid_cubes {
                     if !cubes.cubes.is_empty() {
                         if BODY_GREEDY_ENABLED.with(std::cell::Cell::get) {
@@ -1436,7 +1440,9 @@ pub(crate) fn drawables_hiding_scene(
             }
             // Each cut cell's piece, a little shrunk about its corners' mean so that each stands
             // apart, in the field's colour of its value (its fill).
-            if let Some(pieces) = &cubes.pieces {
+            if let Some(pieces) = &cubes.pieces
+                && !gpu_drawn_pieces
+            {
                 for &(i, value) in &pieces.drawn {
                     let piece = &pieces.surfaces[i];
                     let rgb = crate::colour::of_value(value, range, diverging, dark);

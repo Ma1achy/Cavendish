@@ -714,6 +714,8 @@ pub struct Renderer {
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// Persistent instanced voxel-rig cache and GPU quad arena (`TASK-S6-32`).
     rig_gpu: std::sync::Mutex<crate::rig::RigGpu>,
+    /// Persistent indexed GPU mesh cache for clipped polyhedra (`Pieces` Slice 1).
+    pieces_gpu: std::sync::Mutex<crate::pieces::PieceGpu>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
     /// C1 clouds configuration and lazily allocated `256 × 256` coverage tile (`TASK-S21-34`).
@@ -921,6 +923,7 @@ impl Renderer {
             scene_buffers,
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             rig_gpu: std::sync::Mutex::new(crate::rig::RigGpu::default()),
+            pieces_gpu: std::sync::Mutex::new(crate::pieces::PieceGpu::default()),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
             clouds_gpu: std::sync::Mutex::new(crate::clouds::CloudsGpu::default()),
             hdr_post: std::sync::Mutex::new(None),
@@ -1554,7 +1557,10 @@ impl Renderer {
             }
         }
         let mut rig = self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (camera, things, draw, rig_draw) = {
+        let mut pieces = self.pieces_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let use_gpu_pieces = !matches!(frame.view.style, DrawStyle::Wireframe | DrawStyle::XRay)
+            && frame.voxels.is_some_and(|v| v.bodies.iter().any(|b| b.pieces.is_some()));
+        let (camera, things, draw, rig_draw, piece_draw) = {
             cav_prof::span!(L1, "render.prepare");
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
@@ -1570,6 +1576,7 @@ impl Renderer {
                         frame.voxels,
                         &frame.view.hidden,
                         true,
+                        use_gpu_pieces,
                     );
                     crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
                 } else {
@@ -1582,6 +1589,7 @@ impl Renderer {
                         frame.voxels,
                         &frame.view.hidden,
                         true,
+                        use_gpu_pieces,
                     );
                     crate::scene::with_lod(t, frame.lod, camera.origin, frame.view.style)
                 }
@@ -1695,7 +1703,33 @@ impl Renderer {
                 }
                 None => None,
             };
-            (camera, things, draw, rig_draw)
+            let piece_draw = if use_gpu_pieces {
+                let prepared = pieces.prepare(
+                    gpu,
+                    frame.scene,
+                    frame.voxels,
+                    camera.origin,
+                    frame.view.style,
+                    frame.highlight,
+                    &frame.view.hidden,
+                    frame.time,
+                );
+                if prepared.is_some() {
+                    world.prepare_piece_uniform(
+                        gpu,
+                        &self.world,
+                        frame.world.and_then(|w| w.grid.as_ref()),
+                        &camera,
+                        &world_view,
+                        target.size,
+                        resolved_look,
+                    );
+                }
+                prepared
+            } else {
+                None
+            };
+            (camera, things, draw, rig_draw, piece_draw)
         };
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         {
@@ -1746,6 +1780,7 @@ impl Renderer {
                     &mut world,
                     draw.as_ref(),
                     rig_draw.as_ref(),
+                    piece_draw,
                     use_hdr_route.then_some(post),
                     haze_plan.as_ref().map(|p| (&haze_params, p)),
                     force_depth_resolve,
@@ -1852,6 +1887,12 @@ impl Renderer {
         self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
     }
 
+    /// Cache, culling, and GPU upload diagnostics for clipped polyhedra (`Pieces` Slice 1).
+    #[must_use]
+    pub fn piece_stats(&self) -> crate::pieces::PieceGpuStats {
+        self.pieces_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
+    }
+
     /// Test-only failing-control toggle: injects a stale rig transform (`Time::ZERO` + slight
     /// perturbation) to verify frame hash divergence (`RIG-1`).
     #[doc(hidden)]
@@ -1901,12 +1942,13 @@ impl Renderer {
         self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allocated_bytes()
     }
 
-    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`, `"mesh_cache.rig"`)
-    /// into `ledger`.
+    /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`, `"mesh_cache.rig"`,
+    /// `"mesh_cache.pieces"`) into `ledger`.
     pub fn cpu_mesh_memory(&self, ledger: &mut cav_prof::memory::MemoryLedger) {
         crate::scene::body_mesh_cache_memory(ledger);
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
         self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
+        self.pieces_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory(ledger);
     }
 
     /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`) and `gpu`'s per-kind
@@ -1988,6 +2030,7 @@ impl Renderer {
         world_gpu: &mut crate::world::WorldGpu,
         world_draw: Option<&crate::world::WorldDraw>,
         rig_draw: Option<&crate::rig::RigDraw<'_>>,
+        piece_draw: Option<crate::pieces::PieceDraw<'_>>,
         active_hdr: Option<crate::hdr::HdrPost>,
         active_haze: Option<(&crate::haze::HazeParams, &crate::haze::HazePlan)>,
         force_depth_resolve: bool,
@@ -2014,8 +2057,11 @@ impl Renderer {
             });
             clouds_guard.will_run_c2_with(look.clouds, weather_cloud_spec.as_ref())
         };
-        let want_aerial =
-            look.aerial_perspective && (world_draw.is_some() || rig_draw.is_some() || clouds_c2_will_run);
+        let want_aerial = look.aerial_perspective
+            && (world_draw.is_some()
+                || rig_draw.is_some()
+                || piece_draw.is_some()
+                || clouds_c2_will_run);
         let mut sky_lock = (draw_sky || want_aerial)
             .then(|| self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let [r, g, b] = bg_override
@@ -2095,7 +2141,11 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
-            if world_draw.is_some() { world_gpu.daylight.fog_density.max(0.0) } else { 0.0 }
+            if world_draw.is_some() || piece_draw.is_some() {
+                world_gpu.daylight.fog_density.max(0.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -2197,6 +2247,8 @@ impl Renderer {
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
             world_gpu.cull(&self.world, &mut encoder, draw, writes);
         }
+        let piece_batches_len = piece_draw.as_ref().map_or(0, |p| p.batches.len() as u64);
+        let piece_bytes_uploaded = piece_draw.as_ref().map_or(0, |p| p.bytes_uploaded);
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
             if let Some(draw) = world_draw {
@@ -2268,6 +2320,20 @@ impl Renderer {
                     &mut pass,
                     rig,
                     xray,
+                );
+                pass.set_bind_group(0, &sb.bind_group, &[]);
+            }
+            if let Some(piece) = piece_draw {
+                let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
+                let (bg0, bg1, bg3) = world_gpu.piece_bind_groups(world_pipes, world_draw);
+                crate::pieces::draw_piece_batches(
+                    world_pipes,
+                    bg0,
+                    bg1,
+                    aerial_group.unwrap_or_else(|| world_pipes.aerial_dummy_group()),
+                    bg3,
+                    &mut pass,
+                    piece,
                 );
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
@@ -2543,6 +2609,7 @@ impl Renderer {
             + triangle_bytes.unwrap_or(0)
             + line_bytes.unwrap_or(0)
             + rig_draw.map_or(0, |r| r.bytes_uploaded)
+            + piece_bytes_uploaded
             + sky_bytes_uploaded
             + clouds_bytes_uploaded
             + haze_bytes_uploaded
@@ -2570,6 +2637,7 @@ impl Renderer {
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
             + rig_draw.map_or(0, |r| r.batches.len() as u64)
+            + piece_batches_len
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
             + u64::from(run_depth_resolve) // depth_resolve fullscreen triangle when active
