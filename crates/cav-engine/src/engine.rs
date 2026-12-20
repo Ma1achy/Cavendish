@@ -102,6 +102,43 @@ pub fn world_badge(world: &cav_sim::read::WorldLedger) -> String {
     }
 }
 
+/// How swaying objects were promoted and budgeted, as people read it (`TASK-S6-35`).
+#[must_use]
+pub fn sway_text(sway: &cav_sim::read::SwayLedger) -> String {
+    let (unread, vis, phys) = (sway.worst(), sway.visual_objects(), sway.physical_objects());
+    if !sway.within_tolerance() {
+        format!(
+            "sway unread {unread:.0e} rad, {:.0e} over τ ({vis} visual, {phys} physical)",
+            unread - sway.tolerance
+        )
+    } else if vis == 0 {
+        format!("sway exact ({phys} physical, 0 visual)")
+    } else {
+        format!("sway unread <= {unread:.0e} rad ({vis} visual, {phys} physical)")
+    }
+}
+
+/// [`sway_text`] short enough for the status bar's badge.
+#[must_use]
+pub fn sway_badge(sway: &cav_sim::read::SwayLedger) -> String {
+    let (unread, vis, phys) = (sway.worst(), sway.visual_objects(), sway.physical_objects());
+    if !sway.within_tolerance() {
+        if !unread.is_finite() || !sway.tolerance.is_finite() {
+            "sway over τ · non-finite".to_owned()
+        } else if phys == 0 {
+            format!("sway over τ: {:.0e} · {vis} vis", unread - sway.tolerance)
+        } else {
+            format!("sway over τ: {:.0e} · {vis}v/{phys}p", unread - sway.tolerance)
+        }
+    } else if vis == 0 {
+        format!("sway exact · {phys} phys")
+    } else if phys == 0 {
+        format!("sway ≤ {unread:.0e} rad · {vis} vis")
+    } else {
+        format!("sway ≤ {unread:.0e} · {vis} vis · {phys} phys")
+    }
+}
+
 /// A distance in metres in as few digits as it needs: 2, 0.5, 12.5, 0.03, 2e4 (to a tenth of a
 /// metre from 1 m up, a millimetre below).
 fn short_metres(metres: f64) -> String {
@@ -1785,6 +1822,7 @@ impl Engine {
                     settled: signal.is_none_or(|s| s.settled),
                     truncated: signal.and_then(|s| s.truncated),
                     world: signal.and_then(|s| s.world.clone()),
+                    sway: signal.and_then(|s| s.sway.clone()),
                     warnings: signal.map_or_else(Vec::new, |s| s.warnings.clone()),
                 }))
             }
@@ -1956,6 +1994,7 @@ impl Engine {
                     settled: held.is_none_or(|reading| reading.settled),
                     truncated: held.and_then(|reading| reading.truncated),
                     world: held.and_then(|reading| reading.world.clone()),
+                    sway: held.and_then(|reading| reading.sway.clone()),
                     warnings: held.map_or_else(Vec::new, |reading| reading.warnings.clone()),
                 }))
             }
@@ -2263,15 +2302,21 @@ impl Engine {
             Level::Info,
             Subsystem::Forward,
             format!(
-                "signal: {} tower(s), {} shot(s) in all, quadrature {}{}",
+                "signal: {} tower(s), {} shot(s) in all, quadrature {}{}{}",
                 signal.towers,
                 signal.clock.len(),
                 estimate_text(signal.estimate, signal.settled, signal.truncated),
-                signal.world.as_ref().map_or_else(String::new, |w| format!(", {}", world_text(w)))
+                signal.world.as_ref().map_or_else(String::new, |w| format!(", {}", world_text(w))),
+                signal.sway.as_ref().map_or_else(String::new, |s| format!(", {}", sway_text(s))),
             ),
         );
         for warning in &signal.warnings {
             self.log.push(Level::Warn, Subsystem::Forward, warning.text.clone());
+        }
+        if let Some(sway) = signal.sway.as_ref().filter(|s| !s.within_tolerance())
+            && !signal.warnings.iter().any(|w| w.text.contains("sway"))
+        {
+            self.log.push(Level::Warn, Subsystem::Forward, sway_text(sway));
         }
     }
 

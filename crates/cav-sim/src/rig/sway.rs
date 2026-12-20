@@ -12,6 +12,7 @@
 use std::f64::consts::{PI, TAU};
 
 use cav_core::portable::{exp as portable_exp, ln as portable_ln};
+use cav_core::sway::{radial_vertical_complex_displacement, radial_vertical_displacement};
 use cav_core::time::Time;
 use cav_core::trig::sin_cos_turns;
 use cav_core::wind::{
@@ -22,7 +23,7 @@ use cav_core::wind::{
     MIN_ADVECTION_SPEED_M_PER_S, MIN_EFFECTIVE_REFERENCE_HEIGHT_M, MIN_GUST_FREQUENCY_HZ,
     MIN_ROUGHNESS_LENGTH_M, MeanProfile, VON_KARMAN, WindSpec,
 };
-use cav_core::{Quat, Vec3};
+use cav_core::{Pose, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -557,6 +558,11 @@ pub struct SwaySpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64))]
     pub joints: Vec<SwayJointSpec>,
+    /// Optional population tolerance override for sway promotion (`TASK-S6-35`), radians (`0` to
+    /// `1`; absent defaults to [`cav_core::sway::DEFAULT_POPULATION_TOLERANCE_RAD`], `1 µrad`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "rad"))]
+    pub tolerance: Option<f64>,
 }
 
 impl SwaySpec {
@@ -633,6 +639,11 @@ impl SwaySpec {
                 "{at}.anchor: {:?} m must be finite and within ±{MAX_ANCHOR_COORD_M}",
                 self.anchor
             ));
+        }
+        if let Some(tol) = self.tolerance
+            && !(tol.is_finite() && (0.0..=1.0).contains(&tol))
+        {
+            return Err(format!("{at}.tolerance: {tol} rad must be from 0 to 1"));
         }
         if self.joints.len() > MAX_BONES {
             return Err(format!("{at}.joints: {} entries exceeds {MAX_BONES}", self.joints.len()));
@@ -1527,6 +1538,105 @@ impl CompiledSway {
             out.push(turn_from_planes(self.axis_u, angle_u, self.axis_v, angle_v));
         }
         out
+    }
+
+    /// Evaluates per-bone `(world_rest_position, mass_kg, u_rz_m)` projection samples against a
+    /// vertical tower at `tower` (`TASK-S6-35`, `docs/research/sway.md` §1) so
+    /// [`cav_core::sway::bound_projected`] yields the rigorous first-order unread sway bound `B(d)`.
+    ///
+    /// Includes both the steady mean-lean static displacement from rest and every gust harmonic's
+    /// complex amplitude projected onto the tower's active `(e_r, e_z)` meridian plane (crosswind
+    /// motion scores exact `0.0`).
+    ///
+    /// **Point-bone & linearisation assumption:** treats each bone `i`'s total mass `bone_masses[i]`
+    /// as concentrated at its rest centre `bones[i].centre` and linearises joint swing angles
+    /// `(θ_u, θ_v)` at the rest pose (`Gait::Still`) rather than integrating voxel extents or
+    /// second-order finite rotations. Voxel-extent and finite-angle deviations remain well within
+    /// the empirically verified `[1.34, 3.22]` bracketing margin of `sway.md` §1.
+    ///
+    /// # Panics
+    /// When `bones.len() != self.bone_count` or `bone_masses.len() != self.bone_count`.
+    pub(crate) fn projected_samples(
+        &self,
+        bones: &[BoneSpec],
+        parents: &[Option<usize>],
+        bone_masses: &[f64],
+        body_pose: Pose,
+        tower: Vec3,
+    ) -> Vec<(Vec3, f64, f64)> {
+        assert_eq!(bones.len(), self.bone_count, "bone slice length must match compiled bone_count");
+        assert_eq!(bone_masses.len(), self.bone_count, "bone_masses length must match compiled bone_count");
+        if !self.has_any_deflection {
+            return Vec::new();
+        }
+        let n = self.bone_count;
+        let u_len = if self.u_cos_turns.is_empty() { 0 } else { self.wind.u_harmonics().len() };
+        let v_len = if self.v_cos_turns.is_empty() { 0 } else { self.wind.v_harmonics().len() };
+
+        // Exact mean-lean static pose per bone (comparing against rest pose `Gait::Still`).
+        let mut mean_poses: Vec<Pose> = Vec::with_capacity(n);
+        for (i, bone) in bones.iter().take(n).enumerate() {
+            let head = Vec3::from_array(bone.head);
+            let angle_u = self.u_mean_turns[i];
+            let swing =
+                if angle_u == 0.0 { Quat::IDENTITY } else { Quat::from_axis_turns(self.axis_u, angle_u) };
+            let parent_pose = parents[i].map(|p| mean_poses[p]);
+            mean_poses.push(super::compose(parent_pose, swing, head));
+        }
+
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let m = bone_masses[i];
+            if m == 0.0 {
+                continue;
+            }
+            let c_i = Vec3::from_array(bones[i].centre);
+            let pos_world = body_pose.apply(c_i);
+            let mean_disp_body = mean_poses[i].apply(c_i) - c_i;
+            let mean_disp_world = body_pose.rotation.rotate(mean_disp_body);
+            let mut disp_rz = radial_vertical_displacement(tower, pos_world, mean_disp_world);
+
+            // Ancestor indices for bone `i` (including `i` itself).
+            let mut anc = [0usize; MAX_BONES];
+            let mut anc_len = 0usize;
+            let mut cur = Some(i);
+            while let Some(j) = cur {
+                anc[anc_len] = j;
+                anc_len += 1;
+                cur = parents[j];
+            }
+
+            // Along-wind and cross-wind gust harmonics summed coherently over ancestors `j` per harmonic.
+            let sum_plane = |len: usize, axis: Vec3, cos_t: &[f64], sin_t: &[f64]| -> f64 {
+                let mut sum = 0.0;
+                for hm in 0..len {
+                    let mut re_body = Vec3::ZERO;
+                    let mut im_body = Vec3::ZERO;
+                    for &j in &anc[..anc_len] {
+                        let idx = j * len + hm;
+                        let theta_re = TAU * cos_t[idx];
+                        let theta_im = TAU * sin_t[idx];
+                        if theta_re == 0.0 && theta_im == 0.0 {
+                            continue;
+                        }
+                        let lever = axis.cross(c_i - Vec3::from_array(bones[j].head));
+                        re_body = re_body + lever * theta_re;
+                        im_body = im_body + lever * theta_im;
+                    }
+                    let re_world = body_pose.rotation.rotate(re_body);
+                    let im_world = body_pose.rotation.rotate(im_body);
+                    sum += radial_vertical_complex_displacement(tower, pos_world, re_world, im_world);
+                }
+                sum
+            };
+            disp_rz += sum_plane(u_len, self.axis_u, &self.u_cos_turns, &self.u_sin_turns);
+            disp_rz += sum_plane(v_len, self.axis_v, &self.v_cos_turns, &self.v_sin_turns);
+
+            if disp_rz > 0.0 {
+                samples.push((pos_world, m, disp_rz));
+            }
+        }
+        samples
     }
 }
 
