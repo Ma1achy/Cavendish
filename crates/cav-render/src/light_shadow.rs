@@ -264,10 +264,11 @@ impl ShadowWindows {
         }
         // A window with nothing in it starts empty: only the blocks that entered an old one are
         // cleared (they sit where blocks that left were).
+        let block_shift = self.grids[level].level();
         let (entering, fresh) = match &self.resident[level] {
             Some(have) => (want.minus(have), false),
             None => {
-                self.grids[level] = BlockGrid::new(level as u32);
+                self.grids[level] = BlockGrid::new(block_shift);
                 (vec![want], true)
             }
         };
@@ -281,7 +282,7 @@ impl ShadowWindows {
                 grid.clear_box(e.lo, e.hi);
             }
             self.asked += e.cells();
-            for v in source(e.lo.map(|b| b << level), e.hi.map(|b| b << level)) {
+            for v in source(e.lo.map(|b| b << block_shift), e.hi.map(|b| b << block_shift)) {
                 grid.mark_voxel(v);
             }
         }
@@ -606,6 +607,20 @@ fn largest(v: &[f64]) -> Option<f64> {
 /// The badges: what the cap and the range changed. `pending` is the cells still to fill.
 #[must_use]
 pub fn notes(cap: &RayCap, pending: u64) -> Vec<String> {
+    notes_with_clip(cap, pending, false, 0.0, 0.0)
+}
+
+/// As [`notes`], also reporting the far-emitter clip rule badge (`"emitter light clipped: ..."`)
+/// when the brightest emitter's cut-off radius exceeds the outer clipmap level's radius past its
+/// shift cap.
+#[must_use]
+pub fn notes_with_clip(
+    cap: &RayCap,
+    pending: u64,
+    far_clipped: bool,
+    max_r_cut: f64,
+    outer_radius: f64,
+) -> Vec<String> {
     let mut out = Vec::new();
     if cap.limited() && pending > 0 {
         let rays = cap.limit();
@@ -617,6 +632,11 @@ pub fn notes(cap: &RayCap, pending: u64) -> Vec<String> {
     if cap.clipped() {
         out.push(format!(
             "emitter shadows reach {RANGE} blocks: light from farther is not shadowed (clipped at the range)"
+        ));
+    }
+    if far_clipped {
+        out.push(format!(
+            "emitter light clipped: brightest emitter reaches {max_r_cut:.1} m past the {outer_radius:.1} m outer volume"
         ));
     }
     out

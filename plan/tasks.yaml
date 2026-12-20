@@ -952,6 +952,7 @@
   title: "Emitter shadows and leaks on the GPU: the per-frame ray cap with a badge, a one-voxel wall that does not pass light, a pillar's shadow at the expected place, the adaptive penumbra rule. Pass: shadow centre and width within one volume cell, wall leak below 2 %, penumbra error <= 5 %, the capped scene stays under its time cap with the badge shown (controls: the unshadowed volume leaks, one ray per node gives 40 % penumbra error, the capped scene with the cap off exceeds the time) (T5, T11). After S21-10"
 - id: TASK-S21-12
   milestone: S21
+  status: done
   title: "Emitter level of detail: the gate cut on the GPU as a pure function of (cell, node) with no history, coarse world nodes resident so far and unloaded emitters light the scene, the far-emitter clip rule with its badge. Pass: flux conserved exactly through levels; a node's replacement by its children changes the unshadowed field by at most the gate (5 % worst case), including two equal emitters at opposite corners; the same bytes whatever camera path led to a cell (controls: the any-cover rule, the typical-error fit rule fails by 21 times, a cut with camera history differs between two paths) (T7, T8). After S21-09"
 - id: TASK-S21-13
   milestone: S21

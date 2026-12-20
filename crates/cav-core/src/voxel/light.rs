@@ -58,6 +58,17 @@ pub const EXACT_BELOW: f64 = 4.0;
 /// A node is used only when its whole reach is more than this many cells from the point, so
 /// that every leaf under it is in the one-point regime ([`POINT_BEYOND`]).
 pub const FAR_OVER_SIDE: f64 = POINT_BEYOND;
+/// Display cut-off irradiance (`2⁻¹⁰ · π`, `docs/research/emissive-light.md` §5): below this a
+/// face's light cannot be seen above the display step.
+pub const E_MIN: f64 = std::f64::consts::PI / 1024.0;
+
+/// Cut-off radius `r_cut = sqrt(L A / E_MIN)` (metres) for a source whose intensity along its
+/// normal is `flux_over_pi = L A = Φ / π` (m² · radiance). Returns `0.0` for non-positive or
+/// non-finite input.
+#[must_use]
+pub fn cut_off_radius(flux_over_pi: f64) -> f64 {
+    if !flux_over_pi.is_finite() || flux_over_pi <= 0.0 { 0.0 } else { (flux_over_pi / E_MIN).sqrt() }
+}
 
 /// `atan(x)` for finite `x` from `+ − × ÷ sqrt` only (so the same bits on every target): the
 /// argument is halved three times by `atan x = 2 atan(x / (1 + sqrt(1 + x²)))`, bringing it

@@ -157,3 +157,118 @@ fn the_cap_raises_epsilon_in_the_twin_as_in_the_reference() {
     let used = |f: &FlatLight| points.iter().map(|&(_, ph)| u64::from(f.ambient_cube(ph).nodes)).sum::<u64>();
     assert!(used(&free) > used(&flat), "control: the cap off uses more nodes");
 }
+
+#[test]
+fn flat_t7_unloaded_coarse_nodes_match_reference_and_any_cover_fails() {
+    let mut field = super::tests::TestField::default();
+    let near = ChunkKey::new(0, 0, 0);
+    let far = ChunkKey::new(3, 0, 0);
+    field.lamp([4, 16, 16], [0.5, 0.5, 0.5], false);
+    for dy in 0..2 {
+        for dz in 0..2 {
+            field.lamp([98, 15 + dy, 15 + dz], [2.0, 1.5, 1.0], false);
+        }
+    }
+    let b = build(field);
+    let partial =
+        LightScene::new_with_loaded(&b.field, &b.tree, None, bare(), &|k| k == near && k != far).unwrap();
+    let flat_partial = partial.flatten();
+    let pts = [[12.0, 4.0, 4.0], [16.0, 8.0, 8.0], [10.0, 12.0, 4.0]];
+    for p in pts {
+        let ph = p.map(|v| (v / (0.5 * PITCH)).round() as i32);
+        let want = partial.ambient_cube(ph.map(|v| f64::from(v) * 0.5 * PITCH));
+        let got = flat_partial.ambient_cube(ph);
+        for f in 0..6 {
+            for c in 0..3 {
+                assert!(
+                    (f64::from(got.faces[f][c]) - want.faces[f][c]).abs()
+                        <= want.faces[f][c].abs() / 1024.0 + 1e-5,
+                    "unloaded coarse flat mismatch at {p:?} face {f} ch {c}: {} vs {}",
+                    got.faces[f][c],
+                    want.faces[f][c]
+                );
+            }
+        }
+    }
+    // Any-cover control on FlatLight inflates coarse parent light past 1.3x.
+    let loaded_multi = LightScene::new(&b.field, &b.tree, None, bare()).unwrap();
+    let exact = loaded_multi.flatten();
+    let any_cover = exact.with_any_cover_coarse_nodes();
+    let far_ph = [-1200, -1200, -1200];
+    let e_exact: f32 = exact.ambient_cube(far_ph).faces.iter().flatten().sum();
+    let e_any: f32 = any_cover.ambient_cube(far_ph).faces.iter().flatten().sum();
+    assert!(e_any > 1.3 * e_exact, "control: any-cover {e_any} vs exact {e_exact}");
+}
+
+#[test]
+fn flat_t8_opposite_corners_fit_history_and_drop_cap_controls() {
+    let mut field = super::tests::TestField::default();
+    field.lamp([1, 1, 1], [1.0, 1.0, 1.0], false);
+    field.lamp([30, 30, 30], [1.0, 1.0, 1.0], false);
+    let b = build(field);
+    let scene = b.scene(bare());
+    let flat_gate = scene.flatten();
+    let mut flat_fit = flat_gate.clone();
+    flat_fit.fault = 3;
+    let s = 32.0 * PITCH;
+    let mid = [0.5 * s; 3];
+    let mut worst_gate = 0.0f64;
+    let mut worst_fit = 0.0f64;
+    let (mut gate_used, mut fit_used) = (0u32, 0u32);
+    for ratio in [3.0, 4.0, 8.0] {
+        for i in 0..48 {
+            let z = 1.0 - 2.0 * (f64::from(i) + 0.5) / 48.0;
+            let r = (1.0 - z * z).sqrt();
+            let a = 2.399_963_229_728_653 * f64::from(i);
+            let ph = [0, 1, 2].map(|k| {
+                let m = mid[k] + ratio * s * [r * a.cos(), r * a.sin(), z][k];
+                (m / (0.5 * PITCH)).round() as i32
+            });
+            let p = ph.map(|v| f64::from(v) * 0.5 * PITCH);
+            let g = flat_gate.ambient_cube(ph);
+            let ft = flat_fit.ambient_cube(ph);
+            gate_used += g.nodes;
+            fit_used += ft.nodes;
+            let norm = scene.normal_incidence(p)[0];
+            for k in 0..6 {
+                let n = Lobe::FACES[k].normal().map(|v| v as f64);
+                let all = scene.brute_force(p, n, false)[0];
+                if all >= 0.2 * norm {
+                    worst_gate = worst_gate.max((f64::from(g.faces[k][0]) - all).abs() / all);
+                    worst_fit = worst_fit.max((f64::from(ft.faces[k][0]) - all).abs() / all);
+                }
+            }
+        }
+    }
+    assert!(gate_used > 0 && fit_used > 0);
+    assert!(worst_gate <= 0.055, "flat gate worst {worst_gate}");
+    assert!(worst_fit > 0.15, "control: flat fit worst {worst_fit} must exceed 15% (~21x fit)");
+
+    // Camera-history control (fault = 4): identical with fault = 0 across eye histories, differs with fault = 4.
+    let probe_ph = [320, 160, 160];
+    let eye_near = probe_ph.map(|v| v as f32 * (0.5 * PITCH as f32));
+    let eye_far = [200.0f32, 20.0, 20.0];
+    assert_eq!(
+        flat_gate.ambient_cube_with_history(probe_ph, None, Some(eye_near)).0.faces,
+        flat_gate.ambient_cube_with_history(probe_ph, None, Some(eye_far)).0.faces,
+        "rigorous gate must be path-independent"
+    );
+    let mut flat_hist = flat_gate.clone();
+    flat_hist.fault = 4;
+    assert_ne!(
+        flat_hist.ambient_cube_with_history(probe_ph, None, Some(eye_near)).0.faces,
+        flat_hist.ambient_cube_with_history(probe_ph, None, Some(eye_far)).0.faces,
+        "control: camera-history cut must differ between two camera paths"
+    );
+
+    // Over-cap control (fault = 5): drops nodes instead of raising eps, losing light.
+    let multi = build(random_lamps(71, 64, 192));
+    let capped_scene = multi.scene(LightParams { max_nodes: 4, ..bare() });
+    let flat_cap = capped_scene.flatten();
+    let mut flat_drop = flat_cap.clone();
+    flat_drop.fault = 5;
+    let pt_ph = [200, 200, 200];
+    let sum_cap: f32 = flat_cap.ambient_cube(pt_ph).faces.iter().flatten().sum();
+    let sum_drop: f32 = flat_drop.ambient_cube(pt_ph).faces.iter().flatten().sum();
+    assert!(sum_cap > 0.0 && sum_drop < 0.8 * sum_cap, "drop cap {sum_drop} vs raised eps {sum_cap}");
+}
