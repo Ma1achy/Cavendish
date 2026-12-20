@@ -1192,21 +1192,22 @@ impl LightVolume {
         }
         let margin = i64::from(RANGE);
         for k in 0..LEVELS {
+            let block_shift = self.clipmap.shifts()[k];
             let resident_win = self.windows.resident(k);
             let resident_clip = self.clipmap.resident(k);
             for &(vlo, vhi) in voxel_boxes {
                 if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
                     continue;
                 }
-                let blo = vlo.map(|c| c >> k);
-                let bhi = vhi.map(|c| ((c - 1) >> k) + 1);
+                let blo = vlo.map(|c| c >> block_shift);
+                let bhi = vhi.map(|c| ((c - 1) >> block_shift) + 1);
                 if let Some(win_box) = resident_win
                     && let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box)
                 {
                     let grid = self.windows.grid_mut_dirty(k);
                     grid.clear_box(b.lo, b.hi);
-                    let r_vlo = b.lo.map(|x| x << k);
-                    let r_vhi = b.hi.map(|x| x << k);
+                    let r_vlo = b.lo.map(|x| x << block_shift);
+                    let r_vhi = b.hi.map(|x| x << block_shift);
                     for v in collect(r_vlo, r_vhi) {
                         grid.mark_voxel(v);
                     }
