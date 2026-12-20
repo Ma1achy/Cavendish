@@ -1404,6 +1404,16 @@ impl Renderer {
         target: &PaneTarget,
         frame: Frame<'_>,
     ) -> Result<(), crate::hdr::HdrRouteError> {
+        self.draw_hdr_only_inner(gpu, target, frame, true)
+    }
+
+    fn draw_hdr_only_inner(
+        &self,
+        gpu: &Gpu,
+        target: &PaneTarget,
+        frame: Frame<'_>,
+        build_next_hiz: bool,
+    ) -> Result<(), crate::hdr::HdrRouteError> {
         let mut post = if let Some(override_post) =
             *self.hdr_post.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
@@ -1418,7 +1428,7 @@ impl Renderer {
         if !post.is_active() {
             post.forced = true;
         }
-        self.draw_with_world_route(gpu, target, &frame, true, Some(post))
+        self.draw_with_world_route_depth(gpu, target, &frame, true, Some(post), false, build_next_hiz)
     }
 
     /// [`Self::draw_hdr_only`] into an offscreen target of `size` pixels (`[width, height]`),
@@ -1433,7 +1443,7 @@ impl Renderer {
         size: [u32; 2],
     ) -> Result<Vec<u8>, crate::hdr::HdrRouteError> {
         let target = PaneTarget::with_samples(gpu, size, self.samples);
-        self.draw_hdr_only(gpu, &target, frame)?;
+        self.draw_hdr_only_inner(gpu, &target, frame, false)?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_rgba8(target.texture()).map_err(crate::hdr::HdrRouteError::Gpu)
     }
@@ -1445,20 +1455,11 @@ impl Renderer {
         frame: &Frame<'_>,
         complete: bool,
     ) -> Result<(), String> {
-        self.draw_with_world_route_depth(gpu, target, frame, complete, None, false).map_err(|e| e.to_string())
+        self.draw_with_world_route_depth(gpu, target, frame, complete, None, false, true)
+            .map_err(|e| e.to_string())
     }
 
-    fn draw_with_world_route(
-        &self,
-        gpu: &Gpu,
-        target: &PaneTarget,
-        frame: &Frame<'_>,
-        complete: bool,
-        explicit_hdr: Option<crate::hdr::HdrPost>,
-    ) -> Result<(), crate::hdr::HdrRouteError> {
-        self.draw_with_world_route_depth(gpu, target, frame, complete, explicit_hdr, false)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn draw_with_world_route_depth(
         &self,
         gpu: &Gpu,
@@ -1467,6 +1468,7 @@ impl Renderer {
         complete: bool,
         explicit_hdr: Option<crate::hdr::HdrPost>,
         force_depth_resolve: bool,
+        build_next_hiz: bool,
     ) -> Result<(), crate::hdr::HdrRouteError> {
         use crate::hdr::{HdrControl, HdrRouteError};
         if target.samples != self.samples {
@@ -1638,7 +1640,7 @@ impl Renderer {
         let mut pieces = self.pieces_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let use_gpu_pieces = !matches!(frame.view.style, DrawStyle::Wireframe | DrawStyle::XRay)
             && frame.voxels.is_some_and(|v| v.bodies.iter().any(|b| b.pieces.is_some()));
-        let (camera, things, draw, rig_draw, piece_draw) = {
+        let (camera, things, world_id, base_want_hiz, hiz_frame, draw, rig_draw, piece_draw) = {
             cav_prof::span!(L1, "render.prepare");
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
@@ -1750,6 +1752,13 @@ impl Renderer {
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;
+            let world_id = frame.world.map_or(0, |w| w.world);
+            let base_want_hiz = frame.world.is_some()
+                && !matches!(frame.view.style, DrawStyle::XRay | DrawStyle::Wireframe)
+                && !world.per_chunk_draw
+                && !world.hiz_culling_disabled;
+            let hiz_frame =
+                self.build_hiz_frame(target, &camera, frame.view.projection, world_id, base_want_hiz);
             let draw = match frame.world {
                 Some(w) => {
                     if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
@@ -1762,7 +1771,7 @@ impl Renderer {
                         // one-way handover (`TASK-S25-60`, `TASK-S25-64`); else an explicit cut list or
                         // the camera's clipmap (the control).
                         if let Some(list) = frame.lod.and_then(|l| l.list.as_deref()) {
-                            world.prepare_list(
+                            world.prepare_list_with_hiz(
                                 gpu,
                                 &self.world,
                                 w,
@@ -1771,9 +1780,10 @@ impl Renderer {
                                 target.size,
                                 complete,
                                 Some(list),
+                                Some((&hiz_frame, base_want_hiz)),
                             )
                         } else if let Some(handover) = frame.lod.and_then(|l| l.handover.as_ref()) {
-                            world.prepare_handover(
+                            world.prepare_handover_with_hiz(
                                 gpu,
                                 &self.world,
                                 w,
@@ -1782,10 +1792,11 @@ impl Renderer {
                                 target.size,
                                 complete,
                                 handover,
+                                Some((&hiz_frame, base_want_hiz)),
                             )
                         } else {
                             let cut = frame.lod.and_then(|l| l.cut.as_deref());
-                            world.prepare_list(
+                            world.prepare_list_with_hiz(
                                 gpu,
                                 &self.world,
                                 w,
@@ -1794,6 +1805,7 @@ impl Renderer {
                                 target.size,
                                 complete,
                                 cut,
+                                Some((&hiz_frame, base_want_hiz)),
                             )
                         }
                     })
@@ -1830,7 +1842,7 @@ impl Renderer {
             } else {
                 None
             };
-            (camera, things, draw, rig_draw, piece_draw)
+            (camera, things, world_id, base_want_hiz, hiz_frame, draw, rig_draw, piece_draw)
         };
         // A validation error inside wgpu would otherwise be a panic; here it is an answer.
         {
@@ -1876,7 +1888,7 @@ impl Renderer {
                     &things,
                     frame.view.style,
                     frame.view.projection,
-                    frame.world.map_or(0, |w| w.world),
+                    world_id,
                     resolved_look,
                     sun_direction,
                     frame.time,
@@ -1887,6 +1899,9 @@ impl Renderer {
                     use_hdr_route.then_some(post),
                     haze_plan.as_ref().map(|p| (&haze_params, p)),
                     force_depth_resolve,
+                    base_want_hiz,
+                    hiz_frame,
+                    build_next_hiz,
                 );
             })
             .map_err(HdrRouteError::Gpu)
@@ -2079,12 +2094,44 @@ impl Renderer {
         gpu.memory(ledger);
     }
 
+    fn build_hiz_frame(
+        &self,
+        target: &PaneTarget,
+        camera: &Camera,
+        projection: cav_sim::Projection,
+        world_id: u64,
+        want_hiz: bool,
+    ) -> crate::world::HizCullFrame {
+        let curr_eye_world = camera.origin + camera.eye;
+        let h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_valid = want_hiz
+            && h.valid
+            && h.renderer_id == self.id
+            && h.world_id == world_id
+            && h.projection == Some(projection)
+            && (curr_eye_world - h.prev_eye_world).length() <= 1000.0
+            && camera.forward.dot(h.prev_forward) >= 0.0;
+        let prev_vp = if prev_valid {
+            crate::world::shift_view_proj_to_origin(&h.prev_view_proj, camera.origin - h.prev_origin)
+        } else {
+            camera.view_proj.to_f32()
+        };
+        crate::world::HizCullFrame {
+            prev_view_proj: prev_vp,
+            prev_hiz_size: target.size,
+            prev_hiz_valid: prev_valid,
+            prev_near: if prev_valid { h.prev_near as f32 } else { camera.near as f32 },
+            curr_hiz_size: target.size,
+        }
+    }
+
     fn encode_depth_resolve(
         &self,
         device: &wgpu::Device,
         target: &PaneTarget,
         encoder: &mut wgpu::CommandEncoder,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
+        scope_name: &'static str,
     ) {
         let layout_id = std::ptr::from_ref(&self.depth_resolve_layout).addr();
         let mut cached =
@@ -2107,7 +2154,7 @@ impl Renderer {
         };
         let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("depth resolve"),
-            timestamp_writes: timing.render_writes("gpu.depth_resolve"),
+            timestamp_writes: timing.render_writes(scope_name),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.resolved_depth_view,
                 depth_slice: None,
@@ -2131,6 +2178,7 @@ impl Renderer {
         target: &PaneTarget,
         encoder: &mut wgpu::CommandEncoder,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
+        scope_name: &'static str,
     ) -> bool {
         let mip_count = target.hiz_mip_views.len();
         if mip_count <= 1 {
@@ -2166,7 +2214,7 @@ impl Renderer {
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("world hiz"),
-            timestamp_writes: timing.compute_writes("gpu.hiz"),
+            timestamp_writes: timing.compute_writes(scope_name),
         });
         pass.set_pipeline(self.world.hiz_downsample());
         for (idx, bg) in bgs.iter().enumerate() {
@@ -2184,7 +2232,7 @@ impl Renderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("depth resolve") });
         let mut timing = crate::gpu_time::FrameTiming::inert();
-        self.encode_depth_resolve(&gpu.device, target, &mut encoder, &mut timing);
+        self.encode_depth_resolve(&gpu.device, target, &mut encoder, &mut timing, "gpu.depth_resolve");
         gpu.queue.submit([encoder.finish()]);
     }
 
@@ -2209,6 +2257,9 @@ impl Renderer {
         active_hdr: Option<crate::hdr::HdrPost>,
         active_haze: Option<(&crate::haze::HazeParams, &crate::haze::HazePlan)>,
         force_depth_resolve: bool,
+        base_want_hiz: bool,
+        hiz_frame: crate::world::HizCullFrame,
+        build_next_hiz: bool,
     ) {
         let [width, height] = target.size;
         let xray = style == DrawStyle::XRay;
@@ -2413,38 +2464,11 @@ impl Renderer {
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
         let curr_eye_world = camera.origin + camera.eye;
-        let want_world_hiz = world_draw.is_some()
-            && !xray
-            && style != DrawStyle::Wireframe
-            && !world_gpu.per_chunk_draw
-            && !world_gpu.hiz_culling_disabled;
-        let hiz_frame = {
-            let h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev_valid = want_world_hiz
-                && h.valid
-                && h.renderer_id == self.id
-                && h.world_id == world_id
-                && h.projection == Some(projection)
-                && (curr_eye_world - h.prev_eye_world).length() <= 1000.0
-                && camera.forward.dot(h.prev_forward) >= 0.0;
-            let prev_vp = if prev_valid {
-                crate::world::shift_view_proj_to_origin(&h.prev_view_proj, camera.origin - h.prev_origin)
-            } else {
-                camera.view_proj.to_f32()
-            };
-            crate::world::HizCullFrame {
-                prev_view_proj: prev_vp,
-                prev_hiz_size: target.size,
-                prev_hiz_valid: prev_valid,
-                prev_near: if prev_valid { h.prev_near as f32 } else { camera.near as f32 },
-                curr_hiz_size: target.size,
-            }
-        };
-        let two_phase_hiz_active = want_world_hiz
-            && hiz_frame.prev_hiz_valid
-            && !world_gpu.hiz_disable_phase2_rescue
-            && world_draw.is_some_and(crate::world::WorldDraw::has_items);
-        let hiz_cull_bg = {
+        let has_world_items = world_draw.is_some_and(crate::world::WorldDraw::has_items);
+        let want_world_hiz = base_want_hiz && has_world_items;
+        let two_phase_hiz_active =
+            want_world_hiz && hiz_frame.prev_hiz_valid && !world_gpu.hiz_disable_phase2_rescue;
+        let hiz_cull_bg = (want_world_hiz && hiz_frame.prev_hiz_valid).then(|| {
             let stamp_id = self.world.hiz_stamp().id;
             let mut cached = target.hiz_cull_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &*cached {
@@ -2462,16 +2486,14 @@ impl Renderer {
                     bg
                 }
             }
-        };
+        });
         let sun_patch_ran = if let Some(draw) = world_draw {
             let patched = world_gpu.encode_sun_shadow_patch(&mut encoder);
-            world_gpu.update_cull_uniform_for_hiz(gpu, draw, &hiz_frame, want_world_hiz);
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
-            let p1_hiz_group =
-                if hiz_frame.prev_hiz_valid { &hiz_cull_bg } else { self.world.hiz_dummy_group() };
+            let p1_hiz_group = hiz_cull_bg.as_ref().unwrap_or_else(|| self.world.hiz_dummy_group());
             world_gpu.cull_phase1_with_hiz(&self.world, &mut encoder, draw, p1_hiz_group, writes);
             patched
         } else {
@@ -2583,9 +2605,10 @@ impl Renderer {
                     world_gpu.draw_with_aerial(world_pipes, &mut pass, draw, aerial_group, &mut timing);
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
-            let lines_start = timing.mark(&mut pass);
+            let mut lines_start = None;
             let mut sky_start = None;
             if !two_phase_hiz_active {
+                lines_start = timing.mark(&mut pass);
                 if let Some(bytes) = line_bytes
                     && let Some(lines) = &sb.lines.buffer
                 {
@@ -2609,12 +2632,16 @@ impl Renderer {
             let edges = timing.pass_edges("gpu.scene");
             timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
             timing.between("gpu.scene.chunks", chunks_start, chunks_end);
-            timing.between("gpu.scene.bricks", chunks_end, lines_start);
-            if !two_phase_hiz_active && draw_sky {
-                timing.between("gpu.scene.lines", lines_start, sky_start);
-                timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
+            if two_phase_hiz_active {
+                timing.between("gpu.scene.bricks", chunks_end, edges.map(|e| e.1));
             } else {
-                timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+                timing.between("gpu.scene.bricks", chunks_end, lines_start);
+                if draw_sky {
+                    timing.between("gpu.scene.lines", lines_start, sky_start);
+                    timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
+                } else {
+                    timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+                }
             }
         }
         let mut depth_resolve_passes: u64 = 0;
@@ -2622,13 +2649,14 @@ impl Renderer {
         let mut scene_phase2_passes: u64 = 0;
         let mut cull_phase2_dispatches: u64 = 0;
         if two_phase_hiz_active && let Some(draw) = world_draw {
-            self.encode_depth_resolve(device, target, &mut encoder, &mut timing);
+            self.encode_depth_resolve(device, target, &mut encoder, &mut timing, "gpu.depth_resolve_phase1");
             depth_resolve_passes += 1;
-            if self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing) {
+            if self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing, "gpu.hiz_phase1") {
                 hiz_passes += 1;
             }
             let writes = timing.compute_writes("gpu.cull_phase2");
-            world_gpu.cull_phase2_with_hiz(&self.world, &mut encoder, draw, &hiz_cull_bg, writes);
+            let p2_bg = hiz_cull_bg.as_ref().expect("two_phase_hiz_active implies hiz_cull_bg");
+            world_gpu.cull_phase2_with_hiz(&self.world, &mut encoder, draw, p2_bg, writes);
             cull_phase2_dispatches += 1;
 
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
@@ -2685,16 +2713,18 @@ impl Renderer {
             look.weather.map(|w| w.to_rain_source(scene.wind.as_ref())).filter(|r| r.is_raining());
         let run_depth_resolve =
             force_depth_resolve || c2_active || haze_active || rain_source.is_some() || active_hdr.is_some();
-        if run_depth_resolve || want_world_hiz {
-            self.encode_depth_resolve(device, target, &mut encoder, &mut timing);
+        let build_end_hiz = want_world_hiz && build_next_hiz;
+        if run_depth_resolve || build_end_hiz {
+            self.encode_depth_resolve(device, target, &mut encoder, &mut timing, "gpu.depth_resolve");
             depth_resolve_passes += 1;
-            if want_world_hiz && self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing) {
+            if build_end_hiz && self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing, "gpu.hiz")
+            {
                 hiz_passes += 1;
             }
         }
         {
             let mut h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if want_world_hiz {
+            if build_end_hiz {
                 h.renderer_id = self.id;
                 h.world_id = world_id;
                 h.projection = Some(projection);
@@ -3011,7 +3041,8 @@ impl Renderer {
     /// When the read-back fails.
     pub fn render_rgba(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<u8>, String> {
         let target = PaneTarget::with_samples(gpu, size, self.samples);
-        self.draw_complete(gpu, &target, frame)?;
+        self.draw_with_world_route_depth(gpu, &target, &frame, true, None, false, false)
+            .map_err(|e| e.to_string())?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_rgba8(target.texture())
     }
@@ -3024,7 +3055,7 @@ impl Renderer {
     /// When drawing or the GPU read-back fails.
     pub fn render_depth(&self, gpu: &Gpu, frame: Frame<'_>, size: [u32; 2]) -> Result<Vec<f32>, String> {
         let target = PaneTarget::with_samples(gpu, size, self.samples);
-        self.draw_with_world_route_depth(gpu, &target, &frame, true, None, true)
+        self.draw_with_world_route_depth(gpu, &target, &frame, true, None, true, false)
             .map_err(|e| e.to_string())?;
         cav_prof::span!(L1, "render.readback");
         gpu.read_r32float(target.resolved_depth())

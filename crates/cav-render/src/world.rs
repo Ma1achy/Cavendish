@@ -3108,7 +3108,7 @@ pub struct HizCullStats {
 }
 
 /// Per-frame Hi-Z history and target dimensions passed by [`crate::renderer::Renderer`] into
-/// [`WorldGpu::update_cull_uniform_for_hiz`].
+/// [`WorldGpu`] prepare helpers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HizCullFrame {
     pub(crate) prev_view_proj: [[f32; 4]; 4],
@@ -4355,16 +4355,6 @@ pub struct WorldDraw {
     pub(crate) emitter_quads: Vec<[u32; 4]>,
     /// Base splat uniform matching the world uniform for this draw (`TASK-S21-20`).
     pub(crate) splat_uniform: crate::emitter_splat::SplatUniform,
-    /// Base frustum planes (`world_cull.wgsl::Cull::planes`).
-    cull_planes: [[f32; 4]; 6],
-    /// `[total_draws, chunk_draw_end, quad_draw_end, max_quad_clusters]`.
-    cull_counts: [u32; 4],
-    /// Current-frame `view_proj` in target-relative coordinates (`WorldUniform.view_proj`).
-    cull_view_proj: [[f32; 4]; 4],
-    /// Current-frame camera `near` distance, metres.
-    cull_near: f32,
-    /// True when the active camera uses orthographic projection.
-    cull_ortho: bool,
 }
 
 impl WorldDraw {
@@ -5898,6 +5888,32 @@ impl WorldGpu {
         complete: bool,
         handover_in: &CutHandover,
     ) -> Option<WorldDraw> {
+        self.prepare_handover_with_hiz(
+            gpu,
+            pipelines,
+            frame,
+            view,
+            camera,
+            pixels,
+            complete,
+            handover_in,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_handover_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        handover_in: &CutHandover,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.seal_cache = None;
         self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
@@ -6915,7 +6931,7 @@ impl WorldGpu {
         {
             self.notes.push(note);
         }
-        let (cull_counts, cull_view_proj) = self.upload_frame_buffers(
+        self.upload_frame_buffers(
             gpu,
             pipelines,
             frame,
@@ -6927,6 +6943,9 @@ impl WorldGpu {
             max_brick_slot,
             rules_on,
             uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
         );
         Some(WorldDraw {
             chunks,
@@ -6939,11 +6958,6 @@ impl WorldGpu {
             sun_shadows: sun_shadows_on,
             emitter_quads,
             splat_uniform,
-            cull_planes: planes,
-            cull_counts,
-            cull_view_proj,
-            cull_near: camera.near as f32,
-            cull_ortho: view.projection == cav_sim::Projection::Orthographic,
         })
     }
 
@@ -7325,6 +7339,58 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_cull_uniform(
+        &self,
+        planes: [[f32; 4]; 6],
+        counts: [u32; 4],
+        view_proj: [[f32; 4]; 4],
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> CullUniform {
+        let Some((hiz, hiz_enabled)) = hiz else {
+            return CullUniform {
+                planes,
+                counts,
+                prev_view_proj: view_proj,
+                curr_view_proj: view_proj,
+                prev_hiz: [0; 4],
+                curr_hiz: [0; 4],
+                hiz_params: [curr_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+            };
+        };
+        let mut flags = 0u32;
+        if hiz_enabled && !self.hiz_culling_disabled && !self.per_chunk_draw {
+            flags |= HIZ_FLAG_ENABLE;
+        }
+        if !self.hiz_disable_behind_near_bypass {
+            flags |= HIZ_FLAG_BEHIND_NEAR_BYPASS;
+        }
+        if !self.hiz_disable_offscreen_bypass {
+            flags |= HIZ_FLAG_OFFSCREEN_BYPASS;
+        }
+        if is_ortho {
+            flags |= HIZ_FLAG_ORTHO;
+        }
+        let prev_max_mip = hiz_mip_count(hiz.prev_hiz_size).saturating_sub(1);
+        let curr_max_mip = hiz_mip_count(hiz.curr_hiz_size).saturating_sub(1);
+        CullUniform {
+            planes,
+            counts,
+            prev_view_proj: hiz.prev_view_proj,
+            curr_view_proj: view_proj,
+            prev_hiz: [
+                hiz.prev_hiz_size[0],
+                hiz.prev_hiz_size[1],
+                prev_max_mip,
+                u32::from(hiz.prev_hiz_valid && (flags & HIZ_FLAG_ENABLE) != 0),
+            ],
+            curr_hiz: [hiz.curr_hiz_size[0], hiz.curr_hiz_size[1], curr_max_mip, flags],
+            hiz_params: [hiz.prev_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn upload_frame_buffers(
         &mut self,
         gpu: &Gpu,
@@ -7338,7 +7404,10 @@ impl WorldGpu {
         max_brick_slot: usize,
         rules_on: bool,
         mut uploaded_bytes: u64,
-    ) -> ([u32; 4], [[f32; 4]; 4]) {
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) {
         let quad_draw_end = (uniform.draws[0] as usize).min(draws.len());
         let mut max_quad_clusters = 0u32;
         for d in &draws[..quad_draw_end] {
@@ -7453,15 +7522,14 @@ impl WorldGpu {
             let cull_counts =
                 [draws.len() as u32, chunk_draw_end as u32, quad_draw_end as u32, max_quad_clusters];
             if !draws.is_empty() {
-                let cull = CullUniform {
-                    planes: *planes,
-                    counts: cull_counts,
-                    prev_view_proj: uniform.view_proj,
-                    curr_view_proj: uniform.view_proj,
-                    prev_hiz: [0; 4],
-                    curr_hiz: [0; 4],
-                    hiz_params: [0.0, 0.0, HIZ_SCREEN_PAD_PX, 0.0],
-                };
+                let cull = self.build_cull_uniform(
+                    *planes,
+                    cull_counts,
+                    uniform.view_proj,
+                    curr_near,
+                    is_ortho,
+                    hiz,
+                );
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
                 crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(draws));
                 uploaded_bytes += (size_of::<CullUniform>() + std::mem::size_of_val(draws)) as u64;
@@ -7481,7 +7549,6 @@ impl WorldGpu {
                 self.uploaded_sway_rules_hash = sway_hash;
             }
             cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
-            (cull_counts, uniform.view_proj)
         }
     }
 
@@ -7499,6 +7566,22 @@ impl WorldGpu {
         pixels: [u32; 2],
         complete: bool,
         list: Option<&[(u8, ChunkKey)]>,
+    ) -> Option<WorldDraw> {
+        self.prepare_list_with_hiz(gpu, pipelines, frame, view, camera, pixels, complete, list, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_list_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        list: Option<&[(u8, ChunkKey)]>,
+        hiz: Option<(&HizCullFrame, bool)>,
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.seal_cache = None;
@@ -8637,21 +8720,22 @@ impl WorldGpu {
         let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
-        let (cull_counts, cull_view_proj) = {
-            self.upload_frame_buffers(
-                gpu,
-                pipelines,
-                frame,
-                &mut uniform,
-                &planes,
-                &draws,
-                chunk_draw_end,
-                max_mesh_slot,
-                max_brick_slot,
-                rules_on,
-                uploaded_bytes + ss_bytes,
-            )
-        };
+        self.upload_frame_buffers(
+            gpu,
+            pipelines,
+            frame,
+            &mut uniform,
+            &planes,
+            &draws,
+            chunk_draw_end,
+            max_mesh_slot,
+            max_brick_slot,
+            rules_on,
+            uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
+        );
         Some(WorldDraw {
             chunks,
             draw_items,
@@ -8663,11 +8747,6 @@ impl WorldGpu {
             sun_shadows: sun_shadows_on,
             emitter_quads,
             splat_uniform,
-            cull_planes: planes,
-            cull_counts,
-            cull_view_proj,
-            cull_near: camera.near as f32,
-            cull_ortho: view.projection == cav_sim::Projection::Orthographic,
         })
     }
 
@@ -8967,52 +9046,6 @@ impl WorldGpu {
     /// Applies any staged sun-shadow occupancy word deltas on the GPU before culling/drawing.
     pub(crate) fn encode_sun_shadow_patch(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
         self.sun_shadow.as_mut().is_some_and(|ss| ss.encode_patch(encoder))
-    }
-
-    /// Updates `Persistent::cull_uniform` with the pane's Two-Phase Reversed-Z Hi-Z history
-    /// immediately before `cull_phase1` runs.
-    pub(crate) fn update_cull_uniform_for_hiz(
-        &self,
-        gpu: &Gpu,
-        draw: &WorldDraw,
-        hiz: &HizCullFrame,
-        hiz_enabled: bool,
-    ) {
-        let Some(p) = &self.persistent else { return };
-        if draw.draw_items.is_empty() {
-            return;
-        }
-        let mut flags = 0u32;
-        if hiz_enabled && !self.hiz_culling_disabled && !self.per_chunk_draw {
-            flags |= HIZ_FLAG_ENABLE;
-        }
-        if !self.hiz_disable_behind_near_bypass {
-            flags |= HIZ_FLAG_BEHIND_NEAR_BYPASS;
-        }
-        if !self.hiz_disable_offscreen_bypass {
-            flags |= HIZ_FLAG_OFFSCREEN_BYPASS;
-        }
-        if draw.cull_ortho {
-            flags |= HIZ_FLAG_ORTHO;
-        }
-        let prev_max_mip = hiz_mip_count(hiz.prev_hiz_size).saturating_sub(1);
-        let curr_max_mip = hiz_mip_count(hiz.curr_hiz_size).saturating_sub(1);
-        let cull = CullUniform {
-            planes: draw.cull_planes,
-            counts: draw.cull_counts,
-            prev_view_proj: hiz.prev_view_proj,
-            curr_view_proj: draw.cull_view_proj,
-            prev_hiz: [
-                hiz.prev_hiz_size[0],
-                hiz.prev_hiz_size[1],
-                prev_max_mip,
-                u32::from(hiz.prev_hiz_valid && (flags & HIZ_FLAG_ENABLE) != 0),
-            ],
-            curr_hiz: [hiz.curr_hiz_size[0], hiz.curr_hiz_size[1], curr_max_mip, flags],
-            hiz_params: [hiz.prev_near, draw.cull_near, HIZ_SCREEN_PAD_PX, 0.0],
-        };
-        crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
-        cav_prof::count!(work, "gpu.bytes_uploaded", size_of::<CullUniform>() as u64);
     }
 
     /// The cull and cluster-compaction pass: culls every drawn chunk or coarse brick

@@ -193,6 +193,16 @@ fn hiz_box_occluded(
     return box_max_z < hiz_min;
 }
 
+fn slot_cull_pad(i: u32, slot: Slot) -> f32 {
+    // Coarse smooth surfaces (`level >= 1`) can protrude up to `0.5 * cell` at `m = 0` and morph up to
+    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`);
+    // all `QuadArena` draws (`i < cull.counts.z`, both `L0` chunks and fallback `level >= 1` bricks) carry
+    // visual-sway `inflate` metres in `slot.hi_pad.w`, whereas `SurfaceArena` stores `vert_base` bits there.
+    let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
+    let sway_pad = select(0.0, slot.hi_pad.w, i < cull.counts.z);
+    return max(margin, sway_pad);
+}
+
 @compute @workgroup_size(64)
 fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
@@ -201,12 +211,7 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let d = draws[i];
     let slot = cull_slots[d.slot];
-    // Coarse smooth surfaces (`level >= 1`) can protrude up to `0.5 * cell` at `m = 0` and morph up to
-    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`);
-    // level-0 chunks (`slot.info.x == 0u`) carry visual-sway `inflate` metres in `slot.hi_pad.w`.
-    let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
-    let sway_pad = select(slot.hi_pad.w, 0.0, slot.info.x > 0u);
-    let pad = margin + sway_pad;
+    let pad = slot_cull_pad(i, slot);
     let seen = box_visible(slot.lo_cell.xyz, slot.lo_cell.w * 32.0, pad);
     if !seen {
         indirect[i] = Indirect(d.count, 0u, 0u, 0, 0u);
@@ -270,12 +275,11 @@ fn cs_cull_phase2(@builtin(global_invocation_id) id: vec3<u32>) {
     let n_clusters = raw & CLUSTER_COUNT_MASK;
     let d = draws[i];
     let slot = cull_slots[d.slot];
-    let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
-    let sway_pad = select(slot.hi_pad.w, 0.0, slot.info.x > 0u);
-    let pad = margin + sway_pad;
+    let pad = slot_cull_pad(i, slot);
     let tang_pad = 0.02 * slot.lo_cell.w;
     let lo_hiz = slot.lo_cell.xyz - vec3<f32>(pad + tang_pad);
     let hi_hiz = slot.lo_cell.xyz + vec3<f32>(slot.lo_cell.w * 32.0 + pad + tang_pad);
+    let near_bypass = (cull.curr_hiz.w & HIZ_FLAG_BEHIND_NEAR_BYPASS) != 0u;
     let is_ortho = (cull.curr_hiz.w & HIZ_FLAG_ORTHO) != 0u;
     let occluded = hiz_box_occluded(
         lo_hiz,
@@ -284,7 +288,7 @@ fn cs_cull_phase2(@builtin(global_invocation_id) id: vec3<u32>) {
         cull.curr_hiz.xy,
         cull.curr_hiz.z,
         cull.hiz_params.y,
-        true,
+        near_bypass,
         false,
         is_ortho,
         cull.hiz_params.z,
