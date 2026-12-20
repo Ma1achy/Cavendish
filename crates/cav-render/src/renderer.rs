@@ -1685,6 +1685,8 @@ impl Renderer {
                 Some(w) => {
                     if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
                         world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    } else {
+                        world.clear_auto_light_pending();
                     }
                     gpu.checked(|| {
                         // A tower's LOD view names an explicit list; a camera pane on the cut steps the
@@ -1728,7 +1730,10 @@ impl Renderer {
                     })
                     .map_err(HdrRouteError::Gpu)?
                 }
-                None => None,
+                None => {
+                    world.clear_auto_light_pending();
+                    None
+                }
             };
             let piece_draw = if use_gpu_pieces {
                 let prepared = pieces.prepare(
@@ -1885,6 +1890,12 @@ impl Renderer {
     #[must_use]
     pub fn world_incomplete(&self) -> bool {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).incomplete
+    }
+
+    /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
+    #[must_use]
+    pub fn has_pending_light_volume(&self) -> bool {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_pending_auto_light()
     }
 
     /// Whether the world's chunk meshes are made off the frame, natively
