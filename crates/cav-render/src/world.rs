@@ -4581,9 +4581,13 @@ impl WorldGpu {
         self.surface_min_level = SurfaceMinLevel(level.max(1));
     }
 
+    const fn effective_surface_min_level(&self, frame: &WorldFrame) -> u8 {
+        if frame.surface_min_level > 0 { frame.surface_min_level } else { self.surface_min_level.0 }
+    }
+
     fn use_surface_for(&self, frame: &WorldFrame, key: &(u8, ChunkKey)) -> bool {
-        frame.surfaces.contains_key(key)
-            && (key.0 >= self.surface_min_level.0 || !frame.bricks.contains_key(key))
+        let min_level = self.effective_surface_min_level(frame);
+        frame.surfaces.contains_key(key) && (key.0 >= min_level || !frame.bricks.contains_key(key))
     }
 
     /// Whether octree node `node` (`(level, key)`) is ready to draw on the GPU for `frame`:
@@ -5339,7 +5343,7 @@ impl WorldGpu {
         };
         let per_chunk = self.per_chunk_draw;
         let stitches_on = !self.disable_coarse_stitches;
-        let skirts_on = !self.disable_finer_skirts && key.0 == self.surface_min_level.0;
+        let skirts_on = !self.disable_finer_skirts && key.0 == self.effective_surface_min_level(frame);
         let want_key = (coarse_face, finer_face, finer_27, stitches_on, skirts_on, per_chunk);
         let up_to_date = self.surfaces.get(&key).is_some_and(|gs| {
             gs.count != u32::MAX
@@ -5970,9 +5974,10 @@ impl WorldGpu {
         let mut deferred = false;
         let stitches_on = !self.disable_coarse_stitches;
         let skirts_off = self.disable_finer_skirts;
+        let surface_min_level = self.effective_surface_min_level(frame);
         for &key in &far_keys {
             if let Some(gs) = self.surfaces.get(&key) {
-                let skirts_on = !skirts_off && key.0 == self.surface_min_level.0;
+                let skirts_on = !skirts_off && key.0 == surface_min_level;
                 let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
                 let buffers_ready = gs.count == 0
                     || if per_chunk {
@@ -6140,13 +6145,8 @@ impl WorldGpu {
         let drawn_coarse_vec: Vec<(u8, ChunkKey)> = drawn_coarse.iter().copied().collect();
         for key in drawn_coarse_vec {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) = surface_neighbour_masks(
-                    &drawn_set,
-                    &has_finer_set,
-                    key.0,
-                    key.1,
-                    self.surface_min_level.0,
-                );
+                let (c27, f27, cf, ff) =
+                    surface_neighbour_masks(&drawn_set, &has_finer_set, key.0, key.1, surface_min_level);
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
             } else {
@@ -7837,15 +7837,11 @@ impl WorldGpu {
         let mut surface_masks: HashMap<(u8, ChunkKey), (u32, u32)> = HashMap::default();
         let mut coarse_mesh_buf = Mesh::default();
         let mut coarse_sway_bytes = Vec::new();
+        let surface_min_level = self.effective_surface_min_level(frame);
         for &key in &order {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) = surface_neighbour_masks(
-                    &partition_set,
-                    &has_finer_set,
-                    key.0,
-                    key.1,
-                    self.surface_min_level.0,
-                );
+                let (c27, f27, cf, ff) =
+                    surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1, surface_min_level);
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
                 continue;
@@ -12534,6 +12530,13 @@ mod tests {
         frame.bricks.remove(&(2, k0));
         assert!(world_gpu.use_surface_for(&frame, &(2, k0)));
         frame.bricks.insert((2, k0), brick);
+
+        // `frame.surface_min_level > 0` overrides `WorldGpu::surface_min_level` so Streaming and
+        // WorldGpu stay in sync even without calling `WorldGpu::set_surface_min_level`.
+        frame.surface_min_level = 1;
+        assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
+        frame.surface_min_level = 0;
+        assert!(!world_gpu.use_surface_for(&frame, &(1, k0)));
 
         // Switching `set_surface_min_level(1)` routes L1+ to SurfaceArena and preserves across world reset.
         world_gpu.set_surface_min_level(1);

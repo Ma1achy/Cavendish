@@ -1030,14 +1030,23 @@ impl Streaming {
     }
 
     /// Sets the minimum coarse LOD level (`>= 1`) that builds smooth Dual Contouring
-    /// `SurfaceMesh`es (`L1..level-1` build blocky `Brick`s only).
+    /// `SurfaceMesh`es (`L1..level-1` build blocky `Brick`s only), evicting stale coarse
+    /// bricks/surfaces so mid-session toggles rebuild cleanly.
     pub fn set_surface_min_level(&mut self, level: u8) {
         let clamped = SurfaceMinLevel(level.max(1));
         if self.surface_min_level != clamped {
             self.surface_min_level = clamped;
+            self.frame.surface_min_level = clamped.0;
             self.maker = None;
             self.asked.clear();
+            self.full = false;
             self.cut_wants_dirty = true;
+            let keep_l0: HashSet<Want> = self.frame.chunks.keys().map(|&k| (0, k)).collect();
+            self.retain_resident(&keep_l0);
+            self.queue.retain(|w| w.0 == 0);
+            self.frame.waiting.retain(|w| w.0 == 0);
+            self.frame.pending = self.queue.len();
+            self.keep.retain(|w| w.0 == 0);
         }
     }
 
@@ -1332,7 +1341,12 @@ impl Streaming {
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
         let Some(extent) = self.world_extent else {
-            self.frame = WorldFrame { grid: Some(world.grid), world: hash, ..WorldFrame::default() };
+            self.frame = WorldFrame {
+                grid: Some(world.grid),
+                world: hash,
+                surface_min_level: self.surface_min_level.0,
+                ..WorldFrame::default()
+            };
             return;
         };
         let grid = world.grid;
@@ -1465,6 +1479,7 @@ impl Streaming {
         self.frame.colour_rules.clone_from(&world.colour_rules);
         self.frame.ring = n;
         self.frame.levels = count;
+        self.frame.surface_min_level = self.surface_min_level.0;
         self.frame.extent = Some(extent);
         self.frame.world = hash;
 
@@ -2891,7 +2906,7 @@ pub(crate) mod tests {
         // Include a high-altitude view so the cut includes L4+ far terrain alongside L1..L3 mid LODs.
         let view_far = view_above([0.0, 0.0, 0.0], 1500.0);
         let view_mid = view_above([0.0, 0.0, 0.0], 120.0);
-        for v in [view_mid, view_far] {
+        for v in [view_mid.clone(), view_far] {
             let vs = [v];
             s.refresh(&spec, &vs, &contents);
             settle_cut(&mut s, &spec, &vs, &contents);
@@ -2906,6 +2921,22 @@ pub(crate) mod tests {
                     || frame.surfaces.keys().any(|&(lvl, _)| lvl >= 4),
                 "settled cut must populate mid-LOD bricks or L4+ surfaces"
             );
+            assert_eq!(frame.surface_min_level, 4);
         }
+
+        // Toggling `set_surface_min_level(1)` mid-session evicts stale coarse bricks/surfaces and
+        // updates `frame.surface_min_level`.
+        s.set_surface_min_level(1);
+        assert_eq!(s.surface_min_level(), 1);
+        let cleared = s.frame().unwrap();
+        assert_eq!(cleared.surface_min_level, 1);
+        assert!(cleared.bricks.is_empty() && cleared.surfaces.is_empty());
+        let vs = [view_mid];
+        s.refresh(&spec, &vs, &contents);
+        settle_cut(&mut s, &spec, &vs, &contents);
+        s.refresh(&spec, &vs, &contents);
+        let after_toggle = s.frame().unwrap();
+        assert_eq!(after_toggle.surface_min_level, 1);
+        assert!(!after_toggle.surfaces.is_empty());
     }
 }
