@@ -4206,7 +4206,7 @@ fn any_nonempty_brick_covers(bricks: &BrickMap, key: ChunkKey) -> bool {
         return false;
     }
     let p = [key.x * 32, key.y * 32, key.z * 32];
-    for lvl in 1u8..=(cav_sim::world::clipmap::MAX_LEVELS as u8) {
+    for lvl in 1u8..=cav_sim::world::clipmap::MAX_LEVELS {
         let span = 32i64 << lvl;
         let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
         if bricks.get(&(lvl, bk)).is_some_and(|b| b.mask != 0) {
@@ -4381,7 +4381,7 @@ fn brick_cell_contains(
             return brick.get(local);
         }
     }
-    for lvl in 1u8..=(cav_sim::world::clipmap::MAX_LEVELS as u8) {
+    for lvl in 1u8..=cav_sim::world::clipmap::MAX_LEVELS {
         let scale = 1i64 << lvl;
         let span = 32 * scale;
         let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
