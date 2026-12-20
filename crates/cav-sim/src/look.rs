@@ -659,6 +659,10 @@ pub enum LookError {
     SolarOnDataLook,
     /// `solar` failed range or invariant validation.
     InvalidSolar(String),
+    /// Refused because the data look must never carry any `sky_spec` configuration.
+    SkyOnDataLook,
+    /// `sky_spec` failed range or invariant validation.
+    InvalidSky(String),
 }
 
 impl fmt::Display for LookError {
@@ -699,6 +703,13 @@ impl fmt::Display for LookError {
                 )
             }
             Self::InvalidSolar(msg) => write!(f, "{msg}"),
+            Self::SkyOnDataLook => {
+                write!(
+                    f,
+                    "data look refuses any `sky_spec` configuration; enable a beauty layer or set `sky_spec: None`"
+                )
+            }
+            Self::InvalidSky(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -708,7 +719,7 @@ impl std::error::Error for LookError {}
 /// Test-only control switch for `T-LOOK1b` (the build without data-look refusal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LookControl {
-    /// Production validation: refuses any `post`, `weather`, or `solar` field on the data look.
+    /// Production validation: refuses any `post`, `weather`, `solar`, or `sky_spec` field on the data look.
     #[default]
     None,
     /// Paired failing control (`T-LOOK1b`): accepts `post` on a data look without error.
@@ -717,6 +728,8 @@ pub enum LookControl {
     AcceptWeatherOnDataLook,
     /// Paired failing control: accepts `solar` on a data look without error.
     AcceptSolarOnDataLook,
+    /// Paired failing control (`SKY-2`): accepts `sky_spec` on a data look without error.
+    AcceptSkyOnDataLook,
 }
 
 /// One layer of a look: its name as the badge and the console say it, whether it is on, and
@@ -825,6 +838,11 @@ pub struct LookSpec {
     /// [`LookError::SolarOnDataLook`] if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solar: Option<SolarSpec>,
+    /// Sky, clock, site, weather, cloud-rung, sun-glare, and white-balance record (`SkySpec`,
+    /// `TASK-S21-41`, `docs/research/atmosphere.md` §10). Always absent (`None`) in the data look
+    /// and refused with [`LookError::SkyOnDataLook`] if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_spec: Option<crate::sky::SkySpec>,
 }
 
 impl LookSpec {
@@ -846,6 +864,7 @@ impl LookSpec {
             visual_sway: false,
             weather: None,
             solar: None,
+            sky_spec: None,
         }
     }
 
@@ -866,11 +885,12 @@ impl LookSpec {
             visual_sway: true,
             weather: Some(crate::weather::WeatherSpec::clear()),
             solar: None,
+            sky_spec: None,
         }
     }
 
-    /// Whether every non-post, non-weather, non-solar layer is off (the data look's layers,
-    /// regardless of `post`, `weather`, or `solar`).
+    /// Whether every non-post, non-weather, non-solar, non-`sky_spec` layer is off (the data look's
+    /// layers, regardless of `post`, `weather`, `solar`, or `sky_spec`).
     #[must_use]
     pub const fn is_data_layers(&self) -> bool {
         !self.emitter_light
@@ -887,10 +907,11 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 13] {
+    pub fn layers(&self) -> [Layer; 14] {
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         let weather_active = !self.is_data_layers() && self.weather.is_some();
         let solar_active = !self.is_data_layers() && self.solar.is_some();
+        let sky_spec_active = !self.is_data_layers() && self.sky_spec.is_some();
         [
             Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
@@ -905,6 +926,7 @@ impl LookSpec {
             Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
             Layer { name: "weather", on: weather_active, shifts_colours: weather_active },
             Layer { name: "solar", on: solar_active, shifts_colours: solar_active },
+            Layer { name: "sky_spec", on: sky_spec_active, shifts_colours: sky_spec_active },
         ]
     }
 
@@ -955,6 +977,12 @@ impl LookSpec {
             }
             solar.validate()?;
         }
+        if let Some(sky_spec) = &self.sky_spec {
+            if self.is_data_layers() && control != LookControl::AcceptSkyOnDataLook {
+                return Err(LookError::SkyOnDataLook);
+            }
+            sky_spec.validate("sky_spec").map_err(LookError::InvalidSky)?;
+        }
         Ok(())
     }
 
@@ -980,6 +1008,12 @@ impl LookSpec {
                 return Err(format!("{at}.solar: {}", LookError::SolarOnDataLook));
             }
             solar.validate_with_prefix(&format!("{at}.solar"))?;
+        }
+        if let Some(sky_spec) = &self.sky_spec {
+            if self.is_data_layers() {
+                return Err(format!("{at}.sky_spec: {}", LookError::SkyOnDataLook));
+            }
+            sky_spec.validate(&format!("{at}.sky_spec"))?;
         }
         Ok(())
     }

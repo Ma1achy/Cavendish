@@ -23,13 +23,19 @@ pub enum RightTab {
     Readings,
     /// The Probe tool's reading of the point last probed (S20: it was a card over the figure).
     Probe,
+    /// The Sky & Weather controls driving `look.sky_spec` (S21-41).
+    Sky,
 }
 
 impl RightTab {
     /// Every tab, in the order drawn, with its title; the title in lower case is the word `tab`
-    /// takes (`tab probe`).
-    pub const ALL: [(Self, &'static str); 3] =
-        [(Self::Inspector, "Inspector"), (Self::Readings, "Readings"), (Self::Probe, "Probe")];
+    /// takes (`tab probe`, `tab sky`).
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Inspector, "Inspector"),
+        (Self::Readings, "Readings"),
+        (Self::Probe, "Probe"),
+        (Self::Sky, "Sky"),
+    ];
 }
 
 /// What a row is, for its icon.

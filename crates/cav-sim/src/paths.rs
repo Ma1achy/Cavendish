@@ -926,6 +926,16 @@ impl SceneSpec {
     /// refused by [`Self::validate`]; the message names the field.
     pub fn edited(&self, path: &str, value: &Value) -> Result<(Self, Value), String> {
         let mut whole = self.to_value();
+        // `SceneSpec::look` is skipped in JSON when it holds `LookSpec::data()`, so edits
+        // addressing fields beneath `look.*` must materialise its empty default object `{}` first.
+        let segs = parse(path)?;
+        if segs.len() > 1
+            && matches!(segs.first(), Some(Seg::Field(f)) if f == "look")
+            && let Some(map) = whole.as_object_mut()
+            && !map.contains_key("look")
+        {
+            map.insert("look".to_owned(), Value::Object(serde_json::Map::new()));
+        }
         // A field the schema has that the value does not write (one left out while it holds its
         // default, as a shape's `representation`) is a place too: it holds what the schema's
         // template says, which is that default.
