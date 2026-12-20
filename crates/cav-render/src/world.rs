@@ -2766,8 +2766,8 @@ pub fn slot_brick_hash(level: u8, key: ChunkKey) -> u32 {
 /// What the world shaders read each frame (`struct World` in `world_render.wgsl`).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct WorldUniform {
-    view_proj: [[f32; 4]; 4],
+pub(crate) struct WorldUniform {
+    pub(crate) view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
     forward: [f32; 4],
     params: [f32; 4],
@@ -3946,10 +3946,10 @@ pub struct WorldGpu {
     sun_shadow: Option<crate::sun_shadow::SunShadowGpu>,
     /// Per-frame ray/step budget and test control knobs for direct sun cast shadows (`TASK-S21-03`).
     pub sun_shadow_budget: crate::sun_shadow::SunShadowBudget,
-    /// Cached `@group(3)` bind group pairing sun-shadow buffers with active C1 cloud shadows.
-    cloud_shadow_group_cache: Option<CloudShadowGroupCache>,
-    /// Whether the current draw binds [`Self::cloud_shadow_group_cache`] at `@group(3)`.
-    active_cloud_shadow_group: bool,
+    /// Cached `@group(3)` bind group pairing sun-shadow, cloud-shadow, and piece-shadow resources.
+    group3_cache: Option<(Group3Key, wgpu::BindGroup)>,
+    /// Whether the current draw binds [`Self::group3_cache`] at `@group(3)`.
+    active_group3: bool,
     /// Per-frame visual wind state (`sway.wgsl`, `TASK-S6-34`), zeroed in `LookSpec::data()`.
     wind_state: crate::sway::WindFrameState,
     /// Per-material visual sway rules (`cav_sim::materials::sway_rules`), uploaded when active.
@@ -4030,7 +4030,17 @@ fn frame_seal_fingerprint(frame: &WorldFrame) -> u64 {
     h.finish()
 }
 
-type CloudShadowGroupCache = ((usize, usize, usize, usize, usize, u64), wgpu::BindGroup);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Group3Key {
+    layout_addr: usize,
+    sun_uniform_addr: usize,
+    sun_occ_addr: usize,
+    cloud_view_addr: usize,
+    cloud_uniform_addr: usize,
+    cloud_gen: u64,
+    piece_uniform_addr: usize,
+    piece_stamp_id: u64,
+}
 
 impl WorldDraw {
     /// The colour the pane is cleared to, linear light, when its look has the daylight layer.
@@ -4069,7 +4079,7 @@ pub struct WorldDraw {
     /// Whether the pane's look has the daylight layer (`crate::look::ResolvedLook::daylight`).
     daylight: bool,
     /// Whether the pane's look binds the direct sun cast-shadow occupancy volume (`TASK-S21-03`).
-    sun_shadows: bool,
+    pub(crate) sun_shadows: bool,
     /// Visible `[draw_idx, word0, word1, 0]` emitter quads for the compute splat pass (`TASK-S21-20`).
     pub(crate) emitter_quads: Vec<[u32; 4]>,
     /// Base splat uniform matching the world uniform for this draw (`TASK-S21-20`).
@@ -5312,43 +5322,63 @@ impl WorldGpu {
         self.haze_cell0_m = Some(crate::light_volume::cell_metres(grid.pitch, 0) as f32);
     }
 
-    /// Prepares the `@group(3)` bind group combining sun shadows and optional C1/C2 cloud shadows.
-    pub(crate) fn prepare_cloud_shadow_group(
+    /// Prepares the `@group(3)` bind group combining sun shadows, optional C1/C2 cloud shadows,
+    /// and optional directional `Pieces` sun shadows.
+    pub(crate) fn prepare_group3(
         &mut self,
         device: &wgpu::Device,
         pipelines: &WorldPipelines,
-        draw: &WorldDraw,
+        sun_shadows_on: bool,
         clouds_shadow: Option<(&wgpu::TextureView, &crate::tracked::TrackedBuffer, u64)>,
+        piece_shadow: Option<&crate::pieces::PieceShadowGpu>,
     ) {
-        let Some((cloud_view, cloud_uniform, resource_gen)) = clouds_shadow else {
-            self.active_cloud_shadow_group = false;
+        if clouds_shadow.is_none() && piece_shadow.is_none() {
+            self.active_group3 = false;
             return;
-        };
-        let (sun_uniform, sun_occ) = match self.sun_shadow.as_ref().filter(|_| draw.sun_shadows) {
+        }
+        let (sun_uniform, sun_occ) = match self.sun_shadow.as_ref().filter(|_| sun_shadows_on) {
             Some(ss) => (ss.uniform_buf(), ss.occ_buf()),
             None => (&pipelines.sun_shadow_dummy.uniform, &pipelines.sun_shadow_dummy.occ),
         };
-        let key = (
-            std::ptr::from_ref(&pipelines.sun_shadow_layout).addr(),
-            std::ptr::from_ref(sun_uniform).addr(),
-            std::ptr::from_ref(sun_occ).addr(),
-            std::ptr::from_ref(cloud_view).addr(),
-            std::ptr::from_ref(cloud_uniform).addr(),
-            resource_gen,
-        );
-        let hit = self.cloud_shadow_group_cache.as_ref().is_some_and(|(k, _)| *k == key);
+        let (cloud_view, cloud_uniform, cloud_gen) = match clouds_shadow {
+            Some((cv, cu, g)) => (cv, cu, g),
+            None => (&pipelines.sun_shadow_dummy.cloud_view, &pipelines.sun_shadow_dummy.cloud_uniform, 0),
+        };
+        let (piece_view, piece_cmp, piece_uniform, piece_stamp_id) = match piece_shadow {
+            Some(ps) => (ps.shadow_view(), ps.cmp_sampler(), ps.uniform_buf(), ps.stamp().id),
+            None => (
+                &pipelines.sun_shadow_dummy.piece_shadow_view,
+                &pipelines.sun_shadow_dummy.piece_shadow_cmp,
+                &pipelines.sun_shadow_dummy.piece_shadow_uniform,
+                0,
+            ),
+        };
+        let key = Group3Key {
+            layout_addr: std::ptr::from_ref(&pipelines.sun_shadow_layout).addr(),
+            sun_uniform_addr: std::ptr::from_ref(sun_uniform).addr(),
+            sun_occ_addr: std::ptr::from_ref(sun_occ).addr(),
+            cloud_view_addr: std::ptr::from_ref(cloud_view).addr(),
+            cloud_uniform_addr: std::ptr::from_ref(cloud_uniform).addr(),
+            cloud_gen,
+            piece_uniform_addr: std::ptr::from_ref(piece_uniform).addr(),
+            piece_stamp_id,
+        };
+        let hit = self.group3_cache.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
-            let bg = crate::sun_shadow::make_group_with_clouds(
+            let bg = crate::sun_shadow::make_group_with_clouds_and_pieces(
                 device,
                 &pipelines.sun_shadow_layout,
                 sun_uniform,
                 sun_occ,
                 cloud_view,
                 cloud_uniform,
+                piece_view,
+                piece_cmp,
+                piece_uniform,
             );
-            self.cloud_shadow_group_cache = Some((key, bg));
+            self.group3_cache = Some((key, bg));
         }
-        self.active_cloud_shadow_group = true;
+        self.active_group3 = true;
     }
 
     fn prepare_sun_shadows_for_draw(
@@ -8491,9 +8521,8 @@ impl WorldGpu {
         let emitter_on = draw.is_some_and(|d| d.emitter_light);
         let sun_on = draw.is_some_and(|d| d.sun_shadows);
         let bg1 = self.light.as_ref().filter(|_| emitter_on).unwrap_or(&pipelines.light_dummy);
-        let bg3 = if sun_on
-            && self.active_cloud_shadow_group
-            && let Some((_, bg)) = &self.cloud_shadow_group_cache
+        let bg3 = if self.active_group3
+            && let Some((_, bg)) = &self.group3_cache
         {
             bg
         } else {
@@ -8721,8 +8750,8 @@ impl WorldGpu {
         let light = self.light.as_ref().filter(|_| draw.emitter_light);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
-        let sun_shadow_group = if self.active_cloud_shadow_group
-            && let Some((_, bg)) = &self.cloud_shadow_group_cache
+        let sun_shadow_group = if self.active_group3
+            && let Some((_, bg)) = &self.group3_cache
         {
             bg
         } else {
