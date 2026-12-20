@@ -739,6 +739,33 @@ impl CompiledRig {
             CompiledGait::Still | CompiledGait::Walk { .. } => Vec::new(),
         }
     }
+
+    /// Second-moment far-merge ledgers `(ledger_rigid_lean, ledger_point_mass, max_com_shift_m)`
+    /// at `tower` (`TASK-S6-36`). Returns `(0.0, 0.0, 0.0)` unless the gait is [`Gait::Sway`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sway_far_merge_ledgers(
+        &self,
+        bone_masses: &[f64],
+        bone_local_coms: &[Vec3],
+        bone_tensor_norms: &[f64],
+        body_pose: Pose,
+        tower: Vec3,
+        reader: &cav_core::forward::Reader,
+    ) -> (f64, f64, f64) {
+        match &self.gait {
+            CompiledGait::Sway(sway) => sway.far_merge_ledgers(
+                &self.bones,
+                &self.parents,
+                bone_masses,
+                bone_local_coms,
+                bone_tensor_norms,
+                body_pose,
+                tower,
+                reader,
+            ),
+            CompiledGait::Still | CompiledGait::Walk { .. } => (0.0, 0.0, 0.0),
+        }
+    }
 }
 
 /// A bone's pose from its parent's (`None` for the root) and its own swing about its head: the
