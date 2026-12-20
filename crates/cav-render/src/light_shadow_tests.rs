@@ -457,19 +457,24 @@ fn disabling_ramp_skips_probe_while_preserving_cap_and_ceiling() {
 
 #[test]
 fn ray_cap_decayed_slope_prevents_ninth_frame_explosion() {
-    let mut cap = RayCap::new(Some(500_000));
-    cap.set_ramp(false);
-    cap.set_prior_rays_per_cell(256.0);
+    let mut cap = RayCap::new(None);
+    cap.set_guards(false);
     cap.set_time_cap(Some(16.0));
-    // Heavy slab: 2,000 cells taking 1,200 ms.
+    // Heavy slab observed before any cheap sample lowers `floor_ms`.
     cap.observe(&Measured { rays: 200_000, steps: 2_000_000, clipped: 0, cells: 2_000, ms: 1_200.0 });
-    // Evict the heavy frame from the 8-sample FIFO using TIME_HISTORY + 2 tiny cheap batches.
+    // Evict the heavy frame from the 8-sample FIFO using large (1,000-cell) cheap batches so
+    // `by_ramp` (2,000) / `by_cap` / `by_ceiling` cannot mask `decayed_slope_ms`.
     for _ in 0..(TIME_HISTORY + 2) {
-        cap.observe(&Measured { rays: 32, steps: 128, clipped: 0, cells: 16, ms: 0.5 });
+        cap.observe(&Measured { rays: 32, steps: 128, clipped: 0, cells: 1_000, ms: 0.5 });
     }
     let after_eviction = cap.cells_allowed(2_048);
     assert!(
         after_eviction < 128,
-        "decayed slope + growth bound must prevent immediate 2048-cell spike after eviction (got {after_eviction})"
+        "decayed slope must prevent immediate 2048-cell spike after eviction (got {after_eviction})"
+    );
+    assert!(
+        cap.expected_ms(2_048).is_some_and(|ms| ms > 50.0),
+        "expected_ms for 2,048 cells must remain conservative after eviction: {:?}",
+        cap.expected_ms(2_048)
     );
 }

@@ -97,9 +97,16 @@ static NEXT_WORLD_GPU_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Maximum simultaneous live per-pane handover streams tracked on one [`WorldGpu`].
 const MAX_HANDOVER_STREAMS: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadyReportKey {
+    epoch: u64,
+    empty_fp: u64,
+    per_chunk: bool,
+}
+
 struct LastReported {
     gpu_id: u64,
-    key: (u64, u64),
+    key: ReadyReportKey,
     drawn: Vec<(u8, ChunkKey)>,
 }
 
@@ -3978,8 +3985,8 @@ pub struct WorldGpu {
     seal_cache: Option<SealCache>,
     /// Incremented whenever any L0 mesh, coarse surface, or coarse brick state changes.
     seal_cache_epoch: u64,
-    /// Cached `GpuReady` readiness set key `(seal_cache_epoch, empty_fp)` and set.
-    ready_report_key: Option<(u64, u64)>,
+    /// Cached `GpuReady` readiness set key `(seal_cache_epoch, empty_fp, per_chunk)` and set.
+    ready_report_key: Option<ReadyReportKey>,
     ready_report_cache: std::collections::BTreeSet<(u8, ChunkKey)>,
     /// Mirrors of the uploaded `Persistent::slots` (L0 & brick ranges) and `Persistent::draws`
     /// slices so steady/orbit frames skip redundant multi-hundred-KB GPU buffer writes.
@@ -4199,7 +4206,7 @@ fn any_nonempty_brick_covers(bricks: &BrickMap, key: ChunkKey) -> bool {
         return false;
     }
     let p = [key.x * 32, key.y * 32, key.z * 32];
-    for lvl in 1u8..=6 {
+    for lvl in 1u8..=(cav_sim::world::clipmap::MAX_LEVELS as u8) {
         let span = 32i64 << lvl;
         let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
         if bricks.get(&(lvl, bk)).is_some_and(|b| b.mask != 0) {
@@ -4374,7 +4381,7 @@ fn brick_cell_contains(
             return brick.get(local);
         }
     }
-    for lvl in 1u8..=6 {
+    for lvl in 1u8..=(cav_sim::world::clipmap::MAX_LEVELS as u8) {
         let scale = 1i64 << lvl;
         let span = 32 * scale;
         let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
@@ -6379,7 +6386,8 @@ impl WorldGpu {
                 | (u16::from(per_chunk) << 6)
                 | (u16::from(self.disable_coarse_stitches) << 7)
                 | (u16::from(self.disable_finer_skirts) << 8)
-                | (u16::from(self.smear_coarse_subblock_materials) << 9);
+                | (u16::from(self.smear_coarse_subblock_materials) << 9)
+                | (u16::from(self.ao_diagonal_unflipped) << 10);
             let frame_fp = frame_seal_fingerprint(frame);
             let epoch_before = self.seal_cache_epoch;
             let pre_deferred = deferred;
@@ -6615,7 +6623,11 @@ impl WorldGpu {
                 k.hash(&mut eh);
                 empty_xor ^= eh.finish();
             }
-            let ready_key = (self.seal_cache_epoch, empty_xor ^ (frame.empty.len() as u64).rotate_left(17));
+            let ready_key = ReadyReportKey {
+                epoch: self.seal_cache_epoch,
+                empty_fp: empty_xor ^ (frame.empty.len() as u64).rotate_left(17),
+                per_chunk,
+            };
             let already_reported = self.handovers.get(&stream_id).is_some_and(|p| {
                 p.last_reported
                     .as_ref()

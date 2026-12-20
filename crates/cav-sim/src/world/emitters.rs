@@ -584,7 +584,7 @@ pub struct WorldEmitters<'a> {
 }
 
 /// How many chunks' occupancy [`WorldEmitters`] keeps (32 KiB each).
-const CACHED_CHUNKS: usize = 2048;
+const CACHED_CHUNKS: usize = 1024;
 
 /// Converts [`World::glow`](super::World::glow) rows (`[r, g, b, kind]`, where `kind` is `0` for
 /// none, `1` for surface and `2` for volume) into an [`Emission`] table indexed by world material.

@@ -1159,8 +1159,38 @@ fn select_hysteresis_and_split_source_errors_match_contract() {
     assert_eq!(hover.needed, raw_far.drawn);
     let split = SplitSource { inner: &source, tau_geom_milli: 1000, tau_app_milli: 2000 };
     for &(l, k) in &hover.drawn {
-        assert_eq!(split.errors(l, k), source.errors(l, k));
+        assert_eq!(split.errors(l, k), (split.info(l, k), split.geom_error(l, k), split.app_error(l, k)));
     }
+    // Verify SplitSource scales `errors().0` identically to `info()` when `app_error != geom_error`.
+    struct DualErr;
+    impl CutSource for DualErr {
+        fn top_level(&self) -> u8 {
+            1
+        }
+        fn roots(&self) -> Vec<ChunkKey> {
+            vec![ChunkKey::new(0, 0, 0)]
+        }
+        fn info(&self, _: u8, _: ChunkKey) -> NodeInfo {
+            NodeInfo { empty: false, error: 2000, cost: 1 }
+        }
+        fn geom_error(&self, _: u8, _: ChunkKey) -> u64 {
+            500
+        }
+        fn app_error(&self, _: u8, _: ChunkKey) -> u64 {
+            2000
+        }
+    }
+    let dual = SplitSource { inner: &DualErr, tau_geom_milli: 1000, tau_app_milli: 2000 };
+    let e = dual.errors(1, ChunkKey::new(0, 0, 0));
+    assert_eq!(
+        e,
+        (
+            dual.info(1, ChunkKey::new(0, 0, 0)),
+            dual.geom_error(1, ChunkKey::new(0, 0, 0)),
+            dual.app_error(1, ChunkKey::new(0, 0, 0))
+        )
+    );
+    assert_eq!(e.0.error, 1000);
 }
 
 cav_validate::case! {

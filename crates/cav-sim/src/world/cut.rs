@@ -747,6 +747,27 @@ struct SplitSource<'a, S: CutSource + ?Sized> {
     tau_app_milli: u64,
 }
 
+impl<S: CutSource + ?Sized> SplitSource<'_, S> {
+    fn split_errors(&self, level: u8, key: ChunkKey) -> (NodeInfo, u64, u64) {
+        let (base, geom, app) = self.inner.errors(level, key);
+        if self.tau_app_milli <= self.tau_geom_milli
+            || base.empty
+            || base.error == 0
+            || (app == 0 && geom == 0)
+        {
+            return (base, geom, app);
+        }
+        let scaled_app =
+            (u128::from(app) * u128::from(self.tau_geom_milli)).div_ceil(u128::from(self.tau_app_milli));
+        let info = NodeInfo {
+            empty: base.empty,
+            error: geom.max(scaled_app.min(u128::from(u64::MAX)) as u64),
+            cost: base.cost,
+        };
+        (info, geom, app)
+    }
+}
+
 impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
     fn top_level(&self) -> u8 {
         self.inner.top_level()
@@ -760,17 +781,7 @@ impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
         if self.tau_app_milli <= self.tau_geom_milli {
             return self.inner.info(level, key);
         }
-        let (base, geom, app) = self.inner.errors(level, key);
-        if base.empty || base.error == 0 || (app == 0 && geom == 0) {
-            return base;
-        }
-        let scaled_app =
-            (u128::from(app) * u128::from(self.tau_geom_milli)).div_ceil(u128::from(self.tau_app_milli));
-        NodeInfo {
-            empty: base.empty,
-            error: geom.max(scaled_app.min(u128::from(u64::MAX)) as u64),
-            cost: base.cost,
-        }
+        self.split_errors(level, key).0
     }
 
     fn geom_error(&self, level: u8, key: ChunkKey) -> u64 {
@@ -782,7 +793,7 @@ impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
     }
 
     fn errors(&self, level: u8, key: ChunkKey) -> (NodeInfo, u64, u64) {
-        self.inner.errors(level, key)
+        self.split_errors(level, key)
     }
 
     fn failures(&self) -> u64 {

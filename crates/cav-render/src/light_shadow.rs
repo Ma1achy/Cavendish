@@ -562,12 +562,20 @@ impl RayCap {
         self.cells_history.push(m.cells);
         self.clipped_recent.push(m.clipped > 0);
         if m.ms > 0.0 {
+            if m.ms < self.floor_ms {
+                self.floor_ms = m.ms;
+                for &(ms, cells) in &self.times {
+                    let adj = (ms - self.floor_ms).max(0.0) / cells.max(1) as f64;
+                    self.decayed_slope_ms = self.decayed_slope_ms.max(adj);
+                }
+            }
             self.times.push((m.ms, m.cells));
-            self.floor_ms = self.floor_ms.min(m.ms);
             let k = (m.ms - self.floor_ms).max(0.0) / m.cells.max(1) as f64;
             self.decayed_slope_ms = (self.decayed_slope_ms * decay).max(k);
             if self.times.len() > TIME_HISTORY {
-                self.times.remove(0);
+                let (old_ms, old_cells) = self.times.remove(0);
+                let evicted_slope = (old_ms - self.floor_ms).max(0.0) / old_cells.max(1) as f64;
+                self.decayed_slope_ms = self.decayed_slope_ms.max(evicted_slope);
             }
         }
         if self.history.len() > HISTORY {

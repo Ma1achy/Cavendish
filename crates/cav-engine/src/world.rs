@@ -1800,12 +1800,12 @@ impl Streaming {
         let changed = if self.background {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
-            // Single-threaded stepping shares one frame slice across cut brick builds and
-            // foreground chunk/coarse streaming so a busy frame does not stack both budgets.
+            // Subtract cut time from the caller's budget so tight UI ticks (`<= 6 ms`) share one
+            // frame slice cleanly while large finite caller budgets keep their remaining allowance.
             let make_ms = if infinite {
                 milliseconds
             } else {
-                (timed_ms - started.elapsed().as_secs_f64() * 1e3).max(0.0)
+                (milliseconds - started.elapsed().as_secs_f64() * 1e3).max(0.0)
             };
             self.make(hash, &world, most, make_ms, deadline, check_gpu, keep_ancestors)
         };

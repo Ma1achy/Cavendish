@@ -1075,6 +1075,9 @@ impl LightVolume {
             let resident_win = self.windows.resident(k);
             let resident_clip = self.clipmap.resident(k);
             for &(vlo, vhi) in voxel_boxes {
+                if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
+                    continue;
+                }
                 let blo = vlo.map(|c| c >> k);
                 let bhi = vhi.map(|c| ((c - 1) >> k) + 1);
                 if let Some(win_box) = resident_win
