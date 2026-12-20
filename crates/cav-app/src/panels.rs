@@ -400,12 +400,18 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         (cav_engine::SignalState::Stale, _) => ("stale".to_owned(), theme::WARN),
         _ => ("none".to_owned(), theme::WEAK),
     };
-    // The world's ledger (S5's badge), when the current signal read one.
+    // The world's ledger (S5's badge), and sway promotion/unread ledger (`TASK-S6-35`).
     let world = match shell.engine.signal() {
         (cav_engine::SignalState::Refined, Some(signal)) => signal
             .world
             .as_ref()
             .map(|w| (cav_engine::world_text(w), if w.settled() { theme::TEXT } else { theme::WARN })),
+        _ => None,
+    };
+    let sway = match shell.engine.signal() {
+        (cav_engine::SignalState::Refined, Some(signal)) => signal.sway.as_ref().map(|s| {
+            (cav_engine::sway_text(s), if s.within_tolerance() { theme::TEXT } else { theme::WARN })
+        }),
         _ => None,
     };
     let forward = forward_status(&shell.engine);
@@ -419,6 +425,9 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
     ];
     if let Some((words, colour)) = world {
         parts.push(("world", words, colour));
+    }
+    if let Some((words, colour)) = sway {
+        parts.push(("sway", words, colour));
     }
     parts.push(("forward", forward, theme::WEAK));
     if let Some(audio_badge) = shell.audio.header_badge() {
@@ -492,17 +501,19 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 let _ = shell.run("console");
             }
             // Right to left, so the last part first; a rule before each.
-            // The world's badge is its short form, whole at any width; the tooltip says it all.
-            let badge = match shell.engine.signal() {
-                (cav_engine::SignalState::Refined, Some(signal)) => {
-                    signal.world.as_ref().map(cav_engine::world_badge)
-                }
-                _ => None,
+            // The world and sway badges are short forms, whole at any width; tooltips say it all.
+            let (world_badge, sway_badge) = match shell.engine.signal() {
+                (cav_engine::SignalState::Refined, Some(signal)) => (
+                    signal.world.as_ref().map(cav_engine::world_badge),
+                    signal.sway.as_ref().map(cav_engine::sway_badge),
+                ),
+                _ => (None, None),
             };
             for (name, whole, colour) in parts.iter().rev() {
                 ui.separator();
-                let painted = match (&badge, *name) {
-                    (Some(badge), "world") => badge.clone(),
+                let painted = match (*name, &world_badge, &sway_badge) {
+                    ("world", Some(badge), _) => badge.clone(),
+                    ("sway", _, Some(badge)) => badge.clone(),
                     _ => status_painted(name, whole),
                 };
                 let font = if *name == "frame" {

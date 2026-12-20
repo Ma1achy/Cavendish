@@ -723,6 +723,22 @@ impl CompiledRig {
         let pose = self.bone_pose(i, t);
         place(&pose, Vec3::from_array(self.bones[i].centre))
     }
+
+    /// Projected radial-vertical sway samples `(world_rest_pos, mass_kg, u_rz_m)` per bone
+    /// against a vertical tower at `tower` (`TASK-S6-35`). Empty unless the gait is [`Gait::Sway`].
+    pub(crate) fn sway_projected_samples(
+        &self,
+        bone_masses: &[f64],
+        body_pose: Pose,
+        tower: Vec3,
+    ) -> Vec<(Vec3, f64, f64)> {
+        match &self.gait {
+            CompiledGait::Sway(sway) => {
+                sway.projected_samples(&self.bones, &self.parents, bone_masses, body_pose, tower)
+            }
+            CompiledGait::Still | CompiledGait::Walk { .. } => Vec::new(),
+        }
+    }
 }
 
 /// A bone's pose from its parent's (`None` for the root) and its own swing about its head: the
@@ -783,10 +799,25 @@ impl Rigged {
         breaks: &[Time],
     ) -> Result<Self, String> {
         let compiled = Arc::new(rig.compiled()?);
+        let trees = rig.trees(materials)?;
+        Self::from_compiled_trees(rig, compiled, trees, poses, n, exists, breaks)
+    }
+
+    /// Builds a [`Rigged`] from an already-compiled rig and pre-voxelised per-bone trees, avoiding
+    /// redundant voxelisation when promotion already built the trees (`TASK-S6-35`).
+    pub(crate) fn from_compiled_trees(
+        rig: &RigSpec,
+        compiled: Arc<CompiledRig>,
+        trees: Vec<cav_core::voxel::VoxTree>,
+        poses: &Arc<Poses>,
+        n: usize,
+        exists: (Time, Time),
+        breaks: &[Time],
+    ) -> Result<Self, String> {
         let mut bones = Vec::with_capacity(rig.bones.len());
         let mut cubes = 0;
         let mut masses = Vec::with_capacity(rig.bones.len());
-        for (i, tree) in rig.trees(materials)?.into_iter().enumerate() {
+        for (i, tree) in trees.into_iter().enumerate() {
             let bone = &rig.bones[i];
             masses.push(tree.body().mass);
             let (c, p) = (Arc::clone(&compiled), Arc::clone(poses));

@@ -70,6 +70,7 @@ pub mod shape;
 mod shift;
 pub mod spec;
 pub mod starters;
+pub mod sway_ledger;
 pub mod time_serde;
 pub mod timing;
 pub mod vehicle;
@@ -116,6 +117,10 @@ pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,
     JitterModel, JitterSpec, RoomSpec, SPEC_VERSION, SceneSpec, ScheduleOverride, ScheduleSpec, SignSpec,
     SpecError, Target, TimingSpec, TowerSpec, WindowSpec,
+};
+pub use sway_ledger::{
+    SwayLedger, SwayPromotion, TowerSwayLedger, evaluate_sway_samples, promote_rig,
+    visual_material_sway_bound,
 };
 pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,
