@@ -4544,6 +4544,29 @@ mod tests {
         let step_b = 100.0 * (l181 - l180).abs() / l180.max(l181);
         let step_pct = step_a.max(step_b);
         assert!(step_pct <= 2.0, "MilkyWay+NightSky 0.1-deg step at -18 deg = {step_pct:.3}% > 2%");
+
+        // Verify full-sphere equal-area quadrature at North/South poles (`lat = +/-90 deg`, `8 x 16`).
+        let mut sum_uw = 0.0_f64;
+        let mut count = 0_usize;
+        for lat in [90.0_f64, -90.0] {
+            let clk =
+                SkyClock::new(Site { latitude_deg: lat, longitude_deg: 0.0, height_m: 0.0 }, clock.when);
+            let s_q = Sky { stars: StarField { clock: clk, ..sky_mw.stars }, ..sky_mw };
+            for ie in 0..8_usize {
+                let el = ((ie as f64 + 0.5) / 8.0).asin();
+                for ia in 0..16_usize {
+                    let az = (ia as f64 + 0.5) * (std::f64::consts::TAU / 16.0);
+                    let dir = [(el.cos() * az.sin()) as f32, (el.cos() * az.cos()) as f32, el.sin() as f32];
+                    let rgb = s_q.sample_milky_way_uw(dir);
+                    sum_uw += f64::from(rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2]);
+                    count += 1;
+                }
+            }
+        }
+        let quad_w_m2_sr = Photometry::DEFAULT.to_cd_m2(sum_uw / count as f64)
+            / cav_core::sky::BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W;
+        let quad_err = (quad_w_m2_sr - JENSEN_MILKY_WAY_W_M2_SR).abs() / JENSEN_MILKY_WAY_W_M2_SR;
+        assert!(quad_err <= 0.03, "8x16 pole quadrature err {:.2}% > 3%", quad_err * 100.0);
         let _ = JENSEN_MILKY_WAY_W_M2_SR;
     }
 }

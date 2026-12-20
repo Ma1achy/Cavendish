@@ -177,6 +177,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     assert!(sep_deg <= 0.1, "GPU MW-4: Galactic Centre peak sep {sep_deg:.4} deg > 0.1 deg");
 
     // Verify GPU-vs-CPU parity at the peak and off-centre pixels (< 1 %).
+    let gpu_sun_dir = renderer.world_parts().1.lock().unwrap().daylight.sun_direction;
     let want_peak = sky_mw.sample_pixel_linear_with_luts(
         &sky_mw.atmosphere,
         None,
@@ -184,7 +185,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
         &sky_cam_gc,
         peak_px[0],
         peak_px[1],
-        [0.0, 0.0, -1.0],
+        gpu_sun_dir,
     );
     let got_peak = res_gc[(peak_px[1] * TEST_SIZE[0] + peak_px[0]) as usize];
     for c in 0..3 {
@@ -203,31 +204,34 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     );
 
     // 2. MW-2: GPU spherical mean radiance within <= 5 % of Jensen's 4.0e-8 W/(m2*sr), vs Unscaled.
-    //    Sample a full-sphere spherical quadrature (12 longitudes x 6 latitudes via north/south
-    //    hemispheres at two 12h-shifted epochs, reading the centre pixel of a 64x64 viewport).
-    let quad_target = PaneTarget::new(&gpu, [64, 64]);
-    let clock_opp = SkyClock::new(Site::BEECROFT, clock_jul.when.plus_seconds(12.0 * 3600.0));
+    //    Sample a full-sphere equal-area quadrature (`8 x 16` per hemisphere from geographic poles
+    //    `lat = +/-90 deg` so `Dec ∈ [-90, +90]` is covered uniformly, reading exact forward pixel
+    //    `(16, 16)` of a `33x33` viewport).
+    let quad_target = PaneTarget::new(&gpu, [33, 33]);
     let mut sum_uw_weighted = 0.0_f64;
     let mut sum_weights = 0.0_f64;
-    let n_az = 12_usize;
-    let n_el = 4_usize;
+    let n_az = 16_usize;
+    let n_el = 8_usize;
     renderer.sky_gpu().lock().unwrap().sky.milky_way.control = MilkyWayControl::None;
-    for &clk in &[clock_jul, clock_opp] {
-        renderer.sky_gpu().lock().unwrap().sky.stars.clock = clk;
+    for lat in [90.0_f64, -90.0] {
+        renderer.sky_gpu().lock().unwrap().sky.stars.clock =
+            SkyClock::new(Site { latitude_deg: lat, longitude_deg: 0.0, height_m: 0.0 }, clock_jul.when);
         for ie in 0..n_el {
             let sin_el = (ie as f64 + 0.5) / (n_el as f64);
             let el_deg = sin_el.asin().to_degrees();
             for ia in 0..n_az {
                 let az_deg = (ia as f64 + 0.5) * (360.0 / n_az as f64);
-                let v = hdr_sky_view(0.03, az_deg, -el_deg);
+                let yaw = 270.0 - az_deg;
+                let v = hdr_sky_view(0.03, yaw, -el_deg);
                 renderer.draw_complete(&gpu, &quad_target, make_frame(&scene, &v, None)).unwrap();
                 let res = quad_target.read_hdr_resolved_rgb(&gpu).unwrap().unwrap();
-                let ctr = res[32 * 64 + 32];
+                let ctr = res[16 * 33 + 16];
                 sum_uw_weighted += luma_f64(ctr) / f64::from(exp_mw);
                 sum_weights += 1.0;
             }
         }
     }
+    renderer.sky_gpu().lock().unwrap().sky.stars.clock = clock_jul;
     let gpu_mean_uw = sum_uw_weighted / sum_weights;
     let gpu_mean_w_m2_sr = Photometry::DEFAULT.to_cd_m2(gpu_mean_uw) / BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W;
     let mean_err = (gpu_mean_w_m2_sr - JENSEN_MILKY_WAY_W_M2_SR).abs() / JENSEN_MILKY_WAY_W_M2_SR;
@@ -267,7 +271,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     let trans = TransmittanceLut::build(&atm);
     let t_5 = trans.sample(&atm, DEFAULT_OBSERVER_HEIGHT_M, dir_5[2]);
 
-    renderer.world_parts().1.lock().unwrap().daylight.sun_direction = [0.0, -0.9, -0.435];
+    renderer.world_parts().1.lock().unwrap().daylight.sun_direction = [0.0, 0.0, -1.0];
     renderer.sky_gpu().lock().unwrap().sky = Sky {
         mode: SkyMode::Atmosphere,
         atmosphere: atm,
@@ -281,6 +285,7 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_5, None)).unwrap();
     let rgb_5_atmo = target.read_hdr_resolved_rgb(&gpu).unwrap().unwrap()[128 * 256 + 128];
 
+    renderer.world_parts().1.lock().unwrap().daylight.sun_direction = [0.0, 0.0, 1.0];
     renderer.sky_gpu().lock().unwrap().sky.mode = SkyMode::Analytic;
     renderer.sky_gpu().lock().unwrap().sky.analytic = zero_analytic_sky().analytic;
     renderer.draw_complete(&gpu, &target, make_frame(&scene, &view_5, None)).unwrap();
@@ -301,11 +306,12 @@ fn gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls() {
 
 #[test]
 fn gpu_mw3_no_star_doubling_and_with_catalogue_stars_control() {
+    const MW3_SIZE: [u32; 2] = [513, 513];
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let scene = empty_sky_scene();
     let renderer = Renderer::new(&gpu);
     renderer.set_post_caps(PostCaps::uncapped());
-    let target = PaneTarget::new(&gpu, TEST_SIZE);
+    let target = PaneTarget::new(&gpu, MW3_SIZE);
 
     // Point directly at Vega (`HR 7001`, V = 0.03) in the July Beecroft sky (near the Milky Way).
     let clock = SkyClock::new(Site::BEECROFT, JulianDate::from_utc(2026, 7, 15, 23, 0, 0.0));
@@ -315,8 +321,8 @@ fn gpu_mw3_no_star_doubling_and_with_catalogue_stars_control() {
     let view =
         hdr_sky_view(0.03, (-vd.y).atan2(-vd.x).to_degrees(), (-vd.z).clamp(-1.0, 1.0).asin().to_degrees());
     let cam = Camera::new(&view, 1.0);
-    let sky_cam = SkyCamera::of(&cam, TEST_SIZE, DEFAULT_OBSERVER_HEIGHT_M);
-    let omega_px = pixel_solid_angle_sr(&sky_cam, 128, 128);
+    let sky_cam = SkyCamera::of(&cam, MW3_SIZE, DEFAULT_OBSERVER_HEIGHT_M);
+    let omega_px = pixel_solid_angle_sr(&sky_cam, 256, 256);
     let exp_scale = 1.0e5_f32;
 
     // Also test a `V = 3.0` star placed near the Galactic Centre at full moonless night pre-exposure.
@@ -394,9 +400,9 @@ fn gpu_mw3_no_star_doubling_and_with_catalogue_stars_control() {
     let ctrl_slice = res_ctrl.as_slice();
     let both_slice = res_both.as_slice();
     let ctrl_box_flux: f64 =
-        (125..=131).flat_map(|y| (125..=131).map(move |x| luma_f64(ctrl_slice[y * 256 + x]))).sum();
+        (253..=259).flat_map(|y| (253..=259).map(move |x| luma_f64(ctrl_slice[y * 513 + x]))).sum();
     let clean_box_flux: f64 =
-        (125..=131).flat_map(|y| (125..=131).map(move |x| luma_f64(both_slice[y * 256 + x]))).sum();
+        (253..=259).flat_map(|y| (253..=259).map(move |x| luma_f64(both_slice[y * 513 + x]))).sum();
     let double_ratio = ctrl_box_flux / clean_box_flux;
     assert!(
         double_ratio >= 1.8,

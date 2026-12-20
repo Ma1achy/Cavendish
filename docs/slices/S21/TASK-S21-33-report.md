@@ -18,26 +18,34 @@ Branch `task/TASK-S21-33`. Brief: `plan/tasks.yaml` TASK-S21-33; `docs/research/
 
 ## 2. What was built
 
-- **Deterministic galactic-coordinate Milky Way generator & astrometry (`crates/cav-core/src/sky/milky_way.rs`, `crates/cav-core/src/sky/night.rs`, `crates/cav-core/src/photometry/chain.rs`, re-exported from `crates/cav-core/src/sky.rs`):**
+- **Deterministic galactic-coordinate Milky Way generator & astrometry (`crates/cav-core/src/sky/milky_way.rs`, `crates/cav-core/src/sky/milky_way_native.rs`, `crates/cav-core/src/sky/milky_way_web.rs`, `crates/cav-core/src/sky/night.rs`, `crates/cav-core/src/photometry/chain.rs`, re-exported from `crates/cav-core/src/sky.rs`):**
   - Implemented an original (CC0) deterministic galactic-coordinate `(l, b)` surface-brightness model combining a triaxial galactic bulge, thin/thick stellar disk with Cygnus/Scutum/Carina star-cloud modulation, Great Rift interstellar dust extinction with selective reddening, Large and Small Magellanic Clouds, and an isotropic high-latitude faint-star/extragalactic floor—with discrete BSC5 catalogue stars (`V <= 6.0`) excluded.
-  - Added `MilkyWayRung::{Desktop, Web, Custom}` (`4096 × 2048` `Rgba16Float` = `67 108 864 B` = `64.0 MiB` default on native; `1024 × 512` `Rgba16Float` = `4 194 304 B` = `4.0 MiB` default on `wasm32`) and `MilkyWayControl::{None, Unscaled, WithCatalogueStars, Unrotated}`.
+  - Added `MilkyWayRung::{Desktop, Web, Custom}` (`4096 × 2048` `Rgba16Float` = `67 108 864 B` = `64.0 MiB` default on native via `milky_way_native.rs`; `1024 × 512` `Rgba16Float` = `4 194 304 B` = `4.0 MiB` default on `wasm32` via `milky_way_web.rs`, respecting `xtask::web::seams::only_the_seams_name_the_target`) and `MilkyWayControl::{None, Unscaled, WithCatalogueStars, Unrotated}`.
   - Calibrated the solid-angle-weighted spherical mean photopic radiance to Jensen (2001) §6 (`JENSEN_MILKY_WAY_W_M2_SR = 3.0 × 10⁻⁸ + 1.0 × 10⁻⁸ = 4.0 × 10⁻⁸ W/(m²·sr)` at `234.0 lm/W`), storing texel-normalised `Rgba16Float` values via shared `cav_core::photometry::chain::f16_to_bits` (reused in `crates/cav-render/src/bloom.rs`) with `TARGET_TEXEL_MEAN_F16 = 5.0 × 10⁻⁵` so diffuse dark rifts stay in IEEE binary16 normal/high-precision range while retaining headroom below `F16_MAX` (`65 504`) for the `WithCatalogueStars` control.
   - Implemented exact IAU 1958 / J2000 ICRS-to-galactic transformation (`RA_NGP = 192.85948°`, `Dec_NGP = +27.12825°`, `l_NCP = 122.93192°`) composed with `star_icrs_to_local_matrix(clock)` (`local_to_galactic_matrix`) so the Milky Way rotates in lockstep with catalogue stars across precession, GMST, and geodetic site orientation.
   - Added `NightSky::broadband_zodiacal_only_unit_whites` so when `milky_way.enabled == true`, `NightSky` suppresses its isotropic `integrated_starlight + galactic_light` budget (`4.0 × 10⁻⁸ W/(m²·sr)`) and avoids double-counting the galactic background.
-- **Milky Way sky-pass shader & lazy GPU resources (`crates/cav-render/src/sky_milky_way.wgsl`, `crates/cav-render/src/sky.wgsl`, `crates/cav-render/src/sky.rs`, `crates/cav-render/src/renderer.rs`, `xtask/src/web.rs`):**
-  - Added `@group(2)` (`MilkyWayUniform` `64 B` + `milky_way_tex: texture_2d<f32>`) to `SkyPipelines` with a tiny `MilkyWaySkyDummy` (`64 B` uniform + `1 × 1` `Rgba16Float` = `8 B` texture) when disabled.
+- **Milky Way sky-pass shader & lazy GPU resources (`crates/cav-render/src/sky_milky_way.wgsl`, `crates/cav-render/src/sky.wgsl`, `crates/cav-render/src/sky.rs`, `crates/cav-render/src/hdr.rs`, `crates/cav-render/src/renderer.rs`, `xtask/src/web.rs`):**
+  - Added `@group(2)` (`MilkyWayUniform` `64 B` + `milky_way_tex: texture_2d<f32>`) to `SkyPipelines` and `SkyDiscSplatPipelines` (`fs_sky_disc_readd` -> `sample_sky_only`), backed by a tiny `MilkyWaySkyDummy` (`64 B` uniform + `1 × 1` `Rgba16Float` = `8 B` texture) when disabled.
   - Sampled via wrapped-longitude / clamped-latitude bilinear `textureLoad` in `sky_milky_way.wgsl` (zero `textureSample`, zero `"glow"` identifiers), attenuated by `TransmittanceLut` (`sample_transmittance_lut_raw`), pre-exposed by `exposure_scale`, evaluated only on atmosphere-exiting rays (`lat >= lat_horiz`), and gated by `night_on` under `HandoverControl::HardSwitchMinus18`.
   - Kept `Sky::default().milky_way.enabled == false` for bare-sky parity tests and `0 B` lazy allocation until `frame.draw_sky && self.sky.milky_way.enabled`, while `Renderer::draw_with_world_route` enables `sg.sky.milky_way.enabled = true` whenever `LookSpec::solar` (`--tod`) is active.
   - Registered `sky_milky_way.wgsl` in `xtask/src/web.rs` `WGSL_MODULES` (`"sky"`, `"sky_disc_splat"`, `"sky_stars"`).
 
-## 3. CPU results (`fmt`, `clippy`, `wasm32`, `nextest`, `--no-run`)
+## 3. CPU and GPU verification results (GTX 1660 SUPER)
 
-All checks ran via `cargo-s25.ps1` after the final code edit:
+All checks ran via `cargo-s25.ps1`:
 - `cargo fmt --all -- --check`: **passed**
 - `cargo clippy -p cav-core -p cav-render -p cav-sim --all-targets -- -D warnings`: **passed** (`0` warnings)
 - `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features --lib --bins`: **passed**
-- `cargo test --no-run -p cav-render --test gpu_milky_way --test gpu_stars --test gpu_twilight_and_night_sky --test gpu_day_sweep`: **compiled cleanly**
-- `cargo nextest run -p cav-core -p cav-render -p cav-sim -E 'not test(/gpu_/) and not test(/slow_/)'`: **`1 455 / 1 455` passed** (`262` skipped), including `wgsl_grammar`, `cav_core::sky::tests::mw1_mw2_mw3_mw4_milky_way_map_calibration_orientation_and_controls`, and `cav_render::sky::tests::mw_milky_way_wgsl_validates_with_naga_and_cpu_twin_passes`.
+- `cargo nextest run -p xtask -E 'test(only_the_seams_name_the_target)'`: **passed**
+- `cargo nextest run -p cav-core -p cav-render -p cav-sim -E 'not test(/gpu_/) and not test(/slow_/)'`: **passed**, including `wgsl_grammar`, `cav_core::sky::tests::mw1_mw2_mw3_mw4_milky_way_map_calibration_orientation_and_controls`, and `cav_render::sky::tests::mw_milky_way_wgsl_validates_with_naga_and_cpu_twin_passes`.
+- `cargo nextest run -p cav-render --test gpu_milky_way --test gpu_stars --test gpu_twilight_and_night_sky -j 1`: **`7 / 7` passed** (`0` skipped) on GTX 1660 SUPER:
+  - `gpu_mw1_mw6_data_look_zero_vram_solar_and_memory_ledger`: **passed**
+  - `gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls`: **passed**
+  - `gpu_mw3_no_star_doubling_and_with_catalogue_stars_control`: **passed**
+  - `gpu_st4_st5_star_splat_flux_pan_flicker_extinction_and_controls`: **passed**
+  - `gpu_st6_catalogue_dusk_night_solar_and_data_look_zero_vram`: **passed**
+  - `gpu_tw1_tw3_twilight_luts_earth_shadow_moon_and_night_sky_parity`: **passed**
+  - `gpu_tw5_data_look_zero_vram_invariance_and_memory_ledger`: **passed**
 
 Measured CPU telemetry (`cargo test -p cav-core sky::tests::mw -- --nocapture` and `cav-render`):
 
@@ -55,7 +63,7 @@ Per orchestrator rules, `xtask/floors.txt` and `plan/tasks.yaml` were left untou
 - **CPU / quick tier (`+2`):**
   - `cav_core::sky::tests::mw1_mw2_mw3_mw4_milky_way_map_calibration_orientation_and_controls`
   - `cav_render::sky::tests::mw_milky_way_wgsl_validates_with_naga_and_cpu_twin_passes`
-- **GPU tier (`+3`, compiled with `--no-run` for coordinator execution):**
+- **GPU tier (`+3`):**
   - `gpu_mw2_mw4_mw5_milky_way_mean_orientation_extinction_and_controls`
   - `gpu_mw3_no_star_doubling_and_with_catalogue_stars_control`
   - `gpu_mw1_mw6_data_look_zero_vram_solar_and_memory_ledger`
@@ -64,16 +72,18 @@ Per orchestrator rules, `xtask/floors.txt` and `plan/tasks.yaml` were left untou
 
 - Created:
   - `crates/cav-core/src/sky/milky_way.rs`
+  - `crates/cav-core/src/sky/milky_way_native.rs`
+  - `crates/cav-core/src/sky/milky_way_web.rs`
   - `crates/cav-render/src/sky_milky_way.wgsl`
   - `crates/cav-render/tests/gpu_milky_way.rs`
   - `docs/slices/S21/TASK-S21-33-report.md` (§1 pre-registered at `20e96ff9`)
 - Modified:
   - `crates/cav-core/src/photometry/chain.rs`, `crates/cav-core/src/sky.rs`, `crates/cav-core/src/sky/night.rs`, `crates/cav-core/src/sky/tests.rs`
-  - `crates/cav-render/src/bloom.rs`, `crates/cav-render/src/sky.rs`, `crates/cav-render/src/sky.wgsl`, `crates/cav-render/src/renderer.rs`
+  - `crates/cav-render/src/bloom.rs`, `crates/cav-render/src/hdr.rs`, `crates/cav-render/src/sky.rs`, `crates/cav-render/src/sky.wgsl`, `crates/cav-render/src/renderer.rs`
   - `xtask/src/web.rs`
 
-## 6. Coordinator GPU test command (GTX 1660 SUPER)
+## 6. Verification command log
 
 ```powershell
-powershell -NoProfile -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-33 -Cmd "cargo test -p cav-render --test gpu_milky_way --test gpu_stars --test gpu_twilight_and_night_sky --test gpu_day_sweep --test gpu_memory_ledger -- --nocapture"
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\src\Cavendish-orch\cargo-s25.ps1 -Worktree C:\src\Cavendish-orch\wt\TASK-S21-33 -Cmd "cargo nextest run -p cav-render --test gpu_milky_way --test gpu_stars --test gpu_twilight_and_night_sky -j 1"
 ```
