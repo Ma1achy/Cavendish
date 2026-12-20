@@ -110,12 +110,6 @@ fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
     var m3 = vec3<f32>(0.0);
     var m4 = vec3<f32>(0.0);
     var m5 = vec3<f32>(0.0);
-    var p0 = vec3<f32>(0.0);
-    var p1 = vec3<f32>(0.0);
-    var p2 = vec3<f32>(0.0);
-    var p3 = vec3<f32>(0.0);
-    var p4 = vec3<f32>(0.0);
-    var p5 = vec3<f32>(0.0);
     var kept = 0.0;
 
     for (var i = 0u; i < 8u; i = i + 1u) {
@@ -125,19 +119,12 @@ fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
         let m = (c0 + o) & vec3<i32>(63);
 
         let v0 = light_texel(level, vec3<i32>(m.x, m.y, m.z));
-        let v1 = light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z));
-        let v2 = light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z));
-        let v3 = light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z));
-        let v4 = light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z));
-        let v5 = light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z));
-
-        p0 = p0 + w * v0.rgb;
-        p1 = p1 + w * v1.rgb;
-        p2 = p2 + w * v2.rgb;
-        p3 = p3 + w * v3.rgb;
-        p4 = p4 + w * v4.rgb;
-        p5 = p5 + w * v5.rgb;
         if v0.a < 0.5 {
+            let v1 = light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z));
+            let v2 = light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z));
+            let v3 = light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z));
+            let v4 = light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z));
+            let v5 = light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z));
             m0 = m0 + w * v0.rgb;
             m1 = m1 + w * v1.rgb;
             m2 = m2 + w * v2.rgb;
@@ -148,14 +135,34 @@ fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
         }
     }
 
-    let use_mask = kept > 1.0e-4;
-    let inv_kept = select(1.0, 1.0 / max(kept, 1.0e-4), use_mask);
-    let f0 = select(p0, m0 * inv_kept, use_mask);
-    let f1 = select(p1, m1 * inv_kept, use_mask);
-    let f2 = select(p2, m2 * inv_kept, use_mask);
-    let f3 = select(p3, m3 * inv_kept, use_mask);
-    let f4 = select(p4, m4 * inv_kept, use_mask);
-    let f5 = select(p5, m5 * inv_kept, use_mask);
+    var f0 = vec3<f32>(0.0);
+    var f1 = vec3<f32>(0.0);
+    var f2 = vec3<f32>(0.0);
+    var f3 = vec3<f32>(0.0);
+    var f4 = vec3<f32>(0.0);
+    var f5 = vec3<f32>(0.0);
+    if kept > 1.0e-4 {
+        let inv_kept = 1.0 / kept;
+        f0 = m0 * inv_kept;
+        f1 = m1 * inv_kept;
+        f2 = m2 * inv_kept;
+        f3 = m3 * inv_kept;
+        f4 = m4 * inv_kept;
+        f5 = m5 * inv_kept;
+    } else {
+        for (var i = 0u; i < 8u; i = i + 1u) {
+            let o = vec3<i32>(i32(i & 1u), i32((i >> 1u) & 1u), i32((i >> 2u) & 1u));
+            let w3 = mix(vec3<f32>(1.0) - t, t, vec3<f32>(o));
+            let w = w3.x * w3.y * w3.z;
+            let m = (c0 + o) & vec3<i32>(63);
+            f0 = f0 + w * light_texel(level, vec3<i32>(m.x, m.y, m.z)).rgb;
+            f1 = f1 + w * light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z)).rgb;
+            f2 = f2 + w * light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z)).rgb;
+            f3 = f3 + w * light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z)).rgb;
+            f4 = f4 + w * light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z)).rgb;
+            f5 = f5 + w * light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z)).rgb;
+        }
+    }
 
     let ax = max(f0 + f1, vec3<f32>(0.0));
     let ay = max(f2 + f3, vec3<f32>(0.0));
@@ -256,6 +263,10 @@ fn fs_haze_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let control = haze.counts.z;
     let use_cores = (control != 1u) && (r_core > 0.0) && (n_cores > 0u);
 
+    var hit_ta: array<f32, 16>;
+    var hit_tb: array<f32, 16>;
+    var hit_n = 0u;
+    var hit_overflow = false;
     var core_acc = vec3<f32>(0.0);
     if use_cores {
         for (var k = 0u; k < n_cores; k = k + 1u) {
@@ -271,6 +282,13 @@ fn fs_haze_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
             let tb = min(t_max, tc + half_chord);
             if tb <= ta {
                 continue;
+            }
+            if hit_n < 16u {
+                hit_ta[hit_n] = ta;
+                hit_tb[hit_n] = tb;
+                hit_n = hit_n + 1u;
+            } else {
+                hit_overflow = true;
             }
             let eps = max(core.pos_eps.w, 1.0e-3);
             let p_mid = ro + (0.5 * (ta + tb)) * rd;
@@ -308,42 +326,51 @@ fn fs_haze_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     var vol_acc = vec3<f32>(0.0);
-    let inv_steps = 1.0 / f32(steps);
-    for (var i = 0u; i < steps; i = i + 1u) {
-        let u0 = f32(i) * inv_steps;
-        let u1 = f32(i + 1u) * inv_steps;
-        let t0 = t_max * (alpha * u0 + (1.0 - alpha) * u0 * u0);
-        let t1 = t_max * (alpha * u1 + (1.0 - alpha) * u1 * u1);
-        let dt = t1 - t0;
-        var tm = 0.5 * (t0 + t1);
-        if control == 2u {
-            let seed = u32(hx) * 31u + u32(hy) * 131u + i * 977u + haze.counts.w * 7919u;
-            let jitter = haze_hash_unit(seed) - 0.5;
-            tm = clamp(tm + jitter * dt, 0.0, t_max);
-        }
-        var keep = 1.0;
-        if use_cores && dt > 1.0e-6 {
-            for (var k = 0u; k < n_cores; k = k + 1u) {
-                let core = cores[k];
-                let delta = core.pos_eps.xyz - ro;
-                let tc = dot(delta, rd);
-                let h2 = max(dot(delta, delta) - tc * tc, 0.0);
-                if h2 >= r_core2 {
-                    continue;
-                }
-                let half_chord = sqrt(r_core2 - h2);
-                let ta = max(0.0, tc - half_chord);
-                let tb = min(t_max, tc + half_chord);
-                if tb <= ta {
-                    continue;
-                }
-                let overlap = max(0.0, min(t1, tb) - max(t0, ta)) / dt;
-                keep = min(keep, 1.0 - overlap);
+    if light.on.x != 0u {
+        let inv_steps = 1.0 / f32(steps);
+        for (var i = 0u; i < steps; i = i + 1u) {
+            let u0 = f32(i) * inv_steps;
+            let u1 = f32(i + 1u) * inv_steps;
+            let t0 = t_max * (alpha * u0 + (1.0 - alpha) * u0 * u0);
+            let t1 = t_max * (alpha * u1 + (1.0 - alpha) * u1 * u1);
+            let dt = t1 - t0;
+            var tm = 0.5 * (t0 + t1);
+            if control == 2u {
+                let seed = u32(hx) * 31u + u32(hy) * 131u + i * 977u + haze.counts.w * 7919u;
+                let jitter = haze_hash_unit(seed) - 0.5;
+                tm = clamp(tm + jitter * dt, 0.0, t_max);
             }
-        }
-        if keep > 0.0 {
-            let pos = ro + tm * rd;
-            vol_acc = vol_acc + haze_irradiance(pos) * (keep * dt);
+            var keep = 1.0;
+            if use_cores && dt > 1.0e-6 {
+                if !hit_overflow {
+                    for (var k = 0u; k < hit_n; k = k + 1u) {
+                        let overlap = max(0.0, min(t1, hit_tb[k]) - max(t0, hit_ta[k])) / dt;
+                        keep = min(keep, 1.0 - overlap);
+                    }
+                } else {
+                    for (var k = 0u; k < n_cores; k = k + 1u) {
+                        let core = cores[k];
+                        let delta = core.pos_eps.xyz - ro;
+                        let tc = dot(delta, rd);
+                        let h2 = max(dot(delta, delta) - tc * tc, 0.0);
+                        if h2 >= r_core2 {
+                            continue;
+                        }
+                        let half_chord = sqrt(r_core2 - h2);
+                        let ta = max(0.0, tc - half_chord);
+                        let tb = min(t_max, tc + half_chord);
+                        if tb <= ta {
+                            continue;
+                        }
+                        let overlap = max(0.0, min(t1, tb) - max(t0, ta)) / dt;
+                        keep = min(keep, 1.0 - overlap);
+                    }
+                }
+            }
+            if keep > 0.0 {
+                let pos = ro + tm * rd;
+                vol_acc = vol_acc + haze_irradiance(pos) * (keep * dt);
+            }
         }
     }
 

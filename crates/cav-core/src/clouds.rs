@@ -1749,6 +1749,63 @@ impl CloudC2Cpu {
         exposure_scale: f32,
         control: CloudControl,
     ) -> Self {
+        Self::build_inner(
+            spec,
+            wind,
+            atm,
+            time,
+            camera_world_xy,
+            observer_height_m,
+            sun_direction,
+            exposure_scale,
+            control,
+            true,
+        )
+    }
+
+    /// Builds only the scalar/uniform layout fields of [`CloudC2Cpu`] (leaving `shape_128`,
+    /// `erosion_32`, and `weather_256` empty) for the GPU renderer, which uploads those tables
+    /// separately only when their cache keys change.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build_layout(
+        spec: &CloudSpec,
+        wind: &CloudWindProfile,
+        atm: &Atmosphere,
+        time: Time,
+        camera_world_xy: [f64; 2],
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        exposure_scale: f32,
+        control: CloudControl,
+    ) -> Self {
+        Self::build_inner(
+            spec,
+            wind,
+            atm,
+            time,
+            camera_world_xy,
+            observer_height_m,
+            sun_direction,
+            exposure_scale,
+            control,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        spec: &CloudSpec,
+        wind: &CloudWindProfile,
+        atm: &Atmosphere,
+        time: Time,
+        camera_world_xy: [f64; 2],
+        observer_height_m: f32,
+        sun_direction: [f32; 3],
+        exposure_scale: f32,
+        control: CloudControl,
+        include_tables: bool,
+    ) -> Self {
         let len = (sun_direction[0] * sun_direction[0]
             + sun_direction[1] * sun_direction[1]
             + sun_direction[2] * sun_direction[2])
@@ -1875,9 +1932,17 @@ impl CloudC2Cpu {
             wrenninge,
             powder_strength: spec.cloud_type.powder_strength(),
             binary_pop_control: control == CloudControl::BinaryVoxelPop,
-            shape_128: if enabled { canonical_shape_noise_128() } else { Arc::new(Vec::new()) },
-            erosion_32: if enabled { canonical_erosion_noise_32() } else { Arc::new(Vec::new()) },
-            weather_256: if enabled { build_weather_map(spec) } else { Vec::new() },
+            shape_128: if enabled && include_tables {
+                canonical_shape_noise_128()
+            } else {
+                Arc::new(Vec::new())
+            },
+            erosion_32: if enabled && include_tables {
+                canonical_erosion_noise_32()
+            } else {
+                Arc::new(Vec::new())
+            },
+            weather_256: if enabled && include_tables { build_weather_map(spec) } else { Vec::new() },
         }
     }
 
@@ -3980,5 +4045,48 @@ mod tests {
             max_iz - min_iz >= 2,
             "cumulus base vertical relief must span >= 2 voxel layers (min={min_iz}, max={max_iz})"
         );
+    }
+
+    #[test]
+    fn c2_build_layout_matches_full_build_fields_without_tables() {
+        let spec = CloudSpec::fair_weather_cumulus();
+        let wind = CloudWindProfile::calm();
+        let atm = Atmosphere::clear_50km();
+        let t = Time::from_seconds(12.5);
+        let full = CloudC2Cpu::build(
+            &spec,
+            &wind,
+            &atm,
+            t,
+            [42.0, -17.0],
+            25.0,
+            sun_at(32.0, 140.0),
+            1.35,
+            CloudControl::None,
+        );
+        let layout = CloudC2Cpu::build_layout(
+            &spec,
+            &wind,
+            &atm,
+            t,
+            [42.0, -17.0],
+            25.0,
+            sun_at(32.0, 140.0),
+            1.35,
+            CloudControl::None,
+        );
+        assert!(layout.shape_128.is_empty());
+        assert!(layout.erosion_32.is_empty());
+        assert!(layout.weather_256.is_empty());
+        assert_eq!(layout.voxel_pitch_m, full.voxel_pitch_m);
+        assert_eq!(layout.base_altitude_m, full.base_altitude_m);
+        assert_eq!(layout.thickness_m, full.thickness_m);
+        assert_eq!(layout.ground_radius_m, full.ground_radius_m);
+        assert_eq!(layout.domain_size_m, full.domain_size_m);
+        assert_eq!(layout.origin_wrapped_uv, full.origin_wrapped_uv);
+        assert_eq!(layout.boil_params, full.boil_params);
+        assert_eq!(layout.sun_irradiance_cloud, full.sun_irradiance_cloud);
+        assert_eq!(layout.dual_phase, full.dual_phase);
+        assert_eq!(layout.extinction_per_m, full.extinction_per_m);
     }
 }

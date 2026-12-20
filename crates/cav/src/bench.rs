@@ -248,14 +248,13 @@ pub fn flythrough_with_options(
     // The start: everything the first camera and the towers want, made at once (a load).
     let place = |engine: &mut Engine, s: f64| -> Result<(), String> {
         let (target, yaw, pitch, distance) = path(s, scale);
-        for command in [
-            ViewCommand::Pan { pane: 0, target },
-            ViewCommand::Orbit { pane: 0, yaw, pitch },
-            ViewCommand::Zoom { pane: 0, distance },
-        ] {
-            engine.apply(Command::View(command)).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        engine
+            .apply_batch([
+                Command::View(ViewCommand::Pan { pane: 0, target }),
+                Command::View(ViewCommand::Orbit { pane: 0, yaw, pitch }),
+                Command::View(ViewCommand::Zoom { pane: 0, distance }),
+            ])
+            .map_err(|e| e.to_string())
     };
     place(&mut engine, 0.0)?;
     let started = Instant::now();

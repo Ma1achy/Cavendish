@@ -1163,6 +1163,8 @@ impl LightVolume {
     /// `encoder`. `solid(level, cell)` says whether the cell's centre is inside matter (its
     /// texel's alpha). Call [`Self::submitted`] after the encoder is submitted. Returns the fills
     /// made.
+    /// Plans fills for `eye` under `budget` and records the compute pass into `encoder` if any
+    /// fills are pending. Returns the planned fills (empty when up to date).
     pub fn update(
         &mut self,
         gpu: &Gpu,
@@ -1176,6 +1178,30 @@ impl LightVolume {
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
         self.fill(gpu, encoder, &fills, solid);
+        fills
+    }
+
+    /// Like [`Self::update`], but allocates and submits a `wgpu::CommandEncoder` only when
+    /// `clipmap.plan` produces non-empty fills, skipping encoder churn on steady idle frames.
+    pub fn update_lazy(
+        &mut self,
+        gpu: &Gpu,
+        eye: [f64; 3],
+        budget: u64,
+        solid: &dyn Fn(usize, [i64; 3]) -> bool,
+    ) -> Vec<Fill> {
+        self.harvest(gpu);
+        let allowed =
+            if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
+        let fills = self.clipmap.plan(eye, allowed);
+        if !fills.is_empty() {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("auto light volume frame"),
+            });
+            self.fill(gpu, &mut encoder, &fills, solid);
+            gpu.queue.submit([encoder.finish()]);
+            self.submitted();
+        }
         fills
     }
 
