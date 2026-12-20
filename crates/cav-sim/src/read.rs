@@ -732,8 +732,13 @@ pub struct Contribution {
     pub gradiometer: Vec<f64>,
     /// The largest quadrature estimate of any shot, radians.
     pub estimate: f64,
-    /// The same for each tower on its own, radians, in the towers' order.
+    /// The same for each tower on its own, radians, in the towers' order (includes any unread
+    /// visual-sway ledger bound for this source).
     pub estimates: Vec<f64>,
+    /// Per-tower non-sway quadrature/world error estimate before adding `sway` (`estimates[at] =
+    /// non_sway_estimates[at] + sway[at]`), so [`Signal::add_in`] combines sources without
+    /// floating-point subtraction.
+    pub non_sway_estimates: Vec<f64>,
     /// Whether every shot's read settled to the tolerance and read all of the source's matter.
     /// When false, `estimate` is not a bound on the error: it is how far the worst read was from
     /// settling, or (with [`Self::truncated`]) the quadrature's error on part of the matter only.
@@ -776,7 +781,8 @@ impl Contribution {
         (self.lower.capacity()
             + self.upper.capacity()
             + self.gradiometer.capacity()
-            + self.estimates.capacity())
+            + self.estimates.capacity()
+            + self.non_sway_estimates.capacity())
             * size_of::<f64>()
             + world_bytes
             + sway_bytes
@@ -1122,6 +1128,7 @@ fn contribution_with(
         gradiometer: Vec::with_capacity(count),
         estimate: 0.0,
         estimates: vec![0.0; towers.len()],
+        non_sway_estimates: vec![0.0; towers.len()],
         settled: true,
         truncated: None,
         world: None,
@@ -1354,6 +1361,7 @@ fn contribution_with(
                 for (_, found) in results.iter().filter(|(index, _)| meta[*index] == at) {
                     out.estimate = out.estimate.max(found.estimate);
                     out.estimates[at] = out.estimates[at].max(found.estimate);
+                    out.non_sway_estimates[at] = out.non_sway_estimates[at].max(found.estimate);
                     inside = inside.or(found.inside);
                     unsettled = unsettled.or(found.unsettled);
                 }
@@ -1465,6 +1473,7 @@ fn world_contribution(
         // The local expansion's audit (radians) joins the ledger in the estimate.
         let estimate = read.audited.estimate.unwrap_or(0.0) + ledger + read.local.audit;
         out.estimates[at] = estimate;
+        out.non_sway_estimates[at] = estimate;
         out.estimate = out.estimate.max(estimate);
         if !read.audited.settled {
             out.settled = false;
@@ -2102,13 +2111,8 @@ impl Signal {
             }
         }
         for (at, own) in self.estimates.iter_mut().enumerate() {
-            let part_sway =
-                contribution.sway.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
-            let part_other = if part_sway > 0.0 {
-                (contribution.estimates[at] - part_sway).max(0.0)
-            } else {
-                contribution.estimates[at]
-            };
+            let part_other =
+                contribution.non_sway_estimates.get(at).copied().unwrap_or(contribution.estimates[at]);
             self.non_sway_estimates[at] = self.non_sway_estimates[at].max(part_other);
             let total_sway = self.sway.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
             *own = if total_sway > 0.0 {
@@ -2347,6 +2351,27 @@ impl Signal {
         &all[self.starts[tower]..self.starts[tower + 1]]
     }
 }
+fn push_sway_overflow_warnings(total: &mut Signal, towers: &[crate::spec::TowerSpec]) {
+    let Some(sway) = &total.sway else { return };
+    if sway.within_tolerance() {
+        return;
+    }
+    let tau = sway.tolerance;
+    for (at, (tower, entry)) in towers.iter().zip(&sway.towers).enumerate() {
+        if !entry.ledger.is_finite() || !tau.is_finite() || entry.ledger > tau {
+            total.warnings.push(Warning::about(
+                at,
+                format!(
+                    "visual sway at {}: unread bounds sum to {:.1e} rad, {:.1e} over τ ({tau:.0e} rad)",
+                    tower.label,
+                    entry.ledger,
+                    entry.ledger - tau
+                ),
+            ));
+        }
+    }
+}
+
 /// The scene's signal, computed here and now: every source's contribution, summed in the order
 /// of [`sources`].
 ///
@@ -2395,6 +2420,7 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     }
     total.inject(spec);
     total.put_noise_of(spec)?;
+    push_sway_overflow_warnings(&mut total, &spec.array.towers);
     // Every channel of the summed signal must also be finite (except the two interferometers' own
     // +∞ over a half-space floor), and no estimate may be NaN or negative.
     for (name, values) in [
@@ -2486,6 +2512,7 @@ pub fn reading_in(
         total.add_for(spec, source, &contribution_in(store, spec, source, &shot, cancelled)?);
     }
     total.inject(spec);
+    push_sway_overflow_warnings(&mut total, &spec.array.towers);
     let towers = (0..total.towers)
         .map(|t| Phases { lower: total.lower[t], upper: total.upper[t], gradiometer: total.gradiometer[t] })
         .collect();

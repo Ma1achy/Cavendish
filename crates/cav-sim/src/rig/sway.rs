@@ -1547,6 +1547,15 @@ impl CompiledSway {
     /// Includes both the steady mean-lean static displacement from rest and every gust harmonic's
     /// complex amplitude projected onto the tower's active `(e_r, e_z)` meridian plane (crosswind
     /// motion scores exact `0.0`).
+    ///
+    /// **Point-bone & linearisation assumption:** treats each bone `i`'s total mass `bone_masses[i]`
+    /// as concentrated at its rest centre `bones[i].centre` and linearises joint swing angles
+    /// `(θ_u, θ_v)` at the rest pose (`Gait::Still`) rather than integrating voxel extents or
+    /// second-order finite rotations. Voxel-extent and finite-angle deviations remain well within
+    /// the empirically verified `[1.34, 3.22]` bracketing margin of `sway.md` §1.
+    ///
+    /// # Panics
+    /// When `bones.len() != self.bone_count` or `bone_masses.len() != self.bone_count`.
     pub(crate) fn projected_samples(
         &self,
         bones: &[BoneSpec],
@@ -1555,10 +1564,12 @@ impl CompiledSway {
         body_pose: Pose,
         tower: Vec3,
     ) -> Vec<(Vec3, f64, f64)> {
+        assert_eq!(bones.len(), self.bone_count, "bone slice length must match compiled bone_count");
+        assert_eq!(bone_masses.len(), self.bone_count, "bone_masses length must match compiled bone_count");
         if !self.has_any_deflection {
             return Vec::new();
         }
-        let n = self.bone_count.min(bones.len()).min(bone_masses.len());
+        let n = self.bone_count;
         let u_len = if self.u_cos_turns.is_empty() { 0 } else { self.wind.u_harmonics().len() };
         let v_len = if self.v_cos_turns.is_empty() { 0 } else { self.wind.v_harmonics().len() };
 

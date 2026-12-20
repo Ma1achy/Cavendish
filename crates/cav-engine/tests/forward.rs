@@ -1870,6 +1870,7 @@ fn sway_ledger_is_carried_over_wire_and_reported_in_replies_and_text() {
     };
     let direct = read::contribution(&scene, read::SourceId::Body(0), &shots, &|| false).unwrap();
     assert_eq!(contrib.sway, direct.sway);
+    assert_eq!(contrib.non_sway_estimates, direct.non_sway_estimates);
 
     let read_req =
         cav_engine::forward::wire::reading_request(&scene, cav_core::time::Time::from_seconds(2.0));
@@ -1879,13 +1880,30 @@ fn sway_ledger_is_carried_over_wire_and_reported_in_replies_and_text() {
     };
     assert_eq!(wire_reading.sway.as_ref(), Some(sway));
 
-    // Formatting check for physical sway and no-sway baseline.
+    // Formatting check for physical-only, mixed visual+physical, over-tolerance, and no-sway baseline.
     let phys = SwayLedger {
         tolerance: 1.0e-6,
         towers: vec![TowerSwayLedger { ledger: 0.0, visual_objects: 0, physical_objects: 1 }],
     };
     assert!(cav_engine::sway_text(&phys).contains("sway exact (1 physical, 0 visual)"));
     assert_eq!(cav_engine::sway_badge(&phys), "sway exact · 1 phys");
+
+    let mixed = SwayLedger {
+        tolerance: 1.0e-6,
+        towers: vec![TowerSwayLedger { ledger: 2.0e-7, visual_objects: 2, physical_objects: 1 }],
+    };
+    let mixed_badge = cav_engine::sway_badge(&mixed);
+    assert!(mixed_badge.contains("2 vis") && mixed_badge.contains("1 phys"), "{mixed_badge}");
+    assert!(mixed_badge.chars().count() <= 32, "{mixed_badge}");
+
+    let over = SwayLedger {
+        tolerance: 2.0e-7,
+        towers: vec![TowerSwayLedger { ledger: 5.0e-7, visual_objects: 2, physical_objects: 1 }],
+    };
+    let over_badge = cav_engine::sway_badge(&over);
+    assert!(over_badge.contains("over τ") && over_badge.contains("2v/1p"), "{over_badge}");
+    assert!(over_badge.chars().count() <= 32, "{over_badge}");
+    assert!(cav_engine::sway_text(&over).contains("over τ"));
 
     let point_engine = loaded(dev::point());
     let Reply::Signal(pt_reply) = point_engine

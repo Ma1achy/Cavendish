@@ -4,12 +4,16 @@
 
 use cav_core::Pose;
 use cav_core::Vec3;
-use cav_core::forward::Reader;
-use cav_core::sway::{DEFAULT_POPULATION_TOLERANCE_RAD, SwayRung};
+use cav_core::forward::{Instrument, Reader};
+use cav_core::sway::{DEFAULT_POPULATION_TOLERANCE_RAD, SwayRung, SwaySample, bound_samples};
+use cav_core::voxel::{Grid, Leaf, VoxTree, morton};
 use cav_sim::bundle::{Build, write as write_bundle};
-use cav_sim::read::{self, SwayLedger, TowerSwayLedger};
+use cav_sim::read::{self, Contribution, Signal, SwayLedger, TowerSwayLedger};
 use cav_sim::rig::{Gait, GeneratedTreeRig, SwayWindProfile, SwayWindSpec, TreeRigSpec};
-use cav_sim::{BodySpec, Motion, SceneSpec, TowerSpec, dev, promote_rig};
+use cav_sim::{
+    BodySpec, Motion, SceneSpec, SwayKind, SwayRuleSpec, TowerSpec, dev, promote_rig,
+    visual_material_sway_bound,
+};
 
 fn gentle_oak_rig(pos: [f64; 3], u_star: f64, dir: [f64; 2], lateral_scale: f64) -> GeneratedTreeRig {
     let mut tree = TreeRigSpec::sway_oak();
@@ -262,4 +266,264 @@ cav_validate::case! {
         assert!(still_sig.estimates[0] < shift, "control: rest without sway ledger fails bound");
         cav_validate::Measured::Error(shift / ledger)
     },
+}
+
+fn unit_voxel_tree(mass_density: f64) -> VoxTree {
+    let pitch = 0.5;
+    let grid =
+        Grid { origin: Vec3::new(-0.25, -0.25, -0.25), pitch, depth: 1, cells: [2, 2, 2], supersample: 1 };
+    let leaves = vec![Leaf { key: morton::encode([0, 0, 0]), level: 0, count: 1, material: 0 }];
+    VoxTree::build(grid, leaves, mass_density).unwrap()
+}
+
+fn shader_displacement_sample(
+    rule: &SwayRuleSpec,
+    pos_world: Vec3,
+    wind_dir: [f64; 2],
+    speed: f64,
+    gust: f64,
+    t: f64,
+) -> Vec3 {
+    let d_len = (wind_dir[0] * wind_dir[0] + wind_dir[1] * wind_dir[1]).sqrt();
+    let d_hat = [wind_dir[0] / d_len, wind_dir[1] / d_len];
+    let e_v = [-d_hat[1], d_hat[0]];
+    let along = pos_world.x * d_hat[0] + pos_world.y * d_hat[1];
+    let cross_p = pos_world.x * e_v[0] + pos_world.y * e_v[1];
+    let u_norm = (speed / 12.0).clamp(0.0, 2.0);
+    let smooth_wave = |turns: f64| {
+        let f = (turns + 0.5).rem_euclid(1.0);
+        let tri = (f * 2.0 - 1.0).abs();
+        (tri * tri * (3.0 - 2.0 * tri)) * 2.0 - 1.0
+    };
+    match rule.kind {
+        SwayKind::None => Vec3::ZERO,
+        SwayKind::Foliage => {
+            let xi = (pos_world.z / rule.height_scale_m.max(1.0)).clamp(0.0, 1.0);
+            let modal = 1.5 * xi * xi - 0.5 * xi * xi * xi;
+            let gust_env = 0.65
+                + 0.35
+                    * (along * rule.wavenumber_rad_per_m - t * rule.frequency_hz * std::f64::consts::TAU)
+                        .sin();
+            let scale = (0.25 + 0.75 * u_norm) * gust;
+            let bend = rule.amplitude_m * modal * gust_env * scale;
+            let px = pos_world.x * 1.73 + pos_world.y * 0.91 + pos_world.z * 1.37;
+            let py = pos_world.x * 0.83 + pos_world.y * 1.97 + pos_world.z * 1.13;
+            let pz = pos_world.x * 1.41 + pos_world.y * 1.29 + pos_world.z * 2.11;
+            let f_scale = rule.flutter_amplitude_m * scale;
+            Vec3::new(
+                d_hat[0] * bend + smooth_wave(t * rule.flutter_frequency_hz + px * 0.25) * f_scale,
+                d_hat[1] * bend + smooth_wave(t * (rule.flutter_frequency_hz * 1.13) + py * 0.25) * f_scale,
+                smooth_wave(t * (rule.flutter_frequency_hz * 0.89) + pz * 0.31) * f_scale,
+            )
+        }
+        SwayKind::Grass => {
+            let ripple = smooth_wave(
+                ((along * rule.wavenumber_rad_per_m - t * rule.frequency_hz * speed.max(0.5)) * 0.159_154_94)
+                    + cross_p * 0.11
+                    + pos_world.z * 0.05,
+            );
+            let lean = (0.45 + 0.55 * ripple) * rule.amplitude_m * u_norm * gust;
+            let cross =
+                0.15 * lean * smooth_wave(t * rule.flutter_frequency_hz + cross_p * 0.7 + along * 0.23);
+            let hx = d_hat[0] * lean + e_v[0] * cross;
+            let hy = d_hat[1] * lean + e_v[1] * cross;
+            let drop_z = -0.5 * (hx * hx + hy * hy) / rule.height_scale_m.max(0.5);
+            Vec3::new(hx, hy, drop_z)
+        }
+        SwayKind::ClothSail => {
+            let phase = along * rule.wavenumber_rad_per_m + cross_p * 0.35 + pos_world.z * 0.25;
+            let travel = (phase - t * rule.frequency_hz * speed.max(1.0)).sin();
+            let billow = rule.stiffness
+                * 0.45
+                * u_norm
+                * u_norm
+                * (0.75 + 0.25 * (phase * 0.5 - t * rule.frequency_hz * 0.7).cos());
+            let edge = (phase * 3.5 - t * rule.flutter_frequency_hz * speed.max(1.0)).sin()
+                * rule.flutter_amplitude_m;
+            let lat = (travel * rule.amplitude_m + edge) * (0.2 + 0.8 * u_norm) * gust;
+            Vec3::new(d_hat[0] * billow + e_v[0] * lat, d_hat[1] * billow + e_v[1] * lat, 0.25 * lat)
+        }
+        SwayKind::RopeCable | SwayKind::RopeHanging => {
+            let sway = smooth_wave(t * rule.frequency_hz + along * 0.05 + cross_p * 0.07);
+            let flutter = (t * rule.flutter_frequency_hz + along * 0.2 + cross_p * 0.13 + pos_world.z * 0.35)
+                .sin()
+                * rule.flutter_amplitude_m;
+            let lat = (sway * rule.amplitude_m + flutter) * u_norm * gust;
+            Vec3::new(
+                e_v[0] * lat + d_hat[0] * (rule.stiffness * 0.25 * u_norm * u_norm),
+                e_v[1] * lat + d_hat[1] * (rule.stiffness * 0.25 * u_norm * u_norm),
+                -0.15 * sway.abs() * rule.amplitude_m * u_norm,
+            )
+        }
+    }
+}
+
+#[test]
+fn visual_material_sway_bound_covers_crosswind_cloth_foliage_grass_and_ropes() {
+    let reader = Reader::new(Instrument::aion10());
+    let tower = Vec3::ZERO;
+    let body_pose = Pose::at(Vec3::new(12.0, 0.0, 6.0));
+    let tree = unit_voxel_tree(800.0);
+    let leaf_pos = body_pose.apply(tree.leaf_moments(&tree.leaves[0]).centre);
+    let leaf_mass = tree.leaf_moments(&tree.leaves[0]).mass;
+
+    let rules = [
+        SwayRuleSpec::oak_foliage(),
+        SwayRuleSpec {
+            kind: SwayKind::Grass,
+            amplitude_m: 0.20,
+            frequency_hz: 1.2,
+            flutter_frequency_hz: 2.5,
+            height_scale_m: 1.0,
+            ..SwayRuleSpec::default()
+        },
+        SwayRuleSpec {
+            kind: SwayKind::ClothSail,
+            amplitude_m: 0.35,
+            frequency_hz: 0.8,
+            stiffness: 1.5,
+            wavenumber_rad_per_m: 0.5,
+            flutter_amplitude_m: 0.05,
+            flutter_frequency_hz: 4.0,
+            ..SwayRuleSpec::default()
+        },
+        SwayRuleSpec {
+            kind: SwayKind::RopeCable,
+            amplitude_m: 0.25,
+            frequency_hz: 0.6,
+            stiffness: 0.8,
+            flutter_amplitude_m: 0.02,
+            flutter_frequency_hz: 3.0,
+            ..SwayRuleSpec::default()
+        },
+        SwayRuleSpec {
+            kind: SwayKind::RopeHanging,
+            amplitude_m: 0.30,
+            frequency_hz: 0.5,
+            stiffness: 0.9,
+            flutter_amplitude_m: 0.03,
+            flutter_frequency_hz: 2.2,
+            ..SwayRuleSpec::default()
+        },
+    ];
+
+    // Both strictly crosswind [0, 1] and along-wind [1, 0] must score > 0 and bracket shader displacement.
+    let speed = 18.0;
+    for rule in &rules {
+        for &wind_dir in &[[0.0, 1.0], [1.0, 0.0]] {
+            let bound = visual_material_sway_bound(&reader, tower, rule, &tree, body_pose, wind_dir, speed);
+            assert!(
+                bound > 0.0 && bound.is_finite(),
+                "{:?} at wind {wind_dir:?} must score strictly positive finite bound, got {bound}",
+                rule.kind
+            );
+            for &t in &[0.0, 0.37, 1.13, 2.71] {
+                for &gust in &[1.0, 2.0] {
+                    let disp = shader_displacement_sample(rule, leaf_pos, wind_dir, speed, gust, t);
+                    let exact_b = bound_samples(
+                        &reader,
+                        tower,
+                        &[SwaySample { position: leaf_pos, mass_kg: leaf_mass, amplitude: disp }],
+                    );
+                    assert!(
+                        bound + 1.0e-18 >= exact_b,
+                        "{:?} wind {wind_dir:?} t={t} gust={gust}: conservative {bound:e} < shader {exact_b:e}",
+                        rule.kind
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        visual_material_sway_bound(&reader, tower, &rules[0], &tree, body_pose, [0.0, 1.0], f64::NAN)
+            .is_nan()
+    );
+}
+
+#[test]
+fn merged_ledger_preserves_visual_tolerance_adds_without_subtraction_and_flags_overflow() {
+    // 1. Mixed Visual (tol = 1e-6) + Physical (tol = 0.0) keeps tol = 1e-6 in BOTH orders.
+    let far_pos = [85.0, 0.0, 0.0];
+    let near_pos = [12.0, 0.0, 0.0];
+    let vis_built = gentle_oak_rig(far_pos, 0.50, [1.0, 0.0], 0.0);
+    let phys_built = with_tolerance(gentle_oak_rig(near_pos, 0.50, [1.0, 0.0], 0.0), Some(0.0));
+    let towers = vec![TowerSpec::at("tower-1", [0.0, 0.0, 0.0])];
+
+    let sig_vp = read::signal(&scene_with_rigs(
+        vec![("vis-oak", far_pos, vis_built.clone()), ("phys-oak", near_pos, phys_built.clone())],
+        towers.clone(),
+    ))
+    .unwrap();
+    let sig_pv = read::signal(&scene_with_rigs(
+        vec![("phys-oak", near_pos, phys_built), ("vis-oak", far_pos, vis_built)],
+        towers.clone(),
+    ))
+    .unwrap();
+
+    for sig in [&sig_vp, &sig_pv] {
+        let sway = sig.sway.as_ref().unwrap();
+        assert_eq!(sway.tolerance, DEFAULT_POPULATION_TOLERANCE_RAD);
+        assert!(sway.within_tolerance(), "merged ledger must stay within 1e-6 tol, got {sway:?}");
+        assert_eq!(sway.visual_objects(), 1);
+        assert_eq!(sway.physical_objects(), 1);
+    }
+
+    // 2. Signal::add_in preserves tiny non_sway_estimates and infinite non_sway_estimates without inf - inf!
+    let mut dummy_scene = dev::void();
+    dummy_scene.duration = 2.0;
+    dummy_scene.array.towers = towers.clone();
+    let shots = read::shots(&dummy_scene).unwrap();
+    let mut total = Signal::silent(&shots);
+    let n_shots = shots.total();
+    let contrib_sway = Contribution {
+        lower: vec![0.0; n_shots],
+        upper: vec![0.0; n_shots],
+        gradiometer: vec![0.0; n_shots],
+        estimate: f64::INFINITY,
+        estimates: vec![f64::INFINITY],
+        non_sway_estimates: vec![1.0e-18],
+        settled: false,
+        truncated: None,
+        world: None,
+        sway: Some(SwayLedger {
+            tolerance: 1.0e-6,
+            towers: vec![TowerSwayLedger { ledger: f64::INFINITY, visual_objects: 1, physical_objects: 0 }],
+        }),
+        warnings: Vec::new(),
+        view: None,
+    };
+    let contrib_inf_other = Contribution {
+        lower: vec![0.0; n_shots],
+        upper: vec![0.0; n_shots],
+        gradiometer: vec![0.0; n_shots],
+        estimate: f64::INFINITY,
+        estimates: vec![f64::INFINITY],
+        non_sway_estimates: vec![f64::INFINITY],
+        settled: false,
+        truncated: None,
+        world: None,
+        sway: None,
+        warnings: Vec::new(),
+        view: None,
+    };
+    total.add(&contrib_sway);
+    total.add(&contrib_inf_other);
+    assert_eq!(total.estimates[0], f64::INFINITY);
+
+    // 3. Summed visual objects exceeding merged tolerance emit a warning cleanly.
+    let vis_a = with_tolerance(gentle_oak_rig([85.0, 0.0, 0.0], 0.50, [1.0, 0.0], 0.0), Some(2.0e-7));
+    let vis_b = with_tolerance(gentle_oak_rig([-85.0, 0.0, 0.0], 0.50, [1.0, 0.0], 0.0), Some(2.0e-7));
+    let overflow_sig = read::signal(&scene_with_rigs(
+        vec![("vis-a", [85.0, 0.0, 0.0], vis_a), ("vis-b", [-85.0, 0.0, 0.0], vis_b)],
+        towers,
+    ))
+    .unwrap();
+    let sway_over = overflow_sig.sway.as_ref().unwrap();
+    assert_eq!(sway_over.visual_objects(), 2);
+    assert!(!sway_over.within_tolerance(), "summed visual sway must exceed 2e-7");
+    assert!(
+        overflow_sig.warnings.iter().any(|w| w.text.contains("visual sway at")),
+        "expected sway overflow warning in {:?}",
+        overflow_sig.warnings
+    );
 }

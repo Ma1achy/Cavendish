@@ -106,15 +106,15 @@ pub fn world_badge(world: &cav_sim::read::WorldLedger) -> String {
 #[must_use]
 pub fn sway_text(sway: &cav_sim::read::SwayLedger) -> String {
     let (unread, vis, phys) = (sway.worst(), sway.visual_objects(), sway.physical_objects());
-    if vis == 0 {
-        format!("sway exact ({phys} physical, 0 visual)")
-    } else if unread <= sway.tolerance {
-        format!("sway unread <= {unread:.0e} rad ({vis} visual, {phys} physical)")
-    } else {
+    if !sway.within_tolerance() {
         format!(
             "sway unread {unread:.0e} rad, {:.0e} over τ ({vis} visual, {phys} physical)",
             unread - sway.tolerance
         )
+    } else if vis == 0 {
+        format!("sway exact ({phys} physical, 0 visual)")
+    } else {
+        format!("sway unread <= {unread:.0e} rad ({vis} visual, {phys} physical)")
     }
 }
 
@@ -122,10 +122,20 @@ pub fn sway_text(sway: &cav_sim::read::SwayLedger) -> String {
 #[must_use]
 pub fn sway_badge(sway: &cav_sim::read::SwayLedger) -> String {
     let (unread, vis, phys) = (sway.worst(), sway.visual_objects(), sway.physical_objects());
-    if vis == 0 {
+    if !sway.within_tolerance() {
+        if !unread.is_finite() || !sway.tolerance.is_finite() {
+            "sway over τ · non-finite".to_owned()
+        } else if phys == 0 {
+            format!("sway over τ: {:.0e} · {vis} vis", unread - sway.tolerance)
+        } else {
+            format!("sway over τ: {:.0e} · {vis}v/{phys}p", unread - sway.tolerance)
+        }
+    } else if vis == 0 {
         format!("sway exact · {phys} phys")
-    } else {
+    } else if phys == 0 {
         format!("sway ≤ {unread:.0e} rad · {vis} vis")
+    } else {
+        format!("sway ≤ {unread:.0e} · {vis} vis · {phys} phys")
     }
 }
 
@@ -2302,6 +2312,11 @@ impl Engine {
         );
         for warning in &signal.warnings {
             self.log.push(Level::Warn, Subsystem::Forward, warning.text.clone());
+        }
+        if let Some(sway) = signal.sway.as_ref().filter(|s| !s.within_tolerance())
+            && !signal.warnings.iter().any(|w| w.text.contains("sway"))
+        {
+            self.log.push(Level::Warn, Subsystem::Forward, sway_text(sway));
         }
     }
 

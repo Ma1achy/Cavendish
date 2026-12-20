@@ -86,13 +86,21 @@ pub struct HarmonicSwaySample {
 }
 
 #[inline]
+fn finite_vec3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
 fn norm2(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
     let (a, b) = (a.abs(), b.abs());
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     if hi == 0.0 {
         0.0
     } else if !hi.is_finite() {
-        hi + lo
+        f64::INFINITY
     } else {
         let r = lo / hi;
         hi * (1.0 + r * r).sqrt()
@@ -105,9 +113,13 @@ fn norm2(a: f64, b: f64) -> f64 {
 /// A purely azimuthal (crosswind) displacement around the tower's vertical axis satisfies
 /// `u · e_r == 0` and `u_z == 0` and scores **exact `0.0`**, matching the axisymmetry of a
 /// vertical tower (`D_{n,i} · e_φ == 0`). When `source` lies directly on the tower's vertical axis
-/// (`ρ == 0`), horizontal motion has zero first-order coupling and only `|u_z|` remains.
+/// (`ρ == 0`), horizontal motion has zero first-order coupling and only `|u_z|` remains. Any
+/// non-finite input propagates `f64::NAN`.
 #[must_use]
 pub fn radial_vertical_displacement(tower: Vec3, source: Vec3, displacement: Vec3) -> f64 {
+    if !finite_vec3(tower) || !finite_vec3(source) || !finite_vec3(displacement) {
+        return f64::NAN;
+    }
     let dx = source.x - tower.x;
     let dy = source.y - tower.y;
     let rho = norm2(dx, dy);
@@ -118,9 +130,12 @@ pub fn radial_vertical_displacement(tower: Vec3, source: Vec3, displacement: Vec
 /// Complex-amplitude counterpart of [`radial_vertical_displacement`] for `U = re + i·im`, metres.
 ///
 /// Returns `sqrt(|u_r|² + |u_z|²)`, where `u_r = (U · e_r)` and `u_z = U_z`. Purely crosswind
-/// motion scores exact `0.0`.
+/// motion scores exact `0.0`; non-finite inputs propagate `f64::NAN`.
 #[must_use]
 pub fn radial_vertical_complex_displacement(tower: Vec3, source: Vec3, re: Vec3, im: Vec3) -> f64 {
+    if !finite_vec3(tower) || !finite_vec3(source) || !finite_vec3(re) || !finite_vec3(im) {
+        return f64::NAN;
+    }
     let dx = source.x - tower.x;
     let dy = source.y - tower.y;
     let rho = norm2(dx, dy);
@@ -170,6 +185,9 @@ fn flight_nodes(reader: &Reader) -> Vec<Node> {
 /// an arm point.
 #[must_use]
 pub fn bound_gain(reader: &Reader, tower: Vec3, source: Vec3) -> f64 {
+    if !finite_vec3(tower) || !finite_vec3(source) {
+        return f64::NAN;
+    }
     let ins = reader.instrument();
     let sep = ins.ifo_separation;
     let scale = ins.phase_scale().abs();
@@ -189,6 +207,9 @@ pub fn bound_gain(reader: &Reader, tower: Vec3, source: Vec3) -> f64 {
 
 /// Exact near-field bound gain `G(tower, source)` from pre-collected flight nodes.
 fn bound_gain_with_nodes(nodes: &[Node], sep: f64, scale: f64, tower: Vec3, source: Vec3) -> f64 {
+    if !finite_vec3(tower) || !finite_vec3(source) {
+        return f64::NAN;
+    }
     let mut sum = 0.0;
     for node in nodes {
         let Some([d_rho, d_z]) = four_point_gradient_rz(tower, source, node.lower, node.upper, sep) else {
@@ -201,10 +222,13 @@ fn bound_gain_with_nodes(nodes: &[Node], sep: f64, scale: f64, tower: Vec3, sour
 
 /// First-order sway bound `B = m |U_{rz}| G` for a single mass element at `source` (radians).
 ///
-/// Purely crosswind motion (`|U_{rz}| == 0`) scores **exact `0.0`** without needing gain
-/// evaluation.
+/// Purely crosswind motion (`|U_{rz}| == 0`) scores **exact `0.0`** when inputs are finite; any
+/// non-finite input propagates `f64::NAN` so [`classify_sway`] conservatively promotes to physical.
 #[must_use]
 pub fn bound_point(reader: &Reader, tower: Vec3, source: Vec3, mass_kg: f64, displacement: Vec3) -> f64 {
+    if !mass_kg.is_finite() || !finite_vec3(tower) || !finite_vec3(source) || !finite_vec3(displacement) {
+        return f64::NAN;
+    }
     let m = mass_kg.abs();
     if m == 0.0 {
         return 0.0;
@@ -220,6 +244,9 @@ pub fn bound_point(reader: &Reader, tower: Vec3, source: Vec3, mass_kg: f64, dis
 /// elements (`SwaySample`), radians.
 #[must_use]
 pub fn bound_samples(reader: &Reader, tower: Vec3, samples: &[SwaySample]) -> f64 {
+    if !finite_vec3(tower) {
+        return f64::NAN;
+    }
     if samples.is_empty() {
         return 0.0;
     }
@@ -229,6 +256,9 @@ pub fn bound_samples(reader: &Reader, tower: Vec3, samples: &[SwaySample]) -> f6
     let scale = ins.phase_scale().abs();
     let mut total = 0.0;
     for sample in samples {
+        if !sample.mass_kg.is_finite() || !finite_vec3(sample.position) || !finite_vec3(sample.amplitude) {
+            return f64::NAN;
+        }
         let m = sample.mass_kg.abs();
         if m == 0.0 {
             continue;
@@ -247,6 +277,9 @@ pub fn bound_samples(reader: &Reader, tower: Vec3, samples: &[SwaySample]) -> f6
 /// radians.
 #[must_use]
 pub fn bound_harmonic_samples(reader: &Reader, tower: Vec3, samples: &[HarmonicSwaySample]) -> f64 {
+    if !finite_vec3(tower) {
+        return f64::NAN;
+    }
     if samples.is_empty() {
         return 0.0;
     }
@@ -256,6 +289,13 @@ pub fn bound_harmonic_samples(reader: &Reader, tower: Vec3, samples: &[HarmonicS
     let scale = ins.phase_scale().abs();
     let mut total = 0.0;
     for sample in samples {
+        if !sample.mass_kg.is_finite()
+            || !finite_vec3(sample.position)
+            || !finite_vec3(sample.re)
+            || !finite_vec3(sample.im)
+        {
+            return f64::NAN;
+        }
         let m = sample.mass_kg.abs();
         if m == 0.0 {
             continue;
@@ -274,6 +314,9 @@ pub fn bound_harmonic_samples(reader: &Reader, tower: Vec3, samples: &[HarmonicS
 /// displacement magnitudes `(world_position, mass_kg, u_rz_m)`, radians.
 #[must_use]
 pub fn bound_projected(reader: &Reader, tower: Vec3, samples: &[(Vec3, f64, f64)]) -> f64 {
+    if !finite_vec3(tower) {
+        return f64::NAN;
+    }
     if samples.is_empty() {
         return 0.0;
     }
@@ -283,6 +326,9 @@ pub fn bound_projected(reader: &Reader, tower: Vec3, samples: &[(Vec3, f64, f64)
     let scale = ins.phase_scale().abs();
     let mut total = 0.0;
     for &(pos, mass_kg, u_rz) in samples {
+        if !mass_kg.is_finite() || !u_rz.is_finite() || !finite_vec3(pos) {
+            return f64::NAN;
+        }
         let m = mass_kg.abs();
         let u = u_rz.abs();
         if m == 0.0 || u == 0.0 {
@@ -641,6 +687,35 @@ mod tests {
         let b_again = bound_samples(&reader, t_near, &samples);
         assert_eq!(b_near.to_bits(), b_again.to_bits());
 
+        // Multi-thread evaluation (1, 2, 4 threads) and shuffled tower order produce bit-identical
+        // per-tower bounds and identical rung classification.
+        for threads in [1usize, 2, 4] {
+            let mut results = Vec::new();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|tid| {
+                        let samples = &samples;
+                        let reader = &reader;
+                        s.spawn(move || {
+                            let towers = if tid % 2 == 0 { [t_far, t_near] } else { [t_near, t_far] };
+                            let bs: Vec<f64> =
+                                towers.iter().map(|&t| bound_samples(reader, t, samples)).collect();
+                            let (bf, bn) = if tid % 2 == 0 { (bs[0], bs[1]) } else { (bs[1], bs[0]) };
+                            (bf, bn, classify_sway(&bs, DEFAULT_POPULATION_TOLERANCE_RAD))
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    results.push(h.join().unwrap());
+                }
+            });
+            for (bf, bn, rung) in results {
+                assert_eq!(bf.to_bits(), b_far.to_bits());
+                assert_eq!(bn.to_bits(), b_near.to_bits());
+                assert_eq!(rung, SwayRung::Physical);
+            }
+        }
+
         // Sign convention invariance: UpperMinusLower produces the identical bound B.
         let upper_reader = Reader::new(Instrument { sign: Sign::UpperMinusLower, ..Instrument::aion10() });
         assert_eq!(bound_samples(&upper_reader, t_near, &samples).to_bits(), b_near.to_bits());
@@ -648,6 +723,58 @@ mod tests {
         // Portable bit-exact source check: zero platform transcendentals or mul_add in sway.rs.
         let hits = crate::recipe::banned_calls(include_str!("sway.rs"));
         assert!(hits.is_empty(), "cav-core/src/sway.rs must have 0 banned calls: {hits:?}");
+    }
+
+    #[test]
+    fn non_finite_and_nan_propagation_promotes_to_physical() {
+        assert!(norm2(f64::NAN, 0.0).is_nan());
+        assert!(norm2(0.0, f64::NAN).is_nan());
+        assert!(norm2(f64::NAN, f64::INFINITY).is_nan());
+        assert_eq!(norm2(f64::INFINITY, 0.0), f64::INFINITY);
+
+        let reader = Reader::new(Instrument::aion10());
+        let src = Vec3::new(10.0, 0.0, 3.0);
+        let disp = Vec3::new(0.1, 0.0, 0.0);
+        let nan_v = Vec3::new(f64::NAN, 0.0, 0.0);
+        let inf_v = Vec3::new(f64::INFINITY, 0.0, 0.0);
+
+        // Projection propagates NaN symmetrically for non-finite inputs.
+        assert!(radial_vertical_displacement(nan_v, src, disp).is_nan());
+        assert!(radial_vertical_displacement(ORIGIN, inf_v, disp).is_nan());
+        assert!(radial_vertical_displacement(ORIGIN, src, Vec3::new(0.0, f64::INFINITY, 0.0)).is_nan());
+        assert!(radial_vertical_complex_displacement(ORIGIN, src, Vec3::ZERO, nan_v).is_nan());
+        assert!(bound_gain(&reader, nan_v, src).is_nan());
+
+        // Even with 0 mass or 0 displacement, non-finite fields are NOT masked by early 0 returns.
+        let bad_cases = [
+            bound_point(&reader, ORIGIN, src, f64::NAN, Vec3::ZERO),
+            bound_point(&reader, ORIGIN, src, f64::INFINITY, Vec3::ZERO),
+            bound_point(&reader, ORIGIN, nan_v, 0.0, disp),
+            bound_point(&reader, ORIGIN, src, 0.0, inf_v),
+            bound_point(&reader, nan_v, src, 1.0, disp),
+            bound_samples(
+                &reader,
+                ORIGIN,
+                &[SwaySample { position: src, mass_kg: f64::NAN, amplitude: Vec3::ZERO }],
+            ),
+            bound_samples(&reader, ORIGIN, &[SwaySample { position: inf_v, mass_kg: 0.0, amplitude: disp }]),
+            bound_samples(&reader, nan_v, &[]),
+            bound_harmonic_samples(
+                &reader,
+                ORIGIN,
+                &[HarmonicSwaySample { position: src, mass_kg: 0.0, re: nan_v, im: Vec3::ZERO }],
+            ),
+            bound_projected(&reader, ORIGIN, &[(src, 0.0, f64::NAN)]),
+            bound_projected(&reader, ORIGIN, &[(inf_v, 0.0, 0.0)]),
+        ];
+        for (idx, b) in bad_cases.iter().enumerate() {
+            assert!(!b.is_finite(), "non-finite case {idx} must remain non-finite, got {b}");
+            assert_eq!(
+                classify_sway(&[*b], DEFAULT_POPULATION_TOLERANCE_RAD),
+                SwayRung::Physical,
+                "non-finite bound {idx} must conservatively promote to Physical"
+            );
+        }
     }
 
     cav_validate::case! {

@@ -67,9 +67,34 @@ impl SwayLedger {
         self.towers.first().map_or(0, |t| t.physical_objects)
     }
 
+    /// Whether every tower's unread visual-sway bound stays within [`Self::tolerance`].
+    #[must_use]
+    pub fn within_tolerance(&self) -> bool {
+        self.tolerance.is_finite()
+            && self.tolerance >= 0.0
+            && self.towers.iter().all(|t| t.ledger.is_finite() && t.ledger <= self.tolerance)
+    }
+
     /// Merges another source's sway ledger into `self`, summing unread bounds per tower.
+    ///
+    /// A source with zero visual objects (or zero unread bound) never overwrites the tolerance of a
+    /// source that actually carries an unread visual-sway budget.
     pub fn merge(&mut self, other: &Self) {
-        self.tolerance = self.tolerance.min(other.tolerance);
+        let min_tol = |a: f64, b: f64| if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) };
+        let self_vis = self.visual_objects();
+        let other_vis = other.visual_objects();
+        let self_budget = self_vis > 0 && self.worst() > 0.0;
+        let other_budget = other_vis > 0 && other.worst() > 0.0;
+        self.tolerance = match (self_budget, other_budget) {
+            (true, true) => min_tol(self.tolerance, other.tolerance),
+            (true, false) => self.tolerance,
+            (false, true) => other.tolerance,
+            (false, false) => match (self_vis > 0, other_vis > 0) {
+                (true, false) => self.tolerance,
+                (false, true) => other.tolerance,
+                _ => min_tol(self.tolerance, other.tolerance),
+            },
+        };
         if self.towers.len() < other.towers.len() {
             self.towers.resize(
                 other.towers.len(),
@@ -181,9 +206,76 @@ pub fn promote_rig<R: std::borrow::Borrow<Reader>>(
     Ok(promote_rig_with(rig, &compiled, &masses, body_pose, readers, towers))
 }
 
+#[inline]
+fn norm2(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    let (a, b) = (a.abs(), b.abs());
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    if hi == 0.0 {
+        0.0
+    } else if !hi.is_finite() {
+        f64::INFINITY
+    } else {
+        let r = lo / hi;
+        hi * (1.0 + r * r).sqrt()
+    }
+}
+
+/// Conservative per-leaf radial-vertical displacement upper bound `|U_{rz}|` matching
+/// `crates/cav-render/src/sway.wgsl` across all five [`SwayKind`] displacement rules, metres.
+fn visual_material_ur_uz_bound(rule: &SwayRuleSpec, c_d: f64, c_v: f64, wind_speed_mps: f64) -> f64 {
+    let u_norm = (wind_speed_mps.max(0.0) / 12.0).clamp(0.0, 2.0);
+    // Worst-case `WindFrameState` gust factor `(0.7 + 0.3 * (speed / 10.0)).clamp(0.2, 2.0)`.
+    let gust = 2.0;
+    let amp = rule.amplitude_m.abs();
+    let flutter = rule.flutter_amplitude_m.abs();
+    match rule.kind {
+        SwayKind::None => 0.0,
+        SwayKind::Foliage => {
+            // `bend_xy = d_hat * r0.y * modal * pin * gust_env * (0.25 + 0.75 * u_norm) * gust`,
+            // plus 3-axis sub-voxel `flutter` (`sway.wgsl:101-121`).
+            let scale = (0.25 + 0.75 * u_norm) * gust;
+            let f_scale = flutter * scale;
+            let u_r = amp * scale * c_d + std::f64::consts::SQRT_2 * f_scale;
+            norm2(u_r, f_scale)
+        }
+        SwayKind::Grass => {
+            // `horiz = d_hat * lean + e_v * (0.15 * lean * wave)`, `drop_z = -0.5 * |horiz|² / H`
+            // (`sway.wgsl:125-131`).
+            let lean_max = amp * u_norm * gust;
+            let u_r = lean_max * (c_d + 0.15 * c_v);
+            let u_z = 0.5 * 1.0225 * lean_max * lean_max / rule.height_scale_m.max(0.5);
+            norm2(u_r, u_z)
+        }
+        SwayKind::ClothSail => {
+            // Travelling wave & flutter move crosswind (`e_v`) and vertically (`0.25 * lat`)
+            // while stiffness produces downwind billow along `d_hat` (`sway.wgsl:135-145`).
+            let billow_max = rule.stiffness.abs() * 0.45 * u_norm * u_norm;
+            let lat_max = (amp + flutter) * (0.2 + 0.8 * u_norm) * gust;
+            let u_r = billow_max * c_d + lat_max * c_v;
+            norm2(u_r, 0.25 * lat_max)
+        }
+        SwayKind::RopeCable | SwayKind::RopeHanging => {
+            // Primary span/pendulum swing moves along crosswind `e_v`, plus downwind billow and
+            // vertical sag `-0.15 * |sway| * amplitude * u_norm` (`sway.wgsl:149-162`).
+            let billow_max = rule.stiffness.abs() * 0.25 * u_norm * u_norm;
+            let lat_max = (amp + flutter) * u_norm * gust;
+            let u_r = billow_max * c_d + lat_max * c_v;
+            let u_z = 0.15 * amp * u_norm;
+            norm2(u_r, u_z)
+        }
+    }
+}
+
 /// Conservative first-order bound `B(tower)` for a voxelised [`VoxTree`] whose material carries a
 /// [`SwayRuleSpec`] (`TASK-S6-34` visual sway), placed at `body_pose` under mean wind direction
-/// `wind_dir_xy` (`sway.md` §§1, 3).
+/// `wind_dir_xy` and speed `wind_speed_mps` (`sway.md` §§1, 3, matching `crates/cav-render/src/sway.wgsl`).
+///
+/// Accounts for crosswind motion (`ClothSail`, `RopeCable`, `RopeHanging`, `Grass`'s `0.15 * lean`),
+/// 3-axis `Foliage` flutter, downwind billow, and vertical drop `drop_z`. Non-finite inputs propagate
+/// `f64::NAN` so callers conservatively promote.
 #[must_use]
 pub fn visual_material_sway_bound(
     reader: &Reader,
@@ -192,28 +284,49 @@ pub fn visual_material_sway_bound(
     tree: &VoxTree,
     body_pose: Pose,
     wind_dir_xy: [f64; 2],
+    wind_speed_mps: f64,
 ) -> f64 {
+    let finite_rule = rule.amplitude_m.is_finite()
+        && rule.stiffness.is_finite()
+        && rule.flutter_amplitude_m.is_finite()
+        && rule.height_scale_m.is_finite();
+    let finite_inputs = tower.x.is_finite()
+        && tower.y.is_finite()
+        && tower.z.is_finite()
+        && body_pose.position.x.is_finite()
+        && body_pose.position.y.is_finite()
+        && body_pose.position.z.is_finite()
+        && wind_dir_xy[0].is_finite()
+        && wind_dir_xy[1].is_finite()
+        && wind_speed_mps.is_finite()
+        && finite_rule;
+    if !finite_inputs {
+        return f64::NAN;
+    }
     if rule.kind == SwayKind::None || tree.leaves.is_empty() {
         return 0.0;
     }
-    let dir_len = (wind_dir_xy[0] * wind_dir_xy[0] + wind_dir_xy[1] * wind_dir_xy[1]).sqrt();
-    let wind_dir = if dir_len > 0.0 {
-        Vec3::new(wind_dir_xy[0] / dir_len, wind_dir_xy[1] / dir_len, 0.0)
-    } else {
-        Vec3::X
-    };
-    let amp = rule.amplitude_m.abs() + rule.flutter_amplitude_m.abs();
-    if amp == 0.0 {
-        return 0.0;
-    }
-    let disp = wind_dir * amp;
-    let samples: Vec<SwaySample> = tree
+    let dir_len = norm2(wind_dir_xy[0], wind_dir_xy[1]);
+    let d_hat = if dir_len > 0.0 { [wind_dir_xy[0] / dir_len, wind_dir_xy[1] / dir_len] } else { [1.0, 0.0] };
+    let e_v = [-d_hat[1], d_hat[0]];
+
+    let samples: Vec<(Vec3, f64, f64)> = tree
         .leaves
         .iter()
         .map(|leaf| {
             let m = tree.leaf_moments(leaf);
-            SwaySample { position: body_pose.apply(m.centre), mass_kg: m.mass, amplitude: disp }
+            let pos_world = body_pose.apply(m.centre);
+            let dx = pos_world.x - tower.x;
+            let dy = pos_world.y - tower.y;
+            let rho = norm2(dx, dy);
+            let (c_d, c_v) = if rho > 0.0 {
+                ((d_hat[0] * dx + d_hat[1] * dy).abs() / rho, (e_v[0] * dx + e_v[1] * dy).abs() / rho)
+            } else {
+                (0.0, 0.0)
+            };
+            let u_rz = visual_material_ur_uz_bound(rule, c_d, c_v, wind_speed_mps);
+            (pos_world, m.mass, u_rz)
         })
         .collect();
-    bound_samples(reader, tower, &samples)
+    bound_projected(reader, tower, &samples)
 }
