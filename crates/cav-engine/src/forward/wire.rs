@@ -189,6 +189,7 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                     out.float(contribution.estimate);
                     out.floats(&contribution.estimates);
                     out.floats(&contribution.non_sway_estimates);
+                    out.floats(&contribution.merge_estimates);
                     out.byte(u8::from(contribution.settled));
                     out.maybe(contribution.truncated);
                     out.world(contribution.world.as_ref());
@@ -249,6 +250,7 @@ pub fn answer(bytes: &[u8]) -> Result<Answer, String> {
             estimate: reader.float()?,
             estimates: reader.floats()?,
             non_sway_estimates: reader.floats()?,
+            merge_estimates: reader.floats()?,
             settled: reader.byte()? != 0,
             truncated: reader.maybe()?,
             world: reader.world()?,

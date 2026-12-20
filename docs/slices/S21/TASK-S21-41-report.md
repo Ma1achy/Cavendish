@@ -53,18 +53,14 @@ below may be weakened after measurement.
 
 ## 4. Test floor deltas (`xtask/floors.txt`)
 
-- `quick`: `2330` -> `2345` (`+15` new quick tests: `5` `cav-core` validation cases, `5` `cav-sim` sky tests, `3` `cav-engine` sky command tests, `1` `cav-render` `ResolvedLook` sky test, `1` `cav-app` `sky_panel` test)
-- `gpu`: `235` -> `236` (`+1` new GPU test: `gpu_sky_panel_six_times_and_four_weathers` in `crates/cav-render/tests/gpu_sky_panel.rs`)
+- `quick`: `2347` -> `2362` (`+15` new quick tests: `5` `cav-core` validation cases, `5` `cav-sim` sky tests, `3` `cav-engine` sky command tests, `1` `cav-render` `ResolvedLook` sky test, `1` `cav-app` `sky_panel` test)
+- `gpu`: `239` -> `240` (`+1` new GPU test: `gpu_sky_panel_six_times_and_four_weathers` in `crates/cav-render/tests/gpu_sky_panel.rs`)
 
 ---
 
-## 5. Pending GPU & validation report verification (for coordinator / GPU host)
+## 5. GTX 1660 SUPER GPU verification
 
-GPU tests were compile-verified (`--no-run`) and not executed on this host. Run on the GPU PC:
-
-```powershell
-cargo test -p cav-render --test gpu_sky_panel
-cargo xtask quick
-cargo xtask gpu
-cargo xtask validate --report
-```
+- `cargo nextest run -p cav-render --test gpu_sky_panel --test gpu_weather --test gpu_day_sweep -j 1`: **`10/10` passed, `0` failed, `0` skipped** in `53.655 s`:
+  - `cav-render::gpu_sky_panel::gpu_sky_panel_six_times_and_four_weathers`: **passed** (`7.417 s` — all `6 × 4 = 24` finite HDR + sRGB frames, adjacent time transitions `RMS >= 10`, all `4` weathers distinct, all `4` `CloudRungSpec` variants + `ForceCloudOff` control, `sun_glare` aimed at Morning solar disc, `WhiteBalanceSpec::None` vs `SunZenith`, and `0 B` cloud/HDR/`MemoryLedger` delta on `LookSpec::data()`).
+  - `cav-render::gpu_day_sweep`: **`5/5` passed**.
+  - `cav-render::gpu_weather`: **`4/4` passed**.

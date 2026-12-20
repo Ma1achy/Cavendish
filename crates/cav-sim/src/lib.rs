@@ -121,8 +121,8 @@ pub use spec::{
     SpecError, Target, TimingSpec, TowerSpec, WindowSpec,
 };
 pub use sway_ledger::{
-    SwayLedger, SwayPromotion, TowerSwayLedger, evaluate_sway_samples, promote_rig,
-    visual_material_sway_bound,
+    FarMergeSwaySource, SwayFarMergeRig, SwayLedger, SwayPromotion, SwayTowerMergePlan, TowerSwayLedger,
+    evaluate_sway_samples, promote_rig, visual_material_sway_bound,
 };
 pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,

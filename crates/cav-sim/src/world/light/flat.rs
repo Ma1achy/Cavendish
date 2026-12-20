@@ -24,6 +24,9 @@
 //! | `40..43`      | the same box's top corner                                                     |
 //! | `43`          | its child count                                                               |
 //! | `44..51`      | the faces it holds in each lobe                                               |
+//! | `51`          | the node's side, metres (`f32::to_bits`)                                      |
+//! | `52`          | the octree node's level (`0` for `L0` chunks and sub-chunk slices)            |
+//! | `53`          | flags: bit 0 pure unloaded summary node; bit 1 mixed unloaded descendant      |
 //!
 //! A face is two `vec4`s: its cell (`i32`, three words) and lobe, then its radiance (the flux over
 //! `2^16`, the unit of the materials' `glow.radiance`). The box and the point are **integers** so
@@ -63,6 +66,16 @@ const W_LO: usize = 36;
 const W_HI: usize = 40;
 /// The faces in each lobe (seven words).
 const W_COUNTS: usize = 44;
+/// The node's side, metres (`f32::to_bits`).
+const W_SIDE: usize = 51;
+/// The octree node's level (`0` for `L0` chunks and slices).
+const W_LEVEL: usize = 52;
+/// Node flags: [`FLAG_UNLOADED_NODE`] and [`FLAG_MIXED_UNLOADED`].
+const W_FLAGS: usize = 53;
+/// Pure unloaded coarse summary node (no loaded leaf faces underneath).
+pub const FLAG_UNLOADED_NODE: u32 = 1;
+/// Interior node that has at least one unloaded descendant.
+pub const FLAG_MIXED_UNLOADED: u32 = 2;
 /// A node is used only beyond this many cells from its nearest part ([`cav_core::voxel::light::FAR_OVER_SIDE`]).
 const FAR_CELLS: f32 = 8.0;
 
@@ -80,8 +93,13 @@ pub struct FlatLight {
     pub nodes: Vec<[u32; 4]>,
     /// Every leaf group's faces, [`FACE_VECS`] rows each.
     pub faces: Vec<[u32; 4]>,
-    /// For tests, a planted fault the control arms use: 0 none; 1 a wrong cosine on the +x face
-    /// (its normal turned 30° towards +y, the receiver's cosine wrong everywhere it is used).
+    /// For tests, a planted fault the control arms use:
+    /// - `0`: none (the rigorous gate and path-independent cut);
+    /// - `1`: wrong cosine on the `+x` receiver face (turned 30° towards `+y`);
+    /// - `2`: per-frame dither in the GPU shader;
+    /// - `3`: typical-error fit gate `0.1 (s/d)² <= ε` instead of the rigorous gate (T8 control);
+    /// - `4`: camera-history ratchet cut (breaks path independence T8 control);
+    /// - `5`: drop nodes past `max_nodes` without raising `ε` (over-cap control).
     pub fault: u32,
     /// For each colour, the index of its first root node and how many roots it has.
     pub roots: [[u32; 2]; 3],
@@ -172,7 +190,7 @@ impl LightScene<'_> {
                 .tree
                 .level(usize::from(self.top))
                 .map(|(n, _)| Group::Node(n))
-                .filter(|&g| self.count(g, c, &[true; 7]) > 0)
+                .filter(|&g| self.has_channel_flux(g, c))
                 .collect();
             roots.sort_by_key(|g| match g {
                 Group::Node(n) => n.key,
@@ -197,14 +215,16 @@ impl LightScene<'_> {
             self.count(g, c, &which) as u32
         });
         let total: u32 = counts.iter().sum();
+        let mixed_unloaded = self.has_unloaded(g, c);
         let mut w = [0u32; NODE_WORDS];
-        w[W_TOTAL] = total;
-        for (l, &n) in counts.iter().enumerate() {
-            w[W_COUNTS + l] = n;
-        }
-        if total as usize <= DIRECT {
+        if !mixed_unloaded && total as usize <= DIRECT {
+            w[W_TOTAL] = total;
+            for (l, &n) in counts.iter().enumerate() {
+                w[W_COUNTS + l] = n;
+            }
             w[W_FACE] = (out.faces.len() / FACE_VECS) as u32;
             w[W_FACE + 1] = total;
+            w[W_SIDE] = (self.params.pitch as f32).to_bits();
             self.each_face(g, c, &mut |leaf, lobe| {
                 let [x, y, z] = leaf.cell.map(|v| i32::try_from(v).expect("a cell within i32"));
                 out.faces.push([x as u32, y as u32, z as u32, lobe as u32]);
@@ -217,6 +237,11 @@ impl LightScene<'_> {
             w[W_TOTAL] = 0;
             store(out, at, &w);
             return;
+        };
+        w[W_SIDE] = (info.side as f32).to_bits();
+        w[W_LEVEL] = match g {
+            Group::Node(n) => u32::from(n.level),
+            Group::Slice { .. } => 0,
         };
         let rel = |v: [f64; 3]| [0, 1, 2].map(|a| (v[a] - self.params.origin[a]) as f32);
         let x = rel(info.x);
@@ -239,6 +264,20 @@ impl LightScene<'_> {
         for a in 0..3 {
             w[W_LO + a] = half(info.lo[a], a);
             w[W_HI + a] = half(info.hi[a], a);
+        }
+        if total == 0 {
+            // Pure unloaded coarse summary node: leave W_TOTAL and W_COUNTS at zero so parent
+            // `nth_face` walks skip it, and flag it for coarse node evaluation + clear_point rays.
+            w[W_FLAGS] = FLAG_UNLOADED_NODE;
+            store(out, at, &w);
+            return;
+        }
+        w[W_TOTAL] = total;
+        for (l, &n) in counts.iter().enumerate() {
+            w[W_COUNTS + l] = n;
+        }
+        if mixed_unloaded {
+            w[W_FLAGS] = FLAG_MIXED_UNLOADED;
         }
         let kids = self.children(g, c);
         let first = out.nodes.len() / NODE_VECS;
@@ -512,8 +551,9 @@ impl FlatLight {
     /// The `k`-th face (in the order the reference walks them) of lobe `lobe` below group `g`.
     fn nth_face(&self, mut g: usize, lobe: usize, mut k: u32) -> Option<usize> {
         loop {
+            let flags = row(&self.nodes, g, W_FLAGS);
             let total = row(&self.nodes, g, W_TOTAL) as usize;
-            if total <= DIRECT {
+            if (flags & FLAG_MIXED_UNLOADED) == 0 && total <= DIRECT {
                 let first = row(&self.nodes, g, W_FACE) as usize;
                 let mut seen = 0;
                 for f in first..first + total {
@@ -541,8 +581,117 @@ impl FlatLight {
         }
     }
 
+    /// Whether the way from `ph` to a point just in front of `pos` (`pos` in metres from grid
+    /// origin) is clear of blocks in `sh`.
+    fn clear_point(
+        &self,
+        pos: [f32; 3],
+        lobe: usize,
+        ph: [i32; 3],
+        pitch: f32,
+        sh: &Shadows<'_>,
+        st: &mut RayStats,
+    ) -> bool {
+        let target = if lobe == 6 {
+            pos
+        } else {
+            let n = NORMALS[lobe];
+            let step = 0.5 * pitch;
+            [0, 1, 2].map(|a| pos[a] + n[a] * step)
+        };
+        let th = target.map(|v| (v / (0.5 * pitch)).round() as i32);
+        let ray = sh.grid.cast(ph, th);
+        st.rays += 1;
+        st.steps += ray.steps;
+        st.clipped += u32::from(ray.clipped);
+        !ray.blocked
+    }
+
+    /// Maximum cut-off radius `r_cut = sqrt(L A / E_MIN)` (metres) over every leaf face,
+    /// finest-level node summary, and pure unloaded coarse summary node present in this scene.
+    #[must_use]
+    pub fn max_cut_off_radius(&self) -> f64 {
+        let a2 = self.pitch * self.pitch;
+        let mut max_w = 0.0f64;
+        for f in 0..self.faces.len() / FACE_VECS {
+            let lobe = self.faces[f * FACE_VECS][3];
+            let rad = f64::from(f32::from_bits(self.faces[f * FACE_VECS + 1][0]));
+            let w = if lobe == 6 { 0.25 * rad * a2 } else { rad * a2 };
+            max_w = max_w.max(w);
+        }
+        let node_count = self.nodes.len() / NODE_VECS;
+        for g in 0..node_count {
+            let flags = row(&self.nodes, g, W_FLAGS);
+            let level = row(&self.nodes, g, W_LEVEL);
+            let kids = row(&self.nodes, g, W_HI + 3);
+            if (flags & FLAG_UNLOADED_NODE) != 0 || (level == 0 && kids > 0) {
+                for l in 0..7 {
+                    let w = f64::from(self.nf(g, 4 + 4 * l + 3));
+                    let eff = if l == 6 { 0.25 * w } else { w };
+                    max_w = max_w.max(eff);
+                }
+            }
+        }
+        cav_core::voxel::light::cut_off_radius(max_w)
+    }
+
+    /// Control helper for T7 (`docs/research/emissive-light.md` §4.4): replaces coarse (`level >= 1`)
+    /// parent node lobe weights with an `any-cover` rule (each parent lobe adopts `4×` its
+    /// brightest child's surface lobe weight, or `8×` for isotropic volume), breaking exact flux
+    /// conservation across hierarchy levels.
+    #[must_use]
+    pub fn with_any_cover_coarse_nodes(&self) -> Self {
+        let mut out = self.clone();
+        let node_count = out.nodes.len() / NODE_VECS;
+        for g in (0..node_count).rev() {
+            let level = row(&out.nodes, g, W_LEVEL);
+            let first = row(&out.nodes, g, W_LO + 3) as usize;
+            let kids = row(&out.nodes, g, W_HI + 3) as usize;
+            if level == 0 || kids == 0 {
+                continue;
+            }
+            for l in 0..7 {
+                let scale = if l == 6 { 8.0f32 } else { 4.0f32 };
+                let mut brightest = 0.0f32;
+                for c in first..first + kids {
+                    let cw = rowf(&out.nodes, c, 4 + 4 * l + 3);
+                    brightest = brightest.max(cw);
+                }
+                if brightest > 0.0 {
+                    let word = 4 + 4 * l + 3;
+                    out.nodes[g * NODE_VECS + word / 4][word % 4] = (brightest * scale).to_bits();
+                }
+            }
+        }
+        out
+    }
+
+    /// Control helper for `EL-4` (`docs/research/emissive-light.md` §4.4): strips
+    /// [`FLAG_UNLOADED_NODE`] from pure unloaded coarse summary nodes so they are skipped like
+    /// pre-LOD zero-leaf nodes (reproducing the dark-unloaded-chunk failing control).
+    #[must_use]
+    pub fn without_unloaded_coarse_nodes(&self) -> Self {
+        let mut out = self.clone();
+        let node_count = out.nodes.len() / NODE_VECS;
+        for g in 0..node_count {
+            let flags = row(&out.nodes, g, W_FLAGS);
+            if (flags & FLAG_UNLOADED_NODE) != 0 {
+                out.nodes[g * NODE_VECS + W_FLAGS / 4][W_FLAGS % 4] = flags & !FLAG_UNLOADED_NODE;
+            }
+        }
+        out
+    }
+
     /// Whether group `g` may stand for its faces at `p` (`ph` the same point in half-voxels).
-    fn usable(&self, g: usize, p: [f32; 3], ph: [i32; 3], pitch: f32, eps: f32) -> bool {
+    fn usable(
+        &self,
+        g: usize,
+        p: [f32; 3],
+        ph: [i32; 3],
+        pitch: f32,
+        eps: f32,
+        history_eye: Option<[f32; 3]>,
+    ) -> bool {
         let x = self.vec3(g, 0);
         let u = sub(p, x);
         let d = dot(u, u).sqrt();
@@ -557,9 +706,26 @@ impl FlatLight {
                 return false;
             }
         }
-        let gap = d - reach;
+        if self.fault == 3 {
+            let side = self.nf(g, W_SIDE);
+            return d > 0.0 && 0.1 * (side / d) * (side / d) <= eps;
+        }
+        let mut gate_d = d;
+        if self.fault == 4
+            && let Some(he) = history_eye
+        {
+            let hu = sub(he, x);
+            let hd = dot(hu, hu).sqrt();
+            if hd > gate_d {
+                gate_d = hd;
+            }
+        }
+        let gap = gate_d - reach;
+        if gap <= 0.0 {
+            return false;
+        }
         let s2 = self.nf(g, W_S2);
-        3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap)
+        3.0 * s2 * gate_d * gate_d <= eps * (gap * gap) * (gap * gap)
     }
 
     /// The node's analytic light at `p`, added to `acc`.
@@ -581,7 +747,7 @@ impl FlatLight {
     }
 
     /// One colour's light at `p` with the cut at `eps`: the six faces and how many groups it used.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn cut(
         &self,
         colour: usize,
@@ -589,19 +755,65 @@ impl FlatLight {
         ph: [i32; 3],
         eps: f32,
         sh: Option<&Shadows<'_>>,
+        history_eye: Option<[f32; 3]>,
         st: &mut RayStats,
     ) -> ([f32; 6], u32) {
         let pitch = self.pitch as f32;
         let mut acc = [0.0f32; 6];
         let mut nodes = 0u32;
         let [first, count] = self.roots[colour];
-        let mut stack: Vec<usize> = (first..first + count).map(|g| g as usize).collect();
+        let mut stack: Vec<usize> = (first..first + count).rev().map(|g| g as usize).collect();
         while let Some(g) = stack.pop() {
+            if self.fault == 5 && nodes >= self.max_nodes {
+                break;
+            }
+            let flags = row(&self.nodes, g, W_FLAGS);
+            if (flags & FLAG_UNLOADED_NODE) != 0 {
+                let x = self.vec3(g, 0);
+                let mut facing_lobe = [false; 7];
+                facing_lobe[6] = true;
+                let mut has_facing_flux = self.nf(g, 4 + 4 * 6 + 3) > 0.0;
+                for (l, normal) in NORMALS.iter().enumerate() {
+                    if dot(*normal, sub(p, x)) > 0.0 {
+                        facing_lobe[l] = true;
+                        has_facing_flux |= self.nf(g, 4 + 4 * l + 3) > 0.0;
+                    }
+                }
+                if !has_facing_flux {
+                    continue;
+                }
+                let Some(sh) = sh else {
+                    nodes += 1;
+                    self.add_node(g, p, &mut acc);
+                    continue;
+                };
+                let (mut lit, mut asked) = (0u32, 0u32);
+                for (l, &on) in facing_lobe.iter().enumerate() {
+                    if on && self.nf(g, 4 + 4 * l + 3) > 0.0 {
+                        lit += u32::from(self.clear_point(self.vec3(g, 4 + 4 * l), l, ph, pitch, sh, st));
+                        asked += 1;
+                    }
+                }
+                if lit == asked {
+                    nodes += 1;
+                    self.add_node(g, p, &mut acc);
+                } else if lit > 0 {
+                    nodes += 1;
+                    let vis = lit as f32 / asked as f32;
+                    let mut tmp = [0.0f32; 6];
+                    self.add_node(g, p, &mut tmp);
+                    for (a, t) in acc.iter_mut().zip(tmp) {
+                        *a += t * vis;
+                    }
+                }
+                continue;
+            }
             let total = row(&self.nodes, g, W_TOTAL) as usize;
             if total == 0 {
                 continue;
             }
-            if total <= DIRECT {
+            let mixed_unloaded = (flags & FLAG_MIXED_UNLOADED) != 0;
+            if !mixed_unloaded && total <= DIRECT {
                 let first = row(&self.nodes, g, W_FACE) as usize;
                 for f in first..first + total {
                     self.add_leaf(f, p, ph, pitch, &mut acc, sh, st);
@@ -610,8 +822,8 @@ impl FlatLight {
             }
             let first_child = row(&self.nodes, g, W_LO + 3) as usize;
             let child_count = row(&self.nodes, g, W_HI + 3) as usize;
-            if !self.usable(g, p, ph, pitch, eps) {
-                stack.extend(first_child..first_child + child_count);
+            if !self.usable(g, p, ph, pitch, eps, history_eye) {
+                stack.extend((first_child..first_child + child_count).rev());
                 continue;
             }
             // The lobes that face the point, judged from the centroid.
@@ -619,13 +831,15 @@ impl FlatLight {
             let mut facing_lobe = [false; 7];
             facing_lobe[6] = true;
             let mut facing = row(&self.nodes, g, W_COUNTS + 6);
+            let mut has_facing_flux = self.nf(g, 4 + 4 * 6 + 3) > 0.0;
             for (l, normal) in NORMALS.iter().enumerate() {
                 if dot(*normal, sub(p, x)) > 0.0 {
                     facing_lobe[l] = true;
                     facing += row(&self.nodes, g, W_COUNTS + l);
+                    has_facing_flux |= self.nf(g, 4 + 4 * l + 3) > 0.0;
                 }
             }
-            if facing == 0 {
+            if !has_facing_flux || (!mixed_unloaded && facing == 0) {
                 continue;
             }
             let Some(sh) = sh else {
@@ -633,6 +847,17 @@ impl FlatLight {
                 self.add_node(g, p, &mut acc);
                 continue;
             };
+            if mixed_unloaded
+                && (facing as usize <= DIRECT
+                    || (0..7).any(|l| {
+                        facing_lobe[l]
+                            && self.nf(g, 4 + 4 * l + 3) > 0.0
+                            && row(&self.nodes, g, W_COUNTS + l) == 0
+                    }))
+            {
+                stack.extend((first_child..first_child + child_count).rev());
+                continue;
+            }
             if facing as usize <= DIRECT {
                 for (l, &on) in facing_lobe.iter().enumerate().filter(|(_, on)| **on) {
                     debug_assert!(on);
@@ -683,7 +908,7 @@ impl FlatLight {
                 nodes += 1;
                 self.add_node(g, p, &mut acc);
             } else if lit > 0 && sh.rule == RayRule::Adaptive {
-                stack.extend(first_child..first_child + child_count);
+                stack.extend((first_child..first_child + child_count).rev());
             }
         }
         (acc, nodes)
@@ -699,6 +924,18 @@ impl FlatLight {
     /// The same, with the rays of `sh` (if any), and what they cost.
     #[must_use]
     pub fn ambient_cube_with(&self, ph: [i32; 3], sh: Option<&Shadows<'_>>) -> (FlatCube, RayStats) {
+        self.ambient_cube_with_history(ph, sh, None)
+    }
+
+    /// As [`Self::ambient_cube_with`], supplying an optional previous camera eye position `history_eye`
+    /// (metres from grid origin) for the `fault == 4` camera-history control.
+    #[must_use]
+    pub fn ambient_cube_with_history(
+        &self,
+        ph: [i32; 3],
+        sh: Option<&Shadows<'_>>,
+        history_eye: Option<[f32; 3]>,
+    ) -> (FlatCube, RayStats) {
         let h = (0.5 * self.pitch) as f32;
         let p = ph.map(|v| v as f32 * h);
         let mut faces = [[0.0f32; 3]; 6];
@@ -711,15 +948,15 @@ impl FlatLight {
             let mut found = None;
             let mut over = false;
             for _ in 0..64 {
-                let r = self.cut(c, p, ph, eps, sh, &mut st);
-                if r.1 <= self.max_nodes {
+                let r = self.cut(c, p, ph, eps, sh, history_eye, &mut st);
+                if self.fault == 5 || r.1 <= self.max_nodes {
                     found = Some(r);
                     break;
                 }
                 over = true;
                 eps *= 2.0;
             }
-            let (acc, n) = found.unwrap_or_else(|| self.cut(c, p, ph, eps, sh, &mut st));
+            let (acc, n) = found.unwrap_or_else(|| self.cut(c, p, ph, eps, sh, history_eye, &mut st));
             for (face, &e) in faces.iter_mut().zip(&acc) {
                 face[c] = e;
             }
