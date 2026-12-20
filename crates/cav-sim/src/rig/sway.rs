@@ -9,10 +9,14 @@
 //! mutable state, and **no platform transcendentals or `mul_add`** (native and `wasm32` builds
 //! produce identical `f64` bits).
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{PI, SQRT_2, TAU};
 
+use cav_core::forward::Reader;
 use cav_core::portable::{exp as portable_exp, ln as portable_ln};
-use cav_core::sway::{radial_vertical_complex_displacement, radial_vertical_displacement};
+use cav_core::sway::{
+    HarmonicSwaySample, MergeResidualPiece, TowerMergeKernel, centre_of_mass_harmonic, finite_vec3, norm2,
+    radial_vertical_complex_displacement, radial_vertical_displacement, rigid_lean_harmonics,
+};
 use cav_core::time::Time;
 use cav_core::trig::sin_cos_turns;
 use cav_core::wind::{
@@ -1637,6 +1641,214 @@ impl CompiledSway {
             }
         }
         samples
+    }
+
+    /// Evaluates `(ledger_rigid_lean, ledger_point_mass, max_com_shift_m)` for `self` at `tower`
+    /// using exact second-moment bounds over the steady mean lean and all gust harmonics (`TASK-S6-36`).
+    ///
+    /// Accounts for both piece-centre displacement residuals and finite-bone rotational tensor
+    /// residuals (`√2 ‖S_i‖_F |δθ_i|`).
+    ///
+    /// # Panics
+    /// When `bones.len()`, `bone_masses.len()`, `bone_local_coms.len()`, or
+    /// `bone_tensor_norms.len()` differs from `self.bone_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn far_merge_ledgers(
+        &self,
+        bones: &[BoneSpec],
+        parents: &[Option<usize>],
+        bone_masses: &[f64],
+        bone_local_coms: &[Vec3],
+        bone_tensor_norms: &[f64],
+        body_pose: Pose,
+        tower: Vec3,
+        reader: &Reader,
+    ) -> (f64, f64, f64) {
+        assert_eq!(bones.len(), self.bone_count);
+        assert_eq!(bone_masses.len(), self.bone_count);
+        assert_eq!(bone_local_coms.len(), self.bone_count);
+        assert_eq!(bone_tensor_norms.len(), self.bone_count);
+        if !self.has_any_deflection {
+            return (0.0, 0.0, 0.0);
+        }
+        let r = body_pose.rotation;
+        let pose_finite = finite_vec3(body_pose.position)
+            && r.x.is_finite()
+            && r.y.is_finite()
+            && r.z.is_finite()
+            && r.w.is_finite();
+        if !pose_finite || !finite_vec3(tower) || self.bone_count == 0 {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
+        let n = self.bone_count;
+        let mut total_mass = 0.0;
+        let mut cm_body_acc = Vec3::ZERO;
+        let mut c_body = Vec::with_capacity(n);
+        let mut pos_world = Vec::with_capacity(n);
+        for i in 0..n {
+            let m = bone_masses[i];
+            let bone_centre = Vec3::from_array(bones[i].centre);
+            let bone_head = Vec3::from_array(bones[i].head);
+            if !m.is_finite()
+                || !finite_vec3(bone_local_coms[i])
+                || !bone_tensor_norms[i].is_finite()
+                || !finite_vec3(bone_centre)
+                || !finite_vec3(bone_head)
+            {
+                return (f64::NAN, f64::NAN, f64::NAN);
+            }
+            let ci = bone_centre + bone_local_coms[i];
+            c_body.push(ci);
+            pos_world.push(body_pose.apply(ci));
+            total_mass += m;
+            cm_body_acc = cm_body_acc + ci * m;
+        }
+        if !(total_mass.is_finite() && total_mass > 0.0) {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
+        let rest_cm_world = body_pose.apply(cm_body_acc * (1.0 / total_mass));
+        let pivot_world = body_pose.apply(Vec3::from_array(bones[0].head));
+        let r0 = rest_cm_world - pivot_world;
+        let r0_len2 = r0.dot(r0);
+
+        let kernel = TowerMergeKernel::new(reader, tower, rest_cm_world, &pos_world);
+
+        // Precompute ancestor lists per bone.
+        let mut ancs = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut list = Vec::new();
+            let mut cur = Some(i);
+            while let Some(j) = cur {
+                list.push(j);
+                cur = parents[j];
+            }
+            ancs.push(list);
+        }
+
+        let mut led_l1 = 0.0;
+        let mut led_l2 = 0.0;
+        let mut max_cm_shift = 0.0;
+
+        let mut eval_component = |samples: &[HarmonicSwaySample], theta_re: &[Vec3], theta_im: &[Vec3]| {
+            let (_, _, cm_re, cm_im) = centre_of_mass_harmonic(samples);
+            let cm_shift = norm2(cm_re.length(), cm_im.length());
+            max_cm_shift += cm_shift;
+            let lean = rigid_lean_harmonics(samples, pivot_world);
+            let (lean_th_re, lean_th_im) = if r0_len2 > 0.0 {
+                (r0.cross(cm_re) * (1.0 / r0_len2), r0.cross(cm_im) * (1.0 / r0_len2))
+            } else {
+                (Vec3::ZERO, Vec3::ZERO)
+            };
+
+            let mut l1_pieces = Vec::with_capacity(n);
+            let mut l2_pieces = Vec::with_capacity(n);
+            for i in 0..n {
+                let full_i = &samples[i];
+                let lean_i = &lean[i];
+                let d_th_re = theta_re[i] - lean_th_re;
+                let d_th_im = theta_im[i] - lean_th_im;
+                let d_th_mag = norm2(d_th_re.length(), d_th_im.length());
+                let th_mag = norm2(theta_re[i].length(), theta_im[i].length());
+                let s_norm = bone_tensor_norms[i];
+                l1_pieces.push(MergeResidualPiece {
+                    position: full_i.position,
+                    mass_kg: full_i.mass_kg,
+                    diff_re: full_i.re - lean_i.re,
+                    diff_im: full_i.im - lean_i.im,
+                    rem_re: full_i.re - lean_i.re,
+                    rem_im: full_i.im - lean_i.im,
+                    tensor_residual_kg_m2: SQRT_2 * s_norm * d_th_mag,
+                });
+                l2_pieces.push(MergeResidualPiece {
+                    position: full_i.position,
+                    mass_kg: full_i.mass_kg,
+                    diff_re: full_i.re - cm_re,
+                    diff_im: full_i.im - cm_im,
+                    rem_re: full_i.re,
+                    rem_im: full_i.im,
+                    tensor_residual_kg_m2: SQRT_2 * s_norm * th_mag,
+                });
+            }
+            led_l1 += kernel.evaluate(&l1_pieces);
+            led_l2 += kernel.evaluate(&l2_pieces);
+        };
+
+        // 1. Steady mean lean (`u_mean_turns`).
+        if self.u_mean_turns.iter().any(|&v| v != 0.0) {
+            let mut mean_poses: Vec<Pose> = Vec::with_capacity(n);
+            for (i, bone) in bones.iter().take(n).enumerate() {
+                let head = Vec3::from_array(bone.head);
+                let angle_u = self.u_mean_turns[i];
+                let swing =
+                    if angle_u == 0.0 { Quat::IDENTITY } else { Quat::from_axis_turns(self.axis_u, angle_u) };
+                mean_poses.push(super::compose(parents[i].map(|p| mean_poses[p]), swing, head));
+            }
+            let axis_u_world = body_pose.rotation.rotate(self.axis_u);
+            let mut samples_mean = Vec::with_capacity(n);
+            let mut th_re = Vec::with_capacity(n);
+            let th_im = vec![Vec3::ZERO; n];
+            for i in 0..n {
+                let disp_world = body_pose.rotation.rotate(mean_poses[i].apply(c_body[i]) - c_body[i]);
+                samples_mean.push(HarmonicSwaySample {
+                    position: pos_world[i],
+                    mass_kg: bone_masses[i],
+                    re: disp_world,
+                    im: Vec3::ZERO,
+                });
+                let total_u: f64 = ancs[i].iter().map(|&j| self.u_mean_turns[j] * TAU).sum();
+                th_re.push(axis_u_world * total_u);
+            }
+            eval_component(&samples_mean, &th_re, &th_im);
+        }
+
+        // 2. Along-wind and cross-wind gust harmonics.
+        let mut eval_plane = |len: usize, axis: Vec3, cos_t: &[f64], sin_t: &[f64]| {
+            let axis_world = body_pose.rotation.rotate(axis);
+            for hm in 0..len {
+                let mut samples = Vec::with_capacity(n);
+                let mut th_re = Vec::with_capacity(n);
+                let mut th_im = Vec::with_capacity(n);
+                let mut active = false;
+                for i in 0..n {
+                    let mut re_body = Vec3::ZERO;
+                    let mut im_body = Vec3::ZERO;
+                    let mut sum_th_re = 0.0;
+                    let mut sum_th_im = 0.0;
+                    for &j in &ancs[i] {
+                        let idx = j * len + hm;
+                        let theta_re = TAU * cos_t[idx];
+                        let theta_im = TAU * sin_t[idx];
+                        if theta_re == 0.0 && theta_im == 0.0 {
+                            continue;
+                        }
+                        active = true;
+                        let lever = axis.cross(c_body[i] - Vec3::from_array(bones[j].head));
+                        re_body = re_body + lever * theta_re;
+                        im_body = im_body + lever * theta_im;
+                        sum_th_re += theta_re;
+                        sum_th_im += theta_im;
+                    }
+                    samples.push(HarmonicSwaySample {
+                        position: pos_world[i],
+                        mass_kg: bone_masses[i],
+                        re: body_pose.rotation.rotate(re_body),
+                        im: body_pose.rotation.rotate(im_body),
+                    });
+                    th_re.push(axis_world * sum_th_re);
+                    th_im.push(axis_world * sum_th_im);
+                }
+                if active {
+                    eval_component(&samples, &th_re, &th_im);
+                }
+            }
+        };
+
+        let u_len = if self.u_cos_turns.is_empty() { 0 } else { self.wind.u_harmonics().len() };
+        let v_len = if self.v_cos_turns.is_empty() { 0 } else { self.wind.v_harmonics().len() };
+        eval_plane(u_len, self.axis_u, &self.u_cos_turns, &self.u_sin_turns);
+        eval_plane(v_len, self.axis_v, &self.v_cos_turns, &self.v_sin_turns);
+
+        (led_l1, led_l2, max_cm_shift)
     }
 }
 

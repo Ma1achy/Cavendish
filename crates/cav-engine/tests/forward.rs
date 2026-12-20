@@ -1871,6 +1871,7 @@ fn sway_ledger_is_carried_over_wire_and_reported_in_replies_and_text() {
     let direct = read::contribution(&scene, read::SourceId::Body(0), &shots, &|| false).unwrap();
     assert_eq!(contrib.sway, direct.sway);
     assert_eq!(contrib.non_sway_estimates, direct.non_sway_estimates);
+    assert_eq!(contrib.merge_estimates, direct.merge_estimates);
 
     let read_req =
         cav_engine::forward::wire::reading_request(&scene, cav_core::time::Time::from_seconds(2.0));

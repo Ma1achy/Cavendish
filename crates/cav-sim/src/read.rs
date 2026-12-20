@@ -735,10 +735,15 @@ pub struct Contribution {
     /// The same for each tower on its own, radians, in the towers' order (includes any unread
     /// visual-sway ledger bound for this source).
     pub estimates: Vec<f64>,
-    /// Per-tower non-sway quadrature/world error estimate before adding `sway` (`estimates[at] =
-    /// non_sway_estimates[at] + sway[at]`), so [`Signal::add_in`] combines sources without
-    /// floating-point subtraction.
+    /// Per-tower non-sway quadrature/world error estimate before adding `sway` or
+    /// `merge_estimates` (`estimates[at] = non_sway_estimates[at] + sway[at] +
+    /// merge_estimates[at]`), so [`Signal::add_in`] combines sources without floating-point
+    /// subtraction.
     pub non_sway_estimates: Vec<f64>,
+    /// Per-tower physical sway far-merge second-moment ledger (`TASK-S6-36`), radians: summed
+    /// additively across far-merged swaying rigs in [`Signal::add_in`] while keeping
+    /// [`TowerSwayLedger::ledger`] at `0.0` for `SwayRung::Physical`.
+    pub merge_estimates: Vec<f64>,
     /// Whether every shot's read settled to the tolerance and read all of the source's matter.
     /// When false, `estimate` is not a bound on the error: it is how far the worst read was from
     /// settling, or (with [`Self::truncated`]) the quadrature's error on part of the matter only.
@@ -782,7 +787,8 @@ impl Contribution {
             + self.upper.capacity()
             + self.gradiometer.capacity()
             + self.estimates.capacity()
-            + self.non_sway_estimates.capacity())
+            + self.non_sway_estimates.capacity()
+            + self.merge_estimates.capacity())
             * size_of::<f64>()
             + world_bytes
             + sway_bytes
@@ -1129,6 +1135,7 @@ fn contribution_with(
         estimate: 0.0,
         estimates: vec![0.0; towers.len()],
         non_sway_estimates: vec![0.0; towers.len()],
+        merge_estimates: vec![0.0; towers.len()],
         settled: true,
         truncated: None,
         world: None,
@@ -1222,41 +1229,44 @@ fn contribution_with(
             let live_bound = |reader: &Reader, tower: Vec3, readout: Time| -> f64 {
                 live_ledger(spec, &poses, n, live_mass, reader, tower, readout)
             };
-            let read_one =
-                |reader: &Reader, tower: Vec3, readout: Time| -> (cav_core::forward::Audited, bool) {
-                    let (mut audited, crossed) = match &voxels {
-                        Some(voxels) => (voxels.read(reader, tower, readout), false),
-                        None => {
-                            // The body is watched as it is read: the crossing check costs no node of its own.
-                            let watched = Watched::new(&body);
-                            let audited = if fixed_rule {
-                                // The first level of the Gauss rule alone: no audit, no estimate.
-                                let reading = reader.read(tower, &watched, readout);
-                                cav_core::forward::Audited {
-                                    reading,
-                                    estimate: None,
-                                    halvings: 0,
-                                    settled: true,
-                                    nodes: 0,
-                                }
-                            } else {
-                                reader.read_to(tower, &watched, readout, PHASE_TOLERANCE)
-                            };
-                            (audited, watched.crossed())
-                        }
-                    };
-                    let bound = live_bound(reader, tower, readout);
-                    if bound.is_nan() {
-                        audited.estimate = Some(f64::INFINITY);
-                        audited.settled = false;
-                    } else if bound > 0.0 {
-                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
-                        if !bound.is_finite() {
-                            audited.settled = false;
-                        }
+            let read_one = |tower_idx: usize,
+                            reader: &Reader,
+                            tower: Vec3,
+                            readout: Time|
+             -> (cav_core::forward::Audited, bool) {
+                let (mut audited, crossed) = match &voxels {
+                    Some(voxels) => (voxels.read(tower_idx, reader, tower, readout), false),
+                    None => {
+                        // The body is watched as it is read: the crossing check costs no node of its own.
+                        let watched = Watched::new(&body);
+                        let audited = if fixed_rule {
+                            // The first level of the Gauss rule alone: no audit, no estimate.
+                            let reading = reader.read(tower, &watched, readout);
+                            cav_core::forward::Audited {
+                                reading,
+                                estimate: None,
+                                halvings: 0,
+                                settled: true,
+                                nodes: 0,
+                            }
+                        } else {
+                            reader.read_to(tower, &watched, readout, PHASE_TOLERANCE)
+                        };
+                        (audited, watched.crossed())
                     }
-                    (audited, crossed)
                 };
+                let bound = live_bound(reader, tower, readout);
+                if bound.is_nan() {
+                    audited.estimate = Some(f64::INFINITY);
+                    audited.settled = false;
+                } else if bound > 0.0 {
+                    audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+                    if !bound.is_finite() {
+                        audited.settled = false;
+                    }
+                }
+                (audited, crossed)
+            };
             // Every value has its place before any is computed: the three channels are cut into
             // pieces of one tower's consecutive shots, and each piece is filled by whichever
             // thread takes it. A shot's value depends on the scene and its own readout time and
@@ -1296,7 +1306,8 @@ fn contribution_with(
                     }
                     // The tower's own readout: the array's, and the tower's offset.
                     let readout = shots.readout(piece.at, k);
-                    let (audited, crossed) = read_one(readers.of(piece.at), base(tower.position), readout);
+                    let (audited, crossed) =
+                        read_one(piece.at, readers.of(piece.at), base(tower.position), readout);
                     let (lower, upper) = (audited.reading.lower, audited.reading.upper);
                     let estimate = audited.estimate.unwrap_or(0.0);
                     // Whatever stopped the audit short of its tolerance (the halvings, the work
@@ -1413,17 +1424,32 @@ fn contribution_with(
                     ));
                 }
             }
-            if let Some(sway) = sway_ledger {
-                for (at, est) in out.estimates.iter_mut().enumerate() {
-                    if let Some(t) = sway.towers.get(at)
-                        && t.ledger > 0.0
-                    {
-                        *est += t.ledger;
-                        out.estimate = out.estimate.max(*est);
+            if let Some(voxels) = &voxels {
+                for (at, slot) in out.merge_estimates.iter_mut().enumerate() {
+                    let merge = voxels.merge_ledger(at);
+                    if merge.is_nan() {
+                        *slot = f64::INFINITY;
+                        out.settled = false;
+                    } else if merge > 0.0 {
+                        *slot = merge;
+                        if !merge.is_finite() {
+                            out.settled = false;
+                        }
                     }
                 }
-                out.sway = Some(sway);
             }
+            for (at, est) in out.estimates.iter_mut().enumerate() {
+                let sway_est = sway_ledger.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
+                let merge_est = out.merge_estimates[at];
+                if sway_est > 0.0 {
+                    *est += sway_est;
+                }
+                if merge_est > 0.0 {
+                    *est += merge_est;
+                }
+                out.estimate = out.estimate.max(*est);
+            }
+            out.sway = sway_ledger;
         }
     }
     Some(out)
@@ -1547,12 +1573,68 @@ enum Shaped<'a> {
     Exact(Box<ExactBody<Place<'a>>>),
     /// A walker: every bone's tree at the bone's pose, summed in bone order (TASK-S6-02).
     Rigged(Box<crate::rig::Rigged>),
+    /// Physically-promoted swaying rig with per-tower far-merge ladder (`TASK-S6-36`, `sway.md` §4.6).
+    SwayMerged(Box<SwayRigTowers>),
 }
+
+/// Per-tower far-merge sources and second-moment ledgers for a physically-promoted swaying rig.
+struct SwayRigTowers {
+    full: Option<crate::rig::Rigged>,
+    per_tower: Vec<TowerSwayRead>,
+}
+
+enum TowerSwayRead {
+    Full {
+        max_nodes: u64,
+    },
+    Merged {
+        source: crate::sway_ledger::FarMergeSwaySource,
+        static_higher: Option<cav_core::forward::Audited>,
+        merge_ledger: f64,
+        max_nodes: u64,
+    },
+}
+
+fn read_rigged(
+    reader: &Reader,
+    source: &crate::rig::Rigged,
+    tower: Vec3,
+    readout: Time,
+    max_nodes: u64,
+) -> cav_core::forward::Audited {
+    let mut audited = reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, max_nodes);
+    if let Some(ledger) = source.graded_ledger() {
+        let bound = reader.read(tower, &ledger, readout);
+        let bound = bound.lower.abs() + bound.upper.abs();
+        let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+        if bound > 0.0 {
+            audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
+        }
+    }
+    audited
+}
+
 /// Each tower's reading of a still body, by the bits of the tower's position and its instrument's key.
 type StillReadings = Vec<(Vec<u64>, cav_core::forward::Audited)>;
 
 impl VoxelBody<'_> {
-    fn read(&self, reader: &Reader, tower: Vec3, readout: Time) -> cav_core::forward::Audited {
+    fn merge_ledger(&self, tower_idx: usize) -> f64 {
+        match &self.source {
+            Shaped::SwayMerged(sway) => match sway.per_tower.get(tower_idx) {
+                Some(TowerSwayRead::Merged { merge_ledger, .. }) => *merge_ledger,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        }
+    }
+
+    fn read(
+        &self,
+        tower_idx: usize,
+        reader: &Reader,
+        tower: Vec3,
+        readout: Time,
+    ) -> cav_core::forward::Audited {
         let read = || match &self.source {
             Shaped::Leaves(source) => {
                 let mut audited =
@@ -1570,19 +1652,27 @@ impl VoxelBody<'_> {
                 }
                 audited
             }
-            Shaped::Rigged(source) => {
-                let mut audited =
-                    reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
-                if let Some(ledger) = source.graded_ledger() {
-                    let bound = reader.read(tower, &ledger, readout);
-                    let bound = bound.lower.abs() + bound.upper.abs();
-                    let bound = if bound.is_nan() { f64::INFINITY } else { bound };
-                    if bound > 0.0 {
-                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + bound);
-                    }
+            Shaped::Rigged(source) => read_rigged(reader, source.as_ref(), tower, readout, self.max_nodes),
+            Shaped::SwayMerged(sway) => match &sway.per_tower[tower_idx] {
+                TowerSwayRead::Full { max_nodes } => {
+                    let full =
+                        sway.full.as_ref().expect("full rigged source built when any tower is FullPieces");
+                    read_rigged(reader, full, tower, readout, *max_nodes)
                 }
-                audited
-            }
+                TowerSwayRead::Merged { source, static_higher, max_nodes, .. } => {
+                    let mut audited =
+                        reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, *max_nodes);
+                    if let Some(sh) = static_higher {
+                        audited.reading.lower += sh.reading.lower;
+                        audited.reading.upper += sh.reading.upper;
+                        if let Some(sh_est) = sh.estimate {
+                            audited.estimate = Some(audited.estimate.unwrap_or(0.0) + sh_est);
+                        }
+                        audited.settled &= sh.settled;
+                    }
+                    audited
+                }
+            },
             Shaped::Exact(source) => {
                 let mut audited =
                     reader.read_to_within(tower, source.as_ref(), readout, PHASE_TOLERANCE, self.max_nodes);
@@ -1761,7 +1851,21 @@ fn rigged_body<'a>(
     let static_pose = matches!(body.motion, crate::Motion::Static { .. })
         && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant);
 
-    let (source, active_moving, sway_ledger) = if let crate::rig::Gait::Sway(sway) = &rig.gait {
+    let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
+    let share = kernel_share(spec);
+    let check_work = |cubes: usize, bones: usize| -> Result<u64, String> {
+        let per_node = 4 * cubes as u64;
+        if first * per_node > share {
+            return Err(format!(
+                "{cubes} leaves in {bones} bones × {first} flight nodes is more than the {share} cube evaluations \
+                 one read may make of this body ({MAX_KERNEL_WORK} a read, shared by the scene's voxel bodies); \
+                 use a coarser pitch"
+            ));
+        }
+        Ok(share / per_node.max(1))
+    };
+
+    if let crate::rig::Gait::Sway(sway) = &rig.gait {
         let compiled = std::sync::Arc::new(rig.compiled()?);
         let trees = rig.trees(&spec.materials)?;
         let masses: Vec<f64> = trees.iter().map(|t| t.body().mass).collect();
@@ -1791,8 +1895,25 @@ fn rigged_body<'a>(
                     body.exists(),
                     &breaks,
                 )?;
-                (source, false, Some(ledger))
-            } else {
+                let max_nodes = check_work(source.cubes(), source.len())?;
+                let still = (body.appears.is_none() && body.vanishes.is_none())
+                    .then(|| std::sync::Mutex::new(Vec::new()));
+                return Ok((
+                    VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes, still },
+                    Some(ledger),
+                ));
+            }
+
+            // Physical sway: apply the per-tower far-merge ladder (`TASK-S6-36`, `sway.md` §4.6).
+            let tolerance = sway.tolerance.unwrap_or(cav_core::sway::DEFAULT_POPULATION_TOLERANCE_RAD);
+            let merge_rig = std::sync::Arc::new(crate::sway_ledger::SwayFarMergeRig::from_trees(
+                rig,
+                std::sync::Arc::clone(&compiled),
+                &trees,
+            ));
+            let plans = merge_rig.plan_towers(&tower_readers, &tower_positions, body_pose, tolerance, None);
+            let any_full = plans.iter().any(|p| p.rung == cav_core::sway::SwayMergeRung::FullPieces);
+            let full = if any_full {
                 let source = crate::rig::Rigged::from_compiled_trees(
                     rig,
                     compiled,
@@ -1802,52 +1923,105 @@ fn rigged_body<'a>(
                     body.exists(),
                     &breaks,
                 )?;
-                (source, rig.is_moving(), Some(ledger))
-            }
-        } else {
-            let tolerance = sway.tolerance.unwrap_or(cav_core::sway::DEFAULT_POPULATION_TOLERANCE_RAD);
-            let ledger = SwayLedger {
-                tolerance,
-                towers: vec![
-                    TowerSwayLedger { ledger: 0.0, visual_objects: 0, physical_objects: 1 };
-                    spec.array.towers.len()
-                ],
+                let _ = check_work(source.cubes(), source.len())?;
+                Some(source)
+            } else {
+                None
             };
-            let source = crate::rig::Rigged::from_compiled_trees(
-                rig,
-                compiled,
-                trees,
-                &shared,
-                n,
-                body.exists(),
-                &breaks,
-            )?;
-            (source, rig.is_moving(), Some(ledger))
+            let full_max_nodes = full.as_ref().map_or(1, |s| share / (4 * s.cubes() as u64).max(1));
+            let merged_max_nodes = share / 4;
+            if first * 4 > share && !any_full {
+                return Err(format!(
+                    "1 merged sway evaluation × {first} flight nodes is more than the {share} cube evaluations \
+                     one read may make of this body ({MAX_KERNEL_WORK} a read, shared by the scene's voxel bodies)"
+                ));
+            }
+            let infinite_life = body.appears.is_none() && body.vanishes.is_none();
+            let mut per_tower = Vec::with_capacity(plans.len());
+            for (at, plan) in plans.into_iter().enumerate() {
+                match plan.rung {
+                    cav_core::sway::SwayMergeRung::FullPieces => {
+                        per_tower.push(TowerSwayRead::Full { max_nodes: full_max_nodes });
+                    }
+                    cav_core::sway::SwayMergeRung::RigidLean => {
+                        let source = crate::sway_ledger::FarMergeSwaySource::new(
+                            std::sync::Arc::clone(&merge_rig),
+                            std::sync::Arc::clone(&shared),
+                            n,
+                            body.exists(),
+                            breaks.clone(),
+                            cav_core::sway::SwayMergeRung::RigidLean,
+                            false,
+                        );
+                        per_tower.push(TowerSwayRead::Merged {
+                            source,
+                            static_higher: None,
+                            merge_ledger: plan.ledger,
+                            max_nodes: merged_max_nodes,
+                        });
+                    }
+                    cav_core::sway::SwayMergeRung::MovingPointMass => {
+                        let source = crate::sway_ledger::FarMergeSwaySource::new(
+                            std::sync::Arc::clone(&merge_rig),
+                            std::sync::Arc::clone(&shared),
+                            n,
+                            body.exists(),
+                            breaks.clone(),
+                            cav_core::sway::SwayMergeRung::MovingPointMass,
+                            !infinite_life,
+                        );
+                        let static_higher = infinite_life.then(|| {
+                            source.static_rest_higher_reading(readers.of(at), tower_positions[at], body_pose)
+                        });
+                        per_tower.push(TowerSwayRead::Merged {
+                            source,
+                            static_higher,
+                            merge_ledger: plan.ledger,
+                            max_nodes: merged_max_nodes,
+                        });
+                    }
+                }
+            }
+            let still = (!rig.is_moving() && infinite_life).then(|| std::sync::Mutex::new(Vec::new()));
+            return Ok((
+                VoxelBody {
+                    source: Shaped::SwayMerged(Box::new(SwayRigTowers { full, per_tower })),
+                    max_nodes: full_max_nodes,
+                    still,
+                },
+                Some(ledger),
+            ));
         }
-    } else {
-        let source = crate::rig::Rigged::new(rig, &spec.materials, &shared, n, body.exists(), &breaks)?;
-        (source, rig.is_moving(), None)
-    };
 
-    let per_node = 4 * source.cubes() as u64;
-    let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
-    let share = kernel_share(spec);
-    if first * per_node > share {
-        return Err(format!(
-            "{} leaves in {} bones × {first} flight nodes is more than the {share} cube evaluations one read \
-             may make of this body ({MAX_KERNEL_WORK} a read, shared by the scene's voxel bodies); use a \
-             coarser pitch",
-            source.cubes(),
-            source.len()
+        let tolerance = sway.tolerance.unwrap_or(cav_core::sway::DEFAULT_POPULATION_TOLERANCE_RAD);
+        let ledger = SwayLedger {
+            tolerance,
+            towers: vec![
+                TowerSwayLedger { ledger: 0.0, visual_objects: 0, physical_objects: 1 };
+                spec.array.towers.len()
+            ],
+        };
+        let source = crate::rig::Rigged::from_compiled_trees(
+            rig,
+            compiled,
+            trees,
+            &shared,
+            n,
+            body.exists(),
+            &breaks,
+        )?;
+        let max_nodes = check_work(source.cubes(), source.len())?;
+        return Ok((
+            VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes, still: None },
+            Some(ledger),
         ));
     }
-    // A walker that holds still, with no turn and no motion, reads the same at every shot.
-    let still = (!active_moving && static_pose && body.appears.is_none() && body.vanishes.is_none())
+
+    let source = crate::rig::Rigged::new(rig, &spec.materials, &shared, n, body.exists(), &breaks)?;
+    let max_nodes = check_work(source.cubes(), source.len())?;
+    let still = (!rig.is_moving() && static_pose && body.appears.is_none() && body.vanishes.is_none())
         .then(|| std::sync::Mutex::new(Vec::new()));
-    Ok((
-        VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes: share / per_node.max(1), still },
-        sway_ledger,
-    ))
+    Ok((VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes, still }, None))
 }
 
 /// The uniform density of `Exact` body `n` whose solid is `solid`: its material's (kg/m³), or its
@@ -1966,9 +2140,12 @@ pub struct Signal {
     /// estimate of any one source's any shot at that tower, plus the sum of unread visual-sway
     /// bounds at that tower (`TASK-S6-35`).
     pub estimates: Vec<f64>,
-    /// Largest non-sway estimate per tower so `estimates[at] = non_sway_estimates[at] + sway[at]`
-    /// composes cleanly across multiple sources without floating-point subtraction.
+    /// Per-tower estimate composition: `estimates[at] = non_sway_estimates[at] + sway[at] +
+    /// merge_estimates[at]`, combining quadrature maxima with additive visual-sway and physical
+    /// far-merge ledgers without floating-point subtraction (`TASK-S6-35`, `TASK-S6-36`).
     non_sway_estimates: Vec<f64>,
+    /// Additive per-tower physical sway far-merge ledger sum across sources (`TASK-S6-36`).
+    merge_estimates: Vec<f64>,
     /// Whether every read of every source settled to the tolerance and read all its matter.
     pub settled: bool,
     /// `Some(r)` when some source's matter was left out: the world read only within `r` metres
@@ -2011,7 +2188,8 @@ impl Signal {
                 + self.uldm.capacity()
                 + self.noise.capacity()
                 + self.estimates.capacity()
-                + self.non_sway_estimates.capacity())
+                + self.non_sway_estimates.capacity()
+                + self.merge_estimates.capacity())
                 * size_of::<f64>()
             + self.valid.capacity() * size_of::<bool>()
             + world_bytes
@@ -2052,6 +2230,7 @@ impl Signal {
             estimate: 0.0,
             estimates: vec![0.0; towers],
             non_sway_estimates: vec![0.0; towers],
+            merge_estimates: vec![0.0; towers],
             settled: true,
             truncated: None,
             world: None,
@@ -2113,12 +2292,16 @@ impl Signal {
         for (at, own) in self.estimates.iter_mut().enumerate() {
             let part_other =
                 contribution.non_sway_estimates.get(at).copied().unwrap_or(contribution.estimates[at]);
+            let part_merge = contribution.merge_estimates.get(at).copied().unwrap_or(0.0);
             self.non_sway_estimates[at] = self.non_sway_estimates[at].max(part_other);
+            self.merge_estimates[at] += part_merge;
             let total_sway = self.sway.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
-            *own = if total_sway > 0.0 {
-                self.non_sway_estimates[at] + total_sway
-            } else {
-                self.non_sway_estimates[at]
+            let total_merge = self.merge_estimates[at];
+            *own = match (total_sway > 0.0, total_merge > 0.0) {
+                (false, false) => self.non_sway_estimates[at],
+                (true, false) => self.non_sway_estimates[at] + total_sway,
+                (false, true) => self.non_sway_estimates[at] + total_merge,
+                (true, true) => self.non_sway_estimates[at] + total_sway + total_merge,
             };
         }
         self.estimate = self.estimate.max(contribution.estimate);
