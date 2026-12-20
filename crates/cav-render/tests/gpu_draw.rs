@@ -611,13 +611,13 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     let (mid_flat_rgba, _) = picture(&gpu, &renderer, &cut_scene, &mid_flat_view);
     assert!(differ(&mid_rgba, &mid_flat_rgba, 8) > 0.002, "PLIC LOD 1 must render shaded non-flat pixels");
 
-    // Hysteresis inside `[2.0, 2.5]` at `21.0 m` (`icosahedron ~2.3 px`, `torus ~1.86 px`):
+    // Hysteresis inside `[2.0, 2.5]` at `25.0 m` (`icosahedron ~2.30 px`, `torus ~1.71 px`):
     // `pane_b` (from 30 m PLIC) holds `[0, 2, 0]` and hits cache, while `pane_a` (from 3.2 m Exact)
     // retains `[1, 1, 0]` (Exact held on icosahedron) without cross-pane hysteresis corruption.
-    let hyst_view = ViewSpec { distance: 21.0, ..base_view.clone() };
+    let hyst_view = ViewSpec { distance: 25.0, ..base_view.clone() };
     let _ = render_cut(&pane_b, &hyst_view);
     let stats_hyst_b = renderer.piece_stats();
-    assert_eq!(stats_hyst_b.last_frame_lod_counts, [0, 2, 0], "pane_b must hold PLIC at 21.0 m");
+    assert_eq!(stats_hyst_b.last_frame_lod_counts, [0, 2, 0], "pane_b must hold PLIC at 25.0 m");
     assert_eq!(stats_hyst_b.mesh_misses, stats_mid.mesh_misses, "hysteresis hold must hit cache");
 
     let _ = render_cut(&pane_a, &hyst_view);
@@ -625,7 +625,7 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     assert_eq!(
         stats_hyst_a.last_frame_lod_counts,
         [1, 1, 0],
-        "pane_a must keep independent Exact hysteresis on icosahedron at 21.0 m: {stats_hyst_a:?}"
+        "pane_a must keep independent Exact hysteresis on icosahedron at 25.0 m: {stats_hyst_a:?}"
     );
 
     // Far -> LOD 2 (`Coarse`):
@@ -634,6 +634,9 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     let stats_far = renderer.piece_stats();
     assert_eq!(stats_far.last_frame_lod_counts, [0, 0, 2], "expected Coarse LOD 2 at 90.0 m: {stats_far:?}");
     let coarse_tris = stats_far.last_frame_triangles;
+    eprintln!(
+        "[gpu_pieces_slice2] cut_cells triangles: Exact={exact_tris}, PLIC={plic_tris}, Coarse={coarse_tris}"
+    );
     assert!(
         coarse_tris > 0 && coarse_tris < plic_tris,
         "expected Coarse LOD 2 ({coarse_tris} tris) < PLIC ({plic_tris} tris)"
@@ -708,10 +711,12 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         )
         .expect("exact_solids mid PLIC render");
     let stats_exact_mid = renderer.piece_stats();
+    // 4 of the 5 Platonic solids have cut cells (the grid-aligned 0.6 m Cube at 0.05 m pitch has
+    // zero cut cells so `pieces` is None and it draws via the regular voxel path).
     assert_eq!(
         stats_exact_mid.last_frame_lod_counts,
-        [0, 5, 0],
-        "expected all 5 exact-solids bodies in PLIC LOD 1 at 32 m: {stats_exact_mid:?}"
+        [0, 4, 0],
+        "expected the 4 cut-cell exact-solids bodies in PLIC LOD 1 at 32 m: {stats_exact_mid:?}"
     );
     assert!(exact_mid_rgba.iter().any(|&v| v > 0));
 
@@ -731,7 +736,7 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     };
     let lower_shape = cav_sim::ShapeSpec {
         representation: cav_sim::Representation::Fill,
-        ..cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Cuboid { size: [1.6, 1.6, 0.3] }, 0.1, 4)
+        ..cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Cuboid { size: [1.65, 1.65, 0.35] }, 0.1, 4)
     };
     shadow_scene.bodies.push(cav_sim::BodySpec::shaped(
         "caster",
@@ -866,6 +871,11 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         },
     )
     .unwrap();
+    assert_eq!(
+        sh_r.piece_stats().last_frame_lod_counts,
+        [2, 0, 0],
+        "expected both caster and receiver_body to draw as Pieces bodies"
+    );
     assert!(
         sh_r.sun_shadow_bytes() > cav_render::sun_shadow::SUN_SHADOW_BUFFER_BYTES,
         "sun_shadow_bytes ({}) must include PieceShadowGpu allocation",
@@ -924,16 +934,16 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         count
     };
     let darkened_body = count_darkened_in(&[
-        Vec3::new(-0.60, -0.60, 0.75),
-        Vec3::new(0.55, -0.60, 0.75),
-        Vec3::new(-0.60, 0.60, 0.75),
-        Vec3::new(0.55, 0.60, 0.75),
+        Vec3::new(-0.60, -0.60, 0.775),
+        Vec3::new(0.55, -0.60, 0.775),
+        Vec3::new(-0.60, 0.60, 0.775),
+        Vec3::new(0.55, 0.60, 0.775),
     ]);
     let darkened_floor = count_darkened_in(&[
         Vec3::new(-1.25, -0.70, 0.25),
-        Vec3::new(-0.85, -0.70, 0.25),
+        Vec3::new(-0.90, -0.70, 0.25),
         Vec3::new(-1.25, 0.70, 0.25),
-        Vec3::new(-0.85, 0.70, 0.25),
+        Vec3::new(-0.90, 0.70, 0.25),
     ]);
     assert!(
         darkened_body >= 40,

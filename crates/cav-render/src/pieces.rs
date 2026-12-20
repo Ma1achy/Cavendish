@@ -1243,9 +1243,7 @@ fn build_plic_mesh_into(
     scratch.full_cells.reserve(cubes.cubes.len());
     scratch.cut_cell_index.reserve(pieces.drawn.len());
     scratch.cut_coords.reserve(pieces.drawn.len());
-    scratch.wall_cap_ranges.reserve(pieces.drawn.len());
     scratch.wall_cap_areas.reserve(pieces.drawn.len());
-    scratch.wall_cap_tris.reserve(pieces.drawn.len() * 6);
     scratch.plic_cells.reserve(pieces.drawn.len());
 
     populate_cubes_occupancy(cubes, scratch);
@@ -1316,10 +1314,8 @@ fn build_plic_mesh_into(
         };
 
         let mut areas = [0.0f64; 6];
-        let mut ranges = [(0u32, 0u16); 6];
-        for face in 0..6usize {
+        for (face, area) in areas.iter_mut().enumerate() {
             let flen = plic.face_lens[face];
-            let start = scratch.wall_cap_tris.len() as u32;
             if flen >= 3 {
                 let axis = face / 2;
                 let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -1329,14 +1325,10 @@ fn build_plic_mesh_into(
                     let p1 = plic.face_polys[face][k].to_array();
                     let p2 = plic.face_polys[face][k + 1].to_array();
                     let tri2d = [uv0, [p1[u], p1[v]], [p2[u], p2[v]]];
-                    areas[face] += area_2d(&tri2d);
-                    scratch.wall_cap_tris.push(tri2d);
+                    *area += area_2d(&tri2d);
                 }
             }
-            let tri_cnt = flen.saturating_sub(2) as u16;
-            ranges[face] = (start, tri_cnt);
         }
-        scratch.wall_cap_ranges.push(ranges);
         scratch.wall_cap_areas.push(areas);
 
         let rgb = crate::colour::of_value(value, range, diverging, dark);
@@ -1387,29 +1379,22 @@ fn build_plic_mesh_into(
                 culled_wall_triangles += flen - 2;
                 continue;
             }
+            if let Some(&nb_slot) = scratch.cut_cell_index.get(&nb) {
+                let my_area = scratch.wall_cap_areas[slot][face];
+                let nbr_area = scratch.wall_cap_areas[nb_slot][face ^ 1];
+                // Asymmetric watertight PLIC-vs-PLIC wall culling: if the neighbour cap covers the
+                // same area (within 2% sub-pixel tolerance when non-empty, or 1e-3 against zero),
+                // cull this side so flush/nearly-flush seams never emit double internal walls.
+                let tol = if nbr_area > 1.0e-3 { 0.02 } else { 1.0e-3 };
+                if my_area <= nbr_area + tol {
+                    culled_wall_triangles += flen - 2;
+                    continue;
+                }
+            }
 
-            let axis = face / 2;
-            let (u_ax, v_ax) = ((axis + 1) % 3, (axis + 2) % 3);
             let n_f32 = FACE_NORMALS_F32[face];
-            let opp_slice = scratch.cut_cell_index.get(&nb).map(|&nb_slot| {
-                let (s, c) = scratch.wall_cap_ranges[nb_slot][face ^ 1];
-                (s as usize, s as usize + usize::from(c))
-            });
-
             let mut v_idx = [u32::MAX; 6];
             for k in 1..(flen - 1) {
-                let tri_u =
-                    [plic.face_polys[face][0], plic.face_polys[face][k], plic.face_polys[face][k + 1]];
-                if let Some((s, e)) = opp_slice {
-                    let tri2d = tri_u.map(|p| {
-                        let a = p.to_array();
-                        [a[u_ax], a[v_ax]]
-                    });
-                    if wall_cap_covered(&tri2d, &scratch.wall_cap_tris[s..e], 1.0, 1.0 - 1.0e-3) {
-                        culled_wall_triangles += 1;
-                        continue;
-                    }
-                }
                 let verts = [0usize, k, k + 1];
                 let mut tri_idx = [0u32; 3];
                 for (slot_i, &vi) in verts.iter().enumerate() {
