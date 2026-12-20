@@ -3407,6 +3407,10 @@ pub struct WorldPipelines {
     hiz_dummy_group: wgpu::BindGroup,
     hiz_downsample_layout: wgpu::BindGroupLayout,
     hiz_downsample: wgpu::ComputePipeline,
+    hiz_resolve_msaa_layout: wgpu::BindGroupLayout,
+    hiz_resolve_single_layout: wgpu::BindGroupLayout,
+    hiz_resolve_msaa: wgpu::ComputePipeline,
+    hiz_resolve_single: wgpu::ComputePipeline,
     hiz_stamp: crate::renderer::ResourceStamp,
     cull: wgpu::ComputePipeline,
     cull_phase2: wgpu::ComputePipeline,
@@ -3554,6 +3558,22 @@ impl WorldPipelines {
 
     pub(crate) const fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
         &self.hiz_downsample
+    }
+
+    pub(crate) const fn hiz_resolve_msaa_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_msaa_layout
+    }
+
+    pub(crate) const fn hiz_resolve_single_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_single_layout
+    }
+
+    pub(crate) const fn hiz_resolve_msaa(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_msaa
+    }
+
+    pub(crate) const fn hiz_resolve_single(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_single
     }
 
     pub(crate) const fn hiz_stamp(&self) -> &crate::renderer::ResourceStamp {
@@ -3941,6 +3961,57 @@ impl WorldPipelines {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let make_resolve_layout = |label, depth_binding, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: depth_binding,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let hiz_resolve_msaa_layout = make_resolve_layout("world hiz resolve msaa", 2, true);
+        let hiz_resolve_single_layout = make_resolve_layout("world hiz resolve single", 3, false);
+        let make_resolve_pipe = |label, bg_layout: &wgpu::BindGroupLayout, entry| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(bg_layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &hiz_module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let hiz_resolve_msaa =
+            make_resolve_pipe("world hiz resolve msaa", &hiz_resolve_msaa_layout, "cs_hiz_resolve_msaa");
+        let hiz_resolve_single = make_resolve_pipe(
+            "world hiz resolve single",
+            &hiz_resolve_single_layout,
+            "cs_hiz_resolve_single",
+        );
         let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world cull"),
             bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout), Some(&hiz_cull_layout)],
@@ -3994,6 +4065,10 @@ impl WorldPipelines {
             hiz_dummy_group,
             hiz_downsample_layout,
             hiz_downsample,
+            hiz_resolve_msaa_layout,
+            hiz_resolve_single_layout,
+            hiz_resolve_msaa,
+            hiz_resolve_single,
             hiz_stamp: crate::renderer::ResourceStamp::new(),
             cull,
             cull_phase2,
@@ -6377,24 +6452,39 @@ impl WorldGpu {
                 if !already_uploaded {
                     uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
                 }
-            } else if self.bricks.contains_key(&key) {
-                let (bytes, was_deferred) = self.ensure_coarse_brick(
-                    gpu,
-                    arena,
-                    arena_room,
-                    frame,
-                    &drawn_coarse_before,
-                    &make_buffers,
-                    &mut coarse_mesh_buf,
-                    &mut coarse_sway_buf,
-                    &sway_kinds,
-                    key,
-                    want_ao,
-                    deadline,
-                    true,
-                );
-                uploaded_bytes += bytes;
-                deferred |= was_deferred;
+            } else if let Some(gb) = self.bricks.get(&key) {
+                let source_matches = frame.bricks.get(&key).is_none_or(|src| Arc::ptr_eq(&gb.source, src));
+                let buffers_ready =
+                    gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() };
+                let want_sway = sway_hash_for_palette(&gb.source.cells.palette, &sway_kinds);
+                let already_uploaded = gb.count != u32::MAX
+                    && source_matches
+                    && buffers_ready
+                    && gb.smeared == self.smear_coarse_subblock_materials
+                    && gb.cell_ref == use_cell_ref
+                    && gb.per_chunk == per_chunk
+                    && (gb.ao || !want_ao)
+                    && gb.sway_hash == want_sway;
+                if !already_uploaded {
+                    let (bytes, was_deferred) = self.ensure_coarse_brick(
+                        gpu,
+                        arena,
+                        arena_room,
+                        frame,
+                        &drawn_coarse_before,
+                        &make_buffers,
+                        &mut coarse_mesh_buf,
+                        &mut coarse_sway_buf,
+                        &sway_kinds,
+                        key,
+                        stream_id,
+                        want_ao,
+                        deadline,
+                        true,
+                    );
+                    uploaded_bytes += bytes;
+                    deferred |= was_deferred;
+                }
             }
         }
 
@@ -6585,6 +6675,7 @@ impl WorldGpu {
                             &mut coarse_sway_buf,
                             &sway_kinds,
                             key,
+                            stream_id,
                             want_ao,
                             deadline,
                             false,
@@ -7131,6 +7222,7 @@ impl WorldGpu {
         coarse_sway_bytes: &mut Vec<u8>,
         sway_kinds: &[SwayKind],
         key: (u8, ChunkKey),
+        stream_id: u64,
         want_ao: bool,
         deadline: Option<(web_time::Instant, f64)>,
         allow_defer_unmeshed: bool,
@@ -7148,6 +7240,13 @@ impl WorldGpu {
         let smear = self.smear_coarse_subblock_materials;
         let use_cell_ref = self.cell_mesher_reference;
         let per_chunk = self.per_chunk_draw;
+        // Another active pane sharing `key` may not draw neighbour `nb` (e.g. a closer pane
+        // refined `nb` to L0): keep that boundary face open so panes never ping-pong `around`.
+        let other_pane_needs_open = |nb: (u8, ChunkKey)| -> bool {
+            self.handovers
+                .iter()
+                .any(|(&sid, p)| sid != stream_id && p.handover.contains(key) && !p.handover.contains(nb))
+        };
         let around_now: [bool; 6] = std::array::from_fn(|face| {
             if buried_drawn {
                 return false;
@@ -7161,7 +7260,7 @@ impl WorldGpu {
                     key.1.z + i64::from(d[2]),
                 ),
             );
-            if brick_source(&self.bricks, &nb).is_none() {
+            if brick_source(&self.bricks, &nb).is_none() || other_pane_needs_open(nb) {
                 return false;
             }
             cull_undrawn || drawn_coarse.contains(&nb)
@@ -9086,22 +9185,17 @@ impl WorldGpu {
         pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
     }
 
-    pub(crate) fn cull_phase2_with_hiz(
+    pub(crate) fn encode_cull_phase2_in_pass(
         &self,
         pipelines: &WorldPipelines,
-        encoder: &mut wgpu::CommandEncoder,
         draw: &WorldDraw,
         hiz_group: &wgpu::BindGroup,
-        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        pass: &mut wgpu::ComputePass<'_>,
     ) {
         let Some(p) = &self.persistent else { return };
         if draw.draw_items.is_empty() {
             return;
         }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("world cull phase2"),
-            timestamp_writes,
-        });
         pass.set_pipeline(&pipelines.cull_phase2);
         pass.set_bind_group(0, &p.cull_group, &[]);
         pass.set_bind_group(1, &p.dispatch_group, &[]);

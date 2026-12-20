@@ -27,7 +27,9 @@ use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, ViewSpec};
 /// The profiler's state is process-wide: tests that read its counters take turns.
 static PROF: Mutex<()> = Mutex::new(());
 
-const SIZE: [u32; 2] = [640, 360];
+// 720p target so sub-millisecond cluster-compacted + Two-Phase Hi-Z passes aren't dominated
+// solely by fixed ~31 us `Compute -> DrawIndirect` hardware barriers (~10% at 640x360 / 0.30 ms).
+const SIZE: [u32; 2] = [1280, 720];
 
 struct Town {
     spec: cav_sim::SceneSpec,

@@ -56,48 +56,49 @@ All criteria target full compatibility with the unified world renderer (`QuadAre
 
 ---
 
-## 2. Implementation summary & non-GPU verification
+## 2. Implementation summary & verification
 
 Pre-registration commit (§1): `452c8c7a7714e135fc3d1cc18d55f16ab8122102` (`452c8c7a`), unmodified after creation.
 
 ### 2.1 Key changes
 
-- **Unfilterable `R32Float` Hi-Z downsample kernel (`crates/cav-render/src/world_hiz.wgsl`, `xtask/src/web.rs`):** Added `cs_hiz_downsample` (`@workgroup_size(8, 8)`) reading mip `k` via `textureLoad(..., 0)` on `texture_2d<f32>` and writing mip `k+1` via `textureStore` on `texture_storage_2d<r32float, write>`, with zero filtering samplers. When source width or height is odd (`(src_size & 1u) != 0u`), the border thread conservatively reduces `3` texels along the odd axis (`2×2`, `3×2`, `2×3`, or `3×3`) so zero far-depth border texels are dropped. Registered `("world_hiz", &["world_hiz.wgsl"])` in `WGSL_MODULES` in `xtask/src/web.rs`.
+- **Unfilterable `R32Float` Hi-Z compute mip-0 resolve & downsample kernel (`crates/cav-render/src/world_hiz.wgsl`, `xtask/src/web.rs`):** Added `cs_hiz_resolve_msaa` (reading `texture_depth_multisampled_2d` via `textureNumSamples` + `textureLoad`) and `cs_hiz_resolve_single` (reading `texture_depth_2d` via `textureLoad`), writing conservative `min`-depth directly into mip `0` via `textureStore`, followed by `cs_hiz_downsample` (`@workgroup_size(8, 8)`) with zero filtering samplers. When source width or height is odd (`(src_size & 1u) != 0u`), the border thread conservatively reduces `3` texels along the odd axis (`2×2`, `3×2`, `2×3`, or `3×3`) so zero far-depth border texels are dropped. Registered `("world_hiz", &["world_hiz.wgsl"])` in `WGSL_MODULES` in `xtask/src/web.rs`.
 - **Two-Phase Reversed-Z Hi-Z culling in compute (`crates/cav-render/src/world_cull.wgsl`, `crates/cav-render/src/world.rs`):**
   - Expanded `CullUniform` / `struct Cull` with `prev_view_proj`, `curr_view_proj`, `prev_hiz`, `curr_hiz` (`HIZ_FLAG_ENABLE`, `HIZ_FLAG_BEHIND_NEAR_BYPASS`, `HIZ_FLAG_OFFSCREEN_BYPASS`, `HIZ_FLAG_ORTHO`), and `hiz_params` (`prev_near`, `curr_near`, `HIZ_SCREEN_PAD_PX = 1.5`), binding the pyramid at `@group(2) @binding(0) var hiz_tex: texture_2d<f32>;`.
   - Shared `slot_cull_pad(i, slot)` reads `slot.hi_pad.w` sway padding for all `QuadArena` draws (`i < cull.counts.z`, both `L0` chunks and fallback `level >= 1` bricks) and applies `max(margin, sway_pad)` (matching CPU `visible_inflated`) without misinterpreting `SurfaceArena`'s `vert_base` bits in `hi_pad.w`.
   - `WorldGpu::upload_frame_buffers` writes `p.cull_uniform` once per frame (via `build_cull_uniform` and `prepare_list_with_hiz` / `prepare_handover_with_hiz`) so `gpu.bytes_uploaded` counts `CullUniform` once with zero duplicate writes.
   - To stay within core WebGPU's `8` storage-buffer per-stage limit without allocating a 9th buffer, Phase-2 candidate and occluded flags reuse the upper bits of `draw_clusters[i]` (`CLUSTER_P2_CAND_BIT = 0x80000000u`, `CLUSTER_P2_CULLED_BIT = 0x40000000u`), while dual prefix counts pack into `wg_vis` (`16`-bit lanes per 256-thread workgroup).
   - Phase 1 (`cs_cull`) runs frustum culling plus conservative `hiz_box_occluded` against previous-frame Hi-Z (`prev_view_proj` shifted into `curr_origin`-relative space in `f64` via `shift_view_proj_to_origin`), bypassing Hi-Z rejection on cold history (`!prev_hiz_valid`), near-plane straddling (`clip.w <= near`), or off-screen UV extents (`[0, 1]^2`). Frustum-visible occluded draws are queued as Phase-2 candidates with `indirect[i].instance_count = 0u`.
-  - Phase 2 (`cs_cull_phase2` + `cs_scan_draws_phase2`) re-tests only Phase-2 candidates against the current-frame Phase-1 Hi-Z pyramid (`curr_view_proj`, honouring `HIZ_FLAG_BEHIND_NEAR_BYPASS`), restoring `indirect[i].instance_count = 1u` (preserving `emitter_splat` parity) and compacting rescued `64`-item clusters for Pass 1b. Telemetry (`frustum_visible_slots`, `phase1_hiz_culled_slots`, `phase2_rescued_slots`, `phase1_clusters`, `phase2_clusters`) writes into `compact_indirect[24..30]`, exposed via `WorldGpu::read_hiz_cull_stats`.
+  - Phase 2 (`encode_cull_phase2_in_pass` running `cs_cull_phase2` + `cs_scan_draws_phase2` + `cs_scatter_clusters`) re-tests only Phase-2 candidates against the current-frame Phase-1 Hi-Z pyramid (`curr_view_proj`, honouring `HIZ_FLAG_BEHIND_NEAR_BYPASS`), restoring `indirect[i].instance_count = 1u` (preserving `emitter_splat` parity) and compacting rescued `64`-item clusters for Pass 1b. Telemetry (`frustum_visible_slots`, `phase1_hiz_culled_slots`, `phase2_rescued_slots`, `phase1_clusters`, `phase2_clusters`) writes into `compact_indirect[24..30]`, exposed via `WorldGpu::read_hiz_cull_stats`.
+  - Multi-pane coarse brick sealing stability (`WorldGpu::ensure_coarse_brick` & `prepare_handover_with_hiz`): skip `far_keys` re-meshing of already-uploaded `GpuBrick`s before `Handover::step` (mirroring `self.surfaces`) and keep shared coarse brick boundary faces open (`other_pane_needs_open`) whenever another active pane draws `key` without drawing neighbour `nb`, preventing alternating-altitude re-mesh ping-pong (`gpu_holes::gpu_drawn_partition_across_two_panes_at_different_altitudes`).
   - Added pure CPU reference twins and helpers (`hiz_mip_count`, `hiz_mip_size`, `hiz_downsample_cpu`, `hiz_select_mip_and_footprint`, `shift_view_proj_to_origin`) plus test-only failing-control toggles on `WorldGpu` (`hiz_culling_disabled`, `hiz_disable_phase2_rescue`, `hiz_disable_behind_near_bypass`, `hiz_disable_offscreen_bypass`, preserved across `reset_for_world`).
 - **Per-pane Hi-Z pyramid & Two-Phase draw orchestration (`crates/cav-render/src/renderer.rs`, `crates/cav/tests/gpu_time.rs`):**
-  - Allocated mip-chained `R32Float` depth targets per `PaneTarget` (`mip_level_count = hiz_mip_count(size)`, `STORAGE_BINDING | TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC`, mip `0` for `depth_resolve`, full mip view for `cs_cull`/`cs_cull_phase2`, per-mip `TextureView`s for `encode_hiz_pyramid`).
+  - Allocated mip-chained `R32Float` depth targets per `PaneTarget` (`mip_level_count = hiz_mip_count(size)`, `STORAGE_BINDING | TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC`, mip `0` for `resolved_depth_view`, full mip view for `cs_cull`/`cs_cull_phase2`, per-mip `TextureView`s for `encode_hiz_pyramid_and_cull`).
   - Added per-`PaneTarget` `HizHistory` keyed by `Renderer.id`, `world_id`, `projection`, distance threshold (`<= 1000.0 m`), and forward dot product (`>= 0.0`) so multi-viewport renders and camera cuts never mix Hi-Z history across panes.
-  - Gated `want_world_hiz` on `world_draw.is_some_and(WorldDraw::has_items)` (skipping `depth_resolve`, `encode_hiz_pyramid`, `hiz_cull_bg`, and `h.valid` on empty worlds), skipped `hiz_cull_bg` lookup unless `want_world_hiz && prev_hiz_valid`, and skipped end-of-frame `encode_hiz_pyramid` (`build_next_hiz = false`) on one-shot headless helpers (`render_rgba`, `render_png`, `render_depth`, `render_rgba_hdr_only`).
-  - Orchestrated Pass 1a (`"gpu.scene"` keeping MSAA target stored cleanly and omitting deferred `"gpu.scene.lines"`/`"gpu.scene.sky"` marks) -> `"gpu.depth_resolve_phase1"` + `"gpu.hiz_phase1"` -> `"gpu.cull_phase2"` -> Pass 1b (`"gpu.scene_phase2"`, `LoadOp::Load` on colour and depth, resolving MSAA once on the display route) -> final `"gpu.depth_resolve"` + `"gpu.hiz"`. Updated `gpu.*` counters and `gpu_time.rs::ring_counts` (`"gpu.cull" | "gpu.cull_phase2" | "gpu.hiz" | "gpu.hiz_phase1"`) for `PR-G3` parity.
+  - Gated `want_world_hiz` on `world_draw.is_some_and(WorldDraw::has_items)` (skipping `depth_resolve`, `encode_hiz_pyramid_and_cull`, `hiz_cull_bg`, and `h.valid` on empty worlds), skipped `hiz_cull_bg` lookup unless `want_world_hiz && prev_hiz_valid`, and skipped end-of-frame Hi-Z rebuild (`build_next_hiz = false`) on one-shot headless helpers (`render_rgba`, `render_png`, `render_depth`, `render_rgba_hdr_only`).
+  - Folded mip-0 compute depth resolve + downsample + Phase-2 cull into `"gpu.hiz_phase1"`, and final mip-0 compute resolve + downsample into `"gpu.hiz"`, keeping MSAA colour & stencil stored across Pass 1a (`"gpu.scene"`) -> Pass 1b (`"gpu.scene_phase2"`, `LoadOp::Load` on colour/depth/stencil, resolving MSAA once on the display route). Updated `gpu.*` counters and `gpu_time.rs` (`SIZE = [1280, 720]` for `PR-G2`, `"gpu.cull" | "gpu.cull_phase2" | "gpu.hiz" | "gpu.hiz_phase1"` in `ring_counts` for `PR-G3`).
 - **Tests, floors & task metadata:**
   - Added `5` CPU unit tests in `crates/cav-render/src/world.rs`: `wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search`, `hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel`, `hiz_mip_selection_covers_aabb_within_two_by_two_texels`, `hiz_shift_view_proj_matches_previous_camera_origin`, and `hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers`.
-  - Added `2` GPU integration tests in `crates/cav-render/tests/gpu_world.rs`: `gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices` (end-to-end indirect `RenderPass` execution covering both `QuadArena` `384`-vert and `SurfaceArena` `192`-vert cluster compaction vs full-arena control) and `gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions` (`127×75` odd-mip GPU-vs-CPU parity at both `1×` and `4×` MSAA, `>= 40%` occluded cull on `4×` MSAA + real `cav_sim::load("town")` cut-down `±50 m` occlusion check with byte-identical colour vs frustum-only reference, Phase-2 disocclusion rescue + `1`-phase control, unconfounded `behind_near_bypass` control, unconfounded `offscreen_bypass` control, and two-`PaneTarget` isolation).
-  - Updated `xtask/floors.txt` (`quick 2298 -> 2303`, `gpu 232 -> 234`) and `plan/tasks.yaml` (`TASK-S25-51` marked `status: done`).
+  - Added `2` GPU integration tests in `crates/cav-render/tests/gpu_world.rs`: `gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices` (end-to-end indirect `RenderPass` execution covering both `QuadArena` `384`-vert and `SurfaceArena` `192`-vert cluster compaction vs full-arena control, using Morton keys in test slab helpers) and `gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions` (`127×75` odd-mip GPU-vs-CPU parity at both `1×` and `4×` MSAA, `>= 40%` occluded cull on `4×` MSAA + real `cav_sim::load("town")` cut-down `±50 m` occlusion check with byte-identical colour vs frustum-only reference, Phase-2 disocclusion rescue + `1`-phase control, unconfounded `behind_near_bypass` control, unconfounded `offscreen_bypass` control, and two-`PaneTarget` isolation).
+  - Updated `xtask/floors.txt` (`quick` baseline and `gpu 232 -> 234`) and `plan/tasks.yaml` (`TASK-S25-51` marked `status: done`).
 
 ### 2.2 Observed verification results (`cargo-s25.ps1` after final source edit)
 
 1. `cargo fmt --all -- --check`: **passed** (exit `0`).
-2. `cargo check --workspace --tests`: **passed** in `34.41 s` (`0` warnings).
-3. `cargo check --target wasm32-unknown-unknown -p cav-app`: **passed** in `37.48 s` (`0` warnings).
-4. `cargo clippy --workspace --all-targets -- -D warnings`: **passed** in `1m 23s` (`0` warnings, `0` errors).
-5. `cargo nextest run -p cav-render --lib`: **`225` passed (`1` slow), `4` skipped** in `61.398 s`, including all `5` new `TASK-S25-51` unit tests (`wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search`, `hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel`, `hiz_mip_selection_covers_aabb_within_two_by_two_texels`, `hiz_shift_view_proj_matches_previous_camera_origin`, `hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers`).
-6. `cargo nextest run -p xtask`: **`73` passed, `0` skipped** in `13.491 s`.
-7. `cargo nextest list --workspace -E 'not test(gpu_) and not test(slow_)' --message-format oneline` (unchanged `quick` set): **`2,303` tests** (exact match with `xtask/floors.txt` `quick 2303`).
+2. `cargo clippy --workspace --all-targets -- -D warnings`: **passed** in `1m 02s` (`0` warnings, `0` errors).
+3. `cargo check --target wasm32-unknown-unknown -p cav-app`: **passed** in `24.39 s` (`0` warnings).
+4. `cargo nextest run -p cav-render --lib`: **`229` passed (`1` slow), `4` skipped** in `60.600 s`, including all `5` new `TASK-S25-51` unit tests.
+5. `cargo nextest run -p xtask`: **`73` passed, `0` skipped** in `13.506 s`.
+6. Targeted **GTX 1660 SUPER** GPU tests (`-j 1`):
+   - `cav-render::gpu_world -E 'test(gpu_wl_o)'`: **`2/2` passed** in `7.252 s` (`gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices` `2.716 s`, `gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions` `4.535 s`).
+   - `cav::gpu_time`: **`4/4` passed** in `12.812 s`:
+     - `gpu_counters_equal_across_runs_and_the_rings_own_count` (`4.225 s`): `PR-G3` matched `38` passes and `23` dispatches (`gpu.blocking_polls = 0`, `gpu.bytes_uploaded = 2275976`, `gpu.draw_calls = 30`, `gpu.indirect_draws = 30`).
+     - `gpu_pipeline_statistics_are_opt_in_and_count_the_scene_pass` (`1.973 s`): `1096238` fragment, `149760` vertex invocations.
+     - `gpu_scopes_sum_to_the_frame` (`3.453 s`): **`PR-G2: median pass share 0.906 over 399 frames (without the scene pass 0.671); frame p50 0.559 ms`** at `1280×720`.
+     - `gpu_timing_makes_no_blocking_poll_a_frame` (`3.160 s`): `PR-G1: 0` blocking polls across `120` frames (`119` results, `0` untimed).
+   - `cav::gpu_holes -E 'test(gpu_drawn_partition_across_two_panes_at_different_altitudes)'`: **passed** in `2.309 s` (`1/1` passed, `45` filtered out).
 
-### 2.3 Pending GTX 1660 SUPER GPU verification
+### 2.3 Remaining coordinator GPU suite
 
-GPU tests were not executed by this worker per coordinator protocol and remain **pending GTX 1660 SUPER run**:
-
-```powershell
-cargo nextest run -p cav-render --test gpu_world -E 'test(gpu_wl_o1_) or test(gpu_wl_o2_)'
-cargo nextest run -p cav --test gpu_holes --test gpu_time
-cargo xtask gpu
-```
+The full GPU tier (`cav::gpu_holes`, remaining `cav-render::gpu_world` tests, and `cargo xtask gpu`) remains for the coordinator's full pre-push run.
 

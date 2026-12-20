@@ -249,6 +249,7 @@ pub struct PaneTarget {
     hiz_full_view: wgpu::TextureView,
     hiz_mip_views: Vec<wgpu::TextureView>,
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
+    hiz_resolve_bg: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
     hiz_cull_bg: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
     hiz_downsample_bgs: std::sync::Mutex<Option<(u64, Vec<wgpu::BindGroup>)>>,
     hiz_history: std::sync::Mutex<HizHistory>,
@@ -354,6 +355,7 @@ impl PaneTarget {
             hiz_mip_views,
             resolved_depth,
             depth_resolve_bind_group: std::sync::Mutex::new(None),
+            hiz_resolve_bg: std::sync::Mutex::new(None),
             hiz_cull_bg: std::sync::Mutex::new(None),
             hiz_downsample_bgs: std::sync::Mutex::new(None),
             hiz_history: std::sync::Mutex::new(HizHistory::default()),
@@ -2177,24 +2179,53 @@ impl Renderer {
         resolve_pass.draw(0..3, 0..1);
     }
 
-    fn encode_hiz_pyramid(
+    fn encode_hiz_pyramid_and_cull(
         &self,
         device: &wgpu::Device,
         target: &PaneTarget,
         encoder: &mut wgpu::CommandEncoder,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
         scope_name: &'static str,
+        phase2_cull: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw, &wgpu::BindGroup)>,
     ) -> bool {
         let mip_count = target.hiz_mip_views.len();
-        if mip_count <= 1 {
+        if mip_count == 0 {
             return false;
         }
         let stamp_id = self.world.hiz_stamp().id;
+        let (resolve_layout, resolve_pipe, depth_binding) = if self.samples > 1 {
+            (self.world.hiz_resolve_msaa_layout(), self.world.hiz_resolve_msaa(), 2)
+        } else {
+            (self.world.hiz_resolve_single_layout(), self.world.hiz_resolve_single(), 3)
+        };
+        let mut cached_resolve =
+            target.hiz_resolve_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resolve_bg = match &*cached_resolve {
+            Some((id, bg)) if *id == stamp_id => bg,
+            _ => {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("world hiz resolve"),
+                    layout: resolve_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&target.hiz_mip_views[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: depth_binding,
+                            resource: wgpu::BindingResource::TextureView(&target.depth_only_view),
+                        },
+                    ],
+                });
+                *cached_resolve = Some((stamp_id, bg));
+                &cached_resolve.as_ref().expect("set above").1
+            }
+        };
         let mut cached = target.hiz_downsample_bgs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let bgs = match &*cached {
             Some((id, bgs)) if *id == stamp_id => bgs,
             _ => {
-                let mut created = Vec::with_capacity(mip_count - 1);
+                let mut created = Vec::with_capacity(mip_count.saturating_sub(1));
                 for dst_mip in 1..mip_count {
                     created.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("world hiz downsample"),
@@ -2221,11 +2252,19 @@ impl Renderer {
             label: Some("world hiz"),
             timestamp_writes: timing.compute_writes(scope_name),
         });
-        pass.set_pipeline(self.world.hiz_downsample());
-        for (idx, bg) in bgs.iter().enumerate() {
-            let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, (idx + 1) as u32);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+        pass.set_pipeline(resolve_pipe);
+        pass.set_bind_group(0, resolve_bg, &[]);
+        pass.dispatch_workgroups(target.size[0].div_ceil(8), target.size[1].div_ceil(8), 1);
+        if !bgs.is_empty() {
+            pass.set_pipeline(self.world.hiz_downsample());
+            for (idx, bg) in bgs.iter().enumerate() {
+                let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, (idx + 1) as u32);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+            }
+        }
+        if let Some((world_gpu, draw, p2_bg)) = phase2_cull {
+            world_gpu.encode_cull_phase2_in_pass(&self.world, draw, p2_bg, &mut pass);
         }
         true
     }
@@ -2551,7 +2590,11 @@ impl Renderer {
                     }),
                     stencil_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if two_phase_hiz_active {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                 }),
                 ..Default::default()
@@ -2652,17 +2695,18 @@ impl Renderer {
         let mut depth_resolve_passes: u64 = 0;
         let mut hiz_passes: u64 = 0;
         let mut scene_phase2_passes: u64 = 0;
-        let mut cull_phase2_dispatches: u64 = 0;
         if two_phase_hiz_active && let Some(draw) = world_draw {
-            self.encode_depth_resolve(device, target, &mut encoder, &mut timing, "gpu.depth_resolve_phase1");
-            depth_resolve_passes += 1;
-            if self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing, "gpu.hiz_phase1") {
+            let p2_bg = hiz_cull_bg.as_ref().expect("two_phase_hiz_active implies hiz_cull_bg");
+            if self.encode_hiz_pyramid_and_cull(
+                device,
+                target,
+                &mut encoder,
+                &mut timing,
+                "gpu.hiz_phase1",
+                Some((world_gpu, draw, p2_bg)),
+            ) {
                 hiz_passes += 1;
             }
-            let writes = timing.compute_writes("gpu.cull_phase2");
-            let p2_bg = hiz_cull_bg.as_ref().expect("two_phase_hiz_active implies hiz_cull_bg");
-            world_gpu.cull_phase2_with_hiz(&self.world, &mut encoder, draw, p2_bg, writes);
-            cull_phase2_dispatches += 1;
 
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
             let mut pass2 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2681,7 +2725,7 @@ impl Renderer {
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),
@@ -2719,13 +2763,13 @@ impl Renderer {
         let run_depth_resolve =
             force_depth_resolve || c2_active || haze_active || rain_source.is_some() || active_hdr.is_some();
         let build_end_hiz = want_world_hiz && build_next_hiz;
-        if run_depth_resolve || build_end_hiz {
-            self.encode_depth_resolve(device, target, &mut encoder, &mut timing, "gpu.depth_resolve");
-            depth_resolve_passes += 1;
-            if build_end_hiz && self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing, "gpu.hiz")
-            {
+        if build_end_hiz {
+            if self.encode_hiz_pyramid_and_cull(device, target, &mut encoder, &mut timing, "gpu.hiz", None) {
                 hiz_passes += 1;
             }
+        } else if run_depth_resolve {
+            self.encode_depth_resolve(device, target, &mut encoder, &mut timing, "gpu.depth_resolve");
+            depth_resolve_passes += 1;
         }
         {
             let mut h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2983,7 +3027,6 @@ impl Renderer {
             + u64::from(sun_patch_ran)
             + u64::from(has_cull)
             + 1
-            + cull_phase2_dispatches
             + scene_phase2_passes
             + depth_resolve_passes
             + hiz_passes
@@ -2995,7 +3038,6 @@ impl Renderer {
         let dispatches = clouds_prep_dispatches
             + u64::from(sun_patch_ran)
             + u64::from(has_cull)
-            + cull_phase2_dispatches
             + hiz_passes
             + hdr_dispatches;
         if dispatches > 0 {

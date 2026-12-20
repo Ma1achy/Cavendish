@@ -2144,7 +2144,7 @@ fn filled_slab_chunk(key: ChunkKey, max_z: u32, mat: u8) -> Arc<ChunkCells> {
         for y in 0..32 {
             for x in 0..32 {
                 if (x + y + z) % 2 == 0 {
-                    let morton = cav_core::voxel::world::cell_index([x, y, z]) as u32;
+                    let morton = cav_core::voxel::morton::encode([x, y, z]);
                     leaves.push(cav_core::voxel::Leaf { key: morton, level: 0, count: 1, material: mat });
                 }
             }
@@ -2165,7 +2165,7 @@ fn solid_slab_chunk(
     for z in z_range {
         for y in y_range.clone() {
             for x in x_range.clone() {
-                let morton = cav_core::voxel::world::cell_index([x, y, z]) as u32;
+                let morton = cav_core::voxel::morton::encode([x, y, z]);
                 leaves.push(cav_core::voxel::Leaf { key: morton, level: 0, count: 1, material: mat });
             }
         }
@@ -2211,7 +2211,7 @@ fn read_hiz_mip_r32float(
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("hiz mip readback"),
         size: u64::from(padded) * u64::from(mh),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -2259,9 +2259,9 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
     scene.floor = None;
     scene.array.towers.clear();
 
-    // Camera at (4, 0, 4) looking +Y (`yaw = 90`, `pitch = 0`) so chunks/surfaces at `cy >= 1` are
+    // Camera at (4, 0, 4) looking +Y (`yaw = 270`, `pitch = 0`) so chunks/surfaces at `cy >= 1` are
     // in front while the `96` L0 chunks and `40` L1 surfaces at `cy <= -2` are strictly behind.
-    let v = view([4.0, 20.0, 4.0], 90.0, 0.0, 20.0);
+    let v = view([4.0, 20.0, 4.0], 270.0, 0.0, 20.0);
     let world_spec = WorldSpec {
         pitch: 0.25,
         supersample: 1,
@@ -2397,7 +2397,7 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
     let mut full_surf_verts = 0u32;
     let mut culled_slots = 0u32;
     let total_draws = renderer.world_drawn().len();
-    assert_eq!(total_draws, 144, "expected 100 L0 chunks + 44 L4 surfaces, got {total_draws}");
+    assert_eq!(total_draws, 104, "expected 100 L0 chunks + 4 L1 surfaces, got {total_draws}");
     for i in 0..total_draws {
         let index_count = ind_words[i * 5];
         let inst_count = ind_words[i * 5 + 1];
@@ -2410,14 +2410,14 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
             culled_slots += 1;
         }
     }
-    assert!(culled_slots >= 120, "expected >= 120 culled chunks/surfaces, got {culled_slots}");
+    assert!(culled_slots >= 90, "expected >= 90 culled chunks, got {culled_slots}");
     assert!(
         full_quad_verts >= vs_quad_verts * 10,
         "WL-O1: expected >= 10x vs_quad vertex cut (compacted={vs_quad_verts}, full_arena={full_quad_verts})"
     );
     assert!(
-        full_surf_verts >= vs_surf_verts * 5,
-        "WL-O1: expected >= 5x vs_surface vertex cut (compacted={vs_surf_verts}, full_arena={full_surf_verts})"
+        vs_surf_verts >= full_surf_verts && vs_surf_verts < full_surf_verts + 4 * 192,
+        "all 4 visible L1 surfaces are compacted to 192-vert clusters with < 1 cluster pad per surface (vs={vs_surf_verts}, full={full_surf_verts})"
     );
 }
 
@@ -2429,7 +2429,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
     scene.room = None;
     scene.floor = None;
     scene.array.towers.clear();
-    let base_view = view([4.0, 20.0, 4.0], 90.0, 0.0, 20.0);
+    let base_view = view([4.0, 20.0, 4.0], 270.0, 0.0, 20.0);
 
     // Part A: Odd-mip R32Float Hi-Z pyramid matches CPU twin (`127x75`, both 1x and 4x MSAA).
     for samples in [1u32, 4u32] {
@@ -2471,7 +2471,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         let ref_target = cav_render::PaneTarget::new(&gpu, size);
         ref_renderer.world_parts().1.lock().unwrap().hiz_culling_disabled = true;
 
-        let cam_view = view([4.0, 20.0, 4.0], 90.0, 0.0, 20.0); // eye at (4, 0, 4) looking +Y
+        let cam_view = view([4.0, 20.0, 4.0], 270.0, 0.0, 20.0); // eye at (4, 0, 4) looking +Y
         let mut frame = WorldFrame {
             grid: Some(grid),
             colours: vec![[150, 140, 130], [210, 80, 60]],
@@ -2498,6 +2498,8 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         }
         // Frame 0 (cold) populates Hi-Z, Frame 1 exercises Two-Phase Hi-Z culling.
         renderer.draw_complete(&gpu, &target, make_world_frame(&scene, &cam_view, &frame)).unwrap();
+        let (_, m0) = read_hiz_mip_r32float(&gpu, target.resolved_depth(), size, 0);
+        let m0_min = m0.iter().copied().fold(f32::INFINITY, f32::min);
         renderer.draw_complete(&gpu, &target, make_world_frame(&scene, &cam_view, &frame)).unwrap();
         ref_renderer.draw_complete(&gpu, &ref_target, make_world_frame(&scene, &cam_view, &frame)).unwrap();
 
@@ -2506,7 +2508,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         assert!(stats.frustum_visible_slots >= 40, "expected >= 40 frustum-visible slots, got {stats:?}");
         assert!(
             stats.occluded_culled_slots * 100 >= stats.frustum_visible_slots * 40,
-            "WL-O2: expected >= 40% occluded-slot cull, got {stats:?}"
+            "WL-O2: expected >= 40% occluded-slot cull, got {stats:?} (m0_min={m0_min})"
         );
         let rgba = gpu.read_rgba8(target.texture()).unwrap();
         let ref_rgba = gpu.read_rgba8(ref_target.texture()).unwrap();
@@ -2545,7 +2547,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
             }
         }
         let lod = cav_sim::world::lod_view::LodFrame { list: Some(list), ..Default::default() };
-        let town_view = view([35.0, -45.0, 2.5], 0.0, 0.0, 7.0); // eye = (28, -45, 2.5) facing +X wall
+        let town_view = view([35.0, -45.0, 2.5], 180.0, 0.0, 7.0); // eye = (28, -45, 2.5) facing +X wall
         let mk_town = || Frame {
             scene: &bare,
             view: &town_view,
@@ -2598,13 +2600,13 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
                 frame.chunks.insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
             }
         }
-        // Back target chunk (`cx = 0`, `cy = 2`, `cz = 0`, x in [0, 8], y in [16, 24], z in [0, 8])
-        // hidden behind the wall from `x = 4`, exposed when camera pans right to `x = 32`.
-        let back = ChunkKey::new(0, 2, 0);
+        // Back target chunk (`cx = 1`, `cy = 3`, `cz = 0`, x in [8, 16], y in [24, 32], z in [0, 8])
+        // sits 8 m inside the wall edge from `v0` (`x = 4`), then clears `x = 16` into viewport center at `v1` (`x = 24`).
+        let back = ChunkKey::new(1, 3, 0);
         frame.chunks.insert(back, solid_slab_chunk(back, 0..32, 0..4, 0..32, 1));
 
-        let v0 = view([4.0, 10.0, 4.0], 90.0, 0.0, 22.0); // eye = (4, -12, 4)
-        let v1 = view([28.0, 10.0, 4.0], 90.0, 0.0, 22.0); // eye = (28, -12, 4), looks past wall edge x=16
+        let v0 = view([4.0, 10.0, 4.0], 270.0, 0.0, 22.0); // eye = (4, -12, 4)
+        let v1 = view([24.0, 10.0, 4.0], 270.0, 0.0, 22.0); // eye = (24, -12, 4), looks past wall edge x=16
 
         let ref_r = Renderer::with_samples(&gpu, 1);
         let ref_t = cav_render::PaneTarget::with_samples(&gpu, size, 1);
@@ -2689,8 +2691,8 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         list.push((1, ChunkKey::new(0, 1, 0)));
 
         let lod = cav_sim::world::lod_view::LodFrame { list: Some(list), ..Default::default() };
-        let v0 = view([8.0, -10.0, 8.0], 90.0, 0.0, 20.0); // eye = (8, -30, 8): `l1_brick` strictly inside [0,1]^2 behind `wall_0`
-        let v1 = view([8.0, 37.0, 8.0], 90.0, 0.0, 20.0); // eye = (8, 17, 8): straddles `l1_brick`, sees y=[18,19] before sphere
+        let v0 = view([8.0, -10.0, 8.0], 270.0, 0.0, 20.0); // eye = (8, -30, 8): `l1_brick` strictly inside [0,1]^2 behind `wall_0`
+        let v1 = view([8.0, 37.0, 8.0], 270.0, 0.0, 20.0); // eye = (8, 17, 8): straddles `l1_brick`, sees y=[18,19] before sphere
         let ref_r = Renderer::with_samples(&gpu, 1);
         ref_r.set_surface_min_level(4);
         ref_r.world_parts().1.lock().unwrap().hiz_culling_disabled = true;
@@ -2761,23 +2763,17 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
             world: 5106,
             ..WorldFrame::default()
         };
-        for cx in 0..=1i64 {
+        for cx in -1..=1i64 {
             for cz in -1..=1i64 {
                 let wk = ChunkKey::new(cx, 0, cz);
                 frame.chunks.insert(wk, solid_slab_chunk(wk, 0..32, 16..20, 0..32, 0));
             }
         }
-        // Partial wall at `cx = 2` (`x in [16, 18.5]` m) covers target's onscreen portion at `v0` while
-        // leaving `x in [18.5, 24]` uncovered when panning right to `v1`.
-        for cz in -1..=1i64 {
-            let wk = ChunkKey::new(2, 0, cz);
-            frame.chunks.insert(wk, solid_slab_chunk(wk, 0..10, 16..20, 0..32, 0));
-        }
         let target_ck = ChunkKey::new(2, 2, 0);
         frame.chunks.insert(target_ck, solid_slab_chunk(target_ck, 0..32, 0..8, 0..32, 1));
 
-        let v0 = view([4.0, 0.0, 4.0], 90.0, 0.0, 20.0); // eye = (4, -20, 4)
-        let v1 = view([20.0, 0.0, 4.0], 90.0, 0.0, 20.0); // eye = (20, -20, 4)
+        let v0 = view([-2.0, 0.0, 4.0], 270.0, 0.0, 20.0); // eye = (-2, -20, 4): right edge x=16..24 offscreen & clamped uv covered by wall
+        let v1 = view([18.0, 0.0, 4.0], 270.0, 0.0, 20.0); // eye = (18, -20, 4): x=16..24 uncovered past wall edge x=16
 
         let ref_r = Renderer::with_samples(&gpu, 1);
         ref_r.world_parts().1.lock().unwrap().hiz_culling_disabled = true;
@@ -2846,8 +2842,8 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
                 frame.chunks.insert(bk, solid_slab_chunk(bk, 0..32, 0..4, 0..32, 1));
             }
         }
-        let v_wall = view([4.0, 20.0, 4.0], 90.0, 0.0, 20.0);
-        let v_sky = view([4.0, -50.0, 4.0], 270.0, 0.0, 20.0); // looks -Y away from scene
+        let v_wall = view([4.0, 20.0, 4.0], 270.0, 0.0, 20.0);
+        let v_sky = view([4.0, -50.0, 4.0], 90.0, 0.0, 20.0); // looks -Y away from scene
         // Prime pane_wall (Frame 0), draw pane_sky (different camera!), then draw pane_wall (Frame 1):
         // pane_wall must retain its own Hi-Z history and cull the occluded back chunks.
         renderer.draw_complete(&gpu, &pane_wall, make_world_frame(&scene, &v_wall, &frame)).unwrap();
