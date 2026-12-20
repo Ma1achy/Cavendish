@@ -3769,6 +3769,8 @@ pub struct WorldGpu {
     manual_light: bool,
     /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
     auto_light: Option<(u64, AutoLightState)>,
+    /// True when the last `prepare_auto_light` left clipmap cells pending for the active world.
+    auto_light_pending: bool,
     /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
     /// World grid origin in metres for [`Self::haze_cores`] (`TASK-S21-23`).
@@ -4415,6 +4417,7 @@ impl WorldGpu {
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.manual_light = group.is_some();
         self.auto_light = None;
+        self.auto_light_pending = false;
         self.light = group;
         if self.light.is_none() {
             self.haze_cores.clear();
@@ -5057,6 +5060,16 @@ impl WorldGpu {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
     }
 
+    pub(crate) fn clear_auto_light_pending(&mut self) {
+        self.auto_light_pending = false;
+    }
+
+    /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
+    #[must_use]
+    pub(crate) fn has_pending_auto_light(&self) -> bool {
+        self.auto_light_pending
+    }
+
     /// Lazily builds and updates a shadowed [`crate::light_volume::LightVolume`] from
     /// [`cav_sim::world::World::emitters`] when `resolved_look.emitter_light` is active and no
     /// manual light volume was attached.
@@ -5069,10 +5082,17 @@ impl WorldGpu {
         complete: bool,
     ) {
         if self.manual_light || frame.glow.is_empty() {
+            self.auto_light_pending = false;
             return;
         }
-        let Some(grid) = frame.grid else { return };
-        let Some(world_spec) = scene.world.as_ref() else { return };
+        let Some(grid) = frame.grid else {
+            self.auto_light_pending = false;
+            return;
+        };
+        let Some(world_spec) = scene.world.as_ref() else {
+            self.auto_light_pending = false;
+            return;
+        };
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
@@ -5080,10 +5100,12 @@ impl WorldGpu {
             let sim_world = cav_sim::world::World::new(world_spec);
             let Ok(tree) = sim_world.emitters() else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             };
             if tree.is_empty() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
@@ -5093,16 +5115,21 @@ impl WorldGpu {
             params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
             vol.set_fast_partial_vis(true);
-            vol.set_ray_cap(Some(200_000));
+            vol.set_finest_first(true);
+            vol.set_ramp(false);
+            vol.set_prior_rays_per_cell(64.0);
+            vol.set_ray_cap(Some(500_000));
             vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             }
             let occ_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
@@ -5127,12 +5154,11 @@ impl WorldGpu {
             ));
         }
         let Some((_, AutoLightState::Active(active))) = &mut self.auto_light else {
+            self.auto_light_pending = false;
             return;
         };
         let target_rel = (camera.origin - grid.origin).to_array();
         let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-        let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
-        let target_moved = active.last_target != Some(target_rel);
         let occ_changed = active.occ_print != now_print;
         if occ_changed {
             let next_snapshot = Arc::new(ShadowOccupancy {
@@ -5143,8 +5169,11 @@ impl WorldGpu {
                 *guard = next_snapshot;
             }
             active.occ_print = now_print;
+            active.volume.invalidate_shadows();
         }
-        if complete || any_pending || target_moved {
+        let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        let target_moved = active.last_target != Some(target_rel);
+        if complete || any_pending || target_moved || occ_changed {
             let snapshot = Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
@@ -5184,25 +5213,28 @@ impl WorldGpu {
                     }
                 });
                 active.volume.set_guards(true);
-                active.volume.set_ray_cap(Some(200_000));
+                active.volume.set_ramp(false);
+                active.volume.set_ray_cap(Some(500_000));
                 active.volume.set_time_cap(Some(40.0));
             } else {
                 let _ = gpu.checked(|| {
                     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("auto light volume frame"),
                     });
-                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 4_096, &solid);
+                    let fills = active.volume.update(gpu, &mut encoder, target_rel, 8_192, &solid);
                     if !fills.is_empty() {
                         gpu.queue.submit([encoder.finish()]);
                         active.volume.submitted();
                     }
                 });
             }
-            if target_moved || any_pending {
+            if target_moved || any_pending || occ_changed {
                 active.volume.set_fetch(gpu, &active.volume.fetch_for(target_rel));
             }
             active.last_target = Some(target_rel);
         }
+        self.auto_light_pending =
+            (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         self.light = Some(active.volume.fetch_group().clone());
         self.haze_cores = active.volume.haze_cores().to_vec();
         self.haze_grid_origin = grid.origin;
@@ -12375,6 +12407,101 @@ mod tests {
                 "level {k} must finish draining in complete mode"
             );
         }
+        assert!(!world_gpu.has_pending_auto_light(), "complete fill must leave no pending light cells");
+    }
+
+    #[test]
+    fn has_pending_auto_light_tracks_state_and_resets_cleanly() {
+        let mut world_gpu = WorldGpu::default();
+        assert!(!world_gpu.has_pending_auto_light());
+        world_gpu.auto_light_pending = true;
+        assert!(world_gpu.has_pending_auto_light());
+        world_gpu.clear_auto_light_pending();
+        assert!(!world_gpu.has_pending_auto_light());
+        world_gpu.auto_light_pending = true;
+        world_gpu.reset_for_world(42);
+        assert!(!world_gpu.has_pending_auto_light());
+    }
+
+    #[test]
+    fn gpu_auto_light_interactive_pending_and_occ_invalidation() {
+        let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow = Some(cav_sim::GlowSpec {
+            colour: "#ffb84d".into(),
+            radiance: 0.025,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let world_spec = cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces: vec![cav_sim::world::PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: cav_sim::world::PieceKind::Box { centre: [0.0, 0.0, 1.0], size: [1.0, 1.0, 1.0] },
+            }],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let sim_world = cav_sim::world::World::new(&world_spec);
+        let mut scene = cav_sim::SceneSpec::room();
+        scene.room = None;
+        scene.floor = None;
+        scene.array.towers.clear();
+        scene.world = Some(world_spec);
+        let view = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let camera = crate::Camera::new(&view, 1.6);
+
+        let mut frame = cav_sim::world::clipmap::WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: 7,
+            ..Default::default()
+        };
+        let mut world_gpu = WorldGpu::default();
+        // Interactive frame with chunks not yet streamed: stays pending and advances > 4 cells.
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        assert!(world_gpu.has_pending_auto_light());
+        let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
+            panic!("expected active auto_light volume");
+        };
+        let total = 3 * (crate::light_volume::SIDE as u64).pow(3);
+        let pending_after_one: u64 =
+            (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum();
+        assert!(
+            total - pending_after_one > crate::light_shadow::PROBE_CELLS,
+            "interactive fill must advance well beyond PROBE_CELLS on frame 1 (filled {})",
+            total - pending_after_one
+        );
+
+        // Drain via complete mode, then simulate a newly streamed chunk arriving (`occ_changed`).
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        assert!(!world_gpu.has_pending_auto_light());
+        let key = ChunkKey::new(0, 0, 0);
+        if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
+            frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+        }
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        assert!(
+            world_gpu.has_pending_auto_light(),
+            "streaming new occupancy must invalidate and resume pending fills"
+        );
     }
 
     #[test]

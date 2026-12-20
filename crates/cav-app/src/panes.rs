@@ -189,8 +189,8 @@ impl PaneSurface for GpuPanes {
                 self.renderer.draw(&self.gpu, &slot.target, frame).err()
             };
             slot.levels = self.renderer.world_levels();
-            // Meshes left for later frames: draw this pane again next frame.
-            if self.renderer.world_incomplete() {
+            // Meshes or light-volume cells left for later frames: draw this pane again next frame.
+            if self.renderer.world_incomplete() || self.renderer.has_pending_light_volume() {
                 slot.generation = generation.wrapping_sub(1);
             }
         }
@@ -202,7 +202,7 @@ impl PaneSurface for GpuPanes {
     }
 
     fn busy(&self) -> bool {
-        self.renderer.world_incomplete()
+        self.renderer.world_incomplete() || self.renderer.has_pending_light_volume()
     }
 
     fn notes(&self) -> Vec<String> {
