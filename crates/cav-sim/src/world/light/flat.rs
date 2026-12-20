@@ -551,8 +551,9 @@ impl FlatLight {
     /// The `k`-th face (in the order the reference walks them) of lobe `lobe` below group `g`.
     fn nth_face(&self, mut g: usize, lobe: usize, mut k: u32) -> Option<usize> {
         loop {
+            let flags = row(&self.nodes, g, W_FLAGS);
             let total = row(&self.nodes, g, W_TOTAL) as usize;
-            if total <= DIRECT {
+            if (flags & FLAG_MIXED_UNLOADED) == 0 && total <= DIRECT {
                 let first = row(&self.nodes, g, W_FACE) as usize;
                 let mut seen = 0;
                 for f in first..first + total {
@@ -660,6 +661,22 @@ impl FlatLight {
                     let word = 4 + 4 * l + 3;
                     out.nodes[g * NODE_VECS + word / 4][word % 4] = (brightest * scale).to_bits();
                 }
+            }
+        }
+        out
+    }
+
+    /// Control helper for `EL-4` (`docs/research/emissive-light.md` §4.4): strips
+    /// [`FLAG_UNLOADED_NODE`] from pure unloaded coarse summary nodes so they are skipped like
+    /// pre-LOD zero-leaf nodes (reproducing the dark-unloaded-chunk failing control).
+    #[must_use]
+    pub fn without_unloaded_coarse_nodes(&self) -> Self {
+        let mut out = self.clone();
+        let node_count = out.nodes.len() / NODE_VECS;
+        for g in 0..node_count {
+            let flags = row(&out.nodes, g, W_FLAGS);
+            if (flags & FLAG_UNLOADED_NODE) != 0 {
+                out.nodes[g * NODE_VECS + W_FLAGS / 4][W_FLAGS % 4] = flags & !FLAG_UNLOADED_NODE;
             }
         }
         out

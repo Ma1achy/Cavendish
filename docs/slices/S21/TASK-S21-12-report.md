@@ -28,14 +28,15 @@ Branch `task/TASK-S21-12`. Brief: `plan/tasks.yaml` (`TASK-S21-12`); `docs/resea
   - Added `EmitterTree::coarse_glow_any_cover` as the paired `T7` failing control (brightest child radiance applied across the coarse parent node instead of area-weighted mean).
   - Added `LightScene::new_with_loaded(field, tree, occupancy, params, is_loaded)` recording unloaded chunk/subtree flags per colour channel (`unloaded: BTreeMap<NodeKey, [bool; 3]>`) so unloaded `L0` chunks evaluate via resident coarse `EmitterTree` summaries without calling `field.emitters_in` on unloaded chunks, casting lobe-centroid visibility rays (`clear_point`) through coarse `Occupancy` when shadowed, while mixed loaded/unloaded ancestors split to their children cleanly.
 - **`crates/cav-sim/src/world/light/flat.rs` (`FlatLight` layout & controls):**
-  - Used spare node words `W_SIDE = 51` (`info.side as f32`), `W_LEVEL = 52` (`node.level`), and `W_FLAGS = 53` (`FLAG_UNLOADED_NODE = 1`, `FLAG_MIXED_UNLOADED = 2`), leaving pure unloaded summary nodes with `W_TOTAL = 0` and `W_COUNTS = 0` so ancestor `nth_face` walks skip them without misindexing.
-  - Added `FlatLight::max_cut_off_radius`, `FlatLight::with_any_cover_coarse_nodes` (`T7` control), and `FlatLight::ambient_cube_with_history`, implementing planted control arms `fault = 3` (typical-error fit `0.1 (s/d)² <= ε`), `fault = 4` (camera-history ratchet cut), and `fault = 5` (drop nodes over `max_nodes` without raising `ε`).
+  - Used spare node words `W_SIDE = 51` (`info.side as f32`), `W_LEVEL = 52` (`node.level`), and `W_FLAGS = 53` (`FLAG_UNLOADED_NODE = 1`, `FLAG_MIXED_UNLOADED = 2`), leaving pure unloaded summary nodes with `W_TOTAL = 0` and `W_COUNTS = 0` and gating `nth_face` on `(flags & FLAG_MIXED_UNLOADED) == 0 && total <= DIRECT` so `FLAG_MIXED_UNLOADED` interior nodes descend cleanly.
+  - Added `FlatLight::max_cut_off_radius`, `FlatLight::with_any_cover_coarse_nodes` (`T7` control), `FlatLight::without_unloaded_coarse_nodes` (`EL-4` control), and `FlatLight::ambient_cube_with_history`, implementing planted control arms `fault = 3` (typical-error fit `0.1 (s/d)² <= ε`), `fault = 4` (camera-history ratchet cut), and `fault = 5` (drop nodes over `max_nodes` without raising `ε`).
+  - Merged `origin/main` (`ea9a5983`, `Opt Wave 4`), combining parallel `ChunkSolidCache` `L0` builds and `LightVolume::invalidate_box` / `ShadowWindows::full_dirty` / `RayCap` improvements with `LightScene::new_with_loaded` and `clear_point` target-cell exemption (`lobe == 6`), plus matching `missing_loaded` guards across `LightScene::eval`, `FlatLight::cut`, and `light_volume.wgsl`.
 - **`crates/cav-sim/src/world/light/shadow.rs` & `crates/cav-render/src/light_shadow.rs`:**
   - Scaled `longest = LONGEST >> self.level.saturating_sub(2).min(6)` in `BlockGrid::cast` to prevent `i32` overflow in Amanatides–Woo crossing numerators when `outer_shift > 2`.
   - Updated `ShadowWindows::sync` to shift voxel queries by `self.grids[level].level()` instead of hardcoded `level as u32`.
   - Added `notes_with_clip(cap, pending, far_clipped, max_r_cut, outer_radius)` emitting `"emitter light clipped: brightest emitter reaches {max_r_cut:.1} m past the {outer_radius:.1} m outer volume"`.
 - **`crates/cav-render/src/light_volume.rs` & `crates/cav-render/src/light_volume.wgsl`:**
-  - Added `DEFAULT_OUTER_SHIFT = 2` and `MAX_OUTER_SHIFT = 5`. `Clipmap` stores per-level `shifts: [u32; LEVELS]`, passed to `cs_fill` in `FillUniform::head[3]` and to `Fetch::new_with_shifts`. `LightVolume::set_scene` selects the smallest `shift in 2..=max_outer_shift` covering `flat.max_cut_off_radius()` against `RAMP_END * pitch * (2 << shift)`, updates `Clipmap` and `ShadowWindows::set_levels`, and records `clipped_far`.
+  - Added `DEFAULT_OUTER_SHIFT = 2` and `MAX_OUTER_SHIFT = 5`, clamping `LightVolume::set_max_outer_shift` and asserting `Clipmap::set_outer_shift` within `2..=MAX_OUTER_SHIFT`. `Clipmap` stores per-level `shifts: [u32; LEVELS]`, passed to `cs_fill` in `FillUniform::head[3]` and to `Fetch::new_with_shifts`. `LightVolume::set_scene` selects the smallest `shift in 2..=max_outer_shift` covering `flat.max_cut_off_radius()` against `RAMP_END * pitch * (2 << shift)`, updates `Clipmap` and `ShadowWindows::set_levels`, and records `clipped_far`.
   - Transliterated `usable`, `clear_point`, unloaded/mixed coarse node traversal, and control arms `fault = 3, 4, 5` one-for-one in `light_volume.wgsl` (`Fill::history_eye` occupies 16 bytes; `size_of::<FillUniform>() = 2192 <= 2304`), preserving strict `(cell, node)` path independence under normal execution (`fault = 0`).
 - **`crates/cav-render/src/world.rs` & `crates/cav-render/src/renderer.rs`:**
   - Passed `active.volume.cell_voxels(level)` into `light_cell_is_solid_in_occupancy_with_step`.
@@ -51,22 +52,22 @@ All non-GPU verification ran via `cargo-s25.ps1` after the final code edit and p
 | Workspace lints | `cargo clippy --workspace --all-targets -- -D warnings` (compiles `gpu_light.rs` too) | **Passed** (`0` warnings) |
 | Web target | `cargo check --target wasm32-unknown-unknown -p cav-app` | **Passed** |
 | Core unit tests | `cargo nextest run -p cav-core --lib -E 'not test(gpu_) and not test(slow_)'` | **481 passed**, `29` skipped |
-| Sim / Render / Engine / App unit tests | `cargo nextest run -p cav-sim -p cav-render -p cav-engine -p cav-app --lib -E 'not test(gpu_) and not test(slow_)'` | **885 passed**, `73` skipped |
+| Sim / Render / Engine / App unit tests | `cargo nextest run -p cav-sim -p cav-render -p cav-engine -p cav-app --lib -E 'not test(gpu_) and not test(slow_)'` | **891 passed**, `73` skipped |
 | Tooling tests | `cargo nextest run -p xtask` | **73 passed**, `0` skipped |
 
-New non-GPU quick tests added (`+8` -> `xtask/floors.txt` `quick 2326`):
+New non-GPU quick tests added (`+8` over `origin/main` `2324` -> `xtask/floors.txt` `quick 2332`):
 - `cav_sim::world::light::tests::t7_flux_conservation_and_any_cover_fails_conservation`
 - `cav_sim::world::light::tests::t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate`
 - `cav_sim::world::light::tests::cut_off_radius_follows_e_min_for_display_step`
 - `cav_sim::world::light::flat_tests::flat_t7_unloaded_coarse_nodes_match_reference_and_any_cover_fails`
 - `cav_sim::world::light::flat_tests::flat_t8_opposite_corners_fit_history_and_drop_cap_controls`
 - `cav_render::light_volume::tests::outer_shift_clipmap_and_fetch_scale_outer_radius_and_report_clip_badge`
-- `cav_render::light_shadow::tests::shadow_windows_sync_honors_raised_outer_shift`
+- `cav_render::light_shadow::tests::shadow_windows_sync_honours_raised_outer_shift`
 - `cav_render::world::tests::data_look_and_cleared_light_emit_no_light_notes`
 
 ### 2.3 GPU tests (pending GTX 1660 SUPER execution)
 
-Four GPU integration tests covering `T7`, `T8`, coarse unloaded nodes, the far-emitter clip rule & badge, and all paired failing controls have been compiled via `clippy --all-targets` in `crates/cav-render/tests/gpu_light.rs` (`+4` -> `xtask/floors.txt` `gpu 238`), **pending coordinator execution on GTX 1660 SUPER**:
+Four GPU integration tests covering `EL-1`..`EL-4` (`T7`, `T8`, `80`-lamp multi-level cut, opposite corners at `3 s`, `4 s`, `8 s`, `256`-cap reported-`ε` check, unshadowed + wall-shadowed coarse unloaded nodes, far-emitter clip rule & badge, and all paired failing controls including `any-cover > 1.4×`, `fit`, `camera-history`, `drop-over-cap`, same-tree `without_unloaded_coarse_nodes`, and capped `outer_shift`) have been compiled via `clippy --all-targets` in `crates/cav-render/tests/gpu_light.rs` (`+4` -> `xtask/floors.txt` `gpu 238`), **pending coordinator execution on GTX 1660 SUPER**:
 - `gpu_t7_flux_conserved_through_levels_and_any_cover_fails`
 - `gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control`
 - `gpu_t8_path_independence_matches_and_history_cut_differs`

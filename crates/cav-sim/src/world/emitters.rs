@@ -43,7 +43,7 @@ use cav_core::voxel::emitter::{
     face_centre,
 };
 use cav_core::voxel::morton::decode;
-use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, Chunk, ChunkKey};
+use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, Chunk, ChunkCells, ChunkKey};
 
 use super::World;
 use super::octree::{MAX_LEVEL, NodeKey, Octree};
@@ -77,6 +77,71 @@ pub trait EmitterField: Sync {
     /// # Errors
     /// Words, when the chunk that holds it cannot be made.
     fn solid(&self, cell: [i64; 3]) -> Result<bool, String>;
+
+    /// Optional whole-chunk occupancy (`32^3` bytes, `0` = air, nonzero = solid) in
+    /// `x | (y << 5) | (z << 10)` order. Returning `Ok(Some(None))` means an empty chunk;
+    /// `Ok(None)` falls back to [`Self::solid`].
+    ///
+    /// # Errors
+    /// Words, when the chunk cannot be made.
+    fn chunk_solid(&self, _key: ChunkKey) -> Result<Option<Option<Arc<Vec<u8>>>>, String> {
+        Ok(None)
+    }
+}
+
+/// Cached whole-chunk occupancy (`Some(Some(buf))` = solid bytes, `Some(None)` = empty chunk,
+/// `None` = fallback to per-cell queries).
+type ChunkSolidEntry = Option<Option<Arc<Vec<u8>>>>;
+
+/// Fast per-chunk solid lookup caching the chunk itself and its 6 face-neighbour chunks'
+/// [`EmitterField::chunk_solid`] buffers when the field supports them.
+pub(crate) struct ChunkSolidCache<'a> {
+    field: &'a dyn EmitterField,
+    base: [i64; 3],
+    center: ChunkSolidEntry,
+    neighbours: [Option<ChunkSolidEntry>; 6],
+}
+
+impl<'a> ChunkSolidCache<'a> {
+    pub(crate) fn new(field: &'a dyn EmitterField, key: ChunkKey) -> Result<Self, String> {
+        let center = field.chunk_solid(key)?;
+        Ok(Self { field, base: key.to_array().map(|k| k * SIDE), center, neighbours: [const { None }; 6] })
+    }
+
+    pub(crate) fn solid(&mut self, lobe_idx: usize, cell: [i64; 3]) -> Result<bool, String> {
+        let lx = cell[0] - self.base[0];
+        let ly = cell[1] - self.base[1];
+        let lz = cell[2] - self.base[2];
+        if (0..SIDE).contains(&lx) && (0..SIDE).contains(&ly) && (0..SIDE).contains(&lz) {
+            if let Some(occ_opt) = &self.center {
+                return Ok(occ_opt.as_ref().is_some_and(|occ| {
+                    occ[lx as usize | ((ly as usize) << 5) | ((lz as usize) << 10)] != 0
+                }));
+            }
+            return self.field.solid(cell);
+        }
+        if self.center.is_none() {
+            return self.field.solid(cell);
+        }
+        let slot = &mut self.neighbours[lobe_idx];
+        let nb_occ = match slot {
+            Some(cached) => cached,
+            None => {
+                let fetched = self.field.chunk_solid(chunk_of(cell))?;
+                *slot = Some(fetched);
+                slot.as_ref().expect("just cached")
+            }
+        };
+        match nb_occ {
+            Some(occ_opt) => Ok(occ_opt.as_ref().is_some_and(|occ| {
+                let rx = cell[0].rem_euclid(SIDE) as usize;
+                let ry = cell[1].rem_euclid(SIDE) as usize;
+                let rz = cell[2].rem_euclid(SIDE) as usize;
+                occ[rx | (ry << 5) | (rz << 10)] != 0
+            })),
+            None => self.field.solid(cell),
+        }
+    }
 }
 
 /// Why a build or an update failed: a field that could not be read, or a summary out of range.
@@ -160,6 +225,7 @@ pub fn chunk_summary(field: &dyn EmitterField, key: ChunkKey) -> Result<EmitterS
     let range = |error| EmitterTreeError::Range { at, error };
     let corner = corner_half(0, key);
     let mut sum = EmitterSummary::empty();
+    let mut solid_cache = ChunkSolidCache::new(field, key).map_err(EmitterTreeError::Field)?;
     for emitting in field.emitters_in(key).map_err(EmitterTreeError::Field)? {
         if emitting.emission.is_dark() {
             continue;
@@ -172,10 +238,10 @@ pub fn chunk_summary(field: &dyn EmitterField, key: ChunkKey) -> Result<EmitterS
             sum = sum.checked_add(&part).map_err(range)?;
             continue;
         }
-        for lobe in Lobe::FACES {
+        for (lobe_idx, lobe) in Lobe::FACES.into_iter().enumerate() {
             let n = lobe.normal();
             let front = [emitting.cell[0] + n[0], emitting.cell[1] + n[1], emitting.cell[2] + n[2]];
-            if field.solid(front).map_err(EmitterTreeError::Field)? {
+            if solid_cache.solid(lobe_idx, front).map_err(EmitterTreeError::Field)? {
                 continue;
             }
             let part = EmitterSummary::of_face(
@@ -527,13 +593,16 @@ impl EmitterCache {
 pub struct WorldEmitters<'a> {
     world: &'a World,
     by_material: Vec<Option<Emission>>,
+    /// Already-voxelised resident level-0 chunks (`WorldFrame::chunks`), queried before calling
+    /// `world.chunk(key)` so auto-light startup reuses streamed chunks without re-voxelising them.
+    resident: Option<&'a BTreeMap<ChunkKey, Arc<ChunkCells>>>,
     /// Occupancy of recently read chunks (a byte a cell, 0 empty): a cache only; the answers do not
     /// depend on it.
     cache: Mutex<EmitterCache>,
 }
 
 /// How many chunks' occupancy [`WorldEmitters`] keeps (32 KiB each).
-const CACHED_CHUNKS: usize = 512;
+const CACHED_CHUNKS: usize = 1024;
 
 /// Converts [`World::glow`](super::World::glow) rows (`[r, g, b, kind]`, where `kind` is `0` for
 /// none, `1` for surface and `2` for volume) into an [`Emission`] table indexed by world material.
@@ -551,14 +620,14 @@ pub fn emission_palette(glow: &[[f32; 4]]) -> Vec<Option<Emission>> {
         .collect()
 }
 
-fn expand_chunk_occupancy(chunk: &Chunk) -> Vec<u8> {
+fn expand_palette_occupancy(leaves: &[cav_core::voxel::tree::Leaf], palette: &[u8]) -> Vec<u8> {
     let side_i = CHUNK_SIDE as usize;
     let mut out = vec![0u8; CHUNK_CELLS];
-    for leaf in &chunk.tree.leaves {
+    for leaf in leaves {
         if leaf.count == 0 {
             continue;
         }
-        let val = chunk.material(leaf).saturating_add(1);
+        let val = palette[usize::from(leaf.material)].saturating_add(1);
         let [cx, cy, cz] = decode(leaf.key).map(|v| v as usize);
         let side = 1usize << leaf.level;
         for z in cz..cz + side {
@@ -572,12 +641,20 @@ fn expand_chunk_occupancy(chunk: &Chunk) -> Vec<u8> {
     out
 }
 
+fn expand_chunk_occupancy(chunk: &Chunk) -> Vec<u8> {
+    expand_palette_occupancy(&chunk.tree.leaves, &chunk.palette)
+}
+
+fn expand_cells_occupancy(cells: &ChunkCells) -> Vec<u8> {
+    expand_palette_occupancy(&cells.leaves, &cells.palette)
+}
+
 impl<'a> WorldEmitters<'a> {
     /// The emitters of `world`, `by_material[i]` the emission of world material `i` (`None`: does
     /// not glow; a material past the end does not glow).
     #[must_use]
     pub fn new(world: &'a World, by_material: Vec<Option<Emission>>) -> Self {
-        Self { world, by_material, cache: Mutex::new(EmitterCache::default()) }
+        Self { world, by_material, resident: None, cache: Mutex::new(EmitterCache::default()) }
     }
 
     /// Builds an [`EmitterField`] directly from `world.glow` (`MaterialSpec::glow`).
@@ -586,12 +663,31 @@ impl<'a> WorldEmitters<'a> {
         Self::new(world, emission_palette(&world.glow))
     }
 
+    /// Builds an [`EmitterField`] from `world.glow`, reusing already-resident level-0 chunks from
+    /// `resident` when present.
+    #[must_use]
+    pub fn from_world_with_resident(
+        world: &'a World,
+        resident: &'a BTreeMap<ChunkKey, Arc<ChunkCells>>,
+    ) -> Self {
+        Self {
+            world,
+            by_material: emission_palette(&world.glow),
+            resident: Some(resident),
+            cache: Mutex::new(EmitterCache::default()),
+        }
+    }
+
     /// Chunk `key`'s occupancy: `None` empty, else the world material plus one per cell.
     fn occupancy(&self, key: ChunkKey) -> Result<Option<Arc<Vec<u8>>>, String> {
         if let Some(hit) = self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(hit.clone());
         }
-        let made = self.world.chunk(key)?.map(|chunk| Arc::new(expand_chunk_occupancy(&chunk)));
+        let made = if let Some(cells) = self.resident.and_then(|r| r.get(&key)) {
+            if cells.leaves.is_empty() { None } else { Some(Arc::new(expand_cells_occupancy(cells))) }
+        } else {
+            self.world.chunk(key)?.map(|chunk| Arc::new(expand_chunk_occupancy(&chunk)))
+        };
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache.insert(key, made.clone());
         Ok(made)
@@ -599,6 +695,9 @@ impl<'a> WorldEmitters<'a> {
 }
 
 impl EmitterField for WorldEmitters<'_> {
+    fn chunk_solid(&self, key: ChunkKey) -> Result<Option<Option<Arc<Vec<u8>>>>, String> {
+        self.occupancy(key).map(Some)
+    }
     fn emitters_in(&self, key: ChunkKey) -> Result<Vec<EmittingCell>, String> {
         let Some(occupancy) = self.occupancy(key)? else {
             return Ok(Vec::new());

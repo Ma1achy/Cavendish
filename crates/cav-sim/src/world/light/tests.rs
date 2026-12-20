@@ -835,8 +835,8 @@ fn t7_flux_conservation_and_any_cover_fails_conservation() {
         .flat_map(|(n, _)| Lobe::FACES.map(|l| b.tree.coarse_glow(n, l)[0] * area0))
         .sum::<f64>();
     assert!(
-        any_power > 1.3 * exact_surface_red,
-        "control: any-cover coarse power {any_power} must exceed 1.3x {exact_surface_red}"
+        any_power > 1.4 * exact_surface_red,
+        "control: any-cover coarse power {any_power} must exceed 1.4x {exact_surface_red}"
     );
 }
 
@@ -880,6 +880,20 @@ fn t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate() {
         LightScene::new_with_loaded(&b.field, &b.tree, Some(&b.occupancy), params(), &|k| k == near_chunk)
             .unwrap();
     assert!(partial_sh.irradiance(pts[0], [-1.0, 0.0, 0.0]).0[0] > 0.0);
+
+    // Volume (`lobe == 6`) pure unloaded summary node must still pass its own cell via clear_point.
+    let mut vol_field = TestField::default();
+    let vol_chunk = ChunkKey::new(2, 0, 0);
+    vol_field.lamp([68, 16, 16], [1.0, 1.0, 1.0], true);
+    let vb = build(vol_field);
+    let vol_unloaded =
+        LightScene::new_with_loaded(&vb.field, &vb.tree, Some(&vb.occupancy), params(), &|k| k != vol_chunk)
+            .unwrap();
+    assert!(
+        vol_unloaded.irradiance([10.0, 4.125, 4.125], [1.0, 0.0, 0.0]).0[0] > 0.0,
+        "volume unloaded node must not self-occlude in clear_point"
+    );
+
     let empty_tree = EmitterTree::from_chunks(Vec::new(), 4).unwrap();
     let no_fallback = LightScene::new(&TestField::default(), &empty_tree, None, params()).unwrap();
     assert_eq!(no_fallback.irradiance(pts[0], [-1.0, 0.0, 0.0]).0, [0.0; 3]);
@@ -895,4 +909,59 @@ fn cut_off_radius_follows_e_min_for_display_step() {
     assert!((r100 - 45.135_166_68).abs() < 1e-4, "got {r100}");
     let r4 = cut_off_radius(4.0 * 0.0625);
     assert!((r4 - 9.027_033_33).abs() < 1e-4, "got {r4}");
+}
+
+#[test]
+fn build_flat_light_with_resident_matches_cold_world_build() {
+    use crate::world::{PieceKind, PieceSpec, World, WorldSpec};
+    use cav_core::voxel::world::{ChunkCells, ChunkKey};
+
+    let mut stone = crate::MaterialSpec::plain("stone", 2400.0, "#888888");
+    stone.glow = None;
+    let mut lamp = crate::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+    lamp.glow =
+        Some(crate::GlowSpec { colour: "#ffb84d".into(), radiance: 0.03, mode: crate::GlowMode::Surface });
+    let world_spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![stone, lamp],
+        pieces: vec![
+            PieceSpec {
+                label: "wall".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [1.0, 0.0, 0.0], size: [1.0, 3.0, 3.0] },
+            },
+            PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [-1.0, 0.0, 0.0], size: [1.0, 1.0, 1.0] },
+            },
+        ],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+        recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
+    };
+    let world = World::new(&world_spec);
+    let mut resident = std::collections::BTreeMap::new();
+    for key in [ChunkKey::new(0, 0, 0), ChunkKey::new(-1, 0, 0), ChunkKey::new(-1, -1, -1)] {
+        if let Some(chunk) = world.chunk(key).unwrap() {
+            resident.insert(key, std::sync::Arc::new(ChunkCells::of(&chunk)));
+        }
+    }
+    let light_params = LightParams::new(world.grid.pitch, world.grid.origin.to_array());
+    let cold = world.build_flat_light(light_params, None).unwrap().expect("non-empty light");
+    let warm = world.build_flat_light(light_params, Some(&resident)).unwrap().expect("non-empty light");
+    assert_eq!(cold.pitch, warm.pitch);
+    assert_eq!(cold.epsilon, warm.epsilon);
+    assert_eq!(cold.max_nodes, warm.max_nodes);
+    assert_eq!(cold.roots, warm.roots);
+    assert_eq!(cold.nodes, warm.nodes);
+    assert_eq!(cold.faces, warm.faces);
+    assert_eq!(cold.fault, warm.fault);
 }

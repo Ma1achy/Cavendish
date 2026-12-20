@@ -429,8 +429,9 @@ fn nth_face(start: u32, lobe: u32, k0: u32) -> u32 {
     var g = start;
     var k = k0;
     for (var depth = 0u; depth < 64u; depth++) {
+        let flags = word(g, W_FLAGS);
         let total = word(g, W_TOTAL);
-        if total <= DIRECT {
+        if (flags & FLAG_MIXED_UNLOADED) == 0u && total <= DIRECT {
             let f0 = word(g, W_FACE);
             var seen = 0u;
             for (var f = f0; f < f0 + total; f++) {

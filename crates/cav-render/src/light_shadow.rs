@@ -118,6 +118,9 @@ pub struct ShadowWindows {
     grids: [BlockGrid; LEVELS],
     resident: [Option<Box3>; LEVELS],
     dirty: [bool; LEVELS],
+    /// Whether the GPU occupancy buffer for `level` may contain stale non-zero bits from before
+    /// `resident[level]` was reset to `None`.
+    full_dirty: [bool; LEVELS],
     source: Option<VoxelSource>,
     /// Blocks asked of the source since the last [`Self::take_asked`], for a counter.
     asked: u64,
@@ -143,6 +146,7 @@ impl ShadowWindows {
             grids: std::array::from_fn(|k| BlockGrid::new(levels[k])),
             resident: [None; LEVELS],
             dirty: [false; LEVELS],
+            full_dirty: [false; LEVELS],
             source: None,
             asked: 0,
         }
@@ -159,6 +163,7 @@ impl ShadowWindows {
             g.mark_all_z_dirty();
         }
         self.dirty = [true; LEVELS];
+        self.full_dirty = [true; LEVELS];
     }
 
     /// Whether shadows are on (there is a source).
@@ -183,6 +188,7 @@ impl ShadowWindows {
             }
         }
         self.dirty = [self.source.is_some(); LEVELS];
+        self.full_dirty = [true; LEVELS];
     }
 
     /// Synchronises `level`'s `256^3` block window directly to `want`, calling `fill` with the
@@ -211,6 +217,10 @@ impl ShadowWindows {
             }
         };
         let grid = &mut self.grids[level];
+        if fresh && self.full_dirty[level] {
+            grid.mark_all_z_dirty();
+            self.full_dirty[level] = false;
+        }
         for e in &entering {
             if !fresh {
                 grid.clear_box(e.lo, e.hi);
@@ -263,6 +273,10 @@ impl ShadowWindows {
             }
         };
         let grid = &mut self.grids[level];
+        if fresh && self.full_dirty[level] {
+            grid.mark_all_z_dirty();
+            self.full_dirty[level] = false;
+        }
         for e in entering {
             if !fresh {
                 grid.clear_box(e.lo, e.hi);
@@ -361,6 +375,13 @@ pub struct RayCap {
     time_cap: Option<f64>,
     /// The time and the cells of the last frames timed, most recent last.
     times: Vec<(f64, u64)>,
+    /// Slowly decayed peak time-slope (ms above floor per cell) so 8 tiny cheap batches cannot
+    /// completely erase an expensive batch on the 9th frame and trigger a sudden spike.
+    decayed_slope_ms: f64,
+    /// Slowly decayed peak ray-per-cell estimate for the same reason.
+    decayed_rays_per_cell: f64,
+    /// Slowly decayed peak work-per-cell estimate.
+    decayed_work_per_cell: f64,
     /// The least time any frame timed took (a frame's own fixed cost: one thread's longest cell).
     floor_ms: f64,
     /// Whether the last plan was cut short by the cap or the ceiling.
@@ -382,6 +403,9 @@ impl RayCap {
             prior_rays_per_cell: PRIOR_RAYS_PER_CELL,
             time_cap: None,
             times: Vec::new(),
+            decayed_slope_ms: 0.0,
+            decayed_rays_per_cell: 0.0,
+            decayed_work_per_cell: 0.0,
             floor_ms: f64::MAX,
             limited: false,
         }
@@ -408,18 +432,18 @@ impl RayCap {
         self.slope().map(|k| self.floor_ms + cells as f64 * k)
     }
 
-    /// Milliseconds a cell adds to a frame: the largest, over the last frames timed, of the time
-    /// above the floor a cell (`None` before any frame is timed).
+    /// Milliseconds a cell adds to a frame: the largest, over the last frames timed (and decayed
+    /// recent peaks), of the time above the floor a cell (`None` before any frame is timed).
     fn slope(&self) -> Option<f64> {
         if self.times.is_empty() {
             return None;
         }
-        Some(
-            self.times
-                .iter()
-                .map(|&(ms, n)| (ms - self.floor_ms).max(0.0) / n.max(1) as f64)
-                .fold(0.0, f64::max),
-        )
+        let window_max = self
+            .times
+            .iter()
+            .map(|&(ms, n)| (ms - self.floor_ms).max(0.0) / n.max(1) as f64)
+            .fold(0.0, f64::max);
+        Some(window_max.max(self.decayed_slope_ms))
     }
 
     /// The cap, rays a frame.
@@ -433,18 +457,20 @@ impl RayCap {
         self.cap = cap;
     }
 
-    /// The rays a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts, or
-    /// the prior before any.
+    /// The rays a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts
+    /// (and slowly decayed peak), or the prior before any.
     #[must_use]
     pub fn rays_per_cell(&self) -> f64 {
-        largest(&self.history).unwrap_or(self.prior_rays_per_cell)
+        largest(&self.history).map_or(self.prior_rays_per_cell, |v| v.max(self.decayed_rays_per_cell))
     }
 
-    /// The work a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts, or
-    /// the prior before any.
+    /// The work a cell is expected to cost: the largest of the last [`HISTORY`] frames' counts
+    /// (and slowly decayed peak), or the prior before any.
     #[must_use]
     pub fn work_per_cell(&self) -> f64 {
-        largest(&self.work_history).unwrap_or(self.prior_rays_per_cell * (WORK_PER_RAY + 64) as f64)
+        largest(&self.work_history).map_or(self.prior_rays_per_cell * (WORK_PER_RAY + 64) as f64, |v| {
+            v.max(self.decayed_work_per_cell)
+        })
     }
 
     /// Sets the fallback rays-per-cell prior used before any GPU readback count arrives.
@@ -494,12 +520,20 @@ impl RayCap {
             self.cap.map_or(u64::MAX, |cap| (cap as f64 / self.rays_per_cell()).floor().max(1.0) as u64);
         let by_ceiling =
             (self.ceiling as f64 / (CEILING_MARGIN * self.work_per_cell())).floor().max(1.0) as u64;
-        let by_ramp = if !self.ramp {
-            u64::MAX
-        } else if let Some(&most) = self.cells_history.iter().max() {
-            most.saturating_mul(GROWTH).max(PROBE_CELLS)
-        } else {
+        let by_ramp = if let Some(&most) = self.cells_history.iter().max() {
+            if self.ramp {
+                most.saturating_mul(GROWTH).max(PROBE_CELLS)
+            } else if self.time_cap.is_some() {
+                // Keep time-capped interactive filling from jumping instantaneously by 100x+
+                // after a short streak of cheap cells while preserving high initial throughput.
+                most.saturating_mul(GROWTH).max(64)
+            } else {
+                u64::MAX
+            }
+        } else if self.ramp {
             PROBE_CELLS
+        } else {
+            u64::MAX
         };
         let by_time = match (self.time_cap, self.slope()) {
             (Some(cap), Some(k)) if k > 0.0 => {
@@ -517,15 +551,32 @@ impl RayCap {
         if m.cells == 0 {
             return;
         }
-        self.history.push(m.rays as f64 / m.cells as f64);
-        self.work_history.push(m.work() as f64 / m.cells as f64);
+        let rpc = m.rays as f64 / m.cells as f64;
+        let wpc = m.work() as f64 / m.cells as f64;
+        // Tiny batches (< 128 cells) are noisy and must not quickly wash out prior spike costs.
+        let batch_weight = (m.cells as f64 / 512.0).clamp(0.0, 1.0);
+        let decay = 0.97 - 0.09 * batch_weight;
+        self.decayed_rays_per_cell = (self.decayed_rays_per_cell * decay).max(rpc);
+        self.decayed_work_per_cell = (self.decayed_work_per_cell * decay).max(wpc);
+        self.history.push(rpc);
+        self.work_history.push(wpc);
         self.cells_history.push(m.cells);
         self.clipped_recent.push(m.clipped > 0);
         if m.ms > 0.0 {
+            if m.ms < self.floor_ms {
+                self.floor_ms = m.ms;
+                for &(ms, cells) in &self.times {
+                    let adj = (ms - self.floor_ms).max(0.0) / cells.max(1) as f64;
+                    self.decayed_slope_ms = self.decayed_slope_ms.max(adj);
+                }
+            }
             self.times.push((m.ms, m.cells));
-            self.floor_ms = self.floor_ms.min(m.ms);
+            let k = (m.ms - self.floor_ms).max(0.0) / m.cells.max(1) as f64;
+            self.decayed_slope_ms = (self.decayed_slope_ms * decay).max(k);
             if self.times.len() > TIME_HISTORY {
-                self.times.remove(0);
+                let (old_ms, old_cells) = self.times.remove(0);
+                let evicted_slope = (old_ms - self.floor_ms).max(0.0) / old_cells.max(1) as f64;
+                self.decayed_slope_ms = self.decayed_slope_ms.max(evicted_slope);
             }
         }
         if self.history.len() > HISTORY {

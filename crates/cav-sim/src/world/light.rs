@@ -64,7 +64,7 @@ use cav_core::voxel::light::{
 use cav_core::voxel::ray::Occupancy;
 use cav_core::voxel::world::{CHUNK_SIDE, ChunkKey};
 
-use super::emitters::{EmitterField, EmitterTree};
+use super::emitters::{ChunkSolidCache, EmitterField, EmitterTree};
 use super::octree::NodeKey;
 
 /// Finest cells along a chunk's side, as an `i64`.
@@ -281,50 +281,82 @@ impl<'a> LightScene<'a> {
         let mut chunks = BTreeMap::new();
         let mut counts: BTreeMap<NodeKey, Counts> = BTreeMap::new();
         let mut unloaded: BTreeMap<NodeKey, [bool; 3]> = BTreeMap::new();
+        let mut loaded_level0: Vec<NodeKey> = Vec::new();
         for (node, summary) in tree.level(0) {
-            let key = node.key;
-            if !is_loaded(key) {
+            if is_loaded(node.key) {
+                loaded_level0.push(node);
+            } else {
                 let flags = std::array::from_fn(|c| summary.channel_flux(c).is_ok_and(|f| f > 0));
                 if flags.iter().any(|&b| b) {
                     unloaded.insert(node, flags);
                 }
-                continue;
             }
-            let mut leaves: ChunkLeaves = Default::default();
-            for emitting in field.emitters_in(key)? {
-                if emitting.emission.is_dark() {
-                    continue;
-                }
-                let mut put = |lobe: Lobe, flux: [u64; 3]| {
-                    for c in 0..3 {
-                        if flux[c] > 0 {
-                            leaves[c][lobe.index()].push(Leaf { cell: emitting.cell, flux: flux[c] });
+        }
+        if !loaded_level0.is_empty() {
+            type BuiltChunk = Result<(NodeKey, ChunkLeaves, Counts), String>;
+            let next = AtomicUsize::new(0);
+            let workers = super::super::read::threads().clamp(1, loaded_level0.len());
+            let built: Vec<Mutex<Option<BuiltChunk>>> =
+                (0..loaded_level0.len()).map(|_| Mutex::new(None)).collect();
+            let work = |_: usize| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    if at >= loaded_level0.len() {
+                        break;
+                    }
+                    let node = loaded_level0[at];
+                    let res = (|| -> Result<(NodeKey, ChunkLeaves, Counts), String> {
+                        let key = node.key;
+                        let mut leaves: ChunkLeaves = Default::default();
+                        let mut solid_cache = ChunkSolidCache::new(field, key)?;
+                        for emitting in field.emitters_in(key)? {
+                            if emitting.emission.is_dark() {
+                                continue;
+                            }
+                            let mut put = |lobe: Lobe, flux: [u64; 3]| {
+                                for c in 0..3 {
+                                    if flux[c] > 0 {
+                                        leaves[c][lobe.index()]
+                                            .push(Leaf { cell: emitting.cell, flux: flux[c] });
+                                    }
+                                }
+                            };
+                            if emitting.emission.volume {
+                                put(Lobe::Isotropic, emitting.emission.face_flux.map(|f| 6 * f));
+                                continue;
+                            }
+                            for (lobe_idx, lobe) in Lobe::FACES.into_iter().enumerate() {
+                                let n = lobe.normal();
+                                let front = [0, 1, 2].map(|a| emitting.cell[a] + n[a]);
+                                if !solid_cache.solid(lobe_idx, front)? {
+                                    put(lobe, emitting.emission.face_flux);
+                                }
+                            }
                         }
-                    }
-                };
-                if emitting.emission.volume {
-                    put(Lobe::Isotropic, emitting.emission.face_flux.map(|f| 6 * f));
-                    continue;
+                        let base = key.to_array().map(|k| k * SIDE);
+                        let mut n = [[0u32; 7]; 3];
+                        for c in 0..3 {
+                            for l in 0..7 {
+                                leaves[c][l].sort_unstable_by_key(|f| {
+                                    (morton([0, 1, 2].map(|a| f.cell[a] - base[a])), f.cell)
+                                });
+                                n[c][l] = leaves[c][l].len() as u32;
+                            }
+                        }
+                        Ok((node, leaves, n))
+                    })();
+                    *built[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
                 }
-                for lobe in Lobe::FACES {
-                    let n = lobe.normal();
-                    let front = [0, 1, 2].map(|a| emitting.cell[a] + n[a]);
-                    if !field.solid(front)? {
-                        put(lobe, emitting.emission.face_flux);
-                    }
-                }
+            };
+            crate::pool::run(workers, workers, &work);
+            for slot in built {
+                let (node, leaves, n) = slot
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .expect("every loaded level-0 chunk processed")?;
+                counts.insert(node, n);
+                chunks.insert(node.key, leaves);
             }
-            let base = key.to_array().map(|k| k * SIDE);
-            let mut n = [[0u32; 7]; 3];
-            for c in 0..3 {
-                for l in 0..7 {
-                    leaves[c][l]
-                        .sort_unstable_by_key(|f| (morton([0, 1, 2].map(|a| f.cell[a] - base[a])), f.cell));
-                    n[c][l] = leaves[c][l].len() as u32;
-                }
-            }
-            counts.insert(node, n);
-            chunks.insert(key, leaves);
         }
         let top = u8::try_from(tree.levels().saturating_sub(1)).unwrap_or(u8::MAX);
         for level in 1..=top {
@@ -698,13 +730,18 @@ impl<'a> LightScene<'a> {
             let step = 0.5 * self.params.pitch;
             [0, 1, 2].map(|a| pos[a] + n[a] as f64 * step)
         };
+        let target_cell =
+            [0, 1, 2].map(|a| ((pos[a] - self.params.origin[a]) / self.params.pitch).floor() as i64);
         *rays += 1;
         let cast = occupancy.cast(
             Vec3::new(p[0], p[1], p[2]),
             Vec3::new(target[0] - p[0], target[1] - p[1], target[2] - p[2]),
             1.0,
         );
-        cast.hit.is_none() && !cast.stopped
+        match cast.hit {
+            None => !cast.stopped,
+            Some(hit) => lobe == 6 && hit.cell == target_cell,
+        }
     }
 
     /// One colour's light of a group at `ctx.p`, added to `ctx.acc`.
@@ -767,7 +804,16 @@ impl<'a> LightScene<'a> {
             self.add_node(&info, ctx);
             return;
         }
-        if mixed_unloaded && facing <= DIRECT {
+        let missing_loaded = mixed_unloaded
+            && (0..7).any(|l| {
+                if !which[l] || info.weights[l] <= 0.0 {
+                    return false;
+                }
+                let mut only = [false; 7];
+                only[l] = true;
+                self.count(g, c, &only) == 0
+            });
+        if mixed_unloaded && (facing <= DIRECT || missing_loaded) {
             for k in self.children(g, c) {
                 self.eval(k, c, ctx);
             }

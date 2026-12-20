@@ -456,7 +456,7 @@ fn disabling_ramp_skips_probe_while_preserving_cap_and_ceiling() {
 }
 
 #[test]
-fn shadow_windows_sync_honors_raised_outer_shift() {
+fn shadow_windows_sync_honours_raised_outer_shift() {
     let mut win = ShadowWindows::with_levels([0, 1, 4]);
     let target = [32, 32, 32];
     win.set_source(Some(Box::new(move |lo, hi| {
@@ -470,4 +470,28 @@ fn shadow_windows_sync_honors_raised_outer_shift() {
         "level-4 window must receive target {target:?} shifted by level 4"
     );
     assert!(!win.grid(2).cast([1, 1, 1], [31, 31, 31]).blocked);
+}
+
+#[test]
+fn ray_cap_decayed_slope_prevents_ninth_frame_explosion() {
+    let mut cap = RayCap::new(None);
+    cap.set_guards(false);
+    cap.set_time_cap(Some(16.0));
+    // Heavy slab observed before any cheap sample lowers `floor_ms`.
+    cap.observe(&Measured { rays: 200_000, steps: 2_000_000, clipped: 0, cells: 2_000, ms: 1_200.0 });
+    // Evict the heavy frame from the 8-sample FIFO using large (1,000-cell) cheap batches so
+    // `by_ramp` (2,000) / `by_cap` / `by_ceiling` cannot mask `decayed_slope_ms`.
+    for _ in 0..(TIME_HISTORY + 2) {
+        cap.observe(&Measured { rays: 32, steps: 128, clipped: 0, cells: 1_000, ms: 0.5 });
+    }
+    let after_eviction = cap.cells_allowed(2_048);
+    assert!(
+        after_eviction < 128,
+        "decayed slope must prevent immediate 2048-cell spike after eviction (got {after_eviction})"
+    );
+    assert!(
+        cap.expected_ms(2_048).is_some_and(|ms| ms > 50.0),
+        "expected_ms for 2,048 cells must remain conservative after eviction: {:?}",
+        cap.expected_ms(2_048)
+    );
 }

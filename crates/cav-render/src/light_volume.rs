@@ -42,7 +42,7 @@ use cav_sim::world::light::flat::{FlatLight, NODE_VECS};
 
 use crate::light_shadow::{Measured, RayCap, ShadowWindows, StatsReadback, VoxelSource};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
-use cav_sim::world::light::shadow::WINDOW_WORDS;
+use cav_sim::world::light::shadow::{RANGE, WINDOW, WINDOW_WORDS};
 
 /// Levels in the clipmap.
 pub const LEVELS: usize = 3;
@@ -233,9 +233,12 @@ impl Clipmap {
     /// normally), resetting that level's resident box when changed so it fills freshly.
     ///
     /// # Panics
-    /// When `shift` is below [`DEFAULT_OUTER_SHIFT`] or exceeds `10`.
+    /// When `shift` is outside [`DEFAULT_OUTER_SHIFT`]..=[`MAX_OUTER_SHIFT`].
     pub fn set_outer_shift(&mut self, shift: u32) {
-        assert!((DEFAULT_OUTER_SHIFT..=10).contains(&shift), "outer shift {shift} out of bounds");
+        assert!(
+            (DEFAULT_OUTER_SHIFT..=MAX_OUTER_SHIFT).contains(&shift),
+            "outer shift {shift} out of bounds"
+        );
         if self.shifts[LEVELS - 1] != shift {
             self.shifts[LEVELS - 1] = shift;
             self.levels[LEVELS - 1] = None;
@@ -275,6 +278,43 @@ impl Clipmap {
     pub fn invalidate(&mut self) {
         for (b, pending) in self.levels.iter_mut().flatten() {
             *pending = vec![*b];
+        }
+    }
+
+    /// Marks cells inside `region` in `level`'s resident box pending again without discarding the
+    /// rest of the clipmap. Pending boxes remain disjoint.
+    pub fn invalidate_box(&mut self, level: usize, region: Box3) {
+        let Some((have, pending)) = &mut self.levels[level] else { return };
+        let Some(inv) = region.intersect(have) else { return };
+        if inv == *have {
+            *pending = vec![*have];
+            return;
+        }
+        if pending.is_empty() {
+            pending.push(inv);
+            return;
+        }
+        let mut to_add = vec![inv];
+        for existing in pending.iter() {
+            let mut next_add = Vec::with_capacity(to_add.len());
+            for a in to_add {
+                next_add.extend(a.minus(existing));
+            }
+            to_add = next_add;
+            if to_add.is_empty() {
+                return;
+            }
+        }
+        pending.extend(to_add);
+        if pending.len() > 64 {
+            let mut merged = pending[0];
+            for b in &pending[1..] {
+                for a in 0..3 {
+                    merged.lo[a] = merged.lo[a].min(b.lo[a]);
+                    merged.hi[a] = merged.hi[a].max(b.hi[a]);
+                }
+            }
+            *pending = vec![merged];
         }
     }
 
@@ -1015,11 +1055,10 @@ impl LightVolume {
         &self.clipmap
     }
 
-    /// Sets the cap on how far the outer clipmap level's voxel shift may be raised (defaults to
-    /// [`MAX_OUTER_SHIFT`]; tests may set [`DEFAULT_OUTER_SHIFT`] to verify the no-raise control or
-    /// exercise clipping at lower radiances).
+    /// Sets the cap on how far the outer clipmap level's voxel shift may be raised (clamped to
+    /// [`DEFAULT_OUTER_SHIFT`]..=[`MAX_OUTER_SHIFT`]).
     pub fn set_max_outer_shift(&mut self, cap: u32) {
-        self.max_outer_shift = cap.max(DEFAULT_OUTER_SHIFT);
+        self.max_outer_shift = cap.clamp(DEFAULT_OUTER_SHIFT, MAX_OUTER_SHIFT);
     }
 
     /// The outermost clipmap level's active voxel shift (`DEFAULT_OUTER_SHIFT..=max_outer_shift`).
@@ -1139,6 +1178,49 @@ impl LightVolume {
     pub fn invalidate_shadows(&mut self) {
         self.windows.invalidate();
         self.clipmap.invalidate();
+    }
+
+    /// Incrementally updates only the resident shadow windows and clipmap cells within shadow
+    /// range of `voxel_boxes` (`[lo, hi)` finest-voxel bounds), leaving distant levels/windows warm.
+    pub fn invalidate_boxes(
+        &mut self,
+        voxel_boxes: &[([i64; 3], [i64; 3])],
+        collect: impl Fn([i64; 3], [i64; 3]) -> Vec<[i64; 3]>,
+    ) {
+        if voxel_boxes.is_empty() {
+            return;
+        }
+        let margin = i64::from(RANGE);
+        for k in 0..LEVELS {
+            let resident_win = self.windows.resident(k);
+            let resident_clip = self.clipmap.resident(k);
+            for &(vlo, vhi) in voxel_boxes {
+                if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
+                    continue;
+                }
+                let blo = vlo.map(|c| c >> k);
+                let bhi = vhi.map(|c| ((c - 1) >> k) + 1);
+                if let Some(win_box) = resident_win
+                    && let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box)
+                {
+                    let grid = self.windows.grid_mut_dirty(k);
+                    grid.clear_box(b.lo, b.hi);
+                    let r_vlo = b.lo.map(|x| x << k);
+                    let r_vhi = b.hi.map(|x| x << k);
+                    for v in collect(r_vlo, r_vhi) {
+                        grid.mark_voxel(v);
+                    }
+                }
+                if let Some(clip_box) = resident_clip {
+                    let b_cell_lo = blo.map(|x| (x - margin - 2).div_euclid(2));
+                    let b_cell_hi = bhi.map(|x| (x + margin + 1).div_euclid(2) + 1);
+                    let region = Box3 { lo: b_cell_lo, hi: b_cell_hi };
+                    if clip_box.intersect(&region).is_some() {
+                        self.clipmap.invalidate_box(k, region);
+                    }
+                }
+            }
+        }
     }
 
     /// Whether shadow rays are cast.
@@ -1345,6 +1427,8 @@ impl LightVolume {
         }
         assert!(fills.len() <= FILL_SLOTS, "more fills than a frame has slots");
         let mut touched = [false; LEVELS];
+        let mut solid_min = [usize::MAX; LEVELS];
+        let mut solid_max = [0usize; LEVELS];
         for fill in fills {
             let k = usize::from(fill.level);
             for z in fill.cells.lo[2]..fill.cells.hi[2] {
@@ -1352,11 +1436,14 @@ impl LightVolume {
                     for x in fill.cells.lo[0]..fill.cells.hi[0] {
                         let t = texel_of([x, y, z], SIDE);
                         let bit = (t[0] + 64 * (t[1] + 64 * t[2])) as usize;
-                        let word = &mut self.solid_bits[k][bit / 32];
-                        if solid(k, [x, y, z]) {
-                            *word |= 1 << (bit % 32);
-                        } else {
-                            *word &= !(1 << (bit % 32));
+                        let w_idx = bit / 32;
+                        let old = self.solid_bits[k][w_idx];
+                        let mask = 1u32 << (bit % 32);
+                        let new = if solid(k, [x, y, z]) { old | mask } else { old & !mask };
+                        if new != old {
+                            self.solid_bits[k][w_idx] = new;
+                            solid_min[k] = solid_min[k].min(w_idx);
+                            solid_max[k] = solid_max[k].max(w_idx);
                         }
                     }
                 }
@@ -1364,14 +1451,22 @@ impl LightVolume {
             touched[k] = true;
         }
         for (k, &t) in touched.iter().enumerate() {
-            if t {
-                tracked::write_buffer(gpu, &self.solid[k], 0, bytemuck::cast_slice(&self.solid_bits[k]));
+            if t && solid_min[k] <= solid_max[k] {
+                let slice = &self.solid_bits[k][solid_min[k]..=solid_max[k]];
+                tracked::write_buffer(
+                    gpu,
+                    &self.solid[k],
+                    solid_min[k] as u64 * 4,
+                    bytemuck::cast_slice(slice),
+                );
             }
         }
         // The shadow windows hold the blocks the level's rays may meet: the level's box (or, for
         // fills made without a plan, the box the fills lie in).
         let shadows = self.windows.on();
         if shadows {
+            const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
+            const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
             for (k, &t) in touched.iter().enumerate().filter(|(_, t)| **t) {
                 debug_assert!(t);
                 let cells = self.clipmap.resident(k).unwrap_or_else(|| {
@@ -1387,9 +1482,36 @@ impl LightVolume {
                 });
                 self.windows.sync(k, &cells);
                 if self.windows.is_dirty(k) {
-                    tracked::write_buffer(gpu, &self.occ[k], 0, bytemuck::cast_slice(self.windows.words(k)));
+                    let dirty_z = self.windows.dirty_z(k);
+                    let words = self.windows.words(k);
+                    if dirty_z == [u64::MAX; 4] {
+                        tracked::write_buffer(gpu, &self.occ[k], 0, bytemuck::cast_slice(words));
+                        self.uploads += 1;
+                    } else if dirty_z != [0; 4] {
+                        let mut z = 0usize;
+                        let win_z = WINDOW as usize;
+                        while z < win_z {
+                            let bit = (dirty_z[z >> 6] >> (z & 63)) & 1;
+                            if bit == 0 {
+                                z += 1;
+                                continue;
+                            }
+                            let z0 = z;
+                            while z < win_z && ((dirty_z[z >> 6] >> (z & 63)) & 1) == 1 {
+                                z += 1;
+                            }
+                            let w0 = z0 * Z_SLICE_WORDS;
+                            let w1 = z * Z_SLICE_WORDS;
+                            tracked::write_buffer(
+                                gpu,
+                                &self.occ[k],
+                                z0 as u64 * Z_SLICE_BYTES,
+                                bytemuck::cast_slice(&words[w0..w1]),
+                            );
+                        }
+                        self.uploads += 1;
+                    }
                     self.windows.clean(k);
-                    self.uploads += 1;
                 }
             }
             cav_prof::count!(work, "light.shadow_blocks", self.windows.take_asked());

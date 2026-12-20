@@ -1140,6 +1140,59 @@ fn lt9_appearance_degrades_before_geometry_and_caps_world_bytes() {
     );
 }
 
+#[test]
+fn select_hysteresis_and_split_source_errors_match_contract() {
+    let source = Solid { top: 4, percent: 25, wire: None };
+    let near = pane(bricks(16.0, 16.0, 12.0));
+    let far = pane(bricks(16.0, 16.0, 60.0));
+    // Initial frame: empty prev state triggers single-pass cut (needed == drawn).
+    let first = select(&source, &near, None, CutOptions::default(), &CutState::default());
+    assert_eq!(first.drawn, first.needed);
+    // Moving steadily without entering hysteresis dead band keeps fast-path equivalence.
+    let same = select(&source, &near, None, CutOptions::default(), &first.state());
+    assert_eq!(same.drawn, same.needed);
+    // Pulling back slightly puts previously drawn nodes into the hysteresis dead band so
+    // `drawn` stays finer than memoryless `needed` while `SplitSource::errors` preserves lookup parity.
+    let hover = select(&source, &far, None, CutOptions::default(), &first.state());
+    let raw_far =
+        select(&source, &far, None, CutOptions { hysteresis: false, balance: true }, &first.state());
+    assert_eq!(hover.needed, raw_far.drawn);
+    let split = SplitSource { inner: &source, tau_geom_milli: 1000, tau_app_milli: 2000 };
+    for &(l, k) in &hover.drawn {
+        assert_eq!(split.errors(l, k), (split.info(l, k), split.geom_error(l, k), split.app_error(l, k)));
+    }
+    // Verify SplitSource scales `errors().0` identically to `info()` when `app_error != geom_error`.
+    struct DualErr;
+    impl CutSource for DualErr {
+        fn top_level(&self) -> u8 {
+            1
+        }
+        fn roots(&self) -> Vec<ChunkKey> {
+            vec![ChunkKey::new(0, 0, 0)]
+        }
+        fn info(&self, _: u8, _: ChunkKey) -> NodeInfo {
+            NodeInfo { empty: false, error: 2000, cost: 1 }
+        }
+        fn geom_error(&self, _: u8, _: ChunkKey) -> u64 {
+            500
+        }
+        fn app_error(&self, _: u8, _: ChunkKey) -> u64 {
+            2000
+        }
+    }
+    let dual = SplitSource { inner: &DualErr, tau_geom_milli: 1000, tau_app_milli: 2000 };
+    let e = dual.errors(1, ChunkKey::new(0, 0, 0));
+    assert_eq!(
+        e,
+        (
+            dual.info(1, ChunkKey::new(0, 0, 0)),
+            dual.geom_error(1, ChunkKey::new(0, 0, 0)),
+            dual.app_error(1, ChunkKey::new(0, 0, 0))
+        )
+    );
+    assert_eq!(e.0.error, 1000);
+}
+
 cav_validate::case! {
     test: validation_lt1_hover_chatter,
     name: "world.lt1_hover_chatter",
