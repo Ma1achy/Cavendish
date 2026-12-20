@@ -2289,13 +2289,17 @@ impl Renderer {
         let c2_active = clouds_prepared.as_ref().is_some_and(|cp| cp.c2_active);
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
-        if let Some(draw) = world_draw {
+        let sun_patch_ran = if let Some(draw) = world_draw {
+            let patched = world_gpu.encode_sun_shadow_patch(&mut encoder);
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
             world_gpu.cull(&self.world, &mut encoder, draw, writes);
-        }
+            patched
+        } else {
+            false
+        };
         let piece_batches_len = piece_draw.as_ref().map_or(0, |p| p.batches.len() as u64);
         let piece_bytes_uploaded = piece_draw.as_ref().map_or(0, |p| p.bytes_uploaded);
         {
@@ -2676,6 +2680,7 @@ impl Renderer {
         // optional atmosphere LUT compute + optional cull compute + scene + optional depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
         let passes = sky_compute_passes
             + clouds_prep_passes
+            + u64::from(sun_patch_ran)
             + u64::from(has_cull)
             + 1
             + u64::from(run_depth_resolve)
@@ -2684,7 +2689,8 @@ impl Renderer {
             + rain_passes
             + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
-        let dispatches = clouds_prep_dispatches + u64::from(has_cull) + hdr_dispatches;
+        let dispatches =
+            clouds_prep_dispatches + u64::from(sun_patch_ran) + u64::from(has_cull) + hdr_dispatches;
         if dispatches > 0 {
             cav_prof::count!(work, "gpu.dispatches", dispatches);
         }

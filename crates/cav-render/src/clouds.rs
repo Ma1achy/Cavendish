@@ -1950,7 +1950,7 @@ impl CloudsGpu {
                     (camera_world_xy, observer_height_m)
                 }
             };
-            let cpu_c2 = CloudC2Cpu::build(
+            let cpu_c2 = CloudC2Cpu::build_layout(
                 spec,
                 wind,
                 atm,
