@@ -8329,17 +8329,12 @@ impl WorldGpu {
             rules_on,
             !frame.glow.is_empty(),
         );
-        let emitter_quads = {
-            cav_prof::span!(L2, "world.emitters");
-            self.collect_emitter_quads(frame, &draw_items, &glow_mask, look.emitter_light, want_ao)
-        };
+        let emitter_quads =
+            self.collect_emitter_quads(frame, &draw_items, &glow_mask, look.emitter_light, want_ao);
         let splat_uniform = self.build_splat_uniform(&uniform, pixels);
-        let (sun_shadows_on, ss_bytes) = {
-            cav_prof::span!(L2, "world.sun_shadow");
-            self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look)
-        };
+        let (sun_shadows_on, ss_bytes) =
+            self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
         {
-            cav_prof::span!(L2, "world.upload");
             self.upload_frame_buffers(
                 gpu,
                 pipelines,
