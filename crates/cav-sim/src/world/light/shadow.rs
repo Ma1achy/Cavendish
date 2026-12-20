@@ -66,20 +66,45 @@ pub struct Ray {
 }
 
 /// A level's window of occupancy bits: see the [module documentation](self).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct BlockGrid {
     level: u32,
     words: Vec<u32>,
+    /// Bitmask over `z in 0..256` (`dirty_z[z >> 6] & (1 << (z & 63))`) tracking which Z-slices
+    /// had any `u32` word modified since the last [`Self::clear_dirty_z`].
+    dirty_z: [u64; 4],
     /// The planted fault of the controls: 0 none; 1 a march that steps one axis of a tie at a
     /// time (and so meets the block that only touches the ray at an edge).
     fault: u32,
+}
+
+impl PartialEq for BlockGrid {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level && self.words == other.words && self.fault == other.fault
+    }
 }
 
 impl BlockGrid {
     /// An empty window for blocks of `2^level` voxels.
     #[must_use]
     pub fn new(level: u32) -> Self {
-        Self { level, words: vec![0; WINDOW_WORDS], fault: 0 }
+        Self { level, words: vec![0; WINDOW_WORDS], dirty_z: [0; 4], fault: 0 }
+    }
+
+    /// Bitmask over `z in 0..256` of Z-slices modified since the last [`Self::clear_dirty_z`].
+    #[must_use]
+    pub const fn dirty_z(&self) -> [u64; 4] {
+        self.dirty_z
+    }
+
+    /// Marks all `256` Z-slices dirty (e.g. after a full grid reset).
+    pub fn mark_all_z_dirty(&mut self) {
+        self.dirty_z = [u64::MAX; 4];
+    }
+
+    /// Clears the dirty Z-slice bitmask after uploading changes to the GPU.
+    pub fn clear_dirty_z(&mut self) {
+        self.dirty_z = [0; 4];
     }
 
     /// Plants the fault of a control arm (see the field's documentation).
@@ -114,12 +139,40 @@ impl BlockGrid {
     }
 
     /// Sets or clears a block.
+    #[inline]
     pub fn set(&mut self, block: [i64; 3], solid: bool) {
-        let bit = Self::bit_of(block.map(|b| (b & i64::from(WINDOW - 1)) as i32));
-        if solid {
-            self.words[bit / 32] |= 1 << (bit % 32);
-        } else {
-            self.words[bit / 32] &= !(1 << (bit % 32));
+        let mask_i64 = i64::from(WINDOW - 1);
+        let x = (block[0] & mask_i64) as usize;
+        let y = (block[1] & mask_i64) as usize;
+        let z = (block[2] & mask_i64) as usize;
+        let bit = x + (WINDOW as usize) * (y + (WINDOW as usize) * z);
+        let idx = bit / 32;
+        let m = 1u32 << (bit % 32);
+        let old = self.words[idx];
+        let new = if solid { old | m } else { old & !m };
+        if new != old {
+            self.words[idx] = new;
+            self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+        }
+    }
+
+    /// Marks multiple blocks solid inside the single `u32` word containing `[base_x, y, z]`
+    /// (`(base_x & 31)` must be `0`, or caller must pre-shift `word_mask` cleanly within that word).
+    #[inline]
+    pub fn set_word_mask(&mut self, base_x: i64, y: i64, z: i64, word_mask: u32) {
+        if word_mask == 0 {
+            return;
+        }
+        let mask_i64 = i64::from(WINDOW - 1);
+        let x = (base_x & mask_i64) as usize;
+        let y = (y & mask_i64) as usize;
+        let z = (z & mask_i64) as usize;
+        let idx = (x >> 5) + (WINDOW as usize / 32) * (y + (WINDOW as usize) * z);
+        let old = self.words[idx];
+        let new = old | word_mask;
+        if new != old {
+            self.words[idx] = new;
+            self.dirty_z[z >> 6] |= 1u64 << (z & 63);
         }
     }
 
@@ -132,15 +185,15 @@ impl BlockGrid {
 
     /// Clears the blocks of `lo..hi` (indices, `hi` exclusive).
     pub fn clear_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
-        self.fill_box(lo, hi, false);
+        self.fill_box::<false>(lo, hi);
     }
 
     /// Marks every block of `lo..hi` (indices, `hi` exclusive) solid.
     pub fn set_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
-        self.fill_box(lo, hi, true);
+        self.fill_box::<true>(lo, hi);
     }
 
-    fn fill_box(&mut self, lo: [i64; 3], hi: [i64; 3], solid: bool) {
+    fn fill_box<const SOLID: bool>(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         if (0..3).any(|a| hi[a] <= lo[a]) {
             return;
         }
@@ -159,29 +212,98 @@ impl BlockGrid {
             x_spans[1] = (0, x0 + len_x - WINDOW as usize);
             2
         };
+        let mut ops = [(0usize, 0u32); 16];
+        let mut n_ops = 0usize;
+        for &(a, b) in &x_spans[..span_count] {
+            if a >= b {
+                continue;
+            }
+            let w0 = a / 32;
+            let w1 = (b - 1) / 32;
+            for w in w0..=w1 {
+                let sb = if w == w0 { a % 32 } else { 0 };
+                let eb = if w == w1 { (b - 1) % 32 } else { 31 };
+                let m = (!0u32 >> (31 - (eb - sb))) << sb;
+                ops[n_ops] = (w, if SOLID { m } else { !m });
+                n_ops += 1;
+            }
+        }
+        if n_ops == 0 {
+            return;
+        }
         let words_per_row = WINDOW as usize / 32;
-        for dz in 0..len_z {
-            let z = ((lo[2] + dz) & mask_i64) as usize;
-            for dy in 0..len_y {
-                let y = ((lo[1] + dy) & mask_i64) as usize;
-                let row_base = (y + (WINDOW as usize) * z) * words_per_row;
-                for &(a, b) in &x_spans[..span_count] {
-                    if a >= b {
-                        continue;
+        let y0 = (lo[1] & mask_i64) as usize;
+        let len_y_us = len_y as usize;
+        let y_contiguous = y0 + len_y_us <= WINDOW as usize;
+        if n_ops == 1 {
+            let (w, m) = ops[0];
+            for dz in 0..len_z {
+                let z = ((lo[2] + dz) & mask_i64) as usize;
+                let z_base = (z * (WINDOW as usize)) * words_per_row + w;
+                let mut z_changed = false;
+                if y_contiguous {
+                    for y in y0..y0 + len_y_us {
+                        let idx = z_base + y * words_per_row;
+                        let old = self.words[idx];
+                        let new = if SOLID { old | m } else { old & m };
+                        if new != old {
+                            self.words[idx] = new;
+                            z_changed = true;
+                        }
                     }
-                    let w0 = a / 32;
-                    let w1 = (b - 1) / 32;
-                    for w in w0..=w1 {
-                        let sb = if w == w0 { a % 32 } else { 0 };
-                        let eb = if w == w1 { (b - 1) % 32 } else { 31 };
-                        let m = (!0u32 >> (31 - (eb - sb))) << sb;
-                        if solid {
-                            self.words[row_base + w] |= m;
-                        } else {
-                            self.words[row_base + w] &= !m;
+                } else {
+                    for dy in 0..len_y {
+                        let y = ((lo[1] + dy) & mask_i64) as usize;
+                        let idx = z_base + y * words_per_row;
+                        let old = self.words[idx];
+                        let new = if SOLID { old | m } else { old & m };
+                        if new != old {
+                            self.words[idx] = new;
+                            z_changed = true;
                         }
                     }
                 }
+                if z_changed {
+                    self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+                }
+            }
+            return;
+        }
+        let ops_slice = &ops[..n_ops];
+        for dz in 0..len_z {
+            let z = ((lo[2] + dz) & mask_i64) as usize;
+            let z_base = (z * (WINDOW as usize)) * words_per_row;
+            let mut z_changed = false;
+            if y_contiguous {
+                for y in y0..y0 + len_y_us {
+                    let row_base = z_base + y * words_per_row;
+                    for &(w, m) in ops_slice {
+                        let idx = row_base + w;
+                        let old = self.words[idx];
+                        let new = if SOLID { old | m } else { old & m };
+                        if new != old {
+                            self.words[idx] = new;
+                            z_changed = true;
+                        }
+                    }
+                }
+            } else {
+                for dy in 0..len_y {
+                    let y = ((lo[1] + dy) & mask_i64) as usize;
+                    let row_base = z_base + y * words_per_row;
+                    for &(w, m) in ops_slice {
+                        let idx = row_base + w;
+                        let old = self.words[idx];
+                        let new = if SOLID { old | m } else { old & m };
+                        if new != old {
+                            self.words[idx] = new;
+                            z_changed = true;
+                        }
+                    }
+                }
+            }
+            if z_changed {
+                self.dirty_z[z >> 6] |= 1u64 << (z & 63);
             }
         }
     }

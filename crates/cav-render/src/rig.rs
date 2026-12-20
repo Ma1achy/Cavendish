@@ -915,7 +915,6 @@ struct LiveBodyPoseExtra {
     shape: Option<cav_sim::ShapeSpec>,
     contact: Option<cav_sim::ContactRef>,
     tree: Option<Box<cav_sim::TreeRigSpec>>,
-    rig: Option<Box<RigSpec>>,
 }
 
 #[derive(Debug)]
@@ -923,28 +922,42 @@ struct CachedBodyPoseKey {
     label: String,
     motion: cav_sim::Motion,
     orientation: Option<cav_sim::Orientation>,
+    appears_bits: Option<u64>,
+    vanishes_bits: Option<u64>,
+    rig: Option<Box<RigSpec>>,
+    rig_hashes: Option<(u128, u128)>,
     live_extra: Option<LiveBodyPoseExtra>,
 }
 
 impl CachedBodyPoseKey {
     fn from_body(body: &cav_sim::BodySpec, any_live: bool) -> Self {
+        let rig_hashes = body.rig.as_deref().map(hash_rig_bones_and_gait);
         Self {
             label: body.label.clone(),
             motion: body.motion.clone(),
             orientation: body.orientation.clone(),
+            appears_bits: body.appears.map(f64::to_bits),
+            vanishes_bits: body.vanishes.map(f64::to_bits),
+            rig: body.rig.clone(),
+            rig_hashes,
             live_extra: any_live.then(|| LiveBodyPoseExtra {
                 mass_bits: body.mass.to_bits(),
                 radius_bits: body.radius.to_bits(),
                 shape: body.shape.clone(),
                 contact: body.contact,
                 tree: body.tree.clone(),
-                rig: body.rig.clone(),
             }),
         }
     }
 
     fn matches(&self, body: &cav_sim::BodySpec, any_live: bool) -> bool {
-        if self.label != body.label || self.motion != body.motion || self.orientation != body.orientation {
+        if self.label != body.label
+            || self.motion != body.motion
+            || self.orientation != body.orientation
+            || self.appears_bits != body.appears.map(f64::to_bits)
+            || self.vanishes_bits != body.vanishes.map(f64::to_bits)
+            || self.rig != body.rig
+        {
             return false;
         }
         if !any_live {
@@ -958,13 +971,13 @@ impl CachedBodyPoseKey {
             && extra.shape == body.shape
             && extra.contact == body.contact
             && extra.tree == body.tree
-            && extra.rig == body.rig
     }
 }
 
 #[derive(Debug)]
 struct CachedPoses {
     gravity_bits: u64,
+    materials: Vec<MaterialSpec>,
     materials_hash: u128,
     bodies: Vec<CachedBodyPoseKey>,
     poses: Poses,
@@ -974,6 +987,7 @@ impl CachedPoses {
     fn from_scene(scene: &SceneSpec, materials_hash: u128, any_live: bool) -> Self {
         Self {
             gravity_bits: scene.array.instrument.gravity.to_bits(),
+            materials: scene.materials.clone(),
             materials_hash,
             bodies: scene.bodies.iter().map(|b| CachedBodyPoseKey::from_body(b, any_live)).collect(),
             poses: Poses::new(scene),
@@ -986,6 +1000,31 @@ impl CachedPoses {
             && self.bodies.len() == scene.bodies.len()
             && self.bodies.iter().zip(&scene.bodies).all(|(c, b)| c.matches(b, any_live))
     }
+}
+
+#[derive(Clone, Debug)]
+struct CachedRigBone {
+    world_pos: Vec3,
+    rot: [f32; 4],
+    base_mesh_flags: u32,
+    body_index: usize,
+}
+
+#[derive(Debug)]
+struct CachedRigFrame {
+    time: Time,
+    eval_time: Time,
+    paper: bool,
+    unculled: bool,
+    slot_generation: u64,
+    materials_hash: u128,
+    hidden: Vec<String>,
+    sorted_bones: Vec<CachedRigBone>,
+    batches: Vec<RigDrawBatch>,
+    active_mesh_ids: Vec<u32>,
+    mesh_hits_per_frame: u64,
+    compiled_hits_per_frame: u64,
+    total_quads: u64,
 }
 
 #[derive(Debug)]
@@ -1031,6 +1070,7 @@ pub(crate) struct RigGpu {
 
     // Reusable per-frame staging scratch (grouped by `mesh_id` via O(N) bucket scatter).
     scratch_raw: Vec<RigInstance>,
+    scratch_raw_meta: Vec<(Vec3, usize)>,
     scratch_instances: Vec<RigInstance>,
     scratch_batches: Vec<RigDrawBatch>,
     scratch_counts: Vec<u32>,
@@ -1040,6 +1080,7 @@ pub(crate) struct RigGpu {
     scratch_mesh_table: Vec<GpuRigMesh>,
     frame_poses_cache: HashMap<u128, Vec<cav_core::Pose>>,
     cached_poses: Option<CachedPoses>,
+    cached_frame: Option<CachedRigFrame>,
 
     buffers: Option<RigGpuBuffers>,
     stats: RigGpuStats,
@@ -1073,6 +1114,7 @@ impl RigGpu {
             meshes_dirty: false,
             frame_seq: 0,
             scratch_raw: Vec::new(),
+            scratch_raw_meta: Vec::new(),
             scratch_instances: Vec::new(),
             scratch_batches: Vec::new(),
             scratch_counts: Vec::new(),
@@ -1082,6 +1124,7 @@ impl RigGpu {
             scratch_mesh_table: Vec::new(),
             frame_poses_cache: HashMap::new(),
             cached_poses: None,
+            cached_frame: None,
             buffers: None,
             stats: RigGpuStats { quad_capacity: INITIAL_RIG_QUADS, ..RigGpuStats::default() },
             test_stale_transform: false,
@@ -1367,11 +1410,13 @@ impl RigGpu {
         paper: bool,
         hidden: &[String],
         materials_hash: u128,
-        poses: &Poses,
+        cached_poses: &CachedPoses,
         bone_mesh_ids: &mut Vec<u32>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
+        let mut bone_hits = 0u64;
+        let poses = &cached_poses.poses;
         for (n, body) in scene.bodies.iter().enumerate() {
-            if hidden.contains(&body.label) {
+            if !hidden.is_empty() && hidden.contains(&body.label) {
                 continue;
             }
             let Some(rig) = &body.rig else {
@@ -1381,7 +1426,11 @@ impl RigGpu {
             if !(time >= from && time < until) {
                 continue;
             }
-            let (bones_hash, full_hash) = hash_rig_bones_and_gait(rig);
+            let (bones_hash, full_hash) = cached_poses
+                .bodies
+                .get(n)
+                .and_then(|c| c.rig_hashes)
+                .unwrap_or_else(|| hash_rig_bones_and_gait(rig));
             self.resolve_rig_meshes_into(
                 rig,
                 bones_hash,
@@ -1390,6 +1439,7 @@ impl RigGpu {
                 paper,
                 bone_mesh_ids,
             )?;
+            bone_hits += rig.bones.len() as u64;
             if !self.frame_poses_cache.contains_key(&full_hash) {
                 let compiled = self.get_or_compile_rig(rig, full_hash)?;
                 let evaluated = compiled.transforms(eval_time);
@@ -1453,9 +1503,10 @@ impl RigGpu {
                     mesh_and_flags: (mesh_id & MESH_ID_MASK) | root_bits | base_flags,
                     rot: [world_rot.x as f32, world_rot.y as f32, world_rot.z as f32, world_rot.w as f32],
                 });
+                self.scratch_raw_meta.push((world_pos, n));
             }
         }
-        Ok(())
+        Ok(bone_hits)
     }
 
     fn prepare_frame_buffers(
@@ -1478,17 +1529,85 @@ impl RigGpu {
 
         self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
         let paper = style == DrawStyle::Paper;
-        let materials_hash = hash_materials(&scene.materials);
+        let eval_time = if self.test_stale_transform { Time::ZERO } else { time };
         let any_live = scene.bodies.iter().any(|b| b.motion.as_live().is_some());
-        let cached_poses = match self.cached_poses.take() {
-            Some(c) if c.matches(scene, materials_hash, any_live) => c,
-            _ => CachedPoses::from_scene(scene, materials_hash, any_live),
+
+        let (materials_hash, cached_poses, scene_matched) = match self.cached_poses.take() {
+            Some(mut c) => {
+                let mat_hash = if c.materials == scene.materials {
+                    c.materials_hash
+                } else {
+                    let h = hash_materials(&scene.materials);
+                    c.materials = scene.materials.clone();
+                    c.materials_hash = h;
+                    h
+                };
+                if c.matches(scene, mat_hash, any_live) {
+                    (mat_hash, c, true)
+                } else {
+                    (mat_hash, CachedPoses::from_scene(scene, mat_hash, any_live), false)
+                }
+            }
+            None => {
+                let mat_hash = hash_materials(&scene.materials);
+                (mat_hash, CachedPoses::from_scene(scene, mat_hash, any_live), false)
+            }
         };
+
+        if scene_matched
+            && !any_live
+            && let Some(cf) = &self.cached_frame
+            && cf.time == time
+            && cf.eval_time == eval_time
+            && cf.paper == paper
+            && cf.unculled == self.test_unculled_coplanar
+            && cf.slot_generation == self.slot_generation
+            && cf.materials_hash == materials_hash
+            && cf.hidden.as_slice() == hidden
+        {
+            self.cached_poses = Some(cached_poses);
+            if cf.sorted_bones.is_empty() {
+                self.stats.last_frame_instances = 0;
+                self.stats.last_frame_batches = 0;
+                self.stats.last_frame_quads_drawn = 0;
+                self.stats.last_instance_bytes = 0;
+                return Ok(false);
+            }
+            let seq = self.frame_seq;
+            for &mesh_id in &cf.active_mesh_ids {
+                if let Some(slot) = self.slots[mesh_id as usize].as_mut() {
+                    slot.last_used = seq;
+                }
+            }
+            self.scratch_batches.clear();
+            self.scratch_batches.extend_from_slice(&cf.batches);
+            let total_insts = cf.sorted_bones.len();
+            self.scratch_instances.resize(total_insts, RigInstance::zeroed());
+            let selected_body = match highlight {
+                Some(Target::Body(idx)) if idx >= 1 => Some(idx - 1),
+                _ => None,
+            };
+            for (dst, src) in self.scratch_instances.iter_mut().zip(&cf.sorted_bones) {
+                let pos = (src.world_pos - origin).to_f32();
+                let sel = if selected_body == Some(src.body_index) { FLAG_SELECTED } else { 0 };
+                *dst = RigInstance { pos, mesh_and_flags: src.base_mesh_flags | sel, rot: src.rot };
+            }
+            let instance_bytes = (total_insts * size_of::<RigInstance>()) as u64;
+            self.stats.mesh_hits += cf.mesh_hits_per_frame;
+            self.stats.compiled_rig_hits += cf.compiled_hits_per_frame;
+            self.stats.last_frame_instances = total_insts;
+            self.stats.last_frame_batches = self.scratch_batches.len();
+            self.stats.last_frame_quads_drawn = cf.total_quads;
+            self.stats.last_instance_bytes = instance_bytes;
+            return Ok(true);
+        }
+
+        self.cached_frame = None;
         self.scratch_raw.clear();
+        self.scratch_raw_meta.clear();
         self.scratch_counts.clear();
         self.frame_poses_cache.clear();
 
-        let eval_time = if self.test_stale_transform { Time::ZERO } else { time };
         let mut bone_mesh_ids = std::mem::take(&mut self.scratch_bone_mesh_ids);
         let loop_res = self.collect_rig_instances(
             scene,
@@ -1499,14 +1618,31 @@ impl RigGpu {
             paper,
             hidden,
             materials_hash,
-            &cached_poses.poses,
+            &cached_poses,
             &mut bone_mesh_ids,
         );
         self.scratch_bone_mesh_ids = bone_mesh_ids;
         self.cached_poses = Some(cached_poses);
-        loop_res?;
+        let bone_hits = loop_res?;
 
         if self.scratch_raw.is_empty() {
+            if !any_live {
+                self.cached_frame = Some(CachedRigFrame {
+                    time,
+                    eval_time,
+                    paper,
+                    unculled: self.test_unculled_coplanar,
+                    slot_generation: self.slot_generation,
+                    materials_hash,
+                    hidden: hidden.to_vec(),
+                    sorted_bones: Vec::new(),
+                    batches: Vec::new(),
+                    active_mesh_ids: Vec::new(),
+                    mesh_hits_per_frame: bone_hits,
+                    compiled_hits_per_frame: self.frame_poses_cache.len() as u64,
+                    total_quads: 0,
+                });
+            }
             self.stats.last_frame_instances = 0;
             self.stats.last_frame_batches = 0;
             self.stats.last_frame_quads_drawn = 0;
@@ -1522,6 +1658,7 @@ impl RigGpu {
         self.scratch_batches.clear();
         let mut cursor = 0u32;
         let mut total_quads = 0u64;
+        let mut active_mesh_ids = Vec::new();
         for (mesh_id, &count) in self.scratch_counts.iter().enumerate() {
             if count == 0 {
                 continue;
@@ -1534,16 +1671,52 @@ impl RigGpu {
                 instance_count: count,
                 vertex_count: quad_count * 6,
             });
+            active_mesh_ids.push(mesh_id as u32);
             cursor += count;
         }
 
         let total_insts = self.scratch_raw.len();
         self.scratch_instances.resize(total_insts, RigInstance::zeroed());
-        for &inst in &self.scratch_raw {
-            let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
-            let dst = self.scratch_offsets[m] as usize;
-            self.scratch_offsets[m] += 1;
-            self.scratch_instances[dst] = inst;
+        if !any_live {
+            let mut sorted_bones =
+                vec![
+                    CachedRigBone { world_pos: Vec3::ZERO, rot: [0.0; 4], base_mesh_flags: 0, body_index: 0 };
+                    total_insts
+                ];
+            for (&inst, &(world_pos, body_index)) in self.scratch_raw.iter().zip(&self.scratch_raw_meta) {
+                let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
+                let dst = self.scratch_offsets[m] as usize;
+                self.scratch_offsets[m] += 1;
+                self.scratch_instances[dst] = inst;
+                sorted_bones[dst] = CachedRigBone {
+                    world_pos,
+                    rot: inst.rot,
+                    base_mesh_flags: inst.mesh_and_flags & !FLAG_SELECTED,
+                    body_index,
+                };
+            }
+            self.cached_frame = Some(CachedRigFrame {
+                time,
+                eval_time,
+                paper,
+                unculled: self.test_unculled_coplanar,
+                slot_generation: self.slot_generation,
+                materials_hash,
+                hidden: hidden.to_vec(),
+                sorted_bones,
+                batches: self.scratch_batches.clone(),
+                active_mesh_ids,
+                mesh_hits_per_frame: bone_hits,
+                compiled_hits_per_frame: self.frame_poses_cache.len() as u64,
+                total_quads,
+            });
+        } else {
+            for &inst in &self.scratch_raw {
+                let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
+                let dst = self.scratch_offsets[m] as usize;
+                self.scratch_offsets[m] += 1;
+                self.scratch_instances[dst] = inst;
+            }
         }
 
         let instance_bytes = (total_insts * size_of::<RigInstance>()) as u64;

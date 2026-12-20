@@ -156,6 +156,7 @@ impl ShadowWindows {
         self.resident = [None; LEVELS];
         for (k, g) in self.grids.iter_mut().enumerate() {
             *g = BlockGrid::new(levels[k]);
+            g.mark_all_z_dirty();
         }
         self.dirty = [true; LEVELS];
     }
@@ -172,6 +173,9 @@ impl ShadowWindows {
         self.resident = [None; LEVELS];
         for g in &mut self.grids {
             *g = BlockGrid::new(g.level());
+            if self.source.is_some() {
+                g.mark_all_z_dirty();
+            }
         }
         self.dirty = [self.source.is_some(); LEVELS];
     }
@@ -285,9 +289,16 @@ impl ShadowWindows {
         self.dirty[level]
     }
 
+    /// Dirty Z-slice bitmask of `level` since the last [`Self::clean`].
+    #[must_use]
+    pub fn dirty_z(&self, level: usize) -> [u64; 4] {
+        self.grids[level].dirty_z()
+    }
+
     /// Marks `level`'s words uploaded.
     pub fn clean(&mut self, level: usize) {
         self.dirty[level] = false;
+        self.grids[level].clear_dirty_z();
     }
 
     /// The blocks asked of the source since the last call, and zero.

@@ -17,7 +17,7 @@
 //! `GpuLedger`) and [`SunShadowDummy`] binds an all-zero uniform (`params.x = 0`) so the shader
 //! returns `1.0` immediately.
 
-use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -30,6 +30,7 @@ use cav_sim::world::light::shadow::{BlockGrid, WINDOW, WINDOW_WORDS};
 use crate::light_shadow::ShadowWindows;
 use crate::light_volume::{Box3, LEVELS};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
+use crate::world::{FastHashMap, FastHashSet, KeyHasher};
 
 /// Number of hierarchical coarse occupancy levels (`256^3` toroidal bit-grids each).
 pub const SUN_SHADOW_LEVELS: usize = LEVELS;
@@ -227,8 +228,14 @@ pub struct SunShadowWindows {
     levels: [u32; SUN_SHADOW_LEVELS],
     last_world: Option<u64>,
     last_omit_coarse: bool,
-    stamped_chunks: [HashSet<(ChunkKey, usize)>; SUN_SHADOW_LEVELS],
-    stamped_bricks: [HashSet<((u8, ChunkKey), usize)>; SUN_SHADOW_LEVELS],
+    last_occ_fp: Option<u64>,
+    force_full_upload: [bool; SUN_SHADOW_LEVELS],
+    prev_chunks: FastHashMap<ChunkKey, usize>,
+    prev_bricks: FastHashMap<(u8, ChunkKey), (usize, usize)>,
+    cached_lookup: Option<StampLookup>,
+    stamp_cache: FastHashMap<(usize, u32), ChunkBitStamp>,
+    entering_boxes: [Vec<Box3>; SUN_SHADOW_LEVELS],
+    pure_entering_only: [bool; SUN_SHADOW_LEVELS],
 }
 
 impl Default for SunShadowWindows {
@@ -247,8 +254,14 @@ impl SunShadowWindows {
             levels,
             last_world: None,
             last_omit_coarse: false,
-            stamped_chunks: Default::default(),
-            stamped_bricks: Default::default(),
+            last_occ_fp: None,
+            force_full_upload: [false; SUN_SHADOW_LEVELS],
+            prev_chunks: FastHashMap::default(),
+            prev_bricks: FastHashMap::default(),
+            cached_lookup: None,
+            stamp_cache: FastHashMap::default(),
+            entering_boxes: Default::default(),
+            pure_entering_only: [false; SUN_SHADOW_LEVELS],
         }
     }
 
@@ -278,66 +291,135 @@ impl SunShadowWindows {
             || self.last_omit_coarse != omit_coarse_bricks
             || self.levels != levels;
         if reset {
+            if self.last_world.is_some() {
+                self.force_full_upload = [true; SUN_SHADOW_LEVELS];
+            }
             self.levels = levels;
             self.windows = ShadowWindows::with_levels(levels);
-            for s in &mut self.stamped_chunks {
-                s.clear();
-            }
-            for s in &mut self.stamped_bricks {
-                s.clear();
-            }
+            self.prev_chunks.clear();
+            self.prev_bricks.clear();
+            self.cached_lookup = None;
+            self.stamp_cache.clear();
             self.last_world = Some(frame.world);
             self.last_omit_coarse = omit_coarse_bricks;
+            self.last_occ_fp = None;
         }
+        let occ_fp = frame_occ_fingerprint(frame, omit_coarse_bricks);
+        let occ_changed = reset || self.last_occ_fp != Some(occ_fp);
+        self.last_occ_fp = Some(occ_fp);
+
+        let mut new_chunks: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+        let mut new_bricks: Vec<(u8, ChunkKey, &Arc<Brick>)> = Vec::new();
+        if occ_changed {
+            self.cached_lookup = None;
+            if !reset {
+                let stamp_cache = &mut self.stamp_cache;
+                self.prev_chunks.retain(|ck, ptr| {
+                    let keep = frame.chunks.get(ck).is_some_and(|c| Arc::as_ptr(c) as usize == *ptr);
+                    if !keep {
+                        purge_stamp_ptr(stamp_cache, *ptr);
+                    }
+                    keep
+                });
+                if !omit_coarse_bricks {
+                    self.prev_bricks.retain(|bk, (b_ptr, c_ptr)| {
+                        let keep = frame.bricks.get(bk).is_some_and(|b| Arc::as_ptr(b) as usize == *b_ptr);
+                        if !keep {
+                            purge_stamp_ptr(stamp_cache, *b_ptr);
+                            purge_stamp_ptr(stamp_cache, *c_ptr);
+                        }
+                        keep
+                    });
+                } else {
+                    for (_, (b_ptr, c_ptr)) in self.prev_bricks.drain() {
+                        purge_stamp_ptr(stamp_cache, b_ptr);
+                        purge_stamp_ptr(stamp_cache, c_ptr);
+                    }
+                }
+                for (&ck, cells) in &frame.chunks {
+                    let ptr = Arc::as_ptr(cells) as usize;
+                    if self.prev_chunks.get(&ck).copied() != Some(ptr) {
+                        new_chunks.push((ck, cells));
+                    }
+                }
+                if !omit_coarse_bricks {
+                    for (&(lvl, bk), brick) in &frame.bricks {
+                        if lvl > 0 {
+                            let ptr = Arc::as_ptr(brick) as usize;
+                            if self.prev_bricks.get(&(lvl, bk)).map(|&(bp, _)| bp) != Some(ptr) {
+                                new_bricks.push((lvl, bk, brick));
+                            }
+                        }
+                    }
+                }
+            }
+            if self.stamp_cache.len() > 8192 {
+                self.stamp_cache.clear();
+            }
+        }
+
         let grid_origin = grid.origin.to_array();
+        let windows = &mut self.windows;
+        let cached_lookup = &mut self.cached_lookup;
+        let stamp_cache = &mut self.stamp_cache;
         for k in 0..SUN_SHADOW_LEVELS {
+            self.entering_boxes[k].clear();
+            self.pure_entering_only[k] = false;
             let shift = levels[k];
             let block_m = grid.pitch * f64::from(1u32 << shift);
             let c = [0, 1, 2].map(|a| ((target[a] - grid_origin[a]) / block_m).floor() as i64);
             let want =
                 Box3 { lo: c.map(|v| v - i64::from(WINDOW) / 2), hi: c.map(|v| v + i64::from(WINDOW) / 2) };
-            let moved = self.windows.sync_box_with(k, want, |block_grid, entering| {
-                stamp_boxes(block_grid, entering, frame, omit_coarse_bricks, None);
+            let entering_slot = &mut self.entering_boxes[k];
+            let moved = windows.sync_box_with(k, want, |block_grid, entering| {
+                entering_slot.extend_from_slice(entering);
+                let lkp = cached_lookup.get_or_insert_with(|| StampLookup::build(frame));
+                stamp_boxes(block_grid, entering, frame, omit_coarse_bricks, lkp, stamp_cache);
             });
-            if moved {
-                // Keep tracked pointers only for items that still exist so newly streamed items
-                // arriving in subsequent frames are detected cleanly.
-                self.stamped_chunks[k].retain(|(ck, ptr)| {
-                    frame.chunks.get(ck).is_some_and(|c_arc| Arc::as_ptr(c_arc) as usize == *ptr)
-                });
-                self.stamped_bricks[k].retain(|(bk, ptr)| {
-                    frame.bricks.get(bk).is_some_and(|b_arc| Arc::as_ptr(b_arc) as usize == *ptr)
-                });
-                record_overlapping_items(
-                    want,
-                    shift,
-                    frame,
-                    omit_coarse_bricks,
-                    &mut self.stamped_chunks[k],
-                    &mut self.stamped_bricks[k],
-                );
-            } else {
-                // Check for any newly resident chunks/bricks inside `want` not yet stamped without
-                // allocating scratch lists on steady frames when nothing new arrived.
-                for (&ck, cells) in &frame.chunks {
-                    let key = (ck, Arc::as_ptr(cells) as usize);
-                    if chunk_overlaps_box(ck, shift, want) && !self.stamped_chunks[k].contains(&key) {
-                        let grid = self.windows.grid_mut_dirty(k);
-                        stamp_chunk(grid, want, ck, cells);
-                        self.stamped_chunks[k].insert(key);
+            if moved && !reset && !occ_changed {
+                self.pure_entering_only[k] = true;
+            }
+            if occ_changed && !reset && (!new_chunks.is_empty() || !new_bricks.is_empty()) {
+                for &(ck, cells) in &new_chunks {
+                    if chunk_overlaps_box(ck, shift, want) {
+                        let grid = windows.grid_mut_dirty(k);
+                        stamp_chunk(grid, want, ck, cells, stamp_cache);
                     }
+                }
+                if !omit_coarse_bricks && !new_bricks.is_empty() {
+                    let lkp = cached_lookup.get_or_insert_with(|| StampLookup::build(frame));
+                    for &(lvl, bk, brick) in &new_bricks {
+                        if brick_overlaps_box(lvl, bk, shift, want) {
+                            let grid = windows.grid_mut_dirty(k);
+                            stamp_brick(grid, want, lvl, bk, brick, lkp, stamp_cache);
+                        }
+                    }
+                }
+            }
+        }
+
+        if occ_changed {
+            if reset {
+                for (&ck, cells) in &frame.chunks {
+                    self.prev_chunks.insert(ck, Arc::as_ptr(cells) as usize);
                 }
                 if !omit_coarse_bricks {
                     for (&(lvl, bk), brick) in &frame.bricks {
-                        if lvl > 0 && brick_overlaps_box(lvl, bk, shift, want) {
-                            let key = ((lvl, bk), Arc::as_ptr(brick) as usize);
-                            if !self.stamped_bricks[k].contains(&key) {
-                                let grid = self.windows.grid_mut_dirty(k);
-                                stamp_brick(grid, want, lvl, bk, brick, frame);
-                                self.stamped_bricks[k].insert(key);
-                            }
+                        if lvl > 0 {
+                            self.prev_bricks.insert(
+                                (lvl, bk),
+                                (Arc::as_ptr(brick) as usize, (&raw const brick.cells) as usize),
+                            );
                         }
                     }
+                }
+            } else {
+                for (ck, cells) in new_chunks {
+                    self.prev_chunks.insert(ck, Arc::as_ptr(cells) as usize);
+                }
+                for (lvl, bk, brick) in new_bricks {
+                    self.prev_bricks
+                        .insert((lvl, bk), (Arc::as_ptr(brick) as usize, (&raw const brick.cells) as usize));
                 }
             }
         }
@@ -557,25 +639,419 @@ fn brick_overlaps_box(level: u8, key: ChunkKey, shift: u32, box_blocks: Box3) ->
     })
 }
 
-fn record_overlapping_items(
-    want: Box3,
-    shift: u32,
-    frame: &WorldFrame,
-    omit_coarse_bricks: bool,
-    stamped_chunks: &mut HashSet<(ChunkKey, usize)>,
-    stamped_bricks: &mut HashSet<((u8, ChunkKey), usize)>,
-) {
-    for (&ck, cells) in &frame.chunks {
-        if chunk_overlaps_box(ck, shift, want) {
-            stamped_chunks.insert((ck, Arc::as_ptr(cells) as usize));
+struct StampLookup {
+    covered_l0: FastHashSet<ChunkKey>,
+    has_finer: FastHashSet<(u8, ChunkKey)>,
+}
+
+impl StampLookup {
+    fn build(frame: &WorldFrame) -> Self {
+        let mut covered_l0: FastHashSet<ChunkKey> = FastHashSet::default();
+        covered_l0.reserve(frame.chunks.len() + frame.empty.len());
+        let mut has_finer: FastHashSet<(u8, ChunkKey)> = FastHashSet::default();
+        let max_brick_level = frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
+        if max_brick_level > 0 {
+            has_finer.reserve(frame.chunks.len() + frame.bricks.len());
         }
-    }
-    if !omit_coarse_bricks {
-        for (&(lvl, bk), brick) in &frame.bricks {
-            if lvl > 0 && brick_overlaps_box(lvl, bk, shift, want) {
-                stamped_bricks.insert(((lvl, bk), Arc::as_ptr(brick) as usize));
+        for &ck in frame.chunks.keys() {
+            covered_l0.insert(ck);
+            for lvl in 1..=max_brick_level {
+                has_finer.insert((lvl, ancestor(0, ck, lvl)));
             }
         }
+        for &(l, k) in &frame.empty {
+            if l == 0 {
+                covered_l0.insert(k);
+                for lvl in 1..=max_brick_level {
+                    has_finer.insert((lvl, ancestor(0, k, lvl)));
+                }
+            }
+        }
+        Self { covered_l0, has_finer }
+    }
+}
+
+fn frame_occ_fingerprint(frame: &WorldFrame, omit_coarse_bricks: bool) -> u64 {
+    let mut h = KeyHasher::default();
+    frame.chunks.len().hash(&mut h);
+    frame.bricks.len().hash(&mut h);
+    frame.empty.len().hash(&mut h);
+    for (&ck, c) in &frame.chunks {
+        ck.hash(&mut h);
+        (Arc::as_ptr(c) as usize).hash(&mut h);
+    }
+    if !omit_coarse_bricks {
+        for (&(lvl, bk), b) in &frame.bricks {
+            lvl.hash(&mut h);
+            bk.hash(&mut h);
+            (Arc::as_ptr(b) as usize).hash(&mut h);
+        }
+    }
+    // `frame.empty` is a `HashSet` (random iteration order): combine with order-independent XOR.
+    let mut empty_xor = 0u64;
+    for &(l, k) in &frame.empty {
+        let mut eh = KeyHasher::default();
+        l.hash(&mut eh);
+        k.hash(&mut eh);
+        empty_xor ^= eh.finish();
+    }
+    empty_xor.hash(&mut h);
+    h.finish()
+}
+
+enum ChunkBitStamp {
+    S4(u8),
+    S3(u64),
+    S2([u8; 64]),
+    S1(Box<[u16; 256]>),
+    S0(Box<[u32; 1024]>),
+}
+
+impl ChunkBitStamp {
+    fn build(cells: &ChunkCells, eff_shift: u32) -> Self {
+        match eff_shift {
+            4 => {
+                let mut mask = 0u8;
+                for leaf in &cells.leaves {
+                    let p = morton::decode(leaf.key);
+                    let side = 1u32 << leaf.level;
+                    let lx0 = p[0] >> 4;
+                    let lx1 = ((p[0] + side - 1) >> 4) + 1;
+                    let ly0 = p[1] >> 4;
+                    let ly1 = ((p[1] + side - 1) >> 4) + 1;
+                    let lz0 = p[2] >> 4;
+                    let lz1 = ((p[2] + side - 1) >> 4) + 1;
+                    let x_bits = (!0u8 >> (8 - (lx1 - lx0))) << lx0;
+                    for lz in lz0..lz1 {
+                        for ly in ly0..ly1 {
+                            mask |= x_bits << ((lz * 2 + ly) * 2);
+                        }
+                    }
+                }
+                Self::S4(mask)
+            }
+            3 => {
+                let mut mask = 0u64;
+                for leaf in &cells.leaves {
+                    let p = morton::decode(leaf.key);
+                    let side = 1u32 << leaf.level;
+                    let lx0 = p[0] >> 3;
+                    let lx1 = ((p[0] + side - 1) >> 3) + 1;
+                    let ly0 = p[1] >> 3;
+                    let ly1 = ((p[1] + side - 1) >> 3) + 1;
+                    let lz0 = p[2] >> 3;
+                    let lz1 = ((p[2] + side - 1) >> 3) + 1;
+                    let x_bits = u64::from((!0u32 >> (32 - (lx1 - lx0))) << lx0);
+                    for lz in lz0..lz1 {
+                        for ly in ly0..ly1 {
+                            mask |= x_bits << ((lz * 4 + ly) * 4);
+                        }
+                    }
+                }
+                Self::S3(mask)
+            }
+            2 => {
+                let mut rows = [0u8; 64];
+                for leaf in &cells.leaves {
+                    let p = morton::decode(leaf.key);
+                    let side = 1u32 << leaf.level;
+                    let lx0 = p[0] >> 2;
+                    let lx1 = ((p[0] + side - 1) >> 2) + 1;
+                    let ly0 = p[1] >> 2;
+                    let ly1 = ((p[1] + side - 1) >> 2) + 1;
+                    let lz0 = p[2] >> 2;
+                    let lz1 = ((p[2] + side - 1) >> 2) + 1;
+                    let x_bits = (!0u8 >> (8 - (lx1 - lx0))) << lx0;
+                    for lz in lz0..lz1 {
+                        let base = (lz * 8) as usize;
+                        for ly in ly0..ly1 {
+                            rows[base + ly as usize] |= x_bits;
+                        }
+                    }
+                }
+                Self::S2(rows)
+            }
+            1 => {
+                let mut rows = Box::new([0u16; 256]);
+                for leaf in &cells.leaves {
+                    let p = morton::decode(leaf.key);
+                    let side = 1u32 << leaf.level;
+                    let lx0 = p[0] >> 1;
+                    let lx1 = ((p[0] + side - 1) >> 1) + 1;
+                    let ly0 = p[1] >> 1;
+                    let ly1 = ((p[1] + side - 1) >> 1) + 1;
+                    let lz0 = p[2] >> 1;
+                    let lz1 = ((p[2] + side - 1) >> 1) + 1;
+                    let x_bits = (!0u16 >> (16 - (lx1 - lx0))) << lx0;
+                    for lz in lz0..lz1 {
+                        let base = (lz * 16) as usize;
+                        for ly in ly0..ly1 {
+                            rows[base + ly as usize] |= x_bits;
+                        }
+                    }
+                }
+                Self::S1(rows)
+            }
+            _ => {
+                let mut rows = Box::new([0u32; 1024]);
+                for leaf in &cells.leaves {
+                    let p = morton::decode(leaf.key);
+                    let side = 1u32 << leaf.level;
+                    let lx0 = p[0];
+                    let lx1 = p[0] + side;
+                    let ly0 = p[1];
+                    let ly1 = p[1] + side;
+                    let lz0 = p[2];
+                    let lz1 = p[2] + side;
+                    let x_bits = (!0u32 >> (32 - (lx1 - lx0))) << lx0;
+                    for lz in lz0..lz1 {
+                        let base = (lz * 32) as usize;
+                        for ly in ly0..ly1 {
+                            rows[base + ly as usize] |= x_bits;
+                        }
+                    }
+                }
+                Self::S0(rows)
+            }
+        }
+    }
+
+    fn as_s0_words(&self) -> Option<&[u32; 1024]> {
+        match self {
+            Self::S0(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn stamp_clipped(&self, grid: &mut BlockGrid, clip: Box3, base_b: [i64; 3], n: i64) {
+        let lx0 = (clip.lo[0] - base_b[0]).max(0);
+        let lx1 = (clip.hi[0] - base_b[0]).min(n);
+        if lx1 <= lx0 {
+            return;
+        }
+        let ly0 = (clip.lo[1] - base_b[1]).max(0);
+        let ly1 = (clip.hi[1] - base_b[1]).min(n);
+        if ly1 <= ly0 {
+            return;
+        }
+        let lz0 = (clip.lo[2] - base_b[2]).max(0);
+        let lz1 = (clip.hi[2] - base_b[2]).min(n);
+        if lz1 <= lz0 {
+            return;
+        }
+        let local_x_mask = (!0u32 >> (32 - (lx1 - lx0) as u32)) << (lx0 as u32);
+        let word_bit_off = (base_b[0] & 31) as u32;
+        match self {
+            Self::S4(mask) => {
+                let m = u32::from(*mask);
+                for lz in lz0..lz1 {
+                    for ly in ly0..ly1 {
+                        let row = ((m >> ((lz * 2 + ly) * 2)) & 0b11) & local_x_mask;
+                        if row != 0 {
+                            grid.set_word_mask(
+                                base_b[0],
+                                base_b[1] + ly,
+                                base_b[2] + lz,
+                                row << word_bit_off,
+                            );
+                        }
+                    }
+                }
+            }
+            Self::S3(mask) => {
+                for lz in lz0..lz1 {
+                    for ly in ly0..ly1 {
+                        let row = (((*mask >> ((lz * 4 + ly) * 4)) & 0b1111) as u32) & local_x_mask;
+                        if row != 0 {
+                            grid.set_word_mask(
+                                base_b[0],
+                                base_b[1] + ly,
+                                base_b[2] + lz,
+                                row << word_bit_off,
+                            );
+                        }
+                    }
+                }
+            }
+            Self::S2(rows) => {
+                for lz in lz0..lz1 {
+                    let base = (lz as usize) * 8;
+                    for ly in ly0..ly1 {
+                        let row = u32::from(rows[base + ly as usize]) & local_x_mask;
+                        if row != 0 {
+                            grid.set_word_mask(
+                                base_b[0],
+                                base_b[1] + ly,
+                                base_b[2] + lz,
+                                row << word_bit_off,
+                            );
+                        }
+                    }
+                }
+            }
+            Self::S1(rows) => {
+                for lz in lz0..lz1 {
+                    let base = (lz as usize) * 16;
+                    for ly in ly0..ly1 {
+                        let row = u32::from(rows[base + ly as usize]) & local_x_mask;
+                        if row != 0 {
+                            grid.set_word_mask(
+                                base_b[0],
+                                base_b[1] + ly,
+                                base_b[2] + lz,
+                                row << word_bit_off,
+                            );
+                        }
+                    }
+                }
+            }
+            Self::S0(rows) => {
+                stamp_s0_words(grid, clip, base_b, rows.as_slice());
+            }
+        }
+    }
+
+    fn from_s0_bits(words: &[u32], eff_shift: u32) -> Self {
+        match eff_shift {
+            4 => {
+                let mut mask = 0u8;
+                for lz in 0..2u32 {
+                    let z0 = (lz * 16) as usize;
+                    for ly in 0..2u32 {
+                        let y0 = (ly * 16) as usize;
+                        let mut combined = 0u32;
+                        for dz in 0..16 {
+                            let row_base = (z0 + dz) * 32 + y0;
+                            for dy in 0..16 {
+                                combined |= words[row_base + dy];
+                            }
+                        }
+                        let mut x_bits = 0u8;
+                        if (combined & 0x0000_FFFF) != 0 {
+                            x_bits |= 1;
+                        }
+                        if (combined >> 16) != 0 {
+                            x_bits |= 2;
+                        }
+                        mask |= x_bits << ((lz * 2 + ly) * 2);
+                    }
+                }
+                Self::S4(mask)
+            }
+            3 => {
+                let mut mask = 0u64;
+                for lz in 0..4u32 {
+                    let z0 = (lz * 8) as usize;
+                    for ly in 0..4u32 {
+                        let y0 = (ly * 8) as usize;
+                        let mut combined = 0u32;
+                        for dz in 0..8 {
+                            let row_base = (z0 + dz) * 32 + y0;
+                            for dy in 0..8 {
+                                combined |= words[row_base + dy];
+                            }
+                        }
+                        let mut x_bits = 0u64;
+                        for kx in 0..4 {
+                            if ((combined >> (kx * 8)) & 0xFF) != 0 {
+                                x_bits |= 1u64 << kx;
+                            }
+                        }
+                        mask |= x_bits << ((lz * 4 + ly) * 4);
+                    }
+                }
+                Self::S3(mask)
+            }
+            2 => {
+                let mut rows = [0u8; 64];
+                for lz in 0..8usize {
+                    let z0 = lz * 4;
+                    let out_base = lz * 8;
+                    for ly in 0..8usize {
+                        let y0 = ly * 4;
+                        let mut combined = 0u32;
+                        for dz in 0..4 {
+                            let row_base = (z0 + dz) * 32 + y0;
+                            combined |= words[row_base]
+                                | words[row_base + 1]
+                                | words[row_base + 2]
+                                | words[row_base + 3];
+                        }
+                        if combined != 0 {
+                            let mut w = combined | (combined >> 1);
+                            w = (w | (w >> 2)) & 0x1111_1111;
+                            w |= w >> 3;
+                            w &= 0x0303_0303;
+                            w |= w >> 6;
+                            w &= 0x000F_000F;
+                            w |= w >> 12;
+                            rows[out_base + ly] = (w & 0xFF) as u8;
+                        }
+                    }
+                }
+                Self::S2(rows)
+            }
+            1 => {
+                let mut rows = Box::new([0u16; 256]);
+                for lz in 0..16usize {
+                    let z0 = lz * 2;
+                    let out_base = lz * 16;
+                    for ly in 0..16usize {
+                        let y0 = ly * 2;
+                        let r0 = (z0) * 32 + y0;
+                        let r1 = (z0 + 1) * 32 + y0;
+                        let combined = words[r0] | words[r0 + 1] | words[r1] | words[r1 + 1];
+                        if combined != 0 {
+                            let mut x = (combined | (combined >> 1)) & 0x5555_5555;
+                            x = (x | (x >> 1)) & 0x3333_3333;
+                            x = (x | (x >> 2)) & 0x0F0F_0F0F;
+                            x = (x | (x >> 4)) & 0x00FF_00FF;
+                            rows[out_base + ly] = ((x | (x >> 8)) & 0xFFFF) as u16;
+                        }
+                    }
+                }
+                Self::S1(rows)
+            }
+            _ => {
+                let mut rows = Box::new([0u32; 1024]);
+                rows.copy_from_slice(&words[..1024]);
+                Self::S0(rows)
+            }
+        }
+    }
+}
+
+fn stamp_s0_words(grid: &mut BlockGrid, clip: Box3, base_b: [i64; 3], rows: &[u32]) {
+    let lx0 = (clip.lo[0] - base_b[0]).max(0);
+    let lx1 = (clip.hi[0] - base_b[0]).min(32);
+    if lx1 <= lx0 {
+        return;
+    }
+    let ly0 = (clip.lo[1] - base_b[1]).max(0);
+    let ly1 = (clip.hi[1] - base_b[1]).min(32);
+    if ly1 <= ly0 {
+        return;
+    }
+    let lz0 = (clip.lo[2] - base_b[2]).max(0);
+    let lz1 = (clip.hi[2] - base_b[2]).min(32);
+    if lz1 <= lz0 {
+        return;
+    }
+    let local_x_mask = (!0u32 >> (32 - (lx1 - lx0) as u32)) << (lx0 as u32);
+    for lz in lz0..lz1 {
+        let base = (lz as usize) * 32;
+        for ly in ly0..ly1 {
+            let row = rows[base + ly as usize] & local_x_mask;
+            if row != 0 {
+                grid.set_word_mask(base_b[0], base_b[1] + ly, base_b[2] + lz, row);
+            }
+        }
+    }
+}
+
+fn purge_stamp_ptr(stamp_cache: &mut FastHashMap<(usize, u32), ChunkBitStamp>, ptr: usize) {
+    for shift in 0..=4u32 {
+        stamp_cache.remove(&(ptr, shift));
     }
 }
 
@@ -584,18 +1060,33 @@ fn stamp_boxes(
     boxes: &[Box3],
     frame: &WorldFrame,
     omit_coarse_bricks: bool,
-    _unused: Option<()>,
+    lookup: &StampLookup,
+    stamp_cache: &mut FastHashMap<(usize, u32), ChunkBitStamp>,
 ) {
-    for &b in boxes {
-        for (&ck, cells) in &frame.chunks {
-            if chunk_overlaps_box(ck, grid.level(), b) {
-                stamp_chunk(grid, b, ck, cells);
+    let Some(union) = boxes.iter().copied().reduce(|a, b| Box3 {
+        lo: [0, 1, 2].map(|d| a.lo[d].min(b.lo[d])),
+        hi: [0, 1, 2].map(|d| a.hi[d].max(b.hi[d])),
+    }) else {
+        return;
+    };
+    let shift = grid.level();
+    for (&ck, cells) in &frame.chunks {
+        if !chunk_overlaps_box(ck, shift, union) {
+            continue;
+        }
+        for &b in boxes {
+            if chunk_overlaps_box(ck, shift, b) {
+                stamp_chunk(grid, b, ck, cells, stamp_cache);
             }
         }
-        if !omit_coarse_bricks {
-            for (&(lvl, bk), brick) in &frame.bricks {
-                if lvl > 0 && brick_overlaps_box(lvl, bk, grid.level(), b) {
-                    stamp_brick(grid, b, lvl, bk, brick, frame);
+    }
+    if !omit_coarse_bricks {
+        for (&(lvl, bk), brick) in &frame.bricks {
+            if lvl > 0 && brick_overlaps_box(lvl, bk, shift, union) {
+                for &b in boxes {
+                    if brick_overlaps_box(lvl, bk, shift, b) {
+                        stamp_brick(grid, b, lvl, bk, brick, lookup, stamp_cache);
+                    }
                 }
             }
         }
@@ -621,23 +1112,72 @@ fn stamp_leaves(grid: &mut BlockGrid, clip: Box3, origin_vox: [i64; 3], scale_lo
             }
         }
         if visible {
-            grid.set_box(blo, bhi);
+            if blo[0] + 1 == bhi[0] && blo[1] + 1 == bhi[1] && blo[2] + 1 == bhi[2] {
+                grid.set(blo, true);
+            } else {
+                grid.set_box(blo, bhi);
+            }
         }
     }
 }
 
-fn stamp_chunk(grid: &mut BlockGrid, clip: Box3, key: ChunkKey, cells: &ChunkCells) {
-    let origin_vox = [key.x * 32, key.y * 32, key.z * 32];
-    stamp_leaves(grid, clip, origin_vox, 0, cells);
+fn stamp_cells_cached(
+    grid: &mut BlockGrid,
+    clip: Box3,
+    origin_vox: [i64; 3],
+    scale_log2: u32,
+    cells: &ChunkCells,
+    cells_ptr: usize,
+    stamp_cache: &mut FastHashMap<(usize, u32), ChunkBitStamp>,
+) {
+    if cells.leaves.is_empty() {
+        return;
+    }
+    let s = grid.level();
+    if s >= scale_log2 + 5 {
+        let b = origin_vox.map(|v| v >> s);
+        if (0..3).all(|a| b[a] >= clip.lo[a] && b[a] < clip.hi[a]) {
+            grid.set(b, true);
+        }
+        return;
+    }
+    if s >= scale_log2 {
+        let eff_shift = s - scale_log2;
+        let n = 32i64 >> eff_shift;
+        let base_b = origin_vox.map(|v| v >> s);
+        let entry = stamp_cache
+            .entry((cells_ptr, eff_shift))
+            .or_insert_with(|| ChunkBitStamp::build(cells, eff_shift));
+        entry.stamp_clipped(grid, clip, base_b, n);
+        return;
+    }
+    stamp_leaves(grid, clip, origin_vox, scale_log2, cells);
 }
 
-fn has_finer_child(brick_level: u8, brick_key: ChunkKey, frame: &WorldFrame) -> bool {
-    let has_chunk = frame.chunks.keys().any(|&ck| ancestor(0, ck, brick_level) == brick_key)
-        || frame.empty.iter().any(|&(l, k)| l == 0 && ancestor(0, k, brick_level) == brick_key);
-    if has_chunk {
-        return true;
+fn stamp_chunk(
+    grid: &mut BlockGrid,
+    clip: Box3,
+    key: ChunkKey,
+    cells: &Arc<ChunkCells>,
+    stamp_cache: &mut FastHashMap<(usize, u32), ChunkBitStamp>,
+) {
+    let origin_vox = [key.x * 32, key.y * 32, key.z * 32];
+    stamp_cells_cached(grid, clip, origin_vox, 0, cells, Arc::as_ptr(cells) as usize, stamp_cache);
+}
+
+fn brick_cell_words<'a>(
+    brick: &'a Brick,
+    stamp_cache: &'a mut FastHashMap<(usize, u32), ChunkBitStamp>,
+) -> Option<&'a [u32]> {
+    if !brick.cells.leaves.is_empty() {
+        let ptr = (&raw const brick.cells) as usize;
+        let stamp = stamp_cache.entry((ptr, 0)).or_insert_with(|| ChunkBitStamp::build(&brick.cells, 0));
+        return stamp.as_s0_words().map(|w| w.as_slice());
     }
-    frame.bricks.keys().any(|&(l, k)| l > 0 && l < brick_level && ancestor(l, k, brick_level) == brick_key)
+    if brick.mask != 0 && brick.bits.len() >= 1024 {
+        return Some(&brick.bits[..1024]);
+    }
+    None
 }
 
 fn stamp_brick(
@@ -645,32 +1185,241 @@ fn stamp_brick(
     clip: Box3,
     brick_level: u8,
     key: ChunkKey,
-    brick: &Brick,
-    frame: &WorldFrame,
+    brick: &Arc<Brick>,
+    lookup: &StampLookup,
+    stamp_cache: &mut FastHashMap<(usize, u32), ChunkBitStamp>,
 ) {
     let s = grid.level();
     let scale_log2 = u32::from(brick_level);
     let side_vox = 32i64 << scale_log2;
     let origin_vox = [key.x * side_vox, key.y * side_vox, key.z * side_vox];
-    let eff = brick.effective_cells();
-    if u32::from(brick_level) <= s || !has_finer_child(brick_level, key, frame) {
-        stamp_leaves(grid, clip, origin_vox, scale_log2, &eff);
+    let has_finer = scale_log2 > s && lookup.has_finer.contains(&(brick_level, key));
+    if !has_finer {
+        if !brick.cells.leaves.is_empty() {
+            if s >= scale_log2 {
+                stamp_cells_cached(
+                    grid,
+                    clip,
+                    origin_vox,
+                    scale_log2,
+                    &brick.cells,
+                    (&raw const brick.cells) as usize,
+                    stamp_cache,
+                );
+                return;
+            }
+            if let Some(words) = brick_cell_words(brick, stamp_cache) {
+                stamp_brick_s0_uncovered(grid, clip, origin_vox, scale_log2, words);
+                return;
+            }
+        }
+        if brick.mask != 0 && brick.bits.len() >= 1024 {
+            if s >= scale_log2 + 5 {
+                let b = origin_vox.map(|v| v >> s);
+                if (0..3).all(|a| b[a] >= clip.lo[a] && b[a] < clip.hi[a]) {
+                    grid.set(b, true);
+                }
+                return;
+            }
+            if s == scale_log2 {
+                stamp_s0_words(grid, clip, origin_vox.map(|v| v >> s), &brick.bits[..1024]);
+                return;
+            }
+            if s > scale_log2 {
+                let eff_shift = s - scale_log2;
+                let n = 32i64 >> eff_shift;
+                let base_b = origin_vox.map(|v| v >> s);
+                let ptr = Arc::as_ptr(brick) as usize;
+                let entry = stamp_cache
+                    .entry((ptr, eff_shift))
+                    .or_insert_with(|| ChunkBitStamp::from_s0_bits(&brick.bits[..1024], eff_shift));
+                entry.stamp_clipped(grid, clip, base_b, n);
+                return;
+            }
+            stamp_brick_s0_uncovered(grid, clip, origin_vox, scale_log2, &brick.bits[..1024]);
+            return;
+        }
         return;
     }
-    // Brick overlaps finer resident chunks/bricks: only stamp leaf sub-cells not covered by a
-    // finer level-0 chunk so coarse bricks never smear fine geometry.
+
+    // Brick overlaps finer resident chunks/bricks (`scale_log2 > s`): skip chunks covered by L0
+    // before reading the brick's `32^3` cell bitmap so only uncovered sub-regions are stamped.
+    if let Some(words) = brick_cell_words(brick, stamp_cache) {
+        let clip_vox_lo = clip.lo.map(|v| v << s);
+        let clip_vox_hi = clip.hi.map(|v| v << s);
+        let b_vlo = [0, 1, 2].map(|a| origin_vox[a].max(clip_vox_lo[a]));
+        let b_vhi = [0, 1, 2].map(|a| (origin_vox[a] + side_vox).min(clip_vox_hi[a]));
+        if (0..3).any(|a| b_vhi[a] <= b_vlo[a]) {
+            return;
+        }
+        let cell_shift = scale_log2;
+        let shift_diff = cell_shift - s;
+        let cell_blocks = 1i64 << shift_diff;
+        let base_blocks = origin_vox.map(|v| v >> s);
+        if scale_log2 <= 4 {
+            let ck_lo = b_vlo.map(|v| v.div_euclid(32));
+            let ck_hi = b_vhi.map(|v| (v - 1).div_euclid(32));
+            for cz in ck_lo[2]..=ck_hi[2] {
+                for cy in ck_lo[1]..=ck_hi[1] {
+                    for cx in ck_lo[0]..=ck_hi[0] {
+                        let ck = ChunkKey::new(cx, cy, cz);
+                        if lookup.covered_l0.contains(&ck) {
+                            continue;
+                        }
+                        let c_lo = [cx * 32, cy * 32, cz * 32];
+                        let sub_lo = [0, 1, 2].map(|a| b_vlo[a].max(c_lo[a]));
+                        let sub_hi = [0, 1, 2].map(|a| b_vhi[a].min(c_lo[a] + 32));
+                        let lx0 = ((sub_lo[0] - origin_vox[0]) >> cell_shift).max(0);
+                        let lx1 = (((sub_hi[0] - 1 - origin_vox[0]) >> cell_shift) + 1).min(32);
+                        let ly0 = ((sub_lo[1] - origin_vox[1]) >> cell_shift).max(0);
+                        let ly1 = (((sub_hi[1] - 1 - origin_vox[1]) >> cell_shift) + 1).min(32);
+                        let lz0 = ((sub_lo[2] - origin_vox[2]) >> cell_shift).max(0);
+                        let lz1 = (((sub_hi[2] - 1 - origin_vox[2]) >> cell_shift) + 1).min(32);
+                        if lx1 <= lx0 || ly1 <= ly0 || lz1 <= lz0 {
+                            continue;
+                        }
+                        let x_mask = (!0u32 >> (32 - (lx1 - lx0) as u32)) << (lx0 as u32);
+                        for lz in lz0..lz1 {
+                            let z_base = (lz as usize) * 32;
+                            let bz0 = (base_blocks[2] + (lz << shift_diff)).max(clip.lo[2]);
+                            let bz1 = (base_blocks[2] + (lz << shift_diff) + cell_blocks).min(clip.hi[2]);
+                            if bz1 <= bz0 {
+                                continue;
+                            }
+                            let mut ly = ly0;
+                            while ly < ly1 {
+                                let row_orig = words[z_base + ly as usize] & x_mask;
+                                if row_orig == 0 {
+                                    ly += 1;
+                                    continue;
+                                }
+                                let mut ly_end = ly + 1;
+                                while ly_end < ly1 && (words[z_base + ly_end as usize] & x_mask) == row_orig {
+                                    ly_end += 1;
+                                }
+                                let by0 = (base_blocks[1] + (ly << shift_diff)).max(clip.lo[1]);
+                                let by1 = (base_blocks[1] + (ly_end << shift_diff)).min(clip.hi[1]);
+                                ly = ly_end;
+                                if by1 <= by0 {
+                                    continue;
+                                }
+                                let mut row = row_orig;
+                                while row != 0 {
+                                    let lx = i64::from(row.trailing_zeros());
+                                    let run = i64::from((row >> lx).trailing_ones());
+                                    row &= !((((1u64 << run) - 1) << lx) as u32);
+                                    let bx0 = (base_blocks[0] + (lx << shift_diff)).max(clip.lo[0]);
+                                    let bx1 = (base_blocks[0] + ((lx + run) << shift_diff)).min(clip.hi[0]);
+                                    if bx1 > bx0 {
+                                        grid.set_box([bx0, by0, bz0], [bx1, by1, bz1]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let lx0 = ((b_vlo[0] - origin_vox[0]) >> cell_shift).max(0);
+            let lx1 = (((b_vhi[0] - 1 - origin_vox[0]) >> cell_shift) + 1).min(32);
+            let ly0 = ((b_vlo[1] - origin_vox[1]) >> cell_shift).max(0);
+            let ly1 = (((b_vhi[1] - 1 - origin_vox[1]) >> cell_shift) + 1).min(32);
+            let lz0 = ((b_vlo[2] - origin_vox[2]) >> cell_shift).max(0);
+            let lz1 = (((b_vhi[2] - 1 - origin_vox[2]) >> cell_shift) + 1).min(32);
+            if lx1 <= lx0 || ly1 <= ly0 || lz1 <= lz0 {
+                return;
+            }
+            let x_mask = (!0u32 >> (32 - (lx1 - lx0) as u32)) << (lx0 as u32);
+            let cell_side_vox = 1i64 << cell_shift;
+            for lz in lz0..lz1 {
+                let z_base = (lz as usize) * 32;
+                let cv_zlo = (origin_vox[2] + (lz << cell_shift)).max(clip_vox_lo[2]);
+                let cv_zhi = (origin_vox[2] + (lz << cell_shift) + cell_side_vox).min(clip_vox_hi[2]);
+                if cv_zhi <= cv_zlo {
+                    continue;
+                }
+                let ck_zlo = cv_zlo.div_euclid(32);
+                let ck_zhi = (cv_zhi - 1).div_euclid(32);
+                for ly in ly0..ly1 {
+                    let mut row = words[z_base + ly as usize] & x_mask;
+                    if row == 0 {
+                        continue;
+                    }
+                    let cv_ylo = (origin_vox[1] + (ly << cell_shift)).max(clip_vox_lo[1]);
+                    let cv_yhi = (origin_vox[1] + (ly << cell_shift) + cell_side_vox).min(clip_vox_hi[1]);
+                    if cv_yhi <= cv_ylo {
+                        continue;
+                    }
+                    let ck_ylo = cv_ylo.div_euclid(32);
+                    let ck_yhi = (cv_yhi - 1).div_euclid(32);
+                    while row != 0 {
+                        let lx = i64::from(row.trailing_zeros());
+                        row &= row - 1;
+                        let cv_xlo = (origin_vox[0] + (lx << cell_shift)).max(clip_vox_lo[0]);
+                        let cv_xhi = (origin_vox[0] + (lx << cell_shift) + cell_side_vox).min(clip_vox_hi[0]);
+                        if cv_xhi <= cv_xlo {
+                            continue;
+                        }
+                        let ck_xlo = cv_xlo.div_euclid(32);
+                        let ck_xhi = (cv_xhi - 1).div_euclid(32);
+                        for cz in ck_zlo..=ck_zhi {
+                            let c_zlo = cz * 32;
+                            let bz0 = (cv_zlo.max(c_zlo) >> s).max(clip.lo[2]);
+                            let bz1 = (((cv_zhi.min(c_zlo + 32) - 1) >> s) + 1).min(clip.hi[2]);
+                            if bz1 <= bz0 {
+                                continue;
+                            }
+                            for cy in ck_ylo..=ck_yhi {
+                                let c_ylo = cy * 32;
+                                let by0 = (cv_ylo.max(c_ylo) >> s).max(clip.lo[1]);
+                                let by1 = (((cv_yhi.min(c_ylo + 32) - 1) >> s) + 1).min(clip.hi[1]);
+                                if by1 <= by0 {
+                                    continue;
+                                }
+                                for cx in ck_xlo..=ck_xhi {
+                                    if lookup.covered_l0.contains(&ChunkKey::new(cx, cy, cz)) {
+                                        continue;
+                                    }
+                                    let c_xlo = cx * 32;
+                                    let bx0 = (cv_xlo.max(c_xlo) >> s).max(clip.lo[0]);
+                                    let bx1 = (((cv_xhi.min(c_xlo + 32) - 1) >> s) + 1).min(clip.hi[0]);
+                                    if bx1 > bx0 {
+                                        if bx0 + 1 == bx1 && by0 + 1 == by1 && bz0 + 1 == bz1 {
+                                            grid.set([bx0, by0, bz0], true);
+                                        } else {
+                                            grid.set_box([bx0, by0, bz0], [bx1, by1, bz1]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let eff = brick.effective_cells();
+    let clip_vox_lo = clip.lo.map(|v| v << s);
+    let clip_vox_hi = clip.hi.map(|v| v << s);
     for leaf in &eff.leaves {
         let p = morton::decode(leaf.key);
         let leaf_side = 1i64 << (u32::from(leaf.level) + scale_log2);
         let vlo = [0, 1, 2].map(|a| origin_vox[a] + (i64::from(p[a]) << scale_log2));
         let vhi = vlo.map(|v| v + leaf_side);
-        let ck_lo = vlo.map(|v| v.div_euclid(32));
-        let ck_hi = vhi.map(|v| (v - 1).div_euclid(32));
+        if (0..3).any(|a| vhi[a] <= clip_vox_lo[a] || vlo[a] >= clip_vox_hi[a]) {
+            continue;
+        }
+        let c_vlo = [0, 1, 2].map(|a| vlo[a].max(clip_vox_lo[a]));
+        let c_vhi = [0, 1, 2].map(|a| vhi[a].min(clip_vox_hi[a]));
+        let ck_lo = c_vlo.map(|v| v.div_euclid(32));
+        let ck_hi = c_vhi.map(|v| (v - 1).div_euclid(32));
         for cz in ck_lo[2]..=ck_hi[2] {
             for cy in ck_lo[1]..=ck_hi[1] {
                 for cx in ck_lo[0]..=ck_hi[0] {
                     let ck = ChunkKey::new(cx, cy, cz);
-                    if frame.chunks.contains_key(&ck) || frame.empty.contains(&(0, ck)) {
+                    if lookup.covered_l0.contains(&ck) {
                         continue;
                     }
                     let mut blo = [0i64; 3];
@@ -678,8 +1427,8 @@ fn stamp_brick(
                     let mut visible = true;
                     let c_lo = [cx * 32, cy * 32, cz * 32];
                     for a in 0..3 {
-                        let slo = vlo[a].max(c_lo[a]);
-                        let shi = vhi[a].min(c_lo[a] + 32);
+                        let slo = c_vlo[a].max(c_lo[a]);
+                        let shi = c_vhi[a].min(c_lo[a] + 32);
                         blo[a] = (slo >> s).max(clip.lo[a]);
                         bhi[a] = (((shi - 1) >> s) + 1).min(clip.hi[a]);
                         if bhi[a] <= blo[a] {
@@ -688,8 +1437,72 @@ fn stamp_brick(
                         }
                     }
                     if visible {
-                        grid.set_box(blo, bhi);
+                        if blo[0] + 1 == bhi[0] && blo[1] + 1 == bhi[1] && blo[2] + 1 == bhi[2] {
+                            grid.set(blo, true);
+                        } else {
+                            grid.set_box(blo, bhi);
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn stamp_brick_s0_uncovered(
+    grid: &mut BlockGrid,
+    clip: Box3,
+    origin_vox: [i64; 3],
+    cell_shift: u32,
+    words: &[u32],
+) {
+    let s = grid.level();
+    let shift_diff = cell_shift - s;
+    let cell_blocks = 1i64 << shift_diff;
+    let base_blocks = origin_vox.map(|v| v >> s);
+    let lx0 = (((clip.lo[0] << s) - origin_vox[0]).div_euclid(1 << cell_shift)).max(0);
+    let lx1 = ((((clip.hi[0] << s) - 1 - origin_vox[0]).div_euclid(1 << cell_shift)) + 1).min(32);
+    let ly0 = (((clip.lo[1] << s) - origin_vox[1]).div_euclid(1 << cell_shift)).max(0);
+    let ly1 = ((((clip.hi[1] << s) - 1 - origin_vox[1]).div_euclid(1 << cell_shift)) + 1).min(32);
+    let lz0 = (((clip.lo[2] << s) - origin_vox[2]).div_euclid(1 << cell_shift)).max(0);
+    let lz1 = ((((clip.hi[2] << s) - 1 - origin_vox[2]).div_euclid(1 << cell_shift)) + 1).min(32);
+    if lx1 <= lx0 || ly1 <= ly0 || lz1 <= lz0 {
+        return;
+    }
+    let x_mask = (!0u32 >> (32 - (lx1 - lx0) as u32)) << (lx0 as u32);
+    for lz in lz0..lz1 {
+        let z_base = (lz as usize) * 32;
+        let bz0 = (base_blocks[2] + (lz << shift_diff)).max(clip.lo[2]);
+        let bz1 = (base_blocks[2] + (lz << shift_diff) + cell_blocks).min(clip.hi[2]);
+        if bz1 <= bz0 {
+            continue;
+        }
+        let mut ly = ly0;
+        while ly < ly1 {
+            let row_orig = words[z_base + ly as usize] & x_mask;
+            if row_orig == 0 {
+                ly += 1;
+                continue;
+            }
+            let mut ly_end = ly + 1;
+            while ly_end < ly1 && (words[z_base + ly_end as usize] & x_mask) == row_orig {
+                ly_end += 1;
+            }
+            let by0 = (base_blocks[1] + (ly << shift_diff)).max(clip.lo[1]);
+            let by1 = (base_blocks[1] + (ly_end << shift_diff)).min(clip.hi[1]);
+            ly = ly_end;
+            if by1 <= by0 {
+                continue;
+            }
+            let mut row = row_orig;
+            while row != 0 {
+                let lx = i64::from(row.trailing_zeros());
+                let run = i64::from((row >> lx).trailing_ones());
+                row &= !((((1u64 << run) - 1) << lx) as u32);
+                let bx0 = (base_blocks[0] + (lx << shift_diff)).max(clip.lo[0]);
+                let bx1 = (base_blocks[0] + ((lx + run) << shift_diff)).min(clip.hi[0]);
+                if bx1 > bx0 {
+                    grid.set_box([bx0, by0, bz0], [bx1, by1, bz1]);
                 }
             }
         }
@@ -836,6 +1649,24 @@ pub fn make_group_with_clouds(
     })
 }
 
+const SUN_SHADOW_PATCH_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> patches: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> occ: array<u32>;
+@group(0) @binding(2) var<uniform> count: vec4<u32>;
+
+@compute @workgroup_size(64)
+fn cs_patch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= count.x {
+        return;
+    }
+    let p = patches[i];
+    occ[p.x] = p.y;
+}
+"#;
+
+const MAX_DELTA_PATCH_PAIRS: usize = 65_536;
+
 /// Lazily allocated GPU state for direct sun cast shadows (`6 MiB` occupancy buffer + `128 B` uniform).
 pub struct SunShadowGpu {
     windows: SunShadowWindows,
@@ -843,6 +1674,15 @@ pub struct SunShadowGpu {
     occ_buf: TrackedBuffer,
     bind_group: wgpu::BindGroup,
     last_uniform: SunShadowUniform,
+    uploaded_words: Vec<u32>,
+    patch_layout: wgpu::BindGroupLayout,
+    patch_pipeline: wgpu::ComputePipeline,
+    patch_count_buf: TrackedBuffer,
+    patch_buf: Option<TrackedBuffer>,
+    patch_cap_pairs: usize,
+    patch_bg: Option<wgpu::BindGroup>,
+    pending_patches: Vec<u32>,
+    pending_patch_count: u32,
 }
 
 impl SunShadowGpu {
@@ -851,7 +1691,7 @@ impl SunShadowGpu {
     #[must_use]
     pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout, dummy: &SunShadowDummy) -> Self {
         use wgpu::BufferUsages as U;
-        cav_prof::count!(work, "gpu.buffers_created", 2);
+        cav_prof::count!(work, "gpu.buffers_created", 3);
         let uniform_buf = tracked::buffer(
             gpu,
             K::Globals,
@@ -874,12 +1714,75 @@ impl SunShadowGpu {
             &dummy.cloud_view,
             &dummy.cloud_uniform,
         );
+        let patch_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sun shadow patch"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let patch_shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sun shadow patch"),
+            source: wgpu::ShaderSource::Wgsl(SUN_SHADOW_PATCH_WGSL.into()),
+        });
+        let patch_pipeline_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sun shadow patch"),
+            bind_group_layouts: &[Some(&patch_layout)],
+            immediate_size: 0,
+        });
+        let patch_pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sun shadow patch"),
+            layout: Some(&patch_pipeline_layout),
+            module: &patch_shader,
+            entry_point: Some("cs_patch"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let patch_count_buf =
+            tracked::buffer(gpu, K::Globals, "sun shadow patch count", 16, U::UNIFORM | U::COPY_DST);
         Self {
             windows: SunShadowWindows::new(),
             uniform_buf,
             occ_buf,
             bind_group,
             last_uniform: SunShadowUniform::off(),
+            uploaded_words: vec![0u32; SUN_SHADOW_LEVELS * WINDOW_WORDS],
+            patch_layout,
+            patch_pipeline,
+            patch_count_buf,
+            patch_buf: None,
+            patch_cap_pairs: 0,
+            patch_bg: None,
+            pending_patches: Vec::new(),
+            pending_patch_count: 0,
         }
     }
 
@@ -895,8 +1798,9 @@ impl SunShadowGpu {
         &self.occ_buf
     }
 
-    /// Synchronises `ShadowWindows` from `frame`, uploads dirty `2 MiB` windows and the updated
-    /// uniform, and returns the bytes uploaded.
+    /// Synchronises `ShadowWindows` from `frame`, stages changed `u32` occupancy words (falling
+    /// back to direct `write_buffer` on full resets or large updates) and updated uniform, and
+    /// returns the bytes uploaded.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -913,13 +1817,201 @@ impl SunShadowGpu {
         self.windows.sync_world_frame(frame, target, view_distance, omit_coarse);
         let mut uploaded = 0u64;
         let level_bytes = (WINDOW_WORDS * size_of::<u32>()) as u64;
+        const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
+        const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
+        self.pending_patches.clear();
+        self.pending_patch_count = 0;
+
         for k in 0..SUN_SHADOW_LEVELS {
             if self.windows.windows.is_dirty(k) {
-                let bytes: &[u8] = bytemuck::cast_slice(self.windows.windows.words(k));
-                tracked::write_buffer(gpu, &self.occ_buf, k as u64 * level_bytes, bytes);
+                let words = self.windows.windows.words(k);
+                let level_base = k * WINDOW_WORDS;
+                let full = std::mem::take(&mut self.windows.force_full_upload[k]);
+                if full {
+                    let bytes: &[u8] = bytemuck::cast_slice(words);
+                    tracked::write_buffer(gpu, &self.occ_buf, k as u64 * level_bytes, bytes);
+                    self.uploaded_words[level_base..level_base + WINDOW_WORDS].copy_from_slice(words);
+                    uploaded += level_bytes;
+                } else {
+                    let dirty_z = self.windows.windows.dirty_z(k);
+                    let level_patch_start = self.pending_patches.len();
+                    let mut z_min = WINDOW as usize;
+                    let mut z_max = 0usize;
+                    let mut overflowed = false;
+                    let use_entering_bounds = self.windows.pure_entering_only[k]
+                        && !self.windows.entering_boxes[k].is_empty()
+                        && self.windows.entering_boxes[k].iter().map(Box3::cells).sum::<u64>()
+                            < (WINDOW_WORDS as u64 * 16);
+                    if use_entering_bounds {
+                        for (wi, &w_mask) in dirty_z.iter().enumerate() {
+                            if w_mask == 0 {
+                                continue;
+                            }
+                            let mut bits = w_mask;
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let z = wi * 64 + b;
+                                z_min = z_min.min(z);
+                                z_max = z_max.max(z + 1);
+                            }
+                        }
+                        let mask_i64 = i64::from(WINDOW - 1);
+                        let w_i64 = i64::from(WINDOW);
+                        const WORDS_PER_ROW: usize = WINDOW as usize / 32;
+                        'outer_boxes: for e in &self.windows.entering_boxes[k] {
+                            if (0..3).any(|a| e.hi[a] <= e.lo[a]) {
+                                continue;
+                            }
+                            let len_x = (e.hi[0] - e.lo[0]).min(w_i64) as usize;
+                            let len_y = (e.hi[1] - e.lo[1]).min(w_i64);
+                            let len_z = (e.hi[2] - e.lo[2]).min(w_i64);
+                            let x0 = (e.lo[0] & mask_i64) as usize;
+                            let mut x_wspans = [(0usize, 0usize); 2];
+                            let n_wspans = if x0 + len_x <= WINDOW as usize {
+                                x_wspans[0] = (x0 / 32, (x0 + len_x - 1) / 32);
+                                1
+                            } else {
+                                x_wspans[0] = (x0 / 32, WORDS_PER_ROW - 1);
+                                x_wspans[1] = (0, (x0 + len_x - WINDOW as usize - 1) / 32);
+                                2
+                            };
+                            for dz in 0..len_z {
+                                let z = ((e.lo[2] + dz) & mask_i64) as usize;
+                                if (dirty_z[z >> 6] >> (z & 63)) & 1 == 0 {
+                                    continue;
+                                }
+                                let z_off = z * Z_SLICE_WORDS;
+                                for dy in 0..len_y {
+                                    let y = ((e.lo[1] + dy) & mask_i64) as usize;
+                                    let row_base = z_off + y * WORDS_PER_ROW;
+                                    for &(w0, w1) in &x_wspans[..n_wspans] {
+                                        for w in w0..=w1 {
+                                            let word_in_slice = row_base + w;
+                                            let s_val = words[word_in_slice];
+                                            let d_val = &mut self.uploaded_words[level_base + word_in_slice];
+                                            if s_val != *d_val {
+                                                if (self.pending_patches.len() / 2) >= MAX_DELTA_PATCH_PAIRS {
+                                                    overflowed = true;
+                                                    break 'outer_boxes;
+                                                }
+                                                *d_val = s_val;
+                                                self.pending_patches
+                                                    .push((level_base + word_in_slice) as u32);
+                                                self.pending_patches.push(s_val);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (wi, &w_mask) in dirty_z.iter().enumerate() {
+                            if w_mask == 0 {
+                                continue;
+                            }
+                            let mut bits = w_mask;
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let z = wi * 64 + b;
+                                z_min = z_min.min(z);
+                                z_max = z_max.max(z + 1);
+                                if overflowed {
+                                    continue;
+                                }
+                                let z_off = z * Z_SLICE_WORDS;
+                                let src = &words[z_off..z_off + Z_SLICE_WORDS];
+                                let dst = &mut self.uploaded_words
+                                    [level_base + z_off..level_base + z_off + Z_SLICE_WORDS];
+                                for (pair_idx, (sp, dp)) in src
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .zip(dst.as_chunks_mut::<2>().0.iter_mut())
+                                    .enumerate()
+                                {
+                                    let s64 = u64::from(sp[0]) | (u64::from(sp[1]) << 32);
+                                    let d64 = u64::from(dp[0]) | (u64::from(dp[1]) << 32);
+                                    if s64 != d64 {
+                                        let i0 = pair_idx * 2;
+                                        if sp[0] != dp[0] {
+                                            if (self.pending_patches.len() / 2) >= MAX_DELTA_PATCH_PAIRS {
+                                                overflowed = true;
+                                                break;
+                                            }
+                                            dp[0] = sp[0];
+                                            self.pending_patches.push((level_base + z_off + i0) as u32);
+                                            self.pending_patches.push(sp[0]);
+                                        }
+                                        if sp[1] != dp[1] {
+                                            if (self.pending_patches.len() / 2) >= MAX_DELTA_PATCH_PAIRS {
+                                                overflowed = true;
+                                                break;
+                                            }
+                                            dp[1] = sp[1];
+                                            self.pending_patches.push((level_base + z_off + i0 + 1) as u32);
+                                            self.pending_patches.push(sp[1]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if overflowed && z_min < z_max {
+                        self.pending_patches.truncate(level_patch_start);
+                        let w0 = z_min * Z_SLICE_WORDS;
+                        let w1 = z_max * Z_SLICE_WORDS;
+                        let slice = &words[w0..w1];
+                        let bytes: &[u8] = bytemuck::cast_slice(slice);
+                        tracked::write_buffer(
+                            gpu,
+                            &self.occ_buf,
+                            k as u64 * level_bytes + (z_min as u64) * Z_SLICE_BYTES,
+                            bytes,
+                        );
+                        self.uploaded_words[level_base + w0..level_base + w1].copy_from_slice(slice);
+                        uploaded += bytes.len() as u64;
+                    }
+                }
                 self.windows.windows.clean(k);
-                uploaded += level_bytes;
             }
+        }
+        let n_pairs = self.pending_patches.len() / 2;
+        if n_pairs > 0 {
+            if n_pairs > self.patch_cap_pairs {
+                let new_cap = n_pairs.next_power_of_two().max(4096);
+                cav_prof::count!(work, "gpu.buffers_created", 1);
+                let buf = tracked::buffer(
+                    gpu,
+                    K::Other,
+                    "sun shadow patches",
+                    (new_cap * 8) as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sun shadow patch"),
+                    layout: &self.patch_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: self.occ_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.patch_count_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                self.patch_buf = Some(buf);
+                self.patch_cap_pairs = new_cap;
+                self.patch_bg = Some(bg);
+            }
+            let patch_buf = self.patch_buf.as_ref().expect("allocated above");
+            let bytes: &[u8] = bytemuck::cast_slice(&self.pending_patches);
+            tracked::write_buffer(gpu, patch_buf, 0, bytes);
+            let count_u = [n_pairs as u32, 0, 0, 0];
+            tracked::write_buffer(gpu, &self.patch_count_buf, 0, bytemuck::bytes_of(&count_u));
+            self.pending_patch_count = n_pairs as u32;
+            uploaded += bytes.len() as u64 + 16;
         }
         let uniform = self.windows.lower_uniform(&grid, target, sun_dir, plan, control);
         if uniform != self.last_uniform {
@@ -928,6 +2020,24 @@ impl SunShadowGpu {
             uploaded += size_of::<SunShadowUniform>() as u64;
         }
         uploaded
+    }
+
+    /// Dispatches the GPU compute patch pass applying any staged [`Self::prepare`] word deltas
+    /// into `occ_buf`. Returns `true` when a compute pass was encoded.
+    pub fn encode_patch(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let count = std::mem::take(&mut self.pending_patch_count);
+        if count == 0 {
+            return false;
+        }
+        let Some(bg) = self.patch_bg.as_ref() else { return false };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sun shadow patch"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.patch_pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        true
     }
 
     /// Bind group to bind at `@group(3)` during shaded world draws with `sun_shadows: true`.
@@ -1363,5 +2473,55 @@ mod tests {
         assert!(!ignored.capped);
         assert_eq!(ignored.max_steps, 64);
         assert!(ignored.note.is_none());
+    }
+
+    #[test]
+    fn sun_shadow_patch_wgsl_validates_and_s0_brick_stamp_matches_leaves() {
+        assert_eq!(validate_wgsl(SUN_SHADOW_PATCH_WGSL), Ok(()));
+
+        // Build synthetic L1 and L2 bricks via `Brick::set` (`cells.leaves` empty) and verify that
+        // direct `brick.bits` / `ChunkBitStamp::from_s0_bits` stamping matches `smeared_subblock_cells`
+        // + `stamp_leaves` across shifts `0..=5`.
+        let mut l1 = Brick::empty(1, ChunkKey::new(1, 0, -1));
+        for z in [0u32, 3, 7, 15, 22, 31] {
+            for y in [0u32, 5, 16, 17, 30] {
+                for x in [0u32, 1, 14, 15, 16, 31] {
+                    l1.set([x, y, z]);
+                }
+            }
+        }
+        let mut l5 = Brick::empty(5, ChunkKey::new(0, 0, 0));
+        l5.set([0, 0, 0]);
+        l5.set([1, 2, 3]);
+        l5.set([31, 15, 7]);
+
+        let eff1 = l1.smeared_subblock_cells();
+        let eff5 = l5.smeared_subblock_cells();
+        let empty_lookup =
+            StampLookup { covered_l0: FastHashSet::default(), has_finer: FastHashSet::default() };
+
+        for shift in 0..=5u32 {
+            let b1_arc = Arc::new(l1.clone());
+            let mut g_fast = BlockGrid::new(shift);
+            let mut g_ref = BlockGrid::new(shift);
+            let clip = Box3 { lo: [-1000, -1000, -1000], hi: [1000, 1000, 1000] };
+            let mut cache = FastHashMap::default();
+            stamp_brick(&mut g_fast, clip, 1, b1_arc.key, &b1_arc, &empty_lookup, &mut cache);
+            stamp_leaves(
+                &mut g_ref,
+                clip,
+                [b1_arc.key.x * 64, b1_arc.key.y * 64, b1_arc.key.z * 64],
+                1,
+                &eff1,
+            );
+            assert_eq!(g_fast.words(), g_ref.words(), "L1 brick mismatch at shift {shift}");
+
+            let b5_arc = Arc::new(l5.clone());
+            let mut g5_fast = BlockGrid::new(shift);
+            let mut g5_ref = BlockGrid::new(shift);
+            stamp_brick(&mut g5_fast, clip, 5, b5_arc.key, &b5_arc, &empty_lookup, &mut cache);
+            stamp_leaves(&mut g5_ref, clip, [0, 0, 0], 5, &eff5);
+            assert_eq!(g5_fast.words(), g5_ref.words(), "L5 brick mismatch at shift {shift}");
+        }
     }
 }

@@ -508,13 +508,78 @@ impl Engine {
         let heavy_edit = !matches!(command, Command::View(_) | Command::Seek(_) | Command::Select(_));
         if heavy_edit {
             cav_prof::span!(L1, "engine.apply");
-            self.apply_inner(command)
+            self.apply_inner(command, true)
         } else {
-            self.apply_inner(command)
+            self.apply_inner(command, true)
         }
     }
 
-    fn apply_inner(&mut self, command: Command) -> Result<(), String> {
+    /// Applies a batch of commands in order, deferring view/LOD/cut refreshes across consecutive
+    /// lightweight commands (`View`, `Seek`, `Select`) until the end of the batch or the next
+    /// scene-mutating command. Preserves per-command journal, log, and counter behaviour.
+    ///
+    /// # Errors
+    /// Why a command was refused (any prior commands in the batch remain applied and refreshed).
+    pub fn apply_batch(&mut self, commands: impl IntoIterator<Item = Command>) -> Result<(), String> {
+        let mut pending_refresh = false;
+        let mut pending_forward_reading = false;
+        for command in commands {
+            let defer = matches!(command, Command::View(_) | Command::Seek(_) | Command::Select(_));
+            if !defer && pending_refresh {
+                self.refresh_after_apply(pending_forward_reading);
+                pending_refresh = false;
+                pending_forward_reading = false;
+            }
+            cav_prof::count!(work, "engine.commands", 1);
+            let res = if !defer {
+                cav_prof::span!(L1, "engine.apply");
+                self.apply_inner(command, !defer)
+            } else {
+                pending_forward_reading |= !matches!(command, Command::Select(_) | Command::View(_));
+                self.apply_inner(command, false)
+            };
+            if let Err(err) = res {
+                if pending_refresh {
+                    self.refresh_after_apply(pending_forward_reading);
+                }
+                return Err(err);
+            }
+            if defer {
+                pending_refresh = true;
+            }
+        }
+        if pending_refresh {
+            self.refresh_after_apply(pending_forward_reading);
+        }
+        Ok(())
+    }
+
+    fn refresh_after_apply(&mut self, request_reading: bool) {
+        let voxel_notes = self.voxels.refresh_with_rev(
+            &self.spec,
+            Some(self.spec_rev),
+            self.time,
+            &self.views[..self.panes],
+        );
+        if self.dynamics_spec_rev != Some(self.spec_rev) {
+            self.dynamics_spec_rev = Some(self.spec_rev);
+            if let Some(line) = self.dynamics.refresh(&self.spec) {
+                self.log.push(Level::Info, Subsystem::Dynamics, line);
+            }
+        }
+        self.refresh_lods();
+        if self.forward_enabled && request_reading {
+            self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
+        }
+        if !voxel_notes.is_empty() {
+            for note in voxel_notes {
+                self.log.push(Level::Warn, Subsystem::Render, note);
+            }
+            self.log_mark = self.log.total();
+        }
+    }
+
+    fn apply_inner(&mut self, command: Command, refresh: bool) -> Result<(), String> {
         let described = console::describe(&command, self.active);
         // A bundle is of finished numbers: the signal is waited for, as long as this client
         // waits for anything (a tenth of a second in the application, which is then told to
@@ -692,28 +757,32 @@ impl Engine {
             };
         }
         self.generation += 1;
-        // What the panes draw of voxel bodies follows the scene, the playhead and the views. What
-        // it could not draw is said once, for the scene that has it (a refusal of a tree).
-        let voxel_notes = self.voxels.refresh_with_rev(
-            &self.spec,
-            Some(self.spec_rev),
-            self.time,
-            &self.views[..self.panes],
-        );
-        // The dynamics are up to date with the scene, by their key: an edit that cannot move a
-        // body with `contact` leaves them be. Their line goes before the command's own, which
-        // stays the newest entry (a client finds what a command did by it).
-        if self.dynamics_spec_rev != Some(self.spec_rev) {
-            self.dynamics_spec_rev = Some(self.spec_rev);
-            if let Some(line) = self.dynamics.refresh(&self.spec) {
-                self.log.push(Level::Info, Subsystem::Dynamics, line);
+        let request_reading = !matches!(command, Command::Select(_) | Command::View(_));
+        let voxel_notes = if refresh {
+            let notes = self.voxels.refresh_with_rev(
+                &self.spec,
+                Some(self.spec_rev),
+                self.time,
+                &self.views[..self.panes],
+            );
+            // The dynamics are up to date with the scene, by their key: an edit that cannot move a
+            // body with `contact` leaves them be. Their line goes before the command's own, which
+            // stays the newest entry (a client finds what a command did by it).
+            if self.dynamics_spec_rev != Some(self.spec_rev) {
+                self.dynamics_spec_rev = Some(self.spec_rev);
+                if let Some(line) = self.dynamics.refresh(&self.spec) {
+                    self.log.push(Level::Info, Subsystem::Dynamics, line);
+                }
             }
-        }
-        self.refresh_lods();
-        // Whatever changed the scene or moved the playhead changes what the towers read under it.
-        if self.forward_enabled && !matches!(command, Command::Select(_) | Command::View(_)) {
-            self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
-        }
+            self.refresh_lods();
+            // Whatever changed the scene or moved the playhead changes what the towers read under it.
+            if self.forward_enabled && request_reading {
+                self.forward.request_reading(self.rules.as_ref().map_or(&self.spec, |r| &r.scene), self.time);
+            }
+            notes
+        } else {
+            Vec::new()
+        };
         if overwrites && self.log.total() == self.log_mark {
             self.log.amend_last(message);
         } else {
@@ -2108,6 +2177,9 @@ impl Engine {
         // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
         self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));
+        // `self.lods` now holds the refreshed cut/handover; clear `cut_dirty` so a subsequent
+        // `poll()` only re-refreshes cuts when `world.step` itself advances them.
+        let _ = self.world.take_cut_dirty();
     }
 
     fn took(&mut self, (signal, reading): (bool, bool)) -> bool {
@@ -3345,5 +3417,31 @@ mod tests {
         assert_eq!(engine.selection(), None, "removing the selected tail piece clears selection");
         engine.run_line("undo").unwrap();
         assert_eq!(engine.spec().world.as_ref().unwrap().pieces.len(), count + 1);
+    }
+
+    #[test]
+    fn apply_batch_matches_sequential_apply() {
+        let cmds = || {
+            vec![
+                Command::View(ViewCommand::Pan { pane: 0, target: [12.0, -8.0, 3.0] }),
+                Command::View(ViewCommand::Orbit { pane: 0, yaw: 42.5, pitch: 18.0 }),
+                Command::View(ViewCommand::Zoom { pane: 0, distance: 35.0 }),
+                Command::Select(Some(Target::Room)),
+                Command::Seek(cav_core::time::Time::from_seconds(0.5)),
+            ]
+        };
+        let mut seq = cut_engine(true);
+        for c in cmds() {
+            seq.apply(c).unwrap();
+        }
+        let mut batched = cut_engine(true);
+        batched.apply_batch(cmds()).unwrap();
+
+        assert_eq!(batched.view(0), seq.view(0));
+        assert_eq!(batched.selection(), seq.selection());
+        assert_eq!(batched.spec(), seq.spec());
+        assert_eq!(batched.depth(), seq.depth());
+        assert_eq!(batched.digest(), seq.digest());
+        assert_eq!(cuts_of(&batched), cuts_of(&seq));
     }
 }
