@@ -745,8 +745,8 @@ pub struct Renderer {
     hdr_frame_counter: std::sync::atomic::AtomicU32,
     /// Warning badge note from the last draw when an adapter lacks `Rgba16Float` support.
     post_note: std::sync::Mutex<Option<String>>,
-    /// Volumetric haze medium parameters (`TASK-S21-23`).
-    haze_params: std::sync::Mutex<crate::haze::HazeParams>,
+    /// Volumetric haze medium parameters and explicit-override flag (`TASK-S21-23`).
+    haze_params: std::sync::Mutex<crate::haze::HazeParamsState>,
     /// Runtime volumetric haze caps (`TASK-S21-23`).
     haze_caps: std::sync::Mutex<crate::haze::HazeCaps>,
     /// Stateful frame-time cap tracker for `haze_caps` (`TASK-S21-23`).
@@ -941,7 +941,7 @@ impl Renderer {
             pre_exposure_control: std::sync::Mutex::new(cav_core::photometry::PreExposureControl::Enabled),
             hdr_frame_counter: std::sync::atomic::AtomicU32::new(0),
             post_note: std::sync::Mutex::new(None),
-            haze_params: std::sync::Mutex::new(crate::haze::HazeParams::default()),
+            haze_params: std::sync::Mutex::new(crate::haze::HazeParamsState::default()),
             haze_caps: std::sync::Mutex::new(crate::haze::HazeCaps::desktop()),
             haze_cap_state: std::sync::Mutex::new(crate::haze::HazeCapState::default()),
             haze_gpu: std::sync::Mutex::new(None),
@@ -1211,15 +1211,16 @@ impl Renderer {
         Ok(Some(out))
     }
 
-    /// Sets volumetric haze medium parameters (`TASK-S21-23`, [`crate::haze::HazeParams`]).
+    /// Sets volumetric haze medium parameters (`TASK-S21-23`, [`crate::haze::HazeParams`]),
+    /// marking them as explicitly overridden so weather-coupled defaults do not overwrite `sigma_s`.
     pub fn set_haze_params(&self, params: crate::haze::HazeParams) {
-        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = params;
+        self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set(params);
     }
 
     /// Current volumetric haze medium parameters (`TASK-S21-23`).
     #[must_use]
     pub fn haze_params(&self) -> crate::haze::HazeParams {
-        *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner).params()
     }
 
     /// Sets runtime volumetric haze caps (`TASK-S21-23`, [`crate::haze::HazeCaps`]) and resets
@@ -1771,7 +1772,11 @@ impl Renderer {
             let sun_direction = resolved_look.solar.map_or(world.daylight.sun_direction, |s| {
                 crate::daylight::solar_direction(s.sun_altitude_deg, s.sun_azimuth_deg)
             });
-            let haze_params = *self.haze_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let haze_params = self
+                .haze_params
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resolve(resolved_look.weather.as_ref());
             let haze_active = world.light_group().is_some()
                 && (resolved_look.haze || haze_params.control == crate::haze::HazeControl::ForceOnDataLook);
             let haze_plan = if haze_active {
