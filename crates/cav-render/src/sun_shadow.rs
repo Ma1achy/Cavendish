@@ -1511,7 +1511,28 @@ fn stamp_brick_s0_uncovered(
     }
 }
 
-/// Bind group layout for `@group(3)` (`sun_shadow.wgsl` + `clouds_shadow.wgsl`).
+/// 96-byte uniform block bound at `@group(3) @binding(6)` of `sun_shadow.wgsl` for the directional
+/// `Pieces` sun shadow map (`vs_piece_shadow`).
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PieceShadowUniform {
+    /// Reversed-Z orthographic sun view-projection matrix (`mat4x4<f32>`).
+    pub sun_view_proj: [[f32; 4]; 4],
+    /// `[active (1.0 | 0.0), normal_bias_m, texel_size, depth_bias]`.
+    pub params: [f32; 4],
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, 0.0]`.
+    pub sun_dir: [f32; 4],
+}
+
+impl PieceShadowUniform {
+    /// Disabled piece shadow uniform (`params[0] = 0.0`).
+    #[must_use]
+    pub const fn off() -> Self {
+        Self { sun_view_proj: [[0.0; 4]; 4], params: [0.0; 4], sun_dir: [0.0; 4] }
+    }
+}
+
+/// Bind group layout for `@group(3)` (`sun_shadow.wgsl` + `clouds_shadow.wgsl` + piece shadow map).
 #[must_use]
 pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1559,6 +1580,32 @@ pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<PieceShadowUniform>() as u64),
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -1576,12 +1623,20 @@ pub struct SunShadowDummy {
     pub cloud_view: wgpu::TextureView,
     /// Zeroed cloud shadow uniform (`params.x == 0`).
     pub cloud_uniform: TrackedBuffer,
+    /// Placeholder `1 × 1` `Depth32Float` piece shadow texture.
+    pub piece_shadow_tex: TrackedTexture,
+    /// View of [`Self::piece_shadow_tex`].
+    pub piece_shadow_view: wgpu::TextureView,
+    /// Comparison sampler for the piece shadow map.
+    pub piece_shadow_cmp: wgpu::Sampler,
+    /// Zeroed piece shadow uniform (`params[0] == 0.0`).
+    pub piece_shadow_uniform: TrackedBuffer,
     /// Bind group bound at `@group(3)` when `sun_shadows` and clouds are off.
     pub bind_group: wgpu::BindGroup,
 }
 
 impl SunShadowDummy {
-    /// Creates the off bind group (`128 + 4` bytes + `1×1` cloud placeholder, zero shadow volume).
+    /// Creates the off bind group (`128 + 4` bytes + `1×1` cloud/piece placeholders, zero shadow volume).
     #[must_use]
     pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
         use wgpu::BufferUsages as U;
@@ -1623,10 +1678,95 @@ impl SunShadowDummy {
             0,
             bytemuck::bytes_of(&crate::clouds::CloudShadowUniform::off()),
         );
-        let bind_group =
-            make_group_with_clouds(&gpu.device, layout, &uniform, &occ, &cloud_view, &cloud_uniform);
-        Self { uniform, occ, cloud_tex, cloud_view, cloud_uniform, bind_group }
+        let piece_shadow_tex = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("piece shadow dummy tex"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let piece_shadow_view = piece_shadow_tex.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let piece_shadow_cmp = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("piece shadow dummy cmp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::GreaterEqual),
+            ..Default::default()
+        });
+        let piece_shadow_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "piece shadow dummy uniform",
+            size_of::<PieceShadowUniform>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        tracked::write_buffer(gpu, &piece_shadow_uniform, 0, bytemuck::bytes_of(&PieceShadowUniform::off()));
+        let bind_group = make_group_with_clouds_and_pieces(
+            &gpu.device,
+            layout,
+            &uniform,
+            &occ,
+            &cloud_view,
+            &cloud_uniform,
+            &piece_shadow_view,
+            &piece_shadow_cmp,
+            &piece_shadow_uniform,
+        );
+        Self {
+            uniform,
+            occ,
+            cloud_tex,
+            cloud_view,
+            cloud_uniform,
+            piece_shadow_tex,
+            piece_shadow_view,
+            piece_shadow_cmp,
+            piece_shadow_uniform,
+            bind_group,
+        }
     }
+}
+
+/// Builds a `@group(3)` bind group pairing sun-shadow buffers, cloud-shadow resources, and piece shadow map.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn make_group_with_clouds_and_pieces(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sun_uniform: &TrackedBuffer,
+    sun_occ: &TrackedBuffer,
+    cloud_view: &wgpu::TextureView,
+    cloud_uniform: &TrackedBuffer,
+    piece_shadow_view: &wgpu::TextureView,
+    piece_shadow_cmp: &wgpu::Sampler,
+    piece_shadow_uniform: &TrackedBuffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sun & cloud & piece shadow"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: sun_uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: sun_occ.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(cloud_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: cloud_uniform.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(piece_shadow_view),
+            },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(piece_shadow_cmp) },
+            wgpu::BindGroupEntry { binding: 6, resource: piece_shadow_uniform.as_entire_binding() },
+        ],
+    })
 }
 
 /// Builds a `@group(3)` bind group pairing sun-shadow buffers with cloud-shadow resources.
@@ -1638,17 +1778,19 @@ pub fn make_group_with_clouds(
     sun_occ: &TrackedBuffer,
     cloud_view: &wgpu::TextureView,
     cloud_uniform: &TrackedBuffer,
+    dummy: &SunShadowDummy,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sun & cloud shadow"),
+    make_group_with_clouds_and_pieces(
+        device,
         layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: sun_uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: sun_occ.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(cloud_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: cloud_uniform.as_entire_binding() },
-        ],
-    })
+        sun_uniform,
+        sun_occ,
+        cloud_view,
+        cloud_uniform,
+        &dummy.piece_shadow_view,
+        &dummy.piece_shadow_cmp,
+        &dummy.piece_shadow_uniform,
+    )
 }
 
 const SUN_SHADOW_PATCH_WGSL: &str = r#"
@@ -1715,6 +1857,7 @@ impl SunShadowGpu {
             &occ_buf,
             &dummy.cloud_view,
             &dummy.cloud_uniform,
+            dummy,
         );
         let patch_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow patch"),

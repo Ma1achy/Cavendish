@@ -150,6 +150,9 @@ fn shade_lit_normal(
     if (w.params.z > 0.5) && sun_shadow_is_on() {
         sun_vis = sun_shadow_visibility(pos, normal, cell_m);
     }
+    if (w.params.z > 0.5) && piece_shadow_is_on() {
+        sun_vis = min(sun_vis, piece_shadow_visibility(pos, normal));
+    }
     var cloud_vis = 1.0;
     if (w.params.z > 0.5) && cloud_shadow_is_on() {
         cloud_vis = cloud_shadow_visibility(pos);
@@ -936,6 +939,21 @@ fn vs_piece(
         (inst_flags & 1u) != 0u,
     );
     return out;
+}
+
+@vertex
+fn vs_piece_shadow(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) colour: vec4<f32>,
+    @location(3) ao: f32,
+    @location(4) inst_pos: vec3<f32>,
+    @location(5) inst_cell_m: f32,
+    @location(6) inst_rot: vec4<f32>,
+    @location(7) inst_flags: u32,
+) -> @builtin(position) vec4<f32> {
+    let world_rel = inst_pos + piece_rotate_quat(inst_rot, position);
+    return w.view_proj * vec4<f32>(world_rel, 1.0);
 }
 
 @fragment
