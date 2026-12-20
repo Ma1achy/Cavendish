@@ -232,6 +232,7 @@ impl Default for HizHistory {
 /// full Hi-Z mip pyramid). Make one per pane and remake it when the pane's size changes.
 #[derive(Debug)]
 pub struct PaneTarget {
+    id: u64,
     size: [u32; 2],
     samples: u32,
     colour: crate::tracked::TrackedTexture,
@@ -339,6 +340,7 @@ impl PaneTarget {
             .then(|| texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[]));
         let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&view));
         Self {
+            id: next_gpu_resource_id(),
             size,
             samples,
             colour_view: colour.create_view(&view),
@@ -362,6 +364,12 @@ impl PaneTarget {
             bind_groups: PaneBindGroupCache::default(),
             colour,
         }
+    }
+
+    /// Unique stable identifier for this pane target within the process.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
     fn ensure_display_route(&self, gpu: &Gpu) {
@@ -782,8 +790,10 @@ pub struct Renderer {
     world_gpu: std::sync::Mutex<crate::world::WorldGpu>,
     /// Persistent instanced voxel-rig cache and GPU quad arena (`TASK-S6-32`).
     rig_gpu: std::sync::Mutex<crate::rig::RigGpu>,
-    /// Persistent indexed GPU mesh cache for clipped polyhedra (`Pieces` Slice 1).
+    /// Persistent indexed GPU mesh cache for clipped polyhedra (`Pieces` Slice 1 & 2).
     pieces_gpu: std::sync::Mutex<crate::pieces::PieceGpu>,
+    /// Lazily allocated directional depth-only sun shadow map for `BodyDraw::Pieces`.
+    piece_shadow_gpu: std::sync::Mutex<Option<crate::pieces::PieceShadowGpu>>,
     /// The beauty look's sky dome state and lazily allocated atmosphere LUTs (`TASK-S21-04`).
     sky_gpu: std::sync::Mutex<crate::sky::SkyGpu>,
     /// C1 clouds configuration and lazily allocated `256 × 256` coverage tile (`TASK-S21-34`).
@@ -995,6 +1005,7 @@ impl Renderer {
             world_gpu: std::sync::Mutex::new(crate::world::WorldGpu::default()),
             rig_gpu: std::sync::Mutex::new(crate::rig::RigGpu::default()),
             pieces_gpu: std::sync::Mutex::new(crate::pieces::PieceGpu::default()),
+            piece_shadow_gpu: std::sync::Mutex::new(None),
             sky_gpu: std::sync::Mutex::new(crate::sky::SkyGpu::default()),
             clouds_gpu: std::sync::Mutex::new(crate::clouds::CloudsGpu::default()),
             hdr_post: std::sync::Mutex::new(None),
@@ -1822,9 +1833,13 @@ impl Renderer {
             let piece_draw = if use_gpu_pieces {
                 let prepared = pieces.prepare(
                     gpu,
+                    target.id(),
+                    frame.world.map(|w| w.world),
                     frame.scene,
                     frame.voxels,
-                    camera.origin,
+                    &camera,
+                    target.size,
+                    frame.view.projection == cav_sim::Projection::Orthographic,
                     frame.view.style,
                     frame.highlight,
                     &frame.view.hidden,
@@ -2056,11 +2071,19 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resident_geometry_gpu_bytes()
     }
 
-    /// Bytes currently allocated for the sun-shadow occupancy volume (`0` until a shaded pane
-    /// enables `sun_shadows`).
+    /// Bytes currently allocated for the sun-shadow occupancy volume and piece sun shadow map
+    /// (`0` until a shaded pane enables `sun_shadows`).
     #[must_use]
     pub fn sun_shadow_bytes(&self) -> u64 {
-        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes()
+        let world_bytes =
+            self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes();
+        let piece_bytes = self
+            .piece_shadow_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::pieces::PieceShadowGpu::allocated_bytes);
+        world_bytes + piece_bytes
     }
 
     /// The beauty look's sky-dome configuration and GPU state ([`crate::sky::SkyGpu`]), for
@@ -2545,6 +2568,28 @@ impl Renderer {
         };
         let piece_batches_len = piece_draw.as_ref().map_or(0, |p| p.batches.len() as u64);
         let piece_bytes_uploaded = piece_draw.as_ref().map_or(0, |p| p.bytes_uploaded);
+        let piece_shadows_on = (look.sun_shadows
+            || (style == DrawStyle::Shaded
+                && world_gpu.sun_shadow_budget.control
+                    == crate::sun_shadow::SunShadowControl::ForceOnDataLook))
+            && piece_draw.as_ref().is_some_and(|p| p.bounds.is_some());
+        let mut piece_shadow_lock = piece_shadows_on
+            .then(|| self.piece_shadow_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut piece_shadow_bytes_uploaded = 0u64;
+        let mut piece_shadow_ran = false;
+        let mut piece_shadow_draws = 0u64;
+        if let (Some(ps_opt), Some(piece)) = (piece_shadow_lock.as_deref_mut(), piece_draw.as_ref())
+            && let Some(bounds) = piece.bounds
+        {
+            let ps = ps_opt.get_or_insert_with(|| {
+                crate::pieces::PieceShadowGpu::new(gpu, &self.world.piece_group0_layout)
+            });
+            let eff_sun_dir = if look.daylight { sun_direction } else { [-0.45, -0.55, 0.70] };
+            piece_shadow_bytes_uploaded = ps.prepare(gpu, bounds, eff_sun_dir);
+            ps.encode_pass(&mut encoder, piece);
+            piece_shadow_ran = true;
+            piece_shadow_draws = piece.batches.len() as u64;
+        }
         let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
             PaneRouteTargets::Display { multisampled, .. } => (
                 multisampled.as_ref().unwrap_or(&target.colour_view),
@@ -2555,10 +2600,18 @@ impl Renderer {
         };
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
-            if let Some(draw) = world_draw {
+            if world_draw.is_some() || piece_draw.is_some() {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
-                world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
+                let sun_shadows_on = world_draw.is_some_and(|d| d.sun_shadows);
+                let piece_shadow_ref = piece_shadow_lock.as_deref().and_then(|opt| opt.as_ref());
+                world_gpu.prepare_group3(
+                    &gpu.device,
+                    world_pipes,
+                    sun_shadows_on,
+                    cloud_shadow_res,
+                    piece_shadow_ref,
+                );
             }
             let (p1_resolve_target, p1_store) = if two_phase_hiz_active {
                 (None, wgpu::StoreOp::Store)
@@ -3014,6 +3067,7 @@ impl Renderer {
             + line_bytes.unwrap_or(0)
             + rig_draw.map_or(0, |r| r.bytes_uploaded)
             + piece_bytes_uploaded
+            + piece_shadow_bytes_uploaded
             + sky_bytes_uploaded
             + clouds_bytes_uploaded
             + haze_bytes_uploaded
@@ -3025,6 +3079,7 @@ impl Renderer {
         let passes = sky_compute_passes
             + clouds_prep_passes
             + u64::from(sun_patch_ran)
+            + u64::from(piece_shadow_ran)
             + u64::from(has_cull)
             + 1
             + scene_phase2_passes
@@ -3050,6 +3105,7 @@ impl Renderer {
             + u64::from(triangle_bytes.is_some())
             + rig_draw.map_or(0, |r| r.batches.len() as u64)
             + piece_batches_len
+            + piece_shadow_draws
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
             + depth_resolve_passes // depth_resolve fullscreen triangle when active
