@@ -1895,6 +1895,12 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
     }
 
+    /// Sets the minimum coarse LOD level (`>= 1`) drawn via smooth Dual Contouring
+    /// (`SurfaceArena`); levels below it draw as blocky `QuadArena` cubes.
+    pub fn set_surface_min_level(&self, level: u8) {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_surface_min_level(level);
+    }
+
     /// Sets or clears an explicit linear-RGB background clear override (disabling the sky dome pass
     /// while `Some`), used by `SKY-1` background-clear invariance tests (`gpu_sky.rs`).
     pub fn set_background_colour(&self, colour: Option<[f32; 3]>) {

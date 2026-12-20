@@ -1168,3 +1168,107 @@ fn i1_real_live_cut_swaps_on_town_reach_m_one_on_children_in_both_directions() {
         "control (I1): old cell-only morph_factor_raw must fail m == 1.0 on real town swaps"
     );
 }
+
+#[test]
+fn l4_surface_builds_finer_skirts_and_pins_at_l3_boundary() {
+    use std::collections::HashSet;
+
+    use cav_core::voxel::coarse::decode_normal;
+    use cav_core::voxel::coarse::mesh::Mesher;
+
+    use super::build_has_finer_set;
+    use crate::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
+
+    let spec = WorldSpec {
+        pitch: 0.25,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![MaterialSpec::plain("stone", 2400.0, "#889098")],
+        pieces: vec![PieceSpec {
+            label: "hills".into(),
+            material: 0,
+            kind: PieceKind::Terrain {
+                lo: [-600.0, -600.0],
+                hi: [600.0, 600.0],
+                bottom: -16.0,
+                level: 4.0,
+                relief: 12.0,
+                wavelength: 160.0,
+                seed: 7,
+            },
+        }],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+        recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
+    };
+    let world = World::new(&spec);
+    let k4 = ChunkKey::new(1, 0, 0);
+    let mut cache = cav_core::voxel::coarse::CoarseCache::new();
+    let mut parents: super::ParentSurfaceCache = std::collections::BTreeMap::new();
+    let mut mesher = Mesher::new();
+    let top_level =
+        crate::world::cut::WorldCut::new(&world).map_or(0, |w| crate::world::cut::CutSource::top_level(&w));
+    let (_cb, sm) = world
+        .build_linked_surface_with_skirts(
+            4,
+            k4,
+            top_level,
+            true,
+            &mut mesher,
+            &mut |lvl, k| world.coarse_brick(lvl, k, &mut cache),
+            &mut |p_lvl, pk, m, fb| {
+                if let Some(cached) = parents.get(&(p_lvl, pk)) {
+                    return Ok(cached.clone());
+                }
+                let built = world
+                    .build_unlinked_surface_with(p_lvl, pk, m, fb)?
+                    .map(|(pb, sm)| (world.parent_error_cells(p_lvl - 1, &pb), std::sync::Arc::new(sm)));
+                parents.insert((p_lvl, pk), built.clone());
+                Ok(built)
+            },
+        )
+        .unwrap()
+        .expect("non-empty L4 surface");
+
+    // Drawn partition where L4 `(1, 0, 0)` faces L3 `(1, oy, oz)` (`x_4 = 0`, octant x=1) on `-X`
+    // and L5 `(1, 0, 0)` (`x_4 = 2..4`) on `+X`.
+    let mut drawn: HashSet<(u8, ChunkKey)> = HashSet::new();
+    drawn.insert((4, k4));
+    for oz in 0..=1 {
+        for oy in 0..=1 {
+            drawn.insert((3, ChunkKey::new(1, oy, oz)));
+        }
+    }
+    drawn.insert((5, ChunkKey::new(1, 0, 0)));
+    let has_finer = build_has_finer_set(&drawn);
+    let (c27, f27, cf, ff) = super::surface_neighbour_masks_at(&drawn, &has_finer, 4, k4, 4);
+    assert_ne!(c27, 0, "L4 facing L5 on +X must mark coarser_27");
+    assert_ne!(f27, 0, "L4 facing L3 on -X must mark finer_27");
+    assert_ne!(cf & (1 << 1), 0, "L4 must mark +X coarse_face");
+    assert_ne!(ff & (1 << 0), 0, "L4 must mark -X finer_face when surface_min_level == 4");
+
+    let no_skirts = sm.active_indices_with_pins(cf, ff, f27, true, false);
+    let with_skirts = sm.active_indices_with_pins(cf, ff, f27, true, true);
+    assert!(
+        with_skirts.len() > no_skirts.len(),
+        "L4 at surface_min_level=4 must emit inward L4->L3 finer skirts (no={}, with={})",
+        no_skirts.len(),
+        with_skirts.len()
+    );
+    let skirt_tris = &with_skirts[no_skirts.len()..];
+    for q in skirt_tris.as_chunks::<6>().0 {
+        for (base_i, skirt_i) in [(q[0], q[1]), (q[3], q[5])] {
+            let vu = sm.vertex_at(base_i);
+            let vsu = sm.vertex_at(skirt_i);
+            let n = decode_normal(vu.normal).unwrap_or([0.0, 0.0, 1.0]);
+            let dot_n: f64 =
+                (0..3).map(|a| (f64::from(vsu.position[a]) - f64::from(vu.position[a])) * n[a]).sum();
+            assert!(dot_n < 0.0, "L4->L3 skirt vertex poked into air (dot_n = {dot_n})");
+        }
+    }
+}

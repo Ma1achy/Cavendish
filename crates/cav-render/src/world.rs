@@ -112,6 +112,18 @@ mod mesher;
 
 /// The most chunk meshes on the GPU at once.
 pub const MAX_CHUNK_SLOTS: usize = 16_384;
+/// Default minimum coarse LOD level (`L4+`) rendered via smooth Dual Contouring (`SurfaceArena`);
+/// finer levels (`L0..L3`) render as crisp greedy-meshed voxel cubes (`QuadArena`).
+pub const DEFAULT_SURFACE_MIN_LEVEL: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceMinLevel(u8);
+
+impl Default for SurfaceMinLevel {
+    fn default() -> Self {
+        Self(DEFAULT_SURFACE_MIN_LEVEL)
+    }
+}
 /// The most coarse LOD bricks (`level >= 1`) on the GPU at once.
 pub const MAX_BRICK_SLOTS: usize = 16_384;
 /// Total GPU slot capacity across level-0 chunks (`0..MAX_CHUNK_SLOTS`) and coarse bricks
@@ -3875,6 +3887,9 @@ pub struct WorldGpu {
     pub disable_coarse_stitches: bool,
     /// True to omit matter-clamped inward `L1 -> L0` transition skirts (`LT-6` GPU hole control).
     pub disable_finer_skirts: bool,
+    /// Minimum coarse LOD level (`>= 1`) drawn via smooth Dual Contouring (`SurfaceArena`);
+    /// levels below it draw via blocky greedy-meshed cubes (`QuadArena`).
+    surface_min_level: SurfaceMinLevel,
     /// True to force `morph_scale = 0.0` so interior vertices snap at level swaps without CDLOD
     /// geomorph (`gpu_ring_seams_are_hidden` control).
     pub disable_geomorph: bool,
@@ -4550,6 +4565,24 @@ impl WorldGpu {
         self.handovers.values().any(|p| p.handover.contains(node))
     }
 
+    /// Minimum coarse LOD level (`>= 1`) rendered via smooth Dual Contouring (`SurfaceArena`).
+    #[must_use]
+    pub const fn surface_min_level(&self) -> u8 {
+        self.surface_min_level.0
+    }
+
+    /// Sets the minimum coarse LOD level (`>= 1`) rendered via smooth Dual Contouring
+    /// (`SurfaceArena`). Levels below it render as crisp blocky `QuadArena` cubes when `frame.bricks`
+    /// provides them.
+    pub fn set_surface_min_level(&mut self, level: u8) {
+        self.surface_min_level = SurfaceMinLevel(level.max(1));
+    }
+
+    fn use_surface_for(&self, frame: &WorldFrame, key: &(u8, ChunkKey)) -> bool {
+        frame.surfaces.contains_key(key)
+            && (key.0 >= self.surface_min_level.0 || !frame.bricks.contains_key(key))
+    }
+
     /// Whether octree node `node` (`(level, key)`) is ready to draw on the GPU for `frame`:
     /// verified empty by streaming (`frame.empty`), or meshed and uploaded into [`QuadArena`] /
     /// `SurfaceArena` (or per-chunk vertex/index buffers under [`Self::per_chunk_draw`], or
@@ -4821,6 +4854,7 @@ impl WorldGpu {
             force_face_morph_zero: self.force_face_morph_zero,
             disable_coarse_stitches: self.disable_coarse_stitches,
             disable_finer_skirts: self.disable_finer_skirts,
+            surface_min_level: self.surface_min_level,
             disable_geomorph: self.disable_geomorph,
             fixed_morph: self.fixed_morph,
             morph_scale_override: self.morph_scale_override,
@@ -5273,7 +5307,7 @@ impl WorldGpu {
         };
         let per_chunk = self.per_chunk_draw;
         let stitches_on = !self.disable_coarse_stitches;
-        let skirts_on = !self.disable_finer_skirts && key.0 == 1;
+        let skirts_on = !self.disable_finer_skirts && key.0 == self.surface_min_level.0;
         let want_key = (coarse_face, finer_face, finer_27, stitches_on, skirts_on, per_chunk);
         let up_to_date = self.surfaces.get(&key).is_some_and(|gs| {
             gs.count != u32::MAX
@@ -5520,7 +5554,7 @@ impl WorldGpu {
             .surfaces
             .keys()
             .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !frame.surfaces.contains_key(item))
+            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
             .collect();
         for item in evict_surfaces {
             self.drop_surface(item);
@@ -5530,7 +5564,7 @@ impl WorldGpu {
             .keys()
             .copied()
             .filter(|item| {
-                frame.surfaces.contains_key(item)
+                self.use_surface_for(frame, item)
                     || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
             })
             .collect();
@@ -5814,7 +5848,8 @@ impl WorldGpu {
         let mut far_keys: Vec<(u8, ChunkKey)> = frame
             .surfaces
             .keys()
-            .chain(frame.bricks.keys().filter(|k| !frame.surfaces.contains_key(*k)))
+            .filter(|k| self.use_surface_for(frame, k))
+            .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
             .copied()
             .filter(|(level, _)| *level > 0)
             .collect();
@@ -5826,7 +5861,9 @@ impl WorldGpu {
         far_keys.dedup();
 
         for &key in &far_keys {
-            if let Some(surface) = frame.surfaces.get(&key) {
+            if self.use_surface_for(frame, &key)
+                && let Some(surface) = frame.surfaces.get(&key)
+            {
                 if self.bricks.contains_key(&key) {
                     self.drop_brick(key);
                 }
@@ -5903,7 +5940,7 @@ impl WorldGpu {
         let skirts_off = self.disable_finer_skirts;
         for &key in &far_keys {
             if let Some(gs) = self.surfaces.get(&key) {
-                let skirts_on = !skirts_off && key.0 == 1;
+                let skirts_on = !skirts_off && key.0 == self.surface_min_level.0;
                 let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
                 let buffers_ready = gs.count == 0
                     || if per_chunk {
@@ -6071,7 +6108,13 @@ impl WorldGpu {
         let drawn_coarse_vec: Vec<(u8, ChunkKey)> = drawn_coarse.iter().copied().collect();
         for key in drawn_coarse_vec {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn_set, &has_finer_set, key.0, key.1);
+                let (c27, f27, cf, ff) = surface_neighbour_masks(
+                    &drawn_set,
+                    &has_finer_set,
+                    key.0,
+                    key.1,
+                    self.surface_min_level.0,
+                );
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
             } else {
@@ -6119,7 +6162,7 @@ impl WorldGpu {
             .surfaces
             .keys()
             .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !frame.surfaces.contains_key(item))
+            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
             .collect();
         for item in post_evict_surfaces {
             self.drop_surface(item);
@@ -6128,7 +6171,10 @@ impl WorldGpu {
             .bricks
             .keys()
             .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+            .filter(|item| {
+                self.use_surface_for(frame, item)
+                    || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+            })
             .collect();
         for item in post_evict_bricks {
             self.drop_brick(item);
@@ -7029,7 +7075,8 @@ impl WorldGpu {
         let mut far: Vec<(u8, ChunkKey)> = frame
             .surfaces
             .keys()
-            .chain(frame.bricks.keys().filter(|k| !frame.surfaces.contains_key(*k)))
+            .filter(|k| self.use_surface_for(frame, k))
+            .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
             .copied()
             .filter(|&(level, key)| level > 0 && selected(level, key))
             .collect();
@@ -7055,7 +7102,7 @@ impl WorldGpu {
             .surfaces
             .keys()
             .copied()
-            .filter(|k| !self.any_handover_contains(*k) && !frame.surfaces.contains_key(k))
+            .filter(|k| !self.any_handover_contains(*k) && !self.use_surface_for(frame, k))
             .collect();
         for key in gone_surfaces {
             self.drop_surface(key);
@@ -7065,7 +7112,7 @@ impl WorldGpu {
             .keys()
             .copied()
             .filter(|k| {
-                frame.surfaces.contains_key(k)
+                self.use_surface_for(frame, k)
                     || (!self.any_handover_contains(*k) && !frame.bricks.contains_key(k))
             })
             .collect();
@@ -7602,7 +7649,7 @@ impl WorldGpu {
             .copied()
             .collect();
         for &key in &far {
-            let is_surface = frame.surfaces.contains_key(&key);
+            let is_surface = self.use_surface_for(frame, &key);
             if is_surface {
                 if self.bricks.contains_key(&key) {
                     self.drop_brick(key);
@@ -7629,7 +7676,7 @@ impl WorldGpu {
                 ));
                 break;
             };
-            if let Some(surface) = frame.surfaces.get(&key) {
+            if is_surface && let Some(surface) = frame.surfaces.get(&key) {
                 self.surfaces.insert(
                     key,
                     GpuSurface {
@@ -7760,8 +7807,13 @@ impl WorldGpu {
         let mut coarse_sway_bytes = Vec::new();
         for &key in &order {
             if self.surfaces.contains_key(&key) {
-                let (c27, f27, cf, ff) =
-                    surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1);
+                let (c27, f27, cf, ff) = surface_neighbour_masks(
+                    &partition_set,
+                    &has_finer_set,
+                    key.0,
+                    key.1,
+                    self.surface_min_level.0,
+                );
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
                 continue;
@@ -8659,8 +8711,15 @@ fn surface_neighbour_masks(
     has_finer_set: &HashSet<(u8, ChunkKey)>,
     level: u8,
     key: ChunkKey,
+    surface_min_level: u8,
 ) -> (u32, u32, u8, u8) {
-    cav_sim::world::coarse::surface_neighbour_masks(drawn_set, has_finer_set, level, key)
+    cav_sim::world::coarse::surface_neighbour_masks_at(
+        drawn_set,
+        has_finer_set,
+        level,
+        key,
+        surface_min_level,
+    )
 }
 
 impl Persistent {
@@ -11170,7 +11229,7 @@ mod tests {
         let drawn: HashSet<(u8, ChunkKey)> =
             [(1, k(0, 0, 0)), (2, k(-1, 0, 0)), (0, k(2, 0, 0))].into_iter().collect();
         let has_finer = build_has_finer_set(&drawn);
-        let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn, &has_finer, 1, k(0, 0, 0));
+        let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn, &has_finer, 1, k(0, 0, 0), 1);
         let std_drawn: std::collections::HashSet<(u8, ChunkKey)> = drawn.iter().copied().collect();
         let std_finer = cav_sim::world::coarse::build_has_finer_set(&std_drawn);
         assert_eq!(
@@ -11190,7 +11249,7 @@ mod tests {
         // Control: at L2 facing smooth L1 (`nl == 1`), `finer_27` marks `+X` while `finer_face` (L1->L0 skirts) stays 0.
         let drawn_l2: HashSet<(u8, ChunkKey)> = [(2, k(0, 0, 0)), (1, k(2, 0, 0))].into_iter().collect();
         let has_finer_l2 = build_has_finer_set(&drawn_l2);
-        let (_, f27_l2, _, ff_l2) = surface_neighbour_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0));
+        let (_, f27_l2, _, ff_l2) = surface_neighbour_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0), 1);
         assert_ne!(f27_l2 & neighbour_27_bit([1, 0, 0]), 0);
         assert_eq!(ff_l2, 0, "L2 facing smooth L1 must not activate L1->L0 finer_skirts");
 
@@ -12316,5 +12375,44 @@ mod tests {
                 "level {k} must finish draining in complete mode"
             );
         }
+    }
+
+    #[test]
+    fn default_surface_min_level_routes_mid_lods_to_quads_and_far_lods_to_surfaces() {
+        let mut world_gpu = WorldGpu::default();
+        assert_eq!(world_gpu.surface_min_level(), DEFAULT_SURFACE_MIN_LEVEL);
+        assert_eq!(world_gpu.surface_min_level(), 4);
+
+        let mut frame = WorldFrame::default();
+        let k0 = ChunkKey::new(0, 0, 0);
+        let brick = Arc::new(Brick::empty(1, k0));
+        for lvl in 1..=5u8 {
+            frame.bricks.insert((lvl, k0), Arc::new(Brick::empty(lvl, k0)));
+            let empty_cb = cav_core::voxel::coarse::CoarseBrick::empty(lvl, k0);
+            let empty_sm = cav_core::voxel::coarse::mesh::surface_mesh(
+                &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&empty_cb),
+                &[],
+            );
+            frame.surfaces.insert((lvl, k0), Arc::new(empty_sm));
+        }
+        // Under default surface_min_level = 4, L1..L3 route to QuadArena (bricks) while L4..L5 route
+        // to SurfaceArena (surfaces).
+        for lvl in 1..=3u8 {
+            assert!(!world_gpu.use_surface_for(&frame, &(lvl, k0)), "L{lvl} must route to QuadArena");
+        }
+        for lvl in 4..=5u8 {
+            assert!(world_gpu.use_surface_for(&frame, &(lvl, k0)), "L{lvl} must route to SurfaceArena");
+        }
+        // Manual surface-only frames (no `frame.bricks` entry) still render via SurfaceArena.
+        frame.bricks.remove(&(2, k0));
+        assert!(world_gpu.use_surface_for(&frame, &(2, k0)));
+        frame.bricks.insert((2, k0), brick);
+
+        // Switching `set_surface_min_level(1)` routes L1+ to SurfaceArena and preserves across world reset.
+        world_gpu.set_surface_min_level(1);
+        assert_eq!(world_gpu.surface_min_level(), 1);
+        assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
+        world_gpu.reset_for_world(42);
+        assert_eq!(world_gpu.surface_min_level(), 1);
     }
 }

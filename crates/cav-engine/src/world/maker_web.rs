@@ -18,6 +18,8 @@ pub(super) struct Maker {
     pub hash: u64,
     /// Whether coarse levels build linked smooth `SurfaceMesh`es.
     pub use_cut: bool,
+    /// Minimum coarse LOD level that builds smooth Dual Contouring `SurfaceMesh`es.
+    pub surface_min_level: u8,
     /// How many threads it would have.
     pub threads: usize,
     /// Never anything.
@@ -29,12 +31,13 @@ impl Maker {
     pub fn new(
         hash: u64,
         use_cut: bool,
+        surface_min_level: u8,
         _world: Arc<World>,
         _cache: Option<Arc<std::sync::Mutex<Cache>>>,
         _coarse_memo: Arc<SharedCoarseMemo>,
         threads: usize,
     ) -> Self {
-        Self { hash, use_cut, threads, in_flight: HashSet::new() }
+        Self { hash, use_cut, surface_min_level, threads, in_flight: HashSet::new() }
     }
 
     /// Does nothing.

@@ -35,9 +35,8 @@
 //!   not above it. Added for the review: the minimiser of a quadric moved up two levels from the
 //!   `+z` octant sits on the surface within 0.15 cell (a flipped offset puts it 16 cells away),
 //!   and a full cell's plane is on the face it shows.
-//! - **Mass-majority material** (added for the review): a cell holding 75 % by volume of a
-//!   light material and 25 % of a dense one takes the dense one (it holds more mass). Control: the
-//!   volume-majority is the other.
+//! - **Volume-majority material**: a cell holding 75 % by volume of a light material and 25 % of
+//!   a dense one takes the larger-volume one visually, while keeping `mass` exact for gravity.
 //! - **`E.appearance`** (added for the review): at an interface of two colours it is the child
 //!   cell's side; over one material it is 0. Control: one never equals the other.
 //! - **An edit under a sampled brick** (`cav-sim`'s tests): the sampled brick's mass changes by
@@ -664,11 +663,11 @@ fn two_slabs(left: u8, right: u8, level: u8, densities: &[f64]) -> Arc<CoarseBri
 }
 
 #[test]
-fn the_material_is_the_one_holding_the_mass_not_the_volume() {
-    // Level 2 (0.4 m cells): the cell [3.2, 3.6) holds 0.1 m of material 0 and 0.3 m of material
-    // 1 along x... so make the *left* the heavy one: left (0.1 m of it in the cell) density 4000,
-    // right (0.3 m) density 800. Volume says material 1 (75 %), mass says material 0 (500 against
-    // 600 → right is heavier; so flip: left 4000 × 0.1 = 400, right 800 × 0.3 = 240).
+fn the_material_is_the_one_holding_the_volume_not_the_mass() {
+    // Level 2 (0.4 m cells): the cell [3.2, 3.6) holds 0.1 m of material 0 (25 % volume) and 0.3 m
+    // of material 1 (75 % volume). Even when material 0 is 5x denser (4000 vs 800, so material 0
+    // holds more mass: 400 vs 240), visual `material` picks the volume majority (material 1) while
+    // `mass` stays exact (m0.1 + m1.1).
     let heavy_left = [4000.0, 800.0];
     let b = two_slabs(0, 1, 2, &heavy_left);
     let cell = index([8, 4, 2]); // x 3.2..3.6, top surface at z 1.03 is in cell z = 2 (0.8..1.2)
@@ -677,11 +676,46 @@ fn the_material_is_the_one_holding_the_mass_not_the_volume() {
     let (m0, m1) = (parts.iter().find(|p| p.0 == 0).unwrap(), parts.iter().find(|p| p.0 == 1).unwrap());
     assert!(m1.2 > m0.2, "material 1 holds more volume ({} against {})", m1.2, m0.2);
     assert!(m0.1 > m1.1, "material 0 holds more mass ({} against {})", m0.1, m1.1);
-    assert_eq!(b.material[cell], 0, "the cell takes the heavier material, not the larger");
-    // Control: the other way round (the light one on the left) takes material 1, so the result
-    // follows the mass and is not a constant.
-    let b = two_slabs(0, 1, 2, &[800.0, 4000.0]);
-    assert_eq!(b.material[cell], 1);
+    assert_eq!(b.material[cell], 1, "the cell takes the larger-volume material, not the heavier");
+    assert!(
+        (b.mass[cell] - (m0.1 + m1.1)).abs() <= 1e-12,
+        "exact physics mass must be preserved ({} vs {})",
+        b.mass[cell],
+        m0.1 + m1.1
+    );
+    // Swapping densities keeps volume majority on material 1 while flipping the cell's mass sum.
+    let b_swapped = two_slabs(0, 1, 2, &[800.0, 4000.0]);
+    assert_eq!(b_swapped.material[cell], 1);
+    assert!(b_swapped.mass[cell] > b.mass[cell]);
+}
+
+#[test]
+fn volume_majority_material_picks_foliage_over_denser_bark_with_exact_mass() {
+    // 12.5 % wood bark (640 kg/m³) + 87.5 % light foliage (12 kg/m³) in an L1 coarse cell:
+    // wood outweighs foliage ~7.6:1 by mass (0.640 kg vs 0.084 kg), yet foliage occupies 7x the
+    // volume and must win visual `CoarseBrick::material` and `Brick::cells`, while
+    // `CoarseBrick::mass` stays exact for gravity.
+    let g = grid(0.1, 1);
+    let bark = cuboid([0.0, 0.0, 0.0], [0.1, 0.1, 0.1]);
+    let foliage = cuboid([0.0, 0.0, 0.0], [0.2, 0.2, 0.2]);
+    let densities = [640.0, 12.0];
+    let pieces = [Piece { solid: &bark, material: 0 }, Piece { solid: &foliage, material: 1 }];
+    let src = PieceSource { pieces: &pieces, grid: g, densities: &densities, colours: &COLOURS };
+    let brick = make(&src, 1, ChunkKey::new(0, 0, 0), &mut CoarseCache::new()).unwrap();
+    let cell = index([0, 0, 0]);
+    assert_eq!(brick.material[cell], 1, "foliage (87.5% vol) must beat denser bark (12.5% vol, 640 kg/m³)");
+    let expected_mass = 0.001 * 640.0 + 7.0 * 0.001 * 12.0;
+    assert!(
+        (brick.mass[cell] - expected_mass).abs() <= 1e-12,
+        "physics mass must remain exact ({} vs {expected_mass})",
+        brick.mass[cell]
+    );
+    let visual = brick.to_brick().expect("occupied brick");
+    assert_eq!(
+        visual.effective_cells().materials()[cell],
+        1 + 1,
+        "Brick::cells per-cell material must also carry foliage (1 + 1)"
+    );
 }
 
 #[test]

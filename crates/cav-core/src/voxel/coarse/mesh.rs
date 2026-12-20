@@ -543,7 +543,11 @@ impl SurfaceMesh {
                 }
             }
         }
-        let corner_l0 = if with_skirts && self.level == 1 && coarse_face_mask != 0 && finer_27_mask != 0 {
+        let corner_l0 = if with_skirts
+            && !self.finer_skirts.iter().all(Vec::is_empty)
+            && coarse_face_mask != 0
+            && finer_27_mask != 0
+        {
             self.active_corner_l0_edges(coarse_face_mask, finer_27_mask)
         } else {
             Vec::new()
@@ -1623,7 +1627,7 @@ impl SurfaceMesh {
 
     fn active_corner_l0_edges(&self, coarse_face_mask: u8, l0_finer_27_mask: u32) -> Vec<(u32, u32, u8)> {
         let mut out = Vec::new();
-        if self.level != 1 || coarse_face_mask == 0 || l0_finer_27_mask == 0 {
+        if self.finer_skirts.iter().all(Vec::is_empty) || coarse_face_mask == 0 || l0_finer_27_mask == 0 {
             return out;
         }
         const AROUND_6: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
@@ -3129,7 +3133,7 @@ impl Mesher {
                 }
             }
         }
-        // The mass-majority material of the inside corners.
+        // The volume-majority material of the inside corners (ties: mass, then lower index).
         let mut tally = [(0u8, 0.0f32, 0.0f32); 8];
         let mut kinds = 0;
         for c in 0..8 {
@@ -3161,7 +3165,7 @@ impl Mesher {
         let best = tally[..kinds]
             .iter()
             .fold(None::<&(u8, f32, f32)>, |b, t| match b {
-                Some(x) if (x.1, x.2) > (t.1, t.2) || ((x.1, x.2) == (t.1, t.2) && x.0 <= t.0) => Some(x),
+                Some(x) if (x.2, x.1) > (t.2, t.1) || ((x.2, x.1) == (t.2, t.1) && x.0 <= t.0) => Some(x),
                 _ => Some(t),
             })
             .map_or(0, |t| t.0);
