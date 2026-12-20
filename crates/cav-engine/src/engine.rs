@@ -1763,7 +1763,7 @@ impl Engine {
             Query::View(pane) => self
                 .views
                 .get(*pane)
-                .map(|v| Reply::View(v.clone()))
+                .map(|v| Reply::View(Box::new(v.clone())))
                 .ok_or_else(|| format!("there is no pane {}; panes are 1 to {MAX_PANES}", pane + 1)),
             Query::Journal if !self.journal_whole => Err(format!(
                 "the journal stopped recording at {} KiB: it is not the whole session and is not offered as \

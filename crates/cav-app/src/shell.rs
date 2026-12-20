@@ -1788,8 +1788,9 @@ impl Shell {
                 Some("inspector") => self.right_tab = crate::outliner::RightTab::Inspector,
                 Some("readings") => self.right_tab = crate::outliner::RightTab::Readings,
                 Some("probe") => self.right_tab = crate::outliner::RightTab::Probe,
+                Some("sky") => self.right_tab = crate::outliner::RightTab::Sky,
                 _ => {
-                    let why = "`tab <inspector|readings|probe>`".to_owned();
+                    let why = "`tab <inspector|readings|probe|sky>`".to_owned();
                     self.engine.note(Level::Error, Subsystem::App, why.clone());
                     return Err(why);
                 }

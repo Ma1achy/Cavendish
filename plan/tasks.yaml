@@ -1571,6 +1571,7 @@
 - id: TASK-S21-41
   milestone: S21
   title: "The sky panel and the record (atmosphere.md section 10): SkySpec in the look (time, date, site, weather, cloud rung, sun_glare, white balance), its schema and panel, presets, screenshots at six times and four weathers, the validation cases added to the report, docs/ARCHITECTURE.md and a docs/extending recipe for a new weather. Pass: every field round-trips through RON and the schema, the data look refuses all of it with a named error, the validation report regenerates against the previous tag with the new cases, a newcomer can add a weather from the recipe alone (the reviewer tries it). After S21-26 to S21-40"
+  status: done
 - id: TASK-S25-65
   milestone: S25
   title: "Sway no-pop fixtures (sway.md section 4.6, lod-transitions section 10): the swaying tree and the flag as LT scenes whose sway is a pure function of rest position and time, LT swap error with sway <= (1+L) times the rest error, no pop and no flicker measured over a gust, picking and collision at rest geometry; pass: the 600-frame hash has no frame-to-frame jump over the 1 px rule's threshold at any LOD swap; controls: per-leaf random-phase flutter (L = 1.14, 1+L = 2.14) breaks the (1+L) bound, a sway field that depends on the level index pops"

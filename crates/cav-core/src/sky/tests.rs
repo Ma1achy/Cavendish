@@ -930,3 +930,39 @@ fn mw1_mw2_mw3_mw4_milky_way_map_calibration_orientation_and_controls() {
         bulge_lum / pole_lum
     );
 }
+
+cav_validate::case! {
+    test: validation_sky_clock_sun_vs_astropy,
+    name: "sky.sun_ephemeris_vs_astropy",
+    subsystem: "sky",
+    slice: "S21",
+    reference: Script,
+    against: "hourly astropy 2026 solar direction over Beecroft Observatory (max angular separation)",
+    unit: Radians,
+    tolerance: 4e-4,
+    measure: cav_validate::Measured::Error(sun_worst(Terms::ALL).to_radians()),
+}
+
+cav_validate::case! {
+    test: validation_sky_clock_moon_vs_astropy,
+    name: "sky.moon_ephemeris_vs_astropy",
+    subsystem: "sky",
+    slice: "S21",
+    reference: Script,
+    against: "hourly astropy 2026 topocentric lunar direction over Beecroft Observatory (max angular separation)",
+    unit: Radians,
+    tolerance: 2e-3,
+    measure: cav_validate::Measured::Error(moon_worst(Terms::ALL, false).to_radians()),
+}
+
+cav_validate::case! {
+    test: validation_sky_clock_moon_fraction_vs_astropy,
+    name: "sky.moon_illuminated_fraction_vs_astropy",
+    subsystem: "sky",
+    slice: "S21",
+    reference: Script,
+    against: "hourly astropy 2026 lunar illuminated fraction (max absolute residual)",
+    unit: Relative,
+    tolerance: 0.01,
+    measure: cav_validate::Measured::Error(fraction_worst(0.0)),
+}
