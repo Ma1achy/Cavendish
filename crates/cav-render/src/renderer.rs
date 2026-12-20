@@ -1007,6 +1007,7 @@ impl Renderer {
             sky_disc_splat: crate::sky::SkyDiscSplatPipelines::new(
                 gpu,
                 self.sky.layout(),
+                self.sky.milky_way_layout(),
                 self.samples,
                 self.depth_format,
             ),
@@ -1557,6 +1558,7 @@ impl Renderer {
                 sg.sky.moon.enabled = false;
             }
             sg.sky.stars.enabled = true;
+            sg.sky.milky_way.enabled = true;
         } else {
             world.set_pre_exposure(1.0);
             let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2579,10 +2581,14 @@ impl Renderer {
                             return None;
                         }
                         let sky_bg = sg.active_bind_group()?;
+                        let mw_bg = sg
+                            .milky_way_bind_group()
+                            .unwrap_or_else(|| state.sky.milky_way_dummy_bind_group());
                         Some(crate::sky::HdrSkyDiscSplatContext {
                             pipelines: &state.sky_disc_splat,
                             state: &mut state.sky_disc_splat_state,
                             sky_bind_group: sky_bg,
+                            milky_way_bind_group: mw_bg,
                             resolved_depth_view: &target.resolved_depth_view,
                             hdr_depth_view: &target.depth,
                         })

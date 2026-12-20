@@ -1396,6 +1396,7 @@ impl HdrPipelines {
                         encoder,
                         ctx.state,
                         ctx.sky_bind_group,
+                        ctx.milky_way_bind_group,
                         ctx.resolved_depth_view,
                         resolved_view,
                         &targets.scene_view,
