@@ -24,7 +24,10 @@ use std::rc::Rc;
 use cav_core::time::Time;
 use cav_core::voxel::world::{ChunkKey, WorldGrid};
 use cav_sim::SceneSpec;
-use cav_sim::read::{self, Contribution, Phases, ReadingAt, SourceId, TowerLedger, Warning, WorldLedger};
+use cav_sim::read::{
+    self, Contribution, Phases, ReadingAt, SourceId, SwayLedger, TowerLedger, TowerSwayLedger, Warning,
+    WorldLedger,
+};
 use cav_sim::world::inner::InnerKey;
 use cav_sim::world::lod_view::{ReadView, TowerCut};
 use cav_sim::world::octree::NodeKey;
@@ -185,9 +188,11 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                     out.floats(&contribution.gradiometer);
                     out.float(contribution.estimate);
                     out.floats(&contribution.estimates);
+                    out.floats(&contribution.non_sway_estimates);
                     out.byte(u8::from(contribution.settled));
                     out.maybe(contribution.truncated);
                     out.world(contribution.world.as_ref());
+                    out.sway(contribution.sway.as_ref());
                     out.warnings(&contribution.warnings);
                     out.view(contribution.view.as_deref());
                 }
@@ -208,6 +213,7 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                     out.byte(u8::from(reading.settled));
                     out.maybe(reading.truncated);
                     out.world(reading.world.as_ref());
+                    out.sway(reading.sway.as_ref());
                     out.warnings(&reading.warnings);
                 }
                 None => out.byte(NOTHING),
@@ -242,9 +248,11 @@ pub fn answer(bytes: &[u8]) -> Result<Answer, String> {
             gradiometer: reader.floats()?,
             estimate: reader.float()?,
             estimates: reader.floats()?,
+            non_sway_estimates: reader.floats()?,
             settled: reader.byte()? != 0,
             truncated: reader.maybe()?,
             world: reader.world()?,
+            sway: reader.sway()?,
             warnings: reader.warnings()?,
             view: reader.view()?.map(std::sync::Arc::new),
         }),
@@ -265,6 +273,7 @@ pub fn answer(bytes: &[u8]) -> Result<Answer, String> {
                 settled: reader.byte()? != 0,
                 truncated: reader.maybe()?,
                 world: reader.world()?,
+                sway: reader.sway()?,
                 warnings: reader.warnings()?,
             })
         }
@@ -340,6 +349,18 @@ impl Writer {
             self.count(tower.near);
             self.float(tower.audit);
             self.byte(u8::from(tower.settled));
+        }
+    }
+
+    fn sway(&mut self, sway: Option<&SwayLedger>) {
+        self.byte(u8::from(sway.is_some()));
+        let Some(sway) = sway else { return };
+        self.float(sway.tolerance);
+        self.count(sway.towers.len());
+        for tower in &sway.towers {
+            self.float(tower.ledger);
+            self.count(tower.visual_objects);
+            self.count(tower.physical_objects);
         }
     }
 
@@ -497,6 +518,28 @@ impl Reader<'_> {
             });
         }
         Ok(Some(WorldLedger { tolerance, towers }))
+    }
+
+    fn sway(&mut self) -> Result<Option<SwayLedger>, String> {
+        match self.byte()? {
+            0 => return Ok(None),
+            1 => {}
+            other => return Err(format!("a flag of {other}")),
+        }
+        let tolerance = self.float()?;
+        let count = self.count()?;
+        // Each tower takes 24 bytes (f64 + 2 * u64).
+        if count > (self.bytes.len() - self.at) / 24 {
+            return Err("an answer cut short".into());
+        }
+        let mut towers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ledger = self.float()?;
+            let visual_objects = self.count()?;
+            let physical_objects = self.count()?;
+            towers.push(TowerSwayLedger { ledger, visual_objects, physical_objects });
+        }
+        Ok(Some(SwayLedger { tolerance, towers }))
     }
 
     fn key(&mut self) -> Result<(u8, ChunkKey), String> {

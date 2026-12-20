@@ -15,6 +15,7 @@ use cav_core::voxel::kernel::{MAX_KERNEL_WORK, TreeBody};
 
 use crate::exact::{ExactBody, ExactBound};
 use crate::shape::Representation;
+pub use crate::sway_ledger::{SwayLedger, TowerSwayLedger};
 use crate::world::store::WorldStore;
 
 use crate::SourceChannel;
@@ -731,8 +732,13 @@ pub struct Contribution {
     pub gradiometer: Vec<f64>,
     /// The largest quadrature estimate of any shot, radians.
     pub estimate: f64,
-    /// The same for each tower on its own, radians, in the towers' order.
+    /// The same for each tower on its own, radians, in the towers' order (includes any unread
+    /// visual-sway ledger bound for this source).
     pub estimates: Vec<f64>,
+    /// Per-tower non-sway quadrature/world error estimate before adding `sway` (`estimates[at] =
+    /// non_sway_estimates[at] + sway[at]`), so [`Signal::add_in`] combines sources without
+    /// floating-point subtraction.
+    pub non_sway_estimates: Vec<f64>,
     /// Whether every shot's read settled to the tolerance and read all of the source's matter.
     /// When false, `estimate` is not a bound on the error: it is how far the worst read was from
     /// settling, or (with [`Self::truncated`]) the quadrature's error on part of the matter only.
@@ -746,6 +752,9 @@ pub struct Contribution {
     /// For the world: how its walks read it at each tower. `None` for every other source, and for
     /// a world that was not read.
     pub world: Option<WorldLedger>,
+    /// For a swaying object (`TASK-S6-35`): each tower's unread visual-sway bound and rung counts.
+    /// `None` when this source has no swaying objects.
+    pub sway: Option<SwayLedger>,
     /// What a person should know about this source's readings.
     pub warnings: Vec<Warning>,
     /// For the world: the octree's nodes and each tower's cut, for the views that draw them
@@ -764,6 +773,7 @@ impl Contribution {
                     .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
                     .sum::<usize>()
         });
+        let sway_bytes = self.sway.as_ref().map_or(0, |s| s.towers.capacity() * size_of::<TowerSwayLedger>());
         let view_bytes = self
             .view
             .as_ref()
@@ -771,9 +781,11 @@ impl Contribution {
         (self.lower.capacity()
             + self.upper.capacity()
             + self.gradiometer.capacity()
-            + self.estimates.capacity())
+            + self.estimates.capacity()
+            + self.non_sway_estimates.capacity())
             * size_of::<f64>()
             + world_bytes
+            + sway_bytes
             + self.warnings.capacity() * size_of::<Warning>()
             + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
             + view_bytes
@@ -1116,9 +1128,11 @@ fn contribution_with(
         gradiometer: Vec::with_capacity(count),
         estimate: 0.0,
         estimates: vec![0.0; towers.len()],
+        non_sway_estimates: vec![0.0; towers.len()],
         settled: true,
         truncated: None,
         world: None,
+        sway: None,
         view: None,
         warnings: Vec::new(),
     };
@@ -1176,8 +1190,9 @@ fn contribution_with(
             let body = mass_with(spec, n, poses.clone());
             let label = &spec.bodies[n].label;
             // A body made of voxels: its tree, built here and dropped with the contribution.
-            let voxels = match voxel_body(spec, n, &readers, &poses) {
-                Ok(voxels) => voxels,
+            let (voxels, sway_ledger) = match voxel_body(spec, n, &readers, &poses) {
+                Ok(Some((voxels, sway))) => (Some(voxels), sway),
+                Ok(None) => (None, None),
                 Err(why) => {
                     for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
                         channel.resize(count, 0.0);
@@ -1346,6 +1361,7 @@ fn contribution_with(
                 for (_, found) in results.iter().filter(|(index, _)| meta[*index] == at) {
                     out.estimate = out.estimate.max(found.estimate);
                     out.estimates[at] = out.estimates[at].max(found.estimate);
+                    out.non_sway_estimates[at] = out.non_sway_estimates[at].max(found.estimate);
                     inside = inside.or(found.inside);
                     unsettled = unsettled.or(found.unsettled);
                 }
@@ -1397,6 +1413,17 @@ fn contribution_with(
                     ));
                 }
             }
+            if let Some(sway) = sway_ledger {
+                for (at, est) in out.estimates.iter_mut().enumerate() {
+                    if let Some(t) = sway.towers.get(at)
+                        && t.ledger > 0.0
+                    {
+                        *est += t.ledger;
+                        out.estimate = out.estimate.max(*est);
+                    }
+                }
+                out.sway = Some(sway);
+            }
         }
     }
     Some(out)
@@ -1446,6 +1473,7 @@ fn world_contribution(
         // The local expansion's audit (radians) joins the ledger in the estimate.
         let estimate = read.audited.estimate.unwrap_or(0.0) + ledger + read.local.audit;
         out.estimates[at] = estimate;
+        out.non_sway_estimates[at] = estimate;
         out.estimate = out.estimate.max(estimate);
         if !read.audited.settled {
             out.settled = false;
@@ -1609,7 +1637,7 @@ fn voxel_body<'a>(
     n: usize,
     readers: &Readers,
     poses: &crate::Poses,
-) -> Result<Option<VoxelBody<'a>>, String> {
+) -> Result<Option<(VoxelBody<'a>, Option<SwayLedger>)>, String> {
     let body = &spec.bodies[n];
     if let Some(rig) = &body.rig {
         return rigged_body(spec, n, rig, readers, poses).map(Some);
@@ -1709,11 +1737,12 @@ fn voxel_body<'a>(
         && body.appears.is_none()
         && body.vanishes.is_none())
     .then(|| std::sync::Mutex::new(Vec::new()));
-    Ok(Some(VoxelBody { source, max_nodes: share / per_node.max(1), still }))
+    Ok(Some((VoxelBody { source, max_nodes: share / per_node.max(1), still }, None)))
 }
 
 /// Walker `n` of `spec`, ready to read: every bone's tree (made once, at rest) carried by the
-/// bone's pose and the body's, as one source (TASK-S6-02).
+/// bone's pose and the body's, as one source (TASK-S6-02), with [`crate::sway_ledger`] promotion
+/// (`TASK-S6-35`) for static [`Gait::Sway`] rigs.
 ///
 /// # Errors
 /// When a bone's tree cannot be made, or one read of it would cost more than the body's share of
@@ -1724,12 +1753,82 @@ fn rigged_body<'a>(
     rig: &crate::RigSpec,
     readers: &Readers,
     poses: &crate::Poses,
-) -> Result<VoxelBody<'a>, String> {
+) -> Result<(VoxelBody<'a>, Option<SwayLedger>), String> {
     let body = &spec.bodies[n];
     let (from, to) = crate::Poses::window(spec.duration);
     let breaks = poses.breaks(n, from, to);
     let shared = std::sync::Arc::new(poses.clone());
-    let source = crate::rig::Rigged::new(rig, &spec.materials, &shared, n, body.exists(), &breaks)?;
+    let static_pose = matches!(body.motion, crate::Motion::Static { .. })
+        && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant);
+
+    let (source, active_moving, sway_ledger) = if let crate::rig::Gait::Sway(sway) = &rig.gait {
+        let compiled = std::sync::Arc::new(rig.compiled()?);
+        let trees = rig.trees(&spec.materials)?;
+        let masses: Vec<f64> = trees.iter().map(|t| t.body().mass).collect();
+        if static_pose {
+            let body_pose = poses.pose(n, Time::ZERO);
+            let tower_positions: Vec<Vec3> = spec.array.towers.iter().map(|t| base(t.position)).collect();
+            let tower_readers: Vec<&Reader> = (0..spec.array.towers.len()).map(|at| readers.of(at)).collect();
+            let promotion = crate::sway_ledger::promote_rig_with(
+                rig,
+                &compiled,
+                &masses,
+                body_pose,
+                &tower_readers,
+                &tower_positions,
+            );
+            let ledger = promotion.to_ledger();
+            if promotion.rung.is_visual() {
+                // Visual-only sway: read the rest geometry in physics and keep B(d) in the ledger.
+                let still_rig = crate::RigSpec { gait: crate::rig::Gait::Still, ..rig.clone() };
+                let still_compiled = std::sync::Arc::new(still_rig.compiled()?);
+                let source = crate::rig::Rigged::from_compiled_trees(
+                    &still_rig,
+                    still_compiled,
+                    trees,
+                    &shared,
+                    n,
+                    body.exists(),
+                    &breaks,
+                )?;
+                (source, false, Some(ledger))
+            } else {
+                let source = crate::rig::Rigged::from_compiled_trees(
+                    rig,
+                    compiled,
+                    trees,
+                    &shared,
+                    n,
+                    body.exists(),
+                    &breaks,
+                )?;
+                (source, rig.is_moving(), Some(ledger))
+            }
+        } else {
+            let tolerance = sway.tolerance.unwrap_or(cav_core::sway::DEFAULT_POPULATION_TOLERANCE_RAD);
+            let ledger = SwayLedger {
+                tolerance,
+                towers: vec![
+                    TowerSwayLedger { ledger: 0.0, visual_objects: 0, physical_objects: 1 };
+                    spec.array.towers.len()
+                ],
+            };
+            let source = crate::rig::Rigged::from_compiled_trees(
+                rig,
+                compiled,
+                trees,
+                &shared,
+                n,
+                body.exists(),
+                &breaks,
+            )?;
+            (source, rig.is_moving(), Some(ledger))
+        }
+    } else {
+        let source = crate::rig::Rigged::new(rig, &spec.materials, &shared, n, body.exists(), &breaks)?;
+        (source, rig.is_moving(), None)
+    };
+
     let per_node = 4 * source.cubes() as u64;
     let first = readers.readers.iter().map(|reader| reader.instrument().node_count(&[])).max().unwrap_or(0);
     let share = kernel_share(spec);
@@ -1743,13 +1842,12 @@ fn rigged_body<'a>(
         ));
     }
     // A walker that holds still, with no turn and no motion, reads the same at every shot.
-    let still = (!rig.is_moving()
-        && matches!(body.motion, crate::Motion::Static { .. })
-        && body.orientation.as_ref().is_none_or(crate::Orientation::is_constant)
-        && body.appears.is_none()
-        && body.vanishes.is_none())
-    .then(|| std::sync::Mutex::new(Vec::new()));
-    Ok(VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes: share / per_node.max(1), still })
+    let still = (!active_moving && static_pose && body.appears.is_none() && body.vanishes.is_none())
+        .then(|| std::sync::Mutex::new(Vec::new()));
+    Ok((
+        VoxelBody { source: Shaped::Rigged(Box::new(source)), max_nodes: share / per_node.max(1), still },
+        sway_ledger,
+    ))
 }
 
 /// The uniform density of `Exact` body `n` whose solid is `solid`: its material's (kg/m³), or its
@@ -1864,10 +1962,13 @@ pub struct Signal {
     noise: Vec<f64>,
     /// The largest quadrature estimate of any source's any shot, radians.
     pub estimate: f64,
-    /// The same for each tower on its own, radians, in the towers' order: the largest estimate
-    /// of any one source's any shot at that tower. (The estimates of several sources are not
-    /// added: each is a bound on its own read, and the largest says how far to trust the tower.)
+    /// The same for each tower on its own, radians, in the towers' order: the largest non-sway
+    /// estimate of any one source's any shot at that tower, plus the sum of unread visual-sway
+    /// bounds at that tower (`TASK-S6-35`).
     pub estimates: Vec<f64>,
+    /// Largest non-sway estimate per tower so `estimates[at] = non_sway_estimates[at] + sway[at]`
+    /// composes cleanly across multiple sources without floating-point subtraction.
+    non_sway_estimates: Vec<f64>,
     /// Whether every read of every source settled to the tolerance and read all its matter.
     pub settled: bool,
     /// `Some(r)` when some source's matter was left out: the world read only within `r` metres
@@ -1875,6 +1976,9 @@ pub struct Signal {
     pub truncated: Option<f64>,
     /// How the world was read, when the scene has one and it was read ([`Contribution::world`]).
     pub world: Option<WorldLedger>,
+    /// Unread visual-only sway ledger across all swaying objects in the scene (`TASK-S6-35`).
+    /// `None` when the scene holds no swaying objects.
+    pub sway: Option<SwayLedger>,
     /// What a person should know about these readings.
     pub warnings: Vec<Warning>,
 }
@@ -1893,6 +1997,7 @@ impl Signal {
                     .map(|t| (t.per_level.capacity() + t.blocks_per_level.capacity()) * size_of::<usize>())
                     .sum::<usize>()
         });
+        let sway_bytes = self.sway.as_ref().map_or(0, |s| s.towers.capacity() * size_of::<TowerSwayLedger>());
         self.clock.capacity() * size_of::<Time>()
             + self.starts.capacity() * size_of::<usize>()
             + self.first.capacity() * size_of::<u64>()
@@ -1905,10 +2010,12 @@ impl Signal {
                 + self.ambient.capacity()
                 + self.uldm.capacity()
                 + self.noise.capacity()
-                + self.estimates.capacity())
+                + self.estimates.capacity()
+                + self.non_sway_estimates.capacity())
                 * size_of::<f64>()
             + self.valid.capacity() * size_of::<bool>()
             + world_bytes
+            + sway_bytes
             + self.warnings.capacity() * size_of::<Warning>()
             + self.warnings.iter().map(|w| w.text.capacity()).sum::<usize>()
     }
@@ -1944,9 +2051,11 @@ impl Signal {
             noise: Vec::new(),
             estimate: 0.0,
             estimates: vec![0.0; towers],
+            non_sway_estimates: vec![0.0; towers],
             settled: true,
             truncated: None,
             world: None,
+            sway: None,
             warnings: shots.warnings.clone(),
         }
     }
@@ -1995,9 +2104,26 @@ impl Signal {
                 self.resum();
             }
         }
+        if let Some(part) = &contribution.sway {
+            match &mut self.sway {
+                None => self.sway = Some(part.clone()),
+                Some(total) => total.merge(part),
+            }
+        }
+        for (at, own) in self.estimates.iter_mut().enumerate() {
+            let part_other =
+                contribution.non_sway_estimates.get(at).copied().unwrap_or(contribution.estimates[at]);
+            self.non_sway_estimates[at] = self.non_sway_estimates[at].max(part_other);
+            let total_sway = self.sway.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
+            *own = if total_sway > 0.0 {
+                self.non_sway_estimates[at] + total_sway
+            } else {
+                self.non_sway_estimates[at]
+            };
+        }
         self.estimate = self.estimate.max(contribution.estimate);
-        for (own, part) in self.estimates.iter_mut().zip(&contribution.estimates) {
-            *own = own.max(*part);
+        for &est in &self.estimates {
+            self.estimate = self.estimate.max(est);
         }
         self.settled &= contribution.settled;
         self.truncated = nearer(self.truncated, contribution.truncated);
@@ -2225,6 +2351,27 @@ impl Signal {
         &all[self.starts[tower]..self.starts[tower + 1]]
     }
 }
+fn push_sway_overflow_warnings(total: &mut Signal, towers: &[crate::spec::TowerSpec]) {
+    let Some(sway) = &total.sway else { return };
+    if sway.within_tolerance() {
+        return;
+    }
+    let tau = sway.tolerance;
+    for (at, (tower, entry)) in towers.iter().zip(&sway.towers).enumerate() {
+        if !entry.ledger.is_finite() || !tau.is_finite() || entry.ledger > tau {
+            total.warnings.push(Warning::about(
+                at,
+                format!(
+                    "visual sway at {}: unread bounds sum to {:.1e} rad, {:.1e} over τ ({tau:.0e} rad)",
+                    tower.label,
+                    entry.ledger,
+                    entry.ledger - tau
+                ),
+            ));
+        }
+    }
+}
+
 /// The scene's signal, computed here and now: every source's contribution, summed in the order
 /// of [`sources`].
 ///
@@ -2273,6 +2420,7 @@ pub fn signal_of(spec: &SceneSpec, shots: &Shots) -> Result<Signal, String> {
     }
     total.inject(spec);
     total.put_noise_of(spec)?;
+    push_sway_overflow_warnings(&mut total, &spec.array.towers);
     // Every channel of the summed signal must also be finite (except the two interferometers' own
     // +∞ over a half-space floor), and no estimate may be NaN or negative.
     for (name, values) in [
@@ -2326,6 +2474,8 @@ pub struct ReadingAt {
     pub truncated: Option<f64>,
     /// How the world was read ([`Signal::world`]).
     pub world: Option<WorldLedger>,
+    /// Unread visual-only sway ledger across all swaying objects ([`Signal::sway`]).
+    pub sway: Option<SwayLedger>,
     /// What a person should know about these numbers: a reading that did not settle, a body in
     /// the atoms' path, an unbounded floor.
     pub warnings: Vec<Warning>,
@@ -2362,6 +2512,7 @@ pub fn reading_in(
         total.add_for(spec, source, &contribution_in(store, spec, source, &shot, cancelled)?);
     }
     total.inject(spec);
+    push_sway_overflow_warnings(&mut total, &spec.array.towers);
     let towers = (0..total.towers)
         .map(|t| Phases { lower: total.lower[t], upper: total.upper[t], gradiometer: total.gradiometer[t] })
         .collect();
@@ -2372,6 +2523,7 @@ pub fn reading_in(
         settled: total.settled,
         truncated: total.truncated,
         world: total.world,
+        sway: total.sway,
         warnings: total.warnings,
     })
 }

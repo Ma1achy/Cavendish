@@ -838,6 +838,9 @@ pub struct SignalReply {
     /// Present when the scene has a world and it was read: each tower's ledger and cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<cav_sim::read::WorldLedger>,
+    /// Present when the scene holds swaying objects: each tower's unread visual-sway ledger (`TASK-S6-35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sway: Option<cav_sim::read::SwayLedger>,
     /// What a person should know about these readings, each with the tower it is about (from 0).
     pub warnings: Vec<cav_sim::read::Warning>,
 }
@@ -871,6 +874,9 @@ pub struct ReadingReply {
     /// Present when the scene has a world and it was read: each tower's ledger and cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<cav_sim::read::WorldLedger>,
+    /// Present when the scene holds swaying objects: each tower's unread visual-sway ledger (`TASK-S6-35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sway: Option<cav_sim::read::SwayLedger>,
     /// What a person should know about these numbers: a reading that did not settle, a body in
     /// the atoms' path, an unbounded floor. Each with the tower it is about (from 0).
     pub warnings: Vec<cav_sim::read::Warning>,

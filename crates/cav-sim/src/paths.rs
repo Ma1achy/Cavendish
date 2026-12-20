@@ -1216,6 +1216,7 @@ mod tests {
                         inertia: Some(40.0),
                         damping_ratio: Some(0.065),
                     }],
+                    tolerance: None,
                 })),
                 skin: Skin::Bones,
             }));

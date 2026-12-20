@@ -87,6 +87,7 @@ fn oak_cantilever_rig(n: usize, base_stiffness_factor: f64, wind: SwayWindSpec) 
             include_mean_lean: true,
             anchor: [0.0, 0.0, 0.0],
             joints: Vec::new(),
+            tolerance: None,
         })),
         skin: Skin::Bones,
     }
@@ -223,6 +224,7 @@ fn branched_tree_rig(wind: SwayWindSpec, scale: f64) -> (RigSpec, Vec<[f64; 3]>)
                     damping_ratio: None,
                 },
             ],
+            tolerance: None,
         })),
         skin: Skin::Bones,
     };
