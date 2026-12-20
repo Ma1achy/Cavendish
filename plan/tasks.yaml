@@ -1470,6 +1470,7 @@
   title: "The visual-only sway rung (sway.md sections 3, 4): per-voxel pivot/weight sidecar, a bend field that is a pure function of rest position and time in the vertex shader and (inflated bounds by the amplitude, or a bounded drop at the 1 px rule) the far march; light, AO and shadows use the rest geometry; pass: the swap error multiplier 1+L is <= 1.25 for the modal bend (measured 1.06) and the per-leaf flutter is faded below 1 px so no LOD swap shows it; no flicker in the light volume (the emissive-light.md rules, measured over 600 frames); controls: a per-leaf random-phase field with L = 1.14 (so 1+L = 2.14) breaks the bound, sway applied to the light volume flickers"
 - id: TASK-S6-35
   milestone: S6
+  status: done
   title: "The promotion rule and the ledger line (sway.md section 1): an object's sway is physical when B(d) = sum m|U|G exceeds the population tolerance at any tower the world can have, visual otherwise, with the unread part recorded as a ledger line in the tower's budget; pass: B is >= the true read change and <= 10 times it for the sway.md tree at 5 to 100 m (measured 1.34 to 3.22), promotion is the same at every call (a pure function of the object, no flicker between rungs); controls: the far-field 1/d^4 law inside 10 m is rejected (measured x4.1 at 3 m), crosswind motion of a vertical tower is scored 0"
 - id: TASK-S6-36
   milestone: S6

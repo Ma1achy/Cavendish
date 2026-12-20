@@ -69,6 +69,7 @@ pub mod rayleigh;
 pub mod recipe;
 pub mod sky;
 pub mod spectrum;
+pub mod sway;
 pub mod time;
 pub mod trig;
 pub mod voxel;

@@ -1812,3 +1812,87 @@ fn a_tower_s_spectrum_and_prediction_follow_its_own_schedule() {
     assert_ne!(before.kept, after.kept, "a tower's count is in the kept answer");
     assert_eq!(after.kept[1], 10);
 }
+
+#[test]
+fn sway_ledger_is_carried_over_wire_and_reported_in_replies_and_text() {
+    use cav_sim::read::{SwayLedger, TowerSwayLedger};
+
+    let mut tree = cav_sim::rig::TreeRigSpec::sway_oak();
+    tree.branch_attachment_z_m = Some(6.0);
+    tree.tree_position = [85.0, 0.0, 0.0];
+    tree.near_radius_m = 5.0;
+    tree.wind = Some(cav_sim::rig::SwayWindSpec {
+        u_star: 0.50,
+        gust_harmonics: 8,
+        lateral_scale: 0.0,
+        ..cav_sim::rig::SwayWindSpec::default()
+    });
+    let built = tree.generate(&[], &[[0.0; 3]]).unwrap();
+    let mut scene = dev::void();
+    scene.duration = 6.0;
+    scene.array.towers = vec![cav_sim::TowerSpec::at("tower 1", [0.0; 3])];
+    scene.materials.extend(built.materials);
+    let mut body =
+        cav_sim::BodySpec::moving("oak", 0.0, cav_sim::Motion::Static { position: [85.0, 0.0, 0.0] });
+    body.rig = Some(Box::new(built.rig));
+    scene.bodies.push(body);
+    assert_eq!(scene.validate(), Ok(()));
+
+    let mut engine = loaded(scene.clone());
+    assert!(engine.settle(LONG));
+    let Reply::Signal(sig_reply) = engine
+        .query(&Query::Signal { tower: 1, channel: ChannelName::Gradiometer, span: None, compared: false })
+        .unwrap()
+    else {
+        panic!("expected SignalReply");
+    };
+    let sway = sig_reply.sway.as_ref().expect("visual sway tree attaches SwayLedger");
+    assert_eq!(sway.visual_objects(), 1);
+    assert_eq!(sway.physical_objects(), 0);
+    assert!(sway.worst() > 0.0 && sway.worst() <= 1.0e-6);
+    assert!(sig_reply.estimate >= sway.worst());
+    assert!(cav_engine::sway_text(sway).contains("sway unread"));
+    assert!(cav_engine::sway_badge(sway).contains("1 vis"));
+
+    let Reply::Reading(read_reply) =
+        engine.ask(&Query::Reading(Some(cav_core::time::Time::from_seconds(2.0)))).unwrap()
+    else {
+        panic!("expected ReadingReply");
+    };
+    assert_eq!(read_reply.sway.as_ref(), Some(sway));
+
+    // Wire round-trip preserves Contribution::sway and ReadingAt::sway bit-identically.
+    let shots = read::shots(&scene).unwrap();
+    let wire_req = cav_engine::forward::wire::contribution_request(&scene, read::SourceId::Body(0));
+    let wire_ans = cav_engine::forward::wire::answer(&cav_engine::forward::wire::serve(&wire_req)).unwrap();
+    let cav_engine::forward::wire::Answer::Contribution(contrib) = wire_ans else {
+        panic!("expected Contribution");
+    };
+    let direct = read::contribution(&scene, read::SourceId::Body(0), &shots, &|| false).unwrap();
+    assert_eq!(contrib.sway, direct.sway);
+
+    let read_req =
+        cav_engine::forward::wire::reading_request(&scene, cav_core::time::Time::from_seconds(2.0));
+    let read_ans = cav_engine::forward::wire::answer(&cav_engine::forward::wire::serve(&read_req)).unwrap();
+    let cav_engine::forward::wire::Answer::Reading(wire_reading) = read_ans else {
+        panic!("expected Reading");
+    };
+    assert_eq!(wire_reading.sway.as_ref(), Some(sway));
+
+    // Formatting check for physical sway and no-sway baseline.
+    let phys = SwayLedger {
+        tolerance: 1.0e-6,
+        towers: vec![TowerSwayLedger { ledger: 0.0, visual_objects: 0, physical_objects: 1 }],
+    };
+    assert!(cav_engine::sway_text(&phys).contains("sway exact (1 physical, 0 visual)"));
+    assert_eq!(cav_engine::sway_badge(&phys), "sway exact · 1 phys");
+
+    let point_engine = loaded(dev::point());
+    let Reply::Signal(pt_reply) = point_engine
+        .query(&Query::Signal { tower: 1, channel: ChannelName::Gradiometer, span: None, compared: false })
+        .unwrap()
+    else {
+        panic!("expected SignalReply");
+    };
+    assert_eq!(pt_reply.sway, None);
+}

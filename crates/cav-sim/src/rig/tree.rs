@@ -1901,6 +1901,7 @@ impl TreeRigSpec {
                 include_mean_lean: true,
                 anchor: self.tree_position,
                 joints,
+                tolerance: None,
             })),
         };
 
@@ -2145,6 +2146,7 @@ fn tapered_stem_beam_f1_hz(
             include_mean_lean: false,
             anchor: [0.0; 3],
             joints,
+            tolerance: None,
         })),
         skin: Skin::Bones,
     };
