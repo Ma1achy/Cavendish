@@ -46,7 +46,8 @@ pub fn build_has_finer_set(
 }
 
 /// Computes `(coarser_27_mask, finer_27_mask, coarse_face_mask, finer_face_mask)` for a drawn smooth
-/// coarse surface brick `(level, key)` against `drawn_set` (`TASK-S25-59`, `LT-6`, `B1`).
+/// coarse surface brick `(level, key)` against `drawn_set` (`TASK-S25-59`, `LT-6`, `B1`),
+/// assuming `surface_min_level == 1` (`L1 <-> L0` skirt boundary).
 /// Shared by `WorldGpu` in `cav-render` and the CPU partition topology tests.
 #[must_use]
 pub fn surface_neighbour_masks<S: std::hash::BuildHasher>(
@@ -54,6 +55,19 @@ pub fn surface_neighbour_masks<S: std::hash::BuildHasher>(
     has_finer_set: &std::collections::HashSet<(u8, ChunkKey), S>,
     level: u8,
     key: ChunkKey,
+) -> (u32, u32, u8, u8) {
+    surface_neighbour_masks_at(drawn_set, has_finer_set, level, key, 1)
+}
+
+/// As [`surface_neighbour_masks`], activating `finer_face_mask` skirts on `level == surface_min_level`
+/// where a smooth `SurfaceArena` brick borders a finer blocky `QuadArena` brick/chunk (`LT-6`).
+#[must_use]
+pub fn surface_neighbour_masks_at<S: std::hash::BuildHasher>(
+    drawn_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    has_finer_set: &std::collections::HashSet<(u8, ChunkKey), S>,
+    level: u8,
+    key: ChunkKey,
+    surface_min_level: u8,
 ) -> (u32, u32, u8, u8) {
     use cav_core::voxel::coarse::mesh::neighbour_27_bit;
     const AROUND: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
@@ -94,7 +108,7 @@ pub fn surface_neighbour_masks<S: std::hash::BuildHasher>(
         let nk = ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
         match holder_rel(nk) {
             1 => coarse_face |= 1u8 << f,
-            -1 if level == 1 => finer_face |= 1u8 << f,
+            -1 if level == surface_min_level => finer_face |= 1u8 << f,
             _ => {}
         }
     }
@@ -593,6 +607,38 @@ impl World {
         FB: FnMut(u8, ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String>,
         FP: FnMut(u8, ChunkKey, &mut Mesher, &mut FB) -> Result<Option<(f32, Arc<SurfaceMesh>)>, String>,
     {
+        self.build_linked_surface_with_skirts(
+            level,
+            key,
+            top_level,
+            level == 1,
+            mesher,
+            fetch_brick,
+            fetch_parent,
+        )
+    }
+
+    /// As [`Self::build_linked_surface_with`], explicitly controlling whether `finer_skirts` are
+    /// built on this `SurfaceMesh` (`true` at `level == surface_min_level` to seal the
+    /// smooth-to-blocky boundary).
+    ///
+    /// # Errors
+    /// Propagates any chunk/brick build error from `fetch_brick` or `fetch_parent`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_linked_surface_with_skirts<FB, FP>(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        top_level: u8,
+        build_skirts: bool,
+        mesher: &mut Mesher,
+        fetch_brick: &mut FB,
+        fetch_parent: &mut FP,
+    ) -> Result<Option<(Arc<CoarseBrick>, SurfaceMesh)>, String>
+    where
+        FB: FnMut(u8, ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String>,
+        FP: FnMut(u8, ChunkKey, &mut Mesher, &mut FB) -> Result<Option<(f32, Arc<SurfaceMesh>)>, String>,
+    {
         let (centre, mut mesh) = if level >= 2 {
             let Some((_, unlinked)) = fetch_parent(level, key, mesher, fetch_brick)? else {
                 return Ok(None);
@@ -724,7 +770,7 @@ impl World {
                 mesh.build_coarse_stitches_with_neighbours(face, coarse_nbr, &extra_coarse);
             }
         }
-        if level == 1 {
+        if build_skirts {
             mesh.build_finer_skirts(&centre);
         }
         Ok(Some((centre, mesh)))

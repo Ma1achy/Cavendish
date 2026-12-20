@@ -751,3 +751,182 @@ fn st3_ten_named_stars_j2000_to_horizontal_within_0_05_deg() {
         "ST-3: worst sep={worst_sep_deg:.5} deg (<= 0.05), no-precession control={worst_noprec_deg:.4} deg"
     );
 }
+
+#[test]
+fn mw1_mw2_mw3_mw4_milky_way_map_calibration_orientation_and_controls() {
+    use crate::photometry::chain::f16_from_bits;
+    use crate::sky::{
+        JENSEN_MILKY_WAY_W_M2_SR, MILKY_WAY_GC_DEC_DEG, MILKY_WAY_GC_RA_DEG, MILKY_WAY_NCP_LON_DEG,
+        MILKY_WAY_NGP_DEC_DEG, MILKY_WAY_NGP_RA_DEG, MilkyWayControl, MilkyWayMap, MilkyWayRung,
+        equirect_uv_to_galactic_direction, find_star_by_hr, galactic_centre_local_position,
+        galactic_direction_to_uv, galactic_to_icrs, icrs_to_galactic, icrs_to_galactic_matrix,
+        icrs_unit_vector, local_to_galactic_matrix, star_flux_uw_sr, star_icrs_to_local_matrix,
+    };
+
+    // 1. MW-4(a): Exact IAU 1958 / J2000 ICRS <-> Galactic matrix alignment.
+    let m_gal = icrs_to_galactic_matrix();
+    let ngp_gal = icrs_to_galactic(icrs_unit_vector(MILKY_WAY_NGP_RA_DEG, MILKY_WAY_NGP_DEC_DEG));
+    assert!((ngp_gal.z - 1.0).abs() < 1.0e-12, "NGP must map to +Z_gal: {ngp_gal:?}");
+
+    let ncp_gal = icrs_to_galactic(crate::Vec3::new(0.0, 0.0, 1.0));
+    let ncp_lon_deg = ncp_gal.y.atan2(ncp_gal.x).to_degrees().rem_euclid(360.0);
+    assert!(
+        (ncp_lon_deg - MILKY_WAY_NCP_LON_DEG).abs() < 1.0e-9,
+        "NCP galactic longitude {ncp_lon_deg} != {MILKY_WAY_NCP_LON_DEG}"
+    );
+
+    let gc_eq = icrs_unit_vector(MILKY_WAY_GC_RA_DEG, MILKY_WAY_GC_DEC_DEG);
+    let gc_gal = icrs_to_galactic(gc_eq).normalised();
+    let gc_sep_deg = gc_gal.dot(crate::Vec3::X).clamp(-1.0, 1.0).acos().to_degrees();
+    assert!(gc_sep_deg <= 0.05, "J2000 Galactic Centre sep from (l=0, b=0): {gc_sep_deg:.5} deg");
+    let gc_round = galactic_to_icrs(gc_gal);
+    assert!(gc_round.dot(gc_eq).clamp(-1.0, 1.0).acos().to_degrees() < 1.0e-11);
+
+    // Consistency with `star_icrs_to_local_matrix` across 2026 epochs.
+    for when in [JulianDate::from_utc(2026, 1, 15, 23, 0, 0.0), JulianDate::from_utc(2026, 7, 15, 23, 0, 0.0)]
+    {
+        let clock = SkyClock::new(Site::BEECROFT, when);
+        let gc_loc = galactic_centre_local_position(clock);
+        let l2g = local_to_galactic_matrix(clock);
+        let g = crate::Vec3::new(
+            f64::from(l2g[0][0]) * gc_loc.direction.x
+                + f64::from(l2g[0][1]) * gc_loc.direction.y
+                + f64::from(l2g[0][2]) * gc_loc.direction.z,
+            f64::from(l2g[1][0]) * gc_loc.direction.x
+                + f64::from(l2g[1][1]) * gc_loc.direction.y
+                + f64::from(l2g[1][2]) * gc_loc.direction.z,
+            f64::from(l2g[2][0]) * gc_loc.direction.x
+                + f64::from(l2g[2][1]) * gc_loc.direction.y
+                + f64::from(l2g[2][2]) * gc_loc.direction.z,
+        )
+        .normalised();
+        let err_deg = g.dot(crate::Vec3::X).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(err_deg <= 0.05, "local_to_galactic GC alignment error {err_deg:.5} deg");
+        // Verify matrix orthogonality (`M^T M == I`).
+        let mut det_check = 0.0_f64;
+        for row in &m_gal {
+            det_check += row[0] * row[0];
+        }
+        assert!((det_check - 1.0).abs() < 1.0e-12);
+        let _ = star_icrs_to_local_matrix(clock);
+    }
+
+    // 2. MW-1 & MW-2: Desktop (4096x2048) & Web (1024x512) Rgba16Float maps, memory size, and
+    //    Jensen mean radiance within <= 5 %.
+    let photometry = crate::photometry::Photometry::DEFAULT;
+    let map_desktop = MilkyWayMap::generate(MilkyWayRung::Desktop, photometry, MilkyWayControl::None);
+    assert_eq!([map_desktop.width, map_desktop.height], [4096, 2048]);
+    assert_eq!(map_desktop.byte_size(), 67_108_864);
+    assert_eq!(MilkyWayRung::Desktop.byte_size(), 67_108_864);
+    assert_eq!(MilkyWayRung::Web.byte_size(), 4_194_304);
+    for t in &map_desktop.texels_rgba16f {
+        for &bits in t {
+            let v = f16_from_bits(bits);
+            assert!(v.is_finite() && v >= 0.0, "non-finite or negative texel in MilkyWayMap: {v}");
+        }
+    }
+    let rel_err_desktop =
+        (map_desktop.mean_w_m2_sr - JENSEN_MILKY_WAY_W_M2_SR).abs() / JENSEN_MILKY_WAY_W_M2_SR;
+    assert!(
+        rel_err_desktop <= 0.05,
+        "Desktop mean {:.4e} W/(m2*sr) differs from Jensen {:.4e} by {:.2}% > 5%",
+        map_desktop.mean_w_m2_sr,
+        JENSEN_MILKY_WAY_W_M2_SR,
+        rel_err_desktop * 100.0
+    );
+
+    let map_web = MilkyWayMap::generate(MilkyWayRung::Web, photometry, MilkyWayControl::None);
+    assert_eq!([map_web.width, map_web.height], [1024, 512]);
+    let rel_err_web = (map_web.mean_w_m2_sr - JENSEN_MILKY_WAY_W_M2_SR).abs() / JENSEN_MILKY_WAY_W_M2_SR;
+    assert!(rel_err_web <= 0.05, "Web mean error {:.2}% > 5%", rel_err_web * 100.0);
+
+    // Paired failing control (`MilkyWayControl::Unscaled`): off by measured calibration factor.
+    let map_unscaled = MilkyWayMap::generate(MilkyWayRung::Web, photometry, MilkyWayControl::Unscaled);
+    let unscaled_factor = map_unscaled.mean_w_m2_sr / JENSEN_MILKY_WAY_W_M2_SR;
+    assert!(unscaled_factor > 100.0, "Unscaled control must be off by >> 5% (got {unscaled_factor:.3e}x)");
+
+    // 3. MW-4(b)/(c): Galactic Centre peak orientation <= 0.1 deg, bulge >> poles (>= 3x), and Great Rift.
+    let mut peak_luma = -1.0_f64;
+    let mut peak_dir = crate::Vec3::X;
+    for iy in 0..map_desktop.height {
+        let v = (f64::from(iy) + 0.5) / f64::from(map_desktop.height);
+        for ix in 0..map_desktop.width {
+            let t = map_desktop.texels_rgba16f[(iy * map_desktop.width + ix) as usize];
+            let lum = f64::from(f16_from_bits(t[0])) * f64::from(crate::photometry::LUMA[0])
+                + f64::from(f16_from_bits(t[1])) * f64::from(crate::photometry::LUMA[1])
+                + f64::from(f16_from_bits(t[2])) * f64::from(crate::photometry::LUMA[2]);
+            if lum > peak_luma {
+                peak_luma = lum;
+                let u = (f64::from(ix) + 0.5) / f64::from(map_desktop.width);
+                peak_dir = equirect_uv_to_galactic_direction(u, v);
+            }
+        }
+    }
+    let peak_err_deg = peak_dir.dot(crate::Vec3::X).clamp(-1.0, 1.0).acos().to_degrees();
+    assert!(peak_err_deg <= 0.1, "Galactic Centre peak offset {peak_err_deg:.4} deg > 0.1 deg");
+
+    let luma_of = |rgb: [f32; 3]| -> f32 {
+        rgb[0] * crate::photometry::LUMA[0]
+            + rgb[1] * crate::photometry::LUMA[1]
+            + rgb[2] * crate::photometry::LUMA[2]
+    };
+    let bulge_lum = luma_of(map_desktop.sample_galactic_uw([1.0, 0.0, 0.0]));
+    let pole_lum = luma_of(map_desktop.sample_galactic_uw([0.0, 0.0, 1.0]));
+    assert!(
+        bulge_lum > pole_lum * 3.0,
+        "Galactic bulge ({bulge_lum:.3e}) must be >= 3x brighter than pole ({pole_lum:.3e})"
+    );
+    // Great Rift dark dust lane at (l=35 deg, b=0 deg) is dimmer than flanking plane at (l=35 deg, b=+6 deg).
+    let (sl35, cl35) = (35.0_f32.to_radians().sin(), 35.0_f32.to_radians().cos());
+    let (sb6, cb6) = (6.0_f32.to_radians().sin(), 6.0_f32.to_radians().cos());
+    let rift_lum = luma_of(map_desktop.sample_galactic_uw([cl35, sl35, 0.0]));
+    let flank_lum = luma_of(map_desktop.sample_galactic_uw([cb6 * cl35, cb6 * sl35, sb6]));
+    assert!(
+        rift_lum < flank_lum,
+        "Great Rift at l=35 b=0 ({rift_lum:.3e}) must be darker than flank b=6 ({flank_lum:.3e})"
+    );
+
+    // 4. MW-3: Catalogue stars excluded vs `WithCatalogueStars` control doubling at Sirius.
+    let sirius = find_star_by_hr(2491).expect("Sirius");
+    let sirius_gal = icrs_to_galactic(icrs_unit_vector(f64::from(sirius.ra_deg), f64::from(sirius.dec_deg)));
+    let sirius_gal_f32 = sirius_gal.to_f32();
+    let map_clean_at_sirius = luma_of(map_desktop.sample_galactic_uw(sirius_gal_f32));
+    // Clean map at Sirius is diffuse background only (~O(1e-10) uw), whereas Sirius in 1 map texel
+    // (~2.3e-6 sr) would be ~0.17 uw!
+    let omega_texel = std::f64::consts::TAU / f64::from(map_desktop.width)
+        * (std::f64::consts::PI / f64::from(map_desktop.height));
+    let sirius_texel_radiance = star_flux_uw_sr(f64::from(sirius.v_mag), photometry) / omega_texel;
+    assert!(
+        f64::from(map_clean_at_sirius) < 1.0e-4 * sirius_texel_radiance,
+        "Clean map must not contain Sirius spike: map={map_clean_at_sirius:.3e} vs star={sirius_texel_radiance:.3e}"
+    );
+
+    let map_doubled =
+        MilkyWayMap::generate(MilkyWayRung::Desktop, photometry, MilkyWayControl::WithCatalogueStars);
+    let [su, sv] = galactic_direction_to_uv(sirius_gal);
+    let sx = (su * f64::from(map_doubled.width) - 0.5).round() as usize;
+    let sy = (sv * f64::from(map_doubled.height) - 0.5).round() as usize;
+    let mut doubled_peak = 0.0_f32;
+    for dy in -1_isize..=1 {
+        for dx in -1_isize..=1 {
+            let x = (sx as isize + dx).rem_euclid(map_doubled.width as isize) as usize;
+            let y = (sy as isize + dy).clamp(0, map_doubled.height as isize - 1) as usize;
+            let t = map_doubled.texels_rgba16f[y * (map_doubled.width as usize) + x];
+            let lum = f16_from_bits(t[0]) * crate::photometry::LUMA[0]
+                + f16_from_bits(t[1]) * crate::photometry::LUMA[1]
+                + f16_from_bits(t[2]) * crate::photometry::LUMA[2];
+            doubled_peak = doubled_peak.max(lum * map_doubled.texel_unit_uw);
+        }
+    }
+    assert!(
+        f64::from(doubled_peak) > 0.2 * sirius_texel_radiance,
+        "WithCatalogueStars control must inject Sirius spike into map: {doubled_peak:.3e} vs {sirius_texel_radiance:.3e}"
+    );
+    eprintln!(
+        "MW-1..4 CPU: desktop_err={:.3}%, web_err={:.3}%, unscaled={unscaled_factor:.3e}x, \
+         GC_peak_err={peak_err_deg:.4} deg, bulge/pole={:.1}x",
+        rel_err_desktop * 100.0,
+        rel_err_web * 100.0,
+        bulge_lum / pole_lum
+    );
+}

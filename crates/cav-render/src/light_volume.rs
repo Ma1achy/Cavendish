@@ -172,6 +172,8 @@ pub struct Clipmap {
     pitch: f64,
     /// Each level's resident box and the cells in it that are not computed yet.
     levels: [Option<(Box3, Vec<Box3>)>; LEVELS],
+    /// When true, fills finest-to-coarsest levels and slices closest to the box's target plane first.
+    finest_first: bool,
     /// A control for the tests, never set by the application: keeps the pending cells that left a
     /// box in the list, so that [`Self::plan`] computes cells it should not.
     #[doc(hidden)]
@@ -192,7 +194,14 @@ impl Clipmap {
     #[must_use]
     pub fn with_side(pitch: f64, side: i64) -> Self {
         assert!(side > 0 && side & (side - 1) == 0, "the toroid's side must be a power of two");
-        Self { side, pitch, levels: [None, None, None], keep_left: false }
+        Self { side, pitch, levels: [None, None, None], finest_first: false, keep_left: false }
+    }
+
+    /// Configures whether [`Self::plan`] fills finest-to-coarsest levels and slices nearest the
+    /// target's `z` plane first (used by interactive `AutoLightVolume` so the view around the
+    /// camera target lights immediately).
+    pub fn set_finest_first(&mut self, on: bool) {
+        self.finest_first = on;
     }
 
     /// The box a level holds when the camera is at `eye` (metres from the grid's origin): the cells
@@ -249,9 +258,30 @@ impl Clipmap {
         }
         let mut out = Vec::new();
         let mut left = budget;
-        for level in (0..LEVELS).rev() {
-            let Some((_, pending)) = &mut self.levels[level] else { continue };
-            while let Some(b) = pending.pop() {
+        let finest_first = self.finest_first;
+        for step in 0..LEVELS {
+            let level = if finest_first { step } else { LEVELS - 1 - step };
+            let Some((have, pending)) = &mut self.levels[level] else { continue };
+            let center_z = have.lo[2] + self.side / 2;
+            while !pending.is_empty() {
+                let b = if finest_first {
+                    let best_idx = pending
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, box3)| {
+                            if box3.lo[2] <= center_z && center_z < box3.hi[2] {
+                                0
+                            } else if center_z < box3.lo[2] {
+                                box3.lo[2] - center_z
+                            } else {
+                                center_z - (box3.hi[2] - 1)
+                            }
+                        })
+                        .map_or(0, |(idx, _)| idx);
+                    pending.swap_remove(best_idx)
+                } else {
+                    pending.pop().expect("non-empty pending")
+                };
                 if out.len() >= FILL_SLOTS || (left == 0 && !out.is_empty()) {
                     pending.push(b);
                     break;
@@ -262,24 +292,44 @@ impl Clipmap {
                 if left >= layer {
                     // Whole layers.
                     let layers = ((left / layer) as i64).min(dz);
-                    now.hi[2] = b.lo[2] + layers;
-                    if layers < dz {
-                        let mut rest = b;
-                        rest.lo[2] = now.hi[2];
-                        pending.push(rest);
+                    if finest_first && layers < dz {
+                        let z0 = (center_z - layers / 2).clamp(b.lo[2], b.hi[2] - layers);
+                        let z1 = z0 + layers;
+                        now.lo[2] = z0;
+                        now.hi[2] = z1;
+                        if z0 > b.lo[2] {
+                            let mut below = b;
+                            below.hi[2] = z0;
+                            pending.push(below);
+                        }
+                        if z1 < b.hi[2] {
+                            let mut above = b;
+                            above.lo[2] = z1;
+                            pending.push(above);
+                        }
+                    } else {
+                        now.hi[2] = b.lo[2] + layers;
+                        if layers < dz {
+                            let mut rest = b;
+                            rest.lo[2] = now.hi[2];
+                            pending.push(rest);
+                        }
                     }
                 } else {
                     // Less than a layer left of the budget (a ray cap can make it so): whole rows
-                    // of the first layer, or under a row a run of at least four cells of its
+                    // of one z-slice, or under a row a run of at least four cells of its
                     // first row (a workgroup's side).
-                    now.hi[2] = b.lo[2] + 1;
+                    let z_slice = if finest_first { center_z.clamp(b.lo[2], b.hi[2] - 1) } else { b.lo[2] };
+                    now.lo[2] = z_slice;
+                    now.hi[2] = z_slice + 1;
                     let mut rows_left = None;
                     if left >= dx.max(1) as u64 {
                         let rows = ((left / dx.max(1) as u64) as i64).min(dy);
                         now.hi[1] = b.lo[1] + rows;
                         if rows < dy {
                             let mut rest = b;
-                            rest.hi[2] = b.lo[2] + 1;
+                            rest.lo[2] = z_slice;
+                            rest.hi[2] = z_slice + 1;
                             rest.lo[1] = now.hi[1];
                             rows_left = Some(rest);
                         }
@@ -289,14 +339,16 @@ impl Clipmap {
                         now.hi[0] = b.lo[0] + run;
                         if run < dx {
                             let mut rest = b;
-                            rest.hi[2] = b.lo[2] + 1;
+                            rest.lo[2] = z_slice;
+                            rest.hi[2] = z_slice + 1;
                             rest.hi[1] = b.lo[1] + 1;
                             rest.lo[0] = now.hi[0];
                             pending.push(rest);
                         }
                         if dy > 1 {
                             let mut rest = b;
-                            rest.hi[2] = b.lo[2] + 1;
+                            rest.lo[2] = z_slice;
+                            rest.hi[2] = z_slice + 1;
                             rest.lo[1] = b.lo[1] + 1;
                             rows_left = Some(rest);
                         }
@@ -304,10 +356,15 @@ impl Clipmap {
                     if let Some(rest) = rows_left {
                         pending.push(rest);
                     }
-                    if dz > 1 {
-                        let mut rest = b;
-                        rest.lo[2] = b.lo[2] + 1;
-                        pending.push(rest);
+                    if z_slice > b.lo[2] {
+                        let mut below = b;
+                        below.hi[2] = z_slice;
+                        pending.push(below);
+                    }
+                    if z_slice + 1 < b.hi[2] {
+                        let mut above = b;
+                        above.lo[2] = z_slice + 1;
+                        pending.push(above);
                     }
                 }
                 left = left.saturating_sub(now.cells());
@@ -959,6 +1016,13 @@ impl LightVolume {
         self.clipmap.invalidate();
     }
 
+    /// Forgets every cached shadow occupancy window (keeping the source) and invalidates all
+    /// clipmap cells so they are recomputed against updated occupancy.
+    pub fn invalidate_shadows(&mut self) {
+        self.windows.invalidate();
+        self.clipmap.invalidate();
+    }
+
     /// Whether shadow rays are cast.
     #[must_use]
     pub fn shadows_on(&self) -> bool {
@@ -968,6 +1032,22 @@ impl LightVolume {
     /// Enables or disables fast partial-visibility weighting for partially-shadowed usable nodes.
     pub fn set_fast_partial_vis(&mut self, on: bool) {
         self.fast_partial_vis = on;
+    }
+
+    /// Configures whether [`Self::update`] fills finest-to-coarsest levels and slices nearest the
+    /// target's `z` plane first.
+    pub fn set_finest_first(&mut self, on: bool) {
+        self.clipmap.set_finest_first(on);
+    }
+
+    /// Enables or disables the initial `PROBE_CELLS` ramp while keeping ray/time/ceiling caps.
+    pub fn set_ramp(&mut self, on: bool) {
+        self.cap.set_ramp(on);
+    }
+
+    /// Sets the fallback rays-per-cell prior used before any GPU readback count arrives.
+    pub fn set_prior_rays_per_cell(&mut self, prior: f64) {
+        self.cap.set_prior_rays_per_cell(prior);
     }
 
     /// Sets the cap on the shadow rays a frame's fill may cast (`None`: no cap, the control of

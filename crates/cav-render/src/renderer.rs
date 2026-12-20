@@ -1007,6 +1007,7 @@ impl Renderer {
             sky_disc_splat: crate::sky::SkyDiscSplatPipelines::new(
                 gpu,
                 self.sky.layout(),
+                self.sky.milky_way_layout(),
                 self.samples,
                 self.depth_format,
             ),
@@ -1557,6 +1558,7 @@ impl Renderer {
                 sg.sky.moon.enabled = false;
             }
             sg.sky.stars.enabled = true;
+            sg.sky.milky_way.enabled = true;
         } else {
             world.set_pre_exposure(1.0);
             let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1685,6 +1687,8 @@ impl Renderer {
                 Some(w) => {
                     if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
                         world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    } else {
+                        world.clear_auto_light_pending();
                     }
                     gpu.checked(|| {
                         // A tower's LOD view names an explicit list; a camera pane on the cut steps the
@@ -1728,7 +1732,10 @@ impl Renderer {
                     })
                     .map_err(HdrRouteError::Gpu)?
                 }
-                None => None,
+                None => {
+                    world.clear_auto_light_pending();
+                    None
+                }
             };
             let piece_draw = if use_gpu_pieces {
                 let prepared = pieces.prepare(
@@ -1887,12 +1894,24 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).incomplete
     }
 
+    /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
+    #[must_use]
+    pub fn has_pending_light_volume(&self) -> bool {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_pending_auto_light()
+    }
+
     /// Whether the world's chunk meshes are made off the frame, natively
     /// ([`crate::world::WorldGpu::set_background`], TASK-S25-10): on in the application's window
     /// and the flythrough bench; off by default, so that a test's frames are the same on every
     /// machine.
     pub fn set_background_meshing(&self, on: bool) {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_background(on);
+    }
+
+    /// Sets the minimum coarse LOD level (`>= 1`) drawn via smooth Dual Contouring
+    /// (`SurfaceArena`); levels below it draw as blocky `QuadArena` cubes.
+    pub fn set_surface_min_level(&self, level: u8) {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_surface_min_level(level);
     }
 
     /// Sets or clears an explicit linear-RGB background clear override (disabling the sky dome pass
@@ -2572,10 +2591,14 @@ impl Renderer {
                             return None;
                         }
                         let sky_bg = sg.active_bind_group()?;
+                        let mw_bg = sg
+                            .milky_way_bind_group()
+                            .unwrap_or_else(|| state.sky.milky_way_dummy_bind_group());
                         Some(crate::sky::HdrSkyDiscSplatContext {
                             pipelines: &state.sky_disc_splat,
                             state: &mut state.sky_disc_splat_state,
                             sky_bind_group: sky_bg,
+                            milky_way_bind_group: mw_bg,
                             resolved_depth_view: &target.resolved_depth_view,
                             hdr_depth_view: &target.depth,
                         })

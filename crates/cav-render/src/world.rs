@@ -116,6 +116,18 @@ mod mesher;
 
 /// The most chunk meshes on the GPU at once.
 pub const MAX_CHUNK_SLOTS: usize = 16_384;
+/// Default minimum coarse LOD level (`L4+`) rendered via smooth Dual Contouring (`SurfaceArena`);
+/// finer levels (`L0..L3`) render as crisp greedy-meshed voxel cubes (`QuadArena`).
+pub const DEFAULT_SURFACE_MIN_LEVEL: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceMinLevel(u8);
+
+impl Default for SurfaceMinLevel {
+    fn default() -> Self {
+        Self(DEFAULT_SURFACE_MIN_LEVEL)
+    }
+}
 /// The most coarse LOD bricks (`level >= 1`) on the GPU at once.
 pub const MAX_BRICK_SLOTS: usize = 16_384;
 /// Total GPU slot capacity across level-0 chunks (`0..MAX_CHUNK_SLOTS`) and coarse bricks
@@ -3761,6 +3773,8 @@ pub struct WorldGpu {
     manual_light: bool,
     /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
     auto_light: Option<(u64, AutoLightState)>,
+    /// True when the last `prepare_auto_light` left clipmap cells pending for the active world.
+    auto_light_pending: bool,
     /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
     /// World grid origin in metres for [`Self::haze_cores`] (`TASK-S21-23`).
@@ -3879,6 +3893,9 @@ pub struct WorldGpu {
     pub disable_coarse_stitches: bool,
     /// True to omit matter-clamped inward `L1 -> L0` transition skirts (`LT-6` GPU hole control).
     pub disable_finer_skirts: bool,
+    /// Minimum coarse LOD level (`>= 1`) drawn via smooth Dual Contouring (`SurfaceArena`);
+    /// levels below it draw via blocky greedy-meshed cubes (`QuadArena`).
+    surface_min_level: SurfaceMinLevel,
     /// True to force `morph_scale = 0.0` so interior vertices snap at level swaps without CDLOD
     /// geomorph (`gpu_ring_seams_are_hidden` control).
     pub disable_geomorph: bool,
@@ -3961,6 +3978,8 @@ struct SealCacheKey {
     world: u64,
     frame_fp: u64,
     seal_epoch: u64,
+    sway_rules_hash: u64,
+    surface_min_level: u8,
     flags: u16,
     clean: bool,
 }
@@ -4464,6 +4483,7 @@ impl WorldGpu {
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.manual_light = group.is_some();
         self.auto_light = None;
+        self.auto_light_pending = false;
         self.light = group;
         if self.light.is_none() {
             self.haze_cores.clear();
@@ -4524,6 +4544,7 @@ impl WorldGpu {
             self.sway_rules_hash = hash_pod_slice(&canonical);
             self.sway_kinds = sway_kinds_from_rules(&canonical);
             self.sway_rules = canonical;
+            self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         }
     }
 
@@ -4612,6 +4633,32 @@ impl WorldGpu {
 
     fn any_handover_contains(&self, node: (u8, ChunkKey)) -> bool {
         self.handovers.values().any(|p| p.handover.contains(node))
+    }
+
+    /// Minimum coarse LOD level (`>= 1`) rendered via smooth Dual Contouring (`SurfaceArena`).
+    #[must_use]
+    pub const fn surface_min_level(&self) -> u8 {
+        self.surface_min_level.0
+    }
+
+    /// Sets the minimum coarse LOD level (`>= 1`) rendered via smooth Dual Contouring
+    /// (`SurfaceArena`). Levels below it render as crisp blocky `QuadArena` cubes when `frame.bricks`
+    /// provides them.
+    pub fn set_surface_min_level(&mut self, level: u8) {
+        let clamped = level.max(1);
+        if self.surface_min_level.0 != clamped {
+            self.surface_min_level = SurfaceMinLevel(clamped);
+            self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
+        }
+    }
+
+    const fn effective_surface_min_level(&self, frame: &WorldFrame) -> u8 {
+        if frame.surface_min_level > 0 { frame.surface_min_level } else { self.surface_min_level.0 }
+    }
+
+    fn use_surface_for(&self, frame: &WorldFrame, key: &(u8, ChunkKey)) -> bool {
+        let min_level = self.effective_surface_min_level(frame);
+        frame.surfaces.contains_key(key) && (key.0 >= min_level || !frame.bricks.contains_key(key))
     }
 
     /// Whether octree node `node` (`(level, key)`) is ready to draw on the GPU for `frame`:
@@ -4888,6 +4935,7 @@ impl WorldGpu {
             force_face_morph_zero: self.force_face_morph_zero,
             disable_coarse_stitches: self.disable_coarse_stitches,
             disable_finer_skirts: self.disable_finer_skirts,
+            surface_min_level: self.surface_min_level,
             disable_geomorph: self.disable_geomorph,
             fixed_morph: self.fixed_morph,
             morph_scale_override: self.morph_scale_override,
@@ -5090,6 +5138,16 @@ impl WorldGpu {
         self.sun_shadow.as_ref().map(crate::sun_shadow::SunShadowGpu::windows)
     }
 
+    pub(crate) fn clear_auto_light_pending(&mut self) {
+        self.auto_light_pending = false;
+    }
+
+    /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
+    #[must_use]
+    pub(crate) fn has_pending_auto_light(&self) -> bool {
+        self.auto_light_pending
+    }
+
     /// Lazily builds and updates a shadowed [`crate::light_volume::LightVolume`] from
     /// [`cav_sim::world::World::emitters`] when `resolved_look.emitter_light` is active and no
     /// manual light volume was attached.
@@ -5102,10 +5160,17 @@ impl WorldGpu {
         complete: bool,
     ) {
         if self.manual_light || frame.glow.is_empty() {
+            self.auto_light_pending = false;
             return;
         }
-        let Some(grid) = frame.grid else { return };
-        let Some(world_spec) = scene.world.as_ref() else { return };
+        let Some(grid) = frame.grid else {
+            self.auto_light_pending = false;
+            return;
+        };
+        let Some(world_spec) = scene.world.as_ref() else {
+            self.auto_light_pending = false;
+            return;
+        };
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
@@ -5113,10 +5178,12 @@ impl WorldGpu {
             let sim_world = cav_sim::world::World::new(world_spec);
             let Ok(tree) = sim_world.emitters() else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             };
             if tree.is_empty() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
@@ -5126,16 +5193,21 @@ impl WorldGpu {
             params.strata = 1;
             let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             };
             let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
             vol.set_fast_partial_vis(true);
-            vol.set_ray_cap(Some(200_000));
+            vol.set_finest_first(true);
+            vol.set_ramp(false);
+            vol.set_prior_rays_per_cell(64.0);
+            vol.set_ray_cap(Some(500_000));
             vol.set_time_cap(Some(40.0));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
+                self.auto_light_pending = false;
                 return;
             }
             let occ_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
@@ -5160,12 +5232,11 @@ impl WorldGpu {
             ));
         }
         let Some((_, AutoLightState::Active(active))) = &mut self.auto_light else {
+            self.auto_light_pending = false;
             return;
         };
         let target_rel = (camera.origin - grid.origin).to_array();
         let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-        let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
-        let target_moved = active.last_target != Some(target_rel);
         let occ_changed = active.occ_print != now_print;
         if occ_changed {
             let next_snapshot = Arc::new(ShadowOccupancy {
@@ -5176,8 +5247,11 @@ impl WorldGpu {
                 *guard = next_snapshot;
             }
             active.occ_print = now_print;
+            active.volume.invalidate_shadows();
         }
-        if complete || any_pending || target_moved {
+        let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        let target_moved = active.last_target != Some(target_rel);
+        if complete || any_pending || target_moved || occ_changed {
             let snapshot = Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
@@ -5217,18 +5291,21 @@ impl WorldGpu {
                     }
                 });
                 active.volume.set_guards(true);
-                active.volume.set_ray_cap(Some(200_000));
+                active.volume.set_ramp(false);
+                active.volume.set_ray_cap(Some(500_000));
                 active.volume.set_time_cap(Some(40.0));
             } else {
                 let _ = gpu.checked(|| {
-                    active.volume.update_lazy(gpu, target_rel, 4_096, &solid);
+                    active.volume.update_lazy(gpu, target_rel, 8_192, &solid);
                 });
             }
-            if target_moved || any_pending {
+            if target_moved || any_pending || occ_changed {
                 active.volume.set_fetch(gpu, &active.volume.fetch_for(target_rel));
             }
             active.last_target = Some(target_rel);
         }
+        self.auto_light_pending =
+            (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         self.light = Some(active.volume.fetch_group().clone());
         self.haze_cores = active.volume.haze_cores().to_vec();
         self.haze_grid_origin = grid.origin;
@@ -5333,7 +5410,7 @@ impl WorldGpu {
         };
         let per_chunk = self.per_chunk_draw;
         let stitches_on = !self.disable_coarse_stitches;
-        let skirts_on = !self.disable_finer_skirts && key.0 == 1;
+        let skirts_on = !self.disable_finer_skirts && key.0 == self.effective_surface_min_level(frame);
         let want_key = (coarse_face, finer_face, finer_27, stitches_on, skirts_on, per_chunk);
         let up_to_date = self.surfaces.get(&key).is_some_and(|gs| {
             gs.count != u32::MAX
@@ -5527,6 +5604,8 @@ impl WorldGpu {
         handover_in: &CutHandover,
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
+        self.seal_cache = None;
+        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         self.notes.clear();
         self.marched = 0.0;
         if self.world != frame.world {
@@ -5566,39 +5645,37 @@ impl WorldGpu {
         let effective_complete =
             complete || (stream_is_empty && frame.pending == 0 && self.meshes_a_frame.is_none());
 
-        {
-            // Drop GPU copies that are neither drawn by any active pane's handover nor resident in `frame`.
-            let evict_meshes: Vec<ChunkKey> = self
-                .meshes
-                .keys()
-                .chain(self.empty.keys())
-                .copied()
-                .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k))
-                .collect();
-            for k in evict_meshes {
-                self.drop_mesh(k);
-            }
-            let evict_surfaces: Vec<(u8, ChunkKey)> = self
-                .surfaces
-                .keys()
-                .copied()
-                .filter(|item| !self.any_handover_contains(*item) && !frame.surfaces.contains_key(item))
-                .collect();
-            for item in evict_surfaces {
-                self.drop_surface(item);
-            }
-            let evict_bricks: Vec<(u8, ChunkKey)> = self
-                .bricks
-                .keys()
-                .copied()
-                .filter(|item| {
-                    frame.surfaces.contains_key(item)
-                        || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
-                })
-                .collect();
-            for item in evict_bricks {
-                self.drop_brick(item);
-            }
+        // Drop GPU copies that are neither drawn by any active pane's handover nor resident in `frame`.
+        let evict_meshes: Vec<ChunkKey> = self
+            .meshes
+            .keys()
+            .chain(self.empty.keys())
+            .copied()
+            .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k))
+            .collect();
+        for k in evict_meshes {
+            self.drop_mesh(k);
+        }
+        let evict_surfaces: Vec<(u8, ChunkKey)> = self
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
+            .collect();
+        for item in evict_surfaces {
+            self.drop_surface(item);
+        }
+        let evict_bricks: Vec<(u8, ChunkKey)> = self
+            .bricks
+            .keys()
+            .copied()
+            .filter(|item| {
+                self.use_surface_for(frame, item)
+                    || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+            })
+            .collect();
+        for item in evict_bricks {
+            self.drop_brick(item);
         }
 
         let mut candidate_l0: HashSet<ChunkKey> = HashSet::default();
@@ -5874,22 +5951,20 @@ impl WorldGpu {
         // Reserve slots and upload all resident smooth coarse surfaces (`frame.surfaces`, `level >= 1`)
         // and any fallback cubic coarse bricks (`frame.bricks` without a `frame.surfaces` entry),
         // independent of frustum so `Handover::drawn` and `SwapLog` never depend on camera orientation.
-        let far_keys: Vec<(u8, ChunkKey)> = {
-            let mut fk: Vec<(u8, ChunkKey)> = frame
-                .surfaces
-                .keys()
-                .chain(frame.bricks.keys().filter(|k| !frame.surfaces.contains_key(*k)))
-                .copied()
-                .filter(|(level, _)| *level > 0)
-                .collect();
-            fk.sort_by(|a, b| {
-                let da = (grid.brick_box(a.0, a.1).centre() - eye).length();
-                let db = (grid.brick_box(b.0, b.1).centre() - eye).length();
-                da.total_cmp(&db).then(a.cmp(b))
-            });
-            fk.dedup();
-            fk
-        };
+        let mut far_keys: Vec<(u8, ChunkKey)> = frame
+            .surfaces
+            .keys()
+            .filter(|k| self.use_surface_for(frame, k))
+            .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
+            .copied()
+            .filter(|(level, _)| *level > 0)
+            .collect();
+        far_keys.sort_by(|a, b| {
+            let da = (grid.brick_box(a.0, a.1).centre() - eye).length();
+            let db = (grid.brick_box(b.0, b.1).centre() - eye).length();
+            da.total_cmp(&db).then(a.cmp(b))
+        });
+        far_keys.dedup();
 
         let mut coarse_mesh_buf = Mesh::default();
         let mut coarse_sway_buf = Vec::new();
@@ -5897,7 +5972,9 @@ impl WorldGpu {
             (!effective_complete && self.meshes_a_frame.is_none()).then_some((meshing, MESH_MILLISECONDS));
         let mut deferred = false;
         for &key in &far_keys {
-            if let Some(surface) = frame.surfaces.get(&key) {
+            if self.use_surface_for(frame, &key)
+                && let Some(surface) = frame.surfaces.get(&key)
+            {
                 if self.bricks.contains_key(&key) {
                     self.drop_brick(key);
                 }
@@ -5969,9 +6046,10 @@ impl WorldGpu {
             .collect();
         let stitches_on = !self.disable_coarse_stitches;
         let skirts_off = self.disable_finer_skirts;
+        let surface_min_level = self.effective_surface_min_level(frame);
         for &key in &far_keys {
             if let Some(gs) = self.surfaces.get(&key) {
-                let skirts_on = !skirts_off && key.0 == 1;
+                let skirts_on = !skirts_off && key.0 == surface_min_level;
                 let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
                 let buffers_ready = gs.count == 0
                     || if per_chunk {
@@ -6052,6 +6130,8 @@ impl WorldGpu {
                         world: frame.world,
                         frame_fp,
                         seal_epoch: epoch_before,
+                        sway_rules_hash: self.sway_rules_hash,
+                        surface_min_level,
                         flags,
                         clean: !pre_deferred,
                     })
@@ -6173,8 +6253,13 @@ impl WorldGpu {
                 let drawn_coarse_vec: Vec<(u8, ChunkKey)> = drawn_coarse.iter().copied().collect();
                 for key in drawn_coarse_vec {
                     if self.surfaces.contains_key(&key) {
-                        let (c27, f27, cf, ff) =
-                            surface_neighbour_masks(&drawn_set, &has_finer_set, key.0, key.1);
+                        let (c27, f27, cf, ff) = surface_neighbour_masks(
+                            &drawn_set,
+                            &has_finer_set,
+                            key.0,
+                            key.1,
+                            surface_min_level,
+                        );
                         surface_masks.insert(key, (c27, f27));
                         uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
                     } else {
@@ -6203,6 +6288,8 @@ impl WorldGpu {
                         world: frame.world,
                         frame_fp,
                         seal_epoch: self.seal_cache_epoch,
+                        sway_rules_hash: self.sway_rules_hash,
+                        surface_min_level,
                         flags,
                         clean: true,
                     }),
@@ -6242,7 +6329,7 @@ impl WorldGpu {
             .surfaces
             .keys()
             .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !frame.surfaces.contains_key(item))
+            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
             .collect();
         for item in post_evict_surfaces {
             self.drop_surface(item);
@@ -6251,7 +6338,10 @@ impl WorldGpu {
             .bricks
             .keys()
             .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+            .filter(|item| {
+                self.use_surface_for(frame, item)
+                    || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+            })
             .collect();
         for item in post_evict_bricks {
             self.drop_brick(item);
@@ -7108,6 +7198,8 @@ impl WorldGpu {
         list: Option<&[(u8, ChunkKey)]>,
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
+        self.seal_cache = None;
+        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         self.notes.clear();
         self.marched = 0.0;
         if self.world != frame.world {
@@ -7157,7 +7249,8 @@ impl WorldGpu {
         let mut far: Vec<(u8, ChunkKey)> = frame
             .surfaces
             .keys()
-            .chain(frame.bricks.keys().filter(|k| !frame.surfaces.contains_key(*k)))
+            .filter(|k| self.use_surface_for(frame, k))
+            .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
             .copied()
             .filter(|&(level, key)| level > 0 && selected(level, key))
             .collect();
@@ -7183,7 +7276,7 @@ impl WorldGpu {
             .surfaces
             .keys()
             .copied()
-            .filter(|k| !self.any_handover_contains(*k) && !frame.surfaces.contains_key(k))
+            .filter(|k| !self.any_handover_contains(*k) && !self.use_surface_for(frame, k))
             .collect();
         for key in gone_surfaces {
             self.drop_surface(key);
@@ -7193,7 +7286,7 @@ impl WorldGpu {
             .keys()
             .copied()
             .filter(|k| {
-                frame.surfaces.contains_key(k)
+                self.use_surface_for(frame, k)
                     || (!self.any_handover_contains(*k) && !frame.bricks.contains_key(k))
             })
             .collect();
@@ -7730,7 +7823,7 @@ impl WorldGpu {
             .copied()
             .collect();
         for &key in &far {
-            let is_surface = frame.surfaces.contains_key(&key);
+            let is_surface = self.use_surface_for(frame, &key);
             if is_surface {
                 if self.bricks.contains_key(&key) {
                     self.drop_brick(key);
@@ -7757,7 +7850,7 @@ impl WorldGpu {
                 ));
                 break;
             };
-            if let Some(surface) = frame.surfaces.get(&key) {
+            if is_surface && let Some(surface) = frame.surfaces.get(&key) {
                 self.surfaces.insert(
                     key,
                     GpuSurface {
@@ -7887,10 +7980,11 @@ impl WorldGpu {
         let mut surface_masks: HashMap<(u8, ChunkKey), (u32, u32)> = HashMap::default();
         let mut coarse_mesh_buf = Mesh::default();
         let mut coarse_sway_bytes = Vec::new();
+        let surface_min_level = self.effective_surface_min_level(frame);
         for &key in &order {
             if self.surfaces.contains_key(&key) {
                 let (c27, f27, cf, ff) =
-                    surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1);
+                    surface_neighbour_masks(&partition_set, &has_finer_set, key.0, key.1, surface_min_level);
                 surface_masks.insert(key, (c27, f27));
                 uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, cf, ff, f27);
                 continue;
@@ -8800,8 +8894,15 @@ fn surface_neighbour_masks(
     has_finer_set: &HashSet<(u8, ChunkKey)>,
     level: u8,
     key: ChunkKey,
+    surface_min_level: u8,
 ) -> (u32, u32, u8, u8) {
-    cav_sim::world::coarse::surface_neighbour_masks(drawn_set, has_finer_set, level, key)
+    cav_sim::world::coarse::surface_neighbour_masks_at(
+        drawn_set,
+        has_finer_set,
+        level,
+        key,
+        surface_min_level,
+    )
 }
 
 impl Persistent {
@@ -11311,7 +11412,7 @@ mod tests {
         let drawn: HashSet<(u8, ChunkKey)> =
             [(1, k(0, 0, 0)), (2, k(-1, 0, 0)), (0, k(2, 0, 0))].into_iter().collect();
         let has_finer = build_has_finer_set(&drawn);
-        let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn, &has_finer, 1, k(0, 0, 0));
+        let (c27, f27, cf, ff) = surface_neighbour_masks(&drawn, &has_finer, 1, k(0, 0, 0), 1);
         let std_drawn: std::collections::HashSet<(u8, ChunkKey)> = drawn.iter().copied().collect();
         let std_finer = cav_sim::world::coarse::build_has_finer_set(&std_drawn);
         assert_eq!(
@@ -11331,7 +11432,7 @@ mod tests {
         // Control: at L2 facing smooth L1 (`nl == 1`), `finer_27` marks `+X` while `finer_face` (L1->L0 skirts) stays 0.
         let drawn_l2: HashSet<(u8, ChunkKey)> = [(2, k(0, 0, 0)), (1, k(2, 0, 0))].into_iter().collect();
         let has_finer_l2 = build_has_finer_set(&drawn_l2);
-        let (_, f27_l2, _, ff_l2) = surface_neighbour_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0));
+        let (_, f27_l2, _, ff_l2) = surface_neighbour_masks(&drawn_l2, &has_finer_l2, 2, k(0, 0, 0), 1);
         assert_ne!(f27_l2 & neighbour_27_bit([1, 0, 0]), 0);
         assert_eq!(ff_l2, 0, "L2 facing smooth L1 must not activate L1->L0 finer_skirts");
 
@@ -12457,5 +12558,146 @@ mod tests {
                 "level {k} must finish draining in complete mode"
             );
         }
+        assert!(!world_gpu.has_pending_auto_light(), "complete fill must leave no pending light cells");
+    }
+
+    #[test]
+    fn has_pending_auto_light_tracks_state_and_resets_cleanly() {
+        let mut world_gpu = WorldGpu::default();
+        assert!(!world_gpu.has_pending_auto_light());
+        world_gpu.auto_light_pending = true;
+        assert!(world_gpu.has_pending_auto_light());
+        world_gpu.clear_auto_light_pending();
+        assert!(!world_gpu.has_pending_auto_light());
+        world_gpu.auto_light_pending = true;
+        world_gpu.reset_for_world(42);
+        assert!(!world_gpu.has_pending_auto_light());
+    }
+
+    #[test]
+    fn gpu_auto_light_interactive_pending_and_occ_invalidation() {
+        let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow = Some(cav_sim::GlowSpec {
+            colour: "#ffb84d".into(),
+            radiance: 0.025,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let world_spec = cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces: vec![cav_sim::world::PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: cav_sim::world::PieceKind::Box { centre: [0.0, 0.0, 1.0], size: [1.0, 1.0, 1.0] },
+            }],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let sim_world = cav_sim::world::World::new(&world_spec);
+        let mut scene = cav_sim::SceneSpec::room();
+        scene.room = None;
+        scene.floor = None;
+        scene.array.towers.clear();
+        scene.world = Some(world_spec);
+        let view = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let camera = crate::Camera::new(&view, 1.6);
+
+        let mut frame = cav_sim::world::clipmap::WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: 7,
+            ..Default::default()
+        };
+        let mut world_gpu = WorldGpu::default();
+        // Interactive frame with chunks not yet streamed: stays pending and advances > 4 cells.
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        assert!(world_gpu.has_pending_auto_light());
+        let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
+            panic!("expected active auto_light volume");
+        };
+        let total = 3 * (crate::light_volume::SIDE as u64).pow(3);
+        let pending_after_one: u64 =
+            (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum();
+        assert!(
+            total - pending_after_one > crate::light_shadow::PROBE_CELLS,
+            "interactive fill must advance well beyond PROBE_CELLS on frame 1 (filled {})",
+            total - pending_after_one
+        );
+
+        // Drain via complete mode, then simulate a newly streamed chunk arriving (`occ_changed`).
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        assert!(!world_gpu.has_pending_auto_light());
+        let key = ChunkKey::new(0, 0, 0);
+        if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
+            frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+        }
+        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        assert!(
+            world_gpu.has_pending_auto_light(),
+            "streaming new occupancy must invalidate and resume pending fills"
+        );
+    }
+
+    #[test]
+    fn default_surface_min_level_routes_mid_lods_to_quads_and_far_lods_to_surfaces() {
+        let mut world_gpu = WorldGpu::default();
+        assert_eq!(world_gpu.surface_min_level(), DEFAULT_SURFACE_MIN_LEVEL);
+        assert_eq!(world_gpu.surface_min_level(), 4);
+
+        let mut frame = WorldFrame::default();
+        let k0 = ChunkKey::new(0, 0, 0);
+        let brick = Arc::new(Brick::empty(1, k0));
+        for lvl in 1..=5u8 {
+            frame.bricks.insert((lvl, k0), Arc::new(Brick::empty(lvl, k0)));
+            let empty_cb = cav_core::voxel::coarse::CoarseBrick::empty(lvl, k0);
+            let empty_sm = cav_core::voxel::coarse::mesh::surface_mesh(
+                &cav_core::voxel::coarse::mesh::Neighbourhood::alone(&empty_cb),
+                &[],
+            );
+            frame.surfaces.insert((lvl, k0), Arc::new(empty_sm));
+        }
+        // Under default surface_min_level = 4, L1..L3 route to QuadArena (bricks) while L4..L5 route
+        // to SurfaceArena (surfaces).
+        for lvl in 1..=3u8 {
+            assert!(!world_gpu.use_surface_for(&frame, &(lvl, k0)), "L{lvl} must route to QuadArena");
+        }
+        for lvl in 4..=5u8 {
+            assert!(world_gpu.use_surface_for(&frame, &(lvl, k0)), "L{lvl} must route to SurfaceArena");
+        }
+        // Manual surface-only frames (no `frame.bricks` entry) still render via SurfaceArena.
+        frame.bricks.remove(&(2, k0));
+        assert!(world_gpu.use_surface_for(&frame, &(2, k0)));
+        frame.bricks.insert((2, k0), brick);
+
+        // `frame.surface_min_level > 0` overrides `WorldGpu::surface_min_level` so Streaming and
+        // WorldGpu stay in sync even without calling `WorldGpu::set_surface_min_level`.
+        frame.surface_min_level = 1;
+        assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
+        frame.surface_min_level = 0;
+        assert!(!world_gpu.use_surface_for(&frame, &(1, k0)));
+
+        // Switching `set_surface_min_level(1)` routes L1+ to SurfaceArena and preserves across world reset.
+        world_gpu.set_surface_min_level(1);
+        assert_eq!(world_gpu.surface_min_level(), 1);
+        assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
+        world_gpu.reset_for_world(42);
+        assert_eq!(world_gpu.surface_min_level(), 1);
     }
 }

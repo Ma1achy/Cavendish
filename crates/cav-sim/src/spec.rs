@@ -2937,4 +2937,41 @@ mod tests {
         // Control: the default scene warns of nothing.
         assert!(SceneSpec::room().reach_warnings().is_empty());
     }
+
+    #[test]
+    fn calibrated_library_scenes_parse_with_s21_40_radiances_and_instant_auto_exposure() {
+        for name in [
+            "aegean-village",
+            "lighting-plaza",
+            "alpine-valley",
+            "acoustics-courtyard",
+            "lod-canyon",
+            "sway-garden",
+            "tree-arboretum",
+            "weather-observatory",
+        ] {
+            let spec = crate::load(name).unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
+            assert_eq!(spec.validate(), Ok(()), "{name} failed validation");
+            let post = spec.look.post.as_ref().unwrap_or_else(|| panic!("{name} missing look.post"));
+            assert_eq!(post.exposure_ev, 0.0, "{name} must have exposure_ev == 0.0");
+            assert_eq!(
+                post.auto_exposure,
+                crate::look::AutoExposureSpec::Instant,
+                "{name} must use AutoExposureSpec::Instant"
+            );
+            let world = spec.world.as_ref().unwrap_or_else(|| panic!("{name} missing world"));
+            let glowing: Vec<_> = world
+                .materials
+                .iter()
+                .filter_map(|m| m.glow.as_ref().map(|g| (&m.label, g.radiance)))
+                .collect();
+            assert!(!glowing.is_empty(), "{name} should have calibrated glow materials");
+            for (label, rad) in glowing {
+                assert!(
+                    rad > 0.0 && rad <= 0.1,
+                    "{name}.{label} radiance {rad} is outside S21-40 photometric range"
+                );
+            }
+        }
+    }
 }

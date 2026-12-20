@@ -87,6 +87,18 @@ pub const STEP_MILLISECONDS: f64 = 6.0;
 /// The most keys known to be empty that are remembered (past it they are forgotten and made
 /// again if wanted).
 pub const MAX_KNOWN_EMPTY: usize = 1 << 20;
+/// Default minimum coarse LOD level (`L4+`) rendered via smooth Dual Contouring (`SurfaceArena`);
+/// finer levels (`L0..L3`) render as crisp greedy-meshed voxel cubes (`QuadArena`).
+pub const DEFAULT_SURFACE_MIN_LEVEL: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceMinLevel(u8);
+
+impl Default for SurfaceMinLevel {
+    fn default() -> Self {
+        Self(DEFAULT_SURFACE_MIN_LEVEL)
+    }
+}
 
 /// One thing to make: a chunk (level 0) or a brick of a level above.
 type Want = (u8, ChunkKey);
@@ -162,6 +174,9 @@ pub struct Streaming {
     /// boxes, the seams' band), which is the control. On by default in [`crate::Engine::new`]
     /// (unless `CAV_CUT=0`); off on bare [`Streaming::default`] for clipmap tests.
     pub use_cut: bool,
+    /// Minimum coarse LOD level (`>= 1`) that builds smooth Dual Contouring `SurfaceMesh`es
+    /// (`DEFAULT_SURFACE_MIN_LEVEL = 4`, so `L1..L3` build crisp blocky `Brick`s only).
+    surface_min_level: SurfaceMinLevel,
     /// Each camera pane's cut and handover, and what is not yet known of it ([`Self::step`] makes it).
     cuts: cuts::PaneCuts,
     /// Non-cut wants from the last refresh (tower neighbourhood chunks and tower `LodView` lists),
@@ -952,6 +967,7 @@ impl SharedCoarseMemo {
         world: &World,
         level: u8,
         key: ChunkKey,
+        surface_min_level: u8,
     ) -> Result<
         Option<(Arc<cav_core::voxel::coarse::CoarseBrick>, cav_core::voxel::coarse::mesh::SurfaceMesh)>,
         String,
@@ -966,10 +982,11 @@ impl SharedCoarseMemo {
             }
         };
         SURFACE_MESHER.with(|mesher| {
-            world.build_linked_surface_with(
+            world.build_linked_surface_with_skirts(
                 level,
                 key,
                 top_level,
+                level == surface_min_level,
                 &mut mesher.borrow_mut(),
                 &mut fetch_brick,
                 &mut |p_level, pk, m, _fb| self.get_parent_surface(world, p_level, pk, m),
@@ -1004,6 +1021,33 @@ impl Streaming {
     #[must_use]
     pub fn caps(&self) -> Caps {
         self.caps
+    }
+
+    /// Minimum coarse LOD level (`>= 1`) that builds smooth Dual Contouring `SurfaceMesh`es.
+    #[must_use]
+    pub const fn surface_min_level(&self) -> u8 {
+        self.surface_min_level.0
+    }
+
+    /// Sets the minimum coarse LOD level (`>= 1`) that builds smooth Dual Contouring
+    /// `SurfaceMesh`es (`L1..level-1` build blocky `Brick`s only), evicting stale coarse
+    /// bricks/surfaces so mid-session toggles rebuild cleanly.
+    pub fn set_surface_min_level(&mut self, level: u8) {
+        let clamped = SurfaceMinLevel(level.max(1));
+        if self.surface_min_level != clamped {
+            self.surface_min_level = clamped;
+            self.frame.surface_min_level = clamped.0;
+            self.maker = None;
+            self.asked.clear();
+            self.full = false;
+            self.cut_wants_dirty = true;
+            let keep_l0: HashSet<Want> = self.frame.chunks.keys().map(|&k| (0, k)).collect();
+            self.retain_resident(&keep_l0);
+            self.queue.retain(|w| w.0 == 0);
+            self.frame.waiting.retain(|w| w.0 == 0);
+            self.frame.pending = self.queue.len();
+            self.keep.retain(|w| w.0 == 0);
+        }
     }
 
     /// Reads and writes chunks through the region files under `folder` from now on (natively;
@@ -1260,6 +1304,7 @@ impl Streaming {
                 caps: self.caps,
                 background,
                 use_cut,
+                surface_min_level: self.surface_min_level,
                 cuts,
                 ..Self::default()
             };
@@ -1282,6 +1327,7 @@ impl Streaming {
                 caps: self.caps,
                 background: self.background,
                 use_cut: self.use_cut,
+                surface_min_level: self.surface_min_level,
                 #[cfg(test)]
                 disable_cut_sink: self.disable_cut_sink,
                 cuts,
@@ -1295,7 +1341,12 @@ impl Streaming {
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
         let Some(extent) = self.world_extent else {
-            self.frame = WorldFrame { grid: Some(world.grid), world: hash, ..WorldFrame::default() };
+            self.frame = WorldFrame {
+                grid: Some(world.grid),
+                world: hash,
+                surface_min_level: self.surface_min_level.0,
+                ..WorldFrame::default()
+            };
             return;
         };
         let grid = world.grid;
@@ -1428,6 +1479,7 @@ impl Streaming {
         self.frame.colour_rules.clone_from(&world.colour_rules);
         self.frame.ring = n;
         self.frame.levels = count;
+        self.frame.surface_min_level = self.surface_min_level.0;
         self.frame.extent = Some(extent);
         self.frame.world = hash;
 
@@ -1776,12 +1828,15 @@ impl Streaming {
         keep_ancestors: bool,
     ) -> bool {
         let started = web_time::Instant::now();
-        if self.maker.as_ref().is_none_or(|m| m.hash != hash || m.use_cut != self.use_cut) {
+        if self.maker.as_ref().is_none_or(|m| {
+            m.hash != hash || m.use_cut != self.use_cut || m.surface_min_level != self.surface_min_level.0
+        }) {
             let cache = self.cache.clone();
             let memo = Arc::clone(&self.coarse_memo);
             self.maker = Some(maker::Maker::new(
                 hash,
                 self.use_cut,
+                self.surface_min_level.0,
                 Arc::clone(world),
                 cache,
                 memo,
@@ -1961,8 +2016,9 @@ impl Streaming {
                 })
                 .collect();
             let use_cut = self.use_cut;
+            let surface_min_level = self.surface_min_level.0;
             let memo_ref = self.coarse_memo.as_ref();
-            let make_one = |want: &Want| make_one(world, *want, use_cut, Some(memo_ref));
+            let make_one = |want: &Want| make_one(world, *want, use_cut, surface_min_level, Some(memo_ref));
             let missing: Vec<usize> = (0..batch.len()).filter(|&i| found[i].is_none()).collect();
             if missing.len() > 1 {
                 let prof_ctx = cav_prof::context();
@@ -2101,7 +2157,13 @@ thread_local! {
 }
 
 /// Makes one chunk (level 0) or coarse brick/surface of `world`, as wanted.
-fn make_one(world: &World, (level, key): Want, use_cut: bool, memo: Option<&SharedCoarseMemo>) -> Made {
+fn make_one(
+    world: &World,
+    (level, key): Want,
+    use_cut: bool,
+    surface_min_level: u8,
+    memo: Option<&SharedCoarseMemo>,
+) -> Made {
     cav_prof::span!(L2, "stream.make", u32::from(level));
     if level == 0 {
         let res = match memo {
@@ -2114,19 +2176,53 @@ fn make_one(world: &World, (level, key): Want, use_cut: bool, memo: Option<&Shar
         }
     } else if !use_cut {
         Made::Brick(world.brick(level, key))
-    } else {
+    } else if level < surface_min_level {
         let built = match memo {
-            Some(shared) => shared.build_linked_surface(world, level, key),
+            Some(shared) if world.base.is_none() && level <= 2 => {
+                shared.get_brick_for_mesh(world, level, key)
+            }
+            Some(shared) => shared.get_brick(world, level, key),
             None => {
                 let mut local_bricks = cav_core::voxel::coarse::CoarseCache::new();
-                let mut local_parents = BTreeMap::new();
+                world.coarse_brick(level, key, &mut local_bricks)
+            }
+        };
+        match built {
+            Ok(Some(cb)) => {
+                let brick = cb.to_brick().unwrap_or_else(|| cav_core::voxel::world::Brick::empty(level, key));
+                Made::Brick(Some(brick))
+            }
+            Ok(None) => Made::Brick(None),
+            Err(why) => {
+                Made::Refused(format!("coarse brick ({level}, {:?}) is not drawn: {why}", key.to_array()))
+            }
+        }
+    } else {
+        let built = match memo {
+            Some(shared) => shared.build_linked_surface(world, level, key, surface_min_level),
+            None => {
+                let mut local_bricks = cav_core::voxel::coarse::CoarseCache::new();
+                let mut local_parents: cav_sim::world::coarse::ParentSurfaceCache = BTreeMap::new();
+                let top_level = cav_sim::world::cut::WorldCut::new(world)
+                    .map_or(0, |w| cav_sim::world::cut::CutSource::top_level(&w));
                 SURFACE_MESHER.with(|mesher| {
-                    world.coarse_surface_linked_cached(
+                    world.build_linked_surface_with_skirts(
                         level,
                         key,
-                        &mut local_bricks,
-                        &mut local_parents,
+                        top_level,
+                        level == surface_min_level,
                         &mut mesher.borrow_mut(),
+                        &mut |lvl, k| world.coarse_brick(lvl, k, &mut local_bricks),
+                        &mut |p_level, pk, m, fb| {
+                            if let Some(cached) = local_parents.get(&(p_level, pk)) {
+                                return Ok(cached.clone());
+                            }
+                            let built = world
+                                .build_unlinked_surface_with(p_level, pk, m, fb)?
+                                .map(|(pb, sm)| (world.parent_error_cells(p_level - 1, &pb), Arc::new(sm)));
+                            local_parents.insert((p_level, pk), built.clone());
+                            Ok(built)
+                        },
                     )
                 })
             }
@@ -2739,6 +2835,7 @@ pub(crate) mod tests {
 
         let run_case = |background: bool, disable_sink: bool, target_v: &ViewSpec| {
             let mut s = Streaming { use_cut: true, disable_cut_sink: disable_sink, ..Streaming::default() };
+            s.set_surface_min_level(1);
             s.set_background(background);
             let vs = std::slice::from_ref(target_v);
             s.refresh(&spec, vs, &contents);
@@ -2794,5 +2891,52 @@ pub(crate) mod tests {
         let (list_far, _, surf_far) = run_case(false, false, &other_view);
         assert_ne!(list_1, list_far, "control: moving camera from 55 m to 180 m must change the cut");
         assert_ne!(surf_1.keys().collect::<Vec<_>>(), surf_far.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn default_surface_min_level_routes_mid_lods_to_bricks_and_far_lods_to_surfaces() {
+        let mut spec = cav_sim::dev::cut_down(&cav_sim::dev::town(), 40.0);
+        spec.array.towers.clear();
+        spec.world.as_mut().unwrap().lod.error_px = 4.0;
+        let contents = [PaneContent::Scene];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        assert_eq!(s.surface_min_level(), DEFAULT_SURFACE_MIN_LEVEL);
+        assert_eq!(s.surface_min_level(), 4);
+
+        // Include a high-altitude view so the cut includes L4+ far terrain alongside L1..L3 mid LODs.
+        let view_far = view_above([0.0, 0.0, 0.0], 1500.0);
+        let view_mid = view_above([0.0, 0.0, 0.0], 120.0);
+        for v in [view_mid.clone(), view_far] {
+            let vs = [v];
+            s.refresh(&spec, &vs, &contents);
+            settle_cut(&mut s, &spec, &vs, &contents);
+            s.refresh(&spec, &vs, &contents);
+            let frame = s.frame().unwrap();
+            assert!(
+                frame.surfaces.keys().all(|&(lvl, _)| lvl >= 4),
+                "L1..L3 must never emit SurfaceMesh entries under default surface_min_level=4"
+            );
+            assert!(
+                frame.bricks.keys().any(|&(lvl, _)| (1..=3).contains(&lvl))
+                    || frame.surfaces.keys().any(|&(lvl, _)| lvl >= 4),
+                "settled cut must populate mid-LOD bricks or L4+ surfaces"
+            );
+            assert_eq!(frame.surface_min_level, 4);
+        }
+
+        // Toggling `set_surface_min_level(1)` mid-session evicts stale coarse bricks/surfaces and
+        // updates `frame.surface_min_level`.
+        s.set_surface_min_level(1);
+        assert_eq!(s.surface_min_level(), 1);
+        let cleared = s.frame().unwrap();
+        assert_eq!(cleared.surface_min_level, 1);
+        assert!(cleared.bricks.is_empty() && cleared.surfaces.is_empty());
+        let vs = [view_mid];
+        s.refresh(&spec, &vs, &contents);
+        settle_cut(&mut s, &spec, &vs, &contents);
+        s.refresh(&spec, &vs, &contents);
+        let after_toggle = s.frame().unwrap();
+        assert_eq!(after_toggle.surface_min_level, 1);
+        assert!(!after_toggle.surfaces.is_empty());
     }
 }

@@ -2084,6 +2084,14 @@ impl Engine {
         self.generation += 1;
     }
 
+    /// Sets the minimum coarse LOD level (`>= 1`) that renders with smooth Dual Contouring
+    /// surfaces (`DEFAULT_SURFACE_MIN_LEVEL = 4`, keeping `L0..L3` as crisp blocky voxel cubes).
+    pub fn set_surface_min_level(&mut self, level: u8) {
+        self.world.set_surface_min_level(level);
+        self.refresh_world_cuts();
+        self.generation += 1;
+    }
+
     /// The world's streaming: what is resident and queued, its cache and its picture's bands.
     #[must_use]
     pub fn streaming(&self) -> &crate::world::Streaming {

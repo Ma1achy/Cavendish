@@ -1168,6 +1168,7 @@ fn gpu_lt6_smooth_two_to_one_cut_has_zero_holes_across_morph_factors() {
     let (frame, lod) = lt6_smooth_two_to_one_fixture();
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let size = [480u32, 270];
     let target = PaneTarget::new(&gpu, size);
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
@@ -1216,6 +1217,7 @@ fn gpu_lt6_smooth_two_to_one_cut_unpinned_control_cracks() {
     let (frame, lod) = lt6_smooth_two_to_one_fixture();
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let size = [480u32, 270];
     let target = PaneTarget::new(&gpu, size);
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
@@ -1350,6 +1352,7 @@ fn gpu_lt6_unbalanced_two_level_smooth_cut_control_cracks() {
 
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let size = [480u32, 270];
     let target = PaneTarget::new(&gpu, size);
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
@@ -1478,6 +1481,7 @@ fn lt6_l1_to_l0_holes(frame: &cav_sim::world::clipmap::WorldFrame, lod: &LodFram
     use cav_sim::world::clipmap::Seams;
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let size = [480u32, 270];
     let target = PaneTarget::new(&gpu, size);
     let scene = SceneSpec { world: None, ..SceneSpec::room() };
@@ -1558,6 +1562,7 @@ fn gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither() {
 
     let mut streaming = Streaming::default();
     streaming.use_cut = true;
+    streaming.set_surface_min_level(1);
     let contents = [PaneContent::Scene];
     streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
     loop {
@@ -1583,6 +1588,7 @@ fn gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither() {
     let count_diff = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
 
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let target = PaneTarget::new(&gpu, size);
     let draw_view = |r: &Renderer, t: &PaneTarget, v: &ViewSpec, complete: bool| {
         let f = cav_render::Frame {
@@ -1611,6 +1617,7 @@ fn gpu_lt6_still_and_one_shot_town_renders_are_deterministic_without_dither() {
     assert_eq!(count_diff(&frame_1, &frame_30), 0, "still camera changed pixels between frame 1 and 30");
 
     let one_shot_renderer = Renderer::new(&gpu);
+    one_shot_renderer.set_surface_min_level(1);
     let one_shot_target = PaneTarget::new(&gpu, size);
     draw_view(&one_shot_renderer, &one_shot_target, &view, true);
     let one_shot = gpu.read_rgba8(one_shot_target.texture()).unwrap();
@@ -1647,6 +1654,7 @@ fn gpu_lt6_town_geomorph_disabled_control_differs() {
 
     let mut streaming = Streaming::default();
     streaming.use_cut = true;
+    streaming.set_surface_min_level(1);
     let contents = [PaneContent::Scene];
     streaming.refresh(&bare, std::slice::from_ref(&view), &contents);
     loop {
@@ -1670,6 +1678,7 @@ fn gpu_lt6_town_geomorph_disabled_control_differs() {
     let gpu = Gpu::new().expect("a GPU");
     let size = [640u32, 360];
     let renderer = Renderer::new(&gpu);
+    renderer.set_surface_min_level(1);
     let target = PaneTarget::new(&gpu, size);
     let render_seams = |seams: Seams| {
         let mut v = view.clone();

@@ -181,7 +181,9 @@ fn sample_sky_view_lut(dir: vec3<f32>) -> vec3<f32> {
 
     var sky_uw = max(raw_sr, vec3<f32>(0.0)) * scatter_scale;
     if lat >= lat_horiz {
-        sky_uw = sky_uw + eval_night_sky_at_mu(max(dir.z, sky.atmo_horizon.z), night_on);
+        let mu_exit = max(dir.z, sky.atmo_horizon.z);
+        sky_uw = sky_uw + eval_night_sky_at_mu(mu_exit, night_on)
+            + sample_transmittance_lut_raw(mu_exit) * sample_milky_way_raw(dir) * night_on;
     } else if sky.atmo_horizon.w >= 0.5 {
         // Finite `Patch` worlds (`town`, `town-colour`, `thin3d`) leave uncovered background
         // samples (`depth == 0.0`) below the geometric horizon (`lat < lat_horiz`). Add the
@@ -255,7 +257,11 @@ fn sample_sky_only(dir: vec3<f32>) -> vec3<f32> {
     if sky.analytic_horizon.w < 0.5 {
         return sample_sky_view_lut(dir);
     }
-    return sample_analytic_sky(dir);
+    var rgb = sample_analytic_sky(dir);
+    if dir.z >= sky.atmo_horizon.z {
+        rgb = rgb + sample_milky_way_raw(dir);
+    }
+    return rgb;
 }
 
 // Exact `f32` twin of `cav_core::atmosphere::TransmittanceLut::sample_with`.

@@ -162,7 +162,7 @@
                 absorption: Some((0.02, 0.02, 0.02, 0.02, 0.03, 0.03, 0.03, 0.04)),
                 scattering: Some(0.10),
                 loss_factor: Some(0.01),
-                glow: Some((colour: "#ffc457", radiance: 26.0, mode: Surface)),
+                glow: Some((colour: "#ffc457", radiance: 0.020, mode: Surface)),
             ),
         ],
         pieces: [
@@ -305,7 +305,7 @@
         clouds: true,
         haze: true,
         post: Some((
-            exposure_ev: 0.35,
+            exposure_ev: 0.0,
             bloom: (
                 strength: 0.05,
                 sun_glare: 0.003,
@@ -316,6 +316,7 @@
                 levels: 6,
             ),
             quality: Standard,
+            auto_exposure: Instant,
         )),
         visual_sway: false,
         weather: Some((

@@ -13,8 +13,9 @@
 //! - **mass** `m`: kilograms in the cell, signed as the read's cubes are, the **sum** of the
 //!   children's. `Σ m` over a brick is the node's `Summary.mass` to rounding (`LT-5`, `LT-12`);
 //!   the `f ρ V` of the research note with `ρ` the cell's own mean density;
-//! - **material**: the world material holding most of the cell's mass (ties: most volume, then the
-//!   lower index); the few cells that hold several materials keep their tally ([`CoarseBrick::tally`]);
+//! - **material**: the world material holding most of the cell's occupied volume fraction (ties:
+//!   most mass, then the lower index); the few cells that hold several materials keep their tally
+//!   ([`CoarseBrick::tally`]); visual-only, leaving [`CoarseBrick::mass`] exact for gravity;
 //! - **normal**: the outward unit normal as two bytes (octahedral), from the gradient of `f` over
 //!   the cell's 3×3×3 neighbourhood inside the brick;
 //! - **quadric**: for a cell with matter and a normal (a surface cell), the sum of the planes of the
@@ -32,9 +33,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use super::morton::decode;
+use super::morton::{child, decode};
 use super::tree::Leaf;
-use super::world::{BRICK_SIDE, Brick, Chunk, ChunkCells, ChunkKey, WorldGrid, sub_index};
+use super::world::{BRICK_SIDE, Brick, CHUNK_DEPTH, Chunk, ChunkCells, ChunkKey, WorldGrid, sub_index};
 
 /// Cells along each side of a brick.
 pub const SIDE: usize = BRICK_SIDE as usize;
@@ -128,7 +129,7 @@ pub struct CoarseBrick {
     pub fraction: Vec<f32>,
     /// Mass in each cell, kg, signed.
     pub mass: Vec<f64>,
-    /// The mass-majority world material of each cell (0 where it is empty).
+    /// The volume-majority world material of each cell (0 where it is empty).
     pub material: Vec<u8>,
     /// The outward normal of each cell, octahedral, [`NO_NORMAL`] where it has none.
     pub normal: Vec<[u8; 2]>,
@@ -463,7 +464,7 @@ impl CoarseBrick {
 
     /// The brick of `level` and `key` from its eight children, `children[o]` the one at octant
     /// `o = x + 2y + 4z` (`None` for air): each cell's fraction is the mean of its eight
-    /// children's, its mass their sum, its material the mass-majority of theirs, its quadric the
+    /// children's, its mass their sum, its material the volume-majority of theirs, its quadric the
     /// sum of theirs, its error [`CoarseError`] measured against them. `colours` are the world
     /// materials' sRGB. `None` when nothing is in it.
     #[must_use]
@@ -603,14 +604,14 @@ impl CoarseBrick {
         self.mass[p] += mass;
     }
 
-    /// Picks each cell's mass-majority material from its tally and drops the tallies of cells
-    /// that hold one material.
+    /// Picks each cell's volume-majority material from its tally (ties: largest absolute mass,
+    /// then lowest material index) and drops the tallies of cells that hold one material.
     fn settle_materials(&mut self) {
         let mut mixed = BTreeMap::new();
         for (cell, mut parts) in std::mem::take(&mut self.tally) {
             parts.sort_by_key(|p| p.0);
             let best = parts.iter().fold(parts[0], |b, p| {
-                let better = p.1.abs() > b.1.abs() || (p.1.abs() == b.1.abs() && p.2 > b.2);
+                let better = p.2 > b.2 || (p.2 == b.2 && p.1.abs() > b.1.abs());
                 if better { *p } else { b }
             });
             self.material[cell as usize] = best.0;
@@ -1013,31 +1014,70 @@ impl CoarseBrick {
 
     /// The existing renderer's brick of this one: a cell is occupied where its fraction is at
     /// least [`DRAW_FRACTION`], each 8³ sub-block takes the material holding most of its cells'
-    /// mass. The first picture of the coarse matter (the march is unchanged). `None` when empty.
+    /// volume, and [`Brick::cells`] carries exact octree-merged per-cell materials (`WL-M3`).
+    /// `None` when empty.
     #[must_use]
     pub fn to_brick(&self) -> Option<Brick> {
         let mut brick = Brick::empty(self.level, self.key);
-        let mut tally = vec![BTreeMap::<u8, f64>::new(); 64];
+        let mut tally = vec![BTreeMap::<u8, (f64, f64)>::new(); 64];
         for i in 0..CELLS {
             if self.fraction[i] >= DRAW_FRACTION {
                 let [x, y, z] = cell_of(i).map(|v| v as u32);
                 brick.set([x, y, z]);
-                *tally[sub_index([x, y, z])].entry(self.material[i]).or_insert(0.0) +=
-                    self.mass[i].abs() + 1e-300;
+                let entry = tally[sub_index([x, y, z])].entry(self.material[i]).or_insert((0.0, 0.0));
+                entry.0 += f64::from(self.fraction[i]);
+                entry.1 += self.mass[i].abs() + 1e-300;
             }
         }
         if brick.mask == 0 {
             return None;
         }
         for (s, t) in tally.iter().enumerate() {
-            if let Some((&m, _)) = t.iter().fold(None, |b: Option<(&u8, &f64)>, e| match b {
-                Some(x) if x.1 >= e.1 => Some(x),
+            if let Some((&m, _)) = t.iter().fold(None, |b: Option<(&u8, &(f64, f64))>, e| match b {
+                Some(x) if x.1.0 > e.1.0 || (x.1.0 == e.1.0 && x.1.1 >= e.1.1) => Some(x),
                 _ => Some(e),
             }) {
                 brick.materials[s] = m;
             }
         }
+        let mut leaves = Vec::new();
+        self.collect_cells_octree(0, [0, 0, 0], CHUNK_DEPTH, &mut leaves);
+        let mut palette: Vec<u8> = leaves.iter().map(|l| l.material).collect();
+        palette.sort_unstable();
+        palette.dedup();
+        for leaf in &mut leaves {
+            leaf.material = palette.binary_search(&leaf.material).unwrap_or(0) as u8;
+        }
+        leaves.shrink_to_fit();
+        palette.shrink_to_fit();
+        brick.cells = ChunkCells { key: self.key, leaves, palette };
         Some(brick)
+    }
+
+    fn collect_cells_octree(&self, morton_key: u32, corner: [usize; 3], depth: u8, leaves: &mut Vec<Leaf>) {
+        if depth == 0 {
+            let i = index(corner);
+            if self.fraction[i] >= DRAW_FRACTION {
+                leaves.push(Leaf { key: morton_key, level: 0, count: 1, material: self.material[i] });
+            }
+            return;
+        }
+        let half = 1usize << (depth - 1);
+        let before = leaves.len();
+        for octant in 0..8u32 {
+            let child_corner = [
+                corner[0] + (octant as usize & 1) * half,
+                corner[1] + ((octant as usize >> 1) & 1) * half,
+                corner[2] + ((octant as usize >> 2) & 1) * half,
+            ];
+            self.collect_cells_octree(child(morton_key, depth, octant), child_corner, depth - 1, leaves);
+        }
+        let new = &leaves[before..];
+        if new.len() == 8 && new.iter().all(|l| l.level == depth - 1 && l.material == new[0].material) {
+            let material = new[0].material;
+            leaves.truncate(before);
+            leaves.push(Leaf { key: morton_key, level: depth, count: 1, material });
+        }
     }
 }
 

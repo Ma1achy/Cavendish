@@ -544,3 +544,47 @@ fn a_levels_fill_uniform_fits_its_slot() {
     assert!(short < size, "control: dropping a box shrinks the uniform");
     assert!(size > SLOT - 256, "the slot is no looser than a step of alignment");
 }
+
+#[test]
+fn finest_first_plan_covers_each_cell_once_and_starts_at_level_0_center() {
+    let eye = [8.0, 8.0, 8.0];
+    let mut first_clip = Clipmap::with_side(PITCH, 16);
+    first_clip.set_finest_first(true);
+    let first_fills = first_clip.plan(eye, 256);
+    assert!(!first_fills.is_empty());
+    assert_eq!(first_fills[0].level, 0, "finest-first must start at level 0");
+    let b0 = first_clip.resident(0).expect("resident level 0");
+    let center_z = b0.lo[2] + 8;
+    assert!(
+        first_fills[0].cells.lo[2] <= center_z && center_z < first_fills[0].cells.hi[2],
+        "first fill {:?} must cover target center z={center_z}",
+        first_fills[0].cells
+    );
+
+    for budgets in [vec![1u64], vec![3], vec![4], vec![5, 9, 2], vec![7], vec![100], vec![1 << 20]] {
+        let mut clip = Clipmap::with_side(PITCH, 16);
+        clip.set_finest_first(true);
+        let mut seen: std::collections::BTreeMap<(u8, [i64; 3]), u32> = Default::default();
+        let mut i = 0;
+        loop {
+            let budget = budgets[i % budgets.len()];
+            i += 1;
+            let fills = clip.plan(eye, budget);
+            if fills.is_empty() {
+                break;
+            }
+            for f in &fills {
+                for z in f.cells.lo[2]..f.cells.hi[2] {
+                    for y in f.cells.lo[1]..f.cells.hi[1] {
+                        for x in f.cells.lo[0]..f.cells.hi[0] {
+                            *seen.entry((f.level, [x, y, z])).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            assert!(i < 100_000, "the plan never ends for budgets {budgets:?}");
+        }
+        assert_eq!(seen.len(), 3 * 16 * 16 * 16, "budgets {budgets:?}: cells planned");
+        assert!(seen.values().all(|&n| n == 1), "budgets {budgets:?}: duplicate cells");
+    }
+}

@@ -24,6 +24,8 @@ pub(super) struct Maker {
     pub hash: u64,
     /// Whether coarse levels build linked smooth `SurfaceMesh`es (`TASK-S25-59`).
     pub use_cut: bool,
+    /// Minimum coarse LOD level that builds smooth Dual Contouring `SurfaceMesh`es.
+    pub surface_min_level: u8,
     /// How many threads.
     pub threads: usize,
     /// Handed out, not yet taken in.
@@ -41,6 +43,7 @@ impl Maker {
     pub fn new(
         hash: u64,
         use_cut: bool,
+        surface_min_level: u8,
         world: Arc<World>,
         cache: Option<Arc<Mutex<Cache>>>,
         coarse_memo: Arc<SharedCoarseMemo>,
@@ -77,7 +80,7 @@ impl Maker {
                     let result = {
                         let _adopted = cav_prof::adopt(prof_ctx);
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            made(&world, cache.as_ref(), &memo, use_cut, hash, want)
+                            made(&world, cache.as_ref(), &memo, use_cut, surface_min_level, hash, want)
                         }))
                         .unwrap_or_else(|_| {
                             Made::Refused(format!(
@@ -94,7 +97,17 @@ impl Maker {
                 handles.push(handle);
             }
         }
-        Self { hash, use_cut, threads, in_flight: HashSet::new(), stopped, jobs: Some(jobs), done, handles }
+        Self {
+            hash,
+            use_cut,
+            surface_min_level,
+            threads,
+            in_flight: HashSet::new(),
+            stopped,
+            jobs: Some(jobs),
+            done,
+            handles,
+        }
     }
 
     /// Hands `want` to the threads.
@@ -151,6 +164,7 @@ fn made(
     cache: Option<&Weak<Mutex<Cache>>>,
     memo: &Weak<SharedCoarseMemo>,
     use_cut: bool,
+    surface_min_level: u8,
     hash: u64,
     want: Want,
 ) -> Made {
@@ -170,7 +184,7 @@ fn made(
         return Made::Cached(cells.map(Arc::new));
     }
     let strong_memo = memo.upgrade();
-    match (make_one(world, want, use_cut, strong_memo.as_deref()), strong_cache) {
+    match (make_one(world, want, use_cut, surface_min_level, strong_memo.as_deref()), strong_cache) {
         (Made::Chunk(cells), Some(cache)) => {
             // A cache poisoned by a panic elsewhere is still used (it holds only files).
             cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).store(

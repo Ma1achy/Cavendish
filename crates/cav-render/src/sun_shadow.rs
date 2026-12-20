@@ -1169,13 +1169,15 @@ fn brick_cell_words<'a>(
     brick: &'a Brick,
     stamp_cache: &'a mut FastHashMap<(usize, u32), ChunkBitStamp>,
 ) -> Option<&'a [u32]> {
+    // Prefer pre-computed 32^3 occupancy bits (populated by both `CoarseBrick::to_brick()` in
+    // PR #513 and `Brick::of_chunk`/`brick_of_pieces`) to skip decoding `brick.cells.leaves`.
+    if brick.mask != 0 && brick.bits.len() >= 1024 {
+        return Some(&brick.bits[..1024]);
+    }
     if !brick.cells.leaves.is_empty() {
         let ptr = (&raw const brick.cells) as usize;
         let stamp = stamp_cache.entry((ptr, 0)).or_insert_with(|| ChunkBitStamp::build(&brick.cells, 0));
         return stamp.as_s0_words().map(|w| w.as_slice());
-    }
-    if brick.mask != 0 && brick.bits.len() >= 1024 {
-        return Some(&brick.bits[..1024]);
     }
     None
 }
@@ -1195,24 +1197,6 @@ fn stamp_brick(
     let origin_vox = [key.x * side_vox, key.y * side_vox, key.z * side_vox];
     let has_finer = scale_log2 > s && lookup.has_finer.contains(&(brick_level, key));
     if !has_finer {
-        if !brick.cells.leaves.is_empty() {
-            if s >= scale_log2 {
-                stamp_cells_cached(
-                    grid,
-                    clip,
-                    origin_vox,
-                    scale_log2,
-                    &brick.cells,
-                    (&raw const brick.cells) as usize,
-                    stamp_cache,
-                );
-                return;
-            }
-            if let Some(words) = brick_cell_words(brick, stamp_cache) {
-                stamp_brick_s0_uncovered(grid, clip, origin_vox, scale_log2, words);
-                return;
-            }
-        }
         if brick.mask != 0 && brick.bits.len() >= 1024 {
             if s >= scale_log2 + 5 {
                 let b = origin_vox.map(|v| v >> s);
@@ -1238,6 +1222,24 @@ fn stamp_brick(
             }
             stamp_brick_s0_uncovered(grid, clip, origin_vox, scale_log2, &brick.bits[..1024]);
             return;
+        }
+        if !brick.cells.leaves.is_empty() {
+            if s >= scale_log2 {
+                stamp_cells_cached(
+                    grid,
+                    clip,
+                    origin_vox,
+                    scale_log2,
+                    &brick.cells,
+                    (&raw const brick.cells) as usize,
+                    stamp_cache,
+                );
+                return;
+            }
+            if let Some(words) = brick_cell_words(brick, stamp_cache) {
+                stamp_brick_s0_uncovered(grid, clip, origin_vox, scale_log2, words);
+                return;
+            }
         }
         return;
     }
@@ -1819,11 +1821,16 @@ impl SunShadowGpu {
         let level_bytes = (WINDOW_WORDS * size_of::<u32>()) as u64;
         const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
         const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
+        if self.pending_patch_count != 0 {
+            // A prior prepare() staged GPU patches without a matching encode_patch(); force a full
+            // CPU->GPU upload so `occ_buf` and `uploaded_words` stay in sync.
+            self.windows.force_full_upload = [true; SUN_SHADOW_LEVELS];
+        }
         self.pending_patches.clear();
         self.pending_patch_count = 0;
 
         for k in 0..SUN_SHADOW_LEVELS {
-            if self.windows.windows.is_dirty(k) {
+            if self.windows.windows.is_dirty(k) || self.windows.force_full_upload[k] {
                 let words = self.windows.windows.words(k);
                 let level_base = k * WINDOW_WORDS;
                 let full = std::mem::take(&mut self.windows.force_full_upload[k]);
@@ -2366,7 +2373,7 @@ mod tests {
         let module = naga::front::wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
+            naga::valid::Capabilities::empty(),
         );
         validator.validate(&module).map_err(|e| e.emit_to_string_with_path(src, "render_source.wgsl"))?;
         Ok(())

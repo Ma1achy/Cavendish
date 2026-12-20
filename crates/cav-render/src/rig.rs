@@ -1014,6 +1014,7 @@ struct CachedRigBone {
 struct CachedRigFrame {
     time: Time,
     eval_time: Time,
+    test_stale_transform: bool,
     paper: bool,
     unculled: bool,
     slot_generation: u64,
@@ -1559,6 +1560,7 @@ impl RigGpu {
             && let Some(cf) = &self.cached_frame
             && cf.time == time
             && cf.eval_time == eval_time
+            && cf.test_stale_transform == self.test_stale_transform
             && cf.paper == paper
             && cf.unculled == self.test_unculled_coplanar
             && cf.slot_generation == self.slot_generation
@@ -1630,6 +1632,7 @@ impl RigGpu {
                 self.cached_frame = Some(CachedRigFrame {
                     time,
                     eval_time,
+                    test_stale_transform: self.test_stale_transform,
                     paper,
                     unculled: self.test_unculled_coplanar,
                     slot_generation: self.slot_generation,
@@ -1698,6 +1701,7 @@ impl RigGpu {
             self.cached_frame = Some(CachedRigFrame {
                 time,
                 eval_time,
+                test_stale_transform: self.test_stale_transform,
                 paper,
                 unculled: self.test_unculled_coplanar,
                 slot_generation: self.slot_generation,
