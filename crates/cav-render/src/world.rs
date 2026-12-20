@@ -3002,12 +3002,148 @@ fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     Some(out)
 }
 
-/// What the cull shader reads.
+/// Screen-space AABB padding (pixels) added before Hi-Z mip selection to cover tangential quad
+/// padding (`8e-3..2e-2 * cell`) and `thin_face_offset` (`1.05 px`).
+pub const HIZ_SCREEN_PAD_PX: f32 = 1.5;
+
+const HIZ_FLAG_ENABLE: u32 = 1;
+const HIZ_FLAG_BEHIND_NEAR_BYPASS: u32 = 2;
+const HIZ_FLAG_OFFSCREEN_BYPASS: u32 = 4;
+const HIZ_FLAG_ORTHO: u32 = 8;
+
+/// Number of mip levels in the `R32Float` Hi-Z pyramid for a viewport of `size` (`[w, h]`),
+/// reducing down to `1×1` at the coarsest mip.
+#[must_use]
+pub const fn hiz_mip_count(size: [u32; 2]) -> u32 {
+    let w = if size[0] > 1 { size[0] } else { 1 };
+    let h = if size[1] > 1 { size[1] } else { 1 };
+    let max_dim = if w > h { w } else { h };
+    if max_dim <= 1 { 1 } else { max_dim.ilog2() + 1 }
+}
+
+/// Dimensions `[width, height]` of mip `mip` in a Hi-Z pyramid whose mip `0` has `size` pixels.
+#[must_use]
+pub const fn hiz_mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
+    if mip >= 32 {
+        return [1, 1];
+    }
+    let base_w = if size[0] > 1 { size[0] } else { 1 };
+    let base_h = if size[1] > 1 { size[1] } else { 1 };
+    let w = base_w >> mip;
+    let h = base_h >> mip;
+    [if w < 1 { 1 } else { w }, if h < 1 { 1 } else { h }]
+}
+
+/// Pure CPU twin of `world_hiz.wgsl::cs_hiz_downsample`: reduces a `src_size` Reversed-Z min-depth
+/// image by `2×` using conservative `min`, sampling `3` texels along any odd source axis on the
+/// border texel (`2×2`, `3×2`, `2×3`, or `3×3`) so no far-depth border texel is ever dropped.
+#[must_use]
+pub fn hiz_downsample_cpu(src: &[f32], src_size: [u32; 2]) -> ([u32; 2], Vec<f32>) {
+    let dst_size = hiz_mip_size(src_size, 1);
+    let mut dst = vec![0.0f32; (dst_size[0] as usize) * (dst_size[1] as usize)];
+    let max_x = (src_size[0] as usize).saturating_sub(1);
+    let max_y = (src_size[1] as usize).saturating_sub(1);
+    let at = |x: usize, y: usize| src[y * (src_size[0] as usize) + x];
+    for dy in 0..dst_size[1] as usize {
+        for dx in 0..dst_size[0] as usize {
+            let sx0 = dx * 2;
+            let sy0 = dy * 2;
+            let sx1 = (sx0 + 1).min(max_x);
+            let sy1 = (sy0 + 1).min(max_y);
+            let mut d = at(sx0, sy0).min(at(sx1, sy0)).min(at(sx0, sy1).min(at(sx1, sy1)));
+            let odd_x = (src_size[0] & 1) != 0 && (dx + 1 == dst_size[0] as usize) && (sx0 + 2 <= max_x);
+            let odd_y = (src_size[1] & 1) != 0 && (dy + 1 == dst_size[1] as usize) && (sy0 + 2 <= max_y);
+            if odd_x {
+                let sx2 = sx0 + 2;
+                d = d.min(at(sx2, sy0).min(at(sx2, sy1)));
+            }
+            if odd_y {
+                let sy2 = sy0 + 2;
+                d = d.min(at(sx0, sy2).min(at(sx1, sy2)));
+            }
+            if odd_x && odd_y {
+                d = d.min(at(sx0 + 2, sy0 + 2));
+            }
+            dst[dy * (dst_size[0] as usize) + dx] = d;
+        }
+    }
+    (dst_size, dst)
+}
+
+/// Pure CPU twin of the mip selection and `<= 2×2` footprint calculation in
+/// `world_cull.wgsl::hiz_box_occluded` for mip-`0` integer bounds `[p0, p1]`.
+#[must_use]
+pub fn hiz_select_mip_and_footprint(
+    p0: [i32; 2],
+    p1: [i32; 2],
+    mip0_size: [u32; 2],
+) -> (u32, [i32; 2], [i32; 2]) {
+    let max_mip = hiz_mip_count(mip0_size).saturating_sub(1);
+    let span = ((p1[0] - p0[0]).max(p1[1] - p0[1]).max(0)) as u32;
+    let mip = if span > 1 { 32 - (span - 1).leading_zeros() } else { 0 }.min(max_mip);
+    let [mip_w, mip_h] = hiz_mip_size(mip0_size, mip);
+    let t0 = [(p0[0] >> mip).min(mip_w as i32 - 1), (p0[1] >> mip).min(mip_h as i32 - 1)];
+    let t1 = [(p1[0] >> mip).min(mip_w as i32 - 1), (p1[1] >> mip).min(mip_h as i32 - 1)];
+    (mip, t0, t1)
+}
+
+/// Shifts a previous-frame `view_proj` matrix (operating on `prev_origin`-relative coordinates)
+/// into `curr_origin`-relative coordinates in `f64` (`delta = curr_origin - prev_origin`), then
+/// rounds to `f32` for GPU Hi-Z Phase-1 reprojection.
+#[must_use]
+pub fn shift_view_proj_to_origin(prev_vp: &Mat4, delta_origin: cav_core::Vec3) -> [[f32; 4]; 4] {
+    let mut shifted = *prev_vp;
+    for r in 0..4 {
+        shifted.m[3][r] = prev_vp.m[0][r] * delta_origin.x
+            + prev_vp.m[1][r] * delta_origin.y
+            + prev_vp.m[2][r] * delta_origin.z
+            + prev_vp.m[3][r];
+    }
+    shifted.to_f32()
+}
+
+/// GPU-recorded Two-Phase Hi-Z occlusion culling and cluster compaction telemetry read back from
+/// `compact_indirect` (`TASK-S25-51`, `WL-O1`, `WL-O2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HizCullStats {
+    /// Total draw slots submitted in the last draw.
+    pub total_slots: u32,
+    /// Slots passing the frustum cull in Phase 1.
+    pub frustum_visible_slots: u32,
+    /// Frustum-visible slots rejected by Phase-1 Hi-Z (queued for Phase-2 re-test).
+    pub phase1_hiz_culled_slots: u32,
+    /// Slots rescued in Phase 2 against the current-frame Phase-1 Hi-Z pyramid.
+    pub phase2_rescued_slots: u32,
+    /// Slots remaining occluded after Phase 2 (`phase1_hiz_culled - phase2_rescued`).
+    pub occluded_culled_slots: u32,
+    /// Compacted 64-item clusters emitted for Pass 1a.
+    pub phase1_clusters: u32,
+    /// Compacted 64-item clusters emitted for Pass 1b (rescued draws).
+    pub phase2_clusters: u32,
+}
+
+/// Per-frame Hi-Z history and target dimensions passed by [`crate::renderer::Renderer`] into
+/// [`WorldGpu`] prepare helpers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HizCullFrame {
+    pub(crate) prev_view_proj: [[f32; 4]; 4],
+    pub(crate) prev_hiz_size: [u32; 2],
+    pub(crate) prev_hiz_valid: bool,
+    pub(crate) prev_near: f32,
+    pub(crate) curr_hiz_size: [u32; 2],
+}
+
+/// What the cull shader reads (`world_cull.wgsl::Cull`).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct CullUniform {
     planes: [[f32; 4]; 6],
     counts: [u32; 4],
+    prev_view_proj: [[f32; 4]; 4],
+    curr_view_proj: [[f32; 4]; 4],
+    prev_hiz: [u32; 4],
+    curr_hiz: [u32; 4],
+    hiz_params: [f32; 4],
 }
 
 /// One level-0 chunk's mesh on the GPU.
@@ -3281,8 +3417,20 @@ pub struct WorldPipelines {
     pub(crate) piece: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     dispatch_layout: wgpu::BindGroupLayout,
+    hiz_cull_layout: wgpu::BindGroupLayout,
+    _hiz_dummy_tex: crate::tracked::TrackedTexture,
+    hiz_dummy_group: wgpu::BindGroup,
+    hiz_downsample_layout: wgpu::BindGroupLayout,
+    hiz_downsample: wgpu::ComputePipeline,
+    hiz_resolve_msaa_layout: wgpu::BindGroupLayout,
+    hiz_resolve_single_layout: wgpu::BindGroupLayout,
+    hiz_resolve_msaa: wgpu::ComputePipeline,
+    hiz_resolve_single: wgpu::ComputePipeline,
+    hiz_stamp: crate::renderer::ResourceStamp,
     cull: wgpu::ComputePipeline,
+    cull_phase2: wgpu::ComputePipeline,
     scan: wgpu::ComputePipeline,
+    scan_phase2: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     cull_mode: Option<wgpu::Face>,
     stencil_state: wgpu::StencilState,
@@ -3411,6 +3559,42 @@ pub fn march_source() -> String {
 }
 
 impl WorldPipelines {
+    pub(crate) const fn hiz_cull_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_cull_layout
+    }
+
+    pub(crate) const fn hiz_dummy_group(&self) -> &wgpu::BindGroup {
+        &self.hiz_dummy_group
+    }
+
+    pub(crate) const fn hiz_downsample_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_downsample_layout
+    }
+
+    pub(crate) const fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_downsample
+    }
+
+    pub(crate) const fn hiz_resolve_msaa_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_msaa_layout
+    }
+
+    pub(crate) const fn hiz_resolve_single_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_single_layout
+    }
+
+    pub(crate) const fn hiz_resolve_msaa(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_msaa
+    }
+
+    pub(crate) const fn hiz_resolve_single(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_single
+    }
+
+    pub(crate) const fn hiz_stamp(&self) -> &crate::renderer::ResourceStamp {
+        &self.hiz_stamp
+    }
+
     /// Hardware face-culling mode configured on all world quad, chunk, and smooth-surface pipelines
     /// (`WL-M2`).
     #[must_use]
@@ -3703,8 +3887,153 @@ impl WorldPipelines {
             label: Some("world cull dispatch"),
             entries: &[compute(0, storage_rw)],
         });
+        let hiz_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world cull hiz"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let _hiz_dummy_tex = crate::tracked::texture(
+            gpu,
+            crate::tracked::GpuMemoryKind::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("world hiz dummy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: _hiz_dummy_tex.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &0.0f32.to_le_bytes(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let hiz_dummy_view = _hiz_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hiz_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world hiz dummy"),
+            layout: &hiz_cull_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hiz_dummy_view),
+            }],
+        });
+        let hiz_downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world hiz downsample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let hiz_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world hiz"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("world_hiz.wgsl").into()),
+        });
+        let hiz_downsample_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world hiz downsample"),
+            bind_group_layouts: &[Some(&hiz_downsample_layout)],
+            immediate_size: 0,
+        });
+        let hiz_downsample = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("world hiz downsample"),
+            layout: Some(&hiz_downsample_pipeline_layout),
+            module: &hiz_module,
+            entry_point: Some("cs_hiz_downsample"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let make_resolve_layout = |label, depth_binding, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: depth_binding,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let hiz_resolve_msaa_layout = make_resolve_layout("world hiz resolve msaa", 2, true);
+        let hiz_resolve_single_layout = make_resolve_layout("world hiz resolve single", 3, false);
+        let make_resolve_pipe = |label, bg_layout: &wgpu::BindGroupLayout, entry| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(bg_layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &hiz_module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let hiz_resolve_msaa =
+            make_resolve_pipe("world hiz resolve msaa", &hiz_resolve_msaa_layout, "cs_hiz_resolve_msaa");
+        let hiz_resolve_single = make_resolve_pipe(
+            "world hiz resolve single",
+            &hiz_resolve_single_layout,
+            "cs_hiz_resolve_single",
+        );
         let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world cull"),
+            bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout), Some(&hiz_cull_layout)],
+            immediate_size: 0,
+        });
+        let scan_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world scan"),
             bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout)],
             immediate_size: 0,
         });
@@ -3724,7 +4053,10 @@ impl WorldPipelines {
             })
         };
         let cull = cull_compute("world cull", &cull_pipeline_layout, "cs_cull");
-        let scan = cull_compute("world scan draws", &cull_pipeline_layout, "cs_scan_draws");
+        let cull_phase2 = cull_compute("world cull phase2", &cull_pipeline_layout, "cs_cull_phase2");
+        let scan = cull_compute("world scan draws", &scan_pipeline_layout, "cs_scan_draws");
+        let scan_phase2 =
+            cull_compute("world scan draws phase2", &scan_pipeline_layout, "cs_scan_draws_phase2");
         let scatter = cull_compute("world scatter clusters", &scatter_pipeline_layout, "cs_scatter_clusters");
         Self {
             layout,
@@ -3743,8 +4075,20 @@ impl WorldPipelines {
             piece,
             cull_layout,
             dispatch_layout,
+            hiz_cull_layout,
+            _hiz_dummy_tex,
+            hiz_dummy_group,
+            hiz_downsample_layout,
+            hiz_downsample,
+            hiz_resolve_msaa_layout,
+            hiz_resolve_single_layout,
+            hiz_resolve_msaa,
+            hiz_resolve_single,
+            hiz_stamp: crate::renderer::ResourceStamp::new(),
             cull,
+            cull_phase2,
             scan,
+            scan_phase2,
             scatter,
             cull_mode: world_cull,
             stencil_state,
@@ -3941,6 +4285,18 @@ pub struct WorldGpu {
     /// True to mesh fallback cubic coarse bricks (`level >= 1`) from their `4×4×4` (`8³`-cell)
     /// sub-block material table (`brick.materials`) instead of exact per-cell `brick.cells` (`WL-M3` control).
     pub smear_coarse_subblock_materials: bool,
+    /// True to disable Two-Phase Reversed-Z Hi-Z occlusion culling (falling back to frustum culling
+    /// only, `TASK-S25-51`).
+    pub hiz_culling_disabled: bool,
+    /// Paired failing control (`WL-O2`): disables Phase-2 disocclusion rescue so Phase-1 Hi-Z
+    /// rejections are never re-tested against the current-frame depth pyramid.
+    pub hiz_disable_phase2_rescue: bool,
+    /// Paired failing control (`WL-O2`): disables the Phase-1 `clip.w <= near` bypass on
+    /// near-plane-straddling cluster AABBs.
+    pub hiz_disable_behind_near_bypass: bool,
+    /// Paired failing control (`WL-O2`): disables the Phase-1 off-screen UV bypass when a
+    /// previous-frame projected AABB extends outside `[0, 1]^2`.
+    pub hiz_disable_offscreen_bypass: bool,
     /// The swap log (`TASK-S25-55`, `TASK-S25-64`).
     pub swap_log: Option<Box<cav_sim::world::swap_log::SwapLog>>,
     /// Whether level-0 chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
@@ -5184,6 +5540,10 @@ impl WorldGpu {
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
             thin_faces_unwidened: self.thin_faces_unwidened,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
+            hiz_culling_disabled: self.hiz_culling_disabled,
+            hiz_disable_phase2_rescue: self.hiz_disable_phase2_rescue,
+            hiz_disable_behind_near_bypass: self.hiz_disable_behind_near_bypass,
+            hiz_disable_offscreen_bypass: self.hiz_disable_offscreen_bypass,
             // The instrument rides over a world change (the first frame of a run is one: the
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
@@ -5849,6 +6209,32 @@ impl WorldGpu {
         complete: bool,
         handover_in: &CutHandover,
     ) -> Option<WorldDraw> {
+        self.prepare_handover_with_hiz(
+            gpu,
+            pipelines,
+            frame,
+            view,
+            camera,
+            pixels,
+            complete,
+            handover_in,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_handover_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        handover_in: &CutHandover,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.notes.clear();
         self.marched = 0.0;
@@ -6333,24 +6719,39 @@ impl WorldGpu {
                     uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
                     coarse_surface_uploads += 1;
                 }
-            } else if self.bricks.contains_key(&key) {
-                let (bytes, was_deferred) = self.ensure_coarse_brick(
-                    gpu,
-                    arena,
-                    arena_room,
-                    frame,
-                    &scratch.drawn_coarse_before,
-                    &make_buffers,
-                    &mut coarse_mesh_buf,
-                    &mut coarse_sway_buf,
-                    &sway_kinds,
-                    key,
-                    want_ao,
-                    deadline,
-                    true,
-                );
-                uploaded_bytes += bytes;
-                deferred |= was_deferred;
+            } else if let Some(gb) = self.bricks.get(&key) {
+                let source_matches = frame.bricks.get(&key).is_none_or(|src| Arc::ptr_eq(&gb.source, src));
+                let buffers_ready =
+                    gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() };
+                let want_sway = sway_hash_for_palette(&gb.source.cells.palette, &sway_kinds);
+                let already_uploaded = gb.count != u32::MAX
+                    && source_matches
+                    && buffers_ready
+                    && gb.smeared == self.smear_coarse_subblock_materials
+                    && gb.cell_ref == use_cell_ref
+                    && gb.per_chunk == per_chunk
+                    && (gb.ao || !want_ao)
+                    && gb.sway_hash == want_sway;
+                if !already_uploaded {
+                    let (bytes, was_deferred) = self.ensure_coarse_brick(
+                        gpu,
+                        arena,
+                        arena_room,
+                        frame,
+                        &scratch.drawn_coarse_before,
+                        &make_buffers,
+                        &mut coarse_mesh_buf,
+                        &mut coarse_sway_buf,
+                        &sway_kinds,
+                        key,
+                        stream_id,
+                        want_ao,
+                        deadline,
+                        true,
+                    );
+                    uploaded_bytes += bytes;
+                    deferred |= was_deferred;
+                }
             }
         }
 
@@ -6542,6 +6943,7 @@ impl WorldGpu {
                             &mut coarse_sway_buf,
                             &sway_kinds,
                             key,
+                            stream_id,
                             want_ao,
                             deadline,
                             false,
@@ -6926,6 +7328,9 @@ impl WorldGpu {
             max_brick_slot,
             rules_on,
             uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
         );
         self.scratch = scratch;
         Some(WorldDraw {
@@ -7112,6 +7517,7 @@ impl WorldGpu {
         coarse_sway_bytes: &mut Vec<u8>,
         sway_kinds: &[SwayKind],
         key: (u8, ChunkKey),
+        stream_id: u64,
         want_ao: bool,
         deadline: Option<(web_time::Instant, f64)>,
         allow_defer_unmeshed: bool,
@@ -7129,6 +7535,13 @@ impl WorldGpu {
         let smear = self.smear_coarse_subblock_materials;
         let use_cell_ref = self.cell_mesher_reference;
         let per_chunk = self.per_chunk_draw;
+        // Another active pane sharing `key` may not draw neighbour `nb` (e.g. a closer pane
+        // refined `nb` to L0): keep that boundary face open so panes never ping-pong `around`.
+        let other_pane_needs_open = |nb: (u8, ChunkKey)| -> bool {
+            self.handovers
+                .iter()
+                .any(|(&sid, p)| sid != stream_id && p.handover.contains(key) && !p.handover.contains(nb))
+        };
         let around_now: [bool; 6] = std::array::from_fn(|face| {
             if buried_drawn {
                 return false;
@@ -7142,7 +7555,7 @@ impl WorldGpu {
                     key.1.z + i64::from(d[2]),
                 ),
             );
-            if brick_source(&self.bricks, &nb).is_none() {
+            if brick_source(&self.bricks, &nb).is_none() || other_pane_needs_open(nb) {
                 return false;
             }
             cull_undrawn || drawn_coarse.contains(&nb)
@@ -7320,6 +7733,58 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_cull_uniform(
+        &self,
+        planes: [[f32; 4]; 6],
+        counts: [u32; 4],
+        view_proj: [[f32; 4]; 4],
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> CullUniform {
+        let Some((hiz, hiz_enabled)) = hiz else {
+            return CullUniform {
+                planes,
+                counts,
+                prev_view_proj: view_proj,
+                curr_view_proj: view_proj,
+                prev_hiz: [0; 4],
+                curr_hiz: [0; 4],
+                hiz_params: [curr_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+            };
+        };
+        let mut flags = 0u32;
+        if hiz_enabled && !self.hiz_culling_disabled && !self.per_chunk_draw {
+            flags |= HIZ_FLAG_ENABLE;
+        }
+        if !self.hiz_disable_behind_near_bypass {
+            flags |= HIZ_FLAG_BEHIND_NEAR_BYPASS;
+        }
+        if !self.hiz_disable_offscreen_bypass {
+            flags |= HIZ_FLAG_OFFSCREEN_BYPASS;
+        }
+        if is_ortho {
+            flags |= HIZ_FLAG_ORTHO;
+        }
+        let prev_max_mip = hiz_mip_count(hiz.prev_hiz_size).saturating_sub(1);
+        let curr_max_mip = hiz_mip_count(hiz.curr_hiz_size).saturating_sub(1);
+        CullUniform {
+            planes,
+            counts,
+            prev_view_proj: hiz.prev_view_proj,
+            curr_view_proj: view_proj,
+            prev_hiz: [
+                hiz.prev_hiz_size[0],
+                hiz.prev_hiz_size[1],
+                prev_max_mip,
+                u32::from(hiz.prev_hiz_valid && (flags & HIZ_FLAG_ENABLE) != 0),
+            ],
+            curr_hiz: [hiz.curr_hiz_size[0], hiz.curr_hiz_size[1], curr_max_mip, flags],
+            hiz_params: [hiz.prev_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn upload_frame_buffers(
         &mut self,
         gpu: &Gpu,
@@ -7333,6 +7798,9 @@ impl WorldGpu {
         max_brick_slot: usize,
         rules_on: bool,
         mut uploaded_bytes: u64,
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
     ) {
         let quad_draw_end = (uniform.draws[0] as usize).min(draws.len());
         let mut max_quad_clusters = 0u32;
@@ -7444,36 +7912,37 @@ impl WorldGpu {
                     &mut self.uploaded_brick_slots,
                 );
             }
+            let cull_counts =
+                [draws.len() as u32, chunk_draw_end as u32, quad_draw_end as u32, max_quad_clusters];
             if !draws.is_empty() {
-                let cull = CullUniform {
-                    planes: *planes,
-                    counts: [
-                        draws.len() as u32,
-                        chunk_draw_end as u32,
-                        quad_draw_end as u32,
-                        max_quad_clusters,
-                    ],
-                };
+                let cull = self.build_cull_uniform(
+                    *planes,
+                    cull_counts,
+                    uniform.view_proj,
+                    curr_near,
+                    is_ortho,
+                    hiz,
+                );
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
                 uploaded_bytes += size_of::<CullUniform>() as u64;
                 uploaded_bytes += upload_diff_slice(gpu, &p.draws, 0, draws, &mut self.uploaded_draws);
             }
+            if palette_dirty {
+                self.uploaded_palette_hash = Some(palette_hash);
+            }
+            if glow_dirty {
+                self.glow_uploaded = glow_hash.is_some();
+                self.uploaded_glow_hash = glow_hash;
+            }
+            if rules_dirty {
+                self.uploaded_colour_rules_hash = colour_rules_hash;
+            }
+            if sway_dirty {
+                self.sway_rules_uploaded = sway_hash.is_some();
+                self.uploaded_sway_rules_hash = sway_hash;
+            }
+            cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
         }
-        if palette_dirty {
-            self.uploaded_palette_hash = Some(palette_hash);
-        }
-        if glow_dirty {
-            self.glow_uploaded = glow_hash.is_some();
-            self.uploaded_glow_hash = glow_hash;
-        }
-        if rules_dirty {
-            self.uploaded_colour_rules_hash = colour_rules_hash;
-        }
-        if sway_dirty {
-            self.sway_rules_uploaded = sway_hash.is_some();
-            self.uploaded_sway_rules_hash = sway_hash;
-        }
-        cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
     }
 
     #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
@@ -7490,6 +7959,22 @@ impl WorldGpu {
         pixels: [u32; 2],
         complete: bool,
         list: Option<&[(u8, ChunkKey)]>,
+    ) -> Option<WorldDraw> {
+        self.prepare_list_with_hiz(gpu, pipelines, frame, view, camera, pixels, complete, list, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_list_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        list: Option<&[(u8, ChunkKey)]>,
+        hiz: Option<(&HizCullFrame, bool)>,
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.seal_cache = None;
@@ -8630,21 +9115,22 @@ impl WorldGpu {
         let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
-        {
-            self.upload_frame_buffers(
-                gpu,
-                pipelines,
-                frame,
-                &mut uniform,
-                &planes,
-                &draws,
-                chunk_draw_end,
-                max_mesh_slot,
-                max_brick_slot,
-                rules_on,
-                uploaded_bytes + ss_bytes,
-            );
-        }
+        self.upload_frame_buffers(
+            gpu,
+            pipelines,
+            frame,
+            &mut uniform,
+            &planes,
+            &draws,
+            chunk_draw_end,
+            max_mesh_slot,
+            max_brick_slot,
+            rules_on,
+            uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
+        );
         Some(WorldDraw {
             chunks,
             draw_items,
@@ -8967,6 +9453,17 @@ impl WorldGpu {
         draw: &WorldDraw,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        self.cull_phase1_with_hiz(pipelines, encoder, draw, &pipelines.hiz_dummy_group, timestamp_writes);
+    }
+
+    pub(crate) fn cull_phase1_with_hiz(
+        &self,
+        pipelines: &WorldPipelines,
+        encoder: &mut wgpu::CommandEncoder,
+        draw: &WorldDraw,
+        hiz_group: &wgpu::BindGroup,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let Some(p) = &self.persistent else { return };
         if draw.draw_items.is_empty() {
             return;
@@ -8976,11 +9473,65 @@ impl WorldGpu {
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
         pass.set_bind_group(1, &p.dispatch_group, &[]);
+        pass.set_bind_group(2, hiz_group, &[]);
         pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
         pass.set_pipeline(&pipelines.scan);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&pipelines.scatter);
         pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
+    }
+
+    pub(crate) fn encode_cull_phase2_in_pass(
+        &self,
+        pipelines: &WorldPipelines,
+        draw: &WorldDraw,
+        hiz_group: &wgpu::BindGroup,
+        pass: &mut wgpu::ComputePass<'_>,
+    ) {
+        let Some(p) = &self.persistent else { return };
+        if draw.draw_items.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&pipelines.cull_phase2);
+        pass.set_bind_group(0, &p.cull_group, &[]);
+        pass.set_bind_group(1, &p.dispatch_group, &[]);
+        pass.set_bind_group(2, hiz_group, &[]);
+        pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
+        pass.set_pipeline(&pipelines.scan_phase2);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&pipelines.scatter);
+        pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
+    }
+
+    /// Reads back the Two-Phase Hi-Z culling and cluster-compaction telemetry from the GPU's
+    /// `compact_indirect` buffer (waits for the GPU: for tests only).
+    ///
+    /// # Errors
+    /// When GPU buffer read-back fails.
+    pub fn read_hiz_cull_stats(&self, gpu: &Gpu) -> Result<Option<HizCullStats>, String> {
+        let Some(p) = &self.persistent else { return Ok(None) };
+        let bytes = gpu.read_buffer(p.compact_indirect.raw())?;
+        let words: &[u32] = bytemuck::cast_slice(&bytes);
+        if words.len() < 30 {
+            return Ok(None);
+        }
+        let p1_hiz_culled = words[25];
+        let p2_rescued = words[26];
+        Ok(Some(HizCullStats {
+            total_slots: self.drawn.len() as u32,
+            frustum_visible_slots: words[24],
+            phase1_hiz_culled_slots: p1_hiz_culled,
+            phase2_rescued_slots: p2_rescued,
+            occluded_culled_slots: p1_hiz_culled.saturating_sub(p2_rescued),
+            phase1_clusters: words[28],
+            phase2_clusters: words[29],
+        }))
+    }
+
+    /// Returns the `compact_indirect` GPU buffer (`128` bytes, for `WL-O1`/`WL-O2` tests).
+    #[must_use]
+    pub fn compact_indirect_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.persistent.as_ref().map(|p| p.compact_indirect.raw())
     }
 
     /// Draws the frame's level-0 chunks (`QuadArena`) and `level >= 1` smooth coarse surfaces
@@ -9365,7 +9916,8 @@ impl Persistent {
             MAX_WORLD_SLOTS * 20,
             U::STORAGE | U::INDIRECT | U::COPY_SRC,
         );
-        let compact_indirect = buffer(K::Indirect, "world compact indirect", 128, U::STORAGE | U::INDIRECT);
+        let compact_indirect =
+            buffer(K::Indirect, "world compact indirect", 128, U::STORAGE | U::INDIRECT | U::COPY_SRC);
         let dispatch_indirect = buffer(K::Indirect, "world dispatch indirect", 16, U::STORAGE | U::INDIRECT);
         let visible_draws = buffer(K::Indirect, "world visible draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let draw_clusters = buffer(K::Indirect, "world draw clusters", MAX_WORLD_SLOTS * 4, U::STORAGE);
@@ -12990,5 +13542,270 @@ mod tests {
         assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
         world_gpu.reset_for_world(42);
         assert_eq!(world_gpu.surface_min_level(), 1);
+    }
+
+    #[test]
+    fn wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search() {
+        let cull_src = include_str!("world_cull.wgsl");
+        assert!(
+            cull_src.contains("const QUAD_CLUSTER_VERTS: u32 = 384u;")
+                && cull_src.contains("const SURF_CLUSTER_VERTS: u32 = 192u;")
+                && cull_src.contains("compact_indirect[0] = n_chunk_c * QUAD_CLUSTER_VERTS;"),
+            "WL-O1: world_cull.wgsl must compact 64-quad (384-vert) and 64-tri (192-vert) clusters"
+        );
+
+        let render_src = include_str!("world_render.wgsl");
+        let vs_quad_start = render_src.find("fn vs_quad(").expect("vs_quad present");
+        let vs_quad_end = render_src[vs_quad_start..].find("fn aerial_apply(").expect("aerial_apply follows");
+        let vs_quad_body = &render_src[vs_quad_start..vs_quad_start + vs_quad_end];
+        assert!(
+            vs_quad_body.contains("visible_clusters[cluster_idx]")
+                && !vs_quad_body.contains("while")
+                && !vs_quad_body.contains("(lo + hi) / 2u")
+                && !vs_quad_body.contains("draws[mid]"),
+            "WL-O1: vs_quad must perform O(1) visible_clusters lookup with zero binary search"
+        );
+
+        let vs_surf_start = render_src.find("fn vs_surface(").expect("vs_surface present");
+        let vs_surf_end =
+            render_src[vs_surf_start..].find("fn vs_surface_chunk(").expect("vs_surface_chunk follows");
+        let vs_surf_body = &render_src[vs_surf_start..vs_surf_start + vs_surf_end];
+        assert!(
+            vs_surf_body.contains("visible_clusters[")
+                && !vs_surf_body.contains("while")
+                && !vs_surf_body.contains("(lo + hi) / 2u")
+                && !vs_surf_body.contains("draws[mid]"),
+            "WL-O1: vs_surface must perform O(1) visible_clusters lookup with zero binary search"
+        );
+
+        // Paired failing control: a binary-search shader snippet is flagged.
+        let control_binary_search = "while (hi - lo) > 1u { let mid = (lo + hi) / 2u; let d = draws[mid]; }";
+        assert!(
+            control_binary_search.contains("while")
+                && control_binary_search.contains("(lo + hi) / 2u")
+                && control_binary_search.contains("draws[mid]")
+        );
+    }
+
+    #[test]
+    fn hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel() {
+        assert_eq!(hiz_mip_count([1, 1]), 1);
+        assert_eq!(hiz_mip_count([2, 1]), 2);
+        assert_eq!(hiz_mip_count([5, 3]), 3);
+        assert_eq!(hiz_mip_count([1280, 720]), 11);
+        assert_eq!(hiz_mip_size([1280, 720], 0), [1280, 720]);
+        assert_eq!(hiz_mip_size([1280, 720], 10), [1, 1]);
+        assert_eq!(hiz_mip_size([5, 3], 1), [2, 1]);
+        assert_eq!(hiz_mip_size([5, 3], 2), [1, 1]);
+
+        // Odd-axis border far-depth preservation: a single 0.0 (sky) or 0.001 texel on ANY border
+        // (right odd column, bottom odd row, or bottom-right odd corner) must propagate all the way
+        // to the 1x1 top mip.
+        for [w, h] in [[5u32, 3], [7, 5], [13, 9], [1, 3], [3, 1], [15, 11]] {
+            for &(bx, by) in &[(w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let mut mip = vec![0.8f32; (w * h) as usize];
+                mip[(by * w + bx) as usize] = 0.001;
+                let mut size = [w, h];
+                while size != [1, 1] {
+                    let (next_size, next_mip) = hiz_downsample_cpu(&mip, size);
+                    size = next_size;
+                    mip = next_mip;
+                }
+                assert_eq!(
+                    mip[0], 0.001,
+                    "odd-mip border texel ({bx},{by}) in {w}x{h} dropped during conservative min downsample"
+                );
+            }
+        }
+
+        // Paired failing control: naive 2x2 downsample drops the far-depth border texel at (4, 2) in 5x3.
+        let mut src = vec![0.8f32; 5 * 3];
+        src[2 * 5 + 4] = 0.001;
+        let naive_2x2 = |s: &[f32], [sw, sh]: [u32; 2]| -> f32 {
+            let [dw, dh] = hiz_mip_size([sw, sh], 1);
+            let mut min_v = 1.0f32;
+            for dy in 0..dh as usize {
+                for dx in 0..dw as usize {
+                    for oy in 0..2 {
+                        for ox in 0..2 {
+                            min_v = min_v.min(s[(dy * 2 + oy) * sw as usize + (dx * 2 + ox)]);
+                        }
+                    }
+                }
+            }
+            min_v
+        };
+        assert_eq!(naive_2x2(&src, [5, 3]), 0.8, "control: naive 2x2 drops odd border texel (4, 2)");
+    }
+
+    #[test]
+    fn hiz_mip_selection_covers_aabb_within_two_by_two_texels() {
+        for size in [[5u32, 3], [13, 11], [480, 270], [1279, 719]] {
+            let [w, h] = size;
+            let mip_count = hiz_mip_count(size);
+            // Build per-mip bounding boxes in mip-0 coordinates so we can prove 100% coverage.
+            let mut covers: Vec<Vec<([i32; 2], [i32; 2])>> = Vec::with_capacity(mip_count as usize);
+            let mut m0 = Vec::with_capacity((w * h) as usize);
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    m0.push(([x, y], [x, y]));
+                }
+            }
+            covers.push(m0);
+            for m in 1..mip_count {
+                let prev_size = hiz_mip_size(size, m - 1);
+                let cur_size = hiz_mip_size(size, m);
+                let prev = &covers[(m - 1) as usize];
+                let mut cur = Vec::with_capacity((cur_size[0] * cur_size[1]) as usize);
+                for dy in 0..cur_size[1] as usize {
+                    for dx in 0..cur_size[0] as usize {
+                        let sx0 = dx * 2;
+                        let sy0 = dy * 2;
+                        let sx_end = if (prev_size[0] & 1) != 0 && dx + 1 == cur_size[0] as usize {
+                            prev_size[0] as usize - 1
+                        } else {
+                            (sx0 + 1).min(prev_size[0] as usize - 1)
+                        };
+                        let sy_end = if (prev_size[1] & 1) != 0 && dy + 1 == cur_size[1] as usize {
+                            prev_size[1] as usize - 1
+                        } else {
+                            (sy0 + 1).min(prev_size[1] as usize - 1)
+                        };
+                        let mut lo = [i32::MAX; 2];
+                        let mut hi = [i32::MIN; 2];
+                        for sy in sy0..=sy_end {
+                            for sx in sx0..=sx_end {
+                                let (plo, phi) = prev[sy * prev_size[0] as usize + sx];
+                                lo[0] = lo[0].min(plo[0]);
+                                lo[1] = lo[1].min(plo[1]);
+                                hi[0] = hi[0].max(phi[0]);
+                                hi[1] = hi[1].max(phi[1]);
+                            }
+                        }
+                        cur.push((lo, hi));
+                    }
+                }
+                covers.push(cur);
+            }
+
+            let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next_u32 = |bound: u32| -> i32 {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) % u64::from(bound)) as i32
+            };
+            for _ in 0..200 {
+                let x0 = next_u32(w);
+                let x1 = next_u32(w);
+                let y0 = next_u32(h);
+                let y1 = next_u32(h);
+                let p0 = [x0.min(x1), y0.min(y1)];
+                let p1 = [x0.max(x1), y0.max(y1)];
+                let (mip, t0, t1) = hiz_select_mip_and_footprint(p0, p1, size);
+                assert!(t1[0] - t0[0] <= 1 && t1[1] - t0[1] <= 1, "footprint exceeded 2x2: {t0:?}..{t1:?}");
+                let [mw, _] = hiz_mip_size(size, mip);
+                let mut cov_lo = [i32::MAX; 2];
+                let mut cov_hi = [i32::MIN; 2];
+                for ty in t0[1]..=t1[1] {
+                    for tx in t0[0]..=t1[0] {
+                        let (clo, chi) = covers[mip as usize][ty as usize * mw as usize + tx as usize];
+                        cov_lo[0] = cov_lo[0].min(clo[0]);
+                        cov_lo[1] = cov_lo[1].min(clo[1]);
+                        cov_hi[0] = cov_hi[0].max(chi[0]);
+                        cov_hi[1] = cov_hi[1].max(chi[1]);
+                    }
+                }
+                assert!(
+                    cov_lo[0] <= p0[0] && cov_lo[1] <= p0[1] && cov_hi[0] >= p1[0] && cov_hi[1] >= p1[1],
+                    "size {size:?} mip {mip} footprint {t0:?}..{t1:?} covers {cov_lo:?}..{cov_hi:?}, missing {p0:?}..{p1:?}"
+                );
+            }
+        }
+
+        // Paired failing control: naive `uv * mip_size` indexing misses interior mip-0 texel 4 in 7x1 at mip 1 (3x1).
+        let uv_4 = 4.5f32 / 7.0;
+        let naive_t = (uv_4 * 3.0).floor() as i32; // = 1, covers only mip-0 {2, 3}!
+        assert_eq!(naive_t, 1, "control: uv*w_1 maps mip-0 texel 4 to texel 1 (which only covers {{2, 3}})");
+    }
+
+    #[test]
+    fn hiz_shift_view_proj_matches_previous_camera_origin() {
+        let scene = cav_sim::SceneSpec::room();
+        let mut prev_v = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        prev_v.target = [10.0, 20.0, 2.0];
+        let mut curr_v = prev_v.clone();
+        curr_v.target = [13.5, 18.25, 2.75];
+        curr_v.yaw += 12.0;
+
+        let prev_cam = Camera::new(&prev_v, 16.0 / 9.0);
+        let curr_cam = Camera::new(&curr_v, 16.0 / 9.0);
+        let shifted = shift_view_proj_to_origin(&prev_cam.view_proj, curr_cam.origin - prev_cam.origin);
+
+        for world_pt in [
+            cav_core::Vec3::new(15.0, 25.0, 3.0),
+            cav_core::Vec3::new(-4.0, 12.0, 0.5),
+            cav_core::Vec3::new(40.0, -10.0, 18.0),
+        ] {
+            let p_prev = world_pt - prev_cam.origin;
+            let p_curr = world_pt - curr_cam.origin;
+            let want = prev_cam.view_proj.to_f32();
+            let mul = |m: [[f32; 4]; 4], p: cav_core::Vec3| -> [f32; 4] {
+                let v = [p.x as f32, p.y as f32, p.z as f32, 1.0];
+                std::array::from_fn(|r| (0..4).map(|c| m[c][r] * v[c]).sum())
+            };
+            let a = mul(want, p_prev);
+            let b = mul(shifted, p_curr);
+            for k in 0..4 {
+                assert!(
+                    (a[k] - b[k]).abs() <= 1e-4,
+                    "shifted prev_view_proj mismatch on component {k}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers() {
+        let shaders = [
+            ("world_cull.wgsl", include_str!("world_cull.wgsl").to_string()),
+            ("world_hiz.wgsl", include_str!("world_hiz.wgsl").to_string()),
+            ("depth_resolve.wgsl", include_str!("depth_resolve.wgsl").to_string()),
+            ("world_render", render_source()),
+        ];
+        for (name, src) in &shaders {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} failed naga parse:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} failed naga WebGPU core validation: {e:?}"));
+        }
+
+        // Core WebGPU limit checks: `world_cull.wgsl`, `world_hiz.wgsl`, and `depth_resolve.wgsl`
+        // use zero samplers (`textureLoad` only on unfilterable `r32float`) and <= 8 storage buffers.
+        for (name, src) in [
+            ("world_cull.wgsl", include_str!("world_cull.wgsl")),
+            ("world_hiz.wgsl", include_str!("world_hiz.wgsl")),
+            ("depth_resolve.wgsl", include_str!("depth_resolve.wgsl")),
+        ] {
+            assert!(!src.contains("textureSample"), "{name} must not use textureSample on r32float");
+            assert!(!src.contains(": sampler"), "{name} must not bind a filtering sampler");
+        }
+        let cull_storage_count = include_str!("world_cull.wgsl").matches("var<storage,").count();
+        assert!(
+            cull_storage_count <= 8,
+            "world_cull.wgsl uses {cull_storage_count} storage buffers, exceeding WebGPU's 8-buffer default"
+        );
+
+        // Paired failing control: invalid WGSL fails naga parse.
+        assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
     }
 }
