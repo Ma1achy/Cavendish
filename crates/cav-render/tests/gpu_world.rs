@@ -2392,10 +2392,12 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
 
     let (ind_buf, _) = world.indirect(&draw);
     let ind_words: Vec<u32> = bytemuck::cast_slice(&gpu.read_buffer(ind_buf.unwrap()).unwrap()).to_vec();
+    drop(world);
     let mut full_quad_verts = 0u32;
     let mut full_surf_verts = 0u32;
     let mut culled_slots = 0u32;
     let total_draws = renderer.world_drawn().len();
+    assert_eq!(total_draws, 144, "expected 100 L0 chunks + 44 L4 surfaces, got {total_draws}");
     for i in 0..total_draws {
         let index_count = ind_words[i * 5];
         let inst_count = ind_words[i * 5 + 1];
