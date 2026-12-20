@@ -332,6 +332,9 @@ pub struct WorldFrame {
     pub ring: i64,
     /// The levels a camera uses: enough to reach over the world from anywhere in it.
     pub levels: u8,
+    /// Minimum coarse LOD level (`>= 1`) drawn via smooth Dual Contouring (`SurfaceArena`); `0`
+    /// means unspecified so the renderer uses its configured `surface_min_level` (default `4`).
+    pub surface_min_level: u8,
     /// The world's box, for drawing it and for streaming.
     pub extent: Option<Aabb>,
     /// Resident level-0 chunks with matter.

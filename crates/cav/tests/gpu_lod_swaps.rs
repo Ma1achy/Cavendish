@@ -924,6 +924,7 @@ fn gpu_lt9_budget_ceilings_and_notes() {
 fn gpu_lt10_rendered_switch_within_one_pixel() {
     let gpu = Gpu::new().expect("a GPU");
     let renderer = Renderer::with_samples(&gpu, 1);
+    renderer.set_surface_min_level(1);
     let size = [1280u32, 720];
     let target = PaneTarget::with_samples(&gpu, size, 1);
 
@@ -1120,6 +1121,7 @@ fn gpu_lt10_rendered_switch_within_one_pixel() {
     let make_streaming = |tau_px: f64| -> (SceneSpec, Streaming) {
         let mut s = Streaming::default();
         s.use_cut = true;
+        s.set_surface_min_level(1);
         s.cut_options_mut().hysteresis = false;
         let mut ms = spec.clone();
         ms.world.as_mut().unwrap().lod.cut_error_px = Some(tau_px);

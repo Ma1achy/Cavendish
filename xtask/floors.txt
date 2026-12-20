@@ -396,7 +396,8 @@
 # fix/aegean-bloom-and-lod (Aegean S21-40 emissive calibration & coarse ShadowOccupancy): +1 quick test (cav-render: shadow_occupancy_falls_back_to_coarse_bricks_when_l0_chunks_absent): 2284 + 1 = 2285.
 # fix/browser-auto-light-and-radiances: +4 quick tests (finest_first_plan, disabling_ramp, has_pending_auto_light, calibrated_library_scenes): 2285 + 4 = 2289.
 # TASK-S21-33 (The Milky Way as the cheap rung): +2 quick tests (cav-core: mw1..mw4, cav-render: mw_milky_way_wgsl): 2289 + 2 = 2291.
-quick 2291
+# feat/blocky-mid-lod-dual-far-terrain: +4 quick tests (cav-core: volume_majority_material_picks_foliage_over_denser_bark_with_exact_mass; cav-sim: l4_surface_builds_finer_skirts_and_pins_at_l3_boundary; cav-engine: default_surface_min_level_routes_mid_lods_to_bricks_and_far_lods_to_surfaces; cav-render: default_surface_min_level_routes_mid_lods_to_quads_and_far_lods_to_surfaces): 2291 + 4 = 2295.
+quick 2295
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
