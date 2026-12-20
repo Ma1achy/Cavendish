@@ -27,7 +27,9 @@ use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, ViewSpec};
 /// The profiler's state is process-wide: tests that read its counters take turns.
 static PROF: Mutex<()> = Mutex::new(());
 
-const SIZE: [u32; 2] = [640, 360];
+// 720p target so sub-millisecond cluster-compacted + Two-Phase Hi-Z passes aren't dominated
+// solely by fixed ~31 us `Compute -> DrawIndirect` hardware barriers (~10% at 640x360 / 0.30 ms).
+const SIZE: [u32; 2] = [1280, 720];
 
 struct Town {
     spec: cav_sim::SceneSpec,
@@ -197,7 +199,14 @@ fn ring_counts(seen: &std::collections::BTreeMap<u64, GpuFrameTimes>, n: u64) ->
     for f in 0..n {
         let t = seen.get(&f).unwrap_or_else(|| panic!("frame {f}'s numbers never came back"));
         passes += t.scopes.iter().filter(|s| s.level == ScopeLevel::Pass).count() as u64;
-        dispatches += u64::from(t.scope_ms("gpu.cull").is_some());
+        dispatches += t
+            .scopes
+            .iter()
+            .filter(|s| {
+                s.level == ScopeLevel::Pass
+                    && matches!(s.name, "gpu.cull" | "gpu.cull_phase2" | "gpu.hiz" | "gpu.hiz_phase1")
+            })
+            .count() as u64;
     }
     (passes, dispatches)
 }

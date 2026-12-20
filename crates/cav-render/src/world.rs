@@ -97,12 +97,27 @@ static NEXT_WORLD_GPU_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Maximum simultaneous live per-pane handover streams tracked on one [`WorldGpu`].
 const MAX_HANDOVER_STREAMS: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadyReportKey {
+    epoch: u64,
+    empty_fp: u64,
+    per_chunk: bool,
+}
+
+struct LastReported {
+    gpu_id: u64,
+    key: ReadyReportKey,
+    drawn: Vec<(u8, ChunkKey)>,
+}
+
 /// Renderer-side [`Handover`] state for one camera pane's [`CutHandover`] stream (`TASK-S25-64`).
 struct PaneHandover {
     handover: Handover,
     ready: cav_sim::world::lod_view::WeakGpuReady,
     last_prepare: u64,
     swap_log: Option<cav_sim::world::swap_log::SwapLog>,
+    /// Last readiness report sent to `gpu_ready` for this stream.
+    last_reported: Option<LastReported>,
 }
 
 #[path = "world/ao_mesh.rs"]
@@ -2987,12 +3002,148 @@ fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     Some(out)
 }
 
-/// What the cull shader reads.
+/// Screen-space AABB padding (pixels) added before Hi-Z mip selection to cover tangential quad
+/// padding (`8e-3..2e-2 * cell`) and `thin_face_offset` (`1.05 px`).
+pub const HIZ_SCREEN_PAD_PX: f32 = 1.5;
+
+const HIZ_FLAG_ENABLE: u32 = 1;
+const HIZ_FLAG_BEHIND_NEAR_BYPASS: u32 = 2;
+const HIZ_FLAG_OFFSCREEN_BYPASS: u32 = 4;
+const HIZ_FLAG_ORTHO: u32 = 8;
+
+/// Number of mip levels in the `R32Float` Hi-Z pyramid for a viewport of `size` (`[w, h]`),
+/// reducing down to `1×1` at the coarsest mip.
+#[must_use]
+pub const fn hiz_mip_count(size: [u32; 2]) -> u32 {
+    let w = if size[0] > 1 { size[0] } else { 1 };
+    let h = if size[1] > 1 { size[1] } else { 1 };
+    let max_dim = if w > h { w } else { h };
+    if max_dim <= 1 { 1 } else { max_dim.ilog2() + 1 }
+}
+
+/// Dimensions `[width, height]` of mip `mip` in a Hi-Z pyramid whose mip `0` has `size` pixels.
+#[must_use]
+pub const fn hiz_mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
+    if mip >= 32 {
+        return [1, 1];
+    }
+    let base_w = if size[0] > 1 { size[0] } else { 1 };
+    let base_h = if size[1] > 1 { size[1] } else { 1 };
+    let w = base_w >> mip;
+    let h = base_h >> mip;
+    [if w < 1 { 1 } else { w }, if h < 1 { 1 } else { h }]
+}
+
+/// Pure CPU twin of `world_hiz.wgsl::cs_hiz_downsample`: reduces a `src_size` Reversed-Z min-depth
+/// image by `2×` using conservative `min`, sampling `3` texels along any odd source axis on the
+/// border texel (`2×2`, `3×2`, `2×3`, or `3×3`) so no far-depth border texel is ever dropped.
+#[must_use]
+pub fn hiz_downsample_cpu(src: &[f32], src_size: [u32; 2]) -> ([u32; 2], Vec<f32>) {
+    let dst_size = hiz_mip_size(src_size, 1);
+    let mut dst = vec![0.0f32; (dst_size[0] as usize) * (dst_size[1] as usize)];
+    let max_x = (src_size[0] as usize).saturating_sub(1);
+    let max_y = (src_size[1] as usize).saturating_sub(1);
+    let at = |x: usize, y: usize| src[y * (src_size[0] as usize) + x];
+    for dy in 0..dst_size[1] as usize {
+        for dx in 0..dst_size[0] as usize {
+            let sx0 = dx * 2;
+            let sy0 = dy * 2;
+            let sx1 = (sx0 + 1).min(max_x);
+            let sy1 = (sy0 + 1).min(max_y);
+            let mut d = at(sx0, sy0).min(at(sx1, sy0)).min(at(sx0, sy1).min(at(sx1, sy1)));
+            let odd_x = (src_size[0] & 1) != 0 && (dx + 1 == dst_size[0] as usize) && (sx0 + 2 <= max_x);
+            let odd_y = (src_size[1] & 1) != 0 && (dy + 1 == dst_size[1] as usize) && (sy0 + 2 <= max_y);
+            if odd_x {
+                let sx2 = sx0 + 2;
+                d = d.min(at(sx2, sy0).min(at(sx2, sy1)));
+            }
+            if odd_y {
+                let sy2 = sy0 + 2;
+                d = d.min(at(sx0, sy2).min(at(sx1, sy2)));
+            }
+            if odd_x && odd_y {
+                d = d.min(at(sx0 + 2, sy0 + 2));
+            }
+            dst[dy * (dst_size[0] as usize) + dx] = d;
+        }
+    }
+    (dst_size, dst)
+}
+
+/// Pure CPU twin of the mip selection and `<= 2×2` footprint calculation in
+/// `world_cull.wgsl::hiz_box_occluded` for mip-`0` integer bounds `[p0, p1]`.
+#[must_use]
+pub fn hiz_select_mip_and_footprint(
+    p0: [i32; 2],
+    p1: [i32; 2],
+    mip0_size: [u32; 2],
+) -> (u32, [i32; 2], [i32; 2]) {
+    let max_mip = hiz_mip_count(mip0_size).saturating_sub(1);
+    let span = ((p1[0] - p0[0]).max(p1[1] - p0[1]).max(0)) as u32;
+    let mip = if span > 1 { 32 - (span - 1).leading_zeros() } else { 0 }.min(max_mip);
+    let [mip_w, mip_h] = hiz_mip_size(mip0_size, mip);
+    let t0 = [(p0[0] >> mip).min(mip_w as i32 - 1), (p0[1] >> mip).min(mip_h as i32 - 1)];
+    let t1 = [(p1[0] >> mip).min(mip_w as i32 - 1), (p1[1] >> mip).min(mip_h as i32 - 1)];
+    (mip, t0, t1)
+}
+
+/// Shifts a previous-frame `view_proj` matrix (operating on `prev_origin`-relative coordinates)
+/// into `curr_origin`-relative coordinates in `f64` (`delta = curr_origin - prev_origin`), then
+/// rounds to `f32` for GPU Hi-Z Phase-1 reprojection.
+#[must_use]
+pub fn shift_view_proj_to_origin(prev_vp: &Mat4, delta_origin: cav_core::Vec3) -> [[f32; 4]; 4] {
+    let mut shifted = *prev_vp;
+    for r in 0..4 {
+        shifted.m[3][r] = prev_vp.m[0][r] * delta_origin.x
+            + prev_vp.m[1][r] * delta_origin.y
+            + prev_vp.m[2][r] * delta_origin.z
+            + prev_vp.m[3][r];
+    }
+    shifted.to_f32()
+}
+
+/// GPU-recorded Two-Phase Hi-Z occlusion culling and cluster compaction telemetry read back from
+/// `compact_indirect` (`TASK-S25-51`, `WL-O1`, `WL-O2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HizCullStats {
+    /// Total draw slots submitted in the last draw.
+    pub total_slots: u32,
+    /// Slots passing the frustum cull in Phase 1.
+    pub frustum_visible_slots: u32,
+    /// Frustum-visible slots rejected by Phase-1 Hi-Z (queued for Phase-2 re-test).
+    pub phase1_hiz_culled_slots: u32,
+    /// Slots rescued in Phase 2 against the current-frame Phase-1 Hi-Z pyramid.
+    pub phase2_rescued_slots: u32,
+    /// Slots remaining occluded after Phase 2 (`phase1_hiz_culled - phase2_rescued`).
+    pub occluded_culled_slots: u32,
+    /// Compacted 64-item clusters emitted for Pass 1a.
+    pub phase1_clusters: u32,
+    /// Compacted 64-item clusters emitted for Pass 1b (rescued draws).
+    pub phase2_clusters: u32,
+}
+
+/// Per-frame Hi-Z history and target dimensions passed by [`crate::renderer::Renderer`] into
+/// [`WorldGpu`] prepare helpers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HizCullFrame {
+    pub(crate) prev_view_proj: [[f32; 4]; 4],
+    pub(crate) prev_hiz_size: [u32; 2],
+    pub(crate) prev_hiz_valid: bool,
+    pub(crate) prev_near: f32,
+    pub(crate) curr_hiz_size: [u32; 2],
+}
+
+/// What the cull shader reads (`world_cull.wgsl::Cull`).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct CullUniform {
     planes: [[f32; 4]; 6],
     counts: [u32; 4],
+    prev_view_proj: [[f32; 4]; 4],
+    curr_view_proj: [[f32; 4]; 4],
+    prev_hiz: [u32; 4],
+    curr_hiz: [u32; 4],
+    hiz_params: [f32; 4],
 }
 
 /// One level-0 chunk's mesh on the GPU.
@@ -3266,8 +3417,20 @@ pub struct WorldPipelines {
     pub(crate) piece: wgpu::RenderPipeline,
     cull_layout: wgpu::BindGroupLayout,
     dispatch_layout: wgpu::BindGroupLayout,
+    hiz_cull_layout: wgpu::BindGroupLayout,
+    _hiz_dummy_tex: crate::tracked::TrackedTexture,
+    hiz_dummy_group: wgpu::BindGroup,
+    hiz_downsample_layout: wgpu::BindGroupLayout,
+    hiz_downsample: wgpu::ComputePipeline,
+    hiz_resolve_msaa_layout: wgpu::BindGroupLayout,
+    hiz_resolve_single_layout: wgpu::BindGroupLayout,
+    hiz_resolve_msaa: wgpu::ComputePipeline,
+    hiz_resolve_single: wgpu::ComputePipeline,
+    hiz_stamp: crate::renderer::ResourceStamp,
     cull: wgpu::ComputePipeline,
+    cull_phase2: wgpu::ComputePipeline,
     scan: wgpu::ComputePipeline,
+    scan_phase2: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     cull_mode: Option<wgpu::Face>,
     stencil_state: wgpu::StencilState,
@@ -3396,6 +3559,42 @@ pub fn march_source() -> String {
 }
 
 impl WorldPipelines {
+    pub(crate) const fn hiz_cull_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_cull_layout
+    }
+
+    pub(crate) const fn hiz_dummy_group(&self) -> &wgpu::BindGroup {
+        &self.hiz_dummy_group
+    }
+
+    pub(crate) const fn hiz_downsample_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_downsample_layout
+    }
+
+    pub(crate) const fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_downsample
+    }
+
+    pub(crate) const fn hiz_resolve_msaa_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_msaa_layout
+    }
+
+    pub(crate) const fn hiz_resolve_single_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.hiz_resolve_single_layout
+    }
+
+    pub(crate) const fn hiz_resolve_msaa(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_msaa
+    }
+
+    pub(crate) const fn hiz_resolve_single(&self) -> &wgpu::ComputePipeline {
+        &self.hiz_resolve_single
+    }
+
+    pub(crate) const fn hiz_stamp(&self) -> &crate::renderer::ResourceStamp {
+        &self.hiz_stamp
+    }
+
     /// Hardware face-culling mode configured on all world quad, chunk, and smooth-surface pipelines
     /// (`WL-M2`).
     #[must_use]
@@ -3688,8 +3887,153 @@ impl WorldPipelines {
             label: Some("world cull dispatch"),
             entries: &[compute(0, storage_rw)],
         });
+        let hiz_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world cull hiz"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let _hiz_dummy_tex = crate::tracked::texture(
+            gpu,
+            crate::tracked::GpuMemoryKind::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("world hiz dummy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: _hiz_dummy_tex.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &0.0f32.to_le_bytes(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let hiz_dummy_view = _hiz_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hiz_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world hiz dummy"),
+            layout: &hiz_cull_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hiz_dummy_view),
+            }],
+        });
+        let hiz_downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world hiz downsample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let hiz_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world hiz"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("world_hiz.wgsl").into()),
+        });
+        let hiz_downsample_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world hiz downsample"),
+            bind_group_layouts: &[Some(&hiz_downsample_layout)],
+            immediate_size: 0,
+        });
+        let hiz_downsample = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("world hiz downsample"),
+            layout: Some(&hiz_downsample_pipeline_layout),
+            module: &hiz_module,
+            entry_point: Some("cs_hiz_downsample"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let make_resolve_layout = |label, depth_binding, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: depth_binding,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let hiz_resolve_msaa_layout = make_resolve_layout("world hiz resolve msaa", 2, true);
+        let hiz_resolve_single_layout = make_resolve_layout("world hiz resolve single", 3, false);
+        let make_resolve_pipe = |label, bg_layout: &wgpu::BindGroupLayout, entry| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(bg_layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &hiz_module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let hiz_resolve_msaa =
+            make_resolve_pipe("world hiz resolve msaa", &hiz_resolve_msaa_layout, "cs_hiz_resolve_msaa");
+        let hiz_resolve_single = make_resolve_pipe(
+            "world hiz resolve single",
+            &hiz_resolve_single_layout,
+            "cs_hiz_resolve_single",
+        );
         let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world cull"),
+            bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout), Some(&hiz_cull_layout)],
+            immediate_size: 0,
+        });
+        let scan_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world scan"),
             bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout)],
             immediate_size: 0,
         });
@@ -3709,7 +4053,10 @@ impl WorldPipelines {
             })
         };
         let cull = cull_compute("world cull", &cull_pipeline_layout, "cs_cull");
-        let scan = cull_compute("world scan draws", &cull_pipeline_layout, "cs_scan_draws");
+        let cull_phase2 = cull_compute("world cull phase2", &cull_pipeline_layout, "cs_cull_phase2");
+        let scan = cull_compute("world scan draws", &scan_pipeline_layout, "cs_scan_draws");
+        let scan_phase2 =
+            cull_compute("world scan draws phase2", &scan_pipeline_layout, "cs_scan_draws_phase2");
         let scatter = cull_compute("world scatter clusters", &scatter_pipeline_layout, "cs_scatter_clusters");
         Self {
             layout,
@@ -3728,8 +4075,20 @@ impl WorldPipelines {
             piece,
             cull_layout,
             dispatch_layout,
+            hiz_cull_layout,
+            _hiz_dummy_tex,
+            hiz_dummy_group,
+            hiz_downsample_layout,
+            hiz_downsample,
+            hiz_resolve_msaa_layout,
+            hiz_resolve_single_layout,
+            hiz_resolve_msaa,
+            hiz_resolve_single,
+            hiz_stamp: crate::renderer::ResourceStamp::new(),
             cull,
+            cull_phase2,
             scan,
+            scan_phase2,
             scatter,
             cull_mode: world_cull,
             stencil_state,
@@ -3926,6 +4285,18 @@ pub struct WorldGpu {
     /// True to mesh fallback cubic coarse bricks (`level >= 1`) from their `4×4×4` (`8³`-cell)
     /// sub-block material table (`brick.materials`) instead of exact per-cell `brick.cells` (`WL-M3` control).
     pub smear_coarse_subblock_materials: bool,
+    /// True to disable Two-Phase Reversed-Z Hi-Z occlusion culling (falling back to frustum culling
+    /// only, `TASK-S25-51`).
+    pub hiz_culling_disabled: bool,
+    /// Paired failing control (`WL-O2`): disables Phase-2 disocclusion rescue so Phase-1 Hi-Z
+    /// rejections are never re-tested against the current-frame depth pyramid.
+    pub hiz_disable_phase2_rescue: bool,
+    /// Paired failing control (`WL-O2`): disables the Phase-1 `clip.w <= near` bypass on
+    /// near-plane-straddling cluster AABBs.
+    pub hiz_disable_behind_near_bypass: bool,
+    /// Paired failing control (`WL-O2`): disables the Phase-1 off-screen UV bypass when a
+    /// previous-frame projected AABB extends outside `[0, 1]^2`.
+    pub hiz_disable_offscreen_bypass: bool,
     /// The swap log (`TASK-S25-55`, `TASK-S25-64`).
     pub swap_log: Option<Box<cav_sim::world::swap_log::SwapLog>>,
     /// Whether level-0 chunk meshes are made on threads of their own ([`WorldGpu::set_background`]).
@@ -3970,6 +4341,64 @@ pub struct WorldGpu {
     seal_cache: Option<SealCache>,
     /// Incremented whenever any L0 mesh, coarse surface, or coarse brick state changes.
     seal_cache_epoch: u64,
+    /// Cached `GpuReady` readiness set key `(seal_cache_epoch, empty_fp, per_chunk)` and set.
+    ready_report_key: Option<ReadyReportKey>,
+    ready_report_cache: std::collections::BTreeSet<(u8, ChunkKey)>,
+    /// Mirrors of the uploaded `Persistent::slots` (L0 & brick ranges) and `Persistent::draws`
+    /// slices so steady/orbit frames skip redundant multi-hundred-KB GPU buffer writes.
+    uploaded_mesh_slots: Vec<GpuSlot>,
+    uploaded_brick_slots: Vec<GpuSlot>,
+    uploaded_draws: Vec<[u32; 4]>,
+    /// Reusable per-frame collections for `prepare_handover`.
+    scratch: PrepareScratch,
+}
+
+#[derive(Default)]
+struct PrepareScratch {
+    evict_meshes: Vec<ChunkKey>,
+    evict_surfaces: Vec<(u8, ChunkKey)>,
+    evict_bricks: Vec<(u8, ChunkKey)>,
+    candidate_l0: HashSet<ChunkKey>,
+    near_keys: HashSet<ChunkKey>,
+    drawn_l0_before: HashSet<ChunkKey>,
+    far_keys: Vec<(u8, ChunkKey)>,
+    drawn_coarse_before: HashSet<(u8, ChunkKey)>,
+    coarse_order: Vec<((u8, ChunkKey), f64)>,
+    draws: Vec<[u32; 4]>,
+}
+
+fn upload_diff_slice<T: Copy + bytemuck::Pod>(
+    gpu: &Gpu,
+    buf: &crate::tracked::TrackedBuffer,
+    base_offset: u64,
+    current: &[T],
+    cached: &mut Vec<T>,
+) -> u64 {
+    if current.is_empty() {
+        return 0;
+    }
+    if cached.len() == current.len() {
+        let Some(first) =
+            cached.iter().zip(current).position(|(a, b)| bytemuck::bytes_of(a) != bytemuck::bytes_of(b))
+        else {
+            return 0;
+        };
+        let last = cached
+            .iter()
+            .zip(current)
+            .rposition(|(a, b)| bytemuck::bytes_of(a) != bytemuck::bytes_of(b))
+            .expect("first mismatch implies last mismatch");
+        let slice = &current[first..=last];
+        let byte_off = base_offset + (first * size_of::<T>()) as u64;
+        crate::tracked::write_buffer(gpu, buf, byte_off, bytemuck::cast_slice(slice));
+        cached[first..=last].copy_from_slice(slice);
+        std::mem::size_of_val(slice) as u64
+    } else {
+        crate::tracked::write_buffer(gpu, buf, base_offset, bytemuck::cast_slice(current));
+        cached.clear();
+        cached.extend_from_slice(current);
+        std::mem::size_of_val(current) as u64
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4138,6 +4567,172 @@ fn occupancy_fingerprint(chunks: &ChunkMap, bricks: &BrickMap) -> u64 {
     h
 }
 
+fn any_nonempty_brick_covers(bricks: &BrickMap, key: ChunkKey) -> bool {
+    if bricks.is_empty() {
+        return false;
+    }
+    let p = [key.x * 32, key.y * 32, key.z * 32];
+    for lvl in 1u8..=cav_sim::world::clipmap::MAX_LEVELS {
+        let span = 32i64 << lvl;
+        let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
+        if bricks.get(&(lvl, bk)).is_some_and(|b| b.mask != 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects finest-voxel `[lo, hi)` boxes whose shadow/solid occupancy changed between `prev` and
+/// `next` snapshots. Returns `None` if more than `max_boxes` distinct boxes changed.
+fn diff_occupancy_voxel_boxes(
+    prev: &ShadowOccupancy,
+    next_chunks: &ChunkMap,
+    next_bricks: &BrickMap,
+    max_boxes: usize,
+) -> Option<Vec<([i64; 3], [i64; 3])>> {
+    let mut boxes = Vec::new();
+    let mut push_box = |lo: [i64; 3], hi: [i64; 3]| -> bool {
+        if boxes.len() >= max_boxes {
+            return false;
+        }
+        boxes.push((lo, hi));
+        true
+    };
+
+    // Merge scan over sorted ChunkMap.
+    let mut it_a = prev.chunks.iter().peekable();
+    let mut it_b = next_chunks.iter().peekable();
+    loop {
+        match (it_a.peek(), it_b.peek()) {
+            (None, None) => break,
+            (Some(&(ka, ca)), None) => {
+                let empty_uncovered = ca.leaves.is_empty()
+                    && !any_nonempty_brick_covers(&prev.bricks, *ka)
+                    && !any_nonempty_brick_covers(next_bricks, *ka);
+                if !empty_uncovered {
+                    let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
+                    if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                        return None;
+                    }
+                }
+                it_a.next();
+            }
+            (None, Some(&(kb, cb))) => {
+                let empty_uncovered = cb.leaves.is_empty()
+                    && !any_nonempty_brick_covers(&prev.bricks, *kb)
+                    && !any_nonempty_brick_covers(next_bricks, *kb);
+                if !empty_uncovered {
+                    let vlo = [kb.x * 32, kb.y * 32, kb.z * 32];
+                    if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                        return None;
+                    }
+                }
+                it_b.next();
+            }
+            (Some(&(ka, ca)), Some(&(kb, cb))) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    let empty_uncovered = ca.leaves.is_empty()
+                        && !any_nonempty_brick_covers(&prev.bricks, *ka)
+                        && !any_nonempty_brick_covers(next_bricks, *ka);
+                    if !empty_uncovered {
+                        let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
+                        if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                            return None;
+                        }
+                    }
+                    it_a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    let empty_uncovered = cb.leaves.is_empty()
+                        && !any_nonempty_brick_covers(&prev.bricks, *kb)
+                        && !any_nonempty_brick_covers(next_bricks, *kb);
+                    if !empty_uncovered {
+                        let vlo = [kb.x * 32, kb.y * 32, kb.z * 32];
+                        if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                            return None;
+                        }
+                    }
+                    it_b.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if !Arc::ptr_eq(ca, cb) && !(ca.leaves.is_empty() && cb.leaves.is_empty()) {
+                        let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
+                        if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                            return None;
+                        }
+                    }
+                    it_a.next();
+                    it_b.next();
+                }
+            },
+        }
+    }
+
+    // Merge scan over sorted BrickMap.
+    let mut ba = prev.bricks.iter().peekable();
+    let mut bb = next_bricks.iter().peekable();
+    loop {
+        match (ba.peek(), bb.peek()) {
+            (None, None) => break,
+            (Some(&(ka, b1)), None) => {
+                if b1.mask != 0 {
+                    let span = 32i64 << ka.0;
+                    let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
+                    if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
+                        return None;
+                    }
+                }
+                ba.next();
+            }
+            (None, Some(&(kb, b2))) => {
+                if b2.mask != 0 {
+                    let span = 32i64 << kb.0;
+                    let vlo = [kb.1.x * span, kb.1.y * span, kb.1.z * span];
+                    if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
+                        return None;
+                    }
+                }
+                bb.next();
+            }
+            (Some(&(ka, b1)), Some(&(kb, b2))) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    if b1.mask != 0 {
+                        let span = 32i64 << ka.0;
+                        let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
+                        if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
+                            return None;
+                        }
+                    }
+                    ba.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    if b2.mask != 0 {
+                        let span = 32i64 << kb.0;
+                        let vlo = [kb.1.x * span, kb.1.y * span, kb.1.z * span];
+                        if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
+                            return None;
+                        }
+                    }
+                    bb.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if !Arc::ptr_eq(b1, b2) && (b1.mask != 0 || b2.mask != 0) {
+                        let span = 32i64 << ka.0;
+                        let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
+                        if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
+                            return None;
+                        }
+                    }
+                    ba.next();
+                    bb.next();
+                }
+            },
+        }
+    }
+
+    Some(boxes)
+}
+
 /// Checks whether any brick in `bricks` covers finest voxel `p` (`L1..=L6`, finest first).
 fn brick_cell_contains(
     bricks: &BrickMap,
@@ -4152,7 +4747,7 @@ fn brick_cell_contains(
             return brick.get(local);
         }
     }
-    for lvl in 1u8..=6 {
+    for lvl in 1u8..=cav_sim::world::clipmap::MAX_LEVELS {
         let scale = 1i64 << lvl;
         let span = 32 * scale;
         let bk = ChunkKey::new(p[0].div_euclid(span), p[1].div_euclid(span), p[2].div_euclid(span));
@@ -4955,6 +5550,10 @@ impl WorldGpu {
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
             thin_faces_unwidened: self.thin_faces_unwidened,
             smear_coarse_subblock_materials: self.smear_coarse_subblock_materials,
+            hiz_culling_disabled: self.hiz_culling_disabled,
+            hiz_disable_phase2_rescue: self.hiz_disable_phase2_rescue,
+            hiz_disable_behind_near_bypass: self.hiz_disable_behind_near_bypass,
+            hiz_disable_offscreen_bypass: self.hiz_disable_offscreen_bypass,
             // The instrument rides over a world change (the first frame of a run is one: the
             // renderer's starts with no world); dropped here it is `None` when the test reads it.
             swap_log: self.swap_log.take(),
@@ -5186,35 +5785,24 @@ impl WorldGpu {
         }
         if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
             let sim_world = cav_sim::world::World::new(world_spec);
-            let Ok(tree) = sim_world.emitters() else {
-                self.auto_light = Some((frame.world, AutoLightState::Empty));
-                self.auto_light_pending = false;
-                return;
-            };
-            if tree.is_empty() {
-                self.auto_light = Some((frame.world, AutoLightState::Empty));
-                self.auto_light_pending = false;
-                return;
-            }
-            let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
             params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
-            let Ok(light_scene) = cav_sim::world::light::LightScene::new(&field, &tree, None, params) else {
+            let Ok(Some(flat)) = sim_world.build_flat_light(params, Some(&frame.chunks)) else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
                 return;
             };
-            let flat = light_scene.flatten();
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
             vol.set_fast_partial_vis(true);
             vol.set_finest_first(true);
             vol.set_ramp(false);
-            vol.set_prior_rays_per_cell(64.0);
-            vol.set_ray_cap(Some(500_000));
-            vol.set_time_cap(Some(40.0));
+            vol.set_prior_rays_per_cell(256.0);
+            vol.set_ray_cap(Some(80_000));
+            vol.set_ceiling(3_000_000);
+            vol.set_time_cap(Some(16.0));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
@@ -5248,20 +5836,36 @@ impl WorldGpu {
         let target_rel = (camera.origin - grid.origin).to_array();
         let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
         let occ_changed = active.occ_print != now_print;
+        let mut any_occ_invalidated = false;
         if occ_changed {
+            let prev_snapshot =
+                Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let changed_boxes = diff_occupancy_voxel_boxes(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
             let next_snapshot = Arc::new(ShadowOccupancy {
                 chunks: Arc::new(frame.chunks.clone()),
                 bricks: Arc::new(frame.bricks.clone()),
             });
             if let Ok(mut guard) = active.occ.write() {
-                *guard = next_snapshot;
+                *guard = Arc::clone(&next_snapshot);
             }
             active.occ_print = now_print;
-            active.volume.invalidate_shadows();
+            match changed_boxes {
+                Some(boxes) if boxes.is_empty() => {}
+                Some(boxes) => {
+                    active.volume.invalidate_boxes(&boxes, |vlo, vhi| {
+                        collect_solid_voxels_from_maps(&next_snapshot.chunks, &next_snapshot.bricks, vlo, vhi)
+                    });
+                    any_occ_invalidated = true;
+                }
+                None => {
+                    active.volume.invalidate_shadows();
+                    any_occ_invalidated = true;
+                }
+            }
         }
         let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         let target_moved = active.last_target != Some(target_rel);
-        if complete || any_pending || target_moved || occ_changed {
+        if complete || any_pending || target_moved || any_occ_invalidated {
             let snapshot = Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last_chunk: std::cell::RefCell<Option<(ChunkKey, Arc<ChunkCells>)>> =
                 std::cell::RefCell::new(None);
@@ -5302,14 +5906,16 @@ impl WorldGpu {
                 });
                 active.volume.set_guards(true);
                 active.volume.set_ramp(false);
-                active.volume.set_ray_cap(Some(500_000));
-                active.volume.set_time_cap(Some(40.0));
+                active.volume.set_prior_rays_per_cell(256.0);
+                active.volume.set_ray_cap(Some(80_000));
+                active.volume.set_ceiling(3_000_000);
+                active.volume.set_time_cap(Some(16.0));
             } else {
                 let _ = gpu.checked(|| {
-                    active.volume.update_lazy(gpu, target_rel, 8_192, &solid);
+                    active.volume.update_lazy(gpu, target_rel, 2_048, &solid);
                 });
             }
-            if target_moved || any_pending || occ_changed {
+            if target_moved || any_pending || any_occ_invalidated {
                 active.volume.set_fetch(gpu, &active.volume.fetch_for(target_rel));
             }
             active.last_target = Some(target_rel);
@@ -5633,14 +6239,39 @@ impl WorldGpu {
         complete: bool,
         handover_in: &CutHandover,
     ) -> Option<WorldDraw> {
+        self.prepare_handover_with_hiz(
+            gpu,
+            pipelines,
+            frame,
+            view,
+            camera,
+            pixels,
+            complete,
+            handover_in,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_handover_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        handover_in: &CutHandover,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> Option<WorldDraw> {
         let grid = frame.grid?;
-        self.seal_cache = None;
-        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         self.notes.clear();
         self.marched = 0.0;
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
+        let mut scratch = std::mem::take(&mut self.scratch);
         let look = crate::look::ResolvedLook::of(view);
         self.bake_ao |= look.ambient_occlusion;
         let want_ao = self.bake_ao && !self.cell_mesher_reference;
@@ -5665,6 +6296,7 @@ impl WorldGpu {
                 ready: handover_in.gpu_ready.downgrade(),
                 last_prepare: seq,
                 swap_log: None,
+                last_reported: None,
             });
             entry.handover.set_options(handover_options);
             entry.ready = handover_in.gpu_ready.downgrade();
@@ -5676,54 +6308,57 @@ impl WorldGpu {
             complete || (stream_is_empty && frame.pending == 0 && self.meshes_a_frame.is_none());
 
         // Drop GPU copies that are neither drawn by any active pane's handover nor resident in `frame`.
-        let evict_meshes: Vec<ChunkKey> = self
-            .meshes
-            .keys()
-            .chain(self.empty.keys())
-            .copied()
-            .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k))
-            .collect();
-        for k in evict_meshes {
+        scratch.evict_meshes.clear();
+        scratch.evict_meshes.extend(
+            self.meshes
+                .keys()
+                .chain(self.empty.keys())
+                .copied()
+                .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k)),
+        );
+        for &k in &scratch.evict_meshes {
             self.drop_mesh(k);
         }
-        let evict_surfaces: Vec<(u8, ChunkKey)> = self
-            .surfaces
-            .keys()
-            .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
-            .collect();
-        for item in evict_surfaces {
+        scratch.evict_surfaces.clear();
+        scratch.evict_surfaces.extend(
+            self.surfaces
+                .keys()
+                .copied()
+                .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item)),
+        );
+        for &item in &scratch.evict_surfaces {
             self.drop_surface(item);
         }
-        let evict_bricks: Vec<(u8, ChunkKey)> = self
-            .bricks
-            .keys()
-            .copied()
-            .filter(|item| {
-                self.use_surface_for(frame, item)
-                    || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
-            })
-            .collect();
-        for item in evict_bricks {
+        scratch.evict_bricks.clear();
+        scratch.evict_bricks.extend(self.bricks.keys().copied().filter(|item| {
+            self.use_surface_for(frame, item)
+                || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+        }));
+        for &item in &scratch.evict_bricks {
             self.drop_brick(item);
         }
 
-        let mut candidate_l0: HashSet<ChunkKey> = HashSet::default();
+        scratch.candidate_l0.clear();
         for &(l, k) in handover_in.wanted.iter().chain(&handover_in.needed).chain(&handover_in.initial) {
             if l == 0 {
-                candidate_l0.insert(k);
+                scratch.candidate_l0.insert(k);
             }
         }
         if let Some(pane_entry) = self.handovers.get(&stream_id) {
             for &k in frame.chunks.keys() {
                 if pane_entry.handover.contains((0, k)) {
-                    candidate_l0.insert(k);
+                    scratch.candidate_l0.insert(k);
                 }
             }
         }
-        let near: Vec<(ChunkKey, &Arc<ChunkCells>)> =
-            frame.chunks.iter().filter(|(k, _)| candidate_l0.contains(k)).map(|(k, c)| (*k, c)).collect();
-        let near_keys: HashSet<ChunkKey> = near.iter().map(|(k, _)| *k).collect();
+        let mut near: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::with_capacity(scratch.candidate_l0.len());
+        scratch.near_keys.clear();
+        for (k, c) in &frame.chunks {
+            if scratch.candidate_l0.contains(k) {
+                near.push((*k, c));
+                scratch.near_keys.insert(*k);
+            }
+        }
 
         let eye = camera.origin + camera.eye;
         let buried_drawn = self.buried_faces_drawn;
@@ -5736,15 +6371,16 @@ impl WorldGpu {
         let mut uploaded_bytes: u64 = 0;
         let arena_room = MAX_WORLD_QUADS as u32;
 
-        let drawn_l0_before: HashSet<ChunkKey> = self
-            .meshes
-            .keys()
-            .chain(self.empty.keys())
-            .copied()
-            .filter(|k| self.handovers.get(&stream_id).is_some_and(|p| p.handover.contains((0, *k))))
-            .collect();
+        scratch.drawn_l0_before.clear();
+        if let Some(p) = self.handovers.get(&stream_id) {
+            for &k in self.meshes.keys().chain(self.empty.keys()) {
+                if p.handover.contains((0, k)) {
+                    scratch.drawn_l0_before.insert(k);
+                }
+            }
+        }
         let initial_occluders =
-            if effective_complete || accept_stale { &near_keys } else { &drawn_l0_before };
+            if effective_complete || accept_stale { &scratch.near_keys } else { &scratch.drawn_l0_before };
         let mut todo = self.to_mesh(&near, initial_occluders, frame, eye);
         let fingerprint = self.fingerprint(&todo);
         match &self.full {
@@ -5820,7 +6456,7 @@ impl WorldGpu {
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
             let near_flags_of = |k: ChunkKey| -> [bool; 6] {
                 AROUND.map(|d| {
-                    near_keys.contains(&ChunkKey::new(
+                    scratch.near_keys.contains(&ChunkKey::new(
                         k.x + i64::from(d[0]),
                         k.y + i64::from(d[1]),
                         k.z + i64::from(d[2]),
@@ -5906,10 +6542,18 @@ impl WorldGpu {
                 todo.truncate(most);
             }
             let threads = cav_sim::read::threads().max(1);
-            let mut batch_occluders =
-                if effective_complete || accept_stale { near_keys.clone() } else { drawn_l0_before.clone() };
+            let mut batch_occluders = if effective_complete || accept_stale {
+                scratch.near_keys.clone()
+            } else {
+                scratch.drawn_l0_before.clone()
+            };
             let mut processed = 0usize;
-            for part in todo.chunks(threads * 8) {
+            let chunk_batch = if threads == 1 && !effective_complete && self.meshes_a_frame.is_none() {
+                2
+            } else {
+                threads * 8
+            };
+            for part in todo.chunks(chunk_batch) {
                 let late = self.meshes_a_frame.is_none()
                     && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
                 if !effective_complete && processed > 0 && late {
@@ -5981,27 +6625,29 @@ impl WorldGpu {
         // Reserve slots and upload all resident smooth coarse surfaces (`frame.surfaces`, `level >= 1`)
         // and any fallback cubic coarse bricks (`frame.bricks` without a `frame.surfaces` entry),
         // independent of frustum so `Handover::drawn` and `SwapLog` never depend on camera orientation.
-        let mut far_keys: Vec<(u8, ChunkKey)> = frame
-            .surfaces
-            .keys()
-            .filter(|k| self.use_surface_for(frame, k))
-            .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
-            .copied()
-            .filter(|(level, _)| *level > 0)
-            .collect();
-        far_keys.sort_by(|a, b| {
+        scratch.far_keys.clear();
+        scratch.far_keys.extend(
+            frame
+                .surfaces
+                .keys()
+                .filter(|k| self.use_surface_for(frame, k))
+                .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
+                .copied()
+                .filter(|(level, _)| *level > 0),
+        );
+        scratch.far_keys.sort_by(|a, b| {
             let da = (grid.brick_box(a.0, a.1).centre() - eye).length();
             let db = (grid.brick_box(b.0, b.1).centre() - eye).length();
             da.total_cmp(&db).then(a.cmp(b))
         });
-        far_keys.dedup();
+        scratch.far_keys.dedup();
 
         let mut coarse_mesh_buf = Mesh::default();
         let mut coarse_sway_buf = Vec::new();
         let deadline =
             (!effective_complete && self.meshes_a_frame.is_none()).then_some((meshing, MESH_MILLISECONDS));
         let mut deferred = false;
-        for &key in &far_keys {
+        for &key in &scratch.far_keys {
             if self.use_surface_for(frame, &key)
                 && let Some(surface) = frame.surfaces.get(&key)
             {
@@ -6065,19 +6711,19 @@ impl WorldGpu {
             }
         }
 
-        // Upload newly-arrived coarse surfaces/bricks (`count == u32::MAX`) so `is_node_ready` can
-        // judge atomic refines and coarsenings accurately; active `2:1` stitches/skirts and fallback
-        // boundary culling are sealed against the final `handover.drawn()` partition right after `step`.
-        let drawn_coarse_before: HashSet<(u8, ChunkKey)> = self
-            .bricks
-            .keys()
-            .copied()
-            .filter(|k| self.handovers.get(&stream_id).is_some_and(|p| p.handover.contains(*k)))
-            .collect();
+        scratch.drawn_coarse_before.clear();
+        if let Some(p) = self.handovers.get(&stream_id) {
+            for &k in self.bricks.keys() {
+                if p.handover.contains(k) {
+                    scratch.drawn_coarse_before.insert(k);
+                }
+            }
+        }
         let stitches_on = !self.disable_coarse_stitches;
         let skirts_off = self.disable_finer_skirts;
         let surface_min_level = self.effective_surface_min_level(frame);
-        for &key in &far_keys {
+        let mut coarse_surface_uploads = 0usize;
+        for &key in &scratch.far_keys {
             if let Some(gs) = self.surfaces.get(&key) {
                 let skirts_on = !skirts_off && key.0 == surface_min_level;
                 let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
@@ -6094,26 +6740,48 @@ impl WorldGpu {
                     && gs.index_key.4 == skirts_on
                     && gs.index_key.5 == per_chunk;
                 if !already_uploaded {
+                    if coarse_surface_uploads >= 4
+                        && deadline.is_some_and(|(start, limit)| start.elapsed().as_secs_f64() * 1e3 > limit)
+                    {
+                        deferred = true;
+                        continue;
+                    }
                     uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
+                    coarse_surface_uploads += 1;
                 }
-            } else if self.bricks.contains_key(&key) {
-                let (bytes, was_deferred) = self.ensure_coarse_brick(
-                    gpu,
-                    arena,
-                    arena_room,
-                    frame,
-                    &drawn_coarse_before,
-                    &make_buffers,
-                    &mut coarse_mesh_buf,
-                    &mut coarse_sway_buf,
-                    &sway_kinds,
-                    key,
-                    want_ao,
-                    deadline,
-                    true,
-                );
-                uploaded_bytes += bytes;
-                deferred |= was_deferred;
+            } else if let Some(gb) = self.bricks.get(&key) {
+                let source_matches = frame.bricks.get(&key).is_none_or(|src| Arc::ptr_eq(&gb.source, src));
+                let buffers_ready =
+                    gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() };
+                let want_sway = sway_hash_for_palette(&gb.source.cells.palette, &sway_kinds);
+                let already_uploaded = gb.count != u32::MAX
+                    && source_matches
+                    && buffers_ready
+                    && gb.smeared == self.smear_coarse_subblock_materials
+                    && gb.cell_ref == use_cell_ref
+                    && gb.per_chunk == per_chunk
+                    && (gb.ao || !want_ao)
+                    && gb.sway_hash == want_sway;
+                if !already_uploaded {
+                    let (bytes, was_deferred) = self.ensure_coarse_brick(
+                        gpu,
+                        arena,
+                        arena_room,
+                        frame,
+                        &scratch.drawn_coarse_before,
+                        &make_buffers,
+                        &mut coarse_mesh_buf,
+                        &mut coarse_sway_buf,
+                        &sway_kinds,
+                        key,
+                        stream_id,
+                        want_ao,
+                        deadline,
+                        true,
+                    );
+                    uploaded_bytes += bytes;
+                    deferred |= was_deferred;
+                }
             }
         }
 
@@ -6149,7 +6817,8 @@ impl WorldGpu {
                 | (u16::from(per_chunk) << 6)
                 | (u16::from(self.disable_coarse_stitches) << 7)
                 | (u16::from(self.disable_finer_skirts) << 8)
-                | (u16::from(self.smear_coarse_subblock_materials) << 9);
+                | (u16::from(self.smear_coarse_subblock_materials) << 9)
+                | (u16::from(self.ao_diagonal_unflipped) << 10);
             let frame_fp = frame_seal_fingerprint(frame);
             let epoch_before = self.seal_cache_epoch;
             let pre_deferred = deferred;
@@ -6304,6 +6973,7 @@ impl WorldGpu {
                             &mut coarse_sway_buf,
                             &sway_kinds,
                             key,
+                            stream_id,
                             want_ao,
                             deadline,
                             false,
@@ -6333,7 +7003,7 @@ impl WorldGpu {
         if self.full.is_some() {
             let empty_l0 = HashSet::default();
             let post_occ = if effective_complete || accept_stale {
-                &near_keys
+                &scratch.near_keys
             } else {
                 self.seal_cache.as_ref().map_or(&empty_l0, |c| &c.drawn_l0)
             };
@@ -6345,73 +7015,99 @@ impl WorldGpu {
         }
         self.incomplete = (deferred || skipped > 0 || !step.waiting.is_empty()) && self.full.is_none();
 
-        let post_evict_meshes: Vec<ChunkKey> = self
-            .meshes
-            .keys()
-            .chain(self.empty.keys())
-            .copied()
-            .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k))
-            .collect();
-        for k in post_evict_meshes {
+        scratch.evict_meshes.clear();
+        scratch.evict_meshes.extend(
+            self.meshes
+                .keys()
+                .chain(self.empty.keys())
+                .copied()
+                .filter(|k| !self.any_handover_contains((0, *k)) && !frame.chunks.contains_key(k)),
+        );
+        for &k in &scratch.evict_meshes {
             self.drop_mesh(k);
         }
-        let post_evict_surfaces: Vec<(u8, ChunkKey)> = self
-            .surfaces
-            .keys()
-            .copied()
-            .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item))
-            .collect();
-        for item in post_evict_surfaces {
+        scratch.evict_surfaces.clear();
+        scratch.evict_surfaces.extend(
+            self.surfaces
+                .keys()
+                .copied()
+                .filter(|item| !self.any_handover_contains(*item) && !self.use_surface_for(frame, item)),
+        );
+        for &item in &scratch.evict_surfaces {
             self.drop_surface(item);
         }
-        let post_evict_bricks: Vec<(u8, ChunkKey)> = self
-            .bricks
-            .keys()
-            .copied()
-            .filter(|item| {
-                self.use_surface_for(frame, item)
-                    || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
-            })
-            .collect();
-        for item in post_evict_bricks {
+        scratch.evict_bricks.clear();
+        scratch.evict_bricks.extend(self.bricks.keys().copied().filter(|item| {
+            self.use_surface_for(frame, item)
+                || (!self.any_handover_contains(*item) && !frame.bricks.contains_key(item))
+        }));
+        for &item in &scratch.evict_bricks {
             self.drop_brick(item);
         }
 
         {
-            // Report GPU-ready nodes back to the engine's streaming handover.
-            let mut ready_report = std::collections::BTreeSet::new();
-            for (&k, m) in &self.meshes {
-                if if per_chunk { m.buffers.is_some() } else { m.block.is_some() } {
-                    ready_report.insert((0, k));
-                }
-            }
-            for &k in self.empty.keys() {
-                ready_report.insert((0, k));
-            }
-            for (&item, gs) in &self.surfaces {
-                if gs.count != u32::MAX
-                    && (gs.count == 0
-                        || if per_chunk {
-                            gs.buffers.is_some()
-                        } else {
-                            gs.vert_block.is_some() && gs.idx_block.is_some()
-                        })
-                {
-                    ready_report.insert(item);
-                }
-            }
-            for (&item, gb) in &self.bricks {
-                if gb.count != u32::MAX
-                    && (gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() })
-                {
-                    ready_report.insert(item);
-                }
-            }
-            for &item in &frame.empty {
-                ready_report.insert(item);
-            }
+            use std::hash::{Hash, Hasher};
             let gpu_id = self.gpu_id();
-            handover_in.gpu_ready.report(gpu_id, ready_report, drawn.clone());
+            let mut empty_xor = 0u64;
+            for &(l, k) in &frame.empty {
+                let mut eh = KeyHasher::default();
+                l.hash(&mut eh);
+                k.hash(&mut eh);
+                empty_xor ^= eh.finish();
+            }
+            let ready_key = ReadyReportKey {
+                epoch: self.seal_cache_epoch,
+                empty_fp: empty_xor ^ (frame.empty.len() as u64).rotate_left(17),
+                per_chunk,
+            };
+            let already_reported = self.handovers.get(&stream_id).is_some_and(|p| {
+                p.last_reported
+                    .as_ref()
+                    .is_some_and(|r| r.gpu_id == gpu_id && r.key == ready_key && r.drawn == drawn)
+            }) && handover_in.gpu_ready.is_claimed_by(gpu_id);
+            if !already_reported {
+                if self.ready_report_key != Some(ready_key) {
+                    self.ready_report_cache.clear();
+                    for (&k, m) in &self.meshes {
+                        if if per_chunk { m.buffers.is_some() } else { m.block.is_some() } {
+                            self.ready_report_cache.insert((0, k));
+                        }
+                    }
+                    for &k in self.empty.keys() {
+                        self.ready_report_cache.insert((0, k));
+                    }
+                    for (&item, gs) in &self.surfaces {
+                        if gs.count != u32::MAX
+                            && (gs.count == 0
+                                || if per_chunk {
+                                    gs.buffers.is_some()
+                                } else {
+                                    gs.vert_block.is_some() && gs.idx_block.is_some()
+                                })
+                        {
+                            self.ready_report_cache.insert(item);
+                        }
+                    }
+                    for (&item, gb) in &self.bricks {
+                        if gb.count != u32::MAX
+                            && (gb.quads == 0
+                                || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() })
+                        {
+                            self.ready_report_cache.insert(item);
+                        }
+                    }
+                    for &item in &frame.empty {
+                        self.ready_report_cache.insert(item);
+                    }
+                    self.ready_report_key = Some(ready_key);
+                }
+                handover_in.gpu_ready.report(gpu_id, self.ready_report_cache.clone(), drawn.clone());
+                if handover_in.gpu_ready.is_claimed_by(gpu_id)
+                    && let Some(p) = self.handovers.get_mut(&stream_id)
+                {
+                    p.last_reported = Some(LastReported { gpu_id, key: ready_key, drawn: drawn.clone() });
+                }
+            }
         }
 
         self.drawn = drawn;
@@ -6438,10 +7134,10 @@ impl WorldGpu {
         if self.slots_buf.len() < MAX_WORLD_SLOTS {
             self.slots_buf.resize(MAX_WORLD_SLOTS, GpuSlot::default());
         }
-        let mut draws: Vec<[u32; 4]> = Vec::new();
-        let mut draw_items: Vec<(u8, ChunkKey)> = Vec::new();
+        scratch.draws.clear();
+        let mut draw_items: Vec<(u8, ChunkKey)> = Vec::with_capacity(self.drawn.len());
         let mut total_quads = 0u32;
-        let mut chunks = Vec::new();
+        let mut chunks = Vec::with_capacity(self.meshes.len().min(self.drawn.len()));
         let chunk_cell_f32 = (grid.chunk_side() as f32) / 32.0;
         let mut max_mesh_slot = 0usize;
 
@@ -6461,7 +7157,7 @@ impl WorldGpu {
                     info: [0, 0, slot_brick_hash(0, key), 0],
                 };
                 let offset = mesh.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
-                draws.push([mesh.slot, mesh.count, offset, total_quads]);
+                scratch.draws.push([mesh.slot, mesh.count, offset, total_quads]);
                 draw_items.push((0, key));
                 total_quads += mesh.quads;
                 chunks.push(key);
@@ -6475,17 +7171,16 @@ impl WorldGpu {
             Vec::new()
         };
 
-        let mut coarse_order: Vec<((u8, ChunkKey), f64)> = self
-            .drawn
-            .iter()
-            .copied()
-            .filter(|&(l, _)| l > 0)
-            .map(|k| (k, (grid.brick_box(k.0, k.1).centre() - eye).length()))
-            .collect();
-        coarse_order.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        scratch.coarse_order.clear();
+        for &(l, k) in &self.drawn {
+            if l > 0 {
+                scratch.coarse_order.push(((l, k), (grid.brick_box(l, k).centre() - eye).length()));
+            }
+        }
+        scratch.coarse_order.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
 
         let mut max_brick_slot = MAX_CHUNK_SLOTS;
-        for (key, _) in &coarse_order {
+        for (key, _) in &scratch.coarse_order {
             if self.surfaces.contains_key(key) {
                 continue;
             }
@@ -6505,7 +7200,7 @@ impl WorldGpu {
                 info: [u32::from(key.0), 0, slot_brick_hash(key.0, key.1), 0],
             };
             let offset = gb.block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
-            draws.push([gb.slot, gb.count, offset, total_quads]);
+            scratch.draws.push([gb.slot, gb.count, offset, total_quads]);
             draw_items.push(*key);
             total_quads += gb.quads;
         }
@@ -6517,7 +7212,7 @@ impl WorldGpu {
         };
 
         let mut total_surface_indices = 0u32;
-        for (key, _) in &coarse_order {
+        for (key, _) in &scratch.coarse_order {
             let Some(gs) = self.surfaces.get(key) else { continue };
             if gs.count == 0 || gs.count == u32::MAX {
                 continue;
@@ -6537,7 +7232,7 @@ impl WorldGpu {
                 info: [u32::from(key.0), c27, slot_brick_hash(key.0, key.1), f27],
             };
             let offset = gs.idx_block.map_or(0, |b| b.0) + u32::from(self.draw_offsets_off_by_one);
-            draws.push([gs.slot, gs.count, offset, total_surface_indices]);
+            scratch.draws.push([gs.slot, gs.count, offset, total_surface_indices]);
             draw_items.push(*key);
             total_surface_indices += gs.count;
         }
@@ -6569,7 +7264,7 @@ impl WorldGpu {
                     octants: 0,
                 });
             }
-            for &(key, _) in &coarse_order {
+            for &(key, _) in &scratch.coarse_order {
                 let (lo, side) = place(key.0, key.1);
                 let quads = if let Some(gs) = self.surfaces.get(&key) {
                     (gs.count != u32::MAX && gs.count > 0).then_some(gs.count / 3)
@@ -6634,7 +7329,7 @@ impl WorldGpu {
             pixels,
             look,
             quad_draw_end as u32,
-            draws.len() as u32,
+            scratch.draws.len() as u32,
             morph_scale,
             band_override,
             rules_on,
@@ -6650,19 +7345,24 @@ impl WorldGpu {
         {
             self.notes.push(note);
         }
+        let draws_slice = &scratch.draws;
         self.upload_frame_buffers(
             gpu,
             pipelines,
             frame,
             &mut uniform,
             &planes,
-            &draws,
+            draws_slice,
             chunk_draw_end,
             max_mesh_slot,
             max_brick_slot,
             rules_on,
             uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
         );
+        self.scratch = scratch;
         Some(WorldDraw {
             chunks,
             draw_items,
@@ -6847,6 +7547,7 @@ impl WorldGpu {
         coarse_sway_bytes: &mut Vec<u8>,
         sway_kinds: &[SwayKind],
         key: (u8, ChunkKey),
+        stream_id: u64,
         want_ao: bool,
         deadline: Option<(web_time::Instant, f64)>,
         allow_defer_unmeshed: bool,
@@ -6864,6 +7565,13 @@ impl WorldGpu {
         let smear = self.smear_coarse_subblock_materials;
         let use_cell_ref = self.cell_mesher_reference;
         let per_chunk = self.per_chunk_draw;
+        // Another active pane sharing `key` may not draw neighbour `nb` (e.g. a closer pane
+        // refined `nb` to L0): keep that boundary face open so panes never ping-pong `around`.
+        let other_pane_needs_open = |nb: (u8, ChunkKey)| -> bool {
+            self.handovers
+                .iter()
+                .any(|(&sid, p)| sid != stream_id && p.handover.contains(key) && !p.handover.contains(nb))
+        };
         let around_now: [bool; 6] = std::array::from_fn(|face| {
             if buried_drawn {
                 return false;
@@ -6877,7 +7585,7 @@ impl WorldGpu {
                     key.1.z + i64::from(d[2]),
                 ),
             );
-            if brick_source(&self.bricks, &nb).is_none() {
+            if brick_source(&self.bricks, &nb).is_none() || other_pane_needs_open(nb) {
                 return false;
             }
             cull_undrawn || drawn_coarse.contains(&nb)
@@ -7055,6 +7763,58 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_cull_uniform(
+        &self,
+        planes: [[f32; 4]; 6],
+        counts: [u32; 4],
+        view_proj: [[f32; 4]; 4],
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
+    ) -> CullUniform {
+        let Some((hiz, hiz_enabled)) = hiz else {
+            return CullUniform {
+                planes,
+                counts,
+                prev_view_proj: view_proj,
+                curr_view_proj: view_proj,
+                prev_hiz: [0; 4],
+                curr_hiz: [0; 4],
+                hiz_params: [curr_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+            };
+        };
+        let mut flags = 0u32;
+        if hiz_enabled && !self.hiz_culling_disabled && !self.per_chunk_draw {
+            flags |= HIZ_FLAG_ENABLE;
+        }
+        if !self.hiz_disable_behind_near_bypass {
+            flags |= HIZ_FLAG_BEHIND_NEAR_BYPASS;
+        }
+        if !self.hiz_disable_offscreen_bypass {
+            flags |= HIZ_FLAG_OFFSCREEN_BYPASS;
+        }
+        if is_ortho {
+            flags |= HIZ_FLAG_ORTHO;
+        }
+        let prev_max_mip = hiz_mip_count(hiz.prev_hiz_size).saturating_sub(1);
+        let curr_max_mip = hiz_mip_count(hiz.curr_hiz_size).saturating_sub(1);
+        CullUniform {
+            planes,
+            counts,
+            prev_view_proj: hiz.prev_view_proj,
+            curr_view_proj: view_proj,
+            prev_hiz: [
+                hiz.prev_hiz_size[0],
+                hiz.prev_hiz_size[1],
+                prev_max_mip,
+                u32::from(hiz.prev_hiz_valid && (flags & HIZ_FLAG_ENABLE) != 0),
+            ],
+            curr_hiz: [hiz.curr_hiz_size[0], hiz.curr_hiz_size[1], curr_max_mip, flags],
+            hiz_params: [hiz.prev_near, curr_near, HIZ_SCREEN_PAD_PX, 0.0],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn upload_frame_buffers(
         &mut self,
         gpu: &Gpu,
@@ -7068,6 +7828,9 @@ impl WorldGpu {
         max_brick_slot: usize,
         rules_on: bool,
         mut uploaded_bytes: u64,
+        curr_near: f32,
+        is_ortho: bool,
+        hiz: Option<(&HizCullFrame, bool)>,
     ) {
         let quad_draw_end = (uniform.draws[0] as usize).min(draws.len());
         let mut max_quad_clusters = 0u32;
@@ -7143,7 +7906,6 @@ impl WorldGpu {
                 p.grow_visible_clusters(gpu, pipelines, arena, sv, si, new_cap);
             }
             let p = self.persistent.as_ref().expect("made above");
-            let slots_buf = &self.slots_buf;
             crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(uniform));
             uploaded_bytes += size_of::<WorldUniform>() as u64;
             if let Some(palette) = &palette_data {
@@ -7163,53 +7925,54 @@ impl WorldGpu {
                 uploaded_bytes += size_of_val(sway_table) as u64;
             }
             if max_mesh_slot > 0 {
-                crate::tracked::write_buffer(
+                uploaded_bytes += upload_diff_slice(
                     gpu,
                     &p.slots,
                     0,
-                    bytemuck::cast_slice(&slots_buf[..max_mesh_slot]),
+                    &self.slots_buf[..max_mesh_slot],
+                    &mut self.uploaded_mesh_slots,
                 );
-                uploaded_bytes += (max_mesh_slot * size_of::<GpuSlot>()) as u64;
             }
             if max_brick_slot > MAX_CHUNK_SLOTS {
-                crate::tracked::write_buffer(
+                uploaded_bytes += upload_diff_slice(
                     gpu,
                     &p.slots,
                     (MAX_CHUNK_SLOTS * size_of::<GpuSlot>()) as u64,
-                    bytemuck::cast_slice(&slots_buf[MAX_CHUNK_SLOTS..max_brick_slot]),
+                    &self.slots_buf[MAX_CHUNK_SLOTS..max_brick_slot],
+                    &mut self.uploaded_brick_slots,
                 );
-                uploaded_bytes += ((max_brick_slot - MAX_CHUNK_SLOTS) * size_of::<GpuSlot>()) as u64;
             }
+            let cull_counts =
+                [draws.len() as u32, chunk_draw_end as u32, quad_draw_end as u32, max_quad_clusters];
             if !draws.is_empty() {
-                let cull = CullUniform {
-                    planes: *planes,
-                    counts: [
-                        draws.len() as u32,
-                        chunk_draw_end as u32,
-                        quad_draw_end as u32,
-                        max_quad_clusters,
-                    ],
-                };
+                let cull = self.build_cull_uniform(
+                    *planes,
+                    cull_counts,
+                    uniform.view_proj,
+                    curr_near,
+                    is_ortho,
+                    hiz,
+                );
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
-                crate::tracked::write_buffer(gpu, &p.draws, 0, bytemuck::cast_slice(draws));
-                uploaded_bytes += (size_of::<CullUniform>() + std::mem::size_of_val(draws)) as u64;
+                uploaded_bytes += size_of::<CullUniform>() as u64;
+                uploaded_bytes += upload_diff_slice(gpu, &p.draws, 0, draws, &mut self.uploaded_draws);
             }
+            if palette_dirty {
+                self.uploaded_palette_hash = Some(palette_hash);
+            }
+            if glow_dirty {
+                self.glow_uploaded = glow_hash.is_some();
+                self.uploaded_glow_hash = glow_hash;
+            }
+            if rules_dirty {
+                self.uploaded_colour_rules_hash = colour_rules_hash;
+            }
+            if sway_dirty {
+                self.sway_rules_uploaded = sway_hash.is_some();
+                self.uploaded_sway_rules_hash = sway_hash;
+            }
+            cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
         }
-        if palette_dirty {
-            self.uploaded_palette_hash = Some(palette_hash);
-        }
-        if glow_dirty {
-            self.glow_uploaded = glow_hash.is_some();
-            self.uploaded_glow_hash = glow_hash;
-        }
-        if rules_dirty {
-            self.uploaded_colour_rules_hash = colour_rules_hash;
-        }
-        if sway_dirty {
-            self.sway_rules_uploaded = sway_hash.is_some();
-            self.uploaded_sway_rules_hash = sway_hash;
-        }
-        cav_prof::count!(work, "gpu.bytes_uploaded", uploaded_bytes);
     }
 
     #[allow(clippy::too_many_arguments)] // each is one thing the frame is made from
@@ -7226,6 +7989,22 @@ impl WorldGpu {
         pixels: [u32; 2],
         complete: bool,
         list: Option<&[(u8, ChunkKey)]>,
+    ) -> Option<WorldDraw> {
+        self.prepare_list_with_hiz(gpu, pipelines, frame, view, camera, pixels, complete, list, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_list_with_hiz(
+        &mut self,
+        gpu: &Gpu,
+        pipelines: &WorldPipelines,
+        frame: &WorldFrame,
+        view: &ViewSpec,
+        camera: &Camera,
+        pixels: [u32; 2],
+        complete: bool,
+        list: Option<&[(u8, ChunkKey)]>,
+        hiz: Option<(&HizCullFrame, bool)>,
     ) -> Option<WorldDraw> {
         let grid = frame.grid?;
         self.seal_cache = None;
@@ -7576,7 +8355,9 @@ impl WorldGpu {
                 if complete || accept_stale { near_keys.clone() } else { ready_now.clone() };
             let mut done_items: Vec<ReadyChunk> = Vec::with_capacity(todo.len());
             let mut processed = 0usize;
-            for part in todo.chunks(threads * 8) {
+            let chunk_batch =
+                if threads == 1 && !complete && self.meshes_a_frame.is_none() { 2 } else { threads * 8 };
+            for part in todo.chunks(chunk_batch) {
                 let has_unsealed = !complete
                     && part.iter().any(|t| {
                         is_unsealed_l0(
@@ -8364,21 +9145,22 @@ impl WorldGpu {
         let splat_uniform = self.build_splat_uniform(&uniform, pixels);
         let (sun_shadows_on, ss_bytes) =
             self.prepare_sun_shadows_for_draw(gpu, pipelines, frame, view, pixels, look);
-        {
-            self.upload_frame_buffers(
-                gpu,
-                pipelines,
-                frame,
-                &mut uniform,
-                &planes,
-                &draws,
-                chunk_draw_end,
-                max_mesh_slot,
-                max_brick_slot,
-                rules_on,
-                uploaded_bytes + ss_bytes,
-            );
-        }
+        self.upload_frame_buffers(
+            gpu,
+            pipelines,
+            frame,
+            &mut uniform,
+            &planes,
+            &draws,
+            chunk_draw_end,
+            max_mesh_slot,
+            max_brick_slot,
+            rules_on,
+            uploaded_bytes + ss_bytes,
+            camera.near as f32,
+            view.projection == cav_sim::Projection::Orthographic,
+            hiz,
+        );
         Some(WorldDraw {
             chunks,
             draw_items,
@@ -8700,6 +9482,17 @@ impl WorldGpu {
         draw: &WorldDraw,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        self.cull_phase1_with_hiz(pipelines, encoder, draw, &pipelines.hiz_dummy_group, timestamp_writes);
+    }
+
+    pub(crate) fn cull_phase1_with_hiz(
+        &self,
+        pipelines: &WorldPipelines,
+        encoder: &mut wgpu::CommandEncoder,
+        draw: &WorldDraw,
+        hiz_group: &wgpu::BindGroup,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let Some(p) = &self.persistent else { return };
         if draw.draw_items.is_empty() {
             return;
@@ -8709,11 +9502,65 @@ impl WorldGpu {
         pass.set_pipeline(&pipelines.cull);
         pass.set_bind_group(0, &p.cull_group, &[]);
         pass.set_bind_group(1, &p.dispatch_group, &[]);
+        pass.set_bind_group(2, hiz_group, &[]);
         pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
         pass.set_pipeline(&pipelines.scan);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&pipelines.scatter);
         pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
+    }
+
+    pub(crate) fn encode_cull_phase2_in_pass(
+        &self,
+        pipelines: &WorldPipelines,
+        draw: &WorldDraw,
+        hiz_group: &wgpu::BindGroup,
+        pass: &mut wgpu::ComputePass<'_>,
+    ) {
+        let Some(p) = &self.persistent else { return };
+        if draw.draw_items.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&pipelines.cull_phase2);
+        pass.set_bind_group(0, &p.cull_group, &[]);
+        pass.set_bind_group(1, &p.dispatch_group, &[]);
+        pass.set_bind_group(2, hiz_group, &[]);
+        pass.dispatch_workgroups((draw.draw_items.len() as u32).div_ceil(64), 1, 1);
+        pass.set_pipeline(&pipelines.scan_phase2);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&pipelines.scatter);
+        pass.dispatch_workgroups_indirect(&p.dispatch_indirect, 0);
+    }
+
+    /// Reads back the Two-Phase Hi-Z culling and cluster-compaction telemetry from the GPU's
+    /// `compact_indirect` buffer (waits for the GPU: for tests only).
+    ///
+    /// # Errors
+    /// When GPU buffer read-back fails.
+    pub fn read_hiz_cull_stats(&self, gpu: &Gpu) -> Result<Option<HizCullStats>, String> {
+        let Some(p) = &self.persistent else { return Ok(None) };
+        let bytes = gpu.read_buffer(p.compact_indirect.raw())?;
+        let words: &[u32] = bytemuck::cast_slice(&bytes);
+        if words.len() < 30 {
+            return Ok(None);
+        }
+        let p1_hiz_culled = words[25];
+        let p2_rescued = words[26];
+        Ok(Some(HizCullStats {
+            total_slots: self.drawn.len() as u32,
+            frustum_visible_slots: words[24],
+            phase1_hiz_culled_slots: p1_hiz_culled,
+            phase2_rescued_slots: p2_rescued,
+            occluded_culled_slots: p1_hiz_culled.saturating_sub(p2_rescued),
+            phase1_clusters: words[28],
+            phase2_clusters: words[29],
+        }))
+    }
+
+    /// Returns the `compact_indirect` GPU buffer (`128` bytes, for `WL-O1`/`WL-O2` tests).
+    #[must_use]
+    pub fn compact_indirect_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.persistent.as_ref().map(|p| p.compact_indirect.raw())
     }
 
     /// Draws the frame's level-0 chunks (`QuadArena`) and `level >= 1` smooth coarse surfaces
@@ -9098,7 +9945,8 @@ impl Persistent {
             MAX_WORLD_SLOTS * 20,
             U::STORAGE | U::INDIRECT | U::COPY_SRC,
         );
-        let compact_indirect = buffer(K::Indirect, "world compact indirect", 128, U::STORAGE | U::INDIRECT);
+        let compact_indirect =
+            buffer(K::Indirect, "world compact indirect", 128, U::STORAGE | U::INDIRECT | U::COPY_SRC);
         let dispatch_indirect = buffer(K::Indirect, "world dispatch indirect", 16, U::STORAGE | U::INDIRECT);
         let visible_draws = buffer(K::Indirect, "world visible draws", MAX_WORLD_SLOTS * 16, U::STORAGE);
         let draw_clusters = buffer(K::Indirect, "world draw clusters", MAX_WORLD_SLOTS * 4, U::STORAGE);
@@ -12723,5 +13571,270 @@ mod tests {
         assert!(world_gpu.use_surface_for(&frame, &(1, k0)));
         world_gpu.reset_for_world(42);
         assert_eq!(world_gpu.surface_min_level(), 1);
+    }
+
+    #[test]
+    fn wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search() {
+        let cull_src = include_str!("world_cull.wgsl");
+        assert!(
+            cull_src.contains("const QUAD_CLUSTER_VERTS: u32 = 384u;")
+                && cull_src.contains("const SURF_CLUSTER_VERTS: u32 = 192u;")
+                && cull_src.contains("compact_indirect[0] = n_chunk_c * QUAD_CLUSTER_VERTS;"),
+            "WL-O1: world_cull.wgsl must compact 64-quad (384-vert) and 64-tri (192-vert) clusters"
+        );
+
+        let render_src = include_str!("world_render.wgsl");
+        let vs_quad_start = render_src.find("fn vs_quad(").expect("vs_quad present");
+        let vs_quad_end = render_src[vs_quad_start..].find("fn aerial_apply(").expect("aerial_apply follows");
+        let vs_quad_body = &render_src[vs_quad_start..vs_quad_start + vs_quad_end];
+        assert!(
+            vs_quad_body.contains("visible_clusters[cluster_idx]")
+                && !vs_quad_body.contains("while")
+                && !vs_quad_body.contains("(lo + hi) / 2u")
+                && !vs_quad_body.contains("draws[mid]"),
+            "WL-O1: vs_quad must perform O(1) visible_clusters lookup with zero binary search"
+        );
+
+        let vs_surf_start = render_src.find("fn vs_surface(").expect("vs_surface present");
+        let vs_surf_end =
+            render_src[vs_surf_start..].find("fn vs_surface_chunk(").expect("vs_surface_chunk follows");
+        let vs_surf_body = &render_src[vs_surf_start..vs_surf_start + vs_surf_end];
+        assert!(
+            vs_surf_body.contains("visible_clusters[")
+                && !vs_surf_body.contains("while")
+                && !vs_surf_body.contains("(lo + hi) / 2u")
+                && !vs_surf_body.contains("draws[mid]"),
+            "WL-O1: vs_surface must perform O(1) visible_clusters lookup with zero binary search"
+        );
+
+        // Paired failing control: a binary-search shader snippet is flagged.
+        let control_binary_search = "while (hi - lo) > 1u { let mid = (lo + hi) / 2u; let d = draws[mid]; }";
+        assert!(
+            control_binary_search.contains("while")
+                && control_binary_search.contains("(lo + hi) / 2u")
+                && control_binary_search.contains("draws[mid]")
+        );
+    }
+
+    #[test]
+    fn hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel() {
+        assert_eq!(hiz_mip_count([1, 1]), 1);
+        assert_eq!(hiz_mip_count([2, 1]), 2);
+        assert_eq!(hiz_mip_count([5, 3]), 3);
+        assert_eq!(hiz_mip_count([1280, 720]), 11);
+        assert_eq!(hiz_mip_size([1280, 720], 0), [1280, 720]);
+        assert_eq!(hiz_mip_size([1280, 720], 10), [1, 1]);
+        assert_eq!(hiz_mip_size([5, 3], 1), [2, 1]);
+        assert_eq!(hiz_mip_size([5, 3], 2), [1, 1]);
+
+        // Odd-axis border far-depth preservation: a single 0.0 (sky) or 0.001 texel on ANY border
+        // (right odd column, bottom odd row, or bottom-right odd corner) must propagate all the way
+        // to the 1x1 top mip.
+        for [w, h] in [[5u32, 3], [7, 5], [13, 9], [1, 3], [3, 1], [15, 11]] {
+            for &(bx, by) in &[(w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let mut mip = vec![0.8f32; (w * h) as usize];
+                mip[(by * w + bx) as usize] = 0.001;
+                let mut size = [w, h];
+                while size != [1, 1] {
+                    let (next_size, next_mip) = hiz_downsample_cpu(&mip, size);
+                    size = next_size;
+                    mip = next_mip;
+                }
+                assert_eq!(
+                    mip[0], 0.001,
+                    "odd-mip border texel ({bx},{by}) in {w}x{h} dropped during conservative min downsample"
+                );
+            }
+        }
+
+        // Paired failing control: naive 2x2 downsample drops the far-depth border texel at (4, 2) in 5x3.
+        let mut src = vec![0.8f32; 5 * 3];
+        src[2 * 5 + 4] = 0.001;
+        let naive_2x2 = |s: &[f32], [sw, sh]: [u32; 2]| -> f32 {
+            let [dw, dh] = hiz_mip_size([sw, sh], 1);
+            let mut min_v = 1.0f32;
+            for dy in 0..dh as usize {
+                for dx in 0..dw as usize {
+                    for oy in 0..2 {
+                        for ox in 0..2 {
+                            min_v = min_v.min(s[(dy * 2 + oy) * sw as usize + (dx * 2 + ox)]);
+                        }
+                    }
+                }
+            }
+            min_v
+        };
+        assert_eq!(naive_2x2(&src, [5, 3]), 0.8, "control: naive 2x2 drops odd border texel (4, 2)");
+    }
+
+    #[test]
+    fn hiz_mip_selection_covers_aabb_within_two_by_two_texels() {
+        for size in [[5u32, 3], [13, 11], [480, 270], [1279, 719]] {
+            let [w, h] = size;
+            let mip_count = hiz_mip_count(size);
+            // Build per-mip bounding boxes in mip-0 coordinates so we can prove 100% coverage.
+            let mut covers: Vec<Vec<([i32; 2], [i32; 2])>> = Vec::with_capacity(mip_count as usize);
+            let mut m0 = Vec::with_capacity((w * h) as usize);
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    m0.push(([x, y], [x, y]));
+                }
+            }
+            covers.push(m0);
+            for m in 1..mip_count {
+                let prev_size = hiz_mip_size(size, m - 1);
+                let cur_size = hiz_mip_size(size, m);
+                let prev = &covers[(m - 1) as usize];
+                let mut cur = Vec::with_capacity((cur_size[0] * cur_size[1]) as usize);
+                for dy in 0..cur_size[1] as usize {
+                    for dx in 0..cur_size[0] as usize {
+                        let sx0 = dx * 2;
+                        let sy0 = dy * 2;
+                        let sx_end = if (prev_size[0] & 1) != 0 && dx + 1 == cur_size[0] as usize {
+                            prev_size[0] as usize - 1
+                        } else {
+                            (sx0 + 1).min(prev_size[0] as usize - 1)
+                        };
+                        let sy_end = if (prev_size[1] & 1) != 0 && dy + 1 == cur_size[1] as usize {
+                            prev_size[1] as usize - 1
+                        } else {
+                            (sy0 + 1).min(prev_size[1] as usize - 1)
+                        };
+                        let mut lo = [i32::MAX; 2];
+                        let mut hi = [i32::MIN; 2];
+                        for sy in sy0..=sy_end {
+                            for sx in sx0..=sx_end {
+                                let (plo, phi) = prev[sy * prev_size[0] as usize + sx];
+                                lo[0] = lo[0].min(plo[0]);
+                                lo[1] = lo[1].min(plo[1]);
+                                hi[0] = hi[0].max(phi[0]);
+                                hi[1] = hi[1].max(phi[1]);
+                            }
+                        }
+                        cur.push((lo, hi));
+                    }
+                }
+                covers.push(cur);
+            }
+
+            let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next_u32 = |bound: u32| -> i32 {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) % u64::from(bound)) as i32
+            };
+            for _ in 0..200 {
+                let x0 = next_u32(w);
+                let x1 = next_u32(w);
+                let y0 = next_u32(h);
+                let y1 = next_u32(h);
+                let p0 = [x0.min(x1), y0.min(y1)];
+                let p1 = [x0.max(x1), y0.max(y1)];
+                let (mip, t0, t1) = hiz_select_mip_and_footprint(p0, p1, size);
+                assert!(t1[0] - t0[0] <= 1 && t1[1] - t0[1] <= 1, "footprint exceeded 2x2: {t0:?}..{t1:?}");
+                let [mw, _] = hiz_mip_size(size, mip);
+                let mut cov_lo = [i32::MAX; 2];
+                let mut cov_hi = [i32::MIN; 2];
+                for ty in t0[1]..=t1[1] {
+                    for tx in t0[0]..=t1[0] {
+                        let (clo, chi) = covers[mip as usize][ty as usize * mw as usize + tx as usize];
+                        cov_lo[0] = cov_lo[0].min(clo[0]);
+                        cov_lo[1] = cov_lo[1].min(clo[1]);
+                        cov_hi[0] = cov_hi[0].max(chi[0]);
+                        cov_hi[1] = cov_hi[1].max(chi[1]);
+                    }
+                }
+                assert!(
+                    cov_lo[0] <= p0[0] && cov_lo[1] <= p0[1] && cov_hi[0] >= p1[0] && cov_hi[1] >= p1[1],
+                    "size {size:?} mip {mip} footprint {t0:?}..{t1:?} covers {cov_lo:?}..{cov_hi:?}, missing {p0:?}..{p1:?}"
+                );
+            }
+        }
+
+        // Paired failing control: naive `uv * mip_size` indexing misses interior mip-0 texel 4 in 7x1 at mip 1 (3x1).
+        let uv_4 = 4.5f32 / 7.0;
+        let naive_t = (uv_4 * 3.0).floor() as i32; // = 1, covers only mip-0 {2, 3}!
+        assert_eq!(naive_t, 1, "control: uv*w_1 maps mip-0 texel 4 to texel 1 (which only covers {{2, 3}})");
+    }
+
+    #[test]
+    fn hiz_shift_view_proj_matches_previous_camera_origin() {
+        let scene = cav_sim::SceneSpec::room();
+        let mut prev_v = cav_sim::ViewSpec::framing(
+            &scene,
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        prev_v.target = [10.0, 20.0, 2.0];
+        let mut curr_v = prev_v.clone();
+        curr_v.target = [13.5, 18.25, 2.75];
+        curr_v.yaw += 12.0;
+
+        let prev_cam = Camera::new(&prev_v, 16.0 / 9.0);
+        let curr_cam = Camera::new(&curr_v, 16.0 / 9.0);
+        let shifted = shift_view_proj_to_origin(&prev_cam.view_proj, curr_cam.origin - prev_cam.origin);
+
+        for world_pt in [
+            cav_core::Vec3::new(15.0, 25.0, 3.0),
+            cav_core::Vec3::new(-4.0, 12.0, 0.5),
+            cav_core::Vec3::new(40.0, -10.0, 18.0),
+        ] {
+            let p_prev = world_pt - prev_cam.origin;
+            let p_curr = world_pt - curr_cam.origin;
+            let want = prev_cam.view_proj.to_f32();
+            let mul = |m: [[f32; 4]; 4], p: cav_core::Vec3| -> [f32; 4] {
+                let v = [p.x as f32, p.y as f32, p.z as f32, 1.0];
+                std::array::from_fn(|r| (0..4).map(|c| m[c][r] * v[c]).sum())
+            };
+            let a = mul(want, p_prev);
+            let b = mul(shifted, p_curr);
+            for k in 0..4 {
+                assert!(
+                    (a[k] - b[k]).abs() <= 1e-4,
+                    "shifted prev_view_proj mismatch on component {k}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers() {
+        let shaders = [
+            ("world_cull.wgsl", include_str!("world_cull.wgsl").to_string()),
+            ("world_hiz.wgsl", include_str!("world_hiz.wgsl").to_string()),
+            ("depth_resolve.wgsl", include_str!("depth_resolve.wgsl").to_string()),
+            ("world_render", render_source()),
+        ];
+        for (name, src) in &shaders {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} failed naga parse:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} failed naga WebGPU core validation: {e:?}"));
+        }
+
+        // Core WebGPU limit checks: `world_cull.wgsl`, `world_hiz.wgsl`, and `depth_resolve.wgsl`
+        // use zero samplers (`textureLoad` only on unfilterable `r32float`) and <= 8 storage buffers.
+        for (name, src) in [
+            ("world_cull.wgsl", include_str!("world_cull.wgsl")),
+            ("world_hiz.wgsl", include_str!("world_hiz.wgsl")),
+            ("depth_resolve.wgsl", include_str!("depth_resolve.wgsl")),
+        ] {
+            assert!(!src.contains("textureSample"), "{name} must not use textureSample on r32float");
+            assert!(!src.contains(": sampler"), "{name} must not bind a filtering sampler");
+        }
+        let cull_storage_count = include_str!("world_cull.wgsl").matches("var<storage,").count();
+        assert!(
+            cull_storage_count <= 8,
+            "world_cull.wgsl uses {cull_storage_count} storage buffers, exceeding WebGPU's 8-buffer default"
+        );
+
+        // Paired failing control: invalid WGSL fails naga parse.
+        assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
     }
 }

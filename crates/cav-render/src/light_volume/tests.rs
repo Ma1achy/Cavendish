@@ -588,3 +588,50 @@ fn finest_first_plan_covers_each_cell_once_and_starts_at_level_0_center() {
         assert!(seen.values().all(|&n| n == 1), "budgets {budgets:?}: duplicate cells");
     }
 }
+
+#[test]
+fn clipmap_invalidate_box_only_marks_overlapping_cells_pending_disjointly() {
+    let eye = [8.0, 8.0, 8.0];
+    let mut clip = Clipmap::with_side(PITCH, 16);
+    while !clip.plan(eye, 1 << 20).is_empty() {}
+    assert_eq!((0..LEVELS).map(|k| clip.pending(k)).sum::<u64>(), 0);
+
+    let r0 = clip.resident(0).unwrap();
+    // Disjoint region far away leaves pending == 0.
+    clip.invalidate_box(0, Box3 { lo: [r0.hi[0] + 10; 3], hi: [r0.hi[0] + 20; 3] });
+    assert_eq!(clip.pending(0), 0);
+
+    // Partial region overlapping r0 marks exactly the intersection pending, without duplicates.
+    let sub1 = Box3 { lo: r0.lo, hi: [r0.lo[0] + 4, r0.lo[1] + 4, r0.lo[2] + 4] };
+    let sub2 = Box3 { lo: [r0.lo[0] + 2, r0.lo[1] + 2, r0.lo[2] + 2], hi: [r0.lo[0] + 6; 3] };
+    clip.invalidate_box(0, sub1);
+    clip.invalidate_box(0, sub2);
+    let mut exact = std::collections::BTreeSet::new();
+    for b in [sub1, sub2] {
+        for z in b.lo[2]..b.hi[2] {
+            for y in b.lo[1]..b.hi[1] {
+                for x in b.lo[0]..b.hi[0] {
+                    exact.insert([x, y, z]);
+                }
+            }
+        }
+    }
+    assert_eq!(clip.pending(0), exact.len() as u64);
+    let mut planned = std::collections::BTreeSet::new();
+    loop {
+        let fills = clip.plan(eye, 7);
+        if fills.is_empty() {
+            break;
+        }
+        for f in fills {
+            for z in f.cells.lo[2]..f.cells.hi[2] {
+                for y in f.cells.lo[1]..f.cells.hi[1] {
+                    for x in f.cells.lo[0]..f.cells.hi[0] {
+                        assert!(planned.insert([x, y, z]), "duplicate cell invalidated/planned");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(planned, exact);
+}
