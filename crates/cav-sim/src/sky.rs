@@ -535,9 +535,9 @@ mod tests {
                     let look = LookSpec { sky_spec: Some(sky), ..LookSpec::beauty() };
                     look.validate().expect("valid beauty look with sky_spec");
 
-                    let ron_text = ron::to_string(&look).expect("serialize look RON");
+                    let ron_text = ron::to_string(&look).expect("serialise look RON");
                     assert_eq!(ron::from_str::<LookSpec>(&ron_text).expect("parse look RON"), look);
-                    let json_text = serde_json::to_string(&look).expect("serialize look JSON");
+                    let json_text = serde_json::to_string(&look).expect("serialise look JSON");
                     assert_eq!(serde_json::from_str::<LookSpec>(&json_text).expect("parse look JSON"), look);
                 }
             }
@@ -593,6 +593,21 @@ mod tests {
         let mut bad_scene = SceneSpec::room();
         bad_scene.look = bad;
         assert!(bad_scene.validate().unwrap_err().0.contains("look.sky_spec"));
+
+        // Both top-level `look.sky_spec` and sub-paths `look.sky_spec.*` on a `Data` look refuse
+        // with `LookError::SkyOnDataLook`.
+        let sky_err = LookError::SkyOnDataLook.to_string();
+        for (path, val) in [
+            ("look.sky_spec", serde_json::json!(SkySpec::default())),
+            ("look.sky_spec.sun_glare", serde_json::json!(0.02)),
+            ("look.sky_spec.tod", serde_json::json!("Sunset")),
+        ] {
+            let err = SceneSpec::room().edited(path, &val).expect_err("data look refuses sky_spec edit");
+            assert!(
+                err.contains("look.sky_spec") && err.contains(&sky_err),
+                "unexpected error for `{path}`: {err}"
+            );
+        }
 
         // Paired failing control: `AcceptSkyOnDataLook` accepts it without error.
         assert_eq!(bad.validate_with_control(LookControl::AcceptSkyOnDataLook), Ok(()));

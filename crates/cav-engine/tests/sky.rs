@@ -18,6 +18,13 @@ fn data_look_refuses_sky_spec_commands_and_console_lines_unchanged() {
     assert!(err.contains("look.sky_spec") && err.contains(&want_frag), "unexpected error: {err}");
     assert_eq!(engine.spec().look, LookSpec::data());
 
+    // Sub-path edits (`set look.sky_spec.sun_glare ...`) on a Data look also refuse with `SkyOnDataLook`.
+    let sub_err = engine
+        .apply(Command::set("look.sky_spec.sun_glare", serde_json::json!(0.02)))
+        .expect_err("data look must refuse look.sky_spec.sun_glare");
+    assert!(sub_err.contains("look.sky_spec") && sub_err.contains(&want_frag), "unexpected error: {sub_err}");
+    assert_eq!(engine.spec().look, LookSpec::data());
+
     // Console shortcuts also compile to `Command::Set` and are refused identically.
     for line in [
         "sky sunset",

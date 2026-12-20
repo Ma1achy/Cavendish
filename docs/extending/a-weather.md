@@ -16,8 +16,8 @@ Do not add a second fog shader or a separate weather renderer.
 
 1. **Add the variant and preset parameters in `crates/cav-sim/src/weather.rs`.**
    - Add the new enum variant `WeatherPreset::MyWeather` to `WeatherPreset`, append it to
-     `WeatherPreset::ALL`, and add its display string in `WeatherPreset::name()` plus lowercase
-     aliases in `WeatherPreset::parse()`.
+     `WeatherPreset::ALL` (bumping its `[Self; 6]` length), and add its display string in
+     `WeatherPreset::name()` plus lowercase aliases in `WeatherPreset::parse()`.
    - Add a `const fn` constructor `WeatherSpec::my_weather()` setting ambient Koschmieder
      `visibility_m`, optional `ground_fog` (`GroundFogSpec`), `clouds` (`CloudWeatherSpec`), optional
      `wind` (`WeatherWindSpec`), `precipitation_mm_h`, `ground_wetness`, and `rainbow`.
@@ -28,7 +28,8 @@ Do not add a second fog shader or a separate weather renderer.
 2. **Expose the preset in the console and Sky panel.**
    - `crates/cav-engine/src/console.rs`: `sky <word>` and `sky weather <word>` already call
      `WeatherPreset::parse()`, so every alias added in step 1 automatically compiles to
-     `Command::Set { path: "look.sky_spec", .. }`.
+     `Command::Set { path: "look.sky_spec", .. }`; update the `"sky"` `CommandDoc` `usage` line in
+     `COMMANDS` to list the new preset name.
    - `crates/cav-app/src/sky_panel.rs`: `sky_panel::draw()` iterates over `WeatherPreset::ALL`;
      add a concise short label arm for `WeatherPreset::MyWeather` inside that match so button chrome
      stays compact on both desktop and `wasm32`.

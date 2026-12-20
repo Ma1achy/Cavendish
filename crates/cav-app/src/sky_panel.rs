@@ -18,6 +18,10 @@ use crate::Shell;
 use crate::keyboard::Kind;
 use crate::theme;
 
+const DRAG_DATE_TIME: &str = "sky_panel/date_time";
+const DRAG_SITE: &str = "sky_panel/site";
+const DRAG_GLARE: &str = "sky_panel/glare";
+
 fn sky_seed(look: &LookSpec) -> SkySpec {
     if let Some(s) = look.sky_spec {
         return s;
@@ -35,6 +39,28 @@ fn commit_sky(shell: &mut Shell, next: SkySpec, continues: bool) {
     }
     let value = serde_json::to_value(next).expect("SkySpec serialises to JSON");
     shell.apply(Command::Set { path: "look.sky_spec".into(), value, continues });
+}
+
+fn apply_continuous_edit(
+    shell: &mut Shell,
+    key: &str,
+    next: SkySpec,
+    changed: bool,
+    dragged: bool,
+    stopped: bool,
+) {
+    if changed {
+        let continues = dragged && shell.editing.as_deref() == Some(key);
+        if dragged && !continues {
+            shell.editing = Some(key.to_owned());
+        } else if !dragged {
+            shell.editing = None;
+        }
+        commit_sky(shell, next, continues);
+    }
+    if stopped && shell.editing.as_deref() == Some(key) {
+        shell.editing = None;
+    }
 }
 
 fn preset_button(
@@ -93,6 +119,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
                 shell.register("inspector", fix_id, "Enable beauty look", Kind::Button, response.rect);
                 shell.layout.buttons.push((fix_id.to_owned(), response.rect));
                 if response.clicked() || shell.take_click(fix_id) {
+                    shell.editing = None;
                     if scene_look.is_data_layers() {
                         let beauty = serde_json::to_value(LookSpec::beauty()).expect("LookSpec JSON");
                         shell.apply(Command::set("look", beauty));
@@ -104,7 +131,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     }
 
     let mut edited = current;
-    let mut changed: Option<bool> = None;
+    let mut discrete_commit = false;
 
     section_heading(ui, "Time of day");
     ui.horizontal_wrapped(|ui| {
@@ -114,7 +141,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let id = format!("sky/tod/{}", tod.name());
             if preset_button(shell, ui, &id, tod.label(), active, enabled) {
                 edited = current.with_tod(tod);
-                changed = Some(false);
+                discrete_commit = true;
             }
         }
     });
@@ -127,8 +154,9 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     let mut minute = current.time.minute;
     let mut second = current.time.second;
 
-    let mut date_time_dragged = false;
-    let mut date_time_stopped = false;
+    let mut dt_changed = false;
+    let mut dt_dragged = false;
+    let mut dt_stopped = false;
     ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Date").size(theme::BODY_PT).color(theme::TEXT));
@@ -137,8 +165,9 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let max_day = i32::from(cav_sim::sky::days_in_month(year, month).max(1));
             let rd = ui.add(egui::DragValue::new(&mut day).range(1..=max_day).speed(0.1));
             for r in [&ry, &rm, &rd] {
-                date_time_dragged |= r.changed();
-                date_time_stopped |= r.drag_stopped() || r.lost_focus();
+                dt_changed |= r.changed();
+                dt_dragged |= r.dragged();
+                dt_stopped |= r.drag_stopped() || r.lost_focus();
             }
         });
         ui.horizontal(|ui| {
@@ -149,17 +178,17 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
                 egui::DragValue::new(&mut second).range(0.0..=59.9).speed(0.2).max_decimals(1).suffix(" s"),
             );
             for r in [&rh, &rmin, &rsec] {
-                date_time_dragged |= r.changed();
-                date_time_stopped |= r.drag_stopped() || r.lost_focus();
+                dt_changed |= r.changed();
+                dt_dragged |= r.dragged();
+                dt_stopped |= r.drag_stopped() || r.lost_focus();
             }
         });
     });
-    if date_time_dragged {
+    if dt_changed {
         let clamped_day = day.min(cav_sim::sky::days_in_month(year, month).max(1));
         edited.tod = TimeOfDayPreset::Custom;
         edited.date = cav_sim::SkyDateSpec { year, month, day: clamped_day };
         edited.time = cav_sim::SkyTimeSpec { hour, minute, second };
-        changed = Some(!date_time_stopped);
     }
 
     section_heading(ui, "Site");
@@ -167,6 +196,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     let mut lon = current.site.longitude_deg;
     let mut elev = current.site.elevation_m;
     let mut site_changed = false;
+    let mut site_dragged = false;
     let mut site_stopped = false;
     ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal(|ui| {
@@ -177,9 +207,11 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let rlon = ui.add(
                 egui::DragValue::new(&mut lon).range(-180.0..=180.0).speed(0.2).max_decimals(2).suffix("°"),
             );
-            site_changed |= rlat.changed() || rlon.changed();
-            site_stopped |=
-                rlat.drag_stopped() || rlon.drag_stopped() || rlat.lost_focus() || rlon.lost_focus();
+            for r in [&rlat, &rlon] {
+                site_changed |= r.changed();
+                site_dragged |= r.dragged();
+                site_stopped |= r.drag_stopped() || r.lost_focus();
+            }
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Elevation").size(theme::BODY_PT).color(theme::TEXT));
@@ -191,12 +223,12 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
                     .suffix(" m"),
             );
             site_changed |= rel.changed();
+            site_dragged |= rel.dragged();
             site_stopped |= rel.drag_stopped() || rel.lost_focus();
         });
     });
     if site_changed {
         edited.site = cav_sim::SiteSpec { latitude_deg: lat, longitude_deg: lon, elevation_m: elev };
-        changed = Some(!site_stopped);
     }
 
     section_heading(ui, "Weather");
@@ -215,7 +247,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let id = format!("sky/weather/{}", short.to_ascii_lowercase());
             if preset_button(shell, ui, &id, short, active, enabled) {
                 edited = current.with_weather_preset(preset);
-                changed = Some(false);
+                discrete_commit = true;
             }
         }
     });
@@ -228,7 +260,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let id = format!("sky/clouds/{}", rung.name());
             if preset_button(shell, ui, &id, rung.label(), active, enabled) {
                 edited.cloud_rung = rung;
-                changed = Some(false);
+                discrete_commit = true;
             }
         }
     });
@@ -236,6 +268,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     section_heading(ui, "Post & white balance");
     let mut glare = current.sun_glare;
     let mut glare_changed = false;
+    let mut glare_dragged = false;
     let mut glare_stopped = false;
     ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal(|ui| {
@@ -243,13 +276,14 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let rg = ui.add(
                 egui::Slider::new(&mut glare, 0.0..=MAX_BLOOM_STRENGTH).fixed_decimals(3).show_value(true),
             );
+            shell.layout.buttons.push(("sky/glare".to_owned(), rg.rect));
             glare_changed |= rg.changed();
+            glare_dragged |= rg.dragged();
             glare_stopped |= rg.drag_stopped() || rg.lost_focus();
         });
     });
     if glare_changed {
         edited.sun_glare = glare;
-        changed = Some(!glare_stopped);
     }
 
     ui.horizontal(|ui| {
@@ -259,7 +293,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
             let id = format!("sky/wb/{}", wb.name());
             if preset_button(shell, ui, &id, label, active, enabled) {
                 edited.white_balance = wb;
-                changed = Some(false);
+                discrete_commit = true;
             }
         }
     });
@@ -280,9 +314,14 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     ];
     crate::inspector::info_rows(shell, ui, &info_rows);
 
-    if let Some(continues) = changed
-        && enabled
-    {
-        commit_sky(shell, edited, continues);
+    if enabled {
+        if discrete_commit {
+            shell.editing = None;
+            commit_sky(shell, edited, false);
+        } else {
+            apply_continuous_edit(shell, DRAG_DATE_TIME, edited, dt_changed, dt_dragged, dt_stopped);
+            apply_continuous_edit(shell, DRAG_SITE, edited, site_changed, site_dragged, site_stopped);
+            apply_continuous_edit(shell, DRAG_GLARE, edited, glare_changed, glare_dragged, glare_stopped);
+        }
     }
 }

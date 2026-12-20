@@ -117,4 +117,44 @@ fn sky_panel_presets_route_through_engine_undo_and_refuse_data_look() {
 
     rig.shell.run("undo").expect("undo last sky preset click");
     assert_eq!(rig.shell.engine.spec().look.sky_spec.unwrap().white_balance, WhiteBalanceSpec::None);
+
+    // Preset click (`Midday`) followed by a slider drag produces TWO separate undo steps (never merges the
+    // first drag frame into the previous preset click), and the multi-frame drag coalesces into one.
+    rig.click(rig.button_pos("sky/tod/midday"));
+    let pre_drag_sky = rig.shell.engine.spec().look.sky_spec.unwrap();
+    assert_eq!(pre_drag_sky.tod, TimeOfDayPreset::Midday);
+
+    let slider_rect =
+        rig.shell.layout().buttons.iter().find(|(name, _)| name == "sky/glare").expect("sky/glare rect").1;
+    let start = Pos2::new(slider_rect.left() + 4.0, slider_rect.center().y);
+    let mid = Pos2::new(slider_rect.center().x, slider_rect.center().y);
+    let end = Pos2::new(slider_rect.right() - 4.0, slider_rect.center().y);
+    let btn = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    rig.frames(vec![
+        vec![Event::PointerMoved(start)],
+        vec![btn(start, true)],
+        vec![Event::PointerMoved(mid)],
+        vec![Event::PointerMoved(end)],
+        vec![btn(end, false)],
+        vec![],
+    ]);
+
+    let dragged_glare = rig.shell.engine.spec().look.sky_spec.unwrap().sun_glare;
+    assert!(
+        (dragged_glare - pre_drag_sky.sun_glare).abs() > 0.01,
+        "dragging sky/glare must move sun_glare (before={}, after={dragged_glare})",
+        pre_drag_sky.sun_glare
+    );
+
+    // Undo #1 takes back ONLY the entire coalesced glare drag, restoring `Midday` with prior glare.
+    rig.shell.run("undo").expect("undo dragged glare");
+    assert_eq!(rig.shell.engine.spec().look.sky_spec, Some(pre_drag_sky));
+    // Undo #2 takes back the `Midday` preset click, restoring `Sunset`.
+    rig.shell.run("undo").expect("undo Midday click");
+    assert_eq!(rig.shell.engine.spec().look.sky_spec.unwrap().tod, TimeOfDayPreset::Sunset);
 }

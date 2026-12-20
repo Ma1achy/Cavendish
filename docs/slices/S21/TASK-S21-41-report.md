@@ -46,8 +46,7 @@ below may be weakened after measurement.
 - **`cargo clippy --workspace --all-targets -- -D warnings`:** passed (`0` warnings, `0` errors).
 - **`cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`:** passed (`0` warnings, `0` errors).
 - **`cargo test --no-run -p cav-render --test gpu_sky_panel`:** compiled cleanly (`0` warnings, `0` errors).
-- **`cargo nextest run --no-fail-fast -E 'not test(slow_) and not test(gpu_)' -p cav-sim -p cav-engine -p cav-app -p xtask`:** **1250 tests run: 1250 passed** (102 skipped), including `every_field_of_the_record_is_a_layer`, `every_schema_field_has_a_widget`, `every_documented_command_parses`, `the_recipes_name_things_that_exist`, `only_the_seams_name_the_target`, `sky_console_commands_route_through_command_set_undo_redo_and_replay`, `data_look_refuses_sky_spec_commands_and_console_lines_unchanged`, and `sky_panel_presets_route_through_engine_undo_and_refuse_data_look`.
-- **`cargo test -p cav-render --lib`:** **238 passed, 0 failed** (4 ignored).
+- **`cargo nextest run --no-fail-fast -p cav-sim -p cav-engine -p cav-render -p cav-app -p xtask -E 'not test(slow_) and not test(gpu_)'`:** **1497 tests run: 1497 passed** (4 slow, 265 skipped), including `every_field_of_the_record_is_a_layer`, `every_schema_field_has_a_widget`, `every_documented_command_parses`, `the_recipes_name_things_that_exist`, `only_the_seams_name_the_target`, `sky_spec_resolves_solar_weather_cloud_rung_and_refuses_data_look`, `sky_console_commands_route_through_command_set_undo_redo_and_replay`, `data_look_refuses_sky_spec_commands_and_console_lines_unchanged`, and `sky_panel_presets_route_through_engine_undo_and_refuse_data_look`.
 - **`cargo test -p cav-core --lib -- --skip slow_`:** **486 passed, 0 failed** (21 ignored, 8 filtered out), including all `5` new `validation_sky_*` / `validation_atmosphere_*` cases.
 
 ---

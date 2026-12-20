@@ -942,8 +942,9 @@ impl LookSpec {
         self.layers().iter().any(|l| l.on && l.shifts_colours)
     }
 
-    /// Validates `self`, refusing any `post` or `weather` on a data look with
-    /// [`LookError::PostOnDataLook`] / [`LookError::WeatherOnDataLook`], and validating all fields
+    /// Validates `self`, refusing any `post`, `weather`, `solar`, or `sky_spec` on a data look with
+    /// [`LookError::PostOnDataLook`], [`LookError::WeatherOnDataLook`],
+    /// [`LookError::SolarOnDataLook`], or [`LookError::SkyOnDataLook`], and validating all fields
     /// and ranges.
     ///
     /// # Errors
@@ -952,8 +953,9 @@ impl LookSpec {
         self.validate_with_control(LookControl::None)
     }
 
-    /// Validates `self` under test `control` (`LookControl::AcceptPostOnDataLook` and
-    /// `LookControl::AcceptWeatherOnDataLook` are the paired failing controls without data-look
+    /// Validates `self` under test `control` ([`LookControl::AcceptPostOnDataLook`],
+    /// [`LookControl::AcceptWeatherOnDataLook`], [`LookControl::AcceptSolarOnDataLook`], and
+    /// [`LookControl::AcceptSkyOnDataLook`] are the paired failing controls without data-look
     /// refusal).
     ///
     /// # Errors
