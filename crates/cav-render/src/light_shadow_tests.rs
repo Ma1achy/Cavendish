@@ -437,3 +437,20 @@ fn the_time_cap_holds_when_the_cost_of_a_cell_changes_and_does_not_without_it() 
         );
     }
 }
+
+#[test]
+fn disabling_ramp_skips_probe_while_preserving_cap_and_ceiling() {
+    let mut cap = RayCap::new(Some(500_000));
+    assert_eq!(cap.cells_allowed(1 << 20), PROBE_CELLS, "default cap starts at probe");
+
+    cap.set_ramp(false);
+    cap.set_prior_rays_per_cell(64.0);
+    let first = cap.cells_allowed(1 << 20);
+    assert!(
+        first > PROBE_CELLS * 100,
+        "without ramp, first frame ({first}) must not stall at PROBE_CELLS={PROBE_CELLS}"
+    );
+    let expected_ceiling =
+        (MAX_SUBMISSION_WORK as f64 / (CEILING_MARGIN * 64.0 * (WORK_PER_RAY + 64) as f64)).floor() as u64;
+    assert_eq!(first, expected_ceiling, "ceiling still bounds the first frame");
+}

@@ -318,7 +318,7 @@
                 label: "lamp-glow",
                 density: 2200.0,
                 colour: "#ffebb0",
-                glow: Some((colour: "#ffd470", radiance: 26.0, mode: Surface)),
+                glow: Some((colour: "#ffd470", radiance: 0.020, mode: Surface)),
                 sway: Some((kind: RopeHanging, amplitude_m: 0.14, frequency_hz: 0.95, stiffness: 1.1, wavenumber_rad_per_m: 0.85, flutter_amplitude_m: 0.015, flutter_frequency_hz: 2.8, fade_distance_m: 170.0, height_scale_m: 1.5)),
             ),
             (
@@ -591,7 +591,7 @@
         clouds: true,
         haze: true,
         post: Some((
-            exposure_ev: 0.45,
+            exposure_ev: 0.0,
             bloom: (
                 strength: 0.045,
                 sun_glare: 0.003,
@@ -602,6 +602,7 @@
                 levels: 6,
             ),
             quality: Standard,
+            auto_exposure: Instant,
         )),
         visual_sway: true,
         weather: Some((
