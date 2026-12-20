@@ -28,6 +28,51 @@ struct SunShadowUniform {
 @group(3) @binding(0) var<uniform> sun_shadow: SunShadowUniform;
 @group(3) @binding(1) var<storage, read> sun_occ: array<u32>;
 
+struct PieceShadowUniform {
+    sun_view_proj: mat4x4<f32>,
+    // x: active (1.0 when on, 0.0 off), y: normal_bias_m, z: texel_size, w: depth_bias
+    params: vec4<f32>,
+    // xyz: unit sun direction (toward the sun)
+    sun_dir: vec4<f32>,
+};
+
+@group(3) @binding(4) var piece_shadow_tex: texture_depth_2d;
+@group(3) @binding(5) var piece_shadow_cmp: sampler_comparison;
+@group(3) @binding(6) var<uniform> piece_shadow: PieceShadowUniform;
+
+fn piece_shadow_is_on() -> bool {
+    return piece_shadow.params.x > 0.5;
+}
+
+fn piece_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if piece_shadow.params.x <= 0.5 {
+        return 1.0;
+    }
+    let ndl = dot(normal, piece_shadow.sun_dir.xyz);
+    if ndl <= 0.0 {
+        return 1.0;
+    }
+    let slope_sin = sqrt(max(1.0 - ndl * ndl, 0.0));
+    let biased_pos = pos + normal * (piece_shadow.params.y * (0.5 + slope_sin));
+    let clip = piece_shadow.sun_view_proj * vec4<f32>(biased_pos, 1.0);
+    if clip.w <= 1.0e-6 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return 1.0;
+    }
+    let ref_z = min(ndc.z + piece_shadow.params.w, 1.0);
+    let t = piece_shadow.params.z;
+    let v0 = textureSampleCompareLevel(piece_shadow_tex, piece_shadow_cmp, uv, ref_z);
+    let v1 = textureSampleCompareLevel(piece_shadow_tex, piece_shadow_cmp, uv + vec2<f32>(t, 0.0), ref_z);
+    let v2 = textureSampleCompareLevel(piece_shadow_tex, piece_shadow_cmp, uv + vec2<f32>(-t, 0.0), ref_z);
+    let v3 = textureSampleCompareLevel(piece_shadow_tex, piece_shadow_cmp, uv + vec2<f32>(0.0, t), ref_z);
+    let v4 = textureSampleCompareLevel(piece_shadow_tex, piece_shadow_cmp, uv + vec2<f32>(0.0, -t), ref_z);
+    return 0.2 * (v0 + v1 + v2 + v3 + v4);
+}
+
 fn sun_shadow_is_on() -> bool {
     return sun_shadow.params.x != 0u;
 }
@@ -187,7 +232,7 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
 }
 
 fn shade_ao_shadowed(base: vec3<f32>, normal: vec3<f32>, occlusion: f32, sun_vis: f32) -> vec3<f32> {
-    if !sun_shadow_is_on() && !cloud_shadow_is_on() {
+    if !sun_shadow_is_on() && !cloud_shadow_is_on() && !piece_shadow_is_on() {
         return shade_ao(base, normal, occlusion);
     }
     if w.look.x > 0.0 && w.params.z > 0.5 {

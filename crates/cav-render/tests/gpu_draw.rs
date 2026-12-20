@@ -536,3 +536,428 @@ fn gpu_pieces_slice1_beauty_lighting_ao_and_cache() {
         .count();
     assert!(darker_pixels >= 50, "expected >= 50 crease pixels darkened by AO, got {darker_pixels}");
 }
+
+#[test]
+fn gpu_pieces_slice2_lods_plic_and_shadows() {
+    use cav_core::Vec3;
+    use cav_core::voxel::world::{ChunkCells, ChunkKey, WorldGrid};
+    use cav_core::voxel::{Leaf, morton};
+    use cav_prof::memory::{MemoryLedger, check_gpu_ledger_vs_backend};
+    use cav_sim::look::LookSpec;
+    use cav_sim::world::clipmap::WorldFrame;
+    use std::collections::{BTreeMap, HashSet};
+
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::new(&gpu);
+
+    // 1. 3-tier angular-size LOD pyramid on `dev::cut_cells()`:
+    //    - Close (`distance = 3.2 m`, `cell_px > 2.5 px`) -> LOD 0 (`Exact`)
+    //    - Mid (`distance = 30.0 m`, `0.75 <= cell_px <= 2.5 px`) -> LOD 1 (`Plic`)
+    //    - Far (`distance = 90.0 m`, `cell_px < 0.75 px`) -> LOD 2 (`Coarse`)
+    let cut_scene = dev::cut_cells();
+    let mut base_view =
+        ViewSpec::framing(&cut_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    base_view.target = [2.0, 0.05, 2.5];
+    base_view.body_draw = BodyDraw::Pieces;
+    base_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+
+    // Close -> LOD 0 (`Exact`) on persistent `pane_a`:
+    let pane_a = cav_render::PaneTarget::new(&gpu, SIZE);
+    let pane_b = cav_render::PaneTarget::new(&gpu, SIZE);
+    let cut_vox = frame(&cut_scene, &base_view);
+    let render_cut = |target: &cav_render::PaneTarget, view: &ViewSpec| {
+        renderer
+            .draw_complete(
+                &gpu,
+                target,
+                Frame {
+                    scene: &cut_scene,
+                    view,
+                    highlight: None,
+                    time: cav_core::time::Time::ZERO,
+                    content: cav_sim::PaneContent::Scene,
+                    span: None,
+                    voxels: Some(&cut_vox),
+                    world: None,
+                    lod: None,
+                },
+            )
+            .expect("render");
+        gpu.read_rgba8(target.texture()).expect("readback")
+    };
+
+    let close_view = ViewSpec { distance: 3.2, ..base_view.clone() };
+    let close_rgba = render_cut(&pane_a, &close_view);
+    let stats_close = renderer.piece_stats();
+    assert_eq!(
+        stats_close.last_frame_lod_counts,
+        [2, 0, 0],
+        "expected Exact LOD 0 at 3.2 m: {stats_close:?}"
+    );
+    let exact_tris = stats_close.last_frame_triangles;
+    assert!(exact_tris > 0);
+
+    // Mid -> LOD 1 (`Plic`) on persistent `pane_b`:
+    let mid_view = ViewSpec { distance: 30.0, ..base_view.clone() };
+    let mid_rgba = render_cut(&pane_b, &mid_view);
+    let stats_mid = renderer.piece_stats();
+    assert_eq!(stats_mid.last_frame_lod_counts, [0, 2, 0], "expected PLIC LOD 1 at 30.0 m: {stats_mid:?}");
+    let plic_tris = stats_mid.last_frame_triangles;
+    assert!(
+        plic_tris > 0 && plic_tris < exact_tris,
+        "expected PLIC LOD 1 ({plic_tris} tris) < Exact ({exact_tris} tris)"
+    );
+    let mid_flat_view = ViewSpec { style: DrawStyle::Flat, look: Some(LookSpec::data()), ..mid_view.clone() };
+    let (mid_flat_rgba, _) = picture(&gpu, &renderer, &cut_scene, &mid_flat_view);
+    assert!(differ(&mid_rgba, &mid_flat_rgba, 8) > 0.002, "PLIC LOD 1 must render shaded non-flat pixels");
+
+    // Hysteresis inside `[2.0, 2.5]` at `25.0 m` (`icosahedron ~2.30 px`, `torus ~1.71 px`):
+    // `pane_b` (from 30 m PLIC) holds `[0, 2, 0]` and hits cache, while `pane_a` (from 3.2 m Exact)
+    // retains `[1, 1, 0]` (Exact held on icosahedron) without cross-pane hysteresis corruption.
+    let hyst_view = ViewSpec { distance: 25.0, ..base_view.clone() };
+    let _ = render_cut(&pane_b, &hyst_view);
+    let stats_hyst_b = renderer.piece_stats();
+    assert_eq!(stats_hyst_b.last_frame_lod_counts, [0, 2, 0], "pane_b must hold PLIC at 25.0 m");
+    assert_eq!(stats_hyst_b.mesh_misses, stats_mid.mesh_misses, "hysteresis hold must hit cache");
+
+    let _ = render_cut(&pane_a, &hyst_view);
+    let stats_hyst_a = renderer.piece_stats();
+    assert_eq!(
+        stats_hyst_a.last_frame_lod_counts,
+        [1, 1, 0],
+        "pane_a must keep independent Exact hysteresis on icosahedron at 25.0 m: {stats_hyst_a:?}"
+    );
+
+    // Far -> LOD 2 (`Coarse`):
+    let far_view = ViewSpec { distance: 90.0, ..base_view.clone() };
+    let (far_rgba, _) = picture(&gpu, &renderer, &cut_scene, &far_view);
+    let stats_far = renderer.piece_stats();
+    assert_eq!(stats_far.last_frame_lod_counts, [0, 0, 2], "expected Coarse LOD 2 at 90.0 m: {stats_far:?}");
+    let coarse_tris = stats_far.last_frame_triangles;
+    eprintln!(
+        "[gpu_pieces_slice2] cut_cells triangles: Exact={exact_tris}, PLIC={plic_tris}, Coarse={coarse_tris}"
+    );
+    assert!(
+        coarse_tris > 0 && coarse_tris < plic_tris,
+        "expected Coarse LOD 2 ({coarse_tris} tris) < PLIC ({plic_tris} tris)"
+    );
+    assert!(close_rgba.len() == far_rgba.len());
+    // Ensure far bodies draw visible non-sky pixels around target.
+    let bg_px = [far_rgba[0], far_rgba[1], far_rgba[2]];
+    let non_bg_far =
+        far_rgba.as_chunks::<4>().0.iter().filter(|p| (0..3).any(|c| p[c].abs_diff(bg_px[c]) > 4)).count();
+    assert!(non_bg_far >= 20, "far Coarse LOD 2 must draw visible pixels, got {non_bg_far}");
+
+    // 2. `dev::exact_solids()` at mid range (`32.0 m`) also routes cleanly to PLIC LOD 1:
+    let exact_scene = dev::exact_solids();
+    let exact_trees: Vec<_> = exact_scene
+        .bodies
+        .iter()
+        .map(|b| {
+            b.shape.as_ref().map(|s| {
+                let clipped =
+                    cav_sim::ShapeSpec { representation: cav_sim::Representation::Fill, ..s.clone() };
+                Arc::new(clipped.tree(b.mass, &exact_scene.materials).unwrap())
+            })
+        })
+        .collect();
+    let exact_extras: Vec<Extras> = exact_scene
+        .bodies
+        .iter()
+        .zip(&exact_trees)
+        .map(|(b, tree)| {
+            let (Some(shape), Some(tree)) = (&b.shape, tree) else { return Extras::default() };
+            let all: Vec<usize> = (0..tree.cuts.len()).collect();
+            let solid = shape.kind.solid().unwrap();
+            Extras {
+                surface: None,
+                pieces: piece_surfaces(solid.as_ref(), tree, &all, MAX_DRAWN_TRIANGLES).ok().map(Arc::new),
+                glow: None,
+            }
+        })
+        .collect();
+    let mut exact_mid_view =
+        ViewSpec::framing(&exact_scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    exact_mid_view.distance = 32.0;
+    exact_mid_view.body_draw = BodyDraw::Pieces;
+    exact_mid_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
+    let exact_vox = voxel_frame_drawn(
+        &exact_scene,
+        &exact_trees,
+        &exact_extras,
+        Look {
+            colouring: exact_mid_view.colour,
+            overlay: exact_mid_view.overlay,
+            cutting: None,
+            draw: BodyDraw::Pieces,
+        },
+        0.0,
+    );
+    let exact_mid_rgba = renderer
+        .render_rgba(
+            &gpu,
+            Frame {
+                scene: &exact_scene,
+                view: &exact_mid_view,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: cav_sim::PaneContent::Scene,
+                span: None,
+                voxels: Some(&exact_vox),
+                world: None,
+                lod: None,
+            },
+            SIZE,
+        )
+        .expect("exact_solids mid PLIC render");
+    let stats_exact_mid = renderer.piece_stats();
+    // 4 of the 5 Platonic solids have cut cells (the grid-aligned 0.6 m Cube at 0.05 m pitch has
+    // zero cut cells so `pieces` is None and it draws via the regular voxel path).
+    assert_eq!(
+        stats_exact_mid.last_frame_lod_counts,
+        [0, 4, 0],
+        "expected the 4 cut-cell exact-solids bodies in PLIC LOD 1 at 32 m: {stats_exact_mid:?}"
+    );
+    assert!(exact_mid_rgba.iter().any(|&v| v > 0));
+
+    // 3. Directional sun shadow casting (`vs_piece_shadow`):
+    //    An icosahedron floating above a voxel floor (`WorldFrame`) and a lower icosahedron in its
+    //    shadow path must cast crisp sun shadows onto BOTH the voxel floor and the lower body.
+    let mut shadow_scene = dev::void();
+    shadow_scene.floor = None;
+    shadow_scene.array.towers.clear();
+    let ico_shape = cav_sim::ShapeSpec {
+        representation: cav_sim::Representation::Fill,
+        ..cav_sim::ShapeSpec::new(
+            cav_sim::ShapeKind::Platonic { solid: cav_sim::PlatonicSolid::Icosahedron, edge: 0.9 },
+            0.08,
+            4,
+        )
+    };
+    let lower_shape = cav_sim::ShapeSpec {
+        representation: cav_sim::Representation::Fill,
+        ..cav_sim::ShapeSpec::new(cav_sim::ShapeKind::Cuboid { size: [1.65, 1.65, 0.35] }, 0.1, 4)
+    };
+    shadow_scene.bodies.push(cav_sim::BodySpec::shaped(
+        "caster",
+        100.0,
+        ico_shape.clone(),
+        cav_sim::Motion::Static { position: [1.5, 0.0, 2.2] },
+    ));
+    shadow_scene.bodies.push(cav_sim::BodySpec::shaped(
+        "receiver_body",
+        100.0,
+        lower_shape.clone(),
+        cav_sim::Motion::Static { position: [0.0, 0.0, 0.6] },
+    ));
+    let sh_trees = vec![
+        Some(Arc::new(ico_shape.tree(100.0, &[]).unwrap())),
+        Some(Arc::new(lower_shape.tree(100.0, &[]).unwrap())),
+    ];
+    let sh_extras: Vec<Extras> = shadow_scene
+        .bodies
+        .iter()
+        .zip(&sh_trees)
+        .map(|(b, tree)| {
+            let shape = b.shape.as_ref().unwrap();
+            let tree = tree.as_ref().unwrap();
+            let all: Vec<usize> = (0..tree.cuts.len()).collect();
+            let solid = shape.kind.solid().unwrap();
+            Extras {
+                surface: None,
+                pieces: piece_surfaces(solid.as_ref(), tree, &all, MAX_DRAWN_TRIANGLES).ok().map(Arc::new),
+                glow: None,
+            }
+        })
+        .collect();
+
+    // Build flat voxel floor at z = 0 (`-8..+8 m`).
+    let mut chunks = BTreeMap::new();
+    for cy in -1..=0 {
+        for cx in -1..=0 {
+            let ck = ChunkKey::new(cx, cy, 0);
+            let mut leaves = Vec::new();
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    leaves.push(Leaf { key: morton::encode([x, y, 0]), level: 0, count: 1, material: 0 });
+                }
+            }
+            leaves.sort_by_key(|l| l.key);
+            chunks.insert(ck, Arc::new(ChunkCells { key: ck, leaves, palette: vec![0] }));
+        }
+    }
+    let wf = WorldFrame {
+        grid: Some(WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 }),
+        colours: vec![[190, 185, 175]],
+        ring: 8,
+        levels: 2,
+        world: 9001,
+        chunks,
+        waiting: HashSet::new(),
+        ..WorldFrame::default()
+    };
+
+    let sh_r = Renderer::with_samples(&gpu, 1);
+    {
+        let (_, world) = sh_r.world_parts();
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        world.lock().unwrap_or_else(std::sync::PoisonError::into_inner).daylight =
+            cav_render::daylight::Daylight {
+                sun_direction: [inv_s2, 0.0, inv_s2],
+                fog_density: 0.0,
+                ..cav_render::daylight::Daylight::BEAUTY
+            };
+    }
+    let mut sh_view =
+        ViewSpec::framing(&shadow_scene, NamedView::Top, Projection::Orthographic, DrawStyle::Shaded);
+    sh_view.target = [0.0, 0.0, 0.25];
+    sh_view.distance = 8.0;
+    sh_view.body_draw = BodyDraw::Pieces;
+    sh_view.look = Some(LookSpec {
+        sky: false,
+        aerial_perspective: false,
+        ambient_occlusion: false,
+        voxel_colour: false,
+        clouds: false,
+        haze: false,
+        post: None,
+        sun_shadows: true,
+        ..LookSpec::beauty()
+    });
+    let sh_vox = voxel_frame_drawn(
+        &shadow_scene,
+        &sh_trees,
+        &sh_extras,
+        Look { colouring: sh_view.colour, overlay: sh_view.overlay, cutting: None, draw: BodyDraw::Pieces },
+        0.0,
+    );
+    // Data look on a fresh renderer allocates 0 sun/piece shadow bytes.
+    let data_r = Renderer::with_samples(&gpu, 1);
+    let data_view = ViewSpec { look: Some(LookSpec::data()), ..sh_view.clone() };
+    let data_t = cav_render::PaneTarget::with_samples(&gpu, [320, 180], 1);
+    data_r
+        .draw_complete(
+            &gpu,
+            &data_t,
+            Frame {
+                scene: &shadow_scene,
+                view: &data_view,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: cav_sim::PaneContent::Scene,
+                span: None,
+                voxels: Some(&sh_vox),
+                world: Some(&wf),
+                lod: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(data_r.sun_shadow_bytes(), 0, "Data look must allocate 0 sun/piece shadow bytes");
+
+    let sh_t = cav_render::PaneTarget::with_samples(&gpu, [320, 180], 1);
+    sh_r.draw_complete(
+        &gpu,
+        &sh_t,
+        Frame {
+            scene: &shadow_scene,
+            view: &sh_view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: cav_sim::PaneContent::Scene,
+            span: None,
+            voxels: Some(&sh_vox),
+            world: Some(&wf),
+            lod: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sh_r.piece_stats().last_frame_lod_counts,
+        [2, 0, 0],
+        "expected both caster and receiver_body to draw as Pieces bodies"
+    );
+    assert!(
+        sh_r.sun_shadow_bytes() > cav_render::sun_shadow::SUN_SHADOW_BUFFER_BYTES,
+        "sun_shadow_bytes ({}) must include PieceShadowGpu allocation",
+        sh_r.sun_shadow_bytes()
+    );
+    let with_shadow = gpu.read_rgba8(sh_t.texture()).unwrap();
+
+    let no_sh_view =
+        ViewSpec { look: Some(LookSpec { sun_shadows: false, ..sh_view.look.unwrap() }), ..sh_view.clone() };
+    sh_r.draw_complete(
+        &gpu,
+        &sh_t,
+        Frame {
+            scene: &shadow_scene,
+            view: &no_sh_view,
+            highlight: None,
+            time: cav_core::time::Time::ZERO,
+            content: cav_sim::PaneContent::Scene,
+            span: None,
+            voxels: Some(&sh_vox),
+            world: Some(&wf),
+            lod: None,
+        },
+    )
+    .unwrap();
+    let without_shadow = gpu.read_rgba8(sh_t.texture()).unwrap();
+
+    let sh_size = [320u32, 180u32];
+    let sh_cam = cav_render::Camera::new(&sh_view, 320.0 / 180.0);
+    let count_darkened_in = |pts: &[Vec3]| -> usize {
+        let mut x0 = 319u32;
+        let mut y0 = 179u32;
+        let mut x1 = 0u32;
+        let mut y1 = 0u32;
+        for &pt in pts {
+            if let Some([px, py]) = sh_cam.pixel(pt, sh_size) {
+                let ix = (px.floor() as i64).clamp(0, 319) as u32;
+                let iy = (py.floor() as i64).clamp(0, 179) as u32;
+                x0 = x0.min(ix);
+                y0 = y0.min(iy);
+                x1 = x1.max(ix);
+                y1 = y1.max(iy);
+            }
+        }
+        let mut count = 0usize;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let i = (py as usize * 320 + px as usize) * 4;
+                let a = &with_shadow[i..i + 4];
+                let b = &without_shadow[i..i + 4];
+                if (0..3).all(|c| a[c] <= b[c]) && (0..3).any(|c| b[c].saturating_sub(a[c]) >= 15) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let darkened_body = count_darkened_in(&[
+        Vec3::new(-0.60, -0.60, 0.775),
+        Vec3::new(0.55, -0.60, 0.775),
+        Vec3::new(-0.60, 0.60, 0.775),
+        Vec3::new(0.55, 0.60, 0.775),
+    ]);
+    let darkened_floor = count_darkened_in(&[
+        Vec3::new(-1.25, -0.70, 0.25),
+        Vec3::new(-0.90, -0.70, 0.25),
+        Vec3::new(-1.25, 0.70, 0.25),
+        Vec3::new(-0.90, 0.70, 0.25),
+    ]);
+    assert!(
+        darkened_body >= 40,
+        "expected >= 40 lower-body Pixels darkened by upper caster sun shadow, got {darkened_body}"
+    );
+    assert!(
+        darkened_floor >= 25,
+        "expected >= 25 voxel-floor pixels darkened by piece sun shadow, got {darkened_floor}"
+    );
+
+    // Verify GPU ledger matches backend with PieceShadowGpu live.
+    let backend = gpu.backend_memory();
+    let mut ledger = MemoryLedger::empty();
+    sh_r.memory(&gpu, &mut ledger);
+    let check = check_gpu_ledger_vs_backend(ledger.gpu_live_bytes(), backend.total_bytes());
+    assert!(check.passed, "GPU ledger check failed with PieceShadowGpu live: {check:?}");
+}
