@@ -204,6 +204,10 @@ const _: () = assert!(size_of::<RainUniform>() == (14 + RAINBOW_LUT_LEN) * 16);
 impl RainUniform {
     /// Builds [`RainUniform`] deterministically from `(camera, pane_size, rain, time, sun_dir,
     /// sun_colour, sky_ambient, exposure_scale, tone_in_comp, random_offset_px)`.
+    ///
+    /// Pass `exposure_scale = 1.0` when `sun_colour` and `sky_ambient` are already pre-exposed
+    /// (such as `world_gpu.daylight`), so `streak_intensity` and `rainbow_strength` stay
+    /// dimensionless scattering factors rather than multiplying by `pre_exposure` twice.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn of(
@@ -883,5 +887,102 @@ mod tests {
             [0.0, 0.0],
         );
         assert_ne!(u0.layer_scroll, u_later.layer_scroll);
+    }
+
+    #[test]
+    fn s21_40_night_rain_streaks_scale_once_with_pre_exposure() {
+        use cav_core::photometry::{Photometry, PreExposureControl, luminance};
+        use cav_core::sky::NightSky;
+        use cav_sim::look::SolarSpec;
+
+        let storm = WeatherSpec::storm();
+        let rain = storm.to_rain_source(None);
+        let lut = RainbowPhaseLut::build(rain.precipitation_mm_h);
+        let atm = storm.to_atmosphere_with_rain();
+
+        let mut view = cav_sim::ViewSpec::framing(
+            &cav_sim::SceneSpec::room(),
+            cav_sim::NamedView::East,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        view.pitch = -5.0;
+        let cam = Camera::new(&view, 16.0 / 9.0);
+
+        for (label, solar) in
+            [("midday", SolarSpec::midday()), ("dusk", SolarSpec::dusk()), ("night", SolarSpec::night())]
+        {
+            let (dl, pre) = Daylight::from_solar_photometric(
+                &solar,
+                &atm,
+                10.0,
+                Some(&storm),
+                &NightSky::JENSEN_2001,
+                Photometry::DEFAULT,
+                PreExposureControl::Enabled,
+            );
+            let u = RainUniform::of(
+                &cam,
+                [320, 180],
+                &rain,
+                Time::from_seconds(5.0),
+                dl.sun_direction,
+                dl.sun_colour,
+                dl.sky,
+                1.0,
+                false,
+                &lut,
+                [0.0, 0.0],
+            );
+
+            let streak_light = [0, 1, 2].map(|c| dl.sky[c] + dl.sun_colour[c] * 0.35);
+            let light_lum = luminance(streak_light);
+            let mut max_lum = 0.0_f32;
+            let mut lit_pixels = 0_usize;
+            for y in 0..180u32 {
+                for x in 0..320u32 {
+                    let rgb = eval_rain_pixel_twin(&u, x, y, 0.0);
+                    let lum = luminance(rgb);
+                    if lum > 0.0 {
+                        lit_pixels += 1;
+                    }
+                    max_lum = max_lum.max(lum);
+                }
+            }
+            assert!(lit_pixels > 500, "{label}: expected visible rain streaks");
+            assert!(
+                max_lum > 0.0 && max_lum <= light_lum * 0.65 && max_lum < 2.0,
+                "{label}: streak luminance {max_lum} must stay proportional to pre-exposed light {light_lum} (pre={})",
+                pre.scale()
+            );
+
+            if label == "night" {
+                assert!(pre.scale() > 1.0e4, "night pre-exposure must be large: {}", pre.scale());
+                let u_buggy = RainUniform::of(
+                    &cam,
+                    [320, 180],
+                    &rain,
+                    Time::from_seconds(5.0),
+                    dl.sun_direction,
+                    dl.sun_colour,
+                    dl.sky,
+                    pre.scale(),
+                    false,
+                    &lut,
+                    [0.0, 0.0],
+                );
+                let mut buggy_max_lum = 0.0_f32;
+                for y in 0..180u32 {
+                    for x in 0..320u32 {
+                        buggy_max_lum =
+                            buggy_max_lum.max(luminance(eval_rain_pixel_twin(&u_buggy, x, y, 0.0)));
+                    }
+                }
+                assert!(
+                    buggy_max_lum > 100.0,
+                    "double pre-exposure control must blow up at night: {buggy_max_lum}"
+                );
+            }
+        }
     }
 }

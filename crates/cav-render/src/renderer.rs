@@ -2522,10 +2522,13 @@ impl Renderer {
                 PaneRouteTargets::Display { .. } => (&target.colour_view, None),
                 PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
             };
-            let (sun_col, sky_amb) = if look.daylight {
-                (world_gpu.daylight.sun_colour, world_gpu.daylight.sky)
+            let (sun_col, sky_amb, rain_exposure) = if look.daylight {
+                // `world_gpu.daylight` already carries `pre_exposure` on S21-40 HDR+solar routes
+                // (and `1.0` otherwise), so scaling `streak_intensity` by `clouds_exposure` too
+                // would multiply night rain luminance by `P^2`.
+                (world_gpu.daylight.sun_colour, world_gpu.daylight.sky, 1.0)
             } else {
-                ([0.85, 0.85, 0.85], [0.22, 0.28, 0.36])
+                ([0.85, 0.85, 0.85], [0.22, 0.28, 0.36], clouds_exposure)
             };
             rg.encode(
                 gpu,
@@ -2541,7 +2544,7 @@ impl Renderer {
                 sun_direction,
                 sun_col,
                 sky_amb,
-                clouds_exposure,
+                rain_exposure,
                 rain_ctrl,
                 &mut timing,
             )
