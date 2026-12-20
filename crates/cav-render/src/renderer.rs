@@ -195,9 +195,41 @@ pub(crate) fn resolve_pane_bg(
     }
 }
 
+/// Per-[`PaneTarget`] camera/projection history for Two-Phase Reversed-Z Hi-Z occlusion culling
+/// (`TASK-S25-51`, `WL-O2`). Keyed per `PaneTarget` so multiple viewports/panes never corrupt one
+/// another's Hi-Z pyramid.
+#[derive(Debug)]
+struct HizHistory {
+    renderer_id: u64,
+    world_id: u64,
+    projection: Option<cav_sim::Projection>,
+    prev_view_proj: cav_core::Mat4,
+    prev_origin: cav_core::Vec3,
+    prev_eye_world: cav_core::Vec3,
+    prev_forward: cav_core::Vec3,
+    prev_near: f64,
+    valid: bool,
+}
+
+impl Default for HizHistory {
+    fn default() -> Self {
+        Self {
+            renderer_id: 0,
+            world_id: 0,
+            projection: None,
+            prev_view_proj: cav_core::Mat4::IDENTITY,
+            prev_origin: cav_core::Vec3::ZERO,
+            prev_eye_world: cav_core::Vec3::ZERO,
+            prev_forward: cav_core::Vec3::ZERO,
+            prev_near: 0.02,
+            valid: false,
+        }
+    }
+}
+
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
-/// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth. Make
-/// one per pane and remake it when the pane's size changes.
+/// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth (with
+/// full Hi-Z mip pyramid). Make one per pane and remake it when the pane's size changes.
 #[derive(Debug)]
 pub struct PaneTarget {
     size: [u32; 2],
@@ -214,7 +246,12 @@ pub struct PaneTarget {
     _depth_tex: crate::tracked::TrackedTexture,
     resolved_depth: crate::tracked::TrackedTexture,
     resolved_depth_view: wgpu::TextureView,
+    hiz_full_view: wgpu::TextureView,
+    hiz_mip_views: Vec<wgpu::TextureView>,
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
+    hiz_cull_bg: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
+    hiz_downsample_bgs: std::sync::Mutex<Option<(u64, Vec<wgpu::BindGroup>)>>,
+    hiz_history: std::sync::Mutex<HizHistory>,
     bind_groups: PaneBindGroupCache,
 }
 
@@ -267,13 +304,36 @@ impl PaneTarget {
         );
         let depth_only =
             wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() };
-        let resolved_depth = texture(
-            "pane, resolved depth",
-            wgpu::TextureFormat::R32Float,
-            1,
-            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC,
-            &[],
+        let hiz_mips = crate::world::hiz_mip_count(size);
+        let resolved_depth = crate::tracked::texture(
+            gpu,
+            crate::tracked::GpuMemoryKind::Targets,
+            &wgpu::TextureDescriptor {
+                label: Some("pane, resolved depth"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: hiz_mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::STORAGE_BINDING | U::COPY_SRC,
+                view_formats: &[],
+            },
         );
+        let resolved_depth_view = resolved_depth.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let hiz_full_view = resolved_depth.create_view(&view);
+        let hiz_mip_views: Vec<wgpu::TextureView> = (0..hiz_mips)
+            .map(|m| {
+                resolved_depth.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: m,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
         let msaa_tex = (samples > 1)
             .then(|| texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[]));
         let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&view));
@@ -289,9 +349,14 @@ impl PaneTarget {
             depth: depth_tex.create_view(&view),
             depth_only_view: depth_tex.create_view(&depth_only),
             _depth_tex: depth_tex,
-            resolved_depth_view: resolved_depth.create_view(&view),
+            resolved_depth_view,
+            hiz_full_view,
+            hiz_mip_views,
             resolved_depth,
             depth_resolve_bind_group: std::sync::Mutex::new(None),
+            hiz_cull_bg: std::sync::Mutex::new(None),
+            hiz_downsample_bgs: std::sync::Mutex::new(None),
+            hiz_history: std::sync::Mutex::new(HizHistory::default()),
             bind_groups: PaneBindGroupCache::default(),
             colour,
         }
@@ -695,6 +760,7 @@ fn make_scene_pipeline(
 /// The pipelines. Make one per device and keep it.
 #[derive(Debug)]
 pub struct Renderer {
+    id: u64,
     scene_shader: wgpu::ShaderModule,
     scene_layout: wgpu::PipelineLayout,
     mesh: wgpu::RenderPipeline,
@@ -909,6 +975,7 @@ impl Renderer {
             depth,
         );
         Self {
+            id: next_gpu_resource_id(),
             scene_shader: shader,
             scene_layout: layout,
             mesh,
@@ -1808,6 +1875,8 @@ impl Renderer {
                     &camera,
                     &things,
                     frame.view.style,
+                    frame.view.projection,
+                    frame.world.map_or(0, |w| w.world),
                     resolved_look,
                     sun_direction,
                     frame.time,
@@ -2056,6 +2125,58 @@ impl Renderer {
         resolve_pass.draw(0..3, 0..1);
     }
 
+    fn encode_hiz_pyramid(
+        &self,
+        device: &wgpu::Device,
+        target: &PaneTarget,
+        encoder: &mut wgpu::CommandEncoder,
+        timing: &mut crate::gpu_time::FrameTiming<'_>,
+    ) -> bool {
+        let mip_count = target.hiz_mip_views.len();
+        if mip_count <= 1 {
+            return false;
+        }
+        let stamp_id = self.world.hiz_stamp().id;
+        let mut cached = target.hiz_downsample_bgs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bgs = match &*cached {
+            Some((id, bgs)) if *id == stamp_id => bgs,
+            _ => {
+                let mut created = Vec::with_capacity(mip_count - 1);
+                for dst_mip in 1..mip_count {
+                    created.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("world hiz downsample"),
+                        layout: self.world.hiz_downsample_layout(),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &target.hiz_mip_views[dst_mip - 1],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&target.hiz_mip_views[dst_mip]),
+                            },
+                        ],
+                    }));
+                }
+                *cached = Some((stamp_id, created));
+                &cached.as_ref().expect("set above").1
+            }
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("world hiz"),
+            timestamp_writes: timing.compute_writes("gpu.hiz"),
+        });
+        pass.set_pipeline(self.world.hiz_downsample());
+        for (idx, bg) in bgs.iter().enumerate() {
+            let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, (idx + 1) as u32);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+        }
+        true
+    }
+
     /// Resolves `target`'s scene depth into `target.resolved_depth()` on demand when a draw pass
     /// skipped the fullscreen `depth_resolve` pass.
     pub fn resolve_depth(&self, gpu: &Gpu, target: &PaneTarget) {
@@ -2076,6 +2197,8 @@ impl Renderer {
         camera: &Camera,
         things: &Drawables,
         style: DrawStyle,
+        projection: cav_sim::Projection,
+        world_id: u64,
         look: crate::look::ResolvedLook,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
@@ -2289,19 +2412,81 @@ impl Renderer {
         let c2_active = clouds_prepared.as_ref().is_some_and(|cp| cp.c2_active);
         let aerial_group =
             want_aerial.then(|| sky_lock.as_ref().and_then(|sg| sg.aerial_bind_group())).flatten();
+        let curr_eye_world = camera.origin + camera.eye;
+        let want_world_hiz = world_draw.is_some()
+            && !xray
+            && style != DrawStyle::Wireframe
+            && !world_gpu.per_chunk_draw
+            && !world_gpu.hiz_culling_disabled;
+        let hiz_frame = {
+            let h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev_valid = want_world_hiz
+                && h.valid
+                && h.renderer_id == self.id
+                && h.world_id == world_id
+                && h.projection == Some(projection)
+                && (curr_eye_world - h.prev_eye_world).length() <= 1000.0
+                && camera.forward.dot(h.prev_forward) >= 0.0;
+            let prev_vp = if prev_valid {
+                crate::world::shift_view_proj_to_origin(&h.prev_view_proj, camera.origin - h.prev_origin)
+            } else {
+                camera.view_proj.to_f32()
+            };
+            crate::world::HizCullFrame {
+                prev_view_proj: prev_vp,
+                prev_hiz_size: target.size,
+                prev_hiz_valid: prev_valid,
+                prev_near: if prev_valid { h.prev_near as f32 } else { camera.near as f32 },
+                curr_hiz_size: target.size,
+            }
+        };
+        let two_phase_hiz_active = want_world_hiz
+            && hiz_frame.prev_hiz_valid
+            && !world_gpu.hiz_disable_phase2_rescue
+            && world_draw.is_some_and(crate::world::WorldDraw::has_items);
+        let hiz_cull_bg = {
+            let stamp_id = self.world.hiz_stamp().id;
+            let mut cached = target.hiz_cull_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*cached {
+                Some((id, bg)) if *id == stamp_id => bg.clone(),
+                _ => {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("world cull hiz"),
+                        layout: self.world.hiz_cull_layout(),
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&target.hiz_full_view),
+                        }],
+                    });
+                    *cached = Some((stamp_id, bg.clone()));
+                    bg
+                }
+            }
+        };
         let sun_patch_ran = if let Some(draw) = world_draw {
             let patched = world_gpu.encode_sun_shadow_patch(&mut encoder);
+            world_gpu.update_cull_uniform_for_hiz(gpu, draw, &hiz_frame, want_world_hiz);
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
             // timestamps would then never be written.
             let cull_runs = draw.has_items();
             let writes = if cull_runs { timing.compute_writes("gpu.cull") } else { None };
-            world_gpu.cull(&self.world, &mut encoder, draw, writes);
+            let p1_hiz_group =
+                if hiz_frame.prev_hiz_valid { &hiz_cull_bg } else { self.world.hiz_dummy_group() };
+            world_gpu.cull_phase1_with_hiz(&self.world, &mut encoder, draw, p1_hiz_group, writes);
             patched
         } else {
             false
         };
         let piece_batches_len = piece_draw.as_ref().map_or(0, |p| p.batches.len() as u64);
         let piece_bytes_uploaded = piece_draw.as_ref().map_or(0, |p| p.bytes_uploaded);
+        let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
+            PaneRouteTargets::Display { multisampled, .. } => (
+                multisampled.as_ref().unwrap_or(&target.colour_view),
+                multisampled.as_ref().map(|_| &target.colour_view),
+                if multisampled.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+            ),
+            PaneRouteTargets::Hdr(h) => (&h.scene_view, None, wgpu::StoreOp::Store),
+        };
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
             if let Some(draw) = world_draw {
@@ -2309,13 +2494,10 @@ impl Renderer {
                 let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
                 world_gpu.prepare_cloud_shadow_group(&gpu.device, world_pipes, draw, cloud_shadow_res);
             }
-            let (scene_view, scene_resolve_target, scene_store) = match &*route_guard {
-                PaneRouteTargets::Display { multisampled, .. } => (
-                    multisampled.as_ref().unwrap_or(&target.colour_view),
-                    multisampled.as_ref().map(|_| &target.colour_view),
-                    if multisampled.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
-                ),
-                PaneRouteTargets::Hdr(h) => (&h.scene_view, None, wgpu::StoreOp::Store),
+            let (p1_resolve_target, p1_store) = if two_phase_hiz_active {
+                (None, wgpu::StoreOp::Store)
+            } else {
+                (scene_resolve_target, scene_store)
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -2323,7 +2505,7 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: scene_view,
                     depth_slice: None,
-                    resolve_target: scene_resolve_target,
+                    resolve_target: p1_resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: r.into(),
@@ -2331,7 +2513,7 @@ impl Renderer {
                             b: b.into(),
                             a: 1.0,
                         }),
-                        store: scene_store,
+                        store: p1_store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2402,6 +2584,81 @@ impl Renderer {
                 pass.set_bind_group(0, &sb.bind_group, &[]);
             }
             let lines_start = timing.mark(&mut pass);
+            let mut sky_start = None;
+            if !two_phase_hiz_active {
+                if let Some(bytes) = line_bytes
+                    && let Some(lines) = &sb.lines.buffer
+                {
+                    let line_pipe = match (hdr_state, xray) {
+                        (Some(h), _) => &h.line,
+                        (None, true) => &self.line_xray,
+                        (None, false) => &self.line,
+                    };
+                    pass.set_pipeline(line_pipe);
+                    pass.set_vertex_buffer(0, lines.slice(..bytes));
+                    pass.draw(0..6, 0..things.lines.len() as u32);
+                }
+                sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
+                if draw_sky && let Some(sg) = sky_lock.as_ref() {
+                    let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
+                    let sky_cloud_bg = clouds_prepared.and_then(|cp| clouds_lock.sky_bind_group(cp));
+                    sg.draw_with_clouds(sky_pipes, &mut pass, sky_cloud_bg);
+                }
+            }
+            timing.statistics_end(&mut pass);
+            let edges = timing.pass_edges("gpu.scene");
+            timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
+            timing.between("gpu.scene.chunks", chunks_start, chunks_end);
+            timing.between("gpu.scene.bricks", chunks_end, lines_start);
+            if !two_phase_hiz_active && draw_sky {
+                timing.between("gpu.scene.lines", lines_start, sky_start);
+                timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
+            } else {
+                timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+            }
+        }
+        let mut depth_resolve_passes: u64 = 0;
+        let mut hiz_passes: u64 = 0;
+        let mut scene_phase2_passes: u64 = 0;
+        let mut cull_phase2_dispatches: u64 = 0;
+        if two_phase_hiz_active && let Some(draw) = world_draw {
+            self.encode_depth_resolve(device, target, &mut encoder, &mut timing);
+            depth_resolve_passes += 1;
+            if self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing) {
+                hiz_passes += 1;
+            }
+            let writes = timing.compute_writes("gpu.cull_phase2");
+            world_gpu.cull_phase2_with_hiz(&self.world, &mut encoder, draw, &hiz_cull_bg, writes);
+            cull_phase2_dispatches += 1;
+
+            let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
+            let mut pass2 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene phase 2"),
+                timestamp_writes: timing.render_writes("gpu.scene_phase2"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    depth_slice: None,
+                    resolve_target: scene_resolve_target,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: scene_store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                }),
+                ..Default::default()
+            });
+            scene_phase2_passes += 1;
+            let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
+            let mut inert_timing = crate::gpu_time::FrameTiming::inert();
+            world_gpu.draw_with_aerial(world_pipes, &mut pass2, draw, aerial_group, &mut inert_timing);
+            pass2.set_bind_group(0, &sb.bind_group, &[]);
             if let Some(bytes) = line_bytes
                 && let Some(lines) = &sb.lines.buffer
             {
@@ -2410,26 +2667,14 @@ impl Renderer {
                     (None, true) => &self.line_xray,
                     (None, false) => &self.line,
                 };
-                pass.set_pipeline(line_pipe);
-                pass.set_vertex_buffer(0, lines.slice(..bytes));
-                pass.draw(0..6, 0..things.lines.len() as u32);
+                pass2.set_pipeline(line_pipe);
+                pass2.set_vertex_buffer(0, lines.slice(..bytes));
+                pass2.draw(0..6, 0..things.lines.len() as u32);
             }
-            let sky_start = draw_sky.then(|| timing.mark(&mut pass)).flatten();
             if draw_sky && let Some(sg) = sky_lock.as_ref() {
                 let sky_pipes = hdr_state.map_or(&self.sky, |h| &h.sky);
                 let sky_cloud_bg = clouds_prepared.and_then(|cp| clouds_lock.sky_bind_group(cp));
-                sg.draw_with_clouds(sky_pipes, &mut pass, sky_cloud_bg);
-            }
-            timing.statistics_end(&mut pass);
-            let edges = timing.pass_edges("gpu.scene");
-            timing.between("gpu.scene.ground_bodies", edges.map(|e| e.0), chunks_start);
-            timing.between("gpu.scene.chunks", chunks_start, chunks_end);
-            timing.between("gpu.scene.bricks", chunks_end, lines_start);
-            if draw_sky {
-                timing.between("gpu.scene.lines", lines_start, sky_start);
-                timing.between("gpu.scene.sky", sky_start, edges.map(|e| e.1));
-            } else {
-                timing.between("gpu.scene.lines", lines_start, edges.map(|e| e.1));
+                sg.draw_with_clouds(sky_pipes, &mut pass2, sky_cloud_bg);
             }
         }
         let haze_active = matches!(
@@ -2440,8 +2685,28 @@ impl Renderer {
             look.weather.map(|w| w.to_rain_source(scene.wind.as_ref())).filter(|r| r.is_raining());
         let run_depth_resolve =
             force_depth_resolve || c2_active || haze_active || rain_source.is_some() || active_hdr.is_some();
-        if run_depth_resolve {
+        if run_depth_resolve || want_world_hiz {
             self.encode_depth_resolve(device, target, &mut encoder, &mut timing);
+            depth_resolve_passes += 1;
+            if want_world_hiz && self.encode_hiz_pyramid(device, target, &mut encoder, &mut timing) {
+                hiz_passes += 1;
+            }
+        }
+        {
+            let mut h = target.hiz_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if want_world_hiz {
+                h.renderer_id = self.id;
+                h.world_id = world_id;
+                h.projection = Some(projection);
+                h.prev_view_proj = camera.view_proj;
+                h.prev_origin = camera.origin;
+                h.prev_eye_world = curr_eye_world;
+                h.prev_forward = camera.forward;
+                h.prev_near = camera.near;
+                h.valid = true;
+            } else {
+                h.valid = false;
+            }
         }
         let (clouds_passes, clouds_draws, clouds_enc_bytes) = if c2_active {
             let (scene_comp_view, hdr_samples) = match &*route_guard {
@@ -2674,37 +2939,45 @@ impl Renderer {
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
-        // optional atmosphere LUT compute + optional cull compute + scene + optional depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
+        // optional atmosphere LUT compute + optional cull compute + scene + optional Hi-Z / phase2 + optional depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
         let passes = sky_compute_passes
             + clouds_prep_passes
             + u64::from(sun_patch_ran)
             + u64::from(has_cull)
             + 1
-            + u64::from(run_depth_resolve)
+            + cull_phase2_dispatches
+            + scene_phase2_passes
+            + depth_resolve_passes
+            + hiz_passes
             + clouds_passes
             + haze_passes
             + rain_passes
             + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
-        let dispatches =
-            clouds_prep_dispatches + u64::from(sun_patch_ran) + u64::from(has_cull) + hdr_dispatches;
+        let dispatches = clouds_prep_dispatches
+            + u64::from(sun_patch_ran)
+            + u64::from(has_cull)
+            + cull_phase2_dispatches
+            + hiz_passes
+            + hdr_dispatches;
         if dispatches > 0 {
             cav_prof::count!(work, "gpu.dispatches", dispatches);
         }
         let (world_draws, indirect_draws) = world_draw.map_or((0, 0), |d| world_gpu.draw_counts(d));
-        let total_indirect = indirect_draws + hdr_indirect_draws;
+        let world_pass_mult = 1 + scene_phase2_passes;
+        let total_indirect = indirect_draws * world_pass_mult + hdr_indirect_draws;
         let scene_draws = u64::from(ground.is_some())
             + u64::from(triangle_bytes.is_some())
             + rig_draw.map_or(0, |r| r.batches.len() as u64)
             + piece_batches_len
             + u64::from(line_bytes.is_some())
             + u64::from(draw_sky)
-            + u64::from(run_depth_resolve) // depth_resolve fullscreen triangle when active
+            + depth_resolve_passes // depth_resolve fullscreen triangle when active
             + clouds_draws
             + haze_draws
             + rain_draws
             + hdr_draws;
-        cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws);
+        cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws * world_pass_mult);
         if total_indirect > 0 {
             cav_prof::count!(work, "gpu.indirect_draws", total_indirect);
         }

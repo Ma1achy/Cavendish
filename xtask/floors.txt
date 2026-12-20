@@ -398,7 +398,8 @@
 # TASK-S21-33 (The Milky Way as the cheap rung): +2 quick tests (cav-core: mw1..mw4, cav-render: mw_milky_way_wgsl): 2289 + 2 = 2291.
 # feat/blocky-mid-lod-dual-far-terrain: +4 quick tests (cav-core: volume_majority_material_picks_foliage_over_denser_bark_with_exact_mass; cav-sim: l4_surface_builds_finer_skirts_and_pins_at_l3_boundary; cav-engine: default_surface_min_level_routes_mid_lods_to_bricks_and_far_lods_to_surfaces; cav-render: default_surface_min_level_routes_mid_lods_to_quads_and_far_lods_to_surfaces): 2291 + 4 = 2295.
 # Opt Wave 3B (aegean-village & alpine-valley steady 60+ FPS): +3 quick tests (cav-core: c2_build_layout_matches_full_build_fields_without_tables; cav-engine: apply_batch_matches_sequential_apply; cav-render: sun_shadow_patch_wgsl_validates_and_s0_brick_stamp_matches_leaves): 2295 + 3 = 2298.
-quick 2298
+# TASK-S25-51 (64-quad cluster compaction & Two-Phase Reversed-Z Hi-Z): +5 quick tests (cav-render: wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search, hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel, hiz_mip_selection_covers_aabb_within_two_by_two_texels, hiz_shift_view_proj_matches_previous_camera_origin, hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers): 2298 + 5 = 2303.
+quick 2303
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -479,7 +480,8 @@ quick 2298
 # TASK-S25-61 (LOD transitions record): +4 test(gpu_) tests (cav-render +2, cav +2); gpu 224 + 4 = 228.
 # fix/browser-auto-light-and-radiances: +1 GPU test (gpu_auto_light_interactive_pending_and_occ_invalidation): 228 + 1 = 229.
 # TASK-S21-33 (The Milky Way as the cheap rung): +3 GPU tests (gpu_milky_way: gpu_mw1_mw6, gpu_mw2_mw4_mw5, gpu_mw3): 229 + 3 = 232.
-gpu 232
+# TASK-S25-51 (WL-O1, WL-O2): +2 GPU tests (cav-render gpu_world: gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices, gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions): 232 + 2 = 234.
+gpu 234
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

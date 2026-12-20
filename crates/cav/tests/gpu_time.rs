@@ -197,7 +197,13 @@ fn ring_counts(seen: &std::collections::BTreeMap<u64, GpuFrameTimes>, n: u64) ->
     for f in 0..n {
         let t = seen.get(&f).unwrap_or_else(|| panic!("frame {f}'s numbers never came back"));
         passes += t.scopes.iter().filter(|s| s.level == ScopeLevel::Pass).count() as u64;
-        dispatches += u64::from(t.scope_ms("gpu.cull").is_some());
+        dispatches += t
+            .scopes
+            .iter()
+            .filter(|s| {
+                s.level == ScopeLevel::Pass && matches!(s.name, "gpu.cull" | "gpu.cull_phase2" | "gpu.hiz")
+            })
+            .count() as u64;
     }
     (passes, dispatches)
 }
