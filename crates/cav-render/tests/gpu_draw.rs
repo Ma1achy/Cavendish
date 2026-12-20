@@ -561,9 +561,33 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     base_view.body_draw = BodyDraw::Pieces;
     base_view.look = Some(LookSpec { post: None, ..LookSpec::beauty() });
 
-    // Close -> LOD 0 (`Exact`):
+    // Close -> LOD 0 (`Exact`) on persistent `pane_a`:
+    let pane_a = cav_render::PaneTarget::new(&gpu, SIZE);
+    let pane_b = cav_render::PaneTarget::new(&gpu, SIZE);
+    let cut_vox = frame(&cut_scene, &base_view);
+    let render_cut = |target: &cav_render::PaneTarget, view: &ViewSpec| {
+        renderer
+            .draw_complete(
+                &gpu,
+                target,
+                Frame {
+                    scene: &cut_scene,
+                    view,
+                    highlight: None,
+                    time: cav_core::time::Time::ZERO,
+                    content: cav_sim::PaneContent::Scene,
+                    span: None,
+                    voxels: Some(&cut_vox),
+                    world: None,
+                    lod: None,
+                },
+            )
+            .expect("render");
+        gpu.read_rgba8(target.texture()).expect("readback")
+    };
+
     let close_view = ViewSpec { distance: 3.2, ..base_view.clone() };
-    let (close_rgba, _) = picture(&gpu, &renderer, &cut_scene, &close_view);
+    let close_rgba = render_cut(&pane_a, &close_view);
     let stats_close = renderer.piece_stats();
     assert_eq!(
         stats_close.last_frame_lod_counts,
@@ -573,9 +597,9 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     let exact_tris = stats_close.last_frame_triangles;
     assert!(exact_tris > 0);
 
-    // Mid -> LOD 1 (`Plic`):
+    // Mid -> LOD 1 (`Plic`) on persistent `pane_b`:
     let mid_view = ViewSpec { distance: 30.0, ..base_view.clone() };
-    let (mid_rgba, _) = picture(&gpu, &renderer, &cut_scene, &mid_view);
+    let mid_rgba = render_cut(&pane_b, &mid_view);
     let stats_mid = renderer.piece_stats();
     assert_eq!(stats_mid.last_frame_lod_counts, [0, 2, 0], "expected PLIC LOD 1 at 30.0 m: {stats_mid:?}");
     let plic_tris = stats_mid.last_frame_triangles;
@@ -587,12 +611,22 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     let (mid_flat_rgba, _) = picture(&gpu, &renderer, &cut_scene, &mid_flat_view);
     assert!(differ(&mid_rgba, &mid_flat_rgba, 8) > 0.002, "PLIC LOD 1 must render shaded non-flat pixels");
 
-    // Hysteresis inside `[2.0, 2.5]` / `[0.75, 2.5]` must hold LOD 1 and hit cache:
+    // Hysteresis inside `[2.0, 2.5]` at `21.0 m` (`icosahedron ~2.3 px`, `torus ~1.86 px`):
+    // `pane_b` (from 30 m PLIC) holds `[0, 2, 0]` and hits cache, while `pane_a` (from 3.2 m Exact)
+    // retains `[1, 1, 0]` (Exact held on icosahedron) without cross-pane hysteresis corruption.
     let hyst_view = ViewSpec { distance: 21.0, ..base_view.clone() };
-    let (_hyst_rgba, _) = picture(&gpu, &renderer, &cut_scene, &hyst_view);
-    let stats_hyst = renderer.piece_stats();
-    assert_eq!(stats_hyst.last_frame_lod_counts, [0, 2, 0], "hysteresis must hold PLIC at 21.0 m");
-    assert_eq!(stats_hyst.mesh_misses, stats_mid.mesh_misses, "hysteresis hold must hit cache");
+    let _ = render_cut(&pane_b, &hyst_view);
+    let stats_hyst_b = renderer.piece_stats();
+    assert_eq!(stats_hyst_b.last_frame_lod_counts, [0, 2, 0], "pane_b must hold PLIC at 21.0 m");
+    assert_eq!(stats_hyst_b.mesh_misses, stats_mid.mesh_misses, "hysteresis hold must hit cache");
+
+    let _ = render_cut(&pane_a, &hyst_view);
+    let stats_hyst_a = renderer.piece_stats();
+    assert_eq!(
+        stats_hyst_a.last_frame_lod_counts,
+        [1, 1, 0],
+        "pane_a must keep independent Exact hysteresis on icosahedron at 21.0 m: {stats_hyst_a:?}"
+    );
 
     // Far -> LOD 2 (`Coarse`):
     let far_view = ViewSpec { distance: 90.0, ..base_view.clone() };
@@ -792,6 +826,29 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         Look { colouring: sh_view.colour, overlay: sh_view.overlay, cutting: None, draw: BodyDraw::Pieces },
         0.0,
     );
+    // Data look on a fresh renderer allocates 0 sun/piece shadow bytes.
+    let data_r = Renderer::with_samples(&gpu, 1);
+    let data_view = ViewSpec { look: Some(LookSpec::data()), ..sh_view.clone() };
+    let data_t = cav_render::PaneTarget::with_samples(&gpu, [320, 180], 1);
+    data_r
+        .draw_complete(
+            &gpu,
+            &data_t,
+            Frame {
+                scene: &shadow_scene,
+                view: &data_view,
+                highlight: None,
+                time: cav_core::time::Time::ZERO,
+                content: cav_sim::PaneContent::Scene,
+                span: None,
+                voxels: Some(&sh_vox),
+                world: Some(&wf),
+                lod: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(data_r.sun_shadow_bytes(), 0, "Data look must allocate 0 sun/piece shadow bytes");
+
     let sh_t = cav_render::PaneTarget::with_samples(&gpu, [320, 180], 1);
     sh_r.draw_complete(
         &gpu,
@@ -809,6 +866,11 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         },
     )
     .unwrap();
+    assert!(
+        sh_r.sun_shadow_bytes() > cav_render::sun_shadow::SUN_SHADOW_BUFFER_BYTES,
+        "sun_shadow_bytes ({}) must include PieceShadowGpu allocation",
+        sh_r.sun_shadow_bytes()
+    );
     let with_shadow = gpu.read_rgba8(sh_t.texture()).unwrap();
 
     let no_sh_view =
@@ -831,16 +893,55 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
     .unwrap();
     let without_shadow = gpu.read_rgba8(sh_t.texture()).unwrap();
 
-    let darkened = with_shadow
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(without_shadow.as_chunks::<4>().0.iter())
-        .filter(|(a, b)| (0..3).all(|c| a[c] <= b[c]) && (0..3).any(|c| b[c].saturating_sub(a[c]) >= 15))
-        .count();
+    let sh_size = [320u32, 180u32];
+    let sh_cam = cav_render::Camera::new(&sh_view, 320.0 / 180.0);
+    let count_darkened_in = |pts: &[Vec3]| -> usize {
+        let mut x0 = 319u32;
+        let mut y0 = 179u32;
+        let mut x1 = 0u32;
+        let mut y1 = 0u32;
+        for &pt in pts {
+            if let Some([px, py]) = sh_cam.pixel(pt, sh_size) {
+                let ix = (px.floor() as i64).clamp(0, 319) as u32;
+                let iy = (py.floor() as i64).clamp(0, 179) as u32;
+                x0 = x0.min(ix);
+                y0 = y0.min(iy);
+                x1 = x1.max(ix);
+                y1 = y1.max(iy);
+            }
+        }
+        let mut count = 0usize;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let i = (py as usize * 320 + px as usize) * 4;
+                let a = &with_shadow[i..i + 4];
+                let b = &without_shadow[i..i + 4];
+                if (0..3).all(|c| a[c] <= b[c]) && (0..3).any(|c| b[c].saturating_sub(a[c]) >= 15) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let darkened_body = count_darkened_in(&[
+        Vec3::new(-0.60, -0.60, 0.75),
+        Vec3::new(0.55, -0.60, 0.75),
+        Vec3::new(-0.60, 0.60, 0.75),
+        Vec3::new(0.55, 0.60, 0.75),
+    ]);
+    let darkened_floor = count_darkened_in(&[
+        Vec3::new(-1.25, -0.70, 0.25),
+        Vec3::new(-0.85, -0.70, 0.25),
+        Vec3::new(-1.25, 0.70, 0.25),
+        Vec3::new(-0.85, 0.70, 0.25),
+    ]);
     assert!(
-        darkened >= 100,
-        "expected >= 100 floor/body pixels darkened by piece sun shadow, got {darkened}"
+        darkened_body >= 40,
+        "expected >= 40 lower-body Pixels darkened by upper caster sun shadow, got {darkened_body}"
+    );
+    assert!(
+        darkened_floor >= 25,
+        "expected >= 25 voxel-floor pixels darkened by piece sun shadow, got {darkened_floor}"
     );
 
     // Verify GPU ledger matches backend with PieceShadowGpu live.

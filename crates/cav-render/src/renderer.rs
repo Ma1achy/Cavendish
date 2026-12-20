@@ -200,6 +200,7 @@ pub(crate) fn resolve_pane_bg(
 /// one per pane and remake it when the pane's size changes.
 #[derive(Debug)]
 pub struct PaneTarget {
+    id: u64,
     size: [u32; 2],
     samples: u32,
     colour: crate::tracked::TrackedTexture,
@@ -278,6 +279,7 @@ impl PaneTarget {
             .then(|| texture("pane, multisampled", COLOUR_FORMAT, samples, U::RENDER_ATTACHMENT, &[]));
         let multisampled = msaa_tex.as_ref().map(|t| t.create_view(&view));
         Self {
+            id: next_gpu_resource_id(),
             size,
             samples,
             colour_view: colour.create_view(&view),
@@ -295,6 +297,12 @@ impl PaneTarget {
             bind_groups: PaneBindGroupCache::default(),
             colour,
         }
+    }
+
+    /// Unique stable identifier for this pane target within the process.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
     fn ensure_display_route(&self, gpu: &Gpu) {
@@ -1744,6 +1752,8 @@ impl Renderer {
             let piece_draw = if use_gpu_pieces {
                 let prepared = pieces.prepare(
                     gpu,
+                    target.id(),
+                    frame.world.map(|w| w.world),
                     frame.scene,
                     frame.voxels,
                     &camera,
@@ -1975,11 +1985,19 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resident_geometry_gpu_bytes()
     }
 
-    /// Bytes currently allocated for the sun-shadow occupancy volume (`0` until a shaded pane
-    /// enables `sun_shadows`).
+    /// Bytes currently allocated for the sun-shadow occupancy volume and piece sun shadow map
+    /// (`0` until a shaded pane enables `sun_shadows`).
     #[must_use]
     pub fn sun_shadow_bytes(&self) -> u64 {
-        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes()
+        let world_bytes =
+            self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sun_shadow_bytes();
+        let piece_bytes = self
+            .piece_shadow_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::pieces::PieceShadowGpu::allocated_bytes);
+        world_bytes + piece_bytes
     }
 
     /// The beauty look's sky-dome configuration and GPU state ([`crate::sky::SkyGpu`]), for

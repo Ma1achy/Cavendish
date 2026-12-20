@@ -118,12 +118,12 @@ pub fn select_piece_lod(prev: Option<PieceLod>, cell_px: f64) -> PieceLod {
     }
 }
 
-/// Projects one finest cell of side `pitch` (metres) on a body whose bounding sphere `(center_rel,
+/// Projects one finest cell of side `pitch` (metres) on a body whose bounding sphere `(centre_rel,
 /// radius)` is in camera-target-relative space to screen-space height in pixels.
 #[must_use]
 pub fn projected_cell_px(
     pitch: f64,
-    center_rel: Vec3,
+    centre_rel: Vec3,
     radius: f64,
     camera: &Camera,
     viewport_h: u32,
@@ -142,8 +142,8 @@ pub fn projected_cell_px(
     } else {
         (0.5 * FOV_Y_DEGREES).to_radians().tan().max(1.0e-9)
     };
-    let dist_center = (center_rel - camera.eye).length();
-    let d_near = (dist_center - radius.max(0.0)).max(camera.near.max(1.0e-3));
+    let dist_centre = (centre_rel - camera.eye).length();
+    let d_near = (dist_centre - radius.max(0.0)).max(camera.near.max(1.0e-3));
     pitch * vh / (2.0 * d_near * slope)
 }
 
@@ -737,11 +737,13 @@ impl<const N: usize> StackPoly<N> {
                 if prev_sd < -eps {
                     let denom = prev_sd - curr_sd;
                     let t = if denom.abs() > 1.0e-18 { (prev_sd / denom).clamp(0.0, 1.0) } else { 0.0 };
+                    debug_assert!(next_len < N, "StackPoly vertex capacity exceeded");
                     if next_len < N {
                         next[next_len] = prev + (curr - prev) * t;
                         next_len += 1;
                     }
                 }
+                debug_assert!(next_len < N, "StackPoly vertex capacity exceeded");
                 if next_len < N {
                     next[next_len] = curr;
                     next_len += 1;
@@ -749,6 +751,7 @@ impl<const N: usize> StackPoly<N> {
             } else if prev_sd >= -eps {
                 let denom = prev_sd - curr_sd;
                 let t = if denom.abs() > 1.0e-18 { (prev_sd / denom).clamp(0.0, 1.0) } else { 0.0 };
+                debug_assert!(next_len < N, "StackPoly vertex capacity exceeded");
                 if next_len < N {
                     next[next_len] = prev + (curr - prev) * t;
                     next_len += 1;
@@ -882,7 +885,13 @@ struct CoarseCellAccum {
 }
 
 type CoarseSolidBox = ([i32; 3], [i32; 3], [f32; 4], u32);
-type BoundsCacheKey = (usize, usize, usize, u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BoundsCacheKey {
+    surfaces_ptr: usize,
+    drawn_len: usize,
+    cubes_len: usize,
+    geom_hash: (u64, u64),
+}
 type BoundsCacheEntry = (Weak<Vec<PieceSurface>>, (Vec3, f64));
 
 /// Reusable scratch buffers for zero-per-cell-allocation meshing across all three [`PieceLod`] tiers.
@@ -1396,7 +1405,7 @@ fn build_plic_mesh_into(
                         let a = p.to_array();
                         [a[u_ax], a[v_ax]]
                     });
-                    if wall_cap_covered(&tri2d, &scratch.wall_cap_tris[s..e], 1.0, 0.85) {
+                    if wall_cap_covered(&tri2d, &scratch.wall_cap_tris[s..e], 1.0, 1.0 - 1.0e-3) {
                         culled_wall_triangles += 1;
                         continue;
                     }
@@ -1423,7 +1432,7 @@ fn build_plic_mesh_into(
 
     // Full-cube exterior faces cull against PLIC cut-cell wall cap areas (unit-cell area = 1.0).
     let (culled_cubes, kept_cube_triangles) =
-        emit_exposed_full_cubes(cubes, range, diverging, dark, 0.85, scratch);
+        emit_exposed_full_cubes(cubes, range, diverging, dark, 1.0 - 1.0e-3, scratch);
     culled_wall_triangles += culled_cubes;
 
     let (vertices, indices) = scratch.welder.take_mesh();
@@ -1490,8 +1499,10 @@ fn build_coarse_mesh_into(
             let local_centroid = if vol6.abs() > vol_eps { c_sum * (1.0 / (4.0 * vol6)) } else { Vec3::ZERO };
             let body_centroid = surf.centre + local_centroid;
             let coarse_centroid = ((body_centroid - cubes.grid.origin) * inv_coarse_pitch).to_array();
-            let lin = linear_rgba(crate::colour::of_value(value, range, diverging, dark));
-            add_sample(&mut scratch.coarse_accum, bc, fill.max(1.0e-4), lin, coarse_centroid);
+            if fill > 0.0 {
+                let lin = linear_rgba(crate::colour::of_value(value, range, diverging, dark));
+                add_sample(&mut scratch.coarse_accum, bc, fill, lin, coarse_centroid);
+            }
         }
     }
 
@@ -1829,8 +1840,28 @@ fn surfaces_content_digest(surfaces: &[PieceSurface]) -> (u64, u64) {
     h.finish()
 }
 
-fn body_hysteresis_key(cubes: &BodyCubes, label: &str) -> u64 {
+fn bounds_geometry_digest(cubes: &BodyCubes) -> (u64, u64) {
     let mut h = Digest128::new();
+    for v in cubes.grid.origin.to_array() {
+        h.f64(v);
+    }
+    h.f64(cubes.grid.pitch);
+    let drawn = cubes.pieces.as_ref().map_or(&[][..], |p| p.drawn.as_slice());
+    h.u64(drawn.len() as u64);
+    for &(idx, _) in drawn {
+        h.u64(idx as u64);
+    }
+    h.u64(cubes.cubes.len() as u64);
+    for c in &cubes.cubes {
+        h.u64((u64::from(c.key) << 32) | u64::from(c.level));
+    }
+    h.finish()
+}
+
+fn body_hysteresis_key_u128(cubes: &BodyCubes, label: &str, world_id: Option<u64>) -> u128 {
+    let mut h = Digest128::new();
+    h.u64(world_id.unwrap_or(0));
+    h.u64(u64::from(world_id.is_some()));
     h.u64(cubes.body as u64);
     h.f64(cubes.grid.pitch);
     for v in cubes.grid.origin.to_array() {
@@ -1840,7 +1871,7 @@ fn body_hysteresis_key(cubes: &BodyCubes, label: &str) -> u64 {
         h.u64(u64::from(b));
     }
     let (a, b) = h.finish();
-    a ^ b
+    (u128::from(a) << 64) | u128::from(b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1882,10 +1913,10 @@ pub struct PieceGpu {
     entries: Vec<CachedPieceMesh>,
     /// Uncached oversized meshes (> `MAX_PIECE_CACHE_BYTES`) kept only for the current frame.
     transient: Vec<CachedPieceMesh>,
-    /// Cached body-local bounding spheres keyed by `(surfaces_ptr, drawn_len, cubes_len, pitch_bits)`.
+    /// Cached body-local bounding spheres keyed by surface pointer and geometry content digest.
     bounds_cache: FastHashMap<BoundsCacheKey, BoundsCacheEntry>,
-    /// Per-body last selected [`PieceLod`] for hysteresis without threshold flicker.
-    last_lod: FastHashMap<u64, PieceLod>,
+    /// Per-(pane, body) last selected [`PieceLod`] for hysteresis without threshold flicker.
+    last_lod: FastHashMap<(u64, u128), PieceLod>,
     cached_bytes: usize,
     tick: u64,
     instance_buffer: Option<TrackedBuffer>,
@@ -1952,7 +1983,12 @@ impl PieceGpu {
             return (Vec3::ZERO, 0.0);
         };
         let ptr = Arc::as_ptr(&pieces.surfaces) as usize;
-        let bkey = (ptr, pieces.drawn.len(), cubes.cubes.len(), cubes.grid.pitch.to_bits());
+        let bkey = BoundsCacheKey {
+            surfaces_ptr: ptr,
+            drawn_len: pieces.drawn.len(),
+            cubes_len: cubes.cubes.len(),
+            geom_hash: bounds_geometry_digest(cubes),
+        };
         if let Some((weak, bounds)) = self.bounds_cache.get(&bkey)
             && weak.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, &pieces.surfaces))
         {
@@ -1964,6 +2000,23 @@ impl PieceGpu {
         let bounds = body_local_bounding_sphere(cubes);
         self.bounds_cache.insert(bkey, (Arc::downgrade(&pieces.surfaces), bounds));
         bounds
+    }
+
+    fn resolve_body_lod(
+        &mut self,
+        pane_key: u64,
+        world_id: Option<u64>,
+        cubes: &BodyCubes,
+        label: &str,
+        cell_px: f64,
+    ) -> PieceLod {
+        if self.last_lod.len() > 4096 {
+            self.last_lod.clear();
+        }
+        let h_key = (pane_key, body_hysteresis_key_u128(cubes, label, world_id));
+        let lod = select_piece_lod(self.last_lod.get(&h_key).copied(), cell_px);
+        self.last_lod.insert(h_key, lod);
+        lod
     }
 
     fn lookup_or_build(
@@ -2059,6 +2112,8 @@ impl PieceGpu {
     pub(crate) fn prepare(
         &mut self,
         gpu: &Gpu,
+        pane_key: u64,
+        world_id: Option<u64>,
         scene: &SceneSpec,
         voxels: Option<&VoxelFrame>,
         camera: &Camera,
@@ -2098,10 +2153,6 @@ impl PieceGpu {
         let mut union_hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut any_bounds = false;
 
-        if self.last_lod.len() > 4096 {
-            self.last_lod.clear();
-        }
-
         for cubes in &voxels.bodies {
             if cubes.pieces.is_none() {
                 continue;
@@ -2118,12 +2169,10 @@ impl PieceGpu {
             let bounds = self.bounds_for(cubes);
             let pose = poses.pose(cubes.body, time);
             let body_rel = cubes.at - camera.origin;
-            let center_rel = body_rel + pose.rotation.rotate(bounds.0);
+            let centre_rel = body_rel + pose.rotation.rotate(bounds.0);
             let cell_px =
-                projected_cell_px(cubes.grid.pitch, center_rel, bounds.1, camera, viewport[1], ortho);
-            let h_key = body_hysteresis_key(cubes, &body.label);
-            let lod = select_piece_lod(self.last_lod.get(&h_key).copied(), cell_px);
-            self.last_lod.insert(h_key, lod);
+                projected_cell_px(cubes.grid.pitch, centre_rel, bounds.1, camera, viewport[1], ortho);
+            let lod = self.resolve_body_lod(pane_key, world_id, cubes, &body.label, cell_px);
 
             let Some((is_transient, entry_idx)) =
                 self.lookup_or_build(gpu, cubes, lod, range, diverging, dark)
@@ -2137,8 +2186,8 @@ impl PieceGpu {
             }
 
             let r_vec = Vec3::from_array([entry.bounds.1; 3]);
-            let b_lo = center_rel - r_vec;
-            let b_hi = center_rel + r_vec;
+            let b_lo = centre_rel - r_vec;
+            let b_hi = centre_rel + r_vec;
             union_lo = Vec3::new(union_lo.x.min(b_lo.x), union_lo.y.min(b_lo.y), union_lo.z.min(b_lo.z));
             union_hi = Vec3::new(union_hi.x.max(b_hi.x), union_hi.y.max(b_hi.y), union_hi.z.max(b_hi.z));
             any_bounds = true;
@@ -2412,13 +2461,20 @@ impl PieceShadowGpu {
         &self.uniform_buf
     }
 
+    /// Total GPU bytes allocated by this piece sun shadow map and its uniform buffers.
+    #[must_use]
+    pub const fn allocated_bytes(&self) -> u64 {
+        (PIECE_SHADOW_MAP_SIZE as u64) * (PIECE_SHADOW_MAP_SIZE as u64) * 4
+            + (size_of::<PieceShadowUniform>() + size_of::<WorldUniform>()) as u64
+    }
+
     /// Updates the directional sun orthographic shadow matrix for `bounds` (`(centre, radius)` in
     /// target-relative metres) and `sun_dir`, returning bytes uploaded to the GPU.
     pub fn prepare(&mut self, gpu: &Gpu, bounds: (Vec3, f64), sun_dir: [f32; 3]) -> u64 {
         let sd = Vec3::new(f64::from(sun_dir[0]), f64::from(sun_dir[1]), f64::from(sun_dir[2]));
         let sun =
             if sd.length() > 1.0e-6 { sd.normalised() } else { Vec3::new(-0.45, -0.55, 0.70).normalised() };
-        let half_extent = (bounds.1 * 1.15 + 0.5).max(1.5);
+        let half_extent = (bounds.1 * 1.25 + 1.0).max(2.0);
         let ref_up = if sun.z.abs() < 0.99 { Vec3::Z } else { Vec3::Y };
         let right = ref_up.cross(sun).normalised();
         let up = sun.cross(right).normalised();
@@ -2436,10 +2492,10 @@ impl PieceShadowGpu {
         let proj = Mat4::orthographic(half_extent, 1.0, 0.5, 2.0 * depth_reach + 40.0);
         let sun_view_proj = (proj * view).to_f32();
 
-        let normal_bias_m = (texel_m * 1.5).max(0.005) as f32;
+        let normal_bias_m = (texel_m * 1.0).max(0.002) as f32;
         let uniform = PieceShadowUniform {
             sun_view_proj,
-            params: [1.0, normal_bias_m, 1.0 / (PIECE_SHADOW_MAP_SIZE as f32), 2.0e-4],
+            params: [1.0, normal_bias_m, 1.0 / (PIECE_SHADOW_MAP_SIZE as f32), 5.0e-5],
             sun_dir: [sun.x as f32, sun.y as f32, sun.z as f32, 0.0],
         };
         let mut uploaded = 0u64;
@@ -2845,7 +2901,7 @@ mod tests {
 
     #[test]
     fn plic_mid_lod_reduces_triangles_dramatically_vs_exact() {
-        let body = build_curved_torus_body(64, 32, 0.05);
+        let body = build_curved_torus_body(128, 64, 0.05);
         assert!(body.pieces.is_some());
 
         let exact = build_piece_local_mesh_lod(&body, PieceLod::Exact, (0.0, 1.0), false, true);
@@ -2914,5 +2970,102 @@ mod tests {
         // Rising past 0.90 returns to Plic:
         lod = select_piece_lod(Some(lod), 0.92);
         assert_eq!(lod, PieceLod::Plic);
+    }
+
+    #[test]
+    fn cross_pane_lod_hysteresis_remains_independent() {
+        let grid = Grid { origin: Vec3::ZERO, pitch: 0.5, depth: 2, cells: [4, 4, 4], supersample: 1 };
+        let s0 = PieceSurface {
+            key: morton::encode([0, 0, 0]),
+            centre: Vec3::new(0.25, 0.25, 0.25),
+            triangles: make_wedge_triangles(0.25),
+        };
+        let cubes = BodyCubes {
+            body: 0,
+            at: Vec3::ZERO,
+            grid,
+            surface: None,
+            pieces: Some(DrawnPieces { surfaces: Arc::new(vec![s0]), drawn: vec![(0, 0.5)] }),
+            cubes: Vec::new(),
+            cells: Vec::new(),
+            cut: 0,
+        };
+
+        let mut pg = PieceGpu::default();
+        let pane_close = 101;
+        let pane_far = 202;
+
+        // Pane 1 starts close (3.0 px -> Exact); Pane 2 starts mid/far (1.2 px -> Plic).
+        assert_eq!(pg.resolve_body_lod(pane_close, Some(1), &cubes, "body", 3.0), PieceLod::Exact);
+        assert_eq!(pg.resolve_body_lod(pane_far, Some(1), &cubes, "body", 1.2), PieceLod::Plic);
+
+        // Both move into the `[2.0, 2.5]` hysteresis band: neither pane corrupts the other.
+        assert_eq!(pg.resolve_body_lod(pane_close, Some(1), &cubes, "body", 2.25), PieceLod::Exact);
+        assert_eq!(pg.resolve_body_lod(pane_far, Some(1), &cubes, "body", 2.25), PieceLod::Plic);
+
+        // Pane 2 drops to Coarse and holds at 0.82 px while Pane 1 still holds Exact at 2.25 px.
+        assert_eq!(pg.resolve_body_lod(pane_far, Some(1), &cubes, "body", 0.6), PieceLod::Coarse);
+        assert_eq!(pg.resolve_body_lod(pane_far, Some(1), &cubes, "body", 0.82), PieceLod::Coarse);
+        assert_eq!(pg.resolve_body_lod(pane_close, Some(1), &cubes, "body", 2.25), PieceLod::Exact);
+
+        // Distinct world IDs on the same pane are also tracked independently.
+        assert_eq!(pg.resolve_body_lod(pane_close, Some(2), &cubes, "body", 1.2), PieceLod::Plic);
+        assert_eq!(pg.resolve_body_lod(pane_close, Some(1), &cubes, "body", 2.25), PieceLod::Exact);
+    }
+
+    #[test]
+    fn bounds_for_invalidates_on_same_length_edit() {
+        let grid = Grid { origin: Vec3::ZERO, pitch: 1.0, depth: 2, cells: [4, 4, 4], supersample: 1 };
+        let s0 = PieceSurface {
+            key: morton::encode([0, 0, 0]),
+            centre: Vec3::new(0.5, 0.5, 0.5),
+            triangles: make_wedge_triangles(0.5),
+        };
+        let s1 = PieceSurface {
+            key: morton::encode([3, 3, 3]),
+            centre: Vec3::new(3.5, 3.5, 3.5),
+            triangles: make_wedge_triangles(0.5),
+        };
+        let surfaces = Arc::new(vec![s0, s1]);
+        let cubes_a = BodyCubes {
+            body: 0,
+            at: Vec3::ZERO,
+            grid,
+            surface: None,
+            pieces: Some(DrawnPieces { surfaces: Arc::clone(&surfaces), drawn: vec![(0, 0.5)] }),
+            cubes: vec![Cube {
+                centre: Vec3::new(0.5, 0.5, 0.5),
+                side: 1.0,
+                value: 1.0,
+                key: morton::encode([0, 0, 0]),
+                level: 0,
+                colour: None,
+                glow: 0,
+            }],
+            cells: Vec::new(),
+            cut: 0,
+        };
+        let cubes_b = BodyCubes {
+            pieces: Some(DrawnPieces { surfaces: Arc::clone(&surfaces), drawn: vec![(1, 0.5)] }),
+            cubes: vec![Cube {
+                centre: Vec3::new(3.5, 3.5, 3.5),
+                side: 1.0,
+                value: 1.0,
+                key: morton::encode([3, 3, 3]),
+                level: 0,
+                colour: None,
+                glow: 0,
+            }],
+            ..cubes_a.clone()
+        };
+
+        let mut pg = PieceGpu::default();
+        let ba = pg.bounds_for(&cubes_a);
+        let bb = pg.bounds_for(&cubes_b);
+        assert!((ba.0 - Vec3::new(0.5, 0.5, 0.5)).length() < 1.0e-6);
+        assert!(
+            (bb.0 - Vec3::new(3.5, 3.5, 3.5)).length() < 1.0e-6,
+            "same-length edit must invalidate bounds_cache, got {bb:?}"
+        );
     }
 }
