@@ -7,10 +7,10 @@
 
 use std::sync::Arc;
 
-use cav_core::forward::{Mass, Reader, Source};
+use cav_core::forward::{Audited, Mass, PHASE_TOLERANCE, Reader, Source};
 use cav_core::sway::{
     DEFAULT_MERGE_HYSTERESIS_RATIO, DEFAULT_POPULATION_TOLERANCE_RAD, SwayMergeRung, SwayRung, SwaySample,
-    bound_projected, bound_samples, classify_sway, select_sway_merge_rung_with_band,
+    bound_projected, bound_samples, classify_sway, norm2, select_sway_merge_rung_with_band,
 };
 use cav_core::time::Time;
 use cav_core::voxel::VoxTree;
@@ -21,7 +21,6 @@ use crate::Poses;
 use crate::materials::{MaterialSpec, SwayKind, SwayRuleSpec};
 use crate::rig::{CompiledRig, Gait, RigSpec};
 use crate::vehicle::far::{FarSource, READOUT};
-use crate::world::walk::{LedgerSource, Rule};
 
 /// Unread visual-only sway ledger line for one tower (`TASK-S6-35`, `docs/research/sway.md` §1).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -214,23 +213,6 @@ pub fn promote_rig<R: std::borrow::Borrow<Reader>>(
     Ok(promote_rig_with(rig, &compiled, &masses, body_pose, readers, towers))
 }
 
-#[inline]
-fn norm2(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return f64::NAN;
-    }
-    let (a, b) = (a.abs(), b.abs());
-    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    if hi == 0.0 {
-        0.0
-    } else if !hi.is_finite() {
-        f64::INFINITY
-    } else {
-        let r = lo / hi;
-        hi * (1.0 + r * r).sqrt()
-    }
-}
-
 /// Conservative per-leaf radial-vertical displacement upper bound `|U_{rz}|` matching
 /// `crates/cav-render/src/sway.wgsl` across all five [`SwayKind`] displacement rules, metres.
 fn visual_material_ur_uz_bound(rule: &SwayRuleSpec, c_d: f64, c_v: f64, wind_speed_mps: f64) -> f64 {
@@ -339,6 +321,27 @@ pub fn visual_material_sway_bound(
     bound_projected(reader, tower, &samples)
 }
 
+struct MinDistanceLedgerSource<'a> {
+    nodes: &'a [Summary],
+    shift: f64,
+}
+
+impl Source for MinDistanceLedgerSource<'_> {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _time: Time) -> [f64; 2] {
+        heights.map(|height| {
+            let (z0, z1) = (tower.z + height + lower.min(upper), (upper - lower).abs());
+            let base = Vec3::new(tower.x, tower.y, z0);
+            self.nodes
+                .iter()
+                .map(|n| {
+                    let r_min = crate::world::to_segment(n.centre, base, z1) - self.shift;
+                    if !r_min.is_finite() || r_min <= 0.0 { f64::INFINITY } else { n.bound(r_min, z1) }
+                })
+                .sum()
+        })
+    }
+}
+
 /// Per-tower far-merge plan and exact second-moment ledger breakdown for a swaying rig
 /// (`TASK-S6-36`, `docs/research/sway.md` §4.6).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -440,9 +443,10 @@ impl SwayFarMergeRig {
     /// Builds a [`SwayFarMergeRig`] from an already-compiled rig and its per-bone rest [`VoxTree`]s.
     ///
     /// # Panics
-    /// When `trees.len() != rig.bones.len()`.
+    /// When `rig.bones.is_empty()` or `trees.len() != rig.bones.len()`.
     #[must_use]
     pub fn from_trees(rig: &RigSpec, compiled: Arc<CompiledRig>, trees: &[VoxTree]) -> Self {
+        assert!(!rig.bones.is_empty(), "swaying rig must have at least one bone");
         assert_eq!(trees.len(), rig.bones.len(), "one VoxTree per bone");
         let n = rig.bones.len();
         let mut bone_masses = Vec::with_capacity(n);
@@ -581,27 +585,26 @@ impl SwayFarMergeRig {
         let mut placed_rest = self.rest_summary.turned(body_pose.rotation);
         placed_rest.centre = body_pose.apply(self.rest_com_body);
 
-        let mut shifted_l1 = placed_rest.shifted(placed_rest.centre + Vec3::new(max_cm_shift, 0.0, 0.0));
-        shifted_l1.centre = placed_rest.centre;
-        let b1 = reader.read(tower, &LedgerSource { nodes: &[shifted_l1], rule: Rule::Multipole }, READOUT);
-        let mut mp_l1 = b1.lower.abs() + b1.upper.abs();
-
-        let b2 = reader.read(tower, &LedgerSource { nodes: &[placed_rest], rule: Rule::Multipole }, READOUT);
-        let mut mp_l2 = b2.lower.abs() + b2.upper.abs();
-
+        // `RigidLean` rotates rigidly about `com_world(t)`, so its rest `absolute[l]`, `reach`,
+        // and cut internal residuals (`a4`, `a5`) about `com_world(t)` are rotation-invariant,
+        // while `com_world(t)` can approach the tower segment to `r_min = d_rest - max_cm_shift`.
+        let mut nodes = Vec::with_capacity(2);
+        nodes.push(placed_rest);
         if self.cut_internal_a4 > 0.0 || self.cut_internal_a5 > 0.0 {
             let mut cut_s = Summary::empty(placed_rest.centre);
             cut_s.kept = 3;
             cut_s.absolute[0] = 1.0;
             cut_s.absolute[4] = self.cut_internal_a4;
             cut_s.absolute[5] = self.cut_internal_a5;
-            cut_s.reach = shifted_l1.reach;
-            let cb1 = reader.read(tower, &LedgerSource { nodes: &[cut_s], rule: Rule::Multipole }, READOUT);
-            mp_l1 += cb1.lower.abs() + cb1.upper.abs();
             cut_s.reach = placed_rest.reach;
-            let cb2 = reader.read(tower, &LedgerSource { nodes: &[cut_s], rule: Rule::Multipole }, READOUT);
-            mp_l2 += cb2.lower.abs() + cb2.upper.abs();
+            nodes.push(cut_s);
         }
+
+        let b1 = reader.read(tower, &MinDistanceLedgerSource { nodes: &nodes, shift: max_cm_shift }, READOUT);
+        let mp_l1 = b1.lower.abs() + b1.upper.abs();
+
+        let b2 = reader.read(tower, &MinDistanceLedgerSource { nodes: &nodes, shift: 0.0 }, READOUT);
+        let mp_l2 = b2.lower.abs() + b2.upper.abs();
 
         let ledger_rigid_lean = sm_l1 + mp_l1;
         let ledger_point_mass = sm_l2 + mp_l2;
@@ -725,18 +728,13 @@ impl FarMergeSwaySource {
         self
     }
 
-    /// Precomputes the time-independent static higher-order rest reading (`l = 2..=kept`) for a
-    /// static body with infinite lifetime (`exists == (Time::MIN, Time::MAX)`) under
+    /// Precomputes the time-independent static higher-order rest audited reading (`l = 2..=kept`)
+    /// for a static body with infinite lifetime (`exists == (Time::MIN, Time::MAX)`) under
     /// `MovingPointMass`.
     #[must_use]
-    pub fn static_rest_higher_reading(
-        &self,
-        reader: &Reader,
-        tower: Vec3,
-        body_pose: Pose,
-    ) -> cav_core::forward::Reading {
+    pub fn static_rest_higher_reading(&self, reader: &Reader, tower: Vec3, body_pose: Pose) -> Audited {
         let higher = self.rig.placed_rest_higher(body_pose);
-        reader.read(tower, &FarSource(higher), READOUT)
+        reader.read_to(tower, &FarSource(higher), READOUT, PHASE_TOLERANCE)
     }
 }
 
@@ -801,5 +799,70 @@ impl Source for FarMergeSwaySource {
                 out.push(b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cav_core::forward::{Instrument, Reader};
+    use cav_core::voxel::summary::Summary;
+    use cav_core::{Pose, Vec3};
+
+    use super::MinDistanceLedgerSource;
+    use crate::rig::{SwayWindProfile, SwayWindSpec, TreeRigSpec};
+    use crate::vehicle::far::READOUT;
+
+    #[test]
+    fn far_merge_ledgers_propagates_nan_on_non_finite_inputs() {
+        let mut spec = TreeRigSpec::sway_oak();
+        spec.wind = Some(SwayWindSpec {
+            seed: 2_026_036,
+            direction: [1.0, 0.0],
+            ground_z: 0.0,
+            reference_height: 10.0,
+            u_star: 2.0,
+            profile: SwayWindProfile::LogLaw { roughness_length: 0.12, displacement: 0.0 },
+            gust_harmonics: 4,
+            min_frequency: 0.25,
+            max_frequency: 1.0,
+            lateral_scale: 0.0,
+            lateral_spread: 2.8,
+        });
+        let built = spec.generate(&[], &[[0.0, 0.0, 0.0]]).unwrap();
+        let compiled = built.rig.compiled().unwrap();
+        let n = built.rig.bones.len();
+        let masses = vec![10.0; n];
+        let coms = vec![Vec3::ZERO; n];
+        let tensors = vec![1.0; n];
+        let reader = Reader::new(Instrument::aion10());
+
+        let mut bad_com = coms.clone();
+        bad_com[0] = Vec3::new(f64::NAN, 0.0, 0.0);
+        let (l1, l2, sh) = compiled.sway_far_merge_ledgers(
+            &masses,
+            &bad_com,
+            &tensors,
+            Pose::at(Vec3::ZERO),
+            Vec3::ZERO,
+            &reader,
+        );
+        assert!(l1.is_nan() && l2.is_nan() && sh.is_nan());
+
+        let mut bad_tensor = tensors;
+        bad_tensor[0] = f64::NAN;
+        let (l1, l2, sh) = compiled.sway_far_merge_ledgers(
+            &masses,
+            &coms,
+            &bad_tensor,
+            Pose::at(Vec3::ZERO),
+            Vec3::ZERO,
+            &reader,
+        );
+        assert!(l1.is_nan() && l2.is_nan() && sh.is_nan());
+
+        let s = Summary::of_cubes(Vec3::new(20.0, 0.0, 0.0), [(Vec3::ZERO, 100.0, 1.0)]);
+        let inf_read =
+            reader.read(Vec3::ZERO, &MinDistanceLedgerSource { nodes: &[s], shift: 25.0 }, READOUT);
+        assert!(inf_read.lower.is_infinite() || inf_read.upper.is_infinite());
     }
 }

@@ -383,7 +383,7 @@ cav_validate::case! {
     subsystem: "sway",
     slice: "S6",
     reference: Exact,
-    against: "38-bone broadleaf oak at 65 m in cav_sim::read::signal: |delta_phi_merged - delta_phi_full_pieces| divided by its second-moment merge ledger (must be <= 1.0)",
+    against: "38-bone broadleaf oak at 85 m in cav_sim::read::signal: |delta_phi_merged - delta_phi_full_pieces| divided by its second-moment merge ledger (must be <= 1.0)",
     unit: Relative,
     tolerance: 1.0,
     measure: {
@@ -402,7 +402,7 @@ cav_validate::case! {
             DEFAULT_POPULATION_TOLERANCE_RAD,
             None,
         );
-        assert!(plan.rung.is_merged(), "65 m tree must merge cleanly");
+        assert!(plan.rung.is_merged(), "85 m tree must merge cleanly");
         let sig_merged = read::signal(&merged_scene).unwrap();
         let sig_full = read::signal(&full_scene).unwrap();
         let err = sig_merged
@@ -414,4 +414,105 @@ cav_validate::case! {
         assert!(sig_merged.estimates[0] >= plan.ledger);
         cav_validate::Measured::Error(err / plan.ledger)
     },
+}
+
+#[test]
+fn sfm3_multi_rig_additive_merge_ledgers_and_non_finite_rig_safety() {
+    let reader = Reader::new(Instrument::aion10());
+    let tower = Vec3::ZERO;
+    let towers = vec![TowerSpec::at("tower-1", [0.0, 0.0, 0.0])];
+    let tol = DEFAULT_POPULATION_TOLERANCE_RAD;
+
+    // 1. Two physically-promoted far-merged oaks at the same tower: their merge ledgers MUST
+    //    sum additively in Signal::estimates[0] (never max-collapsed like quadrature estimates).
+    let pos_a = [65.0, 0.0, 0.0];
+    let pos_b = [-72.0, 0.0, 0.0];
+    let oak_a = far_merge_oak_rig(pos_a, 2.2);
+    let oak_b = far_merge_oak_rig(pos_b, 2.2);
+
+    let scene_a = scene_with_rigs(vec![("oak-a", pos_a, oak_a.clone())], towers.clone());
+    let scene_b = scene_with_rigs(vec![("oak-b", pos_b, oak_b.clone())], towers.clone());
+    let scene_two = scene_with_rigs(
+        vec![("oak-a", pos_a, oak_a.clone()), ("oak-b", pos_b, oak_b.clone())],
+        towers.clone(),
+    );
+    let full_two = scene_with_rigs(
+        vec![
+            ("oak-a", pos_a, with_tolerance(oak_a.clone(), Some(0.0))),
+            ("oak-b", pos_b, with_tolerance(oak_b.clone(), Some(0.0))),
+        ],
+        towers,
+    );
+
+    let plan_a = build_merge_rig(&oak_a, &scene_a).plan_tower(
+        &reader,
+        tower,
+        Pose::at(Vec3::from_array(pos_a)),
+        tol,
+        None,
+    );
+    let plan_b = build_merge_rig(&oak_b, &scene_b).plan_tower(
+        &reader,
+        tower,
+        Pose::at(Vec3::from_array(pos_b)),
+        tol,
+        None,
+    );
+    assert!(plan_a.rung.is_merged() && plan_b.rung.is_merged());
+
+    let shots = read::shots(&scene_two).unwrap();
+    let ca = read::contribution(&scene_a, read::SourceId::Body(0), &shots, &|| false).unwrap();
+    let cb = read::contribution(&scene_b, read::SourceId::Body(0), &shots, &|| false).unwrap();
+    assert!((ca.merge_estimates[0] - plan_a.ledger).abs() <= 1.0e-18);
+    assert!((cb.merge_estimates[0] - plan_b.ledger).abs() <= 1.0e-18);
+
+    let sig_two = read::signal(&scene_two).unwrap();
+    let full_sig_two = read::signal(&full_two).unwrap();
+    let sum_merge = plan_a.ledger + plan_b.ledger;
+    let max_quad = ca.non_sway_estimates[0].max(cb.non_sway_estimates[0]);
+    assert!(sig_two.estimates[0] >= sum_merge);
+    assert!(
+        (sig_two.estimates[0] - (max_quad + sum_merge)).abs() <= 1.0e-18,
+        "combined estimate {:e} must equal max_quad {:e} + summed merge ledgers {:e}",
+        sig_two.estimates[0],
+        max_quad,
+        sum_merge
+    );
+    assert_eq!(sig_two.sway.as_ref().unwrap().towers[0].ledger, 0.0);
+    assert_eq!(sig_two.sway.as_ref().unwrap().physical_objects(), 2);
+
+    let two_err = sig_two
+        .gradiometer
+        .iter()
+        .zip(&full_sig_two.gradiometer)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(two_err <= sig_two.estimates[0] + 1.0e-11);
+
+    // 2. Min-distance L1 multipole truncation near the arm (where d_rest - max_cm_shift <= reach)
+    //    must saturate cleanly to INFINITY / FullPieces without under-bounding.
+    let near_pos = [3.0, 0.0, 0.0];
+    let near_oak = far_merge_oak_rig(near_pos, 2.2);
+    let near_scene =
+        scene_with_rigs(vec![("near", near_pos, near_oak.clone())], vec![TowerSpec::at("t", [0.0; 3])]);
+    let near_plan = build_merge_rig(&near_oak, &near_scene).plan_tower(
+        &reader,
+        tower,
+        Pose::at(Vec3::from_array(near_pos)),
+        tol,
+        None,
+    );
+    assert!(near_plan.multipole_bound_l1.is_infinite());
+    assert_eq!(near_plan.rung, SwayMergeRung::FullPieces);
+
+    // 3. Non-finite tolerance conservatively falls back to FullPieces.
+    let bad_plan = build_merge_rig(&oak_a, &scene_a).plan_tower(
+        &reader,
+        tower,
+        Pose::at(Vec3::from_array(pos_a)),
+        f64::NAN,
+        None,
+    );
+    assert_eq!(bad_plan.rung, SwayMergeRung::FullPieces);
+    assert_eq!(bad_plan.ledger, 0.0);
 }

@@ -133,13 +133,17 @@ pub struct HarmonicSwaySample {
     pub im: Vec3,
 }
 
+/// Returns `true` when all three coordinates of `v` are finite.
 #[inline]
-fn finite_vec3(v: Vec3) -> bool {
+#[must_use]
+pub fn finite_vec3(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+/// Overflow-safe Euclidean norm `sqrt(a² + b²)` propagating `NaN` and `+∞` cleanly.
 #[inline]
-fn norm2(a: f64, b: f64) -> f64 {
+#[must_use]
+pub fn norm2(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
     }
@@ -530,7 +534,7 @@ pub fn select_sway_merge_rung_with_band(
     }
     let tau_refine = tolerance_rad;
     let tau_coarsen = tolerance_rad * coarsen_factor.min(1.0);
-    let ok = |ledger: f64, limit: f64| ledger.is_finite() && ledger <= limit;
+    let ok = |ledger: f64, limit: f64| ledger.is_finite() && ledger >= 0.0 && ledger <= limit;
     match previous {
         None => {
             if ok(ledger_point_mass, tau_refine) {
@@ -948,6 +952,22 @@ pub fn second_moment_ledger_pieces(
     TowerMergeKernel::new(reader, tower, centre, &positions).evaluate(pieces)
 }
 
+fn check_harmonic_inputs(full: &[HarmonicSwaySample], mass: f64) -> Option<f64> {
+    let all_zero_finite = full
+        .iter()
+        .all(|s| s.mass_kg == 0.0 && finite_vec3(s.position) && finite_vec3(s.re) && finite_vec3(s.im));
+    if all_zero_finite {
+        return Some(0.0);
+    }
+    let all_finite = full
+        .iter()
+        .all(|s| s.mass_kg.is_finite() && finite_vec3(s.position) && finite_vec3(s.re) && finite_vec3(s.im));
+    if !all_finite || !mass.is_finite() || mass <= 0.0 {
+        return Some(f64::NAN);
+    }
+    None
+}
+
 /// Exact second-moment ledger (radians) for merging `full` into rigid-lean pieces `lean` (`L1`).
 #[must_use]
 pub fn second_moment_ledger_rigid_lean_harmonic(
@@ -960,11 +980,13 @@ pub fn second_moment_ledger_rigid_lean_harmonic(
         return f64::NAN;
     }
     let (mass, cm, _, _) = centre_of_mass_harmonic(full);
-    if !mass.is_finite() {
-        return f64::NAN;
+    if let Some(early) = check_harmonic_inputs(full, mass) {
+        return early;
     }
-    if mass == 0.0 {
-        return 0.0;
+    if lean.iter().any(|s| {
+        !s.mass_kg.is_finite() || !finite_vec3(s.position) || !finite_vec3(s.re) || !finite_vec3(s.im)
+    }) {
+        return f64::NAN;
     }
     let pieces: Vec<MergeResidualPiece> = full
         .iter()
@@ -991,11 +1013,8 @@ pub fn second_moment_ledger_rigid_lean_harmonic(
 #[must_use]
 pub fn second_moment_ledger_point_harmonic(reader: &Reader, tower: Vec3, full: &[HarmonicSwaySample]) -> f64 {
     let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(full);
-    if !mass.is_finite() {
-        return f64::NAN;
-    }
-    if mass == 0.0 {
-        return 0.0;
+    if let Some(early) = check_harmonic_inputs(full, mass) {
+        return early;
     }
     let pieces: Vec<MergeResidualPiece> = full
         .iter()
@@ -1022,11 +1041,8 @@ pub fn first_moment_ledger_point_harmonic_control(
     full: &[HarmonicSwaySample],
 ) -> f64 {
     let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(full);
-    if !mass.is_finite() {
-        return f64::NAN;
-    }
-    if mass == 0.0 {
-        return 0.0;
+    if let Some(early) = check_harmonic_inputs(full, mass) {
+        return early;
     }
     let nodes = flight_nodes(reader);
     let ins = reader.instrument();
@@ -1657,15 +1673,38 @@ mod tests {
         let err_l2_15 = norm2(h_full_15[0] - h_l2_15[0], h_full_15[1] - h_l2_15[1]);
         assert!(err_l1_15 > tol && err_l2_15 > tol, "control: forced merge at 15 m must fail 1e-6 tol");
 
-        // 4. Non-finite inputs and source-ban check.
+        // 4. Negative, non-finite, zero-sum signed mass inputs, and source-ban check.
         assert_eq!(
             select_sway_merge_rung(Some(SwayMergeRung::MovingPointMass), 0.0, f64::NAN, tol),
             SwayMergeRung::RigidLean
         );
         assert_eq!(
+            select_sway_merge_rung(Some(SwayMergeRung::MovingPointMass), -1.0, -1.0, tol),
+            SwayMergeRung::FullPieces
+        );
+        assert_eq!(
             select_sway_merge_rung(Some(SwayMergeRung::MovingPointMass), f64::NAN, f64::NAN, tol),
             SwayMergeRung::FullPieces
         );
+        let signed_zero = [
+            HarmonicSwaySample {
+                position: Vec3::new(20.0, 0.0, 2.0),
+                mass_kg: 100.0,
+                re: Vec3::X * 0.1,
+                im: Vec3::ZERO,
+            },
+            HarmonicSwaySample {
+                position: Vec3::new(20.0, 0.0, 4.0),
+                mass_kg: -100.0,
+                re: Vec3::X * 0.2,
+                im: Vec3::ZERO,
+            },
+        ];
+        assert!(second_moment_ledger_point_harmonic(&reader, ORIGIN, &signed_zero).is_nan());
+        assert!(
+            second_moment_ledger_rigid_lean_harmonic(&reader, ORIGIN, &signed_zero, &signed_zero).is_nan()
+        );
+        assert!(first_moment_ledger_point_harmonic_control(&reader, ORIGIN, &signed_zero).is_nan());
         assert!(crate::recipe::banned_calls(include_str!("sway.rs")).is_empty());
     }
 

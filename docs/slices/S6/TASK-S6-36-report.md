@@ -26,12 +26,12 @@ Branch `task/TASK-S6-36`. Brief: `plan/tasks.yaml` `TASK-S6-36`; `docs/research/
 ### 2.1 Implementation summary
 
 - **Core second-moment far-merge ladder & hysteresis (`crates/cav-core/src/sway.rs`):**
-  - Added `DEFAULT_MERGE_HYSTERESIS_RATIO` (`0.25`), `SwayMergeRung` (`FullPieces < RigidLean < MovingPointMass`, with `is_merged()`), `select_sway_merge_rung`, and `select_sway_merge_rung_with_band` implementing `lod-transitions` §10 hysteresis (`τ_refine = tolerance`, `τ_coarsen = tolerance * coarsen_factor`).
-  - Added `MergeResidualPiece`, `TowerMergeKernel` (precomputing exact 4-point gradiometer flight gradients `D_n` and Hessians `H_n` once per tower), `centre_of_mass_harmonic`, `rigid_lean_harmonics`, `second_moment_ledger_pieces`, `second_moment_ledger_rigid_lean_harmonic`, `second_moment_ledger_point_harmonic`, and `first_moment_ledger_point_harmonic_control`. All arithmetic uses portable `+ - * / .sqrt()` operations only (`banned_calls`-clean).
-- **Sim far-merge planner, source & `cav-sim::read` wiring (`crates/cav-sim/src/{sway_ledger.rs, rig/sway.rs, rig.rs, read.rs, lib.rs}`):**
-  - Added `CompiledSway::far_merge_ledgers` and `CompiledRig::sway_far_merge_ledgers` summing the second-moment residual ledger (centroid shift + finite-bone rotation tensor residual `√2 ‖S_i‖_F |δθ_i|`) across the steady mean lean and all `u`/`v` gust harmonics.
-  - Added `SwayTowerMergePlan`, `SwayFarMergeRig` (building `kept = 5` rest `Summary` moments + cut/graded internal order-`4..5` bounds via `summary_from_vox_tree`), and `FarMergeSwaySource` (evaluating `RigidLean` via one rotated `Summary` tracking `c(t)` or `MovingPointMass` via one moving `Mass::point` at `c(t)` plus static rest higher moments `l = 2..=5`, with `with_fixed_centre_control`).
-  - Wired `Shaped::SwayMerged(Box<SwayRigTowers>)` and `TowerSwayRead::{Full, Merged}` into `crates/cav-sim/src/read.rs`: per-tower rung selection against the rig's tolerance, O(1) per-shot flight reads when merged, exact addition of `plan.ledger` into `Audited::estimate` (`Signal::estimates[at]`), `TowerSwayLedger::ledger == 0.0` preserved for `SwayRung::Physical`, and bit-identical near (`FullPieces`), `SwayRung::Visual`, and zero-sway paths.
+  - Added `DEFAULT_MERGE_HYSTERESIS_RATIO` (`0.25`), `SwayMergeRung` (`FullPieces < RigidLean < MovingPointMass`, with `is_merged()`), `select_sway_merge_rung`, and `select_sway_merge_rung_with_band` implementing `lod-transitions` §10 hysteresis (`τ_refine = tolerance`, `τ_coarsen = tolerance * coarsen_factor`, rejecting negative/non-finite ledgers).
+  - Exposed `finite_vec3` and `norm2` (overflow- and `NaN`-safe), and added `MergeResidualPiece`, `TowerMergeKernel` (precomputing exact 4-point gradiometer flight gradients `D_n` and Hessians `H_n` once per tower), `centre_of_mass_harmonic`, `rigid_lean_harmonics`, `second_moment_ledger_pieces`, `second_moment_ledger_rigid_lean_harmonic`, `second_moment_ledger_point_harmonic`, and `first_moment_ledger_point_harmonic_control` (propagating `NaN` on non-finite or non-positive/zero-sum net mass). All arithmetic uses portable `+ - * / .sqrt()` operations only (`banned_calls`-clean).
+- **Sim far-merge planner, source & `cav-sim::read` wiring (`crates/cav-sim/src/{sway_ledger.rs, rig/sway.rs, rig.rs, read.rs, lib.rs}`, `crates/cav-engine/src/forward/wire.rs`):**
+  - Added `CompiledSway::far_merge_ledgers` and `CompiledRig::sway_far_merge_ledgers` reusing `cav_core::sway::{finite_vec3, norm2}` and summing the second-moment residual ledger (centroid shift + finite-bone rotation tensor residual `√2 ‖S_i‖_F |δθ_i|`) across the steady mean lean and all `u`/`v` gust harmonics.
+  - Added `SwayTowerMergePlan`, `SwayFarMergeRig` (building `kept = 5` rest `Summary` moments + cut/graded internal order-`4..5` bounds via `summary_from_vox_tree`, with `MinDistanceLedgerSource` evaluating `RigidLean`'s invariant rotated `Summary` and cut bounds directly at `r_min = to_segment(centre) - max_cm_shift`, returning `INFINITY` if `r_min <= 0`), and `FarMergeSwaySource` (`RigidLean` via one rotated `Summary` tracking `c(t)`, `MovingPointMass` via one moving `Mass::point` at `c(t)` plus audited `read_to` static rest higher moments `l = 2..=5`, with `with_fixed_centre_control`).
+  - Wired `Shaped::SwayMerged(Box<SwayRigTowers>)`, `TowerSwayRead::{Full, Merged}`, `Contribution::merge_estimates`, and `Signal::merge_estimates` into `crates/cav-sim/src/read.rs` and `crates/cav-engine/src/forward/wire.rs`: per-tower rung selection against the rig's tolerance, O(1) per-shot flight reads when merged, **additive** composition of multi-rig far-merge ledgers (`estimates[at] = non_sway_estimates[at] + sway[at] + merge_estimates[at]` with zero subtraction), `TowerSwayLedger::ledger == 0.0` preserved for `SwayRung::Physical`, and bit-identical near (`FullPieces`), `SwayRung::Visual`, and zero-sway paths.
 
 ### 2.2 SFM-1..4 pass & control measurements
 
@@ -56,24 +56,24 @@ Branch `task/TASK-S6-36`. Brief: `plan/tasks.yaml` `TASK-S6-36`; `docs/research/
 - **`SFM-2` (`sfm2_hysteresis_transitions_once_without_flicker_and_rejects_too_close_merge`, `sfm2_sim_rig_hysteresis_single_transition_and_determinism`):**
   - Across monotone `10..800 m` outward and inward sweeps (`coarsen_factor = 0.25`), each rung boundary transitions monotonically at most once; oscillating inside `[0.35 * tol, 0.95 * tol]` or `±10 %` inside the `MovingPointMass` entry dead band produces `0` rung switches (vs `>= 6` switches for zero-hysteresis `coarsen_factor = 1.0`). Multi-thread and repeated reads are bit-identical.
   - **Control (merge inside distance at `15 m`, `0.60 m`, `tol = 1e-6 rad`):** both `L1` (`3.906e-4 rad`) and `L2` (`1.556e-3 rad`) break `tol`.
-- **`SFM-3` (`sfm3_rig_far_merge_ladder_and_second_moment_ledger_across_distances`, `sfm3_multi_tower_per_tower_rungs_and_zero_sway_bit_identity`, `validation_sim_sway_far_merge_end_to_end`):**
+- **`SFM-3` (`sfm3_rig_far_merge_ladder_and_second_moment_ledger_across_distances`, `sfm3_multi_tower_per_tower_rungs_and_zero_sway_bit_identity`, `sfm3_multi_rig_additive_merge_ledgers_and_non_finite_rig_safety`, `far_merge_ledgers_propagates_nan_on_non_finite_inputs`, `validation_sim_sway_far_merge_end_to_end`):**
   - End-to-end 38-bone `TreeRigSpec::sway_oak` (`u_* = 2.2`, `tol = 1e-6 rad`) in `cav_sim::read::signal`:
 
 | `d` (`m`) | Selected rung | `|ΔΦ_merged - ΔΦ_full|` (`rad`) | Second-moment ledger (`rad`) | `sig_merged.estimates[0]` (`rad`) |
 |---|---|---|---|---|
 | `15.0` | `FullPieces` | `0.000e0` | `0.000e0` | `2.220e-16` |
 | `45.0` | `FullPieces` | `0.000e0` | `0.000e0` | `1.735e-17` |
-| `58.5` | `RigidLean` | `7.891e-8` | `9.063e-7` | `9.063e-7` |
+| `58.5` | `RigidLean` | `7.891e-8` | `9.005e-7` | `9.005e-7` |
 | `65.0` | `MovingPointMass` | `1.266e-8` | `5.875e-7` | `5.875e-7` |
 | `85.0` | `MovingPointMass` | `2.376e-9` | `1.146e-7` | `1.146e-7` |
 | `105.0` | `MovingPointMass` | `1.227e-9` | `3.321e-8` | `3.321e-8` |
 
   - Direct `FarMergeSwaySource` 38-bone tightness (`L1` / `L2` error vs ledger) & paired controls:
-    - `20.0 m`: `L1` `1.472e-5 <= 2.580e-3` (`175.3× > 1e-6 tol`, forced-too-close control fails); `L2` `3.766e-5 <= 2.667e-3` (`70.8× > 1e-6 tol`, forced-too-close control fails); fixed-centre `6.145e-4`.
-    - `50.0 m`: `L1` `1.907e-7 <= 2.578e-6` (`13.5×`); `L2` `4.643e-8 <= 3.173e-6` (`68.3×`); fixed-centre `1.993e-5` (`> ledger`); silent-merge control misses `sig_full.estimates[0] < 4.643e-8`.
-    - `100.0 m`: `L1` `3.453e-9 <= 3.409e-8` (`9.9×`); `L2` `1.095e-9 <= 4.406e-8` (`40.3×`); fixed-centre `1.161e-6` (`> ledger`).
-    - `200.0 m`: `L1` `4.984e-11 <= 7.382e-10` (`14.8×`); `L2` `4.937e-11 <= 9.059e-10` (`18.3×`); fixed-centre `7.320e-8` (`> ledger`).
-  - Three-tower array (`near = 12 m`, `mid = -65 m`, `far = -110 m`) selects `[FullPieces, MovingPointMass, MovingPointMass]`, keeps the near tower bit-identical to `tolerance = 0`, bounds every tower in `estimates[at]`, preserves `TowerSwayLedger::ledger == 0.0`, and keeps `dev::point` (`sway == None`) untouched.
+    - `20.0 m`: `L1` `1.472e-5 <= 2.549e-3` (`173.2× > 1e-6 tol`, forced-too-close control fails); `L2` `3.766e-5 <= 2.667e-3` (`70.8× > 1e-6 tol`, forced-too-close control fails); fixed-centre `6.145e-4`.
+    - `50.0 m`: `L1` `1.907e-7 <= 2.557e-6` (`13.4×`); `L2` `4.643e-8 <= 3.173e-6` (`68.3×`); fixed-centre `1.993e-5` (`> ledger`); silent-merge control misses `sig_full.estimates[0] < 4.643e-8`.
+    - `100.0 m`: `L1` `3.453e-9 <= 3.401e-8` (`9.8×`); `L2` `1.095e-9 <= 4.406e-8` (`40.3×`); fixed-centre `1.161e-6` (`> ledger`).
+    - `200.0 m`: `L1` `4.984e-11 <= 7.379e-10` (`14.8×`); `L2` `4.937e-11 <= 9.059e-10` (`18.3×`); fixed-centre `7.320e-8` (`> ledger`).
+  - Three-tower array (`near = 12 m`, `mid = -65 m`, `far = -110 m`) selects `[FullPieces, MovingPointMass, MovingPointMass]`, keeps the near tower bit-identical to `tolerance = 0`, bounds every tower in `estimates[at]`, preserves `TowerSwayLedger::ledger == 0.0`, and keeps `dev::point` (`sway == None`) untouched. Two physically-promoted far-merged oaks at the same tower sum their merge ledgers additively in `Signal::estimates[0]` (`max_quad + plan_a.ledger + plan_b.ledger`), while keeping `TowerSwayLedger::ledger == 0.0`.
 - **`SFM-4` Verification & Floors:**
-  - Branched off `origin/main` (`ea9a5983`, `quick 2324`); `+7` new quick tests (`cav-core` `+3`, `cav-sim` `+4`), raising `xtask/floors.txt` to `quick 2331`.
-  - Final checks run after all edits: `cargo fmt --all -- --check`, `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`, `cargo clippy --workspace --all-targets -- -D warnings`, and nextest runs on `cav-core`, `cav-sim`, `cav-engine`, `cav-app --lib`, and `xtask` all pass cleanly.
+  - Merged `origin/main` (`998ff53f`, `quick 2330`); `+9` new quick tests (`cav-core` `+3`, `cav-sim::sway_ledger` `+1`, `cav-sim::sway_far_merge` `+5`), raising `xtask/floors.txt` to `quick 2339`.
+  - Final checks run after all edits: `cargo fmt --all -- --check`, `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`, `cargo clippy --workspace --all-targets -- -D warnings`, and nextest runs on `cav-core`, `cav-sim`, `cav-engine` (including `--test forward`), `cav-app --lib`, and `xtask` all pass cleanly.

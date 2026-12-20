@@ -735,10 +735,15 @@ pub struct Contribution {
     /// The same for each tower on its own, radians, in the towers' order (includes any unread
     /// visual-sway ledger bound for this source).
     pub estimates: Vec<f64>,
-    /// Per-tower non-sway quadrature/world error estimate before adding `sway` (`estimates[at] =
-    /// non_sway_estimates[at] + sway[at]`), so [`Signal::add_in`] combines sources without
-    /// floating-point subtraction.
+    /// Per-tower non-sway quadrature/world error estimate before adding `sway` or
+    /// `merge_estimates` (`estimates[at] = non_sway_estimates[at] + sway[at] +
+    /// merge_estimates[at]`), so [`Signal::add_in`] combines sources without floating-point
+    /// subtraction.
     pub non_sway_estimates: Vec<f64>,
+    /// Per-tower physical sway far-merge second-moment ledger (`TASK-S6-36`), radians: summed
+    /// additively across far-merged swaying rigs in [`Signal::add_in`] while keeping
+    /// [`TowerSwayLedger::ledger`] at `0.0` for `SwayRung::Physical`.
+    pub merge_estimates: Vec<f64>,
     /// Whether every shot's read settled to the tolerance and read all of the source's matter.
     /// When false, `estimate` is not a bound on the error: it is how far the worst read was from
     /// settling, or (with [`Self::truncated`]) the quadrature's error on part of the matter only.
@@ -782,7 +787,8 @@ impl Contribution {
             + self.upper.capacity()
             + self.gradiometer.capacity()
             + self.estimates.capacity()
-            + self.non_sway_estimates.capacity())
+            + self.non_sway_estimates.capacity()
+            + self.merge_estimates.capacity())
             * size_of::<f64>()
             + world_bytes
             + sway_bytes
@@ -1129,6 +1135,7 @@ fn contribution_with(
         estimate: 0.0,
         estimates: vec![0.0; towers.len()],
         non_sway_estimates: vec![0.0; towers.len()],
+        merge_estimates: vec![0.0; towers.len()],
         settled: true,
         truncated: None,
         world: None,
@@ -1417,17 +1424,32 @@ fn contribution_with(
                     ));
                 }
             }
-            if let Some(sway) = sway_ledger {
-                for (at, est) in out.estimates.iter_mut().enumerate() {
-                    if let Some(t) = sway.towers.get(at)
-                        && t.ledger > 0.0
-                    {
-                        *est += t.ledger;
-                        out.estimate = out.estimate.max(*est);
+            if let Some(voxels) = &voxels {
+                for (at, slot) in out.merge_estimates.iter_mut().enumerate() {
+                    let merge = voxels.merge_ledger(at);
+                    if merge.is_nan() {
+                        *slot = f64::INFINITY;
+                        out.settled = false;
+                    } else if merge > 0.0 {
+                        *slot = merge;
+                        if !merge.is_finite() {
+                            out.settled = false;
+                        }
                     }
                 }
-                out.sway = Some(sway);
             }
+            for (at, est) in out.estimates.iter_mut().enumerate() {
+                let sway_est = sway_ledger.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
+                let merge_est = out.merge_estimates[at];
+                if sway_est > 0.0 {
+                    *est += sway_est;
+                }
+                if merge_est > 0.0 {
+                    *est += merge_est;
+                }
+                out.estimate = out.estimate.max(*est);
+            }
+            out.sway = sway_ledger;
         }
     }
     Some(out)
@@ -1567,7 +1589,7 @@ enum TowerSwayRead {
     },
     Merged {
         source: crate::sway_ledger::FarMergeSwaySource,
-        static_higher: Option<cav_core::forward::Reading>,
+        static_higher: Option<cav_core::forward::Audited>,
         merge_ledger: f64,
         max_nodes: u64,
     },
@@ -1596,6 +1618,16 @@ fn read_rigged(
 type StillReadings = Vec<(Vec<u64>, cav_core::forward::Audited)>;
 
 impl VoxelBody<'_> {
+    fn merge_ledger(&self, tower_idx: usize) -> f64 {
+        match &self.source {
+            Shaped::SwayMerged(sway) => match sway.per_tower.get(tower_idx) {
+                Some(TowerSwayRead::Merged { merge_ledger, .. }) => *merge_ledger,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        }
+    }
+
     fn read(
         &self,
         tower_idx: usize,
@@ -1627,21 +1659,16 @@ impl VoxelBody<'_> {
                         sway.full.as_ref().expect("full rigged source built when any tower is FullPieces");
                     read_rigged(reader, full, tower, readout, *max_nodes)
                 }
-                TowerSwayRead::Merged { source, static_higher, merge_ledger, max_nodes } => {
+                TowerSwayRead::Merged { source, static_higher, max_nodes, .. } => {
                     let mut audited =
                         reader.read_to_within(tower, source, readout, PHASE_TOLERANCE, *max_nodes);
                     if let Some(sh) = static_higher {
-                        audited.reading.lower += sh.lower;
-                        audited.reading.upper += sh.upper;
-                    }
-                    if merge_ledger.is_nan() {
-                        audited.estimate = Some(f64::INFINITY);
-                        audited.settled = false;
-                    } else if *merge_ledger > 0.0 {
-                        audited.estimate = Some(audited.estimate.unwrap_or(0.0) + *merge_ledger);
-                        if !merge_ledger.is_finite() {
-                            audited.settled = false;
+                        audited.reading.lower += sh.reading.lower;
+                        audited.reading.upper += sh.reading.upper;
+                        if let Some(sh_est) = sh.estimate {
+                            audited.estimate = Some(audited.estimate.unwrap_or(0.0) + sh_est);
                         }
+                        audited.settled &= sh.settled;
                     }
                     audited
                 }
@@ -2113,9 +2140,12 @@ pub struct Signal {
     /// estimate of any one source's any shot at that tower, plus the sum of unread visual-sway
     /// bounds at that tower (`TASK-S6-35`).
     pub estimates: Vec<f64>,
-    /// Largest non-sway estimate per tower so `estimates[at] = non_sway_estimates[at] + sway[at]`
-    /// composes cleanly across multiple sources without floating-point subtraction.
+    /// Per-tower estimate composition: `estimates[at] = non_sway_estimates[at] + sway[at] +
+    /// merge_estimates[at]`, combining quadrature maxima with additive visual-sway and physical
+    /// far-merge ledgers without floating-point subtraction (`TASK-S6-35`, `TASK-S6-36`).
     non_sway_estimates: Vec<f64>,
+    /// Additive per-tower physical sway far-merge ledger sum across sources (`TASK-S6-36`).
+    merge_estimates: Vec<f64>,
     /// Whether every read of every source settled to the tolerance and read all its matter.
     pub settled: bool,
     /// `Some(r)` when some source's matter was left out: the world read only within `r` metres
@@ -2158,7 +2188,8 @@ impl Signal {
                 + self.uldm.capacity()
                 + self.noise.capacity()
                 + self.estimates.capacity()
-                + self.non_sway_estimates.capacity())
+                + self.non_sway_estimates.capacity()
+                + self.merge_estimates.capacity())
                 * size_of::<f64>()
             + self.valid.capacity() * size_of::<bool>()
             + world_bytes
@@ -2199,6 +2230,7 @@ impl Signal {
             estimate: 0.0,
             estimates: vec![0.0; towers],
             non_sway_estimates: vec![0.0; towers],
+            merge_estimates: vec![0.0; towers],
             settled: true,
             truncated: None,
             world: None,
@@ -2260,12 +2292,16 @@ impl Signal {
         for (at, own) in self.estimates.iter_mut().enumerate() {
             let part_other =
                 contribution.non_sway_estimates.get(at).copied().unwrap_or(contribution.estimates[at]);
+            let part_merge = contribution.merge_estimates.get(at).copied().unwrap_or(0.0);
             self.non_sway_estimates[at] = self.non_sway_estimates[at].max(part_other);
+            self.merge_estimates[at] += part_merge;
             let total_sway = self.sway.as_ref().and_then(|s| s.towers.get(at)).map_or(0.0, |t| t.ledger);
-            *own = if total_sway > 0.0 {
-                self.non_sway_estimates[at] + total_sway
-            } else {
-                self.non_sway_estimates[at]
+            let total_merge = self.merge_estimates[at];
+            *own = match (total_sway > 0.0, total_merge > 0.0) {
+                (false, false) => self.non_sway_estimates[at],
+                (true, false) => self.non_sway_estimates[at] + total_sway,
+                (false, true) => self.non_sway_estimates[at] + total_merge,
+                (true, true) => self.non_sway_estimates[at] + total_sway + total_merge,
             };
         }
         self.estimate = self.estimate.max(contribution.estimate);

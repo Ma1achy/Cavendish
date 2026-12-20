@@ -14,7 +14,7 @@ use std::f64::consts::{PI, SQRT_2, TAU};
 use cav_core::forward::Reader;
 use cav_core::portable::{exp as portable_exp, ln as portable_ln};
 use cav_core::sway::{
-    HarmonicSwaySample, MergeResidualPiece, TowerMergeKernel, centre_of_mass_harmonic,
+    HarmonicSwaySample, MergeResidualPiece, TowerMergeKernel, centre_of_mass_harmonic, finite_vec3, norm2,
     radial_vertical_complex_displacement, radial_vertical_displacement, rigid_lean_harmonics,
 };
 use cav_core::time::Time;
@@ -1671,6 +1671,15 @@ impl CompiledSway {
         if !self.has_any_deflection {
             return (0.0, 0.0, 0.0);
         }
+        let r = body_pose.rotation;
+        let pose_finite = finite_vec3(body_pose.position)
+            && r.x.is_finite()
+            && r.y.is_finite()
+            && r.z.is_finite()
+            && r.w.is_finite();
+        if !pose_finite || !finite_vec3(tower) || self.bone_count == 0 {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
         let n = self.bone_count;
         let mut total_mass = 0.0;
         let mut cm_body_acc = Vec3::ZERO;
@@ -1678,10 +1687,17 @@ impl CompiledSway {
         let mut pos_world = Vec::with_capacity(n);
         for i in 0..n {
             let m = bone_masses[i];
-            if !m.is_finite() {
+            let bone_centre = Vec3::from_array(bones[i].centre);
+            let bone_head = Vec3::from_array(bones[i].head);
+            if !m.is_finite()
+                || !finite_vec3(bone_local_coms[i])
+                || !bone_tensor_norms[i].is_finite()
+                || !finite_vec3(bone_centre)
+                || !finite_vec3(bone_head)
+            {
                 return (f64::NAN, f64::NAN, f64::NAN);
             }
-            let ci = Vec3::from_array(bones[i].centre) + bone_local_coms[i];
+            let ci = bone_centre + bone_local_coms[i];
             c_body.push(ci);
             pos_world.push(body_pose.apply(ci));
             total_mass += m;
@@ -1708,12 +1724,6 @@ impl CompiledSway {
             }
             ancs.push(list);
         }
-
-        let norm2 = |a: f64, b: f64| {
-            let (a, b) = (a.abs(), b.abs());
-            let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-            if hi == 0.0 { 0.0 } else { hi * (1.0 + (lo / hi) * (lo / hi)).sqrt() }
-        };
 
         let mut led_l1 = 0.0;
         let mut led_l2 = 0.0;
