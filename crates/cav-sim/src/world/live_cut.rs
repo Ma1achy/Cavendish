@@ -986,6 +986,14 @@ impl CutSource for LiveCut {
         self.memo.borrow().get(&(level, key)).map_or(0, |&(_, _, app)| app)
     }
 
+    fn errors(&self, level: u8, key: ChunkKey) -> (NodeInfo, u64, u64) {
+        if let Some(&entry) = self.memo.borrow().get(&(level, key)) {
+            return entry;
+        }
+        let info = self.info(level, key);
+        self.memo.borrow().get(&(level, key)).copied().unwrap_or((info, info.error, 0))
+    }
+
     fn failures(&self) -> u64 {
         self.failed.get()
     }

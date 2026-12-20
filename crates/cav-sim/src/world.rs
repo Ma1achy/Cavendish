@@ -1221,6 +1221,39 @@ impl World {
     /// # Errors
     /// Propagates chunk voxelisation, chunk-cap, or integer flux-overflow [`emitters::EmitterTreeError`].
     pub fn emitters(&self) -> Result<emitters::EmitterTree, emitters::EmitterTreeError> {
+        let field = emitters::WorldEmitters::from_world(self);
+        self.build_emitter_tree(&field)
+    }
+
+    /// Collects [`emitters::EmitterTree`] and flattens [`light::LightScene`] in one pass, sharing
+    /// a single [`emitters::WorldEmitters`] cache (optionally pre-seeded with resident chunks) so
+    /// emissive chunks are never voxelised twice.
+    ///
+    /// Returns `Ok(None)` when no material glows or no emissive chunk holds exposed light.
+    ///
+    /// # Errors
+    /// Propagates chunk voxelisation, chunk-cap, flux-overflow, or light-scene errors.
+    pub fn build_flat_light(
+        &self,
+        params: light::LightParams,
+        resident: Option<&BTreeMap<ChunkKey, Arc<ChunkCells>>>,
+    ) -> Result<Option<light::flat::FlatLight>, String> {
+        let field = match resident {
+            Some(map) => emitters::WorldEmitters::from_world_with_resident(self, map),
+            None => emitters::WorldEmitters::from_world(self),
+        };
+        let tree = self.build_emitter_tree(&field).map_err(|e| e.to_string())?;
+        if tree.is_empty() {
+            return Ok(None);
+        }
+        let scene = light::LightScene::new(&field, &tree, None, params)?;
+        Ok(Some(scene.flatten()))
+    }
+
+    fn build_emitter_tree(
+        &self,
+        field: &emitters::WorldEmitters<'_>,
+    ) -> Result<emitters::EmitterTree, emitters::EmitterTreeError> {
         let chunks = self.emitter_chunks();
         if chunks.is_empty() {
             return Ok(emitters::EmitterTree::default());
@@ -1233,8 +1266,7 @@ impl World {
             level_keys.dedup();
             top += 1;
         }
-        let field = emitters::WorldEmitters::from_world(self);
-        emitters::EmitterTree::build(&field, &chunks, top, crate::read::threads())
+        emitters::EmitterTree::build(field, &chunks, top, crate::read::threads())
     }
 }
 

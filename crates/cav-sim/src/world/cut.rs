@@ -145,6 +145,10 @@ pub trait CutSource {
     fn app_error(&self, _level: u8, _key: ChunkKey) -> u64 {
         0
     }
+    /// Node info together with `E_geom` and `E_app` fetched together in one lookup when possible.
+    fn errors(&self, level: u8, key: ChunkKey) -> (NodeInfo, u64, u64) {
+        (self.info(level, key), self.geom_error(level, key), self.app_error(level, key))
+    }
     /// How many nodes could not be made (a chunk over its caps, say) and were drawn as exact
     /// stand-ins with `E = 0` so far. 0 for a source that cannot fail. [`Cut::failed`] reports it,
     /// so a corrupt or over-cap node is never a silent mask.
@@ -423,15 +427,17 @@ fn refined_above(drawn: &BTreeSet<NodeKey>, top: u8) -> NodeSet {
 }
 
 /// The cut at `tau_milli`: the rule and its dead band, before balance and budget.
+/// Also returns whether hysteresis kept any node refined that the raw threshold would not have.
 fn rule_cut(
     source: &dyn CutSource,
     view: &View,
     tau_milli: u64,
     options: CutOptions,
     refined: &NodeSet,
-) -> (NodeSet, u64) {
+) -> (NodeSet, u64, bool) {
     let mut drawn = NodeSet::with_capacity_and_hasher(1024, FxBuildHasher);
     let mut cost = 0u64;
+    let mut hyst_used = false;
     let top = source.top_level();
     let mut stack: Vec<NodeKey> = source.roots().into_iter().map(|k| (top, k)).collect();
     while let Some((level, key)) = stack.pop() {
@@ -441,10 +447,17 @@ fn rule_cut(
         }
         let refine = level > 0 && info.error > 0 && {
             let d2 = view.distance_squared(level, key);
-            view.exceeds(info.error, d2, tau_milli)
-                || (options.hysteresis
-                    && refined.contains(&(level, key))
-                    && !view.may_coarsen(info.error, d2, tau_milli))
+            if view.exceeds(info.error, d2, tau_milli) {
+                true
+            } else if options.hysteresis
+                && refined.contains(&(level, key))
+                && !view.may_coarsen(info.error, d2, tau_milli)
+            {
+                hyst_used = true;
+                true
+            } else {
+                false
+            }
         };
         if refine {
             stack.extend(children(level, key));
@@ -452,7 +465,7 @@ fn rule_cut(
             cost += info.cost;
         }
     }
-    (drawn, cost)
+    (drawn, cost, hyst_used)
 }
 
 /// The face neighbours of `(level, key)`.
@@ -650,19 +663,24 @@ pub fn select(
     prev: &CutState,
 ) -> Cut {
     let top = source.top_level();
-    let refined = refined_above(&prev.drawn, top);
+    let refined = if options.hysteresis && !prev.drawn.is_empty() {
+        refined_above(&prev.drawn, top)
+    } else {
+        NodeSet::with_hasher(FxBuildHasher)
+    };
     let base = view.tau_milli;
     let floor = base.max(prev.tau_eff_milli * FALL_NUM / FALL_DEN);
     let run = |tau: u64| {
-        let (mut drawn, mut cost) = rule_cut(source, view, tau, options, &refined);
+        let (mut drawn, mut cost, hyst_used) = rule_cut(source, view, tau, options, &refined);
         if options.balance {
             balance(source, &mut drawn, &mut cost);
         }
-        (drawn, cost)
+        (drawn, cost, hyst_used)
     };
-    let (mut drawn, mut cost) = run(floor);
+    let (mut drawn, mut cost, mut used_hyst) = run(floor);
     let mut tau_eff = floor;
     let mut limited = false;
+    let mut from_rule = true;
     if let Some(budget) = budget.filter(|b| cost > b.cost) {
         limited = true;
         let (mut best, mut best_cost) = greedy(source, view, base, budget);
@@ -672,31 +690,34 @@ pub fn select(
         let need = largest_epsilon(source, view, &best).max(floor);
         tau_eff =
             if need > prev.tau_eff_milli { need.max(prev.tau_eff_milli * RISE_NUM / RISE_DEN) } else { need };
-        let (smoothed, smoothed_cost) = run(tau_eff);
+        let (smoothed, smoothed_cost, smoothed_hyst) = run(tau_eff);
         if smoothed_cost <= budget.cost {
             drawn = smoothed;
             cost = smoothed_cost;
+            used_hyst = smoothed_hyst;
         } else {
             tau_eff = need;
             cost = best_cost;
             drawn = best;
+            from_rule = false;
         }
     }
-    let needed = if options.hysteresis && !prev.drawn.is_empty() {
-        let (mut raw, mut raw_cost) =
+    let need_separate_raw = options.hysteresis && !prev.drawn.is_empty() && (!from_rule || used_hyst);
+    let needed = if need_separate_raw {
+        let (mut raw, mut raw_cost, _) =
             rule_cut(source, view, tau_eff, CutOptions { hysteresis: false, ..options }, &refined);
         if options.balance {
             balance(source, &mut raw, &mut raw_cost);
         }
         let mut out: Vec<NodeKey> = raw.into_iter().collect();
         out.sort_unstable();
-        out
+        Some(out)
     } else {
-        Vec::new()
+        None
     };
     let mut drawn_vec: Vec<NodeKey> = drawn.into_iter().collect();
     drawn_vec.sort_unstable();
-    let needed_vec = if options.hysteresis && !prev.drawn.is_empty() { needed } else { drawn_vec.clone() };
+    let needed_vec = needed.unwrap_or_else(|| drawn_vec.clone());
     Cut {
         drawn: drawn_vec,
         tau_eff_milli: tau_eff,
@@ -736,13 +757,11 @@ impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
     }
 
     fn info(&self, level: u8, key: ChunkKey) -> NodeInfo {
-        let base = self.inner.info(level, key);
-        if self.tau_app_milli <= self.tau_geom_milli || base.empty || base.error == 0 {
-            return base;
+        if self.tau_app_milli <= self.tau_geom_milli {
+            return self.inner.info(level, key);
         }
-        let geom = self.inner.geom_error(level, key);
-        let app = self.inner.app_error(level, key);
-        if app == 0 && geom == 0 {
+        let (base, geom, app) = self.inner.errors(level, key);
+        if base.empty || base.error == 0 || (app == 0 && geom == 0) {
             return base;
         }
         let scaled_app =
@@ -760,6 +779,10 @@ impl<S: CutSource + ?Sized> CutSource for SplitSource<'_, S> {
 
     fn app_error(&self, level: u8, key: ChunkKey) -> u64 {
         self.inner.app_error(level, key)
+    }
+
+    fn errors(&self, level: u8, key: ChunkKey) -> (NodeInfo, u64, u64) {
+        self.inner.errors(level, key)
     }
 
     fn failures(&self) -> u64 {

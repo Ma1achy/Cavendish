@@ -64,7 +64,9 @@ thread_local! {
 /// and handed over a frame or two later.
 #[must_use]
 pub fn dropped(ctx: &egui::Context) -> Vec<(String, Option<Vec<u8>>)> {
-    for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+    let files =
+        ctx.input(|i| if i.raw.dropped_files.is_empty() { Vec::new() } else { i.raw.dropped_files.clone() });
+    for file in files {
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let name = file.path().to_string_lossy().into_owned();

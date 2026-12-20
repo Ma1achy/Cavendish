@@ -212,11 +212,11 @@ fn menu_bar(shell: &mut Shell, ui: &mut egui::Ui) {
     // The menus and the scene's name share the menu bar's own row, so that the name on the
     // right is laid out in what the menus leave and cannot be pushed off the window.
     egui::MenuBar::new().ui(ui, |ui| {
-        for title in crate::menus::titles() {
-            let response = ui.menu_button(&title, |ui| crate::menus::draw_items(shell, ui, &title)).response;
+        for title in crate::menus::titles_ref() {
+            let response = ui.menu_button(title, |ui| crate::menus::draw_items(shell, ui, title)).response;
             // From the keyboard a menu opens as the palette, filtered to it: its items, searchable.
             let id = format!("top-bar/menu/{title}");
-            shell.register("top-bar", &id, &title, Kind::Button, response.rect);
+            shell.register("top-bar", &id, title, Kind::Button, response.rect);
             shell.layout.top_bar.push(("menu", title.clone(), response.rect));
             if shell.take_click(&id) {
                 shell.palette = crate::palette::Palette {
@@ -231,9 +231,8 @@ fn menu_bar(shell: &mut Shell, ui: &mut egui::Ui) {
         // The layouts (`ui/layouts.ron`, then the session's own) as tabs: each arranges the
         // figure for a task.
         ui.separator();
-        let layouts: Vec<crate::layouts::LayoutData> = shell.layouts().cloned().collect();
-        let built_in = crate::layouts::layouts().layouts.len();
-        for (n, layout) in layouts.iter().enumerate() {
+        let built_in = &crate::layouts::layouts().layouts;
+        for layout in built_in {
             let tab = ui
                 .selectable_label(
                     shell.layout_name == layout.id,
@@ -248,15 +247,33 @@ fn menu_bar(shell: &mut Shell, ui: &mut egui::Ui) {
             if tab.clicked() || shell.take_click(&id) {
                 let _ = shell.run(&line);
             }
-            if n >= built_in {
-                // One of the session's own can be dropped again.
-                tab.context_menu(|ui| {
-                    if ui.button("Forget this layout").clicked() {
-                        let _ = shell.run(&format!("layout forget {}", layout.id));
-                        ui.close();
-                    }
-                });
+        }
+        let session_len = shell.session_layouts.len();
+        for idx in 0..session_len {
+            let (layout_id, layout_label, layout_about) = {
+                let l = &shell.session_layouts[idx];
+                (l.id.clone(), l.label.clone(), l.about.clone())
+            };
+            let tab = ui
+                .selectable_label(
+                    shell.layout_name == layout_id,
+                    RichText::new(&layout_label).size(theme::BODY_PT),
+                )
+                .on_hover_text(&layout_about);
+            let id = format!("top-bar/layout/{layout_id}");
+            let line = format!("layout {layout_id}");
+            shell.register("top-bar", &id, &layout_label, Kind::Button, tab.rect);
+            shell.layout.buttons.push((line.clone(), tab.rect));
+            shell.layout.top_bar.push(("layout", layout_label, tab.rect));
+            if tab.clicked() || shell.take_click(&id) {
+                let _ = shell.run(&line);
             }
+            tab.context_menu(|ui| {
+                if ui.button("Forget this layout").clicked() {
+                    let _ = shell.run(&format!("layout forget {layout_id}"));
+                    ui.close();
+                }
+            });
         }
         let tip = crate::header::tooltip("layout-save");
         let (rect, plus) = ui.allocate_exact_size(vec2(theme::HIT, theme::HIT), Sense::click());
@@ -712,11 +729,16 @@ fn taken_a_tower(engine: &cav_engine::Engine) -> Option<(usize, usize)> {
 }
 
 fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
-    let spec = shell.engine.spec().clone();
+    let (mean_cycle, duration, labels, offsets) = {
+        let spec = shell.engine.spec();
+        let mean_cycle = spec.array.schedule.mean_cycle(spec.array.instrument.cycle);
+        let labels: Vec<String> = spec.array.towers.iter().map(|t| t.label.clone()).collect();
+        let offsets: Vec<f64> = spec.array.towers.iter().map(|t| t.timing.offset).collect();
+        (mean_cycle, spec.duration, labels, offsets)
+    };
     // The shots are the engine's (the ones the signal is read at), and the counts are its
     // cadence answer, kept between frames: nothing here works out a shot's time.
     let taken = taken_a_tower(&shell.engine);
-    let mean_cycle = spec.array.schedule.mean_cycle(spec.array.instrument.cycle);
     let caption = timeline::caption(shell.engine.shots(), mean_cycle, taken);
     shell.layout.timeline_caption.clone_from(&caption);
     let facts = timeline::facts(shell.engine.shots(), taken);
@@ -730,13 +752,11 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
         ui.add_space(theme::GRID);
         crate::transport::draw(shell, ui, &facts, &caption);
     });
-    let labels: Vec<String> = spec.array.towers.iter().map(|t| t.label.clone()).collect();
-    let offsets: Vec<f64> = spec.array.towers.iter().map(|t| t.timing.offset).collect();
     let (time, selected) = (shell.engine.time().seconds(), shell.selected_tower());
     let response = egui::ScrollArea::vertical()
         .id_salt("lanes")
         .auto_shrink([false, false])
-        .show(ui, |ui| timeline::lanes(ui, &labels, shell.engine.shots().ok(), spec.duration, time, selected))
+        .show(ui, |ui| timeline::lanes(ui, &labels, shell.engine.shots().ok(), duration, time, selected))
         .inner;
     shell.layout.lanes.clone_from(&response.bars);
     shell.layout.shots.clone_from(&response.shots);
@@ -983,7 +1003,6 @@ const PANEL_MARGIN: i8 = theme::GRID as i8;
 const SCROLL_BAR: f32 = 10.0;
 
 fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
-    let spec = shell.engine.spec().clone();
     // One label column for every card: a third of the panel's own room (its margins and the
     // scroll bar's width taken off), at least 96 points, so every value starts at the same x.
     shell.label_width =
@@ -1047,7 +1066,7 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
             );
         }
         Some(Target::World) => {
-            let rows = spec.world.as_ref().map(|world| {
+            let rows = shell.engine.spec().world.as_ref().map(|world| {
                 let streaming = shell.engine.streaming();
                 let resident = streaming.frame().map_or([0, 0], |f| [f.chunks.len(), f.bricks.len()]);
                 world_rows(world, resident, streaming.pending())
@@ -1100,11 +1119,9 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
         true,
         Some(&menu),
         |shell, ui| {
-            let instrument = shell.engine.spec().array.instrument.clone();
-            let other = shell.engine.comparison().cloned();
-            let now = preset_word(&instrument);
+            let now = preset_word(&shell.engine.spec().array.instrument);
+            let compared = shell.engine.comparison().map_or("off", preset_word);
             preset_choice(shell, ui, "inspector/array", "Preset", "preset", now, false);
-            let compared = other.as_ref().map_or("off", preset_word);
             preset_choice(shell, ui, "inspector/array", "Compare with", "compare", compared, true);
         },
     );
@@ -1143,10 +1160,15 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
 
 /// The preset an instrument is, by the word `preset` takes, or "custom".
 fn preset_word(instrument: &cav_sim::InstrumentSpec) -> &'static str {
-    ["aion10", "aice"]
-        .into_iter()
-        .find(|word| cav_sim::presets::load(word).is_ok_and(|preset| preset == *instrument))
-        .unwrap_or("custom")
+    static PRESETS: std::sync::OnceLock<[(&'static str, Option<cav_sim::InstrumentSpec>); 2]> =
+        std::sync::OnceLock::new();
+    let presets = PRESETS.get_or_init(|| {
+        [("aion10", cav_sim::presets::load("aion10").ok()), ("aice", cav_sim::presets::load("aice").ok())]
+    });
+    presets
+        .iter()
+        .find(|(_, spec)| spec.as_ref().is_some_and(|s| s == instrument))
+        .map_or("custom", |(word, _)| *word)
 }
 
 /// A drop-down of the instrument presets that runs `<line> <preset>` (`preset aion10`, `compare
@@ -2496,5 +2518,25 @@ mod tests {
         let corner = Rect::from_min_max(figure.center(), figure.max);
         assert_eq!(old(corner, figure), corner, "control: the old rule floats it exactly over its slot");
         assert!(old(corner, figure).intersects(dock_button(corner)), "control: and over its button");
+    }
+
+    #[test]
+    fn layout_reset_for_clears_fields_while_preserving_capacity() {
+        let mut layout = crate::shell::Layout::default();
+        layout.panels.push(("outliner", Rect::EVERYTHING));
+        layout.buttons.push(("play".to_owned(), Rect::EVERYTHING));
+        layout.chrome.push(("status", "ready".to_owned()));
+        layout.timeline_caption.push_str("10 shots");
+        let cap_panels = layout.panels.capacity();
+        let cap_buttons = layout.buttons.capacity();
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 600.0));
+        layout.reset_for(screen);
+        assert_eq!(layout.screen, screen);
+        assert!(layout.panels.is_empty());
+        assert!(layout.buttons.is_empty());
+        assert!(layout.chrome.is_empty());
+        assert!(layout.timeline_caption.is_empty());
+        assert!(layout.panels.capacity() >= cap_panels);
+        assert!(layout.buttons.capacity() >= cap_buttons);
     }
 }

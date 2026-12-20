@@ -156,3 +156,7 @@ opt-level = 3
 opt-level = 3
 [profile.web.package.cav-sim]
 opt-level = 3
+[profile.web.package.cav-engine]
+opt-level = 3
+[profile.web.package.cav-render]
+opt-level = 3

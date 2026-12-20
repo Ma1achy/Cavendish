@@ -1773,6 +1773,7 @@ impl Streaming {
     }
 
     fn step_inner(&mut self, most: usize, milliseconds: f64, deadline: Option<web_time::Instant>) -> bool {
+        let started = web_time::Instant::now();
         let infinite = milliseconds.is_infinite();
         let settle = infinite && most >= MAX_BUILDS_PER_POLL;
         self.update_memo_budget();
@@ -1781,11 +1782,9 @@ impl Streaming {
         }
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
         self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
-        let cut_step_changed = if infinite {
-            self.cuts.complete_until(deadline)
-        } else {
-            self.cuts.step(milliseconds.min(STEP_MILLISECONDS))
-        };
+        let timed_ms = milliseconds.min(STEP_MILLISECONDS);
+        let cut_step_changed =
+            if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) };
         self.cut_dirty |= cut_step_changed;
         self.cut_wants_dirty |= cut_step_changed;
         self.cuts.set_unattached_fast_forward(settle);
@@ -1801,7 +1800,14 @@ impl Streaming {
         let changed = if self.background {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
-            self.make(hash, &world, most, milliseconds, deadline, check_gpu, keep_ancestors)
+            // Single-threaded stepping shares one frame slice across cut brick builds and
+            // foreground chunk/coarse streaming so a busy frame does not stack both budgets.
+            let make_ms = if infinite {
+                milliseconds
+            } else {
+                (timed_ms - started.elapsed().as_secs_f64() * 1e3).max(0.0)
+            };
+            self.make(hash, &world, most, make_ms, deadline, check_gpu, keep_ancestors)
         };
         if self.use_cut {
             self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
@@ -1973,6 +1979,9 @@ impl Streaming {
         keep_ancestors: bool,
     ) -> bool {
         let started = web_time::Instant::now();
+        if !milliseconds.is_infinite() && milliseconds <= 0.0 {
+            return false;
+        }
         let mut changed = false;
         let mut left = most.min(MAX_BUILDS_PER_POLL);
         // Batches as wide as the read's threads (one in a page): each thread makes its share of

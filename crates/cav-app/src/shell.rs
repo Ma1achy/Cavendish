@@ -321,6 +321,49 @@ impl Default for Layout {
 }
 
 impl Layout {
+    /// Clears per-frame layout records for the next frame while keeping vector heap capacities.
+    pub fn reset_for(&mut self, screen: Rect) {
+        self.screen = screen;
+        self.panels.clear();
+        self.options = None;
+        self.tool_host = None;
+        self.figure = Rect::NOTHING;
+        self.panes.clear();
+        self.canvases.clear();
+        self.headers.clear();
+        self.controls.clear();
+        self.warnings.clear();
+        self.status_bar.clear();
+        self.slots.clear();
+        self.floating.clear();
+        self.splitters.clear();
+        self.buttons.clear();
+        self.plots.clear();
+        self.editors.clear();
+        self.lanes.clear();
+        self.shots.clear();
+        self.timeline_caption.clear();
+        self.status.clear();
+        self.outline.clear();
+        self.outline_words.clear();
+        self.row_texts.clear();
+        self.reading_values.clear();
+        self.ruler.0.clear();
+        self.ruler.1 = Rect::NOTHING;
+        self.legends.clear();
+        self.tree_groups.clear();
+        self.tree_folders.clear();
+        self.tree_drop = None;
+        self.dots.clear();
+        self.readings.clear();
+        self.probe = None;
+        self.probe_rows.clear();
+        self.chrome.clear();
+        self.choices.clear();
+        self.transport.clear();
+        self.top_bar.clear();
+    }
+
     /// The status bar's part called `name` (`signal`, `instrument`, …), if it was drawn.
     #[must_use]
     pub fn status_part(&self, name: &str) -> Option<&str> {
@@ -2536,7 +2579,7 @@ impl Shell {
         // registers and lays out anew as it draws.
         self.building = FocusTree::new(&crate::actions::table().big_scopes());
         self.keys(&ctx);
-        self.layout = Layout { screen: ui.max_rect(), ..Layout::default() };
+        self.layout.reset_for(ui.max_rect());
         // The window's title says the scene and whether it has unsaved edits.
         let title = self.title();
         if title != self.title_said {
