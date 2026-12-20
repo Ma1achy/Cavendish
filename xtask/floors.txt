@@ -403,7 +403,8 @@
 # TASK-S6-35 (The sway promotion rule and the ledger line): +11 quick tests (+5 in cav-core::sway::tests, +5 in cav-sim::sway_promotion, +1 in cav-engine::forward): 2302 + 11 = 2313.
 # TASK-S25-51 (64-quad cluster compaction & Two-Phase Reversed-Z Hi-Z): +5 quick tests (cav-render: wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search, hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel, hiz_mip_selection_covers_aabb_within_two_by_two_texels, hiz_shift_view_proj_matches_previous_camera_origin, hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers): 2313 + 5 = 2318.
 # Opt Wave 4 (Pages responsiveness & p90 spikes): +6 quick tests (cav-sim: build_flat_light_with_resident_matches_cold_world_build, select_hysteresis_and_split_source_errors_match_contract; cav-render: ray_cap_decayed_slope_prevents_ninth_frame_explosion, clipmap_invalidate_box_only_marks_overlapping_cells_pending_disjointly; cav-engine: unsaved_cache_tracks_edits_undo_redo_and_save; cav-app: layout_reset_for_clears_fields_while_preserving_capacity): 2318 + 6 = 2324.
-quick 2324
+# TASK-S6-36 (Sway far merge with second-moment ledger & lod-transitions §10 hysteresis): +7 quick tests (+3 in cav-core::sway::tests, +4 in cav-sim::sway_far_merge): 2324 + 7 = 2331.
+quick 2331
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

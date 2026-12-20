@@ -5,15 +5,23 @@
 //! tower the world can have, and kept on [`SwayRung::Visual`] otherwise (evaluated at rest in the
 //! physics read), with the unread bound `B(d)` recorded as a ledger line in each tower's budget.
 
-use cav_core::forward::Reader;
-use cav_core::sway::{
-    DEFAULT_POPULATION_TOLERANCE_RAD, SwayRung, SwaySample, bound_projected, bound_samples, classify_sway,
-};
-use cav_core::voxel::VoxTree;
-use cav_core::{Pose, Vec3};
+use std::sync::Arc;
 
+use cav_core::forward::{Mass, Reader, Source};
+use cav_core::sway::{
+    DEFAULT_MERGE_HYSTERESIS_RATIO, DEFAULT_POPULATION_TOLERANCE_RAD, SwayMergeRung, SwayRung, SwaySample,
+    bound_projected, bound_samples, classify_sway, select_sway_merge_rung_with_band,
+};
+use cav_core::time::Time;
+use cav_core::voxel::VoxTree;
+use cav_core::voxel::summary::{ABSOLUTE_ORDERS, Summary};
+use cav_core::{Pose, Quat, Vec3};
+
+use crate::Poses;
 use crate::materials::{MaterialSpec, SwayKind, SwayRuleSpec};
 use crate::rig::{CompiledRig, Gait, RigSpec};
+use crate::vehicle::far::{FarSource, READOUT};
+use crate::world::walk::{LedgerSource, Rule};
 
 /// Unread visual-only sway ledger line for one tower (`TASK-S6-35`, `docs/research/sway.md` §1).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -329,4 +337,469 @@ pub fn visual_material_sway_bound(
         })
         .collect();
     bound_projected(reader, tower, &samples)
+}
+
+/// Per-tower far-merge plan and exact second-moment ledger breakdown for a swaying rig
+/// (`TASK-S6-36`, `docs/research/sway.md` §4.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwayTowerMergePlan {
+    /// Selected far-merge rung at this tower.
+    pub rung: SwayMergeRung,
+    /// Total merge error bound at [`Self::rung`], radians (`0.0` for `FullPieces`).
+    pub ledger: f64,
+    /// Total `L1` (`RigidLean`) ledger = `second_moment_l1 + multipole_bound_l1`, radians.
+    pub ledger_rigid_lean: f64,
+    /// Total `L2` (`MovingPointMass`) ledger = `second_moment_l2 + multipole_bound_l2`, radians.
+    pub ledger_point_mass: f64,
+    /// Second-moment sway residual bound for `RigidLean`, radians.
+    pub second_moment_l1: f64,
+    /// Second-moment sway residual bound for `MovingPointMass`, radians.
+    pub second_moment_l2: f64,
+    /// Multipole truncation bound on `RigidLean`'s rest `Summary`, radians.
+    pub multipole_bound_l1: f64,
+    /// Multipole truncation bound on `MovingPointMass`'s static rest `Summary`, radians.
+    pub multipole_bound_l2: f64,
+}
+
+fn summary_from_vox_tree(tree: &VoxTree, body_offset: Vec3) -> (Summary, Vec<(Vec3, f64, f64)>) {
+    if tree.cuts.is_empty() && tree.graded.is_empty() {
+        let mut s = Summary::of_cubes(
+            Vec3::ZERO,
+            tree.leaves.iter().map(|leaf| {
+                (tree.block_centre(leaf.key, leaf.level), tree.leaf_mass(leaf), tree.side(leaf.level))
+            }),
+        );
+        s.centre = body_offset;
+        return (s, Vec::new());
+    }
+    let mut parts = Vec::with_capacity(tree.leaves.len());
+    let mut cut_residuals = Vec::new();
+    for leaf in &tree.leaves {
+        let cell = tree.block_centre(leaf.key, leaf.level);
+        let h = tree.side(leaf.level);
+        if tree.cut_of(leaf).is_none() && tree.graded_of(leaf).is_none() {
+            parts.push(Summary::of_cubes(Vec3::ZERO, [(cell, tree.leaf_mass(leaf), h)]));
+        } else {
+            let m = tree.leaf_moments(leaf);
+            let r_cut = (cell - m.centre).length() + 0.5 * h * 3.0_f64.sqrt();
+            let mut s = Summary::empty(m.centre);
+            s.mass = m.mass;
+            s.second = m.second;
+            s.third = m.third;
+            // Orders 0..=3 are exact about `m.centre`; shifting to `rest_com` preserves all
+            // `u^4, u^2 v^2, u v^3` and `u^5, u^3 v^2, u^2 v^3` terms, while omitting only
+            // internal degree 4..5 moments within `r_cut` (bounded separately by `cut_residuals`).
+            s.kept = 5;
+            s.reach = r_cut;
+            let mut pow = m.mass.abs();
+            for slot in &mut s.absolute {
+                *slot = pow;
+                pow *= r_cut;
+            }
+            parts.push(s);
+            let r2 = r_cut * r_cut;
+            let a4 = m.mass.abs() * r2 * r2;
+            let a5 = a4 * r_cut;
+            cut_residuals.push((body_offset + m.centre, a4, a5));
+        }
+    }
+    let mut out = Summary::sum(Vec3::ZERO, &parts);
+    out.centre = body_offset;
+    (out, cut_residuals)
+}
+
+#[inline]
+fn second_moment_frob(s: &[f64; 6]) -> f64 {
+    let diag = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+    let off = 2.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]);
+    (diag + off).sqrt()
+}
+
+/// Precomputed rest moments and per-bone centroids enabling O(1)-voxel far-merge evaluation
+/// (`RigidLean` and `MovingPointMass`) and exact second-moment ledger planning for a `RigSpec`
+/// (`TASK-S6-36`, `docs/research/sway.md` §4.6).
+#[derive(Clone, Debug)]
+pub struct SwayFarMergeRig {
+    compiled: Arc<CompiledRig>,
+    pivot_body: Vec3,
+    bone_masses: Vec<f64>,
+    bone_local_coms: Vec<Vec3>,
+    bone_centres_com: Vec<Vec3>,
+    bone_tensor_norms: Vec<f64>,
+    total_mass: f64,
+    rest_com_body: Vec3,
+    rest_summary: Summary,
+    rest_higher_summary: Summary,
+    /// Sum of `|m| r_cut^4` across cut/graded leaves (for `l = 4` internal residual bound).
+    cut_internal_a4: f64,
+    /// Sum of `|m| (5 |pos - rest_com| r_cut^4 + r_cut^5)` across cut/graded leaves (`l = 5`).
+    cut_internal_a5: f64,
+}
+
+impl SwayFarMergeRig {
+    /// Builds a [`SwayFarMergeRig`] from an already-compiled rig and its per-bone rest [`VoxTree`]s.
+    ///
+    /// # Panics
+    /// When `trees.len() != rig.bones.len()`.
+    #[must_use]
+    pub fn from_trees(rig: &RigSpec, compiled: Arc<CompiledRig>, trees: &[VoxTree]) -> Self {
+        assert_eq!(trees.len(), rig.bones.len(), "one VoxTree per bone");
+        let n = rig.bones.len();
+        let mut bone_masses = Vec::with_capacity(n);
+        let mut bone_local_coms = Vec::with_capacity(n);
+        let mut bone_centres_com = Vec::with_capacity(n);
+        let mut bone_tensor_norms = Vec::with_capacity(n);
+        let mut bone_summaries = Vec::with_capacity(n);
+        let mut all_cut_residuals = Vec::new();
+        let mut total_mass = 0.0;
+        let mut cm_acc = Vec3::ZERO;
+
+        for (bone, tree) in rig.bones.iter().zip(trees) {
+            let body_centre = Vec3::from_array(bone.centre);
+            let (s, cuts) = summary_from_vox_tree(tree, body_centre);
+            all_cut_residuals.extend(cuts);
+            let m = s.mass;
+            let local_com = if m != 0.0 { Vec3::from_array(s.first) * (1.0 / m) } else { Vec3::ZERO };
+            let mut s_origin = s;
+            s_origin.centre = Vec3::ZERO;
+            let s_com = s_origin.shifted(local_com);
+            let fnorm = second_moment_frob(&s_com.second);
+            let com_in_body = body_centre + local_com;
+            bone_masses.push(m);
+            bone_local_coms.push(local_com);
+            bone_centres_com.push(com_in_body);
+            bone_tensor_norms.push(fnorm);
+            bone_summaries.push(s);
+            total_mass += m;
+            cm_acc = cm_acc + com_in_body * m;
+        }
+        let rest_com_body = if total_mass > 0.0 { cm_acc * (1.0 / total_mass) } else { Vec3::ZERO };
+        let rest_summary = Summary::sum(rest_com_body, &bone_summaries);
+        let mut rest_higher_summary = rest_summary;
+        rest_higher_summary.mass = 0.0;
+        rest_higher_summary.first = [0.0; 3];
+        rest_higher_summary.absolute = [0.0; ABSOLUTE_ORDERS];
+
+        let mut cut_internal_a4 = 0.0;
+        let mut cut_internal_a5 = 0.0;
+        for (pos_body, a4, a5) in all_cut_residuals {
+            let d = (pos_body - rest_com_body).length();
+            cut_internal_a4 += a4;
+            cut_internal_a5 += 5.0 * d * a4 + a5;
+        }
+
+        Self {
+            compiled,
+            pivot_body: Vec3::from_array(rig.bones[0].head),
+            bone_masses,
+            bone_local_coms,
+            bone_centres_com,
+            bone_tensor_norms,
+            total_mass,
+            rest_com_body,
+            rest_summary,
+            rest_higher_summary,
+            cut_internal_a4,
+            cut_internal_a5,
+        }
+    }
+
+    /// Total mass of the rig across all bones, kilograms.
+    #[must_use]
+    pub const fn total_mass(&self) -> f64 {
+        self.total_mass
+    }
+
+    /// Rest centre of mass in the rig's body frame, metres.
+    #[must_use]
+    pub const fn rest_com_body(&self) -> Vec3 {
+        self.rest_com_body
+    }
+
+    /// Combined rest [`Summary`] of all bones about [`Self::rest_com_body`].
+    #[must_use]
+    pub const fn rest_summary(&self) -> &Summary {
+        &self.rest_summary
+    }
+
+    /// Instantaneous centre of mass in the rig's body frame at scene time `t`, metres.
+    #[must_use]
+    pub fn instantaneous_com_body(&self, t: Time) -> Vec3 {
+        if !self.compiled.is_moving() || self.total_mass == 0.0 {
+            return self.rest_com_body;
+        }
+        let poses = self.compiled.transforms(t);
+        let mut sum = Vec3::ZERO;
+        for (i, pose) in poses.iter().enumerate() {
+            let p = if pose.rotation.is_identity() {
+                pose.position + self.bone_centres_com[i]
+            } else {
+                pose.position + pose.rotation.rotate(self.bone_centres_com[i])
+            };
+            sum = sum + p * self.bone_masses[i];
+        }
+        sum * (1.0 / self.total_mass)
+    }
+
+    /// Rigid lean rotation about [`Self::pivot_body`] tracking `com_body` from [`Self::rest_com_body`].
+    #[must_use]
+    pub fn lean_rotation(&self, com_body: Vec3) -> Quat {
+        let r0 = self.rest_com_body - self.pivot_body;
+        let rt = com_body - self.pivot_body;
+        if r0.dot(r0) > 0.0 && rt.dot(rt) > 0.0 { Quat::between(r0, rt) } else { Quat::IDENTITY }
+    }
+
+    /// Placed static higher-order multipole summary (`l = 2..=kept`, zero monopole & dipole) in
+    /// world coordinates for `body_pose` (`MovingPointMass`).
+    #[must_use]
+    pub fn placed_rest_higher(&self, body_pose: Pose) -> Summary {
+        let mut s = self.rest_higher_summary.turned(body_pose.rotation);
+        s.centre = body_pose.apply(self.rest_com_body);
+        s
+    }
+
+    /// Computes the far-merge plan and exact second-moment ledger for one tower with optional
+    /// hysteresis state `previous` and custom `coarsen_factor` in `(0, 1]`.
+    #[must_use]
+    pub fn plan_tower_with_band(
+        &self,
+        reader: &Reader,
+        tower: Vec3,
+        body_pose: Pose,
+        tolerance_rad: f64,
+        previous: Option<SwayMergeRung>,
+        coarsen_factor: f64,
+    ) -> SwayTowerMergePlan {
+        let (sm_l1, sm_l2, max_cm_shift) = self.compiled.sway_far_merge_ledgers(
+            &self.bone_masses,
+            &self.bone_local_coms,
+            &self.bone_tensor_norms,
+            body_pose,
+            tower,
+            reader,
+        );
+        let mut placed_rest = self.rest_summary.turned(body_pose.rotation);
+        placed_rest.centre = body_pose.apply(self.rest_com_body);
+
+        let mut shifted_l1 = placed_rest.shifted(placed_rest.centre + Vec3::new(max_cm_shift, 0.0, 0.0));
+        shifted_l1.centre = placed_rest.centre;
+        let b1 = reader.read(tower, &LedgerSource { nodes: &[shifted_l1], rule: Rule::Multipole }, READOUT);
+        let mut mp_l1 = b1.lower.abs() + b1.upper.abs();
+
+        let b2 = reader.read(tower, &LedgerSource { nodes: &[placed_rest], rule: Rule::Multipole }, READOUT);
+        let mut mp_l2 = b2.lower.abs() + b2.upper.abs();
+
+        if self.cut_internal_a4 > 0.0 || self.cut_internal_a5 > 0.0 {
+            let mut cut_s = Summary::empty(placed_rest.centre);
+            cut_s.kept = 3;
+            cut_s.absolute[0] = 1.0;
+            cut_s.absolute[4] = self.cut_internal_a4;
+            cut_s.absolute[5] = self.cut_internal_a5;
+            cut_s.reach = shifted_l1.reach;
+            let cb1 = reader.read(tower, &LedgerSource { nodes: &[cut_s], rule: Rule::Multipole }, READOUT);
+            mp_l1 += cb1.lower.abs() + cb1.upper.abs();
+            cut_s.reach = placed_rest.reach;
+            let cb2 = reader.read(tower, &LedgerSource { nodes: &[cut_s], rule: Rule::Multipole }, READOUT);
+            mp_l2 += cb2.lower.abs() + cb2.upper.abs();
+        }
+
+        let ledger_rigid_lean = sm_l1 + mp_l1;
+        let ledger_point_mass = sm_l2 + mp_l2;
+        let rung = select_sway_merge_rung_with_band(
+            previous,
+            ledger_rigid_lean,
+            ledger_point_mass,
+            tolerance_rad,
+            coarsen_factor,
+        );
+        let ledger = match rung {
+            SwayMergeRung::FullPieces => 0.0,
+            SwayMergeRung::RigidLean => ledger_rigid_lean,
+            SwayMergeRung::MovingPointMass => ledger_point_mass,
+        };
+        SwayTowerMergePlan {
+            rung,
+            ledger,
+            ledger_rigid_lean,
+            ledger_point_mass,
+            second_moment_l1: sm_l1,
+            second_moment_l2: sm_l2,
+            multipole_bound_l1: mp_l1,
+            multipole_bound_l2: mp_l2,
+        }
+    }
+
+    /// Computes the far-merge plan at one tower using [`DEFAULT_MERGE_HYSTERESIS_RATIO`] (`0.25`).
+    #[must_use]
+    pub fn plan_tower(
+        &self,
+        reader: &Reader,
+        tower: Vec3,
+        body_pose: Pose,
+        tolerance_rad: f64,
+        previous: Option<SwayMergeRung>,
+    ) -> SwayTowerMergePlan {
+        self.plan_tower_with_band(
+            reader,
+            tower,
+            body_pose,
+            tolerance_rad,
+            previous,
+            DEFAULT_MERGE_HYSTERESIS_RATIO,
+        )
+    }
+
+    /// Computes per-tower far-merge plans across an array of towers.
+    ///
+    /// # Panics
+    /// When `readers.len() != towers.len()` or `previous` is `Some` with mismatched length.
+    #[must_use]
+    pub fn plan_towers<R: std::borrow::Borrow<Reader>>(
+        &self,
+        readers: &[R],
+        towers: &[Vec3],
+        body_pose: Pose,
+        tolerance_rad: f64,
+        previous: Option<&[SwayMergeRung]>,
+    ) -> Vec<SwayTowerMergePlan> {
+        assert_eq!(readers.len(), towers.len(), "one reader per tower");
+        if let Some(prev) = previous {
+            assert_eq!(prev.len(), towers.len(), "one previous rung per tower");
+        }
+        readers
+            .iter()
+            .zip(towers)
+            .enumerate()
+            .map(|(idx, (r, &t))| {
+                let prev = previous.map(|p| p[idx]);
+                self.plan_tower(r.borrow(), t, body_pose, tolerance_rad, prev)
+            })
+            .collect()
+    }
+}
+
+/// Gravity [`Source`] evaluating a far-merged swaying rig (`RigidLean` or `MovingPointMass`)
+/// (`TASK-S6-36`, `docs/research/sway.md` §4.6).
+pub struct FarMergeSwaySource {
+    rig: Arc<SwayFarMergeRig>,
+    poses: Arc<Poses>,
+    body_index: usize,
+    exists: (Time, Time),
+    breaks: Vec<Time>,
+    rung: SwayMergeRung,
+    /// When `true`, `MovingPointMass` freezes the centre of mass at rest (fixed-centre control).
+    fixed_centre_control: bool,
+    /// When `true`, `MovingPointMass` evaluates the static higher-order rest moments inline at each
+    /// flight node instead of relying on the caller to add a precomputed per-tower static offset.
+    include_rest_higher: bool,
+}
+
+impl FarMergeSwaySource {
+    /// Creates a [`FarMergeSwaySource`] for `body_index` at `rung`.
+    #[must_use]
+    pub fn new(
+        rig: Arc<SwayFarMergeRig>,
+        poses: Arc<Poses>,
+        body_index: usize,
+        exists: (Time, Time),
+        breaks: Vec<Time>,
+        rung: SwayMergeRung,
+        include_rest_higher: bool,
+    ) -> Self {
+        Self {
+            rig,
+            poses,
+            body_index,
+            exists,
+            breaks,
+            rung,
+            fixed_centre_control: false,
+            include_rest_higher,
+        }
+    }
+
+    /// Enables or disables the fixed-centre merge control (freezes CoM motion to rest).
+    #[must_use]
+    pub const fn with_fixed_centre_control(mut self, fixed: bool) -> Self {
+        self.fixed_centre_control = fixed;
+        self
+    }
+
+    /// Precomputes the time-independent static higher-order rest reading (`l = 2..=kept`) for a
+    /// static body with infinite lifetime (`exists == (Time::MIN, Time::MAX)`) under
+    /// `MovingPointMass`.
+    #[must_use]
+    pub fn static_rest_higher_reading(
+        &self,
+        reader: &Reader,
+        tower: Vec3,
+        body_pose: Pose,
+    ) -> cav_core::forward::Reading {
+        let higher = self.rig.placed_rest_higher(body_pose);
+        reader.read(tower, &FarSource(higher), READOUT)
+    }
+}
+
+impl Source for FarMergeSwaySource {
+    fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
+        if time < self.exists.0 || time >= self.exists.1 {
+            return [0.0, 0.0];
+        }
+        let body_pose = self.poses.pose(self.body_index, time);
+        let com_body = if self.fixed_centre_control {
+            self.rig.rest_com_body
+        } else {
+            self.rig.instantaneous_com_body(time)
+        };
+        let com_world = body_pose.apply(com_body);
+        match self.rung {
+            SwayMergeRung::RigidLean => {
+                let lean =
+                    if self.fixed_centre_control { Quat::IDENTITY } else { self.rig.lean_rotation(com_body) };
+                let rot_world = if lean.is_identity() {
+                    body_pose.rotation
+                } else if body_pose.rotation.is_identity() {
+                    lean
+                } else {
+                    body_pose.rotation.mul(lean)
+                };
+                let placed = self.rig.rest_summary.turned(rot_world);
+                let at = com_world - tower;
+                heights.map(|h| {
+                    placed.difference([-at.x, -at.y], h + lower - at.z, h + upper - at.z, lower - upper)
+                })
+            }
+            SwayMergeRung::MovingPointMass | SwayMergeRung::FullPieces => {
+                let mut out = Mass::point(self.rig.total_mass, |_| com_world)
+                    .difference(tower, heights, lower, upper, time);
+                if self.include_rest_higher {
+                    let higher = self.rig.placed_rest_higher(body_pose);
+                    let at = higher.centre - tower;
+                    for (slot, &h) in out.iter_mut().zip(&heights) {
+                        *slot += higher.difference(
+                            [-at.x, -at.y],
+                            h + lower - at.z,
+                            h + upper - at.z,
+                            lower - upper,
+                        );
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn breaks(&self, from: Time, to: Time, out: &mut Vec<Time>) {
+        if self.exists.0 > from && self.exists.0 < to {
+            out.push(self.exists.0);
+        }
+        if self.exists.1 > from && self.exists.1 < to {
+            out.push(self.exists.1);
+        }
+        for &b in &self.breaks {
+            if b > from && b < to {
+                out.push(b);
+            }
+        }
+    }
 }

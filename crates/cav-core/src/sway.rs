@@ -36,6 +36,54 @@ pub const DEFAULT_POPULATION_TOLERANCE_RAD: f64 = 1.0e-6;
 /// `1.5 m`, so it must not be used inside `10 m`).
 pub const NEAR_FIELD_CUTOFF_M: f64 = 10.0;
 
+/// Default coarsening-to-refinement hysteresis ratio `τ_coarsen / τ_refine` for the sway far-merge
+/// ladder (`TASK-S6-36`, `docs/research/lod-transitions.md` §10: `0.25` gives a `~25 %` dead band
+/// in distance for `1/d⁵..1/d⁶` second-moment ledgers).
+pub const DEFAULT_MERGE_HYSTERESIS_RATIO: f64 = 0.25;
+
+/// Hierarchical gravity far-merge rung for a physically-promoted swaying rig (`TASK-S6-36`,
+/// `docs/research/sway.md` §4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SwayMergeRung {
+    /// Every bone/piece is read individually at its articulated pose (exact; `0.0` merge ledger).
+    FullPieces,
+    /// All pieces merged into one rigid body turning about its base pivot (`L1` lean), carrying
+    /// the rest second moments turned to track the instantaneous centre of mass.
+    RigidLean,
+    /// All sway motion merged into one point mass at the time-varying centre of mass (`L2`,
+    /// preserving static rest multipoles when reading total potential).
+    MovingPointMass,
+}
+
+impl SwayMergeRung {
+    /// Returns `true` when the swaying rig is merged (`RigidLean` or `MovingPointMass`).
+    #[must_use]
+    pub const fn is_merged(self) -> bool {
+        !matches!(self, Self::FullPieces)
+    }
+
+    /// Returns `true` when the swaying rig is evaluated as one rigid leaning body (`L1`).
+    #[must_use]
+    pub const fn is_rigid_lean(self) -> bool {
+        matches!(self, Self::RigidLean)
+    }
+
+    /// Returns `true` when the swaying rig's motion is evaluated as one point at the centre of mass (`L2`).
+    #[must_use]
+    pub const fn is_point_mass(self) -> bool {
+        matches!(self, Self::MovingPointMass)
+    }
+}
+
+/// Selected far-merge rung and its second-moment error bound at one tower (`TASK-S6-36`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwayMergeChoice {
+    /// Chosen far-merge rung (`FullPieces`, `RigidLean`, or `MovingPointMass`).
+    pub rung: SwayMergeRung,
+    /// Exact second-moment merge ledger (plus any multipole bound), radians (`0.0` for `FullPieces`).
+    pub ledger: f64,
+}
+
 /// Whether a swaying object's motion is simulated and read physically or left on the visual rung
 /// with its bound recorded in the tower's ledger (`docs/research/sway.md` §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -443,6 +491,575 @@ pub fn eval_far_field_gain_checked(coeff: f64, exponent: f64, distance_m: f64) -
     Ok(coeff * exp(-exponent * ln(distance_m)))
 }
 
+/// Pure deterministic `lod-transitions` §10 hysteresis rung selector for the sway far-merge ladder
+/// (`FullPieces` ↔ `RigidLean` ↔ `MovingPointMass`), using [`DEFAULT_MERGE_HYSTERESIS_RATIO`]
+/// (`0.25`, giving a `~25 %` dead band in distance for `1/d⁵..1/d⁶` second-moment ledgers).
+#[must_use]
+pub fn select_sway_merge_rung(
+    previous: Option<SwayMergeRung>,
+    ledger_rigid_lean: f64,
+    ledger_point_mass: f64,
+    tolerance_rad: f64,
+) -> SwayMergeRung {
+    select_sway_merge_rung_with_band(
+        previous,
+        ledger_rigid_lean,
+        ledger_point_mass,
+        tolerance_rad,
+        DEFAULT_MERGE_HYSTERESIS_RATIO,
+    )
+}
+
+/// Hysteresis rung selector with explicit `coarsen_factor = τ_coarsen / τ_refine` in `(0, 1]`
+/// (`lod-transitions.md` §10: `coarsen_factor = 1.0` disables the dead band).
+///
+/// Guarantees that whenever `RigidLean` or `MovingPointMass` is active its ledger never exceeds
+/// `tolerance_rad`, and non-finite inputs conservatively refine to [`SwayMergeRung::FullPieces`].
+#[must_use]
+pub fn select_sway_merge_rung_with_band(
+    previous: Option<SwayMergeRung>,
+    ledger_rigid_lean: f64,
+    ledger_point_mass: f64,
+    tolerance_rad: f64,
+    coarsen_factor: f64,
+) -> SwayMergeRung {
+    if !(tolerance_rad.is_finite() && tolerance_rad > 0.0)
+        || !(coarsen_factor.is_finite() && coarsen_factor > 0.0)
+    {
+        return SwayMergeRung::FullPieces;
+    }
+    let tau_refine = tolerance_rad;
+    let tau_coarsen = tolerance_rad * coarsen_factor.min(1.0);
+    let ok = |ledger: f64, limit: f64| ledger.is_finite() && ledger <= limit;
+    match previous {
+        None => {
+            if ok(ledger_point_mass, tau_refine) {
+                SwayMergeRung::MovingPointMass
+            } else if ok(ledger_rigid_lean, tau_refine) {
+                SwayMergeRung::RigidLean
+            } else {
+                SwayMergeRung::FullPieces
+            }
+        }
+        Some(SwayMergeRung::FullPieces) => {
+            if ok(ledger_point_mass, tau_coarsen) {
+                SwayMergeRung::MovingPointMass
+            } else if ok(ledger_rigid_lean, tau_coarsen) {
+                SwayMergeRung::RigidLean
+            } else {
+                SwayMergeRung::FullPieces
+            }
+        }
+        Some(SwayMergeRung::RigidLean) => {
+            if !ok(ledger_rigid_lean, tau_refine) {
+                SwayMergeRung::FullPieces
+            } else if ok(ledger_point_mass, tau_coarsen) {
+                SwayMergeRung::MovingPointMass
+            } else {
+                SwayMergeRung::RigidLean
+            }
+        }
+        Some(SwayMergeRung::MovingPointMass) => {
+            if ok(ledger_point_mass, tau_refine) {
+                SwayMergeRung::MovingPointMass
+            } else if ok(ledger_rigid_lean, tau_refine) {
+                SwayMergeRung::RigidLean
+            } else {
+                SwayMergeRung::FullPieces
+            }
+        }
+    }
+}
+
+/// Full 3-D gradient `D(source)` of `Σ_p s_p (-1 / |a_p - source|)` wrt `source` at flight node
+/// `(lower, upper)` for a vertical tower at `tower` with interferometer separation `sep`.
+#[inline]
+fn four_point_gradient(tower: Vec3, source: Vec3, lower: f64, upper: f64, sep: f64) -> Option<Vec3> {
+    let dx = source.x - tower.x;
+    let dy = source.y - tower.y;
+    let dz0 = source.z - tower.z;
+    let mut gx = 0.0;
+    let mut gy = 0.0;
+    let mut gz = 0.0;
+    for (sign, h) in [(1.0, upper), (-1.0, lower), (-1.0, sep + upper), (1.0, sep + lower)] {
+        let dz = dz0 - h;
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.sqrt();
+        if r == 0.0 {
+            return None;
+        }
+        let inv_r3 = 1.0 / (r2 * r);
+        gx += sign * dx * inv_r3;
+        gy += sign * dy * inv_r3;
+        gz += sign * dz * inv_r3;
+    }
+    Some(Vec3::new(gx, gy, gz))
+}
+
+/// Symmetric 3×3 Hessian `H_{ab}(source) = ∂_a ∂_b (Σ_p s_p (-1 / |a_p - source|))` in
+/// `[xx, yy, zz, xy, xz, yz]` order.
+#[inline]
+fn four_point_hessian(tower: Vec3, source: Vec3, lower: f64, upper: f64, sep: f64) -> Option<[f64; 6]> {
+    let dx = source.x - tower.x;
+    let dy = source.y - tower.y;
+    let dz0 = source.z - tower.z;
+    let mut h = [0.0; 6];
+    for (sign, h_arm) in [(1.0, upper), (-1.0, lower), (-1.0, sep + upper), (1.0, sep + lower)] {
+        let dz = dz0 - h_arm;
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.sqrt();
+        if r == 0.0 {
+            return None;
+        }
+        let inv_r3 = 1.0 / (r2 * r);
+        let inv_r5 = inv_r3 / r2;
+        let s3 = sign * inv_r3;
+        let s3_5 = 3.0 * sign * inv_r5;
+        h[0] += s3 - s3_5 * dx * dx;
+        h[1] += s3 - s3_5 * dy * dy;
+        h[2] += s3 - s3_5 * dz * dz;
+        h[3] -= s3_5 * dx * dy;
+        h[4] -= s3_5 * dx * dz;
+        h[5] -= s3_5 * dy * dz;
+    }
+    Some(h)
+}
+
+#[inline]
+fn contract_hessian(h: [f64; 6], q: [[f64; 3]; 3]) -> f64 {
+    h[0] * q[0][0]
+        + h[1] * q[1][1]
+        + h[2] * q[2][2]
+        + h[3] * (q[0][1] + q[1][0])
+        + h[4] * (q[0][2] + q[2][0])
+        + h[5] * (q[1][2] + q[2][1])
+}
+
+#[inline]
+fn hessian_mul_vec(h: [f64; 6], v: Vec3) -> Vec3 {
+    Vec3::new(
+        h[0] * v.x + h[3] * v.y + h[4] * v.z,
+        h[3] * v.x + h[1] * v.y + h[5] * v.z,
+        h[4] * v.x + h[5] * v.y + h[2] * v.z,
+    )
+}
+
+#[inline]
+fn hessian_frobenius(h: [f64; 6]) -> f64 {
+    let diag = h[0] * h[0] + h[1] * h[1] + h[2] * h[2];
+    let off = 2.0 * (h[3] * h[3] + h[4] * h[4] + h[5] * h[5]);
+    (diag + off).sqrt()
+}
+
+/// One piece entering the exact second-moment far-merge ledger (`TASK-S6-36`, `sway.md` §4.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeResidualPiece {
+    /// Rest position of the piece in world coordinates, metres.
+    pub position: Vec3,
+    /// Piece mass, kilograms.
+    pub mass_kg: f64,
+    /// Real part of the residual displacement `u_re - u_merged_re`, metres.
+    pub diff_re: Vec3,
+    /// Imaginary part of the residual displacement `u_im - u_merged_im`, metres.
+    pub diff_im: Vec3,
+    /// Real part of the displacement multiplying the gradient Taylor remainder, metres.
+    pub rem_re: Vec3,
+    /// Imaginary part of the displacement multiplying the gradient Taylor remainder, metres.
+    pub rem_im: Vec3,
+    /// Frobenius bound on the piece's own second-moment rotation residual `|ΔS_i|_F` (`kg·m²`);
+    /// `0.0` for point pieces.
+    pub tensor_residual_kg_m2: f64,
+}
+
+/// Computes `(total_mass_kg, rest_cm, cm_re, cm_im)` over complex harmonic samples.
+#[must_use]
+pub fn centre_of_mass_harmonic(samples: &[HarmonicSwaySample]) -> (f64, Vec3, Vec3, Vec3) {
+    let mut mass = 0.0;
+    let mut pos_sum = Vec3::ZERO;
+    let mut re_sum = Vec3::ZERO;
+    let mut im_sum = Vec3::ZERO;
+    for s in samples {
+        mass += s.mass_kg;
+        pos_sum = pos_sum + s.position * s.mass_kg;
+        re_sum = re_sum + s.re * s.mass_kg;
+        im_sum = im_sum + s.im * s.mass_kg;
+    }
+    if mass == 0.0 || !mass.is_finite() {
+        return (mass, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+    }
+    let inv = 1.0 / mass;
+    (mass, pos_sum * inv, re_sum * inv, im_sum * inv)
+}
+
+/// Constructs the `L1` rigid-lean harmonic displacements about `pivot` matching the exact
+/// centre-of-mass motion of `samples` (`sway.md` §4.6, `far_merge.py` `L1`).
+#[must_use]
+pub fn rigid_lean_harmonics(samples: &[HarmonicSwaySample], pivot: Vec3) -> Vec<HarmonicSwaySample> {
+    let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(samples);
+    if !(mass.is_finite() && mass > 0.0) {
+        return samples.to_vec();
+    }
+    let r0 = cm - pivot;
+    let r0_len2 = r0.dot(r0);
+    let lean_disp = |u_cm: Vec3, r_i: Vec3| -> Vec3 {
+        if r0_len2 == 0.0 {
+            return u_cm;
+        }
+        let u_par = r0 * (u_cm.dot(r0) / r0_len2);
+        let theta = r0.cross(u_cm) * (1.0 / r0_len2);
+        theta.cross(r_i) + u_par
+    };
+    samples
+        .iter()
+        .map(|s| {
+            let r_i = s.position - pivot;
+            HarmonicSwaySample {
+                position: s.position,
+                mass_kg: s.mass_kg,
+                re: lean_disp(cm_re, r_i),
+                im: lean_disp(cm_im, r_i),
+            }
+        })
+        .collect()
+}
+
+/// Precomputed flight-quadrature gradients and Hessians at one tower and fixed rest piece
+/// positions for fast multi-harmonic second-moment ledger evaluation (`TASK-S6-36`).
+#[derive(Clone, Debug)]
+pub struct TowerMergeKernel {
+    centre: Vec3,
+    scale: f64,
+    piece_count: usize,
+    weights: Vec<f64>,
+    dc: Vec<Vec3>,
+    hc: Vec<[f64; 6]>,
+    rem_norms: Vec<f64>,
+    hi_frobs: Vec<f64>,
+    non_finite: bool,
+    singular: bool,
+}
+
+impl TowerMergeKernel {
+    /// Precomputes gradients `D_n(p_i)`, Hessians `H_n(c)`, remainder norms
+    /// `‖D_n(p_i) − D_n(c) − H_n(c)(p_i − c)‖`, and `‖H_n(p_i)‖_F` across all flight nodes of
+    /// `reader` at `tower`.
+    #[must_use]
+    pub fn new(reader: &Reader, tower: Vec3, centre: Vec3, positions: &[Vec3]) -> Self {
+        let non_finite =
+            !finite_vec3(tower) || !finite_vec3(centre) || positions.iter().any(|&p| !finite_vec3(p));
+        let piece_count = positions.len();
+        if non_finite || piece_count == 0 {
+            return Self {
+                centre,
+                scale: 0.0,
+                piece_count,
+                weights: Vec::new(),
+                dc: Vec::new(),
+                hc: Vec::new(),
+                rem_norms: Vec::new(),
+                hi_frobs: Vec::new(),
+                non_finite,
+                singular: false,
+            };
+        }
+        let nodes = flight_nodes(reader);
+        let ins = reader.instrument();
+        let sep = ins.ifo_separation;
+        let scale = ins.phase_scale().abs();
+        let n_nodes = nodes.len();
+        let mut weights = Vec::with_capacity(n_nodes);
+        let mut dc_vec = Vec::with_capacity(n_nodes);
+        let mut hc_vec = Vec::with_capacity(n_nodes);
+        let mut rem_norms = Vec::with_capacity(n_nodes * piece_count);
+        let mut hi_frobs = Vec::with_capacity(n_nodes * piece_count);
+
+        for node in &nodes {
+            let Some(dc) = four_point_gradient(tower, centre, node.lower, node.upper, sep) else {
+                return Self {
+                    centre,
+                    scale,
+                    piece_count,
+                    weights: Vec::new(),
+                    dc: Vec::new(),
+                    hc: Vec::new(),
+                    rem_norms: Vec::new(),
+                    hi_frobs: Vec::new(),
+                    non_finite: false,
+                    singular: true,
+                };
+            };
+            let Some(hc) = four_point_hessian(tower, centre, node.lower, node.upper, sep) else {
+                return Self {
+                    centre,
+                    scale,
+                    piece_count,
+                    weights: Vec::new(),
+                    dc: Vec::new(),
+                    hc: Vec::new(),
+                    rem_norms: Vec::new(),
+                    hi_frobs: Vec::new(),
+                    non_finite: false,
+                    singular: true,
+                };
+            };
+            weights.push(node.weight.abs());
+            dc_vec.push(dc);
+            hc_vec.push(hc);
+            for &pos in positions {
+                let Some(di) = four_point_gradient(tower, pos, node.lower, node.upper, sep) else {
+                    return Self {
+                        centre,
+                        scale,
+                        piece_count,
+                        weights: Vec::new(),
+                        dc: Vec::new(),
+                        hc: Vec::new(),
+                        rem_norms: Vec::new(),
+                        hi_frobs: Vec::new(),
+                        non_finite: false,
+                        singular: true,
+                    };
+                };
+                let Some(hi) = four_point_hessian(tower, pos, node.lower, node.upper, sep) else {
+                    return Self {
+                        centre,
+                        scale,
+                        piece_count,
+                        weights: Vec::new(),
+                        dc: Vec::new(),
+                        hc: Vec::new(),
+                        rem_norms: Vec::new(),
+                        hi_frobs: Vec::new(),
+                        non_finite: false,
+                        singular: true,
+                    };
+                };
+                let r = pos - centre;
+                let rem = di - dc - hessian_mul_vec(hc, r);
+                rem_norms.push(rem.length());
+                hi_frobs.push(hessian_frobenius(hi));
+            }
+        }
+        Self {
+            centre,
+            scale,
+            piece_count,
+            weights,
+            dc: dc_vec,
+            hc: hc_vec,
+            rem_norms,
+            hi_frobs,
+            non_finite: false,
+            singular: false,
+        }
+    }
+
+    /// Evaluates the exact second-moment ledger (radians) for residual displacements `pieces`
+    /// matching the `positions` slice passed to [`Self::new`].
+    #[must_use]
+    pub fn evaluate(&self, pieces: &[MergeResidualPiece]) -> f64 {
+        if self.non_finite || pieces.len() != self.piece_count {
+            return f64::NAN;
+        }
+        if self.singular {
+            return f64::INFINITY;
+        }
+        if pieces.is_empty() {
+            return 0.0;
+        }
+        let mut m_re = Vec3::ZERO;
+        let mut m_im = Vec3::ZERO;
+        let mut q_re = [[0.0; 3]; 3];
+        let mut q_im = [[0.0; 3]; 3];
+        for p in pieces {
+            if !p.mass_kg.is_finite()
+                || !finite_vec3(p.position)
+                || !finite_vec3(p.diff_re)
+                || !finite_vec3(p.diff_im)
+                || !finite_vec3(p.rem_re)
+                || !finite_vec3(p.rem_im)
+                || !p.tensor_residual_kg_m2.is_finite()
+            {
+                return f64::NAN;
+            }
+            if p.mass_kg == 0.0 {
+                continue;
+            }
+            let m = p.mass_kg;
+            let r = p.position - self.centre;
+            m_re = m_re + p.diff_re * m;
+            m_im = m_im + p.diff_im * m;
+            let rv = [r.x, r.y, r.z];
+            let dre = [p.diff_re.x, p.diff_re.y, p.diff_re.z];
+            let dim = [p.diff_im.x, p.diff_im.y, p.diff_im.z];
+            for a in 0..3 {
+                for b in 0..3 {
+                    q_re[a][b] += m * dre[a] * rv[b];
+                    q_im[a][b] += m * dim[a] * rv[b];
+                }
+            }
+        }
+
+        let n = self.piece_count;
+        let mut total = 0.0;
+        for (node_idx, &w) in self.weights.iter().enumerate() {
+            let dc = self.dc[node_idx];
+            let hc = self.hc[node_idx];
+            let c_re = dc.dot(m_re) + contract_hessian(hc, q_re);
+            let c_im = dc.dot(m_im) + contract_hessian(hc, q_im);
+            let mut node_bound = norm2(c_re, c_im);
+            let base = node_idx * n;
+            for (i, p) in pieces.iter().enumerate() {
+                let m = p.mass_kg.abs();
+                if m > 0.0 {
+                    let u_mag = norm2(p.rem_re.length(), p.rem_im.length());
+                    if u_mag > 0.0 {
+                        node_bound += m * self.rem_norms[base + i] * u_mag;
+                    }
+                }
+                if p.tensor_residual_kg_m2 != 0.0 {
+                    node_bound += 0.5 * self.hi_frobs[base + i] * p.tensor_residual_kg_m2.abs();
+                }
+            }
+            total += w * node_bound;
+        }
+        self.scale * total
+    }
+}
+
+/// Exact second-moment far-merge ledger (radians) over [`MergeResidualPiece`]s expanded about
+/// `centre` (`sway.md` §4.6, `TASK-S6-36`).
+///
+/// Decomposes the first-order merge error at every flight node `n` into:
+/// ```text
+/// δΦ_n = D_n(c) · M_δu + H_n(c) : Q_sway + Σ_i m_i R_n(s_i) · u_rem,i + ΔΦ_tensor,
+/// ```
+/// where `M_δu = Σ_i m_i δu_i`, `Q_sway = Σ_i m_i δu_i ⊗ (s_i − c)`, and
+/// `R_n(s_i) = D_n(s_i) − D_n(c) − H_n(c)(s_i − c)` is the exact `O(|s_i − c|² / d⁶)` Taylor
+/// gradient remainder preserving full four-point gradiometer arm cancellation.
+#[must_use]
+pub fn second_moment_ledger_pieces(
+    reader: &Reader,
+    tower: Vec3,
+    centre: Vec3,
+    pieces: &[MergeResidualPiece],
+) -> f64 {
+    let positions: Vec<Vec3> = pieces.iter().map(|p| p.position).collect();
+    TowerMergeKernel::new(reader, tower, centre, &positions).evaluate(pieces)
+}
+
+/// Exact second-moment ledger (radians) for merging `full` into rigid-lean pieces `lean` (`L1`).
+#[must_use]
+pub fn second_moment_ledger_rigid_lean_harmonic(
+    reader: &Reader,
+    tower: Vec3,
+    full: &[HarmonicSwaySample],
+    lean: &[HarmonicSwaySample],
+) -> f64 {
+    if full.len() != lean.len() {
+        return f64::NAN;
+    }
+    let (mass, cm, _, _) = centre_of_mass_harmonic(full);
+    if !mass.is_finite() {
+        return f64::NAN;
+    }
+    if mass == 0.0 {
+        return 0.0;
+    }
+    let pieces: Vec<MergeResidualPiece> = full
+        .iter()
+        .zip(lean)
+        .map(|(f, l)| {
+            let d_re = f.re - l.re;
+            let d_im = f.im - l.im;
+            MergeResidualPiece {
+                position: f.position,
+                mass_kg: f.mass_kg,
+                diff_re: d_re,
+                diff_im: d_im,
+                rem_re: d_re,
+                rem_im: d_im,
+                tensor_residual_kg_m2: 0.0,
+            }
+        })
+        .collect();
+    second_moment_ledger_pieces(reader, tower, cm, &pieces)
+}
+
+/// Exact second-moment ledger (radians) for merging `full` into one moving point at the centre
+/// of mass (`L2`).
+#[must_use]
+pub fn second_moment_ledger_point_harmonic(reader: &Reader, tower: Vec3, full: &[HarmonicSwaySample]) -> f64 {
+    let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(full);
+    if !mass.is_finite() {
+        return f64::NAN;
+    }
+    if mass == 0.0 {
+        return 0.0;
+    }
+    let pieces: Vec<MergeResidualPiece> = full
+        .iter()
+        .map(|f| MergeResidualPiece {
+            position: f.position,
+            mass_kg: f.mass_kg,
+            diff_re: f.re - cm_re,
+            diff_im: f.im - cm_im,
+            rem_re: f.re,
+            rem_im: f.im,
+            tensor_residual_kg_m2: 0.0,
+        })
+        .collect();
+    second_moment_ledger_pieces(reader, tower, cm, &pieces)
+}
+
+/// First-moment far-merge ledger control from `docs/research/sway/far_merge.py`
+/// (`Σ m_i |u_i − u_c| G_i + |u_c| scale Σ_i m_i Σ_n w_n ‖D_{n,i} − D_{n,c}‖`):
+/// always bounds the true error, but misses `ledger <= 1000 × error` at long range (`~5e6×` at `800 m`).
+#[must_use]
+pub fn first_moment_ledger_point_harmonic_control(
+    reader: &Reader,
+    tower: Vec3,
+    full: &[HarmonicSwaySample],
+) -> f64 {
+    let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(full);
+    if !mass.is_finite() {
+        return f64::NAN;
+    }
+    if mass == 0.0 {
+        return 0.0;
+    }
+    let nodes = flight_nodes(reader);
+    let ins = reader.instrument();
+    let sep = ins.ifo_separation;
+    let scale = ins.phase_scale().abs();
+    let u_cm_mag = norm2(cm_re.length(), cm_im.length());
+    let mut term1 = 0.0;
+    let mut term2 = 0.0;
+    for s in full {
+        let m = s.mass_kg.abs();
+        if m == 0.0 {
+            continue;
+        }
+        let du_rz = radial_vertical_complex_displacement(tower, s.position, s.re - cm_re, s.im - cm_im);
+        let g_i = bound_gain_with_nodes(&nodes, sep, scale, tower, s.position);
+        term1 += m * du_rz * g_i;
+        if u_cm_mag > 0.0 {
+            let mut grad_diff = 0.0;
+            for node in &nodes {
+                let Some(di) = four_point_gradient(tower, s.position, node.lower, node.upper, sep) else {
+                    return f64::INFINITY;
+                };
+                let Some(dc) = four_point_gradient(tower, cm, node.lower, node.upper, sep) else {
+                    return f64::INFINITY;
+                };
+                grad_diff += node.weight.abs() * (di - dc).length();
+            }
+            term2 += m * scale * grad_diff;
+        }
+    }
+    term1 + u_cm_mag * term2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,6 +1427,288 @@ mod tests {
                 bound_point(&reader, ORIGIN, Vec3::new(10.0, 0.0, 6.0), 100.0, Vec3::new(0.0, 0.1, 0.0)).to_bits(),
                 0.0_f64.to_bits()
             );
+            cav_validate::Measured::Error(max_ratio)
+        },
+    }
+
+    fn direct_flight_complex(
+        reader: &Reader,
+        tower: Vec3,
+        samples: &[HarmonicSwaySample],
+        freq_hz: f64,
+    ) -> [f64; 2] {
+        let count = 8usize;
+        let mut vals = Vec::with_capacity(count);
+        for k in 0..count {
+            let t0 = (k as f64) / ((count as f64) * freq_hz);
+            let readout = t0 + reader.instrument().flight_time();
+            let src = MovingPoints { samples, freq_hz };
+            let r = reader.read_to(tower, &src, Time::from_seconds(readout), PHASE_TOLERANCE);
+            vals.push(r.reading.gradiometer(reader.instrument().sign));
+        }
+        let mean = vals.iter().sum::<f64>() / (count as f64);
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (k, &v) in vals.iter().enumerate() {
+            let (s, c) = sin_cos_turns(-(k as f64) / (count as f64));
+            re += (v - mean) * c;
+            im += (v - mean) * s;
+        }
+        [re * 2.0 / (count as f64), im * 2.0 / (count as f64)]
+    }
+
+    #[test]
+    fn sfm1_second_moment_ledger_brackets_l1_and_l2_and_beats_1000x_across_10_to_800m() {
+        let reader = Reader::new(Instrument::aion10());
+        let distances = [10.0, 15.0, 20.0, 30.0, 50.0, 100.0, 200.0, 400.0, 800.0];
+        let amplitudes = [0.60, 0.24, 0.06];
+
+        for &top in &amplitudes {
+            let mut max_ratio_l1 = 0.0_f64;
+            let mut max_ratio_l2 = 0.0_f64;
+            for &d in &distances {
+                let tree = sway_md_tree(d, top, Vec3::X);
+                let pivot = Vec3::new(d, 0.0, 0.0);
+                let lean = rigid_lean_harmonics(&tree, pivot);
+                let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(&tree);
+                let point = [HarmonicSwaySample { position: cm, mass_kg: mass, re: cm_re, im: cm_im }];
+
+                let h_full = first_order_harmonic(&reader, ORIGIN, &tree, 0.4);
+                let h_l1 = first_order_harmonic(&reader, ORIGIN, &lean, 0.4);
+                let h_l2 = first_order_harmonic(&reader, ORIGIN, &point, 0.4);
+
+                let amp_full = norm2(h_full[0], h_full[1]);
+                let err_l1 = norm2(h_full[0] - h_l1[0], h_full[1] - h_l1[1]);
+                let err_l2 = norm2(h_full[0] - h_l2[0], h_full[1] - h_l2[1]);
+
+                let led_l1 = second_moment_ledger_rigid_lean_harmonic(&reader, ORIGIN, &tree, &lean);
+                let led_l2 = second_moment_ledger_point_harmonic(&reader, ORIGIN, &tree);
+
+                let ratio_l1 = led_l1 / err_l1;
+                let ratio_l2 = led_l2 / err_l2;
+                max_ratio_l1 = max_ratio_l1.max(ratio_l1);
+                max_ratio_l2 = max_ratio_l2.max(ratio_l2);
+
+                // Also verify against the full nonlinear moving-source `Reader` flight read at representative distances.
+                if d == 10.0 || d == 50.0 || d == 200.0 {
+                    let f_full = direct_flight_complex(&reader, ORIGIN, &tree, 0.4);
+                    let f_l1 = direct_flight_complex(&reader, ORIGIN, &lean, 0.4);
+                    let f_l2 = direct_flight_complex(&reader, ORIGIN, &point, 0.4);
+                    let ferr_l1 = norm2(f_full[0] - f_l1[0], f_full[1] - f_l1[1]);
+                    let ferr_l2 = norm2(f_full[0] - f_l2[0], f_full[1] - f_l2[1]);
+                    assert!(
+                        ferr_l1 <= led_l1 && ferr_l2 <= led_l2,
+                        "top={top} d={d}: direct flight errors ({ferr_l1:e}, {ferr_l2:e}) exceed ledgers ({led_l1:e}, {led_l2:e})"
+                    );
+                }
+
+                eprintln!(
+                    "SFM-1 top={top:.2} d={d:5.0}m: full={amp_full:.3e} | L1 err={err_l1:.3e} led={led_l1:.3e} (x{ratio_l1:.1}) | L2 err={err_l2:.3e} led={led_l2:.3e} (x{ratio_l2:.1})"
+                );
+
+                assert!(
+                    err_l1 <= led_l1,
+                    "top={top} d={d}: L1 error {err_l1:e} > second-moment ledger {led_l1:e}"
+                );
+                assert!(
+                    err_l2 <= led_l2,
+                    "top={top} d={d}: L2 error {err_l2:e} > second-moment ledger {led_l2:e}"
+                );
+                assert!(ratio_l1 <= 1000.0, "top={top} d={d}: L1 ledger/error {ratio_l1:.1} > 1000");
+                assert!(ratio_l2 <= 1000.0, "top={top} d={d}: L2 ledger/error {ratio_l2:.1} > 1000");
+
+                // Control 1: fixed-centre merge (u_cm = 0) errs by the full sway signal, breaking the
+                // second-moment ledger across the far-merge regime (d >= 20 m, and > 1000x at 800 m).
+                let err_fixed_centre = amp_full;
+                if d >= 20.0 {
+                    assert!(
+                        err_fixed_centre > led_l2,
+                        "control (fixed-centre) at top={top} d={d}: full signal {err_fixed_centre:e} <= ledger {led_l2:e}"
+                    );
+                }
+            }
+            assert!(max_ratio_l1 <= 1000.0 && max_ratio_l2 <= 1000.0);
+        }
+
+        // Control 2: first-moment ledger control misses the <= 1000x bound at 800 m.
+        let tree_800 = sway_md_tree(800.0, 0.60, Vec3::X);
+        let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(&tree_800);
+        let h_full = first_order_harmonic(&reader, ORIGIN, &tree_800, 0.4);
+        let h_l2 = first_order_harmonic(
+            &reader,
+            ORIGIN,
+            &[HarmonicSwaySample { position: cm, mass_kg: mass, re: cm_re, im: cm_im }],
+            0.4,
+        );
+        let err_l2_800 = norm2(h_full[0] - h_l2[0], h_full[1] - h_l2[1]);
+        let first_mom_800 = first_moment_ledger_point_harmonic_control(&reader, ORIGIN, &tree_800);
+        let first_mom_ratio = first_mom_800 / err_l2_800;
+        eprintln!("SFM-1 first-moment ledger control at 800 m: ratio = {first_mom_ratio:.2e}x");
+        assert!(
+            first_mom_ratio > 1000.0,
+            "control (first-moment ledger at 800 m): ratio {first_mom_ratio:.2e} must exceed 1000"
+        );
+    }
+
+    #[test]
+    fn sfm2_hysteresis_transitions_once_without_flicker_and_rejects_too_close_merge() {
+        let reader = Reader::new(Instrument::aion10());
+        let tol = DEFAULT_POPULATION_TOLERANCE_RAD; // 1e-6 rad
+
+        // 1. Outward radial sweep (10..800 m) and inward sweep (800..10 m): each rung transitions at most once.
+        let mut outward_rungs = Vec::new();
+        let mut prev = None;
+        for step in 0..=79 {
+            let d = 10.0 + 10.0 * (step as f64);
+            let tree = sway_md_tree(d, 0.60, Vec3::X);
+            let lean = rigid_lean_harmonics(&tree, Vec3::new(d, 0.0, 0.0));
+            let led1 = second_moment_ledger_rigid_lean_harmonic(&reader, ORIGIN, &tree, &lean);
+            let led2 = second_moment_ledger_point_harmonic(&reader, ORIGIN, &tree);
+            let rung = select_sway_merge_rung(prev, led1, led2, tol);
+            if rung == SwayMergeRung::RigidLean {
+                assert!(led1 <= tol);
+            } else if rung == SwayMergeRung::MovingPointMass {
+                assert!(led2 <= tol);
+            }
+            outward_rungs.push((d, rung));
+            prev = Some(rung);
+        }
+        let outward_switches = outward_rungs.windows(2).filter(|w| w[0].1 != w[1].1).count();
+        assert!(
+            outward_switches <= 2 && outward_rungs.last().unwrap().1 == SwayMergeRung::MovingPointMass,
+            "outward sweep must transition monotonically at most twice: switches={outward_switches}, last={:?}",
+            outward_rungs.last()
+        );
+        assert!(outward_rungs.windows(2).all(|w| w[0].1 <= w[1].1));
+
+        let mut inward_rungs = Vec::new();
+        let mut prev_in = None;
+        for step in (0..=79).rev() {
+            let d = 10.0 + 10.0 * (step as f64);
+            let tree = sway_md_tree(d, 0.60, Vec3::X);
+            let lean = rigid_lean_harmonics(&tree, Vec3::new(d, 0.0, 0.0));
+            let led1 = second_moment_ledger_rigid_lean_harmonic(&reader, ORIGIN, &tree, &lean);
+            let led2 = second_moment_ledger_point_harmonic(&reader, ORIGIN, &tree);
+            let rung = select_sway_merge_rung(prev_in, led1, led2, tol);
+            inward_rungs.push(rung);
+            prev_in = Some(rung);
+        }
+        let inward_switches = inward_rungs.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            inward_switches <= 2 && *inward_rungs.last().unwrap() == SwayMergeRung::FullPieces,
+            "inward sweep must refine monotonically at most twice"
+        );
+        assert!(inward_rungs.windows(2).all(|w| w[0] >= w[1]));
+
+        // 2. Hysteresis dead-band check: small oscillation straddling τ_refine -> 0 transitions with hysteresis,
+        //    whereas zero-hysteresis (coarsen_factor = 1.0) flickers on every cycle.
+        let mut hyst_prev = Some(SwayMergeRung::FullPieces);
+        let mut no_hyst_prev = Some(SwayMergeRung::FullPieces);
+        let mut hyst_switches = 0usize;
+        let mut no_hyst_switches = 0usize;
+        // Start just inside the coarsen threshold (0.25 * tol) so FullPieces -> RigidLean happens once,
+        // then oscillate ±10% around 0.90 * tol (between τ_coarsen = 0.25 * tol and τ_refine = 1.0 * tol).
+        let trace = [0.20, 0.95, 0.85, 1.05, 0.92, 1.05, 0.90, 1.04, 0.88];
+        // Better: first enter RigidLean at 0.20 * tol, then oscillate within [0.35 * tol, 0.95 * tol]
+        // and compare against oscillating [0.95 * tol, 1.05 * tol] with no hysteresis vs [0.35 * tol, 0.95 * tol].
+        for &mult in &trace {
+            let l1 = mult * tol;
+            let l2 = 4.0 * l1;
+            let next_h = select_sway_merge_rung(hyst_prev, l1, l2, tol);
+            if Some(next_h) != hyst_prev {
+                hyst_switches += 1;
+            }
+            hyst_prev = Some(next_h);
+
+            let next_nh = select_sway_merge_rung_with_band(no_hyst_prev, l1, l2, tol, 1.0);
+            if Some(next_nh) != no_hyst_prev {
+                no_hyst_switches += 1;
+            }
+            no_hyst_prev = Some(next_nh);
+        }
+        // Notice at 0.20 -> enters RigidLean; at 1.05 -> refines to FullPieces; at 0.90 -> stays FullPieces with hysteresis
+        // (dead band!) while zero-hysteresis flickers back and forth on every 1.05 <-> 0.90 crossing!
+        assert_eq!(hyst_switches, 2, "hysteresis only enters RigidLean once and refines once on > tau");
+        assert!(no_hyst_switches >= 6, "zero-hysteresis control must flicker ({no_hyst_switches})");
+
+        // Dead-band perturbation after entering RigidLean: ±15% distance/ledger jitter inside [0.35*tol, 0.95*tol]
+        // produces ZERO transitions under hysteresis.
+        let mut dead_prev = Some(SwayMergeRung::RigidLean);
+        for &mult in &[0.35, 0.95, 0.40, 0.92, 0.55, 0.88] {
+            let next = select_sway_merge_rung(dead_prev, mult * tol, 4.0 * mult * tol, tol);
+            assert_eq!(next, SwayMergeRung::RigidLean, "dead band must not flicker at {mult} * tol");
+            dead_prev = Some(next);
+        }
+
+        // 3. Merge-inside-distance control: forcing L1 or L2 at 15 m (inside merge distance for tol = 1e-6)
+        //    violates the tolerance.
+        let tree_15 = sway_md_tree(15.0, 0.60, Vec3::X);
+        let lean_15 = rigid_lean_harmonics(&tree_15, Vec3::new(15.0, 0.0, 0.0));
+        let (m15, cm15, re15, im15) = centre_of_mass_harmonic(&tree_15);
+        let h_full_15 = first_order_harmonic(&reader, ORIGIN, &tree_15, 0.4);
+        let h_l1_15 = first_order_harmonic(&reader, ORIGIN, &lean_15, 0.4);
+        let h_l2_15 = first_order_harmonic(
+            &reader,
+            ORIGIN,
+            &[HarmonicSwaySample { position: cm15, mass_kg: m15, re: re15, im: im15 }],
+            0.4,
+        );
+        let err_l1_15 = norm2(h_full_15[0] - h_l1_15[0], h_full_15[1] - h_l1_15[1]);
+        let err_l2_15 = norm2(h_full_15[0] - h_l2_15[0], h_full_15[1] - h_l2_15[1]);
+        assert!(err_l1_15 > tol && err_l2_15 > tol, "control: forced merge at 15 m must fail 1e-6 tol");
+
+        // 4. Non-finite inputs and source-ban check.
+        assert_eq!(
+            select_sway_merge_rung(Some(SwayMergeRung::MovingPointMass), 0.0, f64::NAN, tol),
+            SwayMergeRung::RigidLean
+        );
+        assert_eq!(
+            select_sway_merge_rung(Some(SwayMergeRung::MovingPointMass), f64::NAN, f64::NAN, tol),
+            SwayMergeRung::FullPieces
+        );
+        assert!(crate::recipe::banned_calls(include_str!("sway.rs")).is_empty());
+    }
+
+    cav_validate::case! {
+        test: validation_sway_far_merge_second_moment_ledger,
+        name: "sway.far_merge_second_moment_ledger",
+        subsystem: "sway",
+        slice: "S6",
+        reference: Exact,
+        against: "the 1925 kg sway.md tree (0.6 m tip at 0.4 Hz) across 10 to 800 m: worst ledger/error ratio over L1 (RigidLean) and L2 (MovingPointMass) (must lie in [1.0, 1000.0]; first-moment ledger control exceeds 1000x at 800 m)",
+        unit: Relative,
+        tolerance: 1000.0,
+        measure: {
+            let reader = Reader::new(Instrument::aion10());
+            let mut max_ratio = 0.0_f64;
+            for &d in &[10.0, 15.0, 20.0, 30.0, 50.0, 100.0, 200.0, 400.0, 800.0] {
+                let tree = sway_md_tree(d, 0.60, Vec3::X);
+                let lean = rigid_lean_harmonics(&tree, Vec3::new(d, 0.0, 0.0));
+                let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(&tree);
+                let point = [HarmonicSwaySample { position: cm, mass_kg: mass, re: cm_re, im: cm_im }];
+                let h_full = first_order_harmonic(&reader, ORIGIN, &tree, 0.4);
+                let h_l1 = first_order_harmonic(&reader, ORIGIN, &lean, 0.4);
+                let h_l2 = first_order_harmonic(&reader, ORIGIN, &point, 0.4);
+                let e1 = norm2(h_full[0] - h_l1[0], h_full[1] - h_l1[1]);
+                let e2 = norm2(h_full[0] - h_l2[0], h_full[1] - h_l2[1]);
+                let l1 = second_moment_ledger_rigid_lean_harmonic(&reader, ORIGIN, &tree, &lean);
+                let l2 = second_moment_ledger_point_harmonic(&reader, ORIGIN, &tree);
+                assert!(e1 <= l1 && e2 <= l2);
+                max_ratio = max_ratio.max(l1 / e1).max(l2 / e2);
+            }
+            // Control: first-moment ledger misses <= 1000x at 800 m.
+            let tree_800 = sway_md_tree(800.0, 0.60, Vec3::X);
+            let (mass, cm, cm_re, cm_im) = centre_of_mass_harmonic(&tree_800);
+            let h_full = first_order_harmonic(&reader, ORIGIN, &tree_800, 0.4);
+            let h_l2 = first_order_harmonic(
+                &reader,
+                ORIGIN,
+                &[HarmonicSwaySample { position: cm, mass_kg: mass, re: cm_re, im: cm_im }],
+                0.4,
+            );
+            let e2_800 = norm2(h_full[0] - h_l2[0], h_full[1] - h_l2[1]);
+            let fm_800 = first_moment_ledger_point_harmonic_control(&reader, ORIGIN, &tree_800);
+            assert!(fm_800 / e2_800 > 1000.0);
             cav_validate::Measured::Error(max_ratio)
         },
     }
