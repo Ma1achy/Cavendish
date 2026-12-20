@@ -46,6 +46,11 @@ use cav_sim::world::light::shadow::WINDOW_WORDS;
 
 /// Levels in the clipmap.
 pub const LEVELS: usize = 3;
+/// Default voxel shift of the outermost clipmap level (`2 << 2 = 8` voxels per cell).
+pub const DEFAULT_OUTER_SHIFT: u32 = 2;
+/// Maximum voxel shift of the outermost clipmap level under the far-emitter clip rule
+/// (`2 << 5 = 64` voxels per cell: 8× the default outer radius).
+pub const MAX_OUTER_SHIFT: u32 = 5;
 /// Cells a side of a level (a power of two: the toroid's address is a mask).
 pub const SIDE: i64 = 64;
 /// Faces stacked in a level's texture.
@@ -170,6 +175,8 @@ pub struct Clipmap {
     side: i64,
     /// The side of a finest cell, metres.
     pitch: f64,
+    /// Per-level voxel shift (`2 << shifts[k]` voxels per cell): `[0, 1, 2..=MAX_OUTER_SHIFT]`.
+    shifts: [u32; LEVELS],
     /// Each level's resident box and the cells in it that are not computed yet.
     levels: [Option<(Box3, Vec<Box3>)>; LEVELS],
     /// When true, fills finest-to-coarsest levels and slices closest to the box's target plane first.
@@ -194,7 +201,45 @@ impl Clipmap {
     #[must_use]
     pub fn with_side(pitch: f64, side: i64) -> Self {
         assert!(side > 0 && side & (side - 1) == 0, "the toroid's side must be a power of two");
-        Self { side, pitch, levels: [None, None, None], finest_first: false, keep_left: false }
+        Self {
+            side,
+            pitch,
+            shifts: [0, 1, DEFAULT_OUTER_SHIFT],
+            levels: [None, None, None],
+            finest_first: false,
+            keep_left: false,
+        }
+    }
+
+    /// Voxel shift per level (`2 << shifts[k]` voxels per cell).
+    #[must_use]
+    pub const fn shifts(&self) -> [u32; LEVELS] {
+        self.shifts
+    }
+
+    /// Voxel shift of the outermost clipmap level (`level == 2`).
+    #[must_use]
+    pub const fn outer_shift(&self) -> u32 {
+        self.shifts[LEVELS - 1]
+    }
+
+    /// Side of `level`'s cells in voxels (`2 << shifts[level]`).
+    #[must_use]
+    pub const fn cell_voxels(&self, level: usize) -> i64 {
+        2i64 << self.shifts[level]
+    }
+
+    /// Raises or restores the outermost level's voxel shift (`DEFAULT_OUTER_SHIFT..=MAX_OUTER_SHIFT`
+    /// normally), resetting that level's resident box when changed so it fills freshly.
+    ///
+    /// # Panics
+    /// When `shift` is below [`DEFAULT_OUTER_SHIFT`] or exceeds `10`.
+    pub fn set_outer_shift(&mut self, shift: u32) {
+        assert!((DEFAULT_OUTER_SHIFT..=10).contains(&shift), "outer shift {shift} out of bounds");
+        if self.shifts[LEVELS - 1] != shift {
+            self.shifts[LEVELS - 1] = shift;
+            self.levels[LEVELS - 1] = None;
+        }
     }
 
     /// Configures whether [`Self::plan`] fills finest-to-coarsest levels and slices nearest the
@@ -208,7 +253,7 @@ impl Clipmap {
     /// around the one the camera is in, whole cells of the world.
     #[must_use]
     pub fn box_at(&self, level: usize, eye: [f64; 3]) -> Box3 {
-        let cell = cell_metres(self.pitch, level);
+        let cell = self.pitch * self.cell_voxels(level) as f64;
         let lo = eye.map(|e| (e / cell).floor() as i64 - self.side / 2);
         Box3 { lo, hi: lo.map(|v| v + self.side) }
     }
@@ -406,6 +451,17 @@ impl Fetch {
     /// level holding the box `boxes`, on a grid of voxels `pitch` metres across.
     #[must_use]
     pub fn new(pitch: f64, target: [f64; 3], boxes: [Box3; LEVELS]) -> Self {
+        Self::new_with_shifts(pitch, target, boxes, [0, 1, DEFAULT_OUTER_SHIFT])
+    }
+
+    /// As [`Self::new`], with explicit per-level voxel shifts (`2 << shifts[k]` voxels per cell).
+    #[must_use]
+    pub fn new_with_shifts(
+        pitch: f64,
+        target: [f64; 3],
+        boxes: [Box3; LEVELS],
+        shifts: [u32; LEVELS],
+    ) -> Self {
         let mut out = Self {
             on: true,
             hard_switch: false,
@@ -415,7 +471,7 @@ impl Fetch {
             cell: [0.0; LEVELS],
         };
         for k in 0..LEVELS {
-            let cell = cell_metres(pitch, k);
+            let cell = pitch * (2i64 << shifts[k]) as f64;
             for a in 0..3 {
                 let c = target[a] / cell;
                 let whole = c.floor();
@@ -540,13 +596,15 @@ struct FillBoxUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FillUniform {
-    /// The level, how many boxes, how many workgroups in all.
+    /// The level, how many boxes, how many workgroups in all, and the level's voxel shift.
     head: [u32; 4],
     scene: [f32; 4],
     shift: [f32; 4],
     caps: [u32; 4],
     roots: [[u32; 4]; 3],
     shadow: [u32; 4],
+    /// Previous camera eye `(x, y, z, valid)` for the `fault == 4` camera-history control.
+    history_eye: [f32; 4],
     boxes: [FillBoxUniform; FILL_SLOTS],
 }
 
@@ -646,8 +704,8 @@ impl std::error::Error for LightError {}
 pub fn stack_depth(flat: &FlatLight) -> usize {
     fn below(flat: &FlatLight, g: usize) -> usize {
         let w = |word: usize| flat.nodes[g * NODE_VECS + word / 4][word % 4];
-        let (total, first, kids) = (w(33) as usize, w(39) as usize, w(43) as usize);
-        if total <= 4 || kids == 0 {
+        let (total, first, kids, flags) = (w(33) as usize, w(39) as usize, w(43) as usize, w(53));
+        if (flags & 1) != 0 || ((flags & 2) == 0 && total <= 4) || kids == 0 {
             return 1;
         }
         let deepest = (first..first + kids).map(|k| below(flat, k)).max().unwrap_or(0);
@@ -703,6 +761,14 @@ pub struct LightVolume {
     fast_partial_vis: bool,
     /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
+    /// Upper cap on the outermost level's voxel shift (default [`MAX_OUTER_SHIFT`]).
+    max_outer_shift: u32,
+    /// Largest cut-off radius (metres) seen in the active scene (`FlatLight::max_cut_off_radius`).
+    max_r_cut: f64,
+    /// Whether the brightest emitter's `r_cut` exceeds the outer level's radius at `max_outer_shift`.
+    clipped_far: bool,
+    /// Previous camera eye for the `fault == 4` camera-history cut control (never used when `fault == 0`).
+    history_eye: Option<[f32; 3]>,
 }
 
 impl LightVolume {
@@ -821,6 +887,10 @@ impl LightVolume {
             strata: 4,
             fast_partial_vis: false,
             haze_cores: Vec::new(),
+            max_outer_shift: MAX_OUTER_SHIFT,
+            max_r_cut: 0.0,
+            clipped_far: false,
+            history_eye: None,
         }
     }
 
@@ -934,13 +1004,52 @@ impl LightVolume {
     /// When `side` is not a power of two in `4..=`[`SIDE`].
     pub fn set_extent(&mut self, side: i64) {
         assert!((4..=SIDE).contains(&side), "an extent of {side} cells");
+        let outer_shift = self.clipmap.outer_shift();
         self.clipmap = Clipmap::with_side(self.clipmap.pitch, side);
+        self.clipmap.set_outer_shift(outer_shift);
     }
 
     /// The clipmap, for tests and tools.
     #[must_use]
     pub fn clipmap(&self) -> &Clipmap {
         &self.clipmap
+    }
+
+    /// Sets the cap on how far the outer clipmap level's voxel shift may be raised (defaults to
+    /// [`MAX_OUTER_SHIFT`]; tests may set [`DEFAULT_OUTER_SHIFT`] to verify the no-raise control or
+    /// exercise clipping at lower radiances).
+    pub fn set_max_outer_shift(&mut self, cap: u32) {
+        self.max_outer_shift = cap.max(DEFAULT_OUTER_SHIFT);
+    }
+
+    /// The outermost clipmap level's active voxel shift (`DEFAULT_OUTER_SHIFT..=max_outer_shift`).
+    #[must_use]
+    pub const fn outer_shift(&self) -> u32 {
+        self.clipmap.outer_shift()
+    }
+
+    /// The outer clipmap level's effective blend radius (`RAMP_END` outer cells, metres).
+    #[must_use]
+    pub fn outer_radius(&self) -> f64 {
+        f64::from(RAMP_END) * self.clipmap.pitch * self.clipmap.cell_voxels(LEVELS - 1) as f64
+    }
+
+    /// Whether the brightest emitter's cut-off radius extends beyond the capped outer level radius.
+    #[must_use]
+    pub const fn is_far_clipped(&self) -> bool {
+        self.clipped_far
+    }
+
+    /// Side of `level`'s cells in voxels (`2 << shifts[level]`).
+    #[must_use]
+    pub const fn cell_voxels(&self, level: usize) -> i64 {
+        self.clipmap.cell_voxels(level)
+    }
+
+    /// Sets the previous camera eye (metres from grid origin) used only when `fault == 4`
+    /// (the camera-history cut control).
+    pub fn set_history_eye(&mut self, eye: Option<[f32; 3]>) {
+        self.history_eye = eye;
     }
 
     /// Plants a fault for a control arm (T6, T13): 1 a wrong cosine on +x, 2 a per-frame dither.
@@ -990,6 +1099,15 @@ impl LightVolume {
             max_nodes: flat.max_nodes,
             roots: flat.roots,
         });
+        let max_r_cut = flat.max_cut_off_radius();
+        self.max_r_cut = max_r_cut;
+        let cap_shift = self.max_outer_shift.max(DEFAULT_OUTER_SHIFT);
+        let radius_for = |shift: u32| f64::from(RAMP_END) * self.clipmap.pitch * (2u64 << shift) as f64;
+        let chosen_shift =
+            (DEFAULT_OUTER_SHIFT..=cap_shift).find(|&s| radius_for(s) >= max_r_cut).unwrap_or(cap_shift);
+        self.clipped_far = max_r_cut > radius_for(chosen_shift);
+        self.clipmap.set_outer_shift(chosen_shift);
+        self.windows.set_levels([0, 1, chosen_shift]);
         self.clipmap.invalidate();
         self.haze_cores = crate::haze::extract_cores_from_flat(flat);
         Ok(())
@@ -1107,12 +1225,18 @@ impl LightVolume {
         self.strata = strata.max(1);
     }
 
-    /// The badges for the application to show: what the cap or the range changed
-    /// ([`crate::light_shadow::notes`]).
+    /// The badges for the application to show: what the cap, the range, or the far-emitter clip
+    /// rule changed ([`crate::light_shadow::notes_with_clip`]).
     #[must_use]
     pub fn notes(&self) -> Vec<String> {
         let pending = (0..LEVELS).map(|k| self.clipmap.pending(k)).sum();
-        crate::light_shadow::notes(&self.cap, pending)
+        crate::light_shadow::notes_with_clip(
+            &self.cap,
+            pending,
+            self.clipped_far,
+            self.max_r_cut,
+            self.outer_radius(),
+        )
     }
 
     /// The rays, steps, clipped rays and cells the shader has counted so far (the counts that
@@ -1178,6 +1302,7 @@ impl LightVolume {
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
         self.fill(gpu, encoder, &fills, solid);
+        self.history_eye = Some(eye.map(|v| v as f32));
         fills
     }
 
@@ -1202,6 +1327,7 @@ impl LightVolume {
             gpu.queue.submit([encoder.finish()]);
             self.submitted();
         }
+        self.history_eye = Some(eye.map(|v| v as f32));
         fills
     }
 
@@ -1272,14 +1398,20 @@ impl LightVolume {
         // latency (the longest cell's, a dependent chain) however few cells it holds, and the
         // dispatches of a pass wait for one another, so a frame of many small boxes cost many.
         let mut dispatches: [Option<u32>; LEVELS] = [None; LEVELS];
+        let shifts = self.clipmap.shifts();
+        let history_eye = match self.history_eye {
+            Some(e) => [e[0], e[1], e[2], 1.0],
+            None => [0.0; 4],
+        };
         for (level, dispatch) in dispatches.iter_mut().enumerate() {
             let mut u = FillUniform {
-                head: [level as u32, 0, 0, 0],
+                head: [level as u32, 0, 0, shifts[level]],
                 scene: [scene.pitch, scene.epsilon, 0.0, 0.0],
                 shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
                 caps: [scene.max_nodes, self.fault, self.frame, 0],
                 roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
                 shadow: [u32::from(shadows), self.strata, u32::from(self.fast_partial_vis), 0],
+                history_eye,
                 boxes: [FillBoxUniform::zeroed(); FILL_SLOTS],
             };
             let mut workgroups = 0u32;
@@ -1333,7 +1465,7 @@ impl LightVolume {
     pub fn fetch_for(&self, target: [f64; 3]) -> Fetch {
         let boxes =
             std::array::from_fn(|k| self.clipmap.resident(k).unwrap_or(Box3 { lo: [0; 3], hi: [0; 3] }));
-        let mut f = Fetch::new(self.clipmap.pitch, target, boxes);
+        let mut f = Fetch::new_with_shifts(self.clipmap.pitch, target, boxes, self.clipmap.shifts());
         f.on = self.scene.is_some();
         f
     }

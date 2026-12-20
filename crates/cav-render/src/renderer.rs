@@ -1929,6 +1929,7 @@ impl Renderer {
     pub fn world_counts(&self) -> ([usize; 3], Vec<String>) {
         let world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut notes = world.notes.clone();
+        notes.extend(world.light_notes.iter().cloned());
         if let Some(note) = self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             notes.push(note);
         }

@@ -4185,6 +4185,8 @@ pub struct WorldGpu {
     pub ao_diagonal_unflipped: bool,
     /// What could not be drawn this frame, and why (at most a line each).
     pub notes: Vec<String>,
+    /// User-visible light-volume notes/badges (e.g. far-emitter clip rule or fill/ray caps).
+    pub light_notes: Vec<String>,
     /// Whether meshes wanted this frame were left for later frames ([`MAX_MESHES_PER_DRAW`]).
     pub incomplete: bool,
     /// Legacy ray-marched overdraw metric (`0.0` since `TASK-S25-48`).
@@ -4717,14 +4719,13 @@ fn collect_solid_voxels_in_box(
 /// Returns whether a `LightVolume` cell (`2 << level` voxels per side) should be marked solid
 /// (`alpha == 1`) by checking the 8 central voxels surrounding the cell's sample centre (`>= 4`
 /// solid), falling back to coarse `bricks` whenever no `L0` chunk covers the cell.
-fn light_cell_is_solid_in_occupancy(
+fn light_cell_is_solid_in_occupancy_with_step(
     occ: &ShadowOccupancy,
     cached_chunk: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
     cached_brick: &mut Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>,
-    level: usize,
+    step: i64,
     cell: [i64; 3],
 ) -> bool {
-    let step = crate::light_volume::cell_voxels(level);
     let base = cell.map(|c| c * step + step / 2 - 1);
     let key = ChunkKey::new(base[0].div_euclid(32), base[1].div_euclid(32), base[2].div_euclid(32));
     let chunk = if let Some((cached_key, cached_cells)) = cached_chunk.as_ref()
@@ -4774,6 +4775,23 @@ fn light_cell_is_solid_in_occupancy(
         }
     }
     false
+}
+
+#[cfg(test)]
+fn light_cell_is_solid_in_occupancy(
+    occ: &ShadowOccupancy,
+    cached_chunk: &mut Option<(ChunkKey, Arc<ChunkCells>)>,
+    cached_brick: &mut Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>,
+    level: usize,
+    cell: [i64; 3],
+) -> bool {
+    light_cell_is_solid_in_occupancy_with_step(
+        occ,
+        cached_chunk,
+        cached_brick,
+        crate::light_volume::cell_voxels(level),
+        cell,
+    )
 }
 
 #[cfg(test)]
@@ -4840,6 +4858,7 @@ impl WorldGpu {
         self.manual_light = group.is_some();
         self.auto_light = None;
         self.auto_light_pending = false;
+        self.light_notes.clear();
         self.light = group;
         if self.light.is_none() {
             self.haze_cores.clear();
@@ -4856,6 +4875,7 @@ impl WorldGpu {
     ) {
         self.set_light(volume.map(|v| v.fetch_group().clone()));
         if let Some(v) = volume {
+            self.light_notes = v.notes();
             self.haze_cores = v.haze_cores().to_vec();
             self.haze_grid_origin = grid_origin;
             self.haze_cell0_m = Some(crate::light_volume::cell_metres(v.pitch(), 0) as f32);
@@ -5268,6 +5288,7 @@ impl WorldGpu {
             handover_options: self.handover_options,
             manual_light: keep_manual,
             light: if keep_manual { self.light.take() } else { None },
+            light_notes: if keep_manual { std::mem::take(&mut self.light_notes) } else { Vec::new() },
             haze_cores: if keep_manual { std::mem::take(&mut self.haze_cores) } else { Vec::new() },
             haze_grid_origin: if keep_manual { self.haze_grid_origin } else { cav_core::Vec3::ZERO },
             haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
@@ -5500,6 +5521,7 @@ impl WorldGpu {
 
     pub(crate) fn clear_auto_light_pending(&mut self) {
         self.auto_light_pending = false;
+        self.light_notes.clear();
     }
 
     /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
@@ -5521,14 +5543,19 @@ impl WorldGpu {
     ) {
         if self.manual_light || frame.glow.is_empty() {
             self.auto_light_pending = false;
+            if !self.manual_light {
+                self.light_notes.clear();
+            }
             return;
         }
         let Some(grid) = frame.grid else {
             self.auto_light_pending = false;
+            self.light_notes.clear();
             return;
         };
         let Some(world_spec) = scene.world.as_ref() else {
             self.auto_light_pending = false;
+            self.light_notes.clear();
             return;
         };
         if self.world != frame.world {
@@ -5539,11 +5566,13 @@ impl WorldGpu {
             let Ok(tree) = sim_world.emitters() else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
+                self.light_notes.clear();
                 return;
             };
             if tree.is_empty() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
+                self.light_notes.clear();
                 return;
             }
             let field = cav_sim::world::emitters::WorldEmitters::from_world(&sim_world);
@@ -5593,6 +5622,7 @@ impl WorldGpu {
         }
         let Some((_, AutoLightState::Active(active))) = &mut self.auto_light else {
             self.auto_light_pending = false;
+            self.light_notes.clear();
             return;
         };
         let target_rel = (camera.origin - grid.origin).to_array();
@@ -5617,12 +5647,14 @@ impl WorldGpu {
                 std::cell::RefCell::new(None);
             let last_brick: std::cell::RefCell<Option<(u8, ChunkKey, Arc<cav_core::voxel::world::Brick>)>> =
                 std::cell::RefCell::new(None);
+            let cell_steps: [i64; crate::light_volume::LEVELS] =
+                std::array::from_fn(|k| active.volume.cell_voxels(k));
             let solid = |level: usize, cell: [i64; 3]| -> bool {
-                light_cell_is_solid_in_occupancy(
+                light_cell_is_solid_in_occupancy_with_step(
                     &snapshot,
                     &mut last_chunk.borrow_mut(),
                     &mut last_brick.borrow_mut(),
-                    level,
+                    cell_steps[level],
                     cell,
                 )
             };
@@ -5666,6 +5698,7 @@ impl WorldGpu {
         }
         self.auto_light_pending =
             (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        self.light_notes = active.volume.notes();
         self.light = Some(active.volume.fetch_group().clone());
         self.haze_cores = active.volume.haze_cores().to_vec();
         self.haze_grid_origin = grid.origin;
@@ -13511,5 +13544,20 @@ mod tests {
 
         // Paired failing control: invalid WGSL fails naga parse.
         assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
+    }
+
+    #[test]
+    fn data_look_and_cleared_light_emit_no_light_notes() {
+        let mut world = WorldGpu::default();
+        world.light_notes.push("emitter light clipped: test badge".to_owned());
+        world.clear_auto_light_pending();
+        assert!(world.light_notes.is_empty(), "clearing auto-light (Data look) clears light notes");
+        world.light_notes.push("emitter light clipped: test badge".to_owned());
+        world.set_light(None);
+        assert!(world.light_notes.is_empty(), "set_light(None) clears light notes");
+        assert!(
+            world.light.is_none() && world.auto_light.is_none(),
+            "Data look allocates 0 B for light volume"
+        );
     }
 }

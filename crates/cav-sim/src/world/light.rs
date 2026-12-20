@@ -181,8 +181,11 @@ pub struct LightScene<'a> {
     tree: &'a EmitterTree,
     occupancy: Option<&'a Occupancy>,
     chunks: BTreeMap<ChunkKey, ChunkLeaves>,
-    /// How many leaves each node holds, `[colour][lobe]`.
+    /// How many loaded leaves each node holds, `[colour][lobe]`.
     counts: BTreeMap<NodeKey, Counts>,
+    /// Per-node `[bool; 3]` flag: true when the node itself or a descendant in colour `c` is an
+    /// unloaded coarse summary node (not backed by loaded `L0` leaves).
+    unloaded: BTreeMap<NodeKey, [bool; 3]>,
     top: u8,
 }
 
@@ -251,6 +254,23 @@ impl<'a> LightScene<'a> {
         occupancy: Option<&'a Occupancy>,
         params: LightParams,
     ) -> Result<Self, String> {
+        Self::new_with_loaded(field, tree, occupancy, params, &|_| true)
+    }
+
+    /// As [`Self::new`], reading `L0` leaves from `field` only for chunks where `is_loaded(key)`
+    /// returns `true`. Chunks where `is_loaded(key)` is `false` are represented by the coarsest
+    /// resident [`EmitterTree`] node summaries above them (far and unloaded emitters still light the
+    /// scene; when a chunk loads, the unshadowed field changes by at most `ε`).
+    ///
+    /// # Errors
+    /// Words when the field fails, or when the occupancy is on another grid.
+    pub fn new_with_loaded(
+        field: &dyn EmitterField,
+        tree: &'a EmitterTree,
+        occupancy: Option<&'a Occupancy>,
+        params: LightParams,
+        is_loaded: &dyn Fn(ChunkKey) -> bool,
+    ) -> Result<Self, String> {
         cav_prof::span!(L1, "light.scene");
         if let Some(o) = occupancy {
             let g = o.grid();
@@ -260,8 +280,16 @@ impl<'a> LightScene<'a> {
         }
         let mut chunks = BTreeMap::new();
         let mut counts: BTreeMap<NodeKey, Counts> = BTreeMap::new();
-        for (node, _) in tree.level(0) {
+        let mut unloaded: BTreeMap<NodeKey, [bool; 3]> = BTreeMap::new();
+        for (node, summary) in tree.level(0) {
             let key = node.key;
+            if !is_loaded(key) {
+                let flags = std::array::from_fn(|c| summary.channel_flux(c).is_ok_and(|f| f > 0));
+                if flags.iter().any(|&b| b) {
+                    unloaded.insert(node, flags);
+                }
+                continue;
+            }
             let mut leaves: ChunkLeaves = Default::default();
             for emitting in field.emitters_in(key)? {
                 if emitting.emission.is_dark() {
@@ -300,11 +328,24 @@ impl<'a> LightScene<'a> {
         }
         let top = u8::try_from(tree.levels().saturating_sub(1)).unwrap_or(u8::MAX);
         for level in 1..=top {
-            let nodes: Vec<NodeKey> = tree.level(usize::from(level)).map(|(n, _)| n).collect();
-            for node in nodes {
+            let nodes: Vec<(NodeKey, &EmitterSummary)> = tree.level(usize::from(level)).collect();
+            for (node, summary) in nodes {
                 let mut n = [[0u32; 7]; 3];
+                let mut any_loaded = false;
+                let mut any_child = false;
+                let mut child_unloaded = [false; 3];
                 for o in 0..8 {
-                    if let Some(k) = counts.get(&node.child(o)) {
+                    let child = node.child(o);
+                    if tree.get(child).is_some() {
+                        any_child = true;
+                        if let Some(cu) = unloaded.get(&child) {
+                            for c in 0..3 {
+                                child_unloaded[c] |= cu[c];
+                            }
+                        }
+                    }
+                    if let Some(k) = counts.get(&child) {
+                        any_loaded = true;
                         for c in 0..3 {
                             for l in 0..7 {
                                 n[c][l] += k[c][l];
@@ -312,10 +353,20 @@ impl<'a> LightScene<'a> {
                         }
                     }
                 }
-                counts.insert(node, n);
+                if any_loaded {
+                    counts.insert(node, n);
+                }
+                // If the tree has no nodes below `node` (e.g. a coarse-only tree) or if all
+                // children in colour `c` are unloaded/absent, mark `node` unloaded in `c`.
+                let flags = std::array::from_fn(|c| {
+                    if any_child { child_unloaded[c] } else { summary.channel_flux(c).is_ok_and(|f| f > 0) }
+                });
+                if flags.iter().any(|&b| b) {
+                    unloaded.insert(node, flags);
+                }
             }
         }
-        Ok(Self { params, tree, occupancy, chunks, counts, top })
+        Ok(Self { params, tree, occupancy, chunks, counts, unloaded, top })
     }
 
     /// The parameters.
@@ -563,13 +614,29 @@ impl<'a> LightScene<'a> {
         }
     }
 
+    /// Whether group `g` carries any flux in colour `c` (loaded or unloaded).
+    fn has_channel_flux(&self, g: Group, c: usize) -> bool {
+        match g {
+            Group::Node(node) => self.tree.get(node).is_some_and(|s| s.channel_flux(c).is_ok_and(|f| f > 0)),
+            Group::Slice { lo, hi, .. } => hi > lo,
+        }
+    }
+
+    /// Whether group `g` has any unloaded coarse summary in colour `c`.
+    fn has_unloaded(&self, g: Group, c: usize) -> bool {
+        match g {
+            Group::Node(node) => self.unloaded.get(&node).is_some_and(|f| f[c]),
+            Group::Slice { .. } => false,
+        }
+    }
+
     /// Splits a group into the groups it is made of.
     fn children(&self, g: Group, c: usize) -> Vec<Group> {
         match g {
-            Group::Node(node) if node.level > 0 => (0..8)
-                .map(|o| Group::Node(node.child(o)))
-                .filter(|&k| self.count(k, c, &[true; 7]) > 0)
-                .collect(),
+            Group::Node(node) if node.level > 0 && self.count(g, c, &[true; 7]) > 0 => {
+                (0..8).map(|o| Group::Node(node.child(o))).filter(|&k| self.has_channel_flux(k, c)).collect()
+            }
+            Group::Node(node) if node.level > 0 => Vec::new(),
             Group::Node(node) => (0..7)
                 .filter_map(|lobe| {
                     let n = self.leaves_of(node.key, c, lobe).len();
@@ -620,17 +687,67 @@ impl<'a> LightScene<'a> {
         which
     }
 
+    /// Whether the point sees a lobe centroid (for an unloaded coarse summary node): a ray to the
+    /// air side half a voxel in front of it.
+    fn clear_point(&self, p: [f64; 3], pos: [f64; 3], lobe: usize, rays: &mut u64) -> bool {
+        let Some(occupancy) = self.occupancy else { return true };
+        let target = if lobe == 6 {
+            pos
+        } else {
+            let n = Lobe::ALL[lobe].normal();
+            let step = 0.5 * self.params.pitch;
+            [0, 1, 2].map(|a| pos[a] + n[a] as f64 * step)
+        };
+        *rays += 1;
+        let cast = occupancy.cast(
+            Vec3::new(p[0], p[1], p[2]),
+            Vec3::new(target[0] - p[0], target[1] - p[1], target[2] - p[2]),
+            1.0,
+        );
+        cast.hit.is_none() && !cast.stopped
+    }
+
     /// One colour's light of a group at `ctx.p`, added to `ctx.acc`.
     fn eval(&self, g: Group, c: usize, ctx: &mut Ctx<'_>) {
-        let total = self.count(g, c, &[true; 7]);
-        if total == 0 {
+        if !self.has_channel_flux(g, c) {
             return;
         }
-        if total <= DIRECT {
+        let total = self.count(g, c, &[true; 7]);
+        let mixed_unloaded = self.has_unloaded(g, c);
+        if !mixed_unloaded && total <= DIRECT {
             self.each_face(g, c, &mut |leaf, lobe| self.add_leaf(leaf, lobe, ctx));
             return;
         }
         let Some(info) = self.info(g, c) else { return };
+        if total == 0 {
+            // Pure unloaded coarse summary node: no finer children loaded, so evaluate as a node.
+            let which = Self::facing(&info, ctx.p);
+            if !(0..7).any(|l| which[l] && info.weights[l] > 0.0) {
+                return;
+            }
+            let shadowed = ctx.shadows && self.occupancy.is_some() && !ctx.count_only;
+            if !shadowed {
+                self.add_node(&info, ctx);
+                return;
+            }
+            let (mut lit, mut asked) = (0usize, 0usize);
+            for (l, &on) in which.iter().enumerate() {
+                if on && info.weights[l] > 0.0 {
+                    lit += usize::from(self.clear_point(ctx.p, info.lobe_x[l], l, &mut ctx.stats.rays));
+                    asked += 1;
+                }
+            }
+            if lit == asked {
+                self.add_node(&info, ctx);
+            } else if lit > 0 {
+                ctx.stats.nodes += 1;
+                let vis = lit as f64 / asked as f64;
+                for (i, &n) in ctx.normals.iter().enumerate() {
+                    ctx.acc[i] += node_irradiance(ctx.p, n, &info.lobe_x, &info.weights) * vis;
+                }
+            }
+            return;
+        }
         if !self.usable(&info, ctx) {
             for k in self.children(g, c) {
                 self.eval(k, c, ctx);
@@ -641,12 +758,19 @@ impl<'a> LightScene<'a> {
         // it are the same for all of them.
         let which = Self::facing(&info, ctx.p);
         let facing = self.count(g, c, &which);
-        if facing == 0 {
+        let has_facing_flux = (0..7).any(|l| which[l] && info.weights[l] > 0.0);
+        if !has_facing_flux || (!mixed_unloaded && facing == 0) {
             return;
         }
         let shadowed = ctx.shadows && self.occupancy.is_some() && !ctx.count_only;
         if !shadowed {
             self.add_node(&info, ctx);
+            return;
+        }
+        if mixed_unloaded && facing <= DIRECT {
+            for k in self.children(g, c) {
+                self.eval(k, c, ctx);
+            }
             return;
         }
         if facing <= DIRECT {
@@ -691,7 +815,7 @@ impl<'a> LightScene<'a> {
             .tree
             .level(usize::from(self.top))
             .map(|(n, _)| Group::Node(n))
-            .filter(|&g| self.count(g, c, &[true; 7]) > 0)
+            .filter(|&g| self.has_channel_flux(g, c))
             .collect();
         roots.sort_by_key(|g| match g {
             Group::Node(n) => n.key,

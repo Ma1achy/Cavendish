@@ -15,3 +15,59 @@ Branch `task/TASK-S21-12`. Brief: `plan/tasks.yaml` (`TASK-S21-12`); `docs/resea
 | `EL-3` (`T8`) | Path independence on the GPU (pure function of `(cell, node)`, zero history) | The GPU cut and cell irradiance depend strictly on `(cell, node)` and the world (zero camera coordinates, zero previous-frame eye/cut history, zero frame counter). Driving two distinct camera paths arriving at the same final eye/cell (Path A: approaching from far outside; Path B: approaching from nearby / opposite direction) produces **bit-identical** GPU texture bytes at every resident cell across all `3` clipmap levels (`0` differing texels). | **Camera-history cut control:** enabling a history-dependent ratchet cut (biasing the gate from previous camera position along the path) produces differing GPU bytes at the same resident cell between Path A and Path B. |
 | `EL-4` | Coarse world nodes resident (far & unloaded emitters) + far-emitter clip rule & badge | **Coarse world nodes resident:** `LightScene`, `FlatLight`, and `light_volume.wgsl` light the scene from resident coarse `EmitterTree` nodes (`level >= 1`, `child_count == 0, face_count == 0`) when `L0` chunks are unloaded (both unshadowed and shadowed via coarse `ShadowOccupancy` / lobe-centroid rays); loading the `L0` chunks shifts the unshadowed field at cells passing the gate by at most **`ε` (`<= 5 %`)** without pop-out or cutoff. **Far-emitter clip rule & badge:** `E_MIN = 2⁻¹⁰ · π`, `cut_off_radius = sqrt(flux_over_pi / E_MIN)`. `LightVolume` raises the outer level's cell pitch (`outer_shift` from `2` up to `MAX_OUTER_SHIFT`) until the outer clipmap radius reaches `max_r_cut` so bright far emitters light surfaces past the default level-2 radius. When `max_r_cut` exceeds the capped outer radius, `LightVolume::notes()` emits `"emitter light clipped: ..."`, wired via `WorldGpu::light_notes` -> `Renderer::world_counts().1` -> `cav-app` warnings/badges, while `LookSpec::data()` and non-`Shaded` styles emit `0` light notes and allocate `0 B` VRAM. | **Control A (no coarse fallback):** omitting unloaded coarse nodes (`child_count == 0, face_count == 0`) leaves the scene dark (`0` irradiance) while `L0` chunks are unloaded (`100 %` error). **Control B (no outer-pitch raise / capped):** keeping `outer_shift` fixed at `2` clips a bright emitter beyond the default level-2 radius (`0` irradiance at `r > default_radius`) and triggers the `"emitter light clipped"` badge. |
 | `EL-5` | WGSL / WebGPU hygiene, `wasm32`, `cav-prof`, and workspace build | `light_volume.wgsl` and `world_render.wgsl` pass `naga` validation, respect core WebGPU limits (`<= 8` storage buffers per stage, bounded loops), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --target wasm32-unknown-unknown -p cav-app`, and non-GPU unit tests (`cav-sim`, `cav-render --lib`, `cav-engine`, `cav-app`, `xtask`) pass with zero `unsafe` and zero uncatalogued `cav_prof::span!` macros. | — |
+
+---
+
+## 2. Implementation summary & non-GPU verification results
+
+### 2.1 Architecture & changes implemented
+
+- **`crates/cav-core/src/voxel/light.rs` (`E_MIN`, `cut_off_radius`):**
+  - Added `E_MIN = π / 1024.0` (`2⁻¹⁰ · π`) and `cut_off_radius(flux_over_pi) = sqrt(flux_over_pi / E_MIN)` (returning `0.0` for non-positive or non-finite inputs), matching `docs/research/emissive-light.md` §5 (`45.14 m` for `L = 100`, `A = 0.0625 m²`; `9.03 m` for `L = 4`).
+- **`crates/cav-sim/src/world/emitters.rs` & `crates/cav-sim/src/world/light.rs` (`LightScene::new_with_loaded`):**
+  - Added `EmitterTree::coarse_glow_any_cover` as the paired `T7` failing control (brightest child radiance applied across the coarse parent node instead of area-weighted mean).
+  - Added `LightScene::new_with_loaded(field, tree, occupancy, params, is_loaded)` recording unloaded chunk/subtree flags per colour channel (`unloaded: BTreeMap<NodeKey, [bool; 3]>`) so unloaded `L0` chunks evaluate via resident coarse `EmitterTree` summaries without calling `field.emitters_in` on unloaded chunks, casting lobe-centroid visibility rays (`clear_point`) through coarse `Occupancy` when shadowed, while mixed loaded/unloaded ancestors split to their children cleanly.
+- **`crates/cav-sim/src/world/light/flat.rs` (`FlatLight` layout & controls):**
+  - Used spare node words `W_SIDE = 51` (`info.side as f32`), `W_LEVEL = 52` (`node.level`), and `W_FLAGS = 53` (`FLAG_UNLOADED_NODE = 1`, `FLAG_MIXED_UNLOADED = 2`), leaving pure unloaded summary nodes with `W_TOTAL = 0` and `W_COUNTS = 0` so ancestor `nth_face` walks skip them without misindexing.
+  - Added `FlatLight::max_cut_off_radius`, `FlatLight::with_any_cover_coarse_nodes` (`T7` control), and `FlatLight::ambient_cube_with_history`, implementing planted control arms `fault = 3` (typical-error fit `0.1 (s/d)² <= ε`), `fault = 4` (camera-history ratchet cut), and `fault = 5` (drop nodes over `max_nodes` without raising `ε`).
+- **`crates/cav-sim/src/world/light/shadow.rs` & `crates/cav-render/src/light_shadow.rs`:**
+  - Scaled `longest = LONGEST >> self.level.saturating_sub(2).min(6)` in `BlockGrid::cast` to prevent `i32` overflow in Amanatides–Woo crossing numerators when `outer_shift > 2`.
+  - Updated `ShadowWindows::sync` to shift voxel queries by `self.grids[level].level()` instead of hardcoded `level as u32`.
+  - Added `notes_with_clip(cap, pending, far_clipped, max_r_cut, outer_radius)` emitting `"emitter light clipped: brightest emitter reaches {max_r_cut:.1} m past the {outer_radius:.1} m outer volume"`.
+- **`crates/cav-render/src/light_volume.rs` & `crates/cav-render/src/light_volume.wgsl`:**
+  - Added `DEFAULT_OUTER_SHIFT = 2` and `MAX_OUTER_SHIFT = 5`. `Clipmap` stores per-level `shifts: [u32; LEVELS]`, passed to `cs_fill` in `FillUniform::head[3]` and to `Fetch::new_with_shifts`. `LightVolume::set_scene` selects the smallest `shift in 2..=max_outer_shift` covering `flat.max_cut_off_radius()` against `RAMP_END * pitch * (2 << shift)`, updates `Clipmap` and `ShadowWindows::set_levels`, and records `clipped_far`.
+  - Transliterated `usable`, `clear_point`, unloaded/mixed coarse node traversal, and control arms `fault = 3, 4, 5` one-for-one in `light_volume.wgsl` (`Fill::history_eye` occupies 16 bytes; `size_of::<FillUniform>() = 2192 <= 2304`), preserving strict `(cell, node)` path independence under normal execution (`fault = 0`).
+- **`crates/cav-render/src/world.rs` & `crates/cav-render/src/renderer.rs`:**
+  - Passed `active.volume.cell_voxels(level)` into `light_cell_is_solid_in_occupancy_with_step`.
+  - Stored `WorldGpu::light_notes` from `LightVolume::notes()` (cleared on `clear_auto_light_pending`, `set_light(None)`, `reset_for_world`, and early empty returns so `LookSpec::data()` / unlit looks emit `0` notes and allocate `0 B`), and appended `world.light_notes` in `Renderer::world_counts()`.
+
+### 2.2 Non-GPU verification results
+
+All non-GPU verification ran via `cargo-s25.ps1` after the final code edit and passed:
+
+| Check | Scope | Result |
+|---|---|---|
+| Formatting | `cargo fmt --all -- --check` | **Passed** |
+| Workspace lints | `cargo clippy --workspace --all-targets -- -D warnings` (compiles `gpu_light.rs` too) | **Passed** (`0` warnings) |
+| Web target | `cargo check --target wasm32-unknown-unknown -p cav-app` | **Passed** |
+| Core unit tests | `cargo nextest run -p cav-core --lib -E 'not test(gpu_) and not test(slow_)'` | **481 passed**, `29` skipped |
+| Sim / Render / Engine / App unit tests | `cargo nextest run -p cav-sim -p cav-render -p cav-engine -p cav-app --lib -E 'not test(gpu_) and not test(slow_)'` | **885 passed**, `73` skipped |
+| Tooling tests | `cargo nextest run -p xtask` | **73 passed**, `0` skipped |
+
+New non-GPU quick tests added (`+8` -> `xtask/floors.txt` `quick 2326`):
+- `cav_sim::world::light::tests::t7_flux_conservation_and_any_cover_fails_conservation`
+- `cav_sim::world::light::tests::t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate`
+- `cav_sim::world::light::tests::cut_off_radius_follows_e_min_for_display_step`
+- `cav_sim::world::light::flat_tests::flat_t7_unloaded_coarse_nodes_match_reference_and_any_cover_fails`
+- `cav_sim::world::light::flat_tests::flat_t8_opposite_corners_fit_history_and_drop_cap_controls`
+- `cav_render::light_volume::tests::outer_shift_clipmap_and_fetch_scale_outer_radius_and_report_clip_badge`
+- `cav_render::light_shadow::tests::shadow_windows_sync_honors_raised_outer_shift`
+- `cav_render::world::tests::data_look_and_cleared_light_emit_no_light_notes`
+
+### 2.3 GPU tests (pending GTX 1660 SUPER execution)
+
+Four GPU integration tests covering `T7`, `T8`, coarse unloaded nodes, the far-emitter clip rule & badge, and all paired failing controls have been compiled via `clippy --all-targets` in `crates/cav-render/tests/gpu_light.rs` (`+4` -> `xtask/floors.txt` `gpu 238`), **pending coordinator execution on GTX 1660 SUPER**:
+- `gpu_t7_flux_conserved_through_levels_and_any_cover_fails`
+- `gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control`
+- `gpu_t8_path_independence_matches_and_history_cut_differs`
+- `gpu_coarse_unloaded_emitters_and_far_clip_rule_with_badge`

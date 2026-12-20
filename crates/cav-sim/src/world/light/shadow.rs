@@ -321,8 +321,11 @@ impl BlockGrid {
         let s = self.level + 1;
         let b = 1i32 << s;
         let range = RANGE * b;
+        // Scale down the max ray length for shift levels > 2 so `(range + b) * den` never
+        // overflows `i32` while remaining far beyond `RANGE * b`.
+        let longest = LONGEST >> self.level.saturating_sub(2).min(6);
         let d = [0, 1, 2].map(|a| target[a] - o[a]);
-        if d.iter().any(|v| v.abs() > LONGEST) {
+        if d.iter().any(|v| v.abs() > longest) {
             return Ray { blocked: false, clipped: true, steps: 0 };
         }
         let tb = target.map(|v| v >> s);

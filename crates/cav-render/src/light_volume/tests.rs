@@ -588,3 +588,27 @@ fn finest_first_plan_covers_each_cell_once_and_starts_at_level_0_center() {
         assert!(seen.values().all(|&n| n == 1), "budgets {budgets:?}: duplicate cells");
     }
 }
+
+#[test]
+fn outer_shift_clipmap_and_fetch_scale_outer_radius_and_report_clip_badge() {
+    let mut clip = Clipmap::new(PITCH);
+    assert_eq!(clip.outer_shift(), DEFAULT_OUTER_SHIFT);
+    assert_eq!(clip.cell_voxels(2), 8);
+    clip.set_outer_shift(4);
+    assert_eq!(clip.outer_shift(), 4);
+    assert_eq!(clip.cell_voxels(2), 32);
+    let eye = [12.0, 12.0, 12.0];
+    let fills = clip.plan(eye, 1 << 20);
+    assert!(!fills.is_empty());
+    let boxes: [Box3; LEVELS] = std::array::from_fn(|k| clip.resident(k).unwrap());
+    let fetch = Fetch::new_with_shifts(PITCH, eye, boxes, clip.shifts());
+    assert!((f64::from(fetch.cell[2]) - PITCH * 32.0).abs() < 1e-6);
+
+    let unclipped =
+        crate::light_shadow::notes_with_clip(&crate::light_shadow::RayCap::new(None), 0, false, 120.0, 240.0);
+    assert!(unclipped.is_empty());
+    let clipped =
+        crate::light_shadow::notes_with_clip(&crate::light_shadow::RayCap::new(None), 0, true, 900.0, 480.0);
+    assert_eq!(clipped.len(), 1);
+    assert!(clipped[0].contains("emitter light clipped"), "unexpected badge: {clipped:?}");
+}

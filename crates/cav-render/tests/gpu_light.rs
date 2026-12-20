@@ -28,11 +28,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cav_core::voxel::emitter::Emission;
+use cav_core::Vec3;
+use cav_core::voxel::emitter::{Emission, Lobe};
 use cav_core::voxel::world::ChunkKey;
 use cav_gpu::Gpu;
 use cav_render::light_volume::{
-    Fetch, LEVELS, LightVolume, SIDE, cell_metres, cell_voxels, fetch_layout, fetch_source, texel_of,
+    DEFAULT_OUTER_SHIFT, Fetch, LEVELS, LightVolume, MAX_OUTER_SHIFT, SIDE, cell_metres, cell_voxels,
+    fetch_layout, fetch_source, texel_of,
 };
 use cav_sim::world::emitters::{EmitterField, EmitterTree, EmittingCell, chunk_of};
 use cav_sim::world::light::flat::FlatLight;
@@ -487,4 +489,311 @@ fn gpu_the_fetch_is_its_rust_twin() {
     fetch.hard_switch = false;
     let differs = compare(&fetch, &hard);
     assert!(differs > 0.0, "control: the hard switch must differ from the blend, difference {differs:.3e}");
+}
+
+// ---- S21-12: T7 flux conservation, T8 rigorous gate & path independence, unloaded & far clip ----
+
+#[test]
+fn gpu_t7_flux_conserved_through_levels_and_any_cover_fails() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let mut map = BTreeMap::new();
+    map.insert([2, 3, 4], Emission::from_linear_rgb([1.0, 0.5, 0.25], false).unwrap());
+    map.insert([35, 3, 4], Emission::from_linear_rgb([0.5, 1.0, 0.5], false).unwrap());
+    map.insert([67, 5, 6], Emission::from_linear_rgb([0.25, 0.25, 1.0], true).unwrap());
+    let field = Lamps(map);
+    let tree = tree_of(&field);
+    // Exact integer u128 flux conservation across every hierarchy level.
+    let mut level0_flux = [0u128; 3];
+    for (_, sum) in tree.level(0) {
+        for (c, slot) in level0_flux.iter_mut().enumerate() {
+            *slot += sum.channel_flux(c).unwrap();
+        }
+    }
+    let mut root_flux = [0u128; 3];
+    for (_, sum) in tree.level(tree.levels() - 1) {
+        for (c, slot) in root_flux.iter_mut().enumerate() {
+            *slot += sum.channel_flux(c).unwrap();
+        }
+    }
+    assert_eq!(level0_flux, root_flux, "flux must be conserved exactly through levels");
+
+    let scene = LightScene::new(&field, &tree, None, params()).unwrap();
+    let flat = scene.flatten();
+    let any_cover = flat.with_any_cover_coarse_nodes();
+    let eye = [80.0, 48.0, 48.0];
+    let mut vol_exact = volume_with(&gpu, &flat);
+    vol_exact.set_extent(8);
+    let exact_bytes = filled(&gpu, &mut vol_exact, eye, &no_solid);
+    let mut vol_any = volume_with(&gpu, &any_cover);
+    vol_any.set_extent(8);
+    let any_bytes = filled(&gpu, &mut vol_any, eye, &no_solid);
+
+    let box2 = vol_exact.clipmap().resident(2).unwrap();
+    let cell2 = cell_metres(PITCH, 2);
+    let mut checked = 0usize;
+    let mut inflated = 0usize;
+    for bz in box2.lo[2]..box2.hi[2] {
+        for by in box2.lo[1]..box2.hi[1] {
+            for bx in box2.lo[0]..box2.hi[0] {
+                let c = [bx, by, bz];
+                let p = c.map(|v| (v as f64 + 0.5) * cell2);
+                let norm = scene.normal_incidence(p);
+                let t = texel_of(c, SIDE);
+                let mut e_exact = 0.0f32;
+                let mut e_any = 0.0f32;
+                for f in 0..6 {
+                    let n = Lobe::FACES[f].normal().map(|v| v as f64);
+                    let brute = scene.brute_force(p, n, false);
+                    let got = texel(&exact_bytes[2], t, f);
+                    let bad = texel(&any_bytes[2], t, f);
+                    e_exact += got[0];
+                    e_any += bad[0];
+                    for ch in 0..3 {
+                        assert!(
+                            (f64::from(got[ch]) - brute[ch]).abs() <= 0.055 * norm[ch] + 1e-4,
+                            "T7 GPU exact mismatch at {c:?}: {} vs {}",
+                            got[ch],
+                            brute[ch]
+                        );
+                    }
+                }
+                checked += 1;
+                if e_exact > 1e-5 && e_any > 1.3 * e_exact {
+                    inflated += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 0 && inflated > 0,
+        "control: any-cover never inflated coarse cells ({inflated}/{checked})"
+    );
+}
+
+#[test]
+fn gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    // Opposite corners of chunk (0,0,0) (s = 32 * 0.25 = 8 m).
+    let mut map = BTreeMap::new();
+    map.insert([1, 1, 1], Emission::from_linear_rgb([1.0, 1.0, 1.0], false).unwrap());
+    map.insert([30, 30, 30], Emission::from_linear_rgb([1.0, 1.0, 1.0], false).unwrap());
+    let field = Lamps(map);
+    let tree = tree_of(&field);
+    let scene = LightScene::new(&field, &tree, None, params()).unwrap();
+    let flat_gate = scene.flatten();
+    let mut flat_fit = flat_gate.clone();
+    flat_fit.fault = 3;
+
+    let eye = [22.0, 16.0, 16.0];
+    let mut vol_gate = volume_with(&gpu, &flat_gate);
+    vol_gate.set_extent(8);
+    let gate_bytes = filled(&gpu, &mut vol_gate, eye, &no_solid);
+    let mut vol_fit = volume_with(&gpu, &flat_fit);
+    vol_fit.set_extent(8);
+    let fit_bytes = filled(&gpu, &mut vol_fit, eye, &no_solid);
+
+    let box2 = vol_gate.clipmap().resident(2).unwrap();
+    let cell2 = cell_metres(PITCH, 2);
+    let mut worst_gate = 0.0f64;
+    let mut worst_fit = 0.0f64;
+    for bz in box2.lo[2]..box2.hi[2] {
+        for by in box2.lo[1]..box2.hi[1] {
+            for bx in box2.lo[0]..box2.hi[0] {
+                let c = [bx, by, bz];
+                let p = c.map(|v| (v as f64 + 0.5) * cell2);
+                let norm = scene.normal_incidence(p)[0];
+                let t = texel_of(c, SIDE);
+                for f in 0..6 {
+                    let n = Lobe::FACES[f].normal().map(|v| v as f64);
+                    let all = scene.brute_force(p, n, false)[0];
+                    let g = f64::from(texel(&gate_bytes[2], t, f)[0]);
+                    let ft = f64::from(texel(&fit_bytes[2], t, f)[0]);
+                    if all >= 0.2 * norm {
+                        worst_gate = worst_gate.max((g - all).abs() / all);
+                        worst_fit = worst_fit.max((ft - all).abs() / all);
+                    }
+                }
+            }
+        }
+    }
+    assert!(worst_gate <= 0.055, "GPU rigorous gate worst relative error {worst_gate}");
+    assert!(worst_fit > 0.15, "control: GPU fit rule worst relative error {worst_fit} must exceed 15%");
+
+    // Over-cap scene: raise-epsilon design preserves flux while DropOverCap control loses flux.
+    let mut rng = Rng(81);
+    let mut many = BTreeMap::new();
+    for i in 0..64 {
+        let cell = [0, 1, 2].map(|_| (rng.below(192) / 3) as i64 * 3);
+        many.insert(cell, Emission::from_linear_rgb([1.0, 1.0, 1.0], i % 8 == 0).unwrap());
+    }
+    let multi_field = Lamps(many);
+    let multi_tree = tree_of(&multi_field);
+    let cap_scene =
+        LightScene::new(&multi_field, &multi_tree, None, LightParams { max_nodes: 4, ..params() }).unwrap();
+    let flat_cap = cap_scene.flatten();
+    let mut flat_drop = flat_cap.clone();
+    flat_drop.fault = 5;
+    let cap_eye = [28.0, 28.0, 28.0];
+    let mut vol_cap = volume_with(&gpu, &flat_cap);
+    vol_cap.set_extent(8);
+    let cap_bytes = filled(&gpu, &mut vol_cap, cap_eye, &no_solid);
+    let mut vol_drop = volume_with(&gpu, &flat_drop);
+    vol_drop.set_extent(8);
+    let drop_bytes = filled(&gpu, &mut vol_drop, cap_eye, &no_solid);
+    let cap_box = vol_cap.clipmap().resident(2).unwrap();
+    let mut sum_cap = 0.0f64;
+    let mut sum_drop = 0.0f64;
+    for bz in cap_box.lo[2]..cap_box.hi[2] {
+        for by in cap_box.lo[1]..cap_box.hi[1] {
+            for bx in cap_box.lo[0]..cap_box.hi[0] {
+                let t = texel_of([bx, by, bz], SIDE);
+                for f in 0..6 {
+                    sum_cap += f64::from(texel(&cap_bytes[2], t, f)[0]);
+                    sum_drop += f64::from(texel(&drop_bytes[2], t, f)[0]);
+                }
+            }
+        }
+    }
+    assert!(sum_cap > 0.0 && sum_drop < 0.8 * sum_cap, "GPU drop-cap {sum_drop} vs raised eps {sum_cap}");
+}
+
+#[test]
+fn gpu_t8_path_independence_matches_and_history_cut_differs() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let mut map = BTreeMap::new();
+    map.insert([1, 1, 1], Emission::from_linear_rgb([1.0, 0.8, 0.6], false).unwrap());
+    map.insert([30, 30, 30], Emission::from_linear_rgb([1.0, 0.8, 0.6], false).unwrap());
+    let field = Lamps(map);
+    let tree = tree_of(&field);
+    let flat_pure = LightScene::new(&field, &tree, None, params()).unwrap().flatten();
+
+    let near_start = [36.0, 20.0, 20.0];
+    let far_start = [200.0, 20.0, 20.0];
+    let arrive = [40.0, 20.0, 20.0];
+
+    let run_path = |flat: &FlatLight, start: [f64; 3]| -> [Vec<u8>; 3] {
+        let mut vol = volume_with(&gpu, flat);
+        vol.set_extent(8);
+        let _ = filled(&gpu, &mut vol, start, &no_solid);
+        filled(&gpu, &mut vol, arrive, &no_solid)
+    };
+
+    let bytes_a = run_path(&flat_pure, near_start);
+    let bytes_b = run_path(&flat_pure, far_start);
+    for k in 0..LEVELS {
+        assert_eq!(bytes_a[k], bytes_b[k], "level {k}: pure cut must be bit-identical regardless of path");
+    }
+
+    let mut flat_hist = flat_pure;
+    flat_hist.fault = 4;
+    let hist_a = run_path(&flat_hist, near_start);
+    let hist_b = run_path(&flat_hist, far_start);
+    assert_ne!(hist_a[2], hist_b[2], "control: camera-history cut must differ between two camera paths");
+}
+
+#[test]
+fn gpu_coarse_unloaded_emitters_and_far_clip_rule_with_badge() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    // Unloaded far chunk still lights scene seamlessly within gate.
+    let mut map = BTreeMap::new();
+    let far_chunk = ChunkKey::new(3, 0, 0);
+    map.insert([4, 16, 16], Emission::from_linear_rgb([0.5, 0.5, 0.5], false).unwrap());
+    for dy in 0..2 {
+        for dz in 0..2 {
+            map.insert([98, 15 + dy, 15 + dz], Emission::from_linear_rgb([2.0, 1.5, 1.0], false).unwrap());
+        }
+    }
+    let field = Lamps(map);
+    let tree = tree_of(&field);
+    let full = LightScene::new(&field, &tree, None, params()).unwrap();
+    let partial = LightScene::new_with_loaded(&field, &tree, None, params(), &|k| k != far_chunk).unwrap();
+    let flat_partial = partial.flatten();
+    let eye = [12.0, 4.0, 4.0];
+    let mut vol_partial = volume_with(&gpu, &flat_partial);
+    vol_partial.set_extent(8);
+    let partial_bytes = filled(&gpu, &mut vol_partial, eye, &no_solid);
+    let c2 = [6, 2, 2];
+    let p2 = c2.map(|v| (v as f64 + 0.5) * cell_metres(PITCH, 2));
+    let t2 = texel_of(c2, SIDE);
+    let norm = full.normal_incidence(p2);
+    let mut total_unloaded = 0.0f32;
+    for f in 0..6 {
+        let n = Lobe::FACES[f].normal().map(|v| v as f64);
+        let brute = full.brute_force(p2, n, false);
+        let got = texel(&partial_bytes[2], t2, f);
+        total_unloaded += got[0];
+        for ch in 0..3 {
+            assert!(
+                (f64::from(got[ch]) - brute[ch]).abs() <= 0.055 * norm[ch] + 1e-4,
+                "unloaded GPU texel delta at face {f} ch {ch}: {} vs {}",
+                got[ch],
+                brute[ch]
+            );
+        }
+    }
+    assert!(total_unloaded > 0.0, "unloaded coarse node must illuminate scene");
+    // No-coarse-fallback control gives zero light.
+    let empty_tree = EmitterTree::from_chunks(Vec::new(), 4).unwrap();
+    let flat_empty = LightScene::new(&Lamps(BTreeMap::new()), &empty_tree, None, params()).unwrap().flatten();
+    let mut vol_empty = volume_with(&gpu, &flat_empty);
+    vol_empty.set_extent(8);
+    let empty_bytes = filled(&gpu, &mut vol_empty, eye, &no_solid);
+    assert_eq!(texel(&empty_bytes[2], t2, 1)[0], 0.0, "control: empty tree produces zero");
+
+    // Far-emitter clip rule: bright emitter r_cut ~ 142.7 m (> default 60 m outer radius) raises outer_shift cleanly.
+    let mut bright = BTreeMap::new();
+    bright.insert([16, 16, 16], Emission::from_linear_rgb([1000.0, 1000.0, 1000.0], false).unwrap());
+    let bright_field = Lamps(bright);
+    let bright_tree = tree_of(&bright_field);
+    let bright_flat = LightScene::new(&bright_field, &bright_tree, None, params()).unwrap().flatten();
+    let mut vol_raised = volume_with(&gpu, &bright_flat);
+    assert!(
+        vol_raised.outer_shift() > DEFAULT_OUTER_SHIFT && vol_raised.outer_shift() <= MAX_OUTER_SHIFT,
+        "expected raised outer shift, got {}",
+        vol_raised.outer_shift()
+    );
+    assert!(!vol_raised.is_far_clipped(), "r_cut ~ 142.7 m must fit within MAX_OUTER_SHIFT");
+    assert!(!vol_raised.notes().iter().any(|n| n.contains("emitter light clipped")));
+    vol_raised.set_extent(8);
+    let raised_eye = [90.0, 4.0, 4.0];
+    let raised_bytes = filled(&gpu, &mut vol_raised, raised_eye, &no_solid);
+    let raised_cell = vol_raised.clipmap().resident(2).unwrap().lo.map(|v| v + 4);
+    let raised_val = texel(&raised_bytes[2], texel_of(raised_cell, SIDE), 1)[0];
+    assert!(raised_val > 0.0, "raised outer clipmap must light at 90 m, got {raised_val}");
+    // Control: capping max_outer_shift at default (2 -> 60 m) clips and surfaces badge.
+    let mut vol_no_raise = LightVolume::new(&gpu, PITCH);
+    vol_no_raise.set_max_outer_shift(DEFAULT_OUTER_SHIFT);
+    vol_no_raise.set_scene(&gpu, &bright_flat).unwrap();
+    assert_eq!(vol_no_raise.outer_shift(), DEFAULT_OUTER_SHIFT);
+    assert!(vol_no_raise.is_far_clipped());
+    assert!(vol_no_raise.notes().iter().any(|n| n.contains("emitter light clipped")));
+
+    // Ultra-bright emitter exceeding MAX_OUTER_SHIFT (480 m) clips with badge wired through WorldGpu.
+    let mut ultra = BTreeMap::new();
+    for dy in 0..4 {
+        for dz in 0..4 {
+            ultra.insert(
+                [16, 16 + dy, 16 + dz],
+                Emission::from_linear_rgb([9000.0, 9000.0, 9000.0], false).unwrap(),
+            );
+        }
+    }
+    let ultra_field = Lamps(ultra);
+    let ultra_tree = tree_of(&ultra_field);
+    let ultra_flat = LightScene::new(&ultra_field, &ultra_tree, None, params()).unwrap().flatten();
+    let vol_clipped = volume_with(&gpu, &ultra_flat);
+    assert_eq!(vol_clipped.outer_shift(), MAX_OUTER_SHIFT);
+    assert!(vol_clipped.is_far_clipped());
+    assert!(vol_clipped.notes().iter().any(|n| n.contains("emitter light clipped")));
+
+    let mut world = cav_render::world::WorldGpu::default();
+    world.set_light_volume(Some(&vol_clipped), Vec3::ZERO);
+    assert!(
+        world.light_notes.iter().any(|n| n.contains("emitter light clipped")),
+        "WorldGpu::light_notes must surface far-emitter clip badge: {:?}",
+        world.light_notes
+    );
+    // Data look / unlit clears light_notes cleanly.
+    world.set_light(None);
+    assert!(world.light_notes.is_empty());
 }

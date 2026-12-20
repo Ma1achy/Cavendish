@@ -24,21 +24,24 @@ struct FillBox {
 };
 
 struct Fill {
-    // x: the level, 0 to 2; y: how many boxes; z: the workgroups of the dispatch in all.
+    // x: the level, 0 to 2; y: how many boxes; z: the workgroups of the dispatch in all;
+    // w: the level's voxel shift (`2u << shift` voxels per cell).
     head: vec4<u32>,
     // x: the finest cell's side, metres; y: the gate's epsilon.
     scene: vec4<f32>,
     // xyz: metres added to every cell's point (for the control of a volume not snapped to the world).
     shift: vec4<f32>,
     // x: the most nodes a cut may use before epsilon is doubled; y: a planted fault for the
-    // controls (0 none, 1 a wrong cosine on the +x face, 2 a per-frame dither of the point);
-    // z: the frame (the dither's seed).
+    // controls (0 none, 1 wrong cosine, 2 dither, 3 typical-error fit, 4 camera-history cut,
+    // 5 drop nodes past max_nodes); z: the frame.
     caps: vec4<u32>,
     // For each colour: x the first root's node index, y how many roots.
     roots: array<vec4<u32>, 3>,
     // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control);
     // z: 1 when `fast_partial_vis` is enabled (`AutoLightVolume` fast path).
     shadow: vec4<u32>,
+    // xyz: previous camera eye (metres from grid origin) when `w > 0.5` (`caps.y == 4u` control).
+    history_eye: vec4<f32>,
     // The boxes of one level to fill, all in one dispatch (a dispatch of a box each costs a
     // dispatch's latency each, however few its cells).
     boxes: array<FillBox, 64>,
@@ -72,6 +75,11 @@ const W_FACE: u32 = 34u;
 const W_LO: u32 = 36u;
 const W_HI: u32 = 40u;
 const W_COUNTS: u32 = 44u;
+const W_SIDE: u32 = 51u;
+const W_LEVEL: u32 = 52u;
+const W_FLAGS: u32 = 53u;
+const FLAG_UNLOADED_NODE: u32 = 1u;
+const FLAG_MIXED_UNLOADED: u32 = 2u;
 
 const NONE: u32 = 0xffffffffu;
 const WINDOW_MASK: i32 = 255;
@@ -314,8 +322,10 @@ fn shadow_ray(o: vec3<i32>, goal: vec3<i32>, level: u32) -> bool {
     let b = 1 << s;
     let range = RANGE * b;
     let d = goal - o;
+    let shift_over = select(0u, min(level - 2u, 6u), level > 2u);
+    let longest = LONGEST >> shift_over;
     n_rays = n_rays + 1u;
-    if any(abs(d) > vec3<i32>(LONGEST)) {
+    if any(abs(d) > vec3<i32>(longest)) {
         n_clipped = n_clipped + 1u;
         return true;
     }
@@ -401,6 +411,16 @@ fn clear_face(face: u32) -> bool {
         return hit;
     }
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+}
+
+// Whether the cell sees a lobe centroid of an unloaded coarse summary node.
+fn clear_point(pos: vec3<f32>, lobe: u32, pitch: f32) -> bool {
+    var goal = pos;
+    if lobe != 6u {
+        goal = pos + lobe_normal(lobe) * (0.5 * pitch);
+    }
+    let th = vec3<i32>(round(goal / (0.5 * pitch)));
+    return shadow_ray(cur_ph, th, cur_level);
 }
 
 // The index (into `faces`) of the k-th face, in the cut's walk order, of lobe `lobe` below group
@@ -494,9 +514,24 @@ fn usable(g: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> bool {
             return false;
         }
     }
-    let gap = d - reach;
+    if fill.caps.y == 3u {
+        let side = wordf(g, W_SIDE);
+        return d > 0.0 && 0.1 * (side / d) * (side / d) <= eps;
+    }
+    var gate_d = d;
+    if fill.caps.y == 4u && fill.history_eye.w > 0.5 {
+        let hu = fill.history_eye.xyz - x;
+        let hd = sqrt(dot(hu, hu));
+        if hd > gate_d {
+            gate_d = hd;
+        }
+    }
+    let gap = gate_d - reach;
+    if gap <= 0.0 {
+        return false;
+    }
     let s2 = wordf(g, W_S2);
-    return 3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap);
+    return 3.0 * s2 * gate_d * gate_d <= eps * (gap * gap) * (gap * gap);
 }
 
 // The node's analytic light at p (its lobes at their centroids), scaled by `vis`, added to `acc`.
@@ -521,21 +556,60 @@ fn add_node(g: u32, p: vec3<f32>, vis: f32) {
 // Evaluates a single root subtree `root` at `p` with the cut at `eps`, accumulating into `acc`.
 // Returns the number of groups used. Pushing one root at a time prevents `stack` overflow even
 // when a large world has more than `STACK` (128) top-level emitter roots.
-fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
+fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32, cap_rem: u32) -> u32 {
     var used = 0u;
     var sp = 1u;
     stack[0] = root;
     for (var visit = 0u; visit < MAX_VISITS; visit++) {
-        if sp == 0u {
+        if sp == 0u || (fill.caps.y == 5u && used >= cap_rem) {
             break;
         }
         sp = sp - 1u;
         let g = stack[sp];
+        let flags = word(g, W_FLAGS);
+        if (flags & FLAG_UNLOADED_NODE) != 0u {
+            let x = vec3_at(g, 0u);
+            var mask = 64u;
+            var has_facing_flux = wordf(g, 4u + 4u * 6u + 3u) > 0.0;
+            for (var l = 0u; l < 6u; l++) {
+                if dot(lobe_normal(l), p - x) > 0.0 {
+                    mask = mask | (1u << l);
+                    has_facing_flux = has_facing_flux || wordf(g, 4u + 4u * l + 3u) > 0.0;
+                }
+            }
+            if !has_facing_flux {
+                continue;
+            }
+            if !shadows_on {
+                used = used + 1u;
+                add_node(g, p, 1.0);
+                continue;
+            }
+            var lit = 0u;
+            var asked = 0u;
+            for (var l = 0u; l < 7u; l++) {
+                if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 {
+                    if clear_point(vec3_at(g, 4u + 4u * l), l, pitch) {
+                        lit = lit + 1u;
+                    }
+                    asked = asked + 1u;
+                }
+            }
+            if lit == asked {
+                used = used + 1u;
+                add_node(g, p, 1.0);
+            } else if lit > 0u {
+                used = used + 1u;
+                add_node(g, p, f32(lit) / f32(asked));
+            }
+            continue;
+        }
         let total = word(g, W_TOTAL);
         if total == 0u {
             continue;
         }
-        if total <= DIRECT {
+        let mixed_unloaded = (flags & FLAG_MIXED_UNLOADED) != 0u;
+        if !mixed_unloaded && total <= DIRECT {
             let f0 = word(g, W_FACE);
             for (var f = f0; f < f0 + total; f++) {
                 add_leaf(f, p, pitch);
@@ -547,7 +621,7 @@ fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32
         if !usable(g, p, ph, pitch, eps) {
             for (var k = 0u; k < child_count; k++) {
                 if sp < STACK {
-                    stack[sp] = first_child + k;
+                    stack[sp] = first_child + (child_count - 1u - k);
                     sp = sp + 1u;
                 }
             }
@@ -558,18 +632,38 @@ fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32
         let x = vec3_at(g, 0u);
         var mask = 64u;
         var facing = word(g, W_COUNTS + 6u);
+        var has_facing_flux = wordf(g, 4u + 4u * 6u + 3u) > 0.0;
         for (var l = 0u; l < 6u; l++) {
             if dot(lobe_normal(l), p - x) > 0.0 {
                 mask = mask | (1u << l);
                 facing = facing + word(g, W_COUNTS + l);
+                has_facing_flux = has_facing_flux || wordf(g, 4u + 4u * l + 3u) > 0.0;
             }
         }
-        if facing == 0u {
+        if !has_facing_flux || (!mixed_unloaded && facing == 0u) {
             continue;
         }
         if !shadows_on {
             used = used + 1u;
             add_node(g, p, 1.0);
+            continue;
+        }
+        var missing_loaded = false;
+        if mixed_unloaded {
+            for (var l = 0u; l < 7u; l++) {
+                if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 && word(g, W_COUNTS + l) == 0u {
+                    missing_loaded = true;
+                    break;
+                }
+            }
+        }
+        if mixed_unloaded && (facing <= DIRECT || missing_loaded) {
+            for (var k = 0u; k < child_count; k++) {
+                if sp < STACK {
+                    stack[sp] = first_child + (child_count - 1u - k);
+                    sp = sp + 1u;
+                }
+            }
             continue;
         }
         if facing <= DIRECT {
@@ -637,7 +731,7 @@ fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32
             } else {
                 for (var k = 0u; k < child_count; k++) {
                     if sp < STACK {
-                        stack[sp] = first_child + k;
+                        stack[sp] = first_child + (child_count - 1u - k);
                         sp = sp + 1u;
                     }
                 }
@@ -656,7 +750,11 @@ fn cut(colour: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> u32 {
     let first = fill.roots[colour].x;
     let count = fill.roots[colour].y;
     for (var r = 0u; r < count; r++) {
-        used = used + cut_root(first + r, p, ph, pitch, eps);
+        if fill.caps.y == 5u && used >= fill.caps.x {
+            break;
+        }
+        let rem = select(0xffffffffu, fill.caps.x - used, fill.caps.y == 5u);
+        used = used + cut_root(first + r, p, ph, pitch, eps, rem);
     }
     return used;
 }
@@ -692,10 +790,10 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         return;
     }
     let gid = vec3<u32>(local % bx.size.x, (local / bx.size.x) % bx.size.y, local / (bx.size.x * bx.size.y));
-    let level = fill.head.x;
+    let level_shift = fill.head.w;
     let cell = bx.lo.xyz + vec3<i32>(gid);
     // The cell's side in voxels, and its centre in half-voxels: (2 i + 1) · side.
-    let side = i32(2u << level);
+    let side = i32(2u << level_shift);
     let ph = (cell * 2 + vec3<i32>(1)) * side;
     let pitch = fill.scene.x;
     var p = vec3<f32>(ph) * (0.5 * pitch) + fill.shift.xyz;
@@ -705,7 +803,7 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         p = p + (vec3<f32>(hash_unit(seed), hash_unit(seed + 1u), hash_unit(seed + 2u)) - vec3<f32>(0.5)) * f32(side) * pitch;
     }
     cur_ph = ph;
-    cur_level = level;
+    cur_level = level_shift;
     shadows_on = fill.shadow.x == 1u;
     strata = max(fill.shadow.y, 1u);
     let t = cell & vec3<i32>(SIDE - 1);
@@ -737,7 +835,7 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
                 for (var f = 0u; f < 6u; f++) {
                     acc[f] = 0.0;
                 }
-                let _used = cut_root(fill.roots[c].x + r, p, ph, pitch, eps);
+                let _used = cut_root(fill.roots[c].x + r, p, ph, pitch, eps, 0xffffffffu);
                 for (var f = 0u; f < 6u; f++) {
                     rgb[f][c] = min(rgb[f][c] + acc[f], HALF_MAX);
                 }
@@ -752,9 +850,11 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             ray_cache_next = 0u;
             var eps = fill.scene.y;
             var used = cut(c, p, ph, pitch, eps);
-            for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
-                eps = eps * 2.0;
-                used = cut(c, p, ph, pitch, eps);
+            if fill.caps.y != 5u {
+                for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
+                    eps = eps * 2.0;
+                    used = cut(c, p, ph, pitch, eps);
+                }
             }
             for (var f = 0u; f < 6u; f++) {
                 rgb[f][c] = min(acc[f], HALF_MAX);

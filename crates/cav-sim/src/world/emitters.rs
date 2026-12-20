@@ -441,6 +441,24 @@ impl EmitterTree {
         }
     }
 
+    /// Control arm for `T7` (`docs/research/emissive-light.md` §4.4): the `any-cover` radiance of
+    /// a coarse node (`level >= 1`), taking the brightest child's [`Self::coarse_glow`] instead of
+    /// the area-weighted mean. At `level == 0` returns [`Self::coarse_glow`].
+    #[must_use]
+    pub fn coarse_glow_any_cover(&self, node: NodeKey, lobe: Lobe) -> [f64; 3] {
+        if node.level == 0 {
+            return self.coarse_glow(node, lobe);
+        }
+        let mut brightest = [0.0f64; 3];
+        for octant in 0..8 {
+            let child = self.coarse_glow(node.child(octant), lobe);
+            for (b, c) in brightest.iter_mut().zip(child) {
+                *b = b.max(c);
+            }
+        }
+        brightest
+    }
+
     /// The bytes it holds, roughly: the summaries and the map's keys.
     #[must_use]
     pub fn bytes(&self) -> usize {

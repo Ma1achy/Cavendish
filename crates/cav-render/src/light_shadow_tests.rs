@@ -454,3 +454,20 @@ fn disabling_ramp_skips_probe_while_preserving_cap_and_ceiling() {
         (MAX_SUBMISSION_WORK as f64 / (CEILING_MARGIN * 64.0 * (WORK_PER_RAY + 64) as f64)).floor() as u64;
     assert_eq!(first, expected_ceiling, "ceiling still bounds the first frame");
 }
+
+#[test]
+fn shadow_windows_sync_honors_raised_outer_shift() {
+    let mut win = ShadowWindows::with_levels([0, 1, 4]);
+    let target = [32, 32, 32];
+    win.set_source(Some(Box::new(move |lo, hi| {
+        if (0..3).all(|a| lo[a] <= target[a] && target[a] < hi[a]) { vec![target] } else { Vec::new() }
+    })));
+    let box2 = crate::light_volume::Box3 { lo: [-16, -16, -16], hi: [16, 16, 16] };
+    assert!(win.sync(2, &box2));
+    assert_eq!(win.grid(2).level(), 4);
+    assert!(
+        win.grid(2).cast([1, 1, 1], [129, 129, 129]).blocked,
+        "level-4 window must receive target {target:?} shifted by level 4"
+    );
+    assert!(!win.grid(2).cast([1, 1, 1], [31, 31, 31]).blocked);
+}
