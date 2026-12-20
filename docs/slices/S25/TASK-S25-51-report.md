@@ -98,7 +98,10 @@ Pre-registration commit (§1): `452c8c7a7714e135fc3d1cc18d55f16ab8122102` (`452c
      - `gpu_timing_makes_no_blocking_poll_a_frame` (`3.160 s`): `PR-G1: 0` blocking polls across `120` frames (`119` results, `0` untimed).
    - `cav::gpu_holes -E 'test(gpu_drawn_partition_across_two_panes_at_different_altitudes)'`: **passed** in `2.309 s` (`1/1` passed, `45` filtered out).
 
-### 2.3 Remaining coordinator GPU suite
+### 2.3 Full coordinator GTX 1660 SUPER GPU suite
 
-The full GPU tier (`cav::gpu_holes`, remaining `cav-render::gpu_world` tests, and `cargo xtask gpu`) remains for the coordinator's full pre-push run.
+- `cargo nextest run -p cav-render --test gpu_world -p cav --test gpu_holes --test gpu_time -j 1` (after merging `origin/main` `7a32c4e7`, floor `quick 2318`, `gpu 234`): **`66` passed (`5` slow), `0` failed, `1` skipped** in `1457.486 s`:
+  - `cav::gpu_holes`: **`45/45` passed** (all terrain and town `G1` low/high/spin/dive/circles/fast flights, two-pane alternating altitudes, `LT-6` skirts/geomorph/determinism, and all paired failing controls).
+  - `cav::gpu_time`: **`4/4` passed** (`PR-G1`, `PR-G2`, `PR-G3`, pipeline statistics).
+  - `cav-render::gpu_world`: **`17/17` passed** (`gpu_wl_o1`, `gpu_wl_o2`, `gpu_ring_seams_are_hidden`, `gpu_wl_m1`, `gpu_wl_m2_wl_m3`, `validation_gpu_lt10_rendered_switch`, `gpu_world_culling_matches_the_cpu`, and all neighbour/cap/brick tests).
 
