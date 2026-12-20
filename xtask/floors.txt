@@ -400,8 +400,9 @@
 # Opt Wave 3B (aegean-village & alpine-valley steady 60+ FPS): +3 quick tests (cav-core: c2_build_layout_matches_full_build_fields_without_tables; cav-engine: apply_batch_matches_sequential_apply; cav-render: sun_shadow_patch_wgsl_validates_and_s0_brick_stamp_matches_leaves): 2295 + 3 = 2298.
 # fix/alpine-night-and-rain: +1 quick test (cav-render: s21_40_night_rain_streaks_scale_once_with_pre_exposure): 2298 + 1 = 2299.
 # fix/weather-coupled-lamp-haze: +3 quick tests (cav-render::haze: weather_coupled_haze_sigma_s_tracks_visibility_fog_and_rain, explicit_haze_params_override_ignores_weather, missing_weather_preserves_default_haze_sigma_s): 2299 + 3 = 2302.
-# TASK-S25-51 (64-quad cluster compaction & Two-Phase Reversed-Z Hi-Z): +5 quick tests (cav-render: wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search, hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel, hiz_mip_selection_covers_aabb_within_two_by_two_texels, hiz_shift_view_proj_matches_previous_camera_origin, hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers): 2302 + 5 = 2307.
-quick 2307
+# TASK-S6-35 (The sway promotion rule and the ledger line): +11 quick tests (+5 in cav-core::sway::tests, +5 in cav-sim::sway_promotion, +1 in cav-engine::forward): 2302 + 11 = 2313.
+# TASK-S25-51 (64-quad cluster compaction & Two-Phase Reversed-Z Hi-Z): +5 quick tests (cav-render: wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search, hiz_odd_mip_dimensions_and_conservative_downsample_cover_every_texel, hiz_mip_selection_covers_aabb_within_two_by_two_texels, hiz_shift_view_proj_matches_previous_camera_origin, hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers): 2313 + 5 = 2318.
+quick 2318
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

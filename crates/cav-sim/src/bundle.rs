@@ -768,6 +768,12 @@ fn manifest_of(
                         local expansion along the tower's line (degree 0: none) and the accepted nodes in it and \
                         beside it; audit, the expansion's audit (radians, not a bound); settled, whether the walk \
                         reached the tolerance. The tower's estimate (error_estimate.npy) includes ledger and audit",
+        "sway": signal.sway,
+        "sway_means": "null when the scene holds no swaying objects; else tolerance (radians, 1e-6 by default) \
+                       and for each tower in order: ledger, the sum of B = sum m|U_rz|G across all visual-only \
+                       swaying objects left at rest in physics (radians, included in error_estimate.npy); \
+                       visual_objects, swaying objects kept on the visual rung; physical_objects, swaying \
+                       objects promoted because B > tolerance at any tower",
         "density": density_ledgers(spec, trees),
         "density_means": "one entry for each body, in order: null for a body whose material has no density field; else how its voxels' moments were integrated (TASK-S6-07): worst, the worst cell's estimated error over its mass (0 when every cell is exact); at, that cell's Morton key and level; estimated, the cells read by the adaptive rule; capped, those that hit its bisection cap; cells, every graded cell; or error, why it was not graded",
         "warnings": signal.warnings.iter().map(|warning| warning.text.clone()).collect::<Vec<_>>(),

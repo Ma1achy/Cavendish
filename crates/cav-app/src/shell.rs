@@ -2027,6 +2027,7 @@ impl Shell {
                     settled: true,
                     truncated: None,
                     world: None,
+                    sway: None,
                     warnings: Vec::new(),
                 },
             };
