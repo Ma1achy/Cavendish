@@ -1534,6 +1534,7 @@
   title: "Stars from a catalogue (atmosphere.md section 5.3): a bright-star catalogue (licence to be confirmed by the owner; Yale BSC or Hipparcos), magnitude to irradiance E = 10^(0.4(-m-19+0.4)) W/m2, colour from B-V, extinction by the transmittance LUT, drawn as sub-pixel emitters by the splat rule. Pass: the integrated flux of a star equals its catalogue flux within 2 % at three magnitudes and does not flicker under a sub-pixel pan (control: rasterised points flicker 330 to 390 %); Sirius at m = -1.6 is the brightest and naked-eye stars to m = 6 are present; a star at 5 deg elevation is dimmer by the table's extinction; positions agree with astropy to 0.05 deg for ten named stars. After S21-31 and S21-20"
 - id: TASK-S21-33
   milestone: S21
+  status: done
   title: "The Milky Way as the cheap rung (atmosphere.md section 5.3): a 4096x2048 half-float map (licence to be confirmed by the owner), scaled so its mean equals integrated starlight plus galactic light, the catalogue stars removed from the map so none counts twice, a web size. Pass: the map's mean radiance within 5 % of the Jensen sum, map plus catalogue within 10 % of the total with no star doubled (a star's pixel is not brighter than catalogue flux plus the map's local mean), the map and the stars agree in orientation to 0.1 deg at the galactic centre; the memory cost recorded (controls: the unremoved stars double the flux at a bright star; a map without the scaling is off by the factor measured). After S21-32"
 - id: TASK-S21-34
   milestone: S21

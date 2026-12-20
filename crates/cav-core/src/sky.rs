@@ -505,6 +505,7 @@ fn twilight_with(site: Site, midnight: JulianDate, terms: Terms) -> TwilightMinu
 }
 
 pub mod disc;
+pub mod milky_way;
 pub mod night;
 pub mod stars;
 #[cfg(test)]
@@ -518,11 +519,19 @@ pub use disc::{
     lommel_seeliger_phase_integral, moon_atmosphere_irradiance_over_sun, moon_surface_radiance,
     neckel_1996_u1_centre_to_mean, sun_centre_radiance, sun_uniform_radiance,
 };
+pub use milky_way::{
+    MILKY_WAY_DESKTOP_HEIGHT, MILKY_WAY_DESKTOP_WIDTH, MILKY_WAY_GC_DEC_DEG, MILKY_WAY_GC_RA_DEG,
+    MILKY_WAY_NCP_LON_DEG, MILKY_WAY_NGP_DEC_DEG, MILKY_WAY_NGP_RA_DEG, MILKY_WAY_WEB_HEIGHT,
+    MILKY_WAY_WEB_WIDTH, MilkyWayControl, MilkyWayMap, MilkyWayRung, equirect_uv_to_galactic_direction,
+    galactic_centre_local_position, galactic_direction_to_uv, galactic_to_icrs, icrs_to_galactic,
+    icrs_to_galactic_matrix, local_to_galactic_matrix,
+};
 pub use night::{
     AIRGLOW_LUMINOUS_EFFICACY_LM_W, ASTRONOMICAL_NIGHT_SUN_ALTITUDE_DEG,
     BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W, HARD_SWITCH_MINUS_18_SIN, HandoverControl,
     JENSEN_AIRGLOW_LAYER_HEIGHT_M, JENSEN_AIRGLOW_W_M2_SR, JENSEN_GALACTIC_LIGHT_W_M2_SR,
-    JENSEN_INTEGRATED_STARLIGHT_W_M2_SR, JENSEN_ZODIACAL_W_M2_SR, NightSky, astronomical_star_visibility,
+    JENSEN_INTEGRATED_STARLIGHT_W_M2_SR, JENSEN_MILKY_WAY_W_M2_SR, JENSEN_ZODIACAL_W_M2_SR, NightSky,
+    astronomical_star_visibility,
 };
 pub use stars::{
     BRIGHT_STAR_MAGNITUDE_LIMIT, HR_SIRIUS, NAMED_STARS, StarCatalogueEntry, bright_star_catalogue,

@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use cav_core::photometry::chain::f16_round;
-use cav_core::photometry::{F16_SMALLEST_NORMAL, luminance};
+use cav_core::photometry::chain::{f16_round, f16_to_bits};
+use cav_core::photometry::luminance;
 use cav_gpu::{Gpu, wgpu};
 
 use crate::hdr::HDR_FORMAT;
@@ -1813,30 +1813,6 @@ pub fn bloom_pyramid_with_filter_f64(
 #[repr(C)]
 struct BloomPassUniform {
     params: [f32; 4],
-}
-
-/// Encodes an `f32` to its IEEE-754 binary16 (`Rgba16Float`) 16-bit pattern (round-to-nearest-even
-/// via [`f16_round`]).
-fn f16_to_bits(x: f32) -> u16 {
-    let r = f16_round(x);
-    let sign = if r.is_sign_negative() { 0x8000_u16 } else { 0_u16 };
-    if r.is_nan() {
-        return sign | 0x7e00;
-    }
-    if r.is_infinite() {
-        return sign | 0x7c00;
-    }
-    let a = r.abs();
-    if a == 0.0 {
-        return sign;
-    }
-    if a < F16_SMALLEST_NORMAL {
-        return sign | ((a * 16_777_216.0).round_ties_even() as u16);
-    }
-    let bits = a.to_bits();
-    let exp16 = ((((bits >> 23) & 0xff) as i32) - 127 + 15) as u16;
-    let frac16 = ((bits >> 13) & 0x3ff) as u16;
-    sign | (exp16 << 10) | frac16
 }
 
 /// Monotonic ID generator for source textures bound to [`BloomPyramid`], preventing pointer-reuse
