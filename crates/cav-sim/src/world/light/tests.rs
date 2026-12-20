@@ -767,3 +767,58 @@ fn a_group_is_not_used_where_the_leaf_rule_is_not_yet_a_point() {
     }
     assert!(worst <= 0.0002, "worst {worst} of the normal-incidence irradiance at ε = 0.02 %");
 }
+
+#[test]
+fn build_flat_light_with_resident_matches_cold_world_build() {
+    use crate::world::{PieceKind, PieceSpec, World, WorldSpec};
+    use cav_core::voxel::world::{ChunkCells, ChunkKey};
+
+    let mut stone = crate::MaterialSpec::plain("stone", 2400.0, "#888888");
+    stone.glow = None;
+    let mut lamp = crate::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+    lamp.glow =
+        Some(crate::GlowSpec { colour: "#ffb84d".into(), radiance: 0.03, mode: crate::GlowMode::Surface });
+    let world_spec = WorldSpec {
+        pitch: 0.5,
+        supersample: 1,
+        origin: [0.0; 3],
+        hills_frame: [0.0; 2],
+        materials: vec![stone, lamp],
+        pieces: vec![
+            PieceSpec {
+                label: "wall".into(),
+                material: 0,
+                kind: PieceKind::Box { centre: [1.0, 0.0, 0.0], size: [1.0, 3.0, 3.0] },
+            },
+            PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: PieceKind::Box { centre: [-1.0, 0.0, 0.0], size: [1.0, 1.0, 1.0] },
+            },
+        ],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+        recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
+    };
+    let world = World::new(&world_spec);
+    let mut resident = std::collections::BTreeMap::new();
+    for key in [ChunkKey::new(0, 0, 0), ChunkKey::new(-1, 0, 0), ChunkKey::new(-1, -1, -1)] {
+        if let Some(chunk) = world.chunk(key).unwrap() {
+            resident.insert(key, std::sync::Arc::new(ChunkCells::of(&chunk)));
+        }
+    }
+    let light_params = LightParams::new(world.grid.pitch, world.grid.origin.to_array());
+    let cold = world.build_flat_light(light_params, None).unwrap().expect("non-empty light");
+    let warm = world.build_flat_light(light_params, Some(&resident)).unwrap().expect("non-empty light");
+    assert_eq!(cold.pitch, warm.pitch);
+    assert_eq!(cold.epsilon, warm.epsilon);
+    assert_eq!(cold.max_nodes, warm.max_nodes);
+    assert_eq!(cold.roots, warm.roots);
+    assert_eq!(cold.nodes, warm.nodes);
+    assert_eq!(cold.faces, warm.faces);
+    assert_eq!(cold.fault, warm.fault);
+}

@@ -375,7 +375,10 @@ impl PaneCuts {
     /// Makes unknown nodes' `E`, a few at a time: at least one when any is unknown, then more while
     /// `milliseconds` last (and under [`MOST_BUILDS_A_STEP`]). True when a pane's list changed.
     pub fn step(&mut self, milliseconds: f64) -> bool {
-        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP, None)
+        let deadline = milliseconds.is_finite().then(|| {
+            web_time::Instant::now() + web_time::Duration::from_secs_f64(milliseconds.max(0.0) * 1e-3)
+        });
+        self.run(milliseconds, TIMED_BATCH, MOST_BUILDS_A_STEP, deadline)
     }
 
     /// The steps' loop: each pass is one `select` per pane that makes up to `batch` unknown nodes

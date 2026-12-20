@@ -454,3 +454,27 @@ fn disabling_ramp_skips_probe_while_preserving_cap_and_ceiling() {
         (MAX_SUBMISSION_WORK as f64 / (CEILING_MARGIN * 64.0 * (WORK_PER_RAY + 64) as f64)).floor() as u64;
     assert_eq!(first, expected_ceiling, "ceiling still bounds the first frame");
 }
+
+#[test]
+fn ray_cap_decayed_slope_prevents_ninth_frame_explosion() {
+    let mut cap = RayCap::new(None);
+    cap.set_guards(false);
+    cap.set_time_cap(Some(16.0));
+    // Heavy slab observed before any cheap sample lowers `floor_ms`.
+    cap.observe(&Measured { rays: 200_000, steps: 2_000_000, clipped: 0, cells: 2_000, ms: 1_200.0 });
+    // Evict the heavy frame from the 8-sample FIFO using large (1,000-cell) cheap batches so
+    // `by_ramp` (2,000) / `by_cap` / `by_ceiling` cannot mask `decayed_slope_ms`.
+    for _ in 0..(TIME_HISTORY + 2) {
+        cap.observe(&Measured { rays: 32, steps: 128, clipped: 0, cells: 1_000, ms: 0.5 });
+    }
+    let after_eviction = cap.cells_allowed(2_048);
+    assert!(
+        after_eviction < 128,
+        "decayed slope must prevent immediate 2048-cell spike after eviction (got {after_eviction})"
+    );
+    assert!(
+        cap.expected_ms(2_048).is_some_and(|ms| ms > 50.0),
+        "expected_ms for 2,048 cells must remain conservative after eviction: {:?}",
+        cap.expected_ms(2_048)
+    );
+}

@@ -387,6 +387,12 @@ impl GpuReady {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).owner != 0
     }
 
+    /// Whether `renderer_id` (`!= 0`) currently owns readiness reporting for this handle.
+    #[must_use]
+    pub fn is_claimed_by(&self, renderer_id: u64) -> bool {
+        renderer_id != 0 && self.0.lock().unwrap_or_else(PoisonError::into_inner).owner == renderer_id
+    }
+
     /// Whether `node` is currently meshed and uploaded on the attached renderer (`true` when no
     /// renderer is attached).
     #[must_use]

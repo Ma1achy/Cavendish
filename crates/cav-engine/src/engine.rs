@@ -256,6 +256,10 @@ pub struct Engine {
     /// The scene as it was last opened (loaded) or saved: what a field's reset puts back, and
     /// what the window's unsaved mark compares with.
     baseline: SceneSpec,
+    /// Monotonic revision bumped whenever `self.baseline` changes.
+    baseline_rev: u64,
+    /// Cached `spec != baseline` result keyed by `(spec_rev, baseline_rev)`.
+    unsaved_cache: std::cell::Cell<Option<(u64, u64, bool)>>,
     journal: Vec<Command>,
     /// The bytes the journal is counted as holding, and whether it still records every command.
     journal_bytes: usize,
@@ -388,6 +392,8 @@ impl Engine {
             spans: [None; MAX_PANES],
             history: History::default(),
             baseline: SceneSpec::room(),
+            baseline_rev: 0,
+            unsaved_cache: std::cell::Cell::new(None),
             journal: Vec::new(),
             journal_bytes: crate::journal::envelope(),
             journal_whole: true,
@@ -663,6 +669,7 @@ impl Engine {
             // A scene saved is the scene the unsaved mark and a field's reset now compare with.
             if matches!(command, Command::Export { what: crate::ExportKind::Scene, .. }) {
                 self.baseline = self.spec.clone();
+                self.baseline_rev += 1;
             }
         }
         if let Prepared::Bundle(directory) = &prepared {
@@ -1321,6 +1328,7 @@ impl Engine {
                 self.spec = *spec;
                 self.spec_rev += 1;
                 self.baseline = self.spec.clone();
+                self.baseline_rev += 1;
                 self.loads += 1;
                 // A new scene's bodies are all shown: a name hidden in the last scene is not
                 // hidden in this one (S19's review, minor 7).
@@ -2568,7 +2576,16 @@ impl Engine {
     /// Whether the scene differs from the one last opened or saved: unsaved edits.
     #[must_use]
     pub fn unsaved(&self) -> bool {
-        self.spec != self.baseline
+        let key = (self.spec_rev, self.baseline_rev);
+        if let Some((sr, br, val)) = self.unsaved_cache.get()
+            && sr == key.0
+            && br == key.1
+        {
+            return val;
+        }
+        let val = self.spec != self.baseline;
+        self.unsaved_cache.set(Some((key.0, key.1, val)));
+        val
     }
 
     /// The bytes the undo history and the journal are counted as holding, and whether the journal
@@ -3496,5 +3513,21 @@ mod tests {
         assert_eq!(batched.depth(), seq.depth());
         assert_eq!(batched.digest(), seq.digest());
         assert_eq!(cuts_of(&batched), cuts_of(&seq));
+    }
+
+    #[test]
+    fn unsaved_cache_tracks_edits_undo_redo_and_save() {
+        let mut engine = Engine::new();
+        assert!(!engine.unsaved());
+        engine.run_line("set name \"edited-cache\"").unwrap();
+        assert!(engine.unsaved());
+        // Query twice to exercise cached fast path.
+        assert!(engine.unsaved());
+        engine.run_line("undo").unwrap();
+        assert!(!engine.unsaved());
+        engine.run_line("redo").unwrap();
+        assert!(engine.unsaved());
+        engine.run_line("load room").unwrap();
+        assert!(!engine.unsaved());
     }
 }

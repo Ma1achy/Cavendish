@@ -8,6 +8,12 @@ use egui::Button;
 use crate::actions::{Action, table};
 use crate::shell::Shell;
 
+/// The menus, left to right, as a borrowed slice without allocating.
+#[must_use]
+pub fn titles_ref() -> &'static [String] {
+    &table().menus
+}
+
 /// The menus, left to right.
 #[must_use]
 pub fn titles() -> Vec<String> {
