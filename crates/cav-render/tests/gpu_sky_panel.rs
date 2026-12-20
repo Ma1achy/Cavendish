@@ -91,7 +91,12 @@ impl Harness<'_> {
         self.render_with_view(self.base_view, sky, auto_exposure)
     }
 
-    fn render_with_view(&self, base_view: &ViewSpec, sky: SkySpec, auto_exposure: AutoExposureSpec) -> Vec<u8> {
+    fn render_with_view(
+        &self,
+        base_view: &ViewSpec,
+        sky: SkySpec,
+        auto_exposure: AutoExposureSpec,
+    ) -> Vec<u8> {
         let mut look = LookSpec::beauty();
         look.post = Some(PostSpec { auto_exposure, ..PostSpec::beauty() });
         look.sky_spec = Some(sky);
