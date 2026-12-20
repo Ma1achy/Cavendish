@@ -139,6 +139,59 @@ impl Default for HazeParams {
     }
 }
 
+/// Derives the physical single-scattering volumetric haze coefficient `\sigma_s` (`m⁻¹`) from a
+/// scene's [`WeatherSpec`](cav_sim::weather::WeatherSpec): Koschmieder meteorological extinction
+/// `\ln(50) / V_{\text{eff}}` (where `V_{\text{eff}} = \min(V, V_{\text{ground\_fog}}).max(100.0)`),
+/// plus Marshall–Palmer raindrop scattering `\sigma_{\text{ext,rain}}(R) \cdot \omega_{0,\text{rain}}`
+/// when `precipitation_mm_h > 0.0`.
+#[must_use]
+pub fn weather_haze_sigma_s(weather: &cav_sim::weather::WeatherSpec) -> f32 {
+    let v_eff = weather.effective_visibility_m();
+    let koschmieder = if v_eff.is_finite() { 50.0_f64.ln() / v_eff.max(100.0) } else { 0.0 };
+    let rain_s = cav_core::rain::marshall_palmer_extinction_per_m(weather.precipitation_mm_h)
+        * cav_core::rain::RAIN_SINGLE_SCATTER_ALBEDO;
+    ((koschmieder + rain_s) as f32).max(0.0)
+}
+
+impl HazeParams {
+    /// Resolves the effective [`HazeParams`] for a frame, coupling `sigma_s` to `weather` via
+    /// [`weather_haze_sigma_s`] unless `overridden` is `true` (explicit `set_haze_params` call) or
+    /// `weather` is `None`.
+    #[must_use]
+    pub fn resolve_with_weather(
+        mut self,
+        weather: Option<&cav_sim::weather::WeatherSpec>,
+        overridden: bool,
+    ) -> Self {
+        if !overridden && let Some(w) = weather {
+            self.sigma_s = weather_haze_sigma_s(w);
+        }
+        self
+    }
+}
+
+/// Tracks caller [`HazeParams`] and whether an explicit override was set via `set_haze_params`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HazeParamsState {
+    params: HazeParams,
+    overridden: bool,
+}
+
+impl HazeParamsState {
+    pub(crate) fn set(&mut self, params: HazeParams) {
+        self.params = params;
+        self.overridden = true;
+    }
+
+    pub(crate) const fn params(&self) -> HazeParams {
+        self.params
+    }
+
+    pub(crate) fn resolve(&self, weather: Option<&cav_sim::weather::WeatherSpec>) -> HazeParams {
+        self.params.resolve_with_weather(weather, self.overridden)
+    }
+}
+
 /// One emitter core in world metres (grid-origin-relative or target-relative) for analytic `atan`
 /// near-field evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1531,5 +1584,74 @@ mod tests {
         assert!(wgsl.contains(&format!("MAX_HAZE_CORES: u32 = {MAX_HAZE_CORES}u;")));
         assert!(include_str!("light_fetch.wgsl").contains(&format!("RAMP_START: f32 = {RAMP_START};")));
         assert!(include_str!("light_fetch.wgsl").contains(&format!("RAMP_END: f32 = {RAMP_END}.0;")));
+    }
+
+    #[test]
+    fn weather_coupled_haze_sigma_s_tracks_visibility_fog_and_rain() {
+        use cav_sim::weather::WeatherSpec;
+
+        let clear = WeatherSpec::clear();
+        let cumulus = WeatherSpec::fair_weather_cumulus();
+        let sigma_clear = weather_haze_sigma_s(&clear);
+        let sigma_cumulus = weather_haze_sigma_s(&cumulus);
+        let expected_50km = (50.0_f64.ln() / 50_000.0) as f32;
+        assert!(
+            (sigma_clear - expected_50km).abs() < 1.0e-7,
+            "50 km clear air sigma_s={sigma_clear} expected {expected_50km}"
+        );
+        assert_eq!(sigma_clear, sigma_cumulus);
+        assert!(sigma_clear < 1.0e-4, "clear 50 km air must stay << default 0.005");
+
+        let vis_1km = WeatherSpec { visibility_m: 1_000.0, ..WeatherSpec::clear() };
+        let sigma_1km = weather_haze_sigma_s(&vis_1km);
+        let sigma_fog = weather_haze_sigma_s(&WeatherSpec::fog());
+        assert!(
+            sigma_clear < 0.03 * sigma_1km && sigma_1km < sigma_fog,
+            "clear ({sigma_clear}) << 1 km ({sigma_1km}) < fog ({sigma_fog})"
+        );
+
+        let lighting_plaza = WeatherSpec {
+            visibility_m: 14_000.0,
+            precipitation_mm_h: 4.5,
+            ground_wetness: 0.85,
+            ..WeatherSpec::overcast()
+        };
+        let sigma_plaza = weather_haze_sigma_s(&lighting_plaza);
+        let sigma_storm = weather_haze_sigma_s(&WeatherSpec::storm());
+        assert!(
+            (0.001..=0.003).contains(&sigma_plaza),
+            "rainy lighting-plaza sigma_s={sigma_plaza} must stay in [0.001, 0.003]"
+        );
+        assert!(
+            (0.001..=0.003).contains(&sigma_storm),
+            "storm sigma_s={sigma_storm} must stay in [0.001, 0.003]"
+        );
+    }
+
+    #[test]
+    fn explicit_haze_params_override_ignores_weather() {
+        use cav_sim::weather::WeatherSpec;
+
+        let mut state = HazeParamsState::default();
+        let clear = WeatherSpec::clear();
+        let fog = WeatherSpec::fog();
+        assert_eq!(state.resolve(Some(&clear)).sigma_s, weather_haze_sigma_s(&clear));
+
+        let custom = HazeParams { sigma_s: 0.02, steps: 48, ..HazeParams::default() };
+        state.set(custom);
+        assert_eq!(state.params(), custom);
+        assert_eq!(state.resolve(Some(&clear)).sigma_s, 0.02);
+        assert_eq!(state.resolve(Some(&fog)).sigma_s, 0.02);
+
+        state.set(HazeParams::default());
+        assert_eq!(state.resolve(Some(&clear)).sigma_s, DEFAULT_HAZE_SIGMA_S);
+    }
+
+    #[test]
+    fn missing_weather_preserves_default_haze_sigma_s() {
+        let state = HazeParamsState::default();
+        let resolved = state.resolve(None);
+        assert_eq!(resolved.sigma_s, HazeParams::default().sigma_s);
+        assert_eq!(HazeParams::default().resolve_with_weather(None, false).sigma_s, DEFAULT_HAZE_SIGMA_S);
     }
 }
