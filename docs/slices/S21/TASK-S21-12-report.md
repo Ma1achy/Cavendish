@@ -37,6 +37,7 @@ Branch `task/TASK-S21-12`. Brief: `plan/tasks.yaml` (`TASK-S21-12`); `docs/resea
   - Added `notes_with_clip(cap, pending, far_clipped, max_r_cut, outer_radius)` emitting `"emitter light clipped: brightest emitter reaches {max_r_cut:.1} m past the {outer_radius:.1} m outer volume"`.
 - **`crates/cav-render/src/light_volume.rs` & `crates/cav-render/src/light_volume.wgsl`:**
   - Added `DEFAULT_OUTER_SHIFT = 2` and `MAX_OUTER_SHIFT = 5`, clamping `LightVolume::set_max_outer_shift` and asserting `Clipmap::set_outer_shift` within `2..=MAX_OUTER_SHIFT`. `Clipmap` stores per-level `shifts: [u32; LEVELS]`, passed to `cs_fill` in `FillUniform::head[3]` and to `Fetch::new_with_shifts`. `LightVolume::set_scene` selects the smallest `shift in 2..=max_outer_shift` covering `flat.max_cut_off_radius()` against `RAMP_END * pitch * (2 << shift)`, updates `Clipmap` and `ShadowWindows::set_levels`, and records `clipped_far`.
+  - Precomputed the ray-length clip (`LONGEST >> (shifts[level].saturating_sub(2)).min(6)`) into `FillUniform::shadow[3]`, guarded `has_unloaded` via `FillUniform::caps[3]`, merged `FLAG_UNLOADED_NODE` handling cleanly into `cut_root` with a single `add_node` call site, and collapsed duplicate `cut()` calls in `cs_fill` into a single bounded `t_iter < 65u` loop to keep compute register pressure and Level-0 4-cell frame latency lean.
   - Transliterated `usable`, `clear_point`, unloaded/mixed coarse node traversal, and control arms `fault = 3, 4, 5` one-for-one in `light_volume.wgsl` (`Fill::history_eye` occupies 16 bytes; `size_of::<FillUniform>() = 2192 <= 2304`), preserving strict `(cell, node)` path independence under normal execution (`fault = 0`).
 - **`crates/cav-render/src/world.rs` & `crates/cav-render/src/renderer.rs`:**
   - Passed `active.volume.cell_voxels(level)` into `light_cell_is_solid_in_occupancy_with_step`.
@@ -44,18 +45,17 @@ Branch `task/TASK-S21-12`. Brief: `plan/tasks.yaml` (`TASK-S21-12`); `docs/resea
 
 ### 2.2 Non-GPU verification results
 
-All non-GPU verification ran via `cargo-s25.ps1` after the final code edit and passed:
+All non-GPU verification ran via `cargo-s25.ps1` after the final code edit and passed (`xtask/floors.txt` updated to `quick 2338`, `gpu 239` after merging `origin/main`):
 
 | Check | Scope | Result |
 |---|---|---|
 | Formatting | `cargo fmt --all -- --check` | **Passed** |
-| Workspace lints | `cargo clippy --workspace --all-targets -- -D warnings` (compiles `gpu_light.rs` too) | **Passed** (`0` warnings) |
+| Workspace lints | `cargo clippy --workspace --all-targets -- -D warnings` (compiles `gpu_light.rs`, `gpu_light_shadow.rs`, `gpu_haze.rs` too) | **Passed** (`0` warnings) |
 | Web target | `cargo check --target wasm32-unknown-unknown -p cav-app` | **Passed** |
-| Core unit tests | `cargo nextest run -p cav-core --lib -E 'not test(gpu_) and not test(slow_)'` | **481 passed**, `29` skipped |
-| Sim / Render / Engine / App unit tests | `cargo nextest run -p cav-sim -p cav-render -p cav-engine -p cav-app --lib -E 'not test(gpu_) and not test(slow_)'` | **891 passed**, `73` skipped |
+| Lib unit tests | `cargo nextest run -p cav-core -p cav-sim -p cav-render -p cav-engine -p cav-app --lib -E 'not test(gpu_) and not test(slow_)'` | **1378 passed**, `102` skipped |
 | Tooling tests | `cargo nextest run -p xtask` | **73 passed**, `0` skipped |
 
-New non-GPU quick tests added (`+8` over `origin/main` `2324` -> `xtask/floors.txt` `quick 2332`):
+New non-GPU quick tests added (`+8` -> `xtask/floors.txt` `quick 2338`):
 - `cav_sim::world::light::tests::t7_flux_conservation_and_any_cover_fails_conservation`
 - `cav_sim::world::light::tests::t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate`
 - `cav_sim::world::light::tests::cut_off_radius_follows_e_min_for_display_step`
@@ -65,10 +65,30 @@ New non-GPU quick tests added (`+8` over `origin/main` `2324` -> `xtask/floors.t
 - `cav_render::light_shadow::tests::shadow_windows_sync_honours_raised_outer_shift`
 - `cav_render::world::tests::data_look_and_cleared_light_emit_no_light_notes`
 
-### 2.3 GPU tests (pending GTX 1660 SUPER execution)
+### 2.3 GPU verification results (GTX 1660 SUPER)
 
-Four GPU integration tests covering `EL-1`..`EL-4` (`T7`, `T8`, `80`-lamp multi-level cut, opposite corners at `3 s`, `4 s`, `8 s`, `256`-cap reported-`ε` check, unshadowed + wall-shadowed coarse unloaded nodes, far-emitter clip rule & badge, and all paired failing controls including `any-cover > 1.4×`, `fit`, `camera-history`, `drop-over-cap`, same-tree `without_unloaded_coarse_nodes`, and capped `outer_shift`) have been compiled via `clippy --all-targets` in `crates/cav-render/tests/gpu_light.rs` (`+4` -> `xtask/floors.txt` `gpu 238`), **pending coordinator execution on GTX 1660 SUPER**:
-- `gpu_t7_flux_conserved_through_levels_and_any_cover_fails`
-- `gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control`
-- `gpu_t8_path_independence_matches_and_history_cut_differs`
-- `gpu_coarse_unloaded_emitters_and_far_clip_rule_with_badge`
+Executed `cargo nextest run -p cav-render --test gpu_light --test gpu_light_shadow --test gpu_haze -j 1` via `cargo-s25.ps1` after the final code/shader edit: **20/20 passed (`0` failed, `0` skipped, `127.360 s`)**:
+
+- **`gpu_haze` (`4/4` passed):**
+  - `gpu_t_haze1a_marched_plus_analytic_core_matches_closed_form_and_volume_only_control_fails` (`1.044s`)
+  - `gpu_t_haze1b_pillar_shadow_shaft_visible_in_haze_at_expected_place` (`1.029s`)
+  - `gpu_t_haze1c_sixty_fixed_frames_identical_and_per_frame_dither_fails` (`1.378s`)
+  - `gpu_t_haze1d_and_1e_data_look_unchanged_zero_bytes_haze_caps_and_ledger` (`2.742s`)
+- **`gpu_light` (`8/8` passed, including `+4` new `EL-1`..`EL-4` tests -> `xtask/floors.txt` `gpu 239`):**
+  - `gpu_coarse_unloaded_emitters_and_far_clip_rule_with_badge` (`1.078s`)
+  - `gpu_scrolling_gives_a_cell_the_same_bytes_whichever_way_it_came` (`6.443s`)
+  - `gpu_sixty_frames_at_a_fixed_camera_are_identical` (`2.726s`)
+  - `gpu_t7_flux_conserved_through_levels_and_any_cover_fails` (`0.615s`)
+  - `gpu_t8_path_independence_matches_and_history_cut_differs` (`0.719s`)
+  - `gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control` (`1.149s`)
+  - `gpu_the_fetch_is_its_rust_twin` (`1.218s`)
+  - `gpu_the_volume_is_the_cpu_reference_within_two_to_the_minus_ten` (`6.214s`)
+- **`gpu_light_shadow` (`8/8` passed):**
+  - `every_cell_of_the_capped_scene_costs_alike_and_a_dearer_scene_does_not` (`1.745s`)
+  - `gpu_a_cap_never_changes_what_a_cell_holds` (`35.789s`)
+  - `gpu_a_one_voxel_wall_does_not_leak` (`1.585s`)
+  - `gpu_a_pillars_shadow_is_where_the_geometry_puts_it` (`1.415s`)
+  - `gpu_the_capped_scene_stays_under_its_time_cap_with_the_badge_shown` (`5.080s`)
+  - `gpu_the_penumbra_rule_holds_and_one_ray_a_lobe_does_not` (`45.725s`)
+  - `gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted` (`8.463s`)
+  - `the_test_scenes_cost_a_cell_little_and_the_old_crowd_did_not` (`1.201s`)

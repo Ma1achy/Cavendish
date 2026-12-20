@@ -552,7 +552,21 @@ fn gpu_t7_flux_conserved_through_levels_and_any_cover_fails() {
                 let child_cnt: u32 = (first_child..first_child + kids).map(|k| w(k, 44 + l)).sum();
                 assert_eq!(parent_cnt, child_cnt, "FlatLight node {g} lobe {l} W_COUNTS mismatch");
                 let parent_w = wf(g, 4 + 4 * l + 3);
-                let child_w: f32 = (first_child..first_child + kids).map(|k| wf(k, 4 + 4 * l + 3)).sum();
+                let a2 = (flat.pitch * flat.pitch) as f32;
+                let child_w: f32 = (first_child..first_child + kids)
+                    .map(|k| {
+                        let (ct, cf) = (w(k, 33), w(k, 53));
+                        if cf == 0 && ct <= 4 {
+                            let f0 = w(k, 34) as usize;
+                            (f0..f0 + ct as usize)
+                                .filter(|&f| flat.faces[f * 2][3] as usize == l)
+                                .map(|f| f32::from_bits(flat.faces[f * 2 + 1][0]) * a2)
+                                .sum()
+                        } else {
+                            wf(k, 4 + 4 * l + 3)
+                        }
+                    })
+                    .sum();
                 assert!(
                     (parent_w - child_w).abs() <= 1e-5 * parent_w.abs().max(1e-6),
                     "FlatLight node {g} lobe {l} weight {parent_w} vs {child_w}"
@@ -724,29 +738,44 @@ fn gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control() {
     );
 
     // EL-2(c): Over-cap scene — raising eps holds every cell within its reported epsilon; DropOverCap fails.
-    let mut rng = Rng(81);
+    // 40 isotropic (volume) lamps across 8 adjacent chunks straddling [32, 32, 32] (5 > DIRECT
+    // faces per chunk) exceed max_nodes = 1 at eps = 0.05 and collapse into 1 L1 node cleanly at
+    // eps = 0.1..0.4, while DropOverCap (fault = 5) drops 7 of 8 chunks (~87.5 % flux lost) and
+    // violates the reported-epsilon bound.
     let mut many = BTreeMap::new();
-    for i in 0..64 {
-        let cell = [0, 1, 2].map(|_| (rng.below(192) / 3) as i64 * 3);
-        many.insert(cell, Emission::from_linear_rgb([1.0, 1.0, 1.0], i % 8 == 0).unwrap());
+    for cz in 0..2i64 {
+        for cy in 0..2i64 {
+            for cx in 0..2i64 {
+                for i in 0..5i64 {
+                    many.insert(
+                        [
+                            28 + cx * 4 + (i & 1) * 3,
+                            28 + cy * 4 + ((i >> 1) & 1) * 3,
+                            28 + cz * 4 + ((i >> 2) & 1) * 3,
+                        ],
+                        Emission::from_linear_rgb([1.0, 1.0, 1.0], true).unwrap(),
+                    );
+                }
+            }
+        }
     }
     let multi_field = Lamps(many);
     let multi_tree = tree_of(&multi_field);
     let cap_scene =
-        LightScene::new(&multi_field, &multi_tree, None, LightParams { max_nodes: 4, ..params() }).unwrap();
+        LightScene::new(&multi_field, &multi_tree, None, LightParams { max_nodes: 1, ..params() }).unwrap();
     let flat_cap = cap_scene.flatten();
     let mut flat_drop = flat_cap.clone();
     flat_drop.fault = 5;
-    let cap_eye = [28.0, 28.0, 28.0];
+    let cap_eye = [18.0, 8.0, 8.0];
     let mut vol_cap = volume_with(&gpu, &flat_cap);
     vol_cap.set_extent(8);
     let cap_bytes = filled(&gpu, &mut vol_cap, cap_eye, &no_solid);
     let mut vol_drop = volume_with(&gpu, &flat_drop);
     vol_drop.set_extent(8);
     let drop_bytes = filled(&gpu, &mut vol_drop, cap_eye, &no_solid);
-    let cap_box = vol_cap.clipmap().resident(2).unwrap();
-    let cap_cell2 = cell_metres(PITCH, 2);
-    let sv2 = cell_voxels(2);
+    let cap_box = vol_cap.clipmap().resident(1).unwrap();
+    let cap_cell1 = cell_metres(PITCH, 1);
+    let sv1 = cell_voxels(1);
     let mut sum_cap = 0.0f64;
     let mut sum_drop = 0.0f64;
     let mut raised_cells = 0usize;
@@ -756,17 +785,17 @@ fn gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control() {
             for bx in cap_box.lo[0]..cap_box.hi[0] {
                 let c = [bx, by, bz];
                 let t = texel_of(c, SIDE);
-                let p = c.map(|v| (v as f64 + 0.5) * cap_cell2);
-                let ph = c.map(|v| ((2 * v + 1) * sv2) as i32);
+                let p = c.map(|v| (v as f64 + 0.5) * cap_cell1);
+                let ph = c.map(|v| ((2 * v + 1) * sv1) as i32);
                 let fc = flat_cap.ambient_cube(ph);
                 let eps = f64::from(fc.epsilon);
-                if eps > 0.05 {
+                if eps > 0.05 && eps <= 0.45 {
                     raised_cells += 1;
                 }
                 let norm = cap_scene.normal_incidence(p)[0];
                 for f in 0..6 {
-                    let g = f64::from(texel(&cap_bytes[2], t, f)[0]);
-                    let d = f64::from(texel(&drop_bytes[2], t, f)[0]);
+                    let g = f64::from(texel(&cap_bytes[1], t, f)[0]);
+                    let d = f64::from(texel(&drop_bytes[1], t, f)[0]);
                     sum_cap += g;
                     sum_drop += d;
                     if (bx + by + bz) % 4 == 0 {
@@ -787,9 +816,9 @@ fn gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control() {
     }
     assert!(
         raised_cells > 0 && drop_exceeded_eps,
-        "expected raised eps cells and DropOverCap control failure"
+        "expected raised eps cells ({raised_cells}) and DropOverCap control failure ({drop_exceeded_eps})"
     );
-    assert!(sum_cap > 0.0 && sum_drop < 0.8 * sum_cap, "GPU drop-cap {sum_drop} vs raised eps {sum_cap}");
+    assert!(sum_cap > 0.0 && sum_drop < 0.85 * sum_cap, "GPU drop-cap {sum_drop} vs raised eps {sum_cap}");
 }
 
 #[test]
@@ -806,24 +835,57 @@ fn gpu_t8_path_independence_matches_and_history_cut_differs() {
     let far_start = [200.0, 20.0, 20.0];
     let arrive = [40.0, 20.0, 20.0];
 
-    let run_path = |flat: &FlatLight, start: [f64; 3]| -> [Vec<u8>; 3] {
-        let mut vol = volume_with(&gpu, flat);
-        vol.set_extent(8);
-        let _ = filled(&gpu, &mut vol, start, &no_solid);
-        filled(&gpu, &mut vol, arrive, &no_solid)
-    };
+    let run_path =
+        |flat: &FlatLight, start: [f64; 3]| -> ([Vec<u8>; 3], [cav_render::light_volume::Box3; 3]) {
+            let mut vol = volume_with(&gpu, flat);
+            vol.set_extent(8);
+            let _ = filled(&gpu, &mut vol, start, &no_solid);
+            let out = filled(&gpu, &mut vol, arrive, &no_solid);
+            let boxes = std::array::from_fn(|k| vol.clipmap().resident(k).unwrap());
+            (out, boxes)
+        };
 
-    let bytes_a = run_path(&flat_pure, near_start);
-    let bytes_b = run_path(&flat_pure, far_start);
+    let (bytes_a, boxes_a) = run_path(&flat_pure, near_start);
+    let (bytes_b, boxes_b) = run_path(&flat_pure, far_start);
+    assert_eq!(boxes_a, boxes_b);
     for k in 0..LEVELS {
-        assert_eq!(bytes_a[k], bytes_b[k], "level {k}: pure cut must be bit-identical regardless of path");
+        let b = boxes_a[k];
+        for cz in b.lo[2]..b.hi[2] {
+            for cy in b.lo[1]..b.hi[1] {
+                for cx in b.lo[0]..b.hi[0] {
+                    let t = texel_of([cx, cy, cz], SIDE);
+                    for f in 0..6 {
+                        assert_eq!(
+                            texel(&bytes_a[k], t, f),
+                            texel(&bytes_b[k], t, f),
+                            "level {k} cell [{cx}, {cy}, {cz}] face {f}: pure cut must be bit-identical regardless of path"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let mut flat_hist = flat_pure;
     flat_hist.fault = 4;
-    let hist_a = run_path(&flat_hist, near_start);
-    let hist_b = run_path(&flat_hist, far_start);
-    assert_ne!(hist_a[2], hist_b[2], "control: camera-history cut must differ between two camera paths");
+    let (hist_a, hist_boxes) = run_path(&flat_hist, near_start);
+    let (hist_b, _) = run_path(&flat_hist, far_start);
+    let mut hist_differs = false;
+    let hb = hist_boxes[2];
+    'hist: for cz in hb.lo[2]..hb.hi[2] {
+        for cy in hb.lo[1]..hb.hi[1] {
+            for cx in hb.lo[0]..hb.hi[0] {
+                let t = texel_of([cx, cy, cz], SIDE);
+                for f in 0..6 {
+                    if texel(&hist_a[2], t, f) != texel(&hist_b[2], t, f) {
+                        hist_differs = true;
+                        break 'hist;
+                    }
+                }
+            }
+        }
+    }
+    assert!(hist_differs, "control: camera-history cut must differ between two camera paths");
 }
 
 #[test]

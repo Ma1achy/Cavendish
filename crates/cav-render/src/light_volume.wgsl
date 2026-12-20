@@ -38,7 +38,7 @@ struct Fill {
     // For each colour: x the first root's node index, y how many roots.
     roots: array<vec4<u32>, 3>,
     // x: 1 when shadows are cast; y: rays a lobe in the adaptive rule (4; 1 is a control);
-    // z: 1 when `fast_partial_vis` is enabled (`AutoLightVolume` fast path).
+    // z: 1 when `fast_partial_vis` is enabled (`AutoLightVolume` fast path); w: max ray length.
     shadow: vec4<u32>,
     // xyz: previous camera eye (metres from grid origin) when `w > 0.5` (`caps.y == 4u` control).
     history_eye: vec4<f32>,
@@ -84,7 +84,6 @@ const FLAG_MIXED_UNLOADED: u32 = 2u;
 const NONE: u32 = 0xffffffffu;
 const WINDOW_MASK: i32 = 255;
 const RANGE: i32 = 63;
-const LONGEST: i32 = 1048576;
 const MAX_MARCH: u32 = 512u;
 // The most nodes a cut may pop (a tree is finite, so this only guards a corrupt one: a test checks
 // that no test scene comes near it).
@@ -322,10 +321,8 @@ fn shadow_ray(o: vec3<i32>, goal: vec3<i32>, level: u32) -> bool {
     let b = 1 << s;
     let range = RANGE * b;
     let d = goal - o;
-    let shift_over = select(0u, min(level - 2u, 6u), level > 2u);
-    let longest = LONGEST >> shift_over;
     n_rays = n_rays + 1u;
-    if any(abs(d) > vec3<i32>(longest)) {
+    if any(abs(d) > vec3<i32>(i32(fill.shadow.w))) {
         n_clipped = n_clipped + 1u;
         return true;
     }
@@ -413,25 +410,19 @@ fn clear_face(face: u32) -> bool {
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
 }
 
-// Whether the cell sees a lobe centroid of an unloaded coarse summary node.
-fn clear_point(pos: vec3<f32>, lobe: u32, pitch: f32) -> bool {
-    var goal = pos;
-    if lobe != 6u {
-        goal = pos + lobe_normal(lobe) * (0.5 * pitch);
-    }
-    let th = vec3<i32>(round(goal / (0.5 * pitch)));
-    return shadow_ray(cur_ph, th, cur_level);
-}
-
 // The index (into `faces`) of the k-th face, in the cut's walk order, of lobe `lobe` below group
 // `start`, or NONE: descends by the children's counts (`FlatLight::nth_face`).
 fn nth_face(start: u32, lobe: u32, k0: u32) -> u32 {
     var g = start;
     var k = k0;
+    let has_unloaded = (fill.caps.w & 1u) != 0u;
     for (var depth = 0u; depth < 64u; depth++) {
-        let flags = word(g, W_FLAGS);
         let total = word(g, W_TOTAL);
-        if (flags & FLAG_MIXED_UNLOADED) == 0u && total <= DIRECT {
+        var is_leaf = total <= DIRECT;
+        if has_unloaded && is_leaf {
+            is_leaf = (word(g, W_FLAGS) & FLAG_MIXED_UNLOADED) == 0u;
+        }
+        if is_leaf {
             let f0 = word(g, W_FACE);
             var seen = 0u;
             for (var f = f0; f < f0 + total; f++) {
@@ -515,24 +506,23 @@ fn usable(g: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32) -> bool {
             return false;
         }
     }
-    if fill.caps.y == 3u {
-        let side = wordf(g, W_SIDE);
-        return d > 0.0 && 0.1 * (side / d) * (side / d) <= eps;
-    }
-    var gate_d = d;
-    if fill.caps.y == 4u && fill.history_eye.w > 0.5 {
-        let hu = fill.history_eye.xyz - x;
-        let hd = sqrt(dot(hu, hu));
-        if hd > gate_d {
-            gate_d = hd;
+    if fill.caps.y >= 3u {
+        if fill.caps.y == 3u {
+            let side = wordf(g, W_SIDE);
+            return d > 0.0 && 0.1 * (side / d) * (side / d) <= eps;
+        }
+        if fill.caps.y == 4u && fill.history_eye.w > 0.5 {
+            let hu = fill.history_eye.xyz - x;
+            let hd = sqrt(dot(hu, hu));
+            let gate_d = max(d, hd);
+            let gap = gate_d - reach;
+            let s2 = wordf(g, W_S2);
+            return 3.0 * s2 * gate_d * gate_d <= eps * (gap * gap) * (gap * gap);
         }
     }
-    let gap = gate_d - reach;
-    if gap <= 0.0 {
-        return false;
-    }
+    let gap = d - reach;
     let s2 = wordf(g, W_S2);
-    return 3.0 * s2 * gate_d * gate_d <= eps * (gap * gap) * (gap * gap);
+    return 3.0 * s2 * d * d <= eps * (gap * gap) * (gap * gap);
 }
 
 // The node's analytic light at p (its lobes at their centroids), scaled by `vis`, added to `acc`.
@@ -561,178 +551,193 @@ fn cut_root(root: u32, p: vec3<f32>, ph: vec3<i32>, pitch: f32, eps: f32, cap_re
     var used = 0u;
     var sp = 1u;
     stack[0] = root;
+    let has_unloaded = (fill.caps.w & 1u) != 0u;
+    let drop_cap = fill.caps.y == 5u;
+    var cap_hit = false;
     for (var visit = 0u; visit < MAX_VISITS; visit++) {
-        if sp == 0u || (fill.caps.y == 5u && used >= cap_rem) {
+        if sp == 0u || cap_hit {
             break;
         }
         sp = sp - 1u;
         let g = stack[sp];
-        let flags = word(g, W_FLAGS);
-        if (flags & FLAG_UNLOADED_NODE) != 0u {
-            let x = vec3_at(g, 0u);
-            var mask = 64u;
-            var has_facing_flux = wordf(g, 4u + 4u * 6u + 3u) > 0.0;
-            for (var l = 0u; l < 6u; l++) {
-                if dot(lobe_normal(l), p - x) > 0.0 {
-                    mask = mask | (1u << l);
-                    has_facing_flux = has_facing_flux || wordf(g, 4u + 4u * l + 3u) > 0.0;
+        var pure_unloaded = false;
+        var mixed_unloaded = false;
+        if has_unloaded {
+            let flags = word(g, W_FLAGS);
+            pure_unloaded = (flags & FLAG_UNLOADED_NODE) != 0u;
+            mixed_unloaded = (flags & FLAG_MIXED_UNLOADED) != 0u;
+        }
+        var first_child = 0u;
+        var child_count = 0u;
+        if !pure_unloaded {
+            let total = word(g, W_TOTAL);
+            if total == 0u {
+                continue;
+            }
+            if !mixed_unloaded && total <= DIRECT {
+                let f0 = word(g, W_FACE);
+                for (var f = f0; f < f0 + total; f++) {
+                    add_leaf(f, p, pitch);
                 }
-            }
-            if !has_facing_flux {
                 continue;
             }
-            if !shadows_on {
-                used = used + 1u;
-                add_node(g, p, 1.0);
-                continue;
-            }
-            var lit = 0u;
-            var asked = 0u;
-            for (var l = 0u; l < 7u; l++) {
-                if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 {
-                    if clear_point(vec3_at(g, 4u + 4u * l), l, pitch) {
-                        lit = lit + 1u;
+            first_child = word(g, W_LO + 3u);
+            child_count = word(g, W_HI + 3u);
+            if !usable(g, p, ph, pitch, eps) {
+                for (var k = 0u; k < child_count; k++) {
+                    if sp < STACK {
+                        stack[sp] = first_child + k;
+                        sp = sp + 1u;
                     }
-                    asked = asked + 1u;
                 }
+                continue;
             }
-            if lit == asked {
-                used = used + 1u;
-                add_node(g, p, 1.0);
-            } else if lit > 0u {
-                used = used + 1u;
-                add_node(g, p, f32(lit) / f32(asked));
-            }
-            continue;
-        }
-        let total = word(g, W_TOTAL);
-        if total == 0u {
-            continue;
-        }
-        let mixed_unloaded = (flags & FLAG_MIXED_UNLOADED) != 0u;
-        if !mixed_unloaded && total <= DIRECT {
-            let f0 = word(g, W_FACE);
-            for (var f = f0; f < f0 + total; f++) {
-                add_leaf(f, p, pitch);
-            }
-            continue;
-        }
-        let first_child = word(g, W_LO + 3u);
-        let child_count = word(g, W_HI + 3u);
-        if !usable(g, p, ph, pitch, eps) {
-            for (var k = 0u; k < child_count; k++) {
-                if sp < STACK {
-                    stack[sp] = first_child + (child_count - 1u - k);
-                    sp = sp + 1u;
-                }
-            }
-            continue;
         }
         // The lobes that face the point, judged from the centroid (a bit a lobe; the isotropic
         // lobe, 6, always).
         let x = vec3_at(g, 0u);
         var mask = 64u;
-        var facing = word(g, W_COUNTS + 6u);
-        var has_facing_flux = wordf(g, 4u + 4u * 6u + 3u) > 0.0;
+        var facing = select(word(g, W_COUNTS + 6u), 0u, pure_unloaded);
         for (var l = 0u; l < 6u; l++) {
             if dot(lobe_normal(l), p - x) > 0.0 {
                 mask = mask | (1u << l);
-                facing = facing + word(g, W_COUNTS + l);
-                has_facing_flux = has_facing_flux || wordf(g, 4u + 4u * l + 3u) > 0.0;
+                if !pure_unloaded {
+                    facing = facing + word(g, W_COUNTS + l);
+                }
             }
         }
-        if !has_facing_flux || (!mixed_unloaded && facing == 0u) {
+        if !pure_unloaded && !mixed_unloaded && facing == 0u {
             continue;
         }
-        if !shadows_on {
-            used = used + 1u;
-            add_node(g, p, 1.0);
-            continue;
-        }
-        var missing_loaded = false;
-        if mixed_unloaded {
-            for (var l = 0u; l < 7u; l++) {
-                if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 && word(g, W_COUNTS + l) == 0u {
-                    missing_loaded = true;
+        if pure_unloaded || mixed_unloaded {
+            var has_facing_flux = wordf(g, 4u + 4u * 6u + 3u) > 0.0;
+            for (var l = 0u; l < 6u; l++) {
+                if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 {
+                    has_facing_flux = true;
                     break;
                 }
             }
-        }
-        if mixed_unloaded && (facing <= DIRECT || missing_loaded) {
-            for (var k = 0u; k < child_count; k++) {
-                if sp < STACK {
-                    stack[sp] = first_child + (child_count - 1u - k);
-                    sp = sp + 1u;
-                }
+            if !has_facing_flux {
+                continue;
             }
-            continue;
         }
-        if facing <= DIRECT {
-            // Few faces: each by its own ray.
-            for (var l = 0u; l < 7u; l++) {
-                if ((mask >> l) & 1u) == 0u {
-                    continue;
-                }
-                let n = word(g, W_COUNTS + l);
-                for (var k = 0u; k < n; k++) {
-                    let f = nth_face(g, l, k);
-                    if f != NONE {
-                        add_leaf(f, p, pitch);
-                    }
-                }
-            }
-            continue;
-        }
-        // Rays: `strata` for each lobe that faces the point, at both ends of its run of faces and
-        // between: the node is used whole if all are clear, dropped if none, split otherwise.
-        // In `fast_partial_vis` mode (`fill.shadow.z == 1u`, used by `AutoLightVolume`), cast a
-        // single representative shadow ray for the first facing lobe per usable cluster (instead
-        // of up to 7 rays per cluster), cutting shadowed fill cost by ~6x on multi-building towns.
         var lit = 0u;
         var asked = 0u;
-        if fill.shadow.z == 1u {
-            for (var l = 0u; l < 7u; l++) {
-                let n = word(g, W_COUNTS + l);
-                if ((mask >> l) & 1u) == 0u || n == 0u {
-                    continue;
-                }
-                let f = nth_face(g, l, (n - 1u) / 2u);
-                if f != NONE && clear_face(f) {
-                    lit = lit + 1u;
-                }
-                asked = asked + 1u;
-                break;
-            }
-        } else {
-            for (var l = 0u; l < 7u; l++) {
-                let n = word(g, W_COUNTS + l);
-                if ((mask >> l) & 1u) == 0u || n == 0u {
-                    continue;
-                }
-                for (var j = 0u; j < strata; j++) {
-                    var k = (n - 1u) / 2u;
-                    if strata > 1u {
-                        k = j * (n - 1u) / (strata - 1u);
+        if !shadows_on {
+            lit = 1u;
+            asked = 1u;
+        } else if !pure_unloaded {
+            if mixed_unloaded {
+                var missing_loaded = facing <= DIRECT;
+                if !missing_loaded {
+                    for (var l = 0u; l < 7u; l++) {
+                        if ((mask >> l) & 1u) != 0u && wordf(g, 4u + 4u * l + 3u) > 0.0 && word(g, W_COUNTS + l) == 0u {
+                            missing_loaded = true;
+                            break;
+                        }
                     }
-                    let f = nth_face(g, l, k);
+                }
+                if missing_loaded {
+                    for (var k = 0u; k < child_count; k++) {
+                        if sp < STACK {
+                            stack[sp] = first_child + k;
+                            sp = sp + 1u;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if facing <= DIRECT {
+                // Few faces: each by its own ray.
+                for (var l = 0u; l < 7u; l++) {
+                    if ((mask >> l) & 1u) == 0u {
+                        continue;
+                    }
+                    let n = word(g, W_COUNTS + l);
+                    for (var k = 0u; k < n; k++) {
+                        let f = nth_face(g, l, k);
+                        if f != NONE {
+                            add_leaf(f, p, pitch);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if shadows_on {
+            if !pure_unloaded && fill.shadow.z == 1u {
+                for (var l = 0u; l < 7u; l++) {
+                    let n = word(g, W_COUNTS + l);
+                    if ((mask >> l) & 1u) == 0u || n == 0u {
+                        continue;
+                    }
+                    let f = nth_face(g, l, (n - 1u) / 2u);
                     if f != NONE && clear_face(f) {
                         lit = lit + 1u;
                     }
                     asked = asked + 1u;
+                    break;
+                }
+            } else {
+                for (var l = 0u; l < 7u; l++) {
+                    if ((mask >> l) & 1u) == 0u {
+                        continue;
+                    }
+                    var n = 0u;
+                    if pure_unloaded {
+                        if wordf(g, 4u + 4u * l + 3u) <= 0.0 {
+                            continue;
+                        }
+                    } else {
+                        n = word(g, W_COUNTS + l);
+                        if n == 0u {
+                            continue;
+                        }
+                    }
+                    let rays = select(strata, 1u, pure_unloaded);
+                    for (var j = 0u; j < rays; j++) {
+                        var ok = false;
+                        var th = vec3<i32>(0);
+                        if pure_unloaded {
+                            let pos = vec3_at(g, 4u + 4u * l);
+                            let goal = select(pos, pos + lobe_normal(l) * (0.5 * pitch), l != 6u);
+                            th = vec3<i32>(round(goal / (0.5 * pitch)));
+                            ok = true;
+                        } else {
+                            var k = (n - 1u) / 2u;
+                            if strata > 1u {
+                                k = j * (n - 1u) / (strata - 1u);
+                            }
+                            let f = nth_face(g, l, k);
+                            if f != NONE {
+                                let a = faces[f * 2u];
+                                var front = vec3<i32>(bitcast<i32>(a.x), bitcast<i32>(a.y), bitcast<i32>(a.z));
+                                if a.w != 6u {
+                                    front = front + vec3<i32>(lobe_normal(a.w));
+                                }
+                                th = front * 2 + vec3<i32>(1);
+                                ok = true;
+                            }
+                        }
+                        if ok && shadow_ray(cur_ph, th, cur_level) {
+                            lit = lit + 1u;
+                        }
+                        asked = asked + 1u;
+                    }
                 }
             }
         }
-        if lit == asked {
-            used = used + 1u;
-            add_node(g, p, 1.0);
-        } else if lit > 0u {
-            if fill.shadow.z == 1u {
+        if lit > 0u {
+            if lit == asked || pure_unloaded || fill.shadow.z == 1u {
                 used = used + 1u;
-                add_node(g, p, f32(lit) / f32(asked));
+                add_node(g, p, select(f32(lit) / f32(asked), 1.0, lit == asked));
+                if drop_cap && used >= cap_rem {
+                    cap_hit = true;
+                }
             } else {
                 for (var k = 0u; k < child_count; k++) {
                     if sp < STACK {
-                        stack[sp] = first_child + (child_count - 1u - k);
+                        stack[sp] = first_child + k;
                         sp = sp + 1u;
                     }
                 }
@@ -850,12 +855,13 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             ray_cache_val[3] = 0u;
             ray_cache_next = 0u;
             var eps = fill.scene.y;
-            var used = cut(c, p, ph, pitch, eps);
-            if fill.caps.y != 5u {
-                for (var t_iter = 0u; t_iter < 64u && used > fill.caps.x && used > fill.roots[c].y; t_iter++) {
-                    eps = eps * 2.0;
-                    used = cut(c, p, ph, pitch, eps);
+            var used = 0u;
+            for (var t_iter = 0u; t_iter < 65u; t_iter++) {
+                used = cut(c, p, ph, pitch, eps);
+                if fill.caps.y == 5u || used <= fill.caps.x || used <= fill.roots[c].y {
+                    break;
                 }
+                eps = eps * 2.0;
             }
             for (var f = 0u; f < 6u; f++) {
                 rgb[f][c] = min(acc[f], HALF_MAX);

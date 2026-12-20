@@ -718,6 +718,7 @@ struct SceneNumbers {
     epsilon: f32,
     max_nodes: u32,
     roots: [[u32; 2]; 3],
+    has_unloaded: bool,
 }
 
 /// Why a scene cannot be given to the volume.
@@ -1132,11 +1133,14 @@ impl LightVolume {
             &self.views,
         );
         self.fault = flat.fault;
+        let has_unloaded =
+            (0..flat.nodes.len() / NODE_VECS).any(|g| flat.nodes[g * NODE_VECS + 53 / 4][53 % 4] != 0);
         self.scene = Some(SceneNumbers {
             pitch: flat.pitch as f32,
             epsilon: flat.epsilon,
             max_nodes: flat.max_nodes,
             roots: flat.roots,
+            has_unloaded,
         });
         let max_r_cut = flat.max_cut_off_radius();
         self.max_r_cut = max_r_cut;
@@ -1527,13 +1531,15 @@ impl LightVolume {
             None => [0.0; 4],
         };
         for (level, dispatch) in dispatches.iter_mut().enumerate() {
+            let longest =
+                (cav_sim::world::light::shadow::LONGEST >> (shifts[level].saturating_sub(2)).min(6)) as u32;
             let mut u = FillUniform {
                 head: [level as u32, 0, 0, shifts[level]],
                 scene: [scene.pitch, scene.epsilon, 0.0, 0.0],
                 shift: [self.shift[0], self.shift[1], self.shift[2], 0.0],
-                caps: [scene.max_nodes, self.fault, self.frame, 0],
+                caps: [scene.max_nodes, self.fault, self.frame, u32::from(scene.has_unloaded)],
                 roots: scene.roots.map(|r| [r[0], r[1], 0, 0]),
-                shadow: [u32::from(shadows), self.strata, u32::from(self.fast_partial_vis), 0],
+                shadow: [u32::from(shadows), self.strata, u32::from(self.fast_partial_vis), longest],
                 history_eye,
                 boxes: [FillBoxUniform::zeroed(); FILL_SLOTS],
             };
