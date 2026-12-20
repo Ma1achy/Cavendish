@@ -88,10 +88,14 @@ struct Harness<'a> {
 
 impl Harness<'_> {
     fn render(&self, sky: SkySpec, auto_exposure: AutoExposureSpec) -> Vec<u8> {
+        self.render_with_view(self.base_view, sky, auto_exposure)
+    }
+
+    fn render_with_view(&self, base_view: &ViewSpec, sky: SkySpec, auto_exposure: AutoExposureSpec) -> Vec<u8> {
         let mut look = LookSpec::beauty();
         look.post = Some(PostSpec { auto_exposure, ..PostSpec::beauty() });
         look.sky_spec = Some(sky);
-        let mut view = self.base_view.clone();
+        let mut view = base_view.clone();
         view.look = Some(look);
         let frame = Frame {
             scene: self.scene,
@@ -227,9 +231,16 @@ fn gpu_sky_panel_six_times_and_four_weathers() {
     assert_eq!(r_ctrl_off, r_off, "ForceCloudOff control matches Off bit-for-bit");
 
     // 3. `sun_glare` & `WhiteBalanceSpec::None` vs `SunZenith` measurably affect rendered output.
-    let glare_sky = SkySpec::from_presets(TimeOfDayPreset::Dawn, WeatherPreset::Clear);
-    let r_glare_0 = h.render(SkySpec { sun_glare: 0.0, ..glare_sky }, AutoExposureSpec::Instant);
-    let r_glare_hi = h.render(SkySpec { sun_glare: 0.25, ..glare_sky }, AutoExposureSpec::Instant);
+    // Aim directly at the Morning solar disc so `sun_glare` blooms the solar disc in-frame.
+    let glare_sky = SkySpec::from_presets(TimeOfDayPreset::Morning, WeatherPreset::Clear);
+    let sun_dir = glare_sky.sky_state().sun.direction;
+    let mut glare_view = base_view.clone();
+    glare_view.yaw = (-sun_dir.y).atan2(-sun_dir.x).to_degrees();
+    glare_view.pitch = (-sun_dir.z).clamp(-1.0, 1.0).asin().to_degrees();
+    let r_glare_0 =
+        h.render_with_view(&glare_view, SkySpec { sun_glare: 0.0, ..glare_sky }, AutoExposureSpec::Instant);
+    let r_glare_hi =
+        h.render_with_view(&glare_view, SkySpec { sun_glare: 0.25, ..glare_sky }, AutoExposureSpec::Instant);
     assert_ne!(r_glare_0, r_glare_hi, "sun_glare must change pixels around the solar disc");
 
     let midday_clear = SkySpec::from_presets(TimeOfDayPreset::Midday, WeatherPreset::Clear);
