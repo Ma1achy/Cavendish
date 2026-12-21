@@ -2028,9 +2028,9 @@ impl LightVolume {
             self.settle_fade(gpu);
             return 1.0;
         }
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("auto light fade step"),
-        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("auto light fade step") });
         self.dispatch_fade_blend(gpu, &mut encoder, alpha);
         if !self.fetch_uses_fade
             && let Some(display_views) = &self.fade_display_views

@@ -189,6 +189,7 @@ pub fn emitter_cut_off_region(
 /// the emitter's `cut_off_radius(E_MIN)`, otherwise returns the emitter's cut-off region clipped to
 /// the shadow-affected half-spaces behind that shadow block (`pad >= b + 2`).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn shadow_dirty_region(
     emitter_cell: [i64; 3],
     max_flux_over_pi: f64,
@@ -911,5 +912,3 @@ impl<'a> LightScene<'a> {
         Ok((next, RelightReport { dirty_chunks, dirty_regions, affected_emitters }))
     }
 }
-
-

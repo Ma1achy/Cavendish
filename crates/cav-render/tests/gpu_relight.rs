@@ -629,10 +629,21 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
 
     for (label, look) in [
         ("Data", LookSpec::data()),
-        ("Off", LookSpec { emissive_quality: Some(EmissiveQuality::Off), emitter_light: true, ..LookSpec::data() }),
+        (
+            "Off",
+            LookSpec {
+                emissive_quality: Some(EmissiveQuality::Off),
+                emitter_light: true,
+                ..LookSpec::data()
+            },
+        ),
         (
             "GlowOnly",
-            LookSpec { emissive_quality: Some(EmissiveQuality::GlowOnly), emitter_light: true, ..LookSpec::data() },
+            LookSpec {
+                emissive_quality: Some(EmissiveQuality::GlowOnly),
+                emitter_light: true,
+                ..LookSpec::data()
+            },
         ),
     ] {
         let mut alt_view =

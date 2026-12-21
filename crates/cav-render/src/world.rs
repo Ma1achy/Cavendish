@@ -4221,7 +4221,7 @@ impl AutoLightVolume {
                 }
                 Ok(None) => {
                     self.emitter_tree = cav_sim::world::emitters::EmitterTree::default();
-                    let empty_flat = cav_sim::world::light::FlatLight {
+                    let empty_flat = cav_sim::world::light::flat::FlatLight {
                         pitch: self.light_params.pitch,
                         epsilon: self.light_params.epsilon as f32,
                         max_nodes: self.light_params.max_nodes as u32,
