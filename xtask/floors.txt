@@ -410,8 +410,10 @@
 # TASK-S8-01 (Uniform GPU fluid on the world volume): +7 quick tests (cav-core::fluid::tests +6, cav-render::fluid::tests +1): 2362 + 7 = 2369.
 # TASK-S31-15 (Audio physical coupling, first half, SA-15b..d): +10 quick tests (+3 in cav-core::acoustics::tests, +1 in cav-audio::tests, +1 in cav-sim::audio::tests, +3 in cav-sim::acoustic_coupling, +1 in cav-engine::forward::tests, +1 in cav-app::audio_scene::tests): 2369 + 10 = 2379.
 # TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +6 quick tests (cav-sim: t15_incremental_two_queue_equals_from_scratch_bit_for_bit_over_100_random_edits, t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent, emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal; cav-render: emissive_quality_ladder_resolves_across_rungs_and_draw_styles, topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits, topk_caps_desktop_web_adaptive_step_down_and_uncapped_control): 2379 + 6 = 2385.
-# TASK-S21-13 (Incremental relight T10): +7 quick tests (cav-sim::world::light::relight_tests: t10_relight_100_random_edits_match_fresh_build_bit_for_bit, t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach, t10_streaming_chunk_arrival_updates_only_affected_region; cav-render::light_volume::tests: relight_fade_smooth_window_settles_to_exact_identity_and_disabled_is_immediate, clipmap_incremental_voxel_dirty_bounded_by_r_cut_and_shift_aware, light_fade_wgsl_is_valid_wgsl; cav-render::world::tests: diff_chunk_keys_and_chunk_glow_detection_track_streamed_chunks): 2385 + 7 = 2392.
-quick 2392
+# TASK-S31-12 (Sonification of readings and events, SA-19): +3 quick tests (cav-audio: sa19_sonification_audification_earcons_bus_isolation_and_controls; cav-app: s31_12_live_worker_earcon_after_playback_prunes_and_transports_audifier, s31_12_sonification_toggle_badges_and_journal_isolation): 2385 + 3 = 2388.
+# TASK-S8-04 (Heated cavity within 1%): +3 quick tests (cav-core::fluid::tests +2: hc1, hc5_temporal; cav-render::fluid::tests +1: hc1_fluid_device_param_guard): 2388 + 3 = 2391.
+# TASK-S21-13 (Incremental relight T10): +8 quick tests (cav-sim::world::light::relight_tests: t10_relight_100_random_edits_match_fresh_build_bit_for_bit, t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach, t10_streaming_chunk_arrival_updates_only_affected_region, t10_shadow_block_alignment_surface_offset_volume_and_emitter_count; cav-render::light_volume::tests: relight_fade_smooth_window_settles_to_exact_identity_and_disabled_is_immediate, clipmap_incremental_voxel_dirty_bounded_by_r_cut_and_shift_aware, light_fade_wgsl_is_valid_wgsl; cav-render::world::tests: diff_chunk_keys_and_chunk_glow_detection_track_streamed_chunks): 2391 + 8 = 2399.
+quick 2399
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -515,7 +517,8 @@ gpu 249
 # TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
 # TASK-S11-18 (fix/noise-psd-margin): 1 new slow test (cav-sim: slow_the_psd_z_is_unbiased_over_seeds).
 # fix/crb-case-runtime: B4 split into four cases (+3 slow): main's 84 + 3 = 87.
-slow 87
+# TASK-S8-04 (Heated cavity within 1%): +8 slow tests (cav-core::fluid::tests: slow_hc2, slow_hc3, slow_hc4, slow_hc5_ra1e3_spatial_order, slow_hc5_upwind_control, validation_slow_heated_cavity_ra1e3, validation_slow_heated_cavity_ra1e4, validation_slow_heated_cavity_convergence): 87 + 8 = 95.
+slow 95
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read

@@ -99,6 +99,14 @@ filter = 'test(picking_finds_the_world) | test(picking_a_distant_non_resident_pi
 test-group = 'whole-machine'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Differentially heated square cavity slow convergence and high-Ra benchmarks (`TASK-S8-04`,
+# `crates/cav-core/src/fluid/tests.rs`): single-threaded 80^2 and 16/32/64 grid sequences run one
+# at a time so CPU boost stays predictable and debug runs stay clear of the 120 s default watchdog.
+[[profile.default.overrides]]
+filter = 'test(slow_hc) | test(validation_slow_heated_cavity)'
+test-group = 'whole-machine'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # ---- Memory (the build PC froze on 6 December 2026: 24 GB, two tiers at once) -----------------------
 #
 # THE RULE. A tier's test threads are slots of 512 MB each (`xtask/src/guard.rs`, SLOT_BYTES), and

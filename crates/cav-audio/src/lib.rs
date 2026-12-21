@@ -58,6 +58,9 @@
 //!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
+//! - [`sonification`]: optional non-physical reading audification by time compression `s`
+//!   ([`Audifier`]), discrete event earcons ([`EarconSynth`], [`EarconKind`]), and dedicated
+//!   isolated [`SonificationBus`] with explicit `"sonification"` badge (`SA-19`);
 //! - [`render`]: [`AudioRenderer`], multi-threaded per-voice rendering summed in deterministic
 //!   [`SourceId`] order, in-memory IEEE-754 `f64` and 24-bit RIFF/WAVE encoders, late-tick logging
 //!   and the [`verify_byte_identity`] harness (`SA-7`).
@@ -88,6 +91,7 @@ pub mod ramp;
 pub mod render;
 pub mod reverb;
 pub mod ring;
+pub mod sonification;
 pub mod source;
 pub mod source_tree;
 pub mod wire;
@@ -182,6 +186,14 @@ pub use reverb::{
     trace_probe, trace_room_decay, trace_surface_reflection_bundle,
 };
 pub use ring::{BlockRing, StereoFrame};
+pub use sonification::{
+    AudificationConfig, AudificationInterpolation, Audifier, DEFAULT_AUDIFICATION_COMPRESSION,
+    DEFAULT_READING_SAMPLE_RATE_HZ, EarconEnvelopeMode, EarconEvent, EarconKind, EarconSynth,
+    MAX_AUDIFICATION_COMPRESSION, MAX_AUDIFICATION_READINGS, MAX_EARCON_EVENTS, MIN_EARCON_ATTACK_MS,
+    MIN_EARCON_RELEASE_MS, SonificationBus, SonificationControl, SonificationSettings,
+    UNIFORM_TONE_CONTROL_HZ, equal_power_pan_gains, render_sonification_with_chunk_sizes,
+    stereo_frames_fnv1a,
+};
 pub use source::{
     AcousticMediumState, BAND_NOISE_TABLE_LEN, Directivity, EAR_BAND_CENTRES_HZ, EAR_BAND_MAX_HZ,
     EAR_BAND_MIN_HZ, EAR_BANDS, GainLaw, Generator, GradientComponent, GradientLaw, INFRA_BAND_CENTRES_HZ,
@@ -332,6 +344,21 @@ pub enum AudioError {
         /// Diagnostic description of the fault.
         reason: &'static str,
     },
+    /// A sonification configuration, reading series, or earcon parameter was non-finite or out of
+    /// bounds (`TASK-S31-12`).
+    InvalidSonification {
+        /// Parameter name.
+        field: &'static str,
+        /// Rejected value.
+        value: f64,
+    },
+    /// More than [`MAX_EARCON_EVENTS`] discrete earcons were queued simultaneously (`TASK-S31-12`).
+    TooManyEarconEvents {
+        /// Requested queue size.
+        count: usize,
+        /// Hard cap ([`MAX_EARCON_EVENTS`]).
+        max: usize,
+    },
 }
 
 impl fmt::Display for AudioError {
@@ -375,6 +402,12 @@ impl fmt::Display for AudioError {
             ),
             Self::InvalidHrtfDataset { reason } => {
                 write!(f, "invalid HRTF or ambisonic dataset: {reason}")
+            }
+            Self::InvalidSonification { field, value } => {
+                write!(f, "sonification parameter `{field}` is invalid or out of domain: {value}")
+            }
+            Self::TooManyEarconEvents { count, max } => {
+                write!(f, "queued {count} earcon events, exceeding the cap of {max}")
             }
         }
     }
