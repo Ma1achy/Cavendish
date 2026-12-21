@@ -745,6 +745,292 @@ impl SurfaceMesh {
             .collect()
     }
 
+    /// Encodes this [`SurfaceMesh`] into a compact lossless little-endian byte stream for
+    /// cross-worker transfer (`cav-engine::world::wire`).
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + (self.vertices.len() + self.extra_vertices.len()) * 69 + self.indices.len() * 4,
+        );
+        let put_u32_slice = |out: &mut Vec<u8>, items: &[u32]| {
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for &v in items {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_verts = |out: &mut Vec<u8>, verts: &[SurfaceVertex]| {
+            out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+            for v in verts {
+                for f in v.position {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+                out.extend_from_slice(&v.normal);
+                out.extend_from_slice(&v.colour);
+                out.extend_from_slice(&v.cell.map(|c| c as u8));
+                out.push(v.flags);
+                for f in v.parent_position {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+                out.extend_from_slice(&v.parent_normal);
+                out.extend_from_slice(&v.parent_colour);
+                out.push(v.ao);
+                out.push(v.parent_ao);
+                out.push(v.material);
+                out.extend_from_slice(&v.morph_end_cells.to_bits().to_le_bytes());
+                for f in v.local_offset {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+                for f in v.parent_hi_position {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+            }
+        };
+        out.push(self.level);
+        for k in self.key.to_array() {
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        put_verts(&mut out, &self.vertices);
+        put_u32_slice(&mut out, &self.indices);
+        put_verts(&mut out, &self.extra_vertices);
+        for cap in &self.neg_caps {
+            put_u32_slice(&mut out, cap);
+        }
+        for stitch in &self.coarse_stitches {
+            put_u32_slice(&mut out, stitch);
+        }
+        for edges in &self.fine_face_edges {
+            out.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+            for &(a, b, c, d) in edges {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+                out.extend_from_slice(&c.to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+        for skirt in &self.finer_skirts {
+            put_u32_slice(&mut out, skirt);
+        }
+        for open in &self.face_open_edges {
+            out.extend_from_slice(&(open.len() as u32).to_le_bytes());
+            for &(u, v) in open {
+                out.extend_from_slice(&u.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for flags in &self.face_open_true {
+            out.extend_from_slice(&(flags.len() as u32).to_le_bytes());
+            for &b in flags {
+                out.push(u8::from(b));
+            }
+        }
+        for raw in &self.raw_staircase_halo {
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            for &(a, b, f) in raw {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+                out.push(f);
+            }
+        }
+        for halo in &self.staircase_halo_edges {
+            out.extend_from_slice(&(halo.len() as u32).to_le_bytes());
+            for &(a, b, c, d, f) in halo {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+                out.extend_from_slice(&c.to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
+                out.push(f);
+            }
+        }
+        out.extend_from_slice(&(self.corner_skirt_of.len() as u32).to_le_bytes());
+        for (&(f, v), &s) in &self.corner_skirt_of {
+            out.push(f);
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes a [`SurfaceMesh`] previously encoded with [`Self::to_wire_bytes`].
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` is truncated, malformed, or has trailing bytes.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = at.checked_add(n).ok_or_else(|| "surface wire overflow".to_owned())?;
+            let slice = bytes.get(*at..end).ok_or_else(|| "surface wire truncated".to_owned())?;
+            *at = end;
+            Ok(slice)
+        };
+        let get_u8 = |at: &mut usize| -> Result<u8, String> { Ok(take(at, 1)?[0]) };
+        let get_u32 = |at: &mut usize| -> Result<u32, String> {
+            Ok(u32::from_le_bytes(take(at, 4)?.try_into().expect("4 bytes")))
+        };
+        let get_i64 = |at: &mut usize| -> Result<i64, String> {
+            Ok(i64::from_le_bytes(take(at, 8)?.try_into().expect("8 bytes")))
+        };
+        let get_f32 = |at: &mut usize| -> Result<f32, String> { Ok(f32::from_bits(get_u32(at)?)) };
+        let get_count = |at: &mut usize, item_bytes: usize| -> Result<usize, String> {
+            let count = get_u32(at)? as usize;
+            let need =
+                count.checked_mul(item_bytes).ok_or_else(|| "surface wire count overflow".to_owned())?;
+            if bytes.len().saturating_sub(*at) < need {
+                return Err("surface wire count exceeds buffer".to_owned());
+            }
+            Ok(count)
+        };
+        let get_u32_vec = |at: &mut usize| -> Result<Vec<u32>, String> {
+            let count = get_count(at, 4)?;
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                v.push(get_u32(at)?);
+            }
+            Ok(v)
+        };
+        let get_verts = |at: &mut usize| -> Result<Vec<SurfaceVertex>, String> {
+            let count = get_count(at, 69)?;
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let position = [get_f32(at)?, get_f32(at)?, get_f32(at)?];
+                let normal = [get_u8(at)?, get_u8(at)?];
+                let colour = [get_u8(at)?, get_u8(at)?, get_u8(at)?];
+                let cell = [get_u8(at)? as i8, get_u8(at)? as i8, get_u8(at)? as i8];
+                let flags = get_u8(at)?;
+                let parent_position = [get_f32(at)?, get_f32(at)?, get_f32(at)?];
+                let parent_normal = [get_u8(at)?, get_u8(at)?];
+                let parent_colour = [get_u8(at)?, get_u8(at)?, get_u8(at)?];
+                let ao = get_u8(at)?;
+                let parent_ao = get_u8(at)?;
+                let material = get_u8(at)?;
+                let morph_end_cells = get_f32(at)?;
+                let local_offset = [get_f32(at)?, get_f32(at)?, get_f32(at)?];
+                let parent_hi_position = [get_f32(at)?, get_f32(at)?, get_f32(at)?];
+                out.push(SurfaceVertex {
+                    position,
+                    normal,
+                    colour,
+                    cell,
+                    flags,
+                    parent_position,
+                    parent_normal,
+                    parent_colour,
+                    ao,
+                    parent_ao,
+                    material,
+                    morph_end_cells,
+                    local_offset,
+                    parent_hi_position,
+                });
+            }
+            Ok(out)
+        };
+        let level = get_u8(&mut at)?;
+        let key = ChunkKey::new(get_i64(&mut at)?, get_i64(&mut at)?, get_i64(&mut at)?);
+        let vertices = get_verts(&mut at)?;
+        let indices = get_u32_vec(&mut at)?;
+        let extra_vertices = get_verts(&mut at)?;
+        let neg_caps = [get_u32_vec(&mut at)?, get_u32_vec(&mut at)?, get_u32_vec(&mut at)?];
+        let coarse_stitches = [
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+        ];
+        let mut fine_face_edges: [Vec<(u32, u32, u32, u32)>; 6] = Default::default();
+        for dst in &mut fine_face_edges {
+            let n = get_count(&mut at, 16)?;
+            let mut list = Vec::with_capacity(n);
+            for _ in 0..n {
+                list.push((get_u32(&mut at)?, get_u32(&mut at)?, get_u32(&mut at)?, get_u32(&mut at)?));
+            }
+            *dst = list;
+        }
+        let finer_skirts = [
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+            get_u32_vec(&mut at)?,
+        ];
+        let mut face_open_edges: [Vec<(u32, u32)>; 6] = Default::default();
+        for dst in &mut face_open_edges {
+            let n = get_count(&mut at, 8)?;
+            let mut list = Vec::with_capacity(n);
+            for _ in 0..n {
+                list.push((get_u32(&mut at)?, get_u32(&mut at)?));
+            }
+            *dst = list;
+        }
+        let mut face_open_true: [Vec<bool>; 6] = Default::default();
+        for dst in &mut face_open_true {
+            let n = get_count(&mut at, 1)?;
+            let mut list = Vec::with_capacity(n);
+            for _ in 0..n {
+                let flag = match get_u8(&mut at)? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid surface face_open_true flag {other}")),
+                };
+                list.push(flag);
+            }
+            *dst = list;
+        }
+        let mut raw_staircase_halo: [Vec<(u32, u32, u8)>; 6] = Default::default();
+        for dst in &mut raw_staircase_halo {
+            let n = get_count(&mut at, 9)?;
+            let mut list = Vec::with_capacity(n);
+            for _ in 0..n {
+                list.push((get_u32(&mut at)?, get_u32(&mut at)?, get_u8(&mut at)?));
+            }
+            *dst = list;
+        }
+        let mut staircase_halo_edges: [Vec<StaircaseQuadEdge>; 6] = Default::default();
+        for dst in &mut staircase_halo_edges {
+            let n = get_count(&mut at, 17)?;
+            let mut list = Vec::with_capacity(n);
+            for _ in 0..n {
+                list.push((
+                    get_u32(&mut at)?,
+                    get_u32(&mut at)?,
+                    get_u32(&mut at)?,
+                    get_u32(&mut at)?,
+                    get_u8(&mut at)?,
+                ));
+            }
+            *dst = list;
+        }
+        let map_n = get_count(&mut at, 9)?;
+        let mut corner_skirt_of = BTreeMap::new();
+        for _ in 0..map_n {
+            let f = get_u8(&mut at)?;
+            let v = get_u32(&mut at)?;
+            let s = get_u32(&mut at)?;
+            corner_skirt_of.insert((f, v), s);
+        }
+        if at != bytes.len() {
+            return Err("surface wire trailing bytes".to_owned());
+        }
+        Ok(Self {
+            level,
+            key,
+            vertices,
+            indices,
+            extra_vertices,
+            neg_caps,
+            coarse_stitches,
+            fine_face_edges,
+            finer_skirts,
+            face_open_edges,
+            face_open_true,
+            raw_staircase_halo,
+            staircase_halo_edges,
+            corner_skirt_of,
+        })
+    }
+
     /// The volume enclosed by the triangles, cell units³, by the divergence theorem about
     /// `origin` (added to every vertex first). A closed mesh has the same volume about any origin; the
     /// meshes of bricks that tile a closed surface sum to its volume when each is given its own brick

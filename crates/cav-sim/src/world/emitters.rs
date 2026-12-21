@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cav_core::voxel::emitter::{
-    Emission, EmitterError, EmitterSummary, Lobe, cell_centre, coarse_face_radiance, coarse_volume_radiance,
-    face_centre,
+    Bounds, Emission, EmitterError, EmitterSummary, LOBES, Lobe, U256, cell_centre, coarse_face_radiance,
+    coarse_volume_radiance, face_centre,
 };
 use cav_core::voxel::morton::decode;
 use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, Chunk, ChunkCells, ChunkKey};
@@ -552,6 +552,146 @@ impl EmitterTree {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.len() * (EmitterSummary::BYTES + size_of::<ChunkKey>()) + size_of::<Self>()
+    }
+
+    /// Encodes this [`EmitterTree`] into a lossless little-endian byte stream for cross-worker
+    /// transfer.
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.len() * (24 + EmitterSummary::BYTES));
+        let put_bounds = |out: &mut Vec<u8>, bounds: Option<Bounds>| match bounds {
+            None => out.push(0),
+            Some(b) => {
+                out.push(1);
+                for v in b.lo.into_iter().chain(b.hi) {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+        out.extend_from_slice(&(self.levels.len() as u32).to_le_bytes());
+        for level in &self.levels {
+            out.extend_from_slice(&(level.len() as u32).to_le_bytes());
+            for (key, s) in level {
+                for v in key.to_array() {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for row in &s.flux {
+                    for &v in row {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for row in &s.first {
+                    for &v in row {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for lobe in &s.lobe_first {
+                    for row in lobe {
+                        for &v in row {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                for u in &s.second {
+                    out.extend_from_slice(&u.hi.to_le_bytes());
+                    out.extend_from_slice(&u.lo.to_le_bytes());
+                }
+                put_bounds(&mut out, s.bounds);
+                for &cb in &s.channel_bounds {
+                    put_bounds(&mut out, cb);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decodes an [`EmitterTree`] previously encoded with [`Self::to_wire_bytes`].
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` is truncated, malformed, or has trailing bytes.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = at.checked_add(n).ok_or_else(|| "emitter tree wire overflow".to_owned())?;
+            let slice = bytes.get(*at..end).ok_or_else(|| "emitter tree wire truncated".to_owned())?;
+            *at = end;
+            Ok(slice)
+        };
+        let get_u8 = |at: &mut usize| -> Result<u8, String> { Ok(take(at, 1)?[0]) };
+        let get_u32 = |at: &mut usize| -> Result<u32, String> {
+            Ok(u32::from_le_bytes(take(at, 4)?.try_into().expect("4 bytes")))
+        };
+        let get_i64 = |at: &mut usize| -> Result<i64, String> {
+            Ok(i64::from_le_bytes(take(at, 8)?.try_into().expect("8 bytes")))
+        };
+        let get_u128 = |at: &mut usize| -> Result<u128, String> {
+            Ok(u128::from_le_bytes(take(at, 16)?.try_into().expect("16 bytes")))
+        };
+        let get_i128 = |at: &mut usize| -> Result<i128, String> {
+            Ok(i128::from_le_bytes(take(at, 16)?.try_into().expect("16 bytes")))
+        };
+        let get_bounds = |at: &mut usize| -> Result<Option<Bounds>, String> {
+            match get_u8(at)? {
+                0 => Ok(None),
+                1 => Ok(Some(Bounds {
+                    lo: [get_i64(at)?, get_i64(at)?, get_i64(at)?],
+                    hi: [get_i64(at)?, get_i64(at)?, get_i64(at)?],
+                })),
+                other => Err(format!("invalid emitter bounds flag {other}")),
+            }
+        };
+        let level_count = get_u32(&mut at)? as usize;
+        if level_count > 64 {
+            return Err(format!("emitter tree level count {level_count} out of range"));
+        }
+        let mut levels = Vec::with_capacity(level_count);
+        for _ in 0..level_count {
+            let entry_count = get_u32(&mut at)? as usize;
+            let min_entry_bytes = 24 + 21 * 16 + 9 * 16 + 63 * 16 + 3 * 32 + 4;
+            let need = entry_count
+                .checked_mul(min_entry_bytes)
+                .ok_or_else(|| "emitter count overflow".to_owned())?;
+            if bytes.len().saturating_sub(at) < need {
+                return Err("emitter tree entry count exceeds buffer".to_owned());
+            }
+            let mut map = BTreeMap::new();
+            for _ in 0..entry_count {
+                let key = ChunkKey::new(get_i64(&mut at)?, get_i64(&mut at)?, get_i64(&mut at)?);
+                let mut flux = [[0u128; 3]; LOBES];
+                for row in &mut flux {
+                    for cell in row {
+                        *cell = get_u128(&mut at)?;
+                    }
+                }
+                let mut first = [[0i128; 3]; 3];
+                for row in &mut first {
+                    for cell in row {
+                        *cell = get_i128(&mut at)?;
+                    }
+                }
+                let mut lobe_first = [[[0i128; 3]; 3]; LOBES];
+                for lobe in &mut lobe_first {
+                    for row in lobe {
+                        for cell in row {
+                            *cell = get_i128(&mut at)?;
+                        }
+                    }
+                }
+                let mut second = [U256::ZERO; 3];
+                for u in &mut second {
+                    u.hi = get_u128(&mut at)?;
+                    u.lo = get_u128(&mut at)?;
+                }
+                let bounds = get_bounds(&mut at)?;
+                let channel_bounds = [get_bounds(&mut at)?, get_bounds(&mut at)?, get_bounds(&mut at)?];
+                map.insert(key, EmitterSummary { flux, first, lobe_first, second, bounds, channel_bounds });
+            }
+            levels.push(map);
+        }
+        if at != bytes.len() {
+            return Err("emitter tree wire trailing bytes".to_owned());
+        }
+        Ok(Self { levels })
     }
 }
 

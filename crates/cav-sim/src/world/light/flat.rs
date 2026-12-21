@@ -682,6 +682,81 @@ impl FlatLight {
         out
     }
 
+    /// Encodes this [`FlatLight`] into a lossless little-endian byte stream for cross-worker
+    /// transfer.
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + (self.nodes.len() + self.faces.len()) * 16);
+        out.extend_from_slice(&self.pitch.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.epsilon.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.max_nodes.to_le_bytes());
+        out.extend_from_slice(&self.fault.to_le_bytes());
+        for pair in &self.roots {
+            for &v in pair {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for row in &self.nodes {
+            for &w in row {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.faces.len() as u32).to_le_bytes());
+        for row in &self.faces {
+            for &w in row {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Decodes a [`FlatLight`] previously encoded with [`Self::to_wire_bytes`].
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` is truncated, malformed, or has trailing bytes.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = at.checked_add(n).ok_or_else(|| "flat light wire overflow".to_owned())?;
+            let slice = bytes.get(*at..end).ok_or_else(|| "flat light wire truncated".to_owned())?;
+            *at = end;
+            Ok(slice)
+        };
+        let get_u32 = |at: &mut usize| -> Result<u32, String> {
+            Ok(u32::from_le_bytes(take(at, 4)?.try_into().expect("4 bytes")))
+        };
+        let get_u64 = |at: &mut usize| -> Result<u64, String> {
+            Ok(u64::from_le_bytes(take(at, 8)?.try_into().expect("8 bytes")))
+        };
+        let get_rows = |at: &mut usize| -> Result<Vec<[u32; 4]>, String> {
+            let count = get_u32(at)? as usize;
+            let need = count.checked_mul(16).ok_or_else(|| "flat light count overflow".to_owned())?;
+            if bytes.len().saturating_sub(*at) < need {
+                return Err("flat light row count exceeds buffer".to_owned());
+            }
+            let mut rows = Vec::with_capacity(count);
+            for _ in 0..count {
+                rows.push([get_u32(at)?, get_u32(at)?, get_u32(at)?, get_u32(at)?]);
+            }
+            Ok(rows)
+        };
+        let pitch = f64::from_bits(get_u64(&mut at)?);
+        let epsilon = f32::from_bits(get_u32(&mut at)?);
+        let max_nodes = get_u32(&mut at)?;
+        let fault = get_u32(&mut at)?;
+        let mut roots = [[0u32; 2]; 3];
+        for pair in &mut roots {
+            *pair = [get_u32(&mut at)?, get_u32(&mut at)?];
+        }
+        let nodes = get_rows(&mut at)?;
+        let faces = get_rows(&mut at)?;
+        if at != bytes.len() {
+            return Err("flat light wire trailing bytes".to_owned());
+        }
+        Ok(Self { pitch, epsilon, max_nodes, fault, nodes, faces, roots })
+    }
+
     /// Whether group `g` may stand for its faces at `p` (`ph` the same point in half-voxels).
     fn usable(
         &self,

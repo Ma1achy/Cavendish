@@ -461,6 +461,28 @@ impl WorldSpec {
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
     }
 
+    /// Full-specification hash including visual appearance and base fields (`base`, `materials`:
+    /// `colour`, `glow`, `colour_rules`, `blend`, `sway`) that [`Self::hash`] intentionally omits
+    /// for disk chunk-cache stability. Allocates zero heap memory.
+    #[must_use]
+    pub fn full_spec_hash(&self) -> u64 {
+        struct FnvWriter(u64);
+        impl std::io::Write for FnvWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                for &b in buf {
+                    self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = FnvWriter(self.hash() ^ 0x9e37_79b9_7f4a_7c15);
+        let _ = serde_json::to_writer(&mut w, &(&self.base, &self.materials));
+        w.0
+    }
+
     /// The JSON of everything that decides the world's chunks: what [`Self::hash`] hashes.
     fn chunk_text(&self) -> String {
         let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();

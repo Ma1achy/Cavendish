@@ -16,12 +16,21 @@ use cav_sim::world::World;
 use super::{Cache, Made, SharedCoarseMemo, Want, make_one};
 
 /// Whether chunks can be made on threads of their own here.
-pub const AVAILABLE: bool = true;
+pub const fn available() -> bool {
+    true
+}
+
+/// Whether `done(true)` can block-wait synchronously on this platform.
+pub const fn can_wait() -> bool {
+    true
+}
 
 /// The threads of one world, and what has been handed to them and not yet taken back.
 pub(super) struct Maker {
-    /// The world they make.
+    /// Disk-cache hash of the world (`WorldSpec::hash`).
     pub hash: u64,
+    /// Full-specification worker key.
+    pub wire_key: u64,
     /// Whether coarse levels build linked smooth `SurfaceMesh`es (`TASK-S25-59`).
     pub use_cut: bool,
     /// Minimum coarse LOD level that builds smooth Dual Contouring `SurfaceMesh`es.
@@ -40,8 +49,10 @@ impl Maker {
     /// `threads` threads (at least one) making `world`'s chunks and bricks, reading each chunk
     /// from `cache` first when there is one and writing each one made to it. Workers hold only a
     /// [`Weak`] reference to `cache` and join cleanly on [`Drop`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hash: u64,
+        wire_key: u64,
         use_cut: bool,
         surface_min_level: u8,
         world: Arc<World>,
@@ -99,6 +110,7 @@ impl Maker {
         }
         Self {
             hash,
+            wire_key,
             use_cut,
             surface_min_level,
             threads,

@@ -173,7 +173,12 @@ pub fn start() {
         return;
     }
     match Remote::start() {
-        Ok(remote) => cav_engine::forward::wire::install(std::rc::Rc::new(remote)),
+        Ok(remote) => {
+            let remote = std::rc::Rc::new(remote);
+            cav_engine::forward::wire::install(std::rc::Rc::clone(&remote) as _);
+            cav_engine::world::wire::install(std::rc::Rc::clone(&remote) as _);
+            cav_render::world::auto_light_wire::install(remote);
+        }
         // Without workers the jobs run on the page's thread, a source a frame: slow, not wrong.
         Err(why) => log::warn!("the forward stage's workers did not start ({why}); its jobs run on the page"),
     }
@@ -544,6 +549,17 @@ fn worker_url() -> String {
     }
 }
 
+/// Number of Dedicated Web Workers to spawn (`navigator.hardwareConcurrency.clamp(2, 6)`).
+fn worker_count() -> usize {
+    let conc = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        .ok()
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"hardwareConcurrency".into()).ok())
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map_or(crate::lane::WORKERS, |v| v as usize);
+    conc.clamp(2, 6)
+}
+
 /// The handle the workers' message handlers and the engine both hold.
 #[derive(Clone)]
 struct Remote(std::rc::Rc<RefCell<PageWorkers>>);
@@ -552,16 +568,23 @@ impl Remote {
     /// Starts the workers, handing each the module the page compiled (`globalThis.cavendishWasm`,
     /// set by `start.js`) so that it is not fetched and compiled again.
     fn start() -> Result<Self, String> {
-        let (lane, first) = crate::lane::Lane::new();
-        let remote = Self(std::rc::Rc::new(RefCell::new(PageWorkers {
-            lane,
-            workers: vec![None; crate::lane::WORKERS],
-        })));
+        let count = worker_count();
+        let (lane, first) = crate::lane::Lane::with_workers(count);
+        let remote = Self(std::rc::Rc::new(RefCell::new(PageWorkers { lane, workers: vec![None; count] })));
         // The first workers must start, or there is no lane: the page then runs the jobs itself.
         for action in first {
             if let crate::lane::Action::Spawn(index) = action {
-                let worker = remote.spawn(index)?;
-                remote.0.borrow_mut().workers[index] = Some(worker);
+                match remote.spawn(index) {
+                    Ok(worker) => remote.0.borrow_mut().workers[index] = Some(worker),
+                    Err(why) => {
+                        for existing in remote.0.borrow_mut().workers.iter_mut() {
+                            if let Some(worker) = existing.take() {
+                                worker.terminate();
+                            }
+                        }
+                        return Err(why);
+                    }
+                }
             }
         }
         Ok(remote)
@@ -569,13 +592,15 @@ impl Remote {
 
     /// Does what the lane asks, in order. Never called with the pool borrowed.
     fn apply(&self, actions: Vec<crate::lane::Action>) {
-        use crate::lane::Action;
+        use crate::lane::{Action, JobKind};
         for action in actions {
             match action {
                 Action::Spawn(index) => match self.spawn(index) {
                     Ok(worker) => self.0.borrow_mut().workers[index] = Some(worker),
                     Err(why) => {
-                        log::error!("the forward stage's worker {index} could not be started again: {why}")
+                        log::error!("the forward stage's worker {index} could not be started again: {why}");
+                        let more = self.0.borrow_mut().lane.failed(index, &why, now_ms());
+                        self.apply(more);
                     }
                 },
                 Action::Terminate(index) => {
@@ -583,24 +608,42 @@ impl Remote {
                         worker.terminate();
                     }
                 }
-                Action::Post { slot, ticket, request, assets } => {
+                Action::Post { slot, ticket, kind, request, assets, world_hash } => {
                     let message = js_sys::Object::new();
-                    // The held meshes this worker has not been sent yet go first, once each
-                    // (S19's review, I4): the page's store has their bytes (the lane names only
-                    // the ones the page holds).
-                    let held: Vec<(String, String, std::sync::Arc<[u8]>)> = assets
-                        .into_iter()
-                        .filter_map(|hash| {
-                            cav_sim::assets::bytes(&hash).map(|(name, bytes)| (hash, name, bytes))
-                        })
-                        .collect();
-                    let sent = if held.is_empty() {
-                        request.clone()
-                    } else {
-                        cav_engine::forward::wire::with_assets(&request, &held)
+                    let sent = match kind {
+                        JobKind::Forward => {
+                            // The held meshes this worker has not been sent yet go first, once each
+                            // (S19's review, I4): the page's store has their bytes (the lane names only
+                            // the ones the page holds).
+                            let held: Vec<(String, String, std::sync::Arc<[u8]>)> = assets
+                                .into_iter()
+                                .filter_map(|hash| {
+                                    cav_sim::assets::bytes(&hash).map(|(name, bytes)| (hash, name, bytes))
+                                })
+                                .collect();
+                            if held.is_empty() {
+                                request.clone()
+                            } else {
+                                cav_engine::forward::wire::with_assets(&request, &held)
+                            }
+                        }
+                        JobKind::World => {
+                            if let Some(hash) = world_hash
+                                && let Some(spec_json) = cav_engine::world::wire::world_bytes(hash)
+                            {
+                                cav_engine::world::wire::with_world(&request, hash, &spec_json)
+                            } else {
+                                request.clone()
+                            }
+                        }
                     };
                     let bytes = js_sys::Uint8Array::from(sent.as_slice());
+                    let kind_tag = match kind {
+                        JobKind::Forward => "forward",
+                        JobKind::World => "world",
+                    };
                     let _ = js_sys::Reflect::set(&message, &"ticket".into(), &(ticket as f64).into());
+                    let _ = js_sys::Reflect::set(&message, &"kind".into(), &kind_tag.into());
                     let _ = js_sys::Reflect::set(&message, &"request".into(), &bytes);
                     let transfer = js_sys::Array::of1(&bytes.buffer());
                     let posted = self.0.borrow().workers[slot]
@@ -608,12 +651,16 @@ impl Remote {
                         .map(|w| w.post_message_with_transfer(&message, &transfer));
                     if !matches!(posted, Some(Ok(()))) {
                         log::error!("a job could not be handed to the forward stage's worker {slot}");
-                        let more = self.0.borrow_mut().lane.not_posted(slot, ticket, request, now_ms());
+                        let more =
+                            self.0.borrow_mut().lane.not_posted_kind(slot, ticket, kind, request, now_ms());
                         self.apply(more);
                     }
                 }
-                Action::RunHere { ticket, request } => {
-                    let answer = cav_engine::forward::wire::serve(&request);
+                Action::RunHere { ticket, kind, request } => {
+                    let answer = match kind {
+                        JobKind::Forward => cav_engine::forward::wire::serve(&request),
+                        JobKind::World => cav_engine::world::wire::serve(&request),
+                    };
                     self.0.borrow_mut().lane.ran_here(ticket, answer, now_ms());
                 }
                 Action::Say(text) => {
@@ -678,16 +725,17 @@ impl Remote {
     /// Asks the lane what to do now, and does it.
     fn pump(&self) {
         // The lane records a mesh as sent to a worker only when the page holds it to send
-        // (S19's second review, J1).
+        // (S19's second review, J1), and records a world only when `world::wire` holds it.
         let held = |hash: &str| cav_sim::assets::held(hash).is_some();
-        let actions = self.0.borrow_mut().lane.pump(now_ms(), &held);
+        let has_world = cav_engine::world::wire::has_world;
+        let actions = self.0.borrow_mut().lane.pump(now_ms(), &held, &has_world);
         self.apply(actions);
     }
 }
 
 impl cav_engine::forward::wire::Remote for Remote {
     fn send(&self, request: Vec<u8>) -> u64 {
-        let ticket = self.0.borrow_mut().lane.send(request, now_ms());
+        let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::Forward, request, now_ms());
         self.pump();
         ticket
     }
@@ -699,9 +747,71 @@ impl cav_engine::forward::wire::Remote for Remote {
     }
 }
 
-/// In a forward stage's Web Worker (`web/worker.js` started the module): answers each job with
-/// [`cav_engine::forward::wire::serve`], after saying it is ready. True when this is such a
-/// worker, which then starts nothing else.
+impl cav_engine::world::wire::Remote for Remote {
+    fn send(&self, request: Vec<u8>) -> u64 {
+        let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::World, request, now_ms());
+        self.pump();
+        ticket
+    }
+
+    fn flush(&self) {
+        self.pump();
+    }
+
+    fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+        self.pump();
+        self.0.borrow_mut().lane.take(ticket)
+    }
+
+    fn take_ready(&self, ticket: u64) -> Option<Vec<u8>> {
+        self.0.borrow_mut().lane.take(ticket)
+    }
+
+    fn cancel(&self, ticket: u64) {
+        self.0.borrow_mut().lane.cancel(ticket);
+    }
+
+    fn workers(&self) -> usize {
+        self.0.borrow().lane.workers()
+    }
+}
+
+impl cav_render::world::auto_light_wire::Remote for Remote {
+    fn send(
+        &self,
+        _world_hash: u64,
+        world_spec: &cav_sim::world::WorldSpec,
+        params: cav_sim::world::light::LightParams,
+        resident: &std::collections::BTreeMap<
+            cav_core::voxel::world::ChunkKey,
+            std::sync::Arc<cav_core::voxel::world::ChunkCells>,
+        >,
+    ) -> u64 {
+        let wire_key = cav_engine::world::wire::spec_cache_key(world_spec);
+        cav_engine::world::wire::hold_world(wire_key, world_spec);
+        let request = cav_engine::world::wire::light_request(wire_key, params, resident);
+        let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::World, request, now_ms());
+        self.pump();
+        ticket
+    }
+
+    fn take(&self, ticket: u64) -> Option<cav_render::world::auto_light_wire::BuildOutput> {
+        self.pump();
+        let bytes = self.0.borrow_mut().lane.take(ticket)?;
+        if bytes.is_empty() {
+            return Some(Err("auto-light worker returned no data".to_owned()));
+        }
+        Some(cav_engine::world::wire::decode_light_answer(&bytes).unwrap_or_else(Err))
+    }
+
+    fn cancel(&self, ticket: u64) {
+        self.0.borrow_mut().lane.cancel(ticket);
+    }
+}
+
+/// In a stage's Web Worker (`web/worker.js` started the module): answers each job with
+/// [`cav_engine::forward::wire::serve`] or [`cav_engine::world::wire::serve`], after saying it
+/// is ready. True when this is such a worker, which then starts nothing else.
 fn serve_if_worker() -> bool {
     let Ok(scope) = js_sys::global().dyn_into::<web_sys::DedicatedWorkerGlobalScope>() else { return false };
     let replies = scope.clone();
@@ -709,7 +819,11 @@ fn serve_if_worker() -> bool {
         let data = event.data();
         let field = |name: &str| js_sys::Reflect::get(&data, &name.into()).unwrap_or_default();
         let request = js_sys::Uint8Array::new(&field("request")).to_vec();
-        let answer = js_sys::Uint8Array::from(cav_engine::forward::wire::serve(&request).as_slice());
+        let served = match field("kind").as_string().as_deref() {
+            Some("world") => cav_engine::world::wire::serve(&request),
+            _ => cav_engine::forward::wire::serve(&request),
+        };
+        let answer = js_sys::Uint8Array::from(served.as_slice());
         let message = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&message, &"ticket".into(), &field("ticket"));
         let _ = js_sys::Reflect::set(&message, &"answer".into(), &answer);

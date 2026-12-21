@@ -57,6 +57,8 @@ mod save;
 
 #[path = "world/cuts.rs"]
 mod cuts;
+#[path = "world/wire.rs"]
+pub mod wire;
 pub use cav_sim::world::live_cut::CutMemory;
 pub use cuts::{Entry, NOMINAL_ASPECT, NOMINAL_ROWS, PaneCuts, pane_view};
 
@@ -202,6 +204,15 @@ pub struct Streaming {
     cached_world_hash: Option<(u64, u64)>,
     /// Memoized `world.extent()` for the active `world`.
     world_extent: Option<cav_core::voxel::Aabb>,
+    /// Cached `World::cells(world_spec)` for the active `world` so UI panels never call `World::new`.
+    world_cells: Option<f64>,
+    /// Full-specification 64-bit cache key for the active `world` (`wire::spec_cache_key`),
+    /// distinguishing `base` / material `colour` / `glow` / `colour_rules` overrides.
+    wire_key: u64,
+    /// Memoized `(spec_rev, wire_key)` matching [`Self::cached_world_hash`].
+    cached_wire_key: Option<(u64, u64)>,
+    /// Nodes refused by a maker in the current world so steady frames never re-queue poisoned jobs.
+    refused: HashSet<Want>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -1059,6 +1070,7 @@ impl Streaming {
             self.asked.clear();
             self.full = false;
             self.cut_wants_dirty = true;
+            self.refused.clear();
             let keep_l0: HashSet<Want> = self.frame.chunks.keys().map(|&k| (0, k)).collect();
             self.retain_resident(&keep_l0);
             self.queue.retain(|w| w.0 == 0);
@@ -1102,6 +1114,13 @@ impl Streaming {
     #[must_use]
     pub fn world(&self) -> Option<(u64, &Arc<World>)> {
         self.world.as_ref().map(|(h, w)| (*h, w))
+    }
+
+    /// Cached approximate finest cell count of the active world (`World::cells`), computed once on
+    /// world load so UI inspector panels never reconstruct `World::new` on steady frames.
+    #[must_use]
+    pub const fn world_cells(&self) -> Option<f64> {
+        self.world_cells
     }
 
     /// What streaming knows of level-0 chunk `key` for a world of `hash` (TASK-S25-33): its
@@ -1335,12 +1354,18 @@ impl Streaming {
             self.frame.revision = next_frame_revision();
             return;
         };
-        let hash = match (spec_rev, self.cached_world_hash) {
-            (Some(rev), Some((prev_rev, h))) if rev == prev_rev => h,
+        let (hash, wire_key) = match (spec_rev, self.cached_world_hash, self.cached_wire_key) {
+            (Some(rev), Some((prev_rev, h)), Some((prev_wrev, wk)))
+                if rev == prev_rev && rev == prev_wrev =>
+            {
+                (h, wk)
+            }
             _ => {
                 let h = world_spec.hash();
+                let wk = wire::spec_cache_key(world_spec);
                 self.cached_world_hash = spec_rev.map(|rev| (rev, h));
-                h
+                self.cached_wire_key = spec_rev.map(|rev| (rev, wk));
+                (h, wk)
             }
         };
         let mut world_reset = false;
@@ -1359,11 +1384,29 @@ impl Streaming {
                 disable_cut_sink: self.disable_cut_sink,
                 cuts,
                 cached_world_hash: self.cached_world_hash,
+                cached_wire_key: self.cached_wire_key,
+                wire_key,
                 ..Self::default()
             };
             self.frame.revision = next_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
+            self.world_cells = Some(built.cells(world_spec));
+            if wire::remote().is_some() {
+                wire::hold_world(wire_key, world_spec);
+            }
+            self.world = Some((hash, built));
+        } else if self.wire_key != wire_key {
+            // `WorldSpec::hash()` stayed identical while visual/base fields (`glow`, `colour`,
+            // `colour_rules`, `base`) changed: refresh `Arc<World>` and worker key without
+            // discarding disk-cached resident chunks.
+            self.wire_key = wire_key;
+            self.refused.clear();
+            let built = Arc::new(World::new(world_spec));
+            self.world_cells = Some(built.cells(world_spec));
+            if wire::remote().is_some() {
+                wire::hold_world(wire_key, world_spec);
+            }
             self.world = Some((hash, built));
         }
         let Some((_, world)) = &self.world else { return };
@@ -1418,7 +1461,7 @@ impl Streaming {
         };
         let mut asked = std::mem::take(&mut self.asked_scratch);
         asked.clear();
-        asked.extend([hash, n as u64, u64::from(count), u64::from(self.use_cut)]);
+        asked.extend([hash, wire_key, n as u64, u64::from(count), u64::from(self.use_cut)]);
         for centre in &centres {
             for level in levels(&grid, *centre, n, count) {
                 asked.extend(level.lo.iter().map(|v| *v as u64));
@@ -1551,7 +1594,12 @@ impl Streaming {
             self.queue = wanted
                 .iter()
                 .map(|(w, _)| *w)
-                .filter(|w| !self.is_resident(w) && !self.frame.empty.contains(w) && !in_flight.contains(w))
+                .filter(|w| {
+                    !self.is_resident(w)
+                        && !self.frame.empty.contains(w)
+                        && !self.refused.contains(w)
+                        && !in_flight.contains(w)
+                })
                 .collect();
             self.keep = keep;
             self.frame.waiting = self.queue.iter().copied().collect();
@@ -1780,7 +1828,12 @@ impl Streaming {
         self.queue = wanted
             .iter()
             .map(|(w, _)| *w)
-            .filter(|w| !self.is_resident(w) && !self.frame.empty.contains(w) && !in_flight.contains(w))
+            .filter(|w| {
+                !self.is_resident(w)
+                    && !self.frame.empty.contains(w)
+                    && !self.refused.contains(w)
+                    && !in_flight.contains(w)
+            })
             .collect();
         self.keep = keep;
         self.frame.waiting = self.queue.iter().copied().collect();
@@ -1799,7 +1852,7 @@ impl Streaming {
     /// in a page (one thread): a step makes them itself, so that what is resident after a step is
     /// the same on every machine, which tests need.
     pub fn set_background(&mut self, on: bool) {
-        self.background = on && maker::AVAILABLE;
+        self.background = on;
         if !self.background {
             self.maker = None;
         }
@@ -1853,7 +1906,8 @@ impl Streaming {
         {
             self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
         }
-        let changed = if self.background {
+        let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
+        let changed = if use_bg {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
             // Subtract cut time from the caller's budget so tight UI ticks (`<= 6 ms`) share one
@@ -1870,6 +1924,7 @@ impl Streaming {
             if self.cuts.enforce_byte_budget() {
                 self.cut_dirty = true;
                 self.cut_wants_dirty = true;
+                self.refused.clear();
                 self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
             }
         }
@@ -1891,12 +1946,16 @@ impl Streaming {
     ) -> bool {
         let started = web_time::Instant::now();
         if self.maker.as_ref().is_none_or(|m| {
-            m.hash != hash || m.use_cut != self.use_cut || m.surface_min_level != self.surface_min_level.0
+            m.hash != hash
+                || m.wire_key != self.wire_key
+                || m.use_cut != self.use_cut
+                || m.surface_min_level != self.surface_min_level.0
         }) {
             let cache = self.cache.clone();
             let memo = Arc::clone(&self.coarse_memo);
             self.maker = Some(maker::Maker::new(
                 hash,
+                self.wire_key,
                 self.use_cut,
                 self.surface_min_level.0,
                 Arc::clone(world),
@@ -1951,15 +2010,16 @@ impl Streaming {
     /// Takes in one thing made: resident (or remembered empty, or its refusal said), the region
     /// cache written for a chunk made now. True when it became resident.
     fn take(&mut self, hash: u64, grid: &cav_core::voxel::world::WorldGrid, want: Want, made: Made) -> bool {
-        self.cut_wants_dirty = true;
         let (level, key) = want;
         match made {
             Made::Cached(cells) => {
+                self.cut_wants_dirty = true;
                 self.cached += 1;
                 cav_prof::count!(state, "stream.cache_hits", 1);
                 self.keep_chunk(want, cells)
             }
             Made::Chunk(cells) => {
+                self.cut_wants_dirty = true;
                 self.made += 1;
                 cav_prof::count!(work, "stream.made", 1);
                 if self.cache.is_some() {
@@ -1972,12 +2032,14 @@ impl Streaming {
                 self.keep_chunk(want, cells)
             }
             Made::Stored(cells) => {
+                self.cut_wants_dirty = true;
                 self.made += 1;
                 cav_prof::count!(work, "stream.made", 1);
                 cav_prof::count!(state, "stream.cache_misses", 1);
                 self.keep_chunk(want, cells)
             }
             Made::Brick(brick) => {
+                self.cut_wants_dirty = true;
                 self.made += 1;
                 cav_prof::count!(work, "stream.made", 1);
                 match brick {
@@ -1995,6 +2057,7 @@ impl Streaming {
                 }
             }
             Made::Coarse(item) => {
+                self.cut_wants_dirty = true;
                 self.made += 1;
                 cav_prof::count!(work, "stream.made", 1);
                 match item {
@@ -2019,7 +2082,9 @@ impl Streaming {
                 }
             }
             Made::Refused(why) => {
-                self.notes.push(why);
+                if self.refused.insert(want) {
+                    self.notes.push(why);
+                }
                 false
             }
         }
@@ -3076,5 +3141,29 @@ pub(crate) mod tests {
         fresh.refresh(&spec, &view_a, &contents);
         let rev_fresh = fresh.frame().unwrap().revision;
         assert!(rev_fresh > after_reload, "fresh Streaming instance must not reuse earlier revision");
+    }
+
+    #[test]
+    fn refused_chunk_is_noted_once_and_never_requeued() {
+        let spec = cut_spec();
+        let contents = [PaneContent::Scene];
+        let view_a = [view_above([5.0, 5.0, 0.0], 12.0)];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &view_a, &contents);
+        let (hash, world) = s.world().expect("world loaded");
+        let grid = world.grid;
+        let world_arc = Arc::clone(world);
+        let bad_want = s.queue.front().copied().expect("queued want");
+
+        assert!(!s.take(hash, &grid, bad_want, Made::Refused("poisoned brick".to_owned())));
+        assert_eq!(s.take_notes().len(), 1);
+        assert!(!s.take(hash, &grid, bad_want, Made::Refused("poisoned brick".to_owned())));
+        assert!(s.take_notes().is_empty(), "duplicate refusal must not leak notes");
+
+        s.sync_cut_wants(&world_arc, true, false, false);
+        assert!(
+            !s.queue.contains(&bad_want),
+            "refused want {bad_want:?} must never be re-queued on steady frames"
+        );
     }
 }
