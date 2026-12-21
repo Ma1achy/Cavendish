@@ -48,16 +48,17 @@ All criteria hold zero `unsafe`, zero non-test `.unwrap()`, `missing_docs` clean
 ### 2.1 Implemented Architecture
 
 - **Fixtures & 600-frame gust/pick queries (`crates/cav-sim/src/sway_lt.rs`):**
-  - Added `SwayLtFixtureKind` (`Tree`, `Flag`), `SwayLtControl` (`None`, `PerLeafRandomPhaseControl`, `LevelDependentSwayControl`), `sway_tree_lt_scene()`, `sway_flag_lt_scene()`, `sway_lt_approach_eye()` (exponential radial approach from `2400 m` to `24 m` over `600` frames), `run_600_frame_gust_cut()`, and `rest_pick_and_collision_bits()`.
-  - In `sway_flag_lt_scene`, the `ClothSail` banner (`z = 4.0..8.0 m`) sits clear of the rigid stone slab (`z <= 0`) alongside a static rigid `flagpole` `BodySpec`, ensuring all banner corners share `pin = 1.0` continuously across `L0/L1/L2` without cell-size-dependent pin boundaries while still testing rest picking and collision against both the banner and pole.
-- **Shader & uniform support (`crates/cav-render/src/sway.wgsl`, `crates/cav-render/src/world_render.wgsl`, `crates/cav-render/src/world.rs`, `crates/cav-render/src/sway.rs`):**
+  - Added `SwayLtFixtureKind` (`Tree`, `Flag`), `SwayLtControl` (`None`, `PerLeafRandomPhaseControl`, `LevelDependentSwayControl`), `sway_tree_lt_scene()`, `sway_flag_lt_scene()`, `sway_lt_approach_eye()` (exponential radial approach from `2400 m` to `24 m` over `600` frames), `run_600_frame_gust_cut()`, and `rest_pick_and_collision_bits()` (including static `flagpole` `BodySpec` ray/sweep invariance on `Flag`, plus `u(x_0, t)` displaced-ray control).
+  - In `sway_flag_lt_scene`, the `ClothSail` banner (`z = 4.0..8.0 m`) sits clear of the rigid stone slab (`z <= 0`) alongside the static rigid `flagpole` `BodySpec`, ensuring banner vertices evaluate continuous `pin = 1.0` rest-position sway across `L0/L1/L2` without cell-size-dependent pin transitions.
+- **Shader, culling & uniform support (`crates/cav-render/src/sway.wgsl`, `crates/cav-render/src/world_render.wgsl`, `crates/cav-render/src/world_cull.wgsl`, `crates/cav-render/src/world.rs`, `crates/cav-render/src/renderer.rs`, `crates/cav-render/src/sway.rs`):**
   - Added `sway_apply_level_control` (`w.band.w > 0.5 && level > 0u`) inside `world_sway_displace` (`sway.wgsl`) wired from `WorldGpu::level_dependent_sway_control` (`false` in production).
-  - Enabled visual sway in `SurfaceArena` (`eval_surface_vertex` in `world_render.wgsl`) via `world_sway_displace` while preserving rest `out.local` (zero light-volume/shadow/AO flicker) and keeping `LookSpec::data()` displacement at `0` bit-for-bit.
+  - Enabled visual sway in `SurfaceArena` (`eval_surface_vertex` in `world_render.wgsl`) via `world_sway_displace` (`pin = 1.0`, because `SurfaceArena` has no packed corner pin mask) while preserving rest `out.local` (zero light-volume/shadow/AO flicker) and keeping `LookSpec::data()` displacement at `0` bit-for-bit.
+  - Propagated per-frame active visual-sway conservative padding `wind2[3]` (`SwayRule::max_displacement_m(speed, gust)`, with worst-case `SwayRule::max_amplitude_m()` covering peak wind/gust/billow) into `CullUniform.hiz_params.w`, adding it cleanly on top of the `4.0 * cell` CDLOD morph margin in both `world_cull.wgsl` (`slot_cull_pad`) and CPU culling (`world.rs`).
   - Added analytic Jacobian Lipschitz estimator `sway_lipschitz_bound` and `sway_apply_level_control` in `cav_render::sway`.
 - **Lipschitz, CPU no-pop & GPU test suites (`crates/cav-render/src/sway_lt.rs`, `crates/cav-render/tests/gpu_sway_nopop.rs`, `crates/cav-app/tests/editor/s25.rs`):**
-  - Added `measure_sway_lipschitz_and_swap_error`, `count_interior_pixel_diffs_rgba`, and `verify_600_frame_gust_cpu_nopop` (CPU `LT-10 (ii)` swap verifier).
-  - Added `crates/cav-app/tests/editor/s25.rs::sway_lt_picking_and_walk_collision_use_rest_geometry` verifying bit-identical app picking (`cav_app::tools::pick`, viewport clicks) and `Walker` collision (`cav_app::occupancy::Matter`) across calm and active gust frames.
-  - Added `crates/cav-render/tests/gpu_sway_nopop.rs` with three GPU tests covering 600-frame gust no-pop sweeps (`Tree` and `Flag`), `LookSpec::data()` invariance, `SurfaceArena` `L1 <-> L2` transitions, and the `LevelDependentSwayControl` pop control (`--no-run` compiled locally; GPU hardware execution left to coordinator).
+  - Added `measure_sway_lipschitz_and_swap_error`, `count_non_sky_interior_pixels`, `count_interior_pixel_diffs_rgba`, `verify_600_frame_gust_cpu_nopop`, and `measure_level_control_swap_pop`.
+  - Added `crates/cav-app/tests/editor/s25.rs::sway_lt_picking_and_walk_collision_use_rest_geometry` verifying bit-identical app picking (`cav_app::tools::pick`, viewport clicks) and `Walker` collision (`cav_app::occupancy::Matter`) across calm and active gust frames on `Tree`, `flag-banner`, and `flagpole` (`BodySpec 0`).
+  - Added `crates/cav-render/tests/gpu_sway_nopop.rs` with three GPU tests using a dedicated `compare_renderer` so forward `WorldGpu::swap_log` and Hi-Z history stay unpolluted, resolving depth (`resolve_depth`) only on swap frames, asserting non-vacuous `count_non_sky_interior_pixels > 0`, `LookSpec::data()` calm-vs-gust bit-identity on both `QuadArena` and `SurfaceArena`, and strictly `ctrl_diffs > 0` for `LevelDependentSwayControl` (`--no-run` compiled locally; GPU hardware execution left to coordinator).
 
 ### 2.2 Measured Numerical Results
 
@@ -80,40 +81,41 @@ Both fixtures satisfy `L <= 0.25` (`1 + L <= 1.25`), `measured L <= analytic L`,
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `cav-sim` cut (`Tree`, `L0..L2`) | `32` | `0` / `0` | `0` / `0` / `0` | — | — | `0x05378ccf6fed8cbf` |
 | `cav-sim` cut (`Flag`, `L0..L2`) | `21` | `0` / `0` | `0` / `0` / `0` | — | — | `0xc4c8d2f3fb1a5963` |
-| `cav-render` CPU rasterised (`Tree`) | `8` | `0` / `0` | `0` / `0` / `0` | `0` | `0.0000 px` | `0x17721677b666aaa9` |
-| `cav-render` CPU rasterised (`Flag`) | `6` | `0` / `0` | `0` / `0` / `0` | `0` | `0.0000 px` | `0x74be2df9964952fd` |
+| `cav-render` CPU rasterised (`Tree`) | `8` | `0` / `0` | `0` / `0` / `0` | `0` | `0.0570 px` | `0x17721677b666aaa9` |
+| `cav-render` CPU rasterised (`Flag`) | `6` | `0` / `0` | `0` / `0` / `0` | `0` | `0.3433 px` | `0x74be2df9964952fd` |
 
 #### Rest-Geometry Picking & Walk Collision Invariance
 
 - **`cav_sim::sway_lt` (`World::cast` + `Occupancy::sweep`, calm `t = 0.0` vs gust `t ∈ {0.5, 2.35, 6.8, 9.75}`):**
   - `Tree`: `4/4` ray hits and walk sweep (`[73, 74, 1]`) bit-identical across all gust timestamps (`digest = 0xc6d0225e4bb09afd`).
-  - `Flag`: `4/4` ray hits and walk sweep (`[73, 72, 25]`) bit-identical across all gust timestamps (`digest = 0x7d45b5ec5fd40982`).
-  - Paired displaced-ray control shifted hit `t.to_bits()` (`!= calm`).
-- **`cav_app` (`tools::pick`, viewport click `shell.world_pick`, `occupancy::Matter` + `Walker`):** bit-identical `Picked` coordinates/targets and walker `feet`/`velocity` bits across calm (`wind = None`) and gust (`t ∈ {0.5, 2.35}`).
+  - `Flag`: `5/5` ray hits (`flag-banner` + `flagpole` `BodySpec 0`) and walk sweeps (`[73, 72, 25]` + flagpole sweep) bit-identical across all gust timestamps (`digest = 0x44d19d04d667703b`).
+  - Paired control perturbed by active sway displacement `u(x_0, 2.35)` at the hit point shifted `World::cast` hit `(cell, t.to_bits())`.
+- **`cav_app` (`tools::pick`, viewport click `shell.world_pick`, `occupancy::Matter` + `Walker`):** bit-identical `Picked` coordinates/targets and walker `feet`/`velocity` bits across calm (`wind = None`) and gust (`t ∈ {0.5, 2.35}`) for `Tree`, `Flag` banner, and `flagpole` (`Body(0)`).
 
 #### Paired Failing Controls
 
 | Control | Fixture | Measured Outcome | Criterion Verification |
 | --- | --- | --- | --- |
-| `PerLeafRandomPhaseControl` | `Tree` | `L = 1.1765`, `1 + L = 2.1765` | Breaks `1 + L <= 1.25` (`>= 2.14`) |
-| `PerLeafRandomPhaseControl` | `Flag` | `L = 1.1765`, `1 + L = 2.1765` | Breaks `1 + L <= 1.25` (`>= 2.14`) |
+| `PerLeafRandomPhaseControl` | `Tree` | `L = 1.1765`, `1 + L = 2.1765`; witness pair `0.0510 -> 0.1103 m` vs `(1 + L_smooth) * e_rest = 0.0526 m` | Breaks `1 + L <= 1.25` and `(1 + L_smooth) * e_rest` |
+| `PerLeafRandomPhaseControl` | `Flag` | `L = 1.1765`, `1 + L = 2.1765`; witness pair `0.0510 -> 0.1110 m` vs `(1 + L_smooth) * e_rest = 0.0579 m` | Breaks `1 + L <= 1.25` and `(1 + L_smooth) * e_rest` |
 | `LevelDependentSwayControl` (`d = 150 m`) | `Tree` | `level_diff = 0.2390 m`, jump `= 3.85 px` | Pops `> 1.0 px` at swap distance |
 | `LevelDependentSwayControl` (`d = 150 m`) | `Flag` | `level_diff = 0.1742 m`, jump `= 2.81 px` | Pops `> 1.0 px` at swap distance |
-| `LevelDependentSwayControl` (600f swap sweep, `tau = 4.0 px`) | `Tree` / `Flag` | `1.62 px` (`Tree`, 8 swaps) / `2.48 px` (`Flag`, 7 swaps) | Pops `> 1.0 px` across LOD swaps |
+| `LevelDependentSwayControl` (600f `tau = 16.0` sweep + `L1->L0 @ 18 m`) | `Tree` | `12.80 px` sweep max; `5058` interior diffs (`70685` non-sky interior px), `28.74 px` @ `18 m` | Pops `> 1.0 px` and `> 0` interior diffs |
+| `LevelDependentSwayControl` (600f `tau = 16.0` sweep + `L1->L0 @ 18 m`) | `Flag` | `9.92 px` sweep max; `786` interior diffs (`37412` non-sky interior px), `18.09 px` @ `18 m` | Pops `> 1.0 px` and `> 0` interior diffs |
 
-### 2.3 Verification Commands & Floors
+### 2.3 Verification Commands & Floors (Merged with `origin/main` `5341d183`)
 
 All Cargo invocations ran via `C:\src\Cavendish-orch\cargo-s25.ps1`:
 
 - `cargo fmt --all -- --check`: passed (`0` diffs).
 - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
 - `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`: passed.
-- `cargo test -p cav-sim --lib -- --skip slow_`: `508 passed; 0 failed; 9 ignored; 37 filtered out` (including `3/3` `sway_lt::tests`).
-- `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_`: `230 passed; 0 failed; 4 ignored; 17 filtered out` (including `2/2` `sway_lt::tests`).
+- `cargo test -p cav-sim --lib -- --skip slow_`: `512 passed; 0 failed; 9 ignored; 37 filtered out` (including `3/3` `sway_lt::tests`).
+- `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_`: `235 passed; 0 failed; 4 ignored; 17 filtered out` (including `2/2` `sway_lt::tests`).
 - `cargo test -p cav-render --test wgsl_grammar`: `3 passed; 0 failed`.
 - `cargo test -p cav-render --test sway`: `7 passed; 0 failed`.
 - `cargo test -p cav-render --test gpu_sway_nopop --no-run`: compiled cleanly (`3` GPU tests added; hardware execution left to coordinator).
 - `cargo test -p cav-app --test editor s25::sway_lt_picking_and_walk_collision_use_rest_geometry -- --nocapture`: `1 passed; 0 failed`.
 - `cargo test -p xtask -- --skip slow_`: `71 passed; 0 failed; 2 filtered out`.
-- `xtask/floors.txt` updated off `1082e9b2`: `quick 2385 -> 2391` (`+6`), `gpu 247 -> 250` (`+3`), `slow 87`, `oracle 72`.
+- `xtask/floors.txt` updated off `origin/main` (`5341d183`): `quick 2399 -> 2405` (`+6`), `gpu 249 -> 252` (`+3`), `slow 95`, `oracle 72`.
 - `plan/tasks.yaml`: `TASK-S25-65` marked `status: done`.

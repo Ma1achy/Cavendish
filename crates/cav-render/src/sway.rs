@@ -203,10 +203,43 @@ impl SwayRule {
         SwayKind::from_u8(tag).unwrap_or(SwayKind::None)
     }
 
-    /// Maximum horizontal/vertical displacement magnitude of this rule, metres.
+    /// Worst-case horizontal/vertical/3D displacement magnitude of this rule across any valid wind
+    /// speed and gust factor, metres (used for static frustum/Hi-Z culling inflation bounds).
     #[must_use]
     pub fn max_amplitude_m(self) -> f32 {
-        if self.kind() == SwayKind::None { 0.0 } else { self.row0[1].abs() + self.row1[1].abs() }
+        self.max_displacement_m(24.0, 2.0)
+    }
+
+    /// Strict upper bound on `‖u(x_0, t)‖_2` for this rule under active frame wind `speed_mps` and
+    /// `gust`, matching every mode in [`sway_displace`].
+    #[must_use]
+    pub fn max_displacement_m(self, speed_mps: f32, gust: f32) -> f32 {
+        let u_norm = (speed_mps / 12.0).clamp(0.0, 2.0);
+        let g = gust.abs();
+        let a = self.row0[1].abs();
+        let f = self.row1[1].abs();
+        let s_or_h = self.row0[3].abs();
+        match self.kind() {
+            SwayKind::None => 0.0,
+            SwayKind::Foliage => (a + 3.0_f32.sqrt() * f) * (0.25 + 0.75 * u_norm) * g,
+            SwayKind::Grass => {
+                let lean = a * u_norm * g;
+                let horiz_sq = lean * lean * (1.0 + 0.15 * 0.15);
+                let drop = 0.5 * horiz_sq / self.row0[3].max(0.5);
+                (horiz_sq + drop * drop).sqrt()
+            }
+            SwayKind::ClothSail => {
+                let billow = s_or_h * 0.45 * u_norm * u_norm;
+                let lat = (a + f) * (0.2 + 0.8 * u_norm) * g;
+                (billow * billow + 1.0625 * lat * lat).sqrt()
+            }
+            SwayKind::RopeCable | SwayKind::RopeHanging => {
+                let lat = (a + f) * u_norm * g;
+                let along = s_or_h * 0.25 * u_norm * u_norm;
+                let vert = 0.15 * a * u_norm;
+                ((lat + along) * (lat + along) + vert * vert).sqrt()
+            }
+        }
     }
 }
 
@@ -561,7 +594,7 @@ pub fn sway_lipschitz_bound(rule: SwayRule, wind: &WindFrameState, min_dist_m: f
             if min_dist_m < fade_dist && fade_dist > 0.0 && r1[1] > 0.0 {
                 let fade = flutter_fade(min_dist_m.max(0.0), 0, fade_dist);
                 let f_scale = r1[1].abs() * fade * (0.25 + 0.75 * u_norm) * gust;
-                let dfade = if min_dist_m < fade_dist * 0.65 { 0.0 } else { 1.5 / (0.35 * fade_dist) };
+                let dfade = 1.5 / (0.35 * fade_dist);
                 let gx = (1.73_f32 * 1.73 + 0.91 * 0.91 + 1.37 * 1.37).sqrt() * 0.25 * 6.0;
                 let gy = (0.83_f32 * 0.83 + 1.97 * 1.97 + 1.13 * 1.13).sqrt() * 0.25 * 6.0;
                 let gz = (1.41_f32 * 1.41 + 1.29 * 1.29 + 2.11 * 2.11).sqrt() * 0.31 * 6.0;
@@ -577,7 +610,7 @@ pub fn sway_lipschitz_bound(rule: SwayRule, wind: &WindFrameState, min_dist_m: f
             let d_lean = 0.55 * amp * 6.0 * g_rip;
             let g_cross = (0.7_f32.powi(2) + 0.23_f32.powi(2)).sqrt();
             let d_cross = 0.15 * amp * 6.0 * g_cross;
-            let d_horiz = (d_lean * d_lean + d_cross * d_cross).sqrt();
+            let d_horiz = (d_lean.powi(2) + (0.15 * d_lean + d_cross).powi(2)).sqrt();
             let h_max = amp * 1.012;
             let d_drop = h_max * d_horiz / r0[3].max(0.5);
             (d_horiz * d_horiz + d_drop * d_drop).sqrt()

@@ -20,7 +20,8 @@ use cav_core::time::Time;
 use cav_core::voxel::coarse::CoarseCache;
 use cav_core::voxel::coarse::mesh::Mesher;
 use cav_gpu::Gpu;
-use cav_render::sway_lt::count_interior_pixel_diffs_rgba;
+use cav_render::sway_lt::{count_interior_pixel_diffs_rgba, count_non_sky_interior_pixels};
+use cav_render::world::DEFAULT_SURFACE_MIN_LEVEL;
 use cav_render::{Frame, PaneTarget, Renderer};
 use cav_sim::look::LookSpec;
 use cav_sim::sway_lt::{
@@ -61,6 +62,7 @@ fn populate_world_frame(
     parents: &mut BTreeMap<NodeKey, Option<(f32, Arc<cav_core::voxel::coarse::mesh::SurfaceMesh>)>>,
     mesher: &mut Mesher,
 ) {
+    let surf_min = if wf.surface_min_level > 0 { wf.surface_min_level } else { DEFAULT_SURFACE_MIN_LEVEL };
     for &(lvl, key) in drawn {
         if lvl == 0 {
             if !wf.chunks.contains_key(&key) && !wf.empty.contains(&(0, key)) {
@@ -73,7 +75,7 @@ fn populate_world_frame(
                     }
                 }
             }
-        } else {
+        } else if lvl < surf_min {
             if !wf.bricks.contains_key(&(lvl, key)) && !wf.empty.contains(&(lvl, key)) {
                 match world.brick(lvl, key) {
                     Some(b) => {
@@ -84,14 +86,13 @@ fn populate_world_frame(
                     }
                 }
             }
-            if !wf.surfaces.contains_key(&(lvl, key)) && !wf.empty.contains(&(lvl, key)) {
-                match world.coarse_surface_linked_cached(lvl, key, cache, parents, mesher).expect("surface") {
-                    Some((_, sm)) => {
-                        wf.surfaces.insert((lvl, key), Arc::new(sm));
-                    }
-                    None => {
-                        wf.empty.insert((lvl, key));
-                    }
+        } else if !wf.surfaces.contains_key(&(lvl, key)) && !wf.empty.contains(&(lvl, key)) {
+            match world.coarse_surface_linked_cached(lvl, key, cache, parents, mesher).expect("surface") {
+                Some((_, sm)) => {
+                    wf.surfaces.insert((lvl, key), Arc::new(sm));
+                }
+                None => {
+                    wf.empty.insert((lvl, key));
                 }
             }
         }
@@ -104,14 +105,15 @@ struct RenderCtx<'a> {
     target: &'a PaneTarget,
 }
 
-fn render_cut_rgba_depth(
+fn render_cut_rgba_maybe_depth(
     ctx: &RenderCtx<'_>,
     scene: &SceneSpec,
     wf: &WorldFrame,
     view: &ViewSpec,
     cut: Vec<NodeKey>,
     t_s: f64,
-) -> (Vec<u8>, Vec<f32>) {
+    read_depth: bool,
+) -> (Vec<u8>, Option<Vec<f32>>) {
     let lod = LodFrame { cut: Some(cut), ..Default::default() };
     let frame = Frame {
         scene,
@@ -125,10 +127,26 @@ fn render_cut_rgba_depth(
         lod: Some(&lod),
     };
     ctx.renderer.draw_complete(ctx.gpu, ctx.target, frame).expect("draw_complete");
-    (
-        ctx.gpu.read_rgba8(ctx.target.texture()).expect("rgba8"),
-        ctx.gpu.read_r32float(ctx.target.resolved_depth()).expect("depth"),
-    )
+    let rgba = ctx.gpu.read_rgba8(ctx.target.texture()).expect("rgba8");
+    let depth = if read_depth {
+        ctx.renderer.resolve_depth(ctx.gpu, ctx.target);
+        Some(ctx.gpu.read_r32float(ctx.target.resolved_depth()).expect("depth"))
+    } else {
+        None
+    };
+    (rgba, depth)
+}
+
+fn render_cut_rgba_depth(
+    ctx: &RenderCtx<'_>,
+    scene: &SceneSpec,
+    wf: &WorldFrame,
+    view: &ViewSpec,
+    cut: Vec<NodeKey>,
+    t_s: f64,
+) -> (Vec<u8>, Vec<f32>) {
+    let (rgba, depth) = render_cut_rgba_maybe_depth(ctx, scene, wf, view, cut, t_s, true);
+    (rgba, depth.expect("depth"))
 }
 
 fn fnv_bytes(h: &mut u64, bytes: &[u8]) {
@@ -140,7 +158,10 @@ fn fnv_bytes(h: &mut u64, bytes: &[u8]) {
 fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
     let gpu = Gpu::new().expect("GPU adapter");
     let renderer = Renderer::with_samples(&gpu, 1);
+    // Dedicated comparison renderer keeps Hi-Z history and `WorldGpu::swap_log` strictly forward-only.
+    let compare_renderer = Renderer::with_samples(&gpu, 1);
     let target = PaneTarget::with_samples(&gpu, SIZE, 1);
+    let compare_target = PaneTarget::with_samples(&gpu, SIZE, 1);
 
     let scene = sway_lt_scene(kind);
     let world_spec = scene.world.as_ref().expect("world");
@@ -166,10 +187,11 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
     let mut swap_log = SwapLog::new();
     let mut prev_drawn: Vec<NodeKey> = Vec::new();
     let mut swap_count = 0usize;
-    let mut first_swap_snapshot: Option<(Vec<NodeKey>, Vec<NodeKey>, Vec3, f64)> = None;
+    let mut sway_swap_snapshot: Option<(Vec<NodeKey>, Vec<NodeKey>, Vec3, f64)> = None;
     let mut seq_hash = 0xcbf2_9ce4_8422_2325_u64;
 
     let ctx = RenderCtx { gpu: &gpu, renderer: &renderer, target: &target };
+    let compare_ctx = RenderCtx { gpu: &gpu, renderer: &compare_renderer, target: &compare_target };
     renderer.world_parts().1.lock().unwrap().swap_log = Some(Box::default());
 
     for f in 0..SWAY_LT_FRAMES {
@@ -194,15 +216,21 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
         populate_world_frame(&world, &mut wf, &drawn, &mut cache, &mut parents, &mut mesher);
         swap_log.observe(&drawn);
 
+        let is_swap = f > 0 && drawn != prev_drawn;
         let view = view_for_eye(&scene, eye, target_pt, sway_only_look());
-        let (rgba_b, depth_b) = render_cut_rgba_depth(&ctx, &scene, &wf, &view, drawn.clone(), t_s);
+        let (rgba_b, depth_b_opt) =
+            render_cut_rgba_maybe_depth(&ctx, &scene, &wf, &view, drawn.clone(), t_s, is_swap);
 
-        if f > 0 && drawn != prev_drawn {
+        if is_swap {
             swap_count += 1;
-            if first_swap_snapshot.is_none() {
-                first_swap_snapshot = Some((prev_drawn.clone(), drawn.clone(), eye, t_s));
+            let sways_prev: Vec<NodeKey> = prev_drawn.iter().copied().filter(|(_, k)| k.z >= 0).collect();
+            let sways_next: Vec<NodeKey> = drawn.iter().copied().filter(|(_, k)| k.z >= 0).collect();
+            if sways_prev != sways_next {
+                sway_swap_snapshot = Some((prev_drawn.clone(), drawn.clone(), eye, t_s));
             }
-            let (rgba_a, depth_a) = render_cut_rgba_depth(&ctx, &scene, &wf, &view, prev_drawn.clone(), t_s);
+            let depth_b = depth_b_opt.expect("swap depth");
+            let (rgba_a, depth_a) =
+                render_cut_rgba_depth(&compare_ctx, &scene, &wf, &view, prev_drawn.clone(), t_s);
             let interior = count_interior_pixel_diffs_rgba(&rgba_a, &depth_a, &rgba_b, &depth_b, SIZE);
             assert_eq!(
                 interior, 0,
@@ -223,23 +251,27 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
     assert_eq!(gpu_log.tally().coarsenings, 0, "{kind:?}: GPU swap log coarsened");
 
     // Verify LookSpec::data() invariance across calm vs gust times.
-    let (_, _, swap_eye, swap_t) = first_swap_snapshot.as_ref().expect("swap snapshot").clone();
+    let (_, _, swap_eye, swap_t) = sway_swap_snapshot.as_ref().expect("sway swap snapshot").clone();
     let v_data = view_for_eye(&scene, swap_eye, target_pt, LookSpec::data());
-    let (data_0, _) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_data, prev_drawn.clone(), 0.0);
-    let (data_t, _) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_data, prev_drawn.clone(), swap_t);
+    let (data_0, _) = render_cut_rgba_maybe_depth(&ctx, &scene, &wf, &v_data, prev_drawn.clone(), 0.0, false);
+    let (data_t, _) =
+        render_cut_rgba_maybe_depth(&ctx, &scene, &wf, &v_data, prev_drawn.clone(), swap_t, false);
     assert_eq!(data_0, data_t, "{kind:?}: LookSpec::data() must stay frozen across gust times");
 
-    // Paired failing control: LevelDependentSwayControl pops at the swap frame when level changes.
-    let (cut_prev, cut_next, ctrl_eye, ctrl_t) = first_swap_snapshot.expect("swap snapshot");
-    let near_eye = target_pt + (ctrl_eye - target_pt).normalised() * 100.0;
+    // Paired failing control: LevelDependentSwayControl pops > 0 interior pixels on a swaying swap.
+    let (cut_prev, cut_next, ctrl_eye, _) = sway_swap_snapshot.expect("sway swap snapshot");
+    let near_eye = target_pt + (ctrl_eye - target_pt).normalised() * 20.0;
     let v_ctrl = view_for_eye(&scene, near_eye, target_pt, sway_only_look());
+    compare_renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = true;
     renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = true;
-    let (ctrl_a, ctrl_da) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_ctrl, cut_prev, ctrl_t.max(1.5));
-    let (ctrl_b, ctrl_db) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_ctrl, cut_next, ctrl_t.max(1.5));
+    let (ctrl_a, ctrl_da) = render_cut_rgba_depth(&compare_ctx, &scene, &wf, &v_ctrl, cut_prev, 2.35);
+    let (ctrl_b, ctrl_db) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_ctrl, cut_next, 2.35);
+    let non_sky = count_non_sky_interior_pixels(&ctrl_a, &ctrl_da, SIZE);
+    assert!(non_sky > 0, "{kind:?}: expected non-sky interior pixels on control swap frame");
     let ctrl_diffs = count_interior_pixel_diffs_rgba(&ctrl_a, &ctrl_da, &ctrl_b, &ctrl_db, SIZE);
     assert!(
-        ctrl_diffs > 0 || ctrl_a != ctrl_b,
-        "{kind:?}: LevelDependentSwayControl must pop across LOD swap"
+        ctrl_diffs > 0,
+        "{kind:?}: LevelDependentSwayControl must pop > 0 interior pixels across LOD swap (got {ctrl_diffs})"
     );
 
     seq_hash
@@ -306,20 +338,39 @@ fn gpu_sway_surface_arena_l1_l2_nopop_and_level_control() {
         populate_world_frame(&world, &mut wf, &l1_cut, &mut cache, &mut parents, &mut mesher);
 
         let dir = Vec3::new(0.82, -0.45, 0.35).normalised();
-        let eye = target_pt + dir * 900.0;
+        let swap_dist = match kind {
+            SwayLtFixtureKind::Tree => 420.0,
+            SwayLtFixtureKind::Flag => 240.0,
+        };
+        let eye = target_pt + dir * swap_dist;
         let view = view_for_eye(&scene, eye, target_pt, sway_only_look());
 
         renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = false;
         let (a, da) = render_cut_rgba_depth(&ctx, &scene, &wf, &view, l2_cut.clone(), 2.35);
+        let non_sky_surface = count_non_sky_interior_pixels(&a, &da, SIZE);
+        assert!(
+            non_sky_surface > 0,
+            "{kind:?} SurfaceArena L1<->L2 test must cover > 0 non-sky interior pixels at {swap_dist} m"
+        );
         let (b, db) = render_cut_rgba_depth(&ctx, &scene, &wf, &view, l1_cut.clone(), 2.35);
         let interior = count_interior_pixel_diffs_rgba(&a, &da, &b, &db, SIZE);
         assert_eq!(interior, 0, "{kind:?} SurfaceArena L1<->L2 jump: {interior} interior diffs");
 
-        // Control: LevelDependentSwayControl shifts SurfaceArena L1 vs L2 differently under gust.
-        let near_view = view_for_eye(&scene, target_pt + dir * 40.0, target_pt, sway_only_look());
+        // LookSpec::data() stays bit-identical between calm and active gust on SurfaceArena.
+        let v_data = view_for_eye(&scene, eye, target_pt, LookSpec::data());
+        let (d0, _) = render_cut_rgba_maybe_depth(&ctx, &scene, &wf, &v_data, l1_cut.clone(), 0.0, false);
+        let (dt, _) = render_cut_rgba_maybe_depth(&ctx, &scene, &wf, &v_data, l1_cut.clone(), 2.35, false);
+        assert_eq!(d0, dt, "{kind:?}: SurfaceArena LookSpec::data() must stay frozen under gust");
+
+        // Control: LevelDependentSwayControl shifts SurfaceArena L1 vs L2 by > 0 interior pixels under gust.
+        let near_view = view_for_eye(&scene, target_pt + dir * 20.0, target_pt, sway_only_look());
         renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = true;
-        let (ca, _) = render_cut_rgba_depth(&ctx, &scene, &wf, &near_view, l2_cut, 2.35);
-        let (cb, _) = render_cut_rgba_depth(&ctx, &scene, &wf, &near_view, l1_cut, 2.35);
-        assert_ne!(ca, cb, "{kind:?}: SurfaceArena LevelDependentSwayControl must pop");
+        let (ca, cda) = render_cut_rgba_depth(&ctx, &scene, &wf, &near_view, l2_cut, 2.35);
+        let (cb, cdb) = render_cut_rgba_depth(&ctx, &scene, &wf, &near_view, l1_cut, 2.35);
+        let ctrl_interior = count_interior_pixel_diffs_rgba(&ca, &cda, &cb, &cdb, SIZE);
+        assert!(
+            ctrl_interior > 0,
+            "{kind:?}: SurfaceArena LevelDependentSwayControl must pop > 0 interior pixels (got {ctrl_interior})"
+        );
     }
 }

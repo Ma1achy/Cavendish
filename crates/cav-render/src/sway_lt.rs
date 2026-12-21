@@ -51,6 +51,10 @@ pub struct SwayLipschitzReport {
     pub e_rest_m: f32,
     /// Maximum displaced surface error between `L1` and `L2` coarse surfaces, metres.
     pub e_sway_m: f32,
+    /// Rest distance of the worst swap-ratio witness pair across fixture samples, metres.
+    pub worst_pair_rest_m: f32,
+    /// Displaced distance of the worst swap-ratio witness pair across fixture samples, metres.
+    pub worst_pair_sway_m: f32,
     /// Worst-case corner projected level jump `κ · level_diff · s / swap_dist`, pixels.
     pub max_proj_jump_px: f32,
 }
@@ -240,6 +244,23 @@ pub fn measure_sway_lipschitz_and_swap_error(
     });
     let mut measured_l = mult_cells - 1.0;
     let mut level_diff_m = 0.0_f32;
+    let mut worst_ratio = 0.0_f32;
+    let mut worst_pair_rest_m = 0.0_f32;
+    let mut worst_pair_sway_m = 0.0_f32;
+    let mut check_pair = |p: [f32; 3], u_p: [f32; 3], q: [f32; 3]| {
+        let d0 = dist3(p, q);
+        if d0 > 0.05 {
+            let u_q = eval_field(kind, control, rule, &wind, eye, q, 0);
+            measured_l = measured_l.max(dist3(u_p, u_q) / d0);
+            let d_sway = dist3(add3(p, u_p), add3(q, u_q));
+            let r = d_sway / d0;
+            if r > worst_ratio {
+                worst_ratio = r;
+                worst_pair_rest_m = d0;
+                worst_pair_sway_m = d_sway;
+            }
+        }
+    };
     let probe_count = samples.len().min(512);
     let step_idx = (samples.len() / probe_count.max(1)).max(1);
     for (idx, &p) in samples.iter().step_by(step_idx).enumerate() {
@@ -247,16 +268,10 @@ pub fn measure_sway_lipschitz_and_swap_error(
         let u1 = eval_field(kind, control, rule, &wind, eye, p, 1);
         level_diff_m = level_diff_m.max(dist3(u0, u1));
         for delta in [[0.051_f32, 0.0, 0.0], [0.0, 0.051, 0.0], [0.0, 0.0, 0.051]] {
-            let q = add3(p, delta);
-            let uq = eval_field(kind, control, rule, &wind, eye, q, 0);
-            measured_l = measured_l.max(dist3(u0, uq) / 0.051);
+            check_pair(p, u0, add3(p, delta));
         }
         for &q in samples.iter().step_by(step_idx).skip(idx + 1).take(16) {
-            let d0 = dist3(p, q);
-            if d0 > 0.05 {
-                let uq = eval_field(kind, control, rule, &wind, eye, q, 0);
-                measured_l = measured_l.max(dist3(u0, uq) / d0);
-            }
+            check_pair(p, u0, q);
         }
     }
 
@@ -299,8 +314,71 @@ pub fn measure_sway_lipschitz_and_swap_error(
         level_diff_m,
         e_rest_m,
         e_sway_m,
+        worst_pair_rest_m,
+        worst_pair_sway_m,
         max_proj_jump_px,
     })
+}
+
+fn compute_edge_mask(rgba: &[u8], depth: &[f32], size: [u32; 2]) -> Vec<bool> {
+    let [w, h] = size;
+    let mut edges = vec![false; depth.len()];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = (y as u32 * w + x as u32) as usize;
+            let d = depth[i];
+            let b = i * 4;
+            let mut edge = false;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x + dx).clamp(0, w as i32 - 1) as u32;
+                    let ny = (y + dy).clamp(0, h as i32 - 1) as u32;
+                    let ni = (ny * w + nx) as usize;
+                    let nd = depth[ni];
+                    let nb = ni * 4;
+                    let rgb_edge = (0..3).any(|c| rgba[b + c].abs_diff(rgba[nb + c]) > 4);
+                    if (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.08 * d.max(nd) || rgb_edge {
+                        edge = true;
+                    }
+                }
+            }
+            edges[i] = edge;
+        }
+    }
+    edges
+}
+
+/// Counts pixels with non-sky depth (`depth > 0`) lying farther than `1 px` from any silhouette,
+/// depth, or RGB edge (`> 4/255`), guarding against vacuous zero-interior `LT-10 (ii)` checks.
+#[must_use]
+pub fn count_non_sky_interior_pixels(rgba: &[u8], depth: &[f32], size: [u32; 2]) -> usize {
+    let [w, h] = size;
+    if w < 3 || h < 3 {
+        return 0;
+    }
+    let edges = compute_edge_mask(rgba, depth, size);
+    let mut count = 0usize;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = (y * w + x) as usize;
+            if depth[i] <= 0.0 {
+                continue;
+            }
+            let near_edge = (-1i32..=1).any(|dy| {
+                (-1i32..=1).any(|dx| {
+                    let ni = ((y as i32 + dy) as u32 * w + (x as i32 + dx) as u32) as usize;
+                    edges[ni]
+                })
+            });
+            if !near_edge {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Counts pixels differing by `> 2/255` in any RGB channel that lie farther than `1 px` from any
@@ -317,37 +395,8 @@ pub fn count_interior_pixel_diffs_rgba(
     if w < 3 || h < 3 {
         return 0;
     }
-    let edge_mask = |rgba: &[u8], depth: &[f32]| -> Vec<bool> {
-        let mut edges = vec![false; depth.len()];
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let i = (y as u32 * w + x as u32) as usize;
-                let d = depth[i];
-                let b = i * 4;
-                let mut edge = false;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = (x + dx).clamp(0, w as i32 - 1) as u32;
-                        let ny = (y + dy).clamp(0, h as i32 - 1) as u32;
-                        let ni = (ny * w + nx) as usize;
-                        let nd = depth[ni];
-                        let nb = ni * 4;
-                        let rgb_edge = (0..3).any(|c| rgba[b + c].abs_diff(rgba[nb + c]) > 4);
-                        if (d == 0.0) != (nd == 0.0) || (d - nd).abs() > 0.08 * d.max(nd) || rgb_edge {
-                            edge = true;
-                        }
-                    }
-                }
-                edges[i] = edge;
-            }
-        }
-        edges
-    };
-    let ea = edge_mask(rgba_a, depth_a);
-    let eb = edge_mask(rgba_b, depth_b);
+    let ea = compute_edge_mask(rgba_a, depth_a, size);
+    let eb = compute_edge_mask(rgba_b, depth_b, size);
     let mut interior = 0usize;
     for y in 1..h - 1 {
         for x in 1..w - 1 {
@@ -414,7 +463,7 @@ fn rasterise_cpu_cut(
     let kinds = sway_kinds_from_rules(&raw_rules);
     let lvl_ctrl = control == SwayLtControl::LevelDependentSwayControl;
 
-    let pv = View::perspective(&world.grid, eye, f64::from(height), FOV_Y_DEGREES, 16.0 / 9.0, 1.0);
+    let pv = View::perspective(&world.grid, eye, 1080.0, FOV_Y_DEGREES, 16.0 / 9.0, 1.0);
     let morph_scale = pv.morph_scale_f32(1000);
 
     let mut rgba = vec![0u8; (width * height * 4) as usize];
@@ -494,13 +543,30 @@ fn rasterise_cpu_cut(
                 let d_pure = sway_displace(pos_rel, 0, sb, rule, &wind, eye_rel, cuv);
                 let d_ctrl = sway_apply_level_control(d_pure, 0, lvl_ctrl);
                 let p_ctrl = add3(pos_rel, d_ctrl);
-                let p_pure = add3(pos_rel, d_pure);
                 let s_ctrl =
                     project(Vec3::new(f64::from(p_ctrl[0]), f64::from(p_ctrl[1]), f64::from(p_ctrl[2])));
-                let s_pure =
-                    project(Vec3::new(f64::from(p_pure[0]), f64::from(p_pure[1]), f64::from(p_pure[2])));
-                if let (Some(a), Some(b)) = (s_ctrl, s_pure) {
-                    max_disp_px = max_disp_px.max((a[0] - b[0]).hypot(a[1] - b[1]) * px_scale_1080);
+                if rule.kind() != cav_sim::materials::SwayKind::None {
+                    let c_step = pitch * 2.0;
+                    let w_origin = [wind.wind1[2], wind.wind1[3], wind.wind2[0]];
+                    let coarse_pos = [
+                        ((pos_rel[0] + w_origin[0]) / c_step).floor() * c_step + 0.5 * c_step - w_origin[0],
+                        ((pos_rel[1] + w_origin[1]) / c_step).floor() * c_step + 0.5 * c_step - w_origin[1],
+                        ((pos_rel[2] + w_origin[2]) / c_step).floor() * c_step + 0.5 * c_step - w_origin[2],
+                    ];
+                    let d_coarse = sway_apply_level_control(
+                        sway_displace(coarse_pos, 1, sb, rule, &wind, eye_rel, cuv),
+                        1,
+                        lvl_ctrl,
+                    );
+                    let p_coarse = add3(pos_rel, d_coarse);
+                    let s_coarse = project(Vec3::new(
+                        f64::from(p_coarse[0]),
+                        f64::from(p_coarse[1]),
+                        f64::from(p_coarse[2]),
+                    ));
+                    if let (Some(a), Some(b)) = (s_ctrl, s_coarse) {
+                        max_disp_px = max_disp_px.max((a[0] - b[0]).hypot(a[1] - b[1]) * px_scale_1080);
+                    }
                 }
                 proj.push(s_ctrl);
                 cols.push(world.colours.get(mat).copied().unwrap_or([180, 180, 180]));
@@ -560,7 +626,7 @@ fn rasterise_cpu_cut(
                     if let (Some(a), Some(b)) = (s_ctrl, s_pure) {
                         max_disp_px = max_disp_px.max((a[0] - b[0]).hypot(a[1] - b[1]) * px_scale_1080);
                     }
-                } else if m > 0.95 {
+                } else if rule.kind() != cav_sim::materials::SwayKind::None {
                     let (parent_pos, _) = evaluate_packed_vertex(
                         w,
                         lo_cell,
@@ -572,8 +638,8 @@ fn rasterise_cpu_cut(
                         Some(1.0),
                         false,
                     );
-                    let dp = sway_displace(parent_pos, u32::from(lvl), 0, rule, &wind, eye_rel, [0, 0]);
-                    let pp = add3(parent_pos, dp);
+                    let dp = sway_displace(parent_pos, u32::from(lvl) + 1, 0, rule, &wind, eye_rel, [0, 0]);
+                    let pp = add3(pos_m, dp);
                     if let (Some(a), Some(b)) =
                         (s_ctrl, project(Vec3::new(f64::from(pp[0]), f64::from(pp[1]), f64::from(pp[2]))))
                     {
@@ -634,7 +700,7 @@ pub fn verify_600_frame_gust_cpu_nopop_with_tau(
     let live = LiveCut::new(Arc::clone(&world)).ok_or("LiveCut::new failed")?;
     let tau = tau_override.unwrap_or_else(|| world_spec.lod.cut_tau_px());
     let target = sway_lt_target(kind);
-    let size = [640u32, 360u32];
+    let size = [960u32, 540u32];
 
     let mut state = CutState::default();
     let mut handover = Handover::new();
@@ -700,6 +766,63 @@ pub fn verify_600_frame_gust_cpu_nopop_with_tau(
     Ok(CpuGustSwapResult { swap_frames, worst_interior_diffs, worst_proj_disp_px, sequence_hash: hash })
 }
 
+/// Evaluates a concrete `L1 -> L0` swaying-region swap under `LevelDependentSwayControl` at
+/// `(dist_m, t_s)`, returning `(non_sky_interior_px, interior_pixel_diffs, max_proj_disp_px)`.
+///
+/// # Errors
+/// When coarse surface or chunk meshing fails.
+pub fn measure_level_control_swap_pop(
+    kind: SwayLtFixtureKind,
+    dist_m: f64,
+    t_s: f64,
+) -> Result<(usize, usize, f32), String> {
+    let scene = sway_lt_scene(kind);
+    let world_spec = scene.world.as_ref().ok_or("fixture missing world")?;
+    let world = World::new(world_spec);
+    let target = sway_lt_target(kind);
+    let dir = Vec3::new(0.82, -0.45, 0.35).normalised();
+    let eye = target + dir * dist_m;
+    let size = [960u32, 540u32];
+
+    let mut l1_cut = Vec::new();
+    let mut l0_cut = Vec::new();
+    for kz in 0..=2i64 {
+        for ky in 0..=2i64 {
+            for kx in 0..=2i64 {
+                l1_cut.push((1, ChunkKey::new(kx, ky, kz)));
+            }
+        }
+    }
+    for kz in 0..=2i64 {
+        for ky in 0..=4i64 {
+            for kx in 0..=4i64 {
+                l0_cut.push((0, ChunkKey::new(kx, ky, kz)));
+            }
+        }
+    }
+
+    let mut caches = CpuCutCaches::default();
+    let (rgba_a, depth_a, disp_a) = rasterise_cpu_cut(
+        &world,
+        &scene,
+        &l1_cut,
+        (eye, target, t_s, size),
+        SwayLtControl::LevelDependentSwayControl,
+        &mut caches,
+    )?;
+    let (rgba_b, depth_b, disp_b) = rasterise_cpu_cut(
+        &world,
+        &scene,
+        &l0_cut,
+        (eye, target, t_s, size),
+        SwayLtControl::LevelDependentSwayControl,
+        &mut caches,
+    )?;
+    let non_sky = count_non_sky_interior_pixels(&rgba_a, &depth_a, size);
+    let diffs = count_interior_pixel_diffs_rgba(&rgba_a, &depth_a, &rgba_b, &depth_b, size);
+    Ok((non_sky, diffs, disp_a.max(disp_b)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,7 +866,10 @@ mod tests {
                 );
             }
 
-            // Paired failing control 1: PerLeafRandomPhaseControl breaks (1 + L <= 1.25).
+            // Paired failing control 1: PerLeafRandomPhaseControl breaks (1 + L <= 1.25) and the
+            // smooth (1 + L_smooth) * e_rest swap-error bound.
+            let smooth_ref =
+                measure_sway_lipschitz_and_swap_error(kind, SwayLtControl::None, 2.35, 150.0).expect("ref");
             let rand_rep = measure_sway_lipschitz_and_swap_error(
                 kind,
                 SwayLtControl::PerLeafRandomPhaseControl,
@@ -752,14 +878,24 @@ mod tests {
             )
             .expect("random control");
             eprintln!(
-                "S25-65 PerLeafRandomPhaseControl {kind:?}: measured_L={:.4}, 1+L={:.4}",
-                rand_rep.measured_l, rand_rep.measured_multiplier
+                "S25-65 PerLeafRandomPhaseControl {kind:?}: measured_L={:.4}, 1+L={:.4}, worst_pair=({:.4} -> {:.4} m vs smooth bound {:.4} m)",
+                rand_rep.measured_l,
+                rand_rep.measured_multiplier,
+                rand_rep.worst_pair_rest_m,
+                rand_rep.worst_pair_sway_m,
+                smooth_ref.analytic_multiplier * rand_rep.worst_pair_rest_m
             );
             assert!(
                 rand_rep.measured_l >= 1.14 && rand_rep.measured_multiplier >= 2.14,
                 "{kind:?}: PerLeafRandomPhaseControl must break 1+L>=2.14, got L={} 1+L={}",
                 rand_rep.measured_l,
                 rand_rep.measured_multiplier
+            );
+            assert!(
+                rand_rep.worst_pair_sway_m > smooth_ref.analytic_multiplier * rand_rep.worst_pair_rest_m,
+                "{kind:?}: PerLeafRandomPhaseControl must violate (1+L_smooth)*e_rest ({} <= {})",
+                rand_rep.worst_pair_sway_m,
+                smooth_ref.analytic_multiplier * rand_rep.worst_pair_rest_m
             );
 
             // Paired failing control 2: LevelDependentSwayControl exceeds 1 px jump at swap distance.
@@ -780,6 +916,57 @@ mod tests {
                 lvl_rep.max_proj_jump_px
             );
         }
+
+        // Verify conservative `max_displacement_m` / `max_amplitude_m` and `Grass` / near-fade `Foliage`
+        // `sway_lipschitz_bound` across strong wind speeds and phases.
+        use cav_sim::materials::SwayRuleSpec;
+        let wind_strong = WindFrameState {
+            wind0: [1.0, 2.35, 22.0, 1.8],
+            wind1: [0.8, 0.6, 0.0, 0.0],
+            wind2: [0.0, 0.0, 12.0, 0.0],
+        };
+        let test_rules = [
+            SwayRule::from_spec(&sway_lt_foliage_rule()),
+            SwayRule::from_spec(&SwayRuleSpec {
+                kind: cav_sim::materials::SwayKind::Grass,
+                height_scale_m: 1.0,
+                ..SwayRuleSpec::oak_foliage()
+            }),
+            SwayRule::from_spec(&sway_lt_flag_rule()),
+            SwayRule::from_spec(&SwayRuleSpec {
+                kind: cav_sim::materials::SwayKind::RopeCable,
+                ..SwayRuleSpec::oak_foliage()
+            }),
+            SwayRule::from_spec(&SwayRuleSpec {
+                kind: cav_sim::materials::SwayKind::RopeHanging,
+                ..SwayRuleSpec::oak_foliage()
+            }),
+        ];
+        for rule in test_rules {
+            let bound = rule.max_displacement_m(wind_strong.wind0[2], wind_strong.wind0[3]);
+            let worst = rule.max_amplitude_m();
+            assert!(worst >= bound, "{:?}: max_amplitude_m {} < {}", rule.kind(), worst, bound);
+            for ix in 0..8 {
+                let p = [10.0 + ix as f32 * 0.7, 12.0 + ix as f32 * 0.5, 5.0 + ix as f32 * 0.4];
+                let u = sway_displace(p, 0, 0, rule, &wind_strong, [0.0; 3], [0, 0]);
+                let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                assert!(mag <= bound + 1e-4, "{:?}: |u|={} > bound={}", rule.kind(), mag, bound);
+            }
+        }
+        let grass_rule = test_rules[1];
+        let (l_grass, _) = sway_lipschitz_bound(grass_rule, &wind_strong, 150.0);
+        let p0 = [11.0_f32, 12.0, 3.0];
+        let u0 = sway_displace(p0, 0, 0, grass_rule, &wind_strong, [0.0; 3], [0, 0]);
+        for delta in [[0.03_f32, 0.0, 0.0], [0.0, 0.03, 0.0], [0.0, 0.0, 0.03]] {
+            let u1 = sway_displace(add3(p0, delta), 0, 0, grass_rule, &wind_strong, [0.0; 3], [0, 0]);
+            assert!(dist3(u0, u1) / 0.03 <= l_grass + 1e-4, "Grass finite diff > L_grass");
+        }
+        let (l_fol_near, _) = sway_lipschitz_bound(test_rules[0], &wind_strong, 40.0);
+        let (l_fol_inside, _) = sway_lipschitz_bound(test_rules[0], &wind_strong, 55.0);
+        assert!(
+            l_fol_near >= l_fol_inside,
+            "Foliage Lipschitz bound should include fade slope for all d < fade_dist"
+        );
     }
 
     #[test]
@@ -799,26 +986,36 @@ mod tests {
                 r1.worst_interior_diffs
             );
             assert!(
-                r1.worst_proj_disp_px <= 1.0,
-                "{kind:?}: projected displacement {} px > 1 px",
+                r1.worst_proj_disp_px > 0.0 && r1.worst_proj_disp_px <= 1.0,
+                "{kind:?}: projected sway swap delta {} px must lie in (0, 1.0]",
                 r1.worst_proj_disp_px
             );
 
-            // Paired failing control: LevelDependentSwayControl pops > 1 px on swap frames.
+            // Paired failing control: LevelDependentSwayControl pops > 1 px on swap frames and produces
+            // > 0 interior pixel diffs across an L1 -> L0 swaying-region swap.
             let ctrl = verify_600_frame_gust_cpu_nopop_with_tau(
                 kind,
                 SwayLtControl::LevelDependentSwayControl,
-                Some(4.0),
+                Some(16.0),
             )
             .expect("level control");
+            let (ctrl_non_sky, ctrl_diffs, ctrl_near_px) =
+                measure_level_control_swap_pop(kind, 18.0, 2.35).expect("near swap pop");
             eprintln!(
-                "S25-65 600f LevelControl {kind:?}: swaps={}, worst_disp={:.2} px",
-                ctrl.swap_frames, ctrl.worst_proj_disp_px
+                "S25-65 600f LevelControl {kind:?}: swaps={}, sweep_disp={:.2} px, L1->L0@18m=(non_sky={}, interior_diffs={}, disp={:.2} px)",
+                ctrl.swap_frames, ctrl.worst_proj_disp_px, ctrl_non_sky, ctrl_diffs, ctrl_near_px
             );
             assert!(
-                ctrl.worst_proj_disp_px > 1.0,
-                "{kind:?}: LevelDependentSwayControl must pop > 1 px, got {} px",
-                ctrl.worst_proj_disp_px
+                ctrl.worst_proj_disp_px > 1.0 && ctrl_near_px > 1.0,
+                "{kind:?}: LevelDependentSwayControl must pop > 1 px, got sweep={} near={}",
+                ctrl.worst_proj_disp_px,
+                ctrl_near_px
+            );
+            assert!(
+                ctrl_non_sky > 0 && ctrl_diffs > 0,
+                "{kind:?}: LevelDependentSwayControl must produce > 0 interior pixel diffs (non_sky={}, diffs={})",
+                ctrl_non_sky,
+                ctrl_diffs
             );
         }
     }

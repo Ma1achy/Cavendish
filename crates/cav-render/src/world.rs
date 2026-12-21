@@ -8382,7 +8382,7 @@ impl WorldGpu {
             let cull_counts =
                 [draws.len() as u32, chunk_draw_end as u32, quad_draw_end as u32, max_quad_clusters];
             if !draws.is_empty() {
-                let cull = self.build_cull_uniform(
+                let mut cull = self.build_cull_uniform(
                     *planes,
                     cull_counts,
                     uniform.view_proj,
@@ -8390,6 +8390,7 @@ impl WorldGpu {
                     is_ortho,
                     hiz,
                 );
+                cull.hiz_params[3] = if sway_on { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
                 uploaded_bytes += size_of::<CullUniform>() as u64;
                 uploaded_bytes += upload_diff_slice(gpu, &p.draws, 0, draws, &mut self.uploaded_draws);
@@ -9060,7 +9061,7 @@ impl WorldGpu {
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
             let side = grid.brick_side(key.0) as f32;
-            let margin = if key.0 > 0 { (4.0 * (side / 32.0)).max(inflate) } else { inflate };
+            let margin = if key.0 > 0 { 4.0 * (side / 32.0) + inflate } else { inflate };
             visible_inflated(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], side, margin)
         };
         let mut unseen: Vec<(u8, ChunkKey)> = self

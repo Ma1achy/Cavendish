@@ -8,18 +8,18 @@
 //! Frames and units: world frame (`x` east, `y` north, `z` up), metres; times in seconds; angles in
 //! degrees.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cav_core::Vec3;
 use cav_core::recipe::Structure;
+use cav_core::time::Time;
 use cav_core::voxel::ray::{Cast, ChunkLookup, Occupancy};
 
 use crate::dev;
 use crate::materials::{MaterialSpec, SwayKind, SwayRuleSpec};
 use crate::rig::SwayWindSpec;
 use crate::shape::{ShapeKind, ShapeSpec};
-use crate::world::cut::{Budget, CutOptions, CutSource, CutState, NodeKey, View};
+use crate::world::cut::{Budget, CutOptions, CutState, NodeKey, View};
 use crate::world::handover::{Coverage, Handover, unbalanced};
 use crate::world::live_cut::{LiveCut, MAX_CUT_NODES};
 use crate::world::recipe::{LayerSpec, RecipeSpec};
@@ -458,6 +458,40 @@ pub fn rest_pick_and_collision_bits(
         ray_hits.push(entry);
     }
 
+    if matches!(kind, SwayLtFixtureKind::Flag)
+        && let Some(pole) = scene.bodies.first()
+    {
+        let pole_shape = pole.shape.as_ref().ok_or("flagpole missing shape")?;
+        let pole_tree = pole_shape.tree(pole.mass, &scene.materials)?;
+        let pole_occ = Occupancy::of_tree(&pole_tree);
+        let pose = scene.poses().pose(0, Time::from_seconds(time_s));
+        let pole_cast = pole_occ.cast_posed(
+            pose.position,
+            pose.rotation,
+            Vec3::new(11.85, 10.0, 3.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            20.0,
+        );
+        let pole_entry = pole_cast.hit.map(|h| (h.cell, h.t.to_bits()));
+        if let Some((cell, tb)) = pole_entry {
+            for c in cell {
+                fnv_u64(&mut hash, c as u64);
+            }
+            fnv_u64(&mut hash, tb);
+        }
+        ray_hits.push(pole_entry);
+
+        let local_sweep_origin = pose.rotation.rotate_inverse(Vec3::new(11.85, 10.0, 2.0) - pose.position);
+        let local_sweep_dir = pose.rotation.rotate_inverse(Vec3::new(0.0, 1.0, 0.0));
+        let pole_sweep = pole_occ.sweep(local_sweep_origin, local_sweep_dir, [0.35, 0.35, 0.9], 20.0);
+        if let Some(h) = pole_sweep.hit {
+            for c in h.cell {
+                fnv_u64(&mut hash, c as u64);
+            }
+            fnv_u64(&mut hash, h.t.to_bits());
+        }
+    }
+
     let walk_origin = match kind {
         SwayLtFixtureKind::Tree => Vec3::new(11.0, 15.0, 1.2),
         SwayLtFixtureKind::Flag => Vec3::new(15.0, 11.5, 6.0),
@@ -473,19 +507,13 @@ pub fn rest_pick_and_collision_bits(
         fnv_u64(&mut hash, tb);
     }
 
-    let _ = &live_unused_suppressor;
     Ok(RestQueryDigest { ray_hits, sweep_hit, digest: hash })
-}
-
-fn live_unused_suppressor() -> usize {
-    let _ = std::any::type_name::<BTreeSet<NodeKey>>();
-    let _ = <LiveCut as CutSource>::top_level;
-    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cav_core::wind::{AnalyticWind, WindField};
 
     #[test]
     fn sway_lt_scenes_validate_and_stay_pure_across_gusts() {
@@ -550,7 +578,8 @@ mod tests {
                 );
             }
 
-            // Paired failing control: perturbing ray origin by sway shifts hit distance.
+            // Paired failing control: perturbing ray origin by active sway `u(x_0, t)` at the hit
+            // point (`t = 2.35 s`) shifts hit distance / cell compared to rest geometry.
             let scene = sway_lt_scene(kind);
             let world = World::new(scene.world.as_ref().unwrap());
             let (base_o, base_d) = match kind {
@@ -559,14 +588,61 @@ mod tests {
             };
             let h_rest =
                 world.cast(None, |_| ChunkLookup::Missing, base_o, base_d, 100.0).hit.expect("rest hit");
-            let shifted_o = base_o - base_d * 0.25;
-            let h_ctrl =
-                world.cast(None, |_| ChunkLookup::Missing, shifted_o, base_d, 100.0).hit.expect("ctrl hit");
+            let hit_pos = base_o + base_d * h_rest.t;
+            let u = eval_sway_at_hit(kind, &scene, hit_pos, 2.35);
+            assert!(u.length() > 0.05, "{kind:?}: expected non-trivial gust sway, got {u:?}");
+            let shifted_o = base_o - u;
+            let ctrl_cast = world.cast(None, |_| ChunkLookup::Missing, shifted_o, base_d, 100.0);
             assert_ne!(
-                h_ctrl.t.to_bits(),
-                h_rest.t.to_bits(),
-                "{kind:?} control: swayed query must alter hit distance"
+                ctrl_cast.hit.map(|h| (h.cell, h.t.to_bits())),
+                Some((h_rest.cell, h_rest.t.to_bits())),
+                "{kind:?} control: query shifted by u(x_0, t) must alter rest hit"
             );
+        }
+    }
+
+    fn eval_sway_at_hit(kind: SwayLtFixtureKind, scene: &SceneSpec, pos: Vec3, t_s: f64) -> Vec3 {
+        let w = scene.wind.as_ref().expect("wind");
+        let core_w = w.to_core_spec();
+        let wind = AnalyticWind::new(core_w).expect("analytic wind");
+        let vel = wind.velocity(
+            Vec3::new(0.0, 0.0, core_w.ground_z_m + core_w.reference_height_m),
+            Time::from_seconds(t_s),
+        );
+        let speed = vel.length();
+        let gust = 0.7 + 0.3 * (speed / 10.0);
+        let u_norm = (speed / 12.0).clamp(0.0, 2.0);
+        let len = (w.direction[0].powi(2) + w.direction[1].powi(2)).sqrt();
+        let d_hat = [w.direction[0] / len, w.direction[1] / len];
+        let e_v = [-d_hat[1], d_hat[0]];
+        let along = pos.x * d_hat[0] + pos.y * d_hat[1];
+        let cross_p = pos.x * e_v[0] + pos.y * e_v[1];
+        match kind {
+            SwayLtFixtureKind::Tree => {
+                let r = sway_lt_foliage_rule();
+                let xi = ((pos.z - w.ground_z) / r.height_scale_m).clamp(0.0, 1.0);
+                let modal = 1.5 * xi * xi - 0.5 * xi * xi * xi;
+                let env = 0.65
+                    + 0.35
+                        * (along * r.wavenumber_rad_per_m - t_s * r.frequency_hz * std::f64::consts::TAU)
+                            .sin();
+                let s = r.amplitude_m * modal * env * (0.25 + 0.75 * u_norm) * gust;
+                Vec3::new(d_hat[0] * s, d_hat[1] * s, 0.0)
+            }
+            SwayLtFixtureKind::Flag => {
+                let r = sway_lt_flag_rule();
+                let phase = along * r.wavenumber_rad_per_m + cross_p * 0.35 + pos.z * 0.25;
+                let travel = (phase - t_s * r.frequency_hz * speed.max(1.0)).sin();
+                let billow = r.stiffness
+                    * 0.45
+                    * u_norm
+                    * u_norm
+                    * (0.75 + 0.25 * (phase * 0.5 - t_s * r.frequency_hz * 0.7).cos());
+                let edge_flutter = (phase * 3.5 - t_s * r.flutter_frequency_hz * speed.max(1.0)).sin()
+                    * r.flutter_amplitude_m;
+                let lat = (travel * r.amplitude_m + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
+                Vec3::new(d_hat[0] * billow + e_v[0] * lat, d_hat[1] * billow + e_v[1] * lat, 0.25 * lat)
+            }
         }
     }
 }

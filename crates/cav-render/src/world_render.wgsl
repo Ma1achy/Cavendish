@@ -746,6 +746,9 @@ fn eval_surface_vertex(
     let rel_m = (v_rel * one_m) + (vp_rel * m);
     let pos_m = anchor + (rel_m * cell);
     var displaced = pos_m;
+    // Smooth coarse surface meshes (`SurfaceArena`) have no packed corner pin mask, so they evaluate
+    // continuous `pin = 1.0` rest-position sway; fixtures/worlds with `SurfaceArena` sway keep rigid
+    // attachments outside the unpinned region or separated via `BodySpec` / `surface_min_level`.
     let sway_active = (w.wind[0].x >= 0.5) && (sway_rules[2u * material].x >= 0.5);
     if sway_active {
         displaced = pos_m + world_sway_displace(pos_m, material, slot.info.x, 0u, vec2<u32>(0u, 0u));
