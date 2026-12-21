@@ -48,6 +48,7 @@ pub mod outliner;
 pub mod palette;
 mod panels;
 pub mod sheet;
+pub mod sky_panel;
 pub use panels::{MAX_OUTLINE_ROWS, MIN_FLOAT, MIN_VIEWPORT, VIEWPORT_MENU, splitter_moved};
 pub use shell::HeaderControl;
 /// The outliner's words, for its tests: what a tower's row says, and whether a scene reads

@@ -925,11 +925,29 @@ impl SceneSpec {
     /// When the path leads nowhere, the value is of the wrong type, or the scene that results is
     /// refused by [`Self::validate`]; the message names the field.
     pub fn edited(&self, path: &str, value: &Value) -> Result<(Self, Value), String> {
+        let segs = parse(path)?;
+        // Refuse edits targeting `look.sky_spec` or any sub-path (`look.sky_spec.*`) on a data
+        // look with the named `LookError::SkyOnDataLook` error before attempting map traversal.
+        if self.look.is_data_layers()
+            && matches!(segs.first(), Some(Seg::Field(f)) if f == "look")
+            && matches!(segs.get(1), Some(Seg::Field(f)) if f == "sky_spec")
+            && (segs.len() > 2 || !value.is_null())
+        {
+            return Err(format!("look.sky_spec: {}", crate::look::LookError::SkyOnDataLook));
+        }
         let mut whole = self.to_value();
+        // `SceneSpec::look` is skipped in JSON when it holds `LookSpec::data()`, so edits
+        // addressing fields beneath `look.*` must materialise its empty default object `{}` first.
+        if segs.len() > 1
+            && matches!(segs.first(), Some(Seg::Field(f)) if f == "look")
+            && let Some(map) = whole.as_object_mut()
+            && !map.contains_key("look")
+        {
+            map.insert("look".to_owned(), Value::Object(serde_json::Map::new()));
+        }
         // A field the schema has that the value does not write (one left out while it holds its
         // default, as a shape's `representation`) is a place too: it holds what the schema's
         // template says, which is that default.
-        let segs = parse(path)?;
         if let Some((Seg::Field(name), parent)) = segs.split_last()
             && let Ok(site) = site_at(Self::schema_ref(), &segs)
             && let Ok(Value::Object(map)) = get_mut(&mut whole, parent)

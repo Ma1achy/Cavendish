@@ -741,6 +741,10 @@ pub enum LookError {
     InvalidSolar(String),
     /// Refused because the data look must never carry an explicit `emissive_quality` override.
     EmissiveQualityOnDataLook,
+    /// Refused because the data look must never carry any `sky_spec` configuration.
+    SkyOnDataLook,
+    /// `sky_spec` failed range or invariant validation.
+    InvalidSky(String),
 }
 
 impl fmt::Display for LookError {
@@ -787,6 +791,13 @@ impl fmt::Display for LookError {
                     "data look refuses an explicit `emissive_quality` override; set a non-Off rung or `emissive_quality: None`"
                 )
             }
+            Self::SkyOnDataLook => {
+                write!(
+                    f,
+                    "data look refuses any `sky_spec` configuration; enable a beauty layer or set `sky_spec: None`"
+                )
+            }
+            Self::InvalidSky(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -796,7 +807,7 @@ impl std::error::Error for LookError {}
 /// Test-only control switch for `T-LOOK1b` (the build without data-look refusal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LookControl {
-    /// Production validation: refuses any `post`, `weather`, or `solar` field on the data look.
+    /// Production validation: refuses any `post`, `weather`, `solar`, or `sky_spec` field on the data look.
     #[default]
     None,
     /// Paired failing control (`T-LOOK1b`): accepts `post` on a data look without error.
@@ -807,6 +818,8 @@ pub enum LookControl {
     AcceptSolarOnDataLook,
     /// Paired failing control: accepts an explicit `emissive_quality` on a data look without error.
     AcceptEmissiveQualityOnDataLook,
+    /// Paired failing control (`SKY-2`): accepts `sky_spec` on a data look without error.
+    AcceptSkyOnDataLook,
 }
 
 /// One layer of a look: its name as the badge and the console say it, whether it is on, and
@@ -921,6 +934,11 @@ pub struct LookSpec {
     /// compatibility so `LookSpec::data()` serialises to `{}` and existing `.ron` scenes work unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive_quality: Option<EmissiveQuality>,
+    /// Sky, clock, site, weather, cloud-rung, sun-glare, and white-balance record (`SkySpec`,
+    /// `TASK-S21-41`, `docs/research/atmosphere.md` §10). Always absent (`None`) in the data look
+    /// and refused with [`LookError::SkyOnDataLook`] if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_spec: Option<crate::sky::SkySpec>,
 }
 
 impl LookSpec {
@@ -943,6 +961,7 @@ impl LookSpec {
             weather: None,
             solar: None,
             emissive_quality: None,
+            sky_spec: None,
         }
     }
 
@@ -964,6 +983,7 @@ impl LookSpec {
             weather: Some(crate::weather::WeatherSpec::clear()),
             solar: None,
             emissive_quality: Some(EmissiveQuality::LightVolume),
+            sky_spec: None,
         }
     }
 
@@ -983,8 +1003,8 @@ impl LookSpec {
         }
     }
 
-    /// Whether every non-post, non-weather, non-solar layer is off (the data look's layers,
-    /// regardless of `post`, `weather`, or `solar`).
+    /// Whether every non-post, non-weather, non-solar, non-`sky_spec` layer is off (the data look's
+    /// layers, regardless of `post`, `weather`, `solar`, or `sky_spec`).
     #[must_use]
     pub const fn is_data_layers(&self) -> bool {
         self.effective_emissive_quality().rank() == 0
@@ -1001,12 +1021,13 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 14] {
+    pub fn layers(&self) -> [Layer; 15] {
         let eq = self.effective_emissive_quality();
         let eq_on = eq != EmissiveQuality::Off;
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         let weather_active = !self.is_data_layers() && self.weather.is_some();
         let solar_active = !self.is_data_layers() && self.solar.is_some();
+        let sky_spec_active = !self.is_data_layers() && self.sky_spec.is_some();
         [
             Layer { name: "emitter_light", on: eq.has_light_volume(), shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
@@ -1022,6 +1043,7 @@ impl LookSpec {
             Layer { name: "weather", on: weather_active, shifts_colours: weather_active },
             Layer { name: "solar", on: solar_active, shifts_colours: solar_active },
             Layer { name: "emissive_quality", on: eq_on, shifts_colours: eq_on },
+            Layer { name: "sky_spec", on: sky_spec_active, shifts_colours: sky_spec_active },
         ]
     }
 
@@ -1037,8 +1059,9 @@ impl LookSpec {
         self.layers().iter().any(|l| l.on && l.shifts_colours)
     }
 
-    /// Validates `self`, refusing any `post` or `weather` on a data look with
-    /// [`LookError::PostOnDataLook`] / [`LookError::WeatherOnDataLook`], and validating all fields
+    /// Validates `self`, refusing any `post`, `weather`, `solar`, or `sky_spec` on a data look with
+    /// [`LookError::PostOnDataLook`], [`LookError::WeatherOnDataLook`],
+    /// [`LookError::SolarOnDataLook`], or [`LookError::SkyOnDataLook`], and validating all fields
     /// and ranges.
     ///
     /// # Errors
@@ -1047,8 +1070,9 @@ impl LookSpec {
         self.validate_with_control(LookControl::None)
     }
 
-    /// Validates `self` under test `control` (`LookControl::AcceptPostOnDataLook` and
-    /// `LookControl::AcceptWeatherOnDataLook` are the paired failing controls without data-look
+    /// Validates `self` under test `control` ([`LookControl::AcceptPostOnDataLook`],
+    /// [`LookControl::AcceptWeatherOnDataLook`], [`LookControl::AcceptSolarOnDataLook`], and
+    /// [`LookControl::AcceptSkyOnDataLook`] are the paired failing controls without data-look
     /// refusal).
     ///
     /// # Errors
@@ -1078,6 +1102,12 @@ impl LookSpec {
         {
             return Err(LookError::EmissiveQualityOnDataLook);
         }
+        if let Some(sky_spec) = &self.sky_spec {
+            if self.is_data_layers() && control != LookControl::AcceptSkyOnDataLook {
+                return Err(LookError::SkyOnDataLook);
+            }
+            sky_spec.validate("sky_spec").map_err(LookError::InvalidSky)?;
+        }
         Ok(())
     }
 
@@ -1106,6 +1136,12 @@ impl LookSpec {
         }
         if self.emissive_quality.is_some() && self.is_data_layers() {
             return Err(format!("{at}.emissive_quality: {}", LookError::EmissiveQualityOnDataLook));
+        }
+        if let Some(sky_spec) = &self.sky_spec {
+            if self.is_data_layers() {
+                return Err(format!("{at}.sky_spec: {}", LookError::SkyOnDataLook));
+            }
+            sky_spec.validate(&format!("{at}.sky_spec"))?;
         }
         Ok(())
     }

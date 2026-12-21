@@ -68,6 +68,7 @@ pub mod road;
 pub mod schedule;
 pub mod shape;
 mod shift;
+pub mod sky;
 pub mod spec;
 pub mod starters;
 pub mod sway_ledger;
@@ -113,6 +114,7 @@ pub use rig::{
     chain_modes_with, single_material_library_tree_masses,
 };
 pub use shape::{Axis, PlatonicSolid, Representation, ShapeKind, ShapeSpec};
+pub use sky::{CloudRungSpec, SiteSpec, SkyDateSpec, SkySpec, SkyTimeSpec, TimeOfDayPreset};
 pub use spec::{
     ArraySpec, BodySpec, FloorKind, FloorSpec, GapSpec, InstrumentOverride, InstrumentSpec, JitterKind,
     JitterModel, JitterSpec, RoomSpec, SPEC_VERSION, SceneSpec, ScheduleOverride, ScheduleSpec, SignSpec,

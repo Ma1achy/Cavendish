@@ -1792,11 +1792,12 @@ impl std::fmt::Debug for CloudsGpu {
 }
 
 /// Per-frame active state returned by [`CloudsGpu::prepare`] (`Copy`, zero lifetime borrow).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CloudsPrepared {
     pub(crate) c1_active: bool,
     pub(crate) c2_active: bool,
     pub(crate) resource_gen: u64,
+    pub(crate) dispatch_mode: CloudDispatchMode,
 }
 
 impl CloudsGpu {
@@ -1822,13 +1823,19 @@ impl CloudsGpu {
     /// optional per-frame weather `CloudSpec` override).
     #[must_use]
     pub fn will_run_c2(&self, want_clouds: bool) -> bool {
-        self.will_run_c2_with(want_clouds, None)
+        self.will_run_c2_with(want_clouds, None, None)
     }
 
-    pub(crate) fn will_run_c2_with(&self, want_clouds: bool, weather_spec: Option<&CloudSpec>) -> bool {
+    pub(crate) fn will_run_c2_with(
+        &self,
+        want_clouds: bool,
+        weather_spec: Option<&CloudSpec>,
+        rung_override: Option<CloudRung>,
+    ) -> bool {
         let active_look = want_clouds || self.control == CloudControl::ForceOnDataLook;
         let spec = weather_spec.unwrap_or(&self.spec);
-        self.rung == CloudRung::VolumetricC2 && active_look && spec.is_active()
+        let rung = rung_override.unwrap_or(self.rung);
+        rung == CloudRung::VolumetricC2 && active_look && spec.is_active()
     }
 
     /// Drops the half-resolution C2 scratch / dome / reprojection textures while keeping noise LUTs
@@ -1910,6 +1917,7 @@ impl CloudsGpu {
         encoder: &mut wgpu::CommandEncoder,
         want_clouds: bool,
         weather_override: Option<(&CloudSpec, &CloudWindProfile)>,
+        rung_override: Option<(CloudRung, CloudDispatchMode)>,
         atm: &Atmosphere,
         time: Time,
         camera: &Camera,
@@ -1923,20 +1931,21 @@ impl CloudsGpu {
             Some((s, w)) => (s, w),
             None => (&self.spec, &self.wind),
         };
+        let (effective_rung, effective_dispatch) = rung_override.unwrap_or((self.rung, self.dispatch_mode));
         let active_look = want_clouds || self.control == CloudControl::ForceOnDataLook;
         let has_override = self
             .test_tile_override
             .as_ref()
             .is_some_and(|v| v.len() == (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as usize);
-        if self.rung == CloudRung::Off || !active_look || (!spec.is_active() && !has_override) {
+        if effective_rung == CloudRung::Off || !active_look || (!spec.is_active() && !has_override) {
             return (None, 0, 0, 0);
         }
 
         let camera_world_xy = [camera.origin.x + camera.eye.x, camera.origin.y + camera.eye.y];
         let target_world = camera.origin.to_array();
 
-        if self.rung == CloudRung::VolumetricC2 && !has_override {
-            let (c2_world_xy, c2_obs_h) = match self.dispatch_mode {
+        if effective_rung == CloudRung::VolumetricC2 && !has_override {
+            let (c2_world_xy, c2_obs_h) = match effective_dispatch {
                 CloudDispatchMode::CloudDome { .. } => {
                     if self.control == CloudControl::DisableDomeRemarch {
                         *self.frozen_dome_anchor.get_or_insert((camera_world_xy, observer_height_m))
@@ -1996,7 +2005,7 @@ impl CloudsGpu {
                 uploaded += bytes.len() as u64;
             }
 
-            let (fast_dome_slice, max_fine_steps) = match self.dispatch_mode {
+            let (fast_dome_slice, max_fine_steps) = match effective_dispatch {
                 CloudDispatchMode::CloudDome { slices } => {
                     let s = slices.max(1);
                     if s < 4 { (true, 14) } else { (false, CLOUD_MAX_FINE_STEPS) }
@@ -2027,7 +2036,7 @@ impl CloudsGpu {
             c2.pending_lat_horiz = lat_horiz;
             c2.pending_base_altitude_m = cpu_c2.base_altitude_m;
             c2.pending_observer_height_m = observer_height_m;
-            if let CloudDispatchMode::CloudDome { slices } = self.dispatch_mode {
+            if let CloudDispatchMode::CloudDome { slices } = effective_dispatch {
                 let slices_norm = slices.max(1);
                 c2.pending_dome_slices = slices_norm;
                 c2.pending_dome_key = Some(DomeCacheKey::of(
@@ -2071,7 +2080,12 @@ impl CloudsGpu {
             }
 
             return (
-                Some(CloudsPrepared { c1_active: false, c2_active: true, resource_gen: self.resource_gen }),
+                Some(CloudsPrepared {
+                    c1_active: false,
+                    c2_active: true,
+                    resource_gen: self.resource_gen,
+                    dispatch_mode: effective_dispatch,
+                }),
                 uploaded,
                 compute_passes,
                 dispatches,
@@ -2201,7 +2215,12 @@ impl CloudsGpu {
         }
 
         (
-            Some(CloudsPrepared { c1_active: true, c2_active: false, resource_gen: self.resource_gen }),
+            Some(CloudsPrepared {
+                c1_active: true,
+                c2_active: false,
+                resource_gen: self.resource_gen,
+                dispatch_mode: effective_dispatch,
+            }),
             uploaded,
             0,
             0,
@@ -2284,6 +2303,7 @@ impl CloudsGpu {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
+        dispatch_mode: CloudDispatchMode,
         camera: &Camera,
         pane_size: [u32; 2],
         resolved_depth_view: &wgpu::TextureView,
@@ -2301,7 +2321,7 @@ impl CloudsGpu {
         let full_w = pane_size[0].max(1);
         let full_h = pane_size[1].max(1);
 
-        match self.dispatch_mode {
+        match dispatch_mode {
             CloudDispatchMode::CloudDome { .. } => {
                 let (passes_m, draws_m, up_m) = self.encode_dome_march(gpu, encoder, aerial_layout, timing);
                 let c2 = self.c2_resources.as_mut().expect("allocated above");

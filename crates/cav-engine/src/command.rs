@@ -915,7 +915,7 @@ pub enum Reply {
     /// Log entries, oldest first.
     Log(Vec<LogEntry>),
     /// A pane's view.
-    View(ViewSpec),
+    View(Box<ViewSpec>),
     /// The journal, oldest first.
     Journal(Vec<Command>),
     /// See [`SignalReply`].
