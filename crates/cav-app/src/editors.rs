@@ -123,6 +123,7 @@ pub(crate) fn starter(spec: &cav_sim::SceneSpec, path: &str, variant: Option<&st
     }
     match (path, variant) {
         ("room", None) => serde_json::to_value(cav_sim::SceneSpec::room().room).ok(),
+        ("look.emissive_quality", None) => Some(json!("LightVolume")),
         ("floor", None) => Some(json!({"height": 0.0, "kind": "HalfSpace", "density": 2400.0})),
         ("floor.kind", Some("Slab")) => Some(json!({"Slab": {"thickness": 1.0}})),
         // The parts of a schedule start as something gentle and valid for any instrument.

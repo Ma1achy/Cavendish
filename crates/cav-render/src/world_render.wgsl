@@ -179,7 +179,7 @@ fn shade_lit_normal(
         eff_base = eff_base * (1.0 - face_wet * fresnel_v * w.rain.z);
     }
     var colour = shade_ao_shadowed(eff_base, normal, occlusion, sun_vis);
-    if (w.params.z > 0.5) && (light.on.x == 1u) {
+    if (w.params.z > 0.5) && (light.on.x >= 1u) {
         var irr = vec3<f32>(0.0);
         let wx = normal.x * normal.x;
         let wy = normal.y * normal.y;
