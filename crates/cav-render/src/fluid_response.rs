@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn fluid_response_wgsl_validates_in_core_webgpu_and_within_storage_limit() {
+    fn fluid_response_wgsl_validates_and_respects_storage_limit() {
         let src = compute_source();
         validate_wgsl_core(src).expect("fluid_response.wgsl must validate under Capabilities::empty()");
         let storage_bindings = src.matches("var<storage,").count();

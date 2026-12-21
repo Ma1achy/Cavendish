@@ -79,7 +79,7 @@ For a uniform 3D MAC fluid grid `dims: FluidDims` ($n_x \times n_y \times n_z$, 
 - **Unit & integration suites (quick, excluding `slow_` / `gpu_`):**
   - `cav-core --lib`: `520 passed; 0 failed` (`39` skipped; `rc1`–`rc3`, `rc5`, and `validation_response_and_contribution_conservation` re-verified after final Rust edit in `0.589 s`).
   - `cav-sim --lib`: `514 passed; 0 failed` (`46` skipped, incl. `fluid_vis_spec_round_trips_and_defaults_off`).
-  - `cav-render --lib`: `244 passed; 0 failed` (`24` skipped, incl. `fluid_response_wgsl_validates_in_core_webgpu_and_within_storage_limit`).
+  - `cav-render --lib`: `244 passed; 0 failed` (`24` skipped, incl. `fluid_response_wgsl_validates_and_respects_storage_limit`).
   - `cav-engine --lib`: `107 passed; 0 failed` (`7` skipped, incl. `fluid_response_and_contribution_cache_and_debug_views` and `fluid_commands_toggle_slices_volume_and_streamlines`).
   - `cav-app --test shell`: `35 passed; 0 failed` (incl. `fluid_overlays_popover_and_console_toggles_work` and `every_menu_item_is_an_action_that_runs`).
   - `cav --test mcp`: `13 passed; 0 failed` (`4` skipped, incl. `mcp_has_a_face_for_every_debug_row`).
