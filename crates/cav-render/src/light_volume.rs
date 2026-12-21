@@ -94,6 +94,117 @@ pub fn fetch_source() -> &'static str {
     include_str!("light_fetch.wgsl")
 }
 
+/// The interactive relight-fade blend compute shader's source (`TASK-S21-13`).
+#[must_use]
+pub fn fade_source() -> &'static str {
+    include_str!("light_fade.wgsl")
+}
+
+/// Default fade window for intended interactive relight edits (`150 ms`,
+/// `docs/research/emissive-light.md` §5).
+pub const DEFAULT_RELIGHT_FADE_SECS: f64 = 0.150;
+
+/// Short smooth blend window for intended interactive relight edits (`TASK-S21-13`).
+///
+/// While active (`alpha < 1.0`), display output blends smoothly from the pre-edit snapshot to the
+/// settled post-edit irradiance over `duration_s` (`150 ms` by default). Calling [`Self::settle`]
+/// (used by `complete = true` draws) or letting `duration_s` elapse restores `alpha == 1.0` for
+/// exact fresh-build bit-identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelightFade {
+    duration_s: f64,
+    elapsed_s: f64,
+    active: bool,
+}
+
+impl Default for RelightFade {
+    fn default() -> Self {
+        Self::new(DEFAULT_RELIGHT_FADE_SECS)
+    }
+}
+
+impl RelightFade {
+    /// Creates a relight fade helper with `duration_s` seconds (`<= 0` or non-finite disables fading).
+    #[must_use]
+    pub fn new(duration_s: f64) -> Self {
+        let d = if duration_s.is_finite() && duration_s > 0.0 { duration_s } else { 0.0 };
+        Self { duration_s: d, elapsed_s: d, active: false }
+    }
+
+    /// Creates a disabled relight fade (`alpha == 1.0` immediately).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self { duration_s: 0.0, elapsed_s: 0.0, active: false }
+    }
+
+    /// Configured fade duration in seconds.
+    #[must_use]
+    pub const fn duration_s(&self) -> f64 {
+        self.duration_s
+    }
+
+    /// Updates the fade duration in seconds (settling immediately if `duration_s <= 0`).
+    pub fn set_duration_s(&mut self, duration_s: f64) {
+        self.duration_s = if duration_s.is_finite() && duration_s > 0.0 { duration_s } else { 0.0 };
+        if self.duration_s == 0.0 {
+            self.settle();
+        }
+    }
+
+    /// Whether a fade blend is currently in progress (`alpha < 1.0`).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Starts (or restarts) a fade window when `duration_s > 0.0`.
+    pub fn trigger(&mut self) {
+        if self.duration_s > 0.0 {
+            self.elapsed_s = 0.0;
+            self.active = true;
+        } else {
+            self.settle();
+        }
+    }
+
+    /// Advances elapsed time by `dt_s` seconds, settling at `1.0` once `duration_s` completes.
+    pub fn advance(&mut self, dt_s: f64) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        if dt_s.is_finite() && dt_s > 0.0 {
+            self.elapsed_s += dt_s;
+        }
+        if self.elapsed_s >= self.duration_s || self.duration_s <= 0.0 {
+            self.settle();
+        }
+        self.alpha()
+    }
+
+    /// Immediately settles the fade (`alpha == 1.0`, inactive).
+    pub fn settle(&mut self) {
+        self.elapsed_s = self.duration_s;
+        self.active = false;
+    }
+
+    /// Current smoothstep blend factor in `[0.0, 1.0]` (`1.0` when settled or disabled).
+    #[must_use]
+    pub fn alpha(&self) -> f32 {
+        if !self.active || self.duration_s <= 0.0 {
+            return 1.0;
+        }
+        let t = (self.elapsed_s / self.duration_s).clamp(0.0, 1.0);
+        (t * t * (3.0 - 2.0 * t)) as f32
+    }
+
+    /// Blends `prev` towards `curr` using [`Self::alpha`].
+    #[must_use]
+    pub fn blend(&self, prev: [f32; 3], curr: [f32; 3]) -> [f32; 3] {
+        let a = self.alpha();
+        [0, 1, 2].map(|c| prev[c] + (curr[c] - prev[c]) * a)
+    }
+}
+
 // ---- boxes of cells ----------------------------------------------------------------------------
 
 /// A box of cells, `lo` inclusive and `hi` exclusive.
@@ -315,6 +426,22 @@ impl Clipmap {
                 }
             }
             *pending = vec![merged];
+        }
+    }
+
+    /// Marks clipmap cells across all levels intersecting `voxel_boxes` (`[lo, hi)` finest-voxel
+    /// bounds) pending again using each level's current voxel shift (`2 << shifts[k]`).
+    pub fn invalidate_voxel_boxes(&mut self, voxel_boxes: &[([i64; 3], [i64; 3])]) {
+        for &(vlo, vhi) in voxel_boxes {
+            if (0..3).any(|a| vhi[a] <= vlo[a]) {
+                continue;
+            }
+            for k in 0..LEVELS {
+                let cell_vox = self.cell_voxels(k);
+                let clo = vlo.map(|v| v.div_euclid(cell_vox));
+                let chi = vhi.map(|v| (v - 1).div_euclid(cell_vox) + 1);
+                self.invalidate_box(k, Box3 { lo: clo, hi: chi });
+            }
         }
     }
 
@@ -693,6 +820,17 @@ pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 }
 
 fn level_texture(gpu: &Gpu, label: &str, side: u32) -> TrackedTexture {
+    level_texture_with_usage(
+        gpu,
+        label,
+        side,
+        wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+    )
+}
+
+fn level_texture_with_usage(gpu: &Gpu, label: &str, side: u32, usage: wgpu::TextureUsages) -> TrackedTexture {
     tracked::texture(
         gpu,
         K::Other,
@@ -703,9 +841,7 @@ fn level_texture(gpu: &Gpu, label: &str, side: u32) -> TrackedTexture {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
         },
     )
@@ -810,6 +946,17 @@ pub struct LightVolume {
     clipped_far: bool,
     /// Previous camera eye for the `fault == 4` camera-history cut control (never used when `fault == 0`).
     history_eye: Option<[f32; 3]>,
+    /// Short interactive relight fade state (`TASK-S21-13`).
+    relight_fade: RelightFade,
+    fade_pipeline: wgpu::ComputePipeline,
+    fade_layout: wgpu::BindGroupLayout,
+    fade_uniform: TrackedBuffer,
+    fade_prev: Option<[TrackedTexture; LEVELS]>,
+    fade_prev_views: Option<[wgpu::TextureView; LEVELS]>,
+    fade_display: Option<[TrackedTexture; LEVELS]>,
+    fade_display_views: Option<[wgpu::TextureView; LEVELS]>,
+    fade_groups: Option<[wgpu::BindGroup; LEVELS]>,
+    fetch_uses_fade: bool,
 }
 
 impl LightVolume {
@@ -900,6 +1047,66 @@ impl LightVolume {
         let groups =
             Self::groups(gpu, &layout, &uniforms, &nodes, &faces, &solid, &occ, &stats.counters, &views);
         let fetch_group = Self::fetch_group_of(gpu, &fetch_layout, &fetch_uniform, &views);
+        let fade_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light fade"),
+            source: wgpu::ShaderSource::Wgsl(fade_source().into()),
+        });
+        let fade_tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let fade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light fade"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                fade_tex_entry(1),
+                fade_tex_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let fade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("light fade"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light fade"),
+                bind_group_layouts: &[Some(&fade_layout)],
+                immediate_size: 0,
+            })),
+            module: &fade_module,
+            entry_point: Some("cs_fade"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let fade_uniform = tracked::buffer_init(
+            gpu,
+            K::Globals,
+            "light fade uniform",
+            bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]),
+            U::UNIFORM | U::COPY_DST,
+        );
         Self {
             pipeline,
             layout,
@@ -932,6 +1139,16 @@ impl LightVolume {
             max_r_cut: 0.0,
             clipped_far: false,
             history_eye: None,
+            relight_fade: RelightFade::default(),
+            fade_pipeline,
+            fade_layout,
+            fade_uniform,
+            fade_prev: None,
+            fade_prev_views: None,
+            fade_display: None,
+            fade_display_views: None,
+            fade_groups: None,
+            fetch_uses_fade: false,
         }
     }
 
@@ -1102,11 +1319,7 @@ impl LightVolume {
         self.shift = shift;
     }
 
-    /// Gives the volume a scene: uploads its tree and asks for every cell to be computed again.
-    ///
-    /// # Errors
-    /// [`LightError::TooDeep`] when the cut could stack more groups than the shader's stack.
-    pub fn set_scene(&mut self, gpu: &Gpu, flat: &FlatLight) -> Result<(), LightError> {
+    fn upload_flat_scene(&mut self, gpu: &Gpu, flat: &FlatLight) -> Result<u32, LightError> {
         let depth = stack_depth(flat);
         if depth > MAX_STACK {
             return Err(LightError::TooDeep(depth));
@@ -1149,10 +1362,53 @@ impl LightVolume {
         let chosen_shift =
             (DEFAULT_OUTER_SHIFT..=cap_shift).find(|&s| radius_for(s) >= max_r_cut).unwrap_or(cap_shift);
         self.clipped_far = max_r_cut > radius_for(chosen_shift);
+        self.haze_cores = crate::haze::extract_cores_from_flat(flat);
+        Ok(chosen_shift)
+    }
+
+    /// Gives the volume a scene: uploads its tree and asks for every cell to be computed again.
+    ///
+    /// # Errors
+    /// [`LightError::TooDeep`] when the cut could stack more groups than the shader's stack.
+    pub fn set_scene(&mut self, gpu: &Gpu, flat: &FlatLight) -> Result<(), LightError> {
+        let chosen_shift = self.upload_flat_scene(gpu, flat)?;
+        self.settle_fade(gpu);
         self.clipmap.set_outer_shift(chosen_shift);
         self.windows.set_levels([0, 1, chosen_shift]);
         self.clipmap.invalidate();
-        self.haze_cores = crate::haze::extract_cores_from_flat(flat);
+        Ok(())
+    }
+
+    /// Incrementally updates the uploaded flat scene and marks only `dirty_voxel_boxes` pending
+    /// across clipmap levels (keeping unaffected cells warm unless `outer_shift` changed).
+    ///
+    /// # Errors
+    /// [`LightError::TooDeep`] when the cut could stack more groups than the shader's stack.
+    pub fn update_scene_incremental(
+        &mut self,
+        gpu: &Gpu,
+        flat: &FlatLight,
+        dirty_voxel_boxes: &[([i64; 3], [i64; 3])],
+    ) -> Result<(), LightError> {
+        let chosen_shift = self.upload_flat_scene(gpu, flat)?;
+        let prev_shift = self.clipmap.outer_shift();
+        if chosen_shift != prev_shift {
+            self.clipmap.set_outer_shift(chosen_shift);
+            self.windows.set_levels([0, 1, chosen_shift]);
+            for &(vlo, vhi) in dirty_voxel_boxes {
+                if (0..3).any(|a| vhi[a] <= vlo[a]) {
+                    continue;
+                }
+                for k in 0..LEVELS - 1 {
+                    let cell_vox = self.clipmap.cell_voxels(k);
+                    let clo = vlo.map(|v| v.div_euclid(cell_vox));
+                    let chi = vhi.map(|v| (v - 1).div_euclid(cell_vox) + 1);
+                    self.clipmap.invalidate_box(k, Box3 { lo: clo, hi: chi });
+                }
+            }
+        } else {
+            self.clipmap.invalidate_voxel_boxes(dirty_voxel_boxes);
+        }
         Ok(())
     }
 
@@ -1184,6 +1440,54 @@ impl LightVolume {
         self.clipmap.invalidate();
     }
 
+    fn update_shadow_windows_boxes(
+        &mut self,
+        voxel_boxes: &[([i64; 3], [i64; 3])],
+        collect: &impl Fn([i64; 3], [i64; 3]) -> Vec<[i64; 3]>,
+    ) {
+        for k in 0..LEVELS {
+            let block_shift = self.clipmap.shifts()[k];
+            let Some(win_box) = self.windows.resident(k) else { continue };
+            for &(vlo, vhi) in voxel_boxes {
+                if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
+                    continue;
+                }
+                let blo = vlo.map(|c| c >> block_shift);
+                let bhi = vhi.map(|c| ((c - 1) >> block_shift) + 1);
+                if let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box) {
+                    let grid = self.windows.grid_mut_dirty(k);
+                    grid.clear_box(b.lo, b.hi);
+                    let r_vlo = b.lo.map(|x| x << block_shift);
+                    let r_vhi = b.hi.map(|x| x << block_shift);
+                    for v in collect(r_vlo, r_vhi) {
+                        grid.mark_voxel(v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks only clipmap cells intersecting `light_voxel_boxes` (`[lo, hi)` finest voxels) pending.
+    pub fn invalidate_light_boxes(&mut self, light_voxel_boxes: &[([i64; 3], [i64; 3])]) {
+        self.clipmap.invalidate_voxel_boxes(light_voxel_boxes);
+    }
+
+    /// Incrementally updates resident shadow occupancy windows for `occ_voxel_boxes` while marking
+    /// only clipmap cells inside `light_voxel_boxes` (`r_cut`-bounded emitter dirty boxes) pending.
+    pub fn invalidate_occupancy_with_light_boxes(
+        &mut self,
+        occ_voxel_boxes: &[([i64; 3], [i64; 3])],
+        light_voxel_boxes: &[([i64; 3], [i64; 3])],
+        collect: impl Fn([i64; 3], [i64; 3]) -> Vec<[i64; 3]>,
+    ) {
+        if !occ_voxel_boxes.is_empty() {
+            self.update_shadow_windows_boxes(occ_voxel_boxes, &collect);
+        }
+        if !light_voxel_boxes.is_empty() {
+            self.clipmap.invalidate_voxel_boxes(light_voxel_boxes);
+        }
+    }
+
     /// Incrementally updates only the resident shadow windows and clipmap cells within shadow
     /// range of `voxel_boxes` (`[lo, hi)` finest-voxel bounds), leaving distant levels/windows warm.
     pub fn invalidate_boxes(
@@ -1194,35 +1498,22 @@ impl LightVolume {
         if voxel_boxes.is_empty() {
             return;
         }
+        self.update_shadow_windows_boxes(voxel_boxes, &collect);
         let margin = i64::from(RANGE);
         for k in 0..LEVELS {
             let block_shift = self.clipmap.shifts()[k];
-            let resident_win = self.windows.resident(k);
-            let resident_clip = self.clipmap.resident(k);
+            let Some(clip_box) = self.clipmap.resident(k) else { continue };
             for &(vlo, vhi) in voxel_boxes {
                 if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
                     continue;
                 }
                 let blo = vlo.map(|c| c >> block_shift);
                 let bhi = vhi.map(|c| ((c - 1) >> block_shift) + 1);
-                if let Some(win_box) = resident_win
-                    && let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box)
-                {
-                    let grid = self.windows.grid_mut_dirty(k);
-                    grid.clear_box(b.lo, b.hi);
-                    let r_vlo = b.lo.map(|x| x << block_shift);
-                    let r_vhi = b.hi.map(|x| x << block_shift);
-                    for v in collect(r_vlo, r_vhi) {
-                        grid.mark_voxel(v);
-                    }
-                }
-                if let Some(clip_box) = resident_clip {
-                    let b_cell_lo = blo.map(|x| (x - margin - 2).div_euclid(2));
-                    let b_cell_hi = bhi.map(|x| (x + margin + 1).div_euclid(2) + 1);
-                    let region = Box3 { lo: b_cell_lo, hi: b_cell_hi };
-                    if clip_box.intersect(&region).is_some() {
-                        self.clipmap.invalidate_box(k, region);
-                    }
+                let b_cell_lo = blo.map(|x| (x - margin - 2).div_euclid(2));
+                let b_cell_hi = bhi.map(|x| (x + margin + 1).div_euclid(2) + 1);
+                let region = Box3 { lo: b_cell_lo, hi: b_cell_hi };
+                if clip_box.intersect(&region).is_some() {
+                    self.clipmap.invalidate_box(k, region);
                 }
             }
         }
@@ -1583,19 +1874,163 @@ impl LightVolume {
         }
     }
 
+    /// Returns the interactive relight fade helper.
+    #[must_use]
+    pub const fn relight_fade(&self) -> &RelightFade {
+        &self.relight_fade
+    }
+
+    /// Replaces the interactive relight fade configuration.
+    pub fn set_relight_fade(&mut self, fade: RelightFade) {
+        self.relight_fade = fade;
+        if !self.relight_fade.is_active() {
+            self.fetch_uses_fade = false;
+        }
+    }
+
+    fn ensure_fade_resources(&mut self, gpu: &Gpu) {
+        if self.fade_groups.is_some() {
+            return;
+        }
+        let side = SIDE as u32;
+        let prev = std::array::from_fn(|k| {
+            level_texture_with_usage(
+                gpu,
+                &format!("light fade prev {k}"),
+                side,
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+            )
+        });
+        let display = std::array::from_fn(|k| level_texture(gpu, &format!("light fade display {k}"), side));
+        let prev_views =
+            std::array::from_fn(|k| prev[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
+        let display_views =
+            std::array::from_fn(|k| display[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
+        let groups = std::array::from_fn(|k| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("light fade"),
+                layout: &self.fade_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.fade_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&prev_views[k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.views[k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&display_views[k]),
+                    },
+                ],
+            })
+        });
+        self.fade_prev = Some(prev);
+        self.fade_prev_views = Some(prev_views);
+        self.fade_display = Some(display);
+        self.fade_display_views = Some(display_views);
+        self.fade_groups = Some(groups);
+    }
+
+    fn dispatch_fade_blend(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, alpha: f32) {
+        let Some(groups) = &self.fade_groups else { return };
+        tracked::write_buffer(gpu, &self.fade_uniform, 0, bytemuck::bytes_of(&[alpha, 0.0f32, 0.0, 0.0]));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("light fade blend"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.fade_pipeline);
+        let side_wg = (SIDE as u32).div_ceil(4);
+        let depth_wg = (SIDE as u32 * FACES).div_ceil(4);
+        for group in groups {
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(side_wg, side_wg, depth_wg);
+        }
+    }
+
+    /// Snapshots current clipmap textures before an interactive edit so subsequent frames fade
+    /// smoothly over [`RelightFade::duration_s`]. Does nothing when fading is disabled.
+    pub fn begin_fade(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
+        if self.relight_fade.duration_s() <= 0.0 {
+            self.settle_fade(gpu);
+            return;
+        }
+        self.ensure_fade_resources(gpu);
+        if let Some(prev) = &self.fade_prev {
+            for k in 0..LEVELS {
+                encoder.copy_texture_to_texture(
+                    self.textures[k].raw().as_image_copy(),
+                    prev[k].raw().as_image_copy(),
+                    self.textures[k].raw().size(),
+                );
+            }
+        }
+        self.relight_fade.trigger();
+        let alpha = self.relight_fade.alpha();
+        self.dispatch_fade_blend(gpu, encoder, alpha);
+        if !self.fetch_uses_fade
+            && let Some(display_views) = &self.fade_display_views
+        {
+            self.fetch_group =
+                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+            self.fetch_uses_fade = true;
+        }
+    }
+
+    /// Advances an active interactive relight fade by `dt_s` seconds and refreshes the display
+    /// textures; switches back to the exact settled textures once `alpha == 1.0`.
+    pub fn step_fade(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, dt_s: f64) -> f32 {
+        if !self.relight_fade.is_active() {
+            return 1.0;
+        }
+        let alpha = self.relight_fade.advance(dt_s);
+        if !self.relight_fade.is_active() {
+            self.settle_fade(gpu);
+            return 1.0;
+        }
+        self.dispatch_fade_blend(gpu, encoder, alpha);
+        if !self.fetch_uses_fade
+            && let Some(display_views) = &self.fade_display_views
+        {
+            self.fetch_group =
+                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+            self.fetch_uses_fade = true;
+        }
+        alpha
+    }
+
+    /// Immediately ends any active interactive fade so `fetch_group` reads the settled textures
+    /// (`alpha == 1.0`), ensuring exact fresh-build bit-identity on `complete = true` draws.
+    pub fn settle_fade(&mut self, gpu: &Gpu) {
+        self.relight_fade.settle();
+        if self.fetch_uses_fade {
+            self.fetch_group =
+                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, &self.views);
+            self.fetch_uses_fade = false;
+        }
+    }
+
     /// Total GPU VRAM currently allocated by this clipmap light volume and shadow windows.
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
-        let tex_bytes: u64 = self
-            .textures
-            .iter()
-            .map(|t| {
-                let s = t.raw().size();
-                u64::from(s.width) * u64::from(s.height) * u64::from(s.depth_or_array_layers) * 8
-            })
-            .sum();
+        let tex_bytes_of = |set: &[TrackedTexture; LEVELS]| -> u64 {
+            set.iter()
+                .map(|t| {
+                    let s = t.raw().size();
+                    u64::from(s.width) * u64::from(s.height) * u64::from(s.depth_or_array_layers) * 8
+                })
+                .sum()
+        };
+        let tex_bytes = tex_bytes_of(&self.textures)
+            + self.fade_prev.as_ref().map_or(0, tex_bytes_of)
+            + self.fade_display.as_ref().map_or(0, tex_bytes_of);
         let buf_bytes = self.uniforms.size()
             + self.fetch_uniform.size()
+            + self.fade_uniform.size()
             + self.nodes.size()
             + self.faces.size()
             + self.solid.iter().map(|b| b.size()).sum::<u64>()
@@ -1631,12 +2066,30 @@ impl LightVolume {
         f
     }
 
-    /// The bytes of `level`'s texture, `64 × 64 × 384` texels of `[r, g, b, a]` half floats, rows
-    /// then layers then the six faces (waits for the GPU: tests and tools only).
+    /// The bytes of `level`'s settled texture, `64 × 64 × 384` texels of `[r, g, b, a]` half floats,
+    /// rows then layers then the six faces (waits for the GPU: tests and tools only).
     ///
     /// # Errors
     /// When the device is lost or the buffer cannot be mapped.
     pub fn read_level(&self, gpu: &Gpu, level: usize) -> Result<Vec<u8>, String> {
+        Self::read_texture_level(gpu, &self.textures[level])
+    }
+
+    /// Reads the currently displayed texture for `level` (blended fade texture when a fade is
+    /// active, otherwise the settled texture).
+    ///
+    /// # Errors
+    /// When the device is lost or the buffer cannot be mapped.
+    pub fn read_display_level(&self, gpu: &Gpu, level: usize) -> Result<Vec<u8>, String> {
+        if self.fetch_uses_fade
+            && let Some(display) = &self.fade_display
+        {
+            return Self::read_texture_level(gpu, &display[level]);
+        }
+        Self::read_texture_level(gpu, &self.textures[level])
+    }
+
+    fn read_texture_level(gpu: &Gpu, tex: &TrackedTexture) -> Result<Vec<u8>, String> {
         let side = SIDE as u32;
         let (row, rows) = (side * 8, side * FACES * side);
         let buffer = tracked::buffer(
@@ -1648,7 +2101,7 @@ impl LightVolume {
         );
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
-            self.textures[level].raw().as_image_copy(),
+            tex.raw().as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -1657,7 +2110,7 @@ impl LightVolume {
                     rows_per_image: Some(side),
                 },
             },
-            self.textures[level].raw().size(),
+            tex.raw().size(),
         );
         gpu.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);

@@ -242,6 +242,95 @@ fn morton(local: [i64; 3]) -> u32 {
     m
 }
 
+/// Build the leaves and lobe-colour counts of a single loaded level-0 chunk from `field`.
+fn build_chunk_leaves(field: &dyn EmitterField, key: ChunkKey) -> Result<(ChunkLeaves, Counts), String> {
+    let mut leaves: ChunkLeaves = Default::default();
+    let mut solid_cache = ChunkSolidCache::new(field, key)?;
+    for emitting in field.emitters_in(key)? {
+        if emitting.emission.is_dark() {
+            continue;
+        }
+        let mut put = |lobe: Lobe, flux: [u64; 3]| {
+            for c in 0..3 {
+                if flux[c] > 0 {
+                    leaves[c][lobe.index()].push(Leaf { cell: emitting.cell, flux: flux[c] });
+                }
+            }
+        };
+        if emitting.emission.volume {
+            put(Lobe::Isotropic, emitting.emission.face_flux.map(|f| 6 * f));
+            continue;
+        }
+        for (lobe_idx, lobe) in Lobe::FACES.into_iter().enumerate() {
+            let n = lobe.normal();
+            let front = [0, 1, 2].map(|a| emitting.cell[a] + n[a]);
+            if !solid_cache.solid(lobe_idx, front)? {
+                put(lobe, emitting.emission.face_flux);
+            }
+        }
+    }
+    let base = key.to_array().map(|k| k * SIDE);
+    let mut n = [[0u32; 7]; 3];
+    for c in 0..3 {
+        for l in 0..7 {
+            leaves[c][l].sort_unstable_by_key(|f| (morton([0, 1, 2].map(|a| f.cell[a] - base[a])), f.cell));
+            n[c][l] = leaves[c][l].len() as u32;
+        }
+    }
+    Ok((leaves, n))
+}
+
+/// Recomputes `counts` and `unloaded` entries for an ancestor `node` (`level >= 1`) from its eight
+/// octant children in `tree`.
+fn recompute_ancestor_node(
+    tree: &EmitterTree,
+    node: NodeKey,
+    counts: &mut BTreeMap<NodeKey, Counts>,
+    unloaded: &mut BTreeMap<NodeKey, [bool; 3]>,
+) {
+    let Some(summary) = tree.get(node) else {
+        counts.remove(&node);
+        unloaded.remove(&node);
+        return;
+    };
+    let mut n = [[0u32; 7]; 3];
+    let mut any_loaded = false;
+    let mut any_child = false;
+    let mut child_unloaded = [false; 3];
+    for o in 0..8 {
+        let child = node.child(o);
+        if tree.get(child).is_some() {
+            any_child = true;
+            if let Some(cu) = unloaded.get(&child) {
+                for c in 0..3 {
+                    child_unloaded[c] |= cu[c];
+                }
+            }
+        }
+        if let Some(k) = counts.get(&child) {
+            any_loaded = true;
+            for c in 0..3 {
+                for l in 0..7 {
+                    n[c][l] += k[c][l];
+                }
+            }
+        }
+    }
+    if any_loaded {
+        counts.insert(node, n);
+    } else {
+        counts.remove(&node);
+    }
+    let flags = std::array::from_fn(|c| {
+        if any_child { child_unloaded[c] } else { summary.channel_flux(c).is_ok_and(|f| f > 0) }
+    });
+    if flags.iter().any(|&b| b) {
+        unloaded.insert(node, flags);
+    } else {
+        unloaded.remove(&node);
+    }
+}
+
 impl<'a> LightScene<'a> {
     /// The scene of `field`'s emitters in `tree` (the tree the field's chunks were summarised
     /// into), shadowed by `occupancy` if given. `occupancy`'s grid must be the params'.
@@ -305,46 +394,7 @@ impl<'a> LightScene<'a> {
                         break;
                     }
                     let node = loaded_level0[at];
-                    let res = (|| -> Result<(NodeKey, ChunkLeaves, Counts), String> {
-                        let key = node.key;
-                        let mut leaves: ChunkLeaves = Default::default();
-                        let mut solid_cache = ChunkSolidCache::new(field, key)?;
-                        for emitting in field.emitters_in(key)? {
-                            if emitting.emission.is_dark() {
-                                continue;
-                            }
-                            let mut put = |lobe: Lobe, flux: [u64; 3]| {
-                                for c in 0..3 {
-                                    if flux[c] > 0 {
-                                        leaves[c][lobe.index()]
-                                            .push(Leaf { cell: emitting.cell, flux: flux[c] });
-                                    }
-                                }
-                            };
-                            if emitting.emission.volume {
-                                put(Lobe::Isotropic, emitting.emission.face_flux.map(|f| 6 * f));
-                                continue;
-                            }
-                            for (lobe_idx, lobe) in Lobe::FACES.into_iter().enumerate() {
-                                let n = lobe.normal();
-                                let front = [0, 1, 2].map(|a| emitting.cell[a] + n[a]);
-                                if !solid_cache.solid(lobe_idx, front)? {
-                                    put(lobe, emitting.emission.face_flux);
-                                }
-                            }
-                        }
-                        let base = key.to_array().map(|k| k * SIDE);
-                        let mut n = [[0u32; 7]; 3];
-                        for c in 0..3 {
-                            for l in 0..7 {
-                                leaves[c][l].sort_unstable_by_key(|f| {
-                                    (morton([0, 1, 2].map(|a| f.cell[a] - base[a])), f.cell)
-                                });
-                                n[c][l] = leaves[c][l].len() as u32;
-                            }
-                        }
-                        Ok((node, leaves, n))
-                    })();
+                    let res = build_chunk_leaves(field, node.key).map(|(leaves, n)| (node, leaves, n));
                     *built[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
                 }
             };
@@ -360,42 +410,9 @@ impl<'a> LightScene<'a> {
         }
         let top = u8::try_from(tree.levels().saturating_sub(1)).unwrap_or(u8::MAX);
         for level in 1..=top {
-            let nodes: Vec<(NodeKey, &EmitterSummary)> = tree.level(usize::from(level)).collect();
-            for (node, summary) in nodes {
-                let mut n = [[0u32; 7]; 3];
-                let mut any_loaded = false;
-                let mut any_child = false;
-                let mut child_unloaded = [false; 3];
-                for o in 0..8 {
-                    let child = node.child(o);
-                    if tree.get(child).is_some() {
-                        any_child = true;
-                        if let Some(cu) = unloaded.get(&child) {
-                            for c in 0..3 {
-                                child_unloaded[c] |= cu[c];
-                            }
-                        }
-                    }
-                    if let Some(k) = counts.get(&child) {
-                        any_loaded = true;
-                        for c in 0..3 {
-                            for l in 0..7 {
-                                n[c][l] += k[c][l];
-                            }
-                        }
-                    }
-                }
-                if any_loaded {
-                    counts.insert(node, n);
-                }
-                // If the tree has no nodes below `node` (e.g. a coarse-only tree) or if all
-                // children in colour `c` are unloaded/absent, mark `node` unloaded in `c`.
-                let flags = std::array::from_fn(|c| {
-                    if any_child { child_unloaded[c] } else { summary.channel_flux(c).is_ok_and(|f| f > 0) }
-                });
-                if flags.iter().any(|&b| b) {
-                    unloaded.insert(node, flags);
-                }
+            let nodes: Vec<NodeKey> = tree.level(usize::from(level)).map(|(n, _)| n).collect();
+            for node in nodes {
+                recompute_ancestor_node(tree, node, &mut counts, &mut unloaded);
             }
         }
         Ok(Self { params, tree, occupancy, chunks, counts, unloaded, top })
@@ -405,6 +422,36 @@ impl<'a> LightScene<'a> {
     #[must_use]
     pub fn params(&self) -> &LightParams {
         &self.params
+    }
+
+    /// Whether level-0 chunk `key` has its leaves loaded in this scene.
+    #[must_use]
+    pub fn is_chunk_loaded(&self, key: ChunkKey) -> bool {
+        self.chunks.contains_key(&key)
+    }
+
+    /// Combined emitter summary of `key`'s loaded leaves across all three colour channels.
+    ///
+    /// # Errors
+    /// [`EmitterError::FluxOverflow`] when summing exceeds the integer range.
+    pub fn chunk_summary_all(&self, key: ChunkKey) -> Result<EmitterSummary, EmitterError> {
+        let mut sum = EmitterSummary::empty();
+        for c in 0..3 {
+            sum = sum.checked_add(&self.chunk_summary(key, c)?)?;
+        }
+        Ok(sum)
+    }
+
+    /// Returns `true` when `self` and `other` hold bit-identical params, emitter trees, chunk
+    /// leaves, node counts, and unloaded flags.
+    #[must_use]
+    pub fn matches_state(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.top == other.top
+            && self.tree == other.tree
+            && self.chunks == other.chunks
+            && self.counts == other.counts
+            && self.unloaded == other.unloaded
     }
 
     /// The summary the leaves of chunk `key` make in colour `c` (what the tree holds, restricted
@@ -1020,7 +1067,10 @@ impl<'a> LightScene<'a> {
 
 pub mod flat;
 pub mod flood;
+pub mod relight;
 pub mod shadow;
+
+pub use relight::{DirtyRegion, RelightControl, RelightEdit, RelightEditKind, RelightReport};
 
 #[cfg(test)]
 mod flat_shadow_tests;
@@ -1028,5 +1078,7 @@ mod flat_shadow_tests;
 mod flat_tests;
 #[cfg(test)]
 mod flood_tests;
+#[cfg(test)]
+mod relight_tests;
 #[cfg(test)]
 mod tests;

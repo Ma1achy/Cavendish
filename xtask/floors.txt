@@ -410,7 +410,8 @@
 # TASK-S8-01 (Uniform GPU fluid on the world volume): +7 quick tests (cav-core::fluid::tests +6, cav-render::fluid::tests +1): 2362 + 7 = 2369.
 # TASK-S31-15 (Audio physical coupling, first half, SA-15b..d): +10 quick tests (+3 in cav-core::acoustics::tests, +1 in cav-audio::tests, +1 in cav-sim::audio::tests, +3 in cav-sim::acoustic_coupling, +1 in cav-engine::forward::tests, +1 in cav-app::audio_scene::tests): 2369 + 10 = 2379.
 # TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +6 quick tests (cav-sim: t15_incremental_two_queue_equals_from_scratch_bit_for_bit_over_100_random_edits, t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent, emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal; cav-render: emissive_quality_ladder_resolves_across_rungs_and_draw_styles, topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits, topk_caps_desktop_web_adaptive_step_down_and_uncapped_control): 2379 + 6 = 2385.
-quick 2385
+# TASK-S21-13 (Incremental relight T10): +7 quick tests (cav-sim::world::light::relight_tests: t10_relight_100_random_edits_match_fresh_build_bit_for_bit, t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach, t10_streaming_chunk_arrival_updates_only_affected_region; cav-render::light_volume::tests: relight_fade_smooth_window_settles_to_exact_identity_and_disabled_is_immediate, clipmap_incremental_voxel_dirty_bounded_by_r_cut_and_shift_aware, light_fade_wgsl_is_valid_wgsl; cav-render::world::tests: diff_chunk_keys_and_chunk_glow_detection_track_streamed_chunks): 2385 + 7 = 2392.
+quick 2392
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -497,7 +498,8 @@ quick 2385
 # TASK-S21-41: +1 GPU test (cav-render: gpu_sky_panel_six_times_and_four_weathers): 239 + 1 = 240.
 # TASK-S8-01: +2 GPU tests (cav-render/tests/gpu_fluid.rs: gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence, gpu_fluid_hydrostatic_rest_invariance_and_memory_ledger): 240 + 2 = 242.
 # TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +5 GPU tests (cav-render gpu_light_ladder: gpu_t11_t15_emissive_quality_ladder_vram_and_renders, gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control, gpu_t15_flood_fill_camera_walk_stays_world_anchored, gpu_t11_topk_caps_web_profile_and_uncapped_control, gpu_t11_topk_msaa4_display_and_hdr_routes): 242 + 5 = 247.
-gpu 247
+# TASK-S21-13 (Incremental relight T10): +2 GPU tests (cav-render gpu_relight: gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail, gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial): 247 + 2 = 249.
+gpu 249
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).

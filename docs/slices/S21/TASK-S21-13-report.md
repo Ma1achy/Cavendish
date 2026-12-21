@@ -16,3 +16,37 @@ Branch `task/TASK-S21-13`. Brief: `plan/tasks.yaml` (`TASK-S21-13`); `docs/resea
 | `IR-4` | **Short fade for intended interactive edits (`RelightFade`) & Data look isolation** | Interactive relight edits blend smoothly from pre-edit to settled irradiance over a short configurable fade window (`RelightFade`, default `0.150 s`): mid-fade (`0 < alpha < 1`) display output lies strictly between pre-edit and post-edit settled values (`prev` -> `curr` monotonically), while `complete = true` or settling (`alpha = 1.0`) bypasses/finishes the fade and converges to **exact fresh-build bit-identity** (`0` differing texels). `LookSpec::data()` / `Off` / `GlowOnly` allocate `0 B` light-volume VRAM and `0` fade overhead, remaining completely untouched. | **Disabled/unsettled controls:** setting fade duration to `0` (`RelightFade::disabled()`) or calling `settle` skips the intermediate blend (`alpha == 1.0` immediately), whereas leaving `complete = false` mid-fade (`alpha = 0.5`) differs from both `t = 0` and `t = 1` settled bytes. |
 | `IR-5` | **Incremental chunk streaming arrival** | Streaming a newly arrived `L0` chunk into `LightScene` / `AutoLightVolume::update_from_chunks` updates only the affected gate/shadow dirty region (the arrived chunk's emitters' `r_cut` boxes and emitters whose `r_cut` sphere reaches the arrived chunk's solid occupancy) instead of calling full-clipmap `Clipmap::invalidate()`, leaving unaffected clipmap cells outside the dirty region warm (`0` invalidated cells in distant/unaffected regions) while matching a fresh build bit for bit on all dirtied cells. | **Skip-streaming / stale-dirty control:** skipping dirty invalidation on chunk arrival leaves stale coarse/unoccluded irradiance where the newly streamed chunk introduced geometry or emitters. |
 | `IR-6` | **WGSL / WebGPU hygiene, `wasm32`, and workspace build** | Any new or modified WGSL passes `naga` and `wgsl_grammar` validation, registers in `xtask/src/web.rs` `WGSL_MODULES`, and obeys core WebGPU limits (`<= 8` storage buffers, `<= 4` storage textures, `<= 16` sampled textures per stage). `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`, non-GPU quick tests, and GPU test binary compilation (`--no-run`) pass cleanly with zero `unsafe`, zero non-test `.unwrap()`, and clean `missing_docs`. | — |
+
+---
+
+## 2. Implementation summary & verification results
+
+### Architecture & changes
+- **`cav-sim` (`crates/cav-sim/src/world/light/relight.rs`, `light.rs`, `emitters.rs`, `world.rs`):**
+  - Added `RelightEdit`, `RelightEditKind` (`Emitter` / `Occluder`), `RelightControl` (`None`, `SkipDirtyControl`, `IgnoreSixNeighboursControl`), `DirtyRegion`, `RelightReport`, `StagedRelight`, `DEFAULT_SHADOW_PAD_VOXELS`, `emitter_cut_off_region`, `shadow_dirty_region`, `dirty_boxes_from_tree_and_occ_boxes`, and `coalesce_voxel_boxes`.
+  - `EmitterTree::replace_chunks` shares bottom-up ancestor summation with `update_chunks`.
+  - `LightScene::prepare_relight`, `apply_edits`, and `apply_loaded_chunks` track changed cells **and** their 6 face-adjacent neighbours across chunk borders (when `RelightControl::None`), recompute only affected chunk leaves and ancestors, and bound dirty AABBs strictly by `cut_off_radius(E_MIN)` (`E_MIN = π / 1024`) and clipped shadow cones for occluder edits.
+- **`cav-render` (`crates/cav-render/src/light_fade.wgsl`, `light_volume.rs`, `world.rs`, `xtask/src/web.rs`):**
+  - Added `light_fade.wgsl` compute shader (`cs_fade`, `0` storage buffers, `1` storage texture, `2` sampled textures, registered in `xtask/src/web.rs` `WGSL_MODULES` `[30]`) and `RelightFade` (`DEFAULT_RELIGHT_FADE_SECS = 0.150 s`, `complete = true` immediate bypass/settle, zero allocation in `Data`/`Off`/`GlowOnly`).
+  - Added shift-aware `Clipmap::invalidate_voxel_boxes`, `LightVolume::update_scene_incremental`, `invalidate_light_boxes`, `invalidate_occupancy_with_light_boxes`, `begin_fade`, `step_fade`, `settle_fade`, and `read_display_level`.
+  - Wired incremental chunk-diff invalidation into `AutoLightVolume::update_from_chunks` and `WorldGpu::prepare_auto_light` (using `web_time::Instant` for `wasm32` safety) so newly streamed chunks dirty only affected emitter/`r_cut` and occupancy shadow regions instead of wiping the whole clipmap.
+
+### Non-GPU measurements & test results
+All checks executed via `cargo-s25.ps1`:
+- **`T10` CPU (`cav-sim --lib world::light::relight_tests -- --nocapture`):** `3 passed; 0 failed`.
+  - `T10_CPU: edits=100 dirty_chunks_total=113 covered=18 uncovered=19 skip_dirty_stale_probes=24`: after `100` seeded random edits (emitter add/remove/recolour + occluder place/remove including cross-chunk face cover/uncover), incremental `EmitterTree`, `LightScene`, `FlatLight`, and selectively dirtied `AmbientCube` probes equalled fresh from-scratch builds **bit for bit** (`0` differing records/bits).
+  - Both controls failed cleanly: `SkipDirtyControl` left `24` stale irradiance probes diverging from the fresh build; `IgnoreSixNeighboursControl` left covered `+x` face flux `> 0` and lit irradiance `> 0.05` on the `-x` receiver (where fresh build was `0.0`).
+  - Cut-off boundedness (`r_4 = 9.027 m`, `r_100 = 45.135 m`): local recolouring and local occluder edits produced `0` dirty cells in the far region (`[580..620]`), occluder boxes clipped cleanly at `[occ_lo - pad, ...]`, and an occluder at `[300, 16, 16]` outside every emitter's `r_cut` produced `0` dirty regions. Streaming `ChunkKey(20, 0, 0)` dirtied only the far chunk's region (`0` overlap with `[-10..26]`).
+- **`cav-render` unit tests (`cargo test -p cav-render --lib -- --skip gpu_ --skip slow_`):** `232 passed; 0 failed; 4 ignored; 17 filtered out`.
+  - `relight_fade_smooth_window_settles_to_exact_identity_and_disabled_is_immediate`: verified `alpha = 0.0 -> 0.5 -> 1.0`, exact `[5.0, 4.0, 2.0]` midpoint blend, `settle()` bypass, and `RelightFade::disabled()` `alpha == 1.0`.
+  - `clipmap_incremental_voxel_dirty_bounded_by_r_cut_and_shift_aware`: with `outer_shift = 3`, a `[-36..37)` local dirty box dirtied exact `216` (`6³`) cells at level 2 (`< 25 %` of `262,144`), and a far box `[600..640)` marked `0` cells pending.
+  - `light_fade_wgsl_is_valid_wgsl` and `cargo test -p cav-render --test wgsl_grammar` (`3 passed; 0 failed`): WGSL validated cleanly.
+- **Workspace gates & GPU binary compilation (`--no-run`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`: passed.
+  - `cargo test -p cav-sim --lib -- --skip slow_`: `508 passed; 0 failed; 9 ignored; 37 filtered out`.
+  - `cargo test -p cav-render --test gpu_light --no-run` and `--test gpu_relight --no-run`: compiled cleanly (`gpu_relight.rs` defines `2` GPU integration tests for coordinator execution on GPU hardware).
+  - `cargo test -p xtask -- --skip slow_`: `71 passed; 0 failed; 2 filtered out`.
+- **Floors (`xtask/floors.txt`):** `quick 2392` (`2385 + 7`), `gpu 249` (`247 + 2`), `slow 87`, `oracle 72`.
+
