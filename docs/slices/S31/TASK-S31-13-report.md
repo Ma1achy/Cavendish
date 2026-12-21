@@ -25,8 +25,8 @@ or modified. No criterion or tolerance below is moved after measuring.
 |---|---|
 | Trilinear staggered `(theta, u, v, w)` medium sampling on `MacGrid<T>` (`sample_theta_trilinear`, `sample_velocity_trilinear`, `sample_medium_trilinear`) | `crates/cav-core/src/fluid/mod.rs` |
 | World-snapped, listener-centred `(T, u)` medium clipmap (`MediumClipmap`, `MediumClipmapConfig`, `MediumClipmap::from_mac_grid`, `PackedMediumClipmapF16` 2 MiB at `64^3`, bit-exact IEEE-754 `f16` pack/unpack), analytic profiles (`AnalyticMediumProfile`), and `sound_speed_and_derivative_from_temperature_c` | `crates/cav-audio/src/medium.rs` |
-| Curved geometric-acoustics RK4 Hamiltonian ray tracer (`dx/dt = c(x) n_hat + u(x)`, `dp/dt = -|p| grad(c) - (grad u)^T p`, `trace_curved_ray`, `trace_curved_ray_to_plane`, `solve_curved_eigenray`, `trace_shadow_zone_distance_m`, `closed_form_linear_arc`) and `CurvedRayControl` arms | `crates/cav-audio/src/medium.rs` |
-| `DirectConfig::medium_coupling`, `DirectModel::with_medium` / `set_medium`, curved eigenray delay/direction/shadow-zone integration with strict no-op fast path when disabled or uniform quiescent | `crates/cav-audio/src/direct.rs`, `crates/cav-audio/src/lib.rs` |
+| Curved geometric-acoustics RK4 Hamiltonian ray tracer (`dx/dt = c(x) n_hat + u(x)`, `dp/dt = -|p| grad(c) - (grad u)^T p`, `trace_curved_ray`, `trace_curved_ray_to_plane`, `solve_curved_eigenray`, `solve_curved_eigenray_outcome`, `EigenrayOutcome`, `trace_shadow_zone_distance_m`, `closed_form_linear_arc`) and `CurvedRayControl` arms | `crates/cav-audio/src/medium.rs` |
+| `DirectConfig::medium_coupling`, `DirectModel::with_medium` / `set_medium`, curved eigenray delay/direction/wall-clearance/shadow-zone integration with strict no-op fast path when disabled or uniform quiescent and `OutOfRange` straight-ray fallback | `crates/cav-audio/src/direct.rs`, `crates/cav-audio/src/lib.rs` |
 | `SA-13` validation cases, `MacGrid` trilinear sampling test, and paired failing controls | `crates/cav-core/src/fluid/tests.rs`, `crates/cav-audio/src/tests.rs` |
 
 ## 3. Measured results

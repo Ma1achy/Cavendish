@@ -29,7 +29,10 @@ use crate::{
     cull_audibility, default_hrtf_set,
     echo::{fibonacci_sphere_direction, trace_echo_fan, trace_echo_taps_for_source},
     listener_local_direction,
-    medium::{AcousticMediumField, CurvedRayControl, MediumCouplingConfig, solve_curved_eigenray},
+    medium::{
+        AcousticMediumField, CurvedRayControl, EigenrayOutcome, MediumCouplingConfig,
+        solve_curved_eigenray_outcome,
+    },
     occlusion::trace_occlusion_and_diffraction,
     panning::{
         CENTRE_EAR_GAIN, SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains,
@@ -1162,6 +1165,7 @@ impl DirectModel {
             let mut arrival_dir_to_source = rep.direction_to_source;
             let mut eff_dist_m = rep.clamped_distance_m;
             let mut shadowed_by_medium = false;
+            let mut curved_clear_over_world = false;
 
             if self.config.medium_coupling.control == CurvedRayControl::NonZeroOffResidueControl {
                 for delay in &mut centre_delays {
@@ -1174,7 +1178,7 @@ impl DirectModel {
                 && medium.max_gradient_s() >= self.config.medium_coupling.gradient_threshold_s
             {
                 let ray_cfg = self.config.medium_coupling.ray_config(rep.distance_m * 2.5 + 20.0);
-                if let Ok(eigen_opt) = solve_curved_eigenray(
+                if let Ok(outcome) = solve_curved_eigenray_outcome(
                     medium,
                     self.world.as_deref(),
                     rep.source_pose.position,
@@ -1183,25 +1187,37 @@ impl DirectModel {
                     &ray_cfg,
                     &mut total_stats,
                 ) {
-                    if let Some(eigen) = eigen_opt {
-                        let delta_samples = (eigen.travel_time_s - rep.delay_s) * sr;
-                        for k in 0..=BLOCKS_PER_TICK {
-                            centre_delays[k] = (centre_delays[k] + delta_samples).clamp(0.0, max_delay_f);
-                            let u_k = lateral_coordinate(listener_poses[k], eigen.direction_to_source);
-                            itd_samples[k] = self.itd_samples_for(
-                                listener_poses[k],
-                                eigen.direction_to_source,
-                                u_k,
-                                c,
-                                sr,
-                            );
+                    match outcome {
+                        EigenrayOutcome::Converged(eigen) => {
+                            let delta_samples = (eigen.travel_time_s - rep.delay_s) * sr;
+                            for k in 0..=BLOCKS_PER_TICK {
+                                centre_delays[k] = (centre_delays[k] + delta_samples).clamp(0.0, max_delay_f);
+                                let u_k = lateral_coordinate(listener_poses[k], eigen.direction_to_source);
+                                itd_samples[k] = self.itd_samples_for(
+                                    listener_poses[k],
+                                    eigen.direction_to_source,
+                                    u_k,
+                                    c,
+                                    sr,
+                                );
+                            }
+                            arrival_dir_to_source = eigen.direction_to_source;
+                            eff_dist_m = eigen.path_length_m.max(MIN_DISTANCE_M);
+                            curved_clear_over_world = self.world.is_some();
                         }
-                        arrival_dir_to_source = eigen.direction_to_source;
-                        eff_dist_m = eigen.path_length_m.max(MIN_DISTANCE_M);
-                    } else {
-                        shadowed_by_medium = true;
-                        dist_gains = [0.0; BLOCKS_PER_TICK + 1];
-                        dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+                        EigenrayOutcome::Shadowed => {
+                            shadowed_by_medium = true;
+                            dist_gains = [0.0; BLOCKS_PER_TICK + 1];
+                            dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+                        }
+                        EigenrayOutcome::Blocked => {
+                            if self.world.is_none() {
+                                shadowed_by_medium = true;
+                                dist_gains = [0.0; BLOCKS_PER_TICK + 1];
+                                dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+                            }
+                        }
+                        EigenrayOutcome::OutOfRange => {}
                     }
                 }
             }
@@ -1232,7 +1248,8 @@ impl DirectModel {
                 self.spatial_terms_for(mid_pose, arrival_dir_to_source, u_mid);
 
             let mut diffraction_params = None;
-            if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
+            if !curved_clear_over_world
+                && matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
                 && let Some(world) = self.world.as_deref()
             {
                 let occ_res = trace_occlusion_and_diffraction(

@@ -296,8 +296,7 @@ impl MediumClipmap {
         config: MediumClipmapConfig,
     ) -> Result<Self, AudioError> {
         Self::from_fn(listener_pos, config, |pos| {
-            let (t_c, vel) = grid.sample_medium_trilinear(pos, config.ambient_temperature_c);
-            (t_c.clamp(MIN_AIR_TEMPERATURE_C, MAX_AIR_TEMPERATURE_C), vel)
+            grid.sample_medium_trilinear(pos, config.ambient_temperature_c)
         })
     }
 
@@ -331,6 +330,9 @@ impl MediumClipmap {
         let cfg =
             MediumClipmapConfig { dims: packed.dims, cell_size_m: packed.cell_size_m, ambient_temperature_c };
         let total = cfg.validate()?;
+        if !packed.origin.x.is_finite() || !packed.origin.y.is_finite() || !packed.origin.z.is_finite() {
+            return Err(AudioError::InvalidAirMedium { field: "packed_origin", value: f64::NAN });
+        }
         if packed.cells.len() != total {
             return Err(AudioError::InvalidAirMedium {
                 field: "packed_cells",
@@ -968,6 +970,21 @@ pub struct CurvedEigenray {
     pub rk4_steps: usize,
 }
 
+/// Outcome of two-point curved acoustic eigenray shooting (`solve_curved_eigenray_outcome`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EigenrayOutcome {
+    /// Converged to an unobstructed curved eigenray within tolerance.
+    Converged(CurvedEigenray),
+    /// No unobstructed refracted ray can reach the listener (refractive shadow zone or missed
+    /// convergence).
+    Shadowed,
+    /// A curved ray reached the listener plane but intersected solid voxels or ground terrain.
+    Blocked,
+    /// Degenerate endpoints (`source == listener`) or step/distance budget exhausted without a hit;
+    /// callers should fall back to straight-line direct geometry rather than silencing the source.
+    OutOfRange,
+}
+
 #[inline]
 fn eikonal_rhs(medium: &AcousticMediumField, pos: Vec3, p: Vec3, control: CurvedRayControl) -> (Vec3, Vec3) {
     let sample = medium.sample(pos);
@@ -1074,14 +1091,15 @@ pub fn trace_curved_ray(
         let (next_pos, next_p) = rk4_advance(medium, pos, p, dt, config.control);
         let seg = next_pos - pos;
         let seg_len = seg.length();
-        if !seg_len.is_finite() {
+        let next_p_mag = next_p.length();
+        if !seg_len.is_finite() || !next_p_mag.is_finite() || next_p_mag <= 1.0e-18 {
             stop_reason = CurvedRayStopReason::MaxStepsReached;
             break;
         }
 
         if let Some(gz) = config.ground_z_m
-            && pos.z > gz
-            && next_pos.z <= gz
+            && pos.z >= gz
+            && next_pos.z < gz
         {
             let frac = ((pos.z - gz) / (pos.z - next_pos.z)).clamp(0.0, 1.0);
             let dt_hit = dt * frac;
@@ -1164,15 +1182,48 @@ pub fn trace_curved_ray_to_plane(
         let d_cur = signed_dist(pos);
         let (next_pos, next_p) = rk4_advance(medium, pos, p, dt, config.control);
         let d_next = signed_dist(next_pos);
+        let seg_len = (next_pos - pos).length();
+        let next_p_mag = next_p.length();
+        if !seg_len.is_finite() || !next_p_mag.is_finite() || next_p_mag <= 1.0e-18 {
+            stop_reason = CurvedRayStopReason::MaxStepsReached;
+            break;
+        }
 
-        if d_cur <= 0.0 && d_next >= 0.0 {
+        let ground_frac = if let Some(gz) = config.ground_z_m
+            && pos.z >= gz
+            && next_pos.z < gz
+        {
+            Some(((pos.z - gz) / (pos.z - next_pos.z)).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let plane_crossing = d_cur <= 0.0 && d_next >= 0.0;
+        let plane_frac = if plane_crossing && (d_next - d_cur).abs() > 1.0e-18 {
+            (-d_cur / (d_next - d_cur)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        if let Some(frac_g) = ground_frac
+            && (!plane_crossing || frac_g <= plane_frac)
+        {
+            let dt_hit = dt * frac_g;
+            let (hit_pos, hit_p) = rk4_advance(medium, pos, p, dt_hit, config.control);
+            path_len += (hit_pos - pos).length();
+            time_s += dt_hit;
+            pos = hit_pos;
+            p = hit_p;
+            min_z = min_z.min(pos.z);
+            max_z = max_z.max(pos.z);
+            steps = step + 1;
+            stop_reason = CurvedRayStopReason::GroundHit;
+            break;
+        }
+
+        if plane_crossing {
             let mut dt_lo = 0.0;
             let mut dt_hi = dt;
-            let mut dt_mid = if (d_next - d_cur).abs() > 1.0e-18 {
-                dt * (-d_cur / (d_next - d_cur)).clamp(0.0, 1.0)
-            } else {
-                0.5 * dt
-            };
+            let mut dt_mid = dt * plane_frac;
             for _ in 0..52 {
                 let (trial_pos, _) = rk4_advance(medium, pos, p, dt_mid, config.control);
                 let d_mid = signed_dist(trial_pos);
@@ -1200,29 +1251,6 @@ pub fn trace_curved_ray_to_plane(
             break;
         }
 
-        if let Some(gz) = config.ground_z_m
-            && pos.z > gz
-            && next_pos.z <= gz
-        {
-            let frac = ((pos.z - gz) / (pos.z - next_pos.z)).clamp(0.0, 1.0);
-            let dt_hit = dt * frac;
-            let (hit_pos, hit_p) = rk4_advance(medium, pos, p, dt_hit, config.control);
-            path_len += (hit_pos - pos).length();
-            time_s += dt_hit;
-            pos = hit_pos;
-            p = hit_p;
-            min_z = min_z.min(pos.z);
-            max_z = max_z.max(pos.z);
-            steps = step + 1;
-            stop_reason = CurvedRayStopReason::GroundHit;
-            break;
-        }
-
-        let seg_len = (next_pos - pos).length();
-        if !seg_len.is_finite() {
-            stop_reason = CurvedRayStopReason::MaxStepsReached;
-            break;
-        }
         pos = next_pos;
         p = next_p;
         time_s += dt;
@@ -1315,6 +1343,9 @@ pub fn trace_shadow_zone_distance_m(
     config: &CurvedRayConfig,
 ) -> Result<Option<f64>, AudioError> {
     config.validate()?;
+    if !source_pos.z.is_finite() || !receiver_z_m.is_finite() || !ground_z_m.is_finite() {
+        return Ok(None);
+    }
     let h_dir = Vec3::new(horiz_dir.x, horiz_dir.y, 0.0).normalised();
     if h_dir == Vec3::ZERO || source_pos.z <= ground_z_m || receiver_z_m <= ground_z_m {
         return Ok(None);
@@ -1391,14 +1422,12 @@ pub fn trace_shadow_zone_distance_m(
 }
 
 /// Solves the two-point curved acoustic eigenray from `source_pos` to `listener_pos`, checking
-/// optional `world` voxel occupancy along each RK4 segment.
-///
-/// Returns `Ok(None)` if no unobstructed curved ray reaches `listener_pos` within tolerance
-/// (refractive shadow zone or blocked by terrain/voxels).
+/// optional `world` voxel occupancy along each RK4 segment and returning a classified
+/// [`EigenrayOutcome`].
 ///
 /// # Errors
 /// Propagates [`AudioError`] if `config` is invalid.
-pub fn solve_curved_eigenray(
+pub fn solve_curved_eigenray_outcome(
     medium: &AcousticMediumField,
     world: Option<&AcousticWorld>,
     source_pos: Vec3,
@@ -1406,12 +1435,12 @@ pub fn solve_curved_eigenray(
     body_pose: &dyn Fn(u64) -> Pose,
     config: &CurvedRayConfig,
     stats: &mut OcclusionStats,
-) -> Result<Option<CurvedEigenray>, AudioError> {
+) -> Result<EigenrayOutcome, AudioError> {
     config.validate()?;
     let chord = listener_pos - source_pos;
     let chord_len = chord.length();
     if !chord_len.is_finite() || chord_len <= 1.0e-6 {
-        return Ok(None);
+        return Ok(EigenrayOutcome::OutOfRange);
     }
     let chord_dir = chord * (1.0 / chord_len);
     let (b1, b2) = perp_basis(chord_dir);
@@ -1430,17 +1459,28 @@ pub fn solve_curved_eigenray(
     let mut best_trace = None;
     let mut best_miss = f64::INFINITY;
     let mut used_iters = 0usize;
+    let mut saw_ground_hit = false;
+    let mut saw_range_exhaustion = false;
 
     for iter in 0..8 {
         used_iters = iter + 1;
         let (tr, m1, m2) = shoot_miss(dir)?;
         if tr.stop_reason != CurvedRayStopReason::TargetPlaneReached {
+            match tr.stop_reason {
+                CurvedRayStopReason::GroundHit | CurvedRayStopReason::VoxelHit => saw_ground_hit = true,
+                CurvedRayStopReason::MaxDistanceReached | CurvedRayStopReason::MaxStepsReached => {
+                    saw_range_exhaustion = true;
+                }
+                CurvedRayStopReason::TargetPlaneReached => {}
+            }
             break;
         }
         let miss_len = (m1 * m1 + m2 * m2).sqrt();
-        best_miss = miss_len;
-        best_trace = Some(tr);
-        if miss_len <= 1.0e-4 {
+        if miss_len.is_finite() && miss_len < best_miss {
+            best_miss = miss_len;
+            best_trace = Some(tr);
+        }
+        if miss_len.is_finite() && miss_len <= 1.0e-4 {
             break;
         }
 
@@ -1452,6 +1492,11 @@ pub fn solve_curved_eigenray(
         if tr1.stop_reason != CurvedRayStopReason::TargetPlaneReached
             || tr2.stop_reason != CurvedRayStopReason::TargetPlaneReached
         {
+            if tr1.stop_reason == CurvedRayStopReason::GroundHit
+                || tr2.stop_reason == CurvedRayStopReason::GroundHit
+            {
+                saw_ground_hit = true;
+            }
             break;
         }
 
@@ -1460,11 +1505,14 @@ pub fn solve_curved_eigenray(
         let j12 = (m1_b - m1) / eps;
         let j22 = (m2_b - m2) / eps;
         let det = j11 * j22 - j12 * j21;
-        if det.abs() <= 1.0e-18 {
+        if !det.is_finite() || det.abs() <= 1.0e-18 {
             break;
         }
         let da1 = -(j22 * m1 - j12 * m2) / det;
         let da2 = -(-j21 * m1 + j11 * m2) / det;
+        if !da1.is_finite() || !da2.is_finite() {
+            break;
+        }
         let max_step = 0.25;
         let step_norm = (da1 * da1 + da2 * da2).sqrt();
         let scale = if step_norm > max_step { max_step / step_norm } else { 1.0 };
@@ -1472,10 +1520,17 @@ pub fn solve_curved_eigenray(
     }
 
     let Some(final_trace) = best_trace else {
-        return Ok(None);
+        return Ok(if saw_ground_hit || !saw_range_exhaustion {
+            EigenrayOutcome::Shadowed
+        } else {
+            EigenrayOutcome::OutOfRange
+        });
     };
-    if final_trace.stop_reason != CurvedRayStopReason::TargetPlaneReached || best_miss > 0.05 {
-        return Ok(None);
+    if final_trace.stop_reason != CurvedRayStopReason::TargetPlaneReached
+        || !best_miss.is_finite()
+        || best_miss > 0.05
+    {
+        return Ok(EigenrayOutcome::Shadowed);
     }
 
     // Verify voxel/world clearance along the converged curved trajectory when an AcousticWorld exists.
@@ -1492,11 +1547,11 @@ pub fn solve_curved_eigenray(
             stats,
         )
     {
-        return Ok(None);
+        return Ok(EigenrayOutcome::Blocked);
     }
 
     let arrival_dir = final_trace.final_state.unit_normal;
-    Ok(Some(CurvedEigenray {
+    Ok(EigenrayOutcome::Converged(CurvedEigenray {
         travel_time_s: final_trace.final_state.time_s,
         path_length_m: final_trace.final_state.path_length_m,
         launch_dir: final_trace.launch_normal,
@@ -1506,6 +1561,28 @@ pub fn solve_curved_eigenray(
         iterations: used_iters,
         rk4_steps: final_trace.steps,
     }))
+}
+
+/// Solves the two-point curved acoustic eigenray from `source_pos` to `listener_pos`, checking
+/// optional `world` voxel occupancy along each RK4 segment.
+///
+/// Returns `Ok(None)` if no unobstructed curved ray reaches `listener_pos` within tolerance.
+///
+/// # Errors
+/// Propagates [`AudioError`] if `config` is invalid.
+pub fn solve_curved_eigenray(
+    medium: &AcousticMediumField,
+    world: Option<&AcousticWorld>,
+    source_pos: Vec3,
+    listener_pos: Vec3,
+    body_pose: &dyn Fn(u64) -> Pose,
+    config: &CurvedRayConfig,
+    stats: &mut OcclusionStats,
+) -> Result<Option<CurvedEigenray>, AudioError> {
+    match solve_curved_eigenray_outcome(medium, world, source_pos, listener_pos, body_pose, config, stats)? {
+        EigenrayOutcome::Converged(eigen) => Ok(Some(eigen)),
+        EigenrayOutcome::Shadowed | EigenrayOutcome::Blocked | EigenrayOutcome::OutOfRange => Ok(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1523,7 +1600,13 @@ fn curved_path_is_clear(
     let mut pos = source_pos;
     let mut p = init_slowness(medium, source_pos, launch_dir);
     let mut path_len = 0.0;
-    let stride = (config.max_steps / 256).max(1);
+    let stride = if config.step_m <= 0.25 {
+        8
+    } else if config.step_m <= 0.5 {
+        4
+    } else {
+        2
+    };
     let mut accum_start = pos;
 
     for step in 0..config.max_steps {
@@ -1532,21 +1615,27 @@ fn curved_path_is_clear(
         }
         let c_here = medium.sample(pos).sound_speed_m_s.max(1.0);
         let dt = config.step_m / c_here;
+        let prev_pos = pos;
         let (next_pos, next_p) = rk4_advance(medium, pos, p, dt, config.control);
-        let d_cur = (pos - listener_pos).dot(chord_dir);
+        let seg_len = (next_pos - prev_pos).length();
+        if !seg_len.is_finite() {
+            return false;
+        }
+        if let Some(gz) = config.ground_z_m
+            && prev_pos.z >= gz
+            && next_pos.z < gz
+        {
+            return false;
+        }
+        let d_cur = (prev_pos - listener_pos).dot(chord_dir);
         let d_next = (next_pos - listener_pos).dot(chord_dir);
 
         if d_cur <= 0.0 && d_next >= 0.0 {
             return world.is_segment_clear(accum_start, listener_pos, body_pose, stats);
         }
-        if let Some(gz) = config.ground_z_m
-            && next_pos.z <= gz
-        {
-            return false;
-        }
         pos = next_pos;
         p = next_p;
-        path_len += (pos - accum_start).length();
+        path_len += seg_len;
         if (step + 1) % stride == 0 {
             if !world.is_segment_clear(accum_start, pos, body_pose, stats) {
                 return false;

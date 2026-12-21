@@ -1110,8 +1110,10 @@ impl<T: FluidScalar> MacGrid<T> {
                     let idx = self.dims.cell_idx(i, j, k);
                     if self.mask.solid[idx] == 0 {
                         let w = wx[ix] * wy[jy] * wz[kz];
-                        sum += w * self.theta[idx].to_f64();
-                        weight += w;
+                        if w > 0.0 {
+                            sum += w * self.theta[idx].to_f64();
+                            weight += w;
+                        }
                     }
                 }
             }
