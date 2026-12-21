@@ -601,3 +601,27 @@ fn a_wanted_that_is_not_a_partition_is_capped_and_a_valid_one_is_not() {
         assert!(!run.capped, "{name}: a valid flight hit the cap");
     }
 }
+
+#[test]
+fn drawn_into_and_drawn_iter_match_drawn() {
+    let source = Slab { top: 6, wire: None };
+    let mut h = Handover::new();
+    let mut buf = Vec::with_capacity(64);
+    for frame in 0..40u32 {
+        let view = View::perspective(
+            &WorldGrid { origin: Vec3::ZERO, pitch: 0.25, supersample: 1 },
+            Vec3::new(0.0, 0.0, 2.0 + f64::from(frame) * 3.0),
+            1080.0,
+            60.0,
+            16.0 / 9.0,
+            1.0,
+        );
+        let cut = select(&source, &view, None, CutOptions::default(), &CutState::default());
+        h.step(&source, &cut.drawn, &cut.needed, &|_| true);
+        h.drawn_into(&mut buf);
+        let expected = h.drawn();
+        let collected: Vec<NodeKey> = h.drawn_iter().collect();
+        assert_eq!(buf, expected, "frame {frame}: drawn_into mismatch");
+        assert_eq!(collected, expected, "frame {frame}: drawn_iter mismatch");
+    }
+}

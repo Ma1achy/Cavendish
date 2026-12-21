@@ -474,24 +474,6 @@ fn status_painted(name: &str, whole: &str) -> String {
 /// `status_bar`; what is painted is in its `chrome` under `status`.
 fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
     ui.horizontal_centered(|ui| {
-        // The newest thing worth knowing: the last entry that is not routine.
-        let last = shell
-            .engine
-            .log()
-            .iter()
-            .rev()
-            // (The window's own lines are routine, but for a warning of its own: a run on that
-            // stopped at the longest timeline.)
-            .find(|e| e.level >= Level::Info && (e.subsystem != Subsystem::App || e.level == Level::Warn))
-            .cloned();
-        let (text, colour) = last.map_or(("ready".to_owned(), theme::TEXT), |entry| {
-            let colour = match entry.level {
-                Level::Error => theme::ERROR,
-                Level::Warn => theme::WARN,
-                _ => theme::TEXT,
-            };
-            (entry.message, colour)
-        });
         let parts = status_parts(shell);
         shell.layout.status_bar = parts.iter().map(|(name, whole, _)| (*name, whole.clone())).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -545,21 +527,26 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                     .log()
                     .iter()
                     .rev()
-                    .find(|e| e.subsystem == Subsystem::Edit || e.level >= Level::Warn)
-                    .cloned();
-                let edited = last.as_ref().is_some_and(|e| e.subsystem == Subsystem::Edit);
-                let undid = last.as_ref().is_some_and(|e| e.message.starts_with("undo"));
+                    .find(|e| e.subsystem == Subsystem::Edit || e.level >= Level::Warn);
+                let edited = last.is_some_and(|e| e.subsystem == Subsystem::Edit);
+                let undid = last.is_some_and(|e| e.message.starts_with("undo"));
                 // Opening a scene is not offered as an edit to undo (S18's second review, UX 9):
                 // undo still takes it back, from the history or Ctrl+Z.
-                let opened = matches!(
-                    shell.engine.history_steps().0.last().map(|s| &s.redo),
-                    Some(cav_engine::history::Edit::Replace(_))
-                );
-                let (done, undone) = shell.history_words();
-                let toast = match (edited, undid) {
-                    (true, true) => undone.first().map(|w| (format!("Undid: {w}"), "redo")),
-                    (true, false) if !opened => done.last().map(|w| (w.clone(), "undo")),
-                    _ => None,
+                let opened = edited
+                    && !undid
+                    && matches!(
+                        shell.engine.history_steps().0.last().map(|s| &s.redo),
+                        Some(cav_engine::history::Edit::Replace(_))
+                    );
+                let toast = if edited && (undid || !opened) {
+                    let (done, undone) = shell.history_words();
+                    if undid {
+                        undone.first().map(|w| (format!("Undid: {w}"), "redo"))
+                    } else {
+                        done.last().map(|w| (w.clone(), "undo"))
+                    }
+                } else {
+                    None
                 };
                 match toast {
                     Some((words, back)) => {
@@ -595,6 +582,24 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                         }
                     }
                     None => {
+                        // The newest thing worth knowing: the last entry that is not routine.
+                        let (text, colour) = shell
+                            .engine
+                            .log()
+                            .iter()
+                            .rev()
+                            .find(|e| {
+                                e.level >= Level::Info
+                                    && (e.subsystem != Subsystem::App || e.level == Level::Warn)
+                            })
+                            .map_or(("ready", theme::TEXT), |entry| {
+                                let colour = match entry.level {
+                                    Level::Error => theme::ERROR,
+                                    Level::Warn => theme::WARN,
+                                    _ => theme::TEXT,
+                                };
+                                (entry.message.as_str(), colour)
+                            });
                         ui.add(
                             egui::Label::new(RichText::new(text).size(theme::SMALL_PT).color(colour))
                                 .truncate(),
