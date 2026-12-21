@@ -113,6 +113,29 @@ fn look_view_at(look: LookSpec, target: [f64; 3], yaw: f64) -> ViewSpec {
     v
 }
 
+fn draw_into_target(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    target: &PaneTarget,
+    scene: &SceneSpec,
+    view: &ViewSpec,
+    world_frame: &WorldFrame,
+) -> Vec<u8> {
+    let frame = Frame {
+        scene,
+        view,
+        highlight: None,
+        time: Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: Some(world_frame),
+        lod: None,
+    };
+    renderer.draw(gpu, target, frame).expect("draw into target");
+    gpu.read_rgba8(target.texture()).expect("read target rgba8")
+}
+
 fn draw_frame(
     gpu: &Gpu,
     renderer: &Renderer,
@@ -318,24 +341,30 @@ fn gpu_t11_topk_caps_web_profile_and_uncapped_control() {
     assert!(renderer.world_counts().1.is_empty());
 
     // Web caps (K <= 2, 24 steps) execute cleanly and emit platform cap badge.
+    // Keep persistent `PaneTarget`s alive across frames so `frame_index == 1` compares
+    // temporal accumulation (`TopKControl::None`) against `TopKControl::ForceZeroHistory`
+    // at the exact same jitter phase and camera pose.
     renderer.set_topk_caps(TopKCaps::web());
     let topk_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
-    let web_a =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let view_a = look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0);
+    let view_b = look_view_at(topk_look, [0.3, 1.0, 0.5], 214.0);
+
+    let target_acc = PaneTarget::with_samples(&gpu, SIZE, 1);
+    let web_a = draw_into_target(&gpu, &renderer, &target_acc, &scene, &view_a, &world_frame);
     let notes = renderer.world_counts().1;
     assert!(
         notes.iter().any(|n| n.contains("emissive: top-K capped to K=2")),
         "web TopK profile must report cap badge, got {notes:?}"
     );
-    // Second frame with moved camera exercises temporal reprojection with prev_depth check.
-    let web_b =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.3, 1.0, 0.5], 214.0), &world_frame);
+    // Second frame on persistent `target_acc` exercises temporal reprojection with prev_depth check.
+    let web_b = draw_into_target(&gpu, &renderer, &target_acc, &scene, &view_b, &world_frame);
 
-    // Control 1: ForceZeroHistory skips temporal blend, diverging from accumulated `web_b` when moved.
+    // Control 1: ForceZeroHistory skips temporal blend at identical `frame_index == 1`.
     renderer.set_topk_control(TopKControl::ForceZeroHistory);
-    let zero_hist_b =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.3, 1.0, 0.5], 214.0), &world_frame);
+    let target_zero = PaneTarget::with_samples(&gpu, SIZE, 1);
+    let _zero_hist_a = draw_into_target(&gpu, &renderer, &target_zero, &scene, &view_a, &world_frame);
+    let zero_hist_b = draw_into_target(&gpu, &renderer, &target_zero, &scene, &view_b, &world_frame);
     assert_ne!(zero_hist_b, web_b, "ForceZeroHistory control must skip temporal accumulation");
 
     // Control 2: Uncapped bypasses platform cap & suppresses cap badge.
@@ -366,9 +395,11 @@ fn gpu_t11_topk_msaa4_display_and_hdr_routes() {
     // 1. Display route at 4x MSAA (compositing into 1-sample `target.colour_view` must not panic).
     let topk_display =
         LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
-    let disp_rgba = draw_frame(
+    let target_a = PaneTarget::new(&gpu, SIZE);
+    let disp_rgba = draw_into_target(
         &gpu,
         &renderer,
+        &target_a,
         &scene,
         &look_view_at(topk_display, [0.0, 1.0, 0.5], 210.0),
         &world_frame,
@@ -376,22 +407,13 @@ fn gpu_t11_topk_msaa4_display_and_hdr_routes() {
     let (_, disp_bright) = luma_sum_and_bright_count(&disp_rgba, &off_rgba);
     assert!(disp_bright > 100, "4x MSAA TopK Display route must light scene ({disp_bright} px)");
 
-    // 2. Two independent PaneTargets keep isolated temporal histories without pointer ABA.
+    // 2. Two simultaneously live PaneTargets keep isolated temporal histories without pointer ABA.
     let target_b = PaneTarget::new(&gpu, SIZE);
     let view_b = look_view_at(topk_display, [0.5, 1.0, 0.5], 225.0);
-    let frame_b = Frame {
-        scene: &scene,
-        view: &view_b,
-        highlight: None,
-        time: Time::ZERO,
-        content: PaneContent::Scene,
-        span: None,
-        voxels: None,
-        world: Some(&world_frame),
-        lod: None,
-    };
-    renderer.draw(&gpu, &target_b, frame_b).expect("pane B draw");
+    let _disp_b = draw_into_target(&gpu, &renderer, &target_b, &scene, &view_b, &world_frame);
     assert!(renderer.topk_vram_bytes() > 0, "multi-pane TopK keeps history live");
+    drop(target_a);
+    drop(target_b);
 
     // 3. HDR route at 4x MSAA (compositing into 4x `Rgba16Float` `scene_view`).
     let topk_hdr = LookSpec {
