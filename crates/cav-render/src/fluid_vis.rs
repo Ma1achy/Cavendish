@@ -14,7 +14,7 @@ use cav_core::fluid::vis::{
     FluidSliceData, FluidSliceSpec, FluidVisControl, FluidVisField, FluidVolumeData, SliceAxis,
     StreamlineColourBy, StreamlineSet, StreamlineSpec, colormap_linear, normalise_value,
 };
-use cav_core::fluid::{FluidDims, FluidGridF32, FluidGridF64};
+use cav_core::fluid::{FluidDims, FluidGridF32, FluidGridF64, FluidResponseMap, StampedField};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::fluid_vis::{
     FluidSliceOverlaySpec, FluidStreamlineColourBy, FluidStreamlinesOverlaySpec, FluidVisSpec,
@@ -66,18 +66,43 @@ impl FluidVisSource {
     /// Extracts cell-centred scalar values (`R32Float`) and solid-fluid mask (`R8Unorm`).
     #[must_use]
     pub fn extract_volume_data(&self, field: FluidVisField, control: FluidVisControl) -> FluidVolumeData {
+        self.extract_volume_data_with_response(field, None, None, control)
+    }
+
+    /// Extracts cell-centred scalar values (`R32Float`) and solid-fluid mask (`R8Unorm`), using
+    /// an optional tower [`FluidResponseMap`] and [`StampedField`] for response/contribution fields.
+    #[must_use]
+    pub fn extract_volume_data_with_response(
+        &self,
+        field: FluidVisField,
+        response: Option<&FluidResponseMap>,
+        stamped: Option<&StampedField>,
+        control: FluidVisControl,
+    ) -> FluidVolumeData {
         match self {
-            Self::Grid64(g) => g.extract_volume_data(field, control),
-            Self::Grid32(g) => g.extract_volume_data(field, control),
+            Self::Grid64(g) => g.extract_volume_data_with_response(field, response, stamped, control),
+            Self::Grid32(g) => g.extract_volume_data_with_response(field, response, stamped, control),
         }
     }
 
     /// Samples an axis-aligned 2D slice on CPU (exact reference for GPU slice parity).
     #[must_use]
     pub fn sample_slice(&self, spec: &FluidSliceSpec, control: FluidVisControl) -> FluidSliceData {
+        self.sample_slice_with_response(spec, None, None, control)
+    }
+
+    /// Samples an axis-aligned 2D slice on CPU with optional tower response context.
+    #[must_use]
+    pub fn sample_slice_with_response(
+        &self,
+        spec: &FluidSliceSpec,
+        response: Option<&FluidResponseMap>,
+        stamped: Option<&StampedField>,
+        control: FluidVisControl,
+    ) -> FluidSliceData {
         match self {
-            Self::Grid64(g) => g.sample_slice(spec, control),
-            Self::Grid32(g) => g.sample_slice(spec, control),
+            Self::Grid64(g) => g.sample_slice_with_response(spec, response, stamped, control),
+            Self::Grid32(g) => g.sample_slice_with_response(spec, response, stamped, control),
         }
     }
 
@@ -261,6 +286,7 @@ struct FluidSlotGpu {
     bind_group: wgpu::BindGroup,
     dims: [u32; 3],
     source_rev: u64,
+    response_rev: u64,
     field: FluidVisField,
     control: FluidVisControl,
     auto_range: [f32; 2],
@@ -273,6 +299,7 @@ impl FluidSlotGpu {
         label: &str,
         vol: &FluidVolumeData,
         source_rev: u64,
+        response_rev: u64,
         control: FluidVisControl,
     ) -> Self {
         let dims = [vol.dims.nx.max(1) as u32, vol.dims.ny.max(1) as u32, vol.dims.nz.max(1) as u32];
@@ -334,34 +361,40 @@ impl FluidSlotGpu {
             bind_group,
             dims,
             source_rev,
+            response_rev,
             field: vol.field,
             control,
             auto_range: vol.auto_range,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_updated(
         &mut self,
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
         label: &str,
         src: (&FluidVisSource, u64),
+        resp: (Option<&FluidResponseMap>, u64),
         field: FluidVisField,
         control: FluidVisControl,
     ) {
         let (source, source_rev) = src;
-        if self.source_rev == source_rev && self.field == field && self.control == control {
+        let (response, response_rev) = resp;
+        let resp_matches = !field.needs_response() || self.response_rev == response_rev;
+        if self.source_rev == source_rev && resp_matches && self.field == field && self.control == control {
             return;
         }
         let d = source.dims();
         let wanted = [d.nx.max(1) as u32, d.ny.max(1) as u32, d.nz.max(1) as u32];
-        let vol = source.extract_volume_data(field, control);
+        let vol = source.extract_volume_data_with_response(field, response, None, control);
         if self.dims != wanted {
-            *self = Self::upload(gpu, layout, label, &vol, source_rev, control);
+            *self = Self::upload(gpu, layout, label, &vol, source_rev, response_rev, control);
             return;
         }
         write_volume_textures(gpu, &self.field_tex, &self.mask_tex, &vol, wanted);
         self.source_rev = source_rev;
+        self.response_rev = response_rev;
         self.field = vol.field;
         self.control = control;
         self.auto_range = vol.auto_range;
@@ -540,25 +573,44 @@ impl FluidVisGpu {
             + self.volume_slot.as_ref().map_or(0, FluidSlotGpu::bytes_live)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_slice(
         &mut self,
         gpu: &Gpu,
         camera: &Camera,
         pane_size: [u32; 2],
         src: (&FluidVisSource, u64),
+        resp: (Option<&FluidResponseMap>, u64),
         spec: &FluidVisSpec,
         control: FluidVisControl,
     ) -> u64 {
         let (source, source_rev) = src;
+        let (response, response_rev) = resp;
         let field = spec.slice.field.to_core();
         let slot = match &mut self.slice_slot {
             Some(s) => {
-                s.ensure_updated(gpu, &self.grid_layout, "slice", (source, source_rev), field, control);
+                s.ensure_updated(
+                    gpu,
+                    &self.grid_layout,
+                    "slice",
+                    (source, source_rev),
+                    (response, response_rev),
+                    field,
+                    control,
+                );
                 s
             }
             None => {
-                let vol = source.extract_volume_data(field, control);
-                let s = FluidSlotGpu::upload(gpu, &self.grid_layout, "slice", &vol, source_rev, control);
+                let vol = source.extract_volume_data_with_response(field, response, None, control);
+                let s = FluidSlotGpu::upload(
+                    gpu,
+                    &self.grid_layout,
+                    "slice",
+                    &vol,
+                    source_rev,
+                    response_rev,
+                    control,
+                );
                 self.slice_slot = Some(s);
                 self.slice_slot.as_mut().expect("populated above")
             }
@@ -617,6 +669,8 @@ impl FluidVisGpu {
         hdr_samples: Option<u32>,
         source: &FluidVisSource,
         source_rev: u64,
+        response: Option<&FluidResponseMap>,
+        response_rev: u64,
         spec: &FluidVisSpec,
         control: FluidVisControl,
         timing: &mut FrameTiming<'_>,
@@ -624,12 +678,28 @@ impl FluidVisGpu {
         let field = spec.volume.field.to_core();
         let slot = match &mut self.volume_slot {
             Some(s) => {
-                s.ensure_updated(gpu, &self.grid_layout, "volume", (source, source_rev), field, control);
+                s.ensure_updated(
+                    gpu,
+                    &self.grid_layout,
+                    "volume",
+                    (source, source_rev),
+                    (response, response_rev),
+                    field,
+                    control,
+                );
                 s
             }
             None => {
-                let vol = source.extract_volume_data(field, control);
-                let s = FluidSlotGpu::upload(gpu, &self.grid_layout, "volume", &vol, source_rev, control);
+                let vol = source.extract_volume_data_with_response(field, response, None, control);
+                let s = FluidSlotGpu::upload(
+                    gpu,
+                    &self.grid_layout,
+                    "volume",
+                    &vol,
+                    source_rev,
+                    response_rev,
+                    control,
+                );
                 self.volume_slot = Some(s);
                 self.volume_slot.as_mut().expect("populated above")
             }
@@ -702,6 +772,8 @@ impl FluidVisGpu {
 pub(crate) struct FluidVisState {
     pub(crate) source: Option<FluidVisSource>,
     pub(crate) source_rev: u64,
+    pub(crate) response: Option<Arc<FluidResponseMap>>,
+    pub(crate) response_rev: u64,
     pub(crate) control: FluidVisControl,
     streamline_cache: Option<(StreamlineCacheKey, Vec<CachedSegment>)>,
     active_slice_targets: BTreeSet<u64>,
@@ -714,6 +786,8 @@ impl Default for FluidVisState {
         Self {
             source: None,
             source_rev: 0,
+            response: None,
+            response_rev: 0,
             control: FluidVisControl::None,
             streamline_cache: None,
             active_slice_targets: BTreeSet::new(),
@@ -733,6 +807,11 @@ impl FluidVisState {
             self.active_volume_targets.clear();
             self.gpu = None;
         }
+    }
+
+    pub(crate) fn set_response(&mut self, response: Option<Arc<FluidResponseMap>>) {
+        self.response = response;
+        self.response_rev = self.response_rev.wrapping_add(1).max(1);
     }
 
     pub(crate) fn bytes_live(&self) -> u64 {
@@ -783,7 +862,15 @@ impl FluidVisState {
             return 0;
         };
         let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
-        fg.prepare_slice(gpu, camera, pane_size, (source, self.source_rev), spec, self.control)
+        fg.prepare_slice(
+            gpu,
+            camera,
+            pane_size,
+            (source, self.source_rev),
+            (self.response.as_deref(), self.response_rev),
+            spec,
+            self.control,
+        )
     }
 
     pub(crate) fn update_target_activity(&mut self, target_id: u64, slice_on: bool, volume_on: bool) {
@@ -870,6 +957,8 @@ impl FluidVisState {
             hdr_samples,
             source,
             self.source_rev,
+            self.response.as_deref(),
+            self.response_rev,
             spec,
             self.control,
             timing,

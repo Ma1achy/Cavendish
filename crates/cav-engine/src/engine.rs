@@ -232,6 +232,9 @@ pub enum EngineFluidGrid {
     Grid32(std::sync::Arc<cav_core::fluid::FluidGridF32>),
 }
 
+/// Cached per-tower fluid response entry keyed by `(fluid_rev, spec_rev, tower_index)`.
+type FluidResponseCacheEntry = (u64, u64, usize, std::sync::Arc<cav_core::fluid::FluidResponseMap>);
+
 /// How many frequencies a spectral window is answered at.
 pub const WINDOW_POINTS: usize = 1201;
 
@@ -331,6 +334,8 @@ pub struct Engine {
     /// Optional fluid grid attached for viewer slices, volumes, and streamlines (`TASK-S8-06`).
     fluid_grid: Option<(u64, EngineFluidGrid)>,
     fluid_rev: u64,
+    /// Cached per-tower fluid gravitational response maps (`TASK-S8-03`), keyed by `(fluid_rev, spec_rev, tower_index)`.
+    fluid_response_cache: std::sync::Mutex<Option<FluidResponseCacheEntry>>,
 }
 
 /// A scene with rules, resolved (TASK-S6-14): what the read, the drawing and the bundle see.
@@ -444,6 +449,7 @@ impl Engine {
             forward_enabled: true,
             fluid_grid: None,
             fluid_rev: 0,
+            fluid_response_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -469,6 +475,81 @@ impl Engine {
     #[must_use]
     pub fn fluid_grid(&self) -> Option<(u64, &EngineFluidGrid)> {
         self.fluid_grid.as_ref().map(|(rev, g)| (*rev, g))
+    }
+
+    /// Monotonic revision of the scene specification (`spec_rev`, used to key cached fluid response maps).
+    #[must_use]
+    pub const fn spec_rev(&self) -> u64 {
+        self.spec_rev
+    }
+
+    /// Computes (or returns cached) tower gravitational [`cav_core::fluid::FluidResponseMap`] for
+    /// `tower_index` on the currently attached fluid grid (`TASK-S8-03`).
+    ///
+    /// # Errors
+    /// Returns an error if no fluid grid is attached or `tower_index` is out of range.
+    pub fn fluid_response_map(
+        &self,
+        tower_index: usize,
+    ) -> Result<std::sync::Arc<cav_core::fluid::FluidResponseMap>, String> {
+        let Some((fluid_rev, grid)) = self.fluid_grid.as_ref() else {
+            return Err("no fluid grid is attached to the engine".into());
+        };
+        let Some(tower) = self.spec.array.towers.get(tower_index) else {
+            return Err(format!(
+                "tower {} does not exist (scene has {})",
+                tower_index + 1,
+                self.spec.array.towers.len()
+            ));
+        };
+        if let Some((c_frev, c_srev, c_tower, ref cached)) =
+            *self.fluid_response_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && c_frev == *fluid_rev
+            && c_srev == self.spec_rev
+            && c_tower == tower_index
+        {
+            return Ok(std::sync::Arc::clone(cached));
+        }
+
+        let dims = match grid {
+            EngineFluidGrid::Grid64(g) => g.dims,
+            EngineFluidGrid::Grid32(g) => g.dims,
+        };
+        let instrument = self.spec.array.instrument_of(tower_index).instrument();
+        let spec = cav_core::fluid::FluidResponseSpec::new(
+            tower_index,
+            cav_core::Vec3::from_array(tower.position),
+            instrument,
+            cav_core::forward::Channel::Gradiometer,
+        )
+        .map_err(|e| e.to_string())?;
+        let map = std::sync::Arc::new(
+            cav_core::fluid::FluidResponseMap::build(dims, spec, cav_core::fluid::FluidResponseControl::None)
+                .map_err(|e| e.to_string())?,
+        );
+        *self.fluid_response_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((*fluid_rev, self.spec_rev, tower_index, std::sync::Arc::clone(&map)));
+        Ok(map)
+    }
+
+    /// Computes the signed per-cell [`cav_core::fluid::FluidContributionMap`] for `tower_index` on
+    /// the currently attached fluid grid (`TASK-S8-03`).
+    ///
+    /// # Errors
+    /// Returns an error if no fluid grid is attached or `tower_index` is out of range.
+    pub fn fluid_contribution_map(
+        &self,
+        tower_index: usize,
+    ) -> Result<cav_core::fluid::FluidContributionMap, String> {
+        let resp = self.fluid_response_map(tower_index)?;
+        let Some((_, grid)) = self.fluid_grid.as_ref() else {
+            return Err("no fluid grid is attached to the engine".into());
+        };
+        match grid {
+            EngineFluidGrid::Grid64(g) => resp.contribute_mac_grid(g, None),
+            EngineFluidGrid::Grid32(g) => resp.contribute_mac_grid(g, None),
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// Keeps the bytes of a file dropped on the window under `name` (its file name), for
@@ -3633,5 +3714,43 @@ mod tests {
         let after_overlay = engine.frame(0).unwrap().lod.unwrap();
         assert_eq!(after_overlay.overlay, cav_sim::world::lod_view::WorldOverlay::Level);
         assert!(after_overlay.handover.is_some());
+    }
+
+    #[test]
+    fn fluid_response_and_contribution_cache_and_debug_views() {
+        let mut engine = Engine::new();
+        assert!(engine.fluid_response_map(0).is_err());
+
+        let dims =
+            cav_core::fluid::FluidDims::new(4, 4, 4, 0.5, cav_core::Vec3::new(-1.0, -1.0, 0.0)).unwrap();
+        let mask = cav_core::fluid::SolidMask::sealed_box(dims);
+        let mut grid =
+            cav_core::fluid::FluidGridF64::new(dims, cav_core::fluid::FluidParams::default(), mask).unwrap();
+        grid.add_thermal_blob(cav_core::Vec3::new(0.0, 0.0, 1.0), 0.6, 5.0);
+        engine.set_fluid_grid_f64(std::sync::Arc::new(grid));
+
+        let r0 = engine.fluid_response_map(0).unwrap();
+        let r0_cached = engine.fluid_response_map(0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&r0, &r0_cached), "repeated query should hit cache");
+        let contrib = engine.fluid_contribution_map(0).unwrap();
+        assert!(contrib.total_phase_rad.abs() > 0.0);
+
+        // Out-of-range tower fails cleanly.
+        assert!(engine.fluid_response_map(99).is_err());
+
+        // Debug views toggle response and contribution slice modes.
+        engine.run_line("debug show overlay.fluid_response on").unwrap();
+        assert!(engine.view(0).overlay.fluid.slice.enabled);
+        assert_eq!(
+            engine.view(0).overlay.fluid.slice.field,
+            cav_sim::fluid_vis::FluidFieldSpec::TowerResponse
+        );
+        engine.run_line("debug show overlay.fluid_contribution on").unwrap();
+        assert_eq!(
+            engine.view(0).overlay.fluid.slice.field,
+            cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution
+        );
+        engine.run_line("debug show overlay.fluid_contribution off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.slice.enabled);
     }
 }

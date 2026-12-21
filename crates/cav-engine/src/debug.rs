@@ -69,6 +69,10 @@ pub enum ViewField {
     FluidVolume,
     /// `Overlay::fluid.streamlines.enabled`: 3D RK4 fluid streamlines (`TASK-S8-06`).
     FluidStreamlines,
+    /// `Overlay::fluid` 2D slice showing tower gravitational response weight (`TASK-S8-03`).
+    FluidResponse,
+    /// `Overlay::fluid` 2D slice showing signed cell phase contribution (`TASK-S8-03`).
+    FluidContribution,
 }
 
 impl ViewField {
@@ -86,6 +90,14 @@ impl ViewField {
             Self::FluidSlice => overlay.fluid.slice.enabled,
             Self::FluidVolume => overlay.fluid.volume.enabled,
             Self::FluidStreamlines => overlay.fluid.streamlines.enabled,
+            Self::FluidResponse => {
+                overlay.fluid.slice.enabled
+                    && overlay.fluid.slice.field == cav_sim::fluid_vis::FluidFieldSpec::TowerResponse
+            }
+            Self::FluidContribution => {
+                overlay.fluid.slice.enabled
+                    && overlay.fluid.slice.field == cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution
+            }
         }
     }
 
@@ -113,6 +125,22 @@ impl ViewField {
             Self::FluidSlice => overlay.fluid.slice.enabled = on,
             Self::FluidVolume => overlay.fluid.volume.enabled = on,
             Self::FluidStreamlines => overlay.fluid.streamlines.enabled = on,
+            Self::FluidResponse => {
+                if on {
+                    overlay.fluid.slice.enabled = true;
+                    overlay.fluid.slice.field = cav_sim::fluid_vis::FluidFieldSpec::TowerResponse;
+                } else if overlay.fluid.slice.field == cav_sim::fluid_vis::FluidFieldSpec::TowerResponse {
+                    overlay.fluid.slice.enabled = false;
+                }
+            }
+            Self::FluidContribution => {
+                if on {
+                    overlay.fluid.slice.enabled = true;
+                    overlay.fluid.slice.field = cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution;
+                } else if overlay.fluid.slice.field == cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution {
+                    overlay.fluid.slice.enabled = false;
+                }
+            }
         }
         overlay
     }

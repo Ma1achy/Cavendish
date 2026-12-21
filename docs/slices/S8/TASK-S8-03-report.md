@@ -37,3 +37,49 @@ For a uniform 3D MAC fluid grid `dims: FluidDims` ($n_x \times n_y \times n_z$, 
 | RC4 | Core WebGPU response dot-product compute pass (`fluid_response.wgsl`, `cav-render::fluid_response`) | `fluid_response.wgsl` validates under `naga` with `Capabilities::empty()`, binds `<= 4` storage buffers per shader stage, passes `wgsl_grammar`, is registered in `WGSL_MODULES` (`xtask/src/web.rs`), and compiles for `wasm32-unknown-unknown`. One-pass workgroup reduction computes per-cell `c_i` and total phase matching CPU `f32` dot product to `< 1e-5` relative and CPU `f64` `FluidResponseMap::dot_mass` to `< 1e-4` relative across grids (`16^3`, `32^3`), with all GPU resources tracked via `cav_render::tracked`. | **`WrongSignControl`** and **`OmitGeometryWeightControl`** on the GPU response compute pass fail the `< 1e-4` parity check against CPU `f64` (`> 50%` error). |
 | RC5 | Viewer, console, debug overlay & UI integration (`TowerResponse` & `PhaseContribution`) | `FluidVisField::{TowerResponse, PhaseContribution}` (`"response"`, `"contribution"`, `RdBu` diverging LUT, units `"rad/kg"` / `"rad"`), `FluidFieldSpec::{TowerResponse, PhaseContribution}`, `FluidVisSpec::tower`, `Engine` response cache + console `fluid ... tower <N>` / `fluid slice response` / `fluid slice contribution`, `ui/debug.ron` (`overlay.fluid_response`, `overlay.fluid_contribution`) + `cav::tests::mcp_face`, `ui/actions.ron`, and `cav-app::shell.rs` integrate cleanly. Disabled fluid overlays yield `0` differing pixels and `0 B` fluid-vis GPU VRAM. | `WrongColourMapControl` (`> 50` sRGB8 diff), `OmitSolidMaskControl` (solid leakage), and `IgnoreFluidToggleControl` (non-zero disabled diff) fail their respective checks. |
 | RC6 | GPU integration tests (`crates/cav-render/tests/gpu_fluid_response.rs`, GTX 1660 SUPER) | `gpu_fluid_response_dot_product_matches_cpu_and_ledger` verifies GPU `FluidResponseGpu` dot product and per-cell contributions vs CPU `f32` (`< 1e-5` rel) and `f64` (`< 1e-4` rel), per-kind `GpuLedger` / `evaluate_leak_cycles` zero-leak stability, and paired failing controls. `gpu_fluid_response_and_contribution_viewer_parity` verifies `TowerResponse` & `PhaseContribution` 2D slices and 3D volumes (`1x` and `4x` MSAA), CPU-vs-GPU slice parity (`<= 1` LSB sRGB8), solid masking, `LookSpec::data()` volume isolation, `0`-diff disabled invariant, and paired failing controls. | `WrongSignControl`, `OmitGeometryWeightControl`, `WrongColourMapControl`, and `OmitSolidMaskControl` fail their GPU assertions. |
+
+
+## 2. What was built and verified
+
+### Implementation summary
+- **Core response & contribution maps (`cav-core::fluid::response`, `crates/cav-core/src/fluid/response.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented `FluidResponseSpec`, `FluidResponseControl` (`None`, `PointSingularControl`, `OmitGeometryWeightControl`, `WrongSignControl`, `AbsoluteContributionControl`), and `FluidResponseMap` (`build`, `build_with_breaks`, `cell_mass_weight`, `cell_density_weight`, `thermal_weights_rad_k`, `mass_weights_f32`, `dot_mass_f32`, `dot_mass`, `dot_density_anomaly`, `contribute_density_anomaly`, `contribute_mac_grid`, `contribute_gravity_grid`).
+  - Implemented `FluidContributionMap`, `CellContribution`, and `ContributionSummary` (`summary`, `top_contributors`, `region_sum`, `box_sum`, `linear_combine`).
+  - Implemented `FluidFrameSeries` (implementing `forward::Source` with frame-boundary `breaks`), `TemporalResponseMap` (`build`, `flight_breaks_s`, `sum_over_frames`, `evaluate_series`), and `TemporalContributionMap`.
+  - Exposed `FluidGravityGrid::cells()` and `FluidGravityGrid::active_cell_indices()` in `crates/cav-core/src/fluid/gravity.rs` so `contribute_gravity_grid` maps sparse active gravity cells directly to grid indices.
+- **Core WebGPU response dot-product pass (`cav-render::fluid_response`, `crates/cav-render/src/fluid_response.rs`, `crates/cav-render/src/fluid_response.wgsl`, registered in `xtask/src/web.rs` `WGSL_MODULES`):**
+  - Implemented `cs_response_dot` (`@workgroup_size(256, 1, 1)`, `4` storage buffers: `weights`, `masses`, `contributions`, `partials`, `<= 8` WebGPU default) and `FluidResponseGpu` (`new`, `bytes_live`, `evaluate_masses`) with tracked allocations (`GpuMemoryKind::Other`, `Globals`, `Readback`) and paired failing control flags (`OmitGeometryWeightControl`, `WrongSignControl`, `AbsoluteContributionControl`).
+- **Viewer, console, debug overlay & UI integration (`cav-core::fluid::vis`, `cav-sim::fluid_vis`, `cav-render::fluid_vis`, `renderer.rs`, `cav-engine`, `cav-app`, `cav/tests/mcp.rs`):**
+  - Added `FluidVisField::{TowerResponse, PhaseContribution}` (`"response"`, `"contribution"`, `RdBu` diverging LUT, units `"rad/kg"` and `"rad"`), `MacGrid::extract_volume_data_with_response`, and `MacGrid::sample_slice_with_response`.
+  - Added `FluidFieldSpec::{TowerResponse, PhaseContribution}` and `FluidVisSpec::tower` in `cav-sim::fluid_vis`, wired `Renderer::set_fluid_response` / `clear_fluid_response` and `FluidSlotGpu::response_rev` in `cav-render::fluid_vis`, added cached `Engine::fluid_response_map` / `Engine::fluid_contribution_map` and `fluid tower <N>` / `fluid slice response` / `fluid slice contribution` console commands in `cav-engine`, registered `overlay.fluid_response` / `overlay.fluid_contribution` in `ui/debug.ron` and `cav::tests::mcp_face`, added `overlay-fluid-response` / `overlay-fluid-contribution` in `ui/actions.ron`, and updated `cav-app::shell::sync_fluid_overlays` + `GpuPanes::set_fluid_response`.
+- **GPU integration tests (`crates/cav-render/tests/gpu_fluid_response.rs`):**
+  - Added `gpu_fluid_response_dot_product_matches_cpu_and_ledger` and `gpu_fluid_response_and_contribution_viewer_parity` (compile-checked locally with `--no-run`; reserved for GTX 1660 SUPER execution by the coordinator).
+
+### Measured core verification results (`cav-core::fluid::tests`)
+- **RC1 — Tower gravitational response weights, far-field & symmetry (`0.109 s`):**
+  - Cell-for-cell vs direct single-cell `FluidGravityGrid` + `Reader`: `Gradiometer` `worst_cell_rel = 0.000e0`, `Lower` `worst_cell_rel = 0.000e0`, `Upper` `worst_cell_rel = 0.000e0` (strictly finite on atom-path cells; exact `x`/`y` mirror symmetry `< 1e-14`).
+  - Far-field `probe-grid` (`side = 0.5 m` at `r = 4, 8, 16 m`): `< 1%` relative error decaying monotonically; `r = 64 -> 128 m` gradiometer falloff ratio `7.8372` (`~8.0`).
+  - Paired controls `PointSingularControl` (fails on arm-path cell) and `OmitGeometryWeightControl` (`> 50%` error vs `Mass::point`) verified.
+- **RC2 — Signed cell contribution map, conservation, linearity & null checks (`0.286 s`):**
+  - Coupled thermal plume + moving-ball displaced-air grid vs direct `Reader`: `Gradiometer` (`mac_rel = 5.471e-16`, `fg_rel = 5.471e-16`, `dot_rel = 5.471e-16`), `Lower` (`mac_rel = 1.505e-16`, `fg_rel = 1.505e-16`, `dot_rel = 1.505e-16`), `Upper` (`mac_rel = 1.078e-15`, `fg_rel = 1.078e-15`, `dot_rel = 1.078e-15`).
+  - Superposition linearity `superposition_rel = 0.000e0`; hydrostatic rest exact `0.0` everywhere; antisymmetric dipole cancellation `6.582e-17` relative to `abs_sum_rad`.
+  - Paired controls `WrongSignControl`, `AbsoluteContributionControl`, and `OmitGeometryWeightControl` all fail (`> 50%` error).
+- **RC3 — Temporal response tensor & contribution summaries (`0.110 s`):**
+  - Temporal partition of unity on matching quadrature panels `pou = 3.588e-16`; 10-frame time-varying plume series vs direct `Reader::phase`: `total_rel = 2.165e-16`, `cell_sum_rel = 0.000e0`, `frame_sum_rel = 2.165e-16`.
+  - `positive_sum_rad + negative_sum_rad == total_phase_rad` (`< 1e-14`), disjoint `box_sum` / `region_sum` partition (`< 1e-14`), monotonic `top_contributors(10)`; frozen-frame control (`> 5%` error) and `WrongSignControl` (`> 1.9` rel error) fail.
+
+### Verification ledger (via `cargo-s25.ps1`)
+- **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
+- **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings).
+- **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
+- **GPU test binary compile-check (not executed locally; reserved for coordinator GTX 1660 SUPER run):** `cargo test -p cav-render --test gpu_fluid_response --no-run` — passed (exit `0`, executable built with `2` `gpu_` tests).
+- **WGSL expression grammar:** `cargo test -p cav-render --test wgsl_grammar` — `3 passed; 0 failed`.
+- **Unit & integration suites (quick, excluding `slow_` / `gpu_`):**
+  - `cav-core --lib`: `520 passed; 0 failed` (`39` skipped; `rc1`–`rc3`, `rc5`, and `validation_response_and_contribution_conservation` re-verified after final Rust edit in `0.589 s`).
+  - `cav-sim --lib`: `514 passed; 0 failed` (`46` skipped, incl. `fluid_vis_spec_round_trips_and_defaults_off`).
+  - `cav-render --lib`: `244 passed; 0 failed` (`24` skipped, incl. `fluid_response_wgsl_validates_in_core_webgpu_and_within_storage_limit`).
+  - `cav-engine --lib`: `107 passed; 0 failed` (`7` skipped, incl. `fluid_response_and_contribution_cache_and_debug_views` and `fluid_commands_toggle_slices_volume_and_streamlines`).
+  - `cav-app --test shell`: `35 passed; 0 failed` (incl. `fluid_overlays_popover_and_console_toggles_work` and `every_menu_item_is_an_action_that_runs`).
+  - `cav --test mcp`: `17 passed; 0 failed` (incl. `mcp_has_a_face_for_every_debug_row`).
+  - `xtask`: `71 passed; 0 failed; 2 filtered out`.
+- **Test floors & task status:** `xtask/floors.txt` updated off `f4941dfa` to `quick 2452` (`+7`), `gpu 257` (`+2`), `slow 97` (`+0`), `oracle 72` (`+0`); `plan/tasks.yaml` marks `TASK-S8-03` `status: done`.

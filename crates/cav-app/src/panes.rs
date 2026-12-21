@@ -65,6 +65,16 @@ pub trait PaneSurface {
     fn set_fluid_vis(&mut self, _rev: u64, _source: Option<cav_render::fluid_vis::FluidVisSource>) -> bool {
         false
     }
+
+    /// Installs (or clears) a tower gravitational response map for `TowerResponse` /
+    /// `PhaseContribution` fluid slices/volumes (`TASK-S8-03`), returning `true` when panes must redraw.
+    fn set_fluid_response(
+        &mut self,
+        _key: Option<(u64, u64, usize)>,
+        _response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+    ) -> bool {
+        false
+    }
 }
 
 /// Logical window width threshold (points) at or below which a viewport is treated as a phone
@@ -121,6 +131,7 @@ pub struct GpuPanes {
     problems: [Option<String>; cav_engine::MAX_PANES],
     last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
     last_fluid_rev: Option<u64>,
+    last_fluid_response_key: Option<(u64, u64, usize)>,
 }
 
 impl GpuPanes {
@@ -142,6 +153,7 @@ impl GpuPanes {
             problems: [const { None }; cav_engine::MAX_PANES],
             last_audio_overlay: None,
             last_fluid_rev: None,
+            last_fluid_response_key: None,
         }
     }
 
@@ -250,6 +262,22 @@ impl PaneSurface for GpuPanes {
         }
         self.last_fluid_rev = key;
         self.renderer.set_fluid_vis(source);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.generation = slot.generation.wrapping_sub(1);
+        }
+        true
+    }
+
+    fn set_fluid_response(
+        &mut self,
+        key: Option<(u64, u64, usize)>,
+        response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+    ) -> bool {
+        if self.last_fluid_response_key == key {
+            return false;
+        }
+        self.last_fluid_response_key = key;
+        self.renderer.set_fluid_response(response);
         for slot in self.slots.iter_mut().flatten() {
             slot.generation = slot.generation.wrapping_sub(1);
         }

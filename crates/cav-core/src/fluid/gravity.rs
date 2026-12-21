@@ -105,6 +105,8 @@ pub struct FluidGravityGrid {
     pub dims: FluidDims,
     /// Active non-zero cell centres (world frame, metres) and cell anomaly masses (`delta_rho * h^3`, kg).
     cells: Vec<(Vec3, f64)>,
+    /// Linear grid cell index (`dims.cell_idx(i, j, k)`) corresponding to each entry in `cells`.
+    cell_indices: Vec<usize>,
     /// Total integrated density anomaly mass `sum(delta_rho) * h^3`, kg.
     pub total_mass_kg: f64,
     /// Control arm used when building this gravity grid.
@@ -141,12 +143,14 @@ impl FluidGravityGrid {
         }
         let h3 = dims.h * dims.h * dims.h;
         let mut cells = Vec::new();
+        let mut cell_indices = Vec::new();
         let mut total_mass_kg = 0.0_f64;
 
         for k in 0..dims.nz {
             for j in 0..dims.ny {
                 for i in 0..dims.nx {
-                    let dr = density[dims.cell_idx(i, j, k)];
+                    let idx = dims.cell_idx(i, j, k);
+                    let dr = density[idx];
                     if !dr.is_finite() {
                         return Err(FluidError::InvalidParams(format!(
                             "non-finite density anomaly at cell ({i}, {j}, {k}): {dr}"
@@ -155,13 +159,14 @@ impl FluidGravityGrid {
                     let mass = dr * scale * h3;
                     if mass != 0.0 {
                         cells.push((dims.cell_centre(i, j, k), mass));
+                        cell_indices.push(idx);
                         total_mass_kg += mass;
                     }
                 }
             }
         }
 
-        Ok(Self { dims, cells, total_mass_kg, control })
+        Ok(Self { dims, cells, cell_indices, total_mass_kg, control })
     }
 
     /// Builds a [`FluidGravityGrid`] from a [`MacGrid`] and matching [`StampedField`] via
@@ -216,6 +221,18 @@ impl FluidGravityGrid {
     #[must_use]
     pub fn active_cell_count(&self) -> usize {
         self.cells.len()
+    }
+
+    /// Active non-zero cell centres (`m`) and anomaly masses (`kg`).
+    #[must_use]
+    pub fn cells(&self) -> &[(Vec3, f64)] {
+        &self.cells
+    }
+
+    /// Linear cell indices (`dims.cell_idx(i, j, k)`) matching [`Self::cells`].
+    #[must_use]
+    pub fn active_cell_indices(&self) -> &[usize] {
+        &self.cell_indices
     }
 
     /// Evaluates gravitational potential `V` (`J/kg`) at `point` using [`cube_potential`] and

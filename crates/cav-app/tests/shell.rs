@@ -2166,6 +2166,21 @@ fn fluid_overlays_popover_and_console_toggles_work() {
     assert!(rig.shell.engine.view(0).overlay.fluid.volume.enabled);
     rig.shell.run("fluid streamlines on").unwrap();
     assert!(rig.shell.engine.view(0).overlay.fluid.streamlines.enabled);
+
+    // Response & contribution slice buttons and tower selector work end-to-end.
+    rig.click_button("fluid slice response @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.slice.field,
+        cav_sim::fluid_vis::FluidFieldSpec::TowerResponse
+    );
+    rig.click_button("fluid slice contribution @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.slice.field,
+        cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution
+    );
+    rig.shell.run("fluid tower 2").unwrap();
+    assert_eq!(rig.shell.engine.view(0).overlay.fluid.tower, 1);
+
     rig.shell.run("fluid off").unwrap();
     assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
 }
