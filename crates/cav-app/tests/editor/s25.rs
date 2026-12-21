@@ -883,3 +883,148 @@ fn world_pieces_are_selectable_in_outliner_inspector_console_and_replay() {
     assert_eq!(cleared.selection, None);
     assert_ne!(rig.shell.engine.digest(), digest_selected);
 }
+
+#[test]
+fn sway_lt_picking_and_walk_collision_use_rest_geometry() {
+    use cav_app::walk::{Env, Walker, Wish};
+    use cav_sim::sway_lt::{SwayLtFixtureKind, sway_lt_scene};
+
+    let measure_app = |kind: SwayLtFixtureKind, calm: bool, seek_s: f64| {
+        let mut scene = sway_lt_scene(kind);
+        if calm {
+            scene.wind = None;
+            if let Some(w) = &mut scene.world {
+                for m in &mut w.materials {
+                    m.sway = None;
+                }
+            }
+        }
+        let mut rig = Rig::new();
+        assert!(rig.shell.apply(cav_engine::Command::load(scene)), "load sway LT scene");
+        if seek_s > 0.0 {
+            rig.shell.run(&format!("seek {seek_s}")).unwrap();
+        }
+        let (eye, heading, pitch) = match kind {
+            SwayLtFixtureKind::Tree => ([6.0, 15.0, 3.0], 0.0, 0.0),
+            SwayLtFixtureKind::Flag => ([15.0, 8.0, 6.0], 90.0, 0.0),
+        };
+        rig.shell.run(&format!("eye {} {} {} {heading} {pitch}", eye[0], eye[1], eye[2])).unwrap();
+        rig.frames(vec![vec![]; 2]);
+        assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "settle world");
+        rig.frames(vec![vec![]; 2]);
+
+        let rect = rig.shell.layout().canvases[0];
+        let centre = rect.center();
+        let pane_size = [f64::from(rect.width()), f64::from(rect.height())];
+        let pointer = [f64::from(centre.x - rect.min.x), f64::from(centre.y - rect.min.y)];
+        let direct = cav_app::tools::pick(
+            rig.shell.engine.view(0),
+            pane_size,
+            pointer,
+            &rig.shell.engine,
+            rig.shell.ground(),
+        );
+        rig.click(centre);
+        let clicked = rig.shell.world_pick;
+
+        let settings = rig.shell.camera.walk.clone();
+        let env = Env {
+            gravity: rig.shell.engine.spec().array.instrument.gravity,
+            easing: rig.shell.camera.easing,
+        };
+        let ground = rig.shell.ground();
+        let (start_eye, flying, wish) = match kind {
+            SwayLtFixtureKind::Tree => (
+                [12.0, 15.0, 1.0 + settings.eye_height],
+                false,
+                Wish { along: [settings.speed, 0.0], ..Wish::default() },
+            ),
+            SwayLtFixtureKind::Flag => {
+                ([15.0, 11.5, 5.5], true, Wish { along: [0.0, settings.speed], ..Wish::default() })
+            }
+        };
+        let mut walker = Walker { flying, ..Walker::at_eye(start_eye, &settings) };
+        for _ in 0..90 {
+            let matter =
+                cav_app::occupancy::Matter::new(&rig.shell.engine, ground, &walker.bounds(&settings));
+            walker.step(1.0 / 60.0, &wish, &matter, &settings, env);
+        }
+
+        (
+            (direct.point.map(f64::to_bits), direct.body, direct.world),
+            clicked,
+            walker.feet.map(f64::to_bits),
+            walker.velocity.map(f64::to_bits),
+        )
+    };
+
+    for kind in SwayLtFixtureKind::ALL {
+        let calm = measure_app(kind, true, 0.0);
+        assert!(calm.0.2.is_some(), "{kind:?}: app pick must hit world rest geometry");
+        assert!(calm.1.is_some(), "{kind:?}: viewport click must pick world rest cell");
+        for &t_s in &[0.5, 2.35] {
+            let gust = measure_app(kind, false, t_s);
+            assert_eq!(
+                gust, calm,
+                "{kind:?} at t={t_s}: cav-app pick / walk collision differed from calm rest geometry"
+            );
+        }
+    }
+
+    // Also verify static rigid `flagpole` (`BodySpec` 0) rest picking & walk collision on `Flag`.
+    let pole_query = |calm: bool, seek_s: f64| {
+        let mut scene = sway_lt_scene(SwayLtFixtureKind::Flag);
+        if calm {
+            scene.wind = None;
+            if let Some(w) = &mut scene.world {
+                for m in &mut w.materials {
+                    m.sway = None;
+                }
+            }
+        }
+        let mut rig = Rig::new();
+        assert!(rig.shell.apply(cav_engine::Command::load(scene)), "load flag scene");
+        if seek_s > 0.0 {
+            rig.shell.run(&format!("seek {seek_s}")).unwrap();
+        }
+        rig.shell.run("eye 11.85 8.0 3.0 90 0").unwrap();
+        rig.frames(vec![vec![]; 2]);
+        assert!(rig.shell.engine.settle_world(std::time::Duration::from_secs(120)), "settle flag");
+        rig.frames(vec![vec![]; 2]);
+        let rect = rig.shell.layout().canvases[0];
+        let centre = rect.center();
+        let pane_size = [f64::from(rect.width()), f64::from(rect.height())];
+        let pointer = [f64::from(centre.x - rect.min.x), f64::from(centre.y - rect.min.y)];
+        let pole_pick = cav_app::tools::pick(
+            rig.shell.engine.view(0),
+            pane_size,
+            pointer,
+            &rig.shell.engine,
+            rig.shell.ground(),
+        );
+        let settings = rig.shell.camera.walk.clone();
+        let env = Env {
+            gravity: rig.shell.engine.spec().array.instrument.gravity,
+            easing: rig.shell.camera.easing,
+        };
+        let ground = rig.shell.ground();
+        let mut walker =
+            Walker { flying: false, ..Walker::at_eye([11.85, 11.5, 1.0 + settings.eye_height], &settings) };
+        let wish = Wish { along: [0.0, settings.speed], ..Wish::default() };
+        for _ in 0..90 {
+            let matter =
+                cav_app::occupancy::Matter::new(&rig.shell.engine, ground, &walker.bounds(&settings));
+            walker.step(1.0 / 60.0, &wish, &matter, &settings, env);
+        }
+        (
+            (pole_pick.point.map(f64::to_bits), pole_pick.body, pole_pick.world),
+            walker.feet.map(f64::to_bits),
+            walker.velocity.map(f64::to_bits),
+        )
+    };
+    let pole_calm = pole_query(true, 0.0);
+    assert_eq!(pole_calm.0.1, Some(0), "Flag pole probe must hit static flagpole BodySpec 0");
+    for &t_s in &[0.5, 2.35] {
+        assert_eq!(pole_query(false, t_s), pole_calm, "Flagpole pick/walk changed at t={t_s}");
+    }
+}

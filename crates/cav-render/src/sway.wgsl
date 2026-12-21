@@ -47,6 +47,15 @@ fn sway_flutter_fade(dist_m: f32, level: u32, fade_dist_m: f32) -> f32 {
     return 1.0 - smoothstep(fade_dist_m * 0.65, fade_dist_m, dist_m);
 }
 
+// Optional LevelDependentSwayControl failing control (`TASK-S25-65`, `w.band.w > 0.5`):
+// scales displacement by `1 + level` on coarse LOD bricks (`level > 0u`) so LOD swaps pop.
+fn sway_apply_level_control(disp: vec3<f32>, level: u32) -> vec3<f32> {
+    if (w.band.w > 0.5) && (level > 0u) {
+        return disp * (1.0 + f32(level));
+    }
+    return disp;
+}
+
 // Pure rest-position + time displacement vector in metres (`world_render` twin of `sway::sway_displace`).
 // All displacement depends strictly on continuous unquantised rest position `pos_rel`, `mode`
 // (`SwayKind`), canonicalised `sway_rules`, and the per-corner rigid-attachment pin mask in bits
@@ -118,7 +127,7 @@ fn world_sway_displace(
                 sway_smooth_wave(t * (r1.z * 0.89) + pz * 0.31),
             ) * f_scale;
         }
-        return vec3<f32>(bend_xy.x, bend_xy.y, 0.0) + flutter;
+        return sway_apply_level_control(vec3<f32>(bend_xy.x, bend_xy.y, 0.0) + flutter, level);
     }
 
     if mode == 2u {
@@ -128,7 +137,7 @@ fn world_sway_displace(
         let lean = (0.45 + 0.55 * ripple) * r0.y * u_norm * gust * bend;
         let horiz = d_hat * lean + e_v * (0.15 * lean * sway_smooth_wave(t * r1.z + cross_p * 0.7 + along * 0.23));
         let drop_z = -0.5 * dot(horiz, horiz) / max(r0.w, 0.5);
-        return vec3<f32>(horiz.x, horiz.y, drop_z);
+        return sway_apply_level_control(vec3<f32>(horiz.x, horiz.y, drop_z), level);
     }
 
     if mode == 3u {
@@ -138,11 +147,11 @@ fn world_sway_displace(
         let billow = r0.w * 0.45 * (u_norm * u_norm) * (0.75 + 0.25 * cos(phase * 0.5 - t * r0.z * 0.7));
         let edge_flutter = sin(phase * 3.5 - t * r1.z * max(speed, 1.0)) * r1.y;
         let lat = (travel * r0.y + edge_flutter) * (0.2 + 0.8 * u_norm) * gust;
-        return vec3<f32>(
+        return sway_apply_level_control(vec3<f32>(
             d_hat.x * billow + e_v.x * lat,
             d_hat.y * billow + e_v.y * lat,
             0.25 * lat,
-        ) * pin;
+        ) * pin, level);
     }
 
     if mode == 4u {
@@ -151,7 +160,7 @@ fn world_sway_displace(
         let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
         let flutter = sin(t * r1.z + along * 0.6 + cross_p * 0.6 + p_w.z * 0.4) * r1.y;
         let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * 0.25 * u_norm * u_norm);
-        return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * env;
+        return sway_apply_level_control(vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * env, level);
     }
 
     if mode == 5u {
@@ -159,7 +168,7 @@ fn world_sway_displace(
         let sway = sway_smooth_wave(t * r0.z + along * 0.05 + cross_p * 0.07);
         let flutter = sin(t * r1.z + along * 0.2 + cross_p * 0.13 + p_w.z * 0.35) * r1.y;
         let horiz = e_v * (sway * r0.y + flutter) * u_norm * gust + d_hat * (r0.w * 0.25 * u_norm * u_norm);
-        return vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * pin;
+        return sway_apply_level_control(vec3<f32>(horiz.x, horiz.y, -0.15 * abs(sway) * r0.y * u_norm) * pin, level);
     }
 
     return vec3<f32>(0.0);
