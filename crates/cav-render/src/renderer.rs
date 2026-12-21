@@ -1790,16 +1790,21 @@ impl Renderer {
                 .unwrap_or_else(|| {
                     crate::sway::SwayRule::from_spec(&cav_sim::materials::SwayRuleSpec::oak_foliage())
                 });
-            let max_world_inflate = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
-                m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_amplitude_m())
-            });
-            let wind_state = crate::sway::WindFrameState::resolve(
+            let mut wind_state = crate::sway::WindFrameState::resolve(
                 frame.scene,
                 frame.time,
                 camera.origin,
                 resolved_look.visual_sway,
-                max_world_inflate,
+                0.0,
             );
+            if wind_state.wind0[0] >= 0.5 {
+                wind_state.wind2[3] = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
+                    m.max(
+                        crate::sway::SwayRule { row0: pair[0], row1: pair[1] }
+                            .max_displacement_m(wind_state.wind0[2], wind_state.wind0[3]),
+                    )
+                });
+            }
             world.set_visual_sway(wind_state, sway_rules);
             let rain_ctrl = *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let wetness = resolved_look.weather.map_or(0.0, |w| w.ground_wetness as f32);

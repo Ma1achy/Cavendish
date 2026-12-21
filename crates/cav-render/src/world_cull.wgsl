@@ -28,7 +28,7 @@ struct Cull {
     prev_hiz: vec4<u32>,
     // x: curr_hiz_width; y: curr_hiz_height; z: curr_hiz_max_mip; w: HIZ_FLAG_* bitmask.
     curr_hiz: vec4<u32>,
-    // x: prev_near; y: curr_near; z: screen_pad_px; w: unused.
+    // x: prev_near; y: curr_near; z: screen_pad_px; w: visual sway inflate (m).
     hiz_params: vec4<f32>,
 };
 
@@ -195,12 +195,12 @@ fn hiz_box_occluded(
 
 fn slot_cull_pad(i: u32, slot: Slot) -> f32 {
     // Coarse smooth surfaces (`level >= 1`) can protrude up to `0.5 * cell` at `m = 0` and morph up to
-    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`);
-    // all `QuadArena` draws (`i < cull.counts.z`, both `L0` chunks and fallback `level >= 1` bricks) carry
-    // visual-sway `inflate` metres in `slot.hi_pad.w`, whereas `SurfaceArena` stores `vert_base` bits there.
+    // `sqrt(12) ≈ 3.464 * cell` (`MAX_PARENT_DIST_SQ`) to their parent vertex (`0.5 + 3.464 = 3.964 < 4.0`).
+    // `QuadArena` draws (`i < cull.counts.z`) carry visual-sway `inflate` in `slot.hi_pad.w`, while
+    // `SurfaceArena` draws (`i >= cull.counts.z`) store `vert_base` bits there and read `cull.hiz_params.w`.
     let margin = select(0.0, 4.0 * slot.lo_cell.w, slot.info.x > 0u);
-    let sway_pad = select(0.0, slot.hi_pad.w, i < cull.counts.z);
-    return max(margin, sway_pad);
+    let sway_pad = select(cull.hiz_params.w, max(slot.hi_pad.w, cull.hiz_params.w), i < cull.counts.z);
+    return margin + sway_pad;
 }
 
 @compute @workgroup_size(64)

@@ -203,10 +203,43 @@ impl SwayRule {
         SwayKind::from_u8(tag).unwrap_or(SwayKind::None)
     }
 
-    /// Maximum horizontal/vertical displacement magnitude of this rule, metres.
+    /// Worst-case horizontal/vertical/3D displacement magnitude of this rule across any valid wind
+    /// speed and gust factor, metres (used for static frustum/Hi-Z culling inflation bounds).
     #[must_use]
     pub fn max_amplitude_m(self) -> f32 {
-        if self.kind() == SwayKind::None { 0.0 } else { self.row0[1].abs() + self.row1[1].abs() }
+        self.max_displacement_m(24.0, 2.0)
+    }
+
+    /// Strict upper bound on `‖u(x_0, t)‖_2` for this rule under active frame wind `speed_mps` and
+    /// `gust`, matching every mode in [`sway_displace`].
+    #[must_use]
+    pub fn max_displacement_m(self, speed_mps: f32, gust: f32) -> f32 {
+        let u_norm = (speed_mps / 12.0).clamp(0.0, 2.0);
+        let g = gust.abs();
+        let a = self.row0[1].abs();
+        let f = self.row1[1].abs();
+        let s_or_h = self.row0[3].abs();
+        match self.kind() {
+            SwayKind::None => 0.0,
+            SwayKind::Foliage => (a + 3.0_f32.sqrt() * f) * (0.25 + 0.75 * u_norm) * g,
+            SwayKind::Grass => {
+                let lean = a * u_norm * g;
+                let horiz_sq = lean * lean * (1.0 + 0.15 * 0.15);
+                let drop = 0.5 * horiz_sq / self.row0[3].max(0.5);
+                (horiz_sq + drop * drop).sqrt()
+            }
+            SwayKind::ClothSail => {
+                let billow = s_or_h * 0.45 * u_norm * u_norm;
+                let lat = (a + f) * (0.2 + 0.8 * u_norm) * g;
+                (billow * billow + 1.0625 * lat * lat).sqrt()
+            }
+            SwayKind::RopeCable | SwayKind::RopeHanging => {
+                let lat = (a + f) * u_norm * g;
+                let along = s_or_h * 0.25 * u_norm * u_norm;
+                let vert = 0.15 * a * u_norm;
+                ((lat + along) * (lat + along) + vert * vert).sqrt()
+            }
+        }
     }
 }
 
@@ -454,6 +487,18 @@ pub fn sway_displace(
     }
 }
 
+/// Applies the `TASK-S25-65` `LevelDependentSwayControl` (`(1 + level) * u(x_0, t)` when enabled
+/// and `level > 0`), matching `sway_apply_level_control` in `sway.wgsl`.
+#[must_use]
+pub fn sway_apply_level_control(disp: [f32; 3], level: u32, level_dependent_control: bool) -> [f32; 3] {
+    if level_dependent_control && level > 0 {
+        let scale = 1.0 + level as f32;
+        [disp[0] * scale, disp[1] * scale, disp[2] * scale]
+    } else {
+        disp
+    }
+}
+
 /// First-mode cantilever bend field (`visible.py` D2 reference):
 /// `u_x(z) = amplitude_m * (1.5 * ξ² - 0.5 * ξ³)`, `ξ = clamp((z - pivot_z) / height_m, 0, 1)`.
 #[must_use]
@@ -516,5 +561,78 @@ pub fn lipschitz_swap_multiplier(
             lip = lip.max(du_len / dist);
         }
     }
+    (lip, 1.0 + lip)
+}
+
+/// Analytic spectral-norm upper bound `L = sup ‖∇_{x_0} u(x_0, t)‖_2` on the spatial Jacobian of
+/// [`sway_displace`] for `rule` under `wind` at camera distances `>= min_dist_m` (when `pin = 1.0`,
+/// `TASK-S25-65`, `sway.md` §4.6). Returns `(L, 1 + L)`.
+///
+/// At LOD swap distances `min_dist_m >= rule.row1[3]` (`fade_distance_m`), foliage flutter is
+/// strictly `0.0` so `L` reflects only the smooth modal bend.
+#[must_use]
+pub fn sway_lipschitz_bound(rule: SwayRule, wind: &WindFrameState, min_dist_m: f32) -> (f32, f32) {
+    if wind.wind0[0] < 0.5 || rule.kind() == SwayKind::None {
+        return (0.0, 1.0);
+    }
+    let speed = wind.wind0[2];
+    let gust = wind.wind0[3].abs();
+    let default_h = wind.wind2[2].max(1.0);
+    let u_norm = (speed / 12.0).clamp(0.0, 2.0);
+    let r0 = rule.row0;
+    let r1 = rule.row1;
+
+    let lip = match rule.kind() {
+        SwayKind::None => 0.0,
+        SwayKind::Foliage => {
+            let h_scale = (if r0[3] > 0.0 { r0[3] } else { default_h }).max(1.0);
+            let a_bend = r0[1].abs() * (0.25 + 0.75 * u_norm) * gust;
+            let d_along = a_bend * 0.35 * r1[0].abs();
+            let d_z = a_bend * (1.5 / h_scale);
+            let mut l_bend = (d_along * d_along + d_z * d_z).sqrt();
+            let fade_dist = r1[3];
+            if min_dist_m < fade_dist && fade_dist > 0.0 && r1[1] > 0.0 {
+                let fade = flutter_fade(min_dist_m.max(0.0), 0, fade_dist);
+                let f_scale = r1[1].abs() * fade * (0.25 + 0.75 * u_norm) * gust;
+                let dfade = 1.5 / (0.35 * fade_dist);
+                let gx = (1.73_f32 * 1.73 + 0.91 * 0.91 + 1.37 * 1.37).sqrt() * 0.25 * 6.0;
+                let gy = (0.83_f32 * 0.83 + 1.97 * 1.97 + 1.13 * 1.13).sqrt() * 0.25 * 6.0;
+                let gz = (1.41_f32 * 1.41 + 1.29 * 1.29 + 2.11 * 2.11).sqrt() * 0.31 * 6.0;
+                let l_flut = (gx * gx + gy * gy + gz * gz).sqrt() * f_scale
+                    + 3.0_f32.sqrt() * r1[1].abs() * (0.25 + 0.75 * u_norm) * gust * dfade;
+                l_bend += l_flut;
+            }
+            l_bend
+        }
+        SwayKind::Grass => {
+            let amp = r0[1].abs() * u_norm * gust;
+            let g_rip = ((0.159_154_94 * r1[0]).powi(2) + 0.11_f32.powi(2) + 0.05_f32.powi(2)).sqrt();
+            let d_lean = 0.55 * amp * 6.0 * g_rip;
+            let g_cross = (0.7_f32.powi(2) + 0.23_f32.powi(2)).sqrt();
+            let d_cross = 0.15 * amp * 6.0 * g_cross;
+            let d_horiz = (d_lean.powi(2) + (0.15 * d_lean + d_cross).powi(2)).sqrt();
+            let h_max = amp * 1.012;
+            let d_drop = h_max * d_horiz / r0[3].max(0.5);
+            (d_horiz * d_horiz + d_drop * d_drop).sqrt()
+        }
+        SwayKind::ClothSail => {
+            let grad_phase = (r1[0] * r1[0] + 0.35 * 0.35 + 0.25 * 0.25).sqrt();
+            let d_billow = r0[3].abs() * 0.45 * (u_norm * u_norm) * 0.25 * 0.5;
+            let d_lat = (r0[1].abs() + 3.5 * r1[1].abs()) * (0.2 + 0.8 * u_norm) * gust;
+            let du_dphase = (d_billow * d_billow + 1.0625 * d_lat * d_lat).sqrt();
+            grad_phase * du_dphase
+        }
+        SwayKind::RopeCable | SwayKind::RopeHanging => {
+            let grad_sway = (0.05_f32 * 0.05 + 0.07 * 0.07).sqrt() * 6.0;
+            let grad_flut = if rule.kind() == SwayKind::RopeCable {
+                (0.6_f32 * 0.6 + 0.6 * 0.6 + 0.4 * 0.4).sqrt()
+            } else {
+                (0.2_f32 * 0.2 + 0.13 * 0.13 + 0.35 * 0.35).sqrt()
+            };
+            let d_lat = (r0[1].abs() * grad_sway + r1[1].abs() * grad_flut) * u_norm * gust;
+            let d_sag = 0.15 * grad_sway * r0[1].abs() * u_norm;
+            (d_lat * d_lat + d_sag * d_sag).sqrt()
+        }
+    };
     (lip, 1.0 + lip)
 }
