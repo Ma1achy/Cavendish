@@ -2111,6 +2111,13 @@ impl Renderer {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_pending_auto_light()
     }
 
+    /// Total number of clipmap cells still pending fill across all levels of the automatic light
+    /// volume (`0` when settled or unallocated).
+    #[must_use]
+    pub fn pending_light_volume_cells(&self) -> u64 {
+        self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending_auto_light_cells()
+    }
+
     /// Whether the world's chunk meshes are made off the frame, natively
     /// ([`crate::world::WorldGpu::set_background`], TASK-S25-10): on in the application's window
     /// and the flythrough bench; off by default, so that a test's frames are the same on every

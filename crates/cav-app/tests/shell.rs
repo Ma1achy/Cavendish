@@ -2056,3 +2056,93 @@ fn s31_11_quality_ladder_badges_over_budget_control_output_mode_and_overlays() {
     );
     assert!(!cleared_frame.has_listener && cleared_frame.rays.is_empty() && cleared_frame.probes.is_empty());
 }
+
+#[test]
+fn s31_12_sonification_toggle_badges_and_journal_isolation() {
+    use cav_audio::{AudificationConfig, Audifier, AudioQuality};
+
+    let mut rig = Rig::new([1280, 720]);
+    rig.shell.run("load point").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+    let baseline_journal_len = rig.shell.engine.journal().len();
+
+    assert!(!rig.shell.audio.is_sonification_active());
+    assert_eq!(rig.shell.audio.sonification_badge(), None);
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+    assert!(rig.shell.layout().status_part("sonification").is_none());
+    let off_frames = rig.shell.audio.sonification_bus_mut().render_offline(512).unwrap();
+    assert!(off_frames.iter().all(|f| f.left == 0.0 && f.right == 0.0));
+
+    // Enable sonification before attaching readings: badge must NOT falsely claim time-compression.
+    let out_on = rig.shell.run("audio sonify on").unwrap();
+    assert!(out_on.contains("sonification"), "{out_on}");
+    assert!(!out_on.contains("time-compressed"), "no readings attached yet: {out_on}");
+    rig.frames(vec![vec![]]);
+    assert_eq!(rig.shell.audio.quality(), AudioQuality::Off);
+    assert!(rig.shell.audio.is_sonification_active());
+    let badge_no_aud = rig.shell.audio.sonification_badge().expect("active sonification badge");
+    assert_eq!(badge_no_aud, "sonification (earcons, not physical)");
+    assert!(cav_app::header::warnings(&rig.shell, 0).iter().any(|n| n == &badge_no_aud));
+    assert_eq!(rig.shell.layout().status_part("sonification"), Some(badge_no_aud.as_str()));
+    assert!(rig.shell.layout().status_part("audio").is_none());
+
+    // Attach an audifier reading series: badge now truthfully reports `time-compressed ×1000`
+    // and compact painted chrome preserves `×400` and `not phys` without truncating them away.
+    let readings: Vec<f64> = (0..400).map(|k| cav_core::trig::sin_turns(0.2 * (k as f64) / 0.5)).collect();
+    let aud = Audifier::try_new(
+        &readings,
+        AudificationConfig {
+            reading_sample_rate_hz: 0.5,
+            compression: 1_000.0,
+            ..AudificationConfig::default()
+        },
+    )
+    .unwrap();
+    rig.shell.audio.set_audifier(Some(aud));
+    let out_spd = rig.shell.run("audio sonify speed 400").unwrap();
+    assert!(out_spd.contains("×400") && out_spd.contains("time-compressed"), "{out_spd}");
+    rig.frames(vec![vec![]]);
+    let full_badge = rig.shell.layout().status_part("sonification").expect("sonification status part");
+    assert!(
+        full_badge.contains("time-compressed ×400") && full_badge.contains("not physical"),
+        "{full_badge}"
+    );
+    let painted_sonify = rig
+        .shell
+        .layout()
+        .chrome
+        .iter()
+        .filter(|(k, _)| *k == "status")
+        .map(|(_, v)| v.as_str())
+        .find(|v| v.contains("sonify"))
+        .expect("painted sonification status text");
+    assert!(painted_sonify.contains("×400") && painted_sonify.contains("not phys"), "{painted_sonify}");
+
+    // Invalid `audio sonify speed -1` must log an error and open console instead of skipping via `?`.
+    rig.shell.console_open = false;
+    assert!(rig.shell.run("audio sonify speed -1").is_err());
+    assert!(rig.shell.console_open, "failed audio sonify command must open console and log error");
+
+    rig.shell.run("audio sonify audification off").unwrap();
+    rig.frames(vec![vec![]]);
+    assert_eq!(rig.shell.layout().status_part("sonification"), Some("sonification (earcons, not physical)"));
+    rig.shell.run("audio sonify earcon shot").unwrap();
+    assert!(rig.shell.audio.sonification_bus().earcons().event_count() >= 1);
+
+    // Turning world audio on surfaces both badges side-by-side without conflict.
+    rig.shell.run("audio panning").unwrap();
+    rig.frames(vec![vec![]]);
+    assert!(rig.shell.layout().status_part("audio").is_some());
+    assert!(rig.shell.layout().status_part("sonification").is_some());
+
+    // Turning both off clears all badges without mutating Engine::journal.
+    rig.shell.run("audio sonify off").unwrap();
+    rig.shell.run("audio off").unwrap();
+    rig.frames(vec![vec![]]);
+    assert!(!rig.shell.audio.is_sonification_active());
+    assert_eq!(rig.shell.audio.sonification_badge(), None);
+    assert!(cav_app::header::warnings(&rig.shell, 0).is_empty());
+    assert!(rig.shell.layout().status_part("sonification").is_none());
+    assert!(rig.shell.layout().status_part("audio").is_none());
+    assert_eq!(rig.shell.engine.journal().len(), baseline_journal_len);
+}

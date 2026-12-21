@@ -9,12 +9,13 @@
 use cav_core::maths::{Pose, Quat, Vec3};
 
 use crate::{
-    AmbisonicOrder, AudioError, AudioEvent, AudioRenderer, BLOCKS_PER_TICK, BandFilterKind, BinauralParams,
-    BinauralSpatialiser, CONTROL_TICK_SAMPLES, ControlTick, DelayKind, DiffractionParams, Directivity,
-    EAR_BANDS, EchoTapParams, GainLaw, Generator, HrtfInterpolation, INFRA_BANDS, MAX_DELAY_SAMPLES,
-    MAX_ECHO_TAPS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, QualityRung, RenderConfig, ReverbParams,
-    SAMPLE_RATE_HZ, SoundSource, SourceAttachment, SourceId, SourceParams, StereoFrame, TickSnapshot,
-    TonePartial,
+    AmbisonicOrder, AudificationConfig, AudificationInterpolation, Audifier, AudioError, AudioEvent,
+    AudioRenderer, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
+    CONTROL_TICK_SAMPLES, ControlTick, DelayKind, DiffractionParams, Directivity, EAR_BANDS, EarconKind,
+    EchoTapParams, GainLaw, Generator, HrtfInterpolation, INFRA_BANDS, MAX_AUDIFICATION_READINGS,
+    MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, QualityRung, RenderConfig,
+    ReverbParams, SAMPLE_RATE_HZ, SonificationBus, SonificationSettings, SoundSource, SourceAttachment,
+    SourceId, SourceParams, StereoFrame, TickSnapshot, TonePartial,
 };
 
 /// 4-byte wire magic (`"CAVA"`).
@@ -40,6 +41,9 @@ const TAG_SNAPSHOT: u8 = 2;
 const TAG_SET_MASTER_GAIN: u8 = 3;
 const TAG_STOP: u8 = 4;
 const TAG_STATUS: u8 = 5;
+const TAG_SET_SONIFICATION: u8 = 6;
+const TAG_TRIGGER_EARCON_NOW: u8 = 7;
+const TAG_SET_AUDIFIER: u8 = 8;
 
 /// Control-plane -> audio-plane message transferred via `postMessage` without shared memory.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +71,19 @@ pub enum AudioWireMessage {
     SetMasterGain(f64),
     /// Stops playback and drops the active [`AudioRenderer`] inside the worklet.
     Stop,
+    /// Updates non-physical [`SonificationSettings`] on the worklet's dedicated [`SonificationBus`].
+    SetSonification(SonificationSettings),
+    /// Triggers one discrete [`EarconKind`] cue immediately at the worklet's live cursor.
+    TriggerEarconNow {
+        /// Earcon category.
+        kind: EarconKind,
+        /// Linear peak gain in `[0.0, 1.0]`.
+        gain: f64,
+        /// Equal-power stereo pan in `[-1.0, 1.0]`.
+        pan: f64,
+    },
+    /// Installs or clears an [`Audifier`] reading buffer on the worklet's [`SonificationBus`].
+    SetAudifier(Option<Box<Audifier>>),
 }
 
 /// Audio-plane -> control-plane progress report posted from the `AudioWorklet` over `MessagePort`.
@@ -87,9 +104,12 @@ pub struct AudioWireStatus {
 pub struct WorkletAudioEngine {
     sample_rate_hz: u32,
     renderer: Option<AudioRenderer>,
+    sonify_bus: SonificationBus,
     active_epoch: u64,
     master_gain: f64,
     played_samples: u64,
+    world_scratch: Vec<StereoFrame>,
+    sonify_scratch: Vec<StereoFrame>,
     scratch: Vec<StereoFrame>,
     last_reported_epoch: u64,
     last_reported_tick_bucket: u64,
@@ -102,15 +122,16 @@ impl WorkletAudioEngine {
     /// # Errors
     /// Returns [`AudioError::InvalidSampleRate`] if `sample_rate_hz == 0`.
     pub fn try_new(sample_rate_hz: u32) -> Result<Self, AudioError> {
-        if sample_rate_hz == 0 {
-            return Err(AudioError::InvalidSampleRate { sample_rate_hz });
-        }
+        let sonify_bus = SonificationBus::try_new_preallocated(sample_rate_hz)?;
         Ok(Self {
             sample_rate_hz,
             renderer: None,
+            sonify_bus,
             active_epoch: 0,
             master_gain: 1.0,
             played_samples: 0,
+            world_scratch: vec![StereoFrame::ZERO; 4_096],
+            sonify_scratch: vec![StereoFrame::ZERO; 4_096],
             scratch: vec![StereoFrame::ZERO; 4_096],
             last_reported_epoch: 0,
             last_reported_tick_bucket: 0,
@@ -202,6 +223,14 @@ impl WorkletAudioEngine {
                 self.last_reported_late_ticks = 0;
                 Ok(())
             }
+            AudioWireMessage::SetSonification(settings) => self.sonify_bus.apply_settings(settings),
+            AudioWireMessage::TriggerEarconNow { kind, gain, pan } => {
+                self.sonify_bus.trigger_earcon_now(kind, gain, pan)
+            }
+            AudioWireMessage::SetAudifier(audifier) => {
+                self.sonify_bus.set_audifier(audifier.map(|b| *b));
+                Ok(())
+            }
         }
     }
 
@@ -210,13 +239,24 @@ impl WorkletAudioEngine {
     pub fn pull_frames(&mut self, frame_count: usize) -> (&[StereoFrame], f64) {
         if frame_count > self.scratch.len() {
             self.scratch.resize(frame_count, StereoFrame::ZERO);
+            self.world_scratch.resize(frame_count, StereoFrame::ZERO);
+            self.sonify_scratch.resize(frame_count, StereoFrame::ZERO);
         }
-        let buf = &mut self.scratch[..frame_count];
+        let world_buf = &mut self.world_scratch[..frame_count];
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.render_callback(buf);
+            renderer.render_callback(world_buf);
             self.played_samples = self.played_samples.saturating_add(frame_count as u64);
         } else {
-            buf.fill(StereoFrame::ZERO);
+            world_buf.fill(StereoFrame::ZERO);
+        }
+        let buf = &mut self.scratch[..frame_count];
+        if self.sonify_bus.is_active() {
+            let sonify_buf = &mut self.sonify_scratch[..frame_count];
+            self.sonify_bus.render_callback(sonify_buf);
+            self.sonify_bus.prune_completed_earcons();
+            SonificationBus::mix_with_world_for_dac(world_buf, sonify_buf, buf);
+        } else {
+            buf.copy_from_slice(world_buf);
         }
         (buf, self.master_gain)
     }
@@ -233,7 +273,7 @@ impl WorkletAudioEngine {
             Some(r) => left.len().min(r.len()),
             None => left.len(),
         };
-        if self.renderer.is_none() || frame_count == 0 {
+        if (self.renderer.is_none() && !self.sonify_bus.is_active()) || frame_count == 0 {
             left.fill(0.0);
             if let Some(r) = right {
                 r.fill(0.0);
@@ -242,12 +282,26 @@ impl WorkletAudioEngine {
         }
         if frame_count > self.scratch.len() {
             self.scratch.resize(frame_count, StereoFrame::ZERO);
+            self.world_scratch.resize(frame_count, StereoFrame::ZERO);
+            self.sonify_scratch.resize(frame_count, StereoFrame::ZERO);
         }
         let gain = self.master_gain;
-        let renderer = self.renderer.as_mut()?;
+        let world_buf = &mut self.world_scratch[..frame_count];
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.render_callback(world_buf);
+            self.played_samples = self.played_samples.saturating_add(frame_count as u64);
+        } else {
+            world_buf.fill(StereoFrame::ZERO);
+        }
         let buf = &mut self.scratch[..frame_count];
-        renderer.render_callback(buf);
-        self.played_samples = self.played_samples.saturating_add(frame_count as u64);
+        if self.sonify_bus.is_active() {
+            let sonify_buf = &mut self.sonify_scratch[..frame_count];
+            self.sonify_bus.render_callback(sonify_buf);
+            self.sonify_bus.prune_completed_earcons();
+            SonificationBus::mix_with_world_for_dac(world_buf, sonify_buf, buf);
+        } else {
+            buf.copy_from_slice(world_buf);
+        }
 
         match right {
             Some(r_out) => {
@@ -293,6 +347,12 @@ impl WorkletAudioEngine {
     #[must_use]
     pub const fn renderer(&self) -> Option<&AudioRenderer> {
         self.renderer.as_ref()
+    }
+
+    /// Borrowed reference to the dedicated [`SonificationBus`].
+    #[must_use]
+    pub const fn sonification_bus(&self) -> &SonificationBus {
+        &self.sonify_bus
     }
 }
 
@@ -372,6 +432,60 @@ pub fn encode_message(msg: &AudioWireMessage) -> Result<Vec<u8>, AudioError> {
         }
         AudioWireMessage::Stop => {
             out.push(TAG_STOP);
+        }
+        AudioWireMessage::SetSonification(s) => {
+            out.push(TAG_SET_SONIFICATION);
+            out.push(u8::from(s.enabled));
+            out.push(u8::from(s.audification_enabled));
+            out.push(u8::from(s.earcons_enabled));
+            push_f64(&mut out, s.compression);
+            push_f64(&mut out, s.gain);
+            push_f64(&mut out, s.pan);
+        }
+        AudioWireMessage::TriggerEarconNow { kind, gain, pan } => {
+            out.push(TAG_TRIGGER_EARCON_NOW);
+            out.push(match kind {
+                EarconKind::ShotTick => 0,
+                EarconKind::LockAcquired => 1,
+                EarconKind::ThresholdCrossing => 2,
+                EarconKind::Warning => 3,
+                EarconKind::ReadingUpdate => 4,
+            });
+            push_f64(&mut out, *gain);
+            push_f64(&mut out, *pan);
+        }
+        AudioWireMessage::SetAudifier(audifier) => {
+            out.push(TAG_SET_AUDIFIER);
+            match audifier {
+                None => out.push(0),
+                Some(aud) => {
+                    let samples = aud.prepared_samples();
+                    if samples.len() > MAX_AUDIFICATION_READINGS {
+                        return Err(AudioError::SampleTableTooLong {
+                            len: samples.len(),
+                            max_len: MAX_AUDIFICATION_READINGS,
+                        });
+                    }
+                    out.push(1);
+                    let cfg = aud.config();
+                    push_f64(&mut out, cfg.reading_sample_rate_hz);
+                    push_u32(&mut out, cfg.audio_sample_rate_hz);
+                    push_f64(&mut out, cfg.compression);
+                    out.push(u8::from(cfg.remove_dc));
+                    out.push(u8::from(cfg.normalise_peak));
+                    push_f64(&mut out, cfg.gain);
+                    push_u64(&mut out, cfg.edge_ramp_samples as u64);
+                    out.push(match cfg.interpolation {
+                        AudificationInterpolation::Cubic => 0,
+                        AudificationInterpolation::Sinc16 => 1,
+                    });
+                    out.push(u8::from(cfg.looping));
+                    push_u32(&mut out, samples.len() as u32);
+                    for &v in samples {
+                        push_f64(&mut out, v);
+                    }
+                }
+            }
         }
     }
     if out.len() > MAX_WIRE_BYTES {
@@ -453,6 +567,86 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
         }
         TAG_SET_MASTER_GAIN => AudioWireMessage::SetMasterGain(r.read_f64()?),
         TAG_STOP => AudioWireMessage::Stop,
+        TAG_SET_SONIFICATION => {
+            let settings = SonificationSettings {
+                enabled: r.read_bool()?,
+                audification_enabled: r.read_bool()?,
+                earcons_enabled: r.read_bool()?,
+                compression: r.read_f64()?,
+                gain: r.read_f64()?,
+                pan: r.read_f64()?,
+            };
+            settings.validate()?;
+            AudioWireMessage::SetSonification(settings)
+        }
+        TAG_TRIGGER_EARCON_NOW => {
+            let kind = match r.read_u8()? {
+                0 => EarconKind::ShotTick,
+                1 => EarconKind::LockAcquired,
+                2 => EarconKind::ThresholdCrossing,
+                3 => EarconKind::Warning,
+                4 => EarconKind::ReadingUpdate,
+                _ => return Err(AudioError::InvalidHrtfDataset { reason: "invalid earcon kind tag" }),
+            };
+            let gain = r.read_f64()?;
+            let pan = r.read_f64()?;
+            AudioWireMessage::TriggerEarconNow { kind, gain, pan }
+        }
+        TAG_SET_AUDIFIER => match r.read_u8()? {
+            0 => AudioWireMessage::SetAudifier(None),
+            1 => {
+                let reading_sample_rate_hz = r.read_f64()?;
+                let audio_sample_rate_hz = r.read_u32()?;
+                let compression = r.read_f64()?;
+                let remove_dc = r.read_bool()?;
+                let normalise_peak = r.read_bool()?;
+                let gain = r.read_f64()?;
+                let edge_ramp_samples = r.read_u64()? as usize;
+                let interpolation = match r.read_u8()? {
+                    0 => AudificationInterpolation::Cubic,
+                    1 => AudificationInterpolation::Sinc16,
+                    _ => {
+                        return Err(AudioError::InvalidHrtfDataset {
+                            reason: "invalid audification interpolation tag",
+                        });
+                    }
+                };
+                let looping = r.read_bool()?;
+                let count = r.read_u32()? as usize;
+                if count > MAX_AUDIFICATION_READINGS {
+                    return Err(AudioError::SampleTableTooLong {
+                        len: count,
+                        max_len: MAX_AUDIFICATION_READINGS,
+                    });
+                }
+                let needed_bytes = count
+                    .checked_mul(8)
+                    .ok_or(AudioError::InvalidHrtfDataset { reason: "truncated audifier sample buffer" })?;
+                if r.remaining() < needed_bytes {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "truncated audifier sample buffer",
+                    });
+                }
+                let mut samples = Vec::with_capacity(count);
+                for _ in 0..count {
+                    samples.push(r.read_f64()?);
+                }
+                let cfg = AudificationConfig {
+                    reading_sample_rate_hz,
+                    audio_sample_rate_hz,
+                    compression,
+                    remove_dc,
+                    normalise_peak,
+                    gain,
+                    edge_ramp_samples,
+                    interpolation,
+                    looping,
+                };
+                let aud = Audifier::from_prepared(samples, cfg)?;
+                AudioWireMessage::SetAudifier(Some(Box::new(aud)))
+            }
+            _ => return Err(AudioError::InvalidHrtfDataset { reason: "invalid audifier presence tag" }),
+        },
         _ => return Err(AudioError::InvalidHrtfDataset { reason: "unknown audio wire message tag" }),
     };
     if !r.is_empty() {
@@ -537,6 +731,10 @@ impl<'a> Reader<'a> {
 
     const fn is_empty(&self) -> bool {
         self.pos >= self.bytes.len()
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], AudioError> {

@@ -1238,6 +1238,22 @@ impl World {
         params: light::LightParams,
         resident: Option<&BTreeMap<ChunkKey, Arc<ChunkCells>>>,
     ) -> Result<Option<light::flat::FlatLight>, String> {
+        Ok(self.build_flat_light_and_tree(params, resident)?.map(|(_, flat)| flat))
+    }
+
+    /// Collects both [`emitters::EmitterTree`] and flattened [`light::flat::FlatLight`] in one
+    /// pass (optionally pre-seeded with resident chunks), enabling incremental relighting
+    /// (`TASK-S21-13`).
+    ///
+    /// Returns `Ok(None)` when no material glows or no emissive chunk holds exposed light.
+    ///
+    /// # Errors
+    /// Propagates chunk voxelisation, chunk-cap, flux-overflow, or light-scene errors.
+    pub fn build_flat_light_and_tree(
+        &self,
+        params: light::LightParams,
+        resident: Option<&BTreeMap<ChunkKey, Arc<ChunkCells>>>,
+    ) -> Result<Option<(emitters::EmitterTree, light::flat::FlatLight)>, String> {
         let field = match resident {
             Some(map) => emitters::WorldEmitters::from_world_with_resident(self, map),
             None => emitters::WorldEmitters::from_world(self),
@@ -1246,8 +1262,11 @@ impl World {
         if tree.is_empty() {
             return Ok(None);
         }
-        let scene = light::LightScene::new(&field, &tree, None, params)?;
-        Ok(Some(scene.flatten()))
+        let flat = {
+            let scene = light::LightScene::new(&field, &tree, None, params)?;
+            scene.flatten()
+        };
+        Ok(Some((tree, flat)))
     }
 
     fn build_emitter_tree(

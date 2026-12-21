@@ -403,6 +403,7 @@
   title: Response and contribution maps
 - id: TASK-S8-04
   milestone: S8
+  status: done
   title: Heated cavity within 1% (de Vahl Davis)
 - id: TASK-S8-05
   milestone: S8
@@ -957,6 +958,7 @@
   title: "Emitter level of detail: the gate cut on the GPU as a pure function of (cell, node) with no history, coarse world nodes resident so far and unloaded emitters light the scene, the far-emitter clip rule with its badge. Pass: flux conserved exactly through levels; a node's replacement by its children changes the unshadowed field by at most the gate (5 % worst case), including two equal emitters at opposite corners; the same bytes whatever camera path led to a cell (controls: the any-cover rule, the typical-error fit rule fails by 21 times, a cut with camera history differs between two paths) (T7, T8). After S21-09"
 - id: TASK-S21-13
   milestone: S21
+  status: done
   title: "Incremental relight: an edit that adds, removes, recolours or covers or uncovers the face of an emitter, or places or removes an occluder, dirties only the bricks within the affected emitters' cut-off radius (E_min = 2^-10 pi); a short fade for the intended change; streaming a chunk in changes the volume only by the gate and the new shadows. Pass: after 100 random edits the volume equals a fresh build bit for bit (controls: the dirty step skipped leaves a stale shadow; ignoring a changed cell's six neighbours leaves a covered lamp lit) (T10). After S21-10 and S21-12"
 - id: TASK-S21-14
   milestone: S21
@@ -1666,6 +1668,7 @@
   title: "The app (docs/research/audio.md section 9.2): a quality setting with per-rung badges and caps (off, panning, occlusion, reverb, full), listener and source debug overlays (rays, probes), output mode Headphones or Speakers, the demo and screenshots, ARCHITECTURE.md and a docs/extending recipe true; each rung's budget met on the GTX 1660 SUPER and in the browser or its badge says so (control: a rung over budget shows its badge). After -03 to -08"
 - id: TASK-S31-12
   milestone: S31
+  status: done
   title: "Sonification of readings and events (optional; docs/research/audio.md section 7): audification by time compression, earcons, a separate bus and badge so it is never mistaken for world sound; SA-19 an audified line at f0 with compression s appears at s f0 within one FFT bin and the replay is deterministic (control: a uniform tone independent of the data). After -02, S11"
 - id: TASK-S31-13
   milestone: S31

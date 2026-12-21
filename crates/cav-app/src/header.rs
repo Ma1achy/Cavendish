@@ -668,6 +668,9 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
             if let Some(audio_badge) = shell.audio.header_badge() {
                 notes.push(audio_badge);
             }
+            if let Some(sonify_badge) = shell.audio.sonification_badge() {
+                notes.push(sonify_badge);
+            }
         }
         PaneContent::Signal | PaneContent::Periodogram => match shell.engine.signal() {
             (cav_engine::SignalState::Stale, _) => {

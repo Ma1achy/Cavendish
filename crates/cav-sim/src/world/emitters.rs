@@ -398,17 +398,42 @@ impl EmitterTree {
             return Err(EmitterTreeError::Field("an update of a tree with no levels".into()));
         }
         let made = summaries(field, &keys, threads);
-        let mut tree = self.clone();
-        for (key, result) in keys.iter().zip(made) {
-            let summary = result?;
-            if summary.is_empty() {
-                tree.levels[0].remove(key);
-            } else {
-                tree.levels[0].insert(*key, summary);
-            }
+        let mut pairs = Vec::with_capacity(keys.len());
+        for (key, result) in keys.into_iter().zip(made) {
+            pairs.push((key, result?));
         }
+        let (tree, remade) = self.replace_chunks(&pairs)?;
+        cav_prof::count!(work, "emitters.chunks_made", remade.chunks as u64);
+        cav_prof::count!(work, "emitters.ancestors_summed", remade.ancestors as u64);
+        Ok((tree, remade))
+    }
+
+    /// Replaces level-0 chunk summaries with `replacements` and sums only their ancestors upward.
+    ///
+    /// # Errors
+    /// [`EmitterTreeError::Range`] when an ancestor sum overflows, or [`EmitterTreeError::Field`]
+    /// if the tree has no levels.
+    pub fn replace_chunks(
+        &self,
+        replacements: &[(ChunkKey, EmitterSummary)],
+    ) -> Result<(Self, Remade), EmitterTreeError> {
+        if self.levels.is_empty() {
+            return Err(EmitterTreeError::Field("an update of a tree with no levels".into()));
+        }
+        let mut tree = self.clone();
+        let mut changed = Vec::with_capacity(replacements.len());
+        for &(key, summary) in replacements {
+            if summary.is_empty() {
+                tree.levels[0].remove(&key);
+            } else {
+                tree.levels[0].insert(key, summary);
+            }
+            changed.push(key);
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        let chunks = changed.len();
         let mut ancestors = 0;
-        let mut changed = keys.clone();
         for level in 1..tree.levels.len() {
             let mut parents: Vec<ChunkKey> = changed.iter().map(|k| k.parent()).collect();
             parents.sort_unstable();
@@ -427,9 +452,7 @@ impl EmitterTree {
             }
             changed = parents;
         }
-        cav_prof::count!(work, "emitters.chunks_made", keys.len() as u64);
-        cav_prof::count!(work, "emitters.ancestors_summed", ancestors as u64);
-        Ok((tree, Remade { chunks: keys.len(), ancestors }))
+        Ok((tree, Remade { chunks, ancestors }))
     }
 
     /// How many levels it has (0 for a tree never built).

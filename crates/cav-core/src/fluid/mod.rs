@@ -6,22 +6,30 @@
 //!   background removed: density anomaly `delta_rho = -rho_0 * beta * theta`, vertical acceleration
 //!   `f_z = g * beta * theta`), pressure `p` (kinematic perturbation `p' / rho_0`), and discrete
 //!   divergence `div`.
-//! - Explicit forward Euler time integration with conservative flux-form scalar advection
-//!   (`TvdVanLeer`, `Central`, or `UpwindFirstOrder`) and staggered MAC momentum advection +
-//!   explicit diffusion (`nu`, `kappa`); higher-order SSP-RK2/3 or BCG slope transport for the
-//!   heated cavity lands in `TASK-S8-04`.
+//! - Explicit forward Euler, SSP-RK2 (Heun), and SSP-RK3 time integration with conservative
+//!   flux-form scalar advection (`TvdVanLeer`, `Central`, or `UpwindFirstOrder`), staggered MAC
+//!   momentum advection + explicit diffusion (`nu`, `kappa`), and isothermal Dirichlet or adiabatic
+//!   domain thermal walls (`TASK-S8-04`).
 //! - Discrete Poisson–Helmholtz pressure projection solved by MGPCG, Jacobi-PCG, geometric
 //!   Red-Black Multigrid V-cycle, or Red-Black SOR, with homogeneous Neumann walls (`dp/dn = 0`)
 //!   and optional Helmholtz term `lambda * p` (`lambda <= 0`, zero by default).
 //! - Exact world-voxel occupancy adapter from [`ChunkCells`] and [`WorldGrid`] into solid cell
 //!   and open-face fraction masks (`ax, ay, az`).
+//! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
+//!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
 
+pub mod cavity;
 mod pressure;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 
+pub use cavity::{
+    CavityReference, DE_VAHL_DAVIS_1983, HORTMANN_1990, HeatedCavityConfig, HeatedCavityMetrics,
+    build_heated_cavity_grid, de_vahl_davis_ref, hortmann_ref, measure_heated_cavity, richardson_extrapolate,
+    run_heated_cavity,
+};
 pub use pressure::{MultigridLevel, PressureStats};
 
 use crate::Vec3;
@@ -51,6 +59,13 @@ pub enum FluidError {
         /// Strict upper limit (`0.5`).
         limit: f64,
     },
+    /// Time step `dt` violates the explicit diffusive stability limit `dt * max(nu, kappa) / h^2`.
+    DiffusionLimitExceeded {
+        /// Measured diffusion number `dt * max(nu, kappa) / h^2`.
+        diffusion: f64,
+        /// Strict upper limit (`0.5 / active_diffusive_axes`).
+        limit: f64,
+    },
 }
 
 impl fmt::Display for FluidError {
@@ -59,6 +74,9 @@ impl fmt::Display for FluidError {
             Self::InvalidDims(msg) | Self::InvalidParams(msg) | Self::MaskMismatch(msg) => f.write_str(msg),
             Self::CflExceeded { courant, limit } => {
                 write!(f, "directional Courant number {courant:.6} meets or exceeds limit {limit:.3}")
+            }
+            Self::DiffusionLimitExceeded { diffusion, limit } => {
+                write!(f, "explicit diffusion number {diffusion:.6} meets or exceeds limit {limit:.4}")
             }
         }
     }
@@ -236,6 +254,211 @@ impl Default for PressureSolver {
     }
 }
 
+/// Outer domain boundary face identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallFace {
+    /// Minimum-x boundary (`i = 0`).
+    XMin,
+    /// Maximum-x boundary (`i = nx`).
+    XMax,
+    /// Minimum-y boundary (`j = 0`).
+    YMin,
+    /// Maximum-y boundary (`j = ny`).
+    YMax,
+    /// Minimum-z boundary (`k = 0`).
+    ZMin,
+    /// Maximum-z boundary (`k = nz`).
+    ZMax,
+}
+
+/// Thermal boundary condition applied to an outer domain wall of [`MacGrid`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ThermalBoundary {
+    /// Homogeneous Neumann (`d(theta)/dn = 0`, zero conductive flux across the wall).
+    #[default]
+    Adiabatic,
+    /// Isothermal Dirichlet boundary (`theta = theta_wall` via the half-cell ghost-node diffusive
+    /// flux `2 * kappa * (theta_wall - theta_cell) / h`, yielding boundary cell tendency
+    /// `2 * kappa * (theta_wall - theta_cell) / h^2`).
+    Dirichlet(f64),
+}
+
+impl ThermalBoundary {
+    fn validate(self, face_name: &str) -> Result<(), FluidError> {
+        if let Self::Dirichlet(theta_wall) = self
+            && !theta_wall.is_finite()
+        {
+            return Err(FluidError::InvalidParams(format!(
+                "Dirichlet wall temperature on {face_name} must be finite, got {theta_wall}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Thermal boundary conditions on all six outer domain walls (`-x, +x, -y, +y, -z, +z`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DomainThermalBoundaries {
+    /// Boundary at `x = origin.x`.
+    pub x_min: ThermalBoundary,
+    /// Boundary at `x = origin.x + nx * h`.
+    pub x_max: ThermalBoundary,
+    /// Boundary at `y = origin.y`.
+    pub y_min: ThermalBoundary,
+    /// Boundary at `y = origin.y + ny * h`.
+    pub y_max: ThermalBoundary,
+    /// Boundary at `z = origin.z`.
+    pub z_min: ThermalBoundary,
+    /// Boundary at `z = origin.z + nz * h`.
+    pub z_max: ThermalBoundary,
+}
+
+impl DomainThermalBoundaries {
+    /// All six domain walls adiabatic (`d(theta)/dn = 0`).
+    #[must_use]
+    pub const fn adiabatic() -> Self {
+        Self {
+            x_min: ThermalBoundary::Adiabatic,
+            x_max: ThermalBoundary::Adiabatic,
+            y_min: ThermalBoundary::Adiabatic,
+            y_max: ThermalBoundary::Adiabatic,
+            z_min: ThermalBoundary::Adiabatic,
+            z_max: ThermalBoundary::Adiabatic,
+        }
+    }
+
+    /// Differentially heated cavity walls: isothermal `theta_hot` at `x_min`, `theta_cold` at
+    /// `x_max`, and adiabatic on `-y/+y/-z/+z`.
+    #[must_use]
+    pub const fn differentially_heated_x(theta_hot: f64, theta_cold: f64) -> Self {
+        Self {
+            x_min: ThermalBoundary::Dirichlet(theta_hot),
+            x_max: ThermalBoundary::Dirichlet(theta_cold),
+            y_min: ThermalBoundary::Adiabatic,
+            y_max: ThermalBoundary::Adiabatic,
+            z_min: ThermalBoundary::Adiabatic,
+            z_max: ThermalBoundary::Adiabatic,
+        }
+    }
+
+    /// Returns `true` when every domain face is [`ThermalBoundary::Adiabatic`].
+    #[must_use]
+    pub const fn is_all_adiabatic(&self) -> bool {
+        matches!(
+            (self.x_min, self.x_max, self.y_min, self.y_max, self.z_min, self.z_max),
+            (
+                ThermalBoundary::Adiabatic,
+                ThermalBoundary::Adiabatic,
+                ThermalBoundary::Adiabatic,
+                ThermalBoundary::Adiabatic,
+                ThermalBoundary::Adiabatic,
+                ThermalBoundary::Adiabatic,
+            )
+        )
+    }
+
+    /// Validates all wall temperatures for finiteness.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if any Dirichlet wall temperature is non-finite.
+    pub fn validate(&self) -> Result<(), FluidError> {
+        self.x_min.validate("x_min")?;
+        self.x_max.validate("x_max")?;
+        self.y_min.validate("y_min")?;
+        self.y_max.validate("y_max")?;
+        self.z_min.validate("z_min")?;
+        self.z_max.validate("z_max")?;
+        Ok(())
+    }
+}
+
+/// Tangential velocity boundary condition override on an outer domain wall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallSlip {
+    /// Inherit [`FluidParams::no_slip`].
+    #[default]
+    FromParams,
+    /// Tangential no-slip (`u_tangential = 0` via ghost reflection `-u_cell`).
+    NoSlip,
+    /// Tangential free-slip (`d(u_tangential)/dn = 0` via ghost reflection `+u_cell`).
+    FreeSlip,
+}
+
+/// Per-face tangential velocity boundary conditions on all six outer domain walls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainWallSlip {
+    /// Tangential slip at `x = origin.x`.
+    pub x_min: WallSlip,
+    /// Tangential slip at `x = origin.x + nx * h`.
+    pub x_max: WallSlip,
+    /// Tangential slip at `y = origin.y`.
+    pub y_min: WallSlip,
+    /// Tangential slip at `y = origin.y + ny * h`.
+    pub y_max: WallSlip,
+    /// Tangential slip at `z = origin.z`.
+    pub z_min: WallSlip,
+    /// Tangential slip at `z = origin.z + nz * h`.
+    pub z_max: WallSlip,
+}
+
+impl DomainWallSlip {
+    /// Free-slip on the `-y` and `+y` faces and `FromParams` on `-x, +x, -z, +z` (for 2D `(nx, 1, nz)`
+    /// vertical-plane slabs).
+    #[must_use]
+    pub const fn slab_y_free_slip() -> Self {
+        Self {
+            x_min: WallSlip::FromParams,
+            x_max: WallSlip::FromParams,
+            y_min: WallSlip::FreeSlip,
+            y_max: WallSlip::FreeSlip,
+            z_min: WallSlip::FromParams,
+            z_max: WallSlip::FromParams,
+        }
+    }
+
+    /// Resolves whether tangential no-slip applies on `face`.
+    #[must_use]
+    #[inline]
+    pub const fn is_no_slip(&self, face: WallFace, default_no_slip: bool) -> bool {
+        let slip = match face {
+            WallFace::XMin => self.x_min,
+            WallFace::XMax => self.x_max,
+            WallFace::YMin => self.y_min,
+            WallFace::YMax => self.y_max,
+            WallFace::ZMin => self.z_min,
+            WallFace::ZMax => self.z_max,
+        };
+        match slip {
+            WallSlip::FromParams => default_no_slip,
+            WallSlip::NoSlip => true,
+            WallSlip::FreeSlip => false,
+        }
+    }
+
+    /// Returns `true` when all six domain faces match `default_no_slip`.
+    #[must_use]
+    pub const fn is_uniform(&self, default_no_slip: bool) -> bool {
+        self.is_no_slip(WallFace::XMin, default_no_slip) == default_no_slip
+            && self.is_no_slip(WallFace::XMax, default_no_slip) == default_no_slip
+            && self.is_no_slip(WallFace::YMin, default_no_slip) == default_no_slip
+            && self.is_no_slip(WallFace::YMax, default_no_slip) == default_no_slip
+            && self.is_no_slip(WallFace::ZMin, default_no_slip) == default_no_slip
+            && self.is_no_slip(WallFace::ZMax, default_no_slip) == default_no_slip
+    }
+}
+
+/// Time integration scheme for [`MacGrid::step`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimeIntegrator {
+    /// First-order explicit forward Euler with pressure projection per step.
+    #[default]
+    ForwardEuler,
+    /// Second-order strong-stability-preserving Runge-Kutta (Heun), projected per stage.
+    SspRk2,
+    /// Third-order strong-stability-preserving Runge-Kutta (Shu–Osher), projected per stage.
+    SspRk3,
+}
+
 /// Physical and numerical parameters for [`MacGrid`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FluidParams {
@@ -258,6 +481,12 @@ pub struct FluidParams {
     pub pressure_solver: PressureSolver,
     /// Enforce tangential no-slip (`true`, ghost reflection `-u`) or free-slip (`false`) on walls.
     pub no_slip: bool,
+    /// Thermal boundary conditions on the six outer domain walls (default: all adiabatic).
+    pub thermal_bc: DomainThermalBoundaries,
+    /// Per-face tangential velocity boundary condition overrides (default: inherit `no_slip`).
+    pub wall_slip: DomainWallSlip,
+    /// Time integration scheme (default: `ForwardEuler`).
+    pub time_integrator: TimeIntegrator,
     /// Deliberately broken control arm: when `true`, scalar advection uses non-conservative
     /// `u · grad(theta)` instead of flux divergence `div(u theta)`. Must stay `false` in
     /// production runs.
@@ -276,6 +505,9 @@ impl Default for FluidParams {
             advect_scheme: AdvectionScheme::TvdVanLeer,
             pressure_solver: PressureSolver::default(),
             no_slip: true,
+            thermal_bc: DomainThermalBoundaries::adiabatic(),
+            wall_slip: DomainWallSlip::default(),
+            time_integrator: TimeIntegrator::ForwardEuler,
             non_conservative_scalar_control: false,
         }
     }
@@ -309,6 +541,12 @@ impl FluidParams {
         if self.helmholtz_lambda > 0.0 {
             return Err(FluidError::InvalidParams(
                 "helmholtz_lambda must be <= 0.0 for SPD pressure operator".into(),
+            ));
+        }
+        self.thermal_bc.validate()?;
+        if self.helmholtz_lambda != 0.0 && self.time_integrator != TimeIntegrator::ForwardEuler {
+            return Err(FluidError::InvalidParams(
+                "non-zero helmholtz_lambda is only supported with TimeIntegrator::ForwardEuler".into(),
             ));
         }
         Ok(())
@@ -652,6 +890,10 @@ pub struct MacGrid<T: FluidScalar> {
     w_tmp: Vec<T>,
     theta_tmp: Vec<T>,
     rhs: Vec<T>,
+    rk_u: Vec<T>,
+    rk_v: Vec<T>,
+    rk_w: Vec<T>,
+    rk_theta: Vec<T>,
     /// Optional broken control arm: skip pressure projection step when `true`.
     pub skip_projection_control: bool,
 }
@@ -705,6 +947,10 @@ impl<T: FluidScalar> MacGrid<T> {
             w_tmp: vec![T::ZERO; wc],
             theta_tmp: vec![T::ZERO; c],
             rhs: vec![T::ZERO; c],
+            rk_u: Vec::new(),
+            rk_v: Vec::new(),
+            rk_w: Vec::new(),
+            rk_theta: Vec::new(),
             skip_projection_control: false,
         })
     }
@@ -882,8 +1128,8 @@ impl<T: FluidScalar> MacGrid<T> {
     /// Checks that `dt > 0`, finite, and `max_directional_courant(dt) < 0.5`.
     ///
     /// # Errors
-    /// Returns [`FluidError::CflExceeded`] if `dt` is invalid, `courant` is non-finite, or
-    /// `courant >= 0.5`.
+    /// Returns [`FluidError::InvalidParams`] if `dt` is invalid or [`FluidError::CflExceeded`]
+    /// if `courant` is non-finite or `courant >= 0.5`.
     pub fn check_cfl(&self, dt: f64) -> Result<f64, FluidError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
@@ -895,10 +1141,79 @@ impl<T: FluidScalar> MacGrid<T> {
         Ok(courant)
     }
 
+    /// Number of active diffusive coordinate axes (`1..=3`), counting a single-cell axis only when
+    /// it carries Dirichlet thermal or tangential no-slip wall boundaries.
+    #[must_use]
+    pub fn active_diffusive_axes(&self) -> usize {
+        let axis_active =
+            |n: usize, lo_t: ThermalBoundary, hi_t: ThermalBoundary, lo_f: WallFace, hi_f: WallFace| {
+                n > 1
+                    || !matches!(lo_t, ThermalBoundary::Adiabatic)
+                    || !matches!(hi_t, ThermalBoundary::Adiabatic)
+                    || self.params.wall_slip.is_no_slip(lo_f, self.params.no_slip)
+                    || self.params.wall_slip.is_no_slip(hi_f, self.params.no_slip)
+            };
+        let x = usize::from(axis_active(
+            self.dims.nx,
+            self.params.thermal_bc.x_min,
+            self.params.thermal_bc.x_max,
+            WallFace::XMin,
+            WallFace::XMax,
+        ));
+        let y = usize::from(axis_active(
+            self.dims.ny,
+            self.params.thermal_bc.y_min,
+            self.params.thermal_bc.y_max,
+            WallFace::YMin,
+            WallFace::YMax,
+        ));
+        let z = usize::from(axis_active(
+            self.dims.nz,
+            self.params.thermal_bc.z_min,
+            self.params.thermal_bc.z_max,
+            WallFace::ZMin,
+            WallFace::ZMax,
+        ));
+        (x + y + z).max(1)
+    }
+
+    /// Explicit diffusion number `dt * max(nu, kappa) / h^2` and its strict upper limit
+    /// `0.5 / active_diffusive_axes`.
+    #[must_use]
+    pub fn diffusion_number(&self, dt: f64) -> (f64, f64) {
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
+        let diffusion = dt * diff_max / (self.dims.h * self.dims.h);
+        let limit = 0.5 / self.active_diffusive_axes() as f64;
+        (diffusion, limit)
+    }
+
+    /// Checks that `dt > 0`, finite, and satisfies the explicit diffusive stability limit
+    /// `dt * max(nu, kappa) / h^2 < 0.5 / active_diffusive_axes`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `dt` is non-positive or non-finite, or
+    /// [`FluidError::DiffusionLimitExceeded`] if `dt` meets or exceeds the explicit diffusive
+    /// stability limit.
+    pub fn check_diffusion_stability(&self, dt: f64) -> Result<f64, FluidError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
+        let (diffusion, limit) = self.diffusion_number(dt);
+        if !diffusion.is_finite() || diffusion >= limit {
+            return Err(FluidError::DiffusionLimitExceeded { diffusion, limit });
+        }
+        Ok(diffusion)
+    }
+
     /// Recommends a stable time step satisfying both `courant <= cfl_target` (default `< 0.5`)
-    /// and the explicit 3D diffusive limit `0.15 * h^2 / max(nu, kappa)`.
+    /// and the explicit diffusive limit (`0.15 * h^2 / max(nu, kappa)` in 3D, `0.2 * h^2 / max(nu, kappa)`
+    /// on 2D/1D grids). Returns `NaN` if any field velocity, viscosity, diffusivity, or bound is
+    /// non-finite, or if `cfl_target <= 0` or `max_dt <= 0`.
     #[must_use]
     pub fn recommended_dt(&self, cfl_target: f64, max_dt: f64) -> f64 {
+        if !cfl_target.is_finite() || cfl_target <= 0.0 || !max_dt.is_finite() || max_dt <= 0.0 {
+            return f64::NAN;
+        }
         let mut max_sum = 0.0_f64;
         for k in 0..self.dims.nz {
             for j in 0..self.dims.ny {
@@ -922,12 +1237,13 @@ impl<T: FluidScalar> MacGrid<T> {
                 }
             }
         }
-        if !max_sum.is_finite() {
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
+        if !max_sum.is_finite() || !diff_max.is_finite() {
             return f64::NAN;
         }
         let adv_dt = if max_sum > 1e-12 { cfl_target * self.dims.h / max_sum } else { max_dt };
-        let diff_max = self.params.nu.max(self.params.kappa);
-        let diff_dt = if diff_max > 0.0 { 0.15 * self.dims.h * self.dims.h / diff_max } else { max_dt };
+        let diff_cfl = if self.active_diffusive_axes() <= 2 { 0.2 } else { 0.15 };
+        let diff_dt = if diff_max > 0.0 { diff_cfl * self.dims.h * self.dims.h / diff_max } else { max_dt };
         adv_dt.min(diff_dt).min(max_dt)
     }
 
@@ -972,21 +1288,122 @@ impl<T: FluidScalar> MacGrid<T> {
     /// Advances the fluid state by one projection step of duration `dt` seconds.
     ///
     /// # Errors
-    /// Returns [`FluidError`] if `dt` fails the directional Courant check (`courant >= 0.5`).
+    /// Returns [`FluidError`] if `dt` fails the directional Courant check (`courant >= 0.5`),
+    /// violates the explicit diffusive stability limit, or pressure projection fails.
     pub fn step(&mut self, dt: f64) -> Result<StepReport, FluidError> {
         let courant = self.check_cfl(dt)?;
-        self.advect_diffuse_scalar(dt);
-        self.advect_diffuse_momentum_and_buoyancy(dt);
+        self.check_diffusion_stability(dt)?;
 
+        match self.params.time_integrator {
+            TimeIntegrator::ForwardEuler => {
+                self.advect_diffuse_scalar(dt);
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+
+                let max_div_before = self.compute_divergence();
+                let pressure = if self.skip_projection_control {
+                    PressureStats::default()
+                } else {
+                    self.project_pressure(dt)?
+                };
+                let max_div_after = self.compute_divergence();
+
+                Ok(StepReport { courant, max_div_before, max_div_after, pressure })
+            }
+            TimeIntegrator::SspRk2 => self.step_ssp_rk2(dt, courant),
+            TimeIntegrator::SspRk3 => self.step_ssp_rk3(dt, courant),
+        }
+    }
+
+    fn ensure_rk_scratch(&mut self) {
+        if self.rk_u.len() != self.u.len() {
+            self.rk_u.resize(self.u.len(), T::ZERO);
+            self.rk_v.resize(self.v.len(), T::ZERO);
+            self.rk_w.resize(self.w.len(), T::ZERO);
+            self.rk_theta.resize(self.theta.len(), T::ZERO);
+        }
+        self.rk_u.copy_from_slice(&self.u);
+        self.rk_v.copy_from_slice(&self.v);
+        self.rk_w.copy_from_slice(&self.w);
+        self.rk_theta.copy_from_slice(&self.theta);
+    }
+
+    fn blend_from_rk_scratch(&mut self, w0: T, w1: T) {
+        for (dst, &src) in self.u.iter_mut().zip(self.rk_u.iter()) {
+            *dst = w0.mul(src).add(w1.mul(*dst));
+        }
+        for (dst, &src) in self.v.iter_mut().zip(self.rk_v.iter()) {
+            *dst = w0.mul(src).add(w1.mul(*dst));
+        }
+        for (dst, &src) in self.w.iter_mut().zip(self.rk_w.iter()) {
+            *dst = w0.mul(src).add(w1.mul(*dst));
+        }
+        for (dst, &src) in self.theta.iter_mut().zip(self.rk_theta.iter()) {
+            *dst = w0.mul(src).add(w1.mul(*dst));
+        }
+    }
+
+    fn unprojected_simultaneous_substep(&mut self, dt: f64) {
+        // Compute scalar update into `theta_tmp` while keeping `theta` untouched so buoyancy
+        // evaluates at the same stage state as scalar and momentum advection.
+        self.advect_diffuse_scalar_into_tmp(dt);
+        self.advect_diffuse_momentum_and_buoyancy(dt);
+        std::mem::swap(&mut self.theta, &mut self.theta_tmp);
+    }
+
+    fn step_ssp_rk2(&mut self, dt: f64, courant: f64) -> Result<StepReport, FluidError> {
+        self.ensure_rk_scratch();
+
+        // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
+        self.unprojected_simultaneous_substep(dt);
+        self.compute_divergence();
+        if !self.skip_projection_control {
+            self.project_pressure(dt)?;
+        }
+
+        // Stage 2: q^(n+1) = P(0.5 * q^n + 0.5 * (q^(1) + dt * L(q^(1)))).
+        self.unprojected_simultaneous_substep(dt);
+        self.blend_from_rk_scratch(T::HALF, T::HALF);
         let max_div_before = self.compute_divergence();
         let pressure =
             if self.skip_projection_control { PressureStats::default() } else { self.project_pressure(dt)? };
         let max_div_after = self.compute_divergence();
+        Ok(StepReport { courant, max_div_before, max_div_after, pressure })
+    }
 
+    fn step_ssp_rk3(&mut self, dt: f64, courant: f64) -> Result<StepReport, FluidError> {
+        self.ensure_rk_scratch();
+
+        // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
+        self.unprojected_simultaneous_substep(dt);
+        self.compute_divergence();
+        if !self.skip_projection_control {
+            self.project_pressure(dt)?;
+        }
+
+        // Stage 2: q^(2) = P(3/4 * q^n + 1/4 * (q^(1) + dt * L(q^(1)))).
+        self.unprojected_simultaneous_substep(dt);
+        self.blend_from_rk_scratch(T::from_f64(0.75), T::from_f64(0.25));
+        self.compute_divergence();
+        if !self.skip_projection_control {
+            self.project_pressure(dt)?;
+        }
+
+        // Stage 3: q^(n+1) = P(1/3 * q^n + 2/3 * (q^(2) + dt * L(q^(2)))).
+        self.unprojected_simultaneous_substep(dt);
+        self.blend_from_rk_scratch(T::from_f64(1.0 / 3.0), T::from_f64(2.0 / 3.0));
+        let max_div_before = self.compute_divergence();
+        let pressure =
+            if self.skip_projection_control { PressureStats::default() } else { self.project_pressure(dt)? };
+        let max_div_after = self.compute_divergence();
         Ok(StepReport { courant, max_div_before, max_div_after, pressure })
     }
 
     fn advect_diffuse_scalar(&mut self, dt: f64) {
+        self.advect_diffuse_scalar_into_tmp(dt);
+        std::mem::swap(&mut self.theta, &mut self.theta_tmp);
+    }
+
+    fn advect_diffuse_scalar_into_tmp(&mut self, dt: f64) {
         let nx = self.dims.nx;
         let ny = self.dims.ny;
         let nz = self.dims.nz;
@@ -1095,14 +1512,27 @@ impl<T: FluidScalar> MacGrid<T> {
                 }
             }
         }
-        std::mem::swap(&mut self.theta, &mut self.theta_tmp);
     }
 
     #[inline]
     fn scalar_flux_x(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+        if i == 0 {
+            let cell = self.dims.cell_idx(0, j, k);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.x_min, self.theta[cell], kappa, h, true);
+        }
+        if i == self.dims.nx {
+            let cell = self.dims.cell_idx(self.dims.nx - 1, j, k);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.x_max, self.theta[cell], kappa, h, false);
+        }
         let idx = self.dims.u_idx(i, j, k);
         let a = self.mask.ax[idx];
-        if a <= 0.0 || i == 0 || i == self.dims.nx {
+        if a <= 0.0 {
             return T::ZERO;
         }
         let vel = self.u[idx];
@@ -1119,9 +1549,23 @@ impl<T: FluidScalar> MacGrid<T> {
 
     #[inline]
     fn scalar_flux_y(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+        if j == 0 {
+            let cell = self.dims.cell_idx(i, 0, k);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.y_min, self.theta[cell], kappa, h, true);
+        }
+        if j == self.dims.ny {
+            let cell = self.dims.cell_idx(i, self.dims.ny - 1, k);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.y_max, self.theta[cell], kappa, h, false);
+        }
         let idx = self.dims.v_idx(i, j, k);
         let a = self.mask.ay[idx];
-        if a <= 0.0 || j == 0 || j == self.dims.ny {
+        if a <= 0.0 {
             return T::ZERO;
         }
         let vel = self.v[idx];
@@ -1138,9 +1582,23 @@ impl<T: FluidScalar> MacGrid<T> {
 
     #[inline]
     fn scalar_flux_z(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+        if k == 0 {
+            let cell = self.dims.cell_idx(i, j, 0);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.z_min, self.theta[cell], kappa, h, true);
+        }
+        if k == self.dims.nz {
+            let cell = self.dims.cell_idx(i, j, self.dims.nz - 1);
+            if self.mask.solid[cell] != 0 {
+                return T::ZERO;
+            }
+            return boundary_thermal_flux(self.params.thermal_bc.z_max, self.theta[cell], kappa, h, false);
+        }
         let idx = self.dims.w_idx(i, j, k);
         let a = self.mask.az[idx];
-        if a <= 0.0 || k == 0 || k == self.dims.nz {
+        if a <= 0.0 {
             return T::ZERO;
         }
         let vel = self.w[idx];
@@ -1172,6 +1630,7 @@ impl<T: FluidScalar> MacGrid<T> {
         let nu = T::from_f64(self.params.nu);
         let scheme = self.params.advect_scheme;
         let no_slip = self.params.no_slip;
+        let wall_slip = self.params.wall_slip;
 
         for k in 0..nz {
             for j in 0..ny {
@@ -1183,17 +1642,25 @@ impl<T: FluidScalar> MacGrid<T> {
                     }
                     let uc = self.u[idx];
                     let wall = if no_slip { uc.neg() } else { uc };
+                    let wall_ym = if wall_slip.is_no_slip(WallFace::YMin, no_slip) { uc.neg() } else { uc };
+                    let wall_yp = if wall_slip.is_no_slip(WallFace::YMax, no_slip) { uc.neg() } else { uc };
+                    let wall_zm = if wall_slip.is_no_slip(WallFace::ZMin, no_slip) { uc.neg() } else { uc };
+                    let wall_zp = if wall_slip.is_no_slip(WallFace::ZMax, no_slip) { uc.neg() } else { uc };
                     let u_xm = self.u[self.dims.u_idx(i - 1, j, k)];
                     let u_xp = self.u[self.dims.u_idx(i + 1, j, k)];
                     let u_xm2 = if i >= 2 { self.u[self.dims.u_idx(i - 2, j, k)] } else { T::ZERO };
                     let u_xp2 = if i + 2 <= nx { self.u[self.dims.u_idx(i + 2, j, k)] } else { T::ZERO };
 
-                    let (open_ym, u_ym) = if j > 0 && self.mask.ax[self.dims.u_idx(i, j - 1, k)] > 0.0 {
+                    let (open_ym, u_ym) = if j == 0 {
+                        (false, wall_ym)
+                    } else if self.mask.ax[self.dims.u_idx(i, j - 1, k)] > 0.0 {
                         (true, self.u[self.dims.u_idx(i, j - 1, k)])
                     } else {
                         (false, wall)
                     };
-                    let (open_yp, u_yp) = if j + 1 < ny && self.mask.ax[self.dims.u_idx(i, j + 1, k)] > 0.0 {
+                    let (open_yp, u_yp) = if j + 1 >= ny {
+                        (false, wall_yp)
+                    } else if self.mask.ax[self.dims.u_idx(i, j + 1, k)] > 0.0 {
                         (true, self.u[self.dims.u_idx(i, j + 1, k)])
                     } else {
                         (false, wall)
@@ -1210,12 +1677,16 @@ impl<T: FluidScalar> MacGrid<T> {
                         (false, u_yp)
                     };
 
-                    let (open_zm, u_zm) = if k > 0 && self.mask.ax[self.dims.u_idx(i, j, k - 1)] > 0.0 {
+                    let (open_zm, u_zm) = if k == 0 {
+                        (false, wall_zm)
+                    } else if self.mask.ax[self.dims.u_idx(i, j, k - 1)] > 0.0 {
                         (true, self.u[self.dims.u_idx(i, j, k - 1)])
                     } else {
                         (false, wall)
                     };
-                    let (open_zp, u_zp) = if k + 1 < nz && self.mask.ax[self.dims.u_idx(i, j, k + 1)] > 0.0 {
+                    let (open_zp, u_zp) = if k + 1 >= nz {
+                        (false, wall_zp)
+                    } else if self.mask.ax[self.dims.u_idx(i, j, k + 1)] > 0.0 {
                         (true, self.u[self.dims.u_idx(i, j, k + 1)])
                     } else {
                         (false, wall)
@@ -1301,6 +1772,7 @@ impl<T: FluidScalar> MacGrid<T> {
         let nu = T::from_f64(self.params.nu);
         let scheme = self.params.advect_scheme;
         let no_slip = self.params.no_slip;
+        let wall_slip = self.params.wall_slip;
 
         for k in 0..nz {
             for j in 0..=ny {
@@ -1312,13 +1784,21 @@ impl<T: FluidScalar> MacGrid<T> {
                     }
                     let vc = self.v[idx];
                     let wall = if no_slip { vc.neg() } else { vc };
+                    let wall_xm = if wall_slip.is_no_slip(WallFace::XMin, no_slip) { vc.neg() } else { vc };
+                    let wall_xp = if wall_slip.is_no_slip(WallFace::XMax, no_slip) { vc.neg() } else { vc };
+                    let wall_zm = if wall_slip.is_no_slip(WallFace::ZMin, no_slip) { vc.neg() } else { vc };
+                    let wall_zp = if wall_slip.is_no_slip(WallFace::ZMax, no_slip) { vc.neg() } else { vc };
 
-                    let (open_xm, v_xm) = if i > 0 && self.mask.ay[self.dims.v_idx(i - 1, j, k)] > 0.0 {
+                    let (open_xm, v_xm) = if i == 0 {
+                        (false, wall_xm)
+                    } else if self.mask.ay[self.dims.v_idx(i - 1, j, k)] > 0.0 {
                         (true, self.v[self.dims.v_idx(i - 1, j, k)])
                     } else {
                         (false, wall)
                     };
-                    let (open_xp, v_xp) = if i + 1 < nx && self.mask.ay[self.dims.v_idx(i + 1, j, k)] > 0.0 {
+                    let (open_xp, v_xp) = if i + 1 >= nx {
+                        (false, wall_xp)
+                    } else if self.mask.ay[self.dims.v_idx(i + 1, j, k)] > 0.0 {
                         (true, self.v[self.dims.v_idx(i + 1, j, k)])
                     } else {
                         (false, wall)
@@ -1344,12 +1824,16 @@ impl<T: FluidScalar> MacGrid<T> {
                     let open_ym2 = j >= 2 && self.mask.ay[self.dims.v_idx(i, j - 2, k)] > 0.0;
                     let open_yp2 = j + 2 <= ny && self.mask.ay[self.dims.v_idx(i, j + 2, k)] > 0.0;
 
-                    let (open_zm, v_zm) = if k > 0 && self.mask.ay[self.dims.v_idx(i, j, k - 1)] > 0.0 {
+                    let (open_zm, v_zm) = if k == 0 {
+                        (false, wall_zm)
+                    } else if self.mask.ay[self.dims.v_idx(i, j, k - 1)] > 0.0 {
                         (true, self.v[self.dims.v_idx(i, j, k - 1)])
                     } else {
                         (false, wall)
                     };
-                    let (open_zp, v_zp) = if k + 1 < nz && self.mask.ay[self.dims.v_idx(i, j, k + 1)] > 0.0 {
+                    let (open_zp, v_zp) = if k + 1 >= nz {
+                        (false, wall_zp)
+                    } else if self.mask.ay[self.dims.v_idx(i, j, k + 1)] > 0.0 {
                         (true, self.v[self.dims.v_idx(i, j, k + 1)])
                     } else {
                         (false, wall)
@@ -1431,6 +1915,7 @@ impl<T: FluidScalar> MacGrid<T> {
         let g_beta = T::from_f64(self.params.gravity * self.params.beta);
         let scheme = self.params.advect_scheme;
         let no_slip = self.params.no_slip;
+        let wall_slip = self.params.wall_slip;
 
         for k in 0..=nz {
             for j in 0..ny {
@@ -1442,13 +1927,21 @@ impl<T: FluidScalar> MacGrid<T> {
                     }
                     let wc = self.w[idx];
                     let wall = if no_slip { wc.neg() } else { wc };
+                    let wall_xm = if wall_slip.is_no_slip(WallFace::XMin, no_slip) { wc.neg() } else { wc };
+                    let wall_xp = if wall_slip.is_no_slip(WallFace::XMax, no_slip) { wc.neg() } else { wc };
+                    let wall_ym = if wall_slip.is_no_slip(WallFace::YMin, no_slip) { wc.neg() } else { wc };
+                    let wall_yp = if wall_slip.is_no_slip(WallFace::YMax, no_slip) { wc.neg() } else { wc };
 
-                    let (open_xm, w_xm) = if i > 0 && self.mask.az[self.dims.w_idx(i - 1, j, k)] > 0.0 {
+                    let (open_xm, w_xm) = if i == 0 {
+                        (false, wall_xm)
+                    } else if self.mask.az[self.dims.w_idx(i - 1, j, k)] > 0.0 {
                         (true, self.w[self.dims.w_idx(i - 1, j, k)])
                     } else {
                         (false, wall)
                     };
-                    let (open_xp, w_xp) = if i + 1 < nx && self.mask.az[self.dims.w_idx(i + 1, j, k)] > 0.0 {
+                    let (open_xp, w_xp) = if i + 1 >= nx {
+                        (false, wall_xp)
+                    } else if self.mask.az[self.dims.w_idx(i + 1, j, k)] > 0.0 {
                         (true, self.w[self.dims.w_idx(i + 1, j, k)])
                     } else {
                         (false, wall)
@@ -1465,12 +1958,16 @@ impl<T: FluidScalar> MacGrid<T> {
                         (false, w_xp)
                     };
 
-                    let (open_ym, w_ym) = if j > 0 && self.mask.az[self.dims.w_idx(i, j - 1, k)] > 0.0 {
+                    let (open_ym, w_ym) = if j == 0 {
+                        (false, wall_ym)
+                    } else if self.mask.az[self.dims.w_idx(i, j - 1, k)] > 0.0 {
                         (true, self.w[self.dims.w_idx(i, j - 1, k)])
                     } else {
                         (false, wall)
                     };
-                    let (open_yp, w_yp) = if j + 1 < ny && self.mask.az[self.dims.w_idx(i, j + 1, k)] > 0.0 {
+                    let (open_yp, w_yp) = if j + 1 >= ny {
+                        (false, wall_yp)
+                    } else if self.mask.az[self.dims.w_idx(i, j + 1, k)] > 0.0 {
                         (true, self.w[self.dims.w_idx(i, j + 1, k)])
                     } else {
                         (false, wall)
@@ -1625,6 +2122,24 @@ impl<T: FluidScalar> MacGrid<T> {
     #[must_use]
     pub fn multigrid_levels(&self) -> &[MultigridLevel<T>] {
         &self.mg.levels
+    }
+}
+
+#[inline]
+fn boundary_thermal_flux<T: FluidScalar>(
+    bc: ThermalBoundary,
+    theta_cell: T,
+    kappa: T,
+    h: T,
+    is_lo_face: bool,
+) -> T {
+    match bc {
+        ThermalBoundary::Adiabatic => T::ZERO,
+        ThermalBoundary::Dirichlet(theta_wall) => {
+            let tw = T::from_f64(theta_wall);
+            let diff = if is_lo_face { tw.sub(theta_cell) } else { theta_cell.sub(tw) };
+            T::TWO.mul(kappa).mul(diff).div(h)
+        }
     }
 }
 
