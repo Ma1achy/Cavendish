@@ -603,11 +603,11 @@ impl Fetch {
 /// `LightFetch` as the shader's uniform holds it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct FetchUniform {
-    on: [u32; 4],
-    lo: [[i32; 4]; LEVELS],
-    base: [[i32; 4]; LEVELS],
-    frac: [[f32; 4]; LEVELS],
+pub(crate) struct FetchUniform {
+    pub(crate) on: [u32; 4],
+    pub(crate) lo: [[i32; 4]; LEVELS],
+    pub(crate) base: [[i32; 4]; LEVELS],
+    pub(crate) frac: [[f32; 4]; LEVELS],
 }
 
 impl From<&Fetch> for FetchUniform {
@@ -974,7 +974,7 @@ impl LightVolume {
         })
     }
 
-    fn fetch_group_of(
+    pub(crate) fn fetch_group_of(
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
         uniform: &TrackedBuffer,
@@ -1581,6 +1581,38 @@ impl LightVolume {
         if shadows {
             self.stats.end(encoder);
         }
+    }
+
+    /// Total GPU VRAM currently allocated by this clipmap light volume and shadow windows.
+    #[must_use]
+    pub fn vram_bytes(&self) -> u64 {
+        let tex_bytes: u64 = self
+            .textures
+            .iter()
+            .map(|t| {
+                let s = t.raw().size();
+                u64::from(s.width) * u64::from(s.height) * u64::from(s.depth_or_array_layers) * 8
+            })
+            .sum();
+        let buf_bytes = self.uniforms.size()
+            + self.fetch_uniform.size()
+            + self.nodes.size()
+            + self.faces.size()
+            + self.solid.iter().map(|b| b.size()).sum::<u64>()
+            + self.occ.iter().map(|b| b.size()).sum::<u64>();
+        tex_bytes + buf_bytes
+    }
+
+    /// The level-`level` toroidal shadow-occupancy buffer (`256³` bits = `2 MiB`) used by `TopKGpu`.
+    #[must_use]
+    pub(crate) fn occ_buffer(&self, level: usize) -> &wgpu::Buffer {
+        self.occ[level].raw()
+    }
+
+    /// Resident block box of shadow window `level`, if initialised (`2^level` voxel blocks).
+    #[must_use]
+    pub(crate) fn occ_window_box(&self, level: usize) -> Option<Box3> {
+        self.windows.resident(level)
     }
 
     /// Sets the frame the world's shaders read: where the target is and which box each level

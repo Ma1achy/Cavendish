@@ -68,11 +68,51 @@ fn light_level(level: u32, pos: vec3<f32>, face: u32) -> vec3<f32> {
     return select(plain, masked / kept, kept > 1.0e-4);
 }
 
+// Isotropic RGB flood-fill fetch (`light.on.x == 2u`, TASK-S21-14 Rung 2): samples `light_0`
+// (`64 x 64 x 64`, 1 layer) with solid-cell masking and outer-box edge fade.
+fn light_flood_irradiance(pos: vec3<f32>) -> vec3<f32> {
+    let cell = light.frac[0].w;
+    if cell <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let centre = light.lo[0].xyz + vec3<i32>(32);
+    let rel = vec3<f32>(light.base[0].xyz - centre) + light.frac[0].xyz + pos / cell;
+    let q = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
+    let fade = 1.0 - smoothstep(RAMP_START, RAMP_END, q);
+    if fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let at = light.frac[0].xyz + pos / cell - vec3<f32>(0.5);
+    let f = floor(at);
+    let t = at - f;
+    let c0 = light.base[0].xyz + vec3<i32>(f);
+    var masked = vec3<f32>(0.0);
+    var plain = vec3<f32>(0.0);
+    var kept = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let o = vec3<i32>(i32(i & 1u), i32((i >> 1u) & 1u), i32((i >> 2u) & 1u));
+        let w3 = mix(vec3<f32>(1.0) - t, t, vec3<f32>(o));
+        let w = w3.x * w3.y * w3.z;
+        let m = (c0 + o) & vec3<i32>(63);
+        let v = textureLoad(light_0, m, 0);
+        plain = plain + w * v.rgb;
+        if v.a < 0.5 {
+            masked = masked + w * v.rgb;
+            kept = kept + w;
+        }
+    }
+    return select(plain, masked / kept, kept > 1.0e-4) * fade;
+}
+
 // The irradiance at `pos` (metres from the view's target) on a surface facing `normal` (an axis
 // normal, outward) whose lobe face is `face`, linear RGB, in the unit of the materials' glow
 // radiance (`pi` for a white diffuse surface lit by a hemisphere of radiance 1): the levels read
 // at the point moved half a cell along the normal and blended over each level's outer eighth.
 fn light_irradiance(pos: vec3<f32>, normal: vec3<f32>, face: u32) -> vec3<f32> {
+    if light.on.x == 2u {
+        let cell = light.frac[0].w;
+        return light_flood_irradiance(pos + normal * (0.5 * cell));
+    }
     var result = vec3<f32>(0.0);
     var share = 1.0;
     for (var k = 0u; k < 3u; k++) {

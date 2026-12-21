@@ -514,6 +514,7 @@ impl HdrPost {
                 LookError::InvalidWeather(msg) => HdrRouteError::Gpu(msg),
                 LookError::SolarOnDataLook => HdrRouteError::DataLookRefused,
                 LookError::InvalidSolar(msg) => HdrRouteError::Gpu(msg),
+                LookError::EmissiveQualityOnDataLook => HdrRouteError::DataLookRefused,
             });
         }
         if spec.quality == PostQuality::Off {

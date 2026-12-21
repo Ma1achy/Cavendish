@@ -257,6 +257,86 @@ impl ScotopicSpec {
     }
 }
 
+/// Five-rung emissive lighting quality ladder (`TASK-S21-14`, `docs/research/emissive-light.md` §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum EmissiveQuality {
+    /// Emissive glow and emitter light disabled (`0 B` emissive light VRAM; bit-identical to pre-S21-07).
+    #[default]
+    Off,
+    /// Emitting surfaces show linear `L_e` glow with `0 B` light-volume VRAM and zero neighbour light.
+    GlowOnly,
+    /// Incremental two-queue CPU RGB flood-fill volume uploaded to GPU (cheap web/phone rung).
+    FloodFill,
+    /// Full GPU shadowed 3-level clipmap light volume (default for [`LookSpec::beauty`]).
+    LightVolume,
+    /// Full light volume plus per-pixel shadowed top-K emitters with temporal accumulation.
+    TopK,
+}
+
+impl EmissiveQuality {
+    /// All five rungs in ascending quality order.
+    pub const ALL: [Self; 5] = [Self::Off, Self::GlowOnly, Self::FloodFill, Self::LightVolume, Self::TopK];
+
+    /// Lowercase rung name used in badges and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::GlowOnly => "glow_only",
+            Self::FloodFill => "flood_fill",
+            Self::LightVolume => "light_volume",
+            Self::TopK => "top_k",
+        }
+    }
+
+    /// Numeric rung rank (`0` = `Off`, `1` = `GlowOnly`, `2` = `FloodFill`, `3` = `LightVolume`, `4` = `TopK`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::GlowOnly => 1,
+            Self::FloodFill => 2,
+            Self::LightVolume => 3,
+            Self::TopK => 4,
+        }
+    }
+
+    /// Whether emissive surfaces emit self-glow (`GlowOnly` and above).
+    #[must_use]
+    pub const fn has_glow(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether surfaces receive neighbour light from an emissive volume (`FloodFill` and above).
+    #[must_use]
+    pub const fn has_light_volume(self) -> bool {
+        matches!(self, Self::FloodFill | Self::LightVolume | Self::TopK)
+    }
+
+    /// Whether the GPU 3-level shadowed clipmap `LightVolume` is active (`LightVolume` or `TopK`).
+    #[must_use]
+    pub const fn uses_gpu_clipmap(self) -> bool {
+        matches!(self, Self::LightVolume | Self::TopK)
+    }
+
+    /// Steps one rung down the quality ladder (`TopK -> LightVolume -> FloodFill -> GlowOnly -> Off`).
+    #[must_use]
+    pub const fn step_down(self) -> Self {
+        match self {
+            Self::Off | Self::GlowOnly => Self::Off,
+            Self::FloodFill => Self::GlowOnly,
+            Self::LightVolume => Self::FloodFill,
+            Self::TopK => Self::LightVolume,
+        }
+    }
+
+    /// Returns the lower-ranked of `self` and `other`.
+    #[must_use]
+    pub const fn min_rung(self, other: Self) -> Self {
+        if self.rank() <= other.rank() { self } else { other }
+    }
+}
+
 /// Automatic exposure metering mode from the 256-bin `log2` luminance histogram
 /// (`docs/research/bloom-and-post.md` §1.4, `TASK-S21-24`, `TASK-S21-40`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -659,6 +739,8 @@ pub enum LookError {
     SolarOnDataLook,
     /// `solar` failed range or invariant validation.
     InvalidSolar(String),
+    /// Refused because the data look must never carry an explicit `emissive_quality` override.
+    EmissiveQualityOnDataLook,
 }
 
 impl fmt::Display for LookError {
@@ -699,6 +781,12 @@ impl fmt::Display for LookError {
                 )
             }
             Self::InvalidSolar(msg) => write!(f, "{msg}"),
+            Self::EmissiveQualityOnDataLook => {
+                write!(
+                    f,
+                    "data look refuses an explicit `emissive_quality` override; set a non-Off rung or `emissive_quality: None`"
+                )
+            }
         }
     }
 }
@@ -717,6 +805,8 @@ pub enum LookControl {
     AcceptWeatherOnDataLook,
     /// Paired failing control: accepts `solar` on a data look without error.
     AcceptSolarOnDataLook,
+    /// Paired failing control: accepts an explicit `emissive_quality` on a data look without error.
+    AcceptEmissiveQualityOnDataLook,
 }
 
 /// One layer of a look: its name as the badge and the console say it, whether it is on, and
@@ -825,6 +915,12 @@ pub struct LookSpec {
     /// [`LookError::SolarOnDataLook`] if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solar: Option<SolarSpec>,
+    /// Five-rung emissive lighting quality ladder (`TASK-S21-14`, `docs/research/emissive-light.md`
+    /// §6): `Off`, `GlowOnly`, `FloodFill`, `LightVolume`, or `TopK`. When `None` (the default),
+    /// follows `emitter_light` (`false` -> `Off`, `true` -> `LightVolume`) for backwards
+    /// compatibility so `LookSpec::data()` serialises to `{}` and existing `.ron` scenes work unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_quality: Option<EmissiveQuality>,
 }
 
 impl LookSpec {
@@ -846,6 +942,7 @@ impl LookSpec {
             visual_sway: false,
             weather: None,
             solar: None,
+            emissive_quality: None,
         }
     }
 
@@ -866,6 +963,23 @@ impl LookSpec {
             visual_sway: true,
             weather: Some(crate::weather::WeatherSpec::clear()),
             solar: None,
+            emissive_quality: Some(EmissiveQuality::LightVolume),
+        }
+    }
+
+    /// Effective emissive quality rung, resolving `None` from `emitter_light`
+    /// (`false` -> [`EmissiveQuality::Off`], `true` -> [`EmissiveQuality::LightVolume`]).
+    #[must_use]
+    pub const fn effective_emissive_quality(&self) -> EmissiveQuality {
+        match self.emissive_quality {
+            Some(q) => q,
+            None => {
+                if self.emitter_light {
+                    EmissiveQuality::LightVolume
+                } else {
+                    EmissiveQuality::Off
+                }
+            }
         }
     }
 
@@ -873,7 +987,7 @@ impl LookSpec {
     /// regardless of `post`, `weather`, or `solar`).
     #[must_use]
     pub const fn is_data_layers(&self) -> bool {
-        !self.emitter_light
+        self.effective_emissive_quality().rank() == 0
             && !self.ambient_occlusion
             && !self.daylight
             && !self.voxel_colour
@@ -887,12 +1001,14 @@ impl LookSpec {
 
     /// Every layer of the record, in the order the badge lists them. One row per field.
     #[must_use]
-    pub fn layers(&self) -> [Layer; 13] {
+    pub fn layers(&self) -> [Layer; 14] {
+        let eq = self.effective_emissive_quality();
+        let eq_on = eq != EmissiveQuality::Off;
         let post_active = !self.is_data_layers() && self.post.is_some_and(|p| p.is_active());
         let weather_active = !self.is_data_layers() && self.weather.is_some();
         let solar_active = !self.is_data_layers() && self.solar.is_some();
         [
-            Layer { name: "emitter_light", on: self.emitter_light, shifts_colours: true },
+            Layer { name: "emitter_light", on: eq.has_light_volume(), shifts_colours: true },
             Layer { name: "ambient_occlusion", on: self.ambient_occlusion, shifts_colours: true },
             Layer { name: "daylight", on: self.daylight, shifts_colours: true },
             Layer { name: "voxel_colour", on: self.voxel_colour, shifts_colours: true },
@@ -905,6 +1021,7 @@ impl LookSpec {
             Layer { name: "visual_sway", on: self.visual_sway, shifts_colours: false },
             Layer { name: "weather", on: weather_active, shifts_colours: weather_active },
             Layer { name: "solar", on: solar_active, shifts_colours: solar_active },
+            Layer { name: "emissive_quality", on: eq_on, shifts_colours: eq_on },
         ]
     }
 
@@ -955,6 +1072,12 @@ impl LookSpec {
             }
             solar.validate()?;
         }
+        if self.emissive_quality.is_some()
+            && self.is_data_layers()
+            && control != LookControl::AcceptEmissiveQualityOnDataLook
+        {
+            return Err(LookError::EmissiveQualityOnDataLook);
+        }
         Ok(())
     }
 
@@ -980,6 +1103,9 @@ impl LookSpec {
                 return Err(format!("{at}.solar: {}", LookError::SolarOnDataLook));
             }
             solar.validate_with_prefix(&format!("{at}.solar"))?;
+        }
+        if self.emissive_quality.is_some() && self.is_data_layers() {
+            return Err(format!("{at}.emissive_quality: {}", LookError::EmissiveQualityOnDataLook));
         }
         Ok(())
     }
@@ -1020,6 +1146,9 @@ impl LookSpec {
             .filter(|l| l.on && l.shifts_colours)
             .map(|l| match (l.name, self.weather) {
                 ("weather", Some(w)) => format!("weather ({})", w.preset.name()),
+                ("emissive_quality", _) => {
+                    format!("emissive_quality ({})", self.effective_emissive_quality().name())
+                }
                 _ => l.name.to_owned(),
             })
             .collect();
@@ -1475,5 +1604,62 @@ mod tests {
         assert!(SolarSpec { moon_phase_deg: 400.0, ..SolarSpec::night() }.validate().is_err());
         assert!(SolarSpec { moon_phase_deg: -10.0, ..SolarSpec::night() }.validate().is_err());
         assert!(SolarSpec { sun_azimuth_deg: f32::NAN, ..SolarSpec::midday() }.validate().is_err());
+    }
+
+    #[test]
+    fn emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal() {
+        // 1. Data look keeps `{}` serialisation and resolves to `Off`.
+        assert_eq!(LookSpec::data().emissive_quality, None);
+        assert_eq!(LookSpec::data().effective_emissive_quality(), EmissiveQuality::Off);
+        assert_eq!(serde_json::to_string(&LookSpec::data()).unwrap(), "{}");
+
+        // 2. Backwards compat: legacy RON with `emitter_light: true` and no `emissive_quality`
+        //    parses cleanly and defaults to `LightVolume`.
+        let legacy: LookSpec = ron::from_str("(emitter_light: true)").unwrap();
+        legacy.validate().expect("legacy emitter_light RON valid");
+        assert_eq!(legacy.emissive_quality, None);
+        assert_eq!(legacy.effective_emissive_quality(), EmissiveQuality::LightVolume);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"emitter_light":true}"#);
+
+        // 3. All 5 rungs round-trip cleanly in RON, JSON, `SceneSpec::edited`, `layers()`, and `badge()`.
+        assert_eq!(LookSpec::beauty().effective_emissive_quality(), EmissiveQuality::LightVolume);
+        let mut scene = crate::SceneSpec::room();
+        scene.look = LookSpec::beauty();
+        for rung in EmissiveQuality::ALL {
+            let look = LookSpec { emissive_quality: Some(rung), ..LookSpec::beauty() };
+            look.validate().expect("beauty look with rung validates");
+            assert_eq!(look.effective_emissive_quality(), rung);
+            assert_eq!(ron::from_str::<LookSpec>(&ron::to_string(&look).unwrap()).unwrap(), look);
+            assert_eq!(
+                serde_json::from_str::<LookSpec>(&serde_json::to_string(&look).unwrap()).unwrap(),
+                look
+            );
+            let badge = look.badge(true).expect("beauty look shifts colours");
+            if rung == EmissiveQuality::Off {
+                assert!(!badge.contains("emissive_quality"), "badge `{badge}` must omit rung off");
+            } else {
+                assert!(
+                    badge.contains(&format!("emissive_quality ({})", rung.name())),
+                    "badge `{badge}` missing rung {}",
+                    rung.name()
+                );
+            }
+
+            let (edited, _) = scene.edited("look.emissive_quality", &serde_json::json!(rung)).unwrap();
+            assert_eq!(edited.look.effective_emissive_quality(), rung);
+        }
+
+        // 4. Setting an explicit `Some(TopK)` on `LookSpec::data()` enables just that rung cleanly,
+        //    whereas `Some(Off)` on an otherwise-data look is refused with
+        //    `LookError::EmissiveQualityOnDataLook` so Data look always serialises to `{}` unless
+        //    `AcceptEmissiveQualityOnDataLook` is active.
+        let just_topk = LookSpec { emissive_quality: Some(EmissiveQuality::TopK), ..LookSpec::data() };
+        assert_eq!(just_topk.validate(), Ok(()));
+        assert!(!just_topk.is_data_layers());
+
+        let bad = LookSpec { emissive_quality: Some(EmissiveQuality::Off), ..LookSpec::data() };
+        assert_eq!(bad.validate(), Err(LookError::EmissiveQualityOnDataLook));
+        assert!(bad.validate_at("look").unwrap_err().contains("look.emissive_quality"));
+        assert_eq!(bad.validate_with_control(LookControl::AcceptEmissiveQualityOnDataLook), Ok(()));
     }
 }

@@ -1019,11 +1019,14 @@ impl<'a> LightScene<'a> {
 }
 
 pub mod flat;
+pub mod flood;
 pub mod shadow;
 
 #[cfg(test)]
 mod flat_shadow_tests;
 #[cfg(test)]
 mod flat_tests;
+#[cfg(test)]
+mod flood_tests;
 #[cfg(test)]
 mod tests;

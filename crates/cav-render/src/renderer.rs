@@ -834,6 +834,16 @@ pub struct Renderer {
     haze_gpu: std::sync::Mutex<Option<crate::haze::HazeGpu>>,
     /// Warning badge note from the last draw when volumetric haze stepped down under a cap.
     haze_note: std::sync::Mutex<Option<String>>,
+    /// Per-frame budget caps for `EmissiveQuality::TopK` (`TASK-S21-14`, `T11`).
+    topk_caps: std::sync::Mutex<crate::light_topk::TopKCaps>,
+    /// Adaptive frame-time cap state for `topk_caps` (`TASK-S21-14`).
+    topk_cap_state: std::sync::Mutex<crate::light_topk::TopKCapState>,
+    /// Test-only failing-control switch for `EmissiveQuality::TopK` (`T11`).
+    topk_control: std::sync::Mutex<crate::light_topk::TopKControl>,
+    /// Lazily allocated compute+composite pipelines and half-res history for `EmissiveQuality::TopK`.
+    topk_gpu: std::sync::Mutex<Option<crate::light_topk::TopKGpu>>,
+    /// Warning badge note from the last draw when `TopK` stepped down under a cap.
+    topk_note: std::sync::Mutex<Option<String>>,
     /// Lazily compiled pipeline and uniform buffer for screen-space rain streaks and rainbow
     /// (`None` until a shaded pane draws with `precipitation_mm_h > 0.0`; `TASK-S21-39`).
     rain_gpu: std::sync::Mutex<Option<crate::rain::RainGpu>>,
@@ -1026,6 +1036,11 @@ impl Renderer {
             haze_cap_state: std::sync::Mutex::new(crate::haze::HazeCapState::default()),
             haze_gpu: std::sync::Mutex::new(None),
             haze_note: std::sync::Mutex::new(None),
+            topk_caps: std::sync::Mutex::new(crate::light_topk::TopKCaps::desktop()),
+            topk_cap_state: std::sync::Mutex::new(crate::light_topk::TopKCapState::default()),
+            topk_control: std::sync::Mutex::new(crate::light_topk::TopKControl::None),
+            topk_gpu: std::sync::Mutex::new(None),
+            topk_note: std::sync::Mutex::new(None),
             rain_gpu: std::sync::Mutex::new(None),
             rain_control: std::sync::Mutex::new(crate::rain::RainControl::None),
             background_colour: std::sync::Mutex::new(None),
@@ -1366,6 +1381,56 @@ impl Renderer {
         guard.as_ref().map(|hg| hg.read_half_res_rgb(gpu)).transpose().map(Option::flatten)
     }
 
+    /// Sets per-frame caps for [`cav_sim::look::EmissiveQuality::TopK`] (`TASK-S21-14`, `T11`) and
+    /// resets any sticky adaptive step-down state.
+    pub fn set_topk_caps(&self, caps: crate::light_topk::TopKCaps) {
+        *self.topk_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        self.topk_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Current runtime per-frame caps for [`cav_sim::look::EmissiveQuality::TopK`].
+    #[must_use]
+    pub fn topk_caps(&self) -> crate::light_topk::TopKCaps {
+        *self.topk_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears sticky adaptive step-down state in `topk_cap_state`.
+    pub fn reset_topk_caps(&self) {
+        self.topk_cap_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+    }
+
+    /// Sets the test-only control switch for [`cav_sim::look::EmissiveQuality::TopK`] (`T11`).
+    pub fn set_topk_control(&self, control: crate::light_topk::TopKControl) {
+        *self.topk_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
+    }
+
+    /// Releases `TopKGpu` pipelines and half-resolution temporal history (`0 B` live).
+    pub fn clear_topk_gpu(&self) {
+        *self.topk_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Total GPU VRAM currently held by `TopKGpu` (`0` when inactive or after [`Self::clear_topk_gpu`]).
+    #[must_use]
+    pub fn topk_vram_bytes(&self) -> u64 {
+        self.topk_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, crate::light_topk::TopKGpu::vram_bytes)
+    }
+
+    /// Total GPU VRAM currently held across automatic emissive lighting (`FloodFill`, `LightVolume`,
+    /// and `TopK` scratch/history; `0 B` on `Off` and `GlowOnly`).
+    #[must_use]
+    pub fn emissive_light_vram_bytes(&self) -> u64 {
+        let world_bytes = self
+            .world_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_emissive_light_bytes();
+        world_bytes + self.topk_vram_bytes()
+    }
+
     /// Sets the test-only failing-control mode for rain streaks and wetness (`TASK-S21-39`).
     pub fn set_rain_control(&self, control: crate::rain::RainControl) {
         *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = control;
@@ -1493,6 +1558,7 @@ impl Renderer {
         }
         *self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.topk_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The pane's look: its own, else the scene's (written into the view the world prepares by).
         let world_view = crate::look::with_scene_look(frame.view, frame.scene);
         let effective_look = world_view.look.unwrap_or_default();
@@ -1775,8 +1841,18 @@ impl Renderer {
                 self.build_hiz_frame(target, &camera, frame.view.projection, world_id, base_want_hiz);
             let draw = match frame.world {
                 Some(w) => {
-                    if resolved_look.emitter_light && frame.view.style == DrawStyle::Shaded {
-                        world.prepare_auto_light(gpu, frame.scene, w, &camera, complete);
+                    if resolved_look.emitter_light
+                        && resolved_look.emissive_quality.has_light_volume()
+                        && frame.view.style == DrawStyle::Shaded
+                    {
+                        world.prepare_auto_light(
+                            gpu,
+                            frame.scene,
+                            w,
+                            &camera,
+                            resolved_look.emissive_quality,
+                            complete,
+                        );
                     } else {
                         world.clear_auto_light_pending();
                     }
@@ -1901,6 +1977,28 @@ impl Renderer {
             } else {
                 None
             };
+            let topk_plan = if resolved_look.emissive_quality == cav_sim::look::EmissiveQuality::TopK
+                && resolved_look.emitter_light
+                && frame.view.style == DrawStyle::Shaded
+                && !world.haze_cores().is_empty()
+            {
+                let caps = *self.topk_caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ctrl = *self.topk_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let latest_times = self.timer.latest();
+                let next_frame = self.timer.next_frame();
+                let plan = self
+                    .topk_cap_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .plan(&caps, ctrl, latest_times.as_ref(), next_frame, world.haze_cores().len());
+                if plan.note.is_some() && !effective_look.is_data_layers() {
+                    *self.topk_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        plan.note.clone();
+                }
+                Some(plan)
+            } else {
+                None
+            };
             gpu.checked(|| {
                 self.draw_things(
                     gpu,
@@ -1920,6 +2018,7 @@ impl Renderer {
                     piece_draw,
                     use_hdr_route.then_some(post),
                     haze_plan.as_ref().map(|p| (&haze_params, p)),
+                    topk_plan.as_ref(),
                     force_depth_resolve,
                     base_want_hiz,
                     hiz_frame,
@@ -1949,6 +2048,9 @@ impl Renderer {
             notes.push(note);
         }
         if let Some(note) = self.haze_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            notes.push(note);
+        }
+        if let Some(note) = self.topk_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             notes.push(note);
         }
         (world.counts(), notes)
@@ -2324,6 +2426,7 @@ impl Renderer {
         piece_draw: Option<crate::pieces::PieceDraw<'_>>,
         active_hdr: Option<crate::hdr::HdrPost>,
         active_haze: Option<(&crate::haze::HazeParams, &crate::haze::HazePlan)>,
+        active_topk: Option<&crate::light_topk::TopKPlan>,
         force_depth_resolve: bool,
         base_want_hiz: bool,
         hiz_frame: crate::world::HizCullFrame,
@@ -2814,8 +2917,14 @@ impl Renderer {
         );
         let rain_source =
             look.weather.map(|w| w.to_rain_source(scene.wind.as_ref())).filter(|r| r.is_raining());
-        let run_depth_resolve =
-            force_depth_resolve || c2_active || haze_active || rain_source.is_some() || active_hdr.is_some();
+        let topk_occ0 = world_gpu.topk_occ0();
+        let topk_will_run = matches!((active_topk, topk_occ0), (Some(p), Some(_)) if p.active && p.k > 0 && !world_gpu.haze_cores().is_empty());
+        let run_depth_resolve = force_depth_resolve
+            || c2_active
+            || haze_active
+            || topk_will_run
+            || rain_source.is_some()
+            || active_hdr.is_some();
         let build_end_hiz = want_world_hiz && build_next_hiz;
         if build_end_hiz {
             if self.encode_hiz_pyramid_and_cull(device, target, &mut encoder, &mut timing, "gpu.hiz", None) {
@@ -2865,6 +2974,43 @@ impl Renderer {
             (0, 0, 0)
         };
         let clouds_bytes_uploaded = clouds_prep_bytes + clouds_enc_bytes;
+        let (topk_passes, topk_draws, topk_dispatches, topk_bytes_uploaded) =
+            if let (Some(plan), Some((occ0_buf, occ0_box))) = (active_topk, topk_occ0)
+                && plan.active
+                && plan.k > 0
+                && !world_gpu.haze_cores().is_empty()
+            {
+                let mut topk_guard = self.topk_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tg = topk_guard.get_or_insert_with(|| crate::light_topk::TopKGpu::new(gpu));
+                let ctrl = *self.topk_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (scene_comp_view, hdr_samples) = match &*route_guard {
+                    PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                    PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+                };
+                let (p, d, b) = tg.encode(
+                    gpu,
+                    &mut encoder,
+                    camera,
+                    projection == cav_sim::Projection::Orthographic,
+                    target.size,
+                    &target.resolved_depth_view,
+                    scene_comp_view,
+                    self.samples,
+                    hdr_samples,
+                    world_gpu.haze_cores(),
+                    world_gpu.haze_grid_origin(),
+                    f64::from(world_gpu.haze_cell0_m()) * 0.5,
+                    occ0_buf,
+                    occ0_box,
+                    plan,
+                    ctrl,
+                    &mut timing,
+                );
+                (p, d, u64::from(p > 0), b)
+            } else {
+                self.clear_topk_gpu();
+                (0, 0, 0, 0)
+            };
         let (haze_passes, haze_draws, haze_bytes_uploaded) =
             if let (Some((haze_params, haze_plan)), Some(light_group)) =
                 (active_haze, world_gpu.light_group())
@@ -3072,11 +3218,12 @@ impl Renderer {
             + sky_bytes_uploaded
             + clouds_bytes_uploaded
             + haze_bytes_uploaded
+            + topk_bytes_uploaded
             + rain_bytes_uploaded
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
-        // optional atmosphere LUT compute + optional cull compute + scene + optional Hi-Z / phase2 + optional depth_resolve + optional c2 clouds (march + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
+        // optional atmosphere LUT compute + optional cull compute + scene + optional Hi-Z / phase2 + optional depth_resolve + optional c2 clouds (march + composite) + optional top-K (compute + composite) + optional haze (march + composite) + optional rain + optional hdr (resolve + splat + bloom + final)
         let passes = sky_compute_passes
             + clouds_prep_passes
             + u64::from(sun_patch_ran)
@@ -3087,6 +3234,7 @@ impl Renderer {
             + depth_resolve_passes
             + hiz_passes
             + clouds_passes
+            + topk_passes
             + haze_passes
             + rain_passes
             + hdr_passes;
@@ -3095,6 +3243,7 @@ impl Renderer {
             + u64::from(sun_patch_ran)
             + u64::from(has_cull)
             + hiz_passes
+            + topk_dispatches
             + hdr_dispatches;
         if dispatches > 0 {
             cav_prof::count!(work, "gpu.dispatches", dispatches);
@@ -3111,6 +3260,7 @@ impl Renderer {
             + u64::from(draw_sky)
             + depth_resolve_passes // depth_resolve fullscreen triangle when active
             + clouds_draws
+            + topk_draws
             + haze_draws
             + rain_draws
             + hdr_draws;
