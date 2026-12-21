@@ -4567,6 +4567,9 @@ pub struct WorldGpu {
     /// True to perturb `morph_scale` by `±4 %` on alternating frames (`LT-6` / still-camera
     /// single-variable temporal determinism failing control, `I2`).
     pub plant_temporal_morph_jitter: bool,
+    /// True to scale visual sway displacement by `1 + level` on coarse LOD bricks (`TASK-S25-65`
+    /// `LevelDependentSwayControl` failing control, `0.0` in production).
+    pub level_dependent_sway_control: bool,
     jitter_phase: u32,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
     pub buried_faces_drawn: bool,
@@ -5583,6 +5586,14 @@ impl WorldGpu {
         self.max_sway_inflate
     }
 
+    /// Returns the maximum active world-space visual sway displacement across cached sway rules
+    /// for `(speed_mps, gust)` in metres (`0.0` when rigid, zero heap allocations).
+    pub(crate) fn max_sway_displacement_m(&self, speed_mps: f32, gust: f32) -> f32 {
+        self.sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
+            m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_displacement_m(speed_mps, gust))
+        })
+    }
+
     /// Sets the visual-only wind uniform state without re-evaluating per-material sway rules.
     pub(crate) fn set_wind_state(&mut self, wind: crate::sway::WindFrameState) {
         self.wind_state = wind;
@@ -5984,6 +5995,7 @@ impl WorldGpu {
             fixed_morph: self.fixed_morph,
             morph_scale_override: self.morph_scale_override,
             plant_temporal_morph_jitter: self.plant_temporal_morph_jitter,
+            level_dependent_sway_control: self.level_dependent_sway_control,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
@@ -8540,7 +8552,7 @@ impl WorldGpu {
             let cull_counts =
                 [draws.len() as u32, chunk_draw_end as u32, quad_draw_end as u32, max_quad_clusters];
             if !draws.is_empty() {
-                let cull = self.build_cull_uniform(
+                let mut cull = self.build_cull_uniform(
                     *planes,
                     cull_counts,
                     uniform.view_proj,
@@ -8548,6 +8560,7 @@ impl WorldGpu {
                     is_ortho,
                     hiz,
                 );
+                cull.hiz_params[3] = if sway_on { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
                 crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
                 uploaded_bytes += size_of::<CullUniform>() as u64;
                 uploaded_bytes += upload_diff_slice(gpu, &p.draws, 0, draws, &mut self.uploaded_draws);
@@ -8634,7 +8647,7 @@ impl WorldGpu {
                 } else {
                     frame.surfaces.contains_key(&(level, key)) || frame.bricks.contains_key(&(level, key))
                 };
-                if resident || frame.waiting.contains(&(level, key)) {
+                if resident || frame.waiting.contains(&(level, key)) || frame.empty.contains(&(level, key)) {
                     continue;
                 }
                 let found = (level + 1..cav_sim::world::clipmap::MAX_LEVELS)
@@ -9251,7 +9264,7 @@ impl WorldGpu {
         let seen = |key: &(u8, ChunkKey)| {
             let lo = grid.brick_lo_from(key.0, key.1, camera.origin);
             let side = grid.brick_side(key.0) as f32;
-            let margin = if key.0 > 0 { (4.0 * (side / 32.0)).max(inflate) } else { inflate };
+            let margin = if key.0 > 0 { 4.0 * (side / 32.0) + inflate } else { inflate };
             visible_inflated(&planes, [lo.x as f32, lo.y as f32, lo.z as f32], side, margin)
         };
         scratch.unseen.clear();
@@ -9867,7 +9880,12 @@ impl WorldGpu {
             forward: [forward[0], forward[1], forward[2], self.effective_pre_exposure()],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], morph_scale],
-            band: band_override,
+            band: [
+                band_override[0],
+                band_override[1],
+                band_override[2],
+                if self.level_dependent_sway_control { 1.0 } else { 0.0 },
+            ],
             draws: [quad_draw_end, draw_count, u32::from(self.buried_faces_drawn), vp_packed],
             tests: [
                 u32::from(self.force_face_morph_zero),

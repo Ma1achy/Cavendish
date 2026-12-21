@@ -47,6 +47,7 @@ pub mod scene;
 pub mod sky;
 pub mod sun_shadow;
 pub mod sway;
+pub mod sway_lt;
 pub mod tracked;
 pub mod voxel_colour;
 pub mod world;
