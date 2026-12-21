@@ -1673,6 +1673,7 @@
   title: "Aeroacoustic sources, after S8 to S9 (docs/research/audio.md section 5.2): models driven by resolved flow (Aeolian tones, wind, fans and vents by specific sound power, Proudman subgrid power), not a Lighthill integral, constants fitted to a published case; SA-14 Aeolian f = St U/d within 5 % over U 2 to 20 m/s and zero flow gives exact silence (controls: a constant tone independent of U, a noise floor at zero flow). After -13, -10"
 - id: TASK-S31-15
   milestone: S31
+  status: done
   title: "Physical coupling, first half, after S25 and S29 (docs/research/audio.md sections 4.3 and 4.4): the source's infrasound band as a signed delta rho = p/c^2 sidecar in the mass tree read by the towers, the one source power shared with the renderer; SA-15 (b) a plane wave's delta rho = p/c^2 to 1e-8 and the sphere integral of intensity = W to 1e-6, (c) the engine's gradient read of a monopole's delta rho equals the shell-theorem value within its ledger, naming the component and including the local density term (T_rr = 2GM/d^3 - 4 pi G rho(d), T_tt = -GM/d^3; control: 2GM/d^3 alone), (d) with physics switched off the readings are bit-identical to a build without audio (controls: isothermal c 40 % off, peak instead of rms 2x energy, a coupling that leaves a residue when off). After -02, S25 octree and S29"
 - id: TASK-S31-16
   milestone: S31

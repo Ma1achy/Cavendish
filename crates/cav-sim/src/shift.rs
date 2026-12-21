@@ -32,6 +32,13 @@ impl SceneSpec {
         for body in &mut out.bodies {
             body.motion = body.motion.shifted(by);
         }
+        for emitter in &mut out.emitters {
+            if let crate::EmitterPlacement::World { position } = &mut emitter.placement {
+                for k in 0..3 {
+                    position[k] += by[k];
+                }
+            }
+        }
         if let Some(room) = &mut out.room {
             for k in 0..3 {
                 room.origin[k] += by[k];

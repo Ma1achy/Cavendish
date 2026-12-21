@@ -408,7 +408,8 @@
 # TASK-S21-12 (Emitter level of detail): +8 quick tests (cav-sim: t7_flux_conservation_and_any_cover_fails_conservation, t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate, cut_off_radius_follows_e_min_for_display_step, flat_t7_unloaded_coarse_nodes_match_reference_and_any_cover_fails, flat_t8_opposite_corners_fit_history_and_drop_cap_controls; cav-render: outer_shift_clipmap_and_fetch_scale_outer_radius_and_report_clip_badge, shadow_windows_sync_honours_raised_outer_shift, data_look_and_cleared_light_emit_no_light_notes): 2339 + 8 = 2347.
 # TASK-S21-41 (Sky panel, SkySpec schema, presets, & extending weather recipe): +15 quick tests (cav-core: 5 validation cases; cav-sim: 5 sky tests; cav-engine: 3 sky command tests; cav-render: 1 sky resolve test; cav-app: 1 sky_panel test): 2347 + 15 = 2362.
 # TASK-S8-01 (Uniform GPU fluid on the world volume): +7 quick tests (cav-core::fluid::tests +6, cav-render::fluid::tests +1): 2362 + 7 = 2369.
-quick 2369
+# TASK-S31-15 (Audio physical coupling, first half, SA-15b..d): +10 quick tests (+3 in cav-core::acoustics::tests, +1 in cav-audio::tests, +1 in cav-sim::audio::tests, +3 in cav-sim::acoustic_coupling, +1 in cav-engine::forward::tests, +1 in cav-app::audio_scene::tests): 2369 + 10 = 2379.
+quick 2379
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
