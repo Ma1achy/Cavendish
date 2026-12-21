@@ -12,7 +12,7 @@ use cav_core::maths::{Pose, Quat, Vec3};
 use cav_core::portable::gaussian;
 use cav_core::spectrum::{Complex, fft};
 use cav_core::time::Time;
-use cav_core::trig::{cos_turns, sin_turns};
+use cav_core::trig::{cos_turns, sin_cos_turns, sin_turns};
 use cav_core::voxel::ray::Occupancy;
 use cav_core::voxel::shape::Cuboid;
 use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, Piece, WorldGrid, voxelise_chunk};
@@ -20,36 +20,40 @@ use cav_core::voxel::{Aabb, Grid, voxelise};
 
 use crate::source_tree::*;
 use crate::{
-    AIR_DENSITY_KG_M3, AUDIO_STATUS_BYTES, AcousticMaterial, AcousticMaterialError, AcousticWorld, AirMedium,
-    AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AudioCaps, AudioDebugRayKind, AudioError, AudioEvent,
-    AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage, AudioWireStatus,
-    BAND_NOISE_TABLE_LEN, BLOCK_LEN, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
-    BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES, CONTROL_TICK_SAMPLES, ContactImpactSpec, ControlTick,
-    DEFAULT_ECHO_TAPS, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION, DEFAULT_HRTF_LICENCE_TEXT,
-    DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind, DelayLine,
-    DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw, EAR_BAND_CENTRES_HZ,
-    EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, FDN_LINES, FdnConfig, FdnReverb,
-    FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet,
-    HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS, KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB,
-    KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US, LateTickEvent, MAX_AMBISONIC_CHANNELS,
-    MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS, MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES,
-    MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS, MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES,
-    MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES, MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES,
-    MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES, OCCLUSION_RAYS, OcclusionStats, OnePole,
-    PROBE_MAX_BOUNCES, PROBE_RAYS, PoseKeyframe, PoseTrack, PowerNormControl, ProbeField, ProbeFieldConfig,
-    ProbeTraceConfig, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams,
-    SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA,
-    SampleClock, SampleLicence, SampleManifest, SampleManifestEntry, SampleManifestError, SampleRegistry,
-    SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot,
-    TonePartial, VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M, WindNoiseSpec,
-    WorkletAudioEngine, band_fresnel_diffraction_gains, decode_message, decode_status, default_hrtf_set,
+    AIR_DENSITY_KG_M3, AUDIO_STATUS_BYTES, AcousticMaterial, AcousticMaterialError, AcousticMediumField,
+    AcousticWorld, AirMedium, AmbisonicBus, AmbisonicDecoder, AmbisonicOrder, AnalyticMediumProfile,
+    AudioCaps, AudioDebugRayKind, AudioError, AudioEvent, AudioObservation, AudioOutputMode, AudioQuality,
+    AudioRenderer, AudioWireMessage, AudioWireStatus, BAND_NOISE_TABLE_LEN, BLOCK_LEN, BLOCKS_PER_TICK,
+    BandFilterKind, BinauralParams, BinauralSpatialiser, BodyOccluder, BounceLaw, CAVHRTF_HEADER_BYTES,
+    CONTROL_TICK_SAMPLES, ContactImpactSpec, ControlTick, CurvedRayConfig, CurvedRayControl,
+    CurvedRayStopReason, DEFAULT_ECHO_TAPS, DEFAULT_HRTF_BYTES, DEFAULT_HRTF_CITATION,
+    DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind,
+    DelayLine, DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
+    EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, EigenrayOutcome,
+    FDN_LINES, FdnConfig, FdnReverb, FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair,
+    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS,
+    KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
+    LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_CLIPMAP_CELLS, MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS,
+    MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS,
+    MAX_HRTF_FILE_BYTES, MAX_LATE_TICK_EVENTS, MAX_OFFLINE_FRAMES, MAX_PROBE_BOUNCES, MAX_PROBE_GRID_PROBES,
+    MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES,
+    MediumClipmap, MediumClipmapConfig, OCCLUSION_RAYS, OcclusionStats, OnePole, PROBE_MAX_BOUNCES,
+    PROBE_RAYS, PoseKeyframe, PoseTrack, PowerNormControl, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
+    QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE,
+    SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock,
+    SampleLicence, SampleManifest, SampleManifestEntry, SampleManifestError, SampleRegistry, SoundSource,
+    SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial,
+    VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M, WindNoiseSpec, WorkletAudioEngine,
+    band_fresnel_diffraction_gains, closed_form_linear_arc, decode_message, decode_status, default_hrtf_set,
     encode_cavhrtf_bytes, encode_message, encode_status, estimate_hrir_pair_ild_db,
     estimate_hrir_pair_itd_us, evaluate_audio_budget, fibonacci_sphere_direction, fresnel_diffraction_f,
     fresnel_knife_edge_loss_db, fresnel_number, fresnel_parameter, head_shadow_ild_db, limp_mass_law_tl_db,
     listener_basis, listener_pose_from_camera_basis, measure_octave_band_powers, portable_asin,
-    schroeder_t20_x3, sh_basis_n3d, sn3d_to_n3d_factor, solve_retarded_time, sound_speed_from_temperature_c,
-    spherical_direction, trace_echo_fan, trace_echo_taps_for_source, trace_occlusion_and_diffraction,
-    trace_probe, trace_room_decay, trace_surface_reflection_bundle, verify_byte_identity,
+    schroeder_t20_x3, sh_basis_n3d, sn3d_to_n3d_factor, solve_curved_eigenray_outcome, solve_retarded_time,
+    sound_speed_and_derivative_from_temperature_c, sound_speed_from_temperature_c, spherical_direction,
+    theoretical_shadow_zone_distance_m, trace_curved_ray_to_plane, trace_echo_fan,
+    trace_echo_taps_for_source, trace_occlusion_and_diffraction, trace_probe, trace_room_decay,
+    trace_shadow_zone_distance_m, trace_surface_reflection_bundle, verify_byte_identity,
     verify_byte_identity_with_hrtf, woodworth_itd_seconds,
 };
 
@@ -8229,4 +8233,741 @@ cav_validate::case! {
         );
         Measured::Error(worst_err.max(source_rho_err))
     },
+}
+
+cav_validate::case! {
+    test: validation_sa13_curved_arc_and_sound_speed,
+    name: "audio.medium_sa13_arc",
+    subsystem: "audio",
+    slice: "S31",
+    reference: ClosedForm,
+    against: "SA-13: c(T) within 1e-4 of 331.3*sqrt(1+T/273.15); RK4 curved ray in linear c(z) = c0 + g*z lands within 1e-9 m of circular arc R = c(z0)/(|g| cos theta0); controls: straight ray (~69 m off at 300 m, g=0.5) and flipped Snell sign fail",
+    unit: Metres,
+    tolerance: 1e-9,
+    measure: {
+        use cav_validate::Measured;
+
+        // 1. Sound speed c(T) across atmospheric temperatures [-80, 100] °C.
+        let mut worst_c_rel = 0.0_f64;
+        for &temp_c in &[-80.0_f64, -40.0, 0.0, 10.0, 20.0, 35.0, 60.0, 100.0] {
+            let expected = 331.3 * (1.0 + temp_c / 273.15).sqrt();
+            let (got, dc_dt) = sound_speed_and_derivative_from_temperature_c(temp_c);
+            let rel = ((got - expected) / expected).abs();
+            assert!(rel <= 1.0e-4, "SA-13 c({temp_c} C) rel err {rel:e} > 1e-4");
+            worst_c_rel = worst_c_rel.max(rel);
+
+            if temp_c > -80.0 && temp_c < 100.0 {
+                let eps_t = 1.0e-4;
+                let (c_p, _) = sound_speed_and_derivative_from_temperature_c(temp_c + eps_t);
+                let (c_m, _) = sound_speed_and_derivative_from_temperature_c(temp_c - eps_t);
+                let fd_dc = (c_p - c_m) / (2.0 * eps_t);
+                assert!((dc_dt - fd_dc).abs() < 1.0e-8, "dc/dT mismatch at {temp_c}");
+            }
+        }
+        // Control for c(T): frozen 20 °C speed at both -80 °C and +100 °C exceeds 1e-4 by > 1 000x.
+        let frozen_c = sound_speed_from_temperature_c(20.0).unwrap();
+        let cold_expected = 331.3_f64 * (1.0_f64 - 80.0 / 273.15).sqrt();
+        let cold_rel = ((frozen_c - cold_expected) / cold_expected).abs();
+        assert!(cold_rel > 0.20, "frozen c control at -80 C must exceed 20%, got {cold_rel}");
+        let hot_expected = 331.3_f64 * (1.0_f64 + 100.0 / 273.15).sqrt();
+        let hot_rel = ((frozen_c - hot_expected) / hot_expected).abs();
+        assert!(hot_rel > 0.11, "frozen c control at +100 C must exceed 11%, got {hot_rel}");
+
+        // 2. Linear c(z) = c0 + g*z closed-form circular arcs (g = -0.5, +0.5 at 300 m; g = -0.05 at 1000 m; inclined 10°).
+        let c0 = 343.2_f64;
+        let cfg = CurvedRayConfig { step_m: 0.25, max_distance_m: 2_500.0, ..CurvedRayConfig::default() };
+        let cases: &[(f64, f64, f64)] = &[
+            (-0.5, 300.0, 0.0),
+            (0.5, 300.0, 0.0),
+            (-0.05, 1_000.0, 0.0),
+            (-0.5, 200.0, 10.0 / 360.0),
+        ];
+        let mut worst_arc_err_m = 0.0_f64;
+        let mut straight_ctrl_err_m = 0.0_f64;
+        let mut flipped_ctrl_err_m = 0.0_f64;
+
+        for &(g, target_x, theta_turns) in cases {
+            let medium = AcousticMediumField::Analytic(AnalyticMediumProfile::LinearSoundSpeed {
+                base_c_m_s: c0,
+                grad_c_s: Vec3::new(0.0, 0.0, g),
+                ref_pos: Vec3::ZERO,
+            });
+            let (sin_t0, cos_t0) = sin_cos_turns(theta_turns);
+            let launch_dir = Vec3::new(cos_t0, 0.0, sin_t0);
+            let tr = trace_curved_ray_to_plane(
+                &medium,
+                Vec3::ZERO,
+                launch_dir,
+                Vec3::new(target_x, 0.0, 0.0),
+                Vec3::X,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(tr.stop_reason, CurvedRayStopReason::TargetPlaneReached);
+            assert!(
+                (tr.final_state.pos.x - target_x).abs() < 1.0e-12,
+                "plane x landing off: {}",
+                tr.final_state.pos.x
+            );
+            let (z_exact, radius) = closed_form_linear_arc(c0, g, Vec3::ZERO, launch_dir, target_x).unwrap();
+            let err_m = (tr.final_state.pos.z - z_exact).abs();
+            assert!(
+                err_m <= 1.0e-9,
+                "SA-13 arc g={g}, x={target_x}, R={radius:.1}: err={err_m:e} m > 1e-9 m"
+            );
+            assert!(
+                tr.max_hamiltonian_drift < 1.0e-12,
+                "Hamiltonian drift {} too large",
+                tr.max_hamiltonian_drift
+            );
+            worst_arc_err_m = worst_arc_err_m.max(err_m);
+
+            if (g - 0.5).abs() < 1.0e-12 && (target_x - 300.0).abs() < 1.0e-12 {
+                // Paired control 1: straight ray misses by ~69.03 m.
+                let mut straight_cfg = cfg;
+                straight_cfg.control = CurvedRayControl::StraightRayControl;
+                let tr_straight = trace_curved_ray_to_plane(
+                    &medium,
+                    Vec3::ZERO,
+                    launch_dir,
+                    Vec3::new(target_x, 0.0, 0.0),
+                    Vec3::X,
+                    &straight_cfg,
+                )
+                .unwrap();
+                straight_ctrl_err_m = (tr_straight.final_state.pos.z - z_exact).abs();
+                assert!(
+                    (straight_ctrl_err_m - 69.03).abs() < 0.5,
+                    "straight-ray control expected ~69.03 m off, got {straight_ctrl_err_m}"
+                );
+
+                // Paired control 2a: flipped Snell sign misses circular arc vastly (> 100 m).
+                let mut flip_cfg = cfg;
+                flip_cfg.control = CurvedRayControl::FlippedSnellSignControl;
+                let tr_flip = trace_curved_ray_to_plane(
+                    &medium,
+                    Vec3::ZERO,
+                    launch_dir,
+                    Vec3::new(target_x, 0.0, 0.0),
+                    Vec3::X,
+                    &flip_cfg,
+                )
+                .unwrap();
+                flipped_ctrl_err_m = (tr_flip.final_state.pos.z - z_exact).abs();
+                assert!(flipped_ctrl_err_m > 100.0, "flipped Snell control got {flipped_ctrl_err_m}");
+            }
+        }
+
+        eprintln!(
+            "SA-13-ARC: worst_arc_err={worst_arc_err_m:e} m, worst_c_rel={worst_c_rel:e}, \
+             straight_ctrl={straight_ctrl_err_m:.3} m, flipped_snell_ctrl={flipped_ctrl_err_m:.3} m"
+        );
+        Measured::Error(worst_arc_err_m)
+    },
+}
+
+cav_validate::case! {
+    test: validation_sa13_shadow_zone_distance,
+    name: "audio.medium_sa13_shadow_zone",
+    subsystem: "audio",
+    slice: "S31",
+    reference: ClosedForm,
+    against: "SA-13: upward-refracting shadow-zone distance equals sqrt(2R)*(sqrt(h_s)+sqrt(h_r)) within 3 % for dc/dz < 0 and upwind du/dz; control: flipped Snell sign produces no upward shadow zone",
+    unit: Relative,
+    tolerance: 0.03,
+    measure: {
+        use cav_validate::Measured;
+
+        let c0 = 343.2_f64;
+        let cfg = CurvedRayConfig { step_m: 0.25, max_distance_m: 1_000.0, ..CurvedRayConfig::default() };
+
+        // Case A: upward-refracting sound-speed gradient dc/dz = -0.2 s^-1 (R = 1716 m, h_s = h_r = 2 m -> 165.7 m).
+        let med_c_grad = AcousticMediumField::Analytic(AnalyticMediumProfile::LinearSoundSpeed {
+            base_c_m_s: c0,
+            grad_c_s: Vec3::new(0.0, 0.0, -0.2),
+            ref_pos: Vec3::ZERO,
+        });
+        let d_a = trace_shadow_zone_distance_m(
+            &med_c_grad,
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            2.0,
+            0.0,
+            &cfg,
+        )
+        .unwrap()
+        .expect("shadow zone for dc/dz = -0.2");
+        let theory_a = theoretical_shadow_zone_distance_m(c0 / 0.2, 2.0, 2.0);
+        let rel_a = ((d_a - theory_a) / theory_a).abs();
+        assert!(rel_a <= 0.03, "SA-13 shadow A: traced={d_a:.3}, theory={theory_a:.3}, rel={rel_a:.4}");
+
+        // Case B: asymmetric heights h_s = 3.0 m, h_r = 1.5 m at dc/dz = -0.5 s^-1.
+        let med_b = AcousticMediumField::Analytic(AnalyticMediumProfile::LinearSoundSpeed {
+            base_c_m_s: c0,
+            grad_c_s: Vec3::new(0.0, 0.0, -0.5),
+            ref_pos: Vec3::ZERO,
+        });
+        let d_b = trace_shadow_zone_distance_m(
+            &med_b,
+            Vec3::new(0.0, 0.0, 3.0),
+            Vec3::X,
+            1.5,
+            0.0,
+            &cfg,
+        )
+        .unwrap()
+        .expect("shadow zone for dc/dz = -0.5");
+        let theory_b = theoretical_shadow_zone_distance_m(c0 / 0.5, 3.0, 1.5);
+        let rel_b = ((d_b - theory_b) / theory_b).abs();
+        assert!(rel_b <= 0.03, "SA-13 shadow B: traced={d_b:.3}, theory={theory_b:.3}, rel={rel_b:.4}");
+
+        // Case C: upwind wind shear u_x(z) = +0.2 * z with propagation along -x (upwind!).
+        let t20 = 20.0_f64;
+        let c20 = sound_speed_from_temperature_c(t20).unwrap();
+        let med_wind = AcousticMediumField::Analytic(AnalyticMediumProfile::LinearTemperatureAndWind {
+            base_temp_c: t20,
+            grad_temp_c_per_m: Vec3::ZERO,
+            base_wind_m_s: Vec3::ZERO,
+            wind_jacobian: [[0.0, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            ref_pos: Vec3::ZERO,
+        });
+        let d_wind = trace_shadow_zone_distance_m(
+            &med_wind,
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            2.0,
+            0.0,
+            &cfg,
+        )
+        .unwrap()
+        .expect("shadow zone for upwind shear");
+        let theory_wind = theoretical_shadow_zone_distance_m(c20 / 0.2, 2.0, 2.0);
+        let rel_wind = ((d_wind - theory_wind) / theory_wind).abs();
+        assert!(
+            rel_wind <= 0.03,
+            "SA-13 shadow wind: traced={d_wind:.3}, theory={theory_wind:.3}, rel={rel_wind:.4}"
+        );
+
+        // Paired control 2b: flipped Snell sign bends horizontal rays downward -> no upward shadow zone.
+        let mut flip_cfg = cfg;
+        flip_cfg.control = CurvedRayControl::FlippedSnellSignControl;
+        let flip_shadow = trace_shadow_zone_distance_m(
+            &med_c_grad,
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            2.0,
+            0.0,
+            &flip_cfg,
+        )
+        .unwrap();
+        assert!(flip_shadow.is_none(), "flipped Snell sign must fail shadow-zone geometry, got {flip_shadow:?}");
+
+        let worst_rel = rel_a.max(rel_b).max(rel_wind);
+        eprintln!(
+            "SA-13-SHADOW: d_a={d_a:.3}/{theory_a:.3} ({rel_a:.5}), \
+             d_b={d_b:.3}/{theory_b:.3} ({rel_b:.5}), \
+             d_wind={d_wind:.3}/{theory_wind:.3} ({rel_wind:.5}), flip_ctrl=None"
+        );
+        Measured::Error(worst_rel)
+    },
+}
+
+cav_validate::case! {
+    test: validation_sa13_off_is_bit_identical,
+    name: "audio.medium_sa13_off_identity",
+    subsystem: "audio",
+    slice: "S31",
+    reference: Exact,
+    against: "SA-13: coupling off (disabled or uniform T, u = 0 clipmap) is bit-identical (0 differing bits) to the uncoupled tracer; control: non-zero off-state residue produces > 0 differing bits",
+    unit: Count,
+    tolerance: 0.0,
+    measure: {
+        use cav_validate::Measured;
+
+        let mut ear = [0.0; EAR_BANDS];
+        ear[4] = 0.05;
+        let src = SoundSource::try_new(
+            SourceId(13),
+            SourceAttachment::World(Pose::at(Vec3::new(140.0, 5.0, 2.0))),
+            ear,
+            [0.0; INFRA_BANDS],
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::Tone { frequency_hz: 440.0, phase_turns: 0.0 },
+        )
+        .unwrap();
+
+        let mut occ = Occupancy::new(
+            WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 },
+            std::iter::empty(),
+        );
+        let mut edits = Vec::new();
+        for iz in 0..16i64 {
+            for iy in -12..=12i64 {
+                for ix in 140..144i64 {
+                    edits.push(([ix, iy, iz], true));
+                }
+            }
+        }
+        occ = occ.with_cell_edits(&edits);
+        let mat = AcousticWorld::default_concrete_material();
+        let world = Arc::new(
+            AcousticWorld::try_from_static(Some(Arc::new(occ)), vec![mat], BTreeMap::new(), mat).unwrap(),
+        );
+
+        let clock = SampleClock::default_48k();
+        let listener_pose = Pose::at(Vec3::new(0.0, 0.0, 2.0));
+        let frames = 2_048usize;
+
+        let render_for = |model: &DirectModel| -> (Vec<TickSnapshot>, OcclusionStats, Vec<u8>) {
+            let (snaps, stats) = model.build_snapshots_for_frames_with_bodies(
+                &clock,
+                frames,
+                std::slice::from_ref(&src),
+                |_| listener_pose,
+                |s, _| match s.attachment() {
+                    SourceAttachment::World(p) => p,
+                    _ => Pose::at(Vec3::ZERO),
+                },
+                |_, _| Pose::at(Vec3::ZERO),
+            );
+            let rendered = AudioRenderer::render_offline(
+                vec![src.clone()],
+                snaps.clone(),
+                frames,
+                model.config().render_config(),
+            )
+            .unwrap();
+            (snaps, stats, rendered.to_f64_le_bytes())
+        };
+
+        // 1. Baseline uncoupled R2 model.
+        let base_cfg = DirectConfig { rung: QualityRung::R2, ..DirectConfig::default() };
+        let base_model = DirectModel::try_with_world(base_cfg, Arc::clone(&world)).unwrap();
+        let (base_snaps, base_stats, base_bytes) = render_for(&base_model);
+
+        // 2. Coupling toggled on, uniform quiescent MediumClipmap (T = 20 C, u = 0).
+        let uniform_clip = Arc::new(
+            MediumClipmap::uniform(
+                listener_pose.position,
+                MediumClipmapConfig {
+                    dims: [16, 16, 16],
+                    cell_size_m: 2.0,
+                    ambient_temperature_c: base_cfg.air.temperature_c(),
+                },
+            )
+            .unwrap(),
+        );
+        let mut unif_cfg = base_cfg;
+        unif_cfg.medium_coupling.enabled = true;
+        unif_cfg.medium_coupling.min_distance_m = 0.0;
+        let unif_model = DirectModel::try_with_world(unif_cfg, Arc::clone(&world))
+            .unwrap()
+            .with_medium(Arc::new(AcousticMediumField::Clipmap(uniform_clip)));
+        let (unif_snaps, unif_stats, unif_bytes) = render_for(&unif_model);
+
+        // 3. Coupling toggled off, non-uniform medium attached (must still ignore it bit-for-bit!).
+        let nonunif = Arc::new(AcousticMediumField::Analytic(AnalyticMediumProfile::LinearSoundSpeed {
+            base_c_m_s: 343.2,
+            grad_c_s: Vec3::new(0.0, 0.0, -0.5),
+            ref_pos: Vec3::ZERO,
+        }));
+        let disabled_model = DirectModel::try_with_world(base_cfg, Arc::clone(&world))
+            .unwrap()
+            .with_medium(nonunif);
+        let (dis_snaps, dis_stats, dis_bytes) = render_for(&disabled_model);
+
+        assert_eq!(base_snaps, unif_snaps, "uniform quiescent medium altered TickSnapshot");
+        assert_eq!(base_snaps, dis_snaps, "disabled medium coupling altered TickSnapshot");
+        assert_eq!(base_stats, unif_stats, "uniform quiescent medium altered OcclusionStats");
+        assert_eq!(base_stats, dis_stats, "disabled medium coupling altered OcclusionStats");
+
+        let diff_bits_unif: u64 = base_bytes
+            .iter()
+            .zip(unif_bytes.iter())
+            .map(|(&a, &b)| u64::from((a ^ b).count_ones()))
+            .sum();
+        let diff_bits_dis: u64 = base_bytes
+            .iter()
+            .zip(dis_bytes.iter())
+            .map(|(&a, &b)| u64::from((a ^ b).count_ones()))
+            .sum();
+        assert_eq!(diff_bits_unif, 0, "uniform quiescent medium differed by {diff_bits_unif} bits");
+        assert_eq!(diff_bits_dis, 0, "disabled medium differed by {diff_bits_dis} bits");
+
+        // Paired control 3: non-zero off-state residue produces > 0 differing bits.
+        let mut ctrl_cfg = base_cfg;
+        ctrl_cfg.medium_coupling.control = CurvedRayControl::NonZeroOffResidueControl;
+        let ctrl_model = DirectModel::try_with_world(ctrl_cfg, Arc::clone(&world)).unwrap();
+        let (_, _, ctrl_bytes) = render_for(&ctrl_model);
+        let ctrl_diff_bits: u64 = base_bytes
+            .iter()
+            .zip(ctrl_bytes.iter())
+            .map(|(&a, &b)| u64::from((a ^ b).count_ones()))
+            .sum();
+        assert!(ctrl_diff_bits > 0, "non-zero off-residue control must differ in output bits");
+
+        eprintln!(
+            "SA-13-OFF: diff_bits_unif={diff_bits_unif}, diff_bits_dis={diff_bits_dis}, \
+             ctrl_diff_bits={ctrl_diff_bits}"
+        );
+        Measured::Error((diff_bits_unif + diff_bits_dis) as f64)
+    },
+}
+
+#[test]
+fn sa13_mac_grid_clipmap_wind_convection_and_hamiltonian() {
+    use cav_core::fluid::{FluidDims, FluidGridF64, FluidParams, SolidMask};
+
+    // Build an S8 MacGrid<f64> representing an atmospheric shear layer u_x(z) = 0.25 * z
+    // and mild thermal stratification theta(z) = 0.05 * z.
+    let dims = FluidDims::new(64, 8, 24, 2.0, Vec3::new(-10.0, -8.0, 0.0)).unwrap();
+    let mut fluid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+    let shear = 0.25_f64;
+    let temp_grad = 0.05_f64;
+    for k in 0..dims.nz {
+        let zc = dims.origin.z + (k as f64 + 0.5) * dims.h;
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                fluid.theta[dims.cell_idx(i, j, k)] = temp_grad * zc;
+            }
+            for i in 0..=dims.nx {
+                fluid.u[dims.u_idx(i, j, k)] = shear * zc;
+            }
+        }
+    }
+
+    let clip_cfg = MediumClipmapConfig { dims: [48, 8, 16], cell_size_m: 2.0, ambient_temperature_c: 20.0 };
+    let clip_a = MediumClipmap::from_mac_grid(&fluid, Vec3::new(30.1, 0.2, 16.3), clip_cfg).unwrap();
+    let clip_b = MediumClipmap::from_mac_grid(&fluid, Vec3::new(31.8, 1.7, 17.9), clip_cfg).unwrap();
+    assert_eq!(clip_a.origin(), clip_b.origin(), "world-snapped clipmap origin must not crawl within cell");
+
+    // Verify 64^3 f16 packing produces exact 2 MiB (2 097 152 B) payload and round-trips accurately.
+    let packed_64_len = MAX_CLIPMAP_CELLS * 8;
+    assert_eq!(packed_64_len, 2_097_152);
+    let packed = clip_a.to_f16_packed();
+    let unpacked = MediumClipmap::from_f16_packed(&packed, 20.0).unwrap();
+    let s_orig = clip_a.sample(Vec3::new(30.0, 0.0, 12.0));
+    let s_f16 = unpacked.sample(Vec3::new(30.0, 0.0, 12.0));
+    assert!((s_orig.temperature_c - s_f16.temperature_c).abs() < 0.05);
+    assert!((s_orig.wind_m_s.x - s_f16.wind_m_s.x).abs() < 0.02);
+
+    // Compare MacGrid clipmap sample against exact profile inside the fluid volume.
+    let p_check = Vec3::new(30.0, 0.0, 12.0);
+    assert!((s_orig.temperature_c - (20.0 + temp_grad * 12.0)).abs() < 1e-12);
+    assert!((s_orig.wind_m_s.x - shear * 12.0).abs() < 1e-12);
+    assert!((s_orig.grad_wind[0][2] - shear).abs() < 1e-12);
+
+    let med = AcousticMediumField::Clipmap(Arc::new(clip_a));
+    let ray_cfg = CurvedRayConfig { step_m: 0.25, max_distance_m: 200.0, ..CurvedRayConfig::default() };
+
+    // Downwind (+x, du_x/dz > 0, plus mild +dT/dz > 0): bends DOWNWARD and arrives faster than u=0.
+    let launch_z = 12.0_f64;
+    let start_dn = Vec3::new(0.0, 0.0, launch_z);
+    let tr_dn =
+        trace_curved_ray_to_plane(&med, start_dn, Vec3::X, Vec3::new(60.0, 0.0, 0.0), Vec3::X, &ray_cfg)
+            .unwrap();
+    assert!(
+        tr_dn.final_state.pos.z < launch_z - 0.1,
+        "downwind ray must bend downward, got z={}",
+        tr_dn.final_state.pos.z
+    );
+    assert!(tr_dn.max_hamiltonian_drift < 1e-11);
+
+    // Upwind (-x, du_x/dz > 0 overrides small dT/dz = 0.05*0.585 = 0.029 < 0.25): bends UPWARD and arrives slower.
+    let start_up = Vec3::new(60.0, 0.0, launch_z);
+    let tr_up = trace_curved_ray_to_plane(
+        &med,
+        start_up,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        &ray_cfg,
+    )
+    .unwrap();
+    assert!(
+        tr_up.final_state.pos.z > launch_z + 0.1,
+        "upwind ray must bend upward, got z={}",
+        tr_up.final_state.pos.z
+    );
+    assert!(
+        tr_dn.final_state.time_s < tr_up.final_state.time_s,
+        "downwind travel time ({}) must be shorter than upwind ({})",
+        tr_dn.final_state.time_s,
+        tr_up.final_state.time_s
+    );
+
+    // Flipped Snell sign control bends downwind UPWARD and upwind DOWNWARD (wrong!).
+    let mut flip_cfg = ray_cfg;
+    flip_cfg.control = CurvedRayControl::FlippedSnellSignControl;
+    let tr_dn_flip =
+        trace_curved_ray_to_plane(&med, start_dn, Vec3::X, Vec3::new(60.0, 0.0, 0.0), Vec3::X, &flip_cfg)
+            .unwrap();
+    assert!(tr_dn_flip.final_state.pos.z > launch_z + 0.1);
+    let tr_up_flip = trace_curved_ray_to_plane(
+        &med,
+        start_up,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        &flip_cfg,
+    )
+    .unwrap();
+    assert!(
+        tr_up_flip.final_state.pos.z < launch_z - 0.1,
+        "flipped Snell upwind ray must bend downward, got z={}",
+        tr_up_flip.final_state.pos.z
+    );
+
+    // Check out-of-range temperature rejection in MediumClipmap::from_mac_grid (no silent clamping).
+    let mut bad_fluid = fluid;
+    bad_fluid.theta.fill(200.0); // 20 + 200 = 220 °C > MAX_AIR_TEMPERATURE_C (100 °C)
+    let bad_clip = MediumClipmap::from_mac_grid(&bad_fluid, Vec3::new(30.0, 0.0, 12.0), clip_cfg);
+    assert!(matches!(bad_clip, Err(AudioError::InvalidAirMedium { field: "temperature_c", .. })));
+
+    // Check Snell slowness conservation p_x = const in stratified shear.
+    let p0_x = 1.0 / (s_orig.sound_speed_m_s + s_orig.wind_m_s.x);
+    assert!((tr_dn.final_state.slowness.x - p0_x).abs() < 1e-13);
+    let _ = p_check;
+}
+
+#[test]
+fn sa13_direct_model_eigenray_refracts_delay_arrival_dir_and_shadow() {
+    let mut ear = [0.0; EAR_BANDS];
+    ear[4] = 0.1;
+    let src = SoundSource::try_new(
+        SourceId(99),
+        SourceAttachment::World(Pose::at(Vec3::new(0.0, 0.0, 2.0))),
+        ear,
+        [0.0; INFRA_BANDS],
+        Directivity::Monopole,
+        GainLaw::FreeField,
+        Generator::Tone { frequency_hz: 500.0, phase_turns: 0.0 },
+    )
+    .unwrap();
+
+    // Upwind shear: u_x(z) = -0.25 * z along +x (R = 343.2 / 0.25 = 1372.8 m, h_s=h_r=2 m -> d_shadow ~ 148 m).
+    let med = Arc::new(AcousticMediumField::Analytic(AnalyticMediumProfile::LinearTemperatureAndWind {
+        base_temp_c: 20.0,
+        grad_temp_c_per_m: Vec3::ZERO,
+        base_wind_m_s: Vec3::ZERO,
+        wind_jacobian: [[0.0, 0.0, -0.25], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ref_pos: Vec3::ZERO,
+    }));
+
+    let mut cfg = DirectConfig {
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        ..DirectConfig::default()
+    };
+    cfg.medium_coupling.enabled = true;
+    cfg.medium_coupling.min_distance_m = 0.0;
+    cfg.medium_coupling.ground_z_m = Some(0.0);
+
+    let coupled_model = DirectModel::try_new(cfg).unwrap().with_medium(Arc::clone(&med));
+    let uncoupled_cfg = DirectConfig {
+        spatial_mode: SpatialMode::Hrtf(HrtfInterpolation::TimeAligned),
+        ..DirectConfig::default()
+    };
+    let uncoupled_model = DirectModel::try_new(uncoupled_cfg).unwrap();
+    let clock = SampleClock::default_48k();
+
+    // 1. Inside illuminated zone (d = 80 m < ~148 m): curved eigenray arrives slower (upwind) and
+    // refracted arrival direction tilts downward (apparent source lower than straight chord).
+    let lit_listener = Pose::at(Vec3::new(80.0, 0.0, 2.0));
+    let snap_coupled = coupled_model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| lit_listener,
+        |_, _| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+    );
+    let snap_uncoupled = uncoupled_model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| lit_listener,
+        |_, _| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+    );
+    assert!(
+        snap_coupled.sources[0].delay_samples > snap_uncoupled.sources[0].delay_samples + 0.5,
+        "upwind convection must increase propagation delay: {} vs {}",
+        snap_coupled.sources[0].delay_samples,
+        snap_uncoupled.sources[0].delay_samples
+    );
+    let bin_c = snap_coupled.sources[0].binaural.as_ref().unwrap();
+    let bin_u = snap_uncoupled.sources[0].binaural.as_ref().unwrap();
+    assert!(bin_c.distance_gain_knots[0].0 > 0.0);
+    // Verify listener-frame vertical arrival direction (dir_listener.z) tilts downward when
+    // refracted ray arcs down and back up to the listener.
+    match (bin_c.spatialiser, bin_u.spatialiser) {
+        (
+            BinauralSpatialiser::Hrtf { dir_listener: dir_c, .. },
+            BinauralSpatialiser::Hrtf { dir_listener: dir_u, .. },
+        ) => {
+            assert!(
+                dir_c.z < dir_u.z - 0.01,
+                "curved upward-refracting arrival dir_listener.z ({}) must tilt below straight chord ({})",
+                dir_c.z,
+                dir_u.z
+            );
+        }
+        other => panic!("expected BinauralSpatialiser::Hrtf, got {other:?}"),
+    }
+    let mut dummy_stats = OcclusionStats::default();
+    let eig_lit = solve_curved_eigenray_outcome(
+        &med,
+        None,
+        Vec3::new(0.0, 0.0, 2.0),
+        lit_listener.position,
+        &|_| Pose::at(Vec3::ZERO),
+        &CurvedRayConfig::default(),
+        &mut dummy_stats,
+    )
+    .unwrap();
+    match eig_lit {
+        EigenrayOutcome::Converged(e) => {
+            assert!(e.arrival_dir.z > 0.01, "expected upward arrival slope, got {:?}", e.arrival_dir);
+            assert!(e.direction_to_source.z < -0.01);
+        }
+        other => panic!("expected Converged eigenray, got {other:?}"),
+    }
+
+    // 2. Deep in the upward-refracting shadow zone (d = 220 m > ~148 m): direct path is shadowed!
+    let shadow_listener = Pose::at(Vec3::new(220.0, 0.0, 2.0));
+    let snap_shadow = coupled_model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| shadow_listener,
+        |_, _| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+    );
+    assert_eq!(
+        snap_shadow.sources[0].band_gains, [0.0; EAR_BANDS],
+        "listener in upward-refracting shadow zone must be shadowed"
+    );
+
+    // 3. Curved ray arching OVER a voxel wall that blocks the straight chord (regression for
+    // curved_path_is_clear polyline distance accumulation).
+    // Downward-refracting c(z) = 343.2 + 0.5*z bends rays upward-then-downward: over d = 120 m from
+    // z = 2.0 m, the arc apex reaches ~4.62 m at x = 60 m.
+    let arch_med = Arc::new(AcousticMediumField::Analytic(AnalyticMediumProfile::LinearSoundSpeed {
+        base_c_m_s: 343.2,
+        grad_c_s: Vec3::new(0.0, 0.0, 0.5),
+        ref_pos: Vec3::ZERO,
+    }));
+    let mut occ_low_wall =
+        Occupancy::new(WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 }, std::iter::empty());
+    let mut low_edits = Vec::new();
+    for iz in 0..7i64 {
+        // z in [0, 3.5 m) blocks straight chord at z = 2.0 m, clears curved apex at ~4.62 m
+        for iy in -6..=6i64 {
+            for ix in 118..122i64 {
+                // x in [59, 61 m)
+                low_edits.push(([ix, iy, iz], true));
+            }
+        }
+    }
+    occ_low_wall = occ_low_wall.with_cell_edits(&low_edits);
+    let mat = AcousticWorld::default_concrete_material();
+    let low_wall_world = Arc::new(
+        AcousticWorld::try_from_static(Some(Arc::new(occ_low_wall)), vec![mat], BTreeMap::new(), mat)
+            .unwrap(),
+    );
+    let mut arch_stats = OcclusionStats::default();
+    let arch_outcome = solve_curved_eigenray_outcome(
+        &arch_med,
+        Some(&low_wall_world),
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(120.0, 0.0, 2.0),
+        &|_| Pose::at(Vec3::ZERO),
+        &CurvedRayConfig::default(),
+        &mut arch_stats,
+    )
+    .unwrap();
+    assert!(
+        matches!(arch_outcome, EigenrayOutcome::Converged(_)),
+        "curved ray must clear low wall at x=60 m (apex ~4.62 m > 3.5 m), got {arch_outcome:?}"
+    );
+    let mut r2_arch_cfg = DirectConfig { rung: QualityRung::R2, ..DirectConfig::default() };
+    r2_arch_cfg.medium_coupling.enabled = true;
+    r2_arch_cfg.medium_coupling.min_distance_m = 0.0;
+    let r2_arch_model = DirectModel::try_with_world(r2_arch_cfg, Arc::clone(&low_wall_world))
+        .unwrap()
+        .with_medium(Arc::clone(&arch_med));
+    let snap_arch = r2_arch_model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&src),
+        |_| Pose::at(Vec3::new(120.0, 0.0, 2.0)),
+        |_, _| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+    );
+    assert!(
+        snap_arch.sources[0].band_gains[4] > 0.5,
+        "R2 DirectModel must pass curved path over low wall without -60 dB straight-chord wall TL, got {}",
+        snap_arch.sources[0].band_gains[4]
+    );
+
+    // Taller wall (z in [0, 6.0 m)) blocks BOTH straight chord and curved arc -> Blocked.
+    let mut tall_edits = low_edits;
+    for iz in 7..12i64 {
+        for iy in -6..=6i64 {
+            for ix in 118..122i64 {
+                tall_edits.push(([ix, iy, iz], true));
+            }
+        }
+    }
+    let occ_tall_wall =
+        Occupancy::new(WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 }, std::iter::empty())
+            .with_cell_edits(&tall_edits);
+    let tall_wall_world = Arc::new(
+        AcousticWorld::try_from_static(Some(Arc::new(occ_tall_wall)), vec![mat], BTreeMap::new(), mat)
+            .unwrap(),
+    );
+    let tall_outcome = solve_curved_eigenray_outcome(
+        &arch_med,
+        Some(&tall_wall_world),
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(120.0, 0.0, 2.0),
+        &|_| Pose::at(Vec3::ZERO),
+        &CurvedRayConfig::default(),
+        &mut arch_stats,
+    )
+    .unwrap();
+    assert_eq!(tall_outcome, EigenrayOutcome::Blocked, "tall wall must block curved ray");
+
+    // 4. OutOfRange (source == listener or exhausted ray budget) falls back cleanly without silencing.
+    let oor_same = solve_curved_eigenray_outcome(
+        &med,
+        None,
+        Vec3::new(10.0, 0.0, 2.0),
+        Vec3::new(10.0, 0.0, 2.0),
+        &|_| Pose::at(Vec3::ZERO),
+        &CurvedRayConfig::default(),
+        &mut dummy_stats,
+    )
+    .unwrap();
+    assert_eq!(oor_same, EigenrayOutcome::OutOfRange);
+    let oor_budget = solve_curved_eigenray_outcome(
+        &med,
+        None,
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(80.0, 0.0, 2.0),
+        &|_| Pose::at(Vec3::ZERO),
+        &CurvedRayConfig { max_steps: 4, ..CurvedRayConfig::default() },
+        &mut dummy_stats,
+    )
+    .unwrap();
+    assert_eq!(oor_budget, EigenrayOutcome::OutOfRange);
+
+    let snap_colocated = coupled_model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        &[src],
+        |_| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+        |_, _| Pose::at(Vec3::new(0.0, 0.0, 2.0)),
+    );
+    assert!(
+        snap_colocated.sources[0].binaural.as_ref().unwrap().distance_gain_knots[0].0 > 0.0,
+        "OutOfRange (co-located source/listener) must fall back to direct geometry, not silence"
+    );
 }
