@@ -574,8 +574,17 @@ impl Remote {
         // The first workers must start, or there is no lane: the page then runs the jobs itself.
         for action in first {
             if let crate::lane::Action::Spawn(index) = action {
-                let worker = remote.spawn(index)?;
-                remote.0.borrow_mut().workers[index] = Some(worker);
+                match remote.spawn(index) {
+                    Ok(worker) => remote.0.borrow_mut().workers[index] = Some(worker),
+                    Err(why) => {
+                        for existing in remote.0.borrow_mut().workers.iter_mut() {
+                            if let Some(worker) = existing.take() {
+                                worker.terminate();
+                            }
+                        }
+                        return Err(why);
+                    }
+                }
             }
         }
         Ok(remote)
@@ -589,7 +598,9 @@ impl Remote {
                 Action::Spawn(index) => match self.spawn(index) {
                     Ok(worker) => self.0.borrow_mut().workers[index] = Some(worker),
                     Err(why) => {
-                        log::error!("the forward stage's worker {index} could not be started again: {why}")
+                        log::error!("the forward stage's worker {index} could not be started again: {why}");
+                        let more = self.0.borrow_mut().lane.failed(index, &why, now_ms());
+                        self.apply(more);
                     }
                 },
                 Action::Terminate(index) => {
@@ -714,9 +725,10 @@ impl Remote {
     /// Asks the lane what to do now, and does it.
     fn pump(&self) {
         // The lane records a mesh as sent to a worker only when the page holds it to send
-        // (S19's second review, J1).
+        // (S19's second review, J1), and records a world only when `world::wire` holds it.
         let held = |hash: &str| cav_sim::assets::held(hash).is_some();
-        let actions = self.0.borrow_mut().lane.pump(now_ms(), &held);
+        let has_world = cav_engine::world::wire::has_world;
+        let actions = self.0.borrow_mut().lane.pump(now_ms(), &held, &has_world);
         self.apply(actions);
     }
 }
@@ -742,8 +754,16 @@ impl cav_engine::world::wire::Remote for Remote {
         ticket
     }
 
+    fn flush(&self) {
+        self.pump();
+    }
+
     fn take(&self, ticket: u64) -> Option<Vec<u8>> {
         self.pump();
+        self.0.borrow_mut().lane.take(ticket)
+    }
+
+    fn take_ready(&self, ticket: u64) -> Option<Vec<u8>> {
         self.0.borrow_mut().lane.take(ticket)
     }
 
@@ -759,7 +779,7 @@ impl cav_engine::world::wire::Remote for Remote {
 impl cav_render::world::auto_light_wire::Remote for Remote {
     fn send(
         &self,
-        world_hash: u64,
+        _world_hash: u64,
         world_spec: &cav_sim::world::WorldSpec,
         params: cav_sim::world::light::LightParams,
         resident: &std::collections::BTreeMap<
@@ -767,8 +787,9 @@ impl cav_render::world::auto_light_wire::Remote for Remote {
             std::sync::Arc<cav_core::voxel::world::ChunkCells>,
         >,
     ) -> u64 {
-        cav_engine::world::wire::hold_world(world_hash, world_spec);
-        let request = cav_engine::world::wire::light_request(world_hash, params, resident);
+        let wire_key = cav_engine::world::wire::spec_cache_key(world_spec);
+        cav_engine::world::wire::hold_world(wire_key, world_spec);
+        let request = cav_engine::world::wire::light_request(wire_key, params, resident);
         let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::World, request, now_ms());
         self.pump();
         ticket

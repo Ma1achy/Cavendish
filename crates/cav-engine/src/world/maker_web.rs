@@ -23,8 +23,10 @@ pub const fn can_wait() -> bool {
 
 /// Web-worker maker for one world, tracking tickets in flight across the browser worker pool.
 pub(super) struct Maker {
-    /// The world it makes.
+    /// Disk-cache hash of the world (`WorldSpec::hash`).
     pub hash: u64,
+    /// Full-specification worker key (`wire::spec_cache_key`).
+    pub wire_key: u64,
     /// Whether coarse levels build linked smooth `SurfaceMesh`es.
     pub use_cut: bool,
     /// Minimum coarse LOD level that builds smooth Dual Contouring `SurfaceMesh`es.
@@ -39,8 +41,10 @@ pub(super) struct Maker {
 
 impl Maker {
     /// Creates a web maker bound to the currently installed [`wire::Remote`], if any.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hash: u64,
+        wire_key: u64,
         use_cut: bool,
         surface_min_level: u8,
         _world: Arc<World>,
@@ -52,6 +56,7 @@ impl Maker {
         let threads = remote.as_ref().map_or(threads, |r| r.workers()).max(1);
         Self {
             hash,
+            wire_key,
             use_cut,
             surface_min_level,
             threads,
@@ -64,7 +69,7 @@ impl Maker {
     /// Hands `want` to the browser Web Worker pool.
     pub fn send(&mut self, want: Want, _prof_ctx: cav_prof::Context) {
         let Some(remote) = &self.remote else { return };
-        let req = wire::make_request(self.hash, self.use_cut, self.surface_min_level, want);
+        let req = wire::make_request(self.wire_key, self.use_cut, self.surface_min_level, want);
         let ticket = remote.send(req);
         self.tickets.push((ticket, want));
         self.in_flight.insert(want);
@@ -77,10 +82,13 @@ impl Maker {
             self.tickets.clear();
             return Vec::new();
         };
+        if !self.tickets.is_empty() {
+            remote.flush();
+        }
         let mut out = Vec::new();
         let mut pending = Vec::with_capacity(self.tickets.len());
         for (ticket, want) in self.tickets.drain(..) {
-            if let Some(bytes) = remote.take(ticket) {
+            if let Some(bytes) = remote.take_ready(ticket) {
                 self.in_flight.remove(&want);
                 let made = if bytes.is_empty() {
                     Made::Refused(format!(

@@ -4167,6 +4167,7 @@ struct AutoLightVolume {
     occ: ShadowOccupancyLock,
     occ_print: u64,
     glow_print: u64,
+    spec_key: u64,
     last_frame_rev: Option<(u64, u64)>,
     sim_world: Option<Arc<cav_sim::world::World>>,
     emitter_tree: cav_sim::world::emitters::EmitterTree,
@@ -4263,8 +4264,10 @@ impl AutoLightVolume {
         let mut began_fade = false;
         if glow_changed {
             self.glow_print = glow_print;
-            let sim_world =
-                self.sim_world.get_or_insert_with(|| Arc::new(cav_sim::world::World::new(world_spec)));
+            self.spec_key = world_spec.full_spec_hash();
+            // Always rebuild `World` on glow/material changes (`WorldSpec::hash` omits appearance).
+            let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
+            self.sim_world = Some(Arc::clone(&sim_world));
             match sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks)) {
                 Ok(Some((tree, flat))) => {
                     self.emitter_tree = tree;
@@ -4358,6 +4361,11 @@ impl AutoLightVolume {
                         max_block_shift,
                     );
                     if !glow_changed && !emitter_dirty_chunks.is_empty() {
+                        let cur_spec_key = world_spec.full_spec_hash();
+                        if self.spec_key != cur_spec_key {
+                            self.spec_key = cur_spec_key;
+                            self.sim_world = Some(Arc::new(cav_sim::world::World::new(world_spec)));
+                        }
                         let sim_world = self
                             .sim_world
                             .get_or_insert_with(|| Arc::new(cav_sim::world::World::new(world_spec)));
@@ -4443,7 +4451,32 @@ impl AutoLightVolume {
 
 enum AutoLightState {
     Empty,
+    AwaitingEmissiveChunks { occ_print: u64, glow_print: u64, last_frame_rev: Option<(u64, u64)> },
     Active(Box<AutoLightVolume>),
+}
+
+/// Frame snapshot captured when an off-thread `AutoLightJob` begins so mid-flight glow or chunk
+/// edits/arrivals before completion are reconciled in `AutoLightVolume::update_from_chunks`.
+struct AutoLightLaunch {
+    occ: ShadowOccupancyLock,
+    occ_print: u64,
+    glow_print: u64,
+    last_frame_rev: Option<(u64, u64)>,
+}
+
+impl AutoLightLaunch {
+    fn from_frame(frame: &WorldFrame) -> Self {
+        let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
+            chunks: Arc::new(frame.chunks.clone()),
+            bricks: Arc::new(frame.bricks.clone()),
+        })));
+        Self {
+            occ,
+            occ_print: occupancy_fingerprint(&frame.chunks, &frame.bricks),
+            glow_print: glow_fingerprint(&frame.glow),
+            last_frame_rev: (frame.revision != 0).then_some((frame.world, frame.revision)),
+        }
+    }
 }
 
 struct AutoFloodVolume {
@@ -4482,6 +4515,8 @@ pub struct WorldGpu {
     auto_light: Option<(u64, AutoLightState)>,
     /// In-flight off-thread `(World::new + build_flat_light_and_tree)` build for frame 0.
     auto_light_job: Option<auto_light_worker::AutoLightJob>,
+    /// Launch-time occupancy/glow snapshot paired with [`Self::auto_light_job`].
+    auto_light_launch: Option<AutoLightLaunch>,
     /// Whether interactive frames offload initial `AutoLightVolume` emitter-tree builds.
     background_auto_light: bool,
     /// Lazily allocated CPU incremental two-queue flood-fill volume (`EmissiveQuality::FloodFill`).
@@ -6038,6 +6073,7 @@ impl WorldGpu {
             haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
             auto_light: None,
             auto_light_job: None,
+            auto_light_launch: None,
             background_auto_light: self.background_auto_light,
             auto_flood: None,
             add_only_flood_control: self.add_only_flood_control,
@@ -6277,6 +6313,7 @@ impl WorldGpu {
     pub(crate) fn clear_auto_light_pending(&mut self) {
         self.auto_light_pending = false;
         self.auto_light_job = None;
+        self.auto_light_launch = None;
         self.light_notes.clear();
         if !self.manual_light {
             self.auto_light = None;
@@ -6304,40 +6341,46 @@ impl WorldGpu {
         }
     }
 
-    /// Starts or polls the initial `(EmitterTree, FlatLight)` build for `world_hash`.
+    /// Starts or polls the initial `(EmitterTree, FlatLight)` build for `frame.world`.
     /// When `!complete && self.background_auto_light`, runs off-thread and returns `Pending`
     /// non-blockingly on frame 0; when `complete || !self.background_auto_light`, runs
     /// synchronously so offline renders and deterministic GPU tests are unchanged.
     fn poll_or_start_auto_light_build(
         &mut self,
-        world_hash: u64,
         world_spec: &cav_sim::world::WorldSpec,
         params: cav_sim::world::light::LightParams,
-        chunks: &ChunkMap,
+        frame: &WorldFrame,
         complete: bool,
-    ) -> auto_light_worker::BuildPoll {
+    ) -> (auto_light_worker::BuildPoll, Option<(AutoLightLaunch, bool)>) {
         if complete || !self.background_auto_light {
             self.auto_light_job = None;
+            self.auto_light_launch = None;
+            let launch = AutoLightLaunch::from_frame(frame);
             let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
             let res = sim_world
-                .build_flat_light_and_tree(params, Some(chunks))
+                .build_flat_light_and_tree(params, Some(&frame.chunks))
                 .map(|opt| opt.map(|(tree, flat)| (Some(sim_world), tree, flat)));
-            return auto_light_worker::BuildPoll::Ready(res);
+            return (auto_light_worker::BuildPoll::Ready(res), Some((launch, false)));
         }
-        if self.auto_light_job.as_ref().is_some_and(|job| job.world() != world_hash) {
+        if self.auto_light_job.as_ref().is_some_and(|job| job.world() != frame.world) {
             self.auto_light_job = None;
+            self.auto_light_launch = None;
         }
         let job = self.auto_light_job.get_or_insert_with(|| {
-            auto_light_worker::AutoLightJob::start(world_hash, world_spec, params, chunks)
+            self.auto_light_launch = Some(AutoLightLaunch::from_frame(frame));
+            auto_light_worker::AutoLightJob::start(frame.world, world_spec, params, &frame.chunks)
         });
         match job.try_take() {
             auto_light_worker::BuildPoll::Pending => {
                 self.auto_light_pending = true;
-                auto_light_worker::BuildPoll::Pending
+                (auto_light_worker::BuildPoll::Pending, None)
             }
             auto_light_worker::BuildPoll::Ready(res) => {
+                let resident_only = job.is_resident_only();
                 self.auto_light_job = None;
-                auto_light_worker::BuildPoll::Ready(res)
+                let launch =
+                    self.auto_light_launch.take().unwrap_or_else(|| AutoLightLaunch::from_frame(frame));
+                (auto_light_worker::BuildPoll::Ready(res), Some((launch, resident_only)))
             }
         }
     }
@@ -6455,26 +6498,64 @@ impl WorldGpu {
             self.clear_auto_light_pending();
             return;
         };
+        if let Some((w, AutoLightState::AwaitingEmissiveChunks { occ_print, glow_print, last_frame_rev })) =
+            &mut self.auto_light
+            && *w == frame.world
+        {
+            if frame.revision != 0 && *last_frame_rev == Some((frame.world, frame.revision)) {
+                self.auto_light_pending = false;
+                return;
+            }
+            let now_occ = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+            let now_glow = glow_fingerprint(&frame.glow);
+            *last_frame_rev = (frame.revision != 0).then_some((frame.world, frame.revision));
+            let any_glow_chunk = frame.chunks.values().any(|c| chunk_cells_has_glow(c, &frame.glow));
+            if (*occ_print == now_occ && *glow_print == now_glow) || !any_glow_chunk {
+                *occ_print = now_occ;
+                *glow_print = now_glow;
+                self.auto_light_pending = false;
+                return;
+            }
+            // Emissive chunks have now arrived in resident fallback mode: trigger incremental build.
+            self.auto_light = None;
+        }
         if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
             params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
-            let built = match self.poll_or_start_auto_light_build(
-                frame.world,
-                world_spec,
-                params,
-                &frame.chunks,
-                complete,
-            ) {
+            let (poll, meta) = self.poll_or_start_auto_light_build(world_spec, params, frame, complete);
+            let built = match poll {
                 auto_light_worker::BuildPoll::Pending => return,
                 auto_light_worker::BuildPoll::Ready(res) => res,
             };
-            let Ok(Some((sim_world, emitter_tree, flat))) = built else {
-                self.auto_light = Some((frame.world, AutoLightState::Empty));
-                self.auto_light_pending = false;
-                self.light_notes.clear();
-                return;
+            let (launch, resident_only) = meta.unwrap_or_else(|| (AutoLightLaunch::from_frame(frame), false));
+            let (sim_world, emitter_tree, flat) = match built {
+                Ok(Some(triple)) => triple,
+                Ok(None) => {
+                    self.auto_light = Some((
+                        frame.world,
+                        if resident_only {
+                            AutoLightState::AwaitingEmissiveChunks {
+                                occ_print: launch.occ_print,
+                                glow_print: launch.glow_print,
+                                last_frame_rev: launch.last_frame_rev,
+                            }
+                        } else {
+                            AutoLightState::Empty
+                        },
+                    ));
+                    self.auto_light_pending = false;
+                    self.light_notes.clear();
+                    return;
+                }
+                Err(err) => {
+                    self.auto_light = Some((frame.world, AutoLightState::Empty));
+                    self.auto_light_pending = false;
+                    self.light_notes.clear();
+                    self.light_notes.push(format!("auto-light build failed: {err}"));
+                    return;
+                }
             };
             let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
             vol.set_strata(1);
@@ -6491,13 +6572,7 @@ impl WorldGpu {
                 self.light_notes.clear();
                 return;
             }
-            let occ_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-            let glow_print = glow_fingerprint(&frame.glow);
-            let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
-                chunks: Arc::new(frame.chunks.clone()),
-                bricks: Arc::new(frame.bricks.clone()),
-            })));
-            let source_occ = Arc::clone(&occ);
+            let source_occ = Arc::clone(&launch.occ);
             let voxel_source: crate::light_shadow::VoxelSource = Box::new(move |lo, hi| {
                 let snap = Arc::clone(&source_occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
                 collect_solid_voxels_from_maps(&snap.chunks, &snap.bricks, lo, hi)
@@ -6507,10 +6582,11 @@ impl WorldGpu {
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
                     volume: vol,
-                    occ,
-                    occ_print,
-                    glow_print,
-                    last_frame_rev: (frame.revision != 0).then_some((frame.world, frame.revision)),
+                    occ: launch.occ,
+                    occ_print: launch.occ_print,
+                    glow_print: launch.glow_print,
+                    spec_key: world_spec.full_spec_hash(),
+                    last_frame_rev: launch.last_frame_rev,
                     sim_world,
                     emitter_tree,
                     light_params: params,
@@ -14273,7 +14349,10 @@ mod tests {
         let hash_a = spec_a.hash();
         let hash_b = spec_b.hash();
         assert_ne!(hash_a, hash_b);
-        let chunks = ChunkMap::new();
+        let mut frame_a = WorldFrame { world: hash_a, revision: 1, ..Default::default() };
+        frame_a.glow.push([1.0, 1.0, 1.0, 1.0]);
+        let mut frame_b = WorldFrame { world: hash_b, revision: 2, ..Default::default() };
+        frame_b.glow.push([2.0, 1.0, 0.5, 1.0]);
         let mut params = cav_sim::world::light::LightParams::new(0.5, [0.0; 3]);
         params.epsilon = 0.5;
         params.max_nodes = 256;
@@ -14283,42 +14362,58 @@ mod tests {
         world_gpu.set_background(true);
 
         // Sync reference for world B (`complete = true`).
-        let auto_light_worker::BuildPoll::Ready(Ok(Some((_, ref_tree_b, ref_flat_b)))) =
-            world_gpu.poll_or_start_auto_light_build(hash_b, &spec_b, params, &chunks, true)
+        let (auto_light_worker::BuildPoll::Ready(Ok(Some((_, ref_tree_b, ref_flat_b)))), _) =
+            world_gpu.poll_or_start_auto_light_build(&spec_b, params, &frame_b, true)
         else {
             panic!("sync build for world B failed");
         };
 
-        // Start async build for large world A (`!complete`), verify frame 0 returns Pending immediately.
+        // Start async build for large world A (`!complete`), verify frame 0 returns Pending immediately
+        // and captures the launch-time glow fingerprint even if `frame` mutates while in flight.
         let mut wg_async = WorldGpu::default();
         wg_async.set_background(true);
         let t0 = web_time::Instant::now();
-        let first = wg_async.poll_or_start_auto_light_build(hash_a, &spec_a, params, &chunks, false);
+        let (first, _) = wg_async.poll_or_start_auto_light_build(&spec_a, params, &frame_a, false);
         assert!(t0.elapsed().as_millis() < 50, "frame 0 blocked unexpectedly");
         assert!(matches!(first, auto_light_worker::BuildPoll::Pending));
         assert!(wg_async.has_pending_auto_light());
+        assert_eq!(
+            wg_async.auto_light_launch.as_ref().map(|l| l.glow_print),
+            Some(glow_fingerprint(&frame_a.glow))
+        );
 
-        // Switch to world B while world A is still in flight; old A build must be discarded.
+        // Switch to world B while world A is still in flight; old A build must be superseded/discarded.
         wg_async.reset_for_world(hash_b);
         assert!(!wg_async.has_pending_auto_light());
         let mut settled = None;
-        for _ in 0..2_000 {
-            match wg_async.poll_or_start_auto_light_build(hash_b, &spec_b, params, &chunks, false) {
+        for _ in 0..10_000 {
+            let (poll, meta) = wg_async.poll_or_start_auto_light_build(&spec_b, params, &frame_b, false);
+            match poll {
                 auto_light_worker::BuildPoll::Pending => {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 auto_light_worker::BuildPoll::Ready(res) => {
-                    settled = Some(res);
+                    settled = Some((res, meta));
                     break;
                 }
             }
+            // Mutate `frame_b.glow` mid-flight on iteration 0 to verify launch snapshot keeps frame 0's glow_print.
+            if frame_b.revision == 2 {
+                frame_b.glow[0] = [9.0, 9.0, 9.0, 1.0];
+                frame_b.revision = 3;
+            }
         }
-        let Some(Ok(Some((sim_world_b, tree_b, flat_b)))) = settled else {
+        let Some((Ok(Some((sim_world_b, tree_b, flat_b))), Some((launch, _)))) = settled else {
             panic!("world B async build did not settle cleanly");
         };
         assert!(sim_world_b.is_some(), "native background build must retain cached Arc<World>");
         assert_eq!(tree_b, ref_tree_b, "async emitter tree must match sync build bit-for-bit");
         assert_eq!(flat_b, ref_flat_b, "async flat light must match sync build bit-for-bit");
+        assert_ne!(
+            launch.glow_print,
+            glow_fingerprint(&frame_b.glow),
+            "launch snapshot must preserve frame-0 glow_print so mid-flight glow edits trigger updates"
+        );
     }
 
     #[test]
@@ -14327,8 +14422,7 @@ mod tests {
         for scene_name in ["alpine-valley", "aegean-village"] {
             let spec = cav_sim::load(scene_name).unwrap();
             let world_spec = spec.world.as_ref().expect("world");
-            let hash = world_spec.hash();
-            let chunks = ChunkMap::new();
+            let frame = WorldFrame { world: world_spec.hash(), revision: 1, ..Default::default() };
             let mut params = cav_sim::world::light::LightParams::new(world_spec.pitch, world_spec.origin);
             params.epsilon = 0.5;
             params.max_nodes = 256;
@@ -14336,20 +14430,20 @@ mod tests {
 
             let mut wg_sync = WorldGpu::default();
             let t_sync = web_time::Instant::now();
-            let sync_res = wg_sync.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, true);
+            let (sync_res, _) = wg_sync.poll_or_start_auto_light_build(world_spec, params, &frame, true);
             let before_ms = t_sync.elapsed().as_secs_f64() * 1e3;
             assert!(matches!(sync_res, auto_light_worker::BuildPoll::Ready(Ok(Some(_)))));
 
             let mut wg_async = WorldGpu::default();
             wg_async.set_background(true);
             let t_async = web_time::Instant::now();
-            let frame0 = wg_async.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, false);
+            let (frame0, _) = wg_async.poll_or_start_auto_light_build(world_spec, params, &frame, false);
             let after_us = t_async.elapsed().as_nanos() as f64 / 1e3;
             assert!(matches!(frame0, auto_light_worker::BuildPoll::Pending));
             // Drain background worker cleanly before exiting benchmark.
             for _ in 0..20_000 {
                 if matches!(
-                    wg_async.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, false),
+                    wg_async.poll_or_start_auto_light_build(world_spec, params, &frame, false).0,
                     auto_light_worker::BuildPoll::Ready(_)
                 ) {
                     break;

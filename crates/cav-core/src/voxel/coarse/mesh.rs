@@ -969,7 +969,12 @@ impl SurfaceMesh {
             let n = get_count(&mut at, 1)?;
             let mut list = Vec::with_capacity(n);
             for _ in 0..n {
-                list.push(get_u8(&mut at)? != 0);
+                let flag = match get_u8(&mut at)? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid surface face_open_true flag {other}")),
+                };
+                list.push(flag);
             }
             *dst = list;
         }

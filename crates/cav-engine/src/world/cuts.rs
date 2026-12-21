@@ -131,6 +131,7 @@ pub struct PaneCuts {
     live: Option<LiveCut>,
     live_id: u64,
     next_handover_stamp: u64,
+    next_pane: usize,
     world: Option<Arc<World>>,
     panes: Vec<PaneCut>,
     /// Coarse bricks made, in all (the `cut.builds` counter's total).
@@ -158,6 +159,7 @@ impl Default for PaneCuts {
             live: None,
             live_id: 0,
             next_handover_stamp: 1,
+            next_pane: 0,
             world: None,
             panes: Vec::new(),
             built: 0,
@@ -436,18 +438,22 @@ impl PaneCuts {
             let budgets: Vec<Budget> = (0..self.panes.len()).map(|p| self.pane_budget(p)).collect();
             let Some(live) = &self.live else { break };
             let mut progressed = false;
-            for pane in 0..self.panes.len() {
+            let count = self.panes.len();
+            let start_pane = if count == 0 { 0 } else { self.next_pane % count };
+            for offset in 0..count {
                 if made > 0
                     && (started.elapsed().as_secs_f64() * 1e3 > milliseconds
                         || deadline.is_some_and(|d| web_time::Instant::now() >= d))
                 {
                     break;
                 }
+                let pane = (start_pane + offset) % count;
                 let Some(view) = self.panes[pane].view else { continue };
                 let prev_prov = self.panes[pane].provisional;
                 if prev_prov == 0 {
                     continue;
                 }
+                self.next_pane = (pane + 1) % count;
                 let remaining = deadline.map(|d| d.saturating_duration_since(web_time::Instant::now()));
                 let run = live.cut_with_app_until(
                     &view,
@@ -1182,6 +1188,16 @@ pub(super) mod tests {
         assert_eq!(
             built_on_zero, 1,
             "tight step(0.0) must make exactly 1 coarse build before breaking (not 4 or 2*4), got {built_on_zero}"
+        );
+
+        // Round-robin fairness: successive tight steps must advance across both panes rather
+        // than starving pane 1 behind pane 0.
+        let p0_after_1 = cuts.panes[0].provisional;
+        let p1_after_1 = cuts.panes[1].provisional;
+        cuts.step(0.0);
+        assert!(
+            cuts.panes[1].provisional < p1_after_1 || cuts.panes[0].provisional == p0_after_1,
+            "second tight step must advance pane 1 instead of starving it behind pane 0"
         );
 
         // Control: offline `complete()` uses COMPLETE_BATCH and finishes the remaining builds in one call.

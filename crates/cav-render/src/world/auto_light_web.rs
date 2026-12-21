@@ -49,7 +49,7 @@ impl AutoLightJob {
         chunks: &ChunkMap,
     ) -> Self {
         let mode = if let Some(remote) = super::auto_light_wire::remote() {
-            let ticket = remote.send(world_hash, world_spec, params, chunks);
+            let ticket = remote.send(world_spec.full_spec_hash(), world_spec, params, chunks);
             Mode::Remote { remote, ticket }
         } else {
             Mode::IncrementalFallback {
@@ -64,6 +64,10 @@ impl AutoLightJob {
 
     pub const fn world(&self) -> u64 {
         self.world
+    }
+
+    pub const fn is_resident_only(&self) -> bool {
+        matches!(self.mode, Mode::IncrementalFallback { .. })
     }
 
     pub fn try_take(&mut self) -> BuildPoll {

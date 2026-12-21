@@ -30,7 +30,7 @@ use std::collections::{HashMap, VecDeque};
 /// pool dynamically to `navigator.hardwareConcurrency.clamp(2, 6)` via [`Lane::with_workers`].
 pub const WORKERS: usize = 2;
 /// How many worlds each worker slot keeps cached at once (matching `world::wire::MAX_WORKER_WORLDS`).
-const MAX_SLOT_WORLDS: usize = 2;
+const MAX_SLOT_WORLDS: usize = 1;
 
 /// Which engine subsystem a queued worker job belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +93,8 @@ pub enum Action {
 struct Slot {
     /// Whether the worker now in the slot has said it is ready.
     ready: bool,
-    /// The job it holds, and its request's fingerprint.
-    busy: Option<(u64, u64)>,
+    /// The job it holds, its subsystem kind, and its request's fingerprint.
+    busy: Option<(u64, JobKind, u64)>,
     /// How many times the slot has been started again.
     respawns: u32,
     /// When it is to be started again, after a failure.
@@ -190,7 +190,7 @@ impl Lane {
         self.answers.remove(&ticket);
         self.queue.retain(|(t, _, _)| *t != ticket);
         self.world_queue.retain(|(t, _, _)| *t != ticket);
-        if self.slots.iter().any(|s| s.busy.is_some_and(|(t, _)| t == ticket)) {
+        if self.slots.iter().any(|s| s.busy.is_some_and(|(t, _, _)| t == ticket)) {
             self.cancelled.insert(ticket);
         }
     }
@@ -213,7 +213,7 @@ impl Lane {
     /// again.
     pub fn answered(&mut self, slot: usize, ticket: u64, answer: Vec<u8>) {
         if let Some(s) = self.slots.get_mut(slot)
-            && s.busy.is_some_and(|(t, _)| t == ticket)
+            && s.busy.is_some_and(|(t, _, _)| t == ticket)
         {
             s.busy = None;
             s.respawns = 0;
@@ -241,7 +241,8 @@ impl Lane {
         s.worlds.clear();
         let lost = s.busy.take();
         let why = s.panic.take().unwrap_or_else(|| message.to_owned());
-        if let Some((ticket, request)) = lost {
+        let lost_kind = lost.map(|(_, kind, _)| kind);
+        if let Some((ticket, _, request)) = lost {
             if !self.cancelled.remove(&ticket) {
                 self.answers.insert(ticket, Vec::new());
             }
@@ -258,10 +259,17 @@ impl Lane {
             s.respawn_at = None;
             format!("it has failed {} times in a row and is not started again", MAX_RESPAWNS + 1)
         };
-        actions.push(Action::Say(format!(
-            "The forward stage's worker {slot} failed ({why}): {what}; {then}. That scene's numbers stay stale; an \
-             edit asks for them again."
-        )));
+        let line = match lost_kind {
+            Some(JobKind::World) => format!(
+                "The world streaming worker {slot} failed ({why}): {what}; {then}. Chunks or lighting \
+                 may stay stale; panning or reloading asks for them again."
+            ),
+            _ => format!(
+                "The forward stage's worker {slot} failed ({why}): {what}; {then}. That scene's numbers \
+                 stay stale; an edit asks for them again."
+            ),
+        };
+        actions.push(Action::Say(line));
         actions
     }
 
@@ -274,7 +282,16 @@ impl Lane {
     /// post carries, and the slot is recorded as sent, only the meshes the page has to send. One
     /// it lacks is asked for again with the next job that names it, so a mesh imported after a
     /// job that read its body as nothing still reaches the worker (S19's second review, J1).
-    pub fn pump(&mut self, now: f64, held: &dyn Fn(&str) -> bool) -> Vec<Action> {
+    ///
+    /// `has_world` says whether the caller currently holds serialized `WorldSpec` bytes for a world
+    /// key (`cav_engine::world::wire::has_world`), ensuring `slot.worlds` only records cached
+    /// worlds when the setup payload can actually be prepended.
+    pub fn pump(
+        &mut self,
+        now: f64,
+        held: &dyn Fn(&str) -> bool,
+        has_world: &dyn Fn(u64) -> bool,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.respawn_at.is_some_and(|at| now >= at) {
@@ -299,18 +316,24 @@ impl Lane {
         };
         retain_unpoisoned(&mut self.queue);
         retain_unpoisoned(&mut self.world_queue);
+        let ready_slots = self.slots.iter().filter(|s| s.ready).count();
+        let mut world_in_flight =
+            self.slots.iter().filter(|s| s.busy.is_some_and(|(_, k, _)| k == JobKind::World)).count();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.ready || slot.busy.is_some() {
                 continue;
             }
             let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
                 (JobKind::Forward, t, r)
-            } else if let Some((t, _, r)) = self.world_queue.pop_front() {
+            } else if (ready_slots < 2 || world_in_flight < ready_slots - 1)
+                && let Some((t, _, r)) = self.world_queue.pop_front()
+            {
+                world_in_flight += 1;
                 (JobKind::World, t, r)
             } else {
                 break;
             };
-            slot.busy = Some((ticket, fingerprint(&request)));
+            slot.busy = Some((ticket, kind, fingerprint(&request)));
             let (assets, world_hash) = match kind {
                 JobKind::Forward => {
                     let assets: Vec<String> = cav_engine::forward::wire::needs(&request)
@@ -322,14 +345,18 @@ impl Lane {
                 }
                 JobKind::World => {
                     let world_hash = cav_engine::world::wire::needs_world(&request).filter(|hash| {
-                        if slot.worlds.contains(hash) {
+                        if let Some(pos) = slot.worlds.iter().position(|h| h == hash) {
+                            let hit = slot.worlds.remove(pos).expect("valid index");
+                            slot.worlds.push_back(hit);
                             false
-                        } else {
+                        } else if has_world(*hash) {
                             while slot.worlds.len() >= MAX_SLOT_WORLDS {
                                 slot.worlds.pop_front();
                             }
                             slot.worlds.push_back(*hash);
                             true
+                        } else {
+                            false
                         }
                     });
                     (Vec::new(), world_hash)
@@ -405,7 +432,7 @@ impl Lane {
         now: f64,
     ) -> Vec<Action> {
         if let Some(s) = self.slots.get_mut(slot)
-            && s.busy.is_some_and(|(t, _)| t == ticket)
+            && s.busy.is_some_and(|(t, _, _)| t == ticket)
         {
             s.busy = None;
         }
@@ -443,7 +470,7 @@ mod tests {
             let mut spawned = Vec::new();
             for _ in 0..3600 {
                 now += 1000.0 / 60.0;
-                spawned.extend(spawns(&lane.pump(now, &any)));
+                spawned.extend(spawns(&lane.pump(now, &any, &any_world)));
                 if !spawned.is_empty() {
                     break;
                 }
@@ -460,13 +487,18 @@ mod tests {
         // Its last failure says it is not started again; worker 1 was never touched.
         let last = lane.failed(0, "Script error", now);
         assert!(matches!(&last[1], Action::Say(text) if text.contains("is not started again")), "{last:?}");
-        assert!(spawns(&lane.pump(now + 1e7, &any)).is_empty());
+        assert!(spawns(&lane.pump(now + 1e7, &any, &any_world)).is_empty());
         // Control: a slot that has not failed is never started again.
         assert!(!started_again.is_empty() && lane.slots[1].respawns == 0);
     }
 
     /// A page that holds every mesh a job names (the tests that are not about meshes).
     fn any(_: &str) -> bool {
+        true
+    }
+
+    /// A page that holds every serialized world spec (for tests that are not about absent specs).
+    fn any_world(_: u64) -> bool {
         true
     }
 
@@ -513,23 +545,27 @@ mod tests {
         let (mut lane, _) = Lane::new();
         lane.ready(0);
         let first = lane.send(job(), 0.0);
-        assert_eq!(sent(&lane.pump(0.0, &held)), [(0, vec![hash.clone()])]);
+        assert_eq!(sent(&lane.pump(0.0, &held, &any_world)), [(0, vec![hash.clone()])]);
         lane.answered(0, first, vec![]);
         let second = lane.send(job(), 1.0);
-        assert_eq!(sent(&lane.pump(1.0, &held)), [(0, vec![])], "worker 0 holds it already");
+        assert_eq!(sent(&lane.pump(1.0, &held, &any_world)), [(0, vec![])], "worker 0 holds it already");
         lane.answered(0, second, vec![]);
         let plain = lane.send(
             wire::reading_request(&cav_sim::dev::point(), cav_core::time::Time::from_seconds(1.0)),
             2.0,
         );
-        assert_eq!(sent(&lane.pump(2.0, &held)), [(0, vec![])], "the control: nothing named, nothing sent");
+        assert_eq!(
+            sent(&lane.pump(2.0, &held, &any_world)),
+            [(0, vec![])],
+            "the control: nothing named, nothing sent"
+        );
         lane.answered(0, plain, vec![]);
         // Worker 0 fails and is started again: the new one has nothing.
         lane.failed(0, "RuntimeError: unreachable", 3.0);
-        let _ = lane.pump(3.0 + FIRST_BACKOFF_MS, &held);
+        let _ = lane.pump(3.0 + FIRST_BACKOFF_MS, &held, &any_world);
         lane.ready(0);
         lane.send(job(), 5000.0);
-        assert_eq!(sent(&lane.pump(5000.0, &held)), [(0, vec![hash])]);
+        assert_eq!(sent(&lane.pump(5000.0, &held, &any_world)), [(0, vec![hash])]);
     }
 
     #[test]
@@ -560,15 +596,19 @@ mod tests {
         let (mut lane, _) = Lane::new();
         lane.ready(0);
         let first = lane.send(job(), 0.0);
-        assert_eq!(sent(&lane.pump(0.0, &|_| false)), [(0, vec![])], "nothing to send");
+        assert_eq!(sent(&lane.pump(0.0, &|_| false, &any_world)), [(0, vec![])], "nothing to send");
         assert!(lane.slots[0].holds.is_empty(), "and nothing recorded as sent");
         lane.answered(0, first, vec![]);
         let second = lane.send(job(), 1.0);
-        assert_eq!(sent(&lane.pump(1.0, &any)), [(0, vec![hash.clone()])], "held now: it is sent");
+        assert_eq!(
+            sent(&lane.pump(1.0, &any, &any_world)),
+            [(0, vec![hash.clone()])],
+            "held now: it is sent"
+        );
         lane.answered(0, second, vec![]);
         // And then once only, as any mesh.
         lane.send(job(), 2.0);
-        assert_eq!(sent(&lane.pump(2.0, &any)), [(0, vec![])]);
+        assert_eq!(sent(&lane.pump(2.0, &any, &any_world)), [(0, vec![])]);
         assert!(lane.slots[0].holds.contains(&hash));
     }
 
@@ -582,13 +622,13 @@ mod tests {
         lane.ready(1);
         let poison = vec![7, 7, 7];
         let first = lane.send(poison.clone(), 0.0);
-        assert!(matches!(lane.pump(0.0, &any)[..], [Action::Post { slot: 0, .. }]));
+        assert!(matches!(lane.pump(0.0, &any, &any_world)[..], [Action::Post { slot: 0, .. }]));
         lane.failed(0, "RuntimeError: unreachable", 1.0);
         assert_eq!(lane.take(first), Some(Vec::new()));
         // Asked again, it is not handed to worker 1 either (the third review's minor 1): it is
         // answered with nothing. Worker 1 then fails on its own (holding no job).
         let again = lane.send(poison.clone(), 2.0);
-        assert!(!lane.pump(2.0, &any).iter().any(|a| matches!(a, Action::Post { .. })));
+        assert!(!lane.pump(2.0, &any, &any_world).iter().any(|a| matches!(a, Action::Post { .. })));
         assert_eq!(lane.take(again), Some(Vec::new()));
         lane.failed(1, "RuntimeError: unreachable", 3.0);
         let third = lane.send(poison, 4.0);
@@ -597,7 +637,7 @@ mod tests {
         let mut now = 4.0;
         for _ in 0..3600 {
             now += 1000.0 / 60.0;
-            assert!(!runs_here(&lane.pump(now, &any)), "at {now} ms");
+            assert!(!runs_here(&lane.pump(now, &any, &any_world)), "at {now} ms");
         }
         assert_eq!(lane.take(third), Some(Vec::new()), "the poisoned request is answered with nothing");
         assert_eq!(lane.take(other), None, "the other waits for a worker");
@@ -606,7 +646,7 @@ mod tests {
         fresh.failed(0, "Script error", 0.0);
         fresh.failed(1, "Script error", 0.0);
         fresh.send(vec![1], 0.0);
-        assert!(runs_here(&fresh.pump(READY_WITHIN_MS, &any)));
+        assert!(runs_here(&fresh.pump(READY_WITHIN_MS, &any, &any_world)));
     }
 
     #[test]
@@ -618,32 +658,32 @@ mod tests {
         for round in 0..10u8 {
             lane.ready(0);
             let job = lane.send(vec![round], now);
-            lane.pump(now, &any);
+            lane.pump(now, &any, &any_world);
             lane.answered(0, job, vec![1]);
             lane.failed(0, "Script error", now);
             now += 20_000.0;
-            assert_eq!(spawns(&lane.pump(now, &any)), [0], "round {round}: started again");
+            assert_eq!(spawns(&lane.pump(now, &any, &any_world)), [0], "round {round}: started again");
         }
         // Control: failing in a row with no answer between empties the slot after MAX_RESPAWNS.
         for _ in 0..=MAX_RESPAWNS {
             lane.failed(1, "Script error", now);
             now += 20_000.0;
-            lane.pump(now, &any);
+            lane.pump(now, &any, &any_world);
         }
         assert!(lane.slots[1].dead && !lane.slots[0].dead);
         // With every slot empty for good after a worker died holding a job, a waiting job is
         // answered with nothing, and that is said.
         lane.ready(0);
         let held = lane.send(vec![9], now);
-        lane.pump(now, &any);
+        lane.pump(now, &any, &any_world);
         for _ in 0..=MAX_RESPAWNS {
             lane.failed(0, "RuntimeError: unreachable", now);
             now += 20_000.0;
-            lane.pump(now, &any);
+            lane.pump(now, &any, &any_world);
         }
         assert_eq!(lane.take(held), Some(Vec::new()));
         let job = lane.send(vec![5], now);
-        let said = lane.pump(now, &any);
+        let said = lane.pump(now, &any, &any_world);
         assert_eq!(lane.take(job), Some(Vec::new()));
         assert!(
             said.iter().any(|a| matches!(a, Action::Say(t) if t.contains("Every forward worker has failed")))
@@ -661,18 +701,18 @@ mod tests {
             if held_a_job {
                 lane.ready(1);
                 lane.send(vec![1], now);
-                lane.pump(now, &any);
+                lane.pump(now, &any, &any_world);
             }
             for _ in 0..=MAX_RESPAWNS {
                 for slot in 0..WORKERS {
                     lane.failed(slot, "Script error", now);
                 }
                 now += 20_000.0;
-                lane.pump(now, &any);
+                lane.pump(now, &any, &any_world);
             }
             assert!(lane.slots.iter().all(|s| s.dead));
             let job = lane.send(vec![2], now);
-            let ran = runs_here(&lane.pump(now + READY_WITHIN_MS, &any));
+            let ran = runs_here(&lane.pump(now + READY_WITHIN_MS, &any, &any_world));
             (ran, lane.take(job))
         };
         assert_eq!(run(false), (true, None), "the page runs it (its answer comes from `ran_here`)");
@@ -689,12 +729,12 @@ mod tests {
         lane.ready(0);
         lane.ready(1);
         let first = lane.send(vec![7], 0.0);
-        lane.pump(0.0, &any);
+        lane.pump(0.0, &any, &any_world);
         lane.failed(0, "RuntimeError: unreachable", 1.0);
         assert_eq!(lane.take(first), Some(Vec::new()));
         let again = lane.send(vec![7], 2.0);
         let other = lane.send(vec![8], 2.0);
-        let posted = lane.pump(2.0, &any);
+        let posted = lane.pump(2.0, &any, &any_world);
         assert!(
             matches!(posted[..], [Action::Post { slot: 1, ticket, .. }] if ticket == other),
             "{posted:?}"
@@ -703,10 +743,10 @@ mod tests {
         // A post that fails: the request is not tried again.
         let lost = lane.send(vec![6], 3.0);
         lane.ready(0);
-        let posted = lane.pump(3.0, &any);
+        let posted = lane.pump(3.0, &any, &any_world);
         assert!(matches!(posted[..], [Action::Post { slot: 0, ticket, .. }] if ticket == lost));
         lane.not_posted(0, lost, vec![6], 3.0);
-        lane.pump(4.0, &any);
+        lane.pump(4.0, &any, &any_world);
         assert_eq!(lane.take(lost), Some(Vec::new()));
     }
 
@@ -721,32 +761,32 @@ mod tests {
         // Control: before the wait is over, nothing runs here.
         assert!(
             !lane
-                .pump(20.0 + READY_WITHIN_MS - 1.0, &any)
+                .pump(20.0 + READY_WITHIN_MS - 1.0, &any, &any_world)
                 .iter()
                 .any(|x| matches!(x, Action::RunHere { .. }))
         );
         // Past it (the new workers were started but have not said ready): the page runs one, and
         // only one in its frame (S4's review, minor 9).
         let now = 20.0 + READY_WITHIN_MS;
-        let first = lane.pump(now, &any);
+        let first = lane.pump(now, &any, &any_world);
         let ran: Vec<u64> = first
             .iter()
             .filter_map(|x| if let Action::RunHere { ticket, .. } = x { Some(*ticket) } else { None })
             .collect();
         assert_eq!(ran, [b]);
         assert!(
-            !lane.pump(now + 1.0, &any).iter().any(|x| matches!(x, Action::RunHere { .. })),
+            !lane.pump(now + 1.0, &any, &any_world).iter().any(|x| matches!(x, Action::RunHere { .. })),
             "one a frame"
         );
         lane.ran_here(b, vec![9], now + 5.0);
         assert!(
-            !lane.pump(now + 6.0, &any).iter().any(|x| matches!(x, Action::RunHere { .. })),
+            !lane.pump(now + 6.0, &any, &any_world).iter().any(|x| matches!(x, Action::RunHere { .. })),
             "not in the same frame"
         );
         assert_eq!(lane.take(b), Some(vec![9]));
         // A worker that comes back takes the jobs again: the page runs no more.
         lane.ready(1);
-        let back = lane.pump(now + 100.0, &any);
+        let back = lane.pump(now + 100.0, &any, &any_world);
         assert!(matches!(back[..], [Action::Post { slot: 1, ticket, .. }] if ticket == c), "{back:?}");
     }
 
@@ -755,7 +795,7 @@ mod tests {
         let (mut lane, _) = Lane::new();
         lane.ready(0);
         let job = lane.send(vec![1], 0.0);
-        lane.pump(0.0, &any);
+        lane.pump(0.0, &any, &any_world);
         // The worker posts its panic's message, then traps; the trap's words are not the news.
         lane.panicked(0, "index out of bounds at crates/cav-sim/src/read.rs:12".into());
         let said = lane.failed(0, "RuntimeError: unreachable", 1.0);
@@ -787,7 +827,7 @@ mod tests {
         let w1 = lane.send_kind(JobKind::World, req_world(0xCAFE), 0.0);
         let w2 = lane.send_kind(JobKind::World, req_world(0xCAFE), 0.0);
         let fwd = lane.send(vec![1], 0.0);
-        let actions = lane.pump(0.0, &any);
+        let actions = lane.pump(0.0, &any, &any_world);
         assert_eq!(actions.len(), 3);
         assert!(matches!(
             actions[0],
@@ -808,7 +848,7 @@ mod tests {
         lane.answered(1, w1, vec![42]);
         assert_eq!(lane.take(w1), Some(vec![42]));
         let w3 = lane.send_kind(JobKind::World, req_world(0xCAFE), 1.0);
-        let next = lane.pump(1.0, &any);
+        let next = lane.pump(1.0, &any, &any_world);
         assert!(
             matches!(
                 next[..],
@@ -822,9 +862,55 @@ mod tests {
         let cancelled = lane.send_kind(JobKind::World, req_world(0xBEEF), 2.0);
         lane.cancel(cancelled);
         assert!(lane.take(cancelled).is_none());
-        let after_cancel = lane.pump(2.0, &any);
+        let after_cancel = lane.pump(2.0, &any, &any_world);
         assert!(
             !after_cancel.iter().any(|a| matches!(a, Action::Post { ticket, .. } if *ticket == cancelled))
         );
+        lane.answered(0, fwd, vec![]);
+        lane.answered(1, w3, vec![]);
+        lane.answered(2, w2, vec![]);
+
+        // `has_world == false` must NOT record `0xBEEF` in `slot.worlds` or set `world_hash: Some(...)`.
+        let absent = lane.send_kind(JobKind::World, req_world(0xBEEF), 3.0);
+        let p_absent = lane.pump(3.0, &any, &|_| false);
+        assert!(
+            matches!(p_absent[..], [Action::Post { slot: 0, ticket, world_hash: None, .. }] if ticket == absent),
+            "{p_absent:?}"
+        );
+        lane.answered(0, absent, vec![]);
+        let now_present = lane.send_kind(JobKind::World, req_world(0xBEEF), 4.0);
+        let p_present = lane.pump(4.0, &any, &any_world);
+        assert!(
+            matches!(
+                p_present[..],
+                [Action::Post { slot: 0, ticket, world_hash: Some(0xBEEF), .. }] if ticket == now_present
+            ),
+            "{p_present:?}"
+        );
+        lane.answered(0, now_present, vec![]);
+
+        // When 4 workers are ready, at most `4 - 1 = 3` concurrent World jobs are dispatched so
+        // at least 1 slot remains free for a latency-sensitive Forward job.
+        let mut w_burst = Vec::new();
+        for i in 0..4u8 {
+            w_burst.push(lane.send_kind(JobKind::World, req_world(0xBEEF), 5.0 + f64::from(i)));
+        }
+        let burst_actions = lane.pump(5.0, &any, &any_world);
+        assert_eq!(burst_actions.len(), 3, "at least 1 ready worker must stay free for Forward");
+        let urgent_fwd = lane.send(vec![99], 6.0);
+        let fwd_actions = lane.pump(6.0, &any, &any_world);
+        assert!(
+            matches!(
+                fwd_actions[..],
+                [Action::Post { slot: 3, kind: JobKind::Forward, ticket, .. }] if ticket == urgent_fwd
+            ),
+            "{fwd_actions:?}"
+        );
+
+        // A worker failing on a World job emits world-specific wording (still keeping "dropped").
+        let failed_world = lane.failed(0, "worker trap", 7.0);
+        let Action::Say(msg) = &failed_world[1] else { panic!("{failed_world:?}") };
+        assert!(msg.contains("world streaming worker"), "{msg}");
+        assert!(msg.contains("the job it was computing is dropped"), "{msg}");
     }
 }

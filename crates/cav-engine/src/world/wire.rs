@@ -23,8 +23,14 @@ use cav_sim::world::{World, WorldSpec};
 
 use super::{Made, SharedCoarseMemo, Want, make_one};
 
-/// Maximum cached worlds per worker and in the main-thread spec registry.
-const MAX_WORKER_WORLDS: usize = 2;
+/// Maximum cached worlds per worker (`1` active world at a time keeps memory tightly bounded).
+const MAX_WORKER_WORLDS: usize = 1;
+/// Maximum serialized specs retained in the main-thread registry (strictly above
+/// `MAX_WORKER_WORLDS` / `MAX_SLOT_WORLDS`).
+const MAX_HELD_WORLDS: usize = 8;
+/// Maximum per-worker `SharedCoarseMemo` byte budget (`24 MiB`, avoiding unbounded `512 MiB`
+/// per-worker coarse cache growth across up to 6 browser Web Workers).
+const WORKER_MEMO_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 const KIND_NOTHING: u8 = 0;
 const KIND_SET_WORLD: u8 = 1;
@@ -46,8 +52,14 @@ const LIGHT_ERR: u8 = 3;
 pub trait Remote {
     /// Hands over a job's request; returns a ticket for [`Self::take`]. Never waits.
     fn send(&self, request: Vec<u8>) -> u64;
+    /// Polls/pumps any pending remote replies once before draining ready tickets.
+    fn flush(&self) {}
     /// Returns the answer to `ticket` (what [`serve`] produced) once available, consuming it.
     fn take(&self, ticket: u64) -> Option<Vec<u8>>;
+    /// Returns the answer to an already-pumped `ticket` without driving another pool pump.
+    fn take_ready(&self, ticket: u64) -> Option<Vec<u8>> {
+        self.take(ticket)
+    }
     /// Discards any pending or completed state for `ticket` when the caller abandons the job.
     fn cancel(&self, _ticket: u64) {}
     /// Number of parallel worker lanes available behind this remote.
@@ -79,29 +91,56 @@ pub fn remote() -> Option<Rc<dyn Remote>> {
     REMOTE.with_borrow(Clone::clone)
 }
 
-/// Caches the serialized [`WorldSpec`] JSON for `hash` on the caller thread so [`world_bytes`] can
-/// prepend [`with_world`] once per worker slot that has not yet seen `hash`.
-pub fn hold_world(hash: u64, spec: &WorldSpec) {
-    let already = WORLD_SPECS.with_borrow(|q| q.iter().any(|(h, _)| *h == hash));
-    if already {
+/// Computes a full-specification 64-bit cache key for worker [`World`] + [`SharedCoarseMemo`]
+/// caching. Unlike [`WorldSpec::hash`], which omits visual appearance/base overrides for disk
+/// cache stability, this key distinguishes changes to `base`, material `colour`, `glow`, and
+/// `colour_rules`.
+#[must_use]
+pub fn spec_cache_key(spec: &WorldSpec) -> u64 {
+    spec.full_spec_hash()
+}
+
+/// Caches the serialized [`WorldSpec`] JSON for `world_key` on the caller thread so
+/// [`world_bytes`] can prepend [`with_world`] once per worker slot that has not yet seen
+/// `world_key`. Maintains LRU order up to [`MAX_HELD_WORLDS`].
+pub fn hold_world(world_key: u64, spec: &WorldSpec) {
+    let hit = WORLD_SPECS.with_borrow_mut(|q| {
+        let pos = q.iter().position(|(h, _)| *h == world_key)?;
+        let entry = q.remove(pos).expect("valid index");
+        q.push_back(entry);
+        Some(())
+    });
+    if hit.is_some() {
         return;
     }
     let bytes: Arc<[u8]> = serde_json::to_vec(spec).expect("WorldSpec is JSON").into();
     WORLD_SPECS.with_borrow_mut(|q| {
-        if let Some(pos) = q.iter().position(|(h, _)| *h == hash) {
+        if let Some(pos) = q.iter().position(|(h, _)| *h == world_key) {
             q.remove(pos);
         }
-        while q.len() >= MAX_WORKER_WORLDS {
+        while q.len() >= MAX_HELD_WORLDS {
             q.pop_front();
         }
-        q.push_back((hash, bytes));
+        q.push_back((world_key, bytes));
     });
 }
 
-/// Returns the cached serialized [`WorldSpec`] JSON for `hash`, if held on this thread.
+/// Whether `world_key` currently has a serialized [`WorldSpec`] held in the registry.
 #[must_use]
-pub fn world_bytes(hash: u64) -> Option<Arc<[u8]>> {
-    WORLD_SPECS.with_borrow(|q| q.iter().rev().find(|(h, _)| *h == hash).map(|(_, b)| Arc::clone(b)))
+pub fn has_world(world_key: u64) -> bool {
+    WORLD_SPECS.with_borrow(|q| q.iter().any(|(h, _)| *h == world_key))
+}
+
+/// Returns the cached serialized [`WorldSpec`] JSON for `world_key`, refreshing its LRU position.
+#[must_use]
+pub fn world_bytes(world_key: u64) -> Option<Arc<[u8]>> {
+    WORLD_SPECS.with_borrow_mut(|q| {
+        let pos = q.iter().position(|(h, _)| *h == world_key)?;
+        let entry = q.remove(pos).expect("valid index");
+        let bytes = Arc::clone(&entry.1);
+        q.push_back(entry);
+        Some(bytes)
+    })
 }
 
 /// Returns the `world_hash` required by `request` if it is a world or light-tree job.
@@ -183,6 +222,7 @@ fn cache_worker_world(hash: u64, spec: &WorldSpec) -> (Arc<World>, Arc<SharedCoa
         }
         let world = Arc::new(World::new(spec));
         let coarse_memo = Arc::new(SharedCoarseMemo::default());
+        coarse_memo.set_max_bytes(WORKER_MEMO_MAX_BYTES);
         while q.len() >= MAX_WORKER_WORLDS {
             q.pop_front();
         }
@@ -215,33 +255,43 @@ fn get_worker_world(hash: u64) -> Option<(Arc<World>, Arc<SharedCoarseMemo>)> {
 #[must_use]
 pub fn serve(request: &[u8]) -> Vec<u8> {
     let mut r = Reader { bytes: request, at: 0 };
-    let Ok(kind) = r.byte() else { return vec![KIND_NOTHING] };
-    match kind {
-        KIND_SET_WORLD => {
-            let Ok(hash) = r.u64() else { return vec![KIND_NOTHING] };
-            let Ok(len) = r.u64() else { return vec![KIND_NOTHING] };
-            let Ok(len) = usize::try_from(len) else { return vec![KIND_NOTHING] };
-            let Ok(json) = r.take(len) else { return vec![KIND_NOTHING] };
-            let already = WORKER_WORLDS.with_borrow(|q| q.iter().any(|e| e.hash == hash));
-            if !already {
-                let Ok(spec) = serde_json::from_slice::<WorldSpec>(json) else {
-                    return vec![KIND_NOTHING];
-                };
-                let _ = cache_worker_world(hash, &spec);
-            }
-            serve(&request[r.at..])
+    let Ok(mut kind) = r.byte() else { return vec![KIND_NOTHING] };
+    // Allow at most one leading `KIND_SET_WORLD` setup header so hostile stacked headers
+    // cannot recurse unboundedly.
+    if kind == KIND_SET_WORLD {
+        let Ok(hash) = r.u64() else { return vec![KIND_NOTHING] };
+        let Ok(len) = r.u64() else { return vec![KIND_NOTHING] };
+        let Ok(len) = usize::try_from(len) else { return vec![KIND_NOTHING] };
+        let Ok(json) = r.take(len) else { return vec![KIND_NOTHING] };
+        let already = WORKER_WORLDS.with_borrow(|q| q.iter().any(|e| e.hash == hash));
+        if !already {
+            let Ok(spec) = serde_json::from_slice::<WorldSpec>(json) else {
+                return vec![KIND_NOTHING];
+            };
+            let _ = cache_worker_world(hash, &spec);
         }
+        let Ok(next_kind) = r.byte() else { return vec![KIND_NOTHING] };
+        if next_kind == KIND_SET_WORLD {
+            return vec![KIND_NOTHING];
+        }
+        kind = next_kind;
+    }
+    let body_len = r.bytes.len();
+    match kind {
         KIND_MAKE_ONE => {
             let Ok(hash) = r.u64() else { return encode_refused("malformed world job header") };
-            let Ok(use_cut) = r.byte().map(|b| b != 0) else {
-                return encode_refused("malformed world job flags");
+            let use_cut = match r.byte() {
+                Ok(0) => false,
+                Ok(1) => true,
+                Ok(other) => return encode_refused(&format!("invalid use_cut flag {other}")),
+                Err(_) => return encode_refused("malformed world job flags"),
             };
             let Ok(surface_min_level) = r.byte() else {
                 return encode_refused("malformed world job surface level");
             };
             let Ok(level) = r.byte() else { return encode_refused("malformed world job level") };
             let Ok(key) = r.key() else { return encode_refused("malformed world job key") };
-            if r.at != request.len() {
+            if r.at != body_len {
                 return encode_refused("world job has trailing bytes");
             }
             let Some((world, memo)) = get_worker_world(hash) else {
@@ -263,7 +313,7 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
                 };
                 resident.insert(cells.key, Arc::new(cells));
             }
-            if r.at != request.len() {
+            if r.at != body_len {
                 return encode_light_err("light job has trailing bytes");
             }
             let Some((world, _)) = get_worker_world(hash) else {
@@ -556,6 +606,9 @@ impl<'a> Reader<'a> {
             let level = self.byte()?;
             let count = self.byte()?;
             let material = self.byte()?;
+            if usize::from(material) >= pal_len {
+                return Err(format!("chunk leaf material {material} out of palette {pal_len}"));
+            }
             leaves.push(Leaf { key: lkey, level, count, material });
         }
         Ok(ChunkCells { key, leaves, palette })
@@ -599,7 +652,11 @@ impl<'a> Reader<'a> {
             2 => CutRule::Fit,
             other => return Err(format!("invalid light cut rule {other}")),
         };
-        let shadows = self.byte()? != 0;
+        let shadows = match self.byte()? {
+            0 => false,
+            1 => true,
+            other => return Err(format!("invalid light shadows flag {other}")),
+        };
         let strata = self.u32()? as usize;
         Ok(LightParams { pitch, origin, epsilon, max_nodes, rule, shadows, strata })
     }
@@ -709,10 +766,56 @@ mod tests {
         let wired_light = decode_light_answer(&light_reply).unwrap().unwrap();
         assert_eq!(direct_light, wired_light, "light emitter tree round-trip must be bit-identical");
 
-        // Control: truncated or unknown bytes fail cleanly.
+        // Control: truncated, stacked `KIND_SET_WORLD`, out-of-range material, or non-canonical bool bytes fail cleanly.
         assert!(decode_made(&[]).is_err());
         assert!(decode_made(&[KIND_MAKE_ONE, MADE_COARSE, 0]).is_err());
         assert!(decode_light_answer(&[KIND_LIGHT_TREE, LIGHT_ACTIVE, 99]).is_err());
+
+        // `spec_cache_key` must distinguish `glow`, `colour`, and `base` overrides while leaving `WorldSpec::hash()` unchanged.
+        let mut altered_glow = world_spec.clone();
+        altered_glow.materials[1].glow.as_mut().unwrap().radiance = 99.0;
+        assert_eq!(altered_glow.hash(), hash);
+        assert_ne!(spec_cache_key(&altered_glow), spec_cache_key(&world_spec));
+
+        let mut altered_colour = world_spec.clone();
+        altered_colour.materials[0].colour = "#112233".into();
+        assert_eq!(altered_colour.hash(), hash);
+        assert_ne!(spec_cache_key(&altered_colour), spec_cache_key(&world_spec));
+
+        let mut altered_base = world_spec.clone();
+        altered_base.base =
+            cav_sim::world::BaseSpec::Plane { surface: -10.0, density: 2400.0, thickness: 100.0 };
+        assert_eq!(altered_base.hash(), hash);
+        assert_ne!(spec_cache_key(&altered_base), spec_cache_key(&world_spec));
+
+        // Reject stacked `KIND_SET_WORLD`, non-canonical bools (`use_cut = 2`, `shadows = 2`), and out-of-range `leaf.material`.
+        let stacked = with_world(
+            &with_world(&make_request(hash, true, 4, wants[0]), hash, &spec_json),
+            hash,
+            &spec_json,
+        );
+        assert_eq!(serve(&stacked), vec![KIND_NOTHING]);
+
+        let mut bad_cut_req = make_request(hash, true, 4, wants[0]);
+        bad_cut_req[9] = 2;
+        assert!(matches!(decode_made(&serve(&bad_cut_req)), Ok(Made::Refused(_))));
+
+        let mut bad_shadow_req = light_request(hash, params, &resident);
+        // Header: 1 (kind) + 8 (hash) + 8 (pitch) + 24 (origin) + 8 (eps) + 4 (max_nodes) + 1 (rule) = index 54 is shadows byte.
+        bad_shadow_req[54] = 2;
+        assert!(decode_light_answer(&serve(&bad_shadow_req)).unwrap().is_err());
+
+        // Craft a malformed chunk answer with `pal_len = 1` and `leaf.material = 5`.
+        let mut bad_mat_ans = vec![KIND_MAKE_ONE, MADE_CHUNK];
+        bad_mat_ans.extend_from_slice(&0i64.to_le_bytes());
+        bad_mat_ans.extend_from_slice(&0i64.to_le_bytes());
+        bad_mat_ans.extend_from_slice(&0i64.to_le_bytes());
+        bad_mat_ans.extend_from_slice(&1u32.to_le_bytes()); // pal_len = 1
+        bad_mat_ans.push(0); // palette[0]
+        bad_mat_ans.extend_from_slice(&1u32.to_le_bytes()); // leaf_count = 1
+        bad_mat_ans.extend_from_slice(&0u32.to_le_bytes()); // key
+        bad_mat_ans.extend_from_slice(&[0u8, 1u8, 5u8]); // level=0, count=1, material=5 (>= pal_len)
+        assert!(decode_made(&bad_mat_ans).is_err());
     }
 
     #[test]
@@ -721,29 +824,34 @@ mod tests {
         WORKER_WORLDS.with_borrow_mut(VecDeque::clear);
         WORLD_SPECS.with_borrow_mut(VecDeque::clear);
 
-        let spec = cav_sim::dev::cut_down(&cav_sim::dev::town(), 40.0);
-        let world_spec = spec.world.as_ref().expect("town world");
-        let hash = world_spec.hash();
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("alpine-valley world");
+        let wire_key = spec_cache_key(world_spec);
         let spec_json = serde_json::to_vec(world_spec).unwrap();
+        let keys: Vec<ChunkKey> = (0..16).map(|i| ChunkKey::new((i % 4) - 2, ((i / 4) % 4) - 2, 0)).collect();
 
-        let cold_t0 = web_time::Instant::now();
-        let first_req =
-            with_world(&make_request(hash, true, 4, (0, ChunkKey::new(0, 0, 0))), hash, &spec_json);
-        let first_ans = serve(&first_req);
-        let _ = decode_made_for(&first_ans, 0, true, 4).unwrap();
-        let cold_us = cold_t0.elapsed().as_micros();
-
-        let iters = 100u32;
-        let warm_t0 = web_time::Instant::now();
-        for _ in 0..iters {
-            let req = make_request(hash, true, 4, (4, ChunkKey::new(0, 0, 0)));
-            let ans = serve(&req);
-            let _ = decode_made_for(&ans, 4, true, 4).unwrap();
+        // Baseline: fresh `World::new` + chunk build per job (no worker `World` cache).
+        let uncached_count = 4usize;
+        let uncached_t0 = web_time::Instant::now();
+        for &k in &keys[..uncached_count] {
+            let w = World::new(world_spec);
+            let _ = make_one(&w, (0, k), true, 4, None);
         }
-        let warm_us = warm_t0.elapsed().as_micros() / u128::from(iters);
+        let uncached_us = uncached_t0.elapsed().as_micros() / uncached_count as u128;
+
+        // Warm worker: 1 initial setup carrying `spec_json`, then 16 distinct chunk wire round-trips.
+        let _ = serve(&with_world(&make_request(wire_key, true, 4, (0, keys[0])), wire_key, &spec_json));
+        let cached_t0 = web_time::Instant::now();
+        for &k in &keys {
+            let req = make_request(wire_key, true, 4, (0, k));
+            let ans = serve(&req);
+            let _ = decode_made_for(&ans, 0, true, 4).unwrap();
+        }
+        let cached_us = cached_t0.elapsed().as_micros() / keys.len() as u128;
         eprintln!(
-            "opt_wave6_bench_wire_codec (town cut_down): cold_with_world={cold_us} us, \
-             warm_L4_surface_roundtrip={warm_us} us ({iters} iters)"
+            "opt_wave6_bench_wire_codec (alpine-valley, {} distinct L0 chunks): \
+             uncached_world_per_chunk={uncached_us} us, cached_worker_wire_roundtrip={cached_us} us",
+            keys.len()
         );
     }
 }
