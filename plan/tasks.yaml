@@ -403,6 +403,7 @@
   title: Response and contribution maps
 - id: TASK-S8-04
   milestone: S8
+  status: done
   title: Heated cavity within 1% (de Vahl Davis)
 - id: TASK-S8-05
   milestone: S8
