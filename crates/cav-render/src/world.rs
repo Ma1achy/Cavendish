@@ -2966,7 +2966,7 @@ impl FrameDump {
 }
 
 /// The inverse of a 4 by 4 matrix given as columns (Gauss-Jordan, partial pivoting), as columns.
-fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+pub(crate) fn invert_columns(cols: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     let mut a = [[0.0f64; 8]; 4];
     for r in 0..4 {
         for c in 0..4 {
@@ -4118,6 +4118,25 @@ enum AutoLightState {
     Active(Box<AutoLightVolume>),
 }
 
+struct AutoFloodVolume {
+    volume: crate::light_flood::FloodLightVolume,
+    occ: Arc<ShadowOccupancy>,
+    occ_print: u64,
+    glow_print: u64,
+    last_target: Option<[f64; 3]>,
+}
+
+fn glow_fingerprint(glow: &[[f32; 4]]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for g in glow {
+        for v in g {
+            h ^= u64::from(v.to_bits());
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
 /// The world's GPU copies: level-0 chunk meshes in [`QuadArena`] and `level >= 1` smooth
 /// dual-contouring coarse surfaces in `SurfaceArena` (`TASK-S25-48`, `TASK-S25-57`, `TASK-S25-59`).
 ///
@@ -4132,6 +4151,11 @@ pub struct WorldGpu {
     manual_light: bool,
     /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
     auto_light: Option<(u64, AutoLightState)>,
+    /// Lazily allocated CPU incremental two-queue flood-fill volume (`EmissiveQuality::FloodFill`).
+    auto_flood: Option<(u64, Box<AutoFloodVolume>)>,
+    /// Failing-control toggle (`T15`) disabling the flood-fill removal queue so lamp removal
+    /// leaves ghost light.
+    add_only_flood_control: bool,
     /// True when the last `prepare_auto_light` left clipmap cells pending for the active world.
     auto_light_pending: bool,
     /// Analytic near-field emitter cores paired with `light` (`TASK-S21-23`).
@@ -4505,8 +4529,10 @@ pub struct WorldDraw {
     brick_runs: Vec<Run>,
     /// Smooth dual-contouring coarse surface `SurfaceArena` runs (`level >= 1`, `TASK-S25-59`).
     surface_runs: Vec<SurfaceRun>,
-    /// Whether the pane's look binds the light volume (`crate::look::ResolvedLook::emitter_light`).
+    /// Whether the pane's look enables emissive surfaces (`crate::look::ResolvedLook::emitter_light`).
     emitter_light: bool,
+    /// Whether the pane's look binds a light volume (`Off`/`GlowOnly` keep this false, `0 B` light VRAM).
+    light_volume: bool,
     /// Whether the pane's look has the daylight layer (`crate::look::ResolvedLook::daylight`).
     daylight: bool,
     /// Whether the pane's look binds the direct sun cast-shadow occupancy volume (`TASK-S21-03`).
@@ -5106,6 +5132,7 @@ impl WorldGpu {
     pub fn set_light(&mut self, group: Option<wgpu::BindGroup>) {
         self.manual_light = group.is_some();
         self.auto_light = None;
+        self.auto_flood = None;
         self.auto_light_pending = false;
         self.light_notes.clear();
         self.light = group;
@@ -5158,6 +5185,49 @@ impl WorldGpu {
 
     pub(crate) fn haze_cell0_m(&self) -> f32 {
         self.haze_cell0_m.unwrap_or(0.5)
+    }
+
+    /// Total GPU VRAM bytes currently allocated by automatic emissive light volumes (`FloodFill` or
+    /// `LightVolume`; `0` on `Off` and `GlowOnly`).
+    #[must_use]
+    pub fn active_emissive_light_bytes(&self) -> u64 {
+        let vol_bytes = match &self.auto_light {
+            Some((_, AutoLightState::Active(active))) => active.volume.vram_bytes(),
+            _ => 0,
+        };
+        let flood_bytes = match &self.auto_flood {
+            Some((_, active)) => active.volume.vram_bytes(),
+            _ => 0,
+        };
+        vol_bytes + flood_bytes
+    }
+
+    /// Active CPU+GPU incremental two-queue flood-fill volume, if `EmissiveQuality::FloodFill` ran.
+    #[must_use]
+    pub fn flood_volume(&self) -> Option<&crate::light_flood::FloodLightVolume> {
+        match &self.auto_flood {
+            Some((_, active)) => Some(&active.volume),
+            _ => None,
+        }
+    }
+
+    /// Test-only failing-control switch (`T15`): disables the flood-fill removal queue so lamp
+    /// removal leaves ghost light.
+    pub fn set_flood_add_only_control(&mut self, on: bool) {
+        self.add_only_flood_control = on;
+        if let Some((_, active)) = &mut self.auto_flood {
+            active.volume.add_only_control = on;
+        }
+    }
+
+    /// Level-0 `occ0` shadow buffer and resident block box of the active `LightVolume`, for `TopKGpu`.
+    #[must_use]
+    pub(crate) fn topk_occ0(&self) -> Option<(&wgpu::Buffer, crate::light_volume::Box3)> {
+        let (_, AutoLightState::Active(active)) = self.auto_light.as_ref()? else {
+            return None;
+        };
+        let box0 = active.volume.occ_window_box(0)?;
+        Some((active.volume.occ_buffer(0), box0))
     }
 
     /// Sets the visual-only wind uniform state and per-material sway rules (`TASK-S6-34`) for the
@@ -5542,6 +5612,8 @@ impl WorldGpu {
             haze_grid_origin: if keep_manual { self.haze_grid_origin } else { cav_core::Vec3::ZERO },
             haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
             auto_light: None,
+            auto_flood: None,
+            add_only_flood_control: self.add_only_flood_control,
             arena: self.arena.take(),
             surface_verts_buf: self.surface_verts_buf.take(),
             surface_verts_cap: self.surface_verts_cap,
@@ -5771,6 +5843,13 @@ impl WorldGpu {
     pub(crate) fn clear_auto_light_pending(&mut self) {
         self.auto_light_pending = false;
         self.light_notes.clear();
+        if !self.manual_light {
+            self.auto_light = None;
+            self.auto_flood = None;
+            self.light = None;
+            self.haze_cores.clear();
+            self.haze_cell0_m = None;
+        }
     }
 
     /// Whether the scene's automatic light volume still has clipmap cells waiting to be filled.
@@ -5779,37 +5858,110 @@ impl WorldGpu {
         self.auto_light_pending
     }
 
-    /// Lazily builds and updates a shadowed [`crate::light_volume::LightVolume`] from
-    /// [`cav_sim::world::World::emitters`] when `resolved_look.emitter_light` is active and no
-    /// manual light volume was attached.
+    /// Lazily builds and updates the active automatic emissive light volume (`FloodFill` or
+    /// `LightVolume`) from the scene according to `quality` when no manual light volume was
+    /// attached (`Off` and `GlowOnly` keep `0 B` of light-volume VRAM).
     pub(crate) fn prepare_auto_light(
         &mut self,
         gpu: &Gpu,
         scene: &cav_sim::SceneSpec,
         frame: &WorldFrame,
         camera: &Camera,
+        quality: cav_sim::look::EmissiveQuality,
         complete: bool,
     ) {
-        if self.manual_light || frame.glow.is_empty() {
+        if self.manual_light {
             self.auto_light_pending = false;
-            if !self.manual_light {
-                self.light_notes.clear();
-            }
+            return;
+        }
+        if frame.glow.is_empty() || !quality.has_light_volume() {
+            self.clear_auto_light_pending();
             return;
         }
         let Some(grid) = frame.grid else {
-            self.auto_light_pending = false;
-            self.light_notes.clear();
-            return;
-        };
-        let Some(world_spec) = scene.world.as_ref() else {
-            self.auto_light_pending = false;
-            self.light_notes.clear();
+            self.clear_auto_light_pending();
             return;
         };
         if self.world != frame.world {
             self.reset_for_world(frame.world);
         }
+
+        if quality == cav_sim::look::EmissiveQuality::FloodFill {
+            self.auto_light = None;
+            self.auto_light_pending = false;
+            self.light_notes.clear();
+            self.haze_cores.clear();
+            self.haze_cell0_m = None;
+            let glow_print = glow_fingerprint(&frame.glow);
+            let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+            let target_rel = (camera.origin - grid.origin).to_array();
+            if !matches!(&self.auto_flood, Some((w, _)) if *w == frame.world) {
+                let mut vol = crate::light_flood::FloodLightVolume::new(gpu, grid.pitch);
+                vol.add_only_control = self.add_only_flood_control;
+                let snap = Arc::new(ShadowOccupancy {
+                    chunks: Arc::new(frame.chunks.clone()),
+                    bricks: Arc::new(frame.bricks.clone()),
+                });
+                vol.update_from_chunks(gpu, target_rel, &snap.chunks, &frame.glow, None);
+                self.auto_flood = Some((
+                    frame.world,
+                    Box::new(AutoFloodVolume {
+                        volume: vol,
+                        occ: snap,
+                        occ_print: now_print,
+                        glow_print,
+                        last_target: Some(target_rel),
+                    }),
+                ));
+            } else if let Some((_, active)) = &mut self.auto_flood {
+                active.volume.add_only_control = self.add_only_flood_control;
+                let occ_changed = active.occ_print != now_print;
+                let glow_changed = active.glow_print != glow_print;
+                let target_moved = active.last_target != Some(target_rel);
+                let changed_boxes = if occ_changed && !glow_changed {
+                    diff_occupancy_voxel_boxes(&active.occ, &frame.chunks, &frame.bricks, 64)
+                } else {
+                    None
+                };
+                if occ_changed || glow_changed {
+                    active.occ = Arc::new(ShadowOccupancy {
+                        chunks: Arc::new(frame.chunks.clone()),
+                        bricks: Arc::new(frame.bricks.clone()),
+                    });
+                    active.occ_print = now_print;
+                    active.glow_print = glow_print;
+                }
+                if occ_changed || glow_changed || active.volume.resident().is_none() {
+                    active.volume.update_from_chunks(
+                        gpu,
+                        target_rel,
+                        &active.occ.chunks,
+                        &frame.glow,
+                        changed_boxes.as_deref(),
+                    );
+                    active.last_target = Some(target_rel);
+                } else if target_moved {
+                    active.volume.update_from_chunks(
+                        gpu,
+                        target_rel,
+                        &active.occ.chunks,
+                        &frame.glow,
+                        Some(&[]),
+                    );
+                    active.last_target = Some(target_rel);
+                }
+            }
+            if let Some((_, active)) = &self.auto_flood {
+                self.light = Some(active.volume.fetch_group().clone());
+            }
+            return;
+        }
+
+        self.auto_flood = None;
+        let Some(world_spec) = scene.world.as_ref() else {
+            self.clear_auto_light_pending();
+            return;
+        };
         if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
             let sim_world = cav_sim::world::World::new(world_spec);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
@@ -7403,6 +7555,7 @@ impl WorldGpu {
             brick_runs,
             surface_runs,
             emitter_light: look.emitter_light,
+            light_volume: look.emitter_light && look.emissive_quality.has_light_volume(),
             daylight: look.daylight,
             sun_shadows: sun_shadows_on,
             emitter_quads,
@@ -9201,6 +9354,7 @@ impl WorldGpu {
             brick_runs,
             surface_runs,
             emitter_light: look.emitter_light,
+            light_volume: look.emitter_light && look.emissive_quality.has_light_volume(),
             daylight: look.daylight,
             sun_shadows: sun_shadows_on,
             emitter_quads,
@@ -9333,7 +9487,7 @@ impl WorldGpu {
         draw: Option<&WorldDraw>,
     ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
         let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
-        let emitter_on = draw.is_some_and(|d| d.emitter_light);
+        let emitter_on = draw.is_some_and(|d| d.light_volume);
         let sun_on = draw.is_some_and(|d| d.sun_shadows);
         let bg1 = self.light.as_ref().filter(|_| emitter_on).unwrap_or(&pipelines.light_dummy);
         let bg3 = if self.active_group3
@@ -9627,7 +9781,7 @@ impl WorldGpu {
         pass.set_bind_group(0, bg0, &[]);
         // The light volume is bound only where the pane's look has emitter light (S21-06): the data
         // look binds the off group, so its bytes are those of a world without emitters.
-        let light = self.light.as_ref().filter(|_| draw.emitter_light);
+        let light = self.light.as_ref().filter(|_| draw.light_volume);
         pass.set_bind_group(1, light.unwrap_or(&pipelines.light_dummy), &[]);
         pass.set_bind_group(2, aerial.unwrap_or(&pipelines.aerial_dummy.bind_group), &[]);
         let sun_shadow_group = if self.active_group3
@@ -13442,7 +13596,14 @@ mod tests {
         }
 
         let mut world_gpu = WorldGpu::default();
-        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        world_gpu.prepare_auto_light(
+            &gpu,
+            &scene,
+            &frame,
+            &camera,
+            cav_sim::look::EmissiveQuality::LightVolume,
+            true,
+        );
         assert!(world_gpu.light.is_some());
         let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
             panic!("expected active auto_light volume");
@@ -13532,7 +13693,14 @@ mod tests {
         };
         let mut world_gpu = WorldGpu::default();
         // Interactive frame with chunks not yet streamed: stays pending and advances > 4 cells.
-        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        world_gpu.prepare_auto_light(
+            &gpu,
+            &scene,
+            &frame,
+            &camera,
+            cav_sim::look::EmissiveQuality::LightVolume,
+            false,
+        );
         assert!(world_gpu.has_pending_auto_light());
         let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
             panic!("expected active auto_light volume");
@@ -13547,13 +13715,27 @@ mod tests {
         );
 
         // Drain via complete mode, then simulate a newly streamed chunk arriving (`occ_changed`).
-        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, true);
+        world_gpu.prepare_auto_light(
+            &gpu,
+            &scene,
+            &frame,
+            &camera,
+            cav_sim::look::EmissiveQuality::LightVolume,
+            true,
+        );
         assert!(!world_gpu.has_pending_auto_light());
         let key = ChunkKey::new(0, 0, 0);
         if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
             frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
         }
-        world_gpu.prepare_auto_light(&gpu, &scene, &frame, &camera, false);
+        world_gpu.prepare_auto_light(
+            &gpu,
+            &scene,
+            &frame,
+            &camera,
+            cav_sim::look::EmissiveQuality::LightVolume,
+            false,
+        );
         assert!(
             world_gpu.has_pending_auto_light(),
             "streaming new occupancy must invalidate and resume pending fills"
@@ -13881,8 +14063,11 @@ mod tests {
         world.set_light(None);
         assert!(world.light_notes.is_empty(), "set_light(None) clears light notes");
         assert!(
-            world.light.is_none() && world.auto_light.is_none(),
-            "Data look allocates 0 B for light volume"
+            world.light.is_none()
+                && world.auto_light.is_none()
+                && world.auto_flood.is_none()
+                && world.active_emissive_light_bytes() == 0,
+            "Data look allocates 0 B for emissive light volume"
         );
     }
 }

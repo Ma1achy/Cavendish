@@ -961,6 +961,7 @@
   title: "Incremental relight: an edit that adds, removes, recolours or covers or uncovers the face of an emitter, or places or removes an occluder, dirties only the bricks within the affected emitters' cut-off radius (E_min = 2^-10 pi); a short fade for the intended change; streaming a chunk in changes the volume only by the gate and the new shadows. Pass: after 100 random edits the volume equals a fresh build bit for bit (controls: the dirty step skipped leaves a stale shadow; ignoring a changed cell's six neighbours leaves a covered lamp lit) (T10). After S21-10 and S21-12"
 - id: TASK-S21-14
   milestone: S21
+  status: done
   title: "The quality ladder and the cheap tier: off, glow only, a CPU flood-fill RGB volume (incremental two-queue add and remove, for the web and phones), the full light volume, per-pixel shadowed top-K emitters with temporal accumulation; each a LookSpec field within a per-frame cap on this card and the web. Pass: the flood fill's incremental result equals its from-scratch result bit for bit after 100 random edits, and its error statistics against the reference (octahedral reach ratio, share of lit cells the reference leaves below E_min, mean log2 error) are reproduced within 5 % of the recorded values (control: an add-only queue leaves ghost light after a lamp is removed) (T11, T15). After S21-10"
 - id: TASK-S21-15
   milestone: S21
@@ -1674,6 +1675,7 @@
   title: "Aeroacoustic sources, after S8 to S9 (docs/research/audio.md section 5.2): models driven by resolved flow (Aeolian tones, wind, fans and vents by specific sound power, Proudman subgrid power), not a Lighthill integral, constants fitted to a published case; SA-14 Aeolian f = St U/d within 5 % over U 2 to 20 m/s and zero flow gives exact silence (controls: a constant tone independent of U, a noise floor at zero flow). After -13, -10"
 - id: TASK-S31-15
   milestone: S31
+  status: done
   title: "Physical coupling, first half, after S25 and S29 (docs/research/audio.md sections 4.3 and 4.4): the source's infrasound band as a signed delta rho = p/c^2 sidecar in the mass tree read by the towers, the one source power shared with the renderer; SA-15 (b) a plane wave's delta rho = p/c^2 to 1e-8 and the sphere integral of intensity = W to 1e-6, (c) the engine's gradient read of a monopole's delta rho equals the shell-theorem value within its ledger, naming the component and including the local density term (T_rr = 2GM/d^3 - 4 pi G rho(d), T_tt = -GM/d^3; control: 2GM/d^3 alone), (d) with physics switched off the readings are bit-identical to a build without audio (controls: isothermal c 40 % off, peak instead of rms 2x energy, a coupling that leaves a residue when off). After -02, S25 octree and S29"
 - id: TASK-S31-16
   milestone: S31

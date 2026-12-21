@@ -278,7 +278,8 @@ pub enum ThermalBoundary {
     #[default]
     Adiabatic,
     /// Isothermal Dirichlet boundary (`theta = theta_wall` via the half-cell ghost-node diffusive
-    /// flux `2 * kappa * (theta_wall - theta_cell) / h^2`).
+    /// flux `2 * kappa * (theta_wall - theta_cell) / h`, yielding boundary cell tendency
+    /// `2 * kappa * (theta_wall - theta_cell) / h^2`).
     Dirichlet(f64),
 }
 
@@ -543,6 +544,11 @@ impl FluidParams {
             ));
         }
         self.thermal_bc.validate()?;
+        if self.helmholtz_lambda != 0.0 && self.time_integrator != TimeIntegrator::ForwardEuler {
+            return Err(FluidError::InvalidParams(
+                "non-zero helmholtz_lambda is only supported with TimeIntegrator::ForwardEuler".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1175,19 +1181,23 @@ impl<T: FluidScalar> MacGrid<T> {
     /// `0.5 / active_diffusive_axes`.
     #[must_use]
     pub fn diffusion_number(&self, dt: f64) -> (f64, f64) {
-        let diff_max = self.params.nu.max(self.params.kappa);
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
         let diffusion = dt * diff_max / (self.dims.h * self.dims.h);
         let limit = 0.5 / self.active_diffusive_axes() as f64;
         (diffusion, limit)
     }
 
-    /// Checks that `dt` satisfies the explicit diffusive stability limit
+    /// Checks that `dt > 0`, finite, and satisfies the explicit diffusive stability limit
     /// `dt * max(nu, kappa) / h^2 < 0.5 / active_diffusive_axes`.
     ///
     /// # Errors
-    /// Returns [`FluidError::DiffusionLimitExceeded`] if `dt` meets or exceeds the explicit
-    /// diffusive stability limit.
+    /// Returns [`FluidError::InvalidParams`] if `dt` is non-positive or non-finite, or
+    /// [`FluidError::DiffusionLimitExceeded`] if `dt` meets or exceeds the explicit diffusive
+    /// stability limit.
     pub fn check_diffusion_stability(&self, dt: f64) -> Result<f64, FluidError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
         let (diffusion, limit) = self.diffusion_number(dt);
         if !diffusion.is_finite() || diffusion >= limit {
             return Err(FluidError::DiffusionLimitExceeded { diffusion, limit });
@@ -1197,9 +1207,13 @@ impl<T: FluidScalar> MacGrid<T> {
 
     /// Recommends a stable time step satisfying both `courant <= cfl_target` (default `< 0.5`)
     /// and the explicit diffusive limit (`0.15 * h^2 / max(nu, kappa)` in 3D, `0.2 * h^2 / max(nu, kappa)`
-    /// on 2D/1D grids).
+    /// on 2D/1D grids). Returns `NaN` if any field velocity, viscosity, diffusivity, or bound is
+    /// non-finite, or if `cfl_target <= 0` or `max_dt <= 0`.
     #[must_use]
     pub fn recommended_dt(&self, cfl_target: f64, max_dt: f64) -> f64 {
+        if !cfl_target.is_finite() || cfl_target <= 0.0 || !max_dt.is_finite() || max_dt <= 0.0 {
+            return f64::NAN;
+        }
         let mut max_sum = 0.0_f64;
         for k in 0..self.dims.nz {
             for j in 0..self.dims.ny {
@@ -1223,11 +1237,11 @@ impl<T: FluidScalar> MacGrid<T> {
                 }
             }
         }
-        if !max_sum.is_finite() {
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
+        if !max_sum.is_finite() || !diff_max.is_finite() {
             return f64::NAN;
         }
         let adv_dt = if max_sum > 1e-12 { cfl_target * self.dims.h / max_sum } else { max_dt };
-        let diff_max = self.params.nu.max(self.params.kappa);
         let diff_cfl = if self.active_diffusive_axes() <= 2 { 0.2 } else { 0.15 };
         let diff_dt = if diff_max > 0.0 { diff_cfl * self.dims.h * self.dims.h / diff_max } else { max_dt };
         adv_dt.min(diff_dt).min(max_dt)

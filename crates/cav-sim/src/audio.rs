@@ -278,7 +278,23 @@ const fn one_f64() -> f64 {
     1.0
 }
 
-/// User-placed acoustic emitter in a [`crate::SceneSpec`] (`docs/research/audio.md` §§4.1, 8).
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Returns the infrasound octave-band index `0 .. INFRA_BANDS` (`0.125 Hz … 32 Hz`) containing
+/// `frequency_hz`, using the geometric band midpoints (`* sqrt(2)`).
+#[must_use]
+pub fn infra_band_for_hz(frequency_hz: f64) -> usize {
+    for (idx, &centre) in cav_core::acoustics::INFRA_BAND_CENTRES_HZ.iter().enumerate() {
+        if idx + 1 == cav_core::acoustics::INFRA_BANDS || frequency_hz < centre * std::f64::consts::SQRT_2 {
+            return idx;
+        }
+    }
+    cav_core::acoustics::INFRA_BANDS - 1
+}
+
+/// User-placed acoustic emitter in a [`crate::SceneSpec`] (`docs/research/audio.md` §§4.1, 4.3, 4.4, 8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SoundEmitterSpec {
@@ -296,6 +312,16 @@ pub struct SoundEmitterSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-unit" = "W"))]
     pub band_power_w: Option<[f64; 8]>,
+    /// Optional explicit 9-octave-band (`0.125 Hz … 32 Hz`) infrasound power spectrum, watts
+    /// (`0 ..= 1e6` per band; drives both the audio source and physical gravity coupling when
+    /// `physical_coupling` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-unit" = "W"))]
+    pub infra_power_w: Option<[f64; cav_core::acoustics::INFRA_BANDS]>,
+    /// Whether this emitter's infrasound field couples gravitationally into the tower forward
+    /// read as a signed `delta_rho = p / c^2` source (`TASK-S31-15`, defaults to `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub physical_coupling: bool,
     /// Angular directivity pattern.
     #[serde(default)]
     pub directivity: EmitterDirectivity,
@@ -305,6 +331,72 @@ pub struct SoundEmitterSpec {
 }
 
 impl SoundEmitterSpec {
+    /// Effective 9-band (`0.125 Hz … 32 Hz`) infrasound acoustic power in watts (`[f64; 9]`),
+    /// sharing [`Self::power_w`] when [`Self::kind`] is a sub-`50 Hz` [`SoundEmitterKind::Tone`]
+    /// without explicit [`Self::infra_power_w`] or [`Self::band_power_w`].
+    #[must_use]
+    pub fn effective_infra_power_w(&self) -> [f64; cav_core::acoustics::INFRA_BANDS] {
+        if let Some(infra) = self.infra_power_w {
+            return infra;
+        }
+        let mut bands = [0.0; cav_core::acoustics::INFRA_BANDS];
+        if self.band_power_w.is_none()
+            && let SoundEmitterKind::Tone { frequency_hz, .. } = self.kind
+            && frequency_hz > 0.0
+            && frequency_hz <= cav_core::acoustics::PHYSICAL_COUPLING_CUTOFF_HZ
+            && self.power_w > 0.0
+        {
+            bands[infra_band_for_hz(frequency_hz)] = self.power_w;
+        }
+        bands
+    }
+
+    /// Whether acoustic gravitational coupling is both enabled (`physical_coupling == true`) and
+    /// carries positive sub-`50 Hz` infrasound power.
+    #[must_use]
+    pub fn has_active_physical_coupling(&self) -> bool {
+        self.physical_coupling && self.effective_infra_power_w().iter().any(|&w| w > 0.0 && w.is_finite())
+    }
+
+    /// Constructs the physical [`cav_core::acoustics::MonopoleWave`]s for this emitter anchored at
+    /// `position` under `medium` and `norm`, sharing the emitter's power and radiation law.
+    #[must_use]
+    pub fn physical_monopole_waves(
+        &self,
+        position: cav_core::Vec3,
+        medium: cav_core::acoustics::AcousticMediumState,
+        norm: cav_core::acoustics::PressureNorm,
+    ) -> Vec<cav_core::acoustics::MonopoleWave> {
+        let mut out = Vec::new();
+        if !self.physical_coupling {
+            return out;
+        }
+        let infra = self.effective_infra_power_w();
+        let ground_plane = self.gain_law == EmitterGainLaw::GroundPlane;
+        for (band, &watts) in infra.iter().enumerate() {
+            if !(watts > 0.0 && watts.is_finite()) {
+                continue;
+            }
+            let (freq, phase_turns) = match self.kind {
+                SoundEmitterKind::Tone { frequency_hz, phase_turns }
+                    if frequency_hz > 0.0
+                        && frequency_hz <= cav_core::acoustics::PHYSICAL_COUPLING_CUTOFF_HZ
+                        && infra_band_for_hz(frequency_hz) == band =>
+                {
+                    (frequency_hz, phase_turns)
+                }
+                _ => (cav_core::acoustics::INFRA_BAND_CENTRES_HZ[band], 0.0),
+            };
+            out.push(cav_core::acoustics::MonopoleWave::new(position, watts, freq).with_options(
+                medium,
+                norm,
+                ground_plane,
+                phase_turns,
+            ));
+        }
+        out
+    }
+
     /// Validates this emitter at `path` against its schema ranges and `bodies`.
     ///
     /// # Errors
@@ -333,6 +425,11 @@ impl SoundEmitterSpec {
         if let Some(bands) = self.band_power_w {
             for (b, &w) in bands.iter().enumerate() {
                 within(&format!("{path}.band_power_w[{b}]"), w, (0.0, MAX_EMITTER_POWER_W))?;
+            }
+        }
+        if let Some(infra) = self.infra_power_w {
+            for (b, &w) in infra.iter().enumerate() {
+                within(&format!("{path}.infra_power_w[{b}]"), w, (0.0, MAX_EMITTER_POWER_W))?;
             }
         }
         match self.directivity {
@@ -676,6 +773,8 @@ mod tests {
                 kind: SoundEmitterKind::Tone { frequency_hz: 660.0, phase_turns: 0.0 },
                 power_w: 0.02,
                 band_power_w: None,
+                infra_power_w: Some([0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -692,6 +791,8 @@ mod tests {
                 },
                 power_w: 0.08,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Cardioid { axis: [1.0, 0.0, 0.0] },
                 gain_law: EmitterGainLaw::GroundPlane,
             },
@@ -734,5 +835,32 @@ mod tests {
         let mut bad_lic = manifest;
         bad_lic.entries[0].licence = "Sonniss GDC".into();
         assert!(bad_lic.validate().unwrap_err().contains("entries[0].licence"));
+    }
+
+    #[test]
+    fn infra_power_w_and_physical_coupling_toggle_validate_and_round_trip() {
+        let mut scene = SceneSpec::room();
+        scene.emitters = vec![SoundEmitterSpec {
+            label: "infra".into(),
+            placement: EmitterPlacement::World { position: [0.0, 0.0, 1.0] },
+            kind: SoundEmitterKind::Tone { frequency_hz: 1.0, phase_turns: 0.0 },
+            power_w: 0.5,
+            band_power_w: None,
+            infra_power_w: None,
+            physical_coupling: true,
+            directivity: EmitterDirectivity::Monopole,
+            gain_law: EmitterGainLaw::FreeField,
+        }];
+        assert_eq!(scene.validate(), Ok(()));
+        assert!(scene.emitters[0].has_active_physical_coupling());
+        assert!((scene.emitters[0].effective_infra_power_w()[3] - 0.5).abs() < 1.0e-15);
+
+        let ron = scene.to_ron();
+        assert_eq!(SceneSpec::from_ron(&ron).unwrap(), scene);
+
+        // Refuses negative or out-of-range infra_power_w[b].
+        let mut bad_infra = scene;
+        bad_infra.emitters[0].infra_power_w = Some([-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(bad_infra.validate().unwrap_err().0.contains("emitters[0].infra_power_w[0]"));
     }
 }

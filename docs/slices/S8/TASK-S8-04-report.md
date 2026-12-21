@@ -22,11 +22,11 @@ Crate placement:
 
 ### Implementation summary
 - **`cav-core::fluid`** (`crates/cav-core/src/fluid/{mod,cavity,tests}.rs`):
-  - **Isothermal Dirichlet & adiabatic thermal walls:** Added `ThermalBoundary` (`Adiabatic`, `Dirichlet(f64)`), `DomainThermalBoundaries` (including `differentially_heated_x(theta_hot, theta_cold)`), and `boundary_thermal_flux` using the exact half-cell ghost-node diffusive flux `2 * kappa * (theta_wall - theta_cell) / h^2` in conservative flux form (`scalar_flux_x/y/z`), matching `docs/research/fluids/cavity.py`.
+  - **Isothermal Dirichlet & adiabatic thermal walls:** Added `ThermalBoundary` (`Adiabatic`, `Dirichlet(f64)`), `DomainThermalBoundaries` (including `differentially_heated_x(theta_hot, theta_cold)`), and `boundary_thermal_flux` using the exact half-cell ghost-node diffusive flux `2 * kappa * (theta_wall - theta_cell) / h` (yielding boundary cell tendency `2 * kappa * (theta_wall - theta_cell) / h^2`) in conservative flux form (`scalar_flux_x/y/z`), matching `docs/research/fluids/cavity.py`.
   - **Per-face tangential wall slip:** Added `WallFace`, `WallSlip` (`FromParams`, `NoSlip`, `FreeSlip`), and `DomainWallSlip` (including `DomainWallSlip::slab_y_free_slip()`) so a 2D `(nx, 1, nz)` slab runs through the identical 3D MAC solver with free-slip `-y/+y` faces and no-slip `-x/+x/-z/+z` cavity walls, while leaving `FluidParams::no_slip` 100% compatible with `TASK-S8-01`.
-  - **Higher-order SSP-RK time integration & diffusive stability:** Added `TimeIntegrator` (`ForwardEuler` default, `SspRk2` Heun, `SspRk3` Shu–Osher) with simultaneous stage evaluation (`unprojected_simultaneous_substep`) and per-stage pressure projection, plus `active_diffusive_axes`, `diffusion_number`, `check_diffusion_stability` (`FluidError::DiffusionLimitExceeded`), and dimension-aware diffusive stability limiting in `recommended_dt` (`0.2 * h^2 / max(nu, kappa)` in 2D, `0.15 * h^2 / max(nu, kappa)` in 3D).
-  - **Heated-cavity benchmark module (`cav_core::fluid::cavity`):** Implemented `HeatedCavityConfig`, `HeatedCavityMetrics` (`nu_hot`, `nu_cold`, `nu_mean`, `nu_midplane`, `energy_balance_rel`, `u_max`, `z_at_u_max`, `w_max`, `x_at_w_max`, `steady_residual`, `antisymmetry_error`, `max_div`, `steps`, `final_time`), `build_heated_cavity_grid`, `measure_heated_cavity`, `run_heated_cavity`, `richardson_extrapolate`, and published literature tables `DE_VAHL_DAVIS_1983` (Table V, p. 256) and `HORTMANN_1990` (Table IV, p. 202).
-  - **Validation cases & unit tests:** Added `hc1`–`hc5` tests and three `cav_validate::case!` declarations (`fluid.heated_cavity_ra1e3`, `fluid.heated_cavity_ra1e4`, `fluid.heated_cavity_convergence_ra1e4`).
+  - **Higher-order SSP-RK time integration & diffusive stability:** Added `TimeIntegrator` (`ForwardEuler` default, `SspRk2` Heun, `SspRk3` Shu–Osher) with simultaneous stage evaluation (`unprojected_simultaneous_substep`) and per-stage pressure projection (explicitly rejecting non-zero `helmholtz_lambda` with SSP-RK in `FluidParams::validate`), plus `active_diffusive_axes`, `diffusion_number`, `check_diffusion_stability` (`FluidError::DiffusionLimitExceeded` and `NaN`/non-positive `dt` validation), and dimension-aware diffusive stability limiting in `recommended_dt` (`0.2 * h^2 / max(nu, kappa)` in 2D, `0.15 * h^2 / max(nu, kappa)` in 3D, with `NaN` propagation).
+  - **Heated-cavity benchmark module (`cav_core::fluid::cavity`):** Implemented `HeatedCavityConfig`, `HeatedCavityMetrics` (`nu_hot`, `nu_cold`, `nu_mean`, `nu_midplane`, `energy_balance_rel`, `u_max`, `z_at_u_max`, `w_max`, `x_at_w_max`, `steady_residual`, `antisymmetry_error`, `max_div`, `steps`, `final_time`), `build_heated_cavity_grid`, `measure_heated_cavity` (2D `ny == 1` vertical-plane slab with `NaN` propagation in `u_max`/`w_max`), `run_heated_cavity`, `richardson_extrapolate`, and published literature tables `DE_VAHL_DAVIS_1983` (Table V, p. 256) and `HORTMANN_1990` (Table IV, p. 202).
+  - **Validation cases, unit tests, & nextest watchdog:** Added `hc1`–`hc5` tests (moving `32^2` and heavier runs to `slow_` so `quick` stays under 1 s for new fluid tests) and three `cav_validate::case!` declarations (`fluid.heated_cavity_ra1e3`, `fluid.heated_cavity_ra1e4`, `fluid.heated_cavity_convergence_ra1e4`), plus a `.config/nextest.toml` `whole-machine` override (`slow-timeout = { period = "60s", terminate-after = 6 }`) for `slow_hc` and `validation_slow_heated_cavity`.
 - **`cav-render::fluid`** (`crates/cav-render/src/fluid.rs`):
   - Added `validate_gpu_params` in `FluidGpu::new` and `FluidGpu::step_timed` so `FluidGpu` explicitly rejects non-adiabatic `thermal_bc`, per-face `wall_slip` overrides, and non-`ForwardEuler` integrators with `FluidError::InvalidParams`, preserving core WebGPU compliance and all `TASK-S8-01` GPU parity contracts, verified by `hc1_fluid_gpu_param_guard_rejects_cavity_only_options`.
 
@@ -34,30 +34,27 @@ Crate placement:
 
 | Case | Grid | `Nu_mean` | `u_max` | `w_max` | Reference (`Nu`, `u_max`, `w_max`) | Relative errors (`Nu`, `u_max`, `w_max`) | Energy balance / Antisym / `max \|div u\|` |
 |---|---|---|---|---|---|---|---|
-| `Ra = 1e3` (`HC2`) | `32 x 1 x 32` | `1.12011` | `3.6469` | `3.7075` | dVD (1983): `1.118`, `3.649`, `3.697` | `+0.189%`, `-0.059%`, `+0.285%` | `1.98e-16` / `1.11e-16` / `1.43e-12` (`2300` steps, `t = 0.449`) |
-| `Ra = 1e4` (`HC3`) | `48 x 1 x 48` | `2.25647` | `16.1838` | `19.6392` | Hortmann (1990): `2.24475`, `16.1802`, `19.6295` | `+0.522%`, `+0.022%`, `+0.049%` (`+0.600%` Nu vs dVD `2.243`) | `1.97e-16` / `1.11e-16` / `6.39e-13` (`4400` steps, `t = 0.382`) |
-| `Ra = 1e5` (`HC4`, `slow_`) | `80 x 1 x 80` | `4.55137` | `34.7797` | `68.6109` | Hortmann (1990): `4.52164`, `34.7399`, `68.6396` | `+0.657%`, `+0.115%`, `-0.042%` (`+0.716%` Nu vs dVD `4.519`) | `0.00e0` / `1.11e-16` / `1.23e-12` (`10200` steps, `t = 0.319`) |
+| `Ra = 1e3` (`slow_hc2`) | `32 x 1 x 32` | `1.12011` | `3.6469` | `3.7075` | dVD (1983): `1.118`, `3.649`, `3.697` | `+0.189%`, `-0.059%`, `+0.285%` | `1.98e-16` / `1.11e-16` / `1.43e-12` (`2300` steps, `t = 0.449`, `8.708 s`) |
+| `Ra = 1e4` (`slow_hc3`) | `48 x 1 x 48` | `2.25647` | `16.1838` | `19.6392` | Hortmann (1990): `2.24475`, `16.1802`, `19.6295` | `+0.522%`, `+0.022%`, `+0.049%` (also `< 1%` vs dVD `2.243`, `16.178`, `19.617`) | `1.97e-16` / `1.11e-16` / `6.39e-13` (`4400` steps, `t = 0.382`, `26.192 s`) |
+| `Ra = 1e5` (`slow_hc4`) | `80 x 1 x 80` | `4.55137` | `34.7797` | `68.6109` | Hortmann (1990): `4.52164`, `34.7399`, `68.6396` | `+0.657%`, `+0.115%`, `-0.042%` (also `< 1%` vs dVD `4.519`, `34.73`, `68.59`) | `0.00e0` / `1.11e-16` / `1.23e-12` (`10200` steps, `t = 0.319`, `180.059 s`) |
 
-- **Convergence & Richardson extrapolation (`HC5`, `Ra = 1e4`):**
-  - `16 x 1 x 16`: `Nu_mean = 2.37224` (`+5.679%` vs Hortmann)
-  - `32 x 1 x 32`: `Nu_mean = 2.27247` (`+1.235%` vs Hortmann)
-  - `64 x 1 x 64`: `Nu_mean = 2.25119` (`+0.287%` vs Hortmann)
-  - Observed spatial order `p = 2.229`, three-grid Richardson extrapolation `Nu_extrap = 2.24542` (`+0.0298%` vs Hortmann `2.24475`, within `0.3%`).
-  - Smooth temporal convergence (`16 x 1 x 16`, `T = 0.004`): `ForwardEuler` `3.104e-4` (ratio `2.03`), `SspRk2` `3.295e-6` (`p = 2.09`), `SspRk3` `7.408e-8` (`p = 3.16`).
+- **Spatial convergence & Richardson extrapolation (`HC5`):**
+  - `Ra = 1e3` (`16 / 32 / 64`, `slow_hc5_heated_cavity_ra1e3_spatial_order`, `99.913 s`): `Nu16 = 1.12769`, `Nu32 = 1.12011`, `Nu64 = 1.11835`, observed spatial order `p = 2.107` (`>= 1.8`), Richardson extrapolation `1.11782` (`+0.016%` vs de Vahl Davis `1.118`).
+  - `Ra = 1e4` (`16 / 32 / 64`, `validation_slow_heated_cavity_convergence`, `89.506 s`): `Nu16 = 2.37224` (`+5.679%`), `Nu32 = 2.27247` (`+1.235%`), `Nu64 = 2.25119` (`+0.287%`), observed spatial order `p = 2.229`, three-grid Richardson extrapolation `Nu_extrap = 2.24542` (`+0.0298%` vs Hortmann `2.24475`, within `0.3%`).
+- **Temporal convergence (`HC5`, `16 x 1 x 16`, `T = 0.004`, `0.372 s`):**
+  - `ForwardEuler` (`N = 16`): `3.104e-4` (ratio `2.03`), `SspRk2`: `3.295e-6` (`p = 2.09`), `SspRk3`: `7.408e-8` (`p = 3.16`), with `SspRk2`/`SspRk3` preserving `TASK-S8-01` F1–F4 invariants on both `f64` and `f32`.
 - **Controls verified:**
-  - `HC1` pure conduction (`beta_scale = 0.0` at nominal `Ra = 1e4`): `Nu_hot = 1.0`, `Nu_cold = 1.0` (`< 1e-10` error), `max |u| == 0.0`; fails convection target (`Nu > 2.0`); excessive diffusive `dt` rejected with `FluidError::DiffusionLimitExceeded`.
-  - `HC2` flipped `beta` (`-1.0`): reverses vertical circulation (`w < -1.0` near hot `-x` wall); mismatched `Ra = 1e4` fails 1% accuracy against `Ra = 1e3` (`> 50%` error).
-  - `HC3` coarse `16 x 1 x 16` control fails 1% accuracy (`+5.679%`); `HC4` coarse `32 x 1 x 32` control fails 1% accuracy (`> 4%`); `UpwindFirstOrder` at `Ra = 1e4` `32 x 1 x 32` degrades accuracy vs `Central`.
+  - `HC1` pure conduction (`beta_scale = 0.0` at nominal `Ra = 1e4`, `0.248 s`): `Nu_hot = 1.0`, `Nu_cold = 1.0` (`< 1e-10` error), `max |u| == 0.0`; fails convection target (`Nu > 2.0`); `check_diffusion_stability` rejects exact equality (`diffusion == limit`), `Pr = 2.0` (`nu > kappa`), 3D (`limit = 1/6`), and invalid `dt`.
+  - `slow_hc2` flipped `beta` (`-1.0`): reverses vertical circulation (`w < -1.0` near hot `-x` wall); mismatched `Ra = 1e4` fails 1% accuracy against `Ra = 1e3` (`> 50%` error).
+  - `slow_hc3` coarse `16 x 1 x 16` control fails 1% accuracy (`+5.679%`); `slow_hc4` coarse `32 x 1 x 32` control fails 1% accuracy (`> 4%`).
+  - `slow_hc5_upwind_first_order_fails_accuracy_and_order` (`Ra = 1e5`, `16 / 32 / 64`, `108.234 s`): `Nu16 = 5.89036` (`+30.270%`), `Nu32 = 4.87249` (`+7.759%`), `Nu64 = 4.61074` (`+1.970% > 1%`), failing the `<= 1%` bound on `64^2` (and `UpwindFirstOrder` at `Ra = 1e4` `32^2` fails `<= 1%` and degrades accuracy vs `Central`).
 
-### Verification ledger (via `cargo-s25.ps1`)
+### Verification ledger (via `cargo-s25.ps1` after merging `origin/main` `1082e9b2`)
 - **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
 - **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings across all 17 crates).
 - **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
-- **`cav-core` fluid suite (including `slow_`):** `cargo test -p cav-core --lib fluid::tests -- --nocapture` — `14 passed; 0 failed` in `185.79 s`.
-- **`cav-core` non-slow suite:** `cargo test -p cav-core --lib -- --skip slow_` — `499 passed; 0 failed; 21 ignored; 12 filtered out` in `33.88 s`.
-- **`cav-render` non-GPU/non-slow suite:** `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_` — `225 passed; 0 failed; 4 ignored; 18 filtered out` in `28.82 s`.
-- **WGSL grammar:** `cargo test -p cav-render --test wgsl_grammar` — `3 passed; 0 failed` in `0.05 s`.
-- **GPU fluid test compile-check:** `cargo test -p cav-render --test gpu_fluid --no-run` — compiled cleanly (exit `0`).
-- **`xtask` suite:** `cargo test -p xtask -- --skip slow_` — `71 passed; 0 failed; 2 filtered out` in `13.87 s`.
-- **Test floors & task status:** `xtask/floors.txt` updated to `quick 2374` (`+5`) and `slow 91` (`+4`); `plan/tasks.yaml` updated with `TASK-S8-04` `status: done`.
+- **Nextest `cav-core` fluid suite (`cargo nextest run -p cav-core --lib -E 'test(fluid::tests)' --no-capture`):** `16 passed; 0 failed` (`546.062 s` sequential; quick tests `<= 0.443 s` each, `slow_` tests up to `180.059 s` within `360 s` `.config/nextest.toml` watchdog).
+- **Nextest `cav-render` fluid suite (`cargo nextest run -p cav-render --lib -E 'test(fluid::tests)' --no-capture`):** `2 passed; 0 failed` in `0.039 s` (`f5_fluid_wgsl`: `0.022 s`, `hc1_fluid_gpu_param_guard`: `0.012 s`).
+- **`xtask` suite (`cargo test -p xtask -- --skip slow_`):** `71 passed; 0 failed; 2 filtered out` in `14.03 s`.
+- **Test floors & task status:** Merged `origin/main` (`1082e9b2`); `xtask/floors.txt` updated to `quick 2388` (`+3`), `gpu 247` (`+0`), `slow 95` (`+8`), `oracle 72` (`+0`); `plan/tasks.yaml` marks `TASK-S8-04` `status: done`.
 

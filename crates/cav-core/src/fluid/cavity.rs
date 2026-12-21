@@ -291,7 +291,8 @@ pub fn build_heated_cavity_grid(config: &HeatedCavityConfig) -> Result<FluidGrid
     Ok(grid)
 }
 
-/// Computes [`HeatedCavityMetrics`] on an existing cavity [`FluidGridF64`].
+/// Computes [`HeatedCavityMetrics`] on an existing 2D vertical-plane cavity slab
+/// (`grid.dims.ny == 1`, sampling mid-plane velocities and antisymmetry on `j = 0`).
 #[must_use]
 pub fn measure_heated_cavity(
     grid: &FluidGridF64,
@@ -360,7 +361,10 @@ pub fn measure_heated_cavity(
             0.5 * (grid.u[dims.u_idx(i_mid, 0, k)] + grid.u[dims.u_idx(i_mid + 1, 0, k)])
         };
         let mag = u_val.abs() * scale_vel;
-        if mag > u_max {
+        if mag.is_nan() {
+            u_max = f64::NAN;
+            z_at_u_max = f64::NAN;
+        } else if mag > u_max {
             u_max = mag;
             z_at_u_max = (k as f64 + 0.5) / dims.nz as f64;
         }
@@ -377,7 +381,10 @@ pub fn measure_heated_cavity(
             0.5 * (grid.w[dims.w_idx(i, 0, k_mid)] + grid.w[dims.w_idx(i, 0, k_mid + 1)])
         };
         let mag = w_val.abs() * scale_vel;
-        if mag > w_max {
+        if mag.is_nan() {
+            w_max = f64::NAN;
+            x_at_w_max = f64::NAN;
+        } else if mag > w_max {
             w_max = mag;
             x_at_w_max = (i as f64 + 0.5) / dims.nx as f64;
         }

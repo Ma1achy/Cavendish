@@ -416,31 +416,91 @@ fn hc1_isothermal_dirichlet_conduction_limit_diffusion_stability_and_ssp_rk_inva
     // 2. Explicit diffusion stability limit check in check_diffusion_stability / step / recommended_dt.
     let (diff_num, diff_limit) = grid.diffusion_number(0.0005);
     assert!(diff_num < diff_limit, "diff_num={diff_num} must be < diff_limit={diff_limit}");
+    assert!((diff_limit - 0.25).abs() < 1e-12, "2D slab diffusive limit must be 0.25, got {diff_limit}");
+    let dt_exact = diff_limit * grid.dims.h * grid.dims.h / grid.params.kappa;
+    assert!(
+        matches!(grid.check_diffusion_stability(dt_exact), Err(FluidError::DiffusionLimitExceeded { .. })),
+        "exact boundary diffusion == limit must be rejected"
+    );
+    assert!(matches!(grid.check_diffusion_stability(0.0), Err(FluidError::InvalidParams(_))));
+    assert!(matches!(grid.check_diffusion_stability(-1e-4), Err(FluidError::InvalidParams(_))));
+    assert!(matches!(grid.check_diffusion_stability(f64::NAN), Err(FluidError::InvalidParams(_))));
     let rec = grid.recommended_dt(0.4, 1.0);
     assert!(grid.check_cfl(rec).is_ok());
     assert!(grid.check_diffusion_stability(rec).is_ok());
+    assert!(grid.recommended_dt(0.0, 1.0).is_nan());
+    assert!(grid.recommended_dt(0.4, -1.0).is_nan());
+
+    // Pr > 1 (nu > kappa): nu governs the explicit diffusive limit.
+    let mut pr2_cfg = HeatedCavityConfig::square(1e3, 8);
+    pr2_cfg.pr = 2.0;
+    let pr2_grid = build_heated_cavity_grid(&pr2_cfg).unwrap();
+    let dt_pr2_bad = 0.25 * pr2_grid.dims.h * pr2_grid.dims.h / pr2_grid.params.nu;
+    assert!(matches!(
+        pr2_grid.check_diffusion_stability(dt_pr2_bad),
+        Err(FluidError::DiffusionLimitExceeded { .. })
+    ));
+    let dt_pr2_ok = 0.20 * pr2_grid.dims.h * pr2_grid.dims.h / pr2_grid.params.nu;
+    assert!(pr2_grid.check_diffusion_stability(dt_pr2_ok).is_ok());
+
     let mut probe = build_heated_cavity_grid(&HeatedCavityConfig::square(1e3, 8)).unwrap();
     let bad_dt = 0.3 * probe.dims.h * probe.dims.h / probe.params.kappa;
     let err = probe.step(bad_dt).expect_err("excessive diffusive dt must be refused");
     assert!(matches!(err, FluidError::DiffusionLimitExceeded { .. }), "got {err:?}");
 
-    // 3. SSP-RK2 and SSP-RK3 preserve F1 hydrostatic rest and F3 scalar mass conservation.
+    // NaN propagation in measure_heated_cavity mid-plane maxima and diffusion_number.
+    probe.u[probe.dims.u_idx(probe.dims.nx / 2, 0, 1)] = f64::NAN;
+    probe.w[probe.dims.w_idx(1, 0, probe.dims.nz / 2)] = f64::NAN;
+    let nan_m = measure_heated_cavity(&probe, &HeatedCavityConfig::square(1e3, 8), 0.0, 0, 0.0);
+    assert!(nan_m.u_max.is_nan() && nan_m.w_max.is_nan());
+
+    // 3. SSP-RK2 and SSP-RK3 preserve F1 hydrostatic rest, F2 divergence, F3 scalar conservation,
+    // F4 solid zero velocity, and 3D diffusive limit = 0.5 / 3.
     let dims3d = test_dims(8);
     let mask3d = SolidMask::sealed_box(dims3d);
+    let diff3d_params = FluidParams { nu: 1.0, kappa: 0.5, ..FluidParams::default() };
+    let diff3d_grid = FluidGridF64::new(dims3d, diff3d_params, mask3d.clone()).unwrap();
+    let (_, limit3d) = diff3d_grid.diffusion_number(0.001);
+    assert!((limit3d - 0.5 / 3.0).abs() < 1e-12, "3D diffusive limit must be 1/6, got {limit3d}");
+    let dt3d_bad = limit3d * dims3d.h * dims3d.h / diff3d_params.nu;
+    assert!(matches!(
+        diff3d_grid.check_diffusion_stability(dt3d_bad),
+        Err(FluidError::DiffusionLimitExceeded { .. })
+    ));
+    let dt3d_ok = 0.15 * dims3d.h * dims3d.h / diff3d_params.nu;
+    assert!(diff3d_grid.check_diffusion_stability(dt3d_ok).is_ok());
+
     for integrator in [TimeIntegrator::SspRk2, TimeIntegrator::SspRk3] {
+        let bad_helm =
+            FluidParams { helmholtz_lambda: -0.5, time_integrator: integrator, ..FluidParams::default() };
+        assert!(matches!(bad_helm.validate(), Err(FluidError::InvalidParams(_))));
+
         let params64 = FluidParams { time_integrator: integrator, ..FluidParams::default() };
         let mut rest64 = FluidGridF64::new(dims3d, params64, mask3d.clone()).unwrap();
         for _ in 0..10 {
-            rest64.step(0.02).unwrap();
+            let rep = rest64.step(0.02).unwrap();
+            assert_eq!(rep.max_div_after, 0.0);
         }
         assert_eq!(rest64.max_speed(), 0.0);
 
         let mut blob64 = FluidGridF64::new(dims3d, params64, mask3d.clone()).unwrap();
         blob64.add_thermal_blob(Vec3::new(0.4, 0.4, 0.3), 0.18, 3.0);
         let m0 = blob64.scalar_mass();
+        let mut last_rep64 = StepReport {
+            courant: 0.0,
+            max_div_before: 0.0,
+            max_div_after: 0.0,
+            pressure: PressureStats::default(),
+        };
         for _ in 0..20 {
-            blob64.step(0.02).unwrap();
+            last_rep64 = blob64.step(0.02).unwrap();
         }
+        assert!(
+            last_rep64.max_div_after < 1e-10,
+            "{integrator:?} f64 max_div_after={}",
+            last_rep64.max_div_after
+        );
+        assert_eq!(blob64.max_solid_face_velocity(), 0.0);
         let drift = (blob64.scalar_mass() - m0).abs() / m0;
         assert!(drift < 1e-12, "{integrator:?} f64 scalar drift {drift:.3e}");
 
@@ -455,19 +515,38 @@ fn hc1_isothermal_dirichlet_conduction_limit_diffusion_stability_and_ssp_rk_inva
             },
             ..FluidParams::default()
         };
+        let mut rest32 = FluidGridF32::new(dims3d, params32, mask3d.clone()).unwrap();
+        for _ in 0..10 {
+            let rep = rest32.step(0.02).unwrap();
+            assert_eq!(rep.max_div_after, 0.0);
+        }
+        assert_eq!(rest32.max_speed(), 0.0);
+
         let mut blob32 = FluidGridF32::new(dims3d, params32, mask3d.clone()).unwrap();
         blob32.add_thermal_blob(Vec3::new(0.4, 0.4, 0.3), 0.18, 3.0);
         let m0_32 = blob32.scalar_mass();
+        let mut last_rep32 = StepReport {
+            courant: 0.0,
+            max_div_before: 0.0,
+            max_div_after: 0.0,
+            pressure: PressureStats::default(),
+        };
         for _ in 0..20 {
-            blob32.step(0.02).unwrap();
+            last_rep32 = blob32.step(0.02).unwrap();
         }
+        assert!(
+            last_rep32.max_div_after <= 1e-5,
+            "{integrator:?} f32 max_div_after={}",
+            last_rep32.max_div_after
+        );
+        assert_eq!(blob32.max_solid_face_velocity(), 0.0);
         let drift32 = (blob32.scalar_mass() - m0_32).abs() / m0_32;
         assert!(drift32 < 1e-5, "{integrator:?} f32 scalar drift {drift32:.3e}");
     }
 }
 
 #[test]
-fn hc2_heated_cavity_ra1e3_within_one_percent_and_controls() {
+fn slow_hc2_heated_cavity_ra1e3_within_one_percent_and_controls() {
     let cfg = HeatedCavityConfig::square(1e3, 32);
     let (grid, m) = run_heated_cavity(&cfg).unwrap();
     let r = de_vahl_davis_ref(1e3).unwrap();
@@ -549,6 +628,8 @@ fn slow_hc3_heated_cavity_ra1e4_within_one_percent_and_controls() {
     assert!(e_u < 0.01, "Ra=1e4 u_max={} vs Hortmann {} (err={:.4})", m.u_max, hort.u_max, e_u);
     assert!(e_w < 0.01, "Ra=1e4 w_max={} vs Hortmann {} (err={:.4})", m.w_max, hort.w_max, e_w);
     assert!(rel_err(m.nu_mean, dvd.nu) < 0.01);
+    assert!(rel_err(m.u_max, dvd.u_max) < 0.01);
+    assert!(rel_err(m.w_max, dvd.w_max) < 0.01);
     assert!(m.energy_balance_rel < 0.01, "energy balance rel {}", m.energy_balance_rel);
     assert!(m.antisymmetry_error < 1e-5, "antisymmetry error {}", m.antisymmetry_error);
     assert!(m.max_div < 1e-10, "max_div {}", m.max_div);
@@ -660,6 +741,8 @@ fn slow_hc4_heated_cavity_ra1e5_within_one_percent_and_control() {
     assert!(e_u < 0.01, "Ra=1e5 u_max={} vs Hortmann {} (err={:.4})", m.u_max, hort.u_max, e_u);
     assert!(e_w < 0.01, "Ra=1e5 w_max={} vs Hortmann {} (err={:.4})", m.w_max, hort.w_max, e_w);
     assert!(rel_err(m.nu_mean, dvd.nu) < 0.01);
+    assert!(rel_err(m.u_max, dvd.u_max) < 0.01);
+    assert!(rel_err(m.w_max, dvd.w_max) < 0.01);
     assert!(m.energy_balance_rel < 0.01);
     assert!(m.antisymmetry_error < 1e-4);
     assert!(m.max_div < 1e-9);
@@ -673,8 +756,58 @@ fn slow_hc4_heated_cavity_ra1e5_within_one_percent_and_control() {
     );
 }
 
+#[test]
+fn slow_hc5_heated_cavity_ra1e3_spatial_order() {
+    let dvd = de_vahl_davis_ref(1e3).unwrap();
+    let (_, m16) = run_heated_cavity(&HeatedCavityConfig::square(1e3, 16)).unwrap();
+    let (_, m32) = run_heated_cavity(&HeatedCavityConfig::square(1e3, 32)).unwrap();
+    let (_, m64) = run_heated_cavity(&HeatedCavityConfig::square(1e3, 64)).unwrap();
+
+    let (p_1e3, nu_extrap_1e3) = richardson_extrapolate(m16.nu_mean, m32.nu_mean, m64.nu_mean)
+        .expect("monotonic convergence on Ra=1e3 16/32/64");
+    eprintln!(
+        "HC5 Ra=1e3 spatial: Nu16={:.5}, Nu32={:.5}, Nu64={:.5}, p={p_1e3:.3}, extrap={nu_extrap_1e3:.5} (vs dVD {:.3}%)",
+        m16.nu_mean,
+        m32.nu_mean,
+        m64.nu_mean,
+        100.0 * rel_err(nu_extrap_1e3, dvd.nu),
+    );
+    assert!(p_1e3 >= 1.8, "Ra=1e3 observed spatial order must be >= 1.8, got {p_1e3:.3}");
+    assert!(rel_err(m64.nu_mean, dvd.nu) < 0.01);
+}
+
+#[test]
+fn slow_hc5_upwind_first_order_fails_accuracy_and_order() {
+    let hort = hortmann_ref(1e5).unwrap();
+    let mut upw_errs = Vec::with_capacity(3);
+    let mut upw_nus = Vec::with_capacity(3);
+    for n in [16usize, 32, 64] {
+        let mut upw_cfg = HeatedCavityConfig::square(1e5, n);
+        upw_cfg.advect_scheme = AdvectionScheme::UpwindFirstOrder;
+        let (_, upw_m) = run_heated_cavity(&upw_cfg).unwrap();
+        upw_nus.push(upw_m.nu_mean);
+        upw_errs.push((1.0 / n as f64, rel_err(upw_m.nu_mean, hort.nu)));
+    }
+    let upw_order = cav_validate::fitted_order(&upw_errs).unwrap_or(0.0);
+    eprintln!(
+        "HC5 UpwindFirstOrder control Ra=1e5: Nu16={:.5} ({:.3}%), Nu32={:.5} ({:.3}%), Nu64={:.5} ({:.3}%), order={upw_order:.3}",
+        upw_nus[0],
+        100.0 * upw_errs[0].1,
+        upw_nus[1],
+        100.0 * upw_errs[1].1,
+        upw_nus[2],
+        100.0 * upw_errs[2].1,
+    );
+    assert!(
+        upw_errs[2].1 > 0.01,
+        "UpwindFirstOrder 64^2 Ra=1e5 control must fail <= 1% bound, got {:.3}%",
+        100.0 * upw_errs[2].1
+    );
+    assert!(upw_errs[2].1 > 0.01 || upw_order < 1.8, "UpwindFirstOrder must fail <= 1% accuracy or p >= 1.8");
+}
+
 cav_validate::case! {
-    test: validation_heated_cavity_ra1e3,
+    test: validation_slow_heated_cavity_ra1e3,
     name: "fluid.heated_cavity_ra1e3",
     subsystem: "fluid",
     slice: "S8",
@@ -747,13 +880,16 @@ cav_validate::case! {
             hort.nu
         );
 
-        // Paired failing control: first-order upwind advection degrades accuracy and order.
+        // Paired failing control: first-order upwind advection at Ra = 1e4 degrades accuracy vs
+        // Central and fails <= 1% at 32^2 (full 16/32/64 UpwindFirstOrder control runs in
+        // `slow_hc5_upwind_first_order_fails_accuracy_and_order`).
         let mut upw_cfg = HeatedCavityConfig::square(1e4, 32);
         upw_cfg.advect_scheme = AdvectionScheme::UpwindFirstOrder;
         let (_, upw32) = run_heated_cavity(&upw_cfg).unwrap();
         assert!(
-            rel_err(upw32.nu_mean, hort.nu) > rel_err(m32.nu_mean, hort.nu),
-            "UpwindFirstOrder control must degrade accuracy: upw={}, central={}",
+            rel_err(upw32.nu_mean, hort.nu) > 0.01
+                && rel_err(upw32.nu_mean, hort.nu) > rel_err(m32.nu_mean, hort.nu),
+            "UpwindFirstOrder 32^2 control must fail <= 1% and degrade accuracy: upw={}, central={}",
             upw32.nu_mean,
             m32.nu_mean
         );

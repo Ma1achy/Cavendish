@@ -7754,3 +7754,93 @@ fn output_mode_headphones_vs_speakers_and_debug_overlay_extraction_hold() {
     assert!(!full_overlay.probes.is_empty());
     assert!(full_overlay.probes.iter().all(|p| p.t60_mid_s.is_finite() && p.cell_size_m > 0.0));
 }
+
+cav_validate::case! {
+    test: validation_sa15b_plane_wave_density_and_sphere_intensity,
+    name: "audio.coupling_sa15b",
+    subsystem: "audio",
+    slice: "S31",
+    reference: ClosedForm,
+    against: "SA-15b: single SoundSource W shared between perceptual waveform power and physical delta rho = p / c^2 (isentrope derivative d rho / d p <= 1e-8) and sphere intensity integral = W (<= 1e-6); controls: isothermal c (+40%) and peak-as-RMS (2x) fail",
+    unit: Relative,
+    tolerance: 1e-6,
+    measure: {
+        use cav_core::acoustics::{
+            AIR_DENSITY_KG_M3, AcousticMediumState, GAMMA_DRY_AIR, PressureNorm, STANDARD_PRESSURE_PA,
+            SoundSpeedLaw, isentropic_density_kg_m3,
+        };
+        use cav_validate::Measured;
+
+        let w = 0.25_f64;
+        let mut infra = [0.0; INFRA_BANDS];
+        infra[3] = w; // 1.0 Hz infrasound band
+        let mut ear = [0.0; EAR_BANDS];
+        ear[4] = w; // 1 000 Hz audible band sharing the exact power W
+        let src = SoundSource::try_new(
+            SourceId(15),
+            SourceAttachment::World(Pose::at(Vec3::ZERO)),
+            ear,
+            infra,
+            Directivity::Monopole,
+            GainLaw::FreeField,
+            Generator::Tone { frequency_hz: 1_000.0, phase_turns: 0.0 },
+        )
+        .unwrap();
+
+        // Shared power consumer 1: perceptual waveform mean-square = W.
+        let n = SAMPLE_RATE_HZ as i64;
+        let mean_sq: f64 =
+            (0..n).map(|i| src.sample_at(i, SAMPLE_RATE_HZ).powi(2)).sum::<f64>() / (n as f64);
+        assert!(((mean_sq - w) / w).abs() < 1.0e-10, "waveform power {mean_sq} != {w}");
+
+        // Shared power consumer 2: physical adiabatic delta_rho = p / c^2 <= 1e-8 vs isentrope FD.
+        let medium = AcousticMediumState::standard_20c();
+        let h = 1.0e-2_f64;
+        let drho_dp_fd =
+            (isentropic_density_kg_m3(AIR_DENSITY_KG_M3, STANDARD_PRESSURE_PA, GAMMA_DRY_AIR, h)
+                - isentropic_density_kg_m3(AIR_DENSITY_KG_M3, STANDARD_PRESSURE_PA, GAMMA_DRY_AIR, -h))
+                / (2.0 * h);
+        let rho_err = ((medium.delta_rho(1.0) - drho_dp_fd) / drho_dp_fd).abs();
+        assert!(rho_err <= 1.0e-8, "SA-15b delta_rho error {rho_err:e} > 1e-8");
+
+        // Control 1: isothermal sound speed misses delta_rho by +40 % (gamma - 1).
+        let iso_medium = medium.with_sound_speed_law(SoundSpeedLaw::IsothermalControl);
+        let iso_err = ((iso_medium.delta_rho(1.0) - drho_dp_fd) / drho_dp_fd).abs();
+        assert!(iso_err > 0.39, "control 1 (isothermal c) must fail by ~40 %, got {iso_err:e}");
+
+        // Sphere surface integral of intensity on SoundSource = W to <= 1e-6.
+        let mut worst_err = rho_err;
+        for &r in &[1.0_f64, 7.0, 50.0] {
+            let integral = src.sphere_intensity_integral_w(r, medium, PressureNorm::Rms, false);
+            let rel = ((integral - w) / w).abs();
+            assert!(rel <= 1.0e-6, "SA-15b sphere integral at r={r}: rel={rel:e}");
+            worst_err = worst_err.max(rel);
+
+            // Control 2: treating peak pressure as RMS yields 2 * W (+100 % error).
+            let peak_integral =
+                src.sphere_intensity_integral_w(r, medium, PressureNorm::PeakAsRmsControl, false);
+            let peak_err = ((peak_integral - w) / w).abs();
+            assert!((peak_err - 1.0).abs() < 1.0e-9, "control 2 (peak-as-RMS) gave {peak_err}");
+        }
+
+        // Physical delta_rho evaluated at d = 7 m at wavecrest arrival t = d / c (phase = 0) equals p_peak / c^2.
+        let t_crest = Time::from_seconds(7.0 / medium.sound_speed_m_s);
+        let rho_at_7 = src.physical_delta_rho_kg_m3(
+            Vec3::new(7.0, 0.0, 0.0),
+            Vec3::ZERO,
+            t_crest,
+            medium,
+        );
+        let expected_rho = (2.0_f64).sqrt() * medium.delta_rho(
+            ((medium.impedance_rayl() * w) / (4.0 * std::f64::consts::PI * 49.0)).sqrt(),
+        );
+        let source_rho_err = ((rho_at_7 - expected_rho) / expected_rho).abs();
+        assert!(source_rho_err <= 1.0e-8, "source delta_rho err = {source_rho_err:e}");
+
+        eprintln!(
+            "SA-15b: rho_err={rho_err:e}, worst_sphere_err={worst_err:e}, \
+             iso_ctrl_err={iso_err:.4}, peak_ctrl_ratio=2.0"
+        );
+        Measured::Error(worst_err.max(source_rho_err))
+    },
+}

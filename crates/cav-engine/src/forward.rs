@@ -328,6 +328,89 @@ fn rig_materials(
     rig.bones.iter().map(|b| b.part.materials(scene, "").map(|m| m.into_iter().cloned().collect())).collect()
 }
 
+/// Appends hash inputs for body `root_body` and all its reachable `Motion::In` frames and
+/// spring-coupled `Motion::Live` partners, returning a suffix string for `key`.
+fn frame_chain_key(spec: &SceneSpec, root_body: usize, include_self_motion: bool) -> String {
+    let json = |value: &dyn erased::Json| value.text();
+    let live_inputs = |b: &cav_sim::BodySpec| -> String {
+        let mass_bits = if b.mass == 0.0 { 0 } else { b.mass.to_bits() };
+        if let Some(rig) = &b.rig {
+            return format!("{mass_bits:016x} {} {}", json(rig), json(&rig_materials(rig, &spec.materials)));
+        }
+        match &b.shape {
+            Some(shape) => match shape.materials(&spec.materials, "") {
+                Ok(materials) => format!("{mass_bits:016x} {} {}", json(shape), json(&materials)),
+                Err(why) => format!("{mass_bits:016x} {} {why}", json(shape)),
+            },
+            None => format!("{mass_bits:016x}"),
+        }
+    };
+    let springs_to = |l: &cav_sim::live::Live, target: usize| -> bool {
+        l.law
+            .springs
+            .iter()
+            .any(|s| matches!(s.to, cav_sim::live::SpringEnd::Body { body: b } if b == target))
+    };
+    let mut by_label: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(spec.bodies.len());
+    for (idx, b) in spec.bodies.iter().enumerate() {
+        by_label.entry(b.label.as_str()).or_insert(idx);
+    }
+    let mut seen = vec![false; spec.bodies.len()];
+    seen[root_body] = true;
+    let mut queue = std::collections::VecDeque::from([root_body]);
+    let mut out = String::new();
+    if include_self_motion {
+        let b = &spec.bodies[root_body];
+        out.push_str(&format!(
+            " host {root_body} {} {} {:?} {:?}",
+            json(&b.motion),
+            json(&b.orientation),
+            b.appears.map(f64::to_bits),
+            b.vanishes.map(f64::to_bits),
+        ));
+        if b.motion.as_live().is_some() {
+            out.push_str(&format!(" {}", live_inputs(b)));
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        for label in spec.bodies[cur].motion.frame_labels() {
+            if let Some(&f) = by_label.get(label)
+                && !std::mem::replace(&mut seen[f], true)
+            {
+                let frame = &spec.bodies[f];
+                out.push_str(&format!(" frame {f} {} {}", json(&frame.motion), json(&frame.orientation)));
+                if frame.motion.as_live().is_some() {
+                    out.push_str(&format!(" {}", live_inputs(frame)));
+                }
+                queue.push_back(f);
+            }
+        }
+        if let Some(l) = spec.bodies[cur].motion.as_live() {
+            for (j, other) in spec.bodies.iter().enumerate() {
+                if j == cur {
+                    continue;
+                }
+                let Some(lj) = other.motion.as_live() else { continue };
+                if lj.at == l.at
+                    && lj.step == l.step
+                    && (springs_to(l, j) || springs_to(lj, cur))
+                    && !std::mem::replace(&mut seen[j], true)
+                {
+                    out.push_str(&format!(
+                        " coupled {j} {} {} {}",
+                        json(&other.motion),
+                        json(&other.orientation),
+                        live_inputs(other)
+                    ));
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The key of one source's contribution: everything it depends on, and nothing else. serde_json
 /// writes the shortest text that reads back to the same number, so different inputs differ.
 fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
@@ -369,86 +452,18 @@ fn key(common: u64, spec: &SceneSpec, source: SourceId) -> u64 {
                 let palettes = rig_materials(rig, &spec.materials);
                 this = format!("{this} {}", json(&palettes));
             }
-            // A body in another body's frame (`Motion::In`, directly or through a chain of frames)
-            // is placed and turned by every reachable frame body's motion and orientation; its mass,
-            // shape, lifetime, folder and channel do not move a pre-baked frame and are left out so
-            // editing them keeps the rider's cached contribution. When a body or a reachable frame
-            // is `Motion::Live`, its integrated track also depends on its mass (or shape and
-            // materials when material-weighed) and on every spring-coupled live partner in its
-            // group (`cav_sim::live::Tracks::new`).
             if !body.motion.frame_labels().is_empty() || body.motion.as_live().is_some() {
-                let live_inputs = |b: &cav_sim::BodySpec| -> String {
-                    let mass_bits = if b.mass == 0.0 { 0 } else { b.mass.to_bits() };
-                    if let Some(rig) = &b.rig {
-                        return format!(
-                            "{mass_bits:016x} {} {}",
-                            json(rig),
-                            json(&rig_materials(rig, &spec.materials))
-                        );
-                    }
-                    match &b.shape {
-                        Some(shape) => match shape.materials(&spec.materials, "") {
-                            Ok(materials) => {
-                                format!("{mass_bits:016x} {} {}", json(shape), json(&materials))
-                            }
-                            Err(why) => format!("{mass_bits:016x} {} {why}", json(shape)),
-                        },
-                        None => format!("{mass_bits:016x}"),
-                    }
-                };
-                let springs_to = |l: &cav_sim::live::Live, target: usize| -> bool {
-                    l.law
-                        .springs
-                        .iter()
-                        .any(|s| matches!(s.to, cav_sim::live::SpringEnd::Body { body: b } if b == target))
-                };
-                let mut by_label: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::with_capacity(spec.bodies.len());
-                for (idx, b) in spec.bodies.iter().enumerate() {
-                    by_label.entry(b.label.as_str()).or_insert(idx);
-                }
-                let mut seen = vec![false; spec.bodies.len()];
-                seen[n] = true;
-                let mut queue = std::collections::VecDeque::from([n]);
-                while let Some(cur) = queue.pop_front() {
-                    for label in spec.bodies[cur].motion.frame_labels() {
-                        if let Some(&f) = by_label.get(label)
-                            && !std::mem::replace(&mut seen[f], true)
-                        {
-                            let frame = &spec.bodies[f];
-                            this.push_str(&format!(
-                                " frame {f} {} {}",
-                                json(&frame.motion),
-                                json(&frame.orientation)
-                            ));
-                            if frame.motion.as_live().is_some() {
-                                this.push_str(&format!(" {}", live_inputs(frame)));
-                            }
-                            queue.push_back(f);
-                        }
-                    }
-                    if let Some(l) = spec.bodies[cur].motion.as_live() {
-                        for (j, other) in spec.bodies.iter().enumerate() {
-                            if j == cur {
-                                continue;
-                            }
-                            let Some(lj) = other.motion.as_live() else { continue };
-                            if lj.at == l.at
-                                && lj.step == l.step
-                                && (springs_to(l, j) || springs_to(lj, cur))
-                                && !std::mem::replace(&mut seen[j], true)
-                            {
-                                this.push_str(&format!(
-                                    " coupled {j} {} {} {}",
-                                    json(&other.motion),
-                                    json(&other.orientation),
-                                    live_inputs(other)
-                                ));
-                                queue.push_back(j);
-                            }
-                        }
-                    }
-                }
+                this.push_str(&frame_chain_key(spec, n, false));
+            }
+            this
+        }
+        SourceId::Emitter(n) => {
+            let emitter = &spec.emitters[n];
+            let mut this = format!("emitter {} {}", emitter.label, json(emitter));
+            if let cav_sim::EmitterPlacement::Body { body } = &emitter.placement
+                && let Some(b_idx) = spec.bodies.iter().position(|b| b.label == *body)
+            {
+                this.push_str(&frame_chain_key(spec, b_idx, true));
             }
             this
         }
@@ -1155,5 +1170,41 @@ mod tests {
             ),
         ];
         let _ = (body_key(&cyclic, 0), body_key(&cyclic, 1));
+    }
+
+    #[test]
+    fn acoustic_emitter_cache_key_tracks_emitter_and_host_motion() {
+        use cav_sim::{
+            EmitterDirectivity, EmitterGainLaw, EmitterPlacement, SoundEmitterKind, SoundEmitterSpec,
+        };
+        let mut spec = cav_sim::dev::pass();
+        spec.bodies.push(cav_sim::BodySpec::point("decoy", 5.0, [4.0, 4.0, 1.0]));
+        spec.emitters.push(SoundEmitterSpec {
+            label: "infra-host".into(),
+            placement: EmitterPlacement::Body { body: spec.bodies[0].label.clone() },
+            kind: SoundEmitterKind::Tone { frequency_hz: 1.0, phase_turns: 0.0 },
+            power_w: 0.5,
+            band_power_w: None,
+            infra_power_w: None,
+            physical_coupling: true,
+            directivity: EmitterDirectivity::Monopole,
+            gain_law: EmitterGainLaw::FreeField,
+        });
+        let emitter_key = |s: &SceneSpec| key(common(s, None), s, SourceId::Emitter(0));
+        let k0 = emitter_key(&spec);
+
+        // Moving an unrelated body keeps the emitter contribution key.
+        let mut unrelated = spec.clone();
+        unrelated.bodies[1].mass = 99.0;
+        assert_eq!(emitter_key(&unrelated), k0);
+
+        // Changing emitter power or moving host body invalidates the emitter key.
+        let mut louder = spec.clone();
+        louder.emitters[0].power_w = 1.0;
+        assert_ne!(emitter_key(&louder), k0);
+
+        let mut moved_host = spec;
+        moved_host.bodies[0].motion = cav_sim::Motion::Static { position: [0.0, 0.0, 2.0] };
+        assert_ne!(emitter_key(&moved_host), k0);
     }
 }

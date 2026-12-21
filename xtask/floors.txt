@@ -408,8 +408,10 @@
 # TASK-S21-12 (Emitter level of detail): +8 quick tests (cav-sim: t7_flux_conservation_and_any_cover_fails_conservation, t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate, cut_off_radius_follows_e_min_for_display_step, flat_t7_unloaded_coarse_nodes_match_reference_and_any_cover_fails, flat_t8_opposite_corners_fit_history_and_drop_cap_controls; cav-render: outer_shift_clipmap_and_fetch_scale_outer_radius_and_report_clip_badge, shadow_windows_sync_honours_raised_outer_shift, data_look_and_cleared_light_emit_no_light_notes): 2339 + 8 = 2347.
 # TASK-S21-41 (Sky panel, SkySpec schema, presets, & extending weather recipe): +15 quick tests (cav-core: 5 validation cases; cav-sim: 5 sky tests; cav-engine: 3 sky command tests; cav-render: 1 sky resolve test; cav-app: 1 sky_panel test): 2347 + 15 = 2362.
 # TASK-S8-01 (Uniform GPU fluid on the world volume): +7 quick tests (cav-core::fluid::tests +6, cav-render::fluid::tests +1): 2362 + 7 = 2369.
-# TASK-S8-04 (Heated cavity within 1%): +5 quick tests (cav-core::fluid::tests +4, cav-render::fluid::tests +1): 2369 + 5 = 2374.
-quick 2374
+# TASK-S31-15 (Audio physical coupling, first half, SA-15b..d): +10 quick tests (+3 in cav-core::acoustics::tests, +1 in cav-audio::tests, +1 in cav-sim::audio::tests, +3 in cav-sim::acoustic_coupling, +1 in cav-engine::forward::tests, +1 in cav-app::audio_scene::tests): 2369 + 10 = 2379.
+# TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +6 quick tests (cav-sim: t15_incremental_two_queue_equals_from_scratch_bit_for_bit_over_100_random_edits, t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent, emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal; cav-render: emissive_quality_ladder_resolves_across_rungs_and_draw_styles, topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits, topk_caps_desktop_web_adaptive_step_down_and_uncapped_control): 2379 + 6 = 2385.
+# TASK-S8-04 (Heated cavity within 1%): +3 quick tests (cav-core::fluid::tests +2: hc1, hc5_temporal; cav-render::fluid::tests +1: hc1_fluid_gpu_param_guard): 2385 + 3 = 2388.
+quick 2388
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
@@ -495,7 +497,8 @@ quick 2374
 # TASK-S21-12 (Emitter level of detail T7, T8): +4 GPU tests (cav-render gpu_light: gpu_t7_flux_conserved_through_levels_and_any_cover_fails, gpu_t8_rigorous_gate_opposite_corners_cap_and_fit_control, gpu_t8_path_independence_matches_and_history_cut_differs, gpu_coarse_unloaded_emitters_and_far_clip_rule_with_badge): 235 + 4 = 239.
 # TASK-S21-41: +1 GPU test (cav-render: gpu_sky_panel_six_times_and_four_weathers): 239 + 1 = 240.
 # TASK-S8-01: +2 GPU tests (cav-render/tests/gpu_fluid.rs: gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence, gpu_fluid_hydrostatic_rest_invariance_and_memory_ledger): 240 + 2 = 242.
-gpu 242
+# TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +5 GPU tests (cav-render gpu_light_ladder: gpu_t11_t15_emissive_quality_ladder_vram_and_renders, gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control, gpu_t15_flood_fill_camera_walk_stays_world_anchored, gpu_t11_topk_caps_web_profile_and_uncapped_control, gpu_t11_topk_msaa4_display_and_hdr_routes): 242 + 5 = 247.
+gpu 247
 # TASK-S5-31: 1 more slow test (cav-sim: slow_held_out_w3, W3 held out, no longer ignored).
 # TASK-S25-03: 2 more slow tests (cav-sim: E5 on town; cav-memtest: E9, the store bounded).
 # TASK-S25-04: 1 more slow test (cav-sim: E2 on town).
@@ -511,8 +514,8 @@ gpu 242
 # TASK-S11-08: 2 new slow tests (the case sim.noise_psd_is_the_model, slow_noise_cost_by_kind).
 # TASK-S11-18 (fix/noise-psd-margin): 1 new slow test (cav-sim: slow_the_psd_z_is_unbiased_over_seeds).
 # fix/crb-case-runtime: B4 split into four cases (+3 slow): main's 84 + 3 = 87.
-# TASK-S8-04 (Heated cavity within 1%): +4 slow tests (cav-core::fluid::tests: slow_hc3_heated_cavity_ra1e4_within_one_percent_and_controls, slow_hc4_heated_cavity_ra1e5_within_one_percent_and_control, validation_slow_heated_cavity_ra1e4, validation_slow_heated_cavity_convergence): 87 + 4 = 91.
-slow 91
+# TASK-S8-04 (Heated cavity within 1%): +8 slow tests (cav-core::fluid::tests: slow_hc2, slow_hc3, slow_hc4, slow_hc5_ra1e3_spatial_order, slow_hc5_upwind_control, validation_slow_heated_cavity_ra1e3, validation_slow_heated_cavity_ra1e4, validation_slow_heated_cavity_convergence): 87 + 8 = 95.
+slow 95
 # TASK-S5-28 (P8 restated as the rounding law): 3 new oracle tests (oracle: P8, its ESA control,
 # the calibration set within the law).
 # TASK-S5-26 (C3 split, the owner's ruling): 1 new quick test (cav-core: C3b, the Pieces read
