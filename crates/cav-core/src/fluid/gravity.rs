@@ -123,22 +123,30 @@ impl FluidGravityGrid {
         delta_rho: &[f64],
         control: MovingBallOracleControl,
     ) -> Result<Self, FluidError> {
-        if delta_rho.len() != dims.cell_count() {
+        Self::build_active_grid(dims, delta_rho, control.anomaly_scale(), control)
+    }
+
+    fn build_active_grid(
+        dims: FluidDims,
+        density: &[f64],
+        scale: f64,
+        control: MovingBallOracleControl,
+    ) -> Result<Self, FluidError> {
+        if density.len() != dims.cell_count() {
             return Err(FluidError::MaskMismatch(format!(
                 "delta_rho length {} does not match grid cell count {}",
-                delta_rho.len(),
+                density.len(),
                 dims.cell_count()
             )));
         }
         let h3 = dims.h * dims.h * dims.h;
-        let scale = control.anomaly_scale();
         let mut cells = Vec::new();
         let mut total_mass_kg = 0.0_f64;
 
         for k in 0..dims.nz {
             for j in 0..dims.ny {
                 for i in 0..dims.nx {
-                    let dr = delta_rho[dims.cell_idx(i, j, k)];
+                    let dr = density[dims.cell_idx(i, j, k)];
                     if !dr.is_finite() {
                         return Err(FluidError::InvalidParams(format!(
                             "non-finite density anomaly at cell ({i}, {j}, {k}): {dr}"
@@ -195,7 +203,13 @@ impl FluidGravityGrid {
             .zip(stamped.solid_density_kg_m3.iter())
             .map(|(&dr, &rs)| dr * scale + rs)
             .collect();
-        Self::from_density_anomaly(grid.dims, &combined, MovingBallOracleControl::None)
+        Self::build_active_grid(grid.dims, &combined, 1.0, control)
+    }
+
+    /// Control arm recorded for this gravity grid.
+    #[must_use]
+    pub const fn control(&self) -> MovingBallOracleControl {
+        self.control
     }
 
     /// Number of active non-zero anomaly cells evaluated during gravity reads.
@@ -411,7 +425,7 @@ impl MovingBallGridSource {
     pub fn sample(&self, point: Vec3, time: Time) -> Result<FluidGravitySample, FluidError> {
         let centre = self.centre_at(time);
         let bare = sphere_sample(self.body.mass_kg(), self.radius, point - centre);
-        if self.control == MovingBallOracleControl::OmitDisplacedAirControl && self.theta.is_none() {
+        if self.control == MovingBallOracleControl::OmitDisplacedAirControl {
             return Ok(bare);
         }
         let fluid_grid = self.fluid_grid_at(time)?;
@@ -432,7 +446,7 @@ impl MovingBallGridSource {
 impl Source for MovingBallGridSource {
     fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, time: Time) -> [f64; 2] {
         let bare_diff = self.bare_mass_source().difference(tower, heights, lower, upper, time);
-        if self.control == MovingBallOracleControl::OmitDisplacedAirControl && self.theta.is_none() {
+        if self.control == MovingBallOracleControl::OmitDisplacedAirControl {
             return bare_diff;
         }
         let Ok(fluid_grid) = self.fluid_grid_at(time) else {

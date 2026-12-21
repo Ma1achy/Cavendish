@@ -1654,17 +1654,26 @@ fn mb1_neutrally_buoyant_ball_cancellation_and_controls() {
         let combined_grid =
             FluidGravityGrid::from_mac_grid_with_body(&grid, &stamped, MovingBallOracleControl::None)
                 .unwrap();
+        assert_eq!(combined_grid.control(), MovingBallOracleControl::None);
         let combined_ratio = combined_grid.acceleration(field_pt).length() / bare_sample.accel_m_s2.length();
         assert!(combined_ratio < 1e-8, "full-grid neutral ball residual {combined_ratio:.3e}");
     }
 
     let order_g = (cancel_ratios[0].1 / cancel_ratios[2].1).log2() / 2.0;
+    let order_tzz = (cancel_ratios[0].2 / cancel_ratios[2].2).log2() / 2.0;
     let order_phi = (cancel_ratios[0].3 / cancel_ratios[2].3).log2() / 2.0;
-    eprintln!("MB1 8/16/32 cancellation orders: order_g={order_g:.3}, order_phi={order_phi:.3}");
-    assert!(order_g >= 1.8 && order_phi >= 1.8, "expected >= O(h^2), got g={order_g:.3}, phi={order_phi:.3}");
+    eprintln!(
+        "MB1 8/16/32 cancellation orders: order_g={order_g:.3}, order_tzz={order_tzz:.3}, order_phi={order_phi:.3}"
+    );
+    assert!(
+        order_g >= 1.8 && order_tzz >= 1.8 && order_phi >= 1.8,
+        "expected >= O(h^2), got g={order_g:.3}, tzz={order_tzz:.3}, phi={order_phi:.3}"
+    );
 
     // Paired failing controls on 16^3: OmitDisplacedAirControl (100% signal) and WrongSignAnomalyControl (~200%).
     let dims16 = oracle_dims(16);
+    let grid16 = FluidGridF64::new(dims16, FluidParams::default(), SolidMask::sealed_box(dims16)).unwrap();
+    let stamped16 = stamp_bodies(dims16, &[body], StampControl::None).unwrap();
     for (ctrl, min_ratio) in [
         (MovingBallOracleControl::OmitDisplacedAirControl, 0.99),
         (MovingBallOracleControl::WrongSignAnomalyControl, 1.99),
@@ -1673,12 +1682,18 @@ fn mb1_neutrally_buoyant_ball_cancellation_and_controls() {
         let s = src.sample(field_pt, readout).unwrap();
         let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
         let g_rat = s.accel_m_s2.length() / bare_sample.accel_m_s2.length();
+        let tzz_rat = s.gradient_zz().abs() / bare_sample.gradient_zz().abs();
         let phi_rat = phi.abs() / bare_phase.abs();
-        eprintln!("MB1 control {ctrl:?}: g_rat={g_rat:.4}, phi_rat={phi_rat:.4}");
+        eprintln!("MB1 control {ctrl:?}: g_rat={g_rat:.4}, tzz_rat={tzz_rat:.4}, phi_rat={phi_rat:.4}");
         assert!(
-            g_rat > min_ratio && phi_rat > min_ratio,
-            "control {ctrl:?} must fail cancellation: g_rat={g_rat}, phi_rat={phi_rat}"
+            g_rat > min_ratio && tzz_rat > min_ratio && phi_rat > min_ratio,
+            "control {ctrl:?} must fail cancellation: g_rat={g_rat}, tzz_rat={tzz_rat}, phi_rat={phi_rat}"
         );
+
+        let full_ctrl = FluidGravityGrid::from_mac_grid_with_body(&grid16, &stamped16, ctrl).unwrap();
+        assert_eq!(full_ctrl.control(), ctrl);
+        let full_g_rat = full_ctrl.acceleration(field_pt).length() / bare_sample.accel_m_s2.length();
+        assert!(full_g_rat > min_ratio, "from_mac_grid_with_body control {ctrl:?} g_rat={full_g_rat}");
     }
 }
 
@@ -1770,11 +1785,18 @@ fn mb2_archimedes_density_regimes_and_controls() {
             let s = src.sample(field_pt, readout).unwrap();
             let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
             let e_gz = rel_err(s.accel_m_s2.z, ora_s.accel_m_s2.z);
+            let e_tzz = rel_err(s.gradient_zz(), ora_s.gradient_zz());
             let e_phi = rel_err(phi, ora_phi);
-            eprintln!("MB2 control {ctrl:?} rho={rho_body:.3}: e_gz={e_gz:.3e}, e_phi={e_phi:.3e}");
-            assert!(e_gz > 0.10 && e_phi > 0.10, "control {ctrl:?} must fail > 10%");
+            eprintln!(
+                "MB2 control {ctrl:?} rho={rho_body:.3}: e_gz={e_gz:.3e}, e_tzz={e_tzz:.3e}, e_phi={e_phi:.3e}"
+            );
+            assert!(e_gz > 0.10 && e_tzz > 0.10 && e_phi > 0.10, "control {ctrl:?} must fail > 10%");
             if rho_body < rho0 {
-                assert!(s.accel_m_s2.z * ora_s.accel_m_s2.z < 0.0 && phi * ora_phi < 0.0);
+                assert!(
+                    s.accel_m_s2.z * ora_s.accel_m_s2.z < 0.0
+                        && s.gradient_zz() * ora_s.gradient_zz() < 0.0
+                        && phi * ora_phi < 0.0
+                );
             }
         }
     }
@@ -1928,77 +1950,6 @@ fn mb4_thermal_buoyant_wake_coupling_and_cuboid_verification() {
     use crate::time::Time;
     use crate::voxel::kernel::{cube_difference_paired, cube_potential};
 
-    let dims = oracle_dims(16);
-    let mut params = FluidParams { nu: 1.5e-5, kappa: 2.1e-5, ..FluidParams::default() };
-    params.time_integrator = TimeIntegrator::SspRk2;
-
-    let body = mb_sphere_body(0.24, Vec3::new(-0.15, 0.0, 0.85), Vec3::new(0.4, 0.0, 0.0), 1000.0);
-    let mut grid = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
-    grid.add_thermal_blob(Vec3::new(0.0, 0.0, 1.05), 0.30, 10.0);
-
-    // Step coupled moving body + thermal wake forward cleanly.
-    let dt = 0.025;
-    let mut cur_body = body;
-    for _ in 0..8 {
-        grid.step_with_moving_bodies(&[cur_body], dt, StampControl::None).unwrap();
-        cur_body.centre = cur_body.centre + cur_body.velocity * dt;
-    }
-    let stamped = stamp_bodies(dims, &[cur_body], StampControl::None).unwrap();
-    grid.apply_moving_bodies(&stamped).unwrap();
-
-    // Check displaced_air_density_anomaly matches exact isothermal + thermal decomposition.
-    let anom = grid.displaced_air_density_anomaly(&stamped);
-    let mut max_decomp_err = 0.0_f64;
-    let mut thermal_anom = vec![0.0_f64; dims.cell_count()];
-    for c in 0..dims.cell_count() {
-        let vf = stamped.mask.vol_frac[c];
-        let fs = stamped.solid_frac[c];
-        let th = grid.theta[c];
-        let iso = -fs * params.rho0;
-        let therm = -vf * params.rho0 * params.beta * th;
-        if th > 0.0 && vf > 0.0 {
-            assert!(therm < 0.0, "warm fluid must produce negative thermal density anomaly");
-        }
-        thermal_anom[c] = therm;
-        max_decomp_err = max_decomp_err.max((anom[c] - (iso + therm)).abs());
-    }
-    assert!(max_decomp_err < 1e-13, "anomaly decomposition mismatch {max_decomp_err:.3e}");
-
-    let fg_total = FluidGravityGrid::from_mac_grid(&grid, &stamped, MovingBallOracleControl::None).unwrap();
-    let fg_therm =
-        FluidGravityGrid::from_density_anomaly(dims, &thermal_anom, MovingBallOracleControl::None).unwrap();
-
-    // Verify direct cell-by-cell cuboid gravity integration against FluidGravityGrid.
-    let probe_above = Vec3::new(0.0, 0.0, 2.20);
-    let tower = Vec3::new(1.05, 0.0, 0.0);
-    let instrument = Instrument::aion10();
-    let reader = Reader::new(instrument);
-    let readout = Time::from(2.0);
-    let h = dims.h;
-    let h3 = h * h * h;
-
-    let mut direct_v_over_g = 0.0_f64;
-    let mut direct_g_over_g = Vec3::ZERO;
-    for k in 0..dims.nz {
-        for j in 0..dims.ny {
-            for i in 0..dims.nx {
-                let c = dims.cell_idx(i, j, k);
-                let m = anom[c] * h3;
-                if m == 0.0 {
-                    continue;
-                }
-                let ctr = dims.cell_centre(i, j, k);
-                direct_v_over_g += cube_potential(m, h, probe_above - ctr);
-                let (_, g_cell, _) = cube_field_over_g(m, h, probe_above - ctr);
-                direct_g_over_g = direct_g_over_g + g_cell;
-            }
-        }
-    }
-    let s_total = fg_total.sample(probe_above);
-    assert!(rel_err(s_total.potential_j_kg, BIG_G * direct_v_over_g) < 1e-12);
-    assert!((s_total.accel_m_s2 - direct_g_over_g * BIG_G).length() / s_total.accel_m_s2.length() < 1e-12);
-
-    // Verify thermal anomaly phase against direct cuboid integration of cube_difference_paired.
     struct DirectCuboidSource<'a> {
         dims: FluidDims,
         rho: &'a [f64],
@@ -2034,42 +1985,176 @@ fn mb4_thermal_buoyant_wake_coupling_and_cuboid_verification() {
         }
     }
 
-    let direct_src = DirectCuboidSource { dims, rho: &anom };
-    let phi_fg = reader.phase(tower, &fg_total, readout);
-    let phi_direct = reader.phase(tower, &direct_src, readout);
-    assert!(rel_err(phi_fg, phi_direct) < 1e-12);
+    let dims = oracle_dims(16);
+    let mut params = FluidParams { nu: 1.5e-5, kappa: 2.1e-5, ..FluidParams::default() };
+    params.time_integrator = TimeIntegrator::SspRk2;
 
-    // Warm parcel is lighter (delta_rho < 0) so above it g_z > 0 (upward anomaly, less downward pull).
-    let s_therm = fg_therm.sample(probe_above);
-    let phi_therm = reader.phase(tower, &fg_therm, readout);
-    eprintln!(
-        "MB4 thermal wake above parcel: V={:.3e}, gz={:.3e} (>0), Tzz={:.3e}, phi_therm={phi_therm:.3e}",
-        s_therm.potential_j_kg,
-        s_therm.accel_m_s2.z,
-        s_therm.gradient_zz()
-    );
-    assert!(s_therm.potential_j_kg > 0.0 && s_therm.accel_m_s2.z > 0.0);
+    let probe_above = Vec3::new(0.0, 0.0, 2.20);
+    let tower = Vec3::new(1.05, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(2.0);
+    let h = dims.h;
+    let h3 = h * h * h;
 
-    // Controls: WrongSignAnomalyControl flips thermal sign; zero thermal parcel gives exact 0.0.
-    let fg_wrong = FluidGravityGrid::from_density_anomaly(
-        dims,
-        &thermal_anom,
-        MovingBallOracleControl::WrongSignAnomalyControl,
-    )
-    .unwrap();
-    assert!((fg_wrong.acceleration(probe_above).z + s_therm.accel_m_s2.z).abs() < 1e-30);
-    let zero_theta = vec![0.0; dims.cell_count()];
-    let mut grid_iso = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
-    grid_iso.theta.copy_from_slice(&zero_theta);
-    let fg_iso = FluidGravityGrid::from_mac_grid(&grid_iso, &stamped, MovingBallOracleControl::None).unwrap();
-    let fg_iso_only = FluidGravityGrid::from_density_anomaly(
-        dims,
-        &vec![0.0; dims.cell_count()],
-        MovingBallOracleControl::None,
-    )
-    .unwrap();
-    assert_eq!(fg_iso_only.acceleration(probe_above), Vec3::ZERO);
-    let _ = fg_iso;
+    let verify_snapshot = |label: &str, grid: &FluidGridF64, stamped: &StampedField| {
+        let anom = grid.displaced_air_density_anomaly(stamped);
+        let mut max_decomp_err = 0.0_f64;
+        let mut thermal_anom = vec![0.0_f64; dims.cell_count()];
+        let mut iso_anom = vec![0.0_f64; dims.cell_count()];
+        for c in 0..dims.cell_count() {
+            let vf = stamped.mask.vol_frac[c];
+            let fs = stamped.solid_frac[c];
+            let th = grid.theta[c];
+            let iso = vf * grid.params.rho0 - grid.params.rho0;
+            let therm = -vf * grid.params.rho0 * grid.params.beta * th;
+            if th > 0.0 && vf > 0.0 {
+                assert!(therm < 0.0, "{label}: warm fluid must produce negative thermal density anomaly");
+            }
+            iso_anom[c] = iso;
+            thermal_anom[c] = therm;
+            let iso_from_fs = -fs * grid.params.rho0;
+            max_decomp_err = max_decomp_err.max((anom[c] - (iso_from_fs + therm)).abs());
+        }
+        assert!(max_decomp_err < 1e-13, "{label}: anomaly decomposition mismatch {max_decomp_err:.3e}");
+
+        let fg_total = FluidGravityGrid::from_mac_grid(grid, stamped, MovingBallOracleControl::None).unwrap();
+        let fg_therm =
+            FluidGravityGrid::from_density_anomaly(dims, &thermal_anom, MovingBallOracleControl::None)
+                .unwrap();
+
+        // Direct cell-by-cell cuboid gravity integration against FluidGravityGrid (V, g, T_zz, Delta_Phi).
+        let mut direct_v_over_g = 0.0_f64;
+        let mut direct_g_over_g = Vec3::ZERO;
+        let mut direct_tzz_over_g = 0.0_f64;
+        for k in 0..dims.nz {
+            for j in 0..dims.ny {
+                for i in 0..dims.nx {
+                    let c = dims.cell_idx(i, j, k);
+                    let m = anom[c] * h3;
+                    if m == 0.0 {
+                        continue;
+                    }
+                    let ctr = dims.cell_centre(i, j, k);
+                    direct_v_over_g += cube_potential(m, h, probe_above - ctr);
+                    let (_, g_cell, t_cell) = cube_field_over_g(m, h, probe_above - ctr);
+                    direct_g_over_g = direct_g_over_g + g_cell;
+                    direct_tzz_over_g += t_cell.z;
+                }
+            }
+        }
+        let s_total = fg_total.sample(probe_above);
+        assert!(rel_err(s_total.potential_j_kg, BIG_G * direct_v_over_g) < 1e-12);
+        assert!(
+            (s_total.accel_m_s2 - direct_g_over_g * BIG_G).length() / s_total.accel_m_s2.length() < 1e-12
+        );
+        assert!(rel_err(s_total.gradient_zz(), BIG_G * direct_tzz_over_g) < 1e-12);
+
+        let direct_src = DirectCuboidSource { dims, rho: &anom };
+        let phi_fg = reader.phase(tower, &fg_total, readout);
+        let phi_direct = reader.phase(tower, &direct_src, readout);
+        assert!(rel_err(phi_fg, phi_direct) < 1e-12);
+
+        // Warm parcel is lighter (delta_rho < 0): V > 0, g_z > 0, T_zz < 0 above parcel, Delta_Phi < 0.
+        let s_therm = fg_therm.sample(probe_above);
+        let phi_therm = reader.phase(tower, &fg_therm, readout);
+        eprintln!(
+            "MB4 {label} thermal wake above parcel: V={:.3e} (>0), gz={:.3e} (>0), Tzz={:.3e} (<0), phi_therm={phi_therm:.3e} (<0)",
+            s_therm.potential_j_kg,
+            s_therm.accel_m_s2.z,
+            s_therm.gradient_zz()
+        );
+        assert!(
+            s_therm.potential_j_kg > 0.0
+                && s_therm.accel_m_s2.z > 0.0
+                && s_therm.gradient_zz() < 0.0
+                && phi_therm < 0.0
+        );
+
+        // Control: WrongSignAnomalyControl flips the thermal shift sign across V, g_z, T_zz, and Delta_Phi.
+        let fg_wrong = FluidGravityGrid::from_density_anomaly(
+            dims,
+            &thermal_anom,
+            MovingBallOracleControl::WrongSignAnomalyControl,
+        )
+        .unwrap();
+        let s_wrong = fg_wrong.sample(probe_above);
+        let phi_wrong = reader.phase(tower, &fg_wrong, readout);
+        assert!((s_wrong.potential_j_kg + s_therm.potential_j_kg).abs() < 1e-28);
+        assert!((s_wrong.accel_m_s2.z + s_therm.accel_m_s2.z).abs() < 1e-28);
+        assert!((s_wrong.gradient_zz() + s_therm.gradient_zz()).abs() < 1e-28);
+        assert!((phi_wrong + phi_therm).abs() < 1e-18);
+
+        // Controls: theta == 0 and beta == 0 through MacGrid::displaced_air_density_anomaly produce exact 0.0 thermal shift.
+        let fg_iso_ref =
+            FluidGravityGrid::from_density_anomaly(dims, &iso_anom, MovingBallOracleControl::None).unwrap();
+        let s_iso_ref = fg_iso_ref.sample(probe_above);
+        let phi_iso_ref = reader.phase(tower, &fg_iso_ref, readout);
+
+        let mut grid_zero_theta = FluidGridF64::new(dims, grid.params, stamped.mask.clone()).unwrap();
+        grid_zero_theta.theta.fill(0.0);
+        let fg_zero_theta =
+            FluidGravityGrid::from_mac_grid(&grid_zero_theta, stamped, MovingBallOracleControl::None)
+                .unwrap();
+        let s_zt = fg_zero_theta.sample(probe_above);
+        let phi_zt = reader.phase(tower, &fg_zero_theta, readout);
+        assert_eq!(s_zt.potential_j_kg - s_iso_ref.potential_j_kg, 0.0);
+        assert_eq!(s_zt.accel_m_s2 - s_iso_ref.accel_m_s2, Vec3::ZERO);
+        assert_eq!(s_zt.gradient_zz() - s_iso_ref.gradient_zz(), 0.0);
+        assert_eq!(phi_zt - phi_iso_ref, 0.0);
+
+        let zero_beta_params = FluidParams { beta: 0.0, ..grid.params };
+        let mut grid_zero_beta = FluidGridF64::new(dims, zero_beta_params, stamped.mask.clone()).unwrap();
+        grid_zero_beta.theta.copy_from_slice(&grid.theta);
+        let fg_zero_beta =
+            FluidGravityGrid::from_mac_grid(&grid_zero_beta, stamped, MovingBallOracleControl::None).unwrap();
+        let s_zb = fg_zero_beta.sample(probe_above);
+        let phi_zb = reader.phase(tower, &fg_zero_beta, readout);
+        assert_eq!(s_zb.potential_j_kg - s_iso_ref.potential_j_kg, 0.0);
+        assert_eq!(s_zb.accel_m_s2 - s_iso_ref.accel_m_s2, Vec3::ZERO);
+        assert_eq!(s_zb.gradient_zz() - s_iso_ref.gradient_zz(), 0.0);
+        assert_eq!(phi_zb - phi_iso_ref, 0.0);
+
+        let fg_body_ref = FluidGravityGrid::from_mac_grid_with_body(
+            &grid_zero_theta,
+            stamped,
+            MovingBallOracleControl::None,
+        )
+        .unwrap();
+        let fg_body_zb = FluidGravityGrid::from_mac_grid_with_body(
+            &grid_zero_beta,
+            stamped,
+            MovingBallOracleControl::None,
+        )
+        .unwrap();
+        assert_eq!(fg_body_zb.potential(probe_above) - fg_body_ref.potential(probe_above), 0.0);
+        assert_eq!(fg_body_zb.acceleration(probe_above) - fg_body_ref.acceleration(probe_above), Vec3::ZERO);
+        assert_eq!(fg_body_zb.gradient_zz(probe_above) - fg_body_ref.gradient_zz(probe_above), 0.0);
+        assert_eq!(
+            reader.phase(tower, &fg_body_zb, readout) - reader.phase(tower, &fg_body_ref, readout),
+            0.0
+        );
+    };
+
+    let body = mb_sphere_body(0.24, Vec3::new(-0.15, 0.0, 0.85), Vec3::new(0.4, 0.0, 0.0), 1000.0);
+    let mut grid = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
+    grid.add_thermal_blob(Vec3::new(0.0, 0.0, 1.05), 0.30, 10.0);
+
+    // 1. Verify initially (t = 0) before stepping.
+    let stamped0 = stamp_bodies(dims, &[body], StampControl::None).unwrap();
+    grid.apply_moving_bodies(&stamped0).unwrap();
+    verify_snapshot("initial(t=0)", &grid, &stamped0);
+
+    // 2. Step coupled moving body + thermal wake forward cleanly and verify evolved state.
+    let dt = 0.025;
+    let mut cur_body = body;
+    for _ in 0..8 {
+        grid.step_with_moving_bodies(&[cur_body], dt, StampControl::None).unwrap();
+        cur_body.centre = cur_body.centre + cur_body.velocity * dt;
+    }
+    let stamped = stamp_bodies(dims, &[cur_body], StampControl::None).unwrap();
+    grid.apply_moving_bodies(&stamped).unwrap();
+    verify_snapshot("evolved(8 steps)", &grid, &stamped);
 }
 
 #[test]

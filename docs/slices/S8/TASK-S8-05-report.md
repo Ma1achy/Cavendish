@@ -33,31 +33,32 @@ Crate placement:
   - `8^3` (`h = 0.2 m`): `g_ratio = 4.623e-3`, `T_zz_ratio = 9.002e-3`, `Delta_Phi_ratio = 1.889e-3`.
   - `16^3` (`h = 0.1 m`): `g_ratio = 5.926e-4`, `T_zz_ratio = 9.637e-4`, `Delta_Phi_ratio = 1.157e-4` (all `< 1e-3`).
   - `32^3` (`h = 0.05 m`): `g_ratio = 6.179e-5`, `T_zz_ratio = 1.167e-4`, `Delta_Phi_ratio = 7.302e-5` (all `< 1e-3`); full-grid `from_mac_grid_with_body` residual `< 1e-8`.
-  - Observed `8/16/32` cancellation convergence orders: `order_g = 3.113`, `order_phi = 2.347` (`>= 1.8`).
+  - Observed `8/16/32` cancellation convergence orders: `order_g = 3.113`, `order_tzz = 3.135`, `order_phi = 2.347` (all `>= 1.8`).
   - `slow_mb_grid_refinement_64` (`16/32/64` moving-ball start `(-0.35, -0.02, 1.01)`): worst residual `(3.203e-4, 3.983e-5, 2.667e-6)`, observed order `p = 3.454` (`>= 1.8`).
-  - Paired controls (`16^3`): `OmitDisplacedAirControl` (`g_rat = 1.0000`, `phi_rat = 1.0000`); `WrongSignAnomalyControl` (`g_rat = 1.9995`, `phi_rat = 1.9999`).
+  - Paired controls (`16^3`): `OmitDisplacedAirControl` (`g_rat = 1.0000`, `tzz_rat = 1.0000`, `phi_rat = 1.0000`); `WrongSignAnomalyControl` (`g_rat = 1.9995`, `tzz_rat = 1.9990`, `phi_rat = 1.9999`), including `FluidGravityGrid::from_mac_grid_with_body` preserving `fg.control()`.
 - **MB2 — Archimedes displaced-air oracle across density regimes (`16^3` / `32^3`, `8/16/32` order `p`):**
   - Helium (`0.164 kg/m^3`, negative `m_eff`, sign inverted vs bare mass): `16^3` `(g_z: 1.587e-4, T_zz: 3.908e-4, Delta_Phi: 3.422e-4)`, `32^3` `(1.309e-5, 3.002e-5, 6.900e-5)`, `p = (3.21, 3.33, 2.93)`.
   - Light `3 * rho_0` (`3.612 kg/m^3`): `16^3` `(6.854e-5, 1.688e-4, 1.478e-4)`, `32^3` `(5.652e-6, 1.296e-5, 2.980e-5)`, `p = (3.21, 3.33, 2.93)`.
   - Water (`1000 kg/m^3`): `16^3` `(1.653e-7, 4.070e-7, 3.563e-7)`, `32^3` `(1.363e-8, 3.125e-8, 7.185e-8)`, `p = (3.21, 3.33, 2.93)`.
   - Steel (`7850 kg/m^3`): `16^3` `(2.103e-8, 5.179e-8, 4.534e-8)`, `32^3` `(1.734e-9, 3.977e-9, 9.143e-9)`, `p = (3.21, 3.33, 2.93)`.
-  - Paired controls (`16^3`): `OmitDisplacedAirControl` (`1.158e0` and wrong sign on helium, `5.000e-1` on `3 * rho_0`); `WrongSignAnomalyControl` (`2.316e0` on helium, `1.000e0` on `3 * rho_0`).
+  - Paired controls (`16^3`): `OmitDisplacedAirControl` (`(e_gz, e_tzz, e_phi) = (1.158e0, 1.158e0, 1.158e0)` and wrong sign on helium; `(5.000e-1, 5.000e-1, 5.000e-1)` on `3 * rho_0`); `WrongSignAnomalyControl` (`(2.315e0, 2.315e0, 2.316e0)` on helium with wrong sign; `(9.999e-1, 9.998e-1, 1.000e0)` on `3 * rho_0`).
 - **MB3 — Smooth sub-cell translation & dynamic moving-ball interferometer read (`v = 0.35 m/s`):**
   - Sub-cell translation (`dx = 0.002 m` on `16^3`): smooth `g, T_zz` `max_jump = 1.384e-4` (`< 5e-3`) vs `BinaryStaircaseControl` `max_jump = 2.457e-2` (`> 2%`).
   - Shot-to-shot sub-cell interferometer phase (`dx = 0.002 m` on `16^3`): smooth `max_jump = 7.257e-5` (`< 5e-3`) vs `BinaryStaircaseControl` `max_jump = 3.984e-2` (`> 2%`).
   - Dynamic `Reader::phase` over full `2T = 1.46 s` flight (`8/16/32`): relative errors `(6.735e-4, 2.125e-5, 1.510e-5)`, `order = 2.739` (`>= 1.8`).
-  - `16/32/64` dynamic `Reader::phase` refinement (`slow_mb_grid_refinement_64`): helium `(3.782e-4, 4.768e-5, 2.889e-6)` (`p = 3.516`), `3 * rho_0` `(1.633e-4, 2.059e-5, 1.248e-6)` (`p = 3.516`); `validation_slow_moving_ball_convergence` (`16/32/64`) `(4.090e-5, 5.049e-8, 2.293e-9)` (`p = 7.061 >= 1.8`).
-- **MB4 — Thermal / buoyant wake coupling (`8` `SspRk2` moving-body steps with `10 K` warm blob):**
-  - Anomaly decomposition matches `-fs * rho_0 - vf * rho_0 * beta * theta` to `< 1e-13`; direct cell-by-cell cuboid gravity integration (`cube_potential`, `cube_field_over_g`, `cube_difference_paired`) matches `FluidGravityGrid` (`V`, `g`, `Delta_Phi`) to `< 1e-12`.
-  - Warm rising wake above parcel (`z = 2.20 m`) gives physical positive potential/upward acceleration shift (`V = +2.056e-13 J/kg`, `g_z = +1.843e-13 m/s^2`, `T_zz = -3.283e-13 s^-2`, `phi_therm = -1.199e-4 rad`); `WrongSignAnomalyControl` reverses sign and zero `theta` gives exact `0.0`.
-- **MB5 — Cuboid kernel self-consistency (`0.008 s`):**
+  - `16/32/64` dynamic `Reader::phase` refinement (`slow_mb_grid_refinement_64`): helium `(3.782e-4, 4.768e-5, 2.889e-6)` (`p = 3.516`), `3 * rho_0` `(1.633e-4, 2.059e-5, 1.248e-6)` (`p = 3.516`). `validation_slow_moving_ball_convergence` (`16/32/64` on symmetric `z_c = 1.00 m`) yields `(4.090e-5, 5.049e-8, 2.293e-9)` (`p = 7.061 >= 1.8`), where Newton's shell theorem cancels the leading `O(h^2)` error and `z_c = 1.00` aligns grid-plane symmetry alongside `slow_mb_grid_refinement_64`'s generic off-plane `p = 3.516`.
+- **MB4 — Thermal / buoyant wake coupling (initially `t = 0` and after `8` `SspRk2` moving-body steps with `10 K` warm blob):**
+  - Anomaly decomposition matches `-fs * rho_0 - vf * rho_0 * beta * theta` to `< 1e-13` at both snapshots; direct cell-by-cell cuboid gravity integration (`cube_potential`, `cube_field_over_g` for `g` and `T_zz`, `cube_difference_paired`) matches `FluidGravityGrid` (`V`, `g`, `T_zz`, `Delta_Phi`) to `< 1e-12` at both snapshots.
+  - Warm rising wake above parcel (`z = 2.20 m`) gives physical positive potential/upward acceleration shift and negative `T_zz` / phase shift initially (`V = +2.090e-13 J/kg`, `g_z = +1.857e-13 m/s^2`, `T_zz = -3.282e-13 s^-2`, `phi_therm = -1.250e-4 rad`) and after 8 coupled steps (`V = +2.056e-13 J/kg`, `g_z = +1.843e-13 m/s^2`, `T_zz = -3.283e-13 s^-2`, `phi_therm = -1.199e-4 rad`).
+  - Paired controls at both snapshots: `WrongSignAnomalyControl` reverses sign across all of `V`, `g_z`, `T_zz`, and `Delta_Phi`; zero thermal perturbation (`theta = 0`) and `beta = 0` (with nonzero `theta`) exercised through `MacGrid::displaced_air_density_anomaly`, `FluidGravityGrid::from_mac_grid`, and `FluidGravityGrid::from_mac_grid_with_body` produce exact `0.0` thermal shift across `V`, `g`, `T_zz`, and `Delta_Phi`.
+- **MB5 — Cuboid kernel self-consistency (`0.009 s`):**
   - Across inside, near (`< 3*side`), 8-way split, and far multipole points: `V` matches `cube_potential` (`< 1e-13`), `g` matches 4th-order FD of `cube_potential` (`< 1e-10`), `T_ii` matches 6th-order FD of `cube_potential` and 4th-order FD of `g` (`< 1e-10`), Laplace outside (`< 1e-13`) and Poisson `-4 * pi * BIG_G * rho` inside (`< 1e-13`); monopole-only near-cube and wrong-sign `T_zz` controls fail.
 
 ### Verification ledger (via `cargo-s25.ps1`)
 - **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
 - **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings).
 - **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
-- **Quick fluid tests (`cargo nextest run -p cav-core --lib -E 'test(fluid::tests) and not test(slow_)' --no-capture`):** `19 passed; 0 failed` (`531` skipped) in `7.621 s` (new `mb1`–`mb5` + `validation_moving_ball_archimedes` `<= 1.571 s` each).
-- **Slow moving-ball tests (`cargo nextest run -p cav-core --lib -E 'test(slow_mb) or test(validation_slow_moving_ball)' --no-capture`):** `2 passed; 0 failed` (`548` skipped) in `7.912 s`.
-- **`xtask` suite (`cargo test -p xtask -- --skip slow_`):** `71 passed; 0 failed; 2 filtered out` in `14.32 s`.
+- **Quick fluid tests (`cargo nextest run -p cav-core --lib -E 'test(fluid::tests) and not test(slow_)' --no-capture`):** `19 passed; 0 failed` (`531` skipped) in `8.174 s` (`mb1`–`mb5` and `validation_moving_ball_archimedes` `<= 1.556 s` each).
+- **Slow moving-ball tests (`cargo nextest run -p cav-core --lib -E 'test(slow_mb) or test(validation_slow_moving_ball)' --no-capture`):** `2 passed; 0 failed` (`548` skipped) in `8.051 s` (`slow_mb_grid_refinement_64` `6.019 s`, `validation_slow_moving_ball_convergence` `2.019 s`).
+- **`xtask` suite (`cargo test -p xtask -- --skip slow_`):** `71 passed; 0 failed; 2 filtered out` in `14.22 s`.
 - **Test floors & task status:** `xtask/floors.txt` updated off `bafc84c6` to `quick 2410` (`+6`), `gpu 249`, `slow 97` (`+2`), `oracle 72`; `plan/tasks.yaml` marks `TASK-S8-05` `status: done`.
