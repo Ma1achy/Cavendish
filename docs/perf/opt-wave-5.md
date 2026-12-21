@@ -48,11 +48,16 @@ Measured via `cargo test --release -p cav-render --lib -- --ignored opt_wave5_be
 
 ## Verification Status
 
-- New quick unit tests added (+6, `xtask/floors.txt` updated `quick 2399 -> 2405`):
+- New quick unit tests added (+6, `xtask/floors.txt` updated off `origin/main` `64d0de51`: `quick 2416 -> 2422`, `gpu 252`, `slow 97`, `oracle 72`):
   - `cav-sim::world::handover::tests::drawn_into_and_drawn_iter_match_drawn`
   - `cav-engine::world::tests::streaming_bumps_frame_revision_on_content_changes_only`
   - `cav-engine::engine::tests::lods_refresh_and_cut_stamp_cache_preserve_payload_across_camera_orbits`
   - `cav-render::sun_shadow::tests::sync_world_frame_revision_fast_path_matches_full_fingerprint`
   - `cav-render::world::ao_mesh::tests::ao_fast_axis_x_transpose_and_zero_ao_merge_match_cell_by_cell`
   - `cav-render::world::tests::sync_visual_sway_from_materials_matches_set_visual_sway_and_tracks_changes`
-- Paired GTX 1660 SUPER `cav profile run` GPU benchmarks (`alpine-valley`, `aegean-village`, `town`): *pending coordinator hardware run before merge.*
+- **Dedicated GTX 1660 SUPER GPU regression verification (`--test-threads=1`, `15/15 passed`):**
+  - `gpu_ao`: **2/2 passed** (`5.25 s`)
+  - `gpu_light_ladder`: **5/5 passed** (`8.65 s`)
+  - `gpu_relight`: **2/2 passed** (`11.27 s`)
+  - `gpu_sun_shadows`: **3/3 passed** (`6.78 s`)
+  - `gpu_sway_nopop`: **3/3 passed** (`40.11 s`)
