@@ -16,8 +16,11 @@ use super::{
     recompute_ancestor_node,
 };
 
+/// Default maximum shadow-block shift (`outer_shift = 2`, `4`-voxel shadow blocks at level 2).
+pub const DEFAULT_MAX_BLOCK_SHIFT: u8 = 2;
+
 /// Default conservative voxel padding when clipping shadow-affected sub-boxes behind an occluder
-/// (`2 << 2 = 8` voxels at default `outer_shift = 2`, plus 2-voxel margin).
+/// (`(1 << 3) + 2 = 10` voxels, covering `outer_shift <= 3`; helpers also enforce `pad >= (1 << max_block_shift) + 2`).
 pub const DEFAULT_SHADOW_PAD_VOXELS: i64 = 10;
 
 /// Kind of voxel edit for incremental relighting (`T10`).
@@ -148,8 +151,17 @@ fn collect_chunk_emitter_intensities(leaves: &ChunkLeaves, pitch: f64, out: &mut
     }
 }
 
-/// Computes the cut-off dirty region `[cell - r_cut, cell + r_cut]` in finest voxels for a single
-/// emitter cell with peak `flux_over_pi = L * A`. Returns `None` when `flux_over_pi <= 0`.
+/// Aligns half-open voxel box `[lo, hi)` to the enclosing `b`-voxel shadow block (`b = 1 << max_block_shift`)
+/// and returns `(b, (b_lo, b_hi))`.
+fn align_occ_box(lo: [i64; 3], hi: [i64; 3], max_block_shift: u8) -> (i64, ([i64; 3], [i64; 3])) {
+    let b = 1i64 << max_block_shift.min(30);
+    let b_lo = lo.map(|v| v.div_euclid(b).saturating_mul(b));
+    let b_hi = hi.map(|v| (v.saturating_sub(1).div_euclid(b) + 1).saturating_mul(b));
+    (b, (b_lo, b_hi))
+}
+
+/// Computes the cut-off dirty region `[cell - r_cut, cell + 1 + r_cut]` in finest voxels for a
+/// single emitter cell with peak `flux_over_pi = L * A`. Returns `None` when `flux_over_pi <= 0`.
 #[must_use]
 pub fn emitter_cut_off_region(
     cell: [i64; 3],
@@ -162,18 +174,20 @@ pub fn emitter_cut_off_region(
         return None;
     }
     let r_vox = r_cut / pitch;
-    let voxel_lo = cell.map(|c| ((c as f64 + 0.5) - r_vox).floor() as i64);
-    let mut voxel_hi = cell.map(|c| ((c as f64 + 0.5) + r_vox).ceil() as i64);
+    // Surface emitter faces sit on both cell boundaries [c, c + 1], so include +/- r_vox from
+    // each face rather than clipping 0.5 voxels from the cell centre.
+    let voxel_lo = cell.map(|c| ((c as f64) - r_vox).floor() as i64);
+    let mut voxel_hi = cell.map(|c| (((c as f64) + 1.0) + r_vox).ceil() as i64);
     for a in 0..3 {
-        voxel_hi[a] = voxel_hi[a].max(voxel_lo[a] + 1);
+        voxel_hi[a] = voxel_hi[a].max(voxel_lo[a].saturating_add(1));
     }
     Some(DirtyRegion::from_voxels(voxel_lo, voxel_hi, pitch, origin))
 }
 
 /// Computes the dirty region for an occluder box `[occ_lo, occ_hi)` relative to an emitter cell:
-/// returns `None` if the occluder lies strictly outside the emitter's `cut_off_radius(E_MIN)`,
-/// otherwise returns the emitter's cut-off region clipped to the shadow-affected half-spaces behind
-/// the occluder (with `shadow_pad_voxels` conservative block margin).
+/// returns `None` if its enclosing `2^max_block_shift`-voxel shadow block lies strictly outside
+/// the emitter's `cut_off_radius(E_MIN)`, otherwise returns the emitter's cut-off region clipped to
+/// the shadow-affected half-spaces behind that shadow block (`pad >= b + 2`).
 #[must_use]
 pub fn shadow_dirty_region(
     emitter_cell: [i64; 3],
@@ -183,15 +197,18 @@ pub fn shadow_dirty_region(
     occ_lo: [i64; 3],
     occ_hi: [i64; 3],
     shadow_pad_voxels: i64,
+    max_block_shift: u8,
 ) -> Option<DirtyRegion> {
     let r_cut = cut_off_radius(max_flux_over_pi);
-    if r_cut <= 0.0 || !pitch.is_finite() || pitch <= 0.0 {
+    if r_cut <= 0.0 || !pitch.is_finite() || pitch <= 0.0 || (0..3).any(|a| occ_hi[a] <= occ_lo[a]) {
         return None;
     }
+    let (b, (b_lo, b_hi)) = align_occ_box(occ_lo, occ_hi, max_block_shift);
+    let pad = shadow_pad_voxels.max(b.saturating_add(2));
     let mut d2_vox = 0.0f64;
     for a in 0..3 {
         let e = emitter_cell[a] as f64 + 0.5;
-        let clamped = e.clamp(occ_lo[a] as f64, occ_hi[a] as f64);
+        let clamped = e.clamp(b_lo[a] as f64, b_hi[a] as f64);
         let diff = e - clamped;
         d2_vox += diff * diff;
     }
@@ -199,20 +216,68 @@ pub fn shadow_dirty_region(
         return None;
     }
     let base = emitter_cut_off_region(emitter_cell, max_flux_over_pi, pitch, origin)?;
-    let pad = shadow_pad_voxels.max(0);
     let mut lo = base.voxel_lo;
     let mut hi = base.voxel_hi;
     for a in 0..3 {
-        if emitter_cell[a] + 1 < occ_lo[a] - pad {
-            lo[a] = lo[a].max(occ_lo[a] - pad);
-        } else if emitter_cell[a] > occ_hi[a] + pad {
-            hi[a] = hi[a].min(occ_hi[a] + pad);
+        if emitter_cell[a].saturating_add(1) < b_lo[a].saturating_sub(pad) {
+            lo[a] = lo[a].max(b_lo[a].saturating_sub(pad));
+        } else if emitter_cell[a] > b_hi[a].saturating_add(pad) {
+            hi[a] = hi[a].min(b_hi[a].saturating_add(pad));
         }
     }
     if (0..3).any(|a| hi[a] <= lo[a]) {
         return None;
     }
     Some(DirtyRegion::from_voxels(lo, hi, pitch, origin))
+}
+
+/// Computes the `r_cut`-bounded and shadow-block-aligned dirty voxel box `[vlo, vhi)` of an
+/// emitter bounding box `[elo, ehi)` against an edited occupancy box `[occ_lo, occ_hi)`.
+#[allow(clippy::too_many_arguments)]
+fn box_shadow_dirty_voxel_box(
+    elo: [i64; 3],
+    ehi: [i64; 3],
+    max_w: f64,
+    pitch: f64,
+    occ_lo: [i64; 3],
+    occ_hi: [i64; 3],
+    shadow_pad_voxels: i64,
+    max_block_shift: u8,
+) -> Option<([i64; 3], [i64; 3])> {
+    if (0..3).any(|a| ehi[a] <= elo[a] || occ_hi[a] <= occ_lo[a]) || !pitch.is_finite() || pitch <= 0.0 {
+        return None;
+    }
+    let r_cut = cut_off_radius(max_w);
+    if r_cut <= 0.0 {
+        return None;
+    }
+    let (b, (b_lo, b_hi)) = align_occ_box(occ_lo, occ_hi, max_block_shift);
+    let pad = shadow_pad_voxels.max(b.saturating_add(2));
+    let mut d2_vox = 0.0f64;
+    for a in 0..3 {
+        let d = if b_hi[a] <= elo[a] {
+            (elo[a] - b_hi[a]) as f64
+        } else if b_lo[a] >= ehi[a] {
+            (b_lo[a] - ehi[a]) as f64
+        } else {
+            0.0
+        };
+        d2_vox += d * d;
+    }
+    if d2_vox.sqrt() * pitch > r_cut + pitch {
+        return None;
+    }
+    let r_vox = (r_cut / pitch).ceil() as i64 + 1;
+    let mut vlo = elo.map(|v| v.saturating_sub(r_vox));
+    let mut vhi = ehi.map(|v| v.saturating_add(r_vox));
+    for a in 0..3 {
+        if ehi[a] < b_lo[a].saturating_sub(pad) {
+            vlo[a] = vlo[a].max(b_lo[a].saturating_sub(pad));
+        } else if elo[a] >= b_hi[a].saturating_add(pad) {
+            vhi[a] = vhi[a].min(b_hi[a].saturating_add(pad));
+        }
+    }
+    if (0..3).all(|a| vhi[a] > vlo[a]) { Some((vlo, vhi)) } else { None }
 }
 
 /// Computes the bounding finest-voxel box and peak single-channel intensity `L * A` of an
@@ -241,8 +306,8 @@ fn summary_chunk_bounds_and_intensity(
     for b in summary.channel_bounds.iter().flatten() {
         any = true;
         for a in 0..3 {
-            let vlo = (corner_half[a] + b.lo[a] - 1).div_euclid(2);
-            let vhi = (corner_half[a] + b.hi[a] + 1).div_euclid(2) + 1;
+            let vlo = (corner_half[a] + b.lo[a].saturating_sub(1)).div_euclid(2);
+            let vhi = (corner_half[a] + b.hi[a].saturating_add(1)).div_euclid(2) + 1;
             lo[a] = lo[a].min(vlo);
             hi[a] = hi[a].max(vhi);
         }
@@ -262,51 +327,29 @@ pub fn dirty_boxes_from_tree_and_occ_boxes(
     params: LightParams,
     occ_boxes: &[([i64; 3], [i64; 3])],
     shadow_pad_voxels: i64,
+    max_block_shift: u8,
 ) -> Vec<([i64; 3], [i64; 3])> {
     if occ_boxes.is_empty() || tree.is_empty() {
         return Vec::new();
     }
-    let pad = shadow_pad_voxels.max(0);
     let mut out = Vec::new();
     for (node, summary) in tree.level(0) {
         let Some((elo, ehi, max_w)) = summary_chunk_bounds_and_intensity(node.key, summary, params.pitch)
         else {
             continue;
         };
-        let r_cut = cut_off_radius(max_w);
-        if r_cut <= 0.0 {
-            continue;
-        }
-        let r_vox = (r_cut / params.pitch).ceil() as i64 + 1;
         for &(olo, ohi) in occ_boxes {
-            if (0..3).any(|a| ohi[a] <= olo[a]) {
-                continue;
-            }
-            let mut d2_vox = 0.0f64;
-            for a in 0..3 {
-                let d = if ohi[a] <= elo[a] {
-                    (elo[a] - ohi[a]) as f64
-                } else if olo[a] >= ehi[a] {
-                    (olo[a] - ehi[a]) as f64
-                } else {
-                    0.0
-                };
-                d2_vox += d * d;
-            }
-            if d2_vox.sqrt() * params.pitch > r_cut + params.pitch {
-                continue;
-            }
-            let mut vlo = elo.map(|v| v - r_vox);
-            let mut vhi = ehi.map(|v| v + r_vox);
-            for a in 0..3 {
-                if ehi[a] < olo[a] - pad {
-                    vlo[a] = vlo[a].max(olo[a] - pad);
-                } else if elo[a] >= ohi[a] + pad {
-                    vhi[a] = vhi[a].min(ohi[a] + pad);
-                }
-            }
-            if (0..3).all(|a| vhi[a] > vlo[a]) {
-                out.push((vlo, vhi));
+            if let Some(v_box) = box_shadow_dirty_voxel_box(
+                elo,
+                ehi,
+                max_w,
+                params.pitch,
+                olo,
+                ohi,
+                shadow_pad_voxels,
+                max_block_shift,
+            ) {
+                out.push(v_box);
             }
         }
     }
@@ -321,6 +364,7 @@ pub fn coalesce_voxel_boxes(
     max_boxes: usize,
 ) -> Vec<([i64; 3], [i64; 3])> {
     boxes.retain(|&(lo, hi)| (0..3).all(|a| hi[a] > lo[a]));
+    boxes.sort_unstable();
     if boxes.len() <= 1 {
         return boxes;
     }
@@ -346,6 +390,7 @@ pub fn coalesce_voxel_boxes(
             i += 1;
         }
     }
+    boxes.sort_unstable();
     if max_boxes > 0 && boxes.len() > max_boxes {
         let mut lo = boxes[0].0;
         let mut hi = boxes[0].1;
@@ -511,12 +556,20 @@ impl<'a> LightScene<'a> {
         &self,
         occ_boxes: &[([i64; 3], [i64; 3])],
         shadow_pad_voxels: i64,
+        max_block_shift: u8,
     ) -> Vec<([i64; 3], [i64; 3])> {
         if occ_boxes.is_empty() {
             return Vec::new();
         }
         let mut regions = Vec::new();
-        self.collect_shadow_dirty_regions(occ_boxes, shadow_pad_voxels, &mut regions);
+        let mut shadow_cells = BTreeSet::new();
+        let _ = self.collect_shadow_dirty_regions(
+            occ_boxes,
+            shadow_pad_voxels,
+            max_block_shift,
+            &mut regions,
+            &mut shadow_cells,
+        );
         let raw = regions.into_iter().map(|r| (r.voxel_lo, r.voxel_hi)).collect();
         coalesce_voxel_boxes(raw, 32)
     }
@@ -525,17 +578,16 @@ impl<'a> LightScene<'a> {
         &self,
         occ_boxes: &[([i64; 3], [i64; 3])],
         shadow_pad_voxels: i64,
+        max_block_shift: u8,
         out: &mut Vec<DirtyRegion>,
-    ) {
+        shadow_cells: &mut BTreeSet<[i64; 3]>,
+    ) -> usize {
         let mut by_cell = BTreeMap::new();
         for leaves in self.chunks.values() {
             collect_chunk_emitter_intensities(leaves, self.params.pitch, &mut by_cell);
         }
         for (cell, max_w) in by_cell {
             for &(olo, ohi) in occ_boxes {
-                if (0..3).any(|a| ohi[a] <= olo[a]) {
-                    continue;
-                }
                 if let Some(region) = shadow_dirty_region(
                     cell,
                     max_w,
@@ -544,12 +596,15 @@ impl<'a> LightScene<'a> {
                     olo,
                     ohi,
                     shadow_pad_voxels,
+                    max_block_shift,
                 ) {
+                    shadow_cells.insert(cell);
                     out.push(region);
                 }
             }
         }
         // Check unloaded level-0 emitter chunks (represented by coarse summaries).
+        let mut unloaded_hits = 0usize;
         for (node, summary) in self.tree.level(0) {
             if self.chunks.contains_key(&node.key) {
                 continue;
@@ -559,43 +614,27 @@ impl<'a> LightScene<'a> {
             else {
                 continue;
             };
-            let r_cut = cut_off_radius(max_w);
-            if r_cut <= 0.0 {
-                continue;
-            }
-            let r_vox = (r_cut / self.params.pitch).ceil() as i64 + 1;
-            let pad = shadow_pad_voxels.max(0);
+            let mut hit_unloaded = false;
             for &(olo, ohi) in occ_boxes {
-                if (0..3).any(|a| ohi[a] <= olo[a]) {
-                    continue;
+                if let Some((vlo, vhi)) = box_shadow_dirty_voxel_box(
+                    elo,
+                    ehi,
+                    max_w,
+                    self.params.pitch,
+                    olo,
+                    ohi,
+                    shadow_pad_voxels,
+                    max_block_shift,
+                ) {
+                    hit_unloaded = true;
+                    out.push(DirtyRegion::from_voxels(vlo, vhi, self.params.pitch, self.params.origin));
                 }
-                let mut d2_vox = 0.0f64;
-                for a in 0..3 {
-                    let d = if ohi[a] <= elo[a] {
-                        (elo[a] - ohi[a]) as f64
-                    } else if olo[a] >= ehi[a] {
-                        (olo[a] - ehi[a]) as f64
-                    } else {
-                        0.0
-                    };
-                    d2_vox += d * d;
-                }
-                if d2_vox.sqrt() * self.params.pitch <= r_cut + params_pitch_margin(self.params.pitch) {
-                    let mut vlo = elo.map(|v| v - r_vox);
-                    let mut vhi = ehi.map(|v| v + r_vox);
-                    for a in 0..3 {
-                        if ehi[a] < olo[a] - pad {
-                            vlo[a] = vlo[a].max(olo[a] - pad);
-                        } else if elo[a] >= ohi[a] + pad {
-                            vhi[a] = vhi[a].min(ohi[a] + pad);
-                        }
-                    }
-                    if (0..3).all(|a| vhi[a] > vlo[a]) {
-                        out.push(DirtyRegion::from_voxels(vlo, vhi, self.params.pitch, self.params.origin));
-                    }
-                }
+            }
+            if hit_unloaded {
+                unloaded_hits += 1;
             }
         }
+        unloaded_hits
     }
 
     /// Stages an incremental relight step from `edits` against `field`, computing exact dirty
@@ -613,12 +652,13 @@ impl<'a> LightScene<'a> {
         edits: &[RelightEdit],
         control: RelightControl,
         shadow_pad_voxels: i64,
+        max_block_shift: u8,
     ) -> Result<(StagedRelight, RelightReport), String> {
         let mut touched_cells: BTreeSet<[i64; 3]> = BTreeSet::new();
         let mut per_chunk_cells: BTreeMap<ChunkKey, BTreeSet<[i64; 3]>> = BTreeMap::new();
         let mut occ_boxes: Vec<([i64; 3], [i64; 3])> = Vec::with_capacity(edits.len());
         for edit in edits {
-            occ_boxes.push((edit.cell, edit.cell.map(|c| c + 1)));
+            occ_boxes.push((edit.cell, edit.cell.map(|c| c.saturating_add(1))));
             if control == RelightControl::IgnoreSixNeighboursControl {
                 touched_cells.insert(edit.cell);
                 per_chunk_cells.entry(chunk_of(edit.cell)).or_default().insert(edit.cell);
@@ -634,6 +674,8 @@ impl<'a> LightScene<'a> {
         // reaches any edited cell (before emitters are removed/covered).
         let mut affected_intensities: BTreeMap<[i64; 3], f64> = BTreeMap::new();
         let mut raw_regions: Vec<DirtyRegion> = Vec::new();
+        let mut shadow_cells: BTreeSet<[i64; 3]> = BTreeSet::new();
+        let mut unloaded_hits = 0usize;
         if control != RelightControl::SkipDirtyControl {
             for (&chunk, cells) in &per_chunk_cells {
                 if let Some(leaves) = self.chunks.get(&chunk) {
@@ -646,7 +688,13 @@ impl<'a> LightScene<'a> {
                     }
                 }
             }
-            self.collect_shadow_dirty_regions(&occ_boxes, shadow_pad_voxels, &mut raw_regions);
+            unloaded_hits = self.collect_shadow_dirty_regions(
+                &occ_boxes,
+                shadow_pad_voxels,
+                max_block_shift,
+                &mut raw_regions,
+                &mut shadow_cells,
+            );
         }
 
         let mut chunks = self.chunks;
@@ -722,7 +770,9 @@ impl<'a> LightScene<'a> {
         let affected_emitters = if control == RelightControl::SkipDirtyControl {
             0
         } else {
-            affected_intensities.len().max(usize::from(!raw_regions.is_empty()))
+            let mut distinct: BTreeSet<[i64; 3]> = affected_intensities.keys().copied().collect();
+            distinct.extend(shadow_cells);
+            distinct.len() + unloaded_hits
         };
         let dirty_regions = if control == RelightControl::SkipDirtyControl {
             Vec::new()
@@ -753,6 +803,7 @@ impl<'a> LightScene<'a> {
     ///
     /// # Errors
     /// Propagates [`EmitterField`] or grid-mismatch errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_edits<'b>(
         self,
         field: &dyn EmitterField,
@@ -761,8 +812,10 @@ impl<'a> LightScene<'a> {
         edits: &[RelightEdit],
         control: RelightControl,
         shadow_pad_voxels: i64,
+        max_block_shift: u8,
     ) -> Result<(LightScene<'b>, RelightReport), String> {
-        let (staged, report) = self.prepare_relight(field, edits, control, shadow_pad_voxels)?;
+        let (staged, report) =
+            self.prepare_relight(field, edits, control, shadow_pad_voxels, max_block_shift)?;
         let scene = staged.finish(next_tree, next_occupancy)?;
         Ok((scene, report))
     }
@@ -773,6 +826,7 @@ impl<'a> LightScene<'a> {
     ///
     /// # Errors
     /// Propagates [`EmitterField`] or grid-mismatch errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_loaded_chunks<'b>(
         mut self,
         field: &dyn EmitterField,
@@ -781,6 +835,7 @@ impl<'a> LightScene<'a> {
         newly_loaded: &[ChunkKey],
         dirty_occluder_boxes: &[([i64; 3], [i64; 3])],
         shadow_pad_voxels: i64,
+        max_block_shift: u8,
     ) -> Result<(LightScene<'b>, RelightReport), String> {
         if let Some(o) = next_occupancy {
             let g = o.grid();
@@ -789,12 +844,19 @@ impl<'a> LightScene<'a> {
             }
         }
         let mut raw_regions = Vec::new();
-        self.collect_shadow_dirty_regions(dirty_occluder_boxes, shadow_pad_voxels, &mut raw_regions);
+        let mut shadow_cells = BTreeSet::new();
+        let unloaded_hits = self.collect_shadow_dirty_regions(
+            dirty_occluder_boxes,
+            shadow_pad_voxels,
+            max_block_shift,
+            &mut raw_regions,
+            &mut shadow_cells,
+        );
 
         let mut dirty_chunks = newly_loaded.to_vec();
         dirty_chunks.sort_unstable();
         dirty_chunks.dedup();
-        let mut affected_emitters = 0usize;
+        let mut stream_cells = BTreeSet::new();
 
         for &key in &dirty_chunks {
             let node = NodeKey::chunk(key);
@@ -803,8 +865,8 @@ impl<'a> LightScene<'a> {
                 let (leaves, n) = build_chunk_leaves(field, key)?;
                 let mut by_cell = BTreeMap::new();
                 collect_chunk_emitter_intensities(&leaves, self.params.pitch, &mut by_cell);
-                affected_emitters += by_cell.len();
                 for (cell, max_w) in by_cell {
+                    stream_cells.insert(cell);
                     if let Some(r) =
                         emitter_cut_off_region(cell, max_w, self.params.pitch, self.params.origin)
                     {
@@ -824,6 +886,8 @@ impl<'a> LightScene<'a> {
                 self.counts.remove(&node);
             }
         }
+        stream_cells.extend(shadow_cells);
+        let affected_emitters = stream_cells.len() + unloaded_hits;
 
         let next_top = u8::try_from(next_tree.levels().saturating_sub(1)).unwrap_or(self.top);
         self.top = self.top.max(next_top);
@@ -848,6 +912,4 @@ impl<'a> LightScene<'a> {
     }
 }
 
-fn params_pitch_margin(pitch: f64) -> f64 {
-    pitch
-}
+

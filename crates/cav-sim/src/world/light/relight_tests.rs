@@ -14,7 +14,8 @@ use cav_core::voxel::world::{Brick, ChunkKey, WorldGrid};
 use super::super::emitters::{EmitterTree, chunk_of};
 use super::super::octree::NodeKey;
 use super::relight::{
-    DEFAULT_SHADOW_PAD_VOXELS, RelightControl, RelightEdit, dirty_boxes_from_tree_and_occ_boxes,
+    DEFAULT_MAX_BLOCK_SHIFT, DEFAULT_SHADOW_PAD_VOXELS, RelightControl, RelightEdit,
+    dirty_boxes_from_tree_and_occ_boxes, emitter_cut_off_region, shadow_dirty_region,
 };
 use super::shadow::BlockGrid;
 use super::tests::{PITCH, Rng, TestField, params};
@@ -175,7 +176,13 @@ fn t10_relight_100_random_edits_match_fresh_build_bit_for_bit() {
         };
 
         let (staged, report) = inc_scene
-            .prepare_relight(&field, &[edit], RelightControl::None, DEFAULT_SHADOW_PAD_VOXELS)
+            .prepare_relight(
+                &field,
+                &[edit],
+                RelightControl::None,
+                DEFAULT_SHADOW_PAD_VOXELS,
+                DEFAULT_MAX_BLOCK_SHIFT,
+            )
             .unwrap();
         touched_count += report.dirty_chunks.len();
         inc_tree = staged.update_tree(&inc_tree, &field, RelightControl::None, 1).unwrap();
@@ -207,7 +214,13 @@ fn t10_relight_100_random_edits_match_fresh_build_bit_for_bit() {
         // Under SkipDirtyControl, probes are never invalidated so `skip_dirty_cubes` stays stale.
         if step < 99 {
             let (_staged_skip, skip_report) = fresh_scene
-                .prepare_relight(&field, &[edit], RelightControl::SkipDirtyControl, DEFAULT_SHADOW_PAD_VOXELS)
+                .prepare_relight(
+                    &field,
+                    &[edit],
+                    RelightControl::SkipDirtyControl,
+                    DEFAULT_SHADOW_PAD_VOXELS,
+                    DEFAULT_MAX_BLOCK_SHIFT,
+                )
                 .unwrap();
             assert!(skip_report.dirty_regions.is_empty(), "SkipDirtyControl must return 0 dirty regions");
         } else {
@@ -237,7 +250,13 @@ fn t10_relight_100_random_edits_match_fresh_build_bit_for_bit() {
                 .count();
             assert!(stale_diffs > 0, "SkipDirtyControl must leave stale irradiance/shadows");
             let (_staged_skip, skip_report) = fresh_scene
-                .prepare_relight(&field, &[edit], RelightControl::SkipDirtyControl, DEFAULT_SHADOW_PAD_VOXELS)
+                .prepare_relight(
+                    &field,
+                    &[edit],
+                    RelightControl::SkipDirtyControl,
+                    DEFAULT_SHADOW_PAD_VOXELS,
+                    DEFAULT_MAX_BLOCK_SHIFT,
+                )
                 .unwrap();
             assert!(skip_report.dirty_regions.is_empty(), "SkipDirtyControl must return 0 dirty regions");
             eprintln!(
@@ -274,6 +293,7 @@ fn t10_relight_100_random_edits_match_fresh_build_bit_for_bit() {
                 &[RelightEdit::occluder(occluder)],
                 RelightControl::IgnoreSixNeighboursControl,
                 DEFAULT_SHADOW_PAD_VOXELS,
+                DEFAULT_MAX_BLOCK_SHIFT,
             )
             .unwrap();
         let bad_tree = staged_bad
@@ -299,6 +319,7 @@ fn t10_relight_100_random_edits_match_fresh_build_bit_for_bit() {
                 &[RelightEdit::occluder(occluder)],
                 RelightControl::IgnoreSixNeighboursControl,
                 DEFAULT_SHADOW_PAD_VOXELS,
+                DEFAULT_MAX_BLOCK_SHIFT,
             )
             .unwrap();
         let bad_unsh = staged_unsh.finish(&bad_tree, None).unwrap();
@@ -345,13 +366,14 @@ fn t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach() {
             &[RelightEdit::emitter(near_lamp)],
             RelightControl::None,
             DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
         )
         .unwrap();
     assert!(!rep_recolour.dirty_regions.is_empty());
     for r in &rep_recolour.dirty_regions {
         assert!(!box_overlaps((r.voxel_lo, r.voxel_hi), far_region), "far region must stay 0 dirty");
         let max_span_m = (0..3).map(|a| r.world_hi[a] - r.world_lo[a]).fold(0.0, f64::max);
-        assert!(max_span_m <= 2.0 * r_4 + 1.0, "dirty span {max_span_m} exceeds 2*r_cut");
+        assert!(max_span_m <= 2.0 * r_4 + 1.5, "dirty span {max_span_m} exceeds 2*r_cut + emitter width");
     }
     tree = staged.update_tree(&tree, &field, RelightControl::None, 1).unwrap();
     occ = build_occupancy(&field);
@@ -367,6 +389,7 @@ fn t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach() {
             &[RelightEdit::occluder(occ_near)],
             RelightControl::None,
             DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
         )
         .unwrap();
     assert_eq!(rep_occ.dirty_regions.len(), 1);
@@ -391,6 +414,7 @@ fn t10_dirty_boxes_bounded_by_e_min_cut_off_and_occluder_reach() {
             &[RelightEdit::occluder(occ_far)],
             RelightControl::None,
             DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
         )
         .unwrap();
     assert!(
@@ -419,8 +443,13 @@ fn t10_streaming_chunk_arrival_updates_only_affected_region() {
 
     let vlo = far_chunk.to_array().map(|k| k * 32);
     let vhi = vlo.map(|v| v + 32);
-    let tree_boxes =
-        dirty_boxes_from_tree_and_occ_boxes(&tree, params(), &[(vlo, vhi)], DEFAULT_SHADOW_PAD_VOXELS);
+    let tree_boxes = dirty_boxes_from_tree_and_occ_boxes(
+        &tree,
+        params(),
+        &[(vlo, vhi)],
+        DEFAULT_SHADOW_PAD_VOXELS,
+        DEFAULT_MAX_BLOCK_SHIFT,
+    );
     assert!(!tree_boxes.is_empty());
     let near_region = ([-10, -10, -10], [26, 26, 26]);
     for &b in &tree_boxes {
@@ -435,6 +464,7 @@ fn t10_streaming_chunk_arrival_updates_only_affected_region() {
             &[far_chunk],
             &[(vlo, vhi)],
             DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
         )
         .unwrap();
     assert!(streamed.is_chunk_loaded(far_chunk));
@@ -446,4 +476,100 @@ fn t10_streaming_chunk_arrival_updates_only_affected_region() {
     let fresh = LightScene::new(&field, &tree, Some(&occ), params()).unwrap();
     assert!(streamed.matches_state(&fresh), "streamed LightScene must match fresh build bit-for-bit");
     assert_eq!(streamed.flatten(), fresh.flatten());
+}
+
+#[test]
+fn t10_shadow_block_alignment_surface_offset_volume_and_emitter_count() {
+    // 1. Sub-block alignment edge case at outer_shift = 2 (b = 4): emitter [0,0,0] with low L = 0.01
+    //    and occluder [3,0,0] inside the same [0..4) shadow block must still dirty the shadow block.
+    let area = PITCH * PITCH;
+    let r_sub = shadow_dirty_region(
+        [0, 0, 0],
+        0.01 * area,
+        PITCH,
+        [0.0; 3],
+        [3, 0, 0],
+        [4, 1, 1],
+        DEFAULT_SHADOW_PAD_VOXELS,
+        2,
+    );
+    assert!(r_sub.is_some(), "sub-block occluder [3,0,0] inside [0..4) block must dirty [0,0,0]");
+
+    // 2. Large outer_shift = 5 (b = 32): aligns [33, 16, 16]..[34, 17, 17] to [32..64) and enforces
+    //    pad >= 34 even when caller passes DEFAULT_SHADOW_PAD_VOXELS (10).
+    let r_shift5 = shadow_dirty_region(
+        [-50, 16, 16],
+        1000.0 * area,
+        PITCH,
+        [0.0; 3],
+        [33, 16, 16],
+        [34, 17, 17],
+        DEFAULT_SHADOW_PAD_VOXELS,
+        5,
+    )
+    .expect("large emitter must hit outer_shift = 5 block");
+    assert!(
+        r_shift5.voxel_lo[0] >= -2,
+        "outer_shift=5 shadow box {:?} must respect aligned b_lo(32) - pad(34)",
+        r_shift5.voxel_lo
+    );
+
+    // 3. Exact 0.5-voxel surface boundary in emitter_cut_off_region: [c, c + 1] spans [-r_vox, 1 + r_vox].
+    let cut = emitter_cut_off_region([0, 0, 0], 4.0 * area, PITCH, [0.0; 3]).unwrap();
+    let r_vox = cut_off_radius(4.0 * area) / PITCH;
+    assert_eq!(cut.voxel_lo[0], (0.0 - r_vox).floor() as i64);
+    assert_eq!(cut.voxel_hi[0], (1.0 + r_vox).ceil() as i64);
+
+    // 4. Volume emitter's isotropic flux is invariant when its 6 adjacent neighbours are covered (`IR-2`).
+    let mut vol_field = TestField::default();
+    let vol_cell = [12, 12, 12];
+    vol_field.lamp(vol_cell, [10.0, 5.0, 2.5], true);
+    let mut vol_tree = build_tree(&vol_field, 4);
+    let mut vol_occ = build_occupancy(&vol_field);
+    let mut vol_scene = LightScene::new(&vol_field, &vol_tree, Some(&vol_occ), params()).unwrap();
+    let iso_before = vol_tree.get(NodeKey::chunk(chunk_of(vol_cell))).unwrap().flux[Lobe::Isotropic.index()];
+    let mut cover_edits = Vec::new();
+    for lobe in Lobe::FACES {
+        let nb = [0, 1, 2].map(|a| vol_cell[a] + lobe.normal()[a]);
+        vol_field.block.insert(nb);
+        cover_edits.push(RelightEdit::occluder(nb));
+    }
+    let (staged, _) = vol_scene
+        .prepare_relight(
+            &vol_field,
+            &cover_edits,
+            RelightControl::None,
+            DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
+        )
+        .unwrap();
+    vol_tree = staged.update_tree(&vol_tree, &vol_field, RelightControl::None, 1).unwrap();
+    vol_occ = build_occupancy(&vol_field);
+    vol_scene = staged.finish(&vol_tree, Some(&vol_occ)).unwrap();
+    let iso_after = vol_tree.get(NodeKey::chunk(chunk_of(vol_cell))).unwrap().flux[Lobe::Isotropic.index()];
+    assert_eq!(iso_after, iso_before, "covering 6 neighbours must leave Volume isotropic flux unchanged");
+    assert_eq!(
+        vol_scene.flatten(),
+        LightScene::new(&vol_field, &vol_tree, Some(&vol_occ), params()).unwrap().flatten()
+    );
+
+    // 5. Occluder shadowing 3 distinct emitters reports exact `affected_emitters == 3`.
+    let mut multi = TestField::default();
+    multi.lamp([8, 8, 8], [20.0, 20.0, 20.0], false);
+    multi.lamp([8, 12, 8], [20.0, 20.0, 20.0], false);
+    multi.lamp([8, 16, 8], [20.0, 20.0, 20.0], false);
+    let m_tree = build_tree(&multi, 4);
+    let m_occ = build_occupancy(&multi);
+    let m_scene = LightScene::new(&multi, &m_tree, Some(&m_occ), params()).unwrap();
+    multi.block.insert([14, 12, 8]);
+    let (_staged, multi_report) = m_scene
+        .prepare_relight(
+            &multi,
+            &[RelightEdit::occluder([14, 12, 8])],
+            RelightControl::None,
+            DEFAULT_SHADOW_PAD_VOXELS,
+            DEFAULT_MAX_BLOCK_SHIFT,
+        )
+        .unwrap();
+    assert_eq!(multi_report.affected_emitters, 3);
 }

@@ -439,7 +439,7 @@ impl Clipmap {
             for k in 0..LEVELS {
                 let cell_vox = self.cell_voxels(k);
                 let clo = vlo.map(|v| v.div_euclid(cell_vox));
-                let chi = vhi.map(|v| (v - 1).div_euclid(cell_vox) + 1);
+                let chi = vhi.map(|v| v.saturating_sub(1).div_euclid(cell_vox).saturating_add(1));
                 self.invalidate_box(k, Box3 { lo: clo, hi: chi });
             }
         }
@@ -1402,7 +1402,7 @@ impl LightVolume {
                 for k in 0..LEVELS - 1 {
                     let cell_vox = self.clipmap.cell_voxels(k);
                     let clo = vlo.map(|v| v.div_euclid(cell_vox));
-                    let chi = vhi.map(|v| (v - 1).div_euclid(cell_vox) + 1);
+                    let chi = vhi.map(|v| v.saturating_sub(1).div_euclid(cell_vox).saturating_add(1));
                     self.clipmap.invalidate_box(k, Box3 { lo: clo, hi: chi });
                 }
             }
@@ -1453,7 +1453,7 @@ impl LightVolume {
                     continue;
                 }
                 let blo = vlo.map(|c| c >> block_shift);
-                let bhi = vhi.map(|c| ((c - 1) >> block_shift) + 1);
+                let bhi = vhi.map(|c| (c.saturating_sub(1) >> block_shift).saturating_add(1));
                 if let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box) {
                     let grid = self.windows.grid_mut_dirty(k);
                     grid.clear_box(b.lo, b.hi);
@@ -1465,6 +1465,11 @@ impl LightVolume {
                 }
             }
         }
+    }
+
+    /// Marks all clipmap cells pending while leaving cached shadow windows intact.
+    pub fn invalidate_all(&mut self) {
+        self.clipmap.invalidate();
     }
 
     /// Marks only clipmap cells intersecting `light_voxel_boxes` (`[lo, hi)` finest voxels) pending.
@@ -1508,7 +1513,7 @@ impl LightVolume {
                     continue;
                 }
                 let blo = vlo.map(|c| c >> block_shift);
-                let bhi = vhi.map(|c| ((c - 1) >> block_shift) + 1);
+                let bhi = vhi.map(|c| (c.saturating_sub(1) >> block_shift).saturating_add(1));
                 let b_cell_lo = blo.map(|x| (x - margin - 2).div_euclid(2));
                 let b_cell_hi = bhi.map(|x| (x + margin + 1).div_euclid(2) + 1);
                 let region = Box3 { lo: b_cell_lo, hi: b_cell_hi };
@@ -1880,11 +1885,12 @@ impl LightVolume {
         &self.relight_fade
     }
 
-    /// Replaces the interactive relight fade configuration.
-    pub fn set_relight_fade(&mut self, fade: RelightFade) {
+    /// Replaces the interactive relight fade configuration, settling back to the exact
+    /// settled clipmap textures when the new fade is inactive.
+    pub fn set_relight_fade(&mut self, gpu: &Gpu, fade: RelightFade) {
         self.relight_fade = fade;
         if !self.relight_fade.is_active() {
-            self.fetch_uses_fade = false;
+            self.settle_fade(gpu);
         }
     }
 
@@ -1952,20 +1958,27 @@ impl LightVolume {
         }
     }
 
-    /// Snapshots current clipmap textures before an interactive edit so subsequent frames fade
-    /// smoothly over [`RelightFade::duration_s`]. Does nothing when fading is disabled.
+    /// Snapshots current displayed clipmap textures before an interactive edit so subsequent
+    /// frames fade smoothly over [`RelightFade::duration_s`]. When a fade is already active,
+    /// snapshots the current blended display textures (`fade_display`) so a second edit fades
+    /// smoothly from the visible blend rather than popping. Does nothing when fading is disabled.
     pub fn begin_fade(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
         if self.relight_fade.duration_s() <= 0.0 {
             self.settle_fade(gpu);
             return;
         }
         self.ensure_fade_resources(gpu);
+        let src_textures = if self.fetch_uses_fade {
+            self.fade_display.as_ref().unwrap_or(&self.textures)
+        } else {
+            &self.textures
+        };
         if let Some(prev) = &self.fade_prev {
             for k in 0..LEVELS {
                 encoder.copy_texture_to_texture(
-                    self.textures[k].raw().as_image_copy(),
+                    src_textures[k].raw().as_image_copy(),
                     prev[k].raw().as_image_copy(),
-                    self.textures[k].raw().size(),
+                    src_textures[k].raw().size(),
                 );
             }
         }
@@ -1982,7 +1995,8 @@ impl LightVolume {
     }
 
     /// Advances an active interactive relight fade by `dt_s` seconds and refreshes the display
-    /// textures; switches back to the exact settled textures once `alpha == 1.0`.
+    /// textures; switches back to the exact settled textures and releases fade VRAM once
+    /// `alpha == 1.0`.
     pub fn step_fade(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, dt_s: f64) -> f32 {
         if !self.relight_fade.is_active() {
             return 1.0;
@@ -2003,8 +2017,34 @@ impl LightVolume {
         alpha
     }
 
+    /// Like [`Self::step_fade`], but allocates and submits a `wgpu::CommandEncoder` only when
+    /// the fade stays active after advancing `dt_s` seconds, avoiding an empty submission on settle.
+    pub fn step_fade_lazy(&mut self, gpu: &Gpu, dt_s: f64) -> f32 {
+        if !self.relight_fade.is_active() {
+            return 1.0;
+        }
+        let alpha = self.relight_fade.advance(dt_s);
+        if !self.relight_fade.is_active() {
+            self.settle_fade(gpu);
+            return 1.0;
+        }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("auto light fade step"),
+        });
+        self.dispatch_fade_blend(gpu, &mut encoder, alpha);
+        if !self.fetch_uses_fade
+            && let Some(display_views) = &self.fade_display_views
+        {
+            self.fetch_group =
+                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+            self.fetch_uses_fade = true;
+        }
+        gpu.queue.submit([encoder.finish()]);
+        alpha
+    }
+
     /// Immediately ends any active interactive fade so `fetch_group` reads the settled textures
-    /// (`alpha == 1.0`), ensuring exact fresh-build bit-identity on `complete = true` draws.
+    /// (`alpha == 1.0`) and releases the temporary fade textures (`fade_prev` / `fade_display`).
     pub fn settle_fade(&mut self, gpu: &Gpu) {
         self.relight_fade.settle();
         if self.fetch_uses_fade {
@@ -2012,6 +2052,11 @@ impl LightVolume {
                 Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, &self.views);
             self.fetch_uses_fade = false;
         }
+        self.fade_groups = None;
+        self.fade_prev_views = None;
+        self.fade_display_views = None;
+        self.fade_prev = None;
+        self.fade_display = None;
     }
 
     /// Total GPU VRAM currently allocated by this clipmap light volume and shadow windows.

@@ -13,7 +13,9 @@ use cav_core::voxel::emitter::{Emission, Lobe};
 use cav_core::voxel::ray::Occupancy;
 use cav_core::voxel::world::{Brick, ChunkCells, ChunkKey, WorldGrid};
 use cav_gpu::Gpu;
-use cav_render::light_volume::{DEFAULT_RELIGHT_FADE_SECS, LEVELS, LightVolume, SIDE, cell_voxels, texel_of};
+use cav_render::light_volume::{
+    DEFAULT_RELIGHT_FADE_SECS, LEVELS, LightVolume, RelightFade, SIDE, cell_voxels, texel_of,
+};
 use cav_render::{Frame, PaneTarget, Renderer};
 use cav_sim::look::{EmissiveQuality, LookSpec};
 use cav_sim::world::emitters::{EmitterField, EmitterTree, EmittingCell, chunk_of};
@@ -302,7 +304,13 @@ fn gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail() {
 
         *shared_world.write().expect("lock") = field.clone();
         let (staged, report) = inc_scene
-            .prepare_relight(&field, &[edit], RelightControl::None, DEFAULT_SHADOW_PAD_VOXELS)
+            .prepare_relight(
+                &field,
+                &[edit],
+                RelightControl::None,
+                DEFAULT_SHADOW_PAD_VOXELS,
+                inc_vol.outer_shift() as u8,
+            )
             .expect("relight");
         inc_tree = staged.update_tree(&inc_tree, &field, RelightControl::None, 1).expect("tree");
         inc_occ = build_occupancy(&field);
@@ -351,6 +359,7 @@ fn gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail() {
             &[RelightEdit::occluder(occ_cell)],
             RelightControl::SkipDirtyControl,
             DEFAULT_SHADOW_PAD_VOXELS,
+            skip_vol.outer_shift() as u8,
         )
         .expect("skip relight");
     assert!(rep_skip.dirty_regions.is_empty());
@@ -395,6 +404,7 @@ fn gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail() {
             &[RelightEdit::occluder(cover_cell)],
             RelightControl::IgnoreSixNeighboursControl,
             DEFAULT_SHADOW_PAD_VOXELS,
+            nb_vol.outer_shift() as u8,
         )
         .expect("nb relight");
     nb_tree = staged_nb
@@ -439,6 +449,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
     let mut vol = LightVolume::new(&gpu, PITCH);
     vol.set_scene(&gpu, &scene0.flatten()).expect("set_scene");
     let prev_bytes = filled(&gpu, &mut vol, eye, &solid_for_field(&field));
+    let base_vram = vol.vram_bytes();
 
     {
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -447,6 +458,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         gpu.wait_idle().expect("idle");
     }
     assert!(vol.relight_fade().is_active());
+    assert!(vol.vram_bytes() > base_vram, "active fade must allocate temporary fade textures");
 
     field.lamp([24, 16, 16], [4.0, 1.0, 0.5], false);
     let (staged, report) = scene0
@@ -455,6 +467,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
             &[RelightEdit::emitter([24, 16, 16])],
             RelightControl::None,
             DEFAULT_SHADOW_PAD_VOXELS,
+            vol.outer_shift() as u8,
         )
         .expect("relight");
     tree = staged.update_tree(&tree, &field, RelightControl::None, 1).expect("tree");
@@ -486,12 +499,62 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         "mid-fade display irradiance ({mid_r}) must lie strictly between prev ({prev_r}) and settled ({settled_r})"
     );
 
-    vol.settle_fade(&gpu);
-    assert!(!vol.relight_fade().is_active());
-    let final_display = vol.read_display_level(&gpu, 0).expect("settled display");
-    assert_eq!(final_display, settled_bytes[0]);
+    // Double-edit while fade is still active (`fetch_uses_fade == true`): second begin_fade must
+    // snapshot `fade_display` (`mid_bytes`) so the visible image never pops straight to `settled_bytes`.
+    {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        vol.begin_fade(&gpu, &mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.wait_idle().expect("idle");
+    }
+    field.lamp([28, 16, 16], [2.0, 2.0, 2.0], false);
+    let (staged2, report2) = scene1
+        .prepare_relight(
+            &field,
+            &[RelightEdit::emitter([28, 16, 16])],
+            RelightControl::None,
+            DEFAULT_SHADOW_PAD_VOXELS,
+            vol.outer_shift() as u8,
+        )
+        .expect("relight2");
+    tree = staged2.update_tree(&tree, &field, RelightControl::None, 1).expect("tree2");
+    let scene2 = staged2.finish(&tree, None).expect("finish2");
+    vol.update_scene_incremental(&gpu, &scene2.flatten(), &report2.voxel_boxes()).expect("inc2");
+    let settled2_bytes = filled(&gpu, &mut vol, eye, &solid_for_field(&field));
+    let start2_display = vol.read_display_level(&gpu, 0).expect("display after second begin_fade");
+    assert_eq!(
+        start2_display, mid_bytes,
+        "double-edit begin_fade must preserve active mid-fade blend instead of popping to previous target"
+    );
 
-    // 2. Chunk streaming via Renderer / AutoLightVolume updates minimal dirty region + Data 0 B.
+    // Natural step_fade completion (`dt_s >= duration_s`) settles bit-identically and releases fade VRAM.
+    {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let done_alpha = vol.step_fade(&gpu, &mut encoder, DEFAULT_RELIGHT_FADE_SECS + 0.05);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.wait_idle().expect("idle");
+        assert!((done_alpha - 1.0).abs() < 1e-6);
+    }
+    assert!(!vol.relight_fade().is_active());
+    assert_eq!(vol.vram_bytes(), base_vram, "settled fade must release temporary fade VRAM");
+    let final_display = vol.read_display_level(&gpu, 0).expect("settled display");
+    assert_eq!(final_display, settled2_bytes[0]);
+
+    // Disabling fade mid-flight settles `fetch_group` back to `&self.views` immediately.
+    {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        vol.begin_fade(&gpu, &mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.wait_idle().expect("idle");
+    }
+    assert!(vol.vram_bytes() > base_vram);
+    vol.set_relight_fade(&gpu, RelightFade::disabled());
+    assert!(!vol.relight_fade().is_active());
+    assert_eq!(vol.vram_bytes(), base_vram);
+    assert_eq!(vol.read_display_level(&gpu, 0).expect("disabled display"), settled2_bytes[0]);
+    vol.set_relight_fade(&gpu, RelightFade::default());
+
+    // 2. Chunk streaming via Renderer / AutoLightVolume updates minimal dirty region + Data/Off/GlowOnly 0 B.
     let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
     stone.glow = None;
     let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
@@ -553,16 +616,32 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         wf.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
     }
     renderer.draw(&gpu, &target, mk_frame(&scene, &view, &wf)).expect("interactive stream draw");
+    let pending_after_stream = renderer.pending_light_volume_cells();
+    let total_cells = LEVELS as u64 * (SIDE * SIDE * SIDE) as u64;
     assert!(renderer.has_pending_light_volume());
+    assert!(
+        pending_after_stream > 0 && pending_after_stream < total_cells,
+        "chunk streaming must dirty strictly fewer cells ({pending_after_stream}) than full clipmap ({total_cells})"
+    );
     renderer.draw_complete(&gpu, &target, mk_frame(&scene, &view, &wf)).expect("complete after stream");
     assert!(!renderer.has_pending_light_volume());
+    assert_eq!(renderer.pending_light_volume_cells(), 0);
 
-    let mut data_view =
-        cav_sim::ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    data_view.look = Some(LookSpec::data());
-    renderer.draw_complete(&gpu, &target, mk_frame(&scene, &data_view, &wf)).expect("data draw");
-    assert_eq!(renderer.emissive_light_vram_bytes(), 0);
-    assert!(renderer.world_counts().1.iter().all(|n| !n.contains("emitter")));
+    for (label, look) in [
+        ("Data", LookSpec::data()),
+        ("Off", LookSpec { emissive_quality: Some(EmissiveQuality::Off), emitter_light: true, ..LookSpec::data() }),
+        (
+            "GlowOnly",
+            LookSpec { emissive_quality: Some(EmissiveQuality::GlowOnly), emitter_light: true, ..LookSpec::data() },
+        ),
+    ] {
+        let mut alt_view =
+            cav_sim::ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+        alt_view.look = Some(look);
+        renderer.draw_complete(&gpu, &target, mk_frame(&scene, &alt_view, &wf)).expect("non-volume draw");
+        assert_eq!(renderer.emissive_light_vram_bytes(), 0, "{label} must allocate 0 B light-volume VRAM");
+        assert!(renderer.world_counts().1.iter().all(|n| !n.contains("emitter")));
+    }
 }
 
 fn mk_frame<'a>(
