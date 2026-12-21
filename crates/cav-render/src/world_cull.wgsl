@@ -311,13 +311,14 @@ fn scan_category(
     vis_base: u32,
     cat: u32,
     phase2: bool,
+    skip_all: bool,
 ) -> vec3<u32> {
     var total_clusters = 0u;
     var total_draws = 0u;
     var total_extra = 0u;
     for (var base = range_start; base < range_end; base = base + 256u) {
         let idx = base + lid;
-        let is_active = idx < range_end;
+        let is_active = !skip_all && (idx < range_end);
         var raw = 0u;
         if is_active {
             raw = draw_clusters[idx];
@@ -435,11 +436,11 @@ fn cs_scan_draws(@builtin(local_invocation_id) local_id: vec3<u32>) {
     let chunk_end = cull.counts.y;
     let quad_end = cull.counts.z;
 
-    let res_chunk = scan_category(lid, 0u, chunk_end, 0u, 0u, false);
+    let res_chunk = scan_category(lid, 0u, chunk_end, 0u, 0u, false, false);
     let vis_brick_base = res_chunk.x;
-    let res_brick = scan_category(lid, chunk_end, quad_end, vis_brick_base, 1u, false);
+    let res_brick = scan_category(lid, chunk_end, quad_end, vis_brick_base, 1u, false, false);
     let vis_surf_base = vis_brick_base + res_brick.x;
-    let res_surf = scan_category(lid, quad_end, total_draws, vis_surf_base, 2u, false);
+    let res_surf = scan_category(lid, quad_end, total_draws, vis_surf_base, 2u, false, false);
 
     if lid == 0u {
         write_scan_outputs(res_chunk, res_brick, res_surf, vis_brick_base, vis_surf_base, false);
@@ -449,21 +450,19 @@ fn cs_scan_draws(@builtin(local_invocation_id) local_id: vec3<u32>) {
 @compute @workgroup_size(256)
 fn cs_scan_draws_phase2(@builtin(local_invocation_id) local_id: vec3<u32>) {
     let lid = local_id.x;
-    if compact_indirect[25] == 0u {
-        if lid == 0u {
-            write_scan_outputs(vec3<u32>(0u), vec3<u32>(0u), vec3<u32>(0u), 0u, 0u, true);
-        }
-        return;
-    }
+    // Reading a `read_write` storage buffer is non-uniform under WGSL uniformity analysis, so we
+    // must NOT early-return before `scan_category` calls `workgroupBarrier()`. Instead, keep
+    // control flow uniform across the workgroup and mask active lanes via `skip_all`.
+    let skip_all = compact_indirect[25] == 0u;
     let total_draws = cull.counts.x;
     let chunk_end = cull.counts.y;
     let quad_end = cull.counts.z;
 
-    let res_chunk = scan_category(lid, 0u, chunk_end, 0u, 0u, true);
+    let res_chunk = scan_category(lid, 0u, chunk_end, 0u, 0u, true, skip_all);
     let vis_brick_base = res_chunk.x;
-    let res_brick = scan_category(lid, chunk_end, quad_end, vis_brick_base, 1u, true);
+    let res_brick = scan_category(lid, chunk_end, quad_end, vis_brick_base, 1u, true, skip_all);
     let vis_surf_base = vis_brick_base + res_brick.x;
-    let res_surf = scan_category(lid, quad_end, total_draws, vis_surf_base, 2u, true);
+    let res_surf = scan_category(lid, quad_end, total_draws, vis_surf_base, 2u, true, skip_all);
 
     if lid == 0u {
         write_scan_outputs(res_chunk, res_brick, res_surf, vis_brick_base, vis_surf_base, true);
