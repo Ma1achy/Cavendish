@@ -659,3 +659,76 @@ fn clipmap_invalidate_box_only_marks_overlapping_cells_pending_disjointly() {
     }
     assert_eq!(planned, exact);
 }
+
+#[test]
+fn relight_fade_smooth_window_settles_to_exact_identity_and_disabled_is_immediate() {
+    let mut fade = RelightFade::default();
+    assert!((fade.duration_s() - DEFAULT_RELIGHT_FADE_SECS).abs() < 1e-12);
+    assert!(!fade.is_active());
+    assert_eq!(fade.alpha(), 1.0);
+
+    fade.trigger();
+    assert!(fade.is_active());
+    assert_eq!(fade.alpha(), 0.0);
+    let prev = [10.0f32, 2.0, 0.0];
+    let curr = [0.0f32, 6.0, 4.0];
+    assert_eq!(fade.blend(prev, curr), prev);
+
+    let mid = fade.advance(DEFAULT_RELIGHT_FADE_SECS * 0.5);
+    assert!(fade.is_active());
+    assert!((mid - 0.5).abs() < 1e-6);
+    assert_eq!(fade.blend(prev, curr), [5.0, 4.0, 2.0]);
+
+    let done = fade.advance(DEFAULT_RELIGHT_FADE_SECS);
+    assert!(!fade.is_active());
+    assert_eq!(done, 1.0);
+    assert_eq!(fade.blend(prev, curr), curr);
+
+    // Immediate settle bypasses fade (e.g. `complete = true`).
+    fade.trigger();
+    assert!(fade.is_active());
+    fade.settle();
+    assert!(!fade.is_active());
+    assert_eq!(fade.alpha(), 1.0);
+
+    // Disabled fade stays at alpha == 1.0.
+    let mut off = RelightFade::disabled();
+    off.trigger();
+    assert!(!off.is_active());
+    assert_eq!(off.alpha(), 1.0);
+}
+
+#[test]
+fn clipmap_incremental_voxel_dirty_bounded_by_r_cut_and_shift_aware() {
+    let mut clip = Clipmap::new(PITCH);
+    clip.set_outer_shift(3); // 2 << 3 = 16 voxels/cell at level 2 (4.0 m)
+    let eye = [0.0, 0.0, 0.0];
+    while !clip.plan(eye, 1 << 20).is_empty() {}
+    assert_eq!((0..LEVELS).map(|k| clip.pending(k)).sum::<u64>(), 0);
+
+    // Local 9 m radius (~36 voxels around [0, 0, 0]) dirties only a small fraction of level 2
+    // and honours the raised outer_shift (16 voxels/cell).
+    let local = ([-36, -36, -36], [37, 37, 37]);
+    clip.invalidate_voxel_boxes(&[local]);
+    let p0 = clip.pending(0);
+    let p1 = clip.pending(1);
+    let p2 = clip.pending(2);
+    let level_cells = (SIDE * SIDE * SIDE) as u64;
+    assert!(p0 > 0 && p1 > 0 && p2 > 0);
+    assert!(p2 < level_cells / 4, "level 2 dirty cells ({p2}) must be < 25% of {level_cells}");
+    // Exact cell span at level 2 (`cell_voxels = 16`): -36 -> -3, 37 -> +3 => 6^3 = 216 cells.
+    assert_eq!(p2, 216, "shift-aware level-2 invalidation must mark exact 6x6x6 cells");
+
+    // Draining and applying a far box outside level 2's resident [-32..32) cells leaves 0 pending.
+    while !clip.plan(eye, 1 << 20).is_empty() {}
+    let far = ([600, 600, 600], [640, 640, 640]);
+    clip.invalidate_voxel_boxes(&[far]);
+    assert_eq!((0..LEVELS).map(|k| clip.pending(k)).sum::<u64>(), 0);
+}
+
+#[test]
+fn light_fade_wgsl_is_valid_wgsl() {
+    validate(fade_source()).expect("light_fade.wgsl");
+    let broken = fade_source().replace("textureLoad(prev_tex", "textureLoad(missing_tex");
+    assert!(validate(&broken).is_err(), "control: invalid texture identifier must fail");
+}
