@@ -223,8 +223,20 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
 
         if is_swap {
             swap_count += 1;
-            let sways_prev: Vec<NodeKey> = prev_drawn.iter().copied().filter(|(_, k)| k.z >= 0).collect();
-            let sways_next: Vec<NodeKey> = drawn.iter().copied().filter(|(_, k)| k.z >= 0).collect();
+            let covers_target = |&(lvl, k): &NodeKey| -> bool {
+                let side = world.grid.chunk_side() * f64::from(1u32 << u32::from(lvl));
+                let lo_x = world.grid.origin.x + (k.x as f64) * side;
+                let lo_y = world.grid.origin.y + (k.y as f64) * side;
+                let lo_z = world.grid.origin.z + (k.z as f64) * side;
+                target_pt.x >= lo_x
+                    && target_pt.x <= lo_x + side
+                    && target_pt.y >= lo_y
+                    && target_pt.y <= lo_y + side
+                    && target_pt.z >= lo_z
+                    && target_pt.z <= lo_z + side
+            };
+            let sways_prev: Vec<NodeKey> = prev_drawn.iter().copied().filter(covers_target).collect();
+            let sways_next: Vec<NodeKey> = drawn.iter().copied().filter(covers_target).collect();
             if sways_prev != sways_next {
                 sway_swap_snapshot = Some((prev_drawn.clone(), drawn.clone(), eye, t_s));
             }
