@@ -393,6 +393,7 @@
   title: "S7's record: the demo, the tiers, the validation report against S29's tag, ARCHITECTURE, the recipes (new a-contact-body.md; a-body-or-a-motion.md and a-material.md updated), PROGRESS"
 - id: TASK-S8-01
   milestone: S8
+  status: done
   title: Uniform GPU fluid on the world volume
 - id: TASK-S8-02
   milestone: S8
