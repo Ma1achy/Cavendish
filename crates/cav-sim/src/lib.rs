@@ -42,6 +42,7 @@ pub mod dev;
 pub mod dynamics;
 pub mod events;
 pub mod exact;
+pub mod fluid_vis;
 pub mod folders;
 pub mod import;
 pub mod json_f64;

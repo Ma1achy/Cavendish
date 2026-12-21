@@ -193,7 +193,7 @@ pub struct ProfileDiffArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DebugViewArgs {
-    /// A view of the table (`overlay.lod_cut`, `overlay.leaf_bounds`, `overlay.octree_depth`, `overlay.bands`, `overlay.cache`). Omit it to list the whole table (views, counter sets and profile commands).
+    /// A view of the table (`overlay.lod_cut`, `overlay.leaf_bounds`, `overlay.octree_depth`, `overlay.bands`, `overlay.cache`, `overlay.audio_rays`, `overlay.audio_probes`, `overlay.fluid_slice`, `overlay.fluid_volume`, `overlay.fluid_streamlines`). Omit it to list the whole table (views, counter sets and profile commands).
     pub id: Option<String>,
     /// `on` or `off` to switch the view in the pane; omit it to ask whether it is on.
     pub state: Option<String>,

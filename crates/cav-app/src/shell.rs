@@ -2639,8 +2639,15 @@ impl Shell {
         self.keys(&ctx);
         self.layout.reset_for(ui.max_rect());
         // The window's title says the scene and whether it has unsaved edits.
-        let title = self.title();
-        if title != self.title_said {
+        let name = self.engine.spec().name.as_str();
+        let suffix = if self.unsaved() { " *" } else { "" };
+        let title_current = self
+            .title_said
+            .strip_prefix("Cavendish · ")
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|n| n == name);
+        if !title_current {
+            let title = self.title();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title_said = title;
         }
@@ -2668,6 +2675,7 @@ impl Shell {
         self.advance(&ctx);
         self.sync_audio();
         self.sync_audio_overlays(surface);
+        self.sync_fluid_overlays(surface);
         if self.audio.is_active() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -2799,5 +2807,29 @@ impl Shell {
             view.overlay.audio_probes,
         );
         surface.set_audio_overlay(Some(overlay));
+    }
+
+    /// Synchronises the engine's attached fluid grid to [`PaneSurface`] when any pane requests
+    /// fluid slice, volume, or streamline rendering (`TASK-S8-06`).
+    pub fn sync_fluid_overlays(&mut self, surface: &mut dyn PaneSurface) {
+        let any_enabled = (0..self.engine.panes()).any(|p| {
+            self.engine.content(p) == cav_engine::PaneContent::Scene
+                && self.engine.view(p).overlay.fluid.any_enabled()
+        });
+        if !any_enabled {
+            surface.set_fluid_vis(0, None);
+            return;
+        }
+        match self.engine.fluid_grid() {
+            Some((rev, cav_engine::EngineFluidGrid::Grid64(g))) => {
+                surface.set_fluid_vis(rev, Some(cav_render::fluid_vis::FluidVisSource::Grid64(g.clone())));
+            }
+            Some((rev, cav_engine::EngineFluidGrid::Grid32(g))) => {
+                surface.set_fluid_vis(rev, Some(cav_render::fluid_vis::FluidVisSource::Grid32(g.clone())));
+            }
+            None => {
+                surface.set_fluid_vis(0, None);
+            }
+        }
     }
 }

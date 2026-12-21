@@ -61,6 +61,27 @@
             line: "debug show overlay.audio_probes on",
         ),
         (
+            id: "overlay.fluid_slice",
+            label: "fluid slice",
+            about: "axis-aligned 2D fluid field slice",
+            kind: View(FluidSlice),
+            line: "debug show overlay.fluid_slice on",
+        ),
+        (
+            id: "overlay.fluid_volume",
+            label: "fluid volume",
+            about: "3D Beer-Lambert fluid volume ray march (off in data look)",
+            kind: View(FluidVolume),
+            line: "debug show overlay.fluid_volume on",
+        ),
+        (
+            id: "overlay.fluid_streamlines",
+            label: "fluid streamlines",
+            about: "3D RK4 velocity streamlines seeded in the fluid domain",
+            kind: View(FluidStreamlines),
+            line: "debug show overlay.fluid_streamlines on",
+        ),
+        (
             id: "counters.cache",
             label: "cache hit rates",
             about: "region-cache hits and misses, bytes read and written, the world store's bytes",

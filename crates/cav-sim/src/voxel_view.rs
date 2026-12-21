@@ -143,7 +143,7 @@ pub struct Colouring {
 }
 
 /// What a pane draws over voxel bodies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Overlay {
     /// Each leaf's bounds, outlined in a colour for its level.
@@ -176,6 +176,9 @@ pub struct Overlay {
     /// World-snapped acoustic reverberation probes coloured by `T60` (`TASK-S31-11`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_probes: bool,
+    /// Fluid visualisation overlays: 2D slices, 3D volumetric rendering, and 3D RK4 streamlines (`TASK-S8-06`).
+    #[serde(default, skip_serializing_if = "crate::fluid_vis::FluidVisSpec::is_off_default")]
+    pub fluid: crate::fluid_vis::FluidVisSpec,
 }
 
 /// How the tree overlay fades with depth: which end is drawn faint.

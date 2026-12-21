@@ -408,9 +408,11 @@
   title: Heated cavity within 1% (de Vahl Davis)
 - id: TASK-S8-05
   milestone: S8
+  status: done
   title: Moving-ball oracle through the grid path
 - id: TASK-S8-06
   milestone: S8
+  status: done
   title: Slices, volumes and streamlines in the viewer
 - id: TASK-S9-01
   milestone: S9

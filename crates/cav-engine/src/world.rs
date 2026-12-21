@@ -158,6 +158,8 @@ pub struct Streaming {
     /// What the last refresh was asked for (the world, the cameras' snapped level boxes, the
     /// towers): a refresh asked the same again changes nothing and is skipped.
     asked: Vec<u64>,
+    /// Reusable scratch buffer for building `asked` in `refresh_with_rev` without per-frame allocs.
+    asked_scratch: Vec<u64>,
     /// Whether the bytes cap stopped the making since the last refresh (said once).
     full: bool,
     /// How many chunks and bricks have been made, and how many read from the cache.
@@ -1006,6 +1008,17 @@ impl std::fmt::Debug for Streaming {
     }
 }
 
+static NEXT_FRAME_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_frame_revision() -> u64 {
+    loop {
+        let rev = NEXT_FRAME_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if rev != 0 {
+            return rev;
+        }
+    }
+}
+
 impl Streaming {
     /// A streaming held to `caps`, each at most its constant ([`MAX_RESIDENT`],
     /// [`MAX_RESIDENT_BYTES`]): for tests that reach the caps with a small scene. The engine's
@@ -1015,6 +1028,10 @@ impl Streaming {
         let caps =
             Caps { resident: caps.resident.min(MAX_RESIDENT), bytes: caps.bytes.min(MAX_RESIDENT_BYTES) };
         Self { caps, ..Self::default() }
+    }
+
+    fn bump_frame_revision(&mut self) {
+        self.frame.revision = next_frame_revision();
     }
 
     /// The caps it holds itself to.
@@ -1037,6 +1054,7 @@ impl Streaming {
         if self.surface_min_level != clamped {
             self.surface_min_level = clamped;
             self.frame.surface_min_level = clamped.0;
+            self.bump_frame_revision();
             self.maker = None;
             self.asked.clear();
             self.full = false;
@@ -1150,6 +1168,12 @@ impl Streaming {
     #[must_use]
     pub fn cut_handover(&self, pane: usize) -> Option<cav_sim::world::lod_view::CutHandover> {
         self.cuts.handover_frame(pane)
+    }
+
+    /// Stamp identifying `pane`'s current `cut_list` / `cut_handover` payload, or `None` when none.
+    #[must_use]
+    pub fn cut_stamp(&self, pane: usize) -> Option<(u64, u64, usize)> {
+        self.cuts.cut_stamp(pane)
     }
 
     /// Rule switches of the cameras' cuts ([`cav_sim::world::cut::CutOptions`]).
@@ -1308,6 +1332,7 @@ impl Streaming {
                 cuts,
                 ..Self::default()
             };
+            self.frame.revision = next_frame_revision();
             return;
         };
         let hash = match (spec_rev, self.cached_world_hash) {
@@ -1318,7 +1343,9 @@ impl Streaming {
                 h
             }
         };
+        let mut world_reset = false;
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
+            world_reset = true;
             self.maker.take();
             let cache = self.cache.take();
             let cuts = preserved_cuts();
@@ -1334,6 +1361,7 @@ impl Streaming {
                 cached_world_hash: self.cached_world_hash,
                 ..Self::default()
             };
+            self.frame.revision = next_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
             self.world = Some((hash, built));
@@ -1345,6 +1373,7 @@ impl Streaming {
                 grid: Some(world.grid),
                 world: hash,
                 surface_min_level: self.surface_min_level.0,
+                revision: next_frame_revision(),
                 ..WorldFrame::default()
             };
             return;
@@ -1387,7 +1416,9 @@ impl Streaming {
                 ^ ((k.y as u64 & 0xf_ffff) << 16)
                 ^ (k.z as u64 & 0xffff)
         };
-        let mut asked = vec![hash, n as u64, u64::from(count), u64::from(self.use_cut)];
+        let mut asked = std::mem::take(&mut self.asked_scratch);
+        asked.clear();
+        asked.extend([hash, n as u64, u64::from(count), u64::from(self.use_cut)]);
         for centre in &centres {
             for level in levels(&grid, *centre, n, count) {
                 asked.extend(level.lo.iter().map(|v| *v as u64));
@@ -1413,10 +1444,12 @@ impl Streaming {
             }
         }
         if !cut_changed && asked == self.asked {
+            self.asked_scratch = asked;
             return;
         }
         cav_prof::span!(L1, "stream.refresh");
-        self.asked = asked;
+        std::mem::swap(&mut self.asked, &mut asked);
+        self.asked_scratch = asked;
         let mut non_cut: BTreeMap<Want, f64> = BTreeMap::new();
         let mut want = |what: Want, distance: f64| {
             let entry = non_cut.entry(what).or_insert(distance);
@@ -1474,14 +1507,30 @@ impl Streaming {
 
         self.full = false;
         self.frame.grid = Some(grid);
-        self.frame.colours.clone_from(&world.colours);
-        self.frame.glow.clone_from(&world.glow);
-        self.frame.colour_rules.clone_from(&world.colour_rules);
+        let mut content_changed = world_reset || self.frame.revision == 0 || self.frame.world != hash;
+        if self.frame.colours != world.colours {
+            self.frame.colours.clone_from(&world.colours);
+            content_changed = true;
+        }
+        if self.frame.glow != world.glow {
+            self.frame.glow.clone_from(&world.glow);
+            content_changed = true;
+        }
+        if self.frame.colour_rules != world.colour_rules {
+            self.frame.colour_rules.clone_from(&world.colour_rules);
+            content_changed = true;
+        }
+        if self.frame.surface_min_level != self.surface_min_level.0 {
+            content_changed = true;
+        }
         self.frame.ring = n;
         self.frame.levels = count;
         self.frame.surface_min_level = self.surface_min_level.0;
         self.frame.extent = Some(extent);
         self.frame.world = hash;
+        if content_changed {
+            self.bump_frame_revision();
+        }
 
         if self.use_cut {
             self.sync_cut_wants(&world, true, false, true);
@@ -1519,10 +1568,12 @@ impl Streaming {
     /// Drops resident chunks and bricks not in `keep`, updating [`Self::bytes`].
     fn retain_resident(&mut self, keep: &HashSet<Want>) {
         let mut freed = 0usize;
+        let mut removed = false;
         self.frame.chunks.retain(|key, cells| {
             let stays = keep.contains(&(0, *key));
             if !stays {
                 freed += cells.bytes();
+                removed = true;
             }
             stays
         });
@@ -1530,6 +1581,7 @@ impl Streaming {
             let stays = keep.contains(want);
             if !stays {
                 freed += brick.bytes();
+                removed = true;
             }
             stays
         });
@@ -1537,10 +1589,14 @@ impl Streaming {
             let stays = keep.contains(want);
             if !stays {
                 freed += size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + surface.heap_bytes();
+                removed = true;
             }
             stays
         });
         self.bytes -= freed.min(self.bytes);
+        if removed {
+            self.bump_frame_revision();
+        }
     }
 
     fn needs_sync_cut_wants(&self, check_gpu: bool, keep_settled_ancestors: bool) -> bool {
@@ -1928,6 +1984,7 @@ impl Streaming {
                     Some(brick) if self.fits(brick.bytes()) => {
                         self.bytes += brick.bytes();
                         self.frame.bricks.insert((level, key), Arc::new(brick));
+                        self.bump_frame_revision();
                         true
                     }
                     Some(_) => false,
@@ -1949,6 +2006,7 @@ impl Streaming {
                             self.bytes += total;
                             self.frame.bricks.insert((level, key), brick);
                             self.frame.surfaces.insert((level, key), surface);
+                            self.bump_frame_revision();
                             true
                         } else {
                             false
@@ -2115,6 +2173,7 @@ impl Streaming {
             Some(cells) => {
                 self.bytes += cells.bytes();
                 self.frame.chunks.insert(want.1, cells);
+                self.bump_frame_revision();
                 true
             }
             None => {
@@ -2125,10 +2184,16 @@ impl Streaming {
     }
 
     fn forget_empty(&mut self, what: Want) {
+        let mut changed = false;
         if self.frame.empty.len() >= MAX_KNOWN_EMPTY {
+            let before = self.frame.empty.len();
             self.frame.empty.retain(|w| self.keep.contains(w));
+            changed |= self.frame.empty.len() != before;
         }
-        self.frame.empty.insert(what);
+        changed |= self.frame.empty.insert(what);
+        if changed {
+            self.bump_frame_revision();
+        }
     }
 
     fn attach_cut_sink(&mut self) {
@@ -2947,5 +3012,69 @@ pub(crate) mod tests {
         let after_toggle = s.frame().unwrap();
         assert_eq!(after_toggle.surface_min_level, 1);
         assert!(!after_toggle.surfaces.is_empty());
+    }
+
+    #[test]
+    fn streaming_bumps_frame_revision_on_content_changes_only() {
+        let spec = cut_spec();
+        let contents = [PaneContent::Scene];
+        let view_a = [view_above([5.0, 5.0, 0.0], 12.0)];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &view_a, &contents);
+        let rev_initial = s.frame().unwrap().revision;
+        assert!(rev_initial >= 1, "initial frame revision must be nonzero");
+
+        // Orbiting within the same chunk/cut changes nothing resident: revision must stay steady.
+        let mut view_orbit = view_a[0].clone();
+        view_orbit.yaw += 15.0;
+        s.refresh(&spec, &[view_orbit], &contents);
+        assert_eq!(s.frame().unwrap().revision, rev_initial, "steady camera orbit keeps revision");
+
+        // Stepping streaming to make chunks/bricks must bump revision whenever content arrives.
+        let mut prev_rev = rev_initial;
+        let mut bumped = false;
+        for _ in 0..8 {
+            let before_counts = s.frame().map(|f| (f.chunks.len(), f.bricks.len(), f.empty.len()));
+            let _ = s.step(4, 16.0);
+            let after = s.frame().unwrap();
+            let after_counts = Some((after.chunks.len(), after.bricks.len(), after.empty.len()));
+            assert!(after.revision >= prev_rev);
+            if after_counts != before_counts {
+                assert!(after.revision > prev_rev, "resident map change must bump revision");
+                bumped = true;
+            }
+            prev_rev = after.revision;
+        }
+        assert!(bumped, "streaming step must have changed resident maps at least once");
+
+        // Control: changing material density alters `WorldSpec::hash()` and bumps revision.
+        let mut altered_spec = spec.clone();
+        altered_spec.world.as_mut().unwrap().materials[0].density += 100.0;
+        s.refresh(&altered_spec, &view_a, &contents);
+        let after_world = s.frame().unwrap().revision;
+        assert!(after_world > prev_rev, "world spec change must bump revision");
+
+        // Control: changing `surface_min_level` bumps revision too.
+        s.set_surface_min_level(2);
+        let after_min_level = s.frame().unwrap().revision;
+        assert!(after_min_level > after_world, "surface_min_level change must bump revision");
+
+        // Some(A) -> None -> Some(A) transition must remain strictly monotonic (zero ABA repeat).
+        let mut no_world = altered_spec.clone();
+        no_world.world = None;
+        s.refresh(&no_world, &view_a, &contents);
+        assert!(s.frame().is_none());
+        s.refresh(&altered_spec, &view_a, &contents);
+        let after_reload = s.frame().unwrap().revision;
+        assert!(
+            after_reload > after_min_level,
+            "reload after None must advance revision past {after_min_level}"
+        );
+
+        // A brand-new Streaming instance loading the original spec gets a strictly newer revision.
+        let mut fresh = Streaming { use_cut: true, ..Streaming::default() };
+        fresh.refresh(&spec, &view_a, &contents);
+        let rev_fresh = fresh.frame().unwrap().revision;
+        assert!(rev_fresh > after_reload, "fresh Streaming instance must not reuse earlier revision");
     }
 }

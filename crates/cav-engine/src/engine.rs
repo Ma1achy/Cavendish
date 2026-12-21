@@ -223,6 +223,15 @@ impl std::fmt::Debug for Drawer {
     }
 }
 
+/// Staggered MAC fluid grid attached to [`Engine`] for viewer visualisation (`TASK-S8-06`).
+#[derive(Clone, Debug)]
+pub enum EngineFluidGrid {
+    /// Double-precision solver grid.
+    Grid64(std::sync::Arc<cav_core::fluid::FluidGridF64>),
+    /// Single-precision solver grid.
+    Grid32(std::sync::Arc<cav_core::fluid::FluidGridF32>),
+}
+
 /// How many frequencies a spectral window is answered at.
 pub const WINDOW_POINTS: usize = 1201;
 
@@ -319,6 +328,9 @@ pub struct Engine {
     rules: Option<Box<Rules>>,
     /// Whether edits and loads schedule background gravity forward/octree work.
     forward_enabled: bool,
+    /// Optional fluid grid attached for viewer slices, volumes, and streamlines (`TASK-S8-06`).
+    fluid_grid: Option<(u64, EngineFluidGrid)>,
+    fluid_rev: u64,
 }
 
 /// A scene with rules, resolved (TASK-S6-14): what the read, the drawing and the bundle see.
@@ -430,7 +442,33 @@ impl Engine {
             loads: 0,
             rules: None,
             forward_enabled: true,
+            fluid_grid: None,
+            fluid_rev: 0,
         }
+    }
+
+    /// Attaches a double-precision fluid grid for viewer slice, volume, and streamline rendering (`TASK-S8-06`).
+    pub fn set_fluid_grid_f64(&mut self, grid: std::sync::Arc<cav_core::fluid::FluidGridF64>) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_grid = Some((self.fluid_rev, EngineFluidGrid::Grid64(grid)));
+    }
+
+    /// Attaches a single-precision fluid grid for viewer slice, volume, and streamline rendering (`TASK-S8-06`).
+    pub fn set_fluid_grid_f32(&mut self, grid: std::sync::Arc<cav_core::fluid::FluidGridF32>) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_grid = Some((self.fluid_rev, EngineFluidGrid::Grid32(grid)));
+    }
+
+    /// Detaches any fluid grid from the engine (`0 B` fluid-vis GPU textures).
+    pub fn clear_fluid_grid(&mut self) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1);
+        self.fluid_grid = None;
+    }
+
+    /// Attached fluid grid and its monotonic revision (`None` when none attached).
+    #[must_use]
+    pub fn fluid_grid(&self) -> Option<(u64, &EngineFluidGrid)> {
+        self.fluid_grid.as_ref().map(|(rev, g)| (*rev, g))
     }
 
     /// Keeps the bytes of a file dropped on the window under `name` (its file name), for
@@ -1725,6 +1763,7 @@ impl Engine {
             }
             ViewCommand::Colour { pane, colour } => self.views[pane].colour = colour,
             ViewCommand::Overlay { pane, overlay } => self.views[pane].overlay = overlay,
+            ViewCommand::FluidVis { pane, fluid } => self.views[pane].overlay.fluid = fluid,
             ViewCommand::Section { pane, section } => self.views[pane].section = section,
             ViewCommand::Draw { pane, draw } => self.views[pane].body_draw = draw,
             ViewCommand::LodView { pane, ref view } => self.views[pane].lod_view = view.clone(),
@@ -2231,7 +2270,10 @@ impl Engine {
         );
         // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
-        self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));
+        self.lods.set_cuts_stamped(
+            |pane| world.cut_stamp(pane),
+            |pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)),
+        );
         // `self.lods` now holds the refreshed cut/handover; clear `cut_dirty` so a subsequent
         // `poll()` only re-refreshes cuts when `world.step` itself advances them.
         let _ = self.world.take_cut_dirty();
@@ -3529,5 +3571,67 @@ mod tests {
         assert!(engine.unsaved());
         engine.run_line("load room").unwrap();
         assert!(!engine.unsaved());
+    }
+
+    #[test]
+    fn lods_refresh_and_cut_stamp_cache_preserve_payload_across_camera_orbits() {
+        let spec = crate::world::tests::cut_spec();
+        let mut engine = Engine::new();
+        engine.apply(Command::Load(Box::new(spec))).unwrap();
+        let before = engine.frame(0).unwrap().lod.unwrap().clone();
+        assert!(before.handover.is_some(), "cut handover must be populated");
+        // Pure camera orbit within the same cut must preserve the handover & cut lists.
+        engine.apply(Command::View(ViewCommand::Orbit { pane: 0, yaw: 33.0, pitch: 22.0 })).unwrap();
+        let after_orbit = engine.frame(0).unwrap().lod.unwrap().clone();
+        assert_eq!(after_orbit.handover, before.handover);
+        assert_eq!(after_orbit.cut, before.cut);
+
+        // Non-camera command (`Select`) preserves the exact `cut_stamp` (O(1) stamp cache hit).
+        let stamp_before = engine.world.cut_stamp(0).expect("pane 0 cut stamp");
+        engine.apply(Command::Select(Some(Target::Room))).unwrap();
+        assert_eq!(engine.world.cut_stamp(0), Some(stamp_before));
+
+        // Ineligible -> eligible pane transition (`Scene -> Signal -> Scene`) must never repeat an
+        // earlier handover_stamp within the same `(live_id, known)`.
+        engine
+            .apply(Command::View(ViewCommand::Show { pane: 0, content: cav_sim::PaneContent::Signal }))
+            .unwrap();
+        assert!(engine.frame(0).unwrap().lod.is_none());
+        assert!(engine.world.cut_stamp(0).is_none());
+        engine
+            .apply(Command::View(ViewCommand::Show { pane: 0, content: cav_sim::PaneContent::Scene }))
+            .unwrap();
+        let after_reentry = engine.frame(0).unwrap().lod.unwrap();
+        assert!(after_reentry.handover.is_some());
+        let stamp_reentry = engine.world.cut_stamp(0).expect("re-eligible cut stamp");
+        assert_eq!(stamp_reentry.0, stamp_before.0);
+        assert!(stamp_reentry.1 > stamp_before.1, "re-eligible stamp must advance past {stamp_before:?}");
+
+        // Switching LodView to Tower(0) and back to Camera must invalidate & restore cleanly.
+        engine
+            .apply(Command::View(ViewCommand::LodView {
+                pane: 0,
+                view: cav_sim::world::lod_view::LodView::Tower(0),
+            }))
+            .unwrap();
+        let after_tower = engine.frame(0).unwrap().lod.unwrap();
+        assert_eq!(after_tower.view, cav_sim::world::lod_view::LodView::Tower(0));
+        engine
+            .apply(Command::View(ViewCommand::LodView {
+                pane: 0,
+                view: cav_sim::world::lod_view::LodView::Camera,
+            }))
+            .unwrap();
+        let after_cam = engine.frame(0).unwrap().lod.unwrap();
+        assert_eq!(after_cam.view, cav_sim::world::lod_view::LodView::Camera);
+        assert!(after_cam.handover.is_some());
+
+        // Switching overlay must invalidate Lods::refresh key and update overlay cleanly.
+        let mut overlay = engine.view(0).overlay;
+        overlay.world = cav_sim::world::lod_view::WorldOverlay::Level;
+        engine.apply(Command::View(ViewCommand::Overlay { pane: 0, overlay })).unwrap();
+        let after_overlay = engine.frame(0).unwrap().lod.unwrap();
+        assert_eq!(after_overlay.overlay, cav_sim::world::lod_view::WorldOverlay::Level);
+        assert!(after_overlay.handover.is_some());
     }
 }
