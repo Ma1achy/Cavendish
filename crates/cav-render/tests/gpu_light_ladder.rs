@@ -132,7 +132,7 @@ fn draw_into_target(
         world: Some(world_frame),
         lod: None,
     };
-    renderer.draw(gpu, target, frame).expect("draw into target");
+    renderer.draw_complete(gpu, target, frame).expect("draw into target");
     gpu.read_rgba8(target.texture()).expect("read target rgba8")
 }
 
