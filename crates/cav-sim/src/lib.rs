@@ -105,6 +105,7 @@ pub use noise::{NoiseModel, NoiseSpec};
 pub use orientation::Orientation;
 pub use pose::Poses;
 pub use profile::{OutlineSpec, PathCurve, Point2, ProfileSpec, SweepPath};
+pub use read::AcousticCouplingControl;
 pub use rig::{
     BendingMode, BoneSpec, ChainBeamSpec, CompiledRig, DEFAULT_BRANCH_COUNT, DEFAULT_BRANCH_MASS_KG,
     DEFAULT_BRANCH_PIECES, DEFAULT_FALLBACK_SWAY_DAMPING_RATIO, DEFAULT_FOLIAGE_MASS_KG,

@@ -192,9 +192,10 @@ pub use sonification::{
     stereo_frames_fnv1a,
 };
 pub use source::{
-    BAND_NOISE_TABLE_LEN, Directivity, EAR_BAND_CENTRES_HZ, EAR_BAND_MAX_HZ, EAR_BAND_MIN_HZ, EAR_BANDS,
-    GainLaw, Generator, INFRA_BAND_CENTRES_HZ, INFRA_BANDS, PowerNormControl, SoundSource, SourceAttachment,
-    SourceId, TonePartial, measure_octave_band_powers,
+    AcousticMediumState, BAND_NOISE_TABLE_LEN, Directivity, EAR_BAND_CENTRES_HZ, EAR_BAND_MAX_HZ,
+    EAR_BAND_MIN_HZ, EAR_BANDS, GainLaw, Generator, GradientComponent, GradientLaw, INFRA_BAND_CENTRES_HZ,
+    INFRA_BANDS, MonopoleGradient, MonopoleWave, PHYSICAL_COUPLING_CUTOFF_HZ, PowerNormControl, PressureNorm,
+    SoundSource, SoundSpeedLaw, SourceAttachment, SourceId, TonePartial, measure_octave_band_powers,
 };
 pub use source_tree::{
     AudibilityConfig, AudibilityItemInput, AudibilityReport, BandCutResult, CELL_POS_BITS, CELL_POS_UNITS,
