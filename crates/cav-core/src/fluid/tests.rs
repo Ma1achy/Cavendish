@@ -2801,6 +2801,17 @@ fn rc2_signed_contribution_conservation_linearity_and_null_checks() {
         rel_err(cab.total_phase_rad, combined.total_phase_rad)
     );
 
+    // linear_combine rejects mismatched response specs cleanly.
+    let other_spec = FluidResponseSpec::new(1, tower, instrument, Channel::Lower).unwrap();
+    let other_contrib = FluidResponseMap::build(dims, other_spec, FluidResponseControl::None)
+        .unwrap()
+        .contribute_density_anomaly(&rho_b)
+        .unwrap();
+    assert!(matches!(
+        FluidContributionMap::linear_combine(&ca, 1.0, &other_contrib, 1.0),
+        Err(FluidError::MaskMismatch(_))
+    ));
+
     // Paired failing controls on the thermal + body grid.
     let direct_g = reader.phase(tower, &fg, readout);
     for bad_ctrl in [
@@ -2946,6 +2957,21 @@ fn rc3_temporal_response_tensor_and_spatial_summaries() {
     .evaluate_series(&series)
     .unwrap();
     assert!(rel_err(bad_t.total_phase_rad, direct) > 1.9);
+
+    // 5. Timing mismatches (t_start or frame_dt) and NaN cell protection in summaries.
+    let shifted_start =
+        FluidFrameSeries::new(dims, t_start.add_exact(0.05), frame_dt, series.frames_delta_rho.clone())
+            .unwrap();
+    assert!(matches!(t_map.evaluate_series(&shifted_start), Err(FluidError::MaskMismatch(_))));
+    let shifted_dt =
+        FluidFrameSeries::new(dims, t_start, frame_dt * 1.25, series.frames_delta_rho.clone()).unwrap();
+    assert!(matches!(t_map.evaluate_series(&shifted_dt), Err(FluidError::MaskMismatch(_))));
+
+    let mut nan_contrib = contrib_map.clone();
+    nan_contrib.cell_phase_rad[0] = f64::NAN;
+    let nan_summary = nan_contrib.summary(5);
+    assert!(nan_summary.top_cells.iter().all(|c| c.phase_rad.is_finite()));
+    assert!(nan_summary.top_cells_abs_fraction.is_finite());
 }
 
 cav_validate::case! {

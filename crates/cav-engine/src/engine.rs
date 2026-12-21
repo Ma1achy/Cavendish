@@ -3735,6 +3735,12 @@ mod tests {
         let contrib = engine.fluid_contribution_map(0).unwrap();
         assert!(contrib.total_phase_rad.abs() > 0.0);
 
+        // Moving tower 0 bumps spec_rev, invalidates the cache, and updates weights.
+        engine.run_line("set array.towers[0].position[0] 6.5").unwrap();
+        let r0_moved = engine.fluid_response_map(0).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&r0, &r0_moved), "moving tower must invalidate response cache");
+        assert!((r0_moved.spec.tower.x - 6.5).abs() < 1e-12);
+
         // Out-of-range tower fails cleanly.
         assert!(engine.fluid_response_map(99).is_err());
 

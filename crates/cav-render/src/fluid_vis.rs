@@ -5,7 +5,7 @@
 //! read via `textureLoad` in `fluid_vis.wgsl` (core WebGPU compatible), and drop to `0 B` VRAM
 //! when fluid overlays are disabled.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -286,7 +286,7 @@ struct FluidSlotGpu {
     bind_group: wgpu::BindGroup,
     dims: [u32; 3],
     source_rev: u64,
-    response_rev: u64,
+    response_key: (usize, u64),
     field: FluidVisField,
     control: FluidVisControl,
     auto_range: [f32; 2],
@@ -299,7 +299,7 @@ impl FluidSlotGpu {
         label: &str,
         vol: &FluidVolumeData,
         source_rev: u64,
-        response_rev: u64,
+        response_key: (usize, u64),
         control: FluidVisControl,
     ) -> Self {
         let dims = [vol.dims.nx.max(1) as u32, vol.dims.ny.max(1) as u32, vol.dims.nz.max(1) as u32];
@@ -361,7 +361,7 @@ impl FluidSlotGpu {
             bind_group,
             dims,
             source_rev,
-            response_rev,
+            response_key,
             field: vol.field,
             control,
             auto_range: vol.auto_range,
@@ -375,13 +375,14 @@ impl FluidSlotGpu {
         layout: &wgpu::BindGroupLayout,
         label: &str,
         src: (&FluidVisSource, u64),
-        resp: (Option<&FluidResponseMap>, u64),
+        resp: (Option<&FluidResponseMap>, usize, u64),
         field: FluidVisField,
         control: FluidVisControl,
     ) {
         let (source, source_rev) = src;
-        let (response, response_rev) = resp;
-        let resp_matches = !field.needs_response() || self.response_rev == response_rev;
+        let (response, resp_tower, response_rev) = resp;
+        let next_key = (resp_tower, response_rev);
+        let resp_matches = !field.needs_response() || self.response_key == next_key;
         if self.source_rev == source_rev && resp_matches && self.field == field && self.control == control {
             return;
         }
@@ -389,12 +390,12 @@ impl FluidSlotGpu {
         let wanted = [d.nx.max(1) as u32, d.ny.max(1) as u32, d.nz.max(1) as u32];
         let vol = source.extract_volume_data_with_response(field, response, None, control);
         if self.dims != wanted {
-            *self = Self::upload(gpu, layout, label, &vol, source_rev, response_rev, control);
+            *self = Self::upload(gpu, layout, label, &vol, source_rev, next_key, control);
             return;
         }
         write_volume_textures(gpu, &self.field_tex, &self.mask_tex, &vol, wanted);
         self.source_rev = source_rev;
-        self.response_rev = response_rev;
+        self.response_key = next_key;
         self.field = vol.field;
         self.control = control;
         self.auto_range = vol.auto_range;
@@ -580,12 +581,12 @@ impl FluidVisGpu {
         camera: &Camera,
         pane_size: [u32; 2],
         src: (&FluidVisSource, u64),
-        resp: (Option<&FluidResponseMap>, u64),
+        resp: (Option<&FluidResponseMap>, usize, u64),
         spec: &FluidVisSpec,
         control: FluidVisControl,
     ) -> u64 {
         let (source, source_rev) = src;
-        let (response, response_rev) = resp;
+        let (response, resp_tower, response_rev) = resp;
         let field = spec.slice.field.to_core();
         let slot = match &mut self.slice_slot {
             Some(s) => {
@@ -594,7 +595,7 @@ impl FluidVisGpu {
                     &self.grid_layout,
                     "slice",
                     (source, source_rev),
-                    (response, response_rev),
+                    (response, resp_tower, response_rev),
                     field,
                     control,
                 );
@@ -608,7 +609,7 @@ impl FluidVisGpu {
                     "slice",
                     &vol,
                     source_rev,
-                    response_rev,
+                    (resp_tower, response_rev),
                     control,
                 );
                 self.slice_slot = Some(s);
@@ -669,12 +670,12 @@ impl FluidVisGpu {
         hdr_samples: Option<u32>,
         source: &FluidVisSource,
         source_rev: u64,
-        response: Option<&FluidResponseMap>,
-        response_rev: u64,
+        resp: (Option<&FluidResponseMap>, usize, u64),
         spec: &FluidVisSpec,
         control: FluidVisControl,
         timing: &mut FrameTiming<'_>,
     ) -> (u64, u64, u64) {
+        let (response, resp_tower, response_rev) = resp;
         let field = spec.volume.field.to_core();
         let slot = match &mut self.volume_slot {
             Some(s) => {
@@ -683,7 +684,7 @@ impl FluidVisGpu {
                     &self.grid_layout,
                     "volume",
                     (source, source_rev),
-                    (response, response_rev),
+                    (response, resp_tower, response_rev),
                     field,
                     control,
                 );
@@ -697,7 +698,7 @@ impl FluidVisGpu {
                     "volume",
                     &vol,
                     source_rev,
-                    response_rev,
+                    (resp_tower, response_rev),
                     control,
                 );
                 self.volume_slot = Some(s);
@@ -772,8 +773,9 @@ impl FluidVisGpu {
 pub(crate) struct FluidVisState {
     pub(crate) source: Option<FluidVisSource>,
     pub(crate) source_rev: u64,
-    pub(crate) response: Option<Arc<FluidResponseMap>>,
-    pub(crate) response_rev: u64,
+    pub(crate) responses: BTreeMap<usize, (u64, Arc<FluidResponseMap>)>,
+    pub(crate) response_rev_counter: u64,
+    pub(crate) response_single_default: bool,
     pub(crate) control: FluidVisControl,
     streamline_cache: Option<(StreamlineCacheKey, Vec<CachedSegment>)>,
     active_slice_targets: BTreeSet<u64>,
@@ -786,14 +788,32 @@ impl Default for FluidVisState {
         Self {
             source: None,
             source_rev: 0,
-            response: None,
-            response_rev: 0,
+            responses: BTreeMap::new(),
+            response_rev_counter: 0,
+            response_single_default: false,
             control: FluidVisControl::None,
             streamline_cache: None,
             active_slice_targets: BTreeSet::new(),
             active_volume_targets: BTreeSet::new(),
             gpu: None,
         }
+    }
+}
+
+fn lookup_response(
+    responses: &BTreeMap<usize, (u64, Arc<FluidResponseMap>)>,
+    single_default: bool,
+    tower: usize,
+) -> (Option<&FluidResponseMap>, usize, u64) {
+    if let Some((rev, map)) = responses.get(&tower) {
+        (Some(map.as_ref()), tower, *rev)
+    } else if single_default
+        && responses.len() == 1
+        && let Some((&t, (rev, map))) = responses.iter().next()
+    {
+        (Some(map.as_ref()), t, *rev)
+    } else {
+        (None, tower, 0)
     }
 }
 
@@ -810,8 +830,40 @@ impl FluidVisState {
     }
 
     pub(crate) fn set_response(&mut self, response: Option<Arc<FluidResponseMap>>) {
-        self.response = response;
-        self.response_rev = self.response_rev.wrapping_add(1).max(1);
+        self.responses.clear();
+        if let Some(map) = response {
+            self.response_rev_counter = self.response_rev_counter.wrapping_add(1).max(1);
+            self.responses.insert(map.spec.tower_index, (self.response_rev_counter, map));
+            self.response_single_default = true;
+        } else {
+            self.response_single_default = false;
+        }
+    }
+
+    pub(crate) fn set_response_for_tower(&mut self, tower: usize, response: Option<Arc<FluidResponseMap>>) {
+        self.response_single_default = false;
+        if let Some(map) = response {
+            self.response_rev_counter = self.response_rev_counter.wrapping_add(1).max(1);
+            self.responses.insert(tower, (self.response_rev_counter, map));
+        } else {
+            self.responses.remove(&tower);
+        }
+    }
+
+    pub(crate) fn set_responses(&mut self, responses: BTreeMap<usize, Arc<FluidResponseMap>>) {
+        self.response_single_default = false;
+        let mut next = BTreeMap::new();
+        for (tower, map) in responses {
+            if let Some((old_rev, old_map)) = self.responses.get(&tower)
+                && Arc::ptr_eq(old_map, &map)
+            {
+                next.insert(tower, (*old_rev, map));
+            } else {
+                self.response_rev_counter = self.response_rev_counter.wrapping_add(1).max(1);
+                next.insert(tower, (self.response_rev_counter, map));
+            }
+        }
+        self.responses = next;
     }
 
     pub(crate) fn bytes_live(&self) -> u64 {
@@ -862,15 +914,8 @@ impl FluidVisState {
             return 0;
         };
         let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
-        fg.prepare_slice(
-            gpu,
-            camera,
-            pane_size,
-            (source, self.source_rev),
-            (self.response.as_deref(), self.response_rev),
-            spec,
-            self.control,
-        )
+        let resp = lookup_response(&self.responses, self.response_single_default, spec.tower);
+        fg.prepare_slice(gpu, camera, pane_size, (source, self.source_rev), resp, spec, self.control)
     }
 
     pub(crate) fn update_target_activity(&mut self, target_id: u64, slice_on: bool, volume_on: bool) {
@@ -946,6 +991,7 @@ impl FluidVisState {
             return (0, 0, 0);
         };
         let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
+        let resp = lookup_response(&self.responses, self.response_single_default, spec.tower);
         fg.encode_volume(
             gpu,
             encoder,
@@ -957,8 +1003,7 @@ impl FluidVisState {
             hdr_samples,
             source,
             self.source_rev,
-            self.response.as_deref(),
-            self.response_rev,
+            resp,
             spec,
             self.control,
             timing,
@@ -1215,5 +1260,51 @@ mod tests {
         st.update_target_activity(1, false, false);
         assert!(st.active_slice_targets.is_empty());
         assert!(st.active_volume_targets.is_empty());
+
+        // Per-tower response map lookup routes distinct towers accurately without aliasing.
+        let dims = FluidDims::new(2, 2, 2, 0.5, Vec3::new(-0.5, -0.5, 0.0)).unwrap();
+        let r0 = Arc::new(
+            FluidResponseMap::build(
+                dims,
+                cav_core::fluid::FluidResponseSpec::new(
+                    0,
+                    Vec3::new(2.0, 0.0, 0.0),
+                    cav_core::forward::Instrument::aion10(),
+                    cav_core::forward::Channel::Gradiometer,
+                )
+                .unwrap(),
+                cav_core::fluid::FluidResponseControl::None,
+            )
+            .unwrap(),
+        );
+        let r1 = Arc::new(
+            FluidResponseMap::build(
+                dims,
+                cav_core::fluid::FluidResponseSpec::new(
+                    1,
+                    Vec3::new(-2.0, 0.0, 0.0),
+                    cav_core::forward::Instrument::aion10(),
+                    cav_core::forward::Channel::Gradiometer,
+                )
+                .unwrap(),
+                cav_core::fluid::FluidResponseControl::None,
+            )
+            .unwrap(),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(0, Arc::clone(&r0));
+        map.insert(1, Arc::clone(&r1));
+        st.set_responses(map);
+        let (got0, t0, rev0) = lookup_response(&st.responses, st.response_single_default, 0);
+        let (got1, t1, rev1) = lookup_response(&st.responses, st.response_single_default, 1);
+        let (got2, t2, rev2) = lookup_response(&st.responses, st.response_single_default, 2);
+        assert_eq!(t0, 0);
+        assert_eq!(t1, 1);
+        assert_eq!(t2, 2);
+        assert_ne!(rev0, rev1);
+        assert_eq!(rev2, 0);
+        assert!(got0.is_some() && (got0.unwrap().spec.tower.x - 2.0).abs() < 1e-12);
+        assert!(got1.is_some() && (got1.unwrap().spec.tower.x + 2.0).abs() < 1e-12);
+        assert!(got2.is_none(), "missing tower must not alias another tower in multi-tower mode");
     }
 }

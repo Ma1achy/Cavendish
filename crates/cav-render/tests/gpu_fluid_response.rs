@@ -54,66 +54,92 @@ fn non_data_flat_look() -> LookSpec {
 #[test]
 fn gpu_fluid_response_dot_product_matches_cpu_and_ledger() {
     let gpu = Gpu::new().expect("GPU adapter");
-    let dims = FluidDims::new(16, 16, 16, 0.25, Vec3::new(-2.0, -2.0, 0.0)).expect("dims");
     let tower = Vec3::new(2.1, 0.0, 0.0);
-    let spec = FluidResponseSpec::new(0, tower, Instrument::aion10(), Channel::Gradiometer).expect("spec");
-    let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).expect("resp");
 
-    let mask = SolidMask::sealed_box(dims);
-    let mut grid = FluidGridF64::new(dims, FluidParams::default(), mask).expect("grid");
-    grid.add_thermal_blob(Vec3::new(-0.3, 0.2, 1.2), 0.7, 6.0);
-    grid.add_thermal_blob(Vec3::new(0.4, -0.4, 2.0), 0.5, -2.5);
+    // Pre-register RC4 specifies 16^3 and 32^3, plus an odd-sized 13^3 grid (2197 cells,
+    // partial tail workgroup < 256) to verify tail-padding and partial sums across all sizes.
+    for (n, h, origin, readback_cells) in [
+        (16usize, 0.25_f64, Vec3::new(-2.0, -2.0, 0.0), true),
+        (32usize, 0.125_f64, Vec3::new(-2.0, -2.0, 0.0), true),
+        (13usize, 0.3_f64, Vec3::new(-1.95, -1.95, 0.0), true),
+    ] {
+        let dims = FluidDims::new(n, n, n, h, origin).expect("dims");
+        let spec =
+            FluidResponseSpec::new(0, tower, Instrument::aion10(), Channel::Gradiometer).expect("spec");
+        let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).expect("resp");
 
-    let h3 = dims.h * dims.h * dims.h;
-    let masses_f64: Vec<f64> = grid
-        .theta
-        .iter()
-        .zip(grid.mask.vol_frac.iter())
-        .map(|(&th, &vf)| -grid.params.rho0 * grid.params.beta * th * vf * h3)
-        .collect();
-    let masses_f32: Vec<f32> = masses_f64.iter().map(|&m| m as f32).collect();
+        let mask = SolidMask::sealed_box(dims);
+        let mut grid = FluidGridF64::new(dims, FluidParams::default(), mask).expect("grid");
+        grid.add_thermal_blob(Vec3::new(-0.3, 0.2, 1.2), 0.7, 6.0);
+        grid.add_thermal_blob(Vec3::new(0.4, -0.4, 2.0), 0.5, -2.5);
 
-    let cpu_f64 = resp.dot_mass(&masses_f64).expect("cpu f64 dot");
-    let cpu_f32 = resp.dot_mass_f32(&masses_f32).expect("cpu f32 dot");
-    let cpu_contrib = resp.contribute_mac_grid(&grid, None).expect("cpu contrib");
+        let h3 = dims.h * dims.h * dims.h;
+        let masses_f64: Vec<f64> = grid
+            .theta
+            .iter()
+            .zip(grid.mask.vol_frac.iter())
+            .map(|(&th, &vf)| -grid.params.rho0 * grid.params.beta * th * vf * h3)
+            .collect();
+        let masses_f32: Vec<f32> = masses_f64.iter().map(|&m| m as f32).collect();
 
-    let gpu_resp = FluidResponseGpu::new(&gpu, &resp).expect("gpu resp");
-    let eval =
-        gpu_resp.evaluate_masses(&gpu, &masses_f32, FluidResponseControl::None, true).expect("gpu eval");
+        let cpu_f64 = resp.dot_mass(&masses_f64).expect("cpu f64 dot");
+        let cpu_f32 = resp.dot_mass_f32(&masses_f32).expect("cpu f32 dot");
+        let cpu_contrib = resp.contribute_mac_grid(&grid, None).expect("cpu contrib");
 
-    let rel_vs_f32 = (eval.total_phase_rad - cpu_f32).abs() / cpu_f32.abs().max(1e-20);
-    let rel_vs_f64 = (f64::from(eval.total_phase_rad) - cpu_f64).abs() / cpu_f64.abs().max(1e-20);
-    assert!(rel_vs_f32 < 1.0e-5, "GPU vs CPU f32 rel={rel_vs_f32:.3e}");
-    assert!(rel_vs_f64 < 1.0e-4, "GPU vs CPU f64 rel={rel_vs_f64:.3e}");
+        let mut base_ledger = MemoryLedger::empty();
+        gpu.memory(&mut base_ledger);
+        let base_other = base_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes;
+        let base_globals = base_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes;
+        let base_readback = base_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes;
 
-    let cells = eval.cell_phase_rad.expect("cell readback");
-    let max_cell_err = cells
-        .iter()
-        .zip(cpu_contrib.cell_phase_rad.iter())
-        .map(|(&g, &c)| (f64::from(g) - c).abs())
-        .fold(0.0_f64, f64::max);
-    let max_cell_scale = cpu_contrib.cell_phase_rad.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-    assert!(max_cell_err / max_cell_scale.max(1e-20) < 1.0e-4, "per-cell GPU parity failed");
+        let gpu_resp = FluidResponseGpu::new(&gpu, &resp).expect("gpu resp");
+        let eval = gpu_resp
+            .evaluate_masses(&gpu, &masses_f32, FluidResponseControl::None, readback_cells)
+            .expect("gpu eval");
+        assert_eq!(eval.workgroups, dims.cell_count().div_ceil(256) as u32);
 
-    // Paired failing controls: WrongSignControl and OmitGeometryWeightControl must fail > 50%.
-    for ctrl in [FluidResponseControl::WrongSignControl, FluidResponseControl::OmitGeometryWeightControl] {
-        let bad_eval = gpu_resp.evaluate_masses(&gpu, &masses_f32, ctrl, false).expect("bad eval");
-        let bad_rel = (f64::from(bad_eval.total_phase_rad) - cpu_f64).abs() / cpu_f64.abs();
-        assert!(bad_rel > 0.5, "GPU control {ctrl:?} must fail, rel={bad_rel:.3e}");
+        let rel_vs_f32 = (eval.total_phase_rad - cpu_f32).abs() / cpu_f32.abs().max(1e-20);
+        let rel_vs_f64 = (f64::from(eval.total_phase_rad) - cpu_f64).abs() / cpu_f64.abs().max(1e-20);
+        assert!(rel_vs_f32 < 1.0e-5, "{n}^3 GPU vs CPU f32 rel={rel_vs_f32:.3e}");
+        assert!(rel_vs_f64 < 1.0e-4, "{n}^3 GPU vs CPU f64 rel={rel_vs_f64:.3e}");
+
+        let cells = eval.cell_phase_rad.expect("cell readback");
+        let max_cell_err = cells
+            .iter()
+            .zip(cpu_contrib.cell_phase_rad.iter())
+            .map(|(&g, &c)| (f64::from(g) - c).abs())
+            .fold(0.0_f64, f64::max);
+        let max_cell_scale = cpu_contrib.cell_phase_rad.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
+        assert!(max_cell_err / max_cell_scale.max(1e-20) < 1.0e-4, "{n}^3 per-cell GPU parity failed");
+
+        // Paired failing controls on every grid size: WrongSignControl and OmitGeometryWeightControl > 50%.
+        for ctrl in [FluidResponseControl::WrongSignControl, FluidResponseControl::OmitGeometryWeightControl]
+        {
+            let bad_eval = gpu_resp.evaluate_masses(&gpu, &masses_f32, ctrl, false).expect("bad eval");
+            let bad_rel = (f64::from(bad_eval.total_phase_rad) - cpu_f64).abs() / cpu_f64.abs();
+            assert!(bad_rel > 0.5, "{n}^3 GPU control {ctrl:?} must fail, rel={bad_rel:.3e}");
+        }
+
+        // Verify tracked Other, Globals, and Readback GPU allocations all drop cleanly to baseline.
+        let mut live_ledger = MemoryLedger::empty();
+        gpu.memory(&mut live_ledger);
+        assert!(live_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes > base_other);
+        assert!(live_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes > base_globals);
+        assert!(live_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes > base_readback);
+        drop(gpu_resp);
+
+        let mut restored_ledger = MemoryLedger::empty();
+        gpu.memory(&mut restored_ledger);
+        assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes, base_other);
+        assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes, base_globals);
+        assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes, base_readback);
     }
 
-    // Tracked GPU memory ledger / zero-leak check across allocate/dispatch/drop cycles.
-    let mut base_ledger = MemoryLedger::empty();
-    gpu.memory(&mut base_ledger);
-    let base_other = base_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes;
-    let base_globals = base_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes;
-    drop(gpu_resp);
-
-    let mut restored_ledger = MemoryLedger::empty();
-    gpu.memory(&mut restored_ledger);
-    assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes, base_other);
-    assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes, base_globals);
-
+    // 6-cycle allocate/dispatch/drop stability & leak check across 16^3.
+    let dims = FluidDims::new(16, 16, 16, 0.25, Vec3::new(-2.0, -2.0, 0.0)).expect("dims");
+    let spec = FluidResponseSpec::new(0, tower, Instrument::aion10(), Channel::Gradiometer).expect("spec");
+    let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).expect("resp");
+    let masses_f32 = vec![0.01_f32; dims.cell_count()];
     let mut cycles = Vec::new();
     for cycle in 1..=6usize {
         let g = FluidResponseGpu::new(&gpu, &resp).expect("cycle resp");
@@ -286,5 +312,34 @@ fn gpu_fluid_response_and_contribution_viewer_parity() {
         let ctr_idx = (45 * size[0] as usize + 80) * 4;
         assert!(px_omit[ctr_idx..ctr_idx + 3] != [0, 0, 0], "OmitSolidMaskControl must leak into solid");
         renderer.clear_fluid_vis_control();
+
+        // Multi-tower zero-aliasing check (samples == 1): attach Tower 0 and Tower 1 and render
+        // two panes simultaneously selecting tower 0 vs tower 1.
+        if samples == 1 {
+            let spec1 = FluidResponseSpec::new(
+                1,
+                Vec3::new(-0.2, 2.0, 0.0),
+                Instrument::aion10(),
+                Channel::Gradiometer,
+            )
+            .expect("spec1");
+            let resp1 =
+                Arc::new(FluidResponseMap::build(dims, spec1, FluidResponseControl::None).expect("resp1"));
+            let mut per_tower = std::collections::BTreeMap::new();
+            per_tower.insert(0usize, Arc::clone(&resp));
+            per_tower.insert(1usize, Arc::clone(&resp1));
+            renderer.set_fluid_responses(per_tower);
+
+            let mut t0_view = resp_view.clone();
+            t0_view.overlay.fluid.tower = 0;
+            let mut t1_view = resp_view;
+            t1_view.overlay.fluid.tower = 1;
+
+            renderer.draw_complete(&gpu, &target, make_frame(&scene, &t0_view)).expect("tower 0 draw");
+            let px_t0 = gpu.read_rgba8(target.texture()).expect("read t0");
+            renderer.draw_complete(&gpu, &target, make_frame(&scene, &t1_view)).expect("tower 1 draw");
+            let px_t1 = gpu.read_rgba8(target.texture()).expect("read t1");
+            assert_ne!(px_t0, px_t1, "Pane viewing tower 1 must differ from tower 0 (no aliasing)");
+        }
     }
 }

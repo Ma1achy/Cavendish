@@ -91,6 +91,12 @@ impl FluidResponseGpu {
         }
 
         let workgroups = cell_count.div_ceil(WORKGROUP_SIZE) as u32;
+        let max_workgroups = gpu.device.limits().max_compute_workgroups_per_dimension;
+        if workgroups > max_workgroups {
+            return Err(FluidError::InvalidParams(format!(
+                "dispatch workgroups {workgroups} exceeds device max_compute_workgroups_per_dimension {max_workgroups}"
+            )));
+        }
         let partials_bytes = (workgroups as usize * size_of::<f32>()) as u64;
 
         let uniform = tracked::buffer(
@@ -325,10 +331,28 @@ impl FluidResponseGpu {
         }
         gpu.queue.submit([encoder.finish()]);
 
-        let partials_vec = read_f32_buffer(gpu, &self.readback_partials, self.workgroups as usize)?;
+        let partials_slice = self.readback_partials.slice(..);
+        let (tx_p, rx_p) = std::sync::mpsc::channel();
+        partials_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_p.send(res);
+        });
+        let cells_rx = readback_cells.then(|| {
+            let cells_slice = self.readback_contributions.slice(..);
+            let (tx_c, rx_c) = std::sync::mpsc::channel();
+            cells_slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_c.send(res);
+            });
+            rx_c
+        });
+
+        gpu.wait_idle().map_err(|e| FluidError::InvalidParams(format!("GPU wait_idle failed: {e}")))?;
+
+        let partials_vec =
+            finish_f32_readback(&self.readback_partials, &partials_slice, &rx_p, self.workgroups as usize)?;
         let total_phase_rad: f32 = partials_vec.into_iter().sum();
-        let cell_phase_rad = if readback_cells {
-            Some(read_f32_buffer(gpu, &self.readback_contributions, self.cell_count)?)
+        let cell_phase_rad = if let Some(rx_c) = cells_rx {
+            let cells_slice = self.readback_contributions.slice(..);
+            Some(finish_f32_readback(&self.readback_contributions, &cells_slice, &rx_c, self.cell_count)?)
         } else {
             None
         };
@@ -337,13 +361,12 @@ impl FluidResponseGpu {
     }
 }
 
-fn read_f32_buffer(gpu: &Gpu, buf: &TrackedBuffer, count: usize) -> Result<Vec<f32>, FluidError> {
-    let slice = buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    gpu.wait_idle().map_err(|e| FluidError::InvalidParams(format!("GPU wait_idle failed: {e}")))?;
+fn finish_f32_readback(
+    buf: &TrackedBuffer,
+    slice: &wgpu::BufferSlice<'_>,
+    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    count: usize,
+) -> Result<Vec<f32>, FluidError> {
     rx.recv()
         .map_err(|_| FluidError::InvalidParams("GPU buffer map channel closed".into()))?
         .map_err(|e| FluidError::InvalidParams(format!("GPU buffer map failed: {e:?}")))?;

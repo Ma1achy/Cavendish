@@ -534,11 +534,14 @@ impl FluidContributionMap {
     /// Forms the linear combination `alpha * a + beta * b` for superposition verification.
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if `a` and `b` differ in grid dimensions or control, or
-    /// [`FluidError::InvalidParams`] if `alpha`/`beta` are non-finite.
+    /// Returns [`FluidError::MaskMismatch`] if `a` and `b` differ in grid dimensions, response spec,
+    /// or control, or [`FluidError::InvalidParams`] if `alpha`/`beta` are non-finite.
     pub fn linear_combine(a: &Self, alpha: f64, b: &Self, beta: f64) -> Result<Self, FluidError> {
         if a.dims != b.dims {
             return Err(FluidError::MaskMismatch("FluidContributionMap dimensions do not match".into()));
+        }
+        if a.spec != b.spec {
+            return Err(FluidError::MaskMismatch("FluidContributionMap response specs do not match".into()));
         }
         if a.control != b.control {
             return Err(FluidError::MaskMismatch("FluidContributionMap controls do not match".into()));
@@ -878,12 +881,33 @@ impl TemporalResponseMap {
     /// per-frame phase contributions over `[t_readout - 2T, t_readout]`.
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if `series` dimensions or frame span do not match.
+    /// Returns [`FluidError::MaskMismatch`] if `series` dimensions, timing (`t_start`, `frame_dt`),
+    /// or frame span do not match.
     pub fn evaluate_series(&self, series: &FluidFrameSeries) -> Result<TemporalContributionMap, FluidError> {
         if series.dims != self.dims {
             return Err(FluidError::MaskMismatch(
                 "FluidFrameSeries dimensions do not match TemporalResponseMap".into(),
             ));
+        }
+        let t_scale = self
+            .frame_dt
+            .abs()
+            .max(self.t_start.since(Time::ZERO).abs())
+            .max(series.t_start.since(Time::ZERO).abs())
+            .max(1.0);
+        let t_diff = series.t_start.since(self.t_start).abs();
+        if t_diff > 1.0e-12 * t_scale {
+            return Err(FluidError::MaskMismatch(format!(
+                "FluidFrameSeries t_start differs from TemporalResponseMap by {t_diff:.3e} s"
+            )));
+        }
+        let dt_scale = self.frame_dt.abs().max(series.frame_dt.abs()).max(1.0e-12);
+        let dt_diff = (series.frame_dt - self.frame_dt).abs();
+        if dt_diff > 1.0e-12 * dt_scale {
+            return Err(FluidError::MaskMismatch(format!(
+                "FluidFrameSeries frame_dt ({}) differs from TemporalResponseMap ({})",
+                series.frame_dt, self.frame_dt
+            )));
         }
         if self.first_frame + self.frame_count > series.frame_count() {
             return Err(FluidError::MaskMismatch(format!(
@@ -1037,6 +1061,9 @@ fn summarize_cell_contributions(
                 let idx = dims.cell_idx(i, j, k);
                 let c = cell_phase_rad[idx];
                 total_phase_rad += c;
+                if !c.is_finite() {
+                    continue;
+                }
                 if c > 0.0 {
                     positive_sum_rad += c;
                 } else if c < 0.0 {
@@ -1064,14 +1091,18 @@ fn summarize_cell_contributions(
         }
     }
 
+    entries.retain(|e| e.phase_rad.is_finite() && e.abs_phase_rad.is_finite());
     entries.sort_by(|a, b| b.abs_phase_rad.total_cmp(&a.abs_phase_rad).then_with(|| a.idx.cmp(&b.idx)));
     let max_abs_cell = entries.first().copied().filter(|e| e.abs_phase_rad > 0.0);
     let keep = top_k.min(entries.len());
     let top_cells: Vec<CellContribution> = entries.into_iter().take(keep).collect();
     let top_abs_sum: f64 = top_cells.iter().map(|c| c.abs_phase_rad).sum();
     let top_cells_signed_sum_rad: f64 = top_cells.iter().map(|c| c.phase_rad).sum();
-    let top_cells_abs_fraction =
-        if abs_sum_rad > 0.0 { (top_abs_sum / abs_sum_rad).clamp(0.0, 1.0) } else { 0.0 };
+    let top_cells_abs_fraction = if abs_sum_rad.is_finite() && abs_sum_rad > 0.0 {
+        (top_abs_sum / abs_sum_rad).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     ContributionSummary {
         total_phase_rad,

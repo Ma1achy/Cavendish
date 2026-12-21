@@ -66,12 +66,15 @@ pub trait PaneSurface {
         false
     }
 
-    /// Installs (or clears) a tower gravitational response map for `TowerResponse` /
-    /// `PhaseContribution` fluid slices/volumes (`TASK-S8-03`), returning `true` when panes must redraw.
-    fn set_fluid_response(
+    /// Installs (or clears) per-tower gravitational response maps for `TowerResponse` /
+    /// `PhaseContribution` fluid slices/volumes across panes (`TASK-S8-03`), returning `true` when
+    /// cached pane textures must redraw.
+    fn set_fluid_responses(
         &mut self,
-        _key: Option<(u64, u64, usize)>,
-        _response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+        _responses: std::collections::BTreeMap<
+            usize,
+            (u64, u64, std::sync::Arc<cav_core::fluid::FluidResponseMap>),
+        >,
     ) -> bool {
         false
     }
@@ -131,7 +134,7 @@ pub struct GpuPanes {
     problems: [Option<String>; cav_engine::MAX_PANES],
     last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
     last_fluid_rev: Option<u64>,
-    last_fluid_response_key: Option<(u64, u64, usize)>,
+    last_fluid_response_keys: std::collections::BTreeMap<usize, (u64, u64)>,
 }
 
 impl GpuPanes {
@@ -153,7 +156,7 @@ impl GpuPanes {
             problems: [const { None }; cav_engine::MAX_PANES],
             last_audio_overlay: None,
             last_fluid_rev: None,
-            last_fluid_response_key: None,
+            last_fluid_response_keys: std::collections::BTreeMap::new(),
         }
     }
 
@@ -268,16 +271,21 @@ impl PaneSurface for GpuPanes {
         true
     }
 
-    fn set_fluid_response(
+    fn set_fluid_responses(
         &mut self,
-        key: Option<(u64, u64, usize)>,
-        response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+        responses: std::collections::BTreeMap<
+            usize,
+            (u64, u64, std::sync::Arc<cav_core::fluid::FluidResponseMap>),
+        >,
     ) -> bool {
-        if self.last_fluid_response_key == key {
+        let next_keys: std::collections::BTreeMap<usize, (u64, u64)> =
+            responses.iter().map(|(&tower, (f_rev, s_rev, _))| (tower, (*f_rev, *s_rev))).collect();
+        if self.last_fluid_response_keys == next_keys {
             return false;
         }
-        self.last_fluid_response_key = key;
-        self.renderer.set_fluid_response(response);
+        self.last_fluid_response_keys = next_keys;
+        let maps = responses.into_iter().map(|(tower, (_, _, map))| (tower, map)).collect();
+        self.renderer.set_fluid_responses(maps);
         for slot in self.slots.iter_mut().flatten() {
             slot.generation = slot.generation.wrapping_sub(1);
         }
