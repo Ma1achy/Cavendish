@@ -113,7 +113,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "audio",
-        "the live audio output (`off`/`r0` at first): `audio` or `audio status` reports its state; `audio badge` reports the per-rung badge/cap status; `audio panning|r1|on`, `audio occlusion|r2`, `audio reverb|r3`, `audio full|r4` switches quality rungs; `audio headphones|speakers` switches output mode; `audio off|r0` stops it",
+        "the live audio output (`off`/`r0` at first): `audio` or `audio status` reports its state; `audio badge` reports the per-rung badge/cap status; `audio panning|r1|on`, `audio occlusion|r2`, `audio reverb|r3`, `audio full|r4` switches quality rungs; `audio headphones|speakers` switches output mode; `audio sonify on|off|speed <s>|audification on|off|earcons on|off|earcon <kind>|status|badge` controls the separate non-physical sonification bus; `audio off|r0` stops it",
     ),
     ("tab", "the right-hand panel's tab: `tab inspector`, `tab readings` or `tab probe`"),
     (
@@ -1701,8 +1701,53 @@ impl Shell {
                     self.sync_audio();
                     Ok(self.audio.state().summary())
                 }
+                ["sonify"] | ["sonify", "status"] | ["sonify", "badge"] => {
+                    Ok(self.audio.sonification_badge().unwrap_or_else(|| "sonification: off".to_owned()))
+                }
+                ["sonify", "on"] => {
+                    self.audio.set_sonification_enabled(true);
+                    Ok(self.audio.sonification_badge().unwrap_or_else(|| "sonification".to_owned()))
+                }
+                ["sonify", "off"] => {
+                    self.audio.set_sonification_enabled(false);
+                    Ok("sonification: off".to_owned())
+                }
+                ["sonify", "speed", val] => {
+                    let s = val.parse::<f64>().map_err(|_| format!("`{line}`: expected positive number"))?;
+                    let mut next = *self.audio.sonification_settings();
+                    next.compression = s;
+                    self.audio.set_sonification_settings(next)?;
+                    Ok(self
+                        .audio
+                        .sonification_badge()
+                        .unwrap_or_else(|| format!("sonification: speed ×{s} (off)")))
+                }
+                ["sonify", "audification", state] if matches!(*state, "on" | "off") => {
+                    let mut next = *self.audio.sonification_settings();
+                    next.audification_enabled = *state == "on";
+                    self.audio.set_sonification_settings(next)?;
+                    Ok(self
+                        .audio
+                        .sonification_badge()
+                        .unwrap_or_else(|| format!("sonification: audification {state} (off)")))
+                }
+                ["sonify", "earcons", state] if matches!(*state, "on" | "off") => {
+                    let mut next = *self.audio.sonification_settings();
+                    next.earcons_enabled = *state == "on";
+                    self.audio.set_sonification_settings(next)?;
+                    Ok(self
+                        .audio
+                        .sonification_badge()
+                        .unwrap_or_else(|| format!("sonification: earcons {state} (off)")))
+                }
+                ["sonify", "earcon", word] => {
+                    let kind = cav_audio::EarconKind::parse(word)
+                        .ok_or_else(|| format!("`{line}`: expected <shot|lock|threshold|warning|reading>"))?;
+                    self.audio.trigger_earcon(kind)?;
+                    Ok(format!("sonification earcon: {}", kind.name()))
+                }
                 _ => Err(format!(
-                    "`{line}`: audio <off|r0|panning|r1|occlusion|r2|reverb|r3|full|r4|headphones|speakers|status|badge>"
+                    "`{line}`: audio <off|r0|panning|r1|occlusion|r2|reverb|r3|full|r4|headphones|speakers|sonify …|status|badge>"
                 )),
             };
             match &outcome {

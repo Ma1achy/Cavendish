@@ -7754,3 +7754,295 @@ fn output_mode_headphones_vs_speakers_and_debug_overlay_extraction_hold() {
     assert!(!full_overlay.probes.is_empty());
     assert!(full_overlay.probes.iter().all(|p| p.t60_mid_s.is_finite() && p.cell_size_m > 0.0));
 }
+
+#[test]
+fn sa19_sonification_audification_earcons_bus_isolation_and_controls() {
+    use crate::hrtf::{PortableComplex, portable_radix2_fft};
+    use crate::sonification::{
+        AudificationConfig, AudificationInterpolation, Audifier, EarconEnvelopeMode, EarconEvent, EarconKind,
+        EarconSynth, MAX_AUDIFICATION_COMPRESSION, MAX_AUDIFICATION_READINGS, MAX_EARCON_EVENTS,
+        SonificationBus, SonificationControl, SonificationSettings, UNIFORM_TONE_CONTROL_HZ,
+        render_sonification_with_chunk_sizes, stereo_frames_fnv1a,
+    };
+
+    const N_FFT: usize = 16_384;
+    let df = SAMPLE_RATE / (N_FFT as f64);
+
+    let dominant_freq_hz = |samples: &[f64]| -> (usize, f64) {
+        let mut buf = vec![PortableComplex::default(); N_FFT];
+        let take = samples.len().min(N_FFT);
+        for (i, &s) in samples.iter().take(take).enumerate() {
+            let w =
+                0.5 - 0.5 * cav_core::trig::cos_turns((i as f64) / ((take.saturating_sub(1).max(1)) as f64));
+            buf[i] = PortableComplex::new(s * w, 0.0);
+        }
+        portable_radix2_fft(&mut buf, false);
+        let mut best_bin = 1usize;
+        let mut best_mag = -1.0_f64;
+        for (k, c) in buf.iter().enumerate().take(N_FFT / 2).skip(1) {
+            let mag = c.norm_squared();
+            if mag > best_mag {
+                best_mag = mag;
+                best_bin = k;
+            }
+        }
+        (best_bin, (best_bin as f64) * df)
+    };
+
+    // 1. Audification by time compression `s` across 4 `(f0, s)` pairs + DC removal + control arm.
+    let cases = [
+        (0.15_f64, 2.0_f64, 400.0_f64),
+        (0.20_f64, 0.5_f64, 1_000.0_f64),
+        (0.25_f64, 2.0_f64, 1_600.0_f64),
+        (0.40_f64, 2.0_f64, 2_000.0_f64),
+    ];
+
+    for (f0, fs_in, s) in cases {
+        let expected_hz = s * f0;
+        // Generate >= 0.6 s of audio (including 30 ms fade margins + 16 384-sample FFT window).
+        let needed_out_samples = 24_000usize;
+        let n_in = ((needed_out_samples as f64) * s * fs_in / SAMPLE_RATE).ceil() as usize + 64;
+        let readings: Vec<f64> =
+            (0..n_in).map(|k| 9.81 + 1.0e-4 * cav_core::trig::sin_turns(f0 * (k as f64) / fs_in)).collect();
+
+        let cfg = AudificationConfig {
+            reading_sample_rate_hz: fs_in,
+            audio_sample_rate_hz: SAMPLE_RATE_HZ,
+            compression: s,
+            remove_dc: true,
+            normalise_peak: true,
+            gain: 0.8,
+            edge_ramp_samples: 1_440,
+            interpolation: AudificationInterpolation::Sinc16,
+            looping: false,
+        };
+        let aud = Audifier::try_new(&readings, cfg).unwrap();
+        let mut mono = vec![0.0; 20_000];
+        aud.render_mono(0, &mut mono, SonificationControl::Normal);
+        assert!(mono.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+
+        let (bin, f_peak) = dominant_freq_hz(&mono[2_000..2_000 + N_FFT]);
+        let err_hz = (f_peak - expected_hz).abs();
+        eprintln!(
+            "SA-19 audify: f0={f0:.2}Hz fs_in={fs_in:.1}Hz s={s:.0}x expected={expected_hz:.2}Hz \
+             measured_bin={bin} measured={f_peak:.3}Hz df={df:.3}Hz err={err_hz:.3}Hz"
+        );
+        assert!(
+            err_hz <= df,
+            "SA-19 audification peak {f_peak:.3} Hz missed target {expected_hz:.3} Hz by {err_hz:.3} Hz (> 1 bin {df:.3} Hz)"
+        );
+
+        // Paired failing control (a): UniformToneControl ignores readings and compression.
+        let mut ctrl_mono = vec![0.0; 20_000];
+        aud.render_mono(0, &mut ctrl_mono, SonificationControl::UniformToneControl);
+        let (ctrl_bin, ctrl_peak) = dominant_freq_hz(&ctrl_mono[2_000..2_000 + N_FFT]);
+        eprintln!(
+            "SA-19 control UniformTone: expected={expected_hz:.2}Hz ctrl_bin={ctrl_bin} ctrl_peak={ctrl_peak:.3}Hz"
+        );
+        assert!((ctrl_peak - UNIFORM_TONE_CONTROL_HZ).abs() <= df);
+        assert!(
+            (ctrl_peak - expected_hz).abs() > df,
+            "UniformToneControl must fail SA-19 tracking for expected={expected_hz} Hz"
+        );
+    }
+
+    // 2. Bit-identical replay across repeated runs and arbitrary callback chunk sizes via BlockRing.
+    let rep_readings: Vec<f64> =
+        (0..1_200).map(|k| 1.25 + 0.05 * cav_core::trig::sin_turns(0.20 * (k as f64) / 0.5)).collect();
+    let rep_aud = Audifier::try_new(
+        &rep_readings,
+        AudificationConfig {
+            reading_sample_rate_hz: 0.5,
+            compression: 1_000.0,
+            gain: 0.6,
+            ..AudificationConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut bus_a = SonificationBus::try_new(SAMPLE_RATE_HZ).unwrap();
+    assert!(!bus_a.is_active());
+    assert_eq!(bus_a.badge(), None);
+    let silent_off = bus_a.render_offline(4_096).unwrap();
+    assert!(silent_off.iter().all(|f| f.left == 0.0 && f.right == 0.0), "disabled bus must output 0.0");
+
+    bus_a.set_audifier(Some(rep_aud));
+    bus_a
+        .apply_settings(SonificationSettings {
+            enabled: true,
+            audification_enabled: true,
+            earcons_enabled: true,
+            compression: 1_000.0,
+            gain: 0.75,
+            pan: 0.25,
+        })
+        .unwrap();
+    assert!(bus_a.is_active());
+    assert_eq!(bus_a.badge(), Some("sonification"));
+    assert!(bus_a.status_badge().unwrap().contains("time-compressed ×1000"));
+    bus_a.trigger_earcon(EarconEvent::new(EarconKind::ShotTick, 2_000)).unwrap();
+
+    let run_1 = bus_a.render_offline(12_000).unwrap();
+    let run_2 = bus_a.render_offline(12_000).unwrap();
+    let run_chunks =
+        render_sonification_with_chunk_sizes(&mut bus_a, 12_000, &[1, 64, 128, 480, 1_000, 1_499]);
+    let d1 = stereo_frames_fnv1a(&run_1);
+    let d2 = stereo_frames_fnv1a(&run_2);
+    let dc = stereo_frames_fnv1a(&run_chunks);
+    eprintln!("SA-19 replay digests: offline_1={d1:#018x} offline_2={d2:#018x} chunked={dc:#018x}");
+    assert_eq!(run_1, run_2, "repeated offline runs must be bit-identical");
+    assert_eq!(run_1, run_chunks, "arbitrary callback sizes must be bit-identical");
+
+    // 3. Earcons: exact sample-offset timing, bounded, click-free raised-cosine vs un-ramped control,
+    //    and distinct spectral peaks across all 5 EarconKind variants.
+    let mut earcon_peaks = Vec::new();
+    for kind in EarconKind::ALL {
+        let mut ebus = SonificationBus::try_new(SAMPLE_RATE_HZ).unwrap();
+        ebus.apply_settings(SonificationSettings {
+            enabled: true,
+            audification_enabled: false,
+            earcons_enabled: true,
+            ..SonificationSettings::default()
+        })
+        .unwrap();
+        assert_eq!(ebus.badge(), Some("sonification (earcons)"));
+        let offset = 500u64;
+        ebus.trigger_earcon(EarconEvent { kind, sample_offset: offset, gain: 0.9, pan: 0.0 }).unwrap();
+
+        let dur = kind.duration_samples(SAMPLE_RATE_HZ);
+        let total = (offset as usize) + SOFTWARE_LATENCY_SAMPLES + dur + 256;
+        let frames = ebus.render_offline(total).unwrap();
+        assert!(frames.iter().all(|f| f.left.is_finite() && f.left.abs() <= 1.0 && f.right.abs() <= 1.0));
+
+        let onset_out = (offset as usize) + SOFTWARE_LATENCY_SAMPLES;
+        assert!(
+            frames[..onset_out].iter().all(|f| f.left == 0.0 && f.right == 0.0),
+            "{}: non-zero sample before exact BlockRing onset {onset_out}",
+            kind.name()
+        );
+        assert!(
+            frames[onset_out].left != 0.0 || frames[onset_out].right != 0.0,
+            "{}: zero at exact onset sample {onset_out}",
+            kind.name()
+        );
+        let end_out = onset_out + dur;
+        assert!(
+            frames[end_out..].iter().all(|f| f.left == 0.0 && f.right == 0.0),
+            "{}: non-zero tail after duration end {end_out}",
+            kind.name()
+        );
+
+        let mono: Vec<f64> = frames[onset_out..end_out].iter().map(|f| f.left).collect();
+        let onset_step = frames[onset_out].left.abs();
+        let (_, peak_hz) = dominant_freq_hz(&mono);
+        eprintln!(
+            "SA-19 earcon {}: dur={} samples, onset_step={onset_step:.6e}, peak_hz={peak_hz:.2}Hz",
+            kind.name(),
+            dur
+        );
+        assert!(onset_step < 1.0e-3, "{}: onset step too large ({onset_step})", kind.name());
+        earcon_peaks.push((kind, peak_hz));
+    }
+    for i in 0..earcon_peaks.len() {
+        for j in (i + 1)..earcon_peaks.len() {
+            let diff = (earcon_peaks[i].1 - earcon_peaks[j].1).abs();
+            assert!(
+                diff > df * 4.0,
+                "earcon spectra {} ({:.2} Hz) and {} ({:.2} Hz) must be distinct",
+                earcon_peaks[i].0.name(),
+                earcon_peaks[i].1,
+                earcon_peaks[j].0.name(),
+                earcon_peaks[j].1
+            );
+        }
+    }
+
+    // Paired failing control for earcon envelope: UnrampedStepControl produces large onset step.
+    let mut unramped = EarconSynth::try_new(SAMPLE_RATE_HZ).unwrap();
+    unramped.set_envelope_mode(EarconEnvelopeMode::UnrampedStepControl);
+    unramped.trigger(EarconEvent::new(EarconKind::ShotTick, 100)).unwrap();
+    let unramped_step = (unramped.sample_stereo_at(100).left - unramped.sample_stereo_at(99).left).abs();
+    assert!(
+        unramped_step > 0.05,
+        "un-ramped step control must exhibit click discontinuity, got {unramped_step}"
+    );
+
+    // 4. Separate bus isolation & badge + paired failing control (b).
+    let world_src = SoundSource::tone(
+        SourceId(1),
+        SourceAttachment::World(Pose::at(Vec3::new(3.0, 4.0, 0.0))),
+        440.0,
+        0.02,
+    )
+    .unwrap();
+    let dcfg = DirectConfig::default();
+    let model = DirectModel::try_new(dcfg).unwrap();
+    let clock = SampleClock::default_48k();
+    let snap = model.build_tick_snapshot(
+        &clock,
+        ControlTick(0),
+        std::slice::from_ref(&world_src),
+        |_| Pose::at(Vec3::ZERO),
+        |s, _| match s.attachment() {
+            SourceAttachment::World(p) => p,
+            _ => Pose::at(Vec3::ZERO),
+        },
+    );
+    let world_a = AudioRenderer::render_offline(
+        vec![world_src.clone()],
+        vec![snap.clone()],
+        1_024,
+        dcfg.render_config(),
+    )
+    .unwrap();
+    let world_b =
+        AudioRenderer::render_offline(vec![world_src], vec![snap], 1_024, dcfg.render_config()).unwrap();
+    assert_eq!(world_a.digest_f64_fnv1a(), world_b.digest_f64_fnv1a());
+
+    // Final DAC mix leaves physical world buffer unchanged while adding sonification separately.
+    let world_frames: Vec<StereoFrame> =
+        world_a.left.iter().zip(world_a.right.iter()).map(|(&l, &r)| StereoFrame::new(l, r)).collect();
+    let world_digest_before = stereo_frames_fnv1a(&world_frames);
+    let sonify_frames = bus_a.render_offline(1_024).unwrap();
+    let mut dac_out = vec![StereoFrame::ZERO; 1_024];
+    SonificationBus::mix_with_world_for_dac(&world_frames, &sonify_frames, &mut dac_out);
+    assert_eq!(stereo_frames_fnv1a(&world_frames), world_digest_before);
+    assert_ne!(stereo_frames_fnv1a(&dac_out), world_digest_before);
+
+    // Paired failing control (b): MixedIntoWorldWithoutBadgeControl suppresses badge and contaminates world bus.
+    bus_a.set_control(SonificationControl::MixedIntoWorldWithoutBadgeControl);
+    assert_eq!(bus_a.badge(), None);
+    assert_eq!(bus_a.status_badge(), None);
+    let mut contaminated_world = world_frames.clone();
+    SonificationBus::mix_with_world_for_dac(&world_frames, &sonify_frames, &mut contaminated_world);
+    assert_ne!(stereo_frames_fnv1a(&contaminated_world), world_digest_before);
+
+    // 5. A34 memory/parameter refusals before allocation.
+    let too_many_readings = vec![0.0; MAX_AUDIFICATION_READINGS + 1];
+    assert!(matches!(
+        Audifier::try_new(&too_many_readings, AudificationConfig::default()),
+        Err(AudioError::SampleTableTooLong { .. })
+    ));
+    assert!(matches!(
+        Audifier::try_new(
+            &[0.0, 1.0],
+            AudificationConfig {
+                compression: MAX_AUDIFICATION_COMPRESSION + 1.0,
+                ..AudificationConfig::default()
+            }
+        ),
+        Err(AudioError::InvalidSonification { field: "compression", .. })
+    ));
+    assert!(matches!(
+        Audifier::try_new(&[0.0, f64::NAN], AudificationConfig::default()),
+        Err(AudioError::InvalidSonification { field: "readings", .. })
+    ));
+    let mut capped_synth = EarconSynth::try_new(SAMPLE_RATE_HZ).unwrap();
+    for i in 0..MAX_EARCON_EVENTS {
+        capped_synth.trigger(EarconEvent::new(EarconKind::ShotTick, i as u64)).unwrap();
+    }
+    assert!(matches!(
+        capped_synth.trigger(EarconEvent::new(EarconKind::ShotTick, MAX_EARCON_EVENTS as u64)),
+        Err(AudioError::TooManyEarconEvents { .. })
+    ));
+}

@@ -1664,6 +1664,7 @@
   title: "The app (docs/research/audio.md section 9.2): a quality setting with per-rung badges and caps (off, panning, occlusion, reverb, full), listener and source debug overlays (rays, probes), output mode Headphones or Speakers, the demo and screenshots, ARCHITECTURE.md and a docs/extending recipe true; each rung's budget met on the GTX 1660 SUPER and in the browser or its badge says so (control: a rung over budget shows its badge). After -03 to -08"
 - id: TASK-S31-12
   milestone: S31
+  status: done
   title: "Sonification of readings and events (optional; docs/research/audio.md section 7): audification by time compression, earcons, a separate bus and badge so it is never mistaken for world sound; SA-19 an audified line at f0 with compression s appears at s f0 within one FFT bin and the replay is deterministic (control: a uniform tone independent of the data). After -02, S11"
 - id: TASK-S31-13
   milestone: S31

@@ -11,11 +11,11 @@ use cav_audio::{
     AcousticMaterial, AcousticWorld, AudioCapEval, AudioCaps, AudioDebugRayKind, AudioDebugSnapshot,
     AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage, AudioWireStatus,
     BodyOccluder, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS, DEFAULT_TYRE_SPEED_EXPONENT,
-    DirectConfig, DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, INFRA_BANDS,
+    DirectConfig, DirectModel, Directivity, EAR_BANDS, EarconEvent, GainLaw, Generator, INFRA_BANDS,
     MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock, SampleRegistry,
-    SoundSource, SourceAttachment, SourceId, StereoFrame, TickSnapshot, TonePartial, VehicleEngineSpec,
-    VehicleTyreSpec, WindNoiseSpec, decode_status, encode_message, evaluate_audio_budget,
-    listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
+    SonificationBus, SonificationSettings, SoundSource, SourceAttachment, SourceId, StereoFrame,
+    TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, decode_status,
+    encode_message, evaluate_audio_budget, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
@@ -101,6 +101,10 @@ pub enum AudioControlMessage {
     },
     /// Adjusts linear master output gain (`>= 0.0`).
     SetMasterGain(f64),
+    /// Updates non-physical sonification settings on the dedicated [`SonificationBus`].
+    SetSonification(SonificationSettings),
+    /// Triggers one discrete [`EarconEvent`] on the dedicated [`SonificationBus`].
+    TriggerEarcon(EarconEvent),
 }
 
 /// Lock-free atomic progress counters written solely by [`AudioCallbackWorker`] and read by
@@ -616,6 +620,16 @@ impl LiveAudioFeed {
         }
     }
 
+    /// Updates sonification settings on the dedicated worker [`SonificationBus`].
+    pub fn set_sonification(&mut self, settings: SonificationSettings) {
+        let _ = self.tx.send(AudioControlMessage::SetSonification(settings));
+    }
+
+    /// Triggers one discrete [`EarconEvent`] on the dedicated worker [`SonificationBus`].
+    pub fn trigger_earcon(&mut self, event: EarconEvent) {
+        let _ = self.tx.send(AudioControlMessage::TriggerEarcon(event));
+    }
+
     /// Synchronises `spec` (`generation`) and `view` at `(playhead, playing, speed)`, rebuilding
     /// [`AudioRenderer`] on the UI thread **only** when `sources` actually changed (so pose-only
     /// body drags track smoothly through `R1` without resetting phase or delay lines) and queuing
@@ -817,8 +831,11 @@ pub struct AudioCallbackWorker {
     rx: Receiver<AudioControlMessage>,
     reclaim_tx: SyncSender<Box<AudioRenderer>>,
     renderer: Box<AudioRenderer>,
+    sonify_bus: SonificationBus,
     epoch: u64,
     master_gain: f64,
+    world_scratch: Vec<StereoFrame>,
+    sonify_scratch: Vec<StereoFrame>,
     scratch: Vec<StereoFrame>,
     played_samples_local: u64,
     cursor: Arc<SharedAudioCursor>,
@@ -869,19 +886,35 @@ impl AudioCallbackWorker {
                         self.master_gain = g;
                     }
                 }
+                AudioControlMessage::SetSonification(settings) => {
+                    let _ = self.sonify_bus.apply_settings(settings);
+                }
+                AudioControlMessage::TriggerEarcon(event) => {
+                    let _ = self.sonify_bus.trigger_earcon(event);
+                }
             }
         }
         if frame_count > self.scratch.len() {
             self.scratch.resize(frame_count, StereoFrame::ZERO);
+            self.world_scratch.resize(frame_count, StereoFrame::ZERO);
+            self.sonify_scratch.resize(frame_count, StereoFrame::ZERO);
         }
-        let buf = &mut self.scratch[..frame_count];
-        self.renderer.render_callback(buf);
+        let world_buf = &mut self.world_scratch[..frame_count];
+        self.renderer.render_callback(world_buf);
+        let out_buf = &mut self.scratch[..frame_count];
+        if self.sonify_bus.is_active() {
+            let sonify_buf = &mut self.sonify_scratch[..frame_count];
+            self.sonify_bus.render_callback(sonify_buf);
+            SonificationBus::mix_with_world_for_dac(world_buf, sonify_buf, out_buf);
+        } else {
+            out_buf.copy_from_slice(world_buf);
+        }
         self.played_samples_local = self.played_samples_local.saturating_add(frame_count as u64);
         self.cursor.played_samples.store(self.played_samples_local, Ordering::Relaxed);
         self.cursor.next_block_sample.store(self.renderer.next_block_sample(), Ordering::Relaxed);
         self.cursor.late_ticks.store(self.renderer.late_tick_count(), Ordering::Relaxed);
         self.cursor.active_epoch.store(self.epoch, Ordering::Release);
-        (buf, self.master_gain)
+        (out_buf, self.master_gain)
     }
 }
 
@@ -957,12 +990,16 @@ pub fn new_live_audio_pair_with_mode(
         ),
         reclaimed_renderers: 0,
     };
+    let sonify_bus = SonificationBus::try_new(sample_rate_hz).map_err(|e| e.to_string())?;
     let worker = AudioCallbackWorker {
         rx,
         reclaim_tx,
         renderer,
+        sonify_bus,
         epoch: 0,
         master_gain: 1.0,
+        world_scratch: vec![StereoFrame::ZERO; 4_096],
+        sonify_scratch: vec![StereoFrame::ZERO; 4_096],
         scratch: vec![StereoFrame::ZERO; 4_096],
         played_samples_local: 0,
         cursor,

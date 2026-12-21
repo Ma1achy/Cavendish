@@ -436,6 +436,9 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         let colour = if eval.over_budget || eval.capped { theme::WARN } else { theme::TEXT };
         parts.push(("audio", audio_badge, colour));
     }
+    if let Some(sonify_badge) = shell.audio.sonification_badge() {
+        parts.push(("sonification", sonify_badge, theme::TEXT));
+    }
     if warnings > 0 {
         parts.push(("warnings", plural(warnings, "warning"), theme::WARN));
     }

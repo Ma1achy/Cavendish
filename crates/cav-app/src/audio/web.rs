@@ -20,7 +20,8 @@ use std::rc::Rc;
 
 use cav_audio::{
     AUDIO_STATUS_BYTES, AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality,
-    QualityRung, WorkletAudioEngine, encode_status, evaluate_audio_budget, is_web_supported_rung,
+    EarconEvent, EarconKind, QualityRung, SonificationBus, SonificationSettings, WorkletAudioEngine,
+    encode_status, evaluate_audio_budget, is_web_supported_rung,
 };
 use cav_core::time::Time;
 use cav_sim::{AudioOverlayFrame, SceneSpec, ViewSpec};
@@ -216,6 +217,8 @@ pub struct AudioHost {
     caps: AudioCaps,
     eval: AudioCapEval,
     budget_override: Option<AudioObservation>,
+    sonification: SonificationSettings,
+    sonification_bus: SonificationBus,
 }
 
 impl Default for AudioHost {
@@ -235,6 +238,8 @@ impl Default for AudioHost {
             caps,
             eval,
             budget_override: None,
+            sonification: SonificationSettings::default(),
+            sonification_bus: SonificationBus::default(),
         }
     }
 }
@@ -286,6 +291,62 @@ impl AudioHost {
     #[must_use]
     pub fn status_badge(&self) -> String {
         self.eval.badge.clone()
+    }
+
+    /// Current non-physical sonification settings (held beside world audio).
+    #[must_use]
+    pub const fn sonification_settings(&self) -> &SonificationSettings {
+        &self.sonification
+    }
+
+    /// Whether the dedicated non-physical sonification bus is active.
+    #[must_use]
+    pub const fn is_sonification_active(&self) -> bool {
+        self.sonification.enabled
+    }
+
+    /// Explicit `"sonification ..."` badge when active (`None` when disabled).
+    #[must_use]
+    pub fn sonification_badge(&self) -> Option<String> {
+        self.sonification.status_badge()
+    }
+
+    /// Borrowed reference to the dedicated non-physical [`SonificationBus`].
+    #[must_use]
+    pub const fn sonification_bus(&self) -> &SonificationBus {
+        &self.sonification_bus
+    }
+
+    /// Mutable reference to the dedicated non-physical [`SonificationBus`].
+    pub fn sonification_bus_mut(&mut self) -> &mut SonificationBus {
+        &mut self.sonification_bus
+    }
+
+    /// Enables or disables the dedicated sonification bus without altering world audio or scene
+    /// state.
+    pub fn set_sonification_enabled(&mut self, enabled: bool) {
+        self.sonification.enabled = enabled;
+        self.sonification_bus.set_enabled(enabled);
+    }
+
+    /// Applies validated [`SonificationSettings`] to the dedicated sonification bus.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string if any field is out of domain.
+    pub fn set_sonification_settings(&mut self, settings: SonificationSettings) -> Result<(), String> {
+        self.sonification_bus.apply_settings(settings).map_err(|e| e.to_string())?;
+        self.sonification = settings;
+        Ok(())
+    }
+
+    /// Triggers one discrete non-physical [`EarconKind`] cue on the dedicated sonification bus.
+    ///
+    /// # Errors
+    /// Propagates capacity or validation errors from [`SonificationBus::trigger_earcon`].
+    pub fn trigger_earcon(&mut self, kind: EarconKind) -> Result<(), String> {
+        let offset = self.sonification_bus.next_block_sample();
+        let ev = EarconEvent::new(kind, offset);
+        self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())
     }
 
     /// Switches playback output mode (`Headphones` or `Speakers`).
