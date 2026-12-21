@@ -14873,11 +14873,29 @@ mod tests {
             assert!(!src.contains("textureSample"), "{name} must not use textureSample on r32float");
             assert!(!src.contains(": sampler"), "{name} must not bind a filtering sampler");
         }
-        let cull_storage_count = include_str!("world_cull.wgsl").matches("var<storage,").count();
+        let cull_src = include_str!("world_cull.wgsl");
+        let cull_storage_count = cull_src.matches("var<storage,").count();
         assert!(
             cull_storage_count <= 8,
             "world_cull.wgsl uses {cull_storage_count} storage buffers, exceeding WebGPU's 8-buffer default"
         );
+        // Browser WebGPU uniformity guard (Tint/Dawn & WebKit reject `workgroupBarrier()` after an
+        // early `return` conditioned on a `read_write` storage buffer): neither `cs_scan_draws`
+        // nor `cs_scan_draws_phase2` may return before calling `scan_category`.
+        for entry in ["fn cs_scan_draws(", "fn cs_scan_draws_phase2("] {
+            let start = cull_src.find(entry).unwrap_or_else(|| panic!("missing {entry}"));
+            let tail = &cull_src[start..];
+            let first_scan =
+                tail.find("scan_category(").unwrap_or_else(|| panic!("missing scan_category in {entry}"));
+            let has_code_return = tail[..first_scan]
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .any(|code| code.contains("return"));
+            assert!(
+                !has_code_return,
+                "{entry} must not early-return before scan_category (breaks WebGPU workgroupBarrier uniformity)"
+            );
+        }
 
         // Paired failing control: invalid WGSL fails naga parse.
         assert!(naga::front::wgsl::parse_str("fn bad() -> MissingType { return 0; }").is_err());
