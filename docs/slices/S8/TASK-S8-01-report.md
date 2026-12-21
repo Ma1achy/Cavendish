@@ -45,7 +45,7 @@ Crate placement:
   - `gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence` — passed; measured 50-step `16^3` obstacle GPU-vs-CPU `f32` parity: `du = 2.235e-8`, `dv = 2.980e-8`, `dw = 5.960e-8`, `dtheta = 2.384e-7`, `dp = 1.073e-7`, `worst = 2.384e-7` (`< 1e-4`), step-1 `<= 1e-6 * div_before`, Helmholtz parity & residual `< 1e-5`, and 50-step sealed-box scalar conservation `< 1e-5`.
 - **Non-GPU unit & grammar tests (via `cargo-s25.ps1`):**
   - `cargo test -p cav-core --lib -- --skip slow_` — `495 passed; 0 failed; 21 ignored; 8 filtered out` (includes `f1`–`f5` and `NaN` propagation in `fluid::tests`).
-  - `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_` — `224 passed; 0 failed; 4 ignored; 18 filtered out` (includes `fluid::tests::f5_fluid_wgsl_validates_for_core_webgpu_and_storage_limit`).
+  - `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_` — `224 passed; 0 failed; 4 ignored; 18 filtered out` (includes `fluid::tests::f5_fluid_wgsl_validates_for_core_web_and_storage_limit`).
   - `cargo test -p cav-render --test wgsl_grammar` — `3 passed; 0 failed` (including `every_shipped_wgsl_module_keeps_the_spec_s_operator_grammar` covering `fluid.wgsl`).
   - `cargo test -p xtask -- --skip slow_` — `71 passed; 0 failed; 2 filtered out` (includes `the_crates_depend_as_the_plan_says`, `every_library_crate_warns_of_missing_docs`, `only_cav_prof_alloc_permits_unsafe_code`, `the_committed_floors_file_names_both_tiers`, and `the_progress_grid_s_tasks_are_readable`).
 - **Test floors & task status:** `xtask/floors.txt` updated to `quick 2369` (`+7`) and `gpu 242` (`+2`); `plan/tasks.yaml` updated with `TASK-S8-01` `status: done`.

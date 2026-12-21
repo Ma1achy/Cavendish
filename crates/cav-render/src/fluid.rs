@@ -932,7 +932,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f5_fluid_wgsl_validates_for_core_webgpu_and_storage_limit() {
+    fn f5_fluid_wgsl_validates_for_core_web_and_storage_limit() {
         let src = compute_source();
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("fluid.wgsl failed naga parse:\n{}", e.emit_to_string(src)));
