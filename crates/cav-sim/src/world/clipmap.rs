@@ -353,6 +353,11 @@ pub struct WorldFrame {
     pub pending: usize,
     /// Which, by `(level, key)` (level 0 for a chunk): the streaming's queue and work in flight.
     pub waiting: std::collections::HashSet<(u8, ChunkKey)>,
+    /// Monotonic nonzero content revision maintained by `cav_engine::world::Streaming` across
+    /// changes to `chunks`, `bricks`, `surfaces`, `empty`, `colours`, `glow`, `colour_rules`, or
+    /// `world`. Remains `0` for unversioned test fixtures built directly, where consumers fall back
+    /// to exact structural fingerprinting.
+    pub revision: u64,
 }
 
 impl WorldFrame {

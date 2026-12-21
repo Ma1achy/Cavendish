@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use cav_sim::voxel_view::Overlay;
-use cav_sim::world::lod_view::{LodFrame, ReadView, WorldOverlay, lod_frame};
+use cav_sim::world::lod_view::{LodFrame, LodView, ReadView, WorldOverlay, lod_frame};
 use cav_sim::{PaneContent, ViewSpec};
 
 use crate::MAX_PANES;
@@ -35,10 +35,18 @@ pub fn needs_read(view: &ViewSpec) -> bool {
         || !matches!(view.lod_view, cav_sim::world::lod_view::LodView::Camera)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneLodKey {
+    lod_view: LodView,
+    overlay: WorldOverlay,
+}
+
 /// Each pane's LOD frame, and the read they were made from.
 #[derive(Debug, Default)]
 pub struct Lods {
     frames: [Option<LodFrame>; MAX_PANES],
+    keys: [Option<PaneLodKey>; MAX_PANES],
+    cut_stamps: [Option<(u64, u64, usize)>; MAX_PANES],
     /// The read the frames were made from (by pointer: a new read is a new value).
     read: Option<Arc<ReadView>>,
 }
@@ -53,17 +61,32 @@ impl Lods {
         read: Option<Arc<ReadView>>,
         world: bool,
     ) {
+        let same_read = match (&self.read, &read) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         self.read = read;
         for (pane, slot) in self.frames.iter_mut().enumerate() {
-            *slot = match (views.get(pane), contents.get(pane)) {
+            match (views.get(pane), contents.get(pane)) {
                 (Some(view), Some(PaneContent::Scene)) if world => {
                     let overlay = world_overlay(&view.overlay);
+                    let key = PaneLodKey { lod_view: view.lod_view.clone(), overlay };
+                    if same_read && slot.is_some() && self.keys[pane].as_ref() == Some(&key) {
+                        continue;
+                    }
                     // A cut takes about 0.1 µs, under the spans' 5 µs grain (PR-P7): a counter.
                     cav_prof::count!(work, "lod.cuts", 1);
-                    Some(lod_frame(&view.lod_view, overlay, self.read.as_deref()))
+                    *slot = Some(lod_frame(&view.lod_view, overlay, self.read.as_deref()));
+                    self.keys[pane] = Some(key);
+                    self.cut_stamps[pane] = None;
                 }
-                _ => None,
-            };
+                _ => {
+                    *slot = None;
+                    self.keys[pane] = None;
+                    self.cut_stamps[pane] = None;
+                }
+            }
         }
     }
 
@@ -77,6 +100,7 @@ impl Lods {
         )
             -> (Option<Vec<crate::world::Entry>>, Option<cav_sim::world::lod_view::CutHandover>),
     ) {
+        self.cut_stamps = [None; MAX_PANES];
         for (pane, slot) in self.frames.iter_mut().enumerate() {
             if let Some(frame) = slot {
                 if frame.list.is_none() {
@@ -87,6 +111,43 @@ impl Lods {
                     frame.cut = None;
                     frame.handover = None;
                 }
+            }
+        }
+    }
+
+    /// As [`Self::set_cuts`], skipping `cut(pane)` when `stamp(pane)` matches the pane's already-cached
+    /// cut/handover stamp so camera drags avoid cloning `CutTree` and `Vec<Entry>` on steady cuts.
+    pub fn set_cuts_stamped(
+        &mut self,
+        stamp: impl Fn(usize) -> Option<(u64, u64, usize)>,
+        mut cut: impl FnMut(
+            usize,
+        )
+            -> (Option<Vec<crate::world::Entry>>, Option<cav_sim::world::lod_view::CutHandover>),
+    ) {
+        for (pane, slot) in self.frames.iter_mut().enumerate() {
+            if let Some(frame) = slot {
+                if frame.list.is_none() {
+                    let s = stamp(pane);
+                    if (s.is_some() && self.cut_stamps[pane] == s)
+                        || (s.is_none()
+                            && self.cut_stamps[pane].is_none()
+                            && frame.cut.is_none()
+                            && frame.handover.is_none())
+                    {
+                        continue;
+                    }
+                    let (list, handover) = cut(pane);
+                    frame.cut = list;
+                    frame.handover = handover;
+                    self.cut_stamps[pane] = s;
+                } else {
+                    frame.cut = None;
+                    frame.handover = None;
+                    self.cut_stamps[pane] = None;
+                }
+            } else {
+                self.cut_stamps[pane] = None;
             }
         }
     }

@@ -88,6 +88,9 @@ struct PaneCut {
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
     /// Cache key for skipping redundant `live.cut` when `View`, budget, options, and cut knowledge are unchanged.
     last_refresh_key: Option<(View, u64, CutOptions, usize)>,
+    /// Monotonic stamp bumped whenever `CutHandover` inputs (`list`, `needed`, `handover`, `tau_*`,
+    /// `limited`, or `view`) change for this pane.
+    handover_stamp: u64,
 }
 
 impl Default for PaneCut {
@@ -110,6 +113,7 @@ impl Default for PaneCut {
             fast_forward_unattached: false,
             fast_forward_cache: None,
             last_refresh_key: None,
+            handover_stamp: 1,
         }
     }
 }
@@ -117,6 +121,7 @@ impl Default for PaneCut {
 /// Every pane's cut, over one world's [`LiveCut`].
 pub struct PaneCuts {
     live: Option<LiveCut>,
+    live_id: u64,
     world: Option<Arc<World>>,
     panes: Vec<PaneCut>,
     /// Coarse bricks made, in all (the `cut.builds` counter's total).
@@ -142,6 +147,7 @@ impl Default for PaneCuts {
     fn default() -> Self {
         Self {
             live: None,
+            live_id: 0,
             world: None,
             panes: Vec::new(),
             built: 0,
@@ -297,6 +303,7 @@ impl PaneCuts {
                 l.set_chunk_sink(self.chunk_sink.clone());
             }
             self.live = live;
+            self.live_id = self.live_id.wrapping_add(1).max(1);
             self.world = Some(Arc::clone(world));
             self.panes.clear();
             self.byte_node_cap = None;
@@ -354,6 +361,11 @@ impl PaneCuts {
         let list: Vec<Entry> = run.cut.drawn;
         let needed: Vec<Entry> = run.cut.needed;
         let changed = slot.list != list || slot.needed != needed;
+        let payload_changed = changed
+            || slot.view != Some(view)
+            || slot.state.tau_eff_milli != state.tau_eff_milli
+            || slot.tau_app_eff_milli != run.tau_app_eff_milli
+            || slot.limited != run.cut.limited;
         slot.view = Some(view);
         if let Some(c) = centre {
             slot.centre = c;
@@ -366,6 +378,9 @@ impl PaneCuts {
         slot.provisional = run.provisional;
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
+        if payload_changed {
+            slot.handover_stamp = slot.handover_stamp.wrapping_add(1).max(1);
+        }
         if changed || run.provisional > 0 {
             slot.fast_forward_cache = None;
         }
@@ -579,6 +594,9 @@ impl PaneCuts {
                     if after_drawn != before_drawn || !pane.waiting.is_empty() {
                         changed = true;
                     }
+                    if after_drawn != before_drawn {
+                        pane.handover_stamp = pane.handover_stamp.wrapping_add(1).max(1);
+                    }
                     pane.waiting.clear();
                     pane.held = 0;
                 }
@@ -590,6 +608,9 @@ impl PaneCuts {
                     cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
                 });
             moves += step.moves.len() as u64;
+            if drawn_changed {
+                pane.handover_stamp = pane.handover_stamp.wrapping_add(1).max(1);
+            }
             if drawn_changed || step.waiting != pane.waiting {
                 changed = true;
             }
@@ -600,6 +621,15 @@ impl PaneCuts {
             cav_prof::count!(work, "handover.moves", moves);
         }
         changed
+    }
+
+    /// Stamp identifying `pane`'s current `cut_list` / `CutHandover` payload (`(live_id,
+    /// handover_stamp, live_known)`), or `None` when the pane takes no cut.
+    #[must_use]
+    pub fn cut_stamp(&self, pane: usize) -> Option<(u64, u64, usize)> {
+        let live = self.live.as_ref()?;
+        let p = self.panes.get(pane).filter(|p| p.view.is_some())?;
+        Some((self.live_id, p.handover_stamp, live.known()))
     }
 
     /// Pane `pane`'s [`CutHandover`] payload for the renderer's [`Handover`], or `None` when the

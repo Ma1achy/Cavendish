@@ -268,6 +268,17 @@ impl Handover {
         self.drawn.iter().copied().collect()
     }
 
+    /// Writes the drawn nodes in ascending order into `out`, reusing its allocation.
+    pub fn drawn_into(&self, out: &mut Vec<NodeKey>) {
+        out.clear();
+        out.extend(self.drawn.iter().copied());
+    }
+
+    /// Iterates the drawn nodes in ascending order without allocating.
+    pub fn drawn_iter(&self) -> impl Iterator<Item = NodeKey> + '_ {
+        self.drawn.iter().copied()
+    }
+
     /// The number of steps taken.
     #[must_use]
     pub fn frames(&self) -> u64 {

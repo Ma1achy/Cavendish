@@ -2231,7 +2231,10 @@ impl Engine {
         );
         // The cut and handover each camera draws, for the renderer.
         let world = &self.world;
-        self.lods.set_cuts(|pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)));
+        self.lods.set_cuts_stamped(
+            |pane| world.cut_stamp(pane),
+            |pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)),
+        );
         // `self.lods` now holds the refreshed cut/handover; clear `cut_dirty` so a subsequent
         // `poll()` only re-refreshes cuts when `world.step` itself advances them.
         let _ = self.world.take_cut_dirty();
@@ -3529,5 +3532,28 @@ mod tests {
         assert!(engine.unsaved());
         engine.run_line("load room").unwrap();
         assert!(!engine.unsaved());
+    }
+
+    #[test]
+    fn lods_refresh_and_cut_stamp_cache_preserve_payload_across_camera_orbits() {
+        let spec = crate::world::tests::cut_spec();
+        let mut engine = Engine::new();
+        engine.apply(Command::Load(Box::new(spec))).unwrap();
+        let before = engine.frame(0).unwrap().lod.unwrap().clone();
+        assert!(before.handover.is_some(), "cut handover must be populated");
+
+        // Pure camera orbit within the same cut must preserve the exact handover payload.
+        engine.apply(Command::View(ViewCommand::Orbit { pane: 0, yaw: 33.0, pitch: 22.0 })).unwrap();
+        let after_orbit = engine.frame(0).unwrap().lod.unwrap().clone();
+        assert_eq!(after_orbit.handover, before.handover);
+        assert_eq!(after_orbit.cut, before.cut);
+
+        // Switching overlay must invalidate Lods::refresh key and update overlay cleanly.
+        let mut overlay = engine.view(0).overlay;
+        overlay.world = cav_sim::world::lod_view::WorldOverlay::Level;
+        engine.apply(Command::View(ViewCommand::Overlay { pane: 0, overlay })).unwrap();
+        let after_overlay = engine.frame(0).unwrap().lod.unwrap();
+        assert_eq!(after_overlay.overlay, cav_sim::world::lod_view::WorldOverlay::Level);
+        assert!(after_overlay.handover.is_some());
     }
 }

@@ -1726,8 +1726,12 @@ impl Renderer {
             cav_prof::span!(L1, "render.prepare");
             let has_scene_geom =
                 !frame.scene.bodies.is_empty() || frame.lod.is_some_and(|l| !l.boxes.is_empty());
-            let audio_overlay =
-                self.audio_overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let want_audio_overlay = frame.view.overlay.audio_rays || frame.view.overlay.audio_probes;
+            let audio_overlay = if want_audio_overlay {
+                self.audio_overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+            } else {
+                None
+            };
             let things = {
                 if has_scene_geom {
                     cav_prof::span!(L2, "render.scene");
@@ -1775,12 +1779,8 @@ impl Renderer {
                 }
             };
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
-            let sway_rules = frame
-                .scene
-                .world
-                .as_ref()
-                .map(|w| cav_sim::materials::sway_rules(&w.materials))
-                .unwrap_or_default();
+            let mats = frame.scene.world.as_ref().map_or(&[][..], |w| w.materials.as_slice());
+            let max_world_inflate = world.sync_visual_sway_from_materials(mats);
             let rig_sway_rule = frame
                 .scene
                 .materials
@@ -1790,9 +1790,6 @@ impl Renderer {
                 .unwrap_or_else(|| {
                     crate::sway::SwayRule::from_spec(&cav_sim::materials::SwayRuleSpec::oak_foliage())
                 });
-            let max_world_inflate = sway_rules.as_chunks::<2>().0.iter().fold(0.0f32, |m, pair| {
-                m.max(crate::sway::SwayRule { row0: pair[0], row1: pair[1] }.max_amplitude_m())
-            });
             let wind_state = crate::sway::WindFrameState::resolve(
                 frame.scene,
                 frame.time,
@@ -1800,7 +1797,7 @@ impl Renderer {
                 resolved_look.visual_sway,
                 max_world_inflate,
             );
-            world.set_visual_sway(wind_state, sway_rules);
+            world.set_wind_state(wind_state);
             let rain_ctrl = *self.rain_control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let wetness = resolved_look.weather.map_or(0.0, |w| w.ground_wetness as f32);
             world.set_rain(wetness, rain_ctrl == crate::rain::RainControl::DryAlbedo);

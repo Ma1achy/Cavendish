@@ -2639,8 +2639,15 @@ impl Shell {
         self.keys(&ctx);
         self.layout.reset_for(ui.max_rect());
         // The window's title says the scene and whether it has unsaved edits.
-        let title = self.title();
-        if title != self.title_said {
+        let name = self.engine.spec().name.as_str();
+        let suffix = if self.unsaved() { " *" } else { "" };
+        let title_current = self
+            .title_said
+            .strip_prefix("Cavendish · ")
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|n| n == name);
+        if !title_current {
+            let title = self.title();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title_said = title;
         }

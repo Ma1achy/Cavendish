@@ -227,6 +227,7 @@ pub struct SunShadowWindows {
     windows: ShadowWindows,
     levels: [u32; SUN_SHADOW_LEVELS],
     last_world: Option<u64>,
+    last_world_rev: Option<u64>,
     last_omit_coarse: bool,
     last_occ_fp: Option<u64>,
     force_full_upload: [bool; SUN_SHADOW_LEVELS],
@@ -253,6 +254,7 @@ impl SunShadowWindows {
             windows: ShadowWindows::with_levels(levels),
             levels,
             last_world: None,
+            last_world_rev: None,
             last_omit_coarse: false,
             last_occ_fp: None,
             force_full_upload: [false; SUN_SHADOW_LEVELS],
@@ -301,12 +303,19 @@ impl SunShadowWindows {
             self.cached_lookup = None;
             self.stamp_cache.clear();
             self.last_world = Some(frame.world);
+            self.last_world_rev = None;
             self.last_omit_coarse = omit_coarse_bricks;
             self.last_occ_fp = None;
         }
-        let occ_fp = frame_occ_fingerprint(frame, omit_coarse_bricks);
-        let occ_changed = reset || self.last_occ_fp != Some(occ_fp);
-        self.last_occ_fp = Some(occ_fp);
+        let occ_changed = if !reset && frame.revision != 0 && self.last_world_rev == Some(frame.revision) {
+            false
+        } else {
+            let occ_fp = frame_occ_fingerprint(frame, omit_coarse_bricks);
+            let changed = reset || self.last_occ_fp != Some(occ_fp);
+            self.last_occ_fp = Some(occ_fp);
+            changed
+        };
+        self.last_world_rev = (frame.revision != 0).then_some(frame.revision);
 
         let mut new_chunks: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
         let mut new_bricks: Vec<(u8, ChunkKey, &Arc<Brick>)> = Vec::new();
@@ -2672,6 +2681,64 @@ mod tests {
             stamp_brick(&mut g5_fast, clip, 5, b5_arc.key, &b5_arc, &empty_lookup, &mut cache);
             stamp_leaves(&mut g5_ref, clip, [0, 0, 0], 5, &eff5);
             assert_eq!(g5_fast.words(), g5_ref.words(), "L5 brick mismatch at shift {shift}");
+        }
+    }
+
+    #[test]
+    fn sync_world_frame_revision_fast_path_matches_full_fingerprint() {
+        use cav_core::voxel::Leaf;
+        use cav_core::voxel::world::{ChunkCells, WorldGrid};
+        let mut frame = WorldFrame {
+            grid: Some(WorldGrid { origin: cav_core::Vec3::ZERO, pitch: 0.25, supersample: 1 }),
+            world: 42,
+            revision: 1,
+            ..WorldFrame::default()
+        };
+        let k0 = ChunkKey::new(0, 0, 0);
+        frame.chunks.insert(
+            k0,
+            Arc::new(ChunkCells {
+                key: k0,
+                leaves: vec![Leaf { key: 0, level: 3, count: 1, material: 0 }],
+                palette: vec![0],
+            }),
+        );
+
+        let mut fast = SunShadowWindows::new();
+        let mut full = SunShadowWindows::new();
+
+        for step in 0..4 {
+            let target = [f64::from(step) * 0.5, 0.0, 0.0];
+            fast.sync_world_frame(&frame, target, 60.0, false);
+            let mut unversioned = frame.clone();
+            unversioned.revision = 0;
+            full.sync_world_frame(&unversioned, target, 60.0, false);
+            for lvl in 0..SUN_SHADOW_LEVELS {
+                assert_eq!(
+                    fast.windows.words(lvl),
+                    full.windows.words(lvl),
+                    "step {step} level {lvl} mismatch"
+                );
+            }
+        }
+
+        // Bumping revision on a new chunk arrival must sync the new chunk identically.
+        let k1 = ChunkKey::new(1, 0, 0);
+        frame.chunks.insert(
+            k1,
+            Arc::new(ChunkCells {
+                key: k1,
+                leaves: vec![Leaf { key: 0, level: 2, count: 1, material: 0 }],
+                palette: vec![0],
+            }),
+        );
+        frame.revision = 2;
+        fast.sync_world_frame(&frame, [1.5, 0.0, 0.0], 60.0, false);
+        let mut unversioned = frame.clone();
+        unversioned.revision = 0;
+        full.sync_world_frame(&unversioned, [1.5, 0.0, 0.0], 60.0, false);
+        for lvl in 0..SUN_SHADOW_LEVELS {
+            assert_eq!(fast.windows.words(lvl), full.windows.words(lvl), "post-bump level {lvl} mismatch");
         }
     }
 }
