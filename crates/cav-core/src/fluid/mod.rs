@@ -15,11 +15,13 @@
 //!   and optional Helmholtz term `lambda * p` (`lambda <= 0`, zero by default).
 //! - Exact world-voxel occupancy adapter from [`ChunkCells`] and [`WorldGrid`] into solid cell
 //!   and open-face fraction masks (`ax, ay, az`).
+//! - Conservative cut-cell stamping and coupled moving-body projection (`TASK-S8-02`, [`stamp`]).
 //! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
 //!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
 
 pub mod cavity;
 mod pressure;
+pub mod stamp;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +33,7 @@ pub use cavity::{
     run_heated_cavity,
 };
 pub use pressure::{MultigridLevel, PressureStats};
+pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
 
 use crate::Vec3;
 use crate::voxel::morton::decode;
@@ -916,6 +919,20 @@ pub struct StepReport {
     pub pressure: PressureStats,
 }
 
+/// Per-step diagnostics returned by [`MacGrid::step_with_moving_bodies`] and
+/// [`MacGrid::step_with_stamped`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovingBodyStepReport {
+    /// Core projection step report (`courant`, `max_div_before`, `max_div_after`, `pressure`).
+    pub step: StepReport,
+    /// Sum of Poisson right-hand side `sum_fluid rhs` prior to compatibility mean subtraction.
+    pub rhs_sum: f64,
+    /// Total stamped solid volume `sum(f_s) * h^3`, cubic metres.
+    pub displaced_volume: f64,
+    /// Total fluid + displaced-body mass `sum(vol_frac * rho_fluid + solid_density) * h^3`, kg.
+    pub total_mass_kg: f64,
+}
+
 impl<T: FluidScalar> MacGrid<T> {
     /// Creates a quiescent fluid state (`u = v = w = 0`, `theta = 0`, `p = 0`) with `mask`.
     ///
@@ -1250,13 +1267,28 @@ impl<T: FluidScalar> MacGrid<T> {
     /// Computes discrete divergence `div u` on all fluid cells (`0.0` on solid cells) and
     /// returns `max_cell |div u|` (propagates `NaN`).
     pub fn compute_divergence(&mut self) -> f64 {
+        self.compute_divergence_inner(None)
+    }
+
+    /// Computes coupled fluid-plus-body discrete divergence `div(a u + (1 - a) u_body)` on all
+    /// fluid cells (`0.0` on solid cells) and returns `max_cell |div_total|` (propagates `NaN`, or
+    /// returns `NaN` if `stamped.dims != self.dims`).
+    pub fn compute_total_divergence(&mut self, stamped: &StampedField) -> f64 {
+        if stamped.dims != self.dims {
+            return f64::NAN;
+        }
+        self.compute_divergence_inner(Some(stamped))
+    }
+
+    fn compute_divergence_inner(&mut self, stamped: Option<&StampedField>) -> f64 {
+        let mask = stamped.map_or(&self.mask, |s| &s.mask);
         let inv_h = T::from_f64(1.0 / self.dims.h);
         let mut max_div = 0.0_f64;
         for k in 0..self.dims.nz {
             for j in 0..self.dims.ny {
                 for i in 0..self.dims.nx {
                     let c = self.dims.cell_idx(i, j, k);
-                    if self.mask.solid[c] != 0 {
+                    if mask.solid[c] != 0 {
                         self.div[c] = T::ZERO;
                         continue;
                     }
@@ -1267,15 +1299,33 @@ impl<T: FluidScalar> MacGrid<T> {
                     let w_lo = self.dims.w_idx(i, j, k);
                     let w_hi = self.dims.w_idx(i, j, k + 1);
 
-                    let fx = T::from_f64(self.mask.ax[u_hi])
-                        .mul(self.u[u_hi])
-                        .sub(T::from_f64(self.mask.ax[u_lo]).mul(self.u[u_lo]));
-                    let fy = T::from_f64(self.mask.ay[v_hi])
-                        .mul(self.v[v_hi])
-                        .sub(T::from_f64(self.mask.ay[v_lo]).mul(self.v[v_lo]));
-                    let fz = T::from_f64(self.mask.az[w_hi])
-                        .mul(self.w[w_hi])
-                        .sub(T::from_f64(self.mask.az[w_lo]).mul(self.w[w_lo]));
+                    let flux = |a: f64, u: T, ub: Option<f64>| -> T {
+                        let fu = T::from_f64(a).mul(u);
+                        if let Some(ub_val) = ub
+                            && a < 1.0
+                            && ub_val != 0.0
+                        {
+                            fu.add(T::from_f64((1.0 - a) * ub_val))
+                        } else {
+                            fu
+                        }
+                    };
+
+                    let fx = flux(mask.ax[u_hi], self.u[u_hi], stamped.map(|s| s.u_body_x[u_hi])).sub(flux(
+                        mask.ax[u_lo],
+                        self.u[u_lo],
+                        stamped.map(|s| s.u_body_x[u_lo]),
+                    ));
+                    let fy = flux(mask.ay[v_hi], self.v[v_hi], stamped.map(|s| s.u_body_y[v_hi])).sub(flux(
+                        mask.ay[v_lo],
+                        self.v[v_lo],
+                        stamped.map(|s| s.u_body_y[v_lo]),
+                    ));
+                    let fz = flux(mask.az[w_hi], self.w[w_hi], stamped.map(|s| s.u_body_z[w_hi])).sub(flux(
+                        mask.az[w_lo],
+                        self.w[w_lo],
+                        stamped.map(|s| s.u_body_z[w_lo]),
+                    ));
                     let d = fx.add(fy).add(fz).mul(inv_h);
                     self.div[c] = d;
                     max_div = nan_max(max_div, d.to_f64().abs());
@@ -1285,12 +1335,498 @@ impl<T: FluidScalar> MacGrid<T> {
         max_div
     }
 
+    /// Applies a pre-stamped [`StampedField`] mask to this grid, initialising any freshly
+    /// uncovered fluid cells from their already-fluid neighbours, rebuilding the multigrid
+    /// hierarchy, and zeroing velocities on closed faces (`a_f == 0`).
+    ///
+    /// # Errors
+    /// Returns [`FluidError::MaskMismatch`] if `stamped.dims != self.dims`.
+    pub fn apply_moving_bodies(&mut self, stamped: &StampedField) -> Result<(), FluidError> {
+        if stamped.dims != self.dims {
+            return Err(FluidError::MaskMismatch("StampedField dimensions do not match grid".into()));
+        }
+        let mut uncovered: Vec<(usize, T)> = Vec::new();
+        let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = self.dims.cell_idx(i, j, k);
+                    if self.mask.solid[c] != 0 && stamped.mask.solid[c] == 0 {
+                        let mut num = 0.0_f64;
+                        let mut den = 0.0_f64;
+                        for nk in k.saturating_sub(1)..=(k + 1).min(nz - 1) {
+                            for nj in j.saturating_sub(1)..=(j + 1).min(ny - 1) {
+                                for ni in i.saturating_sub(1)..=(i + 1).min(nx - 1) {
+                                    let nb = self.dims.cell_idx(ni, nj, nk);
+                                    if self.mask.solid[nb] == 0 && stamped.mask.solid[nb] == 0 {
+                                        let w = stamped.mask.vol_frac[nb];
+                                        num += w * self.theta[nb].to_f64();
+                                        den += w;
+                                    }
+                                }
+                            }
+                        }
+                        if den > 0.0 {
+                            uncovered.push((c, T::from_f64(num / den)));
+                        }
+                    }
+                }
+            }
+        }
+        for (c, th) in uncovered {
+            self.theta[c] = th;
+        }
+        self.set_mask(stamped.mask.clone())
+    }
+
+    /// Computes the coupled moving-body Poisson right-hand side sum `sum_fluid rhs` without
+    /// modifying the grid state (useful for verifying sealed-box flux compatibility).
+    ///
+    /// # Errors
+    /// Returns [`FluidError::MaskMismatch`] if `stamped.dims != self.dims` or
+    /// [`FluidError::InvalidParams`] if `dt` is non-positive or non-finite.
+    pub fn moving_body_rhs_sum(&self, stamped: &StampedField, dt: f64) -> Result<f64, FluidError> {
+        if stamped.dims != self.dims {
+            return Err(FluidError::MaskMismatch("StampedField dimensions do not match grid".into()));
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
+        let inv_h = T::from_f64(1.0 / self.dims.h);
+        let scale = T::from_f64(-(self.dims.h * self.dims.h) / dt);
+        let use_body = stamped.control != StampControl::ZeroBodyFluxControl;
+        let mut sum = 0.0_f64;
+        for k in 0..self.dims.nz {
+            for j in 0..self.dims.ny {
+                for i in 0..self.dims.nx {
+                    let c = self.dims.cell_idx(i, j, k);
+                    if stamped.mask.solid[c] != 0 {
+                        continue;
+                    }
+                    let d = self.cell_div_for_rhs(stamped, i, j, k, inv_h, use_body);
+                    sum += scale.mul(d).to_f64();
+                }
+            }
+        }
+        Ok(sum)
+    }
+
+    #[inline]
+    fn cell_div_for_rhs(
+        &self,
+        stamped: &StampedField,
+        i: usize,
+        j: usize,
+        k: usize,
+        inv_h: T,
+        use_body: bool,
+    ) -> T {
+        let u_lo = self.dims.u_idx(i, j, k);
+        let u_hi = self.dims.u_idx(i + 1, j, k);
+        let v_lo = self.dims.v_idx(i, j, k);
+        let v_hi = self.dims.v_idx(i, j + 1, k);
+        let w_lo = self.dims.w_idx(i, j, k);
+        let w_hi = self.dims.w_idx(i, j, k + 1);
+
+        let flux = |a: f64, u: T, ub: f64| -> T {
+            let fu = T::from_f64(a).mul(u);
+            if use_body && a < 1.0 && ub != 0.0 { fu.add(T::from_f64((1.0 - a) * ub)) } else { fu }
+        };
+
+        let fx = flux(stamped.mask.ax[u_hi], self.u[u_hi], stamped.u_body_x[u_hi]).sub(flux(
+            stamped.mask.ax[u_lo],
+            self.u[u_lo],
+            stamped.u_body_x[u_lo],
+        ));
+        let fy = flux(stamped.mask.ay[v_hi], self.v[v_hi], stamped.u_body_y[v_hi]).sub(flux(
+            stamped.mask.ay[v_lo],
+            self.v[v_lo],
+            stamped.u_body_y[v_lo],
+        ));
+        let fz = flux(stamped.mask.az[w_hi], self.w[w_hi], stamped.u_body_z[w_hi]).sub(flux(
+            stamped.mask.az[w_lo],
+            self.w[w_lo],
+            stamped.u_body_z[w_lo],
+        ));
+        fx.add(fy).add(fz).mul(inv_h)
+    }
+
+    /// Projects the current velocity field onto the moving-body compatibility manifold
+    /// `div(a u + (1 - a) u_body) == 0` (or `lambda * dt * p` when `helmholtz_lambda != 0`),
+    /// returning `(PressureStats, rhs_sum)`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::MaskMismatch`] if `stamped.dims != self.dims` or `self.mask != stamped.mask`,
+    /// or [`FluidError::InvalidParams`] if `dt` is invalid or sealed-box net flux compatibility fails
+    /// (`|sum rhs|` exceeds precision tolerance when `helmholtz_lambda == 0`).
+    pub fn project_moving_bodies(
+        &mut self,
+        stamped: &StampedField,
+        dt: f64,
+    ) -> Result<(PressureStats, f64), FluidError> {
+        if stamped.dims != self.dims {
+            return Err(FluidError::MaskMismatch("StampedField dimensions do not match grid".into()));
+        }
+        if self.mask != stamped.mask {
+            return Err(FluidError::MaskMismatch(
+                "MacGrid mask does not match StampedField mask; call apply_moving_bodies first".into(),
+            ));
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
+
+        let inv_h = T::from_f64(1.0 / self.dims.h);
+        let scale = T::from_f64(-(self.dims.h * self.dims.h) / dt);
+        let use_body = stamped.control != StampControl::ZeroBodyFluxControl;
+
+        let mut rhs_sum = 0.0_f64;
+        let mut rhs_abs_max = 0.0_f64;
+        let mut fluid_count = 0usize;
+
+        for k in 0..self.dims.nz {
+            for j in 0..self.dims.ny {
+                for i in 0..self.dims.nx {
+                    let c = self.dims.cell_idx(i, j, k);
+                    if self.mask.solid[c] != 0 {
+                        self.rhs[c] = T::ZERO;
+                        continue;
+                    }
+                    let d = self.cell_div_for_rhs(stamped, i, j, k, inv_h, use_body);
+                    let r = scale.mul(d);
+                    self.rhs[c] = r;
+                    let r_f64 = r.to_f64();
+                    rhs_sum += r_f64;
+                    rhs_abs_max = nan_max(rhs_abs_max, r_f64.abs());
+                    fluid_count += 1;
+                }
+            }
+        }
+
+        if self.params.helmholtz_lambda == 0.0 {
+            let rel_scale = if std::mem::size_of::<T>() == 8 { 1e-8 } else { 1e-3 };
+            let compat_tol = rel_scale * (rhs_abs_max * (fluid_count as f64).sqrt()).max(1.0);
+            if !rhs_sum.is_finite() || rhs_sum.abs() > compat_tol {
+                return Err(FluidError::InvalidParams(format!(
+                    "moving-body flux violates sealed-box compatibility: |sum rhs| = {:.3e} > {compat_tol:.3e}",
+                    rhs_sum.abs()
+                )));
+            }
+        }
+
+        let stats = self.solve_and_apply_pressure(dt)?;
+        Ok((stats, rhs_sum))
+    }
+
+    /// Net volume flux across x-plane `i in 0..=nx`, `sum_{j,k} (a_x u + (1 - a_x) u_body_x) * h^2` (`m^3/s`).
+    #[must_use]
+    pub fn cross_section_volume_flux_x(&self, stamped: &StampedField, i: usize) -> f64 {
+        assert_eq!(stamped.dims, self.dims, "StampedField dimensions do not match grid");
+        assert!(i <= self.dims.nx, "x-plane index {i} out of bounds (nx = {})", self.dims.nx);
+        let mut sum = 0.0_f64;
+        for k in 0..self.dims.nz {
+            for j in 0..self.dims.ny {
+                let idx = self.dims.u_idx(i, j, k);
+                let a = stamped.mask.ax[idx];
+                let flux = a * self.u[idx].to_f64() + (1.0 - a) * stamped.u_body_x[idx];
+                sum += flux;
+            }
+        }
+        sum * self.dims.h * self.dims.h
+    }
+
+    /// Net volume flux across y-plane `j in 0..=ny`, `sum_{i,k} (a_y v + (1 - a_y) u_body_y) * h^2` (`m^3/s`).
+    #[must_use]
+    pub fn cross_section_volume_flux_y(&self, stamped: &StampedField, j: usize) -> f64 {
+        assert_eq!(stamped.dims, self.dims, "StampedField dimensions do not match grid");
+        assert!(j <= self.dims.ny, "y-plane index {j} out of bounds (ny = {})", self.dims.ny);
+        let mut sum = 0.0_f64;
+        for k in 0..self.dims.nz {
+            for i in 0..self.dims.nx {
+                let idx = self.dims.v_idx(i, j, k);
+                let a = stamped.mask.ay[idx];
+                let flux = a * self.v[idx].to_f64() + (1.0 - a) * stamped.u_body_y[idx];
+                sum += flux;
+            }
+        }
+        sum * self.dims.h * self.dims.h
+    }
+
+    /// Net volume flux across z-plane `k in 0..=nz`, `sum_{i,j} (a_z w + (1 - a_z) u_body_z) * h^2` (`m^3/s`).
+    #[must_use]
+    pub fn cross_section_volume_flux_z(&self, stamped: &StampedField, k: usize) -> f64 {
+        assert_eq!(stamped.dims, self.dims, "StampedField dimensions do not match grid");
+        assert!(k <= self.dims.nz, "z-plane index {k} out of bounds (nz = {})", self.dims.nz);
+        let mut sum = 0.0_f64;
+        for j in 0..self.dims.ny {
+            for i in 0..self.dims.nx {
+                let idx = self.dims.w_idx(i, j, k);
+                let a = stamped.mask.az[idx];
+                let flux = a * self.w[idx].to_f64() + (1.0 - a) * stamped.u_body_z[idx];
+                sum += flux;
+            }
+        }
+        sum * self.dims.h * self.dims.h
+    }
+
+    /// Signed per-cell displaced-air density anomaly relative to uniform background `rho_0`,
+    /// `delta_rho = vol_frac * rho_0 * (1 - beta * theta) - rho_0` (`kg/m^3`), ready for
+    /// gravity-read coupling (`TASK-S8-05`).
+    #[must_use]
+    pub fn displaced_air_density_anomaly(&self, stamped: &StampedField) -> Vec<f64> {
+        assert_eq!(stamped.dims, self.dims, "StampedField dimensions do not match grid");
+        let rho0 = self.params.rho0;
+        let beta = self.params.beta;
+        stamped
+            .mask
+            .vol_frac
+            .iter()
+            .zip(self.theta.iter())
+            .map(|(&vf, &th)| {
+                let rho_fluid = rho0 * (1.0 - beta * th.to_f64());
+                vf * rho_fluid - rho0
+            })
+            .collect()
+    }
+
+    /// Total fluid plus displaced-body mass `sum(vol_frac * rho_fluid + solid_density) * h^3`, kg.
+    #[must_use]
+    pub fn total_mass_kg(&self, stamped: &StampedField) -> f64 {
+        assert_eq!(stamped.dims, self.dims, "StampedField dimensions do not match grid");
+        let rho0 = self.params.rho0;
+        let beta = self.params.beta;
+        let h3 = self.dims.h * self.dims.h * self.dims.h;
+        let sum: f64 = stamped
+            .mask
+            .vol_frac
+            .iter()
+            .zip(self.theta.iter())
+            .zip(stamped.solid_density_kg_m3.iter())
+            .map(|((&vf, &th), &rho_s)| vf * rho0 * (1.0 - beta * th.to_f64()) + rho_s)
+            .sum();
+        sum * h3
+    }
+
     /// Advances the fluid state by one projection step of duration `dt` seconds.
     ///
     /// # Errors
     /// Returns [`FluidError`] if `dt` fails the directional Courant check (`courant >= 0.5`),
     /// violates the explicit diffusive stability limit, or pressure projection fails.
     pub fn step(&mut self, dt: f64) -> Result<StepReport, FluidError> {
+        let (report, _) = self.step_inner(dt, None)?;
+        Ok(report)
+    }
+
+    /// Stamps `bodies` conservatively onto a sealed box and advances one coupled moving-body
+    /// projection step of duration `dt` seconds.
+    ///
+    /// For `TimeIntegrator::SspRk2` and `TimeIntegrator::SspRk3`, body centres advance linearly to
+    /// intermediate stage times (`x_0 + v * stage_dt`) and are re-stamped at each stage.
+    ///
+    /// Note on viscous/momentum walls: explicit momentum advection and viscosity (`nu`) treat
+    /// closed solid faces with homogeneous wall velocity (`no_slip` / `free_slip`), while the
+    /// moving-body kinematic flux condition `div(a u + (1 - a) u_body) = 0` is enforced strictly
+    /// at every pressure projection and carried conservatively in scalar (`theta`) advection.
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if body validation, stamping, CFL/diffusion stability, compatibility,
+    /// or pressure projection fails.
+    pub fn step_with_moving_bodies(
+        &mut self,
+        bodies: &[StampedBody],
+        dt: f64,
+        control: StampControl,
+    ) -> Result<MovingBodyStepReport, FluidError> {
+        self.step_with_moving_bodies_with_base(None, bodies, dt, control)
+    }
+
+    /// Stamps `bodies` conservatively over an optional static obstacle `base_mask` and advances one
+    /// coupled moving-body projection step of duration `dt` seconds.
+    ///
+    /// Supports `ForwardEuler`, `SspRk2`, and `SspRk3` by advancing moving body centres to
+    /// intermediate RK stage times.
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if `base_mask` mismatches `dims`, body validation fails, stability
+    /// checks fail, sealed-box compatibility fails, or pressure projection fails.
+    pub fn step_with_moving_bodies_with_base(
+        &mut self,
+        base_mask: Option<&SolidMask>,
+        bodies: &[StampedBody],
+        dt: f64,
+        control: StampControl,
+    ) -> Result<MovingBodyStepReport, FluidError> {
+        if let Some(base) = base_mask
+            && base.dims != self.dims
+        {
+            return Err(FluidError::MaskMismatch("base SolidMask dimensions do not match grid".into()));
+        }
+        let stamped0 = stamp::stamp_bodies_with_base(self.dims, base_mask, bodies, control)?;
+        match self.params.time_integrator {
+            TimeIntegrator::ForwardEuler => self.step_with_stamped(&stamped0, dt),
+            TimeIntegrator::SspRk2 | TimeIntegrator::SspRk3 => {
+                self.step_moving_bodies_rk(base_mask, bodies, stamped0, dt, control)
+            }
+        }
+    }
+
+    /// Applies a pre-stamped [`StampedField`] and advances one coupled moving-body projection step
+    /// of duration `dt` seconds.
+    ///
+    /// Note on viscous/momentum walls: explicit momentum advection and viscosity (`nu`) treat
+    /// closed solid faces with homogeneous wall velocity (`no_slip` / `free_slip`), while scalar
+    /// (`theta`) advection uses the coupled moving-body flux `a u + (1 - a) u_body` with
+    /// conservative small-cell flux redistribution (`vol_frac >= 0.5`).
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if `stamped` mismatches dimensions, `TimeIntegrator::SspRk2`/`SspRk3`
+    /// is used with non-zero body velocity (use [`Self::step_with_moving_bodies`] so body centres
+    /// advance at RK stages), `dt` fails stability checks, sealed-box compatibility fails, or
+    /// pressure projection fails.
+    pub fn step_with_stamped(
+        &mut self,
+        stamped: &StampedField,
+        dt: f64,
+    ) -> Result<MovingBodyStepReport, FluidError> {
+        if stamped.dims != self.dims {
+            return Err(FluidError::MaskMismatch("StampedField dimensions do not match grid".into()));
+        }
+        let has_moving_vel = stamped_has_nonzero_body_vel(stamped);
+        if self.params.time_integrator != TimeIntegrator::ForwardEuler && has_moving_vel {
+            return Err(FluidError::InvalidParams(
+                "SspRk2/SspRk3 with moving bodies requires step_with_moving_bodies so body centres advance at RK stages"
+                    .into(),
+            ));
+        }
+        let same_mask = self.mask == stamped.mask;
+        let has_flow = self.max_speed() > 0.0;
+        self.apply_moving_bodies(stamped)?;
+        let (step, rhs_sum) = if self.params.time_integrator == TimeIntegrator::ForwardEuler
+            && (has_moving_vel || (!same_mask && has_flow))
+        {
+            self.step_forward_euler_moving(dt, stamped)?
+        } else {
+            self.step_inner(dt, Some(stamped))?
+        };
+        let displaced_volume = stamped.total_solid_volume();
+        let total_mass_kg = self.total_mass_kg(stamped);
+        Ok(MovingBodyStepReport { step, rhs_sum, displaced_volume, total_mass_kg })
+    }
+
+    fn step_forward_euler_moving(
+        &mut self,
+        dt: f64,
+        stamped: &StampedField,
+    ) -> Result<(StepReport, f64), FluidError> {
+        let courant = self.check_cfl(dt)?;
+        self.check_diffusion_stability(dt)?;
+
+        // Update momentum with theta^n, project to enforce div(a u^{n+1} + (1 - a) u_body) == 0,
+        // and then advect/diffuse theta with the divergence-free coupled face flux.
+        self.advect_diffuse_momentum_and_buoyancy(dt);
+        let max_div_before = self.compute_divergence_inner(Some(stamped));
+        let (pressure, rhs_sum) = self.project_step(dt, Some(stamped))?;
+        self.advect_diffuse_scalar_with_stamped(dt, Some(stamped));
+        let max_div_after = self.compute_divergence_inner(Some(stamped));
+        Ok((StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum))
+    }
+
+    fn step_moving_bodies_rk(
+        &mut self,
+        base_mask: Option<&SolidMask>,
+        bodies: &[StampedBody],
+        stamped0: StampedField,
+        dt: f64,
+        control: StampControl,
+    ) -> Result<MovingBodyStepReport, FluidError> {
+        let courant = self.check_cfl(dt)?;
+        self.check_diffusion_stability(dt)?;
+        self.apply_moving_bodies(&stamped0)?;
+        self.ensure_rk_scratch();
+        let rk_solid = stamped0.mask.solid.clone();
+
+        let sync_uncovered_rk = |grid: &mut Self, stage_mask: &SolidMask| {
+            for (c, &was_solid) in rk_solid.iter().enumerate() {
+                if was_solid != 0 && stage_mask.solid[c] == 0 {
+                    grid.rk_theta[c] = grid.theta[c];
+                }
+            }
+        };
+
+        let advance_bodies = |offset: f64| -> Vec<StampedBody> {
+            bodies.iter().map(|b| StampedBody { centre: b.centre + b.velocity * offset, ..*b }).collect()
+        };
+
+        let (step, rhs_sum, final_stamped) = match self.params.time_integrator {
+            TimeIntegrator::SspRk2 => {
+                // Stage 1: q^(1) at t_n + dt from L(q^n, t_n).
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+                self.compute_divergence_inner(Some(&stamped0));
+                let _ = self.project_step(dt, Some(&stamped0))?;
+                self.advect_diffuse_scalar_with_stamped(dt, Some(&stamped0));
+
+                // Stage 2: evaluate at t_n + dt, blend with q^n, and project onto t_n + dt geometry.
+                let bodies1 = advance_bodies(dt);
+                let stamped1 = stamp::stamp_bodies_with_base(self.dims, base_mask, &bodies1, control)?;
+                self.apply_moving_bodies(&stamped1)?;
+                sync_uncovered_rk(self, &stamped1.mask);
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+                self.blend_momentum_from_rk_scratch(T::HALF, T::HALF);
+                let max_div_before = self.compute_divergence_inner(Some(&stamped1));
+                let (pressure, rhs_sum) = self.project_step(dt, Some(&stamped1))?;
+                self.advect_diffuse_scalar_with_stamped(dt, Some(&stamped1));
+                self.blend_scalar_from_rk_scratch(T::HALF, T::HALF);
+                let max_div_after = self.compute_divergence_inner(Some(&stamped1));
+                (StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum, stamped1)
+            }
+            TimeIntegrator::SspRk3 => {
+                // Stage 1: q^(1) at t_n + dt.
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+                self.compute_divergence_inner(Some(&stamped0));
+                let _ = self.project_step(dt, Some(&stamped0))?;
+                self.advect_diffuse_scalar_with_stamped(dt, Some(&stamped0));
+
+                // Stage 2: L(q^(1), t_n + dt) -> q^(2) at t_n + 0.5*dt.
+                let bodies_dt = advance_bodies(dt);
+                let stamped_dt = stamp::stamp_bodies_with_base(self.dims, base_mask, &bodies_dt, control)?;
+                let bodies_half = advance_bodies(0.5 * dt);
+                let stamped_half =
+                    stamp::stamp_bodies_with_base(self.dims, base_mask, &bodies_half, control)?;
+                self.apply_moving_bodies(&stamped_dt)?;
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+                self.apply_moving_bodies(&stamped_half)?;
+                sync_uncovered_rk(self, &stamped_half.mask);
+                self.blend_momentum_from_rk_scratch(T::from_f64(0.75), T::from_f64(0.25));
+                self.compute_divergence_inner(Some(&stamped_half));
+                let _ = self.project_step(dt, Some(&stamped_half))?;
+                self.advect_diffuse_scalar_with_stamped(dt, Some(&stamped_half));
+                self.blend_scalar_from_rk_scratch(T::from_f64(0.75), T::from_f64(0.25));
+
+                // Stage 3: L(q^(2), t_n + 0.5*dt) -> q^(n+1) at t_n + dt.
+                self.advect_diffuse_momentum_and_buoyancy(dt);
+                self.apply_moving_bodies(&stamped_dt)?;
+                sync_uncovered_rk(self, &stamped_dt.mask);
+                self.blend_momentum_from_rk_scratch(T::from_f64(1.0 / 3.0), T::from_f64(2.0 / 3.0));
+                let max_div_before = self.compute_divergence_inner(Some(&stamped_dt));
+                let (pressure, rhs_sum) = self.project_step(dt, Some(&stamped_dt))?;
+                self.advect_diffuse_scalar_with_stamped(dt, Some(&stamped_dt));
+                self.blend_scalar_from_rk_scratch(T::from_f64(1.0 / 3.0), T::from_f64(2.0 / 3.0));
+                let max_div_after = self.compute_divergence_inner(Some(&stamped_dt));
+                (StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum, stamped_dt)
+            }
+            TimeIntegrator::ForwardEuler => unreachable!(),
+        };
+
+        let displaced_volume = final_stamped.total_solid_volume();
+        let total_mass_kg = self.total_mass_kg(&final_stamped);
+        Ok(MovingBodyStepReport { step, rhs_sum, displaced_volume, total_mass_kg })
+    }
+
+    fn step_inner(
+        &mut self,
+        dt: f64,
+        stamped: Option<&StampedField>,
+    ) -> Result<(StepReport, f64), FluidError> {
         let courant = self.check_cfl(dt)?;
         self.check_diffusion_stability(dt)?;
 
@@ -1299,18 +1835,32 @@ impl<T: FluidScalar> MacGrid<T> {
                 self.advect_diffuse_scalar(dt);
                 self.advect_diffuse_momentum_and_buoyancy(dt);
 
-                let max_div_before = self.compute_divergence();
-                let pressure = if self.skip_projection_control {
-                    PressureStats::default()
-                } else {
-                    self.project_pressure(dt)?
-                };
-                let max_div_after = self.compute_divergence();
+                let max_div_before = self.compute_divergence_inner(stamped);
+                let (pressure, rhs_sum) = self.project_step(dt, stamped)?;
+                let max_div_after = self.compute_divergence_inner(stamped);
 
-                Ok(StepReport { courant, max_div_before, max_div_after, pressure })
+                Ok((StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum))
             }
-            TimeIntegrator::SspRk2 => self.step_ssp_rk2(dt, courant),
-            TimeIntegrator::SspRk3 => self.step_ssp_rk3(dt, courant),
+            TimeIntegrator::SspRk2 => self.step_ssp_rk2(dt, courant, stamped),
+            TimeIntegrator::SspRk3 => self.step_ssp_rk3(dt, courant, stamped),
+        }
+    }
+
+    fn project_step(
+        &mut self,
+        dt: f64,
+        stamped: Option<&StampedField>,
+    ) -> Result<(PressureStats, f64), FluidError> {
+        if self.skip_projection_control {
+            let rhs_sum = match stamped {
+                Some(st) => self.moving_body_rhs_sum(st, dt)?,
+                None => 0.0,
+            };
+            return Ok((PressureStats::default(), rhs_sum));
+        }
+        match stamped {
+            Some(st) => self.project_moving_bodies(st, dt),
+            None => Ok((self.project_pressure(dt)?, 0.0)),
         }
     }
 
@@ -1327,7 +1877,7 @@ impl<T: FluidScalar> MacGrid<T> {
         self.rk_theta.copy_from_slice(&self.theta);
     }
 
-    fn blend_from_rk_scratch(&mut self, w0: T, w1: T) {
+    fn blend_momentum_from_rk_scratch(&mut self, w0: T, w1: T) {
         for (dst, &src) in self.u.iter_mut().zip(self.rk_u.iter()) {
             *dst = w0.mul(src).add(w1.mul(*dst));
         }
@@ -1337,9 +1887,17 @@ impl<T: FluidScalar> MacGrid<T> {
         for (dst, &src) in self.w.iter_mut().zip(self.rk_w.iter()) {
             *dst = w0.mul(src).add(w1.mul(*dst));
         }
+    }
+
+    fn blend_scalar_from_rk_scratch(&mut self, w0: T, w1: T) {
         for (dst, &src) in self.theta.iter_mut().zip(self.rk_theta.iter()) {
             *dst = w0.mul(src).add(w1.mul(*dst));
         }
+    }
+
+    fn blend_from_rk_scratch(&mut self, w0: T, w1: T) {
+        self.blend_momentum_from_rk_scratch(w0, w1);
+        self.blend_scalar_from_rk_scratch(w0, w1);
     }
 
     fn unprojected_simultaneous_substep(&mut self, dt: f64) {
@@ -1350,60 +1908,70 @@ impl<T: FluidScalar> MacGrid<T> {
         std::mem::swap(&mut self.theta, &mut self.theta_tmp);
     }
 
-    fn step_ssp_rk2(&mut self, dt: f64, courant: f64) -> Result<StepReport, FluidError> {
+    fn step_ssp_rk2(
+        &mut self,
+        dt: f64,
+        courant: f64,
+        stamped: Option<&StampedField>,
+    ) -> Result<(StepReport, f64), FluidError> {
         self.ensure_rk_scratch();
 
         // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
         self.unprojected_simultaneous_substep(dt);
-        self.compute_divergence();
-        if !self.skip_projection_control {
-            self.project_pressure(dt)?;
-        }
+        self.compute_divergence_inner(stamped);
+        let _ = self.project_step(dt, stamped)?;
 
         // Stage 2: q^(n+1) = P(0.5 * q^n + 0.5 * (q^(1) + dt * L(q^(1)))).
         self.unprojected_simultaneous_substep(dt);
         self.blend_from_rk_scratch(T::HALF, T::HALF);
-        let max_div_before = self.compute_divergence();
-        let pressure =
-            if self.skip_projection_control { PressureStats::default() } else { self.project_pressure(dt)? };
-        let max_div_after = self.compute_divergence();
-        Ok(StepReport { courant, max_div_before, max_div_after, pressure })
+        let max_div_before = self.compute_divergence_inner(stamped);
+        let (pressure, rhs_sum) = self.project_step(dt, stamped)?;
+        let max_div_after = self.compute_divergence_inner(stamped);
+        Ok((StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum))
     }
 
-    fn step_ssp_rk3(&mut self, dt: f64, courant: f64) -> Result<StepReport, FluidError> {
+    fn step_ssp_rk3(
+        &mut self,
+        dt: f64,
+        courant: f64,
+        stamped: Option<&StampedField>,
+    ) -> Result<(StepReport, f64), FluidError> {
         self.ensure_rk_scratch();
 
         // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
         self.unprojected_simultaneous_substep(dt);
-        self.compute_divergence();
-        if !self.skip_projection_control {
-            self.project_pressure(dt)?;
-        }
+        self.compute_divergence_inner(stamped);
+        let _ = self.project_step(dt, stamped)?;
 
         // Stage 2: q^(2) = P(3/4 * q^n + 1/4 * (q^(1) + dt * L(q^(1)))).
         self.unprojected_simultaneous_substep(dt);
         self.blend_from_rk_scratch(T::from_f64(0.75), T::from_f64(0.25));
-        self.compute_divergence();
-        if !self.skip_projection_control {
-            self.project_pressure(dt)?;
-        }
+        self.compute_divergence_inner(stamped);
+        let _ = self.project_step(dt, stamped)?;
 
         // Stage 3: q^(n+1) = P(1/3 * q^n + 2/3 * (q^(2) + dt * L(q^(2)))).
         self.unprojected_simultaneous_substep(dt);
         self.blend_from_rk_scratch(T::from_f64(1.0 / 3.0), T::from_f64(2.0 / 3.0));
-        let max_div_before = self.compute_divergence();
-        let pressure =
-            if self.skip_projection_control { PressureStats::default() } else { self.project_pressure(dt)? };
-        let max_div_after = self.compute_divergence();
-        Ok(StepReport { courant, max_div_before, max_div_after, pressure })
+        let max_div_before = self.compute_divergence_inner(stamped);
+        let (pressure, rhs_sum) = self.project_step(dt, stamped)?;
+        let max_div_after = self.compute_divergence_inner(stamped);
+        Ok((StepReport { courant, max_div_before, max_div_after, pressure }, rhs_sum))
     }
 
     fn advect_diffuse_scalar(&mut self, dt: f64) {
-        self.advect_diffuse_scalar_into_tmp(dt);
+        self.advect_diffuse_scalar_with_stamped(dt, None);
+    }
+
+    fn advect_diffuse_scalar_with_stamped(&mut self, dt: f64, stamped: Option<&StampedField>) {
+        self.advect_diffuse_scalar_into_tmp_with_stamped(dt, stamped);
         std::mem::swap(&mut self.theta, &mut self.theta_tmp);
     }
 
     fn advect_diffuse_scalar_into_tmp(&mut self, dt: f64) {
+        self.advect_diffuse_scalar_into_tmp_with_stamped(dt, None);
+    }
+
+    fn advect_diffuse_scalar_into_tmp_with_stamped(&mut self, dt: f64, stamped: Option<&StampedField>) {
         let nx = self.dims.nx;
         let ny = self.dims.ny;
         let nz = self.dims.nz;
@@ -1413,6 +1981,7 @@ impl<T: FluidScalar> MacGrid<T> {
         let kappa = T::from_f64(self.params.kappa);
         let scheme = self.params.advect_scheme;
         let non_cons = self.params.non_conservative_scalar_control;
+        let mut small_cell_excess: Vec<(usize, usize, usize, f64)> = Vec::new();
 
         for k in 0..nz {
             for j in 0..ny {
@@ -1496,26 +2065,89 @@ impl<T: FluidScalar> MacGrid<T> {
                         continue;
                     }
 
-                    // Exact conservative flux form: sum of outward face fluxes.
-                    let fx_lo = self.scalar_flux_x(i, j, k, h, kappa, scheme);
-                    let fx_hi = self.scalar_flux_x(i + 1, j, k, h, kappa, scheme);
-                    let fy_lo = self.scalar_flux_y(i, j, k, h, kappa, scheme);
-                    let fy_hi = self.scalar_flux_y(i, j + 1, k, h, kappa, scheme);
-                    let fz_lo = self.scalar_flux_z(i, j, k, h, kappa, scheme);
-                    let fz_hi = self.scalar_flux_z(i, j, k + 1, h, kappa, scheme);
+                    // Exact conservative flux form: sum of outward face fluxes, including moving-body
+                    // advection `(1 - a) * u_body` and conservative small-cell flux redistribution
+                    // (`vol_frac < 0.5`) so grazing cells never suffer explicit CFL/diffusion blowup.
+                    let fx_lo = self.scalar_flux_x(i, j, k, h, kappa, scheme, stamped);
+                    let fx_hi = self.scalar_flux_x(i + 1, j, k, h, kappa, scheme, stamped);
+                    let fy_lo = self.scalar_flux_y(i, j, k, h, kappa, scheme, stamped);
+                    let fy_hi = self.scalar_flux_y(i, j + 1, k, h, kappa, scheme, stamped);
+                    let fz_lo = self.scalar_flux_z(i, j, k, h, kappa, scheme, stamped);
+                    let fz_hi = self.scalar_flux_z(i, j, k + 1, h, kappa, scheme, stamped);
 
                     let div_f = fx_hi.sub(fx_lo).add(fy_hi.sub(fy_lo)).add(fz_hi.sub(fz_lo));
-                    let vf = T::from_f64(self.mask.vol_frac[c]);
-                    let denom = h.mul(vf);
-                    self.theta_tmp[c] =
-                        if denom > T::EPS_DIAG { tc.sub(dt_t.mul(div_f).div(denom)) } else { T::ZERO };
+                    let vf = self.mask.vol_frac[c];
+                    if vf >= 0.5 {
+                        let denom = h.mul(T::from_f64(vf));
+                        self.theta_tmp[c] =
+                            if denom > T::EPS_DIAG { tc.sub(dt_t.mul(div_f).div(denom)) } else { T::ZERO };
+                    } else {
+                        let vf_safe = 0.5_f64;
+                        let denom = h.mul(T::from_f64(vf_safe));
+                        self.theta_tmp[c] = tc.sub(dt_t.mul(div_f).div(denom));
+                        let excess = -dt * (div_f.to_f64() / self.dims.h) * (1.0 - vf / vf_safe);
+                        if excess != 0.0 {
+                            small_cell_excess.push((i, j, k, excess));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Conservatively redistribute small-cell excess across fluid 26-neighbours weighted by
+        // `vol_frac[nb]` so `sum(vol_frac * theta)` is conserved without dividing by tiny `vol_frac`.
+        for (i, j, k, excess) in small_cell_excess {
+            let mut w_sum = 0.0_f64;
+            let k_lo = k.saturating_sub(1);
+            let k_hi = (k + 1).min(nz - 1);
+            let j_lo = j.saturating_sub(1);
+            let j_hi = (j + 1).min(ny - 1);
+            let i_lo = i.saturating_sub(1);
+            let i_hi = (i + 1).min(nx - 1);
+            for nk in k_lo..=k_hi {
+                for nj in j_lo..=j_hi {
+                    for ni in i_lo..=i_hi {
+                        if ni == i && nj == j && nk == k {
+                            continue;
+                        }
+                        let nb = self.dims.cell_idx(ni, nj, nk);
+                        if self.mask.solid[nb] == 0 {
+                            w_sum += self.mask.vol_frac[nb];
+                        }
+                    }
+                }
+            }
+            if w_sum > 0.0 {
+                let dtheta_nb = T::from_f64(excess / w_sum);
+                for nk in k_lo..=k_hi {
+                    for nj in j_lo..=j_hi {
+                        for ni in i_lo..=i_hi {
+                            if ni == i && nj == j && nk == k {
+                                continue;
+                            }
+                            let nb = self.dims.cell_idx(ni, nj, nk);
+                            if self.mask.solid[nb] == 0 {
+                                self.theta_tmp[nb] = self.theta_tmp[nb].add(dtheta_nb);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     #[inline]
-    fn scalar_flux_x(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+    #[allow(clippy::too_many_arguments)]
+    fn scalar_flux_x(
+        &self,
+        i: usize,
+        j: usize,
+        k: usize,
+        h: T,
+        kappa: T,
+        scheme: AdvectionScheme,
+        stamped: Option<&StampedField>,
+    ) -> T {
         if i == 0 {
             let cell = self.dims.cell_idx(0, j, k);
             if self.mask.solid[cell] != 0 {
@@ -1531,24 +2163,52 @@ impl<T: FluidScalar> MacGrid<T> {
             return boundary_thermal_flux(self.params.thermal_bc.x_max, self.theta[cell], kappa, h, false);
         }
         let idx = self.dims.u_idx(i, j, k);
-        let a = self.mask.ax[idx];
-        if a <= 0.0 {
+        let c_l = self.dims.cell_idx(i - 1, j, k);
+        let c_r = self.dims.cell_idx(i, j, k);
+        let s_l = self.mask.solid[c_l] != 0;
+        let s_r = self.mask.solid[c_r] != 0;
+        if s_l && s_r {
             return T::ZERO;
         }
-        let vel = self.u[idx];
-        let q_l = self.theta[self.dims.cell_idx(i - 1, j, k)];
-        let q_r = self.theta[self.dims.cell_idx(i, j, k)];
+        let a = self.mask.ax[idx];
+        let ub = stamped.map_or(0.0, |st| {
+            if st.control == StampControl::ZeroBodyFluxControl { 0.0 } else { st.u_body_x[idx] }
+        });
+        if s_l {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_r]) } else { T::ZERO };
+        }
+        if s_r {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_l]) } else { T::ZERO };
+        }
+        if a <= 0.0 && ub == 0.0 {
+            return T::ZERO;
+        }
+        let vel_fluid = T::from_f64(a).mul(self.u[idx]);
+        let vel_eff =
+            if a < 1.0 && ub != 0.0 { vel_fluid.add(T::from_f64((1.0 - a) * ub)) } else { vel_fluid };
+        let q_l = self.theta[c_l];
+        let q_r = self.theta[c_r];
         let open_ll = i >= 2 && self.mask.ax[self.dims.u_idx(i - 1, j, k)] > 0.0;
         let open_rr = i + 1 < self.dims.nx && self.mask.ax[self.dims.u_idx(i + 1, j, k)] > 0.0;
         let q_ll = if open_ll { self.theta[self.dims.cell_idx(i - 2, j, k)] } else { q_l };
         let q_rr = if open_rr { self.theta[self.dims.cell_idx(i + 1, j, k)] } else { q_r };
-        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel, scheme);
-        let diff = kappa.mul(q_r.sub(q_l)).div(h);
-        T::from_f64(a).mul(vel.mul(q_face).sub(diff))
+        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel_eff, scheme);
+        let diff = T::from_f64(a).mul(kappa.mul(q_r.sub(q_l)).div(h));
+        vel_eff.mul(q_face).sub(diff)
     }
 
     #[inline]
-    fn scalar_flux_y(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+    #[allow(clippy::too_many_arguments)]
+    fn scalar_flux_y(
+        &self,
+        i: usize,
+        j: usize,
+        k: usize,
+        h: T,
+        kappa: T,
+        scheme: AdvectionScheme,
+        stamped: Option<&StampedField>,
+    ) -> T {
         if j == 0 {
             let cell = self.dims.cell_idx(i, 0, k);
             if self.mask.solid[cell] != 0 {
@@ -1564,24 +2224,52 @@ impl<T: FluidScalar> MacGrid<T> {
             return boundary_thermal_flux(self.params.thermal_bc.y_max, self.theta[cell], kappa, h, false);
         }
         let idx = self.dims.v_idx(i, j, k);
-        let a = self.mask.ay[idx];
-        if a <= 0.0 {
+        let c_l = self.dims.cell_idx(i, j - 1, k);
+        let c_r = self.dims.cell_idx(i, j, k);
+        let s_l = self.mask.solid[c_l] != 0;
+        let s_r = self.mask.solid[c_r] != 0;
+        if s_l && s_r {
             return T::ZERO;
         }
-        let vel = self.v[idx];
-        let q_l = self.theta[self.dims.cell_idx(i, j - 1, k)];
-        let q_r = self.theta[self.dims.cell_idx(i, j, k)];
+        let a = self.mask.ay[idx];
+        let ub = stamped.map_or(0.0, |st| {
+            if st.control == StampControl::ZeroBodyFluxControl { 0.0 } else { st.u_body_y[idx] }
+        });
+        if s_l {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_r]) } else { T::ZERO };
+        }
+        if s_r {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_l]) } else { T::ZERO };
+        }
+        if a <= 0.0 && ub == 0.0 {
+            return T::ZERO;
+        }
+        let vel_fluid = T::from_f64(a).mul(self.v[idx]);
+        let vel_eff =
+            if a < 1.0 && ub != 0.0 { vel_fluid.add(T::from_f64((1.0 - a) * ub)) } else { vel_fluid };
+        let q_l = self.theta[c_l];
+        let q_r = self.theta[c_r];
         let open_ll = j >= 2 && self.mask.ay[self.dims.v_idx(i, j - 1, k)] > 0.0;
         let open_rr = j + 1 < self.dims.ny && self.mask.ay[self.dims.v_idx(i, j + 1, k)] > 0.0;
         let q_ll = if open_ll { self.theta[self.dims.cell_idx(i, j - 2, k)] } else { q_l };
         let q_rr = if open_rr { self.theta[self.dims.cell_idx(i, j + 1, k)] } else { q_r };
-        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel, scheme);
-        let diff = kappa.mul(q_r.sub(q_l)).div(h);
-        T::from_f64(a).mul(vel.mul(q_face).sub(diff))
+        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel_eff, scheme);
+        let diff = T::from_f64(a).mul(kappa.mul(q_r.sub(q_l)).div(h));
+        vel_eff.mul(q_face).sub(diff)
     }
 
     #[inline]
-    fn scalar_flux_z(&self, i: usize, j: usize, k: usize, h: T, kappa: T, scheme: AdvectionScheme) -> T {
+    #[allow(clippy::too_many_arguments)]
+    fn scalar_flux_z(
+        &self,
+        i: usize,
+        j: usize,
+        k: usize,
+        h: T,
+        kappa: T,
+        scheme: AdvectionScheme,
+        stamped: Option<&StampedField>,
+    ) -> T {
         if k == 0 {
             let cell = self.dims.cell_idx(i, j, 0);
             if self.mask.solid[cell] != 0 {
@@ -1597,20 +2285,38 @@ impl<T: FluidScalar> MacGrid<T> {
             return boundary_thermal_flux(self.params.thermal_bc.z_max, self.theta[cell], kappa, h, false);
         }
         let idx = self.dims.w_idx(i, j, k);
-        let a = self.mask.az[idx];
-        if a <= 0.0 {
+        let c_l = self.dims.cell_idx(i, j, k - 1);
+        let c_r = self.dims.cell_idx(i, j, k);
+        let s_l = self.mask.solid[c_l] != 0;
+        let s_r = self.mask.solid[c_r] != 0;
+        if s_l && s_r {
             return T::ZERO;
         }
-        let vel = self.w[idx];
-        let q_l = self.theta[self.dims.cell_idx(i, j, k - 1)];
-        let q_r = self.theta[self.dims.cell_idx(i, j, k)];
+        let a = self.mask.az[idx];
+        let ub = stamped.map_or(0.0, |st| {
+            if st.control == StampControl::ZeroBodyFluxControl { 0.0 } else { st.u_body_z[idx] }
+        });
+        if s_l {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_r]) } else { T::ZERO };
+        }
+        if s_r {
+            return if ub != 0.0 { T::from_f64((1.0 - a) * ub).mul(self.theta[c_l]) } else { T::ZERO };
+        }
+        if a <= 0.0 && ub == 0.0 {
+            return T::ZERO;
+        }
+        let vel_fluid = T::from_f64(a).mul(self.w[idx]);
+        let vel_eff =
+            if a < 1.0 && ub != 0.0 { vel_fluid.add(T::from_f64((1.0 - a) * ub)) } else { vel_fluid };
+        let q_l = self.theta[c_l];
+        let q_r = self.theta[c_r];
         let open_ll = k >= 2 && self.mask.az[self.dims.w_idx(i, j, k - 1)] > 0.0;
         let open_rr = k + 1 < self.dims.nz && self.mask.az[self.dims.w_idx(i, j, k + 1)] > 0.0;
         let q_ll = if open_ll { self.theta[self.dims.cell_idx(i, j, k - 2)] } else { q_l };
         let q_rr = if open_rr { self.theta[self.dims.cell_idx(i, j, k + 1)] } else { q_r };
-        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel, scheme);
-        let diff = kappa.mul(q_r.sub(q_l)).div(h);
-        T::from_f64(a).mul(vel.mul(q_face).sub(diff))
+        let q_face = tvd_face_value(q_ll, q_l, q_r, q_rr, open_ll, open_rr, vel_eff, scheme);
+        let diff = T::from_f64(a).mul(kappa.mul(q_r.sub(q_l)).div(h));
+        vel_eff.mul(q_face).sub(diff)
     }
 
     fn advect_diffuse_momentum_and_buoyancy(&mut self, dt: f64) {
@@ -2059,6 +2765,10 @@ impl<T: FluidScalar> MacGrid<T> {
         for (rhs, (&d, &s)) in self.rhs.iter_mut().zip(self.div.iter().zip(self.mask.solid.iter())) {
             *rhs = if s == 0 { scale.mul(d) } else { T::ZERO };
         }
+        self.solve_and_apply_pressure(dt)
+    }
+
+    fn solve_and_apply_pressure(&mut self, dt: f64) -> Result<PressureStats, FluidError> {
         // Reset pressure guess cleanly per solve so step parity is deterministic.
         self.p.fill(T::ZERO);
 
@@ -2202,4 +2912,11 @@ fn tvd_face_value<T: FluidScalar>(
             }
         }
     }
+}
+
+#[inline]
+fn stamped_has_nonzero_body_vel(stamped: &StampedField) -> bool {
+    stamped.u_body_x.iter().any(|&v| v != 0.0)
+        || stamped.u_body_y.iter().any(|&v| v != 0.0)
+        || stamped.u_body_z.iter().any(|&v| v != 0.0)
 }
