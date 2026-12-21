@@ -6502,22 +6502,26 @@ impl WorldGpu {
             &mut self.auto_light
             && *w == frame.world
         {
-            if frame.revision != 0 && *last_frame_rev == Some((frame.world, frame.revision)) {
-                self.auto_light_pending = false;
-                return;
+            if complete {
+                self.auto_light = None;
+            } else {
+                if frame.revision != 0 && *last_frame_rev == Some((frame.world, frame.revision)) {
+                    self.auto_light_pending = false;
+                    return;
+                }
+                let now_occ = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+                let now_glow = glow_fingerprint(&frame.glow);
+                *last_frame_rev = (frame.revision != 0).then_some((frame.world, frame.revision));
+                let any_glow_chunk = frame.chunks.values().any(|c| chunk_cells_has_glow(c, &frame.glow));
+                if (*occ_print == now_occ && *glow_print == now_glow) || !any_glow_chunk {
+                    *occ_print = now_occ;
+                    *glow_print = now_glow;
+                    self.auto_light_pending = false;
+                    return;
+                }
+                // Emissive chunks have now arrived in resident fallback mode: trigger incremental build.
+                self.auto_light = None;
             }
-            let now_occ = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-            let now_glow = glow_fingerprint(&frame.glow);
-            *last_frame_rev = (frame.revision != 0).then_some((frame.world, frame.revision));
-            let any_glow_chunk = frame.chunks.values().any(|c| chunk_cells_has_glow(c, &frame.glow));
-            if (*occ_print == now_occ && *glow_print == now_glow) || !any_glow_chunk {
-                *occ_print = now_occ;
-                *glow_print = now_glow;
-                self.auto_light_pending = false;
-                return;
-            }
-            // Emissive chunks have now arrived in resident fallback mode: trigger incremental build.
-            self.auto_light = None;
         }
         if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());

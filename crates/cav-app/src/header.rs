@@ -172,6 +172,7 @@ fn chosen(shell: &Shell, pane: usize, line: &str) -> Option<bool> {
             ViewCommand::Style { style, .. } => Some(view.style == style),
             ViewCommand::Colour { colour, .. } => Some(view.colour == colour),
             ViewCommand::Overlay { overlay, .. } => Some(view.overlay == overlay),
+            ViewCommand::FluidVis { fluid, .. } => Some(view.overlay.fluid == fluid),
             ViewCommand::Draw { draw, .. } => Some(view.body_draw == draw),
             ViewCommand::LodView { view: ref lod, .. } => Some(view.lod_view == *lod),
             ViewCommand::Seams { seams, .. } => Some(view.seams == seams),
@@ -1016,6 +1017,17 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
             enabled: true,
         });
         let foot = |shell: &mut Shell, ui: &mut egui::Ui, asked: &mut Asked| {
+            // The fluid slice's fractional position, when enabled.
+            if view.overlay.fluid.slice.enabled {
+                let mut frac = view.overlay.fluid.slice.fraction;
+                let slider = egui::Slider::new(&mut frac, 0.0..=1.0).max_decimals(3).text("fluid slice");
+                let response = ui.add(slider);
+                shell.layout.buttons.push((format!("fluid slice frac {n}"), response.rect));
+                if response.changed() {
+                    let word = ["x", "y", "z"][view.overlay.fluid.slice.axis as usize];
+                    asked.lines.push(format!("fluid slice {word} {frac} @{n}"));
+                }
+            }
             // The section plane's place, while there is one: a slider over the voxel bodies' span.
             let Some(section) = view.section else { return };
             let time = shell.engine.time().seconds();

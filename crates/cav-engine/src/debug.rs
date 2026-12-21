@@ -63,6 +63,12 @@ pub enum ViewField {
     AudioRays,
     /// `Overlay::audio_probes`: world-snapped acoustic reverberation probes (`TASK-S31-11`).
     AudioProbes,
+    /// `Overlay::fluid.slice.enabled`: axis-aligned 2D fluid slice (`TASK-S8-06`).
+    FluidSlice,
+    /// `Overlay::fluid.volume.enabled`: 3D volumetric fluid ray-marching (`TASK-S8-06`).
+    FluidVolume,
+    /// `Overlay::fluid.streamlines.enabled`: 3D RK4 fluid streamlines (`TASK-S8-06`).
+    FluidStreamlines,
 }
 
 impl ViewField {
@@ -77,6 +83,9 @@ impl ViewField {
             Self::Bands => overlay.bands,
             Self::AudioRays => overlay.audio_rays,
             Self::AudioProbes => overlay.audio_probes,
+            Self::FluidSlice => overlay.fluid.slice.enabled,
+            Self::FluidVolume => overlay.fluid.volume.enabled,
+            Self::FluidStreamlines => overlay.fluid.streamlines.enabled,
         }
     }
 
@@ -101,6 +110,9 @@ impl ViewField {
             Self::Bands => overlay.bands = on,
             Self::AudioRays => overlay.audio_rays = on,
             Self::AudioProbes => overlay.audio_probes = on,
+            Self::FluidSlice => overlay.fluid.slice.enabled = on,
+            Self::FluidVolume => overlay.fluid.volume.enabled = on,
+            Self::FluidStreamlines => overlay.fluid.streamlines.enabled = on,
         }
         overlay
     }

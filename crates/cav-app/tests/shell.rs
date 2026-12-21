@@ -2146,3 +2146,26 @@ fn s31_12_sonification_toggle_badges_and_journal_isolation() {
     assert!(rig.shell.layout().status_part("audio").is_none());
     assert_eq!(rig.shell.engine.journal().len(), baseline_journal_len);
 }
+
+#[test]
+fn fluid_overlays_popover_and_console_toggles_work() {
+    let mut rig = Rig::new([1440, 900]);
+    assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
+
+    rig.click_button("fluid slice @1");
+    assert!(rig.shell.engine.view(0).overlay.fluid.slice.enabled);
+    // Opening the Overlays popover shows the fluid slice position slider when slice is enabled.
+    let opener = rig.shell.layout().button("header overlays 1").expect("overlays header");
+    rig.click(opener.center());
+    assert!(
+        rig.shell.layout().button("fluid slice frac 1").is_some(),
+        "fluid slice slider must be laid out when slice overlay is enabled"
+    );
+
+    rig.shell.run("fluid volume speed").unwrap();
+    assert!(rig.shell.engine.view(0).overlay.fluid.volume.enabled);
+    rig.shell.run("fluid streamlines on").unwrap();
+    assert!(rig.shell.engine.view(0).overlay.fluid.streamlines.enabled);
+    rig.shell.run("fluid off").unwrap();
+    assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
+}

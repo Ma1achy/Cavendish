@@ -59,14 +59,21 @@ fn worker_mailbox() -> &'static Arc<WorkerMailbox> {
                 if req.cancel.load(Ordering::Acquire) {
                     continue;
                 }
-                let sim_world = Arc::new(World::new(&req.spec));
-                if req.cancel.load(Ordering::Acquire) {
-                    continue;
-                }
-                let res = sim_world
-                    .build_flat_light_and_tree(req.params, Some(&req.resident))
-                    .map(|opt| opt.map(|(tree, flat)| (Some(sim_world), tree, flat)));
-                if !req.cancel.load(Ordering::Acquire) {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let sim_world = Arc::new(World::new(&req.spec));
+                    if req.cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    Some(
+                        sim_world
+                            .build_flat_light_and_tree(req.params, Some(&req.resident))
+                            .map(|opt| opt.map(|(tree, flat)| (Some(sim_world), tree, flat))),
+                    )
+                }))
+                .unwrap_or_else(|_| Some(Err("background auto-light worker panicked".to_owned())));
+                if let Some(res) = res
+                    && !req.cancel.load(Ordering::Acquire)
+                {
                     let _ = req.tx.send(res);
                 }
             }

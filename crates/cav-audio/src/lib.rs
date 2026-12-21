@@ -84,6 +84,7 @@ pub mod echo;
 pub mod hrtf;
 pub mod manifest;
 pub mod material;
+pub mod medium;
 pub mod occlusion;
 pub mod panning;
 pub mod quality;
@@ -149,6 +150,16 @@ pub use material::{
     AIR_IMPEDANCE_RAYL, AcousticMaterial, AcousticMaterialError, DEFAULT_ABSORPTION, DEFAULT_LOSS_FACTOR,
     DEFAULT_MAX_TL_DB, DEFAULT_SCATTERING, ElasticSlab, MAX_TL_LIMIT_DB, db_to_amplitude_gain,
     db_to_power_gain, limp_mass_law_tl_db,
+};
+pub use medium::{
+    AcousticMediumField, AnalyticMediumProfile, CurvedEigenray, CurvedRayConfig, CurvedRayControl,
+    CurvedRayState, CurvedRayStopReason, CurvedRayTrace, DEFAULT_CLIPMAP_CELL_SIZE_M,
+    DEFAULT_CURVED_GRADIENT_THRESHOLD_S, DEFAULT_CURVED_STEP_M, DEFAULT_MIN_CURVED_DISTANCE_M,
+    EigenrayOutcome, MAX_CLIPMAP_AXIS_CELLS, MAX_CLIPMAP_CELLS, MAX_CURVED_RAY_STEPS, MediumClipmap,
+    MediumClipmapConfig, MediumCouplingConfig, MediumSample, PackedMediumClipmapF16, closed_form_linear_arc,
+    f16_bits_to_f32, f32_to_f16_bits, solve_curved_eigenray, solve_curved_eigenray_outcome,
+    sound_speed_and_derivative_from_temperature_c, theoretical_shadow_zone_distance_m, trace_curved_ray,
+    trace_curved_ray_to_plane, trace_shadow_zone_distance_m,
 };
 pub use occlusion::{
     AcousticWorld, BodyOccluder, DEFAULT_OCCLUSION_RING_RADIUS_M, DiffractionPath, MAX_COARSE_NORMAL_BRICKS,

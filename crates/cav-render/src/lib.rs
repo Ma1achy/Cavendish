@@ -30,6 +30,7 @@ pub mod daylight;
 pub mod emitter_splat;
 pub mod exposure;
 pub mod fluid;
+pub mod fluid_vis;
 pub mod gpu_time;
 pub mod haze;
 pub mod hdr;

@@ -58,6 +58,9 @@ pub struct ResolvedLook {
     /// Whether volumetric haze around glowing emitters from the S21-10 light volume is active
     /// (`TASK-S21-23`, [`crate::haze`]): only in a lit (`Shaded`) draw and a look with `haze` on.
     pub haze: bool,
+    /// Whether 3D volumetric fluid rendering is permitted on this pane (`TASK-S8-06`): only in a
+    /// lit (`Shaded`) draw and never in the data look (`is_data_layers()`).
+    pub fluid_volume: bool,
     /// Post-processing settings (`TASK-S21-21`, [`PostSpec`]): only in a lit (`Shaded`) draw,
     /// never in the data look (`is_data_layers()`), and `None` when `quality == PostQuality::Off`.
     pub post: Option<PostSpec>,
@@ -127,6 +130,7 @@ impl ResolvedLook {
             sun_shadows: key_light && look.sun_shadows,
             clouds,
             haze: key_light && look.haze,
+            fluid_volume: active,
             post,
             visual_sway: look.visual_sway,
             weather,
@@ -235,6 +239,7 @@ mod tests {
             assert!(!r.sun_shadows, "{style:?}");
             assert!(!r.clouds, "{style:?}");
             assert!(!r.haze, "{style:?}");
+            assert!(!r.fluid_volume, "{style:?}");
             assert!(!r.visual_sway, "{style:?}");
             assert_eq!(r.post, None, "{style:?}");
             assert_eq!(r.weather, None, "{style:?}");
@@ -295,6 +300,16 @@ mod tests {
         assert_eq!(badge(&follows, &scene, true), None);
         scene.look = LookSpec::beauty();
         assert!(badge(&follows, &scene, true).is_some());
+    }
+
+    #[test]
+    fn fluid_volume_is_strictly_off_in_data_look_and_unshaded_styles() {
+        for style in DrawStyle::ALL {
+            let data_r = ResolvedLook::of(&view(style, LookSpec::data()));
+            assert!(!data_r.fluid_volume, "data look must disable fluid volume in {style:?}");
+            let beauty_r = ResolvedLook::of(&view(style, LookSpec::beauty()));
+            assert_eq!(beauty_r.fluid_volume, style == DrawStyle::Shaded, "{style:?}");
+        }
     }
 
     /// `T-LOOK1d`: `post_badge` emits the golden `post: ...` string on shaded beauty panes even

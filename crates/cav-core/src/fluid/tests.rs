@@ -1573,6 +1573,86 @@ fn sb5_cut_cell_scalar_stability_grazing_f32_and_ssp_rk() {
     assert!(matches!(huge_sphere.validate(), Err(FluidError::InvalidParams(_))));
 }
 
+#[test]
+fn mac_grid_trilinear_medium_sampling_reproduces_linear_fields_and_respects_solids() {
+    let dims = FluidDims::new(6, 5, 8, 1.0, Vec3::new(-1.0, 2.0, 0.0)).unwrap();
+    let mut solid = vec![0u8; dims.cell_count()];
+    // Mark bottom layer k = 0 as solid ground.
+    for j in 0..dims.ny {
+        for i in 0..dims.nx {
+            solid[dims.cell_idx(i, j, 0)] = 1;
+        }
+    }
+    let mask = SolidMask::from_solid_cells(dims, &solid).unwrap();
+    let mut grid = FluidGridF64::new(dims, FluidParams::default(), mask).unwrap();
+
+    // Linear theta(x, y, z) = 1.5 + 0.2*x - 0.1*y + 0.4*z in fluid cells; solid cells stay 0.0.
+    for k in 1..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                let c = dims.cell_centre(i, j, k);
+                grid.theta[dims.cell_idx(i, j, k)] = 1.5 + 0.2 * c.x - 0.1 * c.y + 0.4 * c.z;
+            }
+        }
+    }
+
+    // Linear staggered velocity u = (2.0 + 0.5*z, -0.3*x + 0.25*y, 0.1*z).
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..=dims.nx {
+                let x = dims.origin.x + (i as f64) * dims.h;
+                let z = dims.origin.z + (k as f64 + 0.5) * dims.h;
+                grid.u[dims.u_idx(i, j, k)] = 2.0 + 0.5 * z;
+                let _ = x;
+            }
+        }
+    }
+    for k in 0..dims.nz {
+        for j in 0..=dims.ny {
+            for i in 0..dims.nx {
+                let x = dims.origin.x + (i as f64 + 0.5) * dims.h;
+                let y = dims.origin.y + (j as f64) * dims.h;
+                grid.v[dims.v_idx(i, j, k)] = -0.3 * x + 0.25 * y;
+            }
+        }
+    }
+    for k in 0..=dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                let z = dims.origin.z + (k as f64) * dims.h;
+                grid.w[dims.w_idx(i, j, k)] = 0.1 * z;
+            }
+        }
+    }
+
+    // Sample interior fluid point (all 8 corners fluid).
+    let p_fluid = Vec3::new(1.37, 4.19, 3.63);
+    let (temp_c, vel) = grid.sample_medium_trilinear(p_fluid, 20.0);
+    let expected_theta = 1.5 + 0.2 * p_fluid.x - 0.1 * p_fluid.y + 0.4 * p_fluid.z;
+    assert!((temp_c - (20.0 + expected_theta)).abs() < 1e-12);
+    assert!((vel.x - (2.0 + 0.5 * p_fluid.z)).abs() < 1e-12);
+    assert!((vel.y - (-0.3 * p_fluid.x + 0.25 * p_fluid.y)).abs() < 1e-12);
+    assert!((vel.z - (0.1 * p_fluid.z)).abs() < 1e-12);
+
+    // Near solid layer k=0 (z = 1.0, between k=0 solid and k=1 fluid at z=1.5), fluid-only
+    // weighting avoids dragging theta toward 0.0.
+    let p_near_wall = Vec3::new(1.5, 4.0, 1.0);
+    let theta_near = grid.sample_theta_trilinear(p_near_wall);
+    let expected_k1 = 1.5 + 0.2 * p_near_wall.x - 0.1 * p_near_wall.y + 0.4 * 1.5;
+    assert!((theta_near - expected_k1).abs() < 1e-12);
+
+    // All-solid bracket returns 0.0, non-finite returns zero cleanly.
+    assert_eq!(grid.sample_theta_trilinear(Vec3::new(1.5, 4.0, 0.2)), 0.0);
+    assert_eq!(grid.sample_velocity_trilinear(Vec3::new(f64::NAN, 0.0, 0.0)), Vec3::ZERO);
+
+    // 2D slab (ny = 1) does not panic or produce NaN.
+    let slab_dims = FluidDims::new(4, 1, 4, 0.5, Vec3::ZERO).unwrap();
+    let mut slab =
+        FluidGridF64::new(slab_dims, FluidParams::default(), SolidMask::sealed_box(slab_dims)).unwrap();
+    slab.theta.fill(3.0);
+    assert!((slab.sample_theta_trilinear(Vec3::new(1.0, 0.25, 1.0)) - 3.0).abs() < 1e-12);
+}
+
 fn oracle_dims(n: usize) -> FluidDims {
     // 1.6 m cube spanning [-0.8, 0.8] x [-0.8, 0.8] x [0.2, 1.8].
     FluidDims::new(n, n, n, 1.6 / n as f64, Vec3::new(-0.8, -0.8, 0.2)).expect("valid oracle dims")
