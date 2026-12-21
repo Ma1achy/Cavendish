@@ -502,14 +502,11 @@ fn compile_emitter_source(
         EmitterGainLaw::FreeField => GainLaw::FreeField,
         EmitterGainLaw::GroundPlane => GainLaw::GroundPlane,
     };
-    let infra_bands = emitter.effective_infra_power_w();
     match &emitter.kind {
         SoundEmitterKind::Tone { frequency_hz, phase_turns } => {
             let ear_bands = if let Some(explicit) = emitter.band_power_w {
                 explicit
-            } else if *frequency_hz <= cav_audio::PHYSICAL_COUPLING_CUTOFF_HZ
-                && emitter.infra_power_w.is_none()
-            {
+            } else if *frequency_hz < cav_audio::EAR_BAND_MIN_HZ && emitter.infra_power_w.is_none() {
                 [0.0; EAR_BANDS]
             } else {
                 let mut bands = [0.0; EAR_BANDS];
@@ -520,7 +517,7 @@ fn compile_emitter_source(
                 id,
                 attachment,
                 ear_bands,
-                infra_bands,
+                emitter.effective_infra_power_w(),
                 directivity,
                 gain_law,
                 Generator::Tone { frequency_hz: *frequency_hz, phase_turns: *phase_turns },
@@ -533,7 +530,7 @@ fn compile_emitter_source(
                 id,
                 attachment,
                 ear_bands,
-                infra_bands,
+                emitter.effective_infra_power_w(),
                 directivity,
                 gain_law,
                 Generator::BandNoise { seed: *seed },
@@ -541,7 +538,7 @@ fn compile_emitter_source(
             .map_err(|e| e.to_string())
         }
         SoundEmitterKind::Engine { rpm, cylinders, four_stroke, load, is_electric, phase_turns } => {
-            SoundSource::from_vehicle_engine(
+            let src = SoundSource::from_vehicle_engine(
                 id,
                 attachment,
                 &VehicleEngineSpec {
@@ -555,12 +552,15 @@ fn compile_emitter_source(
                 },
             )
             .map_err(|e| e.to_string())?
-            .with_radiation(directivity, gain_law)
-            .with_infra_power_watts(infra_bands)
-            .map_err(|e| e.to_string())
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
         }
         SoundEmitterKind::Tyre { speed_m_s, scrub_speed_m_s, wheel_count, road_texture, seed } => {
-            SoundSource::from_vehicle_tyres(
+            let src = SoundSource::from_vehicle_tyres(
                 id,
                 attachment,
                 &VehicleTyreSpec {
@@ -574,29 +574,37 @@ fn compile_emitter_source(
                 },
             )
             .map_err(|e| e.to_string())?
-            .with_radiation(directivity, gain_law)
-            .with_infra_power_watts(infra_bands)
-            .map_err(|e| e.to_string())
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
         }
-        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => SoundSource::from_wind_speed(
-            id,
-            attachment,
-            &WindNoiseSpec {
-                mean_speed_m_s: *mean_speed_m_s,
-                u_star_m_s: *u_star_m_s,
-                reference_power_at_10m_s_w: emitter.power_w,
-                seed: *seed,
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .with_radiation(directivity, gain_law)
-        .with_infra_power_watts(infra_bands)
-        .map_err(|e| e.to_string()),
+        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => {
+            let src = SoundSource::from_wind_speed(
+                id,
+                attachment,
+                &WindNoiseSpec {
+                    mean_speed_m_s: *mean_speed_m_s,
+                    u_star_m_s: *u_star_m_s,
+                    reference_power_at_10m_s_w: emitter.power_w,
+                    seed: *seed,
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
         SoundEmitterKind::Sample { .. } => SoundSource::try_new(
             id,
             attachment,
             [0.0; EAR_BANDS],
-            infra_bands,
+            emitter.effective_infra_power_w(),
             directivity,
             gain_law,
             Generator::Silence,

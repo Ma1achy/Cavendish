@@ -270,6 +270,8 @@ cav_validate::case! {
                 differing += usize::from(a.gradiometer.to_bits() != b.gradiometer.to_bits());
             }
             differing += usize::from(base_read.estimate.to_bits() != rd.estimate.to_bits());
+            differing += usize::from(base_read.settled != rd.settled);
+            differing += usize::from(base_read.warnings != rd.warnings);
         }
 
         // Paired failing control 4: residue when off breaks bit-identity (signal & reading).

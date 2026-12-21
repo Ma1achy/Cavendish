@@ -286,8 +286,8 @@ const fn is_false(v: &bool) -> bool {
 /// `frequency_hz`, using the geometric band midpoints (`* sqrt(2)`).
 #[must_use]
 pub fn infra_band_for_hz(frequency_hz: f64) -> usize {
-    for (idx, &center) in cav_core::acoustics::INFRA_BAND_CENTRES_HZ.iter().enumerate() {
-        if idx + 1 == cav_core::acoustics::INFRA_BANDS || frequency_hz < center * std::f64::consts::SQRT_2 {
+    for (idx, &centre) in cav_core::acoustics::INFRA_BAND_CENTRES_HZ.iter().enumerate() {
+        if idx + 1 == cav_core::acoustics::INFRA_BANDS || frequency_hz < centre * std::f64::consts::SQRT_2 {
             return idx;
         }
     }

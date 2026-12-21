@@ -279,6 +279,12 @@ pub const COMMANDS: &[CommandDoc] = &[
         example: "lighting beauty",
     },
     CommandDoc {
+        name: "sky",
+        usage: "sky <dawn|morning|midday|sunset|dusk|midnight|clear|cumulus|hazy|overcast|fog|storm|off|reset> | sky utc <YYYY-MM-DD> <HH:MM[:SS]> | sky site <lat> <lon> [elev] | sky clouds <off|c1|c2|dome> | sky glare <n> | sky wb <none|sun_zenith>",
+        about: "edit the scene look's `look.sky_spec` (an edit: undo, redo and journal replay); refused with `SkyOnDataLook` when the scene uses the data look",
+        example: "sky sunset",
+    },
+    CommandDoc {
         name: "section",
         usage: "section <off | x|y|z <metres>> [@N]",
         about: "a section plane square to an axis at a place along it (the world's frame): seen square-on (top, bottom, north, south, east, west) the bodies are cut to a 2-D section, the material filled by the colour field and empty where hollow, the tree overlay cut to its quadtree; from any other side the half nearer the camera is cut away",
@@ -915,6 +921,25 @@ impl Engine {
         }
     }
 
+    /// Builds a `Command::Set` editing `look.sky_spec` (seeding from the active weather preset when
+    /// `look.sky_spec` is currently `None`).
+    fn set_sky(
+        &self,
+        mutate: impl FnOnce(&mut cav_sim::SkySpec) -> Result<(), String>,
+    ) -> Result<Request, String> {
+        let mut sky = self.spec().look.sky_spec.unwrap_or_else(|| {
+            let mut base = cav_sim::SkySpec::default();
+            if let Some(w) = self.spec().look.weather {
+                base.weather = w;
+            }
+            base
+        });
+        mutate(&mut sky)?;
+        sky.validate("look.sky_spec")?;
+        let value = serde_json::to_value(sky).expect("SkySpec is JSON");
+        Ok(Request::Do(Command::set("look.sky_spec", value)))
+    }
+
     /// Parses one console line against the current state (the active pane, `proj toggle`).
     /// Loading reads the library or the file here, so the command carries the scene itself and a
     /// journal replays without the file.
@@ -1408,6 +1433,120 @@ impl Engine {
                 Some(look) => view(ViewCommand::Lighting { pane, look: Some(Box::new(look)) }),
                 None => Err(format!("`{word}` is not a look (data, beauty or scene); {}", usage(name))),
             },
+            ("sky", ["off"]) => Ok(Request::Do(Command::set("look.sky_spec", serde_json::Value::Null))),
+            ("sky", ["reset"]) => {
+                let value = serde_json::to_value(cav_sim::SkySpec::default()).expect("SkySpec is JSON");
+                Ok(Request::Do(Command::set("look.sky_spec", value)))
+            }
+            ("sky", [word]) => {
+                if let Some(tod) = cav_sim::TimeOfDayPreset::parse(word) {
+                    self.set_sky(|sky| {
+                        *sky = sky.with_tod(tod);
+                        Ok(())
+                    })
+                } else if let Some(preset) = cav_sim::weather::WeatherPreset::parse(word) {
+                    self.set_sky(|sky| {
+                        *sky = sky.with_weather_preset(preset);
+                        Ok(())
+                    })
+                } else {
+                    Err(format!("`{word}` is not a sky time-of-day or weather preset; {}", usage(name)))
+                }
+            }
+            ("sky", ["tod", word]) => {
+                let tod = cav_sim::TimeOfDayPreset::parse(word)
+                    .ok_or_else(|| format!("`{word}` is not a time-of-day preset; {}", usage(name)))?;
+                self.set_sky(|sky| {
+                    *sky = sky.with_tod(tod);
+                    Ok(())
+                })
+            }
+            ("sky", ["weather", word]) => {
+                let preset = cav_sim::weather::WeatherPreset::parse(word)
+                    .ok_or_else(|| format!("`{word}` is not a weather preset; {}", usage(name)))?;
+                self.set_sky(|sky| {
+                    *sky = sky.with_weather_preset(preset);
+                    Ok(())
+                })
+            }
+            ("sky", ["clouds", word]) => {
+                let rung = cav_sim::CloudRungSpec::parse(word).ok_or_else(|| {
+                    format!("`{word}` is not a cloud rung (off, c1, c2, dome); {}", usage(name))
+                })?;
+                self.set_sky(|sky| {
+                    sky.cloud_rung = rung;
+                    Ok(())
+                })
+            }
+            ("sky", ["glare", val]) => {
+                let glare = number(val, "sun glare", name)? as f32;
+                self.set_sky(|sky| {
+                    sky.sun_glare = glare;
+                    Ok(())
+                })
+            }
+            ("sky", ["wb", word]) => {
+                let wb = match word.trim().to_ascii_lowercase().as_str() {
+                    "none" | "off" => cav_sim::look::WhiteBalanceSpec::None,
+                    "sun_zenith" | "sunzenith" | "daylight" => cav_sim::look::WhiteBalanceSpec::SunZenith,
+                    _ => {
+                        return Err(format!(
+                            "`{word}` is not a white balance mode (none, sun_zenith); {}",
+                            usage(name)
+                        ));
+                    }
+                };
+                self.set_sky(|sky| {
+                    sky.white_balance = wb;
+                    Ok(())
+                })
+            }
+            ("sky", ["utc", date_str, time_str]) => {
+                let mut dp = date_str.split('-');
+                let (Some(y), Some(m), Some(d), None) = (dp.next(), dp.next(), dp.next(), dp.next()) else {
+                    return Err(format!("`{date_str}` is not YYYY-MM-DD; {}", usage(name)));
+                };
+                let year = y.parse::<i32>().map_err(|_| format!("`{y}` is not a year; {}", usage(name)))?;
+                let month = m.parse::<u8>().map_err(|_| format!("`{m}` is not a month; {}", usage(name)))?;
+                let day = d.parse::<u8>().map_err(|_| format!("`{d}` is not a day; {}", usage(name)))?;
+                let mut tp = time_str.split(':');
+                let (Some(h), Some(min), sec_opt, None) = (tp.next(), tp.next(), tp.next(), tp.next()) else {
+                    return Err(format!("`{time_str}` is not HH:MM[:SS]; {}", usage(name)));
+                };
+                let hour = h.parse::<u8>().map_err(|_| format!("`{h}` is not an hour; {}", usage(name)))?;
+                let minute =
+                    min.parse::<u8>().map_err(|_| format!("`{min}` is not a minute; {}", usage(name)))?;
+                let second = match sec_opt {
+                    Some(s) => {
+                        s.parse::<f64>().map_err(|_| format!("`{s}` is not seconds; {}", usage(name)))?
+                    }
+                    None => 0.0,
+                };
+                self.set_sky(|sky| {
+                    sky.tod = cav_sim::TimeOfDayPreset::Custom;
+                    sky.date = cav_sim::SkyDateSpec { year, month, day };
+                    sky.time = cav_sim::SkyTimeSpec { hour, minute, second };
+                    Ok(())
+                })
+            }
+            ("sky", ["site", lat, lon]) => {
+                let lat = number(lat, "latitude degrees", name)?;
+                let lon = number(lon, "longitude degrees", name)?;
+                self.set_sky(|sky| {
+                    sky.site.latitude_deg = lat;
+                    sky.site.longitude_deg = lon;
+                    Ok(())
+                })
+            }
+            ("sky", ["site", lat, lon, elev]) => {
+                let lat = number(lat, "latitude degrees", name)?;
+                let lon = number(lon, "longitude degrees", name)?;
+                let elev = number(elev, "elevation metres", name)?;
+                self.set_sky(|sky| {
+                    sky.site = cav_sim::SiteSpec { latitude_deg: lat, longitude_deg: lon, elevation_m: elev };
+                    Ok(())
+                })
+            }
             ("draw", [word]) => match cav_sim::body_draw::BodyDraw::parse(word) {
                 Some(draw) => view(ViewCommand::Draw { pane, draw }),
                 None => Err(format!("`{word}` is not a draw mode; {}", usage(name))),
@@ -1792,7 +1931,7 @@ pub fn render(reply: &Reply) -> String {
             entries.iter().map(cav_sim::paths::Entry::line).collect::<Vec<_>>().join("\n")
         }
         Reply::Stats(stats) => json(stats),
-        Reply::View(view) => json(view),
+        Reply::View(view) => json(&**view),
         Reply::Journal(journal) => {
             // The list as JSON, command by command, for as long as it fits. A journal that
             // fits is printed whole and is a journal file (`journal::parse` reads a bare list);
@@ -2439,6 +2578,10 @@ mod tests {
             if matches!(doc.name, "hide" | "unhide") {
                 engine.run_line("load point").unwrap();
             }
+            // `sky` edits a beauty look (`Data` looks refuse `sky_spec` with `SkyOnDataLook`).
+            if doc.name == "sky" {
+                engine.run_line("set look.daylight true").unwrap();
+            }
             // `import` reads a file dropped on the window: drop one by the example's name.
             if doc.name == "import" {
                 let half = cav_core::Vec3::new(0.2, 0.1, 0.05);
@@ -2463,8 +2606,8 @@ mod tests {
             if doc.name == "import" {
                 engine.run_line("undo").unwrap();
             }
-            // And the point scene `hide` named is let go of: the examples after it want the room.
-            if matches!(doc.name, "hide" | "unhide") {
+            // And the point/sky setup scenes are restored to `room` for subsequent examples.
+            if matches!(doc.name, "hide" | "unhide" | "sky") {
                 engine.run_line("load room").unwrap();
             }
         }

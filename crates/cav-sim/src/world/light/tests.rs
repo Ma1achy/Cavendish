@@ -768,6 +768,149 @@ fn a_group_is_not_used_where_the_leaf_rule_is_not_yet_a_point() {
     assert!(worst <= 0.0002, "worst {worst} of the normal-incidence irradiance at ε = 0.02 %");
 }
 
+// --- S21-12: T7 flux conservation, coarse unloaded emitters, E_MIN cut-off rule ----------------
+
+#[test]
+fn t7_flux_conservation_and_any_cover_fails_conservation() {
+    let mut field = TestField::default();
+    field.lamp([2, 3, 4], [1.0, 0.5, 0.25], false);
+    field.lamp([35, 3, 4], [0.5, 1.0, 0.5], false);
+    field.lamp([67, 5, 6], [0.25, 0.25, 1.0], true);
+    let b = build(field);
+    let mut level0_flux = [0u128; 3];
+    for (_, sum) in b.tree.level(0) {
+        for (c, slot) in level0_flux.iter_mut().enumerate() {
+            *slot += sum.channel_flux(c).unwrap();
+        }
+    }
+    let top = b.tree.levels() - 1;
+    let mut top_flux = [0u128; 3];
+    for (_, sum) in b.tree.level(top) {
+        for (c, slot) in top_flux.iter_mut().enumerate() {
+            *slot += sum.channel_flux(c).unwrap();
+        }
+    }
+    assert_eq!(level0_flux, top_flux, "flux must be exactly conserved to the root");
+    for l in 0..=top {
+        let k = l as u32 + u32::from(cav_core::voxel::world::CHUNK_DEPTH);
+        let face_area = (1u64 << (2 * k)) as f64;
+        let vol_six = 6.0 * (1u64 << (3 * k)) as f64;
+        let mut power = [0.0f64; 3];
+        for (node, _) in b.tree.level(l) {
+            for lobe in Lobe::FACES {
+                let g = b.tree.coarse_glow(node, lobe);
+                for c in 0..3 {
+                    power[c] += g[c] * face_area;
+                }
+            }
+        }
+        let iso = b.tree.level(l).fold([0.0f64; 3], |mut acc, (node, _)| {
+            let g = b.tree.coarse_glow(node, Lobe::Isotropic);
+            for c in 0..3 {
+                acc[c] += g[c] * vol_six;
+            }
+            acc
+        });
+        for c in 0..3 {
+            let expected = (level0_flux[c] as f64) * UNIT;
+            let got = power[c] + iso[c];
+            assert!(
+                (got - expected).abs() <= 1e-9 * expected.max(1.0),
+                "level {l} ch {c}: power {got} vs {expected}"
+            );
+        }
+    }
+    let k1 = 1u32 + u32::from(cav_core::voxel::world::CHUNK_DEPTH);
+    let area1 = (1u64 << (2 * k1)) as f64;
+    let area0 = (1u64 << (2 * u32::from(cav_core::voxel::world::CHUNK_DEPTH))) as f64;
+    let mut any_power = 0.0f64;
+    for (node, _) in b.tree.level(1) {
+        for lobe in Lobe::FACES {
+            any_power += b.tree.coarse_glow_any_cover(node, lobe)[0] * area1;
+        }
+    }
+    let exact_surface_red = b
+        .tree
+        .level(0)
+        .flat_map(|(n, _)| Lobe::FACES.map(|l| b.tree.coarse_glow(n, l)[0] * area0))
+        .sum::<f64>();
+    assert!(
+        any_power > 1.4 * exact_surface_red,
+        "control: any-cover coarse power {any_power} must exceed 1.4x {exact_surface_red}"
+    );
+}
+
+#[test]
+fn t8_coarse_unloaded_emitters_light_scene_and_transition_within_gate() {
+    let mut field = TestField::default();
+    let near_chunk = ChunkKey::new(0, 0, 0);
+    let far_chunk = ChunkKey::new(3, 0, 0);
+    field.lamp([4, 16, 16], [0.5, 0.5, 0.5], false);
+    for dy in 0..2 {
+        for dz in 0..2 {
+            field.lamp([98, 15 + dy, 15 + dz], [2.0, 1.5, 1.0], false);
+        }
+    }
+    let b = build(field);
+    let full = b.scene(LightParams { shadows: false, ..params() });
+    let partial = LightScene::new_with_loaded(
+        &b.field,
+        &b.tree,
+        Some(&b.occupancy),
+        LightParams { shadows: false, ..params() },
+        &|k| k != far_chunk,
+    )
+    .unwrap();
+    let pts = [[12.0, 4.0, 4.0], [16.0, 8.0, 8.0], [10.0, 12.0, 4.0]];
+    for p in pts {
+        let loaded = full.irradiance(p, [-1.0, 0.0, 0.0]).0;
+        let unloaded = partial.irradiance(p, [-1.0, 0.0, 0.0]).0;
+        let norm = full.normal_incidence(p);
+        for c in 0..3 {
+            assert!(unloaded[c] > 0.0, "unloaded far chunk must still light {p:?}");
+            assert!(
+                (loaded[c] - unloaded[c]).abs() <= 0.05 * norm[c] + 1e-12,
+                "transition delta {} exceeded 5% of norm {}",
+                (loaded[c] - unloaded[c]).abs(),
+                norm[c]
+            );
+        }
+    }
+    let partial_sh =
+        LightScene::new_with_loaded(&b.field, &b.tree, Some(&b.occupancy), params(), &|k| k == near_chunk)
+            .unwrap();
+    assert!(partial_sh.irradiance(pts[0], [-1.0, 0.0, 0.0]).0[0] > 0.0);
+
+    // Volume (`lobe == 6`) pure unloaded summary node must still pass its own cell via clear_point.
+    let mut vol_field = TestField::default();
+    let vol_chunk = ChunkKey::new(2, 0, 0);
+    vol_field.lamp([68, 16, 16], [1.0, 1.0, 1.0], true);
+    let vb = build(vol_field);
+    let vol_unloaded =
+        LightScene::new_with_loaded(&vb.field, &vb.tree, Some(&vb.occupancy), params(), &|k| k != vol_chunk)
+            .unwrap();
+    assert!(
+        vol_unloaded.irradiance([10.0, 4.125, 4.125], [1.0, 0.0, 0.0]).0[0] > 0.0,
+        "volume unloaded node must not self-occlude in clear_point"
+    );
+
+    let empty_tree = EmitterTree::from_chunks(Vec::new(), 4).unwrap();
+    let no_fallback = LightScene::new(&TestField::default(), &empty_tree, None, params()).unwrap();
+    assert_eq!(no_fallback.irradiance(pts[0], [-1.0, 0.0, 0.0]).0, [0.0; 3]);
+}
+
+#[test]
+fn cut_off_radius_follows_e_min_for_display_step() {
+    use cav_core::voxel::light::{E_MIN, cut_off_radius};
+    assert!((E_MIN - std::f64::consts::PI / 1024.0).abs() < 1e-15);
+    assert_eq!(cut_off_radius(0.0), 0.0);
+    assert_eq!(cut_off_radius(-5.0), 0.0);
+    let r100 = cut_off_radius(100.0 * 0.0625);
+    assert!((r100 - 45.135_166_68).abs() < 1e-4, "got {r100}");
+    let r4 = cut_off_radius(4.0 * 0.0625);
+    assert!((r4 - 9.027_033_33).abs() < 1e-4, "got {r4}");
+}
+
 #[test]
 fn build_flat_light_with_resident_matches_cold_world_build() {
     use crate::world::{PieceKind, PieceSpec, World, WorldSpec};

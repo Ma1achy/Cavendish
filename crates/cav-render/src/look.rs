@@ -8,7 +8,8 @@
 
 use std::borrow::Cow;
 
-use cav_sim::look::{PostQuality, PostSpec, SolarSpec};
+use cav_sim::look::{BloomSpec, DEFAULT_SUN_GLARE, PostQuality, PostSpec, SolarSpec, WhiteBalanceSpec};
+use cav_sim::sky::{CloudRungSpec, SkySpec};
 use cav_sim::weather::WeatherSpec;
 use cav_sim::{DrawStyle, SceneSpec, ViewSpec};
 
@@ -66,6 +67,10 @@ pub struct ResolvedLook {
     /// Active solar & lunar time-of-day specification ([`SolarSpec`]): only in a lit (`Shaded`)
     /// draw and never in the data look (`is_data_layers()`).
     pub solar: Option<SolarSpec>,
+    /// Combined sky, clock, site, weather, cloud-rung, sun-glare, and white-balance record
+    /// ([`SkySpec`], `TASK-S21-41`): only in a lit (`Shaded`) draw and never in the data look
+    /// (`is_data_layers()`).
+    pub sky_spec: Option<SkySpec>,
 }
 
 impl ResolvedLook {
@@ -74,13 +79,37 @@ impl ResolvedLook {
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
         let look = view.look.unwrap_or_default();
-        let post = if key_light && !look.is_data_layers() {
-            look.post.filter(|p| p.quality != PostQuality::Off)
-        } else {
-            None
-        };
-        let weather = if key_light && !look.is_data_layers() { look.weather } else { None };
-        let solar = if key_light && !look.is_data_layers() { look.solar } else { None };
+        let active = key_light && !look.is_data_layers();
+        let sky_spec = if active { look.sky_spec } else { None };
+        let mut post = if active { look.post.filter(|p| p.quality != PostQuality::Off) } else { None };
+        let mut weather = if active { look.weather } else { None };
+        let mut solar = if active { look.solar } else { None };
+        let mut clouds = key_light && look.clouds;
+        if let Some(s) = sky_spec {
+            weather = Some(s.weather);
+            if solar.is_none() {
+                solar = Some(s.to_solar_spec());
+            }
+            clouds = s.cloud_rung != CloudRungSpec::Off;
+            if let Some(ref mut p) = post {
+                p.bloom.sun_glare = s.sun_glare;
+                p.white_balance = s.white_balance;
+            } else if look.post.is_none()
+                && (s.sun_glare != DEFAULT_SUN_GLARE || s.white_balance != WhiteBalanceSpec::None)
+            {
+                let beauty = PostSpec::beauty();
+                let bloom_strength = if s.sun_glare > 0.0 && s.sun_glare != DEFAULT_SUN_GLARE {
+                    beauty.bloom.strength
+                } else {
+                    0.0
+                };
+                post = Some(PostSpec {
+                    bloom: BloomSpec { strength: bloom_strength, sun_glare: s.sun_glare, ..beauty.bloom },
+                    white_balance: s.white_balance,
+                    ..beauty
+                });
+            }
+        }
         Self {
             key_light,
             emitter_light: key_light && look.emitter_light,
@@ -90,12 +119,13 @@ impl ResolvedLook {
             sky: key_light && look.sky,
             aerial_perspective: key_light && look.aerial_perspective,
             sun_shadows: key_light && look.sun_shadows,
-            clouds: key_light && look.clouds,
+            clouds,
             haze: key_light && look.haze,
             post,
             visual_sway: look.visual_sway,
             weather,
             solar,
+            sky_spec,
         }
     }
 }
@@ -138,7 +168,8 @@ pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<St
             || r.haze
             || post_on
             || r.weather.is_some()
-            || r.solar.is_some())
+            || r.solar.is_some()
+            || r.sky_spec.is_some())
     {
         return None;
     }
@@ -201,6 +232,7 @@ mod tests {
             assert_eq!(r.post, None, "{style:?}");
             assert_eq!(r.weather, None, "{style:?}");
             assert_eq!(r.solar, None, "{style:?}");
+            assert_eq!(r.sky_spec, None, "{style:?}");
         }
     }
 
@@ -484,5 +516,62 @@ mod tests {
                 .expect("inherits scene weather")
                 .contains(WeatherPreset::Hazy.name())
         );
+    }
+
+    #[test]
+    fn sky_spec_resolves_solar_weather_cloud_rung_and_refuses_data_look() {
+        use cav_sim::look::WhiteBalanceSpec;
+        use cav_sim::weather::WeatherPreset;
+        use cav_sim::{CloudRungSpec, SkySpec, TimeOfDayPreset};
+
+        let unvalidated_data_sky = view(
+            DrawStyle::Shaded,
+            LookSpec {
+                sky_spec: Some(SkySpec::from_presets(TimeOfDayPreset::Sunset, WeatherPreset::Storm)),
+                ..LookSpec::data()
+            },
+        );
+        let rd = ResolvedLook::of(&unvalidated_data_sky);
+        assert_eq!(rd.sky_spec, None);
+        assert_eq!(rd.solar, None);
+        assert_eq!(rd.weather, None);
+
+        let beauty_sky = SkySpec {
+            cloud_rung: CloudRungSpec::Off,
+            sun_glare: 0.04,
+            white_balance: WhiteBalanceSpec::SunZenith,
+            ..SkySpec::from_presets(TimeOfDayPreset::Sunset, WeatherPreset::Storm)
+        };
+        let r = ResolvedLook::of(&view(
+            DrawStyle::Shaded,
+            LookSpec { sky_spec: Some(beauty_sky), ..LookSpec::beauty() },
+        ));
+        assert_eq!(r.sky_spec, Some(beauty_sky));
+        assert_eq!(r.weather.unwrap().preset, WeatherPreset::Storm);
+        assert!(!r.clouds, "CloudRungSpec::Off disables clouds");
+        assert!(r.solar.is_some());
+        assert!((r.post.unwrap().bloom.sun_glare - 0.04).abs() < 1e-6);
+        assert_eq!(r.post.unwrap().white_balance, WhiteBalanceSpec::SunZenith);
+
+        // Selecting a non-Off `cloud_rung` on `sky_spec` activates `clouds` even if `look.clouds`
+        // started `false`, and `sun_glare`/`white_balance` populate `post` even if `look.post` is `None`.
+        let minimal_sky_look = LookSpec {
+            daylight: true,
+            sky: true,
+            clouds: false,
+            post: None,
+            sky_spec: Some(SkySpec {
+                cloud_rung: CloudRungSpec::C2,
+                sun_glare: 0.05,
+                white_balance: WhiteBalanceSpec::SunZenith,
+                ..SkySpec::from_presets(TimeOfDayPreset::Morning, WeatherPreset::FairWeatherCumulus)
+            }),
+            ..LookSpec::data()
+        };
+        let rm = ResolvedLook::of(&view(DrawStyle::Shaded, minimal_sky_look));
+        assert!(rm.clouds, "non-Off SkySpec cloud_rung enables clouds");
+        let rp = rm.post.expect("SkySpec glare/wb populates ResolvedLook::post when look.post is None");
+        assert!((rp.bloom.sun_glare - 0.05).abs() < 1e-6);
+        assert_eq!(rp.white_balance, WhiteBalanceSpec::SunZenith);
     }
 }

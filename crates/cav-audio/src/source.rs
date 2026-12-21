@@ -654,7 +654,7 @@ impl SoundSource {
         match self.directivity {
             Directivity::Monopole => FOUR_PI * r * r * base_i,
             Directivity::Dipole { .. } | Directivity::Cardioid { .. } => {
-                // Azimuthally symmetric about `axis`; integrate 16-point midpoint in cos(theta) in [-1, 1].
+                // Azimuthally symmetric about `axis`; integrate 64-point midpoint in cos(theta) in [-1, 1].
                 let axis = match self.directivity {
                     Directivity::Dipole { axis, .. } | Directivity::Cardioid { axis } => {
                         let a = axis.normalised();

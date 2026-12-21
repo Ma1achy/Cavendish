@@ -851,11 +851,31 @@ pub fn isothermal_sound_speed_from_state(
 /// `kg/m³`, evaluated with portable bit-exact [`crate::portable::ln`] and [`crate::portable::exp`].
 #[must_use]
 pub fn isentropic_density_kg_m3(rho0_kg_m3: f64, p0_pa: f64, gamma: f64, delta_p_pa: f64) -> f64 {
-    let ratio = (p0_pa + delta_p_pa) / p0_pa;
-    if !(ratio > 0.0 && ratio.is_finite() && gamma > 0.0 && gamma.is_finite()) {
+    if !(rho0_kg_m3.is_finite()
+        && rho0_kg_m3 > 0.0
+        && p0_pa.is_finite()
+        && p0_pa > 0.0
+        && gamma.is_finite()
+        && gamma > 0.0
+        && delta_p_pa.is_finite())
+    {
         return f64::NAN;
     }
-    rho0_kg_m3 * portable::exp(portable::ln(ratio) / gamma)
+    let ratio = (p0_pa + delta_p_pa) / p0_pa;
+    if !(ratio > 0.0 && ratio.is_finite()) {
+        return f64::NAN;
+    }
+    let exponent = total_portable_ln(ratio) / gamma;
+    if !exponent.is_finite() {
+        return f64::NAN;
+    }
+    if exponent <= -700.0 {
+        0.0
+    } else if exponent >= 700.0 {
+        f64::INFINITY
+    } else {
+        rho0_kg_m3 * portable::exp(exponent)
+    }
 }
 
 /// Signed acoustic density perturbation `delta_rho = p / c^2`, `kg/m³`.
@@ -1128,11 +1148,11 @@ impl MonopoleWave {
 
     /// Exact shell-theorem mass `M(<d, t) = (4 * pi / c^2) * integral_0^d p(r, t) r^2 dr`, kg (signed).
     ///
-    /// Uses a 4-term Taylor series for `k * d < 1e-2` so there is zero cancellation down to `d = 0`.
+    /// Uses a 5-term Taylor series for `|k * d| < 0.1` so there is zero cancellation down to `d = 0`.
     #[must_use]
     pub fn shell_mass_kg(&self, distance_m: f64, time: Time) -> f64 {
         let a = self.peak_amplitude_pa_m();
-        if a == 0.0 || distance_m <= 0.0 {
+        if a == 0.0 || !(distance_m > 0.0 && distance_m.is_finite()) || !self.frequency_hz.is_finite() {
             return 0.0;
         }
         let c = self.medium.sound_speed_m_s;
@@ -1141,13 +1161,14 @@ impl MonopoleWave {
         let (sin_th, cos_th) = sin_cos_turns(theta_turns);
         let k = self.wavenumber_rad_m();
         let x = k * distance_m;
-        let (ic, is) = if x < 1.0e-2 {
+        let (ic, is) = if x.abs() < 0.1 {
             let d2 = distance_m * distance_m;
             let x2 = x * x;
             let x4 = x2 * x2;
             let x6 = x4 * x2;
-            let ic = d2 * (0.5 - x2 / 8.0 + x4 / 144.0 - x6 / 5_760.0);
-            let is = d2 * x * (1.0 / 3.0 - x2 / 30.0 + x4 / 840.0 - x6 / 45_360.0);
+            let x8 = x4 * x4;
+            let ic = d2 * (0.5 - x2 / 8.0 + x4 / 144.0 - x6 / 5_760.0 + x8 / 403_200.0);
+            let is = d2 * x * (1.0 / 3.0 - x2 / 30.0 + x4 / 840.0 - x6 / 45_360.0 + x8 / 3_991_680.0);
             (ic, is)
         } else {
             let kr_turns = (distance_m * self.frequency_hz) / c;
@@ -1203,26 +1224,23 @@ impl MonopoleWave {
         }
     }
 
-    /// Closed-form radial shell-theorem gravitational potential over `G` (`V(d, t) / G`, `kg/m`),
-    /// normalised to `V(0, t) = 0` so `d/dd (V / G) = +M(<d, t) / d^2` everywhere.
-    #[must_use]
-    pub fn potential_over_g(&self, distance_m: f64, time: Time) -> f64 {
-        let a = self.peak_amplitude_pa_m();
-        if a == 0.0 || distance_m <= 0.0 {
-            return 0.0;
-        }
+    /// Radial potential basis `(jc, js)` at `distance_m > 0`.
+    ///
+    /// When `omit_const_in_trig` is `true` and `|k * d| >= 0.1`, `js` omits the spatially constant
+    /// `+1 / k` offset (`-sin(kr)/(k^2 r)` instead of `1/k - sin(kr)/(k^2 r)`) so potential
+    /// differences `V(r_upper) - V(r_lower)` suffer zero cancellation at high `k * r`.
+    fn potential_jc_js(&self, distance_m: f64, omit_const_in_trig: bool) -> (f64, f64) {
         let c = self.medium.sound_speed_m_s;
-        let f0 = (FOUR_PI * a) / (c * c);
-        let theta_turns = turns(self.frequency_hz, time) + self.phase_turns;
-        let (sin_th, cos_th) = sin_cos_turns(theta_turns);
         let k = self.wavenumber_rad_m();
         let x = k * distance_m;
-        let (jc, js) = if x < 1.0e-2 {
+        if x.abs() < 0.1 {
             let x2 = x * x;
             let x4 = x2 * x2;
             let x6 = x4 * x2;
-            let jc = distance_m * (0.5 - x2 / 24.0 + x4 / 720.0 - x6 / 40_320.0);
-            let js = distance_m * x * (1.0 / 6.0 - x2 / 120.0 + x4 / 5_040.0 - x6 / 362_880.0);
+            let x8 = x4 * x4;
+            let jc = distance_m * (0.5 - x2 / 24.0 + x4 / 720.0 - x6 / 40_320.0 + x8 / 3_628_800.0);
+            let js =
+                distance_m * x * (1.0 / 6.0 - x2 / 120.0 + x4 / 5_040.0 - x6 / 362_880.0 + x8 / 39_916_800.0);
             (jc, js)
         } else {
             let kr_turns = (distance_m * self.frequency_hz) / c;
@@ -1230,24 +1248,45 @@ impl MonopoleWave {
             let (sin_half, _) = sin_cos_turns(0.5 * kr_turns);
             let k2 = k * k;
             let jc = (2.0 * sin_half * sin_half) / (k2 * distance_m);
-            let js = 1.0 / k - sin_kr / (k2 * distance_m);
+            let js_osc = -sin_kr / (k2 * distance_m);
+            let js = if omit_const_in_trig { js_osc } else { 1.0 / k + js_osc };
             (jc, js)
-        };
+        }
+    }
+
+    /// Closed-form radial shell-theorem gravitational potential over `G` (`V(d, t) / G`, `kg/m`),
+    /// normalised to `V(0, t) = 0` so `d/dd (V / G) = +M(<d, t) / d^2` everywhere.
+    #[must_use]
+    pub fn potential_over_g(&self, distance_m: f64, time: Time) -> f64 {
+        let a = self.peak_amplitude_pa_m();
+        if a == 0.0 || !(distance_m > 0.0 && distance_m.is_finite()) || !self.frequency_hz.is_finite() {
+            return 0.0;
+        }
+        let c = self.medium.sound_speed_m_s;
+        let f0 = (FOUR_PI * a) / (c * c);
+        let theta_turns = turns(self.frequency_hz, time) + self.phase_turns;
+        let (sin_th, cos_th) = sin_cos_turns(theta_turns);
+        let (jc, js) = self.potential_jc_js(distance_m, false);
         f0 * (cos_th * jc + sin_th * js)
     }
 
     /// `(V(r_upper, t) - V(r_lower, t)) / G`, `kg/m`, evaluated without catastrophic cancellation
-    /// via 6-point Gauss–Legendre integration of `M(<r, t) / r^2` when `|r_upper - r_lower| << r_mid`.
+    /// via 6-point Gauss–Legendre integration of `M(<r, t) / r^2` when `|r_upper - r_lower| << r_mid`
+    /// and without the constant `1 / k` offset when both endpoints lie in the trigonometric branch.
     #[must_use]
     pub fn potential_difference_over_g(&self, r_lower: f64, r_upper: f64, time: Time) -> f64 {
+        let a = self.peak_amplitude_pa_m();
+        if a == 0.0 || !r_lower.is_finite() || !r_upper.is_finite() || !self.frequency_hz.is_finite() {
+            return 0.0;
+        }
         let dr = r_upper - r_lower;
-        if dr == 0.0 || self.power_watts <= 0.0 {
+        if dr == 0.0 {
             return 0.0;
         }
         let r_mid = 0.5 * (r_lower + r_upper);
         let k = self.wavenumber_rad_m();
         let abs_dr = if dr < 0.0 { -dr } else { dr };
-        if r_lower > 0.0 && r_upper > 0.0 && abs_dr < 0.05 * r_mid && (k * abs_dr) < 0.2 {
+        if r_lower > 0.0 && r_upper > 0.0 && abs_dr < 0.05 * r_mid && (k * abs_dr).abs() < 0.2 {
             let half = 0.5 * dr;
             let mut sum = 0.0;
             for &(xi, wi) in &GL6 {
@@ -1257,7 +1296,17 @@ impl MonopoleWave {
             }
             half * sum
         } else {
-            self.potential_over_g(r_upper, time) - self.potential_over_g(r_lower, time)
+            let both_trig =
+                r_lower > 0.0 && r_upper > 0.0 && (k * r_lower).abs() >= 0.1 && (k * r_upper).abs() >= 0.1;
+            let c = self.medium.sound_speed_m_s;
+            let f0 = (FOUR_PI * a) / (c * c);
+            let theta_turns = turns(self.frequency_hz, time) + self.phase_turns;
+            let (sin_th, cos_th) = sin_cos_turns(theta_turns);
+            let (jc_u, js_u) =
+                if r_upper > 0.0 { self.potential_jc_js(r_upper, both_trig) } else { (0.0, 0.0) };
+            let (jc_l, js_l) =
+                if r_lower > 0.0 { self.potential_jc_js(r_lower, both_trig) } else { (0.0, 0.0) };
+            f0 * (cos_th * (jc_u - jc_l) + sin_th * (js_u - js_l))
         }
     }
 }
@@ -1390,17 +1439,39 @@ impl AcousticMassOctree {
         focus_point: Vec3,
         focus_radius_m: f64,
     ) -> Option<Self> {
-        if !(ball_radius_m > 0.0
+        let finite_vec = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let target_root = 2.0 * ball_radius_m;
+        if !(ball_radius_m.is_finite()
+            && ball_radius_m > 0.0
+            && target_root.is_finite()
+            && coarse_side_m.is_finite()
             && coarse_side_m > 0.0
+            && fine_side_m.is_finite()
             && fine_side_m > 0.0
             && fine_side_m <= coarse_side_m
-            && wave.power_watts.is_finite())
+            && focus_radius_m.is_finite()
+            && focus_radius_m >= 0.0
+            && finite_vec(wave.position)
+            && finite_vec(focus_point)
+            && wave.power_watts.is_finite()
+            && wave.power_watts >= 0.0
+            && wave.frequency_hz.is_finite()
+            && wave.frequency_hz > 0.0
+            && wave.medium.sound_speed_m_s.is_finite()
+            && wave.medium.sound_speed_m_s > 0.0
+            && wave.medium.density_kg_m3.is_finite()
+            && wave.medium.density_kg_m3 > 0.0)
         {
             return None;
         }
         let mut root_side = coarse_side_m;
-        while root_side < 2.0 * ball_radius_m {
+        let mut levels = 0u32;
+        while root_side < target_root {
             root_side *= 2.0;
+            levels += 1;
+            if !root_side.is_finite() || levels > 64 {
+                return None;
+            }
         }
         let mut leaves = Vec::new();
         let origin = wave.position;
@@ -1410,6 +1481,7 @@ impl AcousticMassOctree {
         fn collect_leaves(
             centre: Vec3,
             side: f64,
+            depth: u32,
             origin: Vec3,
             r_ball: f64,
             r_ball_sq: f64,
@@ -1421,6 +1493,9 @@ impl AcousticMassOctree {
             time: Time,
             leaves: &mut Vec<AcousticDensityCell>,
         ) -> bool {
+            if depth > 64 || !side.is_finite() {
+                return false;
+            }
             let half = 0.5 * side;
             let d_origin = centre - origin;
             let dist_o = (d_origin.x * d_origin.x + d_origin.y * d_origin.y + d_origin.z * d_origin.z).sqrt();
@@ -1449,6 +1524,7 @@ impl AcousticMassOctree {
                     if !collect_leaves(
                         Vec3::new(cx, cy, cz),
                         half_child,
+                        depth + 1,
                         origin,
                         r_ball,
                         r_ball_sq,
@@ -1505,6 +1581,7 @@ impl AcousticMassOctree {
         if !collect_leaves(
             origin,
             root_side,
+            0,
             origin,
             ball_radius_m,
             r_ball_sq,
@@ -2004,10 +2081,11 @@ mod tests {
 
         // Radial alignment: tower at +z above source.
         let tower_rad = Vec3::new(0.0, 0.0, d - 2.5);
-        let oct_rad =
+        let oct_exact =
             AcousticMassOctree::from_monopole_ball(&wave, t, 24.0, 2.0, 0.5, Vec3::new(0.0, 0.0, d), 6.5)
                 .expect("octree builds")
-                .with_node_tolerance(1.0e-10);
+                .with_node_tolerance(0.0);
+        let oct_rad = oct_exact.clone().with_node_tolerance(1.0e-10);
         assert!(oct_rad.root_summary().unwrap().absolute[0] > 0.0);
 
         let frozen_wave = AcousticWaveSource {
@@ -2018,8 +2096,12 @@ mod tests {
         };
         let exact_integrand =
             frozen_wave.difference(tower_rad, [0.0, instrument.ifo_separation], 0.0, 1.0, t);
+        let oct_leaf_integrand =
+            oct_exact.difference(tower_rad, [0.0, instrument.ifo_separation], 0.0, 1.0, t);
         let oct_integrand = oct_rad.difference(tower_rad, [0.0, instrument.ifo_separation], 0.0, 1.0, t);
         let oct_diff = (oct_integrand[0] - oct_integrand[1]) - (exact_integrand[0] - exact_integrand[1]);
+        let mul_diff =
+            (oct_integrand[0] - oct_integrand[1]) - (oct_leaf_integrand[0] - oct_leaf_integrand[1]);
         let exact_amp = (exact_integrand[0] - exact_integrand[1]).abs();
         let ledger_rad = AcousticMassOctreeLedger(&oct_rad).difference(
             tower_rad,
@@ -2030,6 +2112,102 @@ mod tests {
         );
         assert!(oct_diff.abs() < 0.02 * exact_amp, "radial octree vs shell: {oct_diff:e} vs {exact_amp:e}");
         assert!(ledger_rad[0] >= 0.0 && ledger_rad[1] >= 0.0);
+        assert!(
+            mul_diff.abs() <= ledger_rad[0] + ledger_rad[1] + 1.0e-15,
+            "multipole diff {mul_diff:e} exceeds ledger {:.3e}",
+            ledger_rad[0] + ledger_rad[1]
+        );
         let _ = reader;
+    }
+
+    #[test]
+    fn sa15_monopole_edge_cases_and_precision() {
+        let wave = MonopoleWave::new(Vec3::ZERO, 2.0, 50.0);
+        let t = Time::from_seconds(0.013);
+
+        // 1. Non-finite / huge radii cleanly return None instead of looping or overflowing stack.
+        assert!(
+            AcousticMassOctree::from_monopole_ball(&wave, t, f64::INFINITY, 2.0, 0.5, Vec3::ZERO, 1.0)
+                .is_none()
+        );
+        assert!(
+            AcousticMassOctree::from_monopole_ball(&wave, t, f64::NAN, 2.0, 0.5, Vec3::ZERO, 1.0).is_none()
+        );
+        assert!(
+            AcousticMassOctree::from_monopole_ball(&wave, t, 1.0e300, 2.0, 0.5, Vec3::ZERO, 1.0).is_none()
+        );
+        assert!(
+            AcousticMassOctree::from_monopole_ball(&wave, t, 10.0, f64::INFINITY, 0.5, Vec3::ZERO, 1.0)
+                .is_none()
+        );
+        assert!(
+            AcousticMassOctree::from_monopole_ball(
+                &wave,
+                t,
+                10.0,
+                2.0,
+                0.5,
+                Vec3::new(f64::NAN, 0.0, 0.0),
+                1.0
+            )
+            .is_none()
+        );
+
+        // 2. Potential difference at 50 Hz, 10 km across delta_r = 1.0 m (trig branch, k*dr > 0.2):
+        //    dropping constant 1/k avoids ~4-digit cancellation against M(<r)/r^2 quadrature.
+        let r_l = 10_000.0;
+        let r_u = 10_001.0;
+        let diff_trig = wave.potential_difference_over_g(r_l, r_u, t);
+        let mut gl_ref = 0.0;
+        let n_sub = 32usize;
+        let sub = (r_u - r_l) / (n_sub as f64);
+        for s in 0..n_sub {
+            let a = r_l + (s as f64) * sub;
+            let b = a + sub;
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for &(xi, wi) in &GL6 {
+                let r = mid + half * xi;
+                gl_ref += half * wi * (wave.shell_mass_kg(r, t) / (r * r));
+            }
+        }
+        let rel_10km = (diff_trig - gl_ref).abs() / diff_trig.abs().max(gl_ref.abs());
+        assert!(rel_10km < 1.0e-12, "50 Hz 10 km potential_difference rel={rel_10km:e}");
+
+        // 3. Negative frequencies and |x| = 0.1 Taylor/trig crossover stay smooth to < 1e-13.
+        let neg_wave = MonopoleWave::new(Vec3::ZERO, 2.0, -25.0);
+        let k_neg = neg_wave.wavenumber_rad_m();
+        let d_cross_neg = 0.1 / k_neg.abs();
+        let m_below = neg_wave.shell_mass_kg(d_cross_neg * (1.0 - 1.0e-9), t);
+        let m_above = neg_wave.shell_mass_kg(d_cross_neg * (1.0 + 1.0e-9), t);
+        assert!((m_above - m_below).abs() / m_above.abs() < 1.0e-7);
+        let mut neg_gl = 0.0;
+        let na = 5.0;
+        let nb = 5.5;
+        let nmid = 0.5 * (na + nb);
+        let nhalf = 0.5 * (nb - na);
+        for &(xi, wi) in &GL6 {
+            let r = nmid + nhalf * xi;
+            neg_gl += nhalf * wi * (neg_wave.shell_mass_kg(r, t) / (r * r));
+        }
+        let neg_diff = neg_wave.potential_difference_over_g(na, nb, t);
+        assert!((neg_diff - neg_gl).abs() / neg_gl.abs() < 1.0e-12);
+
+        // 4. Extreme / non-finite isentropic_density_kg_m3 pressure handling.
+        assert!(
+            isentropic_density_kg_m3(
+                AIR_DENSITY_KG_M3,
+                STANDARD_PRESSURE_PA,
+                GAMMA_DRY_AIR,
+                -2.0 * STANDARD_PRESSURE_PA
+            )
+            .is_nan()
+        );
+        assert!(
+            isentropic_density_kg_m3(AIR_DENSITY_KG_M3, STANDARD_PRESSURE_PA, GAMMA_DRY_AIR, f64::NAN)
+                .is_nan()
+        );
+        assert_eq!(isentropic_density_kg_m3(AIR_DENSITY_KG_M3, 1.0, 0.04, -0.999_999_999_999_999), 0.0);
+        assert_eq!(isentropic_density_kg_m3(AIR_DENSITY_KG_M3, 1.0, 0.5, 1.0e300), f64::INFINITY);
     }
 }

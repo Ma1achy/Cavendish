@@ -846,3 +846,57 @@ fn tw2_direct_sun_transmittance_table_and_ozone_shift() {
          G/B@5deg with_oz={g_over_b_5deg_oz:.3} without_oz={g_over_b_5deg_no:.3} (shift={ozone_shift_pct:.2}%)"
     );
 }
+
+cav_validate::case! {
+    test: validation_atmosphere_transmittance_vs_4096,
+    name: "atmosphere.transmittance_vs_4096_integral",
+    subsystem: "atmosphere",
+    slice: "S21",
+    reference: ClosedForm,
+    against: "4096-step spherical optical-depth transmittance quadrature across 0..90 deg solar elevations",
+    unit: Relative,
+    tolerance: 1e-3,
+    measure: {
+        let atm = Atmosphere::hillaire_default();
+        let trans = TransmittanceLut::build(&atm);
+        let mut worst = 0.0_f64;
+        for elev_deg in [0.0_f64, 2.0, 5.0, 10.0, 30.0, 90.0] {
+            let mu = elev_deg.to_radians().sin();
+            let got = trans.sample(&atm, 1.0, mu as f32);
+            let want = reference::transmittance_reference_4096(&atm, 1.0, mu);
+            for c in 0..3 {
+                worst = worst.max((f64::from(got[c]) - want[c]).abs());
+            }
+        }
+        cav_validate::Measured::Error(worst)
+    },
+}
+
+cav_validate::case! {
+    test: validation_atmosphere_white_furnace,
+    name: "atmosphere.white_furnace_conservation",
+    subsystem: "atmosphere",
+    slice: "S21",
+    reference: ClosedForm,
+    against: "conservative isotropic white-furnace radiative energy conservation (albedo = 1, 0 absorption)",
+    unit: Relative,
+    tolerance: 0.01,
+    measure: {
+        let mut worst = 0.0_f64;
+        for ray_scale in [1.0_f64, 5.0] {
+            let mut lossless = Atmosphere::hillaire_default();
+            lossless.rayleigh_scattering_per_m = RAYLEIGH_SCATTERING_PER_M.map(|v| v * ray_scale);
+            lossless.mie_absorption_per_m = [0.0; 3];
+            lossless.ozone_absorption_per_m = [0.0; 3];
+            lossless.ground_albedo = [1.0, 1.0, 1.0];
+            lossless.include_ground_in_fms = true;
+            for elev_deg in [5.0_f64, 15.0, 30.0, 60.0, 90.0] {
+                let out = white_furnace_radiance(&lossless, elev_deg);
+                for &val in &out {
+                    worst = worst.max((val - 1.0).abs());
+                }
+            }
+        }
+        cav_validate::Measured::Error(worst)
+    },
+}

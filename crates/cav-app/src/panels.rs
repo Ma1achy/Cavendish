@@ -197,6 +197,7 @@ fn inspector_panel(shell: &mut Shell, ui: &mut egui::Ui) -> bool {
         crate::outliner::RightTab::Probe => {
             scrolling(ui, "probe", true, |ui| crate::outliner::probe(shell, ui))
         }
+        crate::outliner::RightTab::Sky => scrolling(ui, "sky", true, |ui| crate::sky_panel::draw(shell, ui)),
     }
 }
 

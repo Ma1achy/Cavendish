@@ -1944,6 +1944,7 @@ impl Renderer {
     pub fn world_counts(&self) -> ([usize; 3], Vec<String>) {
         let world = self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut notes = world.notes.clone();
+        notes.extend(world.light_notes.iter().cloned());
         if let Some(note) = self.post_note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             notes.push(note);
         }
@@ -2336,10 +2337,26 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
+        let sky_cloud_rung = look.sky_spec.map(|s| match s.cloud_rung {
+            cav_sim::CloudRungSpec::Off => {
+                (crate::clouds::CloudRung::Off, crate::clouds::CloudDispatchMode::HalfResScreen)
+            }
+            cav_sim::CloudRungSpec::C1 => {
+                (crate::clouds::CloudRung::ShellC1, crate::clouds::CloudDispatchMode::HalfResScreen)
+            }
+            cav_sim::CloudRungSpec::C2 => {
+                (crate::clouds::CloudRung::VolumetricC2, crate::clouds::CloudDispatchMode::HalfResScreen)
+            }
+            cav_sim::CloudRungSpec::Dome => (
+                crate::clouds::CloudRung::VolumetricC2,
+                crate::clouds::CloudDispatchMode::CloudDome { slices: 1 },
+            ),
+        });
         let clouds_c2_will_run = {
             let clouds_guard = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let weather_cloud_spec = look.weather.and_then(|w| {
-                if w == cav_sim::weather::WeatherSpec::clear()
+                if look.sky_spec.is_none()
+                    && w == cav_sim::weather::WeatherSpec::clear()
                     && (clouds_guard.spec != cav_core::clouds::CloudSpec::clear()
                         || clouds_guard.test_tile_override.is_some())
                 {
@@ -2348,7 +2365,11 @@ impl Renderer {
                     Some(w.to_cloud_spec())
                 }
             });
-            clouds_guard.will_run_c2_with(look.clouds, weather_cloud_spec.as_ref())
+            clouds_guard.will_run_c2_with(
+                look.clouds,
+                weather_cloud_spec.as_ref(),
+                sky_cloud_rung.map(|(r, _)| r),
+            )
         };
         let want_aerial = look.aerial_perspective
             && (world_draw.is_some() || rig_draw.is_some() || piece_draw.is_some() || clouds_c2_will_run);
@@ -2501,7 +2522,8 @@ impl Renderer {
             };
         let mut clouds_lock = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let weather_clouds = look.weather.and_then(|w| {
-            if w == default_weather
+            if look.sky_spec.is_none()
+                && w == default_weather
                 && (clouds_lock.spec != cav_core::clouds::CloudSpec::clear()
                     || clouds_lock.test_tile_override.is_some())
             {
@@ -2518,6 +2540,7 @@ impl Renderer {
                 &mut encoder,
                 look.clouds,
                 weather_clouds.as_ref().map(|(s, w)| (s, w)),
+                sky_cloud_rung,
                 &clouds_atm,
                 time,
                 camera,
@@ -2840,29 +2863,31 @@ impl Renderer {
                 h.valid = false;
             }
         }
-        let (clouds_passes, clouds_draws, clouds_enc_bytes) = if c2_active {
-            let (scene_comp_view, hdr_samples) = match &*route_guard {
-                PaneRouteTargets::Display { .. } => (&target.colour_view, None),
-                PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+        let (clouds_passes, clouds_draws, clouds_enc_bytes) =
+            if let Some(cp) = clouds_prepared.filter(|cp| cp.c2_active) {
+                let (scene_comp_view, hdr_samples) = match &*route_guard {
+                    PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                    PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+                };
+                let aerial_bg = aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group());
+                clouds_lock.encode_c2(
+                    gpu,
+                    &mut encoder,
+                    cp.dispatch_mode,
+                    camera,
+                    target.size,
+                    &target.resolved_depth_view,
+                    Some(&target.bind_groups),
+                    aerial_bg,
+                    self.world.aerial_layout(),
+                    scene_comp_view,
+                    hdr_samples,
+                    active_hdr.is_none() && look.daylight,
+                    &mut timing,
+                )
+            } else {
+                (0, 0, 0)
             };
-            let aerial_bg = aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group());
-            clouds_lock.encode_c2(
-                gpu,
-                &mut encoder,
-                camera,
-                target.size,
-                &target.resolved_depth_view,
-                Some(&target.bind_groups),
-                aerial_bg,
-                self.world.aerial_layout(),
-                scene_comp_view,
-                hdr_samples,
-                active_hdr.is_none() && look.daylight,
-                &mut timing,
-            )
-        } else {
-            (0, 0, 0)
-        };
         let clouds_bytes_uploaded = clouds_prep_bytes + clouds_enc_bytes;
         let (haze_passes, haze_draws, haze_bytes_uploaded) =
             if let (Some((haze_params, haze_plan)), Some(light_group)) =

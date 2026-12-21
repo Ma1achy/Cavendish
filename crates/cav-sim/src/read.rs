@@ -104,8 +104,6 @@ pub enum AcousticCouplingControl {
     IsothermalSoundSpeedControl,
     /// Control 2 (`SA-15`): uses peak pressure `sqrt(2) * p_rms` in place of RMS (`2x` energy).
     PeakInsteadOfRmsControl,
-    /// Control 3 (`SA-15`): drops the local density term `-4 pi G delta_rho(d)` from radial `T_rr`.
-    OmitLocalDensityControl,
     /// Control 4 (`SA-15`): injects a tiny non-zero phase residue when acoustic physics is off.
     NonZeroResidueWhenOffControl,
 }

@@ -174,8 +174,18 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
             let source = match head {
                 u64::MAX => SourceId::Floor,
                 WORLD => SourceId::World,
-                n if (n & EMITTER_TAG) != 0 => SourceId::Emitter((n & !EMITTER_TAG) as usize),
-                n => SourceId::Body(n as usize),
+                n if (n & EMITTER_TAG) != 0 => {
+                    let Ok(idx) = usize::try_from(n & !EMITTER_TAG) else {
+                        return vec![NOTHING];
+                    };
+                    SourceId::Emitter(idx)
+                }
+                n => {
+                    let Ok(idx) = usize::try_from(n) else {
+                        return vec![NOTHING];
+                    };
+                    SourceId::Body(idx)
+                }
             };
             let valid = match source {
                 SourceId::Floor => spec.floor.is_some(),
