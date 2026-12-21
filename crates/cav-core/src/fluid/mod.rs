@@ -16,10 +16,12 @@
 //! - Exact world-voxel occupancy adapter from [`ChunkCells`] and [`WorldGrid`] into solid cell
 //!   and open-face fraction masks (`ax, ay, az`).
 //! - Conservative cut-cell stamping and coupled moving-body projection (`TASK-S8-02`, [`stamp`]).
+//! - Grid-path displaced-air gravity read and moving-ball Archimedes oracle (`TASK-S8-05`, [`gravity`]).
 //! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
 //!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
 
 pub mod cavity;
+pub mod gravity;
 mod pressure;
 pub mod stamp;
 #[cfg(test)]
@@ -31,6 +33,11 @@ pub use cavity::{
     CavityReference, DE_VAHL_DAVIS_1983, HORTMANN_1990, HeatedCavityConfig, HeatedCavityMetrics,
     build_heated_cavity_grid, de_vahl_davis_ref, hortmann_ref, measure_heated_cavity, richardson_extrapolate,
     run_heated_cavity,
+};
+pub use gravity::{
+    ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
+    MovingBallOracleControl, read_fluid_gravity_gradient, read_fluid_gravity_potential_and_accel,
+    read_moving_ball_interferometer_phase,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
@@ -1582,10 +1589,7 @@ impl<T: FluidScalar> MacGrid<T> {
             .vol_frac
             .iter()
             .zip(self.theta.iter())
-            .map(|(&vf, &th)| {
-                let rho_fluid = rho0 * (1.0 - beta * th.to_f64());
-                vf * rho_fluid - rho0
-            })
+            .map(|(&vf, &th)| cell_displaced_air_density_anomaly(vf, th.to_f64(), rho0, beta))
             .collect()
     }
 
@@ -2912,6 +2916,12 @@ fn tvd_face_value<T: FluidScalar>(
             }
         }
     }
+}
+
+#[inline]
+pub(crate) fn cell_displaced_air_density_anomaly(vol_frac: f64, theta: f64, rho0: f64, beta: f64) -> f64 {
+    let rho_fluid = rho0 * (1.0 - beta * theta);
+    vol_frac * rho_fluid - rho0
 }
 
 #[inline]
