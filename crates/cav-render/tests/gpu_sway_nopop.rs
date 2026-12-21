@@ -165,7 +165,9 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
 
     let scene = sway_lt_scene(kind);
     let world_spec = scene.world.as_ref().expect("world");
-    let world = Arc::new(World::new(world_spec));
+    let world = Arc::new(
+        World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction),
+    );
     let live = LiveCut::new(Arc::clone(&world)).expect("LiveCut");
     let tau = world_spec.lod.cut_tau_px();
     let target_pt = sway_lt_target(kind);
@@ -276,8 +278,8 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
     let v_ctrl = view_for_eye(&scene, near_eye, target_pt, sway_only_look());
     compare_renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = true;
     renderer.world_parts().1.lock().unwrap().level_dependent_sway_control = true;
-    let (ctrl_a, ctrl_da) = render_cut_rgba_depth(&compare_ctx, &scene, &wf, &v_ctrl, cut_prev, 2.35);
-    let (ctrl_b, ctrl_db) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_ctrl, cut_next, 2.35);
+    let (ctrl_a, ctrl_da) = render_cut_rgba_depth(&compare_ctx, &scene, &wf, &v_ctrl, cut_prev.clone(), 2.35);
+    let (ctrl_b, ctrl_db) = render_cut_rgba_depth(&ctx, &scene, &wf, &v_ctrl, cut_next.clone(), 2.35);
     let non_sky = count_non_sky_interior_pixels(&ctrl_a, &ctrl_da, SIZE);
     assert!(non_sky > 0, "{kind:?}: expected non-sky interior pixels on control swap frame");
     let ctrl_diffs = count_interior_pixel_diffs_rgba(&ctrl_a, &ctrl_da, &ctrl_b, &ctrl_db, SIZE);
@@ -315,7 +317,9 @@ fn gpu_sway_surface_arena_l1_l2_nopop_and_level_control() {
     for kind in SwayLtFixtureKind::ALL {
         let scene = sway_lt_scene(kind);
         let world_spec = scene.world.as_ref().expect("world");
-        let world = Arc::new(World::new(world_spec));
+        let world = Arc::new(
+        World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction),
+    );
         let target_pt = sway_lt_target(kind);
         let mut wf = WorldFrame {
             grid: Some(world.grid),

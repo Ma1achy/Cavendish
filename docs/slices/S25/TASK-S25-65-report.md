@@ -117,5 +117,17 @@ All Cargo invocations ran via `C:\src\Cavendish-orch\cargo-s25.ps1`:
 - `cargo test -p cav-render --test gpu_sway_nopop --no-run`: compiled cleanly (`3` GPU tests added; hardware execution left to coordinator).
 - `cargo test -p cav-app --test editor s25::sway_lt_picking_and_walk_collision_use_rest_geometry -- --nocapture`: `1 passed; 0 failed`.
 - `cargo test -p xtask -- --skip slow_`: `71 passed; 0 failed; 2 filtered out`.
-- `xtask/floors.txt` updated off `origin/main` (`5341d183`): `quick 2399 -> 2405` (`+6`), `gpu 249 -> 252` (`+3`), `slow 95`, `oracle 72`.
+- `xtask/floors.txt` updated off `origin/main` (`bafc84c6`): `quick 2404 -> 2410` (`+6`), `gpu 249 -> 252` (`+3`), `slow 95`, `oracle 72`.
 - `plan/tasks.yaml`: `TASK-S25-65` marked `status: done`.
+
+### 2.4 Dedicated GPU Hardware Verification (NVIDIA GeForce GTX 1660 SUPER)
+
+Executed via `C:\src\Cavendish-orch\cargo-s25.ps1` (`cargo test -p cav-render --test gpu_sway_nopop -- --test-threads=1`):
+
+- **Root-cause fixes uncovered by real GPU execution:**
+  1. `crates/cav-render/src/world.rs` (`WorldGpu::prepare_list_with_hiz`): added `|| frame.empty.contains(&(level, key))` alongside `resident || frame.waiting.contains(&(level, key))` when resolving ancestor fallbacks for explicit cut lists, matching `WorldGpu::is_node_ready`. Previously, verified-empty `L0` sibling chunks caused their coarse `L1` parent brick to be re-inserted on top of already-refined `L0` children.
+  2. `crates/cav-render/tests/gpu_sway_nopop.rs`: constructed `World::new(world_spec).with_coarse_mode(CoarseMode::Fraction)` (the production `TASK-S25-56` iso-0.5 coarse mode instead of the legacy `AnyCover` swelling control arm) and ensured the `LevelDependentSwayControl` snapshot captures a swap covering the swaying `target_pt`.
+- **GTX 1660 SUPER result (`3 passed; 0 failed; finished in 27.21 s`):**
+  - `gpu_sway_tree_600_frame_gust_nopop_and_controls`: **PASS** (`0` interior pixel diffs `> 2/255` across all 600 frames, `0` coarsenings/re-entries, deterministic 600-frame GPU hash, `LookSpec::data()` bit-identical, `LevelDependentSwayControl` pops `> 0` interior pixels).
+  - `gpu_sway_flag_600_frame_gust_nopop_and_controls`: **PASS** (same checks).
+  - `gpu_sway_surface_arena_l1_l2_nopop_and_level_control`: **PASS** (`L1 <-> L2` `SurfaceArena` gust swap `0` interior diffs, `LookSpec::data()` frozen, `LevelDependentSwayControl` pops `> 0` interior pixels on both `Tree` and `Flag`).

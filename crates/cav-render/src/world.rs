@@ -8467,7 +8467,7 @@ impl WorldGpu {
                 } else {
                     frame.surfaces.contains_key(&(level, key)) || frame.bricks.contains_key(&(level, key))
                 };
-                if resident || frame.waiting.contains(&(level, key)) {
+                if resident || frame.waiting.contains(&(level, key)) || frame.empty.contains(&(level, key)) {
                     continue;
                 }
                 let found = (level + 1..cav_sim::world::clipmap::MAX_LEVELS)
