@@ -19,7 +19,8 @@ struct World {
     seams: vec4<f32>,
     // x: fixed morph factor override when `y > 0.5` (for deterministic fixed-`m` tests); y: 1 when
     // fixed morph override is active, else 0; z: bitcast<f32>(0x3F800000 | max_quad_clusters)
-    // (normalised-float-packed surface cluster offset in `visible_clusters`); w: unused (0).
+    // (normalised-float-packed surface cluster offset in `visible_clusters`); w: `1.0` for
+    // `LevelDependentSwayControl` failing control (`0.0` in production).
     band: vec4<f32>,
     // x: quad draw end (`0..x` are quad draws); y: total draw count (`x..y` are surface draws);
     // z: 1 to expose buried brick boundary faces (`gpu_no_lines_at_the_bricks_edges` control);
@@ -744,6 +745,11 @@ fn eval_surface_vertex(
     let one_m = 1.0 - m;
     let rel_m = (v_rel * one_m) + (vp_rel * m);
     let pos_m = anchor + (rel_m * cell);
+    var displaced = pos_m;
+    let sway_active = (w.wind[0].x >= 0.5) && (sway_rules[2u * material].x >= 0.5);
+    if sway_active {
+        displaced = pos_m + world_sway_displace(pos_m, material, slot.info.x, 0u, vec2<u32>(0u, 0u));
+    }
 
     let raw_n = (n0 * one_m) + (np * m);
     let nl = sqrt(dot(raw_n, raw_n));
@@ -752,7 +758,7 @@ fn eval_surface_vertex(
     let ao_m = select(0.0, (ao0 * one_m) + (ao1 * m), w.look.x > 0.0);
 
     var out: SurfaceOut;
-    out.clip = w.view_proj * vec4<f32>(pos_m, 1.0);
+    out.clip = w.view_proj * vec4<f32>(displaced, 1.0);
     out.local = pos_m;
     out.normal = norm_m;
     out.colour = col_m;

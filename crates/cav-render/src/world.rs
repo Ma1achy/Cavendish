@@ -4292,6 +4292,9 @@ pub struct WorldGpu {
     /// True to perturb `morph_scale` by `±4 %` on alternating frames (`LT-6` / still-camera
     /// single-variable temporal determinism failing control, `I2`).
     pub plant_temporal_morph_jitter: bool,
+    /// True to scale visual sway displacement by `1 + level` on coarse LOD bricks (`TASK-S25-65`
+    /// `LevelDependentSwayControl` failing control, `0.0` in production).
+    pub level_dependent_sway_control: bool,
     jitter_phase: u32,
     /// True to draw faces a neighbouring brick buries (`gpu_no_lines_at_the_bricks_edges` control).
     pub buried_faces_drawn: bool,
@@ -5638,6 +5641,7 @@ impl WorldGpu {
             fixed_morph: self.fixed_morph,
             morph_scale_override: self.morph_scale_override,
             plant_temporal_morph_jitter: self.plant_temporal_morph_jitter,
+            level_dependent_sway_control: self.level_dependent_sway_control,
             buried_faces_drawn: self.buried_faces_drawn,
             cw_negative_faces: self.cw_negative_faces,
             cull_against_undrawn_resident: self.cull_against_undrawn_resident,
@@ -9404,7 +9408,12 @@ impl WorldGpu {
             forward: [forward[0], forward[1], forward[2], self.effective_pre_exposure()],
             params: [grid.pitch as f32, f32::from(u8::from(by_level)), lit, grid.chunk_side() as f32],
             seams: [centre[0], centre[1], centre[2], morph_scale],
-            band: band_override,
+            band: [
+                band_override[0],
+                band_override[1],
+                band_override[2],
+                if self.level_dependent_sway_control { 1.0 } else { 0.0 },
+            ],
             draws: [quad_draw_end, draw_count, u32::from(self.buried_faces_drawn), vp_packed],
             tests: [
                 u32::from(self.force_face_morph_zero),
