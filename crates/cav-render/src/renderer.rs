@@ -104,6 +104,7 @@ pub(crate) enum PaneBgKind {
     CloudsReprojComposite,
     HazeMarch,
     Rain,
+    FluidVolume,
     SkyDiscSplatCompute,
     SkyDiscSplatDraw,
     SkyStarsCompute,
@@ -855,6 +856,8 @@ pub struct Renderer {
     background_colour: std::sync::Mutex<Option<[f32; 3]>>,
     /// Listener, source, ray, and probe diagnostic audio overlay (`TASK-S31-11`).
     audio_overlay: std::sync::Mutex<Option<cav_sim::AudioOverlayFrame>>,
+    /// CPU + GPU fluid slice/volume/streamline visualisation state (`TASK-S8-06`).
+    fluid_vis: std::sync::Mutex<crate::fluid_vis::FluidVisState>,
     /// The ring of timing queries (`TASK-S25-38`): inert where the device has no timestamp
     /// queries (native: `CAV_GPU_TIMING`; the page: when the browser offers `timestamp-query`).
     timer: crate::gpu_time::GpuTimer,
@@ -1047,6 +1050,7 @@ impl Renderer {
             rain_control: std::sync::Mutex::new(crate::rain::RainControl::None),
             background_colour: std::sync::Mutex::new(None),
             audio_overlay: std::sync::Mutex::new(None),
+            fluid_vis: std::sync::Mutex::new(crate::fluid_vis::FluidVisState::default()),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
             samples,
@@ -1444,6 +1448,33 @@ impl Renderer {
         *self.audio_overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = overlay;
     }
 
+    /// Attaches (or clears) a staggered MAC fluid grid for 2D slice, 3D volume, and 3D RK4
+    /// streamline rendering (`TASK-S8-06`).
+    pub fn set_fluid_vis(&self, source: Option<crate::fluid_vis::FluidVisSource>) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_source(source);
+    }
+
+    /// Detaches any fluid grid and frees all fluid-vis GPU textures (`0 B` live).
+    pub fn clear_fluid_vis(&self) {
+        self.set_fluid_vis(None);
+    }
+
+    /// Sets the test-only failing-control mode for fluid visualisation (`TASK-S8-06`).
+    pub fn set_fluid_vis_control(&self, control: cav_core::fluid::vis::FluidVisControl) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).control = control;
+    }
+
+    /// Restores production fluid visualisation behaviour (`FluidVisControl::None`).
+    pub fn clear_fluid_vis_control(&self) {
+        self.set_fluid_vis_control(cav_core::fluid::vis::FluidVisControl::None);
+    }
+
+    /// Total GPU bytes currently held by [`crate::fluid_vis::FluidVisGpu`] (`0 B` when disabled).
+    #[must_use]
+    pub fn fluid_vis_bytes(&self) -> u64 {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes_live()
+    }
+
     /// Restores physical rain and wetness behaviour (`RainControl::None`).
     pub fn clear_rain_control(&self) {
         self.set_rain_control(crate::rain::RainControl::None);
@@ -1732,7 +1763,7 @@ impl Renderer {
             } else {
                 None
             };
-            let things = {
+            let mut things = {
                 if has_scene_geom {
                     cav_prof::span!(L2, "render.scene");
                     let t = crate::scene::drawables_hiding_scene(
@@ -1778,6 +1809,18 @@ impl Renderer {
                     )
                 }
             };
+            {
+                let mut fv = self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let show_streamlines = frame.view.overlay.fluid.streamlines.enabled
+                    || fv.control == cav_core::fluid::vis::FluidVisControl::IgnoreFluidToggleControl;
+                if show_streamlines {
+                    fv.append_streamline_lines(
+                        &frame.view.overlay.fluid.streamlines,
+                        camera.origin,
+                        &mut things.lines,
+                    );
+                }
+            }
             check_sizes(&things, gpu.device.limits().max_buffer_size).map_err(HdrRouteError::Gpu)?;
             let mats = frame.scene.world.as_ref().map_or(&[][..], |w| w.materials.as_slice());
             let _ = world.sync_visual_sway_from_materials(mats);
@@ -2012,6 +2055,7 @@ impl Renderer {
                     frame.view.projection,
                     world_id,
                     resolved_look,
+                    &frame.view.overlay.fluid,
                     sun_direction,
                     frame.time,
                     &mut world,
@@ -2427,6 +2471,7 @@ impl Renderer {
         projection: cav_sim::Projection,
         world_id: u64,
         look: crate::look::ResolvedLook,
+        fluid_spec: &cav_sim::fluid_vis::FluidVisSpec,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
         world_gpu: &mut crate::world::WorldGpu,
@@ -2713,6 +2758,21 @@ impl Renderer {
         let mut piece_shadow_bytes_uploaded = 0u64;
         let mut piece_shadow_ran = false;
         let mut piece_shadow_draws = 0u64;
+        let mut fluid_guard = self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fv_ctrl = fluid_guard.control;
+        let fv_ignore_toggle = fv_ctrl == cav_core::fluid::vis::FluidVisControl::IgnoreFluidToggleControl;
+        let fluid_source_present = fluid_guard.source.is_some();
+        let fluid_slice_on = fluid_source_present && (fluid_spec.slice.enabled || fv_ignore_toggle);
+        let fluid_volume_on = fluid_source_present
+            && (fluid_spec.volume.enabled || fv_ignore_toggle)
+            && (look.fluid_volume || fv_ctrl == cav_core::fluid::vis::FluidVisControl::ForceVolumeOnDataLook);
+        fluid_guard.update_target_activity(target.id(), fluid_slice_on, fluid_volume_on);
+        let fluid_slice_bytes_uploaded = if fluid_slice_on {
+            fluid_guard.prepare_slice(gpu, self.samples, self.depth_format, camera, target.size, fluid_spec)
+        } else {
+            0
+        };
+        let mut fluid_slice_draws = 0u64;
         if let (Some(ps_opt), Some(piece)) = (piece_shadow_lock.as_deref_mut(), piece_draw.as_ref())
             && let Some(bounds) = piece.bounds
         {
@@ -2844,6 +2904,12 @@ impl Renderer {
             let mut lines_start = None;
             let mut sky_start = None;
             if !two_phase_hiz_active {
+                if fluid_slice_on
+                    && fluid_guard.draw_slice_in_pass(gpu, &mut pass, hdr_state.map(|_| self.samples))
+                {
+                    fluid_slice_draws += 1;
+                    pass.set_bind_group(0, &sb.bind_group, &[]);
+                }
                 lines_start = timing.mark(&mut pass);
                 if let Some(bytes) = line_bytes
                     && let Some(lines) = &sb.lines.buffer
@@ -2923,6 +2989,11 @@ impl Renderer {
             let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
             let mut inert_timing = crate::gpu_time::FrameTiming::inert();
             world_gpu.draw_with_aerial(world_pipes, &mut pass2, draw, aerial_group, &mut inert_timing);
+            if fluid_slice_on
+                && fluid_guard.draw_slice_in_pass(gpu, &mut pass2, hdr_state.map(|_| self.samples))
+            {
+                fluid_slice_draws += 1;
+            }
             pass2.set_bind_group(0, &sb.bind_group, &[]);
             if let Some(bytes) = line_bytes
                 && let Some(lines) = &sb.lines.buffer
@@ -2955,6 +3026,7 @@ impl Renderer {
             || haze_active
             || topk_will_run
             || rain_source.is_some()
+            || fluid_volume_on
             || active_hdr.is_some();
         let build_end_hiz = want_world_hiz && build_next_hiz;
         if build_end_hiz {
@@ -3131,6 +3203,29 @@ impl Renderer {
             self.clear_rain_gpu();
             (0, 0, 0)
         };
+        let (fluid_vol_passes, fluid_vol_draws, fluid_vol_bytes_uploaded) = if fluid_volume_on {
+            let (scene_comp_view, hdr_samples) = match &*route_guard {
+                PaneRouteTargets::Display { .. } => (&target.colour_view, None),
+                PaneRouteTargets::Hdr(h) => (&h.scene_view, Some(self.samples)),
+            };
+            fluid_guard.encode_volume(
+                gpu,
+                self.samples,
+                self.depth_format,
+                &mut encoder,
+                camera,
+                target.size,
+                &target.resolved_depth_view,
+                Some(&target.bind_groups),
+                scene_comp_view,
+                hdr_samples,
+                fluid_spec,
+                &mut timing,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        drop(fluid_guard);
         let (hdr_passes, hdr_draws, hdr_dispatches, hdr_indirect_draws, hdr_bytes_uploaded) =
             match (active_hdr, &*route_guard, hdr_lock.as_mut()) {
                 (Some(post), PaneRouteTargets::Hdr(hdr_targets), Some(hg)) => {
@@ -3255,6 +3350,8 @@ impl Renderer {
             + haze_bytes_uploaded
             + topk_bytes_uploaded
             + rain_bytes_uploaded
+            + fluid_slice_bytes_uploaded
+            + fluid_vol_bytes_uploaded
             + hdr_bytes_uploaded;
         cav_prof::count!(work, "gpu.bytes_uploaded", scene_bytes);
         let has_cull = world_draw.is_some_and(crate::world::WorldDraw::has_items);
@@ -3272,6 +3369,7 @@ impl Renderer {
             + topk_passes
             + haze_passes
             + rain_passes
+            + fluid_vol_passes
             + hdr_passes;
         cav_prof::count!(work, "gpu.passes", passes);
         let dispatches = clouds_prep_dispatches
@@ -3298,6 +3396,8 @@ impl Renderer {
             + topk_draws
             + haze_draws
             + rain_draws
+            + fluid_slice_draws
+            + fluid_vol_draws
             + hdr_draws;
         cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws * world_pass_mult);
         if total_indirect > 0 {

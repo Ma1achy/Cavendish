@@ -26,6 +26,7 @@ mod pressure;
 pub mod stamp;
 #[cfg(test)]
 mod tests;
+pub mod vis;
 
 use std::fmt;
 

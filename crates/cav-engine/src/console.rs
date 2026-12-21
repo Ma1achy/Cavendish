@@ -250,9 +250,15 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "overlay",
-        usage: "overlay <none | [leaves] [cut <level>] [tree [depth <a>..<b>] [fade deep|shallow] [faces] [alone]] [bands] [centroids] [audio-rays] [audio-probes] [octree|level|tower|ledger]> [@N]",
-        about: "draw over voxel bodies: each leaf's bounds by level, the cut a level of detail would take, and the whole octree (every node from the root down, coloured by depth; `fade` makes one end faint, `faces` adds see-through faces in x-ray, `alone` hides the bodies' cubes); `bands` colours the world's clipmap by level; `centroids` marks each cut cell's piece's centroid; over the world (once it is read), `octree` outlines the world's octree by level, `level` tints the world by level (and, in a tower's LOD view, outlines the blocks it reads below the chunk), `tower` and `ledger` outline a tower's LOD view's nodes by the tower that set them and by their share of its ledger",
+        usage: "overlay <none | [leaves] [cut <level>] [tree [depth <a>..<b>] [fade deep|shallow] [faces] [alone]] [bands] [centroids] [audio-rays] [audio-probes] [fluid-slice] [fluid-volume] [fluid-streamlines] [octree|level|tower|ledger]> [@N]",
+        about: "draw over voxel bodies: each leaf's bounds by level, the cut a level of detail would take, and the whole octree (every node from the root down, coloured by depth; `fade` makes one end faint, `faces` adds see-through faces in x-ray, `alone` hides the bodies' cubes); `bands` colours the world's clipmap by level; `centroids` marks each cut cell's piece's centroid; `fluid-slice`, `fluid-volume`, and `fluid-streamlines` toggle fluid overlays; over the world (once it is read), `octree` outlines the world's octree by level, `level` tints the world by level (and, in a tower's LOD view, outlines the blocks it reads below the chunk), `tower` and `ledger` outline a tower's LOD view's nodes by the tower that set them and by their share of its ledger",
         example: "overlay tree depth 0..4 fade deep",
+    },
+    CommandDoc {
+        name: "fluid",
+        usage: "fluid <off | field <theta|speed|pressure|vorticity|density> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]> [@N]",
+        about: "configure fluid 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), and 3D RK4 velocity streamlines for a pane",
+        example: "fluid slice y 0.5 theta",
     },
     CommandDoc {
         name: "draw",
@@ -585,10 +591,53 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                 if overlay.audio_probes {
                     words.push("audio-probes".to_owned());
                 }
+                if overlay.fluid.slice.enabled {
+                    words.push("fluid-slice".to_owned());
+                }
+                if overlay.fluid.volume.enabled {
+                    words.push("fluid-volume".to_owned());
+                }
+                if overlay.fluid.streamlines.enabled {
+                    words.push("fluid-streamlines".to_owned());
+                }
                 if words.is_empty() {
                     words.push("none".to_owned());
                 }
                 format!("overlay {}{}", words.join(" "), at(pane))
+            }
+            ViewCommand::FluidVis { pane, fluid } => {
+                if fluid == cav_sim::fluid_vis::FluidVisSpec::default() {
+                    format!("fluid off{}", at(pane))
+                } else {
+                    let axis_word = |a: cav_sim::Axis| match a {
+                        cav_sim::Axis::X => "x",
+                        cav_sim::Axis::Y => "y",
+                        cav_sim::Axis::Z => "z",
+                    };
+                    let on_off = |b: bool| if b { "on" } else { "off" };
+                    let slab = if fluid.volume.uniform_slab { " slab" } else { "" };
+                    format!(
+                        "fluid slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{}",
+                        on_off(fluid.slice.enabled),
+                        axis_word(fluid.slice.axis),
+                        fluid.slice.fraction,
+                        fluid.slice.field.name(),
+                        on_off(fluid.volume.enabled),
+                        fluid.volume.field.name(),
+                        fluid.volume.sigma,
+                        fluid.volume.steps,
+                        slab,
+                        on_off(fluid.streamlines.enabled),
+                        axis_word(fluid.streamlines.axis),
+                        fluid.streamlines.fraction,
+                        fluid.streamlines.rake_u,
+                        fluid.streamlines.rake_v,
+                        fluid.streamlines.max_steps,
+                        fluid.streamlines.dt,
+                        fluid.streamlines.colour_by.name(),
+                        at(pane),
+                    )
+                }
             }
             ViewCommand::Draw { pane, draw } => format!("draw {}{}", draw.name(), at(pane)),
             ViewCommand::Seams { pane, seams } => format!("seams {}{}", seams.name(), at(pane)),
@@ -1336,6 +1385,9 @@ impl Engine {
                         ("centroids", _) => overlay.centroids = true,
                         ("audio-rays", _) => overlay.audio_rays = true,
                         ("audio-probes", _) => overlay.audio_probes = true,
+                        ("fluid-slice", _) => overlay.fluid.slice.enabled = true,
+                        ("fluid-volume", _) => overlay.fluid.volume.enabled = true,
+                        ("fluid-streamlines", _) => overlay.fluid.streamlines.enabled = true,
                         ("octree" | "level" | "tower" | "ledger", _) => {
                             overlay.world =
                                 cav_sim::world::lod_view::WorldOverlay::parse(first).unwrap_or_default();
@@ -1388,6 +1440,12 @@ impl Engine {
                     rest = after;
                 }
                 view(ViewCommand::Overlay { pane, overlay })
+            }
+            ("fluid", words) if !words.is_empty() => {
+                let fluid =
+                    parse_fluid_command(self.view(pane.min(crate::MAX_PANES - 1)).overlay.fluid, words)
+                        .map_err(|why| format!("{why}; {}", usage(name)))?;
+                view(ViewCommand::FluidVis { pane, fluid })
             }
             ("hide" | "unhide", [label]) => {
                 if !self.spec().bodies.iter().any(|b| b.label == *label) {
@@ -1910,6 +1968,223 @@ impl Engine {
     }
 }
 
+/// Parses `fluid ...` arguments starting from `current`.
+fn parse_fluid_command(
+    mut fluid: cav_sim::fluid_vis::FluidVisSpec,
+    args: &[&str],
+) -> Result<cav_sim::fluid_vis::FluidVisSpec, String> {
+    use cav_sim::fluid_vis::{FluidFieldSpec, FluidStreamlineColourBy};
+    let parse_axis = |w: &str| match w {
+        "x" | "X" => Some(cav_sim::Axis::X),
+        "y" | "Y" => Some(cav_sim::Axis::Y),
+        "z" | "Z" => Some(cav_sim::Axis::Z),
+        _ => None,
+    };
+    let parse_frac = |w: &str| -> Result<f32, String> {
+        let f: f32 = w.parse().map_err(|_| format!("`{w}` is not a fractional position in [0, 1]"))?;
+        if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+            return Err(format!("`{w}` must be within [0, 1]"));
+        }
+        Ok(f)
+    };
+    let is_clause_head = |w: &str| matches!(w, "none" | "field" | "slice" | "volume" | "streamlines");
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "off" | "none" => {
+                fluid.slice.enabled = false;
+                fluid.volume.enabled = false;
+                fluid.streamlines.enabled = false;
+                i += 1;
+            }
+            "field" => {
+                let Some(&word) = args.get(i + 1) else {
+                    return Err("expected field name after `field`".into());
+                };
+                let f = FluidFieldSpec::parse(word).ok_or_else(|| {
+                    format!("`{word}` is not a fluid field (theta, speed, pressure, vorticity, density)")
+                })?;
+                fluid.slice.field = f;
+                fluid.volume.field = f;
+                i += 2;
+            }
+            "slice" => {
+                fluid.slice.enabled = true;
+                i += 1;
+                while let Some(&w) = args.get(i) {
+                    if is_clause_head(w) {
+                        break;
+                    }
+                    match w {
+                        "on" => {
+                            fluid.slice.enabled = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.slice.enabled = false;
+                            i += 1;
+                        }
+                        _ if parse_axis(w).is_some() => {
+                            fluid.slice.axis = parse_axis(w).expect("checked is_some");
+                            i += 1;
+                        }
+                        _ if FluidFieldSpec::parse(w).is_some() => {
+                            fluid.slice.field = FluidFieldSpec::parse(w).expect("checked is_some");
+                            i += 1;
+                        }
+                        _ => {
+                            fluid.slice.fraction = parse_frac(w)?;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            "volume" => {
+                fluid.volume.enabled = true;
+                i += 1;
+                while let Some(&w) = args.get(i) {
+                    if is_clause_head(w) {
+                        break;
+                    }
+                    match w {
+                        "on" => {
+                            fluid.volume.enabled = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.volume.enabled = false;
+                            i += 1;
+                        }
+                        "slab" => {
+                            fluid.volume.uniform_slab = true;
+                            i += 1;
+                        }
+                        "no-slab" => {
+                            fluid.volume.uniform_slab = false;
+                            i += 1;
+                        }
+                        "sigma" => {
+                            let Some(&val_w) = args.get(i + 1) else {
+                                return Err("expected extinction value after `sigma`".into());
+                            };
+                            let val: f32 = val_w
+                                .parse()
+                                .map_err(|_| format!("`{val_w}` is not a finite extinction sigma"))?;
+                            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                                return Err(format!("`{val_w}` sigma must be within [0, 100]"));
+                            }
+                            fluid.volume.sigma = val;
+                            i += 2;
+                        }
+                        "steps" => {
+                            let Some(&val_w) = args.get(i + 1) else {
+                                return Err("expected step count after `steps`".into());
+                            };
+                            let steps: u32 =
+                                val_w.parse().map_err(|_| format!("`{val_w}` is not a step count"))?;
+                            if !(1..=256).contains(&steps) {
+                                return Err(format!("`{val_w}` volume steps must be in 1..=256"));
+                            }
+                            fluid.volume.steps = steps;
+                            i += 2;
+                        }
+                        _ if FluidFieldSpec::parse(w).is_some() => {
+                            fluid.volume.field = FluidFieldSpec::parse(w).expect("checked is_some");
+                            i += 1;
+                        }
+                        other => return Err(format!("`{other}` is not a fluid volume option")),
+                    }
+                }
+            }
+            "streamlines" => {
+                fluid.streamlines.enabled = true;
+                i += 1;
+                while let Some(&w) = args.get(i) {
+                    if is_clause_head(w) {
+                        break;
+                    }
+                    match w {
+                        "on" => {
+                            fluid.streamlines.enabled = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.streamlines.enabled = false;
+                            i += 1;
+                        }
+                        "colour" | "color" => {
+                            let Some(&c_w) = args.get(i + 1) else {
+                                return Err("expected `speed` or `theta` after `colour`".into());
+                            };
+                            let c = FluidStreamlineColourBy::parse(c_w)
+                                .ok_or_else(|| format!("`{c_w}` is not `speed` or `theta`"))?;
+                            fluid.streamlines.colour_by = c;
+                            i += 2;
+                        }
+                        "steps" => {
+                            let Some(&val_w) = args.get(i + 1) else {
+                                return Err("expected step count after `steps`".into());
+                            };
+                            let steps: u16 =
+                                val_w.parse().map_err(|_| format!("`{val_w}` is not a step count"))?;
+                            if !(1..=2048).contains(&steps) {
+                                return Err(format!("`{val_w}` streamline steps must be in 1..=2048"));
+                            }
+                            fluid.streamlines.max_steps = steps;
+                            i += 2;
+                        }
+                        "dt" => {
+                            let Some(&val_w) = args.get(i + 1) else {
+                                return Err("expected step dt after `dt`".into());
+                            };
+                            let dt: f32 = val_w.parse().map_err(|_| format!("`{val_w}` is not a step dt"))?;
+                            if !dt.is_finite() || dt <= 0.0 || dt > 10.0 {
+                                return Err(format!("`{val_w}` dt must be in (0, 10]"));
+                            }
+                            fluid.streamlines.dt = dt;
+                            i += 2;
+                        }
+                        "rake" => {
+                            let Some(&u_w) = args.get(i + 1) else {
+                                return Err("expected seed count after `rake`".into());
+                            };
+                            let u: u16 =
+                                u_w.parse().map_err(|_| format!("`{u_w}` is not a rake seed count"))?;
+                            if !(1..=32).contains(&u) {
+                                return Err(format!("`{u_w}` rake count must be in 1..=32"));
+                            }
+                            fluid.streamlines.rake_u = u;
+                            if let Some(&v_w) = args.get(i + 2)
+                                && let Ok(v) = v_w.parse::<u16>()
+                            {
+                                if !(1..=32).contains(&v) {
+                                    return Err(format!("`{v_w}` rake count must be in 1..=32"));
+                                }
+                                fluid.streamlines.rake_v = v;
+                                i += 3;
+                            } else {
+                                fluid.streamlines.rake_v = u;
+                                i += 2;
+                            }
+                        }
+                        _ if parse_axis(w).is_some() => {
+                            fluid.streamlines.axis = parse_axis(w).expect("checked is_some");
+                            i += 1;
+                        }
+                        _ => {
+                            fluid.streamlines.fraction = parse_frac(w)?;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            other => return Err(format!("`{other}` is not a fluid command")),
+        }
+    }
+    Ok(fluid)
+}
+
 /// The list of commands, one line each.
 #[must_use]
 pub fn help() -> String {
@@ -2257,12 +2532,7 @@ mod tests {
                     overlay: cav_sim::voxel_view::Overlay {
                         leaves: true,
                         cut: Some(3),
-                        tree: None,
-                        bands: false,
-                        centroids: false,
-                        world: Default::default(),
-                        audio_rays: false,
-                        audio_probes: false,
+                        ..Default::default()
                     },
                 }),
             ),
@@ -2296,11 +2566,7 @@ mod tests {
                             faces: false,
                             alone: false,
                         }),
-                        bands: false,
-                        centroids: false,
-                        world: Default::default(),
-                        audio_rays: false,
-                        audio_probes: false,
+                        ..Default::default()
                     },
                 }),
             ),
@@ -2323,6 +2589,37 @@ mod tests {
                         audio_rays: true,
                         audio_probes: true,
                         ..Default::default()
+                    },
+                }),
+            ),
+            (
+                "fluid slice on y 0.25 theta volume on speed sigma 2 steps 32 streamlines on z 0.5 rake 4 5 steps 128 dt 0.02 colour theta",
+                Command::View(ViewCommand::FluidVis {
+                    pane: 0,
+                    fluid: cav_sim::fluid_vis::FluidVisSpec {
+                        slice: cav_sim::fluid_vis::FluidSliceOverlaySpec {
+                            enabled: true,
+                            axis: cav_sim::Axis::Y,
+                            fraction: 0.25,
+                            field: cav_sim::fluid_vis::FluidFieldSpec::Theta,
+                        },
+                        volume: cav_sim::fluid_vis::FluidVolumeOverlaySpec {
+                            enabled: true,
+                            field: cav_sim::fluid_vis::FluidFieldSpec::Speed,
+                            sigma: 2.0,
+                            steps: 32,
+                            uniform_slab: false,
+                        },
+                        streamlines: cav_sim::fluid_vis::FluidStreamlinesOverlaySpec {
+                            enabled: true,
+                            axis: cav_sim::Axis::Z,
+                            fraction: 0.5,
+                            rake_u: 4,
+                            rake_v: 5,
+                            max_steps: 128,
+                            dt: 0.02,
+                            colour_by: cav_sim::fluid_vis::FluidStreamlineColourBy::Theta,
+                        },
                     },
                 }),
             ),
@@ -2615,6 +2912,65 @@ mod tests {
         // Control: what is not documented is not a command, and says so.
         let why = engine.run_line("frobnicate 3").unwrap_err();
         assert!(why.contains("not a command"), "{why}");
+    }
+
+    #[test]
+    fn fluid_commands_toggle_slices_volume_and_streamlines() {
+        let mut engine = Engine::new();
+        assert!(!engine.view(0).overlay.fluid.any_enabled());
+
+        engine.run_line("fluid slice x 0.25 vorticity").unwrap();
+        let ov = &engine.view(0).overlay.fluid;
+        assert!(ov.slice.enabled);
+        assert_eq!(ov.slice.axis, cav_sim::Axis::X);
+        assert!((ov.slice.fraction - 0.25).abs() < 1e-6);
+        assert_eq!(ov.slice.field, cav_sim::fluid_vis::FluidFieldSpec::Vorticity);
+
+        engine.run_line("fluid volume speed sigma 2.5 steps 48").unwrap();
+        let ov = &engine.view(0).overlay.fluid;
+        assert!(ov.volume.enabled);
+        assert_eq!(ov.volume.field, cav_sim::fluid_vis::FluidFieldSpec::Speed);
+        assert!((ov.volume.sigma - 2.5).abs() < 1e-6);
+        assert_eq!(ov.volume.steps, 48);
+
+        engine.run_line("fluid streamlines colour theta rake 8 4 steps 512").unwrap();
+        let ov = &engine.view(0).overlay.fluid;
+        assert!(ov.streamlines.enabled);
+        assert_eq!(ov.streamlines.colour_by, cav_sim::fluid_vis::FluidStreamlineColourBy::Theta);
+        assert_eq!(ov.streamlines.rake_u, 8);
+        assert_eq!(ov.streamlines.rake_v, 4);
+        assert_eq!(ov.streamlines.max_steps, 512);
+
+        engine.run_line("fluid off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.any_enabled());
+
+        engine.run_line("overlay fluid-slice fluid-streamlines").unwrap();
+        assert!(engine.view(0).overlay.fluid.slice.enabled);
+        assert!(!engine.view(0).overlay.fluid.volume.enabled);
+        assert!(engine.view(0).overlay.fluid.streamlines.enabled);
+
+        // Clause-local `off` disables only its own clause and preserves the others; describe round-trips.
+        engine.run_line("fluid volume on").unwrap();
+        engine.run_line("fluid slice off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.slice.enabled);
+        assert!(engine.view(0).overlay.fluid.volume.enabled);
+        assert!(engine.view(0).overlay.fluid.streamlines.enabled);
+
+        engine.run_line("fluid volume slab").unwrap();
+        assert!(engine.view(0).overlay.fluid.volume.uniform_slab);
+        engine.run_line("fluid volume no-slab").unwrap();
+        assert!(!engine.view(0).overlay.fluid.volume.uniform_slab);
+
+        engine.run_line("fluid streamlines off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.streamlines.enabled);
+        assert!(engine.view(0).overlay.fluid.volume.enabled);
+
+        let mixed = Command::View(ViewCommand::FluidVis { pane: 0, fluid: engine.view(0).overlay.fluid });
+        let line = describe(&mixed, 0);
+        assert_eq!(engine.parse(&line), Ok(Request::Do(mixed)));
+
+        assert!(engine.run_line("fluid slice 1.5").is_err());
+        assert!(engine.run_line("fluid volume steps 999").is_err());
     }
 
     #[test]
