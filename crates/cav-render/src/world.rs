@@ -4110,7 +4110,264 @@ struct AutoLightVolume {
     volume: crate::light_volume::LightVolume,
     occ: ShadowOccupancyLock,
     occ_print: u64,
+    glow_print: u64,
+    emitter_tree: cav_sim::world::emitters::EmitterTree,
+    light_params: cav_sim::world::light::LightParams,
     last_target: Option<[f64; 3]>,
+    last_fade_tick: Option<web_time::Instant>,
+}
+
+fn diff_chunk_keys(prev: &ChunkMap, next: &ChunkMap) -> Vec<ChunkKey> {
+    let mut keys = Vec::new();
+    let mut it_a = prev.iter().peekable();
+    let mut it_b = next.iter().peekable();
+    loop {
+        match (it_a.peek(), it_b.peek()) {
+            (None, None) => break,
+            (Some(&(ka, _)), None) => {
+                keys.push(*ka);
+                it_a.next();
+            }
+            (None, Some(&(kb, _))) => {
+                keys.push(*kb);
+                it_b.next();
+            }
+            (Some(&(ka, ca)), Some(&(kb, cb))) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    keys.push(*ka);
+                    it_a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    keys.push(*kb);
+                    it_b.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if !Arc::ptr_eq(ca, cb) {
+                        keys.push(*ka);
+                    }
+                    it_a.next();
+                    it_b.next();
+                }
+            },
+        }
+    }
+    keys
+}
+
+fn chunk_cells_has_glow(cells: &ChunkCells, glow: &[[f32; 4]]) -> bool {
+    cells.leaves.iter().any(|leaf| {
+        if leaf.count == 0 {
+            return false;
+        }
+        let mat = usize::from(cells.palette[usize::from(leaf.material)]);
+        glow.get(mat).is_some_and(|g| g[3] >= 0.5 && (g[0] > 0.0 || g[1] > 0.0 || g[2] > 0.0))
+    })
+}
+
+impl AutoLightVolume {
+    /// Incrementally updates shadow occupancy, emitter summaries, and `r_cut`-bounded clipmap
+    /// dirty regions from streamed or edited `frame.chunks` / `frame.bricks`, avoiding full-clipmap
+    /// rebuilds (`TASK-S21-13`).
+    fn update_from_chunks(
+        &mut self,
+        gpu: &Gpu,
+        world_spec: &cav_sim::world::WorldSpec,
+        frame: &WorldFrame,
+        complete: bool,
+    ) -> bool {
+        let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+        let glow_print = glow_fingerprint(&frame.glow);
+        let occ_changed = self.occ_print != now_print;
+        let glow_changed = self.glow_print != glow_print;
+
+        if !occ_changed && !glow_changed {
+            if complete {
+                self.volume.settle_fade(gpu);
+                self.last_fade_tick = None;
+            } else if self.volume.relight_fade().is_active() {
+                let now = web_time::Instant::now();
+                let dt = self
+                    .last_fade_tick
+                    .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f64().clamp(0.0, 0.05));
+                self.volume.step_fade_lazy(gpu, dt);
+                self.last_fade_tick = if self.volume.relight_fade().is_active() { Some(now) } else { None };
+            } else {
+                self.last_fade_tick = None;
+            }
+            return false;
+        }
+
+        let mut began_fade = false;
+        if glow_changed {
+            self.glow_print = glow_print;
+            let sim_world = cav_sim::world::World::new(world_spec);
+            match sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks)) {
+                Ok(Some((tree, flat))) => {
+                    self.emitter_tree = tree;
+                    if !complete {
+                        let mut encoder =
+                            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("auto light glow fade begin"),
+                            });
+                        self.volume.begin_fade(gpu, &mut encoder);
+                        gpu.queue.submit([encoder.finish()]);
+                        self.last_fade_tick = Some(web_time::Instant::now());
+                        began_fade = true;
+                        let _ = self.volume.update_scene_incremental(gpu, &flat, &[]);
+                        self.volume.invalidate_all();
+                    } else {
+                        let _ = self.volume.set_scene(gpu, &flat);
+                    }
+                }
+                Ok(None) => {
+                    self.emitter_tree = cav_sim::world::emitters::EmitterTree::default();
+                    let empty_flat = cav_sim::world::light::flat::FlatLight {
+                        pitch: self.light_params.pitch,
+                        epsilon: self.light_params.epsilon as f32,
+                        max_nodes: self.light_params.max_nodes as u32,
+                        nodes: Vec::new(),
+                        faces: Vec::new(),
+                        fault: 0,
+                        roots: [[0, 0]; 3],
+                    };
+                    let _ = self.volume.set_scene(gpu, &empty_flat);
+                }
+                Err(_) => {}
+            }
+        }
+
+        let mut any_invalidated = glow_changed;
+        if occ_changed {
+            let prev_snapshot =
+                Arc::clone(&self.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let changed_boxes = diff_occupancy_voxel_boxes(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
+            let changed_keys = diff_chunk_keys(&prev_snapshot.chunks, &frame.chunks);
+            let has_interactive_chunk_edit =
+                changed_keys.iter().any(|k| prev_snapshot.chunks.contains_key(k));
+            let next_snapshot = Arc::new(ShadowOccupancy {
+                chunks: Arc::new(frame.chunks.clone()),
+                bricks: Arc::new(frame.bricks.clone()),
+            });
+            if let Ok(mut guard) = self.occ.write() {
+                *guard = Arc::clone(&next_snapshot);
+            }
+            self.occ_print = now_print;
+            match changed_boxes {
+                Some(boxes) if boxes.is_empty() => {}
+                Some(boxes) => {
+                    let max_block_shift = u8::try_from(self.volume.outer_shift()).unwrap_or(u8::MAX);
+                    let pad = (1i64 << max_block_shift.min(30)) + 2;
+                    // Collect 7-chunk neighbourhoods around changed chunks that hold or border
+                    // emitters so cover/uncover edits across chunk borders stay exact (`T10`).
+                    let mut emitter_dirty_chunks = Vec::new();
+                    for k in changed_keys {
+                        let dirs =
+                            [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+                        let has_local_glow =
+                            frame.chunks.get(&k).is_some_and(|c| chunk_cells_has_glow(c, &frame.glow))
+                                || prev_snapshot
+                                    .chunks
+                                    .get(&k)
+                                    .is_some_and(|c| chunk_cells_has_glow(c, &frame.glow));
+                        for d in dirs {
+                            let nb = ChunkKey::new(k.x + d[0], k.y + d[1], k.z + d[2]);
+                            if has_local_glow
+                                || self.emitter_tree.get(cav_sim::world::octree::NodeKey::chunk(nb)).is_some()
+                            {
+                                emitter_dirty_chunks.push(nb);
+                            }
+                        }
+                    }
+                    emitter_dirty_chunks.sort_unstable();
+                    emitter_dirty_chunks.dedup();
+
+                    let mut light_boxes = cav_sim::world::light::relight::dirty_boxes_from_tree_and_occ_boxes(
+                        &self.emitter_tree,
+                        self.light_params,
+                        &boxes,
+                        pad,
+                        max_block_shift,
+                    );
+                    if !glow_changed && !emitter_dirty_chunks.is_empty() {
+                        let sim_world = cav_sim::world::World::new(world_spec);
+                        if self.emitter_tree.is_empty() {
+                            if let Ok(Some((tree, flat))) =
+                                sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks))
+                            {
+                                self.emitter_tree = tree;
+                                let post_boxes =
+                                    cav_sim::world::light::relight::dirty_boxes_from_tree_and_occ_boxes(
+                                        &self.emitter_tree,
+                                        self.light_params,
+                                        &boxes,
+                                        pad,
+                                        max_block_shift,
+                                    );
+                                light_boxes.extend(post_boxes);
+                                light_boxes =
+                                    cav_sim::world::light::relight::coalesce_voxel_boxes(light_boxes, 32);
+                                let _ = self.volume.update_scene_incremental(gpu, &flat, &[]);
+                            }
+                        } else {
+                            let field = cav_sim::world::emitters::WorldEmitters::from_world_with_resident(
+                                &sim_world,
+                                &frame.chunks,
+                            );
+                            if let Ok((next_tree, _)) = self.emitter_tree.update_chunks(
+                                &field,
+                                &emitter_dirty_chunks,
+                                cav_sim::read::threads(),
+                            ) {
+                                self.emitter_tree = next_tree;
+                                let post_boxes =
+                                    cav_sim::world::light::relight::dirty_boxes_from_tree_and_occ_boxes(
+                                        &self.emitter_tree,
+                                        self.light_params,
+                                        &boxes,
+                                        pad,
+                                        max_block_shift,
+                                    );
+                                light_boxes.extend(post_boxes);
+                                light_boxes =
+                                    cav_sim::world::light::relight::coalesce_voxel_boxes(light_boxes, 32);
+                                if let Ok(scene) = cav_sim::world::light::LightScene::new(
+                                    &field,
+                                    &self.emitter_tree,
+                                    None,
+                                    self.light_params,
+                                ) {
+                                    let flat = scene.flatten();
+                                    let _ = self.volume.update_scene_incremental(gpu, &flat, &[]);
+                                }
+                            }
+                        }
+                    }
+                    if !complete && !began_fade && has_interactive_chunk_edit && !light_boxes.is_empty() {
+                        let mut encoder =
+                            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("auto light fade begin"),
+                            });
+                        self.volume.begin_fade(gpu, &mut encoder);
+                        gpu.queue.submit([encoder.finish()]);
+                        self.last_fade_tick = Some(web_time::Instant::now());
+                    }
+                    self.volume.invalidate_occupancy_with_light_boxes(&boxes, &light_boxes, |vlo, vhi| {
+                        collect_solid_voxels_from_maps(&next_snapshot.chunks, &next_snapshot.bricks, vlo, vhi)
+                    });
+                    any_invalidated |= !light_boxes.is_empty();
+                }
+                None => {
+                    self.volume.invalidate_shadows();
+                    any_invalidated = true;
+                }
+            }
+        }
+        if complete {
+            self.volume.settle_fade(gpu);
+            self.last_fade_tick = None;
+        }
+        any_invalidated
+    }
 }
 
 enum AutoLightState {
@@ -5858,6 +6115,17 @@ impl WorldGpu {
         self.auto_light_pending
     }
 
+    /// Total number of clipmap cells still pending fill across all levels of `auto_light`.
+    #[must_use]
+    pub(crate) fn pending_auto_light_cells(&self) -> u64 {
+        match &self.auto_light {
+            Some((_, AutoLightState::Active(active))) => {
+                (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum()
+            }
+            _ => 0,
+        }
+    }
+
     /// Lazily builds and updates the active automatic emissive light volume (`FloodFill` or
     /// `LightVolume`) from the scene according to `quality` when no manual light volume was
     /// attached (`Off` and `GlowOnly` keep `0 B` of light-volume VRAM).
@@ -5968,7 +6236,9 @@ impl WorldGpu {
             params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
-            let Ok(Some(flat)) = sim_world.build_flat_light(params, Some(&frame.chunks)) else {
+            let Ok(Some((emitter_tree, flat))) =
+                sim_world.build_flat_light_and_tree(params, Some(&frame.chunks))
+            else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
                 self.light_notes.clear();
@@ -5990,6 +6260,7 @@ impl WorldGpu {
                 return;
             }
             let occ_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+            let glow_print = glow_fingerprint(&frame.glow);
             let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
                 chunks: Arc::new(frame.chunks.clone()),
                 bricks: Arc::new(frame.bricks.clone()),
@@ -6006,7 +6277,11 @@ impl WorldGpu {
                     volume: vol,
                     occ,
                     occ_print,
+                    glow_print,
+                    emitter_tree,
+                    light_params: params,
                     last_target: None,
+                    last_fade_tick: None,
                 })),
             ));
         }
@@ -6016,35 +6291,7 @@ impl WorldGpu {
             return;
         };
         let target_rel = (camera.origin - grid.origin).to_array();
-        let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-        let occ_changed = active.occ_print != now_print;
-        let mut any_occ_invalidated = false;
-        if occ_changed {
-            let prev_snapshot =
-                Arc::clone(&active.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-            let changed_boxes = diff_occupancy_voxel_boxes(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
-            let next_snapshot = Arc::new(ShadowOccupancy {
-                chunks: Arc::new(frame.chunks.clone()),
-                bricks: Arc::new(frame.bricks.clone()),
-            });
-            if let Ok(mut guard) = active.occ.write() {
-                *guard = Arc::clone(&next_snapshot);
-            }
-            active.occ_print = now_print;
-            match changed_boxes {
-                Some(boxes) if boxes.is_empty() => {}
-                Some(boxes) => {
-                    active.volume.invalidate_boxes(&boxes, |vlo, vhi| {
-                        collect_solid_voxels_from_maps(&next_snapshot.chunks, &next_snapshot.bricks, vlo, vhi)
-                    });
-                    any_occ_invalidated = true;
-                }
-                None => {
-                    active.volume.invalidate_shadows();
-                    any_occ_invalidated = true;
-                }
-            }
-        }
+        let any_occ_invalidated = active.update_from_chunks(gpu, world_spec, frame, complete);
         let any_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         let target_moved = active.last_target != Some(target_rel);
         if complete || any_pending || target_moved || any_occ_invalidated {
@@ -6104,8 +6351,8 @@ impl WorldGpu {
             }
             active.last_target = Some(target_rel);
         }
-        self.auto_light_pending =
-            (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        self.auto_light_pending = active.volume.relight_fade().is_active()
+            || (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         self.light_notes = active.volume.notes();
         self.light = Some(active.volume.fetch_group().clone());
         self.haze_cores = active.volume.haze_cores().to_vec();
@@ -13648,7 +13895,7 @@ mod tests {
         let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
         lamp.glow = Some(cav_sim::GlowSpec {
             colour: "#ffb84d".into(),
-            radiance: 0.025,
+            radiance: 20.0,
             mode: cav_sim::GlowMode::Surface,
         });
         let world_spec = cav_sim::world::WorldSpec {
@@ -13739,6 +13986,15 @@ mod tests {
         assert!(
             world_gpu.has_pending_auto_light(),
             "streaming new occupancy must invalidate and resume pending fills"
+        );
+        let Some((_, AutoLightState::Active(active_after))) = &world_gpu.auto_light else {
+            panic!("expected active auto_light volume");
+        };
+        let pending_after_stream: u64 =
+            (0..crate::light_volume::LEVELS).map(|k| active_after.volume.clipmap().pending(k)).sum();
+        assert!(
+            pending_after_stream < total,
+            "streaming chunk must only dirty affected r_cut region ({pending_after_stream} < {total})"
         );
     }
 
@@ -14069,5 +14325,28 @@ mod tests {
                 && world.active_emissive_light_bytes() == 0,
             "Data look allocates 0 B for emissive light volume"
         );
+    }
+
+    #[test]
+    fn diff_chunk_keys_and_chunk_glow_detection_track_streamed_chunks() {
+        let mut prev = ChunkMap::new();
+        let mut next = ChunkMap::new();
+        let k0 = ChunkKey::new(0, 0, 0);
+        let k1 = ChunkKey::new(1, 0, 0);
+        let k2 = ChunkKey::new(2, 0, 0);
+        let empty = Arc::new(ChunkCells::empty(k0));
+        prev.insert(k0, Arc::clone(&empty));
+        next.insert(k0, Arc::clone(&empty));
+        next.insert(k1, Arc::new(ChunkCells::empty(k1)));
+        assert_eq!(diff_chunk_keys(&prev, &next), vec![k1]);
+
+        let lit_chunk = ChunkCells {
+            key: k2,
+            palette: vec![1],
+            leaves: vec![cav_core::voxel::tree::Leaf { key: 0, level: 0, material: 0, count: 1 }],
+        };
+        let glow = vec![[0.0, 0.0, 0.0, 0.0], [10.0, 8.0, 4.0, 1.0]];
+        assert!(!chunk_cells_has_glow(&empty, &glow));
+        assert!(chunk_cells_has_glow(&lit_chunk, &glow));
     }
 }
