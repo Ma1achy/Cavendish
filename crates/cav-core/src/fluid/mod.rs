@@ -44,9 +44,9 @@ pub use gravity::{
     read_moving_ball_interferometer_phase,
 };
 pub use octree::{
-    BalanceRule, CoarseSide, CoarsenResult, FaceAxis, FaceKind, FaceNeighbour, MAX_OCTREE_LEVEL,
-    OctreeControl, OctreeDims, OctreeFace, OctreeFaces, OctreeGrid, OctreeIndexTable, OctreeLeaf,
-    OctreePackedGpu, RefinementRegion, TJunctionFace,
+    BalanceRule, CoarseSide, CoarsenResult, FaceAxis, FaceKind, FaceNeighbour, MAX_OCTREE_LEAVES,
+    MAX_OCTREE_LEVEL, OctreeControl, OctreeDims, OctreeFace, OctreeFaces, OctreeGrid, OctreeIndexTable,
+    OctreeLeaf, OctreePackedGpu, RefinementRegion, TJunctionFace,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{

@@ -24,6 +24,10 @@ use crate::voxel::morton::{BITS, block, child, decode, encode};
 /// Maximum supported octree depth (`10` bits per axis in 30-bit Morton keys, up to `1024^3`).
 pub const MAX_OCTREE_LEVEL: u8 = BITS as u8;
 
+/// Maximum leaf count permitted in a single [`OctreeGrid`] (`16M` leaves, matching
+/// [`super::MAX_FLUID_CELLS`]) to guard against out-of-memory configurations.
+pub const MAX_OCTREE_LEAVES: usize = super::MAX_FLUID_CELLS;
+
 /// Adjacency rule enforced by the 2:1 cascade balancer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BalanceRule {
@@ -458,17 +462,32 @@ impl OctreeIndexTable {
         None
     }
 
-    /// Exports deterministic `[packed_lo, packed_hi, leaf_idx, 0]` entries for GPU lookup tables.
+    /// Exports deterministic `[packed_lo, packed_hi, leaf_idx, occupied]` entries for GPU lookup tables.
+    ///
+    /// Automatically compacts out any tombstones into a fresh zero-tombstone table so GPU linear
+    /// probing never terminates prematurely at a deleted slot.
     #[must_use]
     pub fn packed_slots_u32(&self) -> Vec<[u32; 4]> {
-        self.keys
-            .iter()
-            .zip(self.vals.iter())
-            .map(|(&k, &v)| {
-                let key = if k < TOMBSTONE_SLOT { k } else { EMPTY_SLOT };
-                [key as u32, (key >> 32) as u32, v, u32::from(k < TOMBSTONE_SLOT)]
-            })
-            .collect()
+        let map_slots = |keys: &[u64], vals: &[u32]| -> Vec<[u32; 4]> {
+            keys.iter()
+                .zip(vals.iter())
+                .map(|(&k, &v)| {
+                    let occupied = k < TOMBSTONE_SLOT;
+                    let key = if occupied { k } else { EMPTY_SLOT };
+                    [key as u32, (key >> 32) as u32, v, u32::from(occupied)]
+                })
+                .collect()
+        };
+        if self.tombstones == 0 {
+            return map_slots(&self.keys, &self.vals);
+        }
+        let mut compacted = Self::with_capacity(self.len);
+        for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
+            if k < TOMBSTONE_SLOT {
+                compacted.insert((k >> 8) as u32, (k & 0xFF) as u8, v);
+            }
+        }
+        map_slots(&compacted.keys, &compacted.vals)
     }
 }
 
@@ -686,10 +705,9 @@ impl OctreeGrid {
         }
         let side_blocks = 1usize << (dims.max_level - level);
         let count = side_blocks * side_blocks * side_blocks;
-        if count > super::MAX_FLUID_CELLS {
+        if count > MAX_OCTREE_LEAVES {
             return Err(FluidError::InvalidDims(format!(
-                "uniform octree cell count {count} exceeds MAX_FLUID_CELLS ({})",
-                super::MAX_FLUID_CELLS
+                "uniform octree leaf count {count} exceeds MAX_OCTREE_LEAVES ({MAX_OCTREE_LEAVES})"
             )));
         }
         let stride = 1u32 << level;
@@ -709,13 +727,20 @@ impl OctreeGrid {
     /// Builds a 2:1 balanced octree from a list of world-space refinement regions.
     ///
     /// # Errors
-    /// Returns [`FluidError::InvalidDims`] if any region's `target_level > dims.max_level`.
+    /// Returns [`FluidError::InvalidDims`] if any region's `target_level > dims.max_level` or if the
+    /// balanced leaf count would exceed [`MAX_OCTREE_LEAVES`].
     pub fn from_regions(
         dims: OctreeDims,
         regions: &[RefinementRegion],
         rule: BalanceRule,
         control: OctreeControl,
     ) -> Result<Self, FluidError> {
+        let h_min = dims.finest_pitch();
+        let dom_hi = Vec3::new(
+            dims.origin.x + dims.domain_size,
+            dims.origin.y + dims.domain_size,
+            dims.origin.z + dims.domain_size,
+        );
         for r in regions {
             if r.target_level > dims.max_level {
                 return Err(FluidError::InvalidDims(format!(
@@ -723,11 +748,28 @@ impl OctreeGrid {
                     r.target_level, dims.max_level
                 )));
             }
+            let h_t = h_min * f64::from(1u32 << r.target_level);
+            let lo_x = r.min.x.max(dims.origin.x);
+            let lo_y = r.min.y.max(dims.origin.y);
+            let lo_z = r.min.z.max(dims.origin.z);
+            let hi_x = r.max.x.min(dom_hi.x);
+            let hi_y = r.max.y.min(dom_hi.y);
+            let hi_z = r.max.z.min(dom_hi.z);
+            if hi_x > lo_x && hi_y > lo_y && hi_z > lo_z {
+                let nx = ((hi_x - lo_x) / h_t).floor().max(1.0) as u128;
+                let ny = ((hi_y - lo_y) / h_t).floor().max(1.0) as u128;
+                let nz = ((hi_z - lo_z) / h_t).floor().max(1.0) as u128;
+                if nx.saturating_mul(ny).saturating_mul(nz) > MAX_OCTREE_LEAVES as u128 {
+                    return Err(FluidError::InvalidDims(format!(
+                        "region refinement cell count exceeds MAX_OCTREE_LEAVES ({MAX_OCTREE_LEAVES})"
+                    )));
+                }
+            }
         }
         let mut grid = Self::new_root(dims, rule, control);
         grid.refine_where(|leaf, d| {
             regions.iter().any(|r| leaf.level > r.target_level && r.intersects_leaf(leaf, d))
-        });
+        })?;
         Ok(grid)
     }
 
@@ -896,14 +938,27 @@ impl OctreeGrid {
 
     /// Refines every leaf satisfying `pred(&leaf, &dims)` recursively and cascade-balances the
     /// result according to `self.rule` (unless `self.control == OctreeControl::SkipBalanceControl`).
-    pub fn refine_where<F>(&mut self, pred: F)
+    ///
+    /// Leaves `self` unchanged if an error is returned.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidDims`] if refinement or cascade balancing would exceed
+    /// [`MAX_OCTREE_LEAVES`].
+    pub fn refine_where<F>(&mut self, pred: F) -> Result<(), FluidError>
     where
         F: Fn(OctreeLeaf, &OctreeDims) -> bool,
     {
         let mut queue: VecDeque<OctreeLeaf> = self.leaves.iter().copied().collect();
         let mut refined = Vec::with_capacity(self.leaves.len());
+        let mut active_leaves = self.leaves.len();
         while let Some(leaf) = queue.pop_front() {
             if leaf.level > 0 && pred(leaf, &self.dims) {
+                if active_leaves.checked_add(7).is_none_or(|n| n > MAX_OCTREE_LEAVES) {
+                    return Err(FluidError::InvalidDims(format!(
+                        "octree refinement exceeds MAX_OCTREE_LEAVES ({MAX_OCTREE_LEAVES})"
+                    )));
+                }
+                active_leaves += 7;
                 for o in 0..8u32 {
                     queue
                         .push_back(OctreeLeaf { key: child(leaf.key, leaf.level, o), level: leaf.level - 1 });
@@ -913,17 +968,24 @@ impl OctreeGrid {
             }
         }
         refined.sort_unstable_by_key(|l| l.key);
-        self.leaves = refined;
-        self.table = OctreeIndexTable::from_leaves(&self.leaves);
+        let mut next = Self {
+            dims: self.dims,
+            rule: self.rule,
+            control: self.control,
+            table: OctreeIndexTable::from_leaves(&refined),
+            leaves: refined,
+        };
         if self.control != OctreeControl::SkipBalanceControl {
-            self.cascade_balance();
+            next.cascade_balance()?;
         }
+        *self = next;
+        Ok(())
     }
 
     /// Single finest-to-coarsest 2:1 cascade balance sweep over all levels `0..max_level - 1`.
-    fn cascade_balance(&mut self) {
+    fn cascade_balance(&mut self) -> Result<(), FluidError> {
         if self.dims.max_level < 2 {
-            return;
+            return Ok(());
         }
         let offsets = self.rule.offsets();
         let side = self.dims.finest_side();
@@ -932,6 +994,7 @@ impl OctreeGrid {
         // Track active leaves by slot id (`Option<OctreeLeaf>`) so splits mutate in O(1) without
         // re-indexing the O(1) lookup table until the single final sort.
         let mut pool: Vec<Option<OctreeLeaf>> = self.leaves.iter().copied().map(Some).collect();
+        let mut active_leaves = pool.len();
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_l + 1];
         for (idx, leaf) in self.leaves.iter().enumerate() {
             buckets[leaf.level as usize].push(idx);
@@ -987,6 +1050,12 @@ impl OctreeGrid {
                     };
                     // Split `cur_slot` along the path containing `qc` down to `l + 1`.
                     while cur_level as usize > l + 1 {
+                        if active_leaves.checked_add(7).is_none_or(|n| n > MAX_OCTREE_LEAVES) {
+                            return Err(FluidError::InvalidDims(format!(
+                                "octree 2:1 balance cascade exceeds MAX_OCTREE_LEAVES ({MAX_OCTREE_LEAVES})"
+                            )));
+                        }
+                        active_leaves += 7;
                         let cur_leaf = pool[cur_slot].take().expect("active coarse slot");
                         dyn_table.remove(cur_leaf.key, cur_leaf.level);
                         let child_level = cur_leaf.level - 1;
@@ -1014,12 +1083,14 @@ impl OctreeGrid {
         balanced.sort_unstable_by_key(|l| l.key);
         self.leaves = balanced;
         self.table = OctreeIndexTable::from_leaves(&self.leaves);
+        Ok(())
     }
 
     /// Computes total scalar integral `sum_i V_i * field[i]` (and optionally weighted by `vol_frac`).
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if slice lengths do not match `leaf_count()`.
+    /// Returns [`FluidError::MaskMismatch`] if slice lengths do not match `leaf_count()`, or
+    /// [`FluidError::InvalidParams`] if any `vol_frac` entry is negative or non-finite.
     pub fn integrate_scalar(&self, field: &[f64], vol_frac: Option<&[f64]>) -> Result<f64, FluidError> {
         if field.len() != self.leaves.len() {
             return Err(FluidError::MaskMismatch(format!(
@@ -1028,14 +1099,8 @@ impl OctreeGrid {
                 self.leaves.len()
             )));
         }
-        if let Some(vf) = vol_frac
-            && vf.len() != self.leaves.len()
-        {
-            return Err(FluidError::MaskMismatch(format!(
-                "vol_frac length {} != leaf count {}",
-                vf.len(),
-                self.leaves.len()
-            )));
+        if let Some(vf) = vol_frac {
+            validate_vol_frac(vf, self.leaves.len())?;
         }
         let mut sum = 0.0_f64;
         for (i, &leaf) in self.leaves.iter().enumerate() {
@@ -1053,7 +1118,8 @@ impl OctreeGrid {
     /// `a + b*x + c*y + d*z`, and monotonicity bounds.
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if `field.len() != self.leaf_count()`.
+    /// Returns [`FluidError::MaskMismatch`] if `field.len() != self.leaf_count()`, or
+    /// [`FluidError::InvalidDims`] if the refined/balanced tree exceeds [`MAX_OCTREE_LEAVES`].
     pub fn refine_with_field<F>(&self, field: &[f64], pred: F) -> Result<(Self, Vec<f64>), FluidError>
     where
         F: Fn(OctreeLeaf, &OctreeDims) -> bool,
@@ -1069,9 +1135,9 @@ impl OctreeGrid {
         let mut cur_field = field.to_vec();
 
         // Build target refined topology first so we know every leaf that must be split (including
-        // cascade-balance splits!).
+        // cascade-balance splits!) and enforce MAX_OCTREE_LEAVES up front.
         let mut target_grid = self.clone();
-        target_grid.refine_where(&pred);
+        target_grid.refine_where(&pred)?;
 
         loop {
             // Find leaves in `cur_grid` that do not exist as leaves in `target_grid` (they were
@@ -1115,13 +1181,27 @@ impl OctreeGrid {
     /// Splits every leaf with `split_mask[i] == true` into 8 children (`level - 1`), prolongating
     /// `field` conservatively according to `self.control`.
     ///
+    /// Note: this performs a single-level split pass without cascade balancing; callers requiring
+    /// automatic multi-level 2:1 balance should use [`Self::refine_with_field`] or ensure
+    /// `split_mask` preserves 2:1 grading (e.g. splitting coarsest marked leaves first).
+    ///
     /// # Errors
     /// Returns [`FluidError::MaskMismatch`] if `field.len()` or `split_mask.len()` differs from
-    /// `self.leaf_count()`.
+    /// `self.leaf_count()`, or [`FluidError::InvalidDims`] if the resulting leaf count exceeds
+    /// [`MAX_OCTREE_LEAVES`].
     pub fn prolong_selected(
         &self,
         field: &[f64],
         split_mask: &[bool],
+    ) -> Result<(Self, Vec<f64>), FluidError> {
+        self.prolong_selected_with_limit(field, split_mask, MAX_OCTREE_LEAVES)
+    }
+
+    fn prolong_selected_with_limit(
+        &self,
+        field: &[f64],
+        split_mask: &[bool],
+        max_leaves: usize,
     ) -> Result<(Self, Vec<f64>), FluidError> {
         if field.len() != self.leaves.len() || split_mask.len() != self.leaves.len() {
             return Err(FluidError::MaskMismatch(format!(
@@ -1131,7 +1211,19 @@ impl OctreeGrid {
                 self.leaves.len()
             )));
         }
-        let mut pairs: Vec<(OctreeLeaf, f64)> = Vec::with_capacity(self.leaves.len());
+        let split_count =
+            self.leaves.iter().enumerate().filter(|&(i, l)| split_mask[i] && l.level > 0).count();
+        let next_len = self
+            .leaves
+            .len()
+            .checked_add(split_count.saturating_mul(7))
+            .ok_or_else(|| FluidError::InvalidDims("octree leaf count overflow".into()))?;
+        if next_len > max_leaves {
+            return Err(FluidError::InvalidDims(format!(
+                "prolonged octree leaf count {next_len} exceeds limit ({max_leaves})"
+            )));
+        }
+        let mut pairs: Vec<(OctreeLeaf, f64)> = Vec::with_capacity(next_len);
         for (i, &leaf) in self.leaves.iter().enumerate() {
             if split_mask[i] && leaf.level > 0 {
                 let grad = self.reconstruct_gradient(i, field);
@@ -1168,7 +1260,8 @@ impl OctreeGrid {
     /// child `0`, breaking integral conservation.
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if `field` or `vol_frac` length mismatches `leaf_count()`.
+    /// Returns [`FluidError::MaskMismatch`] if `field` or `vol_frac` length mismatches `leaf_count()`,
+    /// or [`FluidError::InvalidParams`] if any `vol_frac` entry is negative or non-finite.
     pub fn coarsen_where<F>(
         &self,
         field: &[f64],
@@ -1185,14 +1278,8 @@ impl OctreeGrid {
                 self.leaves.len()
             )));
         }
-        if let Some(vf) = vol_frac
-            && vf.len() != self.leaves.len()
-        {
-            return Err(FluidError::MaskMismatch(format!(
-                "vol_frac length {} != leaf count {}",
-                vf.len(),
-                self.leaves.len()
-            )));
+        if let Some(vf) = vol_frac {
+            validate_vol_frac(vf, self.leaves.len())?;
         }
 
         let mut cur_grid = self.clone();
@@ -1256,6 +1343,10 @@ impl OctreeGrid {
         Ok(CoarsenResult { grid: cur_grid, field: cur_field, vol_frac: cur_vf })
     }
 
+    /// Checks whether merging the 8 siblings into `(parent_key, parent_level)` preserves `self.rule`.
+    ///
+    /// Assumes `self` is already 2:1 balanced prior to the merge (so any neighbour finer than
+    /// `parent_level - 1` sits at level `parent_level - 2` and is hit by stride `2^(parent_level - 2)`).
     fn parent_merge_preserves_balance(&self, parent_key: u32, parent_level: u8) -> bool {
         if self.control == OctreeControl::SkipBalanceControl || parent_level < 2 {
             return true;
@@ -1265,12 +1356,10 @@ impl OctreeGrid {
         let pc = decode(parent_key);
         let p_span = 1u32 << parent_level;
         let side = self.dims.finest_side();
-        let child_span = 1u32 << (parent_level - 1);
         let offsets = self.rule.offsets();
 
-        // Check every boundary sub-block of size `2^(parent_level - 1)` around the parent face/edge/corner
-        // by probing the finest cells just across the parent's boundary at stride `child_span / 2`
-        // (actually `1 << fine_limit` = `2^(parent_level - 2)` is the largest cell that violates balance!).
+        // Check every boundary sub-block around the parent face/edge/corner by probing at stride
+        // `2^(parent_level - 2)` (the finest cell size allowed adjacent to `level - 1` siblings).
         let probe_step = 1u32 << fine_limit;
         let sub_count = (p_span / probe_step) as i32;
         for off in &offsets {
@@ -1300,7 +1389,6 @@ impl OctreeGrid {
                         if !in_bounds {
                             continue;
                         }
-                        let _ = child_span;
                         if let Some(nb_idx) = self.table.find_containing_from(qc, 0, fine_limit)
                             && self.leaves[nb_idx].level <= fine_limit
                         {
@@ -1326,7 +1414,6 @@ impl OctreeGrid {
         // Gather all 6 face neighbours and 26-neighbourhood min/max.
         let mut face_nbs = [FaceNeighbour::Boundary; 6];
         let mut samples: Vec<(Vec3, f64)> = Vec::with_capacity(26);
-        let mut all_interior = true;
 
         for (ax_idx, &axis) in FaceAxis::ALL.iter().enumerate() {
             for (dir_idx, &positive) in [false, true].iter().enumerate() {
@@ -1334,9 +1421,7 @@ impl OctreeGrid {
                 let slot = ax_idx * 2 + dir_idx;
                 face_nbs[slot] = nb;
                 match nb {
-                    FaceNeighbour::Boundary => {
-                        all_interior = false;
-                    }
+                    FaceNeighbour::Boundary => {}
                     FaceNeighbour::Same(nb_idx) => {
                         let d = self.leaves[nb_idx].centre(&self.dims) - p;
                         samples.push((d, field[nb_idx] - phi_p));
@@ -1358,8 +1443,8 @@ impl OctreeGrid {
             }
         }
 
-        // Add 26-neighbourhood edge/corner samples if needed for full rank (e.g. near boundaries
-        // with coarse neighbours) and collect 26-neighbourhood bounds for interior Barth-Jespersen.
+        // Collect 26-neighbourhood bounds & samples (used for exact rank fallback, affine check,
+        // and universal Barth-Jespersen monotonicity clamping).
         let (nb_min, nb_max, extra_samples) = self.collect_26_neighbourhood(leaf_idx, field);
         if samples.len() < 3 {
             samples.extend(extra_samples.iter().map(|&(d, v)| (d, v - phi_p)));
@@ -1370,8 +1455,68 @@ impl OctreeGrid {
             return g_lin;
         }
 
-        // Component-wise minmod limiting using transverse-corrected axial slopes (exact on affine
-        // fields across graded T-junctions AND domain boundaries).
+        // Check whether the neighbourhood (all 26 neighbours AND 2-step boundary extensions or >= 3
+        // distinct planes along each boundary axis) is genuinely affine to machine precision. Only
+        // genuinely affine stencils keep `g_lin` unclamped on boundary cells (so exact affine
+        // fields hold to < 1e-13 everywhere while non-affine / boundary / graded step discontinuities
+        // strictly obey [nb_min, nb_max]).
+        let scale = nb_max.abs().max(nb_min.abs()).max(1.0);
+        let plane_tol = 0.1 * self.dims.finest_pitch();
+        let has_three_planes = |ax_idx: usize| -> bool {
+            let mut coords = Vec::with_capacity(extra_samples.len() + 1);
+            coords.push(0.0_f64);
+            for &(d, _) in &extra_samples {
+                let v = [d.x, d.y, d.z][ax_idx];
+                if coords.iter().all(|&c| (c - v).abs() > plane_tol) {
+                    coords.push(v);
+                    if coords.len() >= 3 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mut s2_matches_affine = true;
+        for (ax_idx, &axis) in FaceAxis::ALL.iter().enumerate() {
+            let neg_nb = face_nbs[ax_idx * 2];
+            let pos_nb = face_nbs[ax_idx * 2 + 1];
+            let g_ax = [g_lin.x, g_lin.y, g_lin.z][ax_idx];
+            match (neg_nb, pos_nb) {
+                (FaceNeighbour::Boundary, FaceNeighbour::Boundary) => {
+                    s2_matches_affine = false;
+                }
+                (FaceNeighbour::Boundary, nb) => {
+                    if let Some(s2) = self.second_axial_slope(axis, true, nb, field, g_lin) {
+                        if (s2 - g_ax).abs() > 1e-11 * scale {
+                            s2_matches_affine = false;
+                        }
+                    } else if !has_three_planes(ax_idx) {
+                        s2_matches_affine = false;
+                    }
+                }
+                (nb, FaceNeighbour::Boundary) => {
+                    if let Some(s2) = self.second_axial_slope(axis, false, nb, field, g_lin) {
+                        if (s2 - g_ax).abs() > 1e-11 * scale {
+                            s2_matches_affine = false;
+                        }
+                    } else if !has_three_planes(ax_idx) {
+                        s2_matches_affine = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_affine = s2_matches_affine
+            && !extra_samples.is_empty()
+            && extra_samples.iter().all(|&(d, val)| {
+                (val - (phi_p + g_lin.x * d.x + g_lin.y * d.y + g_lin.z * d.z)).abs() <= 1e-11 * scale
+            });
+        if is_affine {
+            return g_lin;
+        }
+
+        // Non-affine / discontinuous field: component-wise minmod limiting followed by universal
+        // 26-neighbourhood Barth-Jespersen monotonicity clamping across ALL cells (interior + boundary).
         let mut g_lim = [0.0_f64; 3];
         for (ax_idx, &axis) in FaceAxis::ALL.iter().enumerate() {
             let neg_nb = face_nbs[ax_idx * 2];
@@ -1382,50 +1527,33 @@ impl OctreeGrid {
 
             g_lim[ax_idx] = match (s_neg, s_pos) {
                 (Some(sn), Some(sp)) => minmod2(sn, sp),
-                (Some(sn), None) => {
-                    // Boundary on +axis: check one more step in -axis for affine exactness vs boundary step.
-                    if let Some(s2) = self.second_axial_slope(axis, false, neg_nb, field, g_lin) {
-                        minmod2(sn, s2)
-                    } else {
-                        sn
-                    }
-                }
-                (None, Some(sp)) => {
-                    // Boundary on -axis: check one more step in +axis.
-                    if let Some(s2) = self.second_axial_slope(axis, true, pos_nb, field, g_lin) {
-                        minmod2(sp, s2)
-                    } else {
-                        sp
-                    }
-                }
+                (Some(sn), None) => self
+                    .second_axial_slope(axis, false, neg_nb, field, g_lin)
+                    .map_or(0.0, |s2| minmod2(sn, s2)),
+                (None, Some(sp)) => self
+                    .second_axial_slope(axis, true, pos_nb, field, g_lin)
+                    .map_or(0.0, |s2| minmod2(sp, s2)),
                 (None, None) => 0.0,
             };
         }
 
-        let mut g = Vec3::new(g_lim[0], g_lim[1], g_lim[2]);
-
-        // On strictly interior cells, enforce strict 26-neighbourhood Barth-Jespersen monotonicity
-        // `[nb_min, nb_max]` across all 8 child centres.
-        if all_interior {
-            let q = 0.25 * h;
-            let mut alpha = 1.0_f64;
-            for o in 0..8u32 {
-                let dx = if (o & 1) == 0 { -q } else { q };
-                let dy = if (o & 2) == 0 { -q } else { q };
-                let dz = if (o & 4) == 0 { -q } else { q };
-                let df = g.x * dx + g.y * dy + g.z * dz;
-                if df > 0.0 && phi_p + df > nb_max {
-                    let cap = ((nb_max - phi_p) / df).max(0.0);
-                    alpha = alpha.min(cap);
-                } else if df < 0.0 && phi_p + df < nb_min {
-                    let cap = ((nb_min - phi_p) / df).max(0.0);
-                    alpha = alpha.min(cap);
-                }
+        let g = Vec3::new(g_lim[0], g_lim[1], g_lim[2]);
+        let q = 0.25 * h;
+        let mut alpha = 1.0_f64;
+        for o in 0..8u32 {
+            let dx = if (o & 1) == 0 { -q } else { q };
+            let dy = if (o & 2) == 0 { -q } else { q };
+            let dz = if (o & 4) == 0 { -q } else { q };
+            let df = g.x * dx + g.y * dy + g.z * dz;
+            if df > 0.0 && phi_p + df > nb_max {
+                let cap = ((nb_max - phi_p) / df).max(0.0);
+                alpha = alpha.min(cap);
+            } else if df < 0.0 && phi_p + df < nb_min {
+                let cap = ((nb_min - phi_p) / df).max(0.0);
+                alpha = alpha.min(cap);
             }
-            g = g * alpha;
         }
-
-        g
+        g * alpha
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1480,16 +1608,42 @@ impl OctreeGrid {
         field: &[f64],
         g_lin: Vec3,
     ) -> Option<f64> {
-        let nb_idx = match first_nb {
-            FaceNeighbour::Same(idx) | FaceNeighbour::Coarse(idx) => idx,
-            FaceNeighbour::Fine(sub) => sub[0],
-            FaceNeighbour::Boundary => return None,
-        };
-        let nb_leaf = self.leaves[nb_idx];
-        let nb_p = nb_leaf.centre(&self.dims);
-        let nb_h = nb_leaf.pitch(&self.dims);
-        let next_nb = self.face_neighbour(nb_idx, axis, positive);
-        self.axial_slope_from_face(nb_p, nb_h, field[nb_idx], axis, positive, next_nb, field, g_lin)
+        match first_nb {
+            FaceNeighbour::Boundary => None,
+            FaceNeighbour::Same(nb_idx) | FaceNeighbour::Coarse(nb_idx) => {
+                let nb_leaf = self.leaves[nb_idx];
+                let nb_p = nb_leaf.centre(&self.dims);
+                let nb_h = nb_leaf.pitch(&self.dims);
+                let next_nb = self.face_neighbour(nb_idx, axis, positive);
+                self.axial_slope_from_face(nb_p, nb_h, field[nb_idx], axis, positive, next_nb, field, g_lin)
+            }
+            FaceNeighbour::Fine(sub) => {
+                // Aggregate slopes across all 4 fine sub-cells via minmod so affine fields match
+                // while T-junction steps never extrapolate from a single sub-cell.
+                let mut combined: Option<f64> = None;
+                for &s_idx in &sub {
+                    let s_leaf = self.leaves[s_idx];
+                    let s_p = s_leaf.centre(&self.dims);
+                    let s_h = s_leaf.pitch(&self.dims);
+                    let next_nb = self.face_neighbour(s_idx, axis, positive);
+                    let s_val = self.axial_slope_from_face(
+                        s_p,
+                        s_h,
+                        field[s_idx],
+                        axis,
+                        positive,
+                        next_nb,
+                        field,
+                        g_lin,
+                    )?;
+                    combined = Some(match combined {
+                        None => s_val,
+                        Some(prev) => minmod2(prev, s_val),
+                    });
+                }
+                combined
+            }
+        }
     }
 
     fn collect_26_neighbourhood(&self, leaf_idx: usize, field: &[f64]) -> (f64, f64, Vec<(Vec3, f64)>) {
@@ -1924,6 +2078,23 @@ fn minmod2(a: f64, b: f64) -> f64 {
     }
 }
 
+fn validate_vol_frac(vf: &[f64], expected_len: usize) -> Result<(), FluidError> {
+    if vf.len() != expected_len {
+        return Err(FluidError::MaskMismatch(format!(
+            "vol_frac length {} != leaf count {expected_len}",
+            vf.len()
+        )));
+    }
+    for (idx, &w) in vf.iter().enumerate() {
+        if !w.is_finite() || w < 0.0 {
+            return Err(FluidError::InvalidParams(format!(
+                "vol_frac[{idx}] must be finite and >= 0.0, got {w}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn restrict_siblings(child_vals: &[f64], child_vf: Option<&[f64]>, control: OctreeControl) -> (f64, f64) {
     if control == OctreeControl::NonConservativeFluxControl {
         // Deliberately biased non-conservative injection of child 0 only.
@@ -2018,6 +2189,47 @@ mod tests {
 
     fn rel_err(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1.0)
+    }
+
+    fn gpu_probe_packed_table(slots: &[[u32; 4]], key: u32, level: u8) -> Option<usize> {
+        let packed = OctreeIndexTable::pack(key, level);
+        let target_lo = packed as u32;
+        let target_hi = (packed >> 32) as u32;
+        let mask = slots.len() - 1;
+        let mut slot = OctreeIndexTable::hash(packed) & mask;
+        loop {
+            let entry = slots[slot];
+            if entry[3] == 0 {
+                return None;
+            }
+            if entry[0] == target_lo && entry[1] == target_hi {
+                return Some(entry[2] as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn assert_per_parent_averages(
+        parent_grid: &OctreeGrid,
+        parent_field: &[f64],
+        child_grid: &OctreeGrid,
+        child_field: &[f64],
+        split_mask: &[bool],
+    ) {
+        for (p_idx, &leaf) in parent_grid.leaves().iter().enumerate() {
+            if !split_mask[p_idx] || leaf.level == 0 {
+                continue;
+            }
+            let mut mean = 0.0_f64;
+            for o in 0..8u32 {
+                let c_key = child(leaf.key, leaf.level, o);
+                let c_idx =
+                    child_grid.index_table().get(c_key, leaf.level - 1).expect("split child must exist");
+                mean += 0.125 * child_field[c_idx];
+            }
+            let err = rel_err(mean, parent_field[p_idx]);
+            assert!(err < 1e-13, "parent {p_idx} child average err {err:.3e} >= 1e-13");
+        }
     }
 
     fn graded_test_regions(dims: &OctreeDims) -> Vec<RefinementRegion> {
@@ -2115,6 +2327,50 @@ mod tests {
             OctreeGrid::from_regions(dims, &regions, BalanceRule::Face, OctreeControl::SkipBalanceControl)
                 .unwrap();
         assert!(unbalanced.check_balanced().is_err(), "SkipBalanceControl must fail 2:1 balance check");
+
+        // Tombstone compaction in OctreeIndexTable::packed_slots_u32 keeps GPU linear probing valid.
+        let mut tomb_table = OctreeIndexTable::with_capacity(32);
+        for k in 0..24u32 {
+            tomb_table.insert(encode([k, 0, 0]), 0, k);
+        }
+        for k in 0..18u32 {
+            assert_eq!(tomb_table.remove(encode([k, 0, 0]), 0), Some(k));
+        }
+        let packed_slots = tomb_table.packed_slots_u32();
+        for k in 18..24u32 {
+            assert_eq!(
+                gpu_probe_packed_table(&packed_slots, encode([k, 0, 0]), 0),
+                Some(k as usize),
+                "compacted GPU table must resolve surviving key {k}"
+            );
+        }
+
+        // OOM guard (M2): hostile max_level=10 full-domain target_level=0 must reject cleanly.
+        let hostile_dims = OctreeDims::new(Vec3::ZERO, 16.0, MAX_OCTREE_LEVEL).unwrap();
+        let hostile_region =
+            [RefinementRegion { min: Vec3::ZERO, max: Vec3::new(16.0, 16.0, 16.0), target_level: 0 }];
+        assert!(matches!(
+            OctreeGrid::from_regions(hostile_dims, &hostile_region, BalanceRule::Face, OctreeControl::None),
+            Err(FluidError::InvalidDims(_))
+        ));
+        assert!(matches!(
+            OctreeGrid::new_uniform(hostile_dims, 0, BalanceRule::Face, OctreeControl::None),
+            Err(FluidError::InvalidDims(_))
+        ));
+        let mut root_hostile = OctreeGrid::new_root(hostile_dims, BalanceRule::Face, OctreeControl::None);
+        assert!(matches!(root_hostile.refine_where(|_, _| true), Err(FluidError::InvalidDims(_))));
+        assert_eq!(root_hostile.leaf_count(), 1, "failed refine_where must leave tree unchanged");
+        // prolong_selected rejects counts above the leaf cap before allocating.
+        let small_dims = OctreeDims::new(Vec3::ZERO, 4.0, 3).unwrap();
+        let small_u = OctreeGrid::new_uniform(small_dims, 1, BalanceRule::Face, OctreeControl::None).unwrap();
+        assert!(matches!(
+            small_u.prolong_selected_with_limit(
+                &vec![1.0; small_u.leaf_count()],
+                &vec![true; small_u.leaf_count()],
+                100
+            ),
+            Err(FluidError::InvalidDims(_))
+        ));
     }
 
     #[test]
@@ -2178,6 +2434,23 @@ mod tests {
             rel_err(vf_mass, init_vf_mass)
         );
 
+        // Negative or non-finite vol_frac must be rejected cleanly.
+        let mut bad_vf = init_vf.clone();
+        bad_vf[0] = -0.1;
+        assert!(matches!(
+            base.integrate_scalar(&init_field, Some(&bad_vf)),
+            Err(FluidError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            base.coarsen_where(&init_field, Some(&bad_vf), |_, _| true),
+            Err(FluidError::InvalidParams(_))
+        ));
+        bad_vf[0] = f64::NAN;
+        assert!(matches!(
+            base.integrate_scalar(&init_field, Some(&bad_vf)),
+            Err(FluidError::InvalidParams(_))
+        ));
+
         // Paired failing control: NonConservativeFluxControl breaks integral conservation.
         let bad_base =
             OctreeGrid::new_uniform(dims, 1, BalanceRule::Face, OctreeControl::NonConservativeFluxControl)
@@ -2226,12 +2499,15 @@ mod tests {
         }
         assert!(max_affine_err < 1e-13, "affine reproduction error {max_affine_err:.3e} >= 1e-13");
 
-        // Cell-average preservation on every prolonged parent (including multi-level regrid).
+        // Cell-average preservation on domain integral AND per-parent mean(8 children) == parent.
         let base_avg = graded.integrate_scalar(&affine_field, None).unwrap();
         let new_avg = prolonged.integrate_scalar(&p_field, None).unwrap();
         assert!(rel_err(new_avg, base_avg) < 1e-13, "integral err {:.3e}", rel_err(new_avg, base_avg));
+        assert_per_parent_averages(&graded, &affine_field, &prolonged, &p_field, &split_mask);
 
-        // Monotonicity on step discontinuities (axis-aligned, diagonal, spherical).
+        // Monotonicity on step discontinuities (axis-aligned, diagonal, spherical) across:
+        // (1) uniform coarse tree, (2) [0, 8)^3 graded tree with boundary + T-junctions, and
+        // (3) max_level = 1 and max_level = 2 restricted-step 2x2x2 grids.
         let step_cases: Vec<Box<dyn Fn(Vec3) -> f64>> =
             vec![
                 Box::new(|p| if p.x < dims.origin.x + 2.0 { 5.0 } else { -2.0 }),
@@ -2255,10 +2531,77 @@ mod tests {
                 f_lo >= lo - 1e-13 && f_hi <= hi + 1e-13,
                 "monotonicity violated: [{f_lo}, {f_hi}] outside [{lo}, {hi}]"
             );
+            assert_per_parent_averages(&uniform_coarse, &step_vals, &finer, &finer_vals, &all_split);
             let m0 = uniform_coarse.integrate_scalar(&step_vals, None).unwrap();
             let m1 = finer.integrate_scalar(&finer_vals, None).unwrap();
             assert!(rel_err(m1, m0) < 1e-13);
         }
+
+        // Graded [0, 8)^3 boundary + T-junction step monotonicity (including boundary-cell jumps).
+        let graded_dims = OctreeDims::new(Vec3::ZERO, 8.0, 4).unwrap();
+        let graded_step_tree = OctreeGrid::from_regions(
+            graded_dims,
+            &[
+                RefinementRegion::box_around(Vec3::new(1.5, 1.5, 1.5), 1.0, 1),
+                RefinementRegion::box_around(Vec3::new(6.2, 6.1, 6.0), 1.2, 1),
+            ],
+            BalanceRule::Face,
+            OctreeControl::None,
+        )
+        .unwrap();
+        let graded_steps: Vec<Box<dyn Fn(Vec3) -> f64>> = vec![
+            Box::new(|p| if p.x < 1.5 { 1.0 } else { 0.0 }),
+            Box::new(|p| if p.x < 4.0 { 1.0 } else { 0.0 }),
+            Box::new(|p| if p.x + p.y + p.z < 6.5 { 1.0 } else { 0.0 }),
+            Box::new(|p| if (p - Vec3::new(2.0, 2.0, 2.0)).length() < 2.2 { 1.0 } else { 0.0 }),
+        ];
+        for g_step in &graded_steps {
+            let vals: Vec<f64> =
+                graded_step_tree.leaves().iter().map(|l| g_step(l.centre(&graded_dims))).collect();
+            let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mask: Vec<bool> = graded_step_tree.leaves().iter().map(|l| l.level > 0).collect();
+            let (finer, f_vals) = graded_step_tree.prolong_selected(&vals, &mask).unwrap();
+            let f_lo = f_vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let f_hi = f_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                f_lo >= lo - 1e-13 && f_hi <= hi + 1e-13,
+                "graded boundary/T-junction monotonicity violated: [{f_lo}, {f_hi}] outside [{lo}, {hi}]"
+            );
+            assert_per_parent_averages(&graded_step_tree, &vals, &finer, &f_vals, &mask);
+        }
+
+        // max_level = 1 root split & max_level = 2 (2x2x2) restricted-step monotonicity.
+        let m1_dims = OctreeDims::new(Vec3::ZERO, 2.0, 1).unwrap();
+        let m1_root = OctreeGrid::new_root(m1_dims, BalanceRule::Face, OctreeControl::None);
+        let (m1_fine, m1_vals) = m1_root.prolong_selected(&[3.25], &[true]).unwrap();
+        assert_eq!(m1_fine.leaf_count(), 8);
+        assert!(m1_vals.iter().all(|&v| (v - 3.25).abs() < 1e-13));
+
+        let m2_dims = OctreeDims::new(Vec3::ZERO, 4.0, 2).unwrap();
+        let m2_fine = OctreeGrid::new_uniform(m2_dims, 0, BalanceRule::Face, OctreeControl::None).unwrap();
+        let m2_step: Vec<f64> =
+            m2_fine.leaves().iter().map(|l| if l.centre(&m2_dims).x < 1.5 { 1.0 } else { 0.0 }).collect();
+        let m2_coarse = m2_fine.coarsen_where(&m2_step, None, |_, _| true).unwrap();
+        let (m2_reprolonged, m2_re_vals) = m2_coarse
+            .grid
+            .prolong_selected(&m2_coarse.field, &vec![true; m2_coarse.grid.leaf_count()])
+            .unwrap();
+        let c_lo = m2_coarse.field.iter().copied().fold(f64::INFINITY, f64::min);
+        let c_hi = m2_coarse.field.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let r_lo = m2_re_vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let r_hi = m2_re_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            r_lo >= c_lo - 1e-13 && r_hi <= c_hi + 1e-13,
+            "2x2x2 restricted-step monotonicity violated: [{r_lo}, {r_hi}] outside [{c_lo}, {c_hi}]"
+        );
+        assert_per_parent_averages(
+            &m2_coarse.grid,
+            &m2_coarse.field,
+            &m2_reprolonged,
+            &m2_re_vals,
+            &vec![true; m2_coarse.grid.leaf_count()],
+        );
 
         // Paired failing control 1: PiecewiseConstantProlongControl fails affine-field exactness.
         let pwc = OctreeGrid::from_regions(
@@ -2445,11 +2788,22 @@ mod tests {
             rel_err(tree.integrate_scalar(&theta_oct, None).unwrap(), mac.scalar_mass())
         );
 
-        // Packed GPU export checks: finite f32 bounds, aligned Morton keys, and f32 round-trip.
+        // Packed GPU export checks: finite f32 bounds, aligned Morton keys, GPU table parity,
+        // and f32 round-trip.
         let packed = tree.export_packed_gpu();
         assert_eq!(packed.leaf_keys.len(), tree.leaf_count());
         assert_eq!(packed.leaf_bounds_f32.len(), tree.leaf_count());
         assert!(packed.leaf_bounds_f32.iter().all(|b| b.iter().all(|x| x.is_finite())));
+        for (idx, (k, &leaf)) in packed.leaf_keys.iter().zip(tree.leaves().iter()).enumerate() {
+            assert_eq!(k[0], leaf.key);
+            assert_eq!(k[1], u32::from(leaf.level));
+            assert_eq!(k[0], block(k[0], k[1] as u8), "Morton key must be aligned to level");
+            assert_eq!(
+                gpu_probe_packed_table(&packed.lookup_table_u32, leaf.key, leaf.level),
+                Some(idx),
+                "GPU packed lookup table mismatch at leaf {idx}"
+            );
+        }
         let f32_vals = OctreeGrid::field_to_f32(&theta_oct);
         assert_eq!(OctreeGrid::field_from_f32(&f32_vals).len(), theta_oct.len());
 
