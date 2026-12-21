@@ -901,3 +901,488 @@ cav_validate::case! {
         ])
     },
 }
+
+#[test]
+fn sb1_conservative_volume_and_com_stamping() {
+    let dims = test_dims(16);
+    let h3 = dims.h * dims.h * dims.h;
+
+    let box_body = StampedBody {
+        shape: BodyShape::Box { half_extents: Vec3::new(0.23, 0.31, 0.17) },
+        centre: Vec3::new(0.73, 0.81, 0.77),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let cyl_body = StampedBody {
+        shape: BodyShape::Cylinder { radius: 0.27, half_height: 0.29 },
+        centre: Vec3::new(0.79, 0.74, 0.82),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let sphere_body = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.33 },
+        centre: Vec3::new(0.76, 0.83, 0.74),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+
+    // Bounds & analytic volume checks.
+    for (name, body, tol) in
+        [("box", box_body, 1e-13), ("cylinder", cyl_body, 1e-12), ("sphere", sphere_body, 5e-3)]
+    {
+        let st = stamp_bodies(dims, &[body], StampControl::None).unwrap();
+        for (&fs, &vf) in st.solid_frac.iter().zip(st.mask.vol_frac.iter()) {
+            assert!((0.0..=1.0).contains(&fs) && (0.0..=1.0).contains(&vf));
+            assert!((fs + vf - 1.0).abs() < 1e-14);
+        }
+        for &a in st.mask.ax.iter().chain(st.mask.ay.iter()).chain(st.mask.az.iter()) {
+            assert!((0.0..=1.0).contains(&a));
+        }
+
+        let v_analytic = body.shape.analytic_volume();
+        let v_stamped = st.total_solid_volume();
+        let err = rel_err(v_stamped, v_analytic);
+        let com_err_h = (st.solid_centre_of_mass() - body.centre).length() / dims.h;
+        eprintln!(
+            "SB1 {name}: V_analytic={v_analytic:.8}, V_stamped={v_stamped:.8}, rel_err={err:.3e}, com_err/h={com_err_h:.3e}"
+        );
+        assert!(err < tol, "{name} volume error {err:.3e} >= {tol:.3e}");
+        assert!(com_err_h < 0.05, "{name} CoM error {com_err_h:.3e} h >= 0.05 h");
+    }
+
+    // Rigid sub-cell translation across cell boundaries preserves sum(delta f_s) == 0.
+    let offsets = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.031, 0.017, 0.023),
+        Vec3::new(0.073, 0.061, 0.089),
+        Vec3::new(0.117, 0.143, 0.105),
+    ];
+    for (name, base_body, shift_tol) in
+        [("box", box_body, 1e-13), ("cylinder", cyl_body, 1e-12), ("sphere", sphere_body, 1e-6)]
+    {
+        let ref_st = stamp_bodies(dims, &[base_body], StampControl::None).unwrap();
+        let ref_sum: f64 = ref_st.solid_frac.iter().sum();
+        let v_analytic = base_body.shape.analytic_volume();
+        let mut worst_shift = 0.0_f64;
+        for &off in &offsets[1..] {
+            let mut moved = base_body;
+            moved.centre = base_body.centre + off;
+            let st = stamp_bodies(dims, &[moved], StampControl::None).unwrap();
+            let sum_fs: f64 = st.solid_frac.iter().sum();
+            let delta_rel = (sum_fs - ref_sum).abs() * h3 / v_analytic;
+            worst_shift = worst_shift.max(delta_rel);
+        }
+        eprintln!("SB1 {name} translation max |sum delta f_s|*h^3/V = {worst_shift:.3e}");
+        assert!(worst_shift < shift_tol, "{name} translation drift {worst_shift:.3e} >= {shift_tol:.3e}");
+    }
+
+    // Spatial convergence >= O(h^2) for sphere CoM (and high-order volume accuracy).
+    let mut com_errs = Vec::new();
+    for n in [8usize, 16, 32] {
+        let d = FluidDims::new(n, n, n, 1.6 / n as f64, Vec3::ZERO).unwrap();
+        let sp = StampedBody {
+            shape: BodyShape::Sphere { radius: 0.33 },
+            centre: Vec3::new(0.76, 0.83, 0.74),
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            density_kg_m3: 1000.0,
+        };
+        let st = stamp_bodies(d, &[sp], StampControl::None).unwrap();
+        let v_err = rel_err(st.total_solid_volume(), sp.shape.analytic_volume());
+        let com_err = (st.solid_centre_of_mass() - sp.centre).length();
+        com_errs.push((v_err, com_err));
+        assert!(v_err < 5e-3, "sphere volume error at n={n}: {v_err:.3e}");
+    }
+    let com_order = (com_errs[0].1 / com_errs[2].1).log2() / 2.0;
+    eprintln!("SB1 sphere CoM convergence across n=8,16,32: {com_errs:?}, order={com_order:.3}");
+    assert!(com_order >= 1.8, "sphere CoM convergence order {com_order:.3} < 1.8");
+
+    // Paired failing control: BinaryStaircaseControl fails sphere volume & translation conservation (> 2%).
+    let bin_ref = stamp_bodies(dims, &[sphere_body], StampControl::BinaryStaircaseControl).unwrap();
+    let bin_ref_sum: f64 = bin_ref.solid_frac.iter().sum();
+    let mut bin_max_v_err = rel_err(bin_ref.total_solid_volume(), sphere_body.shape.analytic_volume());
+    let mut bin_max_jump = 0.0_f64;
+    for k in 0..10 {
+        let mut shifted = sphere_body;
+        shifted.centre = sphere_body.centre + Vec3::new(0.015 * k as f64, 0.011 * k as f64, 0.0);
+        let st = stamp_bodies(dims, &[shifted], StampControl::BinaryStaircaseControl).unwrap();
+        let s: f64 = st.solid_frac.iter().sum();
+        bin_max_v_err =
+            bin_max_v_err.max(rel_err(st.total_solid_volume(), sphere_body.shape.analytic_volume()));
+        bin_max_jump = bin_max_jump.max((s - bin_ref_sum).abs() * h3 / sphere_body.shape.analytic_volume());
+    }
+    eprintln!(
+        "SB1 BinaryStaircaseControl: max_vol_err={bin_max_v_err:.3e}, max_trans_jump={bin_max_jump:.3e}"
+    );
+    assert!(
+        bin_max_v_err > 0.02 && bin_max_jump > 0.02,
+        "BinaryStaircaseControl must fail > 2%: max_vol_err={bin_max_v_err:.3e}, jump={bin_max_jump:.3e}"
+    );
+}
+
+#[test]
+fn sb2_moving_body_flux_divergence_compatibility() {
+    let dims = test_dims(16);
+    let dt = 0.02;
+    let params64 = FluidParams { nu: 0.0, kappa: 0.0, ..FluidParams::default() };
+    let params32 = FluidParams {
+        nu: 0.0,
+        kappa: 0.0,
+        pressure_solver: PressureSolver::Multigrid {
+            v_cycles: 16,
+            pre_smooth: 2,
+            post_smooth: 2,
+            coarsest_smooth: 24,
+            omega: 1.0,
+        },
+        ..FluidParams::default()
+    };
+
+    let shapes = [
+        ("sphere", BodyShape::Sphere { radius: 0.28 }),
+        ("box", BodyShape::Box { half_extents: Vec3::new(0.24, 0.22, 0.26) }),
+        ("cylinder", BodyShape::Cylinder { radius: 0.25, half_height: 0.27 }),
+    ];
+
+    for (name, shape) in shapes {
+        let body = StampedBody {
+            shape,
+            centre: Vec3::new(0.77, 0.81, 0.79),
+            velocity: Vec3::new(0.45, -0.2, 0.15),
+            angular_velocity: Vec3::new(0.0, 0.0, 1.5),
+            density_kg_m3: 800.0,
+        };
+        let mut g64 = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
+        let rep64 = g64.step_with_moving_bodies(&[body], dt, StampControl::None).unwrap();
+        eprintln!(
+            "SB2 {name} f64 MGPCG: div_before={:.3e}, div_after={:.3e}, rhs_sum={:.3e}, iters={}",
+            rep64.step.max_div_before,
+            rep64.step.max_div_after,
+            rep64.rhs_sum,
+            rep64.step.pressure.iterations
+        );
+        assert!(rep64.step.max_div_after < 1e-10, "{name} f64 div_after={:.3e}", rep64.step.max_div_after);
+        assert!(rep64.rhs_sum.abs() < 1e-13, "{name} f64 rhs_sum={:.3e}", rep64.rhs_sum);
+
+        let mut g32 = FluidGridF32::new(dims, params32, SolidMask::sealed_box(dims)).unwrap();
+        let rep32 = g32.step_with_moving_bodies(&[body], dt, StampControl::None).unwrap();
+        eprintln!(
+            "SB2 {name} f32 Multigrid: div_before={:.3e}, div_after={:.3e}",
+            rep32.step.max_div_before, rep32.step.max_div_after
+        );
+        assert!(rep32.step.max_div_after <= 1e-5, "{name} f32 div_after={:.3e}", rep32.step.max_div_after);
+    }
+
+    // Paired failing control A: ZeroBodyFluxControl omits div((1 - a) u_body) and leaves |div| > 1e-1.
+    let sphere = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.28 },
+        centre: Vec3::new(0.77, 0.81, 0.79),
+        velocity: Vec3::new(0.6, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 800.0,
+    };
+    let mut g_zero_flux = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
+    let rep_zf =
+        g_zero_flux.step_with_moving_bodies(&[sphere], dt, StampControl::ZeroBodyFluxControl).unwrap();
+    eprintln!("SB2 ZeroBodyFluxControl max_div_after={:.3e}", rep_zf.step.max_div_after);
+    assert!(
+        rep_zf.step.max_div_after > 1e-1,
+        "ZeroBodyFluxControl must fail incompressibility (> 0.1), got {:.3e}",
+        rep_zf.step.max_div_after
+    );
+
+    // Paired failing control B: NonZeroNetFluxControl violates sealed-box compatibility (|sum rhs| > 1e-2)
+    // and is rejected cleanly with InvalidParams.
+    let bad_st = stamp_bodies(dims, &[sphere], StampControl::NonZeroNetFluxControl).unwrap();
+    let mut g_bad = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
+    let bad_rhs_sum = g_bad.moving_body_rhs_sum(&bad_st, dt).unwrap();
+    eprintln!("SB2 NonZeroNetFluxControl |sum rhs|={:.3e}", bad_rhs_sum.abs());
+    assert!(bad_rhs_sum.abs() > 1e-2, "NonZeroNetFluxControl must violate |sum rhs| > 1e-2");
+    let err = g_bad.step_with_stamped(&bad_st, dt).expect_err("must reject non-zero net flux");
+    assert!(matches!(err, FluidError::InvalidParams(_)), "expected InvalidParams, got {err:?}");
+}
+
+#[test]
+fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
+    let dims = test_dims(16);
+    let dt = 0.01;
+    let params64 = FluidParams { nu: 0.0, kappa: 0.0, ..FluidParams::default() };
+    let params32 = FluidParams {
+        nu: 0.0,
+        kappa: 0.0,
+        pressure_solver: PressureSolver::Multigrid {
+            v_cycles: 16,
+            pre_smooth: 2,
+            post_smooth: 2,
+            coarsest_smooth: 24,
+            omega: 1.0,
+        },
+        ..FluidParams::default()
+    };
+
+    for (name, shape, mass_tol) in [
+        ("box", BodyShape::Box { half_extents: Vec3::new(0.22, 0.22, 0.22) }, 1e-12),
+        ("sphere", BodyShape::Sphere { radius: 0.26 }, 1e-6),
+    ] {
+        let mut body = StampedBody {
+            shape,
+            centre: Vec3::new(0.55, 0.80, 0.80),
+            velocity: Vec3::new(1.0, 0.0, 0.0),
+            angular_velocity: Vec3::ZERO,
+            density_kg_m3: 2500.0,
+        };
+        let mut g64 = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
+        let st0 = stamp_bodies(dims, &[body], StampControl::None).unwrap();
+        let m0 = g64.total_mass_kg(&st0);
+
+        // Verify displaced_air_density_anomaly integral at rest and with a thermal perturbation.
+        let anom0 = g64.displaced_air_density_anomaly(&st0);
+        let h3 = dims.h * dims.h * dims.h;
+        let anom_mass0: f64 = anom0.iter().sum::<f64>() * h3;
+        let expected_disp = st0.displaced_air_mass_kg(params64.rho0);
+        assert!(
+            (anom_mass0 - expected_disp).abs() < 1e-13,
+            "isothermal displaced air mass mismatch: got {anom_mass0:.6e}, expected {expected_disp:.6e}"
+        );
+
+        let mut worst_mass_err = 0.0_f64;
+        let mut worst_div = 0.0_f64;
+        let mut worst_slice_flux = 0.0_f64;
+
+        for step_idx in 0..25 {
+            let st = stamp_bodies(dims, &[body], StampControl::None).unwrap();
+            let rep = g64.step_with_stamped(&st, dt).unwrap();
+            worst_mass_err = worst_mass_err.max(rel_err(rep.total_mass_kg, m0));
+            worst_div = worst_div.max(rep.step.max_div_after);
+
+            for i in 0..=dims.nx {
+                worst_slice_flux = worst_slice_flux.max(g64.cross_section_volume_flux_x(&st, i).abs());
+            }
+
+            if step_idx == 15 {
+                // Verify physical dipole return flow at mid-trajectory:
+                // Ahead of the body (+x), fluid flows forward (+x).
+                let i_ahead = ((body.centre.x + 0.35) / dims.h).round() as usize;
+                let u_ahead = g64.u[dims.u_idx(i_ahead, 8, 8)];
+                // Laterally around the body (same x as centre, y shifted outside radius), return flow points backward (-x).
+                let i_mid = (body.centre.x / dims.h).round() as usize;
+                let u_side = g64.u[dims.u_idx(i_mid, 12, 8)];
+                eprintln!("SB3 {name} step 7 dipole: u_ahead={u_ahead:.4e} (>0), u_side={u_side:.4e} (<0)");
+                assert!(u_ahead > 1e-3, "{name} expected forward flow ahead of body, got {u_ahead}");
+                assert!(u_side < -1e-3, "{name} expected backward return flow beside body, got {u_side}");
+            }
+
+            body.centre = body.centre + body.velocity * dt;
+        }
+
+        eprintln!(
+            "SB3 {name} f64 25 steps (0.25m = 2.5h): max_mass_rel_err={worst_mass_err:.3e}, max_div={worst_div:.3e}, max_slice_flux={worst_slice_flux:.3e}"
+        );
+        assert!(worst_mass_err < mass_tol, "{name} mass error {worst_mass_err:.3e} >= {mass_tol:.3e}");
+        assert!(worst_div < 1e-10, "{name} div {worst_div:.3e} >= 1e-10");
+        assert!(worst_slice_flux < 1e-13, "{name} slice flux {worst_slice_flux:.3e} >= 1e-13");
+
+        // f32 parity across 10 translation steps.
+        let mut body32 = StampedBody {
+            shape,
+            centre: Vec3::new(0.55, 0.80, 0.80),
+            velocity: Vec3::new(1.0, 0.0, 0.0),
+            angular_velocity: Vec3::ZERO,
+            density_kg_m3: 2500.0,
+        };
+        let mut g32 = FluidGridF32::new(dims, params32, SolidMask::sealed_box(dims)).unwrap();
+        let st32_0 = stamp_bodies(dims, &[body32], StampControl::None).unwrap();
+        let m32_0 = g32.total_mass_kg(&st32_0);
+        let mut worst_m32 = 0.0_f64;
+        let mut worst_d32 = 0.0_f64;
+        let mut worst_f32 = 0.0_f64;
+        for _ in 0..10 {
+            let st = stamp_bodies(dims, &[body32], StampControl::None).unwrap();
+            let rep = g32.step_with_stamped(&st, dt).unwrap();
+            worst_m32 = worst_m32.max(rel_err(rep.total_mass_kg, m32_0));
+            worst_d32 = worst_d32.max(rep.step.max_div_after);
+            for i in 0..=dims.nx {
+                worst_f32 = worst_f32.max(g32.cross_section_volume_flux_x(&st, i).abs());
+            }
+            body32.centre = body32.centre + body32.velocity * dt;
+        }
+        eprintln!(
+            "SB3 {name} f32 10 steps: max_mass_rel_err={worst_m32:.3e}, max_div={worst_d32:.3e}, max_slice_flux={worst_f32:.3e}"
+        );
+        assert!(worst_m32 < 1e-5 && worst_d32 <= 1e-5 && worst_f32 <= 1e-5);
+    }
+
+    // Paired failing control: ZeroBodyFluxControl produces no ahead-of-body dipole flow and fails divergence.
+    let sphere = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.26 },
+        centre: Vec3::new(0.65, 0.80, 0.80),
+        velocity: Vec3::new(1.0, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 2500.0,
+    };
+    let mut g_bad = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
+    let rep_bad = g_bad.step_with_moving_bodies(&[sphere], dt, StampControl::ZeroBodyFluxControl).unwrap();
+    assert!(rep_bad.step.max_div_after > 1e-1);
+    assert_eq!(g_bad.u[dims.u_idx(10, 8, 8)], 0.0);
+}
+
+#[test]
+fn sb4_stationary_limit_and_rotating_sphere_zero_radial_div() {
+    let dims = test_dims(12);
+    let dt = 0.025;
+    let params = FluidParams::default();
+
+    // 1. Grid-aligned stationary box reduces bit-for-bit to static SolidMask::from_solid_cells path.
+    let mut solid = vec![0u8; dims.cell_count()];
+    for k in 4..8 {
+        for j in 4..8 {
+            for i in 4..8 {
+                solid[dims.cell_idx(i, j, k)] = 1;
+            }
+        }
+    }
+    let static_mask = SolidMask::from_solid_cells(dims, &solid).unwrap();
+    let stationary_box = StampedBody {
+        shape: BodyShape::Box { half_extents: Vec3::new(0.2, 0.2, 0.2) },
+        centre: Vec3::new(0.6, 0.6, 0.6),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_box = stamp_bodies(dims, &[stationary_box], StampControl::None).unwrap();
+    assert_eq!(st_box.mask.solid, static_mask.solid);
+    assert_eq!(st_box.mask.ax, static_mask.ax);
+    assert_eq!(st_box.mask.ay, static_mask.ay);
+    assert_eq!(st_box.mask.az, static_mask.az);
+
+    let mut g_static = FluidGridF64::new(dims, params, static_mask).unwrap();
+    let mut g_stamped = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
+    g_static.add_thermal_blob(Vec3::new(0.6, 0.6, 0.2), 0.18, 3.0);
+    g_stamped.add_thermal_blob(Vec3::new(0.6, 0.6, 0.2), 0.18, 3.0);
+
+    for _ in 0..5 {
+        g_static.step(dt).unwrap();
+        g_stamped.step_with_stamped(&st_box, dt).unwrap();
+    }
+    let max_diff = g_static
+        .u
+        .iter()
+        .zip(g_stamped.u.iter())
+        .chain(g_static.v.iter().zip(g_stamped.v.iter()))
+        .chain(g_static.w.iter().zip(g_stamped.w.iter()))
+        .chain(g_static.theta.iter().zip(g_stamped.theta.iter()))
+        .chain(g_static.p.iter().zip(g_stamped.p.iter()))
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, nan_max);
+    eprintln!("SB4 stationary box vs static SolidMask max_diff={max_diff:.3e}");
+    assert_eq!(max_diff, 0.0, "stationary box must match static SolidMask bit-for-bit");
+
+    // 2. Rotating sphere (omega != 0, v = 0) has u_b · n == 0 and induces zero spurious radial divergence.
+    let dims16 = test_dims(16);
+    let rot_sphere = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.31 },
+        centre: Vec3::new(0.78, 0.83, 0.76),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::new(1.2, -2.5, 4.0),
+        density_kg_m3: 1000.0,
+    };
+    // Verify surface u_b · n == 0 analytically across sample directions.
+    for dir in [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0, 2.0, -3.0).normalised(),
+        Vec3::new(-2.0, 1.0, 1.5).normalised(),
+    ] {
+        let p_surf = rot_sphere.centre + dir * 0.31;
+        let ub = rot_sphere.velocity_at(p_surf);
+        assert!(ub.dot(dir).abs() < 1e-15);
+    }
+
+    let st_rot = stamp_bodies(dims16, &[rot_sphere], StampControl::None).unwrap();
+    let inviscid = FluidParams { nu: 0.0, kappa: 0.0, ..FluidParams::default() };
+    let mut g_rot = FluidGridF64::new(dims16, inviscid, st_rot.mask.clone()).unwrap();
+    let div_body = g_rot.compute_total_divergence(&st_rot);
+    let rep_rot = g_rot.step_with_stamped(&st_rot, dt).unwrap();
+    let max_u_rot = g_rot.max_speed();
+    eprintln!(
+        "SB4 rotating sphere: div_body={div_body:.3e}, rhs_sum={:.3e}, post_max_speed={max_u_rot:.3e}",
+        rep_rot.rhs_sum
+    );
+    assert!(div_body < 1e-13, "rotating sphere div((1-a) u_body) = {div_body:.3e}");
+    assert!(rep_rot.rhs_sum.abs() < 1e-13, "rotating sphere rhs_sum = {:.3e}", rep_rot.rhs_sum);
+    assert!(max_u_rot < 1e-13, "rotating sphere spurious velocity = {max_u_rot:.3e}");
+
+    // Paired failing control: NonZeroNetFluxControl on rotating sphere violates compatibility.
+    let bad_rot = stamp_bodies(dims16, &[rot_sphere], StampControl::NonZeroNetFluxControl).unwrap();
+    let mut g_bad_rot = FluidGridF64::new(dims16, inviscid, SolidMask::sealed_box(dims16)).unwrap();
+    let bad_sum = g_bad_rot.moving_body_rhs_sum(&bad_rot, dt).unwrap();
+    assert!(bad_sum.abs() > 1e-2);
+    assert!(matches!(g_bad_rot.step_with_stamped(&bad_rot, dt), Err(FluidError::InvalidParams(_))));
+
+    // 3. Stationary sphere matches static SolidMask::from(st.mask) bit-for-bit, and
+    // stamp_bodies_with_base preserves static obstacles alongside moving bodies.
+    let stat_sphere = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.27 },
+        centre: Vec3::new(0.75, 0.78, 0.81),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_sp = stamp_bodies(dims16, &[stat_sphere], StampControl::None).unwrap();
+    let mut gs_a = FluidGridF64::new(dims16, params, st_sp.mask.clone()).unwrap();
+    let mut gs_b = FluidGridF64::new(dims16, params, SolidMask::sealed_box(dims16)).unwrap();
+    gs_a.add_thermal_blob(Vec3::new(0.75, 0.78, 0.35), 0.2, 2.0);
+    gs_b.add_thermal_blob(Vec3::new(0.75, 0.78, 0.35), 0.2, 2.0);
+    for _ in 0..3 {
+        gs_a.step(dt).unwrap();
+        gs_b.step_with_stamped(&st_sp, dt).unwrap();
+    }
+    let sp_diff = gs_a
+        .u
+        .iter()
+        .zip(gs_b.u.iter())
+        .chain(gs_a.v.iter().zip(gs_b.v.iter()))
+        .chain(gs_a.w.iter().zip(gs_b.w.iter()))
+        .chain(gs_a.p.iter().zip(gs_b.p.iter()))
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, nan_max);
+    assert_eq!(sp_diff, 0.0, "stationary sphere must match static SolidMask bit-for-bit");
+
+    // Base static wall + moving sphere: static wall faces remain closed with zero u_body.
+    let mut base_solid = vec![0u8; dims16.cell_count()];
+    for k in 2..4 {
+        for j in 6..10 {
+            for i in 2..4 {
+                base_solid[dims16.cell_idx(i, j, k)] = 1;
+            }
+        }
+    }
+    let base_mask = SolidMask::from_solid_cells(dims16, &base_solid).unwrap();
+    let moving = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.25 },
+        centre: Vec3::new(1.0, 0.8, 0.8),
+        velocity: Vec3::new(0.5, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_base = stamp_bodies_with_base(dims16, Some(&base_mask), &[moving], StampControl::None).unwrap();
+    let mut g_base = FluidGridF64::new(dims16, inviscid, base_mask).unwrap();
+    let rep_base = g_base.step_with_stamped(&st_base, dt).unwrap();
+    assert!(rep_base.step.max_div_after < 1e-10);
+    assert_eq!(g_base.max_solid_face_velocity(), 0.0);
+
+    // Invalid body parameter refusals.
+    let bad_radius = StampedBody { shape: BodyShape::Sphere { radius: 0.0 }, ..moving };
+    assert!(matches!(
+        stamp_bodies(dims16, &[bad_radius], StampControl::None),
+        Err(FluidError::InvalidParams(_))
+    ));
+    let bad_density = StampedBody { density_kg_m3: -1.0, ..moving };
+    assert!(matches!(
+        stamp_bodies(dims16, &[bad_density], StampControl::None),
+        Err(FluidError::InvalidParams(_))
+    ));
+}

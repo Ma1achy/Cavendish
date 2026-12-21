@@ -397,6 +397,7 @@
   title: Uniform GPU fluid on the world volume
 - id: TASK-S8-02
   milestone: S8
+  status: done
   title: Conservative stamping of moving bodies
 - id: TASK-S8-03
   milestone: S8
