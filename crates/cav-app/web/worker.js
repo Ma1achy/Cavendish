@@ -1,6 +1,7 @@
-// A Web Worker of the forward stage (crates/cav-app/src/platform/web.rs): the same module as the
-// page, so that a voxel body's seconds of work never run on the page's thread. The page sends the
-// module it compiled first; the module's own start then answers every job that follows.
+// A Web Worker of Cavendish's multi-core worker pool (crates/cav-app/src/platform/web.rs):
+// runs the same WebAssembly module as the page so forward gravity, world chunk/brick streaming,
+// and auto-light emitter-tree builds never block the browser UI thread. The page sends the module
+// it compiled first; the module's own start then answers every job with zero-copy ArrayBuffers.
 import init from "./cavendish.js?v={{revision}}";
 
 self.addEventListener("message", (event) => {

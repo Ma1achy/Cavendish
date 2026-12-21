@@ -56,7 +56,7 @@ pub use shell::HeaderControl;
 /// interface.
 #[doc(hidden)]
 pub mod panels_for_tests {
-    pub use crate::panels::{scrolling, silent, tower_detail};
+    pub use crate::panels::{scrolling, silent, tower_detail, world_rows};
 }
 pub mod panes;
 pub use cav_plot::plots;

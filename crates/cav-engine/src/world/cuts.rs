@@ -37,9 +37,10 @@ pub type Entry = (u8, ChunkKey);
 /// The most coarse bricks one [`PaneCuts::step`] may make however long they take: the first is
 /// always made (a step with work to do does some), the rest while the time lasts.
 const MOST_BUILDS_A_STEP: u64 = 64;
-/// How many nodes one `select` pass of a timed step makes (a build is 1 to 250 ms: a few keep the
-/// step near its time).
-const TIMED_BATCH: u64 = 4;
+/// How many nodes one `select` pass of a timed step makes: `1` ensures `PaneCuts::step` checks
+/// the frame deadline after every single coarse brick build (each can take 1 to 250 ms) instead of
+/// stacking multiple multi-hundred-millisecond builds past the budget.
+const TIMED_BATCH: u64 = 1;
 /// How many nodes one `select` pass of [`PaneCuts::complete`] makes.
 const COMPLETE_BATCH: u64 = 256;
 
@@ -436,6 +437,12 @@ impl PaneCuts {
             let Some(live) = &self.live else { break };
             let mut progressed = false;
             for pane in 0..self.panes.len() {
+                if made > 0
+                    && (started.elapsed().as_secs_f64() * 1e3 > milliseconds
+                        || deadline.is_some_and(|d| web_time::Instant::now() >= d))
+                {
+                    break;
+                }
                 let Some(view) = self.panes[pane].view else { continue };
                 let prev_prov = self.panes[pane].provisional;
                 if prev_prov == 0 {
@@ -1156,5 +1163,30 @@ pub(super) mod tests {
         let (_, ctrl_eff, _, _) = ctrl.tau_detail();
         assert_eq!(ctrl_eff, 4000, "control: 4 px override must reach tau_eff == 4000 mpx");
         assert!(ctrl_eff > 1000, "control: 4 px fails <= 1.0 px ceiling");
+    }
+
+    #[test]
+    fn cuts_step_respects_tight_budget_without_batching_past_deadline() {
+        let world = world();
+        // Multi-pane setup: verifies neither TIMED_BATCH nor multi-pane iteration over-batches
+        // 4 nodes past a tight budget (`step(0.0)`).
+        let views = [view_at([7.0, 6.0, 0.0], 20.0), view_at([-7.0, -6.0, 0.0], 20.0)];
+        let contents = [PaneContent::Scene, PaneContent::Scene];
+        let mut cuts = PaneCuts::default();
+        cuts.refresh(&world, 1.0, &views, &contents, |_| true);
+        assert!(cuts.provisional() > 1, "must start with multiple provisional nodes");
+
+        let before = cuts.built;
+        cuts.step(0.0);
+        let built_on_zero = cuts.built - before;
+        assert_eq!(
+            built_on_zero, 1,
+            "tight step(0.0) must make exactly 1 coarse build before breaking (not 4 or 2*4), got {built_on_zero}"
+        );
+
+        // Control: offline `complete()` uses COMPLETE_BATCH and finishes the remaining builds in one call.
+        cuts.complete();
+        assert_eq!(cuts.provisional(), 0);
+        assert!(cuts.built > 5, "complete() must finish all remaining provisional nodes");
     }
 }

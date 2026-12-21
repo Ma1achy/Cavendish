@@ -129,6 +129,62 @@ mod mesher;
 #[path = "world/mesher_web.rs"]
 mod mesher;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "world/auto_light_native.rs"]
+mod auto_light_worker;
+#[cfg(target_arch = "wasm32")]
+#[path = "world/auto_light_web.rs"]
+mod auto_light_worker;
+
+/// Cross-thread remote interface for off-thread initial [`AutoLightVolume`] emitter-tree
+/// construction in browser builds (`cav-app/src/platform/web.rs`).
+pub mod auto_light_wire {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use cav_core::voxel::world::{ChunkCells, ChunkKey};
+    use cav_sim::world::WorldSpec;
+    use cav_sim::world::emitters::EmitterTree;
+    use cav_sim::world::light::LightParams;
+    use cav_sim::world::light::flat::FlatLight;
+
+    /// Result of building an initial `(EmitterTree, FlatLight)` off-thread.
+    pub type BuildOutput = Result<Option<(EmitterTree, FlatLight)>, String>;
+
+    /// Remote Web Worker runner installed by `cav-app` in browser pages.
+    pub trait Remote {
+        /// Dispatches an initial emitter-tree build and returns a ticket for [`Self::take`].
+        fn send(
+            &self,
+            world_hash: u64,
+            world_spec: &WorldSpec,
+            params: LightParams,
+            resident: &BTreeMap<ChunkKey, Arc<ChunkCells>>,
+        ) -> u64;
+        /// Polls `ticket` non-blockingly, consuming the result once ready.
+        fn take(&self, ticket: u64) -> Option<BuildOutput>;
+        /// Discards a superseded in-flight ticket.
+        fn cancel(&self, _ticket: u64) {}
+    }
+
+    thread_local! {
+        static REMOTE: RefCell<Option<Rc<dyn Remote>>> = const { RefCell::new(None) };
+    }
+
+    /// Installs the browser remote runner for initial [`super::AutoLightVolume`] builds.
+    pub fn install(remote: Rc<dyn Remote>) {
+        REMOTE.with_borrow_mut(|slot| *slot = Some(remote));
+    }
+
+    /// Returns the currently installed remote runner, if any.
+    #[must_use]
+    pub fn remote() -> Option<Rc<dyn Remote>> {
+        REMOTE.with_borrow(Clone::clone)
+    }
+}
+
 /// The most chunk meshes on the GPU at once.
 pub const MAX_CHUNK_SLOTS: usize = 16_384;
 /// Default minimum coarse LOD level (`L4+`) rendered via smooth Dual Contouring (`SurfaceArena`);
@@ -4112,6 +4168,7 @@ struct AutoLightVolume {
     occ_print: u64,
     glow_print: u64,
     last_frame_rev: Option<(u64, u64)>,
+    sim_world: Option<Arc<cav_sim::world::World>>,
     emitter_tree: cav_sim::world::emitters::EmitterTree,
     light_params: cav_sim::world::light::LightParams,
     last_target: Option<[f64; 3]>,
@@ -4206,7 +4263,8 @@ impl AutoLightVolume {
         let mut began_fade = false;
         if glow_changed {
             self.glow_print = glow_print;
-            let sim_world = cav_sim::world::World::new(world_spec);
+            let sim_world =
+                self.sim_world.get_or_insert_with(|| Arc::new(cav_sim::world::World::new(world_spec)));
             match sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks)) {
                 Ok(Some((tree, flat))) => {
                     self.emitter_tree = tree;
@@ -4300,7 +4358,9 @@ impl AutoLightVolume {
                         max_block_shift,
                     );
                     if !glow_changed && !emitter_dirty_chunks.is_empty() {
-                        let sim_world = cav_sim::world::World::new(world_spec);
+                        let sim_world = self
+                            .sim_world
+                            .get_or_insert_with(|| Arc::new(cav_sim::world::World::new(world_spec)));
                         if self.emitter_tree.is_empty() {
                             if let Ok(Some((tree, flat))) =
                                 sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks))
@@ -4321,7 +4381,7 @@ impl AutoLightVolume {
                             }
                         } else {
                             let field = cav_sim::world::emitters::WorldEmitters::from_world_with_resident(
-                                &sim_world,
+                                sim_world.as_ref(),
                                 &frame.chunks,
                             );
                             if let Ok((next_tree, _)) = self.emitter_tree.update_chunks(
@@ -4420,6 +4480,10 @@ pub struct WorldGpu {
     manual_light: bool,
     /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
     auto_light: Option<(u64, AutoLightState)>,
+    /// In-flight off-thread `(World::new + build_flat_light_and_tree)` build for frame 0.
+    auto_light_job: Option<auto_light_worker::AutoLightJob>,
+    /// Whether interactive frames offload initial `AutoLightVolume` emitter-tree builds.
+    background_auto_light: bool,
     /// Lazily allocated CPU incremental two-queue flood-fill volume (`EmissiveQuality::FloodFill`).
     auto_flood: Option<(u64, Box<AutoFloodVolume>)>,
     /// Failing-control toggle (`T15`) disabling the flood-fill removal queue so lamp removal
@@ -5619,10 +5683,14 @@ impl WorldGpu {
     /// window).
     pub fn set_background(&mut self, on: bool) {
         self.background = on && mesher::AVAILABLE;
+        self.background_auto_light = on;
         if !self.background {
             self.mesher = None;
             self.sent_near.clear();
             self.staged.clear();
+        }
+        if !self.background_auto_light {
+            self.auto_light_job = None;
         }
     }
 
@@ -5969,6 +6037,8 @@ impl WorldGpu {
             haze_grid_origin: if keep_manual { self.haze_grid_origin } else { cav_core::Vec3::ZERO },
             haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
             auto_light: None,
+            auto_light_job: None,
+            background_auto_light: self.background_auto_light,
             auto_flood: None,
             add_only_flood_control: self.add_only_flood_control,
             arena: self.arena.take(),
@@ -6206,6 +6276,7 @@ impl WorldGpu {
 
     pub(crate) fn clear_auto_light_pending(&mut self) {
         self.auto_light_pending = false;
+        self.auto_light_job = None;
         self.light_notes.clear();
         if !self.manual_light {
             self.auto_light = None;
@@ -6230,6 +6301,44 @@ impl WorldGpu {
                 (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum()
             }
             _ => 0,
+        }
+    }
+
+    /// Starts or polls the initial `(EmitterTree, FlatLight)` build for `world_hash`.
+    /// When `!complete && self.background_auto_light`, runs off-thread and returns `Pending`
+    /// non-blockingly on frame 0; when `complete || !self.background_auto_light`, runs
+    /// synchronously so offline renders and deterministic GPU tests are unchanged.
+    fn poll_or_start_auto_light_build(
+        &mut self,
+        world_hash: u64,
+        world_spec: &cav_sim::world::WorldSpec,
+        params: cav_sim::world::light::LightParams,
+        chunks: &ChunkMap,
+        complete: bool,
+    ) -> auto_light_worker::BuildPoll {
+        if complete || !self.background_auto_light {
+            self.auto_light_job = None;
+            let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
+            let res = sim_world
+                .build_flat_light_and_tree(params, Some(chunks))
+                .map(|opt| opt.map(|(tree, flat)| (Some(sim_world), tree, flat)));
+            return auto_light_worker::BuildPoll::Ready(res);
+        }
+        if self.auto_light_job.as_ref().is_some_and(|job| job.world() != world_hash) {
+            self.auto_light_job = None;
+        }
+        let job = self.auto_light_job.get_or_insert_with(|| {
+            auto_light_worker::AutoLightJob::start(world_hash, world_spec, params, chunks)
+        });
+        match job.try_take() {
+            auto_light_worker::BuildPoll::Pending => {
+                self.auto_light_pending = true;
+                auto_light_worker::BuildPoll::Pending
+            }
+            auto_light_worker::BuildPoll::Ready(res) => {
+                self.auto_light_job = None;
+                auto_light_worker::BuildPoll::Ready(res)
+            }
         }
     }
 
@@ -6347,14 +6456,21 @@ impl WorldGpu {
             return;
         };
         if !matches!(&self.auto_light, Some((w, _)) if *w == frame.world) {
-            let sim_world = cav_sim::world::World::new(world_spec);
             let mut params = cav_sim::world::light::LightParams::new(grid.pitch, grid.origin.to_array());
             params.epsilon = 0.5;
             params.max_nodes = 256;
             params.strata = 1;
-            let Ok(Some((emitter_tree, flat))) =
-                sim_world.build_flat_light_and_tree(params, Some(&frame.chunks))
-            else {
+            let built = match self.poll_or_start_auto_light_build(
+                frame.world,
+                world_spec,
+                params,
+                &frame.chunks,
+                complete,
+            ) {
+                auto_light_worker::BuildPoll::Pending => return,
+                auto_light_worker::BuildPoll::Ready(res) => res,
+            };
+            let Ok(Some((sim_world, emitter_tree, flat))) = built else {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
                 self.light_notes.clear();
@@ -6395,6 +6511,7 @@ impl WorldGpu {
                     occ_print,
                     glow_print,
                     last_frame_rev: (frame.revision != 0).then_some((frame.world, frame.revision)),
+                    sim_world,
                     emitter_tree,
                     light_params: params,
                     last_target: None,
@@ -14119,6 +14236,131 @@ mod tests {
         world_gpu.auto_light_pending = true;
         world_gpu.reset_for_world(42);
         assert!(!world_gpu.has_pending_auto_light());
+    }
+
+    fn emissive_test_world_spec(radiance: f64, centre_x: f64) -> cav_sim::world::WorldSpec {
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow =
+            Some(cav_sim::GlowSpec { colour: "#ffb84d".into(), radiance, mode: cav_sim::GlowMode::Surface });
+        cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces: vec![cav_sim::world::PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: cav_sim::world::PieceKind::Box { centre: [centre_x, 0.0, 1.0], size: [1.0, 1.0, 1.0] },
+            }],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_light_interactive_frame0_is_nonblocking_and_discards_stale_world() {
+        let alpine_scene = cav_sim::load("alpine-valley").expect("alpine-valley scene");
+        let spec_a = alpine_scene.world.expect("alpine-valley world");
+        let spec_b = emissive_test_world_spec(45.0, 2.5);
+        let hash_a = spec_a.hash();
+        let hash_b = spec_b.hash();
+        assert_ne!(hash_a, hash_b);
+        let chunks = ChunkMap::new();
+        let mut params = cav_sim::world::light::LightParams::new(0.5, [0.0; 3]);
+        params.epsilon = 0.5;
+        params.max_nodes = 256;
+        params.strata = 1;
+
+        let mut world_gpu = WorldGpu::default();
+        world_gpu.set_background(true);
+
+        // Sync reference for world B (`complete = true`).
+        let auto_light_worker::BuildPoll::Ready(Ok(Some((_, ref_tree_b, ref_flat_b)))) =
+            world_gpu.poll_or_start_auto_light_build(hash_b, &spec_b, params, &chunks, true)
+        else {
+            panic!("sync build for world B failed");
+        };
+
+        // Start async build for large world A (`!complete`), verify frame 0 returns Pending immediately.
+        let mut wg_async = WorldGpu::default();
+        wg_async.set_background(true);
+        let t0 = web_time::Instant::now();
+        let first = wg_async.poll_or_start_auto_light_build(hash_a, &spec_a, params, &chunks, false);
+        assert!(t0.elapsed().as_millis() < 50, "frame 0 blocked unexpectedly");
+        assert!(matches!(first, auto_light_worker::BuildPoll::Pending));
+        assert!(wg_async.has_pending_auto_light());
+
+        // Switch to world B while world A is still in flight; old A build must be discarded.
+        wg_async.reset_for_world(hash_b);
+        assert!(!wg_async.has_pending_auto_light());
+        let mut settled = None;
+        for _ in 0..2_000 {
+            match wg_async.poll_or_start_auto_light_build(hash_b, &spec_b, params, &chunks, false) {
+                auto_light_worker::BuildPoll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                auto_light_worker::BuildPoll::Ready(res) => {
+                    settled = Some(res);
+                    break;
+                }
+            }
+        }
+        let Some(Ok(Some((sim_world_b, tree_b, flat_b)))) = settled else {
+            panic!("world B async build did not settle cleanly");
+        };
+        assert!(sim_world_b.is_some(), "native background build must retain cached Arc<World>");
+        assert_eq!(tree_b, ref_tree_b, "async emitter tree must match sync build bit-for-bit");
+        assert_eq!(flat_b, ref_flat_b, "async flat light must match sync build bit-for-bit");
+    }
+
+    #[test]
+    #[ignore = "paired Wave 6 release CPU microbenchmark"]
+    fn opt_wave6_bench_auto_light_frame0() {
+        for scene_name in ["alpine-valley", "aegean-village"] {
+            let spec = cav_sim::load(scene_name).unwrap();
+            let world_spec = spec.world.as_ref().expect("world");
+            let hash = world_spec.hash();
+            let chunks = ChunkMap::new();
+            let mut params = cav_sim::world::light::LightParams::new(world_spec.pitch, world_spec.origin);
+            params.epsilon = 0.5;
+            params.max_nodes = 256;
+            params.strata = 1;
+
+            let mut wg_sync = WorldGpu::default();
+            let t_sync = web_time::Instant::now();
+            let sync_res = wg_sync.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, true);
+            let before_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            assert!(matches!(sync_res, auto_light_worker::BuildPoll::Ready(Ok(Some(_)))));
+
+            let mut wg_async = WorldGpu::default();
+            wg_async.set_background(true);
+            let t_async = web_time::Instant::now();
+            let frame0 = wg_async.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, false);
+            let after_us = t_async.elapsed().as_nanos() as f64 / 1e3;
+            assert!(matches!(frame0, auto_light_worker::BuildPoll::Pending));
+            // Drain background worker cleanly before exiting benchmark.
+            for _ in 0..20_000 {
+                if matches!(
+                    wg_async.poll_or_start_auto_light_build(hash, world_spec, params, &chunks, false),
+                    auto_light_worker::BuildPoll::Ready(_)
+                ) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            eprintln!(
+                "opt_wave6_bench_auto_light_frame0 ({scene_name}): before_sync={before_ms:.2} ms, \
+                 after_frame0_nonblocking={after_us:.1} us"
+            );
+        }
     }
 
     #[test]

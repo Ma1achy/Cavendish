@@ -25,9 +25,21 @@
 
 use std::collections::{HashMap, VecDeque};
 
-/// How many Web Workers the forward stage has: two, like the native stage's two threads (the
-/// series and the reading under the playhead).
+/// How many Web Workers the forward stage defaults to: two, like the native stage's two
+/// threads (the series and the reading under the playhead). Browser world streaming scales the
+/// pool dynamically to `navigator.hardwareConcurrency.clamp(2, 6)` via [`Lane::with_workers`].
 pub const WORKERS: usize = 2;
+/// How many worlds each worker slot keeps cached at once (matching `world::wire::MAX_WORKER_WORLDS`).
+const MAX_SLOT_WORLDS: usize = 2;
+
+/// Which engine subsystem a queued worker job belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    /// Forward gravity signal/reading job (`cav_engine::forward::wire`).
+    Forward,
+    /// World chunk/brick/surface or auto-light emitter-tree job (`cav_engine::world::wire`).
+    World,
+}
 /// How long a job may wait with no worker ready before the page runs it itself, milliseconds.
 pub const READY_WITHIN_MS: f64 = 15_000.0;
 /// The most times one worker's slot is started again after failures.
@@ -52,17 +64,24 @@ pub enum Action {
         slot: usize,
         /// The job.
         ticket: u64,
-        /// Its request (`cav_engine::forward::wire`).
+        /// Which subsystem handles this request.
+        kind: JobKind,
+        /// Its request (`cav_engine::forward::wire` or `cav_engine::world::wire`).
         request: Vec<u8>,
         /// The held meshes (by hash) the job needs that the page holds and this worker has not
         /// been sent: the page sends them before the job (`wire::with_assets`), each to each
         /// worker once.
         assets: Vec<String>,
+        /// World hash whose `WorldSpec` JSON must be sent to `slot` before this world job, if
+        /// this worker slot has not cached it yet.
+        world_hash: Option<u64>,
     },
     /// Run job `ticket` on the page's own thread now, and report it with [`Lane::ran_here`].
     RunHere {
         /// The job.
         ticket: u64,
+        /// Which subsystem handles this request.
+        kind: JobKind,
         /// Its request.
         request: Vec<u8>,
     },
@@ -86,15 +105,20 @@ struct Slot {
     panic: Option<String>,
     /// The held meshes (by hash) the worker now in the slot has been sent: none for a new one.
     holds: std::collections::HashSet<String>,
+    /// World hashes whose `WorldSpec` has already been sent to this worker slot (FIFO capped).
+    worlds: VecDeque<u64>,
 }
 
 /// The lane's state.
 #[derive(Debug)]
 pub struct Lane {
     slots: Vec<Slot>,
-    /// Waiting jobs: ticket, when it was sent, its request.
+    /// Waiting forward-stage jobs: ticket, when it was sent, its request.
     queue: VecDeque<(u64, f64, Vec<u8>)>,
+    /// Waiting world streaming / auto-light jobs: ticket, when it was sent, its request.
+    world_queue: VecDeque<(u64, f64, Vec<u8>)>,
     answers: HashMap<u64, Vec<u8>>,
+    cancelled: std::collections::HashSet<u64>,
     next_ticket: u64,
     /// The page may run a job itself from this time on.
     local_after: f64,
@@ -118,24 +142,57 @@ impl Lane {
     /// A lane of [`WORKERS`] slots, and the actions that start their workers.
     #[must_use]
     pub fn new() -> (Self, Vec<Action>) {
+        Self::with_workers(WORKERS)
+    }
+
+    /// A lane of `workers` slots (at least 1), and the actions that start their workers.
+    #[must_use]
+    pub fn with_workers(workers: usize) -> (Self, Vec<Action>) {
+        let count = workers.max(1);
         let lane = Self {
-            slots: vec![Slot::default(); WORKERS],
+            slots: vec![Slot::default(); count],
             queue: VecDeque::new(),
+            world_queue: VecDeque::new(),
             answers: HashMap::new(),
+            cancelled: std::collections::HashSet::new(),
             next_ticket: 0,
             local_after: f64::NEG_INFINITY,
             poisoned: std::collections::HashSet::new(),
             died_in_job: false,
             said_empty: false,
         };
-        (lane, (0..WORKERS).map(Action::Spawn).collect())
+        (lane, (0..count).map(Action::Spawn).collect())
     }
 
-    /// Queues a job's request at `now`; returns its ticket.
+    /// How many worker slots this pool holds.
+    #[must_use]
+    pub fn workers(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Queues a forward job's request at `now`; returns its ticket.
     pub fn send(&mut self, request: Vec<u8>, now: f64) -> u64 {
+        self.send_kind(JobKind::Forward, request, now)
+    }
+
+    /// Queues a job of `kind` at `now`; returns its ticket.
+    pub fn send_kind(&mut self, kind: JobKind, request: Vec<u8>, now: f64) -> u64 {
         self.next_ticket += 1;
-        self.queue.push_back((self.next_ticket, now, request));
+        match kind {
+            JobKind::Forward => self.queue.push_back((self.next_ticket, now, request)),
+            JobKind::World => self.world_queue.push_back((self.next_ticket, now, request)),
+        }
         self.next_ticket
+    }
+
+    /// Cancels `ticket`, discarding any queued or completed answer.
+    pub fn cancel(&mut self, ticket: u64) {
+        self.answers.remove(&ticket);
+        self.queue.retain(|(t, _, _)| *t != ticket);
+        self.world_queue.retain(|(t, _, _)| *t != ticket);
+        if self.slots.iter().any(|s| s.busy.is_some_and(|(t, _)| t == ticket)) {
+            self.cancelled.insert(ticket);
+        }
     }
 
     /// Job `ticket`'s answer, when it has one (empty: the job was lost with its worker).
@@ -161,7 +218,9 @@ impl Lane {
             s.busy = None;
             s.respawns = 0;
         }
-        self.answers.insert(ticket, answer);
+        if !self.cancelled.remove(&ticket) {
+            self.answers.insert(ticket, answer);
+        }
     }
 
     /// The worker in `slot` says it is panicking, with the panic's message (it traps next).
@@ -179,10 +238,13 @@ impl Lane {
         let mut actions = vec![Action::Terminate(slot)];
         s.ready = false;
         s.holds.clear();
+        s.worlds.clear();
         let lost = s.busy.take();
         let why = s.panic.take().unwrap_or_else(|| message.to_owned());
         if let Some((ticket, request)) = lost {
-            self.answers.insert(ticket, Vec::new());
+            if !self.cancelled.remove(&ticket) {
+                self.answers.insert(ticket, Vec::new());
+            }
             self.poisoned.insert(request);
             self.died_in_job = true;
         }
@@ -226,31 +288,60 @@ impl Lane {
         // to fail on too (S4's third review, minor 1).
         let poisoned = &self.poisoned;
         let answers = &mut self.answers;
-        self.queue.retain(|(ticket, _, request)| {
-            let keep = !poisoned.contains(&fingerprint(request));
-            if !keep {
-                answers.insert(*ticket, Vec::new());
-            }
-            keep
-        });
+        let mut retain_unpoisoned = |queue: &mut VecDeque<(u64, f64, Vec<u8>)>| {
+            queue.retain(|(ticket, _, request)| {
+                let keep = !poisoned.contains(&fingerprint(request));
+                if !keep {
+                    answers.insert(*ticket, Vec::new());
+                }
+                keep
+            });
+        };
+        retain_unpoisoned(&mut self.queue);
+        retain_unpoisoned(&mut self.world_queue);
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.ready || slot.busy.is_some() {
                 continue;
             }
-            let Some((ticket, _, request)) = self.queue.pop_front() else { break };
+            let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
+                (JobKind::Forward, t, r)
+            } else if let Some((t, _, r)) = self.world_queue.pop_front() {
+                (JobKind::World, t, r)
+            } else {
+                break;
+            };
             slot.busy = Some((ticket, fingerprint(&request)));
-            let assets: Vec<String> = cav_engine::forward::wire::needs(&request)
-                .into_iter()
-                .filter(|hash| !slot.holds.contains(hash) && held(hash))
-                .collect();
-            slot.holds.extend(assets.iter().cloned());
-            actions.push(Action::Post { slot: index, ticket, request, assets });
+            let (assets, world_hash) = match kind {
+                JobKind::Forward => {
+                    let assets: Vec<String> = cav_engine::forward::wire::needs(&request)
+                        .into_iter()
+                        .filter(|hash| !slot.holds.contains(hash) && held(hash))
+                        .collect();
+                    slot.holds.extend(assets.iter().cloned());
+                    (assets, None)
+                }
+                JobKind::World => {
+                    let world_hash = cav_engine::world::wire::needs_world(&request).filter(|hash| {
+                        if slot.worlds.contains(hash) {
+                            false
+                        } else {
+                            while slot.worlds.len() >= MAX_SLOT_WORLDS {
+                                slot.worlds.pop_front();
+                            }
+                            slot.worlds.push_back(*hash);
+                            true
+                        }
+                    });
+                    (Vec::new(), world_hash)
+                }
+            };
+            actions.push(Action::Post { slot: index, ticket, kind, request, assets, world_hash });
         }
         // Every slot empty for good after a worker died in a job: no worker will come and the
         // page may not run jobs itself, so every waiting job is answered with nothing. (Workers
         // that never loaded leave the page's own fallback below: S4's third review, K1.)
         if self.died_in_job && self.slots.iter().all(|s| s.dead) {
-            if !self.queue.is_empty() && !self.said_empty {
+            if (!self.queue.is_empty() || !self.world_queue.is_empty()) && !self.said_empty {
                 self.said_empty = true;
                 actions.push(Action::Say(
                     "Every forward worker has failed: the scene's numbers are not computed in this page. Reload \
@@ -258,22 +349,32 @@ impl Lane {
                         .into(),
                 ));
             }
-            for (ticket, _, _) in self.queue.drain(..) {
+            for (ticket, _, _) in self.queue.drain(..).chain(self.world_queue.drain(..)) {
                 self.answers.insert(ticket, Vec::new());
             }
             return actions;
         }
         let none_ready = self.slots.iter().all(|s| !s.ready);
-        let waited = self.queue.front().is_some_and(|(_, since, _)| now - since >= READY_WITHIN_MS);
+        let oldest_since = match (self.queue.front(), self.world_queue.front()) {
+            (Some((_, a, _)), Some((_, b, _))) => Some(a.min(*b)),
+            (Some((_, a, _)), None) | (None, Some((_, a, _))) => Some(*a),
+            (None, None) => None,
+        };
+        let waited = oldest_since.is_some_and(|since| now - since >= READY_WITHIN_MS);
         if none_ready && waited && !self.died_in_job && now >= self.local_after {
-            let (ticket, _, request) = self.queue.pop_front().expect("a job waits");
+            let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
+                (JobKind::Forward, t, r)
+            } else {
+                let (t, _, r) = self.world_queue.pop_front().expect("a job waits");
+                (JobKind::World, t, r)
+            };
             if self.poisoned.contains(&fingerprint(&request)) {
                 // (Not reached while no worker has died in a job; kept as the rule's own guard.)
                 self.answers.insert(ticket, Vec::new());
             } else {
                 // Until it is reported done, no other: a pump within the job's own frame runs none.
                 self.local_after = f64::INFINITY;
-                actions.push(Action::RunHere { ticket, request });
+                actions.push(Action::RunHere { ticket, kind, request });
             }
         }
         actions
@@ -281,7 +382,9 @@ impl Lane {
 
     /// The page ran job `ticket` itself and it ended at `now` with `answer`.
     pub fn ran_here(&mut self, ticket: u64, answer: Vec<u8>, now: f64) {
-        self.answers.insert(ticket, answer);
+        if !self.cancelled.remove(&ticket) {
+            self.answers.insert(ticket, answer);
+        }
         self.local_after = now + LOCAL_GAP_MS;
     }
 
@@ -289,6 +392,18 @@ impl Lane {
     /// queue, and the worker is taken as failed (terminated and started again later), so that a
     /// post that always fails is not tried once a frame (S4's second review, minor 11).
     pub fn not_posted(&mut self, slot: usize, ticket: u64, request: Vec<u8>, now: f64) -> Vec<Action> {
+        self.not_posted_kind(slot, ticket, JobKind::Forward, request, now)
+    }
+
+    /// Same as [`Self::not_posted`] for an explicit [`JobKind`].
+    pub fn not_posted_kind(
+        &mut self,
+        slot: usize,
+        ticket: u64,
+        kind: JobKind,
+        request: Vec<u8>,
+        now: f64,
+    ) -> Vec<Action> {
         if let Some(s) = self.slots.get_mut(slot)
             && s.busy.is_some_and(|(t, _)| t == ticket)
         {
@@ -297,7 +412,10 @@ impl Lane {
         // Not tried again: a request that cannot be posted is answered with nothing next pump
         // (S4's third review, minor 2).
         self.poisoned.insert(fingerprint(&request));
-        self.queue.push_front((ticket, now, request));
+        match kind {
+            JobKind::Forward => self.queue.push_front((ticket, now, request)),
+            JobKind::World => self.world_queue.push_front((ticket, now, request)),
+        }
         self.failed(slot, "a job could not be posted to it", now)
     }
 }
@@ -649,6 +767,64 @@ mod tests {
         let said = lane.failed(1, "Script error", 2.0);
         assert!(
             matches!(&said[1], Action::Say(t) if t.contains("Script error") && t.contains("it held no job"))
+        );
+    }
+
+    #[test]
+    fn multi_worker_lane_scales_slots_prioritizes_forward_and_caches_world_once() {
+        let (mut lane, spawns) = Lane::with_workers(4);
+        assert_eq!(spawns, vec![Action::Spawn(0), Action::Spawn(1), Action::Spawn(2), Action::Spawn(3)]);
+        assert_eq!(lane.workers(), 4);
+        for slot in 0..4 {
+            lane.ready(slot);
+        }
+
+        // Build real `cav_engine::world::wire` requests so `needs_world` extracts `0xCAFE` / `0xBEEF`.
+        let key0 = cav_core::voxel::world::ChunkKey::new(0, 0, 0);
+        let req_world = |hash| cav_engine::world::wire::make_request(hash, true, 3, (0, key0));
+
+        // Queue world jobs first, then forward job; forward jobs take priority when dispatching.
+        let w1 = lane.send_kind(JobKind::World, req_world(0xCAFE), 0.0);
+        let w2 = lane.send_kind(JobKind::World, req_world(0xCAFE), 0.0);
+        let fwd = lane.send(vec![1], 0.0);
+        let actions = lane.pump(0.0, &any);
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(
+            actions[0],
+            Action::Post { slot: 0, kind: JobKind::Forward, ticket, .. } if ticket == fwd
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::Post { slot: 1, kind: JobKind::World, ticket, world_hash: Some(0xCAFE), .. }
+                if ticket == w1
+        ));
+        assert!(matches!(
+            actions[2],
+            Action::Post { slot: 2, kind: JobKind::World, ticket, world_hash: Some(0xCAFE), .. }
+                if ticket == w2
+        ));
+
+        // Slot 1 completes its first world job, so its LRU caches `0xCAFE` and doesn't re-ask!
+        lane.answered(1, w1, vec![42]);
+        assert_eq!(lane.take(w1), Some(vec![42]));
+        let w3 = lane.send_kind(JobKind::World, req_world(0xCAFE), 1.0);
+        let next = lane.pump(1.0, &any);
+        assert!(
+            matches!(
+                next[..],
+                [Action::Post { slot: 1, kind: JobKind::World, ticket, world_hash: None, .. }]
+                    if ticket == w3
+            ),
+            "{next:?}"
+        );
+
+        // Cancelling an already queued world job drops it cleanly before dispatch.
+        let cancelled = lane.send_kind(JobKind::World, req_world(0xBEEF), 2.0);
+        lane.cancel(cancelled);
+        assert!(lane.take(cancelled).is_none());
+        let after_cancel = lane.pump(2.0, &any);
+        assert!(
+            !after_cancel.iter().any(|a| matches!(a, Action::Post { ticket, .. } if *ticket == cancelled))
         );
     }
 }

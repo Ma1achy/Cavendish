@@ -16,7 +16,14 @@ use cav_sim::world::World;
 use super::{Cache, Made, SharedCoarseMemo, Want, make_one};
 
 /// Whether chunks can be made on threads of their own here.
-pub const AVAILABLE: bool = true;
+pub const fn available() -> bool {
+    true
+}
+
+/// Whether `done(true)` can block-wait synchronously on this platform.
+pub const fn can_wait() -> bool {
+    true
+}
 
 /// The threads of one world, and what has been handed to them and not yet taken back.
 pub(super) struct Maker {

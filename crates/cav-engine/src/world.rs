@@ -57,6 +57,8 @@ mod save;
 
 #[path = "world/cuts.rs"]
 mod cuts;
+#[path = "world/wire.rs"]
+pub mod wire;
 pub use cav_sim::world::live_cut::CutMemory;
 pub use cuts::{Entry, NOMINAL_ASPECT, NOMINAL_ROWS, PaneCuts, pane_view};
 
@@ -202,6 +204,8 @@ pub struct Streaming {
     cached_world_hash: Option<(u64, u64)>,
     /// Memoized `world.extent()` for the active `world`.
     world_extent: Option<cav_core::voxel::Aabb>,
+    /// Memoized `world.cells(world_spec)` for the active `world` so UI panels never call `World::new`.
+    world_cells: Option<f64>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -1104,6 +1108,13 @@ impl Streaming {
         self.world.as_ref().map(|(h, w)| (*h, w))
     }
 
+    /// Cached approximate finest cell count of the active world (`World::cells`), computed once on
+    /// world load so UI inspector panels never reconstruct `World::new` on steady frames.
+    #[must_use]
+    pub const fn world_cells(&self) -> Option<f64> {
+        self.world_cells
+    }
+
     /// What streaming knows of level-0 chunk `key` for a world of `hash` (TASK-S25-33): its
     /// resident cells, that it was voxelised empty, or [`cav_core::voxel::ray::ChunkLookup::Missing`]
     /// when `key` is not resident (or streaming holds another world).
@@ -1364,6 +1375,10 @@ impl Streaming {
             self.frame.revision = next_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
+            self.world_cells = Some(built.cells(world_spec));
+            if wire::remote().is_some() {
+                wire::hold_world(hash, world_spec);
+            }
             self.world = Some((hash, built));
         }
         let Some((_, world)) = &self.world else { return };
@@ -1799,7 +1814,7 @@ impl Streaming {
     /// in a page (one thread): a step makes them itself, so that what is resident after a step is
     /// the same on every machine, which tests need.
     pub fn set_background(&mut self, on: bool) {
-        self.background = on && maker::AVAILABLE;
+        self.background = on;
         if !self.background {
             self.maker = None;
         }
@@ -1853,7 +1868,8 @@ impl Streaming {
         {
             self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
         }
-        let changed = if self.background {
+        let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
+        let changed = if use_bg {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
             // Subtract cut time from the caller's budget so tight UI ticks (`<= 6 ms`) share one

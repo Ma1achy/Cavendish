@@ -993,12 +993,13 @@ pub fn tower_detail(reply: &cav_engine::ReadingReply, n: usize, position: [f64; 
 /// read (the bubble read leaf by leaf, the tolerance) and what is resident now (`resident` chunks and bricks, `pending`
 /// queued).
 #[must_use]
-pub(crate) fn world_rows(
+pub fn world_rows(
     world: &cav_sim::world::WorldSpec,
+    cached_cells: Option<f64>,
     resident: [usize; 2],
     pending: usize,
 ) -> Vec<(&'static str, String)> {
-    let cells = cav_sim::world::World::new(world).cells(world);
+    let cells = cached_cells.unwrap_or_else(|| cav_sim::world::World::new(world).cells(world));
     vec![
         ("pitch", format!("{} cm", short_number(world.pitch * 100.0))),
         ("pieces", world.pieces.len().to_string()),
@@ -1091,7 +1092,7 @@ fn properties(shell: &mut Shell, ui: &mut egui::Ui) {
             let rows = shell.engine.spec().world.as_ref().map(|world| {
                 let streaming = shell.engine.streaming();
                 let resident = streaming.frame().map_or([0, 0], |f| [f.chunks.len(), f.bricks.len()]);
-                world_rows(world, resident, streaming.pending())
+                world_rows(world, streaming.world_cells(), resident, streaming.pending())
             });
             let menu = |shell: &mut Shell, ui: &mut egui::Ui| crate::inspector::part_menu(shell, ui, "world");
             crate::inspector::card(
@@ -2560,5 +2561,60 @@ mod tests {
         assert!(layout.timeline_caption.is_empty());
         assert!(layout.panels.capacity() >= cap_panels);
         assert!(layout.buttons.capacity() >= cap_buttons);
+    }
+
+    #[test]
+    fn world_rows_uses_cached_cells_without_rebuilding_world() {
+        let spec = cav_sim::dev::cut_down(&cav_sim::dev::town(), 40.0);
+        let world_spec = spec.world.as_ref().expect("town world");
+        let expected_cells = cav_sim::world::World::new(world_spec).cells(world_spec);
+
+        let mut streaming = cav_engine::world::Streaming::default();
+        streaming.refresh(&spec, &[], &[]);
+        assert_eq!(streaming.world_cells(), Some(expected_cells));
+
+        // Passing a sentinel cached cell count proves `world_rows` formats it directly without
+        // invoking `World::new(world)` when `Some(cached)` is provided.
+        let sentinel = 9.87e12;
+        let sentinel_rows = world_rows(world_spec, Some(sentinel), [3, 4], 5);
+        assert_eq!(
+            sentinel_rows.iter().find(|(k, _)| *k == "finest cells").map(|(_, v)| v.as_str()),
+            Some("9.9e12")
+        );
+        let exact_rows = world_rows(world_spec, streaming.world_cells(), [3, 4], 5);
+        assert_eq!(
+            exact_rows.iter().find(|(k, _)| *k == "finest cells").map(|(_, v)| v.as_str()),
+            Some(format!("{expected_cells:.1e}").as_str())
+        );
+    }
+
+    #[test]
+    #[ignore = "paired Wave 6 release CPU microbenchmark"]
+    fn opt_wave6_bench_world_rows() {
+        let spec = cav_sim::load("alpine-valley").unwrap();
+        let world_spec = spec.world.as_ref().expect("alpine-valley world");
+        let cached = cav_sim::world::World::new(world_spec).cells(world_spec);
+        let iters = 200u32;
+
+        let t_before = web_time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            let rows = world_rows(world_spec, None, [64, 32], 12);
+            sink ^= rows.len();
+        }
+        let before_ns = t_before.elapsed().as_nanos() / u128::from(iters);
+
+        let t_after = web_time::Instant::now();
+        for _ in 0..iters {
+            let rows = world_rows(world_spec, Some(cached), [64, 32], 12);
+            sink ^= rows.len();
+        }
+        let after_ns = t_after.elapsed().as_nanos() / u128::from(iters);
+
+        eprintln!(
+            "opt_wave6_bench_world_rows (alpine-valley, {iters} iters, sink={sink}): \
+             before={before_ns} ns/call, after={after_ns} ns/call, speedup={:.1}x",
+            before_ns as f64 / after_ns.max(1) as f64
+        );
     }
 }
