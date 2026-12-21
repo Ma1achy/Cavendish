@@ -39,11 +39,16 @@ use crate::{
     MAX_PROBE_RAYS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, MIN_DISTANCE_M, MIN_HRIR_TAPS, MIN_RAMP_SAMPLES,
     MediumClipmap, MediumClipmapConfig, OCCLUSION_RAYS, OcclusionStats, OnePole, PROBE_MAX_BOUNCES,
     PROBE_RAYS, PoseKeyframe, PoseTrack, PowerNormControl, ProbeField, ProbeFieldConfig, ProbeTraceConfig,
-    QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio, ReverbParams, SAMPLE_RATE,
-    SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S, STANDARD_PRESSURE_KPA, SampleClock,
-    SampleLicence, SampleManifest, SampleManifestEntry, SampleManifestError, SampleRegistry, SoundSource,
-    SourceAttachment, SourceId, SourceParams, SpatialMode, StereoFrame, TickSnapshot, TonePartial,
-    VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M, WindNoiseSpec, WorkletAudioEngine,
+    ProudmanControl, ProudmanSpec, QualityRung, REFERENCE_DISTANCE_M, Ramp, RenderConfig, RenderedAudio,
+    ReverbParams, SAMPLE_RATE, SAMPLE_RATE_HZ, SOFTWARE_LATENCY_SAMPLES, SOUND_SPEED_M_S,
+    STANDARD_PRESSURE_KPA, SampleClock, SampleLicence, SampleManifest, SampleManifestEntry,
+    SampleManifestError, SampleRegistry, SoundSource, SourceAttachment, SourceId, SourceParams, SpatialMode,
+    StereoFrame, TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WOODWORTH_HEAD_RADIUS_M,
+    WindNoiseSpec, WorkletAudioEngine,
+    aero::{
+        AeolianControl, AeolianSpec, AeroFlowControl, BluffBodyFlowSpec, FanControl, FanNoiseSpec, FanType,
+        FoliageWindSpec, proudman_closed_form_power_density_w_m3,
+    },
     band_fresnel_diffraction_gains, closed_form_linear_arc, decode_message, decode_status, default_hrtf_set,
     encode_cavhrtf_bytes, encode_message, encode_status, estimate_hrir_pair_ild_db,
     estimate_hrir_pair_itd_us, evaluate_audio_budget, fibonacci_sphere_direction, fresnel_diffraction_f,
@@ -8970,4 +8975,568 @@ fn sa13_direct_model_eigenray_refracts_delay_arrival_dir_and_shadow() {
         snap_colocated.sources[0].binaural.as_ref().unwrap().distance_gain_knots[0].0 > 0.0,
         "OutOfRange (co-located source/listener) must fall back to direct geometry, not silence"
     );
+}
+
+/// Estimates the dominant FFT spectral peak frequency of `src` at `48 000 Hz` within
+/// `[f_min_hz, f_max_hz]` using a `32 768`-sample Hann window with parabolic bin interpolation.
+fn measure_peak_frequency_in_range_hz(src: &SoundSource, f_min_hz: f64, f_max_hz: f64) -> f64 {
+    let n = 32_768usize;
+    let mut buf = vec![Complex::default(); n];
+    for (k, slot) in buf.iter_mut().enumerate() {
+        let w = 0.5 * (1.0 - cos_turns((k as f64) / (n as f64)));
+        let x = src.sample_at(k as i64, SAMPLE_RATE_HZ);
+        *slot = Complex::new(x * w, 0.0);
+    }
+    let spec = fft(&buf);
+    let half = n / 2;
+    let df = SAMPLE_RATE / (n as f64);
+    let k_lo = ((f_min_hz / df).floor() as usize).max(1);
+    let k_hi = ((f_max_hz / df).ceil() as usize).min(half - 1);
+    let mut best_k = k_lo;
+    let mut best_mag = -1.0_f64;
+    for (k, c) in spec.iter().enumerate().take(k_hi + 1).skip(k_lo) {
+        let mag2 = c.re * c.re + c.im * c.im;
+        if mag2 > best_mag {
+            best_mag = mag2;
+            best_k = k;
+        }
+    }
+    let mag_at = |idx: usize| -> f64 {
+        let c = spec[idx];
+        (c.re * c.re + c.im * c.im).sqrt()
+    };
+    let delta = if best_k > 1 && best_k + 1 < half {
+        let ym = mag_at(best_k - 1);
+        let y0 = mag_at(best_k);
+        let yp = mag_at(best_k + 1);
+        let denom = ym - 2.0 * y0 + yp;
+        if denom.abs() > 1.0e-30 { 0.5 * (ym - yp) / denom } else { 0.0 }
+    } else {
+        0.0
+    };
+    ((best_k as f64) + delta.clamp(-0.5, 0.5)) * df
+}
+
+fn measure_peak_frequency_hz(src: &SoundSource) -> f64 {
+    measure_peak_frequency_in_range_hz(src, 1.0, 24_000.0)
+}
+
+cav_validate::case! {
+    test: validation_sa14_aeolian_strouhal_and_zero_flow_silence,
+    name: "audio.aero_sa14_aeolian",
+    subsystem: "audio",
+    slice: "S31",
+    reference: ClosedForm,
+    against: "SA-14: Aeolian tone f = St * U / d within 5 % over U in [2, 20] m/s, Curle U^6 dipole power scaling, Etkin et al. (1957) cylinder level, and exact silence at zero flow; controls: constant tone independent of U, zero-flow noise floor, wrong U^4 exponent",
+    unit: Relative,
+    tolerance: 0.05,
+    measure: {
+        use cav_validate::Measured;
+
+        let mut worst_rel_freq = 0.0_f64;
+        for &diameter_m in &[0.004_f64, 0.008_f64] {
+            for &speed in &[2.0_f64, 4.0, 6.0, 8.0, 10.0, 14.0, 20.0] {
+                let spec = AeolianSpec::from_crossflow_speed(speed, diameter_m, 1.0);
+                let f_expected = 0.20 * speed / diameter_m;
+                let f_model = spec.shedding_frequency_hz();
+                let rel_model = ((f_model - f_expected) / f_expected).abs();
+                assert!(rel_model <= 0.05, "Aeolian model freq err {rel_model}");
+
+                let src = SoundSource::from_aeolian(SourceId(1401), SourceAttachment::default(), &spec).unwrap();
+                let f_fft = measure_peak_frequency_hz(&src);
+                let rel_fft = ((f_fft - f_expected) / f_expected).abs();
+                assert!(
+                    rel_fft <= 0.05,
+                    "SA-14 Aeolian d={diameter_m}, U={speed}: f_fft={f_fft:.3} vs f_exp={f_expected:.3} ({rel_fft:.4})"
+                );
+                worst_rel_freq = worst_rel_freq.max(rel_model).max(rel_fft);
+
+                // Paired control 1a: constant tone independent of U fails Strouhal sweep (> 5%).
+                let ctrl_const = SoundSource::from_aeolian_with_control(
+                    SourceId(1402),
+                    SourceAttachment::default(),
+                    &spec,
+                    AeolianControl::ConstantToneControl,
+                )
+                .unwrap();
+                let f_ctrl = measure_peak_frequency_hz(&ctrl_const);
+                if (f_expected - 440.0).abs() / f_expected > 0.15 {
+                    assert!(
+                        ((f_ctrl - f_expected) / f_expected).abs() > 0.05,
+                        "constant-tone control must fail Strouhal sweep at U={speed}, d={diameter_m}"
+                    );
+                }
+            }
+        }
+
+        // Dipole U^6 scaling: doubling U increases power by 2^6 = 64x (+18.0618 dB).
+        let a_5 = AeolianSpec::from_crossflow_speed(5.0, 0.005, 1.0);
+        let a_10 = AeolianSpec::from_crossflow_speed(10.0, 0.005, 1.0);
+        let ratio_6 = a_10.radiated_power_watts() / a_5.radiated_power_watts();
+        assert!((ratio_6 - 64.0).abs() / 64.0 < 1.0e-10, "expected 64x U^6 ratio, got {ratio_6}");
+
+        // Paired control 1c: wrong U^4 exponent gives 16x instead of 64x (-75% error).
+        let wrong_ratio = a_10.radiated_power_watts_with_control(AeolianControl::WrongSpeedExponentControl)
+            / a_5.radiated_power_watts_with_control(AeolianControl::WrongSpeedExponentControl);
+        assert!((wrong_ratio - 16.0).abs() / 16.0 < 1.0e-10);
+
+        // Etkin, Korbacher & Keefe (1957) 0.5-inch cylinder benchmark at U = 20 m/s: L_W in [72, 85] dB.
+        let etkin = AeolianSpec::from_crossflow_speed(20.0, 0.0127, 0.50);
+        let lw_etkin = 10.0 * (etkin.radiated_power_watts() / 1.0e-12).log10();
+        assert!((72.0..=85.0).contains(&lw_etkin), "Etkin benchmark L_W={lw_etkin:.2} dB out of [72, 85] dB");
+
+        // Dipole directivity perpendicular to both flow (+X) and cylinder axis (+Z) -> lift along ±Y.
+        match etkin.lift_directivity() {
+            Directivity::Dipole { weight, axis } => {
+                assert!((weight - 1.0).abs() < 1e-12);
+                assert!(axis.x.abs() < 1e-12 && axis.z.abs() < 1e-12 && axis.y.abs() > 0.99);
+            }
+            other => panic!("expected lift Dipole, got {other:?}"),
+        }
+
+        // Sub-44.5 Hz pole (0.1 m at 10 m/s -> 20 Hz) routes into infra_power_watts cleanly.
+        let pole = AeolianSpec::from_crossflow_speed(10.0, 0.1, 2.0);
+        let s_pole = SoundSource::from_aeolian(SourceId(1403), SourceAttachment::default(), &pole).unwrap();
+        assert_eq!(s_pole.total_ear_power_watts(), 0.0);
+        assert!(s_pole.has_physical_infrasound());
+
+        // Exact silence at zero crossflow: U = 0 and purely axial flow u || axis.
+        for zero_spec in [
+            AeolianSpec::from_crossflow_speed(0.0, 0.005, 1.0),
+            AeolianSpec { flow_velocity_m_s: Vec3::new(0.0, 0.0, 12.0), axis: Vec3::Z, ..AeolianSpec::default() },
+        ] {
+            let s_zero =
+                SoundSource::from_aeolian(SourceId(1404), SourceAttachment::default(), &zero_spec).unwrap();
+            assert_eq!(s_zero.total_ear_power_watts(), 0.0);
+            assert_eq!(s_zero.total_infra_power_watts(), 0.0);
+            assert_eq!(*s_zero.generator(), Generator::Silence);
+            for k in 0..256 {
+                assert_eq!(s_zero.sample_at(k, SAMPLE_RATE_HZ), 0.0);
+            }
+        }
+
+        // Paired control 1b: non-zero noise floor at zero flow fails exact silence.
+        let ctrl_floor = SoundSource::from_aeolian_with_control(
+            SourceId(1405),
+            SourceAttachment::default(),
+            &AeolianSpec::from_crossflow_speed(0.0, 0.005, 1.0),
+            AeolianControl::ZeroFlowNoiseFloorControl,
+        )
+        .unwrap();
+        assert!(ctrl_floor.total_ear_power_watts() > 0.0);
+
+        eprintln!("SA-14-AEOLIAN: worst_rel_freq={worst_rel_freq:e}, U^6_ratio={ratio_6:.3}, Etkin_Lw={lw_etkin:.2} dB");
+        Measured::Error(worst_rel_freq)
+    },
+}
+
+#[test]
+fn sa14_wind_foliage_bluff_body_and_mac_grid_coupling() {
+    use cav_core::fluid::{FluidDims, FluidGridF64, FluidParams, SolidMask};
+
+    let dims = FluidDims::new(12, 8, 8, 1.0, Vec3::ZERO).unwrap();
+    let mut grid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+
+    // Zero-velocity MacGrid and CalmWind give exact silence across all flow-driven sources.
+    let calm = cav_core::wind::CalmWind;
+    let p_eval = Vec3::new(4.0, 4.0, 4.0);
+    let aeol_base = AeolianSpec::default();
+    let fol_base = FoliageWindSpec::default();
+    let bluff_base = BluffBodyFlowSpec::default();
+
+    for src in [
+        SoundSource::from_wind_mac_grid(SourceId(1410), SourceAttachment::default(), &grid, p_eval, None, 1)
+            .unwrap(),
+        SoundSource::from_aeolian_in_mac_grid(
+            SourceId(1411),
+            SourceAttachment::default(),
+            &grid,
+            p_eval,
+            &aeol_base,
+        )
+        .unwrap(),
+        SoundSource::from_aeolian_in_wind_field(
+            SourceId(1412),
+            SourceAttachment::default(),
+            &calm,
+            p_eval,
+            Time::ZERO,
+            &aeol_base,
+        )
+        .unwrap(),
+        SoundSource::from_foliage_in_mac_grid(
+            SourceId(1413),
+            SourceAttachment::default(),
+            &grid,
+            p_eval,
+            &fol_base,
+        )
+        .unwrap(),
+        SoundSource::from_foliage_in_wind_field(
+            SourceId(1414),
+            SourceAttachment::default(),
+            &calm,
+            p_eval,
+            Time::ZERO,
+            &fol_base,
+        )
+        .unwrap(),
+        SoundSource::from_bluff_body_in_mac_grid(
+            SourceId(1415),
+            SourceAttachment::default(),
+            &grid,
+            p_eval,
+            &bluff_base,
+        )
+        .unwrap(),
+        SoundSource::from_bluff_body_in_wind_field(
+            SourceId(1416),
+            SourceAttachment::default(),
+            &calm,
+            p_eval,
+            Time::ZERO,
+            &bluff_base,
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(src.total_ear_power_watts(), 0.0);
+        assert_eq!(*src.generator(), Generator::Silence);
+        assert_eq!(src.sample_at(123, SAMPLE_RATE_HZ), 0.0);
+    }
+
+    // Set uniform 8.0 m/s flow in MacGrid and verify MacGrid-sampled sources match direct specs.
+    grid.u.fill(8.0);
+    let clip = MediumClipmap::from_mac_grid(
+        &grid,
+        p_eval,
+        MediumClipmapConfig { dims: [8, 8, 8], cell_size_m: 1.0, ambient_temperature_c: 20.0 },
+    )
+    .unwrap();
+    let s_aeol_grid = SoundSource::from_aeolian_in_mac_grid(
+        SourceId(1417),
+        SourceAttachment::default(),
+        &grid,
+        p_eval,
+        &aeol_base,
+    )
+    .unwrap();
+    let s_aeol_clip = SoundSource::from_aeolian_in_medium_clipmap(
+        SourceId(1418),
+        SourceAttachment::default(),
+        &clip,
+        p_eval,
+        &aeol_base,
+    )
+    .unwrap();
+    let aeol_at_clip_c = AeolianSpec {
+        flow_velocity_m_s: Vec3::new(8.0, 0.0, 0.0),
+        sound_speed_m_s: clip.sample(p_eval).sound_speed_m_s,
+        ..aeol_base
+    };
+    let s_aeol_expected_c =
+        SoundSource::from_aeolian(SourceId(1418), SourceAttachment::default(), &aeol_at_clip_c).unwrap();
+    assert!((s_aeol_clip.total_ear_power_watts() - s_aeol_expected_c.total_ear_power_watts()).abs() < 1e-12);
+    assert!(
+        (s_aeol_grid.total_ear_power_watts() - s_aeol_clip.total_ear_power_watts()).abs()
+            / s_aeol_grid.total_ear_power_watts()
+            < 2.0e-4
+    );
+    assert!(s_aeol_grid.total_ear_power_watts() > 0.0);
+
+    let s_wind_grid =
+        SoundSource::from_wind_mac_grid(SourceId(1419), SourceAttachment::default(), &grid, p_eval, None, 2)
+            .unwrap();
+    let s_wind_clip = SoundSource::from_wind_medium_clipmap(
+        SourceId(1420),
+        SourceAttachment::default(),
+        &clip,
+        p_eval,
+        None,
+        2,
+    )
+    .unwrap();
+    assert!((s_wind_grid.total_ear_power_watts() - s_wind_clip.total_ear_power_watts()).abs() < 1e-12);
+    assert!(s_wind_grid.total_ear_power_watts() > 0.0);
+
+    // Foliage U^3 scaling (2^3 = 8x) and BluffBody U^6 scaling (2^6 = 64x) + paired controls.
+    let f_5 = FoliageWindSpec { wind_speed_m_s: 5.0, ..fol_base };
+    let f_10 = FoliageWindSpec { wind_speed_m_s: 10.0, ..fol_base };
+    let fol_ratio = f_10.radiated_power_watts() / f_5.radiated_power_watts();
+    assert!((fol_ratio - 8.0).abs() < 1e-10);
+    assert!(
+        FoliageWindSpec { wind_speed_m_s: 0.0, ..fol_base }
+            .radiated_power_watts_with_control(AeroFlowControl::ZeroFlowNoiseFloorControl)
+            > 0.0
+    );
+    assert!(
+        (f_10.radiated_power_watts_with_control(AeroFlowControl::SpeedIndependentControl)
+            / f_5.radiated_power_watts_with_control(AeroFlowControl::SpeedIndependentControl)
+            - 1.0)
+            .abs()
+            < 1e-12
+    );
+
+    let b_5 = BluffBodyFlowSpec { flow_speed_m_s: 5.0, ..bluff_base };
+    let b_10 = BluffBodyFlowSpec { flow_speed_m_s: 10.0, ..bluff_base };
+    let bluff_ratio = b_10.radiated_power_watts() / b_5.radiated_power_watts();
+    assert!((bluff_ratio - 64.0).abs() < 1e-10);
+    assert!(
+        BluffBodyFlowSpec { flow_speed_m_s: 0.0, ..bluff_base }
+            .radiated_power_watts_with_control(AeroFlowControl::ZeroFlowNoiseFloorControl)
+            > 0.0
+    );
+    assert!(
+        (b_10.radiated_power_watts_with_control(AeroFlowControl::SpeedIndependentControl)
+            / b_5.radiated_power_watts_with_control(AeroFlowControl::SpeedIndependentControl)
+            - 1.0)
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn sa14_fans_vents_ashrae_and_proudman_turbulence() {
+    use cav_core::fluid::{FluidDims, FluidGridF64, FluidParams, SolidMask};
+
+    // 1. ASHRAE specific sound power law across all 5 fan types + Q/dP doubling + BPF tone peak.
+    for fan_type in [
+        FanType::CentrifugalBackward,
+        FanType::CentrifugalForward,
+        FanType::VaneAxial,
+        FanType::TubeAxial,
+        FanType::PropellerVent,
+    ] {
+        let base = FanNoiseSpec {
+            fan_type,
+            flow_rate_m3_s: 1.0,
+            pressure_rise_pa: 250.0,
+            rpm: 1_800.0,
+            blades: 7,
+            ..FanNoiseSpec::default()
+        };
+        let q2 = FanNoiseSpec { flow_rate_m3_s: 2.0, ..base };
+        let dp2 = FanNoiseSpec { pressure_rise_pa: 500.0, ..base };
+
+        // Broadband doubling laws: +3.0103 dB (2x) for Q and +6.0206 dB (4x) for dP.
+        let b_sum = |s: &FanNoiseSpec| -> f64 { s.broadband_ear_power_watts().iter().sum() };
+        assert!((b_sum(&q2) / b_sum(&base) - 2.0).abs() < 1e-6);
+        assert!((b_sum(&dp2) / b_sum(&base) - 4.0).abs() < 1e-6);
+
+        // Verify IP -> SI formula equivalence at 1 m^3/s, 249.08891 Pa (= 1 in. w.g.).
+        let ref_1in = FanNoiseSpec { pressure_rise_pa: 249.088_91, ..base };
+        let bands = ref_1in.broadband_ear_power_watts();
+        let ip_kw = fan_type.ashrae_kw_ip_bands();
+        for b in 0..EAR_BANDS {
+            let expected_lw_db = ip_kw[b] + 10.0 * 2_118.880_003_289_315_3_f64.log10();
+            let got_lw_db = 10.0 * (bands[b] / 1.0e-12).log10();
+            assert!((got_lw_db - expected_lw_db).abs() < 1e-6, "ASHRAE band {b} mismatch");
+        }
+
+        // BPF = B * N / 60 = 7 * 1800 / 60 = 210.0 Hz resolved in FFT peak within 1 bin.
+        assert!((base.blade_passing_frequency_hz() - 210.0).abs() < 1e-12);
+        let src = SoundSource::from_fan_vent(SourceId(1430), SourceAttachment::default(), &base).unwrap();
+        let local_peak_hz = measure_peak_frequency_in_range_hz(&src, 120.0, 320.0);
+        assert!(
+            (local_peak_hz - 210.0).abs() / 210.0 <= 0.02,
+            "BPF local peak {local_peak_hz:.2} Hz != 210 Hz for {fan_type:?}"
+        );
+        if matches!(fan_type, FanType::VaneAxial | FanType::TubeAxial) {
+            let global_peak_hz = measure_peak_frequency_hz(&src);
+            assert!(
+                (global_peak_hz - 210.0).abs() / 210.0 <= 0.02,
+                "BPF global peak {global_peak_hz:.2} Hz != 210 Hz for {fan_type:?}"
+            );
+        }
+    }
+
+    // Fan paired failing controls and zero-flow / zero-RPM exact silence.
+    let fan_ref = FanNoiseSpec::default();
+    let fan_q2 = FanNoiseSpec { flow_rate_m3_s: 2.0, ..fan_ref };
+    assert!(
+        (fan_q2.total_power_watts_with_control(FanControl::ConstantPowerControl)
+            / fan_ref.total_power_watts_with_control(FanControl::ConstantPowerControl)
+            - 1.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (fan_ref.blade_passing_frequency_hz_with_control(FanControl::WrongBpfFormulaControl)
+            - 60.0 * fan_ref.blade_passing_frequency_hz())
+        .abs()
+            < 1e-9
+    );
+    for silent_fan in [
+        FanNoiseSpec { flow_rate_m3_s: 0.0, ..fan_ref },
+        FanNoiseSpec { pressure_rise_pa: 0.0, ..fan_ref },
+        FanNoiseSpec { rpm: 0.0, is_passive_vent: false, ..fan_ref },
+    ] {
+        let s = SoundSource::from_fan_vent(SourceId(1431), SourceAttachment::default(), &silent_fan).unwrap();
+        assert_eq!(s.total_ear_power_watts(), 0.0);
+        assert_eq!(*s.generator(), Generator::Silence);
+    }
+    assert!(
+        FanNoiseSpec { flow_rate_m3_s: 0.0, ..fan_ref }
+            .total_power_watts_with_control(FanControl::ZeroFlowNoiseFloorControl)
+            > 0.0
+    );
+
+    // MacGrid vent coupling: zero flow -> exact silence; active duct flow -> positive ASHRAE power.
+    let dims = FluidDims::new(10, 8, 8, 0.5, Vec3::ZERO).unwrap();
+    let mut grid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+    let vent_cfg = FanNoiseSpec { is_passive_vent: true, blades: 0, rpm: 0.0, ..fan_ref };
+    let vent_zero = SoundSource::from_vent_mac_grid(
+        SourceId(1432),
+        SourceAttachment::default(),
+        &grid,
+        Vec3::new(2.5, 2.0, 2.0),
+        Vec3::X,
+        0.5,
+        2.0,
+        &vent_cfg,
+    )
+    .unwrap();
+    assert_eq!(vent_zero.total_ear_power_watts(), 0.0);
+    assert_eq!(*vent_zero.generator(), Generator::Silence);
+
+    grid.u.fill(4.0);
+    let vent_active = SoundSource::from_vent_mac_grid(
+        SourceId(1433),
+        SourceAttachment::default(),
+        &grid,
+        Vec3::new(2.5, 2.0, 2.0),
+        Vec3::X,
+        0.5,
+        2.0,
+        &vent_cfg,
+    )
+    .unwrap();
+    assert!(vent_active.total_ear_power_watts() > 0.0);
+
+    // 2. Proudman subgrid isotropic turbulence: P_A = alpha_eps rho_0 eps M_t^5 == 9 sqrt(3) alpha_eps rho_0 u'^8 / (c_0^5 L).
+    let p_base = ProudmanSpec::default();
+    let pa_got = p_base.acoustic_power_density_w_m3();
+    let pa_closed = proudman_closed_form_power_density_w_m3(
+        p_base.turbulent_velocity_m_s,
+        p_base.length_scale_m,
+        p_base.alpha_epsilon,
+        p_base.air_density_kg_m3,
+        p_base.sound_speed_m_s,
+    );
+    assert!((pa_got - pa_closed).abs() / pa_closed < 1e-12);
+    let p_u2 = ProudmanSpec { turbulent_velocity_m_s: 2.0 * p_base.turbulent_velocity_m_s, ..p_base };
+    let p_l2 = ProudmanSpec { length_scale_m: 2.0 * p_base.length_scale_m, ..p_base };
+    let p_c2 = ProudmanSpec { sound_speed_m_s: 2.0 * p_base.sound_speed_m_s, ..p_base };
+    assert!((p_u2.radiated_power_watts() / p_base.radiated_power_watts() - 256.0).abs() < 1e-10);
+    assert!((p_l2.radiated_power_watts() / p_base.radiated_power_watts() - 0.5).abs() < 1e-10);
+    assert!((p_c2.radiated_power_watts() / p_base.radiated_power_watts() - (1.0 / 32.0)).abs() < 1e-10);
+
+    // Proudman paired controls and zero-turbulence exact silence.
+    assert!(
+        (p_u2.radiated_power_watts_with_control(ProudmanControl::WrongMachExponentControl)
+            / p_base.radiated_power_watts_with_control(ProudmanControl::WrongMachExponentControl)
+            - 64.0)
+            .abs()
+            < 1e-10
+    );
+    let p_zero = ProudmanSpec { turbulent_velocity_m_s: 0.0, ..p_base };
+    let s_pzero =
+        SoundSource::from_proudman_turbulence(SourceId(1434), SourceAttachment::default(), &p_zero).unwrap();
+    assert_eq!(s_pzero.total_ear_power_watts(), 0.0);
+    assert_eq!(*s_pzero.generator(), Generator::Silence);
+    assert!(p_zero.radiated_power_watts_with_control(ProudmanControl::ZeroTurbulenceFloorControl) > 0.0);
+
+    // MacGrid Proudman: uniform flow -> |S| == 0 -> exact silence; shear -> positive subgrid power.
+    let s_p_uniform = SoundSource::from_proudman_mac_grid(
+        SourceId(1435),
+        SourceAttachment::default(),
+        &grid,
+        None,
+        0.17,
+        &p_base,
+    )
+    .unwrap();
+    assert_eq!(s_p_uniform.total_ear_power_watts(), 0.0);
+    assert_eq!(*s_p_uniform.generator(), Generator::Silence);
+
+    for k in 0..dims.nz {
+        let zc = dims.origin.z + (k as f64 + 0.5) * dims.h;
+        for j in 0..dims.ny {
+            for i in 0..=dims.nx {
+                grid.u[dims.u_idx(i, j, k)] = 15.0 * zc;
+            }
+        }
+    }
+    let s_p_shear = SoundSource::from_proudman_mac_grid(
+        SourceId(1436),
+        SourceAttachment::default(),
+        &grid,
+        None,
+        0.17,
+        &p_base,
+    )
+    .unwrap();
+    assert!(s_p_shear.total_ear_power_watts() > 0.0);
+}
+
+#[test]
+fn sa14_sa15a_band_powers_wire_roundtrip_and_sa7_byte_identity() {
+    let aeol = SoundSource::from_aeolian(
+        SourceId(1440),
+        SourceAttachment::default(),
+        &AeolianSpec::from_crossflow_speed(10.0, 0.005, 1.0),
+    )
+    .unwrap();
+    let foliage = SoundSource::from_foliage_wind(
+        SourceId(1441),
+        SourceAttachment::default(),
+        &FoliageWindSpec::default(),
+    )
+    .unwrap();
+    let bluff = SoundSource::from_bluff_body_flow(
+        SourceId(1442),
+        SourceAttachment::default(),
+        &BluffBodyFlowSpec::default(),
+    )
+    .unwrap();
+    let fan =
+        SoundSource::from_fan_vent(SourceId(1443), SourceAttachment::default(), &FanNoiseSpec::default())
+            .unwrap();
+    let proudman = SoundSource::from_proudman_turbulence(
+        SourceId(1444),
+        SourceAttachment::default(),
+        &ProudmanSpec::default(),
+    )
+    .unwrap();
+
+    assert_sa15a_band_powers_match("aero_aeolian", &aeol, 0, 32_768, true);
+    assert_sa15a_band_powers_match("aero_foliage", &foliage, 0, BAND_NOISE_TABLE_LEN, false);
+    assert_sa15a_band_powers_match("aero_bluff_body", &bluff, 0, BAND_NOISE_TABLE_LEN, false);
+    assert_sa15a_band_powers_match("aero_fan_vent", &fan, 0, 131_072, true);
+    assert_sa15a_band_powers_match("aero_proudman", &proudman, 0, BAND_NOISE_TABLE_LEN, false);
+
+    // Wire round-trip bit-identity for TonePlusBandNoise (fan).
+    let wire_msg = AudioWireMessage::InstallScene {
+        epoch: 14,
+        config: RenderConfig::default(),
+        diffuse_order: None,
+        sources: vec![aeol.clone(), foliage.clone(), bluff.clone(), fan.clone(), proudman.clone()],
+    };
+    let bytes = crate::encode_message(&wire_msg).unwrap();
+    let decoded = crate::decode_message(&bytes).unwrap();
+    assert_eq!(wire_msg, decoded);
+
+    // SA-7 byte-identity across combined aeroacoustic sources.
+    let sources = vec![aeol, foliage, bluff, fan, proudman];
+    let clock = SampleClock::default_48k();
+    let dmodel = DirectModel::try_new(DirectConfig::default()).unwrap();
+    let snaps = dmodel.build_snapshots_for_frames(
+        &clock,
+        4_096,
+        &sources,
+        |_| Pose::at(Vec3::new(0.0, 5.0, 1.6)),
+        |_, _| Pose::at(Vec3::ZERO),
+    );
+    let rep = verify_byte_identity(&sources, &snaps, 4_096, dmodel.config().render_config()).unwrap();
+    assert_eq!(rep.differing_f64_bytes, 0);
+    assert_eq!(rep.differing_wav_bytes, 0);
 }

@@ -179,6 +179,23 @@ pub enum EmitterGainLaw {
     GroundPlane,
 }
 
+/// ASHRAE fan & vent aerodynamic family for [`SoundEmitterKind::Fan`] (`SA-14`,
+/// `docs/research/audio.md` §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FanTypeSpec {
+    /// Backward-curved centrifugal fan (`BFI = 3 dB`).
+    #[default]
+    CentrifugalBackward,
+    /// Forward-curved centrifugal fan (`BFI = 2 dB`).
+    CentrifugalForward,
+    /// Vane-axial duct fan (`BFI = 6 dB`).
+    VaneAxial,
+    /// Tube-axial duct fan (`BFI = 7 dB`).
+    TubeAxial,
+    /// Open propeller fan or passive vent grille (`BFI = 5 dB`).
+    PropellerVent,
+}
+
 /// Physical generator family of a user-placed [`SoundEmitterSpec`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum SoundEmitterKind {
@@ -268,6 +285,129 @@ pub enum SoundEmitterKind {
         #[serde(default)]
         looping: bool,
     },
+    /// Aeolian vortex-shedding dipole tone from a cylinder, wire, or strut in crossflow
+    /// (`f = St * U_perp / d`, `SA-14`).
+    Aeolian {
+        /// Outer diameter `d`, metres (`1e-4 ..= 100.0`).
+        #[schemars(range(min = 1.0e-4, max = 100.0), extend("x-unit" = "m"))]
+        diameter_m: f64,
+        /// Exposed span length `L`, metres (`0 ..= 10 000`).
+        #[schemars(range(min = 0.0, max = 1.0e4), extend("x-unit" = "m"))]
+        span_m: f64,
+        /// Local resolved flow velocity `[u_x, u_y, u_z]`, `m/s`.
+        #[schemars(extend("x-unit" = "m/s"))]
+        flow_velocity_m_s: [f64; 3],
+        /// Cylinder span axis `[e_x, e_y, e_z]`, dimensionless.
+        #[serde(default = "z_axis_f64")]
+        #[schemars(extend("x-unit" = "1"))]
+        axis: [f64; 3],
+        /// Dimensionless Strouhal number `St` (`0.05 ..= 0.50`).
+        #[serde(default = "default_strouhal")]
+        #[schemars(range(min = 0.05, max = 0.50), extend("x-unit" = "1"))]
+        strouhal: f64,
+        /// RMS fluctuating lift coefficient `C_{L,rms}` (`0.01 ..= 2.0`).
+        #[serde(default = "default_cl_rms")]
+        #[schemars(range(min = 0.01, max = 2.0), extend("x-unit" = "1"))]
+        lift_rms_coeff: f64,
+    },
+    /// Broadband foliage / canopy wind-flutter noise (`W ~ rho_0 A_leaf U^3`, `SA-14`).
+    Foliage {
+        /// Local wind speed `|U|`, `m/s` (`0 ..= 200`).
+        #[schemars(range(min = 0.0, max = 200.0), extend("x-unit" = "m/s"))]
+        wind_speed_m_s: f64,
+        /// Effective foliage / leaf area `A_leaf`, `m^2` (`0 ..= 1e6`).
+        #[schemars(range(min = 0.0, max = 1.0e6), extend("x-unit" = "m^2"))]
+        leaf_area_m2: f64,
+        /// Deterministic keyed seed (`0 ..= 2^53`).
+        #[serde(default)]
+        #[schemars(range(max = 9_007_199_254_740_992u64), extend("x-unit" = "1"))]
+        seed: u64,
+    },
+    /// Broadband bluff-body wake / surface-dipole noise (`W ~ rho_0 U^6 A / c_0^3`, `SA-14`).
+    BluffBody {
+        /// Local resolved flow speed `|U|`, `m/s` (`0 ..= 200`).
+        #[schemars(range(min = 0.0, max = 200.0), extend("x-unit" = "m/s"))]
+        flow_speed_m_s: f64,
+        /// Characteristic obstacle width `D`, metres (`1e-3 ..= 100.0`).
+        #[schemars(range(min = 1.0e-3, max = 100.0), extend("x-unit" = "m"))]
+        characteristic_width_m: f64,
+        /// Frontal projected area `A`, `m^2` (`0 ..= 1e5`).
+        #[schemars(range(min = 0.0, max = 1.0e5), extend("x-unit" = "m^2"))]
+        frontal_area_m2: f64,
+        /// Peak wake Strouhal number `St` (`0.05 ..= 0.50`).
+        #[serde(default = "default_strouhal")]
+        #[schemars(range(min = 0.05, max = 0.50), extend("x-unit" = "1"))]
+        strouhal: f64,
+        /// Deterministic keyed seed (`0 ..= 2^53`).
+        #[serde(default)]
+        #[schemars(range(max = 9_007_199_254_740_992u64), extend("x-unit" = "1"))]
+        seed: u64,
+    },
+    /// Fan or vent using ASHRAE specific sound power + BPF harmonic tone (`SA-14`).
+    Fan {
+        /// ASHRAE fan / vent aerodynamic family.
+        #[serde(default)]
+        fan_type: FanTypeSpec,
+        /// Volumetric air flow rate `Q`, `m^3/s` (`0 ..= 1e5`).
+        #[schemars(range(min = 0.0, max = 1.0e5), extend("x-unit" = "m^3/s"))]
+        flow_rate_m3_s: f64,
+        /// Static / total pressure rise `dP`, `Pa` (`0 ..= 1e6`).
+        #[schemars(range(min = 0.0, max = 1.0e6), extend("x-unit" = "Pa"))]
+        pressure_rise_pa: f64,
+        /// Rotational speed `N`, rpm (`0 ..= 60 000`).
+        #[schemars(range(min = 0.0, max = 60_000.0), extend("x-unit" = "rpm"))]
+        rpm: f64,
+        /// Impeller blade count `B` (`0 ..= 64`).
+        #[schemars(range(min = 0, max = 64), extend("x-unit" = "1"))]
+        blades: u8,
+        /// Whether this is a passive grille/vent rather than a rotating impeller.
+        #[serde(default)]
+        is_passive_vent: bool,
+        /// Calibration offset `Delta K_W`, `dB` (`-60 ..= 60`).
+        #[serde(default)]
+        #[schemars(range(min = -60.0, max = 60.0), extend("x-unit" = "dB"))]
+        specific_power_offset_db: f64,
+        /// Deterministic keyed seed (`0 ..= 2^53`).
+        #[serde(default)]
+        #[schemars(range(max = 9_007_199_254_740_992u64), extend("x-unit" = "1"))]
+        seed: u64,
+    },
+    /// Proudman subgrid isotropic turbulence noise (`P_A = alpha_eps * rho_0 * eps * M_t^5`, `SA-14`).
+    Proudman {
+        /// RMS turbulent velocity fluctuation `u'`, `m/s` (`0 ..= 200`).
+        #[schemars(range(min = 0.0, max = 200.0), extend("x-unit" = "m/s"))]
+        turbulent_velocity_m_s: f64,
+        /// Integral / subgrid length scale `L`, metres (`1e-5 ..= 1e4`).
+        #[schemars(range(min = 1.0e-5, max = 1.0e4), extend("x-unit" = "m"))]
+        length_scale_m: f64,
+        /// Turbulent fluid volume `V`, `m^3` (`0 ..= 1e12`).
+        #[schemars(range(min = 0.0, max = 1.0e12), extend("x-unit" = "m^3"))]
+        volume_m3: f64,
+        /// Proudman constant `alpha_eps` (`0 ..= 100`, default `0.1`).
+        #[serde(default = "default_alpha_epsilon")]
+        #[schemars(range(min = 0.0, max = 100.0), extend("x-unit" = "1"))]
+        alpha_epsilon: f64,
+        /// Deterministic keyed seed (`0 ..= 2^53`).
+        #[serde(default)]
+        #[schemars(range(max = 9_007_199_254_740_992u64), extend("x-unit" = "1"))]
+        seed: u64,
+    },
+}
+
+const fn z_axis_f64() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+const fn default_strouhal() -> f64 {
+    0.20
+}
+
+const fn default_cl_rms() -> f64 {
+    0.40
+}
+
+const fn default_alpha_epsilon() -> f64 {
+    0.1
 }
 
 const fn yes() -> bool {
@@ -503,6 +643,115 @@ impl SoundEmitterSpec {
                 if *start_sample < -MAX_EMITTER_SAMPLE_INDEX || *start_sample > MAX_EMITTER_SAMPLE_INDEX {
                     return Err(SpecError(format!(
                         "{path}.kind.Sample.start_sample: {start_sample} must be within ±{MAX_EMITTER_SAMPLE_INDEX}"
+                    )));
+                }
+            }
+            SoundEmitterKind::Aeolian {
+                diameter_m,
+                span_m,
+                flow_velocity_m_s,
+                axis,
+                strouhal,
+                lift_rms_coeff,
+            } => {
+                within(&format!("{path}.kind.Aeolian.diameter_m"), *diameter_m, (1.0e-4, 100.0))?;
+                within(&format!("{path}.kind.Aeolian.span_m"), *span_m, (0.0, 1.0e4))?;
+                finite(&format!("{path}.kind.Aeolian.flow_velocity_m_s"), flow_velocity_m_s)?;
+                let speed = (flow_velocity_m_s[0] * flow_velocity_m_s[0]
+                    + flow_velocity_m_s[1] * flow_velocity_m_s[1]
+                    + flow_velocity_m_s[2] * flow_velocity_m_s[2])
+                    .sqrt();
+                if speed > MAX_EMITTER_SPEED_M_S {
+                    return Err(SpecError(format!(
+                        "{path}.kind.Aeolian.flow_velocity_m_s: speed {speed} exceeds {MAX_EMITTER_SPEED_M_S}"
+                    )));
+                }
+                finite(&format!("{path}.kind.Aeolian.axis"), axis)?;
+                within(&format!("{path}.kind.Aeolian.strouhal"), *strouhal, (0.05, 0.50))?;
+                within(&format!("{path}.kind.Aeolian.lift_rms_coeff"), *lift_rms_coeff, (0.01, 2.0))?;
+            }
+            SoundEmitterKind::Foliage { wind_speed_m_s, leaf_area_m2, seed } => {
+                within(
+                    &format!("{path}.kind.Foliage.wind_speed_m_s"),
+                    *wind_speed_m_s,
+                    (0.0, MAX_EMITTER_SPEED_M_S),
+                )?;
+                within(&format!("{path}.kind.Foliage.leaf_area_m2"), *leaf_area_m2, (0.0, 1.0e6))?;
+                if *seed > MAX_EMITTER_SEED {
+                    return Err(SpecError(format!(
+                        "{path}.kind.Foliage.seed: {seed} exceeds {MAX_EMITTER_SEED}"
+                    )));
+                }
+            }
+            SoundEmitterKind::BluffBody {
+                flow_speed_m_s,
+                characteristic_width_m,
+                frontal_area_m2,
+                strouhal,
+                seed,
+            } => {
+                within(
+                    &format!("{path}.kind.BluffBody.flow_speed_m_s"),
+                    *flow_speed_m_s,
+                    (0.0, MAX_EMITTER_SPEED_M_S),
+                )?;
+                within(
+                    &format!("{path}.kind.BluffBody.characteristic_width_m"),
+                    *characteristic_width_m,
+                    (1.0e-3, 100.0),
+                )?;
+                within(&format!("{path}.kind.BluffBody.frontal_area_m2"), *frontal_area_m2, (0.0, 1.0e5))?;
+                within(&format!("{path}.kind.BluffBody.strouhal"), *strouhal, (0.05, 0.50))?;
+                if *seed > MAX_EMITTER_SEED {
+                    return Err(SpecError(format!(
+                        "{path}.kind.BluffBody.seed: {seed} exceeds {MAX_EMITTER_SEED}"
+                    )));
+                }
+            }
+            SoundEmitterKind::Fan {
+                flow_rate_m3_s,
+                pressure_rise_pa,
+                rpm,
+                blades,
+                specific_power_offset_db,
+                seed,
+                ..
+            } => {
+                within(&format!("{path}.kind.Fan.flow_rate_m3_s"), *flow_rate_m3_s, (0.0, 1.0e5))?;
+                within(&format!("{path}.kind.Fan.pressure_rise_pa"), *pressure_rise_pa, (0.0, 1.0e6))?;
+                within(&format!("{path}.kind.Fan.rpm"), *rpm, (0.0, 60_000.0))?;
+                if *blades > 64 {
+                    return Err(SpecError(format!("{path}.kind.Fan.blades: {blades} must be at most 64")));
+                }
+                within(
+                    &format!("{path}.kind.Fan.specific_power_offset_db"),
+                    *specific_power_offset_db,
+                    (-60.0, 60.0),
+                )?;
+                if *seed > MAX_EMITTER_SEED {
+                    return Err(SpecError(format!(
+                        "{path}.kind.Fan.seed: {seed} exceeds {MAX_EMITTER_SEED}"
+                    )));
+                }
+            }
+            SoundEmitterKind::Proudman {
+                turbulent_velocity_m_s,
+                length_scale_m,
+                volume_m3,
+                alpha_epsilon,
+                seed,
+            } => {
+                within(
+                    &format!("{path}.kind.Proudman.turbulent_velocity_m_s"),
+                    *turbulent_velocity_m_s,
+                    (0.0, MAX_EMITTER_SPEED_M_S),
+                )?;
+                within(&format!("{path}.kind.Proudman.length_scale_m"), *length_scale_m, (1.0e-5, 1.0e4))?;
+                within(&format!("{path}.kind.Proudman.volume_m3"), *volume_m3, (0.0, 1.0e12))?;
+                within(&format!("{path}.kind.Proudman.alpha_epsilon"), *alpha_epsilon, (0.0, 100.0))?;
+                if *seed > MAX_EMITTER_SEED {
+                    return Err(SpecError(format!(
+                        "{path}.kind.Proudman.seed: {seed} exceeds {MAX_EMITTER_SEED}"
                     )));
                 }
             }
@@ -862,5 +1111,110 @@ mod tests {
         let mut bad_infra = scene;
         bad_infra.emitters[0].infra_power_w = Some([-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(bad_infra.validate().unwrap_err().0.contains("emitters[0].infra_power_w[0]"));
+    }
+
+    #[test]
+    fn aeroacoustic_emitters_ron_round_trip_and_validate() {
+        let mut scene = SceneSpec::room();
+        scene.emitters = vec![
+            SoundEmitterSpec {
+                label: "wire".into(),
+                placement: EmitterPlacement::World { position: [1.0, 0.0, 2.0] },
+                kind: SoundEmitterKind::Aeolian {
+                    diameter_m: 0.004,
+                    span_m: 1.5,
+                    flow_velocity_m_s: [8.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    strouhal: 0.20,
+                    lift_rms_coeff: 0.40,
+                },
+                power_w: 0.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "foliage".into(),
+                placement: EmitterPlacement::World { position: [2.0, 1.0, 3.0] },
+                kind: SoundEmitterKind::Foliage { wind_speed_m_s: 7.0, leaf_area_m2: 15.0, seed: 3 },
+                power_w: 0.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "bluff".into(),
+                placement: EmitterPlacement::World { position: [-1.0, 2.0, 1.0] },
+                kind: SoundEmitterKind::BluffBody {
+                    flow_speed_m_s: 12.0,
+                    characteristic_width_m: 0.25,
+                    frontal_area_m2: 0.5,
+                    strouhal: 0.20,
+                    seed: 4,
+                },
+                power_w: 0.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "duct-fan".into(),
+                placement: EmitterPlacement::World { position: [0.0, 3.0, 2.5] },
+                kind: SoundEmitterKind::Fan {
+                    fan_type: FanTypeSpec::VaneAxial,
+                    flow_rate_m3_s: 1.2,
+                    pressure_rise_pa: 300.0,
+                    rpm: 1_800.0,
+                    blades: 7,
+                    is_passive_vent: false,
+                    specific_power_offset_db: 0.0,
+                    seed: 5,
+                },
+                power_w: 0.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "turb".into(),
+                placement: EmitterPlacement::World { position: [3.0, 2.0, 2.0] },
+                kind: SoundEmitterKind::Proudman {
+                    turbulent_velocity_m_s: 1.2,
+                    length_scale_m: 0.5,
+                    volume_m3: 800.0,
+                    alpha_epsilon: 0.1,
+                    seed: 6,
+                },
+                power_w: 0.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+        ];
+        assert_eq!(scene.validate(), Ok(()));
+        let ron = scene.to_ron();
+        assert_eq!(SceneSpec::from_ron(&ron).unwrap(), scene);
+
+        let mut bad_diam = scene.clone();
+        if let SoundEmitterKind::Aeolian { diameter_m, .. } = &mut bad_diam.emitters[0].kind {
+            *diameter_m = 0.0;
+        }
+        assert!(bad_diam.validate().unwrap_err().0.contains("diameter_m"));
+
+        let mut bad_fan = scene;
+        if let SoundEmitterKind::Fan { flow_rate_m3_s, .. } = &mut bad_fan.emitters[3].kind {
+            *flow_rate_m3_s = -1.0;
+        }
+        assert!(bad_fan.validate().unwrap_err().0.contains("flow_rate_m3_s"));
     }
 }

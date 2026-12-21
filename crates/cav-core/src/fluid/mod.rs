@@ -1094,11 +1094,10 @@ impl<T: FluidScalar> MacGrid<T> {
         if den > 0.0 { num / den } else { 0.0 }
     }
 
-    /// Trilinearly interpolates cell-centred temperature anomaly `theta = T - T_0` (K) at world
-    /// position `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
+    /// Trilinearly interpolates a cell-centred scalar field (`theta` or `p`) at world position
+    /// `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
     /// surrounding corner is fluid.
-    #[must_use]
-    pub fn sample_theta_trilinear(&self, pos: Vec3) -> f64 {
+    fn sample_cell_scalar_trilinear(&self, field: &[T], pos: Vec3) -> f64 {
         if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
             return 0.0;
         }
@@ -1124,7 +1123,7 @@ impl<T: FluidScalar> MacGrid<T> {
                     if self.mask.solid[idx] == 0 {
                         let w = wx[ix] * wy[jy] * wz[kz];
                         if w > 0.0 {
-                            sum += w * self.theta[idx].to_f64();
+                            sum += w * field[idx].to_f64();
                             weight += w;
                         }
                     }
@@ -1132,6 +1131,22 @@ impl<T: FluidScalar> MacGrid<T> {
             }
         }
         if weight > 0.0 { sum / weight } else { 0.0 }
+    }
+
+    /// Trilinearly interpolates cell-centred temperature anomaly `theta = T - T_0` (K) at world
+    /// position `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
+    /// surrounding corner is fluid.
+    #[must_use]
+    pub fn sample_theta_trilinear(&self, pos: Vec3) -> f64 {
+        self.sample_cell_scalar_trilinear(&self.theta, pos)
+    }
+
+    /// Trilinearly interpolates cell-centred kinematic pressure perturbation `p' / rho_0` (`m^2/s^2`)
+    /// at world position `pos`, clamping to the fluid grid domain and excluding solid cells when at
+    /// least one surrounding corner is fluid.
+    #[must_use]
+    pub fn sample_pressure_trilinear(&self, pos: Vec3) -> f64 {
+        self.sample_cell_scalar_trilinear(&self.p, pos)
     }
 
     /// Trilinearly interpolates the staggered MAC face velocities `(u, v, w)` (`m/s`) at world

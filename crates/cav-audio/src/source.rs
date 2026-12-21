@@ -188,6 +188,17 @@ pub enum Generator {
         /// Deterministic scene/source seed.
         seed: u64,
     },
+    /// Composite tonal harmonic bank plus 8-octave-band-shaped broadband noise (used by fans &
+    /// vents combining ASHRAE broadband specific sound power with blade-passing frequency tones,
+    /// `SA-14`, `SA-15a`).
+    TonePlusBandNoise {
+        /// Harmonic or tonal partials sharing `total_ear_power_watts - sum(noise_power_watts)`.
+        partials: Vec<TonePartial>,
+        /// Broadband noise share per octave band (`63 Hz … 8 kHz`), watts.
+        noise_power_watts: [f64; EAR_BANDS],
+        /// Deterministic scene/source seed for the broadband noise table.
+        seed: u64,
+    },
     /// In-memory sample table (for CC0 sample hooks or pre-synthesised grains), normalised to
     /// mean-square power `total_ear_power_watts` over its active samples.
     Sample {
@@ -242,6 +253,13 @@ impl SoundSource {
                 return Err(AudioError::InvalidBandPower { band, watts });
             }
         }
+        if let Generator::TonePlusBandNoise { noise_power_watts, .. } = &generator {
+            for (band, &watts) in noise_power_watts.iter().enumerate() {
+                if !(watts.is_finite() && watts >= 0.0) {
+                    return Err(AudioError::InvalidBandPower { band, watts });
+                }
+            }
+        }
         let sample_rms_norm = match &generator {
             Generator::Sample { samples, .. } => {
                 if samples.len() > MAX_SAMPLE_TABLE_LEN {
@@ -264,7 +282,10 @@ impl SoundSource {
             _ => 1.0,
         };
         let band_noise_table = match &generator {
-            Generator::BandNoise { seed } => build_band_noise_table(id, &ear_power_watts, *seed),
+            Generator::BandNoise { seed } => build_band_noise_table(id, &ear_power_watts, *seed, &[]),
+            Generator::TonePlusBandNoise { partials, noise_power_watts, seed } => {
+                build_band_noise_table(id, noise_power_watts, *seed, partials)
+            }
             _ => Vec::new(),
         };
         Ok(Self {
@@ -704,27 +725,7 @@ impl SoundSource {
                 let phase = *phase_turns + sample_phase_turns(*frequency_hz, sample_index, sample_rate_hz);
                 (2.0 * w).sqrt() * cav_core::trig::sin_turns(phase)
             }
-            Generator::MultiTone { partials } => {
-                let mut weight_sum = 0.0;
-                for p in partials {
-                    if p.weight > 0.0 && p.weight.is_finite() {
-                        weight_sum += p.weight;
-                    }
-                }
-                if weight_sum <= 0.0 {
-                    return 0.0;
-                }
-                let mut out = 0.0;
-                for p in partials {
-                    if p.weight > 0.0 && p.weight.is_finite() {
-                        let p_watts = w * (p.weight / weight_sum);
-                        let phase =
-                            p.phase_turns + sample_phase_turns(p.frequency_hz, sample_index, sample_rate_hz);
-                        out += (2.0 * p_watts).sqrt() * cav_core::trig::sin_turns(phase);
-                    }
-                }
-                out
-            }
+            Generator::MultiTone { partials } => eval_multi_tone(partials, w, sample_index, sample_rate_hz),
             Generator::WhiteNoise { seed } => {
                 let word = keyed(*seed, AUDIO_NOISE_STREAM, self.id.0, sample_index as u64);
                 let unit = ((word >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
@@ -732,15 +733,16 @@ impl SoundSource {
                 (3.0 * w).sqrt() * signed
             }
             Generator::BandNoise { .. } => {
-                if self.band_noise_table.is_empty() {
-                    return 0.0;
+                eval_band_noise_table(&self.band_noise_table, sample_index, sample_rate_hz)
+            }
+            Generator::TonePlusBandNoise { partials, noise_power_watts, .. } => {
+                let mut noise_total = 0.0;
+                for &nw in noise_power_watts {
+                    noise_total += nw;
                 }
-                if sample_rate_hz == SAMPLE_RATE_HZ {
-                    let idx = sample_index.rem_euclid(self.band_noise_table.len() as i64) as usize;
-                    self.band_noise_table[idx]
-                } else {
-                    sample_periodic_cubic(&self.band_noise_table, sample_index, sample_rate_hz)
-                }
+                let tonal_w = if w > noise_total { w - noise_total } else { 0.0 };
+                eval_band_noise_table(&self.band_noise_table, sample_index, sample_rate_hz)
+                    + eval_multi_tone(partials, tonal_w, sample_index, sample_rate_hz)
             }
             Generator::Sample { samples, start_sample, looping } => {
                 if samples.is_empty() || self.sample_rms_norm == 0.0 {
@@ -784,6 +786,49 @@ impl SoundSource {
     }
 }
 
+/// Evaluates a bank of orthogonal sinusoidal partials normalised to `total_watts`.
+fn eval_multi_tone(
+    partials: &[TonePartial],
+    total_watts: f64,
+    sample_index: i64,
+    sample_rate_hz: u32,
+) -> f64 {
+    if total_watts <= 0.0 || partials.is_empty() {
+        return 0.0;
+    }
+    let mut weight_sum = 0.0;
+    for p in partials {
+        if p.weight > 0.0 && p.weight.is_finite() {
+            weight_sum += p.weight;
+        }
+    }
+    if weight_sum <= 0.0 {
+        return 0.0;
+    }
+    let mut out = 0.0;
+    for p in partials {
+        if p.weight > 0.0 && p.weight.is_finite() {
+            let p_watts = total_watts * (p.weight / weight_sum);
+            let phase = p.phase_turns + sample_phase_turns(p.frequency_hz, sample_index, sample_rate_hz);
+            out += (2.0 * p_watts).sqrt() * cav_core::trig::sin_turns(phase);
+        }
+    }
+    out
+}
+
+/// Evaluates a `48 000 Hz` periodic band-noise wavetable at `sample_index`.
+fn eval_band_noise_table(table: &[f64], sample_index: i64, sample_rate_hz: u32) -> f64 {
+    if table.is_empty() {
+        return 0.0;
+    }
+    if sample_rate_hz == SAMPLE_RATE_HZ {
+        let idx = sample_index.rem_euclid(table.len() as i64) as usize;
+        table[idx]
+    } else {
+        sample_periodic_cubic(table, sample_index, sample_rate_hz)
+    }
+}
+
 /// Evaluates a periodic `48 000 Hz` wavetable at arbitrary `sample_rate_hz` using 4-point cubic
 /// Lagrange interpolation and `+ - * /` only.
 #[inline]
@@ -810,8 +855,15 @@ fn sample_periodic_cubic(table: &[f64], sample_index: i64, sample_rate_hz: u32) 
 }
 
 /// Synthesises a deterministic `BAND_NOISE_TABLE_LEN`-sample `48 000 Hz` periodic wavetable whose
-/// Parseval octave-band powers equal `ear_power_watts` across all `8` audible bands (`63 Hz … 8 kHz`).
-fn build_band_noise_table(id: SourceId, ear_power_watts: &[f64; EAR_BANDS], seed: u64) -> Vec<f64> {
+/// Parseval octave-band powers equal `ear_power_watts` across all `8` audible bands (`63 Hz … 8 kHz`),
+/// optionally notching `±2` FFT bins around `notch_partials` so combined tone+noise spectra have
+/// minimal cross-term leakage under Hann-windowed `SA-15a` analysis.
+fn build_band_noise_table(
+    id: SourceId,
+    ear_power_watts: &[f64; EAR_BANDS],
+    seed: u64,
+    notch_partials: &[TonePartial],
+) -> Vec<f64> {
     let mut total = 0.0;
     for &w in ear_power_watts {
         total += w;
@@ -843,8 +895,29 @@ fn build_band_noise_table(id: SourceId, ear_power_watts: &[f64; EAR_BANDS], seed
         let Some(k0) = k_start else {
             continue;
         };
+        let is_notched = |k: usize| -> bool {
+            for p in notch_partials {
+                if p.weight > 0.0 && p.frequency_hz > 0.0 && p.frequency_hz.is_finite() {
+                    let kp = ((p.frequency_hz / df) + 0.5) as usize;
+                    if k.abs_diff(kp) <= 2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mut active_bins = 0usize;
+        for k in k0..=k_end {
+            if !is_notched(k) {
+                active_bins += 1;
+            }
+        }
+        let apply_notch = active_bins >= 2;
         let mut raw_sum_sq = 0.0;
         for (k, slot) in spectrum.iter_mut().enumerate().take(k_end + 1).skip(k0) {
+            if apply_notch && is_notched(k) {
+                continue;
+            }
             let word_phase = keyed(seed, BAND_NOISE_STREAM, (id.0 << 8) | (band as u64), k as u64);
             let word_amp =
                 keyed(seed ^ 0x9E37_79B9_7F4A_7C15, BAND_NOISE_STREAM, (id.0 << 8) | (band as u64), k as u64);

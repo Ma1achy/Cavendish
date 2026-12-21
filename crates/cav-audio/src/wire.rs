@@ -925,6 +925,25 @@ fn encode_source(out: &mut Vec<u8>, src: &SoundSource) -> Result<(), AudioError>
             out.push(6);
             push_u64(out, *seed);
         }
+        Generator::TonePlusBandNoise { partials, noise_power_watts, seed } => {
+            if partials.len() > MAX_WIRE_PARTIALS {
+                return Err(AudioError::InvalidAirMedium {
+                    field: "multi_tone_partials",
+                    value: partials.len() as f64,
+                });
+            }
+            out.push(7);
+            push_u32(out, partials.len() as u32);
+            for p in partials {
+                push_f64(out, p.frequency_hz);
+                push_f64(out, p.phase_turns);
+                push_f64(out, p.weight);
+            }
+            for &nw in noise_power_watts {
+                push_f64(out, nw);
+            }
+            push_u64(out, *seed);
+        }
         Generator::Sample { samples, start_sample, looping } => {
             if samples.len() > MAX_SAMPLE_TABLE_LEN {
                 return Err(AudioError::SampleTableTooLong {
@@ -992,6 +1011,26 @@ fn decode_source(r: &mut Reader<'_>) -> Result<SoundSource, AudioError> {
         }
         4 => Generator::WhiteNoise { seed: r.read_u64()? },
         6 => Generator::BandNoise { seed: r.read_u64()? },
+        7 => {
+            let len = r.read_u32()? as usize;
+            if len > MAX_WIRE_PARTIALS {
+                return Err(AudioError::InvalidAirMedium { field: "multi_tone_partials", value: len as f64 });
+            }
+            let mut partials = Vec::with_capacity(len);
+            for _ in 0..len {
+                partials.push(TonePartial {
+                    frequency_hz: r.read_f64()?,
+                    phase_turns: r.read_f64()?,
+                    weight: r.read_f64()?,
+                });
+            }
+            let mut noise_power_watts = [0.0; EAR_BANDS];
+            for dst in &mut noise_power_watts {
+                *dst = r.read_f64()?;
+            }
+            let seed = r.read_u64()?;
+            Generator::TonePlusBandNoise { partials, noise_power_watts, seed }
+        }
         5 => {
             let start_sample = r.read_i64()?;
             let looping = r.read_bool()?;
