@@ -223,6 +223,15 @@ impl std::fmt::Debug for Drawer {
     }
 }
 
+/// Staggered MAC fluid grid attached to [`Engine`] for viewer visualisation (`TASK-S8-06`).
+#[derive(Clone, Debug)]
+pub enum EngineFluidGrid {
+    /// Double-precision solver grid.
+    Grid64(std::sync::Arc<cav_core::fluid::FluidGridF64>),
+    /// Single-precision solver grid.
+    Grid32(std::sync::Arc<cav_core::fluid::FluidGridF32>),
+}
+
 /// How many frequencies a spectral window is answered at.
 pub const WINDOW_POINTS: usize = 1201;
 
@@ -319,6 +328,9 @@ pub struct Engine {
     rules: Option<Box<Rules>>,
     /// Whether edits and loads schedule background gravity forward/octree work.
     forward_enabled: bool,
+    /// Optional fluid grid attached for viewer slices, volumes, and streamlines (`TASK-S8-06`).
+    fluid_grid: Option<(u64, EngineFluidGrid)>,
+    fluid_rev: u64,
 }
 
 /// A scene with rules, resolved (TASK-S6-14): what the read, the drawing and the bundle see.
@@ -430,7 +442,33 @@ impl Engine {
             loads: 0,
             rules: None,
             forward_enabled: true,
+            fluid_grid: None,
+            fluid_rev: 0,
         }
+    }
+
+    /// Attaches a double-precision fluid grid for viewer slice, volume, and streamline rendering (`TASK-S8-06`).
+    pub fn set_fluid_grid_f64(&mut self, grid: std::sync::Arc<cav_core::fluid::FluidGridF64>) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_grid = Some((self.fluid_rev, EngineFluidGrid::Grid64(grid)));
+    }
+
+    /// Attaches a single-precision fluid grid for viewer slice, volume, and streamline rendering (`TASK-S8-06`).
+    pub fn set_fluid_grid_f32(&mut self, grid: std::sync::Arc<cav_core::fluid::FluidGridF32>) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_grid = Some((self.fluid_rev, EngineFluidGrid::Grid32(grid)));
+    }
+
+    /// Detaches any fluid grid from the engine (`0 B` fluid-vis GPU textures).
+    pub fn clear_fluid_grid(&mut self) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1);
+        self.fluid_grid = None;
+    }
+
+    /// Attached fluid grid and its monotonic revision (`None` when none attached).
+    #[must_use]
+    pub fn fluid_grid(&self) -> Option<(u64, &EngineFluidGrid)> {
+        self.fluid_grid.as_ref().map(|(rev, g)| (*rev, g))
     }
 
     /// Keeps the bytes of a file dropped on the window under `name` (its file name), for
@@ -1725,6 +1763,7 @@ impl Engine {
             }
             ViewCommand::Colour { pane, colour } => self.views[pane].colour = colour,
             ViewCommand::Overlay { pane, overlay } => self.views[pane].overlay = overlay,
+            ViewCommand::FluidVis { pane, fluid } => self.views[pane].overlay.fluid = fluid,
             ViewCommand::Section { pane, section } => self.views[pane].section = section,
             ViewCommand::Draw { pane, draw } => self.views[pane].body_draw = draw,
             ViewCommand::LodView { pane, ref view } => self.views[pane].lod_view = view.clone(),

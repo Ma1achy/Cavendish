@@ -59,6 +59,12 @@ pub trait PaneSurface {
     fn set_audio_overlay(&mut self, _overlay: Option<cav_sim::AudioOverlayFrame>) -> bool {
         false
     }
+
+    /// Installs (or clears) the engine's fluid grid for viewer slice/volume/streamline rendering
+    /// (`TASK-S8-06`), returning `true` when cached pane textures must be redrawn.
+    fn set_fluid_vis(&mut self, _rev: u64, _source: Option<cav_render::fluid_vis::FluidVisSource>) -> bool {
+        false
+    }
 }
 
 /// Logical window width threshold (points) at or below which a viewport is treated as a phone
@@ -114,6 +120,7 @@ pub struct GpuPanes {
     /// Why each pane's last draw failed, if it did.
     problems: [Option<String>; cav_engine::MAX_PANES],
     last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
+    last_fluid_rev: Option<u64>,
 }
 
 impl GpuPanes {
@@ -134,6 +141,7 @@ impl GpuPanes {
             complete: false,
             problems: [const { None }; cav_engine::MAX_PANES],
             last_audio_overlay: None,
+            last_fluid_rev: None,
         }
     }
 
@@ -229,6 +237,19 @@ impl PaneSurface for GpuPanes {
         }
         self.last_audio_overlay = overlay.clone();
         self.renderer.set_audio_overlay(overlay);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.generation = slot.generation.wrapping_sub(1);
+        }
+        true
+    }
+
+    fn set_fluid_vis(&mut self, rev: u64, source: Option<cav_render::fluid_vis::FluidVisSource>) -> bool {
+        let key = source.as_ref().map(|_| rev);
+        if self.last_fluid_rev == key {
+            return false;
+        }
+        self.last_fluid_rev = key;
+        self.renderer.set_fluid_vis(source);
         for slot in self.slots.iter_mut().flatten() {
             slot.generation = slot.generation.wrapping_sub(1);
         }

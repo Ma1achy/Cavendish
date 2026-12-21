@@ -463,6 +463,13 @@ pub enum ViewCommand {
         /// The overlays.
         overlay: cav_sim::voxel_view::Overlay,
     },
+    /// Configure fluid slices, volumetric rendering, and 3D streamlines in a pane (`TASK-S8-06`).
+    FluidVis {
+        /// The pane, from 0.
+        pane: usize,
+        /// Updated fluid visualisation specification.
+        fluid: cav_sim::fluid_vis::FluidVisSpec,
+    },
     /// A section plane through the pane's voxel bodies, or none.
     Section {
         /// The pane, from 0.
@@ -538,6 +545,7 @@ impl ViewCommand {
             | Self::Home { pane }
             | Self::Colour { pane, .. }
             | Self::Overlay { pane, .. }
+            | Self::FluidVis { pane, .. }
             | Self::Section { pane, .. }
             | Self::Draw { pane, .. }
             | Self::LodView { pane, .. }
