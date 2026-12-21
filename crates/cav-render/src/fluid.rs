@@ -14,7 +14,7 @@
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use cav_core::fluid::{AdvectionScheme, FluidDims, FluidGridF32, FluidParams, PressureSolver};
+use cav_core::fluid::{AdvectionScheme, FluidDims, FluidError, FluidGridF32, FluidParams, PressureSolver};
 use cav_gpu::Gpu;
 
 use crate::gpu_time::FrameTiming;
@@ -60,6 +60,12 @@ impl Default for FluidUniformSlot {
 
 const _: () = assert!(size_of::<FluidUniform>() == 80);
 const _: () = assert!(size_of::<FluidUniformSlot>() == SLOT_BYTES);
+
+#[derive(Clone, Copy)]
+enum GpuPressureMode {
+    Multigrid { v_cycles: usize, pre_smooth: usize, post_smooth: usize, coarsest_smooth: usize, omega: f32 },
+    RbSor { iterations: usize, omega: f32 },
+}
 
 struct LevelBuffers {
     nx: u32,
@@ -125,8 +131,25 @@ pub struct FluidGpu {
 impl FluidGpu {
     /// Allocates GPU buffers and pipelines mirroring `grid`'s dimensions, solid mask, and initial
     /// state.
-    #[must_use]
-    pub fn new(gpu: &Gpu, grid: &FluidGridF32) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if `grid.params` are invalid, `grid.mask.vol_frac` contains
+    /// fractional cut-cell values (scheduled for `TASK-S8-02`), or any storage buffer exceeds the
+    /// device's `max_storage_buffer_binding_size`.
+    pub fn new(gpu: &Gpu, grid: &FluidGridF32) -> Result<Self, FluidError> {
+        grid.params.validate()?;
+        if grid.mask.vol_frac.iter().any(|&vf| vf != 0.0 && vf != 1.0) {
+            return Err(FluidError::MaskMismatch(
+                "FluidGpu requires binary 0/1 vol_frac; fractional cut cells land in TASK-S8-02".into(),
+            ));
+        }
+        let max_storage = gpu.device.limits().max_storage_buffer_binding_size;
+        let faces0_bytes = ((grid.dims.nx + 1) * (grid.dims.ny + 1) * (grid.dims.nz + 1) * 16) as u64;
+        if faces0_bytes > max_storage {
+            return Err(FluidError::InvalidDims(format!(
+                "fluid faces buffer ({faces0_bytes} B) exceeds device max_storage_buffer_binding_size ({max_storage} B)"
+            )));
+        }
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid compute"),
@@ -460,7 +483,7 @@ impl FluidGpu {
             })
         });
 
-        Self {
+        Ok(Self {
             dims: grid.dims,
             ping: 0,
             skip_projection_control: grid.skip_projection_control,
@@ -492,7 +515,7 @@ impl FluidGpu {
             project_u_groups,
             project_v_groups,
             project_w_groups,
-        }
+        })
     }
 
     /// Total resident GPU buffer bytes allocated and tracked by this [`FluidGpu`].
@@ -518,11 +541,33 @@ impl FluidGpu {
     }
 
     /// Encodes one fluid simulation step of duration `dt` seconds onto `encoder`.
-    pub fn step(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, dt: f32, params: &FluidParams) {
-        self.step_timed(gpu, encoder, dt, params, None);
+    ///
+    /// Note: updates the shared dynamic-offset uniform buffer via `queue.write_buffer`, so callers
+    /// advancing with different `dt` or `params` must submit one step per `CommandEncoder`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if `dt` is non-positive/non-finite, `params` are invalid, `omega`
+    /// is outside `(0, 2)`, or `params.pressure_solver` is an unsupported Krylov variant
+    /// (`Mgpcg`/`Pcg`).
+    pub fn step(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        dt: f32,
+        params: &FluidParams,
+    ) -> Result<(), FluidError> {
+        self.step_timed(gpu, encoder, dt, params, None)
     }
 
     /// Encodes one fluid simulation step with optional [`FrameTiming`] pass timestamps.
+    ///
+    /// Note: updates the shared dynamic-offset uniform buffer via `queue.write_buffer`, so callers
+    /// advancing with different `dt` or `params` must submit one step per `CommandEncoder`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError`] if `dt` is non-positive/non-finite, `params` are invalid, `omega`
+    /// is outside `(0, 2)`, or `params.pressure_solver` is an unsupported Krylov variant
+    /// (`Mgpcg`/`Pcg`).
     pub fn step_timed(
         &mut self,
         gpu: &Gpu,
@@ -530,16 +575,46 @@ impl FluidGpu {
         dt: f32,
         params: &FluidParams,
         mut timing: Option<&mut FrameTiming<'_>>,
-    ) {
-        let (v_cycles, pre_smooth, post_smooth, coarsest_smooth, omega) = match params.pressure_solver {
+    ) -> Result<(), FluidError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
+        params.validate()?;
+        let (mode, omega) = match params.pressure_solver {
             PressureSolver::Multigrid { v_cycles, pre_smooth, post_smooth, coarsest_smooth, omega } => {
-                (v_cycles, pre_smooth, post_smooth, coarsest_smooth, omega as f32)
+                if !omega.is_finite() || omega <= 0.0 || omega >= 2.0 {
+                    return Err(FluidError::InvalidParams(format!(
+                        "Multigrid omega must be in (0, 2), got {omega}"
+                    )));
+                }
+                (
+                    GpuPressureMode::Multigrid {
+                        v_cycles,
+                        pre_smooth,
+                        post_smooth,
+                        coarsest_smooth,
+                        omega: omega as f32,
+                    },
+                    omega as f32,
+                )
             }
-            PressureSolver::RbSor { iterations, omega } => (0, iterations, 0, iterations, omega as f32),
-            PressureSolver::Mgpcg { pre_smooth, post_smooth, coarsest_smooth, .. } => {
-                (8, pre_smooth, post_smooth, coarsest_smooth, 1.0)
+            PressureSolver::RbSor { iterations, omega } => {
+                if !omega.is_finite() || omega <= 0.0 || omega >= 2.0 {
+                    return Err(FluidError::InvalidParams(format!(
+                        "RB-SOR omega must be in (0, 2), got {omega}"
+                    )));
+                }
+                (GpuPressureMode::RbSor { iterations, omega: omega as f32 }, omega as f32)
             }
-            PressureSolver::Pcg { .. } => (8, 2, 2, 24, 1.0),
+            PressureSolver::Mgpcg { .. } | PressureSolver::Pcg { .. } => {
+                return Err(FluidError::InvalidParams(
+                    "FluidGpu supports PressureSolver::Multigrid and PressureSolver::RbSor only; use CPU FluidGridF64/F32 for MGPCG/PCG"
+                        .into(),
+                ));
+            }
+        };
+        let _ = match mode {
+            GpuPressureMode::Multigrid { omega, .. } | GpuPressureMode::RbSor { omega, .. } => omega,
         };
 
         self.populate_uniform_slots(dt, params, omega);
@@ -590,7 +665,7 @@ impl FluidGpu {
         }
 
         if !self.skip_projection_control {
-            // 2. Compute divergence and solve pressure via Multigrid V-cycle (or RB-SOR).
+            // 2. Compute divergence and solve pressure via Multigrid V-cycle or RB-SOR.
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("fluid pressure"),
@@ -604,12 +679,16 @@ impl FluidGpu {
                 pass.set_bind_group(1, &self.divergence_groups[src], &[]);
                 pass.dispatch_workgroups(nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
 
-                if v_cycles == 0 {
-                    // Pure fine-grid RB-SOR mode.
-                    self.dispatch_rb(&mut pass, 0, pre_smooth, false);
-                } else {
-                    for _ in 0..v_cycles {
-                        self.dispatch_v_cycle(&mut pass, 0, pre_smooth, post_smooth, coarsest_smooth);
+                match mode {
+                    GpuPressureMode::RbSor { iterations, .. } => {
+                        self.dispatch_rb(&mut pass, 0, iterations, false);
+                    }
+                    GpuPressureMode::Multigrid {
+                        v_cycles, pre_smooth, post_smooth, coarsest_smooth, ..
+                    } => {
+                        for _ in 0..v_cycles {
+                            self.dispatch_v_cycle(&mut pass, 0, pre_smooth, post_smooth, coarsest_smooth);
+                        }
                     }
                 }
             }
@@ -639,6 +718,7 @@ impl FluidGpu {
         }
 
         self.ping = 1 - src;
+        Ok(())
     }
 
     fn dispatch_rb(&self, pass: &mut wgpu::ComputePass<'_>, level: usize, sweeps: usize, reverse: bool) {
@@ -670,7 +750,9 @@ impl FluidGpu {
     ) {
         let last = self.levels.len() - 1;
         if level == last {
-            self.dispatch_rb(pass, level, coarsest_smooth, false);
+            for s in 0..coarsest_smooth {
+                self.dispatch_rb(pass, level, 1, !s.is_multiple_of(2));
+            }
             return;
         }
         self.dispatch_rb(pass, level, pre_smooth, false);

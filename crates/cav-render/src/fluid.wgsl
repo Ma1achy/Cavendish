@@ -85,7 +85,9 @@ fn tvd_face_value(
         }
         let r = (q_l - q_ll) / dq;
         var phi = 0.0;
-        if (r > 0.0) {
+        if (r > 1.0) {
+            phi = 2.0 / (1.0 + (1.0 / r));
+        } else if (r > 0.0) {
             phi = (2.0 * r) / (1.0 + r);
         }
         return q_l + (0.5 * phi * dq);
@@ -99,7 +101,9 @@ fn tvd_face_value(
     }
     let r = (q_r - q_rr) / dq;
     var phi = 0.0;
-    if (r > 0.0) {
+    if (r > 1.0) {
+        phi = 2.0 / (1.0 + (1.0 / r));
+    } else if (r > 0.0) {
         phi = (2.0 * r) / (1.0 + r);
     }
     return q_r + (0.5 * phi * dq);

@@ -3,7 +3,7 @@
 //! Solves `-(div(a grad p) + lambda * p) = rhs` with homogeneous Neumann boundary conditions on
 //! closed faces (`a = 0`) and `lambda <= 0`.
 
-use super::{FluidDims, FluidError, FluidScalar, PressureSolver, SolidMask};
+use super::{FluidDims, FluidError, FluidScalar, PressureSolver, SolidMask, nan_max};
 
 /// Convergence diagnostics from one pressure solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -146,107 +146,39 @@ impl<T: FluidScalar> MultigridLevel<T> {
     }
 
     fn rb_sweep_own(&mut self, color: usize, omega: T, helmholtz_lambda: f64) {
-        let h_l = self.h;
-        let helm = T::from_f64(-helmholtz_lambda * h_l * h_l);
-        for k in 0..self.nz {
-            for j in 0..self.ny {
-                for i in 0..self.nx {
-                    if ((i + j + k) & 1) != color {
-                        continue;
-                    }
-                    let c = (k * self.ny + j) * self.nx + i;
-                    if self.fluid[c] == 0 {
-                        self.x[c] = T::ZERO;
-                        continue;
-                    }
-                    let ax_l = self.ax[(k * self.ny + j) * (self.nx + 1) + i];
-                    let ax_r = self.ax[(k * self.ny + j) * (self.nx + 1) + (i + 1)];
-                    let ay_l = self.ay[(k * (self.ny + 1) + j) * self.nx + i];
-                    let ay_r = self.ay[(k * (self.ny + 1) + (j + 1)) * self.nx + i];
-                    let az_l = self.az[(k * self.ny + j) * self.nx + i];
-                    let az_r = self.az[((k + 1) * self.ny + j) * self.nx + i];
-
-                    let diag = ax_l.add(ax_r).add(ay_l).add(ay_r).add(az_l).add(az_r).add(helm);
-                    if diag <= T::EPS_DIAG {
-                        continue;
-                    }
-                    let mut sum_nb = T::ZERO;
-                    if i > 0 && ax_l > T::ZERO {
-                        sum_nb = sum_nb.add(ax_l.mul(self.x[(k * self.ny + j) * self.nx + (i - 1)]));
-                    }
-                    if i + 1 < self.nx && ax_r > T::ZERO {
-                        sum_nb = sum_nb.add(ax_r.mul(self.x[(k * self.ny + j) * self.nx + (i + 1)]));
-                    }
-                    if j > 0 && ay_l > T::ZERO {
-                        sum_nb = sum_nb.add(ay_l.mul(self.x[(k * self.ny + (j - 1)) * self.nx + i]));
-                    }
-                    if j + 1 < self.ny && ay_r > T::ZERO {
-                        sum_nb = sum_nb.add(ay_r.mul(self.x[(k * self.ny + (j + 1)) * self.nx + i]));
-                    }
-                    if k > 0 && az_l > T::ZERO {
-                        sum_nb = sum_nb.add(az_l.mul(self.x[((k - 1) * self.ny + j) * self.nx + i]));
-                    }
-                    if k + 1 < self.nz && az_r > T::ZERO {
-                        sum_nb = sum_nb.add(az_r.mul(self.x[((k + 1) * self.ny + j) * self.nx + i]));
-                    }
-                    let gs = self.b[c].add(sum_nb).div(diag);
-                    let xc = self.x[c];
-                    self.x[c] = xc.add(omega.mul(gs.sub(xc)));
-                }
-            }
-        }
+        rb_sweep_arrays(
+            self.nx,
+            self.ny,
+            self.nz,
+            self.h,
+            &self.fluid,
+            &self.ax,
+            &self.ay,
+            &self.az,
+            &mut self.x,
+            &self.b,
+            color,
+            omega,
+            helmholtz_lambda,
+        );
     }
 
     fn rb_sweep(&self, x: &mut [T], b: &[T], color: usize, omega: T, helmholtz_lambda: f64) {
-        let h_l = self.h;
-        let helm = T::from_f64(-helmholtz_lambda * h_l * h_l);
-        for k in 0..self.nz {
-            for j in 0..self.ny {
-                for i in 0..self.nx {
-                    if ((i + j + k) & 1) != color {
-                        continue;
-                    }
-                    let c = self.cidx(i, j, k);
-                    if self.fluid[c] == 0 {
-                        x[c] = T::ZERO;
-                        continue;
-                    }
-                    let ax_l = self.ax[self.uidx(i, j, k)];
-                    let ax_r = self.ax[self.uidx(i + 1, j, k)];
-                    let ay_l = self.ay[self.vidx(i, j, k)];
-                    let ay_r = self.ay[self.vidx(i, j + 1, k)];
-                    let az_l = self.az[self.widx(i, j, k)];
-                    let az_r = self.az[self.widx(i, j, k + 1)];
-
-                    let diag = ax_l.add(ax_r).add(ay_l).add(ay_r).add(az_l).add(az_r).add(helm);
-                    if diag <= T::EPS_DIAG {
-                        continue;
-                    }
-                    let mut sum_nb = T::ZERO;
-                    if i > 0 && ax_l > T::ZERO {
-                        sum_nb = sum_nb.add(ax_l.mul(x[self.cidx(i - 1, j, k)]));
-                    }
-                    if i + 1 < self.nx && ax_r > T::ZERO {
-                        sum_nb = sum_nb.add(ax_r.mul(x[self.cidx(i + 1, j, k)]));
-                    }
-                    if j > 0 && ay_l > T::ZERO {
-                        sum_nb = sum_nb.add(ay_l.mul(x[self.cidx(i, j - 1, k)]));
-                    }
-                    if j + 1 < self.ny && ay_r > T::ZERO {
-                        sum_nb = sum_nb.add(ay_r.mul(x[self.cidx(i, j + 1, k)]));
-                    }
-                    if k > 0 && az_l > T::ZERO {
-                        sum_nb = sum_nb.add(az_l.mul(x[self.cidx(i, j, k - 1)]));
-                    }
-                    if k + 1 < self.nz && az_r > T::ZERO {
-                        sum_nb = sum_nb.add(az_r.mul(x[self.cidx(i, j, k + 1)]));
-                    }
-                    let gs = b[c].add(sum_nb).div(diag);
-                    let xc = x[c];
-                    x[c] = xc.add(omega.mul(gs.sub(xc)));
-                }
-            }
-        }
+        rb_sweep_arrays(
+            self.nx,
+            self.ny,
+            self.nz,
+            self.h,
+            &self.fluid,
+            &self.ax,
+            &self.ay,
+            &self.az,
+            x,
+            b,
+            color,
+            omega,
+            helmholtz_lambda,
+        );
     }
 
     fn residual_inf(&self, x: &[T], b: &[T], helmholtz_lambda: f64) -> f64 {
@@ -289,11 +221,82 @@ impl<T: FluidScalar> MultigridLevel<T> {
                     }
                     let ax_val = diag.mul(x[c]).sub(sum_nb);
                     let r = b[c].sub(ax_val).to_f64().abs();
-                    max_r = max_r.max(r);
+                    max_r = nan_max(max_r, r);
                 }
             }
         }
         max_r
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rb_sweep_arrays<T: FluidScalar>(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    h_l: f64,
+    fluid: &[u8],
+    ax: &[T],
+    ay: &[T],
+    az: &[T],
+    x: &mut [T],
+    b: &[T],
+    color: usize,
+    omega: T,
+    helmholtz_lambda: f64,
+) {
+    let helm = T::from_f64(-helmholtz_lambda * h_l * h_l);
+    let cidx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    let uidx = |i: usize, j: usize, k: usize| (k * ny + j) * (nx + 1) + i;
+    let vidx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * nx + i;
+    let widx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if ((i + j + k) & 1) != color {
+                    continue;
+                }
+                let c = cidx(i, j, k);
+                if fluid[c] == 0 {
+                    x[c] = T::ZERO;
+                    continue;
+                }
+                let ax_l = ax[uidx(i, j, k)];
+                let ax_r = ax[uidx(i + 1, j, k)];
+                let ay_l = ay[vidx(i, j, k)];
+                let ay_r = ay[vidx(i, j + 1, k)];
+                let az_l = az[widx(i, j, k)];
+                let az_r = az[widx(i, j, k + 1)];
+
+                let diag = ax_l.add(ax_r).add(ay_l).add(ay_r).add(az_l).add(az_r).add(helm);
+                if diag <= T::EPS_DIAG {
+                    continue;
+                }
+                let mut sum_nb = T::ZERO;
+                if i > 0 && ax_l > T::ZERO {
+                    sum_nb = sum_nb.add(ax_l.mul(x[cidx(i - 1, j, k)]));
+                }
+                if i + 1 < nx && ax_r > T::ZERO {
+                    sum_nb = sum_nb.add(ax_r.mul(x[cidx(i + 1, j, k)]));
+                }
+                if j > 0 && ay_l > T::ZERO {
+                    sum_nb = sum_nb.add(ay_l.mul(x[cidx(i, j - 1, k)]));
+                }
+                if j + 1 < ny && ay_r > T::ZERO {
+                    sum_nb = sum_nb.add(ay_r.mul(x[cidx(i, j + 1, k)]));
+                }
+                if k > 0 && az_l > T::ZERO {
+                    sum_nb = sum_nb.add(az_l.mul(x[cidx(i, j, k - 1)]));
+                }
+                if k + 1 < nz && az_r > T::ZERO {
+                    sum_nb = sum_nb.add(az_r.mul(x[cidx(i, j, k + 1)]));
+                }
+                let gs = b[c].add(sum_nb).div(diag);
+                let xc = x[c];
+                x[c] = xc.add(omega.mul(gs.sub(xc)));
+            }
+        }
     }
 }
 
@@ -451,9 +454,11 @@ impl<T: FluidScalar> MultigridHierarchy<T> {
         let last_idx = self.levels.len() - 1;
         if level_idx == last_idx {
             let lvl = &mut self.levels[level_idx];
-            for _ in 0..coarsest_smooth {
-                lvl.rb_sweep_own(0, omega, helmholtz_lambda);
-                lvl.rb_sweep_own(1, omega, helmholtz_lambda);
+            // Alternate (0, 1) and (1, 0) so coarsest smoothing is symmetric for MGPCG.
+            for s in 0..coarsest_smooth {
+                let (c0, c1) = if s.is_multiple_of(2) { (0, 1) } else { (1, 0) };
+                lvl.rb_sweep_own(c0, omega, helmholtz_lambda);
+                lvl.rb_sweep_own(c1, omega, helmholtz_lambda);
             }
             return;
         }
@@ -794,7 +799,7 @@ fn max_abs_fluid<T: FluidScalar>(a: &[T], fluid: &[u8]) -> f64 {
     let mut m = 0.0_f64;
     for (&v, &fl) in a.iter().zip(fluid.iter()) {
         if fl != 0 {
-            m = m.max(v.to_f64().abs());
+            m = nan_max(m, v.to_f64().abs());
         }
     }
     m

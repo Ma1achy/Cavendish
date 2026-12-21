@@ -6,9 +6,10 @@
 //!   background removed: density anomaly `delta_rho = -rho_0 * beta * theta`, vertical acceleration
 //!   `f_z = g * beta * theta`), pressure `p` (kinematic perturbation `p' / rho_0`), and discrete
 //!   divergence `div`.
-//! - Conservative flux-form scalar advection (second-order upwind with van Leer TVD limiter,
-//!   central Harlow–Welch, or first-order upwind) and staggered MAC momentum advection + explicit
-//!   diffusion.
+//! - Explicit forward Euler time integration with conservative flux-form scalar advection
+//!   (`TvdVanLeer`, `Central`, or `UpwindFirstOrder`) and staggered MAC momentum advection +
+//!   explicit diffusion (`nu`, `kappa`); higher-order SSP-RK2/3 or BCG slope transport for the
+//!   heated cavity lands in `TASK-S8-04`.
 //! - Discrete Poisson–Helmholtz pressure projection solved by MGPCG, Jacobi-PCG, geometric
 //!   Red-Black Multigrid V-cycle, or Red-Black SOR, with homogeneous Neumann walls (`dp/dn = 0`)
 //!   and optional Helmholtz term `lambda * p` (`lambda <= 0`, zero by default).
@@ -520,6 +521,12 @@ pub trait FluidScalar: Copy + Default + PartialOrd + fmt::Debug + 'static {
     fn vmax(self, rhs: Self) -> Self;
 }
 
+/// NaN-propagating maximum for scalar reductions.
+#[inline]
+pub(crate) fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
 impl FluidScalar for f64 {
     const ZERO: Self = 0.0;
     const ONE: Self = 1.0;
@@ -797,7 +804,11 @@ impl<T: FluidScalar> MacGrid<T> {
                 for i in 0..self.dims.nx {
                     let idx = self.dims.cell_idx(i, j, k);
                     if self.mask.solid[idx] == 0 {
-                        let w = self.theta[idx].to_f64().max(0.0);
+                        let v = self.theta[idx].to_f64();
+                        if v.is_nan() {
+                            return f64::NAN;
+                        }
+                        let w = v.max(0.0);
                         num += w * z;
                         den += w;
                     }
@@ -807,12 +818,12 @@ impl<T: FluidScalar> MacGrid<T> {
         if den > 0.0 { num / den } else { 0.0 }
     }
 
-    /// Maximum velocity magnitude across all faces, m/s.
+    /// Maximum velocity magnitude across all faces, m/s (propagates `NaN`).
     #[must_use]
     pub fn max_speed(&self) -> f64 {
         let mut m = 0.0_f64;
         for &val in self.u.iter().chain(self.v.iter()).chain(self.w.iter()) {
-            m = m.max(val.to_f64().abs());
+            m = nan_max(m, val.to_f64().abs());
         }
         m
     }
@@ -823,17 +834,17 @@ impl<T: FluidScalar> MacGrid<T> {
         let mut m = 0.0_f64;
         for (&val, &a) in self.u.iter().zip(self.mask.ax.iter()) {
             if a <= 0.0 {
-                m = m.max(val.to_f64().abs());
+                m = nan_max(m, val.to_f64().abs());
             }
         }
         for (&val, &a) in self.v.iter().zip(self.mask.ay.iter()) {
             if a <= 0.0 {
-                m = m.max(val.to_f64().abs());
+                m = nan_max(m, val.to_f64().abs());
             }
         }
         for (&val, &a) in self.w.iter().zip(self.mask.az.iter()) {
             if a <= 0.0 {
-                m = m.max(val.to_f64().abs());
+                m = nan_max(m, val.to_f64().abs());
             }
         }
         m
@@ -849,19 +860,19 @@ impl<T: FluidScalar> MacGrid<T> {
                     if self.mask.solid[self.dims.cell_idx(i, j, k)] != 0 {
                         continue;
                     }
-                    let ux = self.u[self.dims.u_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.u[self.dims.u_idx(i + 1, j, k)].to_f64().abs());
-                    let vy = self.v[self.dims.v_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.v[self.dims.v_idx(i, j + 1, k)].to_f64().abs());
-                    let wz = self.w[self.dims.w_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.w[self.dims.w_idx(i, j, k + 1)].to_f64().abs());
-                    max_sum = max_sum.max(ux + vy + wz);
+                    let ux = nan_max(
+                        self.u[self.dims.u_idx(i, j, k)].to_f64().abs(),
+                        self.u[self.dims.u_idx(i + 1, j, k)].to_f64().abs(),
+                    );
+                    let vy = nan_max(
+                        self.v[self.dims.v_idx(i, j, k)].to_f64().abs(),
+                        self.v[self.dims.v_idx(i, j + 1, k)].to_f64().abs(),
+                    );
+                    let wz = nan_max(
+                        self.w[self.dims.w_idx(i, j, k)].to_f64().abs(),
+                        self.w[self.dims.w_idx(i, j, k + 1)].to_f64().abs(),
+                    );
+                    max_sum = nan_max(max_sum, ux + vy + wz);
                 }
             }
         }
@@ -871,13 +882,14 @@ impl<T: FluidScalar> MacGrid<T> {
     /// Checks that `dt > 0`, finite, and `max_directional_courant(dt) < 0.5`.
     ///
     /// # Errors
-    /// Returns [`FluidError::CflExceeded`] if `dt` is invalid or `courant >= 0.5`.
+    /// Returns [`FluidError::CflExceeded`] if `dt` is invalid, `courant` is non-finite, or
+    /// `courant >= 0.5`.
     pub fn check_cfl(&self, dt: f64) -> Result<f64, FluidError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
         }
         let courant = self.max_directional_courant(dt);
-        if courant >= MAX_DIRECTIONAL_COURANT {
+        if !courant.is_finite() || courant >= MAX_DIRECTIONAL_COURANT {
             return Err(FluidError::CflExceeded { courant, limit: MAX_DIRECTIONAL_COURANT });
         }
         Ok(courant)
@@ -894,21 +906,24 @@ impl<T: FluidScalar> MacGrid<T> {
                     if self.mask.solid[self.dims.cell_idx(i, j, k)] != 0 {
                         continue;
                     }
-                    let ux = self.u[self.dims.u_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.u[self.dims.u_idx(i + 1, j, k)].to_f64().abs());
-                    let vy = self.v[self.dims.v_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.v[self.dims.v_idx(i, j + 1, k)].to_f64().abs());
-                    let wz = self.w[self.dims.w_idx(i, j, k)]
-                        .to_f64()
-                        .abs()
-                        .max(self.w[self.dims.w_idx(i, j, k + 1)].to_f64().abs());
-                    max_sum = max_sum.max(ux + vy + wz);
+                    let ux = nan_max(
+                        self.u[self.dims.u_idx(i, j, k)].to_f64().abs(),
+                        self.u[self.dims.u_idx(i + 1, j, k)].to_f64().abs(),
+                    );
+                    let vy = nan_max(
+                        self.v[self.dims.v_idx(i, j, k)].to_f64().abs(),
+                        self.v[self.dims.v_idx(i, j + 1, k)].to_f64().abs(),
+                    );
+                    let wz = nan_max(
+                        self.w[self.dims.w_idx(i, j, k)].to_f64().abs(),
+                        self.w[self.dims.w_idx(i, j, k + 1)].to_f64().abs(),
+                    );
+                    max_sum = nan_max(max_sum, ux + vy + wz);
                 }
             }
+        }
+        if !max_sum.is_finite() {
+            return f64::NAN;
         }
         let adv_dt = if max_sum > 1e-12 { cfl_target * self.dims.h / max_sum } else { max_dt };
         let diff_max = self.params.nu.max(self.params.kappa);
@@ -917,7 +932,7 @@ impl<T: FluidScalar> MacGrid<T> {
     }
 
     /// Computes discrete divergence `div u` on all fluid cells (`0.0` on solid cells) and
-    /// returns `max_cell |div u|`.
+    /// returns `max_cell |div u|` (propagates `NaN`).
     pub fn compute_divergence(&mut self) -> f64 {
         let inv_h = T::from_f64(1.0 / self.dims.h);
         let mut max_div = 0.0_f64;
@@ -947,7 +962,7 @@ impl<T: FluidScalar> MacGrid<T> {
                         .sub(T::from_f64(self.mask.az[w_lo]).mul(self.w[w_lo]));
                     let d = fx.add(fy).add(fz).mul(inv_h);
                     self.div[c] = d;
-                    max_div = max_div.max(d.to_f64().abs());
+                    max_div = nan_max(max_div, d.to_f64().abs());
                 }
             }
         }
@@ -1017,12 +1032,36 @@ impl<T: FluidScalar> MacGrid<T> {
                                 .add(T::from_f64(az_r).mul(self.w[self.dims.w_idx(i, j, k + 1)])),
                         );
 
-                        let t_xm = if ax_l > 0.0 { self.theta[self.dims.cell_idx(i - 1, j, k)] } else { tc };
-                        let t_xp = if ax_r > 0.0 { self.theta[self.dims.cell_idx(i + 1, j, k)] } else { tc };
-                        let t_ym = if ay_l > 0.0 { self.theta[self.dims.cell_idx(i, j - 1, k)] } else { tc };
-                        let t_yp = if ay_r > 0.0 { self.theta[self.dims.cell_idx(i, j + 1, k)] } else { tc };
-                        let t_zm = if az_l > 0.0 { self.theta[self.dims.cell_idx(i, j, k - 1)] } else { tc };
-                        let t_zp = if az_r > 0.0 { self.theta[self.dims.cell_idx(i, j, k + 1)] } else { tc };
+                        let t_xm = if i > 0 && ax_l > 0.0 {
+                            self.theta[self.dims.cell_idx(i - 1, j, k)]
+                        } else {
+                            tc
+                        };
+                        let t_xp = if i + 1 < nx && ax_r > 0.0 {
+                            self.theta[self.dims.cell_idx(i + 1, j, k)]
+                        } else {
+                            tc
+                        };
+                        let t_ym = if j > 0 && ay_l > 0.0 {
+                            self.theta[self.dims.cell_idx(i, j - 1, k)]
+                        } else {
+                            tc
+                        };
+                        let t_yp = if j + 1 < ny && ay_r > 0.0 {
+                            self.theta[self.dims.cell_idx(i, j + 1, k)]
+                        } else {
+                            tc
+                        };
+                        let t_zm = if k > 0 && az_l > 0.0 {
+                            self.theta[self.dims.cell_idx(i, j, k - 1)]
+                        } else {
+                            tc
+                        };
+                        let t_zp = if k + 1 < nz && az_r > 0.0 {
+                            self.theta[self.dims.cell_idx(i, j, k + 1)]
+                        } else {
+                            tc
+                        };
 
                         let dtx = if uc >= T::ZERO { tc.sub(t_xm) } else { t_xp.sub(tc) }.mul(inv_h);
                         let dty = if vc >= T::ZERO { tc.sub(t_ym) } else { t_yp.sub(tc) }.mul(inv_h);
@@ -1620,7 +1659,13 @@ fn tvd_face_value<T: FluidScalar>(
                     return q_l;
                 }
                 let r = q_l.sub(q_ll).div(dq);
-                let phi = if r > T::ZERO { T::TWO.mul(r).div(T::ONE.add(r)) } else { T::ZERO };
+                let phi = if r > T::ONE {
+                    T::TWO.div(T::ONE.add(T::ONE.div(r)))
+                } else if r > T::ZERO {
+                    T::TWO.mul(r).div(T::ONE.add(r))
+                } else {
+                    T::ZERO
+                };
                 q_l.add(T::HALF.mul(phi).mul(dq))
             } else {
                 if !open_rr {
@@ -1631,7 +1676,13 @@ fn tvd_face_value<T: FluidScalar>(
                     return q_r;
                 }
                 let r = q_r.sub(q_rr).div(dq);
-                let phi = if r > T::ZERO { T::TWO.mul(r).div(T::ONE.add(r)) } else { T::ZERO };
+                let phi = if r > T::ONE {
+                    T::TWO.div(T::ONE.add(T::ONE.div(r)))
+                } else if r > T::ZERO {
+                    T::TWO.mul(r).div(T::ONE.add(r))
+                } else {
+                    T::ZERO
+                };
                 q_r.add(T::HALF.mul(phi).mul(dq))
             }
         }
