@@ -165,9 +165,8 @@ fn run_gpu_600_frame_gust_nopop(kind: SwayLtFixtureKind) -> u64 {
 
     let scene = sway_lt_scene(kind);
     let world_spec = scene.world.as_ref().expect("world");
-    let world = Arc::new(
-        World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction),
-    );
+    let world =
+        Arc::new(World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction));
     let live = LiveCut::new(Arc::clone(&world)).expect("LiveCut");
     let tau = world_spec.lod.cut_tau_px();
     let target_pt = sway_lt_target(kind);
@@ -317,9 +316,8 @@ fn gpu_sway_surface_arena_l1_l2_nopop_and_level_control() {
     for kind in SwayLtFixtureKind::ALL {
         let scene = sway_lt_scene(kind);
         let world_spec = scene.world.as_ref().expect("world");
-        let world = Arc::new(
-        World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction),
-    );
+        let world =
+            Arc::new(World::new(world_spec).with_coarse_mode(cav_sim::world::coarse::CoarseMode::Fraction));
         let target_pt = sway_lt_target(kind);
         let mut wf = WorldFrame {
             grid: Some(world.grid),
