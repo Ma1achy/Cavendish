@@ -619,9 +619,9 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
                         max_len: MAX_AUDIFICATION_READINGS,
                     });
                 }
-                let needed_bytes = count.checked_mul(8).ok_or(AudioError::InvalidHrtfDataset {
-                    reason: "truncated audifier sample buffer",
-                })?;
+                let needed_bytes = count
+                    .checked_mul(8)
+                    .ok_or(AudioError::InvalidHrtfDataset { reason: "truncated audifier sample buffer" })?;
                 if r.remaining() < needed_bytes {
                     return Err(AudioError::InvalidHrtfDataset {
                         reason: "truncated audifier sample buffer",
