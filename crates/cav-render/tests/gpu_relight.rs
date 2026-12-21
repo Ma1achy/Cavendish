@@ -614,7 +614,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         ..Default::default()
     };
     let renderer = Renderer::with_samples(&gpu, 1);
-    let target = PaneTarget::new(&gpu, [128, 96]);
+    let target = PaneTarget::with_samples(&gpu, [128, 96], 1);
 
     renderer.draw_complete(&gpu, &target, mk_frame(&scene, &view, &wf)).expect("draw_complete");
     assert!(!renderer.has_pending_light_volume());
