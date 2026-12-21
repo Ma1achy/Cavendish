@@ -179,15 +179,23 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
     let (scene, _sim_world, world_frame) = make_lamp_room_world(true, true);
 
     // 0. Baseline Data look allocates 0 B emissive lighting VRAM.
-    let data_view = look_view_at(LookSpec::data(), [0.0, 1.0, 0.5], 210.0);
+    // Yaw 260° looks from SSW so the lamp front faces are unobstructed while the west screen pillar
+    // stays in frame to cast a crisp sub-cell `TopK` shadow onto the west floor.
+    const LADDER_YAW: f64 = 260.0;
+    let data_view = look_view_at(LookSpec::data(), [0.0, 1.0, 0.5], LADDER_YAW);
     let data_rgba = draw_frame(&gpu, &renderer, &scene, &data_view, &world_frame);
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
 
     // Rung 0: Off -> 0 B VRAM and bit-for-bit identical to LookSpec::data().
     let off_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::Off), emitter_light: true, ..LookSpec::data() };
-    let off_rgba =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(off_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let off_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(off_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
     assert_eq!(off_rgba, data_rgba, "EmissiveQuality::Off must equal LookSpec::data() bit-for-bit");
 
@@ -197,8 +205,13 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let glow_rgba =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(glow_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let glow_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(glow_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     assert_eq!(renderer.emissive_light_vram_bytes(), 0, "GlowOnly keeps 0 B light volume VRAM");
     let (glow_sum, glow_bright) = luma_sum_and_bright_count(&glow_rgba, &off_rgba);
     assert!(glow_bright > 10, "GlowOnly must light the lamp surfaces ({glow_bright} px)");
@@ -209,8 +222,13 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let flood_rgba =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(flood_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let flood_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(flood_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     let flood_vram = renderer.emissive_light_vram_bytes();
     assert!(
         (FLOOD_TEXTURE_BYTES..=FLOOD_TEXTURE_BYTES + 1024).contains(&flood_vram),
@@ -230,8 +248,13 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let vol_rgba =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(vol_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let vol_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(vol_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     assert_eq!(renderer.topk_vram_bytes(), 0);
     assert!(renderer.emissive_light_vram_bytes() > 10_000_000);
     let (vol_sum, vol_vs_glow) = luma_sum_and_bright_count(&vol_rgba, &glow_rgba);
@@ -240,14 +263,24 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
     // Rung 4: TopK -> allocates TopKGpu scratch/history and adds per-pixel shadowed delta over LightVolume.
     let topk_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
-    let topk_rgba =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let topk_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(topk_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     assert!(renderer.topk_vram_bytes() > 0, "TopK must allocate TopKGpu buffers & half-res history");
     assert_ne!(topk_rgba, vol_rgba, "TopK must apply per-pixel shadowed emitters over LightVolume");
 
     // Switching back to Off/GlowOnly releases all emissive light volume + TopK VRAM back to 0 B.
-    let _ =
-        draw_frame(&gpu, &renderer, &scene, &look_view_at(glow_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    let _ = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(glow_look, [0.0, 1.0, 0.5], LADDER_YAW),
+        &world_frame,
+    );
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
 }
 
