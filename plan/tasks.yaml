@@ -417,6 +417,7 @@
   title: Slices, volumes and streamlines in the viewer
 - id: TASK-S9-01
   milestone: S9
+  status: done
   title: Balanced octree grid with level transfers
 - id: TASK-S9-02
   milestone: S9
