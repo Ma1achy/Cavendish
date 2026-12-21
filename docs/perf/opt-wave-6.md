@@ -38,11 +38,17 @@ Every optimisation in Wave 6 is **100% lossless** (bit-identical voxel chunks, c
 
 ## Verification Summary
 
-- Added +6 quick unit tests and updated `xtask/floors.txt` off `ae57015b` (`quick 2422 -> 2428`, `gpu 252`, `slow 97`, `oracle 72`):
+- Added +6 quick unit tests and updated `xtask/floors.txt` (`quick 2439 -> 2445`, `gpu 255`, `slow 97`, `oracle 72` after merging `origin/main`):
   - `cav-engine::world::wire::tests::world_wire_codec_is_bit_identical_and_reuses_worker_cache`
   - `cav-engine::world::tests::refused_chunk_is_noted_once_and_never_requeued`
   - `cav-engine::world::cuts::tests::cuts_step_respects_tight_budget_without_batching_past_deadline`
   - `cav-render::world::tests::auto_light_interactive_frame0_is_nonblocking_and_discards_stale_world`
   - `cav-app::panels::tests::world_rows_uses_cached_cells_without_rebuilding_world`
   - `cav-app::lane::tests::multi_worker_lane_scales_slots_prioritizes_forward_and_caches_world_once`
-- Note: GPU hardware integration tests (`gpu_*`) were skipped in this worktree and reserved for coordinator GTX 1660 SUPER verification.
+- GTX 1660 SUPER hardware GPU verification (`--test-threads=1`, **23/23 passed**):
+  - `cav-render` `gpu_auto_light`: **2/2 passed** (`gpu_auto_light_enables_shadows_and_full_extent_for_large_emitter_sets`, `gpu_auto_light_interactive_pending_and_occ_invalidation`, `33.20 s`)
+  - `cav-render` `gpu_light`: **8/8 passed** (`18.70 s`)
+  - `cav-render` `gpu_light_ladder`: **5/5 passed** (`6.89 s`)
+  - `cav-render` `gpu_relight`: **2/2 passed** (`10.05 s`)
+  - `cav-render` `gpu_sun_shadows`: **3/3 passed** (`4.98 s`)
+  - `cav-render` `gpu_fluid_vis`: **3/3 passed** (`6.97 s`)
