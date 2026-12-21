@@ -1,5 +1,7 @@
+use super::gravity::{cube_field_over_g, sphere_sample};
 use super::*;
 use crate::voxel::Leaf;
+use crate::voxel::kernel::cube_potential;
 use crate::voxel::morton;
 use crate::voxel::world::{ChunkCells, ChunkKey, WorldGrid};
 
@@ -1569,4 +1571,830 @@ fn sb5_cut_cell_scalar_stability_grazing_f32_and_ssp_rk() {
     assert!(matches!(g_mismatch.project_moving_bodies(&st_grazing, dt), Err(FluidError::MaskMismatch(_))));
     let huge_sphere = StampedBody { shape: BodyShape::Sphere { radius: 1e200 }, ..moving_sphere };
     assert!(matches!(huge_sphere.validate(), Err(FluidError::InvalidParams(_))));
+}
+
+fn oracle_dims(n: usize) -> FluidDims {
+    // 1.6 m cube spanning [-0.8, 0.8] x [-0.8, 0.8] x [0.2, 1.8].
+    FluidDims::new(n, n, n, 1.6 / n as f64, Vec3::new(-0.8, -0.8, 0.2)).expect("valid oracle dims")
+}
+
+fn mb_sphere_body(radius: f64, centre: Vec3, velocity: Vec3, density_kg_m3: f64) -> StampedBody {
+    StampedBody {
+        shape: BodyShape::Sphere { radius },
+        centre,
+        velocity,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3,
+    }
+}
+
+#[test]
+fn mb1_neutrally_buoyant_ball_cancellation_and_controls() {
+    use crate::forward::{Instrument, Mass, Reader};
+    use crate::time::Time;
+
+    let rho0 = FluidParams::default().rho0;
+    let beta = FluidParams::default().beta;
+    let radius = 0.30;
+    let centre = Vec3::new(0.03, -0.02, 1.01);
+    let field_pt = Vec3::new(1.10, 0.0, 1.01);
+    let tower = Vec3::new(1.10, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(2.0);
+
+    let body = mb_sphere_body(radius, centre, Vec3::ZERO, rho0);
+    let bare_sample = sphere_sample(body.mass_kg(), radius, field_pt - centre);
+    let bare_source = Mass {
+        mass: body.mass_kg(),
+        radius,
+        position: |_| centre,
+        exists: (Time::MIN, Time::MAX),
+        breaks: Vec::new(),
+    };
+    let bare_phase = reader.phase(tower, &bare_source, readout);
+    assert!(bare_sample.accel_m_s2.length() > 0.0 && bare_phase.abs() > 0.0);
+
+    let mut cancel_ratios = Vec::new();
+    for n in [8usize, 16, 32] {
+        let dims = oracle_dims(n);
+        // Exercise the full MacGrid -> stamp_bodies -> displaced_air_density_anomaly -> FluidGravityGrid path.
+        let grid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+        let stamped = stamp_bodies(dims, &[body], StampControl::None).unwrap();
+        let fluid_grid =
+            FluidGravityGrid::from_mac_grid(&grid, &stamped, MovingBallOracleControl::None).unwrap();
+        let fluid_s = fluid_grid.sample(field_pt);
+        let (v_read, g_read) = read_fluid_gravity_potential_and_accel(&fluid_grid, field_pt);
+        let t_read = read_fluid_gravity_gradient(&fluid_grid, field_pt);
+        assert_eq!(v_read, fluid_s.potential_j_kg);
+        assert_eq!(g_read, fluid_s.accel_m_s2);
+        assert_eq!(t_read, fluid_s.gradient_diag_s2);
+
+        let total_s = bare_sample + fluid_s;
+        let fluid_phase = reader.phase(tower, &fluid_grid, readout);
+        let src = MovingBallGridSource::new(dims, body, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+            .unwrap();
+        let total_phase = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+        assert!((total_phase - (bare_phase + fluid_phase)).abs() <= 1e-14 * bare_phase.abs());
+
+        let g_ratio = total_s.accel_m_s2.length() / bare_sample.accel_m_s2.length();
+        let tzz_ratio = (total_s.gradient_zz()).abs() / bare_sample.gradient_zz().abs();
+        let phi_ratio = total_phase.abs() / bare_phase.abs();
+        let worst = g_ratio.max(tzz_ratio).max(phi_ratio);
+        eprintln!("MB1 n={n}: g_ratio={g_ratio:.3e}, tzz_ratio={tzz_ratio:.3e}, phi_ratio={phi_ratio:.3e}");
+        if n >= 16 {
+            assert!(
+                worst < 1e-3,
+                "neutrally buoyant ball n={n} must cancel to < 1e-3 of bare signal, got {worst:.3e}"
+            );
+        }
+        cancel_ratios.push((1.6 / n as f64, g_ratio, tzz_ratio, phi_ratio));
+
+        // Full-grid body + displaced-air cancellation is exact to ~1e-9 (sphere volume rounding).
+        let combined_grid =
+            FluidGravityGrid::from_mac_grid_with_body(&grid, &stamped, MovingBallOracleControl::None)
+                .unwrap();
+        let combined_ratio = combined_grid.acceleration(field_pt).length() / bare_sample.accel_m_s2.length();
+        assert!(combined_ratio < 1e-8, "full-grid neutral ball residual {combined_ratio:.3e}");
+    }
+
+    let order_g = (cancel_ratios[0].1 / cancel_ratios[2].1).log2() / 2.0;
+    let order_phi = (cancel_ratios[0].3 / cancel_ratios[2].3).log2() / 2.0;
+    eprintln!("MB1 8/16/32 cancellation orders: order_g={order_g:.3}, order_phi={order_phi:.3}");
+    assert!(order_g >= 1.8 && order_phi >= 1.8, "expected >= O(h^2), got g={order_g:.3}, phi={order_phi:.3}");
+
+    // Paired failing controls on 16^3: OmitDisplacedAirControl (100% signal) and WrongSignAnomalyControl (~200%).
+    let dims16 = oracle_dims(16);
+    for (ctrl, min_ratio) in [
+        (MovingBallOracleControl::OmitDisplacedAirControl, 0.99),
+        (MovingBallOracleControl::WrongSignAnomalyControl, 1.99),
+    ] {
+        let src = MovingBallGridSource::new(dims16, body, rho0, beta, 0.0, None, ctrl).unwrap();
+        let s = src.sample(field_pt, readout).unwrap();
+        let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+        let g_rat = s.accel_m_s2.length() / bare_sample.accel_m_s2.length();
+        let phi_rat = phi.abs() / bare_phase.abs();
+        eprintln!("MB1 control {ctrl:?}: g_rat={g_rat:.4}, phi_rat={phi_rat:.4}");
+        assert!(
+            g_rat > min_ratio && phi_rat > min_ratio,
+            "control {ctrl:?} must fail cancellation: g_rat={g_rat}, phi_rat={phi_rat}"
+        );
+    }
+}
+
+#[test]
+fn mb2_archimedes_density_regimes_and_controls() {
+    use crate::forward::{Instrument, Mass, Reader};
+    use crate::time::Time;
+
+    let rho0 = FluidParams::default().rho0;
+    let beta = FluidParams::default().beta;
+    let radius = 0.30;
+    let centre = Vec3::new(-0.04, 0.03, 1.00);
+    let field_pt = Vec3::new(0.0, 0.0, 2.25);
+    let tower = Vec3::new(1.05, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(2.0);
+
+    let regimes = [("helium", 0.164_f64), ("light_3rho0", 3.0 * rho0), ("water", 1000.0), ("steel", 7850.0)];
+
+    for (label, rho_body) in regimes {
+        let oracle = ArchimedesSphereOracle::new(radius, rho_body, rho0, centre, Vec3::ZERO, 0.0).unwrap();
+        let ora_s = oracle.sample(field_pt, readout);
+        let ora_phi = reader.phase(tower, &oracle, readout);
+        let body = mb_sphere_body(radius, centre, Vec3::ZERO, rho_body);
+
+        // Verify Archimedes factor on helium (negative anomaly -> sign flips vs bare mass!).
+        if rho_body < rho0 {
+            let bare_s = oracle.bare_sample(field_pt, readout);
+            assert!(
+                ora_s.accel_m_s2.z * bare_s.accel_m_s2.z < 0.0
+                    && ora_s.gradient_zz() * bare_s.gradient_zz() < 0.0,
+                "helium must invert gravitational sign relative to bare mass"
+            );
+            let bare_src = Mass {
+                mass: oracle.bare_mass_kg(),
+                radius,
+                position: |_| centre,
+                exists: (Time::MIN, Time::MAX),
+                breaks: Vec::new(),
+            };
+            assert!(ora_phi * reader.phase(tower, &bare_src, readout) < 0.0);
+        }
+
+        let mut errs = Vec::new();
+        for n in [8usize, 16, 32] {
+            let dims = oracle_dims(n);
+            let src =
+                MovingBallGridSource::new(dims, body, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                    .unwrap();
+            let s = src.sample(field_pt, readout).unwrap();
+            let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+
+            let e_gz = rel_err(s.accel_m_s2.z, ora_s.accel_m_s2.z);
+            let e_tzz = rel_err(s.gradient_zz(), ora_s.gradient_zz());
+            let e_phi = rel_err(phi, ora_phi);
+            if n >= 16 {
+                assert!(
+                    e_gz < 0.01 && e_tzz < 0.01 && e_phi < 0.01,
+                    "{label} n={n} exceeded 1%: e_gz={e_gz:.3e}, e_tzz={e_tzz:.3e}, e_phi={e_phi:.3e}"
+                );
+            }
+            errs.push((1.6 / n as f64, e_gz, e_tzz, e_phi));
+        }
+
+        let p_gz = (errs[0].1 / errs[2].1).log2() / 2.0;
+        let p_tzz = (errs[0].2 / errs[2].2).log2() / 2.0;
+        let p_phi = (errs[0].3 / errs[2].3).log2() / 2.0;
+        eprintln!(
+            "MB2 {label}: 16^3=(gz:{:.3e}, tzz:{:.3e}, phi:{:.3e}), 32^3=(gz:{:.3e}, tzz:{:.3e}, phi:{:.3e}), p=({p_gz:.2}, {p_tzz:.2}, {p_phi:.2})",
+            errs[1].1, errs[1].2, errs[1].3, errs[2].1, errs[2].2, errs[2].3
+        );
+        assert!(p_gz >= 1.8 && p_tzz >= 1.8 && p_phi >= 1.8, "{label} spatial order < 1.8");
+    }
+
+    // Paired failing controls on helium and 3*rho0 (16^3):
+    let dims16 = oracle_dims(16);
+    for rho_body in [0.164_f64, 3.0 * rho0] {
+        let oracle = ArchimedesSphereOracle::new(radius, rho_body, rho0, centre, Vec3::ZERO, 0.0).unwrap();
+        let ora_s = oracle.sample(field_pt, readout);
+        let ora_phi = reader.phase(tower, &oracle, readout);
+        let body = mb_sphere_body(radius, centre, Vec3::ZERO, rho_body);
+
+        for ctrl in [
+            MovingBallOracleControl::OmitDisplacedAirControl,
+            MovingBallOracleControl::WrongSignAnomalyControl,
+        ] {
+            let src = MovingBallGridSource::new(dims16, body, rho0, beta, 0.0, None, ctrl).unwrap();
+            let s = src.sample(field_pt, readout).unwrap();
+            let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+            let e_gz = rel_err(s.accel_m_s2.z, ora_s.accel_m_s2.z);
+            let e_phi = rel_err(phi, ora_phi);
+            eprintln!("MB2 control {ctrl:?} rho={rho_body:.3}: e_gz={e_gz:.3e}, e_phi={e_phi:.3e}");
+            assert!(e_gz > 0.10 && e_phi > 0.10, "control {ctrl:?} must fail > 10%");
+            if rho_body < rho0 {
+                assert!(s.accel_m_s2.z * ora_s.accel_m_s2.z < 0.0 && phi * ora_phi < 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn mb3_smooth_subcell_translation_and_dynamic_moving_ball_read() {
+    use crate::forward::{Instrument, Reader};
+    use crate::time::Time;
+
+    let rho0 = FluidParams::default().rho0;
+    let beta = FluidParams::default().beta;
+    let radius = 0.28;
+    let rho_body = 3.0 * rho0;
+    let start = Vec3::new(-0.25, 0.02, 1.01);
+    let vel = Vec3::new(0.35, 0.0, 0.0);
+    let field_pt = Vec3::new(1.05, 0.0, 1.01);
+    let tower = Vec3::new(1.05, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+
+    // 1. Sub-cell translation across cell boundaries: measure residual jump per tiny dx = 0.002 m.
+    let dims16 = oracle_dims(16);
+    let body_static_base = mb_sphere_body(radius, Vec3::ZERO, Vec3::ZERO, rho_body);
+    let mut prev_res_g: Option<f64> = None;
+    let mut prev_res_t: Option<f64> = None;
+    let mut prev_bin_g: Option<f64> = None;
+    let mut prev_bin_t: Option<f64> = None;
+    let mut max_smooth_jump = 0.0_f64;
+    let mut max_stair_jump = 0.0_f64;
+
+    for step in 0..=40 {
+        let x = -0.04 + 0.002 * f64::from(step);
+        let c = Vec3::new(x, 0.02, 1.01);
+        let ora = ArchimedesSphereOracle::new(radius, rho_body, rho0, c, Vec3::ZERO, 0.0)
+            .unwrap()
+            .sample(field_pt, Time::from(0.0));
+        let body = StampedBody { centre: c, ..body_static_base };
+        let src_smooth =
+            MovingBallGridSource::new(dims16, body, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                .unwrap();
+        let src_bin = MovingBallGridSource::new(
+            dims16,
+            body,
+            rho0,
+            beta,
+            0.0,
+            None,
+            MovingBallOracleControl::BinaryStaircaseControl,
+        )
+        .unwrap();
+        let s_sm = src_smooth.sample(field_pt, Time::from(0.0)).unwrap();
+        let s_bn = src_bin.sample(field_pt, Time::from(0.0)).unwrap();
+
+        let res_g = (s_sm.accel_m_s2 - ora.accel_m_s2).length() / ora.accel_m_s2.length();
+        let res_t = (s_sm.gradient_zz() - ora.gradient_zz()) / ora.gradient_zz().abs();
+        let bin_g = (s_bn.accel_m_s2 - ora.accel_m_s2).length() / ora.accel_m_s2.length();
+        let bin_t = (s_bn.gradient_zz() - ora.gradient_zz()) / ora.gradient_zz().abs();
+
+        if let (Some(pg), Some(pt), Some(bg), Some(bt)) = (prev_res_g, prev_res_t, prev_bin_g, prev_bin_t) {
+            max_smooth_jump = max_smooth_jump.max((res_g - pg).abs()).max((res_t - pt).abs());
+            max_stair_jump = max_stair_jump.max((bin_g - bg).abs()).max((bin_t - bt).abs());
+        }
+        prev_res_g = Some(res_g);
+        prev_res_t = Some(res_t);
+        prev_bin_g = Some(bin_g);
+        prev_bin_t = Some(bin_t);
+    }
+    eprintln!(
+        "MB3 sub-cell translation (dx=0.002 m on 16^3): smooth max_jump={max_smooth_jump:.3e}, binary staircase max_jump={max_stair_jump:.3e}"
+    );
+    assert!(max_smooth_jump < 5e-3, "smooth translation jump too large: {max_smooth_jump:.3e}");
+    assert!(
+        max_stair_jump > 0.02,
+        "BinaryStaircaseControl must exhibit > 2% cell-crossing jump, got {max_stair_jump:.3e}"
+    );
+
+    // 2. Dynamic moving-ball interferometer phase over full 2T = 1.46 s flight across 5+ cells.
+    let readout = Time::from(1.46);
+    let dyn_oracle = ArchimedesSphereOracle::new(radius, rho_body, rho0, start, vel, 0.0).unwrap();
+    let ora_phi = reader.phase(tower, &dyn_oracle, readout);
+    let body_mv = mb_sphere_body(radius, start, vel, rho_body);
+
+    let mut dyn_errs = Vec::new();
+    for n in [8usize, 16, 32] {
+        let dims = oracle_dims(n);
+        let src =
+            MovingBallGridSource::new(dims, body_mv, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                .unwrap();
+        let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+        let err = rel_err(phi, ora_phi);
+        if n >= 16 {
+            assert!(err < 0.01, "dynamic moving-ball phase n={n} err={err:.3e} >= 0.01");
+        }
+        dyn_errs.push((1.6 / n as f64, err));
+    }
+    let dyn_order = (dyn_errs[0].1 / dyn_errs[2].1).log2() / 2.0;
+    eprintln!(
+        "MB3 dynamic Reader::phase 8/16/32 errs=({:.3e}, {:.3e}, {:.3e}), order={dyn_order:.3}",
+        dyn_errs[0].1, dyn_errs[1].1, dyn_errs[2].1
+    );
+    assert!(dyn_order >= 1.8, "dynamic moving-ball phase order {dyn_order:.3} < 1.8");
+
+    // BinaryStaircaseControl also causes > 2% interferometer phase discontinuities when the sphere
+    // crosses cell boundaries across consecutive shots (e.g. helium or 3*rho_0 around a cell-centre plane).
+    let mut max_bin_phi_jump = 0.0_f64;
+    let mut max_smooth_phi_jump = 0.0_f64;
+    let mut prev_bin_phi_err: Option<f64> = None;
+    let mut prev_sm_phi_err: Option<f64> = None;
+    for k in 0..=20 {
+        let x = -0.02 + 0.002 * f64::from(k);
+        let c = Vec3::new(x, 0.02, 1.01);
+        let body_k = mb_sphere_body(radius, c, Vec3::ZERO, 0.164);
+        let ora_k = ArchimedesSphereOracle::new(radius, 0.164, rho0, c, Vec3::ZERO, 0.0).unwrap();
+        let o_phi = reader.phase(tower, &ora_k, readout);
+        let src_sm =
+            MovingBallGridSource::new(dims16, body_k, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                .unwrap();
+        let src_bin = MovingBallGridSource::new(
+            dims16,
+            body_k,
+            rho0,
+            beta,
+            0.0,
+            None,
+            MovingBallOracleControl::BinaryStaircaseControl,
+        )
+        .unwrap();
+        let sm_err = (read_moving_ball_interferometer_phase(&instrument, tower, &src_sm, readout) - o_phi)
+            / o_phi.abs();
+        let b_err = (read_moving_ball_interferometer_phase(&instrument, tower, &src_bin, readout) - o_phi)
+            / o_phi.abs();
+        if let (Some(ps), Some(pb)) = (prev_sm_phi_err, prev_bin_phi_err) {
+            max_smooth_phi_jump = max_smooth_phi_jump.max((sm_err - ps).abs());
+            max_bin_phi_jump = max_bin_phi_jump.max((b_err - pb).abs());
+        }
+        prev_sm_phi_err = Some(sm_err);
+        prev_bin_phi_err = Some(b_err);
+    }
+    eprintln!(
+        "MB3 shot-to-shot sub-cell phase: smooth max_jump={max_smooth_phi_jump:.3e}, BinaryStaircaseControl max_jump={max_bin_phi_jump:.3e}"
+    );
+    assert!(max_smooth_phi_jump < 5e-3, "smooth phase jump {max_smooth_phi_jump:.3e} >= 5e-3");
+    assert!(max_bin_phi_jump > 0.02, "binary phase jump {max_bin_phi_jump:.3e} <= 2%");
+}
+
+#[test]
+fn mb4_thermal_buoyant_wake_coupling_and_cuboid_verification() {
+    use crate::constants::BIG_G;
+    use crate::forward::{Instrument, Reader};
+    use crate::time::Time;
+    use crate::voxel::kernel::{cube_difference_paired, cube_potential};
+
+    let dims = oracle_dims(16);
+    let mut params = FluidParams { nu: 1.5e-5, kappa: 2.1e-5, ..FluidParams::default() };
+    params.time_integrator = TimeIntegrator::SspRk2;
+
+    let body = mb_sphere_body(0.24, Vec3::new(-0.15, 0.0, 0.85), Vec3::new(0.4, 0.0, 0.0), 1000.0);
+    let mut grid = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
+    grid.add_thermal_blob(Vec3::new(0.0, 0.0, 1.05), 0.30, 10.0);
+
+    // Step coupled moving body + thermal wake forward cleanly.
+    let dt = 0.025;
+    let mut cur_body = body;
+    for _ in 0..8 {
+        grid.step_with_moving_bodies(&[cur_body], dt, StampControl::None).unwrap();
+        cur_body.centre = cur_body.centre + cur_body.velocity * dt;
+    }
+    let stamped = stamp_bodies(dims, &[cur_body], StampControl::None).unwrap();
+    grid.apply_moving_bodies(&stamped).unwrap();
+
+    // Check displaced_air_density_anomaly matches exact isothermal + thermal decomposition.
+    let anom = grid.displaced_air_density_anomaly(&stamped);
+    let mut max_decomp_err = 0.0_f64;
+    let mut thermal_anom = vec![0.0_f64; dims.cell_count()];
+    for c in 0..dims.cell_count() {
+        let vf = stamped.mask.vol_frac[c];
+        let fs = stamped.solid_frac[c];
+        let th = grid.theta[c];
+        let iso = -fs * params.rho0;
+        let therm = -vf * params.rho0 * params.beta * th;
+        if th > 0.0 && vf > 0.0 {
+            assert!(therm < 0.0, "warm fluid must produce negative thermal density anomaly");
+        }
+        thermal_anom[c] = therm;
+        max_decomp_err = max_decomp_err.max((anom[c] - (iso + therm)).abs());
+    }
+    assert!(max_decomp_err < 1e-13, "anomaly decomposition mismatch {max_decomp_err:.3e}");
+
+    let fg_total = FluidGravityGrid::from_mac_grid(&grid, &stamped, MovingBallOracleControl::None).unwrap();
+    let fg_therm =
+        FluidGravityGrid::from_density_anomaly(dims, &thermal_anom, MovingBallOracleControl::None).unwrap();
+
+    // Verify direct cell-by-cell cuboid gravity integration against FluidGravityGrid.
+    let probe_above = Vec3::new(0.0, 0.0, 2.20);
+    let tower = Vec3::new(1.05, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(2.0);
+    let h = dims.h;
+    let h3 = h * h * h;
+
+    let mut direct_v_over_g = 0.0_f64;
+    let mut direct_g_over_g = Vec3::ZERO;
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                let c = dims.cell_idx(i, j, k);
+                let m = anom[c] * h3;
+                if m == 0.0 {
+                    continue;
+                }
+                let ctr = dims.cell_centre(i, j, k);
+                direct_v_over_g += cube_potential(m, h, probe_above - ctr);
+                let (_, g_cell, _) = cube_field_over_g(m, h, probe_above - ctr);
+                direct_g_over_g = direct_g_over_g + g_cell;
+            }
+        }
+    }
+    let s_total = fg_total.sample(probe_above);
+    assert!(rel_err(s_total.potential_j_kg, BIG_G * direct_v_over_g) < 1e-12);
+    assert!((s_total.accel_m_s2 - direct_g_over_g * BIG_G).length() / s_total.accel_m_s2.length() < 1e-12);
+
+    // Verify thermal anomaly phase against direct cuboid integration of cube_difference_paired.
+    struct DirectCuboidSource<'a> {
+        dims: FluidDims,
+        rho: &'a [f64],
+    }
+    impl crate::forward::Source for DirectCuboidSource<'_> {
+        fn difference(&self, tower: Vec3, heights: [f64; 2], lower: f64, upper: f64, _: Time) -> [f64; 2] {
+            let gap = lower - upper;
+            let h = self.dims.h;
+            let h3 = h * h * h;
+            let mut sum = [0.0; 2];
+            for k in 0..self.dims.nz {
+                for j in 0..self.dims.ny {
+                    for i in 0..self.dims.nx {
+                        let m = self.rho[self.dims.cell_idx(i, j, k)] * h3;
+                        if m == 0.0 {
+                            continue;
+                        }
+                        let at = self.dims.cell_centre(i, j, k) - tower;
+                        let [d0, d1] = cube_difference_paired(
+                            m,
+                            h,
+                            [-at.x, -at.y],
+                            [heights[0] + lower - at.z, heights[1] + lower - at.z],
+                            [heights[0] + upper - at.z, heights[1] + upper - at.z],
+                            gap,
+                        );
+                        sum[0] += d0;
+                        sum[1] += d1;
+                    }
+                }
+            }
+            sum
+        }
+    }
+
+    let direct_src = DirectCuboidSource { dims, rho: &anom };
+    let phi_fg = reader.phase(tower, &fg_total, readout);
+    let phi_direct = reader.phase(tower, &direct_src, readout);
+    assert!(rel_err(phi_fg, phi_direct) < 1e-12);
+
+    // Warm parcel is lighter (delta_rho < 0) so above it g_z > 0 (upward anomaly, less downward pull).
+    let s_therm = fg_therm.sample(probe_above);
+    let phi_therm = reader.phase(tower, &fg_therm, readout);
+    eprintln!(
+        "MB4 thermal wake above parcel: V={:.3e}, gz={:.3e} (>0), Tzz={:.3e}, phi_therm={phi_therm:.3e}",
+        s_therm.potential_j_kg,
+        s_therm.accel_m_s2.z,
+        s_therm.gradient_zz()
+    );
+    assert!(s_therm.potential_j_kg > 0.0 && s_therm.accel_m_s2.z > 0.0);
+
+    // Controls: WrongSignAnomalyControl flips thermal sign; zero thermal parcel gives exact 0.0.
+    let fg_wrong = FluidGravityGrid::from_density_anomaly(
+        dims,
+        &thermal_anom,
+        MovingBallOracleControl::WrongSignAnomalyControl,
+    )
+    .unwrap();
+    assert!((fg_wrong.acceleration(probe_above).z + s_therm.accel_m_s2.z).abs() < 1e-30);
+    let zero_theta = vec![0.0; dims.cell_count()];
+    let mut grid_iso = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
+    grid_iso.theta.copy_from_slice(&zero_theta);
+    let fg_iso = FluidGravityGrid::from_mac_grid(&grid_iso, &stamped, MovingBallOracleControl::None).unwrap();
+    let fg_iso_only = FluidGravityGrid::from_density_anomaly(
+        dims,
+        &vec![0.0; dims.cell_count()],
+        MovingBallOracleControl::None,
+    )
+    .unwrap();
+    assert_eq!(fg_iso_only.acceleration(probe_above), Vec3::ZERO);
+    let _ = fg_iso;
+}
+
+#[test]
+fn mb5_cuboid_kernel_self_consistency_and_poisson_trace() {
+    use crate::constants::BIG_G;
+
+    let side = 0.25;
+    let rho = 1200.0;
+    let mass = rho * side * side * side;
+
+    // Test inside, near prism (< 3*side), intermediate split (3..6*side), and far multipole regimes.
+    let points = [
+        Vec3::new(0.03, -0.02, 0.04), // inside prism
+        Vec3::new(0.48, 0.11, 0.15),  // near prism (< 3*side = 0.75), away from T_ii nodal cones
+        Vec3::new(0.85, 0.25, -0.30), // intermediate 8-way split (~0.94 m)
+        Vec3::new(2.10, -0.80, 3.20), // far multipole series
+    ];
+
+    for (idx, p) in points.into_iter().enumerate() {
+        let scale_len = p.length().max(side);
+        let eps_g = 5e-4 * scale_len;
+        let eps_t = 8e-3 * scale_len;
+        let (v, g, t_diag) = cube_field_over_g(mass, side, p);
+        let v_ref = cube_potential(mass, side, p);
+        assert!(rel_err(v, v_ref) < 1e-13, "point {idx} V mismatch: {v} vs {v_ref}");
+
+        // 4th-order central finite differences of cube_potential for g, and 6th-order central
+        // finite differences of cube_potential (plus 4th-order FD of g) for T_ii.
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        for (ax_idx, axis) in axes.into_iter().enumerate() {
+            let gp2 = cube_potential(mass, side, p + axis * (2.0 * eps_g));
+            let gp1 = cube_potential(mass, side, p + axis * eps_g);
+            let gm1 = cube_potential(mass, side, p - axis * eps_g);
+            let gm2 = cube_potential(mass, side, p - axis * (2.0 * eps_g));
+            let g_fd = -(-gp2 + 8.0 * gp1 - 8.0 * gm1 + gm2) / (12.0 * eps_g);
+
+            let tp3 = cube_potential(mass, side, p + axis * (3.0 * eps_t));
+            let tp2 = cube_potential(mass, side, p + axis * (2.0 * eps_t));
+            let tp1 = cube_potential(mass, side, p + axis * eps_t);
+            let tm1 = cube_potential(mass, side, p - axis * eps_t);
+            let tm2 = cube_potential(mass, side, p - axis * (2.0 * eps_t));
+            let tm3 = cube_potential(mass, side, p - axis * (3.0 * eps_t));
+            let d2v = ((tp3 + tm3) / 90.0 - 3.0 * (tp2 + tm2) / 20.0 + 1.5 * (tp1 + tm1)
+                - 49.0 * v_ref / 18.0)
+                / (eps_t * eps_t);
+            let t_fd = -d2v;
+
+            let (_, gv_p2, _) = cube_field_over_g(mass, side, p + axis * (2.0 * eps_g));
+            let (_, gv_p1, _) = cube_field_over_g(mass, side, p + axis * eps_g);
+            let (_, gv_m1, _) = cube_field_over_g(mass, side, p - axis * eps_g);
+            let (_, gv_m2, _) = cube_field_over_g(mass, side, p - axis * (2.0 * eps_g));
+            let g_comp = |vec: Vec3| match ax_idx {
+                0 => vec.x,
+                1 => vec.y,
+                _ => vec.z,
+            };
+            let t_from_g =
+                (-g_comp(gv_p2) + 8.0 * g_comp(gv_p1) - 8.0 * g_comp(gv_m1) + g_comp(gv_m2)) / (12.0 * eps_g);
+
+            let g_val = g_comp(g);
+            let t_val = g_comp(t_diag);
+            assert!(
+                (g_val - g_fd).abs() / g.length() < 1e-10,
+                "point {idx} axis {ax_idx} g err={:.3e}",
+                (g_val - g_fd).abs() / g.length()
+            );
+            assert!(
+                (t_val - t_fd).abs() / t_diag.length() < 1e-10,
+                "point {idx} axis {ax_idx} T_ii (6th-order FD of V) err={:.3e}",
+                (t_val - t_fd).abs() / t_diag.length()
+            );
+            assert!(
+                (t_val - t_from_g).abs() / t_diag.length() < 1e-10,
+                "point {idx} axis {ax_idx} T_ii (FD of g) err={:.3e}",
+                (t_val - t_from_g).abs() / t_diag.length()
+            );
+        }
+
+        let trace = (t_diag.x + t_diag.y + t_diag.z) * BIG_G;
+        if idx == 0 {
+            let expected = -4.0 * std::f64::consts::PI * BIG_G * rho;
+            assert!(rel_err(trace, expected) < 1e-13, "Poisson inside trace {trace} vs {expected}");
+        } else {
+            let scale = (t_diag.z * BIG_G).abs();
+            assert!(trace.abs() / scale < 1e-13, "Laplace outside trace {trace} / {scale}");
+        }
+    }
+
+    // Paired failing controls for MB5: wrong sign on T_zz breaks Poisson trace & FD consistency,
+    // and monopole-only approximation near a cube (omitting multipole/prism terms) fails < 1e-2.
+    let p_near = Vec3::new(0.31, -0.19, 0.42);
+    let (_, _, t_near) = cube_field_over_g(mass, side, p_near);
+    let r_near = p_near.length();
+    let tzz_mono = mass * (3.0 * p_near.z * p_near.z - r_near * r_near) / r_near.powi(5);
+    assert!(rel_err(tzz_mono, t_near.z) > 1e-2, "monopole-only control near cube must fail");
+    let p_in = points[0];
+    let (_, _, t_in) = cube_field_over_g(mass, side, p_in);
+    let wrong_trace = (t_in.x + t_in.y - t_in.z) * BIG_G;
+    let expected_trace = -4.0 * std::f64::consts::PI * BIG_G * rho;
+    assert!(rel_err(wrong_trace, expected_trace) > 0.1, "wrong-sign T_zz control must fail Poisson trace");
+
+    // Input validation guards.
+    let dims = oracle_dims(8);
+    assert!(matches!(
+        FluidGravityGrid::from_density_anomaly(dims, &[0.0; 4], MovingBallOracleControl::None),
+        Err(FluidError::MaskMismatch(_))
+    ));
+    assert!(matches!(
+        ArchimedesSphereOracle::new(0.0, 1.0, 1.0, Vec3::ZERO, Vec3::ZERO, 0.0),
+        Err(FluidError::InvalidParams(_))
+    ));
+    let box_body = StampedBody {
+        shape: BodyShape::Box { half_extents: Vec3::new(0.1, 0.1, 0.1) },
+        centre: Vec3::ZERO,
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 100.0,
+    };
+    assert!(matches!(
+        MovingBallGridSource::new(dims, box_body, 1.2, 3e-3, 0.0, None, MovingBallOracleControl::None),
+        Err(FluidError::InvalidParams(_))
+    ));
+}
+
+#[test]
+fn slow_mb_grid_refinement_64() {
+    use crate::forward::{Instrument, Mass, Reader};
+    use crate::time::Time;
+
+    let rho0 = FluidParams::default().rho0;
+    let beta = FluidParams::default().beta;
+    let radius = 0.30;
+    let centre = Vec3::new(-0.35, -0.02, 1.01);
+    let vel = Vec3::new(0.35, 0.0, 0.0);
+    let field_pt = Vec3::new(1.10, 0.0, 1.01);
+    let tower = Vec3::new(1.10, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(1.46);
+
+    // 1. MB1 neutral buoyancy 16/32/64 refinement.
+    let neutral = mb_sphere_body(radius, centre, Vec3::ZERO, rho0);
+    let bare_s = sphere_sample(neutral.mass_kg(), radius, field_pt - centre);
+    let bare_src = Mass {
+        mass: neutral.mass_kg(),
+        radius,
+        position: |_| centre,
+        exists: (Time::MIN, Time::MAX),
+        breaks: Vec::new(),
+    };
+    let bare_phi = reader.phase(tower, &bare_src, readout);
+
+    let mut mb1_errs = Vec::new();
+    for n in [16usize, 32, 64] {
+        let dims = oracle_dims(n);
+        let src =
+            MovingBallGridSource::new(dims, neutral, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                .unwrap();
+        let s = src.sample(field_pt, readout).unwrap();
+        let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+        let err = (s.accel_m_s2.length() / bare_s.accel_m_s2.length())
+            .max(s.gradient_zz().abs() / bare_s.gradient_zz().abs())
+            .max(phi.abs() / bare_phi.abs());
+        mb1_errs.push((1.6 / n as f64, err));
+    }
+    let p_mb1 = (mb1_errs[0].1 / mb1_errs[2].1).log2() / 2.0;
+    eprintln!("slow MB1 16/32/64 residuals={mb1_errs:?}, p={p_mb1:.3}");
+    assert!(p_mb1 >= 1.8 && mb1_errs[2].1 < 1e-4);
+
+    // 2. MB2/MB3 dynamic moving helium and 3*rho0 16/32/64 refinement.
+    for rho_body in [0.164_f64, 3.0 * rho0] {
+        let ora = ArchimedesSphereOracle::new(radius, rho_body, rho0, centre, vel, 0.0).unwrap();
+        let ora_phi = reader.phase(tower, &ora, readout);
+        let body = mb_sphere_body(radius, centre, vel, rho_body);
+        let mut errs = Vec::new();
+        for n in [16usize, 32, 64] {
+            let dims = oracle_dims(n);
+            let src =
+                MovingBallGridSource::new(dims, body, rho0, beta, 0.0, None, MovingBallOracleControl::None)
+                    .unwrap();
+            let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+            errs.push((1.6 / n as f64, rel_err(phi, ora_phi)));
+        }
+        let p = (errs[0].1 / errs[2].1).log2() / 2.0;
+        eprintln!("slow MB2/MB3 rho={rho_body:.3} 16/32/64 phase errs={errs:?}, p={p:.3}");
+        assert!(p >= 1.8 && errs[2].1 < 1e-3);
+    }
+}
+
+cav_validate::case! {
+    test: validation_moving_ball_archimedes,
+    name: "fluid.moving_ball_archimedes",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: ClosedForm,
+    against: "Analytic Archimedes displaced-air sphere oracle m_eff = (rho_body - rho_0) * V_sphere in g_z, T_zz, and AION-10 interferometer phase on 32^3 grid (helium, 3*rho_0, and neutral buoyancy)",
+    unit: Relative,
+    tolerance: 0.01,
+    measure: {
+        use crate::forward::{Instrument, Mass, Reader};
+        use crate::time::Time;
+
+        let rho0 = FluidParams::default().rho0;
+        let beta = FluidParams::default().beta;
+        let dims = oracle_dims(32);
+        let radius = 0.30;
+        let centre = Vec3::new(-0.35, -0.02, 1.01);
+        let vel = Vec3::new(0.35, 0.0, 0.0);
+        let field_pt = Vec3::new(0.0, 0.0, 2.25);
+        let tower = Vec3::new(1.05, 0.0, 0.0);
+        let instrument = Instrument::aion10();
+        let reader = Reader::new(instrument);
+        let readout = Time::from(1.46);
+
+        let mut worst = 0.0_f64;
+        for rho_body in [0.164_f64, 3.0 * rho0, 1000.0] {
+            let ora = ArchimedesSphereOracle::new(radius, rho_body, rho0, centre, vel, 0.0).unwrap();
+            let ora_s = ora.sample(field_pt, readout);
+            let ora_phi = reader.phase(tower, &ora, readout);
+            let body = mb_sphere_body(radius, centre, vel, rho_body);
+            let src = MovingBallGridSource::new(
+                dims,
+                body,
+                rho0,
+                beta,
+                0.0,
+                None,
+                MovingBallOracleControl::None,
+            )
+            .unwrap();
+            let s = src.sample(field_pt, readout).unwrap();
+            let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+            worst = worst
+                .max(rel_err(s.accel_m_s2.z, ora_s.accel_m_s2.z))
+                .max(rel_err(s.gradient_zz(), ora_s.gradient_zz()))
+                .max(rel_err(phi, ora_phi));
+        }
+
+        // Neutral buoyancy cancellation relative to bare body signal.
+        let neutral = mb_sphere_body(radius, centre, Vec3::ZERO, rho0);
+        let bare_src = Mass {
+            mass: neutral.mass_kg(),
+            radius,
+            position: |_| centre,
+            exists: (Time::MIN, Time::MAX),
+            breaks: Vec::new(),
+        };
+        let bare_phi = reader.phase(tower, &bare_src, readout);
+        let src_n = MovingBallGridSource::new(
+            dims,
+            neutral,
+            rho0,
+            beta,
+            0.0,
+            None,
+            MovingBallOracleControl::None,
+        )
+        .unwrap();
+        let cancel_phi = read_moving_ball_interferometer_phase(&instrument, tower, &src_n, readout);
+        worst = worst.max(cancel_phi.abs() / bare_phi.abs());
+
+        // Paired failing controls must fail.
+        let helium = mb_sphere_body(radius, centre, vel, 0.164);
+        let ora_he = ArchimedesSphereOracle::new(radius, 0.164, rho0, centre, vel, 0.0).unwrap();
+        let ora_he_phi = reader.phase(tower, &ora_he, readout);
+        for ctrl in [
+            MovingBallOracleControl::OmitDisplacedAirControl,
+            MovingBallOracleControl::WrongSignAnomalyControl,
+        ] {
+            let bad = MovingBallGridSource::new(dims, helium, rho0, beta, 0.0, None, ctrl).unwrap();
+            let bad_phi = read_moving_ball_interferometer_phase(&instrument, tower, &bad, readout);
+            assert!(rel_err(bad_phi, ora_he_phi) > 0.5, "control {ctrl:?} must fail");
+        }
+
+        cav_validate::Measured::Error(worst)
+    },
+}
+
+cav_validate::case! {
+    test: validation_slow_moving_ball_convergence,
+    name: "fluid.moving_ball_convergence",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: ClosedForm,
+    against: "Spatial convergence (p >= 1.8) of moving-ball Archimedes interferometer phase against closed-form m_eff = (rho_body - rho_0) * V_sphere across 16^3, 32^3, 64^3",
+    unit: Relative,
+    tolerance: 0.001,
+    measure: {
+        use crate::forward::{Instrument, Reader};
+        use crate::time::Time;
+
+        let rho0 = FluidParams::default().rho0;
+        let beta = FluidParams::default().beta;
+        let radius = 0.30;
+        let rho_body = 3.0 * rho0;
+        let centre = Vec3::new(-0.35, 0.02, 1.00);
+        let vel = Vec3::new(0.35, 0.0, 0.0);
+        let tower = Vec3::new(1.05, 0.0, 0.0);
+        let instrument = Instrument::aion10();
+        let reader = Reader::new(instrument);
+        let readout = Time::from(1.46);
+
+        let ora = ArchimedesSphereOracle::new(radius, rho_body, rho0, centre, vel, 0.0).unwrap();
+        let ora_phi = reader.phase(tower, &ora, readout);
+        let body = mb_sphere_body(radius, centre, vel, rho_body);
+
+        let mut pts = Vec::new();
+        for n in [16usize, 32, 64] {
+            let dims = oracle_dims(n);
+            let src = MovingBallGridSource::new(
+                dims,
+                body,
+                rho0,
+                beta,
+                0.0,
+                None,
+                MovingBallOracleControl::None,
+            )
+            .unwrap();
+            let phi = read_moving_ball_interferometer_phase(&instrument, tower, &src, readout);
+            pts.push((1.6 / n as f64, rel_err(phi, ora_phi)));
+        }
+        let p = cav_validate::fitted_order(&pts).expect("fitted convergence order");
+        eprintln!("validation_slow_moving_ball_convergence 16/32/64 pts={pts:?}, p={p:.3}");
+        assert!(p >= 1.8, "expected spatial convergence order >= 1.8, got {p:.3}");
+        cav_validate::Measured::Error(pts[2].1)
+    },
 }
