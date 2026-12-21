@@ -7,6 +7,10 @@
 //! 2. **Physical world coupling (`0 … 50 Hz`)**: 9 infrasound octave bands (`0.125 Hz … 32 Hz`)
 //!    carrying radiated power in watts (`0 W` for ordinary audible sources).
 
+pub use cav_core::acoustics::{
+    AcousticMediumState, GradientComponent, GradientLaw, INFRA_BAND_CENTRES_HZ, INFRA_BANDS,
+    MonopoleGradient, MonopoleWave, PHYSICAL_COUPLING_CUTOFF_HZ, PressureNorm, SoundSpeedLaw,
+};
 use cav_core::cadence::keyed;
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::{Time, turns};
@@ -26,13 +30,6 @@ pub const EAR_BANDS: usize = 8;
 /// §4.1).
 pub const EAR_BAND_CENTRES_HZ: [f64; EAR_BANDS] =
     [63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0];
-
-/// Number of physical infrasound octave power bands (`0.125 Hz … 32 Hz`).
-pub const INFRA_BANDS: usize = 9;
-
-/// Nominal centre frequencies of the 9 infrasound octave bands, hertz (`docs/research/audio.md`
-/// §4.1).
-pub const INFRA_BAND_CENTRES_HZ: [f64; INFRA_BANDS] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 
 /// Keyed SplitMix64 stream identifier reserved for [`Generator::WhiteNoise`] (`cav_core::cadence`).
 pub const AUDIO_NOISE_STREAM: u64 = 31;
@@ -496,6 +493,24 @@ impl SoundSource {
         self
     }
 
+    /// Returns a copy of this source with validated infrasound band powers (`0.125 Hz … 32 Hz`),
+    /// sharing one power definition with physical coupling (`TASK-S31-15`).
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidBandPower`] if any band is negative or non-finite.
+    pub fn with_infra_power_watts(
+        mut self,
+        infra_power_watts: [f64; INFRA_BANDS],
+    ) -> Result<Self, AudioError> {
+        for (band, &watts) in infra_power_watts.iter().enumerate() {
+            if !(watts.is_finite() && watts >= 0.0) {
+                return Err(AudioError::InvalidBandPower { band, watts });
+            }
+        }
+        self.infra_power_watts = infra_power_watts;
+        Ok(self)
+    }
+
     /// Underlying pure sample-indexed generator.
     #[must_use]
     pub const fn generator(&self) -> &Generator {
@@ -555,6 +570,114 @@ impl SoundSource {
     pub fn free_field_intensity_w_m2(&self, distance_m: f64) -> f64 {
         let p = self.free_field_rms_pressure_pa(distance_m);
         (p * p) / (AIR_DENSITY_KG_M3 * SOUND_SPEED_M_S)
+    }
+
+    /// Physical infrasound [`MonopoleWave`]s derived from this single [`SoundSource`]'s
+    /// `infra_power_watts`, sharing the one power budget `W` with the renderer (`docs/research/audio.md`
+    /// §§4.1, 4.3, 4.4).
+    #[must_use]
+    pub fn physical_monopole_waves(
+        &self,
+        position: Vec3,
+        medium: AcousticMediumState,
+        norm: PressureNorm,
+    ) -> Vec<MonopoleWave> {
+        let mut out = Vec::new();
+        let ground_plane = self.gain_law == GainLaw::GroundPlane;
+        for (band, &watts) in self.infra_power_watts.iter().enumerate() {
+            if !(watts > 0.0 && watts.is_finite()) {
+                continue;
+            }
+            let (freq, phase_turns) = match &self.generator {
+                Generator::Tone { frequency_hz, phase_turns }
+                    if *frequency_hz > 0.0
+                        && *frequency_hz <= PHYSICAL_COUPLING_CUTOFF_HZ
+                        && Self::infra_band_for_hz(*frequency_hz) == band =>
+                {
+                    (*frequency_hz, *phase_turns)
+                }
+                _ => (INFRA_BAND_CENTRES_HZ[band], 0.0),
+            };
+            out.push(MonopoleWave::new(position, watts, freq).with_options(
+                medium,
+                norm,
+                ground_plane,
+                phase_turns,
+            ));
+        }
+        out
+    }
+
+    /// Signed acoustic density perturbation `delta_rho = p / c^2` (`kg/m³`) at world-frame
+    /// `point` and scene instant `time` produced by this source's infrasound band when placed at
+    /// `source_pos`. Returns `0.0` when `infra_power_watts` is all zero.
+    #[must_use]
+    pub fn physical_delta_rho_kg_m3(
+        &self,
+        point: Vec3,
+        source_pos: Vec3,
+        time: Time,
+        medium: AcousticMediumState,
+    ) -> f64 {
+        let mut sum = 0.0;
+        for wave in self.physical_monopole_waves(source_pos, medium, PressureNorm::Rms) {
+            sum += wave.delta_rho_at(point, time);
+        }
+        sum
+    }
+
+    /// Surface integral of free-field acoustic intensity `I = p_rms^2 / (rho_0 * c)` over a sphere
+    /// of radius `distance_m` centred on the source (`SA-15b`, `G4`), using the source's own
+    /// shared power (`ear` if `use_ear_power`, otherwise `infra`). For [`Directivity::Monopole`]
+    /// with [`PressureNorm::Rms`] and [`GainLaw::FreeField`], this equals `W` to machine precision;
+    /// [`PressureNorm::PeakAsRmsControl`] yields `2 * W`.
+    #[must_use]
+    pub fn sphere_intensity_integral_w(
+        &self,
+        distance_m: f64,
+        medium: AcousticMediumState,
+        norm: PressureNorm,
+        use_ear_power: bool,
+    ) -> f64 {
+        let w = if use_ear_power { self.total_ear_power_watts() } else { self.total_infra_power_watts() };
+        if !(w > 0.0 && w.is_finite()) {
+            return 0.0;
+        }
+        let r = if distance_m > MIN_DISTANCE_M { distance_m } else { MIN_DISTANCE_M };
+        let wave = MonopoleWave::new(Vec3::ZERO, w, 1.0).with_options(
+            medium,
+            norm,
+            self.gain_law == GainLaw::GroundPlane,
+            0.0,
+        );
+        let base_i = wave.intensity_w_m2(r);
+        match self.directivity {
+            Directivity::Monopole => FOUR_PI * r * r * base_i,
+            Directivity::Dipole { .. } | Directivity::Cardioid { .. } => {
+                // Azimuthally symmetric about `axis`; integrate 16-point midpoint in cos(theta) in [-1, 1].
+                let axis = match self.directivity {
+                    Directivity::Dipole { axis, .. } | Directivity::Cardioid { axis } => {
+                        let a = axis.normalised();
+                        if a == Vec3::ZERO { Vec3::Z } else { a }
+                    }
+                    Directivity::Monopole => Vec3::Z,
+                };
+                // Pick an orthonormal basis (u, v, axis) for sampling directions `cos_t * axis + sin_t * u`.
+                let ref_v = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                let u = axis.cross(ref_v).normalised();
+                let n = 64usize;
+                let d_mu = 2.0 / (n as f64);
+                let mut sum_d2 = 0.0;
+                for i in 0..n {
+                    let mu = -1.0 + ((i as f64) + 0.5) * d_mu;
+                    let sin_t = (1.0 - mu * mu).max(0.0).sqrt();
+                    let dir = axis * mu + u * sin_t;
+                    let d = self.directivity.amplitude_factor(dir);
+                    sum_d2 += d * d;
+                }
+                (2.0 * std::f64::consts::PI * r * r * base_i) * (sum_d2 * d_mu)
+            }
+        }
     }
 
     /// Evaluates the source's dry waveform at integer `sample_index` at `sample_rate_hz`, as a

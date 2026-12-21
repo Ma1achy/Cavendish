@@ -1102,18 +1102,25 @@ pub fn compile_emitter_source(
         EmitterGainLaw::GroundPlane => GainLaw::GroundPlane,
     };
 
+    let infra_bands = emitter.effective_infra_power_w();
     let src = match &emitter.kind {
         SoundEmitterKind::Tone { frequency_hz, phase_turns } => {
-            let ear_bands = emitter.band_power_w.unwrap_or_else(|| {
+            let ear_bands = if let Some(explicit) = emitter.band_power_w {
+                explicit
+            } else if *frequency_hz <= cav_audio::PHYSICAL_COUPLING_CUTOFF_HZ
+                && emitter.infra_power_w.is_none()
+            {
+                [0.0; EAR_BANDS]
+            } else {
                 let mut bands = [0.0; EAR_BANDS];
                 bands[SoundSource::octave_band_for_hz(*frequency_hz)] = emitter.power_w;
                 bands
-            });
+            };
             SoundSource::try_new(
                 id,
                 attachment,
                 ear_bands,
-                [0.0; INFRA_BANDS],
+                infra_bands,
                 directivity,
                 gain_law,
                 Generator::Tone { frequency_hz: *frequency_hz, phase_turns: *phase_turns },
@@ -1126,7 +1133,7 @@ pub fn compile_emitter_source(
                 id,
                 attachment,
                 ear_bands,
-                [0.0; INFRA_BANDS],
+                infra_bands,
                 directivity,
                 gain_law,
                 Generator::BandNoise { seed: *seed },
@@ -1149,6 +1156,8 @@ pub fn compile_emitter_source(
             )
             .map_err(|e| e.to_string())?
             .with_radiation(directivity, gain_law)
+            .with_infra_power_watts(infra_bands)
+            .map_err(|e| e.to_string())?
         }
         SoundEmitterKind::Tyre { speed_m_s, scrub_speed_m_s, wheel_count, road_texture, seed } => {
             SoundSource::from_vehicle_tyres(
@@ -1166,6 +1175,8 @@ pub fn compile_emitter_source(
             )
             .map_err(|e| e.to_string())?
             .with_radiation(directivity, gain_law)
+            .with_infra_power_watts(infra_bands)
+            .map_err(|e| e.to_string())?
         }
         SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => SoundSource::from_wind_speed(
             id,
@@ -1178,7 +1189,9 @@ pub fn compile_emitter_source(
             },
         )
         .map_err(|e| e.to_string())?
-        .with_radiation(directivity, gain_law),
+        .with_radiation(directivity, gain_law)
+        .with_infra_power_watts(infra_bands)
+        .map_err(|e| e.to_string())?,
         SoundEmitterKind::Sample { id: sample_id, start_sample, looping } => {
             if let Some(reg) = registry {
                 reg.build_sound_source(
@@ -1192,12 +1205,14 @@ pub fn compile_emitter_source(
                     *looping,
                 )
                 .map_err(|e| e.to_string())?
+                .with_infra_power_watts(infra_bands)
+                .map_err(|e| e.to_string())?
             } else {
                 SoundSource::try_new(
                     id,
                     attachment,
                     [0.0; EAR_BANDS],
-                    [0.0; INFRA_BANDS],
+                    infra_bands,
                     directivity,
                     gain_law,
                     Generator::Silence,
@@ -1708,6 +1723,8 @@ mod tests {
                 kind: SoundEmitterKind::Tone { frequency_hz: 520.0, phase_turns: 0.0 },
                 power_w: 0.01,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -1724,6 +1741,8 @@ mod tests {
                 },
                 power_w: 0.04,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -1733,6 +1752,8 @@ mod tests {
                 kind: SoundEmitterKind::Wind { mean_speed_m_s: 9.0, u_star_m_s: 0.5, seed: 19 },
                 power_w: 2.0e-4,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },

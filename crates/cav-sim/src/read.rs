@@ -45,7 +45,7 @@ pub fn fits(towers: usize, shots: usize) -> Result<(), String> {
     }
 }
 
-/// One thing in a scene that has mass.
+/// One thing in a scene that has mass or gravitationally coupled wave energy (`TASK-S31-15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceId {
     /// The floor.
@@ -54,19 +54,24 @@ pub enum SourceId {
     World,
     /// Body `n` of the scene, from 0.
     Body(usize),
+    /// Physically-coupled infrasound emitter `n` of the scene (`spec.emitters[n]`), from 0.
+    Emitter(usize),
 }
 
 /// Which channel a source's phase is part of: a body's own (`Target` unless the scene says
-/// `Ambient`); the floor and the world are always `Target` (see [`crate::channels::Channel`]).
+/// `Ambient`); the floor, world, and acoustic emitters are always `Target` (see [`crate::channels::Channel`]).
 #[must_use]
 pub fn channel_of(spec: &SceneSpec, source: SourceId) -> SourceChannel {
     match source {
-        SourceId::Floor | SourceId::World => SourceChannel::Target,
+        SourceId::Floor | SourceId::World | SourceId::Emitter(_) => SourceChannel::Target,
         SourceId::Body(n) => spec.bodies[n].channel,
     }
 }
 
 /// The sources of a scene, in the order their contributions are summed.
+///
+/// Acoustic emitters appear only when `physical_coupling` is enabled and their infrasound power
+/// is strictly positive, leaving scenes without active physical acoustics unchanged to the bit.
 #[must_use]
 pub fn sources(spec: &SceneSpec) -> Vec<SourceId> {
     spec.floor
@@ -74,7 +79,35 @@ pub fn sources(spec: &SceneSpec) -> Vec<SourceId> {
         .map(|_| SourceId::Floor)
         .chain(spec.world.iter().map(|_| SourceId::World))
         .chain((0..spec.bodies.len()).map(SourceId::Body))
+        .chain(
+            spec.emitters
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.has_active_physical_coupling())
+                .map(|(n, _)| SourceId::Emitter(n)),
+        )
         .collect()
+}
+
+/// Control-arm selector for acoustic gravitational coupling (`TASK-S31-15`, `SA-15`).
+///
+/// Normal forward reads always use [`Self::Physical`]. Control variants intentionally trigger the
+/// failure modes catalogued in `docs/research/audio.md` §6.2 to confirm test sensitivity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcousticCouplingControl {
+    /// Physical adiabatic air (`c_ad`), RMS pressure, full shell theorem with `-4 pi G delta_rho(d)`,
+    /// and zero residue when acoustic physics is off.
+    #[default]
+    Physical,
+    /// Control 1 (`SA-15`): uses isothermal sound speed `c_iso = c_ad / sqrt(gamma)` (`~40 %` error
+    /// in `delta_rho = p / c^2`).
+    IsothermalSoundSpeedControl,
+    /// Control 2 (`SA-15`): uses peak pressure `sqrt(2) * p_rms` in place of RMS (`2x` energy).
+    PeakInsteadOfRmsControl,
+    /// Control 3 (`SA-15`): drops the local density term `-4 pi G delta_rho(d)` from radial `T_rr`.
+    OmitLocalDensityControl,
+    /// Control 4 (`SA-15`): injects a tiny non-zero phase residue when acoustic physics is off.
+    NonZeroResidueWhenOffControl,
 }
 
 /// The shots of a scene: when each tower reads each of its shots out, and which it takes at all.
@@ -1030,6 +1063,147 @@ thread_local! {
     /// Whether this thread's reads of a body that is not made of voxels use the Gauss rule's first
     /// level alone (see [`with_fixed_rule`]).
     static FIXED_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Active acoustic coupling control arm for this thread (`AcousticCouplingControl::Physical` by
+    /// default).
+    static ACOUSTIC_CONTROL: std::cell::Cell<AcousticCouplingControl> =
+        const { std::cell::Cell::new(AcousticCouplingControl::Physical) };
+}
+
+fn with_acoustic_control<R>(control: AcousticCouplingControl, f: impl FnOnce() -> R) -> R {
+    struct Restore(AcousticCouplingControl);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACOUSTIC_CONTROL.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ACOUSTIC_CONTROL.with(|c| c.replace(control)));
+    f()
+}
+
+struct TowerReadSummary {
+    inside: Option<usize>,
+    unsettled: Option<(usize, f64)>,
+}
+
+type SignedDiffFn<'a> = &'a (dyn Fn(usize, f64, f64) -> f64 + Sync);
+type ShotReadFn<'a> = &'a (dyn Fn(usize, &Reader, Vec3, Time) -> (cav_core::forward::Audited, bool) + Sync);
+
+struct ShotPieceEnv<'a> {
+    threads: usize,
+    towers: &'a [crate::spec::TowerSpec],
+    shots: &'a Shots,
+    readers: &'a Readers,
+    signed: SignedDiffFn<'a>,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// Runs the shared parallel shot-piece reader over all `towers` and `shots`, filling
+/// `out.lower`, `out.upper`, `out.gradiometer` and updating `out.estimate`, `out.estimates`,
+/// `out.non_sway_estimates`, and `out.settled`. Returns `None` if cancelled; otherwise returns per-tower
+/// [`TowerReadSummary`] entries.
+fn evaluate_shot_pieces(
+    env: &ShotPieceEnv<'_>,
+    out: &mut Contribution,
+    read_one: ShotReadFn<'_>,
+) -> Option<Vec<TowerReadSummary>> {
+    let count = env.shots.total();
+    for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
+        channel.resize(count, 0.0);
+    }
+    let mut pieces = Vec::new();
+    let (mut lower_rest, mut upper_rest, mut gradiometer_rest) =
+        (&mut out.lower[..], &mut out.upper[..], &mut out.gradiometer[..]);
+    for at in 0..env.towers.len() {
+        let own = env.shots.count(at);
+        let (lower, rest) = std::mem::take(&mut lower_rest).split_at_mut(own);
+        lower_rest = rest;
+        let (upper, rest) = std::mem::take(&mut upper_rest).split_at_mut(own);
+        upper_rest = rest;
+        let (gradiometer, rest) = std::mem::take(&mut gradiometer_rest).split_at_mut(own);
+        gradiometer_rest = rest;
+        let cut = lower.chunks_mut(PIECE).zip(upper.chunks_mut(PIECE)).zip(gradiometer.chunks_mut(PIECE));
+        for (piece, ((lower, upper), gradiometer)) in cut.enumerate() {
+            pieces.push(Piece { at, start: piece * PIECE, lower, upper, gradiometer });
+        }
+    }
+    let read_piece = |piece: Piece<'_>| -> Option<Found> {
+        let tower = &env.towers[piece.at];
+        let mut found = Found { estimate: 0.0, inside: None, unsettled: None };
+        for step in 0..piece.lower.len() {
+            let k = piece.start + step;
+            if (env.cancelled)() {
+                return None;
+            }
+            if !env.shots.taken(piece.at, k) {
+                continue;
+            }
+            let readout = env.shots.readout(piece.at, k);
+            let (audited, crossed) =
+                read_one(piece.at, env.readers.of(piece.at), base(tower.position), readout);
+            let (lower, upper) = (audited.reading.lower, audited.reading.upper);
+            let estimate = audited.estimate.unwrap_or(0.0);
+            if !audited.settled {
+                found.unsettled.get_or_insert((k, estimate));
+            }
+            if found.inside.is_none() && crossed {
+                found.inside = Some(k);
+            }
+            found.estimate = found.estimate.max(if estimate.is_nan() { f64::INFINITY } else { estimate });
+            piece.lower[step] = lower;
+            piece.upper[step] = upper;
+            piece.gradiometer[step] = (env.signed)(piece.at, lower, upper);
+        }
+        Some(found)
+    };
+    let workers = env.threads.min(pieces.len()).max(1);
+    let meta: Vec<usize> = pieces.iter().map(|piece| piece.at).collect();
+    let queue = std::sync::Mutex::new(pieces.into_iter().enumerate());
+    let results = std::sync::Mutex::new(Vec::with_capacity(meta.len()));
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let work = || {
+        loop {
+            let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
+            let Some((index, piece)) = next else { break };
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            match read_piece(piece) {
+                Some(found) => {
+                    results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((index, found));
+                }
+                None => {
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    };
+    if workers == 1 {
+        work();
+    } else {
+        crate::pool::run(workers, workers, &|_| work());
+    }
+    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    results.sort_by_key(|(index, _)| *index);
+    let mut summary = Vec::with_capacity(env.towers.len());
+    for at in 0..env.towers.len() {
+        let (mut inside, mut unsettled) = (None, None);
+        for (_, found) in results.iter().filter(|(index, _)| meta[*index] == at) {
+            out.estimate = out.estimate.max(found.estimate);
+            out.estimates[at] = out.estimates[at].max(found.estimate);
+            out.non_sway_estimates[at] = out.non_sway_estimates[at].max(found.estimate);
+            inside = inside.or(found.inside);
+            unsettled = unsettled.or(found.unsettled);
+        }
+        if unsettled.is_some() {
+            out.settled = false;
+        }
+        summary.push(TowerReadSummary { inside, unsettled });
+    }
+    Some(summary)
 }
 
 /// Runs `f` with this thread's reads of point and sphere bodies made at the first level of the
@@ -1267,118 +1441,11 @@ fn contribution_with(
                 }
                 (audited, crossed)
             };
-            // Every value has its place before any is computed: the three channels are cut into
-            // pieces of one tower's consecutive shots, and each piece is filled by whichever
-            // thread takes it. A shot's value depends on the scene and its own readout time and
-            // on nothing another thread does, so the bits are the same at any thread count.
-            for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
-                channel.resize(count, 0.0);
-            }
-            let mut pieces = Vec::new();
-            let (mut lower_rest, mut upper_rest, mut gradiometer_rest) =
-                (&mut out.lower[..], &mut out.upper[..], &mut out.gradiometer[..]);
-            for at in 0..towers.len() {
-                // Tower by tower, each its own number of shots (CSR, as the shots are laid out).
-                let own = shots.count(at);
-                let (lower, rest) = std::mem::take(&mut lower_rest).split_at_mut(own);
-                lower_rest = rest;
-                let (upper, rest) = std::mem::take(&mut upper_rest).split_at_mut(own);
-                upper_rest = rest;
-                let (gradiometer, rest) = std::mem::take(&mut gradiometer_rest).split_at_mut(own);
-                gradiometer_rest = rest;
-                let cut =
-                    lower.chunks_mut(PIECE).zip(upper.chunks_mut(PIECE)).zip(gradiometer.chunks_mut(PIECE));
-                for (piece, ((lower, upper), gradiometer)) in cut.enumerate() {
-                    pieces.push(Piece { at, start: piece * PIECE, lower, upper, gradiometer });
-                }
-            }
-            // One piece: the shots of one tower from `start`, read in order.
-            let read_piece = |piece: Piece<'_>| -> Option<Found> {
-                let tower = &towers[piece.at];
-                let mut found = Found { estimate: 0.0, inside: None, unsettled: None };
-                for step in 0..piece.lower.len() {
-                    let k = piece.start + step;
-                    if cancelled() {
-                        return None;
-                    }
-                    if !shots.taken(piece.at, k) {
-                        continue;
-                    }
-                    // The tower's own readout: the array's, and the tower's offset.
-                    let readout = shots.readout(piece.at, k);
-                    let (audited, crossed) =
-                        read_one(piece.at, readers.of(piece.at), base(tower.position), readout);
-                    let (lower, upper) = (audited.reading.lower, audited.reading.upper);
-                    let estimate = audited.estimate.unwrap_or(0.0);
-                    // Whatever stopped the audit short of its tolerance (the halvings, the work
-                    // budget, a reading that is not a number) is said, never passed off as refined.
-                    if !audited.settled {
-                        found.unsettled.get_or_insert((k, estimate));
-                    }
-                    if found.inside.is_none() && crossed {
-                        found.inside = Some(k);
-                    }
-                    found.estimate =
-                        found.estimate.max(if estimate.is_nan() { f64::INFINITY } else { estimate });
-                    piece.lower[step] = lower;
-                    piece.upper[step] = upper;
-                    piece.gradiometer[step] = signed(piece.at, lower, upper);
-                }
-                Some(found)
-            };
-            // The pieces are handed out from one queue; what each found comes back with its
-            // number, and is put together in that order whoever finished first.
-            let workers = threads.min(pieces.len()).max(1);
-            let meta: Vec<usize> = pieces.iter().map(|piece| piece.at).collect();
-            let queue = std::sync::Mutex::new(pieces.into_iter().enumerate());
-            let results = std::sync::Mutex::new(Vec::with_capacity(meta.len()));
-            let stopped = std::sync::atomic::AtomicBool::new(false);
-            let work = || {
-                loop {
-                    let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-                    let Some((index, piece)) = next else { break };
-                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    match read_piece(piece) {
-                        Some(found) => {
-                            results
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push((index, found));
-                        }
-                        None => {
-                            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-            };
-            if workers == 1 {
-                work();
-            } else {
-                // Each block runs the queue's loop; a block that starts late finds it empty.
-                crate::pool::run(workers, workers, &|_| work());
-            }
-            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-            results.sort_by_key(|(index, _)| *index);
-            // Tower by tower, piece by piece in shot order: the first shot that crossed, the
-            // first that did not settle, the largest estimate.
-            for (at, tower) in towers.iter().enumerate() {
-                let (mut inside, mut unsettled) = (None, None);
-                for (_, found) in results.iter().filter(|(index, _)| meta[*index] == at) {
-                    out.estimate = out.estimate.max(found.estimate);
-                    out.estimates[at] = out.estimates[at].max(found.estimate);
-                    out.non_sway_estimates[at] = out.non_sway_estimates[at].max(found.estimate);
-                    inside = inside.or(found.inside);
-                    unsettled = unsettled.or(found.unsettled);
-                }
-                if unsettled.is_some() {
-                    out.settled = false;
-                }
+            let env = ShotPieceEnv { threads, towers, shots, readers: &readers, signed: &signed, cancelled };
+            let tower_summary = evaluate_shot_pieces(&env, &mut out, &read_one)?;
+            for (at, (tower, TowerReadSummary { inside, unsettled })) in
+                towers.iter().zip(tower_summary).enumerate()
+            {
                 if let Some(k) = inside {
                     out.warnings.push(Warning::about(
                         at,
@@ -1451,8 +1518,98 @@ fn contribution_with(
             }
             out.sway = sway_ledger;
         }
+        SourceId::Emitter(n) => {
+            emitter_contribution(threads, spec, n, shots, &readers, &mut out, &signed, cancelled)?;
+        }
     }
     Some(out)
+}
+
+/// Forward phase contribution of one physically-coupled infrasound emitter `n` (`TASK-S31-15`),
+/// sharing [`SoundEmitterSpec`] radiated power with the audio pipeline.
+#[allow(clippy::too_many_arguments)]
+fn emitter_contribution(
+    threads: usize,
+    spec: &SceneSpec,
+    n: usize,
+    shots: &Shots,
+    readers: &Readers,
+    out: &mut Contribution,
+    signed: &(dyn Fn(usize, f64, f64) -> f64 + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<()> {
+    let emitter = spec.emitters.get(n)?;
+    if !emitter.has_active_physical_coupling() {
+        let count = shots.total();
+        for channel in [&mut out.lower, &mut out.upper, &mut out.gradiometer] {
+            channel.resize(count, 0.0);
+        }
+        return Some(());
+    }
+    let control = ACOUSTIC_CONTROL.with(std::cell::Cell::get);
+    let medium = match control {
+        AcousticCouplingControl::IsothermalSoundSpeedControl => {
+            cav_core::acoustics::AcousticMediumState::standard_20c()
+                .with_sound_speed_law(cav_core::acoustics::SoundSpeedLaw::IsothermalControl)
+        }
+        _ => cav_core::acoustics::AcousticMediumState::standard_20c(),
+    };
+    let norm = match control {
+        AcousticCouplingControl::PeakInsteadOfRmsControl => {
+            cav_core::acoustics::PressureNorm::PeakAsRmsControl
+        }
+        _ => cav_core::acoustics::PressureNorm::Rms,
+    };
+    let waves = emitter.physical_monopole_waves(Vec3::ZERO, medium, norm);
+    let fixed_rule = FIXED_RULE.with(std::cell::Cell::get);
+    let towers = &spec.array.towers;
+    let label = &emitter.label;
+
+    let (exists, breaks, pos_fn): ((Time, Time), Vec<Time>, Place<'_>) = match &emitter.placement {
+        crate::EmitterPlacement::World { position } => {
+            let p = Vec3::from_array(*position);
+            ((Time::MIN, Time::MAX), Vec::new(), Box::new(move |_| p))
+        }
+        crate::EmitterPlacement::Body { body } => {
+            let b_idx = spec.bodies.iter().position(|b| b.label == *body)?;
+            let poses = crate::Poses::of(spec, b_idx);
+            let (from, to) = crate::Poses::window(spec.duration);
+            let breaks = poses.breaks(b_idx, from, to);
+            let exists = spec.bodies[b_idx].exists();
+            (exists, breaks, Box::new(move |t| poses.position(b_idx, t)))
+        }
+    };
+
+    let source = cav_core::acoustics::AcousticWaveBank { position: pos_fn, waves, exists, breaks };
+    let read_one = |_tower_idx: usize,
+                    reader: &Reader,
+                    tower: Vec3,
+                    readout: Time|
+     -> (cav_core::forward::Audited, bool) {
+        let audited = if fixed_rule {
+            let reading = reader.read(tower, &source, readout);
+            cav_core::forward::Audited { reading, estimate: None, halvings: 0, settled: true, nodes: 0 }
+        } else {
+            reader.read_to(tower, &source, readout, PHASE_TOLERANCE)
+        };
+        (audited, false)
+    };
+
+    let env = ShotPieceEnv { threads, towers, shots, readers, signed: &signed, cancelled };
+    let summary = evaluate_shot_pieces(&env, out, &read_one)?;
+    for (at, (tower, TowerReadSummary { unsettled, .. })) in towers.iter().zip(summary).enumerate() {
+        if let Some((k, estimate)) = unsettled {
+            out.warnings.push(Warning::about(
+                at,
+                format!(
+                    "emitter `{label}` at {}: shot {} did not settle; its estimate is {estimate:.1e} rad",
+                    tower.label,
+                    k + 1
+                ),
+            ));
+        }
+    }
+    Some(())
 }
 
 /// The world's contribution (S5): each tower reads the whole world once, since it does not move,
@@ -2717,6 +2874,109 @@ pub fn only(spec: &SceneSpec, bodies: &[usize]) -> SceneSpec {
     let mut scene = spec.clone();
     scene.bodies = bodies.iter().map(|&n| spec.bodies[n].clone()).collect();
     scene
+}
+
+/// Evaluates the full signal of `spec` with acoustic physical coupling explicitly toggled
+/// (`enabled`) and an optional [`AcousticCouplingControl`] arm (`TASK-S31-15`).
+///
+/// When `enabled == false` and `control == AcousticCouplingControl::Physical`, all emitters have
+/// `physical_coupling = false`, producing readings **bit-identical** to a scene without audio.
+/// [`AcousticCouplingControl::NonZeroResidueWhenOffControl`] adds a tiny synthetic perturbation when
+/// off to verify bit-identity detection fails.
+///
+/// # Errors
+/// As [`signal`].
+pub fn signal_with_acoustic_control(
+    spec: &SceneSpec,
+    enabled: bool,
+    control: AcousticCouplingControl,
+) -> Result<Signal, String> {
+    let mut tuned = spec.clone();
+    for emitter in &mut tuned.emitters {
+        emitter.physical_coupling = enabled;
+    }
+    let mut out = with_acoustic_control(control, || signal(&tuned))?;
+    if !enabled && control == AcousticCouplingControl::NonZeroResidueWhenOffControl {
+        for v in [&mut out.lower, &mut out.gradiometer] {
+            if let Some(first) = v.first_mut() {
+                *first += 1.0e-12;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates [`reading`] at `time` with explicit acoustic physical coupling toggle `enabled` and
+/// [`AcousticCouplingControl`] arm (`TASK-S31-15`).
+#[must_use]
+pub fn reading_with_acoustic_control(
+    spec: &SceneSpec,
+    time: impl Into<Time>,
+    enabled: bool,
+    control: AcousticCouplingControl,
+) -> Option<ReadingAt> {
+    let mut tuned = spec.clone();
+    for emitter in &mut tuned.emitters {
+        emitter.physical_coupling = enabled;
+    }
+    let mut out = with_acoustic_control(control, || reading(&tuned, time, &|| false))?;
+    if !enabled
+        && control == AcousticCouplingControl::NonZeroResidueWhenOffControl
+        && let Some(first) = out.towers.first_mut()
+    {
+        first.lower += 1.0e-12;
+        first.gradiometer += 1.0e-12;
+    }
+    Some(out)
+}
+
+/// Calibrates the vertical gradiometer sensitivity `(scale_rad_per_s2, centroid_z_above_base_m)`
+/// for `instrument` by feeding an exact unit vertical gravity gradient potential
+/// `V(z) / G = -0.5 * z^2 / G` (`T_zz = +1.0 s^-2`) through [`Reader::read`].
+#[must_use]
+pub fn gradiometer_sensitivity(instrument: &cav_core::forward::Instrument) -> (f64, f64) {
+    struct UnitVerticalGradient(f64);
+    impl cav_core::forward::Source for UnitVerticalGradient {
+        fn difference(
+            &self,
+            _tower: Vec3,
+            heights: [f64; 2],
+            lower: f64,
+            upper: f64,
+            _time: Time,
+        ) -> [f64; 2] {
+            heights.map(|h| {
+                let z_l = h + lower;
+                let z_u = h + upper;
+                -((z_u * z_u) - (z_l * z_l)) / (2.0 * self.0)
+            })
+        }
+    }
+
+    let reader = Reader::new(*instrument);
+    let reading = reader.read(Vec3::ZERO, &UnitVerticalGradient(instrument.big_g), Time::ZERO);
+    let scale = reading.gradiometer(instrument.sign);
+
+    let flight = instrument.flight(&[]);
+    let mut w_z = 0.0;
+    let mut w_tot = 0.0;
+    for node in &flight.nodes {
+        let dz = node.upper - node.lower;
+        let z_arm_mid = 0.5 * (node.upper + node.lower);
+        let contrib = node.weight * dz;
+        w_tot += contrib;
+        w_z += contrib * (0.5 * instrument.ifo_separation + z_arm_mid);
+    }
+    let centroid = if w_tot.abs() > 0.0 { w_z / w_tot } else { 0.5 * instrument.ifo_separation };
+    (scale, centroid)
+}
+
+/// Converts a tower's differential gradiometer phase `delta_phi` (radians) to measured vertical
+/// gravity gradient `T_zz` (`s^-2`) using [`gradiometer_sensitivity`], returning `None` if `scale == 0.0`.
+#[must_use]
+pub fn phase_to_gradient_s2(instrument: &cav_core::forward::Instrument, delta_phi_rad: f64) -> Option<f64> {
+    let (scale, _) = gradiometer_sensitivity(instrument);
+    if scale == 0.0 || !scale.is_finite() { None } else { Some(delta_phi_rad / scale) }
 }
 
 #[cfg(test)]

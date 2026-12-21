@@ -64,8 +64,11 @@ const READING: u8 = 2;
 /// Held meshes for the worker to keep, then a job (S19's review, I4).
 const ASSETS: u8 = 3;
 const NOTHING: u8 = 0;
-/// The world's index in a request (the floor's is `u64::MAX`, a body's its number).
+/// The world's index in a request (the floor's is `u64::MAX`, a body's its number, an
+/// acoustic emitter's its index tagged with [`EMITTER_TAG`]).
 const WORLD: u64 = u64::MAX - 1;
+/// Tag bit distinguishing `SourceId::Emitter(n)` from `SourceId::Body(n)` in wire requests.
+const EMITTER_TAG: u64 = 1u64 << 63;
 /// The length of a held mesh's hash ([`cav_sim::assets::hash`]).
 const HASH: usize = 16;
 
@@ -92,6 +95,7 @@ pub fn contribution_request(spec: &SceneSpec, source: SourceId) -> Vec<u8> {
         SourceId::Floor => u64::MAX,
         SourceId::World => WORLD,
         SourceId::Body(n) => n as u64,
+        SourceId::Emitter(n) => (n as u64) | EMITTER_TAG,
     };
     request(CONTRIBUTION, index, 0, spec)
 }
@@ -170,12 +174,14 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
             let source = match head {
                 u64::MAX => SourceId::Floor,
                 WORLD => SourceId::World,
+                n if (n & EMITTER_TAG) != 0 => SourceId::Emitter((n & !EMITTER_TAG) as usize),
                 n => SourceId::Body(n as usize),
             };
             let valid = match source {
                 SourceId::Floor => spec.floor.is_some(),
                 SourceId::World => spec.world.is_some(),
                 SourceId::Body(n) => n < spec.bodies.len(),
+                SourceId::Emitter(n) => n < spec.emitters.len(),
             };
             let made = read::shots(&spec).ok().filter(|_| valid);
             match made
@@ -794,6 +800,39 @@ mod tests {
         // A request for a body the scene does not have, or that is not a request, answers nothing.
         assert_eq!(answer(&serve(&contribution_request(&spec, SourceId::Body(7)))), Ok(Answer::Nothing));
         assert_eq!(answer(&serve(b"\x01nonsense")), Ok(Answer::Nothing));
+
+        // Acoustic emitter round-trip through contribution_request -> serve -> answer.
+        let mut with_emitter = spec;
+        with_emitter.emitters.push(cav_sim::SoundEmitterSpec {
+            label: "infra".into(),
+            placement: cav_sim::EmitterPlacement::World { position: [0.0, 0.0, -5.0] },
+            kind: cav_sim::SoundEmitterKind::Tone { frequency_hz: 1.0, phase_turns: 0.0 },
+            power_w: 1.0,
+            band_power_w: None,
+            infra_power_w: None,
+            physical_coupling: true,
+            directivity: cav_sim::EmitterDirectivity::Monopole,
+            gain_law: cav_sim::EmitterGainLaw::FreeField,
+        });
+        let em_req = contribution_request(&with_emitter, SourceId::Emitter(0));
+        let Ok(Answer::Contribution(em_contrib)) = answer(&serve(&em_req)) else {
+            panic!("emitter contribution round-trip")
+        };
+        assert_eq!(
+            em_contrib,
+            read::contribution(
+                &with_emitter,
+                SourceId::Emitter(0),
+                &read::shots(&with_emitter).unwrap(),
+                &|| false
+            )
+            .unwrap()
+        );
+        // Out-of-bounds emitter answers Nothing.
+        assert_eq!(
+            answer(&serve(&contribution_request(&with_emitter, SourceId::Emitter(4)))),
+            Ok(Answer::Nothing)
+        );
         // A warning keeps its tower, and "all towers".
         let mut out = Writer::default();
         out.warnings(&[Warning::about(2, "x"), Warning::general("y")]);

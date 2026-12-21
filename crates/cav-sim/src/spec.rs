@@ -165,11 +165,11 @@ pub struct SceneSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-stage" = "forward"))]
     pub wind: Option<crate::rig::SwayWindSpec>,
-    /// User-placed acoustic emitters (`TASK-S31-10`, `docs/research/audio.md` §§4.1, 8). Not
-    /// written when empty.
+    /// User-placed acoustic emitters (`TASK-S31-10`, `TASK-S31-15`, `docs/research/audio.md`
+    /// §§4.1, 4.3, 4.4, 8). Not written when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 256))]
-    #[schemars(extend("x-stage" = "nothing"))]
+    #[schemars(extend("x-stage" = "forward"))]
     pub emitters: Vec<crate::audio::SoundEmitterSpec>,
 }
 
@@ -2641,6 +2641,8 @@ mod tests {
                 kind: crate::audio::SoundEmitterKind::Tone { frequency_hz: 440.0, phase_turns: 0.0 },
                 power_w: 0.01,
                 band_power_w: None,
+                infra_power_w: Some([0.0; 9]),
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Monopole,
                 gain_law: crate::audio::EmitterGainLaw::FreeField,
             },
@@ -2657,6 +2659,8 @@ mod tests {
                 },
                 power_w: 0.05,
                 band_power_w: Some([0.005; 8]),
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Dipole { weight: 0.5, axis: [1.0, 0.0, 0.0] },
                 gain_law: crate::audio::EmitterGainLaw::GroundPlane,
             },
@@ -2672,6 +2676,8 @@ mod tests {
                 },
                 power_w: 0.04,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Cardioid { axis: [0.0, 1.0, 0.0] },
                 gain_law: crate::audio::EmitterGainLaw::GroundPlane,
             },
@@ -2681,6 +2687,8 @@ mod tests {
                 kind: crate::audio::SoundEmitterKind::Wind { mean_speed_m_s: 8.0, u_star_m_s: 0.5, seed: 9 },
                 power_w: 2.0e-4,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Monopole,
                 gain_law: crate::audio::EmitterGainLaw::FreeField,
             },
@@ -2690,6 +2698,8 @@ mod tests {
                 kind: crate::audio::SoundEmitterKind::BandNoise { seed: 11 },
                 power_w: 0.01,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Monopole,
                 gain_law: crate::audio::EmitterGainLaw::FreeField,
             },
@@ -2703,6 +2713,8 @@ mod tests {
                 },
                 power_w: 0.02,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: crate::audio::EmitterDirectivity::Monopole,
                 gain_law: crate::audio::EmitterGainLaw::FreeField,
             },

@@ -405,7 +405,8 @@
 # Opt Wave 4 (Pages responsiveness & p90 spikes): +6 quick tests (cav-sim: build_flat_light_with_resident_matches_cold_world_build, select_hysteresis_and_split_source_errors_match_contract; cav-render: ray_cap_decayed_slope_prevents_ninth_frame_explosion, clipmap_invalidate_box_only_marks_overlapping_cells_pending_disjointly; cav-engine: unsaved_cache_tracks_edits_undo_redo_and_save; cav-app: layout_reset_for_clears_fields_while_preserving_capacity): 2318 + 6 = 2324.
 # feat/clipped-polyhedra-lods-and-plic (Pieces Slice 2): +6 quick tests (cav-render::pieces::tests): 2324 + 6 = 2330.
 # TASK-S6-36 (Sway far merge with second-moment ledger & lod-transitions §10 hysteresis): +9 quick tests (+3 in cav-core::sway::tests, +1 in cav-sim::sway_ledger::tests, +5 in cav-sim::sway_far_merge): 2330 + 9 = 2339.
-quick 2339
+# TASK-S31-15 (Audio physical coupling, first half, SA-15b..d): +8 quick tests (+2 in cav-core::acoustics::tests, +1 in cav-audio::tests, +1 in cav-sim::audio::tests, +3 in cav-sim::acoustic_coupling, +1 in cav-engine::forward::tests): 2339 + 8 = 2347.
+quick 2347
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views
