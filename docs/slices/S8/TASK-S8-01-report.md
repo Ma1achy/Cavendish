@@ -34,17 +34,18 @@ Crate placement:
   - `FluidGpu::new` validates `FluidParams`, enforces binary `0/1` `vol_frac` (fractional cut cells land in `TASK-S8-02`), and checks `max_storage_buffer_binding_size`. `FluidGpu::step` / `step_timed` validate `dt`, `omega`, and `PressureSolver` (`Multigrid` or `RbSor` via explicit `GpuPressureMode`, rejecting `Mgpcg`/`Pcg`), and document one-step-per-encoder submission when `dt`/`params` vary.
   - Declares 7 `var<storage,` bindings in `fluid.wgsl` (`<= 6` bound per compute pass, within WebGPU's 8-buffer default), packs `(ax, ay, az, is_fluid)` into a single `vec4<f32>` buffer per multigrid level, allocates all resources via `cav_render::tracked` (`GpuMemoryKind::Other`, `Globals`, `Readback`), and registers `("fluid", &["fluid.wgsl"])` in `xtask/src/web.rs` `WGSL_MODULES`.
 - **GPU parity & conservation tests** (`crates/cav-render/tests/gpu_fluid.rs`):
-  - `gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence` (50-step obstacle-free & obstacle F3 conservation/parity, step-1 F2 `<= 1e-6 * div_before`, GPU Helmholtz parity & residual, validation checks, and paired unprojected/non-conservative controls) and `gpu_fluid_hydrostatic_rest_invariance_and_memory_ledger` (50-step F1 rest invariance with and without solid obstacles, `GpuLedger`/`PR-M3`, `GpuTimer`), compile-verified with `cargo test -p cav-render --test gpu_fluid --no-run` and **pending execution on the GTX 1660 SUPER** by the coordinator (`cargo xtask gpu`).
+  - `gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence` (50-step obstacle-free & obstacle F3 conservation/parity, step-1 F2 `<= 1e-6 * div_before`, GPU Helmholtz parity & residual, validation checks, and paired unprojected/non-conservative controls) and `gpu_fluid_hydrostatic_rest_invariance_and_memory_ledger` (50-step F1 rest invariance with and without solid obstacles, `GpuLedger`/`PR-M3`, `GpuTimer`) — verified on the NVIDIA GeForce GTX 1660 SUPER (`2/2 passed` in `3.55 s`).
 
-### Verification ledger (post-edit CPU & compile checks)
+### Verification ledger (CPU, WebAssembly & GTX 1660 SUPER GPU)
 - **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
 - **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings across all 17 crates).
 - **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
-- **GPU test binary compile check:** `cargo test -p cav-render --test gpu_fluid --no-run` — passed (exit `0`, produced `tests/gpu_fluid.rs` test binary).
+- **GTX 1660 SUPER GPU tests (`cargo test -p cav-render --test gpu_fluid -- --test-threads=1 --nocapture`):** **2 passed; 0 failed** in `3.55 s`:
+  - `gpu_fluid_hydrostatic_rest_invariance_and_memory_ledger` — passed (50-step obstacle & obstacle-free rest invariance `== 0.0`, `GpuLedger`/`PR-M3` accounting, `GpuTimer`).
+  - `gpu_fluid_matches_f32_cpu_twin_conserves_mass_and_projects_divergence` — passed; measured 50-step `16^3` obstacle GPU-vs-CPU `f32` parity: `du = 2.235e-8`, `dv = 2.980e-8`, `dw = 5.960e-8`, `dtheta = 2.384e-7`, `dp = 1.073e-7`, `worst = 2.384e-7` (`< 1e-4`), step-1 `<= 1e-6 * div_before`, Helmholtz parity & residual `< 1e-5`, and 50-step sealed-box scalar conservation `< 1e-5`.
 - **Non-GPU unit & grammar tests (via `cargo-s25.ps1`):**
   - `cargo test -p cav-core --lib -- --skip slow_` — `495 passed; 0 failed; 21 ignored; 8 filtered out` (includes `f1`–`f5` and `NaN` propagation in `fluid::tests`).
   - `cargo test -p cav-render --lib -- --skip gpu_ --skip slow_` — `224 passed; 0 failed; 4 ignored; 18 filtered out` (includes `fluid::tests::f5_fluid_wgsl_validates_for_core_webgpu_and_storage_limit`).
   - `cargo test -p cav-render --test wgsl_grammar` — `3 passed; 0 failed` (including `every_shipped_wgsl_module_keeps_the_spec_s_operator_grammar` covering `fluid.wgsl`).
   - `cargo test -p xtask -- --skip slow_` — `71 passed; 0 failed; 2 filtered out` (includes `the_crates_depend_as_the_plan_says`, `every_library_crate_warns_of_missing_docs`, `only_cav_prof_alloc_permits_unsafe_code`, `the_committed_floors_file_names_both_tiers`, and `the_progress_grid_s_tasks_are_readable`).
 - **Test floors & task status:** `xtask/floors.txt` updated to `quick 2369` (`+7`) and `gpu 242` (`+2`); `plan/tasks.yaml` updated with `TASK-S8-01` `status: done`.
-- **GPU execution status:** **Pending** GTX 1660 SUPER hardware run (`cargo xtask gpu` / `cargo nextest run -p cav-render --test gpu_fluid`).
