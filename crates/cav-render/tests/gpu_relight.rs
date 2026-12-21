@@ -527,7 +527,11 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         "double-edit begin_fade must preserve active mid-fade blend instead of popping to previous target"
     );
 
-    // Natural step_fade completion (`dt_s >= duration_s`) settles bit-identically and releases fade VRAM.
+    // Natural step_fade completion (`dt_s >= duration_s`) settles bit-identically and releases all
+    // 6 temporary fade textures (`6 * 64 * 64 * 384 * 8 = 75_497_472 B = 72 MiB`).
+    const FADE_TEXTURES_BYTES: u64 = 6 * 64 * 64 * 384 * 8;
+    let active2_vram = vol.vram_bytes();
+    assert!(active2_vram >= base_vram + FADE_TEXTURES_BYTES);
     {
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let done_alpha = vol.step_fade(&gpu, &mut encoder, DEFAULT_RELIGHT_FADE_SECS + 0.05);
@@ -536,7 +540,12 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         assert!((done_alpha - 1.0).abs() < 1e-6);
     }
     assert!(!vol.relight_fade().is_active());
-    assert_eq!(vol.vram_bytes(), base_vram, "settled fade must release temporary fade VRAM");
+    let settled_vram = vol.vram_bytes();
+    assert_eq!(
+        active2_vram - settled_vram,
+        FADE_TEXTURES_BYTES,
+        "settled fade must release all 72 MiB of temporary fade textures"
+    );
     let final_display = vol.read_display_level(&gpu, 0).expect("settled display");
     assert_eq!(final_display, settled2_bytes[0]);
 
@@ -547,10 +556,10 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         gpu.queue.submit([encoder.finish()]);
         gpu.wait_idle().expect("idle");
     }
-    assert!(vol.vram_bytes() > base_vram);
+    assert_eq!(vol.vram_bytes(), settled_vram + FADE_TEXTURES_BYTES);
     vol.set_relight_fade(&gpu, RelightFade::disabled());
     assert!(!vol.relight_fade().is_active());
-    assert_eq!(vol.vram_bytes(), base_vram);
+    assert_eq!(vol.vram_bytes(), settled_vram);
     assert_eq!(vol.read_display_level(&gpu, 0).expect("disabled display"), settled2_bytes[0]);
     vol.set_relight_fade(&gpu, RelightFade::default());
 
