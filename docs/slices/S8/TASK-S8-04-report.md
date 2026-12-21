@@ -54,7 +54,7 @@ Crate placement:
 - **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings across all 17 crates).
 - **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
 - **Nextest `cav-core` fluid suite (`cargo nextest run -p cav-core --lib -E 'test(fluid::tests)' --no-capture`):** `16 passed; 0 failed` (`546.062 s` sequential; quick tests `<= 0.443 s` each, `slow_` tests up to `180.059 s` within `360 s` `.config/nextest.toml` watchdog).
-- **Nextest `cav-render` fluid suite (`cargo nextest run -p cav-render --lib -E 'test(fluid::tests)' --no-capture`):** `2 passed; 0 failed` in `0.039 s` (`f5_fluid_wgsl`: `0.022 s`, `hc1_fluid_gpu_param_guard`: `0.012 s`).
+- **Nextest `cav-render` fluid suite (`cargo nextest run -p cav-render --lib -E 'test(fluid::tests)' --no-capture`):** `2 passed; 0 failed` in `0.039 s` (`f5_fluid_wgsl`: `0.022 s`, `hc1_fluid_device_param_guard`: `0.012 s`).
 - **`xtask` suite (`cargo test -p xtask -- --skip slow_`):** `71 passed; 0 failed; 2 filtered out` in `14.03 s`.
-- **Test floors & task status:** Merged `origin/main` (`1082e9b2`); `xtask/floors.txt` updated to `quick 2388` (`+3`), `gpu 247` (`+0`), `slow 95` (`+8`), `oracle 72` (`+0`); `plan/tasks.yaml` marks `TASK-S8-04` `status: done`.
+- **Test floors & task status:** Merged `origin/main` (`7b31b9e6`); `xtask/floors.txt` updated to `quick 2391` (`+3`), `gpu 247` (`+0`), `slow 95` (`+8`), `oracle 72` (`+0`); `plan/tasks.yaml` marks `TASK-S8-04` `status: done`.
 

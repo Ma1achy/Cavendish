@@ -990,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn hc1_fluid_gpu_param_guard_rejects_cavity_only_options() {
+    fn hc1_fluid_device_param_guard_rejects_cavity_only_options() {
         use cav_core::fluid::{DomainThermalBoundaries, DomainWallSlip};
 
         assert!(validate_gpu_params(&FluidParams::default()).is_ok());
