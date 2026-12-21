@@ -57,6 +57,7 @@ pub mod clouds;
 pub mod constants;
 pub mod defaults;
 pub mod density;
+pub mod fluid;
 pub mod forward;
 pub mod maths;
 pub mod npy;

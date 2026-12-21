@@ -1104,16 +1104,20 @@ pub fn compile_emitter_source(
 
     let src = match &emitter.kind {
         SoundEmitterKind::Tone { frequency_hz, phase_turns } => {
-            let ear_bands = emitter.band_power_w.unwrap_or_else(|| {
+            let ear_bands = if let Some(explicit) = emitter.band_power_w {
+                explicit
+            } else if *frequency_hz < cav_audio::EAR_BAND_MIN_HZ && emitter.infra_power_w.is_none() {
+                [0.0; EAR_BANDS]
+            } else {
                 let mut bands = [0.0; EAR_BANDS];
                 bands[SoundSource::octave_band_for_hz(*frequency_hz)] = emitter.power_w;
                 bands
-            });
+            };
             SoundSource::try_new(
                 id,
                 attachment,
                 ear_bands,
-                [0.0; INFRA_BANDS],
+                emitter.effective_infra_power_w(),
                 directivity,
                 gain_law,
                 Generator::Tone { frequency_hz: *frequency_hz, phase_turns: *phase_turns },
@@ -1126,7 +1130,7 @@ pub fn compile_emitter_source(
                 id,
                 attachment,
                 ear_bands,
-                [0.0; INFRA_BANDS],
+                emitter.effective_infra_power_w(),
                 directivity,
                 gain_law,
                 Generator::BandNoise { seed: *seed },
@@ -1134,7 +1138,7 @@ pub fn compile_emitter_source(
             .map_err(|e| e.to_string())?
         }
         SoundEmitterKind::Engine { rpm, cylinders, four_stroke, load, is_electric, phase_turns } => {
-            SoundSource::from_vehicle_engine(
+            let src = SoundSource::from_vehicle_engine(
                 id,
                 attachment,
                 &VehicleEngineSpec {
@@ -1148,10 +1152,15 @@ pub fn compile_emitter_source(
                 },
             )
             .map_err(|e| e.to_string())?
-            .with_radiation(directivity, gain_law)
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())?
+            } else {
+                src
+            }
         }
         SoundEmitterKind::Tyre { speed_m_s, scrub_speed_m_s, wheel_count, road_texture, seed } => {
-            SoundSource::from_vehicle_tyres(
+            let src = SoundSource::from_vehicle_tyres(
                 id,
                 attachment,
                 &VehicleTyreSpec {
@@ -1165,39 +1174,57 @@ pub fn compile_emitter_source(
                 },
             )
             .map_err(|e| e.to_string())?
-            .with_radiation(directivity, gain_law)
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())?
+            } else {
+                src
+            }
         }
-        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => SoundSource::from_wind_speed(
-            id,
-            attachment,
-            &WindNoiseSpec {
-                mean_speed_m_s: *mean_speed_m_s,
-                u_star_m_s: *u_star_m_s,
-                reference_power_at_10m_s_w: emitter.power_w,
-                seed: *seed,
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .with_radiation(directivity, gain_law),
+        SoundEmitterKind::Wind { mean_speed_m_s, u_star_m_s, seed } => {
+            let src = SoundSource::from_wind_speed(
+                id,
+                attachment,
+                &WindNoiseSpec {
+                    mean_speed_m_s: *mean_speed_m_s,
+                    u_star_m_s: *u_star_m_s,
+                    reference_power_at_10m_s_w: emitter.power_w,
+                    seed: *seed,
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())?
+            } else {
+                src
+            }
+        }
         SoundEmitterKind::Sample { id: sample_id, start_sample, looping } => {
             if let Some(reg) = registry {
-                reg.build_sound_source(
-                    sample_id,
-                    id,
-                    attachment,
-                    emitter.band_power_w,
-                    directivity,
-                    gain_law,
-                    *start_sample,
-                    *looping,
-                )
-                .map_err(|e| e.to_string())?
+                let src = reg
+                    .build_sound_source(
+                        sample_id,
+                        id,
+                        attachment,
+                        emitter.band_power_w,
+                        directivity,
+                        gain_law,
+                        *start_sample,
+                        *looping,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(explicit) = emitter.infra_power_w {
+                    src.with_infra_power_watts(explicit).map_err(|e| e.to_string())?
+                } else {
+                    src
+                }
             } else {
                 SoundSource::try_new(
                     id,
                     attachment,
                     [0.0; EAR_BANDS],
-                    [0.0; INFRA_BANDS],
+                    emitter.effective_infra_power_w(),
                     directivity,
                     gain_law,
                     Generator::Silence,
@@ -1708,6 +1735,8 @@ mod tests {
                 kind: SoundEmitterKind::Tone { frequency_hz: 520.0, phase_turns: 0.0 },
                 power_w: 0.01,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -1724,6 +1753,8 @@ mod tests {
                 },
                 power_w: 0.04,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -1733,6 +1764,8 @@ mod tests {
                 kind: SoundEmitterKind::Wind { mean_speed_m_s: 9.0, u_star_m_s: 0.5, seed: 19 },
                 power_w: 2.0e-4,
                 band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
                 directivity: EmitterDirectivity::Monopole,
                 gain_law: EmitterGainLaw::FreeField,
             },
@@ -1786,5 +1819,69 @@ mod tests {
             Pose::at(Vec3::new(0.0, 5.0, 1.6)),
         );
         assert_eq!(snap.sources.len(), 4);
+    }
+
+    #[test]
+    fn emitter_builders_preserve_synthesized_infrasound_and_audible_cutoff() {
+        let mut spec = cav_sim::dev::pass();
+        spec.emitters = vec![
+            SoundEmitterSpec {
+                label: "low-rpm-engine".into(),
+                placement: EmitterPlacement::World { position: [0.0, 0.0, 1.0] },
+                kind: SoundEmitterKind::Engine {
+                    rpm: 900.0,
+                    cylinders: 4,
+                    four_stroke: true,
+                    load: 0.8,
+                    is_electric: false,
+                    phase_turns: 0.0,
+                },
+                power_w: 1.0,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "wind-infra".into(),
+                placement: EmitterPlacement::World { position: [0.0, 0.0, 2.0] },
+                kind: SoundEmitterKind::Wind { mean_speed_m_s: 9.0, u_star_m_s: 0.5, seed: 7 },
+                power_w: 0.5,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+            SoundEmitterSpec {
+                label: "tone-47hz".into(),
+                placement: EmitterPlacement::World { position: [0.0, 0.0, 3.0] },
+                kind: SoundEmitterKind::Tone { frequency_hz: 47.0, phase_turns: 0.0 },
+                power_w: 0.25,
+                band_power_w: None,
+                infra_power_w: None,
+                physical_coupling: false,
+                directivity: EmitterDirectivity::Monopole,
+                gain_law: EmitterGainLaw::FreeField,
+            },
+        ];
+        assert_eq!(spec.validate(), Ok(()));
+        let (sources, _) = scene_sources_and_poses(&spec).unwrap();
+        let engine_src = &sources[sources.len() - 3];
+        let wind_src = &sources[sources.len() - 2];
+        let tone_src = &sources[sources.len() - 1];
+        assert!(
+            engine_src.total_infra_power_watts() > 0.0,
+            "Engine with infra_power_w: None must preserve synthesized infrasound power"
+        );
+        assert!(
+            wind_src.total_infra_power_watts() > 0.0,
+            "Wind with infra_power_w: None must preserve synthesized infrasound power"
+        );
+        assert!(
+            (tone_src.ear_power_watts()[0] - 0.25).abs() < 1.0e-12,
+            "47 Hz Tone sits in 63 Hz audible band and must not be muted"
+        );
     }
 }

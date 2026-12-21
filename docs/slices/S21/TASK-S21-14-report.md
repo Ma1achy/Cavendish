@@ -68,11 +68,11 @@ New non-GPU quick tests added (`+6` -> `xtask/floors.txt` `quick 2368`):
 - `cav_render::light_topk::tests::topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits`
 - `cav_render::light_topk::tests::topk_caps_desktop_web_adaptive_step_down_and_uncapped_control`
 
-### 2.4 GPU tests added (pending coordinator GTX 1660 SUPER run)
+### 2.4 GTX 1660 SUPER GPU verification results (`5/5` passed in `7.07 s`)
 
-Compiled via `cargo test -p cav-render --test gpu_light_ladder --no-run` and registered in `xtask/floors.txt` (`+5` -> `gpu 245`) in [`crates/cav-render/tests/gpu_light_ladder.rs`](../../../crates/cav-render/tests/gpu_light_ladder.rs); not yet executed per worktree rules (awaiting coordinator GPU test pass):
-- `gpu_t11_t15_emissive_quality_ladder_vram_and_renders`
-- `gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control`
-- `gpu_t15_flood_fill_camera_walk_stays_world_anchored`
-- `gpu_t11_topk_caps_web_profile_and_uncapped_control`
-- `gpu_t11_topk_msaa4_display_and_hdr_routes`
+Executed on the build PC's NVIDIA GeForce GTX 1660 SUPER via `cargo test -p cav-render --test gpu_light_ladder -- --test-threads=1 --nocapture` and registered in `xtask/floors.txt` (`+5` -> `gpu 247`, `quick 2385` after merging `origin/main` `e8a6f3f3`) in [`crates/cav-render/tests/gpu_light_ladder.rs`](../../../crates/cav-render/tests/gpu_light_ladder.rs):
+- `gpu_t11_t15_emissive_quality_ladder_vram_and_renders` — **Passed** (all 5 rungs `Data 0 B == Off 0 B`, `GlowOnly 0 B`, `FloodFill ~2.0 MiB` + zero pending clipmap work, `LightVolume`, `TopK` shadowed delta over `LightVolume`, and step-down VRAM release to `0 B`)
+- `gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control` — **Passed**
+- `gpu_t15_flood_fill_camera_walk_stays_world_anchored` — **Passed**
+- `gpu_t11_topk_caps_web_profile_and_uncapped_control` — **Passed** (with persistent `PaneTarget`s isolating `ForceZeroHistory` at `frame_index == 1` via `draw_complete`, plus `TopKCaps::web()` and `Uncapped` control)
+- `gpu_t11_topk_msaa4_display_and_hdr_routes` — **Passed** (4× MSAA Display + HDR + two simultaneously live `PaneTarget`s)

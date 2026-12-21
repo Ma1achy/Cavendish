@@ -61,7 +61,7 @@ pub fn tier(root: &Path) -> Result<(), String> {
 
 /// The renderer's WGSL modules as the page makes them: a module of several files is the files
 /// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
-const WGSL_MODULES: [(&str, &[&str]); 28] = [
+const WGSL_MODULES: [(&str, &[&str]); 29] = [
     ("shaders", &["shaders.wgsl"]),
     ("rig", &["rig.wgsl"]),
     ("depth_resolve", &["depth_resolve.wgsl"]),
@@ -106,6 +106,7 @@ const WGSL_MODULES: [(&str, &[&str]); 28] = [
     ("haze", &["tone.wgsl", "light_fetch.wgsl", "haze.wgsl"]),
     ("haze_composite", &["haze_composite.wgsl"]),
     ("rain", &["rain.wgsl"]),
+    ("fluid", &["fluid.wgsl"]),
     ("topk", &["topk.wgsl"]),
     ("topk_composite", &["topk_composite.wgsl"]),
 ];
