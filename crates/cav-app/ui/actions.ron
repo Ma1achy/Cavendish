@@ -190,6 +190,8 @@
         (id: "audio-full", label: "full (R4, native)", menu: "Scene/Audio", line: "audio full", about: "enable R4 full traced propagation on desktop"),
         (id: "audio-headphones", label: "Headphones", menu: "Scene/Audio", line: "audio headphones", rule: true, about: "spatialise live audio for headphones (Woodworth ITD / HRTF)"),
         (id: "audio-speakers", label: "Speakers", menu: "Scene/Audio", line: "audio speakers", about: "spatialise live audio for stereo speakers (equal-power / FOA)"),
+        (id: "audio-sonify-on", label: "Sonification on", menu: "Scene/Audio", line: "audio sonify on", rule: true, about: "enable non-physical data sonification bus (audification & earcons)"),
+        (id: "audio-sonify-off", label: "Sonification off", menu: "Scene/Audio", line: "audio sonify off", about: "disable non-physical data sonification bus"),
 
         // Array
         (id: "select-tower-1", label: "tower 1", menu: "Array/Select tower", line: "select tower 1", scope: "viewport", keys: ["1"], needs: Tower(1), about: "select tower 1"),

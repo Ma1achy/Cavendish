@@ -31,11 +31,13 @@ the tests that hold them are in `crates/cav-audio/src/tests.rs`,
 `output_mode_headphones_vs_speakers_and_debug_overlay_extraction_hold`,
 `audio_rays_and_probes_debug_views_toggle_independently`,
 `audio_overlay_draws_listener_sources_rays_and_probes_and_nothing_when_off`,
-`s31_11_quality_ladder_badges_over_budget_control_output_mode_and_overlays`). The design is
-`docs/research/audio.md` §§2.1, 2.2, 2.3, 2.6, 3.4, 4.1, 6.1, 8, 9.1 and 9.2; the records are
+`s31_11_quality_ladder_badges_over_budget_control_output_mode_and_overlays`,
+`sa19_sonification_audification_earcons_bus_isolation_and_controls`, and
+`s31_12_sonification_toggle_badges_and_journal_isolation`). The design is
+`docs/research/audio.md` §§2.1, 2.2, 2.3, 2.6, 3.4, 4.1, 6.1, 7, 8, 9.1 and 9.2; the records are
 `docs/slices/S31/TASK-S31-02-report.md`, `docs/slices/S31/TASK-S31-03-report.md`,
-`docs/slices/S31/TASK-S31-04-report.md`, `docs/slices/S31/TASK-S31-05-report.md`, and
-`docs/slices/S31/TASK-S31-11-report.md`.
+`docs/slices/S31/TASK-S31-04-report.md`, `docs/slices/S31/TASK-S31-05-report.md`,
+`docs/slices/S31/TASK-S31-11-report.md`, and `docs/slices/S31/TASK-S31-12-report.md`.
 
 ## The rules
 
