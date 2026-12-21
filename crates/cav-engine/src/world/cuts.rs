@@ -118,10 +118,18 @@ impl Default for PaneCut {
     }
 }
 
+fn advance_stamp(cursor: &mut u64) -> u64 {
+    let stamp = *cursor;
+    let next = stamp.wrapping_add(1);
+    *cursor = if next == 0 { 1 } else { next };
+    stamp
+}
+
 /// Every pane's cut, over one world's [`LiveCut`].
 pub struct PaneCuts {
     live: Option<LiveCut>,
     live_id: u64,
+    next_handover_stamp: u64,
     world: Option<Arc<World>>,
     panes: Vec<PaneCut>,
     /// Coarse bricks made, in all (the `cut.builds` counter's total).
@@ -148,6 +156,7 @@ impl Default for PaneCuts {
         Self {
             live: None,
             live_id: 0,
+            next_handover_stamp: 1,
             world: None,
             panes: Vec::new(),
             built: 0,
@@ -280,7 +289,7 @@ impl PaneCuts {
                 0,
                 None,
             );
-            changed |= Self::keep(&mut self.panes[pane], view, None, run);
+            changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
         }
         changed
     }
@@ -315,6 +324,7 @@ impl PaneCuts {
             if !take || self.live.is_none() {
                 changed |= !self.panes[pane].list.is_empty();
                 self.panes[pane] = PaneCut::default();
+                self.panes[pane].handover_stamp = advance_stamp(&mut self.next_handover_stamp);
                 continue;
             }
             let budget = self.pane_budget(pane);
@@ -347,7 +357,8 @@ impl PaneCuts {
                 0,
                 None,
             );
-            changed |= Self::keep(&mut self.panes[pane], view, Some(centre), run);
+            changed |=
+                Self::keep(&mut self.panes[pane], view, Some(centre), run, &mut self.next_handover_stamp);
             self.panes[pane].last_refresh_key = Some(refresh_key);
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
@@ -356,7 +367,13 @@ impl PaneCuts {
 
     /// Stores `run` as `slot`'s cut while keeping `slot`'s [`Handover`] and [`GpuReady`] across
     /// frames. True when its `drawn` or `needed` list differs from before.
-    fn keep(slot: &mut PaneCut, view: View, centre: Option<Vec3>, run: LiveRun) -> bool {
+    fn keep(
+        slot: &mut PaneCut,
+        view: View,
+        centre: Option<Vec3>,
+        run: LiveRun,
+        stamp_cursor: &mut u64,
+    ) -> bool {
         let state = run.cut.state();
         let list: Vec<Entry> = run.cut.drawn;
         let needed: Vec<Entry> = run.cut.needed;
@@ -379,7 +396,7 @@ impl PaneCuts {
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
         if payload_changed {
-            slot.handover_stamp = slot.handover_stamp.wrapping_add(1).max(1);
+            slot.handover_stamp = advance_stamp(stamp_cursor);
         }
         if changed || run.provisional > 0 {
             slot.fast_forward_cache = None;
@@ -437,7 +454,7 @@ impl PaneCuts {
                 );
                 made += run.built;
                 progressed |= run.built > 0 || run.provisional < prev_prov;
-                changed |= Self::keep(&mut self.panes[pane], view, None, run);
+                changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
             }
             if !progressed {
                 // Nothing could be made (a node over its caps): what is left is drawn as it is.
@@ -548,6 +565,7 @@ impl PaneCuts {
         let tree = live.tree();
         let mut changed = false;
         let mut moves = 0u64;
+        let stamp_cursor = &mut self.next_handover_stamp;
         for pane in &mut self.panes {
             if pane.view.is_none() {
                 continue;
@@ -595,7 +613,7 @@ impl PaneCuts {
                         changed = true;
                     }
                     if after_drawn != before_drawn {
-                        pane.handover_stamp = pane.handover_stamp.wrapping_add(1).max(1);
+                        pane.handover_stamp = advance_stamp(stamp_cursor);
                     }
                     pane.waiting.clear();
                     pane.held = 0;
@@ -609,7 +627,7 @@ impl PaneCuts {
                 });
             moves += step.moves.len() as u64;
             if drawn_changed {
-                pane.handover_stamp = pane.handover_stamp.wrapping_add(1).max(1);
+                pane.handover_stamp = advance_stamp(stamp_cursor);
             }
             if drawn_changed || step.waiting != pane.waiting {
                 changed = true;

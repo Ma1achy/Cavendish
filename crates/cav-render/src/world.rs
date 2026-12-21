@@ -4628,8 +4628,8 @@ pub struct WorldGpu {
     sway_rules: Vec<[f32; 4]>,
     /// Content hash of [`Self::sway_rules`].
     sway_rules_hash: u64,
-    /// Content hash of the raw `MaterialSpec::sway` table passed to [`Self::sync_visual_sway_materials`].
-    sway_materials_hash: Option<u64>,
+    /// `(any_sway, raw_hash)` of the `MaterialSpec::sway` table passed to [`Self::sync_visual_sway_from_materials`].
+    sway_materials_hash: Option<(bool, u64)>,
     /// Content hash of the raw `rules` slice last passed to [`Self::set_visual_sway`].
     raw_sway_rules_hash: Option<u64>,
     /// Cached maximum world sway vertex inflation amplitude in metres across [`Self::sway_rules`].
@@ -5573,13 +5573,13 @@ impl WorldGpu {
                 }
             }
         }
-        let mat_hash = if any_sway { h.finish() } else { 0 };
-        if self.sway_materials_hash == Some(mat_hash) {
+        let mat_key = (any_sway, if any_sway { h.finish() } else { 0 });
+        if self.sway_materials_hash == Some(mat_key) {
             return self.max_sway_inflate;
         }
         let rules = if any_sway { cav_sim::materials::sway_rules(materials) } else { Vec::new() };
         self.set_visual_sway(self.wind_state, rules);
-        self.sway_materials_hash = Some(mat_hash);
+        self.sway_materials_hash = Some(mat_key);
         self.max_sway_inflate
     }
 
@@ -5689,6 +5689,7 @@ impl WorldGpu {
         if self.surface_min_level.0 != clamped {
             self.surface_min_level = SurfaceMinLevel(clamped);
             self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
+            self.handover_evict_dirty = true;
         }
     }
 
@@ -14603,6 +14604,30 @@ mod tests {
         let inf_updated = via_sync.sync_visual_sway_from_materials(&mats);
         assert!(inf_updated > inf_sync);
         assert!(via_sync.seal_cache_epoch > epoch_before);
+
+        // Some -> None -> Some transition clears to rigid and restores sway identically.
+        let saved_sway = mats[1].sway;
+        mats[1].sway = None;
+        let inf_rigid = via_sync.sync_visual_sway_from_materials(&mats);
+        assert_eq!(inf_rigid, 0.0);
+        assert!(via_sync.sway_rules.is_empty());
+        assert_eq!(via_sync.sway_materials_hash, Some((false, 0)));
+        mats[1].sway = saved_sway;
+        let inf_restored = via_sync.sync_visual_sway_from_materials(&mats);
+        assert_eq!(inf_restored.to_bits(), inf_updated.to_bits());
+
+        // Interleaving `set_visual_sway` invalidates `sway_materials_hash` so `sync_visual_sway_from_materials`
+        // re-establishes material rules cleanly instead of returning a stale cached amplitude.
+        via_sync.set_visual_sway(wind, Vec::new());
+        assert!(via_sync.sway_materials_hash.is_none());
+        let inf_re_synced = via_sync.sync_visual_sway_from_materials(&mats);
+        assert_eq!(inf_re_synced.to_bits(), inf_updated.to_bits());
+
+        // Changing `set_surface_min_level` must mark `handover_evict_dirty` so stale surfaces evict
+        // even without a `WorldFrame::revision` bump.
+        via_sync.handover_evict_dirty = false;
+        via_sync.set_surface_min_level(2);
+        assert!(via_sync.handover_evict_dirty);
     }
 
     #[test]

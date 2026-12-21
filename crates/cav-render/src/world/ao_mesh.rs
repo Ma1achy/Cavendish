@@ -606,32 +606,32 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
                         let allow_merge = sway_grid.is_none() || super::sway_byte_allows_merge(sway_byte);
                         let mut width = 1usize;
                         if allow_merge && ao::constant_along_u(byte) {
-                            let max_w = (active_rows[b] >> a).trailing_ones() as usize;
+                            let merge_row = if fast_uniform_zero_ao {
+                                active_rows[b] & !zero_ao_rows[b]
+                            } else {
+                                active_rows[b]
+                            };
+                            let max_w = (merge_row >> a).trailing_ones() as usize;
                             while width < max_w && grids[b][a + width] == key {
                                 width += 1;
                             }
                         }
                         let w_mask = (u32::MAX >> (32 - width)) << a;
                         active_rows[b] &= !w_mask;
-                        if fast_uniform_zero_ao {
-                            zero_ao_rows[b] &= !w_mask;
-                        }
                         let mut height = 1usize;
                         if allow_merge && ao::constant_along_v(byte) {
-                            while b + height < 32
-                                && (active_rows[b + height] & w_mask) == w_mask
-                                && (a..a + width).all(|x| {
-                                    if fast_uniform_zero_ao && ((zero_ao_rows[b + height] >> x) & 1) != 0 {
-                                        false
-                                    } else {
-                                        grids[b + height][x] == key
-                                    }
-                                })
-                            {
-                                active_rows[b + height] &= !w_mask;
-                                if fast_uniform_zero_ao {
-                                    zero_ao_rows[b + height] &= !w_mask;
+                            while b + height < 32 {
+                                let row_mask = if fast_uniform_zero_ao {
+                                    active_rows[b + height] & !zero_ao_rows[b + height]
+                                } else {
+                                    active_rows[b + height]
+                                };
+                                if (row_mask & w_mask) != w_mask
+                                    || !(a..a + width).all(|x| grids[b + height][x] == key)
+                                {
+                                    break;
                                 }
+                                active_rows[b + height] &= !w_mask;
                                 height += 1;
                             }
                         }
@@ -1111,5 +1111,72 @@ mod tests {
         // Multi-material mixed chunk with dense random features and all 6 neighbours.
         let mixed = random(77, 0.35);
         verify_with_nbs(&mixed, nbs);
+
+        // Cross-chunk `AO_SCRATCH.grids` reuse: mesh a uniform step wall first so stale
+        // `constant_along_u` keys populate `grids`, then mesh another uniform rigid chunk with
+        // zero-AO faces adjacent to darkened steps and mixed `sway_grid: Some(...)`.
+        let stale_donor =
+            dense(|[x, y, z]| u8::from(z <= 11 || (z == 12 && y == 11 && (10..=14).contains(&x))));
+        verify_with_nbs(&stale_donor, [None; 6]);
+        let trap_target =
+            dense(|[x, y, z]| u8::from(z <= 11 || (z == 12 && y == 11 && (10..=12).contains(&x))));
+        verify_with_nbs(&trap_target, [None; 6]);
+
+        let trap_chunk = cells_of(&trap_target);
+        let trap_padded = Padded::new(&trap_chunk, nbs);
+        let sway_grid: Vec<u8> = (0..CHUNK_CELLS)
+            .map(|idx| match idx % 4 {
+                0 => 0,
+                1 => 1,
+                2 => 0x15,
+                _ => 2,
+            })
+            .collect();
+        let mut sway_mesh = Mesh::default();
+        let mut sway_out = Vec::new();
+        greedy_mesh_chunk_ao_with_sway_into(
+            &trap_chunk,
+            nbs,
+            0,
+            Some(&sway_grid),
+            &mut sway_mesh,
+            &mut sway_out,
+        );
+        let sway_qs = quads(&sway_mesh);
+        assert_eq!(sway_out.len(), sway_qs.len());
+        let mut covered_sway = HashMap::new();
+        for (q_idx, &(face, plane, a, b, width, height, material, byte)) in sway_qs.iter().enumerate() {
+            for j in 0..height {
+                for i in 0..width {
+                    let p = cell_of(face, plane, a, b, i, j);
+                    *covered_sway.entry((face, p)).or_insert(0u32) += 1;
+                    assert_eq!(trap_padded.material(p), material + 1);
+                    let cell_idx = cell_index([p[0] as u32, p[1] as u32, p[2] as u32]);
+                    assert_eq!(sway_out[q_idx], sway_grid[cell_idx], "face {face} cell {p:?} sway mismatch");
+                    let oracle = ao::corners(trap_padded.face_ao(p, face));
+                    for cv in 0..2 {
+                        for cu in 0..2 {
+                            let u = (i + cu) as f32 / width as f32;
+                            let v = (j + cv) as f32 / height as f32;
+                            let got = ao::interpolated(byte, u, v);
+                            assert!(
+                                (got - f32::from(oracle[(cu + 2 * cv) as usize])).abs() <= 1e-5,
+                                "sway face {face} cell {p:?} AO mismatch"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let plain_trap_qs = quads(&greedy_mesh_chunk(&trap_chunk, nbs, 0));
+        let mut want_sway_cells = HashMap::new();
+        for &(face, plane, a, b, width, height, _, _) in &plain_trap_qs {
+            for j in 0..height {
+                for i in 0..width {
+                    want_sway_cells.insert((face, cell_of(face, plane, a, b, i, j)), 1u32);
+                }
+            }
+        }
+        assert_eq!(covered_sway, want_sway_cells);
     }
 }

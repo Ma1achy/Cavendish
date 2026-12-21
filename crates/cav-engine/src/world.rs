@@ -1008,6 +1008,17 @@ impl std::fmt::Debug for Streaming {
     }
 }
 
+static NEXT_FRAME_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_frame_revision() -> u64 {
+    loop {
+        let rev = NEXT_FRAME_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if rev != 0 {
+            return rev;
+        }
+    }
+}
+
 impl Streaming {
     /// A streaming held to `caps`, each at most its constant ([`MAX_RESIDENT`],
     /// [`MAX_RESIDENT_BYTES`]): for tests that reach the caps with a small scene. The engine's
@@ -1020,8 +1031,7 @@ impl Streaming {
     }
 
     fn bump_frame_revision(&mut self) {
-        let next = self.frame.revision.wrapping_add(1);
-        self.frame.revision = if next == 0 { 1 } else { next };
+        self.frame.revision = next_frame_revision();
     }
 
     /// The caps it holds itself to.
@@ -1322,6 +1332,7 @@ impl Streaming {
                 cuts,
                 ..Self::default()
             };
+            self.frame.revision = next_frame_revision();
             return;
         };
         let hash = match (spec_rev, self.cached_world_hash) {
@@ -1335,7 +1346,6 @@ impl Streaming {
         let mut world_reset = false;
         if self.world.as_ref().is_none_or(|(h, _)| *h != hash) {
             world_reset = true;
-            let carried_rev = self.frame.revision;
             self.maker.take();
             let cache = self.cache.take();
             let cuts = preserved_cuts();
@@ -1351,7 +1361,7 @@ impl Streaming {
                 cached_world_hash: self.cached_world_hash,
                 ..Self::default()
             };
-            self.frame.revision = carried_rev;
+            self.frame.revision = next_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
             self.world = Some((hash, built));
@@ -1359,12 +1369,11 @@ impl Streaming {
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
         let Some(extent) = self.world_extent else {
-            let next_rev = self.frame.revision.wrapping_add(1).max(1);
             self.frame = WorldFrame {
                 grid: Some(world.grid),
                 world: hash,
                 surface_min_level: self.surface_min_level.0,
-                revision: next_rev,
+                revision: next_frame_revision(),
                 ..WorldFrame::default()
             };
             return;
@@ -3047,6 +3056,25 @@ pub(crate) mod tests {
 
         // Control: changing `surface_min_level` bumps revision too.
         s.set_surface_min_level(2);
-        assert!(s.frame().unwrap().revision > after_world, "surface_min_level change must bump revision");
+        let after_min_level = s.frame().unwrap().revision;
+        assert!(after_min_level > after_world, "surface_min_level change must bump revision");
+
+        // Some(A) -> None -> Some(A) transition must remain strictly monotonic (zero ABA repeat).
+        let mut no_world = altered_spec.clone();
+        no_world.world = None;
+        s.refresh(&no_world, &view_a, &contents);
+        assert!(s.frame().is_none());
+        s.refresh(&altered_spec, &view_a, &contents);
+        let after_reload = s.frame().unwrap().revision;
+        assert!(
+            after_reload > after_min_level,
+            "reload after None must advance revision past {after_min_level}"
+        );
+
+        // A brand-new Streaming instance loading the original spec gets a strictly newer revision.
+        let mut fresh = Streaming { use_cut: true, ..Streaming::default() };
+        fresh.refresh(&spec, &view_a, &contents);
+        let rev_fresh = fresh.frame().unwrap().revision;
+        assert!(rev_fresh > after_reload, "fresh Streaming instance must not reuse earlier revision");
     }
 }
