@@ -381,3 +381,387 @@ fn f5_nan_propagates_through_reductions_and_check_cfl() {
     theta_nan.theta[dims.cell_idx(4, 4, 4)] = f64::NAN;
     assert!(theta_nan.mean_theta_z().is_nan(), "mean_theta_z must propagate NaN");
 }
+
+fn rel_err(got: f64, expected: f64) -> f64 {
+    (got - expected).abs() / expected.abs()
+}
+
+#[test]
+fn hc1_isothermal_dirichlet_conduction_limit_diffusion_stability_and_ssp_rk_invariants() {
+    // 1. Pure conduction limit (beta_scale = 0.0 at nominal Ra = 1e4).
+    let mut cfg = HeatedCavityConfig::square(1e4, 16);
+    cfg.beta_scale = 0.0;
+    cfg.init_conduction_profile = false;
+    cfg.steady_tol = 1e-12;
+    cfg.min_time = 0.5;
+    cfg.max_time = 3.0;
+    let (grid, metrics) = run_heated_cavity(&cfg).unwrap();
+    assert_eq!(grid.max_speed(), 0.0, "pure conduction must remain quiescent");
+    for k in 0..grid.dims.nz {
+        for i in 0..grid.dims.nx {
+            let x_norm = (i as f64 + 0.5) / grid.dims.nx as f64;
+            let expected = 0.5 - x_norm;
+            let got = grid.theta[grid.dims.cell_idx(i, 0, k)];
+            assert!(
+                (got - expected).abs() < 1e-10,
+                "conduction profile err at ({i},{k}): {got} vs {expected}"
+            );
+        }
+    }
+    assert!((metrics.nu_hot - 1.0).abs() < 1e-10, "pure conduction Nu_hot={}", metrics.nu_hot);
+    assert!((metrics.nu_cold - 1.0).abs() < 1e-10, "pure conduction Nu_cold={}", metrics.nu_cold);
+    // Paired failing control: zero buoyancy fails convection target (Nu > 2.0).
+    assert!(metrics.nu_mean < 1.01, "zero-buoyancy control must fail convection target");
+
+    // 2. Explicit diffusion stability limit check in check_diffusion_stability / step / recommended_dt.
+    let (diff_num, diff_limit) = grid.diffusion_number(0.0005);
+    assert!(diff_num < diff_limit, "diff_num={diff_num} must be < diff_limit={diff_limit}");
+    let rec = grid.recommended_dt(0.4, 1.0);
+    assert!(grid.check_cfl(rec).is_ok());
+    assert!(grid.check_diffusion_stability(rec).is_ok());
+    let mut probe = build_heated_cavity_grid(&HeatedCavityConfig::square(1e3, 8)).unwrap();
+    let bad_dt = 0.3 * probe.dims.h * probe.dims.h / probe.params.kappa;
+    let err = probe.step(bad_dt).expect_err("excessive diffusive dt must be refused");
+    assert!(matches!(err, FluidError::DiffusionLimitExceeded { .. }), "got {err:?}");
+
+    // 3. SSP-RK2 and SSP-RK3 preserve F1 hydrostatic rest and F3 scalar mass conservation.
+    let dims3d = test_dims(8);
+    let mask3d = SolidMask::sealed_box(dims3d);
+    for integrator in [TimeIntegrator::SspRk2, TimeIntegrator::SspRk3] {
+        let params64 = FluidParams { time_integrator: integrator, ..FluidParams::default() };
+        let mut rest64 = FluidGridF64::new(dims3d, params64, mask3d.clone()).unwrap();
+        for _ in 0..10 {
+            rest64.step(0.02).unwrap();
+        }
+        assert_eq!(rest64.max_speed(), 0.0);
+
+        let mut blob64 = FluidGridF64::new(dims3d, params64, mask3d.clone()).unwrap();
+        blob64.add_thermal_blob(Vec3::new(0.4, 0.4, 0.3), 0.18, 3.0);
+        let m0 = blob64.scalar_mass();
+        for _ in 0..20 {
+            blob64.step(0.02).unwrap();
+        }
+        let drift = (blob64.scalar_mass() - m0).abs() / m0;
+        assert!(drift < 1e-12, "{integrator:?} f64 scalar drift {drift:.3e}");
+
+        let params32 = FluidParams {
+            time_integrator: integrator,
+            pressure_solver: PressureSolver::Multigrid {
+                v_cycles: 10,
+                pre_smooth: 2,
+                post_smooth: 2,
+                coarsest_smooth: 24,
+                omega: 1.0,
+            },
+            ..FluidParams::default()
+        };
+        let mut blob32 = FluidGridF32::new(dims3d, params32, mask3d.clone()).unwrap();
+        blob32.add_thermal_blob(Vec3::new(0.4, 0.4, 0.3), 0.18, 3.0);
+        let m0_32 = blob32.scalar_mass();
+        for _ in 0..20 {
+            blob32.step(0.02).unwrap();
+        }
+        let drift32 = (blob32.scalar_mass() - m0_32).abs() / m0_32;
+        assert!(drift32 < 1e-5, "{integrator:?} f32 scalar drift {drift32:.3e}");
+    }
+}
+
+#[test]
+fn hc2_heated_cavity_ra1e3_within_one_percent_and_controls() {
+    let cfg = HeatedCavityConfig::square(1e3, 32);
+    let (grid, m) = run_heated_cavity(&cfg).unwrap();
+    let r = de_vahl_davis_ref(1e3).unwrap();
+
+    let e_nu = rel_err(m.nu_mean, r.nu);
+    let e_u = rel_err(m.u_max, r.u_max);
+    let e_w = rel_err(m.w_max, r.w_max);
+    eprintln!(
+        "HC2 Ra=1e3 32^2: Nu_mean={:.5} (err={:.3}%), u_max={:.4} (err={:.3}%), w_max={:.4} (err={:.3}%), \
+         eb={:.2e}, asym={:.2e}, div={:.2e}, steps={}, t={:.3}",
+        m.nu_mean,
+        100.0 * e_nu,
+        m.u_max,
+        100.0 * e_u,
+        m.w_max,
+        100.0 * e_w,
+        m.energy_balance_rel,
+        m.antisymmetry_error,
+        m.max_div,
+        m.steps,
+        m.final_time
+    );
+
+    assert!(e_nu < 0.01, "Ra=1e3 Nu_mean={} vs {} (err={:.4})", m.nu_mean, r.nu, e_nu);
+    assert!(e_u < 0.01, "Ra=1e3 u_max={} vs {} (err={:.4})", m.u_max, r.u_max, e_u);
+    assert!(e_w < 0.01, "Ra=1e3 w_max={} vs {} (err={:.4})", m.w_max, r.w_max, e_w);
+    assert!(m.energy_balance_rel < 0.01, "energy balance rel {}", m.energy_balance_rel);
+    assert!(m.antisymmetry_error < 1e-6, "antisymmetry error {}", m.antisymmetry_error);
+    assert!(m.max_div < 1e-10, "max_div {}", m.max_div);
+
+    // Nominal circulation: warm fluid rises near hot -x wall (x < L/2, w > 0) and sinks near cold +x wall.
+    let k_mid = grid.dims.nz / 2;
+    let w_left = grid.w[grid.dims.w_idx(4, 0, k_mid)];
+    assert!(w_left > 1.0, "expected upward flow near hot -x wall, got {w_left}");
+
+    // Control A: flipped beta (-beta) reverses circulation.
+    let mut rev_cfg = HeatedCavityConfig::square(1e3, 24);
+    rev_cfg.beta_scale = -1.0;
+    rev_cfg.max_time = 0.2;
+    let (rev_grid, _) = run_heated_cavity(&rev_cfg).unwrap();
+    let w_left_rev = rev_grid.w[rev_grid.dims.w_idx(4, 0, rev_grid.dims.nz / 2)];
+    assert!(w_left_rev < -1.0, "flipped beta control must reverse circulation, got {w_left_rev}");
+
+    // Control B: wrong Ra (1e4) checked against Ra=1e3 reference fails 1% accuracy.
+    let mut wrong_ra = HeatedCavityConfig::square(1e4, 24);
+    wrong_ra.max_time = 0.5;
+    let (_, wrong_m) = run_heated_cavity(&wrong_ra).unwrap();
+    assert!(rel_err(wrong_m.nu_mean, r.nu) > 0.5, "wrong Ra control must fail 1% bound");
+}
+
+#[test]
+fn slow_hc3_heated_cavity_ra1e4_within_one_percent_and_controls() {
+    let cfg = HeatedCavityConfig::square(1e4, 48);
+    let (_grid, m) = run_heated_cavity(&cfg).unwrap();
+    let hort = hortmann_ref(1e4).unwrap();
+    let dvd = de_vahl_davis_ref(1e4).unwrap();
+
+    let e_nu = rel_err(m.nu_mean, hort.nu);
+    let e_u = rel_err(m.u_max, hort.u_max);
+    let e_w = rel_err(m.w_max, hort.w_max);
+    eprintln!(
+        "HC3 Ra=1e4 48^2: Nu_mean={:.5} (vs Hortmann {:.3}%, vs dVD {:.3}%), \
+         u_max={:.4} (err={:.3}%), w_max={:.4} (err={:.3}%), eb={:.2e}, asym={:.2e}, div={:.2e}, steps={}, t={:.3}",
+        m.nu_mean,
+        100.0 * e_nu,
+        100.0 * rel_err(m.nu_mean, dvd.nu),
+        m.u_max,
+        100.0 * e_u,
+        m.w_max,
+        100.0 * e_w,
+        m.energy_balance_rel,
+        m.antisymmetry_error,
+        m.max_div,
+        m.steps,
+        m.final_time
+    );
+
+    assert!(e_nu < 0.01, "Ra=1e4 Nu_mean={} vs Hortmann {} (err={:.4})", m.nu_mean, hort.nu, e_nu);
+    assert!(e_u < 0.01, "Ra=1e4 u_max={} vs Hortmann {} (err={:.4})", m.u_max, hort.u_max, e_u);
+    assert!(e_w < 0.01, "Ra=1e4 w_max={} vs Hortmann {} (err={:.4})", m.w_max, hort.w_max, e_w);
+    assert!(rel_err(m.nu_mean, dvd.nu) < 0.01);
+    assert!(m.energy_balance_rel < 0.01, "energy balance rel {}", m.energy_balance_rel);
+    assert!(m.antisymmetry_error < 1e-5, "antisymmetry error {}", m.antisymmetry_error);
+    assert!(m.max_div < 1e-10, "max_div {}", m.max_div);
+
+    // Control A: coarse 16x1x16 grid fails 1% accuracy at Ra = 1e4.
+    let (_, coarse_m) = run_heated_cavity(&HeatedCavityConfig::square(1e4, 16)).unwrap();
+    assert!(
+        rel_err(coarse_m.nu_mean, hort.nu) > 0.01,
+        "coarse 16^2 control must fail 1% bound, got Nu={}",
+        coarse_m.nu_mean
+    );
+
+    // Control B: zero buoyancy (beta = 0) fails convection target.
+    let mut cond_cfg = HeatedCavityConfig::square(1e4, 16);
+    cond_cfg.beta_scale = 0.0;
+    let (_, cond_m) = run_heated_cavity(&cond_cfg).unwrap();
+    assert!((cond_m.nu_mean - 1.0).abs() < 1e-8 && cond_m.nu_mean < 2.0);
+}
+
+#[test]
+fn hc5_temporal_convergence_ssp_rk2_and_rk3() {
+    let make_grid = |integrator| {
+        let mut cfg = HeatedCavityConfig::square(1e4, 16);
+        cfg.time_integrator = integrator;
+        cfg.init_conduction_profile = true;
+        let mut grid = build_heated_cavity_grid(&cfg).unwrap();
+        // Smooth perturbation to spin up nontrivial velocity/thermal transient immediately.
+        for k in 0..grid.dims.nz {
+            let z = (k as f64 + 0.5) / grid.dims.nz as f64;
+            for i in 0..grid.dims.nx {
+                let x = (i as f64 + 0.5) / grid.dims.nx as f64;
+                grid.theta[grid.dims.cell_idx(i, 0, k)] +=
+                    0.15 * (std::f64::consts::PI * x).sin() * (std::f64::consts::PI * z).sin();
+            }
+        }
+        grid
+    };
+
+    // Fine-step RK3 reference over T = 0.004.
+    let total_t = 0.004;
+    let mut ref_grid = make_grid(TimeIntegrator::SspRk3);
+    let ref_steps = 256usize;
+    let ref_dt = total_t / ref_steps as f64;
+    for _ in 0..ref_steps {
+        ref_grid.step(ref_dt).unwrap();
+    }
+
+    let l2_err = |integrator, n_steps: usize| {
+        let mut g = make_grid(integrator);
+        let dt = total_t / n_steps as f64;
+        for _ in 0..n_steps {
+            g.step(dt).unwrap();
+        }
+        let mut s = 0.0;
+        for (&a, &b) in g.theta.iter().zip(ref_grid.theta.iter()) {
+            let d = a - b;
+            s += d * d;
+        }
+        (s / g.theta.len() as f64).sqrt()
+    };
+
+    let e_fe_8 = l2_err(TimeIntegrator::ForwardEuler, 8);
+    let e_fe_16 = l2_err(TimeIntegrator::ForwardEuler, 16);
+    let e_rk2_8 = l2_err(TimeIntegrator::SspRk2, 8);
+    let e_rk2_16 = l2_err(TimeIntegrator::SspRk2, 16);
+    let e_rk3_8 = l2_err(TimeIntegrator::SspRk3, 8);
+    let e_rk3_16 = l2_err(TimeIntegrator::SspRk3, 16);
+
+    let ord_rk2 = (e_rk2_8 / e_rk2_16).ln() / std::f64::consts::LN_2;
+    let ord_rk3 = (e_rk3_8 / e_rk3_16).ln() / std::f64::consts::LN_2;
+    eprintln!(
+        "HC5 temporal: FE={e_fe_16:.3e} (ratio {:.2}), RK2={e_rk2_16:.3e} (p={ord_rk2:.2}), RK3={e_rk3_16:.3e} (p={ord_rk3:.2})",
+        e_fe_8 / e_fe_16
+    );
+    assert!(e_rk2_16 < 0.1 * e_fe_16, "RK2 must be much more accurate than FE");
+    assert!(e_rk3_16 < e_rk2_16, "RK3 must improve on RK2");
+    assert!(ord_rk2 > 1.8, "expected >= 2nd-order RK2 temporal convergence, got {ord_rk2:.2}");
+    assert!(ord_rk3 > 2.6, "expected >= 3rd-order RK3 temporal convergence, got {ord_rk3:.2}");
+}
+
+#[test]
+fn slow_hc4_heated_cavity_ra1e5_within_one_percent_and_control() {
+    let cfg = HeatedCavityConfig::square(1e5, 80);
+    let (_grid, m) = run_heated_cavity(&cfg).unwrap();
+    let hort = hortmann_ref(1e5).unwrap();
+    let dvd = de_vahl_davis_ref(1e5).unwrap();
+
+    let e_nu = rel_err(m.nu_mean, hort.nu);
+    let e_u = rel_err(m.u_max, hort.u_max);
+    let e_w = rel_err(m.w_max, hort.w_max);
+    eprintln!(
+        "HC4 Ra=1e5 80^2: Nu_mean={:.5} (vs Hortmann {:.3}%, vs dVD {:.3}%), \
+         u_max={:.4} (err={:.3}%), w_max={:.4} (err={:.3}%), eb={:.2e}, asym={:.2e}, div={:.2e}, steps={}, t={:.3}",
+        m.nu_mean,
+        100.0 * e_nu,
+        100.0 * rel_err(m.nu_mean, dvd.nu),
+        m.u_max,
+        100.0 * e_u,
+        m.w_max,
+        100.0 * e_w,
+        m.energy_balance_rel,
+        m.antisymmetry_error,
+        m.max_div,
+        m.steps,
+        m.final_time
+    );
+
+    assert!(e_nu < 0.01, "Ra=1e5 Nu_mean={} vs Hortmann {} (err={:.4})", m.nu_mean, hort.nu, e_nu);
+    assert!(e_u < 0.01, "Ra=1e5 u_max={} vs Hortmann {} (err={:.4})", m.u_max, hort.u_max, e_u);
+    assert!(e_w < 0.01, "Ra=1e5 w_max={} vs Hortmann {} (err={:.4})", m.w_max, hort.w_max, e_w);
+    assert!(rel_err(m.nu_mean, dvd.nu) < 0.01);
+    assert!(m.energy_balance_rel < 0.01);
+    assert!(m.antisymmetry_error < 1e-4);
+    assert!(m.max_div < 1e-9);
+
+    // Paired failing control: coarse 32x1x32 grid fails 1% accuracy at Ra = 1e5.
+    let (_, coarse_m) = run_heated_cavity(&HeatedCavityConfig::square(1e5, 32)).unwrap();
+    assert!(
+        rel_err(coarse_m.nu_mean, hort.nu) > 0.04,
+        "coarse 32^2 control must fail 1% bound (> 4%), got Nu={}",
+        coarse_m.nu_mean
+    );
+}
+
+cav_validate::case! {
+    test: validation_heated_cavity_ra1e3,
+    name: "fluid.heated_cavity_ra1e3",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: Paper,
+    against: "de Vahl Davis (1983) Table V at Ra = 1e3, Pr = 0.71 (32 x 1 x 32 slab)",
+    unit: Relative,
+    tolerance: 0.01,
+    measure: {
+        let (_, m) = run_heated_cavity(&HeatedCavityConfig::square(1e3, 32)).unwrap();
+        let r = de_vahl_davis_ref(1e3).unwrap();
+        let worst = rel_err(m.nu_mean, r.nu)
+            .max(rel_err(m.u_max, r.u_max))
+            .max(rel_err(m.w_max, r.w_max));
+        cav_validate::Measured::Error(worst)
+    },
+}
+
+cav_validate::case! {
+    test: validation_slow_heated_cavity_ra1e4,
+    name: "fluid.heated_cavity_ra1e4",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: Paper,
+    against: "Hortmann, Peric & Scheuerer (1990) Table IV at Ra = 1e4, Pr = 0.71 (48 x 1 x 48 slab)",
+    unit: Relative,
+    tolerance: 0.01,
+    measure: {
+        let (_, m) = run_heated_cavity(&HeatedCavityConfig::square(1e4, 48)).unwrap();
+        let r = hortmann_ref(1e4).unwrap();
+        let worst = rel_err(m.nu_mean, r.nu)
+            .max(rel_err(m.u_max, r.u_max))
+            .max(rel_err(m.w_max, r.w_max));
+        cav_validate::Measured::Error(worst)
+    },
+}
+
+cav_validate::case! {
+    test: validation_slow_heated_cavity_convergence,
+    name: "fluid.heated_cavity_convergence_ra1e4",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: Paper,
+    against: "Hortmann et al. (1990) Table IV Ra = 1e4 Nu = 2.24475 across 16/32/64 grids",
+    unit: Relative,
+    tolerance: 0.01,
+    order: (2.0, 0.35),
+    measure: {
+        let hort = hortmann_ref(1e4).unwrap();
+        let (_, m16) = run_heated_cavity(&HeatedCavityConfig::square(1e4, 16)).unwrap();
+        let (_, m32) = run_heated_cavity(&HeatedCavityConfig::square(1e4, 32)).unwrap();
+        let (_, m64) = run_heated_cavity(&HeatedCavityConfig::square(1e4, 64)).unwrap();
+
+        let (p, nu_extrap) = richardson_extrapolate(m16.nu_mean, m32.nu_mean, m64.nu_mean)
+            .expect("monotonic Richardson convergence on 16/32/64");
+        eprintln!(
+            "HC5 Ra=1e4 convergence: Nu16={:.5} ({:.3}%), Nu32={:.5} ({:.3}%), Nu64={:.5} ({:.3}%), \
+             p={p:.3}, extrap={nu_extrap:.5} ({:.4}% vs Hortmann)",
+            m16.nu_mean,
+            100.0 * rel_err(m16.nu_mean, hort.nu),
+            m32.nu_mean,
+            100.0 * rel_err(m32.nu_mean, hort.nu),
+            m64.nu_mean,
+            100.0 * rel_err(m64.nu_mean, hort.nu),
+            100.0 * rel_err(nu_extrap, hort.nu),
+        );
+        assert!(p >= 1.8, "expected observed order >= 1.8, got {p:.3}");
+        assert!(
+            rel_err(nu_extrap, hort.nu) < 0.003,
+            "Richardson extrapolation {nu_extrap:.5} must lie within 0.3% of Hortmann {}",
+            hort.nu
+        );
+
+        // Paired failing control: first-order upwind advection degrades accuracy and order.
+        let mut upw_cfg = HeatedCavityConfig::square(1e4, 32);
+        upw_cfg.advect_scheme = AdvectionScheme::UpwindFirstOrder;
+        let (_, upw32) = run_heated_cavity(&upw_cfg).unwrap();
+        assert!(
+            rel_err(upw32.nu_mean, hort.nu) > rel_err(m32.nu_mean, hort.nu),
+            "UpwindFirstOrder control must degrade accuracy: upw={}, central={}",
+            upw32.nu_mean,
+            m32.nu_mean
+        );
+
+        cav_validate::Measured::Convergence(vec![
+            (1.0 / 16.0, rel_err(m16.nu_mean, hort.nu)),
+            (1.0 / 32.0, rel_err(m32.nu_mean, hort.nu)),
+            (1.0 / 64.0, rel_err(m64.nu_mean, hort.nu)),
+        ])
+    },
+}

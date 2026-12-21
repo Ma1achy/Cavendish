@@ -14,7 +14,9 @@
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use cav_core::fluid::{AdvectionScheme, FluidDims, FluidError, FluidGridF32, FluidParams, PressureSolver};
+use cav_core::fluid::{
+    AdvectionScheme, FluidDims, FluidError, FluidGridF32, FluidParams, PressureSolver, TimeIntegrator,
+};
 use cav_gpu::Gpu;
 
 use crate::gpu_time::FrameTiming;
@@ -137,7 +139,7 @@ impl FluidGpu {
     /// fractional cut-cell values (scheduled for `TASK-S8-02`), or any storage buffer exceeds the
     /// device's `max_storage_buffer_binding_size`.
     pub fn new(gpu: &Gpu, grid: &FluidGridF32) -> Result<Self, FluidError> {
-        grid.params.validate()?;
+        validate_gpu_params(&grid.params)?;
         if grid.mask.vol_frac.iter().any(|&vf| vf != 0.0 && vf != 1.0) {
             return Err(FluidError::MaskMismatch(
                 "FluidGpu requires binary 0/1 vol_frac; fractional cut cells land in TASK-S8-02".into(),
@@ -579,7 +581,7 @@ impl FluidGpu {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
         }
-        params.validate()?;
+        validate_gpu_params(params)?;
         let (mode, omega) = match params.pressure_solver {
             PressureSolver::Multigrid { v_cycles, pre_smooth, post_smooth, coarsest_smooth, omega } => {
                 if !omega.is_finite() || omega <= 0.0 || omega >= 2.0 {
@@ -927,6 +929,29 @@ const fn slot_offset(slot: usize) -> u32 {
     (slot * SLOT_BYTES) as u32
 }
 
+fn validate_gpu_params(params: &FluidParams) -> Result<(), FluidError> {
+    params.validate()?;
+    if !params.thermal_bc.is_all_adiabatic() {
+        return Err(FluidError::InvalidParams(
+            "FluidGpu supports adiabatic thermal walls only; use CPU FluidGridF64/F32 for isothermal Dirichlet walls"
+                .into(),
+        ));
+    }
+    if !params.wall_slip.is_uniform(params.no_slip) {
+        return Err(FluidError::InvalidParams(
+            "FluidGpu supports uniform wall_slip matching FluidParams::no_slip only; use CPU FluidGridF64/F32 for per-face slip"
+                .into(),
+        ));
+    }
+    if params.time_integrator != TimeIntegrator::ForwardEuler {
+        return Err(FluidError::InvalidParams(
+            "FluidGpu supports TimeIntegrator::ForwardEuler only; use CPU FluidGridF64/F32 for SSP-RK2/SSP-RK3"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +987,25 @@ mod tests {
             .validate(&broken_mod.unwrap())
             .is_err();
         assert!(valid_err, "control: broken fluid.wgsl must fail naga");
+    }
+
+    #[test]
+    fn hc1_fluid_gpu_param_guard_rejects_cavity_only_options() {
+        use cav_core::fluid::{DomainThermalBoundaries, DomainWallSlip};
+
+        assert!(validate_gpu_params(&FluidParams::default()).is_ok());
+
+        let dirichlet = FluidParams {
+            thermal_bc: DomainThermalBoundaries::differentially_heated_x(0.5, -0.5),
+            ..FluidParams::default()
+        };
+        assert!(matches!(validate_gpu_params(&dirichlet), Err(FluidError::InvalidParams(_))));
+
+        let slab_slip =
+            FluidParams { wall_slip: DomainWallSlip::slab_y_free_slip(), ..FluidParams::default() };
+        assert!(matches!(validate_gpu_params(&slab_slip), Err(FluidError::InvalidParams(_))));
+
+        let rk2 = FluidParams { time_integrator: TimeIntegrator::SspRk2, ..FluidParams::default() };
+        assert!(matches!(validate_gpu_params(&rk2), Err(FluidError::InvalidParams(_))));
     }
 }
