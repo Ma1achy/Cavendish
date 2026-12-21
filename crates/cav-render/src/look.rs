@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 
-use cav_sim::look::{BloomSpec, DEFAULT_SUN_GLARE, PostQuality, PostSpec, SolarSpec, WhiteBalanceSpec};
+use cav_sim::look::{
+    BloomSpec, DEFAULT_SUN_GLARE, EmissiveQuality, PostQuality, PostSpec, SolarSpec, WhiteBalanceSpec,
+};
 use cav_sim::sky::{CloudRungSpec, SkySpec};
 use cav_sim::weather::WeatherSpec;
 use cav_sim::{DrawStyle, SceneSpec, ViewSpec};
@@ -19,11 +21,12 @@ pub struct ResolvedLook {
     /// Whether surfaces take the key light (`base * (0.38 + 0.62 n·l)`); the draw style `Shaded`
     /// today, in every look.
     pub key_light: bool,
-    /// Whether the light volume's fetch is bound for the pane's draws, so that glowing materials
-    /// light the surfaces round them. Only in a lit (shaded) draw, and only in a look with the
-    /// layer on. Off, the pane binds the volume's off group and the bytes are those of a world
-    /// without emitters.
+    /// Whether emissive surfaces emit self-glow (`GlowOnly` and above) in a shaded draw.
+    /// Off in the data look and non-shaded styles, so bytes are those of a world without emitters.
     pub emitter_light: bool,
+    /// Active 5-rung emissive quality ladder (`Off`, `GlowOnly`, `FloodFill`, `LightVolume`, `TopK`):
+    /// always [`EmissiveQuality::Off`] in the data look and non-`Shaded` draw styles.
+    pub emissive_quality: EmissiveQuality,
     /// Whether the pane's draw scales the ambient light by the ambient occlusion baked into the
     /// meshes (TASK-S21-01, `crate::ao`), and so whether the world is meshed with it. Only in a
     /// lit (shaded) draw and a look with the layer on; off, the shader reads no AO byte and the
@@ -79,6 +82,8 @@ impl ResolvedLook {
     pub fn of(view: &ViewSpec) -> Self {
         let key_light = view.style == DrawStyle::Shaded;
         let look = view.look.unwrap_or_default();
+        let emissive_quality =
+            if key_light { look.effective_emissive_quality() } else { EmissiveQuality::Off };
         let active = key_light && !look.is_data_layers();
         let sky_spec = if active { look.sky_spec } else { None };
         let mut post = if active { look.post.filter(|p| p.quality != PostQuality::Off) } else { None };
@@ -112,7 +117,8 @@ impl ResolvedLook {
         }
         Self {
             key_light,
-            emitter_light: key_light && look.emitter_light,
+            emitter_light: key_light && emissive_quality.has_glow(),
+            emissive_quality,
             ambient_occlusion: key_light && look.ambient_occlusion,
             daylight: key_light && look.daylight,
             voxel_colour: look.voxel_colour,
@@ -220,6 +226,7 @@ mod tests {
             let r = ResolvedLook::of(&view(style, LookSpec::data()));
             assert_eq!(r.key_light, style == DrawStyle::Shaded, "{style:?}");
             assert!(!r.emitter_light, "{style:?}");
+            assert_eq!(r.emissive_quality, EmissiveQuality::Off, "{style:?}");
             assert!(!r.ambient_occlusion, "{style:?}");
             assert!(!r.daylight, "{style:?}");
             assert!(!r.voxel_colour, "{style:?}");
@@ -516,6 +523,27 @@ mod tests {
                 .expect("inherits scene weather")
                 .contains(WeatherPreset::Hazy.name())
         );
+    }
+
+    #[test]
+    fn emissive_quality_ladder_resolves_across_rungs_and_draw_styles() {
+        for rung in EmissiveQuality::ALL {
+            let look = LookSpec { emissive_quality: Some(rung), ..LookSpec::beauty() };
+            let shaded = ResolvedLook::of(&view(DrawStyle::Shaded, look));
+            assert_eq!(shaded.emissive_quality, rung);
+            assert_eq!(shaded.emitter_light, rung.has_glow());
+            assert_eq!(shaded.emissive_quality.has_light_volume(), rung.has_light_volume());
+            for style in [DrawStyle::Flat, DrawStyle::Wireframe, DrawStyle::XRay, DrawStyle::Paper] {
+                let unshaded = ResolvedLook::of(&view(style, look));
+                assert_eq!(unshaded.emissive_quality, EmissiveQuality::Off, "{style:?}");
+                assert!(!unshaded.emitter_light, "{style:?}");
+            }
+        }
+        // Backwards compat: emitter_light: true without emissive_quality resolves to LightVolume.
+        let legacy = LookSpec { emitter_light: true, ..LookSpec::data() };
+        let r = ResolvedLook::of(&view(DrawStyle::Shaded, legacy));
+        assert_eq!(r.emissive_quality, EmissiveQuality::LightVolume);
+        assert!(r.emitter_light);
     }
 
     #[test]

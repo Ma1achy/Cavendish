@@ -960,6 +960,7 @@
   title: "Incremental relight: an edit that adds, removes, recolours or covers or uncovers the face of an emitter, or places or removes an occluder, dirties only the bricks within the affected emitters' cut-off radius (E_min = 2^-10 pi); a short fade for the intended change; streaming a chunk in changes the volume only by the gate and the new shadows. Pass: after 100 random edits the volume equals a fresh build bit for bit (controls: the dirty step skipped leaves a stale shadow; ignoring a changed cell's six neighbours leaves a covered lamp lit) (T10). After S21-10 and S21-12"
 - id: TASK-S21-14
   milestone: S21
+  status: done
   title: "The quality ladder and the cheap tier: off, glow only, a CPU flood-fill RGB volume (incremental two-queue add and remove, for the web and phones), the full light volume, per-pixel shadowed top-K emitters with temporal accumulation; each a LookSpec field within a per-frame cap on this card and the web. Pass: the flood fill's incremental result equals its from-scratch result bit for bit after 100 random edits, and its error statistics against the reference (octahedral reach ratio, share of lit cells the reference leaves below E_min, mean log2 error) are reproduced within 5 % of the recorded values (control: an add-only queue leaves ghost light after a lamp is removed) (T11, T15). After S21-10"
 - id: TASK-S21-15
   milestone: S21

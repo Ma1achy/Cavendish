@@ -95,6 +95,14 @@ fn haze_lobe_normal(lobe: u32) -> vec3<f32> {
 // Samples all 6 faces of the ambient cube at `pos` in clipmap `level` with a single 8-corner
 // trilinear weight pass and solid-cell masking, returning the scalar irradiance per RGB channel.
 fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
+    if light.on.x == 2u {
+        if level == 0u {
+            // Isotropic flood-fill across all 6 faces yields |(ex, ey, ez)| = 2 * sqrt(3) * E;
+            // `haze_irradiance` already applies the outer fade once via `1.0 - t`.
+            return light_flood_raw(pos) * 3.4641016;
+        }
+        return vec3<f32>(0.0);
+    }
     let cell = light.frac[level].w;
     if cell <= 0.0 {
         return vec3<f32>(0.0);
