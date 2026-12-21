@@ -412,8 +412,8 @@
 # TASK-S21-14 (The emissive quality ladder and the cheap tier T11, T15): +6 quick tests (cav-sim: t15_incremental_two_queue_equals_from_scratch_bit_for_bit_over_100_random_edits, t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent, emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal; cav-render: emissive_quality_ladder_resolves_across_rungs_and_draw_styles, topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits, topk_caps_desktop_web_adaptive_step_down_and_uncapped_control): 2379 + 6 = 2385.
 # TASK-S31-12 (Sonification of readings and events, SA-19): +3 quick tests (cav-audio: sa19_sonification_audification_earcons_bus_isolation_and_controls; cav-app: s31_12_live_worker_earcon_after_playback_prunes_and_transports_audifier, s31_12_sonification_toggle_badges_and_journal_isolation): 2385 + 3 = 2388.
 # TASK-S8-04 (Heated cavity within 1%): +3 quick tests (cav-core::fluid::tests +2: hc1, hc5_temporal; cav-render::fluid::tests +1: hc1_fluid_device_param_guard): 2388 + 3 = 2391.
-# TASK-S8-02 (Conservative stamping of moving bodies): +4 quick tests (cav-core::fluid::tests: sb1_conservative_volume_and_com_stamping, sb2_moving_body_flux_divergence_compatibility, sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly, sb4_stationary_limit_and_rotating_sphere_zero_radial_div): 2391 + 4 = 2395.
-quick 2395
+# TASK-S8-02 (Conservative stamping of moving bodies): +5 quick tests (cav-core::fluid::tests: sb1_conservative_volume_and_com_stamping, sb2_moving_body_flux_divergence_compatibility, sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly, sb4_stationary_limit_and_rotating_sphere_zero_radial_div, sb5_cut_cell_scalar_stability_grazing_f32_and_ssp_rk): 2391 + 5 = 2396.
+quick 2396
 # TASK-S25-34 (G1's nine native flights over terrain and over town split by path: low, high, spin,
 # as TASK-S25-30 split the fast ones; no flight or assertion changed): gpu 78 + 4 = 82.
 # TASK-S25-46 (WL-M1 six-axis world views and WL-M4 persistent scene buffers + six-axis body views

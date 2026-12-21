@@ -1052,7 +1052,7 @@ fn sb2_moving_body_flux_divergence_compatibility() {
             shape,
             centre: Vec3::new(0.77, 0.81, 0.79),
             velocity: Vec3::new(0.45, -0.2, 0.15),
-            angular_velocity: Vec3::new(0.0, 0.0, 1.5),
+            angular_velocity: Vec3::new(1.1, -0.7, 1.5),
             density_kg_m3: 800.0,
         };
         let mut g64 = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
@@ -1138,7 +1138,7 @@ fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
         let st0 = stamp_bodies(dims, &[body], StampControl::None).unwrap();
         let m0 = g64.total_mass_kg(&st0);
 
-        // Verify displaced_air_density_anomaly integral at rest and with a thermal perturbation.
+        // Verify isothermal displaced_air_density_anomaly integral at rest.
         let anom0 = g64.displaced_air_density_anomaly(&st0);
         let h3 = dims.h * dims.h * dims.h;
         let anom_mass0: f64 = anom0.iter().sum::<f64>() * h3;
@@ -1161,6 +1161,12 @@ fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
             for i in 0..=dims.nx {
                 worst_slice_flux = worst_slice_flux.max(g64.cross_section_volume_flux_x(&st, i).abs());
             }
+            for j in 0..=dims.ny {
+                worst_slice_flux = worst_slice_flux.max(g64.cross_section_volume_flux_y(&st, j).abs());
+            }
+            for k in 0..=dims.nz {
+                worst_slice_flux = worst_slice_flux.max(g64.cross_section_volume_flux_z(&st, k).abs());
+            }
 
             if step_idx == 15 {
                 // Verify physical dipole return flow at mid-trajectory:
@@ -1170,7 +1176,7 @@ fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
                 // Laterally around the body (same x as centre, y shifted outside radius), return flow points backward (-x).
                 let i_mid = (body.centre.x / dims.h).round() as usize;
                 let u_side = g64.u[dims.u_idx(i_mid, 12, 8)];
-                eprintln!("SB3 {name} step 7 dipole: u_ahead={u_ahead:.4e} (>0), u_side={u_side:.4e} (<0)");
+                eprintln!("SB3 {name} step 15 dipole: u_ahead={u_ahead:.4e} (>0), u_side={u_side:.4e} (<0)");
                 assert!(u_ahead > 1e-3, "{name} expected forward flow ahead of body, got {u_ahead}");
                 assert!(u_side < -1e-3, "{name} expected backward return flow beside body, got {u_side}");
             }
@@ -1215,7 +1221,8 @@ fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
         assert!(worst_m32 < 1e-5 && worst_d32 <= 1e-5 && worst_f32 <= 1e-5);
     }
 
-    // Paired failing control: ZeroBodyFluxControl produces no ahead-of-body dipole flow and fails divergence.
+    // Paired failing control: ZeroBodyFluxControl produces no ahead-of-body dipole flow, fails divergence,
+    // and breaks zero cross-section net flux.
     let sphere = StampedBody {
         shape: BodyShape::Sphere { radius: 0.26 },
         centre: Vec3::new(0.65, 0.80, 0.80),
@@ -1223,10 +1230,16 @@ fn sb3_displaced_air_mass_conservation_dipole_flow_and_anomaly() {
         angular_velocity: Vec3::ZERO,
         density_kg_m3: 2500.0,
     };
+    let st_bad = stamp_bodies(dims, &[sphere], StampControl::ZeroBodyFluxControl).unwrap();
     let mut g_bad = FluidGridF64::new(dims, params64, SolidMask::sealed_box(dims)).unwrap();
-    let rep_bad = g_bad.step_with_moving_bodies(&[sphere], dt, StampControl::ZeroBodyFluxControl).unwrap();
+    let rep_bad = g_bad.step_with_stamped(&st_bad, dt).unwrap();
     assert!(rep_bad.step.max_div_after > 1e-1);
     assert_eq!(g_bad.u[dims.u_idx(10, 8, 8)], 0.0);
+    let bad_slice_flux = g_bad.cross_section_volume_flux_x(&st_bad, 6).abs();
+    assert!(
+        bad_slice_flux > 1e-3,
+        "ZeroBodyFluxControl must leave non-zero slice flux, got {bad_slice_flux}"
+    );
 }
 
 #[test]
@@ -1385,4 +1398,175 @@ fn sb4_stationary_limit_and_rotating_sphere_zero_radial_div() {
         stamp_bodies(dims16, &[bad_density], StampControl::None),
         Err(FluidError::InvalidParams(_))
     ));
+}
+
+#[test]
+fn sb5_cut_cell_scalar_stability_grazing_f32_and_ssp_rk() {
+    let dims = test_dims(12);
+    let dt = 0.015;
+
+    // 1. Uniform theta = 1.0 remains exact around a moving sphere (no spurious cut-cell spikes).
+    let params_scalar = FluidParams { nu: 0.0, kappa: 2.1e-5, gravity: 0.0, ..FluidParams::default() };
+    let mut g_uni = FluidGridF64::new(dims, params_scalar, SolidMask::sealed_box(dims)).unwrap();
+    g_uni.theta.fill(1.0);
+    let mut moving_sphere = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.23 },
+        centre: Vec3::new(0.48, 0.60, 0.60),
+        velocity: Vec3::new(0.6, 0.0, 0.0),
+        angular_velocity: Vec3::new(0.0, 0.5, 0.0),
+        density_kg_m3: 1000.0,
+    };
+    let mut worst_theta_err = 0.0_f64;
+    for _ in 0..8 {
+        let rep = g_uni.step_with_moving_bodies(&[moving_sphere], dt, StampControl::None).unwrap();
+        assert!(rep.step.max_div_after < 1e-10);
+        for (c, &s) in g_uni.mask.solid.iter().enumerate() {
+            if s == 0 {
+                worst_theta_err = worst_theta_err.max((g_uni.theta[c] - 1.0).abs());
+            }
+        }
+        moving_sphere.centre = moving_sphere.centre + moving_sphere.velocity * dt;
+    }
+    eprintln!("SB5 uniform theta=1.0 around moving sphere max_err={worst_theta_err:.3e}");
+    assert!(worst_theta_err < 1e-11, "uniform theta spiked around moving body: {worst_theta_err:.3e}");
+
+    // 2. Grazing box (vol_frac ~ 1e-6) with kappa > 0 stays strictly bounded and conserves scalar mass.
+    let grazing_box = StampedBody {
+        // Cell i=4 spans [0.4, 0.5]; box spans [0.4 + 1e-6 * 0.1, 0.8] -> vol_frac[4, j, k] == 1e-6.
+        shape: BodyShape::Box { half_extents: Vec3::new(0.2 - 0.5e-7, 0.2, 0.2) },
+        centre: Vec3::new(0.6 + 0.5e-7, 0.6, 0.6),
+        velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_grazing = stamp_bodies(dims, &[grazing_box], StampControl::None).unwrap();
+    let grazing_vf = st_grazing.mask.vol_frac[dims.cell_idx(4, 6, 6)];
+    assert!(
+        (grazing_vf - 1e-6).abs() < 1e-10 && st_grazing.mask.solid[dims.cell_idx(4, 6, 6)] == 0,
+        "expected active grazing cell vol_frac ~ 1e-6, got {grazing_vf}"
+    );
+    let mut g_grazing = FluidGridF64::new(dims, params_scalar, SolidMask::sealed_box(dims)).unwrap();
+    g_grazing.add_thermal_blob(Vec3::new(0.35, 0.6, 0.6), 0.22, 1.0);
+    let m0 = g_grazing.scalar_mass();
+    g_grazing.apply_moving_bodies(&st_grazing).unwrap();
+    let m_after_mask = g_grazing.scalar_mass();
+    assert!(m_after_mask > 0.0);
+    for _ in 0..20 {
+        g_grazing.step_with_stamped(&st_grazing, dt).unwrap();
+    }
+    let min_t = g_grazing.theta.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_t = g_grazing.theta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let m_final = g_grazing.scalar_mass();
+    let mass_drift = rel_err(m_final, m_after_mask);
+    eprintln!(
+        "SB5 grazing box (vf={grazing_vf:.2e}, kappa>0) 20 steps: theta in [{min_t:.6}, {max_t:.6}], mass_drift={mass_drift:.3e} (initial={m0:.4e})"
+    );
+    assert!(
+        min_t >= -1e-6 && max_t <= 1.001 && mass_drift < 1e-12,
+        "grazing cut cell blew up or lost mass: [{min_t}, {max_t}], drift={mass_drift}"
+    );
+
+    // High-diffusivity grazing stress check (dt * kappa / h^2 = 0.075 -> without redistribution
+    // a vol_frac = 1e-6 cell would amplify by 7.5e4 per step and overflow f64 in 20 steps).
+    let high_kappa = FluidParams { nu: 0.0, kappa: 0.05, gravity: 0.0, ..FluidParams::default() };
+    let mut g_hk = FluidGridF64::new(dims, high_kappa, SolidMask::sealed_box(dims)).unwrap();
+    g_hk.add_thermal_blob(Vec3::new(0.35, 0.6, 0.6), 0.22, 1.0);
+    g_hk.apply_moving_bodies(&st_grazing).unwrap();
+    let m_hk0 = g_hk.scalar_mass();
+    for _ in 0..20 {
+        g_hk.step_with_stamped(&st_grazing, dt).unwrap();
+    }
+    let min_hk = g_hk.theta.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_hk = g_hk.theta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let drift_hk = rel_err(g_hk.scalar_mass(), m_hk0);
+    eprintln!(
+        "SB5 grazing box high-kappa (kappa=0.05) 20 steps: theta in [{min_hk:.6}, {max_hk:.6}], mass_drift={drift_hk:.3e}"
+    );
+    assert!(
+        min_hk.is_finite() && max_hk.is_finite() && min_hk >= -1e-3 && max_hk <= 1.05 && drift_hk < 1e-12,
+        "high-kappa grazing cell unstable: [{min_hk}, {max_hk}], drift={drift_hk}"
+    );
+
+    // 3. FluidGridF32 convergence on grazing cut cell + sliver (< SOLID_EPS = 1e-8 snapped solid).
+    let params32 = FluidParams {
+        nu: 0.0,
+        kappa: 0.0,
+        pressure_solver: PressureSolver::Multigrid {
+            v_cycles: 16,
+            pre_smooth: 2,
+            post_smooth: 2,
+            coarsest_smooth: 24,
+            omega: 1.0,
+        },
+        ..FluidParams::default()
+    };
+    let sliver_box = StampedBody {
+        // Cell i=4 has vol_frac = 5e-10 < SOLID_EPS (1e-8) -> snapped solid; cell j=3 has grazing face.
+        shape: BodyShape::Box { half_extents: Vec3::new(0.2 - 0.5e-11, 0.2 - 0.5e-7, 0.2) },
+        centre: Vec3::new(0.6 + 0.5e-11, 0.6 + 0.5e-7, 0.6),
+        velocity: Vec3::new(0.4, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_sliver = stamp_bodies(dims, &[sliver_box], StampControl::None).unwrap();
+    assert_eq!(st_sliver.mask.solid[dims.cell_idx(4, 6, 6)], 1);
+    let mut g32_grazing = FluidGridF32::new(dims, params32, SolidMask::sealed_box(dims)).unwrap();
+    let rep32 = g32_grazing.step_with_stamped(&st_sliver, dt).unwrap();
+    eprintln!("SB5 f32 grazing/sliver Multigrid div_after={:.3e}", rep32.step.max_div_after);
+    assert!(rep32.step.max_div_after <= 1e-5);
+
+    // 4. Multi-body closed face preserves area-weighted velocity, and fractional base_mask preserves
+    // solid_frac + vol_frac == 1.0.
+    let left_box = StampedBody {
+        // Covers y in [0.5, 0.55] on face i=6 (x=0.6) -> 50% of face (6, 5, 6).
+        shape: BodyShape::Box { half_extents: Vec3::new(0.1, 0.025, 0.05) },
+        centre: Vec3::new(0.6, 0.525, 0.65),
+        velocity: Vec3::new(2.0, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let right_box = StampedBody {
+        // Covers y in [0.55, 0.6] on face i=6 (x=0.6) -> remaining 50% of face (6, 5, 6).
+        shape: BodyShape::Box { half_extents: Vec3::new(0.1, 0.025, 0.05) },
+        centre: Vec3::new(0.6, 0.575, 0.65),
+        velocity: Vec3::new(-1.0, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 1000.0,
+    };
+    let st_multi = stamp_bodies(dims, &[left_box, right_box], StampControl::None).unwrap();
+    let u_joint = st_multi.u_body_x[dims.u_idx(6, 5, 6)];
+    assert!(
+        (u_joint - 0.5).abs() < 1e-12,
+        "multi-body joint closed face must preserve area-weighted average 0.5, got {u_joint}"
+    );
+    let st_on_frac =
+        stamp_bodies_with_base(dims, Some(&st_grazing.mask), &[moving_sphere], StampControl::None).unwrap();
+    for (&fs, &vf) in st_on_frac.solid_frac.iter().zip(st_on_frac.mask.vol_frac.iter()) {
+        assert!((fs + vf - 1.0).abs() < 1e-14);
+    }
+
+    // 5. SspRk2 / SspRk3 with step_with_moving_bodies_with_base, and validation guards.
+    for integrator in [TimeIntegrator::SspRk2, TimeIntegrator::SspRk3] {
+        let rk_params =
+            FluidParams { time_integrator: integrator, nu: 0.0, kappa: 0.0, ..FluidParams::default() };
+        let mut g_rk = FluidGridF64::new(dims, rk_params, SolidMask::sealed_box(dims)).unwrap();
+        g_rk.theta.fill(1.0);
+        let rep_rk =
+            g_rk.step_with_moving_bodies_with_base(None, &[moving_sphere], dt, StampControl::None).unwrap();
+        assert!(rep_rk.step.max_div_after < 1e-10);
+        for (c, &s) in g_rk.mask.solid.iter().enumerate() {
+            if s == 0 {
+                assert!((g_rk.theta[c] - 1.0).abs() < 1e-11);
+            }
+        }
+        // step_with_stamped refuses RK integrators on moving bodies.
+        let st_mv = stamp_bodies(dims, &[moving_sphere], StampControl::None).unwrap();
+        assert!(matches!(g_rk.step_with_stamped(&st_mv, dt), Err(FluidError::InvalidParams(_))));
+    }
+
+    // project_moving_bodies rejects mismatched mask; BodyShape::validate rejects overflow radius.
+    let mut g_mismatch = FluidGridF64::new(dims, params_scalar, SolidMask::sealed_box(dims)).unwrap();
+    assert!(matches!(g_mismatch.project_moving_bodies(&st_grazing, dt), Err(FluidError::MaskMismatch(_))));
+    let huge_sphere = StampedBody { shape: BodyShape::Sphere { radius: 1e200 }, ..moving_sphere };
+    assert!(matches!(huge_sphere.validate(), Err(FluidError::InvalidParams(_))));
 }

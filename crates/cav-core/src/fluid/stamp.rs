@@ -17,8 +17,10 @@ use super::{FluidDims, FluidError, SolidMask};
 use crate::Vec3;
 
 /// Threshold below which a cell's remaining fluid volume fraction or face-aperture sum is treated
-/// as completely solid (`solid = 1`) for the pressure Poisson solver.
-const SOLID_EPS: f64 = 1e-12;
+/// as completely solid (`solid = 1`) for the pressure Poisson solver. Chosen well above
+/// `f32::EPS_DIAG` (`1e-10`) so no non-solid cell in `FluidGridF32` is ever skipped by the
+/// Red-Black smoother.
+const SOLID_EPS: f64 = 1e-8;
 
 /// 8-point Gauss–Legendre quadrature nodes and weights on `[-1, 1]`.
 const GL8_NODES: [f64; 8] = [
@@ -73,16 +75,18 @@ impl BodyShape {
     pub fn validate(&self) -> Result<(), FluidError> {
         match *self {
             Self::Sphere { radius } => {
-                if !radius.is_finite() || radius <= 0.0 {
+                if !radius.is_finite() || radius <= 0.0 || !(radius * radius).is_finite() {
                     return Err(FluidError::InvalidParams(format!(
-                        "sphere radius must be positive and finite, got {radius}"
+                        "sphere radius must be positive, finite, and square-finite, got {radius}"
                     )));
                 }
             }
             Self::Box { half_extents } => {
+                let vol_finite = (half_extents.x * half_extents.y * half_extents.z).is_finite();
                 if !half_extents.x.is_finite()
                     || !half_extents.y.is_finite()
                     || !half_extents.z.is_finite()
+                    || !vol_finite
                     || half_extents.x <= 0.0
                     || half_extents.y <= 0.0
                     || half_extents.z <= 0.0
@@ -93,7 +97,13 @@ impl BodyShape {
                 }
             }
             Self::Cylinder { radius, half_height } => {
-                if !radius.is_finite() || radius <= 0.0 || !half_height.is_finite() || half_height <= 0.0 {
+                if !radius.is_finite()
+                    || radius <= 0.0
+                    || !(radius * radius).is_finite()
+                    || !half_height.is_finite()
+                    || half_height <= 0.0
+                    || !(radius * radius * half_height).is_finite()
+                {
                     return Err(FluidError::InvalidParams(format!(
                         "cylinder radius and half_height must be positive and finite, got r={radius}, hh={half_height}"
                     )));
@@ -295,6 +305,10 @@ pub fn stamp_bodies(
 
 /// Stamps moving rigid bodies onto `dims`, optionally preserving a static obstacle `base_mask`.
 ///
+/// Multi-body overlap precedence: bodies are stamped sequentially in slice order; each body claims
+/// up to the remaining unclaimed cell fluid volume (`vol_frac`) and open face aperture (`ax, ay, az`),
+/// and overlapping closed faces take the area-weighted average of the contributing bodies.
+///
 /// # Errors
 /// Returns [`FluidError::InvalidParams`] if any body fails validation or [`FluidError::MaskMismatch`]
 /// if `base_mask` does not match `dims`.
@@ -320,7 +334,11 @@ pub fn stamp_bodies_with_base(
 
     let base_solid = base_mask.map(|m| m.solid.as_slice());
     let mut vol_frac = if let Some(m) = base_mask { m.vol_frac.clone() } else { vec![1.0; cell_count] };
-    let mut solid_frac = vec![0.0; cell_count];
+    let mut solid_frac = if let Some(m) = base_mask {
+        m.vol_frac.iter().map(|&vf| (1.0 - vf).clamp(0.0, 1.0)).collect()
+    } else {
+        vec![0.0; cell_count]
+    };
     let mut solid_density_kg_m3 = vec![0.0; cell_count];
 
     let mut ax = if let Some(m) = base_mask {
@@ -367,6 +385,12 @@ pub fn stamp_bodies_with_base(
     let mut ux_weight = vec![0.0; u_count];
     let mut uy_weight = vec![0.0; v_count];
     let mut uz_weight = vec![0.0; w_count];
+    let mut ux_body_count = vec![0u8; u_count];
+    let mut uy_body_count = vec![0u8; v_count];
+    let mut uz_body_count = vec![0u8; w_count];
+    let mut ux_single_full = vec![false; u_count];
+    let mut uy_single_full = vec![false; v_count];
+    let mut uz_single_full = vec![false; w_count];
 
     let h = dims.h;
     let inv_h = 1.0 / h;
@@ -474,6 +498,10 @@ pub fn stamp_bodies_with_base(
                         if w_new > 0.0 {
                             u_body_x[idx] = (u_body_x[idx] * w_old + vel * occ) / w_new;
                             ux_weight[idx] = w_new;
+                            ux_body_count[idx] = ux_body_count[idx].saturating_add(1);
+                            if f_face >= 1.0 - SOLID_EPS && w_old == 0.0 {
+                                ux_single_full[idx] = true;
+                            }
                         }
                     }
                 }
@@ -515,6 +543,10 @@ pub fn stamp_bodies_with_base(
                         if w_new > 0.0 {
                             u_body_y[idx] = (u_body_y[idx] * w_old + vel * occ) / w_new;
                             uy_weight[idx] = w_new;
+                            uy_body_count[idx] = uy_body_count[idx].saturating_add(1);
+                            if f_face >= 1.0 - SOLID_EPS && w_old == 0.0 {
+                                uy_single_full[idx] = true;
+                            }
                         }
                     }
                 }
@@ -556,6 +588,10 @@ pub fn stamp_bodies_with_base(
                         if w_new > 0.0 {
                             u_body_z[idx] = (u_body_z[idx] * w_old + vel * occ) / w_new;
                             uz_weight[idx] = w_new;
+                            uz_body_count[idx] = uz_body_count[idx].saturating_add(1);
+                            if f_face >= 1.0 - SOLID_EPS && w_old == 0.0 {
+                                uz_single_full[idx] = true;
+                            }
                         }
                     }
                 }
@@ -659,9 +695,10 @@ pub fn stamp_bodies_with_base(
             }
         }
 
-        // For fully closed moving-body faces (`a_f == 0.0`) where either the face was touched
-        // by a body or an adjacent cell is moving-body solid, re-evaluate `u_body` at the
-        // geometric face centre so `div(u_body)` vanishes identically on interior solid cells.
+        // For fully closed moving-body faces (`a_f == 0.0`), evaluate `u_body` at the geometric
+        // face centre when no body directly sampled the face (`weight == 0`, e.g. snapped solid) or
+        // when a single body covered the face alone, while preserving multi-body area-weighted
+        // averages when multiple bodies jointly closed the face.
         recompute_closed_face_velocities(
             dims,
             base_mask,
@@ -674,6 +711,12 @@ pub fn stamp_bodies_with_base(
             &ux_weight,
             &uy_weight,
             &uz_weight,
+            &ux_body_count,
+            &uy_body_count,
+            &uz_body_count,
+            &ux_single_full,
+            &uy_single_full,
+            &uz_single_full,
             &mut u_body_x,
             &mut u_body_y,
             &mut u_body_z,
@@ -778,6 +821,12 @@ fn recompute_closed_face_velocities(
     ux_weight: &[f64],
     uy_weight: &[f64],
     uz_weight: &[f64],
+    ux_body_count: &[u8],
+    uy_body_count: &[u8],
+    uz_body_count: &[u8],
+    ux_single_full: &[bool],
+    uy_single_full: &[bool],
+    uz_single_full: &[bool],
     u_body_x: &mut [f64],
     u_body_y: &mut [f64],
     u_body_z: &mut [f64],
@@ -806,10 +855,10 @@ fn recompute_closed_face_velocities(
                 let idx = dims.u_idx(i, j, k);
                 let touches_body_solid =
                     is_body_solid(dims.cell_idx(i - 1, j, k)) || is_body_solid(dims.cell_idx(i, j, k));
-                if ax[idx] == 0.0
-                    && (ux_weight[idx] > 0.0 || touches_body_solid)
-                    && !base_mask.is_some_and(|m| m.ax[idx] <= 0.0)
-                {
+                let overwrite = ux_single_full[idx]
+                    || (ux_weight[idx] == 0.0 && touches_body_solid)
+                    || (ux_body_count[idx] == 1 && touches_body_solid);
+                if ax[idx] == 0.0 && overwrite && !base_mask.is_some_and(|m| m.ax[idx] <= 0.0) {
                     let pos = Vec3::new(dims.origin.x + i as f64 * h, yc, zc);
                     if let Some(b) = body_for_face(pos) {
                         u_body_x[idx] = body_velocity_with_control(b, pos, control).x;
@@ -826,10 +875,10 @@ fn recompute_closed_face_velocities(
                 let idx = dims.v_idx(i, j, k);
                 let touches_body_solid =
                     is_body_solid(dims.cell_idx(i, j - 1, k)) || is_body_solid(dims.cell_idx(i, j, k));
-                if ay[idx] == 0.0
-                    && (uy_weight[idx] > 0.0 || touches_body_solid)
-                    && !base_mask.is_some_and(|m| m.ay[idx] <= 0.0)
-                {
+                let overwrite = uy_single_full[idx]
+                    || (uy_weight[idx] == 0.0 && touches_body_solid)
+                    || (uy_body_count[idx] == 1 && touches_body_solid);
+                if ay[idx] == 0.0 && overwrite && !base_mask.is_some_and(|m| m.ay[idx] <= 0.0) {
                     let pos = Vec3::new(dims.origin.x + (i as f64 + 0.5) * h, yf, zc);
                     if let Some(b) = body_for_face(pos) {
                         u_body_y[idx] = body_velocity_with_control(b, pos, control).y;
@@ -846,10 +895,10 @@ fn recompute_closed_face_velocities(
                 let idx = dims.w_idx(i, j, k);
                 let touches_body_solid =
                     is_body_solid(dims.cell_idx(i, j, k - 1)) || is_body_solid(dims.cell_idx(i, j, k));
-                if az[idx] == 0.0
-                    && (uz_weight[idx] > 0.0 || touches_body_solid)
-                    && !base_mask.is_some_and(|m| m.az[idx] <= 0.0)
-                {
+                let overwrite = uz_single_full[idx]
+                    || (uz_weight[idx] == 0.0 && touches_body_solid)
+                    || (uz_body_count[idx] == 1 && touches_body_solid);
+                if az[idx] == 0.0 && overwrite && !base_mask.is_some_and(|m| m.az[idx] <= 0.0) {
                     let pos = Vec3::new(dims.origin.x + (i as f64 + 0.5) * h, yc, zf);
                     if let Some(b) = body_for_face(pos) {
                         u_body_z[idx] = body_velocity_with_control(b, pos, control).z;
