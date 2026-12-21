@@ -133,6 +133,8 @@
         (id: "overlay-fluid-slice", label: "fluid slice", menu: "View/Overlay", line: "fluid slice", about: "axis-aligned 2D fluid field slice"),
         (id: "overlay-fluid-volume", label: "fluid volume", menu: "View/Overlay", line: "fluid volume", about: "3D Beer-Lambert fluid volume ray march (shaded beauty look only)"),
         (id: "overlay-fluid-streamlines", label: "fluid streamlines", menu: "View/Overlay", line: "fluid streamlines", about: "3D RK4 velocity streamlines coloured by speed or temperature"),
+        (id: "overlay-fluid-response", label: "fluid response", menu: "View/Overlay", line: "fluid slice response", about: "2D slice of tower gravitational response weight W_t(x) (rad/kg)"),
+        (id: "overlay-fluid-contribution", label: "fluid contribution", menu: "View/Overlay", line: "fluid slice contribution", about: "2D slice of signed cell phase contribution c_i (rad)"),
         (id: "fluid-off", label: "fluid off", menu: "View/Overlay", line: "fluid off", about: "turn off fluid slice, volume and streamline overlays"),
         (id: "lod-view-camera", label: "camera", menu: "View/World LOD", line: "lod-view camera", needs: World, about: "draw the world at the levels the camera wants"),
         (id: "lod-view-tower-1", label: "tower 1's read", menu: "View/World LOD", line: "lod-view tower 1", needs: World, about: "draw the world at the levels tower 1 reads it at (its cut)"),

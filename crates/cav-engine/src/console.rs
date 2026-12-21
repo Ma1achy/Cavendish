@@ -256,8 +256,8 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "fluid",
-        usage: "fluid <off | field <theta|speed|pressure|vorticity|density> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]> [@N]",
-        about: "configure fluid 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), and 3D RK4 velocity streamlines for a pane",
+        usage: "fluid <off | field <theta|speed|pressure|vorticity|density|response|contribution> | tower <N> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]> [@N]",
+        about: "configure fluid 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), 3D RK4 velocity streamlines, and tower response/contribution maps for a pane",
         example: "fluid slice y 0.5 theta",
     },
     CommandDoc {
@@ -616,8 +616,10 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                     };
                     let on_off = |b: bool| if b { "on" } else { "off" };
                     let slab = if fluid.volume.uniform_slab { " slab" } else { "" };
+                    let tower_clause =
+                        if fluid.tower > 0 { format!("tower {} ", fluid.tower + 1) } else { String::new() };
                     format!(
-                        "fluid slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{}",
+                        "fluid {tower_clause}slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{}",
                         on_off(fluid.slice.enabled),
                         axis_word(fluid.slice.axis),
                         fluid.slice.fraction,
@@ -1987,7 +1989,8 @@ fn parse_fluid_command(
         }
         Ok(f)
     };
-    let is_clause_head = |w: &str| matches!(w, "none" | "field" | "slice" | "volume" | "streamlines");
+    let is_clause_head =
+        |w: &str| matches!(w, "none" | "field" | "tower" | "slice" | "volume" | "streamlines");
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1998,12 +2001,26 @@ fn parse_fluid_command(
                 fluid.streamlines.enabled = false;
                 i += 1;
             }
+            "tower" => {
+                let Some(&word) = args.get(i + 1) else {
+                    return Err("expected 1-based tower index after `tower`".into());
+                };
+                let one_based: usize =
+                    word.parse().map_err(|_| format!("`{word}` is not a 1-based tower number"))?;
+                if one_based == 0 {
+                    return Err("tower numbers start at 1".into());
+                }
+                fluid.tower = one_based - 1;
+                i += 2;
+            }
             "field" => {
                 let Some(&word) = args.get(i + 1) else {
                     return Err("expected field name after `field`".into());
                 };
                 let f = FluidFieldSpec::parse(word).ok_or_else(|| {
-                    format!("`{word}` is not a fluid field (theta, speed, pressure, vorticity, density)")
+                    format!(
+                        "`{word}` is not a fluid field (theta, speed, pressure, vorticity, density, response, contribution)"
+                    )
                 })?;
                 fluid.slice.field = f;
                 fluid.volume.field = f;
@@ -2597,6 +2614,7 @@ mod tests {
                 Command::View(ViewCommand::FluidVis {
                     pane: 0,
                     fluid: cav_sim::fluid_vis::FluidVisSpec {
+                        tower: 0,
                         slice: cav_sim::fluid_vis::FluidSliceOverlaySpec {
                             enabled: true,
                             axis: cav_sim::Axis::Y,
@@ -2971,6 +2989,17 @@ mod tests {
 
         assert!(engine.run_line("fluid slice 1.5").is_err());
         assert!(engine.run_line("fluid volume steps 999").is_err());
+
+        // Response and contribution fields + 1-based tower selector round-trip cleanly.
+        engine.run_line("fluid tower 2 slice y 0.5 contribution volume response").unwrap();
+        let ov_rc = &engine.view(0).overlay.fluid;
+        assert_eq!(ov_rc.tower, 1);
+        assert_eq!(ov_rc.slice.field, cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution);
+        assert_eq!(ov_rc.volume.field, cav_sim::fluid_vis::FluidFieldSpec::TowerResponse);
+        let cmd_rc = Command::View(ViewCommand::FluidVis { pane: 0, fluid: *ov_rc });
+        let line_rc = describe(&cmd_rc, 0);
+        assert_eq!(engine.parse(&line_rc), Ok(Request::Do(cmd_rc)));
+        assert!(engine.run_line("fluid tower 0").is_err());
     }
 
     #[test]

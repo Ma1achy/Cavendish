@@ -15,6 +15,8 @@
 
 use crate::Vec3;
 
+use super::response::FluidResponseMap;
+use super::stamp::StampedField;
 use super::{FluidDims, FluidScalar, MacGrid};
 
 /// Axis identifier for fluid slice planes and streamline rakes.
@@ -66,12 +68,23 @@ pub enum FluidVisField {
     Vorticity,
     /// Density anomaly `delta_rho = -rho_0 * beta * theta`, `kg/m^3` (`RdBu`).
     DensityAnomaly,
+    /// Tower gravitational sensitivity `W_t(x)` (`rad/kg`, `RdBu`).
+    TowerResponse,
+    /// Signed cell phase contribution `c_i = delta_rho_i * V_i * W_t(x_i)` (`rad`, `RdBu`).
+    PhaseContribution,
 }
 
 impl FluidVisField {
     /// Every supported fluid field in canonical order.
-    pub const ALL: [Self; 5] =
-        [Self::Theta, Self::Speed, Self::Pressure, Self::Vorticity, Self::DensityAnomaly];
+    pub const ALL: [Self; 7] = [
+        Self::Theta,
+        Self::Speed,
+        Self::Pressure,
+        Self::Vorticity,
+        Self::DensityAnomaly,
+        Self::TowerResponse,
+        Self::PhaseContribution,
+    ];
 
     /// Lowercase field name used in commands and UI.
     #[must_use]
@@ -82,10 +95,12 @@ impl FluidVisField {
             Self::Pressure => "pressure",
             Self::Vorticity => "vorticity",
             Self::DensityAnomaly => "density",
+            Self::TowerResponse => "response",
+            Self::PhaseContribution => "contribution",
         }
     }
 
-    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density` / `delta_rho`).
+    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`).
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
         match word.trim().to_ascii_lowercase().as_str() {
@@ -94,6 +109,8 @@ impl FluidVisField {
             "pressure" | "p" => Some(Self::Pressure),
             "vorticity" | "curl" => Some(Self::Vorticity),
             "density" | "delta_rho" | "delta-rho" | "rho" => Some(Self::DensityAnomaly),
+            "response" | "tower-response" | "sensitivity" => Some(Self::TowerResponse),
+            "contribution" | "phase-contribution" | "phase" => Some(Self::PhaseContribution),
             _ => None,
         }
     }
@@ -107,6 +124,8 @@ impl FluidVisField {
             Self::Pressure => "m^2/s^2",
             Self::Vorticity => "1/s",
             Self::DensityAnomaly => "kg/m^3",
+            Self::TowerResponse => "rad/kg",
+            Self::PhaseContribution => "rad",
         }
     }
 
@@ -116,14 +135,22 @@ impl FluidVisField {
         match self {
             Self::Theta => FluidColourMap::Inferno,
             Self::Speed | Self::Vorticity => FluidColourMap::Viridis,
-            Self::Pressure | Self::DensityAnomaly => FluidColourMap::RdBu,
+            Self::Pressure | Self::DensityAnomaly | Self::TowerResponse | Self::PhaseContribution => {
+                FluidColourMap::RdBu
+            }
         }
     }
 
     /// Whether the field is signed and uses a zero-centred symmetric diverging range.
     #[must_use]
     pub const fn is_diverging(self) -> bool {
-        matches!(self, Self::Pressure | Self::DensityAnomaly)
+        matches!(self, Self::Pressure | Self::DensityAnomaly | Self::TowerResponse | Self::PhaseContribution)
+    }
+
+    /// Whether evaluating this field requires a tower [`FluidResponseMap`].
+    #[must_use]
+    pub const fn needs_response(self) -> bool {
+        matches!(self, Self::TowerResponse | Self::PhaseContribution)
     }
 }
 
@@ -533,15 +560,38 @@ impl<T: FluidScalar> MacGrid<T> {
 
     /// Extracts `field` and the solid-fluid mask into a dense 3D `f32` volume ready for CPU slice
     /// sampling or GPU 3D texture upload.
+    #[must_use]
+    pub fn extract_volume_data(&self, field: FluidVisField, control: FluidVisControl) -> FluidVolumeData {
+        self.extract_volume_data_with_response(field, None, None, control)
+    }
+
+    /// Extracts `field` with an optional tower [`FluidResponseMap`] and [`StampedField`] for
+    /// [`FluidVisField::TowerResponse`] and [`FluidVisField::PhaseContribution`].
     ///
     /// When `control == FluidVisControl::OmitSolidMaskControl`, solid cells retain their raw `theta`/`p`
     /// values instead of being masked out, serving as the paired failing control for `FV1`.
     #[must_use]
-    pub fn extract_volume_data(&self, field: FluidVisField, control: FluidVisControl) -> FluidVolumeData {
+    pub fn extract_volume_data_with_response(
+        &self,
+        field: FluidVisField,
+        response: Option<&FluidResponseMap>,
+        stamped: Option<&StampedField>,
+        control: FluidVisControl,
+    ) -> FluidVolumeData {
         let count = self.dims.cell_count();
         let mut values = Vec::with_capacity(count);
         let mut fluid_mask_u8 = Vec::with_capacity(count);
         let omit_mask = control == FluidVisControl::OmitSolidMaskControl;
+
+        let contribution = if field == FluidVisField::PhaseContribution {
+            response.and_then(|r| {
+                let st = stamped.filter(|s| s.dims == self.dims);
+                r.contribute_mac_grid(self, st).ok()
+            })
+        } else {
+            None
+        };
+        let matching_response = response.filter(|r| r.dims == self.dims);
 
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
@@ -580,6 +630,12 @@ impl<T: FluidScalar> MacGrid<T> {
                         FluidVisField::Pressure => self.p[c].to_f64(),
                         FluidVisField::Vorticity => self.cell_vorticity_mag(i, j, k),
                         FluidVisField::DensityAnomaly => -rho0 * beta * self.theta[c].to_f64(),
+                        FluidVisField::TowerResponse => {
+                            matching_response.map_or(0.0, |r| r.mass_weights_rad_kg[c])
+                        }
+                        FluidVisField::PhaseContribution => {
+                            contribution.as_ref().map_or(0.0, |cm| cm.cell_phase_rad[c])
+                        }
                     };
 
                     let val = if is_solid && !omit_mask {
@@ -721,7 +777,20 @@ impl<T: FluidScalar> MacGrid<T> {
     /// mask, linear RGBA, and sRGB8 colours matching `fluid_vis.wgsl`.
     #[must_use]
     pub fn sample_slice(&self, spec: &FluidSliceSpec, control: FluidVisControl) -> FluidSliceData {
-        let vol = self.extract_volume_data(spec.field, control);
+        self.sample_slice_with_response(spec, None, None, control)
+    }
+
+    /// Samples an axis-aligned 2D slice with an optional tower [`FluidResponseMap`] and
+    /// [`StampedField`] for [`FluidVisField::TowerResponse`] and [`FluidVisField::PhaseContribution`].
+    #[must_use]
+    pub fn sample_slice_with_response(
+        &self,
+        spec: &FluidSliceSpec,
+        response: Option<&FluidResponseMap>,
+        stamped: Option<&StampedField>,
+        control: FluidVisControl,
+    ) -> FluidSliceData {
+        let vol = self.extract_volume_data_with_response(spec.field, response, stamped, control);
         let range = spec.range_override.unwrap_or(vol.auto_range);
         let colormap = if control == FluidVisControl::WrongColourMapControl {
             match spec.field.default_colormap() {
@@ -1431,6 +1500,46 @@ mod tests {
         for _ in 0..5 {
             let dt = cavity.recommended_dt(0.4, 0.01);
             cavity.step(dt).expect("heated cavity step with recommended_dt must succeed");
+        }
+    }
+
+    #[test]
+    fn rc5_response_and_contribution_slices_respect_solids_and_rd_bu_range() {
+        use crate::fluid::response::{FluidResponseControl, FluidResponseMap, FluidResponseSpec};
+        use crate::forward::{Channel, Instrument};
+
+        let dims = FluidDims::new(6, 6, 6, 0.25, Vec3::new(-0.75, -0.75, 0.0)).unwrap();
+        let mut solid = vec![0u8; dims.cell_count()];
+        solid[dims.cell_idx(2, 2, 2)] = 1;
+        let mask = SolidMask::from_solid_cells(dims, &solid).unwrap();
+        let mut grid = FluidGridF64::new(dims, FluidParams::default(), mask).unwrap();
+        grid.add_thermal_blob(Vec3::new(0.1, 0.0, 0.8), 0.5, 4.0);
+
+        let spec =
+            FluidResponseSpec::new(0, Vec3::new(0.9, 0.0, 0.0), Instrument::aion10(), Channel::Gradiometer)
+                .unwrap();
+        let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+
+        for field in [FluidVisField::TowerResponse, FluidVisField::PhaseContribution] {
+            let slice_spec = FluidSliceSpec {
+                axis: SliceAxis::Y,
+                fraction: 0.45,
+                field,
+                range_override: None,
+                resolution: Some([dims.nx, dims.nz]),
+            };
+            let masked =
+                grid.sample_slice_with_response(&slice_spec, Some(&resp), None, FluidVisControl::None);
+            assert_eq!(masked.colormap, FluidColourMap::RdBu);
+            assert!(masked.solid.iter().any(|&s| s));
+            assert!((masked.range[0] + masked.range[1]).abs() < 1e-12, "diverging range must be symmetric");
+            let unmasked = grid.sample_slice_with_response(
+                &slice_spec,
+                Some(&resp),
+                None,
+                FluidVisControl::OmitSolidMaskControl,
+            );
+            assert!(unmasked.solid.iter().all(|&s| !s));
         }
     }
 }

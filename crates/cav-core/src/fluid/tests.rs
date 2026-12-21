@@ -2563,3 +2563,460 @@ cav_validate::case! {
         cav_validate::Measured::Error(pts[2].1)
     },
 }
+
+#[test]
+fn rc1_tower_response_map_cuboid_far_field_symmetry_and_controls() {
+    use crate::forward::{Channel, Instrument, Mass, Reader};
+    use crate::time::Time;
+
+    let dims = FluidDims::new(6, 6, 8, 0.25, Vec3::new(-0.75, -0.75, -0.25)).unwrap();
+    let tower = Vec3::new(0.0, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(1.46);
+
+    for channel in Channel::ALL {
+        let spec = FluidResponseSpec::new(0, tower, instrument, channel).unwrap();
+        let map = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+
+        // Cell-for-cell exact match against direct single-cell FluidGravityGrid + Reader (< 1e-13).
+        let h3 = dims.h * dims.h * dims.h;
+        let mut worst_cell_rel = 0.0_f64;
+        for k in 0..dims.nz {
+            for j in 0..dims.ny {
+                for i in 0..dims.nx {
+                    let idx = dims.cell_idx(i, j, k);
+                    let w_mass = map.cell_mass_weight(i, j, k);
+                    assert!(
+                        w_mass.is_finite(),
+                        "response weight must be finite everywhere (even on atom path)"
+                    );
+                    let w_dens = map.cell_density_weight(i, j, k);
+                    assert!((w_dens - w_mass * h3).abs() <= 1e-15 * w_mass.abs().max(1.0));
+
+                    // Sample representative cells (including near/on the tower axis and corners).
+                    if (i == 2 && j == 2) || (i == 0 && j == 0 && k == 0) || (i == 5 && j == 3 && k == 7) {
+                        let mut one_cell = vec![0.0_f64; dims.cell_count()];
+                        one_cell[idx] = 1.0 / h3; // 1 kg cell mass
+                        let fg = FluidGravityGrid::from_density_anomaly(
+                            dims,
+                            &one_cell,
+                            MovingBallOracleControl::None,
+                        )
+                        .unwrap();
+                        let direct = reader.read(tower, &fg, readout).channel(channel, instrument.sign);
+                        worst_cell_rel = worst_cell_rel.max(rel_err(w_mass, direct));
+                    }
+                }
+            }
+        }
+        assert!(worst_cell_rel < 1e-13, "{channel:?}: worst cell rel err {worst_cell_rel:.3e}");
+        eprintln!("RC1 {channel:?}: worst_cell_rel={worst_cell_rel:.3e}");
+
+        // Exact x/y mirror symmetry around centred tower at (0, 0, 0).
+        let max_w = map.mass_weights_rad_kg.iter().map(|w| w.abs()).fold(0.0_f64, f64::max);
+        for k in 0..dims.nz {
+            for j in 0..dims.ny {
+                for i in 0..dims.nx / 2 {
+                    let w0 = map.cell_mass_weight(i, j, k);
+                    let wx = map.cell_mass_weight(dims.nx - 1 - i, j, k);
+                    let wy = map.cell_mass_weight(i, dims.ny - 1 - j, k);
+                    assert!((w0 - wx).abs() <= 1e-14 * max_w && (w0 - wy).abs() <= 1e-14 * max_w);
+                }
+            }
+        }
+    }
+
+    // Far-field probe-grid agreement (< 1% for r >= 8h), O(h^4/r^4) hexadecapole decay, and 1/r^3 gradiometer falloff.
+    let side = 0.5_f64;
+    let mut prev_pt_err = f64::INFINITY;
+    for r in [4.0_f64, 8.0, 16.0] {
+        let p_dims =
+            FluidDims::new(1, 1, 1, side, Vec3::new(r - 0.5 * side, -0.5 * side, -0.5 * side)).unwrap();
+        let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+        let map = FluidResponseMap::build(p_dims, spec, FluidResponseControl::None).unwrap();
+        let w_cube = map.mass_weights_rad_kg[0];
+        let pt_src = Mass::point(1.0, move |_| Vec3::new(r, 0.0, 0.0));
+        let w_point = reader.phase(tower, &pt_src, readout);
+        let pt_err = rel_err(w_cube, w_point);
+        assert!(pt_err < 1e-2, "r={r}: cube vs point rel err {pt_err:.3e}");
+        assert!(pt_err < prev_pt_err, "r={r}: cuboid-vs-point discrepancy ({pt_err:.3e}) must shrink");
+        prev_pt_err = pt_err;
+    }
+    let mut far_w = Vec::new();
+    for r in [64.0_f64, 128.0] {
+        let p_dims =
+            FluidDims::new(1, 1, 1, side, Vec3::new(r - 0.5 * side, -0.5 * side, -0.5 * side)).unwrap();
+        let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+        let map = FluidResponseMap::build(p_dims, spec, FluidResponseControl::None).unwrap();
+        far_w.push(map.mass_weights_rad_kg[0].abs());
+    }
+    // For r = 64 -> 128 m (r >> Δr = 5 m), |W| decays as r^-3 (~8x reduction per 2x distance).
+    let ratio = far_w[0] / far_w[1];
+    assert!((ratio - 8.0).abs() < 0.3, "expected ~1/r^3 gradiometer falloff (8x), got {ratio:.3}");
+    eprintln!("RC1 far-field r=64->128 ratio={ratio:.4}");
+
+    // Thermal sensitivity weights W_theta = -rho0 * beta * V * W_mass.
+    let rho0 = 1.204;
+    let beta = 3.4e-3;
+    let p_dims = FluidDims::new(2, 2, 2, 0.4, Vec3::new(-0.4, -0.4, 0.0)).unwrap();
+    let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+    let map = FluidResponseMap::build(p_dims, spec, FluidResponseControl::None).unwrap();
+    let w_th = map.thermal_weights_rad_k(rho0, beta);
+    for (idx, (&wt, &wr)) in w_th.iter().zip(map.density_weights_rad_per_kg_m3.iter()).enumerate() {
+        assert!((wt - (-rho0 * beta * wr)).abs() <= 1e-15, "thermal weight mismatch at {idx}");
+    }
+
+    // Paired failing controls: PointSingularControl (arm collision produces NaN/Inf or >100% error) &
+    // OmitGeometryWeightControl (uniform 1.0 fails far-field probe and 1/r^3 falloff).
+    let arm_rise = instrument.arms()[0].rise(instrument.half_sequence);
+    let arm_dims = FluidDims::new(1, 1, 1, 0.2, Vec3::new(-0.1, -0.1, arm_rise - 0.1)).unwrap();
+    let arm_spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+    let safe_arm = FluidResponseMap::build(arm_dims, arm_spec, FluidResponseControl::None).unwrap();
+    assert!(safe_arm.mass_weights_rad_kg[0].is_finite());
+    let singular =
+        FluidResponseMap::build(arm_dims, arm_spec, FluidResponseControl::PointSingularControl).unwrap();
+    assert!(
+        !singular.mass_weights_rad_kg[0].is_finite()
+            || rel_err(singular.mass_weights_rad_kg[0], safe_arm.mass_weights_rad_kg[0]) > 1.0,
+        "PointSingularControl must fail on arm cell, got {}",
+        singular.mass_weights_rad_kg[0]
+    );
+    let omit_dims =
+        FluidDims::new(1, 1, 1, side, Vec3::new(8.0 - 0.5 * side, -0.5 * side, -0.5 * side)).unwrap();
+    let omit = FluidResponseMap::build(omit_dims, arm_spec, FluidResponseControl::OmitGeometryWeightControl)
+        .unwrap();
+    let pt_8 = reader.phase(tower, &Mass::point(1.0, |_| Vec3::new(8.0, 0.0, 0.0)), readout);
+    assert!(rel_err(omit.mass_weights_rad_kg[0], pt_8) > 0.5);
+}
+
+#[test]
+fn rc2_signed_contribution_conservation_linearity_and_null_checks() {
+    use crate::forward::{Channel, Instrument, Reader};
+    use crate::time::Time;
+
+    let dims = FluidDims::new(8, 8, 8, 0.25, Vec3::new(-1.0, -1.0, 0.0)).unwrap();
+    let tower = Vec3::new(0.95, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let readout = Time::from(1.46);
+
+    // Build a coupled moving-ball + buoyant thermal plume grid.
+    let mask = SolidMask::sealed_box(dims);
+    let mut grid = FluidGridF64::new(dims, FluidParams::default(), mask).unwrap();
+    grid.add_thermal_blob(Vec3::new(-0.2, 0.1, 1.0), 0.45, 8.0);
+    grid.add_thermal_blob(Vec3::new(0.3, -0.2, 1.5), 0.35, -3.5);
+    let ball = StampedBody {
+        shape: BodyShape::Sphere { radius: 0.28 },
+        centre: Vec3::new(-0.15, 0.05, 0.9),
+        velocity: Vec3::new(0.2, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        density_kg_m3: 2.5 * grid.params.rho0,
+    };
+    let stamped = stamp_bodies(dims, &[ball], StampControl::None).unwrap();
+    grid.step_with_moving_bodies(&[ball], 0.01, StampControl::None).unwrap();
+
+    let fg = FluidGravityGrid::from_mac_grid(&grid, &stamped, MovingBallOracleControl::None).unwrap();
+
+    for channel in Channel::ALL {
+        let spec = FluidResponseSpec::new(0, tower, instrument, channel).unwrap();
+        let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+
+        let contrib_mac = resp.contribute_mac_grid(&grid, Some(&stamped)).unwrap();
+        let contrib_fg = resp.contribute_gravity_grid(&fg).unwrap();
+        let direct = reader.read(tower, &fg, readout).channel(channel, instrument.sign);
+
+        assert!(
+            rel_err(contrib_mac.total_phase_rad, direct) < 1e-12,
+            "{channel:?}: MAC contrib {:.15e} vs direct {:.15e}",
+            contrib_mac.total_phase_rad,
+            direct
+        );
+        assert!(
+            rel_err(contrib_fg.total_phase_rad, direct) < 1e-12,
+            "{channel:?}: GravityGrid contrib {:.15e} vs direct {:.15e}",
+            contrib_fg.total_phase_rad,
+            direct
+        );
+        let dot_dens = resp.dot_density_anomaly(&grid.displaced_air_density_anomaly(&stamped)).unwrap();
+        assert!(rel_err(dot_dens, direct) < 1e-12);
+        eprintln!(
+            "RC2 {channel:?}: mac_rel={:.3e}, fg_rel={:.3e}, dot_rel={:.3e}",
+            rel_err(contrib_mac.total_phase_rad, direct),
+            rel_err(contrib_fg.total_phase_rad, direct),
+            rel_err(dot_dens, direct)
+        );
+    }
+
+    // Superposition / linearity check (< 1e-14).
+    let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+    let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+    let n = dims.cell_count();
+    let rho_a: Vec<f64> = (0..n).map(|i| 0.01 * ((i as f64 * 0.37).sin())).collect();
+    let rho_b: Vec<f64> = (0..n).map(|i| 0.02 * ((i as f64 * 0.71).cos())).collect();
+    let (alpha, beta) = (1.75_f64, -0.65_f64);
+    let rho_ab: Vec<f64> = rho_a.iter().zip(rho_b.iter()).map(|(&a, &b)| alpha * a + beta * b).collect();
+
+    let ca = resp.contribute_density_anomaly(&rho_a).unwrap();
+    let cb = resp.contribute_density_anomaly(&rho_b).unwrap();
+    let cab = resp.contribute_density_anomaly(&rho_ab).unwrap();
+    let combined = FluidContributionMap::linear_combine(&ca, alpha, &cb, beta).unwrap();
+    assert!(rel_err(cab.total_phase_rad, combined.total_phase_rad) < 1e-14);
+    for (x, y) in cab.cell_phase_rad.iter().zip(combined.cell_phase_rad.iter()) {
+        assert!((x - y).abs() <= 1e-14 * cab.total_phase_rad.abs().max(1e-30));
+    }
+
+    // Hydrostatic rest (theta == 0, no body) produces exact 0.0 everywhere.
+    let quiet = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+    let quiet_map = resp.contribute_mac_grid(&quiet, None).unwrap();
+    assert_eq!(quiet_map.total_phase_rad, 0.0);
+    assert!(quiet_map.cell_phase_rad.iter().all(|&c| c == 0.0));
+
+    // Antisymmetric mirror-pair density anomaly about the centred tower plane x = 0 cancels to < 1e-13.
+    let sym_tower = Vec3::new(0.0, 0.0, 0.0);
+    let sym_spec = FluidResponseSpec::new(0, sym_tower, instrument, Channel::Gradiometer).unwrap();
+    let sym_resp = FluidResponseMap::build(dims, sym_spec, FluidResponseControl::None).unwrap();
+    let mut anti_rho = vec![0.0_f64; n];
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx / 2 {
+                let val = 0.05 * ((i + j + 1) as f64) / (k + 1) as f64;
+                anti_rho[dims.cell_idx(i, j, k)] = val;
+                anti_rho[dims.cell_idx(dims.nx - 1 - i, j, k)] = -val;
+            }
+        }
+    }
+    let anti_contrib = sym_resp.contribute_density_anomaly(&anti_rho).unwrap();
+    let anti_summary = anti_contrib.summary(5);
+    assert!(anti_summary.abs_sum_rad > 1e-5);
+    assert!(
+        anti_summary.total_phase_rad.abs() / anti_summary.abs_sum_rad < 1e-13,
+        "antisymmetric dipole must cancel, net={:.3e}, abs={:.3e}",
+        anti_summary.total_phase_rad,
+        anti_summary.abs_sum_rad
+    );
+    eprintln!(
+        "RC2 antisymmetric dipole cancel={:.3e}, superposition_rel={:.3e}",
+        anti_summary.total_phase_rad.abs() / anti_summary.abs_sum_rad,
+        rel_err(cab.total_phase_rad, combined.total_phase_rad)
+    );
+
+    // linear_combine rejects mismatched response specs cleanly.
+    let other_spec = FluidResponseSpec::new(1, tower, instrument, Channel::Lower).unwrap();
+    let other_contrib = FluidResponseMap::build(dims, other_spec, FluidResponseControl::None)
+        .unwrap()
+        .contribute_density_anomaly(&rho_b)
+        .unwrap();
+    assert!(matches!(
+        FluidContributionMap::linear_combine(&ca, 1.0, &other_contrib, 1.0),
+        Err(FluidError::MaskMismatch(_))
+    ));
+
+    // Paired failing controls on the thermal + body grid.
+    let direct_g = reader.phase(tower, &fg, readout);
+    for bad_ctrl in [
+        FluidResponseControl::WrongSignControl,
+        FluidResponseControl::AbsoluteContributionControl,
+        FluidResponseControl::OmitGeometryWeightControl,
+    ] {
+        let bad_resp = FluidResponseMap::build(dims, spec, bad_ctrl).unwrap();
+        let bad_c = bad_resp.contribute_gravity_grid(&fg).unwrap();
+        assert!(
+            rel_err(bad_c.total_phase_rad, direct_g) > 0.5,
+            "control {bad_ctrl:?} must fail conservation, got {:.3e} vs {direct_g:.3e}",
+            bad_c.total_phase_rad
+        );
+    }
+    // AbsoluteContributionControl also breaks antisymmetric cancellation.
+    let abs_sym = FluidResponseMap::build(dims, sym_spec, FluidResponseControl::AbsoluteContributionControl)
+        .unwrap()
+        .contribute_density_anomaly(&anti_rho)
+        .unwrap();
+    assert!(abs_sym.total_phase_rad / anti_summary.abs_sum_rad > 0.99);
+}
+
+#[test]
+fn rc3_temporal_response_tensor_and_spatial_summaries() {
+    use crate::forward::{Channel, Instrument, Reader};
+    use crate::time::Time;
+
+    let dims = FluidDims::new(6, 6, 6, 0.3, Vec3::new(-0.9, -0.9, 0.0)).unwrap();
+    let tower = Vec3::new(0.95, 0.0, 0.0);
+    let instrument = Instrument::aion10();
+    let reader = Reader::new(instrument);
+    let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+
+    // Build a 10-frame time-varying plume series (t = 0.0..=2.25 s, dt = 0.25 s).
+    let t_start = Time::from(0.0);
+    let frame_dt = 0.25_f64;
+    let num_frames = 10usize;
+    let mut frames = Vec::with_capacity(num_frames);
+    for f_idx in 0..num_frames {
+        let t = f_idx as f64 * frame_dt;
+        let plume_z = 0.4 + 0.55 * t;
+        let mut frame = vec![0.0_f64; dims.cell_count()];
+        for k in 0..dims.nz {
+            for j in 0..dims.ny {
+                for i in 0..dims.nx {
+                    let c = dims.cell_centre(i, j, k);
+                    let r2 = c.x * c.x + c.y * c.y + (c.z - plume_z) * (c.z - plume_z);
+                    let sign = if c.x < 0.0 { 1.0 } else { -0.5 };
+                    frame[dims.cell_idx(i, j, k)] = sign * 0.02 * (-r2 / 0.25).exp();
+                }
+            }
+        }
+        frames.push(frame);
+    }
+    let series = FluidFrameSeries::new(dims, t_start, frame_dt, frames).unwrap();
+
+    // Shot at readout = 1.90 s (non-aligned flight [0.44, 1.90] spanning multiple frames).
+    let readout = Time::from(1.90);
+    let t_map = TemporalResponseMap::build(
+        dims,
+        spec,
+        t_start,
+        frame_dt,
+        readout,
+        num_frames,
+        FluidResponseControl::None,
+    )
+    .unwrap();
+    let inst_map = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+    let inst_with_breaks =
+        FluidResponseMap::build_with_breaks(dims, spec, &t_map.flight_breaks_s(), FluidResponseControl::None)
+            .unwrap();
+
+    // 1. Temporal partition of unity: sum_j W[j][i] == W_inst[i] (< 1e-13) on matching quadrature nodes.
+    let summed_w = t_map.sum_over_frames();
+    let max_w = inst_with_breaks.mass_weights_rad_kg.iter().map(|w| w.abs()).fold(0.0_f64, f64::max);
+    let max_pou_err = summed_w
+        .iter()
+        .zip(inst_with_breaks.mass_weights_rad_kg.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, f64::max)
+        / max_w;
+    assert!(max_pou_err < 1e-13, "temporal partition of unity err {max_pou_err:.3e}");
+
+    // 2. Temporal conservation against direct Reader::phase(tower, &series, readout) (< 1e-12).
+    let t_contrib = t_map.evaluate_series(&series).unwrap();
+    let direct = reader.phase(tower, &series, readout);
+    let cell_sum: f64 = t_contrib.per_cell_phase_rad.iter().sum();
+    let frame_sum: f64 = t_contrib.per_frame_phase_rad.iter().map(|x| x.2).sum();
+    assert!(rel_err(t_contrib.total_phase_rad, direct) < 1e-12);
+    assert!(rel_err(cell_sum, direct) < 1e-12);
+    assert!(rel_err(frame_sum, direct) < 1e-12);
+    eprintln!(
+        "RC3 temporal: pou={max_pou_err:.3e}, total_rel={:.3e}, cell_sum_rel={:.3e}, frame_sum_rel={:.3e}",
+        rel_err(t_contrib.total_phase_rad, direct),
+        rel_err(cell_sum, direct),
+        rel_err(frame_sum, direct)
+    );
+
+    // 3. Spatial & temporal contribution summaries and disjoint box partition.
+    let contrib_map = inst_map.contribute_density_anomaly(&series.frames_delta_rho[4]).unwrap();
+    let summary = contrib_map.summary(10);
+    assert!(rel_err(summary.positive_sum_rad + summary.negative_sum_rad, summary.total_phase_rad) < 1e-14);
+    assert!(
+        summary.top_cells.len() == 10
+            && summary.top_cells_abs_fraction > 0.0
+            && summary.top_cells_abs_fraction <= 1.0
+    );
+    for pair in summary.top_cells.windows(2) {
+        assert!(pair[0].abs_phase_rad >= pair[1].abs_phase_rad);
+    }
+    let left_box = contrib_map.box_sum(0..dims.nx / 2, 0..dims.ny, 0..dims.nz).unwrap();
+    let right_box = contrib_map.box_sum(dims.nx / 2..dims.nx, 0..dims.ny, 0..dims.nz).unwrap();
+    assert!(rel_err(left_box + right_box, contrib_map.total_phase_rad) < 1e-14);
+    let mut left_mask = vec![false; dims.cell_count()];
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx / 2 {
+                left_mask[dims.cell_idx(i, j, k)] = true;
+            }
+        }
+    }
+    assert!(rel_err(contrib_map.region_sum(&left_mask).unwrap(), left_box) < 1e-14);
+
+    // 4. Paired failing controls: frozen frame at t_launch errs > 5%; WrongSignControl errs 200%.
+    let frozen_phi = inst_map.dot_density_anomaly(&series.frames_delta_rho[t_map.first_frame]).unwrap();
+    assert!(
+        rel_err(frozen_phi, direct) > 0.05,
+        "frozen frame control must differ >5%, got {:.3e} vs {direct:.3e}",
+        rel_err(frozen_phi, direct)
+    );
+    let bad_t = TemporalResponseMap::build(
+        dims,
+        spec,
+        t_start,
+        frame_dt,
+        readout,
+        num_frames,
+        FluidResponseControl::WrongSignControl,
+    )
+    .unwrap()
+    .evaluate_series(&series)
+    .unwrap();
+    assert!(rel_err(bad_t.total_phase_rad, direct) > 1.9);
+
+    // 5. Timing mismatches (t_start or frame_dt) and NaN cell protection in summaries.
+    let shifted_start =
+        FluidFrameSeries::new(dims, t_start.add_exact(0.05), frame_dt, series.frames_delta_rho.clone())
+            .unwrap();
+    assert!(matches!(t_map.evaluate_series(&shifted_start), Err(FluidError::MaskMismatch(_))));
+    let shifted_dt =
+        FluidFrameSeries::new(dims, t_start, frame_dt * 1.25, series.frames_delta_rho.clone()).unwrap();
+    assert!(matches!(t_map.evaluate_series(&shifted_dt), Err(FluidError::MaskMismatch(_))));
+
+    let mut nan_contrib = contrib_map.clone();
+    nan_contrib.cell_phase_rad[0] = f64::NAN;
+    let nan_summary = nan_contrib.summary(5);
+    assert!(nan_summary.top_cells.iter().all(|c| c.phase_rad.is_finite()));
+    assert!(nan_summary.top_cells_abs_fraction.is_finite());
+}
+
+cav_validate::case! {
+    test: validation_response_and_contribution_conservation,
+    name: "fluid.response_and_contribution_conservation",
+    subsystem: "fluid",
+    slice: "S8",
+    reference: ClosedForm,
+    against: "Exact conservation sum_i c_i == Phi_fluid (< 1e-12 relative) and temporal W[j][i] partition/dot-product identity against direct Reader::phase",
+    unit: Relative,
+    tolerance: 1e-12,
+    measure: {
+        use crate::forward::{Channel, Instrument, Reader};
+        use crate::time::Time;
+
+        let dims = FluidDims::new(6, 6, 6, 0.3, Vec3::new(-0.9, -0.9, 0.0)).unwrap();
+        let tower = Vec3::new(0.95, 0.0, 0.0);
+        let instrument = Instrument::aion10();
+        let reader = Reader::new(instrument);
+        let readout = Time::from(1.46);
+
+        let mut grid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+        grid.add_thermal_blob(Vec3::new(-0.15, 0.05, 0.75), 0.45, 5.0);
+        let ball = StampedBody {
+            shape: BodyShape::Sphere { radius: 0.25 },
+            centre: Vec3::new(0.0, 0.1, 0.9),
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            density_kg_m3: 2.0 * grid.params.rho0,
+        };
+        let stamped = stamp_bodies(dims, &[ball], StampControl::None).unwrap();
+        let fg = FluidGravityGrid::from_mac_grid(&grid, &stamped, MovingBallOracleControl::None).unwrap();
+        let direct = reader.phase(tower, &fg, readout);
+
+        let spec = FluidResponseSpec::new(0, tower, instrument, Channel::Gradiometer).unwrap();
+        let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).unwrap();
+        let contrib = resp.contribute_mac_grid(&grid, Some(&stamped)).unwrap();
+
+        let err = rel_err(contrib.total_phase_rad, direct);
+        // Paired failing controls must fail.
+        for ctrl in [FluidResponseControl::WrongSignControl, FluidResponseControl::OmitGeometryWeightControl] {
+            let bad = FluidResponseMap::build(dims, spec, ctrl).unwrap();
+            let bad_c = bad.contribute_mac_grid(&grid, Some(&stamped)).unwrap();
+            assert!(rel_err(bad_c.total_phase_rad, direct) > 0.5, "control {ctrl:?} must fail");
+        }
+        cav_validate::Measured::Error(err)
+    },
+}

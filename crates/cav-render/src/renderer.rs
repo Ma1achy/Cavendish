@@ -1459,6 +1459,39 @@ impl Renderer {
         self.set_fluid_vis(None);
     }
 
+    /// Attaches (or clears) a single default tower [`cav_core::fluid::FluidResponseMap`] for
+    /// rendering `TowerResponse` and `PhaseContribution` fluid slices/volumes (`TASK-S8-03`).
+    pub fn set_fluid_response(&self, response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_response(response);
+    }
+
+    /// Attaches (or clears) the [`cav_core::fluid::FluidResponseMap`] for a specific `tower`
+    /// index without aliasing other panes' tower selections (`TASK-S8-03`).
+    pub fn set_fluid_response_for_tower(
+        &self,
+        tower: usize,
+        response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+    ) {
+        self.fluid_vis
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_response_for_tower(tower, response);
+    }
+
+    /// Installs the full per-tower set of [`cav_core::fluid::FluidResponseMap`] instances used by
+    /// active panes (`TASK-S8-03`).
+    pub fn set_fluid_responses(
+        &self,
+        responses: std::collections::BTreeMap<usize, std::sync::Arc<cav_core::fluid::FluidResponseMap>>,
+    ) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_responses(responses);
+    }
+
+    /// Clears all attached tower fluid response maps.
+    pub fn clear_fluid_response(&self) {
+        self.set_fluid_response(None);
+    }
+
     /// Sets the test-only failing-control mode for fluid visualisation (`TASK-S8-06`).
     pub fn set_fluid_vis_control(&self, control: cav_core::fluid::vis::FluidVisControl) {
         self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).control = control;

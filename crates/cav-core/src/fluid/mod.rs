@@ -23,6 +23,7 @@
 pub mod cavity;
 pub mod gravity;
 mod pressure;
+pub mod response;
 pub mod stamp;
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,10 @@ pub use gravity::{
     read_moving_ball_interferometer_phase,
 };
 pub use pressure::{MultigridLevel, PressureStats};
+pub use response::{
+    CellContribution, ContributionSummary, FluidContributionMap, FluidFrameSeries, FluidResponseControl,
+    FluidResponseMap, FluidResponseSpec, TemporalContributionMap, TemporalResponseMap,
+};
 pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
 
 use crate::Vec3;

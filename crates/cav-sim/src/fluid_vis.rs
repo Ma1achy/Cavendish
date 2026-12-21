@@ -27,6 +27,10 @@ pub enum FluidFieldSpec {
     Vorticity,
     /// Density anomaly `delta_rho = -rho_0 * beta * theta`, `kg/m^3` (`RdBu`).
     DensityAnomaly,
+    /// Tower gravitational sensitivity `W_t(x)`, `rad/kg` (`RdBu`).
+    TowerResponse,
+    /// Signed cell phase contribution `c_i = delta_rho_i * V_i * W_t(x_i)`, `rad` (`RdBu`).
+    PhaseContribution,
 }
 
 impl FluidFieldSpec {
@@ -36,7 +40,7 @@ impl FluidFieldSpec {
         self.to_core().name()
     }
 
-    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`).
+    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`).
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
         FluidVisField::parse(word).map(Self::from_core)
@@ -51,6 +55,8 @@ impl FluidFieldSpec {
             Self::Pressure => FluidVisField::Pressure,
             Self::Vorticity => FluidVisField::Vorticity,
             Self::DensityAnomaly => FluidVisField::DensityAnomaly,
+            Self::TowerResponse => FluidVisField::TowerResponse,
+            Self::PhaseContribution => FluidVisField::PhaseContribution,
         }
     }
 
@@ -63,6 +69,8 @@ impl FluidFieldSpec {
             FluidVisField::Pressure => Self::Pressure,
             FluidVisField::Vorticity => Self::Vorticity,
             FluidVisField::DensityAnomaly => Self::DensityAnomaly,
+            FluidVisField::TowerResponse => Self::TowerResponse,
+            FluidVisField::PhaseContribution => Self::PhaseContribution,
         }
     }
 }
@@ -248,6 +256,9 @@ impl FluidStreamlinesOverlaySpec {
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FluidVisSpec {
+    /// Zero-based tower index used when visualising `TowerResponse` or `PhaseContribution`.
+    #[serde(default)]
+    pub tower: usize,
     /// Axis-aligned 2D slice plane.
     pub slice: FluidSliceOverlaySpec,
     /// 3D Beer–Lambert volumetric rendering (off in `LookSpec::data()`).
@@ -326,5 +337,16 @@ mod tests {
         // Paired control: IgnoreFluidToggleControl reports all three active even on default.
         assert_eq!(def.effective_enabled(FluidVisControl::None), (false, false, false));
         assert_eq!(def.effective_enabled(FluidVisControl::IgnoreFluidToggleControl), (true, true, true));
+
+        // Response and contribution fields parse and round-trip cleanly.
+        assert_eq!(FluidFieldSpec::parse("response"), Some(FluidFieldSpec::TowerResponse));
+        assert_eq!(FluidFieldSpec::parse("contribution"), Some(FluidFieldSpec::PhaseContribution));
+        let mut resp_spec = def;
+        resp_spec.tower = 2;
+        resp_spec.slice.enabled = true;
+        resp_spec.slice.field = FluidFieldSpec::PhaseContribution;
+        let json_r = serde_json::to_string(&resp_spec).unwrap();
+        let parsed_r: FluidVisSpec = serde_json::from_str(&json_r).unwrap();
+        assert_eq!(parsed_r, resp_spec);
     }
 }

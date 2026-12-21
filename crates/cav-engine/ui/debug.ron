@@ -82,6 +82,20 @@
             line: "debug show overlay.fluid_streamlines on",
         ),
         (
+            id: "overlay.fluid_response",
+            label: "fluid response",
+            about: "2D slice of tower gravitational response weight W_t(x) (rad/kg)",
+            kind: View(FluidResponse),
+            line: "debug show overlay.fluid_response on",
+        ),
+        (
+            id: "overlay.fluid_contribution",
+            label: "fluid contribution",
+            about: "2D slice of signed cell phase contribution c_i (rad)",
+            kind: View(FluidContribution),
+            line: "debug show overlay.fluid_contribution on",
+        ),
+        (
             id: "counters.cache",
             label: "cache hit rates",
             about: "region-cache hits and misses, bytes read and written, the world store's bytes",

@@ -2809,8 +2809,9 @@ impl Shell {
         surface.set_audio_overlay(Some(overlay));
     }
 
-    /// Synchronises the engine's attached fluid grid to [`PaneSurface`] when any pane requests
-    /// fluid slice, volume, or streamline rendering (`TASK-S8-06`).
+    /// Synchronises the engine's attached fluid grid and active per-tower response maps to
+    /// [`PaneSurface`] when any pane requests fluid slice, volume, or streamline rendering
+    /// (`TASK-S8-06`, `TASK-S8-03`).
     pub fn sync_fluid_overlays(&mut self, surface: &mut dyn PaneSurface) {
         let any_enabled = (0..self.engine.panes()).any(|p| {
             self.engine.content(p) == cav_engine::PaneContent::Scene
@@ -2818,18 +2819,43 @@ impl Shell {
         });
         if !any_enabled {
             surface.set_fluid_vis(0, None);
+            surface.set_fluid_responses(std::collections::BTreeMap::new());
             return;
         }
-        match self.engine.fluid_grid() {
+        let fluid_rev_attached = match self.engine.fluid_grid() {
             Some((rev, cav_engine::EngineFluidGrid::Grid64(g))) => {
                 surface.set_fluid_vis(rev, Some(cav_render::fluid_vis::FluidVisSource::Grid64(g.clone())));
+                rev
             }
             Some((rev, cav_engine::EngineFluidGrid::Grid32(g))) => {
                 surface.set_fluid_vis(rev, Some(cav_render::fluid_vis::FluidVisSource::Grid32(g.clone())));
+                rev
             }
             None => {
                 surface.set_fluid_vis(0, None);
+                surface.set_fluid_responses(std::collections::BTreeMap::new());
+                return;
+            }
+        };
+        let mut wanted_towers = std::collections::BTreeSet::new();
+        for p in 0..self.engine.panes() {
+            if self.engine.content(p) != cav_engine::PaneContent::Scene {
+                continue;
+            }
+            let fl = self.engine.view(p).overlay.fluid;
+            let needs_slice = fl.slice.enabled && fl.slice.field.to_core().needs_response();
+            let needs_vol = fl.volume.enabled && fl.volume.field.to_core().needs_response();
+            if needs_slice || needs_vol {
+                wanted_towers.insert(fl.tower);
             }
         }
+        let spec_rev = self.engine.spec_rev();
+        let mut responses = std::collections::BTreeMap::new();
+        for tower_idx in wanted_towers {
+            if let Ok(resp) = self.engine.fluid_response_map(tower_idx) {
+                responses.insert(tower_idx, (fluid_rev_attached, spec_rev, resp));
+            }
+        }
+        surface.set_fluid_responses(responses);
     }
 }

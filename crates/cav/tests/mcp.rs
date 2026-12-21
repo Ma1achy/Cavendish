@@ -664,7 +664,9 @@ fn mcp_face(id: &str) -> Option<(&'static str, Value)> {
         | "overlay.audio_probes"
         | "overlay.fluid_slice"
         | "overlay.fluid_volume"
-        | "overlay.fluid_streamlines" => ("debug_view", json!({ "id": id, "state": "on" })),
+        | "overlay.fluid_streamlines"
+        | "overlay.fluid_response"
+        | "overlay.fluid_contribution" => ("debug_view", json!({ "id": id, "state": "on" })),
         "counters.cache" | "counters.stream" | "counters.read" => ("profile_counters", json!({ "set": id })),
         "profile.start" => ("profile_start", json!({ "level": "counters" })),
         "profile.stop" => ("profile_stop", json!({})),

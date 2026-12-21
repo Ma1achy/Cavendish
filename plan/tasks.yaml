@@ -401,6 +401,7 @@
   title: Conservative stamping of moving bodies
 - id: TASK-S8-03
   milestone: S8
+  status: done
   title: Response and contribution maps
 - id: TASK-S8-04
   milestone: S8
