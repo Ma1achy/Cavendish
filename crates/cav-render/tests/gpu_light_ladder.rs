@@ -1,6 +1,7 @@
 //! `TASK-S21-14` (`T11`, `T15`): the 5-rung emissive quality ladder (`Off`, `GlowOnly`, `FloodFill`,
-//! `LightVolume`, `TopK`), incremental two-queue flood fill + add-only ghost-light control, and
-//! `TopK` per-frame budget caps + Data-look `0 B` VRAM invariance.
+//! `LightVolume`, `TopK`), incremental two-queue flood fill + add-only ghost-light control,
+//! camera-walk world anchoring in `FloodFill`, MSAA 4x Display & HDR `TopK` routes, and `TopK`
+//! per-frame budget caps + Data-look `0 B` VRAM invariance.
 //!
 //! Compile-checked by the builder (`cargo clippy --workspace --all-targets -- -D warnings`) and
 //! executed on the build PC's GTX 1660 SUPER by the coordinator.
@@ -10,16 +11,17 @@ use std::sync::Arc;
 use cav_core::time::Time;
 use cav_core::voxel::world::{ChunkCells, ChunkKey};
 use cav_gpu::Gpu;
+use cav_render::light_flood::FLOOD_TEXTURE_BYTES;
 use cav_render::light_topk::{TopKCaps, TopKControl};
-use cav_render::{Frame, Renderer};
-use cav_sim::look::{EmissiveQuality, LookSpec};
+use cav_render::{Frame, PaneTarget, Renderer};
+use cav_sim::look::{EmissiveQuality, LookSpec, PostSpec};
 use cav_sim::world::clipmap::WorldFrame;
 use cav_sim::world::{MaterialSpec, PieceKind, PieceSpec, World, WorldSpec};
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, ViewSpec};
 
 const SIZE: [u32; 2] = [160, 120];
 
-fn make_lamp_room_world(with_lamp: bool) -> (SceneSpec, World, WorldFrame) {
+fn make_lamp_room_world(with_lamp: bool, with_screen: bool) -> (SceneSpec, World, WorldFrame) {
     let mut stone = MaterialSpec::plain("stone", 2400.0, "#7a7a7a");
     stone.glow = None;
     let mut lamp = MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
@@ -32,7 +34,7 @@ fn make_lamp_room_world(with_lamp: bool) -> (SceneSpec, World, WorldFrame) {
         PieceSpec {
             label: "floor".into(),
             material: 0,
-            kind: PieceKind::Box { centre: [0.0, 0.0, -0.5], size: [12.0, 12.0, 1.0] },
+            kind: PieceKind::Box { centre: [0.0, 0.0, -0.5], size: [16.0, 16.0, 1.0] },
         },
         PieceSpec {
             label: "back_wall".into(),
@@ -45,6 +47,15 @@ fn make_lamp_room_world(with_lamp: bool) -> (SceneSpec, World, WorldFrame) {
             label: "lamp".into(),
             material: 1,
             kind: PieceKind::Box { centre: [0.0, 1.0, 0.5], size: [1.0, 1.0, 1.0] },
+        });
+    }
+    if with_screen {
+        // Thin 1-voxel pillar partially occluding the lamp across a clipmap cell edge so
+        // sub-cell `TopK` shadows diverge from the coarse `LightVolume`.
+        pieces.push(PieceSpec {
+            label: "screen".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [-1.0, 0.5, 0.5], size: [0.5, 0.5, 1.5] },
         });
     }
     let world_spec = WorldSpec {
@@ -91,10 +102,10 @@ fn make_lamp_room_world(with_lamp: bool) -> (SceneSpec, World, WorldFrame) {
     (scene, sim_world, frame)
 }
 
-fn look_view(look: LookSpec, yaw: f64) -> ViewSpec {
+fn look_view_at(look: LookSpec, target: [f64; 3], yaw: f64) -> ViewSpec {
     let mut v =
         ViewSpec::framing(&SceneSpec::room(), NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
-    v.target = [0.0, 1.0, 0.5];
+    v.target = target;
     v.yaw = yaw;
     v.pitch = 22.0;
     v.distance = 8.5;
@@ -142,17 +153,18 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::with_samples(&gpu, 1);
     renderer.set_background_colour(Some([0.04, 0.04, 0.05]));
-    let (scene, _sim_world, world_frame) = make_lamp_room_world(true);
+    let (scene, _sim_world, world_frame) = make_lamp_room_world(true, true);
 
     // 0. Baseline Data look allocates 0 B emissive lighting VRAM.
-    let data_view = look_view(LookSpec::data(), 210.0);
+    let data_view = look_view_at(LookSpec::data(), [0.0, 1.0, 0.5], 210.0);
     let data_rgba = draw_frame(&gpu, &renderer, &scene, &data_view, &world_frame);
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
 
     // Rung 0: Off -> 0 B VRAM and bit-for-bit identical to LookSpec::data().
     let off_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::Off), emitter_light: true, ..LookSpec::data() };
-    let off_rgba = draw_frame(&gpu, &renderer, &scene, &look_view(off_look, 210.0), &world_frame);
+    let off_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(off_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
     assert_eq!(off_rgba, data_rgba, "EmissiveQuality::Off must equal LookSpec::data() bit-for-bit");
 
@@ -162,24 +174,27 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let glow_rgba = draw_frame(&gpu, &renderer, &scene, &look_view(glow_look, 210.0), &world_frame);
+    let glow_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(glow_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     assert_eq!(renderer.emissive_light_vram_bytes(), 0, "GlowOnly keeps 0 B light volume VRAM");
     let (glow_sum, glow_bright) = luma_sum_and_bright_count(&glow_rgba, &off_rgba);
     assert!(glow_bright > 10, "GlowOnly must light the lamp surfaces ({glow_bright} px)");
 
-    // Rung 2: FloodFill -> ~2.0 MiB GPU texture (0 B clipmap/TopK) and lights floor/wall beyond lamp.
+    // Rung 2: FloodFill -> single 64³ Rgba16Float volume (~2.0 MiB, 0 B clipmap/TopK), zero pending clipmap work.
     let flood_look = LookSpec {
         emissive_quality: Some(EmissiveQuality::FloodFill),
         emitter_light: true,
         ..LookSpec::data()
     };
-    let flood_rgba = draw_frame(&gpu, &renderer, &scene, &look_view(flood_look, 210.0), &world_frame);
+    let flood_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(flood_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     let flood_vram = renderer.emissive_light_vram_bytes();
     assert!(
-        (2_000_000..=3_000_000).contains(&flood_vram),
-        "FloodFill expected ~2.0 MiB VRAM, got {flood_vram}"
+        (FLOOD_TEXTURE_BYTES..=FLOOD_TEXTURE_BYTES + 1024).contains(&flood_vram),
+        "FloodFill expected ~2.0 MiB VRAM ({FLOOD_TEXTURE_BYTES}+), got {flood_vram}"
     );
     assert_eq!(renderer.topk_vram_bytes(), 0);
+    assert!(!renderer.has_pending_light_volume());
     let (flood_sum, flood_vs_glow) = luma_sum_and_bright_count(&flood_rgba, &glow_rgba);
     assert!(
         flood_sum > glow_sum && flood_vs_glow > 100,
@@ -192,22 +207,24 @@ fn gpu_t11_t15_emissive_quality_ladder_vram_and_renders() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let vol_rgba = draw_frame(&gpu, &renderer, &scene, &look_view(vol_look, 210.0), &world_frame);
+    let vol_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(vol_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     assert_eq!(renderer.topk_vram_bytes(), 0);
     assert!(renderer.emissive_light_vram_bytes() > 10_000_000);
     let (vol_sum, vol_vs_glow) = luma_sum_and_bright_count(&vol_rgba, &glow_rgba);
     assert!(vol_sum > glow_sum && vol_vs_glow > 100);
 
-    // Rung 4: TopK -> allocates TopKGpu scratch/history and adds per-pixel shadowed emitters.
+    // Rung 4: TopK -> allocates TopKGpu scratch/history and adds per-pixel shadowed delta over LightVolume.
     let topk_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
-    let topk_rgba = draw_frame(&gpu, &renderer, &scene, &look_view(topk_look, 210.0), &world_frame);
+    let topk_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     assert!(renderer.topk_vram_bytes() > 0, "TopK must allocate TopKGpu buffers & half-res history");
-    let (topk_sum, _) = luma_sum_and_bright_count(&topk_rgba, &glow_rgba);
-    assert!(topk_sum > glow_sum);
+    assert_ne!(topk_rgba, vol_rgba, "TopK must apply per-pixel shadowed emitters over LightVolume");
 
     // Switching back to Off/GlowOnly releases all emissive light volume + TopK VRAM back to 0 B.
-    let _ = draw_frame(&gpu, &renderer, &scene, &look_view(glow_look, 210.0), &world_frame);
+    let _ =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(glow_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
 }
 
@@ -221,13 +238,13 @@ fn gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control() {
         emitter_light: true,
         ..LookSpec::data()
     };
-    let view = look_view(flood_look, 210.0);
+    let view = look_view_at(flood_look, [0.0, 1.0, 0.5], 210.0);
 
-    let (scene_no_lamp, _w0, frame_no_lamp) = make_lamp_room_world(false);
+    let (scene_no_lamp, _w0, frame_no_lamp) = make_lamp_room_world(false, false);
     let no_lamp_rgba = draw_frame(&gpu, &renderer, &scene_no_lamp, &view, &frame_no_lamp);
 
     // 1. Turn lamp on, verify neighbour illumination, then remove lamp incrementally (`world` id stays 414).
-    let (scene_lamp, _w1, frame_lamp) = make_lamp_room_world(true);
+    let (scene_lamp, _w1, frame_lamp) = make_lamp_room_world(true, false);
     let lit_rgba = draw_frame(&gpu, &renderer, &scene_lamp, &view, &frame_lamp);
     let (_, lit_px) = luma_sum_and_bright_count(&lit_rgba, &no_lamp_rgba);
     assert!(lit_px > 100, "lamp must brighten room in FloodFill");
@@ -253,14 +270,50 @@ fn gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control() {
 }
 
 #[test]
+fn gpu_t15_flood_fill_camera_walk_stays_world_anchored() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::with_samples(&gpu, 1);
+    renderer.set_background_colour(Some([0.04, 0.04, 0.05]));
+    let (scene, _sim_world, world_frame) = make_lamp_room_world(true, false);
+    let flood_look = LookSpec {
+        emissive_quality: Some(EmissiveQuality::FloodFill),
+        emitter_light: true,
+        ..LookSpec::data()
+    };
+
+    // Frame A at [0.0, 1.0, 0.5], then walk camera to far unlit east floor [6.0, 1.0, 0.5].
+    let view_near = look_view_at(flood_look, [0.0, 1.0, 0.5], 210.0);
+    let _near_rgba = draw_frame(&gpu, &renderer, &scene, &view_near, &world_frame);
+
+    let view_far = look_view_at(flood_look, [6.0, 1.0, 0.5], 210.0);
+    let far_after_walk = draw_frame(&gpu, &renderer, &scene, &view_far, &world_frame);
+
+    // Cold-start reference at [6.0, 1.0, 0.5]: if fetch scrolled cleanly instead of dragging
+    // near-lamp lighting with the camera, both renders at [6.0, 1.0, 0.5] agree bit-for-bit.
+    let ref_renderer = Renderer::with_samples(&gpu, 1);
+    ref_renderer.set_background_colour(Some([0.04, 0.04, 0.05]));
+    let far_cold = draw_frame(&gpu, &ref_renderer, &scene, &view_far, &world_frame);
+    assert_eq!(
+        far_after_walk, far_cold,
+        "FloodFill camera walk must re-anchor fetch & resident box to world coordinates rather than dragging lamp glow"
+    );
+}
+
+#[test]
 fn gpu_t11_topk_caps_web_profile_and_uncapped_control() {
     let gpu = Gpu::new().expect("the GPU tier needs an adapter");
     let renderer = Renderer::with_samples(&gpu, 1);
     renderer.set_background_colour(Some([0.04, 0.04, 0.05]));
-    let (scene, _sim_world, world_frame) = make_lamp_room_world(true);
+    let (scene, _sim_world, world_frame) = make_lamp_room_world(true, true);
 
     // Data look ignores TopK and emits 0 B VRAM and 0 badges.
-    let _ = draw_frame(&gpu, &renderer, &scene, &look_view(LookSpec::data(), 210.0), &world_frame);
+    let _ = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(LookSpec::data(), [0.0, 1.0, 0.5], 210.0),
+        &world_frame,
+    );
     assert_eq!(renderer.emissive_light_vram_bytes(), 0);
     assert!(renderer.world_counts().1.is_empty());
 
@@ -268,23 +321,86 @@ fn gpu_t11_topk_caps_web_profile_and_uncapped_control() {
     renderer.set_topk_caps(TopKCaps::web());
     let topk_look =
         LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
-    let web_a = draw_frame(&gpu, &renderer, &scene, &look_view(topk_look, 210.0), &world_frame);
+    let web_a =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     let notes = renderer.world_counts().1;
     assert!(
         notes.iter().any(|n| n.contains("emissive: top-K capped to K=2")),
         "web TopK profile must report cap badge, got {notes:?}"
     );
-    // Second frame with slight camera rotation exercises temporal reprojection without panic.
-    let _web_b = draw_frame(&gpu, &renderer, &scene, &look_view(topk_look, 212.0), &world_frame);
+    // Second frame with moved camera exercises temporal reprojection with prev_depth check.
+    let web_b =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.3, 1.0, 0.5], 214.0), &world_frame);
 
-    // Paired control: ForceZeroHistory changes pixel output or uncapped removes badge.
+    // Control 1: ForceZeroHistory skips temporal blend, diverging from accumulated `web_b` when moved.
+    renderer.set_topk_control(TopKControl::ForceZeroHistory);
+    let zero_hist_b =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.3, 1.0, 0.5], 214.0), &world_frame);
+    assert_ne!(zero_hist_b, web_b, "ForceZeroHistory control must skip temporal accumulation");
+
+    // Control 2: Uncapped bypasses platform cap & suppresses cap badge.
     renderer.set_topk_control(TopKControl::Uncapped);
-    let uncapped_a = draw_frame(&gpu, &renderer, &scene, &look_view(topk_look, 210.0), &world_frame);
+    let _uncapped_a =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
     let uncapped_notes = renderer.world_counts().1;
     assert!(
         !uncapped_notes.iter().any(|n| n.contains("emissive: top-K")),
         "Uncapped control must suppress cap badge, got {uncapped_notes:?}"
     );
-    assert_ne!(uncapped_a.len(), 0);
     assert_ne!(web_a.len(), 0);
+}
+
+#[test]
+fn gpu_t11_topk_msaa4_display_and_hdr_routes() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    // Production 4x MSAA renderer + PaneTarget (`SAMPLES = 4`).
+    let renderer = Renderer::new(&gpu);
+    renderer.set_background_colour(Some([0.04, 0.04, 0.05]));
+    let (scene, _sim_world, world_frame) = make_lamp_room_world(true, true);
+
+    let off_look =
+        LookSpec { emissive_quality: Some(EmissiveQuality::Off), emitter_light: true, ..LookSpec::data() };
+    let off_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(off_look, [0.0, 1.0, 0.5], 210.0), &world_frame);
+
+    // 1. Display route at 4x MSAA (compositing into 1-sample `target.colour_view` must not panic).
+    let topk_display =
+        LookSpec { emissive_quality: Some(EmissiveQuality::TopK), emitter_light: true, ..LookSpec::data() };
+    let disp_rgba = draw_frame(
+        &gpu,
+        &renderer,
+        &scene,
+        &look_view_at(topk_display, [0.0, 1.0, 0.5], 210.0),
+        &world_frame,
+    );
+    let (_, disp_bright) = luma_sum_and_bright_count(&disp_rgba, &off_rgba);
+    assert!(disp_bright > 100, "4x MSAA TopK Display route must light scene ({disp_bright} px)");
+
+    // 2. Two independent PaneTargets keep isolated temporal histories without pointer ABA.
+    let target_b = PaneTarget::new(&gpu, SIZE);
+    let view_b = look_view_at(topk_display, [0.5, 1.0, 0.5], 225.0);
+    let frame_b = Frame {
+        scene: &scene,
+        view: &view_b,
+        highlight: None,
+        time: Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: Some(&world_frame),
+        lod: None,
+    };
+    renderer.draw(&gpu, &target_b, frame_b).expect("pane B draw");
+    assert!(renderer.topk_vram_bytes() > 0, "multi-pane TopK keeps history live");
+
+    // 3. HDR route at 4x MSAA (compositing into 4x `Rgba16Float` `scene_view`).
+    let topk_hdr = LookSpec {
+        emissive_quality: Some(EmissiveQuality::TopK),
+        emitter_light: true,
+        post: Some(PostSpec::beauty()),
+        ..LookSpec::data()
+    };
+    let hdr_rgba =
+        draw_frame(&gpu, &renderer, &scene, &look_view_at(topk_hdr, [0.0, 1.0, 0.5], 210.0), &world_frame);
+    assert_eq!(hdr_rgba.len(), (SIZE[0] * SIZE[1] * 4) as usize);
 }

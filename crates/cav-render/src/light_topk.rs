@@ -142,6 +142,10 @@ impl TopKCapState {
             self.effective_k = ceiling_k;
         }
 
+        // Note: when `effective_k == 0`, `active == false`, so `gpu.topk` emits no timestamps
+        // (`topk_ms == 0.0`). Step-down to `light_volume` intentionally remains sticky across
+        // frames until `TopKCapState::reset()` (matching `PostCapState`/`HazeCapState`) to prevent
+        // frame-to-frame pass toggling flicker.
         if let (Some(cap_ms), Some(times)) = (caps.frame_time_cap_ms, latest_times)
             && times.frame > self.last_frame_observed
         {
@@ -216,13 +220,16 @@ struct TopKUniform {
 
 #[derive(Debug)]
 struct TopKScratch {
+    pane_id: u64,
+    pane_token: std::sync::Weak<()>,
     size: [u32; 2],
-    depth_addr: usize,
     _history: [TrackedTexture; 2],
     views: [wgpu::TextureView; 2],
+    _depth_hist: [TrackedTexture; 2],
+    depth_views: [wgpu::TextureView; 2],
     comp_groups: [wgpu::BindGroup; 2],
     parity: usize,
-    prev_view_proj: Option<[[f32; 4]; 4]>,
+    prev_view_proj_f64: Option<cav_core::Mat4>,
     prev_origin: Option<Vec3>,
     frame_index: u32,
 }
@@ -230,18 +237,20 @@ struct TopKScratch {
 impl TopKScratch {
     fn new(
         gpu: &Gpu,
+        pane_id: u64,
+        pane_token: std::sync::Weak<()>,
         comp_layout: &wgpu::BindGroupLayout,
         resolved_depth_view: &wgpu::TextureView,
         pane_size: [u32; 2],
     ) -> Self {
         let hw = pane_size[0].max(1).div_ceil(2);
         let hh = pane_size[1].max(1).div_ceil(2);
-        let make_tex = |idx| {
+        let make_hist_tex = |idx| {
             tracked::texture(
                 gpu,
                 K::Other,
                 &wgpu::TextureDescriptor {
-                    label: Some(&format!("topk history {idx}")),
+                    label: Some(&format!("topk history {pane_id} {idx}")),
                     size: wgpu::Extent3d { width: hw, height: hh, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -252,10 +261,30 @@ impl TopKScratch {
                 },
             )
         };
-        let t0 = make_tex(0);
-        let t1 = make_tex(1);
+        let make_depth_tex = |idx| {
+            tracked::texture(
+                gpu,
+                K::Other,
+                &wgpu::TextureDescriptor {
+                    label: Some(&format!("topk prev depth {pane_id} {idx}")),
+                    size: wgpu::Extent3d { width: hw, height: hh, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let t0 = make_hist_tex(0);
+        let t1 = make_hist_tex(1);
         let v0 = t0.raw().create_view(&wgpu::TextureViewDescriptor::default());
         let v1 = t1.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let d0 = make_depth_tex(0);
+        let d1 = make_depth_tex(1);
+        let dv0 = d0.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let dv1 = d1.raw().create_view(&wgpu::TextureViewDescriptor::default());
         let make_comp_bg = |view: &wgpu::TextureView| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("topk composite"),
@@ -272,51 +301,28 @@ impl TopKScratch {
         let cg0 = make_comp_bg(&v0);
         let cg1 = make_comp_bg(&v1);
         Self {
+            pane_id,
+            pane_token,
             size: [hw, hh],
-            depth_addr: std::ptr::from_ref(resolved_depth_view).addr(),
             _history: [t0, t1],
             views: [v0, v1],
+            _depth_hist: [d0, d1],
+            depth_views: [dv0, dv1],
             comp_groups: [cg0, cg1],
             parity: 0,
-            prev_view_proj: None,
+            prev_view_proj_f64: None,
             prev_origin: None,
             frame_index: 0,
         }
     }
 
-    fn refresh_comp_groups(
-        &mut self,
-        device: &wgpu::Device,
-        comp_layout: &wgpu::BindGroupLayout,
-        resolved_depth_view: &wgpu::TextureView,
-    ) {
-        let addr = std::ptr::from_ref(resolved_depth_view).addr();
-        if self.depth_addr == addr {
-            return;
-        }
-        let make_comp_bg = |view: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("topk composite"),
-                layout: comp_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
-                    },
-                ],
-            })
-        };
-        self.comp_groups = [make_comp_bg(&self.views[0]), make_comp_bg(&self.views[1])];
-        self.depth_addr = addr;
-    }
-
     fn bytes_live(&self) -> u64 {
-        u64::from(self.size[0]) * u64::from(self.size[1]) * 8 * 2
+        // Two Rgba16Float history textures (8 B/px each) + two R32Float depth textures (4 B/px each).
+        u64::from(self.size[0]) * u64::from(self.size[1]) * 24
     }
 }
 
-/// GPU pipelines and ping-pong temporal history for Rung 4 (`EmissiveQuality::TopK`).
+/// GPU pipelines and per-pane ping-pong temporal history for Rung 4 (`EmissiveQuality::TopK`).
 #[derive(Debug)]
 pub struct TopKGpu {
     compute_layout: wgpu::BindGroupLayout,
@@ -324,11 +330,11 @@ pub struct TopKGpu {
     comp_layout: wgpu::BindGroupLayout,
     comp_module: wgpu::ShaderModule,
     comp_pipeline_layout: wgpu::PipelineLayout,
-    comp_display: Option<(u32, wgpu::RenderPipeline)>,
+    comp_display: wgpu::RenderPipeline,
     comp_hdr: Option<(u32, wgpu::RenderPipeline)>,
     uniform: TrackedBuffer,
     emitters: TrackedBuffer,
-    scratch: Option<TopKScratch>,
+    panes: Vec<TopKScratch>,
 }
 
 impl TopKGpu {
@@ -386,6 +392,26 @@ impl TopKGpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -394,7 +420,7 @@ impl TopKGpu {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 5,
+                    binding: 7,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -456,30 +482,33 @@ impl TopKGpu {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
 
+        let comp_display = make_comp_pipeline(device, &comp_pipeline_layout, &comp_module, COLOUR_FORMAT, 1);
+
         Self {
             compute_layout,
             compute_pipeline,
             comp_layout,
             comp_module,
             comp_pipeline_layout,
-            comp_display: None,
+            comp_display,
             comp_hdr: None,
             uniform,
             emitters,
-            scratch: None,
+            panes: Vec::new(),
         }
     }
 
     /// Total GPU VRAM currently held by `TopKGpu` history textures and buffers.
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
-        let scratch = self.scratch.as_ref().map_or(0, TopKScratch::bytes_live);
+        let scratch: u64 =
+            self.panes.iter().filter(|s| s.pane_token.strong_count() > 0).map(TopKScratch::bytes_live).sum();
         scratch + size_of::<TopKUniform>() as u64 + (MAX_TOPK_CANDIDATES * size_of::<TopKEmitterGpu>()) as u64
     }
 
     /// Drops half-resolution history textures (`0` history bytes live).
     pub fn clear_history(&mut self) {
-        self.scratch = None;
+        self.panes.clear();
     }
 
     /// Selects nearest `MAX_TOPK_CANDIDATES` emitters, runs the half-res `TopK` compute pass with
@@ -489,12 +518,14 @@ impl TopKGpu {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
+        pane_id: u64,
+        pane_life: &std::sync::Arc<()>,
         camera: &Camera,
         ortho: bool,
+        daylight_on: bool,
         pane_size: [u32; 2],
         resolved_depth_view: &wgpu::TextureView,
         scene_target_view: &wgpu::TextureView,
-        display_samples: u32,
         hdr_samples: Option<u32>,
         cores: &[HazeCore],
         grid_origin: Vec3,
@@ -513,14 +544,33 @@ impl TopKGpu {
             return (0, 0, 0);
         };
         let inv_view_proj = inv_vp_f64.map(|col| col.map(|v| v as f32));
-        let curr_view_proj = camera.view_proj.to_f32();
 
+        self.panes.retain(|s| s.pane_token.strong_count() > 0);
         let half = [pane_size[0].max(1).div_ceil(2), pane_size[1].max(1).div_ceil(2)];
-        if self.scratch.as_ref().is_none_or(|s| s.size != half) {
-            self.scratch = Some(TopKScratch::new(gpu, &self.comp_layout, resolved_depth_view, pane_size));
-        }
-        let scratch = self.scratch.as_mut().expect("allocated above");
-        scratch.refresh_comp_groups(&gpu.device, &self.comp_layout, resolved_depth_view);
+        let pos = if let Some(idx) = self.panes.iter().position(|s| s.pane_id == pane_id) {
+            if self.panes[idx].size != half {
+                self.panes[idx] = TopKScratch::new(
+                    gpu,
+                    pane_id,
+                    std::sync::Arc::downgrade(pane_life),
+                    &self.comp_layout,
+                    resolved_depth_view,
+                    pane_size,
+                );
+            }
+            idx
+        } else {
+            self.panes.push(TopKScratch::new(
+                gpu,
+                pane_id,
+                std::sync::Arc::downgrade(pane_life),
+                &self.comp_layout,
+                resolved_depth_view,
+                pane_size,
+            ));
+            self.panes.len() - 1
+        };
+        let scratch = &mut self.panes[pos];
 
         // Select nearest MAX_TOPK_CANDIDATES emitters relative to camera eye.
         let eye_world = camera.origin + camera.eye;
@@ -557,14 +607,12 @@ impl TopKGpu {
             })
             .collect();
 
-        let (prev_vp, prev_delta, prev_valid) = match (scratch.prev_view_proj, scratch.prev_origin) {
+        let (prev_vp, prev_valid) = match (scratch.prev_view_proj_f64, scratch.prev_origin) {
             (Some(vp), Some(orig)) => {
-                let d = (camera.origin - orig).to_f32();
-                (vp, [d[0], d[1], d[2], 1.0], true)
+                (crate::world::shift_view_proj_to_origin(&vp, camera.origin - orig), [0.0, 0.0, 0.0, 1.0])
             }
-            _ => (curr_view_proj, [0.0; 4], false),
+            _ => (camera.view_proj.to_f32(), [0.0; 4]),
         };
-        let _ = prev_valid;
 
         let eye_f32 = camera.eye.to_f32();
         let fwd_f32 = camera.forward.to_f32();
@@ -575,7 +623,7 @@ impl TopKGpu {
             eye_ortho: [eye_f32[0], eye_f32[1], eye_f32[2], if ortho { 1.0 } else { 0.0 }],
             cam_fwd: [fwd_f32[0], fwd_f32[1], fwd_f32[2], 0.0],
             grid_shift_pitch: [grid_shift[0], grid_shift[1], grid_shift[2], pitch as f32],
-            prev_delta_valid: prev_delta,
+            prev_delta_valid: prev_valid,
             dims: [pane_size[0].max(1), pane_size[1].max(1), half[0], half[1]],
             counts: [plan.k, plan.steps, cand_list.len() as u32, scratch.frame_index],
             occ_lo: [
@@ -584,7 +632,12 @@ impl TopKGpu {
                 occ0_box.lo[2] as i32,
                 i32::from(control == TopKControl::ForceZeroHistory),
             ],
-            occ_hi: [occ0_box.hi[0] as i32, occ0_box.hi[1] as i32, occ0_box.hi[2] as i32, 0],
+            occ_hi: [
+                occ0_box.hi[0] as i32,
+                occ0_box.hi[1] as i32,
+                occ0_box.hi[2] as i32,
+                i32::from(daylight_on),
+            ],
         };
 
         tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -611,8 +664,16 @@ impl TopKGpu {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&scratch.views[curr_idx]),
                 },
-                wgpu::BindGroupEntry { binding: 4, resource: self.emitters.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: occ0_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&scratch.depth_views[prev_idx]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&scratch.depth_views[curr_idx]),
+                },
+                wgpu::BindGroupEntry { binding: 6, resource: self.emitters.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: occ0_buffer.as_entire_binding() },
             ],
         });
 
@@ -641,19 +702,7 @@ impl TopKGpu {
             }
             &self.comp_hdr.as_ref().expect("populated above").1
         } else {
-            if self.comp_display.as_ref().is_none_or(|(s, _)| *s != display_samples) {
-                self.comp_display = Some((
-                    display_samples,
-                    make_comp_pipeline(
-                        &gpu.device,
-                        &self.comp_pipeline_layout,
-                        &self.comp_module,
-                        COLOUR_FORMAT,
-                        display_samples,
-                    ),
-                ));
-            }
-            &self.comp_display.as_ref().expect("populated above").1
+            &self.comp_display
         };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -674,7 +723,7 @@ impl TopKGpu {
         }
 
         scratch.parity = prev_idx;
-        scratch.prev_view_proj = Some(curr_view_proj);
+        scratch.prev_view_proj_f64 = Some(camera.view_proj);
         scratch.prev_origin = Some(camera.origin);
         scratch.frame_index = scratch.frame_index.wrapping_add(1);
         (2, 1, uploaded)

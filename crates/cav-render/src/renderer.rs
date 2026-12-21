@@ -255,6 +255,7 @@ pub struct PaneTarget {
     hiz_downsample_bgs: std::sync::Mutex<Option<(u64, Vec<wgpu::BindGroup>)>>,
     hiz_history: std::sync::Mutex<HizHistory>,
     bind_groups: PaneBindGroupCache,
+    life_token: std::sync::Arc<()>,
 }
 
 impl PaneTarget {
@@ -362,6 +363,7 @@ impl PaneTarget {
             hiz_downsample_bgs: std::sync::Mutex::new(None),
             hiz_history: std::sync::Mutex::new(HizHistory::default()),
             bind_groups: PaneBindGroupCache::default(),
+            life_token: std::sync::Arc::new(()),
             colour,
         }
     }
@@ -3014,12 +3016,14 @@ impl Renderer {
                 let (p, d, b) = tg.encode(
                     gpu,
                     &mut encoder,
+                    target.id(),
+                    &target.life_token,
                     camera,
                     projection == cav_sim::Projection::Orthographic,
+                    look.daylight,
                     target.size,
                     &target.resolved_depth_view,
                     scene_comp_view,
-                    self.samples,
                     hdr_samples,
                     world_gpu.haze_cores(),
                     world_gpu.haze_grid_origin(),

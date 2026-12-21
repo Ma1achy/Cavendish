@@ -68,18 +68,12 @@ fn light_level(level: u32, pos: vec3<f32>, face: u32) -> vec3<f32> {
     return select(plain, masked / kept, kept > 1.0e-4);
 }
 
-// Isotropic RGB flood-fill fetch (`light.on.x == 2u`, TASK-S21-14 Rung 2): samples `light_0`
-// (`64 x 64 x 64`, 1 layer) with solid-cell masking and outer-box edge fade.
-fn light_flood_irradiance(pos: vec3<f32>) -> vec3<f32> {
+// Isotropic RGB flood-fill fetch (`light.on.x == 2u`, TASK-S21-14 Rung 2): raw diluted sample from
+// `light_0` (`64 x 64 x 64`, 1 layer) without outer-box fade (used by `haze.wgsl`, which applies
+// its own clip fade once).
+fn light_flood_raw(pos: vec3<f32>) -> vec3<f32> {
     let cell = light.frac[0].w;
     if cell <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let centre = light.lo[0].xyz + vec3<i32>(32);
-    let rel = vec3<f32>(light.base[0].xyz - centre) + light.frac[0].xyz + pos / cell;
-    let q = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
-    let fade = 1.0 - smoothstep(RAMP_START, RAMP_END, q);
-    if fade <= 0.0 {
         return vec3<f32>(0.0);
     }
     let at = light.frac[0].xyz + pos / cell - vec3<f32>(0.5);
@@ -101,7 +95,23 @@ fn light_flood_irradiance(pos: vec3<f32>) -> vec3<f32> {
             kept = kept + w;
         }
     }
-    return select(plain, masked / kept, kept > 1.0e-4) * fade;
+    return select(plain, masked / kept, kept > 1.0e-4);
+}
+
+// Isotropic RGB flood-fill fetch (`light.on.x == 2u`, TASK-S21-14 Rung 2) with outer-box edge fade.
+fn light_flood_irradiance(pos: vec3<f32>) -> vec3<f32> {
+    let cell = light.frac[0].w;
+    if cell <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let centre = light.lo[0].xyz + vec3<i32>(32);
+    let rel = vec3<f32>(light.base[0].xyz - centre) + light.frac[0].xyz + pos / cell;
+    let q = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
+    let fade = 1.0 - smoothstep(RAMP_START, RAMP_END, q);
+    if fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return light_flood_raw(pos) * fade;
 }
 
 // The irradiance at `pos` (metres from the view's target) on a surface facing `normal` (an axis

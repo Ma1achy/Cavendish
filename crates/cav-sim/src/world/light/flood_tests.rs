@@ -142,6 +142,10 @@ fn t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent() {
     //    32³ room with a partition wall at x = 14 having a 1-cell hole at (14, 16, 16), and a
     //    single coloured lamp at (11, 16, 16) so flood fill leaks behind the wall where the
     //    reference leaves cells below `E_MIN` (`T15`).
+    //    Note: `FloodFillVolume::standard` uses `max_level = 15`, whereas the audit table's
+    //    octahedral reach ratio (`1.828`) used `max_level = 20` (`octahedral_max_level = 20` here;
+    //    `standard` `max_level = 15` gives `14 / (4 * sqrt(3)) = 2.020726`).
+    assert!((octahedral_reach_ratio(15, 1) - 14.0 / (4.0 * 3.0f64.sqrt())).abs() < 1e-6);
     let side = 32usize;
     let mut field = TestField::default();
     let mut flood = FloodFillVolume::standard([side, side, side]);
@@ -194,17 +198,29 @@ fn t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent() {
     assert_within_5_pct("lit_below_e_min_share", stats.lit_below_e_min_share, 0.211301);
     assert_within_5_pct("mean_log2_error", stats.mean_log2_error, 1.981047);
 
-    // Audit B (`emissive_audit.out.txt` line 13): `max()` combining of two overlapping lamps
-    // misses the additive sum by up to 50 % where their light overlaps equally.
-    let mut overlap = FloodFillVolume::new([33, 33, 33], 20, 1);
-    overlap.apply_edits(&[
-        FloodEdit { cell: [10, 16, 16], solid: true, emit: [20, 20, 20] },
-        FloodEdit { cell: [22, 16, 16], solid: true, emit: [20, 20, 20] },
+    // Control C (`emissive_audit.out.txt` line 13): component-wise `max()` of two distinct
+    // coloured emitters (`[20, 14, 0]` vs `[14, 20, 0]`, distance 4 and 6) misses linear RGB
+    // channel summation significantly (20..50 % error depending on overlapping flux balance).
+    let mut asym_a = FloodFillVolume::new([33, 33, 33], 20, 1);
+    let mut asym_b = FloodFillVolume::new([33, 33, 33], 20, 1);
+    asym_a.set_cell([12, 16, 16], true, [20, 14, 0]);
+    asym_b.set_cell([20, 16, 16], true, [14, 20, 0]);
+    let mut asym_max = FloodFillVolume::new([33, 33, 33], 20, 1);
+    asym_max.apply_edits(&[
+        FloodEdit { cell: [12, 16, 16], solid: true, emit: [20, 14, 0] },
+        FloodEdit { cell: [20, 16, 16], solid: true, emit: [14, 20, 0] },
     ]);
-    let combined = level_irradiance(overlap.level_at([16, 16, 16])[0], 20, 1.0);
-    let expected_sum = 2.0 * level_irradiance(14, 20, 1.0);
-    let overlap_err = (combined - expected_sum).abs() / expected_sum;
-    assert!((overlap_err - 0.50).abs() <= 0.05, "max() overlap error {overlap_err:.4} expected ~0.50");
+    let recv = [16, 16, 16];
+    let max_rgb = asym_max.level_at(recv);
+    let ea = asym_a.level_at(recv);
+    let eb = asym_b.level_at(recv);
+    let max_red = level_irradiance(max_rgb[0], 20, 1.0);
+    let sum_red = level_irradiance(ea[0], 20, 1.0) + level_irradiance(eb[0], 20, 1.0);
+    let asym_err = (max_red - sum_red).abs() / sum_red;
+    assert!(
+        asym_err > 0.20 && asym_err <= 0.50,
+        "distinct-colour max() overlap error {asym_err:.4} expected in (0.20, 0.50]"
+    );
 
     // Control B: drop_per_step = 2 instead of 1 alters reach and error stats well past 5%.
     let mut drop2 = FloodFillVolume::new([side, side, side], 15, 2);

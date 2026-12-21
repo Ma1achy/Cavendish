@@ -339,7 +339,9 @@ fn peak_from_glow(glow: &[[f32; 4]]) -> [f32; 3] {
             }
         }
     }
-    peak.map(|p| if p > 0.0 { p } else { 1.0 })
+    // `world_render.wgsl` divides `light_irradiance(...)` by `PI` (`rho * E / PI`); an emitting
+    // diffuse hemisphere at radiance `L` injects `E = PI * L` at level `max_level`.
+    peak.map(|p| if p > 0.0 { p * std::f32::consts::PI } else { 1.0 })
 }
 
 fn quantize_level(rad: f32, peak: f32) -> u8 {

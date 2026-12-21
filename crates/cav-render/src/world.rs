@@ -4123,6 +4123,7 @@ struct AutoFloodVolume {
     occ: Arc<ShadowOccupancy>,
     occ_print: u64,
     glow_print: u64,
+    last_target: Option<[f64; 3]>,
 }
 
 fn glow_fingerprint(glow: &[[f32; 4]]) -> u64 {
@@ -5904,12 +5905,19 @@ impl WorldGpu {
                 vol.update_from_chunks(gpu, target_rel, &snap.chunks, &frame.glow, None);
                 self.auto_flood = Some((
                     frame.world,
-                    Box::new(AutoFloodVolume { volume: vol, occ: snap, occ_print: now_print, glow_print }),
+                    Box::new(AutoFloodVolume {
+                        volume: vol,
+                        occ: snap,
+                        occ_print: now_print,
+                        glow_print,
+                        last_target: Some(target_rel),
+                    }),
                 ));
             } else if let Some((_, active)) = &mut self.auto_flood {
                 active.volume.add_only_control = self.add_only_flood_control;
                 let occ_changed = active.occ_print != now_print;
                 let glow_changed = active.glow_print != glow_print;
+                let target_moved = active.last_target != Some(target_rel);
                 let changed_boxes = if occ_changed && !glow_changed {
                     diff_occupancy_voxel_boxes(&active.occ, &frame.chunks, &frame.bricks, 64)
                 } else {
@@ -5931,6 +5939,16 @@ impl WorldGpu {
                         &frame.glow,
                         changed_boxes.as_deref(),
                     );
+                    active.last_target = Some(target_rel);
+                } else if target_moved {
+                    active.volume.update_from_chunks(
+                        gpu,
+                        target_rel,
+                        &active.occ.chunks,
+                        &frame.glow,
+                        Some(&[]),
+                    );
+                    active.last_target = Some(target_rel);
                 }
             }
             if let Some((_, active)) = &self.auto_flood {

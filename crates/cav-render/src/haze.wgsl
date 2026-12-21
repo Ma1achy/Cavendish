@@ -97,8 +97,9 @@ fn haze_lobe_normal(lobe: u32) -> vec3<f32> {
 fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
     if light.on.x == 2u {
         if level == 0u {
-            // Isotropic flood-fill across all 6 faces yields |(ex, ey, ez)| = 2 * sqrt(3) * E.
-            return light_flood_irradiance(pos) * 3.4641016;
+            // Isotropic flood-fill across all 6 faces yields |(ex, ey, ez)| = 2 * sqrt(3) * E;
+            // `haze_irradiance` already applies the outer fade once via `1.0 - t`.
+            return light_flood_raw(pos) * 3.4641016;
         }
         return vec3<f32>(0.0);
     }

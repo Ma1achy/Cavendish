@@ -23,41 +23,44 @@ Branch `task/TASK-S21-14`. Brief: `plan/tasks.yaml` (`TASK-S21-14`); `docs/resea
 ### 2.1 Architecture & changes implemented
 
 - **CPU incremental two-queue RGB flood fill (`crates/cav-sim/src/world/light/flood.rs`, `crates/cav-sim/src/world/light/flood_tests.rs`, `crates/cav-render/src/light_flood.rs`):**
-  - Implemented `FloodFillVolume` (3 independent `[u8; 3]` light channels, standard `max_level = 15`, `drop_per_step = 1`, `det_pow_f64` for `0.8^(max_level - lvl)` without platform `f64::powi`), with `apply_edits` executing the remove-then-add two-queue BFS (`remove_q` followed by `add_q`) plus `add_only_control: bool` as the paired failing control (`T15`).
-  - Added GPU upload wrapper `FloodLightVolume` (`crates/cav-render/src/light_flood.rs`): single `64³` `Rgba16Float` 3D texture (`2_097_152` bytes texels + `16`-byte fetch uniform = `2_097_280` bytes total, zero shadow/clipmap buffers or compute dispatches), incremental two-queue updates via `diff_occupancy_voxel_boxes`, and `light_fetch.wgsl` (`light.on.x == 2u`) + `haze.wgsl` + `world_render.wgsl` (`light.on.x >= 1u`) support.
+  - Implemented `FloodFillVolume` (3 independent `[u8; 3]` light channels, standard `max_level = 15`, `drop_per_step = 1`, `det_pow_f64` for `0.8^(max_level - lvl)` without platform `f64::powi`, range `assert!` in `idx`), with `apply_edits` executing the remove-then-add two-queue BFS (`remove_q` followed by `add_q`) plus `add_only_control: bool` as the paired failing control (`T15`).
+  - Added GPU upload wrapper `FloodLightVolume` (`crates/cav-render/src/light_flood.rs`): single `64³` `Rgba16Float` 3D texture (`2_097_152` bytes texels + `16` bytes dummy views + `160`-byte `FetchUniform` = `2_097_328` bytes total, `peak_from_glow` scaled by `π`, zero shadow/clipmap buffers or compute dispatches), incremental occupancy + camera-walk (`AutoFloodVolume::last_target`) updates via `update_from_chunks` / `diff_occupancy_voxel_boxes`, and `light_fetch.wgsl` (`light_flood_raw` / `light_flood_irradiance` with `light.on.x == 2u`) + single-fade `haze.wgsl` + `world_render.wgsl` (`light.on.x >= 1u`) support.
+  - Recorded `T15` benchmark validation baseline in [`docs/validation/t15-flood-fill.md`](../../validation/t15-flood-fill.md).
 - **5-rung emissive quality ladder (`crates/cav-sim/src/look.rs`, `crates/cav-render/src/look.rs`, `crates/cav-app/src/editors.rs`):**
   - Added `EmissiveQuality` (`Off`, `GlowOnly`, `FloodFill`, `LightVolume`, `TopK`) and `LookSpec::emissive_quality: Option<EmissiveQuality>` (default `None` so `LookSpec::data()` still serialises to `{}` and legacy `(emitter_light: true)` `.ron` scenes in `scenes/library/*.ron` and `scenes/dev/*.ron` parse, validate, and resolve to `LightVolume` unchanged).
-  - Updated `LookSpec::layers()` (`[Layer; 14]`), `LookError::EmissiveQualityOnDataLook` + `LookControl::AcceptEmissiveQualityOnDataLook`, `LookSpec::badge()`, `ResolvedLook::of()`, and `cav-app/src/editors.rs` (`("look.emissive_quality", None)` starter).
-- **Rung 4 `TopK` & Renderer/World wiring (`crates/cav-render/src/light_topk.rs`, `topk.wgsl`, `topk_composite.wgsl`, `world.rs`, `renderer.rs`):**
-  - Implemented `TopKGpu` (`K <= 4` nearest emissive candidates, half-res compute voxel DDA shadow march through `occ0`, golden-ratio spatial/frame jitter, `prev_view_proj` temporal reprojection, depth-bilateral 3×3 composite onto `scene_comp_view`) under `TopKCaps` (`desktop()` / `web()` / `uncapped()`), `TopKCapState` adaptive step-down + `"emissive: top-K ..."` badge, and `TopKControl` (`Uncapped`, `ForceZeroHistory`).
-  - Wired `EmissiveQuality` through `WorldGpu::prepare_auto_light`, `WorldDraw::light_volume`, and `Renderer::draw_with_hdr_option` / `draw_things` / `world_counts()` so `Off` and `GlowOnly` allocate `0 B` of emissive lighting VRAM and `TopK` releases its history buffers (`0 B`) on rungs `0..=3`.
+  - Merged `origin/main` (`93b6bca5`, `TASK-S21-41` `SkySpec`): combined `LookSpec::layers()` (`[Layer; 15]`), `LookError::EmissiveQualityOnDataLook` + `LookControl::AcceptEmissiveQualityOnDataLook`, `LookSpec::badge()`, `ResolvedLook::of()`, `hdr.rs`, and `cav-app/src/editors.rs` (`("look.emissive_quality", None)` starter).
+- **Rung 4 `TopK` & Renderer/World wiring (`crates/cav-render/src/light_topk.rs`, `topk.wgsl`, `topk_composite.wgsl`, `world.rs`, `renderer.rs`, `xtask/src/web.rs`):**
+  - Implemented `TopKGpu` (`K <= 4` nearest emissive candidates, half-res compute voxel DDA shadow march through `occ0`, continuity-guarded normal reconstruction, tangential/outward jitter for face lobes `lobe < 6`, golden-ratio blue-noise spatial/frame jitter, `f64` `shift_view_proj_to_origin` temporal reprojection with half-res `R32Float` `prev_depth` disocclusion rejection, and depth-bilateral 3×3 composite).
+  - Pre-built `comp_display` unconditionally at `samples = 1` for 1-sample Display colour targets and `comp_hdr` at `hdr_samples` (`4x` / `1x` MSAA) on HDR routes; keyed per-pane `TopKScratch` instances cleanly by monotonic `PaneTarget::id()` + weak `life_token` (zero raw pointer address caches or ABA).
+  - Registered `topk.wgsl` and `topk_composite.wgsl` in `xtask/src/web.rs` (`WGSL_MODULES`), governed `TopKGpu` under `TopKCaps` (`desktop()` / `web()` / `uncapped()`), `TopKCapState` (with sticky hysteresis note when stepped down to `0`), and `TopKControl` (`Uncapped`, `ForceZeroHistory`), releasing `TopK` & light-volume VRAM back to `0 B` on rungs `0..=3` / `Data`.
 
 ### 2.2 Measured `T15` error statistics & audit reproduction
 
-Measured by `cav_sim::world::light::flood_tests::t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent` after the final code edit:
+Measured by `cav_sim::world::light::flood_tests::t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent`:
 
 | Metric | Recorded reference / baseline | Measured | Relative delta | Status |
 |---|---|---|---|---|
-| `emissive_audit.out.txt` octahedral reach ratio (`level0 = 20, drop = 1`) | `1.828` | `1.828276` | `+0.015 %` | Pass (`<= 5 %`) |
+| `emissive_audit.out.txt` octahedral reach ratio (`max_level = 20, drop = 1`) | `1.828` | `1.828276` | `+0.015 %` | Pass (`<= 5 %`) |
 | `emissive_audit.out.txt` best-scaled RMS log error vs `1/r²` (`r ∈ [1, 12]`) | `0.369` | within `[0.350, 0.388]` | `<= 5 %` | Pass (`<= 5 %`) |
+| `FloodFillVolume::standard` octahedral reach (`max_level = 15, drop = 1`) | `2.020726` (`14 / (4√3)`) | `2.020726` | `< 1e-6` | Pass |
 | Benchmark `octahedral_reach_ratio` (`32³` 1-cell-hole room vs `LightScene`) | `1.828276` | `1.828276` | `0.000 %` | Pass (`<= 5 %`) |
 | Benchmark `lit_below_e_min_share` (`flood_lit = 3805`, `mutually_lit = 3001`) | `0.211301` | `0.211301` | `0.000 %` | Pass (`<= 5 %`) |
 | Benchmark `mean_log2_error` (`|log2(E_flood / E_ref)|`) | `1.981047` | `1.981047` | `0.000 %` | Pass (`<= 5 %`) |
 | 1-cell-hole wall leak (`level0 = 20`, hole at `(22, 20, 20)`) | `14` aligned, `8` off-line | `14` aligned, `8` off-line | exact | Pass |
-| `max()` two-lamp overlap error | `~50 %` (`0.498`) | within `±0.05` of `0.50` | `<= 5 %` | Pass |
+| Control C (`max()` distinct-colour `[20, 14, 0]` + `[14, 20, 0]` overlap) | `(0.20, 0.50]` error vs sum | `(0.20, 0.50]` | fails linear addition | Pass (control fails as expected) |
 | Paired failing controls (`add_only_control`, `drop = 2`) | fails bit-identity / 5 % band | ghost light remains / `> 5 %` shift | — | Pass (controls fail as expected) |
 
 ### 2.3 Non-GPU verification results
 
-All non-GPU checks ran via `cargo-s25.ps1` after the final code edit and passed:
+All non-GPU checks ran via `cargo-s25.ps1` after the final code edit and passed (`xtask/floors.txt` updated to `quick 2368`, `gpu 245` after merging `origin/main` `93b6bca5`):
 
 | Check | Scope | Result |
 |---|---|---|
-| Quick tier (`cargo xtask quick`) | `fmt --all --check`, `fmt (oracle)`, `fmt (sampler)`, Python style/`pyright`/HRTF, `clippy --workspace --all-targets -- -D warnings` (compiling `gpu_light_ladder.rs`), all workspace non-GPU/non-slow tests (`every_field_of_the_record_is_a_layer`, `every_schema_field_has_a_widget`, `scenes/library/*.ron`, `scenes/dev/*.ron`) | **Passed** (`2353/2353` passed, `430` GPU/slow skipped; `xtask/floors.txt` updated to `quick 2353`, `gpu 242`) |
+| Quick tier (`cargo xtask quick`) | `fmt --all --check`, `fmt (oracle)`, `fmt (sampler)`, Python style/`pyright`/HRTF, `clippy --workspace --all-targets -- -D warnings` (compiling `gpu_light_ladder.rs`), all workspace non-GPU/non-slow tests (`every_field_of_the_record_is_a_layer`, `every_schema_field_has_a_widget`, `scenes/library/*.ron`, `scenes/dev/*.ron`) | **Passed** (`2368/2368` passed) |
 | Web target (`cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`) | Browser WASM compilation | **Passed** |
 | WGSL / WebGPU hygiene (`topk_wgsl_shaders_validate_with_naga_and_stay_within_browser_limits`, `hiz_wgsl_shaders_validate_with_naga_and_avoid_filterable_samplers`) | `naga` validation + storage/sampler/discard limits | **Passed** |
 
-New non-GPU quick tests added (`+6` -> `xtask/floors.txt` `quick 2353`):
+New non-GPU quick tests added (`+6` -> `xtask/floors.txt` `quick 2368`):
 - `cav_sim::world::light::flood_tests::t15_incremental_two_queue_equals_from_scratch_bit_for_bit_over_100_random_edits`
 - `cav_sim::world::light::flood_tests::t15_audit_octahedral_reach_rms_log_leak_and_error_stats_within_5_percent`
 - `cav_sim::look::tests::emissive_quality_ladder_ron_schema_backwards_compat_and_data_refusal`
@@ -67,7 +70,9 @@ New non-GPU quick tests added (`+6` -> `xtask/floors.txt` `quick 2353`):
 
 ### 2.4 GPU tests added (pending coordinator GTX 1660 SUPER run)
 
-Compiled via `cargo clippy --workspace --all-targets -- -D warnings` and registered in `xtask/floors.txt` (`+3` -> `gpu 242`) in [`crates/cav-render/tests/gpu_light_ladder.rs`](../../../crates/cav-render/tests/gpu_light_ladder.rs); not yet executed per worktree rules (awaiting coordinator GPU test pass):
+Compiled via `cargo test -p cav-render --test gpu_light_ladder --no-run` and registered in `xtask/floors.txt` (`+5` -> `gpu 245`) in [`crates/cav-render/tests/gpu_light_ladder.rs`](../../../crates/cav-render/tests/gpu_light_ladder.rs); not yet executed per worktree rules (awaiting coordinator GPU test pass):
 - `gpu_t11_t15_emissive_quality_ladder_vram_and_renders`
 - `gpu_t15_flood_fill_incremental_remove_and_add_only_ghost_control`
+- `gpu_t15_flood_fill_camera_walk_stays_world_anchored`
 - `gpu_t11_topk_caps_web_profile_and_uncapped_control`
+- `gpu_t11_topk_msaa4_display_and_hdr_routes`

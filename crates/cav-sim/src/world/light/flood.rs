@@ -132,7 +132,7 @@ impl FloodFillVolume {
 
     #[inline]
     fn idx(&self, cell: [usize; 3]) -> usize {
-        debug_assert!(cell[0] < self.size[0] && cell[1] < self.size[1] && cell[2] < self.size[2]);
+        assert!(cell[0] < self.size[0] && cell[1] < self.size[1] && cell[2] < self.size[2]);
         cell[0] + self.size[0] * (cell[1] + self.size[1] * cell[2])
     }
 
