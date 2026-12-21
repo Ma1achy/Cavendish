@@ -135,13 +135,13 @@ fn gpu_fluid_response_dot_product_matches_cpu_and_ledger() {
         assert_eq!(restored_ledger.gpu_kind(GpuMemoryKind::Readback).live_bytes, base_readback);
     }
 
-    // 6-cycle allocate/dispatch/drop stability & leak check across 16^3.
+    // 8-cycle allocate/dispatch/drop stability & leak check across 16^3 (PR-M2a).
     let dims = FluidDims::new(16, 16, 16, 0.25, Vec3::new(-2.0, -2.0, 0.0)).expect("dims");
     let spec = FluidResponseSpec::new(0, tower, Instrument::aion10(), Channel::Gradiometer).expect("spec");
     let resp = FluidResponseMap::build(dims, spec, FluidResponseControl::None).expect("resp");
     let masses_f32 = vec![0.01_f32; dims.cell_count()];
     let mut cycles = Vec::new();
-    for cycle in 1..=6usize {
+    for cycle in 1..=8usize {
         let g = FluidResponseGpu::new(&gpu, &resp).expect("cycle resp");
         assert!(g.bytes_live() > 0);
         let _ = g.evaluate_masses(&gpu, &masses_f32, FluidResponseControl::None, false).expect("cycle eval");

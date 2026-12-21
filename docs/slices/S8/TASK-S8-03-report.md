@@ -72,7 +72,9 @@ For a uniform 3D MAC fluid grid `dims: FluidDims` ($n_x \times n_y \times n_z$, 
 - **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
 - **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings` — passed (exit `0`, zero warnings).
 - **WebAssembly target:** `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features` — passed (exit `0`).
-- **GPU test binary compile-check (not executed locally; reserved for coordinator GTX 1660 SUPER run):** `cargo test -p cav-render --test gpu_fluid_response --no-run` — passed (exit `0`, executable built with `2` `gpu_` tests).
+- **GTX 1660 SUPER hardware GPU verification (`--test-threads=1`, 5/5 passed):**
+  - `cav-render` `gpu_fluid_response`: **2/2 passed** (`2.14 s` — `gpu_fluid_response_dot_product_matches_cpu_and_ledger` across `16^3`, `32^3`, and odd `13^3` with 8-cycle PR-M2a leak check and `Other`/`Globals`/`Readback` ledger parity; `gpu_fluid_response_and_contribution_viewer_parity` including multi-pane two-tower non-aliasing).
+  - `cav-render` `gpu_fluid_vis`: **3/3 passed** (`4.62 s`).
 - **WGSL expression grammar:** `cargo test -p cav-render --test wgsl_grammar` — `3 passed; 0 failed`.
 - **Unit & integration suites (quick, excluding `slow_` / `gpu_`):**
   - `cav-core --lib`: `520 passed; 0 failed` (`39` skipped; `rc1`–`rc3`, `rc5`, and `validation_response_and_contribution_conservation` re-verified after final Rust edit in `0.589 s`).
