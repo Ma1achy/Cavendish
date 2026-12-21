@@ -46,7 +46,9 @@ All checks executed via `cargo-s25.ps1`:
   - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
   - `cargo check --target wasm32-unknown-unknown -p cav-app --no-default-features`: passed.
   - `cargo test -p cav-sim --lib -- --skip slow_`: `509 passed; 0 failed; 9 ignored; 37 filtered out`.
-  - `cargo test -p cav-render --test gpu_light --no-run` and `--test gpu_relight --no-run`: compiled cleanly (`gpu_relight.rs` defines `2` GPU integration tests covering 100-edit bit-identity, paired failing controls, double-edit mid-fade, natural fade settle VRAM release, `set_relight_fade`, streaming `pending < total`, and `Data`/`Off`/`GlowOnly` `0 B` VRAM for coordinator execution on GPU hardware).
+  - **GTX 1660 SUPER GPU tests (`--test-threads=1`):**
+    - `cargo test -p cav-render --test gpu_relight -- --test-threads=1 --nocapture`: **2 passed; 0 failed** in `9.98 s` (`gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail` and `gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial` — exact `75_497_472 B` / `72 MiB` fade-texture VRAM release on settle, double-edit mid-fade preservation, `0 < pending < total` chunk streaming, and `0 B` VRAM for `Data`/`Off`/`GlowOnly`).
+    - `cargo test -p cav-render --test gpu_light -- --test-threads=1 --nocapture`: **8 passed; 0 failed** in `18.45 s`.
   - `cargo test -p xtask -- --skip slow_`: `71 passed; 0 failed; 2 filtered out`.
 - **Floors (`xtask/floors.txt`):** `quick 2399` (`2391 + 8`), `gpu 249` (`247 + 2`), `slow 95`, `oracle 72`.
 
