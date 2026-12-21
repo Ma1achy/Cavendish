@@ -7962,9 +7962,9 @@ fn sa19_sonification_audification_earcons_bus_isolation_and_controls() {
             .windows(2)
             .map(|w| (w[1].left - w[0].left).abs())
             .fold(0.0_f64, f64::max);
-        // Smooth raised-cosine envelope + continuous carrier slope bound: well below 0.35 even at 3.5 kHz.
+        // Smooth raised-cosine envelope + continuous carrier slope bound: well below 0.15 across all earcons.
         assert!(
-            max_step < 0.35 && release_step < 1.0e-3,
+            max_step < 0.15 && release_step < 1.0e-3,
             "{}: discontinuity across waveform (max_step={max_step}, release_step={release_step})",
             kind.name()
         );

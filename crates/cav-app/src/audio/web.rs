@@ -366,11 +366,12 @@ impl AudioHost {
     /// # Errors
     /// Propagates capacity or validation errors from [`SonificationBus::trigger_earcon`].
     pub fn trigger_earcon(&mut self, kind: EarconKind) -> Result<(), String> {
-        let offset = self.sonification_bus.next_block_sample();
-        let ev = EarconEvent::new(kind, offset);
-        self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())?;
         if let Some(session) = self.session.as_mut() {
             session.link.borrow_mut().feed.trigger_earcon_now(kind, 0.7, 0.0);
+        } else {
+            let offset = self.sonification_bus.next_block_sample();
+            let ev = EarconEvent::new(kind, offset);
+            self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())?;
         }
         Ok(())
     }

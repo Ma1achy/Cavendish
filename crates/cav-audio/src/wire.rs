@@ -619,6 +619,14 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
                         max_len: MAX_AUDIFICATION_READINGS,
                     });
                 }
+                let needed_bytes = count.checked_mul(8).ok_or(AudioError::InvalidHrtfDataset {
+                    reason: "truncated audifier sample buffer",
+                })?;
+                if r.remaining() < needed_bytes {
+                    return Err(AudioError::InvalidHrtfDataset {
+                        reason: "truncated audifier sample buffer",
+                    });
+                }
                 let mut samples = Vec::with_capacity(count);
                 for _ in 0..count {
                     samples.push(r.read_f64()?);
@@ -723,6 +731,10 @@ impl<'a> Reader<'a> {
 
     const fn is_empty(&self) -> bool {
         self.pos >= self.bytes.len()
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], AudioError> {
