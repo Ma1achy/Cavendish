@@ -1081,6 +1081,83 @@ impl<T: FluidScalar> MacGrid<T> {
         if den > 0.0 { num / den } else { 0.0 }
     }
 
+    /// Trilinearly interpolates cell-centred temperature anomaly `theta = T - T_0` (K) at world
+    /// position `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
+    /// surrounding corner is fluid.
+    #[must_use]
+    pub fn sample_theta_trilinear(&self, pos: Vec3) -> f64 {
+        if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+            return 0.0;
+        }
+        let inv_h = 1.0 / self.dims.h;
+        let gx = (pos.x - self.dims.origin.x) * inv_h - 0.5;
+        let gy = (pos.y - self.dims.origin.y) * inv_h - 0.5;
+        let gz = (pos.z - self.dims.origin.z) * inv_h - 0.5;
+        let (i0, i1, fx) = axis_bracket(gx, self.dims.nx);
+        let (j0, j1, fy) = axis_bracket(gy, self.dims.ny);
+        let (k0, k1, fz) = axis_bracket(gz, self.dims.nz);
+        let wx = [1.0 - fx, fx];
+        let wy = [1.0 - fy, fy];
+        let wz = [1.0 - fz, fz];
+        let is_arr = [i0, i1];
+        let js_arr = [j0, j1];
+        let ks_arr = [k0, k1];
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        for (kz, &k) in ks_arr.iter().enumerate() {
+            for (jy, &j) in js_arr.iter().enumerate() {
+                for (ix, &i) in is_arr.iter().enumerate() {
+                    let idx = self.dims.cell_idx(i, j, k);
+                    if self.mask.solid[idx] == 0 {
+                        let w = wx[ix] * wy[jy] * wz[kz];
+                        sum += w * self.theta[idx].to_f64();
+                        weight += w;
+                    }
+                }
+            }
+        }
+        if weight > 0.0 { sum / weight } else { 0.0 }
+    }
+
+    /// Trilinearly interpolates the staggered MAC face velocities `(u, v, w)` (`m/s`) at world
+    /// position `pos`, clamping each component's staggered lattice to the domain bounds.
+    #[must_use]
+    pub fn sample_velocity_trilinear(&self, pos: Vec3) -> Vec3 {
+        if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+            return Vec3::ZERO;
+        }
+        let inv_h = 1.0 / self.dims.h;
+        let ux = (pos.x - self.dims.origin.x) * inv_h;
+        let uy = (pos.y - self.dims.origin.y) * inv_h - 0.5;
+        let uz = (pos.z - self.dims.origin.z) * inv_h - 0.5;
+        let u_val = trilinear_field(ux, uy, uz, self.dims.nx + 1, self.dims.ny, self.dims.nz, |i, j, k| {
+            self.u[self.dims.u_idx(i, j, k)].to_f64()
+        });
+
+        let vx = (pos.x - self.dims.origin.x) * inv_h - 0.5;
+        let vy = (pos.y - self.dims.origin.y) * inv_h;
+        let vz = (pos.z - self.dims.origin.z) * inv_h - 0.5;
+        let v_val = trilinear_field(vx, vy, vz, self.dims.nx, self.dims.ny + 1, self.dims.nz, |i, j, k| {
+            self.v[self.dims.v_idx(i, j, k)].to_f64()
+        });
+
+        let wx = (pos.x - self.dims.origin.x) * inv_h - 0.5;
+        let wy = (pos.y - self.dims.origin.y) * inv_h - 0.5;
+        let wz = (pos.z - self.dims.origin.z) * inv_h;
+        let w_val = trilinear_field(wx, wy, wz, self.dims.nx, self.dims.ny, self.dims.nz + 1, |i, j, k| {
+            self.w[self.dims.w_idx(i, j, k)].to_f64()
+        });
+
+        Vec3::new(u_val, v_val, w_val)
+    }
+
+    /// Samples `(temperature_c, wind_velocity_m_s)` at world position `pos` by trilinear
+    /// interpolation of `theta` (offset by `ambient_temperature_c`) and staggered `(u, v, w)`.
+    #[must_use]
+    pub fn sample_medium_trilinear(&self, pos: Vec3, ambient_temperature_c: f64) -> (f64, Vec3) {
+        (ambient_temperature_c + self.sample_theta_trilinear(pos), self.sample_velocity_trilinear(pos))
+    }
+
     /// Maximum velocity magnitude across all faces, m/s (propagates `NaN`).
     #[must_use]
     pub fn max_speed(&self) -> f64 {
@@ -2919,4 +2996,51 @@ fn stamped_has_nonzero_body_vel(stamped: &StampedField) -> bool {
     stamped.u_body_x.iter().any(|&v| v != 0.0)
         || stamped.u_body_y.iter().any(|&v| v != 0.0)
         || stamped.u_body_z.iter().any(|&v| v != 0.0)
+}
+
+#[inline]
+fn axis_bracket(coord: f64, len: usize) -> (usize, usize, f64) {
+    if len <= 1 || !coord.is_finite() {
+        return (0, 0, 0.0);
+    }
+    let max_idx = (len - 1) as f64;
+    let clamped = coord.clamp(0.0, max_idx);
+    let i0 = (clamped.floor() as usize).min(len - 1);
+    let i1 = (i0 + 1).min(len - 1);
+    let f = if i1 == i0 { 0.0 } else { (clamped - i0 as f64).clamp(0.0, 1.0) };
+    (i0, i1, f)
+}
+
+#[inline]
+fn trilinear_field(
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    mut sample: impl FnMut(usize, usize, usize) -> f64,
+) -> f64 {
+    let (i0, i1, fx) = axis_bracket(gx, nx);
+    let (j0, j1, fy) = axis_bracket(gy, ny);
+    let (k0, k1, fz) = axis_bracket(gz, nz);
+    let c000 = sample(i0, j0, k0);
+    let c100 = sample(i1, j0, k0);
+    let c010 = sample(i0, j1, k0);
+    let c110 = sample(i1, j1, k0);
+    let c001 = sample(i0, j0, k1);
+    let c101 = sample(i1, j0, k1);
+    let c011 = sample(i0, j1, k1);
+    let c111 = sample(i1, j1, k1);
+
+    let ox = 1.0 - fx;
+    let oy = 1.0 - fy;
+    let oz = 1.0 - fz;
+    let c00 = c000 * ox + c100 * fx;
+    let c10 = c010 * ox + c110 * fx;
+    let c01 = c001 * ox + c101 * fx;
+    let c11 = c011 * ox + c111 * fx;
+    let c0 = c00 * oy + c10 * fy;
+    let c1 = c01 * oy + c11 * fy;
+    c0 * oz + c1 * fz
 }

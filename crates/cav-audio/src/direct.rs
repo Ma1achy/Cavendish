@@ -29,6 +29,7 @@ use crate::{
     cull_audibility, default_hrtf_set,
     echo::{fibonacci_sphere_direction, trace_echo_fan, trace_echo_taps_for_source},
     listener_local_direction,
+    medium::{AcousticMediumField, CurvedRayControl, MediumCouplingConfig, solve_curved_eigenray},
     occlusion::trace_occlusion_and_diffraction,
     panning::{
         CENTRE_EAR_GAIN, SpatialMode, WOODWORTH_HEAD_RADIUS_M, head_shadow_ear_gains,
@@ -296,6 +297,9 @@ pub struct DirectConfig {
     /// Threshold and integer masking-floor configuration used when `enable_audibility_culling` is
     /// `true`.
     pub audibility: AudibilityConfig,
+    /// Atmospheric `(T, u)` medium coupling configuration (`TASK-S31-13`, `SA-13`; disabled by
+    /// default so uncoupled straight-ray propagation is bit-identical).
+    pub medium_coupling: MediumCouplingConfig,
 }
 
 impl Default for DirectConfig {
@@ -322,6 +326,7 @@ impl Default for DirectConfig {
             enable_r4_diffraction_paths: false,
             enable_audibility_culling: false,
             audibility: AudibilityConfig::default(),
+            medium_coupling: MediumCouplingConfig::default(),
         }
     }
 }
@@ -390,6 +395,7 @@ impl DirectConfig {
                 value: self.min_echo_delay_s,
             });
         }
+        self.medium_coupling.validate()?;
         if let Err(err) = self.audibility.validate() {
             return match err {
                 SourceTreeError::InvalidCutConfig { field, value } => {
@@ -457,6 +463,7 @@ pub struct DirectModel {
     world: Option<Arc<AcousticWorld>>,
     probe_field: Option<Arc<ProbeField>>,
     source_tree: Option<Arc<SourceTree>>,
+    medium: Option<Arc<AcousticMediumField>>,
     diffuse_send: f64,
 }
 
@@ -468,6 +475,7 @@ impl PartialEq for DirectModel {
             && self.world.as_ref().map(Arc::as_ptr) == other.world.as_ref().map(Arc::as_ptr)
             && self.probe_field.as_ref().map(Arc::as_ptr) == other.probe_field.as_ref().map(Arc::as_ptr)
             && self.source_tree.as_ref().map(Arc::as_ptr) == other.source_tree.as_ref().map(Arc::as_ptr)
+            && self.medium.as_ref().map(Arc::as_ptr) == other.medium.as_ref().map(Arc::as_ptr)
     }
 }
 
@@ -489,7 +497,15 @@ impl DirectModel {
                 None
             }
         };
-        Ok(Self { config, hrtf, world: None, probe_field: None, source_tree: None, diffuse_send: 0.0 })
+        Ok(Self {
+            config,
+            hrtf,
+            world: None,
+            probe_field: None,
+            source_tree: None,
+            medium: None,
+            diffuse_send: 0.0,
+        })
     }
 
     /// Validates `config` and constructs a [`DirectModel`] bound to an [`AcousticWorld`] for `R2`
@@ -524,6 +540,7 @@ impl DirectModel {
             world: None,
             probe_field: None,
             source_tree: None,
+            medium: None,
             diffuse_send: 0.0,
         })
     }
@@ -575,6 +592,25 @@ impl DirectModel {
     #[must_use]
     pub fn source_tree(&self) -> Option<&Arc<SourceTree>> {
         self.source_tree.as_ref()
+    }
+
+    /// Attaches or replaces the atmospheric `(T, u)` [`AcousticMediumField`] used for curved
+    /// geometric-acoustics ray tracing (`TASK-S31-13`, `SA-13`).
+    #[must_use]
+    pub fn with_medium(mut self, medium: Arc<AcousticMediumField>) -> Self {
+        self.medium = Some(medium);
+        self
+    }
+
+    /// Replaces or clears the attached [`AcousticMediumField`] in place.
+    pub fn set_medium(&mut self, medium: Option<Arc<AcousticMediumField>>) {
+        self.medium = medium;
+    }
+
+    /// Attached [`AcousticMediumField`], if any.
+    #[must_use]
+    pub fn medium(&self) -> Option<&Arc<AcousticMediumField>> {
+        self.medium.as_ref()
     }
 
     /// Evaluates the attached [`SourceTree`]'s world-snapped unshadowed cut at `listener_pos`.
@@ -1120,6 +1156,56 @@ impl DirectModel {
                 itd_samples[k] = self.itd_samples_for(listener_poses[k], sol.direction_to_source, u_k, c, sr);
             }
 
+            let rep = mid_sol.expect("BLOCKS_PER_TICK / 2 visited");
+            let mid_pose = listener_poses[BLOCKS_PER_TICK / 2];
+            let mid_time = knot_times[BLOCKS_PER_TICK / 2];
+            let mut arrival_dir_to_source = rep.direction_to_source;
+            let mut eff_dist_m = rep.clamped_distance_m;
+            let mut shadowed_by_medium = false;
+
+            if self.config.medium_coupling.control == CurvedRayControl::NonZeroOffResidueControl {
+                for delay in &mut centre_delays {
+                    *delay = (*delay + 1.0e-6).clamp(0.0, max_delay_f);
+                }
+            } else if self.config.medium_coupling.enabled
+                && let Some(medium) = self.medium.as_deref()
+                && !medium.is_uniform_quiescent(self.config.air.temperature_c())
+                && rep.distance_m >= self.config.medium_coupling.min_distance_m
+                && medium.max_gradient_s() >= self.config.medium_coupling.gradient_threshold_s
+            {
+                let ray_cfg = self.config.medium_coupling.ray_config(rep.distance_m * 2.5 + 20.0);
+                if let Ok(eigen_opt) = solve_curved_eigenray(
+                    medium,
+                    self.world.as_deref(),
+                    rep.source_pose.position,
+                    mid_pose.position,
+                    &|body_id| body_pose_at(body_id, mid_time),
+                    &ray_cfg,
+                    &mut total_stats,
+                ) {
+                    if let Some(eigen) = eigen_opt {
+                        let delta_samples = (eigen.travel_time_s - rep.delay_s) * sr;
+                        for k in 0..=BLOCKS_PER_TICK {
+                            centre_delays[k] = (centre_delays[k] + delta_samples).clamp(0.0, max_delay_f);
+                            let u_k = lateral_coordinate(listener_poses[k], eigen.direction_to_source);
+                            itd_samples[k] = self.itd_samples_for(
+                                listener_poses[k],
+                                eigen.direction_to_source,
+                                u_k,
+                                c,
+                                sr,
+                            );
+                        }
+                        arrival_dir_to_source = eigen.direction_to_source;
+                        eff_dist_m = eigen.path_length_m.max(MIN_DISTANCE_M);
+                    } else {
+                        shadowed_by_medium = true;
+                        dist_gains = [0.0; BLOCKS_PER_TICK + 1];
+                        dist_rates = [0.0; BLOCKS_PER_TICK + 1];
+                    }
+                }
+            }
+
             let itd_rates = knot_derivatives_per_sample(&itd_samples);
             let mut left_delay_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
             let mut right_delay_knots = [(0.0, 0.0); BLOCKS_PER_TICK + 1];
@@ -1132,19 +1218,18 @@ impl DirectModel {
                 distance_gain_knots[k] = (dist_gains[k], dist_rates[k]);
             }
 
-            let rep = mid_sol.expect("BLOCKS_PER_TICK / 2 visited");
-            let mid_pose = listener_poses[BLOCKS_PER_TICK / 2];
-            let mid_time = knot_times[BLOCKS_PER_TICK / 2];
-            let u_mid = lateral_coordinate(mid_pose, rep.direction_to_source);
+            let u_mid = lateral_coordinate(mid_pose, arrival_dir_to_source);
 
-            let mut band_gains = if self.config.enable_air_absorption {
-                self.config.air.band_air_absorption_gains(rep.clamped_distance_m)
+            let mut band_gains = if shadowed_by_medium {
+                [0.0; EAR_BANDS]
+            } else if self.config.enable_air_absorption {
+                self.config.air.band_air_absorption_gains(eff_dist_m)
             } else {
                 [1.0; EAR_BANDS]
             };
 
             let (left_shelf_gains, right_shelf_gains, spatialiser) =
-                self.spatial_terms_for(mid_pose, rep.direction_to_source, u_mid);
+                self.spatial_terms_for(mid_pose, arrival_dir_to_source, u_mid);
 
             let mut diffraction_params = None;
             if matches!(self.config.rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4)
