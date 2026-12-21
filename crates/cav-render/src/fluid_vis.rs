@@ -5,6 +5,7 @@
 //! read via `textureLoad` in `fluid_vis.wgsl` (core WebGPU compatible), and drop to `0 B` VRAM
 //! when fluid overlays are disabled.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -703,6 +704,8 @@ pub(crate) struct FluidVisState {
     pub(crate) source_rev: u64,
     pub(crate) control: FluidVisControl,
     streamline_cache: Option<(StreamlineCacheKey, Vec<CachedSegment>)>,
+    active_slice_targets: BTreeSet<u64>,
+    active_volume_targets: BTreeSet<u64>,
     pub(crate) gpu: Option<FluidVisGpu>,
 }
 
@@ -713,6 +716,8 @@ impl Default for FluidVisState {
             source_rev: 0,
             control: FluidVisControl::None,
             streamline_cache: None,
+            active_slice_targets: BTreeSet::new(),
+            active_volume_targets: BTreeSet::new(),
             gpu: None,
         }
     }
@@ -724,6 +729,8 @@ impl FluidVisState {
         self.source_rev = self.source_rev.wrapping_add(1);
         self.streamline_cache = None;
         if self.source.is_none() {
+            self.active_slice_targets.clear();
+            self.active_volume_targets.clear();
             self.gpu = None;
         }
     }
@@ -777,6 +784,25 @@ impl FluidVisState {
         };
         let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
         fg.prepare_slice(gpu, camera, pane_size, (source, self.source_rev), spec, self.control)
+    }
+
+    pub(crate) fn update_target_activity(&mut self, target_id: u64, slice_on: bool, volume_on: bool) {
+        if slice_on {
+            self.active_slice_targets.insert(target_id);
+        } else {
+            self.active_slice_targets.remove(&target_id);
+            if self.active_slice_targets.is_empty() {
+                self.drop_unused_slice_slot();
+            }
+        }
+        if volume_on {
+            self.active_volume_targets.insert(target_id);
+        } else {
+            self.active_volume_targets.remove(&target_id);
+            if self.active_volume_targets.is_empty() {
+                self.drop_unused_volume_slot();
+            }
+        }
     }
 
     pub(crate) fn drop_unused_slice_slot(&mut self) {
@@ -1082,5 +1108,23 @@ mod tests {
         let broken = cpu_uniform_slab_transmittance(sigma, path_len, 64, true);
         let broken_err = (broken - analytic).abs() / analytic;
         assert!(broken_err > 0.20, "MissingStepLengthControl must err >20%: got {broken_err}");
+    }
+
+    #[test]
+    fn multipane_target_activity_avoids_thrashing_while_allowing_zero_drop() {
+        let mut st = FluidVisState::default();
+        st.update_target_activity(1, true, true);
+        assert!(st.active_slice_targets.contains(&1));
+        assert!(st.active_volume_targets.contains(&1));
+
+        // Pane 2 has fluid off: must NOT clear pane 1's active slot membership.
+        st.update_target_activity(2, false, false);
+        assert!(st.active_slice_targets.contains(&1));
+        assert!(st.active_volume_targets.contains(&1));
+
+        // When pane 1 disables as well, both active sets drain completely.
+        st.update_target_activity(1, false, false);
+        assert!(st.active_slice_targets.is_empty());
+        assert!(st.active_volume_targets.is_empty());
     }
 }

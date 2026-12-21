@@ -142,7 +142,7 @@ fn sample_volume(l: vec3<f32>, omit_solid: bool) -> vec2<f32> {
     let max_idx = max(n - vec3<i32>(1), vec3<i32>(0));
     let ci = clamp(vec3<i32>(floor(l)), vec3<i32>(0), max_idx);
     let cell_m = textureLoad(mask_tex, ci, 0).r;
-    if !omit_solid && (cell_m < 0.5) {
+    if !omit_solid && (cell_m <= 0.0) {
         return vec2<f32>(0.0, 0.0);
     }
 

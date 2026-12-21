@@ -2771,12 +2771,7 @@ impl Renderer {
         let fluid_volume_on = fluid_source_present
             && (fluid_spec.volume.enabled || fv_ignore_toggle)
             && (look.fluid_volume || fv_ctrl == cav_core::fluid::vis::FluidVisControl::ForceVolumeOnDataLook);
-        if !fluid_slice_on {
-            fluid_guard.drop_unused_slice_slot();
-        }
-        if !fluid_volume_on {
-            fluid_guard.drop_unused_volume_slot();
-        }
+        fluid_guard.update_target_activity(target.id(), fluid_slice_on, fluid_volume_on);
         let fluid_slice_bytes_uploaded = if fluid_slice_on {
             fluid_guard.prepare_slice(gpu, self.samples, self.depth_format, camera, target.size, fluid_spec)
         } else {

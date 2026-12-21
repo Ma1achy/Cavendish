@@ -1004,6 +1004,9 @@ pub fn sample_volume_f32(
     lz: f32,
     omit_solid_mask: bool,
 ) -> (f32, bool) {
+    if !lx.is_finite() || !ly.is_finite() || !lz.is_finite() {
+        return (0.0, false);
+    }
     let nx = vol.dims.nx;
     let ny = vol.dims.ny;
     let nz = vol.dims.nz;
@@ -1012,7 +1015,7 @@ pub fn sample_volume_f32(
     let ck = (lz.floor() as isize).clamp(0, nz as isize - 1) as usize;
     let c_idx = vol.dims.cell_idx(ci, cj, ck);
     let cell_mask = f32::from(vol.fluid_mask_u8[c_idx]) / 255.0;
-    if !omit_solid_mask && cell_mask < 0.5 {
+    if !omit_solid_mask && cell_mask <= 0.0 {
         return (0.0, true);
     }
 
@@ -1276,6 +1279,16 @@ mod tests {
         assert!(unmasked_y.solid.iter().all(|&s| !s), "control omits solid mask");
         let max_leaked = unmasked_y.values.iter().copied().fold(0.0_f32, f32::max);
         assert!(max_leaked > 1000.0, "control must leak solid sentinel 9999.0, got {max_leaked}");
+
+        // Partial cut-cell (`vol_frac = 0.25`, `solid == 0`) stays treated as fluid, and NaN coords
+        // return `(0.0, false)` without panicking or casting NaN to cell 0.
+        let mut partial_vol = grid.extract_volume_data(FluidVisField::Theta, FluidVisControl::None);
+        let fluid_cell = dims.cell_idx(1, 1, 1);
+        partial_vol.fluid_mask_u8[fluid_cell] = 64; // ~0.25 vol_frac < 0.5
+        let (partial_val, partial_solid) = sample_volume_f32(&partial_vol, 1.5, 1.5, 1.5, false);
+        assert!(!partial_solid && partial_val.is_finite());
+        assert_eq!(sample_volume_f32(&partial_vol, f32::NAN, 1.5, 1.5, false), (0.0, false));
+        assert_eq!(sample_volume_f32(&partial_vol, 1.5, f32::INFINITY, 1.5, false), (0.0, false));
     }
 
     #[test]
@@ -1409,5 +1422,15 @@ mod tests {
         assert_eq!(hit.traces.len(), 1);
         assert_eq!(hit.traces[0].stop, StreamlineStop::HitSolid);
         assert!(!hit.traces[0].vertices.iter().any(|v| grid.is_solid_at(v.pos)));
+
+        // Verify heated cavity `recommended_dt` steps cleanly without hitting diffusion limits.
+        let mut cavity = crate::fluid::cavity::build_heated_cavity_grid(
+            &crate::fluid::cavity::HeatedCavityConfig::square(1.0e4, 16),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            let dt = cavity.recommended_dt(0.4, 0.01);
+            cavity.step(dt).expect("heated cavity step with recommended_dt must succeed");
+        }
     }
 }

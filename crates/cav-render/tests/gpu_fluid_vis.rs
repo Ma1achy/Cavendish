@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use cav_core::fluid::cavity::{HeatedCavityConfig, build_heated_cavity_grid};
 use cav_core::fluid::vis::{
-    FluidSliceSpec, FluidVisControl, FluidVisField, INFERNO_HEX, SliceAxis, colormap_linear, hex_to_linear,
+    FluidSliceSpec, FluidVisControl, FluidVisField, INFERNO_HEX, SliceAxis, hex_to_linear,
 };
 use cav_core::fluid::{FluidDims, FluidGridF64, FluidParams, SolidMask};
 use cav_core::time::Time;
@@ -22,7 +22,7 @@ use cav_sim::fluid_vis::{
     FluidFieldSpec, FluidSliceOverlaySpec, FluidStreamlineColourBy, FluidStreamlinesOverlaySpec,
     FluidVisSpec, FluidVolumeOverlaySpec,
 };
-use cav_sim::look::LookSpec;
+use cav_sim::look::{LookSpec, PostSpec};
 use cav_sim::{
     Axis, BodySpec, DrawStyle, Motion, NamedView, PaneContent, Projection, SceneSpec, ShapeKind, ShapeSpec,
     ViewSpec,
@@ -153,12 +153,12 @@ fn gpu_fv_slice_cpu_gpu_parity_solids_and_disabled_invariant() {
     assert_ne!(px_no_fluid, px_ignore_toggle, "IgnoreFluidToggleControl must diverge from baseline");
     renderer.clear_fluid_vis_control();
 
-    // FV1 & FV2: Y=0.5 slice for Theta (Inferno), Speed (Viridis), Pressure (RdBu), plus X/Z axes.
+    // FV1 & FV2: all 5 fields + CPU-vs-GPU slice parity (<= 1 LSB sRGB8) across all three axes (X, Y, Z).
     for (axis, named, field) in [
         (Axis::Y, NamedView::South, FluidFieldSpec::Theta),
         (Axis::Y, NamedView::South, FluidFieldSpec::Speed),
         (Axis::Y, NamedView::South, FluidFieldSpec::Pressure),
-        (Axis::X, NamedView::West, FluidFieldSpec::Vorticity),
+        (Axis::X, NamedView::East, FluidFieldSpec::Vorticity),
         (Axis::Z, NamedView::Top, FluidFieldSpec::DensityAnomaly),
     ] {
         let mut v = ViewSpec::framing(&scene, named, Projection::Orthographic, DrawStyle::Shaded);
@@ -172,49 +172,66 @@ fn gpu_fv_slice_cpu_gpu_parity_solids_and_disabled_invariant() {
         assert!(non_bg > 500, "{axis:?}/{field:?}: expected non-zero slice pixels, got {non_bg}");
     }
 
-    // Exact CPU-vs-GPU slice parity and solid-masking on Y=0.5 Theta slice (domain covers x=0..4 in 160x90).
-    let mut slice_view = view.clone();
-    slice_view.overlay.fluid.slice =
-        FluidSliceOverlaySpec { enabled: true, axis: Axis::Y, fraction: 0.5, field: FluidFieldSpec::Theta };
-    renderer.draw_complete(&gpu, &target, make_frame(&scene, &slice_view)).expect("theta slice draw");
-    let px_gpu = gpu.read_rgba8(target.texture()).expect("read theta slice");
+    // Exact CPU-vs-GPU slice parity (<= 1 LSB sRGB8) and solid-masking on X, Y, and Z Theta slices.
+    for (axis, slice_axis, named) in [
+        (Axis::X, SliceAxis::X, NamedView::East),
+        (Axis::Y, SliceAxis::Y, NamedView::South),
+        (Axis::Z, SliceAxis::Z, NamedView::Top),
+    ] {
+        let mut v = ViewSpec::framing(&scene, named, Projection::Orthographic, DrawStyle::Shaded);
+        v.target = [2.0, 2.0, 2.0];
+        v.distance = view.distance;
+        v.look = Some(LookSpec::data());
+        v.overlay.fluid.slice =
+            FluidSliceOverlaySpec { enabled: true, axis, fraction: 0.5, field: FluidFieldSpec::Theta };
+        renderer.draw_complete(&gpu, &target, make_frame(&scene, &v)).expect("theta slice draw");
+        let px_gpu = gpu.read_rgba8(target.texture()).expect("read theta slice");
 
-    // In [160x90] ortho with half_height=2.0 and aspect=16/9, quad [0..4] x [0..4] spans cols [35..125] x rows [0..90].
-    let cpu_slice = source.sample_slice(
-        &FluidSliceSpec {
-            axis: SliceAxis::Y,
-            fraction: 0.5,
-            field: FluidVisField::Theta,
-            range_override: None,
-            resolution: Some([90, 90]),
-        },
-        FluidVisControl::None,
-    );
-    let mut max_lin_diff = 0.0_f32;
-    let mut solid_checked = 0usize;
-    let mut fluid_checked = 0usize;
-    for row_img in 10..80usize {
-        // Screen top y=0 corresponds to +z (row=89 in sample_slice bottom-to-top v_frac).
-        let v_row = 89 - row_img;
-        for col_q in 10..80usize {
-            let x_px = 35 + col_q;
-            let p_idx = (row_img * size[0] as usize + x_px) * 4;
-            let s_idx = v_row * 90 + col_q;
-            if cpu_slice.solid[s_idx] {
-                solid_checked += 1;
-                assert_eq!(&px_gpu[p_idx..p_idx + 3], &[0, 0, 0], "solid cell must remain masked");
-            } else {
-                fluid_checked += 1;
-                let cpu_lin = cpu_slice.linear_rgba[s_idx];
-                for ch in 0..3 {
-                    let g = srgb_u8_to_linear(px_gpu[p_idx + ch]);
-                    max_lin_diff = max_lin_diff.max((g - cpu_lin[ch]).abs());
+        // In [160x90] ortho with half_height=2.0 and aspect=16/9, quad [0..4]^2 spans cols [35..125] x rows [0..90].
+        let cpu_slice = source.sample_slice(
+            &FluidSliceSpec {
+                axis: slice_axis,
+                fraction: 0.5,
+                field: FluidVisField::Theta,
+                range_override: None,
+                resolution: Some([90, 90]),
+            },
+            FluidVisControl::None,
+        );
+        let mut max_srgb_lsb = 0u8;
+        let mut solid_checked = 0usize;
+        let mut fluid_checked = 0usize;
+        for row_img in 10..80usize {
+            let v_row = 89 - row_img;
+            for col_q in 10..80usize {
+                let x_px = 35 + col_q;
+                let p_idx = (row_img * size[0] as usize + x_px) * 4;
+                let s_idx = v_row * 90 + col_q;
+                if cpu_slice.solid[s_idx] {
+                    solid_checked += 1;
+                    assert_eq!(
+                        &px_gpu[p_idx..p_idx + 3],
+                        &[0, 0, 0],
+                        "{axis:?}: solid cell must remain masked"
+                    );
+                } else {
+                    fluid_checked += 1;
+                    let cpu_srgb = cpu_slice.srgb_rgba[s_idx];
+                    for ch in 0..3 {
+                        max_srgb_lsb = max_srgb_lsb.max(px_gpu[p_idx + ch].abs_diff(cpu_srgb[ch]));
+                    }
                 }
             }
         }
+        assert!(solid_checked > 100 && fluid_checked > 1000, "{axis:?}");
+        assert!(max_srgb_lsb <= 1, "{axis:?} CPU-vs-GPU slice parity max sRGB8 diff {max_srgb_lsb} > 1 LSB");
     }
-    assert!(solid_checked > 100 && fluid_checked > 1000);
-    assert!(max_lin_diff < 0.015, "CPU-vs-GPU slice parity max linear RGB diff {max_lin_diff}");
+
+    let mut slice_view = view.clone();
+    slice_view.overlay.fluid.slice =
+        FluidSliceOverlaySpec { enabled: true, axis: Axis::Y, fraction: 0.5, field: FluidFieldSpec::Theta };
+    renderer.draw_complete(&gpu, &target, make_frame(&scene, &slice_view)).expect("theta y slice draw");
+    let px_gpu = gpu.read_rgba8(target.texture()).expect("read theta y slice");
 
     // Paired failing controls on the same slice:
     // 1. OmitSolidMaskControl leaks theta=99 into solid centre pixels.
@@ -326,9 +343,30 @@ fn gpu_fv_beer_lambert_volume_data_look_and_depth_occlusion() {
         let px_forced = gpu.read_rgba8(target.texture()).expect("read forced data vol");
         assert_ne!(px_data_off, px_forced, "ForceVolumeOnDataLook must break LookSpec::data() isolation");
         renderer.clear_fluid_vis_control();
+
+        // Exercise HDR route (`slice_hdr_pipeline` and `volume_hdr_pipeline`) at 1x and 4x MSAA.
+        let mut hdr_view = vol_view.clone();
+        hdr_view.look = Some(LookSpec { post: Some(PostSpec::beauty()), ..non_data_flat_look() });
+        hdr_view.overlay.fluid.slice = FluidSliceOverlaySpec {
+            enabled: true,
+            axis: Axis::Y,
+            fraction: 0.5,
+            field: FluidFieldSpec::Theta,
+        };
+        if let Err(err) = renderer.draw_hdr_only(&gpu, &target, make_frame(&scene, &hdr_view)) {
+            assert!(
+                matches!(err, cav_render::hdr::HdrRouteError::AdapterUnsupported { .. }),
+                "unexpected HDR failure at {samples}x: {err}"
+            );
+        } else {
+            let px_hdr = gpu.read_rgba8(target.texture()).expect("read hdr fluid");
+            let lit_hdr =
+                px_hdr.as_chunks::<4>().0.iter().filter(|c| c[0] > 0 || c[1] > 0 || c[2] > 0).count();
+            assert!(lit_hdr > 500, "HDR ({samples}x) slice+volume must draw non-zero pixels: {lit_hdr}");
+        }
     }
 
-    // FV6: Reversed-Z scene depth occlusion by solid foreground cuboid + IgnoreDepthControl.
+    // FV6: Reversed-Z scene depth occlusion by solid foreground cuboid + IgnoreDepthControl (1x & 4x MSAA).
     let mut occ_scene = bare_scene();
     occ_scene.bodies.push(BodySpec::shaped(
         "occluder",
@@ -336,44 +374,46 @@ fn gpu_fv_beer_lambert_volume_data_look_and_depth_occlusion() {
         ShapeSpec::new(ShapeKind::Cuboid { size: [1.0, 0.5, 1.0] }, 0.25, 1),
         Motion::Static { position: [1.0, -1.5, 1.0] },
     ));
-    let renderer = Renderer::with_samples(&gpu, 1);
-    let target = PaneTarget::with_samples(&gpu, size, 1);
-    renderer.set_background_colour(Some([0.0, 0.0, 0.0]));
+    for &samples in &[1u32, 4] {
+        let renderer = Renderer::with_samples(&gpu, samples);
+        let target = PaneTarget::with_samples(&gpu, size, samples);
+        renderer.set_background_colour(Some([0.0, 0.0, 0.0]));
 
-    let mut occ_view =
-        ViewSpec::framing(&occ_scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
-    occ_view.target = [1.0, 1.0, 1.0];
-    occ_view.distance = 6.0;
-    occ_view.look = Some(non_data_flat_look());
+        let mut occ_view =
+            ViewSpec::framing(&occ_scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+        occ_view.target = [1.0, 1.0, 1.0];
+        occ_view.distance = 6.0;
+        occ_view.look = Some(non_data_flat_look());
 
-    renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("occluder base");
-    let px_base = gpu.read_rgba8(target.texture()).expect("read occluder base");
+        renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("occluder base");
+        let px_base = gpu.read_rgba8(target.texture()).expect("read occluder base");
 
-    occ_view.overlay.fluid.volume = FluidVolumeOverlaySpec {
-        enabled: true,
-        field: FluidFieldSpec::Theta,
-        sigma: 2.0,
-        steps: 64,
-        uniform_slab: true,
-    };
-    renderer.set_fluid_vis(Some(source));
-    renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("occluded vol");
-    let px_occ = gpu.read_rgba8(target.texture()).expect("read occluded vol");
-    let ctr = (45 * size[0] as usize + 80) * 4;
-    assert_eq!(
-        &px_base[ctr..ctr + 3],
-        &px_occ[ctr..ctr + 3],
-        "FV6: foreground occluder centre pixel must not show volume behind it"
-    );
+        occ_view.overlay.fluid.volume = FluidVolumeOverlaySpec {
+            enabled: true,
+            field: FluidFieldSpec::Theta,
+            sigma: 2.0,
+            steps: 64,
+            uniform_slab: true,
+        };
+        renderer.set_fluid_vis(Some(source.clone()));
+        renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("occluded vol");
+        let px_occ = gpu.read_rgba8(target.texture()).expect("read occluded vol");
+        let ctr = (45 * size[0] as usize + 80) * 4;
+        assert_eq!(
+            &px_base[ctr..ctr + 3],
+            &px_occ[ctr..ctr + 3],
+            "FV6 ({samples}x MSAA): foreground occluder centre pixel must not show volume behind it"
+        );
 
-    renderer.set_fluid_vis_control(FluidVisControl::IgnoreDepthControl);
-    renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("ignore depth vol");
-    let px_bleed = gpu.read_rgba8(target.texture()).expect("read ignore depth");
-    assert_ne!(
-        &px_base[ctr..ctr + 3],
-        &px_bleed[ctr..ctr + 3],
-        "IgnoreDepthControl must bleed volume through solid occluder"
-    );
+        renderer.set_fluid_vis_control(FluidVisControl::IgnoreDepthControl);
+        renderer.draw_complete(&gpu, &target, make_frame(&occ_scene, &occ_view)).expect("ignore depth vol");
+        let px_bleed = gpu.read_rgba8(target.texture()).expect("read ignore depth");
+        assert_ne!(
+            &px_base[ctr..ctr + 3],
+            &px_bleed[ctr..ctr + 3],
+            "IgnoreDepthControl ({samples}x MSAA) must bleed volume through solid occluder"
+        );
+    }
 }
 
 #[test]
@@ -381,10 +421,11 @@ fn gpu_fv_heated_cavity_convection_streamlines_and_ledger() {
     let gpu = Gpu::new().expect("GPU adapter");
     let scene = bare_scene();
 
-    // Ra = 1e4 heated cavity stepped to develop buoyancy-driven convection roll + streamlines.
+    // Ra = 1e4 heated cavity stepped using `recommended_dt` (never exceeding explicit diffusion bound).
     let mut cavity = build_heated_cavity_grid(&HeatedCavityConfig::square(1.0e4, 16)).expect("cavity");
     for _ in 0..40 {
-        cavity.step(0.002).expect("cavity step");
+        let dt = cavity.recommended_dt(0.4, 0.01);
+        cavity.step(dt).expect("cavity step");
     }
     let source = FluidVisSource::Grid64(Arc::new(cavity));
 
@@ -422,25 +463,34 @@ fn gpu_fv_heated_cavity_convection_streamlines_and_ledger() {
         "streamlines use existing line buffer and must hold 0 B of 3D fluid textures"
     );
 
-    // Full combo: slice + volume + theta streamlines on 4x MSAA, checked against GPU memory ledger.
+    // Full combo: slice + volume + theta streamlines on 4x MSAA, checked against per-kind GPU memory ledger.
+    view.overlay.fluid = FluidVisSpec::default();
+    renderer.draw_complete(&gpu, &target, make_frame(&scene, &view)).expect("baseline disabled");
+    let mut base_ledger = MemoryLedger::empty();
+    renderer.memory(&gpu, &mut base_ledger);
+    let base_other = base_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes;
+    let base_globals = base_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes;
+
     let mut cycles = Vec::new();
     for cycle in 1..=8usize {
-        view.overlay.fluid.slice = FluidSliceOverlaySpec {
-            enabled: true,
-            axis: Axis::Y,
-            fraction: 0.5,
-            field: FluidFieldSpec::Theta,
-        };
-        view.overlay.fluid.volume = FluidVolumeOverlaySpec {
-            enabled: true,
-            field: FluidFieldSpec::Theta,
-            sigma: 1.5,
-            steps: 32,
-            uniform_slab: false,
-        };
+        let field = if cycle % 2 == 1 { FluidFieldSpec::Theta } else { FluidFieldSpec::Speed };
+        view.overlay.fluid.slice =
+            FluidSliceOverlaySpec { enabled: true, axis: Axis::Y, fraction: 0.5, field };
+        view.overlay.fluid.volume =
+            FluidVolumeOverlaySpec { enabled: true, field, sigma: 1.5, steps: 32, uniform_slab: false };
         view.overlay.fluid.streamlines.colour_by = FluidStreamlineColourBy::Theta;
         renderer.draw_complete(&gpu, &target, make_frame(&scene, &view)).expect("combo draw");
-        assert!(renderer.fluid_vis_bytes() > 0);
+        let vis_bytes = renderer.fluid_vis_bytes();
+        assert!(vis_bytes > 0);
+        let mut on_ledger = MemoryLedger::empty();
+        renderer.memory(&gpu, &mut on_ledger);
+        let other_delta = on_ledger.gpu_kind(GpuMemoryKind::Other).live_bytes - base_other;
+        let globals_delta = on_ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes - base_globals;
+        assert_eq!(
+            other_delta + globals_delta,
+            vis_bytes,
+            "cycle {cycle}: per-kind ledger delta ({other_delta} Other + {globals_delta} Globals) must equal fluid_vis_bytes ({vis_bytes})"
+        );
 
         view.overlay.fluid = FluidVisSpec::default();
         renderer.draw_complete(&gpu, &target, make_frame(&scene, &view)).expect("off draw");
@@ -448,6 +498,8 @@ fn gpu_fv_heated_cavity_convection_streamlines_and_ledger() {
 
         let mut ledger = MemoryLedger::empty();
         renderer.memory(&gpu, &mut ledger);
+        assert_eq!(ledger.gpu_kind(GpuMemoryKind::Other).live_bytes, base_other);
+        assert_eq!(ledger.gpu_kind(GpuMemoryKind::Globals).live_bytes, base_globals);
         let backend = gpu.backend_memory();
         if backend.total_bytes() > 0 {
             let check = check_gpu_ledger_vs_backend(ledger.gpu_live_bytes(), backend.total_bytes());
@@ -464,8 +516,4 @@ fn gpu_fv_heated_cavity_convection_streamlines_and_ledger() {
         leak_report.gpu_exact_passed && leak_report.passed,
         "PR-M2a 8-cycle fluid toggle leak detected: {leak_report:?}"
     );
-
-    // Confirm colormap reference sanity.
-    let _ = colormap_linear(cav_core::fluid::vis::FluidColourMap::Viridis, 0.5);
-    let _ = GpuMemoryKind::Other;
 }

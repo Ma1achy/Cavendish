@@ -256,7 +256,7 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "fluid",
-        usage: "fluid <off | field <theta|speed|pressure|vorticity|density> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]>> [@N]",
+        usage: "fluid <off | field <theta|speed|pressure|vorticity|density> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]> [@N]",
         about: "configure fluid 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), and 3D RK4 velocity streamlines for a pane",
         example: "fluid slice y 0.5 theta",
     },
@@ -1753,12 +1753,6 @@ impl Engine {
                 let overlay = field.set(self.view(pane).overlay, *state == "on");
                 view(ViewCommand::Overlay { pane, overlay })
             }
-            ("fluid", words) if !words.is_empty() => {
-                let fluid =
-                    parse_fluid_command(self.view(pane.min(crate::MAX_PANES - 1)).overlay.fluid, words)
-                        .map_err(|why| format!("{why}; {}", usage(name)))?;
-                view(ViewCommand::FluidVis { pane, fluid })
-            }
             ("debug", ["dump", id, options @ ..]) => {
                 let row = crate::debug::row(id)?;
                 if !matches!(row.kind, crate::debug::Kind::Counters(_)) {
@@ -1993,7 +1987,7 @@ fn parse_fluid_command(
         }
         Ok(f)
     };
-    let is_clause_head = |w: &str| matches!(w, "off" | "none" | "field" | "slice" | "volume" | "streamlines");
+    let is_clause_head = |w: &str| matches!(w, "none" | "field" | "slice" | "volume" | "streamlines");
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2027,6 +2021,10 @@ fn parse_fluid_command(
                             fluid.slice.enabled = true;
                             i += 1;
                         }
+                        "off" => {
+                            fluid.slice.enabled = false;
+                            i += 1;
+                        }
                         _ if parse_axis(w).is_some() => {
                             fluid.slice.axis = parse_axis(w).expect("checked is_some");
                             i += 1;
@@ -2054,8 +2052,16 @@ fn parse_fluid_command(
                             fluid.volume.enabled = true;
                             i += 1;
                         }
+                        "off" => {
+                            fluid.volume.enabled = false;
+                            i += 1;
+                        }
                         "slab" => {
                             fluid.volume.uniform_slab = true;
+                            i += 1;
+                        }
+                        "no-slab" => {
+                            fluid.volume.uniform_slab = false;
                             i += 1;
                         }
                         "sigma" => {
@@ -2101,6 +2107,10 @@ fn parse_fluid_command(
                     match w {
                         "on" => {
                             fluid.streamlines.enabled = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.streamlines.enabled = false;
                             i += 1;
                         }
                         "colour" | "color" => {
@@ -2938,6 +2948,26 @@ mod tests {
         assert!(engine.view(0).overlay.fluid.slice.enabled);
         assert!(!engine.view(0).overlay.fluid.volume.enabled);
         assert!(engine.view(0).overlay.fluid.streamlines.enabled);
+
+        // Clause-local `off` disables only its own clause and preserves the others; describe round-trips.
+        engine.run_line("fluid volume on").unwrap();
+        engine.run_line("fluid slice off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.slice.enabled);
+        assert!(engine.view(0).overlay.fluid.volume.enabled);
+        assert!(engine.view(0).overlay.fluid.streamlines.enabled);
+
+        engine.run_line("fluid volume slab").unwrap();
+        assert!(engine.view(0).overlay.fluid.volume.uniform_slab);
+        engine.run_line("fluid volume no-slab").unwrap();
+        assert!(!engine.view(0).overlay.fluid.volume.uniform_slab);
+
+        engine.run_line("fluid streamlines off").unwrap();
+        assert!(!engine.view(0).overlay.fluid.streamlines.enabled);
+        assert!(engine.view(0).overlay.fluid.volume.enabled);
+
+        let mixed = Command::View(ViewCommand::FluidVis { pane: 0, fluid: engine.view(0).overlay.fluid });
+        let line = describe(&mixed, 0);
+        assert_eq!(engine.parse(&line), Ok(Request::Do(mixed)));
 
         assert!(engine.run_line("fluid slice 1.5").is_err());
         assert!(engine.run_line("fluid volume steps 999").is_err());
